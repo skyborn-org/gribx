@@ -57,6 +57,7 @@ dev = [
 
 [project.urls]
 "Homepage" = "https://github.com/skyborn-org/gribx"
+"Documentation" = "https://gribx.readthedocs.io/en/latest/"
 "Repository" = "https://github.com/skyborn-org/gribx"
 "Bug Tracker" = "https://github.com/skyborn-org/gribx/issues"
 

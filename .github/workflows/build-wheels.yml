@@ -216,6 +216,7 @@ jobs:
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
     needs: [build_linux, build_macos, build_windows, build_sdist]
     runs-on: ubuntu-latest
+    environment: pypi
     permissions:
       contents: write
       id-token: write
