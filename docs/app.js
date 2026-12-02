@@ -377,6 +377,7 @@
     pad: 14,
     topbarH: 48,
     zoomRaf: 0,
+    scrollIdleTimer: 0,
     isScrubbing: false,
     activePointerId: null,
     digits: [],
@@ -641,6 +642,8 @@
     rulerState.isScrubbing = false;
     isDraggingRuler = false;
     document.documentElement.removeAttribute('data-ruler-scrub');
+    window.clearTimeout(rulerState.scrollIdleTimer);
+    document.documentElement.removeAttribute('data-ruler-scrolling');
     if (rulerState.activePointerId !== null && captureTarget && captureTarget.releasePointerCapture) {
       try {
         captureTarget.releasePointerCapture(rulerState.activePointerId);
@@ -842,7 +845,16 @@
       });
     }
 
-    window.addEventListener('scroll', scheduleUpdate, { passive: true });
+    window.addEventListener('scroll', function () {
+      if (!rulerState.isScrubbing) {
+        document.documentElement.setAttribute('data-ruler-scrolling', 'on');
+        window.clearTimeout(rulerState.scrollIdleTimer);
+        rulerState.scrollIdleTimer = window.setTimeout(function () {
+          document.documentElement.removeAttribute('data-ruler-scrolling');
+        }, 650);
+      }
+      scheduleUpdate();
+    }, { passive: true });
     window.addEventListener('resize', function () {
       updateSectionMarks();
       scheduleUpdate();
