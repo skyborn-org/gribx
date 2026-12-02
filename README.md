@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/index.html">Documentation</a> ·
+  <a href="https://gribx.readthedocs.io/en/latest/">Documentation</a> ·
   <a href="#why-gribx">Why gribx</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#architecture">Architecture</a> ·
