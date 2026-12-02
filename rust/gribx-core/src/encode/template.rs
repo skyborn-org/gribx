@@ -2,18 +2,21 @@
 //! and re-encodes Sections 5/6/7 with updated values and packing.
 
 use crate::bitstream::{u32_be, u64_be};
-use crate::encode::packing::{pack_grib2_sections_5_6_7, PackingSpec};
+use crate::encode::packing::{
+    append_grib2_sections_5_6_7, estimate_sections_5_6_7_len, InputValues, PackingSpec,
+};
 use crate::encode::sections::build_section0;
 use crate::error::EncodeError;
 use crate::grid::parse_grib2_grid;
 
 /// Clone Sections 1, 2 (optional), 3, and 4 from `template` (GRIB2 message bytes)
 /// and re-encode Sections 5, 6, 7 for `values` using `packing`.
-pub fn encode_from_template(
+pub fn encode_from_template<'a>(
     template: &[u8],
-    values: &[f64],
+    values: impl Into<InputValues<'a>>,
     packing: PackingSpec,
 ) -> Result<Vec<u8>, EncodeError> {
+    let values = values.into();
     if template.len() < 20 || &template[0..4] != b"GRIB" {
         return Err(EncodeError::InvalidTemplate {
             msg: "template must start with GRIB magic and be >= 20 bytes".to_string(),
@@ -87,28 +90,24 @@ pub fn encode_from_template(
         });
     }
 
-    let (s5, s6, s7) = pack_grib2_sections_5_6_7(values, packing, grid.ni, grid.nj)?;
-    let out_len = 16
+    let cap = 16
         + s1.len()
         + sec2.map_or(0, |s| s.len())
         + s3.len()
         + s4.len()
-        + s5.len()
-        + s6.len()
-        + s7.len()
+        + estimate_sections_5_6_7_len(values.len(), packing)
         + 4;
-
-    let mut out = Vec::with_capacity(out_len);
-    out.extend_from_slice(&build_section0(discipline, out_len as u64));
+    let mut out = Vec::with_capacity(cap);
+    out.resize(16, 0);
     out.extend_from_slice(s1);
     if let Some(s2) = sec2 {
         out.extend_from_slice(s2);
     }
     out.extend_from_slice(s3);
     out.extend_from_slice(s4);
-    out.extend_from_slice(&s5);
-    out.extend_from_slice(&s6);
-    out.extend_from_slice(&s7);
+    append_grib2_sections_5_6_7(&mut out, values, packing, grid.ni, grid.nj)?;
     out.extend_from_slice(b"7777");
+    let total_out_len = out.len() as u64;
+    out[0..16].copy_from_slice(&build_section0(discipline, total_out_len));
     Ok(out)
 }

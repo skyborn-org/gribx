@@ -262,8 +262,8 @@ pre {
 }
 
 .brand-cell img {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
 }
 
 .topbar-nav {
@@ -447,10 +447,10 @@ pre {
 
 /* Hero specifics */
 .hero-emblem {
-  width: 96px;
-  height: 96px;
-  margin-bottom: 24px;
-  filter: drop-shadow(0 10px 20px rgba(0, 0, 0, 0.22));
+  width: 128px;
+  height: 128px;
+  margin-bottom: 26px;
+  filter: drop-shadow(0 12px 24px rgba(0, 0, 0, 0.22));
 }
 
 .hero-tag {
@@ -846,11 +846,45 @@ pre {
    ========================================================================== */
 
 .scroll-ruler,
-.ruler-labels {
+.ruler-labels,
+.ruler-scrub-backdrop {
   display: none;
 }
 
+html[data-ruler-scrub="on"] {
+  scroll-behavior: auto !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  cursor: ns-resize !important;
+}
+
 @media (min-width: 1024px) {
+  .ruler-scrub-backdrop {
+    display: block;
+    position: fixed;
+    top: var(--topbar-h);
+    right: 0;
+    bottom: 0;
+    width: 276px;
+    z-index: 44;
+    pointer-events: none;
+    opacity: 0;
+    background: color-mix(in srgb, var(--bg-raised) 90%, transparent);
+    backdrop-filter: blur(18px) saturate(165%);
+    -webkit-backdrop-filter: blur(18px) saturate(165%);
+    border-left: 1px solid var(--line);
+    box-shadow: -18px 0 42px rgba(16, 16, 20, 0.08);
+    transition: opacity 180ms ease;
+  }
+
+  [data-theme="dark"] .ruler-scrub-backdrop {
+    box-shadow: -18px 0 42px rgba(0, 0, 0, 0.45);
+  }
+
+  html[data-ruler-scrub="on"] .ruler-scrub-backdrop {
+    opacity: 1;
+  }
+
   .scroll-ruler {
     display: block;
     position: fixed;
@@ -889,6 +923,14 @@ pre {
     );
   }
 
+  html[data-ruler-scrub="on"] .scroll-ruler {
+    background: transparent;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    mask-image: none;
+    -webkit-mask-image: none;
+  }
+
   .ruler-track {
     position: relative;
     width: 100%;
@@ -900,10 +942,14 @@ pre {
     position: absolute;
     left: 0;
     right: 0;
-    background: color-mix(in srgb, var(--accent) 7%, transparent);
-    border-top: 1px solid color-mix(in srgb, var(--accent) 18%, transparent);
-    border-bottom: 1px solid color-mix(in srgb, var(--accent) 18%, transparent);
+    background: color-mix(in srgb, var(--ink) 11%, transparent);
+    border-top: 1px solid var(--line-strong);
+    border-bottom: 1px solid var(--line-strong);
     pointer-events: none;
+  }
+
+  html[data-ruler-scrub="on"] .ruler-viewport-band {
+    background: color-mix(in srgb, var(--ink) 13%, transparent);
   }
 
   .ruler-tape {
@@ -918,6 +964,7 @@ pre {
   .ruler-tick {
     position: absolute;
     right: 0;
+    top: calc(var(--i, 0) * var(--ruler-step, 64px));
     height: 1px;
     background: var(--line);
   }
@@ -934,7 +981,7 @@ pre {
   .ruler-tick-num {
     position: absolute;
     right: 24px;
-    top: -6px;
+    top: -5px;
     font-family: var(--font-mono);
     font-size: 9px;
     line-height: 1;
@@ -942,13 +989,40 @@ pre {
     font-variant-numeric: tabular-nums;
   }
 
+  html[data-ruler-scrub="on"] .ruler-tick-num {
+    color: var(--muted);
+  }
+
   .ruler-section-mark {
     position: absolute;
     right: 0;
+    top: calc(var(--prog, 0) * 100 * var(--ruler-step, 64px));
     width: 28px;
     height: 3px;
     background: var(--ink-strong);
     transform: translateY(-1px);
+    transition: opacity 140ms ease;
+  }
+
+  html[data-ruler-scrub="on"] .ruler-section-mark {
+    opacity: 0;
+  }
+
+  .ruler-scrub-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 3px;
+    background: var(--ink-strong);
+    pointer-events: none;
+    z-index: 5;
+    opacity: 0;
+    transform: translateY(-1.5px);
+    transition: opacity 140ms ease;
+  }
+
+  html[data-ruler-scrub="on"] .ruler-scrub-bar {
+    opacity: 1;
   }
 
   .ruler-needle {
@@ -980,6 +1054,10 @@ pre {
     font-variant-numeric: tabular-nums;
   }
 
+  html[data-ruler-scrub="on"] .ruler-odometer {
+    background: transparent;
+  }
+
   .odo-digit {
     display: inline-block;
     height: 12px;
@@ -1007,7 +1085,7 @@ pre {
     top: calc(var(--topbar-h) + 8px);
     right: 64px;
     bottom: 14px;
-    z-index: 45;
+    z-index: 46;
     pointer-events: none;
   }
 
@@ -1024,7 +1102,7 @@ pre {
     transform-origin: right center;
     transform: scale(0.55);
     margin: -3px 0;
-    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms ease, margin 200ms ease;
+    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms ease, opacity 160ms ease, margin 180ms ease;
     white-space: nowrap;
   }
 
@@ -1041,6 +1119,33 @@ pre {
 
   .ruler-anchor.is-split-bottom {
     margin-top: auto;
+  }
+
+  html[data-ruler-scrub="on"] .ruler-labels {
+    inset: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    display: block;
+  }
+
+  html[data-ruler-scrub="on"] .ruler-anchor {
+    position: fixed;
+    right: 74px;
+    top: var(--scrub-y, 50vh);
+    transform: translateY(-50%) scale(0.75);
+    margin: 0;
+    font-size: 24px;
+    color: var(--ink);
+    opacity: 0.78;
+    text-shadow: 0 0 8px var(--bg-raised), 0 0 16px var(--bg-raised);
+  }
+
+  html[data-ruler-scrub="on"] .ruler-anchor.is-active {
+    transform: translateY(-50%) scale(0.84);
+    color: var(--ink-strong);
+    opacity: 1;
+    margin: 0;
   }
 }
 

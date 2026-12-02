@@ -25,7 +25,7 @@
       'nav.formats': 'FORMATS',
       'nav.getit': 'GET IT',
       'eye.gribx': '01 / GRIBX',
-      'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.1.0',
+      'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.1.1',
       'hero.title': 'Weather data, <span class="accent">decoded &amp; written</span> in pure Rust.',
       'hero.sub': 'Read GRIB1 and GRIB2 directly into NumPy and xarray, or write datasets back to GRIB2 with gribx.to_grib—with zero C library installs and zero .idx files.',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
@@ -96,7 +96,7 @@
       'nav.formats': '格式支持',
       'nav.getit': '快速安装',
       'eye.gribx': '01 / GRIBX',
-      'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.1.0',
+      'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.1.1',
       'hero.title': '气象栅格数据，<span class="accent">纯 Rust 原生读写</span>。',
       'hero.sub': '无需安装任何 C 库与 .idx 索引文件，纯 Rust 直接将 GRIB1/GRIB2 解码至 NumPy 与 xarray，并通过 gribx.to_grib 原生写出 GRIB2。',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
@@ -371,10 +371,17 @@
      ======================================================================== */
 
   var rulerState = {
-    pxPerPct: 68,
+    normalPxPerPct: 64,
+    currentPxPerPct: 64,
+    targetPxPerPct: 64,
     pad: 14,
+    topbarH: 48,
+    zoomRaf: 0,
+    isScrubbing: false,
+    activePointerId: null,
     digits: [],
     sectionMarks: [],
+    sectionProgs: [],
     anchorBtns: []
   };
 
@@ -425,14 +432,14 @@
     tape.innerHTML = '';
     rulerState.sectionMarks = [];
 
-    var pxPerPct = rulerState.pxPerPct;
-    tape.style.height = (100 * pxPerPct + 40) + 'px';
+    tape.style.setProperty('--ruler-step', rulerState.currentPxPerPct.toFixed(3) + 'px');
+    tape.style.height = (100 * rulerState.currentPxPerPct + 40) + 'px';
 
     for (var i = 0; i <= 100; i++) {
       var isMajor = i % 5 === 0;
       var tick = document.createElement('div');
       tick.className = 'ruler-tick ' + (isMajor ? 'ruler-tick--major' : 'ruler-tick--minor');
-      tick.style.top = (i * pxPerPct) + 'px';
+      tick.style.setProperty('--i', String(i));
 
       if (isMajor) {
         var num = document.createElement('span');
@@ -466,11 +473,49 @@
         btn.className = 'ruler-anchor';
         btn.setAttribute('data-section-target', sec.id);
         btn.textContent = state.lang === 'zh' ? sec.zh : sec.en;
-        btn.addEventListener('click', function () {
-          var target = document.getElementById(sec.id);
-          if (target) {
-            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        btn.addEventListener('pointerdown', function (e) {
+          if (e.button !== 0) {
+            return;
           }
+          e.preventDefault();
+          var startY = e.clientY;
+          var promoted = false;
+          var rulerEl = document.getElementById('scroll-ruler');
+          var holdTimer = window.setTimeout(function () {
+            promoted = true;
+            enterScrubMode(e.pointerId, rulerEl || btn);
+            scrollFromPointer(startY);
+          }, 180);
+
+          function onMove(ev) {
+            if (!promoted && Math.abs(ev.clientY - startY) >= 5) {
+              promoted = true;
+              window.clearTimeout(holdTimer);
+              enterScrubMode(ev.pointerId, rulerEl || btn);
+            }
+            if (promoted) {
+              scrollFromPointer(ev.clientY);
+            }
+          }
+
+          function onUp() {
+            window.clearTimeout(holdTimer);
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onUp);
+            if (promoted) {
+              exitScrubMode();
+            } else {
+              var target = document.getElementById(sec.id);
+              if (target) {
+                target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              }
+            }
+          }
+
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+          window.addEventListener('pointercancel', onUp);
         });
         container.appendChild(btn);
         rulerState.anchorBtns.push(btn);
@@ -492,15 +537,33 @@
   function updateSectionMarks() {
     var maxScroll = getMaxScroll();
     var offset = 84; // sticky topbar (48) + eyebrow (36)
+    var track = document.getElementById('ruler-track');
+    var trackH = (track && track.clientHeight) || Math.max(240, window.innerHeight - rulerState.topbarH);
+    var pad = rulerState.pad;
+    var usable = Math.max(1, trackH - 2 * pad);
+    var minY = rulerState.topbarH + 20;
+    var maxY = window.innerHeight - 20;
+    var lastY = minY - 28;
+
+    rulerState.sectionProgs = [];
     for (var i = 0; i < SECTIONS.length; i++) {
       var el = document.getElementById(SECTIONS[i].id);
       var mark = rulerState.sectionMarks[i];
+      var btn = rulerState.anchorBtns[i];
       if (!el || !mark) {
         continue;
       }
       var top = el.getBoundingClientRect().top + window.scrollY - (i === 0 ? 48 : offset);
       var prog = Math.max(0, Math.min(1, top / maxScroll));
-      mark.style.top = (prog * 100 * rulerState.pxPerPct) + 'px';
+      rulerState.sectionProgs[i] = prog;
+      mark.style.setProperty('--prog', prog.toFixed(6));
+
+      if (btn) {
+        var rawY = rulerState.topbarH + pad + prog * usable;
+        var y = Math.max(minY, Math.max(lastY + 28, Math.min(maxY, rawY)));
+        lastY = y;
+        btn.style.setProperty('--scrub-y', y.toFixed(1) + 'px');
+      }
     }
   }
 
@@ -532,6 +595,63 @@
     }
   }
 
+  function getOverviewPxPerPct() {
+    var track = document.getElementById('ruler-track');
+    var H = (track && track.clientHeight) || Math.max(240, window.innerHeight - rulerState.topbarH);
+    return Math.max(2, (H - 2 * rulerState.pad) / 100);
+  }
+
+  function stepRulerZoom() {
+    rulerState.zoomRaf = 0;
+    rulerState.targetPxPerPct = rulerState.isScrubbing
+      ? getOverviewPxPerPct()
+      : rulerState.normalPxPerPct;
+    var diff = rulerState.targetPxPerPct - rulerState.currentPxPerPct;
+    if (Math.abs(diff) < 0.08) {
+      rulerState.currentPxPerPct = rulerState.targetPxPerPct;
+    } else {
+      rulerState.currentPxPerPct += diff * 0.42;
+      rulerState.zoomRaf = window.requestAnimationFrame(stepRulerZoom);
+    }
+    updateRuler();
+  }
+
+  function enterScrubMode(pointerId, captureTarget) {
+    if (!rulerState.isScrubbing) {
+      rulerState.isScrubbing = true;
+      isDraggingRuler = true;
+      document.documentElement.setAttribute('data-ruler-scrub', 'on');
+      updateSectionMarks();
+    }
+    if (pointerId !== undefined && captureTarget && captureTarget.setPointerCapture) {
+      rulerState.activePointerId = pointerId;
+      try {
+        captureTarget.setPointerCapture(pointerId);
+      } catch (err) {}
+    }
+    if (!rulerState.zoomRaf) {
+      rulerState.zoomRaf = window.requestAnimationFrame(stepRulerZoom);
+    }
+  }
+
+  function exitScrubMode(captureTarget) {
+    if (!rulerState.isScrubbing && !isDraggingRuler) {
+      return;
+    }
+    rulerState.isScrubbing = false;
+    isDraggingRuler = false;
+    document.documentElement.removeAttribute('data-ruler-scrub');
+    if (rulerState.activePointerId !== null && captureTarget && captureTarget.releasePointerCapture) {
+      try {
+        captureTarget.releasePointerCapture(rulerState.activePointerId);
+      } catch (err) {}
+    }
+    rulerState.activePointerId = null;
+    if (!rulerState.zoomRaf) {
+      rulerState.zoomRaf = window.requestAnimationFrame(stepRulerZoom);
+    }
+  }
+
   function updateRuler() {
     var isDesktop = desktopMQ ? desktopMQ.matches : window.innerWidth >= 1024;
     document.documentElement.setAttribute('data-ruler', isDesktop ? 'on' : 'off');
@@ -542,6 +662,7 @@
     var track = document.getElementById('ruler-track');
     var tape = document.getElementById('ruler-tape');
     var needle = document.getElementById('ruler-needle');
+    var scrubBar = document.getElementById('ruler-scrub-bar');
     var band = document.getElementById('ruler-viewport-band');
     var rulerEl = document.getElementById('scroll-ruler');
     if (!track || !tape || !needle || !band || !rulerEl) {
@@ -550,17 +671,31 @@
 
     var H = track.clientHeight || 600;
     var pad = rulerState.pad;
+    var usable = Math.max(1, H - 2 * pad);
     var maxScroll = getMaxScroll();
     var progress = Math.max(0, Math.min(1, window.scrollY / maxScroll));
-    var needleY = pad + progress * Math.max(1, H - 2 * pad);
-    var tapeY = needleY - progress * 100 * rulerState.pxPerPct;
+    var pxPerPct = rulerState.currentPxPerPct;
+    var needleY = pad + progress * usable;
+    var tapeY = needleY - progress * 100 * pxPerPct;
 
+    tape.style.setProperty('--ruler-step', pxPerPct.toFixed(3) + 'px');
+    tape.style.height = (100 * pxPerPct + 40).toFixed(1) + 'px';
     tape.style.transform = 'translateY(' + tapeY.toFixed(2) + 'px)';
-    needle.style.top = needleY.toFixed(2) + 'px';
+
+    if (scrubBar) {
+      scrubBar.style.top = needleY.toFixed(2) + 'px';
+    }
+    needle.style.top = (needleY + (rulerState.isScrubbing ? 2 : 0)).toFixed(2) + 'px';
 
     var docH = Math.max(window.innerHeight, document.documentElement.scrollHeight);
-    var bandH = Math.max(24, Math.min(H * 0.45, (window.innerHeight / docH) * H));
-    var bandTop = Math.max(0, Math.min(H - bandH, needleY - bandH * 0.5));
+    var bandH = Math.max(22, Math.min(H * 0.45, (window.innerHeight / docH) * (100 * pxPerPct)));
+    var bandTop;
+    if (rulerState.isScrubbing) {
+      bandTop = pad + (window.scrollY / docH) * (100 * pxPerPct);
+    } else {
+      bandTop = Math.max(0, Math.min(H - bandH, needleY - bandH * 0.5));
+    }
+    bandTop = Math.max(0, Math.min(H - bandH, bandTop));
     band.style.top = bandTop.toFixed(1) + 'px';
     band.style.height = bandH.toFixed(1) + 'px';
 
@@ -584,6 +719,7 @@
       top: rel * getMaxScroll(),
       behavior: 'auto'
     });
+    updateRuler();
   }
 
   function bindRulerEvents() {
@@ -593,12 +729,11 @@
     }
 
     rulerEl.addEventListener('pointerdown', function (e) {
-      isDraggingRuler = true;
-      if (rulerEl.setPointerCapture) {
-        try {
-          rulerEl.setPointerCapture(e.pointerId);
-        } catch (err) {}
+      if (e.button !== 0) {
+        return;
       }
+      e.preventDefault();
+      enterScrubMode(e.pointerId, rulerEl);
       scrollFromPointer(e.clientY);
     });
 
@@ -608,20 +743,14 @@
       }
     });
 
-    function stopDrag(e) {
-      if (!isDraggingRuler) {
-        return;
-      }
-      isDraggingRuler = false;
-      if (rulerEl.releasePointerCapture) {
-        try {
-          rulerEl.releasePointerCapture(e.pointerId);
-        } catch (err) {}
-      }
+    function stopDrag() {
+      exitScrubMode(rulerEl);
     }
 
     rulerEl.addEventListener('pointerup', stopDrag);
     rulerEl.addEventListener('pointercancel', stopDrag);
+    window.addEventListener('pointerup', stopDrag);
+    window.addEventListener('blur', stopDrag);
 
     rulerEl.addEventListener('keydown', function (e) {
       var step = 0;

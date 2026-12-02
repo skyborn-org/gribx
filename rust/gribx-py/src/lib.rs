@@ -15,14 +15,15 @@ use pyo3::create_exception;
 use pyo3::exceptions::{PyIOError, PyIndexError, PyNotImplementedError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyBytesMethods, PyDict, PyList, PyString, PyTuple};
 
 use gribx_core::{
     build_grid_coordinates, decode_batch_f32_managed, decode_batch_f64_managed, decode_submessage,
-    encode_from_template, encode_grib2_batch, encode_grib2_message, encode_surface_level,
-    probe_file, step_type_to_stat_proc, DecodeError, DecodeOptions, EncodeError, EncodeJob,
-    EnsembleSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec, OutputSlice,
-    PackingSpec, StatisticalSpec, SubmessageMeta, SubmessageRef,
+    encode_and_write_grib2_wavefront, encode_from_template, encode_grib2_message,
+    encode_surface_level, probe_file, step_type_to_stat_proc, DecodeError, DecodeOptions,
+    EncodeError, EncodeJob, EnsembleSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo,
+    GridSpec, InputValues, OutputSlice, PackingSpec, StatisticalSpec, SubmessageMeta,
+    SubmessageRef, DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 use gribx_registry::{
     resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface, Grib1Fields, Grib2Fields,
@@ -2503,6 +2504,121 @@ fn lookup_grib2_param<'py>(
     Ok(Some(d))
 }
 
+enum SendValues {
+    BorrowedF32 { ptr: *const f32, len: usize },
+    BorrowedF64 { ptr: *const f64, len: usize },
+    OwnedF32(Vec<f32>),
+    OwnedF64(Vec<f64>),
+}
+
+// SAFETY: Borrowed pointers point to Python NumPy/byte buffers pinned in `_owners`
+// outside `py.detach(...)` for the entire duration of the Rust encode call.
+unsafe impl Send for SendValues {}
+// SAFETY: Read-only slice access across Rayon worker threads while `_owners` stays pinned.
+unsafe impl Sync for SendValues {}
+
+impl SendValues {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::BorrowedF32 { len, .. } | Self::BorrowedF64 { len, .. } => *len,
+            Self::OwnedF32(v) => v.len(),
+            Self::OwnedF64(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    unsafe fn as_input_values(&self) -> InputValues<'_> {
+        match self {
+            Self::BorrowedF32 { ptr, len } => {
+                if *len == 0 {
+                    InputValues::F32(&[])
+                } else {
+                    InputValues::F32(unsafe { std::slice::from_raw_parts(*ptr, *len) })
+                }
+            }
+            Self::BorrowedF64 { ptr, len } => {
+                if *len == 0 {
+                    InputValues::F64(&[])
+                } else {
+                    InputValues::F64(unsafe { std::slice::from_raw_parts(*ptr, *len) })
+                }
+            }
+            Self::OwnedF32(v) => InputValues::F32(v.as_slice()),
+            Self::OwnedF64(v) => InputValues::F64(v.as_slice()),
+        }
+    }
+}
+
+enum SendBytes {
+    Borrowed { ptr: *const u8, len: usize },
+    Owned(Vec<u8>),
+}
+
+// SAFETY: Borrowed pointers stay pinned in `_owners` outside `py.detach(...)`.
+unsafe impl Send for SendBytes {}
+// SAFETY: Read-only slice access across Rayon worker threads.
+unsafe impl Sync for SendBytes {}
+
+impl SendBytes {
+    #[inline]
+    unsafe fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed { ptr, len } => {
+                if *len == 0 {
+                    &[]
+                } else {
+                    unsafe { std::slice::from_raw_parts(*ptr, *len) }
+                }
+            }
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+fn extract_input_values<'py>(
+    obj: &Bound<'py, PyAny>,
+    owners: &mut Vec<Py<PyAny>>,
+) -> PyResult<SendValues> {
+    if let Ok(arr32) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
+        if let Ok(sl) = arr32.as_slice() {
+            let ptr = sl.as_ptr();
+            let len = sl.len();
+            owners.push(obj.clone().unbind());
+            return Ok(SendValues::BorrowedF32 { ptr, len });
+        }
+        return Ok(SendValues::OwnedF32(
+            arr32.as_array().iter().copied().collect(),
+        ));
+    }
+    if let Ok(arr64) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
+        if let Ok(sl) = arr64.as_slice() {
+            let ptr = sl.as_ptr();
+            let len = sl.len();
+            owners.push(obj.clone().unbind());
+            return Ok(SendValues::BorrowedF64 { ptr, len });
+        }
+        return Ok(SendValues::OwnedF64(
+            arr64.as_array().iter().copied().collect(),
+        ));
+    }
+    Ok(SendValues::OwnedF64(obj.extract::<Vec<f64>>()?))
+}
+
+fn extract_bytes_slice<'py>(
+    obj: &Bound<'py, PyAny>,
+    owners: &mut Vec<Py<PyAny>>,
+) -> PyResult<SendBytes> {
+    if let Ok(py_bytes) = obj.cast::<PyBytes>() {
+        let sl = py_bytes.as_bytes();
+        let ptr = sl.as_ptr();
+        let len = sl.len();
+        owners.push(obj.clone().unbind());
+        return Ok(SendBytes::Borrowed { ptr, len });
+    }
+    Ok(SendBytes::Owned(obj.extract::<Vec<u8>>()?))
+}
+
 #[pyfunction]
 #[pyo3(
     name = "encode_grib2_message",
@@ -2517,30 +2633,37 @@ fn encode_grib2_message_py<'py>(
     bits_per_value: u8,
     decimal_scale_factor: i16,
     precision: u8,
-    template: Option<Vec<u8>>,
+    template: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let vals = extract_f64_values(values)?;
+    let mut owners: Vec<Py<PyAny>> = Vec::with_capacity(2);
+    let send_vals = extract_input_values(values, &mut owners)?;
     let pack_spec = parse_packing_spec(packing, bits_per_value, decimal_scale_factor, precision)?;
-    let bytes = if let Some(tmpl) = template {
-        py.detach(move || encode_from_template(&tmpl, &vals, pack_spec))
-            .map_err(encode_err_to_py)?
+    let bytes = if let Some(tmpl_obj) = template {
+        let send_tmpl = extract_bytes_slice(tmpl_obj, &mut owners)?;
+        py.detach(move || unsafe {
+            encode_from_template(send_tmpl.as_slice(), send_vals.as_input_values(), pack_spec)
+        })
+        .map_err(encode_err_to_py)?
     } else {
-        let spec = parse_grib2_encode_spec(meta.as_ref(), vals.len())?;
-        py.detach(move || encode_grib2_message(&vals, &spec, pack_spec))
-            .map_err(encode_err_to_py)?
+        let spec = parse_grib2_encode_spec(meta.as_ref(), send_vals.len())?;
+        py.detach(move || unsafe {
+            encode_grib2_message(send_vals.as_input_values(), &spec, pack_spec)
+        })
+        .map_err(encode_err_to_py)?
     };
+    drop(owners);
     Ok(PyBytes::new(py, &bytes))
 }
 
 enum OwnedEncodeJob {
     FromSpec {
-        values: Vec<f64>,
+        values: SendValues,
         spec: Grib2EncodeSpec,
         packing: PackingSpec,
     },
     FromTemplate {
-        template: Vec<u8>,
-        values: Vec<f64>,
+        template: SendBytes,
+        values: SendValues,
         packing: PackingSpec,
     },
 }
@@ -2563,6 +2686,7 @@ fn write_grib2_messages<'py>(
         }
     };
 
+    let mut owners: Vec<Py<PyAny>> = Vec::new();
     let mut owned_jobs = Vec::new();
     for item_res in messages.try_iter()? {
         let item = item_res?;
@@ -2577,7 +2701,7 @@ fn write_grib2_messages<'py>(
                 tup.len()
             )));
         }
-        let values = extract_f64_values(&tup.get_item(0)?)?;
+        let values = extract_input_values(&tup.get_item(0)?, &mut owners)?;
         let meta_obj = tup.get_item(1)?;
         let meta_dict: Option<Bound<'_, PyDict>> = if meta_obj.is_none() {
             None
@@ -2589,10 +2713,10 @@ fn write_grib2_messages<'py>(
         let dec_scale: i16 = tup.get_item(4)?.extract()?;
         let precision: u8 = tup.get_item(5)?.extract()?;
         let tmpl_obj = tup.get_item(6)?;
-        let template: Option<Vec<u8>> = if tmpl_obj.is_none() {
+        let template: Option<SendBytes> = if tmpl_obj.is_none() {
             None
         } else {
-            Some(tmpl_obj.extract()?)
+            Some(extract_bytes_slice(&tmpl_obj, &mut owners)?)
         };
 
         let pack_spec = parse_packing_spec(&packing_str, bpv, dec_scale, precision)?;
@@ -2623,7 +2747,7 @@ fn write_grib2_messages<'py>(
                         spec,
                         packing,
                     } => EncodeJob::FromSpec {
-                        values,
+                        values: unsafe { values.as_input_values() },
                         spec,
                         packing: *packing,
                     },
@@ -2632,13 +2756,12 @@ fn write_grib2_messages<'py>(
                         values,
                         packing,
                     } => EncodeJob::FromTemplate {
-                        template,
-                        values,
+                        template: unsafe { template.as_slice() },
+                        values: unsafe { values.as_input_values() },
                         packing: *packing,
                     },
                 })
                 .collect();
-            let encoded = encode_grib2_batch(&jobs)?;
             let file = OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -2649,15 +2772,13 @@ fn write_grib2_messages<'py>(
                     path: path_display.clone(),
                     source,
                 })?;
-            let mut writer = BufWriter::new(file);
-            let mut written = 0usize;
-            for msg in &encoded {
-                writer.write_all(msg).map_err(|source| EncodeError::Io {
-                    path: path_display.clone(),
-                    source,
-                })?;
-                written += msg.len();
-            }
+            let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+            let written = encode_and_write_grib2_wavefront(
+                &jobs,
+                &mut writer,
+                DEFAULT_WRITE_WAVEFRONT_BYTES,
+                &path_display,
+            )?;
             writer.flush().map_err(|source| EncodeError::Io {
                 path: path_display.clone(),
                 source,
@@ -2666,6 +2787,7 @@ fn write_grib2_messages<'py>(
         })
         .map_err(encode_err_to_py)?;
 
+    drop(owners);
     Ok(total_bytes)
 }
 
