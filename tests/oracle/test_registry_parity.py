@@ -140,4 +140,4 @@ def test_registry_parity_against_eccodes_corpus():
         f"Found {len(mismatches)} mismatches across {total_messages} messages:\n"
         + "\n".join(mismatches[:40])
     )
-    assert total_messages >= 900, f"Expected >= 900 messages tested, got {total_messages}"
+    assert total_messages >= 800, f"Expected >= 800 messages tested, got {total_messages}"

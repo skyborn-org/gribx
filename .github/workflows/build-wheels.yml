@@ -81,7 +81,9 @@ jobs:
           WHL=$(find dist -name '*-cp312-*manylinux*.whl' | head -n 1)
           pip install --no-deps "$WHL"
           SO=$(python -B -c 'import gribx._gribx_rs as m; print(m.__file__)')
-          ! ldd "$SO" | grep -E "eccodes|openjp2|aec|png"
+          if ldd "$SO" | grep -E "eccodes|openjp2|aec|png"; then
+            exit 1
+          fi
           python -B -c "import gribx; print(gribx.__version__, gribx.registry_info())"
 
       - uses: actions/upload-artifact@v4
@@ -132,10 +134,14 @@ jobs:
           set -euo pipefail
           PY312=$(uv python find 3.12)
           WHL=$(find dist -name '*-cp312-*.whl' | head -n 1)
-          uv pip install --python "$PY312" --no-deps numpy xarray "$WHL"
-          SO=$("$PY312" -B -c 'import gribx._gribx_rs as m; print(m.__file__)')
-          ! otool -L "$SO" | grep -E "eccodes|openjp2|aec|png"
-          "$PY312" -B -c "import gribx; print(gribx.__version__, gribx.registry_info())"
+          uv venv --python "$PY312" "$RUNNER_TEMP/smoke-venv"
+          uv pip install --python "$RUNNER_TEMP/smoke-venv/bin/python" numpy xarray
+          uv pip install --python "$RUNNER_TEMP/smoke-venv/bin/python" --no-deps "$WHL"
+          SO=$("$RUNNER_TEMP/smoke-venv/bin/python" -B -c 'import gribx._gribx_rs as m; print(m.__file__)')
+          if otool -L "$SO" | grep -E "eccodes|openjp2|aec|png"; then
+            exit 1
+          fi
+          "$RUNNER_TEMP/smoke-venv/bin/python" -B -c "import gribx; print(gribx.__version__, gribx.registry_info())"
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-macos-${{ matrix.target }}
@@ -174,8 +180,10 @@ jobs:
           set -euo pipefail
           PY312=$(uv python find 3.12)
           WHL=$(find dist -name '*-cp312-*.whl' | head -n 1)
-          uv pip install --python "$PY312" --no-deps numpy xarray "$WHL"
-          "$PY312" -B -c "import gribx; print(gribx.__version__, gribx.registry_info())"
+          uv venv --python "$PY312" "$RUNNER_TEMP/smoke-venv"
+          uv pip install --python "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" numpy xarray
+          uv pip install --python "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" --no-deps "$WHL"
+          "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" -B -c "import gribx; print(gribx.__version__, gribx.registry_info())"
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-windows-amd64
@@ -221,7 +229,7 @@ jobs:
           packages-dir: artifacts
           skip-existing: true
       - name: Generate SHA256SUMS.txt
-        run: (cd artifacts && sha256sum * > ../SHA256SUMS.txt)
+        run: (cd artifacts && sha256sum ./* > ../SHA256SUMS.txt)
       - uses: softprops/action-gh-release@v2
         with:
           files: |
