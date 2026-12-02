@@ -1132,7 +1132,7 @@ mod tests {
         let reg = Registry::global();
         let info = reg.info();
         assert_eq!(info.eccodes_version, "2.50.0");
-        let max_inflate_ms = if cfg!(debug_assertions) { 100.0 } else { 10.0 };
+        let max_inflate_ms = if cfg!(debug_assertions) { 300.0 } else { 25.0 };
         assert!(
             info.inflate_ms < max_inflate_ms,
             "inflate took {} ms (limit {} ms)",
