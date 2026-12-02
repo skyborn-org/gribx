@@ -20,7 +20,7 @@ gribx-registry = { path = "rust/gribx-registry" }
 gribx-core = { path = "rust/gribx-core" }
 
 thiserror = "2"
-zstd = "0.13"
+zstd = "0.14"
 memmap2 = "0.9"
 md-5 = "0.10"
 rayon = "1.12"
