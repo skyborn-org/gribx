@@ -6,11 +6,15 @@ pub mod packing;
 pub mod sections;
 pub mod template;
 
+use std::io::Write;
+use std::ops::Range;
+use std::sync::mpsc;
+
 use rayon::prelude::*;
 
 pub use packing::{
-    build_section6, encode_signed1, encode_signed2, encode_signed4, pack_grib2_sections_5_6_7,
-    BitWriter, PackingSpec,
+    append_grib2_sections_5_6_7, build_section6, encode_signed1, encode_signed2, encode_signed4,
+    estimate_sections_5_6_7_len, pack_grib2_sections_5_6_7, BitWriter, InputValues, PackingSpec,
 };
 pub use sections::{
     build_section0, build_section1, build_section3, build_section4, encode_surface_level,
@@ -20,12 +24,16 @@ pub use template::encode_from_template;
 
 use crate::error::EncodeError;
 
+/// Default bounded output wavefront size (48 MiB) for pipelined GRIB2 writing.
+pub const DEFAULT_WRITE_WAVEFRONT_BYTES: usize = 48 * 1024 * 1024;
+
 /// Encode a single GRIB2 message from `values`, `spec`, and `packing`.
-pub fn encode_grib2_message(
-    values: &[f64],
+pub fn encode_grib2_message<'a>(
+    values: impl Into<InputValues<'a>>,
     spec: &Grib2EncodeSpec,
     packing: PackingSpec,
 ) -> Result<Vec<u8>, EncodeError> {
+    let values = values.into();
     let (expected_points, ni, nj) = spec.grid.expected_points()?;
     if values.len() != expected_points {
         return Err(EncodeError::GridSizeMismatch {
@@ -37,33 +45,54 @@ pub fn encode_grib2_message(
     let s1 = build_section1(spec);
     let s3 = build_section3(spec)?;
     let s4 = build_section4(spec)?;
-    let (s5, s6, s7) = pack_grib2_sections_5_6_7(values, packing, ni, nj)?;
 
-    let total_len = 16 + s1.len() + s3.len() + s4.len() + s5.len() + s6.len() + s7.len() + 4;
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(&build_section0(spec.discipline, total_len as u64));
+    let cap = 16
+        + s1.len()
+        + s3.len()
+        + s4.len()
+        + estimate_sections_5_6_7_len(values.len(), packing)
+        + 4;
+    let mut out = Vec::with_capacity(cap);
+    out.resize(16, 0);
     out.extend_from_slice(&s1);
     out.extend_from_slice(&s3);
     out.extend_from_slice(&s4);
-    out.extend_from_slice(&s5);
-    out.extend_from_slice(&s6);
-    out.extend_from_slice(&s7);
+    append_grib2_sections_5_6_7(&mut out, values, packing, ni, nj)?;
     out.extend_from_slice(b"7777");
+
+    let total_len = out.len() as u64;
+    out[0..16].copy_from_slice(&build_section0(spec.discipline, total_len));
     Ok(out)
 }
 
-/// One encoding job for [`encode_grib2_batch`].
+/// One encoding job for [`encode_grib2_batch`] and [`encode_and_write_grib2_wavefront`].
 pub enum EncodeJob<'a> {
     FromSpec {
-        values: &'a [f64],
+        values: InputValues<'a>,
         spec: &'a Grib2EncodeSpec,
         packing: PackingSpec,
     },
     FromTemplate {
         template: &'a [u8],
-        values: &'a [f64],
+        values: InputValues<'a>,
         packing: PackingSpec,
     },
+}
+
+#[inline]
+fn estimate_job_output_bytes(job: &EncodeJob<'_>) -> usize {
+    match job {
+        EncodeJob::FromSpec {
+            values,
+            spec,
+            packing,
+        } => 256 + spec.pv.len() * 4 + estimate_sections_5_6_7_len(values.len(), *packing),
+        EncodeJob::FromTemplate {
+            template,
+            values,
+            packing,
+        } => template.len().min(4096) + 256 + estimate_sections_5_6_7_len(values.len(), *packing),
+    }
 }
 
 /// Encode multiple GRIB2 messages in parallel using Rayon.
@@ -74,12 +103,12 @@ pub fn encode_grib2_batch(jobs: &[EncodeJob<'_>]) -> Result<Vec<Vec<u8>>, Encode
                 values,
                 spec,
                 packing,
-            } => encode_grib2_message(values, spec, *packing),
+            } => encode_grib2_message(*values, spec, *packing),
             EncodeJob::FromTemplate {
                 template,
                 values,
                 packing,
-            } => encode_from_template(template, values, *packing),
+            } => encode_from_template(template, *values, *packing),
         }
     };
 
@@ -88,6 +117,113 @@ pub fn encode_grib2_batch(jobs: &[EncodeJob<'_>]) -> Result<Vec<Vec<u8>>, Encode
     } else {
         jobs.par_iter().map(run_one).collect()
     }
+}
+
+fn plan_wavefront_ranges(jobs: &[EncodeJob<'_>], wavefront_bytes: usize) -> Vec<Range<usize>> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let limit = if wavefront_bytes == 0 {
+        DEFAULT_WRITE_WAVEFRONT_BYTES
+    } else {
+        wavefront_bytes
+    };
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut acc = 0usize;
+    for (i, job) in jobs.iter().enumerate() {
+        let est = estimate_job_output_bytes(job);
+        if i > start && acc.saturating_add(est) > limit {
+            ranges.push(start..i);
+            start = i;
+            acc = est;
+        } else {
+            acc = acc.saturating_add(est);
+        }
+    }
+    ranges.push(start..jobs.len());
+    ranges
+}
+
+/// Encode `jobs` in bounded parallel wavefronts and stream directly into `writer`.
+/// At most two wavefronts (~2x `wavefront_bytes`) stay live in memory at any point.
+pub fn encode_and_write_grib2_wavefront<W: Write + Send>(
+    jobs: &[EncodeJob<'_>],
+    writer: &mut W,
+    wavefront_bytes: usize,
+    path_for_err: &str,
+) -> Result<usize, EncodeError> {
+    let waves = plan_wavefront_ranges(jobs, wavefront_bytes);
+    if waves.is_empty() {
+        writer.flush().map_err(|source| EncodeError::Io {
+            path: path_for_err.to_string(),
+            source,
+        })?;
+        return Ok(0);
+    }
+
+    if waves.len() == 1 {
+        let encoded = encode_grib2_batch(jobs)?;
+        let mut written = 0usize;
+        for msg in &encoded {
+            writer.write_all(msg).map_err(|source| EncodeError::Io {
+                path: path_for_err.to_string(),
+                source,
+            })?;
+            written += msg.len();
+        }
+        writer.flush().map_err(|source| EncodeError::Io {
+            path: path_for_err.to_string(),
+            source,
+        })?;
+        return Ok(written);
+    }
+
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::sync_channel::<Vec<Vec<u8>>>(1);
+        let writer_handle = scope.spawn(move || -> Result<usize, EncodeError> {
+            let mut written = 0usize;
+            while let Ok(msgs) = rx.recv() {
+                for msg in &msgs {
+                    writer.write_all(msg).map_err(|source| EncodeError::Io {
+                        path: path_for_err.to_string(),
+                        source,
+                    })?;
+                    written += msg.len();
+                }
+            }
+            writer.flush().map_err(|source| EncodeError::Io {
+                path: path_for_err.to_string(),
+                source,
+            })?;
+            Ok(written)
+        });
+
+        let mut encode_res: Result<(), EncodeError> = Ok(());
+        for range in waves {
+            match encode_grib2_batch(&jobs[range]) {
+                Ok(msgs) => {
+                    if tx.send(msgs).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    encode_res = Err(e);
+                    break;
+                }
+            }
+        }
+        drop(tx);
+
+        let write_res = match writer_handle.join() {
+            Ok(res) => res,
+            Err(_) => Err(EncodeError::EncodingFailed {
+                msg: "wavefront writer thread panicked".to_string(),
+            }),
+        };
+        encode_res?;
+        write_res
+    })
 }
 
 #[cfg(test)]
@@ -493,7 +629,7 @@ mod tests {
         let jobs: Vec<EncodeJob<'_>> = batch_specs
             .iter()
             .map(|s| EncodeJob::FromSpec {
-                values: &pvals,
+                values: (&pvals).into(),
                 spec: s,
                 packing: PackingSpec::Ieee { precision: 2 },
             })
@@ -518,5 +654,111 @@ mod tests {
             GridCoordinates::Spectral { j: 2, k: 2, m: 2 }
         ));
         assert_eq!(sh_dec, sh_vals);
+    }
+
+    #[test]
+    fn f32_zero_copy_and_wavefront_parity() {
+        let mut spec = Grib2EncodeSpec::default();
+        spec.grid = GridSpec::RegularLl {
+            ni: 8,
+            nj: 4,
+            lat_first: 45.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 35.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+
+        let f32_dense: Vec<f32> = (0..32).map(|i| 250.25_f32 + i as f32 * 0.375).collect();
+        let f64_dense: Vec<f64> = f32_dense.iter().map(|&v| v as f64).collect();
+        let mut f32_nan = f32_dense.clone();
+        f32_nan[5] = f32::NAN;
+        f32_nan[19] = f32::NAN;
+        let f64_nan: Vec<f64> = f32_nan.iter().map(|&v| v as f64).collect();
+
+        for packing in [
+            PackingSpec::Simple {
+                bits_per_value: 8,
+                decimal_scale_factor: 0,
+            },
+            PackingSpec::Simple {
+                bits_per_value: 12,
+                decimal_scale_factor: 1,
+            },
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+            PackingSpec::Simple {
+                bits_per_value: 24,
+                decimal_scale_factor: 2,
+            },
+            PackingSpec::Ieee { precision: 1 },
+            PackingSpec::Ieee { precision: 2 },
+            PackingSpec::Png {
+                bits_per_value: 8,
+                decimal_scale_factor: 0,
+            },
+            PackingSpec::Png {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+            PackingSpec::Png {
+                bits_per_value: 24,
+                decimal_scale_factor: 0,
+            },
+        ] {
+            let msg32 = encode_grib2_message(&f32_dense, &spec, packing).unwrap();
+            let msg64 = encode_grib2_message(&f64_dense, &spec, packing).unwrap();
+            assert_eq!(
+                msg32, msg64,
+                "dense f32 vs f64 encoding mismatch for {packing:?}"
+            );
+
+            let msg32_nan = encode_grib2_message(&f32_nan, &spec, packing).unwrap();
+            let msg64_nan = encode_grib2_message(&f64_nan, &spec, packing).unwrap();
+            assert_eq!(
+                msg32_nan, msg64_nan,
+                "NaN f32 vs f64 encoding mismatch for {packing:?}"
+            );
+        }
+
+        // Verify wavefront streaming (tiny wavefront_bytes=128 forces multiple overlapped waves)
+        let mut specs = Vec::new();
+        for lvl in 0..9 {
+            let mut s = spec.clone();
+            s.scaled_value_of_first_fixed_surface = Some((lvl + 1) * 100);
+            specs.push(s);
+        }
+        let jobs: Vec<EncodeJob<'_>> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| EncodeJob::FromSpec {
+                values: if i % 2 == 0 {
+                    (&f32_dense).into()
+                } else {
+                    (&f64_nan).into()
+                },
+                spec: s,
+                packing: PackingSpec::Simple {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                },
+            })
+            .collect();
+
+        let batch = encode_grib2_batch(&jobs).unwrap();
+        let expected: Vec<u8> = batch.into_iter().flatten().collect();
+
+        let mut streamed = Vec::new();
+        let written = encode_and_write_grib2_wavefront(&jobs, &mut streamed, 128, "mem").unwrap();
+        assert_eq!(written, expected.len());
+        assert_eq!(streamed, expected);
     }
 }

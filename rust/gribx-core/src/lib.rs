@@ -14,9 +14,10 @@ pub use decode::{
     decode_submessage, DecodeOptions,
 };
 pub use encode::{
-    encode_from_template, encode_grib2_batch, encode_grib2_message, encode_signed1, encode_signed2,
-    encode_signed4, encode_surface_level, step_type_to_stat_proc, BitWriter, EncodeJob,
-    EnsembleSpec, Grib2EncodeSpec, GridSpec, PackingSpec, StatisticalSpec,
+    encode_and_write_grib2_wavefront, encode_from_template, encode_grib2_batch,
+    encode_grib2_message, encode_signed1, encode_signed2, encode_signed4, encode_surface_level,
+    step_type_to_stat_proc, BitWriter, EncodeJob, EnsembleSpec, Grib2EncodeSpec, GridSpec,
+    InputValues, PackingSpec, StatisticalSpec, DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 pub use error::{DecodeError, EncodeError, HeaderError};
 pub use grid::{build_grid_coordinates, gaussian_latitudes, GridCoordinates, GridInfo};

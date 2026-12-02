@@ -490,3 +490,120 @@ def test_oracle_reduced_gg_hybrid_ensemble_accum(tmp_path):
     ds_rgg_cf = xr.open_dataset(out_rgg, engine="cfgrib", backend_kwargs={"indexpath": ""}).load()
     assert list(ds_rgg_cf["sp"].attrs["GRIB_pl"]) == pl
     np.testing.assert_allclose(ds_rgg_cf["sp"].values, da_rgg.values, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "packing,kwargs,atol",
+    [
+        ("simple", {"bits_per_value": 16}, 1e-2),
+        ("ieee", {"precision": 1}, 0.0),
+        ("ieee", {"precision": 2}, 0.0),
+        ("png", {"bits_per_value": 16}, 1e-2),
+    ],
+)
+def test_float32_zero_copy_views_and_endianness(tmp_path, packing, kwargs, atol):
+    lats = np.array([40.0, 30.0, 20.0, 10.0], dtype=np.float64)
+    lons = np.array([0.0, 10.0, 20.0, 30.0, 40.0], dtype=np.float64)
+    levels = np.array([1000.0, 850.0, 500.0], dtype=np.float64)
+
+    rng = np.random.default_rng(7)
+    base_f32 = (255.0 + 35.0 * rng.random((3, 4, 5))).astype(np.float32)
+    base_f32[1, 2, 3] = np.float32(np.nan)
+
+    # 1. Native C-contiguous float32 Dataset
+    da_f32 = xr.DataArray(
+        base_f32,
+        dims=("isobaricInhPa", "latitude", "longitude"),
+        coords={"isobaricInhPa": levels, "latitude": lats, "longitude": lons},
+        name="t",
+    )
+    out_c = tmp_path / f"f32_c_{packing}.grib2"
+    gribx.to_grib(da_f32, out_c, no_warn=True, packing=packing, **kwargs)
+
+    ds_rt = xr.open_dataset(out_c, engine="gribx").load()
+    np.testing.assert_allclose(ds_rt["t"].values, base_f32, atol=atol, equal_nan=True)
+
+    # 2. Non-contiguous float32 view (transposed memory layout) & big-endian >f4
+    arr_nc = np.asfortranarray(base_f32[0])
+    assert not arr_nc.flags.c_contiguous
+    raw_nc = gribx.encode_grib2(
+        arr_nc,
+        shortName="t",
+        typeOfLevel="isobaricInhPa",
+        level=1000,
+        gridType="regular_ll",
+        latitudeOfFirstGridPointInDegrees=40.0,
+        latitudeOfLastGridPointInDegrees=10.0,
+        longitudeOfFirstGridPointInDegrees=0.0,
+        longitudeOfLastGridPointInDegrees=40.0,
+        iDirectionIncrementInDegrees=10.0,
+        jDirectionIncrementInDegrees=10.0,
+        packing=packing,
+        **kwargs,
+    )
+    np.testing.assert_allclose(
+        gribx.GribIndex.from_bytes(raw_nc).decode_one(0, dtype="float32").reshape(4, 5),
+        base_f32[0],
+        atol=atol,
+        equal_nan=True,
+    )
+
+    arr_be = base_f32[0].astype(">f4")
+    raw_be = gribx.encode_grib2(
+        arr_be,
+        shortName="t",
+        typeOfLevel="isobaricInhPa",
+        level=1000,
+        gridType="regular_ll",
+        latitudeOfFirstGridPointInDegrees=40.0,
+        latitudeOfLastGridPointInDegrees=10.0,
+        longitudeOfFirstGridPointInDegrees=0.0,
+        longitudeOfLastGridPointInDegrees=40.0,
+        iDirectionIncrementInDegrees=10.0,
+        jDirectionIncrementInDegrees=10.0,
+        packing=packing,
+        **kwargs,
+    )
+    assert raw_be == raw_nc
+
+    try:
+        import eccodes
+    except ImportError:
+        return
+
+    with open(out_c, "rb") as fh:
+        for i in range(3):
+            gid = eccodes.codes_grib_new_from_file(fh)
+            assert gid is not None
+            try:
+                ecc_vals = eccodes.codes_get_values(gid).reshape(4, 5)
+                if kwargs.get("precision") == 1 and packing == "ieee":
+                    mask = ~np.isnan(base_f32[i])
+                    np.testing.assert_allclose(ecc_vals[mask], base_f32[i][mask], atol=1e-5)
+                else:
+                    mask = ~np.isnan(base_f32[i])
+                    np.testing.assert_allclose(ecc_vals[mask], base_f32[i][mask], atol=atol)
+            finally:
+                eccodes.codes_release(gid)
+
+
+def test_wavefront_many_messages_float32(tmp_path):
+    lats = np.linspace(30.0, -30.0, 25, dtype=np.float64)
+    lons = np.linspace(0.0, 90.0, 37, dtype=np.float64)
+    levels = np.arange(110, 0, -1, dtype=np.float64)  # 110 messages (descending pressure)
+
+    rng = np.random.default_rng(99)
+    data = (260.0 + 30.0 * rng.random((110, 25, 37))).astype(np.float32)
+    da = xr.DataArray(
+        data,
+        dims=("isobaricInhPa", "latitude", "longitude"),
+        coords={"isobaricInhPa": levels, "latitude": lats, "longitude": lons},
+        name="t",
+    )
+    out = tmp_path / "wave_110_f32.grib2"
+    gribx.to_grib(da, out, no_warn=True, packing="ieee", precision=1)
+
+    ds = xr.open_dataset(out, engine="gribx").load()
+    assert ds["t"].shape == (110, 25, 37)
+    np.testing.assert_allclose(ds["t"].values, data, atol=0.0)
+

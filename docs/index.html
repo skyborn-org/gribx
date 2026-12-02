@@ -29,7 +29,7 @@
     <div class="rail topbar-inner">
       <div class="topbar-left">
         <a href="#gribx" class="brand-cell" aria-label="gribx home">
-          <img src="assets/gribx-logo.svg" alt="gribx" width="24" height="24" />
+          <img src="assets/gribx-logo.svg" alt="GribX" width="26" height="26" />
         </a>
         <nav class="topbar-nav" aria-label="Primary navigation">
           <a href="#gribx" class="nav-link hud-label is-active" data-section="gribx" data-i18n="nav.gribx">GRIBX</a>
@@ -63,11 +63,11 @@
       <div class="rail">
         <div class="eyebrow-bar">
           <span class="eyebrow-bar__left hud-label" data-i18n="eye.gribx">01 / GRIBX</span>
-          <span class="eyebrow-bar__right hud-label" data-i18n="eye.gribxMeta">PURE RUST · GRIB1 &amp; GRIB2 · V0.1.0</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.gribxMeta">PURE RUST · GRIB1 &amp; GRIB2 · V0.1.1</span>
         </div>
 
         <div class="section-body section-body--hero">
-          <img class="hero-emblem" src="assets/gribx-logo.svg" alt="GribX emblem" width="96" height="96" />
+          <img class="hero-emblem" src="assets/gribx-logo.svg" alt="GribX emblem" width="128" height="128" />
 
           <div class="hero-tag">
             <span class="hero-tag__num hud-label">01</span>
@@ -406,6 +406,7 @@
   </footer>
 
   <!-- Interactive Right-Hand Vertical Scroll Ruler (Desktop >= 1024px) -->
+  <div id="ruler-scrub-backdrop" class="ruler-scrub-backdrop" aria-hidden="true"></div>
   <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
   <div
     id="scroll-ruler"
@@ -421,6 +422,7 @@
     <div id="ruler-track" class="ruler-track">
       <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
       <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
       <div id="ruler-needle" class="ruler-needle">
         <div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div>
       </div>

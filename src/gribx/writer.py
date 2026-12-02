@@ -430,7 +430,9 @@ def _encode_kwargs_from_meta(meta: dict[str, Any]) -> tuple[dict[str, Any], dict
 
 def encode_grib2(values: Any, **meta: Any) -> bytes:
     """Encode a NumPy array and metadata keyword arguments into one raw GRIB2 message."""
-    arr = np.ascontiguousarray(values, dtype=np.float64)
+    raw = np.asarray(values)
+    target_dtype = np.float32 if (raw.dtype.kind == "f" and raw.dtype.itemsize == 4) else np.float64
+    arr = np.ascontiguousarray(raw, dtype=target_dtype)
     clean_meta, enc = _encode_kwargs_from_meta(meta)
     if (
         arr.ndim == 2
@@ -510,7 +512,9 @@ def _build_messages_for_var(
 
     header_dims = tuple(d for d in da.dims if d not in spatial_dims)
     da_ordered = da.transpose(*(header_dims + spatial_dims))
-    arr_np = np.ascontiguousarray(da_ordered.values, dtype=np.float64)
+    raw_vals = np.asarray(da_ordered.values)
+    target_dtype = np.float32 if (raw_vals.dtype.kind == "f" and raw_vals.dtype.itemsize == 4) else np.float64
+    arr_np = np.ascontiguousarray(raw_vals, dtype=target_dtype)
 
     # Pre-extract scalar coordinates not in header_dims
     scalar_time = (
@@ -626,7 +630,11 @@ def _build_messages_for_var(
             msg_meta.update(grib_keys)
 
         slice_arr = arr_np[idx_tuple] if idx_tuple else arr_np
-        values_1d = np.ascontiguousarray(slice_arr, dtype=np.float64).ravel()
+        values_1d = (
+            slice_arr.ravel()
+            if slice_arr.flags.c_contiguous
+            else np.ascontiguousarray(slice_arr, dtype=target_dtype).ravel()
+        )
         messages.append(
             (
                 values_1d,
