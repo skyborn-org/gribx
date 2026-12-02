@@ -66,7 +66,7 @@
     <text x="42" y="300" font-family="'Helvetica Neue', Arial, sans-serif" font-size="19.5" font-weight="bold" fill="#F1F5F9">Bit-Exact Parity (max_abs = 0.0)</text>
     <line x1="42" y1="316" x2="442" y2="316" stroke="#1E293B" stroke-linecap="round"/>
     <circle cx="46.5" cy="342" r="2.5" fill="#FBBF24"/>
-    <text x="58" y="346" font-family="'Helvetica Neue', Arial, sans-serif" font-size="13.5" fill="#CBD5E1">max_abs = 0.0 across 3.63 GiB ERA5 L137</text>
+    <text x="58" y="346" font-family="'Helvetica Neue', Arial, sans-serif" font-size="13.5" fill="#CBD5E1">max_abs = 0.0 across 3.63 GiB GRIB archives</text>
     <circle cx="46.5" cy="370" r="2.5" fill="#FBBF24"/>
     <text x="58" y="374" font-family="'Helvetica Neue', Arial, sans-serif" font-size="13.5" fill="#CBD5E1">GRIB1 + GRIB2 (5.0–5.51) &amp; spectral fields</text>
     <circle cx="46.5" cy="398" r="2.5" fill="#38BDF8"/>

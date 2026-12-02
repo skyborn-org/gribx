@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="494" viewBox="0 0 960 494" role="img" aria-label="ERA5 L137 benchmarks: gribx vs cfgrib wall-clock time and peak RSS">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="494" viewBox="0 0 960 494" role="img" aria-label="GRIB benchmarks: gribx vs cfgrib wall-clock time and peak RSS">
   <!-- Outer archival plate (Light) -->
   <rect x="1" y="1" width="958" height="492" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
   <rect x="1" y="1" width="958" height="38" rx="10" fill="#EFF4F9"/>
@@ -7,7 +7,7 @@
   <line x1="1" y1="39" x2="959" y2="39" stroke="#CBD5E1" stroke-width="1"/>
   <circle cx="22" cy="20" r="4.5" fill="#0D9488"/>
   <circle cx="35" cy="20" r="3" fill="#F59E0B"/>
-  <text x="48" y="24.5" font-family="Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="bold" fill="#0F172A">ERA5 L137 BENCHMARKS · WALL-CLOCK TIME &amp; PEAK RSS</text>
+  <text x="48" y="24.5" font-family="Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="bold" fill="#0F172A">GRIB BENCHMARKS · WALL-CLOCK TIME &amp; PEAK RSS</text>
   <text x="936" y="24.5" text-anchor="end" font-family="Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="bold" fill="#0D4F8B">ZERO .IDX · MAX_ABS = 0.0 · 26 THREADS</text>
 
   <!-- LEFT PANEL: Wall-Clock Time (0–100 s) -->
@@ -29,8 +29,8 @@
   <line x1="263.5" y1="112" x2="263.5" y2="330" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3 3"/>
   <line x1="338" y1="112" x2="338" y2="330" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3 3"/>
 
-  <!-- Group 1: 8h open_datasets (3.63 GiB) -->
-  <text x="40" y="126" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">8h open_datasets (3.63 GiB)</text>
+  <!-- Group 1: 3.63 GiB GRIB · open_datasets -->
+  <text x="40" y="126" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">3.63 GiB GRIB · open_datasets</text>
   <text x="454" y="126" text-anchor="end" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="bold" fill="#0D9488">38.3× cold · 26.4× warm</text>
   <rect x="40" y="132" width="7.8" height="8" rx="2" fill="#0D4F8B"/>
   <text x="53" y="139.5" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="bold" fill="#0D4F8B">2.61 s</text>
@@ -39,8 +39,8 @@
   <rect x="40" y="154" width="297.6" height="8" rx="2" fill="#94A3B8"/>
   <text x="343" y="161.5" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">99.85 s</text>
 
-  <!-- Group 2: 4h open_datasets (1.82 GiB) -->
-  <text x="40" y="182" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">4h open_datasets (1.82 GiB)</text>
+  <!-- Group 2: 1.82 GiB GRIB · open_datasets -->
+  <text x="40" y="182" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">1.82 GiB GRIB · open_datasets</text>
   <text x="454" y="182" text-anchor="end" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="bold" fill="#0D9488">24.4× cold · 11.9× warm</text>
   <rect x="40" y="188" width="4.4" height="8" rx="2" fill="#0D4F8B"/>
   <text x="50" y="195.5" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="bold" fill="#0D4F8B">1.47 s</text>
@@ -49,16 +49,16 @@
   <rect x="40" y="210" width="107.0" height="8" rx="2" fill="#94A3B8"/>
   <text x="153" y="217.5" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">35.89 s</text>
 
-  <!-- Group 3: 8h selective t+q (3.63 GiB) -->
-  <text x="40" y="238" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">8h selective t+q (3.63 GiB)</text>
+  <!-- Group 3: 3.63 GiB GRIB · filtered subset -->
+  <text x="40" y="238" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">3.63 GiB GRIB · filtered subset</text>
   <text x="454" y="238" text-anchor="end" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="bold" fill="#0D9488">28.1× cold</text>
   <rect x="40" y="244" width="3.5" height="8" rx="1.5" fill="#0D4F8B"/>
   <text x="49" y="251.5" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="bold" fill="#0D4F8B">1.06 s</text>
   <rect x="40" y="255" width="89.2" height="8" rx="2" fill="#94A3B8"/>
   <text x="135" y="262.5" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">29.93 s</text>
 
-  <!-- Group 4: 1h open_datasets (465 MiB) -->
-  <text x="40" y="284" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">1h open_datasets (465 MiB)</text>
+  <!-- Group 4: 465 MiB GRIB · open_datasets -->
+  <text x="40" y="284" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">465 MiB GRIB · open_datasets</text>
   <text x="454" y="284" text-anchor="end" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="bold" fill="#0D9488">21.4× cold · 11.0× warm</text>
   <rect x="40" y="290" width="3.0" height="8" rx="1.5" fill="#0D4F8B"/>
   <text x="48" y="297.5" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="bold" fill="#0D4F8B">0.64 s</text>
@@ -76,7 +76,7 @@
 
   <!-- Left callout -->
   <rect x="36" y="356" width="418" height="44" rx="6" fill="#EFF4F9" stroke="#CBD5E1" stroke-width="1"/>
-  <text x="48" y="373.5" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#475569">1h Raw GribIndex decode (465 MiB, 549 msgs):</text>
+  <text x="48" y="373.5" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#475569">465 MiB GRIB (549 msgs) · Raw GribIndex decode:</text>
   <text x="48" y="390.5" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="bold" fill="#0D4F8B">0.090 s vs eccodes C loop 2.012 s (22.3× faster)</text>
 
   <!-- RIGHT PANEL: Peak RSS Memory (0–9,000 MiB) -->
@@ -95,32 +95,32 @@
   <line x1="714" y1="112" x2="714" y2="330" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3 3"/>
   <line x1="816" y1="112" x2="816" y2="330" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3 3"/>
 
-  <!-- RSS Group 1: 8h Full (3.63 GiB) -->
-  <text x="510" y="126" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">8h Full (3.63 GiB)</text>
+  <!-- RSS Group 1: 3.63 GiB GRIB · full read -->
+  <text x="510" y="126" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">3.63 GiB GRIB · full read</text>
   <text x="924" y="126" text-anchor="end" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="bold" fill="#0D9488">−617 MiB · +191 MiB net</text>
   <rect x="510" y="134" width="258.9" height="11" rx="2" fill="#0D4F8B"/>
   <text x="774" y="143" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="bold" fill="#0D4F8B">7,616 MiB</text>
   <rect x="510" y="149" width="279.9" height="11" rx="2" fill="#94A3B8"/>
   <text x="795" y="158" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">8,233 MiB</text>
 
-  <!-- RSS Group 2: 8h Selective t+q -->
-  <text x="510" y="182" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">8h Selective t+q</text>
+  <!-- RSS Group 2: 3.63 GiB GRIB · filtered subset -->
+  <text x="510" y="182" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">3.63 GiB GRIB · filtered subset</text>
   <text x="924" y="182" text-anchor="end" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="bold" fill="#0D9488">−615 MiB</text>
   <rect x="510" y="190" width="142.1" height="11" rx="2" fill="#0D4F8B"/>
   <text x="658" y="199" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="bold" fill="#0D4F8B">4,180 MiB</text>
   <rect x="510" y="205" width="163.0" height="11" rx="2" fill="#94A3B8"/>
   <text x="679" y="214" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">4,795 MiB</text>
 
-  <!-- RSS Group 3: 4h Full (1.82 GiB) -->
-  <text x="510" y="238" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">4h Full (1.82 GiB)</text>
+  <!-- RSS Group 3: 1.82 GiB GRIB · full read -->
+  <text x="510" y="238" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">1.82 GiB GRIB · full read</text>
   <text x="924" y="238" text-anchor="end" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="bold" fill="#0D9488">−355 MiB</text>
   <rect x="510" y="246" width="132.1" height="11" rx="2" fill="#0D4F8B"/>
   <text x="648" y="255" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="bold" fill="#0D4F8B">3,885 MiB</text>
   <rect x="510" y="261" width="144.2" height="11" rx="2" fill="#94A3B8"/>
   <text x="660" y="270" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">4,241 MiB</text>
 
-  <!-- RSS Group 4: 1h FullPos 5-var -->
-  <text x="510" y="294" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">1h FullPos 5-var</text>
+  <!-- RSS Group 4: 465 MiB GRIB · 5-call sequential -->
+  <text x="510" y="294" font-family="'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#0F172A">465 MiB GRIB · 5-call sequential</text>
   <text x="924" y="294" text-anchor="end" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="bold" fill="#0D9488">−82 MiB</text>
   <rect x="510" y="302" width="39.6" height="11" rx="2" fill="#0D4F8B"/>
   <text x="555" y="311" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="bold" fill="#0D4F8B">1,164 MiB</text>
@@ -135,26 +135,26 @@
 
   <!-- Right callout -->
   <rect x="506" y="356" width="418" height="44" rx="6" fill="#EFF4F9" stroke="#CBD5E1" stroke-width="1"/>
-  <text x="518" y="373.5" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#475569">8h net overhead above 7,424 MiB target NumPy array:</text>
+  <text x="518" y="373.5" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#475569">Net RSS overhead above 7,424 MiB target array (3.63 GiB GRIB):</text>
   <text x="518" y="390.5" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="bold" fill="#0D4F8B">+191 MiB RSS overhead · MADV_DONTNEED wavefront</text>
 
   <!-- Bottom KPI Strip -->
   <rect x="20" y="424" width="222" height="40" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.1"/>
   <text x="34" y="441" font-family="'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#0D4F8B">38.3× faster</text>
-  <text x="34" y="456" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">8h open_datasets vs cold</text>
+  <text x="34" y="456" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">3.63 GiB open_datasets vs cold</text>
 
   <rect x="252" y="424" width="222" height="40" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.1"/>
   <text x="266" y="441" font-family="'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#0D9488">22.3× faster</text>
-  <text x="266" y="456" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">1h raw decode vs eccodes C</text>
+  <text x="266" y="456" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">465 MiB raw decode vs eccodes C</text>
 
   <rect x="486" y="424" width="222" height="40" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.1"/>
   <text x="500" y="441" font-family="'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#0D4F8B">−617 MiB RSS</text>
-  <text x="500" y="456" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">Peak memory saved on 8h</text>
+  <text x="500" y="456" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">Peak memory saved (3.63 GiB)</text>
 
   <rect x="718" y="424" width="222" height="40" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.1"/>
   <text x="732" y="441" font-family="'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#B45309">max_abs = 0.0</text>
   <text x="732" y="456" font-family="Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748B">Bit-exact WMO parity</text>
 
   <!-- Quiet footer note -->
-  <text x="480" y="482" text-anchor="middle" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">ERA5 L137 full model levels · 26-core Intel Xeon Gold 5320 (Linux x86_64) · max_abs = 0.0 across all variables · zero .idx files</text>
+  <text x="480" y="482" text-anchor="middle" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">Multi-grid GRIB files (465 MiB–3.63 GiB) · 26-core Intel Xeon Gold 5320 (Linux x86_64) · max_abs = 0.0 · zero .idx files</text>
 </svg>
