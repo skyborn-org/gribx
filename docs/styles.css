@@ -417,6 +417,8 @@ pre {
   margin: 0;
   font-family: var(--font-display);
   font-weight: 620;
+  font-stretch: 118%;
+  font-variation-settings: "wdth" 118, "wght" 640;
   font-size: clamp(32px, 4.2vw, 52px);
   line-height: 1.04;
   letter-spacing: -0.03em;
@@ -445,30 +447,54 @@ pre {
 
 /* Hero specifics */
 .hero-emblem {
-  width: 84px;
-  height: 84px;
-  margin-bottom: 22px;
+  width: 96px;
+  height: 96px;
+  margin-bottom: 24px;
+  filter: drop-shadow(0 10px 20px rgba(0, 0, 0, 0.22));
 }
 
 .hero-tag {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 24px;
+  gap: 14px;
+  margin-bottom: 28px;
 }
 
 .hero-tag__num {
-  padding: 5px 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 28px;
+  padding: 0 8px;
   background: var(--app);
   color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+[data-theme="dark"] .hero-tag__num {
+  color: #0b0b0c;
 }
 
 .hero-tag__name {
   font-family: var(--font-display);
-  font-weight: 620;
-  font-size: 20px;
-  letter-spacing: -0.02em;
+  font-weight: 700;
+  font-stretch: 122%;
+  font-variation-settings: "wdth" 122, "wght" 700;
+  font-size: 32px;
+  line-height: 1;
+  letter-spacing: -0.03em;
   color: var(--ink-strong);
+}
+
+.hero-tag__accent {
+  color: #1659c4;
+}
+
+[data-theme="dark"] .hero-tag__accent {
+  color: #38bdf8;
 }
 
 .hero-sub {
