@@ -1,0 +1,1765 @@
+//! Grid description section (GDS) parsing and coordinate generation.
+//!
+//! Supports GRIB1 Section 2 & GRIB2 Section 3 metadata extraction, Gaussian latitude
+//! Gauss-Legendre Newton-Raphson solver (`grib_geography.cc`), regular/reduced
+//! latlon & Gaussian coordinate arrays, spherical harmonics descriptors, and lazy `PV`/`PL`.
+
+use std::f64::consts::PI;
+use std::sync::Arc;
+
+use crate::bitstream::{f32_be, ibm_to_f64, signed3, signed4, u16_be, u24_be, u32_be, u32_opt};
+use crate::error::DecodeError;
+
+#[derive(Debug, Clone)]
+pub struct GridInfo {
+    pub grid_type: String,
+    pub grid_definition_template_number: i64,
+    pub number_of_points: usize,
+    pub ni: Option<u32>,
+    pub nj: Option<u32>,
+    pub n: Option<u32>,
+    pub pl: Option<Arc<[u32]>>,
+    pub j_param: Option<u32>,
+    pub k_param: Option<u32>,
+    pub m_param: Option<u32>,
+    pub lat_first: Option<f64>,
+    pub lat_last: Option<f64>,
+    pub lon_first: Option<f64>,
+    pub lon_last: Option<f64>,
+    pub di: Option<f64>,
+    pub dj: Option<f64>,
+    pub i_scans_negatively: bool,
+    pub j_scans_positively: bool,
+    pub j_points_are_consecutive: bool,
+    pub alternative_row_scanning: bool,
+    pub uv_relative_to_grid: i64,
+    pub angle_subdivisions: Option<f64>,
+    // Projection fields (for rotated / lambert / mercator / polar_stereographic metadata)
+    pub angle_of_rotation: Option<f64>,
+    pub lat_south_pole: Option<f64>,
+    pub lon_south_pole: Option<f64>,
+    pub lad: Option<f64>,
+    pub lov: Option<f64>,
+    pub latin1: Option<f64>,
+    pub latin2: Option<f64>,
+    pub dx_metres: Option<f64>,
+    pub dy_metres: Option<f64>,
+    pub orientation_of_grid: Option<f64>,
+    pub south_pole_on_plane: bool,
+    pub earth_is_oblate: bool,
+    pub earth_radius_metres: Option<f64>,
+    pub earth_major_axis_metres: Option<f64>,
+    pub earth_minor_axis_metres: Option<f64>,
+    pub nv: usize,
+}
+
+impl Default for GridInfo {
+    fn default() -> Self {
+        Self {
+            grid_type: "unknown".to_string(),
+            grid_definition_template_number: 0,
+            number_of_points: 0,
+            ni: None,
+            nj: None,
+            n: None,
+            pl: None,
+            j_param: None,
+            k_param: None,
+            m_param: None,
+            lat_first: None,
+            lat_last: None,
+            lon_first: None,
+            lon_last: None,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: 0,
+            angle_subdivisions: None,
+            angle_of_rotation: None,
+            lat_south_pole: None,
+            lon_south_pole: None,
+            lad: None,
+            lov: None,
+            latin1: None,
+            latin2: None,
+            dx_metres: None,
+            dy_metres: None,
+            orientation_of_grid: None,
+            south_pole_on_plane: false,
+            earth_is_oblate: false,
+            earth_radius_metres: None,
+            earth_major_axis_metres: None,
+            earth_minor_axis_metres: None,
+            nv: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum GridCoordinates {
+    Regular1D {
+        latitudes: Vec<f64>,
+        longitudes: Vec<f64>,
+    },
+    Regular2D {
+        ny: usize,
+        nx: usize,
+        latitudes: Vec<f64>,
+        longitudes: Vec<f64>,
+    },
+    Reduced1D {
+        latitudes: Vec<f64>,
+        longitudes: Vec<f64>,
+    },
+    Spectral {
+        j: u32,
+        k: u32,
+        m: u32,
+    },
+    UnsupportedProjection {
+        grid_type: String,
+    },
+}
+
+/// Parse GRIB1 Section 2 (GDS) into [`GridInfo`].
+pub fn parse_grib1_grid(sec2: &[u8]) -> GridInfo {
+    let mut g = GridInfo::default();
+    if sec2.len() < 6 {
+        return g;
+    }
+    let nv = sec2[3] as usize;
+    let pv_loc = sec2[4] as usize;
+    let drt = sec2[5];
+    g.nv = nv;
+    g.earth_radius_metres = Some(6_367_470.0);
+
+    g.grid_definition_template_number = match drt {
+        0 => 0,
+        1 => 10,
+        3 => 30,
+        4 => 40,
+        5 => 20,
+        10 => 1,
+        14 => 41,
+        24 => 42,
+        34 => 43,
+        50 => 50,
+        _ => drt as i64,
+    };
+
+    if drt == 50 || drt == 60 || drt == 70 || drt == 80 {
+        // Spherical harmonics
+        if sec2.len() >= 12 {
+            let j = u16_be(&sec2[6..8]) as u32;
+            let k = u16_be(&sec2[8..10]) as u32;
+            let m = u16_be(&sec2[10..12]) as u32;
+            g.j_param = Some(j);
+            g.k_param = Some(k);
+            g.m_param = Some(m);
+            g.number_of_points = spectral_truncation_count(j, k, m);
+            g.grid_type = match drt {
+                50 => "sh",
+                60 => "rotated_sh",
+                70 => "stretched_sh",
+                _ => "stretched_rotated_sh",
+            }
+            .to_string();
+        }
+        return g;
+    }
+
+    // Standard latlon / gaussian common layout (bytes 6..32)
+    if matches!(drt, 0 | 4 | 10 | 14 | 20 | 24 | 30 | 34) && sec2.len() >= 28 {
+        let raw_ni = u16_be(&sec2[6..8]);
+        let raw_nj = u16_be(&sec2[8..10]);
+        let ni = if raw_ni == 0xffff {
+            None
+        } else {
+            Some(raw_ni as u32)
+        };
+        let nj = if raw_nj == 0xffff {
+            None
+        } else {
+            Some(raw_nj as u32)
+        };
+        g.ni = ni;
+        g.nj = nj;
+
+        let lat1 = signed3(&sec2[10..13]) as f64 / 1000.0;
+        let lon1 = signed3(&sec2[13..16]) as f64 / 1000.0;
+        let res_flags = sec2[16];
+        let ij_given = (res_flags & 0x80) != 0;
+        g.uv_relative_to_grid = ((res_flags >> 3) & 1) as i64;
+
+        let lat2 = signed3(&sec2[17..20]) as f64 / 1000.0;
+        let lon2 = signed3(&sec2[20..23]) as f64 / 1000.0;
+        g.lat_first = Some(lat1);
+        g.lon_first = Some(lon1);
+        g.lat_last = Some(lat2);
+        g.lon_last = Some(lon2);
+
+        let raw_di = u16_be(&sec2[23..25]);
+        let scan = sec2[27];
+        g.i_scans_negatively = (scan & 0x80) != 0;
+        g.j_scans_positively = (scan & 0x40) != 0;
+        g.j_points_are_consecutive = (scan & 0x20) != 0;
+        // GRIB1 does not use bit 4 for alternativeRowScanning (`grib1/scanning_mode.def:9`)
+        g.alternative_row_scanning = false;
+
+        let is_gauss = matches!(drt, 4 | 14 | 24 | 34);
+        if is_gauss {
+            let n_val = u16_be(&sec2[25..27]);
+            if n_val != 0xffff {
+                g.n = Some(n_val as u32);
+            }
+            if raw_di != 0xffff {
+                g.di = Some(raw_di as f64 / 1000.0);
+            }
+        } else {
+            let raw_dj = u16_be(&sec2[25..27]);
+            if let Some(nx) = ni {
+                g.di = Some(compute_increment(
+                    ij_given,
+                    if raw_di == 0xffff {
+                        None
+                    } else {
+                        Some(raw_di as f64 / 1000.0)
+                    },
+                    !g.i_scans_negatively,
+                    lon1,
+                    lon2,
+                    nx,
+                    true,
+                ));
+            }
+            if let Some(ny) = nj {
+                g.dj = Some(compute_increment(
+                    ij_given,
+                    if raw_dj == 0xffff {
+                        None
+                    } else {
+                        Some(raw_dj as f64 / 1000.0)
+                    },
+                    g.j_scans_positively,
+                    lat1,
+                    lat2,
+                    ny,
+                    false,
+                ));
+            }
+        }
+
+        // Rotated south pole metadata for 10 / 14 (octets 33..42 -> sec2[32..42])
+        if matches!(drt, 10 | 14) && sec2.len() >= 42 {
+            g.lat_south_pole = Some(signed3(&sec2[32..35]) as f64 / 1000.0);
+            g.lon_south_pole = Some(signed3(&sec2[35..38]) as f64 / 1000.0);
+            g.angle_of_rotation = Some(ibm_to_f64(u32_be(&sec2[38..42])));
+        }
+
+        // PV & PL (`grib1/section.2.def:25-44`)
+        let default_pv_off = if matches!(drt, 10 | 14) { 42 } else { 32 };
+        let pv_off = if pv_loc != 255 && pv_loc >= 1 {
+            pv_loc - 1
+        } else {
+            default_pv_off
+        };
+        let pl_off = pv_off + 4 * nv;
+        let nj_usize = nj.unwrap_or(0) as usize;
+        let pl_present = nj_usize > 0 && sec2.len() > pl_off && sec2.len() >= pl_off + 2 * nj_usize;
+        if pl_present {
+            let mut pl = Vec::with_capacity(nj_usize);
+            let mut total = 0usize;
+            for row in 0..nj_usize {
+                let v = u16_be(&sec2[pl_off + 2 * row..pl_off + 2 * row + 2]) as u32;
+                total += v as usize;
+                pl.push(v);
+            }
+            g.number_of_points = total;
+            g.pl = Some(Arc::from(pl));
+        } else if let (Some(nx), Some(ny)) = (ni, nj) {
+            g.number_of_points = (nx as usize) * (ny as usize);
+        }
+
+        g.grid_type = match (drt, pl_present) {
+            (0, false) => "regular_ll",
+            (0, true) => "reduced_ll",
+            (4, false) => "regular_gg",
+            (4, true) => "reduced_gg",
+            (10, false) => "rotated_ll",
+            (14, false) => "rotated_gg",
+            (14, true) => "reduced_rotated_gg",
+            (20, false) => "stretched_ll",
+            (24, false) => "stretched_gg",
+            (24, true) => "reduced_stretched_gg",
+            (30, false) => "stretched_rotated_ll",
+            (34, false) => "stretched_rotated_gg",
+            (34, true) => "reduced_stretched_rotated_gg",
+            _ => "unknown",
+        }
+        .to_string();
+        return g;
+    }
+
+    // Other GRIB1 projections (1 = mercator, 3 = lambert, 5 = polar_stereographic, etc.)
+    if sec2.len() >= 28 {
+        g.ni = Some(u16_be(&sec2[6..8]) as u32);
+        g.nj = Some(u16_be(&sec2[8..10]) as u32);
+        if let (Some(nx), Some(ny)) = (g.ni, g.nj) {
+            g.number_of_points = (nx as usize) * (ny as usize);
+        }
+        let res_flags = sec2[16];
+        g.uv_relative_to_grid = ((res_flags >> 3) & 1) as i64;
+        if (res_flags & 0x40) != 0 {
+            g.earth_is_oblate = true;
+            g.earth_major_axis_metres = Some(6_378_160.0);
+            g.earth_minor_axis_metres = Some(6_356_775.0);
+        }
+        g.scan_flags_grib1(sec2[27]);
+        g.lat_first = Some(signed3(&sec2[10..13]) as f64 / 1000.0);
+        g.lon_first = Some(signed3(&sec2[13..16]) as f64 / 1000.0);
+        if drt == 1 && sec2.len() >= 34 {
+            // GRIB1 Mercator (`grid_definition_1.def`)
+            g.lat_last = Some(signed3(&sec2[17..20]) as f64 / 1000.0);
+            g.lon_last = Some(signed3(&sec2[20..23]) as f64 / 1000.0);
+            g.lad = Some(signed3(&sec2[23..26]) as f64 / 1000.0);
+            g.dx_metres = Some(signed3(&sec2[28..31]) as f64);
+            g.dy_metres = Some(signed3(&sec2[31..34]) as f64);
+            g.orientation_of_grid = Some(0.0);
+        } else if drt == 3 && sec2.len() >= 40 {
+            // GRIB1 Lambert Conformal (`grid_definition_lambert.def`)
+            g.lov = Some(signed3(&sec2[17..20]) as f64 / 1000.0);
+            g.dx_metres = Some(u24_be(&sec2[20..23]) as f64);
+            g.dy_metres = Some(u24_be(&sec2[23..26]) as f64);
+            g.scan_flags_grib1(sec2[27]);
+            let latin1 = signed3(&sec2[28..31]) as f64 / 1000.0;
+            g.latin1 = Some(latin1);
+            g.lad = Some(latin1);
+            g.latin2 = Some(signed3(&sec2[31..34]) as f64 / 1000.0);
+            g.lat_south_pole = Some(signed3(&sec2[34..37]) as f64 / 1000.0);
+            g.lon_south_pole = Some(signed3(&sec2[37..40]) as f64 / 1000.0);
+        } else if drt == 5 && sec2.len() >= 28 {
+            // GRIB1 Polar Stereographic (`grid_definition_5.def`)
+            g.lov = Some(signed3(&sec2[17..20]) as f64 / 1000.0);
+            g.dx_metres = Some(u24_be(&sec2[20..23]) as f64);
+            g.dy_metres = Some(u24_be(&sec2[23..26]) as f64);
+            g.south_pole_on_plane = (sec2[26] & 0x80) != 0;
+            g.lad = Some(60.0);
+        }
+    }
+    g.grid_type = match drt {
+        1 => "mercator",
+        3 => "lambert",
+        5 => "polar_stereographic",
+        6 => "UTM",
+        7 => "simple_polyconic",
+        8 => "albers",
+        9 => "miller",
+        90 => "space_view",
+        _ => "unknown",
+    }
+    .to_string();
+    g
+}
+
+impl GridInfo {
+    fn scan_flags_grib1(&mut self, scan: u8) {
+        self.i_scans_negatively = (scan & 0x80) != 0;
+        self.j_scans_positively = (scan & 0x40) != 0;
+        self.j_points_are_consecutive = (scan & 0x20) != 0;
+        self.alternative_row_scanning = false;
+    }
+
+    fn scan_flags_grib2(&mut self, scan: u8) {
+        self.i_scans_negatively = (scan & 0x80) != 0;
+        self.j_scans_positively = (scan & 0x40) != 0;
+        self.j_points_are_consecutive = (scan & 0x20) != 0;
+        self.alternative_row_scanning = (scan & 0x10) != 0;
+    }
+}
+
+/// Extract vertical coordinate array `PV` from GRIB1 Section 2 (`nv` IBM floats).
+pub fn read_grib1_pv(sec2: &[u8]) -> Vec<f64> {
+    if sec2.len() < 6 {
+        return Vec::new();
+    }
+    let nv = sec2[3] as usize;
+    if nv == 0 {
+        return Vec::new();
+    }
+    let pv_loc = sec2[4] as usize;
+    let pv_off = if pv_loc != 255 && pv_loc >= 1 {
+        pv_loc - 1
+    } else {
+        32
+    };
+    if pv_off + 4 * nv > sec2.len() {
+        return Vec::new();
+    }
+    (0..nv)
+        .map(|i| ibm_to_f64(u32_be(&sec2[pv_off + 4 * i..pv_off + 4 * i + 4])))
+        .collect()
+}
+
+/// Extract vertical coordinate array `PV` from GRIB2 Section 4 (`nv` IEEE `f32` values at tail).
+pub fn read_grib2_pv(sec4: &[u8]) -> Vec<f64> {
+    if sec4.len() < 9 {
+        return Vec::new();
+    }
+    let nv = u16_be(&sec4[5..7]) as usize;
+    if nv == 0 || sec4.len() < 9 + 4 * nv {
+        return Vec::new();
+    }
+    let tail = &sec4[sec4.len() - 4 * nv..];
+    (0..nv)
+        .map(|i| f32_be(&tail[4 * i..4 * i + 4]) as f64)
+        .collect()
+}
+
+/// Apply GRIB2 `scaleFactor` and `scaledValue` (`FromScaleFactorScaledValue.cc:121-133`).
+#[inline]
+fn from_scale_factor_scaled_value(scale_factor: u8, scaled_value: u32) -> Option<f64> {
+    if scaled_value == 0xffff_ffff {
+        return None;
+    }
+    let mut val = scaled_value as f64;
+    let mut sf = if scale_factor == 0xff {
+        0i32
+    } else {
+        scale_factor as i32
+    };
+    while sf > 0 {
+        val /= 10.0;
+        sf -= 1;
+    }
+    Some(val)
+}
+
+/// Parse GRIB2 `template.3.shape_of_the_earth.def` (`sec3[14..30]`).
+fn parse_grib2_earth_shape(sec3: &[u8], g: &mut GridInfo) {
+    if sec3.len() < 30 {
+        g.earth_radius_metres = Some(6_367_470.0);
+        return;
+    }
+    let shape = sec3[14];
+    match shape {
+        0 => {
+            g.earth_is_oblate = false;
+            g.earth_radius_metres = Some(6_367_470.0);
+        }
+        1 => {
+            g.earth_is_oblate = false;
+            g.earth_radius_metres = from_scale_factor_scaled_value(sec3[15], u32_be(&sec3[16..20]))
+                .or(Some(6_367_470.0));
+        }
+        6 => {
+            g.earth_is_oblate = false;
+            g.earth_radius_metres = Some(6_371_229.0);
+        }
+        8 => {
+            g.earth_is_oblate = false;
+            g.earth_radius_metres = Some(6_371_200.0);
+        }
+        2 => {
+            g.earth_is_oblate = true;
+            g.earth_major_axis_metres = Some(6_378_160.0);
+            g.earth_minor_axis_metres = Some(6_356_775.0);
+        }
+        3 => {
+            g.earth_is_oblate = true;
+            g.earth_major_axis_metres =
+                from_scale_factor_scaled_value(sec3[20], u32_be(&sec3[21..25])).map(|v| v * 1000.0);
+            g.earth_minor_axis_metres =
+                from_scale_factor_scaled_value(sec3[25], u32_be(&sec3[26..30])).map(|v| v * 1000.0);
+        }
+        7 => {
+            g.earth_is_oblate = true;
+            g.earth_major_axis_metres =
+                from_scale_factor_scaled_value(sec3[20], u32_be(&sec3[21..25]));
+            g.earth_minor_axis_metres =
+                from_scale_factor_scaled_value(sec3[25], u32_be(&sec3[26..30]));
+        }
+        4 | 5 => {
+            g.earth_is_oblate = true;
+            g.earth_major_axis_metres = Some(6_378_137.0);
+            g.earth_minor_axis_metres = Some(6_356_752.314);
+        }
+        9 => {
+            g.earth_is_oblate = true;
+            g.earth_major_axis_metres = Some(6_377_563.396);
+            g.earth_minor_axis_metres = Some(6_356_256.909);
+        }
+        _ => {
+            g.earth_is_oblate = false;
+            g.earth_radius_metres = Some(6_367_470.0);
+        }
+    }
+}
+
+/// Parse GRIB2 Section 3 (GDS) into [`GridInfo`].
+pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
+    let mut g = GridInfo::default();
+    g.nv = nv;
+    if sec3.len() < 14 {
+        return g;
+    }
+    let num_data_points = u32_be(&sec3[6..10]) as usize;
+    let pl_octets = sec3[10] as usize;
+    let pl_present = pl_octets != 0;
+    let gdt = u16_be(&sec3[12..14]);
+    g.grid_definition_template_number = gdt as i64;
+    g.number_of_points = num_data_points;
+    parse_grib2_earth_shape(sec3, &mut g);
+
+    match gdt {
+        // Spherical harmonics (50..=53)
+        50..=53 => {
+            if sec3.len() >= 28 {
+                let j = u32_be(&sec3[14..18]);
+                let k = u32_be(&sec3[18..22]);
+                let m = u32_be(&sec3[22..26]);
+                g.j_param = Some(j);
+                g.k_param = Some(k);
+                g.m_param = Some(m);
+                if g.number_of_points == 0 {
+                    g.number_of_points = spectral_truncation_count(j, k, m);
+                }
+            }
+            g.grid_type = match gdt {
+                50 => "sh",
+                51 => "rotated_sh",
+                52 => "stretched_sh",
+                _ => "stretched_rotated_sh",
+            }
+            .to_string();
+            return g;
+        }
+        // Lat/Lon (0, 1, 2, 3) & Gaussian (40, 41, 42, 43)
+        0 | 1 | 2 | 3 | 40 | 41 | 42 | 43 => {
+            if sec3.len() < 72 {
+                return g;
+            }
+            g.ni = u32_opt(&sec3[30..34]).map(|v| v as u32);
+            let nj_raw = u32_be(&sec3[34..38]);
+            g.nj = Some(nj_raw);
+
+            let basic_angle = u32_be(&sec3[38..42]);
+            let subdiv = u32_be(&sec3[42..46]);
+            let mul = if basic_angle == 0 || basic_angle == 0xffff_ffff {
+                1.0
+            } else {
+                basic_angle as f64
+            };
+            let div = if subdiv == 0 || subdiv == 0xffff_ffff {
+                1_000_000.0
+            } else {
+                subdiv as f64
+            };
+            let scale = mul / div;
+            g.angle_subdivisions = Some(div / mul);
+
+            let lat1 = signed4(&sec3[46..50]) as f64 * scale;
+            let lon1 = signed4(&sec3[50..54]) as f64 * scale;
+            let res_flags = sec3[54];
+            let i_given = (res_flags & 0x20) != 0;
+            let j_given = (res_flags & 0x10) != 0;
+            g.uv_relative_to_grid = ((res_flags >> 3) & 1) as i64;
+
+            let lat2 = signed4(&sec3[55..59]) as f64 * scale;
+            let lon2 = signed4(&sec3[59..63]) as f64 * scale;
+            g.lat_first = Some(lat1);
+            g.lon_first = Some(lon1);
+            g.lat_last = Some(lat2);
+            g.lon_last = Some(lon2);
+
+            let raw_di = u32_opt(&sec3[63..67]).map(|v| v as f64 * scale);
+            let is_gauss = matches!(gdt, 40..=43);
+            if is_gauss {
+                g.n = u32_opt(&sec3[67..71]).map(|v| v as u32);
+                if i_given {
+                    g.di = raw_di;
+                }
+            } else {
+                let raw_dj = u32_opt(&sec3[67..71]).map(|v| v as f64 * scale);
+                let scan = sec3[71];
+                g.scan_flags_grib2(scan);
+                if let Some(nx) = g.ni {
+                    g.di = Some(compute_increment(
+                        i_given,
+                        raw_di,
+                        !g.i_scans_negatively,
+                        lon1,
+                        lon2,
+                        nx,
+                        true,
+                    ));
+                }
+                if let Some(ny) = g.nj {
+                    g.dj = Some(compute_increment(
+                        j_given,
+                        raw_dj,
+                        g.j_scans_positively,
+                        lat1,
+                        lat2,
+                        ny,
+                        false,
+                    ));
+                }
+            }
+            if is_gauss {
+                g.scan_flags_grib2(sec3[71]);
+            }
+
+            let mut pl_start = 72usize;
+            if matches!(gdt, 1 | 41) && sec3.len() >= 84 {
+                g.lat_south_pole = Some(signed4(&sec3[72..76]) as f64 * 1e-6);
+                g.lon_south_pole = Some(u32_be(&sec3[76..80]) as f64 * 1e-6);
+                g.angle_of_rotation = Some(f32_be(&sec3[80..84]) as f64);
+                pl_start = 84;
+            } else if matches!(gdt, 2 | 42) {
+                pl_start = 84;
+            } else if matches!(gdt, 3 | 43) {
+                pl_start = 96;
+            }
+
+            if pl_present && nj_raw > 0 {
+                let nj_u = nj_raw as usize;
+                let need = pl_start + pl_octets * nj_u;
+                if sec3.len() >= need {
+                    let mut pl = Vec::with_capacity(nj_u);
+                    for r in 0..nj_u {
+                        let off = pl_start + r * pl_octets;
+                        let val = match pl_octets {
+                            1 => sec3[off] as u32,
+                            2 => u16_be(&sec3[off..off + 2]) as u32,
+                            3 => u24_be(&sec3[off..off + 3]) as u32,
+                            4 => u32_be(&sec3[off..off + 4]),
+                            _ => 0,
+                        };
+                        pl.push(val);
+                    }
+                    g.pl = Some(Arc::from(pl));
+                }
+            }
+
+            g.grid_type = match (gdt, pl_present) {
+                (0, false) => "regular_ll",
+                (0, true) => "reduced_ll",
+                (1, false) => "rotated_ll",
+                (2, false) => "stretched_ll",
+                (3, false) => "stretched_rotated_ll",
+                (40, false) => "regular_gg",
+                (40, true) => "reduced_gg",
+                (41, false) => "rotated_gg",
+                (41, true) => "reduced_rotated_gg",
+                (42, false) => "stretched_gg",
+                (42, true) => "reduced_stretched_gg",
+                (43, false) => "stretched_rotated_gg",
+                (43, true) => "reduced_stretched_rotated_gg",
+                _ => "unknown",
+            }
+            .to_string();
+            return g;
+        }
+        // Mercator (10)
+        10 if sec3.len() >= 72 => {
+            g.ni = u32_opt(&sec3[30..34]).map(|v| v as u32);
+            g.nj = u32_opt(&sec3[34..38]).map(|v| v as u32);
+            g.lat_first = Some(signed4(&sec3[38..42]) as f64 * 1e-6);
+            g.lon_first = Some(signed4(&sec3[42..46]) as f64 * 1e-6);
+            let res_flags = sec3[46];
+            g.uv_relative_to_grid = ((res_flags >> 3) & 1) as i64;
+            g.lad = Some(signed4(&sec3[47..51]) as f64 * 1e-6);
+            g.lat_last = Some(signed4(&sec3[51..55]) as f64 * 1e-6);
+            g.lon_last = Some(signed4(&sec3[55..59]) as f64 * 1e-6);
+            g.scan_flags_grib2(sec3[59]);
+            g.orientation_of_grid = Some(u32_be(&sec3[60..64]) as f64 * 1e-6);
+            g.dx_metres = Some(u32_be(&sec3[64..68]) as f64 * 1e-3);
+            g.dy_metres = Some(u32_be(&sec3[68..72]) as f64 * 1e-3);
+            g.grid_type = "mercator".to_string();
+            return g;
+        }
+        // Polar stereographic (20)
+        20 if sec3.len() >= 65 => {
+            g.ni = u32_opt(&sec3[30..34]).map(|v| v as u32);
+            g.nj = u32_opt(&sec3[34..38]).map(|v| v as u32);
+            g.lat_first = Some(signed4(&sec3[38..42]) as f64 * 1e-6);
+            g.lon_first = Some(u32_be(&sec3[42..46]) as f64 * 1e-6);
+            g.uv_relative_to_grid = ((sec3[46] >> 3) & 1) as i64;
+            g.lad = Some(signed4(&sec3[47..51]) as f64 * 1e-6);
+            g.lov = Some(signed4(&sec3[51..55]) as f64 * 1e-6);
+            g.dx_metres = Some(u32_be(&sec3[55..59]) as f64 * 1e-3);
+            g.dy_metres = Some(u32_be(&sec3[59..63]) as f64 * 1e-3);
+            g.south_pole_on_plane = (sec3[63] & 0x80) != 0;
+            g.scan_flags_grib2(sec3[64]);
+            g.grid_type = "polar_stereographic".to_string();
+            return g;
+        }
+        // Lambert Conformal (30)
+        30 if sec3.len() >= 81 => {
+            g.ni = u32_opt(&sec3[30..34]).map(|v| v as u32);
+            g.nj = u32_opt(&sec3[34..38]).map(|v| v as u32);
+            g.lat_first = Some(signed4(&sec3[38..42]) as f64 * 1e-6);
+            g.lon_first = Some(u32_be(&sec3[42..46]) as f64 * 1e-6);
+            g.uv_relative_to_grid = ((sec3[46] >> 3) & 1) as i64;
+            g.lad = Some(signed4(&sec3[47..51]) as f64 * 1e-6);
+            g.lov = Some(u32_be(&sec3[51..55]) as f64 * 1e-6);
+            g.dx_metres = Some(u32_be(&sec3[55..59]) as f64 * 1e-3);
+            g.dy_metres = Some(u32_be(&sec3[59..63]) as f64 * 1e-3);
+            g.scan_flags_grib2(sec3[64]);
+            g.latin1 = Some(signed4(&sec3[65..69]) as f64 * 1e-6);
+            g.latin2 = Some(signed4(&sec3[69..73]) as f64 * 1e-6);
+            g.lat_south_pole = Some(signed4(&sec3[73..77]) as f64 * 1e-6);
+            g.lon_south_pole = Some(u32_be(&sec3[77..81]) as f64 * 1e-6);
+            g.grid_type = "lambert".to_string();
+            return g;
+        }
+        // Bifourier (63, 40110) / Albers (31) / Lambert equal area (140)
+        31 => g.grid_type = "albers".to_string(),
+        140 => g.grid_type = "lambert_azimuthal_equal_area".to_string(),
+        63 | 40110 | 40120 => g.grid_type = "lambert_bf".to_string(),
+        _ => {}
+    }
+    g
+}
+
+#[inline]
+fn spectral_truncation_count(j: u32, k: u32, m: u32) -> usize {
+    if j == k && j == m {
+        ((j as usize) + 1) * ((j as usize) + 2)
+    } else {
+        let m_u = m as usize;
+        let k_u = k as usize;
+        let j_u = j as usize;
+        // General pentagonal truncation complex coefficient pair count * 2
+        let mut pairs = 0usize;
+        for mm in 0..=m_u {
+            let n_max = k_u.min(j_u + mm);
+            if n_max >= mm {
+                pairs += n_max - mm + 1;
+            }
+        }
+        pairs * 2
+    }
+}
+
+/// Match `ecCodes` `LatlonIncrement.cc:76-114`.
+fn compute_increment(
+    given: bool,
+    raw_inc: Option<f64>,
+    scans_positively: bool,
+    first: f64,
+    mut last: f64,
+    n_points: u32,
+    is_longitude: bool,
+) -> f64 {
+    if is_longitude && last < first && scans_positively {
+        last += 360.0;
+    }
+    if given {
+        if let Some(v) = raw_inc {
+            return v;
+        }
+    }
+    if n_points < 2 {
+        return raw_inc.unwrap_or(0.0);
+    }
+    let denom = (n_points - 1) as f64;
+    if !scans_positively {
+        if first > last {
+            (first - last) / denom
+        } else {
+            (first + 360.0 - last) / denom
+        }
+    } else if last > first {
+        (last - first) / denom
+    } else {
+        (last + 360.0 - first) / denom
+    }
+}
+
+#[inline]
+fn normalise_longitude(mut lon: f64) -> f64 {
+    while lon < 0.0 {
+        lon += 360.0;
+    }
+    while lon >= 360.0 {
+        lon -= 360.0;
+    }
+    lon
+}
+
+/// Compute `2 * trunc` Gaussian latitudes in descending order (+90 -> -90),
+/// matching `grib_geography.cc:29-150` (`precision = 1e-14`, Newton-Raphson on Legendre polynomials).
+pub fn gaussian_latitudes(trunc: usize) -> Result<Vec<f64>, DecodeError> {
+    if trunc == 0 {
+        return Err(DecodeError::InvalidData {
+            msg: "Gaussian N cannot be 0".to_string(),
+        });
+    }
+    const BESSEL_ZEROS: [f64; 50] = [
+        2.4048255577E0,
+        5.5200781103E0,
+        8.6537279129E0,
+        11.7915344391E0,
+        14.9309177086E0,
+        18.0710639679E0,
+        21.2116366299E0,
+        24.3524715308E0,
+        27.4934791320E0,
+        30.6346064684E0,
+        33.7758202136E0,
+        36.9170983537E0,
+        40.0584257646E0,
+        43.1997917132E0,
+        46.3411883717E0,
+        49.4826098974E0,
+        52.6240518411E0,
+        55.7655107550E0,
+        58.9069839261E0,
+        62.0484691902E0,
+        65.1899648002E0,
+        68.3314693299E0,
+        71.4729816036E0,
+        74.6145006437E0,
+        77.7560256304E0,
+        80.8975558711E0,
+        84.0390907769E0,
+        87.1806298436E0,
+        90.3221726372E0,
+        93.4637187819E0,
+        96.6052679510E0,
+        99.7468198587E0,
+        102.8883742542E0,
+        106.0299309165E0,
+        109.1714896498E0,
+        112.3130502805E0,
+        115.4546126537E0,
+        118.5961766309E0,
+        121.7377420880E0,
+        124.8793089132E0,
+        128.0208770059E0,
+        131.1624462752E0,
+        134.3040166383E0,
+        137.4455880203E0,
+        140.5871603528E0,
+        143.7287335737E0,
+        146.8703076258E0,
+        150.0118824570E0,
+        153.1534580192E0,
+        156.2950342685E0,
+    ];
+
+    let nlat = trunc * 2;
+    let mut lats = vec![0.0_f64; nlat];
+    for i in 0..trunc {
+        lats[i] = if i < BESSEL_ZEROS.len() {
+            BESSEL_ZEROS[i]
+        } else {
+            lats[i - 1] + PI
+        };
+    }
+
+    let rad2deg = 180.0 / PI;
+    let convval = 1.0 - ((2.0 / PI) * (2.0 / PI)) * 0.25;
+    let denom = (((nlat as f64) + 0.5) * ((nlat as f64) + 0.5) + convval).sqrt();
+    let precision = 1.0e-14_f64;
+
+    for jlat in 0..trunc {
+        let mut root = (lats[jlat] / denom).cos();
+        let mut iter = 0usize;
+        let mut conv = 1.0_f64;
+
+        while conv.abs() >= precision {
+            let mut mem2 = 1.0_f64;
+            let mut mem1 = root;
+            let mut legfonc = 0.0_f64;
+            for legi in 0..nlat {
+                let lp1 = (legi + 1) as f64;
+                legfonc = ((2.0 * lp1 - 1.0) * root * mem1 - (legi as f64) * mem2) / lp1;
+                mem2 = mem1;
+                mem1 = legfonc;
+            }
+            conv = legfonc / (((nlat as f64) * (mem2 - root * legfonc)) / (1.0 - root * root));
+            root -= conv;
+            iter += 1;
+            if iter > 10 {
+                return Err(DecodeError::InvalidData {
+                    msg: format!("Gaussian latitude solver did not converge for N={trunc}"),
+                });
+            }
+        }
+        lats[jlat] = root.asin() * rad2deg;
+        lats[nlat - 1 - jlat] = -lats[jlat];
+    }
+
+    Ok(lats)
+}
+
+fn generate_regular_longitudes(
+    lon1: f64,
+    lon2: f64,
+    ni: usize,
+    i_scans_negatively: bool,
+) -> Vec<f64> {
+    let mut lons = vec![0.0_f64; ni];
+    if ni == 0 {
+        return lons;
+    }
+    let mut idir = if ni > 1 {
+        if i_scans_negatively {
+            if lon1 > lon2 {
+                (lon1 - lon2) / ((ni - 1) as f64)
+            } else {
+                (lon1 + 360.0 - lon2) / ((ni - 1) as f64)
+            }
+        } else if lon2 > lon1 {
+            (lon2 - lon1) / ((ni - 1) as f64)
+        } else {
+            (lon2 + 360.0 - lon1) / ((ni - 1) as f64)
+        }
+    } else {
+        0.0
+    };
+
+    let mut cur = lon1;
+    if i_scans_negatively {
+        idir = -idir;
+    } else if ni > 1 && cur + ((ni - 2) as f64) * idir > 360.0 {
+        cur -= 360.0;
+    }
+
+    for slot in lons.iter_mut() {
+        *slot = cur;
+        cur += idir;
+    }
+    lons[ni - 1] = if lon2 > 0.0 {
+        normalise_longitude(lon2)
+    } else {
+        lon2
+    };
+    lons
+}
+
+/// Binary search matching `Gaussian.cc:98-119`.
+fn binary_search_gaussian_lat(lats: &[f64], target: f64) -> Option<usize> {
+    let mut low = 0isize;
+    let mut high = lats.len() as isize - 1;
+    while low <= high {
+        let mid = ((low + high) / 2) as usize;
+        if (target - lats[mid]).abs() < 1e-3 {
+            return Some(mid);
+        }
+        if target < lats[mid] {
+            low = mid as isize + 1;
+        } else {
+            high = mid as isize - 1;
+        }
+    }
+    None
+}
+
+fn binary_search_descending_floor(lats: &[f64], x: f64) -> usize {
+    let mut jl = 0usize;
+    let mut ju = lats.len() - 1;
+    while ju - jl > 1 {
+        let jm = (ju + jl) >> 1;
+        if (x - lats[jm]).abs() < 1e-3 {
+            return jm;
+        }
+        if x < lats[jm] {
+            jl = jm;
+        } else {
+            ju = jm;
+        }
+    }
+    jl
+}
+
+fn is_gaussian_global(
+    lat1: f64,
+    lat2: f64,
+    lon1: f64,
+    lon2: f64,
+    num_points_equator: u32,
+    lats: &[f64],
+    angular_precision: f64,
+) -> bool {
+    if lats.len() < 2 || num_points_equator == 0 {
+        return false;
+    }
+    let d = (lats[0] - lats[1]).abs();
+    let delta = 360.0 / (num_points_equator as f64);
+    let lon2_global = 360.0 - delta;
+    let lon2_diff = (lon2 - lon2_global).abs() - delta;
+    !((lat1 - lats[0]).abs() >= d
+        || (lat2 + lats[0]).abs() >= d
+        || lon1 != 0.0
+        || lon2_diff > angular_precision)
+}
+
+/// Compute `npoints` and `olon_first` for one row of a reduced Gaussian subarea
+/// (`grib_gaussian_reduced.cc:270-310`). Uses exact rational microdegree comparison.
+fn reduced_row_subarea(pl_j: u32, lon_first: f64, lon_last: f64) -> (usize, f64) {
+    let mut lon_e = lon_last;
+    while lon_e < lon_first {
+        lon_e += 360.0;
+    }
+    // Compare using 10^9 scaled integers to avoid precision drift at 360 / pl_j multiples
+    const SCALE: i128 = 1_000_000_000;
+    let w_num = (lon_first * SCALE as f64).round() as i128;
+    let e_num = (lon_e * SCALE as f64).round() as i128;
+    let pl_i = pl_j as i128;
+    let num_360 = 360 * SCALE;
+
+    // Nw = ceil(w / (360/pl)) = ceil(w_num * pl / num_360)
+    let nw =
+        (w_num * pl_i).div_euclid(num_360) + i128::from((w_num * pl_i).rem_euclid(num_360) != 0);
+    // Ne = floor(e / (360/pl)) = floor(e_num * pl / num_360)
+    let ne = (e_num * pl_i).div_euclid(num_360);
+    if nw > ne {
+        return (0, 0.0);
+    }
+    let count = (pl_i.min(ne - nw + 1)) as usize;
+    let olon_first = (nw as f64) * 360.0 / (pl_j as f64);
+    (count, olon_first)
+}
+
+const PROJ_RAD2DEG: f64 = 57.295_779_513_082_32;
+const PROJ_DEG2RAD: f64 = 0.017_453_292_519_943_295;
+const PROJ_PI_OVER_2: f64 = std::f64::consts::FRAC_PI_2;
+const PROJ_EPSILON: f64 = 1.0e-10;
+
+/// Port of `ecCodes` `unrotate` (`grib_geography.cc:279-330`).
+#[inline]
+fn unrotate_point(
+    inlat: f64,
+    inlon: f64,
+    angle_of_rot: f64,
+    south_pole_lat: f64,
+    south_pole_lon: f64,
+) -> (f64, f64) {
+    let latr = inlat * PROJ_DEG2RAD;
+    let lonr = inlon * PROJ_DEG2RAD;
+    let xd = lonr.cos() * latr.cos();
+    let yd = lonr.sin() * latr.cos();
+    let zd = latr.sin();
+
+    let t = -(90.0 + south_pole_lat);
+    let o = -south_pole_lon;
+
+    let sin_t = (PROJ_DEG2RAD * t).sin();
+    let cos_t = (PROJ_DEG2RAD * t).cos();
+    let sin_o = (PROJ_DEG2RAD * o).sin();
+    let cos_o = (PROJ_DEG2RAD * o).cos();
+
+    let x = cos_t * cos_o * xd + sin_o * yd + sin_t * cos_o * zd;
+    let y = -cos_t * sin_o * xd + cos_o * yd - sin_t * sin_o * zd;
+    let z = (-sin_t * xd + cos_t * zd).clamp(-1.0, 1.0);
+
+    let ret_lat = z.asin() * PROJ_RAD2DEG;
+    let ret_lon = y.atan2(x) * PROJ_RAD2DEG;
+
+    let rounded_lat = ((ret_lat * 1_000_000.0) as f32).round() as f64 / 1_000_000.0;
+    let rounded_lon = ((ret_lon * 1_000_000.0) as f32).round() as f64 / 1_000_000.0 - angle_of_rot;
+    (rounded_lat, rounded_lon)
+}
+
+#[inline]
+fn adjust_lon_radians(mut lon: f64) -> f64 {
+    if lon > PI {
+        lon -= 2.0 * PI;
+    }
+    if lon < -PI {
+        lon += 2.0 * PI;
+    }
+    lon
+}
+
+#[inline]
+fn compute_ellipsoid_phi(eccent: f64, ts: f64) -> Result<f64, DecodeError> {
+    let eccnth = 0.5 * eccent;
+    let mut phi = std::f64::consts::FRAC_PI_2 - 2.0 * ts.atan();
+    for _ in 0..=15 {
+        let sinpi = phi.sin();
+        let con = eccent * sinpi;
+        let dphi = std::f64::consts::FRAC_PI_2
+            - 2.0 * (ts * ((1.0 - con) / (1.0 + con)).powf(eccnth)).atan()
+            - phi;
+        phi += dphi;
+        if dphi.abs() <= PROJ_EPSILON {
+            return Ok(phi);
+        }
+    }
+    Err(DecodeError::InvalidData {
+        msg: "ellipsoid inverse latitude computation failed to converge".to_string(),
+    })
+}
+
+#[inline]
+fn compute_ellipsoid_m(eccent: f64, sinphi: f64, cosphi: f64) -> f64 {
+    let con = eccent * sinphi;
+    cosphi / (1.0 - con * con).sqrt()
+}
+
+#[inline]
+fn compute_ellipsoid_t(eccent: f64, phi: f64, sinphi: f64) -> f64 {
+    let con = eccent * sinphi;
+    let com = 0.5 * eccent;
+    let factor = ((1.0 - con) / (1.0 + con)).powf(com);
+    (0.5 * (std::f64::consts::FRAC_PI_2 - phi)).tan() / factor
+}
+
+fn build_regular_ll_1d(grid: &GridInfo) -> Result<(Vec<f64>, Vec<f64>), DecodeError> {
+    let ni = grid.ni.ok_or_else(|| DecodeError::InvalidData {
+        msg: format!("{} missing Ni", grid.grid_type),
+    })? as usize;
+    let nj = grid.nj.ok_or_else(|| DecodeError::InvalidData {
+        msg: format!("{} missing Nj", grid.grid_type),
+    })? as usize;
+    let lat1 = grid.lat_first.unwrap_or(0.0);
+    let lat2 = grid.lat_last.unwrap_or(0.0);
+    let lon1 = grid.lon_first.unwrap_or(0.0);
+    let lon2 = grid.lon_last.unwrap_or(0.0);
+    let mut jdir = if let Some(dj) = grid.dj {
+        dj
+    } else if nj > 1 {
+        (lat1 - lat2).abs() / ((nj - 1) as f64)
+    } else {
+        0.0
+    };
+    if grid.j_scans_positively {
+        jdir = -jdir;
+    }
+    let mut lats = Vec::with_capacity(nj);
+    let mut cur_lat = lat1;
+    for _ in 0..nj {
+        lats.push(cur_lat);
+        cur_lat -= jdir;
+    }
+    if nj > 0 {
+        lats[nj - 1] = lat2;
+    }
+    let lons = generate_regular_longitudes(lon1, lon2, ni, grid.i_scans_negatively);
+    Ok((lats, lons))
+}
+
+fn build_regular_gg_1d(grid: &GridInfo) -> Result<(Vec<f64>, Vec<f64>), DecodeError> {
+    let ni = grid.ni.ok_or_else(|| DecodeError::InvalidData {
+        msg: format!("{} missing Ni", grid.grid_type),
+    })? as usize;
+    let nj = grid.nj.ok_or_else(|| DecodeError::InvalidData {
+        msg: format!("{} missing Nj", grid.grid_type),
+    })? as usize;
+    let trunc = grid.n.ok_or_else(|| DecodeError::InvalidData {
+        msg: format!("{} missing N", grid.grid_type),
+    })? as usize;
+    let full_lats = gaussian_latitudes(trunc)?;
+    let size = full_lats.len();
+    let lat1 = grid.lat_first.unwrap_or(full_lats[0]);
+    let mut istart =
+        binary_search_gaussian_lat(&full_lats, lat1).ok_or_else(|| DecodeError::InvalidData {
+            msg: format!("failed to locate Gaussian start latitude {lat1}"),
+        })?;
+    let mut lats = Vec::with_capacity(nj);
+    if grid.j_scans_positively {
+        for _ in 0..nj {
+            lats.push(full_lats[istart]);
+            if istart == 0 {
+                istart = size - 1;
+            } else {
+                istart -= 1;
+            }
+        }
+    } else {
+        for _ in 0..nj {
+            lats.push(full_lats[istart]);
+            istart += 1;
+            if istart >= size {
+                istart = 0;
+            }
+        }
+    }
+    let lons = generate_regular_longitudes(
+        grid.lon_first.unwrap_or(0.0),
+        grid.lon_last.unwrap_or(0.0),
+        ni,
+        grid.i_scans_negatively,
+    );
+    Ok((lats, lons))
+}
+
+fn build_reduced_gg_1d(grid: &GridInfo) -> Result<(Vec<f64>, Vec<f64>), DecodeError> {
+    let trunc = grid.n.ok_or_else(|| DecodeError::InvalidData {
+        msg: format!("{} missing N", grid.grid_type),
+    })? as usize;
+    let pl = grid.pl.as_ref().ok_or_else(|| DecodeError::InvalidData {
+        msg: format!("{} missing pl array", grid.grid_type),
+    })?;
+    let full_lats = gaussian_latitudes(trunc)?;
+    let nv = grid.number_of_points;
+    let mut lats = Vec::with_capacity(nv);
+    let mut lons = Vec::with_capacity(nv);
+
+    let lat_first = grid.lat_first.unwrap_or(full_lats[0]);
+    let lat_last = grid.lat_last.unwrap_or(*full_lats.last().unwrap_or(&0.0));
+    let lon_first = normalise_longitude(grid.lon_first.unwrap_or(0.0));
+    let lon_last = normalise_longitude(grid.lon_last.unwrap_or(0.0));
+    let max_pl = pl.iter().copied().max().unwrap_or(0);
+    let ang_prec = grid
+        .angle_subdivisions
+        .map(|s| 1.0 / s)
+        .unwrap_or(1.0 / 1_000_000.0);
+    let is_global = is_gaussian_global(
+        lat_first, lat_last, lon_first, lon_last, max_pl, &full_lats, ang_prec,
+    );
+
+    if is_global && pl.len() <= full_lats.len() {
+        let mut overflow = false;
+        for (j, &row_count) in pl.iter().enumerate() {
+            if lats.len() + (row_count as usize) > nv {
+                overflow = true;
+                break;
+            }
+            let lat_j = full_lats[j];
+            let rc_f = row_count as f64;
+            for i in 0..row_count {
+                lons.push((i as f64) * 360.0 / rc_f);
+                lats.push(lat_j);
+            }
+        }
+        if !overflow && lats.len() == nv {
+            return Ok((lats, lons));
+        }
+        lats.clear();
+        lons.clear();
+    }
+
+    let start_lat_idx = binary_search_descending_floor(&full_lats, lat_first);
+    for (j, &pl_j) in pl.iter().enumerate() {
+        if pl_j == 0 {
+            continue;
+        }
+        let delta = 360.0 / (pl_j as f64);
+        let (row_count, olon_first) = reduced_row_subarea(pl_j, lon_first, lon_last);
+        let lat_j = full_lats.get(start_lat_idx + j).copied().unwrap_or(0.0);
+        for i in 0..row_count {
+            lons.push(normalise_longitude(olon_first + (i as f64) * delta));
+            lats.push(lat_j);
+        }
+    }
+    Ok((lats, lons))
+}
+
+/// Port of `PolarStereographic.cc:88-228`.
+fn build_polar_stereographic(grid: &GridInfo) -> Result<GridCoordinates, DecodeError> {
+    if grid.earth_is_oblate {
+        return Err(DecodeError::InvalidData {
+            msg: "polar_stereographic only supported for spherical earth".to_string(),
+        });
+    }
+    let nx = grid.ni.ok_or_else(|| DecodeError::InvalidData {
+        msg: "polar_stereographic missing Nx".to_string(),
+    })? as usize;
+    let ny = grid.nj.ok_or_else(|| DecodeError::InvalidData {
+        msg: "polar_stereographic missing Ny".to_string(),
+    })? as usize;
+    let nv = grid.number_of_points;
+    if nv != nx * ny {
+        return Err(DecodeError::InvalidData {
+            msg: format!("polar_stereographic point count mismatch ({nv} != {nx}x{ny})"),
+        });
+    }
+    let radius = grid.earth_radius_metres.unwrap_or(6_367_470.0);
+    let dx = grid.dx_metres.unwrap_or(0.0);
+    let dy = grid.dy_metres.unwrap_or(0.0);
+    let central_lon = grid.lov.unwrap_or(0.0) * PROJ_DEG2RAD;
+    let central_lat = grid.lad.unwrap_or(60.0) * PROJ_DEG2RAD;
+    let lat_first = grid.lat_first.unwrap_or(0.0) * PROJ_DEG2RAD;
+    let lon_first = grid.lon_first.unwrap_or(0.0) * PROJ_DEG2RAD;
+
+    let sign = if central_lat < 0.0 { -1.0 } else { 1.0 };
+    let has_secant = (central_lat.abs() - PROJ_PI_OVER_2).abs() > PROJ_EPSILON;
+    let (mcs, tcs) = if has_secant {
+        let con1 = sign * central_lat;
+        (con1.cos(), (0.5 * (PROJ_PI_OVER_2 - con1)).tan())
+    } else {
+        (0.0, 1.0)
+    };
+
+    let con1 = sign * (lon_first - central_lon);
+    let ts_init = (0.5 * (PROJ_PI_OVER_2 - sign * lat_first)).tan();
+    let height = if has_secant {
+        radius * mcs * ts_init / tcs
+    } else {
+        2.0 * radius * ts_init
+    };
+    let false_easting = -(sign * height * con1.sin());
+    let false_northing = -(-sign * height * con1.cos());
+
+    let mut lats = Vec::with_capacity(nv);
+    let mut lons = Vec::with_capacity(nv);
+    for j in 0..ny {
+        let y = (j as f64) * dy;
+        for i in 0..nx {
+            let x = (i as f64) * dx;
+            let px = (x - false_easting) * sign;
+            let py = (y - false_northing) * sign;
+            let rh = (px * px + py * py).sqrt();
+            let ts = if has_secant {
+                rh * tcs / (radius * mcs)
+            } else {
+                rh / (2.0 * radius)
+            };
+            let lat_deg = sign * (PROJ_PI_OVER_2 - 2.0 * ts.atan()) * PROJ_RAD2DEG;
+            let lon_rad = if rh == 0.0 {
+                sign * central_lon
+            } else {
+                sign * px.atan2(-py) + central_lon
+            };
+            let mut lon_deg = lon_rad * PROJ_RAD2DEG;
+            while lon_deg < 0.0 {
+                lon_deg += 360.0;
+            }
+            while lon_deg > 360.0 {
+                lon_deg -= 360.0;
+            }
+            lats.push(lat_deg);
+            lons.push(lon_deg);
+        }
+    }
+    Ok(GridCoordinates::Regular2D {
+        ny,
+        nx,
+        latitudes: lats,
+        longitudes: lons,
+    })
+}
+
+/// Port of `LambertConformal.cc:99-454`.
+fn build_lambert(grid: &GridInfo) -> Result<GridCoordinates, DecodeError> {
+    let nx = grid.ni.ok_or_else(|| DecodeError::InvalidData {
+        msg: "lambert missing Nx".to_string(),
+    })? as usize;
+    let ny = grid.nj.ok_or_else(|| DecodeError::InvalidData {
+        msg: "lambert missing Ny".to_string(),
+    })? as usize;
+    let nv = grid.number_of_points;
+    if nv != nx * ny {
+        return Err(DecodeError::InvalidData {
+            msg: format!("lambert point count mismatch ({nv} != {nx}x{ny})"),
+        });
+    }
+    let latin1_deg = grid.latin1.unwrap_or(0.0);
+    let latin2_deg = grid.latin2.unwrap_or(latin1_deg);
+    if (latin1_deg + latin2_deg).abs() < PROJ_EPSILON {
+        return Err(DecodeError::InvalidData {
+            msg: "lambert standard parallels cannot be equal and opposite across the equator"
+                .to_string(),
+        });
+    }
+
+    let dx = grid.dx_metres.unwrap_or(0.0);
+    let dy = grid.dy_metres.unwrap_or(0.0);
+    let lat_first_rad = grid.lat_first.unwrap_or(0.0) * PROJ_DEG2RAD;
+    let lon_first_rad = grid.lon_first.unwrap_or(0.0) * PROJ_DEG2RAD;
+    let lov_rad = grid.lov.unwrap_or(0.0) * PROJ_DEG2RAD;
+    let lad_rad = grid.lad.unwrap_or(latin1_deg) * PROJ_DEG2RAD;
+    let latin1_rad = latin1_deg * PROJ_DEG2RAD;
+    let latin2_rad = latin2_deg * PROJ_DEG2RAD;
+
+    let mut lats = Vec::with_capacity(nv);
+    let mut lons = Vec::with_capacity(nv);
+
+    if grid.earth_is_oblate {
+        let minor = grid.earth_minor_axis_metres.unwrap_or(6_356_752.314);
+        let major = grid.earth_major_axis_metres.unwrap_or(6_378_137.0);
+        let ratio = minor / major;
+        let e = (1.0 - ratio * ratio).sqrt();
+
+        let sin1 = latin1_rad.sin();
+        let ms1 = compute_ellipsoid_m(e, sin1, latin1_rad.cos());
+        let ts1 = compute_ellipsoid_t(e, latin1_rad, sin1);
+
+        let sin2 = latin2_rad.sin();
+        let ms2 = compute_ellipsoid_m(e, sin2, latin2_rad.cos());
+        let ts2 = compute_ellipsoid_t(e, latin2_rad, sin2);
+
+        let ts0 = compute_ellipsoid_t(e, lad_rad, lad_rad.sin());
+        let ns = if (latin1_rad - latin2_rad).abs() > PROJ_EPSILON {
+            (ms1 / ms2).ln() / (ts1 / ts2).ln()
+        } else {
+            sin1
+        };
+        let f = ms1 / (ns * ts1.powf(ns));
+        let rh = major * f * ts0.powf(ns);
+
+        let rh1_init = if (lat_first_rad.abs() - std::f64::consts::FRAC_PI_2).abs() > PROJ_EPSILON {
+            let ts = compute_ellipsoid_t(e, lat_first_rad, lat_first_rad.sin());
+            major * f * ts.powf(ns)
+        } else {
+            if lat_first_rad * ns <= 0.0 {
+                return Err(DecodeError::InvalidData {
+                    msg: "lambert first point cannot be projected at opposite pole".to_string(),
+                });
+            }
+            0.0
+        };
+        let theta0 = ns * adjust_lon_radians(lon_first_rad - lov_rad);
+        let false_easting = -(rh1_init * theta0.sin());
+        let false_northing = -(rh - rh1_init * theta0.cos());
+
+        for j in 0..ny {
+            let y = (j as f64) * dy;
+            for i in 0..nx {
+                let x = (i as f64) * dx;
+                let px = x - false_easting;
+                let py = rh - y + false_northing;
+                let mut rh1 = (px * px + py * py).sqrt();
+                let mut con = 1.0;
+                if ns <= 0.0 {
+                    rh1 = -rh1;
+                    con = -con;
+                }
+                let theta = if rh1 != 0.0 {
+                    (con * px).atan2(con * py)
+                } else {
+                    0.0
+                };
+                let lat_rad = if rh1 != 0.0 || ns > 0.0 {
+                    let ts = (rh1 / (major * f)).powf(1.0 / ns);
+                    compute_ellipsoid_phi(e, ts)?
+                } else {
+                    -std::f64::consts::FRAC_PI_2
+                };
+                let lon_rad = adjust_lon_radians(theta / ns + lov_rad);
+                lats.push(lat_rad * PROJ_RAD2DEG);
+                lons.push(normalise_longitude(lon_rad * PROJ_RAD2DEG));
+            }
+        }
+    } else {
+        let radius = grid.earth_radius_metres.unwrap_or(6_367_470.0);
+        let n = if (latin1_rad - latin2_rad).abs() < 1.0e-9 {
+            latin1_rad.sin()
+        } else {
+            (latin1_rad.cos() / latin2_rad.cos()).ln()
+                / ((std::f64::consts::FRAC_PI_4 + latin2_rad / 2.0).tan()
+                    / (std::f64::consts::FRAC_PI_4 + latin1_rad / 2.0).tan())
+                .ln()
+        };
+        let f = (latin1_rad.cos()
+            * (std::f64::consts::FRAC_PI_4 + latin1_rad / 2.0)
+                .tan()
+                .powf(n))
+            / n;
+        let rho = radius
+            * f
+            * (std::f64::consts::FRAC_PI_4 + lat_first_rad / 2.0)
+                .tan()
+                .powf(-n);
+        let rho0_bare = f * (std::f64::consts::FRAC_PI_4 + lad_rad / 2.0).tan().powf(-n);
+        let rho0 = radius * rho0_bare;
+        let lon_diff = adjust_lon_radians(lon_first_rad - lov_rad);
+        let angle = n * lon_diff;
+        let x0 = rho * angle.sin();
+        let y0 = rho0 - rho * angle.cos();
+
+        for j in 0..ny {
+            let y = y0 + (j as f64) * dy;
+            for i in 0..nx {
+                let x = x0 + (i as f64) * dx;
+                let mut px = x / radius;
+                let mut py = rho0_bare - (y / radius);
+                let mut rho_pt = px.hypot(py);
+                let (lon_deg, lat_deg) = if rho_pt != 0.0 {
+                    if n < 0.0 {
+                        rho_pt = -rho_pt;
+                        px = -px;
+                        py = -py;
+                    }
+                    let lat_rad =
+                        2.0 * (f / rho_pt).powf(1.0 / n).atan() - std::f64::consts::FRAC_PI_2;
+                    let lon_rad = px.atan2(py) / n;
+                    ((lon_rad + lov_rad) * PROJ_RAD2DEG, lat_rad * PROJ_RAD2DEG)
+                } else {
+                    (
+                        0.0,
+                        (if n > 0.0 {
+                            std::f64::consts::FRAC_PI_2
+                        } else {
+                            -std::f64::consts::FRAC_PI_2
+                        }) * PROJ_RAD2DEG,
+                    )
+                };
+                lats.push(lat_deg);
+                lons.push(normalise_longitude(lon_deg));
+            }
+        }
+    }
+
+    Ok(GridCoordinates::Regular2D {
+        ny,
+        nx,
+        latitudes: lats,
+        longitudes: lons,
+    })
+}
+
+/// Port of `Mercator.cc:85-249`.
+fn build_mercator(grid: &GridInfo) -> Result<GridCoordinates, DecodeError> {
+    let nx = grid.ni.ok_or_else(|| DecodeError::InvalidData {
+        msg: "mercator missing Ni".to_string(),
+    })? as usize;
+    let ny = grid.nj.ok_or_else(|| DecodeError::InvalidData {
+        msg: "mercator missing Nj".to_string(),
+    })? as usize;
+    let nv = grid.number_of_points;
+    if nv != nx * ny {
+        return Err(DecodeError::InvalidData {
+            msg: format!("mercator point count mismatch ({nv} != {nx}x{ny})"),
+        });
+    }
+
+    let (minor, major) = if grid.earth_is_oblate {
+        (
+            grid.earth_minor_axis_metres.unwrap_or(6_356_752.314),
+            grid.earth_major_axis_metres.unwrap_or(6_378_137.0),
+        )
+    } else {
+        let r = grid.earth_radius_metres.unwrap_or(6_367_470.0);
+        (r, r)
+    };
+
+    let di = grid.dx_metres.unwrap_or(0.0);
+    let dj = grid.dy_metres.unwrap_or(0.0);
+    let lat_first_rad = grid.lat_first.unwrap_or(0.0) * PROJ_DEG2RAD;
+    let lon_first_rad = grid.lon_first.unwrap_or(0.0) * PROJ_DEG2RAD;
+    let lad_rad = grid.lad.unwrap_or(0.0) * PROJ_DEG2RAD;
+    let orient_rad = grid.orientation_of_grid.unwrap_or(0.0) * PROJ_DEG2RAD;
+
+    if (lat_first_rad.abs() - std::f64::consts::FRAC_PI_2).abs() <= PROJ_EPSILON {
+        return Err(DecodeError::InvalidData {
+            msg: "mercator transformation cannot be computed at the poles".to_string(),
+        });
+    }
+
+    let temp = minor / major;
+    let es = 1.0 - temp * temp;
+    let e = es.sqrt();
+    let sin_lad = lad_rad.sin();
+    let m1 = lad_rad.cos() / (1.0 - es * sin_lad * sin_lad).sqrt();
+
+    let ts0 = compute_ellipsoid_t(e, lat_first_rad, lat_first_rad.sin());
+    let false_easting = -(major * m1 * adjust_lon_radians(lon_first_rad - orient_rad));
+    let false_northing = -(-major * m1 * ts0.ln());
+
+    let mut lats = Vec::with_capacity(nv);
+    let mut lons = Vec::with_capacity(nv);
+    for j in 0..ny {
+        let y = (j as f64) * dj;
+        let py = y - false_northing;
+        let ts = (-py / (major * m1)).exp();
+        let lat_deg = compute_ellipsoid_phi(e, ts)? * PROJ_RAD2DEG;
+        for i in 0..nx {
+            let x = (i as f64) * di;
+            let px = x - false_easting;
+            let lon_rad = adjust_lon_radians(orient_rad + px / (major * m1));
+            lats.push(lat_deg);
+            lons.push(normalise_longitude(lon_rad * PROJ_RAD2DEG));
+        }
+    }
+
+    Ok(GridCoordinates::Regular2D {
+        ny,
+        nx,
+        latitudes: lats,
+        longitudes: lons,
+    })
+}
+
+/// Generate coordinate arrays for `grid`.
+pub fn build_grid_coordinates(grid: &GridInfo) -> Result<GridCoordinates, DecodeError> {
+    match grid.grid_type.as_str() {
+        "regular_ll" => {
+            let (latitudes, longitudes) = build_regular_ll_1d(grid)?;
+            Ok(GridCoordinates::Regular1D {
+                latitudes,
+                longitudes,
+            })
+        }
+        "rotated_ll" => {
+            let (lats_1d, lons_1d) = build_regular_ll_1d(grid)?;
+            let ny = lats_1d.len();
+            let nx = lons_1d.len();
+            let nv = ny * nx;
+            let angle = grid.angle_of_rotation.unwrap_or(0.0);
+            let sp_lat = grid.lat_south_pole.unwrap_or(0.0);
+            let sp_lon = grid.lon_south_pole.unwrap_or(0.0);
+            let mut lats = Vec::with_capacity(nv);
+            let mut lons = Vec::with_capacity(nv);
+            if !grid.j_points_are_consecutive {
+                for &rlat in &lats_1d {
+                    for &rlon in &lons_1d {
+                        let (ulat, ulon) = unrotate_point(rlat, rlon, angle, sp_lat, sp_lon);
+                        lats.push(ulat);
+                        lons.push(ulon);
+                    }
+                }
+            } else {
+                for e in 0..nv {
+                    let rlat = lats_1d[e % ny];
+                    let rlon = lons_1d[e / ny];
+                    let (ulat, ulon) = unrotate_point(rlat, rlon, angle, sp_lat, sp_lon);
+                    lats.push(ulat);
+                    lons.push(ulon);
+                }
+            }
+            Ok(GridCoordinates::Regular2D {
+                ny,
+                nx,
+                latitudes: lats,
+                longitudes: lons,
+            })
+        }
+        "regular_gg" => {
+            let (latitudes, longitudes) = build_regular_gg_1d(grid)?;
+            Ok(GridCoordinates::Regular1D {
+                latitudes,
+                longitudes,
+            })
+        }
+        "rotated_gg" => {
+            let (lats_1d, lons_1d) = build_regular_gg_1d(grid)?;
+            let ny = lats_1d.len();
+            let nx = lons_1d.len();
+            let nv = ny * nx;
+            let mut lats = Vec::with_capacity(nv);
+            let mut lons = Vec::with_capacity(nv);
+            if !grid.j_points_are_consecutive {
+                for &rlat in &lats_1d {
+                    for &rlon in &lons_1d {
+                        lats.push(rlat);
+                        lons.push(rlon);
+                    }
+                }
+            } else {
+                for e in 0..nv {
+                    lats.push(lats_1d[e % ny]);
+                    lons.push(lons_1d[e / ny]);
+                }
+            }
+            Ok(GridCoordinates::Regular2D {
+                ny,
+                nx,
+                latitudes: lats,
+                longitudes: lons,
+            })
+        }
+        "reduced_gg" => {
+            let (latitudes, longitudes) = build_reduced_gg_1d(grid)?;
+            Ok(GridCoordinates::Reduced1D {
+                latitudes,
+                longitudes,
+            })
+        }
+        "reduced_rotated_gg" => {
+            let (mut latitudes, mut longitudes) = build_reduced_gg_1d(grid)?;
+            let angle = grid.angle_of_rotation.unwrap_or(0.0);
+            let sp_lat = grid.lat_south_pole.unwrap_or(0.0);
+            let sp_lon = grid.lon_south_pole.unwrap_or(0.0);
+            for (lat, lon) in latitudes.iter_mut().zip(longitudes.iter_mut()) {
+                let (ulat, ulon) = unrotate_point(*lat, *lon, angle, sp_lat, sp_lon);
+                *lat = ulat;
+                *lon = ulon;
+            }
+            Ok(GridCoordinates::Reduced1D {
+                latitudes,
+                longitudes,
+            })
+        }
+        "polar_stereographic" => build_polar_stereographic(grid),
+        "lambert" => build_lambert(grid),
+        "mercator" => build_mercator(grid),
+        "reduced_ll" => {
+            let nj = grid.nj.ok_or_else(|| DecodeError::InvalidData {
+                msg: "reduced_ll missing Nj".to_string(),
+            })? as usize;
+            let pl = grid.pl.as_ref().ok_or_else(|| DecodeError::InvalidData {
+                msg: "reduced_ll missing pl array".to_string(),
+            })?;
+            let lat1 = grid.lat_first.unwrap_or(0.0);
+            let lat2 = grid.lat_last.unwrap_or(0.0);
+            let lon1 = grid.lon_first.unwrap_or(0.0);
+            let lon2 = grid.lon_last.unwrap_or(0.0);
+            let mut jdirinc = grid.dj.unwrap_or_else(|| {
+                if nj > 1 {
+                    (lat1 - lat2).abs() / ((nj - 1) as f64)
+                } else {
+                    0.0
+                }
+            });
+            if lat1 > lat2 {
+                jdirinc = -jdirinc;
+            }
+            let plmax = pl.iter().copied().max().unwrap_or(1).max(1) as f64;
+            let dimin = 360.0 / plmax;
+            let (dlon, is_local) = if 360.0 - (lon2 - lon1).abs() < 2.0 * dimin {
+                (360.0, 0usize)
+            } else if lon2 < lon1 {
+                (lon2 + 360.0 - lon1, 1usize)
+            } else {
+                (lon2 - lon1, 1usize)
+            };
+            let nv = grid.number_of_points;
+            let mut lats = Vec::with_capacity(nv);
+            let mut lons = Vec::with_capacity(nv);
+            let mut laf = lat1;
+            for &pl_j in pl.iter() {
+                let nlons = pl_j as usize;
+                let nlons2 = nlons.saturating_sub(is_local).max(1) as f64;
+                let idirinc = dlon / nlons2;
+                let mut tlof = lon1;
+                for _ in 0..nlons {
+                    lats.push(laf);
+                    lons.push(tlof);
+                    tlof += idirinc;
+                }
+                laf += jdirinc;
+            }
+            Ok(GridCoordinates::Reduced1D {
+                latitudes: lats,
+                longitudes: lons,
+            })
+        }
+        "sh" | "rotated_sh" | "stretched_sh" | "stretched_rotated_sh" => {
+            Ok(GridCoordinates::Spectral {
+                j: grid.j_param.unwrap_or(0),
+                k: grid.k_param.unwrap_or(0),
+                m: grid.m_param.unwrap_or(0),
+            })
+        }
+        other => Ok(GridCoordinates::UnsupportedProjection {
+            grid_type: other.to_string(),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gaussian_latitudes_n2_symmetry_and_values() {
+        // N=2 -> 4 Gaussian latitudes: ±52.4357... and ±18.1886...
+        let lats = gaussian_latitudes(2).unwrap();
+        assert_eq!(lats.len(), 4);
+        assert!((lats[0] - (-lats[3])).abs() < 1e-13);
+        assert!((lats[1] - (-lats[2])).abs() < 1e-13);
+        // Cos(lat) = roots of P_4(mu) = (35*mu^4 - 30*mu^2 + 3)/8 -> mu^2 = (15 ± sqrt(120))/35
+        let mu0 = ((15.0 + 120.0_f64.sqrt()) / 35.0).sqrt();
+        let expected_lat0 = mu0.asin() * 180.0 / PI;
+        assert!((lats[0] - expected_lat0).abs() < 1e-12);
+    }
+}

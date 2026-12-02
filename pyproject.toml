@@ -1,0 +1,89 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "gribx"
+dynamic = ["version"]
+description = "Pure-Rust GRIB1/GRIB2 decoding core, compiled ecCodes registry, and zero-lock xarray backend"
+readme = "README.md"
+authors = [{ name = "Qianye Su", email = "suqianye2000@gmail.com" }]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.9"
+keywords = [
+    "atmospheric-science",
+    "meteorology",
+    "climate",
+    "grib",
+    "grib2",
+    "xarray",
+    "rust",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Topic :: Scientific/Engineering :: Atmospheric Science",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Rust",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+]
+dependencies = [
+    "numpy>=1.24.0",
+    "xarray>=2023.1.0",
+]
+
+[project.optional-dependencies]
+eccodes = [
+    "eccodes>=2.35",
+]
+dev = [
+    "pytest>=7.0",
+    "cfgrib>=0.9.15",
+    "eccodes>=2.50",
+    "dask",
+]
+
+[project.urls]
+"Homepage" = "https://github.com/skyborn-org/gribx"
+"Repository" = "https://github.com/skyborn-org/gribx"
+"Bug Tracker" = "https://github.com/skyborn-org/gribx/issues"
+
+[project.entry-points."xarray.backends"]
+gribx = "gribx.xarray_plugin:GribxBackendEntrypoint"
+
+[tool.maturin]
+module-name = "gribx._gribx_rs"
+manifest-path = "rust/gribx-py/Cargo.toml"
+python-source = "src"
+exclude = [
+    "tools/**",
+    "tests/**",
+    "target/**",
+    "rust/target/**",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E501"]

@@ -1,0 +1,1422 @@
+"""Pure-Python CF-compatible hypercube builder and batched OnDiskArray for gribx."""
+
+from __future__ import annotations
+
+import datetime
+import json
+import logging
+import os
+import sys
+import threading
+from collections import OrderedDict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from . import (
+    GribIndex,
+    PrecisionLimitError,
+    UnsupportedPackingError,
+    __version__,
+)
+
+sys.dont_write_bytecode = True
+
+LOG = logging.getLogger(__name__)
+_MARKER = object()
+
+DEFAULT_EPOCH = datetime.datetime(1970, 1, 1)
+DEFAULT_VALUES_DTYPE = np.dtype("float32")
+MISSING_VALUE_INDICATOR = float(np.finfo(np.float32).max)
+_DATE_TIME_CACHE: dict[tuple[int, int], int] = {}
+
+# Taken from ecCodes stepUnits.table (seconds per step unit)
+GRIB_STEP_UNITS_TO_SECONDS: list[int | None] = [
+    60,     # 0: m
+    3600,   # 1: h
+    86400,  # 2: D
+    None,   # 3: M
+    None,   # 4: Y
+    None,   # 5: 10Y
+    None,   # 6: 30Y
+    None,   # 7: C
+    None,   # 8:
+    None,   # 9:
+    10800,  # 10: 3h
+    21600,  # 11: 6h
+    43200,  # 12: 12h
+    1,      # 13: s
+    900,    # 14: 15m
+    1800,   # 15: 30m
+]
+
+_STEP_SUFFIX_TO_SECONDS: dict[str, int] = {
+    "s": 1,
+    "m": 60,
+    "h": 3600,
+    "D": 86400,
+    "d": 86400,
+}
+
+GLOBAL_ATTRIBUTES_KEYS = ["edition", "centre", "centreDescription", "subCentre"]
+
+DATA_ATTRIBUTES_KEYS = [
+    "paramId",
+    "dataType",
+    "numberOfPoints",
+    "typeOfLevel",
+    "stepUnits",
+    "stepType",
+    "gridType",
+    "uvRelativeToGrid",
+]
+
+EXTRA_DATA_ATTRIBUTES_KEYS = [
+    "shortName",
+    "units",
+    "name",
+    "cfName",
+    "cfVarName",
+    "missingValue",
+    "totalNumber",
+    "numberOfDirections",
+    "numberOfFrequencies",
+    "NV",
+    "gridDefinitionDescription",
+]
+
+GRID_TYPE_MAP: dict[str, list[str]] = {
+    "regular_ll": [
+        "Nx",
+        "iDirectionIncrementInDegrees",
+        "iScansNegatively",
+        "longitudeOfFirstGridPointInDegrees",
+        "longitudeOfLastGridPointInDegrees",
+        "Ny",
+        "jDirectionIncrementInDegrees",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+        "latitudeOfFirstGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+    ],
+    "rotated_ll": [
+        "Nx",
+        "Ny",
+        "angleOfRotationInDegrees",
+        "iDirectionIncrementInDegrees",
+        "iScansNegatively",
+        "jDirectionIncrementInDegrees",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+        "latitudeOfFirstGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+        "latitudeOfSouthernPoleInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "longitudeOfLastGridPointInDegrees",
+        "longitudeOfSouthernPoleInDegrees",
+    ],
+    "reduced_ll": [
+        "Ny",
+        "jDirectionIncrementInDegrees",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+        "latitudeOfFirstGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+    ],
+    "regular_gg": [
+        "N",
+        "Ni",
+        "Nj",
+        "iDirectionIncrementInDegrees",
+        "iScansNegatively",
+        "jScansPositively",
+        "jPointsAreConsecutive",
+        "longitudeOfFirstGridPointInDegrees",
+        "longitudeOfLastGridPointInDegrees",
+        "latitudeOfFirstGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+    ],
+    "rotated_gg": [
+        "Nx",
+        "Ny",
+        "angleOfRotationInDegrees",
+        "iDirectionIncrementInDegrees",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+        "latitudeOfFirstGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+        "latitudeOfSouthernPoleInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "longitudeOfLastGridPointInDegrees",
+        "longitudeOfSouthernPoleInDegrees",
+        "N",
+    ],
+    "lambert": [
+        "LaDInDegrees",
+        "LoVInDegrees",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+        "latitudeOfFirstGridPointInDegrees",
+        "latitudeOfSouthernPoleInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "longitudeOfSouthernPoleInDegrees",
+        "DyInMetres",
+        "DxInMetres",
+        "Latin2InDegrees",
+        "Latin1InDegrees",
+        "Ny",
+        "Nx",
+    ],
+    "reduced_gg": ["N", "pl"],
+    "sh": ["M", "K", "J"],
+}
+
+ENSEMBLE_KEYS = ["number"]
+VERTICAL_KEYS = ["level:float"]
+DATA_TIME_KEYS = ["dataDate", "dataTime", "endStep"]
+ALL_REF_TIME_KEYS = [
+    "time",
+    "step",
+    "valid_time",
+    "verifying_time",
+    "forecastMonth",
+    "indexing_time",
+    "valid_month",
+]
+SPECTRA_KEYS = ["directionNumber", "frequencyNumber"]
+
+ALL_HEADER_DIMS = ENSEMBLE_KEYS + VERTICAL_KEYS + SPECTRA_KEYS
+HASH_KEYS = ["md5GridSection"]
+
+INDEX_KEYS = sorted(
+    GLOBAL_ATTRIBUTES_KEYS + DATA_ATTRIBUTES_KEYS + DATA_TIME_KEYS + ALL_HEADER_DIMS + HASH_KEYS
+)
+
+COORD_ATTRS: dict[str, dict[str, Any]] = {
+    # geography
+    "latitude": {"units": "degrees_north", "standard_name": "latitude", "long_name": "latitude"},
+    "longitude": {"units": "degrees_east", "standard_name": "longitude", "long_name": "longitude"},
+    # vertical
+    "depthBelowLand": {
+        "units": "m",
+        "positive": "down",
+        "long_name": "soil depth",
+        "standard_name": "depth",
+    },
+    "depthBelowLandLayer": {
+        "units": "m",
+        "positive": "down",
+        "long_name": "soil depth",
+        "standard_name": "depth",
+    },
+    "hybrid": {
+        "units": "1",
+        "positive": "down",
+        "long_name": "hybrid level",
+        "standard_name": "atmosphere_hybrid_sigma_pressure_coordinate",
+    },
+    "heightAboveGround": {
+        "units": "m",
+        "positive": "up",
+        "long_name": "height above the surface",
+        "standard_name": "height",
+    },
+    "isobaricInhPa": {
+        "units": "hPa",
+        "positive": "down",
+        "stored_direction": "decreasing",
+        "standard_name": "air_pressure",
+        "long_name": "pressure",
+    },
+    "isobaricInPa": {
+        "units": "Pa",
+        "positive": "down",
+        "stored_direction": "decreasing",
+        "standard_name": "air_pressure",
+        "long_name": "pressure",
+    },
+    "isobaricLayer": {
+        "units": "Pa",
+        "positive": "down",
+        "standard_name": "air_pressure",
+        "long_name": "pressure",
+    },
+    # ensemble
+    "number": {
+        "units": "1",
+        "standard_name": "realization",
+        "long_name": "ensemble member numerical id",
+    },
+    # time
+    "step": {
+        "units": "hours",
+        "standard_name": "forecast_period",
+        "long_name": "time since forecast_reference_time",
+        "dtype": "timedelta64[ns]",
+    },
+    "time": {
+        "units": "seconds since 1970-01-01T00:00:00",
+        "calendar": "proleptic_gregorian",
+        "standard_name": "forecast_reference_time",
+        "long_name": "initial time of forecast",
+    },
+    "indexing_time": {
+        "units": "seconds since 1970-01-01T00:00:00",
+        "calendar": "proleptic_gregorian",
+        "standard_name": "forecast_reference_time",
+        "long_name": "nominal initial time of forecast",
+    },
+    "valid_time": {
+        "units": "seconds since 1970-01-01T00:00:00",
+        "calendar": "proleptic_gregorian",
+        "standard_name": "time",
+        "long_name": "time",
+    },
+    "valid_month": {
+        "units": "seconds since 1970-01-01T00:00:00",
+        "calendar": "proleptic_gregorian",
+        "standard_name": "time",
+        "long_name": "time",
+    },
+    "verifying_time": {
+        "units": "seconds since 1970-01-01T00:00:00",
+        "calendar": "proleptic_gregorian",
+        "standard_name": "time",
+        "long_name": "time",
+    },
+    "forecastMonth": {"units": "1", "long_name": "months since forecast_reference_time"},
+}
+
+GEOCACHE: dict[
+    tuple[str, tuple[str, ...]],
+    tuple[tuple[str, ...], tuple[int, ...], dict[str, "Variable"]],
+] = {}
+
+
+class DatasetBuildError(ValueError):
+    """Error raised when a GRIB file cannot be represented as a single hypercube."""
+
+    def __str__(self) -> str:
+        return str(self.args[0])
+
+
+def from_grib_date_time(
+    message: Mapping[str, Any],
+    date_key: str = "dataDate",
+    time_key: str = "dataTime",
+    epoch: datetime.datetime = DEFAULT_EPOCH,
+) -> int:
+    """Return seconds since ``epoch`` from GRIB date/time metadata keys."""
+    date = int(message[date_key])
+    time = int(message[time_key])
+    if epoch is DEFAULT_EPOCH:
+        cache_key = (date, time)
+        cached = _DATE_TIME_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        hour = time // 100
+        minute = time % 100
+        year = date // 10000
+        month = date // 100 % 100
+        day = date % 100
+        result = int((datetime.datetime(year, month, day, hour, minute) - DEFAULT_EPOCH).total_seconds())
+        if len(_DATE_TIME_CACHE) >= 4096:
+            _DATE_TIME_CACHE.clear()
+        _DATE_TIME_CACHE[cache_key] = result
+        return result
+    hour = time // 100
+    minute = time % 100
+    year = date // 10000
+    month = date // 100 % 100
+    day = date % 100
+    data_datetime = datetime.datetime(year, month, day, hour, minute)
+    return int((data_datetime - epoch).total_seconds())
+
+
+def from_grib_step(
+    message: Mapping[str, Any],
+    step_key: str = "endStep",
+    step_unit_key: str = "stepUnits",
+) -> float:
+    """Convert GRIB ``endStep`` (integer or suffixed string such as ``'0m'``/``'30m'``) to hours."""
+    raw_step = message[step_key]
+    step_unit = int(message.get(step_unit_key, 1))
+    if isinstance(raw_step, (int, np.integer)) and not isinstance(raw_step, bool):
+        to_seconds = GRIB_STEP_UNITS_TO_SECONDS[step_unit] if 0 <= step_unit < len(GRIB_STEP_UNITS_TO_SECONDS) else None
+        if to_seconds is None:
+            raise ValueError(f"unsupported stepUnit {step_unit!r}")
+        return float(int(raw_step) * to_seconds / 3600.0)
+    if isinstance(raw_step, float):
+        to_seconds = GRIB_STEP_UNITS_TO_SECONDS[step_unit] if 0 <= step_unit < len(GRIB_STEP_UNITS_TO_SECONDS) else None
+        if to_seconds is None:
+            raise ValueError(f"unsupported stepUnit {step_unit!r}")
+        return float(raw_step * to_seconds / 3600.0)
+    if isinstance(raw_step, str):
+        text = raw_step.strip()
+        if not text or text == "unavailable":
+            raise KeyError(step_key)
+        if "-" in text[1:]:
+            text = text.rsplit("-", 1)[-1]
+        if text[-1] in _STEP_SUFFIX_TO_SECONDS:
+            unit_sec = _STEP_SUFFIX_TO_SECONDS[text[-1]]
+            return float(float(text[:-1]) * unit_sec / 3600.0)
+        to_seconds = GRIB_STEP_UNITS_TO_SECONDS[step_unit] if 0 <= step_unit < len(GRIB_STEP_UNITS_TO_SECONDS) else None
+        if to_seconds is None:
+            raise ValueError(f"unsupported stepUnit {step_unit!r}")
+        return float(int(text) * to_seconds / 3600.0)
+    raise TypeError(f"unsupported step value {raw_step!r}")
+
+
+def from_grib_step_units(message: Mapping[str, Any]) -> int:
+    """Steps are always normalized to hours (stepUnits=1), matching cfgrib."""
+    return 1
+
+
+def from_grib_month(
+    message: Mapping[str, Any],
+    verifying_month_key: str = "verifyingMonth",
+    epoch: datetime.datetime = DEFAULT_EPOCH,
+) -> int:
+    """Return seconds since ``epoch`` for a YYYYMM verifying month key."""
+    date = int(message[verifying_month_key])
+    year = date // 100
+    month = date % 100
+    data_datetime = datetime.datetime(year, month, 1, 0, 0)
+    return int((data_datetime - epoch).total_seconds())
+
+
+def build_valid_time(time: np.ndarray, step: np.ndarray) -> tuple[tuple[str, ...], np.ndarray]:
+    """Compute ``valid_time`` dimensions and seconds-since-epoch values from ``time`` and ``step``."""
+    step_s = step * 3600
+    if len(time.shape) == 0 and len(step.shape) == 0:
+        data = time + step_s
+        dims: tuple[str, ...] = ()
+    elif len(time.shape) > 0 and len(step.shape) == 0:
+        data = time + step_s
+        dims = ("time",)
+    elif len(time.shape) == 0 and len(step.shape) > 0:
+        data = time + step_s
+        dims = ("step",)
+    else:
+        data = time[:, None] + step_s[None, :]
+        dims = ("time", "step")
+    return dims, data
+
+
+COMPUTED_GETTERS: dict[str, Any] = {
+    "time": lambda m: from_grib_date_time(m, "dataDate", "dataTime"),
+    "step": lambda m: from_grib_step(m),
+    "endStep": lambda m: from_grib_step(m),
+    "stepUnits": from_grib_step_units,
+    "valid_time": lambda m: from_grib_date_time(m, "validityDate", "validityTime"),
+    "verifying_time": lambda m: from_grib_month(m, "verifyingMonth"),
+    "indexing_time": lambda m: from_grib_date_time(m, "indexingDate", "indexingTime"),
+    "valid_month": lambda m: from_grib_date_time(m, "monthlyVerificationDate", "validityTime"),
+}
+
+_KEY_TYPES: dict[str, type | None] = {
+    "float": float,
+    "int": int,
+    "str": str,
+    "": None,
+}
+
+
+class SubmessageView(Mapping[str, Any]):
+    """Read-only dict-like view over one Rust SubmessageMeta dict with CF computed keys."""
+
+    __slots__ = ("_meta", "sub_index")
+
+    def __init__(self, meta: dict[str, Any], sub_index: int) -> None:
+        self._meta = meta
+        self.sub_index = sub_index
+
+    def __getitem__(self, item: str) -> Any:
+        if item in COMPUTED_GETTERS:
+            return COMPUTED_GETTERS[item](self._meta)
+        key, _, key_type_text = item.partition(":")
+        if key_type_text not in _KEY_TYPES:
+            raise ValueError(f"key type not supported {key_type_text!r}")
+        if key in COMPUTED_GETTERS and not key_type_text:
+            return COMPUTED_GETTERS[key](self._meta)
+        val = self._meta[key]
+        if val is None:
+            raise KeyError(item)
+        cast = _KEY_TYPES[key_type_text]
+        if cast is not None:
+            return cast(val)
+        return val
+
+    def get(self, item: str, default: Any = None) -> Any:
+        try:
+            return self[item]
+        except Exception:
+            return default
+
+    def __iter__(self) -> Iterator[str]:
+        seen = set(self._meta.keys())
+        yield from self._meta.keys()
+        for k in COMPUTED_GETTERS:
+            if k not in seen:
+                yield k
+
+    def __len__(self) -> int:
+        return len(set(self._meta.keys()) | set(COMPUTED_GETTERS.keys()))
+
+
+class GribFieldIndex:
+    """In-memory multi-key hypercube index backed by one opened ``GribIndex``."""
+
+    def __init__(
+        self,
+        grib_index: GribIndex,
+        metas: list[dict[str, Any]] | None,
+        source_path: str,
+        index_keys: list[str],
+        field_ids_index: list[tuple[tuple[Any, ...], list[int]]],
+        filter_by_keys: dict[str, Any] | None = None,
+    ) -> None:
+        self.grib_index = grib_index
+        self.metas = metas
+        self.source_path = source_path
+        self.index_keys = index_keys
+        self.field_ids_index = field_ids_index
+        self.filter_by_keys = dict(filter_by_keys or {})
+        self._header_values: dict[str, list[Any]] | None = None
+
+    def meta_for(self, msg_idx: int) -> dict[str, Any]:
+        """Return full metadata dict for ``msg_idx`` without materializing all messages."""
+        if self.metas is not None:
+            return self.metas[msg_idx]
+        return self.grib_index.meta_one(msg_idx)
+
+    @classmethod
+    def from_grib_index(
+        cls,
+        grib_index: GribIndex,
+        source_path: str,
+        index_keys: Sequence[str],
+        metas: list[dict[str, Any]] | None = None,
+        filter_by_keys: Mapping[str, Any] | None = None,
+    ) -> GribFieldIndex:
+        keys_list = list(index_keys)
+        fbk_dict = dict(filter_by_keys) if filter_by_keys else None
+        if metas is None:
+            build_fn = getattr(grib_index, "build_field_index", None)
+            if build_fn is not None:
+                rust_groups = build_fn(keys_list, fbk_dict)
+                if rust_groups is not None:
+                    return cls(
+                        grib_index=grib_index,
+                        metas=None,
+                        source_path=source_path,
+                        index_keys=keys_list,
+                        field_ids_index=rust_groups,
+                        filter_by_keys=fbk_dict,
+                    )
+            metas = grib_index.metadata()
+
+        compiled_keys: list[tuple[str, Any, type | None]] = []
+        for item in keys_list:
+            if item in COMPUTED_GETTERS:
+                compiled_keys.append((item, COMPUTED_GETTERS[item], None))
+                continue
+            key_name, _, key_type_text = item.partition(":")
+            if key_type_text not in _KEY_TYPES:
+                raise ValueError(f"key type not supported {key_type_text!r}")
+            if key_name in COMPUTED_GETTERS and not key_type_text:
+                compiled_keys.append((key_name, COMPUTED_GETTERS[key_name], None))
+            else:
+                compiled_keys.append((key_name, None, _KEY_TYPES[key_type_text]))
+
+        field_ids_index: dict[tuple[Any, ...], list[int]] = {}
+        value_cache: dict[tuple[Any, type], Any] = {}
+        for msg_idx, raw_meta in enumerate(metas):
+            header_values: list[Any] = []
+            for key_name, computed_fn, cast in compiled_keys:
+                try:
+                    if computed_fn is not None:
+                        value = computed_fn(raw_meta)
+                    else:
+                        value = raw_meta[key_name]
+                        if value is not None and cast is not None:
+                            value = cast(value)
+                    if value is None:
+                        value = "undef"
+                except Exception:
+                    value = "undef"
+                if isinstance(value, (np.ndarray, list)):
+                    value = tuple(value)
+                cached = value_cache.get((value, type(value)))
+                if cached is None:
+                    cached = value_cache.setdefault((value, type(value)), value)
+                header_values.append(cached)
+            field_ids_index.setdefault(tuple(header_values), []).append(msg_idx)
+        built = cls(
+            grib_index=grib_index,
+            metas=metas,
+            source_path=source_path,
+            index_keys=keys_list,
+            field_ids_index=list(field_ids_index.items()),
+        )
+        if fbk_dict:
+            return built.subindex(fbk_dict)
+        return built
+
+    @property
+    def header_values(self) -> dict[str, list[Any]]:
+        if self._header_values is None:
+            all_values: dict[str, dict[Any, None]] = {}
+            for header_vals, _ in self.field_ids_index:
+                for i, val in enumerate(header_vals):
+                    bucket = all_values.setdefault(self.index_keys[i], {})
+                    if val not in bucket:
+                        bucket[val] = None
+            self._header_values = {k: list(v) for k, v in all_values.items()}
+        return self._header_values
+
+    def __getitem__(self, item: str) -> list[Any]:
+        return self.header_values[item]
+
+    def get(self, item: str, default: Any = None) -> Any:
+        return self.header_values.get(item, default)
+
+    def getone(self, item: str) -> Any:
+        values = self[item]
+        if len(values) != 1:
+            raise ValueError(f"not one value for {item!r}: {len(values)!r}")
+        return values[0]
+
+    def subindex(self, filter_by_keys: Mapping[str, Any] = {}, **query: Any) -> GribFieldIndex:
+        merged_query = dict(query)
+        merged_query.update(filter_by_keys)
+        raw_query = [(self.index_keys.index(k), v) for k, v in merged_query.items()]
+        filtered: list[tuple[tuple[Any, ...], list[int]]] = []
+        for header_vals, field_ids in self.field_ids_index:
+            for idx, val in raw_query:
+                choices = val if isinstance(val, (list, tuple)) else [val]
+                if header_vals[idx] not in choices:
+                    break
+            else:
+                filtered.append((header_vals, field_ids))
+        combined_fbk = dict(self.filter_by_keys)
+        combined_fbk.update(merged_query)
+        return GribFieldIndex(
+            grib_index=self.grib_index,
+            metas=self.metas,
+            source_path=self.source_path,
+            index_keys=self.index_keys,
+            field_ids_index=filtered,
+            filter_by_keys=combined_fbk,
+        )
+
+    def first_index(self) -> int:
+        return self.field_ids_index[0][1][0]
+
+    def first(self) -> SubmessageView:
+        idx = self.first_index()
+        return SubmessageView(self.meta_for(idx), idx)
+
+    def iter_index(self) -> Iterator[tuple[tuple[Any, ...], list[int]]]:
+        return iter(self.field_ids_index)
+
+    def source(self) -> str:
+        try:
+            return os.path.relpath(self.source_path)
+        except ValueError:
+            return os.path.basename(self.source_path)
+
+
+@dataclass(eq=False)
+class Variable:
+    """In-memory CF variable descriptor matching ``cfgrib.dataset.Variable``."""
+
+    dimensions: tuple[str, ...]
+    data: Any
+    attributes: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    def __eq__(self, other: Any) -> bool:
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        if (self.dimensions, self.attributes) != (other.dimensions, other.attributes):
+            return False
+        if isinstance(self.data, GribxOnDiskArray) or isinstance(other.data, GribxOnDiskArray):
+            return self.data is other.data
+        return bool(np.array_equal(self.data, other.data))
+
+
+def expand_item(item: tuple[Any, ...], shape: Sequence[int]) -> tuple[list[int], ...]:
+    """Expand basic slice/int/list/array indexers along leading header dimensions."""
+    expanded: list[list[int]] = []
+    for i, size in zip(item, shape):
+        if isinstance(i, (list, np.ndarray)):
+            expanded.append([int(e) if int(e) >= 0 else size + int(e) for e in i])
+        elif isinstance(i, slice):
+            expanded.append(list(range(*i.indices(size))))
+        elif isinstance(i, (int, np.integer)):
+            idx = int(i)
+            expanded.append([idx if idx >= 0 else size + idx])
+        else:
+            raise TypeError(f"Unsupported index type {type(i)!r}")
+    return tuple(expanded)
+
+
+class GribxOnDiskArray:
+    """Lazy array backed by ``GribIndex.decode_batch`` and optional ecCodes fallback."""
+
+    def __init__(
+        self,
+        index: GribIndex,
+        metas: list[dict[str, Any]] | None,
+        shape: tuple[int, ...],
+        field_id_index: dict[tuple[int, ...], list[int]],
+        geo_ndim: int = 1,
+        dtype: Any = DEFAULT_VALUES_DTYPE,
+        fallback: str = "none",
+    ) -> None:
+        if fallback not in ("none", "eccodes"):
+            raise ValueError(f"unsupported fallback {fallback!r}, expected 'none' or 'eccodes'")
+        self.index = index
+        self.metas = metas
+        self.shape = shape
+        self.field_id_index = field_id_index
+        self.geo_ndim = geo_ndim
+        self.dtype = np.dtype(dtype)
+        self.fallback = fallback
+
+    def _dtype_str(self) -> str:
+        if self.dtype == np.dtype("float64"):
+            return "float64"
+        if self.dtype == np.dtype("float32"):
+            return "float32"
+        raise ValueError(f"unsupported values_dtype {self.dtype!r}, expected float32 or float64")
+
+    def _decode_indices(self, batch_indices: list[int]) -> np.ndarray:
+        dtype_str = self._dtype_str()
+        alt_scan = self.geo_ndim == 2
+        try:
+            return self.index.decode_batch(
+                batch_indices,
+                dtype=dtype_str,
+                missing_value=float("nan"),
+                apply_alternative_row_scan=alt_scan,
+            )
+        except (UnsupportedPackingError, PrecisionLimitError):
+            if self.fallback != "eccodes":
+                raise
+            from .fallback import decode_with_eccodes_fallback
+
+            geo_shape = self.shape[-self.geo_ndim :]
+            rows: list[np.ndarray] = []
+            for msg_idx in batch_indices:
+                try:
+                    arr = self.index.decode_one(
+                        msg_idx,
+                        dtype=dtype_str,
+                        missing_value=float("nan"),
+                        apply_alternative_row_scan=alt_scan,
+                    )
+                except (UnsupportedPackingError, PrecisionLimitError):
+                    raw_msg = self.index.raw_message_bytes(msg_idx)
+                    sub_index = (
+                        int(self.metas[msg_idx].get("subIndex", 0))
+                        if self.metas is not None
+                        else int(self.index.sub_index(msg_idx))
+                    )
+                    arr = decode_with_eccodes_fallback(
+                        raw_msg,
+                        sub_index=sub_index,
+                        dtype=dtype_str,
+                        missing_value=float("nan"),
+                        apply_alternative_row_scan=alt_scan,
+                        shape=geo_shape,
+                    )
+                rows.append(np.asarray(arr, dtype=self.dtype).ravel())
+            return np.stack(rows, axis=0)
+
+    def __getitem__(self, item: tuple[Any, ...]) -> np.ndarray:
+        header_ndim = len(self.shape) - self.geo_ndim
+        header_item_tuple = item[:header_ndim]
+        header_shape = self.shape[:header_ndim]
+        header_item_list = expand_item(header_item_tuple, header_shape)
+        header_item = [{ix: pos for pos, ix in enumerate(it)} for it in header_item_list]
+        geo_shape = self.shape[header_ndim:]
+        array_field_shape = tuple(len(it) for it in header_item_list) + geo_shape
+
+        matched_targets: list[tuple[tuple[int, ...], int]] = []
+        for header_indexes, message_ids in self.field_id_index.items():
+            try:
+                array_field_indexes = tuple(
+                    it[ix] for it, ix in zip(header_item, header_indexes)
+                )
+            except KeyError:
+                continue
+            matched_targets.append((array_field_indexes, message_ids[0]))
+
+        expected_fields = 1
+        for dim_len in array_field_shape[:header_ndim]:
+            expected_fields *= dim_len
+
+        if matched_targets and len(matched_targets) == expected_fields:
+            # Dense zero-copy fast path: every header slot is present, so sort into
+            # C-order, batch-decode once, and reshape directly without np.full().
+            matched_targets.sort(key=lambda pair: pair[0])
+            decoded = self._decode_indices([msg_idx for _, msg_idx in matched_targets])
+            array_field = decoded.reshape(array_field_shape)
+        else:
+            array_field = np.full(array_field_shape, fill_value=np.nan, dtype=self.dtype)
+            if matched_targets:
+                geo_size = 1
+                for dim_len in geo_shape:
+                    geo_size *= dim_len
+                chunk_rows = max(
+                    1,
+                    min(64, (16 * 1024 * 1024) // max(geo_size * self.dtype.itemsize, 1)),
+                )
+                for start in range(0, len(matched_targets), chunk_rows):
+                    chunk = matched_targets[start : start + chunk_rows]
+                    decoded_chunk = self._decode_indices([msg_idx for _, msg_idx in chunk])
+                    for row_pos, (array_field_indexes, _) in enumerate(chunk):
+                        reshaped = decoded_chunk[row_pos].reshape(geo_shape)
+                        if array_field_indexes:
+                            array_field[array_field_indexes] = reshaped
+                        else:
+                            array_field[...] = reshaped
+
+        array = np.asarray(array_field[(Ellipsis,) + item[header_ndim:]])
+        for i, it in reversed(list(enumerate(header_item_tuple))):
+            if isinstance(it, (int, np.integer)):
+                array = array[(slice(None, None, None),) * i + (0,)]
+        return array
+
+
+def enforce_unique_attributes(
+    index: GribFieldIndex,
+    attributes_keys: Sequence[str],
+    filter_by_keys: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extract unique ``GRIB_*`` attributes or raise ``DatasetBuildError`` with split suggestions."""
+    fbk_base = filter_by_keys or {}
+    attributes: dict[str, Any] = {}
+    for key in attributes_keys:
+        values = index.get(key, [])
+        if len(values) > 1:
+            fbks = []
+            for value in values:
+                fbk = {key: value}
+                fbk.update(fbk_base)
+                fbks.append(fbk)
+            raise DatasetBuildError(f"multiple values for key {key!r}", key, fbks)
+        if values and values[0] not in ("undef", "unknown"):
+            attributes["GRIB_" + key] = values[0]
+    return attributes
+
+
+def build_geography_coordinates(
+    grib_index: GribIndex,
+    first: SubmessageView,
+    encode_cf: Sequence[str],
+    errors: str,
+    log: logging.Logger = LOG,
+) -> tuple[tuple[str, ...], tuple[int, ...], dict[str, Variable]]:
+    """Build CF geography dimensions, shape, and coordinate variables from ``grid_coordinates``."""
+    geo_coord_vars: dict[str, Variable] = {}
+    gcoords = grib_index.grid_coordinates(first.sub_index)
+    kind = gcoords["kind"]
+    grid_type = first.get("gridType", "unknown")
+
+    if "geography" in encode_cf and kind == "regular_1d":
+        latitudes = np.atleast_1d(np.asarray(gcoords["latitudes"], dtype=np.float64))
+        longitudes = np.atleast_1d(np.asarray(gcoords["longitudes"], dtype=np.float64))
+        ny = int(first.get("Ny", latitudes.size))
+        nx = int(first.get("Nx", longitudes.size))
+        geo_dims: tuple[str, ...] = ("latitude", "longitude")
+        geo_shape: tuple[int, ...] = (ny, nx)
+        lat_attrs = COORD_ATTRS["latitude"].copy()
+        if latitudes.size > 0 and latitudes[0] > latitudes[-1]:
+            lat_attrs["stored_direction"] = "decreasing"
+        geo_coord_vars["latitude"] = Variable(
+            dimensions=("latitude",),
+            data=latitudes,
+            attributes=lat_attrs,
+        )
+        geo_coord_vars["longitude"] = Variable(
+            dimensions=("longitude",),
+            data=longitudes,
+            attributes=COORD_ATTRS["longitude"].copy(),
+        )
+    elif "geography" in encode_cf and kind == "regular_2d":
+        latitudes = np.asarray(gcoords["latitudes"], dtype=np.float64)
+        longitudes = np.asarray(gcoords["longitudes"], dtype=np.float64)
+        ny = int(first.get("Ny", latitudes.shape[0]))
+        nx = int(first.get("Nx", latitudes.shape[1]))
+        geo_dims = ("y", "x")
+        geo_shape = (ny, nx)
+        geo_coord_vars["latitude"] = Variable(
+            dimensions=("y", "x"),
+            data=latitudes.reshape(geo_shape),
+            attributes=COORD_ATTRS["latitude"].copy(),
+        )
+        geo_coord_vars["longitude"] = Variable(
+            dimensions=("y", "x"),
+            data=longitudes.reshape(geo_shape),
+            attributes=COORD_ATTRS["longitude"].copy(),
+        )
+    else:
+        n_points = int(first["numberOfPoints"])
+        geo_dims = ("values",)
+        geo_shape = (n_points,)
+        if kind == "reduced_1d":
+            geo_coord_vars["latitude"] = Variable(
+                dimensions=("values",),
+                data=np.asarray(gcoords["latitudes"], dtype=np.float64),
+                attributes=COORD_ATTRS["latitude"].copy(),
+            )
+            geo_coord_vars["longitude"] = Variable(
+                dimensions=("values",),
+                data=np.asarray(gcoords["longitudes"], dtype=np.float64),
+                attributes=COORD_ATTRS["longitude"].copy(),
+            )
+        elif "geography" not in encode_cf and kind in ("regular_1d", "regular_2d"):
+            lats = np.asarray(gcoords["latitudes"], dtype=np.float64)
+            lons = np.asarray(gcoords["longitudes"], dtype=np.float64)
+            if kind == "regular_1d":
+                lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
+                lats, lons = lat2d.ravel(), lon2d.ravel()
+            else:
+                lats, lons = lats.ravel(), lons.ravel()
+            geo_coord_vars["latitude"] = Variable(
+                dimensions=("values",),
+                data=lats,
+                attributes=COORD_ATTRS["latitude"].copy(),
+            )
+            geo_coord_vars["longitude"] = Variable(
+                dimensions=("values",),
+                data=lons,
+                attributes=COORD_ATTRS["longitude"].copy(),
+            )
+        else:
+            if errors != "ignore":
+                log.warning("gribx provides no latitudes/longitudes for gridType=%r", grid_type)
+
+    return geo_dims, geo_shape, geo_coord_vars
+
+
+def encode_cf_first(
+    data_var_attrs: dict[str, Any],
+    encode_cf: Sequence[str] = ("parameter", "time"),
+    time_dims: Sequence[str] = ("time", "step"),
+) -> list[str]:
+    """Populate CF parameter attributes and return ordered coordinate keys."""
+    coords_map = ENSEMBLE_KEYS[:]
+    param_id = data_var_attrs.get("GRIB_paramId", "undef")
+    data_var_attrs["long_name"] = f"original GRIB paramId: {param_id}"
+    data_var_attrs["units"] = "1"
+    if "parameter" in encode_cf:
+        if "GRIB_cfName" in data_var_attrs:
+            data_var_attrs["standard_name"] = data_var_attrs["GRIB_cfName"]
+        if "GRIB_name" in data_var_attrs:
+            data_var_attrs["long_name"] = data_var_attrs["GRIB_name"]
+        if "GRIB_units" in data_var_attrs:
+            data_var_attrs["units"] = data_var_attrs["GRIB_units"]
+    if "time" in encode_cf:
+        coords_map.extend(time_dims)
+    else:
+        coords_map.extend(DATA_TIME_KEYS)
+    coords_map.extend(VERTICAL_KEYS)
+    coords_map.extend(SPECTRA_KEYS)
+    return coords_map
+
+
+def read_data_var_attrs(first: SubmessageView, extra_keys: list[str]) -> dict[str, Any]:
+    """Read variable-level ``GRIB_*`` attributes from the first submessage."""
+    attributes: dict[str, Any] = {}
+    for key in extra_keys:
+        try:
+            value = first[key]
+        except Exception:
+            continue
+        if value is not None:
+            if isinstance(value, list):
+                value = np.asarray(value)
+            attributes["GRIB_" + key] = value
+    return attributes
+
+
+def _clone_geo_coords(
+    geo_coords: tuple[tuple[str, ...], tuple[int, ...], dict[str, Variable]],
+) -> tuple[tuple[str, ...], tuple[int, ...], dict[str, Variable]]:
+    geo_dims, geo_shape, geo_vars = geo_coords
+    cloned = {
+        k: Variable(dimensions=v.dimensions, data=v.data, attributes=v.attributes.copy())
+        for k, v in geo_vars.items()
+    }
+    return geo_dims, geo_shape, cloned
+
+
+def build_variable_components(
+    index: GribFieldIndex,
+    encode_cf: Sequence[str] = (),
+    filter_by_keys: dict[str, Any] | None = None,
+    log: logging.Logger = LOG,
+    errors: str = "warn",
+    squeeze: bool = True,
+    read_keys: Iterable[str] = (),
+    time_dims: Sequence[str] = ("time", "step"),
+    extra_coords: dict[str, str] | None = None,
+    coords_as_attributes: dict[str, str] | None = None,
+    cache_geo_coords: bool = True,
+    values_dtype: Any = DEFAULT_VALUES_DTYPE,
+    fallback: str = "none",
+) -> tuple[dict[str, int], Variable, dict[str, Variable]]:
+    """Build hypercube dimensions, lazy data Variable, and coordinate Variables for one paramId."""
+    fbk = filter_by_keys or {}
+    extra_coords_map = extra_coords or {}
+    coords_as_attrs = coords_as_attributes or {}
+
+    data_var_attrs = enforce_unique_attributes(index, DATA_ATTRIBUTES_KEYS, fbk)
+    grid_type = index.getone("gridType") if "gridType" in index.header_values else "unknown"
+    grid_type_keys = GRID_TYPE_MAP.get(grid_type, [])
+    extra_keys = sorted(list(read_keys) + EXTRA_DATA_ATTRIBUTES_KEYS + grid_type_keys)
+    first = index.first()
+    extra_attrs = read_data_var_attrs(first, extra_keys)
+    data_var_attrs.update(extra_attrs)
+
+    coords_map = encode_cf_first(data_var_attrs, encode_cf, time_dims)
+    coord_name_key_map: dict[str, str] = {}
+    coord_vars: dict[str, Variable] = {}
+
+    for coord_key in coords_map:
+        values = index.get(coord_key, [])
+        if not values or (len(values) == 1 and values[0] == "undef"):
+            log.debug("missing from GRIB stream: %r", coord_key)
+            continue
+        orig_name = coord_key.partition(":")[0]
+        coord_name = orig_name
+        if (
+            "vertical" in encode_cf
+            and coord_name == "level"
+            and "GRIB_typeOfLevel" in data_var_attrs
+        ):
+            coord_name = data_var_attrs["GRIB_typeOfLevel"]
+        if coord_name in coords_as_attrs and len(values) == 1:
+            data_var_attrs[f"GRIB_{coord_name}"] = values
+            continue
+        coord_name_key_map[coord_name] = coord_key
+        attributes: dict[str, Any] = {
+            "long_name": f"original GRIB coordinate for key: {orig_name}({coord_name})",
+            "units": "1",
+        }
+        attributes.update(COORD_ATTRS.get(coord_name, {}).copy())
+        data = np.array(sorted(values, reverse=attributes.get("stored_direction") == "decreasing"))
+        dimensions: tuple[str, ...] = (coord_name,)
+        if squeeze and len(values) == 1:
+            data = data[0]
+            dimensions = ()
+        coord_vars[coord_name] = Variable(dimensions=dimensions, data=data, attributes=attributes)
+
+    header_dimensions = tuple(d for d, c in coord_vars.items() if not squeeze or c.data.size > 1)
+    header_shape = tuple(int(coord_vars[d].data.size) for d in header_dimensions)
+
+    gds_md5sum = index.get("md5GridSection")
+    if cache_geo_coords and gds_md5sum and len(gds_md5sum) == 1 and gds_md5sum[0] != "undef":
+        cache_key = (str(gds_md5sum[0]), tuple(encode_cf))
+        cached = GEOCACHE.get(cache_key)
+        if cached is not None:
+            geo_coords = _clone_geo_coords(cached)
+        else:
+            geo_coords = build_geography_coordinates(index.grib_index, first, encode_cf, errors, log)
+            GEOCACHE[cache_key] = _clone_geo_coords(geo_coords)
+    else:
+        geo_coords = build_geography_coordinates(index.grib_index, first, encode_cf, errors, log)
+
+    geo_dims, geo_shape, geo_coord_vars = geo_coords
+    dimensions = header_dimensions + geo_dims
+    shape = header_shape + geo_shape
+    coord_vars.update(geo_coord_vars)
+
+    offsets: dict[tuple[int, ...], list[int]] = {}
+    header_value_index: dict[str, dict[Any, int]] = {}
+    extra_coords_data: dict[str, dict[Any, Any]] = {name: {} for name in extra_coords_map}
+    extra_dims = tuple(extra_coords_map.values())
+
+    for dim in header_dimensions + extra_dims:
+        if np.isscalar(coord_vars[dim].data):
+            header_value_index[dim] = {coord_vars[dim].data.item(): 0}
+        else:
+            header_value_index[dim] = {v: i for i, v in enumerate(coord_vars[dim].data.tolist())}
+
+    all_dims = header_dimensions + extra_dims
+    dim_col_indices = [
+        index.index_keys.index(coord_name_key_map.get(dim, dim)) for dim in all_dims
+    ]
+    dim_is_header = [dim in header_dimensions for dim in all_dims]
+    dim_extra_checks = [
+        [
+            (
+                coord_name,
+                index.index_keys.index(coord_name_key_map.get(coord_name, coord_name)),
+            )
+            for coord_name, target_dim in extra_coords_map.items()
+            if dim == target_dim
+        ]
+        for dim in all_dims
+    ]
+    dim_value_maps = [header_value_index[dim] for dim in all_dims]
+
+    for header_values, message_ids in index.iter_index():
+        header_indexes: list[int] = []
+        for dim, col_idx, is_hdr, extra_checks, val_map in zip(
+            all_dims, dim_col_indices, dim_is_header, dim_extra_checks, dim_value_maps
+        ):
+            header_value = header_values[col_idx]
+            if is_hdr:
+                header_indexes.append(val_map[header_value])
+            for coord_name, coord_col_idx in extra_checks:
+                coord_value = header_values[coord_col_idx]
+                saved = extra_coords_data[coord_name].get(header_value, coord_value)
+                if saved != coord_value:
+                    raise ValueError(
+                        f"'{coord_name}' cannot be indexed by dimension '{dim}': \n"
+                        f"found two '{coord_name}' distinct values ({saved}, {coord_value}) "
+                        f"for '{dim}' value {header_value}."
+                    )
+                extra_coords_data[coord_name][header_value] = coord_value
+        offsets[tuple(header_indexes)] = message_ids
+
+    on_disk_array = GribxOnDiskArray(
+        index=index.grib_index,
+        metas=index.metas,
+        shape=shape,
+        field_id_index=offsets,
+        geo_ndim=len(geo_dims),
+        dtype=values_dtype,
+        fallback=fallback,
+    )
+
+    if "time" in coord_vars and "step" in coord_vars:
+        valid_dims, valid_data = build_valid_time(coord_vars["time"].data, coord_vars["step"].data)
+        coord_vars["valid_time"] = Variable(
+            dimensions=valid_dims,
+            data=valid_data,
+            attributes=COORD_ATTRS["valid_time"].copy(),
+        )
+
+    for coord_name, target_dim in extra_coords_map.items():
+        coord_data = np.array(list(extra_coords_data[coord_name].values()))
+        if target_dim not in header_dimensions:
+            coord_dims: tuple[str, ...] = ()
+            coord_data = coord_data.reshape(())
+        else:
+            coord_dims = (target_dim,)
+        coord_vars[coord_name] = Variable(
+            dimensions=coord_dims,
+            data=coord_data,
+            attributes=COORD_ATTRS.get(coord_name, {}).copy(),
+        )
+
+    data_var_attrs["coordinates"] = " ".join(coord_vars.keys())
+    data_var = Variable(dimensions=dimensions, data=on_disk_array, attributes=data_var_attrs)
+    dims = {d: s for d, s in zip(dimensions, shape)}
+    return dims, data_var, coord_vars
+
+
+def dict_merge(master: dict[str, Any], update: Mapping[str, Any]) -> None:
+    """Merge variable/dimension dicts, raising ``DatasetBuildError`` on conflicting values."""
+    for key, value in update.items():
+        if key not in master:
+            master[key] = value
+        elif master[key] == value:
+            pass
+        else:
+            raise DatasetBuildError(
+                f"key present and new value is different: key={key!r} value={master[key]!r} new_value={value!r}"
+            )
+
+
+def build_dataset_attributes(
+    index: GribFieldIndex,
+    filter_by_keys: dict[str, Any],
+    encoding: dict[str, Any],
+) -> dict[str, Any]:
+    """Build CF global dataset attributes."""
+    attributes = enforce_unique_attributes(index, GLOBAL_ATTRIBUTES_KEYS, filter_by_keys)
+    attributes["Conventions"] = "CF-1.7"
+    if "GRIB_centreDescription" in attributes:
+        attributes["institution"] = attributes["GRIB_centreDescription"]
+    timestamp = datetime.datetime.now().isoformat().partition(".")[0][:16]
+    attributes["history"] = (
+        f"{timestamp} GRIB to CDM+CF via gribx-{__version__} with {json.dumps(encoding)}"
+    )
+    return attributes
+
+
+def build_dataset_components(
+    index: GribFieldIndex,
+    errors: str = "warn",
+    encode_cf: Sequence[str] = ("parameter", "time", "geography", "vertical"),
+    squeeze: bool = True,
+    log: logging.Logger = LOG,
+    read_keys: Iterable[str] = (),
+    time_dims: Sequence[str] = ("time", "step"),
+    extra_coords: dict[str, str] | None = None,
+    coords_as_attributes: dict[str, str] | None = None,
+    cache_geo_coords: bool = True,
+    values_dtype: Any = DEFAULT_VALUES_DTYPE,
+    fallback: str = "none",
+) -> tuple[dict[str, int], dict[str, Variable], dict[str, Any], dict[str, Any]]:
+    """Build full hypercube components across all ``paramId`` values in ``index``."""
+    dimensions: dict[str, int] = {}
+    variables: dict[str, Variable] = {}
+    filter_by_keys = index.filter_by_keys
+    read_keys_list = list(read_keys)
+
+    if errors != "ignore" and not set(time_dims).issubset(ALL_REF_TIME_KEYS):
+        log.warning(
+            "Not all time_dimensions are recognised, those which are not in the following list will not "
+            "be decoded as datetime objects:\n%s",
+            ALL_REF_TIME_KEYS,
+        )
+
+    for param_id in index.get("paramId", []):
+        var_index = index.subindex(paramId=param_id)
+        try:
+            dims, data_var, coord_vars = build_variable_components(
+                var_index,
+                encode_cf=encode_cf,
+                filter_by_keys=filter_by_keys,
+                log=log,
+                errors=errors,
+                squeeze=squeeze,
+                read_keys=read_keys_list,
+                time_dims=time_dims,
+                extra_coords=extra_coords,
+                coords_as_attributes=coords_as_attributes,
+                cache_geo_coords=cache_geo_coords,
+                values_dtype=values_dtype,
+                fallback=fallback,
+            )
+        except DatasetBuildError as ex:
+            key = ex.args[1]
+            error_message = "multiple values for unique key, try re-open the file with one of:"
+            fbks = []
+            for value in index[key]:
+                fbk = {key: value}
+                fbk.update(filter_by_keys)
+                fbks.append(fbk)
+                error_message += f"\n    filter_by_keys={fbk!r}"
+            raise DatasetBuildError(error_message, key, fbks)
+
+        short_name = data_var.attributes.get("GRIB_shortName", f"paramId_{param_id}")
+        var_name = data_var.attributes.get("GRIB_cfVarName", "unknown")
+        if "parameter" in encode_cf and var_name not in ("undef", "unknown"):
+            short_name = var_name
+        try:
+            dict_merge(variables, coord_vars)
+            dict_merge(variables, {short_name: data_var})
+            dict_merge(dimensions, dims)
+        except ValueError:
+            if errors == "ignore":
+                pass
+            elif errors == "raise":
+                raise
+            else:
+                log.exception("skipping variable: paramId==%r shortName=%r", param_id, short_name)
+
+    encoding = {
+        "source": index.source(),
+        "filter_by_keys": filter_by_keys,
+        "encode_cf": encode_cf,
+    }
+    attributes = build_dataset_attributes(index, filter_by_keys, encoding)
+    return dimensions, variables, attributes, encoding
+
+
+@dataclass
+class Dataset:
+    """In-memory CF dataset representation ready for ``GribxDataStore``."""
+
+    dimensions: dict[str, int]
+    variables: dict[str, Variable]
+    attributes: dict[str, Any]
+    encoding: dict[str, Any]
+
+
+def compute_index_keys(
+    time_dims: Sequence[str] = ("time", "step"),
+    extra_coords: Mapping[str, str] | None = None,
+    filter_by_keys: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Compute sorted union of header/time/filter index keys."""
+    return sorted(
+        set(INDEX_KEYS)
+        | set(filter_by_keys or {})
+        | set(time_dims)
+        | set(extra_coords or {})
+    )
+
+
+_INDEX_CACHE_MAXSIZE = 8
+_INDEX_CACHE_LOCK = threading.Lock()
+_INDEX_CACHE: OrderedDict[tuple[Any, ...], GribIndex] = OrderedDict()
+
+
+def clear_index_cache() -> None:
+    """Clear the bounded in-memory ``GribIndex`` LRU cache."""
+    with _INDEX_CACHE_LOCK:
+        _INDEX_CACHE.clear()
+
+
+def open_grib_index(
+    path: str | os.PathLike[str],
+    *,
+    read_keys: Iterable[str] = (),
+    errors: str = "warn",
+    prefer_local: bool = False,
+    definitions_path: Sequence[str] | None = None,
+    cache_index: bool = True,
+) -> GribIndex:
+    """Open a GRIB file via zero-copy mmap ``GribIndex`` with ``read_pv`` & ``skip_corrupted``."""
+    path_str = os.fspath(path)
+    read_pv = "pv" in set(read_keys)
+    defs_list = list(definitions_path) if definitions_path is not None else None
+    skip_corrupted = errors != "raise"
+
+    cache_key: tuple[Any, ...] | None = None
+    idx: GribIndex | None = None
+    from_cache = False
+    if cache_index:
+        try:
+            st = os.stat(path_str)
+            cache_key = (
+                os.path.realpath(path_str),
+                st.st_mtime_ns,
+                st.st_size,
+                read_pv,
+                prefer_local,
+                tuple(defs_list or ()),
+                skip_corrupted,
+            )
+        except OSError:
+            cache_key = None
+
+    if cache_key is not None:
+        with _INDEX_CACHE_LOCK:
+            cached = _INDEX_CACHE.get(cache_key)
+            if cached is not None:
+                _INDEX_CACHE.move_to_end(cache_key)
+                idx = cached
+                from_cache = True
+
+    if idx is None:
+        try:
+            idx = GribIndex.open(
+                path_str,
+                prefer_local=prefer_local,
+                definitions_path=defs_list,
+                read_pv=read_pv,
+                skip_corrupted=skip_corrupted,
+            )
+        except TypeError:
+            # Compatibility fallback if compiled against an older extension lacking skip_corrupted
+            idx = GribIndex.open(
+                path_str,
+                prefer_local=prefer_local,
+                definitions_path=defs_list,
+                read_pv=read_pv,
+            )
+
+    skipped = getattr(idx, "skipped_offsets", None)
+    if skipped:
+        if errors == "raise":
+            raise ValueError(f"corrupted GRIB message(s) at byte offsets {skipped} in {path_str!r}")
+        if errors == "warn":
+            for off in skipped:
+                LOG.warning("skipping corrupted GRIB message at offset %d in %r", off, path_str)
+
+    if len(idx) == 0:
+        raise EOFError(f"No valid GRIB message found: {path_str!r}")
+
+    if cache_key is not None and not from_cache:
+        with _INDEX_CACHE_LOCK:
+            _INDEX_CACHE[cache_key] = idx
+            _INDEX_CACHE.move_to_end(cache_key)
+            while len(_INDEX_CACHE) > _INDEX_CACHE_MAXSIZE:
+                _INDEX_CACHE.popitem(last=False)
+    return idx
+
+
+def open_from_index(
+    index: GribFieldIndex,
+    read_keys: Sequence[str] = (),
+    time_dims: Sequence[str] = ("time", "step"),
+    extra_coords: dict[str, str] | None = None,
+    **kwargs: Any,
+) -> Dataset:
+    """Build a ``Dataset`` from a ``GribFieldIndex``."""
+    dimensions, variables, attributes, encoding = build_dataset_components(
+        index,
+        read_keys=read_keys,
+        time_dims=time_dims,
+        extra_coords=extra_coords,
+        **kwargs,
+    )
+    return Dataset(dimensions, variables, attributes, encoding)
+
+
+def open_file(
+    path: str | os.PathLike[str],
+    errors: str = "warn",
+    indexpath: str = "",
+    filter_by_keys: dict[str, Any] | None = None,
+    read_keys: Iterable[str] = (),
+    time_dims: Sequence[str] = ("time", "step"),
+    extra_coords: dict[str, str] | None = None,
+    ignore_keys: Iterable[str] = (),
+    prefer_local: bool = False,
+    definitions_path: Sequence[str] | None = None,
+    cache_index: bool = True,
+    **kwargs: Any,
+) -> Dataset:
+    """Open a GRIB file as a ``gribx.hypercube.Dataset`` (``indexpath`` is ignored)."""
+    _ = indexpath  # Accepted for cfgrib API parity; gribx never writes .idx files.
+    path_str = os.fspath(path)
+    read_keys_list = list(read_keys)
+    fbk = dict(filter_by_keys or {})
+    time_dims_tuple = tuple(time_dims)
+    grib_index = open_grib_index(
+        path_str,
+        read_keys=read_keys_list,
+        errors=errors,
+        prefer_local=prefer_local,
+        definitions_path=defs_list_or_none(definitions_path),
+        cache_index=cache_index,
+    )
+    ignored = set(ignore_keys)
+    index_keys = [
+        k
+        for k in compute_index_keys(time_dims_tuple, extra_coords, fbk)
+        if k not in ignored
+    ]
+    filtered = GribFieldIndex.from_grib_index(
+        grib_index,
+        path_str,
+        index_keys,
+        filter_by_keys=fbk,
+    )
+    return open_from_index(
+        filtered,
+        read_keys=read_keys_list,
+        time_dims=time_dims_tuple,
+        extra_coords=extra_coords,
+        errors=errors,
+        **kwargs,
+    )
+
+
+def defs_list_or_none(definitions_path: Sequence[str] | None) -> list[str] | None:
+    return list(definitions_path) if definitions_path is not None else None

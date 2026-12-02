@@ -1,0 +1,9 @@
+gribx
+Copyright 2026 Qianye Su and Skyborn Organization
+
+Licensed under the Apache License, Version 2.0.
+
+This product includes a compiled binary parameter, level, step, and code-table
+registry (`rust/gribx-registry/assets/eccodes-2.50.0.bin.zst`) derived from
+ECMWF ecCodes 2.50.0 `definitions/` (`https://github.com/ecmwf/eccodes`),
+which is Copyright 2005- ECMWF and licensed under the Apache License, Version 2.0.

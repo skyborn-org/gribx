@@ -1,0 +1,110 @@
+"""Opt-in ecCodes fallback decoder for unsupported packings or >24-bit JPEG2000."""
+
+from __future__ import annotations
+
+import tempfile
+from typing import Tuple
+
+import numpy as np
+
+
+def _load_grib_handle(eccodes, raw_msg: bytes, sub_index: int):
+    if sub_index < 0:
+        raise IndexError(f"sub_index must be non-negative, got {sub_index}")
+    if sub_index == 0:
+        return eccodes.codes_new_from_message(raw_msg)
+
+    eccodes.codes_grib_multi_support_on()
+    with tempfile.TemporaryFile() as tmp:
+        tmp.write(raw_msg)
+        tmp.seek(0)
+        for cur in range(sub_index + 1):
+            gid = eccodes.codes_grib_new_from_file(tmp)
+            if gid is None:
+                raise IndexError(
+                    f"sub_index {sub_index} out of range for GRIB message (stopped at {cur})"
+                )
+            if cur == sub_index:
+                return gid
+            eccodes.codes_release(gid)
+    raise IndexError(f"sub_index {sub_index} out of range for GRIB message")
+
+
+def decode_with_eccodes_fallback(
+    raw_msg: bytes,
+    sub_index: int = 0,
+    *,
+    dtype: str = "float32",
+    missing_value: float = float("nan"),
+    apply_alternative_row_scan: bool = False,
+    shape: Tuple[int, ...] | None = None,
+) -> np.ndarray:
+    """Decode one GRIB1/GRIB2 message (or submessage) via an opt-in ``eccodes`` installation.
+
+    Parameters
+    ----------
+    raw_msg:
+        Raw bytes of the single GRIB message (as returned by ``GribIndex.raw_message_bytes``).
+    sub_index:
+        Zero-based submessage index inside a multi-field GRIB2 message.
+    dtype:
+        Output NumPy floating dtype (``"float32"`` or ``"float64"``).
+    missing_value:
+        Replacement value for GRIB bitmap/missing entries.
+    apply_alternative_row_scan:
+        When ``True`` and ``alternativeRowScanning == 1`` on a 2D regular grid, reverse odd rows.
+    shape:
+        Optional 2D ``(ny, nx)`` grid shape hint for alternative row scanning.
+    """
+    try:
+        import eccodes
+    except ImportError as exc:
+        raise ImportError(
+            "Opt-in fallback requires `eccodes`. Install with `pip install gribx[eccodes]`."
+        ) from exc
+
+    if dtype in ("float32", "f32"):
+        np_dtype = np.dtype(np.float32)
+    elif dtype in ("float64", "f64"):
+        np_dtype = np.dtype(np.float64)
+    else:
+        raise ValueError(f"unsupported dtype '{dtype}', expected 'float32' or 'float64'")
+
+    gid = _load_grib_handle(eccodes, raw_msg, sub_index)
+    try:
+        vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float64)
+        mv = (
+            float(eccodes.codes_get(gid, "missingValue"))
+            if eccodes.codes_is_defined(gid, "missingValue")
+            else 9999.0
+        )
+
+        if apply_alternative_row_scan and eccodes.codes_is_defined(gid, "alternativeRowScanning"):
+            if eccodes.codes_get(gid, "alternativeRowScanning"):
+                ny_nx = None
+                if shape is not None and len(shape) == 2:
+                    ny_nx = shape
+                elif (
+                    eccodes.codes_is_defined(gid, "Ny")
+                    and eccodes.codes_is_defined(gid, "Nx")
+                    and not (
+                        eccodes.codes_is_defined(gid, "PLPresent")
+                        and eccodes.codes_get(gid, "PLPresent") == 1
+                    )
+                ):
+                    ny = int(eccodes.codes_get(gid, "Ny"))
+                    nx = int(eccodes.codes_get(gid, "Nx"))
+                    if ny * nx == vals.size:
+                        ny_nx = (ny, nx)
+                if ny_nx is not None:
+                    grid2d = vals.copy().reshape(ny_nx)
+                    grid2d[1::2, :] = grid2d[1::2, ::-1]
+                    vals = grid2d.reshape(-1)
+
+        out = vals.astype(np_dtype, copy=True)
+        mask = vals == mv
+        if np.any(mask):
+            out[mask] = np_dtype.type(missing_value)
+        return np.ascontiguousarray(out)
+    finally:
+        eccodes.codes_release(gid)
