@@ -269,22 +269,32 @@ jobs:
         run: |
           python3 -B - <<'PY'
           import pathlib
-          users_prefix = "/" + "Users/"
-          vols_prefix = "/" + "Volumes/"
-          leaks = []
-          for root_name in ("rust", "src", "tests", "tools", ".github"):
+          patterns = [
+              "/" + "Users/",
+              "/" + "Volumes/",
+              "compute" + "14",
+              "gdou" + "_sugon",
+              "qy" + "su",
+              "/data" + "4/",
+          ]
+          paths_to_scan = []
+          for root_name in ("rust", "src", "tests", "tools", ".github", "docs"):
               root = pathlib.Path(root_name)
-              if not root.exists():
+              if root.exists():
+                  paths_to_scan.extend(sorted(p for p in root.rglob("*") if p.is_file()))
+          paths_to_scan.extend(sorted(p for p in pathlib.Path(".").glob("*.md") if p.is_file()))
+
+          leaks = []
+          for path in paths_to_scan:
+              if path.suffix == ".zst":
                   continue
-              for path in sorted(root.rglob("*")):
-                  if not path.is_file() or path.suffix == ".zst":
-                      continue
-                  text = path.read_text(encoding="utf-8", errors="ignore")
-                  for lineno, line in enumerate(text.splitlines(), 1):
-                      if users_prefix in line or vols_prefix in line:
-                          if path.name == "with_ramdisk.sh" and vols_prefix in line:
+              text = path.read_text(encoding="utf-8", errors="ignore")
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  for pat in patterns:
+                      if pat in line:
+                          if path.name == "with_ramdisk.sh" and pat == "/" + "Volumes/":
                               continue
-                          leaks.append(f"{path}:{lineno}: {line.strip()}")
-          assert not leaks, "Leaked local paths found:\n" + "\n".join(leaks)
+                          leaks.append(f"{path}:{lineno}: [{pat}] {line.strip()}")
+          assert not leaks, "Leaked local/private paths found:\n" + "\n".join(leaks)
           print("PRIVACY_PATHS_CLEAN")
           PY
