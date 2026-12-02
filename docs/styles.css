@@ -144,14 +144,22 @@ pre {
 }
 
 @media (min-width: 1024px) {
-  .section-band,
-  .site-footer {
-    padding-right: 216px;
+  .rail {
+    max-width: min(1120px, calc(100vw - 260px));
   }
 
-  .section-band > .rail,
-  .site-footer > .rail {
-    max-width: 1120px;
+  .eyebrow-bar__right {
+    padding-right: 96px;
+  }
+}
+
+@media (min-width: 1560px) {
+  .rail {
+    max-width: 1180px;
+  }
+
+  .eyebrow-bar__right {
+    padding-right: 0;
   }
 }
 
@@ -981,14 +989,15 @@ pre {
     pointer-events: auto;
     font-family: var(--font-display);
     font-weight: 700;
-    font-size: 28px;
+    font-size: 24px;
     line-height: 0.96;
     letter-spacing: -0.03em;
     text-transform: uppercase;
     color: var(--muted);
+    text-shadow: 0 0 6px var(--bg), 0 0 14px var(--bg);
     transform-origin: right center;
-    transform: scale(0.47);
-    margin: -5px 0;
+    transform: scale(0.55);
+    margin: -3px 0;
     transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms ease, margin 200ms ease;
     white-space: nowrap;
   }
@@ -1001,7 +1010,7 @@ pre {
     transform: scale(1);
     color: var(--ink-strong);
     opacity: 1;
-    margin: 4px 0;
+    margin: 3px 0;
   }
 
   .ruler-anchor.is-split-bottom {
