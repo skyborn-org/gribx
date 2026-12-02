@@ -5,8 +5,8 @@ build-backend = "maturin"
 [project]
 name = "gribx"
 dynamic = ["version"]
-description = "Pure-Rust GRIB1/GRIB2 decoding core, compiled ecCodes registry, and zero-lock xarray backend"
-readme = "README.md"
+description = "Pure-Rust GRIB1/GRIB2 reader, GRIB2 writer, and zero-lock xarray backend"
+readme = "PYPI_README.md"
 authors = [{ name = "Qianye Su", email = "suqianye2000@gmail.com" }]
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
@@ -56,10 +56,8 @@ dev = [
 ]
 
 [project.urls]
-"Homepage" = "https://github.com/skyborn-org/gribx"
+"Homepage" = "https://gribx.readthedocs.io/en/latest/"
 "Documentation" = "https://gribx.readthedocs.io/en/latest/"
-"Repository" = "https://github.com/skyborn-org/gribx"
-"Bug Tracker" = "https://github.com/skyborn-org/gribx/issues"
 
 [project.entry-points."xarray.backends"]
 gribx = "gribx.xarray_plugin:GribxBackendEntrypoint"
@@ -69,10 +67,18 @@ module-name = "gribx._gribx_rs"
 manifest-path = "rust/gribx-py/Cargo.toml"
 python-source = "src"
 exclude = [
+    "docs/**",
     "tools/**",
     "tests/**",
     "target/**",
     "rust/target/**",
+    ".github/**",
+    ".readthedocs.yaml",
+    "ARCHITECTURE.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "README.md",
+    "*.md",
 ]
 
 [tool.pytest.ini_options]

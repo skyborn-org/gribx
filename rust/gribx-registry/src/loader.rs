@@ -40,6 +40,33 @@ pub enum RegistryError {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grib2ParamSpec {
+    pub discipline: u8,
+    pub parameter_category: u8,
+    pub parameter_number: u8,
+}
+
+/// Map a `typeOfLevel` name to `(typeOfFirstFixedSurface, scale_multiplier_to_si)`.
+pub fn type_of_level_to_grib2_surface(type_of_level: &str) -> Option<(u8, f64)> {
+    match type_of_level {
+        "isobaricInhPa" => Some((100, 100.0)),
+        "isobaricInPa" => Some((100, 1.0)),
+        "surface" => Some((1, 1.0)),
+        "meanSea" => Some((101, 1.0)),
+        "heightAboveGround" => Some((103, 1.0)),
+        "hybrid" => Some((105, 1.0)),
+        "depthBelowLand" => Some((106, 1.0)),
+        "sigma" => Some((104, 1.0)),
+        "tropopause" => Some((7, 1.0)),
+        "entireAtmosphere" => Some((10, 1.0)),
+        "nominalTop" => Some((8, 1.0)),
+        "isothermZero" => Some((4, 1.0)),
+        "potentialVorticity" => Some((109, 1.0)),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RegistryInfo {
     pub eccodes_version: String,
@@ -551,6 +578,151 @@ impl Registry {
     pub fn grib2_data_type(&self, code: i64) -> Option<&str> {
         self.lookup_table(EDITION_GRIB2, CodeTableKind::Grib2DataType, 0, 0, code)
             .and_then(|e| self.base.strings.get_str(e.abbrev))
+    }
+
+    pub fn centre_code(&self, edition: u8, abbrev: &str) -> Option<i64> {
+        let table = self
+            .base
+            .code_tables
+            .get(&(edition, CodeTableKind::Centre, 0, 0))?;
+        for (&code, entry) in table {
+            if let Some(a) = self.base.strings.get_str(entry.abbrev) {
+                if a.eq_ignore_ascii_case(abbrev) {
+                    return Some(code);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn grib2_data_type_code(&self, abbrev: &str) -> Option<i64> {
+        let table =
+            self.base
+                .code_tables
+                .get(&(EDITION_GRIB2, CodeTableKind::Grib2DataType, 0, 0))?;
+        for (&code, entry) in table {
+            if let Some(a) = self.base.strings.get_str(entry.abbrev) {
+                if a.eq_ignore_ascii_case(abbrev) {
+                    return Some(code);
+                }
+            }
+        }
+        None
+    }
+
+    /// Reverse lookup GRIB2 `(discipline, parameterCategory, parameterNumber)` from
+    /// `shortName` and/or `paramId`, optionally filtered by `typeOfLevel`.
+    pub fn lookup_grib2_param(
+        &self,
+        short_name: Option<&str>,
+        param_id: Option<i64>,
+        type_of_level: Option<&str>,
+    ) -> Option<Grib2ParamSpec> {
+        let expected_surface = type_of_level
+            .and_then(type_of_level_to_grib2_surface)
+            .map(|(surf, _)| surf as i64);
+
+        let pid_str = param_id.filter(|&id| id > 0).map(|id| id.to_string());
+        let pid_hits = pid_str
+            .as_deref()
+            .map(|s| self.collect_g2_param_candidates(ConceptKind::ParamId, s, expected_surface))
+            .unwrap_or_default();
+        let sn_hits = short_name
+            .filter(|s| !s.is_empty() && *s != "unknown")
+            .map(|s| self.collect_g2_param_candidates(ConceptKind::ShortName, s, expected_surface))
+            .unwrap_or_default();
+
+        if !pid_hits.is_empty() && !sn_hits.is_empty() {
+            let mut best_both: Option<(Grib2ParamSpec, (usize, usize, u32))> = None;
+            for &(spec, score) in &pid_hits {
+                if let Some(&(_, sn_score)) = sn_hits.iter().find(|&&(s, _)| s == spec) {
+                    let combined = (
+                        score.0.min(sn_score.0),
+                        score.1.min(sn_score.1),
+                        score.2.min(sn_score.2),
+                    );
+                    if best_both.is_none_or(|(_, b)| combined < b) {
+                        best_both = Some((spec, combined));
+                    }
+                }
+            }
+            if let Some((spec, _)) = best_both {
+                return Some(spec);
+            }
+        }
+
+        if let Some(&(spec, _)) = pid_hits.first() {
+            return Some(spec);
+        }
+        sn_hits.first().map(|&(spec, _)| spec)
+    }
+
+    fn collect_g2_param_candidates(
+        &self,
+        kind: ConceptKind,
+        target: &str,
+        expected_surface: Option<i64>,
+    ) -> Vec<(Grib2ParamSpec, (usize, usize, u32))> {
+        let mut candidates: Vec<(Grib2ParamSpec, (usize, usize, u32))> = Vec::new();
+        for (scope_rank, scope_name) in ["master", "ecmf"].iter().enumerate() {
+            let Some(sid) = self.base_scope_id(EDITION_GRIB2, scope_name) else {
+                continue;
+            };
+            let Some(index) = self.base.g2_param_index.get(&(sid, kind)) else {
+                continue;
+            };
+            for &((d, c, n), start, len) in &index.buckets {
+                let (Ok(discipline), Ok(parameter_category), Ok(parameter_number)) =
+                    (u8::try_from(d), u8::try_from(c), u8::try_from(n))
+                else {
+                    continue;
+                };
+                let slice = &index.rules[start as usize..(start + len) as usize];
+                for item in slice {
+                    if (item.entry.mode_mask & MODE_MAIN) == 0 {
+                        continue;
+                    }
+                    if self.base.strings.get_str(item.entry.value) != Some(target) {
+                        continue;
+                    }
+                    let pslice = self.base.preds.slice(item.entry.pred_id);
+                    let mut extra_conds = 0usize;
+                    let mut contradicts = false;
+                    for cond in pslice {
+                        let key = self
+                            .base
+                            .keys
+                            .get(cond.key_id as usize)
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        if matches!(key, "discipline" | "parameterCategory" | "parameterNumber") {
+                            continue;
+                        }
+                        if key == "typeOfFirstFixedSurface" {
+                            if let Some(surf) = expected_surface {
+                                if !cond_matches_int(cond, &self.base.preds.aux, surf) {
+                                    contradicts = true;
+                                    break;
+                                }
+                            }
+                        }
+                        extra_conds += 1;
+                    }
+                    if contradicts {
+                        continue;
+                    }
+                    let spec = Grib2ParamSpec {
+                        discipline,
+                        parameter_category,
+                        parameter_number,
+                    };
+                    let score = (extra_conds, scope_rank, item.orig_idx);
+                    candidates.push((spec, score));
+                }
+            }
+        }
+        candidates.sort_by_key(|c| c.1);
+        candidates
     }
 
     pub fn mars_class(&self, code: i64) -> Option<&str> {
@@ -1094,4 +1266,17 @@ fn find_int_cond(pslice: &[CompactCond], key_id: u16, aux: &CondAux) -> Option<i
         }
     }
     None
+}
+
+fn cond_matches_int(c: &CompactCond, aux: &CondAux, target: i64) -> bool {
+    match c.tag {
+        CompactCond::TAG_INLINE_INT => (c.payload as i32) as i64 == target,
+        CompactCond::TAG_BIG_INT => aux.ints[c.payload as usize] == target,
+        CompactCond::TAG_ONE_OF_INT => {
+            let start = c.payload as usize;
+            let end = start + c.aux as usize;
+            aux.ints[start..end].contains(&target)
+        }
+        _ => false,
+    }
 }

@@ -65,6 +65,7 @@ class GribIndex:
     ) -> NDArray[np.float32] | NDArray[np.float64]: ...
     def grid_coordinates(self, index: int) -> dict[str, Any]: ...
     def raw_message_bytes(self, index: int) -> bytes: ...
+    def raw_message(self, index: int) -> bytes: ...
 
 def registry_info() -> dict[str, Any]: ...
 def probe_file_metadata(
@@ -78,3 +79,22 @@ def resolve_metadata(
     prefer_local: bool = False,
     definitions_path: list[str] | None = None,
 ) -> dict[str, Any]: ...
+def lookup_grib2_param(
+    short_name: str | None = None,
+    param_id: int | None = None,
+    type_of_level: str | None = None,
+) -> dict[str, int] | None: ...
+def encode_grib2_message(
+    values: Any,
+    meta: dict[str, Any] | None = None,
+    packing: str = "simple",
+    bits_per_value: int = 16,
+    decimal_scale_factor: int = 0,
+    precision: int = 1,
+    template: bytes | None = None,
+) -> bytes: ...
+def write_grib2_messages(
+    path: str,
+    messages: list[tuple[Any, dict[str, Any] | None, str, int, int, int, bytes | None]],
+    mode: str = "wb",
+) -> int: ...

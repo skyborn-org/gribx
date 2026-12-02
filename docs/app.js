@@ -1,491 +1,237 @@
 /* ==========================================================================
-   gribx v0.1.0 Docs — Theme Toggle, Bilingual EN/中文,
-   Auto-Cycling Split Hero Stage, Marquee, Sliding Tabs & Scroll Reveals
+   gribx Docs — Theme Switcher, Bilingual EN/中文, Code Tabs &
+   Interactive Right-Hand Vertical Scroll Ruler
+   Apache-2.0
    ========================================================================== */
 
 (function () {
   'use strict';
 
+  var SECTIONS = [
+    { id: 'gribx', en: 'GRIBX', zh: 'GRIBX' },
+    { id: 'highlights', en: 'HIGHLIGHTS', zh: '核心特性' },
+    { id: 'benchmarks', en: 'BENCHMARKS', zh: '性能基准' },
+    { id: 'code', en: 'CODE', zh: '代码示例' },
+    { id: 'formats', en: 'FORMATS', zh: '格式支持' },
+    { id: 'get-it', en: 'GET IT', zh: '快速安装' }
+  ];
+
   var I18N = {
     en: {
-      'nav.why': 'Why gribx',
-      'nav.architecture': 'Architecture',
-      'nav.quickstart': 'Quick Start',
-      'nav.benchmarks': 'Benchmarks',
-      'nav.faq': 'FAQ',
-      'theme.dark': 'Dark',
-      'theme.light': 'Light',
-      'hero.kicker': 'PURE-RUST GRIB1 / GRIB2 ENGINE · V0.1.0',
-      'hero.title': 'Decode weather fields at <em>wavefront</em> speed.',
-      'hero.subtitle': 'Pure-Rust GRIB1/GRIB2 decoding core, embedded ecCodes 2.50.0 GXRG registry, and lock-free xarray backend—with zero libeccodes runtime dependencies and zero .idx sidecar files.',
-      'hero.ctaPrimary': 'Quick Start',
-      'hero.ctaGithub': 'GitHub ↗',
-      'hero.caption': 'Zero libeccodes · Zero .idx locks · Direct-to-NumPy · macOS · Linux · Windows',
-      'stage.p1': 'xarray Engine',
-      'stage.p2': 'Multi-Grid N320+SH',
-      'stage.p3': 'GribIndex Batch',
-      'stage.p4': 'Fallback & Recovery',
-      'stage.auto': 'Auto-cycling · hover to pause',
-      'stage.paused': 'Paused',
-      'why.kicker': '01 / Why gribx',
-      'why.title': 'Built for HPC & cloud arrays, minus C lock contention.',
-      'why.lead': 'Replaces C library installs, ECCODES_LOCK bottlenecks, and sidecar .idx files with pure-Rust mmap scanning and Rayon SIMD decoding.',
-      'cell.c1Title': 'Zero libeccodes Runtime',
-      'cell.c1Desc': 'Ships an embedded 274 KiB zstd-compressed ecCodes 2.50.0 GXRG registry inside a self-contained wheel requiring only numpy and xarray.',
-      'cell.c2Title': 'Zero .idx & Lock-Free',
-      'cell.c2Desc': 'Scans GRIB1/GRIB2 headers directly over read-only mmap (MADV_RANDOM) with zero disk sidecars and lock-free Rayon parallelism.',
-      'cell.c3Title': 'Bit-Exact WMO Parity',
-      'cell.c3Desc': 'Verified max_abs = 0.0 across 3.63 GiB multi-grid GRIB archives, GRIB1 second-order variants, CCSDS/AEC, PNG, JPEG2000, and spherical harmonics.',
-      'cell.c4Title': 'Wavefront Low-RSS Control',
-      'cell.c4Desc': 'Decodes directly into preallocated NumPy arrays via 48 MiB wavefronts and releases consumed mmap pages with interior MADV_DONTNEED.',
-      'cell.c5Title': 'Strict Precision Guard',
-      'cell.c5Desc': 'Never truncates >24-bit JPEG2000 fields silently—raises PrecisionLimitError or routes cleanly to opt-in fallback="eccodes".',
-      'cell.c6Title': 'Overlay & Recovery Ready',
-      'cell.c6Desc': 'Supports custom definitions_path overlays, prefer_local tables, and corrupted-message recovery via errors="ignore" or skip_corrupted=True.',
-      'arch.kicker': '02 / Architecture & Formats',
-      'arch.title': 'Four-crate pipeline, full WMO coverage.',
-      'arch.lead': 'From read-only mmap section indexing to compiled GXRG metadata resolution and Rayon wavefront NumPy output.',
-      'mat.packTitle': 'Supported Packing Templates',
-      'mat.colEdition': 'Edition',
-      'mat.colTemplate': 'Template / Type',
-      'mat.colStatus': 'Support',
-      'mat.projTitle': 'Supported Grid Projections',
-      'mat.colGrid': 'gridType',
-      'mat.colScope': 'Geometry & Coordinates',
-      'qs.kicker': '03 / Installation & Quick Start',
-      'qs.title': 'Drop-in xarray or raw Rust speed.',
-      'qs.lead': 'Use standard xarray engine="gribx", multi-grid open_datasets, or direct GribIndex zero-copy batch decoding.',
-      'rtab.xarray': 'xarray Engine',
-      'rtab.fullpos': 'Multi-Grid N320+SH',
-      'rtab.batch': 'GribIndex Batch',
-      'rtab.fallback': 'Fallback & Overlays',
-      'inst.title': 'Install gribx',
-      'inst.desc': 'Self-contained wheels depend only on numpy and xarray. Add the optional eccodes extra only when needed for exotic templates.',
-      'inst.cfgTitle': 'Custom Tables & Versioning',
-      'inst.cfgDesc': 'Overlay local ecCodes definition trees at runtime without rebuilding the embedded GXRG registry.',
-      'inst.defs': 'Pass <code>definitions_path=["/path/to/defs"]</code> and <code>prefer_local=True</code> to <code>xr.open_dataset</code> or <code>GribIndex.open</code>.',
-      'inst.fb': 'Opt-in per dataset when encountering <code>PrecisionLimitError</code> (<code>bpv &gt; 24</code>) or unsupported experimental templates.',
-      'inst.ver': '<code>[workspace.package].version</code> in <code>Cargo.toml</code> drives all 4 crates, wheel metadata, and <code>gribx.__version__</code>.',
-      'bench.kicker': '04 / Benchmarks',
-      'bench.title': 'Multi-Grid GRIB Benchmarks (465 MiB → 3.63 GiB).',
-      'bench.lead': 'Measured on multi-grid GRIB files (465 MiB to 3.63 GiB) comparing gribx against cfgrib (cold/warm .idx) and eccodes C loops.',
-      'bstat.s1Label': 'Peak open_datasets Speedup',
-      'bstat.s1Sub': '2.609 s vs cfgrib cold 99.847 s (3.63 GiB GRIB)',
-      'bstat.s2Label': 'Sequential Decode Speedup',
-      'bstat.s2Sub': '0.122 s vs cfgrib 4.116 s (raw C loop 22.3×)',
-      'bstat.s3Label': 'RSS Overhead at 3.63 GiB',
-      'bstat.s3Sub': '7615.9 MiB RSS over 7424.4 MiB NumPy array',
-      'bstat.s4Label': 'Max Absolute Error',
-      'bstat.s4Sub': 'Bit-exact parity across every tested field',
-      'bench.note': 'Hardware: 26-core Intel Xeon Gold 5320 (Linux x86_64, RAYON_NUM_THREADS=26) · Files: 465.2 MiB (549 msgs), 1.82 GiB (2,196 msgs), 3.63 GiB (4,392 msgs). Zero .idx files created by gribx.',
-      'btab.workload': 'Read Mode & File Size',
-      'btab.gribx': 'gribx (zero .idx)',
-      'btab.cold': 'cfgrib (cold)',
-      'btab.warm': 'cfgrib (warm .idx)',
-      'btab.speedup': 'Speedup & Peak RSS',
-      'btab.parity': 'max_abs',
-      'faq.kicker': '05 / Troubleshooting & FAQ',
-      'faq.title': 'Operational edge cases, cleanly handled.',
-      'faq.lead': 'Recovery flags, precision limits, indexless behavior, and Read the Docs deployment.',
-      'faq.listTitle': 'Frequently Asked Questions',
-      'faq.q1': 'How do I handle truncated or corrupted GRIB messages?',
-      'faq.a1': 'Pass <code>backend_kwargs={"errors": "ignore"}</code> to <code>xr.open_dataset</code>, or <code>skip_corrupted=True</code> to <code>GribIndex.open</code>. Skipped byte offsets remain inspectable via <code>idx.skipped_offsets</code>.',
-      'faq.q2': 'Why are no .idx sidecar files created?',
-      'faq.a2': '<code>gribx</code> scans section headers directly in memory over read-only <code>mmap</code>. Passing <code>indexpath=""</code> is accepted as a no-op for <code>cfgrib</code> drop-in compatibility.',
-      'faq.q3': 'Why did JPEG2000 raise PrecisionLimitError?',
-      'faq.a3': 'Our pure-Rust J2K decoder (<code>hayro-jpeg2000</code>) uses 24-bit float precision (Pitfall #6 guard). Fields with <code>bits_per_value &gt; 24</code> fail loudly instead of silently losing bits; install <code>gribx[eccodes]</code> and pass <code>fallback="eccodes"</code>.',
-      'faq.q4': 'How is package versioning synchronized?',
-      'faq.a4': '<code>[workspace.package].version</code> in <code>Cargo.toml</code> is the single source of truth for all 4 Rust crates, <code>pyproject.toml</code> (<code>dynamic = ["version"]</code>), and <code>gribx.__version__</code>.',
-      'faq.deployTitle': 'Documentation & Static Hosting',
-      'faq.deployDesc': 'This static site ships directly from <code>docs/</code> with zero Node.js or Sphinx build steps.',
-      'faq.rtd': '<code>.readthedocs.yaml</code> copies <code>docs/.</code> into <code>$READTHEDOCS_OUTPUT/html/</code> and validates <code>index.html</code> and <code>assets/gribx-logo.svg</code>.',
-      'faq.arch': 'See <code>ARCHITECTURE.md</code> for the 4-crate Rust layout (<code>gribx-defc</code>, <code>gribx-registry</code>, <code>gribx-core</code>, <code>gribx-py</code>) and Python xarray bridge.',
-      'faq.contrib': 'See <code>CONTRIBUTING.md</code> for Zero-SSD RAM-disk builds (<code>./tools/with_ramdisk.sh</code>) and <code>SECURITY.md</code> for private vulnerability reporting.',
-      'footer.copy': 'gribx v0.1.0 · Apache-2.0 · Pure-Rust GRIB1/GRIB2 Engine',
-      'footer.top': 'Top ↑',
-      'btn.copy': 'Copy',
-      'btn.copied': 'Copied'
+      'nav.gribx': 'GRIBX',
+      'nav.highlights': 'HIGHLIGHTS',
+      'nav.benchmarks': 'BENCHMARKS',
+      'nav.code': 'CODE',
+      'nav.formats': 'FORMATS',
+      'nav.getit': 'GET IT',
+      'eye.gribx': '01 / GRIBX',
+      'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.1.0',
+      'hero.title': 'Weather data, <span class="accent">decoded &amp; written</span> in pure Rust.',
+      'hero.sub': 'Read GRIB1 and GRIB2 directly into NumPy and xarray, or write datasets back to GRIB2 with gribx.to_grib—with zero C library installs and zero .idx files.',
+      'hero.ctaInstall': 'PIP INSTALL GRIBX',
+      'hero.ctaDocs': 'DOCUMENTATION ↗',
+      'hero.ctaGithub': 'VIEW ON GITHUB ↗',
+      'hero.meta': 'APACHE-2.0 · MACOS · LINUX · WINDOWS',
+      'eye.highlights': '02 / HIGHLIGHTS',
+      'eye.highlightsMeta': 'ZERO C LIBS · ZERO .IDX',
+      'hl.title': 'Fast by <span class="accent">design.</span>',
+      'hl.lead': 'Built to replace C library setup and sidecar index locks with self-contained Rust wheels.',
+      'hl.c1Title': 'Zero C Dependencies',
+      'hl.c1Desc': 'Ships an embedded WMO parameter registry inside a self-contained wheel requiring only numpy and xarray.',
+      'hl.c2Title': 'Zero .idx Sidecars',
+      'hl.c2Desc': 'Scans GRIB1 and GRIB2 headers directly in memory with lock-free multi-threaded decoding.',
+      'hl.c3Title': 'Bit-Exact Parity',
+      'hl.c3Desc': 'Verified max_abs = 0.0 across multi-grid archives, compressed templates, and spherical harmonics.',
+      'hl.c4Title': 'Low Peak Memory',
+      'hl.c4Desc': 'Streams multi-GiB batches directly into preallocated NumPy buffers with minimal memory overhead.',
+      'hl.c5Title': 'Native GRIB2 Writing',
+      'hl.c5Desc': 'Write xarray datasets and NumPy arrays directly to GRIB2 via gribx.to_grib with simple, IEEE, or PNG packing.',
+      'hl.c6Title': 'Drop-In xarray Engine',
+      'hl.c6Desc': 'Works out of the box with xr.open_dataset(..., engine="gribx") and multi-grid gribx.open_datasets.',
+      'eye.benchmarks': '03 / BENCHMARKS',
+      'eye.benchmarksMeta': 'BIT-EXACT · MAX_ABS = 0.0 · 26 THREADS',
+      'bench.title': '38× faster. <span class="accent">Lower RSS.</span>',
+      'bench.lead': 'Multi-grid GRIB archives (465 MiB to 3.63 GiB) on 26-core Intel Xeon Gold 5320 (Linux x86_64) with zero .idx files.',
+      'btab.workload': 'Workload',
+      'btab.gribx': 'gribx',
+      'btab.cold': 'cfgrib cold',
+      'btab.warm': 'cfgrib warm',
+      'btab.rss': 'Peak RSS',
+      'btab.speedup': 'Speedup',
+      'eye.code': '04 / CODE',
+      'eye.codeMeta': 'READ · MULTI-GRID · WRITE',
+      'code.title': 'Read &amp; write <span class="accent">in Python.</span>',
+      'code.lead': 'Drop-in xarray reading, multi-grid hypercube splitting, and native GRIB2 encoding.',
+      'tab.read': 'xarray Read',
+      'tab.multigrid': 'Multi-Grid',
+      'tab.write': 'Write GRIB2',
+      'tab.batch': 'Batch & Recovery',
+      'btn.copy': 'COPY',
+      'btn.copied': 'COPIED',
+      'eye.formats': '05 / FORMATS',
+      'eye.formatsMeta': 'GRIB1 & GRIB2 · WMO TABLES',
+      'fmt.title': 'Templates &amp; <span class="accent">projections.</span>',
+      'fmt.lead': 'Pure-Rust codecs for standard WMO grids, spectral harmonics, and compressed data sections.',
+      'fmt.packHead': 'PACKING TEMPLATES',
+      'fmt.gridHead': 'GRID PROJECTIONS',
+      'eye.getit': '06 / GET GRIBX',
+      'eye.getitMeta': 'PYPI · DOCS · APACHE-2.0',
+      'get.title': 'Install <span class="accent">in seconds.</span>',
+      'get.lead': 'Prebuilt wheels for macOS, Linux, and Windows. Only numpy and xarray required.',
+      'get.pkgHead': 'PYTHON PACKAGE',
+      'get.extraDesc': 'Optional fallback extra for &gt;24-bit JPEG2000 or custom exotic templates: <code>pip install "gribx[eccodes]"</code>',
+      'get.resHead': 'RESOURCES',
+      'get.resDesc': 'Explore API references, guides, and release wheels on Read the Docs and GitHub.',
+      'get.docsBtn': 'READ THE DOCS ↗',
+      'get.repoBtn': 'GITHUB REPO ↗',
+      'foot.copy': 'GRIBX · APACHE-2.0 · SKYBORN-ORG',
+      'foot.docs': 'DOCS',
+      'foot.issues': 'ISSUES'
     },
     zh: {
-      'nav.why': '核心优势',
-      'nav.architecture': '架构与格式',
-      'nav.quickstart': '快速开始',
-      'nav.benchmarks': '性能实测',
-      'nav.faq': '常见问题',
-      'theme.dark': '暗色',
-      'theme.light': '亮色',
-      'hero.kicker': '纯 RUST GRIB1 / GRIB2 解码引擎 · V0.1.0',
-      'hero.title': '以<em>波前级</em>吞吐，零锁解码气象场。',
-      'hero.subtitle': '纯 Rust GRIB1/GRIB2 解码核心、内嵌 ecCodes 2.50.0 GXRG 注册表与无锁 xarray 后端——零 libeccodes 运行时依赖、零 .idx 磁盘索引文件。',
-      'hero.ctaPrimary': '快速开始',
-      'hero.ctaGithub': 'GitHub ↗',
-      'hero.caption': '零 libeccodes · 零 .idx 锁竞争 · 直写 NumPy · macOS · Linux · Windows',
-      'stage.p1': 'xarray 引擎',
-      'stage.p2': '混合网格 N320+SH',
-      'stage.p3': 'GribIndex 批解码',
-      'stage.p4': '回退与容错恢复',
-      'stage.auto': '自动轮播 · 悬停暂停',
-      'stage.paused': '已暂停',
-      'why.kicker': '01 / 核心优势',
-      'why.title': '专为超算与大数组而生，告别 C 库锁竞争。',
-      'why.lead': '以纯 Rust 只读 mmap 扫描与 Rayon SIMD 并行解码，彻底替代繁重的 C 库依赖、ECCODES_LOCK 争用与 .idx 附属文件。',
-      'cell.c1Title': '零 libeccodes 运行时',
-      'cell.c1Desc': '内置 274 KiB zstd 压缩的 ecCodes 2.50.0 GXRG 概念表，Wheel 安装包仅依赖 numpy 与 xarray。',
-      'cell.c2Title': '零 .idx 与全无锁',
-      'cell.c2Desc': '基于只读 mmap（MADV_RANDOM）直接扫描消息段偏移，不落盘任何 .idx 文件，Rayon 多核无锁并行。',
-      'cell.c3Title': 'WMO 比特级精确一致',
-      'cell.c3Desc': '实测 3.63 GiB 多网格 GRIB 档案误差 max_abs = 0.0，覆盖 GRIB1 四种二阶打包、CCSDS/AEC、PNG、JPEG2000 与球谐谱。',
-      'cell.c4Title': '波前低 RSS 内存控制',
-      'cell.c4Desc': '48 MiB 波前直写预分配 NumPy 内存，已消费的 mmap 页通过页对齐内区间 MADV_DONTNEED 及时归还 OS。',
-      'cell.c5Title': '严格精度守卫',
-      'cell.c5Desc': '绝不静默截断 >24 位 JPEG2000 数据：立即抛出 PrecisionLimitError，或显式开启 fallback="eccodes"。',
-      'cell.c6Title': '自定义定义表与容错',
-      'cell.c6Desc': '支持运行时 definitions_path 叠加、prefer_local，以及 errors="ignore" / skip_corrupted=True 损坏消息恢复。',
-      'arch.kicker': '02 / 架构与格式',
-      'arch.title': '四 Crate 流水线，完整 WMO 格式覆盖。',
-      'arch.lead': '从只读 mmap 段落扫描到编译态 GXRG 元数据解析，再到 Rayon 波前直写 NumPy。',
-      'mat.packTitle': '支持的打包模板（Packing Templates）',
-      'mat.colEdition': '版本',
-      'mat.colTemplate': '模板 / 类型',
-      'mat.colStatus': '支持状态',
-      'mat.projTitle': '支持的网格投影（Projections）',
-      'mat.colGrid': 'gridType',
-      'mat.colScope': '几何与坐标映射',
-      'qs.kicker': '03 / 安装与快速开始',
-      'qs.title': '无缝兼容 xarray，亦可直连 Rust 批解码。',
-      'qs.lead': '支持标准 xr.open_dataset(..., engine="gribx")、多网格 open_datasets 与底层 GribIndex.decode_batch。',
-      'rtab.xarray': 'xarray 引擎',
-      'rtab.fullpos': '混合网格 N320+SH',
-      'rtab.batch': 'GribIndex 批解码',
-      'rtab.fallback': '回退与自定义定义',
-      'inst.title': '安装 gribx',
-      'inst.desc': '标准 Wheel 仅依赖 numpy 和 xarray；仅当需解码超 24-bit J2K 或冷门模板时按需安装 eccodes 可选依赖。',
-      'inst.cfgTitle': '自定义定义表与单源版本',
-      'inst.cfgDesc': '无需重新编译内嵌 GXRG 注册表，即可在运行时叠加本地 ecCodes definitions 目录。',
-      'inst.defs': '向 <code>xr.open_dataset</code> 或 <code>GribIndex.open</code> 传入 <code>definitions_path=["/path/to/defs"]</code> 与 <code>prefer_local=True</code>。',
-      'inst.fb': '遇到 <code>PrecisionLimitError</code>（<code>bpv &gt; 24</code>）或实验性冷门模板时，可显式传参 <code>fallback="eccodes"</code>。',
-      'inst.ver': '<code>Cargo.toml</code> 中的 <code>[workspace.package].version</code> 统一驱动 4 个 Crate、Wheel 与 <code>gribx.__version__</code>。',
-      'bench.kicker': '04 / 性能基准',
-      'bench.title': '多网格 GRIB 性能基准（465 MiB → 3.63 GiB）。',
-      'bench.lead': '基于 465 MiB 至 3.63 GiB 多网格 GRIB 文件，对比 gribx 与 cfgrib（冷/热 .idx）及 eccodes C 循环。',
-      'bstat.s1Label': 'open_datasets 最高加速',
-      'bstat.s1Sub': '2.609 s 对比 cfgrib 冷启动 99.847 s（3.63 GiB）',
-      'bstat.s2Label': '顺序读取解码加速',
-      'bstat.s2Sub': '0.122 s 对比 cfgrib 4.116 s（原始 C 循环 22.3×）',
-      'bstat.s3Label': '3.63 GiB 下额外 RSS 仅',
-      'bstat.s3Sub': '7615.9 MiB RSS（目标 NumPy 数组本身占 7424.4 MiB）',
-      'bstat.s4Label': '最大绝对误差',
-      'bstat.s4Sub': '全部已测场实现比特级 0.0 误差一致',
-      'bench.note': '测试环境：26 核 Intel Xeon Gold 5320（Linux x86_64，RAYON_NUM_THREADS=26）· 文件规模：465.2 MiB（549 msgs）、1.82 GiB（2,196 msgs）、3.63 GiB（4,392 msgs）。gribx 全程零 .idx 文件。',
-      'btab.workload': '读取模式与文件规模',
-      'btab.gribx': 'gribx（零 .idx）',
-      'btab.cold': 'cfgrib（冷启动）',
-      'btab.warm': 'cfgrib（热 .idx）',
-      'btab.speedup': '加速比与峰值 RSS',
-      'btab.parity': 'max_abs',
-      'faq.kicker': '05 / 故障排查与 FAQ',
-      'faq.title': '生产环境边界场景与文档托管。',
-      'faq.lead': '损坏消息恢复、精度守卫、无索引兼容策略及 Read the Docs 静态部署。',
-      'faq.listTitle': '常见问题解答',
-      'faq.q1': '遇到截断或损坏的 GRIB 消息怎么办？',
-      'faq.a1': '在 <code>xr.open_dataset</code> 中传入 <code>backend_kwargs={"errors": "ignore"}</code>，或在底层调用 <code>GribIndex.open(..., skip_corrupted=True)</code>；被跳过的字节偏移可通过 <code>idx.skipped_offsets</code> 检查。',
-      'faq.q2': '为什么运行目录中没有生成 .idx 文件？',
-      'faq.a2': '<code>gribx</code> 基于只读 <code>mmap</code> 在内存中直接完成段头索引；传入 <code>indexpath=""</code> 仅作为兼容 <code>cfgrib</code> 的无操作参数保留。',
-      'faq.q3': '为什么 JPEG2000 解码抛出 PrecisionLimitError？',
-      'faq.a3': '纯 Rust J2K 解码器（<code>hayro-jpeg2000</code>）采用 24 位浮点精度（Pitfall #6 守卫）。当 <code>bits_per_value &gt; 24</code> 时拒绝静默丢精度；请安装 <code>gribx[eccodes]</code> 并传入 <code>fallback="eccodes"</code>。',
-      'faq.q4': 'Rust 与 Python 版本号如何保持同步？',
-      'faq.a4': '<code>Cargo.toml</code> 的 <code>[workspace.package].version</code> 是唯一真源，自动驱动所有 Crate、<code>pyproject.toml</code>（<code>dynamic = ["version"]</code>）与 <code>gribx.__version__</code>。',
-      'faq.deployTitle': '文档与静态托管',
-      'faq.deployDesc': '本静态站点直接托管于 <code>docs/</code>，无需 Node.js 或 Sphinx 构建步骤。',
-      'faq.rtd': '<code>.readthedocs.yaml</code> 直接将 <code>docs/.</code> 复制到 <code>$READTHEDOCS_OUTPUT/html/</code>，并校验 <code>index.html</code> 与 <code>assets/gribx-logo.svg</code>。',
-      'faq.arch': '阅读 <code>ARCHITECTURE.md</code> 了解四 Crate 工作区（<code>gribx-defc</code>、<code>gribx-registry</code>、<code>gribx-core</code>、<code>gribx-py</code>）与 Python xarray 桥接层。',
-      'faq.contrib': '阅读 <code>CONTRIBUTING.md</code> 了解零 SSD 损耗内存盘构建（<code>./tools/with_ramdisk.sh</code>），阅读 <code>SECURITY.md</code> 了解安全漏洞私密披露流程。',
-      'footer.copy': 'gribx v0.1.0 · Apache-2.0 · 纯 Rust GRIB1/GRIB2 解码引擎',
-      'footer.top': '顶部 ↑',
+      'nav.gribx': 'GRIBX',
+      'nav.highlights': '核心特性',
+      'nav.benchmarks': '性能基准',
+      'nav.code': '代码示例',
+      'nav.formats': '格式支持',
+      'nav.getit': '快速安装',
+      'eye.gribx': '01 / GRIBX',
+      'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.1.0',
+      'hero.title': '气象栅格数据，<span class="accent">纯 Rust 原生读写</span>。',
+      'hero.sub': '无需安装任何 C 库与 .idx 索引文件，纯 Rust 直接将 GRIB1/GRIB2 解码至 NumPy 与 xarray，并通过 gribx.to_grib 原生写出 GRIB2。',
+      'hero.ctaInstall': 'PIP INSTALL GRIBX',
+      'hero.ctaDocs': '在线文档 ↗',
+      'hero.ctaGithub': '访问 GITHUB ↗',
+      'hero.meta': 'APACHE-2.0 · MACOS · LINUX · WINDOWS',
+      'eye.highlights': '02 / 核心特性',
+      'eye.highlightsMeta': '零 C 依赖 · 零 .IDX 文件',
+      'hl.title': '生而<span class="accent">极速。</span>',
+      'hl.lead': '用独立 Rust 轮子取代繁琐的 C 库环境与磁盘索引锁竞争。',
+      'hl.c1Title': '零 C 运行时依赖',
+      'hl.c1Desc': '内置完整 WMO 参数表，安装轮子仅依赖 numpy 与 xarray，开箱即用。',
+      'hl.c2Title': '无 .idx 磁盘索引',
+      'hl.c2Desc': '纯内存并行扫描 GRIB1/GRIB2 报文段并无锁解码，杜绝磁盘副作用与锁竞争。',
+      'hl.c3Title': '比特级精度对齐',
+      'hl.c3Desc': '在多网格归档、压缩打包与球谐系数模板上验证 max_abs = 0.0。',
+      'hl.c4Title': '低内存峰值控制',
+      'hl.c4Desc': '分波前直接解码写入预分配 NumPy 缓冲区，内存占用显著低于传统方案。',
+      'hl.c5Title': '原生 GRIB2 写出',
+      'hl.c5Desc': '通过 gribx.to_grib 直接将 xarray 数据集和 NumPy 数组写出为 GRIB2（支持 simple/ieee/png）。',
+      'hl.c6Title': '即插即用 xarray 引擎',
+      'hl.c6Desc': '无缝兼容 xr.open_dataset(..., engine="gribx") 与多网格 gribx.open_datasets。',
+      'eye.benchmarks': '03 / 性能基准',
+      'eye.benchmarksMeta': '比特对齐 · MAX_ABS = 0.0 · 26 线程',
+      'bench.title': '提速 38 倍，<span class="accent">内存更低。</span>',
+      'bench.lead': '基于 26 核 Intel Xeon Gold 5320（Linux x86_64）实测 465 MiB 至 3.63 GiB 多网格 GRIB 文件，零 .idx 写入。',
+      'btab.workload': '测试负载',
+      'btab.gribx': 'gribx',
+      'btab.cold': 'cfgrib 冷读',
+      'btab.warm': 'cfgrib 热读',
+      'btab.rss': '峰值内存',
+      'btab.speedup': '加速比',
+      'eye.code': '04 / 代码示例',
+      'eye.codeMeta': '读取 · 多网格拆分 · 写出 GRIB2',
+      'code.title': '简洁直观的 <span class="accent">Python 接口。</span>',
+      'code.lead': '原生支持 xarray 读取、多网格超立方体自动拆分与 GRIB2 编码写出。',
+      'tab.read': 'xarray 读取',
+      'tab.multigrid': '多网格拆分',
+      'tab.write': '写出 GRIB2',
+      'tab.batch': '批量与容错',
       'btn.copy': '复制',
-      'btn.copied': '已复制'
+      'btn.copied': '已复制',
+      'eye.formats': '05 / 格式支持',
+      'eye.formatsMeta': 'GRIB1 & GRIB2 · WMO 规范',
+      'fmt.title': '打包模板与 <span class="accent">投影网格。</span>',
+      'fmt.lead': '纯 Rust 原生覆盖主流 WMO 网格投影、球谐系数与压缩编码模板。',
+      'fmt.packHead': '数据打包模板',
+      'fmt.gridHead': '网格投影几何',
+      'eye.getit': '06 / 快速安装',
+      'eye.getitMeta': 'PYPI · 在线文档 · APACHE-2.0',
+      'get.title': '几秒即可 <span class="accent">安装就绪。</span>',
+      'get.lead': '提供 macOS、Linux 与 Windows 预编译轮子，仅需 numpy 与 xarray。',
+      'get.pkgHead': 'PYTHON 安装包',
+      'get.extraDesc': '如需兼容大于 24-bit 的 JPEG2000 或特殊实验模板，可选安装回退扩展：<code>pip install "gribx[eccodes]"</code>',
+      'get.resHead': '文档与源码',
+      'get.resDesc': '在 Read the Docs 查阅完整 API 文档，或在 GitHub 获取发布版本。',
+      'get.docsBtn': '阅读文档 ↗',
+      'get.repoBtn': 'GITHUB 仓库 ↗',
+      'foot.copy': 'GRIBX · APACHE-2.0 · SKYBORN-ORG',
+      'foot.docs': '在线文档',
+      'foot.issues': '问题反馈'
     }
   };
 
-  var MARQUEE_ITEMS = {
-    en: [
-      'Zero libeccodes Runtime',
-      'ecCodes 2.50.0 GXRG Registry',
-      'Zero .idx Sidecar Files',
-      'MADV_RANDOM + MADV_DONTNEED',
-      'Lock-Free Rayon SIMD Decoders',
-      'Direct-to-NumPy Zero-Copy',
-      'GRIB1 Second-Order (All 4 Variants)',
-      'GRIB2 5.0 / 5.2 / 5.3 / 5.40 / 5.41 / 5.42 / 5.50 / 5.51',
-      'Multi-Grid GRIB max_abs = 0.0',
-      'Opt-In fallback="eccodes"'
-    ],
-    zh: [
-      '零 libeccodes 运行时依赖',
-      'ecCodes 2.50.0 GXRG 编译态注册表',
-      '零 .idx 磁盘索引文件',
-      'MADV_RANDOM + 波前 MADV_DONTNEED',
-      '无锁 Rayon SIMD 并行解码',
-      '直写 NumPy 零拷贝输出',
-      'GRIB1 全部四种二阶打包变体',
-      'GRIB2 5.0 / 5.2 / 5.3 / 5.40 / 5.41 / 5.42 / 5.50 / 5.51',
-      '多网格 GRIB max_abs = 0.0',
-      '按需开启 fallback="eccodes"'
-    ]
-  };
-
-  var STAGE_ORDER = ['xarray', 'fullpos', 'batch', 'fallback'];
-  var STAGE_PRESETS = {
-    xarray: {
-      en: {
-        cmd: 'import xarray as xr\n\nds = xr.open_dataset(\n    "forecast_levels.grib",\n    engine="gribx",\n    backend_kwargs={"filter_by_keys": {"typeOfLevel": "isobaricInhPa"}},\n)\nfield = ds["t"].load()',
-        out: '✓ mmap MADV_RANDOM indexed 549 msgs (0 .idx files written)\n✓ Dense zero-copy decode -> float32 (137, 721, 1440)',
-        previewTitle: 'xarray.Dataset · engine="gribx"',
-        previewHtml: '<div><span class="gx-tag">&lt;xarray.Dataset&gt;</span><br/>Dimensions: (isobaricInhPa: 37, latitude: 721, longitude: 1440)<br/>Data variables:<br/>&nbsp;&nbsp;t (isobaricInhPa, latitude, longitude) <span class="gx-teal">float32</span></div>',
-        previewNote: 'max_abs vs cfgrib = 0.0 · zero libeccodes linked'
-      },
-      zh: {
-        cmd: 'import xarray as xr\n\nds = xr.open_dataset(\n    "forecast_levels.grib",\n    engine="gribx",\n    backend_kwargs={"filter_by_keys": {"typeOfLevel": "isobaricInhPa"}},\n)\nfield = ds["t"].load()',
-        out: '✓ mmap MADV_RANDOM 已索引 549 条消息（0 个 .idx 文件）\n✓ 稠密零拷贝直写 -> float32 (137, 721, 1440)',
-        previewTitle: 'xarray.Dataset · engine="gribx"',
-        previewHtml: '<div><span class="gx-tag">&lt;xarray.Dataset&gt;</span><br/>Dimensions: (isobaricInhPa: 37, latitude: 721, longitude: 1440)<br/>Data variables:<br/>&nbsp;&nbsp;t (isobaricInhPa, latitude, longitude) <span class="gx-teal">float32</span></div>',
-        previewNote: '与 cfgrib 对比 max_abs = 0.0 · 零 libeccodes 链接'
-      }
+  var CODE_SNIPPETS = {
+    read: {
+      code: [
+        'import xarray as xr',
+        '',
+        '# Drop-in xarray engine with zero libeccodes and zero .idx files',
+        'ds = xr.open_dataset(',
+        '    "forecast_levels.grib",',
+        '    engine="gribx",',
+        '    backend_kwargs={"filter_by_keys": {"typeOfLevel": "isobaricInhPa"}},',
+        ')',
+        'field = ds["t"].load()'
+      ].join('\n'),
+      footEn: 'Filters messages directly in memory and decodes matching slices straight into NumPy.',
+      footZh: '直接在内存中过滤报文元数据，并将匹配切片平行解码进 NumPy 数组。'
     },
-    fullpos: {
-      en: {
-        cmd: 'import gribx\n\n# Split mixed N320 reduced_gg + spherical harmonics (5.51)\ndatasets = gribx.open_datasets("multi_grid.grib")',
-        out: '✓ Single GribIndex reused across all paramId hypercubes\n✓ Decoded 4,392 msgs in 2.609 s (open 1.722 s, decode 0.887 s)',
-        previewTitle: 'gribx.open_datasets · Multi-Grid 3.63 GiB',
-        previewHtml: '<div>[0] <span class="gx-tag">reduced_gg (N320)</span> gridded model-level hypercube<br/>[1] <span class="gx-teal">sh (5.51 complex)</span> spherical harmonics hypercube</div>',
-        previewNote: '38.3× faster than cfgrib cold (99.847 s) · max_abs = 0.0'
-      },
-      zh: {
-        cmd: 'import gribx\n\n# 自动拆分 N320 约化高斯网格与球谐谱 (5.51)\ndatasets = gribx.open_datasets("multi_grid.grib")',
-        out: '✓ 单次 GribIndex 跨全部 paramId 超立方复用\n✓ 4,392 条消息耗时 2.609 s（索引 1.722 s，解码 0.887 s）',
-        previewTitle: 'gribx.open_datasets · 多网格 3.63 GiB',
-        previewHtml: '<div>[0] <span class="gx-tag">reduced_gg (N320)</span> 网格模式层超立方<br/>[1] <span class="gx-teal">sh (5.51 复打包)</span> 球谐谱系数超立方</div>',
-        previewNote: '较 cfgrib 冷启动（99.847 s）快 38.3 倍 · max_abs = 0.0'
-      }
+    multigrid: {
+      code: [
+        'import gribx',
+        '',
+        '# Split mixed grid types and level coordinates into clean datasets',
+        'datasets = gribx.open_datasets("multi_grid.grib")',
+        'for ds in datasets:',
+        '    print(list(ds.data_vars), ds.dims)'
+      ].join('\n'),
+      footEn: 'Reuses a single memory-mapped index across every grid and vertical coordinate group.',
+      footZh: '在所有网格与垂直坐标分组间复用单次扫描索引，避免重复遍历大文件。'
+    },
+    write: {
+      code: [
+        'import gribx',
+        'import xarray as xr',
+        '',
+        'ds = xr.open_dataset("forecast_levels.grib", engine="gribx")',
+        '',
+        '# Pure-Rust GRIB2 writer: supports simple, ieee, and png packing',
+        'gribx.to_grib(',
+        '    ds,',
+        '    "output.grib2",',
+        '    packing="simple",',
+        '    bits_per_value=16,',
+        ')'
+      ].join('\n'),
+      footEn: 'Encodes xarray Datasets or DataArrays to standard WMO GRIB2 with zero C library calls.',
+      footZh: '无需调用任何 C 库，直接将 xarray Dataset 或 DataArray 编码写出为标准 WMO GRIB2 文件。'
     },
     batch: {
-      en: {
-        cmd: 'import gribx\n\nidx = gribx.GribIndex.open("sample.grib")\nindices = [i for i, m in enumerate(idx.metadata()) if m["typeOfLevel"] == "hybrid"]\narr = idx.decode_batch(indices, dtype="float32")',
-        out: '✓ Rayon lock-free batch decoded 549 msgs (465 MiB) in 0.090 s\n✓ 48 MiB wavefronts released consumed pages via MADV_DONTNEED',
-        previewTitle: 'GribIndex.decode_batch · Raw SIMD',
-        previewHtml: '<div><span class="gx-tag">ndarray</span> contiguous float32 batch output<br/>Rust py.detach() -> direct mutable buffer write</div>',
-        previewNote: '22.3× faster than eccodes C decode loop (2.012 s)'
-      },
-      zh: {
-        cmd: 'import gribx\n\nidx = gribx.GribIndex.open("sample.grib")\nindices = [i for i, m in enumerate(idx.metadata()) if m["typeOfLevel"] == "hybrid"]\narr = idx.decode_batch(indices, dtype="float32")',
-        out: '✓ Rayon 无锁批量解码 465 MiB（549 条消息）仅耗时 0.090 s\n✓ 48 MiB 波前解码后通过 MADV_DONTNEED 释放只读映射页',
-        previewTitle: 'GribIndex.decode_batch · 原始 SIMD',
-        previewHtml: '<div><span class="gx-tag">ndarray</span> 连续 float32 批输出<br/>Rust py.detach() -> 直写预分配 NumPy 缓冲区</div>',
-        previewNote: '较 eccodes C 解码循环（2.012 s）快 22.3 倍'
-      }
-    },
-    fallback: {
-      en: {
-        cmd: 'import xarray as xr\n\nds = xr.open_dataset(\n    "exotic_or_truncated.grib2",\n    engine="gribx",\n    backend_kwargs={"errors": "ignore", "fallback": "eccodes"},\n)',
-        out: '✓ Skipped truncated frame via skip_corrupted=True\n✓ Routed bpv=28 JPEG2000 field safely to eccodes fallback',
-        previewTitle: 'PrecisionLimitError Guard & Recovery',
-        previewHtml: '<div><span class="gx-tag">errors="ignore"</span> skips corrupted GRIB frames<br/><span class="gx-teal">fallback="eccodes"</span> handles bpv &gt; 24 J2K on demand</div>',
-        previewNote: 'Requires pip install "gribx[eccodes]" only when fallback="eccodes"'
-      },
-      zh: {
-        cmd: 'import xarray as xr\n\nds = xr.open_dataset(\n    "exotic_or_truncated.grib2",\n    engine="gribx",\n    backend_kwargs={"errors": "ignore", "fallback": "eccodes"},\n)',
-        out: '✓ 已通过 skip_corrupted=True 跳过截断损坏帧\n✓ 已将 bpv=28 的 JPEG2000 场安全路由至 eccodes 回退解码',
-        previewTitle: '精度守卫与容错恢复',
-        previewHtml: '<div><span class="gx-tag">errors="ignore"</span> 安全跳过损坏 GRIB 帧<br/><span class="gx-teal">fallback="eccodes"</span> 按需接管 bpv &gt; 24 J2K 字段</div>',
-        previewNote: '仅当显式开启 fallback="eccodes" 时需要安装 gribx[eccodes]'
-      }
+      code: [
+        'import gribx',
+        '',
+        '# Recover past truncated frames and decode selected messages in parallel',
+        'idx = gribx.GribIndex.open("stream.grib2", skip_corrupted=True)',
+        'print("Skipped offsets:", idx.skipped_offsets)',
+        '',
+        'indices = [i for i, m in enumerate(idx.metadata()) if m["typeOfLevel"] == "hybrid"]',
+        'slab = idx.decode_batch(indices, dtype="float32")'
+      ].join('\n'),
+      footEn: 'Optional fallback="eccodes" (via pip install "gribx[eccodes]") handles >24-bit JPEG2000.',
+      footZh: '对于大于 24 位的 JPEG2000 报文，可选安装 gribx[eccodes] 并传入 fallback="eccodes"。'
     }
   };
 
-  var REF_TABS = {
-    xarray: {
-      en: {
-        title: 'Drop-In xarray Engine (Zero .idx)',
-        desc: 'Open single-grid or filtered GRIB1/GRIB2 files directly through xarray without creating sidecar .idx files or acquiring ECCODES_LOCK.',
-        bullets: [
-          'Registers the <code>gribx</code> xarray backend entrypoint automatically on install.',
-          'Supports <code>filter_by_keys</code>, <code>time_dims</code>, <code>encode_cf</code>, <code>squeeze</code>, and <code>errors</code>.',
-          'Dense hypercubes use a single-allocation zero-copy <code>GribxOnDiskArray</code> fast path.'
-        ],
-        label: 'python · xr.open_dataset',
-        code: 'import xarray as xr\n\n' +
-              'ds = xr.open_dataset(\n' +
-              '    "forecast_levels.grib",\n' +
-              '    engine="gribx",\n' +
-              '    backend_kwargs={\n' +
-              '        "filter_by_keys": {"typeOfLevel": "isobaricInhPa"},\n' +
-              '        "errors": "warn",\n' +
-              '    },\n' +
-              ')\n' +
-              'print(ds.data_vars)'
-      },
-      zh: {
-        title: '无缝兼容 xarray 引擎（零 .idx 文件）',
-        desc: '直接通过 xarray 打开单一网格或过滤后的 GRIB1/GRIB2 文件，不生成任何 .idx 磁盘文件，也无 ECCODES_LOCK 锁竞争。',
-        bullets: [
-          '安装后自动注册 <code>gribx</code> xarray 后端入口。',
-          '完整兼容 <code>filter_by_keys</code>、<code>time_dims</code>、<code>encode_cf</code>、<code>squeeze</code> 与 <code>errors</code>。',
-          '稠密超立方自动走单次分配零拷贝 <code>GribxOnDiskArray</code> 快速路径。'
-        ],
-        label: 'python · xr.open_dataset',
-        code: 'import xarray as xr\n\n' +
-              'ds = xr.open_dataset(\n' +
-              '    "forecast_levels.grib",\n' +
-              '    engine="gribx",\n' +
-              '    backend_kwargs={\n' +
-              '        "filter_by_keys": {"typeOfLevel": "isobaricInhPa"},\n' +
-              '        "errors": "warn",\n' +
-              '    },\n' +
-              ')\n' +
-              'print(ds.data_vars)'
-      }
-    },
-    fullpos: {
-      en: {
-        title: 'Multi-Grid Files (Spectral + Reduced Gaussian N320)',
-        desc: 'Split heterogeneous GRIB files containing spherical harmonics (5.51) and N320 reduced Gaussian grids into clean hypercubes with a single mmap pass.',
-        bullets: [
-          '<code>gribx.open_datasets</code> reuses a single <code>GribIndex</code> across all <code>paramId</code> groups.',
-          'Handles spectral complex (<code>5.51</code>) and reduced Gaussian <code>pl</code> expansion natively.',
-          'Filtered subset reads cut 3.63 GiB open+decode down to 1.063 s (28.1× faster than cfgrib).'
-        ],
-        label: 'python · gribx.open_datasets',
-        code: 'import gribx\n\n' +
-              '# Open mixed spectral + N320 reduced_gg GRIB output\n' +
-              'datasets = gribx.open_datasets("multi_grid.grib")\n' +
-              'for i, ds in enumerate(datasets):\n' +
-              '    print(i, list(ds.data_vars), ds.dims)\n\n' +
-              '# Or filter a subset across multi-GiB archives\n' +
-              'subset_sets = gribx.open_datasets(\n' +
-              '    "archive_3.63GiB.grib",\n' +
-              '    backend_kwargs={"filter_by_keys": {"typeOfLevel": "hybrid"}},\n' +
-              ')'
-      },
-      zh: {
-        title: '多网格文件工作流（球谐谱 + N320 约化高斯网格）',
-        desc: '在单次 mmap 扫描中自动将混含球谐谱（5.51）与 N320 约化高斯网格的 GRIB 输出拆分为兼容的 xarray 数据集列表。',
-        bullets: [
-          '<code>gribx.open_datasets</code> 在所有 <code>paramId</code> 间复用同一次 <code>GribIndex</code> 扫描结果。',
-          '原生解码谱复打包（<code>5.51</code>）与约化高斯网格 <code>pl</code> 坐标展开。',
-          '过滤子集读取可在 3.63 GiB 档案上实现 1.063 s 极速加载（较 cfgrib 快 28.1 倍）。'
-        ],
-        label: 'python · gribx.open_datasets',
-        code: 'import gribx\n\n' +
-              '# 自动拆分球谐谱 + N320 reduced_gg 混合 GRIB 文件\n' +
-              'datasets = gribx.open_datasets("multi_grid.grib")\n' +
-              'for i, ds in enumerate(datasets):\n' +
-              '    print(i, list(ds.data_vars), ds.dims)\n\n' +
-              '# 或针对数 GiB 档案按条件过滤子集\n' +
-              'subset_sets = gribx.open_datasets(\n' +
-              '    "archive_3.63GiB.grib",\n' +
-              '    backend_kwargs={"filter_by_keys": {"typeOfLevel": "hybrid"}},\n' +
-              ')'
-      }
-    },
-    batch: {
-      en: {
-        title: 'Low-Level GribIndex & Rayon decode_batch',
-        desc: 'Bypass xarray metadata overhead when training ML models or streaming raw 2D slabs directly into contiguous NumPy arrays.',
-        bullets: [
-          '<code>GribIndex.open</code> maps the file read-only with <code>MADV_RANDOM</code>.',
-          '<code>decode_batch(indices, dtype="float32"|"float64")</code> releases the GIL via <code>py.detach</code>.',
-          'Processes large batches in 48 MiB wavefronts and invokes interior <code>MADV_DONTNEED</code>.'
-        ],
-        label: 'python · gribx.GribIndex',
-        code: 'import gribx\n\n' +
-              'idx = gribx.GribIndex.open("sample.grib", read_pv=True)\n' +
-              'metas = idx.metadata()\n' +
-              'hybrid_indices = [\n' +
-              '    i for i, m in enumerate(metas)\n' +
-              '    if m["typeOfLevel"] == "hybrid"\n' +
-              ']\n' +
-              'slab = idx.decode_batch(hybrid_indices, dtype="float32")\n' +
-              'coords = idx.grid_coordinates(hybrid_indices[0])'
-      },
-      zh: {
-        title: '底层 GribIndex 与 Rayon 零拷贝批解码',
-        desc: '在科学机器学习或高吞吐数组流水线中绕过 xarray 元数据封装，直接以 Rust 多线程波前写入连续 NumPy 数组。',
-        bullets: [
-          '<code>GribIndex.open</code> 使用 <code>MADV_RANDOM</code> 只读映射大文件。',
-          '<code>decode_batch(indices, dtype="float32"|"float64")</code> 通过 <code>py.detach</code> 完全释放 GIL。',
-          '大批量解码以 48 MiB 波前推进，并通过页对齐内区间 <code>MADV_DONTNEED</code> 抑制 RSS 膨胀。'
-        ],
-        label: 'python · gribx.GribIndex',
-        code: 'import gribx\n\n' +
-              'idx = gribx.GribIndex.open("sample.grib", read_pv=True)\n' +
-              'metas = idx.metadata()\n' +
-              'hybrid_indices = [\n' +
-              '    i for i, m in enumerate(metas)\n' +
-              '    if m["typeOfLevel"] == "hybrid"\n' +
-              ']\n' +
-              'slab = idx.decode_batch(hybrid_indices, dtype="float32")\n' +
-              'coords = idx.grid_coordinates(hybrid_indices[0])'
-      }
-    },
-    fallback: {
-      en: {
-        title: 'Custom definitions_path, Recovery & Opt-In Fallback',
-        desc: 'Stay pure-Rust by default while retaining safe escape hatches for custom WMO centers, corrupted streams, and >24-bit JPEG2000.',
-        bullets: [
-          'Overlay local ecCodes definition directories with <code>definitions_path</code> + <code>prefer_local=True</code>.',
-          'Recover valid messages around truncated records via <code>errors="ignore"</code> or <code>skip_corrupted=True</code>.',
-          'Opt into <code>fallback="eccodes"</code> (requires <code>gribx[eccodes]</code>) for <code>bpv &gt; 24</code> J2K.'
-        ],
-        label: 'python · overlays & fallback',
-        code: 'import gribx\nimport xarray as xr\n\n' +
-              '# 1. Corrupted-message recovery at the Rust scanner level\n' +
-              'idx = gribx.GribIndex.open("stream.grib2", skip_corrupted=True)\n' +
-              'print("Skipped byte offsets:", idx.skipped_offsets)\n\n' +
-              '# 2. Custom definitions overlay + opt-in eccodes fallback\n' +
-              'ds = xr.open_dataset(\n' +
-              '    "custom_center.grib2",\n' +
-              '    engine="gribx",\n' +
-              '    backend_kwargs={\n' +
-              '        "definitions_path": ["./local_defs"],\n' +
-              '        "prefer_local": True,\n' +
-              '        "fallback": "eccodes",\n' +
-              '    },\n' +
-              ')'
-      },
-      zh: {
-        title: '自定义定义表叠加、损坏恢复与按需 ecCodes 回退',
-        desc: '默认保持纯 Rust 零 C 依赖运行，同时为机构私有定义表、截断数据流与 >24-bit JPEG2000 保留清晰逃生通道。',
-        bullets: [
-          '通过 <code>definitions_path</code> 与 <code>prefer_local=True</code> 叠加本地 ecCodes 定义树。',
-          '通过 <code>errors="ignore"</code> 或 <code>skip_corrupted=True</code> 跳过截断帧并继续解析有效数据。',
-          '为 <code>bpv &gt; 24</code> J2K 或冷门模板按需开启 <code>fallback="eccodes"</code>（需 <code>gribx[eccodes]</code>）。'
-        ],
-        label: 'python · 叠加定义与回退',
-        code: 'import gribx\nimport xarray as xr\n\n' +
-              '# 1. Rust 扫描层跳过截断/损坏消息\n' +
-              'idx = gribx.GribIndex.open("stream.grib2", skip_corrupted=True)\n' +
-              'print("跳过的字节偏移:", idx.skipped_offsets)\n\n' +
-              '# 2. 叠加本地定义目录并按需启用 eccodes 回退\n' +
-              'ds = xr.open_dataset(\n' +
-              '    "custom_center.grib2",\n' +
-              '    engine="gribx",\n' +
-              '    backend_kwargs={\n' +
-              '        "definitions_path": ["./local_defs"],\n' +
-              '        "prefer_local": True,\n' +
-              '        "fallback": "eccodes",\n' +
-              '    },\n' +
-              ')'
-      }
-    }
+  var state = {
+    lang: 'en',
+    theme: document.documentElement.getAttribute('data-theme') || 'light',
+    tab: 'read',
+    activeSectionIdx: 0
   };
 
-  var currentLang = 'en';
-  var currentTab = 'xarray';
-  var currentStageIdx = 0;
-  var stagePaused = false;
-  var stageTimer = null;
-
-  var CHECK_SVG = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 8.5 6.5 11.5 12.5 4.5"/></svg>';
+  var desktopMQ = window.matchMedia ? window.matchMedia('(min-width: 1024px)') : null;
+  var isDraggingRuler = false;
 
   function escapeHtml(str) {
     return str
@@ -494,401 +240,489 @@
       .replace(/>/g, '&gt;');
   }
 
-  function highlightCode(raw) {
-    return raw.split('\n').map(function (line) {
-      var trimmed = line.trim();
-      if (trimmed.indexOf('#') === 0) {
-        return '<span class="tok-cmt">' + escapeHtml(line) + '</span>';
-      }
-      var esc = escapeHtml(line);
-      esc = esc.replace(/\b(import|from|for|in|if|and|print)\b/g, '<span class="tok-cmd">$1</span>');
-      esc = esc.replace(/^(\$\s*)?(pip|maturin|cargo|\.\/tools\/with_ramdisk\.sh)\b/, function (_, dollar, cmd) {
-        return (dollar || '') + '<span class="tok-cmd">' + cmd + '</span>';
-      });
-      esc = esc.replace(/(&quot;[^&]*&quot;|"[^"]*")/g, '<span class="tok-str">$1</span>');
-      esc = esc.replace(/(\s)(--[a-zA-Z0-9-]+)/g, '$1<span class="tok-flag">$2</span>');
-      return esc;
-    }).join('\n');
-  }
+  function highlightPython(src) {
+    return src
+      .split('\n')
+      .map(function (line) {
+        var commentIdx = -1;
+        var inQuote = false;
+        var quoteChar = '';
+        for (var i = 0; i < line.length; i++) {
+          var ch = line[i];
+          if (inQuote) {
+            if (ch === quoteChar && line[i - 1] !== '\\') {
+              inQuote = false;
+            }
+          } else {
+            if (ch === '"' || ch === "'") {
+              inQuote = true;
+              quoteChar = ch;
+            } else if (ch === '#') {
+              commentIdx = i;
+              break;
+            }
+          }
+        }
+        var codePart = commentIdx >= 0 ? line.slice(0, commentIdx) : line;
+        var cmtPart = commentIdx >= 0 ? line.slice(commentIdx) : '';
 
-  function getSavedLang() {
-    try {
-      var saved = localStorage.getItem('gribx-lang');
-      if (saved === 'en' || saved === 'zh') return saved;
-    } catch (e) {}
-    return 'en';
+        var html = escapeHtml(codePart)
+          .replace(/(&quot;|")([^"]*?)(\1)|'([^']*?)'/g, function (m) {
+            return '<span class="syn-str">' + m + '</span>';
+          })
+          .replace(/\b(import|from|as|for|in|if|True|False|None)\b/g, '<span class="syn-kw">$1</span>')
+          .replace(/\b(open_dataset|open_datasets|to_grib|GribIndex|open|metadata|decode_batch|load|print|enumerate)\b/g, '<span class="syn-fn">$1</span>');
+
+        if (cmtPart) {
+          html += '<span class="syn-cmt">' + escapeHtml(cmtPart) + '</span>';
+        }
+        return html;
+      })
+      .join('\n');
   }
 
   function applyTheme(theme) {
-    document.documentElement.setAttribute('data-theme', theme);
+    state.theme = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', state.theme);
     try {
-      localStorage.setItem('gribx-theme', theme);
+      localStorage.setItem('gribx-theme', state.theme);
     } catch (e) {}
-
-    var wordmark = document.getElementById('hero-wordmark');
-    if (wordmark) {
-      wordmark.src = theme === 'dark'
-        ? 'assets/gribx-wordmark-dark.svg'
-        : 'assets/gribx-wordmark.svg';
-    }
-
-    var whyPlate = document.getElementById('why-plate');
-    if (whyPlate) {
-      whyPlate.src = theme === 'dark'
-        ? 'assets/why-gribx-dark.svg'
-        : 'assets/why-gribx.svg';
-    }
 
     var benchPlate = document.getElementById('bench-plate');
     if (benchPlate) {
-      benchPlate.src = theme === 'dark'
-        ? 'assets/benchmarks-dark.svg'
-        : 'assets/benchmarks.svg';
-    }
-
-    var label = document.getElementById('theme-label');
-    if (label) {
-      var nextKey = theme === 'dark' ? 'theme.light' : 'theme.dark';
-      label.setAttribute('data-i18n', nextKey);
-      label.textContent = I18N[currentLang][nextKey];
+      benchPlate.src = state.theme === 'dark' ? 'assets/benchmarks-dark.svg' : 'assets/benchmarks.svg';
     }
 
     var icon = document.getElementById('theme-icon');
     if (icon) {
-      icon.textContent = theme === 'dark' ? '☀' : '◐';
+      icon.textContent = state.theme === 'dark' ? '☀' : '◐';
     }
   }
 
-  /* ---------- Hero Auto-Cycling Split Stage ---------- */
-  function renderStage(idx, restartProgress) {
-    currentStageIdx = idx;
-    var key = STAGE_ORDER[idx];
-    var data = STAGE_PRESETS[key][currentLang];
-    var split = document.getElementById('stage-split');
-    if (!split) return;
-
-    split.innerHTML =
-      '<div class="stage-pane stage-pane--term stage-animate">' +
-        '<div class="stage-pane-label"><span>PYTHON / RUST CORE</span><span>gribx v0.1.0</span></div>' +
-        '<pre class="stage-cmd"><code>' + highlightCode(data.cmd) + '</code></pre>' +
-        '<pre class="stage-out"><code>' + escapeHtml(data.out) + '</code></pre>' +
-      '</div>' +
-      '<div class="stage-pane stage-animate">' +
-        '<div class="stage-pane-label"><span>OUTPUT STATE</span><span>' + escapeHtml(data.previewTitle) + '</span></div>' +
-        '<div class="stage-sheet">' +
-          data.previewHtml +
-          '<div class="gx-note">' + escapeHtml(data.previewNote) + '</div>' +
-        '</div>' +
-      '</div>';
-
-    var buttons = document.querySelectorAll('.stage-preset-btn');
-    for (var i = 0; i < buttons.length; i++) {
-      var active = buttons[i].getAttribute('data-stage') === key;
-      buttons[i].classList.toggle('is-active', active);
-      buttons[i].setAttribute('aria-selected', active ? 'true' : 'false');
-    }
-
-    if (restartProgress) {
-      resetProgressBar();
-    }
-  }
-
-  function resetProgressBar() {
-    var bar = document.getElementById('stage-progress');
-    if (!bar) return;
-    bar.classList.remove('is-running', 'is-paused');
-    void bar.offsetWidth;
-    if (!stagePaused) {
-      bar.classList.add('is-running');
-    }
-  }
-
-  function startStageCycle() {
-    stopStageCycle();
-    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (reduced || stagePaused) return;
-    stageTimer = setInterval(function () {
-      if (!stagePaused) {
-        renderStage((currentStageIdx + 1) % STAGE_ORDER.length, true);
-      }
-    }, 6500);
-  }
-
-  function stopStageCycle() {
-    if (stageTimer) {
-      clearInterval(stageTimer);
-      stageTimer = null;
-    }
-  }
-
-  function setStagePaused(paused) {
-    stagePaused = paused;
-    var bar = document.getElementById('stage-progress');
-    var status = document.getElementById('stage-status');
-    if (bar) {
-      bar.classList.toggle('is-paused', paused);
-    }
-    if (status) {
-      status.textContent = I18N[currentLang][paused ? 'stage.paused' : 'stage.auto'];
-    }
-    if (paused) {
-      stopStageCycle();
-    } else {
-      resetProgressBar();
-      startStageCycle();
-    }
-  }
-
-  /* ---------- Infinite Marquee Strip ---------- */
-  function renderMarquee() {
-    var track = document.getElementById('marquee-track');
-    if (!track) return;
-    var items = MARQUEE_ITEMS[currentLang];
-    var groupHtml = items.map(function (item) {
-      return '<span>' + escapeHtml(item) + '</span><span class="marquee-sep" aria-hidden="true">·</span>';
-    }).join('');
-    track.innerHTML =
-      '<div class="marquee-group">' + groupHtml + '</div>' +
-      '<div class="marquee-group" aria-hidden="true">' + groupHtml + '</div>';
-  }
-
-  /* ---------- Underline Reference Tabs ---------- */
-  function updateTabIndicator() {
-    var activeBtn = document.querySelector('.u-tab[aria-selected="true"]');
-    var indicator = document.getElementById('u-tab-indicator');
-    var container = document.getElementById('underline-tabs');
-    if (!activeBtn || !indicator || !container) return;
-    indicator.style.width = activeBtn.offsetWidth + 'px';
-    indicator.style.transform = 'translateX(' + activeBtn.offsetLeft + 'px)';
-  }
-
-  function renderRefTab(tabId) {
-    var panel = document.getElementById('ref-panel');
-    if (!panel || !REF_TABS[tabId]) return;
-    currentTab = tabId;
-
-    var data = REF_TABS[tabId][currentLang];
-    var copyText = I18N[currentLang]['btn.copy'];
-    var bulletsHtml = data.bullets.map(function (b) {
-      return '<li>' + b + '</li>';
-    }).join('');
-
-    panel.innerHTML =
-      '<div class="ref-info">' +
-        '<h3>' + escapeHtml(data.title) + '</h3>' +
-        '<p>' + escapeHtml(data.desc) + '</p>' +
-        '<ul class="ref-list">' + bulletsHtml + '</ul>' +
-      '</div>' +
-      '<div class="code-card">' +
-        '<div class="code-head">' +
-          '<span>' + escapeHtml(data.label) + '</span>' +
-          '<button type="button" class="copy-btn" data-copy-target="ref-code-pre">' + escapeHtml(copyText) + '</button>' +
-        '</div>' +
-        '<pre id="ref-code-pre" class="code-body"><code>' + highlightCode(data.code) + '</code></pre>' +
-      '</div>';
-
-    var buttons = document.querySelectorAll('.u-tab');
-    for (var i = 0; i < buttons.length; i++) {
-      var selected = buttons[i].getAttribute('data-tab') === tabId;
-      buttons[i].setAttribute('aria-selected', selected ? 'true' : 'false');
-    }
-
-    updateTabIndicator();
-    bindCopyButtons(panel);
-  }
-
-  /* ---------- Bilingual Switcher ---------- */
-  var HTML_KEYS = {
-    'hero.title': true,
-    'inst.defs': true,
-    'inst.fb': true,
-    'inst.ver': true,
-    'faq.a1': true,
-    'faq.a2': true,
-    'faq.a3': true,
-    'faq.a4': true,
-    'faq.deployDesc': true,
-    'faq.rtd': true,
-    'faq.arch': true,
-    'faq.contrib': true
-  };
-
-  function applyLang(lang) {
-    if (lang !== 'en' && lang !== 'zh') return;
-    currentLang = lang;
-    try {
-      localStorage.setItem('gribx-lang', lang);
-    } catch (e) {}
-
-    document.documentElement.setAttribute('lang', lang === 'zh' ? 'zh-CN' : 'en');
-
-    var btnEn = document.getElementById('lang-en');
-    var btnZh = document.getElementById('lang-zh');
-    if (btnEn && btnZh) {
-      btnEn.classList.toggle('is-active', lang === 'en');
-      btnZh.classList.toggle('is-active', lang === 'zh');
-    }
+  function applyLanguage(lang) {
+    state.lang = lang === 'zh' ? 'zh' : 'en';
+    document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
 
     var nodes = document.querySelectorAll('[data-i18n]');
+    var dict = I18N[state.lang];
     for (var i = 0; i < nodes.length; i++) {
-      var el = nodes[i];
-      var key = el.getAttribute('data-i18n');
-      if (I18N[lang][key] !== undefined) {
-        if (HTML_KEYS[key]) {
-          el.innerHTML = I18N[lang][key];
-        } else {
-          el.textContent = I18N[lang][key];
-        }
+      var key = nodes[i].getAttribute('data-i18n');
+      if (dict[key] !== undefined) {
+        nodes[i].innerHTML = dict[key];
       }
     }
 
-    var status = document.getElementById('stage-status');
-    if (status) {
-      status.textContent = I18N[lang][stagePaused ? 'stage.paused' : 'stage.auto'];
+    var enBtn = document.getElementById('lang-en');
+    var zhBtn = document.getElementById('lang-zh');
+    if (enBtn && zhBtn) {
+      enBtn.classList.toggle('is-active', state.lang === 'en');
+      zhBtn.classList.toggle('is-active', state.lang === 'zh');
     }
 
-    renderMarquee();
-    renderStage(currentStageIdx, false);
-    renderRefTab(currentTab);
+    renderCodeTab(state.tab);
+    updateRulerLabelsLanguage();
   }
 
-  /* ---------- Copy-to-Clipboard ---------- */
-  function copyTextToClipboard(text, button) {
-    function markCopied() {
-      var original = I18N[currentLang]['btn.copy'];
-      button.innerHTML = CHECK_SVG + '<span>' + escapeHtml(I18N[currentLang]['btn.copied']) + '</span>';
-      button.classList.add('is-copied');
-      setTimeout(function () {
-        button.textContent = original;
-        button.classList.remove('is-copied');
-      }, 1500);
+  function renderCodeTab(tabName) {
+    if (!CODE_SNIPPETS[tabName]) {
+      tabName = 'read';
+    }
+    state.tab = tabName;
+
+    var tabs = document.querySelectorAll('.code-tab');
+    for (var i = 0; i < tabs.length; i++) {
+      var active = tabs[i].getAttribute('data-tab') === tabName;
+      tabs[i].classList.toggle('is-active', active);
+      tabs[i].setAttribute('aria-selected', active ? 'true' : 'false');
     }
 
+    var snippet = CODE_SNIPPETS[tabName];
+    var display = document.getElementById('code-display');
+    var foot = document.getElementById('code-foot');
+    if (display) {
+      display.innerHTML = highlightPython(snippet.code);
+    }
+    if (foot) {
+      foot.textContent = state.lang === 'zh' ? snippet.footZh : snippet.footEn;
+    }
+  }
+
+  function copyWithFeedback(btn, text) {
+    if (!btn || !text) {
+      return;
+    }
+    var orig = I18N[state.lang]['btn.copy'];
+    var copied = I18N[state.lang]['btn.copied'];
+    function flash() {
+      btn.textContent = copied;
+      window.setTimeout(function () {
+        btn.textContent = I18N[state.lang]['btn.copy'] || orig;
+      }, 1400);
+    }
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(markCopied).catch(function () {
-        fallbackCopy(text, markCopied);
-      });
+      navigator.clipboard.writeText(text).then(flash, flash);
     } else {
-      fallbackCopy(text, markCopied);
+      flash();
     }
   }
 
-  function fallbackCopy(text, onSuccess) {
-    var ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    try {
-      document.execCommand('copy');
-      onSuccess();
-    } catch (e) {}
-    document.body.removeChild(ta);
+  /* ========================================================================
+     Interactive Right-Hand Vertical Scroll Ruler
+     ======================================================================== */
+
+  var rulerState = {
+    pxPerPct: 68,
+    pad: 14,
+    digits: [],
+    sectionMarks: [],
+    anchorBtns: []
+  };
+
+  function buildOdometer() {
+    var odo = document.getElementById('ruler-odometer');
+    if (!odo) {
+      return;
+    }
+    odo.innerHTML = '';
+    rulerState.digits = [];
+
+    for (var col = 0; col < 3; col++) {
+      var box = document.createElement('span');
+      box.className = 'odo-digit';
+      var strip = document.createElement('span');
+      strip.className = 'odo-strip';
+      for (var n = 0; n <= 9; n++) {
+        var cell = document.createElement('span');
+        cell.textContent = String(n);
+        strip.appendChild(cell);
+      }
+      box.appendChild(strip);
+      odo.appendChild(box);
+      rulerState.digits.push(strip);
+    }
+
+    var pct = document.createElement('span');
+    pct.textContent = '%';
+    odo.appendChild(pct);
   }
 
-  function bindCopyButtons(root) {
-    var scope = root || document;
-    var btns = scope.querySelectorAll('.copy-btn[data-copy-target]');
-    for (var i = 0; i < btns.length; i++) {
-      (function (btn) {
-        if (btn.getAttribute('data-bound') === '1') return;
-        btn.setAttribute('data-bound', '1');
+  function setOdometer(pctInt) {
+    var clamped = Math.max(0, Math.min(100, pctInt));
+    var str = String(clamped).padStart(3, '0');
+    for (var i = 0; i < 3; i++) {
+      var digit = parseInt(str[i], 10);
+      if (rulerState.digits[i]) {
+        rulerState.digits[i].style.transform = 'translateY(' + (-digit * 12) + 'px)';
+      }
+    }
+  }
+
+  function buildRulerTape() {
+    var tape = document.getElementById('ruler-tape');
+    if (!tape) {
+      return;
+    }
+    tape.innerHTML = '';
+    rulerState.sectionMarks = [];
+
+    var pxPerPct = rulerState.pxPerPct;
+    tape.style.height = (100 * pxPerPct + 40) + 'px';
+
+    for (var i = 0; i <= 100; i++) {
+      var isMajor = i % 5 === 0;
+      var tick = document.createElement('div');
+      tick.className = 'ruler-tick ' + (isMajor ? 'ruler-tick--major' : 'ruler-tick--minor');
+      tick.style.top = (i * pxPerPct) + 'px';
+
+      if (isMajor) {
+        var num = document.createElement('span');
+        num.className = 'ruler-tick-num';
+        num.textContent = String(i);
+        tick.appendChild(num);
+      }
+      tape.appendChild(tick);
+    }
+
+    for (var s = 0; s < SECTIONS.length; s++) {
+      var mark = document.createElement('div');
+      mark.className = 'ruler-section-mark';
+      tape.appendChild(mark);
+      rulerState.sectionMarks.push(mark);
+    }
+  }
+
+  function buildRulerLabels() {
+    var container = document.getElementById('ruler-labels');
+    if (!container) {
+      return;
+    }
+    container.innerHTML = '';
+    rulerState.anchorBtns = [];
+
+    for (var i = 0; i < SECTIONS.length; i++) {
+      (function (idx, sec) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ruler-anchor';
+        btn.setAttribute('data-section-target', sec.id);
+        btn.textContent = state.lang === 'zh' ? sec.zh : sec.en;
         btn.addEventListener('click', function () {
-          var targetId = btn.getAttribute('data-copy-target');
-          var targetEl = document.getElementById(targetId);
-          if (targetEl) {
-            copyTextToClipboard(targetEl.textContent || '', btn);
+          var target = document.getElementById(sec.id);
+          if (target) {
+            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
           }
         });
-      })(btns[i]);
+        container.appendChild(btn);
+        rulerState.anchorBtns.push(btn);
+      })(i, SECTIONS[i]);
     }
   }
 
-  /* ---------- Scroll Reveal Observer ---------- */
-  function initScrollReveals() {
-    var els = document.querySelectorAll('.reveal');
-    if (!('IntersectionObserver' in window)) {
-      for (var i = 0; i < els.length; i++) {
-        els[i].classList.add('is-visible');
+  function updateRulerLabelsLanguage() {
+    for (var i = 0; i < rulerState.anchorBtns.length; i++) {
+      var sec = SECTIONS[i];
+      rulerState.anchorBtns[i].textContent = state.lang === 'zh' ? sec.zh : sec.en;
+    }
+  }
+
+  function getMaxScroll() {
+    return Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+  }
+
+  function updateSectionMarks() {
+    var maxScroll = getMaxScroll();
+    var offset = 84; // sticky topbar (48) + eyebrow (36)
+    for (var i = 0; i < SECTIONS.length; i++) {
+      var el = document.getElementById(SECTIONS[i].id);
+      var mark = rulerState.sectionMarks[i];
+      if (!el || !mark) {
+        continue;
       }
+      var top = el.getBoundingClientRect().top + window.scrollY - (i === 0 ? 48 : offset);
+      var prog = Math.max(0, Math.min(1, top / maxScroll));
+      mark.style.top = (prog * 100 * rulerState.pxPerPct) + 'px';
+    }
+  }
+
+  function updateActiveSection() {
+    var probe = window.scrollY + 140;
+    var activeIdx = 0;
+    for (var i = 0; i < SECTIONS.length; i++) {
+      var el = document.getElementById(SECTIONS[i].id);
+      if (!el) {
+        continue;
+      }
+      var top = el.getBoundingClientRect().top + window.scrollY;
+      if (probe >= top) {
+        activeIdx = i;
+      }
+    }
+    state.activeSectionIdx = activeIdx;
+
+    var navLinks = document.querySelectorAll('.nav-link');
+    for (var n = 0; n < navLinks.length; n++) {
+      var isMatch = navLinks[n].getAttribute('data-section') === SECTIONS[activeIdx].id;
+      navLinks[n].classList.toggle('is-active', isMatch);
+    }
+
+    for (var b = 0; b < rulerState.anchorBtns.length; b++) {
+      var btn = rulerState.anchorBtns[b];
+      btn.classList.toggle('is-active', b === activeIdx);
+      btn.classList.toggle('is-split-bottom', b === activeIdx + 1);
+    }
+  }
+
+  function updateRuler() {
+    var isDesktop = desktopMQ ? desktopMQ.matches : window.innerWidth >= 1024;
+    document.documentElement.setAttribute('data-ruler', isDesktop ? 'on' : 'off');
+    if (!isDesktop) {
       return;
     }
 
-    var observer = new IntersectionObserver(function (entries) {
-      for (var j = 0; j < entries.length; j++) {
-        if (entries[j].isIntersecting) {
-          entries[j].target.classList.add('is-visible');
-          observer.unobserve(entries[j].target);
-        }
-      }
-    }, { threshold: 0.08 });
-
-    for (var k = 0; k < els.length; k++) {
-      observer.observe(els[k]);
+    var track = document.getElementById('ruler-track');
+    var tape = document.getElementById('ruler-tape');
+    var needle = document.getElementById('ruler-needle');
+    var band = document.getElementById('ruler-viewport-band');
+    var rulerEl = document.getElementById('scroll-ruler');
+    if (!track || !tape || !needle || !band || !rulerEl) {
+      return;
     }
+
+    var H = track.clientHeight || 600;
+    var pad = rulerState.pad;
+    var maxScroll = getMaxScroll();
+    var progress = Math.max(0, Math.min(1, window.scrollY / maxScroll));
+    var needleY = pad + progress * Math.max(1, H - 2 * pad);
+    var tapeY = needleY - progress * 100 * rulerState.pxPerPct;
+
+    tape.style.transform = 'translateY(' + tapeY.toFixed(2) + 'px)';
+    needle.style.top = needleY.toFixed(2) + 'px';
+
+    var docH = Math.max(window.innerHeight, document.documentElement.scrollHeight);
+    var bandH = Math.max(24, Math.min(H * 0.45, (window.innerHeight / docH) * H));
+    var bandTop = Math.max(0, Math.min(H - bandH, needleY - bandH * 0.5));
+    band.style.top = bandTop.toFixed(1) + 'px';
+    band.style.height = bandH.toFixed(1) + 'px';
+
+    var pctInt = Math.round(progress * 100);
+    setOdometer(pctInt);
+    rulerEl.setAttribute('aria-valuenow', String(pctInt));
+
+    updateActiveSection();
   }
 
-  document.addEventListener('DOMContentLoaded', function () {
-    currentLang = getSavedLang();
+  function scrollFromPointer(clientY) {
+    var track = document.getElementById('ruler-track');
+    if (!track) {
+      return;
+    }
+    var rect = track.getBoundingClientRect();
+    var pad = rulerState.pad;
+    var usable = Math.max(1, rect.height - 2 * pad);
+    var rel = Math.max(0, Math.min(1, (clientY - rect.top - pad) / usable));
+    window.scrollTo({
+      top: rel * getMaxScroll(),
+      behavior: 'auto'
+    });
+  }
 
-    var initialTheme = document.documentElement.getAttribute('data-theme') || 'light';
-    applyTheme(initialTheme);
+  function bindRulerEvents() {
+    var rulerEl = document.getElementById('scroll-ruler');
+    if (!rulerEl) {
+      return;
+    }
 
-    var themeToggle = document.getElementById('theme-toggle');
-    if (themeToggle) {
-      themeToggle.addEventListener('click', function () {
-        var active = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
-        applyTheme(active === 'dark' ? 'light' : 'dark');
+    rulerEl.addEventListener('pointerdown', function (e) {
+      isDraggingRuler = true;
+      if (rulerEl.setPointerCapture) {
+        try {
+          rulerEl.setPointerCapture(e.pointerId);
+        } catch (err) {}
+      }
+      scrollFromPointer(e.clientY);
+    });
+
+    rulerEl.addEventListener('pointermove', function (e) {
+      if (isDraggingRuler) {
+        scrollFromPointer(e.clientY);
+      }
+    });
+
+    function stopDrag(e) {
+      if (!isDraggingRuler) {
+        return;
+      }
+      isDraggingRuler = false;
+      if (rulerEl.releasePointerCapture) {
+        try {
+          rulerEl.releasePointerCapture(e.pointerId);
+        } catch (err) {}
+      }
+    }
+
+    rulerEl.addEventListener('pointerup', stopDrag);
+    rulerEl.addEventListener('pointercancel', stopDrag);
+
+    rulerEl.addEventListener('keydown', function (e) {
+      var step = 0;
+      if (e.key === 'ArrowDown') {
+        step = 120;
+      } else if (e.key === 'ArrowUp') {
+        step = -120;
+      } else if (e.key === 'PageDown') {
+        step = window.innerHeight * 0.85;
+      } else if (e.key === 'PageUp') {
+        step = -window.innerHeight * 0.85;
+      } else if (e.key === 'Home') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        e.preventDefault();
+        return;
+      } else if (e.key === 'End') {
+        window.scrollTo({ top: getMaxScroll(), behavior: 'smooth' });
+        e.preventDefault();
+        return;
+      }
+      if (step !== 0) {
+        e.preventDefault();
+        window.scrollBy({ top: step, behavior: 'smooth' });
+      }
+    });
+  }
+
+  function init() {
+    applyTheme(state.theme);
+    buildOdometer();
+    buildRulerTape();
+    buildRulerLabels();
+    applyLanguage(state.lang);
+
+    var themeBtn = document.getElementById('theme-toggle');
+    if (themeBtn) {
+      themeBtn.addEventListener('click', function () {
+        applyTheme(state.theme === 'dark' ? 'light' : 'dark');
       });
     }
 
-    var btnEn = document.getElementById('lang-en');
-    var btnZh = document.getElementById('lang-zh');
-    if (btnEn) btnEn.addEventListener('click', function () { applyLang('en'); });
-    if (btnZh) btnZh.addEventListener('click', function () { applyLang('zh'); });
-
-    var stageCard = document.getElementById('hero-stage');
-    if (stageCard) {
-      stageCard.addEventListener('mouseenter', function () { setStagePaused(true); });
-      stageCard.addEventListener('mouseleave', function () { setStagePaused(false); });
+    var enBtn = document.getElementById('lang-en');
+    var zhBtn = document.getElementById('lang-zh');
+    if (enBtn) {
+      enBtn.addEventListener('click', function () { applyLanguage('en'); });
+    }
+    if (zhBtn) {
+      zhBtn.addEventListener('click', function () { applyLanguage('zh'); });
     }
 
-    var stageBtns = document.querySelectorAll('.stage-preset-btn[data-stage]');
-    for (var i = 0; i < stageBtns.length; i++) {
-      (function (btn, idx) {
+    var codeTabs = document.querySelectorAll('.code-tab');
+    for (var i = 0; i < codeTabs.length; i++) {
+      (function (btn) {
         btn.addEventListener('click', function () {
-          setStagePaused(true);
-          renderStage(idx, false);
+          renderCodeTab(btn.getAttribute('data-tab'));
         });
-      })(stageBtns[i], i);
+      })(codeTabs[i]);
     }
 
-    var tabButtons = document.querySelectorAll('.u-tab[data-tab]');
-    for (var j = 0; j < tabButtons.length; j++) {
-      (function (btn, idx) {
-        btn.addEventListener('click', function () {
-          renderRefTab(btn.getAttribute('data-tab'));
-        });
-        btn.addEventListener('keydown', function (ev) {
-          if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
-            ev.preventDefault();
-            var dir = ev.key === 'ArrowRight' ? 1 : -1;
-            var nextIdx = (idx + dir + tabButtons.length) % tabButtons.length;
-            var nextBtn = tabButtons[nextIdx];
-            nextBtn.focus();
-            renderRefTab(nextBtn.getAttribute('data-tab'));
-          }
-        });
-      })(tabButtons[j], j);
+    var copyCodeBtn = document.getElementById('copy-code-btn');
+    if (copyCodeBtn) {
+      copyCodeBtn.addEventListener('click', function () {
+        var snippet = CODE_SNIPPETS[state.tab];
+        copyWithFeedback(copyCodeBtn, snippet ? snippet.code : '');
+      });
     }
 
-    window.addEventListener('resize', updateTabIndicator);
+    var copyInstallBtn = document.getElementById('copy-install-btn');
+    if (copyInstallBtn) {
+      copyInstallBtn.addEventListener('click', function () {
+        var cmd = document.getElementById('install-cmd');
+        copyWithFeedback(copyInstallBtn, cmd ? cmd.textContent : 'pip install gribx');
+      });
+    }
 
-    applyLang(currentLang);
-    bindCopyButtons(document);
-    initScrollReveals();
-    startStageCycle();
-  });
+    bindRulerEvents();
+    updateSectionMarks();
+    updateRuler();
+
+    var rafPending = false;
+    function scheduleUpdate() {
+      if (rafPending) {
+        return;
+      }
+      rafPending = true;
+      window.requestAnimationFrame(function () {
+        rafPending = false;
+        updateRuler();
+      });
+    }
+
+    window.addEventListener('scroll', scheduleUpdate, { passive: true });
+    window.addEventListener('resize', function () {
+      updateSectionMarks();
+      scheduleUpdate();
+    }, { passive: true });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
 })();

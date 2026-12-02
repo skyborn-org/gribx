@@ -1,0 +1,522 @@
+//! Pure-Rust GRIB Edition 2 encoder (`5.0` Simple, `5.4` IEEE Float, `5.41` PNG)
+//! with WMO sign-magnitude integers, automatic Section 6 NaN bitmaps, template cloning,
+//! and Rayon-parallel batch encoding.
+
+pub mod packing;
+pub mod sections;
+pub mod template;
+
+use rayon::prelude::*;
+
+pub use packing::{
+    build_section6, encode_signed1, encode_signed2, encode_signed4, pack_grib2_sections_5_6_7,
+    BitWriter, PackingSpec,
+};
+pub use sections::{
+    build_section0, build_section1, build_section3, build_section4, encode_surface_level,
+    step_type_to_stat_proc, EnsembleSpec, Grib2EncodeSpec, GridSpec, StatisticalSpec,
+};
+pub use template::encode_from_template;
+
+use crate::error::EncodeError;
+
+/// Encode a single GRIB2 message from `values`, `spec`, and `packing`.
+pub fn encode_grib2_message(
+    values: &[f64],
+    spec: &Grib2EncodeSpec,
+    packing: PackingSpec,
+) -> Result<Vec<u8>, EncodeError> {
+    let (expected_points, ni, nj) = spec.grid.expected_points()?;
+    if values.len() != expected_points {
+        return Err(EncodeError::GridSizeMismatch {
+            expected: expected_points,
+            actual: values.len(),
+        });
+    }
+
+    let s1 = build_section1(spec);
+    let s3 = build_section3(spec)?;
+    let s4 = build_section4(spec)?;
+    let (s5, s6, s7) = pack_grib2_sections_5_6_7(values, packing, ni, nj)?;
+
+    let total_len = 16 + s1.len() + s3.len() + s4.len() + s5.len() + s6.len() + s7.len() + 4;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&build_section0(spec.discipline, total_len as u64));
+    out.extend_from_slice(&s1);
+    out.extend_from_slice(&s3);
+    out.extend_from_slice(&s4);
+    out.extend_from_slice(&s5);
+    out.extend_from_slice(&s6);
+    out.extend_from_slice(&s7);
+    out.extend_from_slice(b"7777");
+    Ok(out)
+}
+
+/// One encoding job for [`encode_grib2_batch`].
+pub enum EncodeJob<'a> {
+    FromSpec {
+        values: &'a [f64],
+        spec: &'a Grib2EncodeSpec,
+        packing: PackingSpec,
+    },
+    FromTemplate {
+        template: &'a [u8],
+        values: &'a [f64],
+        packing: PackingSpec,
+    },
+}
+
+/// Encode multiple GRIB2 messages in parallel using Rayon.
+pub fn encode_grib2_batch(jobs: &[EncodeJob<'_>]) -> Result<Vec<Vec<u8>>, EncodeError> {
+    let run_one = |job: &EncodeJob<'_>| -> Result<Vec<u8>, EncodeError> {
+        match job {
+            EncodeJob::FromSpec {
+                values,
+                spec,
+                packing,
+            } => encode_grib2_message(values, spec, *packing),
+            EncodeJob::FromTemplate {
+                template,
+                values,
+                packing,
+            } => encode_from_template(template, values, *packing),
+        }
+    };
+
+    if jobs.len() <= 1 {
+        jobs.iter().map(run_one).collect()
+    } else {
+        jobs.par_iter().map(run_one).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitstream::{signed1_opt, signed2, signed4, BitReader, OutputSlice};
+    use crate::decode::{decode_submessage, DecodeOptions};
+    use crate::grid::{build_grid_coordinates, GridCoordinates};
+    use crate::header::{extract_submessage_meta, GribFile};
+    use gribx_registry::Registry;
+
+    fn decode_single_f64(
+        bytes: Vec<u8>,
+    ) -> (crate::header::SubmessageMeta, Vec<f64>, GridCoordinates) {
+        let gf = GribFile::from_bytes(bytes);
+        assert_eq!(gf.submessages().len(), 1);
+        let sub = &gf.submessages()[0];
+        let meta = extract_submessage_meta(gf.as_bytes(), sub, Registry::global(), false, true);
+        let mut out = vec![0.0_f64; meta.grid.number_of_points];
+        let mut os = OutputSlice::F64(&mut out);
+        decode_submessage(
+            gf.as_bytes(),
+            sub,
+            &meta.grid,
+            DecodeOptions::default(),
+            &mut os,
+        )
+        .expect("decode_submessage failed");
+        let coords = build_grid_coordinates(&meta.grid).expect("grid coords failed");
+        (meta, out, coords)
+    }
+
+    #[test]
+    fn sign_magnitude_and_bitwriter_roundtrip() {
+        assert_eq!(signed1_opt(encode_signed1(0).unwrap()), Some(0));
+        assert_eq!(signed1_opt(encode_signed1(-126).unwrap()), Some(-126));
+        assert_eq!(signed1_opt(encode_signed1(42).unwrap()), Some(42));
+        assert!(encode_signed1(-127).is_err());
+        assert!(encode_signed1(-128).is_err());
+
+        assert_eq!(signed2(&encode_signed2(-5).unwrap()), -5);
+        assert_eq!(signed2(&encode_signed2(32767).unwrap()), 32767);
+        assert!(encode_signed2(32768).is_err());
+
+        assert_eq!(signed4(&encode_signed4(-42).unwrap()), -42);
+        assert_eq!(signed4(&encode_signed4(-1_000_000).unwrap()), -1_000_000);
+
+        let mut bw = BitWriter::new();
+        bw.write_bits(0b101, 3);
+        bw.write_bits(0b01100, 5);
+        bw.write_bits(0xf00, 12);
+        bw.write_bits(0xfcc, 12);
+        bw.write_bits(0xabcdef, 24);
+        let bytes = bw.finish();
+        let mut br = BitReader::new(&bytes);
+        assert_eq!(br.read_u64(3).unwrap(), 0b101);
+        assert_eq!(br.read_u64(5).unwrap(), 0b01100);
+        assert_eq!(br.read_u64(12).unwrap(), 0xf00);
+        assert_eq!(br.read_u64(12).unwrap(), 0xfcc);
+        assert_eq!(br.read_u64(24).unwrap(), 0xabcdef);
+    }
+
+    #[test]
+    fn simple_ieee_png_and_nan_constant_roundtrip() {
+        let mut spec = Grib2EncodeSpec::default();
+        spec.parameter_category = 0;
+        spec.parameter_number = 0;
+        spec.type_of_first_fixed_surface = 100;
+        spec.scale_factor_of_first_fixed_surface = Some(0);
+        spec.scaled_value_of_first_fixed_surface = Some(50_000);
+        spec.grid = GridSpec::RegularLl {
+            ni: 4,
+            nj: 3,
+            lat_first: 60.0,
+            lat_last: 0.0,
+            lon_first: -10.0,
+            lon_last: 20.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+
+        let vals = vec![
+            250.125,
+            260.5,
+            f64::NAN,
+            280.75,
+            290.0,
+            300.25,
+            273.15,
+            f64::NAN,
+            245.5,
+            255.0,
+            265.25,
+            275.5,
+        ];
+
+        for packing in [
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+            PackingSpec::Simple {
+                bits_per_value: 12,
+                decimal_scale_factor: 2,
+            },
+            PackingSpec::Simple {
+                bits_per_value: 24,
+                decimal_scale_factor: 0,
+            },
+            PackingSpec::Ieee { precision: 1 },
+            PackingSpec::Ieee { precision: 2 },
+            PackingSpec::Png {
+                bits_per_value: 8,
+                decimal_scale_factor: 0,
+            },
+            PackingSpec::Png {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+            PackingSpec::Png {
+                bits_per_value: 24,
+                decimal_scale_factor: 0,
+            },
+        ] {
+            let msg = encode_grib2_message(&vals, &spec, packing).unwrap();
+            let (meta, dec, coords) = decode_single_f64(msg);
+            assert_eq!(meta.resolved.short_name, "t");
+            assert_eq!(meta.resolved.type_of_level, "isobaricInhPa");
+            assert_eq!(meta.resolved.level, 500.0);
+            if let GridCoordinates::Regular1D {
+                latitudes,
+                longitudes,
+            } = coords
+            {
+                assert_eq!(latitudes, vec![60.0, 30.0, 0.0]);
+                assert_eq!(longitudes, vec![-10.0, 0.0, 10.0, 20.0]);
+            } else {
+                panic!("expected Regular1D");
+            }
+
+            let tol = match packing {
+                PackingSpec::Ieee { precision: 2 } => 0.0,
+                PackingSpec::Ieee { precision: 1 } => 1e-5,
+                PackingSpec::Simple {
+                    bits_per_value: 24, ..
+                }
+                | PackingSpec::Png {
+                    bits_per_value: 24, ..
+                } => 1e-4,
+                PackingSpec::Simple {
+                    bits_per_value: 16, ..
+                }
+                | PackingSpec::Png {
+                    bits_per_value: 16, ..
+                } => 1e-2,
+                _ => 0.3,
+            };
+            for (i, (&orig, &got)) in vals.iter().zip(dec.iter()).enumerate() {
+                if orig.is_nan() {
+                    assert!(got.is_nan(), "point {i} expected NaN, got {got}");
+                } else {
+                    assert!(
+                        (orig - got).abs() <= tol,
+                        "packing={packing:?} idx={i} orig={orig} got={got} tol={tol}"
+                    );
+                }
+            }
+        }
+
+        // Constant and all-NaN
+        let const_vals = vec![273.15_f64; 12];
+        for p in [
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+            PackingSpec::Png {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        ] {
+            let msg = encode_grib2_message(&const_vals, &spec, p).unwrap();
+            let (_, dec, _) = decode_single_f64(msg);
+            assert!(dec.iter().all(|&v| (v - 273.15_f32 as f64).abs() < 1e-6));
+        }
+
+        let nan_vals = vec![f64::NAN; 12];
+        for p in [
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+            PackingSpec::Ieee { precision: 2 },
+            PackingSpec::Png {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        ] {
+            let msg = encode_grib2_message(&nan_vals, &spec, p).unwrap();
+            let (_, dec, _) = decode_single_f64(msg);
+            assert!(dec.iter().all(|v| v.is_nan()));
+        }
+    }
+
+    #[test]
+    fn grids_pdt_pv_template_and_batch_roundtrip() {
+        // Regular Gaussian + PDT 4.1 ensemble + pv + S->N / E->W scan flags
+        let mut spec = Grib2EncodeSpec::default();
+        spec.grid = GridSpec::RegularGg {
+            ni: 8,
+            nj: 4,
+            n: 2,
+            lat_first: None,
+            lat_last: None,
+            lon_first: 0.0,
+            lon_last: None,
+            di: None,
+            i_scans_negatively: false,
+            j_scans_positively: true,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        spec.ensemble = Some(EnsembleSpec {
+            type_of_ensemble_forecast: 3,
+            perturbation_number: 7,
+            number_of_forecasts_in_ensemble: 50,
+        });
+        spec.pv = vec![0.0, 1000.0, 0.5, 0.25];
+        spec.type_of_first_fixed_surface = 105;
+        spec.scale_factor_of_first_fixed_surface = Some(0);
+        spec.scaled_value_of_first_fixed_surface = Some(10);
+
+        let vals: Vec<f64> = (0..32).map(|i| 200.0 + i as f64 * 0.5).collect();
+        let msg = encode_grib2_message(&vals, &spec, PackingSpec::Ieee { precision: 2 }).unwrap();
+        let (meta, dec, coords) = decode_single_f64(msg.clone());
+        assert_eq!(meta.grid.grid_type, "regular_gg");
+        assert!(meta.grid.j_scans_positively);
+        assert_eq!(meta.number, Some(7));
+        assert_eq!(meta.total_number, Some(50));
+        assert_eq!(meta.resolved.type_of_level, "hybrid");
+        assert_eq!(meta.resolved.level, 10.0);
+        assert_eq!(meta.pv.as_deref(), Some(&[0.0, 1000.0, 0.5, 0.25][..]));
+        assert_eq!(dec, vals);
+        if let GridCoordinates::Regular1D { latitudes, .. } = coords {
+            assert!(latitudes[0] < latitudes[3], "expected S->N order");
+        } else {
+            panic!("expected Regular1D");
+        }
+
+        // Template cloning
+        let vals2: Vec<f64> = (0..32).map(|i| 300.0 - i as f64).collect();
+        let cloned = encode_from_template(
+            &msg,
+            &vals2,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+        let (meta2, dec2, _) = decode_single_f64(cloned);
+        assert_eq!(meta2.number, Some(7));
+        for (a, b) in vals2.iter().zip(dec2.iter()) {
+            assert!((a - b).abs() < 1e-3);
+        }
+
+        // Reduced Gaussian + PDT 4.8 accum
+        let mut rgg = Grib2EncodeSpec::default();
+        rgg.discipline = 0;
+        rgg.parameter_category = 1;
+        rgg.parameter_number = 52;
+        rgg.grid = GridSpec::ReducedGg {
+            n: 2,
+            pl: vec![4, 8, 8, 4],
+            lat_first: None,
+            lat_last: None,
+            lon_first: 0.0,
+            lon_last: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        rgg.statistical = Some(StatisticalSpec {
+            type_of_statistical_processing: 1,
+            end_step: 6,
+            type_of_time_increment: 2,
+        });
+        let rgg_vals: Vec<f64> = (0..24).map(|i| i as f64 * 0.001).collect();
+        let rgg_msg =
+            encode_grib2_message(&rgg_vals, &rgg, PackingSpec::Ieee { precision: 2 }).unwrap();
+        let (rgg_meta, rgg_dec, rgg_coords) = decode_single_f64(rgg_msg);
+        assert_eq!(rgg_meta.grid.grid_type, "reduced_gg");
+        assert_eq!(rgg_meta.resolved.short_name, "tp");
+        assert_eq!(rgg_meta.resolved.step_type, "accum");
+        assert_eq!(
+            rgg_meta.resolved.end_step,
+            gribx_registry::StepValue::Int(6)
+        );
+        assert_eq!(rgg_dec, rgg_vals);
+        assert!(matches!(rgg_coords, GridCoordinates::Reduced1D { .. }));
+
+        // Projections: rotated_ll, mercator, polar_stereographic, lambert, sh
+        let proj_specs = vec![
+            (
+                GridSpec::RotatedLl {
+                    ni: 3,
+                    nj: 2,
+                    lat_first: 10.0,
+                    lat_last: 0.0,
+                    lon_first: 0.0,
+                    lon_last: 10.0,
+                    di: None,
+                    dj: None,
+                    lat_south_pole: -30.0,
+                    lon_south_pole: 10.0,
+                    angle_of_rotation: 0.0,
+                    i_scans_negatively: false,
+                    j_scans_positively: false,
+                    j_points_are_consecutive: false,
+                    alternative_row_scanning: false,
+                    uv_relative_to_grid: false,
+                },
+                "rotated_ll",
+            ),
+            (
+                GridSpec::Mercator {
+                    ni: 3,
+                    nj: 2,
+                    lat_first: -10.0,
+                    lon_first: 0.0,
+                    lat_last: 10.0,
+                    lon_last: 20.0,
+                    lad: 0.0,
+                    orientation_of_grid: 0.0,
+                    dx_metres: 10000.0,
+                    dy_metres: 10000.0,
+                    i_scans_negatively: false,
+                    j_scans_positively: true,
+                    j_points_are_consecutive: false,
+                    alternative_row_scanning: false,
+                    uv_relative_to_grid: false,
+                },
+                "mercator",
+            ),
+            (
+                GridSpec::PolarStereographic {
+                    nx: 3,
+                    ny: 2,
+                    lat_first: 60.0,
+                    lon_first: 0.0,
+                    lad: 60.0,
+                    lov: 0.0,
+                    dx_metres: 10000.0,
+                    dy_metres: 10000.0,
+                    south_pole_on_plane: false,
+                    i_scans_negatively: false,
+                    j_scans_positively: true,
+                    j_points_are_consecutive: false,
+                    alternative_row_scanning: false,
+                    uv_relative_to_grid: false,
+                },
+                "polar_stereographic",
+            ),
+            (
+                GridSpec::Lambert {
+                    nx: 3,
+                    ny: 2,
+                    lat_first: 30.0,
+                    lon_first: 260.0,
+                    lad: 45.0,
+                    lov: 265.0,
+                    dx_metres: 10000.0,
+                    dy_metres: 10000.0,
+                    latin1: 30.0,
+                    latin2: 60.0,
+                    lat_south_pole: -90.0,
+                    lon_south_pole: 0.0,
+                    south_pole_on_plane: false,
+                    i_scans_negatively: false,
+                    j_scans_positively: true,
+                    j_points_are_consecutive: false,
+                    alternative_row_scanning: false,
+                    uv_relative_to_grid: false,
+                },
+                "lambert",
+            ),
+        ];
+        let pvals = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let mut batch_specs = Vec::new();
+        for (grid, _) in &proj_specs {
+            let mut ps = Grib2EncodeSpec::default();
+            ps.grid = grid.clone();
+            batch_specs.push(ps);
+        }
+        let jobs: Vec<EncodeJob<'_>> = batch_specs
+            .iter()
+            .map(|s| EncodeJob::FromSpec {
+                values: &pvals,
+                spec: s,
+                packing: PackingSpec::Ieee { precision: 2 },
+            })
+            .collect();
+        let encoded_batch = encode_grib2_batch(&jobs).unwrap();
+        for (bytes, (_, expected_gt)) in encoded_batch.into_iter().zip(proj_specs.iter()) {
+            let (m, d, _) = decode_single_f64(bytes);
+            assert_eq!(&m.grid.grid_type, expected_gt);
+            assert_eq!(d, pvals);
+        }
+
+        // Spherical harmonics (T2 -> 3*4 = 12 coeffs)
+        let mut sh_spec = Grib2EncodeSpec::default();
+        sh_spec.grid = GridSpec::SphericalHarmonics { j: 2, k: 2, m: 2 };
+        let sh_vals: Vec<f64> = (0..12).map(|i| i as f64).collect();
+        let sh_msg =
+            encode_grib2_message(&sh_vals, &sh_spec, PackingSpec::Ieee { precision: 1 }).unwrap();
+        let (sh_meta, sh_dec, sh_coords) = decode_single_f64(sh_msg);
+        assert_eq!(sh_meta.grid.grid_type, "sh");
+        assert!(matches!(
+            sh_coords,
+            GridCoordinates::Spectral { j: 2, k: 2, m: 2 }
+        ));
+        assert_eq!(sh_dec, sh_vals);
+    }
+}
