@@ -181,10 +181,14 @@ jobs:
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           if [ "${{ runner.os }}" = "Linux" ]; then
             SO=$(python -B -c 'import gribx._gribx_rs as m; print(m.__file__)')
-            ! ldd "$SO" | grep -E "eccodes|openjp2|aec|png"
+            if ldd "$SO" | grep -E "eccodes|openjp2|aec|png"; then
+              exit 1
+            fi
           elif [ "${{ runner.os }}" = "macOS" ]; then
             SO=$(python -B -c 'import gribx._gribx_rs as m; print(m.__file__)')
-            ! otool -L "$SO" | grep -E "eccodes|openjp2|aec|png"
+            if otool -L "$SO" | grep -E "eccodes|openjp2|aec|png"; then
+              exit 1
+            fi
           fi
 
       - name: Run zero-ecCodes pytest suite

@@ -28,6 +28,7 @@ jobs:
         id: check
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           CURRENT=$(zstd -dc rust/gribx-registry/assets/eccodes-defs.bin.zst | python3 -B -c '
@@ -57,12 +58,7 @@ jobs:
           if [ -n "$INPUT_TAG" ]; then
             TARGET="$INPUT_TAG"
           else
-            TARGET=$(python3 -B -c '
-          import json, urllib.request
-          url = "https://api.github.com/repos/ecmwf/eccodes/releases/latest"
-          with urllib.request.urlopen(url, timeout=30) as resp:
-              print(json.load(resp)["tag_name"])
-          ')
+            TARGET=$(gh release view --repo ecmwf/eccodes --json tagName --jq .tagName)
           fi
           echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
           echo "tag=$TARGET" >> "$GITHUB_OUTPUT"
