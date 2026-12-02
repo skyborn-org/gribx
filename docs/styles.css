@@ -846,8 +846,7 @@ pre {
    ========================================================================== */
 
 .scroll-ruler,
-.ruler-labels,
-.ruler-scrub-backdrop {
+.ruler-labels {
   display: none;
 }
 
@@ -859,32 +858,6 @@ html[data-ruler-scrub="on"] {
 }
 
 @media (min-width: 1024px) {
-  .ruler-scrub-backdrop {
-    display: block;
-    position: fixed;
-    top: var(--topbar-h);
-    right: 0;
-    bottom: 0;
-    width: 276px;
-    z-index: 44;
-    pointer-events: none;
-    opacity: 0;
-    background: color-mix(in srgb, var(--bg-raised) 90%, transparent);
-    backdrop-filter: blur(18px) saturate(165%);
-    -webkit-backdrop-filter: blur(18px) saturate(165%);
-    border-left: 1px solid var(--line);
-    box-shadow: -18px 0 42px rgba(16, 16, 20, 0.08);
-    transition: opacity 180ms ease;
-  }
-
-  [data-theme="dark"] .ruler-scrub-backdrop {
-    box-shadow: -18px 0 42px rgba(0, 0, 0, 0.45);
-  }
-
-  html[data-ruler-scrub="on"] .ruler-scrub-backdrop {
-    opacity: 1;
-  }
-
   .scroll-ruler {
     display: block;
     position: fixed;
@@ -896,39 +869,7 @@ html[data-ruler-scrub="on"] {
     cursor: ns-resize;
     user-select: none;
     touch-action: none;
-    background: color-mix(in srgb, var(--bg) 62%, transparent);
-    backdrop-filter: blur(10px) saturate(150%);
-    -webkit-backdrop-filter: blur(10px) saturate(150%);
-    -webkit-mask-image: linear-gradient(
-      to left,
-      rgba(0, 0, 0, 1) 0%,
-      rgba(0, 0, 0, 0.96) 40%,
-      rgba(0, 0, 0, 0.84) 52%,
-      rgba(0, 0, 0, 0.64) 64%,
-      rgba(0, 0, 0, 0.42) 74%,
-      rgba(0, 0, 0, 0.22) 84%,
-      rgba(0, 0, 0, 0.08) 93%,
-      rgba(0, 0, 0, 0) 100%
-    );
-    mask-image: linear-gradient(
-      to left,
-      rgba(0, 0, 0, 1) 0%,
-      rgba(0, 0, 0, 0.96) 40%,
-      rgba(0, 0, 0, 0.84) 52%,
-      rgba(0, 0, 0, 0.64) 64%,
-      rgba(0, 0, 0, 0.42) 74%,
-      rgba(0, 0, 0, 0.22) 84%,
-      rgba(0, 0, 0, 0.08) 93%,
-      rgba(0, 0, 0, 0) 100%
-    );
-  }
-
-  html[data-ruler-scrub="on"] .scroll-ruler {
     background: transparent;
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-    mask-image: none;
-    -webkit-mask-image: none;
   }
 
   .ruler-track {
@@ -942,14 +883,16 @@ html[data-ruler-scrub="on"] {
     position: absolute;
     left: 0;
     right: 0;
-    background: color-mix(in srgb, var(--ink) 11%, transparent);
+    background: color-mix(in srgb, var(--ink) 12%, transparent);
     border-top: 1px solid var(--line-strong);
     border-bottom: 1px solid var(--line-strong);
     pointer-events: none;
+    opacity: 0;
+    transition: opacity 160ms ease;
   }
 
   html[data-ruler-scrub="on"] .ruler-viewport-band {
-    background: color-mix(in srgb, var(--ink) 13%, transparent);
+    opacity: 1;
   }
 
   .ruler-tape {
@@ -994,18 +937,7 @@ html[data-ruler-scrub="on"] {
   }
 
   .ruler-section-mark {
-    position: absolute;
-    right: 0;
-    top: calc(var(--prog, 0) * 100 * var(--ruler-step, 64px));
-    width: 28px;
-    height: 3px;
-    background: var(--ink-strong);
-    transform: translateY(-1px);
-    transition: opacity 140ms ease;
-  }
-
-  html[data-ruler-scrub="on"] .ruler-section-mark {
-    opacity: 0;
+    display: none;
   }
 
   .ruler-scrub-bar {
@@ -1031,9 +963,20 @@ html[data-ruler-scrub="on"] {
     right: 0;
     height: 1px;
     background: var(--accent);
-    box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 60%, transparent);
+    box-shadow: none;
     pointer-events: none;
     z-index: 4;
+    opacity: 0;
+    transition: opacity 220ms ease;
+  }
+
+  html[data-ruler-scrolling="on"] .ruler-needle {
+    opacity: 1;
+  }
+
+  html[data-ruler-scrub="on"] .ruler-needle {
+    opacity: 1;
+    background: transparent;
   }
 
   .ruler-odometer {
@@ -1131,18 +1074,18 @@ html[data-ruler-scrub="on"] {
 
   html[data-ruler-scrub="on"] .ruler-anchor {
     position: fixed;
-    right: 74px;
+    right: 70px;
     top: var(--scrub-y, 50vh);
-    transform: translateY(-50%) scale(0.75);
+    transform: translateY(-50%) scale(0.76);
     margin: 0;
     font-size: 24px;
     color: var(--ink);
-    opacity: 0.78;
-    text-shadow: 0 0 8px var(--bg-raised), 0 0 16px var(--bg-raised);
+    opacity: 0.85;
+    text-shadow: 0 0 6px var(--bg), 0 0 14px var(--bg), 0 0 24px var(--bg);
   }
 
   html[data-ruler-scrub="on"] .ruler-anchor.is-active {
-    transform: translateY(-50%) scale(0.84);
+    transform: translateY(-50%) scale(0.86);
     color: var(--ink-strong);
     opacity: 1;
     margin: 0;
