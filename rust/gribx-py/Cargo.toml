@@ -1,0 +1,18 @@
+[package]
+name = "gribx-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "PyO3 Python extension module for gribx"
+
+[lib]
+name = "_gribx_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+gribx-core = { workspace = true }
+gribx-registry = { workspace = true }
+pyo3 = { workspace = true }
+numpy = { workspace = true }

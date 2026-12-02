@@ -1,0 +1,230 @@
+name: Build and publish wheels
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+    paths:
+      - "rust/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "pyproject.toml"
+      - ".github/workflows/build-wheels.yml"
+  workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Build full cp39-cp315 matrix (otherwise cp312 smoke test)"
+        type: boolean
+        default: false
+  release:
+    types: [published]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  FULL_MATRIX: ${{ github.event_name == 'push' || github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.full_matrix == true) }}
+
+jobs:
+  build_linux:
+    name: Build Linux wheels (manylinux2014 x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build wheels in manylinux2014 container
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="quay.io/pypa/manylinux2014_x86_64:latest"
+          docker pull "$IMAGE"
+          docker run --rm \
+            -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
+            -e CARGO_TARGET_DIR="/tmp/cargo-target" \
+            -v "$PWD:/io" -w /io "$IMAGE" \
+            bash -euxo pipefail -c '
+              curl --tlsv1.2 -sSf --retry 5 --retry-delay 2 https://sh.rustup.rs | sh -s -- -y --profile minimal
+              export PATH="$HOME/.cargo/bin:$PATH"
+              /opt/python/cp312-cp312/bin/pip install --no-cache-dir --only-binary=:all: "maturin>=1.0,<2.0"
+              if [ "$FULL_MATRIX" = "true" ]; then
+                TAGS="cp39-cp39 cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314 cp315-cp315"
+              else
+                TAGS="cp312-cp312"
+              fi
+              INTERPS=()
+              for tag in $TAGS; do
+                if [ -x "/opt/python/${tag}/bin/python" ]; then
+                  INTERPS+=("/opt/python/${tag}/bin/python")
+                fi
+              done
+              /opt/python/cp312-cp312/bin/maturin build --profile dist --out dist --compatibility pypi -i "${INTERPS[@]}"
+              chmod -R a+rX dist
+            '
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Smoke test Linux wheel
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip numpy xarray
+          WHL=$(find dist -name '*-cp312-*manylinux*.whl' | head -n 1)
+          pip install --no-deps "$WHL"
+          SO=$(python -B -c 'import gribx._gribx_rs as m; print(m.__file__)')
+          ! ldd "$SO" | grep -E "eccodes|openjp2|aec|png"
+          python -B -c "import gribx; print(gribx.__version__, gribx.registry_info())"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-x86_64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build_macos:
+    name: Build macOS wheels (${{ matrix.target }})
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs-on: macos-15
+            target: aarch64-apple-darwin
+          - runs-on: macos-15-intel
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: astral-sh/setup-uv@v5
+      - name: Build macOS wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$FULL_MATRIX" = "true" ]; then
+            VERS="3.10 3.11 3.12 3.13 3.14"
+          else
+            VERS="3.12"
+          fi
+          INTERPS=()
+          for v in $VERS; do
+            uv python install "$v"
+            INTERPS+=("$(uv python find "$v")")
+          done
+          uv tool install maturin
+          maturin build --profile dist --out dist --target "${{ matrix.target }}" -i "${INTERPS[@]}"
+      - name: Smoke test macOS wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY312=$(uv python find 3.12)
+          WHL=$(find dist -name '*-cp312-*.whl' | head -n 1)
+          uv pip install --python "$PY312" --no-deps numpy xarray "$WHL"
+          SO=$("$PY312" -B -c 'import gribx._gribx_rs as m; print(m.__file__)')
+          ! otool -L "$SO" | grep -E "eccodes|openjp2|aec|png"
+          "$PY312" -B -c "import gribx; print(gribx.__version__, gribx.registry_info())"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build_windows:
+    name: Build Windows wheels (win_amd64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v5
+      - name: Build Windows wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$FULL_MATRIX" = "true" ]; then
+            VERS="3.10 3.11 3.12 3.13 3.14"
+          else
+            VERS="3.12"
+          fi
+          INTERPS=()
+          for v in $VERS; do
+            uv python install "$v"
+            INTERPS+=("$(uv python find "$v")")
+          done
+          uv tool install maturin
+          maturin build --profile dist --out dist -i "${INTERPS[@]}"
+      - name: Smoke test Windows wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY312=$(uv python find 3.12)
+          WHL=$(find dist -name '*-cp312-*.whl' | head -n 1)
+          uv pip install --python "$PY312" --no-deps numpy xarray "$WHL"
+          "$PY312" -B -c "import gribx; print(gribx.__version__, gribx.registry_info())"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-amd64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build_sdist:
+    name: Build sdist
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish release & PyPI
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
+    needs: [build_linux, build_macos, build_windows, build_sdist]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: artifacts
+          skip-existing: true
+      - name: Generate SHA256SUMS.txt
+        run: (cd artifacts && sha256sum * > ../SHA256SUMS.txt)
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*
+            SHA256SUMS.txt
+          tag_name: ${{ github.event.release.tag_name || github.ref_name }}

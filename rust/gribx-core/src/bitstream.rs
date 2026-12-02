@@ -1,0 +1,442 @@
+//! Bitstream reader, big-endian integer helpers, WMO sign-magnitude decoding,
+//! and bit-exact IBM System/360 floating-point conversion.
+
+use crate::error::DecodeError;
+
+/// Exact lookup table for IBM System/360 base-16 exponents (`16^(c - 64 - 6)` = `2^(4*(c-70))`).
+const IBM_EXP_TABLE: [f64; 128] = build_ibm_exp_table();
+
+const fn build_ibm_exp_table() -> [f64; 128] {
+    let mut table = [0.0_f64; 128];
+    let mut i = 0usize;
+    while i < 128 {
+        let exp = 4 * (i as i32 - 64) - 24;
+        // Construct exact power of 2 in f64: 2^exp = from_bits(((exp + 1023) as u64) << 52)
+        let biased = exp + 1023;
+        if biased > 0 && biased < 2047 {
+            table[i] = f64::from_bits((biased as u64) << 52);
+        } else if exp < 0 {
+            table[i] = 0.0;
+        } else {
+            table[i] = f64::INFINITY;
+        }
+        i += 1;
+    }
+    table
+}
+
+/// Convert a 32-bit big-endian IBM System/360 float into IEEE-754 `f64`
+/// matching `ecCodes` `grib_long_to_ibm` (`grib_ibmfloat.cc:118-136`).
+#[inline]
+pub fn ibm_to_f64(raw: u32) -> f64 {
+    let s = raw & 0x8000_0000;
+    let c = ((raw >> 24) & 0x7f) as usize;
+    let m = raw & 0x00ff_ffff;
+    if c == 0 && m <= 1 {
+        return 0.0;
+    }
+    let val = (m as f64) * IBM_EXP_TABLE[c];
+    if s != 0 {
+        -val
+    } else {
+        val
+    }
+}
+
+/// Exact `2^exp` in `f64`.
+#[inline]
+pub fn codes_pow2(exp: i32) -> f64 {
+    2.0_f64.powi(exp)
+}
+
+/// Compute `base^exp` matching `ecCodes` `codes_power<double>(exp, base)` bit-for-bit.
+#[inline]
+pub fn codes_power(mut exp: i64, base: f64) -> f64 {
+    if exp == 0 {
+        return 1.0;
+    }
+    if exp == 1 {
+        return base;
+    }
+    let mut divisor = 1.0_f64;
+    while exp < 0 {
+        divisor /= base;
+        exp += 1;
+    }
+    while exp > 0 {
+        divisor *= base;
+        exp -= 1;
+    }
+    divisor
+}
+
+/// Exact `10^exp` matching `ecCodes` `codes_power<double>(exp, 10)`.
+#[inline]
+pub fn codes_pow10(exp: i64) -> f64 {
+    codes_power(exp, 10.0)
+}
+
+#[inline]
+pub fn u16_be(b: &[u8]) -> u16 {
+    u16::from_be_bytes([b[0], b[1]])
+}
+
+#[inline]
+pub fn u24_be(b: &[u8]) -> usize {
+    ((b[0] as usize) << 16) | ((b[1] as usize) << 8) | (b[2] as usize)
+}
+
+#[inline]
+pub fn u32_be(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[inline]
+pub fn u64_be(b: &[u8]) -> u64 {
+    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+#[inline]
+pub fn f32_be(b: &[u8]) -> f32 {
+    f32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[inline]
+pub fn f64_be(b: &[u8]) -> f64 {
+    f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+/// WMO sign-magnitude 1-byte signed integer: `0xff` -> `None`.
+#[inline]
+pub fn signed1_opt(byte: u8) -> Option<i64> {
+    if byte == 0xff {
+        return None;
+    }
+    let mag = (byte & 0x7f) as i64;
+    Some(if (byte & 0x80) != 0 { -mag } else { mag })
+}
+
+/// WMO sign-magnitude 2-byte signed integer (`Signed.cc`).
+#[inline]
+pub fn signed2(b: &[u8]) -> i64 {
+    let raw = u16_be(b);
+    let mag = (raw & 0x7fff) as i64;
+    if (raw & 0x8000) != 0 {
+        -mag
+    } else {
+        mag
+    }
+}
+
+/// WMO sign-magnitude 2-byte signed integer: `0xffff` -> `None`.
+#[inline]
+pub fn signed2_opt(b: &[u8]) -> Option<i64> {
+    let raw = u16_be(b);
+    if raw == 0xffff {
+        return None;
+    }
+    let mag = (raw & 0x7fff) as i64;
+    Some(if (raw & 0x8000) != 0 { -mag } else { mag })
+}
+
+/// WMO sign-magnitude 3-byte signed integer (GRIB1 lat/lon coordinates).
+#[inline]
+pub fn signed3(b: &[u8]) -> i64 {
+    let raw = u24_be(b) as u32;
+    let mag = (raw & 0x7f_ffff) as i64;
+    if (raw & 0x80_0000) != 0 {
+        -mag
+    } else {
+        mag
+    }
+}
+
+/// WMO sign-magnitude 3-byte signed integer: `0xff_ffff` -> `None`.
+#[inline]
+pub fn signed3_opt(b: &[u8]) -> Option<i64> {
+    let raw = u24_be(b) as u32;
+    if raw == 0xff_ffff {
+        return None;
+    }
+    let mag = (raw & 0x7f_ffff) as i64;
+    Some(if (raw & 0x80_0000) != 0 { -mag } else { mag })
+}
+
+/// WMO sign-magnitude 4-byte signed integer: `0xffff_ffff` -> `None`.
+#[inline]
+pub fn signed4_opt(b: &[u8]) -> Option<i64> {
+    let raw = u32_be(b);
+    if raw == 0xffff_ffff {
+        return None;
+    }
+    let mag = (raw & 0x7fff_ffff) as i64;
+    Some(if (raw & 0x8000_0000) != 0 { -mag } else { mag })
+}
+
+/// WMO sign-magnitude 4-byte signed integer (non-missing context).
+#[inline]
+pub fn signed4(b: &[u8]) -> i64 {
+    let raw = u32_be(b);
+    let mag = (raw & 0x7fff_ffff) as i64;
+    if (raw & 0x8000_0000) != 0 {
+        -mag
+    } else {
+        mag
+    }
+}
+
+#[inline]
+pub fn u32_opt(b: &[u8]) -> Option<i64> {
+    let raw = u32_be(b);
+    if raw == 0xffff_ffff {
+        None
+    } else {
+        Some(raw as i64)
+    }
+}
+
+/// Zero-allocation big-endian bit-stream reader over a byte slice.
+#[derive(Debug, Clone)]
+pub struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    #[inline]
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    #[inline]
+    pub fn new_at_bit(data: &'a [u8], bit_pos: usize) -> Self {
+        Self { data, bit_pos }
+    }
+
+    #[inline]
+    pub fn bit_pos(&self) -> usize {
+        self.bit_pos
+    }
+
+    #[inline]
+    pub fn remaining_bits(&self) -> usize {
+        self.data
+            .len()
+            .saturating_mul(8)
+            .saturating_sub(self.bit_pos)
+    }
+
+    #[inline]
+    pub fn align_to_byte(&mut self) {
+        self.bit_pos = (self.bit_pos + 7) & !7;
+    }
+
+    /// Read `nbits` (`0..=64`) big-endian bits as an unsigned `u64`.
+    #[inline]
+    pub fn read_u64(&mut self, nbits: usize) -> Result<u64, DecodeError> {
+        if nbits == 0 {
+            return Ok(0);
+        }
+        if nbits > 64 {
+            return Err(DecodeError::InvalidData {
+                msg: format!("bit width {nbits} exceeds 64"),
+            });
+        }
+        let end_bit = self.bit_pos + nbits;
+        if end_bit > self.data.len() * 8 {
+            return Err(DecodeError::Truncated {
+                offset: self.bit_pos / 8,
+                msg: "unexpected EOF in bit stream",
+            });
+        }
+
+        let val = read_bits_unchecked(self.data, self.bit_pos, nbits);
+        self.bit_pos = end_bit;
+        Ok(val)
+    }
+
+    /// Read a WMO sign-magnitude integer of `nbits` (`0..=64`) bits.
+    #[inline]
+    pub fn read_signed_sm(&mut self, nbits: usize) -> Result<i64, DecodeError> {
+        if nbits == 0 {
+            return Ok(0);
+        }
+        if nbits == 1 {
+            let b = self.read_u64(1)?;
+            // 1-bit sign-magnitude has 0 magnitude bits -> 0
+            let _ = b;
+            return Ok(0);
+        }
+        let raw = self.read_u64(nbits)?;
+        let sign_mask = 1u64 << (nbits - 1);
+        let mag = (raw & (sign_mask - 1)) as i64;
+        if (raw & sign_mask) != 0 {
+            Ok(-mag)
+        } else {
+            Ok(mag)
+        }
+    }
+
+    /// Read `count` values of `nbits` bits into `dst`.
+    pub fn read_u64_slice(&mut self, nbits: usize, dst: &mut [u64]) -> Result<(), DecodeError> {
+        if nbits == 0 {
+            dst.fill(0);
+            return Ok(());
+        }
+        if nbits > 64 {
+            return Err(DecodeError::InvalidData {
+                msg: format!("bit width {nbits} exceeds 64"),
+            });
+        }
+        let needed_bits = self.bit_pos + nbits.saturating_mul(dst.len());
+        if needed_bits > self.data.len() * 8 {
+            return Err(DecodeError::Truncated {
+                offset: self.bit_pos / 8,
+                msg: "unexpected EOF reading packed integer slice",
+            });
+        }
+        for slot in dst.iter_mut() {
+            *slot = read_bits_unchecked(self.data, self.bit_pos, nbits);
+            self.bit_pos += nbits;
+        }
+        Ok(())
+    }
+}
+
+/// Read `1..=64` bits from `data` starting at `bit_pos`. Caller must verify `bit_pos + nbits <= data.len() * 8`.
+#[inline]
+pub fn read_bits_unchecked(data: &[u8], bit_pos: usize, nbits: usize) -> u64 {
+    let byte_idx = bit_pos >> 3;
+    let bit_off = bit_pos & 7;
+    if bit_off + nbits <= 64 && byte_idx + 8 <= data.len() {
+        let word = u64::from_be_bytes([
+            data[byte_idx],
+            data[byte_idx + 1],
+            data[byte_idx + 2],
+            data[byte_idx + 3],
+            data[byte_idx + 4],
+            data[byte_idx + 5],
+            data[byte_idx + 6],
+            data[byte_idx + 7],
+        ]);
+        let shifted = word << bit_off;
+        return shifted >> (64 - nbits);
+    }
+    // Tail fallback (near end of slice or bit_off + nbits > 64)
+    let mut acc = 0u64;
+    let mut rem = nbits;
+    let mut b_idx = byte_idx;
+    let mut b_off = bit_off;
+    while rem > 0 {
+        let take = (8 - b_off).min(rem);
+        let byte = data[b_idx];
+        let mask = ((1u16 << take) - 1) as u8;
+        let bits = (byte >> (8 - b_off - take)) & mask;
+        acc = (acc << take) | (bits as u64);
+        rem -= take;
+        b_idx += 1;
+        b_off = 0;
+    }
+    acc
+}
+
+/// Destination slice for decoded values, avoiding intermediate full-grid `Vec` allocations.
+pub enum OutputSlice<'a> {
+    F32(&'a mut [f32]),
+    F64(&'a mut [f64]),
+}
+
+impl<'a> OutputSlice<'a> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::F32(s) => s.len(),
+            Self::F64(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn set(&mut self, idx: usize, val: f64) {
+        match self {
+            Self::F32(s) => s[idx] = val as f32,
+            Self::F64(s) => s[idx] = val,
+        }
+    }
+
+    #[inline]
+    pub fn fill(&mut self, val: f64) {
+        match self {
+            Self::F32(s) => s.fill(val as f32),
+            Self::F64(s) => s.fill(val),
+        }
+    }
+
+    #[inline]
+    pub fn swap(&mut self, a: usize, b: usize) {
+        match self {
+            Self::F32(s) => s.swap(a, b),
+            Self::F64(s) => s.swap(a, b),
+        }
+    }
+
+    #[inline]
+    pub fn reverse_range(&mut self, start: usize, end: usize) {
+        match self {
+            Self::F32(s) => s[start..end].reverse(),
+            Self::F64(s) => s[start..end].reverse(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ibm_float_known_vectors() {
+        assert_eq!(ibm_to_f64(0x0000_0000), 0.0);
+        assert_eq!(ibm_to_f64(0x0000_0001), 0.0);
+        assert_eq!(ibm_to_f64(0x4110_0000), 1.0);
+        assert_eq!(ibm_to_f64(0xc218_0000), -24.0);
+        assert_eq!(ibm_to_f64(0x4264_0000), 100.0);
+        assert_eq!(ibm_to_f64(0x4080_0000), 0.5);
+    }
+
+    #[test]
+    fn sign_magnitude_integers() {
+        assert_eq!(signed2(&[0x00, 0x05]), 5);
+        assert_eq!(signed2(&[0x80, 0x05]), -5);
+        assert_eq!(signed3(&[0x80, 0x00, 0x7b]), -123);
+        assert_eq!(signed3_opt(&[0xff, 0xff, 0xff]), None);
+        assert_eq!(signed4(&[0x80, 0x00, 0x00, 0x2a]), -42);
+        assert_eq!(signed4_opt(&[0xff, 0xff, 0xff, 0xff]), None);
+    }
+
+    #[test]
+    fn bit_reader_widths_and_alignment() {
+        // 0b101_01100_11110000_00001111_11001100_10101010_01010101_11111111
+        let data = [0b1010_1100, 0b1111_0000, 0x0f, 0xcc, 0xaa, 0x55, 0xff];
+        let mut r = BitReader::new(&data);
+        assert_eq!(r.read_u64(3).unwrap(), 0b101);
+        assert_eq!(r.read_u64(5).unwrap(), 0b01100);
+        assert_eq!(r.read_u64(12).unwrap(), 0xf00);
+        assert_eq!(r.read_u64(12).unwrap(), 0xfcc);
+        r.align_to_byte();
+        assert_eq!(r.bit_pos(), 32);
+        assert_eq!(r.read_u64(16).unwrap(), 0xaa55);
+        assert_eq!(r.read_signed_sm(8).unwrap(), -127);
+    }
+
+    #[test]
+    fn codes_power_matches_ten() {
+        assert_eq!(codes_pow10(0), 1.0);
+        assert_eq!(codes_pow10(2), 100.0);
+        assert_eq!(codes_pow10(-2), 0.01);
+        assert_eq!(codes_pow2(-4), 0.0625);
+    }
+}

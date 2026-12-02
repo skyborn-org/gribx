@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="gribx atmospheric cobalt emblem">
+  <defs>
+    <linearGradient id="linear-gradient-1" x1="6" y1="6" x2="122" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1a65ac"/>
+      <stop offset="0.52" stop-color="#0d3b6e"/>
+      <stop offset="1" stop-color="#061d3a"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-2" x1="7" y1="7" x2="7" y2="121" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.38"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#030d1d" stop-opacity="0.45"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-3" x1="27" y1="37.125" x2="101" y2="37.125" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2dd4bf" stop-opacity="0.15"/>
+      <stop offset="0.5" stop-color="#2dd4bf" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#38bdf8" stop-opacity="0.2"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-4" x1="27" y1="90.875" x2="101" y2="90.875" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0.2"/>
+      <stop offset="0.5" stop-color="#2dd4bf" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#2dd4bf" stop-opacity="0.15"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-5" x1="70" y1="48" x2="100.331" y2="69.8" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset="1" stop-color="#14b8a6"/>
+    </linearGradient>
+  </defs>
+  <title>gribx atmospheric cobalt emblem</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <path d="M32 6 L96 6 C110.359 6 122 17.641 122 32 L122 96 C122 110.359 110.359 122 96 122 L32 122 C17.641 122 6 110.359 6 96 L6 32 C6 17.641 17.641 6 32 6 Z" fill="url(#linear-gradient-1)"/>
+    <path d="M32 7 L96 7 C109.807 7 121 18.193 121 32 L121 96 C121 109.807 109.807 121 96 121 L32 121 C18.193 121 7 109.807 7 96 L7 32 C7 18.193 18.193 7 32 7 Z" fill="none" stroke="url(#linear-gradient-2)" stroke-width="2"/>
+    <path d="M33 15 L95 15 C104.941 15 113 23.059 113 33 L113 95 C113 104.941 104.941 113 95 113 L33 113 C23.059 113 15 104.941 15 95 L15 33 C15 23.059 23.059 15 33 15 Z" fill="none" stroke="#bae6fd" stroke-opacity="0.22"/>
+    <circle cx="64" cy="64" r="39" fill="none" stroke="#7dd3fc" stroke-opacity="0.24" stroke-width="1.2"/>
+    <ellipse cx="64" cy="64" rx="19" ry="39" fill="none" stroke="#7dd3fc" stroke-opacity="0.2"/>
+    <line x1="27" y1="50" x2="101" y2="50" fill="#000000" stroke="#7dd3fc" stroke-opacity="0.16" stroke-dasharray="3 3"/>
+    <line x1="25" y1="64" x2="103" y2="64" fill="#000000" stroke="#7dd3fc" stroke-opacity="0.22"/>
+    <line x1="27" y1="78" x2="101" y2="78" fill="#000000" stroke="#7dd3fc" stroke-opacity="0.16" stroke-dasharray="3 3"/>
+    <path d="M27 42 C42 29 86 29 101 42" fill="none" stroke="url(#linear-gradient-3)" stroke-width="2.1" stroke-linecap="round"/>
+    <path d="M27 86 C42 99 86 99 101 86" fill="none" stroke="url(#linear-gradient-4)" stroke-width="2.1" stroke-linecap="round"/>
+    <line x1="64" y1="19" x2="64" y2="25" fill="#000000" stroke="#38bdf8" stroke-opacity="0.85" stroke-width="1.8" stroke-linecap="round"/>
+    <line x1="64" y1="103" x2="64" y2="109" fill="#000000" stroke="#38bdf8" stroke-opacity="0.85" stroke-width="1.8" stroke-linecap="round"/>
+    <line x1="19" y1="64" x2="25" y2="64" fill="#000000" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.5" stroke-linecap="round"/>
+    <line x1="103" y1="64" x2="109" y2="64" fill="#000000" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.5" stroke-linecap="round"/>
+    <circle cx="64" cy="32.3" r="2.5" fill="#fbbf24"/>
+    <circle cx="64" cy="95.7" r="2.5" fill="#fbbf24"/>
+    <path d="M55.5 48 L41 48 C36.6 48 33 51.6 33 56 L33 72 C33 76.4 36.6 80 41 80 L53 80 C55.5 80 57.5 78 57.5 75.5 L57.5 64.5 L47 64.5" fill="none" stroke="#f8fafc" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M70 48 L93 80 M93 48 L70 80" fill="none" stroke="url(#linear-gradient-5)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

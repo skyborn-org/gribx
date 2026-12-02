@@ -1,0 +1,113 @@
+name: Sync ecCodes Definitions
+
+on:
+  schedule:
+    - cron: "0 4 1 * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "ecmwf/eccodes tag to compile (empty = latest release)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve target vs embedded ecCodes version
+        id: check
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          CURRENT=$(zstd -dc rust/gribx-registry/assets/eccodes-defs.bin.zst | python3 -B -c '
+          import struct, sys
+          data = sys.stdin.buffer.read()
+          assert data[:4] == b"GXRG", "invalid magic"
+          pos = 8
+          def read_var():
+              global pos
+              val, shift = 0, 0
+              while True:
+                  b = data[pos]; pos += 1
+                  val |= (b & 0x7f) << shift
+                  if not (b & 0x80):
+                      return val
+                  shift += 7
+          ver_sid = read_var()
+          n_strings = read_var()
+          for idx in range(n_strings):
+              slen = read_var()
+              s = data[pos:pos+slen].decode("utf-8")
+              pos += slen
+              if idx == ver_sid:
+                  print(s)
+                  break
+          ')
+          if [ -n "$INPUT_TAG" ]; then
+            TARGET="$INPUT_TAG"
+          else
+            TARGET=$(python3 -B -c '
+          import json, urllib.request
+          url = "https://api.github.com/repos/ecmwf/eccodes/releases/latest"
+          with urllib.request.urlopen(url, timeout=30) as resp:
+              print(json.load(resp)["tag_name"])
+          ')
+          fi
+          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
+          echo "tag=$TARGET" >> "$GITHUB_OUTPUT"
+          if [ "$CURRENT" != "$TARGET" ]; then
+            echo "needs_update=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs_update=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.check.outputs.needs_update == 'true'
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.check.outputs.needs_update == 'true'
+
+      - uses: actions/setup-python@v5
+        if: steps.check.outputs.needs_update == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Compile definitions & run registry tests
+        if: steps.check.outputs.needs_update == 'true'
+        run: |
+          set -euo pipefail
+          python3 -B tools/update_eccodes_defs.py \
+            --tag "${{ steps.check.outputs.tag }}" \
+            --out rust/gribx-registry/assets/eccodes-defs.bin.zst
+          SIZE=$(python3 -B -c 'import os; print(os.path.getsize("rust/gribx-registry/assets/eccodes-defs.bin.zst"))')
+          echo "Compiled asset size: $SIZE bytes"
+          test "$SIZE" -le 358400
+          RUSTFLAGS="-D warnings" cargo test --profile fast-test --workspace --exclude gribx-py
+
+      - name: Open or update ecCodes sync PR
+        if: steps.check.outputs.needs_update == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: chore/sync-eccodes-defs
+          delete-branch: true
+          commit-message: "chore(registry): sync ecCodes definitions to ${{ steps.check.outputs.tag }}"
+          title: "chore(registry): sync ecCodes definitions to ${{ steps.check.outputs.tag }}"
+          body: |
+            Automated monthly check detected upstream `ecmwf/eccodes` release `${{ steps.check.outputs.tag }}` (embedded baseline was `${{ steps.check.outputs.current }}`).
+
+            - Recompiled `rust/gribx-registry/assets/eccodes-defs.bin.zst` (`<= 350 KiB` gate passed)
+            - Verified `cargo test --workspace --exclude gribx-py` with `-D warnings`
+          labels: |
+            dependencies
+            eccodes

@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "rust/gribx-defc",
+    "rust/gribx-registry",
+    "rust/gribx-core",
+    "rust/gribx-py",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Qianye Su"]
+repository = "https://github.com/skyborn-org/gribx"
+
+[workspace.dependencies]
+gribx-defc = { path = "rust/gribx-defc" }
+gribx-registry = { path = "rust/gribx-registry" }
+gribx-core = { path = "rust/gribx-core" }
+
+thiserror = "2"
+zstd = "0.13"
+memmap2 = "0.9"
+md-5 = "0.10"
+rayon = "1.12"
+hayro-jpeg2000 = { version = "0.5", default-features = false, features = ["std", "simd"] }
+png = "0.18"
+rust-aec = "0.1"
+pyo3 = { version = "0.30", features = ["extension-module"] }
+numpy = "0.30"
+
+[profile.fast-test]
+inherits = "dev"
+opt-level = 0
+debug = 0
+incremental = true
+lto = false
+codegen-units = 256
+
+[profile.fast-test.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+incremental = true
+strip = "symbols"
+
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+incremental = false
+strip = "symbols"

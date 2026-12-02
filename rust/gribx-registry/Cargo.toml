@@ -1,0 +1,12 @@
+[package]
+name = "gribx-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Embedded ecCodes binary registry, concept evaluation engine, and WMO time semantics"
+
+[dependencies]
+gribx-defc = { workspace = true }
+thiserror = { workspace = true }

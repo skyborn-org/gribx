@@ -1,0 +1,18 @@
+[package]
+name = "gribx-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure-Rust zero-copy GRIB1/GRIB2 scanner, header probe, and decoding core"
+
+[dependencies]
+gribx-registry = { workspace = true }
+thiserror = { workspace = true }
+memmap2 = { workspace = true }
+md-5 = { workspace = true }
+rayon = { workspace = true }
+hayro-jpeg2000 = { workspace = true }
+png = { workspace = true }
+rust-aec = { workspace = true }

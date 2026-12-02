@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>gribx v0.1.0 — Pure-Rust GRIB1/GRIB2 Core &amp; Zero-Lock xarray Backend</title>
+  <meta name="description" content="gribx: pure-Rust GRIB1/GRIB2 decoding core, compiled ecCodes 2.50.0 GXRG registry, and zero-lock xarray backend with wavefront low-RSS memory control." />
+  <link rel="icon" type="image/svg+xml" href="assets/gribx-logo.svg" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="styles.css" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('gribx-theme');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+
+  <!-- Top Editorial Bar -->
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="#top" class="brand-mini" aria-label="gribx home">
+        <img src="assets/gribx-logo.svg" alt="gribx icon" width="24" height="24" />
+        <span>gribx</span>
+        <span class="brand-mini-ver">v0.1.0</span>
+      </a>
+
+      <nav class="topbar-nav" aria-label="Primary navigation">
+        <a href="#why" data-i18n="nav.why">Why gribx</a>
+        <a href="#architecture" data-i18n="nav.architecture">Architecture</a>
+        <a href="#quickstart" data-i18n="nav.quickstart">Quick Start</a>
+        <a href="#benchmarks" data-i18n="nav.benchmarks">Benchmarks</a>
+        <a href="#faq" data-i18n="nav.faq">FAQ</a>
+      </nav>
+
+      <div class="topbar-actions">
+        <div class="segmented" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="icon-btn" aria-label="Toggle color theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+          <span id="theme-label" data-i18n="theme.dark">Dark</span>
+        </button>
+        <a class="icon-btn" href="https://github.com/skyborn-org/gribx" target="_blank" rel="noopener noreferrer">
+          <span>GitHub</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero + Badges + Auto-Cycling Split Live Stage -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-head">
+          <div class="hero-brand-row">
+            <img class="hero-tile" src="assets/gribx-logo.svg" alt="gribx atmospheric cobalt emblem" width="48" height="48" />
+            <img id="hero-wordmark" class="hero-wordmark" src="assets/gribx-wordmark.svg" alt="GRIBX" width="188" height="36" />
+          </div>
+
+          <span class="hero-kicker" data-i18n="hero.kicker">PURE-RUST GRIB1 / GRIB2 ENGINE · V0.1.0</span>
+          <h1 class="hero-title" data-i18n="hero.title">Decode weather fields at <em>wavefront</em> speed.</h1>
+          <p class="hero-subtitle" data-i18n="hero.subtitle">
+            Pure-Rust GRIB1/GRIB2 decoding core, embedded ecCodes 2.50.0 GXRG registry, and lock-free xarray backend—with zero libeccodes runtime dependencies and zero .idx sidecar files.
+          </p>
+
+          <div class="hero-badges" aria-label="Project status badges">
+            <span class="hero-badge"><strong>CI</strong> rust · python · oracle parity</span>
+            <span class="hero-badge"><strong>Registry</strong> ecCodes 2.50.0 (274 KiB zstd)</span>
+            <span class="hero-badge"><strong>WMO Parity</strong> max_abs = 0.0</span>
+            <span class="hero-badge"><strong>License</strong> Apache-2.0</span>
+          </div>
+
+          <div class="hero-ctas">
+            <a href="#quickstart" class="cta-btn cta-btn--primary" data-i18n="hero.ctaPrimary">Quick Start</a>
+            <a href="https://github.com/skyborn-org/gribx" class="cta-btn" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaGithub">GitHub ↗</a>
+          </div>
+
+          <p class="hero-caption" data-i18n="hero.caption">Zero libeccodes · Zero .idx locks · Direct-to-NumPy · macOS · Linux · Windows</p>
+        </div>
+
+        <!-- Auto-Cycling Split Live Stage -->
+        <div id="hero-stage" class="stage-card" aria-label="Interactive workflow preview">
+          <div class="stage-bar">
+            <div class="stage-presets" role="tablist" aria-label="Hero preview presets">
+              <button type="button" class="stage-preset-btn is-active" role="tab" aria-selected="true" data-stage="xarray" data-i18n="stage.p1">xarray Engine</button>
+              <button type="button" class="stage-preset-btn" role="tab" aria-selected="false" data-stage="fullpos" data-i18n="stage.p2">FullPos N320+SH</button>
+              <button type="button" class="stage-preset-btn" role="tab" aria-selected="false" data-stage="batch" data-i18n="stage.p3">GribIndex Batch</button>
+              <button type="button" class="stage-preset-btn" role="tab" aria-selected="false" data-stage="fallback" data-i18n="stage.p4">Fallback &amp; Recovery</button>
+            </div>
+            <span id="stage-status" class="stage-status" data-i18n="stage.auto">Auto-cycling · hover to pause</span>
+            <div id="stage-progress" class="stage-progress is-running" aria-hidden="true"></div>
+          </div>
+
+          <div id="stage-split" class="stage-split">
+            <!-- Populated by app.js -->
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Infinite Capability Marquee -->
+    <div class="marquee-band" aria-label="gribx capabilities marquee">
+      <div id="marquee-track" class="marquee-track">
+        <!-- Populated by app.js -->
+      </div>
+    </div>
+
+    <!-- 01 / Why gribx -->
+    <section id="why" class="section reveal">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <span class="section-kicker" data-i18n="why.kicker">01 / Why gribx</span>
+            <h2 class="section-title" data-i18n="why.title">Built for HPC &amp; cloud arrays, minus C lock contention.</h2>
+          </div>
+          <p class="section-lead" data-i18n="why.lead">
+            Replaces C library installs, ECCODES_LOCK bottlenecks, and sidecar .idx files with pure-Rust mmap scanning and Rayon SIMD decoding.
+          </p>
+        </div>
+
+        <div class="hairline-grid">
+          <article class="hairline-cell">
+            <span class="cell-num">01</span>
+            <h3 class="cell-title" data-i18n="cell.c1Title">Zero libeccodes Runtime</h3>
+            <p class="cell-desc" data-i18n="cell.c1Desc">Ships an embedded 274 KiB zstd-compressed ecCodes 2.50.0 GXRG registry inside a self-contained wheel requiring only numpy and xarray.</p>
+          </article>
+          <article class="hairline-cell">
+            <span class="cell-num">02</span>
+            <h3 class="cell-title" data-i18n="cell.c2Title">Zero .idx &amp; Lock-Free</h3>
+            <p class="cell-desc" data-i18n="cell.c2Desc">Scans GRIB1/GRIB2 headers directly over read-only mmap (MADV_RANDOM) with zero disk sidecars and lock-free Rayon parallelism.</p>
+          </article>
+          <article class="hairline-cell">
+            <span class="cell-num">03</span>
+            <h3 class="cell-title" data-i18n="cell.c3Title">Bit-Exact WMO Parity</h3>
+            <p class="cell-desc" data-i18n="cell.c3Desc">Verified max_abs = 0.0 across 3.63 GiB ERA5 L137 fields, GRIB1 second-order variants, CCSDS/AEC, PNG, JPEG2000, and spherical harmonics.</p>
+          </article>
+          <article class="hairline-cell">
+            <span class="cell-num">04</span>
+            <h3 class="cell-title" data-i18n="cell.c4Title">Wavefront Low-RSS Control</h3>
+            <p class="cell-desc" data-i18n="cell.c4Desc">Decodes directly into preallocated NumPy arrays via 48 MiB wavefronts and releases consumed mmap pages with interior MADV_DONTNEED.</p>
+          </article>
+          <article class="hairline-cell">
+            <span class="cell-num">05</span>
+            <h3 class="cell-title" data-i18n="cell.c5Title">Strict Precision Guard</h3>
+            <p class="cell-desc" data-i18n="cell.c5Desc">Never truncates &gt;24-bit JPEG2000 fields silently—raises PrecisionLimitError or routes cleanly to opt-in fallback=&quot;eccodes&quot;.</p>
+          </article>
+          <article class="hairline-cell">
+            <span class="cell-num">06</span>
+            <h3 class="cell-title" data-i18n="cell.c6Title">Overlay &amp; Recovery Ready</h3>
+            <p class="cell-desc" data-i18n="cell.c6Desc">Supports custom definitions_path overlays, prefer_local tables, and corrupted-message recovery via errors=&quot;ignore&quot; or skip_corrupted=True.</p>
+          </article>
+        </div>
+
+        <figure class="plate-card" style="margin: 0;">
+          <div class="plate-frame">
+            <img id="why-plate" src="assets/why-gribx.svg" alt="Why gribx 4-card overview" width="960" height="444" loading="lazy" />
+          </div>
+        </figure>
+      </div>
+    </section>
+
+    <!-- 02 / Architecture & Supported Packing/Projections Matrix -->
+    <section id="architecture" class="section reveal">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <span class="section-kicker" data-i18n="arch.kicker">02 / Architecture &amp; Formats</span>
+            <h2 class="section-title" data-i18n="arch.title">Four-crate pipeline, full WMO coverage.</h2>
+          </div>
+          <p class="section-lead" data-i18n="arch.lead">
+            From read-only mmap section indexing to compiled GXRG metadata resolution and Rayon wavefront NumPy output.
+          </p>
+        </div>
+
+        <figure class="plate-card" style="margin: 0;">
+          <div class="plate-frame plate-frame--light">
+            <img src="assets/architecture-pipeline.svg" alt="4-stage pure-Rust GRIB1 and GRIB2 decoding pipeline" width="960" height="280" loading="lazy" />
+          </div>
+        </figure>
+
+        <div class="matrix-grid">
+          <div class="matrix-card">
+            <h3 data-i18n="mat.packTitle">Supported Packing Templates</h3>
+            <table class="matrix-table">
+              <thead>
+                <tr>
+                  <th data-i18n="mat.colEdition">Edition</th>
+                  <th data-i18n="mat.colTemplate">Template / Type</th>
+                  <th data-i18n="mat.colStatus">Support</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>GRIB1</td>
+                  <td><code>grid_simple</code>, <code>grid_ieee</code>, <code>data_dummy_field</code></td>
+                  <td><span class="mark-yes">✓</span> Pure Rust</td>
+                </tr>
+                <tr>
+                  <td>GRIB1</td>
+                  <td>All 4 <code>grid_second_order*</code> variants (general, row-by-row, constant-width, general_grib1)</td>
+                  <td><span class="mark-yes">✓</span> Pure Rust</td>
+                </tr>
+                <tr>
+                  <td>GRIB1</td>
+                  <td><code>spectral_simple</code>, <code>spectral_complex</code></td>
+                  <td><span class="mark-yes">✓</span> Pure Rust</td>
+                </tr>
+                <tr>
+                  <td>GRIB2</td>
+                  <td><code>5.0</code> Simple, <code>5.2</code> Complex, <code>5.3</code> Spatial Diff, <code>5.4</code> IEEE</td>
+                  <td><span class="mark-yes">✓</span> Pure Rust</td>
+                </tr>
+                <tr>
+                  <td>GRIB2</td>
+                  <td><code>5.40</code> JPEG2000 (<code>bpv &lt;= 24</code>; raises <code>PrecisionLimitError</code> for <code>bpv &gt; 24</code>, Pitfall #6)</td>
+                  <td><span class="mark-warn">✓</span> <code>&lt;= 24b</code></td>
+                </tr>
+                <tr>
+                  <td>GRIB2</td>
+                  <td><code>5.41</code> PNG, <code>5.42</code> CCSDS/AEC</td>
+                  <td><span class="mark-yes">✓</span> Pure Rust</td>
+                </tr>
+                <tr>
+                  <td>GRIB2</td>
+                  <td><code>5.50</code> Spectral Simple, <code>5.51</code> Spectral Complex</td>
+                  <td><span class="mark-yes">✓</span> Pure Rust</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="matrix-card">
+            <h3 data-i18n="mat.projTitle">Supported Grid Projections</h3>
+            <table class="matrix-table">
+              <thead>
+                <tr>
+                  <th data-i18n="mat.colGrid"><code>gridType</code></th>
+                  <th data-i18n="mat.colScope">Geometry &amp; Coordinates</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>regular_ll</code> / <code>reduced_ll</code></td>
+                  <td>Regular &amp; quasi-regular lat/lon with <code>pl</code> expansion</td>
+                </tr>
+                <tr>
+                  <td><code>regular_gg</code> / <code>reduced_gg</code></td>
+                  <td>Regular &amp; reduced Gaussian grids (e.g., ECMWF N320 / O1280)</td>
+                </tr>
+                <tr>
+                  <td><code>rotated_*</code></td>
+                  <td><code>rotated_ll</code>, <code>rotated_gg</code>, <code>reduced_rotated_gg</code>, <code>stretched_rotated_*</code></td>
+                </tr>
+                <tr>
+                  <td><code>lambert</code></td>
+                  <td>Lambert conformal conic (GRIB1 DRT 3 / GRIB2 GDT 30)</td>
+                </tr>
+                <tr>
+                  <td><code>mercator</code></td>
+                  <td>Mercator projection (GRIB1 DRT 1 / GRIB2 GDT 10)</td>
+                </tr>
+                <tr>
+                  <td><code>polar_stereographic</code></td>
+                  <td>North &amp; South polar stereographic (GRIB1 DRT 5 / GRIB2 GDT 20)</td>
+                </tr>
+                <tr>
+                  <td><code>sh</code></td>
+                  <td>Spherical harmonic coefficients (<code>J, K, M</code> triangular truncation)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 03 / Installation & Quick Start -->
+    <section id="quickstart" class="section reveal">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <span class="section-kicker" data-i18n="qs.kicker">03 / Installation &amp; Quick Start</span>
+            <h2 class="section-title" data-i18n="qs.title">Drop-in xarray or raw Rust speed.</h2>
+          </div>
+          <p class="section-lead" data-i18n="qs.lead">
+            Use standard xarray engine=&quot;gribx&quot;, multi-grid open_datasets, or direct GribIndex zero-copy batch decoding.
+          </p>
+        </div>
+
+        <div class="ref-tabs-wrap">
+          <div id="underline-tabs" class="underline-tabs" role="tablist" aria-label="Quick Start workflows">
+            <button type="button" class="u-tab" role="tab" aria-selected="true" data-tab="xarray" data-i18n="rtab.xarray">xarray Engine</button>
+            <button type="button" class="u-tab" role="tab" aria-selected="false" data-tab="fullpos" data-i18n="rtab.fullpos">FullPos N320+SH</button>
+            <button type="button" class="u-tab" role="tab" aria-selected="false" data-tab="batch" data-i18n="rtab.batch">GribIndex Batch</button>
+            <button type="button" class="u-tab" role="tab" aria-selected="false" data-tab="fallback" data-i18n="rtab.fallback">Fallback &amp; Overlays</button>
+            <div id="u-tab-indicator" class="u-tab-indicator" aria-hidden="true"></div>
+          </div>
+
+          <div id="ref-panel" class="ref-panel" role="tabpanel">
+            <!-- Populated by app.js -->
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="panel-card">
+            <h3 data-i18n="inst.title">Install gribx</h3>
+            <p data-i18n="inst.desc">Self-contained wheels depend only on numpy and xarray. Add the optional eccodes extra only when needed for exotic templates.</p>
+            <div class="code-card">
+              <div class="code-head">
+                <span>pip / source build</span>
+                <button type="button" class="copy-btn" data-copy-target="code-install" data-i18n="btn.copy">Copy</button>
+              </div>
+              <pre id="code-install" class="code-body"><code># Standard pure-Rust wheel (zero libeccodes)
+pip install gribx
+
+# Optional fallback for &gt;24-bit J2K or exotic templates
+pip install "gribx[eccodes]"
+
+# Source build on macOS (Zero-SSD-TBW RAM disk)
+./tools/with_ramdisk.sh maturin build --release
+./tools/with_ramdisk.sh cargo test --profile fast-test --workspace</code></pre>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <h3 data-i18n="inst.cfgTitle">Custom Tables &amp; Versioning</h3>
+            <p data-i18n="inst.cfgDesc">Overlay local ecCodes definition trees at runtime without rebuilding the embedded GXRG registry.</p>
+            <ul class="deploy-list">
+              <li>
+                <strong>definitions_path</strong>
+                <span data-i18n="inst.defs">Pass <code>definitions_path=["/path/to/defs"]</code> and <code>prefer_local=True</code> to <code>xr.open_dataset</code> or <code>GribIndex.open</code>.</span>
+              </li>
+              <li>
+                <strong>fallback="eccodes"</strong>
+                <span data-i18n="inst.fb">Opt-in per dataset when encountering <code>PrecisionLimitError</code> (<code>bpv &gt; 24</code>) or unsupported experimental templates.</span>
+              </li>
+              <li>
+                <strong>Single-Source Version</strong>
+                <span data-i18n="inst.ver"><code>[workspace.package].version</code> in <code>Cargo.toml</code> drives all 4 crates, wheel metadata, and <code>gribx.__version__</code>.</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 04 / Verified ERA5 L137 Benchmarks -->
+    <section id="benchmarks" class="section reveal">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <span class="section-kicker" data-i18n="bench.kicker">04 / Verified Benchmarks</span>
+            <h2 class="section-title" data-i18n="bench.title">ERA5 L137 on compute14 (465 MiB → 3.63 GiB).</h2>
+          </div>
+          <p class="section-lead" data-i18n="bench.lead">
+            Measured on real ERA5 model-level GRIB files comparing gribx against cfgrib (cold/warm .idx) and eccodes C loops.
+          </p>
+        </div>
+
+        <div class="bench-strip" aria-label="ERA5 L137 benchmark highlights">
+          <div class="bench-stat">
+            <span class="bench-stat-val">38.3×</span>
+            <span class="bench-stat-label" data-i18n="bstat.s1Label">Peak open_datasets Speedup</span>
+            <span class="bench-stat-sub" data-i18n="bstat.s1Sub">2.609 s vs cfgrib cold 99.847 s (8h, 3.63 GiB)</span>
+          </div>
+          <div class="bench-stat">
+            <span class="bench-stat-val">33.6×</span>
+            <span class="bench-stat-label" data-i18n="bstat.s2Label">FullPos Decode Speedup</span>
+            <span class="bench-stat-sub" data-i18n="bstat.s2Sub">0.122 s vs cfgrib 4.116 s (raw C loop 22.3×)</span>
+          </div>
+          <div class="bench-stat">
+            <span class="bench-stat-val">+191.4 MiB</span>
+            <span class="bench-stat-label" data-i18n="bstat.s3Label">RSS Overhead at 3.63 GiB</span>
+            <span class="bench-stat-sub" data-i18n="bstat.s3Sub">7615.9 MiB RSS over 7424.4 MiB NumPy array</span>
+          </div>
+          <div class="bench-stat">
+            <span class="bench-stat-val">0.0</span>
+            <span class="bench-stat-label" data-i18n="bstat.s4Label">Max Absolute Error</span>
+            <span class="bench-stat-sub" data-i18n="bstat.s4Sub">Bit-exact parity across every tested variable</span>
+          </div>
+        </div>
+        <p class="bench-note" data-i18n="bench.note">Host: compute14 (RAYON_NUM_THREADS=26) · Dataset: ERA5 L137 full model levels (1h = 549 msgs, 4h = 2,196 msgs, 8h = 4,392 msgs). Zero .idx files created by gribx.</p>
+
+        <div class="table-wrap">
+          <table class="cmp-table">
+            <thead>
+              <tr>
+                <th data-i18n="btab.workload">ERA5 L137 Workload</th>
+                <th class="col-gribx" data-i18n="btab.gribx">gribx (zero .idx)</th>
+                <th data-i18n="btab.cold">cfgrib (cold)</th>
+                <th data-i18n="btab.warm">cfgrib (warm .idx)</th>
+                <th data-i18n="btab.speedup">Speedup &amp; Peak RSS</th>
+                <th data-i18n="btab.parity">max_abs</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>1h · <code>465.2 MiB</code> (549 msgs) · <code>open_datasets</code> (<code>pv</code>)</td>
+                <td class="col-gribx num-cell">0.636 s (open 0.500 s, decode 0.136 s)</td>
+                <td class="num-cell">13.596 s</td>
+                <td class="num-cell">6.972 s</td>
+                <td class="num-cell">21.4× cold / 11.0× warm · 1403.9 vs 1403.9 MiB</td>
+                <td class="num-cell mark-yes">0.0</td>
+              </tr>
+              <tr>
+                <td>1h · <code>465.2 MiB</code> · <code>FullPos</code> 5-call <code>open_dataset</code> (<code>vo,d,t,lnsp,q</code>)</td>
+                <td class="col-gribx num-cell">2.143 s (open 2.021 s, decode 0.122 s)</td>
+                <td class="num-cell">10.264 s</td>
+                <td class="num-cell">—</td>
+                <td class="num-cell">4.8× total / 33.6× decode · 1164.0 vs 1245.7 MiB</td>
+                <td class="num-cell mark-yes">0.0</td>
+              </tr>
+              <tr>
+                <td>1h · <code>465.2 MiB</code> (549 msgs) · Raw decode</td>
+                <td class="col-gribx num-cell">0.090 s</td>
+                <td class="num-cell">2.012 s (eccodes C)</td>
+                <td class="num-cell">—</td>
+                <td class="num-cell">22.3× faster than eccodes C loop</td>
+                <td class="num-cell mark-yes">0.0</td>
+              </tr>
+              <tr>
+                <td>4h · <code>1.82 GiB</code> (2,196 msgs) · <code>open_datasets</code></td>
+                <td class="col-gribx num-cell">1.469 s</td>
+                <td class="num-cell">35.887 s</td>
+                <td class="num-cell">17.420 s</td>
+                <td class="num-cell">24.4× cold / 11.9× warm · 3885.4 vs 4240.8 MiB</td>
+                <td class="num-cell mark-yes">0.0</td>
+              </tr>
+              <tr>
+                <td>4h · <code>1.82 GiB</code> · Selective <code>t + q</code></td>
+                <td class="col-gribx num-cell">2.154 s</td>
+                <td class="num-cell">16.021 s</td>
+                <td class="num-cell">—</td>
+                <td class="num-cell">7.4× cold</td>
+                <td class="num-cell mark-yes">0.0</td>
+              </tr>
+              <tr>
+                <td>8h · <code>3.63 GiB</code> (4,392 msgs) · <code>open_datasets</code></td>
+                <td class="col-gribx num-cell">2.609 s (open 1.722 s, decode 0.887 s)</td>
+                <td class="num-cell">99.847 s</td>
+                <td class="num-cell">68.868 s</td>
+                <td class="num-cell">38.3× cold / 26.4× warm · 7615.9 vs 8233.0 MiB</td>
+                <td class="num-cell mark-yes">0.0</td>
+              </tr>
+              <tr>
+                <td>8h · <code>3.63 GiB</code> · Selective <code>t + q</code></td>
+                <td class="col-gribx num-cell">1.063 s (open 0.524 s, decode 0.540 s)</td>
+                <td class="num-cell">29.930 s</td>
+                <td class="num-cell">—</td>
+                <td class="num-cell">28.1× cold · 4179.7 vs 4794.7 MiB</td>
+                <td class="num-cell mark-yes">0.0</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 05 / Troubleshooting, FAQ & Docs Hosting -->
+    <section id="faq" class="section reveal">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <span class="section-kicker" data-i18n="faq.kicker">05 / Troubleshooting &amp; FAQ</span>
+            <h2 class="section-title" data-i18n="faq.title">Operational edge cases, cleanly handled.</h2>
+          </div>
+          <p class="section-lead" data-i18n="faq.lead">
+            Recovery flags, precision limits, indexless behavior, and Read the Docs deployment.
+          </p>
+        </div>
+
+        <div class="two-col">
+          <div class="panel-card">
+            <h3 data-i18n="faq.listTitle">Frequently Asked Questions</h3>
+            <ul class="faq-list">
+              <li class="faq-item">
+                <strong data-i18n="faq.q1">How do I handle truncated or corrupted GRIB messages?</strong>
+                <span data-i18n="faq.a1">Pass <code>backend_kwargs={"errors": "ignore"}</code> to <code>xr.open_dataset</code>, or <code>skip_corrupted=True</code> to <code>GribIndex.open</code>. Skipped byte offsets remain inspectable via <code>idx.skipped_offsets</code>.</span>
+              </li>
+              <li class="faq-item">
+                <strong data-i18n="faq.q2">Why are no .idx sidecar files created?</strong>
+                <span data-i18n="faq.a2"><code>gribx</code> scans section headers directly in memory over read-only <code>mmap</code>. Passing <code>indexpath=""</code> is accepted as a no-op for <code>cfgrib</code> drop-in compatibility.</span>
+              </li>
+              <li class="faq-item">
+                <strong data-i18n="faq.q3">Why did JPEG2000 raise PrecisionLimitError?</strong>
+                <span data-i18n="faq.a3">Our pure-Rust J2K decoder (<code>hayro-jpeg2000</code>) uses 24-bit float precision (Pitfall #6 guard). Fields with <code>bits_per_value &gt; 24</code> fail loudly instead of silently losing bits; install <code>gribx[eccodes]</code> and pass <code>fallback="eccodes"</code>.</span>
+              </li>
+              <li class="faq-item">
+                <strong data-i18n="faq.q4">How is package versioning synchronized?</strong>
+                <span data-i18n="faq.a4"><code>[workspace.package].version</code> in <code>Cargo.toml</code> is the single source of truth for all 4 Rust crates, <code>pyproject.toml</code> (<code>dynamic = ["version"]</code>), and <code>gribx.__version__</code>.</span>
+              </li>
+            </ul>
+          </div>
+
+          <div class="panel-card">
+            <h3 data-i18n="faq.deployTitle">Documentation &amp; Static Hosting</h3>
+            <p data-i18n="faq.deployDesc">This static site ships directly from <code>docs/</code> with zero Node.js or Sphinx build steps.</p>
+            <ul class="deploy-list">
+              <li>
+                <strong>Read the Docs</strong>
+                <span data-i18n="faq.rtd"><code>.readthedocs.yaml</code> copies <code>docs/.</code> into <code>$READTHEDOCS_OUTPUT/html/</code> and validates <code>index.html</code> and <code>assets/gribx-logo.svg</code>.</span>
+              </li>
+              <li>
+                <strong>Architecture Deep Dive</strong>
+                <span data-i18n="faq.arch">See <code>ARCHITECTURE.md</code> for the 4-crate Rust layout (<code>gribx-defc</code>, <code>gribx-registry</code>, <code>gribx-core</code>, <code>gribx-py</code>) and Python xarray bridge.</span>
+              </li>
+              <li>
+                <strong>Contributing &amp; Security</strong>
+                <span data-i18n="faq.contrib">See <code>CONTRIBUTING.md</code> for Zero-SSD RAM-disk builds (<code>./tools/with_ramdisk.sh</code>) and <code>SECURITY.md</code> for private vulnerability reporting.</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="assets/gribx-logo.svg" alt="gribx icon" width="22" height="22" />
+        <span data-i18n="footer.copy">gribx v0.1.0 · Apache-2.0 · Pure-Rust GRIB1/GRIB2 Engine</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/skyborn-org/gribx" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/skyborn-org/gribx/blob/main/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">Architecture</a>
+        <a href="https://github.com/skyborn-org/gribx/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">Contributing</a>
+        <a href="https://github.com/skyborn-org/gribx/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
+        <a href="#top" data-i18n="footer.top">Top ↑</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

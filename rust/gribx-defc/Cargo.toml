@@ -1,0 +1,16 @@
+[package]
+name = "gribx-defc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Offline compiler and parser for ECMWF ecCodes GRIB1/GRIB2 definitions and code tables"
+
+[[bin]]
+name = "eccodes-defc"
+path = "src/bin/eccodes_defc.rs"
+
+[dependencies]
+thiserror = { workspace = true }
+zstd = { workspace = true }
