@@ -42,3 +42,25 @@ pub enum DecodeError {
         sub_index: u32,
     },
 }
+
+#[derive(Debug, Error)]
+pub enum EncodeError {
+    #[error("invalid GRIB2 encode parameter: {msg}")]
+    InvalidParameter { msg: String },
+    #[error("grid point count mismatch: expected {expected}, got {actual}")]
+    GridSizeMismatch { expected: usize, actual: usize },
+    #[error("unsupported GRIB2 gridType '{grid_type}'")]
+    UnsupportedGrid { grid_type: String },
+    #[error("unsupported GRIB2 packing: {msg}")]
+    UnsupportedPacking { msg: String },
+    #[error("invalid GRIB2 template message: {msg}")]
+    InvalidTemplate { msg: String },
+    #[error("GRIB2 encoding failed: {msg}")]
+    EncodingFailed { msg: String },
+    #[error("I/O error writing {path}: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+}

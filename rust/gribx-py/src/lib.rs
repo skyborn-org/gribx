@@ -4,11 +4,13 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::hash::{Hash, Hasher};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use numpy::{PyArray1, PyArray2, PyArrayMethods};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyIOError, PyIndexError, PyNotImplementedError, PyValueError};
 use pyo3::intern;
@@ -17,11 +19,14 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
 
 use gribx_core::{
     build_grid_coordinates, decode_batch_f32_managed, decode_batch_f64_managed, decode_submessage,
-    probe_file, DecodeError, DecodeOptions, GribFile, GridCoordinates, GridInfo, OutputSlice,
-    SubmessageMeta, SubmessageRef,
+    encode_from_template, encode_grib2_batch, encode_grib2_message, encode_surface_level,
+    probe_file, step_type_to_stat_proc, DecodeError, DecodeOptions, EncodeError, EncodeJob,
+    EnsembleSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec, OutputSlice,
+    PackingSpec, StatisticalSpec, SubmessageMeta, SubmessageRef,
 };
 use gribx_registry::{
-    resolve_grib1, resolve_grib2, Grib1Fields, Grib2Fields, Registry, ResolvedMetadata, StepValue,
+    resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface, Grib1Fields, Grib2Fields,
+    Registry, ResolvedMetadata, StepValue,
 };
 
 create_exception!(
@@ -1497,6 +1502,10 @@ impl GribIndex {
         py: Python<'py>,
         index: usize,
     ) -> PyResult<Bound<'py, PyBytes>> {
+        self.raw_message(py, index)
+    }
+
+    fn raw_message<'py>(&self, py: Python<'py>, index: usize) -> PyResult<Bound<'py, PyBytes>> {
         if index >= self.metas.len() {
             return Err(PyIndexError::new_err(format!(
                 "submessage index {index} out of range (len={})",
@@ -1721,6 +1730,945 @@ fn resolve_metadata<'py>(
     resolved_to_pydict(py, &meta)
 }
 
+fn encode_err_to_py(err: EncodeError) -> PyErr {
+    match err {
+        EncodeError::Io { .. } => PyIOError::new_err(err.to_string()),
+        _ => PyValueError::new_err(err.to_string()),
+    }
+}
+
+fn extract_f64_values(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+    if let Ok(arr1) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
+        if let Ok(sl) = arr1.as_slice() {
+            return Ok(sl.to_vec());
+        }
+        return Ok(arr1.as_array().iter().copied().collect());
+    }
+    if let Ok(arrd) = obj.extract::<PyReadonlyArrayDyn<'_, f64>>() {
+        if let Ok(sl) = arrd.as_slice() {
+            return Ok(sl.to_vec());
+        }
+        return Ok(arrd.as_array().iter().copied().collect());
+    }
+    if let Ok(arr32) = obj.extract::<PyReadonlyArrayDyn<'_, f32>>() {
+        return Ok(arr32.as_array().iter().map(|&x| x as f64).collect());
+    }
+    obj.extract::<Vec<f64>>()
+}
+
+fn parse_packing_spec(
+    packing: &str,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+    precision: u8,
+) -> PyResult<PackingSpec> {
+    match packing {
+        "simple" | "grid_simple" => Ok(PackingSpec::Simple {
+            bits_per_value,
+            decimal_scale_factor,
+        }),
+        "ieee" | "grid_ieee" => Ok(PackingSpec::Ieee { precision }),
+        "png" | "grid_png" => Ok(PackingSpec::Png {
+            bits_per_value,
+            decimal_scale_factor,
+        }),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported GRIB2 packing '{other}', expected 'simple', 'ieee', or 'png'"
+        ))),
+    }
+}
+
+fn dict_opt_item<'py>(
+    d: &Bound<'py, PyDict>,
+    keys: &[&str],
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    for &k in keys {
+        if let Some(v) = d.get_item(k)? {
+            if !v.is_none() {
+                return Ok(Some(v));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn dict_opt_i64(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<i64>> {
+    let Some(v) = dict_opt_item(d, keys)? else {
+        return Ok(None);
+    };
+    if v.is_instance_of::<PyBool>() {
+        return Ok(Some(i64::from(v.extract::<bool>()?)));
+    }
+    v.extract::<i64>().map(Some)
+}
+
+fn dict_opt_u8(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<u8>> {
+    let Some(val) = dict_opt_i64(d, keys)? else {
+        return Ok(None);
+    };
+    u8::try_from(val).map(Some).map_err(|_| {
+        PyValueError::new_err(format!(
+            "metadata key '{}'={val} out of u8 range (0..=255)",
+            keys[0]
+        ))
+    })
+}
+
+fn dict_opt_u16(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<u16>> {
+    let Some(val) = dict_opt_i64(d, keys)? else {
+        return Ok(None);
+    };
+    u16::try_from(val).map(Some).map_err(|_| {
+        PyValueError::new_err(format!("metadata key '{}'={val} out of u16 range", keys[0]))
+    })
+}
+
+fn dict_opt_u32(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<u32>> {
+    let Some(val) = dict_opt_i64(d, keys)? else {
+        return Ok(None);
+    };
+    u32::try_from(val).map(Some).map_err(|_| {
+        PyValueError::new_err(format!("metadata key '{}'={val} out of u32 range", keys[0]))
+    })
+}
+
+fn dict_opt_f64(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<f64>> {
+    let Some(v) = dict_opt_item(d, keys)? else {
+        return Ok(None);
+    };
+    v.extract::<f64>().map(Some)
+}
+
+fn dict_opt_str(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<String>> {
+    let Some(v) = dict_opt_item(d, keys)? else {
+        return Ok(None);
+    };
+    v.extract::<String>().map(Some)
+}
+
+fn dict_opt_bool(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<bool>> {
+    let Some(v) = dict_opt_item(d, keys)? else {
+        return Ok(None);
+    };
+    if let Ok(b) = v.extract::<bool>() {
+        return Ok(Some(b));
+    }
+    Ok(Some(v.extract::<i64>()? != 0))
+}
+
+fn parse_step_unit_code(d: &Bound<'_, PyDict>) -> PyResult<u8> {
+    let Some(v) = dict_opt_item(d, &["stepUnits", "indicatorOfUnitOfTimeRange"])? else {
+        return Ok(1);
+    };
+    if let Ok(code) = v.extract::<i64>() {
+        return u8::try_from(code)
+            .map_err(|_| PyValueError::new_err(format!("stepUnits {code} out of u8 range")));
+    }
+    let text = v.extract::<String>()?;
+    match text.as_str() {
+        "m" => Ok(0),
+        "h" => Ok(1),
+        "D" | "d" => Ok(2),
+        "M" => Ok(3),
+        "Y" | "y" => Ok(4),
+        "3h" => Ok(10),
+        "6h" => Ok(11),
+        "12h" => Ok(12),
+        "s" => Ok(13),
+        "15m" => Ok(14),
+        "30m" => Ok(15),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported stepUnits string '{other}'"
+        ))),
+    }
+}
+
+fn parse_grib2_encode_spec(
+    meta: Option<&Bound<'_, PyDict>>,
+    n_values: usize,
+) -> PyResult<Grib2EncodeSpec> {
+    let Some(d) = meta else {
+        return Err(PyValueError::new_err(
+            "meta dict is required when template is not provided",
+        ));
+    };
+    let reg = Registry::global();
+    let mut spec = Grib2EncodeSpec::default();
+
+    // Section 1: centre / tables / date / time / processed data type
+    if let Some(v) = dict_opt_item(d, &["centre"])? {
+        if let Ok(code) = v.extract::<i64>() {
+            spec.centre = u16::try_from(code).map_err(|_| {
+                PyValueError::new_err(format!("centre code {code} out of u16 range"))
+            })?;
+        } else {
+            let abbrev = v.extract::<String>()?;
+            let code = reg.centre_code(2, &abbrev).ok_or_else(|| {
+                PyValueError::new_err(format!("unknown GRIB2 centre abbreviation '{abbrev}'"))
+            })?;
+            spec.centre = code as u16;
+        }
+    }
+    if let Some(sc) = dict_opt_u16(d, &["subCentre"])? {
+        spec.sub_centre = sc;
+    }
+    if let Some(tv) = dict_opt_u8(d, &["tablesVersion"])? {
+        spec.tables_version = tv;
+    }
+    if let Some(ltv) = dict_opt_u8(d, &["localTablesVersion"])? {
+        spec.local_tables_version = ltv;
+    }
+    if let Some(srt) = dict_opt_u8(d, &["significanceOfReferenceTime"])? {
+        spec.significance_of_reference_time = srt;
+    }
+    if let Some(ps) = dict_opt_u8(d, &["productionStatusOfProcessedData"])? {
+        spec.production_status = ps;
+    }
+    if let Some(topd) = dict_opt_u8(d, &["typeOfProcessedData"])? {
+        spec.type_of_processed_data = topd;
+    } else if let Some(dt) = dict_opt_str(d, &["dataType"])? {
+        spec.type_of_processed_data = match dt.as_str() {
+            "an" => 0,
+            "fc" => 1,
+            "af" => 2,
+            "cf" => 3,
+            "pf" => 4,
+            "em" => 5,
+            "es" => 6,
+            other => reg
+                .grib2_data_type_code(other)
+                .and_then(|c| u8::try_from(c).ok())
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!("unknown GRIB2 dataType '{other}'"))
+                })?,
+        };
+    }
+
+    if let Some(dd) = dict_opt_i64(d, &["dataDate"])? {
+        spec.year = u16::try_from(dd / 10_000)
+            .map_err(|_| PyValueError::new_err(format!("invalid dataDate {dd}")))?;
+        spec.month = u8::try_from((dd / 100) % 100)
+            .map_err(|_| PyValueError::new_err(format!("invalid month in dataDate {dd}")))?;
+        spec.day = u8::try_from(dd % 100)
+            .map_err(|_| PyValueError::new_err(format!("invalid day in dataDate {dd}")))?;
+    } else {
+        if let Some(y) = dict_opt_u16(d, &["year"])? {
+            spec.year = y;
+        }
+        if let Some(m) = dict_opt_u8(d, &["month"])? {
+            spec.month = m;
+        }
+        if let Some(day) = dict_opt_u8(d, &["day"])? {
+            spec.day = day;
+        }
+    }
+    if !(1..=12).contains(&spec.month) || !(1..=31).contains(&spec.day) {
+        return Err(PyValueError::new_err(format!(
+            "invalid calendar date {}-{:02}-{:02}",
+            spec.year, spec.month, spec.day
+        )));
+    }
+
+    if let Some(dt) = dict_opt_i64(d, &["dataTime"])? {
+        let h = dt / 100;
+        let m = dt % 100;
+        if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+            return Err(PyValueError::new_err(format!("invalid dataTime {dt}")));
+        }
+        spec.hour = h as u8;
+        spec.minute = m as u8;
+    } else {
+        if let Some(h) = dict_opt_u8(d, &["hour"])? {
+            spec.hour = h;
+        }
+        if let Some(m) = dict_opt_u8(d, &["minute"])? {
+            spec.minute = m;
+        }
+    }
+    if let Some(s) = dict_opt_u8(d, &["second"])? {
+        spec.second = s;
+    }
+
+    // Parameter & level defaults
+    let short_name = dict_opt_str(d, &["shortName"])?;
+    let param_id = dict_opt_i64(d, &["paramId"])?;
+    let mut type_of_level = dict_opt_str(d, &["typeOfLevel"])?;
+    let mut level_val = dict_opt_f64(d, &["level"])?;
+
+    let explicit_t1 = dict_opt_u8(d, &["typeOfFirstFixedSurface"])?;
+    if explicit_t1.is_none() && type_of_level.is_none() {
+        if let Some(sn) = short_name.as_deref() {
+            match sn {
+                "2t" | "2d" | "2r" | "2sh" => {
+                    type_of_level = Some("heightAboveGround".to_string());
+                    if level_val.is_none() {
+                        level_val = Some(2.0);
+                    }
+                }
+                "10u" | "10v" | "10si" | "10fg" => {
+                    type_of_level = Some("heightAboveGround".to_string());
+                    if level_val.is_none() {
+                        level_val = Some(10.0);
+                    }
+                }
+                "100u" | "100v" => {
+                    type_of_level = Some("heightAboveGround".to_string());
+                    if level_val.is_none() {
+                        level_val = Some(100.0);
+                    }
+                }
+                "msl" => {
+                    type_of_level = Some("meanSea".to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let disc_opt = dict_opt_u8(d, &["discipline"])?;
+    let cat_opt = dict_opt_u8(d, &["parameterCategory"])?;
+    let num_opt = dict_opt_u8(d, &["parameterNumber"])?;
+    if let (Some(disc), Some(cat), Some(num)) = (disc_opt, cat_opt, num_opt) {
+        spec.discipline = disc;
+        spec.parameter_category = cat;
+        spec.parameter_number = num;
+    } else if short_name.is_some() || param_id.is_some() {
+        let looked = reg
+            .lookup_grib2_param(short_name.as_deref(), param_id, type_of_level.as_deref())
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "failed to resolve GRIB2 parameter triplet from shortName={short_name:?}, paramId={param_id:?}, typeOfLevel={type_of_level:?}"
+                ))
+            })?;
+        spec.discipline = disc_opt.unwrap_or(looked.discipline);
+        spec.parameter_category = cat_opt.unwrap_or(looked.parameter_category);
+        spec.parameter_number = num_opt.unwrap_or(looked.parameter_number);
+    } else {
+        spec.discipline = disc_opt.unwrap_or(0);
+        spec.parameter_category = cat_opt.unwrap_or(0);
+        spec.parameter_number = num_opt.unwrap_or(0);
+    }
+
+    // Section 4: generating process, time, surfaces, ensemble, statistical, pv
+    if let Some(tgp) = dict_opt_u8(d, &["typeOfGeneratingProcess"])? {
+        spec.type_of_generating_process = tgp;
+    }
+    if let Some(bp) = dict_opt_u8(d, &["backgroundProcess"])? {
+        spec.background_process = bp;
+    }
+    if let Some(gpi) = dict_opt_u8(d, &["generatingProcessIdentifier"])? {
+        spec.generating_process_identifier = gpi;
+    }
+
+    spec.indicator_of_unit_of_time_range = parse_step_unit_code(d)?;
+    let start_step = dict_opt_i64(d, &["startStep", "forecastTime"])?.unwrap_or(0);
+    let end_step = dict_opt_i64(d, &["endStep"])?;
+    spec.forecast_time = start_step;
+
+    let step_type = dict_opt_str(d, &["stepType"])?;
+    let explicit_stat = dict_opt_u8(d, &["typeOfStatisticalProcessing"])?;
+    let stat_proc = explicit_stat.or_else(|| step_type.as_deref().and_then(step_type_to_stat_proc));
+    if let Some(proc_code) = stat_proc {
+        spec.statistical = Some(StatisticalSpec {
+            type_of_statistical_processing: proc_code,
+            end_step: end_step.unwrap_or(start_step),
+            type_of_time_increment: dict_opt_u8(d, &["typeOfTimeIncrement"])?.unwrap_or(2),
+        });
+    }
+
+    if let Some(num) = dict_opt_u8(d, &["number"])? {
+        let total = dict_opt_u8(d, &["totalNumber"])?.unwrap_or(0);
+        let ens_type =
+            dict_opt_u8(d, &["typeOfEnsembleForecast"])?.unwrap_or(if num == 0 { 0 } else { 3 });
+        spec.ensemble = Some(EnsembleSpec {
+            type_of_ensemble_forecast: ens_type,
+            perturbation_number: num,
+            number_of_forecasts_in_ensemble: total,
+        });
+    }
+
+    if let Some(t1) = explicit_t1 {
+        spec.type_of_first_fixed_surface = t1;
+        let explicit_sf1 = dict_opt_i64(d, &["scaleFactorOfFirstFixedSurface"])?
+            .map(|v| i8::try_from(v).map_err(|_| PyValueError::new_err("scaleFactor1 out of i8")))
+            .transpose()?;
+        let explicit_sv1 = dict_opt_u32(d, &["scaledValueOfFirstFixedSurface"])?;
+        if explicit_sf1.is_some() || explicit_sv1.is_some() {
+            spec.scale_factor_of_first_fixed_surface = explicit_sf1;
+            spec.scaled_value_of_first_fixed_surface = explicit_sv1;
+        } else if let Some(lvl) = level_val {
+            let mult = if t1 == 100 && type_of_level.as_deref() != Some("isobaricInPa") {
+                100.0
+            } else {
+                1.0
+            };
+            let (sf, sv) = encode_surface_level(lvl * mult, t1, spec.production_status)
+                .map_err(encode_err_to_py)?;
+            spec.scale_factor_of_first_fixed_surface = sf;
+            spec.scaled_value_of_first_fixed_surface = sv;
+        }
+    } else {
+        let tol = type_of_level.as_deref().unwrap_or("surface");
+        let (surf, mult) = type_of_level_to_grib2_surface(tol).ok_or_else(|| {
+            PyValueError::new_err(format!("unsupported GRIB2 typeOfLevel '{tol}'"))
+        })?;
+        spec.type_of_first_fixed_surface = surf;
+        let lvl = level_val.unwrap_or(0.0);
+        let (sf, sv) = encode_surface_level(lvl * mult, surf, spec.production_status)
+            .map_err(encode_err_to_py)?;
+        spec.scale_factor_of_first_fixed_surface =
+            dict_opt_i64(d, &["scaleFactorOfFirstFixedSurface"])?
+                .map(|v| {
+                    i8::try_from(v).map_err(|_| PyValueError::new_err("scaleFactor1 out of i8"))
+                })
+                .transpose()?
+                .or(sf);
+        spec.scaled_value_of_first_fixed_surface =
+            dict_opt_u32(d, &["scaledValueOfFirstFixedSurface"])?.or(sv);
+    }
+
+    if let Some(t2) = dict_opt_u8(d, &["typeOfSecondFixedSurface"])? {
+        spec.type_of_second_fixed_surface = t2;
+    }
+    if let Some(sf2) = dict_opt_i64(d, &["scaleFactorOfSecondFixedSurface"])? {
+        spec.scale_factor_of_second_fixed_surface =
+            Some(i8::try_from(sf2).map_err(|_| PyValueError::new_err("scaleFactor2 out of i8"))?);
+    }
+    if let Some(sv2) = dict_opt_u32(d, &["scaledValueOfSecondFixedSurface"])? {
+        spec.scaled_value_of_second_fixed_surface = Some(sv2);
+    }
+
+    if let Some(pv_obj) = dict_opt_item(d, &["pv"])? {
+        let pv_f64 = extract_f64_values(&pv_obj)?;
+        spec.pv = pv_f64.into_iter().map(|v| v as f32).collect();
+    }
+
+    // Section 3: earth shape & grid
+    if let Some(shape) = dict_opt_u8(d, &["shapeOfTheEarth"])? {
+        spec.shape_of_the_earth = shape;
+    }
+    spec.earth_radius_metres = dict_opt_f64(d, &["earthRadiusInMetres"])?;
+
+    let grid_type = dict_opt_str(d, &["gridType"])?.unwrap_or_else(|| "regular_ll".to_string());
+    let i_neg = dict_opt_bool(d, &["iScansNegatively"])?.unwrap_or(false);
+    let j_pos = dict_opt_bool(d, &["jScansPositively"])?.unwrap_or(false);
+    let j_consec = dict_opt_bool(d, &["jPointsAreConsecutive"])?.unwrap_or(false);
+    let alt_row = dict_opt_bool(d, &["alternativeRowScanning"])?.unwrap_or(false);
+    let uv_rel = dict_opt_bool(d, &["uvRelativeToGrid"])?.unwrap_or(false);
+
+    spec.grid = match grid_type.as_str() {
+        "regular_ll" => {
+            let ni = dict_opt_u32(d, &["Ni", "Nx"])?
+                .ok_or_else(|| PyValueError::new_err("regular_ll grid requires 'Ni' or 'Nx'"))?;
+            let nj = dict_opt_u32(d, &["Nj", "Ny"])?
+                .ok_or_else(|| PyValueError::new_err("regular_ll grid requires 'Nj' or 'Ny'"))?;
+            let lat_first =
+                dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err("regular_ll requires 'latitudeOfFirstGridPointInDegrees'")
+                })?;
+            let lat_last =
+                dict_opt_f64(d, &["latitudeOfLastGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err("regular_ll requires 'latitudeOfLastGridPointInDegrees'")
+                })?;
+            let lon_first =
+                dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err(
+                        "regular_ll requires 'longitudeOfFirstGridPointInDegrees'",
+                    )
+                })?;
+            let lon_last =
+                dict_opt_f64(d, &["longitudeOfLastGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err("regular_ll requires 'longitudeOfLastGridPointInDegrees'")
+                })?;
+            let di = dict_opt_f64(d, &["iDirectionIncrementInDegrees"])?;
+            let dj = dict_opt_f64(d, &["jDirectionIncrementInDegrees"])?;
+            GridSpec::RegularLl {
+                ni,
+                nj,
+                lat_first,
+                lat_last,
+                lon_first,
+                lon_last,
+                di,
+                dj,
+                i_scans_negatively: i_neg,
+                j_scans_positively: j_pos,
+                j_points_are_consecutive: j_consec,
+                alternative_row_scanning: alt_row,
+                uv_relative_to_grid: uv_rel,
+            }
+        }
+        "rotated_ll" => {
+            let ni = dict_opt_u32(d, &["Ni", "Nx"])?
+                .ok_or_else(|| PyValueError::new_err("rotated_ll grid requires 'Ni' or 'Nx'"))?;
+            let nj = dict_opt_u32(d, &["Nj", "Ny"])?
+                .ok_or_else(|| PyValueError::new_err("rotated_ll grid requires 'Nj' or 'Ny'"))?;
+            let lat_first =
+                dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err("rotated_ll requires 'latitudeOfFirstGridPointInDegrees'")
+                })?;
+            let lat_last =
+                dict_opt_f64(d, &["latitudeOfLastGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err("rotated_ll requires 'latitudeOfLastGridPointInDegrees'")
+                })?;
+            let lon_first =
+                dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err(
+                        "rotated_ll requires 'longitudeOfFirstGridPointInDegrees'",
+                    )
+                })?;
+            let lon_last =
+                dict_opt_f64(d, &["longitudeOfLastGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err("rotated_ll requires 'longitudeOfLastGridPointInDegrees'")
+                })?;
+            let di = dict_opt_f64(d, &["iDirectionIncrementInDegrees"])?;
+            let dj = dict_opt_f64(d, &["jDirectionIncrementInDegrees"])?;
+            let lat_south_pole =
+                dict_opt_f64(d, &["latitudeOfSouthernPoleInDegrees"])?.unwrap_or(-90.0);
+            let lon_south_pole =
+                dict_opt_f64(d, &["longitudeOfSouthernPoleInDegrees"])?.unwrap_or(0.0);
+            let angle_of_rotation = dict_opt_f64(d, &["angleOfRotationInDegrees"])?.unwrap_or(0.0);
+            GridSpec::RotatedLl {
+                ni,
+                nj,
+                lat_first,
+                lat_last,
+                lon_first,
+                lon_last,
+                di,
+                dj,
+                lat_south_pole,
+                lon_south_pole,
+                angle_of_rotation,
+                i_scans_negatively: i_neg,
+                j_scans_positively: j_pos,
+                j_points_are_consecutive: j_consec,
+                alternative_row_scanning: alt_row,
+                uv_relative_to_grid: uv_rel,
+            }
+        }
+        "regular_gg" => {
+            let ni = dict_opt_u32(d, &["Ni", "Nx"])?
+                .ok_or_else(|| PyValueError::new_err("regular_gg grid requires 'Ni' or 'Nx'"))?;
+            let nj = dict_opt_u32(d, &["Nj", "Ny"])?
+                .ok_or_else(|| PyValueError::new_err("regular_gg grid requires 'Nj' or 'Ny'"))?;
+            let n = dict_opt_u32(d, &["N"])?.unwrap_or(nj / 2);
+            let lat_first = dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees"])?;
+            let lat_last = dict_opt_f64(d, &["latitudeOfLastGridPointInDegrees"])?;
+            let lon_first =
+                dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees"])?.unwrap_or(0.0);
+            let lon_last = dict_opt_f64(d, &["longitudeOfLastGridPointInDegrees"])?;
+            let di = dict_opt_f64(d, &["iDirectionIncrementInDegrees"])?;
+            GridSpec::RegularGg {
+                ni,
+                nj,
+                n,
+                lat_first,
+                lat_last,
+                lon_first,
+                lon_last,
+                di,
+                i_scans_negatively: i_neg,
+                j_scans_positively: j_pos,
+                j_points_are_consecutive: j_consec,
+                alternative_row_scanning: alt_row,
+                uv_relative_to_grid: uv_rel,
+            }
+        }
+        "reduced_gg" => {
+            let pl_obj = dict_opt_item(d, &["pl"])?
+                .ok_or_else(|| PyValueError::new_err("reduced_gg grid requires 'pl' list"))?;
+            let pl_i64: Vec<i64> = pl_obj.extract()?;
+            let mut pl = Vec::with_capacity(pl_i64.len());
+            for v in pl_i64 {
+                pl.push(u16::try_from(v).map_err(|_| {
+                    PyValueError::new_err(format!("reduced_gg pl entry {v} out of u16 range"))
+                })?);
+            }
+            let n = dict_opt_u32(d, &["N"])?.unwrap_or((pl.len() / 2) as u32);
+            let lat_first = dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees"])?;
+            let lat_last = dict_opt_f64(d, &["latitudeOfLastGridPointInDegrees"])?;
+            let lon_first =
+                dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees"])?.unwrap_or(0.0);
+            let lon_last = dict_opt_f64(d, &["longitudeOfLastGridPointInDegrees"])?;
+            GridSpec::ReducedGg {
+                n,
+                pl,
+                lat_first,
+                lat_last,
+                lon_first,
+                lon_last,
+                i_scans_negatively: i_neg,
+                j_scans_positively: j_pos,
+                j_points_are_consecutive: j_consec,
+                alternative_row_scanning: alt_row,
+                uv_relative_to_grid: uv_rel,
+            }
+        }
+        "mercator" => {
+            let ni = dict_opt_u32(d, &["Ni", "Nx"])?
+                .ok_or_else(|| PyValueError::new_err("mercator grid requires 'Ni' or 'Nx'"))?;
+            let nj = dict_opt_u32(d, &["Nj", "Ny"])?
+                .ok_or_else(|| PyValueError::new_err("mercator grid requires 'Nj' or 'Ny'"))?;
+            let lat_first =
+                dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err("mercator requires 'latitudeOfFirstGridPointInDegrees'")
+                })?;
+            let lon_first =
+                dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err("mercator requires 'longitudeOfFirstGridPointInDegrees'")
+                })?;
+            let lat_last =
+                dict_opt_f64(d, &["latitudeOfLastGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err("mercator requires 'latitudeOfLastGridPointInDegrees'")
+                })?;
+            let lon_last =
+                dict_opt_f64(d, &["longitudeOfLastGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err("mercator requires 'longitudeOfLastGridPointInDegrees'")
+                })?;
+            let lad = dict_opt_f64(d, &["LaDInDegrees"])?.unwrap_or(0.0);
+            let orientation_of_grid = dict_opt_f64(
+                d,
+                &[
+                    "orientationOfTheGridInDegrees",
+                    "orientationOfGridInDegrees",
+                ],
+            )?
+            .unwrap_or(0.0);
+            let dx_metres = dict_opt_f64(d, &["DxInMetres", "DiInMetres"])?.ok_or_else(|| {
+                PyValueError::new_err("mercator requires 'DxInMetres' or 'DiInMetres'")
+            })?;
+            let dy_metres = dict_opt_f64(d, &["DyInMetres", "DjInMetres"])?.ok_or_else(|| {
+                PyValueError::new_err("mercator requires 'DyInMetres' or 'DjInMetres'")
+            })?;
+            GridSpec::Mercator {
+                ni,
+                nj,
+                lat_first,
+                lon_first,
+                lat_last,
+                lon_last,
+                lad,
+                orientation_of_grid,
+                dx_metres,
+                dy_metres,
+                i_scans_negatively: i_neg,
+                j_scans_positively: j_pos,
+                j_points_are_consecutive: j_consec,
+                alternative_row_scanning: alt_row,
+                uv_relative_to_grid: uv_rel,
+            }
+        }
+        "polar_stereographic" => {
+            let nx = dict_opt_u32(d, &["Nx", "Ni"])?.ok_or_else(|| {
+                PyValueError::new_err("polar_stereographic grid requires 'Nx' or 'Ni'")
+            })?;
+            let ny = dict_opt_u32(d, &["Ny", "Nj"])?.ok_or_else(|| {
+                PyValueError::new_err("polar_stereographic grid requires 'Ny' or 'Nj'")
+            })?;
+            let lat_first =
+                dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err(
+                        "polar_stereographic requires 'latitudeOfFirstGridPointInDegrees'",
+                    )
+                })?;
+            let lon_first =
+                dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err(
+                        "polar_stereographic requires 'longitudeOfFirstGridPointInDegrees'",
+                    )
+                })?;
+            let lad = dict_opt_f64(d, &["LaDInDegrees"])?.unwrap_or(60.0);
+            let lov = dict_opt_f64(
+                d,
+                &[
+                    "LoVInDegrees",
+                    "orientationOfTheGridInDegrees",
+                    "orientationOfGridInDegrees",
+                ],
+            )?
+            .unwrap_or(0.0);
+            let dx_metres = dict_opt_f64(d, &["DxInMetres", "DiInMetres"])?.ok_or_else(|| {
+                PyValueError::new_err("polar_stereographic requires 'DxInMetres'")
+            })?;
+            let dy_metres = dict_opt_f64(d, &["DyInMetres", "DjInMetres"])?.ok_or_else(|| {
+                PyValueError::new_err("polar_stereographic requires 'DyInMetres'")
+            })?;
+            let south_pole_on_plane =
+                dict_opt_bool(d, &["southPoleOnPlane", "projectionCentreFlag"])?.unwrap_or(false);
+            GridSpec::PolarStereographic {
+                nx,
+                ny,
+                lat_first,
+                lon_first,
+                lad,
+                lov,
+                dx_metres,
+                dy_metres,
+                south_pole_on_plane,
+                i_scans_negatively: i_neg,
+                j_scans_positively: j_pos,
+                j_points_are_consecutive: j_consec,
+                alternative_row_scanning: alt_row,
+                uv_relative_to_grid: uv_rel,
+            }
+        }
+        "lambert" => {
+            let nx = dict_opt_u32(d, &["Nx", "Ni"])?
+                .ok_or_else(|| PyValueError::new_err("lambert grid requires 'Nx' or 'Ni'"))?;
+            let ny = dict_opt_u32(d, &["Ny", "Nj"])?
+                .ok_or_else(|| PyValueError::new_err("lambert grid requires 'Ny' or 'Nj'"))?;
+            let lat_first =
+                dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err("lambert requires 'latitudeOfFirstGridPointInDegrees'")
+                })?;
+            let lon_first =
+                dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees"])?.ok_or_else(|| {
+                    PyValueError::new_err("lambert requires 'longitudeOfFirstGridPointInDegrees'")
+                })?;
+            let lad = dict_opt_f64(d, &["LaDInDegrees"])?.unwrap_or(45.0);
+            let lov = dict_opt_f64(d, &["LoVInDegrees"])?.unwrap_or(0.0);
+            let dx_metres = dict_opt_f64(d, &["DxInMetres", "DiInMetres"])?
+                .ok_or_else(|| PyValueError::new_err("lambert requires 'DxInMetres'"))?;
+            let dy_metres = dict_opt_f64(d, &["DyInMetres", "DjInMetres"])?
+                .ok_or_else(|| PyValueError::new_err("lambert requires 'DyInMetres'"))?;
+            let latin1 = dict_opt_f64(d, &["Latin1InDegrees"])?.unwrap_or(lad);
+            let latin2 = dict_opt_f64(d, &["Latin2InDegrees"])?.unwrap_or(latin1);
+            let lat_south_pole =
+                dict_opt_f64(d, &["latitudeOfSouthernPoleInDegrees"])?.unwrap_or(-90.0);
+            let lon_south_pole =
+                dict_opt_f64(d, &["longitudeOfSouthernPoleInDegrees"])?.unwrap_or(0.0);
+            let south_pole_on_plane =
+                dict_opt_bool(d, &["southPoleOnPlane", "projectionCentreFlag"])?.unwrap_or(false);
+            GridSpec::Lambert {
+                nx,
+                ny,
+                lat_first,
+                lon_first,
+                lad,
+                lov,
+                dx_metres,
+                dy_metres,
+                latin1,
+                latin2,
+                lat_south_pole,
+                lon_south_pole,
+                south_pole_on_plane,
+                i_scans_negatively: i_neg,
+                j_scans_positively: j_pos,
+                j_points_are_consecutive: j_consec,
+                alternative_row_scanning: alt_row,
+                uv_relative_to_grid: uv_rel,
+            }
+        }
+        "sh" => {
+            let j = dict_opt_u32(d, &["J", "pentagonalResolutionParameterJ"])?
+                .ok_or_else(|| PyValueError::new_err("sh grid requires 'J'"))?;
+            let k = dict_opt_u32(d, &["K", "pentagonalResolutionParameterK"])?.unwrap_or(j);
+            let m = dict_opt_u32(d, &["M", "pentagonalResolutionParameterM"])?.unwrap_or(j);
+            GridSpec::SphericalHarmonics { j, k, m }
+        }
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unsupported GRIB2 gridType '{other}'"
+            )));
+        }
+    };
+
+    let (expected, _, _) = spec.grid.expected_points().map_err(encode_err_to_py)?;
+    if expected != n_values {
+        return Err(PyValueError::new_err(format!(
+            "grid point count mismatch: expected {expected} values for gridType='{grid_type}', got {n_values}"
+        )));
+    }
+    Ok(spec)
+}
+
+#[pyfunction]
+#[pyo3(signature = (short_name=None, param_id=None, type_of_level=None))]
+fn lookup_grib2_param<'py>(
+    py: Python<'py>,
+    short_name: Option<&str>,
+    param_id: Option<i64>,
+    type_of_level: Option<&str>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let Some(spec) = Registry::global().lookup_grib2_param(short_name, param_id, type_of_level)
+    else {
+        return Ok(None);
+    };
+    let d = PyDict::new(py);
+    d.set_item("discipline", spec.discipline)?;
+    d.set_item("parameterCategory", spec.parameter_category)?;
+    d.set_item("parameterNumber", spec.parameter_number)?;
+    Ok(Some(d))
+}
+
+#[pyfunction]
+#[pyo3(
+    name = "encode_grib2_message",
+    signature = (values, meta, packing="simple", bits_per_value=16, decimal_scale_factor=0, precision=1, template=None)
+)]
+#[allow(clippy::too_many_arguments)]
+fn encode_grib2_message_py<'py>(
+    py: Python<'py>,
+    values: &Bound<'py, PyAny>,
+    meta: Option<Bound<'py, PyDict>>,
+    packing: &str,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+    precision: u8,
+    template: Option<Vec<u8>>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let vals = extract_f64_values(values)?;
+    let pack_spec = parse_packing_spec(packing, bits_per_value, decimal_scale_factor, precision)?;
+    let bytes = if let Some(tmpl) = template {
+        py.detach(move || encode_from_template(&tmpl, &vals, pack_spec))
+            .map_err(encode_err_to_py)?
+    } else {
+        let spec = parse_grib2_encode_spec(meta.as_ref(), vals.len())?;
+        py.detach(move || encode_grib2_message(&vals, &spec, pack_spec))
+            .map_err(encode_err_to_py)?
+    };
+    Ok(PyBytes::new(py, &bytes))
+}
+
+enum OwnedEncodeJob {
+    FromSpec {
+        values: Vec<f64>,
+        spec: Grib2EncodeSpec,
+        packing: PackingSpec,
+    },
+    FromTemplate {
+        template: Vec<u8>,
+        values: Vec<f64>,
+        packing: PackingSpec,
+    },
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, messages, mode="wb"))]
+fn write_grib2_messages<'py>(
+    py: Python<'py>,
+    path: PathBuf,
+    messages: &Bound<'py, PyAny>,
+    mode: &str,
+) -> PyResult<usize> {
+    let append = match mode {
+        "wb" | "w" => false,
+        "ab" | "a" => true,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unsupported file mode '{other}', expected 'wb' or 'ab'"
+            )));
+        }
+    };
+
+    let mut owned_jobs = Vec::new();
+    for item_res in messages.try_iter()? {
+        let item = item_res?;
+        let tup = item.cast::<PyTuple>().map_err(|_| {
+            PyValueError::new_err(
+                "each message entry must be a 7-tuple (values, meta, packing, bpv, dec_scale, precision, template)",
+            )
+        })?;
+        if tup.len() != 7 {
+            return Err(PyValueError::new_err(format!(
+                "each message entry must have 7 items, got {}",
+                tup.len()
+            )));
+        }
+        let values = extract_f64_values(&tup.get_item(0)?)?;
+        let meta_obj = tup.get_item(1)?;
+        let meta_dict: Option<Bound<'_, PyDict>> = if meta_obj.is_none() {
+            None
+        } else {
+            Some(meta_obj.extract()?)
+        };
+        let packing_str: String = tup.get_item(2)?.extract()?;
+        let bpv: u8 = tup.get_item(3)?.extract()?;
+        let dec_scale: i16 = tup.get_item(4)?.extract()?;
+        let precision: u8 = tup.get_item(5)?.extract()?;
+        let tmpl_obj = tup.get_item(6)?;
+        let template: Option<Vec<u8>> = if tmpl_obj.is_none() {
+            None
+        } else {
+            Some(tmpl_obj.extract()?)
+        };
+
+        let pack_spec = parse_packing_spec(&packing_str, bpv, dec_scale, precision)?;
+        if let Some(tmpl) = template {
+            owned_jobs.push(OwnedEncodeJob::FromTemplate {
+                template: tmpl,
+                values,
+                packing: pack_spec,
+            });
+        } else {
+            let spec = parse_grib2_encode_spec(meta_dict.as_ref(), values.len())?;
+            owned_jobs.push(OwnedEncodeJob::FromSpec {
+                values,
+                spec,
+                packing: pack_spec,
+            });
+        }
+    }
+
+    let path_display = path.display().to_string();
+    let total_bytes = py
+        .detach(move || -> Result<usize, EncodeError> {
+            let jobs: Vec<EncodeJob<'_>> = owned_jobs
+                .iter()
+                .map(|j| match j {
+                    OwnedEncodeJob::FromSpec {
+                        values,
+                        spec,
+                        packing,
+                    } => EncodeJob::FromSpec {
+                        values,
+                        spec,
+                        packing: *packing,
+                    },
+                    OwnedEncodeJob::FromTemplate {
+                        template,
+                        values,
+                        packing,
+                    } => EncodeJob::FromTemplate {
+                        template,
+                        values,
+                        packing: *packing,
+                    },
+                })
+                .collect();
+            let encoded = encode_grib2_batch(&jobs)?;
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(!append)
+                .append(append)
+                .open(&path)
+                .map_err(|source| EncodeError::Io {
+                    path: path_display.clone(),
+                    source,
+                })?;
+            let mut writer = BufWriter::new(file);
+            let mut written = 0usize;
+            for msg in &encoded {
+                writer.write_all(msg).map_err(|source| EncodeError::Io {
+                    path: path_display.clone(),
+                    source,
+                })?;
+                written += msg.len();
+            }
+            writer.flush().map_err(|source| EncodeError::Io {
+                path: path_display.clone(),
+                source,
+            })?;
+            Ok(written)
+        })
+        .map_err(encode_err_to_py)?;
+
+    Ok(total_bytes)
+}
+
 #[pymodule]
 fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -1736,5 +2684,8 @@ fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(registry_info, m)?)?;
     m.add_function(wrap_pyfunction!(probe_file_metadata, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_metadata, m)?)?;
+    m.add_function(wrap_pyfunction!(lookup_grib2_param, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_grib2_message_py, m)?)?;
+    m.add_function(wrap_pyfunction!(write_grib2_messages, m)?)?;
     Ok(())
 }

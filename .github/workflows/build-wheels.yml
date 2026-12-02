@@ -66,7 +66,7 @@ jobs:
                   INTERPS+=("/opt/python/${tag}/bin/python")
                 fi
               done
-              /opt/python/cp312-cp312/bin/maturin build --profile dist --out dist --compatibility pypi -i "${INTERPS[@]}"
+              /opt/python/cp312-cp312/bin/maturin build --profile dist --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
               chmod -R a+rX dist
             '
 
@@ -78,13 +78,54 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip numpy xarray
-          WHL=$(find dist -name '*-cp312-*manylinux*.whl' | head -n 1)
+          python -B - <<'PY'
+          import fnmatch, pathlib, re, zipfile
+          whls = sorted(pathlib.Path("dist").glob("*.whl"))
+          assert whls, "No wheels found in dist/"
+          allow = re.compile(r"^(gribx/[^/]+\.(py|pyi)|gribx/_gribx_rs[^/]*|gribx-[^/]+\.dist-info/.+)$")
+          for whl in whls:
+              assert fnmatch.fnmatch(whl.name, "*manylinux2014_x86_64*.whl"), f"Unexpected wheel tag: {whl.name}"
+              with zipfile.ZipFile(whl) as zf:
+                  for name in zf.namelist():
+                      if name.endswith("/"):
+                          continue
+                      assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
+                      assert not name.endswith((".rs", ".pyc")) and "__pycache__" not in name
+          print(f"Linux wheel allowlist verified ({len(whls)} wheels)")
+          PY
+          WHL=$(find dist -name '*-cp312-*manylinux2014_x86_64*.whl' | head -n 1)
           pip install --no-deps "$WHL"
           SO=$(python -B -c 'import gribx._gribx_rs as m; print(m.__file__)')
           if ldd "$SO" | grep -E "eccodes|openjp2|aec|png"; then
             exit 1
           fi
-          python -B -c "import gribx; print(gribx.__version__, gribx.registry_info())"
+          python -B - <<'PY'
+          import numpy as np, gribx
+          print(gribx.__version__, gribx.registry_info())
+          raw = gribx.encode_grib2_message(
+              np.array([273.15, 280.0, 290.0, 300.0]),
+              {
+                  "shortName": "t",
+                  "typeOfLevel": "surface",
+                  "level": 0,
+                  "gridType": "regular_ll",
+                  "Nx": 2,
+                  "Ny": 2,
+                  "latitudeOfFirstGridPointInDegrees": 10.0,
+                  "latitudeOfLastGridPointInDegrees": 20.0,
+                  "longitudeOfFirstGridPointInDegrees": 20.0,
+                  "longitudeOfLastGridPointInDegrees": 30.0,
+                  "iDirectionIncrementInDegrees": 10.0,
+                  "jDirectionIncrementInDegrees": 10.0,
+                  "jScansPositively": 1,
+                  "dataDate": 20240115,
+                  "dataTime": 0,
+              },
+          )
+          idx = gribx.GribIndex.from_bytes(raw)
+          assert len(idx) == 1
+          np.testing.assert_allclose(idx.decode_one(0), [273.15, 280.0, 290.0, 300.0], atol=0.05)
+          PY
 
       - uses: actions/upload-artifact@v7
         with:
@@ -137,11 +178,51 @@ jobs:
           uv venv --python "$PY312" "$RUNNER_TEMP/smoke-venv"
           uv pip install --python "$RUNNER_TEMP/smoke-venv/bin/python" numpy xarray
           uv pip install --python "$RUNNER_TEMP/smoke-venv/bin/python" --no-deps "$WHL"
+          "$RUNNER_TEMP/smoke-venv/bin/python" -B - <<'PY'
+          import pathlib, re, zipfile
+          whls = sorted(pathlib.Path("dist").glob("*.whl"))
+          assert whls, "No wheels found in dist/"
+          allow = re.compile(r"^(gribx/[^/]+\.(py|pyi)|gribx/_gribx_rs[^/]*|gribx-[^/]+\.dist-info/.+)$")
+          for whl in whls:
+              with zipfile.ZipFile(whl) as zf:
+                  for name in zf.namelist():
+                      if name.endswith("/"):
+                          continue
+                      assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
+                      assert not name.endswith((".rs", ".pyc")) and "__pycache__" not in name
+          print(f"macOS wheel allowlist verified ({len(whls)} wheels)")
+          PY
           SO=$("$RUNNER_TEMP/smoke-venv/bin/python" -B -c 'import gribx._gribx_rs as m; print(m.__file__)')
           if otool -L "$SO" | grep -E "eccodes|openjp2|aec|png"; then
             exit 1
           fi
-          "$RUNNER_TEMP/smoke-venv/bin/python" -B -c "import gribx; print(gribx.__version__, gribx.registry_info())"
+          "$RUNNER_TEMP/smoke-venv/bin/python" -B - <<'PY'
+          import numpy as np, gribx
+          print(gribx.__version__, gribx.registry_info())
+          raw = gribx.encode_grib2_message(
+              np.array([273.15, 280.0, 290.0, 300.0]),
+              {
+                  "shortName": "t",
+                  "typeOfLevel": "surface",
+                  "level": 0,
+                  "gridType": "regular_ll",
+                  "Nx": 2,
+                  "Ny": 2,
+                  "latitudeOfFirstGridPointInDegrees": 10.0,
+                  "latitudeOfLastGridPointInDegrees": 20.0,
+                  "longitudeOfFirstGridPointInDegrees": 20.0,
+                  "longitudeOfLastGridPointInDegrees": 30.0,
+                  "iDirectionIncrementInDegrees": 10.0,
+                  "jDirectionIncrementInDegrees": 10.0,
+                  "jScansPositively": 1,
+                  "dataDate": 20240115,
+                  "dataTime": 0,
+              },
+          )
+          idx = gribx.GribIndex.from_bytes(raw)
+          assert len(idx) == 1
+          np.testing.assert_allclose(idx.decode_one(0), [273.15, 280.0, 290.0, 300.0], atol=0.05)
+          PY
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-macos-${{ matrix.target }}
@@ -183,38 +264,57 @@ jobs:
           uv venv --python "$PY312" "$RUNNER_TEMP/smoke-venv"
           uv pip install --python "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" numpy xarray
           uv pip install --python "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" --no-deps "$WHL"
-          "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" -B -c "import gribx; print(gribx.__version__, gribx.registry_info())"
+          "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" -B - <<'PY'
+          import pathlib, re, zipfile
+          whls = sorted(pathlib.Path("dist").glob("*.whl"))
+          assert whls, "No wheels found in dist/"
+          allow = re.compile(r"^(gribx/[^/]+\.(py|pyi)|gribx/_gribx_rs[^/]*|gribx-[^/]+\.dist-info/.+)$")
+          for whl in whls:
+              with zipfile.ZipFile(whl) as zf:
+                  for name in zf.namelist():
+                      if name.endswith("/"):
+                          continue
+                      assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
+                      assert not name.endswith((".rs", ".pyc")) and "__pycache__" not in name
+          print(f"Windows wheel allowlist verified ({len(whls)} wheels)")
+          PY
+          "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" -B - <<'PY'
+          import numpy as np, gribx
+          print(gribx.__version__, gribx.registry_info())
+          raw = gribx.encode_grib2_message(
+              np.array([273.15, 280.0, 290.0, 300.0]),
+              {
+                  "shortName": "t",
+                  "typeOfLevel": "surface",
+                  "level": 0,
+                  "gridType": "regular_ll",
+                  "Nx": 2,
+                  "Ny": 2,
+                  "latitudeOfFirstGridPointInDegrees": 10.0,
+                  "latitudeOfLastGridPointInDegrees": 20.0,
+                  "longitudeOfFirstGridPointInDegrees": 20.0,
+                  "longitudeOfLastGridPointInDegrees": 30.0,
+                  "iDirectionIncrementInDegrees": 10.0,
+                  "jDirectionIncrementInDegrees": 10.0,
+                  "jScansPositively": 1,
+                  "dataDate": 20240115,
+                  "dataTime": 0,
+              },
+          )
+          idx = gribx.GribIndex.from_bytes(raw)
+          assert len(idx) == 1
+          np.testing.assert_allclose(idx.decode_one(0), [273.15, 280.0, 290.0, 300.0], atol=0.05)
+          PY
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-windows-amd64
           path: dist/*.whl
           if-no-files-found: error
 
-  build_sdist:
-    name: Build sdist
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - uses: PyO3/maturin-action@v1
-        with:
-          command: sdist
-          args: --out dist
-      - uses: actions/upload-artifact@v7
-        with:
-          name: sdist
-          path: dist/*.tar.gz
-          if-no-files-found: error
-
   publish:
     name: Publish release & PyPI
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
-    needs: [build_linux, build_macos, build_windows, build_sdist]
+    needs: [build_linux, build_macos, build_windows]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

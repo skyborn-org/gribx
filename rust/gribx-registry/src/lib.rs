@@ -10,4 +10,6 @@ pub use dispatch::{
     StepValue,
 };
 pub use eval::{FieldLookup, FieldMap, FieldVal};
-pub use loader::{Registry, RegistryError, RegistryInfo};
+pub use loader::{
+    type_of_level_to_grib2_surface, Grib2ParamSpec, Registry, RegistryError, RegistryInfo,
+};

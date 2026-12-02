@@ -1245,4 +1245,65 @@ mod tests {
 
         fs::remove_dir_all(&base_dir).ok();
     }
+
+    #[test]
+    fn test_lookup_grib2_param_roundtrip() {
+        let reg = Registry::global();
+        let cases: &[(&str, Option<&str>, Option<(u8, i64)>, bool)] = &[
+            ("t", Some("isobaricInhPa"), Some((100, 50000)), false),
+            ("u", Some("isobaricInhPa"), Some((100, 50000)), false),
+            ("v", Some("isobaricInhPa"), Some((100, 50000)), false),
+            ("q", Some("isobaricInhPa"), Some((100, 50000)), false),
+            ("z", Some("isobaricInhPa"), Some((100, 50000)), false),
+            ("gh", Some("isobaricInhPa"), Some((100, 50000)), false),
+            ("sp", Some("surface"), Some((1, 0)), false),
+            ("msl", Some("meanSea"), Some((101, 0)), false),
+            ("r", Some("isobaricInhPa"), Some((100, 50000)), false),
+            ("w", Some("isobaricInhPa"), Some((100, 50000)), false),
+            ("vo", Some("isobaricInhPa"), Some((100, 50000)), false),
+            ("d", Some("isobaricInhPa"), Some((100, 50000)), false),
+            ("2t", Some("heightAboveGround"), Some((103, 2)), false),
+            ("10u", Some("heightAboveGround"), Some((103, 10)), false),
+            ("10v", Some("heightAboveGround"), Some((103, 10)), false),
+            ("tp", Some("surface"), Some((1, 0)), true),
+        ];
+        for &(sn, tol, surf, is_accum) in cases {
+            let spec = reg
+                .lookup_grib2_param(Some(sn), None, tol)
+                .unwrap_or_else(|| panic!("lookup failed for {sn} ({tol:?})"));
+            let mut f = Grib2Fields::default();
+            f.centre = 98;
+            f.tables_version = 31;
+            f.discipline = spec.discipline as i64;
+            f.parameter_category = spec.parameter_category as i64;
+            f.parameter_number = spec.parameter_number as i64;
+            if let Some((t1, v1)) = surf {
+                f.type_of_first_fixed_surface = Some(t1 as i64);
+                f.scale_factor_of_first_fixed_surface = Some(0);
+                f.scaled_value_of_first_fixed_surface = Some(v1);
+                f.type_of_second_fixed_surface = Some(255);
+            }
+            if is_accum {
+                f.product_definition_template_number = 8;
+                f.time_ranges.push(Grib2TimeRangeSpec {
+                    type_of_statistical_processing: 1,
+                    type_of_time_increment: 2,
+                    indicator_of_unit_for_time_range: 1,
+                    length_of_time_range: 6,
+                    indicator_of_unit_for_time_increment: 255,
+                    time_increment: 0,
+                });
+            }
+            let r = resolve_grib2(reg, &f);
+            println!(
+                "{sn}: ({}, {}, {}) -> shortName={}, paramId={}",
+                spec.discipline,
+                spec.parameter_category,
+                spec.parameter_number,
+                r.short_name,
+                r.param_id
+            );
+            assert_eq!(r.short_name, sn, "roundtrip mismatch for {sn}");
+        }
+    }
 }

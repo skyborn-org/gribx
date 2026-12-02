@@ -6,14 +6,14 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/gribx-logo.svg" alt="gribx atmospheric cobalt emblem" width="128" height="128" />
+  <img src="docs/assets/gribx-logo.svg" alt="gribx emblem" width="112" height="112" />
 </p>
 
 <h1 align="center">gribx</h1>
 
 <p align="center">
-  <strong>Pure-Rust GRIB1/GRIB2 decoding core, compiled <code>ecCodes 2.50.0</code> registry, and zero-lock <code>xarray</code> backend.</strong><br />
-  <sub>Zero <code>libeccodes</code> runtime dependencies, zero <code>.idx</code> disk sidecars, and wavefront <code>MADV_DONTNEED</code> memory control directly into NumPy arrays.</sub>
+  <strong>Pure-Rust GRIB1/GRIB2 reader and GRIB2 writer for NumPy and xarray.</strong><br />
+  <sub>Zero <code>libeccodes</code> runtime dependencies, zero <code>.idx</code> sidecar files, and bit-exact WMO parity.</sub>
 </p>
 
 <p align="center">
@@ -21,202 +21,108 @@
   <a href="https://github.com/skyborn-org/gribx/actions/workflows/security.yml"><img src="https://github.com/skyborn-org/gribx/actions/workflows/security.yml/badge.svg" alt="Security Audit" /></a>
   <a href="https://github.com/skyborn-org/gribx/actions/workflows/build-wheels.yml"><img src="https://github.com/skyborn-org/gribx/actions/workflows/build-wheels.yml/badge.svg" alt="Build Wheels" /></a>
   <a href="https://gribx.readthedocs.io/en/latest/"><img src="https://img.shields.io/badge/docs-Read_the_Docs-0D4F8B?style=flat-square" alt="docs: Read the Docs" /></a>
-  <img src="https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_Windows-0F172A?style=flat-square" alt="macOS · Linux · Windows" />
-  <img src="https://img.shields.io/badge/ecCodes_GXRG-2.50.0-0D9488?style=flat-square" alt="ecCodes GXRG: 2.50.0" />
+  <img src="https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_Windows-101014?style=flat-square" alt="macOS · Linux · Windows" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-475569?style=flat-square" alt="Apache-2.0" /></a>
 </p>
 
 <p align="center">
   <a href="https://gribx.readthedocs.io/en/latest/">Documentation</a> ·
-  <a href="#why-gribx">Why gribx</a> ·
+  <a href="#highlights">Highlights</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#architecture">Architecture</a> ·
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#supported-templates-and-projections">Supported Formats</a> ·
-  <a href="#contributing">Contributing</a> ·
+  <a href="#supported-formats">Supported Formats</a> ·
   <a href="#license">License</a>
 </p>
 
 ---
 
-<a id="why-gribx"></a>
-## Why gribx
+<a id="highlights"></a>
+## Highlights
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/why-gribx-dark.svg" />
-    <img src="docs/assets/why-gribx.svg" alt="Why gribx: Zero libeccodes Runtime, Zero .idx &amp; Lock-Free, Bit-Exact WMO Parity, Wavefront Low-RSS Control" width="100%" />
-  </picture>
-</p>
-
-- **Zero `libeccodes` runtime dependency**: Ships a ~274 KiB zstd-compressed `ecCodes 2.50.0` concept and code-table registry (`GXRG` v1) compiled directly into a self-contained wheel (`numpy` + `xarray` only).
-- **Zero `.idx` disk files & zero `ECCODES_LOCK`**: Scans GRIB1/GRIB2 sections over read-only `mmap` (`MADV_RANDOM`) and decodes across threads via lock-free Rayon parallelism.
-- **Bit-exact WMO parity**: Verified `max_abs = 0.0` across multi-grid GRIB archives (`465.2 MiB` to `3.63 GiB`) and `cfgrib` / `eccodes` oracle suites.
-- **Wavefront low-RSS memory control**: Streams large multi-thousand-message batches in bounded `48 MiB` wavefronts directly into NumPy buffers and releases consumed `mmap` pages with interior `MADV_DONTNEED`.
-- **Optional `eccodes` escape hatch**: `pip install "gribx[eccodes]"` enables opt-in `fallback="eccodes"` for >24-bit JPEG2000 or exotic templates without compile-time C linkage.
-- **Single-source versioning**: `[workspace.package].version` in `Cargo.toml` drives all four Rust crates, Python wheel metadata (`dynamic = ["version"]` in `pyproject.toml`), and `gribx.__version__`.
+- **Zero `libeccodes` runtime**: Self-contained wheel with embedded WMO parameter tables; depends only on `numpy` and `xarray`.
+- **Zero `.idx` sidecars**: Scans GRIB1/GRIB2 headers directly in memory with lock-free multi-threaded decoding.
+- **Read & write in pure Rust**: Drop-in `xr.open_dataset(..., engine="gribx")`, multi-grid `gribx.open_datasets`, and native GRIB2 export via `gribx.to_grib`.
+- **Bit-exact & low peak RSS**: Verified `max_abs = 0.0` across multi-GiB archives with optional `pip install "gribx[eccodes]"` fallback for >24-bit JPEG2000.
 
 ---
 
 <a id="benchmarks"></a>
 ## Benchmarks
 
-Measured on multi-grid GRIB files (`465 MiB` to `3.63 GiB`, `26-core Intel Xeon Gold 5320`, Linux `x86_64`, `RAYON_NUM_THREADS=26`) comparing `gribx` (zero `.idx` files) against `cfgrib` (cold scan and warm `.idx` cache) and `eccodes` C decode loops:
+Measured on multi-grid GRIB files (`465 MiB` to `3.63 GiB`, 26-core Intel Xeon Gold 5320, Linux `x86_64`, 26 threads):
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks.svg" />
-    <img src="docs/assets/benchmarks.svg" alt="GRIB benchmarks: gribx vs cfgrib wall-clock time and peak RSS" width="100%" />
+    <img src="docs/assets/benchmarks.svg" alt="GRIB benchmarks: gribx vs cfgrib wall-clock time and peak memory" width="100%" />
   </picture>
 </p>
 
-| Read Mode | Size / Msgs | `gribx` | `cfgrib` Cold | `cfgrib` Warm (`.idx`) | Speedup &amp; Peak RSS | `max_abs` |
-| :--- | :---: | ---: | ---: | ---: | :--- | ---: |
-| `open_datasets` | `465.2 MiB` · 549 | **`0.636 s`** (`open 0.500 s`, `decode 0.136 s`) | `13.596 s` | `6.972 s` | **`21.4×` cold / `11.0×` warm** · RSS `1403.9` vs `1403.9 MiB` | **`0.0`** |
-| `5-call sequential open_dataset` | `465.2 MiB` · 549 | **`2.143 s`** (`open 2.021 s`, `decode 0.122 s`) | `10.264 s` | — | **`4.8×` total / `33.6×` decode** · RSS `1164.0` vs `1245.7 MiB` | **`0.0`** |
-| `Raw decode` | `465.2 MiB` · 549 | **`0.090 s`** | `2.012 s` (`eccodes` C loop) | — | **`22.3×` faster** than `eccodes` C loop | **`0.0`** |
-| `open_datasets` | `1.82 GiB` · 2,196 | **`1.469 s`** | `35.887 s` | `17.420 s` | **`24.4×` cold / `11.9×` warm** · RSS `3885.4` vs `4240.8 MiB` | **`0.0`** |
-| `Filtered subset open_dataset` | `1.82 GiB` | **`2.154 s`** | `16.021 s` | — | **`7.4×` cold** | **`0.0`** |
-| `open_datasets` | `3.63 GiB` · 4,392 | **`2.609 s`** (`open 1.722 s`, `decode 0.887 s`) | `99.847 s` | `68.868 s` | **`38.3×` cold / `26.4×` warm** · RSS `7615.9` vs `8233.0 MiB` (`+191.4 MiB` over `7424.4 MiB` array) | **`0.0`** |
-| `Filtered subset open_dataset` | `3.63 GiB` | **`1.063 s`** (`open 0.524 s`, `decode 0.540 s`) | `29.930 s` | — | **`28.1×` cold** · RSS `4179.7` vs `4794.7 MiB` | **`0.0`** |
-
----
-
-<a id="architecture"></a>
-## Architecture
-
-<p align="center">
-  <img src="docs/assets/architecture-pipeline.svg" alt="4-stage pure-Rust GRIB1 and GRIB2 decoding pipeline" width="100%" /><br />
-  <sub><strong>Four-crate pipeline:</strong> <code>mmap (MADV_RANDOM)</code> → <code>GXRG</code> <code>ecCodes 2.50.0</code> registry &amp; hypercube filter → lock-free Rayon SIMD decoders → direct-to-NumPy + wavefront <code>MADV_DONTNEED</code>. (<a href="ARCHITECTURE.md">ARCHITECTURE.md</a>)</sub>
-</p>
+| Mode & Size | `gribx` | `cfgrib` Cold | `cfgrib` Warm (`.idx`) | Peak RSS | Speedup |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `open_datasets` · `3.63 GiB` (4,392 msgs) | **`2.61 s`** | `99.85 s` | `68.87 s` | `7.4 vs 8.0 GiB` | **`38.3×`** |
+| `open_datasets` · `1.82 GiB` (2,196 msgs) | **`1.47 s`** | `35.89 s` | `17.42 s` | `3.8 vs 4.1 GiB` | **`24.4×`** |
+| `open_datasets` · `465 MiB` (549 msgs) | **`0.64 s`** | `13.60 s` | `6.97 s` | `1.1 vs 1.2 GiB` | **`21.4×`** |
+| `Raw decode` · `465 MiB` (549 msgs) | **`0.09 s`** | `2.01 s` | — | `max_abs = 0.0` | **`22.3×`** |
 
 ---
 
 <a id="quick-start"></a>
 ## Quick Start
 
-### Installation
-
 ```bash
-# Pure-Rust wheel (zero libeccodes; depends only on numpy and xarray)
 pip install gribx
-
-# Optional runtime fallback for >24-bit JPEG2000 or exotic packing templates
-pip install "gribx[eccodes]"
 ```
 
-### 1. Drop-In `xarray` Engine
+### Read (`xarray` & Multi-Grid)
 
 ```python
+import gribx
 import xarray as xr
 
+# Drop-in xarray engine
 ds = xr.open_dataset(
     "forecast_levels.grib",
     engine="gribx",
     backend_kwargs={"filter_by_keys": {"typeOfLevel": "isobaricInhPa"}},
 )
-field = ds["t"].load()
-```
 
-### 2. Multi-Grid `open_datasets` (Spectral + Reduced Gaussian)
-
-```python
-import gribx
-
-# Reuses a single mmap GribIndex across all paramId & gridType hypercubes
+# Multi-grid split across mixed grid types and vertical coordinates
 datasets = gribx.open_datasets("multi_grid.grib")
-for ds in datasets:
-    print(list(ds.data_vars), ds.dims)
-
-# Selective filtering on multi-GiB GRIB archives
-subset_sets = gribx.open_datasets(
-    "archive_3.63GiB.grib",
-    backend_kwargs={"filter_by_keys": {"typeOfLevel": "hybrid"}},
-)
 ```
 
-### 3. Low-Level `GribIndex.open` &amp; `decode_batch`
+### Write GRIB2 (`gribx.to_grib`)
 
 ```python
 import gribx
 
-idx = gribx.GribIndex.open("sample.grib", read_pv=True)
-hybrid_indices = [
-    i for i, meta in enumerate(idx.metadata())
-    if meta["typeOfLevel"] == "hybrid"
-]
-# Lock-free Rayon wavefront decode directly into a contiguous NumPy ndarray
-slab = idx.decode_batch(hybrid_indices, dtype="float32")
-coords = idx.grid_coordinates(hybrid_indices[0])
+# Pure-Rust GRIB2 encoding (packing: "simple", "ieee", or "png")
+gribx.to_grib(ds, "output.grib2", packing="simple", bits_per_value=16)
 ```
 
-### 4. Custom Definitions, Corrupted Recovery &amp; Opt-In `eccodes` Fallback
-
-```python
-import gribx
-import xarray as xr
-
-# Skip truncated/corrupted frames at the Rust scanner level
-idx = gribx.GribIndex.open("stream.grib2", skip_corrupted=True)
-print("Skipped offsets:", idx.skipped_offsets)
-
-# Overlay custom ecCodes definitions and opt into fallback="eccodes" for bpv > 24 J2K
-ds = xr.open_dataset(
-    "custom_center.grib2",
-    engine="gribx",
-    backend_kwargs={
-        "definitions_path": ["./local_defs"],
-        "prefer_local": True,
-        "errors": "ignore",
-        "fallback": "eccodes",
-    },
-)
-```
+For full API reference, low-level batch decoding, and custom table overlays, see the [Documentation on Read the Docs](https://gribx.readthedocs.io/en/latest/).
 
 ---
 
-<a id="supported-templates-and-projections"></a>
-## Supported Templates &amp; Projections
+## Architecture
 
-### Packing Templates
+<p align="center">
+  <img src="docs/assets/architecture-pipeline.svg" alt="Pure-Rust GRIB1 and GRIB2 decoding pipeline" width="100%" /><br />
+  <sub>Pure-Rust memory-mapped scanning, WMO metadata resolution, parallel template codecs, and direct-to-NumPy output.</sub>
+</p>
 
-| Edition | Template / Packing Type | Engine | Notes |
-| :--- | :--- | :--- | :--- |
-| **GRIB1** | `grid_simple`, `grid_ieee`, `data_dummy_field` | Pure Rust | Bit-exact IEEE-32/64 &amp; IBM float conversion |
-| **GRIB1** | All 4 `grid_second_order*` variants (`general`, `row_by_row`, `constant_width`, `general_grib1`) | Pure Rust | Full boustrophedonic &amp; spatial-differencing support |
-| **GRIB1** | `spectral_simple`, `spectral_complex` | Pure Rust | Triangular truncation with Laplacian scaling |
-| **GRIB2** | `5.0` Simple, `5.2` Complex, `5.3` Complex + Spatial Differencing, `5.4` IEEE Float | Pure Rust | Direct bitstream &amp; group unpacking |
-| **GRIB2** | `5.40` JPEG2000 | Pure Rust (`hayro-jpeg2000`) | Supports `bits_per_value <= 24`; raises `PrecisionLimitError` for `bpv > 24` (Pitfall #6 guard) unless `fallback="eccodes"` |
-| **GRIB2** | `5.41` PNG, `5.42` CCSDS / AEC | Pure Rust (`png`, `rust-aec`) | Zero C `libpng` or `libaec` linkage |
-| **GRIB2** | `5.50` Spectral Simple, `5.51` Spectral Complex | Pure Rust | Full ECMWF `FullPos` spherical harmonics support |
+---
 
-### Grid Projections (`gridType`)
+<a id="supported-formats"></a>
+## Supported Formats
 
-| `gridType` | Geometry &amp; Coordinate Expansion |
+| Category | Coverage |
 | :--- | :--- |
-| `regular_ll`, `reduced_ll` | Regular and quasi-regular latitude/longitude grids with `pl` support |
-| `regular_gg`, `reduced_gg` | Regular and reduced Gaussian grids (e.g., ECMWF `N320`, `O1280`) |
-| `rotated_*` | `rotated_ll`, `rotated_gg`, `reduced_rotated_gg`, `stretched_rotated_*` |
-| `lambert` | Lambert conformal conic (`GRIB1` DRT 3 / `GRIB2` GDT 30) |
-| `mercator` | Mercator projection (`GRIB1` DRT 1 / `GRIB2` GDT 10) |
-| `polar_stereographic` | North &amp; South polar stereographic (`GRIB1` DRT 5 / `GRIB2` GDT 20) |
-| `sh` | Spherical harmonics (`J`, `K`, `M` truncation parameters) |
-
----
-
-<a id="contributing"></a>
-## Contributing &amp; Development
-
-On macOS, build and test inside a zero-SSD-write RAM disk via [`tools/with_ramdisk.sh`](tools/with_ramdisk.sh):
-
-```bash
-./tools/with_ramdisk.sh python3 -B tools/update_eccodes_defs.py --tag 2.50.0
-./tools/with_ramdisk.sh cargo test --profile fast-test --workspace --exclude gribx-py
-./tools/with_ramdisk.sh maturin build --release
-```
-
-See [`CONTRIBUTING.md`](CONTRIBUTING.md), [`ARCHITECTURE.md`](ARCHITECTURE.md), and [`SECURITY.md`](SECURITY.md) for lint/test gates, single-source Cargo versioning rules, and private vulnerability reporting.
+| **GRIB1 Read** | `grid_simple`, `grid_ieee`, all 4 `grid_second_order*` variants, `spectral_simple`, `spectral_complex` |
+| **GRIB2 Read** | `5.0` Simple, `5.2` Complex, `5.3` Spatial Diff, `5.4` IEEE, `5.40` JPEG2000 (`<=24b`), `5.41` PNG, `5.42` CCSDS/AEC, `5.50`/`5.51` Spectral |
+| **GRIB2 Write** | `simple`, `ieee`, and `png` packing via `gribx.to_grib` / `encode_grib2` |
+| **Projections** | `regular_ll`, `reduced_ll`, `regular_gg`, `reduced_gg`, `rotated_*`, `lambert`, `mercator`, `polar_stereographic`, `sh` |
 
 ---
 
