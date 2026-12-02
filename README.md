@@ -51,7 +51,7 @@
 
 - **Zero `libeccodes` runtime dependency**: Ships a ~274 KiB zstd-compressed `ecCodes 2.50.0` concept and code-table registry (`GXRG` v1) compiled directly into a self-contained wheel (`numpy` + `xarray` only).
 - **Zero `.idx` disk files & zero `ECCODES_LOCK`**: Scans GRIB1/GRIB2 sections over read-only `mmap` (`MADV_RANDOM`) and decodes across threads via lock-free Rayon parallelism.
-- **Bit-exact WMO parity**: Verified `max_abs = 0.0` across real ERA5 L137 archives (`465.2 MiB` to `3.63 GiB`) and `cfgrib` / `eccodes` oracle suites.
+- **Bit-exact WMO parity**: Verified `max_abs = 0.0` across multi-grid GRIB archives (`465.2 MiB` to `3.63 GiB`) and `cfgrib` / `eccodes` oracle suites.
 - **Wavefront low-RSS memory control**: Streams large multi-thousand-message batches in bounded `48 MiB` wavefronts directly into NumPy buffers and releases consumed `mmap` pages with interior `MADV_DONTNEED`.
 - **Optional `eccodes` escape hatch**: `pip install "gribx[eccodes]"` enables opt-in `fallback="eccodes"` for >24-bit JPEG2000 or exotic templates without compile-time C linkage.
 - **Single-source versioning**: `[workspace.package].version` in `Cargo.toml` drives all four Rust crates, Python wheel metadata (`dynamic = ["version"]` in `pyproject.toml`), and `gribx.__version__`.
@@ -59,27 +59,27 @@
 ---
 
 <a id="benchmarks"></a>
-## Verified ERA5 L137 Benchmarks
+## Benchmarks
 
-Measured on real ERA5 full 137-model-level (`L137`) files (`26-core Intel Xeon Gold 5320`, Linux `x86_64`, `RAYON_NUM_THREADS=26`) comparing `gribx` (zero `.idx` files) against `cfgrib` (cold scan and warm `.idx` cache) and `eccodes` C decode loops:
+Measured on multi-grid GRIB files (`465 MiB` to `3.63 GiB`, `26-core Intel Xeon Gold 5320`, Linux `x86_64`, `RAYON_NUM_THREADS=26`) comparing `gribx` (zero `.idx` files) against `cfgrib` (cold scan and warm `.idx` cache) and `eccodes` C decode loops:
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-era5-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks-era5.svg" />
-    <img src="docs/assets/benchmarks-era5.svg" alt="ERA5 L137 benchmarks: gribx vs cfgrib wall-clock time and peak RSS" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks.svg" />
+    <img src="docs/assets/benchmarks.svg" alt="GRIB benchmarks: gribx vs cfgrib wall-clock time and peak RSS" width="100%" />
   </picture>
 </p>
 
-| Workload (`ERA5 L137`) | Size / Msgs | `gribx` | `cfgrib` Cold | `cfgrib` Warm (`.idx`) | Speedup &amp; Peak RSS | `max_abs` |
+| Read Mode | Size / Msgs | `gribx` | `cfgrib` Cold | `cfgrib` Warm (`.idx`) | Speedup &amp; Peak RSS | `max_abs` |
 | :--- | :---: | ---: | ---: | ---: | :--- | ---: |
-| `open_datasets` (1h, `read_keys=["pv"]`) | `465.2 MiB` · 549 | **`0.636 s`** (`open 0.500 s`, `decode 0.136 s`) | `13.596 s` | `6.972 s` | **`21.4×` cold / `11.0×` warm** · RSS `1403.9` vs `1403.9 MiB` | **`0.0`** |
-| `FullPos` 5-call `open_dataset` (`vo, d, t, lnsp, q`) | `465.2 MiB` · 549 | **`2.143 s`** (`open 2.021 s`, `decode 0.122 s`) | `10.264 s` | — | **`4.8×` total / `33.6×` decode** · RSS `1164.0` vs `1245.7 MiB` | **`0.0`** |
-| Raw decode (1h) | `465.2 MiB` · 549 | **`0.090 s`** | `2.012 s` (`eccodes` C loop) | — | **`22.3×` faster** than `eccodes` C loop | **`0.0`** |
-| `open_datasets` (4h) | `1.82 GiB` · 2,196 | **`1.469 s`** | `35.887 s` | `17.420 s` | **`24.4×` cold / `11.9×` warm** · RSS `3885.4` vs `4240.8 MiB` | **`0.0`** |
-| Selective `t + q` (4h) | `1.82 GiB` | **`2.154 s`** | `16.021 s` | — | **`7.4×` cold** | **`0.0`** |
-| `open_datasets` (8h) | `3.63 GiB` · 4,392 | **`2.609 s`** (`open 1.722 s`, `decode 0.887 s`) | `99.847 s` | `68.868 s` | **`38.3×` cold / `26.4×` warm** · RSS `7615.9` vs `8233.0 MiB` (`+191.4 MiB` over `7424.4 MiB` array) | **`0.0`** |
-| Selective `t + q` (8h) | `3.63 GiB` | **`1.063 s`** (`open 0.524 s`, `decode 0.540 s`) | `29.930 s` | — | **`28.1×` cold** · RSS `4179.7` vs `4794.7 MiB` | **`0.0`** |
+| `open_datasets` | `465.2 MiB` · 549 | **`0.636 s`** (`open 0.500 s`, `decode 0.136 s`) | `13.596 s` | `6.972 s` | **`21.4×` cold / `11.0×` warm** · RSS `1403.9` vs `1403.9 MiB` | **`0.0`** |
+| `5-call sequential open_dataset` | `465.2 MiB` · 549 | **`2.143 s`** (`open 2.021 s`, `decode 0.122 s`) | `10.264 s` | — | **`4.8×` total / `33.6×` decode** · RSS `1164.0` vs `1245.7 MiB` | **`0.0`** |
+| `Raw decode` | `465.2 MiB` · 549 | **`0.090 s`** | `2.012 s` (`eccodes` C loop) | — | **`22.3×` faster** than `eccodes` C loop | **`0.0`** |
+| `open_datasets` | `1.82 GiB` · 2,196 | **`1.469 s`** | `35.887 s` | `17.420 s` | **`24.4×` cold / `11.9×` warm** · RSS `3885.4` vs `4240.8 MiB` | **`0.0`** |
+| `Filtered subset open_dataset` | `1.82 GiB` | **`2.154 s`** | `16.021 s` | — | **`7.4×` cold** | **`0.0`** |
+| `open_datasets` | `3.63 GiB` · 4,392 | **`2.609 s`** (`open 1.722 s`, `decode 0.887 s`) | `99.847 s` | `68.868 s` | **`38.3×` cold / `26.4×` warm** · RSS `7615.9` vs `8233.0 MiB` (`+191.4 MiB` over `7424.4 MiB` array) | **`0.0`** |
+| `Filtered subset open_dataset` | `3.63 GiB` | **`1.063 s`** (`open 0.524 s`, `decode 0.540 s`) | `29.930 s` | — | **`28.1×` cold** · RSS `4179.7` vs `4794.7 MiB` | **`0.0`** |
 
 ---
 
@@ -112,27 +112,27 @@ pip install "gribx[eccodes]"
 import xarray as xr
 
 ds = xr.open_dataset(
-    "era5_levels.grib",
+    "forecast_levels.grib",
     engine="gribx",
     backend_kwargs={"filter_by_keys": {"typeOfLevel": "isobaricInhPa"}},
 )
-temp = ds["t"].load()
+field = ds["t"].load()
 ```
 
-### 2. Multi-Grid `open_datasets` &amp; `FullPos` (Spectral + Reduced Gaussian N320)
+### 2. Multi-Grid `open_datasets` (Spectral + Reduced Gaussian)
 
 ```python
 import gribx
 
 # Reuses a single mmap GribIndex across all paramId & gridType hypercubes
-datasets = gribx.open_datasets("fc_fullpos_l137.grib")
+datasets = gribx.open_datasets("multi_grid.grib")
 for ds in datasets:
     print(list(ds.data_vars), ds.dims)
 
-# Selective filtering on multi-GiB ERA5 L137 files
-tq_sets = gribx.open_datasets(
-    "era5_8h_3.63GiB.grib",
-    backend_kwargs={"filter_by_keys": {"shortName": ["t", "q"]}},
+# Selective filtering on multi-GiB GRIB archives
+subset_sets = gribx.open_datasets(
+    "archive_3.63GiB.grib",
+    backend_kwargs={"filter_by_keys": {"typeOfLevel": "hybrid"}},
 )
 ```
 
@@ -141,14 +141,14 @@ tq_sets = gribx.open_datasets(
 ```python
 import gribx
 
-idx = gribx.GribIndex.open("era5_1h.grib", read_pv=True)
-t_indices = [
+idx = gribx.GribIndex.open("sample.grib", read_pv=True)
+hybrid_indices = [
     i for i, meta in enumerate(idx.metadata())
-    if meta["shortName"] == "t" and meta["typeOfLevel"] == "hybrid"
+    if meta["typeOfLevel"] == "hybrid"
 ]
 # Lock-free Rayon wavefront decode directly into a contiguous NumPy ndarray
-slab = idx.decode_batch(t_indices, dtype="float32")
-coords = idx.grid_coordinates(t_indices[0])
+slab = idx.decode_batch(hybrid_indices, dtype="float32")
+coords = idx.grid_coordinates(hybrid_indices[0])
 ```
 
 ### 4. Custom Definitions, Corrupted Recovery &amp; Opt-In `eccodes` Fallback

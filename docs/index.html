@@ -94,7 +94,7 @@
           <div class="stage-bar">
             <div class="stage-presets" role="tablist" aria-label="Hero preview presets">
               <button type="button" class="stage-preset-btn is-active" role="tab" aria-selected="true" data-stage="xarray" data-i18n="stage.p1">xarray Engine</button>
-              <button type="button" class="stage-preset-btn" role="tab" aria-selected="false" data-stage="fullpos" data-i18n="stage.p2">FullPos N320+SH</button>
+              <button type="button" class="stage-preset-btn" role="tab" aria-selected="false" data-stage="fullpos" data-i18n="stage.p2">Multi-Grid N320+SH</button>
               <button type="button" class="stage-preset-btn" role="tab" aria-selected="false" data-stage="batch" data-i18n="stage.p3">GribIndex Batch</button>
               <button type="button" class="stage-preset-btn" role="tab" aria-selected="false" data-stage="fallback" data-i18n="stage.p4">Fallback &amp; Recovery</button>
             </div>
@@ -143,7 +143,7 @@
           <article class="hairline-cell">
             <span class="cell-num">03</span>
             <h3 class="cell-title" data-i18n="cell.c3Title">Bit-Exact WMO Parity</h3>
-            <p class="cell-desc" data-i18n="cell.c3Desc">Verified max_abs = 0.0 across 3.63 GiB ERA5 L137 fields, GRIB1 second-order variants, CCSDS/AEC, PNG, JPEG2000, and spherical harmonics.</p>
+            <p class="cell-desc" data-i18n="cell.c3Desc">Verified max_abs = 0.0 across 3.63 GiB multi-grid GRIB archives, GRIB1 second-order variants, CCSDS/AEC, PNG, JPEG2000, and spherical harmonics.</p>
           </article>
           <article class="hairline-cell">
             <span class="cell-num">04</span>
@@ -301,7 +301,7 @@
         <div class="ref-tabs-wrap">
           <div id="underline-tabs" class="underline-tabs" role="tablist" aria-label="Quick Start workflows">
             <button type="button" class="u-tab" role="tab" aria-selected="true" data-tab="xarray" data-i18n="rtab.xarray">xarray Engine</button>
-            <button type="button" class="u-tab" role="tab" aria-selected="false" data-tab="fullpos" data-i18n="rtab.fullpos">FullPos N320+SH</button>
+            <button type="button" class="u-tab" role="tab" aria-selected="false" data-tab="fullpos" data-i18n="rtab.fullpos">Multi-Grid N320+SH</button>
             <button type="button" class="u-tab" role="tab" aria-selected="false" data-tab="batch" data-i18n="rtab.batch">GribIndex Batch</button>
             <button type="button" class="u-tab" role="tab" aria-selected="false" data-tab="fallback" data-i18n="rtab.fallback">Fallback &amp; Overlays</button>
             <div id="u-tab-indicator" class="u-tab-indicator" aria-hidden="true"></div>
@@ -355,28 +355,28 @@ pip install "gribx[eccodes]"
       </div>
     </section>
 
-    <!-- 04 / Verified ERA5 L137 Benchmarks -->
+    <!-- 04 / Benchmarks -->
     <section id="benchmarks" class="section reveal">
       <div class="container">
         <div class="section-header">
           <div>
-            <span class="section-kicker" data-i18n="bench.kicker">04 / Verified Benchmarks</span>
-            <h2 class="section-title" data-i18n="bench.title">ERA5 L137 Benchmarks (465 MiB → 3.63 GiB).</h2>
+            <span class="section-kicker" data-i18n="bench.kicker">04 / Benchmarks</span>
+            <h2 class="section-title" data-i18n="bench.title">Multi-Grid GRIB Benchmarks (465 MiB → 3.63 GiB).</h2>
           </div>
           <p class="section-lead" data-i18n="bench.lead">
-            Measured on real ERA5 model-level GRIB files comparing gribx against cfgrib (cold/warm .idx) and eccodes C loops.
+            Measured on multi-grid GRIB files (465 MiB to 3.63 GiB) comparing gribx against cfgrib (cold/warm .idx) and eccodes C loops.
           </p>
         </div>
 
-        <div class="bench-strip" aria-label="ERA5 L137 benchmark highlights">
+        <div class="bench-strip" aria-label="GRIB benchmark highlights">
           <div class="bench-stat">
             <span class="bench-stat-val">38.3×</span>
             <span class="bench-stat-label" data-i18n="bstat.s1Label">Peak open_datasets Speedup</span>
-            <span class="bench-stat-sub" data-i18n="bstat.s1Sub">2.609 s vs cfgrib cold 99.847 s (8h, 3.63 GiB)</span>
+            <span class="bench-stat-sub" data-i18n="bstat.s1Sub">2.609 s vs cfgrib cold 99.847 s (3.63 GiB GRIB)</span>
           </div>
           <div class="bench-stat">
             <span class="bench-stat-val">33.6×</span>
-            <span class="bench-stat-label" data-i18n="bstat.s2Label">FullPos Decode Speedup</span>
+            <span class="bench-stat-label" data-i18n="bstat.s2Label">Sequential Decode Speedup</span>
             <span class="bench-stat-sub" data-i18n="bstat.s2Sub">0.122 s vs cfgrib 4.116 s (raw C loop 22.3×)</span>
           </div>
           <div class="bench-stat">
@@ -387,14 +387,14 @@ pip install "gribx[eccodes]"
           <div class="bench-stat">
             <span class="bench-stat-val">0.0</span>
             <span class="bench-stat-label" data-i18n="bstat.s4Label">Max Absolute Error</span>
-            <span class="bench-stat-sub" data-i18n="bstat.s4Sub">Bit-exact parity across every tested variable</span>
+            <span class="bench-stat-sub" data-i18n="bstat.s4Sub">Bit-exact parity across every tested field</span>
           </div>
         </div>
-        <p class="bench-note" data-i18n="bench.note">Hardware: 26-core Intel Xeon Gold 5320 (Linux x86_64, RAYON_NUM_THREADS=26) · Dataset: ERA5 L137 full model levels (1h = 549 msgs, 4h = 2,196 msgs, 8h = 4,392 msgs). Zero .idx files created by gribx.</p>
+        <p class="bench-note" data-i18n="bench.note">Hardware: 26-core Intel Xeon Gold 5320 (Linux x86_64, RAYON_NUM_THREADS=26) · Files: 465.2 MiB (549 msgs), 1.82 GiB (2,196 msgs), 3.63 GiB (4,392 msgs). Zero .idx files created by gribx.</p>
 
         <figure class="plate-card" style="margin: 0 0 24px;">
           <div class="plate-frame">
-            <img id="bench-plate" src="assets/benchmarks-era5.svg" alt="ERA5 L137 benchmarks: gribx vs cfgrib wall-clock time and peak RSS" width="960" loading="lazy" />
+            <img id="bench-plate" src="assets/benchmarks.svg" alt="GRIB benchmarks: gribx vs cfgrib wall-clock time and peak RSS" width="960" loading="lazy" />
           </div>
         </figure>
 
@@ -402,7 +402,7 @@ pip install "gribx[eccodes]"
           <table class="cmp-table">
             <thead>
               <tr>
-                <th data-i18n="btab.workload">ERA5 L137 Workload</th>
+                <th data-i18n="btab.workload">Read Mode &amp; File Size</th>
                 <th class="col-gribx" data-i18n="btab.gribx">gribx (zero .idx)</th>
                 <th data-i18n="btab.cold">cfgrib (cold)</th>
                 <th data-i18n="btab.warm">cfgrib (warm .idx)</th>
@@ -412,7 +412,7 @@ pip install "gribx[eccodes]"
             </thead>
             <tbody>
               <tr>
-                <td>1h · <code>465.2 MiB</code> (549 msgs) · <code>open_datasets</code> (<code>pv</code>)</td>
+                <td><code>465.2 MiB</code> (549 msgs) · <code>open_datasets</code></td>
                 <td class="col-gribx num-cell">0.636 s (open 0.500 s, decode 0.136 s)</td>
                 <td class="num-cell">13.596 s</td>
                 <td class="num-cell">6.972 s</td>
@@ -420,7 +420,7 @@ pip install "gribx[eccodes]"
                 <td class="num-cell mark-yes">0.0</td>
               </tr>
               <tr>
-                <td>1h · <code>465.2 MiB</code> · <code>FullPos</code> 5-call <code>open_dataset</code> (<code>vo,d,t,lnsp,q</code>)</td>
+                <td><code>465.2 MiB</code> (549 msgs) · 5-call sequential <code>open_dataset</code></td>
                 <td class="col-gribx num-cell">2.143 s (open 2.021 s, decode 0.122 s)</td>
                 <td class="num-cell">10.264 s</td>
                 <td class="num-cell">—</td>
@@ -428,7 +428,7 @@ pip install "gribx[eccodes]"
                 <td class="num-cell mark-yes">0.0</td>
               </tr>
               <tr>
-                <td>1h · <code>465.2 MiB</code> (549 msgs) · Raw decode</td>
+                <td><code>465.2 MiB</code> (549 msgs) · Raw decode</td>
                 <td class="col-gribx num-cell">0.090 s</td>
                 <td class="num-cell">2.012 s (eccodes C)</td>
                 <td class="num-cell">—</td>
@@ -436,7 +436,7 @@ pip install "gribx[eccodes]"
                 <td class="num-cell mark-yes">0.0</td>
               </tr>
               <tr>
-                <td>4h · <code>1.82 GiB</code> (2,196 msgs) · <code>open_datasets</code></td>
+                <td><code>1.82 GiB</code> (2,196 msgs) · <code>open_datasets</code></td>
                 <td class="col-gribx num-cell">1.469 s</td>
                 <td class="num-cell">35.887 s</td>
                 <td class="num-cell">17.420 s</td>
@@ -444,7 +444,7 @@ pip install "gribx[eccodes]"
                 <td class="num-cell mark-yes">0.0</td>
               </tr>
               <tr>
-                <td>4h · <code>1.82 GiB</code> · Selective <code>t + q</code></td>
+                <td><code>1.82 GiB</code> · Filtered subset <code>open_dataset</code></td>
                 <td class="col-gribx num-cell">2.154 s</td>
                 <td class="num-cell">16.021 s</td>
                 <td class="num-cell">—</td>
@@ -452,7 +452,7 @@ pip install "gribx[eccodes]"
                 <td class="num-cell mark-yes">0.0</td>
               </tr>
               <tr>
-                <td>8h · <code>3.63 GiB</code> (4,392 msgs) · <code>open_datasets</code></td>
+                <td><code>3.63 GiB</code> (4,392 msgs) · <code>open_datasets</code></td>
                 <td class="col-gribx num-cell">2.609 s (open 1.722 s, decode 0.887 s)</td>
                 <td class="num-cell">99.847 s</td>
                 <td class="num-cell">68.868 s</td>
@@ -460,7 +460,7 @@ pip install "gribx[eccodes]"
                 <td class="num-cell mark-yes">0.0</td>
               </tr>
               <tr>
-                <td>8h · <code>3.63 GiB</code> · Selective <code>t + q</code></td>
+                <td><code>3.63 GiB</code> · Filtered subset <code>open_dataset</code></td>
                 <td class="col-gribx num-cell">1.063 s (open 0.524 s, decode 0.540 s)</td>
                 <td class="num-cell">29.930 s</td>
                 <td class="num-cell">—</td>
