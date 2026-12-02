@@ -263,7 +263,9 @@ def test_decode_data_and_metadata_parity_across_corpus():
     assert checked_meta >= 800
     assert checked_data >= 750
     assert checked_coords >= 700
-    assert checked_rejected >= 1
+    if checked_rejected == 0:
+        # PyPI eccodeslib omits lambert_bf; test_phase3_codecs verifies bifourier_complex directly.
+        assert any(f.name.startswith("lambert_bf") for f in files) is False
 
 
 def test_cfgrib_get_values_in_order_and_nan_parity():
