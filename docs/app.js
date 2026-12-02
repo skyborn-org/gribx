@@ -67,7 +67,7 @@
       'inst.fb': 'Opt-in per dataset when encountering <code>PrecisionLimitError</code> (<code>bpv &gt; 24</code>) or unsupported experimental templates.',
       'inst.ver': '<code>[workspace.package].version</code> in <code>Cargo.toml</code> drives all 4 crates, wheel metadata, and <code>gribx.__version__</code>.',
       'bench.kicker': '04 / Verified Benchmarks',
-      'bench.title': 'ERA5 L137 on compute14 (465 MiB → 3.63 GiB).',
+      'bench.title': 'ERA5 L137 Benchmarks (465 MiB → 3.63 GiB).',
       'bench.lead': 'Measured on real ERA5 model-level GRIB files comparing gribx against cfgrib (cold/warm .idx) and eccodes C loops.',
       'bstat.s1Label': 'Peak open_datasets Speedup',
       'bstat.s1Sub': '2.609 s vs cfgrib cold 99.847 s (8h, 3.63 GiB)',
@@ -77,7 +77,7 @@
       'bstat.s3Sub': '7615.9 MiB RSS over 7424.4 MiB NumPy array',
       'bstat.s4Label': 'Max Absolute Error',
       'bstat.s4Sub': 'Bit-exact parity across every tested variable',
-      'bench.note': 'Host: compute14 (RAYON_NUM_THREADS=26) · Dataset: ERA5 L137 full model levels (1h = 549 msgs, 4h = 2,196 msgs, 8h = 4,392 msgs). Zero .idx files created by gribx.',
+      'bench.note': 'Hardware: 26-core Intel Xeon Gold 5320 (Linux x86_64, RAYON_NUM_THREADS=26) · Dataset: ERA5 L137 full model levels (1h = 549 msgs, 4h = 2,196 msgs, 8h = 4,392 msgs). Zero .idx files created by gribx.',
       'btab.workload': 'ERA5 L137 Workload',
       'btab.gribx': 'gribx (zero .idx)',
       'btab.cold': 'cfgrib (cold)',
@@ -166,7 +166,7 @@
       'inst.fb': '遇到 <code>PrecisionLimitError</code>（<code>bpv &gt; 24</code>）或实验性冷门模板时，可显式传参 <code>fallback="eccodes"</code>。',
       'inst.ver': '<code>Cargo.toml</code> 中的 <code>[workspace.package].version</code> 统一驱动 4 个 Crate、Wheel 与 <code>gribx.__version__</code>。',
       'bench.kicker': '04 / 实测性能基准',
-      'bench.title': 'compute14 实测：ERA5 L137（465 MiB → 3.63 GiB）。',
+      'bench.title': 'ERA5 L137 性能基准（465 MiB → 3.63 GiB）。',
       'bench.lead': '基于真实 ERA5 137 层全模式层数据，对比 gribx 与 cfgrib（冷/热 .idx）及 eccodes C 循环。',
       'bstat.s1Label': 'open_datasets 最高加速',
       'bstat.s1Sub': '2.609 s 对比 cfgrib 冷启动 99.847 s（8h, 3.63 GiB）',
@@ -176,7 +176,7 @@
       'bstat.s3Sub': '7615.9 MiB RSS（目标 NumPy 数组本身占 7424.4 MiB）',
       'bstat.s4Label': '最大绝对误差',
       'bstat.s4Sub': '全部已测变量实现比特级 0.0 误差一致',
-      'bench.note': '测试主机：compute14 (RAYON_NUM_THREADS=26) · 数据：ERA5 L137 全模式层（1h = 549 msgs，4h = 2,196 msgs，8h = 4,392 msgs）。gribx 全程零 .idx 文件。',
+      'bench.note': '测试环境：26 核 Intel Xeon Gold 5320（Linux x86_64，RAYON_NUM_THREADS=26）· 数据：ERA5 L137 全模式层（1h = 549 msgs，4h = 2,196 msgs，8h = 4,392 msgs）。gribx 全程零 .idx 文件。',
       'btab.workload': 'ERA5 L137 工作负载',
       'btab.gribx': 'gribx（零 .idx）',
       'btab.cold': 'cfgrib（冷启动）',
@@ -537,6 +537,13 @@
       whyPlate.src = theme === 'dark'
         ? 'assets/why-gribx-dark.svg'
         : 'assets/why-gribx.svg';
+    }
+
+    var benchPlate = document.getElementById('bench-plate');
+    if (benchPlate) {
+      benchPlate.src = theme === 'dark'
+        ? 'assets/benchmarks-era5-dark.svg'
+        : 'assets/benchmarks-era5.svg';
     }
 
     var label = document.getElementById('theme-label');

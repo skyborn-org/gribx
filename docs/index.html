@@ -361,7 +361,7 @@ pip install "gribx[eccodes]"
         <div class="section-header">
           <div>
             <span class="section-kicker" data-i18n="bench.kicker">04 / Verified Benchmarks</span>
-            <h2 class="section-title" data-i18n="bench.title">ERA5 L137 on compute14 (465 MiB → 3.63 GiB).</h2>
+            <h2 class="section-title" data-i18n="bench.title">ERA5 L137 Benchmarks (465 MiB → 3.63 GiB).</h2>
           </div>
           <p class="section-lead" data-i18n="bench.lead">
             Measured on real ERA5 model-level GRIB files comparing gribx against cfgrib (cold/warm .idx) and eccodes C loops.
@@ -390,7 +390,13 @@ pip install "gribx[eccodes]"
             <span class="bench-stat-sub" data-i18n="bstat.s4Sub">Bit-exact parity across every tested variable</span>
           </div>
         </div>
-        <p class="bench-note" data-i18n="bench.note">Host: compute14 (RAYON_NUM_THREADS=26) · Dataset: ERA5 L137 full model levels (1h = 549 msgs, 4h = 2,196 msgs, 8h = 4,392 msgs). Zero .idx files created by gribx.</p>
+        <p class="bench-note" data-i18n="bench.note">Hardware: 26-core Intel Xeon Gold 5320 (Linux x86_64, RAYON_NUM_THREADS=26) · Dataset: ERA5 L137 full model levels (1h = 549 msgs, 4h = 2,196 msgs, 8h = 4,392 msgs). Zero .idx files created by gribx.</p>
+
+        <figure class="plate-card" style="margin: 0 0 24px;">
+          <div class="plate-frame">
+            <img id="bench-plate" src="assets/benchmarks-era5.svg" alt="ERA5 L137 benchmarks: gribx vs cfgrib wall-clock time and peak RSS" width="960" loading="lazy" />
+          </div>
+        </figure>
 
         <div class="table-wrap">
           <table class="cmp-table">

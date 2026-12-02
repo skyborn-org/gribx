@@ -59,9 +59,17 @@
 ---
 
 <a id="benchmarks"></a>
-## Verified ERA5 L137 Benchmarks (`compute14`)
+## Verified ERA5 L137 Benchmarks
 
-Measured on real ERA5 full 137-model-level (`L137`) files comparing `gribx` (zero `.idx` files) against `cfgrib` (cold scan and warm `.idx` cache) and `eccodes` C decode loops:
+Measured on real ERA5 full 137-model-level (`L137`) files (`26-core Intel Xeon Gold 5320`, Linux `x86_64`, `RAYON_NUM_THREADS=26`) comparing `gribx` (zero `.idx` files) against `cfgrib` (cold scan and warm `.idx` cache) and `eccodes` C decode loops:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-era5-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks-era5.svg" />
+    <img src="docs/assets/benchmarks-era5.svg" alt="ERA5 L137 benchmarks: gribx vs cfgrib wall-clock time and peak RSS" width="100%" />
+  </picture>
+</p>
 
 | Workload (`ERA5 L137`) | Size / Msgs | `gribx` | `cfgrib` Cold | `cfgrib` Warm (`.idx`) | Speedup &amp; Peak RSS | `max_abs` |
 | :--- | :---: | ---: | ---: | ---: | :--- | ---: |
