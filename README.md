@@ -34,6 +34,13 @@
   <a href="#license">License</a>
 </p>
 
+<p align="center">
+  <img src="docs/assets/gribx-demo.gif" alt="gribx v0.2.0 overview — pure-Rust GRIB1/GRIB2 decoder and writer" width="100%" />
+</p>
+<p align="center">
+  <sub><i>26.25 s launch film showcase — <a href="docs/assets/gribx-promo.mp4">watch 1080p60 MP4 with soundtrack</a></i></sub>
+</p>
+
 ---
 
 <a id="highlights"></a>

@@ -1,0 +1,1480 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>gribx v0.2.0 — Promo Film Canvas</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Geist+Mono:wght@400..700&display=swap" rel="stylesheet" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #050608;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: 'Geist Mono', ui-monospace, Menlo, monospace;
+      color: #f2f1ee;
+    }
+    #stage {
+      width: 100vw;
+      height: 100vh;
+      max-width: 177.78vh;
+      max-height: 56.25vw;
+      display: block;
+      background: #090b10;
+    }
+    #hud {
+      position: fixed;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      padding: 8px 14px;
+      background: rgba(9, 11, 16, 0.88);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      font-size: 12px;
+      z-index: 10;
+    }
+    #hud button {
+      background: #141923;
+      color: #f2f1ee;
+      border: 1px solid rgba(242, 241, 238, 0.25);
+      padding: 4px 10px;
+      cursor: pointer;
+      font: inherit;
+    }
+    #hud button:hover { border-color: #38bdf8; color: #38bdf8; }
+    #hud input[type="range"] { width: 260px; accent-color: #38bdf8; }
+    body.is-render #hud { display: none !important; }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="1920" height="1080"></canvas>
+  <div id="hud">
+    <button id="play-btn">PLAY</button>
+    <input id="scrub" type="range" min="0" max="26.25" step="0.01" value="0" />
+    <span id="time-readout">0.00s / 26.25s · BAR 0</span>
+  </div>
+
+  <script>
+  (() => {
+    'use strict';
+
+    const W = 1920;
+    const H = 1080;
+    const BPM = 128.0;
+    const BEAT = 60.0 / BPM;     // 0.46875 s
+    const BAR = 4.0 * BEAT;      // 1.875 s
+    const DURATION = 14.0 * BAR; // 26.25 s
+
+    window.GRIBX_TIMELINE = { bpm: BPM, beat: BEAT, bar: BAR, duration: DURATION };
+
+    const PAL = {
+      ink: '#090B10',
+      panel: '#111622',
+      panelBorder: 'rgba(148, 163, 184, 0.24)',
+      graphite: '#525B6B',
+      ash: '#94A3B8',
+      faintLight: 'rgba(242, 241, 238, 0.14)',
+      bone: '#F2F1EE',
+      boneCard: '#FAF9F7',
+      boneInk: '#101014',
+      boneMuted: 'rgba(16, 16, 20, 0.62)',
+      boneLine: 'rgba(16, 16, 20, 0.18)',
+      cyan: '#38BDF8',
+      cobalt: '#2D81FF',
+      teal: '#2DD4BF',
+      red: '#E11D48',
+      white: '#FFFFFF',
+    };
+
+    const DISPLAY_FONT = "'Archivo', 'Helvetica Neue', 'SF Pro Display', Arial, sans-serif";
+    const MONO_FONT = "'Geist Mono', 'SF Mono', Menlo, Monaco, monospace";
+
+    const stage = document.getElementById('stage');
+    const stageCtx = stage.getContext('2d', { alpha: false });
+
+    const workCanvas = document.createElement('canvas');
+    workCanvas.width = W;
+    workCanvas.height = H;
+    const workCtx = workCanvas.getContext('2d', { alpha: false });
+
+    // Deterministic cinema film grain tile (256x256)
+    const grainCanvas = document.createElement('canvas');
+    grainCanvas.width = 256;
+    grainCanvas.height = 256;
+    (() => {
+      const gctx = grainCanvas.getContext('2d');
+      const img = gctx.createImageData(256, 256);
+      let s = 13379001;
+      for (let i = 0; i < img.data.length; i += 4) {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        const v = (s >>> 24) & 0xff;
+        img.data[i] = v;
+        img.data[i + 1] = v;
+        img.data[i + 2] = v;
+        img.data[i + 3] = 255;
+      }
+      gctx.putImageData(img, 0, 0);
+    })();
+
+    // Deterministic utilities & strong cinema eases
+    const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+    const lerp = (a, b, t) => a + (b - a) * t;
+    const mapRange = (v, a, b) => clamp((v - a) / (b - a), 0, 1);
+    const outExpo = (x) => (x >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp(x, 0, 1)));
+    const inOutQuart = (x) => {
+      const t = clamp(x, 0, 1);
+      return t < 0.5 ? 8 * t * t * t * t : 1 - Math.pow(-2 * t + 2, 4) / 2;
+    };
+    const outBack = (x) => {
+      const c1 = 1.70158;
+      const c3 = c1 + 1;
+      const t = clamp(x, 0, 1) - 1;
+      return 1 + c3 * t * t * t + c1 * t * t;
+    };
+
+    function kickPulse(t, decay = 7.5) {
+      const b = (t % BEAT);
+      return Math.exp(-b * decay);
+    }
+
+    function strokeLine(ctx, x1, y1, x2, y2, color, lw = 1) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lw;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+    }
+
+    function drawCropMarks(ctx, marginX, marginY, len = 34, color = 'rgba(242, 241, 238, 0.55)', lw = 2) {
+      const x0 = marginX;
+      const y0 = marginY;
+      const x1 = W - marginX;
+      const y1 = H - marginY;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lw;
+      const corners = [
+        [x0, y0, 1, 1],
+        [x1, y0, -1, 1],
+        [x0, y1, 1, -1],
+        [x1, y1, -1, -1],
+      ];
+      for (const [cx, cy, dx, dy] of corners) {
+        ctx.beginPath();
+        ctx.moveTo(cx, cy + dy * len);
+        ctx.lineTo(cx, cy);
+        ctx.lineTo(cx + dx * len, cy);
+        ctx.stroke();
+      }
+    }
+
+    function drawEmblem(ctx, cx, cy, scale, rotIsobar, glowBoost = 0) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(scale, scale);
+
+      // Squircle backdrop
+      const r = 180;
+      const rad = 42;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(-r + rad, -r);
+      ctx.lineTo(r - rad, -r);
+      ctx.quadraticCurveTo(r, -r, r, -r + rad);
+      ctx.lineTo(r, r - rad);
+      ctx.quadraticCurveTo(r, r, r - rad, r);
+      ctx.lineTo(-r + rad, r);
+      ctx.quadraticCurveTo(-r, r, -r, r - rad);
+      ctx.lineTo(-r, -r + rad);
+      ctx.quadraticCurveTo(-r, -r, -r + rad, -r);
+      ctx.closePath();
+
+      const bgGrad = ctx.createLinearGradient(-r, -r, r, r);
+      bgGrad.addColorStop(0, '#2277EC');
+      bgGrad.addColorStop(0.5, '#0E4D92');
+      bgGrad.addColorStop(1, '#051B3A');
+      ctx.fillStyle = bgGrad;
+      ctx.fill();
+      ctx.clip();
+
+      // Atmospheric radial glow
+      const glow = ctx.createRadialGradient(0, -12, 10, 0, 0, 195);
+      glow.addColorStop(0, `rgba(56, 189, 248, ${0.38 + glowBoost * 0.25})`);
+      glow.addColorStop(0.6, 'rgba(14, 165, 233, 0.10)');
+      glow.addColorStop(1, 'rgba(5, 27, 58, 0)');
+      ctx.fillStyle = glow;
+      ctx.fillRect(-r, -r, r * 2, r * 2);
+
+      // Rotating dashed synoptic isobars
+      ctx.save();
+      ctx.rotate(rotIsobar);
+      ctx.strokeStyle = 'rgba(186, 230, 253, 0.28)';
+      ctx.lineWidth = 2.6;
+      ctx.setLineDash([140, 58, 140, 58]);
+      ctx.beginPath();
+      ctx.arc(0, 0, 128, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.rotate(-rotIsobar * 1.7 + 0.6);
+      ctx.strokeStyle = 'rgba(186, 230, 253, 0.18)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([100, 42, 100, 42]);
+      ctx.beginPath();
+      ctx.arc(0, 0, 92, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      // Cardinal ticks
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.45)';
+      ctx.lineWidth = 3;
+      strokeLine(ctx, 0, -155, 0, -140, ctx.strokeStyle, 3);
+      strokeLine(ctx, 0, 140, 0, 155, ctx.strokeStyle, 3);
+      strokeLine(ctx, -155, 0, -140, 0, ctx.strokeStyle, 3);
+      strokeLine(ctx, 140, 0, 155, 0, ctx.strokeStyle, 3);
+
+      // Cross-stream cyan blade (bottom-left -> top-right)
+      ctx.save();
+      ctx.shadowColor = 'rgba(56, 189, 248, 0.6)';
+      ctx.shadowBlur = 18 + glowBoost * 24;
+      const cyanGrad = ctx.createLinearGradient(-105, 105, 105, -105);
+      cyanGrad.addColorStop(0, '#2DD4BF');
+      cyanGrad.addColorStop(0.5, '#38BDF8');
+      cyanGrad.addColorStop(1, '#7DD3FC');
+      ctx.fillStyle = cyanGrad;
+      ctx.beginPath();
+      ctx.moveTo(-103, 103);
+      ctx.bezierCurveTo(-100, 74, -60, 18, -17, -17);
+      ctx.bezierCurveTo(27, -56, 72, -96, 103, -103);
+      ctx.bezierCurveTo(100, -74, 60, -18, 17, 17);
+      ctx.bezierCurveTo(-27, 56, -72, 96, -103, 103);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      // Primary ice-white blade (top-left -> bottom-right)
+      ctx.save();
+      ctx.shadowColor = 'rgba(2, 14, 36, 0.55)';
+      ctx.shadowBlur = 14;
+      const whiteGrad = ctx.createLinearGradient(-105, -105, 105, 105);
+      whiteGrad.addColorStop(0, '#FFFFFF');
+      whiteGrad.addColorStop(0.55, '#F0F9FF');
+      whiteGrad.addColorStop(1, '#BAE6FD');
+      ctx.fillStyle = whiteGrad;
+      ctx.beginPath();
+      ctx.moveTo(-103, -103);
+      ctx.bezierCurveTo(-68, -97, -16, -58, 20, -20);
+      ctx.bezierCurveTo(56, 16, 94, 69, 103, 103);
+      ctx.bezierCurveTo(68, 97, 16, 58, -20, 20);
+      ctx.bezierCurveTo(-56, -16, -94, -69, -103, -103);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      // Center convergence node
+      ctx.fillStyle = 'rgba(14, 77, 146, 0.55)';
+      ctx.beginPath(); ctx.arc(0, 0, 16, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath(); ctx.arc(0, 0, 11, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#0D4F8B';
+      ctx.beginPath(); ctx.arc(0, 0, 4.5, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+
+      // Crisp inner rim
+      ctx.strokeStyle = 'rgba(186, 230, 253, 0.42)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.roundRect(-r + 1, -r + 1, r * 2 - 2, r * 2 - 2, rad - 1);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    function drawSpark(ctx, x, y, trailPts, color = PAL.cyan) {
+      ctx.save();
+      if (trailPts && trailPts.length >= 2) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 3;
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 18;
+        ctx.beginPath();
+        ctx.moveTo(trailPts[0][0], trailPts[0][1]);
+        for (let i = 1; i < trailPts.length; i++) {
+          ctx.lineTo(trailPts[i][0], trailPts[i][1]);
+        }
+        ctx.stroke();
+      }
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 28;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(x, y, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function drawEyebrow(ctx, leftText, rightText, dark = true) {
+      const y = 76;
+      const mx = 96;
+      const lineCol = dark ? 'rgba(242, 241, 238, 0.22)' : 'rgba(16, 16, 20, 0.20)';
+      const txtCol = dark ? '#94A3B8' : 'rgba(16, 16, 20, 0.62)';
+      strokeLine(ctx, mx, y + 18, W - mx, y + 18, lineCol, 1.5);
+      ctx.font = `600 15px ${MONO_FONT}`;
+      ctx.fillStyle = txtCol;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(leftText, mx, y);
+      ctx.textAlign = 'right';
+      ctx.fillText(rightText, W - mx, y);
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 1: 0.00 - 3.75 s (Bars 0-2, Obsidian) — Crop-Mark Bookend & Drop
+    // -----------------------------------------------------------------------
+    function renderPlate1(ctx, t) {
+      ctx.fillStyle = PAL.ink;
+      ctx.fillRect(0, 0, W, H);
+
+      // Subtle vertical architectural grid
+      ctx.strokeStyle = 'rgba(242, 241, 238, 0.045)';
+      ctx.lineWidth = 1;
+      for (let x = 240; x < W; x += 240) strokeLine(ctx, x, 0, x, H, ctx.strokeStyle, 1);
+      for (let y = 180; y < H; y += 180) strokeLine(ctx, 0, y, W, y, ctx.strokeStyle, 1);
+
+      const pDrop = outExpo(mapRange(t, BAR, BAR + 0.38));
+      const beatPulse = kickPulse(t, 8.0);
+
+      // Crop marks tighten on Bar 0 then whip outward past viewport edges at Bar 1
+      const flyOut = inOutQuart(mapRange(t, BAR - 0.04, BAR + 0.34));
+      const cmX = lerp(96, -120, flyOut);
+      const cmY = lerp(72, -120, flyOut);
+      if (cmX > -110) {
+        drawCropMarks(ctx, cmX, cmY, 44, 'rgba(56, 189, 248, 0.72)', 2.2);
+      }
+
+      // Opening wavefront spark shoots from bottom-left into center (0 -> 0.9s)
+      const pSpark = inOutQuart(mapRange(t, 0.02, 1.15));
+      if (t < BAR + 0.2) {
+        const sx = lerp(180, W / 2, pSpark);
+        const sy = lerp(880, H / 2 - (t < BAR ? 40 : 140 * pDrop), pSpark);
+        const trail = [];
+        for (let k = 0; k <= 12; k++) {
+          const u = Math.max(0, pSpark - k * 0.035);
+          trail.push([
+            lerp(180, W / 2, u),
+            lerp(880, H / 2 - 40, u) - Math.sin(u * Math.PI) * 140,
+          ]);
+        }
+        drawSpark(ctx, sx, sy, trail);
+      }
+
+      // Emblem scales in as spark arrives
+      const emblemScale = lerp(0.18, 0.78, outBack(mapRange(t, 0.35, 1.45))) * lerp(1.0, 0.56, pDrop);
+      const emblemY = lerp(H / 2 - 40, 290, pDrop);
+      drawEmblem(ctx, W / 2, emblemY, emblemScale, t * 0.55, beatPulse * 0.45);
+
+      // Pre-drop technical plate stamp
+      if (t < BAR + 0.15) {
+        ctx.save();
+        ctx.globalAlpha = 1 - pDrop;
+        ctx.font = `500 18px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.ash;
+        ctx.textAlign = 'center';
+        ctx.fillText('FIG. 01 // PURE-RUST ATMOSPHERIC BINARY ENGINE', W / 2, H / 2 + 190);
+        ctx.fillText('INIT · ZERO LIBECCODES · ZERO .IDX SIDECARS', W / 2, H / 2 + 224);
+        ctx.restore();
+      }
+
+      // Bar 1 DROP (1.875s): Giant GRIBX typographic reveal
+      if (t >= BAR - 0.03) {
+        drawEyebrow(ctx, '01 / GRIBX ENGINE', 'PURE RUST · GRIB1 & GRIB2 · V0.2.0', true);
+        const slam = outExpo(mapRange(t, BAR, BAR + 0.30));
+        const sc = lerp(1.16, 1.0, slam) + beatPulse * 0.014;
+        ctx.save();
+        ctx.translate(W / 2, 578);
+        ctx.scale(sc, sc);
+        ctx.font = `900 198px ${DISPLAY_FONT}`;
+        const wGrib = ctx.measureText('GRIB').width;
+        const wX = ctx.measureText('X').width;
+        const totalW = wGrib + wX;
+        ctx.textAlign = 'left';
+        ctx.fillStyle = PAL.white;
+        ctx.fillText('GRIB', -totalW / 2, 0);
+        ctx.fillStyle = PAL.cyan;
+        ctx.shadowColor = 'rgba(56, 189, 248, 0.55)';
+        ctx.shadowBlur = 32;
+        ctx.fillText('X', -totalW / 2 + wGrib - 4, 0);
+        ctx.restore();
+
+        // Subtitle & 3 crisp spec cells
+        const subA = outExpo(mapRange(t, BAR + 0.14, BAR + 0.50));
+        ctx.save();
+        ctx.globalAlpha = subA;
+        ctx.textAlign = 'center';
+        ctx.font = `700 30px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.bone;
+        ctx.fillText('WEATHER DATA, DECODED & WRITTEN IN PURE RUST.', W / 2, 718);
+
+        const specs = [
+          ['0 C LIBRARIES', 'SELF-CONTAINED 1.74 MiB WHEEL'],
+          ['10 GRIB2 CODECS', 'INCLUDING PURE-RUST JPEG2000 5.40'],
+          ['38.3× SPEEDUP', 'BIT-EXACT MAX_ABS = 0.0 vs ecCodes'],
+        ];
+        const cardW = 470;
+        const gap = 28;
+        const startX = W / 2 - (cardW * 3 + gap * 2) / 2;
+        for (let i = 0; i < 3; i++) {
+          const cx = startX + i * (cardW + gap);
+          const cy = 786 + (1 - outExpo(mapRange(t, BAR + 0.22 + i * 0.14, BAR + 0.58 + i * 0.14))) * 28;
+          ctx.fillStyle = PAL.panel;
+          ctx.fillRect(cx, cy, cardW, 134);
+          ctx.strokeStyle = i === 1 ? PAL.cyan : PAL.panelBorder;
+          ctx.lineWidth = i === 1 ? 2 : 1.2;
+          ctx.strokeRect(cx, cy, cardW, 134);
+
+          ctx.textAlign = 'left';
+          ctx.font = `700 28px ${DISPLAY_FONT}`;
+          ctx.fillStyle = i === 1 ? PAL.cyan : PAL.white;
+          ctx.fillText(specs[i][0], cx + 26, cy + 58);
+
+          ctx.font = `500 15px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.ash;
+          ctx.fillText(specs[i][1], cx + 26, cy + 96);
+        }
+        ctx.restore();
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 2: 3.75 - 7.50 s (Bars 2-4, Bone Paper #F2F1EE) — Legacy Audit + Slash
+    // -----------------------------------------------------------------------
+    function renderPlate2(ctx, t) {
+      const localT = t - 2 * BAR;
+      // Camera recoil when stamps slam at beats 10, 11, 12 (localT 0.9375, 1.406, 1.875)
+      let shakeX = 0, shakeY = 0;
+      for (const st of [2 * BEAT, 3 * BEAT, 4 * BEAT]) {
+        const dt = localT - st;
+        if (dt >= 0 && dt < 0.22) {
+          const mag = Math.exp(-dt * 28) * 14;
+          shakeX += Math.sin(dt * 190) * mag;
+          shakeY += Math.cos(dt * 230) * mag;
+        }
+      }
+
+      ctx.save();
+      ctx.translate(shakeX, shakeY);
+      ctx.fillStyle = PAL.bone;
+      ctx.fillRect(-30, -30, W + 60, H + 60);
+
+      // Drafting grid hairlines
+      ctx.strokeStyle = PAL.boneLine;
+      ctx.lineWidth = 1;
+      for (let x = 96; x <= W - 96; x += 144) strokeLine(ctx, x, 110, x, H - 80, ctx.strokeStyle, 1);
+      for (let y = 140; y <= H - 80; y += 120) strokeLine(ctx, 96, y, W - 96, y, ctx.strokeStyle, 1);
+
+      drawEyebrow(ctx, 'FORM 02 // LEGACY GRIB STACK DIAGNOSTIC', 'CASE: 3.63 GiB MULTI-GRID ARCHIVE', false);
+
+      // Title
+      const headSlide = outExpo(mapRange(localT, 0.0, 0.35));
+      ctx.fillStyle = PAL.boneInk;
+      ctx.textAlign = 'left';
+      ctx.font = `900 72px ${DISPLAY_FONT}`;
+      ctx.fillText('WHY LEGACY PIPELINES STALL.', 96, 210 + (1 - headSlide) * 24);
+
+      // Deadpan bureaucratic diagnostic sheet
+      const bx = 96, by = 260, bw = 1040, bh = 680;
+      ctx.fillStyle = PAL.boneCard;
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeStyle = 'rgba(16, 16, 20, 0.35)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(bx, by, bw, bh);
+
+      const lines = [
+        [0.05, '$ xr.open_dataset("era5_archive.grib", engine="cfgrib")', false],
+        [0.22, '-> probing system shared libraries...', false],
+        [0.42, '   [ERR] libeccodes.so.0: cannot open shared object file', true],
+        [0.62, '   [ERR] libopenjp2.so.7: missing external JPEG2000 runtime', true],
+        [0.85, '-> fallback: writing hidden disk sidecar ".idx" ...', false],
+        [1.10, '   PermissionError: [Errno 30] Read-only archive mount', true],
+        [1.35, '-> spawning 26 worker threads on global C handle...', false],
+        [1.62, '   [LOCK] ECCODES_LOCK contention: 25 threads serialized', true],
+        [1.92, '-> elapsed cold scan + decode wall-clock:', false],
+        [2.20, '   99.85 s   (Peak RSS: 8.0 GiB · IO stalled)', true],
+      ];
+
+      ctx.font = `500 23px ${MONO_FONT}`;
+      lines.forEach(([appearT, text, isErr], idx) => {
+        if (localT < appearT) return;
+        const a = outExpo(mapRange(localT, appearT, appearT + 0.16));
+        ctx.save();
+        ctx.globalAlpha = a;
+        ctx.fillStyle = isErr ? PAL.red : PAL.boneInk;
+        ctx.fillText(text, bx + 42, by + 76 + idx * 58);
+        ctx.restore();
+      });
+
+      // Right-hand telemetry box
+      const rx = 1184, ry = 260, rw = 640, rh = 680;
+      ctx.fillStyle = '#E8E6E1';
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.strokeStyle = 'rgba(16, 16, 20, 0.30)';
+      ctx.strokeRect(rx, ry, rw, rh);
+      ctx.font = `600 16px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.boneMuted;
+      ctx.fillText('AUDIT VERDICT // BLOCKERS', rx + 36, ry + 54);
+      strokeLine(ctx, rx + 36, ry + 76, rx + rw - 36, ry + 76, 'rgba(16, 16, 20, 0.2)', 1.5);
+
+      // 3 Hazard Red Architectural Stamps slamming on Beats 10, 11, 12
+      const stamps = [
+        [2 * BEAT, 'C DEPS', 'BINARY SETUP & CONDA HELL', rx + 320, ry + 195, -0.07],
+        [3 * BEAT, '.IDX LOCK', 'SIDE-EFFECTS ON READ-ONLY FS', rx + 320, ry + 380, 0.05],
+        [4 * BEAT, '99.85 s', 'SERIALIZED GLOBAL MUTEX', rx + 320, ry + 565, -0.04],
+      ];
+      for (const [st, label, sub, cx, cy, rot] of stamps) {
+        if (localT < st) continue;
+        const p = outBack(mapRange(localT, st, st + 0.18));
+        const sc = lerp(1.9, 1.0, p);
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(rot);
+        ctx.scale(sc, sc);
+        ctx.strokeStyle = PAL.red;
+        ctx.lineWidth = 6;
+        ctx.fillStyle = 'rgba(225, 29, 72, 0.08)';
+        ctx.fillRect(-250, -64, 500, 128);
+        ctx.strokeRect(-250, -64, 500, 128);
+
+        ctx.textAlign = 'center';
+        ctx.font = `900 60px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.red;
+        ctx.fillText(label, 0, 10);
+
+        ctx.font = `600 14px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.boneInk;
+        ctx.fillText(sub, 0, 44);
+        ctx.restore();
+      }
+      ctx.restore();
+
+      // Beat 15 (localT >= 3.28125s): Cyan Wavefront slashes diagonally, tearing open Obsidian!
+      const slashT = mapRange(localT, 3.25, 3.75);
+      if (slashT > 0) {
+        const p = inOutQuart(slashT);
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(0, H);
+        ctx.lineTo(W * p * 1.3, H);
+        ctx.lineTo(W, H - H * p * 1.3);
+        ctx.lineTo(0, H);
+        ctx.closePath();
+        // Diagonal wipe from bottom-right / bottom-left diagonal slash
+        ctx.restore();
+
+        // Crisp glowing diagonal beam cutting across from bottom-left (0, H) to top-right (W, 0)
+        const bx1 = lerp(-100, W + 100, outExpo(slashT * 1.35));
+        const by1 = lerp(H + 100, -100, outExpo(slashT * 1.35));
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(-50, H + 50);
+        ctx.lineTo(W + 50, -50);
+        ctx.lineTo(W + 50, H + 50);
+        ctx.closePath();
+        const reveal = mapRange(slashT, 0.25, 1.0);
+        if (reveal > 0) {
+          ctx.fillStyle = `rgba(9, 11, 16, ${reveal})`;
+          ctx.fillRect(0, 0, W, H);
+        }
+        drawSpark(ctx, bx1, by1, [[-40, H + 40], [bx1, by1]], PAL.cyan);
+        ctx.restore();
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 3: 7.50 - 11.25 s (Bars 4-6, Obsidian) — 3D Earth & Zero-Copy Mmap
+    // -----------------------------------------------------------------------
+    function renderPlate3(ctx, t) {
+      const localT = t - 4 * BAR;
+      ctx.fillStyle = PAL.ink;
+      ctx.fillRect(0, 0, W, H);
+      drawEyebrow(ctx, '03 / ZERO-COPY MMAP SCANNER', 'LOCK-FREE RAYON · O320 · HEALPIX · PROJECTIONS', true);
+
+      // Left column: Headline + live mmap byte stream + message counter
+      const enter = outExpo(mapRange(localT, 0.0, 0.40));
+      ctx.save();
+      ctx.textAlign = 'left';
+      ctx.font = `900 66px ${DISPLAY_FONT}`;
+      ctx.fillStyle = PAL.white;
+      ctx.fillText('ZERO SIDECARS.', 96, 200 + (1 - enter) * 20);
+      ctx.fillStyle = PAL.cyan;
+      ctx.fillText('PURE MMAP SCAN.', 96, 274 + (1 - enter) * 20);
+
+      // Live counter racing 0 -> 4392 MSGS
+      const msgCount = Math.round(4392 * outExpo(mapRange(localT, 0.15, 2.3)));
+      ctx.fillStyle = PAL.panel;
+      ctx.fillRect(96, 326, 700, 174);
+      ctx.strokeStyle = PAL.cyan;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(96, 326, 700, 174);
+
+      ctx.font = `900 84px ${DISPLAY_FONT}`;
+      ctx.fillStyle = PAL.white;
+      ctx.fillText(`${msgCount.toLocaleString('en-US')}`, 130, 422);
+      ctx.font = `700 22px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.cyan;
+      ctx.fillText('GRIB MSGS INDEXED', 420, 400);
+      ctx.fillStyle = PAL.teal;
+      ctx.fillText('0 .IDX · 0 ECCODES LOCKS', 420, 434);
+
+      ctx.font = `500 15px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.ash;
+      ctx.fillText('MADV_RANDOM + WAVEFRONT MADV_DONTNEED · 26 RAYON THREADS', 130, 474);
+
+      // Scrolling hex dump panel highlighting GRIB headers (47 52 49 42)
+      ctx.fillStyle = '#0D111A';
+      ctx.fillRect(96, 536, 700, 426);
+      ctx.strokeStyle = PAL.panelBorder;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(96, 536, 700, 426);
+
+      const scrollRow = Math.floor(localT * 9.5);
+      ctx.font = `500 17px ${MONO_FONT}`;
+      for (let r = 0; r < 11; r++) {
+        const rowId = r + scrollRow;
+        const y = 584 + r * 35;
+        const isMagic = (rowId % 4) === 0;
+        const addr = (rowId * 4096).toString(16).toUpperCase().padStart(8, '0');
+        ctx.fillStyle = PAL.graphite;
+        ctx.fillText(`0x${addr}:`, 122, y);
+        if (isMagic) {
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+          ctx.fillRect(236, y - 20, 412, 26);
+          ctx.fillStyle = PAL.cyan;
+          ctx.fillText('47 52 49 42  00 00 00 02  [GRIB2]', 244, y);
+          ctx.fillStyle = PAL.teal;
+          ctx.fillText(`SEC3 O320`, 666, y);
+        } else {
+          const b1 = ((rowId * 73) & 0xff).toString(16).toUpperCase().padStart(2, '0');
+          const b2 = ((rowId * 137) & 0xff).toString(16).toUpperCase().padStart(2, '0');
+          const b3 = ((rowId * 211) & 0xff).toString(16).toUpperCase().padStart(2, '0');
+          ctx.fillStyle = PAL.ash;
+          ctx.fillText(`${b1} ${b2} 9A 4F  1C ${b3} 08 E2  04 71 A0 3B`, 244, y);
+          ctx.fillStyle = PAL.graphite;
+          ctx.fillText(`PAYLOAD`, 666, y);
+        }
+      }
+      ctx.restore();
+
+      // Right 56%: 3D orthographic rotating Earth sphere + Reduced Gaussian O320 + Rossby contours
+      const zoomLate = inOutQuart(mapRange(localT, 3.05, 3.75));
+      const ex = lerp(1360, 1280, zoomLate);
+      const ey = lerp(555, 530, zoomLate);
+      const radius = lerp(360, 510, zoomLate);
+      const yaw = localT * 0.62;
+      const tilt = 0.34;
+      const pulse = kickPulse(t, 7.0);
+
+      ctx.save();
+      // Atmospheric halo
+      const halo = ctx.createRadialGradient(ex, ey, radius * 0.78, ex, ey, radius * 1.24);
+      halo.addColorStop(0, `rgba(56, 189, 248, ${0.14 + pulse * 0.1})`);
+      halo.addColorStop(1, 'rgba(9, 11, 16, 0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(ex, ey, radius * 1.25, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Sphere background & rim
+      ctx.fillStyle = '#0B1220';
+      ctx.beginPath();
+      ctx.arc(ex, ey, radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+
+      const project = (latDeg, lonDeg) => {
+        const lat = (latDeg * Math.PI) / 180;
+        const lon = (lonDeg * Math.PI) / 180 + yaw;
+        const x0 = Math.cos(lat) * Math.sin(lon);
+        const y0 = Math.sin(lat);
+        const z0 = Math.cos(lat) * Math.cos(lon);
+        const y1 = y0 * Math.cos(tilt) - z0 * Math.sin(tilt);
+        const z1 = y0 * Math.sin(tilt) + z0 * Math.cos(tilt);
+        return [ex + x0 * radius, ey - y1 * radius, z1];
+      };
+
+      // Latitude rings
+      for (let lat = -75; lat <= 75; lat += 15) {
+        ctx.beginPath();
+        let started = false;
+        for (let lon = 0; lon <= 360; lon += 6) {
+          const [px, py, pz] = project(lat, lon);
+          if (pz > 0) {
+            if (!started) { ctx.moveTo(px, py); started = true; }
+            else ctx.lineTo(px, py);
+          } else {
+            started = false;
+          }
+        }
+        ctx.strokeStyle = lat === 0 ? 'rgba(56, 189, 248, 0.45)' : 'rgba(148, 163, 184, 0.20)';
+        ctx.lineWidth = lat === 0 ? 1.8 : 1;
+        ctx.stroke();
+      }
+
+      // Longitude meridians
+      for (let lon = 0; lon < 360; lon += 20) {
+        ctx.beginPath();
+        let started = false;
+        for (let lat = -90; lat <= 90; lat += 5) {
+          const [px, py, pz] = project(lat, lon);
+          if (pz > 0) {
+            if (!started) { ctx.moveTo(px, py); started = true; }
+            else ctx.lineTo(px, py);
+          } else {
+            started = false;
+          }
+        }
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
+      // Glowing Cyan Rossby wave isobar contours
+      for (const baseLat of [-38, 42]) {
+        ctx.save();
+        ctx.beginPath();
+        let started = false;
+        for (let lon = 0; lon <= 360; lon += 3) {
+          const wave = baseLat + 14 * Math.sin((lon * 5 * Math.PI) / 180 + localT * 1.4);
+          const [px, py, pz] = project(wave, lon);
+          if (pz > 0.04) {
+            if (!started) { ctx.moveTo(px, py); started = true; }
+            else ctx.lineTo(px, py);
+          } else {
+            started = false;
+          }
+        }
+        ctx.strokeStyle = PAL.cyan;
+        ctx.lineWidth = 3.2 + pulse * 1.6;
+        ctx.shadowColor = PAL.cyan;
+        ctx.shadowBlur = 16;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Octahedral Gaussian (O320) sample nodes on visible hemisphere
+      ctx.fillStyle = PAL.teal;
+      for (let r = 0; r < 12; r++) {
+        const lat = -66 + r * 12;
+        const nPts = Math.round(6 + 14 * Math.cos((lat * Math.PI) / 180));
+        for (let c = 0; c < nPts; c++) {
+          const lon = (c / nPts) * 360;
+          const [px, py, pz] = project(lat, lon);
+          if (pz > 0.12) {
+            ctx.globalAlpha = 0.25 + pz * 0.65;
+            ctx.fillRect(px - 2, py - 2, 4, 4);
+          }
+        }
+      }
+      ctx.globalAlpha = 1;
+
+      // Label badge under Earth
+      ctx.textAlign = 'center';
+      ctx.font = `600 16px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.ash;
+      ctx.fillText('REGULAR_LL · O320 OCTAHEDRAL · HEALPIX · SH · LAMBERT', ex, 962);
+      ctx.restore();
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 4: 11.25 - 15.00 s (Bars 6-8, Bone Paper #F2F1EE) — DWT & 10 Codecs
+    // -----------------------------------------------------------------------
+    function renderPlate4(ctx, t) {
+      const localT = t - 6 * BAR;
+      ctx.fillStyle = PAL.bone;
+      ctx.fillRect(0, 0, W, H);
+      drawEyebrow(ctx, '04 / PURE-RUST CODECS + ISO/IEC 15444-1 JPEG2000', 'ZERO OPENJPEG · FULL 32-BIT PRECISION', false);
+
+      // Left: 2D 5/3 Wavelet Decomposition Pyramid (640 x 640 diagram)
+      const dx = 96, dy = 170, ds = 680;
+      ctx.fillStyle = '#E6E4DF';
+      ctx.fillRect(dx, dy, ds, ds);
+      ctx.strokeStyle = PAL.boneInk;
+      ctx.lineWidth = 2.5;
+      ctx.strokeRect(dx, dy, ds, ds);
+
+      // 3-level subband splits appearing rhythmically
+      const l1 = outExpo(mapRange(localT, 0.05, 0.45));
+      const l2 = outExpo(mapRange(localT, 0.45, 0.90));
+      const l3 = outExpo(mapRange(localT, 0.90, 1.35));
+
+      const drawSubband = (x, y, w, h, label, accent = false) => {
+        ctx.fillStyle = accent ? 'rgba(45, 129, 255, 0.16)' : PAL.boneCard;
+        ctx.fillRect(x + 2, y + 2, w - 4, h - 4);
+        ctx.strokeStyle = accent ? PAL.cobalt : 'rgba(16, 16, 20, 0.35)';
+        ctx.lineWidth = accent ? 2.5 : 1.5;
+        ctx.strokeRect(x + 2, y + 2, w - 4, h - 4);
+        ctx.font = `700 ${w > 180 ? 22 : 15}px ${MONO_FONT}`;
+        ctx.fillStyle = accent ? PAL.cobalt : PAL.boneInk;
+        ctx.textAlign = 'left';
+        ctx.fillText(label, x + 14, y + (w > 180 ? 36 : 26));
+
+        // Animated EBCOT bit-plane bars inside subband
+        const bars = 6;
+        const bw = (w - 28) / bars - 4;
+        for (let b = 0; b < bars; b++) {
+          const bh = (h - 54) * (0.28 + 0.62 * Math.abs(Math.sin(localT * 3.5 + b * 0.7 + x * 0.01)));
+          ctx.fillStyle = accent ? PAL.cobalt : 'rgba(16, 16, 20, 0.18)';
+          ctx.fillRect(x + 14 + b * (bw + 4), y + h - 14 - bh, bw, bh);
+        }
+      };
+
+      if (l1 > 0.02) {
+        const half = ds / 2;
+        drawSubband(dx + half, dy, half, half, 'HL1');
+        drawSubband(dx, dy + half, half, half, 'LH1');
+        drawSubband(dx + half, dy + half, half, half, 'HH1');
+        if (l2 > 0.02) {
+          const q = half / 2;
+          drawSubband(dx + q, dy, q, q, 'HL2');
+          drawSubband(dx, dy + q, q, q, 'LH2');
+          drawSubband(dx + q, dy + q, q, q, 'HH2');
+          if (l3 > 0.02) {
+            const e = q / 2;
+            drawSubband(dx, dy, e, e, 'LL3', true);
+            drawSubband(dx + e, dy, e, e, 'HL3');
+            drawSubband(dx, dy + e, e, e, 'LH3');
+            drawSubband(dx + e, dy + e, e, e, 'HH3');
+          } else {
+            drawSubband(dx, dy, q, q, 'LL2', true);
+          }
+        } else {
+          drawSubband(dx, dy, half, half, 'LL1', true);
+        }
+      }
+
+      ctx.textAlign = 'left';
+      ctx.font = `600 16px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.boneMuted;
+      ctx.fillText('5/3 REVERSIBLE (i64) & 9/7 IRREVERSIBLE (f64) DWT + EBCOT TIER-1/2', dx, dy + ds + 40);
+
+      // Right: Headline + All 10 Codecs Grid + J2K Telemetry Callout
+      const rx = 836;
+      ctx.font = `900 68px ${DISPLAY_FONT}`;
+      ctx.fillStyle = PAL.boneInk;
+      ctx.fillText('ALL 10 GRIB2 CODECS.', rx, 224);
+      ctx.fillStyle = PAL.cobalt;
+      ctx.fillText('READ & WRITE IN RUST.', rx, 298);
+
+      const codecs = [
+        ['5.0', 'Simple Packing (up to 32-bit)', false],
+        ['5.2', 'Complex Packing', false],
+        ['5.3', 'Complex + Spatial Diff (SPD)', false],
+        ['5.4', 'IEEE 32 / 64 Float', false],
+        ['5.40', 'JPEG2000 (READ & WRITE · 32-bit)', true],
+        ['5.41', 'Portable Network Graphics (PNG)', false],
+        ['5.42', 'CCSDS / AEC Adaptive Entropy', false],
+        ['5.50', 'Spectral Simple Packing', false],
+        ['5.51', 'Spectral Complex Packing', false],
+        ['5.61 / 5.200', 'Logarithmic & Run-Length (RLE)', false],
+      ];
+
+      const rowH = 44;
+      const startY = 342;
+      for (let i = 0; i < codecs.length; i++) {
+        const [tpl, name, hero] = codecs[i];
+        const y = startY + i * rowH;
+        const p = outExpo(mapRange(localT, 0.1 + i * 0.08, 0.35 + i * 0.08));
+        ctx.save();
+        ctx.globalAlpha = p;
+        ctx.fillStyle = hero ? PAL.cobalt : PAL.boneCard;
+        ctx.fillRect(rx, y, 988, rowH - 5);
+        ctx.strokeStyle = hero ? PAL.cobalt : PAL.boneLine;
+        ctx.strokeRect(rx, y, 988, rowH - 5);
+
+        ctx.font = `700 17px ${MONO_FONT}`;
+        ctx.fillStyle = hero ? PAL.white : PAL.cobalt;
+        ctx.fillText(tpl, rx + 18, y + 26);
+
+        ctx.font = `${hero ? '800' : '600'} 20px ${DISPLAY_FONT}`;
+        ctx.fillStyle = hero ? PAL.white : PAL.boneInk;
+        ctx.fillText(name, rx + 168, y + 27);
+
+        ctx.textAlign = 'right';
+        ctx.font = `600 15px ${MONO_FONT}`;
+        ctx.fillStyle = hero ? '#BAE6FD' : PAL.teal;
+        ctx.fillText(hero ? 'PURE RUST · ZERO OPENJPEG' : 'READ + WRITE', rx + 968, y + 25);
+        ctx.restore();
+      }
+
+      // Telemetry strip bottom right
+      const metA = outExpo(mapRange(localT, 1.5, 2.2));
+      ctx.save();
+      ctx.globalAlpha = metA;
+      const metrics = [
+        ['9.29×', 'LOSSLESS J2K COMPRESSION'],
+        ['0.0', 'MAX_ABS ERROR vs ecCodes 2.50'],
+      ];
+      for (let m = 0; m < 2; m++) {
+        const mx = rx + m * 504;
+        const my = 810;
+        ctx.fillStyle = PAL.boneInk;
+        ctx.fillRect(mx, my, 484, 132);
+        ctx.font = `900 54px ${DISPLAY_FONT}`;
+        ctx.fillStyle = m === 0 ? PAL.cyan : PAL.teal;
+        ctx.fillText(metrics[m][0], mx + 28, my + 70);
+        ctx.font = `600 16px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.bone;
+        ctx.fillText(metrics[m][1], mx + 28, my + 106);
+      }
+      ctx.restore();
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 5: 15.00 - 18.75 s (Bars 8-10, Obsidian) — GribJump & from_chunks
+    // -----------------------------------------------------------------------
+    function renderPlate5(ctx, t) {
+      const localT = t - 8 * BAR;
+      ctx.fillStyle = PAL.ink;
+      ctx.fillRect(0, 0, W, H);
+      drawEyebrow(ctx, '05 / GRIBJUMP SLICING & ZERO-COPY FROM_CHUNKS', 'SUB-MESSAGE BYTE RANGES · MINIMAL HEAP', true);
+
+      // TOP HALF: GribJump Laser Slicing
+      ctx.textAlign = 'left';
+      ctx.font = `900 52px ${DISPLAY_FONT}`;
+      const gjPrefix = 'GRIBJUMP: ';
+      const gjW = ctx.measureText(gjPrefix).width;
+      ctx.fillStyle = PAL.white;
+      ctx.fillText(gjPrefix, 96, 178);
+      ctx.fillStyle = PAL.cyan;
+      ctx.fillText('DECODE ONLY YOUR REGION.', 96 + gjW + 6, 178);
+
+      // File strip of 36 message blocks; 5 target blocks light up cyan via rays
+      const stripX = 96, stripY = 224, stripW = 1280, stripH = 190;
+      ctx.fillStyle = PAL.panel;
+      ctx.fillRect(stripX, stripY, stripW, stripH);
+      ctx.strokeStyle = PAL.panelBorder;
+      ctx.strokeRect(stripX, stripY, stripW, stripH);
+
+      const nBlocks = 32;
+      const bw = (stripW - 40) / nBlocks;
+      const raySweep = outExpo(mapRange(localT, 0.1, 1.4));
+      for (let i = 0; i < nBlocks; i++) {
+        const bx = stripX + 20 + i * bw;
+        const hit = (i >= 10 && i <= 15) || (i >= 22 && i <= 25);
+        ctx.fillStyle = hit ? 'rgba(56, 189, 248, 0.14)' : 'rgba(148, 163, 184, 0.08)';
+        ctx.fillRect(bx + 2, stripY + 26, bw - 4, stripH - 52);
+        if (hit && i / nBlocks <= raySweep) {
+          ctx.fillStyle = PAL.cyan;
+          ctx.fillRect(bx + 2, stripY + 72, bw - 4, 46);
+        }
+      }
+
+      // Laser beam from top-left reader down to active slice
+      const lx = lerp(stripX + 320, stripX + 940, raySweep);
+      drawSpark(ctx, lx, stripY + 95, [[stripX + 40, stripY + 22], [lx, stripY + 95]], PAL.cyan);
+
+      // Right badge: 23.96x FASTER
+      ctx.fillStyle = PAL.panel;
+      ctx.fillRect(1408, 224, 416, 190);
+      ctx.strokeStyle = PAL.cyan;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(1408, 224, 416, 190);
+      ctx.font = `900 72px ${DISPLAY_FONT}`;
+      ctx.fillStyle = PAL.cyan;
+      ctx.fillText('23.96×', 1438, 322);
+      ctx.font = `600 17px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.bone;
+      ctx.fillText('REGIONAL N320 SLICE SPEEDUP', 1438, 366);
+      ctx.fillStyle = PAL.ash;
+      ctx.fillText('ONLY 22.2% HTTP RANGE BYTES', 1438, 394);
+
+      // BOTTOM HALF: Zero-copy GribIndex.from_chunks heap comparison
+      strokeLine(ctx, 96, 470, W - 96, 470, 'rgba(242, 241, 238, 0.16)', 1.5);
+      ctx.font = `900 52px ${DISPLAY_FONT}`;
+      ctx.fillStyle = PAL.white;
+      ctx.fillText('ZERO-COPY MULTI-CHUNK INDEXING.', 96, 546);
+
+      const snapT = 4 * BEAT; // Beat 36 snare (16.875s localT=1.875s)
+      const isFlat = localT >= snapT;
+      const snapFlash = isFlat ? Math.exp(-(localT - snapT) * 14) : 0;
+
+      // Left oscilloscope trace box
+      const ox = 96, oy = 588, ow = 1120, oh = 360;
+      ctx.fillStyle = '#0D111A';
+      ctx.fillRect(ox, oy, ow, oh);
+      ctx.strokeStyle = isFlat ? PAL.teal : PAL.red;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(ox, oy, ow, oh);
+
+      // Trace curve (left half stays hazard red for b"".join() 63.38 MiB spike; right half snaps flat teal)
+      const samples = 96;
+      const midSample = Math.floor(samples * 0.48);
+      ctx.save();
+      ctx.beginPath();
+      for (let s = 0; s <= midSample; s++) {
+        const u = s / samples;
+        const px = ox + 28 + u * (ow - 56);
+        const hNorm = 0.25 + 0.62 * Math.sin(u * Math.PI * 1.9) + 0.06 * Math.sin(u * 45 + localT * 10);
+        const py = oy + oh - 36 - hNorm * (oh - 96);
+        if (s === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = PAL.red;
+      ctx.lineWidth = 4;
+      ctx.shadowColor = PAL.red;
+      ctx.shadowBlur = 16;
+      ctx.stroke();
+
+      ctx.beginPath();
+      for (let s = midSample; s <= samples; s++) {
+        const u = s / samples;
+        const px = ox + 28 + u * (ow - 56);
+        const hNorm = (s === midSample)
+          ? (0.25 + 0.62 * Math.sin((midSample / samples) * Math.PI * 1.9) + 0.06 * Math.sin((midSample / samples) * 45 + localT * 10))
+          : (isFlat ? 0.03 + snapFlash * 0.12 : 0.72 + 0.12 * Math.sin(u * 50 + localT * 14));
+        const py = oy + oh - 36 - hNorm * (oh - 96);
+        if (s === midSample) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = isFlat ? PAL.teal : PAL.red;
+      ctx.lineWidth = 4;
+      ctx.shadowColor = isFlat ? PAL.teal : PAL.red;
+      ctx.shadowBlur = 18;
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.font = `600 17px ${MONO_FONT}`;
+      ctx.fillStyle = PAL.red;
+      ctx.fillText('b"".join(chunks) -> 63.38 MiB HEAP SPIKE', ox + 30, oy + 42);
+      if (isFlat) {
+        ctx.fillStyle = PAL.teal;
+        ctx.textAlign = 'right';
+        ctx.fillText('GribIndex.from_chunks(chunks) -> 0.0001 MiB', ox + ow - 30, oy + 42);
+      }
+
+      // Right heap reduction cards
+      ctx.textAlign = 'left';
+      const cards = [
+        ['-100%', 'PYTHON HEAP (tracemalloc)', PAL.teal, 588],
+        ['-98.4%', 'PROCESS RSS DELTA ON 64 MiB PULL', PAL.cyan, 778],
+      ];
+      for (const [val, desc, col, cy] of cards) {
+        ctx.fillStyle = PAL.panel;
+        ctx.fillRect(1254, cy, 570, 170);
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(1254, cy, 570, 170);
+        ctx.font = `900 68px ${DISPLAY_FONT}`;
+        ctx.fillStyle = col;
+        ctx.fillText(val, 1286, cy + 88);
+        ctx.font = `600 17px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.ash;
+        ctx.fillText(desc, 1286, cy + 132);
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 6: 18.75 - 22.50 s (Bars 10-12) — 38.3x Speedup & Climax Slabs
+    // -----------------------------------------------------------------------
+    function renderPlate6(ctx, t) {
+      const localT = t - 10 * BAR;
+      if (localT < BAR) {
+        // Bar 10 (Bone Paper): 3.63 GiB Wall-Clock Time (lower is faster)
+        ctx.fillStyle = PAL.bone;
+        ctx.fillRect(0, 0, W, H);
+        drawEyebrow(ctx, '06 / WORKLOAD BENCHMARK · 3.63 GiB (4,392 MSGS)', 'LOWER IS FASTER · INTEL XEON GOLD · 26 THREADS', false);
+
+        ctx.textAlign = 'left';
+        ctx.font = `900 68px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.boneInk;
+        ctx.fillText('3.63 GiB WALL-CLOCK TIME.', 96, 218);
+
+        ctx.textAlign = 'right';
+        ctx.font = `700 22px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.cobalt;
+        ctx.fillText('LOWER IS FASTER ↓', 1824, 214);
+        ctx.textAlign = 'left';
+
+        const raceP = outExpo(mapRange(localT, 0.08, 1.25));
+        const axisMax = 100;
+        const maxTrack = 1480;
+
+        // Hairline vertical gridlines and 0..100 s axis ticks
+        ctx.lineWidth = 1;
+        ctx.textAlign = 'center';
+        ctx.font = `600 18px ${MONO_FONT}`;
+        for (const tick of [0, 25, 50, 75, 100]) {
+          const tx = 96 + (tick / axisMax) * maxTrack;
+          ctx.strokeStyle = '#DCD9D2';
+          ctx.beginPath();
+          ctx.moveTo(tx, 310);
+          ctx.lineTo(tx, 815);
+          ctx.stroke();
+          ctx.fillStyle = '#64748B';
+          ctx.fillText(`${tick} s`, tx, 842);
+        }
+        ctx.textAlign = 'left';
+
+        const rows = [
+          ['cfgrib cold (.idx write)', 99.85, PAL.red, 340],
+          ['cfgrib warm (cached .idx)', 68.87, '#64748B', 520],
+          ['gribx (pure Rust · zero .idx)', 2.61, PAL.cobalt, 700],
+        ];
+
+        let gribxBarW = 0;
+        for (const [label, secs, col, ry] of rows) {
+          ctx.font = `700 24px ${DISPLAY_FONT}`;
+          ctx.fillStyle = PAL.boneInk;
+          ctx.fillText(label, 96, ry - 18);
+
+          ctx.fillStyle = 'rgba(228, 226, 221, 0.72)';
+          ctx.fillRect(96, ry, maxTrack, 76);
+
+          const isGribx = secs < 10;
+          const barW = isGribx
+            ? (raceP > 0.01 ? Math.max(24, maxTrack * (secs / axisMax) * raceP) : 0)
+            : Math.max(12, maxTrack * (secs / axisMax) * raceP);
+          if (isGribx) gribxBarW = barW;
+
+          ctx.fillStyle = col;
+          ctx.fillRect(96, ry, barW, 76);
+
+          if (isGribx) {
+            const valStr = `${secs.toFixed(2)} s`;
+            ctx.font = `900 44px ${DISPLAY_FONT}`;
+            ctx.fillStyle = PAL.cobalt;
+            ctx.fillText(valStr, 96 + barW + 24, ry + 54);
+            const valW = ctx.measureText(valStr).width;
+
+            const badgeA = outExpo(mapRange(localT, 0.35, 0.70));
+            if (badgeA > 0.01) {
+              const badgeText = '38.3× FASTER · 1.39 GiB/s';
+              ctx.font = `700 22px ${MONO_FONT}`;
+              const textW = ctx.measureText(badgeText).width;
+              const badgeW = textW + 44;
+              const badgeX = 96 + barW + 24 + valW + 24;
+              const badgeY = ry + 12;
+
+              ctx.save();
+              ctx.globalAlpha = badgeA;
+              ctx.fillStyle = PAL.ink;
+              ctx.fillRect(badgeX, badgeY, badgeW, 52);
+              ctx.fillStyle = PAL.cyan;
+              ctx.fillRect(badgeX, badgeY, 4, 52);
+              ctx.fillText(badgeText, badgeX + 24, badgeY + 34);
+              ctx.restore();
+            }
+          } else {
+            ctx.font = `900 40px ${DISPLAY_FONT}`;
+            ctx.fillStyle = col;
+            ctx.fillText(`${secs.toFixed(2)} s`, 96 + barW + 24, ry + 52);
+          }
+        }
+
+        // gribx finish spark anchored at right tip of gribx's short bar
+        if (gribxBarW > 0) {
+          drawSpark(ctx, 96 + gribxBarW, 738, [[96, 738], [96 + gribxBarW, 738]], PAL.cyan);
+        }
+      } else {
+        // Bar 11 (Hard Cut to Obsidian): Colossal 38.3x Typographic Climax
+        const ct = localT - BAR;
+        const pulse = kickPulse(t, 6.5);
+        ctx.fillStyle = PAL.ink;
+        ctx.fillRect(0, 0, W, H);
+        drawEyebrow(ctx, '06 / CLIMAX VERIFICATION', 'BIT-EXACT · ALL GATES GREEN', true);
+
+        const sc = lerp(1.22, 1.0, outExpo(mapRange(ct, 0, 0.25))) + pulse * 0.025;
+        ctx.save();
+        ctx.translate(W / 2, 330);
+        ctx.scale(sc, sc);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = `900 310px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.cyan;
+        ctx.shadowColor = 'rgba(56, 189, 248, 0.55)';
+        ctx.shadowBlur = 44;
+        ctx.fillText('38.3×', 0, 0);
+        ctx.restore();
+
+        // 4 bold architectural metric slabs locking on each beat
+        const slabs = [
+          ['0', 'C RUNTIME LIBRARIES', PAL.white],
+          ['1.74 MiB', 'SELF-CONTAINED WHEEL', PAL.cyan],
+          ['0.0', 'MAX_ABS vs ecCodes', PAL.teal],
+          ['39.5 MiB', 'LAZY IMPORT PEAK RSS', PAL.white],
+        ];
+        const sw = 414, gap = 24;
+        const sx0 = W / 2 - (sw * 4 + gap * 3) / 2;
+        for (let i = 0; i < 4; i++) {
+          const trigger = i * BEAT * 0.5;
+          if (ct < trigger) continue;
+          const p = outBack(mapRange(ct, trigger, trigger + 0.20));
+          const sx = sx0 + i * (sw + gap);
+          const sy = 620 + (1 - p) * 40;
+          ctx.fillStyle = PAL.panel;
+          ctx.fillRect(sx, sy, sw, 260);
+          ctx.strokeStyle = i === 1 ? PAL.cyan : PAL.panelBorder;
+          ctx.lineWidth = i === 1 ? 2.5 : 1.5;
+          ctx.strokeRect(sx, sy, sw, 260);
+
+          ctx.textAlign = 'left';
+          ctx.font = `900 66px ${DISPLAY_FONT}`;
+          ctx.fillStyle = slabs[i][2];
+          ctx.fillText(slabs[i][0], sx + 32, sy + 124);
+
+          ctx.font = `600 17px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.ash;
+          ctx.fillText(slabs[i][1], sx + 32, sy + 186);
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 7: 22.50 - 24.375 s (Bar 12, Obsidian) — 4-Beat Rapid Montage
+    // -----------------------------------------------------------------------
+    function renderPlate7(ctx, t) {
+      const localT = t - 12 * BAR;
+      const beatIdx = Math.min(3, Math.floor(localT / BEAT));
+      const bt = (localT % BEAT) / BEAT;
+      const cards = [
+        ['01 / XARRAY CHUNKING', 'PREFERRED_CHUNKS ALIGNED', 'chunks="auto" NEVER SPLITS A HORIZONTAL GRIB MESSAGE', 'LATITUDE & LONGITUDE STAY 100% INTACT'],
+        ['02 / DASK DISTRIBUTED', '240 B WORKER PICKLES', 'ZERO MMAP HANDLES SERIALIZED ACROSS CLUSTER NODES', 'PRESERVES LAZY GRIBJUMP SLICING'],
+        ['03 / ZERO-XARRAY CONTRACT', 'GRID_SPEC() & VERTICAL_COORDS()', 'CANONICAL F / O / N / HEALPIX / AK · BK DESCRIPTORS', '0 NUMPY · 0 XARRAY · 0 PANDAS IMPORTS'],
+        ['04 / STREAMING CLI', '3.73 GB/s GRIB_FILTER ENGINE', 'O(1) SEQUENTIAL STREAMING PASS-THROUGH · 5.81× FASTER', 'ZERO SUBPROCESSES · RUST NATIVE BINARY'],
+      ];
+      const [eyebrow, headline, sub1, sub2] = cards[beatIdx];
+      const dark = beatIdx % 2 === 0;
+      ctx.fillStyle = dark ? PAL.ink : PAL.bone;
+      ctx.fillRect(0, 0, W, H);
+      drawEyebrow(ctx, '07 / ECOSYSTEM MONTAGE', eyebrow, dark);
+
+      const slam = outExpo(mapRange(bt, 0, 0.45));
+      ctx.save();
+      ctx.translate(W / 2, H / 2 - 20);
+      const sc = lerp(1.12, 1.0, slam);
+      ctx.scale(sc, sc);
+      ctx.textAlign = 'center';
+
+      ctx.font = `600 22px ${MONO_FONT}`;
+      ctx.fillStyle = dark ? PAL.cyan : PAL.cobalt;
+      ctx.fillText(eyebrow, 0, -130);
+
+      ctx.font = `900 88px ${DISPLAY_FONT}`;
+      ctx.fillStyle = dark ? PAL.white : PAL.boneInk;
+      ctx.fillText(headline, 0, 0);
+
+      ctx.font = `600 26px ${MONO_FONT}`;
+      ctx.fillStyle = dark ? PAL.teal : PAL.boneMuted;
+      ctx.fillText(sub1, 0, 96);
+      ctx.fillText(sub2, 0, 140);
+      ctx.restore();
+
+      // Persistent wavefront indicator bar
+      const pBar = (localT / BAR) * (W - 192);
+      strokeLine(ctx, 96, H - 96, W - 96, H - 96, dark ? PAL.faintLight : PAL.boneLine, 2);
+      strokeLine(ctx, 96, H - 96, 96 + pBar, H - 96, PAL.cyan, 4);
+      drawSpark(ctx, 96 + pBar, H - 96, null, PAL.cyan);
+    }
+
+    // -----------------------------------------------------------------------
+    // Plate 8: 24.375 - 26.25 s (Bar 13, Obsidian) — Rewind Flash & Loop Bookend
+    // -----------------------------------------------------------------------
+    function renderPlate8(ctx, t) {
+      const localT = t - 13 * BAR;
+      // First 0.48s: rapid 4-plate reverse rewind montage (6 -> 5 -> 4 -> 2)
+      if (localT < 0.48) {
+        const slot = Math.floor(localT / 0.12);
+        const rewindTimes = [11.3 * BAR, 8.8 * BAR, 6.8 * BAR, 3.1 * BAR];
+        renderPlateDirect(ctx, rewindTimes[Math.min(3, slot)]);
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.12)';
+        ctx.fillRect(0, 0, W, H);
+        ctx.font = `700 28px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.cyan;
+        ctx.textAlign = 'right';
+        ctx.fillText('<< REWIND', W - 96, 110);
+        return;
+      }
+
+      // Snap cleanly back into Frame 0 geometry!
+      const p = outExpo(mapRange(localT, 0.48, 1.35));
+      const settle = inOutQuart(mapRange(localT, 1.45, BAR));
+      ctx.fillStyle = PAL.ink;
+      ctx.fillRect(0, 0, W, H);
+
+      ctx.strokeStyle = 'rgba(242, 241, 238, 0.045)';
+      ctx.lineWidth = 1;
+      for (let x = 240; x < W; x += 240) strokeLine(ctx, x, 0, x, H, ctx.strokeStyle, 1);
+      for (let y = 180; y < H; y += 180) strokeLine(ctx, 0, y, W, y, ctx.strokeStyle, 1);
+
+      // Crop-marks close cleanly back to exact Frame 0 margin (96, 72)
+      const cmX = lerp(-120, 96, p);
+      const cmY = lerp(-120, 72, p);
+      drawCropMarks(ctx, cmX, cmY, 44, 'rgba(56, 189, 248, 0.72)', 2.2);
+
+      // Emblem returns to exact Plate 1 opening size/pos at end settle
+      const emblemScale = lerp(0.84, 0.78, settle);
+      const emblemY = lerp(370, H / 2 - 40, settle);
+      drawEmblem(ctx, W / 2, emblemY, emblemScale, lerp(0.55, 0, settle), 0.35 * (1 - settle));
+
+      // Install pill + GitHub URL fades cleanly into Frame 0 spark convergence
+      const uiAlpha = p * (1 - settle);
+      if (uiAlpha > 0.01) {
+        ctx.save();
+        ctx.globalAlpha = uiAlpha;
+        ctx.textAlign = 'center';
+
+        ctx.fillStyle = PAL.panel;
+        ctx.fillRect(W / 2 - 260, 620, 520, 86);
+        ctx.strokeStyle = PAL.cyan;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(W / 2 - 260, 620, 520, 86);
+
+        ctx.font = `700 34px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.white;
+        ctx.fillText('$ pip install gribx', W / 2, 675);
+
+        ctx.font = `600 20px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.ash;
+        ctx.fillText('github.com/skyborn-org/gribx  ·  v0.2.0', W / 2, 766);
+        ctx.restore();
+      }
+
+      if (settle > 0.05) {
+        drawSpark(ctx, lerp(W / 2, 180, settle), lerp(H / 2 - 40, 880, settle), null, PAL.cyan);
+      }
+    }
+
+    function renderPlateDirect(ctx, rawT) {
+      const t = clamp(rawT, 0, DURATION);
+      if (t < 2 * BAR) renderPlate1(ctx, t);
+      else if (t < 4 * BAR) renderPlate2(ctx, t);
+      else if (t < 6 * BAR) renderPlate3(ctx, t);
+      else if (t < 8 * BAR) renderPlate4(ctx, t);
+      else if (t < 10 * BAR) renderPlate5(ctx, t);
+      else if (t < 12 * BAR) renderPlate6(ctx, t);
+      else if (t < 13 * BAR) renderPlate7(ctx, t);
+      else renderPlate8(ctx, t);
+    }
+
+    function motionBlurSamplesFor(t) {
+      // Activate 4x temporal motion blur around whip transitions & downbeat slams
+      const hotspots = [
+        [BAR - 0.05, BAR + 0.36],
+        [3.70, 3.95],
+        [4 * BAR - 0.55, 4 * BAR + 0.25],
+        [5.85 * BAR, 6.20 * BAR],
+        [10.90 * BAR, 11.30 * BAR],
+        [12 * BAR, 13 * BAR],
+        [13 * BAR, 13.30 * BAR],
+      ];
+      for (const [a, b] of hotspots) {
+        if (t >= a && t <= b) return 4;
+      }
+      return 1;
+    }
+
+    window.renderAt = function renderAt(tRaw) {
+      const t = ((tRaw % DURATION) + DURATION) % DURATION;
+      const nSub = motionBlurSamplesFor(t);
+
+      if (nSub === 1) {
+        renderPlateDirect(stageCtx, t);
+      } else {
+        const shutter = 0.009;
+        for (let k = 0; k < nSub; k++) {
+          const ts = Math.max(0, t - shutter * (k / nSub));
+          renderPlateDirect(workCtx, ts);
+          stageCtx.save();
+          stageCtx.globalAlpha = 1 / (k + 1);
+          stageCtx.drawImage(workCanvas, 0, 0);
+          stageCtx.restore();
+        }
+      }
+
+      // Subtle static architectural paper/grain texture (skipped when ?nograin=1 for crisp GIF LZW)
+      if (!NO_GRAIN) {
+        stageCtx.save();
+        stageCtx.globalAlpha = 0.018;
+        const pat = stageCtx.createPattern(grainCanvas, 'repeat');
+        stageCtx.fillStyle = pat;
+        stageCtx.fillRect(0, 0, W, H);
+        stageCtx.restore();
+      }
+    };
+
+    window.renderFrameDataUrl = function renderFrameDataUrl(tRaw) {
+      window.renderAt(tRaw);
+      return stage.toDataURL('image/png');
+    };
+
+    // Interactive preview mode when not ?render=1
+    const params = new URLSearchParams(window.location.search);
+    const NO_GRAIN = params.get('nograin') === '1';
+    if (params.get('render') === '1') {
+      document.body.classList.add('is-render');
+      window.renderAt(parseFloat(params.get('t') || '0'));
+      return;
+    }
+
+    let curT = parseFloat(params.get('t') || '0');
+    let playing = false;
+    let lastTs = 0;
+    const playBtn = document.getElementById('play-btn');
+    const scrub = document.getElementById('scrub');
+    const readout = document.getElementById('time-readout');
+
+    function updateUi() {
+      scrub.value = curT.toFixed(2);
+      const bar = Math.floor(curT / BAR);
+      readout.textContent = `${curT.toFixed(2)}s / ${DURATION.toFixed(2)}s · BAR ${bar}`;
+    }
+
+    function tick(ts) {
+      if (playing) {
+        if (lastTs) curT = (curT + (ts - lastTs) / 1000) % DURATION;
+        lastTs = ts;
+        window.renderAt(curT);
+        updateUi();
+        requestAnimationFrame(tick);
+      }
+    }
+
+    const togglePlay = () => {
+      playing = !playing;
+      playBtn.textContent = playing ? 'PAUSE' : 'PLAY';
+      lastTs = 0;
+      if (playing) requestAnimationFrame(tick);
+    };
+
+    playBtn.addEventListener('click', togglePlay);
+    scrub.addEventListener('input', () => {
+      curT = parseFloat(scrub.value);
+      window.renderAt(curT);
+      updateUi();
+    });
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+      if (e.code === 'ArrowRight') { curT = (curT + 1.0) % DURATION; window.renderAt(curT); updateUi(); }
+      if (e.code === 'ArrowLeft') { curT = (curT - 1.0 + DURATION) % DURATION; window.renderAt(curT); updateUi(); }
+      if (e.key === ']') { curT = (curT + BAR) % DURATION; window.renderAt(curT); updateUi(); }
+      if (e.key === '[') { curT = (curT - BAR + DURATION) % DURATION; window.renderAt(curT); updateUi(); }
+    });
+
+    Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 2000))]).then(() => {
+      window.renderAt(curT);
+      updateUi();
+    });
+  })();
+  </script>
+</body>
+</html>
