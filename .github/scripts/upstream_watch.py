@@ -623,12 +623,19 @@ def render_report(
         lines.append(quiet_str)
         lines.append("")
 
+    repos_by_track: dict[str, list[str]] = {}
+    for entry in baseline.get("repositories") or []:
+        t_id = str(entry.get("track") or "gribx")
+        repos_by_track.setdefault(t_id, []).append(f"`{entry['repo']}`")
+    gribx_list = ", ".join(repos_by_track.get("gribx", [])) or "`ecmwf/eccodes`"
+    postproc_list = ", ".join(repos_by_track.get("downstream-postproc", [])) or "`ecmwf-ifs/openifs`"
+
     lines.extend(
         [
             "### Manual Triage Checklist",
             "",
-            "- `[gribx]` Inspect any `ecmwf/eccodes`, `ecmwf/cfgrib`, `MathisRosenhauer/libaec`, or `ecmwf/gribjump` release/commit/fix PR for GRIB1/GRIB2 template, CCSDS, partial-jump, or definition table updates (`eccodes-sync.yml` if `definitions/grib2` changed).",
-            "- `[downstream-postproc]` Review `ecmwf-ifs/openifs`, `ecmwf-ifs/ectrans`, `ecmwf/mir`, `ecmwf/eckit`, `ecmwf/atlas`, and `ecmwf/earthkit-meteo` signals offline for the anonymized private downstream post-processing engine.",
+            f"- `[gribx]` Inspect {gribx_list} signals for GRIB1/GRIB2 template, CCSDS/J2K/NOAA, partial-jump, remote index, or definition table updates (`eccodes-sync.yml` if `definitions/grib2` changed).",
+            f"- `[downstream-postproc]` Review {postproc_list} signals offline for the anonymized private downstream post-processing engine.",
             "- Refresh `.github/upstream-baseline.json` once upstream changes are evaluated or absorbed.",
             "",
             f"<!-- upstream-watch-digest:{digest} -->",
@@ -758,7 +765,7 @@ def main(argv: list[str] | None = None) -> int:
 
     results_by_idx: dict[int, dict] = {}
     errors: list[str] = []
-    with ThreadPoolExecutor(max_workers=min(4, len(repos_cfg))) as pool:
+    with ThreadPoolExecutor(max_workers=min(5, len(repos_cfg))) as pool:
         futs = {
             pool.submit(
                 inspect_repo,
