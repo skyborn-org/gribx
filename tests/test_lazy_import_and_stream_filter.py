@@ -29,14 +29,18 @@ def _subproc_env() -> dict[str, str]:
 
 
 def _run_py(code: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    proc = subprocess.run(
         [sys.executable, "-B", "-c", code],
         capture_output=True,
         text=True,
         timeout=30,
         env=_subproc_env(),
-        check=True,
     )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"subprocess failed rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    return proc
 
 
 def _make_grid(ni: int = 16, nj: int = 9) -> dict[str, Any]:
@@ -95,12 +99,22 @@ def _write_sample_grib(path: Path, *, hours: int = 24, levels: tuple[int, ...] =
 
 def test_import_gribx_lazy_no_heavy_deps_and_low_peak_rss() -> None:
     code = """
-import resource, sys
+import pathlib, resource, sys
 import gribx
 heavy = sorted({"numpy", "xarray", "pandas"} & set(sys.modules))
 assert not heavy, f"heavy modules imported on import gribx: {heavy}"
-raw_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-rss_mib = raw_rss / (1024.0 * 1024.0) if sys.platform == "darwin" else raw_rss / 1024.0
+# Linux fork+exec preserves the parent's hiwater_rss in RUSAGE_SELF, so read VmHWM when available.
+rss_mib = None
+if sys.platform.startswith("linux"):
+    status_path = pathlib.Path("/proc/self/status")
+    if status_path.exists():
+        for line in status_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmHWM:"):
+                rss_mib = int(line.split()[1]) / 1024.0
+                break
+if rss_mib is None:
+    raw_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    rss_mib = raw_rss / (1024.0 * 1024.0) if sys.platform == "darwin" else raw_rss / 1024.0
 assert rss_mib < 75.0, f"Peak RSS too high on import gribx: {rss_mib:.2f} MiB"
 print(f"RSS_MIB={rss_mib:.2f}")
 """
