@@ -62,6 +62,9 @@ dev = [
 [project.entry-points."xarray.backends"]
 gribx = "gribx.xarray_plugin:GribxBackendEntrypoint"
 
+[project.scripts]
+gribx = "gribx.cli:main"
+
 [tool.maturin]
 module-name = "gribx._gribx_rs"
 manifest-path = "rust/gribx-py/Cargo.toml"

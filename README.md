@@ -41,7 +41,8 @@
 
 - **Zero `libeccodes` runtime**: Self-contained wheel with embedded WMO parameter tables; depends only on `numpy` and `xarray`.
 - **Zero `.idx` sidecars**: Scans GRIB1/GRIB2 headers directly in memory with lock-free multi-threaded decoding.
-- **Read & write in pure Rust**: Drop-in `xr.open_dataset(..., engine="gribx")`, `gribx.open_file`, multi-grid `gribx.open_datasets`, and native GRIB2 export via `gribx.to_grib`.
+- **Read, jump & write in pure Rust**: Drop-in `xr.open_dataset(..., engine="gribx")`, multi-file `gribx.open_mfdataset`, regional `GribJump` slicing & `gribx.extract_points`, HTTP Range `gribx.open_remote` / `open_remote_async`, and native GRIB2 export via `gribx.to_grib`.
+- **Zero-subprocess CLI & filter/repack**: Built-in `gribx` CLI (`ls`, `dump`, `copy`, `filter`, `compare`, `repack`) and `gribx.filter_grib` / `repack_grib` / `compare_grib` with zero child processes.
 - **Bit-exact & low peak RSS**: Verified `max_abs = 0.0` across multi-GiB archives with optional `pip install "gribx[eccodes]"` fallback for >24-bit JPEG2000.
 
 ---
@@ -93,6 +94,33 @@ datasets = gribx.open_datasets("multi_grid.grib")
 
 # cfgrib-compatible hypercube reader
 hc = gribx.open_file("forecast_levels.grib")
+
+# Lazy GribJump regional slicing & nearest-point station extraction
+sub = ds["t"].isel(latitude=slice(10, 30), longitude=slice(20, 50)).load()
+pts = gribx.extract_points("forecast_levels.grib", [39.9, 51.5], [116.4, -0.1])
+
+# Parallel multi-file dataset opening (preserves lazy GribJump slicing)
+mf = gribx.open_mfdataset("runs/era5_*.grib2", parallel=True)
+
+# Remote HTTP Range pull via .index / .idx (sync or async)
+rem = gribx.open_remote("https://example.org/forecast.grib2", lat_slice=(20.0, 45.0), lon_slice=(100.0, 130.0))
+```
+
+### Filter, Repack & CLI (`gribx`)
+
+```python
+import gribx
+
+# Pure-Rust ecCodes-style filter rules & parallel repacking (zero subprocesses)
+gribx.filter_grib("era5_24h.grib2", rule_file="split.rules")
+gribx.repack_grib("in.grib2", "out_ccsds.grib2", packing="grid_ccsds", bits_per_value=16)
+report = gribx.compare_grib("in.grib2", "out_ccsds.grib2", atol=1e-4)
+```
+
+```bash
+gribx ls forecast.grib2 --where "shortName == 't' && level <= 500"
+gribx repack forecast.grib2 compact.grib2 --packing grid_ccsds --bits-per-value 16
+gribx compare forecast.grib2 compact.grib2 --atol 1e-4
 ```
 
 ### Write GRIB1 & GRIB2 (`gribx.to_grib`)

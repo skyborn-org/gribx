@@ -4,8 +4,15 @@ pub mod codecs;
 pub mod extra_codecs;
 pub mod grib1;
 pub mod grib2;
+pub mod jump;
 pub mod scanning;
 pub mod spectral;
+
+pub use jump::{
+    build_jump_plan, decode_complex_ranges, decode_grib_ranges, decode_submessage_sliced_payload,
+    plan_submessage_byte_ranges, BitmapJumpIndex, CcsdsRsiIndex, ComplexGroupIndex, JumpPlan,
+    RangeSpec, SubmessageByteRange,
+};
 
 use rayon::prelude::*;
 

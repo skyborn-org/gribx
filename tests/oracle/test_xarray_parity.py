@@ -203,6 +203,10 @@ def test_batched_ondisk_array_single_decode_batch_call(monkeypatch: pytest.Monke
                 call_counts.append(len(indices))
                 return real_index.decode_batch(indices, **kwargs)
 
+            def decode_ranges_batch(self, msg_indices, ranges, **kwargs):
+                call_counts.append(len(msg_indices))
+                return real_index.decode_ranges_batch(msg_indices, ranges, **kwargs)
+
         monkeypatch.setattr(ondisk, "index", _CountingIndexProxy())
         sub = var[0:3, 0:2, :, 10:20, 30:50].values
         assert sub.shape == (3, 2, 2, 10, 20)

@@ -832,8 +832,92 @@ def expand_item(item: tuple[Any, ...], shape: Sequence[int]) -> tuple[list[int],
     return tuple(expanded)
 
 
+def _expand_axis_indices(item: Any, size: int) -> tuple[list[int], bool, bool]:
+    """Expand a single axis indexer into ``(indices, is_int, is_full_forward)``."""
+    if isinstance(item, (int, np.integer)):
+        idx = int(item)
+        if idx < 0:
+            idx += size
+        if idx < 0 or idx >= size:
+            raise IndexError(f"index {item} is out of bounds for axis with size {size}")
+        return [idx], True, False
+    if isinstance(item, slice):
+        start, stop, step = item.indices(size)
+        indices = list(range(start, stop, step))
+        is_full = step == 1 and start == 0 and stop == size
+        return indices, False, is_full
+    if isinstance(item, (list, tuple, np.ndarray)):
+        raw = [int(e) for e in item]
+        indices = []
+        for idx in raw:
+            if idx < 0:
+                idx += size
+            if idx < 0 or idx >= size:
+                raise IndexError(f"index {idx} is out of bounds for axis with size {size}")
+            indices.append(idx)
+        return indices, False, False
+    raise TypeError(f"Unsupported geographic index type {type(item)!r}")
+
+
+def _build_contiguous_ranges_2d(
+    j_indices: list[int],
+    i_indices: list[int],
+    nx: int,
+) -> list[tuple[int, int]] | None:
+    """Return coalesced ``(start, len)`` runs when 2D selection is forward-ordered and contiguous along ``i``."""
+    if not j_indices or not i_indices:
+        return []
+    # Require strictly contiguous increasing i_indices (step == 1) and strictly increasing j_indices.
+    for pos in range(1, len(i_indices)):
+        if i_indices[pos] != i_indices[pos - 1] + 1:
+            return None
+    for pos in range(1, len(j_indices)):
+        if j_indices[pos] <= j_indices[pos - 1]:
+            return None
+
+    i_start = i_indices[0]
+    i_len = len(i_indices)
+    if i_len == nx:
+        # Coalesce adjacent full rows into single contiguous ranges.
+        ranges: list[tuple[int, int]] = []
+        run_start = j_indices[0]
+        run_rows = 1
+        for j in j_indices[1:]:
+            if j == run_start + run_rows:
+                run_rows += 1
+            else:
+                ranges.append((run_start * nx, run_rows * nx))
+                run_start = j
+                run_rows = 1
+        ranges.append((run_start * nx, run_rows * nx))
+        return ranges
+
+    return [(j * nx + i_start, i_len) for j in j_indices]
+
+
+def _build_contiguous_ranges_1d(indices: list[int]) -> list[tuple[int, int]] | None:
+    """Return coalesced ``(start, len)`` runs when 1D selection is strictly increasing."""
+    if not indices:
+        return []
+    for pos in range(1, len(indices)):
+        if indices[pos] <= indices[pos - 1]:
+            return None
+    ranges: list[tuple[int, int]] = []
+    run_start = indices[0]
+    run_len = 1
+    for idx in indices[1:]:
+        if idx == run_start + run_len:
+            run_len += 1
+        else:
+            ranges.append((run_start, run_len))
+            run_start = idx
+            run_len = 1
+    ranges.append((run_start, run_len))
+    return ranges
+
+
 class GribxOnDiskArray:
-    """Lazy array backed by ``GribIndex.decode_batch`` and optional ecCodes fallback."""
+    """Lazy array backed by ``GribIndex.decode_batch``, ``GribJump`` range decoding, and optional ecCodes fallback."""
 
     def __init__(
         self,
@@ -905,6 +989,103 @@ class GribxOnDiskArray:
                 rows.append(np.asarray(arr, dtype=self.dtype).ravel())
             return np.stack(rows, axis=0)
 
+    def _try_decode_geo_subset(
+        self,
+        batch_indices: list[int],
+        geo_item: tuple[Any, ...],
+        geo_shape: tuple[int, ...],
+    ) -> tuple[np.ndarray, tuple[int, ...], tuple[bool, ...]] | None:
+        """Attempt GribJump partial decode when ``geo_item`` selects a strict geographic subset."""
+        if self.geo_ndim not in (1, 2) or not geo_item:
+            return None
+        padded = tuple(geo_item) + (slice(None),) * (self.geo_ndim - len(geo_item))
+        if len(padded) != self.geo_ndim:
+            return None
+
+        dtype_str = self._dtype_str()
+        alt_scan = self.geo_ndim == 2
+
+        if self.geo_ndim == 1:
+            idx_list, is_int, is_full = _expand_axis_indices(padded[0], geo_shape[0])
+            if is_full:
+                return None
+            out_geo_shape = (len(idx_list),)
+            squeeze_mask = (is_int,)
+            if len(idx_list) == 0:
+                return np.empty((len(batch_indices), 0), dtype=self.dtype), out_geo_shape, squeeze_mask
+            if not batch_indices:
+                return np.empty((0, len(idx_list)), dtype=self.dtype), out_geo_shape, squeeze_mask
+
+            ranges = _build_contiguous_ranges_1d(idx_list)
+            try:
+                if ranges is not None and hasattr(self.index, "decode_ranges_batch"):
+                    decoded = self.index.decode_ranges_batch(
+                        batch_indices,
+                        ranges,
+                        dtype=dtype_str,
+                        missing_value=float("nan"),
+                        apply_alternative_row_scan=False,
+                    )
+                elif hasattr(self.index, "extract_points"):
+                    decoded = self.index.extract_points(
+                        batch_indices,
+                        idx_list,
+                        dtype=dtype_str,
+                        missing_value=float("nan"),
+                        apply_alternative_row_scan=False,
+                    )
+                else:
+                    return None
+                return decoded, out_geo_shape, squeeze_mask
+            except (UnsupportedPackingError, PrecisionLimitError):
+                if self.fallback == "eccodes":
+                    return None
+                raise
+
+        ny, nx = geo_shape
+        j_list, j_is_int, j_full = _expand_axis_indices(padded[0], ny)
+        i_list, i_is_int, i_full = _expand_axis_indices(padded[1], nx)
+        if j_full and i_full:
+            return None
+
+        out_geo_shape = (len(j_list), len(i_list))
+        squeeze_mask = (j_is_int, i_is_int)
+        total_pts = len(j_list) * len(i_list)
+        if total_pts == 0:
+            return np.empty((len(batch_indices), 0), dtype=self.dtype), out_geo_shape, squeeze_mask
+        if not batch_indices:
+            return np.empty((0, total_pts), dtype=self.dtype), out_geo_shape, squeeze_mask
+
+        ranges_2d = _build_contiguous_ranges_2d(j_list, i_list, nx)
+        try:
+            if ranges_2d is not None and hasattr(self.index, "decode_ranges_batch"):
+                decoded = self.index.decode_ranges_batch(
+                    batch_indices,
+                    ranges_2d,
+                    dtype=dtype_str,
+                    missing_value=float("nan"),
+                    apply_alternative_row_scan=alt_scan,
+                )
+            elif hasattr(self.index, "extract_points"):
+                flat_pts = (
+                    np.asarray(j_list, dtype=np.int64)[:, None] * nx
+                    + np.asarray(i_list, dtype=np.int64)[None, :]
+                ).ravel()
+                decoded = self.index.extract_points(
+                    batch_indices,
+                    flat_pts,
+                    dtype=dtype_str,
+                    missing_value=float("nan"),
+                    apply_alternative_row_scan=alt_scan,
+                )
+            else:
+                return None
+            return decoded, out_geo_shape, squeeze_mask
+        except (UnsupportedPackingError, PrecisionLimitError):
+            if self.fallback == "eccodes":
+                return None
+            raise
+
     def __getitem__(self, item: tuple[Any, ...]) -> np.ndarray:
         header_ndim = len(self.shape) - self.geo_ndim
         header_item_tuple = item[:header_ndim]
@@ -912,7 +1093,9 @@ class GribxOnDiskArray:
         header_item_list = expand_item(header_item_tuple, header_shape)
         header_item = [{ix: pos for pos, ix in enumerate(it)} for it in header_item_list]
         geo_shape = self.shape[header_ndim:]
-        array_field_shape = tuple(len(it) for it in header_item_list) + geo_shape
+        geo_item = item[header_ndim:]
+        out_header_shape = tuple(len(it) for it in header_item_list)
+        array_field_shape = out_header_shape + geo_shape
 
         matched_targets: list[tuple[tuple[int, ...], int]] = []
         for header_indexes, message_ids in self.field_id_index.items():
@@ -928,13 +1111,70 @@ class GribxOnDiskArray:
         for dim_len in array_field_shape[:header_ndim]:
             expected_fields *= dim_len
 
+        # Fast regional GribJump path when a strict subset of geographic points is requested.
         if matched_targets and len(matched_targets) == expected_fields:
-            # Dense zero-copy fast path: every header slot is present, so sort into
-            # C-order, batch-decode once, and reshape directly without np.full().
             matched_targets.sort(key=lambda pair: pair[0])
+            jump_res = self._try_decode_geo_subset(
+                [msg_idx for _, msg_idx in matched_targets],
+                geo_item,
+                geo_shape,
+            )
+            if jump_res is not None:
+                decoded, out_geo_shape, geo_squeeze = jump_res
+                array = np.asarray(decoded.reshape(out_header_shape + out_geo_shape))
+                for k in range(self.geo_ndim - 1, -1, -1):
+                    if geo_squeeze[k]:
+                        ax = header_ndim + k
+                        array = array[(slice(None, None, None),) * ax + (0,)]
+                for i, it in reversed(list(enumerate(header_item_tuple))):
+                    if isinstance(it, (int, np.integer)):
+                        array = array[(slice(None, None, None),) * i + (0,)]
+                return array
+
             decoded = self._decode_indices([msg_idx for _, msg_idx in matched_targets])
             array_field = decoded.reshape(array_field_shape)
         else:
+            jump_probe = self._try_decode_geo_subset([], geo_item, geo_shape)
+            if jump_probe is not None:
+                _, out_geo_shape, geo_squeeze = jump_probe
+                out_shape = out_header_shape + out_geo_shape
+                array = np.full(out_shape, fill_value=np.nan, dtype=self.dtype)
+                if matched_targets:
+                    geo_size = 1
+                    for dim_len in out_geo_shape:
+                        geo_size *= dim_len
+                    chunk_rows = max(
+                        1,
+                        min(64, (16 * 1024 * 1024) // max(geo_size * self.dtype.itemsize, 1)),
+                    )
+                    used_fallback = False
+                    for start in range(0, len(matched_targets), chunk_rows):
+                        chunk = matched_targets[start : start + chunk_rows]
+                        chunk_res = self._try_decode_geo_subset(
+                            [msg_idx for _, msg_idx in chunk],
+                            geo_item,
+                            geo_shape,
+                        )
+                        if chunk_res is None:
+                            used_fallback = True
+                            break
+                        decoded_chunk = chunk_res[0]
+                        for row_pos, (array_field_indexes, _) in enumerate(chunk):
+                            reshaped = decoded_chunk[row_pos].reshape(out_geo_shape)
+                            if array_field_indexes:
+                                array[array_field_indexes] = reshaped
+                            else:
+                                array[...] = reshaped
+                    if not used_fallback:
+                        for k in range(self.geo_ndim - 1, -1, -1):
+                            if geo_squeeze[k]:
+                                ax = header_ndim + k
+                                array = array[(slice(None, None, None),) * ax + (0,)]
+                        for i, it in reversed(list(enumerate(header_item_tuple))):
+                            if isinstance(it, (int, np.integer)):
+                                array = array[(slice(None, None, None),) * i + (0,)]
+                        return array
+
             array_field = np.full(array_field_shape, fill_value=np.nan, dtype=self.dtype)
             if matched_targets:
                 geo_size = 1
@@ -1606,6 +1846,7 @@ def open_file(
     prefer_local: bool = False,
     definitions_path: Sequence[str] | None = None,
     cache_index: bool = True,
+    grib_index: GribIndex | None = None,
     **kwargs: Any,
 ) -> Dataset:
     """Open a GRIB file, ``bytes`` buffer, or file-like stream as a ``gribx.hypercube.Dataset``."""
@@ -1614,14 +1855,15 @@ def open_file(
     read_keys_list = list(read_keys)
     fbk = dict(filter_by_keys or {})
     time_dims_tuple = tuple(time_dims)
-    grib_index = open_grib_index(
-        path,
-        read_keys=read_keys_list,
-        errors=errors,
-        prefer_local=prefer_local,
-        definitions_path=defs_list_or_none(definitions_path),
-        cache_index=cache_index,
-    )
+    if grib_index is None:
+        grib_index = open_grib_index(
+            path,
+            read_keys=read_keys_list,
+            errors=errors,
+            prefer_local=prefer_local,
+            definitions_path=defs_list_or_none(definitions_path),
+            cache_index=cache_index,
+        )
     ignored = set(ignore_keys)
     index_keys = [
         k
@@ -1709,3 +1951,230 @@ def open_fieldset(
 
 def defs_list_or_none(definitions_path: Sequence[str] | None) -> list[str] | None:
     return list(definitions_path) if definitions_path is not None else None
+
+
+def _nearest_grid_point_indices(
+    gcoords: Mapping[str, Any],
+    q_lats: np.ndarray,
+    q_lons: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Map query ``(lat, lon)`` coordinates to nearest flat grid-point indices."""
+    kind = gcoords.get("kind")
+    if kind not in ("regular_1d", "regular_2d", "reduced_1d"):
+        raise ValueError(f"extract_points does not support grid coordinate kind {kind!r}")
+
+    n_q = int(q_lats.size)
+    if n_q == 0:
+        return (
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+        )
+
+    if kind == "regular_1d":
+        grid_lats = np.asarray(gcoords["latitudes"], dtype=np.float64)
+        grid_lons = np.asarray(gcoords["longitudes"], dtype=np.float64)
+        nx = int(grid_lons.size)
+        dlon = ((grid_lons[None, :] - q_lons[:, None] + 180.0) % 360.0) - 180.0
+        i_best = np.argmin(np.abs(dlon), axis=1)
+
+        qlat_rad = np.deg2rad(q_lats)[:, None]
+        qlon_rad = np.deg2rad(q_lons)[:, None]
+        glat_rad = np.deg2rad(grid_lats)[None, :]
+        blon_rad = np.deg2rad(grid_lons[i_best])[:, None]
+        cos_dist = (
+            np.sin(glat_rad) * np.sin(qlat_rad)
+            + np.cos(glat_rad) * np.cos(qlat_rad) * np.cos(blon_rad - qlon_rad)
+        )
+        j_best = np.argmax(cos_dist, axis=1)
+        flat_indices = (j_best * nx + i_best).astype(np.int64)
+        return flat_indices, grid_lats[j_best], grid_lons[i_best]
+
+    grid_lats = np.asarray(gcoords["latitudes"], dtype=np.float64).ravel()
+    grid_lons = np.asarray(gcoords["longitudes"], dtype=np.float64).ravel()
+    q_lat_r = np.deg2rad(q_lats)
+    q_lon_r = np.deg2rad(q_lons)
+    q_xyz = np.stack(
+        [
+            np.cos(q_lat_r) * np.cos(q_lon_r),
+            np.cos(q_lat_r) * np.sin(q_lon_r),
+            np.sin(q_lat_r),
+        ],
+        axis=1,
+    )
+
+    n_grid = int(grid_lats.size)
+    best_idx = np.zeros(n_q, dtype=np.int64)
+    best_dot = np.full(n_q, -2.0, dtype=np.float64)
+    chunk_size = 262144
+    for start in range(0, n_grid, chunk_size):
+        end = min(start + chunk_size, n_grid)
+        g_lat_r = np.deg2rad(grid_lats[start:end])
+        g_lon_r = np.deg2rad(grid_lons[start:end])
+        g_xyz = np.stack(
+            [
+                np.cos(g_lat_r) * np.cos(g_lon_r),
+                np.cos(g_lat_r) * np.sin(g_lon_r),
+                np.sin(g_lat_r),
+            ],
+            axis=0,
+        )
+        dots = q_xyz @ g_xyz
+        local_best = np.argmax(dots, axis=1)
+        local_val = dots[np.arange(n_q), local_best]
+        improved = local_val > best_dot
+        best_dot[improved] = local_val[improved]
+        best_idx[improved] = start + local_best[improved]
+
+    return best_idx, grid_lats[best_idx], grid_lons[best_idx]
+
+
+def extract_points(
+    source: Any,
+    lats: Any,
+    lons: Any,
+    *,
+    filter_by_keys: Mapping[str, Any] | None = None,
+    method: str = "nearest",
+    dtype: Any = "float64",
+    missing_value: float = float("nan"),
+    read_keys: Iterable[str] = (),
+    ignore_keys: Iterable[str] = (),
+    time_dims: Sequence[str] = ("time", "step"),
+    extra_coords: dict[str, str] | None = None,
+    encode_cf: Sequence[str] = ("parameter", "time", "geography", "vertical"),
+    squeeze: bool = True,
+    errors: str = "warn",
+    prefer_local: bool = False,
+    definitions_path: Sequence[str] | None = None,
+    cache_index: bool = True,
+    decode_times: bool = True,
+) -> Any:
+    """Extract nearest-grid-point time/level series from a GRIB source via ``GribIndex.extract_points``."""
+    import xarray as xr
+
+    if method != "nearest":
+        raise ValueError(f"unsupported extraction method {method!r}, expected 'nearest'")
+
+    np_dtype = np.dtype(dtype)
+    if np_dtype == np.dtype("float64"):
+        dtype_str = "float64"
+    elif np_dtype == np.dtype("float32"):
+        dtype_str = "float32"
+    else:
+        raise ValueError(f"unsupported dtype {dtype!r}, expected float32 or float64")
+
+    lats_arr = np.atleast_1d(np.asarray(lats, dtype=np.float64))
+    lons_arr = np.atleast_1d(np.asarray(lons, dtype=np.float64))
+    if lats_arr.shape != lons_arr.shape:
+        raise ValueError(
+            f"lats shape {lats_arr.shape} must match lons shape {lons_arr.shape}"
+        )
+    q_lats = lats_arr.ravel()
+    q_lons = lons_arr.ravel()
+    n_pts = int(q_lats.size)
+
+    read_keys_list = list(read_keys)
+    fbk = dict(filter_by_keys or {})
+    time_dims_tuple = tuple(time_dims)
+    if isinstance(source, GribIndex):
+        grib_index = source
+        source_label = "<GribIndex>"
+    else:
+        source_label = source_display_label(source)
+        grib_index = open_grib_index(
+            source,
+            read_keys=read_keys_list,
+            errors=errors,
+            prefer_local=prefer_local,
+            definitions_path=defs_list_or_none(definitions_path),
+            cache_index=cache_index,
+        )
+
+    ignored = set(ignore_keys)
+    index_keys = [
+        k
+        for k in compute_index_keys(time_dims_tuple, extra_coords, fbk)
+        if k not in ignored
+    ]
+    filtered = GribFieldIndex.from_grib_index(
+        grib_index,
+        source_label,
+        index_keys,
+        filter_by_keys=fbk,
+    )
+    if not filtered.field_ids_index:
+        raise ValueError(f"no GRIB messages matched filter_by_keys={fbk!r}")
+    _, variables, attributes, encoding = build_dataset_components(
+        filtered,
+        errors=errors,
+        encode_cf=encode_cf,
+        squeeze=squeeze,
+        read_keys=read_keys_list,
+        time_dims=time_dims_tuple,
+        extra_coords=extra_coords,
+        values_dtype=np_dtype,
+    )
+
+    first_idx = filtered.first_index()
+    gcoords = grib_index.grid_coordinates(first_idx)
+    flat_indices, nearest_lats, nearest_lons = _nearest_grid_point_indices(gcoords, q_lats, q_lons)
+
+    xr_vars: dict[str, xr.Variable] = {}
+    for vname, var in variables.items():
+        if vname in ("latitude", "longitude"):
+            continue
+        if isinstance(var.data, GribxOnDiskArray):
+            arr_obj = var.data
+            header_ndim = len(arr_obj.shape) - arr_obj.geo_ndim
+            header_shape = arr_obj.shape[:header_ndim]
+            alt_scan = arr_obj.geo_ndim == 2
+            matched = sorted(
+                ((hdr_idx, msg_ids[0]) for hdr_idx, msg_ids in arr_obj.field_id_index.items()),
+                key=lambda pair: pair[0],
+            )
+            expected_fields = 1
+            for d_len in header_shape:
+                expected_fields *= d_len
+
+            msg_indices = [m for _, m in matched]
+            extracted = grib_index.extract_points(
+                msg_indices,
+                flat_indices,
+                dtype=dtype_str,
+                missing_value=float(missing_value),
+                apply_alternative_row_scan=alt_scan,
+            )
+            if len(matched) == expected_fields:
+                out_arr = extracted.reshape(header_shape + (n_pts,))
+            else:
+                out_arr = np.full(
+                    header_shape + (n_pts,),
+                    fill_value=missing_value,
+                    dtype=np_dtype,
+                )
+                for row_pos, (hdr_idx, _) in enumerate(matched):
+                    if hdr_idx:
+                        out_arr[hdr_idx] = extracted[row_pos]
+                    else:
+                        out_arr[...] = extracted[row_pos]
+            out_dims = var.dimensions[:header_ndim] + ("points",)
+            xr_vars[vname] = xr.Variable(out_dims, out_arr, var.attributes.copy())
+        else:
+            xr_vars[vname] = xr.Variable(var.dimensions, var.data, var.attributes.copy())
+
+    xr_vars["latitude"] = xr.Variable(("points",), nearest_lats, COORD_ATTRS["latitude"].copy())
+    xr_vars["longitude"] = xr.Variable(("points",), nearest_lons, COORD_ATTRS["longitude"].copy())
+
+    decoded_vars, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
+        xr_vars,
+        attributes,
+        mask_and_scale=True,
+        decode_times=decode_times,
+        concat_characters=True,
+        decode_coords=True,
+    )
+    ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
+    ds = ds.set_coords(coord_names.intersection(decoded_vars))
+    ds.encoding = encoding
+    return ds

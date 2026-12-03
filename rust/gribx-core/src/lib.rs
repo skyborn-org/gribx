@@ -5,16 +5,20 @@ pub mod bitstream;
 pub mod decode;
 pub mod encode;
 pub mod error;
+pub mod filter;
 pub mod grid;
 pub mod header;
 pub mod healpix;
 pub mod pdt_ext;
 pub mod projections;
+pub mod remote_index;
 
 pub use bitstream::OutputSlice;
 pub use decode::{
-    decode_batch_f32, decode_batch_f32_managed, decode_batch_f64, decode_batch_f64_managed,
-    decode_submessage, DecodeOptions,
+    build_jump_plan, decode_batch_f32, decode_batch_f32_managed, decode_batch_f64,
+    decode_batch_f64_managed, decode_complex_ranges, decode_grib_ranges, decode_submessage,
+    decode_submessage_sliced_payload, plan_submessage_byte_ranges, BitmapJumpIndex, CcsdsRsiIndex,
+    ComplexGroupIndex, DecodeOptions, JumpPlan, RangeSpec, SubmessageByteRange,
 };
 pub use encode::{
     append_ccsds_sections_5_6_7, append_complex_sections_5_6_7, append_log_simple_sections_5_6_7,
@@ -31,10 +35,20 @@ pub use encode::{
     DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 pub use error::{DecodeError, EncodeError, HeaderError};
+pub use filter::{
+    compare_grib_files, compile_filter_config, compile_filter_rules, filter_grib_file,
+    filter_grib_files, inspect_grib_headers, parse_filter_expr, parse_filter_rules,
+    parse_packing_spec, render_key_template, repack_grib_file, repack_grib_files,
+    scan_file_filter_headers, scan_files_filter_headers, CmpOp, CompareConfig, CompareReport,
+    CompiledRules, CompiledStmt, Expr, FilterConfig, FilterError, FilterKeys, FilterReport,
+    FilterValue, InspectOptions, InspectRecord, InspectReport, KeyInterner, Literal, MessageDiff,
+    RepackConfig, ResolvedKeyId, ScanResult, ScannedMessage, SetValue, StepKey, Stmt, SwitchVal,
+    SymId, WhereClause,
+};
 pub use grid::{build_grid_coordinates, gaussian_latitudes, GridCoordinates, GridInfo};
 pub use header::{
-    extract_submessage_meta, probe_bytes, probe_file, scan_bytes, scan_bytes_with_mode, GribFile,
-    SectionSpan, SharedBytes, SubmessageMeta, SubmessageRef,
+    extract_submessage_grid, extract_submessage_meta, probe_bytes, probe_file, scan_bytes,
+    scan_bytes_with_mode, GribFile, SectionSpan, SharedBytes, SubmessageMeta, SubmessageRef,
 };
 pub use healpix::{
     build_grib2_healpix_section3, healpix_latlons, parse_grib2_healpix_section3, HealpixParams,
@@ -49,4 +63,10 @@ pub use projections::{
     AlbersGrid, EarthShape, LambertAzimuthalEqualAreaGrid, ProjectionGrid, ScanningMode,
     SpaceViewGrid, StretchedRotatedGrid, StretchedRotatedKind, TransverseMercatorGrid,
     UnstructuredGrid,
+};
+pub use remote_index::{
+    build_virtual_dataset_references_json, build_virtual_references_json, coalesce_byte_ranges,
+    parse_ecmwf_index, parse_noaa_idx, parse_remote_index, scan_files_metadata_parallel,
+    scan_files_metadata_parallel_with_options, ByteSpan, CoalescedRange, CoalescedSlice,
+    RemoteIndexEntry, VirtualChunkRef, VirtualVarSpec,
 };

@@ -1,0 +1,6306 @@
+//! O(1)-memory seek-based GRIB1/GRIB2 header scanner, `ecCodes grib_filter` rule
+//! parser and O(1) `HashMap` equality-switch compiler, zero-decode parallel `pread`
+//! pass-through writer, bounded-wavefront mutating/repack engine, and fast
+//! `inspect_grib_headers` / `compare_grib_files` utilities.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use gribx_registry::time::compute_validity_datetime;
+use gribx_registry::{type_of_level_to_grib2_surface, Registry, StepValue};
+use md5::{Digest, Md5};
+use rayon::prelude::*;
+use thiserror::Error;
+
+use crate::bitstream::{u16_be, u24_be, u32_be, u64_be, OutputSlice};
+use crate::decode::{decode_submessage, DecodeOptions};
+use crate::encode::{
+    append_spectral_complex_sections_5_6_7, append_spectral_simple_sections_5_6_7, build_section0,
+    encode_from_template, encode_grib1_message, encode_signed1, encode_signed4,
+    encode_surface_level, Grib1EncodeSpec, GridSpec, InputValues, PackingSpec,
+    DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
+    DEFAULT_WRITE_WAVEFRONT_BYTES,
+};
+use crate::error::{DecodeError, EncodeError, HeaderError};
+use crate::grid::{read_grib1_pv, GridInfo};
+use crate::header::{
+    extract_submessage_meta, scan_bytes, FilterMetaCache, SectionSpan, SubmessageRef,
+};
+
+/// Default per-worker reusable I/O buffer size (1 MiB) for pass-through `pread` writing.
+const PASSTHROUGH_BUF_BYTES: usize = 1024 * 1024;
+/// Default maximum number of Rayon worker threads.
+const MAX_DEFAULT_WORKERS: usize = 16;
+/// BufWriter capacity per destination file (256 KiB).
+const WRITER_BUF_BYTES: usize = 256 * 1024;
+/// Prefetch window per message header scan (covers Section 0 + Sections 1..5 in 1 pread).
+const SCAN_PREFETCH_BYTES: usize = 512;
+
+/// Errors returned by filtering, repacking, inspecting, and comparing GRIB files.
+#[derive(Debug, Error)]
+pub enum FilterError {
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    Header(#[from] HeaderError),
+    #[error(transparent)]
+    Decode(#[from] DecodeError),
+    #[error(transparent)]
+    Encode(#[from] EncodeError),
+    #[error("filter rule parse error at line {line}, col {col}: {msg}")]
+    RuleParse {
+        line: usize,
+        col: usize,
+        msg: String,
+    },
+    #[error("invalid filter configuration: {msg}")]
+    InvalidConfig { msg: String },
+    #[error("unsupported filter operation: {msg}")]
+    Unsupported { msg: String },
+}
+
+#[inline]
+fn io_err(path: &Path, source: std::io::Error) -> FilterError {
+    FilterError::Io {
+        path: path.display().to_string(),
+        source,
+    }
+}
+
+/// Compact interned string symbol identifier.
+pub type SymId = u32;
+
+/// String interner for deduplicating repeated metadata values (`shortName`, `typeOfLevel`, etc.).
+#[derive(Debug, Clone)]
+pub struct KeyInterner {
+    strings: Vec<String>,
+    map: HashMap<String, SymId>,
+}
+
+impl Default for KeyInterner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeyInterner {
+    /// Create a new interner pre-populated with empty string (`0`) and `"unknown"` (`1`).
+    pub fn new() -> Self {
+        let mut out = Self {
+            strings: Vec::with_capacity(64),
+            map: HashMap::with_capacity(64),
+        };
+        out.intern("");
+        out.intern("unknown");
+        out
+    }
+
+    /// Intern `s` and return its compact [`SymId`].
+    pub fn intern(&mut self, s: &str) -> SymId {
+        if let Some(&id) = self.map.get(s) {
+            return id;
+        }
+        let id = self.strings.len() as SymId;
+        let owned = s.to_string();
+        self.strings.push(owned.clone());
+        self.map.insert(owned, id);
+        id
+    }
+
+    /// Resolve a [`SymId`] back to its string slice.
+    #[inline]
+    pub fn resolve(&self, id: SymId) -> &str {
+        self.strings
+            .get(id as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    /// Number of unique interned strings.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.strings.len()
+    }
+
+    /// Returns `true` if the interner holds no strings.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.strings.is_empty()
+    }
+}
+
+/// Compact representation of `startStep` / `endStep` without per-message heap strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StepKey {
+    Int(i64),
+    Text(SymId),
+    Unavailable,
+}
+
+impl StepKey {
+    #[inline]
+    pub fn as_i64(self) -> Option<i64> {
+        match self {
+            Self::Int(v) => Some(v),
+            Self::Text(_) | Self::Unavailable => None,
+        }
+    }
+}
+
+/// Compact metadata record extracted during seek-based header scanning.
+#[derive(Debug, Clone)]
+pub struct FilterKeys {
+    pub edition: u8,
+    pub discipline: u8,
+    pub parameter_category: u8,
+    pub parameter_number: u8,
+    pub bits_per_value: u8,
+    pub drt_number: Option<u16>,
+    pub sub_centre: i64,
+    pub centre_code: i64,
+    pub param_id: i64,
+    pub data_date: i64,
+    pub data_time: i64,
+    pub validity_date: i64,
+    pub validity_time: i64,
+    pub level: f64,
+    pub top_level: Option<i64>,
+    pub bottom_level: Option<i64>,
+    pub start_step: StepKey,
+    pub end_step: StepKey,
+    pub number: Option<i64>,
+    pub total_number: Option<i64>,
+    pub number_of_points: usize,
+    pub ni: Option<u32>,
+    pub nj: Option<u32>,
+    pub short_name: SymId,
+    pub name: SymId,
+    pub units: SymId,
+    pub cf_var_name: SymId,
+    pub type_of_level: SymId,
+    pub grid_type: SymId,
+    pub packing_type: SymId,
+    pub centre: SymId,
+    pub data_type: SymId,
+    pub step_type: SymId,
+    pub step_str: SymId,
+    pub md5_grid_section: [u8; 16],
+}
+
+/// One indexed message/submessage produced by [`scan_file_filter_headers`].
+#[derive(Debug, Clone)]
+pub struct ScannedMessage {
+    pub src_file_idx: u32,
+    pub msg_index: usize,
+    pub msg_offset: u64,
+    pub msg_len: u64,
+    pub sub_index: u32,
+    pub is_multifield: bool,
+    pub keys: FilterKeys,
+}
+
+/// Aggregated result of scanning one or more GRIB files.
+#[derive(Debug, Clone)]
+pub struct ScanResult {
+    pub messages: Vec<ScannedMessage>,
+    pub interner: KeyInterner,
+    pub skipped_offsets: Vec<(u32, u64)>,
+}
+
+/// Seek-based file scanner that reads only Section 0..=4 (plus the ~20-byte Section 5 header)
+/// and seeks straight past Section 6/7 payloads to `msg_offset + msg_len`.
+///
+/// Never `mmap`s the file and keeps memory proportional only to message count (~128 B/msg).
+pub fn scan_file_filter_headers(
+    path: &Path,
+    src_file_idx: u32,
+    reg: &Registry,
+    prefer_local_concepts: bool,
+    skip_corrupted: bool,
+    interner: &mut KeyInterner,
+) -> Result<(Vec<ScannedMessage>, Vec<u64>), FilterError> {
+    let mut file = File::open(path).map_err(|e| io_err(path, e))?;
+    let file_len = file.metadata().map_err(|e| io_err(path, e))?.len();
+    if file_len < 8 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let mut out = Vec::new();
+    let mut skipped = Vec::new();
+    let mut pos: u64 = 0;
+    let mut scratch: Vec<u8> = Vec::with_capacity(4096);
+    let mut search_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut prefetch = [0u8; SCAN_PREFETCH_BYTES];
+    let mut meta_cache = FilterMetaCache::new();
+
+    while pos + 8 <= file_len {
+        let want0 = ((file_len - pos) as usize).min(SCAN_PREFETCH_BYTES);
+        let got0 =
+            read_up_to_at(&file, &mut prefetch[..want0], pos).map_err(|e| io_err(path, e))?;
+        let (msg_start, avail) = if got0 >= 8 && &prefetch[0..4] == b"GRIB" {
+            (pos, got0)
+        } else {
+            let Some(found) = find_next_grib_magic(&mut file, pos, file_len, &mut search_buf)
+                .map_err(|e| io_err(path, e))?
+            else {
+                break;
+            };
+            if found + 8 > file_len {
+                break;
+            }
+            let want1 = ((file_len - found) as usize).min(SCAN_PREFETCH_BYTES);
+            let got1 =
+                read_up_to_at(&file, &mut prefetch[..want1], found).map_err(|e| io_err(path, e))?;
+            if got1 < 8 || &prefetch[0..4] != b"GRIB" {
+                pos = found + 4;
+                continue;
+            }
+            (found, got1)
+        };
+
+        let pref = &prefetch[..avail];
+        let edition = pref[7];
+        match edition {
+            1 => {
+                let mut s0_head = [0u8; 8];
+                s0_head.copy_from_slice(&pref[0..8]);
+                match scan_one_grib1_seek(
+                    &file,
+                    msg_start,
+                    file_len,
+                    &s0_head,
+                    pref,
+                    src_file_idx,
+                    out.len(),
+                    reg,
+                    prefer_local_concepts,
+                    interner,
+                    &mut meta_cache,
+                    &mut scratch,
+                )
+                .map_err(|e| io_err(path, e))?
+                {
+                    Some((next_pos, scanned)) => {
+                        out.push(scanned);
+                        pos = next_pos;
+                    }
+                    None if skip_corrupted => {
+                        skipped.push(msg_start);
+                        pos = msg_start + 4;
+                    }
+                    None => break,
+                }
+            }
+            2 => {
+                if avail < 16 || msg_start + 16 > file_len {
+                    if skip_corrupted {
+                        skipped.push(msg_start);
+                        pos = msg_start + 4;
+                        continue;
+                    }
+                    break;
+                }
+                let total_len = u64_be(&pref[8..16]);
+                if total_len < 20
+                    || msg_start
+                        .checked_add(total_len)
+                        .is_none_or(|e| e > file_len)
+                {
+                    if skip_corrupted {
+                        skipped.push(msg_start);
+                        pos = msg_start + 4;
+                        continue;
+                    }
+                    break;
+                }
+                let saved_len = out.len();
+                let ok = scan_one_grib2_seek(
+                    &file,
+                    msg_start,
+                    total_len,
+                    pref[6],
+                    pref,
+                    src_file_idx,
+                    reg,
+                    prefer_local_concepts,
+                    interner,
+                    &mut meta_cache,
+                    &mut scratch,
+                    &mut out,
+                )
+                .map_err(|e| io_err(path, e))?;
+                if ok {
+                    pos = msg_start + total_len;
+                } else {
+                    out.truncate(saved_len);
+                    if skip_corrupted {
+                        skipped.push(msg_start);
+                        pos = msg_start + 4;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                if skip_corrupted {
+                    skipped.push(msg_start);
+                }
+                pos = msg_start + 4;
+            }
+        }
+    }
+
+    Ok((out, skipped))
+}
+
+/// Scan multiple GRIB files in parallel using Rayon, returning merged [`ScanResult`].
+pub fn scan_files_filter_headers(
+    paths: &[PathBuf],
+    reg: &Registry,
+    prefer_local_concepts: bool,
+    skip_corrupted: bool,
+    workers: Option<usize>,
+) -> Result<ScanResult, FilterError> {
+    if paths.is_empty() {
+        return Ok(ScanResult {
+            messages: Vec::new(),
+            interner: KeyInterner::new(),
+            skipped_offsets: Vec::new(),
+        });
+    }
+    if paths.len() == 1 {
+        let mut interner = KeyInterner::new();
+        let (msgs, skips) = scan_file_filter_headers(
+            &paths[0],
+            0,
+            reg,
+            prefer_local_concepts,
+            skip_corrupted,
+            &mut interner,
+        )?;
+        let skipped_offsets = skips.into_iter().map(|off| (0u32, off)).collect();
+        return Ok(ScanResult {
+            messages: msgs,
+            interner,
+            skipped_offsets,
+        });
+    }
+
+    let n_workers = effective_workers(workers).min(paths.len());
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n_workers)
+        .build()
+        .map_err(|e| FilterError::InvalidConfig {
+            msg: format!("failed to build Rayon scan pool: {e}"),
+        })?;
+
+    let per_file = pool.install(|| {
+        paths
+            .par_iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let mut local_interner = KeyInterner::new();
+                let (msgs, skips) = scan_file_filter_headers(
+                    p,
+                    idx as u32,
+                    reg,
+                    prefer_local_concepts,
+                    skip_corrupted,
+                    &mut local_interner,
+                )?;
+                Ok((idx as u32, local_interner, msgs, skips))
+            })
+            .collect::<Result<Vec<_>, FilterError>>()
+    })?;
+
+    let mut global_interner = KeyInterner::new();
+    let total_msgs: usize = per_file.iter().map(|(_, _, m, _)| m.len()).sum();
+    let mut all_msgs = Vec::with_capacity(total_msgs);
+    let mut skipped_offsets = Vec::new();
+
+    for (file_idx, local_interner, mut msgs, skips) in per_file {
+        let remap: Vec<SymId> = local_interner
+            .strings
+            .iter()
+            .map(|s| global_interner.intern(s))
+            .collect();
+        for mut m in msgs.drain(..) {
+            m.msg_index = all_msgs.len();
+            remap_filter_keys(&mut m.keys, &remap);
+            all_msgs.push(m);
+        }
+        for off in skips {
+            skipped_offsets.push((file_idx, off));
+        }
+    }
+
+    Ok(ScanResult {
+        messages: all_msgs,
+        interner: global_interner,
+        skipped_offsets,
+    })
+}
+
+fn remap_filter_keys(k: &mut FilterKeys, remap: &[SymId]) {
+    let r = |id: SymId| -> SymId { remap.get(id as usize).copied().unwrap_or(id) };
+    k.short_name = r(k.short_name);
+    k.name = r(k.name);
+    k.units = r(k.units);
+    k.cf_var_name = r(k.cf_var_name);
+    k.type_of_level = r(k.type_of_level);
+    k.grid_type = r(k.grid_type);
+    k.packing_type = r(k.packing_type);
+    k.centre = r(k.centre);
+    k.data_type = r(k.data_type);
+    k.step_type = r(k.step_type);
+    k.step_str = r(k.step_str);
+    if let StepKey::Text(id) = k.start_step {
+        k.start_step = StepKey::Text(r(id));
+    }
+    if let StepKey::Text(id) = k.end_step {
+        k.end_step = StepKey::Text(r(id));
+    }
+}
+
+fn find_next_grib_magic(
+    file: &mut File,
+    start_pos: u64,
+    file_len: u64,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<u64>> {
+    if start_pos + 4 > file_len {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(start_pos))?;
+    let mut head = [0u8; 4];
+    file.read_exact(&mut head)?;
+    if &head == b"GRIB" {
+        return Ok(Some(start_pos));
+    }
+
+    // Fallback: scan forward in 64 KiB chunks with 3-byte overlap.
+    const CHUNK: usize = 64 * 1024;
+    buf.resize(CHUNK, 0);
+    let mut cursor = start_pos;
+    let mut carry = [0u8; 3];
+    let mut carry_len = 0usize;
+
+    file.seek(SeekFrom::Start(cursor))?;
+    while cursor < file_len {
+        let to_read = ((file_len - cursor) as usize).min(CHUNK - carry_len);
+        if to_read == 0 {
+            break;
+        }
+        buf[..carry_len].copy_from_slice(&carry[..carry_len]);
+        let n = file.read(&mut buf[carry_len..carry_len + to_read])?;
+        if n == 0 {
+            break;
+        }
+        let total = carry_len + n;
+        if let Some(rel) = buf[..total].windows(4).position(|w| w == b"GRIB") {
+            let found = cursor - (carry_len as u64) + (rel as u64);
+            return Ok(Some(found));
+        }
+        if total >= 3 {
+            carry.copy_from_slice(&buf[total - 3..total]);
+            carry_len = 3;
+        } else {
+            carry[..total].copy_from_slice(&buf[..total]);
+            carry_len = total;
+        }
+        cursor += n as u64;
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_one_grib1_seek(
+    file: &File,
+    msg_start: u64,
+    file_len: u64,
+    s0_head: &[u8; 8],
+    pref: &[u8],
+    src_file_idx: u32,
+    msg_index: usize,
+    reg: &Registry,
+    prefer_local_concepts: bool,
+    interner: &mut KeyInterner,
+    meta_cache: &mut FilterMetaCache,
+    scratch: &mut Vec<u8>,
+) -> std::io::Result<Option<(u64, ScannedMessage)>> {
+    let raw_tlen = u24_be(&s0_head[4..7]);
+    let mut cursor = msg_start + 8;
+    scratch.clear();
+
+    // Section 1
+    if cursor + 3 > file_len {
+        return Ok(None);
+    }
+    let mut len_buf = [0u8; 3];
+    read_window_at(file, msg_start, pref, cursor, &mut len_buf)?;
+    let sec1_len = u24_be(&len_buf);
+    if sec1_len < 28 || cursor + (sec1_len as u64) > file_len {
+        return Ok(None);
+    }
+    let s1_off = scratch.len();
+    scratch.resize(s1_off + sec1_len, 0);
+    scratch[s1_off..s1_off + 3].copy_from_slice(&len_buf);
+    read_window_at(
+        file,
+        msg_start,
+        pref,
+        cursor + 3,
+        &mut scratch[s1_off + 3..s1_off + sec1_len],
+    )?;
+    let sec1_span = SectionSpan {
+        offset: s1_off,
+        len: sec1_len,
+    };
+    let flags = scratch[s1_off + 7];
+    let has_sec2 = (flags & 0x80) != 0;
+    let has_sec3 = (flags & 0x40) != 0;
+    cursor += sec1_len as u64;
+
+    // Section 2 (GDS)
+    let mut sec2_span = None;
+    let mut md5_gds = [0u8; 16];
+    if has_sec2 {
+        if cursor + 3 > file_len {
+            return Ok(None);
+        }
+        read_window_at(file, msg_start, pref, cursor, &mut len_buf)?;
+        let sec2_len = u24_be(&len_buf);
+        if sec2_len < 6 || cursor + (sec2_len as u64) > file_len {
+            return Ok(None);
+        }
+        let s2_off = scratch.len();
+        scratch.resize(s2_off + sec2_len, 0);
+        scratch[s2_off..s2_off + 3].copy_from_slice(&len_buf);
+        read_window_at(
+            file,
+            msg_start,
+            pref,
+            cursor + 3,
+            &mut scratch[s2_off + 3..s2_off + sec2_len],
+        )?;
+        md5_gds = md5_16(&scratch[s2_off..s2_off + sec2_len]);
+        sec2_span = Some(SectionSpan {
+            offset: s2_off,
+            len: sec2_len,
+        });
+        cursor += sec2_len as u64;
+    }
+
+    // Section 3 (BMS): read ONLY 3-byte length, then skip past bitmap payload.
+    if has_sec3 {
+        if cursor + 3 > file_len {
+            return Ok(None);
+        }
+        read_window_at(file, msg_start, pref, cursor, &mut len_buf)?;
+        let sec3_len = u24_be(&len_buf);
+        if sec3_len < 6 || cursor + (sec3_len as u64) > file_len {
+            return Ok(None);
+        }
+        cursor += sec3_len as u64;
+    }
+
+    // Section 4 (BDS): read ONLY first 14 bytes (for GRIBEX >16 MiB length + packing flags),
+    // then jump straight to `7777` trailer!
+    if cursor + 11 > file_len {
+        return Ok(None);
+    }
+    let s4_read_len = 14usize.min((file_len - cursor) as usize);
+    let s4_off = scratch.len();
+    scratch.resize(s4_off + s4_read_len, 0);
+    read_window_at(
+        file,
+        msg_start,
+        pref,
+        cursor,
+        &mut scratch[s4_off..s4_off + s4_read_len],
+    )?;
+
+    let coded_sec4_len = u24_be(&scratch[s4_off..s4_off + 3]);
+    let actual_total = if (raw_tlen & 0x80_0000) != 0 && coded_sec4_len < 120 {
+        (raw_tlen & 0x7f_ffff) * 120 - coded_sec4_len + 4
+    } else {
+        raw_tlen
+    };
+    if actual_total < 40 || msg_start + (actual_total as u64) > file_len {
+        return Ok(None);
+    }
+    let msg_end = msg_start + (actual_total as u64);
+    let actual_sec4_len = (msg_end - 4).checked_sub(cursor);
+    if actual_sec4_len.is_none_or(|l| l < 11) {
+        return Ok(None);
+    }
+
+    // Read the 4-byte `7777` end marker directly via pread/window.
+    let mut trailer = [0u8; 4];
+    read_window_at(file, msg_start, pref, msg_end - 4, &mut trailer)?;
+    if &trailer != b"7777" {
+        return Ok(None);
+    }
+
+    let sec4_span = SectionSpan {
+        offset: s4_off,
+        len: s4_read_len,
+    };
+    let sub = SubmessageRef {
+        msg_offset: msg_start as usize,
+        msg_len: actual_total,
+        sub_index: 0,
+        edition: 1,
+        discipline: 0,
+        sections: [
+            None,
+            Some(sec1_span),
+            sec2_span,
+            None,
+            Some(sec4_span),
+            None,
+            None,
+            None,
+        ],
+        md5_grid_section: md5_gds,
+    };
+
+    let meta = meta_cache.extract_meta(scratch, &sub, reg, prefer_local_concepts);
+    let s1 = sec1_span.slice(scratch);
+    let centre_code = s1[4] as i64;
+    let param_cat = s1[3];
+    let param_num = s1[8];
+    let indicator_of_type_of_level = s1[9];
+    let is_split_level = matches!(
+        indicator_of_type_of_level,
+        101 | 104 | 106 | 108 | 110 | 112 | 114 | 116 | 120 | 121 | 128 | 141
+    );
+    let (top_level, bottom_level) = if is_split_level {
+        (
+            (s1[10] != 0xff).then_some(s1[10] as i64),
+            (s1[11] != 0xff).then_some(s1[11] as i64),
+        )
+    } else {
+        let lvl = u16_be(&s1[10..12]);
+        let l = (lvl != 0xffff).then_some(lvl as i64);
+        (l, l)
+    };
+
+    let keys = build_filter_keys(
+        &meta,
+        0,
+        param_cat,
+        param_num,
+        centre_code,
+        top_level,
+        bottom_level,
+        md5_gds,
+        interner,
+    );
+
+    Ok(Some((
+        msg_end,
+        ScannedMessage {
+            src_file_idx,
+            msg_index,
+            msg_offset: msg_start,
+            msg_len: actual_total as u64,
+            sub_index: 0,
+            is_multifield: false,
+            keys,
+        },
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_one_grib2_seek(
+    file: &File,
+    msg_start: u64,
+    total_len: u64,
+    discipline: u8,
+    pref: &[u8],
+    src_file_idx: u32,
+    reg: &Registry,
+    prefer_local_concepts: bool,
+    interner: &mut KeyInterner,
+    meta_cache: &mut FilterMetaCache,
+    scratch: &mut Vec<u8>,
+    out: &mut Vec<ScannedMessage>,
+) -> std::io::Result<bool> {
+    let msg_end = msg_start + total_len;
+    let body_end = msg_end - 4;
+    let mut cursor = msg_start + 16;
+
+    scratch.clear();
+    let mut sec1_opt: Option<SectionSpan> = None;
+    let mut sec2_opt: Option<SectionSpan> = None;
+    let mut sec3_opt: Option<SectionSpan> = None;
+    let mut sec4_opt: Option<SectionSpan> = None;
+    let mut sec5_opt: Option<SectionSpan> = None;
+    let mut md5_gds = [0u8; 16];
+    let mut sub_index: u32 = 0;
+    let first_out_idx = out.len();
+
+    let mut hdr = [0u8; 5];
+    while cursor < body_end {
+        if cursor + 5 > body_end {
+            return Ok(false);
+        }
+        read_window_at(file, msg_start, pref, cursor, &mut hdr)?;
+        let sec_len = u32_be(&hdr[0..4]) as usize;
+        let sec_num = hdr[4];
+        if sec_len < 5 || cursor + (sec_len as u64) > body_end {
+            return Ok(false);
+        }
+
+        match sec_num {
+            1..=4 => {
+                let off = scratch.len();
+                scratch.resize(off + sec_len, 0);
+                scratch[off..off + 5].copy_from_slice(&hdr);
+                if sec_len > 5 {
+                    read_window_at(
+                        file,
+                        msg_start,
+                        pref,
+                        cursor + 5,
+                        &mut scratch[off + 5..off + sec_len],
+                    )?;
+                }
+                let span = SectionSpan {
+                    offset: off,
+                    len: sec_len,
+                };
+                match sec_num {
+                    1 => {
+                        sec1_opt = Some(span);
+                        sec2_opt = None;
+                        sec3_opt = None;
+                        sec4_opt = None;
+                        sec5_opt = None;
+                        md5_gds = [0u8; 16];
+                    }
+                    2 => {
+                        sec2_opt = Some(span);
+                        sec4_opt = None;
+                        sec5_opt = None;
+                    }
+                    3 => {
+                        sec3_opt = Some(span);
+                        md5_gds = md5_16(&scratch[off..off + sec_len]);
+                        sec4_opt = None;
+                        sec5_opt = None;
+                    }
+                    4 => {
+                        sec4_opt = Some(span);
+                        sec5_opt = None;
+                    }
+                    _ => unreachable!(),
+                }
+                cursor += sec_len as u64;
+            }
+            5 => {
+                // Only need up to 32 bytes of Section 5 (DRT + bitsPerValue) — skip any remainder.
+                let read_len = sec_len.min(32);
+                let off = scratch.len();
+                scratch.resize(off + read_len, 0);
+                scratch[off..off + 5].copy_from_slice(&hdr);
+                if read_len > 5 {
+                    read_window_at(
+                        file,
+                        msg_start,
+                        pref,
+                        cursor + 5,
+                        &mut scratch[off + 5..off + read_len],
+                    )?;
+                }
+                sec5_opt = Some(SectionSpan {
+                    offset: off,
+                    len: read_len,
+                });
+                cursor += sec_len as u64;
+            }
+            6 | 7 => {
+                if sec_num == 7 && (sec1_opt.is_none() || sec3_opt.is_none() || sec4_opt.is_none())
+                {
+                    return Ok(false);
+                }
+                // Skip straight past Section 6/7 payload without reading a single byte!
+                cursor += sec_len as u64;
+                if sec_num == 6 {
+                    continue;
+                }
+
+                let sub = SubmessageRef {
+                    msg_offset: msg_start as usize,
+                    msg_len: total_len as usize,
+                    sub_index,
+                    edition: 2,
+                    discipline,
+                    sections: [
+                        None, sec1_opt, sec2_opt, sec3_opt, sec4_opt, sec5_opt, None, None,
+                    ],
+                    md5_grid_section: md5_gds,
+                };
+                let meta = meta_cache.extract_meta(scratch, &sub, reg, prefer_local_concepts);
+                let s1 = sec1_opt.unwrap().slice(scratch);
+                let s4 = sec4_opt.unwrap().slice(scratch);
+                let centre_code = if s1.len() >= 7 {
+                    u16_be(&s1[5..7]) as i64
+                } else {
+                    0
+                };
+                let param_cat = if s4.len() >= 10 { s4[9] } else { 0 };
+                let param_num = if s4.len() >= 11 { s4[10] } else { 0 };
+                let keys = build_filter_keys(
+                    &meta,
+                    discipline,
+                    param_cat,
+                    param_num,
+                    centre_code,
+                    Some(meta.resolved.level.round() as i64),
+                    None,
+                    md5_gds,
+                    interner,
+                );
+                out.push(ScannedMessage {
+                    src_file_idx,
+                    msg_index: out.len(),
+                    msg_offset: msg_start,
+                    msg_len: total_len,
+                    sub_index,
+                    is_multifield: false,
+                    keys,
+                });
+                sub_index += 1;
+            }
+            _ => return Ok(false),
+        }
+    }
+
+    if cursor != body_end || sub_index == 0 {
+        return Ok(false);
+    }
+
+    let mut trailer = [0u8; 4];
+    read_window_at(file, msg_start, pref, msg_end - 4, &mut trailer)?;
+    if &trailer != b"7777" {
+        return Ok(false);
+    }
+
+    if sub_index > 1 {
+        for m in &mut out[first_out_idx..] {
+            m.is_multifield = true;
+        }
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_filter_keys(
+    meta: &crate::header::SubmessageMeta,
+    discipline: u8,
+    parameter_category: u8,
+    parameter_number: u8,
+    centre_code: i64,
+    top_level: Option<i64>,
+    bottom_level: Option<i64>,
+    md5_bytes: [u8; 16],
+    interner: &mut KeyInterner,
+) -> FilterKeys {
+    let r = &meta.resolved;
+    let start_step = match &r.start_step {
+        StepValue::Int(v) => StepKey::Int(*v),
+        StepValue::Text(s) => StepKey::Text(interner.intern(s)),
+        StepValue::Unavailable => StepKey::Unavailable,
+    };
+    let end_step = match &r.end_step {
+        StepValue::Int(v) => StepKey::Int(*v),
+        StepValue::Text(s) => StepKey::Text(interner.intern(s)),
+        StepValue::Unavailable => StepKey::Unavailable,
+    };
+    let step_str_id = match (&r.start_step, &r.end_step) {
+        (StepValue::Int(s), StepValue::Int(e)) if s == e => interner.intern(&s.to_string()),
+        (StepValue::Int(s), StepValue::Int(e)) => interner.intern(&format!("{s}-{e}")),
+        (_, StepValue::Int(e)) => interner.intern(&e.to_string()),
+        (_, StepValue::Text(t)) => interner.intern(t),
+        _ => interner.intern("0"),
+    };
+
+    FilterKeys {
+        edition: r.edition,
+        discipline,
+        parameter_category,
+        parameter_number,
+        bits_per_value: meta.bits_per_value,
+        drt_number: meta.drt_number,
+        sub_centre: r.sub_centre,
+        centre_code,
+        param_id: r.param_id,
+        data_date: r.data_date,
+        data_time: r.data_time,
+        validity_date: r.validity_date,
+        validity_time: r.validity_time,
+        level: r.level,
+        top_level,
+        bottom_level,
+        start_step,
+        end_step,
+        number: meta.number,
+        total_number: meta.total_number,
+        number_of_points: meta.grid.number_of_points,
+        ni: meta.grid.ni,
+        nj: meta.grid.nj,
+        short_name: interner.intern(&r.short_name),
+        name: interner.intern(&r.name),
+        units: interner.intern(&r.units),
+        cf_var_name: interner.intern(&r.cf_var_name),
+        type_of_level: interner.intern(&r.type_of_level),
+        grid_type: interner.intern(&meta.grid.grid_type),
+        packing_type: interner.intern(&meta.packing_type),
+        centre: interner.intern(&r.centre),
+        data_type: interner.intern(&r.data_type),
+        step_type: interner.intern(&r.step_type),
+        step_str: step_str_id,
+        md5_grid_section: md5_bytes,
+    }
+}
+
+#[inline]
+fn md5_16(slice: &[u8]) -> [u8; 16] {
+    let mut hasher = Md5::new();
+    hasher.update(slice);
+    hasher.finalize().into()
+}
+
+// ---------------------------------------------------------------------------
+// Rule AST, Lexer, Parser & O(1) Equality-Switch Compiler
+// ---------------------------------------------------------------------------
+
+/// Literal value in a filter expression or `set` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Literal {
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+}
+
+/// Programmatic filter value for [`WhereClause`] and [`FilterConfig`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum FilterValue {
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+}
+
+impl From<i64> for FilterValue {
+    fn from(v: i64) -> Self {
+        Self::Int(v)
+    }
+}
+impl From<i32> for FilterValue {
+    fn from(v: i32) -> Self {
+        Self::Int(v as i64)
+    }
+}
+impl From<f64> for FilterValue {
+    fn from(v: f64) -> Self {
+        Self::Float(v)
+    }
+}
+impl From<&str> for FilterValue {
+    fn from(v: &str) -> Self {
+        Self::Str(v.to_string())
+    }
+}
+impl From<String> for FilterValue {
+    fn from(v: String) -> Self {
+        Self::Str(v)
+    }
+}
+impl From<bool> for FilterValue {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+
+impl FilterValue {
+    fn to_literal(&self) -> Literal {
+        match self {
+            Self::Int(v) => Literal::Int(*v),
+            Self::Float(v) => Literal::Float(*v),
+            Self::Str(s) => Literal::Str(s.clone()),
+            Self::Bool(b) => Literal::Bool(*b),
+        }
+    }
+}
+
+/// Comparison operator supported in `grib_filter` rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Parsed filter boolean expression AST.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Cmp {
+        key: String,
+        op: CmpOp,
+        val: Literal,
+    },
+    CmpKey {
+        lhs: String,
+        op: CmpOp,
+        rhs: String,
+    },
+    Truthy(String),
+    Defined(String),
+    Not(Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
+    Bool(bool),
+}
+
+/// Right-hand side of a `set key = <value>;` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SetValue {
+    Literal(Literal),
+    Key(String),
+    Template(String),
+}
+
+/// Parsed `ecCodes grib_filter` statement AST.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    If {
+        branches: Vec<(Expr, Vec<Stmt>)>,
+        else_branch: Option<Vec<Stmt>>,
+    },
+    Set {
+        key: String,
+        value: SetValue,
+    },
+    Write {
+        template: Option<String>,
+        append: bool,
+    },
+    Print {
+        template: String,
+    },
+    Skip,
+}
+
+/// Programmatic `where` filter clause for [`FilterConfig`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum WhereClause {
+    Cmp {
+        key: String,
+        op: CmpOp,
+        value: FilterValue,
+    },
+    Expr(String),
+}
+
+impl WhereClause {
+    pub fn eq(key: impl Into<String>, value: impl Into<FilterValue>) -> Self {
+        Self::Cmp {
+            key: key.into(),
+            op: CmpOp::Eq,
+            value: value.into(),
+        }
+    }
+    pub fn ne(key: impl Into<String>, value: impl Into<FilterValue>) -> Self {
+        Self::Cmp {
+            key: key.into(),
+            op: CmpOp::Ne,
+            value: value.into(),
+        }
+    }
+    pub fn lt(key: impl Into<String>, value: impl Into<FilterValue>) -> Self {
+        Self::Cmp {
+            key: key.into(),
+            op: CmpOp::Lt,
+            value: value.into(),
+        }
+    }
+    pub fn le(key: impl Into<String>, value: impl Into<FilterValue>) -> Self {
+        Self::Cmp {
+            key: key.into(),
+            op: CmpOp::Le,
+            value: value.into(),
+        }
+    }
+    pub fn gt(key: impl Into<String>, value: impl Into<FilterValue>) -> Self {
+        Self::Cmp {
+            key: key.into(),
+            op: CmpOp::Gt,
+            value: value.into(),
+        }
+    }
+    pub fn ge(key: impl Into<String>, value: impl Into<FilterValue>) -> Self {
+        Self::Cmp {
+            key: key.into(),
+            op: CmpOp::Ge,
+            value: value.into(),
+        }
+    }
+    pub fn expr(raw: impl Into<String>) -> Self {
+        Self::Expr(raw.into())
+    }
+}
+
+/// Programmatic configuration for `grib_filter`-style filtering, splitting, and repacking.
+#[derive(Debug, Clone)]
+pub struct FilterConfig {
+    pub where_clauses: Vec<WhereClause>,
+    pub set_keys: Vec<(String, FilterValue)>,
+    pub output_template: Option<String>,
+    pub packing: Option<String>,
+    pub bits_per_value: Option<u8>,
+    pub decimal_scale_factor: Option<i16>,
+    pub atomic: bool,
+    pub workers: Option<usize>,
+    pub append: bool,
+}
+
+impl Default for FilterConfig {
+    fn default() -> Self {
+        Self {
+            where_clauses: Vec::new(),
+            set_keys: Vec::new(),
+            output_template: None,
+            packing: None,
+            bits_per_value: None,
+            decimal_scale_factor: None,
+            atomic: true,
+            workers: None,
+            append: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum TokKind {
+    Ident(String),
+    Str(String),
+    Int(i64),
+    Float(f64),
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Semi,
+    EqEq,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    AndAnd,
+    OrOr,
+    Bang,
+    Comma,
+}
+
+#[derive(Debug, Clone)]
+struct Tok {
+    kind: TokKind,
+    line: usize,
+    col: usize,
+}
+
+fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut toks = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            i += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            col += 1;
+            continue;
+        }
+        // `#` line comment
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // `//` line comment
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        let start_col = col;
+        match b {
+            b'(' => {
+                toks.push(Tok {
+                    kind: TokKind::LParen,
+                    line,
+                    col: start_col,
+                });
+                i += 1;
+                col += 1;
+            }
+            b')' => {
+                toks.push(Tok {
+                    kind: TokKind::RParen,
+                    line,
+                    col: start_col,
+                });
+                i += 1;
+                col += 1;
+            }
+            b'{' => {
+                toks.push(Tok {
+                    kind: TokKind::LBrace,
+                    line,
+                    col: start_col,
+                });
+                i += 1;
+                col += 1;
+            }
+            b'}' => {
+                toks.push(Tok {
+                    kind: TokKind::RBrace,
+                    line,
+                    col: start_col,
+                });
+                i += 1;
+                col += 1;
+            }
+            b';' => {
+                toks.push(Tok {
+                    kind: TokKind::Semi,
+                    line,
+                    col: start_col,
+                });
+                i += 1;
+                col += 1;
+            }
+            b',' => {
+                toks.push(Tok {
+                    kind: TokKind::Comma,
+                    line,
+                    col: start_col,
+                });
+                i += 1;
+                col += 1;
+            }
+            b'=' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    toks.push(Tok {
+                        kind: TokKind::EqEq,
+                        line,
+                        col: start_col,
+                    });
+                    i += 2;
+                    col += 2;
+                } else {
+                    toks.push(Tok {
+                        kind: TokKind::Eq,
+                        line,
+                        col: start_col,
+                    });
+                    i += 1;
+                    col += 1;
+                }
+            }
+            b'!' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    toks.push(Tok {
+                        kind: TokKind::Ne,
+                        line,
+                        col: start_col,
+                    });
+                    i += 2;
+                    col += 2;
+                } else {
+                    toks.push(Tok {
+                        kind: TokKind::Bang,
+                        line,
+                        col: start_col,
+                    });
+                    i += 1;
+                    col += 1;
+                }
+            }
+            b'<' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    toks.push(Tok {
+                        kind: TokKind::Le,
+                        line,
+                        col: start_col,
+                    });
+                    i += 2;
+                    col += 2;
+                } else {
+                    toks.push(Tok {
+                        kind: TokKind::Lt,
+                        line,
+                        col: start_col,
+                    });
+                    i += 1;
+                    col += 1;
+                }
+            }
+            b'>' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    toks.push(Tok {
+                        kind: TokKind::Ge,
+                        line,
+                        col: start_col,
+                    });
+                    i += 2;
+                    col += 2;
+                } else {
+                    toks.push(Tok {
+                        kind: TokKind::Gt,
+                        line,
+                        col: start_col,
+                    });
+                    i += 1;
+                    col += 1;
+                }
+            }
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                toks.push(Tok {
+                    kind: TokKind::AndAnd,
+                    line,
+                    col: start_col,
+                });
+                i += 2;
+                col += 2;
+            }
+            b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
+                toks.push(Tok {
+                    kind: TokKind::OrOr,
+                    line,
+                    col: start_col,
+                });
+                i += 2;
+                col += 2;
+            }
+            b'"' | b'\'' => {
+                let quote = b;
+                i += 1;
+                col += 1;
+                let mut out = String::new();
+                let mut closed = false;
+                while i < bytes.len() {
+                    let ch = bytes[i];
+                    if ch == quote {
+                        i += 1;
+                        col += 1;
+                        closed = true;
+                        break;
+                    }
+                    if ch == b'\\' && i + 1 < bytes.len() {
+                        let esc = bytes[i + 1];
+                        i += 2;
+                        col += 2;
+                        match esc {
+                            b'n' => out.push('\n'),
+                            b't' => out.push('\t'),
+                            b'r' => out.push('\r'),
+                            b'\\' => out.push('\\'),
+                            b'"' => out.push('"'),
+                            b'\'' => out.push('\''),
+                            other => out.push(other as char),
+                        }
+                        continue;
+                    }
+                    let s = &src[i..];
+                    let ch_char = s.chars().next().unwrap();
+                    if ch_char == '\n' {
+                        line += 1;
+                        col = 1;
+                    } else {
+                        col += 1;
+                    }
+                    out.push(ch_char);
+                    i += ch_char.len_utf8();
+                }
+                if !closed {
+                    return Err(FilterError::RuleParse {
+                        line,
+                        col: start_col,
+                        msg: "unterminated string literal".to_string(),
+                    });
+                }
+                toks.push(Tok {
+                    kind: TokKind::Str(out),
+                    line,
+                    col: start_col,
+                });
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                if bytes[i] == b'-' {
+                    i += 1;
+                    if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+                        return Err(FilterError::RuleParse {
+                            line,
+                            col: start_col,
+                            msg: "unexpected '-'".to_string(),
+                        });
+                    }
+                }
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let mut is_float = false;
+                if i < bytes.len()
+                    && bytes[i] == b'.'
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1].is_ascii_digit()
+                {
+                    is_float = true;
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                    is_float = true;
+                    i += 1;
+                    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                        i += 1;
+                    }
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                let lex = &src[start..i];
+                col += i - start;
+                if is_float {
+                    let v = lex.parse::<f64>().map_err(|_| FilterError::RuleParse {
+                        line,
+                        col: start_col,
+                        msg: format!("invalid float literal '{lex}'"),
+                    })?;
+                    toks.push(Tok {
+                        kind: TokKind::Float(v),
+                        line,
+                        col: start_col,
+                    });
+                } else {
+                    // Always base-10 so `0600` parses as decimal `600`.
+                    let v = lex.parse::<i64>().map_err(|_| FilterError::RuleParse {
+                        line,
+                        col: start_col,
+                        msg: format!("invalid integer literal '{lex}'"),
+                    })?;
+                    toks.push(Tok {
+                        kind: TokKind::Int(v),
+                        line,
+                        col: start_col,
+                    });
+                }
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+                {
+                    i += 1;
+                }
+                let ident = src[start..i].to_string();
+                col += i - start;
+                toks.push(Tok {
+                    kind: TokKind::Ident(ident),
+                    line,
+                    col: start_col,
+                });
+            }
+            other => {
+                return Err(FilterError::RuleParse {
+                    line,
+                    col: start_col,
+                    msg: format!("unexpected character '{}'", other as char),
+                });
+            }
+        }
+    }
+
+    Ok(toks)
+}
+
+struct Parser {
+    toks: Vec<Tok>,
+    pos: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<Tok> {
+        let t = self.toks.get(self.pos).cloned();
+        if t.is_some() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn err_here(&self, msg: impl Into<String>) -> FilterError {
+        if let Some(t) = self.peek() {
+            FilterError::RuleParse {
+                line: t.line,
+                col: t.col,
+                msg: msg.into(),
+            }
+        } else if let Some(last) = self.toks.last() {
+            FilterError::RuleParse {
+                line: last.line,
+                col: last.col,
+                msg: msg.into(),
+            }
+        } else {
+            FilterError::RuleParse {
+                line: 1,
+                col: 1,
+                msg: msg.into(),
+            }
+        }
+    }
+
+    fn expect_ident(&mut self, expected: &str) -> Result<(), FilterError> {
+        match self.peek() {
+            Some(Tok {
+                kind: TokKind::Ident(s),
+                ..
+            }) if s == expected => {
+                self.pos += 1;
+                Ok(())
+            }
+            _ => Err(self.err_here(format!("expected '{expected}'"))),
+        }
+    }
+
+    fn expect_kind(
+        &mut self,
+        check: impl Fn(&TokKind) -> bool,
+        label: &str,
+    ) -> Result<Tok, FilterError> {
+        match self.peek() {
+            Some(t) if check(&t.kind) => {
+                let out = t.clone();
+                self.pos += 1;
+                Ok(out)
+            }
+            _ => Err(self.err_here(format!("expected {label}"))),
+        }
+    }
+
+    fn eat_semi(&mut self) {
+        while matches!(
+            self.peek(),
+            Some(Tok {
+                kind: TokKind::Semi,
+                ..
+            })
+        ) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_stmts(&mut self, stop_at_rbrace: bool) -> Result<Vec<Stmt>, FilterError> {
+        let mut stmts = Vec::new();
+        loop {
+            self.eat_semi();
+            match self.peek() {
+                None => {
+                    if stop_at_rbrace {
+                        return Err(self.err_here("unexpected EOF, expected '}'"));
+                    }
+                    break;
+                }
+                Some(Tok {
+                    kind: TokKind::RBrace,
+                    ..
+                }) => {
+                    if stop_at_rbrace {
+                        self.pos += 1;
+                        break;
+                    }
+                    return Err(self.err_here("unexpected '}'"));
+                }
+                Some(Tok {
+                    kind: TokKind::Ident(kw),
+                    ..
+                }) => match kw.as_str() {
+                    "if" => stmts.push(self.parse_if()?),
+                    "set" => stmts.push(self.parse_set()?),
+                    "write" => stmts.push(self.parse_write(false)?),
+                    "append" => stmts.push(self.parse_write(true)?),
+                    "print" => stmts.push(self.parse_print()?),
+                    "skip" => {
+                        self.pos += 1;
+                        self.eat_semi();
+                        stmts.push(Stmt::Skip);
+                    }
+                    "transient" => {
+                        self.pos += 1;
+                        // Optional `transient key = val;` treated like `set`
+                        stmts.push(self.parse_set_body()?);
+                    }
+                    other => {
+                        return Err(
+                            self.err_here(format!("unexpected keyword or identifier '{other}'"))
+                        );
+                    }
+                },
+                Some(_) => {
+                    return Err(self.err_here("expected statement"));
+                }
+            }
+        }
+        Ok(stmts)
+    }
+
+    fn parse_if(&mut self) -> Result<Stmt, FilterError> {
+        self.expect_ident("if")?;
+        self.expect_kind(|k| matches!(k, TokKind::LParen), "'('")?;
+        let cond = self.parse_or()?;
+        self.expect_kind(|k| matches!(k, TokKind::RParen), "')'")?;
+        self.expect_kind(|k| matches!(k, TokKind::LBrace), "'{'")?;
+        let body = self.parse_stmts(true)?;
+
+        let mut branches = vec![(cond, body)];
+        let mut else_branch = None;
+
+        while let Some(Tok {
+            kind: TokKind::Ident(kw),
+            ..
+        }) = self.peek()
+        {
+            if kw == "else" {
+                self.pos += 1;
+                if matches!(
+                    self.peek(),
+                    Some(Tok {
+                        kind: TokKind::Ident(ik),
+                        ..
+                    }) if ik == "if"
+                ) {
+                    self.pos += 1;
+                    self.expect_kind(|k| matches!(k, TokKind::LParen), "'('")?;
+                    let c = self.parse_or()?;
+                    self.expect_kind(|k| matches!(k, TokKind::RParen), "')'")?;
+                    self.expect_kind(|k| matches!(k, TokKind::LBrace), "'{'")?;
+                    let b = self.parse_stmts(true)?;
+                    branches.push((c, b));
+                } else {
+                    self.expect_kind(|k| matches!(k, TokKind::LBrace), "'{'")?;
+                    else_branch = Some(self.parse_stmts(true)?);
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        Ok(Stmt::If {
+            branches,
+            else_branch,
+        })
+    }
+
+    fn parse_set(&mut self) -> Result<Stmt, FilterError> {
+        self.expect_ident("set")?;
+        self.parse_set_body()
+    }
+
+    fn parse_set_body(&mut self) -> Result<Stmt, FilterError> {
+        let key_tok = self.expect_kind(|k| matches!(k, TokKind::Ident(_)), "key name")?;
+        let key = match key_tok.kind {
+            TokKind::Ident(s) => s,
+            _ => unreachable!(),
+        };
+        self.expect_kind(|k| matches!(k, TokKind::Eq), "'='")?;
+        let val = match self.next() {
+            Some(Tok {
+                kind: TokKind::Int(v),
+                ..
+            }) => SetValue::Literal(Literal::Int(v)),
+            Some(Tok {
+                kind: TokKind::Float(v),
+                ..
+            }) => SetValue::Literal(Literal::Float(v)),
+            Some(Tok {
+                kind: TokKind::Str(s),
+                ..
+            }) => {
+                if s.contains('[') && s.contains(']') {
+                    SetValue::Template(s)
+                } else {
+                    SetValue::Literal(Literal::Str(s))
+                }
+            }
+            Some(Tok {
+                kind: TokKind::Ident(s),
+                ..
+            }) => match s.as_str() {
+                "true" => SetValue::Literal(Literal::Bool(true)),
+                "false" => SetValue::Literal(Literal::Bool(false)),
+                _ => SetValue::Key(s),
+            },
+            _ => return Err(self.err_here("expected value after '=' in set statement")),
+        };
+        self.eat_semi();
+        Ok(Stmt::Set { key, value: val })
+    }
+
+    fn parse_write(&mut self, append: bool) -> Result<Stmt, FilterError> {
+        self.pos += 1; // consume write/append
+        let has_paren = matches!(
+            self.peek(),
+            Some(Tok {
+                kind: TokKind::LParen,
+                ..
+            })
+        );
+        if has_paren {
+            self.pos += 1;
+        }
+        let template = match self.peek() {
+            Some(Tok {
+                kind: TokKind::Str(s),
+                ..
+            }) => {
+                let out = s.clone();
+                self.pos += 1;
+                Some(out)
+            }
+            Some(Tok {
+                kind: TokKind::Semi | TokKind::RBrace,
+                ..
+            })
+            | None
+                if !has_paren =>
+            {
+                None
+            }
+            _ => {
+                return Err(self.err_here("expected quoted output path template in write/append"));
+            }
+        };
+        if has_paren {
+            self.expect_kind(|k| matches!(k, TokKind::RParen), "')'")?;
+        }
+        self.eat_semi();
+        Ok(Stmt::Write { template, append })
+    }
+
+    fn parse_print(&mut self) -> Result<Stmt, FilterError> {
+        self.pos += 1; // consume print
+        let has_paren = matches!(
+            self.peek(),
+            Some(Tok {
+                kind: TokKind::LParen,
+                ..
+            })
+        );
+        if has_paren {
+            self.pos += 1;
+        }
+        let template = match self.next() {
+            Some(Tok {
+                kind: TokKind::Str(s),
+                ..
+            }) => s,
+            Some(Tok {
+                kind: TokKind::Ident(s),
+                ..
+            }) => format!("[{s}]"),
+            _ => return Err(self.err_here("expected string or key in print statement")),
+        };
+        if has_paren {
+            self.expect_kind(|k| matches!(k, TokKind::RParen), "')'")?;
+        }
+        self.eat_semi();
+        Ok(Stmt::Print { template })
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, FilterError> {
+        let mut lhs = self.parse_and()?;
+        while let Some(t) = self.peek() {
+            let is_or = matches!(&t.kind, TokKind::OrOr)
+                || matches!(&t.kind, TokKind::Ident(s) if s == "or");
+            if !is_or {
+                break;
+            }
+            self.pos += 1;
+            let rhs = self.parse_and()?;
+            lhs = Expr::Or(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, FilterError> {
+        let mut lhs = self.parse_not()?;
+        while let Some(t) = self.peek() {
+            let is_and = match &t.kind {
+                TokKind::AndAnd => true,
+                TokKind::Ident(s) if s == "and" => true,
+                _ => false,
+            };
+            if !is_and {
+                break;
+            }
+            self.pos += 1;
+            let rhs = self.parse_not()?;
+            lhs = Expr::And(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_not(&mut self) -> Result<Expr, FilterError> {
+        if let Some(t) = self.peek() {
+            let is_not = match &t.kind {
+                TokKind::Bang => true,
+                TokKind::Ident(s) if s == "not" => true,
+                _ => false,
+            };
+            if is_not {
+                self.pos += 1;
+                let inner = self.parse_not()?;
+                return Ok(Expr::Not(Box::new(inner)));
+            }
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, FilterError> {
+        if matches!(
+            self.peek(),
+            Some(Tok {
+                kind: TokKind::LParen,
+                ..
+            })
+        ) {
+            self.pos += 1;
+            let e = self.parse_or()?;
+            self.expect_kind(|k| matches!(k, TokKind::RParen), "')'")?;
+            return Ok(e);
+        }
+
+        let tok = self
+            .next()
+            .ok_or_else(|| self.err_here("unexpected end of expression"))?;
+        let key = match tok.kind {
+            TokKind::Ident(s) if s == "true" => return Ok(Expr::Bool(true)),
+            TokKind::Ident(s) if s == "false" => return Ok(Expr::Bool(false)),
+            TokKind::Ident(s) if s == "defined" => {
+                self.expect_kind(|k| matches!(k, TokKind::LParen), "'('")?;
+                let inner = self.expect_kind(|k| matches!(k, TokKind::Ident(_)), "key name")?;
+                self.expect_kind(|k| matches!(k, TokKind::RParen), "')'")?;
+                let name = match inner.kind {
+                    TokKind::Ident(k) => k,
+                    _ => unreachable!(),
+                };
+                return Ok(Expr::Defined(name));
+            }
+            TokKind::Ident(s) => s,
+            _ => {
+                return Err(FilterError::RuleParse {
+                    line: tok.line,
+                    col: tok.col,
+                    msg: "expected key identifier or '(' in expression".to_string(),
+                });
+            }
+        };
+
+        // Optional comparison operator: ==, !=, <, <=, >, >=, is, is not
+        let op = match self.peek() {
+            Some(Tok {
+                kind: TokKind::EqEq,
+                ..
+            }) => {
+                self.pos += 1;
+                Some(CmpOp::Eq)
+            }
+            Some(Tok {
+                kind: TokKind::Ne, ..
+            }) => {
+                self.pos += 1;
+                Some(CmpOp::Ne)
+            }
+            Some(Tok {
+                kind: TokKind::Lt, ..
+            }) => {
+                self.pos += 1;
+                Some(CmpOp::Lt)
+            }
+            Some(Tok {
+                kind: TokKind::Le, ..
+            }) => {
+                self.pos += 1;
+                Some(CmpOp::Le)
+            }
+            Some(Tok {
+                kind: TokKind::Gt, ..
+            }) => {
+                self.pos += 1;
+                Some(CmpOp::Gt)
+            }
+            Some(Tok {
+                kind: TokKind::Ge, ..
+            }) => {
+                self.pos += 1;
+                Some(CmpOp::Ge)
+            }
+            Some(Tok {
+                kind: TokKind::Ident(s),
+                ..
+            }) if s == "is" => {
+                self.pos += 1;
+                if matches!(
+                    self.peek(),
+                    Some(Tok {
+                        kind: TokKind::Ident(n),
+                        ..
+                    }) if n == "not"
+                ) {
+                    self.pos += 1;
+                    Some(CmpOp::Ne)
+                } else {
+                    Some(CmpOp::Eq)
+                }
+            }
+            _ => None,
+        };
+
+        let Some(op) = op else {
+            return Ok(Expr::Truthy(key));
+        };
+
+        let rhs = self
+            .next()
+            .ok_or_else(|| self.err_here("expected right-hand operand in comparison"))?;
+        match rhs.kind {
+            TokKind::Int(v) => Ok(Expr::Cmp {
+                key,
+                op,
+                val: Literal::Int(v),
+            }),
+            TokKind::Float(v) => Ok(Expr::Cmp {
+                key,
+                op,
+                val: Literal::Float(v),
+            }),
+            TokKind::Str(s) => Ok(Expr::Cmp {
+                key,
+                op,
+                val: Literal::Str(s),
+            }),
+            TokKind::Ident(s) if s == "true" => Ok(Expr::Cmp {
+                key,
+                op,
+                val: Literal::Bool(true),
+            }),
+            TokKind::Ident(s) if s == "false" => Ok(Expr::Cmp {
+                key,
+                op,
+                val: Literal::Bool(false),
+            }),
+            TokKind::Ident(rhs_key) => Ok(Expr::CmpKey {
+                lhs: key,
+                op,
+                rhs: rhs_key,
+            }),
+            _ => Err(FilterError::RuleParse {
+                line: rhs.line,
+                col: rhs.col,
+                msg: "expected literal or key on right-hand side of comparison".to_string(),
+            }),
+        }
+    }
+}
+
+/// Parse an `ecCodes grib_filter` rule script into an AST [`Vec<Stmt>`].
+pub fn parse_filter_rules(source: &str) -> Result<Vec<Stmt>, FilterError> {
+    let toks = tokenize_filter(source)?;
+    let mut parser = Parser { toks, pos: 0 };
+    parser.parse_stmts(false)
+}
+
+/// Parse a standalone boolean filter expression (e.g. `"shortName == \"t\" && level <= 500"`).
+pub fn parse_filter_expr(expr: &str) -> Result<Expr, FilterError> {
+    let toks = tokenize_filter(expr)?;
+    let mut parser = Parser { toks, pos: 0 };
+    let e = parser.parse_or()?;
+    if parser.peek().is_some() {
+        return Err(parser.err_here("unexpected trailing tokens in filter expression"));
+    }
+    Ok(e)
+}
+
+/// Resolved GRIB header key identifier for O(1) dispatch without runtime string hashing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ResolvedKeyId {
+    Edition,
+    Discipline,
+    ParameterCategory,
+    ParameterNumber,
+    DataDate,
+    DataTime,
+    ValidityDate,
+    ValidityTime,
+    ShortName,
+    ParamId,
+    TypeOfLevel,
+    Level,
+    TopLevel,
+    BottomLevel,
+    Step,
+    StartStep,
+    EndStep,
+    GridType,
+    PackingType,
+    BitsPerValue,
+    Centre,
+    SubCentre,
+    DataType,
+    StepType,
+    Number,
+    TotalNumber,
+    CfVarName,
+    Name,
+    Units,
+    Count,
+}
+
+impl ResolvedKeyId {
+    /// Map an `ecCodes` key name (case-sensitive canonical + common aliases) to [`ResolvedKeyId`].
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "edition" | "editionNumber" => Some(Self::Edition),
+            "discipline" => Some(Self::Discipline),
+            "parameterCategory" => Some(Self::ParameterCategory),
+            "parameterNumber" => Some(Self::ParameterNumber),
+            "dataDate" | "date" => Some(Self::DataDate),
+            "dataTime" | "time" => Some(Self::DataTime),
+            "validityDate" => Some(Self::ValidityDate),
+            "validityTime" => Some(Self::ValidityTime),
+            "shortName" | "param" => Some(Self::ShortName),
+            "paramId" => Some(Self::ParamId),
+            "typeOfLevel" => Some(Self::TypeOfLevel),
+            "level" => Some(Self::Level),
+            "topLevel" => Some(Self::TopLevel),
+            "bottomLevel" => Some(Self::BottomLevel),
+            "step" | "stepRange" => Some(Self::Step),
+            "startStep" => Some(Self::StartStep),
+            "endStep" => Some(Self::EndStep),
+            "gridType" => Some(Self::GridType),
+            "packingType" => Some(Self::PackingType),
+            "bitsPerValue" => Some(Self::BitsPerValue),
+            "centre" => Some(Self::Centre),
+            "subCentre" => Some(Self::SubCentre),
+            "dataType" | "type" => Some(Self::DataType),
+            "stepType" => Some(Self::StepType),
+            "number" | "perturbationNumber" => Some(Self::Number),
+            "totalNumber" | "numberOfForecastsInEnsemble" => Some(Self::TotalNumber),
+            "cfVarName" => Some(Self::CfVarName),
+            "name" => Some(Self::Name),
+            "units" => Some(Self::Units),
+            "count" => Some(Self::Count),
+            _ => None,
+        }
+    }
+}
+
+/// Normalized O(1) hash-table lookup key element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SwitchVal {
+    Int(i64),
+    Sym(SymId),
+    FloatBits(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchColKind {
+    Int,
+    Sym,
+    Float,
+    CentreSym,
+    CentreInt,
+    StepSym,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SwitchKey {
+    Inline { len: u8, vals: [SwitchVal; 4] },
+    Heap(Vec<SwitchVal>),
+}
+
+impl SwitchKey {
+    fn from_vec(v: Vec<SwitchVal>) -> Self {
+        if v.len() <= 4 {
+            let mut vals = [SwitchVal::Int(0); 4];
+            for (i, val) in v.iter().enumerate() {
+                vals[i] = *val;
+            }
+            Self::Inline {
+                len: v.len() as u8,
+                vals,
+            }
+        } else {
+            Self::Heap(v)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum CompiledStmt {
+    If {
+        branches: Vec<(Expr, Vec<CompiledStmt>)>,
+        else_branch: Option<Vec<CompiledStmt>>,
+    },
+    /// O(1) HashMap equality-switch fast path compiled from `if`/`else if` or consecutive `if` chains.
+    Switch {
+        keys: Vec<ResolvedKeyId>,
+        col_kinds: Vec<SwitchColKind>,
+        table: HashMap<SwitchKey, Vec<CompiledStmt>>,
+        else_branch: Option<Vec<CompiledStmt>>,
+    },
+    Set {
+        key: String,
+        resolved_key: Option<ResolvedKeyId>,
+        value: SetValue,
+    },
+    Write {
+        template: Option<String>,
+        append: bool,
+    },
+    Print {
+        template: String,
+    },
+    Skip,
+}
+
+/// Compiled filter program with O(1) switch acceleration and mutation analysis.
+#[derive(Debug, Clone)]
+pub struct CompiledRules {
+    pub stmts: Vec<CompiledStmt>,
+    pub switch_count: usize,
+    pub switch_arm_count: usize,
+    pub has_mutations: bool,
+}
+
+/// Compile a slice of AST [`Stmt`]s into [`CompiledRules`], folding equality chains into
+/// O(1) [`CompiledStmt::Switch`] tables.
+pub fn compile_filter_rules(
+    stmts: &[Stmt],
+    interner: &mut KeyInterner,
+    reg: &Registry,
+) -> Result<CompiledRules, FilterError> {
+    let mut stats = CompileStats::default();
+    let compiled = compile_stmt_list(stmts, interner, reg, &mut stats)?;
+    Ok(CompiledRules {
+        stmts: compiled,
+        switch_count: stats.switch_count,
+        switch_arm_count: stats.switch_arm_count,
+        has_mutations: stats.has_mutations,
+    })
+}
+
+/// Compile [`FilterConfig`] (plus optional raw `rules_source`) into [`CompiledRules`].
+pub fn compile_filter_config(
+    config: &FilterConfig,
+    rules_source: Option<&str>,
+    interner: &mut KeyInterner,
+    reg: &Registry,
+) -> Result<CompiledRules, FilterError> {
+    let mut base_stmts = if let Some(src) = rules_source {
+        parse_filter_rules(src)?
+    } else {
+        Vec::new()
+    };
+
+    if !config.set_keys.is_empty() {
+        let mut prepend: Vec<Stmt> = config
+            .set_keys
+            .iter()
+            .map(|(k, v)| Stmt::Set {
+                key: k.clone(),
+                value: SetValue::Literal(v.to_literal()),
+            })
+            .collect();
+        prepend.extend(base_stmts);
+        base_stmts = prepend;
+    }
+
+    if rules_source.is_none() {
+        let out_tpl = config
+            .output_template
+            .clone()
+            .ok_or_else(|| FilterError::InvalidConfig {
+                msg: "FilterConfig requires either rules_source or output_template".to_string(),
+            })?;
+        base_stmts.push(Stmt::Write {
+            template: Some(out_tpl),
+            append: config.append,
+        });
+    }
+
+    if !config.where_clauses.is_empty() {
+        let mut combined: Option<Expr> = None;
+        for clause in &config.where_clauses {
+            let e = match clause {
+                WhereClause::Cmp { key, op, value } => Expr::Cmp {
+                    key: key.clone(),
+                    op: *op,
+                    val: value.to_literal(),
+                },
+                WhereClause::Expr(raw) => parse_filter_expr(raw)?,
+            };
+            combined = Some(match combined {
+                None => e,
+                Some(prev) => Expr::And(Box::new(prev), Box::new(e)),
+            });
+        }
+        if let Some(cond) = combined {
+            base_stmts = vec![Stmt::If {
+                branches: vec![(cond, base_stmts)],
+                else_branch: None,
+            }];
+        }
+    }
+
+    compile_filter_rules(&base_stmts, interner, reg)
+}
+
+#[derive(Default)]
+struct CompileStats {
+    switch_count: usize,
+    switch_arm_count: usize,
+    has_mutations: bool,
+}
+
+fn compile_stmt_list(
+    stmts: &[Stmt],
+    interner: &mut KeyInterner,
+    reg: &Registry,
+    stats: &mut CompileStats,
+) -> Result<Vec<CompiledStmt>, FilterError> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < stmts.len() {
+        // Detect contiguous runs of >= 2 standalone `if (<eq-conjunction>) { ... }` without `else`
+        if let Some((run_end, switch_stmt)) =
+            try_compile_consecutive_ifs(&stmts[i..], interner, reg, stats)?
+        {
+            out.push(switch_stmt);
+            i += run_end;
+            continue;
+        }
+
+        match &stmts[i] {
+            Stmt::If {
+                branches,
+                else_branch,
+            } => {
+                if branches.len() >= 2 {
+                    if let Some(sw) = try_compile_if_chain(
+                        branches,
+                        else_branch.as_deref(),
+                        interner,
+                        reg,
+                        stats,
+                    )? {
+                        out.push(sw);
+                        i += 1;
+                        continue;
+                    }
+                }
+                let mut comp_branches = Vec::with_capacity(branches.len());
+                for (cond, body) in branches {
+                    comp_branches
+                        .push((cond.clone(), compile_stmt_list(body, interner, reg, stats)?));
+                }
+                let comp_else = match else_branch {
+                    Some(eb) => Some(compile_stmt_list(eb, interner, reg, stats)?),
+                    None => None,
+                };
+                out.push(CompiledStmt::If {
+                    branches: comp_branches,
+                    else_branch: comp_else,
+                });
+            }
+            Stmt::Set { key, value } => {
+                stats.has_mutations = true;
+                out.push(CompiledStmt::Set {
+                    key: key.clone(),
+                    resolved_key: ResolvedKeyId::from_name(key),
+                    value: value.clone(),
+                });
+            }
+            Stmt::Write { template, append } => {
+                out.push(CompiledStmt::Write {
+                    template: template.clone(),
+                    append: *append,
+                });
+            }
+            Stmt::Print { template } => {
+                out.push(CompiledStmt::Print {
+                    template: template.clone(),
+                });
+            }
+            Stmt::Skip => {
+                out.push(CompiledStmt::Skip);
+            }
+        }
+        i += 1;
+    }
+
+    Ok(out)
+}
+
+fn extract_eq_conjunction<'a>(expr: &'a Expr, out: &mut Vec<(ResolvedKeyId, &'a Literal)>) -> bool {
+    match expr {
+        Expr::And(a, b) => extract_eq_conjunction(a, out) && extract_eq_conjunction(b, out),
+        Expr::Cmp {
+            key,
+            op: CmpOp::Eq,
+            val,
+        } => {
+            let Some(rk) = ResolvedKeyId::from_name(key) else {
+                return false;
+            };
+            // `Count` is monotonically unique per message, not a categorical switch key.
+            if rk == ResolvedKeyId::Count {
+                return false;
+            }
+            out.push((rk, val));
+            true
+        }
+        _ => false,
+    }
+}
+
+fn normalize_branch_tuple(
+    expr: &Expr,
+) -> Option<(Vec<ResolvedKeyId>, Vec<(ResolvedKeyId, Literal)>)> {
+    let mut pairs = Vec::new();
+    if !extract_eq_conjunction(expr, &mut pairs) || pairs.is_empty() {
+        return None;
+    }
+    pairs.sort_by_key(|(k, _)| *k);
+    // Reject duplicate keys within the same conjunction (e.g. `dataTime == 0 && dataTime == 600`).
+    for w in pairs.windows(2) {
+        if w[0].0 == w[1].0 {
+            return None;
+        }
+    }
+    let keys: Vec<ResolvedKeyId> = pairs.iter().map(|(k, _)| *k).collect();
+    let owned_pairs: Vec<(ResolvedKeyId, Literal)> =
+        pairs.into_iter().map(|(k, v)| (k, v.clone())).collect();
+    Some((keys, owned_pairs))
+}
+
+fn resolve_switch_col_kinds(
+    keys: &[ResolvedKeyId],
+    rows: &[Vec<(ResolvedKeyId, Literal)>],
+) -> Option<Vec<SwitchColKind>> {
+    let mut kinds = Vec::with_capacity(keys.len());
+    for (col_idx, &rk) in keys.iter().enumerate() {
+        let kind = match rk {
+            ResolvedKeyId::Edition
+            | ResolvedKeyId::Discipline
+            | ResolvedKeyId::ParameterCategory
+            | ResolvedKeyId::ParameterNumber
+            | ResolvedKeyId::DataDate
+            | ResolvedKeyId::DataTime
+            | ResolvedKeyId::ValidityDate
+            | ResolvedKeyId::ValidityTime
+            | ResolvedKeyId::ParamId
+            | ResolvedKeyId::StartStep
+            | ResolvedKeyId::EndStep
+            | ResolvedKeyId::BitsPerValue
+            | ResolvedKeyId::SubCentre
+            | ResolvedKeyId::Number
+            | ResolvedKeyId::TotalNumber
+            | ResolvedKeyId::TopLevel
+            | ResolvedKeyId::BottomLevel => SwitchColKind::Int,
+            ResolvedKeyId::Level => SwitchColKind::Float,
+            ResolvedKeyId::Step => SwitchColKind::StepSym,
+            ResolvedKeyId::Centre => {
+                let all_int = rows.iter().all(|r| matches!(r[col_idx].1, Literal::Int(_)));
+                let all_str = rows.iter().all(|r| matches!(r[col_idx].1, Literal::Str(_)));
+                if all_int {
+                    SwitchColKind::CentreInt
+                } else if all_str {
+                    SwitchColKind::CentreSym
+                } else {
+                    SwitchColKind::CentreSym
+                }
+            }
+            ResolvedKeyId::ShortName
+            | ResolvedKeyId::TypeOfLevel
+            | ResolvedKeyId::GridType
+            | ResolvedKeyId::PackingType
+            | ResolvedKeyId::DataType
+            | ResolvedKeyId::StepType
+            | ResolvedKeyId::CfVarName
+            | ResolvedKeyId::Name
+            | ResolvedKeyId::Units => SwitchColKind::Sym,
+            ResolvedKeyId::Count => return None,
+        };
+        kinds.push(kind);
+    }
+    Some(kinds)
+}
+
+fn literal_to_switch_val(
+    kind: SwitchColKind,
+    lit: &Literal,
+    interner: &mut KeyInterner,
+    reg: &Registry,
+) -> Option<SwitchVal> {
+    match kind {
+        SwitchColKind::Int => match lit {
+            Literal::Int(v) => Some(SwitchVal::Int(*v)),
+            Literal::Str(s) => s.trim().parse::<i64>().ok().map(SwitchVal::Int),
+            Literal::Float(f) if f.fract() == 0.0 => Some(SwitchVal::Int(*f as i64)),
+            _ => None,
+        },
+        SwitchColKind::Float => match lit {
+            Literal::Int(v) => Some(SwitchVal::FloatBits((*v as f64).to_bits())),
+            Literal::Float(f) => {
+                let canon = if *f == 0.0 { 0.0 } else { *f };
+                Some(SwitchVal::FloatBits(canon.to_bits()))
+            }
+            Literal::Str(s) => s.trim().parse::<f64>().ok().map(|f| {
+                let canon = if f == 0.0 { 0.0 } else { f };
+                SwitchVal::FloatBits(canon.to_bits())
+            }),
+            _ => None,
+        },
+        SwitchColKind::Sym | SwitchColKind::StepSym => match lit {
+            Literal::Str(s) => Some(SwitchVal::Sym(interner.intern(s))),
+            Literal::Int(v) => Some(SwitchVal::Sym(interner.intern(&v.to_string()))),
+            Literal::Float(f) => Some(SwitchVal::Sym(interner.intern(&format_f64_clean(*f)))),
+            Literal::Bool(b) => Some(SwitchVal::Sym(interner.intern(if *b { "1" } else { "0" }))),
+        },
+        SwitchColKind::CentreInt => match lit {
+            Literal::Int(v) => Some(SwitchVal::Int(*v)),
+            _ => None,
+        },
+        SwitchColKind::CentreSym => match lit {
+            Literal::Str(s) => Some(SwitchVal::Sym(interner.intern(s))),
+            Literal::Int(code) => {
+                let (abbrev, _) = reg.centre(2, *code);
+                Some(SwitchVal::Sym(interner.intern(abbrev)))
+            }
+            _ => None,
+        },
+    }
+}
+
+fn try_compile_if_chain(
+    branches: &[(Expr, Vec<Stmt>)],
+    else_branch: Option<&[Stmt]>,
+    interner: &mut KeyInterner,
+    reg: &Registry,
+    stats: &mut CompileStats,
+) -> Result<Option<CompiledStmt>, FilterError> {
+    let mut parsed_rows = Vec::with_capacity(branches.len());
+    let mut expected_keys: Option<Vec<ResolvedKeyId>> = None;
+
+    for (cond, _) in branches {
+        let Some((keys, pairs)) = normalize_branch_tuple(cond) else {
+            return Ok(None);
+        };
+        if let Some(ref ek) = expected_keys {
+            if ek != &keys {
+                return Ok(None);
+            }
+        } else {
+            expected_keys = Some(keys);
+        }
+        parsed_rows.push(pairs);
+    }
+
+    let keys = expected_keys.unwrap();
+    let Some(col_kinds) = resolve_switch_col_kinds(&keys, &parsed_rows) else {
+        return Ok(None);
+    };
+
+    let mut table: HashMap<SwitchKey, Vec<CompiledStmt>> = HashMap::with_capacity(branches.len());
+    for (idx, (_, body)) in branches.iter().enumerate() {
+        let mut tuple_vals = Vec::with_capacity(keys.len());
+        for (col_idx, (_, lit)) in parsed_rows[idx].iter().enumerate() {
+            let Some(sv) = literal_to_switch_val(col_kinds[col_idx], lit, interner, reg) else {
+                return Ok(None);
+            };
+            tuple_vals.push(sv);
+        }
+        let sk = SwitchKey::from_vec(tuple_vals);
+        // In an `if / else if` chain, the first matching branch wins.
+        if !table.contains_key(&sk) {
+            let comp_body = compile_stmt_list(body, interner, reg, stats)?;
+            table.insert(sk, comp_body);
+        }
+    }
+
+    let comp_else = match else_branch {
+        Some(eb) => Some(compile_stmt_list(eb, interner, reg, stats)?),
+        None => None,
+    };
+
+    stats.switch_count += 1;
+    stats.switch_arm_count += table.len();
+
+    Ok(Some(CompiledStmt::Switch {
+        keys,
+        col_kinds,
+        table,
+        else_branch: comp_else,
+    }))
+}
+
+fn stmt_mutates_any(stmts: &[Stmt], keys: &[ResolvedKeyId]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Set { key, .. } => {
+                if let Some(rk) = ResolvedKeyId::from_name(key) {
+                    if keys.contains(&rk) {
+                        return true;
+                    }
+                    // Setting shortName/paramId/discipline/etc. or step can cascade.
+                    if matches!(
+                        rk,
+                        ResolvedKeyId::ShortName
+                            | ResolvedKeyId::ParamId
+                            | ResolvedKeyId::Discipline
+                            | ResolvedKeyId::ParameterCategory
+                            | ResolvedKeyId::ParameterNumber
+                            | ResolvedKeyId::StartStep
+                            | ResolvedKeyId::EndStep
+                            | ResolvedKeyId::Step
+                            | ResolvedKeyId::DataDate
+                            | ResolvedKeyId::DataTime
+                    ) {
+                        return true;
+                    }
+                }
+            }
+            Stmt::If {
+                branches,
+                else_branch,
+            } => {
+                for (_, b) in branches {
+                    if stmt_mutates_any(b, keys) {
+                        return true;
+                    }
+                }
+                if let Some(eb) = else_branch {
+                    if stmt_mutates_any(eb, keys) {
+                        return true;
+                    }
+                }
+            }
+            Stmt::Write { .. } | Stmt::Print { .. } | Stmt::Skip => {}
+        }
+    }
+    false
+}
+
+fn try_compile_consecutive_ifs(
+    stmts: &[Stmt],
+    interner: &mut KeyInterner,
+    reg: &Registry,
+    stats: &mut CompileStats,
+) -> Result<Option<(usize, CompiledStmt)>, FilterError> {
+    if stmts.len() < 2 {
+        return Ok(None);
+    }
+
+    let mut expected_keys: Option<Vec<ResolvedKeyId>> = None;
+    let mut parsed_rows = Vec::new();
+    let mut bodies: Vec<&[Stmt]> = Vec::new();
+
+    for s in stmts {
+        let Stmt::If {
+            branches,
+            else_branch: None,
+        } = s
+        else {
+            break;
+        };
+        if branches.len() != 1 {
+            break;
+        }
+        let (cond, body) = &branches[0];
+        let Some((keys, pairs)) = normalize_branch_tuple(cond) else {
+            break;
+        };
+        if let Some(ref ek) = expected_keys {
+            if ek != &keys {
+                break;
+            }
+        } else {
+            expected_keys = Some(keys);
+        }
+        if stmt_mutates_any(body, expected_keys.as_ref().unwrap()) {
+            break;
+        }
+        parsed_rows.push(pairs);
+        bodies.push(body.as_slice());
+    }
+
+    if bodies.len() < 2 {
+        return Ok(None);
+    }
+
+    let keys = expected_keys.unwrap();
+    let Some(col_kinds) = resolve_switch_col_kinds(&keys, &parsed_rows) else {
+        return Ok(None);
+    };
+
+    let mut table: HashMap<SwitchKey, Vec<CompiledStmt>> = HashMap::with_capacity(bodies.len());
+    for (idx, body) in bodies.iter().enumerate() {
+        let mut tuple_vals = Vec::with_capacity(keys.len());
+        for (col_idx, (_, lit)) in parsed_rows[idx].iter().enumerate() {
+            let Some(sv) = literal_to_switch_val(col_kinds[col_idx], lit, interner, reg) else {
+                return Ok(None);
+            };
+            tuple_vals.push(sv);
+        }
+        let sk = SwitchKey::from_vec(tuple_vals);
+        let comp_body = compile_stmt_list(body, interner, reg, stats)?;
+        table.entry(sk).or_default().extend(comp_body);
+    }
+
+    stats.switch_count += 1;
+    stats.switch_arm_count += table.len();
+
+    Ok(Some((
+        bodies.len(),
+        CompiledStmt::Switch {
+            keys,
+            col_kinds,
+            table,
+            else_branch: None,
+        },
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// Expression Evaluation, Key Formatting, and Rule Execution
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn format_f64_clean(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+#[inline]
+fn extract_switch_val(
+    keys: &FilterKeys,
+    rk: ResolvedKeyId,
+    kind: SwitchColKind,
+) -> Option<SwitchVal> {
+    match kind {
+        SwitchColKind::Int => {
+            let v = match rk {
+                ResolvedKeyId::Edition => keys.edition as i64,
+                ResolvedKeyId::Discipline => keys.discipline as i64,
+                ResolvedKeyId::ParameterCategory => keys.parameter_category as i64,
+                ResolvedKeyId::ParameterNumber => keys.parameter_number as i64,
+                ResolvedKeyId::DataDate => keys.data_date,
+                ResolvedKeyId::DataTime => keys.data_time,
+                ResolvedKeyId::ValidityDate => keys.validity_date,
+                ResolvedKeyId::ValidityTime => keys.validity_time,
+                ResolvedKeyId::ParamId => keys.param_id,
+                ResolvedKeyId::StartStep => keys.start_step.as_i64()?,
+                ResolvedKeyId::EndStep => keys.end_step.as_i64()?,
+                ResolvedKeyId::BitsPerValue => keys.bits_per_value as i64,
+                ResolvedKeyId::SubCentre => keys.sub_centre,
+                ResolvedKeyId::Number => keys.number?,
+                ResolvedKeyId::TotalNumber => keys.total_number?,
+                ResolvedKeyId::TopLevel => keys.top_level?,
+                ResolvedKeyId::BottomLevel => keys.bottom_level?,
+                _ => return None,
+            };
+            Some(SwitchVal::Int(v))
+        }
+        SwitchColKind::Float => {
+            if rk == ResolvedKeyId::Level {
+                let canon = if keys.level == 0.0 { 0.0 } else { keys.level };
+                Some(SwitchVal::FloatBits(canon.to_bits()))
+            } else {
+                None
+            }
+        }
+        SwitchColKind::Sym => {
+            let sym = match rk {
+                ResolvedKeyId::ShortName => keys.short_name,
+                ResolvedKeyId::TypeOfLevel => keys.type_of_level,
+                ResolvedKeyId::GridType => keys.grid_type,
+                ResolvedKeyId::PackingType => keys.packing_type,
+                ResolvedKeyId::DataType => keys.data_type,
+                ResolvedKeyId::StepType => keys.step_type,
+                ResolvedKeyId::CfVarName => keys.cf_var_name,
+                ResolvedKeyId::Name => keys.name,
+                ResolvedKeyId::Units => keys.units,
+                _ => return None,
+            };
+            Some(SwitchVal::Sym(sym))
+        }
+        SwitchColKind::StepSym => Some(SwitchVal::Sym(keys.step_str)),
+        SwitchColKind::CentreInt => Some(SwitchVal::Int(keys.centre_code)),
+        SwitchColKind::CentreSym => Some(SwitchVal::Sym(keys.centre)),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum EvalVal<'a> {
+    Int(i64),
+    Float(f64),
+    Str(&'a str),
+    Missing,
+}
+
+fn resolve_eval_val<'a>(
+    keys: &'a FilterKeys,
+    msg_index: usize,
+    key_name: &str,
+    interner: &'a KeyInterner,
+    transient: &'a HashMap<String, Literal>,
+) -> EvalVal<'a> {
+    if let Some(lit) = transient.get(key_name) {
+        return match lit {
+            Literal::Int(v) => EvalVal::Int(*v),
+            Literal::Float(f) => EvalVal::Float(*f),
+            Literal::Str(s) => EvalVal::Str(s.as_str()),
+            Literal::Bool(b) => EvalVal::Int(i64::from(*b)),
+        };
+    }
+    let Some(rk) = ResolvedKeyId::from_name(key_name) else {
+        return EvalVal::Missing;
+    };
+    match rk {
+        ResolvedKeyId::Edition => EvalVal::Int(keys.edition as i64),
+        ResolvedKeyId::Discipline => EvalVal::Int(keys.discipline as i64),
+        ResolvedKeyId::ParameterCategory => EvalVal::Int(keys.parameter_category as i64),
+        ResolvedKeyId::ParameterNumber => EvalVal::Int(keys.parameter_number as i64),
+        ResolvedKeyId::DataDate => EvalVal::Int(keys.data_date),
+        ResolvedKeyId::DataTime => EvalVal::Int(keys.data_time),
+        ResolvedKeyId::ValidityDate => EvalVal::Int(keys.validity_date),
+        ResolvedKeyId::ValidityTime => EvalVal::Int(keys.validity_time),
+        ResolvedKeyId::ShortName => EvalVal::Str(interner.resolve(keys.short_name)),
+        ResolvedKeyId::ParamId => EvalVal::Int(keys.param_id),
+        ResolvedKeyId::TypeOfLevel => EvalVal::Str(interner.resolve(keys.type_of_level)),
+        ResolvedKeyId::Level => EvalVal::Float(keys.level),
+        ResolvedKeyId::TopLevel => keys.top_level.map(EvalVal::Int).unwrap_or(EvalVal::Missing),
+        ResolvedKeyId::BottomLevel => keys
+            .bottom_level
+            .map(EvalVal::Int)
+            .unwrap_or(EvalVal::Missing),
+        ResolvedKeyId::Step => {
+            if let (StepKey::Int(s), StepKey::Int(e)) = (keys.start_step, keys.end_step) {
+                if s == e {
+                    return EvalVal::Int(s);
+                }
+            }
+            EvalVal::Str(interner.resolve(keys.step_str))
+        }
+        ResolvedKeyId::StartStep => match keys.start_step {
+            StepKey::Int(v) => EvalVal::Int(v),
+            StepKey::Text(id) => EvalVal::Str(interner.resolve(id)),
+            StepKey::Unavailable => EvalVal::Missing,
+        },
+        ResolvedKeyId::EndStep => match keys.end_step {
+            StepKey::Int(v) => EvalVal::Int(v),
+            StepKey::Text(id) => EvalVal::Str(interner.resolve(id)),
+            StepKey::Unavailable => EvalVal::Missing,
+        },
+        ResolvedKeyId::GridType => EvalVal::Str(interner.resolve(keys.grid_type)),
+        ResolvedKeyId::PackingType => EvalVal::Str(interner.resolve(keys.packing_type)),
+        ResolvedKeyId::BitsPerValue => EvalVal::Int(keys.bits_per_value as i64),
+        ResolvedKeyId::Centre => EvalVal::Str(interner.resolve(keys.centre)),
+        ResolvedKeyId::SubCentre => EvalVal::Int(keys.sub_centre),
+        ResolvedKeyId::DataType => EvalVal::Str(interner.resolve(keys.data_type)),
+        ResolvedKeyId::StepType => EvalVal::Str(interner.resolve(keys.step_type)),
+        ResolvedKeyId::Number => keys.number.map(EvalVal::Int).unwrap_or(EvalVal::Missing),
+        ResolvedKeyId::TotalNumber => keys
+            .total_number
+            .map(EvalVal::Int)
+            .unwrap_or(EvalVal::Missing),
+        ResolvedKeyId::CfVarName => EvalVal::Str(interner.resolve(keys.cf_var_name)),
+        ResolvedKeyId::Name => EvalVal::Str(interner.resolve(keys.name)),
+        ResolvedKeyId::Units => EvalVal::Str(interner.resolve(keys.units)),
+        ResolvedKeyId::Count => EvalVal::Int((msg_index + 1) as i64),
+    }
+}
+
+fn eval_cmp_lit(
+    keys: &FilterKeys,
+    msg_index: usize,
+    key_name: &str,
+    op: CmpOp,
+    lit: &Literal,
+    interner: &KeyInterner,
+    transient: &HashMap<String, Literal>,
+) -> bool {
+    // Special case: `centre` can match both abbreviation ("ecmf") and integer code (98).
+    if key_name == "centre" && !transient.contains_key("centre") {
+        if let Literal::Int(code) = lit {
+            return cmp_ord(keys.centre_code.cmp(code), op);
+        }
+    }
+
+    let lhs = resolve_eval_val(keys, msg_index, key_name, interner, transient);
+    match (lhs, lit) {
+        (EvalVal::Missing, _) => matches!(op, CmpOp::Ne),
+        (EvalVal::Int(a), Literal::Int(b)) => cmp_ord(a.cmp(b), op),
+        (EvalVal::Int(a), Literal::Float(b)) => {
+            let af = a as f64;
+            af.partial_cmp(b).is_some_and(|ord| cmp_ord(ord, op))
+        }
+        (EvalVal::Int(a), Literal::Str(s)) => {
+            if let Ok(b) = s.trim().parse::<i64>() {
+                cmp_ord(a.cmp(&b), op)
+            } else {
+                let a_str = a.to_string();
+                cmp_ord(a_str.as_str().cmp(s.as_str()), op)
+            }
+        }
+        (EvalVal::Int(a), Literal::Bool(b)) => cmp_ord(a.cmp(&i64::from(*b)), op),
+        (EvalVal::Float(a), Literal::Float(b)) => {
+            a.partial_cmp(b).is_some_and(|ord| cmp_ord(ord, op))
+        }
+        (EvalVal::Float(a), Literal::Int(b)) => {
+            let bf = *b as f64;
+            a.partial_cmp(&bf).is_some_and(|ord| cmp_ord(ord, op))
+        }
+        (EvalVal::Float(a), Literal::Str(s)) => {
+            if let Ok(b) = s.trim().parse::<f64>() {
+                a.partial_cmp(&b).is_some_and(|ord| cmp_ord(ord, op))
+            } else {
+                let a_str = format_f64_clean(a);
+                cmp_ord(a_str.as_str().cmp(s.as_str()), op)
+            }
+        }
+        (EvalVal::Str(a), Literal::Str(b)) => cmp_ord(a.cmp(b.as_str()), op),
+        (EvalVal::Str(a), Literal::Int(b)) => {
+            if let Ok(ai) = a.trim().parse::<i64>() {
+                cmp_ord(ai.cmp(b), op)
+            } else {
+                let b_str = b.to_string();
+                cmp_ord(a.cmp(b_str.as_str()), op)
+            }
+        }
+        (EvalVal::Str(a), Literal::Float(b)) => {
+            if let Ok(af) = a.trim().parse::<f64>() {
+                af.partial_cmp(b).is_some_and(|ord| cmp_ord(ord, op))
+            } else {
+                let b_str = format_f64_clean(*b);
+                cmp_ord(a.cmp(b_str.as_str()), op)
+            }
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn cmp_ord(ord: std::cmp::Ordering, op: CmpOp) -> bool {
+    match op {
+        CmpOp::Eq => ord == std::cmp::Ordering::Equal,
+        CmpOp::Ne => ord != std::cmp::Ordering::Equal,
+        CmpOp::Lt => ord == std::cmp::Ordering::Less,
+        CmpOp::Le => ord != std::cmp::Ordering::Greater,
+        CmpOp::Gt => ord == std::cmp::Ordering::Greater,
+        CmpOp::Ge => ord != std::cmp::Ordering::Less,
+    }
+}
+
+fn eval_expr(
+    expr: &Expr,
+    keys: &FilterKeys,
+    msg_index: usize,
+    interner: &KeyInterner,
+    transient: &HashMap<String, Literal>,
+) -> bool {
+    match expr {
+        Expr::Bool(b) => *b,
+        Expr::Not(e) => !eval_expr(e, keys, msg_index, interner, transient),
+        Expr::And(a, b) => {
+            eval_expr(a, keys, msg_index, interner, transient)
+                && eval_expr(b, keys, msg_index, interner, transient)
+        }
+        Expr::Or(a, b) => {
+            eval_expr(a, keys, msg_index, interner, transient)
+                || eval_expr(b, keys, msg_index, interner, transient)
+        }
+        Expr::Defined(k) => !matches!(
+            resolve_eval_val(keys, msg_index, k, interner, transient),
+            EvalVal::Missing
+        ),
+        Expr::Truthy(k) => match resolve_eval_val(keys, msg_index, k, interner, transient) {
+            EvalVal::Missing => false,
+            EvalVal::Int(v) => v != 0,
+            EvalVal::Float(v) => v != 0.0 && !v.is_nan(),
+            EvalVal::Str(s) => !s.is_empty() && s != "0" && s != "unknown",
+        },
+        Expr::Cmp { key, op, val } => {
+            eval_cmp_lit(keys, msg_index, key, *op, val, interner, transient)
+        }
+        Expr::CmpKey { lhs, op, rhs } => {
+            let lv = resolve_eval_val(keys, msg_index, lhs, interner, transient);
+            let rv = resolve_eval_val(keys, msg_index, rhs, interner, transient);
+            match (lv, rv) {
+                (EvalVal::Int(a), EvalVal::Int(b)) => cmp_ord(a.cmp(&b), *op),
+                (EvalVal::Float(a), EvalVal::Float(b)) => {
+                    a.partial_cmp(&b).is_some_and(|ord| cmp_ord(ord, *op))
+                }
+                (EvalVal::Int(a), EvalVal::Float(b)) => (a as f64)
+                    .partial_cmp(&b)
+                    .is_some_and(|ord| cmp_ord(ord, *op)),
+                (EvalVal::Float(a), EvalVal::Int(b)) => a
+                    .partial_cmp(&(b as f64))
+                    .is_some_and(|ord| cmp_ord(ord, *op)),
+                (EvalVal::Str(a), EvalVal::Str(b)) => cmp_ord(a.cmp(b), *op),
+                (EvalVal::Missing, EvalVal::Missing) => matches!(op, CmpOp::Eq),
+                (EvalVal::Missing, _) | (_, EvalVal::Missing) => matches!(op, CmpOp::Ne),
+                _ => false,
+            }
+        }
+    }
+}
+
+fn format_key_for_template(
+    keys: &FilterKeys,
+    msg_index: usize,
+    key_name: &str,
+    fmt: Option<&str>,
+    interner: &KeyInterner,
+    transient: &HashMap<String, Literal>,
+) -> String {
+    if let Some(f) = fmt {
+        // Handle integer zero-padding / width specifiers like `:04d`, `:02d`, `%04d`, `i4.4`.
+        let val = resolve_eval_val(keys, msg_index, key_name, interner, transient);
+        if let EvalVal::Int(v) = val {
+            if let Some(width) = parse_zero_pad_width(f) {
+                return format!("{v:0width$}");
+            }
+        }
+    }
+
+    if let Some(lit) = transient.get(key_name) {
+        return match lit {
+            Literal::Int(v) => {
+                if matches!(key_name, "dataTime" | "validityTime" | "time") {
+                    format!("{v:04}")
+                } else {
+                    v.to_string()
+                }
+            }
+            Literal::Float(f) => format_f64_clean(*f),
+            Literal::Str(s) => s.clone(),
+            Literal::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+        };
+    }
+
+    match ResolvedKeyId::from_name(key_name) {
+        Some(ResolvedKeyId::DataTime) => format!("{:04}", keys.data_time),
+        Some(ResolvedKeyId::ValidityTime) => format!("{:04}", keys.validity_time),
+        Some(ResolvedKeyId::Level) => format_f64_clean(keys.level),
+        _ => match resolve_eval_val(keys, msg_index, key_name, interner, transient) {
+            EvalVal::Int(v) => v.to_string(),
+            EvalVal::Float(f) => format_f64_clean(f),
+            EvalVal::Str(s) => s.to_string(),
+            EvalVal::Missing => "missing".to_string(),
+        },
+    }
+}
+
+fn parse_zero_pad_width(fmt: &str) -> Option<usize> {
+    let trimmed = fmt.trim().trim_start_matches('%').trim_end_matches('d');
+    if let Some(rest) = trimmed.strip_prefix('0') {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return rest.parse::<usize>().ok();
+        }
+    }
+    if let Some((_, frac)) = trimmed.split_once('.') {
+        if !frac.is_empty() && frac.chars().all(|c| c.is_ascii_digit()) {
+            return frac.parse::<usize>().ok();
+        }
+    }
+    None
+}
+
+/// Render a `[key]` or `[key:fmt]` template string against message keys.
+pub fn render_key_template(
+    template: &str,
+    keys: &FilterKeys,
+    msg_index: usize,
+    interner: &KeyInterner,
+    transient: &HashMap<String, Literal>,
+) -> String {
+    if !template.contains('[') {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut rest = template;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find(']') {
+            let inner = &after[..close];
+            let (key_name, fmt) = if let Some((k, f)) = inner.split_once(':') {
+                (k.trim(), Some(f.trim()))
+            } else if let Some((k, f)) = inner.split_once('%') {
+                (k.trim(), Some(f.trim()))
+            } else {
+                (inner.trim(), None)
+            };
+            if !key_name.is_empty()
+                && key_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            {
+                out.push_str(&format_key_for_template(
+                    keys, msg_index, key_name, fmt, interner, transient,
+                ));
+                rest = &after[close + 1..];
+                continue;
+            }
+        }
+        out.push('[');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Key Mutation & Repack Specifications
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum MutationOp {
+    SetDataDate(i64),
+    SetDataTime(i64),
+    SetCentreInt(i64),
+    SetCentreStr(String),
+    SetSubCentre(i64),
+    SetDiscipline(u8),
+    SetParameterCategory(u8),
+    SetParameterNumber(u8),
+    SetShortName(String),
+    SetParamId(i64),
+    SetLevel(f64),
+    SetTypeOfLevel(String),
+    SetForecastTime(i64),
+    SetNumber(u8),
+    SetTotalNumber(u8),
+}
+
+#[derive(Debug, Clone)]
+struct MessageWriteJob {
+    src_file_idx: u32,
+    msg_offset: u64,
+    msg_len: u64,
+    sub_index: u32,
+    is_multifield: bool,
+    number_of_points: usize,
+    mutations: Vec<MutationOp>,
+    packing_override: Option<String>,
+    bpv_override: Option<u8>,
+    dec_scale_override: Option<i16>,
+    append: bool,
+}
+
+impl MessageWriteJob {
+    #[inline]
+    fn is_pure_passthrough(&self) -> bool {
+        self.mutations.is_empty()
+            && self.packing_override.is_none()
+            && self.bpv_override.is_none()
+            && self.dec_scale_override.is_none()
+            && !self.is_multifield
+    }
+}
+
+struct EvalExecState<'a> {
+    keys: Cow<'a, FilterKeys>,
+    msg_index: usize,
+    interner: &'a mut KeyInterner,
+    reg: &'a Registry,
+    transient: HashMap<String, Literal>,
+    mutations: Vec<MutationOp>,
+    packing_override: Option<String>,
+    bpv_override: Option<u8>,
+    dec_scale_override: Option<i16>,
+    default_output_template: Option<&'a str>,
+    default_append: bool,
+    writes: Vec<(PathBuf, MessageWriteJob)>,
+    printed: Vec<String>,
+    skipped: bool,
+    src_file_idx: u32,
+    msg_offset: u64,
+    msg_len: u64,
+    sub_index: u32,
+    is_multifield: bool,
+}
+
+impl<'a> EvalExecState<'a> {
+    fn apply_set(&mut self, key: &str, value: &SetValue) -> Result<(), FilterError> {
+        let lit = match value {
+            SetValue::Literal(l) => l.clone(),
+            SetValue::Template(tpl) => {
+                let s = render_key_template(
+                    tpl,
+                    &self.keys,
+                    self.msg_index,
+                    self.interner,
+                    &self.transient,
+                );
+                Literal::Str(s)
+            }
+            SetValue::Key(src_k) => {
+                match resolve_eval_val(
+                    &self.keys,
+                    self.msg_index,
+                    src_k,
+                    self.interner,
+                    &self.transient,
+                ) {
+                    EvalVal::Int(v) => Literal::Int(v),
+                    EvalVal::Float(v) => Literal::Float(v),
+                    EvalVal::Str(s) => Literal::Str(s.to_string()),
+                    EvalVal::Missing => Literal::Str(String::new()),
+                }
+            }
+        };
+
+        let lit_to_i64 = |l: &Literal| -> Option<i64> {
+            match l {
+                Literal::Int(v) => Some(*v),
+                Literal::Float(f) => Some(f.round() as i64),
+                Literal::Str(s) => s.trim().parse::<i64>().ok(),
+                Literal::Bool(b) => Some(i64::from(*b)),
+            }
+        };
+        let lit_to_f64 = |l: &Literal| -> Option<f64> {
+            match l {
+                Literal::Int(v) => Some(*v as f64),
+                Literal::Float(f) => Some(*f),
+                Literal::Str(s) => s.trim().parse::<f64>().ok(),
+                Literal::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+            }
+        };
+        let lit_to_str = |l: &Literal| -> String {
+            match l {
+                Literal::Str(s) => s.clone(),
+                Literal::Int(v) => v.to_string(),
+                Literal::Float(f) => format_f64_clean(*f),
+                Literal::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+            }
+        };
+
+        let k_mut = self.keys.to_mut();
+        match ResolvedKeyId::from_name(key) {
+            Some(ResolvedKeyId::DataDate) => {
+                let d = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid dataDate value in set: {lit:?}"),
+                })?;
+                k_mut.data_date = d;
+                if let Some(step_h) = k_mut.end_step.as_i64() {
+                    let (vd, vt) = compute_validity_datetime(d, k_mut.data_time, step_h, 1);
+                    k_mut.validity_date = vd;
+                    k_mut.validity_time = vt;
+                }
+                self.mutations.push(MutationOp::SetDataDate(d));
+            }
+            Some(ResolvedKeyId::DataTime) => {
+                let t = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid dataTime value in set: {lit:?}"),
+                })?;
+                k_mut.data_time = t;
+                if let Some(step_h) = k_mut.end_step.as_i64() {
+                    let (vd, vt) = compute_validity_datetime(k_mut.data_date, t, step_h, 1);
+                    k_mut.validity_date = vd;
+                    k_mut.validity_time = vt;
+                }
+                self.mutations.push(MutationOp::SetDataTime(t));
+            }
+            Some(ResolvedKeyId::Centre) => match &lit {
+                Literal::Int(code) => {
+                    k_mut.centre_code = *code;
+                    let (abbrev, _) = self.reg.centre(k_mut.edition, *code);
+                    k_mut.centre = self.interner.intern(abbrev);
+                    self.mutations.push(MutationOp::SetCentreInt(*code));
+                }
+                _ => {
+                    let s = lit_to_str(&lit);
+                    k_mut.centre = self.interner.intern(&s);
+                    if let Some(code) = self.reg.centre_code(k_mut.edition, &s) {
+                        k_mut.centre_code = code;
+                    }
+                    self.mutations.push(MutationOp::SetCentreStr(s));
+                }
+            },
+            Some(ResolvedKeyId::SubCentre) => {
+                let sc = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid subCentre value in set: {lit:?}"),
+                })?;
+                k_mut.sub_centre = sc;
+                self.mutations.push(MutationOp::SetSubCentre(sc));
+            }
+            Some(ResolvedKeyId::Discipline) => {
+                let d = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid discipline value in set: {lit:?}"),
+                })?;
+                k_mut.discipline = d as u8;
+                self.mutations.push(MutationOp::SetDiscipline(d as u8));
+            }
+            Some(ResolvedKeyId::ParameterCategory) => {
+                let c = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid parameterCategory value in set: {lit:?}"),
+                })?;
+                k_mut.parameter_category = c as u8;
+                self.mutations
+                    .push(MutationOp::SetParameterCategory(c as u8));
+            }
+            Some(ResolvedKeyId::ParameterNumber) => {
+                let n = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid parameterNumber value in set: {lit:?}"),
+                })?;
+                k_mut.parameter_number = n as u8;
+                self.mutations.push(MutationOp::SetParameterNumber(n as u8));
+            }
+            Some(ResolvedKeyId::ShortName) => {
+                let sn = lit_to_str(&lit);
+                let tol = self.interner.resolve(k_mut.type_of_level).to_string();
+                if let Some(spec) = self.reg.lookup_grib2_param(Some(&sn), None, Some(&tol)) {
+                    k_mut.discipline = spec.discipline;
+                    k_mut.parameter_category = spec.parameter_category;
+                    k_mut.parameter_number = spec.parameter_number;
+                }
+                k_mut.short_name = self.interner.intern(&sn);
+                k_mut.cf_var_name = k_mut.short_name;
+                self.mutations.push(MutationOp::SetShortName(sn));
+            }
+            Some(ResolvedKeyId::ParamId) => {
+                let pid = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid paramId value in set: {lit:?}"),
+                })?;
+                let tol = self.interner.resolve(k_mut.type_of_level).to_string();
+                if let Some(spec) = self.reg.lookup_grib2_param(None, Some(pid), Some(&tol)) {
+                    k_mut.discipline = spec.discipline;
+                    k_mut.parameter_category = spec.parameter_category;
+                    k_mut.parameter_number = spec.parameter_number;
+                }
+                k_mut.param_id = pid;
+                self.mutations.push(MutationOp::SetParamId(pid));
+            }
+            Some(ResolvedKeyId::Level) => {
+                let lvl = lit_to_f64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid level value in set: {lit:?}"),
+                })?;
+                k_mut.level = lvl;
+                k_mut.top_level = Some(lvl.round() as i64);
+                self.mutations.push(MutationOp::SetLevel(lvl));
+            }
+            Some(ResolvedKeyId::TypeOfLevel) => {
+                let tol = lit_to_str(&lit);
+                k_mut.type_of_level = self.interner.intern(&tol);
+                self.mutations.push(MutationOp::SetTypeOfLevel(tol));
+            }
+            Some(ResolvedKeyId::Step | ResolvedKeyId::StartStep | ResolvedKeyId::EndStep) => {
+                let st = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid step value in set: {lit:?}"),
+                })?;
+                k_mut.start_step = StepKey::Int(st);
+                k_mut.end_step = StepKey::Int(st);
+                k_mut.step_str = self.interner.intern(&st.to_string());
+                let (vd, vt) = compute_validity_datetime(k_mut.data_date, k_mut.data_time, st, 1);
+                k_mut.validity_date = vd;
+                k_mut.validity_time = vt;
+                self.mutations.push(MutationOp::SetForecastTime(st));
+            }
+            Some(ResolvedKeyId::Number) => {
+                let num = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid number value in set: {lit:?}"),
+                })?;
+                k_mut.number = Some(num);
+                self.mutations.push(MutationOp::SetNumber(num as u8));
+            }
+            Some(ResolvedKeyId::TotalNumber) => {
+                let tot = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid totalNumber value in set: {lit:?}"),
+                })?;
+                k_mut.total_number = Some(tot);
+                self.mutations.push(MutationOp::SetTotalNumber(tot as u8));
+            }
+            Some(ResolvedKeyId::PackingType) => {
+                let pt = lit_to_str(&lit);
+                k_mut.packing_type = self.interner.intern(&pt);
+                self.packing_override = Some(pt);
+            }
+            Some(ResolvedKeyId::BitsPerValue) => {
+                let bpv = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid bitsPerValue in set: {lit:?}"),
+                })?;
+                if !(0..=64).contains(&bpv) {
+                    return Err(FilterError::InvalidConfig {
+                        msg: format!("bitsPerValue {bpv} out of range 0..=64"),
+                    });
+                }
+                k_mut.bits_per_value = bpv as u8;
+                self.bpv_override = Some(bpv as u8);
+            }
+            _ => {
+                if key == "decimalScaleFactor" {
+                    let ds = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                        msg: format!("invalid decimalScaleFactor in set: {lit:?}"),
+                    })?;
+                    self.dec_scale_override = Some(ds as i16);
+                } else {
+                    self.transient.insert(key.to_string(), lit);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_stmts(&mut self, stmts: &[CompiledStmt]) -> Result<(), FilterError> {
+        for stmt in stmts {
+            if self.skipped {
+                break;
+            }
+            match stmt {
+                CompiledStmt::Skip => {
+                    self.skipped = true;
+                    break;
+                }
+                CompiledStmt::Set { key, value, .. } => {
+                    self.apply_set(key, value)?;
+                }
+                CompiledStmt::Print { template } => {
+                    let rendered = render_key_template(
+                        template,
+                        &self.keys,
+                        self.msg_index,
+                        self.interner,
+                        &self.transient,
+                    );
+                    self.printed.push(rendered);
+                }
+                CompiledStmt::Write { template, append } => {
+                    let tpl = template
+                        .as_deref()
+                        .or(self.default_output_template)
+                        .ok_or_else(|| FilterError::InvalidConfig {
+                            msg: "`write;` statement has no path and no default output_template"
+                                .to_string(),
+                        })?;
+                    let path_str = render_key_template(
+                        tpl,
+                        &self.keys,
+                        self.msg_index,
+                        self.interner,
+                        &self.transient,
+                    );
+                    let dest = PathBuf::from(path_str);
+                    let job = MessageWriteJob {
+                        src_file_idx: self.src_file_idx,
+                        msg_offset: self.msg_offset,
+                        msg_len: self.msg_len,
+                        sub_index: self.sub_index,
+                        is_multifield: self.is_multifield,
+                        number_of_points: self.keys.number_of_points,
+                        mutations: self.mutations.clone(),
+                        packing_override: self.packing_override.clone(),
+                        bpv_override: self.bpv_override,
+                        dec_scale_override: self.dec_scale_override,
+                        append: *append || self.default_append,
+                    };
+                    self.writes.push((dest, job));
+                }
+                CompiledStmt::If {
+                    branches,
+                    else_branch,
+                } => {
+                    let mut matched = false;
+                    for (cond, body) in branches {
+                        if eval_expr(
+                            cond,
+                            &self.keys,
+                            self.msg_index,
+                            self.interner,
+                            &self.transient,
+                        ) {
+                            self.exec_stmts(body)?;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        if let Some(eb) = else_branch {
+                            self.exec_stmts(eb)?;
+                        }
+                    }
+                }
+                CompiledStmt::Switch {
+                    keys: sw_keys,
+                    col_kinds,
+                    table,
+                    else_branch,
+                } => {
+                    let body_opt = if sw_keys.len() <= 4 {
+                        let mut vals = [SwitchVal::Int(0); 4];
+                        let mut ok = true;
+                        for (i, (&rk, &kind)) in sw_keys.iter().zip(col_kinds.iter()).enumerate() {
+                            if let Some(sv) = extract_switch_val(&self.keys, rk, kind) {
+                                vals[i] = sv;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            let sk = SwitchKey::Inline {
+                                len: sw_keys.len() as u8,
+                                vals,
+                            };
+                            table.get(&sk)
+                        } else {
+                            None
+                        }
+                    } else {
+                        let mut tuple = Vec::with_capacity(sw_keys.len());
+                        let mut ok = true;
+                        for (&rk, &kind) in sw_keys.iter().zip(col_kinds.iter()) {
+                            if let Some(sv) = extract_switch_val(&self.keys, rk, kind) {
+                                tuple.push(sv);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            table.get(&SwitchKey::Heap(tuple))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(body) = body_opt {
+                        self.exec_stmts(body)?;
+                        continue;
+                    }
+                    if let Some(eb) = else_branch {
+                        self.exec_stmts(eb)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Filter & Repack Execution (Pass-Through + Bounded-Wavefront)
+// ---------------------------------------------------------------------------
+
+/// Summary report returned by `filter_grib_*` and `repack_grib_*`.
+#[derive(Debug, Clone)]
+pub struct FilterReport {
+    pub total_messages: usize,
+    pub matched_messages: usize,
+    pub written_messages: usize,
+    pub skipped_messages: usize,
+    pub bytes_written: u64,
+    pub output_files: Vec<PathBuf>,
+    pub printed: Vec<String>,
+    pub used_passthrough: bool,
+    pub used_switch_fast_path: bool,
+}
+
+/// Filter a single GRIB1/GRIB2 file using optional `ecCodes grib_filter` rules and/or [`FilterConfig`].
+pub fn filter_grib_file(
+    input: &Path,
+    rules_source: Option<&str>,
+    config: &FilterConfig,
+    reg: &Registry,
+) -> Result<FilterReport, FilterError> {
+    filter_grib_files(&[input.to_path_buf()], rules_source, config, reg)
+}
+
+/// Filter one or more GRIB1/GRIB2 files using optional `ecCodes grib_filter` rules and/or [`FilterConfig`].
+pub fn filter_grib_files(
+    inputs: &[PathBuf],
+    rules_source: Option<&str>,
+    config: &FilterConfig,
+    reg: &Registry,
+) -> Result<FilterReport, FilterError> {
+    if inputs.is_empty() {
+        return Err(FilterError::InvalidConfig {
+            msg: "at least one input GRIB path is required".to_string(),
+        });
+    }
+
+    let mut scan = scan_files_filter_headers(inputs, reg, false, false, config.workers)?;
+    let compiled = compile_filter_config(config, rules_source, &mut scan.interner, reg)?;
+    let total_messages = scan.messages.len();
+
+    let mut dest_order: Vec<PathBuf> = Vec::new();
+    let mut dest_map: HashMap<PathBuf, usize> = HashMap::new();
+    let mut dest_jobs: Vec<Vec<MessageWriteJob>> = Vec::new();
+    let mut printed = Vec::new();
+    let mut matched_messages = 0usize;
+    let mut skipped_messages = 0usize;
+    let mut written_messages = 0usize;
+
+    for msg in &scan.messages {
+        let mut st = EvalExecState {
+            keys: Cow::Borrowed(&msg.keys),
+            msg_index: msg.msg_index,
+            interner: &mut scan.interner,
+            reg,
+            transient: HashMap::new(),
+            mutations: Vec::new(),
+            packing_override: config.packing.clone(),
+            bpv_override: config.bits_per_value,
+            dec_scale_override: config.decimal_scale_factor,
+            default_output_template: config.output_template.as_deref(),
+            default_append: config.append,
+            writes: Vec::new(),
+            printed: Vec::new(),
+            skipped: false,
+            src_file_idx: msg.src_file_idx,
+            msg_offset: msg.msg_offset,
+            msg_len: msg.msg_len,
+            sub_index: msg.sub_index,
+            is_multifield: msg.is_multifield,
+        };
+        st.exec_stmts(&compiled.stmts)?;
+        printed.extend(st.printed);
+        if st.skipped {
+            skipped_messages += 1;
+        }
+        if !st.writes.is_empty() {
+            matched_messages += 1;
+            for (dest, job) in st.writes {
+                written_messages += 1;
+                let idx = if let Some(&existing) = dest_map.get(&dest) {
+                    existing
+                } else {
+                    let idx = dest_order.len();
+                    dest_order.push(dest.clone());
+                    dest_map.insert(dest, idx);
+                    dest_jobs.push(Vec::new());
+                    idx
+                };
+                dest_jobs[idx].push(job);
+            }
+        }
+    }
+
+    let mut src_files = Vec::with_capacity(inputs.len());
+    for p in inputs {
+        src_files.push(File::open(p).map_err(|e| io_err(p, e))?);
+    }
+
+    let mut passthrough_groups: Vec<(PathBuf, Vec<MessageWriteJob>)> = Vec::new();
+    let mut mutating_groups: Vec<(PathBuf, Vec<MessageWriteJob>)> = Vec::new();
+
+    for (dest, jobs) in dest_order.iter().cloned().zip(dest_jobs) {
+        let all_pt = jobs.iter().all(MessageWriteJob::is_pure_passthrough);
+        if all_pt {
+            passthrough_groups.push((dest, jobs));
+        } else {
+            mutating_groups.push((dest, jobs));
+        }
+    }
+
+    let used_passthrough = !passthrough_groups.is_empty();
+    let mut bytes_written = 0u64;
+
+    if !passthrough_groups.is_empty() {
+        bytes_written += run_passthrough_pread_writers(
+            &src_files,
+            &passthrough_groups,
+            config.atomic,
+            config.workers,
+        )?;
+    }
+
+    if !mutating_groups.is_empty() {
+        bytes_written += run_mutating_wavefront_writers(
+            &src_files,
+            &mutating_groups,
+            reg,
+            config.atomic,
+            config.workers,
+            DEFAULT_WRITE_WAVEFRONT_BYTES,
+        )?;
+    }
+
+    Ok(FilterReport {
+        total_messages,
+        matched_messages,
+        written_messages,
+        skipped_messages,
+        bytes_written,
+        output_files: dest_order,
+        printed,
+        used_passthrough,
+        used_switch_fast_path: compiled.switch_count > 0,
+    })
+}
+
+/// Configuration for [`repack_grib_file`] / [`repack_grib_files`].
+#[derive(Debug, Clone)]
+pub struct RepackConfig {
+    pub packing: String,
+    pub bits_per_value: Option<u8>,
+    pub decimal_scale_factor: Option<i16>,
+    pub atomic: bool,
+    pub workers: Option<usize>,
+    pub wavefront_bytes: usize,
+}
+
+impl Default for RepackConfig {
+    fn default() -> Self {
+        Self {
+            packing: "grid_ccsds".to_string(),
+            bits_per_value: None,
+            decimal_scale_factor: None,
+            atomic: true,
+            workers: None,
+            wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+        }
+    }
+}
+
+/// Repack a single GRIB file to target packing / bit depth in bounded `<= 48 MiB` parallel wavefronts.
+pub fn repack_grib_file(
+    input: &Path,
+    output: &Path,
+    config: &RepackConfig,
+    reg: &Registry,
+) -> Result<FilterReport, FilterError> {
+    repack_grib_files(&[input.to_path_buf()], output, config, reg)
+}
+
+/// Repack one or more GRIB files into `output` in bounded `<= 48 MiB` parallel wavefronts.
+pub fn repack_grib_files(
+    inputs: &[PathBuf],
+    output: &Path,
+    config: &RepackConfig,
+    reg: &Registry,
+) -> Result<FilterReport, FilterError> {
+    if inputs.is_empty() {
+        return Err(FilterError::InvalidConfig {
+            msg: "at least one input GRIB path is required".to_string(),
+        });
+    }
+
+    // Validate packing spec early.
+    let _ = parse_packing_spec(
+        &config.packing,
+        config.bits_per_value,
+        config.decimal_scale_factor,
+    )?;
+
+    let scan = scan_files_filter_headers(inputs, reg, false, false, config.workers)?;
+    let total_messages = scan.messages.len();
+    let jobs: Vec<MessageWriteJob> = scan
+        .messages
+        .iter()
+        .map(|m| MessageWriteJob {
+            src_file_idx: m.src_file_idx,
+            msg_offset: m.msg_offset,
+            msg_len: m.msg_len,
+            sub_index: m.sub_index,
+            is_multifield: m.is_multifield,
+            number_of_points: m.keys.number_of_points,
+            mutations: Vec::new(),
+            packing_override: Some(config.packing.clone()),
+            bpv_override: config.bits_per_value,
+            dec_scale_override: config.decimal_scale_factor,
+            append: false,
+        })
+        .collect();
+
+    let mut src_files = Vec::with_capacity(inputs.len());
+    for p in inputs {
+        src_files.push(File::open(p).map_err(|e| io_err(p, e))?);
+    }
+
+    let groups = vec![(output.to_path_buf(), jobs)];
+    let wavefront = if config.wavefront_bytes == 0 {
+        DEFAULT_WRITE_WAVEFRONT_BYTES
+    } else {
+        config.wavefront_bytes
+    };
+    let bytes_written = run_mutating_wavefront_writers(
+        &src_files,
+        &groups,
+        reg,
+        config.atomic,
+        config.workers,
+        wavefront,
+    )?;
+
+    Ok(FilterReport {
+        total_messages,
+        matched_messages: total_messages,
+        written_messages: total_messages,
+        skipped_messages: 0,
+        bytes_written,
+        output_files: vec![output.to_path_buf()],
+        printed: Vec::new(),
+        used_passthrough: false,
+        used_switch_fast_path: false,
+    })
+}
+
+#[inline]
+fn effective_workers(workers: Option<usize>) -> usize {
+    workers
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(MAX_DEFAULT_WORKERS)
+        })
+        .max(1)
+}
+
+#[cfg(unix)]
+#[inline]
+fn read_up_to_at(file: &File, dst: &mut [u8], mut offset: u64) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while total < dst.len() {
+        let n = file.read_at(&mut dst[total..], offset)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        offset += n as u64;
+    }
+    Ok(total)
+}
+
+#[cfg(not(unix))]
+fn read_up_to_at(file: &File, dst: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    let mut cloned = file.try_clone()?;
+    cloned.seek(SeekFrom::Start(offset))?;
+    let mut total = 0usize;
+    while total < dst.len() {
+        let n = cloned.read(&mut dst[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+#[inline]
+fn read_window_at(
+    file: &File,
+    msg_start: u64,
+    pref: &[u8],
+    offset: u64,
+    dst: &mut [u8],
+) -> std::io::Result<()> {
+    let pref_end = msg_start + pref.len() as u64;
+    if offset >= msg_start && offset + (dst.len() as u64) <= pref_end {
+        let rel = (offset - msg_start) as usize;
+        dst.copy_from_slice(&pref[rel..rel + dst.len()]);
+        return Ok(());
+    }
+    read_exact_at(file, dst, offset)
+}
+
+#[cfg(unix)]
+#[inline]
+fn read_exact_at(file: &File, mut dst: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !dst.is_empty() {
+        let n = file.read_at(dst, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF during pread",
+            ));
+        }
+        dst = &mut dst[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn read_exact_at(file: &File, dst: &mut [u8], offset: u64) -> std::io::Result<()> {
+    let mut cloned = file.try_clone()?;
+    cloned.seek(SeekFrom::Start(offset))?;
+    cloned.read_exact(dst)
+}
+
+fn open_output_writer(
+    dest: &Path,
+    atomic: bool,
+    append: bool,
+) -> Result<(BufWriter<File>, Option<PathBuf>), FilterError> {
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
+        }
+    }
+    if append {
+        let f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dest)
+            .map_err(|e| io_err(dest, e))?;
+        Ok((BufWriter::with_capacity(WRITER_BUF_BYTES, f), None))
+    } else if atomic {
+        let tmp_name = format!(
+            "{}.tmp.{}",
+            dest.file_name().and_then(|s| s.to_str()).unwrap_or("gribx"),
+            std::process::id()
+        );
+        let tmp_path = dest.with_file_name(tmp_name);
+        let f = File::create(&tmp_path).map_err(|e| io_err(&tmp_path, e))?;
+        Ok((
+            BufWriter::with_capacity(WRITER_BUF_BYTES, f),
+            Some(tmp_path),
+        ))
+    } else {
+        let f = File::create(dest).map_err(|e| io_err(dest, e))?;
+        Ok((BufWriter::with_capacity(WRITER_BUF_BYTES, f), None))
+    }
+}
+
+fn finish_output_writer(
+    mut writer: BufWriter<File>,
+    tmp_path: Option<&Path>,
+    dest: &Path,
+) -> Result<(), FilterError> {
+    let path_for_err = tmp_path.unwrap_or(dest);
+    writer.flush().map_err(|e| io_err(path_for_err, e))?;
+    drop(writer);
+    if let Some(tmp) = tmp_path {
+        if let Err(e) = fs::rename(tmp, dest) {
+            let _ = fs::remove_file(tmp);
+            return Err(io_err(dest, e));
+        }
+    }
+    Ok(())
+}
+
+/// Zero-decode parallel `pread` writer: each Rayon worker owns one reusable 2 MiB buffer.
+fn run_passthrough_pread_writers(
+    src_files: &[File],
+    groups: &[(PathBuf, Vec<MessageWriteJob>)],
+    atomic: bool,
+    workers: Option<usize>,
+) -> Result<u64, FilterError> {
+    let n_workers = effective_workers(workers).min(groups.len().max(1));
+
+    let write_one_group =
+        |buf: &mut Vec<u8>, dest: &Path, jobs: &[MessageWriteJob]| -> Result<u64, FilterError> {
+            let append = jobs.first().is_some_and(|j| j.append);
+            let (mut writer, tmp_path) = open_output_writer(dest, atomic, append)?;
+            let err_path = tmp_path.as_deref().unwrap_or(dest);
+            let mut written = 0u64;
+
+            let res: Result<(), FilterError> = (|| {
+                let mut i = 0usize;
+                while i < jobs.len() {
+                    let src_idx = jobs[i].src_file_idx;
+                    let start_off = jobs[i].msg_offset;
+                    let mut total_len = jobs[i].msg_len;
+                    let mut j = i + 1;
+                    while j < jobs.len()
+                        && jobs[j].src_file_idx == src_idx
+                        && jobs[j].msg_offset == start_off + total_len
+                    {
+                        total_len += jobs[j].msg_len;
+                        j += 1;
+                    }
+
+                    let src = &src_files[src_idx as usize];
+                    let mut rem = total_len;
+                    let mut cur_off = start_off;
+                    while rem > 0 {
+                        let chunk = (rem.min(buf.len() as u64)) as usize;
+                        read_exact_at(src, &mut buf[..chunk], cur_off)
+                            .map_err(|e| io_err(err_path, e))?;
+                        writer
+                            .write_all(&buf[..chunk])
+                            .map_err(|e| io_err(err_path, e))?;
+                        cur_off += chunk as u64;
+                        rem -= chunk as u64;
+                        written += chunk as u64;
+                    }
+                    i = j;
+                }
+                Ok(())
+            })();
+
+            if let Err(e) = res {
+                drop(writer);
+                if let Some(ref tmp) = tmp_path {
+                    let _ = fs::remove_file(tmp);
+                }
+                return Err(e);
+            }
+
+            finish_output_writer(writer, tmp_path.as_deref(), dest)?;
+            Ok(written)
+        };
+
+    if n_workers <= 1 || groups.len() <= 1 {
+        let mut buf = vec![0u8; PASSTHROUGH_BUF_BYTES];
+        let mut total = 0u64;
+        for (dest, jobs) in groups {
+            total += write_one_group(&mut buf, dest, jobs)?;
+        }
+        return Ok(total);
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n_workers)
+        .build()
+        .map_err(|e| FilterError::InvalidConfig {
+            msg: format!("failed to build Rayon pass-through pool: {e}"),
+        })?;
+
+    let counts = pool.install(|| {
+        groups
+            .par_iter()
+            .map_init(
+                || vec![0u8; PASSTHROUGH_BUF_BYTES],
+                |buf, (dest, jobs)| write_one_group(buf, dest, jobs),
+            )
+            .collect::<Result<Vec<u64>, FilterError>>()
+    })?;
+
+    Ok(counts.into_iter().sum())
+}
+
+/// Bounded-wavefront (`<= 48 MiB`) parallel mutating filter & repack writer.
+fn run_mutating_wavefront_writers(
+    src_files: &[File],
+    groups: &[(PathBuf, Vec<MessageWriteJob>)],
+    reg: &Registry,
+    atomic: bool,
+    workers: Option<usize>,
+    wavefront_bytes: usize,
+) -> Result<u64, FilterError> {
+    let n_workers = effective_workers(workers);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n_workers)
+        .build()
+        .map_err(|e| FilterError::InvalidConfig {
+            msg: format!("failed to build Rayon mutating pool: {e}"),
+        })?;
+
+    let limit = if wavefront_bytes == 0 {
+        DEFAULT_WRITE_WAVEFRONT_BYTES
+    } else {
+        wavefront_bytes
+    };
+
+    let mut total_written = 0u64;
+    for (dest, jobs) in groups {
+        let append = jobs.first().is_some_and(|j| j.append);
+        let (mut writer, tmp_path) = open_output_writer(dest, atomic, append)?;
+        let err_path = tmp_path.as_deref().unwrap_or(dest);
+
+        let res: Result<u64, FilterError> = (|| {
+            let mut written = 0u64;
+            let mut start = 0usize;
+            while start < jobs.len() {
+                let mut end = start;
+                let mut budget = 0usize;
+                while end < jobs.len() {
+                    let est = estimate_mutating_job_mem(&jobs[end]);
+                    if end > start && budget.saturating_add(est) > limit {
+                        break;
+                    }
+                    budget = budget.saturating_add(est);
+                    end += 1;
+                }
+
+                let batch = &jobs[start..end];
+                let encoded_batch: Vec<Vec<u8>> = if batch.len() <= 1 || n_workers <= 1 {
+                    batch
+                        .iter()
+                        .map(|job| process_mutating_job(src_files, job, reg))
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    pool.install(|| {
+                        batch
+                            .par_iter()
+                            .map(|job| process_mutating_job(src_files, job, reg))
+                            .collect::<Result<Vec<_>, _>>()
+                    })?
+                };
+
+                for msg_bytes in &encoded_batch {
+                    writer
+                        .write_all(msg_bytes)
+                        .map_err(|e| io_err(err_path, e))?;
+                    written += msg_bytes.len() as u64;
+                }
+                writer.flush().map_err(|e| io_err(err_path, e))?;
+                drop(encoded_batch);
+                start = end;
+            }
+            Ok(written)
+        })();
+
+        match res {
+            Ok(w) => {
+                finish_output_writer(writer, tmp_path.as_deref(), dest)?;
+                total_written += w;
+            }
+            Err(e) => {
+                drop(writer);
+                if let Some(ref tmp) = tmp_path {
+                    let _ = fs::remove_file(tmp);
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    Ok(total_written)
+}
+
+#[inline]
+fn estimate_mutating_job_mem(job: &MessageWriteJob) -> usize {
+    let raw = job.msg_len as usize;
+    let decoded = job.number_of_points.saturating_mul(8);
+    raw.saturating_mul(2).saturating_add(decoded).max(4096)
+}
+
+fn process_mutating_job(
+    src_files: &[File],
+    job: &MessageWriteJob,
+    reg: &Registry,
+) -> Result<Vec<u8>, FilterError> {
+    let mut raw = vec![0u8; job.msg_len as usize];
+    let src = &src_files[job.src_file_idx as usize];
+    read_exact_at(src, &mut raw, job.msg_offset).map_err(|e| FilterError::Io {
+        path: format!("src_file_{}", job.src_file_idx),
+        source: e,
+    })?;
+
+    let subs = scan_bytes(&raw);
+    let sub = subs
+        .get(job.sub_index as usize)
+        .ok_or_else(|| FilterError::InvalidConfig {
+            msg: format!(
+                "missing submessage {} during mutating filter",
+                job.sub_index
+            ),
+        })?;
+    let sub_edition = sub.edition;
+    let is_extracted = job.is_multifield && sub_edition == 2;
+
+    // If multi-field GRIB2 message, normalize to a single self-contained GRIB2 message first.
+    let mut msg_buf = if is_extracted {
+        extract_single_grib2_submessage(&raw, sub)?
+    } else {
+        raw
+    };
+
+    let subs_single = if is_extracted {
+        scan_bytes(&msg_buf)
+    } else {
+        subs
+    };
+    let single_sub = &subs_single[if is_extracted {
+        0
+    } else {
+        job.sub_index as usize
+    }];
+    let meta = extract_submessage_meta(&msg_buf, single_sub, reg, false, true);
+
+    let needs_repack = job.packing_override.is_some()
+        || job.bpv_override.is_some()
+        || job.dec_scale_override.is_some();
+
+    if single_sub.edition == 2 {
+        apply_grib2_mutations(&mut msg_buf, single_sub, &job.mutations, reg)?;
+        if !needs_repack {
+            return Ok(msg_buf);
+        }
+        let target_packing = job
+            .packing_override
+            .as_deref()
+            .unwrap_or(meta.packing_type.as_str());
+        let inherited_bpv = (meta.bits_per_value > 0).then_some(meta.bits_per_value);
+        let target_bpv = job.bpv_override.or(inherited_bpv);
+        let packing_spec = parse_packing_spec(target_packing, target_bpv, job.dec_scale_override)?;
+
+        let mut values = vec![0.0_f64; meta.grid.number_of_points];
+        let mut os = OutputSlice::F64(&mut values);
+        decode_submessage(
+            &msg_buf,
+            single_sub,
+            &meta.grid,
+            DecodeOptions {
+                missing_value: f64::NAN,
+                apply_alternative_row_scan: false,
+            },
+            &mut os,
+        )?;
+
+        if matches!(
+            packing_spec,
+            PackingSpec::SpectralSimple { .. } | PackingSpec::SpectralComplex { .. }
+        ) {
+            return encode_grib2_spectral_from_template(
+                &msg_buf,
+                single_sub,
+                &meta.grid,
+                &values,
+                packing_spec,
+            );
+        }
+
+        Ok(encode_from_template(&msg_buf, &values, packing_spec)?)
+    } else {
+        // GRIB1
+        let sec1_span = single_sub.sections[1].ok_or_else(|| FilterError::InvalidConfig {
+            msg: "GRIB1 message missing Section 1".to_string(),
+        })?;
+        apply_grib1_mutations(
+            &mut msg_buf[sec1_span.offset..sec1_span.offset + sec1_span.len],
+            &job.mutations,
+            reg,
+        )?;
+        if !needs_repack {
+            return Ok(msg_buf);
+        }
+
+        let target_packing = job.packing_override.as_deref().unwrap_or("grid_simple");
+        if target_packing != "grid_simple" && target_packing != "simple" {
+            return Err(FilterError::Unsupported {
+                msg: format!("GRIB1 repack only supports 'grid_simple', got '{target_packing}'"),
+            });
+        }
+
+        let mut values = vec![0.0_f64; meta.grid.number_of_points];
+        let mut os = OutputSlice::F64(&mut values);
+        decode_submessage(
+            &msg_buf,
+            single_sub,
+            &meta.grid,
+            DecodeOptions {
+                missing_value: f64::NAN,
+                apply_alternative_row_scan: false,
+            },
+            &mut os,
+        )?;
+
+        let s1 = sec1_span.slice(&msg_buf);
+        let s2 = single_sub.sections[2].map(|s| s.slice(&msg_buf));
+        let g1_spec = build_grib1_encode_spec(s1, s2, &meta.grid)?;
+        let bpv = job.bpv_override.unwrap_or(meta.bits_per_value.max(1));
+        let dec = job.dec_scale_override.unwrap_or(0);
+        Ok(encode_grib1_message(
+            InputValues::F64(&values),
+            &g1_spec,
+            bpv,
+            dec,
+        )?)
+    }
+}
+
+fn extract_single_grib2_submessage(
+    raw: &[u8],
+    sub: &SubmessageRef,
+) -> Result<Vec<u8>, FilterError> {
+    let s1 = sub.sections[1]
+        .ok_or_else(|| FilterError::Unsupported {
+            msg: "GRIB2 submessage missing Section 1".to_string(),
+        })?
+        .slice(raw);
+    let s2 = sub.sections[2].map(|s| s.slice(raw));
+    let s3 = sub.sections[3]
+        .ok_or_else(|| FilterError::Unsupported {
+            msg: "GRIB2 submessage missing Section 3".to_string(),
+        })?
+        .slice(raw);
+    let s4 = sub.sections[4]
+        .ok_or_else(|| FilterError::Unsupported {
+            msg: "GRIB2 submessage missing Section 4".to_string(),
+        })?
+        .slice(raw);
+    let s5 = sub.sections[5]
+        .ok_or_else(|| FilterError::Unsupported {
+            msg: "GRIB2 submessage missing Section 5".to_string(),
+        })?
+        .slice(raw);
+    let s6 = sub.sections[6]
+        .ok_or_else(|| FilterError::Unsupported {
+            msg: "GRIB2 submessage missing Section 6".to_string(),
+        })?
+        .slice(raw);
+    let s7 = sub.sections[7]
+        .ok_or_else(|| FilterError::Unsupported {
+            msg: "GRIB2 submessage missing Section 7".to_string(),
+        })?
+        .slice(raw);
+
+    let total_len = 16
+        + s1.len()
+        + s2.map_or(0, |x| x.len())
+        + s3.len()
+        + s4.len()
+        + s5.len()
+        + s6.len()
+        + s7.len()
+        + 4;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&build_section0(sub.discipline, total_len as u64));
+    out.extend_from_slice(s1);
+    if let Some(x) = s2 {
+        out.extend_from_slice(x);
+    }
+    out.extend_from_slice(s3);
+    out.extend_from_slice(s4);
+    out.extend_from_slice(s5);
+    out.extend_from_slice(s6);
+    out.extend_from_slice(s7);
+    out.extend_from_slice(b"7777");
+    Ok(out)
+}
+
+fn encode_grib2_spectral_from_template(
+    template: &[u8],
+    sub: &SubmessageRef,
+    grid: &GridInfo,
+    values: &[f64],
+    packing: PackingSpec,
+) -> Result<Vec<u8>, FilterError> {
+    let s1 = sub.sections[1].unwrap().slice(template);
+    let s2 = sub.sections[2].map(|s| s.slice(template));
+    let s3 = sub.sections[3].unwrap().slice(template);
+    let s4 = sub.sections[4].unwrap().slice(template);
+    let (Some(j), Some(k), Some(m)) = (grid.j_param, grid.k_param, grid.m_param) else {
+        return Err(FilterError::InvalidConfig {
+            msg: "spectral packing requires J/K/M parameters in Section 3".to_string(),
+        });
+    };
+
+    let mut out = Vec::with_capacity(16 + s1.len() + s3.len() + s4.len() + values.len() * 4);
+    out.resize(16, 0);
+    out.extend_from_slice(s1);
+    if let Some(x) = s2 {
+        out.extend_from_slice(x);
+    }
+    out.extend_from_slice(s3);
+    out.extend_from_slice(s4);
+
+    match packing {
+        PackingSpec::SpectralSimple {
+            bits_per_value,
+            decimal_scale_factor,
+        } => {
+            append_spectral_simple_sections_5_6_7(
+                &mut out,
+                InputValues::F64(values),
+                bits_per_value,
+                decimal_scale_factor,
+            )?;
+        }
+        PackingSpec::SpectralComplex {
+            bits_per_value,
+            decimal_scale_factor,
+            sub_trunc,
+            laplacian_bits,
+        } => {
+            let st = sub_trunc.unwrap_or(((j / 2).min(10)) as u16);
+            append_spectral_complex_sections_5_6_7(
+                &mut out,
+                InputValues::F64(values),
+                j,
+                k,
+                m,
+                st,
+                st,
+                st,
+                bits_per_value,
+                decimal_scale_factor,
+                laplacian_bits.map(f64::from_bits),
+            )?;
+        }
+        _ => unreachable!(),
+    }
+    out.extend_from_slice(b"7777");
+    let total_len = out.len() as u64;
+    out[0..16].copy_from_slice(&build_section0(template[6], total_len));
+    Ok(out)
+}
+
+/// Convert a string packing name + optional `(bits_per_value, decimal_scale_factor)` into [`PackingSpec`].
+pub fn parse_packing_spec(
+    packing: &str,
+    bits_per_value: Option<u8>,
+    decimal_scale_factor: Option<i16>,
+) -> Result<PackingSpec, FilterError> {
+    let dec = decimal_scale_factor.unwrap_or(0);
+    match packing {
+        "grid_simple" | "simple" => Ok(PackingSpec::Simple {
+            bits_per_value: bits_per_value.unwrap_or(16),
+            decimal_scale_factor: dec,
+        }),
+        "grid_ccsds" | "ccsds" | "aec" => Ok(PackingSpec::Ccsds {
+            bits_per_value: bits_per_value.unwrap_or(16),
+            decimal_scale_factor: dec,
+            block_size: DEFAULT_CCSDS_BLOCK_SIZE,
+            rsi: DEFAULT_CCSDS_RSI,
+            flags: DEFAULT_CCSDS_FLAGS,
+        }),
+        "grid_complex" | "complex" => Ok(PackingSpec::Complex {
+            bits_per_value: bits_per_value.unwrap_or(16),
+            decimal_scale_factor: dec,
+            spatial_diff_order: 0,
+        }),
+        "grid_complex_spatial_differencing" | "complex_spatial_differencing" => {
+            Ok(PackingSpec::Complex {
+                bits_per_value: bits_per_value.unwrap_or(16),
+                decimal_scale_factor: dec,
+                spatial_diff_order: 2,
+            })
+        }
+        "grid_ieee" | "ieee" => Ok(PackingSpec::Ieee {
+            precision: match bits_per_value {
+                Some(64) => 2,
+                _ => 1,
+            },
+        }),
+        "grid_png" | "png" => Ok(PackingSpec::Png {
+            bits_per_value: bits_per_value.unwrap_or(16),
+            decimal_scale_factor: dec,
+        }),
+        "spectral_simple" => Ok(PackingSpec::SpectralSimple {
+            bits_per_value: bits_per_value.unwrap_or(16),
+            decimal_scale_factor: dec,
+        }),
+        "spectral_complex" => Ok(PackingSpec::SpectralComplex {
+            bits_per_value: bits_per_value.unwrap_or(16),
+            decimal_scale_factor: dec,
+            sub_trunc: None,
+            laplacian_bits: None,
+        }),
+        "grid_simple_log_preprocessing" | "log_simple" => Ok(PackingSpec::LogSimple {
+            bits_per_value: bits_per_value.unwrap_or(16),
+            decimal_scale_factor: dec,
+            pre_processing_param_bits: None,
+        }),
+        "grid_run_length" | "run_length" => Ok(PackingSpec::RunLength {
+            bits_per_value: bits_per_value.unwrap_or(0),
+            decimal_scale_factor: dec.clamp(0, 255) as u8,
+        }),
+        other => Err(FilterError::Unsupported {
+            msg: format!("unsupported packingType '{other}'"),
+        }),
+    }
+}
+
+fn grib2_pdt_offsets(sec4: &[u8]) -> Option<(i64, usize, usize)> {
+    if sec4.len() < 11 {
+        return None;
+    }
+    let pdt = u16_be(&sec4[7..9]) as i64;
+    let mut pos = 11usize; // 9 + 2 (category, number)
+    match pdt {
+        40..=43 => pos += 2,
+        57 | 58 | 67 | 68 => pos += 4,
+        76..=79 => pos += 3,
+        44..=47 | 50 | 85 => pos += 13,
+        48 | 49 => pos += 24,
+        70..=73 => pos += 4,
+        _ => {}
+    }
+    let ft_bytes = if pdt == 44 { 9usize } else { 11usize };
+    let ft_pos = pos;
+    let surf_pos = ft_pos + ft_bytes;
+    Some((pdt, ft_pos, surf_pos))
+}
+
+fn apply_grib2_mutations(
+    msg: &mut [u8],
+    sub: &SubmessageRef,
+    mutations: &[MutationOp],
+    reg: &Registry,
+) -> Result<(), FilterError> {
+    if mutations.is_empty() {
+        return Ok(());
+    }
+    let s1_span = sub.sections[1].ok_or_else(|| FilterError::InvalidConfig {
+        msg: "GRIB2 message missing Section 1".to_string(),
+    })?;
+    let s4_span = sub.sections[4].ok_or_else(|| FilterError::InvalidConfig {
+        msg: "GRIB2 message missing Section 4".to_string(),
+    })?;
+
+    for op in mutations {
+        match op {
+            MutationOp::SetDiscipline(d) => {
+                msg[6] = *d;
+            }
+            MutationOp::SetDataDate(date) => {
+                let s1 = &mut msg[s1_span.offset..s1_span.offset + s1_span.len];
+                if s1.len() >= 16 {
+                    let y = (date / 10000) as u16;
+                    let m = ((date / 100) % 100) as u8;
+                    let d = (date % 100) as u8;
+                    s1[12..14].copy_from_slice(&y.to_be_bytes());
+                    s1[14] = m;
+                    s1[15] = d;
+                }
+            }
+            MutationOp::SetDataTime(time) => {
+                let s1 = &mut msg[s1_span.offset..s1_span.offset + s1_span.len];
+                if s1.len() >= 18 {
+                    let hh = (time / 100) as u8;
+                    let mm = (time % 100) as u8;
+                    s1[16] = hh;
+                    s1[17] = mm;
+                }
+            }
+            MutationOp::SetCentreInt(code) => {
+                let s1 = &mut msg[s1_span.offset..s1_span.offset + s1_span.len];
+                if s1.len() >= 7 {
+                    s1[5..7].copy_from_slice(&(*code as u16).to_be_bytes());
+                }
+            }
+            MutationOp::SetCentreStr(abbrev) => {
+                if let Some(code) = reg.centre_code(2, abbrev) {
+                    let s1 = &mut msg[s1_span.offset..s1_span.offset + s1_span.len];
+                    if s1.len() >= 7 {
+                        s1[5..7].copy_from_slice(&(code as u16).to_be_bytes());
+                    }
+                }
+            }
+            MutationOp::SetSubCentre(sc) => {
+                let s1 = &mut msg[s1_span.offset..s1_span.offset + s1_span.len];
+                if s1.len() >= 9 {
+                    s1[7..9].copy_from_slice(&(*sc as u16).to_be_bytes());
+                }
+            }
+            MutationOp::SetParameterCategory(cat) => {
+                let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                if s4.len() >= 10 {
+                    s4[9] = *cat;
+                }
+            }
+            MutationOp::SetParameterNumber(num) => {
+                let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                if s4.len() >= 11 {
+                    s4[10] = *num;
+                }
+            }
+            MutationOp::SetShortName(sn) => {
+                if let Some(spec) = reg.lookup_grib2_param(Some(sn), None, None) {
+                    msg[6] = spec.discipline;
+                    let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                    if s4.len() >= 11 {
+                        s4[9] = spec.parameter_category;
+                        s4[10] = spec.parameter_number;
+                    }
+                }
+            }
+            MutationOp::SetParamId(pid) => {
+                if let Some(spec) = reg.lookup_grib2_param(None, Some(*pid), None) {
+                    msg[6] = spec.discipline;
+                    let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                    if s4.len() >= 11 {
+                        s4[9] = spec.parameter_category;
+                        s4[10] = spec.parameter_number;
+                    }
+                }
+            }
+            MutationOp::SetForecastTime(ft) => {
+                let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                if let Some((pdt, ft_pos, _)) = grib2_pdt_offsets(s4) {
+                    if pdt == 44 && ft_pos + 9 <= s4.len() {
+                        s4[ft_pos + 7..ft_pos + 9].copy_from_slice(&(*ft as u16).to_be_bytes());
+                    } else if ft_pos + 11 <= s4.len() {
+                        let enc = encode_signed4(*ft)?;
+                        s4[ft_pos + 7..ft_pos + 11].copy_from_slice(&enc);
+                    }
+                }
+            }
+            MutationOp::SetLevel(lvl) => {
+                let ps = if s1_span.len >= 20 {
+                    msg[s1_span.offset + 19]
+                } else {
+                    0
+                };
+                let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                if let Some((pdt, _, surf_pos)) = grib2_pdt_offsets(s4) {
+                    if !matches!(pdt, 32..=34) && surf_pos + 6 <= s4.len() {
+                        let surf_type = s4[surf_pos];
+                        let mult = if surf_type == 100 { 100.0 } else { 1.0 };
+                        let (sf, sv) = encode_surface_level(*lvl * mult, surf_type, ps)?;
+                        s4[surf_pos + 1] = match sf {
+                            Some(v) => encode_signed1(v as i64)?,
+                            None => 0xff,
+                        };
+                        s4[surf_pos + 2..surf_pos + 6]
+                            .copy_from_slice(&sv.unwrap_or(0xffff_ffff).to_be_bytes());
+                    }
+                }
+            }
+            MutationOp::SetTypeOfLevel(tol) => {
+                if let Some((surf_type, _)) = type_of_level_to_grib2_surface(tol) {
+                    let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                    if let Some((pdt, _, surf_pos)) = grib2_pdt_offsets(s4) {
+                        if !matches!(pdt, 32..=34) && surf_pos < s4.len() {
+                            s4[surf_pos] = surf_type;
+                        }
+                    }
+                }
+            }
+            MutationOp::SetNumber(num) => {
+                let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                if let Some((pdt, _, surf_pos)) = grib2_pdt_offsets(s4) {
+                    let ens_pos = surf_pos + 12;
+                    if matches!(
+                        pdt,
+                        1 | 11
+                            | 41
+                            | 43
+                            | 45
+                            | 47
+                            | 54
+                            | 58
+                            | 59
+                            | 63
+                            | 68
+                            | 71
+                            | 73
+                            | 77
+                            | 79
+                            | 85
+                    ) && ens_pos + 2 < s4.len()
+                    {
+                        s4[ens_pos + 1] = *num;
+                    }
+                }
+            }
+            MutationOp::SetTotalNumber(tot) => {
+                let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                if let Some((pdt, _, surf_pos)) = grib2_pdt_offsets(s4) {
+                    let ens_pos = surf_pos + 12;
+                    if matches!(
+                        pdt,
+                        1 | 11
+                            | 41
+                            | 43
+                            | 45
+                            | 47
+                            | 54
+                            | 58
+                            | 59
+                            | 63
+                            | 68
+                            | 71
+                            | 73
+                            | 77
+                            | 79
+                            | 85
+                    ) && ens_pos + 2 < s4.len()
+                    {
+                        s4[ens_pos + 2] = *tot;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_grib1_mutations(
+    s1: &mut [u8],
+    mutations: &[MutationOp],
+    reg: &Registry,
+) -> Result<(), FilterError> {
+    if s1.len() < 28 {
+        return Ok(());
+    }
+    for op in mutations {
+        match op {
+            MutationOp::SetDataDate(date) => {
+                let year = (date / 10000) as u16;
+                let month = ((date / 100) % 100) as u8;
+                let day = (date % 100) as u8;
+                if year >= 1 {
+                    s1[24] = ((year - 1) / 100 + 1) as u8;
+                    s1[12] = ((year - 1) % 100 + 1) as u8;
+                }
+                s1[13] = month;
+                s1[14] = day;
+            }
+            MutationOp::SetDataTime(time) => {
+                s1[15] = (time / 100) as u8;
+                s1[16] = (time % 100) as u8;
+            }
+            MutationOp::SetCentreInt(code) => {
+                s1[4] = *code as u8;
+            }
+            MutationOp::SetCentreStr(abbrev) => {
+                if let Some(code) = reg.centre_code(1, abbrev) {
+                    s1[4] = code as u8;
+                }
+            }
+            MutationOp::SetSubCentre(sc) => {
+                s1[25] = *sc as u8;
+            }
+            MutationOp::SetParameterNumber(n) => {
+                s1[8] = *n;
+            }
+            MutationOp::SetLevel(lvl) => {
+                let v = lvl.round() as u16;
+                s1[10..12].copy_from_slice(&v.to_be_bytes());
+            }
+            MutationOp::SetForecastTime(ft) => {
+                s1[18] = *ft as u8;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn build_grib1_encode_spec(
+    s1: &[u8],
+    s2: Option<&[u8]>,
+    grid: &GridInfo,
+) -> Result<Grib1EncodeSpec, FilterError> {
+    if s1.len() < 28 {
+        return Err(FilterError::InvalidConfig {
+            msg: "GRIB1 Section 1 too short for re-encode".to_string(),
+        });
+    }
+    let century = s1[24] as u16;
+    let yoc = s1[12] as u16;
+    let year = century.saturating_sub(1) * 100 + yoc;
+
+    let level_type = s1[9];
+    let is_split = matches!(
+        level_type,
+        101 | 104 | 106 | 108 | 110 | 112 | 114 | 116 | 120 | 121 | 128 | 141
+    );
+    let (level, level2) = if is_split {
+        (s1[10] as u16, Some(s1[11]))
+    } else {
+        (u16_be(&s1[10..12]), None)
+    };
+
+    let grid_spec = match grid.grid_type.as_str() {
+        "regular_ll" => GridSpec::RegularLl {
+            ni: grid.ni.unwrap_or(1),
+            nj: grid.nj.unwrap_or(1),
+            lat_first: grid.lat_first.unwrap_or(0.0),
+            lat_last: grid.lat_last.unwrap_or(0.0),
+            lon_first: grid.lon_first.unwrap_or(0.0),
+            lon_last: grid.lon_last.unwrap_or(0.0),
+            di: grid.di,
+            dj: grid.dj,
+            i_scans_negatively: grid.i_scans_negatively,
+            j_scans_positively: grid.j_scans_positively,
+            j_points_are_consecutive: grid.j_points_are_consecutive,
+            alternative_row_scanning: grid.alternative_row_scanning,
+            uv_relative_to_grid: grid.uv_relative_to_grid != 0,
+        },
+        "regular_gg" => GridSpec::RegularGg {
+            ni: grid.ni.unwrap_or(1),
+            nj: grid.nj.unwrap_or(1),
+            n: grid.n.unwrap_or(1),
+            lat_first: grid.lat_first,
+            lat_last: grid.lat_last,
+            lon_first: grid.lon_first.unwrap_or(0.0),
+            lon_last: grid.lon_last,
+            di: grid.di,
+            i_scans_negatively: grid.i_scans_negatively,
+            j_scans_positively: grid.j_scans_positively,
+            j_points_are_consecutive: grid.j_points_are_consecutive,
+            alternative_row_scanning: grid.alternative_row_scanning,
+            uv_relative_to_grid: grid.uv_relative_to_grid != 0,
+        },
+        "rotated_ll" => GridSpec::RotatedLl {
+            ni: grid.ni.unwrap_or(1),
+            nj: grid.nj.unwrap_or(1),
+            lat_first: grid.lat_first.unwrap_or(0.0),
+            lat_last: grid.lat_last.unwrap_or(0.0),
+            lon_first: grid.lon_first.unwrap_or(0.0),
+            lon_last: grid.lon_last.unwrap_or(0.0),
+            di: grid.di,
+            dj: grid.dj,
+            lat_south_pole: grid.lat_south_pole.unwrap_or(-90.0),
+            lon_south_pole: grid.lon_south_pole.unwrap_or(0.0),
+            angle_of_rotation: grid.angle_of_rotation.unwrap_or(0.0),
+            i_scans_negatively: grid.i_scans_negatively,
+            j_scans_positively: grid.j_scans_positively,
+            j_points_are_consecutive: grid.j_points_are_consecutive,
+            alternative_row_scanning: grid.alternative_row_scanning,
+            uv_relative_to_grid: grid.uv_relative_to_grid != 0,
+        },
+        other => {
+            return Err(FilterError::Unsupported {
+                msg: format!("GRIB1 repack unsupported gridType '{other}'"),
+            });
+        }
+    };
+
+    let pv = if let Some(s2_bytes) = s2 {
+        read_grib1_pv(s2_bytes)
+    } else {
+        Vec::new()
+    };
+
+    Ok(Grib1EncodeSpec {
+        table2_version: s1[3],
+        centre: s1[4],
+        generating_process_identifier: s1[5],
+        grid_definition: s1[6],
+        indicator_of_parameter: s1[8],
+        indicator_of_type_of_level: level_type,
+        level,
+        level2,
+        year,
+        month: s1[13],
+        day: s1[14],
+        hour: s1[15],
+        minute: s1[16],
+        unit_of_time_range: s1[17],
+        p1: s1[18],
+        p2: s1[19],
+        time_range_indicator: s1[20],
+        number_included_in_average: u16_be(&s1[21..23]),
+        number_missing_from_averages: s1[23],
+        sub_centre: s1[25],
+        grid: grid_spec,
+        pv,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust Header Inspector (`inspect_grib_headers`, for CLI `ls` / `dump`)
+// ---------------------------------------------------------------------------
+
+/// One flattened metadata record returned by [`inspect_grib_headers`].
+#[derive(Debug, Clone)]
+pub struct InspectRecord {
+    pub msg_index: usize,
+    pub sub_index: u32,
+    pub msg_offset: u64,
+    pub msg_len: u64,
+    pub edition: u8,
+    pub centre: String,
+    pub data_date: i64,
+    pub data_time: i64,
+    pub validity_date: i64,
+    pub validity_time: i64,
+    pub param_id: i64,
+    pub short_name: String,
+    pub name: String,
+    pub units: String,
+    pub type_of_level: String,
+    pub level: f64,
+    pub step_type: String,
+    pub step: String,
+    pub start_step: Option<i64>,
+    pub end_step: Option<i64>,
+    pub data_type: String,
+    pub grid_type: String,
+    pub packing_type: String,
+    pub bits_per_value: u8,
+    pub number_of_points: usize,
+    pub ni: Option<u32>,
+    pub nj: Option<u32>,
+    pub number: Option<i64>,
+}
+
+/// Options controlling [`inspect_grib_headers`].
+#[derive(Debug, Clone, Default)]
+pub struct InspectOptions {
+    pub where_clauses: Vec<WhereClause>,
+    pub limit: Option<usize>,
+    pub prefer_local_concepts: bool,
+    pub skip_corrupted: bool,
+}
+
+/// Output of [`inspect_grib_headers`].
+#[derive(Debug, Clone)]
+pub struct InspectReport {
+    pub path: PathBuf,
+    pub file_bytes: u64,
+    pub total_messages: usize,
+    pub records: Vec<InspectRecord>,
+    pub skipped_offsets: Vec<u64>,
+}
+
+/// Fast seek-based GRIB header inspector (zero mmap, zero Section 7 reads).
+pub fn inspect_grib_headers(
+    path: &Path,
+    opts: &InspectOptions,
+    reg: &Registry,
+) -> Result<InspectReport, FilterError> {
+    let file_bytes = fs::metadata(path).map_err(|e| io_err(path, e))?.len();
+    let mut interner = KeyInterner::new();
+    let (messages, skipped_offsets) = scan_file_filter_headers(
+        path,
+        0,
+        reg,
+        opts.prefer_local_concepts,
+        opts.skip_corrupted,
+        &mut interner,
+    )?;
+
+    let mut filter_expr: Option<Expr> = None;
+    for clause in &opts.where_clauses {
+        let e = match clause {
+            WhereClause::Cmp { key, op, value } => Expr::Cmp {
+                key: key.clone(),
+                op: *op,
+                val: value.to_literal(),
+            },
+            WhereClause::Expr(raw) => parse_filter_expr(raw)?,
+        };
+        filter_expr = Some(match filter_expr {
+            None => e,
+            Some(prev) => Expr::And(Box::new(prev), Box::new(e)),
+        });
+    }
+
+    let empty_transient = HashMap::new();
+    let mut records = Vec::new();
+    for m in &messages {
+        if let Some(ref expr) = filter_expr {
+            if !eval_expr(expr, &m.keys, m.msg_index, &interner, &empty_transient) {
+                continue;
+            }
+        }
+        let k = &m.keys;
+        records.push(InspectRecord {
+            msg_index: m.msg_index,
+            sub_index: m.sub_index,
+            msg_offset: m.msg_offset,
+            msg_len: m.msg_len,
+            edition: k.edition,
+            centre: interner.resolve(k.centre).to_string(),
+            data_date: k.data_date,
+            data_time: k.data_time,
+            validity_date: k.validity_date,
+            validity_time: k.validity_time,
+            param_id: k.param_id,
+            short_name: interner.resolve(k.short_name).to_string(),
+            name: interner.resolve(k.name).to_string(),
+            units: interner.resolve(k.units).to_string(),
+            type_of_level: interner.resolve(k.type_of_level).to_string(),
+            level: k.level,
+            step_type: interner.resolve(k.step_type).to_string(),
+            step: interner.resolve(k.step_str).to_string(),
+            start_step: k.start_step.as_i64(),
+            end_step: k.end_step.as_i64(),
+            data_type: interner.resolve(k.data_type).to_string(),
+            grid_type: interner.resolve(k.grid_type).to_string(),
+            packing_type: interner.resolve(k.packing_type).to_string(),
+            bits_per_value: k.bits_per_value,
+            number_of_points: k.number_of_points,
+            ni: k.ni,
+            nj: k.nj,
+            number: k.number,
+        });
+        if opts.limit.is_some_and(|lim| records.len() >= lim) {
+            break;
+        }
+    }
+
+    Ok(InspectReport {
+        path: path.to_path_buf(),
+        file_bytes,
+        total_messages: messages.len(),
+        records,
+        skipped_offsets,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Bounded-Memory Parallel Metadata & Value Comparator (`compare_grib_files`)
+// ---------------------------------------------------------------------------
+
+/// Options controlling [`compare_grib_files`].
+#[derive(Debug, Clone)]
+pub struct CompareConfig {
+    pub atol: f64,
+    pub rtol: f64,
+    pub check_metadata: bool,
+    pub check_values: bool,
+    pub check_packing: bool,
+    pub max_diff_messages: usize,
+    pub workers: Option<usize>,
+    pub prefer_local_concepts: bool,
+}
+
+impl Default for CompareConfig {
+    fn default() -> Self {
+        Self {
+            atol: 1e-6,
+            rtol: 1e-5,
+            check_metadata: true,
+            check_values: true,
+            check_packing: false,
+            max_diff_messages: 100,
+            workers: None,
+            prefer_local_concepts: false,
+        }
+    }
+}
+
+/// Per-message difference details reported by [`compare_grib_files`].
+#[derive(Debug, Clone)]
+pub struct MessageDiff {
+    pub msg_index: usize,
+    pub short_name: String,
+    pub level: f64,
+    pub data_date: i64,
+    pub data_time: i64,
+    pub metadata_diffs: Vec<String>,
+    pub nan_mask_mismatches: usize,
+    pub value_mismatches: usize,
+    pub max_abs: f64,
+    pub max_rel: f64,
+    pub rmse: f64,
+}
+
+/// Aggregate comparison summary produced by [`compare_grib_files`].
+#[derive(Debug, Clone)]
+pub struct CompareReport {
+    pub is_equal: bool,
+    pub left_count: usize,
+    pub right_count: usize,
+    pub compared_count: usize,
+    pub matched_count: usize,
+    pub differing_count: usize,
+    pub global_max_abs: f64,
+    pub global_max_rel: f64,
+    pub global_rmse: f64,
+    pub nan_mask_mismatches: usize,
+    pub differing_messages: Vec<MessageDiff>,
+}
+
+struct SingleMsgCmp {
+    diff: Option<MessageDiff>,
+    max_abs: f64,
+    max_rel: f64,
+    sum_sq_err: f64,
+    finite_count: usize,
+    nan_mismatches: usize,
+}
+
+/// Parallel, bounded-memory metadata and data-value comparator for two GRIB1/GRIB2 files.
+pub fn compare_grib_files(
+    left: &Path,
+    right: &Path,
+    config: &CompareConfig,
+    reg: &Registry,
+) -> Result<CompareReport, FilterError> {
+    let n_workers = effective_workers(config.workers);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n_workers)
+        .build()
+        .map_err(|e| FilterError::InvalidConfig {
+            msg: format!("failed to build Rayon compare pool: {e}"),
+        })?;
+
+    let (l_res, r_res) = pool.install(|| {
+        rayon::join(
+            || {
+                let mut int = KeyInterner::new();
+                let (m, _) = scan_file_filter_headers(
+                    left,
+                    0,
+                    reg,
+                    config.prefer_local_concepts,
+                    false,
+                    &mut int,
+                )?;
+                Ok::<_, FilterError>((m, int))
+            },
+            || {
+                let mut int = KeyInterner::new();
+                let (m, _) = scan_file_filter_headers(
+                    right,
+                    1,
+                    reg,
+                    config.prefer_local_concepts,
+                    false,
+                    &mut int,
+                )?;
+                Ok::<_, FilterError>((m, int))
+            },
+        )
+    });
+    let (l_msgs, l_interner) = l_res?;
+    let (r_msgs, r_interner) = r_res?;
+
+    let left_count = l_msgs.len();
+    let right_count = r_msgs.len();
+    let compared_count = left_count.min(right_count);
+
+    let l_file = File::open(left).map_err(|e| io_err(left, e))?;
+    let r_file = File::open(right).map_err(|e| io_err(right, e))?;
+
+    let mut global_max_abs = 0.0_f64;
+    let mut global_max_rel = 0.0_f64;
+    let mut total_sum_sq_err = 0.0_f64;
+    let mut total_finite = 0usize;
+    let mut total_nan_mismatches = 0usize;
+    let mut differing_count = 0usize;
+    let mut matched_count = 0usize;
+    let mut differing_messages = Vec::new();
+
+    let mut start = 0usize;
+    while start < compared_count {
+        let mut end = start;
+        let mut budget = 0usize;
+        while end < compared_count {
+            let lm = &l_msgs[end];
+            let rm = &r_msgs[end];
+            let est = (lm.msg_len as usize)
+                .saturating_add(rm.msg_len as usize)
+                .saturating_add(lm.keys.number_of_points.saturating_mul(16))
+                .max(4096);
+            if end > start && budget.saturating_add(est) > DEFAULT_WRITE_WAVEFRONT_BYTES {
+                break;
+            }
+            budget = budget.saturating_add(est);
+            end += 1;
+        }
+
+        let batch_indices: Vec<usize> = (start..end).collect();
+        let results: Vec<SingleMsgCmp> = pool.install(|| {
+            batch_indices
+                .par_iter()
+                .map(|&idx| {
+                    compare_single_message(
+                        idx,
+                        &l_file,
+                        &r_file,
+                        left,
+                        right,
+                        &l_msgs[idx],
+                        &r_msgs[idx],
+                        &l_interner,
+                        &r_interner,
+                        config,
+                        reg,
+                    )
+                })
+                .collect::<Result<Vec<_>, FilterError>>()
+        })?;
+
+        for item in results {
+            global_max_abs = global_max_abs.max(item.max_abs);
+            global_max_rel = global_max_rel.max(item.max_rel);
+            total_sum_sq_err += item.sum_sq_err;
+            total_finite += item.finite_count;
+            total_nan_mismatches += item.nan_mismatches;
+            if let Some(diff) = item.diff {
+                differing_count += 1;
+                if config.max_diff_messages == 0
+                    || differing_messages.len() < config.max_diff_messages
+                {
+                    differing_messages.push(diff);
+                }
+            } else {
+                matched_count += 1;
+            }
+        }
+        start = end;
+    }
+
+    let global_rmse = if total_finite > 0 {
+        (total_sum_sq_err / total_finite as f64).sqrt()
+    } else {
+        0.0
+    };
+    let is_equal = left_count == right_count && differing_count == 0;
+
+    Ok(CompareReport {
+        is_equal,
+        left_count,
+        right_count,
+        compared_count,
+        matched_count,
+        differing_count,
+        global_max_abs,
+        global_max_rel,
+        global_rmse,
+        nan_mask_mismatches: total_nan_mismatches,
+        differing_messages,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_single_message(
+    msg_index: usize,
+    l_file: &File,
+    r_file: &File,
+    left_path: &Path,
+    right_path: &Path,
+    lm: &ScannedMessage,
+    rm: &ScannedMessage,
+    l_int: &KeyInterner,
+    r_int: &KeyInterner,
+    config: &CompareConfig,
+    reg: &Registry,
+) -> Result<SingleMsgCmp, FilterError> {
+    let lk = &lm.keys;
+    let rk = &rm.keys;
+    let mut meta_diffs = Vec::new();
+
+    if config.check_metadata {
+        if lk.edition != rk.edition {
+            meta_diffs.push(format!("edition: {} != {}", lk.edition, rk.edition));
+        }
+        let l_sn = l_int.resolve(lk.short_name);
+        let r_sn = r_int.resolve(rk.short_name);
+        if l_sn != r_sn {
+            meta_diffs.push(format!("shortName: {l_sn} != {r_sn}"));
+        }
+        if lk.param_id != rk.param_id {
+            meta_diffs.push(format!("paramId: {} != {}", lk.param_id, rk.param_id));
+        }
+        let l_tol = l_int.resolve(lk.type_of_level);
+        let r_tol = r_int.resolve(rk.type_of_level);
+        if l_tol != r_tol {
+            meta_diffs.push(format!("typeOfLevel: {l_tol} != {r_tol}"));
+        }
+        if (lk.level - rk.level).abs() > 1e-9 {
+            meta_diffs.push(format!("level: {} != {}", lk.level, rk.level));
+        }
+        if lk.data_date != rk.data_date {
+            meta_diffs.push(format!("dataDate: {} != {}", lk.data_date, rk.data_date));
+        }
+        if lk.data_time != rk.data_time {
+            meta_diffs.push(format!("dataTime: {} != {}", lk.data_time, rk.data_time));
+        }
+        if lk.validity_date != rk.validity_date {
+            meta_diffs.push(format!(
+                "validityDate: {} != {}",
+                lk.validity_date, rk.validity_date
+            ));
+        }
+        if lk.validity_time != rk.validity_time {
+            meta_diffs.push(format!(
+                "validityTime: {} != {}",
+                lk.validity_time, rk.validity_time
+            ));
+        }
+        let l_gt = l_int.resolve(lk.grid_type);
+        let r_gt = r_int.resolve(rk.grid_type);
+        if l_gt != r_gt {
+            meta_diffs.push(format!("gridType: {l_gt} != {r_gt}"));
+        }
+        if lk.number_of_points != rk.number_of_points {
+            meta_diffs.push(format!(
+                "numberOfPoints: {} != {}",
+                lk.number_of_points, rk.number_of_points
+            ));
+        }
+        if lk.number != rk.number {
+            meta_diffs.push(format!("number: {:?} != {:?}", lk.number, rk.number));
+        }
+    }
+
+    if config.check_packing {
+        let l_pt = l_int.resolve(lk.packing_type);
+        let r_pt = r_int.resolve(rk.packing_type);
+        if l_pt != r_pt {
+            meta_diffs.push(format!("packingType: {l_pt} != {r_pt}"));
+        }
+        if lk.bits_per_value != rk.bits_per_value {
+            meta_diffs.push(format!(
+                "bitsPerValue: {} != {}",
+                lk.bits_per_value, rk.bits_per_value
+            ));
+        }
+    }
+
+    let mut nan_mask_mismatches = 0usize;
+    let mut value_mismatches = 0usize;
+    let mut max_abs = 0.0_f64;
+    let mut max_rel = 0.0_f64;
+    let mut sum_sq_err = 0.0_f64;
+    let mut finite_count = 0usize;
+
+    if config.check_values && lk.number_of_points == rk.number_of_points {
+        let mut l_raw = vec![0u8; lm.msg_len as usize];
+        read_exact_at(l_file, &mut l_raw, lm.msg_offset).map_err(|e| io_err(left_path, e))?;
+        let mut r_raw = vec![0u8; rm.msg_len as usize];
+        read_exact_at(r_file, &mut r_raw, rm.msg_offset).map_err(|e| io_err(right_path, e))?;
+
+        let l_subs = scan_bytes(&l_raw);
+        let r_subs = scan_bytes(&r_raw);
+        let l_sub = &l_subs[lm.sub_index as usize];
+        let r_sub = &r_subs[rm.sub_index as usize];
+
+        let l_meta =
+            extract_submessage_meta(&l_raw, l_sub, reg, config.prefer_local_concepts, false);
+        let r_meta =
+            extract_submessage_meta(&r_raw, r_sub, reg, config.prefer_local_concepts, false);
+
+        let npts = l_meta.grid.number_of_points;
+        let mut l_vals = vec![0.0_f64; npts];
+        let mut r_vals = vec![0.0_f64; npts];
+        let mut l_os = OutputSlice::F64(&mut l_vals);
+        let mut r_os = OutputSlice::F64(&mut r_vals);
+        decode_submessage(
+            &l_raw,
+            l_sub,
+            &l_meta.grid,
+            DecodeOptions::default(),
+            &mut l_os,
+        )?;
+        decode_submessage(
+            &r_raw,
+            r_sub,
+            &r_meta.grid,
+            DecodeOptions::default(),
+            &mut r_os,
+        )?;
+
+        for (&a, &b) in l_vals.iter().zip(r_vals.iter()) {
+            match (a.is_nan(), b.is_nan()) {
+                (true, true) => {}
+                (true, false) | (false, true) => {
+                    nan_mask_mismatches += 1;
+                }
+                (false, false) => {
+                    let diff = (a - b).abs();
+                    let scale = a.abs().max(b.abs());
+                    let rel = if scale > 0.0 { diff / scale } else { 0.0 };
+                    if diff > max_abs {
+                        max_abs = diff;
+                    }
+                    if rel > max_rel {
+                        max_rel = rel;
+                    }
+                    sum_sq_err += diff * diff;
+                    finite_count += 1;
+                    if diff > config.atol + config.rtol * scale {
+                        value_mismatches += 1;
+                    }
+                }
+            }
+        }
+    } else if config.check_values && lk.number_of_points != rk.number_of_points {
+        value_mismatches = lk.number_of_points.max(rk.number_of_points);
+    }
+
+    let rmse = if finite_count > 0 {
+        (sum_sq_err / finite_count as f64).sqrt()
+    } else {
+        0.0
+    };
+
+    let has_diff = !meta_diffs.is_empty() || nan_mask_mismatches > 0 || value_mismatches > 0;
+    let diff = if has_diff {
+        Some(MessageDiff {
+            msg_index,
+            short_name: l_int.resolve(lk.short_name).to_string(),
+            level: lk.level,
+            data_date: lk.data_date,
+            data_time: lk.data_time,
+            metadata_diffs: meta_diffs,
+            nan_mask_mismatches,
+            value_mismatches,
+            max_abs,
+            max_rel,
+            rmse,
+        })
+    } else {
+        None
+    };
+
+    Ok(SingleMsgCmp {
+        diff,
+        max_abs,
+        max_rel,
+        sum_sq_err,
+        finite_count,
+        nan_mismatches: nan_mask_mismatches,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::{encode_grib2_message, Grib2EncodeSpec};
+    use crate::header::GribFile;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "gribx_filter_test_{}_{}_{}",
+                tag,
+                std::process::id(),
+                seq
+            ));
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn make_test_grib2_msg(
+        cat: u8,
+        num: u8,
+        date: i64,
+        hour: u8,
+        level_hpa: u32,
+        step_h: i64,
+        vals: &[f64],
+        packing: PackingSpec,
+    ) -> Vec<u8> {
+        let mut spec = Grib2EncodeSpec::default();
+        spec.discipline = 0;
+        spec.centre = 98;
+        spec.year = (date / 10000) as u16;
+        spec.month = ((date / 100) % 100) as u8;
+        spec.day = (date % 100) as u8;
+        spec.hour = hour;
+        spec.minute = 0;
+        spec.second = 0;
+        spec.parameter_category = cat;
+        spec.parameter_number = num;
+        spec.forecast_time = step_h;
+        spec.type_of_first_fixed_surface = 100;
+        spec.scale_factor_of_first_fixed_surface = Some(0);
+        spec.scaled_value_of_first_fixed_surface = Some(level_hpa * 100);
+        spec.grid = GridSpec::RegularLl {
+            ni: 4,
+            nj: 3,
+            lat_first: 30.0,
+            lat_last: 10.0,
+            lon_first: 100.0,
+            lon_last: 130.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        assert_eq!(vals.len(), 12);
+        encode_grib2_message(vals, &spec, packing).expect("encode_grib2_message")
+    }
+
+    fn make_test_grib1_msg(
+        param: u8,
+        date: i64,
+        hour: u8,
+        level_hpa: u16,
+        vals: &[f64],
+        bpv: u8,
+    ) -> Vec<u8> {
+        let mut spec = Grib1EncodeSpec::default();
+        spec.table2_version = 128;
+        spec.centre = 98;
+        spec.indicator_of_parameter = param;
+        spec.indicator_of_type_of_level = 100;
+        spec.level = level_hpa;
+        spec.year = (date / 10000) as u16;
+        spec.month = ((date / 100) % 100) as u8;
+        spec.day = (date % 100) as u8;
+        spec.hour = hour;
+        spec.minute = 0;
+        spec.grid = GridSpec::RegularLl {
+            ni: 4,
+            nj: 3,
+            lat_first: 30.0,
+            lat_last: 10.0,
+            lon_first: 100.0,
+            lon_last: 130.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        encode_grib1_message(InputValues::F64(vals), &spec, bpv, 0).expect("encode_grib1_message")
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let bit_len = (data.len() as u64) * 8;
+        let mut padded = data.to_vec();
+        padded.push(0x80);
+        while (padded.len() % 64) != 56 {
+            padded.push(0);
+        }
+        padded.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in padded.chunks_exact(64) {
+            let mut w = [0u32; 64];
+            for (i, slot) in w[..16].iter_mut().enumerate() {
+                *slot = u32::from_be_bytes([
+                    chunk[i * 4],
+                    chunk[i * 4 + 1],
+                    chunk[i * 4 + 2],
+                    chunk[i * 4 + 3],
+                ]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let temp1 = hh
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let temp2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(temp1);
+                d = c;
+                c = b;
+                b = a;
+                a = temp1.wrapping_add(temp2);
+            }
+            let add = [a, b, c, d, e, f, g, hh];
+            for (dst, src) in h.iter_mut().zip(add.iter()) {
+                *dst = dst.wrapping_add(*src);
+            }
+        }
+        let mut hex = String::with_capacity(64);
+        for word in h {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{word:08x}");
+        }
+        hex
+    }
+
+    fn optional_eccodes_grib_filter(
+        input: &Path,
+        rules: &str,
+        work_dir: &Path,
+    ) -> Option<Vec<(String, String)>> {
+        let rules_path = work_dir.join("eccodes_rules.filt");
+        fs::write(&rules_path, rules).ok()?;
+        let out = Command::new("grib_filter")
+            .arg(&rules_path)
+            .arg(input)
+            .current_dir(work_dir)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let mut hashes = Vec::new();
+        for entry in fs::read_dir(work_dir).ok()? {
+            let p = entry.ok()?.path();
+            let name = p.file_name()?.to_str()?.to_string();
+            if name.ends_with(".grib2") && p != input {
+                let bytes = fs::read(&p).ok()?;
+                hashes.push((name, sha256_hex(&bytes)));
+            }
+        }
+        hashes.sort();
+        Some(hashes)
+    }
+
+    #[test]
+    fn rule_parser_ast_and_expressions() {
+        let rules = r#"
+            # Split temperature at 500 hPa
+            if (shortName is "t" && (level <= 500 || level == 850) && !(centre != "ecmf")) {
+                print "[shortName] [level] [dataDate] [dataTime]";
+                set dataDate = 20250101;
+                write "out_[shortName]_[dataDate]_[dataTime:04d].grib2";
+            } else if (paramId >= 130 && step != "0-6") {
+                append "extra.grib2";
+            } else {
+                skip;
+            }
+        "#;
+        let ast = parse_filter_rules(rules).expect("parse_filter_rules");
+        assert_eq!(ast.len(), 1);
+        match &ast[0] {
+            Stmt::If {
+                branches,
+                else_branch,
+            } => {
+                assert_eq!(branches.len(), 2);
+                assert_eq!(branches[0].1.len(), 3);
+                assert_eq!(branches[1].1.len(), 1);
+                assert_eq!(else_branch.as_ref().unwrap().len(), 1);
+                assert!(matches!(else_branch.as_ref().unwrap()[0], Stmt::Skip));
+            }
+            _ => panic!("expected Stmt::If"),
+        }
+    }
+
+    #[test]
+    fn o1_switch_compiler_24h_and_365d() {
+        let reg = Registry::global();
+        let mut interner = KeyInterner::new();
+
+        // 24-hour consecutive `if` chain (no `else`)
+        let mut rules_24h = String::new();
+        for h in 0..24 {
+            rules_24h.push_str(&format!(
+                "if (dataTime == {:04}) {{ write \"h_{:02}.grib2\"; }}\n",
+                h * 100,
+                h
+            ));
+        }
+        let ast_24h = parse_filter_rules(&rules_24h).unwrap();
+        let comp_24h = compile_filter_rules(&ast_24h, &mut interner, reg).unwrap();
+        assert_eq!(comp_24h.switch_count, 1);
+        assert_eq!(comp_24h.switch_arm_count, 24);
+        assert_eq!(comp_24h.stmts.len(), 1);
+        assert!(matches!(comp_24h.stmts[0], CompiledStmt::Switch { .. }));
+        assert!(!comp_24h.has_mutations);
+
+        // 365-day `if / else if / else` multi-key chain
+        let mut rules_365d = String::new();
+        for d in 0..365 {
+            let kw = if d == 0 { "if" } else { "else if" };
+            let date = 20240001 + d;
+            rules_365d.push_str(&format!(
+                "{kw} (dataDate == {date} && shortName == \"t\") {{ write \"day_{d}.grib2\"; }}\n"
+            ));
+        }
+        rules_365d.push_str("else { skip; }\n");
+        let ast_365d = parse_filter_rules(&rules_365d).unwrap();
+        let comp_365d = compile_filter_rules(&ast_365d, &mut interner, reg).unwrap();
+        assert_eq!(comp_365d.switch_count, 1);
+        assert_eq!(comp_365d.switch_arm_count, 365);
+        assert_eq!(comp_365d.stmts.len(), 1);
+        match &comp_365d.stmts[0] {
+            CompiledStmt::Switch {
+                keys,
+                table,
+                else_branch,
+                ..
+            } => {
+                assert_eq!(keys.len(), 2);
+                assert_eq!(table.len(), 365);
+                assert!(else_branch.is_some());
+            }
+            _ => panic!("expected Switch"),
+        }
+    }
+
+    #[test]
+    fn seek_scanner_reads_headers_only_grib1_and_grib2() {
+        let dir = TempDir::new("seek_scan");
+        let path = dir.path.join("mixed.grib");
+        let reg = Registry::global();
+
+        let vals: Vec<f64> = (0..12).map(|i| 250.0 + i as f64).collect();
+        let m1 = make_test_grib2_msg(
+            0,
+            0,
+            20240315,
+            6,
+            500,
+            3,
+            &vals,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        );
+        let m2 = make_test_grib1_msg(130, 20240315, 12, 850, &vals, 12);
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&m1);
+        raw.extend_from_slice(&[0xaa; 17]); // inter-message padding to test magic seek
+        raw.extend_from_slice(&m2);
+        fs::write(&path, &raw).unwrap();
+
+        let mut interner = KeyInterner::new();
+        let (scanned, skipped) =
+            scan_file_filter_headers(&path, 0, reg, false, false, &mut interner).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(scanned.len(), 2);
+
+        assert_eq!(scanned[0].keys.edition, 2);
+        assert_eq!(scanned[0].msg_offset, 0);
+        assert_eq!(scanned[0].msg_len, m1.len() as u64);
+        assert_eq!(interner.resolve(scanned[0].keys.short_name), "t");
+        assert_eq!(scanned[0].keys.data_date, 20240315);
+        assert_eq!(scanned[0].keys.data_time, 600);
+        assert_eq!(scanned[0].keys.level, 500.0);
+        assert_eq!(scanned[0].keys.end_step, StepKey::Int(3));
+
+        assert_eq!(scanned[1].keys.edition, 1);
+        assert_eq!(scanned[1].msg_offset, (m1.len() + 17) as u64);
+        assert_eq!(scanned[1].msg_len, m2.len() as u64);
+        assert_eq!(interner.resolve(scanned[1].keys.short_name), "t");
+        assert_eq!(scanned[1].keys.data_time, 1200);
+        assert_eq!(scanned[1].keys.level, 850.0);
+        assert_eq!(scanned[1].keys.bits_per_value, 12);
+    }
+
+    #[test]
+    fn passthrough_split_and_optional_eccodes_sha256() {
+        let dir = TempDir::new("passthrough");
+        let reg = Registry::global();
+        let input_path = dir.path.join("input.grib2");
+
+        let mut messages = Vec::new();
+        let mut all_bytes = Vec::new();
+        for &(hour, cat, num, lvl) in &[
+            (0u8, 0u8, 0u8, 500u32),
+            (6u8, 0u8, 0u8, 500u32),
+            (12u8, 0u8, 0u8, 850u32),
+            (6u8, 2u8, 2u8, 500u32),
+        ] {
+            let vals: Vec<f64> = (0..12)
+                .map(|i| 240.0 + (hour as f64) + (i as f64) * 0.5)
+                .collect();
+            let msg = make_test_grib2_msg(
+                cat,
+                num,
+                20240601,
+                hour,
+                lvl,
+                0,
+                &vals,
+                PackingSpec::Simple {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                },
+            );
+            all_bytes.extend_from_slice(&msg);
+            messages.push((hour, msg));
+        }
+        fs::write(&input_path, &all_bytes).unwrap();
+
+        let out_dir = dir.path.join("split_rust");
+        fs::create_dir_all(&out_dir).unwrap();
+        let rules = format!(
+            "if (dataTime == 0000) {{ write \"{}/h00.grib2\"; }}\n\
+             if (dataTime == 0600) {{ write \"{}/h06.grib2\"; }}\n\
+             if (dataTime == 1200) {{ write \"{}/h12.grib2\"; }}\n",
+            out_dir.display(),
+            out_dir.display(),
+            out_dir.display()
+        );
+        let cfg = FilterConfig {
+            atomic: true,
+            workers: Some(2),
+            ..Default::default()
+        };
+        let report = filter_grib_file(&input_path, Some(&rules), &cfg, reg).unwrap();
+        assert_eq!(report.total_messages, 4);
+        assert_eq!(report.matched_messages, 4);
+        assert_eq!(report.written_messages, 4);
+        assert!(report.used_passthrough);
+        assert!(report.used_switch_fast_path);
+
+        // Verify byte-for-byte SHA256 against constructed source spans
+        let h00_bytes = fs::read(out_dir.join("h00.grib2")).unwrap();
+        let h06_bytes = fs::read(out_dir.join("h06.grib2")).unwrap();
+        let h12_bytes = fs::read(out_dir.join("h12.grib2")).unwrap();
+        assert_eq!(sha256_hex(&h00_bytes), sha256_hex(&messages[0].1));
+        let mut expected_06 = Vec::new();
+        expected_06.extend_from_slice(&messages[1].1);
+        expected_06.extend_from_slice(&messages[3].1);
+        assert_eq!(sha256_hex(&h06_bytes), sha256_hex(&expected_06));
+        assert_eq!(sha256_hex(&h12_bytes), sha256_hex(&messages[2].1));
+
+        // Verify no `.tmp.` files left behind after atomic rename
+        for entry in fs::read_dir(&out_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".tmp."), "unexpected temp file {name}");
+        }
+
+        // Optional ecCodes `grib_filter` SHA256 cross-check (cleanly skipped if absent)
+        let ec_dir = dir.path.join("split_eccodes");
+        fs::create_dir_all(&ec_dir).unwrap();
+        let ec_rules = "if (dataTime == 0) { write \"h00.grib2\"; }\n\
+                        if (dataTime == 600) { write \"h06.grib2\"; }\n\
+                        if (dataTime == 1200) { write \"h12.grib2\"; }\n";
+        if let Some(ec_hashes) = optional_eccodes_grib_filter(&input_path, ec_rules, &ec_dir) {
+            let rust_hashes = vec![
+                ("h00.grib2".to_string(), sha256_hex(&h00_bytes)),
+                ("h06.grib2".to_string(), sha256_hex(&h06_bytes)),
+                ("h12.grib2".to_string(), sha256_hex(&h12_bytes)),
+            ];
+            assert_eq!(rust_hashes, ec_hashes);
+        }
+
+        // Also test template write + append mode
+        let tpl_path = dir.path.join("by_var_[shortName].grib2");
+        let tpl_cfg = FilterConfig {
+            where_clauses: vec![WhereClause::eq("level", 500)],
+            output_template: Some(tpl_path.display().to_string()),
+            atomic: true,
+            ..Default::default()
+        };
+        let r2 = filter_grib_file(&input_path, None, &tpl_cfg, reg).unwrap();
+        assert_eq!(r2.matched_messages, 3);
+        let t_file = dir.path.join("by_var_t.grib2");
+        assert_eq!(GribFile::open(&t_file).unwrap().submessages().len(), 2);
+
+        // Append once more
+        let app_cfg = FilterConfig {
+            where_clauses: vec![
+                WhereClause::eq("level", 500),
+                WhereClause::eq("shortName", "t"),
+            ],
+            output_template: Some(tpl_path.display().to_string()),
+            append: true,
+            ..Default::default()
+        };
+        filter_grib_file(&input_path, None, &app_cfg, reg).unwrap();
+        assert_eq!(GribFile::open(&t_file).unwrap().submessages().len(), 4);
+    }
+
+    #[test]
+    fn mutating_filter_set_and_ccsds_repack() {
+        let dir = TempDir::new("repack_ccsds");
+        let reg = Registry::global();
+        let src_path = dir.path.join("simple.grib2");
+        let repacked_path = dir.path.join("ccsds.grib2");
+        let filtered_path = dir.path.join("mutated.grib2");
+
+        let vals1: Vec<f64> = (0..12).map(|i| 260.0 + i as f64 * 0.25).collect();
+        let vals2: Vec<f64> = (0..12).map(|i| 280.0 + i as f64 * 0.125).collect();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&make_test_grib2_msg(
+            0,
+            0,
+            20240101,
+            0,
+            500,
+            0,
+            &vals1,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        ));
+        raw.extend_from_slice(&make_test_grib2_msg(
+            0,
+            0,
+            20240101,
+            6,
+            500,
+            0,
+            &vals2,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        ));
+        fs::write(&src_path, &raw).unwrap();
+
+        // 1. Repack via `repack_grib_file`
+        let r_cfg = RepackConfig {
+            packing: "grid_ccsds".to_string(),
+            bits_per_value: Some(16),
+            decimal_scale_factor: Some(0),
+            atomic: true,
+            workers: Some(2),
+            wavefront_bytes: 1024, // force multiple bounded wavefronts
+        };
+        let r_rep = repack_grib_file(&src_path, &repacked_path, &r_cfg, reg).unwrap();
+        assert_eq!(r_rep.written_messages, 2);
+
+        let cmp = compare_grib_files(
+            &src_path,
+            &repacked_path,
+            &CompareConfig {
+                atol: 1e-2,
+                rtol: 1e-4,
+                check_packing: false,
+                ..Default::default()
+            },
+            reg,
+        )
+        .unwrap();
+        assert!(cmp.is_equal, "repack diff: {:?}", cmp.differing_messages);
+
+        let insp = inspect_grib_headers(&repacked_path, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp.records.len(), 2);
+        assert_eq!(insp.records[0].packing_type, "grid_ccsds");
+        assert_eq!(insp.records[1].packing_type, "grid_ccsds");
+
+        // 2. Mutating `grib_filter` rule (`set` + `packingType = "grid_ccsds"`)
+        let rules = format!(
+            "set dataDate = 20250202;\n\
+             set packingType = \"grid_ccsds\";\n\
+             set bitsPerValue = 16;\n\
+             write \"{}\";\n",
+            filtered_path.display()
+        );
+        let f_rep =
+            filter_grib_file(&src_path, Some(&rules), &FilterConfig::default(), reg).unwrap();
+        assert!(!f_rep.used_passthrough);
+        assert_eq!(f_rep.written_messages, 2);
+
+        let insp2 = inspect_grib_headers(&filtered_path, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp2.records[0].data_date, 20250202);
+        assert_eq!(insp2.records[0].packing_type, "grid_ccsds");
+        assert_eq!(insp2.records[1].data_date, 20250202);
+    }
+
+    #[test]
+    fn compare_grib_files_exact_and_mismatch() {
+        let dir = TempDir::new("compare");
+        let reg = Registry::global();
+        let a_path = dir.path.join("a.grib2");
+        let b_path = dir.path.join("b.grib2");
+        let c_path = dir.path.join("c.grib2");
+
+        let mut vals_a = vec![
+            250.0,
+            251.0,
+            252.0,
+            f64::NAN,
+            254.0,
+            255.0,
+            256.0,
+            257.0,
+            258.0,
+            259.0,
+            260.0,
+            261.0,
+        ];
+        let mut vals_b = vals_a.clone();
+        vals_b[0] = 250.5; // value mismatch
+        vals_b[3] = 253.0; // NaN mask mismatch
+        vals_b[4] = f64::NAN; // NaN mask mismatch
+
+        let msg_a = make_test_grib2_msg(
+            0,
+            0,
+            20240101,
+            0,
+            500,
+            0,
+            &vals_a,
+            PackingSpec::Ieee { precision: 2 },
+        );
+        let msg_b = make_test_grib2_msg(
+            0,
+            0,
+            20240101,
+            0,
+            850, // metadata mismatch too
+            0,
+            &vals_b,
+            PackingSpec::Ieee { precision: 2 },
+        );
+        fs::write(&a_path, &msg_a).unwrap();
+        fs::write(&b_path, &msg_a).unwrap();
+        fs::write(&c_path, &msg_b).unwrap();
+        vals_a[0] = 250.0;
+
+        let exact = compare_grib_files(&a_path, &b_path, &CompareConfig::default(), reg).unwrap();
+        assert!(exact.is_equal);
+        assert_eq!(exact.matched_count, 1);
+        assert_eq!(exact.differing_count, 0);
+        assert_eq!(exact.global_max_abs, 0.0);
+        assert_eq!(exact.global_rmse, 0.0);
+        assert_eq!(exact.nan_mask_mismatches, 0);
+
+        let mismatch =
+            compare_grib_files(&a_path, &c_path, &CompareConfig::default(), reg).unwrap();
+        assert!(!mismatch.is_equal);
+        assert_eq!(mismatch.differing_count, 1);
+        assert_eq!(mismatch.nan_mask_mismatches, 2);
+        assert!((mismatch.global_max_abs - 0.5).abs() < 1e-12);
+        assert!(mismatch.global_rmse > 0.0);
+        assert_eq!(mismatch.differing_messages.len(), 1);
+        assert!(!mismatch.differing_messages[0].metadata_diffs.is_empty());
+    }
+
+    #[test]
+    fn inspect_ls_where_and_limit() {
+        let dir = TempDir::new("inspect");
+        let reg = Registry::global();
+        let path = dir.path.join("multi.grib2");
+        let vals: Vec<f64> = (0..12).map(|i| 270.0 + i as f64).collect();
+        let mut raw = Vec::new();
+        for lvl in [1000, 850, 500, 200] {
+            raw.extend_from_slice(&make_test_grib2_msg(
+                0,
+                0,
+                20240701,
+                12,
+                lvl,
+                6,
+                &vals,
+                PackingSpec::Simple {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                },
+            ));
+        }
+        fs::write(&path, &raw).unwrap();
+
+        let opts = InspectOptions {
+            where_clauses: vec![WhereClause::le("level", 850)],
+            limit: Some(2),
+            ..Default::default()
+        };
+        let rep = inspect_grib_headers(&path, &opts, reg).unwrap();
+        assert_eq!(rep.total_messages, 4);
+        assert_eq!(rep.records.len(), 2);
+        assert_eq!(rep.records[0].level, 850.0);
+        assert_eq!(rep.records[1].level, 500.0);
+        assert_eq!(rep.records[0].short_name, "t");
+        assert_eq!(rep.records[0].end_step, Some(6));
+    }
+
+    #[test]
+    fn grib1_repack_and_set_date() {
+        let dir = TempDir::new("grib1_repack");
+        let reg = Registry::global();
+        let src = dir.path.join("in.grib1");
+        let dst = dir.path.join("out.grib1");
+
+        let vals: Vec<f64> = (0..12).map(|i| 280.0 + i as f64 * 0.5).collect();
+        let raw = make_test_grib1_msg(130, 20240501, 0, 500, &vals, 16);
+        fs::write(&src, &raw).unwrap();
+
+        let rules = format!(
+            "set dataDate = 20240502;\n\
+             set bitsPerValue = 12;\n\
+             write \"{}\";\n",
+            dst.display()
+        );
+        let rep = filter_grib_file(&src, Some(&rules), &FilterConfig::default(), reg).unwrap();
+        assert_eq!(rep.written_messages, 1);
+
+        let insp = inspect_grib_headers(&dst, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp.records.len(), 1);
+        assert_eq!(insp.records[0].edition, 1);
+        assert_eq!(insp.records[0].data_date, 20240502);
+        assert_eq!(insp.records[0].bits_per_value, 12);
+
+        let cmp = compare_grib_files(
+            &src,
+            &dst,
+            &CompareConfig {
+                atol: 1e-2,
+                rtol: 1e-3,
+                check_metadata: false,
+                ..Default::default()
+            },
+            reg,
+        )
+        .unwrap();
+        assert!(cmp.is_equal);
+    }
+
+    #[test]
+    fn skip_print_and_multi_file_filter() {
+        let dir = TempDir::new("multi_file");
+        let reg = Registry::global();
+        let f1 = dir.path.join("in1.grib2");
+        let f2 = dir.path.join("in2.grib2");
+        let out = dir.path.join("merged.grib2");
+
+        let vals: Vec<f64> = (0..12).map(|i| 250.0 + i as f64).collect();
+        let m1 = make_test_grib2_msg(
+            0,
+            0,
+            20240101,
+            0,
+            500,
+            0,
+            &vals,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        );
+        let m2 = make_test_grib2_msg(
+            0,
+            0,
+            20240101,
+            6,
+            850,
+            0,
+            &vals,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        );
+        let m3 = make_test_grib2_msg(
+            2,
+            2,
+            20240102,
+            12,
+            500,
+            0,
+            &vals,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        );
+        let mut raw1 = Vec::new();
+        raw1.extend_from_slice(&m1);
+        raw1.extend_from_slice(&m2);
+        fs::write(&f1, &raw1).unwrap();
+        fs::write(&f2, &m3).unwrap();
+
+        let rules = format!(
+            "if (level == 850) {{ skip; }}\n\
+             print \"[shortName]@[level]\";\n\
+             write \"{}\";\n",
+            out.display()
+        );
+        let rep =
+            filter_grib_files(&[f1, f2], Some(&rules), &FilterConfig::default(), reg).unwrap();
+        assert_eq!(rep.total_messages, 3);
+        assert_eq!(rep.skipped_messages, 1);
+        assert_eq!(rep.written_messages, 2);
+        assert_eq!(rep.printed, vec!["t@500", "u@500"]);
+        assert!(rep.used_passthrough);
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&m1);
+        expected.extend_from_slice(&m3);
+        assert_eq!(sha256_hex(&fs::read(&out).unwrap()), sha256_hex(&expected));
+    }
+
+    #[test]
+    fn multifield_grib2_filter_and_repack() {
+        use crate::encode::bundle_grib2_messages_slices;
+        let dir = TempDir::new("multifield");
+        let reg = Registry::global();
+        let src = dir.path.join("bundled.grib2");
+        let extracted = dir.path.join("only_850.grib2");
+        let repacked = dir.path.join("repacked_ccsds.grib2");
+
+        let v500: Vec<f64> = (0..12).map(|i| 255.0 + i as f64).collect();
+        let v850: Vec<f64> = (0..12).map(|i| 285.0 + i as f64).collect();
+        let m1 = make_test_grib2_msg(
+            0,
+            0,
+            20240801,
+            0,
+            500,
+            0,
+            &v500,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        );
+        let m2 = make_test_grib2_msg(
+            0,
+            0,
+            20240801,
+            0,
+            850,
+            0,
+            &v850,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        );
+        let bundled = bundle_grib2_messages_slices(&[&m1, &m2]).unwrap();
+        fs::write(&src, &bundled).unwrap();
+
+        let insp = inspect_grib_headers(&src, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp.records.len(), 2);
+        assert_eq!(insp.records[0].sub_index, 0);
+        assert_eq!(insp.records[1].sub_index, 1);
+
+        let cfg = FilterConfig {
+            where_clauses: vec![WhereClause::eq("level", 850)],
+            output_template: Some(extracted.display().to_string()),
+            ..Default::default()
+        };
+        let f_rep = filter_grib_file(&src, None, &cfg, reg).unwrap();
+        assert_eq!(f_rep.written_messages, 1);
+
+        let r_cfg = RepackConfig {
+            packing: "grid_ccsds".to_string(),
+            bits_per_value: Some(16),
+            ..Default::default()
+        };
+        let r_rep = repack_grib_file(&src, &repacked, &r_cfg, reg).unwrap();
+        assert_eq!(r_rep.written_messages, 2);
+
+        let cmp = compare_grib_files(
+            &src,
+            &repacked,
+            &CompareConfig {
+                atol: 1e-2,
+                rtol: 1e-4,
+                ..Default::default()
+            },
+            reg,
+        )
+        .unwrap();
+        assert!(cmp.is_equal);
+    }
+
+    #[test]
+    fn o1_switch_runtime_execution_24h() {
+        let dir = TempDir::new("switch_24h");
+        let reg = Registry::global();
+        let src = dir.path.join("day_24h.grib2");
+        let out_dir = dir.path.join("hours");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let mut msgs = Vec::new();
+        let mut raw = Vec::new();
+        let mut rules = String::new();
+        for h in 0..24u8 {
+            let vals: Vec<f64> = (0..12).map(|i| 260.0 + h as f64 + i as f64 * 0.1).collect();
+            let msg = make_test_grib2_msg(
+                0,
+                0,
+                20240901,
+                h,
+                500,
+                0,
+                &vals,
+                PackingSpec::Simple {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                },
+            );
+            raw.extend_from_slice(&msg);
+            msgs.push(msg);
+            let kw = if h == 0 { "if" } else { "else if" };
+            rules.push_str(&format!(
+                "{kw} (dataTime == {:04}) {{ write \"{}/hour_{:02}.grib2\"; }}\n",
+                (h as u16) * 100,
+                out_dir.display(),
+                h
+            ));
+        }
+        fs::write(&src, &raw).unwrap();
+
+        let rep = filter_grib_file(
+            &src,
+            Some(&rules),
+            &FilterConfig {
+                workers: Some(4),
+                atomic: true,
+                ..Default::default()
+            },
+            reg,
+        )
+        .unwrap();
+        assert_eq!(rep.total_messages, 24);
+        assert_eq!(rep.written_messages, 24);
+        assert!(rep.used_passthrough);
+        assert!(rep.used_switch_fast_path);
+
+        for h in 0..24usize {
+            let p = out_dir.join(format!("hour_{:02}.grib2", h));
+            assert_eq!(sha256_hex(&fs::read(&p).unwrap()), sha256_hex(&msgs[h]));
+        }
+    }
+}
