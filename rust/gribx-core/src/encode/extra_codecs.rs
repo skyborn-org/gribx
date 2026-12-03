@@ -1193,12 +1193,21 @@ mod tests {
             stdin.write_all(stdin_bytes).ok()?;
         }
         let output = child.wait_with_output().ok()?;
-        assert!(
-            output.status.success(),
-            "ecCodes Python cross-check failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("No module named 'eccodes'")
+                || (stderr.contains("eccodes") && stderr.contains("ModuleNotFoundError"))
+                || stderr.contains("Unable to load ecCodes")
+                || stderr.contains("Cannot find the ecCodes library")
+            {
+                return None;
+            }
+            panic!(
+                "ecCodes Python cross-check failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                stderr
+            );
+        }
         Some(output.stdout)
     }
 
