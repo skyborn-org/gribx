@@ -9,8 +9,13 @@ import sys
 from collections.abc import Iterable, Sequence
 from typing import Any
 
-from . import _gribx_rs
-from .hypercube import defs_list_or_none
+from . import (
+    compare_grib_files,
+    filter_grib_files,
+    inspect_grib_headers,
+    repack_grib_file,
+)
+from ._defs import defs_list_or_none
 
 sys.dont_write_bytecode = True
 
@@ -61,7 +66,7 @@ def filter_grib(
     input_paths = _coerce_input_list(inputs)
     rule_path_str = os.fspath(rule_file) if rule_file is not None else None
     output_str = os.fspath(output) if output is not None else None
-    return _gribx_rs.filter_grib_files(
+    return filter_grib_files(
         input_paths,
         rule_text=rules,
         rule_path=rule_path_str,
@@ -135,7 +140,7 @@ def repack_grib(
     definitions_path: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Repack a GRIB1/GRIB2 file to target packing/precision in bounded-memory Rust wavefronts."""
-    return _gribx_rs.repack_grib_file(
+    return repack_grib_file(
         os.fspath(input_path),
         os.fspath(output_path),
         packing=packing,
@@ -164,7 +169,7 @@ def compare_grib(
     definitions_path: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Compare two GRIB1/GRIB2 files in parallel (metadata and decoded data values)."""
-    return _gribx_rs.compare_grib_files(
+    return compare_grib_files(
         os.fspath(path_a),
         os.fspath(path_b),
         atol=atol,
@@ -190,7 +195,7 @@ def inspect_grib(
     definitions_path: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Inspect GRIB1/GRIB2 message headers via seek-only scanner without decoding Section 7."""
-    return _gribx_rs.inspect_grib_headers(
+    return inspect_grib_headers(
         os.fspath(path),
         where_clauses=where,
         limit=limit,
