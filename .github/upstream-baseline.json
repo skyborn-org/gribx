@@ -23,6 +23,7 @@
   ],
   "default_ignore_tag_patterns": [
     "^rc[_-]",
+    "(?:\\d|[_.-])rc\\d*$",
     "alpha",
     "beta",
     "test",
@@ -527,6 +528,39 @@
         "ensemble",
         "fourier",
         "regrid",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    },
+    {
+      "repo": "wmo-im/GRIB2",
+      "track": "gribx",
+      "default_branch": "master",
+      "baseline_sha": "331c0e21ec8be68ced0e1d6e4e82e1b026843485",
+      "baseline_date": "2026-11-20T14:17:25Z",
+      "baseline_release": "v38",
+      "baseline_tag": "v38",
+      "version_file": null,
+      "baseline_version_file": null,
+      "tag_pattern": "^v\\d+$",
+      "watch_paths": [
+        "."
+      ],
+      "keywords": [
+        "grib2",
+        "table",
+        "template",
+        "parameter",
+        "code",
+        "flag",
+        "discipline",
+        "category",
+        "healpix",
+        "packing",
+        "ccsds",
+        "fast-track",
+        "ft202",
         "bug",
         "fix"
       ],
