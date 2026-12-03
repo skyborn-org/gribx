@@ -1437,7 +1437,10 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                             b'\\' => out.push('\\'),
                             b'"' => out.push('"'),
                             b'\'' => out.push('\''),
-                            other => out.push(other as char),
+                            other => {
+                                out.push('\\');
+                                out.push(other as char);
+                            }
                         }
                         continue;
                     }
@@ -5419,6 +5422,10 @@ mod tests {
         }
     }
 
+    fn rule_path_str(p: &Path) -> String {
+        p.to_string_lossy().replace('\\', "/")
+    }
+
     fn make_test_grib2_msg(
         cat: u8,
         num: u8,
@@ -5781,9 +5788,9 @@ mod tests {
             "if (dataTime == 0000) {{ write \"{}/h00.grib2\"; }}\n\
              if (dataTime == 0600) {{ write \"{}/h06.grib2\"; }}\n\
              if (dataTime == 1200) {{ write \"{}/h12.grib2\"; }}\n",
-            out_dir.display(),
-            out_dir.display(),
-            out_dir.display()
+            rule_path_str(&out_dir),
+            rule_path_str(&out_dir),
+            rule_path_str(&out_dir)
         );
         let cfg = FilterConfig {
             atomic: true,
@@ -5932,7 +5939,7 @@ mod tests {
              set packingType = \"grid_ccsds\";\n\
              set bitsPerValue = 16;\n\
              write \"{}\";\n",
-            filtered_path.display()
+            rule_path_str(&filtered_path)
         );
         let f_rep =
             filter_grib_file(&src_path, Some(&rules), &FilterConfig::default(), reg).unwrap();
@@ -6069,7 +6076,7 @@ mod tests {
             "set dataDate = 20240502;\n\
              set bitsPerValue = 12;\n\
              write \"{}\";\n",
-            dst.display()
+            rule_path_str(&dst)
         );
         let rep = filter_grib_file(&src, Some(&rules), &FilterConfig::default(), reg).unwrap();
         assert_eq!(rep.written_messages, 1);
@@ -6153,7 +6160,7 @@ mod tests {
             "if (level == 850) {{ skip; }}\n\
              print \"[shortName]@[level]\";\n\
              write \"{}\";\n",
-            out.display()
+            rule_path_str(&out)
         );
         let rep =
             filter_grib_files(&[f1, f2], Some(&rules), &FilterConfig::default(), reg).unwrap();
@@ -6276,7 +6283,7 @@ mod tests {
             rules.push_str(&format!(
                 "{kw} (dataTime == {:04}) {{ write \"{}/hour_{:02}.grib2\"; }}\n",
                 (h as u16) * 100,
-                out_dir.display(),
+                rule_path_str(&out_dir),
                 h
             ));
         }

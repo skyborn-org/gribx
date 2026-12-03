@@ -658,7 +658,7 @@ def test_open_mfdataset_12_files_glob_and_lazy_gribjump(tmp_path: Path):
     ds_list = gribx.open_mfdataset(
         files,
         parallel=True,
-        chunks={"time": 4},
+        chunks=None,
         filter_by_keys={"shortName": "t"},
         backend_kwargs={"values_dtype": np.float64},
     )
@@ -668,14 +668,34 @@ def test_open_mfdataset_12_files_glob_and_lazy_gribjump(tmp_path: Path):
         np.testing.assert_allclose(ds_glob["t"].values, ds_single["t"].values, rtol=0.0, atol=0.0)
         np.testing.assert_allclose(ds_glob["u"].values, ds_single["u"].values, rtol=0.0, atol=0.0)
 
-        # Lazy regional GribJump slice through Dask/open_mfdataset
-        reg = ds_list["t"].isel(latitude=slice(4, 12), longitude=slice(8, 22)).compute()
+        # Lazy regional GribJump slice through open_mfdataset (and optional Dask chunks if available)
+        reg = ds_list["t"].isel(latitude=slice(4, 12), longitude=slice(8, 22))
         np.testing.assert_allclose(
             reg.values,
             ds_single["t"].isel(latitude=slice(4, 12), longitude=slice(8, 22)).values,
             rtol=0.0,
             atol=0.0,
         )
+
+        try:
+            import dask  # noqa: F401
+        except ImportError:
+            pass
+        else:
+            with gribx.open_mfdataset(
+                files,
+                parallel=True,
+                chunks={"time": 4},
+                filter_by_keys={"shortName": "t"},
+                backend_kwargs={"values_dtype": np.float64},
+            ) as ds_dask:
+                reg_dask = ds_dask["t"].isel(latitude=slice(4, 12), longitude=slice(8, 22)).compute()
+                np.testing.assert_allclose(
+                    reg_dask.values,
+                    ds_single["t"].isel(latitude=slice(4, 12), longitude=slice(8, 22)).values,
+                    rtol=0.0,
+                    atol=0.0,
+                )
 
         # Cross-check against cfgrib on single combined file (cfgrib decodes as float32)
         cfgrib = pytest.importorskip("cfgrib")
@@ -731,7 +751,7 @@ def test_filter_repack_compare_and_cli_wave4(tmp_path: Path):
     split_dir.mkdir()
     rule_path = tmp_path / "split.rules"
     rule_path.write_text(
-        f'if (shortName is "t") {{ write "{split_dir}/[shortName]_[level].grib2"; }}\n',
+        f'if (shortName is "t") {{ write "{split_dir.as_posix()}/[shortName]_[level].grib2"; }}\n',
         encoding="utf-8",
     )
     rep = gribx.filter_grib(src_path, rule_file=rule_path)
@@ -749,7 +769,7 @@ def test_filter_repack_compare_and_cli_wave4(tmp_path: Path):
         ecc_dir.mkdir()
         ecc_rule = tmp_path / "ecc_split.rules"
         ecc_rule.write_text(
-            f'if (shortName is "t") {{ write "{ecc_dir}/[shortName]_[level].grib2"; }}\n',
+            f'if (shortName is "t") {{ write "{ecc_dir.as_posix()}/[shortName]_[level].grib2"; }}\n',
             encoding="utf-8",
         )
         subprocess.run([grib_filter_bin, str(ecc_rule), str(src_path)], check=True, timeout=10)
