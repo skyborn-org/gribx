@@ -34,6 +34,10 @@ SIMPLE_VER_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?$")
 class GitHubAPIError(RuntimeError):
     """Raised when a GitHub REST API call fails unexpectedly."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class GitHubClient:
     """Minimal stdlib GitHub REST client with retries and zero proxy surprises."""
@@ -82,7 +86,8 @@ class GitHubClient:
                     last_err = exc
                     continue
                 raise GitHubAPIError(
-                    f"HTTP {exc.code} on {method} {url}: {err_body[:300]}"
+                    f"HTTP {exc.code} on {method} {url}: {err_body[:300]}",
+                    status_code=exc.code,
                 ) from exc
             except (urllib.error.URLError, TimeoutError) as exc:
                 if attempt < 2:
@@ -594,6 +599,7 @@ def render_report(
     results: list[dict],
     lookback_days: int,
     digest: str,
+    assignee: str = "",
 ) -> str:
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     tracks: dict = baseline.get("tracks") or {}
@@ -653,9 +659,12 @@ def render_report(
             f"- `[downstream-postproc]` Review {postproc_list} signals offline for the anonymized private downstream post-processing engine.",
             "- Refresh `.github/upstream-baseline.json` once upstream changes are evaluated or absorbed.",
             "",
-            f"<!-- upstream-watch-digest:{digest} -->",
         ]
     )
+    clean_assignee = assignee.strip().lstrip("@")
+    if clean_assignee:
+        lines.extend([f"cc @{clean_assignee}", ""])
+    lines.append(f"<!-- upstream-watch-digest:{digest} -->")
     return "\n".join(lines)
 
 
@@ -750,6 +759,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("GITHUB_REPOSITORY", ""),
         help="Target GitHub repository owner/name for live issue creation",
     )
+    parser.add_argument(
+        "--assignee",
+        default=os.environ.get("UPSTREAM_WATCH_ASSIGNEE", "").strip(),
+        help="GitHub username to assign new watch issues and cc in notifications",
+    )
     args = parser.parse_args(argv)
     if args.lookback_days < 1:
         parser.error("--lookback-days must be >= 1")
@@ -817,7 +831,8 @@ def main(argv: list[str] | None = None) -> int:
 
     digest = compute_digest(results)
     marker = f"<!-- upstream-watch-digest:{digest} -->"
-    report = render_report(baseline, results, args.lookback_days, digest)
+    assignee = (args.assignee or "").strip().lstrip("@")
+    report = render_report(baseline, results, args.lookback_days, digest, assignee=assignee)
 
     if args.dry_run:
         print(report)
@@ -837,14 +852,25 @@ def main(argv: list[str] | None = None) -> int:
     if existing is None:
         ym = datetime.now(timezone.utc).strftime("%Y-%m")
         title = f"[Upstream Watch] ECMWF upstream updates & bug fixes ({ym})"
-        created = client.post_json(
-            f"/repos/{target_repo}/issues",
-            {
-                "title": title,
-                "body": report,
-                "labels": [WATCH_LABEL],
-            },
-        )
+        issue_payload: dict[str, object] = {
+            "title": title,
+            "body": report,
+            "labels": [WATCH_LABEL],
+        }
+        if assignee:
+            issue_payload["assignees"] = [assignee]
+        try:
+            created = client.post_json(f"/repos/{target_repo}/issues", issue_payload)
+        except GitHubAPIError as exc:
+            if assignee and (exc.status_code == 422 or "HTTP 422" in str(exc)):
+                print(
+                    f"[WARN] Could not assign upstream watch issue to @{assignee} (HTTP 422); retrying without assignees.",
+                    file=sys.stderr,
+                )
+                issue_payload.pop("assignees", None)
+                created = client.post_json(f"/repos/{target_repo}/issues", issue_payload)
+            else:
+                raise
         issue_url = created.get("html_url") if isinstance(created, dict) else ""
         print(f"Created upstream watch issue: {issue_url} (digest={digest})")
         write_step_summary(f"Created [{title}]({issue_url}) (`digest={digest}`).\n\n{report}")

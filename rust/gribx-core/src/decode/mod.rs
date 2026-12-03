@@ -243,6 +243,197 @@ pub fn decode_batch_f64_managed(
     )
 }
 
+fn decode_batch_file_inner<T: Send, F>(
+    file: &crate::header::GribFile,
+    indices: &[usize],
+    grids: &[&GridInfo],
+    stride: usize,
+    out: &mut [T],
+    decode_wave: F,
+) -> Result<(), DecodeError>
+where
+    F: Fn(&[usize], &[&GridInfo], &mut [T]) -> Result<(), DecodeError> + Sync,
+{
+    if indices.len() != grids.len() {
+        return Err(DecodeError::InvalidData {
+            msg: format!(
+                "batch decode requires matching indices and grids lengths ({} != {})",
+                indices.len(),
+                grids.len()
+            ),
+        });
+    }
+    let expected = indices
+        .len()
+        .checked_mul(stride)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "batch decode output size overflow".to_string(),
+        })?;
+    if out.len() < expected {
+        return Err(DecodeError::BufferTooSmall {
+            expected,
+            actual: out.len(),
+        });
+    }
+
+    let subs = file.submessages();
+    for (&msg_idx, &g) in indices.iter().zip(grids.iter()) {
+        if msg_idx >= subs.len() {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "submessage index {msg_idx} out of range (count={})",
+                    subs.len()
+                ),
+            });
+        }
+        if g.number_of_points != stride {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "batch decode requires uniform grid point count: expected {stride}, got {}",
+                    g.number_of_points
+                ),
+            });
+        }
+    }
+
+    if indices.is_empty() || stride == 0 {
+        return Ok(());
+    }
+
+    let slice = &mut out[..expected];
+    if indices.len() == 1 {
+        return decode_wave(indices, grids, slice);
+    }
+
+    let total_msg_bytes: usize = indices.iter().map(|&idx| subs[idx].msg_len).sum();
+    if total_msg_bytes > 32 * 1024 * 1024 {
+        let avg_bytes = (total_msg_bytes / indices.len()).max(1);
+        let min_wave = (rayon::current_num_threads() * 4).max(32);
+        let wave_rows = ((48 * 1024 * 1024) / avg_bytes).max(min_wave);
+        let mut wave_subs: Vec<&SubmessageRef> = Vec::with_capacity(wave_rows);
+
+        for ((out_chunk, idx_chunk), grid_chunk) in slice
+            .chunks_mut(wave_rows * stride)
+            .zip(indices.chunks(wave_rows))
+            .zip(grids.chunks(wave_rows))
+        {
+            decode_wave(idx_chunk, grid_chunk, out_chunk)?;
+            wave_subs.clear();
+            wave_subs.extend(idx_chunk.iter().map(|&idx| &subs[idx]));
+            file.release_submessage_pages(&wave_subs);
+        }
+    } else {
+        decode_wave(indices, grids, slice)?;
+        if total_msg_bytes > 8 * 1024 * 1024 {
+            let wave_subs: Vec<&SubmessageRef> = indices.iter().map(|&idx| &subs[idx]).collect();
+            file.release_submessage_pages(&wave_subs);
+        }
+    }
+    Ok(())
+}
+
+/// Decode a batch of uniform-grid submessages from a [`crate::header::GribFile`] (including
+/// multi-chunk `Backing::Chunks`) in wavefronts using zero-copy per-submessage slices.
+pub fn decode_batch_f32_file(
+    file: &crate::header::GribFile,
+    indices: &[usize],
+    grids: &[&GridInfo],
+    stride: usize,
+    opts: DecodeOptions,
+    out: &mut [f32],
+) -> Result<(), DecodeError> {
+    let subs = file.submessages();
+    decode_batch_file_inner(
+        file,
+        indices,
+        grids,
+        stride,
+        out,
+        |w_idx, w_grids, w_out| {
+            if w_idx.len() <= 1 {
+                for (chunk, (&msg_idx, &grid)) in w_out
+                    .chunks_exact_mut(stride)
+                    .zip(w_idx.iter().zip(w_grids.iter()))
+                {
+                    let mut os = OutputSlice::F32(chunk);
+                    decode_submessage(
+                        file.submessage_bytes(msg_idx),
+                        &subs[msg_idx],
+                        grid,
+                        opts,
+                        &mut os,
+                    )?;
+                }
+                return Ok(());
+            }
+            w_out
+                .par_chunks_exact_mut(stride)
+                .zip(w_idx.par_iter().zip(w_grids.par_iter()))
+                .try_for_each(|(chunk, (&msg_idx, &grid))| {
+                    let mut os = OutputSlice::F32(chunk);
+                    decode_submessage(
+                        file.submessage_bytes(msg_idx),
+                        &subs[msg_idx],
+                        grid,
+                        opts,
+                        &mut os,
+                    )
+                })
+        },
+    )
+}
+
+/// Decode a batch of uniform-grid submessages from a [`crate::header::GribFile`] (including
+/// multi-chunk `Backing::Chunks`) in wavefronts using zero-copy per-submessage slices.
+pub fn decode_batch_f64_file(
+    file: &crate::header::GribFile,
+    indices: &[usize],
+    grids: &[&GridInfo],
+    stride: usize,
+    opts: DecodeOptions,
+    out: &mut [f64],
+) -> Result<(), DecodeError> {
+    let subs = file.submessages();
+    decode_batch_file_inner(
+        file,
+        indices,
+        grids,
+        stride,
+        out,
+        |w_idx, w_grids, w_out| {
+            if w_idx.len() <= 1 {
+                for (chunk, (&msg_idx, &grid)) in w_out
+                    .chunks_exact_mut(stride)
+                    .zip(w_idx.iter().zip(w_grids.iter()))
+                {
+                    let mut os = OutputSlice::F64(chunk);
+                    decode_submessage(
+                        file.submessage_bytes(msg_idx),
+                        &subs[msg_idx],
+                        grid,
+                        opts,
+                        &mut os,
+                    )?;
+                }
+                return Ok(());
+            }
+            w_out
+                .par_chunks_exact_mut(stride)
+                .zip(w_idx.par_iter().zip(w_grids.par_iter()))
+                .try_for_each(|(chunk, (&msg_idx, &grid))| {
+                    let mut os = OutputSlice::F64(chunk);
+                    decode_submessage(
+                        file.submessage_bytes(msg_idx),
+                        &subs[msg_idx],
+                        grid,
+                        opts,
+                        &mut os,
+                    )
+                })
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,5 +608,127 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, vec![1.25, -3.5, 1e12, 0.0]);
+    }
+
+    #[test]
+    fn decode_batch_file_validation_and_parallel_chunks() {
+        use std::sync::Arc;
+
+        struct VecShared(Vec<u8>);
+        impl crate::header::SharedBytes for VecShared {
+            fn as_slice(&self) -> &[u8] {
+                &self.0
+            }
+        }
+
+        let make_msg = |vals: [f64; 4]| {
+            let mut msg = Vec::new();
+            msg.extend_from_slice(b"GRIB\0\0\0\x02");
+            let len_pos = msg.len();
+            msg.extend_from_slice(&0u64.to_be_bytes());
+            let mut s1 = vec![0u8; 21];
+            s1[0..4].copy_from_slice(&21u32.to_be_bytes());
+            s1[4] = 1;
+            s1[5..7].copy_from_slice(&98u16.to_be_bytes());
+            s1[9] = 35;
+            s1[12..14].copy_from_slice(&2024u16.to_be_bytes());
+            s1[14] = 1;
+            s1[15] = 1;
+            msg.extend_from_slice(&s1);
+            let mut s3 = vec![0u8; 72];
+            s3[0..4].copy_from_slice(&72u32.to_be_bytes());
+            s3[4] = 3;
+            s3[6..10].copy_from_slice(&4u32.to_be_bytes());
+            s3[30..34].copy_from_slice(&2u32.to_be_bytes());
+            s3[34..38].copy_from_slice(&2u32.to_be_bytes());
+            s3[54] = 0x30;
+            msg.extend_from_slice(&s3);
+            let mut s4 = vec![0u8; 34];
+            s4[0..4].copy_from_slice(&34u32.to_be_bytes());
+            s4[4] = 4;
+            s4[11] = 1;
+            s4[18] = 1;
+            s4[22] = 100;
+            s4[28] = 255;
+            msg.extend_from_slice(&s4);
+            let mut s5 = vec![0u8; 12];
+            s5[0..4].copy_from_slice(&12u32.to_be_bytes());
+            s5[4] = 5;
+            s5[5..9].copy_from_slice(&4u32.to_be_bytes());
+            s5[9..11].copy_from_slice(&4u16.to_be_bytes());
+            s5[11] = 2;
+            msg.extend_from_slice(&s5);
+            msg.extend_from_slice(&[0, 0, 0, 6, 6, 255]);
+            msg.extend_from_slice(&37u32.to_be_bytes());
+            msg.push(7);
+            for v in vals {
+                msg.extend_from_slice(&v.to_be_bytes());
+            }
+            msg.extend_from_slice(b"7777");
+            let total = msg.len() as u64;
+            msg[len_pos..len_pos + 8].copy_from_slice(&total.to_be_bytes());
+            msg
+        };
+
+        let m1 = make_msg([1.0, 2.0, 3.0, 4.0]);
+        let m2 = make_msg([5.0, 6.0, 7.0, 8.0]);
+        let gf = GribFile::from_chunks_with_options(
+            vec![Arc::new(VecShared(m1)), Arc::new(VecShared(m2))],
+            false,
+        );
+        let meta = gf.resolve_all_meta(Registry::global(), false, false);
+        let grids = [&meta[0].grid, &meta[1].grid];
+
+        let mut out64 = vec![0.0_f64; 8];
+        decode_batch_f64_file(
+            &gf,
+            &[0, 1],
+            &grids,
+            4,
+            DecodeOptions::default(),
+            &mut out64,
+        )
+        .unwrap();
+        assert_eq!(out64, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+
+        let mut out32 = vec![0.0_f32; 8];
+        decode_batch_f32_file(
+            &gf,
+            &[1, 0],
+            &grids,
+            4,
+            DecodeOptions::default(),
+            &mut out32,
+        )
+        .unwrap();
+        assert_eq!(out32, vec![5.0, 6.0, 7.0, 8.0, 1.0, 2.0, 3.0, 4.0]);
+
+        // Empty batch
+        decode_batch_f64_file(&gf, &[], &[], 4, DecodeOptions::default(), &mut []).unwrap();
+
+        // Error checks: mismatched slice lengths, out-of-range index, small buffer
+        assert!(
+            decode_batch_f64_file(&gf, &[0], &grids, 4, DecodeOptions::default(), &mut out64)
+                .is_err()
+        );
+        assert!(decode_batch_f64_file(
+            &gf,
+            &[0, 99],
+            &grids,
+            4,
+            DecodeOptions::default(),
+            &mut out64
+        )
+        .is_err());
+        let mut small = vec![0.0_f64; 4];
+        assert!(decode_batch_f64_file(
+            &gf,
+            &[0, 1],
+            &grids,
+            4,
+            DecodeOptions::default(),
+            &mut small
+        )
+        .is_err());
     }
 }

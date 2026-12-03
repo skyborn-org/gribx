@@ -42,8 +42,9 @@
 - **Zero `libeccodes` runtime**: Self-contained wheel with embedded WMO parameter tables; depends only on `numpy` and `xarray`.
 - **Zero `.idx` sidecars**: Scans GRIB1/GRIB2 headers directly in memory with lock-free multi-threaded decoding.
 - **Read, jump & write in pure Rust**: Drop-in `xr.open_dataset(..., engine="gribx")`, multi-file `gribx.open_mfdataset`, regional `GribJump` slicing & `gribx.extract_points`, HTTP Range `gribx.open_remote` / `open_remote_async`, and native GRIB2 export via `gribx.to_grib`.
+- **Zero-copy chunks, metadata contract & Dask hardening**: `GribIndex.from_chunks` multi-buffer indexing, lightweight `grid_spec()` / `vertical_coords()` APIs (zero `xarray`/`numpy` import), and GRIB-message-aligned `preferred_chunks` with process-safe Dask Distributed pickling.
 - **Zero-subprocess CLI & filter/repack**: Built-in `gribx` CLI (`ls`, `dump`, `copy`, `filter`, `compare`, `repack`) and `gribx.filter_grib` / `repack_grib` / `compare_grib` with zero child processes.
-- **Bit-exact & low peak RSS**: Verified `max_abs = 0.0` across multi-GiB archives with optional `pip install "gribx[eccodes]"` fallback for >24-bit JPEG2000.
+- **Bit-exact & low peak RSS**: Verified `max_abs = 0.0` across all 10 major GRIB2 packing codecs (including up to 32-bit `5.0` Simple and lossless/lossy `5.40` JPEG2000), with `pip install "gribx[eccodes]"` optional only for custom/exotic templates.
 
 ---
 
@@ -99,11 +100,15 @@ hc = gribx.open_file("forecast_levels.grib")
 sub = ds["t"].isel(latitude=slice(10, 30), longitude=slice(20, 50)).load()
 pts = gribx.extract_points("forecast_levels.grib", [39.9, 51.5], [116.4, -0.1])
 
-# Parallel multi-file dataset opening (preserves lazy GribJump slicing)
-mf = gribx.open_mfdataset("runs/era5_*.grib2", parallel=True)
+# Parallel multi-file dataset opening (preserves lazy GribJump & aligned Dask chunks)
+mf = gribx.open_mfdataset("runs/era5_*.grib2", parallel=True, chunks="auto")
 
 # Remote HTTP Range pull via .index / .idx (sync or async)
 rem = gribx.open_remote("https://example.org/forecast.grib2", lat_slice=(20.0, 45.0), lon_slice=(100.0, 130.0))
+
+# Lightweight structured grid & vertical metadata (zero numpy/xarray import overhead)
+gs = gribx.grid_spec("forecast_levels.grib")
+vc = gribx.vertical_coords("forecast_levels.grib")
 ```
 
 ### Filter, Repack & CLI (`gribx`)
@@ -128,7 +133,7 @@ gribx compare forecast.grib2 compact.grib2 --atol 1e-4
 ```python
 import gribx
 
-# Pure-Rust GRIB2 encoding: simple, complex, complex_spatial, ieee, png, ccsds, log_simple, run_length
+# Pure-Rust GRIB2 encoding: simple, complex, complex_spatial, ieee, jpeg, png, ccsds, log_simple, run_length
 gribx.to_grib(ds, "output.grib2", packing="ccsds", bits_per_value=16)
 
 # Bundle compatible fields into multi-submessage GRIB2 or write GRIB Edition 1 directly
@@ -162,8 +167,8 @@ For full API reference, low-level batch decoding, and custom table overlays, see
 | Category | Coverage |
 | :--- | :--- |
 | **GRIB1 Read & Write** | Read `grid_simple`, `grid_simple_matrix`, `grid_ieee`, 4× `grid_second_order*`, `spectral_simple`, `spectral_complex`; Write GRIB1 (`edition=1`) |
-| **GRIB2 Read** | `5.0` Simple, `5.2`/`5.3` Complex/SPD, `5.4` IEEE, `5.40` JPEG2000 (`<=24b`), `5.41` PNG, `5.42` CCSDS/AEC, `5.50`/`5.51` Spectral, `5.61` Log, `5.200` RLE |
-| **GRIB2 Write** | `simple` (`5.0`), `complex`/`complex_spatial` (`5.2`/`5.3`), `ieee` (`5.4`), `png` (`5.41`), `ccsds` (`5.42`), `spectral_simple`/`spectral_complex` (`5.50`/`5.51`), `log_simple` (`5.61`), `run_length` (`5.200`), submessage bundling (`bundle_submessages=True`), PDTs `4.0`–`4.48` & `4.32`–`4.34` read |
+| **GRIB2 Read** | `5.0` Simple (`<=32b`), `5.2`/`5.3` Complex/SPD, `5.4` IEEE, `5.40` JPEG2000 (`<=32b`), `5.41` PNG, `5.42` CCSDS/AEC, `5.50`/`5.51` Spectral, `5.61` Log, `5.200` RLE |
+| **GRIB2 Write** | `simple` (`5.0`, `<=32b`), `complex`/`complex_spatial` (`5.2`/`5.3`), `ieee` (`5.4`), `jpeg` (`5.40`, lossless & lossy), `png` (`5.41`), `ccsds` (`5.42`), `spectral_simple`/`spectral_complex` (`5.50`/`5.51`), `log_simple` (`5.61`), `run_length` (`5.200`), submessage bundling (`bundle_submessages=True`), PDTs `4.0`–`4.48` & `4.32`–`4.34` read |
 | **Projections** | `regular_ll`, `reduced_ll`, `regular_gg`, `reduced_gg`, `rotated_*`, `stretched_*`, `lambert`, `laea` (`3.140`), `albers` (`3.31`), `mercator`, `transverse_mercator` (`3.12`), `polar_stereographic`, `space_view` (`3.90`), `healpix` (`3.150`), `unstructured_grid` (`3.101`), `sh` |
 
 ---

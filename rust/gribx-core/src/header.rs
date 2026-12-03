@@ -79,11 +79,21 @@ pub trait SharedBytes: Send + Sync {
     fn as_slice(&self) -> &[u8];
 }
 
+struct OwnedSharedBytes(Vec<u8>);
+
+impl SharedBytes for OwnedSharedBytes {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 enum Backing {
     Empty,
     Mmap(Mmap),
     Owned(Vec<u8>),
     Shared(Arc<dyn SharedBytes>),
+    Chunks(Vec<Arc<dyn SharedBytes>>),
 }
 
 /// Memory-mapped or owned GRIB file paired with its scanned submessage table.
@@ -91,6 +101,8 @@ pub struct GribFile {
     backing: Backing,
     submessages: Vec<SubmessageRef>,
     skipped_offsets: Vec<usize>,
+    submessage_chunks: Vec<u32>,
+    submessage_logical_offsets: Vec<usize>,
 }
 
 impl GribFile {
@@ -129,6 +141,8 @@ impl GribFile {
             backing,
             submessages,
             skipped_offsets,
+            submessage_chunks: Vec::new(),
+            submessage_logical_offsets: Vec::new(),
         })
     }
 
@@ -144,6 +158,8 @@ impl GribFile {
             backing: Backing::Owned(bytes),
             submessages,
             skipped_offsets,
+            submessage_chunks: Vec::new(),
+            submessage_logical_offsets: Vec::new(),
         }
     }
 
@@ -155,12 +171,77 @@ impl GribFile {
             backing: Backing::Shared(shared),
             submessages,
             skipped_offsets,
+            submessage_chunks: Vec::new(),
+            submessage_logical_offsets: Vec::new(),
+        }
+    }
+
+    /// Index a logical GRIB byte stream split across multiple shared chunks without
+    /// concatenating whole chunks, copying only rare messages that straddle chunk boundaries.
+    pub fn from_chunks_with_options(
+        chunks: Vec<Arc<dyn SharedBytes>>,
+        skip_corrupted: bool,
+    ) -> Self {
+        let mut chunks_storage = chunks;
+        let input_count = chunks_storage.len();
+        let (submessages, skipped_offsets, submessage_chunks, submessage_logical_offsets, stitched) = {
+            let stream = ChunkStream::new(&chunks_storage[..input_count]);
+            scan_chunks_with_mode(&stream, skip_corrupted)
+        };
+        for buf in stitched {
+            chunks_storage.push(Arc::new(OwnedSharedBytes(buf)));
+        }
+        Self {
+            backing: Backing::Chunks(chunks_storage),
+            submessages,
+            skipped_offsets,
+            submessage_chunks,
+            submessage_logical_offsets,
         }
     }
 
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         backing_bytes(&self.backing)
+    }
+
+    /// Return the backing byte slice containing submessage `index`.
+    #[inline]
+    pub fn submessage_bytes(&self, index: usize) -> &[u8] {
+        match &self.backing {
+            Backing::Chunks(chunks) => {
+                let chunk_idx = self.submessage_chunks[index] as usize;
+                chunks[chunk_idx].as_slice()
+            }
+            _ => self.as_bytes(),
+        }
+    }
+
+    /// Return the cumulative logical byte offset of submessage `index` across the full stream.
+    #[inline]
+    pub fn logical_msg_offset(&self, index: usize) -> usize {
+        if let Some(&off) = self.submessage_logical_offsets.get(index) {
+            off
+        } else {
+            self.submessages[index].msg_offset
+        }
+    }
+
+    /// Lazily read vertical coordinate coefficients (`PV`) for submessage `index` without
+    /// requiring `read_pv = true` when resolving full metadata.
+    pub fn read_submessage_pv(&self, index: usize) -> Option<Vec<f64>> {
+        let sub = self.submessages.get(index)?;
+        let data = self.submessage_bytes(index);
+        let pv = if sub.edition == 1 {
+            sub.sections[2].map(|s| read_grib1_pv(s.slice(data)))?
+        } else {
+            sub.sections[4].map(|s| read_grib2_pv(s.slice(data)))?
+        };
+        if pv.is_empty() {
+            None
+        } else {
+            Some(pv)
+        }
     }
 
     #[inline]
@@ -181,12 +262,12 @@ impl GribFile {
         prefer_local_concepts: bool,
         read_pv: bool,
     ) -> Vec<SubmessageMeta> {
-        let data = self.as_bytes();
         let mut grid_cache: HashMap<(u8, [u8; 16], usize), GridInfo> = HashMap::new();
         let mut md5_hex_cache: HashMap<[u8; 16], String> = HashMap::new();
         let mut pv_cache: HashMap<&[u8], Arc<[f64]>> = HashMap::new();
 
-        for sub in &self.submessages {
+        for (i, sub) in self.submessages.iter().enumerate() {
+            let data = self.submessage_bytes(i);
             let nv = submessage_nv(data, sub);
             grid_cache
                 .entry((sub.edition, sub.md5_grid_section, nv))
@@ -229,29 +310,35 @@ impl GribFile {
         if self.submessages.len() >= 64 {
             self.submessages
                 .par_iter()
-                .map(|sub| {
-                    extract_submessage_meta_cached(
-                        data,
+                .enumerate()
+                .map(|(i, sub)| {
+                    let mut meta = extract_submessage_meta_cached(
+                        self.submessage_bytes(i),
                         sub,
                         reg,
                         prefer_local_concepts,
                         read_pv,
                         Some(&caches),
-                    )
+                    );
+                    meta.msg_offset = self.logical_msg_offset(i);
+                    meta
                 })
                 .collect()
         } else {
             self.submessages
                 .iter()
-                .map(|sub| {
-                    extract_submessage_meta_cached(
-                        data,
+                .enumerate()
+                .map(|(i, sub)| {
+                    let mut meta = extract_submessage_meta_cached(
+                        self.submessage_bytes(i),
                         sub,
                         reg,
                         prefer_local_concepts,
                         read_pv,
                         Some(&caches),
-                    )
+                    );
+                    meta.msg_offset = self.logical_msg_offset(i);
+                    meta
                 })
                 .collect()
         }
@@ -325,6 +412,18 @@ fn backing_bytes(backing: &Backing) -> &[u8] {
         Backing::Mmap(m) => &m[..],
         Backing::Owned(v) => v.as_slice(),
         Backing::Shared(s) => s.as_slice(),
+        Backing::Chunks(chunks) => {
+            if chunks.is_empty() {
+                &[]
+            } else if chunks.len() == 1 {
+                chunks[0].as_slice()
+            } else {
+                panic!(
+                    "GribFile::as_bytes() is unsupported on multi-chunk Backing::Chunks ({} chunks); use submessage_bytes(index)",
+                    chunks.len()
+                )
+            }
+        }
     }
 }
 
@@ -428,6 +527,370 @@ pub fn scan_bytes_with_mode(data: &[u8], skip_corrupted: bool) -> (Vec<Submessag
         }
     }
     (out, skipped)
+}
+
+type ChunkScanResult = (
+    Vec<SubmessageRef>,
+    Vec<usize>,
+    Vec<u32>,
+    Vec<usize>,
+    Vec<Vec<u8>>,
+);
+
+struct ChunkStream<'a> {
+    chunks: &'a [Arc<dyn SharedBytes>],
+    chunk_starts: Vec<usize>,
+    total_len: usize,
+}
+
+impl<'a> ChunkStream<'a> {
+    fn new(chunks: &'a [Arc<dyn SharedBytes>]) -> Self {
+        let mut chunk_starts = Vec::with_capacity(chunks.len() + 1);
+        let mut acc = 0usize;
+        for c in chunks {
+            chunk_starts.push(acc);
+            acc += c.as_slice().len();
+        }
+        chunk_starts.push(acc);
+        Self {
+            chunks,
+            chunk_starts,
+            total_len: acc,
+        }
+    }
+
+    #[inline]
+    fn locate(&self, logical_pos: usize) -> Option<(usize, usize)> {
+        if logical_pos >= self.total_len {
+            return None;
+        }
+        let pp = self.chunk_starts.partition_point(|&s| s <= logical_pos);
+        let idx = pp - 1;
+        Some((idx, logical_pos - self.chunk_starts[idx]))
+    }
+
+    #[inline]
+    fn read_byte(&self, logical_pos: usize) -> Option<u8> {
+        let (idx, off) = self.locate(logical_pos)?;
+        Some(self.chunks[idx].as_slice()[off])
+    }
+
+    fn read_exact_into(&self, logical_pos: usize, dst: &mut [u8]) -> bool {
+        if logical_pos
+            .checked_add(dst.len())
+            .is_none_or(|end| end > self.total_len)
+        {
+            return false;
+        }
+        if dst.is_empty() {
+            return true;
+        }
+        let Some((mut idx, mut off)) = self.locate(logical_pos) else {
+            return false;
+        };
+        let mut written = 0usize;
+        while written < dst.len() {
+            let slice = self.chunks[idx].as_slice();
+            if off < slice.len() {
+                let take = (dst.len() - written).min(slice.len() - off);
+                dst[written..written + take].copy_from_slice(&slice[off..off + take]);
+                written += take;
+            }
+            idx += 1;
+            off = 0;
+        }
+        true
+    }
+
+    fn copy_range(&self, logical_pos: usize, len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        let ok = self.read_exact_into(logical_pos, &mut buf);
+        debug_assert!(ok);
+        buf
+    }
+
+    #[inline]
+    fn eq_4bytes(&self, logical_pos: usize, expected: &[u8; 4]) -> bool {
+        let mut tmp = [0u8; 4];
+        self.read_exact_into(logical_pos, &mut tmp) && &tmp == expected
+    }
+}
+
+fn find_grib_magic_in_chunks(stream: &ChunkStream<'_>, pos: usize) -> Option<usize> {
+    let (mut idx, mut off) = stream.locate(pos)?;
+    while idx < stream.chunks.len() {
+        let slice = stream.chunks[idx].as_slice();
+        if off < slice.len() {
+            if slice.len() - off >= 4 {
+                if let Some(rel) = find_grib_magic(&slice[off..]) {
+                    return Some(stream.chunk_starts[idx] + off + rel);
+                }
+            }
+            let tail_start = slice.len().saturating_sub(3).max(off);
+            for local_i in tail_start..slice.len() {
+                if slice[local_i] == b'G' {
+                    let cand = stream.chunk_starts[idx] + local_i;
+                    if stream.eq_4bytes(cand, b"GRIB") {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        idx += 1;
+        off = 0;
+    }
+    None
+}
+
+fn peek_grib1_total_len(stream: &ChunkStream<'_>, msg_start: usize) -> Option<usize> {
+    let mut hdr = [0u8; 3];
+    if !stream.read_exact_into(msg_start + 4, &mut hdr) {
+        return None;
+    }
+    let raw_tlen = u24_be(&hdr);
+    if (raw_tlen & 0x80_0000) == 0 {
+        return (raw_tlen >= 40
+            && msg_start
+                .checked_add(raw_tlen)
+                .is_some_and(|e| e <= stream.total_len))
+        .then_some(raw_tlen);
+    }
+
+    let mut cursor = msg_start + 8;
+    let mut sec1_hdr = [0u8; 8];
+    if !stream.read_exact_into(cursor, &mut sec1_hdr) {
+        return None;
+    }
+    let sec1_len = u24_be(&sec1_hdr[0..3]);
+    if sec1_len < 28
+        || cursor
+            .checked_add(sec1_len)
+            .is_none_or(|e| e > stream.total_len)
+    {
+        return None;
+    }
+    let flags = sec1_hdr[7];
+    let has_sec2 = (flags & 0x80) != 0;
+    let has_sec3 = (flags & 0x40) != 0;
+    cursor += sec1_len;
+
+    if has_sec2 {
+        let mut sec2_hdr = [0u8; 3];
+        if !stream.read_exact_into(cursor, &mut sec2_hdr) {
+            return None;
+        }
+        let sec2_len = u24_be(&sec2_hdr);
+        if sec2_len < 6
+            || cursor
+                .checked_add(sec2_len)
+                .is_none_or(|e| e > stream.total_len)
+        {
+            return None;
+        }
+        cursor += sec2_len;
+    }
+
+    if has_sec3 {
+        let mut sec3_hdr = [0u8; 3];
+        if !stream.read_exact_into(cursor, &mut sec3_hdr) {
+            return None;
+        }
+        let sec3_len = u24_be(&sec3_hdr);
+        if sec3_len < 6
+            || cursor
+                .checked_add(sec3_len)
+                .is_none_or(|e| e > stream.total_len)
+        {
+            return None;
+        }
+        cursor += sec3_len;
+    }
+
+    let mut sec4_hdr = [0u8; 3];
+    if !stream.read_exact_into(cursor, &mut sec4_hdr) {
+        return None;
+    }
+    let coded_sec4_len = u24_be(&sec4_hdr);
+    let actual_total = if coded_sec4_len < 120 {
+        ((raw_tlen & 0x7f_ffff) * 120)
+            .checked_sub(coded_sec4_len)?
+            .checked_add(4)?
+    } else {
+        raw_tlen
+    };
+    (actual_total >= 40
+        && msg_start
+            .checked_add(actual_total)
+            .is_some_and(|e| e <= stream.total_len))
+    .then_some(actual_total)
+}
+
+fn scan_chunks_with_mode(stream: &ChunkStream<'_>, skip_corrupted: bool) -> ChunkScanResult {
+    let mut out = Vec::new();
+    let mut skipped = Vec::new();
+    let mut submessage_chunks = Vec::new();
+    let mut submessage_logical_offsets = Vec::new();
+    let mut stitched: Vec<Vec<u8>> = Vec::new();
+    let mut gds_cache = GdsMd5Cache::new();
+    let mut last_chunk_idx: Option<usize> = None;
+    let mut pos = 0usize;
+
+    while pos + 8 <= stream.total_len {
+        let Some(msg_start) = find_grib_magic_in_chunks(stream, pos) else {
+            break;
+        };
+        if msg_start + 8 > stream.total_len {
+            break;
+        }
+        let Some(edition) = stream.read_byte(msg_start + 7) else {
+            break;
+        };
+        match edition {
+            1 => {
+                let Some(total_len) = peek_grib1_total_len(stream, msg_start) else {
+                    if skip_corrupted {
+                        skipped.push(msg_start);
+                        pos = msg_start + 4;
+                        continue;
+                    }
+                    break;
+                };
+                let (start_chunk, local_start) = stream.locate(msg_start).unwrap();
+                let chunk_slice = stream.chunks[start_chunk].as_slice();
+                if local_start + total_len <= chunk_slice.len() {
+                    if last_chunk_idx != Some(start_chunk) {
+                        gds_cache = GdsMd5Cache::new();
+                        last_chunk_idx = Some(start_chunk);
+                    }
+                    if let Some((_end, sub)) =
+                        scan_grib1_message(chunk_slice, local_start, &mut gds_cache)
+                    {
+                        pos = msg_start + sub.msg_len;
+                        out.push(sub);
+                        submessage_chunks.push(start_chunk as u32);
+                        submessage_logical_offsets.push(msg_start);
+                    } else if skip_corrupted {
+                        skipped.push(msg_start);
+                        pos = msg_start + 4;
+                    } else {
+                        break;
+                    }
+                } else if stream.eq_4bytes(msg_start + total_len - 4, b"7777") {
+                    let buf = stream.copy_range(msg_start, total_len);
+                    let mut tmp_cache = GdsMd5Cache::new();
+                    if let Some((_end, sub)) = scan_grib1_message(&buf, 0, &mut tmp_cache) {
+                        let extra_slot = (stream.chunks.len() + stitched.len()) as u32;
+                        pos = msg_start + sub.msg_len;
+                        stitched.push(buf);
+                        out.push(sub);
+                        submessage_chunks.push(extra_slot);
+                        submessage_logical_offsets.push(msg_start);
+                    } else if skip_corrupted {
+                        skipped.push(msg_start);
+                        pos = msg_start + 4;
+                    } else {
+                        break;
+                    }
+                } else if skip_corrupted {
+                    skipped.push(msg_start);
+                    pos = msg_start + 4;
+                } else {
+                    break;
+                }
+            }
+            2 => {
+                let mut len_bytes = [0u8; 8];
+                if !stream.read_exact_into(msg_start + 8, &mut len_bytes) {
+                    if skip_corrupted {
+                        skipped.push(msg_start);
+                        pos = msg_start + 4;
+                        continue;
+                    }
+                    break;
+                }
+                let total_len_opt = usize::try_from(u64_be(&len_bytes)).ok().filter(|&len| {
+                    len >= 20
+                        && msg_start
+                            .checked_add(len)
+                            .is_some_and(|e| e <= stream.total_len)
+                });
+                let Some(total_len) = total_len_opt else {
+                    if skip_corrupted {
+                        skipped.push(msg_start);
+                        pos = msg_start + 4;
+                        continue;
+                    }
+                    break;
+                };
+                let (start_chunk, local_start) = stream.locate(msg_start).unwrap();
+                let chunk_slice = stream.chunks[start_chunk].as_slice();
+                let saved_len = out.len();
+                if local_start + total_len <= chunk_slice.len() {
+                    if last_chunk_idx != Some(start_chunk) {
+                        gds_cache = GdsMd5Cache::new();
+                        last_chunk_idx = Some(start_chunk);
+                    }
+                    if scan_grib2_message(
+                        chunk_slice,
+                        local_start,
+                        total_len,
+                        &mut gds_cache,
+                        &mut out,
+                    ) {
+                        for _ in saved_len..out.len() {
+                            submessage_chunks.push(start_chunk as u32);
+                            submessage_logical_offsets.push(msg_start);
+                        }
+                        pos = msg_start + total_len;
+                    } else {
+                        out.truncate(saved_len);
+                        if skip_corrupted {
+                            skipped.push(msg_start);
+                            pos = msg_start + 4;
+                        } else {
+                            break;
+                        }
+                    }
+                } else if stream.eq_4bytes(msg_start + total_len - 4, b"7777") {
+                    let buf = stream.copy_range(msg_start, total_len);
+                    let mut tmp_cache = GdsMd5Cache::new();
+                    if scan_grib2_message(&buf, 0, total_len, &mut tmp_cache, &mut out) {
+                        let extra_slot = (stream.chunks.len() + stitched.len()) as u32;
+                        stitched.push(buf);
+                        for _ in saved_len..out.len() {
+                            submessage_chunks.push(extra_slot);
+                            submessage_logical_offsets.push(msg_start);
+                        }
+                        pos = msg_start + total_len;
+                    } else {
+                        out.truncate(saved_len);
+                        if skip_corrupted {
+                            skipped.push(msg_start);
+                            pos = msg_start + 4;
+                        } else {
+                            break;
+                        }
+                    }
+                } else if skip_corrupted {
+                    skipped.push(msg_start);
+                    pos = msg_start + 4;
+                } else {
+                    break;
+                }
+            }
+            _ => {
+                pos = msg_start + 4;
+            }
+        }
+    }
+
+    (
+        out,
+        skipped,
+        submessage_chunks,
+        submessage_logical_offsets,
+        stitched,
+    )
 }
 
 #[inline]
@@ -1391,5 +1854,408 @@ fn parse_grib2_pdt(
             });
             pos += 12;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitstream::OutputSlice;
+    use crate::decode::{
+        decode_batch_f32_file, decode_batch_f64_file, decode_grib_ranges, DecodeOptions, RangeSpec,
+    };
+
+    struct VecShared(Vec<u8>);
+
+    impl SharedBytes for VecShared {
+        fn as_slice(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    fn wrap_chunk(bytes: &[u8]) -> Arc<dyn SharedBytes> {
+        Arc::new(VecShared(bytes.to_vec()))
+    }
+
+    fn make_grib1_msg(param: u8, level: u16, vals: [u8; 4], pv_ibm: Option<&[u32]>) -> Vec<u8> {
+        let mut s1 = vec![0u8; 28];
+        s1[0..3].copy_from_slice(&28u32.to_be_bytes()[1..4]);
+        s1[3] = 128;
+        s1[4] = 98;
+        s1[5] = 1;
+        s1[6] = 255;
+        s1[7] = 0x80; // has sec2
+        s1[8] = param;
+        s1[9] = 100; // isobaricInhPa
+        s1[10..12].copy_from_slice(&level.to_be_bytes());
+        s1[12] = 24;
+        s1[13] = 1;
+        s1[14] = 1;
+        s1[24] = 21;
+
+        let pv_count = pv_ibm.map_or(0, |p| p.len());
+        let sec2_len = 32 + 4 * pv_count;
+        let mut s2 = vec![0u8; sec2_len];
+        s2[0..3].copy_from_slice(&(sec2_len as u32).to_be_bytes()[1..4]);
+        s2[3] = pv_count as u8;
+        s2[4] = if pv_count > 0 { 33 } else { 255 };
+        s2[5] = 0; // regular_ll
+        s2[6..8].copy_from_slice(&2u16.to_be_bytes());
+        s2[8..10].copy_from_slice(&2u16.to_be_bytes());
+        s2[10..13].copy_from_slice(&[0x01, 0x5f, 0x90]); // 90.0
+        s2[16] = 0x80;
+        s2[17..20].copy_from_slice(&[0x81, 0x5f, 0x90]); // -90.0
+        s2[20..23].copy_from_slice(&[0x05, 0x7e, 0x40]); // 359.0
+        s2[23..25].copy_from_slice(&1000u16.to_be_bytes());
+        s2[25..27].copy_from_slice(&1000u16.to_be_bytes());
+        if let Some(pv) = pv_ibm {
+            for (i, &w) in pv.iter().enumerate() {
+                s2[32 + 4 * i..36 + 4 * i].copy_from_slice(&w.to_be_bytes());
+            }
+        }
+
+        let sec4_len = 11 + 4;
+        let mut s4 = vec![0u8; sec4_len];
+        s4[0..3].copy_from_slice(&(sec4_len as u32).to_be_bytes()[1..4]);
+        s4[10] = 8; // 8 bpv
+        s4[11..15].copy_from_slice(&vals);
+
+        let total_len = 8 + s1.len() + s2.len() + s4.len() + 4;
+        let mut msg = Vec::with_capacity(total_len);
+        msg.extend_from_slice(b"GRIB");
+        msg.extend_from_slice(&(total_len as u32).to_be_bytes()[1..4]);
+        msg.push(1);
+        msg.extend_from_slice(&s1);
+        msg.extend_from_slice(&s2);
+        msg.extend_from_slice(&s4);
+        msg.extend_from_slice(b"7777");
+        msg
+    }
+
+    fn make_grib2_sec3_ll() -> Vec<u8> {
+        let mut s3 = vec![0u8; 72];
+        s3[0..4].copy_from_slice(&72u32.to_be_bytes());
+        s3[4] = 3;
+        s3[6..10].copy_from_slice(&4u32.to_be_bytes());
+        s3[30..34].copy_from_slice(&2u32.to_be_bytes());
+        s3[34..38].copy_from_slice(&2u32.to_be_bytes());
+        s3[54] = 0x30;
+        s3
+    }
+
+    fn make_grib2_sec4_to_7(level: u32, vals: [f64; 4], pv: Option<&[f32]>) -> Vec<u8> {
+        let nv = pv.map_or(0, |p| p.len());
+        let s4_len = 34 + 4 * nv;
+        let mut s4 = vec![0u8; s4_len];
+        s4[0..4].copy_from_slice(&(s4_len as u32).to_be_bytes());
+        s4[4] = 4;
+        s4[5..7].copy_from_slice(&(nv as u16).to_be_bytes());
+        s4[11] = 1;
+        s4[18] = 1;
+        s4[22] = 100; // isobaricInPa
+        s4[24..28].copy_from_slice(&level.to_be_bytes());
+        s4[28] = 255;
+        if let Some(p) = pv {
+            for (i, &v) in p.iter().enumerate() {
+                s4[34 + 4 * i..38 + 4 * i].copy_from_slice(&v.to_be_bytes());
+            }
+        }
+
+        let mut s5 = vec![0u8; 12];
+        s5[0..4].copy_from_slice(&12u32.to_be_bytes());
+        s5[4] = 5;
+        s5[5..9].copy_from_slice(&4u32.to_be_bytes());
+        s5[9..11].copy_from_slice(&4u16.to_be_bytes()); // Template 5.4 IEEE
+        s5[11] = 2; // 64-bit IEEE
+
+        let s6 = [0, 0, 0, 6, 6, 255];
+
+        let mut s7 = Vec::with_capacity(37);
+        s7.extend_from_slice(&37u32.to_be_bytes());
+        s7.push(7);
+        for v in vals {
+            s7.extend_from_slice(&v.to_be_bytes());
+        }
+
+        let mut out = Vec::with_capacity(s4.len() + s5.len() + s6.len() + s7.len());
+        out.extend_from_slice(&s4);
+        out.extend_from_slice(&s5);
+        out.extend_from_slice(&s6);
+        out.extend_from_slice(&s7);
+        out
+    }
+
+    fn make_grib2_msg(fields: &[(u32, [f64; 4], Option<&[f32]>)]) -> Vec<u8> {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(b"GRIB\0\0\0\x02");
+        let len_pos = msg.len();
+        msg.extend_from_slice(&0u64.to_be_bytes());
+
+        let mut s1 = vec![0u8; 21];
+        s1[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s1[4] = 1;
+        s1[5..7].copy_from_slice(&98u16.to_be_bytes());
+        s1[9] = 35;
+        s1[12..14].copy_from_slice(&2024u16.to_be_bytes());
+        s1[14] = 1;
+        s1[15] = 1;
+        msg.extend_from_slice(&s1);
+        msg.extend_from_slice(&make_grib2_sec3_ll());
+
+        for &(level, vals, pv) in fields {
+            msg.extend_from_slice(&make_grib2_sec4_to_7(level, vals, pv));
+        }
+
+        msg.extend_from_slice(b"7777");
+        let total = msg.len() as u64;
+        msg[len_pos..len_pos + 8].copy_from_slice(&total.to_be_bytes());
+        msg
+    }
+
+    fn assert_chunks_parity(
+        concat: &[u8],
+        chunks: Vec<Arc<dyn SharedBytes>>,
+        skip_corrupted: bool,
+    ) {
+        let ref_gf = GribFile::from_bytes_with_options(concat.to_vec(), skip_corrupted);
+        let chunk_gf = GribFile::from_chunks_with_options(chunks, skip_corrupted);
+
+        assert_eq!(chunk_gf.skipped_offsets(), ref_gf.skipped_offsets());
+        assert_eq!(chunk_gf.submessages().len(), ref_gf.submessages().len());
+
+        let reg = Registry::global();
+        let ref_meta = ref_gf.resolve_all_meta(reg, false, false);
+        let chunk_meta = chunk_gf.resolve_all_meta(reg, false, false);
+        assert_eq!(chunk_meta.len(), ref_meta.len());
+
+        for i in 0..ref_meta.len() {
+            assert_eq!(
+                chunk_gf.logical_msg_offset(i),
+                ref_gf.submessages()[i].msg_offset
+            );
+            assert_eq!(chunk_meta[i].msg_offset, ref_meta[i].msg_offset);
+            assert_eq!(chunk_meta[i].msg_len, ref_meta[i].msg_len);
+            assert_eq!(chunk_meta[i].sub_index, ref_meta[i].sub_index);
+            assert_eq!(
+                chunk_meta[i].resolved.short_name,
+                ref_meta[i].resolved.short_name
+            );
+            assert_eq!(chunk_meta[i].resolved.level, ref_meta[i].resolved.level);
+            assert_eq!(chunk_meta[i].md5_grid_section, ref_meta[i].md5_grid_section);
+            assert_eq!(
+                chunk_meta[i].grid.number_of_points,
+                ref_meta[i].grid.number_of_points
+            );
+
+            // Verify lazy read_submessage_pv parity even when resolve_all_meta had read_pv=false
+            assert_eq!(chunk_gf.read_submessage_pv(i), ref_gf.read_submessage_pv(i));
+
+            // Verify GribJump partial decode parity
+            let ranges = [RangeSpec { start: 1, len: 2 }];
+            let mut ref_jump = vec![0.0_f64; 2];
+            let mut chunk_jump = vec![0.0_f64; 2];
+            let mut ref_os = OutputSlice::F64(&mut ref_jump);
+            let mut chunk_os = OutputSlice::F64(&mut chunk_jump);
+            decode_grib_ranges(
+                ref_gf.as_bytes(),
+                &ref_gf.submessages()[i],
+                &ref_meta[i].grid,
+                None,
+                DecodeOptions::default(),
+                &ranges,
+                &mut ref_os,
+            )
+            .unwrap();
+            decode_grib_ranges(
+                chunk_gf.submessage_bytes(i),
+                &chunk_gf.submessages()[i],
+                &chunk_meta[i].grid,
+                None,
+                DecodeOptions::default(),
+                &ranges,
+                &mut chunk_os,
+            )
+            .unwrap();
+            assert_eq!(chunk_jump, ref_jump);
+        }
+
+        // Verify full metadata with read_pv=true
+        let ref_meta_pv = ref_gf.resolve_all_meta(reg, false, true);
+        let chunk_meta_pv = chunk_gf.resolve_all_meta(reg, false, true);
+        for i in 0..ref_meta_pv.len() {
+            assert_eq!(chunk_meta_pv[i].pv, ref_meta_pv[i].pv);
+        }
+
+        // Verify decode_batch_f64_file & decode_batch_f32_file bit-exact parity
+        if !ref_meta.is_empty() {
+            let indices: Vec<usize> = (0..ref_meta.len()).collect();
+            let ref_grids: Vec<&GridInfo> = ref_meta.iter().map(|m| &m.grid).collect();
+            let chunk_grids: Vec<&GridInfo> = chunk_meta.iter().map(|m| &m.grid).collect();
+            let stride = ref_grids[0].number_of_points;
+
+            let mut ref_f64 = vec![0.0_f64; indices.len() * stride];
+            let mut chunk_f64 = vec![0.0_f64; indices.len() * stride];
+            decode_batch_f64_file(
+                &ref_gf,
+                &indices,
+                &ref_grids,
+                stride,
+                DecodeOptions::default(),
+                &mut ref_f64,
+            )
+            .unwrap();
+            decode_batch_f64_file(
+                &chunk_gf,
+                &indices,
+                &chunk_grids,
+                stride,
+                DecodeOptions::default(),
+                &mut chunk_f64,
+            )
+            .unwrap();
+            assert_eq!(chunk_f64, ref_f64);
+
+            let mut ref_f32 = vec![0.0_f32; indices.len() * stride];
+            let mut chunk_f32 = vec![0.0_f32; indices.len() * stride];
+            decode_batch_f32_file(
+                &ref_gf,
+                &indices,
+                &ref_grids,
+                stride,
+                DecodeOptions::default(),
+                &mut ref_f32,
+            )
+            .unwrap();
+            decode_batch_f32_file(
+                &chunk_gf,
+                &indices,
+                &chunk_grids,
+                stride,
+                DecodeOptions::default(),
+                &mut chunk_f32,
+            )
+            .unwrap();
+            assert_eq!(chunk_f32, ref_f32);
+        }
+    }
+
+    #[test]
+    fn chunks_whole_and_multi_message_zero_copy() {
+        let m1 = make_grib1_msg(130, 500, [1, 2, 3, 4], Some(&[0x4110_0000, 0x4120_0000]));
+        let m2 = make_grib2_msg(&[
+            (50_000, [10.0, 20.0, 30.0, 40.0], Some(&[1.5_f32, 2.5_f32])),
+            (85_000, [5.0, 6.0, 7.0, 8.0], None),
+        ]);
+        let m3 = make_grib1_msg(130, 850, [9, 8, 7, 6], None);
+
+        let mut concat = Vec::new();
+        concat.extend_from_slice(&m1);
+        concat.extend_from_slice(&m2);
+        concat.extend_from_slice(&m3);
+
+        // Whole-message chunk + multi-message chunk
+        let mut c2 = Vec::new();
+        c2.extend_from_slice(&m2);
+        c2.extend_from_slice(&m3);
+        let chunks = vec![wrap_chunk(&m1), wrap_chunk(&c2)];
+        let chunk_gf = GribFile::from_chunks_with_options(chunks.clone(), false);
+        assert_eq!(chunk_gf.submessages().len(), 4);
+        assert_eq!(chunk_gf.submessage_chunks, vec![0, 1, 1, 1]);
+        assert_chunks_parity(&concat, chunks, false);
+
+        // Verify lazy PV values specifically
+        assert_eq!(chunk_gf.read_submessage_pv(0), Some(vec![1.0, 2.0]));
+        assert_eq!(chunk_gf.read_submessage_pv(1), Some(vec![1.5, 2.5]));
+        assert_eq!(chunk_gf.read_submessage_pv(2), None);
+        assert_eq!(chunk_gf.read_submessage_pv(3), None);
+    }
+
+    #[test]
+    fn chunks_mid_magic_mid_header_three_chunks_empty_and_1byte_splits() {
+        let m1 = make_grib1_msg(130, 500, [11, 12, 13, 14], Some(&[0x4110_0000]));
+        let m2 = make_grib2_msg(&[
+            (10_000, [1.25, -3.5, 4.5, 0.0], Some(&[0.5_f32, 1.5_f32])),
+            (20_000, [2.25, 3.5, -4.5, 8.0], None),
+        ]);
+        let m3 = make_grib2_msg(&[(30_000, [9.0, 8.0, 7.0, 6.0], None)]);
+
+        let mut concat = Vec::new();
+        concat.extend_from_slice(&m1);
+        concat.extend_from_slice(b"junk_pad");
+        concat.extend_from_slice(&m2);
+        concat.extend_from_slice(&m3);
+
+        // Split right inside m2's "GRIB" magic ("G" | "RI" | "B" + header) and span across 3 chunks + empty chunks!
+        let m2_start = m1.len() + 8;
+        let split1 = m2_start + 1; // ends with 'G'
+        let split2 = m2_start + 3; // ends with "RI"
+        let split3 = m2_start + 12; // mid-8-byte GRIB2 length
+        let split4 = m2_start + m2.len() + 10; // spans m2 end and into m3
+
+        let chunks = vec![
+            wrap_chunk(&[]),
+            wrap_chunk(&concat[..split1]),
+            wrap_chunk(&[]),
+            wrap_chunk(&concat[split1..split2]),
+            wrap_chunk(&concat[split2..split3]),
+            wrap_chunk(&concat[split3..split4]),
+            wrap_chunk(&[]),
+            wrap_chunk(&concat[split4..]),
+            wrap_chunk(&[]),
+        ];
+        assert_chunks_parity(&concat, chunks, false);
+
+        // Arbitrary 2-chunk splits at multiple offsets
+        for split in [1, 2, 3, 7, 16, m1.len() - 2, m2_start + 2, concat.len() - 1] {
+            let chunks_2 = vec![wrap_chunk(&concat[..split]), wrap_chunk(&concat[split..])];
+            assert_chunks_parity(&concat, chunks_2, false);
+        }
+
+        // Extreme 1-byte chunk splits across the entire stream
+        let one_byte_chunks: Vec<Arc<dyn SharedBytes>> =
+            concat.iter().map(|&b| wrap_chunk(&[b])).collect();
+        assert_chunks_parity(&concat, one_byte_chunks, false);
+    }
+
+    #[test]
+    fn chunks_skip_corrupted_and_as_bytes_behavior() {
+        let m1 = make_grib1_msg(130, 500, [1, 2, 3, 4], None);
+        let m2 = make_grib2_msg(&[(50_000, [1.0, 2.0, 3.0, 4.0], None)]);
+
+        let mut concat = Vec::new();
+        // Corrupted GRIB2 with wrong trailer, plus truncated GRIB2 header at end
+        concat.extend_from_slice(b"GRIB\0\0\0\x02");
+        concat.extend_from_slice(&32u64.to_be_bytes());
+        concat.extend_from_slice(&[0u8; 16]); // no "7777"
+        concat.extend_from_slice(&m1);
+        concat.extend_from_slice(b"GRIB\0\0\0\x01");
+        concat.extend_from_slice(&[0u8; 40]); // corrupted GRIB1
+        concat.extend_from_slice(&m2);
+        concat.extend_from_slice(b"GRIB\0\0\0\x02\0\0"); // truncated GRIB2 (<16 bytes)
+
+        let split1 = 10; // mid-corrupted header
+        let split2 = 32 + m1.len() / 2; // mid-m1
+        let split3 = concat.len() - 5; // mid-truncated tail
+        let chunks = vec![
+            wrap_chunk(&concat[..split1]),
+            wrap_chunk(&concat[split1..split2]),
+            wrap_chunk(&concat[split2..split3]),
+            wrap_chunk(&concat[split3..]),
+        ];
+        assert_chunks_parity(&concat, chunks, true);
+
+        // Empty and single-chunk as_bytes() work; multi-chunk as_bytes() panics
+        let empty_gf = GribFile::from_chunks_with_options(Vec::new(), false);
+        assert_eq!(empty_gf.as_bytes(), &[]);
+
+        let single_gf = GribFile::from_chunks_with_options(vec![wrap_chunk(&m1)], false);
+        assert_eq!(single_gf.as_bytes(), m1.as_slice());
+
+        let multi_gf =
+            GribFile::from_chunks_with_options(vec![wrap_chunk(&m1), wrap_chunk(&m2)], false);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = multi_gf.as_bytes();
+        }));
+        assert!(panicked.is_err());
     }
 }

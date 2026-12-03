@@ -196,12 +196,14 @@ def test_pure_error_guards_and_corrupted_recovery(tmp_path):
         rtol=0.0,
     )
 
-    # Pitfall #6: JPEG2000 bpv=25 must raise PrecisionLimitError
-    sec5_j2k_25 = struct.pack(">fhhBBB", 0.0, 0, 0, 25, 0, 0)
-    msg_j2k_25 = _build_grib2_message(40, sec5_j2k_25, b"\xff\x4f\xff\x51")
-    idx_j2k = gribx.GribIndex.from_bytes(msg_j2k_25)
-    with pytest.raises(gribx.PrecisionLimitError):
+    # Precision guard: JPEG2000 bpv=33 (>32) must raise PrecisionLimitError
+    sec5_j2k_33 = struct.pack(">fhhBBB", 0.0, 0, 0, 33, 0, 0)
+    msg_j2k_33 = _build_grib2_message(40, sec5_j2k_33, b"\xff\x4f\xff\x51")
+    idx_j2k = gribx.GribIndex.from_bytes(msg_j2k_33)
+    with pytest.raises(gribx.PrecisionLimitError) as exc_info:
         idx_j2k.decode_one(0)
+    assert exc_info.value.bits_per_value == 33
+    assert exc_info.value.max_supported == 32
 
     # Unsupported DRT 53 must raise UnsupportedPackingError
     msg_53 = _build_grib2_message(53, b"\x00" * 4, b"\x00" * 8)

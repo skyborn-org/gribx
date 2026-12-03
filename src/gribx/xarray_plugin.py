@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import os
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -17,6 +17,131 @@ from . import hypercube
 sys.dont_write_bytecode = True
 
 _GRIB_EXTENSIONS = {".grib", ".grib2", ".grb", ".grb2"}
+
+
+def compute_preferred_chunks(
+    dims: tuple[str, ...],
+    shape: tuple[int, ...],
+    geo_ndim: int,
+) -> dict[str, int]:
+    """Return GRIB-message-aligned preferred chunks (1 per leading slice, full horizontal field)."""
+    if len(dims) != len(shape):
+        raise ValueError(f"dims {dims!r} and shape {shape!r} must have the same length")
+    n_lead = max(0, len(dims) - max(0, int(geo_ndim)))
+    preferred: dict[str, int] = {}
+    for i, (dim, size) in enumerate(zip(dims, shape)):
+        preferred[dim] = 1 if i < n_lead else int(size)
+    return preferred
+
+
+def _prune_preferred_chunks(ds: xr.Dataset) -> None:
+    """Drop squeezed dimensions from ``encoding['preferred_chunks']`` so keys match ``var.dims``."""
+    for var in ds._variables.values():
+        pref = var.encoding.get("preferred_chunks")
+        if isinstance(pref, Mapping):
+            var.encoding["preferred_chunks"] = {
+                d: pref[d] for d in var.dims if d in pref
+            }
+
+
+def apply_preferred_chunks(ds: xr.Dataset, chunks: Any) -> xr.Dataset:
+    """Chunk ``ds`` while honoring GRIB-message-aligned ``encoding['preferred_chunks']``."""
+    if chunks is None:
+        return ds
+    if not isinstance(chunks, (int, Mapping)) and chunks != "auto":
+        raise ValueError(
+            f"chunks must be an int, dict, 'auto', or None. Instead found {chunks!r}."
+        )
+
+    import dask.array as da
+
+    per_var_chunks: dict[str, dict[str, tuple[int, ...]]] = {}
+    merged_dim_chunks: dict[str, Any] = {}
+    consistent = True
+
+    for name, var in ds._variables.items():
+        pref = var.encoding.get("preferred_chunks")
+        if not isinstance(pref, Mapping) or not pref:
+            continue
+        dims = var.dims
+        shape = var.shape
+        if len(dims) != len(shape):
+            continue
+        preferred_chunk_shape = tuple(
+            max(1, int(pref.get(d, s))) if s > 0 else 0
+            for d, s in zip(dims, shape)
+        )
+
+        if chunks == {}:
+            req_shape: tuple[Any, ...] = preferred_chunk_shape
+        elif chunks == "auto":
+            req_list: list[Any] = []
+            for d, s, p in zip(dims, shape, preferred_chunk_shape):
+                if s > 1 and p == s:
+                    req_list.append(s)
+                else:
+                    req_list.append("auto")
+            req_shape = tuple(req_list)
+        elif isinstance(chunks, Mapping):
+            req_list = []
+            for d, s, p in zip(dims, shape, preferred_chunk_shape):
+                if d in chunks:
+                    val = chunks[d]
+                    req_list.append(p if val is None else val)
+                else:
+                    req_list.append(p)
+            req_shape = tuple(req_list)
+        else:
+            c_int = int(chunks)
+            req_list = []
+            for d, s, p in zip(dims, shape, preferred_chunk_shape):
+                if c_int == -1:
+                    req_list.append(s)
+                elif s > 1 and p == s:
+                    req_list.append(s)
+                else:
+                    req_list.append(c_int)
+            req_shape = tuple(req_list)
+
+        resolved_tuple = da.core.normalize_chunks(
+            req_shape,
+            shape=shape,
+            dtype=var.dtype,
+            previous_chunks=preferred_chunk_shape,
+        )
+        var_chunk_map = dict(zip(dims, resolved_tuple))
+        per_var_chunks[name] = var_chunk_map
+        for d, c_tup in var_chunk_map.items():
+            prev = merged_dim_chunks.get(d)
+            if prev is None:
+                merged_dim_chunks[d] = c_tup
+            elif prev != c_tup:
+                consistent = False
+
+    close_fn = ds._close
+    if not per_var_chunks:
+        out = ds.chunk(chunks)
+        if close_fn is not None:
+            out.set_close(close_fn)
+        return out
+
+    if consistent:
+        if isinstance(chunks, Mapping):
+            for d, val in chunks.items():
+                if d in ds.dims and d not in merged_dim_chunks:
+                    merged_dim_chunks[d] = val
+        out = ds.chunk(merged_dim_chunks)
+        if close_fn is not None:
+            out.set_close(close_fn)
+        return out
+
+    new_vars = dict(ds._variables)
+    for name, var_chunk_map in per_var_chunks.items():
+        new_vars[name] = new_vars[name].chunk(var_chunk_map)
+    out = ds._replace(new_vars)
+    if close_fn is not None:
+        out.set_close(close_fn)
+    return out
 
 
 class GribxBackendArray(BackendArray):
@@ -31,6 +156,19 @@ class GribxBackendArray(BackendArray):
         self.shape = array.shape
         self.dtype = array.dtype
         self.array = array
+
+    def __getstate__(self) -> tuple[hypercube.GribxOnDiskArray, tuple[int, ...], np.dtype[Any]]:
+        return (self.array, self.shape, self.dtype)
+
+    def __setstate__(
+        self,
+        state: tuple[hypercube.GribxOnDiskArray, tuple[int, ...], np.dtype[Any]],
+    ) -> None:
+        array, shape, dtype = state
+        self.datastore = None  # type: ignore[assignment]
+        self.array = array
+        self.shape = shape
+        self.dtype = dtype
 
     def __getitem__(
         self,
@@ -121,7 +259,20 @@ class GribxDataStore(AbstractDataStore):
             data = xr.core.indexing.LazilyIndexedArray(wrapped_array)
         encoding = self.ds.encoding.copy()
         encoding["original_shape"] = var.data.shape
+        if isinstance(var.data, hypercube.GribxOnDiskArray):
+            encoding["preferred_chunks"] = compute_preferred_chunks(
+                var.dimensions,
+                var.data.shape,
+                var.data.geo_ndim,
+            )
         return xr.Variable(var.dimensions, data, var.attributes.copy(), encoding)
+
+    def __getstate__(self) -> tuple[None]:
+        return (None,)
+
+    def __setstate__(self, state: tuple[None]) -> None:
+        _ = state
+        self.ds = None
 
     def get_variables(self) -> xr.core.utils.FrozenDict[Any, Any]:
         assert self.ds is not None
@@ -312,7 +463,16 @@ def open_dataset(path: Any, **kwargs: Any) -> xr.Dataset:
     if "engine" in kwargs and kwargs["engine"] not in ("gribx", GribxBackendEntrypoint):
         raise ValueError("only engine=='gribx' is supported")
     # Pass the BackendEntrypoint class directly to bypass xarray's full entry_points() scan.
+    kwargs = dict(kwargs)
     kwargs["engine"] = GribxBackendEntrypoint
+    chunks = kwargs.get("chunks")
+    if chunks is not None and not any(
+        k in kwargs
+        for k in ("chunked_array_type", "overwrite_encoded_chunks", "inline_array", "from_array_kwargs")
+    ):
+        chunks = kwargs.pop("chunks")
+        ds = xr.open_dataset(path, **kwargs)
+        return apply_preferred_chunks(ds, chunks)
     return xr.open_dataset(path, **kwargs)
 
 
@@ -422,6 +582,13 @@ def open_datasets(
         definitions_path=definitions_path,
         cache_index=cache_index,
     )
+    source_spec = hypercube._build_source_spec(
+        path,
+        read_keys=read_keys,
+        errors=errors,
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
+    )
     index_keys = [
         k
         for k in hypercube.compute_index_keys(time_dims, extra_coords, base_fbk)
@@ -432,6 +599,7 @@ def open_datasets(
         source_label,
         index_keys,
         filter_by_keys=base_fbk,
+        source_spec=source_spec,
     )
 
     raw_datasets: list[xr.Dataset] = []
@@ -463,7 +631,9 @@ def open_datasets(
             compat="no_conflicts",
         ):
             out = ds.squeeze() if squeeze else ds
+            if squeeze:
+                _prune_preferred_chunks(out)
             if chunks is not None:
-                out = out.chunk(chunks)
+                out = apply_preferred_chunks(out, chunks)
             merged.append(out)
     return merged

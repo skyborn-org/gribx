@@ -157,7 +157,8 @@ impl<'a> Iterator for SubBytePngIter<'a> {
     }
 }
 
-/// Decode GRIB2 Template `5.40` (JPEG2000 Code Stream Format) via `hayro-jpeg2000`.
+/// Decode GRIB2 Template `5.40` (JPEG2000 Code Stream Format) via `hayro-jpeg2000`
+/// for `<= 24`-bit codestreams and pure-Rust `crate::j2k` for `25..=32`-bit precision.
 pub fn decode_grib2_jpeg2000(
     tpl: &[u8],
     payload: &[u8],
@@ -179,12 +180,10 @@ pub fn decode_grib2_jpeg2000(
     let dec_scale = signed2(&tpl[6..8]) as i32;
     let bpv = tpl[8];
 
-    // CRITICAL Pitfall #6 guard: hayro-jpeg2000 exposes samples as f32 (24-bit integer precision).
-    // Never truncate >24-bit fields; reject immediately so callers can opt into fallback.
-    if bpv > 24 {
+    if bpv > 32 {
         return Err(DecodeError::PrecisionLimitExceeded {
             bits_per_value: bpv,
-            max_supported: 24,
+            max_supported: 32,
             msg_offset: sub.msg_offset,
             msg_len: sub.msg_len,
             sub_index: sub.sub_index,
@@ -210,62 +209,98 @@ pub fn decode_grib2_jpeg2000(
         return fill_constant_or_missing(n_points, missing_value, None, missing_value, out);
     }
 
-    let settings = DecodeSettings {
-        resolve_palette_indices: false,
-        strict: false,
-        target_resolution: None,
-    };
-    let image = Image::new(payload, &settings).map_err(|e| DecodeError::InvalidData {
-        msg: format!("JPEG2000 header parse error: {e:?}"),
-    })?;
-    let mut ctx = DecoderContext::default();
-    let decoded = image
-        .decode(&mut ctx)
-        .map_err(|e| DecodeError::InvalidData {
-            msg: format!("JPEG2000 codestream decode error: {e:?}"),
+    let s = codes_pow2(bin_scale);
+    let d = codes_pow10(-dec_scale as i64);
+
+    if bpv <= 24 {
+        let settings = DecodeSettings {
+            resolve_palette_indices: false,
+            strict: false,
+            target_resolution: None,
+        };
+        let image = Image::new(payload, &settings).map_err(|e| DecodeError::InvalidData {
+            msg: format!("JPEG2000 header parse error: {e:?}"),
         })?;
-    let components = decoded.components();
-    if components.len() != 1 {
-        return Err(DecodeError::InvalidData {
-            msg: format!(
-                "GRIB2 JPEG2000 expected 1 component, got {}",
-                components.len()
-            ),
-        });
+        let mut ctx = DecoderContext::default();
+        let decoded = image
+            .decode(&mut ctx)
+            .map_err(|e| DecodeError::InvalidData {
+                msg: format!("JPEG2000 codestream decode error: {e:?}"),
+            })?;
+        let components = decoded.components();
+        if components.len() != 1 {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "GRIB2 JPEG2000 expected 1 component, got {}",
+                    components.len()
+                ),
+            });
+        }
+        let comp = &components[0];
+        let comp_depth = comp.bit_depth();
+        if comp_depth > 32 {
+            return Err(DecodeError::PrecisionLimitExceeded {
+                bits_per_value: comp_depth,
+                max_supported: 32,
+                msg_offset: sub.msg_offset,
+                msg_len: sub.msg_len,
+                sub_index: sub.sub_index,
+            });
+        }
+        if comp_depth <= 24 {
+            let samples = comp.samples();
+            if samples.len() < n_vals {
+                return Err(DecodeError::InvalidData {
+                    msg: format!(
+                        "JPEG2000 decoded {} samples, expected at least {n_vals}",
+                        samples.len()
+                    ),
+                });
+            }
+
+            let max_val = if comp_depth == 0 {
+                0i64
+            } else {
+                ((1u64 << comp_depth) - 1) as i64
+            };
+
+            let raw_iter = samples[..n_vals]
+                .iter()
+                .map(|&v| (v.round() as i64).clamp(0, max_val) as f64);
+
+            return write_scaled_samples(
+                raw_iter,
+                n_points,
+                ref_val,
+                s,
+                d,
+                bitmap,
+                missing_value,
+                out,
+            );
+        }
     }
-    let comp = &components[0];
-    let comp_depth = comp.bit_depth();
-    if comp_depth > 24 {
+
+    // High-precision pure-Rust J2K path (`25..=32`-bit, zero f32 truncation).
+    let decoded = crate::j2k::decode_j2k_u32(payload)?;
+    if decoded.bit_depth > 32 {
         return Err(DecodeError::PrecisionLimitExceeded {
-            bits_per_value: comp_depth,
-            max_supported: 24,
+            bits_per_value: decoded.bit_depth,
+            max_supported: 32,
             msg_offset: sub.msg_offset,
             msg_len: sub.msg_len,
             sub_index: sub.sub_index,
         });
     }
-    let samples = comp.samples();
-    if samples.len() < n_vals {
+    if decoded.samples.len() < n_vals {
         return Err(DecodeError::InvalidData {
             msg: format!(
                 "JPEG2000 decoded {} samples, expected at least {n_vals}",
-                samples.len()
+                decoded.samples.len()
             ),
         });
     }
-
-    let s = codes_pow2(bin_scale);
-    let d = codes_pow10(-dec_scale as i64);
-    let max_val = if comp_depth == 0 {
-        0i64
-    } else {
-        ((1u64 << comp_depth) - 1) as i64
-    };
-
-    let raw_iter = samples[..n_vals]
-        .iter()
-        .map(|&v| (v.round() as i64).clamp(0, max_val) as f64);
-
+    let raw_iter = decoded.samples[..n_vals].iter().map(|&v| v as f64);
     write_scaled_samples(
         raw_iter,
         n_points,
@@ -533,9 +568,9 @@ mod tests {
     }
 
     #[test]
-    fn jpeg2000_rejects_bpv_over_24() {
+    fn jpeg2000_rejects_bpv_over_32() {
         let mut tpl = vec![0u8; 12];
-        tpl[8] = 25;
+        tpl[8] = 33;
         let mut out = vec![0.0_f64; 4];
         let mut os = OutputSlice::F64(&mut out);
         let err = decode_grib2_jpeg2000(
@@ -551,11 +586,190 @@ mod tests {
         assert!(matches!(
             err,
             DecodeError::PrecisionLimitExceeded {
-                bits_per_value: 25,
-                max_supported: 24,
+                bits_per_value: 33,
+                max_supported: 32,
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn jpeg2000_lossless_and_hayro_cross_decode_all_depths() {
+        for bpv in [1u8, 8, 12, 16, 24, 25, 28, 31, 32] {
+            let w = 23usize;
+            let h = 19usize;
+            let max_val = if bpv == 32 {
+                u32::MAX as u64
+            } else {
+                (1u64 << bpv) - 1
+            };
+            let samples: Vec<u32> = (0..(w * h))
+                .map(|i| {
+                    let frac = ((i * 131 + 17) % (w * h)) as u64;
+                    ((frac * max_val) / ((w * h) as u64 - 1)) as u32
+                })
+                .collect();
+
+            let j2k = crate::j2k::encode_j2k_u32(&samples, w, h, bpv, false, 255).unwrap();
+
+            // Pure-Rust decoder round-trip must be bit-exact for all depths 1..=32.
+            let dec = crate::j2k::decode_j2k_u32(&j2k).unwrap();
+            assert_eq!(dec.width, w);
+            assert_eq!(dec.height, h);
+            assert_eq!(dec.bit_depth, bpv);
+            assert_eq!(dec.samples, samples, "pure-Rust J2K mismatch at bpv={bpv}");
+
+            // Cross-decode via hayro-jpeg2000 for bpv <= 24.
+            if bpv <= 24 {
+                let settings = DecodeSettings {
+                    resolve_palette_indices: false,
+                    strict: true,
+                    target_resolution: None,
+                };
+                let image = Image::new(&j2k, &settings).unwrap();
+                let mut ctx = DecoderContext::default();
+                let hayro_dec = image.decode(&mut ctx).unwrap();
+                let h_samples = hayro_dec.components()[0].samples();
+                for (i, (&orig, &got)) in samples.iter().zip(h_samples.iter()).enumerate() {
+                    assert_eq!(
+                        got.round() as u32,
+                        orig,
+                        "hayro cross-decode mismatch at bpv={bpv} idx={i}"
+                    );
+                }
+            }
+
+            // Full GRIB2 5.40 template decode path (including >24-bit without f32 truncation).
+            let mut tpl = vec![0u8; 12];
+            tpl[8] = bpv;
+            let mut out = vec![0.0_f64; w * h];
+            let mut os = OutputSlice::F64(&mut out);
+            decode_grib2_jpeg2000(&tpl, &j2k, &dummy_sub(), w * h, None, f64::NAN, &mut os)
+                .unwrap();
+            for (i, (&orig, &got)) in samples.iter().zip(out.iter()).enumerate() {
+                assert_eq!(
+                    got as u32, orig,
+                    "decode_grib2_jpeg2000 mismatch at bpv={bpv} idx={i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg2000_1d_strip_lossy_and_multi_codeblock_200x200() {
+        // 1D strip (bitmap packing layout N x 1)
+        let strip: Vec<u32> = (0..137).map(|i| ((i * 73) % 4096) as u32).collect();
+        let j2k_strip = crate::j2k::encode_j2k_u32(&strip, 137, 1, 12, false, 255).unwrap();
+        let dec_strip = crate::j2k::decode_j2k_u32(&j2k_strip).unwrap();
+        assert_eq!(dec_strip.samples, strip);
+        let settings = DecodeSettings::default();
+        let img_strip = Image::new(&j2k_strip, &settings).unwrap();
+        let mut ctx = DecoderContext::default();
+        let h_strip = img_strip.decode(&mut ctx).unwrap();
+        for (i, (&a, &b)) in strip
+            .iter()
+            .zip(h_strip.components()[0].samples().iter())
+            .enumerate()
+        {
+            assert_eq!(b.round() as u32, a, "1D strip hayro mismatch at {i}");
+        }
+
+        // Multi-codeblock 200x200 lossless + lossy (target_ratio = 8)
+        let w = 200usize;
+        let h = 200usize;
+        let smooth: Vec<u32> = (0..w * h)
+            .map(|idx| {
+                let y = idx / w;
+                let x = idx % w;
+                let v = ((x as f64 / 20.0).sin() + (y as f64 / 25.0).cos() + 2.0) * 15000.0;
+                v.round() as u32
+            })
+            .collect();
+
+        // Lossless 200x200
+        let j2k_ll = crate::j2k::encode_j2k_u32(&smooth, w, h, 16, false, 255).unwrap();
+        let dec_ll = crate::j2k::decode_j2k_u32(&j2k_ll).unwrap();
+        assert_eq!(dec_ll.samples, smooth);
+        let img_ll = Image::new(&j2k_ll, &settings).unwrap();
+        let h_ll = img_ll.decode(&mut ctx).unwrap();
+        for (i, (&a, &b)) in smooth
+            .iter()
+            .zip(h_ll.components()[0].samples().iter())
+            .enumerate()
+        {
+            assert_eq!(
+                b.round() as u32,
+                a,
+                "200x200 lossless hayro mismatch at {i}"
+            );
+        }
+
+        // Lossy 200x200 at ratio 8
+        let j2k_lossy = crate::j2k::encode_j2k_u32(&smooth, w, h, 16, true, 8).unwrap();
+        let raw_bytes = (w * h * 16) / 8;
+        assert!(
+            j2k_lossy.len() <= raw_bytes / 6,
+            "lossy size {} not compressed enough vs raw {}",
+            j2k_lossy.len(),
+            raw_bytes
+        );
+        let dec_lossy = crate::j2k::decode_j2k_u32(&j2k_lossy).unwrap();
+        let img_lossy = Image::new(&j2k_lossy, &settings).unwrap();
+        let h_lossy = img_lossy.decode(&mut ctx).unwrap();
+        let mut max_err = 0i64;
+        for (i, (&a, &b)) in smooth.iter().zip(dec_lossy.samples.iter()).enumerate() {
+            max_err = max_err.max((a as i64 - b as i64).abs());
+            let hb = h_lossy.components()[0].samples()[i].round() as i64;
+            assert!(
+                (b as i64 - hb).abs() <= 4,
+                "pure-Rust vs hayro lossy divergence at {i}: {b} vs {hb}"
+            );
+        }
+        assert!(max_err < 1000, "lossy max_err too high: {max_err}");
+
+        // Large 1D strips crossing multiple 2^15=32768 precincts (e.g. 181x360 bitmap = 61,960 pts)
+        for &(len, bpv) in &[
+            (40_000usize, 16u8),
+            (61_960, 8),
+            (61_960, 16),
+            (61_960, 24),
+            (61_960, 25),
+            (61_960, 32),
+            (65_536, 16),
+            (65_536, 25),
+        ] {
+            let max_v = if bpv == 32 {
+                u32::MAX as u64
+            } else {
+                (1u64 << bpv) - 1
+            };
+            let large_strip: Vec<u32> = (0..len)
+                .map(|i| (((i as u64 * 2654435761) ^ (i as u64 >> 3)) & max_v) as u32)
+                .collect();
+            let j2k_large =
+                crate::j2k::encode_j2k_u32(&large_strip, len, 1, bpv, false, 255).unwrap();
+            let dec_large = crate::j2k::decode_j2k_u32(&j2k_large).unwrap();
+            assert_eq!(
+                dec_large.samples, large_strip,
+                "large 1D strip pure-Rust mismatch len={len} bpv={bpv}"
+            );
+            if bpv <= 24 {
+                let mut h_ctx = DecoderContext::default();
+                let img_large = Image::new(&j2k_large, &settings).unwrap();
+                let h_large = img_large.decode(&mut h_ctx).unwrap();
+                for (i, (&a, &b)) in large_strip
+                    .iter()
+                    .zip(h_large.components()[0].samples().iter())
+                    .enumerate()
+                {
+                    assert_eq!(
+                        b.round() as u32,
+                        a,
+                        "large 1D strip hayro mismatch len={len} bpv={bpv} idx={i}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -9,16 +9,18 @@ pub mod filter;
 pub mod grid;
 pub mod header;
 pub mod healpix;
+pub mod j2k;
 pub mod pdt_ext;
 pub mod projections;
 pub mod remote_index;
 
 pub use bitstream::OutputSlice;
 pub use decode::{
-    build_jump_plan, decode_batch_f32, decode_batch_f32_managed, decode_batch_f64,
-    decode_batch_f64_managed, decode_complex_ranges, decode_grib_ranges, decode_submessage,
-    decode_submessage_sliced_payload, plan_submessage_byte_ranges, BitmapJumpIndex, CcsdsRsiIndex,
-    ComplexGroupIndex, DecodeOptions, JumpPlan, RangeSpec, SubmessageByteRange,
+    build_jump_plan, decode_batch_f32, decode_batch_f32_file, decode_batch_f32_managed,
+    decode_batch_f64, decode_batch_f64_file, decode_batch_f64_managed, decode_complex_ranges,
+    decode_grib_ranges, decode_submessage, decode_submessage_sliced_payload,
+    plan_submessage_byte_ranges, BitmapJumpIndex, CcsdsRsiIndex, ComplexGroupIndex, DecodeOptions,
+    JumpPlan, RangeSpec, SubmessageByteRange,
 };
 pub use encode::{
     append_ccsds_sections_5_6_7, append_complex_sections_5_6_7, append_log_simple_sections_5_6_7,
@@ -45,7 +47,10 @@ pub use filter::{
     RepackConfig, ResolvedKeyId, ScanResult, ScannedMessage, SetValue, StepKey, Stmt, SwitchVal,
     SymId, WhereClause,
 };
-pub use grid::{build_grid_coordinates, gaussian_latitudes, GridCoordinates, GridInfo};
+pub use grid::{
+    build_grid_coordinates, gaussian_latitudes, grid_family_and_name, is_octahedral_pl,
+    vertical_coordinate_system_and_units, GridCoordinates, GridInfo,
+};
 pub use header::{
     extract_submessage_grid, extract_submessage_meta, probe_bytes, probe_file, scan_bytes,
     scan_bytes_with_mode, GribFile, SectionSpan, SharedBytes, SubmessageMeta, SubmessageRef,

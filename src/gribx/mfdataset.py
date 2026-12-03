@@ -15,7 +15,14 @@ from xarray.backends.common import BackendArray
 
 from . import _gribx_rs
 from .hypercube import GribxOnDiskArray, defs_list_or_none
-from .xarray_plugin import GribxBackendArray, GribxDataStore, _decode_store_to_dataset
+from .xarray_plugin import (
+    GribxBackendArray,
+    GribxDataStore,
+    _decode_store_to_dataset,
+    _prune_preferred_chunks,
+    apply_preferred_chunks,
+    compute_preferred_chunks,
+)
 
 sys.dont_write_bytecode = True
 
@@ -52,6 +59,22 @@ class GribxMultiFileArray(BackendArray):
         base_shape = list(self.arrays[0].shape)
         base_shape[concat_axis] = total
         self.shape = tuple(base_shape)
+
+    def __getstate__(
+        self,
+    ) -> tuple[list[GribxOnDiskArray], int, str, list[int], tuple[int, ...]]:
+        return (self.arrays, self.concat_axis, self.dtype.str, self._offsets, self.shape)
+
+    def __setstate__(
+        self,
+        state: tuple[list[GribxOnDiskArray], int, str, list[int], tuple[int, ...]],
+    ) -> None:
+        arrays, concat_axis, dtype_str, offsets, shape = state
+        self.arrays = arrays
+        self.concat_axis = concat_axis
+        self.dtype = np.dtype(dtype_str)
+        self._offsets = offsets
+        self.shape = shape
 
     def __getitem__(self, key: xr.core.indexing.ExplicitIndexer) -> np.ndarray:
         return xr.core.indexing.explicit_indexing_adapter(
@@ -302,11 +325,17 @@ def _combine_lazy_mfdataset(
     for vname in var_names:
         ref_var = ordered[0]._variables[vname]
         if cdim not in ref_var.dims:
+            enc = dict(ref_var.encoding)
+            ondisk = _unwrap_gribx_ondisk_array(ref_var._data)
+            if ondisk is not None:
+                enc["preferred_chunks"] = compute_preferred_chunks(
+                    ref_var.dims, ref_var.shape, ondisk.geo_ndim
+                )
             combined[vname] = xr.Variable(
                 ref_var.dims,
                 ref_var._data,
                 dict(ref_var.attrs),
-                dict(ref_var.encoding),
+                enc,
             )
             continue
         concat_axis = ref_var.dims.index(cdim)
@@ -319,6 +348,9 @@ def _combine_lazy_mfdataset(
         lazy_data = xr.core.indexing.LazilyIndexedArray(mf_arr)
         enc = dict(ref_var.encoding)
         enc["original_shape"] = mf_arr.shape
+        enc["preferred_chunks"] = compute_preferred_chunks(
+            ref_var.dims, mf_arr.shape, sub_arrays[0].geo_ndim
+        )
         combined[vname] = xr.Variable(
             ref_var.dims,
             lazy_data,
@@ -349,6 +381,27 @@ def _resolve_paths(paths: str | os.PathLike[str] | Iterable[str | os.PathLike[st
         if not os.path.exists(p):
             raise FileNotFoundError(f"GRIB file not found: {p!r}")
     return resolved
+
+
+class _MultiFileCloser:
+    """Picklable close callback for ``open_mfdataset`` that drops driver handles on serialize."""
+
+    def __init__(self, datasets: Sequence[xr.Dataset]) -> None:
+        self._datasets: tuple[xr.Dataset, ...] = tuple(datasets)
+
+    def __call__(self) -> None:
+        for ds_item in self._datasets:
+            try:
+                ds_item.close()
+            except Exception:
+                pass
+
+    def __getstate__(self) -> tuple[None]:
+        return (None,)
+
+    def __setstate__(self, state: tuple[None]) -> None:
+        _ = state
+        self._datasets = ()
 
 
 def open_mfdataset(
@@ -476,9 +529,6 @@ def open_mfdataset(
                         f"unsupported combine mode {combine!r}, expected 'by_coords', 'nested', or 'concat'"
                     )
 
-        if chunks is not None:
-            combined = combined.chunk(chunks)
-
         if user_squeeze:
             squeeze_dims = [
                 d
@@ -487,15 +537,12 @@ def open_mfdataset(
             ]
             if squeeze_dims:
                 combined = combined.squeeze(dim=squeeze_dims, drop=False)
-        if len(datasets) > 1:
-            def _close_all() -> None:
-                for ds_item in datasets:
-                    try:
-                        ds_item.close()
-                    except Exception:
-                        pass
+                _prune_preferred_chunks(combined)
 
-            combined.set_close(_close_all)
+        if chunks is not None:
+            combined = apply_preferred_chunks(combined, chunks)
+        if len(datasets) > 1:
+            combined.set_close(_MultiFileCloser(datasets))
         return combined
     except Exception:
         for ds in datasets:

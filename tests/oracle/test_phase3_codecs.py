@@ -86,12 +86,13 @@ def test_jpeg2000_5_40_matrix_and_precision_guard():
     pytest.importorskip("eccodes")
     import gribx
 
-    # 8, 12, 16, 24-bit + constant + bitmap
+    # 8, 12, 16, 24, 25-bit + constant + bitmap
     cases = [
         {"bpv": 8, "constant": False, "with_bitmap": False},
         {"bpv": 12, "constant": False, "with_bitmap": False},
         {"bpv": 16, "constant": False, "with_bitmap": False},
         {"bpv": 24, "constant": False, "with_bitmap": False},
+        {"bpv": 25, "constant": False, "with_bitmap": False},
         {"bpv": 16, "constant": False, "with_bitmap": True},
         {"bpv": 0, "constant": True, "with_bitmap": False},
         {"bpv": 0, "constant": True, "with_bitmap": True},
@@ -104,22 +105,28 @@ def test_jpeg2000_5_40_matrix_and_precision_guard():
         max_abs = float(np.max(np.abs(gx_vals - ec_vals)))
         assert max_abs <= 1e-12, f"grid_jpeg {kw} max_abs={max_abs}"
 
-    # Pitfall #6 guard: >24-bit JPEG2000 must raise PrecisionLimitError, never truncate
+    # Precision guard: >32-bit JPEG2000 must raise PrecisionLimitError, never truncate
     raw_25 = _repack_grib2("regular_ll_sfc_grib2", "grid_jpeg", bpv=25)
-    idx_25 = gribx.GribIndex.from_bytes(raw_25)
-    meta_25 = idx_25.metadata()[0]
-    assert meta_25["bitsPerValue"] == 25
+    sec5_pos = raw_25.find(b"\x00\x00\x00\x17\x05")
+    assert sec5_pos != -1
+    raw_33 = bytearray(raw_25)
+    raw_33[sec5_pos + 19] = 33
+    idx_33 = gribx.GribIndex.from_bytes(bytes(raw_33))
+    meta_33 = idx_33.metadata()[0]
+    assert meta_33["bitsPerValue"] == 33
     with pytest.raises(gribx.PrecisionLimitError) as exc_info:
-        idx_25.decode_one(0, dtype="float64")
-    assert exc_info.value.bits_per_value == 25
-    assert exc_info.value.max_supported == 24
-    assert exc_info.value.msg_offset == meta_25["msgOffset"]
-    assert exc_info.value.msg_len == meta_25["msgLen"]
-    assert exc_info.value.sub_index == meta_25["subIndex"]
+        idx_33.decode_one(0, dtype="float64")
+    assert exc_info.value.bits_per_value == 33
+    assert exc_info.value.max_supported == 32
+    assert exc_info.value.msg_offset == meta_33["msgOffset"]
+    assert exc_info.value.msg_len == meta_33["msgLen"]
+    assert exc_info.value.sub_index == meta_33["subIndex"]
 
-    # Opt-in eccodes fallback recovers >24-bit JPEG2000 exactly
+    # Opt-in eccodes fallback parity on 25-bit JPEG2000
     from gribx.fallback import decode_with_eccodes_fallback
 
+    idx_25 = gribx.GribIndex.from_bytes(raw_25)
+    meta_25 = idx_25.metadata()[0]
     fb_vals = decode_with_eccodes_fallback(
         idx_25.raw_message_bytes(0),
         meta_25["subIndex"],

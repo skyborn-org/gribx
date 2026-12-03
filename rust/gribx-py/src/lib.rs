@@ -24,23 +24,24 @@ use rayon::prelude::*;
 use gribx_core::{
     build_grid_coordinates, build_jump_plan, build_virtual_dataset_references_json,
     build_virtual_references_json, bundle_grib2_messages_slices, bundle_grib2_messages_to_writer,
-    coalesce_byte_ranges, compare_grib_files, decode_batch_f32_managed, decode_batch_f64_managed,
+    coalesce_byte_ranges, compare_grib_files, decode_batch_f32_file, decode_batch_f64_file,
     decode_grib_ranges, decode_submessage, decode_submessage_sliced_payload,
     encode_and_write_grib1_wavefront, encode_and_write_grib2_wavefront, encode_dual_surface_layer,
     encode_from_template, encode_grib1_message, encode_grib2_batch, encode_grib2_message,
     encode_surface_level, extract_submessage_grid, extract_submessage_meta, filter_grib_file,
-    filter_grib_files, gaussian_latitudes, inspect_grib_headers, parse_remote_index,
-    parse_uuid_hex, plan_submessage_byte_ranges, probe_file, repack_grib_file,
-    scan_files_metadata_parallel_with_options, step_type_to_stat_proc, AlbersGrid, ByteSpan, CmpOp,
-    CompareConfig, DecodeError, DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec,
-    ExtendedPdtSpec, FilterConfig, FilterError, FilterReport, FilterValue, Grib1EncodeJob,
-    Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec, InputValues,
-    InspectOptions, JumpPlan, LambertAzimuthalEqualAreaGrid, OutputSlice, PackingSpec,
-    ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid,
-    StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind, SubmessageByteRange,
-    SubmessageMeta, SubmessageRef, TransverseMercatorGrid, UnstructuredGrid, VirtualChunkRef,
-    VirtualVarSpec, WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE,
-    DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
+    filter_grib_files, gaussian_latitudes, grid_family_and_name, inspect_grib_headers,
+    parse_remote_index, parse_uuid_hex, plan_submessage_byte_ranges, probe_file, repack_grib_file,
+    scan_files_metadata_parallel_with_options, step_type_to_stat_proc,
+    vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp, CompareConfig, DecodeError,
+    DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterConfig,
+    FilterError, FilterReport, FilterValue, Grib1EncodeJob, Grib1EncodeSpec, Grib2EncodeSpec,
+    GribFile, GridCoordinates, GridInfo, GridSpec, InputValues, InspectOptions, JumpPlan,
+    LambertAzimuthalEqualAreaGrid, OutputSlice, PackingSpec, ProjectionGrid, RangeSpec,
+    RepackConfig, ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid, StatisticalSpec,
+    StretchedRotatedGrid, StretchedRotatedKind, SubmessageByteRange, SubmessageMeta, SubmessageRef,
+    TransverseMercatorGrid, UnstructuredGrid, VirtualChunkRef, VirtualVarSpec,
+    WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS,
+    DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 use gribx_registry::{
     resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface, Grib1Fields, Grib2Fields,
@@ -1591,6 +1592,42 @@ impl Drop for PyBufBacking {
     }
 }
 
+struct VecSharedBytes(Vec<u8>);
+
+impl SharedBytes for VecSharedBytes {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+fn py_any_to_shared_bytes(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+) -> PyResult<Arc<dyn SharedBytes>> {
+    if let Ok(py_bytes) = data.cast::<PyBytes>() {
+        let sl = py_bytes.as_bytes();
+        return Ok(Arc::new(PyBytesBacking {
+            ptr: sl.as_ptr(),
+            len: sl.len(),
+            owner: Some(py_bytes.clone().unbind()),
+        }));
+    }
+    if let Ok(buf) = PyBuffer::<u8>::get(data) {
+        if buf.readonly() && buf.is_c_contiguous() && is_immutable_pybytes_backed(py, data) {
+            return Ok(Arc::new(PyBufBacking {
+                ptr: buf.buf_ptr() as *const u8,
+                len: buf.len_bytes(),
+                buf: Some(buf),
+            }));
+        }
+        let slice_vec = buf.to_vec(py)?;
+        drop(buf);
+        return Ok(Arc::new(VecSharedBytes(slice_vec)));
+    }
+    Ok(Arc::new(VecSharedBytes(data.extract::<Vec<u8>>()?)))
+}
+
 /// Thread-safe, lock-free handle to a memory-mapped or in-memory GRIB file and its submessages.
 #[pyclass(frozen)]
 struct GribIndex {
@@ -1617,7 +1654,7 @@ fn get_or_build_jump_plan<'a>(
         return Ok(existing.as_ref());
     }
     let built = Arc::new(build_jump_plan(
-        file.as_bytes(),
+        file.submessage_bytes(index),
         &file.submessages()[index],
         &metas[index].grid,
     )?);
@@ -2022,6 +2059,36 @@ impl GribIndex {
         })
     }
 
+    #[staticmethod]
+    #[pyo3(signature = (chunks, prefer_local=false, definitions_path=None, read_pv=false, skip_corrupted=false))]
+    fn from_chunks<'py>(
+        py: Python<'py>,
+        chunks: &Bound<'py, PyAny>,
+        prefer_local: bool,
+        definitions_path: Option<Vec<String>>,
+        read_pv: bool,
+        skip_corrupted: bool,
+    ) -> PyResult<Self> {
+        let mut shared_chunks = Vec::new();
+        for item in chunks.try_iter()? {
+            let item = item?;
+            shared_chunks.push(py_any_to_shared_bytes(py, &item)?);
+        }
+        let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
+        let (file, metas) = py.detach(move || {
+            let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
+            let gf = GribFile::from_chunks_with_options(shared_chunks, skip_corrupted);
+            let metas = gf.resolve_all_meta(reg, prefer_local, read_pv);
+            (Arc::new(gf), Arc::new(metas))
+        });
+        let jump_plans = make_jump_plan_slots(metas.len());
+        Ok(Self {
+            file,
+            metas,
+            jump_plans,
+        })
+    }
+
     #[getter]
     fn skipped_offsets(&self) -> Vec<usize> {
         self.file.skipped_offsets().to_vec()
@@ -2210,7 +2277,7 @@ impl GribIndex {
                     let grid = &metas[index].grid;
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, n_points) };
                     let mut os = OutputSlice::F32(out_slice);
-                    decode_submessage(file.as_bytes(), sub, grid, opts, &mut os)
+                    decode_submessage(file.submessage_bytes(index), sub, grid, opts, &mut os)
                 })
                 .map_err(|e| decode_err_to_py(py, e))?;
                 Ok(arr.into_any())
@@ -2227,7 +2294,7 @@ impl GribIndex {
                     let grid = &metas[index].grid;
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, n_points) };
                     let mut os = OutputSlice::F64(out_slice);
-                    decode_submessage(file.as_bytes(), sub, grid, opts, &mut os)
+                    decode_submessage(file.submessage_bytes(index), sub, grid, opts, &mut os)
                 })
                 .map_err(|e| decode_err_to_py(py, e))?;
                 Ok(arr.into_any())
@@ -2294,13 +2361,10 @@ impl GribIndex {
                 let ptr = SendMutPtr(arr.data());
                 py.detach(move || {
                     let _ = &ptr;
-                    let subs = file.submessages();
-                    let targets: Vec<(&SubmessageRef, &GridInfo)> = indices
-                        .iter()
-                        .map(|&idx| (&subs[idx], &metas[idx].grid))
-                        .collect();
+                    let grids: Vec<&GridInfo> =
+                        indices.iter().map(|&idx| &metas[idx].grid).collect();
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
-                    decode_batch_f32_managed(&file, &targets, stride, opts, out_slice)
+                    decode_batch_f32_file(&file, &indices, &grids, stride, opts, out_slice)
                 })
                 .map_err(|e| decode_err_to_py(py, e))?;
                 Ok(arr.into_any())
@@ -2313,13 +2377,10 @@ impl GribIndex {
                 let ptr = SendMutPtr(arr.data());
                 py.detach(move || {
                     let _ = &ptr;
-                    let subs = file.submessages();
-                    let targets: Vec<(&SubmessageRef, &GridInfo)> = indices
-                        .iter()
-                        .map(|&idx| (&subs[idx], &metas[idx].grid))
-                        .collect();
+                    let grids: Vec<&GridInfo> =
+                        indices.iter().map(|&idx| &metas[idx].grid).collect();
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
-                    decode_batch_f64_managed(&file, &targets, stride, opts, out_slice)
+                    decode_batch_f64_file(&file, &indices, &grids, stride, opts, out_slice)
                 })
                 .map_err(|e| decode_err_to_py(py, e))?;
                 Ok(arr.into_any())
@@ -2388,7 +2449,7 @@ impl GribIndex {
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
                     let mut os = OutputSlice::F32(out_slice);
                     decode_grib_ranges(
-                        file.as_bytes(),
+                        file.submessage_bytes(msg_idx),
                         sub,
                         grid,
                         Some(plan),
@@ -2414,7 +2475,7 @@ impl GribIndex {
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
                     let mut os = OutputSlice::F64(out_slice);
                     decode_grib_ranges(
-                        file.as_bytes(),
+                        file.submessage_bytes(msg_idx),
                         sub,
                         grid,
                         Some(plan),
@@ -2501,7 +2562,6 @@ impl GribIndex {
                 let ptr = SendMutPtr(arr.data());
                 py.detach(move || -> Result<(), DecodeError> {
                     let _ = &ptr;
-                    let data = file.as_bytes();
                     let subs = file.submessages();
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
                     if rows <= 1 {
@@ -2509,7 +2569,7 @@ impl GribIndex {
                         let plan = get_or_build_jump_plan(&file, &metas, &jump_plans, idx)?;
                         let mut os = OutputSlice::F32(out_slice);
                         decode_grib_ranges(
-                            data,
+                            file.submessage_bytes(idx),
                             &subs[idx],
                             &metas[idx].grid,
                             Some(plan),
@@ -2525,7 +2585,7 @@ impl GribIndex {
                                 let plan = get_or_build_jump_plan(&file, &metas, &jump_plans, idx)?;
                                 let mut os = OutputSlice::F32(chunk);
                                 decode_grib_ranges(
-                                    data,
+                                    file.submessage_bytes(idx),
                                     &subs[idx],
                                     &metas[idx].grid,
                                     Some(plan),
@@ -2544,7 +2604,6 @@ impl GribIndex {
                 let ptr = SendMutPtr(arr.data());
                 py.detach(move || -> Result<(), DecodeError> {
                     let _ = &ptr;
-                    let data = file.as_bytes();
                     let subs = file.submessages();
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
                     if rows <= 1 {
@@ -2552,7 +2611,7 @@ impl GribIndex {
                         let plan = get_or_build_jump_plan(&file, &metas, &jump_plans, idx)?;
                         let mut os = OutputSlice::F64(out_slice);
                         decode_grib_ranges(
-                            data,
+                            file.submessage_bytes(idx),
                             &subs[idx],
                             &metas[idx].grid,
                             Some(plan),
@@ -2568,7 +2627,7 @@ impl GribIndex {
                                 let plan = get_or_build_jump_plan(&file, &metas, &jump_plans, idx)?;
                                 let mut os = OutputSlice::F64(chunk);
                                 decode_grib_ranges(
-                                    data,
+                                    file.submessage_bytes(idx),
                                     &subs[idx],
                                     &metas[idx].grid,
                                     Some(plan),
@@ -2679,10 +2738,10 @@ impl GribIndex {
                 let ptr = SendMutPtr(arr.data());
                 py.detach(move || -> Result<(), DecodeError> {
                     let _ = &ptr;
-                    let data = file.as_bytes();
                     let subs = file.submessages();
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
                     let decode_row = |chunk: &mut [f32], idx: usize| -> Result<(), DecodeError> {
+                        let data = file.submessage_bytes(idx);
                         let plan = get_or_build_jump_plan(&file, &metas, &jump_plans, idx)?;
                         if is_identity {
                             let mut os = OutputSlice::F32(chunk);
@@ -2730,10 +2789,10 @@ impl GribIndex {
                 let ptr = SendMutPtr(arr.data());
                 py.detach(move || -> Result<(), DecodeError> {
                     let _ = &ptr;
-                    let data = file.as_bytes();
                     let subs = file.submessages();
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
                     let decode_row = |chunk: &mut [f64], idx: usize| -> Result<(), DecodeError> {
+                        let data = file.submessage_bytes(idx);
                         let plan = get_or_build_jump_plan(&file, &metas, &jump_plans, idx)?;
                         if is_identity {
                             let mut os = OutputSlice::F64(chunk);
@@ -2801,8 +2860,13 @@ impl GribIndex {
         let grid = &self.metas[msg_idx].grid;
         let phys_ranges =
             logical_to_physical_ranges(&range_specs, grid, apply_alternative_row_scan);
-        let planned = plan_submessage_byte_ranges(self.file.as_bytes(), sub, grid, &phys_ranges)
-            .map_err(|e| decode_err_to_py(py, e))?;
+        let planned = plan_submessage_byte_ranges(
+            self.file.submessage_bytes(msg_idx),
+            sub,
+            grid,
+            &phys_ranges,
+        )
+        .map_err(|e| decode_err_to_py(py, e))?;
         let Some(byte_ranges) = planned else {
             return Ok(None);
         };
@@ -2812,18 +2876,18 @@ impl GribIndex {
         } else {
             sub.sections[7].map(|s| s.offset).unwrap_or(sub.msg_offset)
         };
+        let logical_msg_off = self.file.logical_msg_offset(msg_idx);
         let list = PyList::empty(py);
         for br in byte_ranges {
+            let msg_rel_offset =
+                data_sec_offset.saturating_sub(sub.msg_offset) + br.section7_rel_offset;
             let d = PyDict::new(py);
             d.set_item("section7_rel_offset", br.section7_rel_offset)?;
             d.set_item("byte_len", br.byte_len)?;
             d.set_item("start_point", br.start_point)?;
             d.set_item("point_count", br.point_count)?;
-            d.set_item(
-                "msg_rel_offset",
-                data_sec_offset.saturating_sub(sub.msg_offset) + br.section7_rel_offset,
-            )?;
-            d.set_item("file_offset", data_sec_offset + br.section7_rel_offset)?;
+            d.set_item("msg_rel_offset", msg_rel_offset)?;
+            d.set_item("file_offset", logical_msg_off + msg_rel_offset)?;
             list.append(d)?;
         }
         Ok(Some(list))
@@ -2845,7 +2909,7 @@ impl GribIndex {
             )));
         }
         let sub = &self.file.submessages()[index];
-        let raw = &self.file.as_bytes()[sub.msg_offset..sub.msg_offset + sub.msg_len];
+        let raw = &self.file.submessage_bytes(index)[sub.msg_offset..sub.msg_offset + sub.msg_len];
         Ok(PyBytes::new(py, raw))
     }
 
@@ -2860,6 +2924,357 @@ impl GribIndex {
             build_grid_coordinates(&self.metas[index].grid).map_err(|e| decode_err_to_py(py, e))?;
         grid_coords_to_pydict(py, coords)
     }
+
+    #[pyo3(signature = (index=0))]
+    fn grid_spec<'py>(&self, py: Python<'py>, index: usize) -> PyResult<Bound<'py, PyDict>> {
+        if index >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {index} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        grid_spec_to_pydict(py, &self.metas[index])
+    }
+
+    #[pyo3(signature = (index=None, filter_by_keys=None))]
+    fn vertical_coords<'py>(
+        &self,
+        py: Python<'py>,
+        index: Option<usize>,
+        filter_by_keys: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        vertical_coords_to_pydict(py, &self.file, &self.metas, index, filter_by_keys)
+    }
+}
+
+fn grid_spec_to_pydict<'py>(
+    py: Python<'py>,
+    meta: &SubmessageMeta,
+) -> PyResult<Bound<'py, PyDict>> {
+    let g = &meta.grid;
+    let (family, grid_name, gaussian_kind) = grid_family_and_name(g);
+    let d = PyDict::new(py);
+    d.set_item("family", family)?;
+    d.set_item("grid_type", &g.grid_type)?;
+    d.set_item("template_number", g.grid_definition_template_number)?;
+    d.set_item("number_of_points", g.number_of_points)?;
+    d.set_item("md5_grid_section", &meta.md5_grid_section)?;
+
+    let scanning = PyDict::new(py);
+    scanning.set_item("i_scans_negatively", g.i_scans_negatively)?;
+    scanning.set_item("j_scans_positively", g.j_scans_positively)?;
+    scanning.set_item("j_points_are_consecutive", g.j_points_are_consecutive)?;
+    scanning.set_item("alternative_row_scanning", g.alternative_row_scanning)?;
+    d.set_item("scanning", scanning)?;
+
+    d.set_item("uv_relative_to_grid", g.uv_relative_to_grid != 0)?;
+
+    let earth = PyDict::new(py);
+    earth.set_item("is_oblate", g.earth_is_oblate)?;
+    earth.set_item("radius_m", g.earth_radius_metres)?;
+    earth.set_item("major_axis_m", g.earth_major_axis_metres)?;
+    earth.set_item("minor_axis_m", g.earth_minor_axis_metres)?;
+    d.set_item("earth", earth)?;
+
+    match family {
+        "regular_gg" | "reduced_gg" => {
+            d.set_item("N", g.n)?;
+            match g.pl.as_ref() {
+                Some(pl) => d.set_item("pl", PyList::new(py, pl.iter().copied())?)?,
+                None => d.set_item("pl", py.None())?,
+            }
+            d.set_item("is_octahedral", gaussian_kind == Some("octahedral"))?;
+            d.set_item("gaussian_kind", gaussian_kind)?;
+            d.set_item("grid_name", grid_name)?;
+            d.set_item("ni", g.ni)?;
+            d.set_item("nj", g.nj)?;
+            d.set_item("lat_first", g.lat_first)?;
+            d.set_item("lat_last", g.lat_last)?;
+            d.set_item("lon_first", g.lon_first)?;
+            d.set_item("lon_last", g.lon_last)?;
+            d.set_item("di", g.di)?;
+        }
+        "regular_ll" => {
+            d.set_item("ni", g.ni)?;
+            d.set_item("nj", g.nj)?;
+            d.set_item("lat_first", g.lat_first)?;
+            d.set_item("lat_last", g.lat_last)?;
+            d.set_item("lon_first", g.lon_first)?;
+            d.set_item("lon_last", g.lon_last)?;
+            d.set_item("di", g.di)?;
+            d.set_item("dj", g.dj)?;
+        }
+        "healpix" => {
+            d.set_item("nside", g.n)?;
+            d.set_item("ordering", g.ordering_convention.as_deref())?;
+            d.set_item("grid_point_position", g.grid_point_position)?;
+            d.set_item("grid_name", grid_name)?;
+        }
+        "projection" => {
+            d.set_item("projection", &g.grid_type)?;
+            d.set_item("ni", g.ni)?;
+            d.set_item("nj", g.nj)?;
+            d.set_item("lat_first", g.lat_first)?;
+            d.set_item("lon_first", g.lon_first)?;
+            d.set_item("lat_last", g.lat_last)?;
+            d.set_item("lon_last", g.lon_last)?;
+            d.set_item("dx_m", g.dx_metres)?;
+            d.set_item("dy_m", g.dy_metres)?;
+            d.set_item("lad", g.lad)?;
+            d.set_item("lov", g.lov)?;
+            d.set_item("latin1", g.latin1)?;
+            d.set_item("latin2", g.latin2)?;
+            d.set_item("orientation_of_grid", g.orientation_of_grid)?;
+            d.set_item("south_pole_on_plane", g.south_pole_on_plane)?;
+            d.set_item("lat_south_pole", g.lat_south_pole)?;
+            d.set_item("lon_south_pole", g.lon_south_pole)?;
+            d.set_item("angle_of_rotation", g.angle_of_rotation)?;
+            if let Some(ref proj) = g.projection {
+                match proj {
+                    ProjectionGrid::Laea(l) => {
+                        d.set_item("standard_parallel", l.standard_parallel)?;
+                        d.set_item("central_longitude", l.central_longitude)?;
+                    }
+                    ProjectionGrid::SpaceView(sv) => {
+                        d.set_item("lap", sv.lap)?;
+                        d.set_item("lop", sv.lop)?;
+                        d.set_item("xp", sv.xp)?;
+                        d.set_item("yp", sv.yp)?;
+                        d.set_item("orientation", sv.orientation)?;
+                        d.set_item("nr", sv.nr)?;
+                        d.set_item("xo", sv.xo)?;
+                        d.set_item("yo", sv.yo)?;
+                        d.set_item("dx", sv.dx)?;
+                        d.set_item("dy", sv.dy)?;
+                    }
+                    ProjectionGrid::TransverseMercator(tm) => {
+                        d.set_item("lat0", tm.lat0)?;
+                        d.set_item("lon0", tm.lon0)?;
+                        d.set_item("scale_factor", tm.scale_factor)?;
+                        d.set_item("false_easting", tm.false_easting)?;
+                        d.set_item("false_northing", tm.false_northing)?;
+                        d.set_item("di_m", tm.di_metres)?;
+                        d.set_item("dj_m", tm.dj_metres)?;
+                        d.set_item("x1", tm.x1)?;
+                        d.set_item("y1", tm.y1)?;
+                        d.set_item("x2", tm.x2)?;
+                        d.set_item("y2", tm.y2)?;
+                    }
+                    ProjectionGrid::StretchedRotated(sr) => {
+                        if sr.kind.has_stretching() {
+                            d.set_item("stretching_factor", sr.stretching_factor)?;
+                            d.set_item("lat_stretching_pole", sr.lat_stretching_pole)?;
+                            d.set_item("lon_stretching_pole", sr.lon_stretching_pole)?;
+                        }
+                    }
+                    ProjectionGrid::Albers(_) | ProjectionGrid::Unstructured(_) => {}
+                }
+            }
+        }
+        "spherical_harmonics" => {
+            d.set_item("J", g.j_param)?;
+            d.set_item("K", g.k_param)?;
+            d.set_item("M", g.m_param)?;
+            let trunc = PyDict::new(py);
+            trunc.set_item("J", g.j_param)?;
+            trunc.set_item("K", g.k_param)?;
+            trunc.set_item("M", g.m_param)?;
+            d.set_item("truncation", trunc)?;
+            d.set_item("grid_name", grid_name)?;
+        }
+        "unstructured" => {
+            if let Some(ProjectionGrid::Unstructured(u)) = g.projection.as_ref() {
+                d.set_item("uuid", u.uuid_hyphenated())?;
+                d.set_item("number_of_grid_used", u.number_of_grid_used)?;
+                d.set_item("number_of_grid_in_reference", u.number_of_grid_in_reference)?;
+            } else {
+                d.set_item("uuid", py.None())?;
+                d.set_item("number_of_grid_used", py.None())?;
+                d.set_item("number_of_grid_in_reference", py.None())?;
+            }
+        }
+        _ => {}
+    }
+
+    Ok(d)
+}
+
+fn populate_vertical_entry<'py>(
+    py: Python<'py>,
+    d: &Bound<'py, PyDict>,
+    tol: &str,
+    levels: &[f64],
+    nv: usize,
+    pv: Option<&[f64]>,
+) -> PyResult<()> {
+    let (coord_system, units) = vertical_coordinate_system_and_units(tol);
+    let n_model_levels = if nv >= 2 && nv % 2 == 0 {
+        Some(nv / 2 - 1)
+    } else {
+        None
+    };
+    let (ak, bk) = match pv {
+        Some(pv_slice) if nv >= 2 && nv % 2 == 0 && pv_slice.len() >= nv => {
+            let half = nv / 2;
+            (Some(&pv_slice[..half]), Some(&pv_slice[half..nv]))
+        }
+        Some(pv_slice) if pv_slice.len() >= 2 && pv_slice.len() % 2 == 0 => {
+            let half = pv_slice.len() / 2;
+            (Some(&pv_slice[..half]), Some(&pv_slice[half..]))
+        }
+        _ => (None, None),
+    };
+
+    d.set_item("type_of_level", tol)?;
+    d.set_item("coordinate_system", coord_system)?;
+    d.set_item("units", units)?;
+    d.set_item("levels", PyList::new(py, levels.iter().copied())?)?;
+    d.set_item("nv", nv)?;
+    d.set_item("n_model_levels", n_model_levels)?;
+    match pv {
+        Some(s) => d.set_item("pv", PyList::new(py, s.iter().copied())?)?,
+        None => d.set_item("pv", py.None())?,
+    }
+    match ak {
+        Some(s) => d.set_item("ak", PyList::new(py, s.iter().copied())?)?,
+        None => d.set_item("ak", py.None())?,
+    }
+    match bk {
+        Some(s) => d.set_item("bk", PyList::new(py, s.iter().copied())?)?,
+        None => d.set_item("bk", py.None())?,
+    }
+    Ok(())
+}
+
+fn vertical_coords_to_pydict<'py>(
+    py: Python<'py>,
+    file: &GribFile,
+    metas: &[SubmessageMeta],
+    index: Option<usize>,
+    filter_by_keys: Option<Bound<'py, PyDict>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let matched_indices: Vec<usize> = if let Some(idx) = index {
+        if idx >= metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {idx} out of range (len={})",
+                metas.len()
+            )));
+        }
+        vec![idx]
+    } else {
+        if metas.is_empty() {
+            return Err(PyValueError::new_err("GribIndex contains no submessages"));
+        }
+        let mut filter_specs: Vec<(KeySpec, Vec<FilterScalar>)> = Vec::new();
+        if let Some(fbk) = filter_by_keys.as_ref() {
+            for (k_obj, v_obj) in fbk.iter() {
+                let k_str = k_obj.extract::<String>()?;
+                let spec = compile_key_spec(&k_str).ok_or_else(|| {
+                    PyValueError::new_err(format!("unsupported filter key '{k_str}'"))
+                })?;
+                let choices = parse_filter_choices(&v_obj).ok_or_else(|| {
+                    PyValueError::new_err(format!("unsupported filter value for key '{k_str}'"))
+                })?;
+                filter_specs.push((spec, choices));
+            }
+        }
+        let mut out = Vec::new();
+        for (i, meta) in metas.iter().enumerate() {
+            let mut ok = true;
+            for (spec, choices) in &filter_specs {
+                let val = eval_key(meta, *spec);
+                if !choices.iter().any(|c| matches_filter(&val, c)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                out.push(i);
+            }
+        }
+        if out.is_empty() {
+            return Err(PyValueError::new_err(
+                "no submessages matched filter_by_keys",
+            ));
+        }
+        out
+    };
+
+    struct VerticalGroup<'a> {
+        tol: &'a str,
+        seen_levels: std::collections::HashSet<u64>,
+        levels: Vec<f64>,
+        nv: usize,
+        pv: Option<Vec<f64>>,
+    }
+
+    let mut groups: HashMap<&str, VerticalGroup<'_>> = HashMap::new();
+    let mut primary_tol: Option<&str> = None;
+
+    for &i in &matched_indices {
+        let meta = &metas[i];
+        let tol = meta.resolved.type_of_level.as_str();
+        if primary_tol.is_none() {
+            primary_tol = Some(tol);
+        }
+        let group = groups.entry(tol).or_insert_with(|| VerticalGroup {
+            tol,
+            seen_levels: std::collections::HashSet::new(),
+            levels: Vec::new(),
+            nv: meta.grid.nv,
+            pv: None,
+        });
+        let lvl = meta.resolved.level;
+        let bits = if lvl == 0.0 { 0.0_f64 } else { lvl }.to_bits();
+        if group.seen_levels.insert(bits) {
+            group.levels.push(lvl);
+        }
+        if group.nv == 0 && meta.grid.nv > 0 {
+            group.nv = meta.grid.nv;
+        }
+        if group.pv.is_none() {
+            if let Some(ref pv) = meta.pv {
+                group.pv = Some(pv.to_vec());
+            } else if meta.grid.nv > 0 {
+                group.pv = file.read_submessage_pv(i);
+            }
+        }
+    }
+
+    for group in groups.values_mut() {
+        group.levels.sort_by(f64::total_cmp);
+    }
+
+    let primary_key = primary_tol.expect("non-empty matched_indices");
+    let primary = &groups[primary_key];
+    let out = PyDict::new(py);
+    populate_vertical_entry(
+        py,
+        &out,
+        primary.tol,
+        &primary.levels,
+        primary.nv,
+        primary.pv.as_deref(),
+    )?;
+
+    if index.is_none() && groups.len() > 1 {
+        let mut sorted_types: Vec<&str> = groups.keys().copied().collect();
+        sorted_types.sort_unstable();
+        out.set_item(
+            "types_of_level",
+            PyList::new(py, sorted_types.iter().copied())?,
+        )?;
+        let by_type = PyDict::new(py);
+        for tol in sorted_types {
+            let grp = &groups[tol];
+            let entry = PyDict::new(py);
+            populate_vertical_entry(py, &entry, grp.tol, &grp.levels, grp.nv, grp.pv.as_deref())?;
+            by_type.set_item(tol, entry)?;
+        }
+        out.set_item("by_type", by_type)?;
+    }
+
+    Ok(out)
 }
 
 fn load_registry_with_opt_overlay(
@@ -3074,6 +3489,48 @@ fn parse_packing_spec(
             spatial_diff_order: 1,
         }),
         "ieee" | "grid_ieee" => Ok(PackingSpec::Ieee { precision }),
+        "jpeg" | "grid_jpeg" => {
+            if bits_per_value > 32 {
+                return Err(PyValueError::new_err(format!(
+                    "JPEG2000 packing bits_per_value={bits_per_value} exceeds max 32"
+                )));
+            }
+            let compression_type = match meta {
+                Some(d) => dict_opt_u8(d, &["typeOfCompressionUsed", "compression_type"])?,
+                None => None,
+            }
+            .unwrap_or(0);
+            if compression_type > 1 {
+                return Err(PyValueError::new_err(format!(
+                    "JPEG2000 typeOfCompressionUsed={compression_type} must be 0 (lossless) or 1 (lossy)"
+                )));
+            }
+            let ratio_opt = match meta {
+                Some(d) => dict_opt_u8(d, &["targetCompressionRatio", "compression_ratio"])?,
+                None => None,
+            };
+            let compression_ratio = if compression_type == 1 {
+                let ratio = ratio_opt.ok_or_else(|| {
+                    PyValueError::new_err(
+                        "JPEG2000 lossy compression (typeOfCompressionUsed=1) requires targetCompressionRatio in 1..=254",
+                    )
+                })?;
+                if ratio == 0 || ratio == 255 {
+                    return Err(PyValueError::new_err(format!(
+                        "JPEG2000 lossy targetCompressionRatio={ratio} must be in 1..=254"
+                    )));
+                }
+                ratio
+            } else {
+                ratio_opt.unwrap_or(255)
+            };
+            Ok(PackingSpec::Jpeg2000 {
+                bits_per_value,
+                decimal_scale_factor,
+                compression_type,
+                compression_ratio,
+            })
+        }
         "png" | "grid_png" => Ok(PackingSpec::Png {
             bits_per_value,
             decimal_scale_factor,
@@ -3130,7 +3587,7 @@ fn parse_packing_spec(
             })
         }
         other => Err(PyValueError::new_err(format!(
-            "unsupported GRIB2 packing '{other}', expected 'simple', 'complex', 'complex_spatial', 'complex_spatial_1', 'ieee', 'png', 'ccsds', 'spectral_simple', 'spectral_complex', 'log_simple', or 'run_length'"
+            "unsupported GRIB2 packing '{other}', expected 'simple', 'complex', 'complex_spatial', 'complex_spatial_1', 'ieee', 'jpeg', 'png', 'ccsds', 'spectral_simple', 'spectral_complex', 'log_simple', or 'run_length'"
         ))),
     }
 }

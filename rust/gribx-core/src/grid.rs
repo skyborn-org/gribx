@@ -1944,6 +1944,93 @@ pub fn build_grid_coordinates(grid: &GridInfo) -> Result<GridCoordinates, Decode
     }
 }
 
+/// Return `true` iff `pl` defines a symmetric ECMWF octahedral reduced Gaussian grid for `N = n`.
+pub fn is_octahedral_pl(n: u32, pl: &[u32]) -> bool {
+    let Some(expected_len) = (n as usize).checked_mul(2) else {
+        return false;
+    };
+    if n == 0 || pl.len() != expected_len {
+        return false;
+    }
+    for j in 0..n as usize {
+        let Some(expected) = (j as u32).checked_mul(4).and_then(|v| v.checked_add(20)) else {
+            return false;
+        };
+        if pl[j] != expected || pl[pl.len() - 1 - j] != pl[j] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Classify a [`GridInfo`] into `(grid_family, grid_name, gaussian_kind)`.
+pub fn grid_family_and_name(
+    grid: &GridInfo,
+) -> (&'static str, Option<String>, Option<&'static str>) {
+    match grid.grid_type.as_str() {
+        "regular_ll" => ("regular_ll", None, None),
+        "regular_gg" => ("regular_gg", grid.n.map(|n| format!("F{n}")), Some("full")),
+        "reduced_gg" => {
+            let oct = match (grid.n, grid.pl.as_deref()) {
+                (Some(n), Some(pl)) => is_octahedral_pl(n, pl),
+                _ => false,
+            };
+            (
+                "reduced_gg",
+                grid.n.map(|n| {
+                    if oct {
+                        format!("O{n}")
+                    } else {
+                        format!("N{n}")
+                    }
+                }),
+                Some(if oct { "octahedral" } else { "reduced" }),
+            )
+        }
+        "healpix" => ("healpix", grid.n.map(|n| format!("H{n}")), None),
+        "sh" | "rotated_sh" | "stretched_sh" | "stretched_rotated_sh" => (
+            "spherical_harmonics",
+            grid.j_param.map(|j| format!("T{j}")),
+            None,
+        ),
+        "unstructured_grid" => ("unstructured", None, None),
+        "lambert"
+        | "polar_stereographic"
+        | "mercator"
+        | "rotated_ll"
+        | "rotated_gg"
+        | "reduced_rotated_gg"
+        | "lambert_azimuthal_equal_area"
+        | "space_view"
+        | "transverse_mercator"
+        | "albers"
+        | "stretched_ll"
+        | "stretched_rotated_ll"
+        | "stretched_gg"
+        | "reduced_stretched_gg"
+        | "stretched_rotated_gg"
+        | "reduced_stretched_rotated_gg" => ("projection", None, None),
+        _ => ("unknown", None, None),
+    }
+}
+
+/// Map a `typeOfLevel` string to `(coordinate_system, units)`.
+pub fn vertical_coordinate_system_and_units(type_of_level: &str) -> (&'static str, &'static str) {
+    match type_of_level {
+        "hybrid" => ("hybrid_sigma_pressure", "1"),
+        "isobaricInhPa" => ("isobaric", "hPa"),
+        "isobaricInPa" => ("isobaric", "Pa"),
+        "heightAboveGround" => ("height", "m"),
+        "surface" => ("surface", "1"),
+        "meanSea" => ("mean_sea", "1"),
+        "depthBelowLand" | "depthBelowLandLayer" => ("depth", "m"),
+        "theta" => ("isentropic", "K"),
+        "potentialVorticity" => ("potential_vorticity", "1e-6 K m2 kg-1 s-1"),
+        "sigma" => ("sigma", "1"),
+        _ => ("other", "1"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1959,5 +2046,189 @@ mod tests {
         let mu0 = ((15.0 + 120.0_f64.sqrt()) / 35.0).sqrt();
         let expected_lat0 = mu0.asin() * 180.0 / PI;
         assert!((lats[0] - expected_lat0).abs() < 1e-12);
+    }
+
+    fn make_octahedral_pl(n: u32) -> Vec<u32> {
+        let mut pl = Vec::with_capacity((2 * n) as usize);
+        for j in 0..n {
+            pl.push(20 + 4 * j);
+        }
+        for j in (0..n).rev() {
+            pl.push(20 + 4 * j);
+        }
+        pl
+    }
+
+    #[test]
+    fn octahedral_pl_detection() {
+        let o320 = make_octahedral_pl(320);
+        assert!(is_octahedral_pl(320, &o320));
+        let o1280 = make_octahedral_pl(1280);
+        assert!(is_octahedral_pl(1280, &o1280));
+
+        // Classic N320 (does not start at 20 with +4 per row)
+        let mut classic_n320 = vec![18u32; 640];
+        classic_n320[319] = 1280;
+        classic_n320[320] = 1280;
+        assert!(!is_octahedral_pl(320, &classic_n320));
+
+        // Asymmetric / wrong length / zero N
+        let mut broken = o320.clone();
+        broken[639] += 4;
+        assert!(!is_octahedral_pl(320, &broken));
+        assert!(!is_octahedral_pl(320, &o320[..639]));
+        assert!(!is_octahedral_pl(0, &[]));
+    }
+
+    #[test]
+    fn grid_family_and_name_all_families() {
+        let g = GridInfo {
+            grid_type: "regular_ll".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(grid_family_and_name(&g), ("regular_ll", None, None));
+
+        let g = GridInfo {
+            grid_type: "regular_gg".to_string(),
+            n: Some(320),
+            ..Default::default()
+        };
+        assert_eq!(
+            grid_family_and_name(&g),
+            ("regular_gg", Some("F320".to_string()), Some("full"))
+        );
+
+        let g = GridInfo {
+            grid_type: "reduced_gg".to_string(),
+            n: Some(320),
+            pl: Some(Arc::from(make_octahedral_pl(320))),
+            ..Default::default()
+        };
+        assert_eq!(
+            grid_family_and_name(&g),
+            ("reduced_gg", Some("O320".to_string()), Some("octahedral"))
+        );
+
+        let g = GridInfo {
+            grid_type: "reduced_gg".to_string(),
+            n: Some(320),
+            pl: Some(Arc::from(vec![18u32; 640])),
+            ..Default::default()
+        };
+        assert_eq!(
+            grid_family_and_name(&g),
+            ("reduced_gg", Some("N320".to_string()), Some("reduced"))
+        );
+
+        let g = GridInfo {
+            grid_type: "healpix".to_string(),
+            n: Some(128),
+            ..Default::default()
+        };
+        assert_eq!(
+            grid_family_and_name(&g),
+            ("healpix", Some("H128".to_string()), None)
+        );
+
+        for sh_type in ["sh", "rotated_sh", "stretched_sh", "stretched_rotated_sh"] {
+            let g = GridInfo {
+                grid_type: sh_type.to_string(),
+                j_param: Some(1279),
+                ..Default::default()
+            };
+            assert_eq!(
+                grid_family_and_name(&g),
+                ("spherical_harmonics", Some("T1279".to_string()), None)
+            );
+        }
+
+        let g = GridInfo {
+            grid_type: "unstructured_grid".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(grid_family_and_name(&g), ("unstructured", None, None));
+
+        for proj_type in [
+            "lambert",
+            "polar_stereographic",
+            "mercator",
+            "rotated_ll",
+            "rotated_gg",
+            "reduced_rotated_gg",
+            "lambert_azimuthal_equal_area",
+            "space_view",
+            "transverse_mercator",
+            "albers",
+            "stretched_ll",
+            "stretched_rotated_ll",
+            "stretched_gg",
+            "reduced_stretched_gg",
+            "stretched_rotated_gg",
+            "reduced_stretched_rotated_gg",
+        ] {
+            let g = GridInfo {
+                grid_type: proj_type.to_string(),
+                ..Default::default()
+            };
+            assert_eq!(grid_family_and_name(&g), ("projection", None, None));
+        }
+
+        let g = GridInfo {
+            grid_type: "custom_other".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(grid_family_and_name(&g), ("unknown", None, None));
+    }
+
+    #[test]
+    fn vertical_coordinate_system_and_units_mapping() {
+        assert_eq!(
+            vertical_coordinate_system_and_units("hybrid"),
+            ("hybrid_sigma_pressure", "1")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("isobaricInhPa"),
+            ("isobaric", "hPa")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("isobaricInPa"),
+            ("isobaric", "Pa")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("heightAboveGround"),
+            ("height", "m")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("surface"),
+            ("surface", "1")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("meanSea"),
+            ("mean_sea", "1")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("depthBelowLand"),
+            ("depth", "m")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("depthBelowLandLayer"),
+            ("depth", "m")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("theta"),
+            ("isentropic", "K")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("potentialVorticity"),
+            ("potential_vorticity", "1e-6 K m2 kg-1 s-1")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("sigma"),
+            ("sigma", "1")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("unknownLevel"),
+            ("other", "1")
+        );
     }
 }

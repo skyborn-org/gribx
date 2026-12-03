@@ -40,7 +40,15 @@ class GribIndex:
     ) -> list[GribIndex]: ...
     @staticmethod
     def from_bytes(
-        data: bytes,
+        data: bytes | bytearray | memoryview,
+        prefer_local: bool = False,
+        definitions_path: list[str] | None = None,
+        read_pv: bool = False,
+        skip_corrupted: bool = False,
+    ) -> GribIndex: ...
+    @staticmethod
+    def from_chunks(
+        chunks: Any,
         prefer_local: bool = False,
         definitions_path: list[str] | None = None,
         read_pv: bool = False,
@@ -102,6 +110,12 @@ class GribIndex:
         apply_alternative_row_scan: bool = False,
     ) -> list[dict[str, Any]] | None: ...
     def grid_coordinates(self, index: int) -> dict[str, Any]: ...
+    def grid_spec(self, index: int = 0) -> dict[str, Any]: ...
+    def vertical_coords(
+        self,
+        index: int | None = None,
+        filter_by_keys: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
     def raw_message_bytes(self, index: int) -> bytes: ...
     def raw_message(self, index: int) -> bytes: ...
 
@@ -129,6 +143,7 @@ def lookup_grib2_param(
 #   "complex_spatial" | "complex_spd" | "grid_complex_spatial_differencing" | "grid_second_order"
 #   "complex_spatial_1" | "complex_spd_1"
 #   "ieee" | "grid_ieee"
+#   "jpeg" | "grid_jpeg"
 #   "png" | "grid_png"
 #   "ccsds" | "grid_ccsds"
 #   "spectral_simple"

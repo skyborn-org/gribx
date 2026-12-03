@@ -1,5 +1,5 @@
 //! WMO sign-magnitude integer encoders, fast MSB-first `BitWriter`,
-//! Section 6 bitmap builder, and GRIB2 data packing (`5.0` Simple, `5.2`/`5.3` Complex/SPD, `5.4` IEEE, `5.41` PNG, `5.42` CCSDS).
+//! Section 6 bitmap builder, and GRIB2 data packing (`5.0` Simple, `5.2`/`5.3` Complex/SPD, `5.4` IEEE, `5.40` JPEG2000, `5.41` PNG, `5.42` CCSDS).
 
 use std::io::BufWriter;
 
@@ -60,7 +60,7 @@ impl<'a> From<&'a Vec<f64>> for InputValues<'a> {
 /// Supported pure-Rust GRIB2 data representation templates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackingSpec {
-    /// Template `5.0`: Grid point data - simple packing (`bits_per_value` in `0..=24`).
+    /// Template `5.0`: Grid point data - simple packing (`bits_per_value` in `0..=32`).
     Simple {
         bits_per_value: u8,
         decimal_scale_factor: i16,
@@ -73,6 +73,14 @@ pub enum PackingSpec {
     },
     /// Template `5.4`: Grid point data - IEEE floating point (`precision=1` f32, `precision=2` f64).
     Ieee { precision: u8 },
+    /// Template `5.40`: Grid point data - JPEG2000 Code Stream (`bits_per_value` in `0..=32`,
+    /// `compression_type`: `0` lossless / `1` lossy, `compression_ratio`: `255` lossless / `1..=254` lossy).
+    Jpeg2000 {
+        bits_per_value: u8,
+        decimal_scale_factor: i16,
+        compression_type: u8,
+        compression_ratio: u8,
+    },
     /// Template `5.41`: Grid point data - PNG (`bits_per_value` in `8 | 16 | 24`, or `0` for constant).
     Png {
         bits_per_value: u8,
@@ -680,6 +688,24 @@ fn append_simple_payload_slice<T: InputFloat>(
                 );
                 return;
             }
+            32 => {
+                let start = out.len();
+                out.resize(start + payload_len, 0);
+                let dst = &mut out[start..start + payload_len];
+                pack_byte_aligned_dense!(
+                    values,
+                    dst,
+                    4,
+                    sp.dec_scale,
+                    d_factor,
+                    ref_f64,
+                    inv_bin,
+                    max_int_f,
+                    max_int,
+                    |q: u64, slot: &mut [u8]| slot.copy_from_slice(&(q as u32).to_be_bytes())
+                );
+                return;
+            }
             bpv => {
                 let mut bw = BitWriter::with_capacity_bits(n_coded * bpv as usize);
                 if sp.dec_scale == 0 {
@@ -750,6 +776,21 @@ fn append_simple_payload_slice<T: InputFloat>(
                     out.push(((q >> 16) & 0xff) as u8);
                     out.push(((q >> 8) & 0xff) as u8);
                     out.push((q & 0xff) as u8);
+                }
+            }
+        }
+        32 => {
+            for &v in values {
+                if !v.is_nan_val() {
+                    let q = quantize_sample_scaled(
+                        v.as_f64(),
+                        d_factor,
+                        ref_f64,
+                        inv_bin,
+                        max_int_f,
+                        max_int,
+                    ) as u32;
+                    out.extend_from_slice(&q.to_be_bytes());
                 }
             }
         }
@@ -883,6 +924,9 @@ pub fn estimate_sections_5_6_7_len(values_len: usize, packing: PackingSpec) -> u
         PackingSpec::Simple { bits_per_value, .. } | PackingSpec::Png { bits_per_value, .. } => {
             21 + 6 + 5 + (values_len * bits_per_value as usize).div_ceil(8)
         }
+        PackingSpec::Jpeg2000 { bits_per_value, .. } => {
+            23 + 6 + 5 + (values_len * bits_per_value as usize).div_ceil(8).max(128)
+        }
         PackingSpec::Ieee { precision } => {
             12 + 6 + 5 + values_len * if precision == 1 { 4 } else { 8 }
         }
@@ -964,9 +1008,9 @@ pub(crate) fn append_grib2_sections_5_6_7_with_spectral<'a>(
             bits_per_value,
             decimal_scale_factor,
         } => {
-            if bits_per_value > 24 {
+            if bits_per_value > 32 {
                 return Err(EncodeError::UnsupportedPacking {
-                    msg: format!("simple packing bits_per_value={bits_per_value} exceeds max 24"),
+                    msg: format!("simple packing bits_per_value={bits_per_value} exceeds max 32"),
                 });
             }
             let scan = scan_values(values)?;
@@ -1033,6 +1077,109 @@ pub(crate) fn append_grib2_sections_5_6_7_with_spectral<'a>(
                     append_ieee_payload_slice(out, s, has_nan, n_coded, precision);
                 }
             }
+            Ok(())
+        }
+        PackingSpec::Jpeg2000 {
+            bits_per_value,
+            decimal_scale_factor,
+            compression_type,
+            compression_ratio,
+        } => {
+            if bits_per_value > 32 {
+                return Err(EncodeError::UnsupportedPacking {
+                    msg: format!("JPEG2000 packing bits_per_value={bits_per_value} exceeds max 32"),
+                });
+            }
+            if compression_type > 1 {
+                return Err(EncodeError::InvalidParameter {
+                    msg: format!(
+                        "JPEG2000 compression_type={compression_type} must be 0 (lossless) or 1 (lossy)"
+                    ),
+                });
+            }
+            let scan = scan_values(values)?;
+            let sp = compute_scale_params_from_scan(&scan, bits_per_value, decimal_scale_factor)?;
+
+            out.reserve(23 + section6_len(values.len(), scan.has_nan) + 5);
+            let s5_start = out.len();
+            append_section5_simple_like(out, 40, scan.n_coded, &sp)?;
+            out.push(compression_type);
+            out.push(compression_ratio);
+            out[s5_start..s5_start + 4].copy_from_slice(&23u32.to_be_bytes());
+
+            append_section6(out, values, scan.has_nan);
+
+            if sp.is_constant || sp.bpv == 0 || scan.n_coded == 0 {
+                out.extend_from_slice(&[0, 0, 0, 5, 7]);
+                return Ok(());
+            }
+
+            let d_factor = if sp.dec_scale == 0 {
+                1.0
+            } else {
+                10.0_f64.powi(sp.dec_scale as i32)
+            };
+            let ref_f64 = sp.ref_f32 as f64;
+            let inv_bin = 2.0_f64.powi(-(sp.bin_scale as i32));
+            let max_int = (1u64 << sp.bpv) - 1;
+            let max_int_f = max_int as f64;
+
+            let (width, height) = match (ni, nj) {
+                (Some(w), Some(h))
+                    if !scan.has_nan
+                        && w > 0
+                        && h > 0
+                        && (w as usize).saturating_mul(h as usize) == scan.n_coded =>
+                {
+                    (w as usize, h as usize)
+                }
+                _ => (scan.n_coded, 1usize),
+            };
+
+            let mut qvals = Vec::with_capacity(scan.n_coded);
+            match values {
+                InputValues::F32(s) => {
+                    for &v in s {
+                        if !v.is_nan_val() {
+                            qvals.push(quantize_sample_scaled(
+                                v.as_f64(),
+                                d_factor,
+                                ref_f64,
+                                inv_bin,
+                                max_int_f,
+                                max_int,
+                            ) as u32);
+                        }
+                    }
+                }
+                InputValues::F64(s) => {
+                    for &v in s {
+                        if !v.is_nan_val() {
+                            qvals.push(quantize_sample_scaled(
+                                v.as_f64(),
+                                d_factor,
+                                ref_f64,
+                                inv_bin,
+                                max_int_f,
+                                max_int,
+                            ) as u32);
+                        }
+                    }
+                }
+            }
+
+            let j2k_bytes = crate::j2k::encode_j2k_u32(
+                &qvals,
+                width,
+                height,
+                sp.bpv,
+                compression_type == 1,
+                compression_ratio,
+            )?;
+            let sec7_len = (5 + j2k_bytes.len()) as u32;
+            out.extend_from_slice(&sec7_len.to_be_bytes());
+            out.push(7);
+            out.extend_from_slice(&j2k_bytes);
             Ok(())
         }
         PackingSpec::Png {
@@ -1245,4 +1392,329 @@ pub fn pack_grib2_sections_5_6_7<'a>(
         combined[s6_off..s7_off].to_vec(),
         combined[s7_off..].to_vec(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitstream::OutputSlice;
+    use crate::decode::decode_submessage;
+    use crate::decode::DecodeOptions;
+    use crate::encode::{encode_grib2_message, Grib2EncodeSpec, GridSpec};
+    use crate::header::{extract_submessage_grid, scan_bytes};
+
+    #[test]
+    fn simple_packing_25_to_32_bit_dense_and_bitmap_roundtrip() {
+        let mut spec = Grib2EncodeSpec::default();
+        spec.grid = GridSpec::RegularLl {
+            ni: 4,
+            nj: 3,
+            lat_first: 30.0,
+            lat_last: 10.0,
+            lon_first: 100.0,
+            lon_last: 130.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+
+        let dense: Vec<f64> = (0..12)
+            .map(|i| 1000.0 + (i as f64) * 123_456.789_012)
+            .collect();
+        let mut bitmap_vals = dense.clone();
+        bitmap_vals[2] = f64::NAN;
+        bitmap_vals[7] = f64::NAN;
+
+        for bpv in [25u8, 28, 31, 32] {
+            for (vals, has_nan) in [(&dense, false), (&bitmap_vals, true)] {
+                let msg = encode_grib2_message(
+                    InputValues::F64(vals),
+                    &spec,
+                    PackingSpec::Simple {
+                        bits_per_value: bpv,
+                        decimal_scale_factor: 0,
+                    },
+                )
+                .unwrap();
+
+                let subs = scan_bytes(&msg);
+                assert_eq!(subs.len(), 1);
+                let grid = extract_submessage_grid(&msg, &subs[0]);
+                let mut out = vec![0.0_f64; 12];
+                let mut os = OutputSlice::F64(&mut out);
+                decode_submessage(
+                    &msg,
+                    &subs[0],
+                    &grid,
+                    DecodeOptions {
+                        missing_value: f64::NAN,
+                        apply_alternative_row_scan: false,
+                    },
+                    &mut os,
+                )
+                .unwrap();
+
+                let tol = (dense[11] - dense[0]) / (((1u64 << bpv) - 1) as f64) * 2.0;
+                for i in 0..12 {
+                    if has_nan && (i == 2 || i == 7) {
+                        assert!(out[i].is_nan(), "bpv={bpv} idx={i} expected NaN");
+                    } else {
+                        let err = (out[i] - vals[i]).abs();
+                        assert!(
+                            err <= tol.max(1e-4),
+                            "bpv={bpv} has_nan={has_nan} idx={i} got={} expected={} err={err} tol={tol}",
+                            out[i],
+                            vals[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg2000_5_40_encode_decode_roundtrip_dense_bitmap_and_constant() {
+        let mut spec = Grib2EncodeSpec::default();
+        spec.grid = GridSpec::RegularLl {
+            ni: 5,
+            nj: 4,
+            lat_first: 30.0,
+            lat_last: 10.0,
+            lon_first: 100.0,
+            lon_last: 140.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+
+        // Dense 16-bit & 32-bit lossless + lossy + bitmap + constant
+        let dense: Vec<f64> = (0..20).map(|i| 250.0 + (i as f64) * 1.25).collect();
+        let mut with_nan = dense.clone();
+        with_nan[3] = f64::NAN;
+        with_nan[14] = f64::NAN;
+        let constant = vec![273.15_f64; 20];
+
+        for (vals, packing) in [
+            (
+                &dense,
+                PackingSpec::Jpeg2000 {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                    compression_type: 0,
+                    compression_ratio: 255,
+                },
+            ),
+            (
+                &dense,
+                PackingSpec::Jpeg2000 {
+                    bits_per_value: 28,
+                    decimal_scale_factor: 0,
+                    compression_type: 0,
+                    compression_ratio: 255,
+                },
+            ),
+            (
+                &dense,
+                PackingSpec::Jpeg2000 {
+                    bits_per_value: 32,
+                    decimal_scale_factor: 0,
+                    compression_type: 0,
+                    compression_ratio: 255,
+                },
+            ),
+            (
+                &with_nan,
+                PackingSpec::Jpeg2000 {
+                    bits_per_value: 20,
+                    decimal_scale_factor: 0,
+                    compression_type: 0,
+                    compression_ratio: 255,
+                },
+            ),
+            (
+                &constant,
+                PackingSpec::Jpeg2000 {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                    compression_type: 0,
+                    compression_ratio: 255,
+                },
+            ),
+        ] {
+            let msg = encode_grib2_message(InputValues::F64(vals), &spec, packing).unwrap();
+            let subs = scan_bytes(&msg);
+            let grid = extract_submessage_grid(&msg, &subs[0]);
+            let mut out = vec![0.0_f64; 20];
+            let mut os = OutputSlice::F64(&mut out);
+            decode_submessage(
+                &msg,
+                &subs[0],
+                &grid,
+                DecodeOptions {
+                    missing_value: f64::NAN,
+                    apply_alternative_row_scan: false,
+                },
+                &mut os,
+            )
+            .unwrap();
+            for i in 0..20 {
+                if vals[i].is_nan() {
+                    assert!(out[i].is_nan());
+                } else {
+                    assert!(
+                        (out[i] - vals[i]).abs() < 1e-3,
+                        "mismatch at {i}: {} vs {}",
+                        out[i],
+                        vals[i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg2000_5_40_large_1d_bitmap_and_65536_eccodes_crosscheck() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut spec_2d = Grib2EncodeSpec::default();
+        spec_2d.grid = GridSpec::RegularLl {
+            ni: 360,
+            nj: 181,
+            lat_first: 90.0,
+            lat_last: -90.0,
+            lon_first: 0.0,
+            lon_last: 359.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        // 181*360 = 65,160 points with 3,200 NaNs -> 61,960 coded points (1D strip > 32,768)
+        let mut bitmap_181x360 = vec![0.0_f64; 181 * 360];
+        let mut coded = 0usize;
+        for (i, slot) in bitmap_181x360.iter_mut().enumerate() {
+            if i % 20 == 0 && coded + (181 * 360 - i) > 61_960 {
+                *slot = f64::NAN;
+            } else {
+                *slot = 200.0 + ((i as f64) * 0.0025);
+                coded += 1;
+            }
+        }
+        assert_eq!(coded, 61_960);
+
+        let mut spec_1d = Grib2EncodeSpec::default();
+        spec_1d.grid = GridSpec::RegularLl {
+            ni: 65_536,
+            nj: 1,
+            lat_first: 0.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 100.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        let vals_65536: Vec<f64> = (0..65_536).map(|i| (i % 16384) as f64).collect();
+
+        for (spec, vals, bpv) in [
+            (&spec_2d, &bitmap_181x360, 8u8),
+            (&spec_2d, &bitmap_181x360, 16u8),
+            (&spec_2d, &bitmap_181x360, 25u8),
+            (&spec_1d, &vals_65536, 16u8),
+            (&spec_1d, &vals_65536, 25u8),
+        ] {
+            let msg = encode_grib2_message(
+                InputValues::F64(vals),
+                spec,
+                PackingSpec::Jpeg2000 {
+                    bits_per_value: bpv,
+                    decimal_scale_factor: 0,
+                    compression_type: 0,
+                    compression_ratio: 255,
+                },
+            )
+            .unwrap();
+
+            let subs = scan_bytes(&msg);
+            let grid = extract_submessage_grid(&msg, &subs[0]);
+            let mut out = vec![0.0_f64; vals.len()];
+            let mut os = OutputSlice::F64(&mut out);
+            decode_submessage(
+                &msg,
+                &subs[0],
+                &grid,
+                DecodeOptions {
+                    missing_value: f64::NAN,
+                    apply_alternative_row_scan: false,
+                },
+                &mut os,
+            )
+            .unwrap();
+
+            // Verify against ecCodes 2.50.0 when installed in the environment.
+            let py_script = "
+import sys, eccodes, struct
+raw = sys.stdin.buffer.read()
+gid = eccodes.codes_new_from_message(raw)
+eccodes.codes_set(gid, 'missingValue', -9999.0)
+vals = eccodes.codes_get_values(gid)
+eccodes.codes_release(gid)
+sys.stdout.buffer.write(struct.pack(f'<{len(vals)}d', *vals))
+";
+            let mut child = match Command::new("python3")
+                .args(["-B", "-c", py_script])
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(&msg).unwrap();
+            }
+            let output = child.wait_with_output().unwrap();
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.contains("No module named 'eccodes'")
+                    || stderr.contains("Unable to load ecCodes")
+                {
+                    continue;
+                }
+                panic!("ecCodes failed for bpv={bpv}: {stderr}");
+            }
+            assert_eq!(output.stdout.len(), vals.len() * 8);
+            for (i, chunk) in output.stdout.chunks_exact(8).enumerate() {
+                let ec_val = f64::from_le_bytes(chunk.try_into().unwrap());
+                if out[i].is_nan() {
+                    assert_eq!(ec_val, -9999.0, "bitmap NaN mismatch at {i} bpv={bpv}");
+                } else {
+                    assert!(
+                        (out[i] - ec_val).abs() < 1e-12,
+                        "gribx vs ecCodes mismatch at {i} bpv={bpv}: {} vs {}",
+                        out[i],
+                        ec_val
+                    );
+                }
+            }
+        }
+    }
 }

@@ -16,7 +16,6 @@ import numpy as np
 import xarray as xr
 
 from . import (
-    UnsupportedPackingError,
     encode_grib2_message,
     lookup_grib2_param,
     write_grib2_messages,
@@ -356,17 +355,10 @@ def _infer_healpix_nside(npts: int, context: str) -> int:
 
 
 def _validate_fallback_and_packing(packing: str, fallback: str) -> bool:
-    """Validate ``fallback`` and return ``True`` when ``grid_jpeg`` needs ecCodes repacking."""
+    """Validate ``fallback``; all supported packings (including ``grid_jpeg``) encode natively in Rust."""
+    _ = packing
     if fallback not in ("none", "eccodes"):
         raise ValueError(f"unsupported fallback {fallback!r}, expected 'none' or 'eccodes'")
-    if packing in ("jpeg", "grid_jpeg"):
-        if fallback == "none":
-            raise UnsupportedPackingError(
-                "pure-Rust GRIB2 writer does not encode JPEG2000 ('jpeg'/'grid_jpeg'); "
-                "use packing='ccsds' or packing='png' for pure-Rust compression, "
-                "or pass fallback='eccodes' (requires `pip install gribx[eccodes]`)"
-            )
-        return True
     return False
 
 
