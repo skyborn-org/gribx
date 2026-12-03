@@ -456,26 +456,8 @@ pre {
 .hero-tag {
   display: inline-flex;
   align-items: center;
-  gap: 14px;
-  margin-bottom: 28px;
-}
-
-.hero-tag__num {
-  display: inline-flex;
-  align-items: center;
   justify-content: center;
-  min-width: 34px;
-  height: 28px;
-  padding: 0 8px;
-  background: var(--app);
-  color: #ffffff;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-}
-
-[data-theme="dark"] .hero-tag__num {
-  color: #0b0b0c;
+  margin-bottom: 28px;
 }
 
 .hero-tag__name {
@@ -1114,6 +1096,12 @@ html[data-ruler-scrub="on"] {
 @media (max-width: 680px) {
   .topbar-nav {
     display: none;
+  }
+
+  .hero-emblem {
+    width: 96px;
+    height: 96px;
+    margin-bottom: 20px;
   }
 
   .hairline-grid {
