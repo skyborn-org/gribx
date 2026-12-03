@@ -1,12 +1,12 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/gribx-wordmark-dark.svg" />
-    <img src="docs/assets/gribx-wordmark.svg" alt="GRIBX" height="32" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-wordmark-dark.svg" />
+    <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-wordmark.svg" alt="GRIBX" height="32" />
   </picture>
 </p>
 
 <p align="center">
-  <img src="docs/assets/gribx-logo.svg" alt="gribx emblem" width="112" height="112" />
+  <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-logo.svg" alt="gribx emblem" width="112" height="112" />
 </p>
 
 <h1 align="center">gribx</h1>
@@ -17,12 +17,13 @@
 </p>
 
 <p align="center">
+  <a href="https://pypi.org/project/gribx/"><img src="https://img.shields.io/pypi/v/gribx?style=flat-square&color=1E6AF5" alt="PyPI" /></a>
   <a href="https://github.com/skyborn-org/gribx/actions/workflows/ci.yml"><img src="https://github.com/skyborn-org/gribx/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/skyborn-org/gribx/actions/workflows/security.yml"><img src="https://github.com/skyborn-org/gribx/actions/workflows/security.yml/badge.svg" alt="Security Audit" /></a>
   <a href="https://github.com/skyborn-org/gribx/actions/workflows/build-wheels.yml"><img src="https://github.com/skyborn-org/gribx/actions/workflows/build-wheels.yml/badge.svg" alt="Build Wheels" /></a>
   <a href="https://gribx.readthedocs.io/en/latest/"><img src="https://img.shields.io/badge/docs-Read_the_Docs-0D4F8B?style=flat-square" alt="docs: Read the Docs" /></a>
   <img src="https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_Windows-101014?style=flat-square" alt="macOS · Linux · Windows" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-475569?style=flat-square" alt="Apache-2.0" /></a>
+  <a href="https://github.com/skyborn-org/gribx/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-475569?style=flat-square" alt="Apache-2.0" /></a>
 </p>
 
 <p align="center">
@@ -35,10 +36,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/gribx-demo.gif" alt="gribx v0.2.0 overview — pure-Rust GRIB1/GRIB2 decoder and writer" width="100%" />
+  <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-demo.gif" alt="gribx v0.2.0 overview — pure-Rust GRIB1/GRIB2 decoder and writer" width="100%" />
 </p>
 <p align="center">
-  <sub><i>26.25 s launch film showcase — <a href="docs/assets/gribx-promo.mp4">watch 1080p60 MP4 with soundtrack</a></i></sub>
+  <sub><i>26.25 s launch film showcase — <a href="https://github.com/skyborn-org/gribx/blob/main/docs/assets/gribx-promo.mp4">watch 1080p60 MP4 with soundtrack</a></i></sub>
 </p>
 
 ---
@@ -62,9 +63,9 @@ Measured on multi-grid GRIB files (`465 MiB` to `3.63 GiB`, 26-core Intel Xeon G
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks.svg" />
-    <img src="docs/assets/benchmarks.svg" alt="GRIB benchmarks: gribx vs cfgrib wall-clock time and peak memory" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/benchmarks-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/benchmarks.svg" />
+    <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/benchmarks.svg" alt="GRIB benchmarks: gribx vs cfgrib wall-clock time and peak memory" width="100%" />
   </picture>
 </p>
 
@@ -162,7 +163,7 @@ For full API reference, low-level batch decoding, and custom table overlays, see
 ## Architecture
 
 <p align="center">
-  <img src="docs/assets/architecture-pipeline.svg" alt="Pure-Rust GRIB1 and GRIB2 decoding pipeline" width="100%" /><br />
+  <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/architecture-pipeline.svg" alt="Pure-Rust GRIB1 and GRIB2 decoding pipeline" width="100%" /><br />
   <sub>Pure-Rust memory-mapped scanning, WMO metadata resolution, parallel template codecs, and direct-to-NumPy output.</sub>
 </p>
 
@@ -183,4 +184,4 @@ For full API reference, low-level batch decoding, and custom table overlays, see
 <a id="license"></a>
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). See [`NOTICE`](NOTICE) for attribution details.
+Licensed under the [Apache License, Version 2.0](https://github.com/skyborn-org/gribx/blob/main/LICENSE). See [`NOTICE`](https://github.com/skyborn-org/gribx/blob/main/NOTICE) for attribution details.

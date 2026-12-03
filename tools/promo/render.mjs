@@ -241,6 +241,7 @@ async function main() {
 
     if (STILLS_ONLY) {
       const keyframes = [
+        ['01a_pre_drop.png', 1.20],
         ['01_open.png', 2.40],
         ['02_pain.png', 6.45],
         ['03_scan.png', 9.80],
