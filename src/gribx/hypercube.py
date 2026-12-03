@@ -647,6 +647,7 @@ class GribFieldIndex:
         index_keys: list[str],
         field_ids_index: list[tuple[tuple[Any, ...], list[int]]],
         filter_by_keys: dict[str, Any] | None = None,
+        source_spec: tuple[Any, ...] | None = None,
     ) -> None:
         self.grib_index = grib_index
         self.metas = metas
@@ -655,6 +656,19 @@ class GribFieldIndex:
         self.field_ids_index = field_ids_index
         self.filter_by_keys = dict(filter_by_keys or {})
         self._header_values: dict[str, list[Any]] | None = None
+        if source_spec is not None:
+            self._source_spec: tuple[Any, ...] = source_spec
+        elif source_path not in (
+            "<bytes>",
+            "<chunks>",
+            "<BytesIO>",
+            "<file-like>",
+            "<GribIndex>",
+            "<fieldset>",
+        ) and os.path.exists(source_path):
+            self._source_spec = ("file", os.path.abspath(source_path), False, False, (), True)
+        else:
+            self._source_spec = ("memory", False, False, (), True)
 
     def meta_for(self, msg_idx: int) -> dict[str, Any]:
         """Return full metadata dict for ``msg_idx`` without materializing all messages."""
@@ -670,6 +684,7 @@ class GribFieldIndex:
         index_keys: Sequence[str],
         metas: list[dict[str, Any]] | None = None,
         filter_by_keys: Mapping[str, Any] | None = None,
+        source_spec: tuple[Any, ...] | None = None,
     ) -> GribFieldIndex:
         keys_list = list(index_keys)
         fbk_dict = dict(filter_by_keys) if filter_by_keys else None
@@ -685,6 +700,7 @@ class GribFieldIndex:
                         index_keys=keys_list,
                         field_ids_index=rust_groups,
                         filter_by_keys=fbk_dict,
+                        source_spec=source_spec,
                     )
             metas = grib_index.metadata()
 
@@ -730,6 +746,7 @@ class GribFieldIndex:
             source_path=source_path,
             index_keys=keys_list,
             field_ids_index=list(field_ids_index.items()),
+            source_spec=source_spec,
         )
         if fbk_dict:
             return built.subindex(fbk_dict)
@@ -780,6 +797,7 @@ class GribFieldIndex:
             index_keys=self.index_keys,
             field_ids_index=filtered,
             filter_by_keys=combined_fbk,
+            source_spec=self._source_spec,
         )
 
     def first_index(self) -> int:
@@ -917,6 +935,114 @@ def _build_contiguous_ranges_1d(indices: list[int]) -> list[tuple[int, int]] | N
     return ranges
 
 
+def _build_source_spec(
+    path: Any,
+    *,
+    read_keys: Iterable[str] = (),
+    errors: str = "warn",
+    prefer_local: bool = False,
+    definitions_path: Sequence[str] | None = None,
+) -> tuple[Any, ...]:
+    """Build a compact picklable source descriptor for file- or memory-backed arrays."""
+    read_pv = "pv" in set(read_keys)
+    defs_list = defs_list_or_none(definitions_path)
+    skip_corrupted = errors != "raise"
+    if isinstance(path, (str, os.PathLike)):
+        return (
+            "file",
+            os.path.abspath(os.fspath(path)),
+            read_pv,
+            bool(prefer_local),
+            tuple(defs_list or ()),
+            skip_corrupted,
+        )
+    return (
+        "memory",
+        read_pv,
+        bool(prefer_local),
+        tuple(defs_list or ()),
+        skip_corrupted,
+    )
+
+
+def _pack_memory_messages(
+    idx: GribIndex,
+    referenced: Iterable[int],
+) -> tuple[list[bytes], dict[int, int]]:
+    """Pack only referenced GRIB messages in compact ``0..k-1`` order, preserving GRIB2 subIndex."""
+    unique_refs = sorted(set(referenced))
+    if not unique_refs:
+        return [], {}
+    n_total = len(idx)
+    seen_bases: dict[int, int] = {}
+    msgs: list[bytes] = []
+    remap: dict[int, int] = {}
+    new_cursor = 0
+    for old_idx in unique_refs:
+        sub_idx = int(idx.sub_index(old_idx))
+        base_idx = old_idx - sub_idx
+        if base_idx not in seen_bases:
+            n_subs = 1
+            while base_idx + n_subs < n_total and int(idx.sub_index(base_idx + n_subs)) > 0:
+                n_subs += 1
+            msgs.append(idx.raw_message_bytes(old_idx))
+            seen_bases[base_idx] = new_cursor
+            new_cursor += n_subs
+        remap[old_idx] = seen_bases[base_idx] + sub_idx
+    return msgs, remap
+
+
+def _open_index_from_bytes(
+    raw_bytes: bytes | memoryview,
+    *,
+    prefer_local: bool = False,
+    definitions_path: list[str] | None = None,
+    read_pv: bool = False,
+    skip_corrupted: bool = True,
+) -> GribIndex:
+    try:
+        return GribIndex.from_bytes(
+            raw_bytes,  # type: ignore[arg-type]
+            prefer_local=prefer_local,
+            definitions_path=definitions_path,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+        )
+    except TypeError:
+        return GribIndex.from_bytes(
+            raw_bytes,  # type: ignore[arg-type]
+            prefer_local=prefer_local,
+            definitions_path=definitions_path,
+            read_pv=read_pv,
+        )
+
+
+def _open_index_from_chunks(
+    chunks: Sequence[bytes | bytearray | memoryview],
+    *,
+    prefer_local: bool = False,
+    definitions_path: list[str] | None = None,
+    read_pv: bool = False,
+    skip_corrupted: bool = True,
+) -> GribIndex:
+    from_chunks = getattr(GribIndex, "from_chunks", None)
+    if callable(from_chunks):
+        return from_chunks(
+            chunks,
+            prefer_local=prefer_local,
+            definitions_path=definitions_path,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+        )
+    return _open_index_from_bytes(
+        b"".join(bytes(c) for c in chunks),
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
+        read_pv=read_pv,
+        skip_corrupted=skip_corrupted,
+    )
+
+
 class GribxOnDiskArray:
     """Lazy array backed by ``GribIndex.decode_batch``, ``GribJump`` range decoding, and optional ecCodes fallback."""
 
@@ -929,16 +1055,116 @@ class GribxOnDiskArray:
         geo_ndim: int = 1,
         dtype: Any = DEFAULT_VALUES_DTYPE,
         fallback: str = "none",
+        source_spec: tuple[Any, ...] | None = None,
     ) -> None:
         if fallback not in ("none", "eccodes"):
             raise ValueError(f"unsupported fallback {fallback!r}, expected 'none' or 'eccodes'")
-        self.index = index
+        self._index: GribIndex | None = index
         self.metas = metas
         self.shape = shape
         self.field_id_index = field_id_index
         self.geo_ndim = geo_ndim
         self.dtype = np.dtype(dtype)
         self.fallback = fallback
+        self._source_spec: tuple[Any, ...] = (
+            source_spec
+            if source_spec is not None
+            else ("memory", False, False, (), True)
+        )
+        self._raw_payload: bytes | list[bytes] | None = None
+
+    @property
+    def index(self) -> GribIndex:
+        if self._index is None:
+            kind = self._source_spec[0]
+            if kind == "file":
+                _, path_str, read_pv, prefer_local, defs_tuple, skip_corrupted = self._source_spec
+                self._index = open_grib_index(
+                    path_str,
+                    read_keys=("pv",) if read_pv else (),
+                    errors="ignore" if skip_corrupted else "raise",
+                    prefer_local=prefer_local,
+                    definitions_path=list(defs_tuple) if defs_tuple else None,
+                    cache_index=True,
+                )
+            elif kind == "memory":
+                _, read_pv, prefer_local, defs_tuple, skip_corrupted = self._source_spec
+                raw_payload = self._raw_payload
+                defs_list = list(defs_tuple) if defs_tuple else None
+                if isinstance(raw_payload, (list, tuple)):
+                    self._index = _open_index_from_chunks(
+                        raw_payload,
+                        prefer_local=prefer_local,
+                        definitions_path=defs_list,
+                        read_pv=read_pv,
+                        skip_corrupted=skip_corrupted,
+                    )
+                else:
+                    self._index = _open_index_from_bytes(
+                        raw_payload or b"",
+                        prefer_local=prefer_local,
+                        definitions_path=defs_list,
+                        read_pv=read_pv,
+                        skip_corrupted=skip_corrupted,
+                    )
+            else:
+                raise ValueError(f"unsupported _source_spec kind {kind!r}")
+        return self._index
+
+    @index.setter
+    def index(self, value: GribIndex | None) -> None:
+        self._index = value
+
+    def __getstate__(self) -> tuple[Any, ...]:
+        if self._source_spec[0] == "file":
+            return (
+                self._source_spec,
+                self.shape,
+                self.field_id_index,
+                self.geo_ndim,
+                self.dtype.str,
+                self.fallback,
+            )
+        if self._index is None and self._raw_payload is not None:
+            return (
+                self._source_spec,
+                self.shape,
+                self.field_id_index,
+                self.geo_ndim,
+                self.dtype.str,
+                self.fallback,
+                self._raw_payload,
+            )
+        referenced = [m for mids in self.field_id_index.values() for m in mids]
+        raw_payload, remap = _pack_memory_messages(self.index, referenced)
+        remapped_index = {
+            k: [remap[m] for m in mids] for k, mids in self.field_id_index.items()
+        }
+        return (
+            self._source_spec,
+            self.shape,
+            remapped_index,
+            self.geo_ndim,
+            self.dtype.str,
+            self.fallback,
+            raw_payload,
+        )
+
+    def __setstate__(self, state: tuple[Any, ...]) -> None:
+        if len(state) == 6:
+            source_spec, shape, field_id_index, geo_ndim, dtype_str, fallback = state
+            raw_payload = None
+        else:
+            source_spec, shape, field_id_index, geo_ndim, dtype_str, fallback, raw_payload = state
+        self._source_spec = source_spec
+        self.shape = shape
+        self.field_id_index = field_id_index
+        self.geo_ndim = geo_ndim
+        self.dtype = np.dtype(dtype_str)
+        self.fallback = fallback
+        self._index = None
+        self.metas = None
+        self._raw_payload = raw_payload
 
     def _dtype_str(self) -> str:
         if self.dtype == np.dtype("float64"):
@@ -1504,6 +1730,7 @@ def build_variable_components(
         geo_ndim=len(geo_dims),
         dtype=values_dtype,
         fallback=fallback,
+        source_spec=index._source_spec,
     )
 
     if "time" in coord_vars and "step" in coord_vars:
@@ -1652,6 +1879,41 @@ class Dataset:
     variables: dict[str, Variable]
     attributes: dict[str, Any]
     encoding: dict[str, Any]
+    _grib_index: GribIndex | None = field(default=None, repr=False, compare=False)
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "dimensions": self.dimensions,
+            "variables": self.variables,
+            "attributes": self.attributes,
+            "encoding": self.encoding,
+            "_grib_index": None,
+        }
+
+    def _resolve_grib_index(self) -> GribIndex:
+        if self._grib_index is not None:
+            return self._grib_index
+        for var in self.variables.values():
+            if isinstance(var.data, GribxOnDiskArray):
+                idx = var.data.index
+                self._grib_index = idx
+                return idx
+        raise RuntimeError("Dataset has no underlying GribIndex for metadata inspection")
+
+    def grid_spec(self, index: int = 0) -> dict[str, Any]:
+        """Return pure-Python structured grid metadata for submessage ``index``."""
+        return self._resolve_grib_index().grid_spec(index)
+
+    def vertical_coords(
+        self,
+        index: int | None = None,
+        filter_by_keys: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Return pure-Python vertical coordinate metadata (including ``ak``/``bk`` when present)."""
+        return self._resolve_grib_index().vertical_coords(
+            index=index,
+            filter_by_keys=filter_by_keys,
+        )
 
 
 def compute_index_keys(
@@ -1707,9 +1969,11 @@ def coerce_grib_source(
 
 
 def source_display_label(source: Any) -> str:
-    """Return a non-consuming display label for a path, bytes buffer, or file-like source."""
+    """Return a non-consuming display label for a path, bytes buffer, chunks, or file-like source."""
     if isinstance(source, (bytes, bytearray, memoryview)):
         return "<bytes>"
+    if isinstance(source, (list, tuple)):
+        return "<chunks>"
     if isinstance(source, io.BytesIO):
         return "<BytesIO>"
     if callable(getattr(source, "read", None)):
@@ -1727,11 +1991,19 @@ def open_grib_index(
     definitions_path: Sequence[str] | None = None,
     cache_index: bool = True,
 ) -> GribIndex:
-    """Open a GRIB file, ``bytes`` buffer, or file-like stream via ``GribIndex``."""
-    path_str, raw_bytes, source_label = coerce_grib_source(path)
+    """Open a GRIB file, ``bytes`` buffer, chunk sequence, or file-like stream via ``GribIndex``."""
     read_pv = "pv" in set(read_keys)
     defs_list = list(definitions_path) if definitions_path is not None else None
     skip_corrupted = errors != "raise"
+
+    if isinstance(path, (list, tuple)):
+        path_str: str | None = None
+        raw_bytes: bytes | memoryview | None = None
+        raw_chunks: Sequence[bytes | bytearray | memoryview] | None = path
+        source_label = "<chunks>"
+    else:
+        path_str, raw_bytes, source_label = coerce_grib_source(path)
+        raw_chunks = None
 
     cache_key: tuple[Any, ...] | None = None
     idx: GribIndex | None = None
@@ -1760,22 +2032,22 @@ def open_grib_index(
                 from_cache = True
 
     if idx is None:
-        if raw_bytes is not None:
-            try:
-                idx = GribIndex.from_bytes(
-                    raw_bytes,
-                    prefer_local=prefer_local,
-                    definitions_path=defs_list,
-                    read_pv=read_pv,
-                    skip_corrupted=skip_corrupted,
-                )
-            except TypeError:
-                idx = GribIndex.from_bytes(
-                    raw_bytes,
-                    prefer_local=prefer_local,
-                    definitions_path=defs_list,
-                    read_pv=read_pv,
-                )
+        if raw_chunks is not None:
+            idx = _open_index_from_chunks(
+                raw_chunks,
+                prefer_local=prefer_local,
+                definitions_path=defs_list,
+                read_pv=read_pv,
+                skip_corrupted=skip_corrupted,
+            )
+        elif raw_bytes is not None:
+            idx = _open_index_from_bytes(
+                raw_bytes,
+                prefer_local=prefer_local,
+                definitions_path=defs_list,
+                read_pv=read_pv,
+                skip_corrupted=skip_corrupted,
+            )
         else:
             assert path_str is not None
             try:
@@ -1832,7 +2104,7 @@ def open_from_index(
         extra_coords=extra_coords,
         **kwargs,
     )
-    return Dataset(dimensions, variables, attributes, encoding)
+    return Dataset(dimensions, variables, attributes, encoding, _grib_index=index.grib_index)
 
 
 def open_file(
@@ -1865,6 +2137,13 @@ def open_file(
             definitions_path=defs_list_or_none(definitions_path),
             cache_index=cache_index,
         )
+    source_spec = _build_source_spec(
+        path,
+        read_keys=read_keys_list,
+        errors=errors,
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
+    )
     ignored = set(ignore_keys)
     index_keys = [
         k
@@ -1876,6 +2155,7 @@ def open_file(
         source_label,
         index_keys,
         filter_by_keys=fbk,
+        source_spec=source_spec,
     )
     return open_from_index(
         filtered,
@@ -1927,16 +2207,16 @@ def open_fieldset(
     """Build a ``gribx.hypercube.Dataset`` from a mapping or iterable of GRIB fields/messages."""
     _ = indexpath  # Accepted for cfgrib API parity; gribx never writes .idx files.
     if isinstance(fieldset, (bytes, bytearray, memoryview)):
-        raw_stream = bytes(fieldset)
+        source: Any = fieldset if isinstance(fieldset, (bytes, memoryview)) else bytes(fieldset)
     else:
         items = fieldset.values() if isinstance(fieldset, Mapping) else fieldset
         chunks = [_fieldset_item_to_bytes(item, definitions_path=definitions_path) for item in items]
         if not chunks:
             raise EOFError("No valid GRIB message found: '<fieldset>'")
-        raw_stream = b"".join(chunks)
+        source = chunks
 
     return open_file(
-        raw_stream,
+        source,
         errors=errors,
         filter_by_keys=filter_by_keys,
         read_keys=read_keys,
@@ -2087,6 +2367,13 @@ def extract_points(
             definitions_path=defs_list_or_none(definitions_path),
             cache_index=cache_index,
         )
+    source_spec = _build_source_spec(
+        source,
+        read_keys=read_keys_list,
+        errors=errors,
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
+    )
 
     ignored = set(ignore_keys)
     index_keys = [
@@ -2099,6 +2386,7 @@ def extract_points(
         source_label,
         index_keys,
         filter_by_keys=fbk,
+        source_spec=source_spec,
     )
     if not filtered.field_ids_index:
         raise ValueError(f"no GRIB messages matched filter_by_keys={fbk!r}")

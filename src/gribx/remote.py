@@ -809,6 +809,20 @@ def _extract_coalesced_items(
     return out
 
 
+def _extract_coalesced_views(
+    coalesced: Sequence[Mapping[str, Any]],
+    buffers: Sequence[bytes],
+) -> dict[int, memoryview]:
+    out: dict[int, memoryview] = {}
+    for cr, buf in zip(coalesced, buffers):
+        mv = memoryview(buf)
+        for it in cr["items"]:
+            rel = int(it["rel_offset"])
+            ln = int(it["length"])
+            out[int(it["id"])] = mv[rel : rel + ln]
+    return out
+
+
 def _plan_sliced_pull(
     matched: Sequence[Mapping[str, Any]],
     prefixes: Mapping[int, bytes],
@@ -910,8 +924,42 @@ def _decode_sliced_pull(
     )
 
 
-def _open_from_raw_and_slice(
-    raw_stream: bytes,
+_BACKEND_PARAM_NAMES = frozenset(
+    {
+        "lock",
+        "indexpath",
+        "filter_by_keys",
+        "read_keys",
+        "ignore_keys",
+        "encode_cf",
+        "squeeze",
+        "time_dims",
+        "errors",
+        "extra_coords",
+        "coords_as_attributes",
+        "cache_geo_coords",
+        "cache_index",
+        "values_dtype",
+        "fallback",
+        "prefer_local",
+        "definitions_path",
+    }
+)
+_DECODE_PARAM_NAMES = frozenset(
+    {
+        "mask_and_scale",
+        "decode_times",
+        "concat_characters",
+        "decode_coords",
+        "drop_variables",
+        "use_cftime",
+        "decode_timedelta",
+    }
+)
+
+
+def _open_from_chunks_and_slice(
+    chunks: Sequence[bytes | bytearray | memoryview],
     filter_by_keys: Mapping[str, Any] | None,
     dataset_kwargs: Mapping[str, Any],
     *,
@@ -919,12 +967,40 @@ def _open_from_raw_and_slice(
     lat_slice: Any = None,
     lon_slice: Any = None,
 ) -> xr.Dataset:
-    from .xarray_plugin import open_dataset
+    from .xarray_plugin import GribxDataStore, _decode_store_to_dataset, apply_preferred_chunks
 
     ds_kwargs = dict(dataset_kwargs)
-    if filter_by_keys and "backend_kwargs" not in ds_kwargs:
-        ds_kwargs["backend_kwargs"] = {"filter_by_keys": dict(filter_by_keys)}
-    ds = open_dataset(raw_stream, **ds_kwargs)
+    chunks_arg = ds_kwargs.pop("chunks", None)
+    backend_kwargs = dict(ds_kwargs.pop("backend_kwargs", None) or {})
+    decode_kwargs: dict[str, Any] = {}
+    for key, val in ds_kwargs.items():
+        if key in _DECODE_PARAM_NAMES:
+            decode_kwargs[key] = val
+        elif key in _BACKEND_PARAM_NAMES:
+            backend_kwargs.setdefault(key, val)
+        else:
+            raise TypeError(f"unexpected dataset keyword argument {key!r}")
+
+    if filter_by_keys and "filter_by_keys" not in backend_kwargs:
+        backend_kwargs["filter_by_keys"] = dict(filter_by_keys)
+
+    read_keys = backend_kwargs.get("read_keys", ())
+    errors = str(backend_kwargs.get("errors", "warn"))
+    prefer_local = bool(backend_kwargs.get("prefer_local", False))
+    definitions_path = backend_kwargs.get("definitions_path", None)
+    chunk_list = list(chunks)
+    grib_index = hypercube.open_grib_index(
+        chunk_list,
+        read_keys=read_keys,
+        errors=errors,
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
+        cache_index=False,
+    )
+    store = GribxDataStore(chunk_list, grib_index=grib_index, **backend_kwargs)
+    ds = _decode_store_to_dataset(store, **decode_kwargs)
+    if chunks_arg is not None:
+        ds = apply_preferred_chunks(ds, chunks_arg)
     if lat_slice is None and lon_slice is None:
         return ds
     assert prefix0 is not None
@@ -1025,9 +1101,10 @@ def open_remote(
             spans = [(i, int(e["offset"]), int(e["length"])) for i, e in enumerate(matched)]
             coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes)
             buffers = [fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in coalesced]
-            msg_chunks = _extract_coalesced_items(coalesced, buffers)
-            raw_stream = b"".join(msg_chunks[i] for i in range(len(matched)))
-            return _open_from_raw_and_slice(raw_stream, filter_by_keys, dataset_kwargs)
+            msg_views = _extract_coalesced_views(coalesced, buffers)
+            msg_chunks = [msg_views[i] for i in range(len(matched))]
+            del msg_views, buffers
+            return _open_from_chunks_and_slice(msg_chunks, filter_by_keys, dataset_kwargs)
 
         prefix_spans = [
             (i, int(e["offset"]), min(int(e["length"]), _DEFAULT_PREFIX_BYTES))
@@ -1084,13 +1161,13 @@ def open_remote(
             ]
             tails = _extract_coalesced_items(tail_coalesced, tail_buffers)
 
-        msg0 = prefixes[0] + tails.get(0, b"")
-        raw_stream = b"".join(
-            msg0 if i == 0 else (prefixes[i] + tails.get(i, b""))
+        msg0 = prefixes.pop(0) + tails.pop(0, b"")
+        msg_chunks = [
+            msg0 if i == 0 else (prefixes.pop(i) + tails.pop(i, b""))
             for i in range(len(matched))
-        )
-        return _open_from_raw_and_slice(
-            raw_stream,
+        ]
+        return _open_from_chunks_and_slice(
+            msg_chunks,
             filter_by_keys,
             dataset_kwargs,
             prefix0=msg0,
@@ -1211,9 +1288,10 @@ async def open_remote_async(
         spans = [(i, int(e["offset"]), int(e["length"])) for i, e in enumerate(matched)]
         coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes)
         buffers = await gather_coalesced(coalesced)
-        msg_chunks = _extract_coalesced_items(coalesced, buffers)
-        raw_stream = b"".join(msg_chunks[i] for i in range(len(matched)))
-        return _open_from_raw_and_slice(raw_stream, filter_by_keys, dataset_kwargs)
+        msg_views = _extract_coalesced_views(coalesced, buffers)
+        msg_chunks = [msg_views[i] for i in range(len(matched))]
+        del msg_views, buffers
+        return _open_from_chunks_and_slice(msg_chunks, filter_by_keys, dataset_kwargs)
 
     prefix_spans = [
         (i, int(e["offset"]), min(int(e["length"]), _DEFAULT_PREFIX_BYTES))
@@ -1264,13 +1342,13 @@ async def open_remote_async(
         tail_buffers = await gather_coalesced(tail_coalesced)
         tails = _extract_coalesced_items(tail_coalesced, tail_buffers)
 
-    msg0 = prefixes[0] + tails.get(0, b"")
-    raw_stream = b"".join(
-        msg0 if i == 0 else (prefixes[i] + tails.get(i, b""))
+    msg0 = prefixes.pop(0) + tails.pop(0, b"")
+    msg_chunks = [
+        msg0 if i == 0 else (prefixes.pop(i) + tails.pop(i, b""))
         for i in range(len(matched))
-    )
-    return _open_from_raw_and_slice(
-        raw_stream,
+    ]
+    return _open_from_chunks_and_slice(
+        msg_chunks,
         filter_by_keys,
         dataset_kwargs,
         prefix0=msg0,

@@ -897,44 +897,54 @@ def test_custom_definitions_path_write_lookup(tmp_path):
     np.testing.assert_allclose(ds_back["my_custom_idx"].values, vals, atol=0.0)
 
 
-def test_jpeg_write_guard_and_eccodes_fallback(tmp_path):
+def test_jpeg_write_pure_rust_and_eccodes_parity(tmp_path):
     da = _make_latlon_da("t")
 
-    with pytest.raises(gribx.UnsupportedPackingError, match="ccsds"):
-        gribx.to_grib(da, tmp_path / "no_fallback.grib2", no_warn=True, packing="jpeg")
+    out_pure = tmp_path / "pure_jpeg.grib2"
+    gribx.to_grib(da, out_pure, no_warn=True, packing="jpeg", bits_per_value=16)
+    meta_pure = gribx.GribIndex.open(str(out_pure)).meta_one(0)
+    assert meta_pure["packingType"] == "grid_jpeg"
+    assert meta_pure["bitsPerValue"] == 16
 
-    with pytest.raises(gribx.UnsupportedPackingError, match="eccodes"):
-        gribx.encode_grib2(
-            np.ones((4, 5), dtype=np.float64),
-            shortName="t",
-            typeOfLevel="surface",
-            level=0,
-            gridType="regular_ll",
-            latitudeOfFirstGridPointInDegrees=20.0,
-            latitudeOfLastGridPointInDegrees=-10.0,
-            longitudeOfFirstGridPointInDegrees=0.0,
-            longitudeOfLastGridPointInDegrees=40.0,
-            iDirectionIncrementInDegrees=10.0,
-            jDirectionIncrementInDegrees=10.0,
-            packing="grid_jpeg",
-        )
+    raw_lossless = gribx.encode_grib2(
+        np.arange(20, dtype=np.float64).reshape(4, 5) + 270.0,
+        shortName="t",
+        typeOfLevel="surface",
+        level=0,
+        gridType="regular_ll",
+        latitudeOfFirstGridPointInDegrees=20.0,
+        latitudeOfLastGridPointInDegrees=-10.0,
+        longitudeOfFirstGridPointInDegrees=0.0,
+        longitudeOfLastGridPointInDegrees=40.0,
+        iDirectionIncrementInDegrees=10.0,
+        jDirectionIncrementInDegrees=10.0,
+        packing="grid_jpeg",
+        bits_per_value=16,
+    )
+    idx_ll = gribx.GribIndex.from_bytes(raw_lossless)
+    assert idx_ll.meta_one(0)["packingType"] == "grid_jpeg"
+    np.testing.assert_allclose(
+        idx_ll.decode_one(0, dtype="float64"),
+        np.arange(20, dtype=np.float64) + 270.0,
+        atol=1e-3,
+    )
 
     pytest.importorskip("eccodes")
-    out_jpeg = tmp_path / "jpeg_fallback.grib2"
-    gribx.to_grib(
-        da,
-        out_jpeg,
-        no_warn=True,
-        packing="jpeg",
-        bits_per_value=16,
-        fallback="eccodes",
-    )
-    meta = gribx.GribIndex.open(str(out_jpeg)).meta_one(0)
-    assert meta["packingType"] == "grid_jpeg"
-    assert meta["bitsPerValue"] == 16
-
-    ds_gx = xr.open_dataset(out_jpeg, engine="gribx").load()
-    ds_cf = xr.open_dataset(out_jpeg, engine="cfgrib", backend_kwargs={"indexpath": ""}).load()
+    ds_gx = xr.open_dataset(out_pure, engine="gribx").load()
+    ds_cf = xr.open_dataset(out_pure, engine="cfgrib", backend_kwargs={"indexpath": ""}).load()
     np.testing.assert_allclose(ds_gx["t"].values, da.values, atol=1e-2)
     np.testing.assert_allclose(ds_gx["t"].values, ds_cf["t"].values, atol=1e-5)
+
+    out_lossy = tmp_path / "lossy_jpeg.grib2"
+    gribx.to_grib(
+        da,
+        out_lossy,
+        no_warn=True,
+        packing="grid_jpeg",
+        bits_per_value=16,
+        grib_keys={"typeOfCompressionUsed": 1, "targetCompressionRatio": 5},
+    )
+    ds_lossy_gx = xr.open_dataset(out_lossy, engine="gribx").load()
+    ds_lossy_cf = xr.open_dataset(out_lossy, engine="cfgrib", backend_kwargs={"indexpath": ""}).load()
+    np.testing.assert_allclose(ds_lossy_gx["t"].values, ds_lossy_cf["t"].values, atol=1e-5)
 

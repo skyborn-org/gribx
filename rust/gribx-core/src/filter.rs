@@ -5058,6 +5058,12 @@ pub fn parse_packing_spec(
             bits_per_value: bits_per_value.unwrap_or(16),
             decimal_scale_factor: dec,
         }),
+        "grid_jpeg" | "jpeg" => Ok(PackingSpec::Jpeg2000 {
+            bits_per_value: bits_per_value.unwrap_or(16),
+            decimal_scale_factor: dec,
+            compression_type: 0,
+            compression_ratio: 255,
+        }),
         "spectral_simple" => Ok(PackingSpec::SpectralSimple {
             bits_per_value: bits_per_value.unwrap_or(16),
             decimal_scale_factor: dec,

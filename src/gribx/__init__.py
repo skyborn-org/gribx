@@ -60,6 +60,20 @@ except ImportError:  # pragma: no cover
         def from_bytes(*args, **kwargs):
             raise RuntimeError("gribx._gribx_rs extension is not built")
 
+        @staticmethod
+        def from_chunks(*args, **kwargs):
+            raise RuntimeError("gribx._gribx_rs extension is not built")
+
+        def grid_spec(self, index: int = 0) -> dict[str, Any]:
+            raise RuntimeError("gribx._gribx_rs extension is not built")
+
+        def vertical_coords(
+            self,
+            index: int | None = None,
+            filter_by_keys: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            raise RuntimeError("gribx._gribx_rs extension is not built")
+
     def _not_built(*args, **kwargs):  # type: ignore[misc]
         raise RuntimeError("gribx._gribx_rs extension is not built")
 
@@ -91,6 +105,100 @@ from .filter import (  # noqa: E402
     inspect_grib,
     repack_grib,
 )
+
+
+def _open_lightweight_grib_index(
+    source: Any,
+    *,
+    prefer_local: bool = False,
+    definitions_path: Any = None,
+    read_pv: bool = False,
+    skip_corrupted: bool = False,
+) -> GribIndex:
+    """Resolve a path, bytes/memoryview, chunk sequence, stream, or ``GribIndex`` without importing numpy."""
+    if isinstance(source, GribIndex):
+        return source
+    from ._defs import defs_list_or_none
+
+    defs_list = defs_list_or_none(definitions_path)
+    if isinstance(source, (bytes, memoryview)):
+        return GribIndex.from_bytes(
+            source,  # type: ignore[arg-type]
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+        )
+    if isinstance(source, bytearray):
+        return GribIndex.from_bytes(
+            bytes(source),
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+        )
+    if isinstance(source, (list, tuple)):
+        return GribIndex.from_chunks(
+            source,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+        )
+    import io as _io
+    import os as _os
+
+    if isinstance(source, _io.BytesIO):
+        if source.closed:
+            raise ValueError("I/O operation on closed file.")
+        raw = source.getvalue() if source.tell() == 0 else source.read()
+        return GribIndex.from_bytes(
+            raw,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+        )
+    read_fn = getattr(source, "read", None)
+    if callable(read_fn):
+        raw = read_fn()
+        if isinstance(raw, (bytearray, memoryview)):
+            raw = bytes(raw)
+        return GribIndex.from_bytes(
+            raw,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+        )
+    return GribIndex.open(
+        _os.fspath(source),
+        prefer_local=prefer_local,
+        definitions_path=defs_list,
+        read_pv=read_pv,
+        skip_corrupted=skip_corrupted,
+    )
+
+
+def grid_spec(source: Any, index: int = 0, **kwargs: Any) -> dict[str, Any]:
+    """Return pure-Python structured grid metadata without importing NumPy or xarray."""
+    if not isinstance(source, GribIndex) and callable(getattr(source, "grid_spec", None)):
+        return source.grid_spec(index=index)
+    idx = _open_lightweight_grib_index(source, **kwargs)
+    return idx.grid_spec(index)
+
+
+def vertical_coords(
+    source: Any,
+    index: int | None = None,
+    filter_by_keys: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Return pure-Python vertical coordinate metadata without importing NumPy or xarray."""
+    if not isinstance(source, GribIndex) and callable(getattr(source, "vertical_coords", None)):
+        return source.vertical_coords(index=index, filter_by_keys=filter_by_keys)
+    idx = _open_lightweight_grib_index(source, **kwargs)
+    return idx.vertical_coords(index=index, filter_by_keys=filter_by_keys)
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "DatasetBuildError": (".hypercube", "DatasetBuildError"),
@@ -159,6 +267,7 @@ __all__ = [
     "filter_grib",
     "filter_grib_async",
     "filter_grib_files",
+    "grid_spec",
     "inspect_grib",
     "inspect_grib_headers",
     "inspect_grib_prefix",
@@ -182,5 +291,6 @@ __all__ = [
     "scan_files_parallel",
     "to_grib",
     "to_virtual_references",
+    "vertical_coords",
     "write_grib2_messages",
 ]

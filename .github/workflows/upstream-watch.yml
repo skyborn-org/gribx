@@ -42,6 +42,7 @@ jobs:
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_LOOKBACK_DAYS: ${{ inputs.lookback_days }}
           PYTHONDONTWRITEBYTECODE: "1"
+          UPSTREAM_WATCH_ASSIGNEE: QianyeSu
         run: |
           set -euo pipefail
           LOOKBACK="${INPUT_LOOKBACK_DAYS:-35}"
