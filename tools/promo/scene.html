@@ -389,14 +389,14 @@
         ctx.font = `500 18px ${MONO_FONT}`;
         ctx.fillStyle = PAL.ash;
         ctx.textAlign = 'center';
-        ctx.fillText('FIG. 01 // PURE-RUST ATMOSPHERIC BINARY ENGINE', W / 2, H / 2 + 190);
-        ctx.fillText('INIT · ZERO LIBECCODES · ZERO .IDX SIDECARS', W / 2, H / 2 + 224);
+        ctx.fillText('PURE-RUST ATMOSPHERIC BINARY ENGINE', W / 2, H / 2 + 190);
+        ctx.fillText('ZERO LIBECCODES · ZERO .IDX SIDECARS', W / 2, H / 2 + 224);
         ctx.restore();
       }
 
       // Bar 1 DROP (1.875s): Giant GRIBX typographic reveal
       if (t >= BAR - 0.03) {
-        drawEyebrow(ctx, '01 / GRIBX ENGINE', 'PURE RUST · GRIB1 & GRIB2 · V0.2.0', true);
+        drawEyebrow(ctx, 'GRIBX ENGINE', 'PURE RUST · GRIB1 & GRIB2 · V0.2.0', true);
         const slam = outExpo(mapRange(t, BAR, BAR + 0.30));
         const sc = lerp(1.16, 1.0, slam) + beatPulse * 0.014;
         ctx.save();
@@ -481,7 +481,7 @@
       for (let x = 96; x <= W - 96; x += 144) strokeLine(ctx, x, 110, x, H - 80, ctx.strokeStyle, 1);
       for (let y = 140; y <= H - 80; y += 120) strokeLine(ctx, 96, y, W - 96, y, ctx.strokeStyle, 1);
 
-      drawEyebrow(ctx, 'FORM 02 // LEGACY GRIB STACK DIAGNOSTIC', 'CASE: 3.63 GiB MULTI-GRID ARCHIVE', false);
+      drawEyebrow(ctx, 'LEGACY GRIB STACK DIAGNOSTIC', '3.63 GiB MULTI-GRID ARCHIVE', false);
 
       // Title
       const headSlide = outExpo(mapRange(localT, 0.0, 0.35));
@@ -530,7 +530,7 @@
       ctx.strokeRect(rx, ry, rw, rh);
       ctx.font = `600 16px ${MONO_FONT}`;
       ctx.fillStyle = PAL.boneMuted;
-      ctx.fillText('AUDIT VERDICT // BLOCKERS', rx + 36, ry + 54);
+      ctx.fillText('PIPELINE BLOCKERS', rx + 36, ry + 54);
       strokeLine(ctx, rx + 36, ry + 76, rx + rw - 36, ry + 76, 'rgba(16, 16, 20, 0.2)', 1.5);
 
       // 3 Hazard Red Architectural Stamps slamming on Beats 10, 11, 12
@@ -605,7 +605,7 @@
       const localT = t - 4 * BAR;
       ctx.fillStyle = PAL.ink;
       ctx.fillRect(0, 0, W, H);
-      drawEyebrow(ctx, '03 / ZERO-COPY MMAP SCANNER', 'LOCK-FREE RAYON · O320 · HEALPIX · PROJECTIONS', true);
+      drawEyebrow(ctx, 'ZERO-COPY MMAP SCANNER', 'LOCK-FREE RAYON · O320 · HEALPIX · PROJECTIONS', true);
 
       // Left column: Headline + live mmap byte stream + message counter
       const enter = outExpo(mapRange(localT, 0.0, 0.40));
@@ -802,7 +802,7 @@
       const localT = t - 6 * BAR;
       ctx.fillStyle = PAL.bone;
       ctx.fillRect(0, 0, W, H);
-      drawEyebrow(ctx, '04 / PURE-RUST CODECS + ISO/IEC 15444-1 JPEG2000', 'ZERO OPENJPEG · FULL 32-BIT PRECISION', false);
+      drawEyebrow(ctx, 'PURE-RUST CODECS · ISO/IEC 15444-1 JPEG2000', 'ZERO OPENJPEG · FULL 32-BIT PRECISION', false);
 
       // Left: 2D 5/3 Wavelet Decomposition Pyramid (640 x 640 diagram)
       const dx = 96, dy = 170, ds = 680;
@@ -946,7 +946,7 @@
       const localT = t - 8 * BAR;
       ctx.fillStyle = PAL.ink;
       ctx.fillRect(0, 0, W, H);
-      drawEyebrow(ctx, '05 / GRIBJUMP SLICING & ZERO-COPY FROM_CHUNKS', 'SUB-MESSAGE BYTE RANGES · MINIMAL HEAP', true);
+      drawEyebrow(ctx, 'GRIBJUMP SLICING · ZERO-COPY FROM_CHUNKS', 'SUB-MESSAGE BYTE RANGES · MINIMAL HEAP', true);
 
       // TOP HALF: GribJump Laser Slicing
       ctx.textAlign = 'left';
@@ -1092,7 +1092,7 @@
         // Bar 10 (Bone Paper): 3.63 GiB Wall-Clock Time (lower is faster)
         ctx.fillStyle = PAL.bone;
         ctx.fillRect(0, 0, W, H);
-        drawEyebrow(ctx, '06 / WORKLOAD BENCHMARK · 3.63 GiB (4,392 MSGS)', 'LOWER IS FASTER · INTEL XEON GOLD · 26 THREADS', false);
+        drawEyebrow(ctx, 'WORKLOAD BENCHMARK · 3.63 GiB (4,392 MSGS)', 'LOWER IS FASTER · INTEL XEON GOLD · 26 THREADS', false);
 
         ctx.textAlign = 'left';
         ctx.font = `900 68px ${DISPLAY_FONT}`;
@@ -1161,17 +1161,19 @@
               const badgeText = '38.3× FASTER · 1.39 GiB/s';
               ctx.font = `700 22px ${MONO_FONT}`;
               const textW = ctx.measureText(badgeText).width;
-              const badgeW = textW + 44;
+              const badgeW = textW + 40;
               const badgeX = 96 + barW + 24 + valW + 24;
-              const badgeY = ry + 12;
+              const badgeY = ry + 14;
 
               ctx.save();
               ctx.globalAlpha = badgeA;
-              ctx.fillStyle = PAL.ink;
-              ctx.fillRect(badgeX, badgeY, badgeW, 52);
-              ctx.fillStyle = PAL.cyan;
-              ctx.fillRect(badgeX, badgeY, 4, 52);
-              ctx.fillText(badgeText, badgeX + 24, badgeY + 34);
+              ctx.fillStyle = '#E8F1FE';
+              ctx.fillRect(badgeX, badgeY, badgeW, 48);
+              ctx.strokeStyle = 'rgba(30, 106, 245, 0.45)';
+              ctx.lineWidth = 1.5;
+              ctx.strokeRect(badgeX, badgeY, badgeW, 48);
+              ctx.fillStyle = '#0D4F8B';
+              ctx.fillText(badgeText, badgeX + 20, badgeY + 32);
               ctx.restore();
             }
           } else {
@@ -1191,7 +1193,7 @@
         const pulse = kickPulse(t, 6.5);
         ctx.fillStyle = PAL.ink;
         ctx.fillRect(0, 0, W, H);
-        drawEyebrow(ctx, '06 / CLIMAX VERIFICATION', 'BIT-EXACT · ALL GATES GREEN', true);
+        drawEyebrow(ctx, 'VERIFIED PERFORMANCE', 'BIT-EXACT · ALL GATES GREEN', true);
 
         const sc = lerp(1.22, 1.0, outExpo(mapRange(ct, 0, 0.25))) + pulse * 0.025;
         ctx.save();
@@ -1247,16 +1249,16 @@
       const beatIdx = Math.min(3, Math.floor(localT / BEAT));
       const bt = (localT % BEAT) / BEAT;
       const cards = [
-        ['01 / XARRAY CHUNKING', 'PREFERRED_CHUNKS ALIGNED', 'chunks="auto" NEVER SPLITS A HORIZONTAL GRIB MESSAGE', 'LATITUDE & LONGITUDE STAY 100% INTACT'],
-        ['02 / DASK DISTRIBUTED', '240 B WORKER PICKLES', 'ZERO MMAP HANDLES SERIALIZED ACROSS CLUSTER NODES', 'PRESERVES LAZY GRIBJUMP SLICING'],
-        ['03 / ZERO-XARRAY CONTRACT', 'GRID_SPEC() & VERTICAL_COORDS()', 'CANONICAL F / O / N / HEALPIX / AK · BK DESCRIPTORS', '0 NUMPY · 0 XARRAY · 0 PANDAS IMPORTS'],
-        ['04 / STREAMING CLI', '3.73 GB/s GRIB_FILTER ENGINE', 'O(1) SEQUENTIAL STREAMING PASS-THROUGH · 5.81× FASTER', 'ZERO SUBPROCESSES · RUST NATIVE BINARY'],
+        ['XARRAY CHUNKING', 'PREFERRED_CHUNKS ALIGNED', 'chunks="auto" NEVER SPLITS A HORIZONTAL GRIB MESSAGE', 'LATITUDE & LONGITUDE STAY 100% INTACT'],
+        ['DASK DISTRIBUTED', '240 B WORKER PICKLES', 'ZERO MMAP HANDLES SERIALIZED ACROSS CLUSTER NODES', 'PRESERVES LAZY GRIBJUMP SLICING'],
+        ['ZERO-XARRAY CONTRACT', 'GRID_SPEC() & VERTICAL_COORDS()', 'CANONICAL F / O / N / HEALPIX / AK · BK DESCRIPTORS', '0 NUMPY · 0 XARRAY · 0 PANDAS IMPORTS'],
+        ['STREAMING CLI', '3.73 GB/s GRIB_FILTER ENGINE', 'O(1) SEQUENTIAL STREAMING PASS-THROUGH · 5.81× FASTER', 'ZERO SUBPROCESSES · RUST NATIVE BINARY'],
       ];
       const [eyebrow, headline, sub1, sub2] = cards[beatIdx];
       const dark = beatIdx % 2 === 0;
       ctx.fillStyle = dark ? PAL.ink : PAL.bone;
       ctx.fillRect(0, 0, W, H);
-      drawEyebrow(ctx, '07 / ECOSYSTEM MONTAGE', eyebrow, dark);
+      drawEyebrow(ctx, 'ECOSYSTEM', eyebrow, dark);
 
       const slam = outExpo(mapRange(bt, 0, 0.45));
       ctx.save();

@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "gribx"
 dynamic = ["version"]
 description = "Pure-Rust GRIB1/GRIB2 reader, GRIB2 writer, and zero-lock xarray backend"
-readme = "PYPI_README.md"
+readme = "README.md"
 authors = [{ name = "Qianye Su", email = "suqianye2000@gmail.com" }]
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
