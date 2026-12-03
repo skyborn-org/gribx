@@ -28,6 +28,7 @@ MAX_DISPLAY_ITEMS = 20
 BUG_LABEL_TOKENS = ("bug", "defect", "regression", "crash", "fix")
 SEMVER_RE = re.compile(r"^v?(\d{1,3})\.(\d+)\.(\d+)(?:\.(\d+))?$")
 OPENIFS_TAG_RE = re.compile(r"^openifs-(\d+)r(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:_(\d{8}))?$")
+SIMPLE_VER_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?$")
 
 
 class GitHubAPIError(RuntimeError):
@@ -136,6 +137,10 @@ def parse_version_key(tag: str | None) -> tuple[str, tuple[int, ...]] | None:
     if m_oifs:
         nums = tuple(int(g) if g is not None else 0 for g in m_oifs.groups())
         return ("openifs", nums)
+    m_simple = SIMPLE_VER_RE.match(t)
+    if m_simple:
+        nums = tuple(int(g) if g is not None else 0 for g in m_simple.groups())
+        return ("simple", nums)
     return None
 
 
@@ -188,9 +193,17 @@ def is_noise(
     return matches_any(title, noise_pats)
 
 
+def is_root_watch_path(wp: str) -> bool:
+    return wp.strip() in ("", ".", "/")
+
+
 def path_matches_watch(filename: str, watch_paths: list[str]) -> list[str]:
     matched: list[str] = []
     for wp in watch_paths:
+        if is_root_watch_path(wp):
+            if filename:
+                matched.append(wp)
+            continue
         norm = wp.rstrip("/")
         if filename == norm or filename.startswith(norm + "/"):
             matched.append(wp)
@@ -327,15 +340,17 @@ def check_key_path_commits(
     for wp in touched_paths:
         query = {
             "sha": branch,
-            "path": wp,
             "per_page": "30",
         }
+        if not is_root_watch_path(wp):
+            query["path"] = wp
         if since_iso:
             query["since"] = since_iso
         qs = urllib.parse.urlencode(query)
         items = client.get_json(f"/repos/{repo}/commits?{qs}", allow_404=True)
         if not isinstance(items, list):
             continue
+        display_wp = "." if is_root_watch_path(wp) else wp
         for item in items:
             sha = str(item.get("sha") or "")
             if not sha or sha == baseline_sha:
@@ -355,10 +370,10 @@ def check_key_path_commits(
                     "author": author_name,
                     "date": date_str,
                     "url": item.get("html_url") or f"https://github.com/{repo}/commit/{sha}",
-                    "paths": [wp],
+                    "paths": [display_wp],
                 }
-            elif wp not in commits_by_sha[sha]["paths"]:
-                commits_by_sha[sha]["paths"].append(wp)
+            elif display_wp not in commits_by_sha[sha]["paths"]:
+                commits_by_sha[sha]["paths"].append(display_wp)
 
     commits = list(commits_by_sha.values())
     commits.sort(key=lambda c: (c["date"], c["sha"]), reverse=True)
