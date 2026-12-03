@@ -6,9 +6,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use gribx_registry::time::compute_validity_datetime;
@@ -39,7 +41,13 @@ const MAX_DEFAULT_WORKERS: usize = 16;
 /// BufWriter capacity per destination file (256 KiB).
 const WRITER_BUF_BYTES: usize = 256 * 1024;
 /// Prefetch window per message header scan (covers Section 0 + Sections 1..5 in 1 pread).
-const SCAN_PREFETCH_BYTES: usize = 512;
+const SCAN_PREFETCH_BYTES: usize = 4096;
+/// Sequential streaming BufReader capacity (4 MiB) to preserve OS/NFS sequential readahead.
+const STREAM_READER_BUF_BYTES: usize = 4 * 1024 * 1024;
+/// BufWriter capacity per destination file in single-pass streaming mode (128 KiB).
+const STREAM_WRITER_BUF_BYTES: usize = 128 * 1024;
+/// Maximum number of concurrently open destination writers in single-pass streaming LRU cache.
+const MAX_OPEN_WRITERS: usize = 64;
 
 /// Errors returned by filtering, repacking, inspecting, and comparing GRIB files.
 #[derive(Debug, Error)]
@@ -674,37 +682,13 @@ fn scan_one_grib1_seek(
         md5_grid_section: md5_gds,
     };
 
-    let meta = meta_cache.extract_meta(scratch, &sub, reg, prefer_local_concepts);
-    let s1 = sec1_span.slice(scratch);
-    let centre_code = s1[4] as i64;
-    let param_cat = s1[3];
-    let param_num = s1[8];
-    let indicator_of_type_of_level = s1[9];
-    let is_split_level = matches!(
-        indicator_of_type_of_level,
-        101 | 104 | 106 | 108 | 110 | 112 | 114 | 116 | 120 | 121 | 128 | 141
-    );
-    let (top_level, bottom_level) = if is_split_level {
-        (
-            (s1[10] != 0xff).then_some(s1[10] as i64),
-            (s1[11] != 0xff).then_some(s1[11] as i64),
-        )
-    } else {
-        let lvl = u16_be(&s1[10..12]);
-        let l = (lvl != 0xffff).then_some(lvl as i64);
-        (l, l)
-    };
-
-    let keys = build_filter_keys(
-        &meta,
-        0,
-        param_cat,
-        param_num,
-        centre_code,
-        top_level,
-        bottom_level,
-        md5_gds,
+    let keys = build_grib1_filter_keys(
+        scratch,
+        &sub,
+        reg,
+        prefer_local_concepts,
         interner,
+        meta_cache,
     );
 
     Ok(Some((
@@ -851,26 +835,13 @@ fn scan_one_grib2_seek(
                     ],
                     md5_grid_section: md5_gds,
                 };
-                let meta = meta_cache.extract_meta(scratch, &sub, reg, prefer_local_concepts);
-                let s1 = sec1_opt.unwrap().slice(scratch);
-                let s4 = sec4_opt.unwrap().slice(scratch);
-                let centre_code = if s1.len() >= 7 {
-                    u16_be(&s1[5..7]) as i64
-                } else {
-                    0
-                };
-                let param_cat = if s4.len() >= 10 { s4[9] } else { 0 };
-                let param_num = if s4.len() >= 11 { s4[10] } else { 0 };
-                let keys = build_filter_keys(
-                    &meta,
-                    discipline,
-                    param_cat,
-                    param_num,
-                    centre_code,
-                    Some(meta.resolved.level.round() as i64),
-                    None,
-                    md5_gds,
+                let keys = build_grib2_filter_keys(
+                    scratch,
+                    &sub,
+                    reg,
+                    prefer_local_concepts,
                     interner,
+                    meta_cache,
                 );
                 out.push(ScannedMessage {
                     src_file_idx,
@@ -903,6 +874,82 @@ fn scan_one_grib2_seek(
         }
     }
     Ok(true)
+}
+
+#[inline]
+fn build_grib1_filter_keys(
+    data: &[u8],
+    sub: &SubmessageRef,
+    reg: &Registry,
+    prefer_local_concepts: bool,
+    interner: &mut KeyInterner,
+    meta_cache: &mut FilterMetaCache,
+) -> FilterKeys {
+    let meta = meta_cache.extract_meta(data, sub, reg, prefer_local_concepts);
+    let s1 = sub.sections[1].unwrap().slice(data);
+    let centre_code = s1[4] as i64;
+    let param_cat = s1[3];
+    let param_num = s1[8];
+    let indicator_of_type_of_level = s1[9];
+    let is_split_level = matches!(
+        indicator_of_type_of_level,
+        101 | 104 | 106 | 108 | 110 | 112 | 114 | 116 | 120 | 121 | 128 | 141
+    );
+    let (top_level, bottom_level) = if is_split_level {
+        (
+            (s1[10] != 0xff).then_some(s1[10] as i64),
+            (s1[11] != 0xff).then_some(s1[11] as i64),
+        )
+    } else {
+        let lvl = u16_be(&s1[10..12]);
+        let l = (lvl != 0xffff).then_some(lvl as i64);
+        (l, l)
+    };
+
+    build_filter_keys(
+        &meta,
+        0,
+        param_cat,
+        param_num,
+        centre_code,
+        top_level,
+        bottom_level,
+        sub.md5_grid_section,
+        interner,
+    )
+}
+
+#[inline]
+fn build_grib2_filter_keys(
+    data: &[u8],
+    sub: &SubmessageRef,
+    reg: &Registry,
+    prefer_local_concepts: bool,
+    interner: &mut KeyInterner,
+    meta_cache: &mut FilterMetaCache,
+) -> FilterKeys {
+    let meta = meta_cache.extract_meta(data, sub, reg, prefer_local_concepts);
+    let s1 = sub.sections[1].unwrap().slice(data);
+    let s4 = sub.sections[4].unwrap().slice(data);
+    let centre_code = if s1.len() >= 7 {
+        u16_be(&s1[5..7]) as i64
+    } else {
+        0
+    };
+    let param_cat = if s4.len() >= 10 { s4[9] } else { 0 };
+    let param_num = if s4.len() >= 11 { s4[10] } else { 0 };
+
+    build_filter_keys(
+        &meta,
+        sub.discipline,
+        param_cat,
+        param_num,
+        centre_code,
+        Some(meta.resolved.level.round() as i64),
+        None,
+        sub.md5_grid_section,
+        interner,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3585,6 +3632,23 @@ pub fn filter_grib_files(
         });
     }
 
+    let mut early_interner = KeyInterner::new();
+    let early_compiled = compile_filter_config(config, rules_source, &mut early_interner, reg)?;
+    if inputs.len() == 1
+        && !early_compiled.has_mutations
+        && config.packing.is_none()
+        && config.bits_per_value.is_none()
+        && config.decimal_scale_factor.is_none()
+    {
+        return run_single_pass_streaming_passthrough(
+            &inputs[0],
+            &early_compiled,
+            config,
+            &mut early_interner,
+            reg,
+        );
+    }
+
     let mut scan = scan_files_filter_headers(inputs, reg, false, false, config.workers)?;
     let compiled = compile_filter_config(config, rules_source, &mut scan.interner, reg)?;
     let total_messages = scan.messages.len();
@@ -3829,7 +3893,22 @@ fn read_up_to_at(file: &File, dst: &mut [u8], mut offset: u64) -> std::io::Resul
     Ok(total)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[inline]
+fn read_up_to_at(file: &File, dst: &mut [u8], mut offset: u64) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while total < dst.len() {
+        let n = file.seek_read(&mut dst[total..], offset)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        offset += n as u64;
+    }
+    Ok(total)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn read_up_to_at(file: &File, dst: &mut [u8], offset: u64) -> std::io::Result<usize> {
     let mut cloned = file.try_clone()?;
     cloned.seek(SeekFrom::Start(offset))?;
@@ -3878,7 +3957,24 @@ fn read_exact_at(file: &File, mut dst: &mut [u8], mut offset: u64) -> std::io::R
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[inline]
+fn read_exact_at(file: &File, mut dst: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !dst.is_empty() {
+        let n = file.seek_read(dst, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF during seek_read",
+            ));
+        }
+        dst = &mut dst[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn read_exact_at(file: &File, dst: &mut [u8], offset: u64) -> std::io::Result<()> {
     let mut cloned = file.try_clone()?;
     cloned.seek(SeekFrom::Start(offset))?;
@@ -3935,6 +4031,540 @@ fn finish_output_writer(
         }
     }
     Ok(())
+}
+
+/// Sequential 4 MiB buffered GRIB1/GRIB2 stream reader (zero `mmap`, zero `pread` seeks).
+struct SeqGribReader {
+    reader: BufReader<File>,
+    file_len: u64,
+    reader_pos: u64,
+    carry: [u8; 8],
+    carry_len: usize,
+}
+
+impl SeqGribReader {
+    fn new(file: File, file_len: u64) -> Self {
+        Self {
+            reader: BufReader::with_capacity(STREAM_READER_BUF_BYTES, file),
+            file_len,
+            reader_pos: 0,
+            carry: [0u8; 8],
+            carry_len: 0,
+        }
+    }
+
+    #[inline]
+    fn remaining(&self) -> u64 {
+        let logical_pos = self.reader_pos.saturating_sub(self.carry_len as u64);
+        self.file_len.saturating_sub(logical_pos)
+    }
+
+    #[inline]
+    fn push_back_carry(&mut self, bytes: &[u8]) {
+        debug_assert!(self.carry_len == 0 && bytes.len() <= self.carry.len());
+        self.carry[..bytes.len()].copy_from_slice(bytes);
+        self.carry_len = bytes.len();
+    }
+
+    fn read_exact_or_eof(&mut self, mut dst: &mut [u8]) -> std::io::Result<bool> {
+        if self.carry_len > 0 {
+            let take = dst.len().min(self.carry_len);
+            dst[..take].copy_from_slice(&self.carry[..take]);
+            if take < self.carry_len {
+                self.carry.copy_within(take..self.carry_len, 0);
+            }
+            self.carry_len -= take;
+            dst = &mut dst[take..];
+        }
+        while !dst.is_empty() {
+            let n = self.reader.read(dst)?;
+            if n == 0 {
+                return Ok(false);
+            }
+            self.reader_pos += n as u64;
+            dst = &mut dst[n..];
+        }
+        Ok(true)
+    }
+
+    fn find_next_grib_s0(&mut self, hdr: &mut [u8; 8]) -> std::io::Result<bool> {
+        if self.carry_len == 0 {
+            let avail = self.reader.fill_buf()?;
+            if avail.len() >= 8 && &avail[0..4] == b"GRIB" {
+                hdr.copy_from_slice(&avail[0..8]);
+                self.reader.consume(8);
+                self.reader_pos += 8;
+                return Ok(true);
+            }
+        }
+
+        let mut tail = [0u8; 7];
+        let mut tail_len = self.carry_len;
+        if tail_len > 0 {
+            tail[..tail_len].copy_from_slice(&self.carry[..tail_len]);
+            self.carry_len = 0;
+        }
+
+        loop {
+            let buf = self.reader.fill_buf()?;
+            if buf.is_empty() {
+                return Ok(false);
+            }
+
+            if tail_len > 0 {
+                let extra = buf.len().min(3);
+                let mut boundary = [0u8; 10];
+                boundary[..tail_len].copy_from_slice(&tail[..tail_len]);
+                boundary[tail_len..tail_len + extra].copy_from_slice(&buf[..extra]);
+                if let Some(rel) = boundary[..tail_len + extra]
+                    .windows(4)
+                    .position(|w| w == b"GRIB")
+                {
+                    let end_pos = rel + 4;
+                    if end_pos <= tail_len {
+                        let rem = tail_len - end_pos;
+                        self.carry[..rem].copy_from_slice(&tail[end_pos..tail_len]);
+                        self.carry_len = rem;
+                    } else {
+                        let take = end_pos - tail_len;
+                        self.reader.consume(take);
+                        self.reader_pos += take as u64;
+                    }
+                    hdr[0..4].copy_from_slice(b"GRIB");
+                    return self.read_exact_or_eof(&mut hdr[4..8]);
+                }
+            }
+
+            if let Some(pos) = buf.windows(4).position(|w| w == b"GRIB") {
+                self.reader.consume(pos);
+                self.reader_pos += pos as u64;
+                return self.read_exact_or_eof(hdr);
+            }
+
+            if buf.len() >= 3 {
+                tail[..3].copy_from_slice(&buf[buf.len() - 3..]);
+                tail_len = 3;
+            } else {
+                let keep = tail_len.min(3 - buf.len());
+                let start = tail_len - keep;
+                tail.copy_within(start..tail_len, 0);
+                tail[keep..keep + buf.len()].copy_from_slice(buf);
+                tail_len = keep + buf.len();
+            }
+
+            let n = buf.len();
+            self.reader.consume(n);
+            self.reader_pos += n as u64;
+        }
+    }
+
+    fn read_grib1_section(
+        &mut self,
+        msg_buf: &mut Vec<u8>,
+        min_len: usize,
+    ) -> std::io::Result<bool> {
+        if self.remaining() < 3 {
+            return Ok(false);
+        }
+        let mut len_buf = [0u8; 3];
+        if !self.read_exact_or_eof(&mut len_buf)? {
+            return Ok(false);
+        }
+        let sec_len = u24_be(&len_buf);
+        if sec_len < min_len || ((sec_len - 3) as u64) > self.remaining() {
+            return Ok(false);
+        }
+        let off = msg_buf.len();
+        msg_buf.resize(off + sec_len, 0);
+        msg_buf[off..off + 3].copy_from_slice(&len_buf);
+        self.read_exact_or_eof(&mut msg_buf[off + 3..off + sec_len])
+    }
+
+    fn read_next_message(&mut self, msg_buf: &mut Vec<u8>) -> std::io::Result<Option<usize>> {
+        let mut hdr = [0u8; 8];
+        loop {
+            if !self.find_next_grib_s0(&mut hdr)? {
+                return Ok(None);
+            }
+            let rem_from_start = 8 + self.remaining();
+            match hdr[7] {
+                2 => {
+                    let mut tail_s0 = [0u8; 8];
+                    if !self.read_exact_or_eof(&mut tail_s0)? {
+                        return Ok(None);
+                    }
+                    let total_len = u64_be(&tail_s0);
+                    if total_len < 20 || total_len > rem_from_start {
+                        return Ok(None);
+                    }
+                    let total = total_len as usize;
+                    msg_buf.resize(total, 0);
+                    msg_buf[0..8].copy_from_slice(&hdr);
+                    msg_buf[8..16].copy_from_slice(&tail_s0);
+                    if !self.read_exact_or_eof(&mut msg_buf[16..total])? {
+                        return Ok(None);
+                    }
+                    if &msg_buf[total - 4..total] != b"7777" {
+                        return Ok(None);
+                    }
+                    return Ok(Some(total));
+                }
+                1 => {
+                    let raw_tlen = u24_be(&hdr[4..7]);
+                    msg_buf.clear();
+                    msg_buf.extend_from_slice(&hdr);
+
+                    if !self.read_grib1_section(msg_buf, 28)? {
+                        return Ok(None);
+                    }
+                    let flags = msg_buf[8 + 7];
+                    let has_sec2 = (flags & 0x80) != 0;
+                    let has_sec3 = (flags & 0x40) != 0;
+
+                    if has_sec2 && !self.read_grib1_section(msg_buf, 6)? {
+                        return Ok(None);
+                    }
+                    if has_sec3 && !self.read_grib1_section(msg_buf, 6)? {
+                        return Ok(None);
+                    }
+
+                    if self.remaining() < 3 {
+                        return Ok(None);
+                    }
+                    let mut len_buf = [0u8; 3];
+                    if !self.read_exact_or_eof(&mut len_buf)? {
+                        return Ok(None);
+                    }
+                    let coded_sec4_len = u24_be(&len_buf);
+                    let actual_total = if (raw_tlen & 0x80_0000) != 0 && coded_sec4_len < 120 {
+                        ((raw_tlen & 0x7f_ffff) * 120 + 4).saturating_sub(coded_sec4_len)
+                    } else {
+                        raw_tlen
+                    };
+                    let s4_offset = msg_buf.len();
+                    if actual_total < 40
+                        || (actual_total as u64) > rem_from_start
+                        || (actual_total - 4)
+                            .checked_sub(s4_offset)
+                            .is_none_or(|l| l < 11)
+                    {
+                        return Ok(None);
+                    }
+                    msg_buf.extend_from_slice(&len_buf);
+                    let already_read = msg_buf.len();
+                    msg_buf.resize(actual_total, 0);
+                    if !self.read_exact_or_eof(&mut msg_buf[already_read..actual_total])? {
+                        return Ok(None);
+                    }
+                    if &msg_buf[actual_total - 4..actual_total] != b"7777" {
+                        return Ok(None);
+                    }
+                    return Ok(Some(actual_total));
+                }
+                _ => {
+                    self.push_back_carry(&hdr[4..8]);
+                }
+            }
+        }
+    }
+}
+
+struct DestWriterState {
+    dest: PathBuf,
+    tmp_path: Option<PathBuf>,
+    append: bool,
+    created_tmp: bool,
+    opened_once: bool,
+}
+
+impl DestWriterState {
+    #[inline]
+    fn active_path(&self) -> &Path {
+        self.tmp_path.as_deref().unwrap_or(&self.dest)
+    }
+}
+
+struct OpenWriterSlot {
+    dest_idx: usize,
+    writer: BufWriter<File>,
+    last_used: u64,
+}
+
+/// Bounded (`MAX_OPEN_WRITERS = 64`) LRU writer cache preserving `atomic` `.tmp.<pid>` and
+/// `append` semantics across arbitrary numbers of output destinations.
+struct StreamingWriterCache {
+    atomic: bool,
+    dests: Vec<DestWriterState>,
+    open: Vec<OpenWriterSlot>,
+    tick: u64,
+    committed: bool,
+}
+
+impl StreamingWriterCache {
+    fn new(atomic: bool) -> Self {
+        Self {
+            atomic,
+            dests: Vec::new(),
+            open: Vec::with_capacity(MAX_OPEN_WRITERS),
+            tick: 0,
+            committed: false,
+        }
+    }
+
+    fn register_dest(&mut self, dest: PathBuf, append: bool) -> usize {
+        let idx = self.dests.len();
+        let tmp_path = if self.atomic && !append {
+            let tmp_name = format!(
+                "{}.tmp.{}",
+                dest.file_name().and_then(|s| s.to_str()).unwrap_or("gribx"),
+                std::process::id()
+            );
+            Some(dest.with_file_name(tmp_name))
+        } else {
+            None
+        };
+        self.dests.push(DestWriterState {
+            dest,
+            tmp_path,
+            append,
+            created_tmp: false,
+            opened_once: false,
+        });
+        idx
+    }
+
+    fn write_all(&mut self, dest_idx: usize, payload: &[u8]) -> Result<(), FilterError> {
+        let slot_pos = self.ensure_open_slot(dest_idx)?;
+        if let Err(e) = self.open[slot_pos].writer.write_all(payload) {
+            return Err(io_err(self.dests[dest_idx].active_path(), e));
+        }
+        Ok(())
+    }
+
+    fn ensure_open_slot(&mut self, dest_idx: usize) -> Result<usize, FilterError> {
+        if let Some(pos) = self.open.iter().position(|slot| slot.dest_idx == dest_idx) {
+            self.tick += 1;
+            self.open[pos].last_used = self.tick;
+            return Ok(pos);
+        }
+
+        if self.open.len() >= MAX_OPEN_WRITERS {
+            let evict_pos = self
+                .open
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, slot)| slot.last_used)
+                .map(|(i, _)| i)
+                .expect("non-empty open writer cache");
+            let mut victim = self.open.swap_remove(evict_pos);
+            let err_path = self.dests[victim.dest_idx].active_path();
+            victim.writer.flush().map_err(|e| io_err(err_path, e))?;
+            drop(victim);
+        }
+
+        let state = &mut self.dests[dest_idx];
+        if !state.opened_once {
+            if let Some(parent) = state.dest.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
+                }
+            }
+        }
+
+        let file = if state.append {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&state.dest)
+                .map_err(|e| io_err(&state.dest, e))?
+        } else if let Some(ref tmp) = state.tmp_path {
+            let f = if state.created_tmp {
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(tmp)
+                    .map_err(|e| io_err(tmp, e))?
+            } else {
+                File::create(tmp).map_err(|e| io_err(tmp, e))?
+            };
+            state.created_tmp = true;
+            f
+        } else if state.opened_once {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&state.dest)
+                .map_err(|e| io_err(&state.dest, e))?
+        } else {
+            File::create(&state.dest).map_err(|e| io_err(&state.dest, e))?
+        };
+        state.opened_once = true;
+
+        self.tick += 1;
+        self.open.push(OpenWriterSlot {
+            dest_idx,
+            writer: BufWriter::with_capacity(STREAM_WRITER_BUF_BYTES, file),
+            last_used: self.tick,
+        });
+        Ok(self.open.len() - 1)
+    }
+
+    fn finish_all(mut self) -> Result<(), FilterError> {
+        for mut slot in self.open.drain(..) {
+            let err_path = self.dests[slot.dest_idx].active_path();
+            slot.writer.flush().map_err(|e| io_err(err_path, e))?;
+        }
+        for state in &mut self.dests {
+            if state.created_tmp {
+                if let Some(ref tmp) = state.tmp_path {
+                    fs::rename(tmp, &state.dest).map_err(|e| io_err(&state.dest, e))?;
+                    state.created_tmp = false;
+                }
+            }
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for StreamingWriterCache {
+    fn drop(&mut self) {
+        self.open.clear();
+        if !self.committed {
+            for state in &self.dests {
+                if state.created_tmp {
+                    if let Some(ref tmp) = state.tmp_path {
+                        let _ = fs::remove_file(tmp);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// True single-pass sequential streaming pass-through for single-input non-mutating filters.
+fn run_single_pass_streaming_passthrough(
+    input: &Path,
+    compiled: &CompiledRules,
+    config: &FilterConfig,
+    interner: &mut KeyInterner,
+    reg: &Registry,
+) -> Result<FilterReport, FilterError> {
+    let file = File::open(input).map_err(|e| io_err(input, e))?;
+    let file_len = file.metadata().map_err(|e| io_err(input, e))?.len();
+
+    let mut dest_order: Vec<PathBuf> = Vec::new();
+    let mut dest_map: HashMap<PathBuf, usize> = HashMap::new();
+    let mut printed: Vec<String> = Vec::new();
+    let mut total_messages = 0usize;
+    let mut matched_messages = 0usize;
+    let mut written_messages = 0usize;
+    let mut skipped_messages = 0usize;
+    let mut bytes_written = 0u64;
+
+    if file_len >= 8 {
+        let mut reader = SeqGribReader::new(file, file_len);
+        let mut meta_cache = FilterMetaCache::new();
+        let mut msg_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+        let mut writers = StreamingWriterCache::new(config.atomic);
+
+        while let Some(msg_len) = reader
+            .read_next_message(&mut msg_buf)
+            .map_err(|e| io_err(input, e))?
+        {
+            let msg_slice = &msg_buf[..msg_len];
+            let subs = scan_bytes(msg_slice);
+            if subs.is_empty() {
+                break;
+            }
+            let is_multifield = subs.len() > 1 && subs[0].edition == 2;
+
+            for sub in &subs {
+                let keys = if sub.edition == 1 {
+                    build_grib1_filter_keys(msg_slice, sub, reg, false, interner, &mut meta_cache)
+                } else {
+                    build_grib2_filter_keys(msg_slice, sub, reg, false, interner, &mut meta_cache)
+                };
+
+                let msg_index = total_messages;
+                total_messages += 1;
+
+                let mut st = EvalExecState {
+                    keys: Cow::Borrowed(&keys),
+                    msg_index,
+                    interner,
+                    reg,
+                    transient: HashMap::new(),
+                    mutations: Vec::new(),
+                    packing_override: config.packing.clone(),
+                    bpv_override: config.bits_per_value,
+                    dec_scale_override: config.decimal_scale_factor,
+                    default_output_template: config.output_template.as_deref(),
+                    default_append: config.append,
+                    writes: Vec::new(),
+                    printed: Vec::new(),
+                    skipped: false,
+                    src_file_idx: 0,
+                    msg_offset: 0,
+                    msg_len: msg_len as u64,
+                    sub_index: sub.sub_index,
+                    is_multifield,
+                };
+                st.exec_stmts(&compiled.stmts)?;
+                printed.extend(st.printed);
+                if st.skipped {
+                    skipped_messages += 1;
+                }
+                if !st.writes.is_empty() {
+                    matched_messages += 1;
+                    let extracted_sub: Option<Vec<u8>> = if is_multifield {
+                        Some(extract_single_grib2_submessage(msg_slice, sub)?)
+                    } else {
+                        None
+                    };
+                    let payload: &[u8] = extracted_sub.as_deref().unwrap_or(msg_slice);
+
+                    for (dest, job) in st.writes {
+                        if !job.mutations.is_empty()
+                            || job.packing_override.is_some()
+                            || job.bpv_override.is_some()
+                            || job.dec_scale_override.is_some()
+                        {
+                            return Err(FilterError::InvalidConfig {
+                                msg: "unexpected mutation or override in streaming pass-through"
+                                    .to_string(),
+                            });
+                        }
+                        written_messages += 1;
+                        let dest_idx = if let Some(&existing) = dest_map.get(&dest) {
+                            existing
+                        } else {
+                            let idx = dest_order.len();
+                            dest_order.push(dest.clone());
+                            dest_map.insert(dest.clone(), idx);
+                            writers.register_dest(dest, job.append)
+                        };
+                        writers.write_all(dest_idx, payload)?;
+                        bytes_written += payload.len() as u64;
+                    }
+                }
+            }
+        }
+
+        writers.finish_all()?;
+    }
+
+    Ok(FilterReport {
+        total_messages,
+        matched_messages,
+        written_messages,
+        skipped_messages,
+        bytes_written,
+        output_files: dest_order,
+        printed,
+        used_passthrough: written_messages > 0,
+        used_switch_fast_path: compiled.switch_count > 0,
+    })
 }
 
 /// Zero-decode parallel `pread` writer: each Rayon worker owns one reusable 2 MiB buffer.
@@ -6308,6 +6938,527 @@ mod tests {
         for h in 0..24usize {
             let p = out_dir.join(format!("hour_{:02}.grib2", h));
             assert_eq!(sha256_hex(&fs::read(&p).unwrap()), sha256_hex(&msgs[h]));
+        }
+    }
+
+    #[test]
+    fn single_pass_streaming_24_bucket_switch_and_eccodes_parity() {
+        let dir = TempDir::new("stream_24_bucket");
+        let reg = Registry::global();
+        let src = dir.path.join("multi_24h.grib2");
+        let out_dir = dir.path.join("split_rust");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let mut expected_by_hour: Vec<Vec<u8>> = vec![Vec::new(); 24];
+        let mut raw = Vec::new();
+        for round in 0..3u8 {
+            for h in 0..24u8 {
+                let vals: Vec<f64> = (0..12)
+                    .map(|i| 250.0 + (h as f64) + (round as f64) * 0.25 + (i as f64) * 0.1)
+                    .collect();
+                let msg = make_test_grib2_msg(
+                    0,
+                    0,
+                    20241001,
+                    h,
+                    500 + (round as u32) * 100,
+                    0,
+                    &vals,
+                    PackingSpec::Simple {
+                        bits_per_value: 16,
+                        decimal_scale_factor: 0,
+                    },
+                );
+                raw.extend_from_slice(&msg);
+                expected_by_hour[h as usize].extend_from_slice(&msg);
+            }
+        }
+        fs::write(&src, &raw).unwrap();
+
+        let mut rules = String::new();
+        let mut ec_rules = String::new();
+        for h in 0..24u8 {
+            let kw = if h == 0 { "if" } else { "else if" };
+            rules.push_str(&format!(
+                "{kw} (dataTime == {:04}) {{ write \"{}/hour_{:02}.grib2\"; }}\n",
+                (h as u16) * 100,
+                rule_path_str(&out_dir),
+                h
+            ));
+            ec_rules.push_str(&format!(
+                "{kw} (dataTime == {}) {{ write \"hour_{:02}.grib2\"; }}\n",
+                (h as u16) * 100,
+                h
+            ));
+        }
+
+        let rep = filter_grib_file(
+            &src,
+            Some(&rules),
+            &FilterConfig {
+                atomic: true,
+                workers: Some(4),
+                ..Default::default()
+            },
+            reg,
+        )
+        .unwrap();
+        assert_eq!(rep.total_messages, 72);
+        assert_eq!(rep.matched_messages, 72);
+        assert_eq!(rep.written_messages, 72);
+        assert_eq!(rep.skipped_messages, 0);
+        assert_eq!(rep.bytes_written, raw.len() as u64);
+        assert!(rep.used_passthrough);
+        assert!(rep.used_switch_fast_path);
+        assert_eq!(rep.output_files.len(), 24);
+        for (h, p) in rep.output_files.iter().enumerate() {
+            assert_eq!(p, &out_dir.join(format!("hour_{h:02}.grib2")));
+        }
+
+        let mut rust_hashes = Vec::with_capacity(24);
+        for (h, expected) in expected_by_hour.iter().enumerate() {
+            let fname = format!("hour_{h:02}.grib2");
+            let actual = fs::read(out_dir.join(&fname)).unwrap();
+            assert_eq!(sha256_hex(&actual), sha256_hex(expected));
+            rust_hashes.push((fname, sha256_hex(&actual)));
+        }
+        rust_hashes.sort();
+
+        for entry in fs::read_dir(&out_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".tmp."), "unexpected temp file {name}");
+        }
+
+        let ec_dir = dir.path.join("split_eccodes");
+        fs::create_dir_all(&ec_dir).unwrap();
+        if let Some(ec_hashes) = optional_eccodes_grib_filter(&src, &ec_rules, &ec_dir) {
+            assert_eq!(rust_hashes, ec_hashes);
+        }
+    }
+
+    #[test]
+    fn single_pass_streaming_atomic_append_empty_and_error_cleanup() {
+        let dir = TempDir::new("stream_modes");
+        let reg = Registry::global();
+        let src = dir.path.join("in.grib2");
+        let out = dir.path.join("out.grib2");
+
+        let vals: Vec<f64> = (0..12).map(|i| 270.0 + i as f64).collect();
+        let m1 = make_test_grib2_msg(
+            0,
+            0,
+            20241101,
+            0,
+            500,
+            0,
+            &vals,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        );
+        let m2 = make_test_grib2_msg(
+            0,
+            0,
+            20241101,
+            6,
+            850,
+            0,
+            &vals,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        );
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&m1);
+        raw.extend_from_slice(&m2);
+        fs::write(&src, &raw).unwrap();
+
+        // 1. Atomic write replaces stale contents and leaves zero .tmp.* files.
+        fs::write(&out, b"STALE_BYTES").unwrap();
+        let r1 = filter_grib_file(
+            &src,
+            None,
+            &FilterConfig {
+                where_clauses: vec![WhereClause::eq("level", 500)],
+                output_template: Some(out.display().to_string()),
+                atomic: true,
+                ..Default::default()
+            },
+            reg,
+        )
+        .unwrap();
+        assert_eq!(r1.total_messages, 2);
+        assert_eq!(r1.matched_messages, 1);
+        assert_eq!(r1.written_messages, 1);
+        assert!(r1.used_passthrough);
+        assert_eq!(sha256_hex(&fs::read(&out).unwrap()), sha256_hex(&m1));
+
+        // 2. Append mode adds m2 onto existing m1.
+        let r2 = filter_grib_file(
+            &src,
+            None,
+            &FilterConfig {
+                where_clauses: vec![WhereClause::eq("level", 850)],
+                output_template: Some(out.display().to_string()),
+                atomic: true,
+                append: true,
+                ..Default::default()
+            },
+            reg,
+        )
+        .unwrap();
+        assert_eq!(r2.written_messages, 1);
+        assert_eq!(sha256_hex(&fs::read(&out).unwrap()), sha256_hex(&raw));
+
+        // 3. Zero-match / empty output behaves identically to two-pass implementation.
+        let never_out = dir.path.join("should_not_exist.grib2");
+        let r_empty_match = filter_grib_file(
+            &src,
+            Some(&format!(
+                "print \"[shortName]@[level]\";\n\
+                 if (level == 999) {{ write \"{}\"; }} else {{ skip; }}\n",
+                rule_path_str(&never_out)
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap();
+        assert_eq!(r_empty_match.total_messages, 2);
+        assert_eq!(r_empty_match.matched_messages, 0);
+        assert_eq!(r_empty_match.written_messages, 0);
+        assert_eq!(r_empty_match.skipped_messages, 2);
+        assert_eq!(r_empty_match.bytes_written, 0);
+        assert!(r_empty_match.output_files.is_empty());
+        assert_eq!(r_empty_match.printed, vec!["t@500", "t@850"]);
+        assert!(!r_empty_match.used_passthrough);
+        assert!(!never_out.exists());
+
+        let empty_src = dir.path.join("empty.grib2");
+        fs::write(&empty_src, b"").unwrap();
+        let r_empty_file = filter_grib_file(
+            &empty_src,
+            None,
+            &FilterConfig {
+                output_template: Some(never_out.display().to_string()),
+                ..Default::default()
+            },
+            reg,
+        )
+        .unwrap();
+        assert_eq!(r_empty_file.total_messages, 0);
+        assert_eq!(r_empty_file.written_messages, 0);
+        assert_eq!(r_empty_file.bytes_written, 0);
+        assert!(!r_empty_file.used_passthrough);
+        assert!(!never_out.exists());
+
+        // 4. Error mid-stream drops writers and cleans up .tmp.<pid>, leaving `out` intact.
+        let err_rules = format!(
+            "if (level == 500) {{ write \"{}\"; }}\n\
+             if (level == 850) {{ write; }}\n",
+            rule_path_str(&out)
+        );
+        let err = filter_grib_file(
+            &src,
+            Some(&err_rules),
+            &FilterConfig {
+                atomic: true,
+                ..Default::default()
+            },
+            reg,
+        )
+        .unwrap_err();
+        assert!(matches!(err, FilterError::InvalidConfig { .. }));
+        assert_eq!(sha256_hex(&fs::read(&out).unwrap()), sha256_hex(&raw));
+        for entry in fs::read_dir(&dir.path).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".tmp."), "temp file leaked on error: {name}");
+        }
+    }
+
+    #[test]
+    fn single_pass_streaming_grib1_grib2_padding_and_gribex_len() {
+        let dir = TempDir::new("stream_mixed_pad");
+        let reg = Registry::global();
+        let src = dir.path.join("mixed_padded.grib");
+        let out_g1 = dir.path.join("ed1.grib");
+        let out_g2 = dir.path.join("ed2.grib");
+
+        let vals: Vec<f64> = (0..12).map(|i| 255.0 + i as f64).collect();
+        let m1 = make_test_grib1_msg(130, 20240501, 0, 500, &vals, 16);
+        let m2 = make_test_grib2_msg(
+            0,
+            0,
+            20240501,
+            6,
+            850,
+            0,
+            &vals,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        );
+        let m3 = make_test_grib1_msg(131, 20240501, 12, 700, &vals, 12);
+
+        // Interleave arbitrary garbage padding, false "GRIB" with unknown edition (9),
+        // and >4 MiB padding containing split "GRI" | "B" across the 4 MiB BufReader boundary.
+        let mut big_pad = vec![0x5a; STREAM_READER_BUF_BYTES + 128];
+        big_pad[STREAM_READER_BUF_BYTES - 3..STREAM_READER_BUF_BYTES].copy_from_slice(b"GRI");
+        // Verify non-GRIB bytes do not match before m3; put a false magic earlier.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"LEAD_GARBAGE_GRIB\x00\x00\x00\x09");
+        raw.extend_from_slice(&m1);
+        raw.extend_from_slice(b"MID_GRIBGRIB\x00\x00\x00\x09PAD");
+        raw.extend_from_slice(&m2);
+        raw.extend_from_slice(&big_pad);
+        raw.extend_from_slice(&m3);
+        raw.extend_from_slice(b"TAIL_JUNK");
+        fs::write(&src, &raw).unwrap();
+
+        let rules = format!(
+            "if (edition == 1) {{ write \"{}\"; }}\n\
+             if (edition == 2) {{ write \"{}\"; }}\n",
+            rule_path_str(&out_g1),
+            rule_path_str(&out_g2)
+        );
+        let rep = filter_grib_file(&src, Some(&rules), &FilterConfig::default(), reg).unwrap();
+        assert_eq!(rep.total_messages, 3);
+        assert_eq!(rep.matched_messages, 3);
+        assert_eq!(rep.written_messages, 3);
+        assert!(rep.used_passthrough);
+        assert!(rep.used_switch_fast_path);
+
+        let mut expected_g1 = Vec::new();
+        expected_g1.extend_from_slice(&m1);
+        expected_g1.extend_from_slice(&m3);
+        assert_eq!(
+            sha256_hex(&fs::read(&out_g1).unwrap()),
+            sha256_hex(&expected_g1)
+        );
+        assert_eq!(sha256_hex(&fs::read(&out_g2).unwrap()), sha256_hex(&m2));
+
+        // Verify SeqGribReader decodes GRIB1 GRIBEX >16 MiB `(raw_tlen & 0x80_0000) != 0` length formula.
+        let gribex_path = dir.path.join("gribex_17mib.grib1");
+        let coded_sec4_len: usize = 60;
+        let units: usize = 140_000; // 140_000 * 120 - 60 + 4 = 16,799,944 (> 16 MiB)
+        let actual_total = units * 120 - coded_sec4_len + 4;
+        let raw_tlen = 0x80_0000 | units;
+        let mut gribex_msg = vec![0u8; actual_total];
+        gribex_msg[0..4].copy_from_slice(b"GRIB");
+        gribex_msg[4] = ((raw_tlen >> 16) & 0xff) as u8;
+        gribex_msg[5] = ((raw_tlen >> 8) & 0xff) as u8;
+        gribex_msg[6] = (raw_tlen & 0xff) as u8;
+        gribex_msg[7] = 1;
+        // Section 1: 28 bytes, flags=0 (no Sec 2 / Sec 3)
+        gribex_msg[8..11].copy_from_slice(&28u32.to_be_bytes()[1..4]);
+        let s4_off = 8 + 28;
+        gribex_msg[s4_off..s4_off + 3]
+            .copy_from_slice(&(coded_sec4_len as u32).to_be_bytes()[1..4]);
+        gribex_msg[actual_total - 4..actual_total].copy_from_slice(b"7777");
+        fs::write(&gribex_path, &gribex_msg).unwrap();
+
+        let f = File::open(&gribex_path).unwrap();
+        let flen = f.metadata().unwrap().len();
+        let mut seq = SeqGribReader::new(f, flen);
+        let mut buf = Vec::new();
+        let read_len = seq.read_next_message(&mut buf).unwrap().unwrap();
+        assert_eq!(read_len, actual_total);
+        assert_eq!(&buf[read_len - 4..read_len], b"7777");
+        assert!(seq.read_next_message(&mut buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn single_pass_streaming_multifield_grib2_submessages() {
+        use crate::encode::bundle_grib2_messages_slices;
+        let dir = TempDir::new("stream_multifield");
+        let reg = Registry::global();
+        let src = dir.path.join("bundled.grib2");
+        let out_500 = dir.path.join("lvl_500.grib2");
+        let out_850 = dir.path.join("lvl_850.grib2");
+
+        let v500: Vec<f64> = (0..12).map(|i| 255.0 + i as f64).collect();
+        let v850: Vec<f64> = (0..12).map(|i| 285.0 + i as f64).collect();
+        let m1 = make_test_grib2_msg(
+            0,
+            0,
+            20240801,
+            0,
+            500,
+            0,
+            &v500,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        );
+        let m2 = make_test_grib2_msg(
+            0,
+            0,
+            20240801,
+            0,
+            850,
+            0,
+            &v850,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        );
+        let bundled = bundle_grib2_messages_slices(&[&m1, &m2]).unwrap();
+        fs::write(&src, &bundled).unwrap();
+
+        let rules = format!(
+            "if (level == 500) {{ write \"{}\"; }}\n\
+             if (level == 850) {{ write \"{}\"; }}\n",
+            rule_path_str(&out_500),
+            rule_path_str(&out_850)
+        );
+        let rep = filter_grib_file(&src, Some(&rules), &FilterConfig::default(), reg).unwrap();
+        assert_eq!(rep.total_messages, 2);
+        assert_eq!(rep.matched_messages, 2);
+        assert_eq!(rep.written_messages, 2);
+        assert!(rep.used_passthrough);
+        assert!(rep.used_switch_fast_path);
+
+        // Must extract individual self-contained submessages, not copy the bundled envelope.
+        let b500 = fs::read(&out_500).unwrap();
+        let b850 = fs::read(&out_850).unwrap();
+        assert!(b500.len() < bundled.len());
+        assert!(b850.len() < bundled.len());
+        assert_eq!(GribFile::open(&out_500).unwrap().submessages().len(), 1);
+        assert_eq!(GribFile::open(&out_850).unwrap().submessages().len(), 1);
+
+        let insp500 = inspect_grib_headers(&out_500, &InspectOptions::default(), reg).unwrap();
+        let insp850 = inspect_grib_headers(&out_850, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp500.records[0].level, 500.0);
+        assert_eq!(insp850.records[0].level, 850.0);
+
+        let ec_dir = dir.path.join("ec_multi");
+        fs::create_dir_all(&ec_dir).unwrap();
+        let ec_rules = "if (level == 500) { write \"lvl_500.grib2\"; }\n\
+                        if (level == 850) { write \"lvl_850.grib2\"; }\n";
+        if let Some(ec_hashes) = optional_eccodes_grib_filter(&src, ec_rules, &ec_dir) {
+            let mut rust_hashes = vec![
+                ("lvl_500.grib2".to_string(), sha256_hex(&b500)),
+                ("lvl_850.grib2".to_string(), sha256_hex(&b850)),
+            ];
+            rust_hashes.sort();
+            assert_eq!(rust_hashes, ec_hashes);
+        }
+    }
+
+    #[test]
+    fn single_pass_streaming_gt64_destinations_lru_eviction() {
+        let dir = TempDir::new("stream_gt64");
+        let reg = Registry::global();
+        let src = dir.path.join("many_dests.grib2");
+        const N_DESTS: usize = 80; // > MAX_OPEN_WRITERS (64)
+
+        let mut expected: Vec<Vec<u8>> = vec![Vec::new(); N_DESTS];
+        let mut raw = Vec::new();
+        for round in 0..2u32 {
+            for idx in 0..N_DESTS {
+                let lvl = (idx as u32) + 1;
+                let vals: Vec<f64> = (0..12)
+                    .map(|i| 200.0 + (idx as f64) + (round as f64) * 0.5 + (i as f64) * 0.1)
+                    .collect();
+                let msg = make_test_grib2_msg(
+                    0,
+                    0,
+                    20241201,
+                    (round as u8) * 6,
+                    lvl,
+                    0,
+                    &vals,
+                    PackingSpec::Simple {
+                        bits_per_value: 16,
+                        decimal_scale_factor: 0,
+                    },
+                );
+                raw.extend_from_slice(&msg);
+                expected[idx].extend_from_slice(&msg);
+            }
+        }
+        fs::write(&src, &raw).unwrap();
+
+        // Test 1: atomic = true with LRU eviction & .tmp.<pid> reopen in append mode.
+        let out_atomic = dir.path.join("out_atomic");
+        fs::create_dir_all(&out_atomic).unwrap();
+        let rules_atomic = format!(
+            "write \"{}/lvl_[level].grib2\";\n",
+            rule_path_str(&out_atomic)
+        );
+        let rep_atomic = filter_grib_file(
+            &src,
+            Some(&rules_atomic),
+            &FilterConfig {
+                atomic: true,
+                ..Default::default()
+            },
+            reg,
+        )
+        .unwrap();
+        assert_eq!(rep_atomic.total_messages, N_DESTS * 2);
+        assert_eq!(rep_atomic.written_messages, N_DESTS * 2);
+        assert_eq!(rep_atomic.bytes_written, raw.len() as u64);
+        assert_eq!(rep_atomic.output_files.len(), N_DESTS);
+        assert!(rep_atomic.used_passthrough);
+
+        for (idx, exp) in expected.iter().enumerate() {
+            let p = out_atomic.join(format!("lvl_{}.grib2", idx + 1));
+            assert_eq!(rep_atomic.output_files[idx], p);
+            assert_eq!(sha256_hex(&fs::read(&p).unwrap()), sha256_hex(exp));
+        }
+        for entry in fs::read_dir(&out_atomic).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".tmp."), "leftover temp file {name}");
+        }
+
+        // Test 2: atomic = false, append = false with LRU eviction (reopen must not truncate).
+        let out_direct = dir.path.join("out_direct");
+        fs::create_dir_all(&out_direct).unwrap();
+        let rules_direct = format!(
+            "write \"{}/lvl_[level].grib2\";\n",
+            rule_path_str(&out_direct)
+        );
+        let rep_direct = filter_grib_file(
+            &src,
+            Some(&rules_direct),
+            &FilterConfig {
+                atomic: false,
+                append: false,
+                ..Default::default()
+            },
+            reg,
+        )
+        .unwrap();
+        assert_eq!(rep_direct.bytes_written, raw.len() as u64);
+        for (idx, exp) in expected.iter().enumerate() {
+            let p = out_direct.join(format!("lvl_{}.grib2", idx + 1));
+            assert_eq!(sha256_hex(&fs::read(&p).unwrap()), sha256_hex(exp));
+        }
+
+        // Test 3: append = true on top of existing out_direct files.
+        let rep_append = filter_grib_file(
+            &src,
+            Some(&rules_direct),
+            &FilterConfig {
+                atomic: true,
+                append: true,
+                ..Default::default()
+            },
+            reg,
+        )
+        .unwrap();
+        assert_eq!(rep_append.bytes_written, raw.len() as u64);
+        for (idx, exp) in expected.iter().enumerate() {
+            let p = out_direct.join(format!("lvl_{}.grib2", idx + 1));
+            let mut doubled = Vec::with_capacity(exp.len() * 2);
+            doubled.extend_from_slice(exp);
+            doubled.extend_from_slice(exp);
+            assert_eq!(sha256_hex(&fs::read(&p).unwrap()), sha256_hex(&doubled));
         }
     }
 }

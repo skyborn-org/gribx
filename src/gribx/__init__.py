@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import importlib
 import sys
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
 from pkgutil import extend_path
+from typing import Any
 
 sys.dont_write_bytecode = True
 
@@ -89,24 +91,50 @@ from .filter import (  # noqa: E402
     inspect_grib,
     repack_grib,
 )
-from .hypercube import (  # noqa: E402
-    DatasetBuildError,
-    clear_index_cache,
-    extract_points,
-    open_fieldset,
-    open_file,
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "DatasetBuildError": (".hypercube", "DatasetBuildError"),
+    "clear_index_cache": (".hypercube", "clear_index_cache"),
+    "extract_points": (".hypercube", "extract_points"),
+    "open_fieldset": (".hypercube", "open_fieldset"),
+    "open_file": (".hypercube", "open_file"),
+    "open_mfdataset": (".mfdataset", "open_mfdataset"),
+    "coalesce_ranges": (".remote", "coalesce_ranges"),
+    "open_remote": (".remote", "open_remote"),
+    "open_remote_async": (".remote", "open_remote_async"),
+    "parse_index": (".remote", "parse_index"),
+    "resolve_remote_url": (".remote", "resolve_remote_url"),
+    "to_virtual_references": (".remote", "to_virtual_references"),
+    "canonical_dataset_to_grib": (".writer", "canonical_dataset_to_grib"),
+    "encode_grib2": (".writer", "encode_grib2"),
+    "to_grib": (".writer", "to_grib"),
+    "GribxBackendEntrypoint": (".xarray_plugin", "GribxBackendEntrypoint"),
+    "open_dataset": (".xarray_plugin", "open_dataset"),
+    "open_datasets": (".xarray_plugin", "open_datasets"),
+}
+
+_LAZY_SUBMODULES: frozenset[str] = frozenset(
+    {"hypercube", "mfdataset", "remote", "writer", "xarray_plugin"}
 )
-from .mfdataset import open_mfdataset  # noqa: E402
-from .remote import (  # noqa: E402
-    coalesce_ranges,
-    open_remote,
-    open_remote_async,
-    parse_index,
-    resolve_remote_url,
-    to_virtual_references,
-)
-from .writer import canonical_dataset_to_grib, encode_grib2, to_grib  # noqa: E402
-from .xarray_plugin import GribxBackendEntrypoint, open_dataset, open_datasets  # noqa: E402
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_IMPORTS.get(name)
+    if target is not None:
+        mod_rel, attr_name = target
+        mod = importlib.import_module(mod_rel, __name__)
+        value = getattr(mod, attr_name)
+        globals()[name] = value
+        return value
+    if name in _LAZY_SUBMODULES:
+        mod = importlib.import_module(f".{name}", __name__)
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 __all__ = [
     "DatasetBuildError",

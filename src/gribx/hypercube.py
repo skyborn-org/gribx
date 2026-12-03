@@ -22,6 +22,7 @@ from . import (
     UnsupportedPackingError,
     __version__,
 )
+from ._defs import defs_list_or_none
 
 sys.dont_write_bytecode = True
 
@@ -1947,10 +1948,6 @@ def open_fieldset(
         cache_index=cache_index,
         **kwargs,
     )
-
-
-def defs_list_or_none(definitions_path: Sequence[str] | None) -> list[str] | None:
-    return list(definitions_path) if definitions_path is not None else None
 
 
 def _nearest_grid_point_indices(

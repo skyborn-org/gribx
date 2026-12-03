@@ -10,9 +10,7 @@ import sys
 from collections.abc import Sequence
 from typing import Any
 
-import numpy as np
-
-from . import _gribx_rs
+from . import GribIndex
 from .filter import compare_grib, filter_grib, inspect_grib, repack_grib
 
 sys.dont_write_bytecode = True
@@ -105,7 +103,9 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         skip_corrupted=args.skip_corrupted,
     )
     if args.values:
-        idx = _gribx_rs.GribIndex.open(args.path, skip_corrupted=args.skip_corrupted)
+        import numpy as np
+
+        idx = GribIndex.open(args.path, skip_corrupted=args.skip_corrupted)
         for rec in records:
             msg_idx = int(rec["msg_index"])
             arr = idx.decode_one(msg_idx, dtype="float64", apply_alternative_row_scan=True)
