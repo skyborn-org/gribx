@@ -58,6 +58,9 @@ dev = [
 [project.urls]
 "Homepage" = "https://gribx.readthedocs.io/en/latest/"
 "Documentation" = "https://gribx.readthedocs.io/en/latest/"
+"Repository" = "https://github.com/skyborn-org/gribx"
+"Changelog" = "https://github.com/skyborn-org/gribx/blob/main/CHANGELOG.md"
+"Issues" = "https://github.com/skyborn-org/gribx/issues"
 
 [project.entry-points."xarray.backends"]
 gribx = "gribx.xarray_plugin:GribxBackendEntrypoint"
