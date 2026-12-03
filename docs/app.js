@@ -46,8 +46,8 @@
       'hl.c4Desc': 'Streams multi-GiB batches directly into preallocated NumPy buffers with minimal memory overhead.',
       'hl.c5Title': 'Native GRIB1 &amp; GRIB2 Writing',
       'hl.c5Desc': 'Write xarray datasets and NumPy arrays to GRIB1/GRIB2 via gribx.to_grib with simple, complex/SPD, IEEE, PNG, CCSDS/AEC, spectral, log, or run-length packing, plus submessage bundling.',
-      'hl.c6Title': 'Drop-In xarray Engine',
-      'hl.c6Desc': 'Works out of the box with xr.open_dataset(..., engine="gribx"), gribx.open_file, and multi-grid gribx.open_datasets.',
+      'hl.c6Title': 'GribJump, Remote &amp; CLI',
+      'hl.c6Desc': 'Sub-message GribJump slicing &amp; extract_points, HTTP Range open_remote/open_mfdataset, and zero-subprocess filter_grib &amp; gribx CLI.',
       'eye.benchmarks': '03 / BENCHMARKS',
       'eye.benchmarksMeta': 'BIT-EXACT · MAX_ABS = 0.0 · 26 THREADS',
       'bench.title': '38× faster. <span class="accent">Lower RSS.</span>',
@@ -117,8 +117,8 @@
       'hl.c4Desc': '分波前直接解码写入预分配 NumPy 缓冲区，内存占用显著低于传统方案。',
       'hl.c5Title': '原生 GRIB1 &amp; GRIB2 写出',
       'hl.c5Desc': '通过 gribx.to_grib 直接将 xarray 数据集和 NumPy 数组写出为 GRIB1/GRIB2（支持 simple、complex/SPD、IEEE、PNG、CCSDS/AEC、谱空间、对数与游程编码及子报文打包）。',
-      'hl.c6Title': '即插即用 xarray 引擎',
-      'hl.c6Desc': '无缝兼容 xr.open_dataset(..., engine="gribx")、gribx.open_file 与多网格 gribx.open_datasets。',
+      'hl.c6Title': 'GribJump 切片、远程与 CLI',
+      'hl.c6Desc': '支持 GribJump 区域切片与 extract_points、HTTP Range 远程拉取、open_mfdataset 并行多文件，以及零子进程 filter_grib 与 gribx CLI。',
       'eye.benchmarks': '03 / 性能基准',
       'eye.benchmarksMeta': '比特对齐 · MAX_ABS = 0.0 · 26 线程',
       'bench.title': '提速 38 倍，<span class="accent">内存更低。</span>',
@@ -164,33 +164,37 @@
   var CODE_SNIPPETS = {
     read: {
       code: [
+        'import gribx',
         'import xarray as xr',
         '',
-        '# Drop-in xarray engine with zero libeccodes and zero .idx files',
-        'ds = xr.open_dataset(',
-        '    "forecast_levels.grib",',
-        '    engine="gribx",',
-        '    backend_kwargs={"filter_by_keys": {"typeOfLevel": "isobaricInhPa"}},',
-        ')',
-        'field = ds["t"].load()'
+        '# Drop-in xarray engine with lazy GribJump regional slicing',
+        'ds = xr.open_dataset("forecast_levels.grib", engine="gribx")',
+        'sub = ds["t"].isel(latitude=slice(10, 30), longitude=slice(20, 50)).load()',
+        '',
+        '# Nearest-point station extraction & parallel multi-file open',
+        'pts = gribx.extract_points("forecast_levels.grib", [39.9, 51.5], [116.4, -0.1])',
+        'mf = gribx.open_mfdataset("runs/*.grib2", parallel=True)'
       ].join('\n'),
-      footEn: 'Filters messages directly in memory and decodes matching slices straight into NumPy.',
-      footZh: '直接在内存中过滤报文元数据，并将匹配切片平行解码进 NumPy 数组。'
+      footEn: 'Decodes only overlapping CCSDS RSIs, complex groups, or simple bit ranges without scanning full grids.',
+      footZh: '仅解码目标区域命中的 CCSDS RSI、复杂分组或简单位段，无需全网格解压。'
     },
     multigrid: {
       code: [
         'import gribx',
         '',
-        '# cfgrib-compatible hypercube reader',
-        'hc = gribx.open_file("forecast_levels.grib")',
-        '',
-        '# Split mixed grid types and level coordinates into clean datasets',
+        '# Multi-grid split into clean xarray Datasets',
         'datasets = gribx.open_datasets("multi_grid.grib")',
-        'for ds in datasets:',
-        '    print(list(ds.data_vars), ds.dims)'
+        '',
+        '# Remote HTTP Range pull via .index / .idx (only requested lat/lon spans fetched)',
+        'ds_remote = gribx.open_remote(',
+        '    "https://example.org/forecast.grib2",',
+        '    filter_by_keys={"shortName": "t", "level": 500},',
+        '    lat_slice=(20.0, 45.0),',
+        '    lon_slice=(100.0, 130.0),',
+        ')'
       ].join('\n'),
-      footEn: 'Reuses a single memory-mapped index across every grid and vertical coordinate group.',
-      footZh: '在所有网格与垂直坐标分组间复用单次扫描索引，避免重复遍历大文件。'
+      footEn: 'Fetches header prefixes first, then pulls only coalesced Section 7 byte ranges over HTTP.',
+      footZh: '先拉取消息头前缀，再通过合并 HTTP Range 仅下载目标区域对应的 Section 7 字节区间。'
     },
     write: {
       code: [
@@ -220,15 +224,14 @@
       code: [
         'import gribx',
         '',
-        '# Recover past truncated frames and decode selected messages in parallel',
-        'idx = gribx.GribIndex.open("stream.grib2", skip_corrupted=True)',
-        'print("Skipped offsets:", idx.skipped_offsets)',
-        '',
-        'indices = [i for i, m in enumerate(idx.metadata()) if m["typeOfLevel"] == "hybrid"]',
-        'slab = idx.decode_batch(indices, dtype="float32")'
+        '# Zero-subprocess filtering, repacking & comparison',
+        'gribx.filter_grib("era5_24h.grib2", rule_file="split.rules")',
+        'gribx.repack_grib("in.grib2", "out_ccsds.grib2", packing="grid_ccsds", bits_per_value=16)',
+        'rep = gribx.compare_grib("in.grib2", "out_ccsds.grib2", atol=1e-4)',
+        'print("Equal:", rep["is_equal"], "max_abs:", rep["global_max_abs"])'
       ].join('\n'),
-      footEn: 'Optional fallback="eccodes" (via pip install "gribx[eccodes]") handles >24-bit JPEG2000.',
-      footZh: '对于大于 24 位的 JPEG2000 报文，可选安装 gribx[eccodes] 并传入 fallback="eccodes"。'
+      footEn: 'Also available via the `gribx` CLI (`ls`, `dump`, `copy`, `filter`, `compare`, `repack`).',
+      footZh: '同步提供零子进程 `gribx` 命令行工具（`ls`、`dump`、`copy`、`filter`、`compare`、`repack`）。'
     }
   };
 

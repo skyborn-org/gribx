@@ -1,0 +1,509 @@
+"""Parallel multi-file GRIB dataset opener (``open_mfdataset``) preserving lazy GribJump slicing."""
+
+from __future__ import annotations
+
+import bisect
+import glob
+import os
+import sys
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any
+
+import numpy as np
+import xarray as xr
+from xarray.backends.common import BackendArray
+
+from . import _gribx_rs
+from .hypercube import GribxOnDiskArray, defs_list_or_none
+from .xarray_plugin import GribxBackendArray, GribxDataStore, _decode_store_to_dataset
+
+sys.dont_write_bytecode = True
+
+_GEO_DIMS = frozenset({"latitude", "longitude", "y", "x", "values", "points"})
+
+
+def _unwrap_gribx_ondisk_array(data: Any) -> GribxOnDiskArray | None:
+    cur = data
+    for _ in range(6):
+        if isinstance(cur, GribxOnDiskArray):
+            return cur
+        if isinstance(cur, GribxBackendArray):
+            return cur.array
+        nxt = getattr(cur, "array", None)
+        if nxt is None or nxt is cur:
+            break
+        cur = nxt
+    return None
+
+
+class GribxMultiFileArray(BackendArray):
+    """Lazy multi-file array delegating slices across per-file ``GribxOnDiskArray``s (preserving GribJump)."""
+
+    def __init__(self, arrays: Sequence[GribxOnDiskArray], concat_axis: int) -> None:
+        self.arrays = list(arrays)
+        self.concat_axis = concat_axis
+        self.dtype = self.arrays[0].dtype
+        offsets: list[int] = []
+        total = 0
+        for arr in self.arrays:
+            offsets.append(total)
+            total += arr.shape[concat_axis]
+        self._offsets = offsets
+        base_shape = list(self.arrays[0].shape)
+        base_shape[concat_axis] = total
+        self.shape = tuple(base_shape)
+
+    def __getitem__(self, key: xr.core.indexing.ExplicitIndexer) -> np.ndarray:
+        return xr.core.indexing.explicit_indexing_adapter(
+            key,
+            self.shape,
+            xr.core.indexing.IndexingSupport.BASIC,
+            self._getitem,
+        )
+
+    def _getitem(self, key: tuple[Any, ...]) -> np.ndarray:
+        ax = self.concat_axis
+        ckey = key[ax]
+        prefix = key[:ax]
+        suffix = key[ax + 1 :]
+        total_ax = self.shape[ax]
+
+        if isinstance(ckey, (int, np.integer)):
+            idx = int(ckey)
+            if idx < 0:
+                idx += total_ax
+            if idx < 0 or idx >= total_ax:
+                raise IndexError(f"index {ckey} is out of bounds for axis with size {total_ax}")
+            f_idx = bisect.bisect_right(self._offsets, idx) - 1
+            local_idx = idx - self._offsets[f_idx]
+            return self.arrays[f_idx][prefix + (local_idx,) + suffix]
+
+        assert isinstance(ckey, slice)
+        start, stop, step = ckey.indices(total_ax)
+        indices = range(start, stop, step)
+        out_ax = sum(1 for k in prefix if not isinstance(k, (int, np.integer)))
+
+        if len(indices) == 0:
+            probe_sub = self.arrays[0][prefix + (slice(0, 0, 1),) + suffix]
+            out_shape = list(probe_sub.shape)
+            out_shape[out_ax] = 0
+            return np.empty(tuple(out_shape), dtype=self.dtype)
+
+        if step == 1:
+            first_f = bisect.bisect_right(self._offsets, start) - 1
+            last_f = bisect.bisect_right(self._offsets, stop - 1) - 1
+            if first_f == last_f:
+                f_off = self._offsets[first_f]
+                return self.arrays[first_f][prefix + (slice(start - f_off, stop - f_off, 1),) + suffix]
+            pieces: list[np.ndarray] = []
+            for f_idx in range(first_f, last_f + 1):
+                f_start = self._offsets[f_idx]
+                f_end = f_start + self.arrays[f_idx].shape[ax]
+                ov_s = max(start, f_start)
+                ov_e = min(stop, f_end)
+                if ov_s < ov_e:
+                    pieces.append(
+                        self.arrays[f_idx][prefix + (slice(ov_s - f_start, ov_e - f_start, 1),) + suffix]
+                    )
+            return pieces[0] if len(pieces) == 1 else np.concatenate(pieces, axis=out_ax)
+
+        # Strided or negative step: group contiguous runs within each file
+        pieces = []
+        if step > 0:
+            f_idx = bisect.bisect_right(self._offsets, indices[0]) - 1
+            f_start = self._offsets[f_idx]
+            f_end = f_start + self.arrays[f_idx].shape[ax]
+            bucket: list[int] = []
+            for idx in indices:
+                if idx >= f_end:
+                    if bucket:
+                        pieces.append(self.arrays[f_idx][prefix + (bucket,) + suffix])
+                        bucket = []
+                    f_idx = bisect.bisect_right(self._offsets, idx) - 1
+                    f_start = self._offsets[f_idx]
+                    f_end = f_start + self.arrays[f_idx].shape[ax]
+                bucket.append(idx - f_start)
+            if bucket:
+                pieces.append(self.arrays[f_idx][prefix + (bucket,) + suffix])
+        else:
+            for idx in indices:
+                f_idx = bisect.bisect_right(self._offsets, idx) - 1
+                local_idx = idx - self._offsets[f_idx]
+                sub = self.arrays[f_idx][prefix + (slice(local_idx, local_idx + 1, 1),) + suffix]
+                pieces.append(sub)
+        return pieces[0] if len(pieces) == 1 else np.concatenate(pieces, axis=out_ax)
+
+
+def _find_lazy_concat_dim(
+    datasets: list[xr.Dataset],
+    combine: str,
+    concat_dim: str | Sequence[str] | None,
+) -> tuple[str, list[xr.Dataset]] | None:
+    if len(datasets) <= 1:
+        return None
+    if combine in ("concat", "nested"):
+        if not isinstance(concat_dim, str):
+            if combine == "concat" and concat_dim is None:
+                cdim = "time"
+            else:
+                return None
+        else:
+            cdim = concat_dim
+        ordered = datasets
+    elif combine == "by_coords":
+        # Identify the single dimension whose coordinate varies across files.
+        first = datasets[0]
+        varying: list[str] = []
+        for d in first.dims:
+            if d in _GEO_DIMS:
+                continue
+            if d not in first.coords:
+                continue
+            ref_vals = np.asarray(first.coords[d].values)
+            for other in datasets[1:]:
+                if d not in other.coords:
+                    return None
+                ov = np.asarray(other.coords[d].values)
+                if ov.shape != ref_vals.shape or not np.array_equal(ov, ref_vals):
+                    varying.append(d)
+                    break
+        if len(varying) != 1:
+            return None
+        cdim = varying[0]
+        ordered = datasets
+    else:
+        return None
+
+    # Validate uniform schema across ordered datasets for lazy multi-file wrapping.
+    ref_ds = ordered[0]
+    ref_var_names = list(ref_ds.data_vars)
+    if not ref_var_names:
+        return None
+    for vname in ref_var_names:
+        if _unwrap_gribx_ondisk_array(ref_ds._variables[vname]._data) is None:
+            return None
+    ref_dims = {v: ref_ds._variables[v].dims for v in ref_var_names}
+    ref_shapes = {v: ref_ds._variables[v].shape for v in ref_var_names}
+    for ds in ordered[1:]:
+        if list(ds.data_vars) != ref_var_names:
+            return None
+        for vname in ref_var_names:
+            var = ds._variables[vname]
+            if var.dims != ref_dims[vname]:
+                return None
+            if _unwrap_gribx_ondisk_array(var._data) is None:
+                return None
+            c_ax = var.dims.index(cdim) if cdim in var.dims else None
+            for ax_i, (s0, s1) in enumerate(zip(ref_shapes[vname], var.shape)):
+                if ax_i != c_ax and s0 != s1:
+                    return None
+    return cdim, ordered
+
+
+def _combine_lazy_mfdataset(
+    datasets: list[xr.Dataset],
+    *,
+    combine: str,
+    concat_dim: str | Sequence[str] | None,
+    compat: str,
+    combine_attrs: str,
+) -> xr.Dataset | None:
+    resolved = _find_lazy_concat_dim(datasets, combine, concat_dim)
+    if resolved is None:
+        return None
+    cdim, ordered = resolved
+    var_names = list(ordered[0].data_vars)
+
+    # Combine coordinates/attrs only so xarray never calls np.concatenate on lazy GribxBackendArrays!
+    coord_only = [ds.drop_vars(var_names) for ds in ordered]
+    if combine == "by_coords":
+        combined = xr.combine_by_coords(
+            coord_only,
+            compat=compat,
+            combine_attrs=combine_attrs,
+            join="outer",
+        )
+    elif combine == "nested":
+        combined = xr.combine_nested(
+            coord_only,
+            concat_dim=cdim,
+            compat=compat,
+            combine_attrs=combine_attrs,
+            join="outer",
+        )
+    else:
+        combined = xr.concat(
+            coord_only,
+            dim=cdim,
+            compat=compat,
+            combine_attrs=combine_attrs,
+            join="outer",
+        )
+
+    if cdim not in combined.coords:
+        return None
+    combined_coord = np.asarray(combined.coords[cdim].values)
+    if combined_coord.ndim != 1:
+        return None
+
+    if combine == "by_coords":
+        # Match each file's exact contiguous coordinate slice to combined_coord order
+        # (handles ascending, descending, and arbitrary stored_direction safely).
+        per_ds_coords: list[np.ndarray] = []
+        by_head: dict[Any, list[int]] = {}
+        for i, ds in enumerate(ordered):
+            if cdim not in ds.coords:
+                return None
+            cvals = np.atleast_1d(np.asarray(ds.coords[cdim].values))
+            if cvals.ndim != 1 or cvals.size == 0:
+                return None
+            per_ds_coords.append(cvals)
+            head_key = cvals[0].item() if hasattr(cvals[0], "item") else cvals[0]
+            try:
+                by_head.setdefault(head_key, []).append(i)
+            except TypeError:
+                return None
+
+        aligned: list[xr.Dataset] = []
+        used = [False] * len(ordered)
+        pos = 0
+        total_len = int(combined_coord.shape[0])
+        while pos < total_len:
+            cur_val = combined_coord[pos].item() if hasattr(combined_coord[pos], "item") else combined_coord[pos]
+            candidates = by_head.get(cur_val, ())
+            matched_idx: int | None = None
+            for cand_i in candidates:
+                if used[cand_i]:
+                    continue
+                cvals = per_ds_coords[cand_i]
+                step_len = int(cvals.shape[0])
+                if pos + step_len <= total_len and np.array_equal(
+                    combined_coord[pos : pos + step_len], cvals
+                ):
+                    matched_idx = cand_i
+                    pos += step_len
+                    break
+            if matched_idx is None:
+                return None
+            used[matched_idx] = True
+            aligned.append(ordered[matched_idx])
+        if len(aligned) != len(ordered):
+            return None
+        ordered = aligned
+
+    expected_coord = np.concatenate(
+        [np.atleast_1d(np.asarray(ds.coords[cdim].values)) for ds in ordered]
+    )
+    if expected_coord.shape != combined_coord.shape or not np.array_equal(
+        expected_coord, combined_coord
+    ):
+        return None
+
+    for vname in var_names:
+        ref_var = ordered[0]._variables[vname]
+        if cdim not in ref_var.dims:
+            combined[vname] = xr.Variable(
+                ref_var.dims,
+                ref_var._data,
+                dict(ref_var.attrs),
+                dict(ref_var.encoding),
+            )
+            continue
+        concat_axis = ref_var.dims.index(cdim)
+        sub_arrays: list[GribxOnDiskArray] = []
+        for ds in ordered:
+            arr = _unwrap_gribx_ondisk_array(ds._variables[vname]._data)
+            assert arr is not None
+            sub_arrays.append(arr)
+        mf_arr = GribxMultiFileArray(sub_arrays, concat_axis)
+        lazy_data = xr.core.indexing.LazilyIndexedArray(mf_arr)
+        enc = dict(ref_var.encoding)
+        enc["original_shape"] = mf_arr.shape
+        combined[vname] = xr.Variable(
+            ref_var.dims,
+            lazy_data,
+            dict(ref_var.attrs),
+            enc,
+        )
+
+    return combined
+
+
+def _resolve_paths(paths: str | os.PathLike[str] | Iterable[str | os.PathLike[str]]) -> list[str]:
+    if isinstance(paths, (str, os.PathLike)):
+        raw_items: list[str] = [os.fspath(paths)]
+    else:
+        raw_items = [os.fspath(p) for p in paths]
+
+    resolved: list[str] = []
+    for item in raw_items:
+        if glob.has_magic(item):
+            matched = sorted(glob.glob(item, recursive=True))
+            resolved.extend(matched)
+        else:
+            resolved.append(item)
+
+    if not resolved:
+        raise FileNotFoundError(f"no GRIB files matched paths={paths!r}")
+    for p in resolved:
+        if not os.path.exists(p):
+            raise FileNotFoundError(f"GRIB file not found: {p!r}")
+    return resolved
+
+
+def open_mfdataset(
+    paths: str | os.PathLike[str] | Iterable[str | os.PathLike[str]],
+    *,
+    filter_by_keys: Mapping[str, Any] | None = None,
+    engine: str | None = None,
+    preprocess: Callable[[xr.Dataset], xr.Dataset] | None = None,
+    combine: str = "by_coords",
+    parallel: bool = True,
+    chunks: Any = None,
+    definitions_path: Sequence[str] | None = None,
+    skip_corrupted: bool = False,
+    concat_dim: str | Sequence[str] | None = None,
+    compat: str = "no_conflicts",
+    combine_attrs: str = "override",
+    **kwargs: Any,
+) -> xr.Dataset:
+    """Open multiple GRIB1/GRIB2 files as a single lazy ``xr.Dataset``.
+
+    Scans file headers in parallel via Rust/Rayon (``scan_files_parallel``),
+    builds per-file lazy ``gribx`` datasets (preserving ``GribJump`` regional
+    partial decoding and optional Dask chunking), and combines them via
+    ``xr.combine_by_coords`` or ``xr.concat`` with zero spatial interpolation.
+    """
+    if engine is not None and engine != "gribx":
+        raise ValueError("only engine=='gribx' is supported")
+
+    file_paths = _resolve_paths(paths)
+    defs_list = defs_list_or_none(definitions_path)
+
+    backend_kwargs = dict(kwargs.pop("backend_kwargs", {}) or {})
+    user_squeeze = backend_kwargs.pop("squeeze", kwargs.pop("squeeze", True))
+    if filter_by_keys is not None:
+        merged_fbk = dict(backend_kwargs.get("filter_by_keys") or {})
+        merged_fbk.update(filter_by_keys)
+        backend_kwargs["filter_by_keys"] = merged_fbk
+    if defs_list is not None and "definitions_path" not in backend_kwargs:
+        backend_kwargs["definitions_path"] = defs_list
+    if skip_corrupted and "errors" not in backend_kwargs:
+        backend_kwargs["errors"] = "warn"
+    # Keep length-1 header dimensions (e.g. time, step) during combine so
+    # xr.combine_by_coords can concatenate cleanly across files.
+    backend_kwargs["squeeze"] = False
+
+    decode_param_names = {
+        "mask_and_scale",
+        "decode_times",
+        "concat_characters",
+        "decode_coords",
+        "drop_variables",
+        "use_cftime",
+        "decode_timedelta",
+    }
+    decode_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in decode_param_names}
+    if kwargs:
+        for k, v in kwargs.items():
+            backend_kwargs.setdefault(k, v)
+
+    read_pv = "pv" in set(backend_kwargs.get("read_keys", ()))
+    prefer_local = bool(backend_kwargs.get("prefer_local", False))
+    defs_arg = defs_list_or_none(backend_kwargs.get("definitions_path"))
+
+    grib_indexes: list[Any] | None = None
+    if parallel and len(file_paths) > 1:
+        grib_indexes = _gribx_rs.GribIndex.open_parallel(
+            file_paths,
+            prefer_local=prefer_local,
+            definitions_path=defs_arg,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+        )
+
+    datasets: list[xr.Dataset] = []
+    try:
+        for i, path in enumerate(file_paths):
+            bk = dict(backend_kwargs)
+            if grib_indexes is not None:
+                bk["grib_index"] = grib_indexes[i]
+            store = GribxDataStore(path, **bk)
+            ds = _decode_store_to_dataset(store, **decode_kwargs)
+            if preprocess is not None:
+                ds = preprocess(ds)
+            datasets.append(ds)
+
+        if len(datasets) == 1:
+            combined = datasets[0]
+        else:
+            combined = _combine_lazy_mfdataset(
+                datasets,
+                combine=combine,
+                concat_dim=concat_dim,
+                compat=compat,
+                combine_attrs=combine_attrs,
+            )
+            if combined is None:
+                if combine == "by_coords":
+                    combined = xr.combine_by_coords(
+                        datasets,
+                        compat=compat,
+                        combine_attrs=combine_attrs,
+                        join="outer",
+                    )
+                elif combine == "nested":
+                    if concat_dim is None:
+                        raise ValueError("combine='nested' requires concat_dim")
+                    combined = xr.combine_nested(
+                        datasets,
+                        concat_dim=concat_dim,
+                        compat=compat,
+                        combine_attrs=combine_attrs,
+                        join="outer",
+                    )
+                elif combine == "concat":
+                    dim = concat_dim or "time"
+                    combined = xr.concat(
+                        datasets,
+                        dim=dim,
+                        compat=compat,
+                        combine_attrs=combine_attrs,
+                        join="outer",
+                    )
+                else:
+                    raise ValueError(
+                        f"unsupported combine mode {combine!r}, expected 'by_coords', 'nested', or 'concat'"
+                    )
+
+        if chunks is not None:
+            combined = combined.chunk(chunks)
+
+        if user_squeeze:
+            squeeze_dims = [
+                d
+                for d, size in combined.sizes.items()
+                if size == 1 and d not in _GEO_DIMS
+            ]
+            if squeeze_dims:
+                combined = combined.squeeze(dim=squeeze_dims, drop=False)
+        if len(datasets) > 1:
+            def _close_all() -> None:
+                for ds_item in datasets:
+                    try:
+                        ds_item.close()
+                    except Exception:
+                        pass
+
+            combined.set_close(_close_all)
+        return combined
+    except Exception:
+        for ds in datasets:
+            try:
+                ds.close()
+            except Exception:
+                pass
+        raise
+
+
+__all__ = ["open_mfdataset"]

@@ -186,6 +186,7 @@ dependencies = [
  "gribx-registry",
  "numpy",
  "pyo3",
+ "rayon",
 ]
 
 [[package]]

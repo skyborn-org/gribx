@@ -718,6 +718,53 @@ struct MetaResolveCaches<'a> {
     pvs: &'a HashMap<&'a [u8], Arc<[f64]>>,
 }
 
+/// Reusable per-file cache for seek-only header scanners (`filter.rs`).
+#[derive(Default)]
+pub(crate) struct FilterMetaCache {
+    grids: HashMap<(u8, [u8; 16], usize), GridInfo>,
+    md5_hex: HashMap<[u8; 16], String>,
+}
+
+impl FilterMetaCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            grids: HashMap::with_capacity(8),
+            md5_hex: HashMap::with_capacity(8),
+        }
+    }
+
+    pub(crate) fn extract_meta(
+        &mut self,
+        data: &[u8],
+        sub: &SubmessageRef,
+        reg: &Registry,
+        prefer_local_concepts: bool,
+    ) -> SubmessageMeta {
+        let nv = submessage_nv(data, sub);
+        let key = (sub.edition, sub.md5_grid_section, nv);
+        self.grids.entry(key).or_insert_with(|| {
+            if sub.edition == 1 {
+                sub.sections[2]
+                    .map(|s| parse_grib1_grid(s.slice(data)))
+                    .unwrap_or_default()
+            } else {
+                let sec3 = sub.sections[3].map(|s| s.slice(data)).unwrap_or(&[]);
+                parse_grib2_grid(sec3, nv)
+            }
+        });
+        self.md5_hex
+            .entry(sub.md5_grid_section)
+            .or_insert_with(|| hex_lower_16(&sub.md5_grid_section));
+        let empty_pvs = HashMap::new();
+        let caches = MetaResolveCaches {
+            grids: &self.grids,
+            md5_hex: &self.md5_hex,
+            pvs: &empty_pvs,
+        };
+        extract_submessage_meta_cached(data, sub, reg, prefer_local_concepts, false, Some(&caches))
+    }
+}
+
 #[inline]
 fn submessage_nv(data: &[u8], sub: &SubmessageRef) -> usize {
     if sub.edition == 1 {
@@ -766,6 +813,19 @@ fn raw_pv_slice<'a>(data: &'a [u8], sub: &SubmessageRef) -> Option<&'a [u8]> {
             return None;
         }
         Some(&sec4[sec4.len() - 4 * nv..])
+    }
+}
+
+/// Extract only [`GridInfo`] from a [`SubmessageRef`] without registry resolution or string allocations.
+pub fn extract_submessage_grid(data: &[u8], sub: &SubmessageRef) -> GridInfo {
+    if sub.edition == 1 {
+        sub.sections[2]
+            .map(|s| parse_grib1_grid(s.slice(data)))
+            .unwrap_or_default()
+    } else {
+        let nv = submessage_nv(data, sub);
+        let sec3 = sub.sections[3].map(|s| s.slice(data)).unwrap_or(&[]);
+        parse_grib2_grid(sec3, nv)
     }
 }
 

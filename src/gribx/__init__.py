@@ -17,13 +17,24 @@ try:
         PrecisionLimitError,
         UnsupportedPackingError,
         __version__,
+        build_virtual_references_json,
         bundle_grib2_messages,
+        coalesce_byte_ranges,
+        compare_grib_files,
+        decode_sliced_payload,
         encode_grib1_message,
         encode_grib2_message,
+        filter_grib_files,
+        inspect_grib_headers,
+        inspect_grib_prefix,
         lookup_grib2_param,
+        parse_remote_index,
+        plan_prefix_byte_ranges,
         probe_file_metadata,
         registry_info,
+        repack_grib_file,
         resolve_metadata,
+        scan_files_parallel,
         write_grib2_messages,
     )
 except ImportError:  # pragma: no cover
@@ -47,32 +58,53 @@ except ImportError:  # pragma: no cover
         def from_bytes(*args, **kwargs):
             raise RuntimeError("gribx._gribx_rs extension is not built")
 
-    def registry_info():  # type: ignore[misc]
+    def _not_built(*args, **kwargs):  # type: ignore[misc]
         raise RuntimeError("gribx._gribx_rs extension is not built")
 
-    def probe_file_metadata(*args, **kwargs):  # type: ignore[misc]
-        raise RuntimeError("gribx._gribx_rs extension is not built")
+    registry_info = _not_built
+    probe_file_metadata = _not_built
+    resolve_metadata = _not_built
+    lookup_grib2_param = _not_built
+    encode_grib2_message = _not_built
+    encode_grib1_message = _not_built
+    bundle_grib2_messages = _not_built
+    write_grib2_messages = _not_built
+    inspect_grib_prefix = _not_built
+    plan_prefix_byte_ranges = _not_built
+    decode_sliced_payload = _not_built
+    parse_remote_index = _not_built
+    coalesce_byte_ranges = _not_built
+    build_virtual_references_json = _not_built
+    scan_files_parallel = _not_built
+    filter_grib_files = _not_built
+    repack_grib_file = _not_built
+    compare_grib_files = _not_built
+    inspect_grib_headers = _not_built
 
-    def resolve_metadata(*args, **kwargs):  # type: ignore[misc]
-        raise RuntimeError("gribx._gribx_rs extension is not built")
 
-    def lookup_grib2_param(*args, **kwargs):  # type: ignore[misc]
-        raise RuntimeError("gribx._gribx_rs extension is not built")
-
-    def encode_grib2_message(*args, **kwargs):  # type: ignore[misc]
-        raise RuntimeError("gribx._gribx_rs extension is not built")
-
-    def encode_grib1_message(*args, **kwargs):  # type: ignore[misc]
-        raise RuntimeError("gribx._gribx_rs extension is not built")
-
-    def bundle_grib2_messages(*args, **kwargs):  # type: ignore[misc]
-        raise RuntimeError("gribx._gribx_rs extension is not built")
-
-    def write_grib2_messages(*args, **kwargs):  # type: ignore[misc]
-        raise RuntimeError("gribx._gribx_rs extension is not built")
-
-
-from .hypercube import DatasetBuildError, clear_index_cache, open_fieldset, open_file  # noqa: E402
+from .filter import (  # noqa: E402
+    compare_grib,
+    filter_grib,
+    filter_grib_async,
+    inspect_grib,
+    repack_grib,
+)
+from .hypercube import (  # noqa: E402
+    DatasetBuildError,
+    clear_index_cache,
+    extract_points,
+    open_fieldset,
+    open_file,
+)
+from .mfdataset import open_mfdataset  # noqa: E402
+from .remote import (  # noqa: E402
+    coalesce_ranges,
+    open_remote,
+    open_remote_async,
+    parse_index,
+    resolve_remote_url,
+    to_virtual_references,
+)
 from .writer import canonical_dataset_to_grib, encode_grib2, to_grib  # noqa: E402
 from .xarray_plugin import GribxBackendEntrypoint, open_dataset, open_datasets  # noqa: E402
 
@@ -83,20 +115,44 @@ __all__ = [
     "PrecisionLimitError",
     "UnsupportedPackingError",
     "__version__",
+    "build_virtual_references_json",
     "bundle_grib2_messages",
     "canonical_dataset_to_grib",
     "clear_index_cache",
+    "coalesce_byte_ranges",
+    "coalesce_ranges",
+    "compare_grib",
+    "compare_grib_files",
+    "decode_sliced_payload",
     "encode_grib1_message",
     "encode_grib2",
     "encode_grib2_message",
+    "extract_points",
+    "filter_grib",
+    "filter_grib_async",
+    "filter_grib_files",
+    "inspect_grib",
+    "inspect_grib_headers",
+    "inspect_grib_prefix",
     "lookup_grib2_param",
     "open_dataset",
     "open_datasets",
     "open_fieldset",
     "open_file",
+    "open_mfdataset",
+    "open_remote",
+    "open_remote_async",
+    "parse_index",
+    "parse_remote_index",
+    "plan_prefix_byte_ranges",
     "probe_file_metadata",
     "registry_info",
+    "repack_grib",
+    "repack_grib_file",
     "resolve_metadata",
+    "resolve_remote_url",
+    "scan_files_parallel",
     "to_grib",
+    "to_virtual_references",
     "write_grib2_messages",
 ]

@@ -72,6 +72,7 @@ class GribxDataStore(AbstractDataStore):
         fallback: str = "none",
         prefer_local: bool = False,
         definitions_path: Sequence[str] | None = None,
+        grib_index: Any = None,
     ) -> None:
         _ = (lock, indexpath)  # Accepted for cfgrib API parity; gribx is lock-free and indexless.
         if field_index is not None:
@@ -102,6 +103,7 @@ class GribxDataStore(AbstractDataStore):
                 prefer_local=prefer_local,
                 definitions_path=definitions_path,
                 cache_index=cache_index,
+                grib_index=grib_index,
                 encode_cf=encode_cf,
                 squeeze=squeeze,
                 coords_as_attributes=coords_as_attributes,
@@ -307,9 +309,10 @@ class GribxBackendEntrypoint(BackendEntrypoint):
 
 def open_dataset(path: Any, **kwargs: Any) -> xr.Dataset:
     """Return an ``xr.Dataset`` from a GRIB file, ``bytes`` buffer, or stream using ``engine='gribx'``."""
-    if "engine" in kwargs and kwargs["engine"] != "gribx":
+    if "engine" in kwargs and kwargs["engine"] not in ("gribx", GribxBackendEntrypoint):
         raise ValueError("only engine=='gribx' is supported")
-    kwargs["engine"] = "gribx"
+    # Pass the BackendEntrypoint class directly to bypass xarray's full entry_points() scan.
+    kwargs["engine"] = GribxBackendEntrypoint
     return xr.open_dataset(path, **kwargs)
 
 

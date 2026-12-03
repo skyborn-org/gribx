@@ -31,6 +31,14 @@ class GribIndex:
         skip_corrupted: bool = False,
     ) -> GribIndex: ...
     @staticmethod
+    def open_parallel(
+        paths: list[str],
+        prefer_local: bool = False,
+        definitions_path: list[str] | None = None,
+        read_pv: bool = False,
+        skip_corrupted: bool = False,
+    ) -> list[GribIndex]: ...
+    @staticmethod
     def from_bytes(
         data: bytes,
         prefer_local: bool = False,
@@ -63,6 +71,36 @@ class GribIndex:
         missing_value: float = float("nan"),
         apply_alternative_row_scan: bool = False,
     ) -> NDArray[np.float32] | NDArray[np.float64]: ...
+    def decode_ranges(
+        self,
+        msg_idx: int,
+        ranges: Any,
+        dtype: str = "float64",
+        missing_value: float = float("nan"),
+        apply_alternative_row_scan: bool = False,
+    ) -> NDArray[np.float32] | NDArray[np.float64]: ...
+    def decode_ranges_batch(
+        self,
+        msg_indices: list[int],
+        ranges: Any,
+        dtype: str = "float64",
+        missing_value: float = float("nan"),
+        apply_alternative_row_scan: bool = False,
+    ) -> NDArray[np.float32] | NDArray[np.float64]: ...
+    def extract_points(
+        self,
+        msg_indices: list[int],
+        flat_indices: Any,
+        dtype: str = "float64",
+        missing_value: float = float("nan"),
+        apply_alternative_row_scan: bool = False,
+    ) -> NDArray[np.float32] | NDArray[np.float64]: ...
+    def plan_submessage_byte_ranges(
+        self,
+        msg_idx: int,
+        ranges: Any,
+        apply_alternative_row_scan: bool = False,
+    ) -> list[dict[str, Any]] | None: ...
     def grid_coordinates(self, index: int) -> dict[str, Any]: ...
     def raw_message_bytes(self, index: int) -> bytes: ...
     def raw_message(self, index: int) -> bytes: ...
@@ -124,3 +162,92 @@ def write_grib2_messages(
     bundle_submessages: bool = False,
     edition: int = 2,
 ) -> int: ...
+def inspect_grib_prefix(
+    prefix_bytes: bytes | bytearray | memoryview,
+    prefer_local: bool = False,
+    definitions_path: list[str] | None = None,
+    include_coords: bool = True,
+) -> dict[str, Any]: ...
+def plan_prefix_byte_ranges(
+    prefix_bytes: bytes | bytearray | memoryview,
+    ranges: Any,
+    apply_alternative_row_scan: bool = False,
+) -> list[dict[str, Any]] | None: ...
+def decode_sliced_payload(
+    prefix_bytes: bytes | bytearray | memoryview,
+    slices: Any,
+    ranges: Any,
+    dtype: str = "float64",
+    missing_value: float = float("nan"),
+    apply_alternative_row_scan: bool = False,
+) -> NDArray[np.float32] | NDArray[np.float64]: ...
+def parse_remote_index(
+    text: str,
+    total_file_bytes: int | None = None,
+) -> list[dict[str, Any]]: ...
+def coalesce_byte_ranges(
+    spans: Any,
+    max_gap_bytes: int = 65536,
+    max_chunk_bytes: int = 8388608,
+) -> list[dict[str, Any]]: ...
+def build_virtual_references_json(
+    entries: Any,
+    specs: Any = None,
+    default_url: str | None = None,
+) -> str: ...
+def scan_files_parallel(
+    paths: list[str],
+    skip_corrupted: bool = False,
+    strict_meta: bool = False,
+    definitions_path: list[str] | None = None,
+) -> list[tuple[str, list[dict[str, Any]]]]: ...
+def filter_grib_files(
+    inputs: Any,
+    rule_text: str | None = None,
+    rule_path: str | None = None,
+    where_clauses: Any = None,
+    set_keys: Any = None,
+    output_template: str | None = None,
+    packing: str | None = None,
+    bits_per_value: int | None = None,
+    decimal_scale_factor: int | None = None,
+    edition: int | None = None,
+    append: bool = False,
+    atomic: bool = True,
+    workers: int | None = None,
+    definitions_path: list[str] | None = None,
+) -> dict[str, Any]: ...
+def repack_grib_file(
+    input_path: str,
+    output_path: str,
+    packing: str | None = None,
+    bits_per_value: int | None = None,
+    decimal_scale_factor: int | None = None,
+    edition: int | None = None,
+    set_keys: Any = None,
+    atomic: bool = True,
+    workers: int | None = None,
+    definitions_path: list[str] | None = None,
+) -> dict[str, Any]: ...
+def compare_grib_files(
+    path_a: str,
+    path_b: str,
+    atol: float = 0.0,
+    rtol: float = 0.0,
+    header_only: bool = False,
+    limit: int | None = None,
+    check_metadata: bool = True,
+    check_packing: bool = False,
+    workers: int | None = None,
+    prefer_local: bool = False,
+    definitions_path: list[str] | None = None,
+) -> dict[str, Any]: ...
+def inspect_grib_headers(
+    path: str,
+    where_clauses: Any = None,
+    limit: int | None = None,
+    include_keys: list[str] | None = None,
+    skip_corrupted: bool = False,
+    prefer_local: bool = False,
+    definitions_path: list[str] | None = None,
+) -> list[dict[str, Any]]: ...
