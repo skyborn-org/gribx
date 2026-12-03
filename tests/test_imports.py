@@ -26,3 +26,15 @@ def test_registry_info():
     assert info["eccodes_version"] == "2.50.0"
     assert info["inflate_ms"] < 50.0
     assert info["unique_predicates"] > 3000
+
+
+def test_top_level_open_file_export():
+    import gribx
+    from gribx import hypercube
+
+    assert "open_file" in gribx.__all__
+    assert "open_fieldset" in gribx.__all__
+    assert "encode_grib1_message" in gribx.__all__
+    assert "bundle_grib2_messages" in gribx.__all__
+    assert gribx.open_file is hypercube.open_file
+    assert gribx.open_fieldset is hypercube.open_fieldset

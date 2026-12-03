@@ -17,6 +17,8 @@ try:
         PrecisionLimitError,
         UnsupportedPackingError,
         __version__,
+        bundle_grib2_messages,
+        encode_grib1_message,
         encode_grib2_message,
         lookup_grib2_param,
         probe_file_metadata,
@@ -60,11 +62,17 @@ except ImportError:  # pragma: no cover
     def encode_grib2_message(*args, **kwargs):  # type: ignore[misc]
         raise RuntimeError("gribx._gribx_rs extension is not built")
 
+    def encode_grib1_message(*args, **kwargs):  # type: ignore[misc]
+        raise RuntimeError("gribx._gribx_rs extension is not built")
+
+    def bundle_grib2_messages(*args, **kwargs):  # type: ignore[misc]
+        raise RuntimeError("gribx._gribx_rs extension is not built")
+
     def write_grib2_messages(*args, **kwargs):  # type: ignore[misc]
         raise RuntimeError("gribx._gribx_rs extension is not built")
 
 
-from .hypercube import DatasetBuildError, clear_index_cache  # noqa: E402
+from .hypercube import DatasetBuildError, clear_index_cache, open_fieldset, open_file  # noqa: E402
 from .writer import canonical_dataset_to_grib, encode_grib2, to_grib  # noqa: E402
 from .xarray_plugin import GribxBackendEntrypoint, open_dataset, open_datasets  # noqa: E402
 
@@ -75,13 +83,17 @@ __all__ = [
     "PrecisionLimitError",
     "UnsupportedPackingError",
     "__version__",
+    "bundle_grib2_messages",
     "canonical_dataset_to_grib",
     "clear_index_cache",
+    "encode_grib1_message",
     "encode_grib2",
     "encode_grib2_message",
     "lookup_grib2_param",
     "open_dataset",
     "open_datasets",
+    "open_fieldset",
+    "open_file",
     "probe_file_metadata",
     "registry_info",
     "resolve_metadata",

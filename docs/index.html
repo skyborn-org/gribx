@@ -135,12 +135,12 @@
             <article class="hairline-cell">
               <span class="cell-num hud-label">05</span>
               <h3 class="cell-title" data-i18n="hl.c5Title">Native GRIB2 Writing</h3>
-              <p class="cell-desc" data-i18n="hl.c5Desc">Write xarray datasets and NumPy arrays directly to GRIB2 via gribx.to_grib with simple, IEEE, or PNG packing.</p>
+              <p class="cell-desc" data-i18n="hl.c5Desc">Write xarray datasets and NumPy arrays to GRIB1/GRIB2 via gribx.to_grib with simple, complex/SPD, IEEE, PNG, CCSDS/AEC, spectral, log, or run-length packing, plus submessage bundling.</p>
             </article>
             <article class="hairline-cell">
               <span class="cell-num hud-label">06</span>
               <h3 class="cell-title" data-i18n="hl.c6Title">Drop-In xarray Engine</h3>
-              <p class="cell-desc" data-i18n="hl.c6Desc">Works out of the box with xr.open_dataset(..., engine="gribx") and multi-grid gribx.open_datasets.</p>
+              <p class="cell-desc" data-i18n="hl.c6Desc">Works out of the box with xr.open_dataset(..., engine="gribx"), gribx.open_file, and multi-grid gribx.open_datasets.</p>
             </article>
           </div>
         </div>
@@ -280,8 +280,8 @@
               <h3 class="split-panel__head hud-label" data-i18n="fmt.packHead">PACKING TEMPLATES</h3>
               <div class="spec-list">
                 <div class="spec-row">
-                  <span class="spec-row__key">GRIB1 Grid</span>
-                  <span class="spec-row__val">simple, ieee, 4× second-order</span>
+                  <span class="spec-row__key">GRIB1 Read &amp; Write</span>
+                  <span class="spec-row__val">simple, matrix, ieee, 4× second-order; write edition=1</span>
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">GRIB1 Spectral</span>
@@ -296,12 +296,12 @@
                   <span class="spec-row__val">JPEG2000 (&le;24-bit), PNG, CCSDS/AEC</span>
                 </div>
                 <div class="spec-row">
-                  <span class="spec-row__key">GRIB2 5.50–5.51</span>
-                  <span class="spec-row__val">Spectral Simple &amp; Spectral Complex</span>
+                  <span class="spec-row__key">GRIB2 5.50–5.200</span>
+                  <span class="spec-row__val">Spectral Simple/Complex, Log (5.61), Run-Length (5.200)</span>
                 </div>
                 <div class="spec-row">
-                  <span class="spec-row__key">GRIB2 Write</span>
-                  <span class="spec-row__val">simple, ieee, png via gribx.to_grib</span>
+                  <span class="spec-row__key">GRIB2 Write &amp; PDTs</span>
+                  <span class="spec-row__val">simple, complex/SPD, ieee, png, ccsds, spectral, log, rle; PDT 4.0–4.48, bundling</span>
                 </div>
               </div>
             </div>
@@ -318,20 +318,20 @@
                   <span class="spec-row__val">Regular &amp; reduced Gaussian (pl)</span>
                 </div>
                 <div class="spec-row">
-                  <span class="spec-row__key">rotated_*</span>
-                  <span class="spec-row__val">Rotated &amp; stretched grids</span>
+                  <span class="spec-row__key">rotated / stretched</span>
+                  <span class="spec-row__val">Rotated &amp; Schmidt-stretched LL/GG (3.1–3.3, 3.41–3.43)</span>
                 </div>
                 <div class="spec-row">
-                  <span class="spec-row__key">lambert</span>
-                  <span class="spec-row__val">Lambert conformal conic</span>
+                  <span class="spec-row__key">Conic &amp; Azimuthal</span>
+                  <span class="spec-row__val">Lambert conformal, Albers (3.31), LAEA (3.140)</span>
                 </div>
                 <div class="spec-row">
-                  <span class="spec-row__key">mercator</span>
-                  <span class="spec-row__val">Mercator cylindrical</span>
+                  <span class="spec-row__key">Cylindrical &amp; Geostationary</span>
+                  <span class="spec-row__val">Mercator, Transverse Mercator (3.12), Space View (3.90)</span>
                 </div>
                 <div class="spec-row">
-                  <span class="spec-row__key">polar_stereographic / sh</span>
-                  <span class="spec-row__val">Polar stereographic &amp; spherical harmonics</span>
+                  <span class="spec-row__key">Global &amp; Spectral</span>
+                  <span class="spec-row__val">Polar stereographic, HEALPix (3.150), ICON Unstructured (3.101), SH</span>
                 </div>
               </div>
             </div>

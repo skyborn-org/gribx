@@ -1,5 +1,5 @@
 //! WMO sign-magnitude integer encoders, fast MSB-first `BitWriter`,
-//! Section 6 bitmap builder, and GRIB2 data packing (`5.0` Simple, `5.4` IEEE, `5.41` PNG).
+//! Section 6 bitmap builder, and GRIB2 data packing (`5.0` Simple, `5.2`/`5.3` Complex/SPD, `5.4` IEEE, `5.41` PNG, `5.42` CCSDS).
 
 use std::io::BufWriter;
 
@@ -65,12 +65,49 @@ pub enum PackingSpec {
         bits_per_value: u8,
         decimal_scale_factor: i16,
     },
+    /// Template `5.2` / `5.3`: Complex packing (`spatial_diff_order=0`) and spatial differencing (`1 | 2`).
+    Complex {
+        bits_per_value: u8,
+        decimal_scale_factor: i16,
+        spatial_diff_order: u8,
+    },
     /// Template `5.4`: Grid point data - IEEE floating point (`precision=1` f32, `precision=2` f64).
     Ieee { precision: u8 },
     /// Template `5.41`: Grid point data - PNG (`bits_per_value` in `8 | 16 | 24`, or `0` for constant).
     Png {
         bits_per_value: u8,
         decimal_scale_factor: i16,
+    },
+    /// Template `5.42`: Grid point data - CCSDS 121.0-B-3 Adaptive Entropy Coding (`bits_per_value` in `0..=32`).
+    Ccsds {
+        bits_per_value: u8,
+        decimal_scale_factor: i16,
+        block_size: u8,
+        rsi: u16,
+        flags: u8,
+    },
+    /// Template `5.50`: Spectral data - simple packing.
+    SpectralSimple {
+        bits_per_value: u8,
+        decimal_scale_factor: i16,
+    },
+    /// Template `5.51`: Spectral data - complex packing (`sub_trunc = None` auto-selects `(j / 2).min(10)`).
+    SpectralComplex {
+        bits_per_value: u8,
+        decimal_scale_factor: i16,
+        sub_trunc: Option<u16>,
+        laplacian_bits: Option<u64>,
+    },
+    /// Template `5.61`: Grid point data - simple packing with logarithm pre-processing.
+    LogSimple {
+        bits_per_value: u8,
+        decimal_scale_factor: i16,
+        pre_processing_param_bits: Option<u32>,
+    },
+    /// Template `5.200`: Grid point data - run length packing (`bits_per_value = 0` auto-selects 8/16).
+    RunLength {
+        bits_per_value: u8,
+        decimal_scale_factor: u8,
     },
 }
 
@@ -175,6 +212,58 @@ impl BitWriter {
             self.buf.push(((self.acc << pad) & 0xff) as u8);
         }
         self.buf
+    }
+}
+
+/// MSB-first bit writer writing directly into a caller-owned `Vec<u8>` without intermediate allocation.
+pub(crate) struct DirectBitWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    acc: u64,
+    bits_in_acc: u8,
+}
+
+impl<'a> DirectBitWriter<'a> {
+    #[inline]
+    pub(crate) fn new(buf: &'a mut Vec<u8>) -> Self {
+        Self {
+            buf,
+            acc: 0,
+            bits_in_acc: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_bits(&mut self, value: u64, nbits: u8) {
+        if nbits == 0 {
+            return;
+        }
+        if nbits > 56 {
+            let hi = nbits - 32;
+            self.write_bits(value >> 32, hi);
+            self.write_bits(value, 32);
+            return;
+        }
+        while self.bits_in_acc >= 8 {
+            self.bits_in_acc -= 8;
+            self.buf.push((self.acc >> self.bits_in_acc) as u8);
+        }
+        let mask = (1u64 << nbits) - 1;
+        self.acc = (self.acc << nbits) | (value & mask);
+        self.bits_in_acc += nbits;
+    }
+
+    #[inline]
+    pub(crate) fn align_to_byte(&mut self) {
+        while self.bits_in_acc >= 8 {
+            self.bits_in_acc -= 8;
+            self.buf.push((self.acc >> self.bits_in_acc) as u8);
+        }
+        if self.bits_in_acc > 0 {
+            let pad = 8 - self.bits_in_acc;
+            self.buf.push(((self.acc << pad) & 0xff) as u8);
+            self.acc = 0;
+            self.bits_in_acc = 0;
+        }
     }
 }
 
@@ -790,14 +879,63 @@ fn fill_png_pixels_slice<T: InputFloat>(
 /// and wavefront scheduling.
 #[inline]
 pub fn estimate_sections_5_6_7_len(values_len: usize, packing: PackingSpec) -> usize {
-    let sec5_6 = 21 + 6;
-    let payload = match packing {
+    match packing {
         PackingSpec::Simple { bits_per_value, .. } | PackingSpec::Png { bits_per_value, .. } => {
-            (values_len * bits_per_value as usize).div_ceil(8)
+            21 + 6 + 5 + (values_len * bits_per_value as usize).div_ceil(8)
         }
-        PackingSpec::Ieee { precision } => values_len * if precision == 1 { 4 } else { 8 },
-    };
-    sec5_6 + 5 + payload
+        PackingSpec::Ieee { precision } => {
+            12 + 6 + 5 + values_len * if precision == 1 { 4 } else { 8 }
+        }
+        PackingSpec::Ccsds { bits_per_value, .. } => {
+            25 + 6 + 5 + (values_len * bits_per_value as usize).div_ceil(8)
+        }
+        PackingSpec::Complex {
+            bits_per_value,
+            spatial_diff_order,
+            ..
+        } => {
+            let sec5 = if spatial_diff_order > 0 { 49 } else { 47 };
+            sec5 + 6 + 5 + (values_len * bits_per_value as usize).div_ceil(8)
+        }
+        PackingSpec::SpectralSimple { bits_per_value, .. } => {
+            24 + 6 + 5 + (values_len * bits_per_value as usize).div_ceil(8)
+        }
+        PackingSpec::SpectralComplex { bits_per_value, .. } => {
+            35 + 6
+                + 5
+                + (values_len * bits_per_value as usize)
+                    .div_ceil(8)
+                    .max(values_len * 4)
+        }
+        PackingSpec::LogSimple { bits_per_value, .. } => {
+            25 + 6 + 5 + (values_len * bits_per_value as usize).div_ceil(8)
+        }
+        PackingSpec::RunLength { bits_per_value, .. } => {
+            let bpv = if bits_per_value == 0 {
+                8
+            } else {
+                bits_per_value as usize
+            };
+            23 + 6 + 5 + values_len * bpv.div_ceil(8)
+        }
+    }
+}
+
+#[inline]
+fn infer_triangular_truncation(n_vals: usize) -> Result<(u32, u32, u32), EncodeError> {
+    if n_vals < 2 {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!("spectral field requires at least 2 coefficients, got {n_vals}"),
+        });
+    }
+    let j = (((1.0 + 4.0 * n_vals as f64).sqrt() - 3.0) / 2.0).round() as usize;
+    if (j + 1) * (j + 2) != n_vals {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!("cannot infer triangular spectral truncation J=K=M from {n_vals} values"),
+        });
+    }
+    let ju = j as u32;
+    Ok((ju, ju, ju))
 }
 
 /// Encode GRIB2 Sections 5, 6, and 7 directly into `out`.
@@ -807,6 +945,17 @@ pub fn append_grib2_sections_5_6_7<'a>(
     packing: PackingSpec,
     ni: Option<u32>,
     nj: Option<u32>,
+) -> Result<(), EncodeError> {
+    append_grib2_sections_5_6_7_with_spectral(out, values, packing, ni, nj, None)
+}
+
+pub(crate) fn append_grib2_sections_5_6_7_with_spectral<'a>(
+    out: &mut Vec<u8>,
+    values: impl Into<InputValues<'a>>,
+    packing: PackingSpec,
+    ni: Option<u32>,
+    nj: Option<u32>,
+    spectral_trunc: Option<(u32, u32, u32)>,
 ) -> Result<(), EncodeError> {
     let values = values.into();
 
@@ -988,6 +1137,88 @@ pub fn append_grib2_sections_5_6_7<'a>(
             out[sec7_start..sec7_start + 4].copy_from_slice(&sec7_len.to_be_bytes());
             Ok(())
         }
+        PackingSpec::Ccsds {
+            bits_per_value,
+            decimal_scale_factor,
+            block_size,
+            rsi,
+            flags,
+        } => crate::encode::ccsds::append_ccsds_sections_5_6_7(
+            out,
+            values,
+            bits_per_value,
+            decimal_scale_factor,
+            block_size,
+            rsi,
+            flags,
+        ),
+        PackingSpec::Complex {
+            bits_per_value,
+            decimal_scale_factor,
+            spatial_diff_order,
+        } => crate::encode::complex::append_complex_sections_5_6_7(
+            out,
+            values,
+            bits_per_value,
+            decimal_scale_factor,
+            spatial_diff_order,
+        ),
+        PackingSpec::SpectralSimple {
+            bits_per_value,
+            decimal_scale_factor,
+        } => crate::encode::extra_codecs::append_spectral_simple_sections_5_6_7(
+            out,
+            values,
+            bits_per_value,
+            decimal_scale_factor,
+        ),
+        PackingSpec::SpectralComplex {
+            bits_per_value,
+            decimal_scale_factor,
+            sub_trunc,
+            laplacian_bits,
+        } => {
+            let (j, k, m) = match spectral_trunc {
+                Some(t) => t,
+                None => infer_triangular_truncation(values.len())?,
+            };
+            let s = sub_trunc.unwrap_or_else(|| ((j / 2).min(10)) as u16);
+            let lap = laplacian_bits.map(f64::from_bits);
+            crate::encode::extra_codecs::append_spectral_complex_sections_5_6_7(
+                out,
+                values,
+                j,
+                k,
+                m,
+                s,
+                s,
+                s,
+                bits_per_value,
+                decimal_scale_factor,
+                lap,
+            )
+        }
+        PackingSpec::LogSimple {
+            bits_per_value,
+            decimal_scale_factor,
+            pre_processing_param_bits,
+        } => crate::encode::extra_codecs::append_log_simple_sections_5_6_7(
+            out,
+            values,
+            bits_per_value,
+            decimal_scale_factor,
+            pre_processing_param_bits.map(f32::from_bits),
+        ),
+        PackingSpec::RunLength {
+            bits_per_value,
+            decimal_scale_factor,
+        } => crate::encode::extra_codecs::append_run_length_sections_5_6_7(
+            out,
+            values,
+            bits_per_value,
+            decimal_scale_factor,
+            None,
+        ),
     }
 }
 

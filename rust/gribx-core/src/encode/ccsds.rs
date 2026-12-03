@@ -1,0 +1,1480 @@
+//! Pure-Rust CCSDS 121.0-B-3 Adaptive Entropy Coding (AEC) and GRIB2 Template `5.42` encoder.
+
+use crate::encode::packing::{encode_signed2, InputValues};
+use crate::error::EncodeError;
+
+/// `ccsdsFlags` bit 0: samples are signed (two's complement).
+pub const CCSDS_FLAG_DATA_SIGNED: u8 = 1 << 0;
+/// `ccsdsFlags` bit 1: 3-byte packing for 17..=24-bit samples.
+pub const CCSDS_FLAG_DATA_3BYTE: u8 = 1 << 1;
+/// `ccsdsFlags` bit 2: MSB-first byte order.
+pub const CCSDS_FLAG_MSB: u8 = 1 << 2;
+/// `ccsdsFlags` bit 3: enable first-order prediction + Rice mapping preprocessing.
+pub const CCSDS_FLAG_DATA_PREPROCESS: u8 = 1 << 3;
+/// `ccsdsFlags` bit 4: restricted ID table when `bits_per_sample <= 4`.
+pub const CCSDS_FLAG_RESTRICTED: u8 = 1 << 4;
+/// `ccsdsFlags` bit 5: pad each RSI interval to a byte boundary.
+pub const CCSDS_FLAG_PAD_RSI: u8 = 1 << 5;
+
+/// Default GRIB2 Template `5.42` `ccsdsFlags` (`DATA_PREPROCESS | MSB | DATA_3BYTE`).
+pub const DEFAULT_CCSDS_FLAGS: u8 =
+    CCSDS_FLAG_DATA_PREPROCESS | CCSDS_FLAG_MSB | CCSDS_FLAG_DATA_3BYTE;
+/// Default CCSDS block size (32 samples per block).
+pub const DEFAULT_CCSDS_BLOCK_SIZE: u8 = 32;
+/// Default CCSDS reference sample interval (128 blocks per RSI).
+pub const DEFAULT_CCSDS_RSI: u16 = 128;
+
+const ROS_BLOCKS: u32 = 5;
+const MAX_SECOND_EXT_SUM: u32 = 12;
+
+/// MSB-first bit writer writing directly into a caller-supplied `Vec<u8>`.
+struct AecBitWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    acc: u64,
+    bits_in_acc: u8,
+}
+
+impl<'a> AecBitWriter<'a> {
+    #[inline]
+    fn new(buf: &'a mut Vec<u8>) -> Self {
+        Self {
+            buf,
+            acc: 0,
+            bits_in_acc: 0,
+        }
+    }
+
+    #[inline]
+    fn write_bits(&mut self, value: u64, nbits: u8) {
+        if nbits == 0 {
+            return;
+        }
+        if nbits > 56 {
+            let hi = nbits - 32;
+            self.write_bits(value >> 32, hi);
+            self.write_bits(value, 32);
+            return;
+        }
+        while self.bits_in_acc >= 8 {
+            self.bits_in_acc -= 8;
+            self.buf.push((self.acc >> self.bits_in_acc) as u8);
+        }
+        let mask = (1u64 << nbits) - 1;
+        self.acc = (self.acc << nbits) | (value & mask);
+        self.bits_in_acc += nbits;
+    }
+
+    /// Write `zeros` zero bits followed by a single `1` terminating bit.
+    #[inline]
+    fn write_unary(&mut self, mut zeros: u32) {
+        while zeros >= 56 {
+            self.write_bits(0, 56);
+            zeros -= 56;
+        }
+        self.write_bits(1, (zeros + 1) as u8);
+    }
+
+    #[inline]
+    fn align_to_byte(&mut self) {
+        while self.bits_in_acc >= 8 {
+            self.bits_in_acc -= 8;
+            self.buf.push((self.acc >> self.bits_in_acc) as u8);
+        }
+        if self.bits_in_acc > 0 {
+            let pad = 8 - self.bits_in_acc;
+            self.buf.push(((self.acc << pad) & 0xff) as u8);
+            self.acc = 0;
+            self.bits_in_acc = 0;
+        }
+    }
+}
+
+#[inline]
+fn sign_extend(raw: u32, bits: u8) -> i64 {
+    if bits == 32 {
+        return (raw as i32) as i64;
+    }
+    let shift = 32 - bits as u32;
+    (((raw << shift) as i32) >> shift) as i64
+}
+
+/// Forward CCSDS 121.0-B-3 first-order prediction + Rice mapping (exact inverse of
+/// `rust-aec`'s `inverse_preprocess_step`).
+#[inline]
+fn preprocess_step(x_prev: i64, x_curr: i64, bits_per_sample: u8, signed: bool) -> u32 {
+    let delta = x_curr - x_prev;
+    let abs_delta = delta.unsigned_abs();
+
+    if signed {
+        let signed_max: i64 = (1i64 << (bits_per_sample - 1)) - 1;
+        let signed_min: i64 = -signed_max - 1;
+        let theta = if x_prev < 0 {
+            (x_prev - signed_min) as u64
+        } else {
+            (signed_max - x_prev) as u64
+        };
+        if abs_delta <= theta {
+            if delta >= 0 {
+                (abs_delta << 1) as u32
+            } else {
+                ((abs_delta << 1) - 1) as u32
+            }
+        } else if x_prev < 0 {
+            (x_curr - signed_min) as u32
+        } else {
+            (signed_max - x_curr) as u32
+        }
+    } else {
+        let unsigned_max: u64 = (1u64 << bits_per_sample) - 1;
+        let x_prev_u = x_prev as u64;
+        let x_curr_u = x_curr as u64;
+        let med: u64 = (unsigned_max >> 1) + 1;
+        let mask: u64 = if (x_prev_u & med) != 0 {
+            unsigned_max
+        } else {
+            0
+        };
+        let theta = mask ^ x_prev_u;
+        if abs_delta <= theta {
+            if delta >= 0 {
+                (abs_delta << 1) as u32
+            } else {
+                ((abs_delta << 1) - 1) as u32
+            }
+        } else {
+            (mask ^ x_curr_u) as u32
+        }
+    }
+}
+
+#[inline]
+fn aec_id_len(bits_per_sample: u8, flags: u8) -> u8 {
+    let mut id_len = if bits_per_sample > 16 {
+        5
+    } else if bits_per_sample > 8 {
+        4
+    } else {
+        3
+    };
+    if (flags & CCSDS_FLAG_RESTRICTED) != 0 && bits_per_sample <= 4 {
+        id_len = if bits_per_sample <= 2 { 1 } else { 2 };
+    }
+    id_len
+}
+
+#[inline]
+fn second_extension_symbol(a: u32, b: u32) -> Option<u32> {
+    let s = a.checked_add(b)?;
+    if s > MAX_SECOND_EXT_SUM {
+        return None;
+    }
+    Some(s * (s + 1) / 2 + b)
+}
+
+fn second_extension_bit_cost(
+    coded: &[u32],
+    at_rsi_start: bool,
+    prefix_bits: usize,
+) -> Option<usize> {
+    let mut bits = prefix_bits;
+    let mut idx = 0usize;
+    if at_rsi_start {
+        let m = second_extension_symbol(0, coded[0])?;
+        bits += (m as usize) + 1;
+        idx = 1;
+    }
+    while idx < coded.len() {
+        let m = second_extension_symbol(coded[idx], coded[idx + 1])?;
+        bits += (m as usize) + 1;
+        idx += 2;
+    }
+    Some(bits)
+}
+
+#[derive(Clone, Copy)]
+enum BlockChoice {
+    SecondExtension,
+    RiceSplit { k: u8 },
+    Uncompressed,
+}
+
+fn select_block_choice(
+    coded: &[u32],
+    at_rsi_start: bool,
+    id_len: u8,
+    max_id: u32,
+    bps: u8,
+) -> BlockChoice {
+    let ref_bits = if at_rsi_start { bps as usize } else { 0 };
+    let n = coded.len();
+
+    let mut best_choice = BlockChoice::Uncompressed;
+    let mut best_bits = (id_len as usize) + ref_bits + n * (bps as usize);
+
+    // Second Extension (id = 0, selector = 1)
+    let se_prefix = (id_len as usize) + 1 + ref_bits;
+    if let Some(se_bits) = second_extension_bit_cost(coded, at_rsi_start, se_prefix) {
+        if se_bits < best_bits {
+            best_bits = se_bits;
+            best_choice = BlockChoice::SecondExtension;
+        }
+    }
+
+    // Rice split k in 0..min(max_id - 1, bps)
+    let max_k = (max_id - 1).min(bps as u32) as u8;
+    for k in 0..max_k {
+        let mut q_sum: usize = 0;
+        let k_u32 = k as u32;
+        for &d in coded {
+            q_sum = q_sum.saturating_add((d >> k_u32) as usize);
+            if (id_len as usize) + ref_bits + n * (k as usize + 1) + q_sum >= best_bits {
+                break;
+            }
+        }
+        let cost = (id_len as usize) + ref_bits + n * (k as usize + 1) + q_sum;
+        if cost < best_bits {
+            best_bits = cost;
+            best_choice = BlockChoice::RiceSplit { k };
+        }
+    }
+
+    best_choice
+}
+
+#[inline]
+fn write_block_ref(writer: &mut AecBitWriter<'_>, ref_sample: Option<(u32, u8)>) {
+    if let Some((sample, bps)) = ref_sample {
+        writer.write_bits(sample as u64, bps);
+    }
+}
+
+fn write_zero_run(
+    writer: &mut AecBitWriter<'_>,
+    id_len: u8,
+    ref_sample: Option<(u32, u8)>,
+    run: u32,
+    ros_run_target: Option<u32>,
+) {
+    writer.write_bits(0, id_len);
+    writer.write_bits(0, 1); // selector = 0 (zero-block)
+    write_block_ref(writer, ref_sample);
+
+    let fs = if run < ROS_BLOCKS {
+        run - 1
+    } else if ros_run_target == Some(run) {
+        ROS_BLOCKS - 1
+    } else {
+        run
+    };
+    writer.write_unary(fs);
+}
+
+fn write_second_extension(
+    writer: &mut AecBitWriter<'_>,
+    id_len: u8,
+    ref_sample: Option<(u32, u8)>,
+    coded: &[u32],
+    at_rsi_start: bool,
+) {
+    writer.write_bits(0, id_len);
+    writer.write_bits(1, 1); // selector = 1 (second extension)
+    write_block_ref(writer, ref_sample);
+
+    let mut idx = 0usize;
+    if at_rsi_start {
+        let m = second_extension_symbol(0, coded[0]).expect("validated second extension symbol");
+        writer.write_unary(m);
+        idx = 1;
+    }
+    while idx < coded.len() {
+        let m = second_extension_symbol(coded[idx], coded[idx + 1])
+            .expect("validated second extension symbol");
+        writer.write_unary(m);
+        idx += 2;
+    }
+}
+
+fn write_rice_split(
+    writer: &mut AecBitWriter<'_>,
+    id_len: u8,
+    ref_sample: Option<(u32, u8)>,
+    coded: &[u32],
+    k: u8,
+) {
+    let id = (k as u64) + 1;
+    writer.write_bits(id, id_len);
+    write_block_ref(writer, ref_sample);
+
+    let k_u32 = k as u32;
+    for &d in coded {
+        writer.write_unary(d >> k_u32);
+    }
+    if k > 0 {
+        let mask = (1u64 << k) - 1;
+        for &d in coded {
+            writer.write_bits((d as u64) & mask, k);
+        }
+    }
+}
+
+fn write_uncompressed(
+    writer: &mut AecBitWriter<'_>,
+    id_len: u8,
+    max_id: u32,
+    ref_sample: Option<(u32, u8)>,
+    coded: &[u32],
+    bps: u8,
+) {
+    writer.write_bits(max_id as u64, id_len);
+    write_block_ref(writer, ref_sample);
+    for &d in coded {
+        writer.write_bits(d as u64, bps);
+    }
+}
+
+struct ZeroRunState {
+    run: u32,
+    ref_sample: Option<(u32, u8)>,
+    ros_target: Option<u32>,
+    max_seg: u32,
+}
+
+struct StreamingAecEncoder<'a> {
+    writer: AecBitWriter<'a>,
+    bps: u8,
+    bs: usize,
+    rsi_usize: usize,
+    preprocess: bool,
+    signed: bool,
+    pad_rsi: bool,
+    id_len: u8,
+    max_id: u32,
+    x_prev: i64,
+    block_in_rsi: usize,
+    zero_run: Option<ZeroRunState>,
+    coded_buf: [u32; 64],
+}
+
+impl<'a> StreamingAecEncoder<'a> {
+    fn new(out: &'a mut Vec<u8>, bits_per_sample: u8, block_size: u8, rsi: u16, flags: u8) -> Self {
+        let preprocess = (flags & CCSDS_FLAG_DATA_PREPROCESS) != 0;
+        let signed = (flags & CCSDS_FLAG_DATA_SIGNED) != 0;
+        let pad_rsi = (flags & CCSDS_FLAG_PAD_RSI) != 0;
+        let id_len = aec_id_len(bits_per_sample, flags);
+        let max_id = (1u32 << id_len) - 1;
+        Self {
+            writer: AecBitWriter::new(out),
+            bps: bits_per_sample,
+            bs: block_size as usize,
+            rsi_usize: rsi as usize,
+            preprocess,
+            signed,
+            pad_rsi,
+            id_len,
+            max_id,
+            x_prev: 0,
+            block_in_rsi: 0,
+            zero_run: None,
+            coded_buf: [0u32; 64],
+        }
+    }
+
+    #[inline]
+    fn flush_zero_run(&mut self) {
+        if let Some(zr) = self.zero_run.take() {
+            write_zero_run(
+                &mut self.writer,
+                self.id_len,
+                zr.ref_sample,
+                zr.run,
+                zr.ros_target,
+            );
+            self.block_in_rsi += zr.run as usize;
+            if self.block_in_rsi >= self.rsi_usize {
+                self.block_in_rsi %= self.rsi_usize;
+                if self.pad_rsi {
+                    self.writer.align_to_byte();
+                }
+            }
+        }
+    }
+
+    /// Encode one block of `chunk.len()` (`1..=bs`) quantized samples on the stack.
+    #[inline]
+    fn push_block(&mut self, chunk: &[u32]) {
+        debug_assert!(!chunk.is_empty() && chunk.len() <= self.bs);
+
+        let cur_block_in_rsi = if let Some(ref zr) = self.zero_run {
+            self.block_in_rsi + zr.run as usize
+        } else {
+            self.block_in_rsi
+        };
+        let at_rsi_start = self.preprocess && (cur_block_in_rsi % self.rsi_usize) == 0;
+        let target_coded = if at_rsi_start { self.bs - 1 } else { self.bs };
+
+        let mut all_zero = true;
+        let ref_sample = if at_rsi_start {
+            let raw = chunk[0];
+            let mut xp = if self.signed {
+                sign_extend(raw, self.bps)
+            } else {
+                raw as i64
+            };
+            let n_tail = chunk.len() - 1;
+            for (dst, &s) in self.coded_buf[..n_tail].iter_mut().zip(&chunk[1..]) {
+                let xc = if self.signed {
+                    sign_extend(s, self.bps)
+                } else {
+                    s as i64
+                };
+                let d = preprocess_step(xp, xc, self.bps, self.signed);
+                *dst = d;
+                all_zero &= d == 0;
+                xp = xc;
+            }
+            self.x_prev = xp;
+            if n_tail < target_coded {
+                self.coded_buf[n_tail..target_coded].fill(0);
+            }
+            Some(raw)
+        } else if self.preprocess {
+            let mut xp = self.x_prev;
+            let n = chunk.len();
+            for (dst, &s) in self.coded_buf[..n].iter_mut().zip(chunk) {
+                let xc = if self.signed {
+                    sign_extend(s, self.bps)
+                } else {
+                    s as i64
+                };
+                let d = preprocess_step(xp, xc, self.bps, self.signed);
+                *dst = d;
+                all_zero &= d == 0;
+                xp = xc;
+            }
+            self.x_prev = xp;
+            if n < target_coded {
+                self.coded_buf[n..target_coded].fill(0);
+            }
+            None
+        } else {
+            let n = chunk.len();
+            let mut acc_or = 0u32;
+            for (dst, &s) in self.coded_buf[..n].iter_mut().zip(chunk) {
+                *dst = s;
+                acc_or |= s;
+            }
+            all_zero = acc_or == 0;
+            if n < target_coded {
+                self.coded_buf[n..target_coded].fill(0);
+            }
+            None
+        };
+
+        if all_zero {
+            if let Some(ref mut zr) = self.zero_run {
+                zr.run += 1;
+                if zr.run == zr.max_seg {
+                    self.flush_zero_run();
+                }
+                return;
+            }
+
+            let (max_seg, ros_target) = if self.block_in_rsi < self.rsi_usize {
+                let seg = (self.rsi_usize - self.block_in_rsi).min(64 - (self.block_in_rsi % 64));
+                (seg as u32, Some(seg as u32))
+            } else {
+                (64u32, None)
+            };
+            let zr = ZeroRunState {
+                run: 1,
+                ref_sample: ref_sample.map(|r| (r, self.bps)),
+                ros_target,
+                max_seg,
+            };
+            if zr.run == zr.max_seg {
+                write_zero_run(
+                    &mut self.writer,
+                    self.id_len,
+                    zr.ref_sample,
+                    zr.run,
+                    zr.ros_target,
+                );
+                self.block_in_rsi += zr.run as usize;
+                if self.block_in_rsi >= self.rsi_usize {
+                    self.block_in_rsi %= self.rsi_usize;
+                    if self.pad_rsi {
+                        self.writer.align_to_byte();
+                    }
+                }
+            } else {
+                self.zero_run = Some(zr);
+            }
+            return;
+        }
+
+        self.flush_zero_run();
+
+        let ref_pair = ref_sample.map(|r| (r, self.bps));
+        let coded = &self.coded_buf[..target_coded];
+        match select_block_choice(coded, at_rsi_start, self.id_len, self.max_id, self.bps) {
+            BlockChoice::SecondExtension => {
+                write_second_extension(
+                    &mut self.writer,
+                    self.id_len,
+                    ref_pair,
+                    coded,
+                    at_rsi_start,
+                );
+            }
+            BlockChoice::RiceSplit { k } => {
+                write_rice_split(&mut self.writer, self.id_len, ref_pair, coded, k);
+            }
+            BlockChoice::Uncompressed => {
+                write_uncompressed(
+                    &mut self.writer,
+                    self.id_len,
+                    self.max_id,
+                    ref_pair,
+                    coded,
+                    self.bps,
+                );
+            }
+        }
+
+        self.block_in_rsi += 1;
+        if self.preprocess && self.block_in_rsi >= self.rsi_usize {
+            self.block_in_rsi = 0;
+            if self.pad_rsi {
+                self.writer.align_to_byte();
+            }
+        }
+    }
+
+    #[inline]
+    fn finish(mut self) {
+        self.flush_zero_run();
+        self.writer.align_to_byte();
+    }
+}
+
+fn validate_aec_params(
+    samples: &[u32],
+    bits_per_sample: u8,
+    block_size: u8,
+    rsi: u16,
+) -> Result<(), EncodeError> {
+    if !(1..=32).contains(&bits_per_sample) {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!("CCSDS bits_per_sample={bits_per_sample} must be in 1..=32"),
+        });
+    }
+    if !matches!(block_size, 8 | 16 | 32 | 64) {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!("CCSDS block_size={block_size} must be 8, 16, 32, or 64"),
+        });
+    }
+    if rsi == 0 {
+        return Err(EncodeError::InvalidParameter {
+            msg: "CCSDS rsi must be >= 1".to_string(),
+        });
+    }
+    if bits_per_sample < 32 {
+        let max_sample = (1u32 << bits_per_sample) - 1;
+        if let Some((idx, &val)) = samples.iter().enumerate().find(|&(_, &v)| v > max_sample) {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!(
+                    "sample[{idx}]={val} exceeds bits_per_sample={bits_per_sample} max ({max_sample})"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Encode integer samples into a CCSDS 121.0-B-3 Adaptive Entropy Coding (AEC) bitstream.
+pub fn encode_ccsds_aec(
+    samples: &[u32],
+    bits_per_sample: u8,
+    block_size: u8,
+    rsi: u16,
+    flags: u8,
+) -> Result<Vec<u8>, EncodeError> {
+    validate_aec_params(samples, bits_per_sample, block_size, rsi)?;
+    if samples.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let est_bytes = samples
+        .len()
+        .saturating_mul(bits_per_sample as usize)
+        .div_ceil(8)
+        + samples.len().div_ceil(block_size as usize);
+    let mut out = Vec::with_capacity(est_bytes);
+    let mut enc = StreamingAecEncoder::new(&mut out, bits_per_sample, block_size, rsi, flags);
+    for chunk in samples.chunks(block_size as usize) {
+        enc.push_block(chunk);
+    }
+    enc.finish();
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// GRIB2 Template 5.42 quantization & Section 5 / 6 / 7 assembly
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn f32_step_down(x: f32) -> f32 {
+    if x.is_nan() || x == f32::NEG_INFINITY {
+        return x;
+    }
+    if x == 0.0 {
+        return -f32::from_bits(1);
+    }
+    let bits = x.to_bits();
+    if x > 0.0 {
+        f32::from_bits(bits - 1)
+    } else {
+        f32::from_bits(bits + 1)
+    }
+}
+
+trait InputFloat: Copy + std::fmt::Display {
+    fn is_nan_val(self) -> bool;
+    fn is_finite_val(self) -> bool;
+    fn as_f64(self) -> f64;
+}
+
+impl InputFloat for f32 {
+    #[inline(always)]
+    fn is_nan_val(self) -> bool {
+        self.is_nan()
+    }
+    #[inline(always)]
+    fn is_finite_val(self) -> bool {
+        self.is_finite()
+    }
+    #[inline(always)]
+    fn as_f64(self) -> f64 {
+        self as f64
+    }
+}
+
+impl InputFloat for f64 {
+    #[inline(always)]
+    fn is_nan_val(self) -> bool {
+        self.is_nan()
+    }
+    #[inline(always)]
+    fn is_finite_val(self) -> bool {
+        self.is_finite()
+    }
+    #[inline(always)]
+    fn as_f64(self) -> f64 {
+        self
+    }
+}
+
+struct ValueScan {
+    n_coded: usize,
+    has_nan: bool,
+    min_raw: f64,
+    max_raw: f64,
+}
+
+struct ScaleParams {
+    ref_f32: f32,
+    bin_scale: i16,
+    dec_scale: i16,
+    bpv: u8,
+    is_constant: bool,
+}
+
+fn scan_slice<T: InputFloat>(slice: &[T]) -> Result<ValueScan, EncodeError> {
+    let mut n_coded = 0usize;
+    let mut has_nan = false;
+    let mut min_raw = f64::INFINITY;
+    let mut max_raw = f64::NEG_INFINITY;
+
+    for &v in slice {
+        if v.is_nan_val() {
+            has_nan = true;
+            continue;
+        }
+        if !v.is_finite_val() {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!("non-finite non-NaN value {v} cannot be packed in GRIB2"),
+            });
+        }
+        let vf = v.as_f64();
+        n_coded += 1;
+        if vf < min_raw {
+            min_raw = vf;
+        }
+        if vf > max_raw {
+            max_raw = vf;
+        }
+    }
+
+    Ok(ValueScan {
+        n_coded,
+        has_nan,
+        min_raw,
+        max_raw,
+    })
+}
+
+fn compute_scale_params(
+    scan: &ValueScan,
+    requested_bpv: u8,
+    requested_dec_scale: i16,
+) -> Result<ScaleParams, EncodeError> {
+    if scan.n_coded == 0 {
+        return Ok(ScaleParams {
+            ref_f32: 0.0,
+            bin_scale: 0,
+            dec_scale: 0,
+            bpv: 0,
+            is_constant: true,
+        });
+    }
+
+    if requested_bpv == 0 || scan.min_raw == scan.max_raw {
+        let mut ref_f32 = scan.min_raw as f32;
+        if !ref_f32.is_finite() {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!(
+                    "constant value {} overflows IEEE f32 referenceValue",
+                    scan.min_raw
+                ),
+            });
+        }
+        if ref_f32 == 0.0 && ref_f32.is_sign_negative() {
+            ref_f32 = 0.0;
+        }
+        return Ok(ScaleParams {
+            ref_f32,
+            bin_scale: 0,
+            dec_scale: 0,
+            bpv: 0,
+            is_constant: true,
+        });
+    }
+
+    let d_factor = 10.0_f64.powi(requested_dec_scale as i32);
+    let min_scaled = scan.min_raw * d_factor;
+    let max_scaled = scan.max_raw * d_factor;
+    if !min_scaled.is_finite() || !max_scaled.is_finite() {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!(
+                "scaled value range [{min_scaled}, {max_scaled}] overflows with decimal_scale_factor={requested_dec_scale}"
+            ),
+        });
+    }
+
+    let mut ref_f32 = min_scaled as f32;
+    if !ref_f32.is_finite() {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!("scaled minimum {min_scaled} overflows IEEE f32 referenceValue"),
+        });
+    }
+    if (ref_f32 as f64) > min_scaled {
+        ref_f32 = f32_step_down(ref_f32);
+    }
+    if ref_f32 == 0.0 && min_scaled >= 0.0 {
+        ref_f32 = 0.0;
+    }
+
+    let ref_f64 = ref_f32 as f64;
+    let range = max_scaled - ref_f64;
+    if range <= 0.0 {
+        return Ok(ScaleParams {
+            ref_f32: scan.min_raw as f32,
+            bin_scale: 0,
+            dec_scale: 0,
+            bpv: 0,
+            is_constant: true,
+        });
+    }
+
+    let max_int = ((1u64 << requested_bpv) - 1) as f64;
+    let ratio = range / max_int;
+    let mut e = ratio.log2().ceil() as i32;
+    while e > -32767 && (range * 2.0_f64.powi(-(e - 1))).round() <= max_int {
+        e -= 1;
+    }
+    while e < 32767 && (range * 2.0_f64.powi(-e)).round() > max_int {
+        e += 1;
+    }
+    if !(-32767..=32767).contains(&e) {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!("computed binary scale factor {e} out of WMO signed2 range"),
+        });
+    }
+
+    Ok(ScaleParams {
+        ref_f32,
+        bin_scale: e as i16,
+        dec_scale: requested_dec_scale,
+        bpv: requested_bpv,
+        is_constant: false,
+    })
+}
+
+#[inline(always)]
+fn quantize_nonneg_u32(c: f64, max_int_f: f64, max_int: u32) -> u32 {
+    if c <= 0.0 {
+        0
+    } else if c >= max_int_f {
+        max_int
+    } else {
+        (c + 0.5) as u32
+    }
+}
+
+fn stream_quantized_ccsds<T: InputFloat>(
+    out: &mut Vec<u8>,
+    slice: &[T],
+    has_nan: bool,
+    sp: &ScaleParams,
+    block_size: u8,
+    rsi: u16,
+    ccsds_flags: u8,
+) {
+    let ref_f64 = sp.ref_f32 as f64;
+    let inv_bin = 2.0_f64.powi(-(sp.bin_scale as i32));
+    let max_int_u64 = (1u64 << sp.bpv) - 1;
+    let max_int_f = max_int_u64 as f64;
+    let max_int = max_int_u64 as u32;
+    let bs = block_size as usize;
+
+    let mut enc = StreamingAecEncoder::new(out, sp.bpv, block_size, rsi, ccsds_flags);
+    let mut block_buf = [0u32; 64];
+
+    if !has_nan {
+        if sp.dec_scale == 0 {
+            for chunk in slice.chunks(bs) {
+                let len = chunk.len();
+                for (dst, &v) in block_buf[..len].iter_mut().zip(chunk) {
+                    *dst =
+                        quantize_nonneg_u32((v.as_f64() - ref_f64) * inv_bin, max_int_f, max_int);
+                }
+                enc.push_block(&block_buf[..len]);
+            }
+        } else {
+            let d_factor = 10.0_f64.powi(sp.dec_scale as i32);
+            for chunk in slice.chunks(bs) {
+                let len = chunk.len();
+                for (dst, &v) in block_buf[..len].iter_mut().zip(chunk) {
+                    *dst = quantize_nonneg_u32(
+                        (v.as_f64() * d_factor - ref_f64) * inv_bin,
+                        max_int_f,
+                        max_int,
+                    );
+                }
+                enc.push_block(&block_buf[..len]);
+            }
+        }
+    } else if sp.dec_scale == 0 {
+        let mut fill = 0usize;
+        for &v in slice {
+            if v.is_nan_val() {
+                continue;
+            }
+            block_buf[fill] =
+                quantize_nonneg_u32((v.as_f64() - ref_f64) * inv_bin, max_int_f, max_int);
+            fill += 1;
+            if fill == bs {
+                enc.push_block(&block_buf[..bs]);
+                fill = 0;
+            }
+        }
+        if fill > 0 {
+            enc.push_block(&block_buf[..fill]);
+        }
+    } else {
+        let d_factor = 10.0_f64.powi(sp.dec_scale as i32);
+        let mut fill = 0usize;
+        for &v in slice {
+            if v.is_nan_val() {
+                continue;
+            }
+            block_buf[fill] = quantize_nonneg_u32(
+                (v.as_f64() * d_factor - ref_f64) * inv_bin,
+                max_int_f,
+                max_int,
+            );
+            fill += 1;
+            if fill == bs {
+                enc.push_block(&block_buf[..bs]);
+                fill = 0;
+            }
+        }
+        if fill > 0 {
+            enc.push_block(&block_buf[..fill]);
+        }
+    }
+
+    enc.finish();
+}
+
+fn append_section6_direct<T: InputFloat>(out: &mut Vec<u8>, slice: &[T], has_nan: bool) {
+    if !has_nan {
+        out.extend_from_slice(&[0, 0, 0, 6, 6, 255]);
+        return;
+    }
+    let bmp_bytes = slice.len().div_ceil(8);
+    let sec_len = 6 + bmp_bytes;
+    let start = out.len();
+    out.resize(start + sec_len, 0);
+    let sec6 = &mut out[start..start + sec_len];
+    sec6[0..4].copy_from_slice(&(sec_len as u32).to_be_bytes());
+    sec6[4] = 6;
+    sec6[5] = 0;
+    for (i, &v) in slice.iter().enumerate() {
+        if !v.is_nan_val() {
+            sec6[6 + (i >> 3)] |= 1u8 << (7 - (i & 7));
+        }
+    }
+}
+
+fn append_section5_template42(
+    out: &mut Vec<u8>,
+    n_coded: usize,
+    sp: &ScaleParams,
+    ccsds_flags: u8,
+    block_size: u8,
+    rsi: u16,
+) -> Result<(), EncodeError> {
+    let n_coded_u32 = u32::try_from(n_coded).map_err(|_| EncodeError::InvalidParameter {
+        msg: format!("coded point count {n_coded} exceeds u32::MAX"),
+    })?;
+    let start = out.len();
+    out.resize(start + 25, 0);
+    let sec5 = &mut out[start..start + 25];
+    sec5[0..4].copy_from_slice(&25u32.to_be_bytes());
+    sec5[4] = 5;
+    sec5[5..9].copy_from_slice(&n_coded_u32.to_be_bytes());
+    sec5[9..11].copy_from_slice(&42u16.to_be_bytes());
+    sec5[11..15].copy_from_slice(&sp.ref_f32.to_be_bytes());
+    sec5[15..17].copy_from_slice(&encode_signed2(sp.bin_scale as i64)?);
+    sec5[17..19].copy_from_slice(&encode_signed2(sp.dec_scale as i64)?);
+    sec5[19] = sp.bpv;
+    sec5[20] = 0; // original field type = floating point
+    sec5[21] = ccsds_flags;
+    sec5[22] = block_size;
+    sec5[23..25].copy_from_slice(&rsi.to_be_bytes());
+    Ok(())
+}
+
+/// Encode GRIB2 Sections 5 (Template `5.42` CCSDS/AEC), 6 (NaN bitmap), and 7 directly into `out`.
+pub fn append_ccsds_sections_5_6_7(
+    out: &mut Vec<u8>,
+    values: InputValues<'_>,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+    block_size: u8,
+    rsi: u16,
+    ccsds_flags: u8,
+) -> Result<(), EncodeError> {
+    if bits_per_value > 32 {
+        return Err(EncodeError::UnsupportedPacking {
+            msg: format!("CCSDS packing bits_per_value={bits_per_value} exceeds max 32"),
+        });
+    }
+    if !matches!(block_size, 8 | 16 | 32 | 64) {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!("CCSDS block_size={block_size} must be 8, 16, 32, or 64"),
+        });
+    }
+    if !(1..=4095).contains(&rsi) {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!("CCSDS reference sample interval rsi={rsi} must be in 1..=4095"),
+        });
+    }
+
+    let scan = match values {
+        InputValues::F32(s) => scan_slice(s)?,
+        InputValues::F64(s) => scan_slice(s)?,
+    };
+    let sp = compute_scale_params(&scan, bits_per_value, decimal_scale_factor)?;
+
+    let sec6_len = if scan.has_nan {
+        6 + values.len().div_ceil(8)
+    } else {
+        6
+    };
+    if sp.is_constant || sp.bpv == 0 || scan.n_coded == 0 {
+        out.reserve(25 + sec6_len + 5);
+        append_section5_template42(out, scan.n_coded, &sp, ccsds_flags, block_size, rsi)?;
+        match values {
+            InputValues::F32(s) => append_section6_direct(out, s, scan.has_nan),
+            InputValues::F64(s) => append_section6_direct(out, s, scan.has_nan),
+        }
+        out.extend_from_slice(&[0, 0, 0, 5, 7]);
+        return Ok(());
+    }
+
+    let est_payload =
+        (scan.n_coded * sp.bpv as usize).div_ceil(8) + scan.n_coded / (block_size as usize) + 16;
+    out.reserve(25 + sec6_len + 5 + est_payload);
+
+    append_section5_template42(out, scan.n_coded, &sp, ccsds_flags, block_size, rsi)?;
+    match values {
+        InputValues::F32(s) => append_section6_direct(out, s, scan.has_nan),
+        InputValues::F64(s) => append_section6_direct(out, s, scan.has_nan),
+    }
+
+    let sec7_start = out.len();
+    out.extend_from_slice(&[0, 0, 0, 0, 7]);
+    match values {
+        InputValues::F32(s) => {
+            stream_quantized_ccsds(out, s, scan.has_nan, &sp, block_size, rsi, ccsds_flags);
+        }
+        InputValues::F64(s) => {
+            stream_quantized_ccsds(out, s, scan.has_nan, &sp, block_size, rsi, ccsds_flags);
+        }
+    }
+    let sec7_len =
+        u32::try_from(out.len() - sec7_start).map_err(|_| EncodeError::EncodingFailed {
+            msg: "CCSDS Section 7 payload exceeds u32::MAX".to_string(),
+        })?;
+    out[sec7_start..sec7_start + 4].copy_from_slice(&sec7_len.to_be_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitstream::OutputSlice;
+    use crate::decode::codecs::decode_grib2_ccsds;
+    use crate::decode::scanning::BitmapRef;
+    use crate::header::SubmessageRef;
+    use rust_aec::{decode as aec_decode, flags_from_grib2_ccsds_flags, AecFlags, AecParams};
+
+    fn decode_aec_to_u32(
+        payload: &[u8],
+        n_samples: usize,
+        bps: u8,
+        block_size: u8,
+        rsi: u16,
+        flags: u8,
+    ) -> Vec<u32> {
+        let mut aec_flags = flags_from_grib2_ccsds_flags(flags);
+        aec_flags.remove(AecFlags::DATA_3BYTE);
+        aec_flags.insert(AecFlags::MSB);
+        let params = AecParams::new(bps, block_size as u32, rsi as u32, aec_flags);
+        let raw = aec_decode(payload, params, n_samples).expect("rust_aec::decode failed");
+        let nbytes = match bps {
+            1..=8 => 1usize,
+            9..=16 => 2usize,
+            17..=32 => 4usize,
+            _ => unreachable!(),
+        };
+        assert_eq!(raw.len(), n_samples * nbytes);
+        match nbytes {
+            1 => raw.into_iter().map(|b| b as u32).collect(),
+            2 => raw
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]) as u32)
+                .collect(),
+            4 => raw
+                .chunks_exact(4)
+                .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+            _ => unreachable!(),
+        }
+    }
+
+    fn split_sections_5_6_7(buf: &[u8]) -> (&[u8], &[u8], &[u8]) {
+        let s5_len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let s6_off = s5_len;
+        let s6_len = u32::from_be_bytes([
+            buf[s6_off],
+            buf[s6_off + 1],
+            buf[s6_off + 2],
+            buf[s6_off + 3],
+        ]) as usize;
+        let s7_off = s6_off + s6_len;
+        (&buf[..s5_len], &buf[s6_off..s7_off], &buf[s7_off..])
+    }
+
+    fn dummy_sub() -> SubmessageRef {
+        SubmessageRef {
+            msg_offset: 0,
+            msg_len: 0,
+            sub_index: 0,
+            edition: 2,
+            discipline: 0,
+            sections: [None; 8],
+            md5_grid_section: [0; 16],
+        }
+    }
+
+    fn decode_sections_f64(buf: &[u8], n_points: usize, missing: f64) -> Vec<f64> {
+        let (sec5, sec6, sec7) = split_sections_5_6_7(buf);
+        assert_eq!(sec5.len(), 25);
+        assert_eq!(sec5[4], 5);
+        assert_eq!(u16::from_be_bytes([sec5[9], sec5[10]]), 42);
+        let tpl = &sec5[11..];
+        let bitmap = if sec6[5] == 0 {
+            Some(BitmapRef { bytes: &sec6[6..] })
+        } else {
+            None
+        };
+        let payload = &sec7[5..];
+        let mut out = vec![0.0_f64; n_points];
+        let mut os = OutputSlice::F64(&mut out);
+        decode_grib2_ccsds(
+            tpl,
+            payload,
+            &dummy_sub(),
+            n_points,
+            bitmap,
+            missing,
+            &mut os,
+        )
+        .expect("decode_grib2_ccsds failed");
+        out
+    }
+
+    fn decode_sections_f32(buf: &[u8], n_points: usize, missing: f32) -> Vec<f32> {
+        let (sec5, sec6, sec7) = split_sections_5_6_7(buf);
+        let tpl = &sec5[11..];
+        let bitmap = if sec6[5] == 0 {
+            Some(BitmapRef { bytes: &sec6[6..] })
+        } else {
+            None
+        };
+        let payload = &sec7[5..];
+        let mut out = vec![0.0_f32; n_points];
+        let mut os = OutputSlice::F32(&mut out);
+        decode_grib2_ccsds(
+            tpl,
+            payload,
+            &dummy_sub(),
+            n_points,
+            bitmap,
+            missing as f64,
+            &mut os,
+        )
+        .expect("decode_grib2_ccsds failed");
+        out
+    }
+
+    #[test]
+    fn aec_roundtrip_all_bpv_ramps_and_noise() {
+        for &bpv in &[1u8, 2, 4, 5, 8, 12, 16, 20, 24] {
+            let mask = (1u64 << bpv) - 1;
+            let n = 137usize; // partial final block + multiple blocks
+
+            // 1. Constant / zero blocks
+            let zeros = vec![0u32; n];
+            let enc = encode_ccsds_aec(&zeros, bpv, 32, 128, DEFAULT_CCSDS_FLAGS).unwrap();
+            assert_eq!(
+                decode_aec_to_u32(&enc, n, bpv, 32, 128, DEFAULT_CCSDS_FLAGS),
+                zeros,
+                "zeros bpv={bpv}"
+            );
+
+            let const_val = ((0x1234_5678u64) & mask) as u32;
+            let consts = vec![const_val; n];
+            let enc = encode_ccsds_aec(&consts, bpv, 32, 128, DEFAULT_CCSDS_FLAGS).unwrap();
+            assert_eq!(
+                decode_aec_to_u32(&enc, n, bpv, 32, 128, DEFAULT_CCSDS_FLAGS),
+                consts,
+                "consts bpv={bpv}"
+            );
+
+            // 2. Smooth ramp
+            let ramp: Vec<u32> = (0..n).map(|i| (((i as u64) * 3) & mask) as u32).collect();
+            let enc = encode_ccsds_aec(&ramp, bpv, 32, 128, DEFAULT_CCSDS_FLAGS).unwrap();
+            assert_eq!(
+                decode_aec_to_u32(&enc, n, bpv, 32, 128, DEFAULT_CCSDS_FLAGS),
+                ramp,
+                "ramp bpv={bpv}"
+            );
+
+            // 3. High-entropy pseudo-random noise (forces uncompressed / large k)
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ (bpv as u64);
+            let noise: Vec<u32> = (0..n)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state & mask) as u32
+                })
+                .collect();
+            let enc = encode_ccsds_aec(&noise, bpv, 32, 128, DEFAULT_CCSDS_FLAGS).unwrap();
+            assert_eq!(
+                decode_aec_to_u32(&enc, n, bpv, 32, 128, DEFAULT_CCSDS_FLAGS),
+                noise,
+                "noise bpv={bpv}"
+            );
+        }
+    }
+
+    #[test]
+    fn aec_restricted_mode_bpv_1_to_4() {
+        let flags = DEFAULT_CCSDS_FLAGS | CCSDS_FLAG_RESTRICTED;
+        for bpv in [1u8, 2, 3, 4] {
+            let mask = (1u32 << bpv) - 1;
+            let mut state = 0x1234_abcd_u64 + bpv as u64;
+            let samples: Vec<u32> = (0..99)
+                .map(|i| {
+                    if i < 40 {
+                        (i as u32) & mask
+                    } else {
+                        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        ((state >> 32) as u32) & mask
+                    }
+                })
+                .collect();
+            let enc = encode_ccsds_aec(&samples, bpv, 16, 4, flags).unwrap();
+            let dec = decode_aec_to_u32(&enc, samples.len(), bpv, 16, 4, flags);
+            assert_eq!(dec, samples, "restricted bpv={bpv}");
+        }
+    }
+
+    #[test]
+    fn aec_zero_run_ros_and_multi_rsi_boundaries() {
+        // 70 blocks * 8 samples = 560 samples; rsi = 66 blocks so ROS=5 triggers at 64 and
+        // crosses into a new RSI at block 66, plus partial final block (+3 samples).
+        let mut samples = vec![7u32; 70 * 8 + 3];
+        // Put non-zero ramp inside RSI 1 block 67..68 so we test mixed zero-run + non-zero + zero-run
+        for i in 0..8 {
+            samples[67 * 8 + i] = 7 + i as u32;
+        }
+        let flags = DEFAULT_CCSDS_FLAGS | CCSDS_FLAG_PAD_RSI;
+        let enc = encode_ccsds_aec(&samples, 12, 8, 66, flags).unwrap();
+        let dec = decode_aec_to_u32(&enc, samples.len(), 12, 8, 66, flags);
+        assert_eq!(dec, samples);
+        // Zero-run compression should make this tiny (< 80 bytes for 563 12-bit samples).
+        assert!(
+            enc.len() < 80,
+            "expected strong zero-run compression, got {} bytes",
+            enc.len()
+        );
+    }
+
+    #[test]
+    fn aec_second_extension_rsi_start_and_interior() {
+        // Small deltas (0, 1, 2) at RSI start and interior trigger Second Extension.
+        let mut samples = vec![100u32; 96];
+        samples[1] = 101;
+        samples[5] = 102;
+        samples[6] = 101;
+        samples[33] = 101;
+        samples[34] = 103;
+        samples[35] = 103;
+        let enc = encode_ccsds_aec(&samples, 16, 32, 2, DEFAULT_CCSDS_FLAGS).unwrap();
+        let dec = decode_aec_to_u32(&enc, samples.len(), 16, 32, 2, DEFAULT_CCSDS_FLAGS);
+        assert_eq!(dec, samples);
+    }
+
+    #[test]
+    fn aec_signed_and_unpreprocessed_modes() {
+        // DATA_SIGNED with negative/positive crossings
+        let signed_flags = CCSDS_FLAG_DATA_SIGNED | CCSDS_FLAG_DATA_PREPROCESS | CCSDS_FLAG_MSB;
+        let raw_signed: Vec<u32> = (-64i32..64).map(|v| (v as u32) & 0xff).collect();
+        let enc = encode_ccsds_aec(&raw_signed, 8, 16, 4, signed_flags).unwrap();
+        let dec = decode_aec_to_u32(&enc, raw_signed.len(), 8, 16, 4, signed_flags);
+        assert_eq!(dec, raw_signed);
+
+        // Unpreprocessed mode (DATA_PREPROCESS off)
+        let raw_flags = CCSDS_FLAG_MSB;
+        let vals: Vec<u32> = (0..100)
+            .map(|i| if i < 64 { 0 } else { (i * 7) % 256 })
+            .collect();
+        let enc = encode_ccsds_aec(&vals, 8, 16, 2, raw_flags).unwrap();
+        let dec = decode_aec_to_u32(&enc, vals.len(), 8, 16, 2, raw_flags);
+        assert_eq!(dec, vals);
+    }
+
+    #[test]
+    fn aec_single_sample_and_validation_errors() {
+        let single = vec![42u32];
+        let enc = encode_ccsds_aec(&single, 8, 32, 128, DEFAULT_CCSDS_FLAGS).unwrap();
+        assert_eq!(
+            decode_aec_to_u32(&enc, 1, 8, 32, 128, DEFAULT_CCSDS_FLAGS),
+            single
+        );
+
+        assert!(encode_ccsds_aec(&[0], 0, 32, 128, DEFAULT_CCSDS_FLAGS).is_err());
+        assert!(encode_ccsds_aec(&[0], 33, 32, 128, DEFAULT_CCSDS_FLAGS).is_err());
+        assert!(encode_ccsds_aec(&[0], 8, 12, 128, DEFAULT_CCSDS_FLAGS).is_err());
+        assert!(encode_ccsds_aec(&[0], 8, 32, 0, DEFAULT_CCSDS_FLAGS).is_err());
+        assert!(encode_ccsds_aec(&[256], 8, 32, 128, DEFAULT_CCSDS_FLAGS).is_err());
+    }
+
+    #[test]
+    fn grib2_sections_roundtrip_f32_f64_constant_nan_bitmap() {
+        // 1. Constant field -> bpv == 0, sec7 == [0, 0, 0, 5, 7]
+        let const_vals = vec![273.15_f64; 100];
+        let mut buf = Vec::new();
+        append_ccsds_sections_5_6_7(
+            &mut buf,
+            InputValues::F64(&const_vals),
+            16,
+            0,
+            DEFAULT_CCSDS_BLOCK_SIZE,
+            DEFAULT_CCSDS_RSI,
+            DEFAULT_CCSDS_FLAGS,
+        )
+        .unwrap();
+        let (sec5, _, sec7) = split_sections_5_6_7(&buf);
+        assert_eq!(sec5[19], 0);
+        assert_eq!(sec7, &[0, 0, 0, 5, 7]);
+        let dec = decode_sections_f64(&buf, const_vals.len(), f64::NAN);
+        for (&a, &b) in const_vals.iter().zip(dec.iter()) {
+            assert!((a - b).abs() < 1e-4);
+        }
+
+        // 2. All-NaN field
+        let all_nan = vec![f64::NAN; 50];
+        buf.clear();
+        append_ccsds_sections_5_6_7(
+            &mut buf,
+            InputValues::F64(&all_nan),
+            16,
+            0,
+            DEFAULT_CCSDS_BLOCK_SIZE,
+            DEFAULT_CCSDS_RSI,
+            DEFAULT_CCSDS_FLAGS,
+        )
+        .unwrap();
+        let (sec5, _, sec7) = split_sections_5_6_7(&buf);
+        assert_eq!(u32::from_be_bytes([sec5[5], sec5[6], sec5[7], sec5[8]]), 0);
+        assert_eq!(sec7, &[0, 0, 0, 5, 7]);
+        let dec = decode_sections_f64(&buf, all_nan.len(), f64::NAN);
+        assert!(dec.iter().all(|v| v.is_nan()));
+
+        // 3. Mixed NaN bitmap (f32)
+        let mixed: Vec<f32> = (0..120)
+            .map(|i| {
+                if i % 7 == 0 {
+                    f32::NAN
+                } else {
+                    250.0 + (i as f32) * 0.25
+                }
+            })
+            .collect();
+        buf.clear();
+        append_ccsds_sections_5_6_7(
+            &mut buf,
+            InputValues::F32(&mixed),
+            16,
+            0,
+            DEFAULT_CCSDS_BLOCK_SIZE,
+            DEFAULT_CCSDS_RSI,
+            DEFAULT_CCSDS_FLAGS,
+        )
+        .unwrap();
+        let dec32 = decode_sections_f32(&buf, mixed.len(), f32::NAN);
+        for (&a, &b) in mixed.iter().zip(dec32.iter()) {
+            if a.is_nan() {
+                assert!(b.is_nan());
+            } else {
+                assert!((a - b).abs() < 1e-2, "expected {a}, got {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn grib2_sections_smooth_2d_weather_field_compression_ratio() {
+        // 180 x 91 = 16,380 grid points (>10,000), smooth 2-degree synoptic 500 hPa height field.
+        let ni = 180usize;
+        let nj = 91usize;
+        let n = ni * nj;
+        let mut field = Vec::with_capacity(n);
+        for j in 0..nj {
+            let lat = (j as f64) / ((nj - 1) as f64) * std::f64::consts::PI;
+            for i in 0..ni {
+                let lon = (i as f64) / (ni as f64) * 2.0 * std::f64::consts::PI;
+                let z500 = 5400.0
+                    + 350.0 * lat.sin()
+                    + 80.0 * (2.0 * lon).cos() * lat.sin().powi(2)
+                    + 15.0 * (lat + lon).sin();
+                field.push(z500);
+            }
+        }
+
+        let mut buf = Vec::new();
+        append_ccsds_sections_5_6_7(
+            &mut buf,
+            InputValues::F64(&field),
+            16,
+            0,
+            DEFAULT_CCSDS_BLOCK_SIZE,
+            DEFAULT_CCSDS_RSI,
+            DEFAULT_CCSDS_FLAGS,
+        )
+        .unwrap();
+
+        let (_, _, sec7) = split_sections_5_6_7(&buf);
+        let payload_len = sec7.len() - 5;
+        let uncompressed_16bit_bytes = n * 2;
+        let ratio = (payload_len as f64) / (uncompressed_16bit_bytes as f64);
+        assert!(
+            ratio < 0.65,
+            "expected CCSDS payload <65% of 16-bit size, got {payload_len}/{uncompressed_16bit_bytes} ({:.1}%)",
+            ratio * 100.0
+        );
+
+        let dec = decode_sections_f64(&buf, n, f64::NAN);
+        let max_err = field
+            .iter()
+            .zip(dec.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_err < 0.02,
+            "max quantization error too large: {max_err}"
+        );
+    }
+
+    #[test]
+    fn grib2_sections_parameter_validation() {
+        let vals = vec![1.0_f64, 2.0, 3.0];
+        let mut out = Vec::new();
+        assert!(append_ccsds_sections_5_6_7(
+            &mut out,
+            InputValues::F64(&vals),
+            33,
+            0,
+            DEFAULT_CCSDS_BLOCK_SIZE,
+            DEFAULT_CCSDS_RSI,
+            DEFAULT_CCSDS_FLAGS
+        )
+        .is_err());
+        assert!(append_ccsds_sections_5_6_7(
+            &mut out,
+            InputValues::F64(&vals),
+            16,
+            0,
+            12,
+            DEFAULT_CCSDS_RSI,
+            DEFAULT_CCSDS_FLAGS
+        )
+        .is_err());
+        assert!(append_ccsds_sections_5_6_7(
+            &mut out,
+            InputValues::F64(&vals),
+            16,
+            0,
+            DEFAULT_CCSDS_BLOCK_SIZE,
+            0,
+            DEFAULT_CCSDS_FLAGS
+        )
+        .is_err());
+        assert!(append_ccsds_sections_5_6_7(
+            &mut out,
+            InputValues::F64(&vals),
+            16,
+            0,
+            DEFAULT_CCSDS_BLOCK_SIZE,
+            4096,
+            DEFAULT_CCSDS_FLAGS
+        )
+        .is_err());
+    }
+}

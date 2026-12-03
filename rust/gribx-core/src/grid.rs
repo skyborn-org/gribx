@@ -9,6 +9,9 @@ use std::sync::Arc;
 
 use crate::bitstream::{f32_be, ibm_to_f64, signed3, signed4, u16_be, u24_be, u32_be, u32_opt};
 use crate::error::DecodeError;
+use crate::projections::{
+    parse_projection_section3, parse_stretched_rotated, projection_latlons, ProjectionGrid,
+};
 
 #[derive(Debug, Clone)]
 pub struct GridInfo {
@@ -50,6 +53,9 @@ pub struct GridInfo {
     pub earth_radius_metres: Option<f64>,
     pub earth_major_axis_metres: Option<f64>,
     pub earth_minor_axis_metres: Option<f64>,
+    pub ordering_convention: Option<String>,
+    pub grid_point_position: Option<u8>,
+    pub projection: Option<ProjectionGrid>,
     pub nv: usize,
 }
 
@@ -93,6 +99,9 @@ impl Default for GridInfo {
             earth_radius_metres: None,
             earth_major_axis_metres: None,
             earth_minor_axis_metres: None,
+            ordering_convention: None,
+            grid_point_position: None,
+            projection: None,
             nv: 0,
         }
     }
@@ -613,15 +622,25 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
             }
 
             let mut pl_start = 72usize;
-            if matches!(gdt, 1 | 41) && sec3.len() >= 84 {
+            if gdt == 1 && sec3.len() >= 84 {
                 g.lat_south_pole = Some(signed4(&sec3[72..76]) as f64 * 1e-6);
                 g.lon_south_pole = Some(u32_be(&sec3[76..80]) as f64 * 1e-6);
                 g.angle_of_rotation = Some(f32_be(&sec3[80..84]) as f64);
                 pl_start = 84;
-            } else if matches!(gdt, 2 | 42) {
-                pl_start = 84;
-            } else if matches!(gdt, 3 | 43) {
-                pl_start = 96;
+            } else if matches!(gdt, 2 | 3 | 41 | 42 | 43) {
+                pl_start = match gdt {
+                    2 | 41 | 42 => 84,
+                    3 | 43 => 96,
+                    _ => 84,
+                };
+                if let Ok(sr) = parse_stretched_rotated(sec3) {
+                    if sr.kind.has_rotation() {
+                        g.lat_south_pole = Some(sr.lat_south_pole);
+                        g.lon_south_pole = Some(sr.lon_south_pole);
+                        g.angle_of_rotation = Some(sr.angle_of_rotation);
+                    }
+                    g.projection = Some(ProjectionGrid::StretchedRotated(sr));
+                }
             }
 
             if pl_present && nj_raw > 0 {
@@ -716,9 +735,101 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
             g.grid_type = "lambert".to_string();
             return g;
         }
-        // Bifourier (63, 40110) / Albers (31) / Lambert equal area (140)
-        31 => g.grid_type = "albers".to_string(),
-        140 => g.grid_type = "lambert_azimuthal_equal_area".to_string(),
+        // HEALPix (150)
+        150 => {
+            if let Some(hp) = crate::healpix::parse_grib2_healpix_section3(sec3) {
+                g.grid_type = "healpix".to_string();
+                g.n = Some(hp.nside);
+                g.lon_first = Some(hp.lon_first_deg);
+                g.ordering_convention = Some(match hp.ordering_convention {
+                    0 => "ring".to_string(),
+                    1 => "nested".to_string(),
+                    other => other.to_string(),
+                });
+                g.grid_point_position = Some(hp.grid_point_position);
+                g.uv_relative_to_grid = i64::from(hp.uv_relative_to_grid);
+                g.scan_flags_grib2(hp.scanning_mode);
+            }
+            return g;
+        }
+        // Issue #8 projections: Transverse Mercator (12), Albers (31), Space View (90),
+        // Unstructured Grid (101), Lambert Azimuthal Equal Area (140)
+        12 | 31 | 90 | 101 | 140 => {
+            if let Ok(proj) = parse_projection_section3(sec3) {
+                match &proj {
+                    ProjectionGrid::Laea(l) => {
+                        g.grid_type = "lambert_azimuthal_equal_area".to_string();
+                        g.ni = Some(l.nx);
+                        g.nj = Some(l.ny);
+                        g.lat_first = Some(l.lat_first);
+                        g.lon_first = Some(l.lon_first);
+                        g.lad = Some(l.standard_parallel);
+                        g.lov = Some(l.central_longitude);
+                        g.dx_metres = Some(l.dx_metres);
+                        g.dy_metres = Some(l.dy_metres);
+                        g.uv_relative_to_grid = i64::from(l.scanning.uv_relative_to_grid);
+                        g.scan_flags_grib2(l.scanning.to_scan_byte());
+                    }
+                    ProjectionGrid::Albers(a) => {
+                        g.grid_type = "albers".to_string();
+                        g.ni = Some(a.nx);
+                        g.nj = Some(a.ny);
+                        g.lat_first = Some(a.lat_first);
+                        g.lon_first = Some(a.lon_first);
+                        g.lad = Some(a.lad);
+                        g.lov = Some(a.lov);
+                        g.dx_metres = Some(a.dx_metres);
+                        g.dy_metres = Some(a.dy_metres);
+                        g.latin1 = Some(a.latin1);
+                        g.latin2 = Some(a.latin2);
+                        g.lat_south_pole = Some(a.lat_south_pole);
+                        g.lon_south_pole = Some(a.lon_south_pole);
+                        g.south_pole_on_plane = (a.projection_centre_flag & 0x80) != 0;
+                        g.uv_relative_to_grid = i64::from(a.scanning.uv_relative_to_grid);
+                        g.scan_flags_grib2(a.scanning.to_scan_byte());
+                    }
+                    ProjectionGrid::SpaceView(sv) => {
+                        g.grid_type = "space_view".to_string();
+                        g.ni = Some(sv.nx);
+                        g.nj = Some(sv.ny);
+                        g.lat_first = Some(sv.lap);
+                        g.lon_first = Some(sv.lop);
+                        g.dx_metres = Some(sv.dx as f64);
+                        g.dy_metres = Some(sv.dy as f64);
+                        g.orientation_of_grid = Some(sv.orientation);
+                        g.uv_relative_to_grid = i64::from(sv.scanning.uv_relative_to_grid);
+                        g.scan_flags_grib2(sv.scanning.to_scan_byte());
+                    }
+                    ProjectionGrid::TransverseMercator(tm) => {
+                        g.grid_type = "transverse_mercator".to_string();
+                        g.ni = Some(tm.ni);
+                        g.nj = Some(tm.nj);
+                        g.lat_first = Some(tm.lat0);
+                        g.lon_first = Some(tm.lon0);
+                        g.dx_metres = Some(tm.di_metres);
+                        g.dy_metres = Some(tm.dj_metres);
+                        g.uv_relative_to_grid = i64::from(tm.scanning.uv_relative_to_grid);
+                        g.scan_flags_grib2(tm.scanning.to_scan_byte());
+                    }
+                    ProjectionGrid::Unstructured(_) => {
+                        g.grid_type = "unstructured_grid".to_string();
+                    }
+                    ProjectionGrid::StretchedRotated(_) => {}
+                }
+                g.projection = Some(proj);
+            } else {
+                g.grid_type = match gdt {
+                    12 => "transverse_mercator",
+                    31 => "albers",
+                    90 => "space_view",
+                    101 => "unstructured_grid",
+                    140 => "lambert_azimuthal_equal_area",
+                    _ => "unknown",
+                }
+                .to_string();
+            }
+            return g;
+        }
         63 | 40110 | 40120 => g.grid_type = "lambert_bf".to_string(),
         _ => {}
     }
@@ -1581,6 +1692,72 @@ fn build_mercator(grid: &GridInfo) -> Result<GridCoordinates, DecodeError> {
 
 /// Generate coordinate arrays for `grid`.
 pub fn build_grid_coordinates(grid: &GridInfo) -> Result<GridCoordinates, DecodeError> {
+    if let Some(ref proj) = grid.projection {
+        if !matches!(
+            proj,
+            ProjectionGrid::StretchedRotated(sr)
+                if sr.kind == crate::projections::StretchedRotatedKind::RotatedGg && sr.pl.is_none()
+        ) {
+            return match proj {
+                ProjectionGrid::Unstructured(_) => Ok(GridCoordinates::UnsupportedProjection {
+                    grid_type: "unstructured_grid".to_string(),
+                }),
+                ProjectionGrid::StretchedRotated(sr) => {
+                    let (latitudes, longitudes) = projection_latlons(proj)?;
+                    if sr.pl.is_some() {
+                        Ok(GridCoordinates::Reduced1D {
+                            latitudes,
+                            longitudes,
+                        })
+                    } else {
+                        Ok(GridCoordinates::Regular2D {
+                            ny: sr.nj as usize,
+                            nx: sr.ni.unwrap_or(0) as usize,
+                            latitudes,
+                            longitudes,
+                        })
+                    }
+                }
+                ProjectionGrid::Laea(g) => {
+                    let (latitudes, longitudes) = projection_latlons(proj)?;
+                    Ok(GridCoordinates::Regular2D {
+                        ny: g.ny as usize,
+                        nx: g.nx as usize,
+                        latitudes,
+                        longitudes,
+                    })
+                }
+                ProjectionGrid::Albers(g) => {
+                    let (latitudes, longitudes) = projection_latlons(proj)?;
+                    Ok(GridCoordinates::Regular2D {
+                        ny: g.ny as usize,
+                        nx: g.nx as usize,
+                        latitudes,
+                        longitudes,
+                    })
+                }
+                ProjectionGrid::SpaceView(g) => {
+                    let (latitudes, longitudes) = projection_latlons(proj)?;
+                    Ok(GridCoordinates::Regular2D {
+                        ny: g.ny as usize,
+                        nx: g.nx as usize,
+                        latitudes,
+                        longitudes,
+                    })
+                }
+                ProjectionGrid::TransverseMercator(g) => {
+                    let (latitudes, longitudes) = projection_latlons(proj)?;
+                    Ok(GridCoordinates::Regular2D {
+                        ny: g.nj as usize,
+                        nx: g.ni as usize,
+                        latitudes,
+                        longitudes,
+                    })
+                }
+            };
+        }
+    }
+
     match grid.grid_type.as_str() {
         "regular_ll" => {
             let (latitudes, longitudes) = build_regular_ll_1d(grid)?;
@@ -1738,6 +1915,27 @@ pub fn build_grid_coordinates(grid: &GridInfo) -> Result<GridCoordinates, Decode
                 j: grid.j_param.unwrap_or(0),
                 k: grid.k_param.unwrap_or(0),
                 m: grid.m_param.unwrap_or(0),
+            })
+        }
+        "healpix" => {
+            let nside = grid.n.ok_or_else(|| DecodeError::InvalidData {
+                msg: "healpix missing Nside".to_string(),
+            })?;
+            let nested = match grid.ordering_convention.as_deref() {
+                Some("nested") | Some("1") => true,
+                Some("ring") | Some("0") | None => false,
+                Some(other) => {
+                    return Err(DecodeError::InvalidData {
+                        msg: format!("unsupported HEALPix orderingConvention '{other}'"),
+                    });
+                }
+            };
+            let lon_first = grid.lon_first.unwrap_or(45.0);
+            let (latitudes, longitudes) =
+                crate::healpix::healpix_latlons(nside, nested, lon_first)?;
+            Ok(GridCoordinates::Reduced1D {
+                latitudes,
+                longitudes,
             })
         }
         other => Ok(GridCoordinates::UnsupportedProjection {

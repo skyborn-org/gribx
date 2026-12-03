@@ -612,6 +612,7 @@ impl Registry {
 
     /// Reverse lookup GRIB2 `(discipline, parameterCategory, parameterNumber)` from
     /// `shortName` and/or `paramId`, optionally filtered by `typeOfLevel`.
+    /// Consults attached overlay definitions first before falling back to the embedded registry.
     pub fn lookup_grib2_param(
         &self,
         short_name: Option<&str>,
@@ -623,18 +624,51 @@ impl Registry {
             .map(|(surf, _)| surf as i64);
 
         let pid_str = param_id.filter(|&id| id > 0).map(|id| id.to_string());
+        let sn_str = short_name.filter(|s| !s.is_empty() && *s != "unknown");
+
+        if self.overlay.is_some() {
+            let ov_pid_hits = pid_str
+                .as_deref()
+                .map(|s| {
+                    self.collect_g2_overlay_param_candidates(
+                        ConceptKind::ParamId,
+                        s,
+                        expected_surface,
+                    )
+                })
+                .unwrap_or_default();
+            let ov_sn_hits = sn_str
+                .map(|s| {
+                    self.collect_g2_overlay_param_candidates(
+                        ConceptKind::ShortName,
+                        s,
+                        expected_surface,
+                    )
+                })
+                .unwrap_or_default();
+            if let Some(spec) = Self::pick_best_param_spec(&ov_pid_hits, &ov_sn_hits) {
+                return Some(spec);
+            }
+        }
+
         let pid_hits = pid_str
             .as_deref()
             .map(|s| self.collect_g2_param_candidates(ConceptKind::ParamId, s, expected_surface))
             .unwrap_or_default();
-        let sn_hits = short_name
-            .filter(|s| !s.is_empty() && *s != "unknown")
+        let sn_hits = sn_str
             .map(|s| self.collect_g2_param_candidates(ConceptKind::ShortName, s, expected_surface))
             .unwrap_or_default();
 
+        Self::pick_best_param_spec(&pid_hits, &sn_hits)
+    }
+
+    fn pick_best_param_spec(
+        pid_hits: &[(Grib2ParamSpec, (usize, usize, u32))],
+        sn_hits: &[(Grib2ParamSpec, (usize, usize, u32))],
+    ) -> Option<Grib2ParamSpec> {
         if !pid_hits.is_empty() && !sn_hits.is_empty() {
             let mut best_both: Option<(Grib2ParamSpec, (usize, usize, u32))> = None;
-            for &(spec, score) in &pid_hits {
+            for &(spec, score) in pid_hits {
                 if let Some(&(_, sn_score)) = sn_hits.iter().find(|&&(s, _)| s == spec) {
                     let combined = (
                         score.0.min(sn_score.0),
@@ -655,6 +689,98 @@ impl Registry {
             return Some(spec);
         }
         sn_hits.first().map(|&(spec, _)| spec)
+    }
+
+    fn collect_g2_overlay_param_candidates(
+        &self,
+        kind: ConceptKind,
+        target: &str,
+        expected_surface: Option<i64>,
+    ) -> Vec<(Grib2ParamSpec, (usize, usize, u32))> {
+        let Some(ov) = &self.overlay else {
+            return Vec::new();
+        };
+        let mut candidates: Vec<(Grib2ParamSpec, (usize, usize, u32))> = Vec::new();
+        for ((edition, scope_name, rule_kind), entries) in &ov.lists {
+            if *edition != EDITION_GRIB2 || *rule_kind != kind {
+                continue;
+            }
+            let scope_rank = match scope_name.as_str() {
+                "master" => 0usize,
+                "ecmf" => 1usize,
+                _ => 2usize,
+            };
+            for (idx, item) in entries.iter().enumerate() {
+                if (item.mode_mask & MODE_MAIN) == 0 {
+                    continue;
+                }
+                if ov.strings.get_str(item.value) != Some(target) {
+                    continue;
+                }
+                let pslice = ov.preds.slice(item.pred_id);
+                let mut disc: Option<u8> = None;
+                let mut cat: Option<u8> = None;
+                let mut num: Option<u8> = None;
+                let mut extra_conds = 0usize;
+                let mut contradicts = false;
+                for (key_id, bv) in pslice {
+                    let key = ov
+                        .keys
+                        .get(*key_id as usize)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    match key {
+                        "discipline" => {
+                            if let CondValueBin::Int(v) = bv {
+                                disc = u8::try_from(*v).ok();
+                            }
+                        }
+                        "parameterCategory" => {
+                            if let CondValueBin::Int(v) = bv {
+                                cat = u8::try_from(*v).ok();
+                            }
+                        }
+                        "parameterNumber" => {
+                            if let CondValueBin::Int(v) = bv {
+                                num = u8::try_from(*v).ok();
+                            }
+                        }
+                        "typeOfFirstFixedSurface" => {
+                            if let Some(surf) = expected_surface {
+                                let matches = match bv {
+                                    CondValueBin::Int(v) => *v == surf,
+                                    CondValueBin::OneOfInt(vs) => vs.contains(&surf),
+                                    _ => false,
+                                };
+                                if !matches {
+                                    contradicts = true;
+                                    break;
+                                }
+                            }
+                            extra_conds += 1;
+                        }
+                        _ => extra_conds += 1,
+                    }
+                }
+                if contradicts {
+                    continue;
+                }
+                if let (Some(discipline), Some(parameter_category), Some(parameter_number)) =
+                    (disc, cat, num)
+                {
+                    candidates.push((
+                        Grib2ParamSpec {
+                            discipline,
+                            parameter_category,
+                            parameter_number,
+                        },
+                        (extra_conds, scope_rank, idx as u32),
+                    ));
+                }
+            }
+        }
+        candidates.sort_by_key(|c| c.1);
+        candidates
     }
 
     fn collect_g2_param_candidates(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import io
 import json
 import logging
 import os
@@ -172,7 +173,173 @@ GRID_TYPE_MAP: dict[str, list[str]] = {
         "Nx",
     ],
     "reduced_gg": ["N", "pl"],
+    "stretched_ll": [
+        "Nx",
+        "Ny",
+        "iDirectionIncrementInDegrees",
+        "iScansNegatively",
+        "jDirectionIncrementInDegrees",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+        "latitudeOfFirstGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "longitudeOfLastGridPointInDegrees",
+        "stretchingFactor",
+        "latitudeOfStretchingPoleInDegrees",
+        "longitudeOfStretchingPoleInDegrees",
+    ],
+    "stretched_rotated_ll": [
+        "Nx",
+        "Ny",
+        "angleOfRotationInDegrees",
+        "iDirectionIncrementInDegrees",
+        "iScansNegatively",
+        "jDirectionIncrementInDegrees",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+        "latitudeOfFirstGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+        "latitudeOfSouthernPoleInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "longitudeOfLastGridPointInDegrees",
+        "longitudeOfSouthernPoleInDegrees",
+        "stretchingFactor",
+        "latitudeOfStretchingPoleInDegrees",
+        "longitudeOfStretchingPoleInDegrees",
+    ],
+    "stretched_gg": [
+        "Nx",
+        "Ny",
+        "N",
+        "iDirectionIncrementInDegrees",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+        "latitudeOfFirstGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "longitudeOfLastGridPointInDegrees",
+        "stretchingFactor",
+        "latitudeOfStretchingPoleInDegrees",
+        "longitudeOfStretchingPoleInDegrees",
+    ],
+    "stretched_rotated_gg": [
+        "Nx",
+        "Ny",
+        "N",
+        "angleOfRotationInDegrees",
+        "iDirectionIncrementInDegrees",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+        "latitudeOfFirstGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+        "latitudeOfSouthernPoleInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "longitudeOfLastGridPointInDegrees",
+        "longitudeOfSouthernPoleInDegrees",
+        "stretchingFactor",
+        "latitudeOfStretchingPoleInDegrees",
+        "longitudeOfStretchingPoleInDegrees",
+    ],
+    "reduced_rotated_gg": [
+        "N",
+        "pl",
+        "angleOfRotationInDegrees",
+        "latitudeOfSouthernPoleInDegrees",
+        "longitudeOfSouthernPoleInDegrees",
+    ],
+    "reduced_stretched_gg": [
+        "N",
+        "pl",
+        "stretchingFactor",
+        "latitudeOfStretchingPoleInDegrees",
+        "longitudeOfStretchingPoleInDegrees",
+    ],
+    "reduced_stretched_rotated_gg": [
+        "N",
+        "pl",
+        "angleOfRotationInDegrees",
+        "latitudeOfSouthernPoleInDegrees",
+        "longitudeOfSouthernPoleInDegrees",
+        "stretchingFactor",
+        "latitudeOfStretchingPoleInDegrees",
+        "longitudeOfStretchingPoleInDegrees",
+    ],
+    "lambert_azimuthal_equal_area": [
+        "Nx",
+        "Ny",
+        "standardParallelInDegrees",
+        "centralLongitudeInDegrees",
+        "DxInMetres",
+        "DyInMetres",
+        "latitudeOfFirstGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+    ],
+    "albers": [
+        "Nx",
+        "Ny",
+        "LaDInDegrees",
+        "LoVInDegrees",
+        "Latin1InDegrees",
+        "Latin2InDegrees",
+        "DxInMetres",
+        "DyInMetres",
+        "latitudeOfFirstGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "latitudeOfSouthernPoleInDegrees",
+        "longitudeOfSouthernPoleInDegrees",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+    ],
+    "space_view": [
+        "Nx",
+        "Ny",
+        "LapInDegrees",
+        "LopInDegrees",
+        "XpInGridLengths",
+        "YpInGridLengths",
+        "orientationOfTheGridInDegrees",
+        "NrInRadiusOfEarth",
+        "Xo",
+        "Yo",
+        "dx",
+        "dy",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+    ],
+    "transverse_mercator": [
+        "Ni",
+        "Nj",
+        "latitudeOfReferencePointInDegrees",
+        "longitudeOfReferencePointInDegrees",
+        "scaleFactorAtReferencePoint",
+        "XRInMetres",
+        "YRInMetres",
+        "DiInMetres",
+        "DjInMetres",
+        "X1InMetres",
+        "Y1InMetres",
+        "X2InMetres",
+        "Y2InMetres",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+    ],
+    "unstructured_grid": [
+        "numberOfPoints",
+        "uuidOfHGrid",
+        "numberOfGridUsed",
+        "numberOfGridInReference",
+    ],
     "sh": ["M", "K", "J"],
+    "healpix": ["Nside", "orderingConvention", "gridPointPosition"],
 }
 
 ENSEMBLE_KEYS = ["number"]
@@ -1271,8 +1438,47 @@ def clear_index_cache() -> None:
         _INDEX_CACHE.clear()
 
 
+def coerce_grib_source(
+    source: Any,
+) -> tuple[str | None, bytes | memoryview | None, str]:
+    """Classify a GRIB source into ``(path_str, raw_bytes, display_label)``."""
+    if isinstance(source, (bytes, memoryview)):
+        return None, source, "<bytes>"
+    if isinstance(source, bytearray):
+        return None, bytes(source), "<bytes>"
+    if isinstance(source, io.BytesIO):
+        if source.closed:
+            raise ValueError("I/O operation on closed file.")
+        raw = source.getvalue() if source.tell() == 0 else source.read()
+        return None, raw, "<BytesIO>"
+    read_fn = getattr(source, "read", None)
+    if callable(read_fn):
+        raw = read_fn()
+        if isinstance(raw, (bytearray, memoryview)):
+            raw = bytes(raw)
+        if not isinstance(raw, bytes):
+            raise TypeError(f"file-like GRIB source read() must return bytes, got {type(raw).__name__}")
+        name = getattr(source, "name", None)
+        label = str(name) if isinstance(name, (str, os.PathLike)) else "<file-like>"
+        return None, raw, label
+    path_str = os.fspath(source)
+    return path_str, None, path_str
+
+
+def source_display_label(source: Any) -> str:
+    """Return a non-consuming display label for a path, bytes buffer, or file-like source."""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return "<bytes>"
+    if isinstance(source, io.BytesIO):
+        return "<BytesIO>"
+    if callable(getattr(source, "read", None)):
+        name = getattr(source, "name", None)
+        return str(name) if isinstance(name, (str, os.PathLike)) else "<file-like>"
+    return os.fspath(source)
+
+
 def open_grib_index(
-    path: str | os.PathLike[str],
+    path: Any,
     *,
     read_keys: Iterable[str] = (),
     errors: str = "warn",
@@ -1280,8 +1486,8 @@ def open_grib_index(
     definitions_path: Sequence[str] | None = None,
     cache_index: bool = True,
 ) -> GribIndex:
-    """Open a GRIB file via zero-copy mmap ``GribIndex`` with ``read_pv`` & ``skip_corrupted``."""
-    path_str = os.fspath(path)
+    """Open a GRIB file, ``bytes`` buffer, or file-like stream via ``GribIndex``."""
+    path_str, raw_bytes, source_label = coerce_grib_source(path)
     read_pv = "pv" in set(read_keys)
     defs_list = list(definitions_path) if definitions_path is not None else None
     skip_corrupted = errors != "raise"
@@ -1289,7 +1495,7 @@ def open_grib_index(
     cache_key: tuple[Any, ...] | None = None
     idx: GribIndex | None = None
     from_cache = False
-    if cache_index:
+    if cache_index and path_str is not None:
         try:
             st = os.stat(path_str)
             cache_key = (
@@ -1313,33 +1519,53 @@ def open_grib_index(
                 from_cache = True
 
     if idx is None:
-        try:
-            idx = GribIndex.open(
-                path_str,
-                prefer_local=prefer_local,
-                definitions_path=defs_list,
-                read_pv=read_pv,
-                skip_corrupted=skip_corrupted,
-            )
-        except TypeError:
-            # Compatibility fallback if compiled against an older extension lacking skip_corrupted
-            idx = GribIndex.open(
-                path_str,
-                prefer_local=prefer_local,
-                definitions_path=defs_list,
-                read_pv=read_pv,
-            )
+        if raw_bytes is not None:
+            try:
+                idx = GribIndex.from_bytes(
+                    raw_bytes,
+                    prefer_local=prefer_local,
+                    definitions_path=defs_list,
+                    read_pv=read_pv,
+                    skip_corrupted=skip_corrupted,
+                )
+            except TypeError:
+                idx = GribIndex.from_bytes(
+                    raw_bytes,
+                    prefer_local=prefer_local,
+                    definitions_path=defs_list,
+                    read_pv=read_pv,
+                )
+        else:
+            assert path_str is not None
+            try:
+                idx = GribIndex.open(
+                    path_str,
+                    prefer_local=prefer_local,
+                    definitions_path=defs_list,
+                    read_pv=read_pv,
+                    skip_corrupted=skip_corrupted,
+                )
+            except TypeError:
+                # Compatibility fallback if compiled against an older extension lacking skip_corrupted
+                idx = GribIndex.open(
+                    path_str,
+                    prefer_local=prefer_local,
+                    definitions_path=defs_list,
+                    read_pv=read_pv,
+                )
 
     skipped = getattr(idx, "skipped_offsets", None)
     if skipped:
         if errors == "raise":
-            raise ValueError(f"corrupted GRIB message(s) at byte offsets {skipped} in {path_str!r}")
+            raise ValueError(
+                f"corrupted GRIB message(s) at byte offsets {skipped} in {source_label!r}"
+            )
         if errors == "warn":
             for off in skipped:
-                LOG.warning("skipping corrupted GRIB message at offset %d in %r", off, path_str)
+                LOG.warning("skipping corrupted GRIB message at offset %d in %r", off, source_label)
 
     if len(idx) == 0:
-        raise EOFError(f"No valid GRIB message found: {path_str!r}")
+        raise EOFError(f"No valid GRIB message found: {source_label!r}")
 
     if cache_key is not None and not from_cache:
         with _INDEX_CACHE_LOCK:
@@ -1369,7 +1595,7 @@ def open_from_index(
 
 
 def open_file(
-    path: str | os.PathLike[str],
+    path: Any,
     errors: str = "warn",
     indexpath: str = "",
     filter_by_keys: dict[str, Any] | None = None,
@@ -1382,14 +1608,14 @@ def open_file(
     cache_index: bool = True,
     **kwargs: Any,
 ) -> Dataset:
-    """Open a GRIB file as a ``gribx.hypercube.Dataset`` (``indexpath`` is ignored)."""
+    """Open a GRIB file, ``bytes`` buffer, or file-like stream as a ``gribx.hypercube.Dataset``."""
     _ = indexpath  # Accepted for cfgrib API parity; gribx never writes .idx files.
-    path_str = os.fspath(path)
+    source_label = source_display_label(path)
     read_keys_list = list(read_keys)
     fbk = dict(filter_by_keys or {})
     time_dims_tuple = tuple(time_dims)
     grib_index = open_grib_index(
-        path_str,
+        path,
         read_keys=read_keys_list,
         errors=errors,
         prefer_local=prefer_local,
@@ -1404,7 +1630,7 @@ def open_file(
     ]
     filtered = GribFieldIndex.from_grib_index(
         grib_index,
-        path_str,
+        source_label,
         index_keys,
         filter_by_keys=fbk,
     )
@@ -1414,6 +1640,69 @@ def open_file(
         time_dims=time_dims_tuple,
         extra_coords=extra_coords,
         errors=errors,
+        **kwargs,
+    )
+
+
+def _fieldset_item_to_bytes(item: Any, definitions_path: Sequence[str] | None = None) -> bytes:
+    """Convert one fieldset entry (raw GRIB bytes, message wrapper, or field dict) to GRIB bytes."""
+    if isinstance(item, (bytes, bytearray, memoryview)):
+        return bytes(item)
+    raw_fn = getattr(item, "raw_message_bytes", None)
+    if callable(raw_fn):
+        return bytes(raw_fn())
+    if isinstance(item, Mapping):
+        for raw_key in ("message", "raw", "bytes"):
+            if raw_key in item and isinstance(item[raw_key], (bytes, bytearray, memoryview)):
+                return bytes(item[raw_key])
+        if "values" in item:
+            from .writer import encode_grib2
+
+            meta = {k: v for k, v in item.items() if k != "values"}
+            if definitions_path is not None and "definitions_path" not in meta:
+                meta["definitions_path"] = definitions_path
+            return encode_grib2(item["values"], **meta)
+    raise TypeError(
+        f"unsupported fieldset entry {type(item).__name__}; expected GRIB bytes or Mapping with 'values'/'message'"
+    )
+
+
+def open_fieldset(
+    fieldset: Any,
+    indexpath: str | None = None,
+    filter_by_keys: dict[str, Any] | None = None,
+    read_keys: Iterable[str] = (),
+    ignore_keys: Iterable[str] = (),
+    time_dims: Sequence[str] = ("time", "step"),
+    extra_coords: dict[str, str] | None = None,
+    errors: str = "warn",
+    prefer_local: bool = False,
+    definitions_path: Sequence[str] | None = None,
+    cache_index: bool = True,
+    **kwargs: Any,
+) -> Dataset:
+    """Build a ``gribx.hypercube.Dataset`` from a mapping or iterable of GRIB fields/messages."""
+    _ = indexpath  # Accepted for cfgrib API parity; gribx never writes .idx files.
+    if isinstance(fieldset, (bytes, bytearray, memoryview)):
+        raw_stream = bytes(fieldset)
+    else:
+        items = fieldset.values() if isinstance(fieldset, Mapping) else fieldset
+        chunks = [_fieldset_item_to_bytes(item, definitions_path=definitions_path) for item in items]
+        if not chunks:
+            raise EOFError("No valid GRIB message found: '<fieldset>'")
+        raw_stream = b"".join(chunks)
+
+    return open_file(
+        raw_stream,
+        errors=errors,
+        filter_by_keys=filter_by_keys,
+        read_keys=read_keys,
+        time_dims=time_dims,
+        extra_coords=extra_coords,
+        ignore_keys=ignore_keys,
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
+        cache_index=cache_index,
         **kwargs,
     )
 

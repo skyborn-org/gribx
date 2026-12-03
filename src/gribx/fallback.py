@@ -108,3 +108,32 @@ def decode_with_eccodes_fallback(
         return np.ascontiguousarray(out)
     finally:
         eccodes.codes_release(gid)
+
+
+def repack_with_eccodes(
+    raw_msg: bytes,
+    packing_type: str = "grid_jpeg",
+    *,
+    bits_per_value: int | None = None,
+    decimal_scale_factor: int | None = None,
+) -> bytes:
+    """Re-encode one GRIB2 message to ``packing_type`` via an opt-in ``eccodes`` installation."""
+    try:
+        import eccodes
+    except ImportError as exc:
+        raise ImportError(
+            "Opt-in fallback requires `eccodes`. Install with `pip install gribx[eccodes]`."
+        ) from exc
+
+    gid = eccodes.codes_new_from_message(raw_msg)
+    try:
+        vals = eccodes.codes_get_values(gid)
+        eccodes.codes_set(gid, "packingType", packing_type)
+        if bits_per_value is not None:
+            eccodes.codes_set(gid, "bitsPerValue", int(bits_per_value))
+        if decimal_scale_factor is not None:
+            eccodes.codes_set(gid, "decimalScaleFactor", int(decimal_scale_factor))
+        eccodes.codes_set_values(gid, vals)
+        return bytes(eccodes.codes_get_message(gid))
+    finally:
+        eccodes.codes_release(gid)

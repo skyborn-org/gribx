@@ -6,6 +6,7 @@ use crate::bitstream::{
     codes_pow10, codes_pow2, f32_be, f64_be, ibm_to_f64, signed2, u16_be, u32_be, BitReader,
     OutputSlice,
 };
+use crate::decode::extra_codecs::decode_grib1_matrix;
 use crate::decode::scanning::{
     apply_boustrophedonic_in_place, apply_scaled_i64_with_bitmap, grib1_bitmap, unpack_simple_into,
     BitmapRef,
@@ -90,14 +91,17 @@ pub fn decode_grib1(
                 out,
             );
         }
-        return Err(DecodeError::UnsupportedTemplate {
-            edition: 1,
-            packing_type: "grid_simple_matrix".to_string(),
-            template: None,
-            msg_offset: sub.msg_offset,
-            msg_len: sub.msg_len,
-            sub_index: sub.sub_index,
-        });
+        return decode_grib1_matrix(
+            sec4,
+            sub,
+            n_points,
+            bin_scale,
+            dec_scale,
+            ref_val,
+            bitmap,
+            missing_value,
+            out,
+        );
     }
 
     if sh && !complex && !add_flag {

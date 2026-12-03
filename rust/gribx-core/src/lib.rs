@@ -7,6 +7,9 @@ pub mod encode;
 pub mod error;
 pub mod grid;
 pub mod header;
+pub mod healpix;
+pub mod pdt_ext;
+pub mod projections;
 
 pub use bitstream::OutputSlice;
 pub use decode::{
@@ -14,14 +17,36 @@ pub use decode::{
     decode_submessage, DecodeOptions,
 };
 pub use encode::{
-    encode_and_write_grib2_wavefront, encode_from_template, encode_grib2_batch,
-    encode_grib2_message, encode_signed1, encode_signed2, encode_signed4, encode_surface_level,
-    step_type_to_stat_proc, BitWriter, EncodeJob, EnsembleSpec, Grib2EncodeSpec, GridSpec,
-    InputValues, PackingSpec, StatisticalSpec, DEFAULT_WRITE_WAVEFRONT_BYTES,
+    append_ccsds_sections_5_6_7, append_complex_sections_5_6_7, append_log_simple_sections_5_6_7,
+    append_run_length_sections_5_6_7, append_spectral_complex_sections_5_6_7,
+    append_spectral_simple_sections_5_6_7, bundle_grib2_messages, bundle_grib2_messages_slices,
+    bundle_grib2_messages_to_writer, encode_and_write_grib1_wavefront,
+    encode_and_write_grib2_wavefront, encode_ccsds_aec, encode_from_template, encode_grib1_message,
+    encode_grib2_batch, encode_grib2_message, encode_ibm_f32, encode_signed1, encode_signed2,
+    encode_signed4, encode_surface_level, step_type_to_stat_proc, BitWriter, EncodeJob,
+    EnsembleSpec, Grib1EncodeJob, Grib1EncodeSpec, Grib2EncodeSpec, GridSpec, InputValues,
+    PackingSpec, StatisticalSpec, CCSDS_FLAG_DATA_3BYTE, CCSDS_FLAG_DATA_PREPROCESS,
+    CCSDS_FLAG_DATA_SIGNED, CCSDS_FLAG_MSB, CCSDS_FLAG_PAD_RSI, CCSDS_FLAG_RESTRICTED,
+    DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
+    DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 pub use error::{DecodeError, EncodeError, HeaderError};
 pub use grid::{build_grid_coordinates, gaussian_latitudes, GridCoordinates, GridInfo};
 pub use header::{
     extract_submessage_meta, probe_bytes, probe_file, scan_bytes, scan_bytes_with_mode, GribFile,
-    SectionSpan, SubmessageMeta, SubmessageRef,
+    SectionSpan, SharedBytes, SubmessageMeta, SubmessageRef,
+};
+pub use healpix::{
+    build_grib2_healpix_section3, healpix_latlons, parse_grib2_healpix_section3, HealpixParams,
+};
+pub use pdt_ext::{
+    build_extended_section4, encode_dual_surface_layer, encode_scaled_i32,
+    parse_grib2_satellite_pdt, ExtendedPdtSpec, SatellitePdtInfo, SpectralBandInfo,
+    WavelengthIntervalSpec,
+};
+pub use projections::{
+    build_projection_section3, parse_projection_section3, parse_uuid_hex, projection_latlons,
+    AlbersGrid, EarthShape, LambertAzimuthalEqualAreaGrid, ProjectionGrid, ScanningMode,
+    SpaceViewGrid, StretchedRotatedGrid, StretchedRotatedKind, TransverseMercatorGrid,
+    UnstructuredGrid,
 };

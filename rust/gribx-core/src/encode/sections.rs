@@ -5,6 +5,8 @@ use gribx_registry::time::compute_validity_datetime;
 use crate::encode::packing::{encode_signed1, encode_signed4};
 use crate::error::EncodeError;
 use crate::grid::gaussian_latitudes;
+use crate::pdt_ext::ExtendedPdtSpec;
+use crate::projections::{build_projection_section3, ProjectionGrid};
 
 #[derive(Debug, Clone)]
 pub enum GridSpec {
@@ -127,6 +129,15 @@ pub enum GridSpec {
         k: u32,
         m: u32,
     },
+    Healpix {
+        nside: u32,
+        ordering_convention: u8,
+        lon_first: f64,
+        grid_point_position: u8,
+        scanning_mode: u8,
+        uv_relative_to_grid: bool,
+    },
+    Projection(Box<ProjectionGrid>),
 }
 
 impl GridSpec {
@@ -155,6 +166,37 @@ impl GridSpec {
                 let total = spectral_point_count(*j, *k, *m);
                 Ok((total, None, None))
             }
+            Self::Healpix { nside, .. } => {
+                let total = (*nside as usize)
+                    .checked_mul(*nside as usize)
+                    .and_then(|v| v.checked_mul(12))
+                    .ok_or_else(|| EncodeError::InvalidParameter {
+                        msg: format!("HEALPix nside={nside} overflows usize"),
+                    })?;
+                Ok((total, None, None))
+            }
+            Self::Projection(proj) => match proj.as_ref() {
+                ProjectionGrid::Laea(g) => Ok((checked_mul(g.nx, g.ny)?, Some(g.nx), Some(g.ny))),
+                ProjectionGrid::Albers(g) => Ok((checked_mul(g.nx, g.ny)?, Some(g.nx), Some(g.ny))),
+                ProjectionGrid::SpaceView(g) => {
+                    Ok((checked_mul(g.nx, g.ny)?, Some(g.nx), Some(g.ny)))
+                }
+                ProjectionGrid::TransverseMercator(g) => {
+                    Ok((checked_mul(g.ni, g.nj)?, Some(g.ni), Some(g.nj)))
+                }
+                ProjectionGrid::Unstructured(g) => Ok((g.number_of_points as usize, None, None)),
+                ProjectionGrid::StretchedRotated(g) => {
+                    if let Some(ref pl) = g.pl {
+                        let total: usize = pl.iter().map(|&v| v as usize).sum();
+                        Ok((total, None, Some(g.nj)))
+                    } else {
+                        let ni = g.ni.ok_or_else(|| EncodeError::InvalidParameter {
+                            msg: "regular stretched/rotated grid requires ni".to_string(),
+                        })?;
+                        Ok((checked_mul(ni, g.nj)?, Some(ni), Some(g.nj)))
+                    }
+                }
+            },
         }
     }
 }
@@ -223,6 +265,7 @@ pub struct Grib2EncodeSpec {
     pub scaled_value_of_second_fixed_surface: Option<u32>,
     pub ensemble: Option<EnsembleSpec>,
     pub statistical: Option<StatisticalSpec>,
+    pub extended_pdt: Option<ExtendedPdtSpec>,
     pub pv: Vec<f32>,
 }
 
@@ -275,6 +318,7 @@ impl Default for Grib2EncodeSpec {
             scaled_value_of_second_fixed_surface: None,
             ensemble: None,
             statistical: None,
+            extended_pdt: None,
             pv: Vec::new(),
         }
     }
@@ -925,10 +969,29 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
             s3[27] = 1;
             Ok(s3)
         }
+        GridSpec::Healpix {
+            nside,
+            ordering_convention,
+            lon_first,
+            grid_point_position,
+            scanning_mode,
+            uv_relative_to_grid,
+        } => crate::healpix::build_grib2_healpix_section3(&crate::healpix::HealpixParams {
+            nside: *nside,
+            lon_first_deg: *lon_first,
+            grid_point_position: *grid_point_position,
+            ordering_convention: *ordering_convention,
+            scanning_mode: *scanning_mode,
+            uv_relative_to_grid: *uv_relative_to_grid,
+        }),
+        GridSpec::Projection(proj) => build_projection_section3(proj.as_ref()),
     }
 }
 
 pub fn build_section4(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
+    if let Some(ref ext) = spec.extended_pdt {
+        return crate::pdt_ext::build_extended_section4(spec, ext);
+    }
     let pdt: u16 = match (spec.ensemble.is_some(), spec.statistical.is_some()) {
         (false, false) => 0,
         (true, false) => 1,

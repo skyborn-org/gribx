@@ -1,12 +1,14 @@
 //! GRIB Edition 2 binary data decoders:
 //! Templates `5.0` (Simple), `5.2` (Complex), `5.3` (Complex + Spatial Differencing),
 //! `5.4` (IEEE Float), `5.40` (JPEG2000), `5.41` (PNG), `5.42` (CCSDS/AEC),
-//! `5.50` (Spectral Simple), and `5.51` (Spectral Complex).
+//! `5.50` (Spectral Simple), `5.51` (Spectral Complex), `5.61` (Simple Log),
+//! and `5.200` (Run Length).
 
 use crate::bitstream::{
     codes_pow10, codes_pow2, f32_be, signed2, signed4, u16_be, u32_be, BitReader, OutputSlice,
 };
 use crate::decode::codecs::{decode_grib2_ccsds, decode_grib2_jpeg2000, decode_grib2_png};
+use crate::decode::extra_codecs::{decode_grib2_log_simple, decode_grib2_run_length};
 use crate::decode::grib1::decode_ieee_slice;
 use crate::decode::scanning::{
     apply_scaled_i64_with_bitmap, grib2_bitmap, unpack_simple_into, BitmapRef,
@@ -169,14 +171,14 @@ pub fn decode_grib2(
                 pen_k, pen_m, fmt, false, out,
             )
         }
+        61 => decode_grib2_log_simple(tpl, payload, sub, n_points, bitmap, missing_value, out),
+        200 => decode_grib2_run_length(tpl, payload, sub, n_points, bitmap, missing_value, out),
         other => {
             let name = match other {
                 40 => "grid_jpeg",
                 41 => "grid_png",
                 42 => "grid_ccsds",
                 53 | 50002 => "bifourier_complex",
-                61 => "grid_simple_log_preprocessing",
-                200 => "grid_run_length",
                 _ => "unknown",
             };
             Err(DecodeError::UnsupportedTemplate {
