@@ -1,0 +1,55 @@
+name: Upstream ECMWF Watch
+
+on:
+  schedule:
+    - cron: "0 2 1 * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run only (log report and summary without creating/updating issues)"
+        required: false
+        default: false
+        type: boolean
+      lookback_days:
+        description: "Number of days to look back for bug issues and fix PRs"
+        required: false
+        default: "35"
+        type: string
+
+concurrency:
+  group: upstream-watch-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+          sparse-checkout-cone-mode: true
+
+      - name: Run monthly ECMWF upstream watch
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_LOOKBACK_DAYS: ${{ inputs.lookback_days }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          LOOKBACK="${INPUT_LOOKBACK_DAYS:-35}"
+          ARGS=(
+            "--baseline" ".github/upstream-baseline.json"
+            "--lookback-days" "$LOOKBACK"
+          )
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+            ARGS+=("--dry-run")
+          fi
+          python3 -B .github/scripts/upstream_watch.py "${ARGS[@]}"

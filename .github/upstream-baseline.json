@@ -1,0 +1,354 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-03",
+  "default_bot_authors": [
+    "dependabot[bot]",
+    "renovate[bot]",
+    "github-actions[bot]",
+    "pre-commit-ci[bot]",
+    "codecov[bot]"
+  ],
+  "default_noise_patterns": [
+    "^ci(?:\\([^)]*\\))?:",
+    "^docs?(?:\\([^)]*\\))?:",
+    "^style(?:\\([^)]*\\))?:",
+    "^chore\\(deps[^)]*\\):",
+    "^build\\(deps[^)]*\\):",
+    "\\bdependabot\\b",
+    "\\bbump\\s+actions/",
+    "\\bpre-commit\\b",
+    "\\bgithub\\s+actions?\\b",
+    "\\bcodecov\\b",
+    "downstream-ci\\s+workflows"
+  ],
+  "default_ignore_tag_patterns": [
+    "^rc[_-]",
+    "alpha",
+    "beta",
+    "test",
+    "dev",
+    "snapshot",
+    "^temporary/",
+    "^pgen-",
+    "^maestro",
+    "^DE_",
+    "best-ever",
+    "^\\d{4}\\.\\d+\\.\\d+"
+  ],
+  "tracks": {
+    "gribx": {
+      "title": "Track A — GRIB Codec, Metadata & Partial-Access Stack (gribx)",
+      "badge": "[gribx]",
+      "scope": "public",
+      "description": "Direct upstream references for gribx GRIB1/GRIB2 decoding/encoding, packing templates, CCSDS/AEC, partial-message jumping, definitions, and xarray/cfgrib engine compatibility."
+    },
+    "downstream-postproc": {
+      "title": "Track B — Atmospheric Post-Processing, Regridding & Spectral Stack (Downstream / Private)",
+      "badge": "[downstream-postproc]",
+      "scope": "private-anonymized",
+      "description": "Upstream ECMWF atmospheric post-processing, regridding, grid geometry, and spectral transform algorithms tracked for an internal private downstream engine (repository identity intentionally redacted)."
+    }
+  },
+  "repositories": [
+    {
+      "repo": "ecmwf/eccodes",
+      "track": "gribx",
+      "default_branch": "develop",
+      "baseline_sha": "f1783f11cc9efdf4b3c5d613bf3e92df2669c1ff",
+      "baseline_date": "2026-12-02T21:16:19Z",
+      "baseline_release": "2.50.0",
+      "baseline_tag": "2.50.2",
+      "version_file": "VERSION",
+      "baseline_version_file": "2.50.2",
+      "tag_pattern": "^\\d{1,3}\\.\\d+\\.\\d+$",
+      "watch_paths": [
+        "definitions/grib2",
+        "src/eccodes"
+      ],
+      "keywords": [
+        "grib2",
+        "ccsds",
+        "aec",
+        "jpeg",
+        "png",
+        "healpix",
+        "packing",
+        "simple",
+        "complex",
+        "second_order",
+        "grid",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    },
+    {
+      "repo": "ecmwf/cfgrib",
+      "track": "gribx",
+      "default_branch": "master",
+      "baseline_sha": "781054d49b1496000e26428349502c50ab37325f",
+      "baseline_date": "2026-12-02T21:00:40Z",
+      "baseline_release": "0.9.14.0",
+      "baseline_tag": "0.9.15.1",
+      "version_file": null,
+      "baseline_version_file": null,
+      "tag_pattern": "^\\d{1,3}\\.\\d+\\.\\d+(?:\\.\\d+)?$",
+      "watch_paths": [
+        "cfgrib"
+      ],
+      "keywords": [
+        "grib2",
+        "index",
+        "healpix",
+        "xarray",
+        "decode",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    },
+    {
+      "repo": "MathisRosenhauer/libaec",
+      "track": "gribx",
+      "default_branch": "main",
+      "baseline_sha": "41eeb90c6a03438df04505cd8a3876fbfae44002",
+      "baseline_date": "2026-11-19T13:20:47Z",
+      "baseline_release": "v1.1.8",
+      "baseline_tag": "v1.1.8",
+      "version_file": null,
+      "baseline_version_file": null,
+      "tag_pattern": "^v?\\d{1,3}\\.\\d+\\.\\d+$",
+      "watch_paths": [
+        "src"
+      ],
+      "keywords": [
+        "ccsds",
+        "aec",
+        "decode",
+        "encode",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    },
+    {
+      "repo": "ecmwf/gribjump",
+      "track": "gribx",
+      "note": "Pre-1.0 (0.14.x) fast-evolving upstream reference for partial-message jumping and remote extraction.",
+      "default_branch": "develop",
+      "baseline_sha": "a0b7c5f6b56ada949a0993b54641d2e08664d294",
+      "baseline_date": "2026-12-02T21:16:08Z",
+      "baseline_release": "0.14.1",
+      "baseline_tag": "0.14.1",
+      "version_file": "VERSION",
+      "baseline_version_file": "0.14.0",
+      "tag_pattern": "^\\d{1,3}\\.\\d+\\.\\d+$",
+      "watch_paths": [
+        "src/gribjump/compression",
+        "src/gribjump/jumper",
+        "src/gribjump/info",
+        "src/gribjump/remote"
+      ],
+      "keywords": [
+        "ccsds",
+        "aec",
+        "simple",
+        "complex",
+        "jump",
+        "jumper",
+        "range",
+        "interval",
+        "bitmap",
+        "missing",
+        "remote",
+        "grib2",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    },
+    {
+      "repo": "ecmwf-ifs/openifs",
+      "track": "downstream-postproc",
+      "default_branch": "main",
+      "baseline_sha": "60b955f06c73975bb7e60e8b82ead5be81c08d31",
+      "baseline_date": "2026-12-01T10:23:32Z",
+      "baseline_release": null,
+      "baseline_tag": "openifs-48r1.1_20261116",
+      "version_file": null,
+      "baseline_version_file": null,
+      "tag_pattern": "^openifs-\\d+r\\d+(?:\\.\\d+)*(?:_\\d{8})?$",
+      "watch_paths": [
+        "ifs-source/arpifs/fullpos",
+        "ifs-source/arpifs/pp_obs",
+        "ifs-source/arpifs/interpol",
+        "ifs-source/arpifs/adiab"
+      ],
+      "keywords": [
+        "fullpos",
+        "cape",
+        "cin",
+        "apache",
+        "pp2dint",
+        "fpmodprec",
+        "fpsaturcap",
+        "gpept",
+        "gpiet",
+        "ctvtot",
+        "tropopause",
+        "srh",
+        "weno",
+        "cubic",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    },
+    {
+      "repo": "ecmwf-ifs/ectrans",
+      "track": "downstream-postproc",
+      "default_branch": "develop",
+      "baseline_sha": "cffe9fe743fc2c760904d9bb09dbddeaa33f184b",
+      "baseline_date": "2026-12-02T15:40:40Z",
+      "baseline_release": "2.2.0",
+      "baseline_tag": "2.2.0",
+      "version_file": "VERSION",
+      "baseline_version_file": "2.2.0",
+      "tag_pattern": "^\\d{1,3}\\.\\d+\\.\\d+$",
+      "watch_paths": [
+        "src/trans",
+        "src/etrans"
+      ],
+      "keywords": [
+        "etrans",
+        "evdtuv",
+        "euvtvd",
+        "espnsde",
+        "legendre",
+        "fft",
+        "healpix",
+        "gaussian",
+        "spectral",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    },
+    {
+      "repo": "ecmwf/mir",
+      "track": "downstream-postproc",
+      "default_branch": "develop",
+      "baseline_sha": "a6aa934934a757a03e3399b8593a24598466e7d5",
+      "baseline_date": "2026-11-30T14:00:01Z",
+      "baseline_release": null,
+      "baseline_tag": "1.30.2",
+      "version_file": "VERSION",
+      "baseline_version_file": "1.30.2",
+      "tag_pattern": "^\\d{1,3}\\.\\d+\\.\\d+$",
+      "watch_paths": [
+        "src/mir/method/gridbox",
+        "src/mir/method/HEALPixMethod.cc",
+        "src/mir/util/GridBox.cc",
+        "src/mir/util/GridBox.h",
+        "src/mir/method/voronoi",
+        "src/mir/method/knn",
+        "src/mir/method/fe"
+      ],
+      "keywords": [
+        "gridbox",
+        "healpix",
+        "conservative",
+        "voronoi",
+        "knn",
+        "restructure",
+        "gaussian",
+        "polar",
+        "missing",
+        "MIR-",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    },
+    {
+      "repo": "ecmwf/eckit",
+      "track": "downstream-postproc",
+      "cross_track_note": "HEALPix grid geometry is also cross-checked for gribx template 3.150.",
+      "default_branch": "develop",
+      "baseline_sha": "83b5f9b2fa7c330f0192ec710361519a81277a88",
+      "baseline_date": "2026-11-27T14:49:55Z",
+      "baseline_release": null,
+      "baseline_tag": "2.5.0",
+      "version_file": "VERSION",
+      "baseline_version_file": "2.5.0",
+      "tag_pattern": "^\\d{1,3}\\.\\d+\\.\\d+$",
+      "watch_paths": [
+        "src/eckit/geo/grid/reduced/HEALPix.cc",
+        "src/eckit/geo/order/HEALPix.cc"
+      ],
+      "keywords": [
+        "healpix",
+        "geo",
+        "gaussian",
+        "ring",
+        "nested",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    },
+    {
+      "repo": "ecmwf/atlas",
+      "track": "downstream-postproc",
+      "cross_track_note": "HEALPix grid metadata is also cross-checked for gribx template 3.150.",
+      "default_branch": "develop",
+      "baseline_sha": "79397f61eae25402950a1308af5cabf8f1c0971b",
+      "baseline_date": "2026-12-02T21:15:28Z",
+      "baseline_release": "0.47.0",
+      "baseline_tag": "0.47.0",
+      "version_file": "VERSION",
+      "baseline_version_file": "0.47.0",
+      "tag_pattern": "^\\d{1,3}\\.\\d+\\.\\d+$",
+      "watch_paths": [
+        "src/atlas/grid/detail/grid/Healpix.cc",
+        "src/atlas/interpolation"
+      ],
+      "keywords": [
+        "healpix",
+        "interpolation",
+        "conservative",
+        "gaussian",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    },
+    {
+      "repo": "ecmwf/earthkit-meteo",
+      "track": "downstream-postproc",
+      "default_branch": "develop",
+      "baseline_sha": "0d433a56b25d7d08550b6642198922b1da318c77",
+      "baseline_date": "2026-12-02T15:20:10Z",
+      "baseline_release": "1.3.0",
+      "baseline_tag": "1.3.0",
+      "version_file": null,
+      "baseline_version_file": null,
+      "tag_pattern": "^\\d{1,3}\\.\\d+\\.\\d+$",
+      "watch_paths": [
+        "src/earthkit/meteo"
+      ],
+      "keywords": [
+        "thermo",
+        "cape",
+        "vertical",
+        "wind",
+        "extreme",
+        "efi",
+        "sot",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    }
+  ]
+}
