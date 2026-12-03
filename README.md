@@ -41,7 +41,7 @@
 
 - **Zero `libeccodes` runtime**: Self-contained wheel with embedded WMO parameter tables; depends only on `numpy` and `xarray`.
 - **Zero `.idx` sidecars**: Scans GRIB1/GRIB2 headers directly in memory with lock-free multi-threaded decoding.
-- **Read & write in pure Rust**: Drop-in `xr.open_dataset(..., engine="gribx")`, multi-grid `gribx.open_datasets`, and native GRIB2 export via `gribx.to_grib`.
+- **Read & write in pure Rust**: Drop-in `xr.open_dataset(..., engine="gribx")`, `gribx.open_file`, multi-grid `gribx.open_datasets`, and native GRIB2 export via `gribx.to_grib`.
 - **Bit-exact & low peak RSS**: Verified `max_abs = 0.0` across multi-GiB archives with optional `pip install "gribx[eccodes]"` fallback for >24-bit JPEG2000.
 
 ---
@@ -90,15 +90,29 @@ ds = xr.open_dataset(
 
 # Multi-grid split across mixed grid types and vertical coordinates
 datasets = gribx.open_datasets("multi_grid.grib")
+
+# cfgrib-compatible hypercube reader
+hc = gribx.open_file("forecast_levels.grib")
 ```
 
-### Write GRIB2 (`gribx.to_grib`)
+### Write GRIB1 & GRIB2 (`gribx.to_grib`)
 
 ```python
 import gribx
 
-# Pure-Rust GRIB2 encoding (packing: "simple", "ieee", or "png")
-gribx.to_grib(ds, "output.grib2", packing="simple", bits_per_value=16)
+# Pure-Rust GRIB2 encoding: simple, complex, complex_spatial, ieee, png, ccsds, log_simple, run_length
+gribx.to_grib(ds, "output.grib2", packing="ccsds", bits_per_value=16)
+
+# Bundle compatible fields into multi-submessage GRIB2 or write GRIB Edition 1 directly
+gribx.to_grib(ds, "bundled.grib2", packing="complex_spatial", bundle_submessages=True)
+gribx.to_grib(ds, "legacy.grib1", edition=1, bits_per_value=16)
+
+# Also supports cfgrib-style grib_keys passthrough (explicit kwargs take precedence)
+gribx.to_grib(
+    ds,
+    "output_spd.grib2",
+    grib_keys={"packingType": "grid_complex_spatial_differencing", "bitsPerValue": 16},
+)
 ```
 
 For full API reference, low-level batch decoding, and custom table overlays, see the [Documentation on Read the Docs](https://gribx.readthedocs.io/en/latest/).
@@ -119,10 +133,10 @@ For full API reference, low-level batch decoding, and custom table overlays, see
 
 | Category | Coverage |
 | :--- | :--- |
-| **GRIB1 Read** | `grid_simple`, `grid_ieee`, all 4 `grid_second_order*` variants, `spectral_simple`, `spectral_complex` |
-| **GRIB2 Read** | `5.0` Simple, `5.2` Complex, `5.3` Spatial Diff, `5.4` IEEE, `5.40` JPEG2000 (`<=24b`), `5.41` PNG, `5.42` CCSDS/AEC, `5.50`/`5.51` Spectral |
-| **GRIB2 Write** | `simple`, `ieee`, and `png` packing via `gribx.to_grib` / `encode_grib2` |
-| **Projections** | `regular_ll`, `reduced_ll`, `regular_gg`, `reduced_gg`, `rotated_*`, `lambert`, `mercator`, `polar_stereographic`, `sh` |
+| **GRIB1 Read & Write** | Read `grid_simple`, `grid_simple_matrix`, `grid_ieee`, 4× `grid_second_order*`, `spectral_simple`, `spectral_complex`; Write GRIB1 (`edition=1`) |
+| **GRIB2 Read** | `5.0` Simple, `5.2`/`5.3` Complex/SPD, `5.4` IEEE, `5.40` JPEG2000 (`<=24b`), `5.41` PNG, `5.42` CCSDS/AEC, `5.50`/`5.51` Spectral, `5.61` Log, `5.200` RLE |
+| **GRIB2 Write** | `simple` (`5.0`), `complex`/`complex_spatial` (`5.2`/`5.3`), `ieee` (`5.4`), `png` (`5.41`), `ccsds` (`5.42`), `spectral_simple`/`spectral_complex` (`5.50`/`5.51`), `log_simple` (`5.61`), `run_length` (`5.200`), submessage bundling (`bundle_submessages=True`), PDTs `4.0`–`4.48` & `4.32`–`4.34` read |
+| **Projections** | `regular_ll`, `reduced_ll`, `regular_gg`, `reduced_gg`, `rotated_*`, `stretched_*`, `lambert`, `laea` (`3.140`), `albers` (`3.31`), `mercator`, `transverse_mercator` (`3.12`), `polar_stereographic`, `space_view` (`3.90`), `healpix` (`3.150`), `unstructured_grid` (`3.101`), `sh` |
 
 ---
 

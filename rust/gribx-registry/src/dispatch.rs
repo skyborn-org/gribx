@@ -1243,6 +1243,23 @@ mod tests {
         let r = resolve_grib2(&reg, &f);
         assert_eq!(r.short_name, "custom2t");
 
+        let custom_spec = reg
+            .lookup_grib2_param(Some("custom2t"), None, Some("heightAboveGround"))
+            .expect("overlay reverse lookup should succeed");
+        assert_eq!(
+            (
+                custom_spec.discipline,
+                custom_spec.parameter_category,
+                custom_spec.parameter_number
+            ),
+            (0, 0, 0)
+        );
+        // Embedded fallback still works when overlay does not define the variable.
+        let std_spec = reg
+            .lookup_grib2_param(Some("tp"), None, Some("surface"))
+            .expect("embedded fallback lookup should succeed");
+        assert_eq!((std_spec.discipline, std_spec.parameter_category), (0, 1));
+
         fs::remove_dir_all(&base_dir).ok();
     }
 

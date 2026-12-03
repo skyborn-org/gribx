@@ -44,10 +44,10 @@
       'hl.c3Desc': 'Verified max_abs = 0.0 across multi-grid archives, compressed templates, and spherical harmonics.',
       'hl.c4Title': 'Low Peak Memory',
       'hl.c4Desc': 'Streams multi-GiB batches directly into preallocated NumPy buffers with minimal memory overhead.',
-      'hl.c5Title': 'Native GRIB2 Writing',
-      'hl.c5Desc': 'Write xarray datasets and NumPy arrays directly to GRIB2 via gribx.to_grib with simple, IEEE, or PNG packing.',
+      'hl.c5Title': 'Native GRIB1 &amp; GRIB2 Writing',
+      'hl.c5Desc': 'Write xarray datasets and NumPy arrays to GRIB1/GRIB2 via gribx.to_grib with simple, complex/SPD, IEEE, PNG, CCSDS/AEC, spectral, log, or run-length packing, plus submessage bundling.',
       'hl.c6Title': 'Drop-In xarray Engine',
-      'hl.c6Desc': 'Works out of the box with xr.open_dataset(..., engine="gribx") and multi-grid gribx.open_datasets.',
+      'hl.c6Desc': 'Works out of the box with xr.open_dataset(..., engine="gribx"), gribx.open_file, and multi-grid gribx.open_datasets.',
       'eye.benchmarks': '03 / BENCHMARKS',
       'eye.benchmarksMeta': 'BIT-EXACT · MAX_ABS = 0.0 · 26 THREADS',
       'bench.title': '38× faster. <span class="accent">Lower RSS.</span>',
@@ -115,10 +115,10 @@
       'hl.c3Desc': '在多网格归档、压缩打包与球谐系数模板上验证 max_abs = 0.0。',
       'hl.c4Title': '低内存峰值控制',
       'hl.c4Desc': '分波前直接解码写入预分配 NumPy 缓冲区，内存占用显著低于传统方案。',
-      'hl.c5Title': '原生 GRIB2 写出',
-      'hl.c5Desc': '通过 gribx.to_grib 直接将 xarray 数据集和 NumPy 数组写出为 GRIB2（支持 simple/ieee/png）。',
+      'hl.c5Title': '原生 GRIB1 &amp; GRIB2 写出',
+      'hl.c5Desc': '通过 gribx.to_grib 直接将 xarray 数据集和 NumPy 数组写出为 GRIB1/GRIB2（支持 simple、complex/SPD、IEEE、PNG、CCSDS/AEC、谱空间、对数与游程编码及子报文打包）。',
       'hl.c6Title': '即插即用 xarray 引擎',
-      'hl.c6Desc': '无缝兼容 xr.open_dataset(..., engine="gribx") 与多网格 gribx.open_datasets。',
+      'hl.c6Desc': '无缝兼容 xr.open_dataset(..., engine="gribx")、gribx.open_file 与多网格 gribx.open_datasets。',
       'eye.benchmarks': '03 / 性能基准',
       'eye.benchmarksMeta': '比特对齐 · MAX_ABS = 0.0 · 26 线程',
       'bench.title': '提速 38 倍，<span class="accent">内存更低。</span>',
@@ -181,6 +181,9 @@
       code: [
         'import gribx',
         '',
+        '# cfgrib-compatible hypercube reader',
+        'hc = gribx.open_file("forecast_levels.grib")',
+        '',
         '# Split mixed grid types and level coordinates into clean datasets',
         'datasets = gribx.open_datasets("multi_grid.grib")',
         'for ds in datasets:',
@@ -196,16 +199,22 @@
         '',
         'ds = xr.open_dataset("forecast_levels.grib", engine="gribx")',
         '',
-        '# Pure-Rust GRIB2 writer: supports simple, ieee, and png packing',
+        '# Pure-Rust GRIB2: simple, complex, complex_spatial, ieee, png, ccsds, log_simple, run_length',
+        'gribx.to_grib(ds, "output.grib2", packing="ccsds", bits_per_value=16)',
+        '',
+        '# Bundle compatible submessages or write GRIB Edition 1 directly',
+        'gribx.to_grib(ds, "bundled.grib2", bundle_submessages=True)',
+        'gribx.to_grib(ds, "legacy.grib1", edition=1)',
+        '',
+        '# Also supports cfgrib-style grib_keys packingType passthrough',
         'gribx.to_grib(',
         '    ds,',
-        '    "output.grib2",',
-        '    packing="simple",',
-        '    bits_per_value=16,',
+        '    "output_spd.grib2",',
+        '    grib_keys={"packingType": "grid_complex_spatial_differencing"},',
         ')'
       ].join('\n'),
-      footEn: 'Encodes xarray Datasets or DataArrays to standard WMO GRIB2 with zero C library calls.',
-      footZh: '无需调用任何 C 库，直接将 xarray Dataset 或 DataArray 编码写出为标准 WMO GRIB2 文件。'
+      footEn: 'Encodes xarray Datasets or DataArrays to standard WMO GRIB1/GRIB2 (including 5.2/5.3 Complex/SPD, 5.42 CCSDS, 5.61 Log, 5.200 RLE, and submessage bundling) with zero C library calls.',
+      footZh: '无需调用任何 C 库，直接将 xarray Dataset 或 DataArray 编码写出为标准 WMO GRIB1/GRIB2（含 5.2/5.3 复杂/空间差分、5.42 CCSDS、5.61 对数、5.200 游程编码与子报文打包）。'
     },
     batch: {
       code: [
@@ -271,7 +280,7 @@
             return '<span class="syn-str">' + m + '</span>';
           })
           .replace(/\b(import|from|as|for|in|if|True|False|None)\b/g, '<span class="syn-kw">$1</span>')
-          .replace(/\b(open_dataset|open_datasets|to_grib|GribIndex|open|metadata|decode_batch|load|print|enumerate)\b/g, '<span class="syn-fn">$1</span>');
+          .replace(/\b(open_dataset|open_datasets|open_file|to_grib|GribIndex|open|metadata|decode_batch|load|print|enumerate)\b/g, '<span class="syn-fn">$1</span>');
 
         if (cmtPart) {
           html += '<span class="syn-cmt">' + escapeHtml(cmtPart) + '</span>';

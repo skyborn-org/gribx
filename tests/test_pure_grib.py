@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import struct
 import sys
 
@@ -361,3 +362,82 @@ def test_grib_index_lru_cache_and_invalidation(tmp_path, monkeypatch):
         assert not any(p.name.endswith(".idx") for p in tmp_path.iterdir())
     finally:
         gribx.clear_index_cache()
+
+
+def test_in_memory_bytes_bytesio_stream_and_open_fieldset():
+    msg_a = _build_grib1_regular_ll(b"\x00\x01\x02\x03", hour=0, level=850)
+    msg_b = _build_grib1_regular_ll(b"\x04\x05\x06\x07", hour=0, level=500)
+    raw = msg_a + msg_b
+
+    ep = gribx.GribxBackendEntrypoint()
+    assert ep.guess_can_open(raw)
+    assert ep.guess_can_open(bytearray(raw))
+    assert ep.guess_can_open(memoryview(raw))
+    bio_probe = io.BytesIO(raw)
+    assert ep.guess_can_open(bio_probe)
+    assert bio_probe.tell() == 0
+    assert not ep.guess_can_open(b"NOT_GRIB")
+
+    class _Stream:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        def read(self) -> bytes:
+            return self._data
+
+    for source in (raw, bytearray(raw), memoryview(raw), io.BytesIO(raw), _Stream(raw)):
+        ds = xr.open_dataset(source, engine="gribx").load()
+        assert ds["t"].shape == (2, 2, 2)
+        assert set(ds["isobaricInhPa"].to_numpy().tolist()) == {500.0, 850.0}
+
+    dss = gribx.open_datasets(io.BytesIO(raw))
+    assert len(dss) == 1
+    assert dss[0]["t"].shape == (2, 2, 2)
+
+    ds_top = gribx.open_dataset(raw)
+    assert ds_top["t"].shape == (2, 2, 2)
+
+    hc = gribx.open_file(io.BytesIO(raw))
+    assert "t" in hc.variables
+    np.testing.assert_allclose(
+        hc.variables["t"].data[:, :, :],
+        [[[100.0, 101.0], [102.0, 103.0]], [[104.0, 105.0], [106.0, 107.0]]],
+        atol=0.0,
+    )
+
+    # open_fieldset with mapping of bytes, iterable of bytes, and field dicts
+    hc_map = gribx.open_fieldset({"m850": msg_a, "m500": msg_b})
+    assert hc_map.variables["t"].data.shape == (2, 2, 2)
+
+    hc_iter = gribx.open_fieldset([msg_a, msg_b], filter_by_keys={"level": 500})
+    assert hc_iter.variables["t"].data.shape == (2, 2)
+    np.testing.assert_allclose(
+        hc_iter.variables["t"].data[:, :],
+        [[104.0, 105.0], [106.0, 107.0]],
+        atol=0.0,
+    )
+
+    arr0 = np.array([[270.0, 271.0], [272.0, 273.0]], dtype=np.float64)
+    arr1 = np.array([[280.0, 281.0], [282.0, 283.0]], dtype=np.float64)
+    base_keys = dict(
+        shortName="t",
+        typeOfLevel="isobaricInhPa",
+        gridType="regular_ll",
+        latitudeOfFirstGridPointInDegrees=20.0,
+        latitudeOfLastGridPointInDegrees=10.0,
+        longitudeOfFirstGridPointInDegrees=0.0,
+        longitudeOfLastGridPointInDegrees=10.0,
+        iDirectionIncrementInDegrees=10.0,
+        jDirectionIncrementInDegrees=10.0,
+        packing="ieee",
+        precision=2,
+    )
+    hc_dicts = gribx.open_fieldset(
+        [
+            {"values": arr0, "level": 850, **base_keys},
+            {"values": arr1, "level": 500, **base_keys},
+        ]
+    )
+    assert hc_dicts.variables["t"].data.shape == (2, 2, 2)
+    np.testing.assert_allclose(hc_dicts.variables["t"].data[0, :, :], arr0, atol=0.0)
+    np.testing.assert_allclose(hc_dicts.variables["t"].data[1, :, :], arr1, atol=0.0)

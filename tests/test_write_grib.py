@@ -53,11 +53,18 @@ def test_lookup_grib2_param_standard_vars():
     [
         ("simple", {"bits_per_value": 16}, 1e-2),
         ("simple", {"bits_per_value": 24}, 1e-5),
+        ("complex", {"bits_per_value": 16}, 1e-2),
+        ("complex_spatial", {"bits_per_value": 16}, 1e-2),
+        ("complex_spatial_1", {"bits_per_value": 16}, 1e-2),
+        ("complex_spatial", {"bits_per_value": 24}, 1e-5),
         ("ieee", {"precision": 1}, 1e-5),
         ("ieee", {"precision": 2}, 0.0),
         ("png", {"bits_per_value": 8}, 0.25),
         ("png", {"bits_per_value": 16}, 1e-2),
         ("png", {"bits_per_value": 24}, 1e-5),
+        ("ccsds", {"bits_per_value": 12}, 2e-2),
+        ("ccsds", {"bits_per_value": 16}, 1e-2),
+        ("ccsds", {"bits_per_value": 24}, 1e-5),
     ],
 )
 def test_roundtrip_all_packings_pure(tmp_path, packing, kwargs, atol):
@@ -84,7 +91,8 @@ def test_roundtrip_all_packings_pure(tmp_path, packing, kwargs, atol):
     np.testing.assert_allclose(ds_back["longitude"].values, lons, atol=1e-6)
 
 
-def test_roundtrip_nan_bitmap_constant_and_all_nan(tmp_path):
+@pytest.mark.parametrize("packing", ["simple", "ccsds", "complex", "complex_spatial", "complex_spatial_1"])
+def test_roundtrip_nan_bitmap_constant_and_all_nan(tmp_path, packing):
     lats = np.array([30.0, 20.0, 10.0])
     lons = np.array([10.0, 20.0, 30.0, 40.0])
 
@@ -109,8 +117,8 @@ def test_roundtrip_nan_bitmap_constant_and_all_nan(tmp_path):
             "v": _make_latlon_da("v", lats=lats, lons=lons, data=arr_all_nan),
         }
     )
-    out = tmp_path / "special_fields.grib2"
-    gribx.to_grib(ds, out, no_warn=True, packing="simple", bits_per_value=16)
+    out = tmp_path / f"special_fields_{packing}.grib2"
+    gribx.to_grib(ds, out, no_warn=True, packing=packing, bits_per_value=16)
 
     ds_back = xr.open_dataset(out, engine="gribx").load()
     np.testing.assert_array_equal(np.isnan(ds_back["t"].values), np.isnan(arr_nan))
@@ -325,9 +333,13 @@ def test_encode_grib2_convenience_and_errors(tmp_path):
     "packing,kwargs,atol",
     [
         ("simple", {"bits_per_value": 16}, 1e-2),
+        ("complex", {"bits_per_value": 16}, 1e-2),
+        ("complex_spatial", {"bits_per_value": 16}, 1e-2),
+        ("complex_spatial_1", {"bits_per_value": 16}, 1e-2),
         ("ieee", {"precision": 1}, 5e-5),
         ("ieee", {"precision": 2}, 5e-5),
         ("png", {"bits_per_value": 16}, 1e-2),
+        ("ccsds", {"bits_per_value": 16}, 1e-2),
     ],
 )
 def test_oracle_eccodes_and_cfgrib_cross_read(tmp_path, packing, kwargs, atol):
@@ -496,9 +508,13 @@ def test_oracle_reduced_gg_hybrid_ensemble_accum(tmp_path):
     "packing,kwargs,atol",
     [
         ("simple", {"bits_per_value": 16}, 1e-2),
+        ("complex", {"bits_per_value": 16}, 1e-2),
+        ("complex_spatial", {"bits_per_value": 16}, 1e-2),
+        ("complex_spatial_1", {"bits_per_value": 16}, 1e-2),
         ("ieee", {"precision": 1}, 0.0),
         ("ieee", {"precision": 2}, 0.0),
         ("png", {"bits_per_value": 16}, 1e-2),
+        ("ccsds", {"bits_per_value": 16}, 1e-2),
     ],
 )
 def test_float32_zero_copy_views_and_endianness(tmp_path, packing, kwargs, atol):
@@ -606,4 +622,319 @@ def test_wavefront_many_messages_float32(tmp_path):
     ds = xr.open_dataset(out, engine="gribx").load()
     assert ds["t"].shape == (110, 25, 37)
     np.testing.assert_allclose(ds["t"].values, data, atol=0.0)
+
+
+def test_compressed_packings_size_reduction_and_metadata(tmp_path):
+    lats = np.linspace(89.0, -89.0, 91, dtype=np.float64)
+    lons = np.linspace(0.0, 358.0, 180, dtype=np.float64)
+    lon2d, lat2d = np.meshgrid(np.radians(lons), np.radians(lats))
+    field = (
+        5400.0
+        + 350.0 * np.sin(lat2d)
+        + 80.0 * np.cos(2.0 * lon2d) * (np.sin(lat2d) ** 2)
+        + 15.0 * np.sin(lat2d + lon2d)
+    )
+    da = _make_latlon_da("z", lats=lats, lons=lons, data=field)
+
+    sizes: dict[str, int] = {}
+    expected_packing_types = {
+        "simple": "grid_simple",
+        "ccsds": "grid_ccsds",
+        "complex": "grid_complex",
+        "complex_spatial_1": "grid_complex_spatial_differencing",
+        "complex_spatial": "grid_complex_spatial_differencing",
+    }
+    for packing, expected_pt in expected_packing_types.items():
+        out = tmp_path / f"smooth_{packing}.grib2"
+        gribx.to_grib(da, out, no_warn=True, packing=packing, bits_per_value=16)
+        sizes[packing] = out.stat().st_size
+
+        idx = gribx.GribIndex.open(str(out))
+        assert idx.meta_one(0)["packingType"] == expected_pt
+        dec = idx.decode_one(0, dtype="float64").reshape(field.shape)
+        np.testing.assert_allclose(dec, field, rtol=0.0, atol=0.02)
+
+    assert sizes["ccsds"] < sizes["simple"]
+    assert sizes["complex"] < sizes["simple"]
+    assert sizes["complex_spatial_1"] < sizes["complex"]
+    assert sizes["complex_spatial"] < sizes["complex_spatial_1"]
+    assert sizes["complex_spatial"] * 2 < sizes["simple"]
+
+
+def test_grib_keys_packing_passthrough_precedence_and_open_file(tmp_path):
+    lats = np.linspace(50.0, 10.0, 6)
+    lons = np.linspace(0.0, 50.0, 6)
+    arr = np.linspace(250.0, 300.0, 36, dtype=np.float64).reshape(6, 6)
+    da = _make_latlon_da("t", lats=lats, lons=lons, data=arr)
+
+    # 1. grib_keys passthrough (cfgrib compatibility)
+    out_ccsds = tmp_path / "grib_keys_ccsds.grib2"
+    gribx.to_grib(
+        da,
+        out_ccsds,
+        no_warn=True,
+        grib_keys={"packingType": "grid_ccsds", "bitsPerValue": 12},
+    )
+    meta_ccsds = gribx.GribIndex.open(str(out_ccsds)).meta_one(0)
+    assert meta_ccsds["packingType"] == "grid_ccsds"
+    assert meta_ccsds["bitsPerValue"] == 12
+
+    # 2. Explicit kwargs override grib_keys
+    out_override = tmp_path / "grib_keys_override.grib2"
+    gribx.to_grib(
+        da,
+        out_override,
+        no_warn=True,
+        grib_keys={"packingType": "grid_ccsds", "bitsPerValue": 12},
+        packing="simple",
+    )
+    meta_override = gribx.GribIndex.open(str(out_override)).meta_one(0)
+    assert meta_override["packingType"] == "grid_simple"
+    assert meta_override["bitsPerValue"] == 12
+
+    # 3. Re-writing an opened grid_ccsds Dataset without explicit packing defaults to simple
+    ds_opened = xr.open_dataset(
+        out_ccsds,
+        engine="gribx",
+        backend_kwargs={"read_keys": ["packingType", "bitsPerValue"]},
+    ).load()
+    assert ds_opened["t"].attrs["GRIB_packingType"] == "grid_ccsds"
+    assert ds_opened["t"].attrs["GRIB_bitsPerValue"] == 12
+    out_default = tmp_path / "rewritten_default.grib2"
+    gribx.to_grib(ds_opened, out_default, no_warn=True)
+    meta_default = gribx.GribIndex.open(str(out_default)).meta_one(0)
+    assert meta_default["packingType"] == "grid_simple"
+    assert meta_default["bitsPerValue"] == 16
+
+    # 4. encode_grib2 honors packingType / bitsPerValue and explicit packing precedence
+    arr_nl = 250.0 + 30.0 * np.sin(np.linspace(0.0, 6.0, 36)).reshape(6, 6)
+    raw_spd_8 = gribx.encode_grib2(
+        arr_nl,
+        shortName="t",
+        typeOfLevel="surface",
+        level=0,
+        gridType="regular_ll",
+        latitudeOfFirstGridPointInDegrees=50.0,
+        latitudeOfLastGridPointInDegrees=10.0,
+        longitudeOfFirstGridPointInDegrees=0.0,
+        longitudeOfLastGridPointInDegrees=50.0,
+        iDirectionIncrementInDegrees=10.0,
+        jDirectionIncrementInDegrees=8.0,
+        packingType="grid_complex_spatial_differencing",
+        bitsPerValue=8,
+    )
+    raw_spd_16 = gribx.encode_grib2(
+        arr_nl,
+        shortName="t",
+        typeOfLevel="surface",
+        level=0,
+        gridType="regular_ll",
+        latitudeOfFirstGridPointInDegrees=50.0,
+        latitudeOfLastGridPointInDegrees=10.0,
+        longitudeOfFirstGridPointInDegrees=0.0,
+        longitudeOfLastGridPointInDegrees=50.0,
+        iDirectionIncrementInDegrees=10.0,
+        jDirectionIncrementInDegrees=8.0,
+        packingType="grid_complex_spatial_differencing",
+        bitsPerValue=16,
+    )
+    idx_spd_8 = gribx.GribIndex.from_bytes(raw_spd_8)
+    idx_spd_16 = gribx.GribIndex.from_bytes(raw_spd_16)
+    assert idx_spd_8.meta_one(0)["packingType"] == "grid_complex_spatial_differencing"
+    assert idx_spd_16.meta_one(0)["packingType"] == "grid_complex_spatial_differencing"
+    err_8 = float(np.max(np.abs(idx_spd_8.decode_one(0, dtype="float64").reshape(6, 6) - arr_nl)))
+    err_16 = float(np.max(np.abs(idx_spd_16.decode_one(0, dtype="float64").reshape(6, 6) - arr_nl)))
+    assert err_16 < 1e-2 < err_8
+
+    raw_prec = gribx.encode_grib2(
+        arr,
+        shortName="t",
+        typeOfLevel="surface",
+        level=0,
+        gridType="regular_ll",
+        latitudeOfFirstGridPointInDegrees=50.0,
+        latitudeOfLastGridPointInDegrees=10.0,
+        longitudeOfFirstGridPointInDegrees=0.0,
+        longitudeOfLastGridPointInDegrees=50.0,
+        iDirectionIncrementInDegrees=10.0,
+        jDirectionIncrementInDegrees=8.0,
+        packing="simple",
+        packingType="grid_ccsds",
+        bits_per_value=14,
+        bitsPerValue=10,
+    )
+    meta_prec = gribx.GribIndex.from_bytes(raw_prec).meta_one(0)
+    assert meta_prec["packingType"] == "grid_simple"
+    assert meta_prec["bitsPerValue"] == 14
+
+    # 5. Top-level gribx.open_file compatibility
+    hc_ds = gribx.open_file(out_ccsds)
+    assert "t" in hc_ds.variables
+    np.testing.assert_allclose(hc_ds.variables["t"].data[:, :], arr, atol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "nside,ordering,packing",
+    [
+        (2, "ring", "simple"),
+        (2, "nested", "simple"),
+        (3, "ring", "ccsds"),
+        (4, "nested", "ccsds"),
+    ],
+)
+def test_healpix_roundtrip_and_eccodes_parity(tmp_path, nside, ordering, packing):
+    npts = 12 * nside * nside
+    vals = 260.0 + 30.0 * np.sin(np.linspace(0.0, 2.0 * np.pi, npts, dtype=np.float64))
+    # Omit Nside on DataArray to exercise automatic Nside inference
+    da = xr.DataArray(
+        vals,
+        dims=("values",),
+        attrs={
+            "GRIB_gridType": "healpix",
+            "GRIB_orderingConvention": ordering,
+            "GRIB_shortName": "t",
+            "GRIB_typeOfLevel": "surface",
+        },
+        name="t",
+    )
+    out = tmp_path / f"hp_{nside}_{ordering}_{packing}.grib2"
+    gribx.to_grib(da, out, no_warn=True, packing=packing, bits_per_value=16)
+
+    idx = gribx.GribIndex.open(str(out))
+    meta = idx.meta_one(0)
+    assert meta["gridType"] == "healpix"
+    assert meta["Nside"] == nside
+    assert meta["orderingConvention"] == ordering
+    assert meta["gridPointPosition"] == 4
+    assert meta["numberOfPoints"] == npts
+
+    ds_gx = xr.open_dataset(out, engine="gribx").load()
+    assert ds_gx["t"].dims == ("values",)
+    assert ds_gx["t"].attrs["GRIB_gridType"] == "healpix"
+    assert ds_gx["t"].attrs["GRIB_Nside"] == nside
+    assert ds_gx["t"].attrs["GRIB_orderingConvention"] == ordering
+    np.testing.assert_allclose(ds_gx["t"].values, vals, atol=1e-2)
+
+    eccodes = pytest.importorskip("eccodes")
+    with open(out, "rb") as fh:
+        gid = eccodes.codes_grib_new_from_file(fh)
+        assert gid is not None
+        try:
+            assert eccodes.codes_get(gid, "gridType") == "healpix"
+            assert eccodes.codes_get(gid, "Nside") == nside
+            assert eccodes.codes_get(gid, "orderingConvention") == ordering
+            assert eccodes.codes_get(gid, "gridPointPosition") == 4
+            ec_lats = eccodes.codes_get_array(gid, "latitudes")
+            ec_lons = eccodes.codes_get_array(gid, "longitudes")
+            ec_vals = eccodes.codes_get_values(gid)
+            np.testing.assert_allclose(ds_gx["latitude"].values, ec_lats, rtol=0.0, atol=1e-11)
+            np.testing.assert_allclose(ds_gx["longitude"].values, ec_lons, rtol=0.0, atol=1e-11)
+            np.testing.assert_allclose(ds_gx["t"].values, ec_vals, rtol=0.0, atol=5e-5)
+            ds_gx_64 = xr.open_dataset(
+                out, engine="gribx", backend_kwargs={"values_dtype": "float64"}
+            ).load()
+            np.testing.assert_allclose(ds_gx_64["t"].values, ec_vals, rtol=0.0, atol=1e-12)
+        finally:
+            eccodes.codes_release(gid)
+
+
+def test_custom_definitions_path_write_lookup(tmp_path):
+    defs_dir = tmp_path / "defs"
+    g2_local = defs_dir / "grib2" / "localConcepts" / "ecmf"
+    g2_local.mkdir(parents=True)
+    (g2_local / "shortName.def").write_text(
+        "'my_custom_idx' = {\n"
+        "    discipline = 0;\n"
+        "    parameterCategory = 192;\n"
+        "    parameterNumber = 77;\n"
+        "    typeOfFirstFixedSurface = 1;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (g2_local / "paramId.def").write_text(
+        "990077 = {\n"
+        "    discipline = 0;\n"
+        "    parameterCategory = 192;\n"
+        "    parameterNumber = 77;\n"
+        "    typeOfFirstFixedSurface = 1;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    spec = gribx.lookup_grib2_param(
+        short_name="my_custom_idx",
+        type_of_level="surface",
+        definitions_path=[str(defs_dir)],
+    )
+    assert spec == {"discipline": 0, "parameterCategory": 192, "parameterNumber": 77}
+    assert gribx.lookup_grib2_param(short_name="my_custom_idx") is None
+
+    lats = np.array([20.0, 10.0])
+    lons = np.array([0.0, 10.0])
+    vals = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64)
+    da = _make_latlon_da("my_custom_idx", lats=lats, lons=lons, data=vals)
+    out = tmp_path / "custom_defs.grib2"
+    gribx.to_grib(
+        da,
+        out,
+        no_warn=True,
+        grib_keys={"tablesVersion": 35},
+        definitions_path=[str(defs_dir)],
+        packing="ieee",
+        precision=2,
+    )
+
+    idx = gribx.GribIndex.open(str(out), definitions_path=[str(defs_dir)])
+    meta = idx.meta_one(0)
+    assert meta["shortName"] == "my_custom_idx"
+    assert meta["paramId"] == 990077
+    ds_back = xr.open_dataset(
+        out,
+        engine="gribx",
+        backend_kwargs={"definitions_path": [str(defs_dir)], "values_dtype": "float64"},
+    ).load()
+    assert "my_custom_idx" in ds_back
+    np.testing.assert_allclose(ds_back["my_custom_idx"].values, vals, atol=0.0)
+
+
+def test_jpeg_write_guard_and_eccodes_fallback(tmp_path):
+    da = _make_latlon_da("t")
+
+    with pytest.raises(gribx.UnsupportedPackingError, match="ccsds"):
+        gribx.to_grib(da, tmp_path / "no_fallback.grib2", no_warn=True, packing="jpeg")
+
+    with pytest.raises(gribx.UnsupportedPackingError, match="eccodes"):
+        gribx.encode_grib2(
+            np.ones((4, 5), dtype=np.float64),
+            shortName="t",
+            typeOfLevel="surface",
+            level=0,
+            gridType="regular_ll",
+            latitudeOfFirstGridPointInDegrees=20.0,
+            latitudeOfLastGridPointInDegrees=-10.0,
+            longitudeOfFirstGridPointInDegrees=0.0,
+            longitudeOfLastGridPointInDegrees=40.0,
+            iDirectionIncrementInDegrees=10.0,
+            jDirectionIncrementInDegrees=10.0,
+            packing="grid_jpeg",
+        )
+
+    pytest.importorskip("eccodes")
+    out_jpeg = tmp_path / "jpeg_fallback.grib2"
+    gribx.to_grib(
+        da,
+        out_jpeg,
+        no_warn=True,
+        packing="jpeg",
+        bits_per_value=16,
+        fallback="eccodes",
+    )
+    meta = gribx.GribIndex.open(str(out_jpeg)).meta_one(0)
+    assert meta["packingType"] == "grid_jpeg"
+    assert meta["bitsPerValue"] == 16
+
+    ds_gx = xr.open_dataset(out_jpeg, engine="gribx").load()
+    ds_cf = xr.open_dataset(out_jpeg, engine="cfgrib", backend_kwargs={"indexpath": ""}).load()
+    np.testing.assert_allclose(ds_gx["t"].values, da.values, atol=1e-2)
+    np.testing.assert_allclose(ds_gx["t"].values, ds_cf["t"].values, atol=1e-5)
 

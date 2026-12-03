@@ -1,7 +1,12 @@
-//! Pure-Rust GRIB Edition 2 encoder (`5.0` Simple, `5.4` IEEE Float, `5.41` PNG)
+//! Pure-Rust GRIB Edition 1 & Edition 2 encoders (`5.0` Simple, `5.2`/`5.3` Complex/SPD,
+//! `5.4` IEEE Float, `5.41` PNG, `5.42` CCSDS/AEC, `5.50`/`5.51` Spectral, `5.61` Log, `5.200` RLE)
 //! with WMO sign-magnitude integers, automatic Section 6 NaN bitmaps, template cloning,
 //! and Rayon-parallel batch encoding.
 
+pub mod ccsds;
+pub mod complex;
+pub mod extra_codecs;
+pub mod grib1;
 pub mod packing;
 pub mod sections;
 pub mod template;
@@ -12,6 +17,22 @@ use std::sync::mpsc;
 
 use rayon::prelude::*;
 
+pub use ccsds::{
+    append_ccsds_sections_5_6_7, encode_ccsds_aec, CCSDS_FLAG_DATA_3BYTE,
+    CCSDS_FLAG_DATA_PREPROCESS, CCSDS_FLAG_DATA_SIGNED, CCSDS_FLAG_MSB, CCSDS_FLAG_PAD_RSI,
+    CCSDS_FLAG_RESTRICTED, DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
+};
+pub use complex::append_complex_sections_5_6_7;
+pub use extra_codecs::{
+    append_log_simple_sections_5_6_7, append_run_length_sections_5_6_7,
+    append_spectral_complex_sections_5_6_7, append_spectral_simple_sections_5_6_7,
+};
+pub use grib1::{
+    bundle_grib2_messages, bundle_grib2_messages_slices, bundle_grib2_messages_to_writer,
+    encode_grib1_message, encode_ibm_f32, Grib1EncodeSpec,
+};
+
+use packing::append_grib2_sections_5_6_7_with_spectral;
 pub use packing::{
     append_grib2_sections_5_6_7, build_section6, encode_signed1, encode_signed2, encode_signed4,
     estimate_sections_5_6_7_len, pack_grib2_sections_5_6_7, BitWriter, InputValues, PackingSpec,
@@ -57,7 +78,11 @@ pub fn encode_grib2_message<'a>(
     out.extend_from_slice(&s1);
     out.extend_from_slice(&s3);
     out.extend_from_slice(&s4);
-    append_grib2_sections_5_6_7(&mut out, values, packing, ni, nj)?;
+    let spectral_trunc = match spec.grid {
+        GridSpec::SphericalHarmonics { j, k, m } => Some((j, k, m)),
+        _ => None,
+    };
+    append_grib2_sections_5_6_7_with_spectral(&mut out, values, packing, ni, nj, spectral_trunc)?;
     out.extend_from_slice(b"7777");
 
     let total_len = out.len() as u64;
@@ -119,7 +144,27 @@ pub fn encode_grib2_batch(jobs: &[EncodeJob<'_>]) -> Result<Vec<Vec<u8>>, Encode
     }
 }
 
-fn plan_wavefront_ranges(jobs: &[EncodeJob<'_>], wavefront_bytes: usize) -> Vec<Range<usize>> {
+/// One encoding job for [`encode_and_write_grib1_wavefront`].
+pub struct Grib1EncodeJob<'a> {
+    pub values: InputValues<'a>,
+    pub spec: &'a Grib1EncodeSpec,
+    pub bits_per_value: u8,
+    pub decimal_scale_factor: i16,
+}
+
+#[inline]
+fn estimate_grib1_job_output_bytes(job: &Grib1EncodeJob<'_>) -> usize {
+    256 + (job.values.len() * job.bits_per_value as usize).div_ceil(8)
+}
+
+fn plan_wavefront_ranges_by<T, F>(
+    jobs: &[T],
+    wavefront_bytes: usize,
+    est_fn: F,
+) -> Vec<Range<usize>>
+where
+    F: Fn(&T) -> usize,
+{
     if jobs.is_empty() {
         return Vec::new();
     }
@@ -132,7 +177,7 @@ fn plan_wavefront_ranges(jobs: &[EncodeJob<'_>], wavefront_bytes: usize) -> Vec<
     let mut start = 0usize;
     let mut acc = 0usize;
     for (i, job) in jobs.iter().enumerate() {
-        let est = estimate_job_output_bytes(job);
+        let est = est_fn(job);
         if i > start && acc.saturating_add(est) > limit {
             ranges.push(start..i);
             start = i;
@@ -145,15 +190,16 @@ fn plan_wavefront_ranges(jobs: &[EncodeJob<'_>], wavefront_bytes: usize) -> Vec<
     ranges
 }
 
-/// Encode `jobs` in bounded parallel wavefronts and stream directly into `writer`.
-/// At most two wavefronts (~2x `wavefront_bytes`) stay live in memory at any point.
-pub fn encode_and_write_grib2_wavefront<W: Write + Send>(
-    jobs: &[EncodeJob<'_>],
+fn write_wavefronts<T: Sync, W: Write + Send, F>(
+    jobs: &[T],
+    waves: Vec<Range<usize>>,
     writer: &mut W,
-    wavefront_bytes: usize,
     path_for_err: &str,
-) -> Result<usize, EncodeError> {
-    let waves = plan_wavefront_ranges(jobs, wavefront_bytes);
+    encode_batch: F,
+) -> Result<usize, EncodeError>
+where
+    F: Fn(&[T]) -> Result<Vec<Vec<u8>>, EncodeError>,
+{
     if waves.is_empty() {
         writer.flush().map_err(|source| EncodeError::Io {
             path: path_for_err.to_string(),
@@ -163,7 +209,7 @@ pub fn encode_and_write_grib2_wavefront<W: Write + Send>(
     }
 
     if waves.len() == 1 {
-        let encoded = encode_grib2_batch(jobs)?;
+        let encoded = encode_batch(jobs)?;
         let mut written = 0usize;
         for msg in &encoded {
             writer.write_all(msg).map_err(|source| EncodeError::Io {
@@ -201,7 +247,7 @@ pub fn encode_and_write_grib2_wavefront<W: Write + Send>(
 
         let mut encode_res: Result<(), EncodeError> = Ok(());
         for range in waves {
-            match encode_grib2_batch(&jobs[range]) {
+            match encode_batch(&jobs[range]) {
                 Ok(msgs) => {
                     if tx.send(msgs).is_err() {
                         break;
@@ -223,6 +269,38 @@ pub fn encode_and_write_grib2_wavefront<W: Write + Send>(
         };
         encode_res?;
         write_res
+    })
+}
+
+/// Encode `jobs` in bounded parallel wavefronts and stream directly into `writer`.
+/// At most two wavefronts (~2x `wavefront_bytes`) stay live in memory at any point.
+pub fn encode_and_write_grib2_wavefront<W: Write + Send>(
+    jobs: &[EncodeJob<'_>],
+    writer: &mut W,
+    wavefront_bytes: usize,
+    path_for_err: &str,
+) -> Result<usize, EncodeError> {
+    let waves = plan_wavefront_ranges_by(jobs, wavefront_bytes, estimate_job_output_bytes);
+    write_wavefronts(jobs, waves, writer, path_for_err, encode_grib2_batch)
+}
+
+/// Encode GRIB1 `jobs` in bounded parallel wavefronts and stream directly into `writer`.
+pub fn encode_and_write_grib1_wavefront<W: Write + Send>(
+    jobs: &[Grib1EncodeJob<'_>],
+    writer: &mut W,
+    wavefront_bytes: usize,
+    path_for_err: &str,
+) -> Result<usize, EncodeError> {
+    let waves = plan_wavefront_ranges_by(jobs, wavefront_bytes, estimate_grib1_job_output_bytes);
+    write_wavefronts(jobs, waves, writer, path_for_err, |slice| {
+        let run_one = |j: &Grib1EncodeJob<'_>| {
+            encode_grib1_message(j.values, j.spec, j.bits_per_value, j.decimal_scale_factor)
+        };
+        if slice.len() <= 1 {
+            slice.iter().map(run_one).collect()
+        } else {
+            slice.par_iter().map(run_one).collect()
+        }
     })
 }
 
@@ -352,6 +430,28 @@ mod tests {
                 bits_per_value: 24,
                 decimal_scale_factor: 0,
             },
+            PackingSpec::Ccsds {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+                block_size: DEFAULT_CCSDS_BLOCK_SIZE,
+                rsi: DEFAULT_CCSDS_RSI,
+                flags: DEFAULT_CCSDS_FLAGS,
+            },
+            PackingSpec::Complex {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+                spatial_diff_order: 0,
+            },
+            PackingSpec::Complex {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+                spatial_diff_order: 1,
+            },
+            PackingSpec::Complex {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+                spatial_diff_order: 2,
+            },
         ] {
             let msg = encode_grib2_message(&vals, &spec, packing).unwrap();
             let (meta, dec, coords) = decode_single_f64(msg);
@@ -377,11 +477,23 @@ mod tests {
                 }
                 | PackingSpec::Png {
                     bits_per_value: 24, ..
+                }
+                | PackingSpec::Ccsds {
+                    bits_per_value: 24, ..
+                }
+                | PackingSpec::Complex {
+                    bits_per_value: 24, ..
                 } => 1e-4,
                 PackingSpec::Simple {
                     bits_per_value: 16, ..
                 }
                 | PackingSpec::Png {
+                    bits_per_value: 16, ..
+                }
+                | PackingSpec::Ccsds {
+                    bits_per_value: 16, ..
+                }
+                | PackingSpec::Complex {
                     bits_per_value: 16, ..
                 } => 1e-2,
                 _ => 0.3,
@@ -712,6 +824,23 @@ mod tests {
             PackingSpec::Png {
                 bits_per_value: 24,
                 decimal_scale_factor: 0,
+            },
+            PackingSpec::Ccsds {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+                block_size: DEFAULT_CCSDS_BLOCK_SIZE,
+                rsi: DEFAULT_CCSDS_RSI,
+                flags: DEFAULT_CCSDS_FLAGS,
+            },
+            PackingSpec::Complex {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+                spatial_diff_order: 0,
+            },
+            PackingSpec::Complex {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+                spatial_diff_order: 2,
             },
         ] {
             let msg32 = encode_grib2_message(&f32_dense, &spec, packing).unwrap();

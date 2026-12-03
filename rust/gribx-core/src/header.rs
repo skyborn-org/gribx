@@ -22,6 +22,7 @@ use crate::bitstream::{
 };
 use crate::error::HeaderError;
 use crate::grid::{parse_grib1_grid, parse_grib2_grid, read_grib1_pv, read_grib2_pv, GridInfo};
+use crate::pdt_ext::{parse_grib2_satellite_pdt, SatellitePdtInfo};
 
 /// Byte span of one GRIB section inside [`GribFile`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,15 +68,22 @@ pub struct SubmessageMeta {
     pub number_of_directions: Option<i64>,
     pub number_of_frequencies: Option<i64>,
     pub pv: Option<Arc<[f64]>>,
+    pub satellite: Option<SatellitePdtInfo>,
     pub msg_offset: usize,
     pub msg_len: usize,
     pub sub_index: u32,
+}
+
+/// Thread-safe borrowed byte buffer backing for zero-copy in-memory `GribFile` instances.
+pub trait SharedBytes: Send + Sync {
+    fn as_slice(&self) -> &[u8];
 }
 
 enum Backing {
     Empty,
     Mmap(Mmap),
     Owned(Vec<u8>),
+    Shared(Arc<dyn SharedBytes>),
 }
 
 /// Memory-mapped or owned GRIB file paired with its scanned submessage table.
@@ -134,6 +142,17 @@ impl GribFile {
         let (submessages, skipped_offsets) = scan_bytes_with_mode(&bytes, skip_corrupted);
         Self {
             backing: Backing::Owned(bytes),
+            submessages,
+            skipped_offsets,
+        }
+    }
+
+    /// Wrap a thread-safe shared byte buffer with zero copies.
+    pub fn from_shared_with_options(shared: Arc<dyn SharedBytes>, skip_corrupted: bool) -> Self {
+        let (submessages, skipped_offsets) =
+            scan_bytes_with_mode(shared.as_slice(), skip_corrupted);
+        Self {
+            backing: Backing::Shared(shared),
             submessages,
             skipped_offsets,
         }
@@ -305,6 +324,7 @@ fn backing_bytes(backing: &Backing) -> &[u8] {
         Backing::Empty => &[],
         Backing::Mmap(m) => &m[..],
         Backing::Owned(v) => v.as_slice(),
+        Backing::Shared(s) => s.as_slice(),
     }
 }
 
@@ -924,6 +944,7 @@ fn extract_grib1_meta<'a>(
         number_of_directions: None,
         number_of_frequencies: None,
         pv,
+        satellite: None,
         msg_offset: sub.msg_offset,
         msg_len: sub.msg_len,
         sub_index: sub.sub_index,
@@ -1023,11 +1044,23 @@ fn extract_grib2_meta<'a>(
 
     let mut number = None;
     let mut total_number = None;
+    let mut satellite = None;
     if sec4.len() >= 9 {
         f.nv = u16_be(&sec4[5..7]) as i64;
         let pdt = u16_be(&sec4[7..9]) as i64;
         f.product_definition_template_number = pdt;
         parse_grib2_pdt(pdt, &sec4[9..], &mut f, &mut number, &mut total_number);
+        if matches!(pdt, 32..=34) {
+            satellite = parse_grib2_satellite_pdt(pdt, &sec4[9..]);
+            if let Some(ref sat) = satellite {
+                if let Some(p) = sat.perturbation_number {
+                    number = Some(p as i64);
+                }
+                if let Some(tot) = sat.number_of_forecasts_in_ensemble {
+                    total_number = Some(tot as i64);
+                }
+            }
+        }
     }
 
     let resolved = resolve_grib2(reg, &f);
@@ -1063,6 +1096,7 @@ fn extract_grib2_meta<'a>(
         number_of_directions: None,
         number_of_frequencies: None,
         pv,
+        satellite,
         msg_offset: sub.msg_offset,
         msg_len: sub.msg_len,
         sub_index: sub.sub_index,
@@ -1206,15 +1240,20 @@ fn parse_grib2_pdt(
         _ => {}
     }
 
-    if pos + 11 > b.len() {
+    let ft_bytes = if pdt == 44 { 9usize } else { 11usize };
+    if pos + ft_bytes > b.len() {
         return;
     }
     f.type_of_generating_process = b[pos] as i64;
     f.background_process = b[pos + 1] as i64;
     f.generating_process_identifier = b[pos + 2] as i64;
     f.indicator_of_unit_of_time_range = b[pos + 6] as i64;
-    f.forecast_time = signed4(&b[pos + 7..pos + 11]);
-    pos += 11;
+    f.forecast_time = if pdt == 44 {
+        u16_be(&b[pos + 7..pos + 9]) as i64
+    } else {
+        signed4(&b[pos + 7..pos + 11])
+    };
+    pos += ft_bytes;
 
     if matches!(pdt, 32..=34) {
         return;

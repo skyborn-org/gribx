@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import sys
 from collections.abc import Iterable, Sequence
@@ -51,7 +52,7 @@ class GribxDataStore(AbstractDataStore):
 
     def __init__(
         self,
-        filename_or_obj: str | os.PathLike[str],
+        filename_or_obj: Any,
         *,
         field_index: hypercube.GribFieldIndex | None = None,
         lock: Any = None,
@@ -208,6 +209,29 @@ class GribxBackendEntrypoint(BackendEntrypoint):
     )
 
     def guess_can_open(self, filename_or_obj: Any) -> bool:
+        if isinstance(filename_or_obj, (bytes, bytearray)):
+            return len(filename_or_obj) >= 4 and bytes(filename_or_obj[:4]) == b"GRIB"
+        if isinstance(filename_or_obj, memoryview):
+            with filename_or_obj[:4] as head:
+                return len(head) == 4 and head.tobytes() == b"GRIB"
+        if isinstance(filename_or_obj, io.BytesIO):
+            if filename_or_obj.closed:
+                return False
+            pos = filename_or_obj.tell()
+            with filename_or_obj.getbuffer() as view:
+                return len(view) - pos >= 4 and view[pos : pos + 4].tobytes() == b"GRIB"
+        if callable(getattr(filename_or_obj, "read", None)):
+            if callable(getattr(filename_or_obj, "seek", None)) and callable(
+                getattr(filename_or_obj, "tell", None)
+            ):
+                try:
+                    pos = filename_or_obj.tell()
+                    head = filename_or_obj.read(4)
+                    filename_or_obj.seek(pos)
+                    return head == b"GRIB"
+                except Exception:
+                    return False
+            return False
         if not isinstance(filename_or_obj, (str, os.PathLike)):
             return False
         path_str = os.fspath(filename_or_obj)
@@ -222,7 +246,7 @@ class GribxBackendEntrypoint(BackendEntrypoint):
 
     def open_dataset(
         self,
-        filename_or_obj: str | os.PathLike[str],
+        filename_or_obj: Any,
         *,
         mask_and_scale: bool = True,
         decode_times: bool = True,
@@ -281,8 +305,8 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         )
 
 
-def open_dataset(path: str | os.PathLike[str], **kwargs: Any) -> xr.Dataset:
-    """Return an ``xr.Dataset`` from a GRIB file using ``engine='gribx'``."""
+def open_dataset(path: Any, **kwargs: Any) -> xr.Dataset:
+    """Return an ``xr.Dataset`` from a GRIB file, ``bytes`` buffer, or stream using ``engine='gribx'``."""
     if "engine" in kwargs and kwargs["engine"] != "gribx":
         raise ValueError("only engine=='gribx' is supported")
     kwargs["engine"] = "gribx"
@@ -349,16 +373,16 @@ def _raw_open_datasets_from_index(
 
 
 def open_datasets(
-    path: str | os.PathLike[str],
+    path: Any,
     backend_kwargs: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> list[xr.Dataset]:
-    """Open a GRIB file grouping incompatible hypercubes into separate Datasets.
+    """Open a GRIB file, ``bytes`` buffer, or stream grouping incompatible hypercubes into Datasets.
 
     Reuses a single opened ``GribIndex`` across all ``paramId`` variables and
     recursive ``DatasetBuildError`` splits, matching ``cfgrib.open_datasets``.
     """
-    path_str = os.fspath(path)
+    source_label = hypercube.source_display_label(path)
     if "engine" in kwargs and kwargs.pop("engine") != "gribx":
         raise ValueError("only engine=='gribx' is supported")
     bk = dict(backend_kwargs or {})
@@ -388,7 +412,7 @@ def open_datasets(
     cache_index = bk.get("cache_index", True)
 
     grib_index = hypercube.open_grib_index(
-        path_str,
+        path,
         read_keys=read_keys,
         errors=errors,
         prefer_local=prefer_local,
@@ -402,7 +426,7 @@ def open_datasets(
     ]
     root_index = hypercube.GribFieldIndex.from_grib_index(
         grib_index,
-        path_str,
+        source_label,
         index_keys,
         filter_by_keys=base_fbk,
     )
@@ -415,7 +439,7 @@ def open_datasets(
         param_fbk["paramId"] = param_id
         param_bk["filter_by_keys"] = param_fbk
         raw_datasets.extend(
-            _raw_open_datasets_from_index(param_index, path_str, param_bk, decode_kwargs)
+            _raw_open_datasets_from_index(param_index, source_label, param_bk, decode_kwargs)
         )
 
     type_of_level_datasets: dict[str, list[xr.Dataset]] = {}

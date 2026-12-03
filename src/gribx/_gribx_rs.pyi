@@ -83,7 +83,20 @@ def lookup_grib2_param(
     short_name: str | None = None,
     param_id: int | None = None,
     type_of_level: str | None = None,
+    definitions_path: list[str] | None = None,
 ) -> dict[str, int] | None: ...
+# Supported `packing` values:
+#   "simple" | "grid_simple"
+#   "complex" | "grid_complex"
+#   "complex_spatial" | "complex_spd" | "grid_complex_spatial_differencing" | "grid_second_order"
+#   "complex_spatial_1" | "complex_spd_1"
+#   "ieee" | "grid_ieee"
+#   "png" | "grid_png"
+#   "ccsds" | "grid_ccsds"
+#   "spectral_simple"
+#   "spectral_complex"
+#   "log_simple" | "grid_simple_log_preprocessing"
+#   "run_length" | "grid_run_length"
 def encode_grib2_message(
     values: Any,
     meta: dict[str, Any] | None = None,
@@ -92,9 +105,22 @@ def encode_grib2_message(
     decimal_scale_factor: int = 0,
     precision: int = 1,
     template: bytes | None = None,
+    definitions_path: list[str] | None = None,
+    edition: int = 2,
 ) -> bytes: ...
+def encode_grib1_message(
+    values: Any,
+    meta: dict[str, Any] | None = None,
+    bits_per_value: int = 16,
+    decimal_scale_factor: int = 0,
+    definitions_path: list[str] | None = None,
+) -> bytes: ...
+def bundle_grib2_messages(messages: list[bytes]) -> bytes: ...
 def write_grib2_messages(
     path: str,
     messages: list[tuple[Any, dict[str, Any] | None, str, int, int, int, bytes | None]],
     mode: str = "wb",
+    definitions_path: list[str] | None = None,
+    bundle_submessages: bool = False,
+    edition: int = 2,
 ) -> int: ...

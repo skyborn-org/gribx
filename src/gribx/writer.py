@@ -5,16 +5,22 @@ from __future__ import annotations
 import datetime
 import itertools
 import logging
+import math
 import os
 import sys
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
 import xarray as xr
 
-from . import encode_grib2_message, lookup_grib2_param, write_grib2_messages
+from . import (
+    UnsupportedPackingError,
+    encode_grib2_message,
+    lookup_grib2_param,
+    write_grib2_messages,
+)
 
 sys.dont_write_bytecode = True
 
@@ -79,6 +85,8 @@ _IGNORED_GRIB_ATTRS = frozenset(
         "dataRepresentationTemplateNumber",
         "packingType",
         "bitsPerValue",
+        "decimalScaleFactor",
+        "precision",
         "units",
         "name",
         "cfName",
@@ -88,6 +96,9 @@ _IGNORED_GRIB_ATTRS = frozenset(
         "datasetForLocal",
     }
 )
+
+_UNSET = object()
+_PACKING_META_KEYS = ("packingType", "bitsPerValue", "decimalScaleFactor", "precision")
 
 
 def _normalize_value(value: Any) -> Any:
@@ -255,7 +266,16 @@ def _populate_spatial_meta(
     elif layout_kind == "values":
         if "gridType" not in meta and "pl" in meta:
             meta["gridType"] = "reduced_gg"
-        if meta.get("gridType") == "reduced_gg" and "pl" in meta:
+        if (
+            meta.get("gridType")
+            in (
+                "reduced_gg",
+                "reduced_rotated_gg",
+                "reduced_stretched_gg",
+                "reduced_stretched_rotated_gg",
+            )
+            and "pl" in meta
+        ):
             pl = [int(x) for x in meta["pl"]]
             meta["pl"] = pl
             meta.setdefault("N", len(pl) // 2)
@@ -266,9 +286,16 @@ def _populate_spatial_meta(
                 meta.setdefault("latitudeOfFirstGridPointInDegrees", float(lats_1d[0]))
                 meta.setdefault("latitudeOfLastGridPointInDegrees", float(lats_1d[-1]))
                 meta.setdefault("jScansPositively", 1 if lats_1d[-1] > lats_1d[0] else 0)
+        elif meta.get("gridType") == "healpix":
+            if "Nside" not in meta and "N" not in meta:
+                meta["Nside"] = _infer_healpix_nside(
+                    int(da.sizes["values"]), f"1D 'values' variable {da.name!r}"
+                )
+        elif meta.get("gridType") == "unstructured_grid":
+            meta.setdefault("numberOfPoints", int(da.sizes["values"]))
         elif "gridType" not in meta:
             raise ValueError(
-                f"1D 'values' variable {da.name!r} requires 'gridType' and grid metadata (e.g. 'pl')"
+                f"1D 'values' variable {da.name!r} requires 'gridType' and grid metadata (e.g. 'pl' or 'healpix')"
             )
 
     elif layout_kind == "yx":
@@ -319,11 +346,36 @@ def _find_vertical_coord(da: xr.DataArray, meta: dict[str, Any]) -> tuple[str | 
     return None, hint_tol if isinstance(hint_tol, str) else "surface"
 
 
+def _infer_healpix_nside(npts: int, context: str) -> int:
+    if npts < 12 or npts % 12 != 0:
+        raise ValueError(f"HEALPix {context} length {npts} must equal 12 * Nside^2")
+    nside = math.isqrt(npts // 12)
+    if 12 * nside * nside != npts:
+        raise ValueError(f"HEALPix {context} length {npts} must equal 12 * Nside^2")
+    return nside
+
+
+def _validate_fallback_and_packing(packing: str, fallback: str) -> bool:
+    """Validate ``fallback`` and return ``True`` when ``grid_jpeg`` needs ecCodes repacking."""
+    if fallback not in ("none", "eccodes"):
+        raise ValueError(f"unsupported fallback {fallback!r}, expected 'none' or 'eccodes'")
+    if packing in ("jpeg", "grid_jpeg"):
+        if fallback == "none":
+            raise UnsupportedPackingError(
+                "pure-Rust GRIB2 writer does not encode JPEG2000 ('jpeg'/'grid_jpeg'); "
+                "use packing='ccsds' or packing='png' for pure-Rust compression, "
+                "or pass fallback='eccodes' (requires `pip install gribx[eccodes]`)"
+            )
+        return True
+    return False
+
+
 def _resolve_param_triplet(
     var_name: str,
     meta: dict[str, Any],
     *,
     has_template: bool,
+    definitions_path: list[str] | None = None,
 ) -> None:
     """Resolve ``discipline``, ``parameterCategory``, ``parameterNumber`` via ``lookup_grib2_param``."""
     if (
@@ -363,7 +415,15 @@ def _resolve_param_triplet(
     for sn, pid, tol in candidates:
         if sn is None and pid is None:
             continue
-        spec = lookup_grib2_param(short_name=sn, param_id=pid, type_of_level=tol)
+        if definitions_path is not None:
+            spec = lookup_grib2_param(
+                short_name=sn,
+                param_id=pid,
+                type_of_level=tol,
+                definitions_path=definitions_path,
+            )
+        else:
+            spec = lookup_grib2_param(short_name=sn, param_id=pid, type_of_level=tol)
         if spec is not None:
             break
 
@@ -412,46 +472,114 @@ def _as_dataset(dataset: xr.Dataset | xr.DataArray) -> xr.Dataset:
 def _encode_kwargs_from_meta(meta: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Separate top-level encoder control arguments from metadata dictionary."""
     clean_meta = {k: _normalize_value(v) for k, v in meta.items() if v is not None}
-    packing = str(clean_meta.pop("packing", "simple"))
-    bits_per_value = int(clean_meta.pop("bits_per_value", 16))
-    decimal_scale_factor = int(clean_meta.pop("decimal_scale_factor", 0))
+    packing_type = clean_meta.pop("packingType", None)
+    packing_arg = clean_meta.pop("packing", None)
+    packing = str(
+        packing_arg
+        if packing_arg is not None
+        else (packing_type if packing_type is not None else "simple")
+    )
+    bpv_camel = clean_meta.pop("bitsPerValue", None)
+    bpv_arg = clean_meta.pop("bits_per_value", None)
+    bits_per_value = int(
+        bpv_arg if bpv_arg is not None else (bpv_camel if bpv_camel is not None else 16)
+    )
+    dec_camel = clean_meta.pop("decimalScaleFactor", None)
+    dec_arg = clean_meta.pop("decimal_scale_factor", None)
+    decimal_scale_factor = int(
+        dec_arg if dec_arg is not None else (dec_camel if dec_camel is not None else 0)
+    )
     precision = int(clean_meta.pop("precision", 1))
+    edition = int(clean_meta.pop("edition", 2))
     template = clean_meta.pop("template", None)
     if template is not None:
         template = bytes(template)
+    fallback = str(clean_meta.pop("fallback", "none"))
+    raw_defs = clean_meta.pop("definitions_path", None)
+    defs_list = [os.fspath(p) for p in raw_defs] if raw_defs is not None else None
     return clean_meta, {
         "packing": packing,
         "bits_per_value": bits_per_value,
         "decimal_scale_factor": decimal_scale_factor,
         "precision": precision,
+        "edition": edition,
         "template": template,
+        "fallback": fallback,
+        "definitions_path": defs_list,
     }
 
 
 def encode_grib2(values: Any, **meta: Any) -> bytes:
-    """Encode a NumPy array and metadata keyword arguments into one raw GRIB2 message."""
+    """Encode a NumPy array and metadata keyword arguments into one raw GRIB1/GRIB2 message."""
     raw = np.asarray(values)
     target_dtype = np.float32 if (raw.dtype.kind == "f" and raw.dtype.itemsize == 4) else np.float64
     arr = np.ascontiguousarray(raw, dtype=target_dtype)
     clean_meta, enc = _encode_kwargs_from_meta(meta)
+    edition = enc["edition"]
+    if edition not in (1, 2):
+        raise ValueError(f"unsupported GRIB edition {edition!r}, expected 1 or 2")
+    needs_eccodes_jpeg = _validate_fallback_and_packing(enc["packing"], enc["fallback"])
     if (
         arr.ndim == 2
         and "Nx" not in clean_meta
         and "Ni" not in clean_meta
         and "Ny" not in clean_meta
         and "Nj" not in clean_meta
-        and clean_meta.get("gridType", "regular_ll") != "reduced_gg"
+        and clean_meta.get("gridType", "regular_ll")
+        not in ("reduced_gg", "healpix", "unstructured_grid", "sh")
     ):
         clean_meta["Ny"], clean_meta["Nx"] = int(arr.shape[0]), int(arr.shape[1])
-    return encode_grib2_message(
-        arr,
-        clean_meta,
-        packing=enc["packing"],
-        bits_per_value=enc["bits_per_value"],
-        decimal_scale_factor=enc["decimal_scale_factor"],
-        precision=enc["precision"],
-        template=enc["template"],
-    )
+    elif (
+        arr.ndim == 1
+        and clean_meta.get("gridType") == "healpix"
+        and "Nside" not in clean_meta
+        and "N" not in clean_meta
+    ):
+        clean_meta["Nside"] = _infer_healpix_nside(int(arr.size), "encode_grib2 array")
+
+    defs_list = enc["definitions_path"]
+    if needs_eccodes_jpeg:
+        if edition != 2:
+            raise ValueError("fallback='eccodes' JPEG encoding is only supported for edition=2")
+        from .fallback import repack_with_eccodes
+
+        raw_ieee = (
+            encode_grib2_message(
+                arr,
+                clean_meta,
+                packing="ieee",
+                precision=2,
+                template=enc["template"],
+                definitions_path=defs_list,
+            )
+            if defs_list is not None
+            else encode_grib2_message(
+                arr,
+                clean_meta,
+                packing="ieee",
+                precision=2,
+                template=enc["template"],
+            )
+        )
+        return repack_with_eccodes(
+            raw_ieee,
+            "grid_jpeg",
+            bits_per_value=enc["bits_per_value"],
+            decimal_scale_factor=enc["decimal_scale_factor"],
+        )
+
+    kwargs: dict[str, Any] = {
+        "packing": enc["packing"],
+        "bits_per_value": enc["bits_per_value"],
+        "decimal_scale_factor": enc["decimal_scale_factor"],
+        "precision": enc["precision"],
+        "template": enc["template"],
+    }
+    if defs_list is not None:
+        kwargs["definitions_path"] = defs_list
+    if edition != 2:
+        kwargs["edition"] = edition
+    return encode_grib2_message(arr, clean_meta, **kwargs)
 
 
 def _extract_time_coord(da: xr.DataArray) -> str | None:
@@ -473,6 +601,7 @@ def _build_messages_for_var(
     decimal_scale_factor: int,
     precision: int,
     template_bytes: bytes | None,
+    definitions_path: list[str] | None = None,
 ) -> list[tuple[np.ndarray, dict[str, Any], str, int, int, int, bytes | None]]:
     spatial_dims, layout_kind = _detect_spatial_dims(da)
     meta_base = dict(global_meta)
@@ -508,7 +637,12 @@ def _build_messages_for_var(
     meta_base.setdefault("dataTime", 0)
     meta_base.setdefault("centre", "ecmf")
 
-    _resolve_param_triplet(var_name, meta_base, has_template=template_bytes is not None)
+    _resolve_param_triplet(
+        var_name,
+        meta_base,
+        has_template=template_bytes is not None,
+        definitions_path=definitions_path,
+    )
 
     header_dims = tuple(d for d in da.dims if d not in spatial_dims)
     da_ordered = da.transpose(*(header_dims + spatial_dims))
@@ -518,13 +652,13 @@ def _build_messages_for_var(
 
     # Pre-extract scalar coordinates not in header_dims
     scalar_time = (
-        _to_datetime(da.coords[time_coord].values.item())
+        _to_datetime(np.asarray(da.coords[time_coord].values)[()])
         if time_coord is not None and time_coord not in header_dims and da.coords[time_coord].ndim == 0
         else None
     )
     scalar_step = (
         _to_step_units_and_value(
-            da.coords[step_coord].values.item(),
+            np.asarray(da.coords[step_coord].values)[()],
             da.coords[step_coord].attrs.get("units"),
         )
         if step_coord is not None and step_coord not in header_dims and da.coords[step_coord].ndim == 0
@@ -628,6 +762,8 @@ def _build_messages_for_var(
         # Explicit grib_keys win over inferred coordinate values
         if grib_keys:
             msg_meta.update(grib_keys)
+        for key in _PACKING_META_KEYS:
+            msg_meta.pop(key, None)
 
         slice_arr = arr_np[idx_tuple] if idx_tuple else arr_np
         values_1d = (
@@ -657,19 +793,64 @@ def to_grib(
     no_warn: bool = False,
     grib_keys: Mapping[str, Any] | None = None,
     *,
-    packing: str = "simple",
-    bits_per_value: int = 16,
-    decimal_scale_factor: int = 0,
-    precision: int = 1,
+    packing: str | Any = _UNSET,
+    bits_per_value: int | Any = _UNSET,
+    decimal_scale_factor: int | Any = _UNSET,
+    precision: int | Any = _UNSET,
     template: bytes | bytearray | memoryview | None = None,
+    definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+    fallback: str = "none",
+    edition: int | Any = _UNSET,
+    bundle_submessages: bool = False,
 ) -> None:
-    """Write an ``xarray.Dataset`` or ``xarray.DataArray`` to a GRIB2 file."""
+    """Write an ``xarray.Dataset`` or ``xarray.DataArray`` to a GRIB1 or GRIB2 file."""
     ds = _as_dataset(dataset)
     if not ds.data_vars:
         raise ValueError("cannot write empty Dataset with no data variables to GRIB2")
 
     norm_mode = _normalize_mode(mode)
     clean_grib_keys = {k: _normalize_value(v) for k, v in (grib_keys or {}).items() if v is not None}
+    gk_packing = clean_grib_keys.pop("packingType", None)
+    gk_bpv = clean_grib_keys.pop("bitsPerValue", None)
+    gk_dec_scale = clean_grib_keys.pop("decimalScaleFactor", None)
+    gk_precision = clean_grib_keys.pop("precision", None)
+    gk_edition = clean_grib_keys.pop("edition", None)
+
+    resolved_packing = str(
+        (gk_packing if gk_packing is not None else "simple")
+        if packing is _UNSET
+        else packing
+    )
+    resolved_bpv = int(
+        (gk_bpv if gk_bpv is not None else 16)
+        if bits_per_value is _UNSET
+        else bits_per_value
+    )
+    resolved_dec_scale = int(
+        (gk_dec_scale if gk_dec_scale is not None else 0)
+        if decimal_scale_factor is _UNSET
+        else decimal_scale_factor
+    )
+    resolved_precision = int(
+        (gk_precision if gk_precision is not None else 1)
+        if precision is _UNSET
+        else precision
+    )
+    resolved_edition = int(
+        (gk_edition if gk_edition is not None else 2)
+        if edition is _UNSET
+        else edition
+    )
+    if resolved_edition not in (1, 2):
+        raise ValueError(f"unsupported GRIB edition {resolved_edition!r}, expected 1 or 2")
+    if resolved_edition == 1 and bundle_submessages:
+        raise ValueError("bundle_submessages=True is only supported for GRIB edition 2")
+
+    needs_eccodes_jpeg = _validate_fallback_and_packing(resolved_packing, fallback)
+    if needs_eccodes_jpeg and resolved_edition != 2:
+        raise ValueError("fallback='eccodes' JPEG encoding is only supported for edition=2")
+    defs_list = [os.fspath(p) for p in definitions_path] if definitions_path is not None else None
+
     global_meta = _extract_grib_attrs(ds.attrs)
     template_bytes = bytes(template) if template is not None else None
 
@@ -682,15 +863,59 @@ def to_grib(
                 global_meta,
                 clean_grib_keys,
                 no_warn=no_warn,
-                packing=packing,
-                bits_per_value=bits_per_value,
-                decimal_scale_factor=decimal_scale_factor,
-                precision=precision,
+                packing=resolved_packing,
+                bits_per_value=resolved_bpv,
+                decimal_scale_factor=resolved_dec_scale,
+                precision=resolved_precision,
                 template_bytes=template_bytes,
+                definitions_path=defs_list,
             )
         )
 
-    write_grib2_messages(os.fspath(path), all_messages, mode=norm_mode)
+    if needs_eccodes_jpeg:
+        from .fallback import repack_with_eccodes
+
+        repacked_msgs: list[bytes] = []
+        for values_1d, msg_meta, _, bpv, dec_scale, _, tmpl in all_messages:
+            raw_ieee = (
+                encode_grib2_message(
+                    values_1d,
+                    msg_meta,
+                    packing="ieee",
+                    precision=2,
+                    template=tmpl,
+                    definitions_path=defs_list,
+                )
+                if defs_list is not None
+                else encode_grib2_message(
+                    values_1d,
+                    msg_meta,
+                    packing="ieee",
+                    precision=2,
+                    template=tmpl,
+                )
+            )
+            repacked_msgs.append(
+                repack_with_eccodes(
+                    raw_ieee,
+                    "grid_jpeg",
+                    bits_per_value=bpv,
+                    decimal_scale_factor=dec_scale,
+                )
+            )
+        with open(os.fspath(path), norm_mode) as fh:
+            for msg_bytes in repacked_msgs:
+                fh.write(msg_bytes)
+        return
+
+    write_kwargs: dict[str, Any] = {"mode": norm_mode}
+    if defs_list is not None:
+        write_kwargs["definitions_path"] = defs_list
+    if bundle_submessages:
+        write_kwargs["bundle_submessages"] = True
+    if resolved_edition != 2:
+        write_kwargs["edition"] = resolved_edition
+    write_grib2_messages(os.fspath(path), all_messages, **write_kwargs)
 
 
 canonical_dataset_to_grib = to_grib
