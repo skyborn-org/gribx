@@ -1159,3 +1159,7 @@ html[data-ruler-scrub="on"] {
     display: none;
   }
 }
+
+readthedocs-flyout {
+  display: none !important;
+}
