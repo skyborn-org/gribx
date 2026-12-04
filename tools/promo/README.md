@@ -8,18 +8,18 @@ Reproducible, zero-npm cinema pipeline generating `docs/assets/gribx-promo.mp4` 
 - `gen_audio.py`: Pure Python 3 stdlib `48 kHz` stereo 128 BPM electronic soundtrack and SFX generator locked to the exact visual beat grid.
 - `render.mjs`: Headless Chrome CDP controller piping lossless PNG frames to `ffmpeg` (`--stills`, `--gif-only`, `--mp4-only`, or full export).
 
-## Scene Plates (128 BPM · 14 Bars = 26.25 s)
+## Scene Plates (128 BPM · 14 Bars = 26.25 s · `v0.3.0`)
 
 | Plate | Time | Theme | Focus |
 | :--- | :--- | :--- | :--- |
-| 1. Open | `0.00–3.75 s` | Obsidian | Crop-mark bookend, glowing wavefront ignition, `GribX` emblem & headline |
+| 1. Open | `0.00–3.75 s` | Obsidian | Crop-mark bookend, glowing wavefront ignition, `GribX` emblem & `v0.3.0` spec cards (`1.90 MiB` wheel, full GRIB1 & GRIB2) |
 | 2. Legacy | `3.75–7.50 s` | Bone Paper | Legacy stack failure audit, red `C DEPS`/`.IDX LOCK`/`99.85 s` stamps & cyan diagonal cut |
-| 3. Scan | `7.50–11.25 s` | Obsidian | Rotating 3D wireframe Earth (`O320`/`HEALPix`/isobars) & live zero-copy `mmap` hex scanner |
-| 4. Codecs | `11.25–15.00 s` | Bone Paper | 2D 5/3 DWT wavelet pyramid & all 10 pure-Rust GRIB2 codecs (incl. 32-bit `5.40` JPEG2000) |
+| 3. Scan | `7.50–11.25 s` | Obsidian | Rotating 3D wireframe Earth (`O320`/`HEALPix`/`Radar 3.120`/`Icosahedral`/`LAM`) & live zero-copy `mmap` hex scanner |
+| 4. Codecs | `11.25–15.00 s` | Bone Paper | 2D 5/3 DWT wavelet pyramid & full pure-Rust GRIB1/GRIB2 codecs (`5.0–5.61`, `5.40` J2K, `5.53` Bi-Fourier, `5.50000–02`, up to 64-bit) |
 | 5. Jump | `15.00–18.75 s` | Obsidian | `GribJump` `23.96×` Section 7 ray slicing & `GribIndex.from_chunks` `−100%` heap spike kill |
-| 6. Scale | `18.75–22.50 s` | Bone → Obsidian | `3.63 GiB` wall-clock benchmark (`99.85 s` vs `2.61 s`) + kinetic **`38.3×`** typographic climax & core spec slabs |
-| 7. Ecosystem | `22.50–24.375 s` | Obsidian | 4-beat rapid cards: `preferred_chunks`, `Dask`, `grid_spec()`/`vertical_coords()`, `gribx filter` |
-| 8. Bookend | `24.375–26.25 s` | Obsidian | High-speed reverse flash collapse back into Frame 0 crop-marks (`pip install gribx`) |
+| 6. Scale | `18.75–22.50 s` | Bone → Obsidian | `3.63 GiB` wall-clock benchmark (`99.85 s` vs `2.61 s`) + kinetic **`38.3×`** typographic climax & core spec slabs (`1.90 MiB` wheel, `29.3 MiB` lazy RSS) |
+| 7. Ecosystem | `22.50–24.375 s` | Obsidian ↔ Bone | 4-beat rapid cards: `7.5×` `filter_by_keys` pushdown, aligned `preferred_chunks` & `240 B` Dask pickles, PDTs `4.51–4.91` / MARS Sec2, `gribx filter` CLI |
+| 8. Bookend | `24.375–26.25 s` | Obsidian | High-speed reverse flash collapse back into Frame 0 crop-marks (`pip install gribx` · `v0.3.0`) |
 
 ## Reproduce
 

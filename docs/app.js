@@ -25,7 +25,7 @@
       'nav.formats': 'FORMATS',
       'nav.getit': 'GET IT',
       'eye.gribx': '01 / GRIBX',
-      'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.2.0',
+      'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.3.0',
       'hero.title': 'Weather data, <span class="accent">decoded &amp; written</span> in pure Rust.',
       'hero.sub': 'Read GRIB1 and GRIB2 directly into NumPy and xarray, or write datasets back to GRIB2 with gribx.to_grib—with zero C library installs and zero .idx files.',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
@@ -34,7 +34,7 @@
       'hero.meta': 'APACHE-2.0 · MACOS · LINUX · WINDOWS',
       'hero.reelLabel': 'LAUNCH REEL · 1080P60',
       'hero.reelMeta': '26.25 S · SOUND ON VIA CONTROLS',
-      'hero.reelCap': 'Zero C libraries, 10 pure-Rust GRIB2 codecs (including 32-bit 5.40 JPEG2000), GribJump slicing, and 38.3× faster multi-grid decoding.',
+      'hero.reelCap': 'Zero C libraries, full WMO GRIB1/GRIB2 codecs (5.53 Bi-Fourier, 5.40 JPEG2000, &le;64-bit packing), radar 3.120 &amp; icosahedral 3.100 grids, and 38.3× faster decoding.',
       'eye.highlights': '02 / HIGHLIGHTS',
       'eye.highlightsMeta': 'ZERO C LIBS · ZERO .IDX',
       'hl.title': 'Fast by <span class="accent">design.</span>',
@@ -44,13 +44,13 @@
       'hl.c2Title': 'Zero .idx Sidecars',
       'hl.c2Desc': 'Scans GRIB1 and GRIB2 headers directly in memory with lock-free multi-threaded decoding.',
       'hl.c3Title': 'Bit-Exact Parity',
-      'hl.c3Desc': 'Verified max_abs = 0.0 across multi-grid archives, compressed templates, and spherical harmonics.',
+      'hl.c3Desc': 'Verified max_abs = 0.0 across 5.53 Bi-Fourier, 5.1, 5.40000/5.40010, 5.50000–5.50002, up to 64-bit Simple/Complex, 5.40 JPEG2000, radar 3.120, and icosahedral 3.100.',
       'hl.c4Title': 'Low Peak Memory',
       'hl.c4Desc': 'Streams multi-GiB batches directly into preallocated NumPy buffers with minimal memory overhead.',
       'hl.c5Title': 'Native GRIB1 &amp; GRIB2 Writing',
-      'hl.c5Desc': 'Write xarray datasets and NumPy arrays to GRIB1/GRIB2 via gribx.to_grib with simple (&le;32-bit), complex/SPD, IEEE, JPEG2000 (5.40), PNG, CCSDS/AEC, spectral, log, or run-length packing, plus submessage bundling.',
+      'hl.c5Desc': 'Write GRIB1/GRIB2 via gribx.to_grib (simple &le;32b, complex/SPD, IEEE, 5.40 JPEG2000, PNG, CCSDS, spectral, log, RLE, submessage bundling) and decode specialized PDTs 4.51–4.91 with MARS Section 2 local metadata.',
       'hl.c6Title': 'GribJump, Remote &amp; Contracts',
-      'hl.c6Desc': 'Sub-message GribJump slicing, HTTP Range zero-copy from_chunks, Dask-aligned preferred_chunks, grid_spec()/vertical_coords(), and zero-subprocess filter_grib &amp; gribx CLI.',
+      'hl.c6Desc': 'Rust-side filter_by_keys predicate pushdown (7.5× faster selective open), Dataset.sizes, GribJump slicing, HTTP Range from_chunks, Dask-aligned preferred_chunks, grid_spec()/vertical_coords(), and zero-subprocess gribx CLI.',
       'eye.benchmarks': '03 / BENCHMARKS',
       'eye.benchmarksMeta': 'BIT-EXACT · MAX_ABS = 0.0 · 26 THREADS',
       'bench.title': '38× faster. <span class="accent">Lower RSS.</span>',
@@ -99,7 +99,7 @@
       'nav.formats': '格式支持',
       'nav.getit': '快速安装',
       'eye.gribx': '01 / GRIBX',
-      'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.2.0',
+      'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.3.0',
       'hero.title': '气象栅格数据，<span class="accent">纯 Rust 原生读写</span>。',
       'hero.sub': '无需安装任何 C 库与 .idx 索引文件，纯 Rust 直接将 GRIB1/GRIB2 解码至 NumPy 与 xarray，并通过 gribx.to_grib 原生写出 GRIB2。',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
@@ -108,7 +108,7 @@
       'hero.meta': 'APACHE-2.0 · MACOS · LINUX · WINDOWS',
       'hero.reelLabel': '发布宣传片 · 1080P60',
       'hero.reelMeta': '26.25 秒 · 点击控制器开启音轨',
-      'hero.reelCap': '零 C 运行时依赖、10 种纯 Rust GRIB2 编解码（含 32-bit 5.40 JPEG2000）、GribJump 区域切片与 38.3× 多网格解码加速。',
+      'hero.reelCap': '零 C 运行时依赖、完整 WMO GRIB1/GRIB2 编解码（5.53 双傅里叶、5.40 JPEG2000、&le;64 位打包）、雷达 3.120 与二十面体 3.100 网格及 38.3× 多网格加速。',
       'eye.highlights': '02 / 核心特性',
       'eye.highlightsMeta': '零 C 依赖 · 零 .IDX 文件',
       'hl.title': '生而<span class="accent">极速。</span>',
@@ -118,13 +118,13 @@
       'hl.c2Title': '无 .idx 磁盘索引',
       'hl.c2Desc': '纯内存并行扫描 GRIB1/GRIB2 报文段并无锁解码，杜绝磁盘副作用与锁竞争。',
       'hl.c3Title': '比特级精度对齐',
-      'hl.c3Desc': '在多网格归档、压缩打包与球谐系数模板上验证 max_abs = 0.0。',
+      'hl.c3Desc': '在 5.53 双傅里叶、5.1、5.40000/5.40010、5.50000–5.50002、&le;64 位简单/复杂打包、5.40 JPEG2000、雷达 3.120 与二十面体 3.100 网格上验证 max_abs = 0.0。',
       'hl.c4Title': '低内存峰值控制',
       'hl.c4Desc': '分波前直接解码写入预分配 NumPy 缓冲区，内存占用显著低于传统方案。',
       'hl.c5Title': '原生 GRIB1 &amp; GRIB2 写出',
-      'hl.c5Desc': '通过 gribx.to_grib 直接将 xarray 数据集和 NumPy 数组写出为 GRIB1/GRIB2（支持 &le;32-bit simple、complex/SPD、IEEE、JPEG2000 (5.40)、PNG、CCSDS/AEC、谱空间、对数与游程编码及子报文打包）。',
+      'hl.c5Desc': '通过 gribx.to_grib 原生写出 GRIB1/GRIB2（&le;32 位 simple、complex/SPD、IEEE、5.40 JPEG2000、PNG、CCSDS、谱空间、对数、游程及子报文打包），并支持 4.51–4.91 专用 PDT 与 MARS Section 2 元数据解析。',
       'hl.c6Title': 'GribJump、远程与零拷贝契约',
-      'hl.c6Desc': '支持 GribJump 区域切片、HTTP Range 零拷贝 from_chunks、Dask 对齐 preferred_chunks、grid_spec()/vertical_coords() 结构化元数据，以及零子进程 filter_grib 与 gribx CLI。',
+      'hl.c6Desc': 'Rust 端 filter_by_keys 谓词下推（选择性读取提速 7.5×）、Dataset.sizes、GribJump 切片、HTTP Range 零拷贝 from_chunks、Dask 对齐 preferred_chunks、grid_spec()/vertical_coords() 与零子进程 gribx CLI。',
       'eye.benchmarks': '03 / 性能基准',
       'eye.benchmarksMeta': '比特对齐 · MAX_ABS = 0.0 · 26 线程',
       'bench.title': '提速 38 倍，<span class="accent">内存更低。</span>',
@@ -173,16 +173,22 @@
         'import gribx',
         'import xarray as xr',
         '',
+        '# Zero-plugin-scan fast path with Rust filter_by_keys pushdown',
+        'ds = gribx.open_dataset(',
+        '    "forecast_levels.grib",',
+        '    filter_by_keys={"typeOfLevel": "isobaricInhPa"},',
+        ')',
+        '',
         '# Drop-in xarray engine with lazy GribJump regional slicing',
-        'ds = xr.open_dataset("forecast_levels.grib", engine="gribx")',
-        'sub = ds["t"].isel(latitude=slice(10, 30), longitude=slice(20, 50)).load()',
+        'ds_xr = xr.open_dataset("forecast_levels.grib", engine="gribx")',
+        'sub = ds_xr["t"].isel(latitude=slice(10, 30), longitude=slice(20, 50)).load()',
         '',
         '# Nearest-point station extraction & parallel multi-file open',
         'pts = gribx.extract_points("forecast_levels.grib", [39.9, 51.5], [116.4, -0.1])',
         'mf = gribx.open_mfdataset("runs/*.grib2", parallel=True)'
       ].join('\n'),
-      footEn: 'Decodes only overlapping CCSDS RSIs, complex groups, or simple bit ranges without scanning full grids.',
-      footZh: '仅解码目标区域命中的 CCSDS RSI、复杂分组或简单位段，无需全网格解压。'
+      footEn: 'Pushes filter_by_keys predicates into Rust before Python object creation, and decodes only overlapping GribJump byte ranges.',
+      footZh: '在构建 Python 对象前于 Rust 端直接下推 filter_by_keys 谓词过滤，并按 GribJump 字节区间按需局部解码。'
     },
     multigrid: {
       code: [
@@ -289,7 +295,7 @@
             return '<span class="syn-str">' + m + '</span>';
           })
           .replace(/\b(import|from|as|for|in|if|True|False|None)\b/g, '<span class="syn-kw">$1</span>')
-          .replace(/\b(open_dataset|open_datasets|open_file|to_grib|GribIndex|open|metadata|decode_batch|load|print|enumerate)\b/g, '<span class="syn-fn">$1</span>');
+          .replace(/\b(open_dataset|open_datasets|open_file|open_mfdataset|open_remote|extract_points|filter_grib|repack_grib|compare_grib|to_grib|GribIndex|open|metadata|decode_batch|load|print|enumerate)\b/g, '<span class="syn-fn">$1</span>');
 
         if (cmtPart) {
           html += '<span class="syn-cmt">' + escapeHtml(cmtPart) + '</span>';
