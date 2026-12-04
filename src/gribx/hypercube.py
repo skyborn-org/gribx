@@ -1881,6 +1881,11 @@ class Dataset:
     encoding: dict[str, Any]
     _grib_index: GribIndex | None = field(default=None, repr=False, compare=False)
 
+    @property
+    def sizes(self) -> dict[str, int]:
+        """Read-only mapping of dimension names to lengths (parity with ``xarray.Dataset.sizes``)."""
+        return dict(self.dimensions)
+
     def __getstate__(self) -> dict[str, Any]:
         return {
             "dimensions": self.dimensions,

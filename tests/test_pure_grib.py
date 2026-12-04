@@ -401,6 +401,16 @@ def test_in_memory_bytes_bytesio_stream_and_open_fieldset():
 
     hc = gribx.open_file(io.BytesIO(raw))
     assert "t" in hc.variables
+    assert hc.sizes == hc.dimensions
+    sizes_copy = hc.sizes
+    sizes_copy["bogus"] = 99
+    assert "bogus" not in hc.dimensions
+    try:
+        hc.sizes = {}  # type: ignore[misc]
+    except AttributeError:
+        pass
+    else:
+        raise AssertionError("hypercube.Dataset.sizes must be read-only")
     np.testing.assert_allclose(
         hc.variables["t"].data[:, :, :],
         [[[100.0, 101.0], [102.0, 103.0]], [[104.0, 105.0], [106.0, 107.0]]],
