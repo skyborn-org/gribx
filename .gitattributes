@@ -1,0 +1,2 @@
+# Exclude test suites from GitHub Linguist language statistics
+tests/** linguist-vendored
