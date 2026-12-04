@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import pickle
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -367,10 +369,84 @@ def test_compact_pickle_and_cloudpickle_file_and_bytes_datasets(tmp_path: Path) 
         )
 
 
+_DISTRIBUTED_WORKER_SCRIPT = """
+import gc
+import os
+import sys
+from pathlib import Path
+
+import distributed
+import numpy as np
+
+import gribx
+
+sys.dont_write_bytecode = True
+
+combined_path = Path(sys.argv[1])
+files = [Path(p) for p in sys.argv[2:]]
+nj = int(os.environ["GRIBX_TEST_NJ"])
+ni = int(os.environ["GRIBX_TEST_NI"])
+raw_bytes = combined_path.read_bytes()
+
+with gribx.open_dataset(combined_path, chunks=None, backend_kwargs={"values_dtype": np.float64}) as ds_ref:
+    ref_t = ds_ref["t"].values.copy()
+    ref_u_reg = ds_ref["u"].isel(latitude=slice(4, 18), longitude=slice(8, 32)).values.copy()
+
+cluster = distributed.LocalCluster(
+    n_workers=2,
+    threads_per_worker=1,
+    processes=True,
+    dashboard_address=None,
+    silence_logs=50,
+)
+client = distributed.Client(cluster)
+try:
+    with gribx.open_dataset(
+        combined_path,
+        chunks="auto",
+        backend_kwargs={"values_dtype": np.float64},
+    ) as ds_single:
+        assert ds_single["t"].chunksizes["latitude"] == (nj,)
+        assert ds_single["t"].chunksizes["longitude"] == (ni,)
+        got_t = ds_single["t"].compute().values
+        got_u_reg = ds_single["u"].isel(latitude=slice(4, 18), longitude=slice(8, 32)).compute().values
+        np.testing.assert_allclose(got_t, ref_t, rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(got_u_reg, ref_u_reg, rtol=0.0, atol=0.0)
+
+    with gribx.open_mfdataset(
+        files,
+        chunks="auto",
+        parallel=True,
+        backend_kwargs={"values_dtype": np.float64},
+    ) as ds_mf:
+        assert ds_mf["t"].chunksizes["latitude"] == (nj,)
+        assert ds_mf["t"].chunksizes["longitude"] == (ni,)
+        got_mf_t = ds_mf["t"].compute().values
+        got_mf_u_reg = ds_mf["u"].isel(latitude=slice(4, 18), longitude=slice(8, 32)).compute().values
+        np.testing.assert_allclose(got_mf_t, ref_t, rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(got_mf_u_reg, ref_u_reg, rtol=0.0, atol=0.0)
+
+    with gribx.open_dataset(
+        raw_bytes,
+        chunks="auto",
+        backend_kwargs={"values_dtype": np.float64},
+    ) as ds_mem:
+        got_mem_reg = ds_mem["u"].isel(latitude=slice(4, 18), longitude=slice(8, 32)).compute().values
+        np.testing.assert_allclose(got_mem_reg, ref_u_reg, rtol=0.0, atol=0.0)
+finally:
+    try:
+        client.close(timeout=10)
+    finally:
+        cluster.close(timeout=10)
+    gc.collect()
+    sys.stdout.flush()
+    sys.stderr.flush()
+"""
+
+
 def test_dask_distributed_client_open_dataset_and_mfdataset(tmp_path: Path) -> None:
     pytest.importorskip("dask")
-    distributed = pytest.importorskip("dask.distributed")
-    import gribx
+    pytest.importorskip("dask.distributed")
 
     ni, nj = 48, 25
     combined_path, files = _write_regular_ll_files(
@@ -382,50 +458,19 @@ def test_dask_distributed_client_open_dataset_and_mfdataset(tmp_path: Path) -> N
         short_names=("t", "u"),
         packing="ccsds",
     )
-    raw_bytes = combined_path.read_bytes()
 
-    with gribx.open_dataset(combined_path, chunks=None, backend_kwargs={"values_dtype": np.float64}) as ds_ref:
-        ref_t = ds_ref["t"].values.copy()
-        ref_u_reg = ds_ref["u"].isel(latitude=slice(4, 18), longitude=slice(8, 32)).values.copy()
-
-    client = distributed.Client(
-        n_workers=2,
-        threads_per_worker=1,
-        processes=True,
-        dashboard_address=None,
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["GRIBX_TEST_NI"] = str(ni)
+    env["GRIBX_TEST_NJ"] = str(nj)
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", _DISTRIBUTED_WORKER_SCRIPT, str(combined_path), *(str(p) for p in files)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    try:
-        with gribx.open_dataset(
-            combined_path,
-            chunks="auto",
-            backend_kwargs={"values_dtype": np.float64},
-        ) as ds_single:
-            assert ds_single["t"].chunksizes["latitude"] == (nj,)
-            assert ds_single["t"].chunksizes["longitude"] == (ni,)
-            got_t = ds_single["t"].compute().values
-            got_u_reg = ds_single["u"].isel(latitude=slice(4, 18), longitude=slice(8, 32)).compute().values
-            np.testing.assert_allclose(got_t, ref_t, rtol=0.0, atol=0.0)
-            np.testing.assert_allclose(got_u_reg, ref_u_reg, rtol=0.0, atol=0.0)
-
-        with gribx.open_mfdataset(
-            files,
-            chunks="auto",
-            parallel=True,
-            backend_kwargs={"values_dtype": np.float64},
-        ) as ds_mf:
-            assert ds_mf["t"].chunksizes["latitude"] == (nj,)
-            assert ds_mf["t"].chunksizes["longitude"] == (ni,)
-            got_mf_t = ds_mf["t"].compute().values
-            got_mf_u_reg = ds_mf["u"].isel(latitude=slice(4, 18), longitude=slice(8, 32)).compute().values
-            np.testing.assert_allclose(got_mf_t, ref_t, rtol=0.0, atol=0.0)
-            np.testing.assert_allclose(got_mf_u_reg, ref_u_reg, rtol=0.0, atol=0.0)
-
-        with gribx.open_dataset(
-            raw_bytes,
-            chunks="auto",
-            backend_kwargs={"values_dtype": np.float64},
-        ) as ds_mem:
-            got_mem_reg = ds_mem["u"].isel(latitude=slice(4, 18), longitude=slice(8, 32)).compute().values
-            np.testing.assert_allclose(got_mem_reg, ref_u_reg, rtol=0.0, atol=0.0)
-    finally:
-        client.close()
+    assert proc.returncode == 0, (
+        f"distributed subprocess exited {proc.returncode}\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )

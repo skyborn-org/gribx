@@ -29,6 +29,7 @@ class GribIndex:
         definitions_path: list[str] | None = None,
         read_pv: bool = False,
         skip_corrupted: bool = False,
+        filter_by_keys: dict[str, Any] | None = None,
     ) -> GribIndex: ...
     @staticmethod
     def open_parallel(
@@ -45,6 +46,7 @@ class GribIndex:
         definitions_path: list[str] | None = None,
         read_pv: bool = False,
         skip_corrupted: bool = False,
+        filter_by_keys: dict[str, Any] | None = None,
     ) -> GribIndex: ...
     @staticmethod
     def from_chunks(
@@ -53,6 +55,7 @@ class GribIndex:
         definitions_path: list[str] | None = None,
         read_pv: bool = False,
         skip_corrupted: bool = False,
+        filter_by_keys: dict[str, Any] | None = None,
     ) -> GribIndex: ...
     @property
     def skipped_offsets(self) -> list[int]: ...
@@ -137,8 +140,9 @@ def lookup_grib2_param(
     type_of_level: str | None = None,
     definitions_path: list[str] | None = None,
 ) -> dict[str, int] | None: ...
-# Supported `packing` values:
+# Supported `packing` values (up to 64-bit integer packing for Simple/Complex):
 #   "simple" | "grid_simple"
+#   "grid_simple_matrix"
 #   "complex" | "grid_complex"
 #   "complex_spatial" | "complex_spd" | "grid_complex_spatial_differencing" | "grid_second_order"
 #   "complex_spatial_1" | "complex_spd_1"
@@ -148,6 +152,8 @@ def lookup_grib2_param(
 #   "ccsds" | "grid_ccsds"
 #   "spectral_simple"
 #   "spectral_complex"
+#   "spectral_ieee"
+#   "bifourier_complex"
 #   "log_simple" | "grid_simple_log_preprocessing"
 #   "run_length" | "grid_run_length"
 def encode_grib2_message(

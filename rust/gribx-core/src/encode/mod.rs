@@ -32,10 +32,11 @@ pub use grib1::{
     encode_grib1_message, encode_ibm_f32, Grib1EncodeSpec,
 };
 
-use packing::append_grib2_sections_5_6_7_with_spectral;
+use packing::append_grib2_sections_5_6_7_with_all_trunc;
 pub use packing::{
-    append_grib2_sections_5_6_7, build_section6, encode_signed1, encode_signed2, encode_signed4,
-    estimate_sections_5_6_7_len, pack_grib2_sections_5_6_7, BitWriter, InputValues, PackingSpec,
+    append_bifourier_complex_sections_5_6_7, append_grib2_sections_5_6_7, build_section6,
+    encode_signed1, encode_signed2, encode_signed4, estimate_sections_5_6_7_len,
+    pack_grib2_sections_5_6_7, BitWriter, InputValues, PackingSpec,
 };
 pub use sections::{
     build_section0, build_section1, build_section3, build_section4, encode_surface_level,
@@ -55,7 +56,11 @@ pub fn encode_grib2_message<'a>(
     packing: PackingSpec,
 ) -> Result<Vec<u8>, EncodeError> {
     let values = values.into();
-    let (expected_points, ni, nj) = spec.grid.expected_points()?;
+    let (expected_points, ni, nj) = if let Some(ref ext) = spec.extended_grid {
+        ext.expected_points()?
+    } else {
+        spec.grid.expected_points()?
+    };
     if values.len() != expected_points {
         return Err(EncodeError::GridSizeMismatch {
             expected: expected_points,
@@ -82,7 +87,27 @@ pub fn encode_grib2_message<'a>(
         GridSpec::SphericalHarmonics { j, k, m } => Some((j, k, m)),
         _ => None,
     };
-    append_grib2_sections_5_6_7_with_spectral(&mut out, values, packing, ni, nj, spectral_trunc)?;
+    let bifourier_trunc = if s3.len() >= 24 {
+        let gdt = u16::from_be_bytes([s3[12], s3[13]]);
+        if matches!(gdt, 61..=63) {
+            let bif_i = u32::from_be_bytes([s3[15], s3[16], s3[17], s3[18]]);
+            let bif_j = u32::from_be_bytes([s3[19], s3[20], s3[21], s3[22]]);
+            Some((bif_i, bif_j, s3[23]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    append_grib2_sections_5_6_7_with_all_trunc(
+        &mut out,
+        values,
+        packing,
+        ni,
+        nj,
+        spectral_trunc,
+        bifourier_trunc,
+    )?;
     out.extend_from_slice(b"7777");
 
     let total_len = out.len() as u64;

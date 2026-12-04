@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import inspect
 import io
 import json
 import logging
@@ -87,6 +88,12 @@ EXTRA_DATA_ATTRIBUTES_KEYS = [
     "numberOfFrequencies",
     "NV",
     "gridDefinitionDescription",
+    "localDefinitionNumber",
+    "marsClass",
+    "marsType",
+    "marsStream",
+    "experimentVersionNumber",
+    "marsDomain",
 ]
 
 GRID_TYPE_MAP: dict[str, list[str]] = {
@@ -333,14 +340,247 @@ GRID_TYPE_MAP: dict[str, list[str]] = {
         "jPointsAreConsecutive",
         "jScansPositively",
     ],
+    "mercator": [
+        "Nx",
+        "Ny",
+        "LaDInDegrees",
+        "DiInMetres",
+        "DjInMetres",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+        "latitudeOfFirstGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "longitudeOfLastGridPointInDegrees",
+        "orientationOfTheGridInDegrees",
+    ],
+    "polar_stereographic": [
+        "Nx",
+        "Ny",
+        "LaDInDegrees",
+        "orientationOfTheGridInDegrees",
+        "DxInMetres",
+        "DyInMetres",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+        "latitudeOfFirstGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "projectionCentreFlag",
+    ],
+    "varres_ll": [
+        "Nx",
+        "Ny",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+    ],
+    "varres_rotated_ll": [
+        "Nx",
+        "Ny",
+        "angleOfRotationInDegrees",
+        "latitudeOfSouthernPoleInDegrees",
+        "longitudeOfSouthernPoleInDegrees",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+    ],
+    "mercator_lam": [
+        "Nx",
+        "Ny",
+        "LaDInDegrees",
+        "DiInMetres",
+        "DjInMetres",
+        "latitudeOfFirstGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+        "longitudeOfLastGridPointInDegrees",
+        "orientationOfTheGridInDegrees",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+    ],
+    "polar_stereographic_lam": [
+        "Nx",
+        "Ny",
+        "LaDInDegrees",
+        "orientationOfTheGridInDegrees",
+        "DxInMetres",
+        "DyInMetres",
+        "latitudeOfFirstGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "projectionCentreFlag",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+    ],
+    "lambert_lam": [
+        "Nx",
+        "Ny",
+        "LaDInDegrees",
+        "LoVInDegrees",
+        "Latin1InDegrees",
+        "Latin2InDegrees",
+        "DxInMetres",
+        "DyInMetres",
+        "latitudeOfFirstGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "latitudeOfSouthernPoleInDegrees",
+        "longitudeOfSouthernPoleInDegrees",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+    ],
     "unstructured_grid": [
         "numberOfPoints",
         "uuidOfHGrid",
         "numberOfGridUsed",
         "numberOfGridInReference",
     ],
+    "triangular_grid": [
+        "numberOfPoints",
+        "n2",
+        "n3",
+        "Ni",
+        "nd",
+        "latitudeOfThePolePointInDegrees",
+        "longitudeOfThePolePointInDegrees",
+        "longitudeOfFirstDiamondCentreLineInDegrees",
+        "gridPointPosition",
+        "numberingOrderOfDiamonds",
+        "scanningModeForOneDiamond",
+        "totalNumberOfGridPoints",
+    ],
+    "equatorial_azimuthal_equidistant": [
+        "Nx",
+        "Ny",
+        "DxInMetres",
+        "DyInMetres",
+        "latitudeOfFirstGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+    ],
+    "azimuth_range": [
+        "Nb",
+        "Nr",
+        "latitudeOfCentrePointInDegrees",
+        "longitudeOfCentrePointInDegrees",
+        "Dx",
+        "Dstart",
+        "iScansNegatively",
+        "jPointsAreConsecutive",
+        "jScansPositively",
+    ],
+    "irregular_latlon": ["numberOfPoints"],
+    "cross_section": [
+        "numberOfHorizontalPoints",
+        "numberOfVerticalPoints",
+        "latitudeOfFirstGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+        "longitudeOfLastGridPointInDegrees",
+        "typeOfHorizontalLine",
+        "meaningOfVerticalCoordinate",
+        "verticalCoordinate",
+        "NC",
+    ],
+    "Hovmoller": [
+        "numberOfHorizontalPoints",
+        "numberOfTimeSteps",
+        "latitudeOfFirstGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+        "longitudeOfLastGridPointInDegrees",
+        "typeOfHorizontalLine",
+        "unitOfOffsetFromReferenceTime",
+        "offsetFromReferenceOfFirstTime",
+        "typeOfTimeIncrement",
+        "unitOfTimeIncrement",
+        "timeIncrement",
+    ],
+    "hovmoller": [
+        "numberOfHorizontalPoints",
+        "numberOfTimeSteps",
+        "latitudeOfFirstGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+        "longitudeOfLastGridPointInDegrees",
+        "typeOfHorizontalLine",
+        "unitOfOffsetFromReferenceTime",
+        "offsetFromReferenceOfFirstTime",
+        "typeOfTimeIncrement",
+        "unitOfTimeIncrement",
+        "timeIncrement",
+    ],
+    "time_section": ["numberOfTimeSteps", "numberOfVerticalPoints", "NC"],
     "sh": ["M", "K", "J"],
+    "rotated_sh": [
+        "M",
+        "K",
+        "J",
+        "angleOfRotationInDegrees",
+        "latitudeOfSouthernPoleInDegrees",
+        "longitudeOfSouthernPoleInDegrees",
+    ],
+    "stretched_sh": [
+        "M",
+        "K",
+        "J",
+        "stretchingFactor",
+        "latitudeOfStretchingPoleInDegrees",
+        "longitudeOfStretchingPoleInDegrees",
+    ],
+    "stretched_rotated_sh": [
+        "M",
+        "K",
+        "J",
+        "angleOfRotationInDegrees",
+        "latitudeOfSouthernPoleInDegrees",
+        "longitudeOfSouthernPoleInDegrees",
+        "stretchingFactor",
+        "latitudeOfStretchingPoleInDegrees",
+        "longitudeOfStretchingPoleInDegrees",
+    ],
+    "mercator_bf": [
+        "biFourierResolutionParameterN",
+        "biFourierResolutionParameterM",
+        "biFourierTruncationType",
+        "LxInMetres",
+        "LuxInMetres",
+        "LcxInMetres",
+        "LyInMetres",
+        "LuyInMetres",
+        "LcyInMetres",
+    ],
+    "polar_stereographic_bf": [
+        "biFourierResolutionParameterN",
+        "biFourierResolutionParameterM",
+        "biFourierTruncationType",
+        "LxInMetres",
+        "LuxInMetres",
+        "LcxInMetres",
+        "LyInMetres",
+        "LuyInMetres",
+        "LcyInMetres",
+    ],
+    "lambert_bf": [
+        "biFourierResolutionParameterN",
+        "biFourierResolutionParameterM",
+        "biFourierTruncationType",
+        "LxInMetres",
+        "LuxInMetres",
+        "LcxInMetres",
+        "LyInMetres",
+        "LuyInMetres",
+        "LcyInMetres",
+    ],
     "healpix": ["Nside", "orderingConvention", "gridPointPosition"],
+    "UTM": ["Nx", "Ny", "DxInMetres", "DyInMetres"],
+    "simple_polyconic": ["Nx", "Ny", "DxInMetres", "DyInMetres"],
+    "miller": ["Nx", "Ny", "DxInMetres", "DyInMetres"],
 }
 
 ENSEMBLE_KEYS = ["number"]
@@ -457,6 +697,18 @@ COORD_ATTRS: dict[str, dict[str, Any]] = {
         "long_name": "time",
     },
     "forecastMonth": {"units": "1", "long_name": "months since forecast_reference_time"},
+    # radar / polar / section
+    "azimuth": {
+        "units": "degrees",
+        "standard_name": "sensor_azimuth_angle",
+        "long_name": "azimuth angle",
+    },
+    "range": {"units": "m", "long_name": "range along radial"},
+    "radial": {"units": "1", "long_name": "radial index"},
+    "bin": {"units": "1", "long_name": "range bin index"},
+    "vertical": {"units": "1", "long_name": "vertical section index"},
+    "horizontal": {"units": "1", "long_name": "horizontal section index"},
+    "time_step": {"units": "1", "long_name": "time section index"},
 }
 
 GEOCACHE: dict[
@@ -935,6 +1187,20 @@ def _build_contiguous_ranges_1d(indices: list[int]) -> list[tuple[int, int]] | N
     return ranges
 
 
+def _freeze_filter_items(
+    filter_by_keys: Mapping[str, Any] | None,
+) -> tuple[tuple[str, Any], ...] | None:
+    if not filter_by_keys:
+        return None
+    items: list[tuple[str, Any]] = []
+    for key in sorted(filter_by_keys):
+        val = filter_by_keys[key]
+        if isinstance(val, list):
+            val = tuple(val)
+        items.append((str(key), val))
+    return tuple(items)
+
+
 def _build_source_spec(
     path: Any,
     *,
@@ -942,13 +1208,15 @@ def _build_source_spec(
     errors: str = "warn",
     prefer_local: bool = False,
     definitions_path: Sequence[str] | None = None,
+    filter_by_keys: Mapping[str, Any] | None = None,
 ) -> tuple[Any, ...]:
     """Build a compact picklable source descriptor for file- or memory-backed arrays."""
     read_pv = "pv" in set(read_keys)
     defs_list = defs_list_or_none(definitions_path)
     skip_corrupted = errors != "raise"
     if isinstance(path, (str, os.PathLike)):
-        return (
+        frozen_fbk = _freeze_filter_items(filter_by_keys)
+        base: tuple[Any, ...] = (
             "file",
             os.path.abspath(os.fspath(path)),
             read_pv,
@@ -956,6 +1224,7 @@ def _build_source_spec(
             tuple(defs_list or ()),
             skip_corrupted,
         )
+        return base + (frozen_fbk,) if frozen_fbk is not None else base
     return (
         "memory",
         read_pv,
@@ -992,6 +1261,27 @@ def _pack_memory_messages(
     return msgs, remap
 
 
+_BASE_GRIB_INDEX = GribIndex
+
+
+def _method_accepts_kwarg(cls_obj: Any, method_name: str, kwarg: str) -> bool:
+    fn = getattr(cls_obj, method_name, None)
+    if fn is None:
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.name == kwarg:
+            return True
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        base_fn = getattr(_BASE_GRIB_INDEX, method_name, None)
+        if base_fn is not None and base_fn is not fn:
+            return _method_accepts_kwarg(_BASE_GRIB_INDEX, method_name, kwarg)
+    return False
+
+
 def _open_index_from_bytes(
     raw_bytes: bytes | memoryview,
     *,
@@ -999,21 +1289,43 @@ def _open_index_from_bytes(
     definitions_path: list[str] | None = None,
     read_pv: bool = False,
     skip_corrupted: bool = True,
-) -> GribIndex:
+    filter_by_keys: dict[str, Any] | None = None,
+) -> tuple[GribIndex, bool]:
+    if filter_by_keys and _method_accepts_kwarg(GribIndex, "from_bytes", "filter_by_keys"):
+        try:
+            return (
+                GribIndex.from_bytes(
+                    raw_bytes,  # type: ignore[arg-type]
+                    prefer_local=prefer_local,
+                    definitions_path=definitions_path,
+                    read_pv=read_pv,
+                    skip_corrupted=skip_corrupted,
+                    filter_by_keys=filter_by_keys,  # type: ignore[call-arg]
+                ),
+                True,
+            )
+        except TypeError:
+            pass
     try:
-        return GribIndex.from_bytes(
-            raw_bytes,  # type: ignore[arg-type]
-            prefer_local=prefer_local,
-            definitions_path=definitions_path,
-            read_pv=read_pv,
-            skip_corrupted=skip_corrupted,
+        return (
+            GribIndex.from_bytes(
+                raw_bytes,  # type: ignore[arg-type]
+                prefer_local=prefer_local,
+                definitions_path=definitions_path,
+                read_pv=read_pv,
+                skip_corrupted=skip_corrupted,
+            ),
+            False,
         )
     except TypeError:
-        return GribIndex.from_bytes(
-            raw_bytes,  # type: ignore[arg-type]
-            prefer_local=prefer_local,
-            definitions_path=definitions_path,
-            read_pv=read_pv,
+        return (
+            GribIndex.from_bytes(
+                raw_bytes,  # type: ignore[arg-type]
+                prefer_local=prefer_local,
+                definitions_path=definitions_path,
+                read_pv=read_pv,
+            ),
+            False,
         )
 
 
@@ -1024,15 +1336,34 @@ def _open_index_from_chunks(
     definitions_path: list[str] | None = None,
     read_pv: bool = False,
     skip_corrupted: bool = True,
-) -> GribIndex:
+    filter_by_keys: dict[str, Any] | None = None,
+) -> tuple[GribIndex, bool]:
     from_chunks = getattr(GribIndex, "from_chunks", None)
     if callable(from_chunks):
-        return from_chunks(
-            chunks,
-            prefer_local=prefer_local,
-            definitions_path=definitions_path,
-            read_pv=read_pv,
-            skip_corrupted=skip_corrupted,
+        if filter_by_keys and _method_accepts_kwarg(GribIndex, "from_chunks", "filter_by_keys"):
+            try:
+                return (
+                    from_chunks(
+                        chunks,
+                        prefer_local=prefer_local,
+                        definitions_path=definitions_path,
+                        read_pv=read_pv,
+                        skip_corrupted=skip_corrupted,
+                        filter_by_keys=filter_by_keys,
+                    ),
+                    True,
+                )
+            except TypeError:
+                pass
+        return (
+            from_chunks(
+                chunks,
+                prefer_local=prefer_local,
+                definitions_path=definitions_path,
+                read_pv=read_pv,
+                skip_corrupted=skip_corrupted,
+            ),
+            False,
         )
     return _open_index_from_bytes(
         b"".join(bytes(c) for c in chunks),
@@ -1040,6 +1371,7 @@ def _open_index_from_chunks(
         definitions_path=definitions_path,
         read_pv=read_pv,
         skip_corrupted=skip_corrupted,
+        filter_by_keys=filter_by_keys,
     )
 
 
@@ -1078,21 +1410,27 @@ class GribxOnDiskArray:
         if self._index is None:
             kind = self._source_spec[0]
             if kind == "file":
-                _, path_str, read_pv, prefer_local, defs_tuple, skip_corrupted = self._source_spec
+                _, path_str, read_pv, prefer_local, defs_tuple, skip_corrupted, *rest = self._source_spec
+                fbk_dict = (
+                    {k: list(v) if isinstance(v, tuple) else v for k, v in rest[0]}
+                    if rest and rest[0]
+                    else None
+                )
                 self._index = open_grib_index(
                     path_str,
                     read_keys=("pv",) if read_pv else (),
                     errors="ignore" if skip_corrupted else "raise",
                     prefer_local=prefer_local,
                     definitions_path=list(defs_tuple) if defs_tuple else None,
-                    cache_index=True,
+                    cache_index=not bool(fbk_dict),
+                    filter_by_keys=fbk_dict,
                 )
             elif kind == "memory":
                 _, read_pv, prefer_local, defs_tuple, skip_corrupted = self._source_spec
                 raw_payload = self._raw_payload
                 defs_list = list(defs_tuple) if defs_tuple else None
                 if isinstance(raw_payload, (list, tuple)):
-                    self._index = _open_index_from_chunks(
+                    self._index, _ = _open_index_from_chunks(
                         raw_payload,
                         prefer_local=prefer_local,
                         definitions_path=defs_list,
@@ -1100,7 +1438,7 @@ class GribxOnDiskArray:
                         skip_corrupted=skip_corrupted,
                     )
                 else:
-                    self._index = _open_index_from_bytes(
+                    self._index, _ = _open_index_from_bytes(
                         raw_payload or b"",
                         prefer_local=prefer_local,
                         definitions_path=defs_list,
@@ -1450,6 +1788,139 @@ def enforce_unique_attributes(
     return attributes
 
 
+def _extract_azimuth_array(
+    gcoords: Mapping[str, Any],
+    first: SubmessageView,
+    nr: int,
+) -> np.ndarray:
+    for key in ("azimuth", "azimuths"):
+        raw = gcoords.get(key)
+        if raw is not None:
+            arr = np.atleast_1d(np.asarray(raw, dtype=np.float64))
+            if arr.size == nr:
+                return arr
+    raw_meta = first.get("azimuths")
+    if raw_meta is not None:
+        arr = np.atleast_1d(np.asarray(raw_meta, dtype=np.float64))
+        if arr.size == nr:
+            return arr
+    radials = first.get("radials")
+    if isinstance(radials, Sequence) and len(radials) == nr:
+        vals: list[float] = []
+        for entry in radials:
+            if isinstance(entry, Mapping):
+                az = entry.get("startingAzimuthInDegrees", entry.get("azimuth"))
+                if az is None and "startingAzimuth" in entry:
+                    az = float(entry["startingAzimuth"]) * 0.1
+                vals.append(float(az if az is not None else len(vals)))
+            elif isinstance(entry, (tuple, list)) and entry:
+                vals.append(float(entry[0]))
+        if len(vals) == nr:
+            return np.asarray(vals, dtype=np.float64)
+    return np.arange(nr, dtype=np.float64)
+
+
+def _extract_range_array(
+    gcoords: Mapping[str, Any],
+    first: SubmessageView,
+    nb: int,
+) -> np.ndarray:
+    for key in ("range", "ranges"):
+        raw = gcoords.get(key)
+        if raw is not None:
+            arr = np.atleast_1d(np.asarray(raw, dtype=np.float64))
+            if arr.size == nb:
+                return arr
+    dx = first.get("Dx", first.get("spacingOfBinsAlongRadials"))
+    dstart = first.get("Dstart", first.get("offsetFromOriginToInnerBound", 0.0))
+    if dx is not None:
+        return float(dstart) + (np.arange(nb, dtype=np.float64) + 0.5) * float(dx)
+    return np.arange(nb, dtype=np.float64)
+
+
+def _build_section_geo_coords(
+    gcoords: Mapping[str, Any],
+    first: SubmessageView,
+    encode_cf: Sequence[str],
+    *,
+    n_points: int,
+    nh_raw: Any,
+    n2_raw: Any,
+    second_dim: str,
+    second_keys: tuple[str, ...],
+) -> tuple[tuple[str, ...], tuple[int, ...], dict[str, Variable]]:
+    geo_coord_vars: dict[str, Variable] = {}
+    if (
+        "geography" in encode_cf
+        and nh_raw is not None
+        and n2_raw is not None
+        and int(nh_raw) > 0
+        and int(n2_raw) > 0
+        and int(nh_raw) * int(n2_raw) == n_points
+    ):
+        nh, n2 = int(nh_raw), int(n2_raw)
+        j_consec = int(first.get("jPointsAreConsecutive", 0))
+        if j_consec == 0:
+            geo_dims: tuple[str, ...] = (second_dim, "horizontal")
+            geo_shape: tuple[int, ...] = (n2, nh)
+        else:
+            geo_dims = ("horizontal", second_dim)
+            geo_shape = (nh, n2)
+        if "latitudes" in gcoords and "longitudes" in gcoords:
+            lats = np.asarray(gcoords["latitudes"], dtype=np.float64)
+            lons = np.asarray(gcoords["longitudes"], dtype=np.float64)
+            if lats.size == nh and lons.size == nh:
+                lat_dims: tuple[str, ...] = ("horizontal",)
+                lat_data, lon_data = lats.ravel(), lons.ravel()
+            elif lats.size == n_points and lons.size == n_points:
+                lat_dims = geo_dims
+                lat_data, lon_data = lats.reshape(geo_shape), lons.reshape(geo_shape)
+            else:
+                lat_dims = ()
+                lat_data = lon_data = None
+            if lat_data is not None and lon_data is not None:
+                geo_coord_vars["latitude"] = Variable(
+                    dimensions=lat_dims,
+                    data=lat_data,
+                    attributes=COORD_ATTRS["latitude"].copy(),
+                )
+                geo_coord_vars["longitude"] = Variable(
+                    dimensions=lat_dims,
+                    data=lon_data,
+                    attributes=COORD_ATTRS["longitude"].copy(),
+                )
+        for skey in second_keys:
+            raw_sec = gcoords.get(skey)
+            if raw_sec is not None:
+                sec_arr = np.atleast_1d(np.asarray(raw_sec))
+                if sec_arr.size == n2:
+                    geo_coord_vars[second_dim] = Variable(
+                        dimensions=(second_dim,),
+                        data=sec_arr,
+                        attributes=COORD_ATTRS.get(second_dim, {}).copy(),
+                    )
+                    break
+        return geo_dims, geo_shape, geo_coord_vars
+
+    geo_dims = ("values",)
+    geo_shape = (n_points,)
+    if "latitudes" in gcoords and "longitudes" in gcoords:
+        lats = np.asarray(gcoords["latitudes"], dtype=np.float64).ravel()
+        lons = np.asarray(gcoords["longitudes"], dtype=np.float64).ravel()
+        if lats.size == n_points and lons.size == n_points:
+            geo_coord_vars["latitude"] = Variable(
+                dimensions=("values",),
+                data=lats,
+                attributes=COORD_ATTRS["latitude"].copy(),
+            )
+            geo_coord_vars["longitude"] = Variable(
+                dimensions=("values",),
+                data=lons,
+                attributes=COORD_ATTRS["longitude"].copy(),
+            )
+    return geo_dims, geo_shape, geo_coord_vars
+
+
 def build_geography_coordinates(
     grib_index: GribIndex,
     first: SubmessageView,
@@ -1463,13 +1934,87 @@ def build_geography_coordinates(
     kind = gcoords["kind"]
     grid_type = first.get("gridType", "unknown")
 
-    if "geography" in encode_cf and kind == "regular_1d":
+    if grid_type == "azimuth_range" or kind in ("azimuth_range", "radar"):
+        n_points = int(first["numberOfPoints"])
+        nr_raw = gcoords.get("nr", first.get("Nr", first.get("numberOfRadials")))
+        nb_raw = gcoords.get("nb", first.get("Nb", first.get("numberOfDataBinsAlongRadials")))
+        if (nr_raw is None or nb_raw is None) and "latitudes" in gcoords:
+            lat_arr = np.asarray(gcoords["latitudes"], dtype=np.float64)
+            if lat_arr.ndim == 2:
+                nr_raw, nb_raw = lat_arr.shape
+        if (
+            "geography" in encode_cf
+            and nr_raw is not None
+            and nb_raw is not None
+            and int(nr_raw) * int(nb_raw) == n_points
+        ):
+            nr, nb = int(nr_raw), int(nb_raw)
+            geo_dims: tuple[str, ...] = ("radial", "bin")
+            geo_shape: tuple[int, ...] = (nr, nb)
+            geo_coord_vars["azimuth"] = Variable(
+                dimensions=("radial",),
+                data=_extract_azimuth_array(gcoords, first, nr),
+                attributes=COORD_ATTRS["azimuth"].copy(),
+            )
+            geo_coord_vars["range"] = Variable(
+                dimensions=("bin",),
+                data=_extract_range_array(gcoords, first, nb),
+                attributes=COORD_ATTRS["range"].copy(),
+            )
+            if "latitudes" in gcoords and "longitudes" in gcoords:
+                geo_coord_vars["latitude"] = Variable(
+                    dimensions=("radial", "bin"),
+                    data=np.asarray(gcoords["latitudes"], dtype=np.float64).reshape(geo_shape),
+                    attributes=COORD_ATTRS["latitude"].copy(),
+                )
+                geo_coord_vars["longitude"] = Variable(
+                    dimensions=("radial", "bin"),
+                    data=np.asarray(gcoords["longitudes"], dtype=np.float64).reshape(geo_shape),
+                    attributes=COORD_ATTRS["longitude"].copy(),
+                )
+        else:
+            geo_dims = ("values",)
+            geo_shape = (n_points,)
+            if "latitudes" in gcoords and "longitudes" in gcoords:
+                geo_coord_vars["latitude"] = Variable(
+                    dimensions=("values",),
+                    data=np.asarray(gcoords["latitudes"], dtype=np.float64).ravel(),
+                    attributes=COORD_ATTRS["latitude"].copy(),
+                )
+                geo_coord_vars["longitude"] = Variable(
+                    dimensions=("values",),
+                    data=np.asarray(gcoords["longitudes"], dtype=np.float64).ravel(),
+                    attributes=COORD_ATTRS["longitude"].copy(),
+                )
+    elif grid_type == "cross_section" or kind == "cross_section":
+        return _build_section_geo_coords(
+            gcoords,
+            first,
+            encode_cf,
+            n_points=int(first["numberOfPoints"]),
+            nh_raw=gcoords.get("nh", first.get("numberOfHorizontalPoints", first.get("Ni"))),
+            n2_raw=gcoords.get("nv", first.get("numberOfVerticalPoints", first.get("Nj"))),
+            second_dim="vertical",
+            second_keys=("vertical", "levels"),
+        )
+    elif grid_type in ("Hovmoller", "hovmoller") or kind in ("Hovmoller", "hovmoller"):
+        return _build_section_geo_coords(
+            gcoords,
+            first,
+            encode_cf,
+            n_points=int(first["numberOfPoints"]),
+            nh_raw=gcoords.get("nh", first.get("numberOfHorizontalPoints", first.get("Ni"))),
+            n2_raw=gcoords.get("nt", first.get("numberOfTimeSteps", first.get("NT", first.get("Nj")))),
+            second_dim="time_step",
+            second_keys=("time_steps", "times"),
+        )
+    elif "geography" in encode_cf and kind == "regular_1d":
         latitudes = np.atleast_1d(np.asarray(gcoords["latitudes"], dtype=np.float64))
         longitudes = np.atleast_1d(np.asarray(gcoords["longitudes"], dtype=np.float64))
         ny = int(first.get("Ny", latitudes.size))
         nx = int(first.get("Nx", longitudes.size))
-        geo_dims: tuple[str, ...] = ("latitude", "longitude")
-        geo_shape: tuple[int, ...] = (ny, nx)
+        geo_dims = ("latitude", "longitude")
+        geo_shape = (ny, nx)
         lat_attrs = COORD_ATTRS["latitude"].copy()
         if latitudes.size > 0 and latitudes[0] > latitudes[-1]:
             lat_attrs["stored_direction"] = "decreasing"
@@ -1504,15 +2049,20 @@ def build_geography_coordinates(
         n_points = int(first["numberOfPoints"])
         geo_dims = ("values",)
         geo_shape = (n_points,)
-        if kind == "reduced_1d":
+        if kind in ("reduced_1d", "irregular_1d", "unstructured_1d", "triangular_1d") or (
+            "latitudes" in gcoords
+            and "longitudes" in gcoords
+            and np.asarray(gcoords["latitudes"]).size == n_points
+            and np.asarray(gcoords["longitudes"]).size == n_points
+        ):
             geo_coord_vars["latitude"] = Variable(
                 dimensions=("values",),
-                data=np.asarray(gcoords["latitudes"], dtype=np.float64),
+                data=np.asarray(gcoords["latitudes"], dtype=np.float64).ravel(),
                 attributes=COORD_ATTRS["latitude"].copy(),
             )
             geo_coord_vars["longitude"] = Variable(
                 dimensions=("values",),
-                data=np.asarray(gcoords["longitudes"], dtype=np.float64),
+                data=np.asarray(gcoords["longitudes"], dtype=np.float64).ravel(),
                 attributes=COORD_ATTRS["longitude"].copy(),
             )
         elif "geography" not in encode_cf and kind in ("regular_1d", "regular_2d"):
@@ -1579,6 +2129,28 @@ def read_data_var_attrs(first: SubmessageView, extra_keys: list[str]) -> dict[st
                 value = np.asarray(value)
             attributes["GRIB_" + key] = value
     return attributes
+
+
+_MARS_META_KEYS: tuple[tuple[str, str], ...] = (
+    ("localDefinitionNumber", "localDefinitionNumber"),
+    ("marsClass", "class"),
+    ("marsType", "type"),
+    ("marsStream", "stream"),
+    ("experimentVersionNumber", "expver"),
+    ("marsDomain", "domain"),
+)
+
+
+def extract_mars_attributes(meta: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract normalized Section 2 MARS attributes from a submessage metadata mapping."""
+    out: dict[str, Any] = {}
+    for canonical, alias in _MARS_META_KEYS:
+        val = meta.get(canonical)
+        if val is None:
+            val = meta.get(alias)
+        if val is not None and val not in ("undef", "unknown"):
+            out[canonical] = val
+    return out
 
 
 def _clone_geo_coords(
@@ -1920,6 +2492,10 @@ class Dataset:
             filter_by_keys=filter_by_keys,
         )
 
+    def mars_attributes(self, index: int = 0) -> dict[str, Any]:
+        """Return normalized Section 2 MARS attributes for submessage ``index``."""
+        return extract_mars_attributes(self._resolve_grib_index().meta_one(index))
+
 
 def compute_index_keys(
     time_dims: Sequence[str] = ("time", "step"),
@@ -1987,7 +2563,7 @@ def source_display_label(source: Any) -> str:
     return os.fspath(source)
 
 
-def open_grib_index(
+def _open_grib_index_with_status(
     path: Any,
     *,
     read_keys: Iterable[str] = (),
@@ -1995,11 +2571,13 @@ def open_grib_index(
     prefer_local: bool = False,
     definitions_path: Sequence[str] | None = None,
     cache_index: bool = True,
-) -> GribIndex:
-    """Open a GRIB file, ``bytes`` buffer, chunk sequence, or file-like stream via ``GribIndex``."""
+    filter_by_keys: Mapping[str, Any] | None = None,
+) -> tuple[GribIndex, bool]:
+    """Open a GRIB source via ``GribIndex``, returning ``(index, is_partial_filtered)``."""
     read_pv = "pv" in set(read_keys)
     defs_list = list(definitions_path) if definitions_path is not None else None
     skip_corrupted = errors != "raise"
+    fbk = dict(filter_by_keys) if filter_by_keys else None
 
     if isinstance(path, (list, tuple)):
         path_str: str | None = None
@@ -2013,6 +2591,7 @@ def open_grib_index(
     cache_key: tuple[Any, ...] | None = None
     idx: GribIndex | None = None
     from_cache = False
+    is_partial_filtered = False
     if cache_index and path_str is not None:
         try:
             st = os.stat(path_str)
@@ -2028,6 +2607,7 @@ def open_grib_index(
         except OSError:
             cache_key = None
 
+    # Always check the full unfiltered LRU cache first before doing a filtered open.
     if cache_key is not None:
         with _INDEX_CACHE_LOCK:
             cached = _INDEX_CACHE.get(cache_key)
@@ -2038,39 +2618,55 @@ def open_grib_index(
 
     if idx is None:
         if raw_chunks is not None:
-            idx = _open_index_from_chunks(
+            idx, is_partial_filtered = _open_index_from_chunks(
                 raw_chunks,
                 prefer_local=prefer_local,
                 definitions_path=defs_list,
                 read_pv=read_pv,
                 skip_corrupted=skip_corrupted,
+                filter_by_keys=fbk,
             )
         elif raw_bytes is not None:
-            idx = _open_index_from_bytes(
+            idx, is_partial_filtered = _open_index_from_bytes(
                 raw_bytes,
                 prefer_local=prefer_local,
                 definitions_path=defs_list,
                 read_pv=read_pv,
                 skip_corrupted=skip_corrupted,
+                filter_by_keys=fbk,
             )
         else:
             assert path_str is not None
-            try:
-                idx = GribIndex.open(
-                    path_str,
-                    prefer_local=prefer_local,
-                    definitions_path=defs_list,
-                    read_pv=read_pv,
-                    skip_corrupted=skip_corrupted,
-                )
-            except TypeError:
-                # Compatibility fallback if compiled against an older extension lacking skip_corrupted
-                idx = GribIndex.open(
-                    path_str,
-                    prefer_local=prefer_local,
-                    definitions_path=defs_list,
-                    read_pv=read_pv,
-                )
+            if fbk and _method_accepts_kwarg(GribIndex, "open", "filter_by_keys"):
+                try:
+                    idx = GribIndex.open(
+                        path_str,
+                        prefer_local=prefer_local,
+                        definitions_path=defs_list,
+                        read_pv=read_pv,
+                        skip_corrupted=skip_corrupted,
+                        filter_by_keys=fbk,  # type: ignore[call-arg]
+                    )
+                    is_partial_filtered = True
+                except TypeError:
+                    idx = None
+            if idx is None:
+                try:
+                    idx = GribIndex.open(
+                        path_str,
+                        prefer_local=prefer_local,
+                        definitions_path=defs_list,
+                        read_pv=read_pv,
+                        skip_corrupted=skip_corrupted,
+                    )
+                except TypeError:
+                    # Compatibility fallback if compiled against an older extension lacking skip_corrupted
+                    idx = GribIndex.open(
+                        path_str,
+                        prefer_local=prefer_local,
+                        definitions_path=defs_list,
+                        read_pv=read_pv,
+                    )
 
     skipped = getattr(idx, "skipped_offsets", None)
     if skipped:
@@ -2082,15 +2678,39 @@ def open_grib_index(
             for off in skipped:
                 LOG.warning("skipping corrupted GRIB message at offset %d in %r", off, source_label)
 
-    if len(idx) == 0:
+    if not is_partial_filtered and len(idx) == 0:
         raise EOFError(f"No valid GRIB message found: {source_label!r}")
 
-    if cache_key is not None and not from_cache:
+    # Never store a partial filtered GribIndex into the unfiltered _INDEX_CACHE slot.
+    if cache_key is not None and not from_cache and not is_partial_filtered:
         with _INDEX_CACHE_LOCK:
             _INDEX_CACHE[cache_key] = idx
             _INDEX_CACHE.move_to_end(cache_key)
             while len(_INDEX_CACHE) > _INDEX_CACHE_MAXSIZE:
                 _INDEX_CACHE.popitem(last=False)
+    return idx, is_partial_filtered
+
+
+def open_grib_index(
+    path: Any,
+    *,
+    read_keys: Iterable[str] = (),
+    errors: str = "warn",
+    prefer_local: bool = False,
+    definitions_path: Sequence[str] | None = None,
+    cache_index: bool = True,
+    filter_by_keys: Mapping[str, Any] | None = None,
+) -> GribIndex:
+    """Open a GRIB file, ``bytes`` buffer, chunk sequence, or file-like stream via ``GribIndex``."""
+    idx, _ = _open_grib_index_with_status(
+        path,
+        read_keys=read_keys,
+        errors=errors,
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
+        cache_index=cache_index,
+        filter_by_keys=filter_by_keys,
+    )
     return idx
 
 
@@ -2133,14 +2753,16 @@ def open_file(
     read_keys_list = list(read_keys)
     fbk = dict(filter_by_keys or {})
     time_dims_tuple = tuple(time_dims)
+    is_partial_filtered = False
     if grib_index is None:
-        grib_index = open_grib_index(
+        grib_index, is_partial_filtered = _open_grib_index_with_status(
             path,
             read_keys=read_keys_list,
             errors=errors,
             prefer_local=prefer_local,
             definitions_path=defs_list_or_none(definitions_path),
             cache_index=cache_index,
+            filter_by_keys=fbk or None,
         )
     source_spec = _build_source_spec(
         path,
@@ -2148,6 +2770,7 @@ def open_file(
         errors=errors,
         prefer_local=prefer_local,
         definitions_path=definitions_path,
+        filter_by_keys=fbk if is_partial_filtered else None,
     )
     ignored = set(ignore_keys)
     index_keys = [
@@ -2242,7 +2865,15 @@ def _nearest_grid_point_indices(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Map query ``(lat, lon)`` coordinates to nearest flat grid-point indices."""
     kind = gcoords.get("kind")
-    if kind not in ("regular_1d", "regular_2d", "reduced_1d"):
+    if kind not in (
+        "regular_1d",
+        "regular_2d",
+        "reduced_1d",
+        "azimuth_range",
+        "irregular_1d",
+        "unstructured_1d",
+        "triangular_1d",
+    ):
         raise ValueError(f"extract_points does not support grid coordinate kind {kind!r}")
 
     n_q = int(q_lats.size)
@@ -2359,18 +2990,20 @@ def extract_points(
     read_keys_list = list(read_keys)
     fbk = dict(filter_by_keys or {})
     time_dims_tuple = tuple(time_dims)
+    is_partial_filtered = False
     if isinstance(source, GribIndex):
         grib_index = source
         source_label = "<GribIndex>"
     else:
         source_label = source_display_label(source)
-        grib_index = open_grib_index(
+        grib_index, is_partial_filtered = _open_grib_index_with_status(
             source,
             read_keys=read_keys_list,
             errors=errors,
             prefer_local=prefer_local,
             definitions_path=defs_list_or_none(definitions_path),
             cache_index=cache_index,
+            filter_by_keys=fbk or None,
         )
     source_spec = _build_source_spec(
         source,
@@ -2378,6 +3011,7 @@ def extract_points(
         errors=errors,
         prefer_local=prefer_local,
         definitions_path=definitions_path,
+        filter_by_keys=fbk if is_partial_filtered else None,
     )
 
     ignored = set(ignore_keys)

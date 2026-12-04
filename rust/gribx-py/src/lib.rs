@@ -21,6 +21,13 @@ use pyo3::types::{
 };
 use rayon::prelude::*;
 
+use gribx_core::grids_ext::{
+    grid_spec_enrichment, AzimuthRangeGrid, BiFourierGridInfo, CrossSectionGrid,
+    EquatorialAzimuthalEquidistantGrid, ExtendedGridInfo, ExtendedGridSpec, GridSpecField,
+    HovmollerGrid, IrregularLatLonGrid, RadarRadial, TimeSectionGrid, TriangularGrid,
+    VarResLatLonGrid,
+};
+use gribx_core::pdt_ext::SpecializedPdtInfo;
 use gribx_core::{
     build_grid_coordinates, build_jump_plan, build_virtual_dataset_references_json,
     build_virtual_references_json, bundle_grib2_messages_slices, bundle_grib2_messages_to_writer,
@@ -33,15 +40,15 @@ use gribx_core::{
     parse_remote_index, parse_uuid_hex, plan_submessage_byte_ranges, probe_file, repack_grib_file,
     scan_files_metadata_parallel_with_options, step_type_to_stat_proc,
     vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp, CompareConfig, DecodeError,
-    DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterConfig,
-    FilterError, FilterReport, FilterValue, Grib1EncodeJob, Grib1EncodeSpec, Grib2EncodeSpec,
-    GribFile, GridCoordinates, GridInfo, GridSpec, InputValues, InspectOptions, JumpPlan,
-    LambertAzimuthalEqualAreaGrid, OutputSlice, PackingSpec, ProjectionGrid, RangeSpec,
-    RepackConfig, ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid, StatisticalSpec,
-    StretchedRotatedGrid, StretchedRotatedKind, SubmessageByteRange, SubmessageMeta, SubmessageRef,
-    TransverseMercatorGrid, UnstructuredGrid, VirtualChunkRef, VirtualVarSpec,
-    WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS,
-    DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
+    DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause,
+    FilterConfig, FilterError, FilterPredicate, FilterReport, FilterScalarValue, FilterValue,
+    Grib1EncodeJob, Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo,
+    GridSpec, InputValues, InspectOptions, JumpPlan, LambertAzimuthalEqualAreaGrid, OutputSlice,
+    PackingSpec, ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan, SharedBytes,
+    SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind,
+    SubmessageByteRange, SubmessageMeta, SubmessageRef, TransverseMercatorGrid, UnstructuredGrid,
+    VirtualChunkRef, VirtualVarSpec, WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE,
+    DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 use gribx_registry::{
     resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface, Grib1Fields, Grib2Fields,
@@ -438,6 +445,122 @@ fn submessage_meta_to_pydict<'a, 'py>(
             ProjectionGrid::Albers(_) => {}
         }
     }
+    if let Some(ext) = g.ext.as_deref() {
+        match ext {
+            ExtendedGridInfo::AzimuthRange(r) => {
+                d.set_item(intern!(py, "Nb"), r.nb)?;
+                d.set_item(intern!(py, "numberOfDataBinsAlongRadials"), r.nb)?;
+                d.set_item(intern!(py, "Nr"), r.nr)?;
+                d.set_item(intern!(py, "numberOfRadials"), r.nr)?;
+                d.set_item(intern!(py, "latitudeOfCentrePointInDegrees"), r.lat_centre)?;
+                d.set_item(intern!(py, "longitudeOfCentrePointInDegrees"), r.lon_centre)?;
+                d.set_item(intern!(py, "Dx"), r.dx_metres)?;
+                d.set_item(intern!(py, "spacingOfBinsAlongRadials"), r.dx_metres)?;
+                d.set_item(intern!(py, "Dstart"), r.dstart_metres)?;
+                d.set_item(intern!(py, "offsetFromOriginToInnerBound"), r.dstart_metres)?;
+                d.set_item(intern!(py, "azimuths"), PyList::new(py, r.azimuths_deg())?)?;
+                d.set_item(intern!(py, "ranges"), PyList::new(py, r.range_bins_m())?)?;
+            }
+            ExtendedGridInfo::Triangular(t) => {
+                d.set_item(intern!(py, "n2"), t.n2)?;
+                d.set_item(intern!(py, "n3"), t.n3)?;
+                d.set_item(intern!(py, "nd"), t.nd)?;
+                d.set_item(intern!(py, "latitudeOfThePolePointInDegrees"), t.lat_pole)?;
+                d.set_item(intern!(py, "longitudeOfThePolePointInDegrees"), t.lon_pole)?;
+                d.set_item(
+                    intern!(py, "longitudeOfFirstDiamondCentreLineInDegrees"),
+                    t.lon_first_diamond,
+                )?;
+                d.set_item(
+                    intern!(py, "numberingOrderOfDiamonds"),
+                    t.numbering_order_of_diamonds,
+                )?;
+                d.set_item(
+                    intern!(py, "scanningModeForOneDiamond"),
+                    t.scanning_mode_for_one_diamond,
+                )?;
+                d.set_item(intern!(py, "totalNumberOfGridPoints"), t.nt)?;
+            }
+            ExtendedGridInfo::CrossSection(cs) => {
+                d.set_item(intern!(py, "numberOfHorizontalPoints"), cs.nh)?;
+                d.set_item(intern!(py, "numberOfVerticalPoints"), cs.nv)?;
+                d.set_item(
+                    intern!(py, "typeOfHorizontalLine"),
+                    cs.type_of_horizontal_line,
+                )?;
+                d.set_item(
+                    intern!(py, "meaningOfVerticalCoordinate"),
+                    cs.meaning_of_vertical_coordinate,
+                )?;
+                d.set_item(
+                    intern!(py, "verticalCoordinate"),
+                    cs.vertical_coordinate_mode,
+                )?;
+                d.set_item(intern!(py, "NC"), cs.nv)?;
+            }
+            ExtendedGridInfo::Hovmoller(h) => {
+                d.set_item(intern!(py, "numberOfHorizontalPoints"), h.nh)?;
+                d.set_item(intern!(py, "numberOfTimeSteps"), h.nt)?;
+                d.set_item(
+                    intern!(py, "typeOfHorizontalLine"),
+                    h.type_of_horizontal_line,
+                )?;
+                d.set_item(
+                    intern!(py, "unitOfOffsetFromReferenceTime"),
+                    h.unit_of_offset_from_ref_time,
+                )?;
+                d.set_item(
+                    intern!(py, "offsetFromReferenceOfFirstTime"),
+                    h.offset_from_ref_first_time,
+                )?;
+                d.set_item(intern!(py, "typeOfTimeIncrement"), h.type_of_time_increment)?;
+                d.set_item(intern!(py, "unitOfTimeIncrement"), h.unit_of_time_increment)?;
+                d.set_item(intern!(py, "timeIncrement"), h.time_increment)?;
+            }
+            ExtendedGridInfo::TimeSection(ts) => {
+                d.set_item(intern!(py, "numberOfTimeSteps"), ts.nt)?;
+                d.set_item(intern!(py, "numberOfVerticalPoints"), ts.nv)?;
+                d.set_item(intern!(py, "NC"), ts.nv)?;
+            }
+            ExtendedGridInfo::LamSubdomain(lam) => {
+                d.set_item(intern!(py, "Nux"), lam.nux)?;
+                d.set_item(intern!(py, "Ncx"), lam.ncx)?;
+                d.set_item(intern!(py, "Nuy"), lam.nuy)?;
+                d.set_item(intern!(py, "Ncy"), lam.ncy)?;
+            }
+            ExtendedGridInfo::BiFourier(bf) => {
+                d.set_item(intern!(py, "biFourierResolutionParameterN"), bf.n)?;
+                d.set_item(intern!(py, "biFourierResolutionParameterM"), bf.m)?;
+                d.set_item(intern!(py, "biFourierTruncationType"), bf.truncation_type)?;
+                d.set_item(intern!(py, "LxInMetres"), bf.lx_m)?;
+                d.set_item(intern!(py, "LuxInMetres"), bf.lux_m)?;
+                d.set_item(intern!(py, "LcxInMetres"), bf.lcx_m)?;
+                d.set_item(intern!(py, "LyInMetres"), bf.ly_m)?;
+                d.set_item(intern!(py, "LuyInMetres"), bf.luy_m)?;
+                d.set_item(intern!(py, "LcyInMetres"), bf.lcy_m)?;
+            }
+            ExtendedGridInfo::StretchedRotatedSh(sh) => {
+                if let Some(v) = sh.stretching_factor {
+                    d.set_item(intern!(py, "stretchingFactor"), v)?;
+                }
+                if let Some(v) = sh.lat_stretching_pole {
+                    d.set_item(intern!(py, "latitudeOfStretchingPoleInDegrees"), v)?;
+                }
+                if let Some(v) = sh.lon_stretching_pole {
+                    d.set_item(intern!(py, "longitudeOfStretchingPoleInDegrees"), v)?;
+                }
+            }
+            ExtendedGridInfo::EquatorialAzimuthalEquidistant(eq) => {
+                d.set_item(
+                    intern!(py, "projectionCentreFlag"),
+                    eq.projection_centre_flag,
+                )?;
+            }
+            ExtendedGridInfo::VarResLatLon(_)
+            | ExtendedGridInfo::IrregularLatLon(_)
+            | ExtendedGridInfo::Grib1Local(_) => {}
+        }
+    }
     if let Some(ref sat) = meta.satellite {
         d.set_item(intern!(py, "NB"), sat.nb)?;
         d.set_item(intern!(py, "numberOfSpectralBands"), sat.nb)?;
@@ -461,6 +584,251 @@ fn submessage_meta_to_pydict<'a, 'py>(
         }
         if let Some(v) = sat.central_wavelength_um {
             d.set_item(intern!(py, "centralWavelengthInMicrometres"), v)?;
+        }
+    }
+    if let Some(ref loc) = meta.local {
+        if let Some(ldn) = loc.local_definition_number {
+            d.set_item(intern!(py, "localDefinitionNumber"), ldn)?;
+        }
+        if let Some(ref mc) = loc.mars_class {
+            set_str_item(&d, py, intern!(py, "marsClass"), mc, &mut cache)?;
+        } else if let Some(code) = loc.mars_class_code {
+            d.set_item(intern!(py, "marsClass"), code)?;
+        }
+        if let Some(ref mt) = loc.mars_type {
+            set_str_item(&d, py, intern!(py, "marsType"), mt, &mut cache)?;
+        } else if let Some(code) = loc.mars_type_code {
+            d.set_item(intern!(py, "marsType"), code)?;
+        }
+        if let Some(ref ms) = loc.mars_stream {
+            set_str_item(&d, py, intern!(py, "marsStream"), ms, &mut cache)?;
+        } else if let Some(code) = loc.mars_stream_code {
+            d.set_item(intern!(py, "marsStream"), code)?;
+        }
+        if let Some(ref ev) = loc.experiment_version_number {
+            set_str_item(
+                &d,
+                py,
+                intern!(py, "experimentVersionNumber"),
+                ev,
+                &mut cache,
+            )?;
+        }
+        if let Some(suite) = loc.suite_name {
+            d.set_item(intern!(py, "suiteName"), suite)?;
+        }
+        if let Some(gen) = loc.generation {
+            d.set_item(intern!(py, "generation"), gen)?;
+        }
+        if let Some(act) = loc.destine_activity {
+            d.set_item(intern!(py, "activity"), act)?;
+        }
+        if let Some(exp) = loc.destine_experiment {
+            d.set_item(intern!(py, "experiment"), exp)?;
+        }
+        if let Some(mdl) = loc.destine_model {
+            d.set_item(intern!(py, "model"), mdl)?;
+        }
+        if let Some(rel) = loc.destine_realization {
+            d.set_item(intern!(py, "realization"), rel)?;
+        }
+        if let Some(res) = loc.destine_resolution {
+            d.set_item(intern!(py, "resolution"), res)?;
+        }
+        if let Some(ref geo) = loc.georef {
+            d.set_item(intern!(py, "georef"), geo)?;
+        }
+        for (k, v) in &loc.extensions {
+            d.set_item(k, *v)?;
+        }
+        for (k, v) in &loc.string_extensions {
+            d.set_item(k, v)?;
+        }
+        if !loc.raw_bytes.is_empty() {
+            d.set_item(
+                intern!(py, "localSectionBytes"),
+                PyBytes::new(py, &loc.raw_bytes),
+            )?;
+        }
+    }
+    if let Some(ref sp) = meta.specialized_pdt {
+        match sp {
+            SpecializedPdtInfo::Categorical(c) => {
+                d.set_item(intern!(py, "numberOfCategories"), c.number_of_categories)?;
+                if let Some(first) = c.categories.first() {
+                    d.set_item(intern!(py, "category"), first.code_figure)?;
+                    d.set_item(intern!(py, "categoryType"), first.category_type)?;
+                    if let Some(lo) = first.lower_limit {
+                        d.set_item(intern!(py, "lowerLimit"), lo)?;
+                    }
+                    if let Some(hi) = first.upper_limit {
+                        d.set_item(intern!(py, "upperLimit"), hi)?;
+                    }
+                }
+            }
+            SpecializedPdtInfo::Partitioned(p) => {
+                d.set_item(intern!(py, "partitionTable"), p.partition_table)?;
+                d.set_item(intern!(py, "numberOfPartitions"), p.number_of_partitions)?;
+                d.set_item(intern!(py, "partitionNumber"), p.partition_number)?;
+                d.set_item(
+                    intern!(py, "partitionItems"),
+                    PyList::new(py, p.partition_items.iter().copied())?,
+                )?;
+            }
+            SpecializedPdtInfo::Tile(t) => {
+                d.set_item(intern!(py, "tileClassification"), t.tile_classification)?;
+                d.set_item(
+                    intern!(py, "totalNumberOfTileAttributePairs"),
+                    t.total_number_of_tile_attribute_pairs,
+                )?;
+                d.set_item(
+                    intern!(py, "numberOfUsedSpatialTiles"),
+                    t.number_of_used_spatial_tiles,
+                )?;
+                d.set_item(intern!(py, "tileIndex"), t.tile_index)?;
+                d.set_item(
+                    intern!(py, "numberOfUsedTileAttributes"),
+                    t.number_of_used_tile_attributes,
+                )?;
+                d.set_item(intern!(py, "attributeOfTile"), t.attribute_of_tile)?;
+            }
+            SpecializedPdtInfo::ChemicalDistribution(cd) => {
+                d.set_item(intern!(py, "constituentType"), cd.constituent_type)?;
+                d.set_item(
+                    intern!(py, "numberOfModeOfDistribution"),
+                    cd.number_of_mode_of_distribution,
+                )?;
+                d.set_item(intern!(py, "modeNumber"), cd.mode_number)?;
+                d.set_item(
+                    intern!(py, "typeOfDistributionFunction"),
+                    cd.type_of_distribution_function,
+                )?;
+                d.set_item(
+                    intern!(py, "numberOfDistributionFunctionParameters"),
+                    cd.number_of_distribution_function_parameters,
+                )?;
+            }
+            SpecializedPdtInfo::Reforecast(rf) => {
+                d.set_item(intern!(py, "YearOfModelVersion"), rf.year_of_model_version)?;
+                d.set_item(
+                    intern!(py, "MonthOfModelVersion"),
+                    rf.month_of_model_version,
+                )?;
+                d.set_item(intern!(py, "DayOfModelVersion"), rf.day_of_model_version)?;
+                d.set_item(intern!(py, "HourOfModelVersion"), rf.hour_of_model_version)?;
+                d.set_item(
+                    intern!(py, "MinuteOfModelVersion"),
+                    rf.minute_of_model_version,
+                )?;
+                d.set_item(
+                    intern!(py, "SecondOfModelVersion"),
+                    rf.second_of_model_version,
+                )?;
+                d.set_item(intern!(py, "modelVersionDate"), rf.model_version_date)?;
+                d.set_item(intern!(py, "modelVersionTime"), rf.model_version_time)?;
+            }
+            SpecializedPdtInfo::PostProcessed(pp) => {
+                d.set_item(
+                    intern!(py, "inputProcessIdentifier"),
+                    pp.input_process_identifier,
+                )?;
+                d.set_item(
+                    intern!(py, "inputOriginatingCentre"),
+                    pp.input_originating_centre,
+                )?;
+                d.set_item(
+                    intern!(py, "typeOfPostProcessing"),
+                    pp.type_of_post_processing,
+                )?;
+                if let Some(tot) = pp.total_number_of_quantiles {
+                    d.set_item(intern!(py, "totalNumberOfQuantiles"), tot)?;
+                }
+                if let Some(qv) = pp.quantile_value {
+                    d.set_item(intern!(py, "quantileValue"), qv)?;
+                }
+            }
+            SpecializedPdtInfo::ChemicalSourceSink(cs) => {
+                d.set_item(intern!(py, "constituentType"), cs.constituent_type)?;
+                d.set_item(
+                    intern!(py, "sourceSinkChemicalPhysicalProcess"),
+                    cs.source_sink_chemical_physical_process,
+                )?;
+            }
+            SpecializedPdtInfo::AerosolOptical(ao) => {
+                d.set_item(intern!(py, "aerosolType"), ao.aerosol_type)?;
+                if let Some(ss) = ao.source_sink_chemical_physical_process {
+                    d.set_item(intern!(py, "sourceSinkChemicalPhysicalProcess"), ss)?;
+                }
+                d.set_item(intern!(py, "typeOfSizeInterval"), ao.type_of_size_interval)?;
+                if let Some(v) = ao.first_size {
+                    d.set_item(intern!(py, "firstSize"), v)?;
+                }
+                if let Some(v) = ao.second_size {
+                    d.set_item(intern!(py, "secondSize"), v)?;
+                }
+                if let Some(v) = ao.type_of_wavelength_interval {
+                    d.set_item(intern!(py, "typeOfWavelengthInterval"), v)?;
+                }
+                if let Some(v) = ao.first_wavelength {
+                    d.set_item(intern!(py, "firstWavelength"), v)?;
+                }
+                if let Some(v) = ao.second_wavelength {
+                    d.set_item(intern!(py, "secondWavelength"), v)?;
+                }
+            }
+            SpecializedPdtInfo::Quantile(q) => {
+                d.set_item(
+                    intern!(py, "totalNumberOfQuantiles"),
+                    q.total_number_of_quantiles,
+                )?;
+                d.set_item(intern!(py, "quantileValue"), q.quantile_value)?;
+            }
+            SpecializedPdtInfo::LocalTime(lt) => {
+                d.set_item(intern!(py, "localTimeMethod"), lt.local_time_method)?;
+                d.set_item(
+                    intern!(py, "numberOfForecastsUsedInLocalTime"),
+                    lt.number_of_forecasts_used_in_local_time,
+                )?;
+            }
+            SpecializedPdtInfo::Cluster(cl) => {
+                d.set_item(intern!(py, "derivedForecast"), cl.derived_forecast)?;
+                d.set_item(intern!(py, "clusterIdentifier"), cl.cluster_identifier)?;
+                d.set_item(
+                    intern!(py, "clusterHighResolution"),
+                    cl.cluster_high_resolution,
+                )?;
+                d.set_item(
+                    intern!(py, "clusterLowResolution"),
+                    cl.cluster_low_resolution,
+                )?;
+                d.set_item(
+                    intern!(py, "totalNumberOfClusters"),
+                    cl.total_number_of_clusters,
+                )?;
+                d.set_item(intern!(py, "clusteringMethod"), cl.clustering_method)?;
+                d.set_item(
+                    intern!(py, "numberOfForecastsInCluster"),
+                    cl.number_of_forecasts_in_cluster,
+                )?;
+            }
+            SpecializedPdtInfo::WaveSpectra(ws) => {
+                d.set_item(intern!(py, "directionNumber"), ws.direction_number)?;
+                d.set_item(intern!(py, "numberOfDirections"), ws.number_of_directions)?;
+                d.set_item(intern!(py, "frequencyNumber"), ws.frequency_number)?;
+                d.set_item(intern!(py, "numberOfFrequencies"), ws.number_of_frequencies)?;
+            }
+            SpecializedPdtInfo::WavePeriodRange(wp) => {
+                d.set_item(
+                    intern!(py, "typeOfWavePeriodInterval"),
+                    wp.type_of_wave_period_interval,
+                )?;
+                if let Some(v) = wp.lower_wave_period_limit {
+                    d.set_item(intern!(py, "lowerWavePeriodLimit"), v)?;
+                }
+                if let Some(v) = wp.upper_wave_period_limit {
+                    d.set_item(intern!(py, "upperWavePeriodLimit"), v)?;
+                }
+            }
         }
     }
     if let Some(v) = meta.number {
@@ -594,6 +962,57 @@ enum NativeKey {
     InstrumentType,
     NumberOfSpectralBands,
     CentralWavelengthUm,
+    LocalDefinitionNumber,
+    MarsClass,
+    MarsType,
+    MarsStream,
+    ExperimentVersionNumber,
+    SuiteName,
+    Generation,
+    SystemNumber,
+    MethodNumber,
+    ChannelNumber,
+    VerifyingMonth,
+    ForecastMonth,
+    PartitionTable,
+    PartitionNumber,
+    NumberOfPartitions,
+    TileClassification,
+    TileIndex,
+    AttributeOfTile,
+    ConstituentType,
+    AerosolType,
+    YearOfModelVersion,
+    MonthOfModelVersion,
+    DayOfModelVersion,
+    InputProcessIdentifier,
+    InputOriginatingCentre,
+    TypeOfPostProcessing,
+    TotalNumberOfQuantiles,
+    QuantileValue,
+    NumberOfCategories,
+    ClusterIdentifier,
+    DerivedForecast,
+    LocalTimeMethod,
+    Nb,
+    RadarNr,
+    LatCentre,
+    LonCentre,
+    DxRadar,
+    DstartRadar,
+    Nux,
+    Ncx,
+    Nuy,
+    Ncy,
+    BiFourierN,
+    BiFourierM,
+    BiFourierTruncType,
+    N2,
+    N3,
+    Nd,
+    NumberOfHorizontalPoints,
+    NumberOfVerticalPoints,
+    NumberOfTimeSteps,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -744,6 +1163,57 @@ fn compile_key_spec(item: &str) -> Option<KeySpec> {
         "instrumentType" => (NativeKey::InstrumentType, false, false),
         "NB" | "numberOfSpectralBands" => (NativeKey::NumberOfSpectralBands, false, false),
         "centralWavelengthInMicrometres" => (NativeKey::CentralWavelengthUm, true, false),
+        "localDefinitionNumber" => (NativeKey::LocalDefinitionNumber, false, false),
+        "marsClass" => (NativeKey::MarsClass, false, false),
+        "marsType" => (NativeKey::MarsType, false, false),
+        "marsStream" => (NativeKey::MarsStream, false, false),
+        "experimentVersionNumber" => (NativeKey::ExperimentVersionNumber, false, false),
+        "suiteName" => (NativeKey::SuiteName, false, false),
+        "generation" => (NativeKey::Generation, false, false),
+        "systemNumber" => (NativeKey::SystemNumber, false, false),
+        "methodNumber" => (NativeKey::MethodNumber, false, false),
+        "channelNumber" => (NativeKey::ChannelNumber, false, false),
+        "verifyingMonth" => (NativeKey::VerifyingMonth, false, false),
+        "forecastMonth" => (NativeKey::ForecastMonth, false, false),
+        "partitionTable" => (NativeKey::PartitionTable, false, false),
+        "partitionNumber" => (NativeKey::PartitionNumber, false, false),
+        "numberOfPartitions" => (NativeKey::NumberOfPartitions, false, false),
+        "tileClassification" => (NativeKey::TileClassification, false, false),
+        "tileIndex" => (NativeKey::TileIndex, false, false),
+        "attributeOfTile" => (NativeKey::AttributeOfTile, false, false),
+        "constituentType" => (NativeKey::ConstituentType, false, false),
+        "aerosolType" => (NativeKey::AerosolType, false, false),
+        "YearOfModelVersion" => (NativeKey::YearOfModelVersion, false, false),
+        "MonthOfModelVersion" => (NativeKey::MonthOfModelVersion, false, false),
+        "DayOfModelVersion" => (NativeKey::DayOfModelVersion, false, false),
+        "inputProcessIdentifier" => (NativeKey::InputProcessIdentifier, false, false),
+        "inputOriginatingCentre" => (NativeKey::InputOriginatingCentre, false, false),
+        "typeOfPostProcessing" => (NativeKey::TypeOfPostProcessing, false, false),
+        "totalNumberOfQuantiles" => (NativeKey::TotalNumberOfQuantiles, false, false),
+        "quantileValue" => (NativeKey::QuantileValue, false, false),
+        "numberOfCategories" => (NativeKey::NumberOfCategories, false, false),
+        "clusterIdentifier" => (NativeKey::ClusterIdentifier, false, false),
+        "derivedForecast" => (NativeKey::DerivedForecast, false, false),
+        "localTimeMethod" => (NativeKey::LocalTimeMethod, false, false),
+        "Nb" | "numberOfDataBinsAlongRadials" => (NativeKey::Nb, false, false),
+        "Nr" | "numberOfRadials" => (NativeKey::RadarNr, false, false),
+        "latitudeOfCentrePointInDegrees" => (NativeKey::LatCentre, true, false),
+        "longitudeOfCentrePointInDegrees" => (NativeKey::LonCentre, true, false),
+        "Dx" | "spacingOfBinsAlongRadials" => (NativeKey::DxRadar, true, false),
+        "Dstart" | "offsetFromOriginToInnerBound" => (NativeKey::DstartRadar, true, false),
+        "Nux" => (NativeKey::Nux, false, false),
+        "Ncx" => (NativeKey::Ncx, false, false),
+        "Nuy" => (NativeKey::Nuy, false, false),
+        "Ncy" => (NativeKey::Ncy, false, false),
+        "biFourierResolutionParameterN" => (NativeKey::BiFourierN, false, false),
+        "biFourierResolutionParameterM" => (NativeKey::BiFourierM, false, false),
+        "biFourierTruncationType" => (NativeKey::BiFourierTruncType, false, false),
+        "n2" => (NativeKey::N2, false, false),
+        "n3" => (NativeKey::N3, false, false),
+        "nd" => (NativeKey::Nd, false, false),
+        "numberOfHorizontalPoints" => (NativeKey::NumberOfHorizontalPoints, false, false),
+        "numberOfVerticalPoints" => (NativeKey::NumberOfVerticalPoints, false, false),
+        "numberOfTimeSteps" => (NativeKey::NumberOfTimeSteps, false, false),
         _ => return None,
     };
 
@@ -1282,9 +1752,378 @@ fn eval_key<'a>(meta: &'a SubmessageMeta, spec: KeySpec) -> RawVal<'a> {
                 .and_then(|s| s.central_wavelength_um),
             spec.cast,
         ),
+        NativeKey::LocalDefinitionNumber => apply_cast_opt_int(
+            meta.local.as_ref().and_then(|l| l.local_definition_number),
+            spec.cast,
+        ),
+        NativeKey::MarsClass => match meta.local.as_ref() {
+            Some(l) => match l.mars_class.as_deref() {
+                Some(s) => apply_cast_str(s, spec.cast),
+                None => apply_cast_opt_int(l.mars_class_code, spec.cast),
+            },
+            None => RawVal::undef(),
+        },
+        NativeKey::MarsType => match meta.local.as_ref() {
+            Some(l) => match l.mars_type.as_deref() {
+                Some(s) => apply_cast_str(s, spec.cast),
+                None => apply_cast_opt_int(l.mars_type_code, spec.cast),
+            },
+            None => RawVal::undef(),
+        },
+        NativeKey::MarsStream => match meta.local.as_ref() {
+            Some(l) => match l.mars_stream.as_deref() {
+                Some(s) => apply_cast_str(s, spec.cast),
+                None => apply_cast_opt_int(l.mars_stream_code, spec.cast),
+            },
+            None => RawVal::undef(),
+        },
+        NativeKey::ExperimentVersionNumber => match meta
+            .local
+            .as_ref()
+            .and_then(|l| l.experiment_version_number.as_deref())
+        {
+            Some(s) => apply_cast_str(s, spec.cast),
+            None => RawVal::undef(),
+        },
+        NativeKey::SuiteName => {
+            apply_cast_opt_int(meta.local.as_ref().and_then(|l| l.suite_name), spec.cast)
+        }
+        NativeKey::Generation => {
+            apply_cast_opt_int(meta.local.as_ref().and_then(|l| l.generation), spec.cast)
+        }
+        NativeKey::SystemNumber => apply_cast_opt_int(
+            meta.local
+                .as_ref()
+                .and_then(|l| l.extension_int("systemNumber")),
+            spec.cast,
+        ),
+        NativeKey::MethodNumber => apply_cast_opt_int(
+            meta.local
+                .as_ref()
+                .and_then(|l| l.extension_int("methodNumber")),
+            spec.cast,
+        ),
+        NativeKey::ChannelNumber => apply_cast_opt_int(
+            meta.local
+                .as_ref()
+                .and_then(|l| l.extension_int("channelNumber")),
+            spec.cast,
+        ),
+        NativeKey::VerifyingMonth => apply_cast_opt_int(
+            meta.local
+                .as_ref()
+                .and_then(|l| l.extension_int("verifyingMonth")),
+            spec.cast,
+        ),
+        NativeKey::ForecastMonth => apply_cast_opt_int(
+            meta.local
+                .as_ref()
+                .and_then(|l| l.extension_int("forecastMonth")),
+            spec.cast,
+        ),
+        NativeKey::PartitionTable => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::Partitioned(p)) => Some(i64::from(p.partition_table)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::PartitionNumber => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::Partitioned(p)) => Some(i64::from(p.partition_number)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::NumberOfPartitions => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::Partitioned(p)) => Some(i64::from(p.number_of_partitions)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::TileClassification => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::Tile(t)) => Some(i64::from(t.tile_classification)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::TileIndex => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::Tile(t)) => Some(i64::from(t.tile_index)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::AttributeOfTile => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::Tile(t)) => Some(i64::from(t.attribute_of_tile)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::ConstituentType => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::ChemicalDistribution(cd)) => {
+                    Some(i64::from(cd.constituent_type))
+                }
+                Some(SpecializedPdtInfo::ChemicalSourceSink(cs)) => {
+                    Some(i64::from(cs.constituent_type))
+                }
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::AerosolType => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::AerosolOptical(ao)) => Some(i64::from(ao.aerosol_type)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::YearOfModelVersion => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::Reforecast(rf)) => {
+                    Some(i64::from(rf.year_of_model_version))
+                }
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::MonthOfModelVersion => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::Reforecast(rf)) => {
+                    Some(i64::from(rf.month_of_model_version))
+                }
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::DayOfModelVersion => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::Reforecast(rf)) => {
+                    Some(i64::from(rf.day_of_model_version))
+                }
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::InputProcessIdentifier => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::PostProcessed(pp)) => {
+                    Some(i64::from(pp.input_process_identifier))
+                }
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::InputOriginatingCentre => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::PostProcessed(pp)) => {
+                    Some(i64::from(pp.input_originating_centre))
+                }
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::TypeOfPostProcessing => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::PostProcessed(pp)) => {
+                    Some(i64::from(pp.type_of_post_processing))
+                }
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::TotalNumberOfQuantiles => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::Quantile(q)) => {
+                    Some(i64::from(q.total_number_of_quantiles))
+                }
+                Some(SpecializedPdtInfo::PostProcessed(pp)) => {
+                    pp.total_number_of_quantiles.map(i64::from)
+                }
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::QuantileValue => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::Quantile(q)) => Some(i64::from(q.quantile_value)),
+                Some(SpecializedPdtInfo::PostProcessed(pp)) => pp.quantile_value.map(i64::from),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::NumberOfCategories => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::Categorical(c)) => Some(i64::from(c.number_of_categories)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::ClusterIdentifier => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::Cluster(cl)) => Some(i64::from(cl.cluster_identifier)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::DerivedForecast => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::Cluster(cl)) => Some(i64::from(cl.derived_forecast)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::LocalTimeMethod => apply_cast_opt_int(
+            match meta.specialized_pdt.as_ref() {
+                Some(SpecializedPdtInfo::LocalTime(lt)) => Some(i64::from(lt.local_time_method)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::Nb => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::AzimuthRange(r)) => Some(i64::from(r.nb)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::RadarNr => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::AzimuthRange(r)) => Some(i64::from(r.nr)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::LatCentre => apply_cast_opt_f64(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::AzimuthRange(r)) => Some(r.lat_centre),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::LonCentre => apply_cast_opt_f64(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::AzimuthRange(r)) => Some(r.lon_centre),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::DxRadar => apply_cast_opt_f64(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::AzimuthRange(r)) => Some(r.dx_metres),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::DstartRadar => apply_cast_opt_f64(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::AzimuthRange(r)) => Some(r.dstart_metres),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::Nux => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::LamSubdomain(lam)) => Some(i64::from(lam.nux)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::Ncx => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::LamSubdomain(lam)) => Some(i64::from(lam.ncx)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::Nuy => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::LamSubdomain(lam)) => Some(i64::from(lam.nuy)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::Ncy => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::LamSubdomain(lam)) => Some(i64::from(lam.ncy)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::BiFourierN => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::BiFourier(bf)) => Some(i64::from(bf.n)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::BiFourierM => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::BiFourier(bf)) => Some(i64::from(bf.m)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::BiFourierTruncType => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::BiFourier(bf)) => Some(i64::from(bf.truncation_type)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::N2 => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::Triangular(t)) => Some(i64::from(t.n2)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::N3 => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::Triangular(t)) => Some(i64::from(t.n3)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::Nd => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::Triangular(t)) => Some(i64::from(t.nd)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::NumberOfHorizontalPoints => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::CrossSection(cs)) => Some(i64::from(cs.nh)),
+                Some(ExtendedGridInfo::Hovmoller(h)) => i64::try_from(h.nh).ok(),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::NumberOfVerticalPoints => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::CrossSection(cs)) => Some(i64::from(cs.nv)),
+                Some(ExtendedGridInfo::TimeSection(ts)) => Some(i64::from(ts.nv)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::NumberOfTimeSteps => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::Hovmoller(h)) => Some(i64::from(h.nt)),
+                Some(ExtendedGridInfo::TimeSection(ts)) => Some(i64::from(ts.nt)),
+                _ => None,
+            },
+            spec.cast,
+        ),
     }
 }
 
+#[derive(Clone)]
 enum FilterScalar {
     Int(i64),
     Float(f64),
@@ -1628,12 +2467,108 @@ fn py_any_to_shared_bytes(
     Ok(Arc::new(VecSharedBytes(data.extract::<Vec<u8>>()?)))
 }
 
+struct ParsedFilterByKeys {
+    predicate: FilterPredicate,
+    extra_specs: Vec<(KeySpec, Vec<FilterScalar>)>,
+}
+
+fn parse_filter_by_keys_dict(
+    fbk: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Option<ParsedFilterByKeys>> {
+    let Some(dict) = fbk else {
+        return Ok(None);
+    };
+    if dict.is_empty() {
+        return Ok(None);
+    }
+    let mut clauses = Vec::with_capacity(dict.len());
+    let mut extra_specs = Vec::new();
+    for (k_obj, v_obj) in dict.iter() {
+        let key = k_obj.extract::<String>()?;
+        let choices = parse_filter_choices(&v_obj).ok_or_else(|| {
+            PyValueError::new_err(format!("unsupported filter value for key '{key}'"))
+        })?;
+        let core_choices: Vec<FilterScalarValue> = choices
+            .iter()
+            .map(|c| match c {
+                FilterScalar::Int(i) => FilterScalarValue::Int(*i),
+                FilterScalar::Float(f) => FilterScalarValue::Float(*f),
+                FilterScalar::Str(s) => FilterScalarValue::Str(s.clone()),
+            })
+            .collect();
+        let clause = FilterClause::new(&key, core_choices).ok_or_else(|| {
+            PyValueError::new_err(format!("unsupported filter key cast in '{key}'"))
+        })?;
+        clauses.push(clause);
+        if let Some(spec) = compile_key_spec(&key) {
+            extra_specs.push((spec, choices));
+        }
+    }
+    let predicate = FilterPredicate::new(clauses);
+    if !predicate.has_unknown_keys {
+        extra_specs.clear();
+    }
+    Ok(Some(ParsedFilterByKeys {
+        predicate,
+        extra_specs,
+    }))
+}
+
+fn resolve_grib_index_meta(
+    gf: &GribFile,
+    reg: &Registry,
+    prefer_local: bool,
+    read_pv: bool,
+    filter: Option<&ParsedFilterByKeys>,
+) -> (Arc<Vec<SubmessageMeta>>, Option<Arc<[usize]>>) {
+    if let Some(parsed) = filter {
+        let mut items = gf.resolve_metadata_filtered(reg, prefer_local, read_pv, &parsed.predicate);
+        if !parsed.extra_specs.is_empty() {
+            items.retain(|item| {
+                for (spec, choices) in &parsed.extra_specs {
+                    let val = eval_key(&item.meta, *spec);
+                    if !choices.iter().any(|c| matches_filter(&val, c)) {
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+        let mut metas = Vec::with_capacity(items.len());
+        let mut orig = Vec::with_capacity(items.len());
+        for item in items {
+            orig.push(item.index);
+            metas.push(item.meta);
+        }
+        (Arc::new(metas), Some(Arc::from(orig)))
+    } else {
+        let metas = gf.resolve_all_meta(reg, prefer_local, read_pv);
+        (Arc::new(metas), None)
+    }
+}
+
+#[inline]
+fn map_orig_idx(orig_indices: Option<&[usize]>, index: usize) -> usize {
+    match orig_indices {
+        Some(map) => map[index],
+        None => index,
+    }
+}
+
 /// Thread-safe, lock-free handle to a memory-mapped or in-memory GRIB file and its submessages.
 #[pyclass(frozen)]
 struct GribIndex {
     file: Arc<GribFile>,
     metas: Arc<Vec<SubmessageMeta>>,
+    orig_indices: Option<Arc<[usize]>>,
     jump_plans: Arc<Vec<OnceLock<Arc<JumpPlan>>>>,
+}
+
+impl GribIndex {
+    #[inline]
+    fn resolve_file_idx(&self, index: usize) -> usize {
+        map_orig_idx(self.orig_indices.as_deref(), index)
+    }
 }
 
 fn make_jump_plan_slots(n: usize) -> Arc<Vec<OnceLock<Arc<JumpPlan>>>> {
@@ -1647,15 +2582,17 @@ fn make_jump_plan_slots(n: usize) -> Arc<Vec<OnceLock<Arc<JumpPlan>>>> {
 fn get_or_build_jump_plan<'a>(
     file: &GribFile,
     metas: &[SubmessageMeta],
+    orig_indices: Option<&[usize]>,
     plans: &'a [OnceLock<Arc<JumpPlan>>],
     index: usize,
 ) -> Result<&'a JumpPlan, DecodeError> {
     if let Some(existing) = plans[index].get() {
         return Ok(existing.as_ref());
     }
+    let file_idx = map_orig_idx(orig_indices, index);
     let built = Arc::new(build_jump_plan(
-        file.submessage_bytes(index),
-        &file.submessages()[index],
+        file.submessage_bytes(file_idx),
+        &file.submessages()[file_idx],
         &metas[index].grid,
     )?);
     let _ = plans[index].set(built);
@@ -1937,10 +2874,39 @@ fn grid_coords_to_pydict<'py>(
     Ok(d)
 }
 
+fn enrich_grid_coords_pydict<'py>(
+    py: Python<'py>,
+    d: &Bound<'py, PyDict>,
+    grid: &GridInfo,
+) -> PyResult<()> {
+    let Some(ext) = grid.ext.as_deref() else {
+        return Ok(());
+    };
+    match ext {
+        ExtendedGridInfo::AzimuthRange(r) => {
+            d.set_item("nr", r.nr)?;
+            d.set_item("nb", r.nb)?;
+            d.set_item("azimuth", PyArray1::from_vec(py, r.azimuths_deg()))?;
+            d.set_item("range", PyArray1::from_vec(py, r.range_bins_m()))?;
+        }
+        ExtendedGridInfo::CrossSection(cs) => {
+            d.set_item("nh", cs.nh)?;
+            d.set_item("nv", cs.nv)?;
+            d.set_item("vertical", PyArray1::from_vec(py, cs.vertical_coords()))?;
+        }
+        ExtendedGridInfo::Hovmoller(h) => {
+            d.set_item("nh", h.nh)?;
+            d.set_item("nt", h.nt)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[pymethods]
 impl GribIndex {
     #[staticmethod]
-    #[pyo3(signature = (path, prefer_local=false, definitions_path=None, read_pv=false, skip_corrupted=false))]
+    #[pyo3(signature = (path, prefer_local=false, definitions_path=None, read_pv=false, skip_corrupted=false, filter_by_keys=None))]
     fn open(
         py: Python<'_>,
         path: &str,
@@ -1948,21 +2914,30 @@ impl GribIndex {
         definitions_path: Option<Vec<String>>,
         read_pv: bool,
         skip_corrupted: bool,
+        filter_by_keys: Option<Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let path_owned = path.to_string();
         let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
-        let (file, metas) = py
+        let parsed_filter = parse_filter_by_keys_dict(filter_by_keys.as_ref())?;
+        let (file, metas, orig_indices) = py
             .detach(move || -> Result<_, gribx_core::HeaderError> {
                 let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
                 let gf = GribFile::open_with_options(Path::new(&path_owned), skip_corrupted)?;
-                let metas = gf.resolve_all_meta(reg, prefer_local, read_pv);
-                Ok((Arc::new(gf), Arc::new(metas)))
+                let (metas, orig_indices) = resolve_grib_index_meta(
+                    &gf,
+                    reg,
+                    prefer_local,
+                    read_pv,
+                    parsed_filter.as_ref(),
+                );
+                Ok((Arc::new(gf), metas, orig_indices))
             })
             .map_err(|e| PyIOError::new_err(e.to_string()))?;
         let jump_plans = make_jump_plan_slots(metas.len());
         Ok(Self {
             file,
             metas,
+            orig_indices,
             jump_plans,
         })
     }
@@ -1990,6 +2965,7 @@ impl GribIndex {
                         Ok(Self {
                             file: Arc::new(gf),
                             metas: Arc::new(metas),
+                            orig_indices: None,
                             jump_plans,
                         })
                     })
@@ -2000,7 +2976,7 @@ impl GribIndex {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (data, prefer_local=false, definitions_path=None, read_pv=false, skip_corrupted=false))]
+    #[pyo3(signature = (data, prefer_local=false, definitions_path=None, read_pv=false, skip_corrupted=false, filter_by_keys=None))]
     fn from_bytes<'py>(
         py: Python<'py>,
         data: &Bound<'py, PyAny>,
@@ -2008,6 +2984,7 @@ impl GribIndex {
         definitions_path: Option<Vec<String>>,
         read_pv: bool,
         skip_corrupted: bool,
+        filter_by_keys: Option<Bound<'py, PyDict>>,
     ) -> PyResult<Self> {
         enum InputBacking {
             Shared(Arc<dyn SharedBytes>),
@@ -2038,7 +3015,8 @@ impl GribIndex {
         };
 
         let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
-        let (file, metas) = py.detach(move || {
+        let parsed_filter = parse_filter_by_keys_dict(filter_by_keys.as_ref())?;
+        let (file, metas, orig_indices) = py.detach(move || {
             let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
             let gf = match backing {
                 InputBacking::Shared(shared) => {
@@ -2048,19 +3026,21 @@ impl GribIndex {
                     GribFile::from_bytes_with_options(owned, skip_corrupted)
                 }
             };
-            let metas = gf.resolve_all_meta(reg, prefer_local, read_pv);
-            (Arc::new(gf), Arc::new(metas))
+            let (metas, orig_indices) =
+                resolve_grib_index_meta(&gf, reg, prefer_local, read_pv, parsed_filter.as_ref());
+            (Arc::new(gf), metas, orig_indices)
         });
         let jump_plans = make_jump_plan_slots(metas.len());
         Ok(Self {
             file,
             metas,
+            orig_indices,
             jump_plans,
         })
     }
 
     #[staticmethod]
-    #[pyo3(signature = (chunks, prefer_local=false, definitions_path=None, read_pv=false, skip_corrupted=false))]
+    #[pyo3(signature = (chunks, prefer_local=false, definitions_path=None, read_pv=false, skip_corrupted=false, filter_by_keys=None))]
     fn from_chunks<'py>(
         py: Python<'py>,
         chunks: &Bound<'py, PyAny>,
@@ -2068,6 +3048,7 @@ impl GribIndex {
         definitions_path: Option<Vec<String>>,
         read_pv: bool,
         skip_corrupted: bool,
+        filter_by_keys: Option<Bound<'py, PyDict>>,
     ) -> PyResult<Self> {
         let mut shared_chunks = Vec::new();
         for item in chunks.try_iter()? {
@@ -2075,16 +3056,19 @@ impl GribIndex {
             shared_chunks.push(py_any_to_shared_bytes(py, &item)?);
         }
         let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
-        let (file, metas) = py.detach(move || {
+        let parsed_filter = parse_filter_by_keys_dict(filter_by_keys.as_ref())?;
+        let (file, metas, orig_indices) = py.detach(move || {
             let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
             let gf = GribFile::from_chunks_with_options(shared_chunks, skip_corrupted);
-            let metas = gf.resolve_all_meta(reg, prefer_local, read_pv);
-            (Arc::new(gf), Arc::new(metas))
+            let (metas, orig_indices) =
+                resolve_grib_index_meta(&gf, reg, prefer_local, read_pv, parsed_filter.as_ref());
+            (Arc::new(gf), metas, orig_indices)
         });
         let jump_plans = make_jump_plan_slots(metas.len());
         Ok(Self {
             file,
             metas,
+            orig_indices,
             jump_plans,
         })
     }
@@ -2263,6 +3247,7 @@ impl GribIndex {
         };
         let file = Arc::clone(&self.file);
         let metas = Arc::clone(&self.metas);
+        let file_idx = self.resolve_file_idx(index);
 
         match dtype {
             "float32" | "f32" => {
@@ -2273,11 +3258,11 @@ impl GribIndex {
                 let ptr = SendMutPtr(arr.data());
                 py.detach(move || {
                     let _ = &ptr;
-                    let sub = &file.submessages()[index];
+                    let sub = &file.submessages()[file_idx];
                     let grid = &metas[index].grid;
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, n_points) };
                     let mut os = OutputSlice::F32(out_slice);
-                    decode_submessage(file.submessage_bytes(index), sub, grid, opts, &mut os)
+                    decode_submessage(file.submessage_bytes(file_idx), sub, grid, opts, &mut os)
                 })
                 .map_err(|e| decode_err_to_py(py, e))?;
                 Ok(arr.into_any())
@@ -2290,11 +3275,11 @@ impl GribIndex {
                 let ptr = SendMutPtr(arr.data());
                 py.detach(move || {
                     let _ = &ptr;
-                    let sub = &file.submessages()[index];
+                    let sub = &file.submessages()[file_idx];
                     let grid = &metas[index].grid;
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, n_points) };
                     let mut os = OutputSlice::F64(out_slice);
-                    decode_submessage(file.submessage_bytes(index), sub, grid, opts, &mut os)
+                    decode_submessage(file.submessage_bytes(file_idx), sub, grid, opts, &mut os)
                 })
                 .map_err(|e| decode_err_to_py(py, e))?;
                 Ok(arr.into_any())
@@ -2347,6 +3332,7 @@ impl GribIndex {
         };
         let file = Arc::clone(&self.file);
         let metas = Arc::clone(&self.metas);
+        let orig_indices = self.orig_indices.as_ref().map(Arc::clone);
         let rows = indices.len();
         let len = rows
             .checked_mul(stride)
@@ -2363,8 +3349,12 @@ impl GribIndex {
                     let _ = &ptr;
                     let grids: Vec<&GridInfo> =
                         indices.iter().map(|&idx| &metas[idx].grid).collect();
+                    let file_indices: Cow<'_, [usize]> = match orig_indices.as_deref() {
+                        Some(map) => Cow::Owned(indices.iter().map(|&idx| map[idx]).collect()),
+                        None => Cow::Borrowed(&indices),
+                    };
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
-                    decode_batch_f32_file(&file, &indices, &grids, stride, opts, out_slice)
+                    decode_batch_f32_file(&file, &file_indices, &grids, stride, opts, out_slice)
                 })
                 .map_err(|e| decode_err_to_py(py, e))?;
                 Ok(arr.into_any())
@@ -2379,8 +3369,12 @@ impl GribIndex {
                     let _ = &ptr;
                     let grids: Vec<&GridInfo> =
                         indices.iter().map(|&idx| &metas[idx].grid).collect();
+                    let file_indices: Cow<'_, [usize]> = match orig_indices.as_deref() {
+                        Some(map) => Cow::Owned(indices.iter().map(|&idx| map[idx]).collect()),
+                        None => Cow::Borrowed(&indices),
+                    };
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
-                    decode_batch_f64_file(&file, &indices, &grids, stride, opts, out_slice)
+                    decode_batch_f64_file(&file, &file_indices, &grids, stride, opts, out_slice)
                 })
                 .map_err(|e| decode_err_to_py(py, e))?;
                 Ok(arr.into_any())
@@ -2432,7 +3426,9 @@ impl GribIndex {
         };
         let file = Arc::clone(&self.file);
         let metas = Arc::clone(&self.metas);
+        let orig_indices = self.orig_indices.as_ref().map(Arc::clone);
         let jump_plans = Arc::clone(&self.jump_plans);
+        let file_idx = self.resolve_file_idx(msg_idx);
 
         match dtype {
             "float32" | "f32" => {
@@ -2443,13 +3439,19 @@ impl GribIndex {
                 let ptr = SendMutPtr(arr.data());
                 py.detach(move || {
                     let _ = &ptr;
-                    let plan = get_or_build_jump_plan(&file, &metas, &jump_plans, msg_idx)?;
-                    let sub = &file.submessages()[msg_idx];
+                    let plan = get_or_build_jump_plan(
+                        &file,
+                        &metas,
+                        orig_indices.as_deref(),
+                        &jump_plans,
+                        msg_idx,
+                    )?;
+                    let sub = &file.submessages()[file_idx];
                     let grid = &metas[msg_idx].grid;
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
                     let mut os = OutputSlice::F32(out_slice);
                     decode_grib_ranges(
-                        file.submessage_bytes(msg_idx),
+                        file.submessage_bytes(file_idx),
                         sub,
                         grid,
                         Some(plan),
@@ -2469,13 +3471,19 @@ impl GribIndex {
                 let ptr = SendMutPtr(arr.data());
                 py.detach(move || {
                     let _ = &ptr;
-                    let plan = get_or_build_jump_plan(&file, &metas, &jump_plans, msg_idx)?;
-                    let sub = &file.submessages()[msg_idx];
+                    let plan = get_or_build_jump_plan(
+                        &file,
+                        &metas,
+                        orig_indices.as_deref(),
+                        &jump_plans,
+                        msg_idx,
+                    )?;
+                    let sub = &file.submessages()[file_idx];
                     let grid = &metas[msg_idx].grid;
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
                     let mut os = OutputSlice::F64(out_slice);
                     decode_grib_ranges(
-                        file.submessage_bytes(msg_idx),
+                        file.submessage_bytes(file_idx),
                         sub,
                         grid,
                         Some(plan),
@@ -2554,6 +3562,7 @@ impl GribIndex {
         };
         let file = Arc::clone(&self.file);
         let metas = Arc::clone(&self.metas);
+        let orig_indices = self.orig_indices.as_ref().map(Arc::clone);
         let jump_plans = Arc::clone(&self.jump_plans);
 
         match dtype {
@@ -2566,11 +3575,18 @@ impl GribIndex {
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
                     if rows <= 1 {
                         let idx = msg_indices[0];
-                        let plan = get_or_build_jump_plan(&file, &metas, &jump_plans, idx)?;
+                        let file_idx = map_orig_idx(orig_indices.as_deref(), idx);
+                        let plan = get_or_build_jump_plan(
+                            &file,
+                            &metas,
+                            orig_indices.as_deref(),
+                            &jump_plans,
+                            idx,
+                        )?;
                         let mut os = OutputSlice::F32(out_slice);
                         decode_grib_ranges(
-                            file.submessage_bytes(idx),
-                            &subs[idx],
+                            file.submessage_bytes(file_idx),
+                            &subs[file_idx],
                             &metas[idx].grid,
                             Some(plan),
                             opts,
@@ -2582,11 +3598,18 @@ impl GribIndex {
                             .par_chunks_exact_mut(total_pts)
                             .zip(msg_indices.par_iter())
                             .try_for_each(|(chunk, &idx)| {
-                                let plan = get_or_build_jump_plan(&file, &metas, &jump_plans, idx)?;
+                                let file_idx = map_orig_idx(orig_indices.as_deref(), idx);
+                                let plan = get_or_build_jump_plan(
+                                    &file,
+                                    &metas,
+                                    orig_indices.as_deref(),
+                                    &jump_plans,
+                                    idx,
+                                )?;
                                 let mut os = OutputSlice::F32(chunk);
                                 decode_grib_ranges(
-                                    file.submessage_bytes(idx),
-                                    &subs[idx],
+                                    file.submessage_bytes(file_idx),
+                                    &subs[file_idx],
                                     &metas[idx].grid,
                                     Some(plan),
                                     opts,
@@ -2608,11 +3631,18 @@ impl GribIndex {
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
                     if rows <= 1 {
                         let idx = msg_indices[0];
-                        let plan = get_or_build_jump_plan(&file, &metas, &jump_plans, idx)?;
+                        let file_idx = map_orig_idx(orig_indices.as_deref(), idx);
+                        let plan = get_or_build_jump_plan(
+                            &file,
+                            &metas,
+                            orig_indices.as_deref(),
+                            &jump_plans,
+                            idx,
+                        )?;
                         let mut os = OutputSlice::F64(out_slice);
                         decode_grib_ranges(
-                            file.submessage_bytes(idx),
-                            &subs[idx],
+                            file.submessage_bytes(file_idx),
+                            &subs[file_idx],
                             &metas[idx].grid,
                             Some(plan),
                             opts,
@@ -2624,11 +3654,18 @@ impl GribIndex {
                             .par_chunks_exact_mut(total_pts)
                             .zip(msg_indices.par_iter())
                             .try_for_each(|(chunk, &idx)| {
-                                let plan = get_or_build_jump_plan(&file, &metas, &jump_plans, idx)?;
+                                let file_idx = map_orig_idx(orig_indices.as_deref(), idx);
+                                let plan = get_or_build_jump_plan(
+                                    &file,
+                                    &metas,
+                                    orig_indices.as_deref(),
+                                    &jump_plans,
+                                    idx,
+                                )?;
                                 let mut os = OutputSlice::F64(chunk);
                                 decode_grib_ranges(
-                                    file.submessage_bytes(idx),
-                                    &subs[idx],
+                                    file.submessage_bytes(file_idx),
+                                    &subs[file_idx],
                                     &metas[idx].grid,
                                     Some(plan),
                                     opts,
@@ -2730,6 +3767,7 @@ impl GribIndex {
         };
         let file = Arc::clone(&self.file);
         let metas = Arc::clone(&self.metas);
+        let orig_indices = self.orig_indices.as_ref().map(Arc::clone);
         let jump_plans = Arc::clone(&self.jump_plans);
 
         match dtype {
@@ -2741,13 +3779,20 @@ impl GribIndex {
                     let subs = file.submessages();
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
                     let decode_row = |chunk: &mut [f32], idx: usize| -> Result<(), DecodeError> {
-                        let data = file.submessage_bytes(idx);
-                        let plan = get_or_build_jump_plan(&file, &metas, &jump_plans, idx)?;
+                        let file_idx = map_orig_idx(orig_indices.as_deref(), idx);
+                        let data = file.submessage_bytes(file_idx);
+                        let plan = get_or_build_jump_plan(
+                            &file,
+                            &metas,
+                            orig_indices.as_deref(),
+                            &jump_plans,
+                            idx,
+                        )?;
                         if is_identity {
                             let mut os = OutputSlice::F32(chunk);
                             decode_grib_ranges(
                                 data,
-                                &subs[idx],
+                                &subs[file_idx],
                                 &metas[idx].grid,
                                 Some(plan),
                                 opts,
@@ -2759,7 +3804,7 @@ impl GribIndex {
                             let mut os = OutputSlice::F32(&mut scratch);
                             decode_grib_ranges(
                                 data,
-                                &subs[idx],
+                                &subs[file_idx],
                                 &metas[idx].grid,
                                 Some(plan),
                                 opts,
@@ -2792,13 +3837,20 @@ impl GribIndex {
                     let subs = file.submessages();
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
                     let decode_row = |chunk: &mut [f64], idx: usize| -> Result<(), DecodeError> {
-                        let data = file.submessage_bytes(idx);
-                        let plan = get_or_build_jump_plan(&file, &metas, &jump_plans, idx)?;
+                        let file_idx = map_orig_idx(orig_indices.as_deref(), idx);
+                        let data = file.submessage_bytes(file_idx);
+                        let plan = get_or_build_jump_plan(
+                            &file,
+                            &metas,
+                            orig_indices.as_deref(),
+                            &jump_plans,
+                            idx,
+                        )?;
                         if is_identity {
                             let mut os = OutputSlice::F64(chunk);
                             decode_grib_ranges(
                                 data,
-                                &subs[idx],
+                                &subs[file_idx],
                                 &metas[idx].grid,
                                 Some(plan),
                                 opts,
@@ -2810,7 +3862,7 @@ impl GribIndex {
                             let mut os = OutputSlice::F64(&mut scratch);
                             decode_grib_ranges(
                                 data,
-                                &subs[idx],
+                                &subs[file_idx],
                                 &metas[idx].grid,
                                 Some(plan),
                                 opts,
@@ -2856,12 +3908,13 @@ impl GribIndex {
             )));
         }
         let range_specs = extract_ranges(ranges)?;
-        let sub = &self.file.submessages()[msg_idx];
+        let file_idx = self.resolve_file_idx(msg_idx);
+        let sub = &self.file.submessages()[file_idx];
         let grid = &self.metas[msg_idx].grid;
         let phys_ranges =
             logical_to_physical_ranges(&range_specs, grid, apply_alternative_row_scan);
         let planned = plan_submessage_byte_ranges(
-            self.file.submessage_bytes(msg_idx),
+            self.file.submessage_bytes(file_idx),
             sub,
             grid,
             &phys_ranges,
@@ -2876,7 +3929,7 @@ impl GribIndex {
         } else {
             sub.sections[7].map(|s| s.offset).unwrap_or(sub.msg_offset)
         };
-        let logical_msg_off = self.file.logical_msg_offset(msg_idx);
+        let logical_msg_off = self.file.logical_msg_offset(file_idx);
         let list = PyList::empty(py);
         for br in byte_ranges {
             let msg_rel_offset =
@@ -2908,8 +3961,10 @@ impl GribIndex {
                 self.metas.len()
             )));
         }
-        let sub = &self.file.submessages()[index];
-        let raw = &self.file.submessage_bytes(index)[sub.msg_offset..sub.msg_offset + sub.msg_len];
+        let file_idx = self.resolve_file_idx(index);
+        let sub = &self.file.submessages()[file_idx];
+        let raw =
+            &self.file.submessage_bytes(file_idx)[sub.msg_offset..sub.msg_offset + sub.msg_len];
         Ok(PyBytes::new(py, raw))
     }
 
@@ -2920,9 +3975,11 @@ impl GribIndex {
                 self.metas.len()
             )));
         }
-        let coords =
-            build_grid_coordinates(&self.metas[index].grid).map_err(|e| decode_err_to_py(py, e))?;
-        grid_coords_to_pydict(py, coords)
+        let grid = &self.metas[index].grid;
+        let coords = build_grid_coordinates(grid).map_err(|e| decode_err_to_py(py, e))?;
+        let d = grid_coords_to_pydict(py, coords)?;
+        enrich_grid_coords_pydict(py, &d, grid)?;
+        Ok(d)
     }
 
     #[pyo3(signature = (index=0))]
@@ -2943,7 +4000,14 @@ impl GribIndex {
         index: Option<usize>,
         filter_by_keys: Option<Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        vertical_coords_to_pydict(py, &self.file, &self.metas, index, filter_by_keys)
+        vertical_coords_to_pydict(
+            py,
+            &self.file,
+            &self.metas,
+            self.orig_indices.as_deref(),
+            index,
+            filter_by_keys,
+        )
     }
 }
 
@@ -3096,6 +4160,17 @@ fn grid_spec_to_pydict<'py>(
         _ => {}
     }
 
+    for (k, v) in grid_spec_enrichment(g) {
+        match v {
+            GridSpecField::Bool(b) => d.set_item(k, b)?,
+            GridSpecField::Int(i) => d.set_item(k, i)?,
+            GridSpecField::Float(f) => d.set_item(k, f)?,
+            GridSpecField::Str(s) => d.set_item(k, s)?,
+            GridSpecField::FloatList(vs) => d.set_item(k, PyList::new(py, vs)?)?,
+            GridSpecField::IntList(vs) => d.set_item(k, PyList::new(py, vs)?)?,
+        }
+    }
+
     Ok(d)
 }
 
@@ -3150,6 +4225,7 @@ fn vertical_coords_to_pydict<'py>(
     py: Python<'py>,
     file: &GribFile,
     metas: &[SubmessageMeta],
+    orig_indices: Option<&[usize]>,
     index: Option<usize>,
     filter_by_keys: Option<Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -3236,7 +4312,7 @@ fn vertical_coords_to_pydict<'py>(
             if let Some(ref pv) = meta.pv {
                 group.pv = Some(pv.to_vec());
             } else if meta.grid.nv > 0 {
-                group.pv = file.read_submessage_pv(i);
+                group.pv = file.read_submessage_pv(map_orig_idx(orig_indices, i));
             }
         }
     }
@@ -3466,10 +4542,46 @@ fn parse_packing_spec(
     meta: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PackingSpec> {
     match packing {
-        "simple" | "grid_simple" => Ok(PackingSpec::Simple {
-            bits_per_value,
-            decimal_scale_factor,
-        }),
+        "simple" | "grid_simple" => {
+            if bits_per_value > 64 {
+                return Err(PyValueError::new_err(format!(
+                    "simple packing bits_per_value={bits_per_value} exceeds max 64"
+                )));
+            }
+            Ok(PackingSpec::Simple {
+                bits_per_value,
+                decimal_scale_factor,
+            })
+        }
+        "simple_matrix" | "grid_simple_matrix" => {
+            if bits_per_value > 64 {
+                return Err(PyValueError::new_err(format!(
+                    "grid_simple_matrix packing bits_per_value={bits_per_value} exceeds max 64"
+                )));
+            }
+            let nr = match meta {
+                Some(d) => dict_opt_u16(d, &["NR", "nr", "numberOfValuesInMatrixRow"])?,
+                None => None,
+            }
+            .unwrap_or(1);
+            let nc = match meta {
+                Some(d) => dict_opt_u16(d, &["NC", "nc", "numberOfValuesInMatrixColumn"])?,
+                None => None,
+            }
+            .unwrap_or(1);
+            let matrix_bitmaps_present = match meta {
+                Some(d) => dict_opt_bool(d, &["matrixBitmapsPresent", "matrix_bitmaps_present"])?,
+                None => None,
+            }
+            .unwrap_or(false);
+            Ok(PackingSpec::SimpleMatrix {
+                bits_per_value,
+                decimal_scale_factor,
+                nr,
+                nc,
+                matrix_bitmaps_present,
+            })
+        }
         "complex" | "grid_complex" => Ok(PackingSpec::Complex {
             bits_per_value,
             decimal_scale_factor,
@@ -3562,6 +4674,55 @@ fn parse_packing_spec(
                 laplacian_bits,
             })
         }
+        "bifourier_complex" => {
+            if bits_per_value > 64 {
+                return Err(PyValueError::new_err(format!(
+                    "bifourier_complex packing bits_per_value={bits_per_value} exceeds max 64"
+                )));
+            }
+            let sub_i = match meta {
+                Some(d) => dict_opt_u16(d, &["biFourierResolutionSubSetParameterN", "subI", "subN"])?,
+                None => None,
+            };
+            let sub_j = match meta {
+                Some(d) => dict_opt_u16(d, &["biFourierResolutionSubSetParameterM", "subJ", "subM"])?,
+                None => None,
+            };
+            let default_trunc = match meta {
+                Some(d) => dict_opt_u8(d, &["biFourierTruncationType"])?,
+                None => None,
+            }
+            .unwrap_or(88);
+            let sub_trunc_type = match meta {
+                Some(d) => dict_opt_u8(d, &["biFourierSubTruncationType", "subTruncationType"])?,
+                None => None,
+            }
+            .unwrap_or(default_trunc);
+            let packing_mode_for_axes = match meta {
+                Some(d) => dict_opt_u8(d, &["biFourierPackingModeForAxes", "packingModeForAxes"])?,
+                None => None,
+            }
+            .unwrap_or(1);
+            let unpacked_precision = match meta {
+                Some(d) => dict_opt_u8(d, &["unpackedSubsetPrecision", "unpackedPrecision"])?,
+                None => None,
+            }
+            .unwrap_or_else(|| if matches!(precision, 1 | 2) { precision } else { 2 });
+            let laplacian_bits = match meta {
+                Some(d) => dict_opt_f64(d, &["laplacianOperator"])?.map(f64::to_bits),
+                None => None,
+            };
+            Ok(PackingSpec::BifourierComplex {
+                bits_per_value,
+                decimal_scale_factor,
+                sub_i,
+                sub_j,
+                sub_trunc_type,
+                packing_mode_for_axes,
+                unpacked_precision,
+                laplacian_bits,
+            })
+        }
         "log_simple" | "grid_simple_log_preprocessing" => {
             let pre_processing_param_bits = match meta {
                 Some(d) => {
@@ -3587,7 +4748,7 @@ fn parse_packing_spec(
             })
         }
         other => Err(PyValueError::new_err(format!(
-            "unsupported GRIB2 packing '{other}', expected 'simple', 'complex', 'complex_spatial', 'complex_spatial_1', 'ieee', 'jpeg', 'png', 'ccsds', 'spectral_simple', 'spectral_complex', 'log_simple', or 'run_length'"
+            "unsupported GRIB2 packing '{other}', expected 'simple', 'grid_simple_matrix', 'complex', 'complex_spatial', 'complex_spatial_1', 'ieee', 'jpeg', 'png', 'ccsds', 'spectral_simple', 'spectral_complex', 'bifourier_complex', 'log_simple', or 'run_length'"
         ))),
     }
 }
@@ -4005,19 +5166,35 @@ fn parse_grib2_encode_spec(
     spec.earth_radius_metres = dict_opt_f64(d, &["earthRadiusInMetres"])?;
 
     let grid_type = dict_opt_str(d, &["gridType"])?.unwrap_or_else(|| "regular_ll".to_string());
-    spec.grid = parse_grid_spec(
+    if let Some(ext_grid) = parse_extended_grid_spec(
         d,
         &grid_type,
         spec.shape_of_the_earth,
         spec.earth_radius_metres,
         n_values,
-    )?;
+    )? {
+        let (expected, _, _) = ext_grid.expected_points().map_err(encode_err_to_py)?;
+        if expected != n_values {
+            return Err(PyValueError::new_err(format!(
+                "grid point count mismatch: expected {expected} values for gridType='{grid_type}', got {n_values}"
+            )));
+        }
+        spec.extended_grid = Some(ext_grid);
+    } else {
+        spec.grid = parse_grid_spec(
+            d,
+            &grid_type,
+            spec.shape_of_the_earth,
+            spec.earth_radius_metres,
+            n_values,
+        )?;
 
-    let (expected, _, _) = spec.grid.expected_points().map_err(encode_err_to_py)?;
-    if expected != n_values {
-        return Err(PyValueError::new_err(format!(
-            "grid point count mismatch: expected {expected} values for gridType='{grid_type}', got {n_values}"
-        )));
+        let (expected, _, _) = spec.grid.expected_points().map_err(encode_err_to_py)?;
+        if expected != n_values {
+            return Err(PyValueError::new_err(format!(
+                "grid point count mismatch: expected {expected} values for gridType='{grid_type}', got {n_values}"
+            )));
+        }
     }
     Ok(spec)
 }
@@ -4217,6 +5394,649 @@ fn parse_extended_pdt_spec(
     Ok(Some(ext))
 }
 
+fn parse_extended_grid_spec(
+    d: &Bound<'_, PyDict>,
+    grid_type: &str,
+    shape_of_the_earth: u8,
+    earth_radius_metres: Option<f64>,
+    n_values: usize,
+) -> PyResult<Option<ExtendedGridSpec>> {
+    let i_neg = dict_opt_bool(d, &["iScansNegatively"])?.unwrap_or(false);
+    let j_pos = dict_opt_bool(d, &["jScansPositively"])?.unwrap_or(false);
+    let j_consec = dict_opt_bool(d, &["jPointsAreConsecutive"])?.unwrap_or(false);
+    let alt_row = dict_opt_bool(d, &["alternativeRowScanning"])?.unwrap_or(false);
+    let uv_rel = dict_opt_bool(d, &["uvRelativeToGrid"])?.unwrap_or(false);
+    let scanning = ScanningMode {
+        i_scans_negatively: i_neg,
+        j_scans_positively: j_pos,
+        j_points_are_consecutive: j_consec,
+        alternative_row_scanning: alt_row,
+        uv_relative_to_grid: uv_rel,
+    };
+    let earth = build_earth_shape(shape_of_the_earth, earth_radius_metres);
+
+    let ext = match grid_type {
+        "azimuth_range" => {
+            let nb = dict_opt_u32(d, &["Nb", "numberOfDataBinsAlongRadials", "Ni", "Nx"])?
+                .ok_or_else(|| {
+                    PyValueError::new_err(
+                        "azimuth_range requires 'Nb' or 'numberOfDataBinsAlongRadials'",
+                    )
+                })?;
+            let nr = dict_opt_u32(d, &["Nr", "numberOfRadials", "Nj", "Ny"])?.ok_or_else(|| {
+                PyValueError::new_err("azimuth_range requires 'Nr' or 'numberOfRadials'")
+            })?;
+            let lat_centre = dict_opt_f64(
+                d,
+                &[
+                    "latitudeOfCentrePointInDegrees",
+                    "latitudeOfFirstGridPointInDegrees",
+                ],
+            )?
+            .unwrap_or(0.0);
+            let lon_centre = dict_opt_f64(
+                d,
+                &[
+                    "longitudeOfCentrePointInDegrees",
+                    "longitudeOfFirstGridPointInDegrees",
+                ],
+            )?
+            .unwrap_or(0.0);
+            let dx_metres = dict_opt_f64(d, &["Dx", "spacingOfBinsAlongRadials", "DxInMetres"])?
+                .unwrap_or(500.0);
+            let dstart_metres =
+                dict_opt_f64(d, &["Dstart", "offsetFromOriginToInnerBound"])?.unwrap_or(0.0);
+
+            let radials = if let Some(az_obj) = dict_opt_item(d, &["azimuths"])? {
+                let azs = extract_f64_values(&az_obj)?;
+                if azs.len() != nr as usize {
+                    return Err(PyValueError::new_err(format!(
+                        "azimuth_range azimuths length {} != Nr ({nr})",
+                        azs.len()
+                    )));
+                }
+                let width = if nr > 1 { 360.0 / (nr as f64) } else { 1.0 };
+                azs.into_iter()
+                    .map(|az| RadarRadial::from_degrees(az - 0.5 * width, width))
+                    .collect()
+            } else if let (Some(st_obj), Some(wd_obj)) = (
+                dict_opt_item(d, &["startingAzimuth"])?,
+                dict_opt_item(d, &["azimuthalWidth"])?,
+            ) {
+                let starts: Vec<i64> = st_obj.extract()?;
+                let widths: Vec<i64> = wd_obj.extract()?;
+                if starts.len() != nr as usize || widths.len() != nr as usize {
+                    return Err(PyValueError::new_err(
+                        "azimuth_range startingAzimuth/azimuthalWidth length must equal Nr",
+                    ));
+                }
+                starts
+                    .into_iter()
+                    .zip(widths)
+                    .map(|(s, w)| RadarRadial::from_degrees((s as f64) * 0.1, (w as f64) * 0.01))
+                    .collect()
+            } else {
+                let width = if nr > 0 { 360.0 / (nr as f64) } else { 1.0 };
+                (0..nr)
+                    .map(|i| RadarRadial::from_degrees((i as f64) * width, width))
+                    .collect()
+            };
+
+            ExtendedGridSpec::AzimuthRange(AzimuthRangeGrid {
+                nb,
+                nr,
+                lat_centre,
+                lon_centre,
+                dx_metres,
+                dstart_metres,
+                scanning,
+                radials,
+            })
+        }
+        "triangular_grid" => {
+            let n2 = dict_opt_u16(d, &["n2"])?.unwrap_or(2);
+            let n3 = dict_opt_u16(d, &["n3"])?.unwrap_or(1);
+            let nd = dict_opt_u32(d, &["nd"])?.unwrap_or(10);
+            let ni = dict_opt_u32(d, &["Ni", "Nx"])?
+                .ok_or_else(|| PyValueError::new_err("triangular_grid requires 'Ni' or 'Nx'"))?;
+            let lat_pole = dict_opt_f64(
+                d,
+                &[
+                    "latitudeOfThePolePointInDegrees",
+                    "latitudeOfFirstGridPointInDegrees",
+                ],
+            )?
+            .unwrap_or(90.0);
+            let lon_pole = dict_opt_f64(
+                d,
+                &[
+                    "longitudeOfThePolePointInDegrees",
+                    "longitudeOfFirstGridPointInDegrees",
+                ],
+            )?
+            .unwrap_or(0.0);
+            let lon_first_diamond =
+                dict_opt_f64(d, &["longitudeOfFirstDiamondCentreLineInDegrees"])?.unwrap_or(36.0);
+            let grid_point_position = dict_opt_u8(d, &["gridPointPosition"])?.unwrap_or(0);
+            let numbering_order_of_diamonds =
+                dict_opt_u8(d, &["numberingOrderOfDiamonds"])?.unwrap_or(0);
+            let scanning_mode_for_one_diamond =
+                dict_opt_u8(d, &["scanningModeForOneDiamond"])?.unwrap_or(0);
+            let nt = dict_opt_u32(d, &["totalNumberOfGridPoints", "numberOfPoints"])?
+                .unwrap_or(n_values as u32);
+            ExtendedGridSpec::Triangular(TriangularGrid {
+                n2,
+                n3,
+                ni,
+                nd,
+                lat_pole,
+                lon_pole,
+                lon_first_diamond,
+                grid_point_position,
+                numbering_order_of_diamonds,
+                scanning_mode_for_one_diamond,
+                nt,
+            })
+        }
+        "cross_section" => {
+            let nh =
+                dict_opt_u32(d, &["numberOfHorizontalPoints", "Ni", "Nx"])?.ok_or_else(|| {
+                    PyValueError::new_err("cross_section requires 'numberOfHorizontalPoints'")
+                })?;
+            let nv = dict_opt_u16(d, &["numberOfVerticalPoints", "Nj", "Ny", "NC"])?.ok_or_else(
+                || PyValueError::new_err("cross_section requires 'numberOfVerticalPoints'"),
+            )?;
+            let lat_first = dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees"])?.unwrap_or(0.0);
+            let lon_first =
+                dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees"])?.unwrap_or(0.0);
+            let lat_last =
+                dict_opt_f64(d, &["latitudeOfLastGridPointInDegrees"])?.unwrap_or(lat_first);
+            let lon_last =
+                dict_opt_f64(d, &["longitudeOfLastGridPointInDegrees"])?.unwrap_or(lon_first);
+            let type_of_horizontal_line = dict_opt_u8(d, &["typeOfHorizontalLine"])?.unwrap_or(1);
+            let meaning_of_vertical_coordinate =
+                dict_opt_u8(d, &["meaningOfVerticalCoordinate"])?.unwrap_or(0);
+            let vertical_coordinate_mode = dict_opt_u8(d, &["verticalCoordinate"])?.unwrap_or(0);
+            let coefficients = match dict_opt_item(d, &["verticalCoords", "coefficients"])? {
+                Some(obj) => extract_f64_values(&obj)?
+                    .into_iter()
+                    .map(|v| v as f32)
+                    .collect(),
+                None => Vec::new(),
+            };
+            ExtendedGridSpec::CrossSection(CrossSectionGrid {
+                nh,
+                nv,
+                lat_first,
+                lon_first,
+                lat_last,
+                lon_last,
+                type_of_horizontal_line,
+                meaning_of_vertical_coordinate,
+                vertical_coordinate_mode,
+                coefficients,
+                earth,
+                scanning,
+            })
+        }
+        "Hovmoller" | "hovmoller" => {
+            let nh_i =
+                dict_opt_i64(d, &["numberOfHorizontalPoints", "Ni", "Nx"])?.ok_or_else(|| {
+                    PyValueError::new_err("Hovmoller requires 'numberOfHorizontalPoints'")
+                })?;
+            if nh_i < 0 {
+                return Err(PyValueError::new_err(
+                    "Hovmoller numberOfHorizontalPoints must be non-negative",
+                ));
+            }
+            let nt = dict_opt_u32(d, &["numberOfTimeSteps", "NT", "Nj", "Ny"])?
+                .ok_or_else(|| PyValueError::new_err("Hovmoller requires 'numberOfTimeSteps'"))?;
+            let lat_first = dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees"])?.unwrap_or(0.0);
+            let lon_first =
+                dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees"])?.unwrap_or(0.0);
+            let lat_last =
+                dict_opt_f64(d, &["latitudeOfLastGridPointInDegrees"])?.unwrap_or(lat_first);
+            let lon_last =
+                dict_opt_f64(d, &["longitudeOfLastGridPointInDegrees"])?.unwrap_or(lon_first);
+            let type_of_horizontal_line = dict_opt_u8(d, &["typeOfHorizontalLine"])?.unwrap_or(1);
+            let unit_of_offset_from_ref_time =
+                dict_opt_u8(d, &["unitOfOffsetFromReferenceTime"])?.unwrap_or(1);
+            let offset_from_ref_first_time =
+                dict_opt_i64(d, &["offsetFromReferenceOfFirstTime"])?.unwrap_or(0) as i32;
+            let type_of_time_increment = dict_opt_u8(d, &["typeOfTimeIncrement"])?.unwrap_or(2);
+            let unit_of_time_increment = dict_opt_u8(d, &["unitOfTimeIncrement"])?.unwrap_or(1);
+            let time_increment = dict_opt_i64(d, &["timeIncrement"])?.unwrap_or(1) as i32;
+            let year = dict_opt_u16(d, &["year"])?.unwrap_or(2024);
+            let month = dict_opt_u8(d, &["month"])?.unwrap_or(1);
+            let day = dict_opt_u8(d, &["day"])?.unwrap_or(1);
+            let hour = dict_opt_u8(d, &["hour"])?.unwrap_or(0);
+            let minute = dict_opt_u8(d, &["minute"])?.unwrap_or(0);
+            let second = dict_opt_u8(d, &["second"])?.unwrap_or(0);
+            ExtendedGridSpec::Hovmoller(HovmollerGrid {
+                nh: nh_i as u64,
+                lat_first,
+                lon_first,
+                lat_last,
+                lon_last,
+                type_of_horizontal_line,
+                nt,
+                unit_of_offset_from_ref_time,
+                offset_from_ref_first_time,
+                type_of_time_increment,
+                unit_of_time_increment,
+                time_increment,
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                earth,
+                scanning,
+            })
+        }
+        "time_section" => {
+            let nt =
+                dict_opt_u32(d, &["numberOfTimeSteps", "NT", "Ni", "Nx"])?.ok_or_else(|| {
+                    PyValueError::new_err("time_section requires 'numberOfTimeSteps'")
+                })?;
+            let nv = dict_opt_u16(d, &["numberOfVerticalPoints", "Nj", "Ny", "NC"])?.ok_or_else(
+                || PyValueError::new_err("time_section requires 'numberOfVerticalPoints'"),
+            )?;
+            let unit_of_offset_from_ref_time =
+                dict_opt_u8(d, &["unitOfOffsetFromReferenceTime"])?.unwrap_or(1);
+            let offset_from_ref_first_time =
+                dict_opt_i64(d, &["offsetFromReferenceOfFirstTime"])?.unwrap_or(0) as i32;
+            let type_of_time_increment = dict_opt_u8(d, &["typeOfTimeIncrement"])?.unwrap_or(2);
+            let unit_of_time_increment = dict_opt_u8(d, &["unitOfTimeIncrement"])?.unwrap_or(1);
+            let time_increment = dict_opt_i64(d, &["timeIncrement"])?.unwrap_or(1) as i32;
+            let year = dict_opt_u16(d, &["year"])?.unwrap_or(2024);
+            let month = dict_opt_u8(d, &["month"])?.unwrap_or(1);
+            let day = dict_opt_u8(d, &["day"])?.unwrap_or(1);
+            let hour = dict_opt_u8(d, &["hour"])?.unwrap_or(0);
+            let minute = dict_opt_u8(d, &["minute"])?.unwrap_or(0);
+            let second = dict_opt_u8(d, &["second"])?.unwrap_or(0);
+            let physical_meaning_of_vertical_coordinate =
+                dict_opt_u8(d, &["meaningOfVerticalCoordinate"])?.unwrap_or(0);
+            let vertical_coordinate_mode = dict_opt_u8(d, &["verticalCoordinate"])?.unwrap_or(0);
+            let coefficients = match dict_opt_item(d, &["verticalCoords", "coefficients"])? {
+                Some(obj) => extract_f64_values(&obj)?
+                    .into_iter()
+                    .map(|v| v as f32)
+                    .collect(),
+                None => Vec::new(),
+            };
+            ExtendedGridSpec::TimeSection(TimeSectionGrid {
+                nt,
+                unit_of_offset_from_ref_time,
+                offset_from_ref_first_time,
+                type_of_time_increment,
+                unit_of_time_increment,
+                time_increment,
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                nv,
+                physical_meaning_of_vertical_coordinate,
+                vertical_coordinate_mode,
+                coefficients,
+            })
+        }
+        "varres_ll" | "varres_rotated_ll" => {
+            let is_rotated = grid_type == "varres_rotated_ll";
+            let lons_obj = dict_opt_item(d, &["longitudes", "longitude"])?.ok_or_else(|| {
+                PyValueError::new_err(format!("{grid_type} requires 'longitudes'"))
+            })?;
+            let lats_obj = dict_opt_item(d, &["latitudes", "latitude"])?.ok_or_else(|| {
+                PyValueError::new_err(format!("{grid_type} requires 'latitudes'"))
+            })?;
+            let longitudes = extract_f64_values(&lons_obj)?;
+            let latitudes = extract_f64_values(&lats_obj)?;
+            let ni = dict_opt_u32(d, &["Ni", "Nx"])?.unwrap_or(longitudes.len() as u32);
+            let nj = dict_opt_u32(d, &["Nj", "Ny"])?.unwrap_or(latitudes.len() as u32);
+            let lat_south_pole = if is_rotated {
+                Some(dict_opt_f64(d, &["latitudeOfSouthernPoleInDegrees"])?.unwrap_or(-90.0))
+            } else {
+                None
+            };
+            let lon_south_pole = if is_rotated {
+                Some(dict_opt_f64(d, &["longitudeOfSouthernPoleInDegrees"])?.unwrap_or(0.0))
+            } else {
+                None
+            };
+            let angle_of_rotation = if is_rotated {
+                Some(dict_opt_f64(d, &["angleOfRotationInDegrees"])?.unwrap_or(0.0))
+            } else {
+                None
+            };
+            ExtendedGridSpec::VarResLatLon(VarResLatLonGrid {
+                ni,
+                nj,
+                is_rotated,
+                longitudes,
+                latitudes,
+                lat_south_pole,
+                lon_south_pole,
+                angle_of_rotation,
+                res_flags: scanning.to_res_byte(0x00),
+                scanning,
+                earth,
+            })
+        }
+        "irregular_latlon" => {
+            let lats_obj = dict_opt_item(d, &["latitudes", "latitude"])?
+                .ok_or_else(|| PyValueError::new_err("irregular_latlon requires 'latitudes'"))?;
+            let lons_obj = dict_opt_item(d, &["longitudes", "longitude"])?
+                .ok_or_else(|| PyValueError::new_err("irregular_latlon requires 'longitudes'"))?;
+            let latitudes = extract_f64_values(&lats_obj)?;
+            let longitudes = extract_f64_values(&lons_obj)?;
+            ExtendedGridSpec::IrregularLatLon(IrregularLatLonGrid {
+                latitudes,
+                longitudes,
+                earth,
+            })
+        }
+        "equatorial_azimuthal_equidistant" => {
+            let nx = dict_opt_u32(d, &["Nx", "Ni"])?.ok_or_else(|| {
+                PyValueError::new_err("equatorial_azimuthal_equidistant requires 'Nx' or 'Ni'")
+            })?;
+            let ny = dict_opt_u32(d, &["Ny", "Nj"])?.ok_or_else(|| {
+                PyValueError::new_err("equatorial_azimuthal_equidistant requires 'Ny' or 'Nj'")
+            })?;
+            let lat_tangency =
+                dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees"])?.unwrap_or(0.0);
+            let lon_tangency =
+                dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees"])?.unwrap_or(0.0);
+            let dx_metres = dict_opt_f64(d, &["DxInMetres", "DiInMetres"])?.ok_or_else(|| {
+                PyValueError::new_err("equatorial_azimuthal_equidistant requires 'DxInMetres'")
+            })?;
+            let dy_metres = dict_opt_f64(d, &["DyInMetres", "DjInMetres"])?.ok_or_else(|| {
+                PyValueError::new_err("equatorial_azimuthal_equidistant requires 'DyInMetres'")
+            })?;
+            let projection_centre_flag = dict_opt_u8(d, &["projectionCentreFlag"])?.unwrap_or(0);
+            ExtendedGridSpec::EquatorialAzimuthalEquidistant(EquatorialAzimuthalEquidistantGrid {
+                nx,
+                ny,
+                lat_tangency,
+                lon_tangency,
+                res_flags: scanning.to_res_byte(0x30),
+                dx_metres,
+                dy_metres,
+                projection_centre_flag,
+                scanning,
+                earth,
+            })
+        }
+        "mercator_lam" => {
+            let ni = dict_opt_u32(d, &["Ni", "Nx"])?
+                .ok_or_else(|| PyValueError::new_err("mercator_lam requires 'Ni' or 'Nx'"))?;
+            let nj = dict_opt_u32(d, &["Nj", "Ny"])?
+                .ok_or_else(|| PyValueError::new_err("mercator_lam requires 'Nj' or 'Ny'"))?;
+            let lat_first = dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees"])?.unwrap_or(0.0);
+            let lon_first =
+                dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees"])?.unwrap_or(0.0);
+            let lat_last =
+                dict_opt_f64(d, &["latitudeOfLastGridPointInDegrees"])?.unwrap_or(lat_first);
+            let lon_last =
+                dict_opt_f64(d, &["longitudeOfLastGridPointInDegrees"])?.unwrap_or(lon_first);
+            let lad = dict_opt_f64(d, &["LaDInDegrees"])?.unwrap_or(0.0);
+            let orientation_of_grid = dict_opt_f64(
+                d,
+                &[
+                    "orientationOfTheGridInDegrees",
+                    "orientationOfGridInDegrees",
+                ],
+            )?
+            .unwrap_or(0.0);
+            let dx_metres = dict_opt_f64(d, &["DxInMetres", "DiInMetres"])?.unwrap_or(10_000.0);
+            let dy_metres = dict_opt_f64(d, &["DyInMetres", "DjInMetres"])?.unwrap_or(10_000.0);
+            let nux = dict_opt_u32(d, &["Nux", "nux"])?.unwrap_or(ni);
+            let ncx = dict_opt_u32(d, &["Ncx", "ncx"])?.unwrap_or(1);
+            let nuy = dict_opt_u32(d, &["Nuy", "nuy"])?.unwrap_or(nj);
+            let ncy = dict_opt_u32(d, &["Ncy", "ncy"])?.unwrap_or(1);
+            ExtendedGridSpec::MercatorLam {
+                ni,
+                nj,
+                lat_first,
+                lon_first,
+                lat_last,
+                lon_last,
+                lad,
+                orientation_of_grid,
+                dx_metres,
+                dy_metres,
+                scanning,
+                nux,
+                ncx,
+                nuy,
+                ncy,
+            }
+        }
+        "polar_stereographic_lam" => {
+            let nx = dict_opt_u32(d, &["Nx", "Ni"])?.ok_or_else(|| {
+                PyValueError::new_err("polar_stereographic_lam requires 'Nx' or 'Ni'")
+            })?;
+            let ny = dict_opt_u32(d, &["Ny", "Nj"])?.ok_or_else(|| {
+                PyValueError::new_err("polar_stereographic_lam requires 'Ny' or 'Nj'")
+            })?;
+            let lat_first =
+                dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees"])?.unwrap_or(60.0);
+            let lon_first =
+                dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees"])?.unwrap_or(0.0);
+            let lad = dict_opt_f64(d, &["LaDInDegrees"])?.unwrap_or(60.0);
+            let lov = dict_opt_f64(
+                d,
+                &[
+                    "LoVInDegrees",
+                    "orientationOfTheGridInDegrees",
+                    "orientationOfGridInDegrees",
+                ],
+            )?
+            .unwrap_or(0.0);
+            let dx_metres = dict_opt_f64(d, &["DxInMetres", "DiInMetres"])?.unwrap_or(10_000.0);
+            let dy_metres = dict_opt_f64(d, &["DyInMetres", "DjInMetres"])?.unwrap_or(10_000.0);
+            let south_pole_on_plane =
+                dict_opt_bool(d, &["southPoleOnPlane", "projectionCentreFlag"])?.unwrap_or(false);
+            let nux = dict_opt_u32(d, &["Nux", "nux"])?.unwrap_or(nx);
+            let ncx = dict_opt_u32(d, &["Ncx", "ncx"])?.unwrap_or(1);
+            let nuy = dict_opt_u32(d, &["Nuy", "nuy"])?.unwrap_or(ny);
+            let ncy = dict_opt_u32(d, &["Ncy", "ncy"])?.unwrap_or(1);
+            ExtendedGridSpec::PolarStereographicLam {
+                nx,
+                ny,
+                lat_first,
+                lon_first,
+                lad,
+                lov,
+                dx_metres,
+                dy_metres,
+                south_pole_on_plane,
+                scanning,
+                nux,
+                ncx,
+                nuy,
+                ncy,
+            }
+        }
+        "lambert_lam" => {
+            let nx = dict_opt_u32(d, &["Nx", "Ni"])?
+                .ok_or_else(|| PyValueError::new_err("lambert_lam requires 'Nx' or 'Ni'"))?;
+            let ny = dict_opt_u32(d, &["Ny", "Nj"])?
+                .ok_or_else(|| PyValueError::new_err("lambert_lam requires 'Ny' or 'Nj'"))?;
+            let lat_first =
+                dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees"])?.unwrap_or(45.0);
+            let lon_first =
+                dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees"])?.unwrap_or(0.0);
+            let lad = dict_opt_f64(d, &["LaDInDegrees"])?.unwrap_or(45.0);
+            let lov = dict_opt_f64(d, &["LoVInDegrees"])?.unwrap_or(0.0);
+            let dx_metres = dict_opt_f64(d, &["DxInMetres", "DiInMetres"])?.unwrap_or(10_000.0);
+            let dy_metres = dict_opt_f64(d, &["DyInMetres", "DjInMetres"])?.unwrap_or(10_000.0);
+            let latin1 = dict_opt_f64(d, &["Latin1InDegrees"])?.unwrap_or(lad);
+            let latin2 = dict_opt_f64(d, &["Latin2InDegrees"])?.unwrap_or(latin1);
+            let lat_south_pole =
+                dict_opt_f64(d, &["latitudeOfSouthernPoleInDegrees"])?.unwrap_or(-90.0);
+            let lon_south_pole =
+                dict_opt_f64(d, &["longitudeOfSouthernPoleInDegrees"])?.unwrap_or(0.0);
+            let south_pole_on_plane =
+                dict_opt_bool(d, &["southPoleOnPlane", "projectionCentreFlag"])?.unwrap_or(false);
+            let nux = dict_opt_u32(d, &["Nux", "nux"])?.unwrap_or(nx);
+            let ncx = dict_opt_u32(d, &["Ncx", "ncx"])?.unwrap_or(1);
+            let nuy = dict_opt_u32(d, &["Nuy", "nuy"])?.unwrap_or(ny);
+            let ncy = dict_opt_u32(d, &["Ncy", "ncy"])?.unwrap_or(1);
+            ExtendedGridSpec::LambertLam {
+                nx,
+                ny,
+                lat_first,
+                lon_first,
+                lad,
+                lov,
+                dx_metres,
+                dy_metres,
+                latin1,
+                latin2,
+                lat_south_pole,
+                lon_south_pole,
+                south_pole_on_plane,
+                scanning,
+                nux,
+                ncx,
+                nuy,
+                ncy,
+            }
+        }
+        "stretched_rotated_sh" => {
+            let j = dict_opt_u32(d, &["J", "pentagonalResolutionParameterJ"])?
+                .ok_or_else(|| PyValueError::new_err("stretched_rotated_sh requires 'J'"))?;
+            let k = dict_opt_u32(d, &["K", "pentagonalResolutionParameterK"])?.unwrap_or(j);
+            let m = dict_opt_u32(d, &["M", "pentagonalResolutionParameterM"])?.unwrap_or(j);
+            let spectral_type = dict_opt_u8(d, &["spectralType"])?.unwrap_or(1);
+            let spectral_mode = dict_opt_u8(d, &["spectralMode"])?.unwrap_or(1);
+            let lat_south_pole =
+                dict_opt_f64(d, &["latitudeOfSouthernPoleInDegrees"])?.unwrap_or(-90.0);
+            let lon_south_pole =
+                dict_opt_f64(d, &["longitudeOfSouthernPoleInDegrees"])?.unwrap_or(0.0);
+            let angle_of_rotation = dict_opt_f64(d, &["angleOfRotationInDegrees"])?.unwrap_or(0.0);
+            let lat_stretching_pole =
+                dict_opt_f64(d, &["latitudeOfStretchingPoleInDegrees"])?.unwrap_or(90.0);
+            let lon_stretching_pole =
+                dict_opt_f64(d, &["longitudeOfStretchingPoleInDegrees"])?.unwrap_or(0.0);
+            let stretching_factor = dict_opt_f64(d, &["stretchingFactor"])?.unwrap_or(1.0);
+            ExtendedGridSpec::StretchedRotatedSh {
+                j,
+                k,
+                m,
+                spectral_type,
+                spectral_mode,
+                lat_south_pole,
+                lon_south_pole,
+                angle_of_rotation,
+                lat_stretching_pole,
+                lon_stretching_pole,
+                stretching_factor,
+            }
+        }
+        "mercator_bf" | "polar_stereographic_bf" | "lambert_bf" => {
+            let base_gdt = match grid_type {
+                "mercator_bf" => 61,
+                "polar_stereographic_bf" => 62,
+                _ => 63,
+            };
+            let n = dict_opt_u32(d, &["biFourierResolutionParameterN", "bifourierN", "N"])?
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "{grid_type} requires 'biFourierResolutionParameterN'"
+                    ))
+                })?;
+            let m = dict_opt_u32(d, &["biFourierResolutionParameterM", "bifourierM", "M"])?
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "{grid_type} requires 'biFourierResolutionParameterM'"
+                    ))
+                })?;
+            let truncation_type = dict_opt_u8(d, &["biFourierTruncationType"])?.unwrap_or(88);
+            let spectral_type = dict_opt_u8(d, &["spectralType"])?.unwrap_or(2);
+            let lx_m = dict_opt_i64(d, &["LxInMetres"])?.unwrap_or(2000).max(0) as u64;
+            let lux_m = dict_opt_i64(d, &["LuxInMetres"])?.unwrap_or(1800).max(0) as u64;
+            let lcx_m = dict_opt_i64(d, &["LcxInMetres"])?.unwrap_or(100).max(0) as u64;
+            let ly_m = dict_opt_i64(d, &["LyInMetres"])?.unwrap_or(2000).max(0) as u64;
+            let luy_m = dict_opt_i64(d, &["LuyInMetres"])?.unwrap_or(1800).max(0) as u64;
+            let lcy_m = dict_opt_i64(d, &["LcyInMetres"])?.unwrap_or(100).max(0) as u64;
+            let bf = BiFourierGridInfo {
+                base_gdt,
+                spectral_type,
+                n,
+                m,
+                truncation_type,
+                lx_m,
+                lux_m,
+                lcx_m,
+                ly_m,
+                luy_m,
+                lcy_m,
+                earth,
+            };
+            let number_of_points = dict_opt_u32(d, &["numberOfPoints"])?.unwrap_or(n_values as u32);
+            let lat_first =
+                dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees"])?.unwrap_or(45.0);
+            let lon_first =
+                dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees"])?.unwrap_or(0.0);
+            let lad = dict_opt_f64(d, &["LaDInDegrees"])?.unwrap_or(45.0);
+            match grid_type {
+                "mercator_bf" => ExtendedGridSpec::MercatorBiFourier {
+                    bf,
+                    number_of_points,
+                    lat_first,
+                    lon_first,
+                    lad,
+                    lat_last: dict_opt_f64(d, &["latitudeOfLastGridPointInDegrees"])?
+                        .unwrap_or(lat_first),
+                    lon_last: dict_opt_f64(d, &["longitudeOfLastGridPointInDegrees"])?
+                        .unwrap_or(lon_first),
+                    orientation_of_grid: dict_opt_f64(
+                        d,
+                        &[
+                            "orientationOfTheGridInDegrees",
+                            "orientationOfGridInDegrees",
+                        ],
+                    )?
+                    .unwrap_or(0.0),
+                },
+                "polar_stereographic_bf" => ExtendedGridSpec::PolarStereographicBiFourier {
+                    bf,
+                    number_of_points,
+                    lat_first,
+                    lon_first,
+                    res_flags: scanning.to_res_byte(0x30),
+                    lad,
+                    lov: dict_opt_f64(d, &["LoVInDegrees", "orientationOfTheGridInDegrees"])?
+                        .unwrap_or(0.0),
+                    projection_centre_flag: dict_opt_u8(d, &["projectionCentreFlag"])?.unwrap_or(0),
+                },
+                _ => ExtendedGridSpec::LambertBiFourier {
+                    bf,
+                    number_of_points,
+                    lat_first,
+                    lon_first,
+                    lad,
+                    lov: dict_opt_f64(d, &["LoVInDegrees"])?.unwrap_or(0.0),
+                    projection_centre_flag: dict_opt_u8(d, &["projectionCentreFlag"])?.unwrap_or(0),
+                    latin1: dict_opt_f64(d, &["Latin1InDegrees"])?.unwrap_or(lad),
+                    latin2: dict_opt_f64(d, &["Latin2InDegrees"])?.unwrap_or(lad),
+                    lat_south_pole: dict_opt_f64(d, &["latitudeOfSouthernPoleInDegrees"])?
+                        .unwrap_or(-90.0),
+                    lon_south_pole: dict_opt_f64(d, &["longitudeOfSouthernPoleInDegrees"])?
+                        .unwrap_or(0.0),
+                },
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(ext))
+}
+
 fn parse_grid_spec(
     d: &Bound<'_, PyDict>,
     grid_type: &str,
@@ -4240,26 +6060,24 @@ fn parse_grid_spec(
 
     let grid = match grid_type {
         "regular_ll" => {
-            let ni = dict_opt_u32(d, &["Ni", "Nx"])?
+            let ni = dict_opt_u32(d, &["Ni", "Nx", "ni", "nx"])?
                 .ok_or_else(|| PyValueError::new_err("regular_ll grid requires 'Ni' or 'Nx'"))?;
-            let nj = dict_opt_u32(d, &["Nj", "Ny"])?
+            let nj = dict_opt_u32(d, &["Nj", "Ny", "nj", "ny"])?
                 .ok_or_else(|| PyValueError::new_err("regular_ll grid requires 'Nj' or 'Ny'"))?;
-            let lat_first =
-                dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees"])?.ok_or_else(|| {
+            let lat_first = dict_opt_f64(d, &["latitudeOfFirstGridPointInDegrees", "latFirst"])?
+                .ok_or_else(|| {
                     PyValueError::new_err("regular_ll requires 'latitudeOfFirstGridPointInDegrees'")
                 })?;
-            let lat_last =
-                dict_opt_f64(d, &["latitudeOfLastGridPointInDegrees"])?.ok_or_else(|| {
+            let lat_last = dict_opt_f64(d, &["latitudeOfLastGridPointInDegrees", "latLast"])?
+                .ok_or_else(|| {
                     PyValueError::new_err("regular_ll requires 'latitudeOfLastGridPointInDegrees'")
                 })?;
-            let lon_first =
-                dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees"])?.ok_or_else(|| {
-                    PyValueError::new_err(
-                        "regular_ll requires 'longitudeOfFirstGridPointInDegrees'",
-                    )
-                })?;
-            let lon_last =
-                dict_opt_f64(d, &["longitudeOfLastGridPointInDegrees"])?.ok_or_else(|| {
+            let lon_first = dict_opt_f64(d, &["longitudeOfFirstGridPointInDegrees", "lonFirst"])?
+                .ok_or_else(|| {
+                PyValueError::new_err("regular_ll requires 'longitudeOfFirstGridPointInDegrees'")
+            })?;
+            let lon_last = dict_opt_f64(d, &["longitudeOfLastGridPointInDegrees", "lonLast"])?
+                .ok_or_else(|| {
                     PyValueError::new_err("regular_ll requires 'longitudeOfLastGridPointInDegrees'")
                 })?;
             let di = dict_opt_f64(d, &["iDirectionIncrementInDegrees"])?;
@@ -5852,7 +7670,9 @@ fn inspect_grib_prefix<'py>(
     out.set_item("meta", submessage_meta_to_pydict(py, &meta, None)?)?;
     if include_coords {
         let coords = build_grid_coordinates(&meta.grid).map_err(|e| decode_err_to_py(py, e))?;
-        out.set_item("grid_coords", grid_coords_to_pydict(py, coords)?)?;
+        let coords_dict = grid_coords_to_pydict(py, coords)?;
+        enrich_grid_coords_pydict(py, &coords_dict, &meta.grid)?;
+        out.set_item("grid_coords", coords_dict)?;
     } else {
         out.set_item("grid_coords", py.None())?;
     }

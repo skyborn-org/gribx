@@ -33,11 +33,12 @@ PHASE2_PACKINGS = {
     "grid_ccsds",
     "spectral_simple",
     "spectral_complex",
+    "spectral_ieee",
+    "bifourier_complex",
+    "grid_simple_matrix",
 }
 
-PHASE3_REJECTED_PACKINGS = {
-    "bifourier_complex",
-}
+PHASE3_REJECTED_PACKINGS: set[str] = set()
 
 
 def _resolve_corpus_dirs() -> list[tuple[str, pathlib.Path]]:
@@ -263,9 +264,7 @@ def test_decode_data_and_metadata_parity_across_corpus():
     assert checked_meta >= 800
     assert checked_data >= 750
     assert checked_coords >= 700
-    if checked_rejected == 0:
-        # PyPI eccodeslib omits lambert_bf; test_phase3_codecs verifies bifourier_complex directly.
-        assert any(f.name.startswith("lambert_bf") for f in files) is False
+    assert checked_rejected == 0
 
 
 def test_cfgrib_get_values_in_order_and_nan_parity():

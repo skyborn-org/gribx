@@ -7,9 +7,10 @@
 //! - Dual-surface layer encoder: `depthBelowLandLayer`, `isobaricLayer`,
 //!   `sigmaLayer`, `hybridLayer`
 
+use gribx_registry::dispatch::{is_statistical_pdt, Grib2Fields, Grib2TimeRangeSpec};
 use gribx_registry::time::compute_validity_datetime;
 
-use crate::bitstream::{codes_pow10, signed1_opt, signed4, u16_be, u32_opt};
+use crate::bitstream::{codes_pow10, signed1_opt, signed4, signed4_opt, u16_be, u32_be, u32_opt};
 use crate::encode::packing::{encode_signed1, encode_signed4};
 use crate::encode::sections::{
     encode_surface_level, EnsembleSpec, Grib2EncodeSpec, StatisticalSpec,
@@ -574,6 +575,1137 @@ pub fn build_extended_section4(
         pos += 4;
     }
     Ok(s4)
+}
+
+// ============================================================================
+// Specialized GRIB2 Section 4 PDT Metadata Parsing (Issue #26: 4.51..=4.91, etc.)
+// ============================================================================
+
+#[inline]
+fn decode_scaled_u32_opt(sf: Option<i64>, sv: Option<i64>) -> Option<f64> {
+    match (sf, sv) {
+        (Some(s), Some(v)) => Some((v as f64) * codes_pow10(-s)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn decode_u8_opt_missing(b: u8) -> Option<i64> {
+    if b == 0xff {
+        None
+    } else {
+        Some(b as i64)
+    }
+}
+
+/// One category entry in GRIB2 PDT `4.51` / `4.91` (`template.4.categorical.def`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CategoryLimitSpec {
+    pub code_figure: u8,
+    pub category_type: u8,
+    pub scale_factor_of_lower_limit: Option<i64>,
+    pub scaled_value_of_lower_limit: Option<i64>,
+    pub lower_limit: Option<f64>,
+    pub scale_factor_of_upper_limit: Option<i64>,
+    pub scaled_value_of_upper_limit: Option<i64>,
+    pub upper_limit: Option<f64>,
+}
+
+/// Parsed metadata for categorical forecast PDTs (`4.51`, `4.91`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CategoricalPdtInfo {
+    pub pdt: u16,
+    pub number_of_categories: u8,
+    pub categories: Vec<CategoryLimitSpec>,
+}
+
+/// Parsed metadata for partitioned parameter PDTs (`4.53`, `4.54`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionedPdtInfo {
+    pub pdt: u16,
+    pub partition_table: u8,
+    pub number_of_partitions: u8,
+    pub partition_items: Vec<u16>,
+    pub partition_number: u16,
+}
+
+/// Parsed metadata for spatio-temporal changing tile PDTs (`4.55`, `4.56`, `4.59`, `4.62`, `4.63`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TilePdtInfo {
+    pub pdt: u16,
+    pub tile_classification: u8,
+    pub total_number_of_tile_attribute_pairs: u8,
+    pub number_of_used_spatial_tiles: u8,
+    pub tile_index: u8,
+    pub number_of_used_tile_attributes: u8,
+    pub attribute_of_tile: u8,
+}
+
+/// Parsed metadata for chemical distribution-function PDTs (`4.57`, `4.58`, `4.67`, `4.68`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChemicalDistributionPdtInfo {
+    pub pdt: u16,
+    pub constituent_type: u16,
+    pub number_of_mode_of_distribution: u16,
+    pub mode_number: u16,
+    pub type_of_distribution_function: u16,
+    pub number_of_distribution_function_parameters: u8,
+    pub distribution_parameters: Vec<Option<f64>>,
+}
+
+/// Parsed metadata for ensemble re-forecast PDTs (`4.60`, `4.61`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReforecastPdtInfo {
+    pub pdt: u16,
+    pub year_of_model_version: u16,
+    pub month_of_model_version: u8,
+    pub day_of_model_version: u8,
+    pub hour_of_model_version: u8,
+    pub minute_of_model_version: u8,
+    pub second_of_model_version: u8,
+    /// `YYYYMMDD` model version date.
+    pub model_version_date: i64,
+    /// `HHMM` model version time.
+    pub model_version_time: i64,
+}
+
+/// Parsed metadata for post-processed forecast PDTs (`4.70`..=`4.73`, `4.89`, `4.90`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostProcessedPdtInfo {
+    pub pdt: u16,
+    pub input_process_identifier: u16,
+    pub input_originating_centre: u16,
+    pub type_of_post_processing: u8,
+    /// Present for post-processed quantile templates `4.89` and `4.90`.
+    pub total_number_of_quantiles: Option<u16>,
+    /// Present for post-processed quantile templates `4.89` and `4.90`.
+    pub quantile_value: Option<u16>,
+}
+
+/// Parsed metadata for chemical constituent with source/sink PDTs (`4.76`..=`4.79`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChemicalSourceSinkPdtInfo {
+    pub pdt: u16,
+    pub constituent_type: u16,
+    pub source_sink_chemical_physical_process: u8,
+}
+
+/// Parsed metadata for aerosol & optical property PDTs (`4.44`..=`4.50`, `4.80`..=`4.85`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AerosolOpticalPdtInfo {
+    pub pdt: u16,
+    pub aerosol_type: u16,
+    pub source_sink_chemical_physical_process: Option<u8>,
+    pub type_of_size_interval: u8,
+    pub first_size: Option<f64>,
+    pub second_size: Option<f64>,
+    pub type_of_wavelength_interval: Option<u8>,
+    pub first_wavelength: Option<f64>,
+    pub second_wavelength: Option<f64>,
+}
+
+/// Parsed metadata for quantile forecast PDTs (`4.86`, `4.87`, `4.89`, `4.90`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuantilePdtInfo {
+    pub pdt: u16,
+    pub total_number_of_quantiles: u16,
+    pub quantile_value: u16,
+}
+
+/// One forecast entry in GRIB2 PDT `4.88` (`template.4.localtime.def`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTimeForecastEntry {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub indicator_of_unit_for_forecast_time: u8,
+    pub forecast_time: u32,
+    pub number_of_time_increments: u8,
+    pub indicator_of_unit_for_time_increment: u8,
+    pub time_increment: u32,
+}
+
+/// Parsed metadata for local-time forecast PDT `4.88`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTimePdtInfo {
+    pub pdt: u16,
+    pub local_time_method: u8,
+    pub number_of_forecasts_used_in_local_time: u8,
+    pub forecasts: Vec<LocalTimeForecastEntry>,
+}
+
+/// Cluster spatial domain geometry for PDT `4.3`/`4.13` (rectangular) or `4.4`/`4.14` (circular).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusterDomain {
+    Rectangular {
+        northern_latitude: u32,
+        southern_latitude: u32,
+        eastern_longitude: u32,
+        western_longitude: u32,
+    },
+    Circular {
+        central_latitude: u32,
+        central_longitude: u32,
+        radius: u32,
+    },
+}
+
+/// Parsed metadata for ensemble cluster PDTs (`4.3`, `4.4`, `4.13`, `4.14`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterPdtInfo {
+    pub pdt: u16,
+    pub derived_forecast: u8,
+    pub cluster_identifier: u8,
+    pub cluster_high_resolution: u8,
+    pub cluster_low_resolution: u8,
+    pub total_number_of_clusters: u8,
+    pub clustering_method: u8,
+    pub domain: ClusterDomain,
+    pub number_of_forecasts_in_cluster: u8,
+    pub ensemble_forecast_numbers: Vec<u8>,
+}
+
+/// Parsed metadata for 2D wave spectra PDTs (`4.99`..=`4.102`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaveSpectraPdtInfo {
+    pub pdt: u16,
+    pub direction_number: u16,
+    pub number_of_directions: u16,
+    pub frequency_number: u16,
+    pub number_of_frequencies: u16,
+}
+
+/// Parsed metadata for wave period-range PDTs (`4.103`, `4.104`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WavePeriodRangePdtInfo {
+    pub pdt: u16,
+    pub type_of_wave_period_interval: u8,
+    pub lower_wave_period_limit: Option<f64>,
+    pub upper_wave_period_limit: Option<f64>,
+}
+
+/// Structured metadata for specialized GRIB2 Section 4 Product Definition Templates.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SpecializedPdtInfo {
+    Categorical(CategoricalPdtInfo),
+    Partitioned(PartitionedPdtInfo),
+    Tile(TilePdtInfo),
+    ChemicalDistribution(ChemicalDistributionPdtInfo),
+    Reforecast(ReforecastPdtInfo),
+    PostProcessed(PostProcessedPdtInfo),
+    ChemicalSourceSink(ChemicalSourceSinkPdtInfo),
+    AerosolOptical(AerosolOpticalPdtInfo),
+    Quantile(QuantilePdtInfo),
+    LocalTime(LocalTimePdtInfo),
+    Cluster(ClusterPdtInfo),
+    WaveSpectra(WaveSpectraPdtInfo),
+    WavePeriodRange(WavePeriodRangePdtInfo),
+}
+
+/// Zero-allocation Tier-1 extract of Section 4 PDT fields needed by [`FilterPredicate`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PdtTier1Fields {
+    pub parameter_category: i64,
+    pub parameter_number: i64,
+    pub type_of_first_fixed_surface: Option<i64>,
+    pub scale_factor_of_first_fixed_surface: Option<i64>,
+    pub scaled_value_of_first_fixed_surface: Option<i64>,
+    pub type_of_second_fixed_surface: Option<i64>,
+    pub number: Option<i64>,
+    pub total_number: Option<i64>,
+    pub constituent_type: Option<i64>,
+    pub aerosol_type: Option<i64>,
+    pub direction_number: Option<i64>,
+    pub frequency_number: Option<i64>,
+    pub number_of_directions: Option<i64>,
+    pub number_of_frequencies: Option<i64>,
+    pub satellite_series: Option<i64>,
+    pub satellite_number: Option<i64>,
+    pub instrument_type: Option<i64>,
+    pub nb: Option<i64>,
+}
+
+#[inline]
+fn has_eps_3_after_horiz(pdt: i64) -> bool {
+    matches!(
+        pdt,
+        1 | 11
+            | 41
+            | 43
+            | 45
+            | 47
+            | 54
+            | 58
+            | 59
+            | 60
+            | 61
+            | 63
+            | 68
+            | 71
+            | 73
+            | 77
+            | 79
+            | 81
+            | 83
+            | 84
+            | 85
+            | 104
+    )
+}
+
+#[inline]
+fn ft_len_for_pdt(pdt: i64, sec4_len: usize, nv: usize) -> usize {
+    if pdt == 88 {
+        3
+    } else if pdt == 44 && sec4_len.saturating_sub(4 * nv) == 45 {
+        9
+    } else {
+        11
+    }
+}
+
+/// Zero-allocation Tier-1 byte extractor for Section 4 (`b = &sec4[9..]`).
+pub(crate) fn extract_grib2_pdt_tier1(
+    pdt: i64,
+    b: &[u8],
+    sec4_len: usize,
+    nv: usize,
+) -> PdtTier1Fields {
+    let mut out = PdtTier1Fields::default();
+    if b.len() < 2 {
+        return out;
+    }
+    out.parameter_category = b[0] as i64;
+    out.parameter_number = b[1] as i64;
+
+    if matches!(pdt, 32..=34) {
+        if b.len() >= 14 {
+            let nb = b[13] as usize;
+            out.nb = Some(nb as i64);
+            let bands_end = 14 + nb * 11;
+            if nb > 0 && b.len() >= 14 + 11 {
+                out.satellite_series = Some(u16_be(&b[14..16]) as i64);
+                out.satellite_number = Some(u16_be(&b[16..18]) as i64);
+                out.instrument_type = Some(u16_be(&b[18..20]) as i64);
+            }
+            if matches!(pdt, 33 | 34) && b.len() >= bands_end + 3 {
+                out.number = Some(b[bands_end + 1] as i64);
+                out.total_number = Some(b[bands_end + 2] as i64);
+            }
+        }
+        return out;
+    }
+
+    let mut pos = 2usize;
+    match pdt {
+        40..=43 => {
+            if pos + 2 > b.len() {
+                return out;
+            }
+            out.constituent_type = Some(u16_be(&b[pos..pos + 2]) as i64);
+            pos += 2;
+        }
+        57 | 58 | 67 | 68 => {
+            if pos + 9 > b.len() {
+                return out;
+            }
+            out.constituent_type = Some(u16_be(&b[pos..pos + 2]) as i64);
+            let np = b[pos + 8] as usize;
+            pos += 9 + 5 * np;
+        }
+        76..=79 => {
+            if pos + 3 > b.len() {
+                return out;
+            }
+            out.constituent_type = Some(u16_be(&b[pos..pos + 2]) as i64);
+            pos += 3;
+        }
+        44..=47 | 50 | 85 => {
+            if pos + 13 > b.len() {
+                return out;
+            }
+            out.aerosol_type = Some(u16_be(&b[pos..pos + 2]) as i64);
+            pos += 13;
+        }
+        48 | 49 => {
+            if pos + 24 > b.len() {
+                return out;
+            }
+            out.aerosol_type = Some(u16_be(&b[pos..pos + 2]) as i64);
+            pos += 24;
+        }
+        80 | 81 => {
+            if pos + 25 > b.len() {
+                return out;
+            }
+            out.aerosol_type = Some(u16_be(&b[pos..pos + 2]) as i64);
+            pos += 25;
+        }
+        82..=84 => {
+            if pos + 14 > b.len() {
+                return out;
+            }
+            out.aerosol_type = Some(u16_be(&b[pos..pos + 2]) as i64);
+            pos += 14;
+        }
+        53 | 54 => {
+            if pos + 2 > b.len() {
+                return out;
+            }
+            let np = b[pos + 1] as usize;
+            pos += 4 + 2 * np;
+        }
+        55 | 56 | 59 | 62 | 63 => {
+            pos += 6;
+        }
+        70..=73 | 89 | 90 => {
+            pos += 5;
+        }
+        99..=102 => {
+            if pos + 8 > b.len() {
+                return out;
+            }
+            out.direction_number = Some(u16_be(&b[pos..pos + 2]) as i64);
+            out.number_of_directions = Some(u16_be(&b[pos + 2..pos + 4]) as i64);
+            out.frequency_number = Some(u16_be(&b[pos + 4..pos + 6]) as i64);
+            out.number_of_frequencies = Some(u16_be(&b[pos + 6..pos + 8]) as i64);
+            pos += 8;
+        }
+        103 | 104 => {
+            pos += 11;
+        }
+        _ => {}
+    }
+
+    let ft_bytes = ft_len_for_pdt(pdt, sec4_len, nv);
+    if pos + ft_bytes > b.len() {
+        return out;
+    }
+    pos += ft_bytes;
+
+    if matches!(pdt, 99..=102) {
+        if matches!(pdt, 100 | 102) && pos + 3 <= b.len() {
+            out.number = Some(b[pos + 1] as i64);
+            out.total_number = Some(b[pos + 2] as i64);
+        }
+        return out;
+    }
+
+    if pos + 12 > b.len() {
+        return out;
+    }
+    let t1 = b[pos] as i64;
+    out.type_of_first_fixed_surface = if t1 == 255 { None } else { Some(t1) };
+    out.scale_factor_of_first_fixed_surface = signed1_opt(b[pos + 1]);
+    out.scaled_value_of_first_fixed_surface = u32_opt(&b[pos + 2..pos + 6]);
+    out.type_of_second_fixed_surface = Some(b[pos + 6] as i64);
+    pos += 12;
+
+    if has_eps_3_after_horiz(pdt) {
+        if pos + 3 <= b.len() {
+            out.number = Some(b[pos + 1] as i64);
+            out.total_number = Some(b[pos + 2] as i64);
+        }
+    } else if pdt == 56 {
+        if pos + 2 <= b.len() {
+            out.number = Some(b[pos] as i64);
+            out.total_number = Some(b[pos + 1] as i64);
+        }
+    } else if matches!(pdt, 2 | 12) {
+        if pos + 2 <= b.len() {
+            out.total_number = Some(b[pos + 1] as i64);
+        }
+    } else if matches!(pdt, 3 | 13 | 4 | 14) {
+        if pos + 6 <= b.len() {
+            out.number = Some(b[pos + 2] as i64);
+            out.total_number = Some(b[pos + 5] as i64);
+        }
+    } else if matches!(pdt, 106 | 107) && pos + 12 <= b.len() {
+        let nr = b[pos + 7] as usize;
+        let stat_end = pos + 12 + nr * 12;
+        if pdt == 106 && stat_end + 3 <= b.len() {
+            out.number = Some(b[stat_end + 1] as i64);
+            out.total_number = Some(b[stat_end + 2] as i64);
+        } else if pdt == 107 && stat_end + 2 <= b.len() {
+            out.total_number = Some(b[stat_end + 1] as i64);
+        }
+    }
+
+    out
+}
+
+#[inline]
+fn push_opt_extra(extra: &mut Vec<(String, i64)>, name: &str, val: Option<i64>) {
+    if let Some(v) = val {
+        extra.push((name.to_string(), v));
+    }
+}
+
+fn parse_stat_block(b: &[u8], mut pos: usize, f: &mut Grib2Fields) -> usize {
+    if pos + 12 > b.len() {
+        return pos;
+    }
+    let ey = u16_be(&b[pos..pos + 2]) as i64;
+    let em = b[pos + 2] as i64;
+    let ed = b[pos + 3] as i64;
+    let eh = b[pos + 4] as i64;
+    let emin = b[pos + 5] as i64;
+    let esec = b[pos + 6] as i64;
+    f.end_of_overall_time_interval = Some((ey, em, ed, eh, emin, esec));
+    let nr = b[pos + 7] as usize;
+    pos += 12;
+    for _ in 0..nr {
+        if pos + 12 > b.len() {
+            break;
+        }
+        f.time_ranges.push(Grib2TimeRangeSpec {
+            type_of_statistical_processing: b[pos] as i64,
+            type_of_time_increment: b[pos + 1] as i64,
+            indicator_of_unit_for_time_range: b[pos + 2] as i64,
+            length_of_time_range: u32_be(&b[pos + 3..pos + 7]) as i64,
+            indicator_of_unit_for_time_increment: b[pos + 7] as i64,
+            time_increment: u32_be(&b[pos + 8..pos + 12]) as i64,
+        });
+        pos += 12;
+    }
+    pos
+}
+
+/// Output of full Section 4 PDT parsing used by `header.rs`.
+pub(crate) struct ParsedPdtData {
+    pub number: Option<i64>,
+    pub total_number: Option<i64>,
+    pub direction_number: Option<i64>,
+    pub frequency_number: Option<i64>,
+    pub number_of_directions: Option<i64>,
+    pub number_of_frequencies: Option<i64>,
+    pub specialized: Option<SpecializedPdtInfo>,
+}
+
+/// Unified GRIB2 Section 4 parser populating `Grib2Fields` and [`SpecializedPdtInfo`].
+/// `b` is `&sec4[9..]`.
+pub(crate) fn parse_grib2_pdt_full(
+    pdt: i64,
+    b: &[u8],
+    sec4_len: usize,
+    nv: usize,
+    f: &mut Grib2Fields,
+) -> ParsedPdtData {
+    let mut out = ParsedPdtData {
+        number: None,
+        total_number: None,
+        direction_number: None,
+        frequency_number: None,
+        number_of_directions: None,
+        number_of_frequencies: None,
+        specialized: None,
+    };
+    if b.len() < 2 {
+        return out;
+    }
+    f.parameter_category = b[0] as i64;
+    f.parameter_number = b[1] as i64;
+    let mut pos = 2usize;
+    let pdt_u16 = pdt as u16;
+
+    let mut postproc_pending: Option<(u16, u16, u8)> = None;
+
+    match pdt {
+        40..=43 => {
+            if pos + 2 > b.len() {
+                return out;
+            }
+            f.constituent_type = Some(u16_be(&b[pos..pos + 2]) as i64);
+            pos += 2;
+        }
+        57 | 58 | 67 | 68 => {
+            if pos + 9 > b.len() {
+                return out;
+            }
+            let ct = u16_be(&b[pos..pos + 2]);
+            let num_modes = u16_be(&b[pos + 2..pos + 4]);
+            let mode_num = u16_be(&b[pos + 4..pos + 6]);
+            let dist_fn = u16_be(&b[pos + 6..pos + 8]);
+            let np = b[pos + 8];
+            f.constituent_type = Some(ct as i64);
+            f.extra_ints
+                .push(("numberOfModeOfDistribution".into(), num_modes as i64));
+            f.extra_ints.push(("modeNumber".into(), mode_num as i64));
+            f.extra_ints
+                .push(("typeOfDistributionFunction".into(), dist_fn as i64));
+            pos += 9;
+            let mut dist_params = Vec::with_capacity(np as usize);
+            for _ in 0..(np as usize) {
+                if pos + 5 > b.len() {
+                    return out;
+                }
+                let sf = signed1_opt(b[pos]);
+                let sv = u32_opt(&b[pos + 1..pos + 5]);
+                dist_params.push(decode_scaled_u32_opt(sf, sv));
+                pos += 5;
+            }
+            out.specialized = Some(SpecializedPdtInfo::ChemicalDistribution(
+                ChemicalDistributionPdtInfo {
+                    pdt: pdt_u16,
+                    constituent_type: ct,
+                    number_of_mode_of_distribution: num_modes,
+                    mode_number: mode_num,
+                    type_of_distribution_function: dist_fn,
+                    number_of_distribution_function_parameters: np,
+                    distribution_parameters: dist_params,
+                },
+            ));
+        }
+        76..=79 => {
+            if pos + 3 > b.len() {
+                return out;
+            }
+            let ct = u16_be(&b[pos..pos + 2]);
+            let ss = b[pos + 2];
+            f.constituent_type = Some(ct as i64);
+            f.extra_ints
+                .push(("sourceSinkChemicalPhysicalProcess".into(), ss as i64));
+            pos += 3;
+            out.specialized = Some(SpecializedPdtInfo::ChemicalSourceSink(
+                ChemicalSourceSinkPdtInfo {
+                    pdt: pdt_u16,
+                    constituent_type: ct,
+                    source_sink_chemical_physical_process: ss,
+                },
+            ));
+        }
+        44..=50 | 80..=85 => {
+            let has_source = matches!(pdt, 80..=84);
+            let has_optical = matches!(pdt, 48 | 49 | 80 | 81);
+            let need = 2 + usize::from(has_source) + 11 + if has_optical { 11 } else { 0 };
+            if pos + need > b.len() {
+                return out;
+            }
+            let aerosol_type = u16_be(&b[pos..pos + 2]);
+            f.aerosol_type = Some(aerosol_type as i64);
+            pos += 2;
+
+            let source_sink = if has_source {
+                let ss = b[pos];
+                f.extra_ints
+                    .push(("sourceSinkChemicalPhysicalProcess".into(), ss as i64));
+                pos += 1;
+                Some(ss)
+            } else {
+                None
+            };
+
+            let type_of_size = b[pos];
+            let sf1_size = signed1_opt(b[pos + 1]);
+            let sv1_size = signed4_opt(&b[pos + 2..pos + 6]);
+            let sf2_size = signed1_opt(b[pos + 6]);
+            let sv2_size = signed4_opt(&b[pos + 7..pos + 11]);
+            f.extra_ints
+                .push(("typeOfSizeInterval".into(), type_of_size as i64));
+            push_opt_extra(&mut f.extra_ints, "scaleFactorOfFirstSize", sf1_size);
+            push_opt_extra(&mut f.extra_ints, "scaledValueOfFirstSize", sv1_size);
+            push_opt_extra(&mut f.extra_ints, "scaleFactorOfSecondSize", sf2_size);
+            push_opt_extra(&mut f.extra_ints, "scaledValueOfSecondSize", sv2_size);
+            pos += 11;
+
+            let (type_of_wl, first_wl, second_wl) = if has_optical {
+                let tow = b[pos];
+                let sf1_wl = signed1_opt(b[pos + 1]);
+                let sv1_wl = signed4_opt(&b[pos + 2..pos + 6]);
+                let sf2_wl = signed1_opt(b[pos + 6]);
+                let sv2_wl = signed4_opt(&b[pos + 7..pos + 11]);
+                f.extra_ints
+                    .push(("typeOfWavelengthInterval".into(), tow as i64));
+                push_opt_extra(&mut f.extra_ints, "scaleFactorOfFirstWavelength", sf1_wl);
+                push_opt_extra(&mut f.extra_ints, "scaledValueOfFirstWavelength", sv1_wl);
+                push_opt_extra(&mut f.extra_ints, "scaleFactorOfSecondWavelength", sf2_wl);
+                push_opt_extra(&mut f.extra_ints, "scaledValueOfSecondWavelength", sv2_wl);
+                pos += 11;
+                (
+                    Some(tow),
+                    decode_scaled_u32_opt(sf1_wl, sv1_wl),
+                    decode_scaled_u32_opt(sf2_wl, sv2_wl),
+                )
+            } else {
+                (None, None, None)
+            };
+
+            out.specialized = Some(SpecializedPdtInfo::AerosolOptical(AerosolOpticalPdtInfo {
+                pdt: pdt_u16,
+                aerosol_type,
+                source_sink_chemical_physical_process: source_sink,
+                type_of_size_interval: type_of_size,
+                first_size: decode_scaled_u32_opt(sf1_size, sv1_size),
+                second_size: decode_scaled_u32_opt(sf2_size, sv2_size),
+                type_of_wavelength_interval: type_of_wl,
+                first_wavelength: first_wl,
+                second_wavelength: second_wl,
+            }));
+        }
+        53 | 54 => {
+            if pos + 2 > b.len() {
+                return out;
+            }
+            let part_table = b[pos];
+            let np = b[pos + 1];
+            let need = 4 + (np as usize) * 2;
+            if pos + need > b.len() {
+                return out;
+            }
+            let mut items = Vec::with_capacity(np as usize);
+            for i in 0..(np as usize) {
+                items.push(u16_be(&b[pos + 2 + i * 2..pos + 4 + i * 2]));
+            }
+            let part_num = u16_be(&b[pos + 2 + (np as usize) * 2..pos + 4 + (np as usize) * 2]);
+            f.extra_ints
+                .push(("partitionTable".into(), part_table as i64));
+            f.extra_ints.push(("numberOfPartitions".into(), np as i64));
+            f.extra_ints
+                .push(("partitionNumber".into(), part_num as i64));
+            pos += need;
+            out.specialized = Some(SpecializedPdtInfo::Partitioned(PartitionedPdtInfo {
+                pdt: pdt_u16,
+                partition_table: part_table,
+                number_of_partitions: np,
+                partition_items: items,
+                partition_number: part_num,
+            }));
+        }
+        55 | 56 | 59 | 62 | 63 => {
+            if pos + 6 > b.len() {
+                return out;
+            }
+            let tile_class = b[pos];
+            let total_pairs = b[pos + 1];
+            let used_spatial = b[pos + 2];
+            let tile_idx = b[pos + 3];
+            let used_attrs = b[pos + 4];
+            let attr_of_tile = b[pos + 5];
+            f.extra_ints
+                .push(("tileClassification".into(), tile_class as i64));
+            f.extra_ints.push(("tileIndex".into(), tile_idx as i64));
+            f.extra_ints
+                .push(("attributeOfTile".into(), attr_of_tile as i64));
+            pos += 6;
+            out.specialized = Some(SpecializedPdtInfo::Tile(TilePdtInfo {
+                pdt: pdt_u16,
+                tile_classification: tile_class,
+                total_number_of_tile_attribute_pairs: total_pairs,
+                number_of_used_spatial_tiles: used_spatial,
+                tile_index: tile_idx,
+                number_of_used_tile_attributes: used_attrs,
+                attribute_of_tile: attr_of_tile,
+            }));
+        }
+        70..=73 | 89 | 90 => {
+            if pos + 5 > b.len() {
+                return out;
+            }
+            let iproc = u16_be(&b[pos..pos + 2]);
+            let icentre = u16_be(&b[pos + 2..pos + 4]);
+            let topp = b[pos + 4];
+            f.extra_ints
+                .push(("inputProcessIdentifier".into(), iproc as i64));
+            f.extra_ints
+                .push(("inputOriginatingCentre".into(), icentre as i64));
+            f.extra_ints
+                .push(("typeOfPostProcessing".into(), topp as i64));
+            pos += 5;
+            postproc_pending = Some((iproc, icentre, topp));
+            if matches!(pdt, 70..=73) {
+                out.specialized = Some(SpecializedPdtInfo::PostProcessed(PostProcessedPdtInfo {
+                    pdt: pdt_u16,
+                    input_process_identifier: iproc,
+                    input_originating_centre: icentre,
+                    type_of_post_processing: topp,
+                    total_number_of_quantiles: None,
+                    quantile_value: None,
+                }));
+            }
+        }
+        99..=102 => {
+            if pos + 8 > b.len() {
+                return out;
+            }
+            let dn = u16_be(&b[pos..pos + 2]);
+            let nd = u16_be(&b[pos + 2..pos + 4]);
+            let fn_ = u16_be(&b[pos + 4..pos + 6]);
+            let nf = u16_be(&b[pos + 6..pos + 8]);
+            out.direction_number = Some(dn as i64);
+            out.number_of_directions = Some(nd as i64);
+            out.frequency_number = Some(fn_ as i64);
+            out.number_of_frequencies = Some(nf as i64);
+            pos += 8;
+            out.specialized = Some(SpecializedPdtInfo::WaveSpectra(WaveSpectraPdtInfo {
+                pdt: pdt_u16,
+                direction_number: dn,
+                number_of_directions: nd,
+                frequency_number: fn_,
+                number_of_frequencies: nf,
+            }));
+        }
+        103 | 104 => {
+            if pos + 11 > b.len() {
+                return out;
+            }
+            let towp = b[pos];
+            let sf_low = signed1_opt(b[pos + 1]);
+            let sv_low = u32_opt(&b[pos + 2..pos + 6]);
+            let sf_high = signed1_opt(b[pos + 6]);
+            let sv_high = u32_opt(&b[pos + 7..pos + 11]);
+            f.extra_ints
+                .push(("typeOfWavePeriodInterval".into(), towp as i64));
+            push_opt_extra(
+                &mut f.extra_ints,
+                "scaleFactorOfLowerWavePeriodLimit",
+                sf_low,
+            );
+            push_opt_extra(
+                &mut f.extra_ints,
+                "scaledValueOfLowerWavePeriodLimit",
+                sv_low,
+            );
+            push_opt_extra(
+                &mut f.extra_ints,
+                "scaleFactorOfUpperWavePeriodLimit",
+                sf_high,
+            );
+            push_opt_extra(
+                &mut f.extra_ints,
+                "scaledValueOfUpperWavePeriodLimit",
+                sv_high,
+            );
+            pos += 11;
+            out.specialized = Some(SpecializedPdtInfo::WavePeriodRange(
+                WavePeriodRangePdtInfo {
+                    pdt: pdt_u16,
+                    type_of_wave_period_interval: towp,
+                    lower_wave_period_limit: decode_scaled_u32_opt(sf_low, sv_low),
+                    upper_wave_period_limit: decode_scaled_u32_opt(sf_high, sv_high),
+                },
+            ));
+        }
+        _ => {}
+    }
+
+    let ft_bytes = ft_len_for_pdt(pdt, sec4_len, nv);
+    if pos + ft_bytes > b.len() {
+        return out;
+    }
+    f.type_of_generating_process = b[pos] as i64;
+    f.background_process = b[pos + 1] as i64;
+    f.generating_process_identifier = b[pos + 2] as i64;
+    if ft_bytes > 3 {
+        f.indicator_of_unit_of_time_range = b[pos + 6] as i64;
+        f.forecast_time = if ft_bytes == 9 {
+            u16_be(&b[pos + 7..pos + 9]) as i64
+        } else {
+            signed4(&b[pos + 7..pos + 11])
+        };
+    } else {
+        // PDT 4.88 has no forecast_time template
+        f.indicator_of_unit_of_time_range = 1;
+        f.forecast_time = 0;
+    }
+    pos += ft_bytes;
+
+    if matches!(pdt, 32..=34) {
+        return out;
+    }
+    if matches!(pdt, 99..=102) {
+        if matches!(pdt, 100 | 102) && pos + 3 <= b.len() {
+            out.number = Some(b[pos + 1] as i64);
+            out.total_number = Some(b[pos + 2] as i64);
+        }
+        return out;
+    }
+
+    if pos + 12 > b.len() {
+        return out;
+    }
+    let t1 = b[pos] as i64;
+    f.type_of_first_fixed_surface = if t1 == 255 { None } else { Some(t1) };
+    f.scale_factor_of_first_fixed_surface = signed1_opt(b[pos + 1]);
+    f.scaled_value_of_first_fixed_surface = u32_opt(&b[pos + 2..pos + 6]);
+
+    let t2 = b[pos + 6] as i64;
+    f.type_of_second_fixed_surface = Some(t2);
+    f.scale_factor_of_second_fixed_surface = signed1_opt(b[pos + 7]);
+    f.scaled_value_of_second_fixed_surface = u32_opt(&b[pos + 8..pos + 12]);
+    pos += 12;
+
+    if has_eps_3_after_horiz(pdt) {
+        if pos + 3 <= b.len() {
+            out.number = Some(b[pos + 1] as i64);
+            out.total_number = Some(b[pos + 2] as i64);
+            pos += 3;
+        }
+        if matches!(pdt, 60 | 61) && pos + 7 <= b.len() {
+            let ym = u16_be(&b[pos..pos + 2]);
+            let mm = b[pos + 2];
+            let dm = b[pos + 3];
+            let hm = b[pos + 4];
+            let minm = b[pos + 5];
+            let sm = b[pos + 6];
+            let mdate = (ym as i64) * 10_000 + (mm as i64) * 100 + (dm as i64);
+            let mtime = (hm as i64) * 100 + (minm as i64);
+            f.extra_ints.push(("YearOfModelVersion".into(), ym as i64));
+            f.extra_ints.push(("MonthOfModelVersion".into(), mm as i64));
+            f.extra_ints.push(("DayOfModelVersion".into(), dm as i64));
+            f.extra_ints.push(("modelVersionDate".into(), mdate));
+            pos += 7;
+            out.specialized = Some(SpecializedPdtInfo::Reforecast(ReforecastPdtInfo {
+                pdt: pdt_u16,
+                year_of_model_version: ym,
+                month_of_model_version: mm,
+                day_of_model_version: dm,
+                hour_of_model_version: hm,
+                minute_of_model_version: minm,
+                second_of_model_version: sm,
+                model_version_date: mdate,
+                model_version_time: mtime,
+            }));
+        }
+    } else {
+        match pdt {
+            56 => {
+                if pos + 2 <= b.len() {
+                    out.number = Some(b[pos] as i64);
+                    out.total_number = Some(b[pos + 1] as i64);
+                    pos += 2;
+                }
+            }
+            2 | 12 => {
+                if pos + 2 <= b.len() {
+                    f.derived_forecast = Some(b[pos] as i64);
+                    out.total_number = Some(b[pos + 1] as i64);
+                    pos += 2;
+                }
+            }
+            3 | 13 => {
+                if pos + 34 <= b.len() {
+                    let df = b[pos];
+                    let cid = b[pos + 2];
+                    let nh = b[pos + 3];
+                    let nl = b[pos + 4];
+                    let tot_c = b[pos + 5];
+                    let method = b[pos + 6];
+                    let n_lat = u32_be(&b[pos + 7..pos + 11]);
+                    let s_lat = u32_be(&b[pos + 11..pos + 15]);
+                    let e_lon = u32_be(&b[pos + 15..pos + 19]);
+                    let w_lon = u32_be(&b[pos + 19..pos + 23]);
+                    let nc = b[pos + 23];
+                    f.derived_forecast = Some(df as i64);
+                    out.number = Some(cid as i64);
+                    out.total_number = Some(tot_c as i64);
+                    pos += 34;
+                    if pdt == 13 {
+                        pos = parse_stat_block(b, pos, f);
+                    }
+                    let members = b.get(pos..pos + (nc as usize)).unwrap_or(&[]).to_vec();
+                    out.specialized = Some(SpecializedPdtInfo::Cluster(ClusterPdtInfo {
+                        pdt: pdt_u16,
+                        derived_forecast: df,
+                        cluster_identifier: cid,
+                        cluster_high_resolution: nh,
+                        cluster_low_resolution: nl,
+                        total_number_of_clusters: tot_c,
+                        clustering_method: method,
+                        domain: ClusterDomain::Rectangular {
+                            northern_latitude: n_lat,
+                            southern_latitude: s_lat,
+                            eastern_longitude: e_lon,
+                            western_longitude: w_lon,
+                        },
+                        number_of_forecasts_in_cluster: nc,
+                        ensemble_forecast_numbers: members,
+                    }));
+                    return out;
+                }
+            }
+            4 | 14 => {
+                if pos + 30 <= b.len() {
+                    let df = b[pos];
+                    let cid = b[pos + 2];
+                    let nh = b[pos + 3];
+                    let nl = b[pos + 4];
+                    let tot_c = b[pos + 5];
+                    let method = b[pos + 6];
+                    let c_lat = u32_be(&b[pos + 7..pos + 11]);
+                    let c_lon = u32_be(&b[pos + 11..pos + 15]);
+                    let rad = u32_be(&b[pos + 15..pos + 19]);
+                    let nc = b[pos + 19];
+                    f.derived_forecast = Some(df as i64);
+                    out.number = Some(cid as i64);
+                    out.total_number = Some(tot_c as i64);
+                    pos += 30;
+                    if pdt == 14 {
+                        pos = parse_stat_block(b, pos, f);
+                    }
+                    let members = b.get(pos..pos + (nc as usize)).unwrap_or(&[]).to_vec();
+                    out.specialized = Some(SpecializedPdtInfo::Cluster(ClusterPdtInfo {
+                        pdt: pdt_u16,
+                        derived_forecast: df,
+                        cluster_identifier: cid,
+                        cluster_high_resolution: nh,
+                        cluster_low_resolution: nl,
+                        total_number_of_clusters: tot_c,
+                        clustering_method: method,
+                        domain: ClusterDomain::Circular {
+                            central_latitude: c_lat,
+                            central_longitude: c_lon,
+                            radius: rad,
+                        },
+                        number_of_forecasts_in_cluster: nc,
+                        ensemble_forecast_numbers: members,
+                    }));
+                    return out;
+                }
+            }
+            5 | 9 => {
+                if pos + 13 <= b.len() {
+                    f.probability_type = Some(b[pos + 2] as i64);
+                    f.scale_factor_of_lower_limit = signed1_opt(b[pos + 3]);
+                    f.scaled_value_of_lower_limit = signed4_opt(&b[pos + 4..pos + 8]);
+                    f.scale_factor_of_upper_limit = signed1_opt(b[pos + 8]);
+                    f.scaled_value_of_upper_limit = signed4_opt(&b[pos + 9..pos + 13]);
+                    pos += 13;
+                }
+            }
+            6 | 10 => {
+                if pos < b.len() {
+                    f.percentile_value = Some(b[pos] as i64);
+                    pos += 1;
+                }
+            }
+            51 | 91 => {
+                if pos < b.len() {
+                    let ncat = b[pos];
+                    pos += 1;
+                    f.extra_ints
+                        .push(("numberOfCategories".into(), ncat as i64));
+                    let mut cats = Vec::with_capacity(ncat as usize);
+                    for _ in 0..(ncat as usize) {
+                        if pos + 12 > b.len() {
+                            break;
+                        }
+                        let cf = b[pos];
+                        let ct = b[pos + 1];
+                        let sf_lo = decode_u8_opt_missing(b[pos + 2]);
+                        let sv_lo = u32_opt(&b[pos + 3..pos + 7]);
+                        let sf_hi = decode_u8_opt_missing(b[pos + 7]);
+                        let sv_hi = u32_opt(&b[pos + 8..pos + 12]);
+                        cats.push(CategoryLimitSpec {
+                            code_figure: cf,
+                            category_type: ct,
+                            scale_factor_of_lower_limit: sf_lo,
+                            scaled_value_of_lower_limit: sv_lo,
+                            lower_limit: decode_scaled_u32_opt(sf_lo, sv_lo),
+                            scale_factor_of_upper_limit: sf_hi,
+                            scaled_value_of_upper_limit: sv_hi,
+                            upper_limit: decode_scaled_u32_opt(sf_hi, sv_hi),
+                        });
+                        pos += 12;
+                    }
+                    out.specialized = Some(SpecializedPdtInfo::Categorical(CategoricalPdtInfo {
+                        pdt: pdt_u16,
+                        number_of_categories: ncat,
+                        categories: cats,
+                    }));
+                }
+            }
+            86 | 87 | 89 | 90 => {
+                if pos + 4 <= b.len() {
+                    let total_q = u16_be(&b[pos..pos + 2]);
+                    let q_val = u16_be(&b[pos + 2..pos + 4]);
+                    f.extra_ints
+                        .push(("totalNumberOfQuantiles".into(), total_q as i64));
+                    f.extra_ints.push(("quantileValue".into(), q_val as i64));
+                    pos += 4;
+                    if let Some((iproc, icentre, topp)) = postproc_pending {
+                        out.specialized =
+                            Some(SpecializedPdtInfo::PostProcessed(PostProcessedPdtInfo {
+                                pdt: pdt_u16,
+                                input_process_identifier: iproc,
+                                input_originating_centre: icentre,
+                                type_of_post_processing: topp,
+                                total_number_of_quantiles: Some(total_q),
+                                quantile_value: Some(q_val),
+                            }));
+                    } else {
+                        out.specialized = Some(SpecializedPdtInfo::Quantile(QuantilePdtInfo {
+                            pdt: pdt_u16,
+                            total_number_of_quantiles: total_q,
+                            quantile_value: q_val,
+                        }));
+                    }
+                }
+            }
+            88 => {
+                if pos + 2 <= b.len() {
+                    let method = b[pos];
+                    let n_fc = b[pos + 1];
+                    pos += 2;
+                    f.extra_ints.push(("localTimeMethod".into(), method as i64));
+                    f.extra_ints
+                        .push(("numberOfForecastsUsedInLocalTime".into(), n_fc as i64));
+                    let mut entries = Vec::with_capacity(n_fc as usize);
+                    for _ in 0..(n_fc as usize) {
+                        if pos + 18 > b.len() {
+                            break;
+                        }
+                        entries.push(LocalTimeForecastEntry {
+                            year: u16_be(&b[pos..pos + 2]),
+                            month: b[pos + 2],
+                            day: b[pos + 3],
+                            hour: b[pos + 4],
+                            minute: b[pos + 5],
+                            second: b[pos + 6],
+                            indicator_of_unit_for_forecast_time: b[pos + 7],
+                            forecast_time: u32_be(&b[pos + 8..pos + 12]),
+                            number_of_time_increments: b[pos + 12],
+                            indicator_of_unit_for_time_increment: b[pos + 13],
+                            time_increment: u32_be(&b[pos + 14..pos + 18]),
+                        });
+                        pos += 18;
+                    }
+                    out.specialized = Some(SpecializedPdtInfo::LocalTime(LocalTimePdtInfo {
+                        pdt: pdt_u16,
+                        local_time_method: method,
+                        number_of_forecasts_used_in_local_time: n_fc,
+                        forecasts: entries,
+                    }));
+                }
+            }
+            105..=107 => {
+                pos = parse_stat_block(b, pos, f);
+                if pdt == 106 && pos + 3 <= b.len() {
+                    out.number = Some(b[pos + 1] as i64);
+                    out.total_number = Some(b[pos + 2] as i64);
+                } else if pdt == 107 && pos + 2 <= b.len() {
+                    f.derived_forecast = Some(b[pos] as i64);
+                    out.total_number = Some(b[pos + 1] as i64);
+                }
+                return out;
+            }
+            _ => {}
+        }
+    }
+
+    if is_statistical_pdt(pdt) {
+        parse_stat_block(b, pos, f);
+    }
+    out
+}
+
+/// Parse specialized GRIB2 Section 4 template body (`&sec4[9..]`) into [`SpecializedPdtInfo`].
+pub fn parse_specialized_pdt(pdt: i64, body: &[u8]) -> Option<SpecializedPdtInfo> {
+    let mut fields = Grib2Fields::default();
+    fields.product_definition_template_number = pdt;
+    parse_grib2_pdt_full(pdt, body, 9 + body.len(), 0, &mut fields).specialized
 }
 
 #[cfg(test)]
@@ -1296,5 +2428,275 @@ for pdt in (32, 33, 34):
             parsed_sat += 1;
         }
         assert_eq!(parsed_sat, 3);
+    }
+
+    #[test]
+    fn specialized_pdts_51_to_91_and_wave_cluster_eccodes_parity() {
+        let probe = Command::new("python3")
+            .args(["-B", "-c", "import eccodes; print(eccodes.__version__)"])
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output();
+        let Ok(probe_out) = probe else {
+            return;
+        };
+        if !probe_out.status.success() {
+            return;
+        }
+
+        let py = r#"
+import eccodes
+
+cases = [
+    (3, {'derivedForecast': 2, 'clusterIdentifier': 3, 'totalNumberOfClusters': 6, 'numberOfForecastsInTheCluster': 2, 'ensembleForecastNumbers': [1, 4]}),
+    (4, {'derivedForecast': 1, 'clusterIdentifier': 2, 'totalNumberOfClusters': 5, 'numberOfForecastsInTheCluster': 3, 'ensembleForecastNumbers': [2, 3, 5]}),
+    (13, {'derivedForecast': 0, 'clusterIdentifier': 1, 'totalNumberOfClusters': 4, 'typeOfStatisticalProcessing': 1}),
+    (14, {'derivedForecast': 4, 'clusterIdentifier': 2, 'totalNumberOfClusters': 3, 'typeOfStatisticalProcessing': 0}),
+    (51, {'numberOfCategories': 2, 'codeFigure': [1, 2], 'categoryType': [3, 4]}),
+    (53, {'partitionTable': 1, 'numberOfPartitions': 2, 'partitionItems': [10, 20], 'partitionNumber': 2}),
+    (54, {'partitionTable': 1, 'numberOfPartitions': 2, 'partitionItems': [11, 22], 'partitionNumber': 1, 'perturbationNumber': 4, 'numberOfForecastsInEnsemble': 50}),
+    (55, {'tileClassification': 1, 'tileIndex': 3, 'attributeOfTile': 2}),
+    (56, {'tileClassification': 1, 'tileIndex': 2, 'perturbationNumber': 5, 'numberOfForecastsInEnsemble': 20}),
+    (57, {'constituentType': 5, 'numberOfModeOfDistribution': 3, 'modeNumber': 2, 'typeOfDistributionFunction': 1, 'numberOfDistributionFunctionParameters': 1}),
+    (58, {'constituentType': 5, 'numberOfModeOfDistribution': 2, 'modeNumber': 1, 'typeOfDistributionFunction': 1, 'perturbationNumber': 6, 'numberOfForecastsInEnsemble': 30}),
+    (59, {'tileClassification': 1, 'tileIndex': 4, 'perturbationNumber': 7, 'numberOfForecastsInEnsemble': 40}),
+    (60, {'perturbationNumber': 2, 'numberOfForecastsInEnsemble': 10, 'YearOfModelVersion': 2024, 'MonthOfModelVersion': 5, 'DayOfModelVersion': 15}),
+    (61, {'perturbationNumber': 3, 'numberOfForecastsInEnsemble': 12, 'YearOfModelVersion': 2023, 'MonthOfModelVersion': 11, 'DayOfModelVersion': 1, 'typeOfStatisticalProcessing': 1}),
+    (62, {'tileClassification': 2, 'tileIndex': 1, 'typeOfStatisticalProcessing': 0}),
+    (63, {'tileClassification': 2, 'tileIndex': 2, 'perturbationNumber': 8, 'numberOfForecastsInEnsemble': 25, 'typeOfStatisticalProcessing': 2}),
+    (67, {'constituentType': 19, 'modeNumber': 2, 'typeOfDistributionFunction': 1, 'typeOfStatisticalProcessing': 0}),
+    (68, {'constituentType': 19, 'modeNumber': 3, 'typeOfDistributionFunction': 1, 'perturbationNumber': 9, 'numberOfForecastsInEnsemble': 50, 'typeOfStatisticalProcessing': 1}),
+    (70, {'inputProcessIdentifier': 123, 'inputOriginatingCentre': 98, 'typeOfPostProcessing': 7}),
+    (71, {'inputProcessIdentifier': 124, 'inputOriginatingCentre': 98, 'typeOfPostProcessing': 8, 'perturbationNumber': 4, 'numberOfForecastsInEnsemble': 20}),
+    (72, {'inputProcessIdentifier': 125, 'inputOriginatingCentre': 98, 'typeOfPostProcessing': 9, 'typeOfStatisticalProcessing': 0}),
+    (73, {'inputProcessIdentifier': 126, 'inputOriginatingCentre': 98, 'typeOfPostProcessing': 10, 'perturbationNumber': 5, 'numberOfForecastsInEnsemble': 21, 'typeOfStatisticalProcessing': 1}),
+    (76, {'constituentType': 5, 'sourceSinkChemicalPhysicalProcess': 3}),
+    (77, {'constituentType': 5, 'sourceSinkChemicalPhysicalProcess': 4, 'perturbationNumber': 1, 'numberOfForecastsInEnsemble': 10}),
+    (78, {'constituentType': 5, 'sourceSinkChemicalPhysicalProcess': 5, 'typeOfStatisticalProcessing': 1}),
+    (79, {'constituentType': 5, 'sourceSinkChemicalPhysicalProcess': 6, 'perturbationNumber': 2, 'numberOfForecastsInEnsemble': 15, 'typeOfStatisticalProcessing': 1}),
+    (80, {'aerosolType': 62001, 'sourceSinkChemicalPhysicalProcess': 2, 'typeOfSizeInterval': 3, 'typeOfWavelengthInterval': 11}),
+    (81, {'aerosolType': 62001, 'sourceSinkChemicalPhysicalProcess': 2, 'typeOfSizeInterval': 3, 'typeOfWavelengthInterval': 11, 'perturbationNumber': 3, 'numberOfForecastsInEnsemble': 20}),
+    (82, {'aerosolType': 62001, 'sourceSinkChemicalPhysicalProcess': 4, 'typeOfSizeInterval': 3, 'typeOfStatisticalProcessing': 1}),
+    (83, {'aerosolType': 62001, 'sourceSinkChemicalPhysicalProcess': 4, 'typeOfSizeInterval': 3, 'perturbationNumber': 4, 'numberOfForecastsInEnsemble': 20, 'typeOfStatisticalProcessing': 1}),
+    (84, {'aerosolType': 62001, 'sourceSinkChemicalPhysicalProcess': 4, 'typeOfSizeInterval': 3, 'perturbationNumber': 5, 'numberOfForecastsInEnsemble': 20, 'typeOfStatisticalProcessing': 1}),
+    (85, {'aerosolType': 62001, 'typeOfSizeInterval': 3, 'perturbationNumber': 6, 'numberOfForecastsInEnsemble': 20, 'typeOfStatisticalProcessing': 1}),
+    (86, {'totalNumberOfQuantiles': 100, 'quantileValue': 95}),
+    (87, {'totalNumberOfQuantiles': 100, 'quantileValue': 90, 'typeOfStatisticalProcessing': 1}),
+    (88, {'localTimeMethod': 1, 'numberOfForecastsUsedInLocalTime': 2}),
+    (89, {'inputProcessIdentifier': 200, 'inputOriginatingCentre': 98, 'typeOfPostProcessing': 5, 'totalNumberOfQuantiles': 10, 'quantileValue': 3}),
+    (90, {'inputProcessIdentifier': 201, 'inputOriginatingCentre': 98, 'typeOfPostProcessing': 6, 'totalNumberOfQuantiles': 10, 'quantileValue': 7, 'typeOfStatisticalProcessing': 0}),
+    (91, {'numberOfCategories': 2, 'codeFigure': [0, 1], 'categoryType': [1, 2], 'typeOfStatisticalProcessing': 1}),
+    (99, {'waveDirectionNumber': 3, 'numberOfWaveDirections': 24, 'waveFrequencyNumber': 5, 'numberOfWaveFrequencies': 30}),
+    (100, {'waveDirectionNumber': 4, 'numberOfWaveDirections': 24, 'waveFrequencyNumber': 6, 'numberOfWaveFrequencies': 30, 'perturbationNumber': 7, 'numberOfForecastsInEnsemble': 50}),
+    (101, {'waveDirectionNumber': 1, 'numberOfWaveDirections': 12, 'waveFrequencyNumber': 2, 'numberOfWaveFrequencies': 25}),
+    (102, {'waveDirectionNumber': 2, 'numberOfWaveDirections': 12, 'waveFrequencyNumber': 3, 'numberOfWaveFrequencies': 25, 'perturbationNumber': 8, 'numberOfForecastsInEnsemble': 50}),
+    (103, {'typeOfWavePeriodInterval': 3}),
+    (104, {'typeOfWavePeriodInterval': 3, 'perturbationNumber': 9, 'numberOfForecastsInEnsemble': 50}),
+    (105, {'typeOfStatisticalProcessing': 0}),
+    (106, {'typeOfStatisticalProcessing': 0, 'perturbationNumber': 11, 'numberOfForecastsInEnsemble': 51}),
+    (107, {'typeOfStatisticalProcessing': 0, 'derivedForecast': 4, 'numberOfForecastsInEnsemble': 51}),
+]
+
+for pdt, kvs in cases:
+    gid = eccodes.codes_grib_new_from_samples('GRIB2')
+    try:
+        eccodes.codes_set(gid, 'productDefinitionTemplateNumber', pdt)
+        if pdt not in (99, 100, 101, 102):
+            eccodes.codes_set(gid, 'typeOfFirstFixedSurface', 100)
+            eccodes.codes_set(gid, 'scaleFactorOfFirstFixedSurface', 0)
+            eccodes.codes_set(gid, 'scaledValueOfFirstFixedSurface', 50000)
+        for k, v in kvs.items():
+            if isinstance(v, list):
+                eccodes.codes_set_array(gid, k, v)
+            else:
+                eccodes.codes_set(gid, k, v)
+        msg = eccodes.codes_get_message(gid)
+        print(f'{pdt}:{msg.hex()}')
+    finally:
+        eccodes.codes_release(gid)
+"#;
+
+        let out = Command::new("python3")
+            .args(["-B", "-c", py])
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output()
+            .expect("spawn python3");
+        assert!(
+            out.status.success(),
+            "ecCodes synthesis failed:\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let reg = Registry::global();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let mut count = 0usize;
+        for line in stdout.lines() {
+            let Some((pdt_str, hex_str)) = line.split_once(':') else {
+                continue;
+            };
+            let pdt: i64 = pdt_str.parse().unwrap();
+            let raw: Vec<u8> = (0..hex_str.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex_str[i..i + 2], 16).unwrap())
+                .collect();
+            let gf = GribFile::from_bytes(raw);
+            let metas = gf.resolve_all_meta(reg, false, false);
+            assert_eq!(metas.len(), 1);
+            let m = &metas[0];
+
+            if !matches!(pdt, 99..=102) {
+                assert_eq!(
+                    m.resolved.type_of_level, "isobaricInhPa",
+                    "PDT {pdt} type_of_level mismatch"
+                );
+                assert_eq!(m.resolved.level, 500.0, "PDT {pdt} level mismatch");
+            }
+
+            match pdt {
+                3 | 4 | 13 | 14 => {
+                    assert!(matches!(
+                        m.specialized_pdt,
+                        Some(SpecializedPdtInfo::Cluster(_))
+                    ));
+                }
+                51 | 91 => {
+                    let Some(SpecializedPdtInfo::Categorical(ref c)) = m.specialized_pdt else {
+                        panic!("PDT {pdt} expected Categorical");
+                    };
+                    assert_eq!(c.number_of_categories, 2);
+                    assert_eq!(c.categories.len(), 2);
+                }
+                53 | 54 => {
+                    let Some(SpecializedPdtInfo::Partitioned(ref p)) = m.specialized_pdt else {
+                        panic!("PDT {pdt} expected Partitioned");
+                    };
+                    assert_eq!(p.partition_table, 1);
+                    assert_eq!(p.number_of_partitions, 2);
+                    if pdt == 54 {
+                        assert_eq!(m.number, Some(4));
+                        assert_eq!(m.total_number, Some(50));
+                        assert_eq!(p.partition_number, 1);
+                    } else {
+                        assert_eq!(p.partition_number, 2);
+                    }
+                }
+                55 | 56 | 59 | 62 | 63 => {
+                    let Some(SpecializedPdtInfo::Tile(ref t)) = m.specialized_pdt else {
+                        panic!("PDT {pdt} expected Tile");
+                    };
+                    assert!(t.tile_classification >= 1);
+                    if pdt == 56 {
+                        assert_eq!(m.number, Some(5));
+                        assert_eq!(m.total_number, Some(20));
+                    } else if pdt == 59 {
+                        assert_eq!(m.number, Some(7));
+                        assert_eq!(m.total_number, Some(40));
+                    } else if pdt == 63 {
+                        assert_eq!(m.number, Some(8));
+                        assert_eq!(m.total_number, Some(25));
+                        assert_eq!(m.resolved.step_type, "max");
+                    }
+                }
+                57 | 58 | 67 | 68 => {
+                    let Some(SpecializedPdtInfo::ChemicalDistribution(ref cd)) = m.specialized_pdt
+                    else {
+                        panic!("PDT {pdt} expected ChemicalDistribution");
+                    };
+                    assert_eq!(cd.type_of_distribution_function, 1);
+                    if pdt == 58 {
+                        assert_eq!(m.number, Some(6));
+                    } else if pdt == 68 {
+                        assert_eq!(m.number, Some(9));
+                        assert_eq!(m.resolved.step_type, "accum");
+                    }
+                }
+                60 | 61 => {
+                    let Some(SpecializedPdtInfo::Reforecast(ref rf)) = m.specialized_pdt else {
+                        panic!("PDT {pdt} expected Reforecast");
+                    };
+                    assert!(rf.model_version_date >= 20231101);
+                    if pdt == 61 {
+                        assert_eq!(m.number, Some(3));
+                        assert_eq!(m.resolved.step_type, "accum");
+                    } else {
+                        assert_eq!(m.number, Some(2));
+                    }
+                }
+                70..=73 | 89 | 90 => {
+                    let Some(SpecializedPdtInfo::PostProcessed(ref pp)) = m.specialized_pdt else {
+                        panic!("PDT {pdt} expected PostProcessed");
+                    };
+                    assert!(pp.input_process_identifier >= 123);
+                    assert_eq!(pp.input_originating_centre, 98);
+                    if pdt == 89 {
+                        assert_eq!(pp.total_number_of_quantiles, Some(10));
+                        assert_eq!(pp.quantile_value, Some(3));
+                    } else if pdt == 90 {
+                        assert_eq!(pp.total_number_of_quantiles, Some(10));
+                        assert_eq!(pp.quantile_value, Some(7));
+                        assert_eq!(m.resolved.step_type, "avg");
+                    }
+                }
+                76..=79 => {
+                    let Some(SpecializedPdtInfo::ChemicalSourceSink(ref cs)) = m.specialized_pdt
+                    else {
+                        panic!("PDT {pdt} expected ChemicalSourceSink");
+                    };
+                    assert_eq!(cs.constituent_type, 5);
+                    assert!(cs.source_sink_chemical_physical_process >= 3);
+                }
+                80..=85 => {
+                    let Some(SpecializedPdtInfo::AerosolOptical(ref ao)) = m.specialized_pdt else {
+                        panic!("PDT {pdt} expected AerosolOptical");
+                    };
+                    assert_eq!(ao.aerosol_type, 62001);
+                    assert_eq!(ao.type_of_size_interval, 3);
+                    if matches!(pdt, 80 | 81) {
+                        assert_eq!(ao.type_of_wavelength_interval, Some(11));
+                    }
+                }
+                86 | 87 => {
+                    let Some(SpecializedPdtInfo::Quantile(ref q)) = m.specialized_pdt else {
+                        panic!("PDT {pdt} expected Quantile");
+                    };
+                    assert_eq!(q.total_number_of_quantiles, 100);
+                }
+                88 => {
+                    let Some(SpecializedPdtInfo::LocalTime(ref lt)) = m.specialized_pdt else {
+                        panic!("PDT {pdt} expected LocalTime");
+                    };
+                    assert_eq!(lt.local_time_method, 1);
+                    assert_eq!(lt.number_of_forecasts_used_in_local_time, 2);
+                    assert_eq!(lt.forecasts.len(), 2);
+                }
+                99..=102 => {
+                    assert!(matches!(
+                        m.specialized_pdt,
+                        Some(SpecializedPdtInfo::WaveSpectra(_))
+                    ));
+                    assert!(m.direction_number.is_some());
+                    assert!(m.frequency_number.is_some());
+                    assert!(m.number_of_directions.is_some());
+                    assert!(m.number_of_frequencies.is_some());
+                }
+                103 | 104 => {
+                    let Some(SpecializedPdtInfo::WavePeriodRange(ref w)) = m.specialized_pdt else {
+                        panic!("PDT {pdt} expected WavePeriodRange");
+                    };
+                    assert_eq!(w.type_of_wave_period_interval, 3);
+                }
+                105..=107 => {
+                    assert_eq!(m.resolved.step_type, "avg");
+                    if pdt == 106 {
+                        assert_eq!(m.number, Some(11));
+                        assert_eq!(m.total_number, Some(51));
+                    } else if pdt == 107 {
+                        assert_eq!(m.total_number, Some(51));
+                    }
+                }
+                _ => panic!("unexpected PDT {pdt}"),
+            }
+            count += 1;
+        }
+        assert_eq!(count, 47);
     }
 }

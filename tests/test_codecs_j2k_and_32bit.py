@@ -277,7 +277,7 @@ def test_j2k_25_to_32_bit_exact_integer_decode(bpv: int) -> None:
 def test_33bit_precision_guards() -> None:
     ni, nj = 8, 8
     vals = np.arange(ni * nj, dtype=np.float64).reshape(nj, ni)
-    for packing in ("simple", "grid_jpeg"):
+    for packing in ("grid_jpeg", "grid_ccsds"):
         with pytest.raises(ValueError, match="32"):
             gribx.encode_grib2_message(
                 vals,
@@ -285,6 +285,13 @@ def test_33bit_precision_guards() -> None:
                 packing=packing,
                 bits_per_value=33,
             )
+    with pytest.raises(ValueError, match="64"):
+        gribx.encode_grib2_message(
+            vals,
+            _regular_ll_meta(ni=ni, nj=nj),
+            packing="simple",
+            bits_per_value=65,
+        )
 
     # Also verify >32-bit decode raises PrecisionLimitError
     raw_valid = gribx.encode_grib2_message(

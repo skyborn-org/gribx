@@ -458,13 +458,30 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         )
 
 
-def open_dataset(path: Any, **kwargs: Any) -> xr.Dataset:
-    """Return an ``xr.Dataset`` from a GRIB file, ``bytes`` buffer, or stream using ``engine='gribx'``."""
+def open_dataset(
+    path: Any,
+    *,
+    filter_by_keys: Mapping[str, Any] | None = None,
+    backend_kwargs: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> xr.Dataset:
+    """Return an ``xr.Dataset`` from a GRIB file, ``bytes`` buffer, or stream using ``GribxBackendEntrypoint``."""
     if "engine" in kwargs and kwargs["engine"] not in ("gribx", GribxBackendEntrypoint):
         raise ValueError("only engine=='gribx' is supported")
     # Pass the BackendEntrypoint class directly to bypass xarray's full entry_points() scan.
     kwargs = dict(kwargs)
     kwargs["engine"] = GribxBackendEntrypoint
+    if filter_by_keys is not None or backend_kwargs is not None:
+        merged_bk = dict(backend_kwargs or {})
+        if filter_by_keys is not None:
+            existing_fbk = merged_bk.get("filter_by_keys")
+            if isinstance(existing_fbk, Mapping):
+                merged_fbk = dict(existing_fbk)
+                merged_fbk.update(filter_by_keys)
+            else:
+                merged_fbk = dict(filter_by_keys)
+            merged_bk["filter_by_keys"] = merged_fbk
+        kwargs["backend_kwargs"] = merged_bk
     chunks = kwargs.get("chunks")
     if chunks is not None and not any(
         k in kwargs
@@ -553,6 +570,7 @@ def open_datasets(
     bk["squeeze"] = False
 
     chunks = kwargs.pop("chunks", None)
+    top_fbk = kwargs.pop("filter_by_keys", None)
     decode_param_names = {
         "mask_and_scale",
         "decode_times",
@@ -572,6 +590,10 @@ def open_datasets(
     extra_coords = bk.get("extra_coords", None)
     ignore_keys = set(bk.get("ignore_keys", ()))
     base_fbk = dict(bk.get("filter_by_keys", {}))
+    if top_fbk is not None:
+        base_fbk.update(top_fbk)
+    if base_fbk:
+        bk["filter_by_keys"] = base_fbk
     cache_index = bk.get("cache_index", True)
 
     grib_index = hypercube.open_grib_index(
@@ -581,6 +603,7 @@ def open_datasets(
         prefer_local=prefer_local,
         definitions_path=definitions_path,
         cache_index=cache_index,
+        filter_by_keys=base_fbk or None,
     )
     source_spec = hypercube._build_source_spec(
         path,
