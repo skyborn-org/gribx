@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-04
+
+### Added
+- Pure-Rust Bi-Fourier complex packing (`5.53`, ALADIN/AROME) and Bi-Fourier LAM grids (`3.61`–`3.63`, elliptic/rectangular/diamond truncation) with exact `max_abs = 0.0` parity vs `ecCodes 2.50.0` (#23).
+- Legacy & edge GRIB2 packings (`5.1` simple matrix, `5.40000`/`5.40010` legacy JPEG2000/PNG aliases, `5.50000` `spectral_ieee`, `5.50001`/`5.50002` `grid_second_order` including boustrophedonic ordering) and `33..=64-bit` Simple/Complex decoding & encoding (#24).
+- Pure-Rust radar azimuth-range (`3.120`), icosahedral triangular (`3.100`), cross-section (`3.1000`), and Hovmöller (`3.1100`–`3.1200`) grids (#22).
+- Remaining ecCodes GRIB2 & GRIB1 grids/projections (`3.4`/`3.5`, `3.13`/`3.23`/`3.33`, `3.53`, `3.110`, `3.130`, GRIB1 `13`/`80`/`192.78`/`192.98`/`193.98`/`6`/`7`/`9`) (#25).
+- Specialized Section 4 PDTs (`4.51`–`4.91`) and Section 2 / GRIB1 MARS local-use metadata (`mars.*` keys and `definitions_path` overlay support) (#26).
+- Read-only `Dataset.sizes` property on `gribx.hypercube.Dataset` and top-level zero-plugin-scan `gribx.open_dataset(path, filter_by_keys=...)` (#27).
+
+### Performance
+- Decoupled lightweight `GribFile` offsets and two-tier conservative Rust `filter_by_keys` predicate pushdown (#27): `7.5×` faster selective opening and `4.09×` lower peak memory on 2,000-message archives while keeping lazy import Peak RSS at `29.3 MiB`.
+
+### Fixed
+- Isolated the Dask Distributed pickling test in a clean child subprocess (`tests/test_xarray_dask_chunks_pickle.py`) to eliminate Python 3.12 shutdown `exit 134` aborts in `oracle-parity` CI.
+
+### Changed
+- Updated `ARCHITECTURE.md`, `README.md`, bilingual documentation site (`docs/`), and the 1080p60 launch promo film & demo GIF for `v0.3.0`.
+
 ## [0.2.0] - 2026-12-03
 
 ### Added
@@ -49,7 +68,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - Initial pure-Rust GRIB1/GRIB2 decoder, compiled embedded ecCodes 2.50.0 registry, GRIB2 encoder (`to_grib`), `xarray` backend, and cross-platform wheels.
 
-[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/skyborn-org/gribx/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/skyborn-org/gribx/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/skyborn-org/gribx/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/skyborn-org/gribx/compare/v0.1.0...v0.1.1

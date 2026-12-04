@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>gribx — Pure-Rust GRIB1/GRIB2 Reader &amp; GRIB2 Writer</title>
   <meta name="description" content="Pure-Rust GRIB1 and GRIB2 reader and GRIB2 writer for NumPy and xarray. Zero C library installs, zero .idx files, bit-exact parity." />
-  <link rel="icon" type="image/svg+xml" href="assets/gribx-logo.svg?v=0.2.0" />
+  <link rel="icon" type="image/svg+xml" href="assets/gribx-logo.svg?v=0.3.0" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="styles.css?v=0.2.0-r2" />
+  <link rel="stylesheet" href="styles.css?v=0.3.0" />
   <script>
     (function () {
       try {
@@ -29,7 +29,7 @@
     <div class="rail topbar-inner">
       <div class="topbar-left">
         <a href="#gribx" class="brand-cell" aria-label="gribx home">
-          <img src="assets/gribx-logo.svg?v=0.2.0" alt="GribX" width="26" height="26" />
+          <img src="assets/gribx-logo.svg?v=0.3.0" alt="GribX" width="26" height="26" />
         </a>
         <nav class="topbar-nav" aria-label="Primary navigation">
           <a href="#gribx" class="nav-link hud-label is-active" data-section="gribx" data-i18n="nav.gribx">GRIBX</a>
@@ -63,11 +63,11 @@
       <div class="rail">
         <div class="eyebrow-bar">
           <span class="eyebrow-bar__left hud-label" data-i18n="eye.gribx">01 / GRIBX</span>
-          <span class="eyebrow-bar__right hud-label" data-i18n="eye.gribxMeta">PURE RUST · GRIB1 &amp; GRIB2 · V0.2.0</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.gribxMeta">PURE RUST · GRIB1 &amp; GRIB2 · V0.3.0</span>
         </div>
 
         <div class="section-body section-body--hero">
-          <img class="hero-emblem" src="assets/gribx-logo.svg?v=0.2.0" alt="GribX emblem" width="128" height="128" />
+          <img class="hero-emblem" src="assets/gribx-logo.svg?v=0.3.0" alt="GribX emblem" width="128" height="128" />
 
           <div class="hero-tag">
             <span class="hero-tag__name">Grib<span class="hero-tag__accent">X</span></span>
@@ -95,10 +95,10 @@
               <span class="hud-label promo-stage__meta" data-i18n="hero.reelMeta">26.25 S · SOUND ON VIA CONTROLS</span>
             </div>
             <video class="promo-video" controls autoplay muted loop playsinline preload="metadata">
-              <source src="assets/gribx-promo.mp4?v=0.2.0" type="video/mp4" />
+              <source src="assets/gribx-promo.mp4?v=0.3.0" type="video/mp4" />
             </video>
             <figcaption class="promo-stage__cap" data-i18n="hero.reelCap">
-              Zero C libraries, 10 pure-Rust GRIB2 codecs (including 32-bit 5.40 JPEG2000), GribJump slicing, and 38.3× faster multi-grid decoding.
+              Zero C libraries, full WMO GRIB1/GRIB2 codecs (5.53 Bi-Fourier, 5.40 JPEG2000, &le;64-bit packing), radar 3.120 &amp; icosahedral 3.100 grids, and 38.3× faster decoding.
             </figcaption>
           </figure>
         </div>
@@ -137,7 +137,7 @@
             <article class="hairline-cell">
               <span class="cell-num hud-label">03</span>
               <h3 class="cell-title" data-i18n="hl.c3Title">Bit-Exact Parity</h3>
-              <p class="cell-desc" data-i18n="hl.c3Desc">Verified max_abs = 0.0 across multi-grid archives, compressed templates, and spherical harmonics.</p>
+              <p class="cell-desc" data-i18n="hl.c3Desc">Verified max_abs = 0.0 across 5.53 Bi-Fourier, 5.1, 5.40000/5.40010, 5.50000–5.50002, up to 64-bit Simple/Complex, 5.40 JPEG2000, radar 3.120, and icosahedral 3.100.</p>
             </article>
             <article class="hairline-cell">
               <span class="cell-num hud-label">04</span>
@@ -146,13 +146,13 @@
             </article>
             <article class="hairline-cell">
               <span class="cell-num hud-label">05</span>
-              <h3 class="cell-title" data-i18n="hl.c5Title">Native GRIB2 Writing</h3>
-              <p class="cell-desc" data-i18n="hl.c5Desc">Write xarray datasets and NumPy arrays to GRIB1/GRIB2 via gribx.to_grib with simple (&le;32-bit), complex/SPD, IEEE, JPEG2000 (5.40), PNG, CCSDS/AEC, spectral, log, or run-length packing, plus submessage bundling.</p>
+              <h3 class="cell-title" data-i18n="hl.c5Title">Native GRIB1 &amp; GRIB2 Writing</h3>
+              <p class="cell-desc" data-i18n="hl.c5Desc">Write GRIB1/GRIB2 via gribx.to_grib (simple &le;32b, complex/SPD, IEEE, 5.40 JPEG2000, PNG, CCSDS, spectral, log, RLE, submessage bundling) and decode specialized PDTs 4.51–4.91 with MARS Section 2 local metadata.</p>
             </article>
             <article class="hairline-cell">
               <span class="cell-num hud-label">06</span>
               <h3 class="cell-title" data-i18n="hl.c6Title">GribJump, Remote &amp; Contracts</h3>
-              <p class="cell-desc" data-i18n="hl.c6Desc">Sub-message GribJump slicing, HTTP Range zero-copy from_chunks, Dask-aligned preferred_chunks, grid_spec()/vertical_coords(), and zero-subprocess filter_grib &amp; gribx CLI.</p>
+              <p class="cell-desc" data-i18n="hl.c6Desc">Rust-side filter_by_keys predicate pushdown (7.5× faster selective open), Dataset.sizes, GribJump slicing, HTTP Range from_chunks, Dask-aligned preferred_chunks, grid_spec()/vertical_coords(), and zero-subprocess gribx CLI.</p>
             </article>
           </div>
         </div>
@@ -293,27 +293,27 @@
               <div class="spec-list">
                 <div class="spec-row">
                   <span class="spec-row__key">GRIB1 Read &amp; Write</span>
-                  <span class="spec-row__val">simple, matrix, ieee, 4× second-order; write edition=1</span>
-                </div>
-                <div class="spec-row">
-                  <span class="spec-row__key">GRIB1 Spectral</span>
-                  <span class="spec-row__val">spectral_simple, spectral_complex</span>
+                  <span class="spec-row__val">simple, matrix, ieee, 4× second-order, spectral simple/complex; write edition=1</span>
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">GRIB2 5.0–5.4</span>
-                  <span class="spec-row__val">Simple (&le;32-bit), Complex, Spatial Diff, IEEE</span>
+                  <span class="spec-row__val">Simple (&le;64-bit), Matrix (5.1), Complex/SPD (&le;64-bit), IEEE</span>
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">GRIB2 5.40–5.42</span>
-                  <span class="spec-row__val">JPEG2000 (up to 32-bit, read &amp; write), PNG, CCSDS/AEC</span>
+                  <span class="spec-row__val">JPEG2000 (&le;32-bit, read &amp; write), PNG, CCSDS/AEC</span>
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">GRIB2 5.50–5.200</span>
-                  <span class="spec-row__val">Spectral Simple/Complex, Log (5.61), Run-Length (5.200)</span>
+                  <span class="spec-row__val">Spectral (5.50/5.51), Bi-Fourier (5.53 ALADIN/AROME), Log (5.61), RLE (5.200)</span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">GRIB2 Legacy</span>
+                  <span class="spec-row__val">5.40000/5.40010 JPEG2000, 5.50000–5.50002 spectral/complex</span>
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">GRIB2 Write &amp; PDTs</span>
-                  <span class="spec-row__val">simple (&le;32b), complex/SPD, ieee, jpeg (5.40), png, ccsds, spectral, log, rle; PDT 4.0–4.48, bundling</span>
+                  <span class="spec-row__val">simple, complex/SPD, ieee, jpeg (5.40), png, ccsds, spectral, log, rle, bundling; PDTs 4.0–4.91 &amp; MARS Sec 2</span>
                 </div>
               </div>
             </div>
@@ -322,28 +322,28 @@
               <h3 class="split-panel__head hud-label" data-i18n="fmt.gridHead">GRID PROJECTIONS</h3>
               <div class="spec-list">
                 <div class="spec-row">
-                  <span class="spec-row__key">regular_ll / reduced_ll</span>
-                  <span class="spec-row__val">Regular &amp; quasi-regular lat/lon</span>
+                  <span class="spec-row__key">Lat/Lon &amp; Gaussian</span>
+                  <span class="spec-row__val">regular_ll, reduced_ll, regular_gg, reduced_gg (pl), irregular (3.130)</span>
                 </div>
                 <div class="spec-row">
-                  <span class="spec-row__key">regular_gg / reduced_gg</span>
-                  <span class="spec-row__val">Regular &amp; reduced Gaussian (pl)</span>
-                </div>
-                <div class="spec-row">
-                  <span class="spec-row__key">rotated / stretched</span>
-                  <span class="spec-row__val">Rotated &amp; Schmidt-stretched LL/GG (3.1–3.3, 3.41–3.43)</span>
+                  <span class="spec-row__key">Rotated &amp; Stretched</span>
+                  <span class="spec-row__val">Rotated &amp; Schmidt-stretched LL/GG (3.1–3.5, 3.41–3.43)</span>
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">Conic &amp; Azimuthal</span>
-                  <span class="spec-row__val">Lambert conformal, Albers (3.31), LAEA (3.140)</span>
+                  <span class="spec-row__val">Lambert (3.30/3.33), Albers (3.31), LAEA (3.140), Equatorial Azimuthal (3.110)</span>
                 </div>
                 <div class="spec-row">
-                  <span class="spec-row__key">Cylindrical &amp; Geostationary</span>
-                  <span class="spec-row__val">Mercator, Transverse Mercator (3.12), Space View (3.90)</span>
+                  <span class="spec-row__key">Cylindrical &amp; Satellite</span>
+                  <span class="spec-row__val">Mercator (3.10/3.13), Transverse Mercator (3.12), Polar Stereo (3.20/3.23), Space View (3.90)</span>
                 </div>
                 <div class="spec-row">
-                  <span class="spec-row__key">Global &amp; Spectral</span>
-                  <span class="spec-row__val">Polar stereographic, HEALPix (3.150), ICON Unstructured (3.101), SH</span>
+                  <span class="spec-row__key">Radar &amp; Unstructured</span>
+                  <span class="spec-row__val">Radar Azimuth-Range (3.120), Icosahedral (3.100), ICON (3.101), HEALPix (3.150)</span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">LAM, Cross-Sec &amp; GRIB1</span>
+                  <span class="spec-row__val">Bi-Fourier LAM (3.61–3.63), Cross-Section/Hovmöller (3.1000–3.1200), SH (3.50/3.53), GRIB1 13/80/192/193</span>
                 </div>
               </div>
             </div>
@@ -440,6 +440,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=0.2.0"></script>
+  <script src="app.js?v=0.3.0"></script>
 </body>
 </html>

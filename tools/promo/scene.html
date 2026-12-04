@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>gribx v0.2.0 — Promo Film Canvas</title>
+  <title>gribx v0.3.0 — Promo Film Canvas</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Geist+Mono:wght@400..700&display=swap" rel="stylesheet" />
@@ -396,7 +396,7 @@
 
       // Bar 1 DROP (1.875s): Giant GRIBX typographic reveal
       if (t >= BAR - 0.03) {
-        drawEyebrow(ctx, 'GRIBX ENGINE', 'PURE RUST · GRIB1 & GRIB2 · V0.2.0', true);
+        drawEyebrow(ctx, 'GRIBX ENGINE', 'PURE RUST · GRIB1 & GRIB2 · V0.3.0', true);
         const slam = outExpo(mapRange(t, BAR, BAR + 0.30));
         const sc = lerp(1.16, 1.0, slam) + beatPulse * 0.014;
         ctx.save();
@@ -425,8 +425,8 @@
         ctx.fillText('WEATHER DATA, DECODED & WRITTEN IN PURE RUST.', W / 2, 718);
 
         const specs = [
-          ['0 C LIBRARIES', 'SELF-CONTAINED 1.74 MiB WHEEL'],
-          ['10 GRIB2 CODECS', 'INCLUDING PURE-RUST JPEG2000 5.40'],
+          ['0 C LIBRARIES', 'SELF-CONTAINED 1.90 MiB WHEEL'],
+          ['FULL GRIB1 & GRIB2', '5.40 J2K · 5.53 BI-FOURIER · 64-BIT'],
           ['38.3× SPEEDUP', 'BIT-EXACT MAX_ABS = 0.0 vs ecCodes'],
         ];
         const cardW = 470;
@@ -605,7 +605,7 @@
       const localT = t - 4 * BAR;
       ctx.fillStyle = PAL.ink;
       ctx.fillRect(0, 0, W, H);
-      drawEyebrow(ctx, 'ZERO-COPY MMAP SCANNER', 'LOCK-FREE RAYON · O320 · HEALPIX · PROJECTIONS', true);
+      drawEyebrow(ctx, 'ZERO-COPY MMAP SCANNER', 'LOCK-FREE RAYON · O320 · HEALPIX · RADAR 3.120 · LAM', true);
 
       // Left column: Headline + live mmap byte stream + message counter
       const enter = outExpo(mapRange(localT, 0.0, 0.40));
@@ -791,7 +791,7 @@
       ctx.textAlign = 'center';
       ctx.font = `600 16px ${MONO_FONT}`;
       ctx.fillStyle = PAL.ash;
-      ctx.fillText('REGULAR_LL · O320 OCTAHEDRAL · HEALPIX · SH · LAMBERT', ex, 962);
+      ctx.fillText('REGULAR_LL · O320 · HEALPIX · RADAR 3.120 · ICOSAHEDRAL · LAM', ex, 962);
       ctx.restore();
     }
 
@@ -802,7 +802,7 @@
       const localT = t - 6 * BAR;
       ctx.fillStyle = PAL.bone;
       ctx.fillRect(0, 0, W, H);
-      drawEyebrow(ctx, 'PURE-RUST CODECS · ISO/IEC 15444-1 JPEG2000', 'ZERO OPENJPEG · FULL 32-BIT PRECISION', false);
+      drawEyebrow(ctx, 'PURE-RUST CODECS · FULL WMO GRIB1 & GRIB2', 'ZERO OPENJPEG · 5.53 BI-FOURIER · UP TO 64-BIT', false);
 
       // Left: 2D 5/3 Wavelet Decomposition Pyramid (640 x 640 diagram)
       const dx = 96, dy = 170, ds = 680;
@@ -871,21 +871,21 @@
       const rx = 836;
       ctx.font = `900 68px ${DISPLAY_FONT}`;
       ctx.fillStyle = PAL.boneInk;
-      ctx.fillText('ALL 10 GRIB2 CODECS.', rx, 224);
+      ctx.fillText('FULL GRIB2 CODECS.', rx, 224);
       ctx.fillStyle = PAL.cobalt;
       ctx.fillText('READ & WRITE IN RUST.', rx, 298);
 
       const codecs = [
-        ['5.0', 'Simple Packing (up to 32-bit)', false],
-        ['5.2', 'Complex Packing', false],
-        ['5.3', 'Complex + Spatial Diff (SPD)', false],
-        ['5.4', 'IEEE 32 / 64 Float', false],
-        ['5.40', 'JPEG2000 (READ & WRITE · 32-bit)', true],
-        ['5.41', 'Portable Network Graphics (PNG)', false],
+        ['5.0 / 5.1', 'Simple & Matrix Packing (up to 64-bit)', false],
+        ['5.2 / 5.3', 'Complex & Spatial Diff (up to 64-bit)', false],
+        ['5.4', 'IEEE 32 / 64 Floating Point', false],
+        ['5.40 / 40000', 'JPEG2000 (READ & WRITE · 32-bit)', true],
+        ['5.41 / 40010', 'Portable Network Graphics (PNG)', false],
         ['5.42', 'CCSDS / AEC Adaptive Entropy', false],
-        ['5.50', 'Spectral Simple Packing', false],
-        ['5.51', 'Spectral Complex Packing', false],
+        ['5.50 / 5.51', 'Spherical Harmonics Simple & Complex', false],
+        ['5.53', 'Bi-Fourier Complex (ALADIN / AROME)', false],
         ['5.61 / 5.200', 'Logarithmic & Run-Length (RLE)', false],
+        ['5.50000–02', 'Spectral IEEE & ECMWF Second-Order', false],
       ];
 
       const rowH = 44;
@@ -907,12 +907,12 @@
 
         ctx.font = `${hero ? '800' : '600'} 20px ${DISPLAY_FONT}`;
         ctx.fillStyle = hero ? PAL.white : PAL.boneInk;
-        ctx.fillText(name, rx + 168, y + 27);
+        ctx.fillText(name, rx + 192, y + 27);
 
         ctx.textAlign = 'right';
         ctx.font = `600 15px ${MONO_FONT}`;
         ctx.fillStyle = hero ? '#BAE6FD' : PAL.teal;
-        ctx.fillText(hero ? 'PURE RUST · ZERO OPENJPEG' : 'READ + WRITE', rx + 968, y + 25);
+        ctx.fillText(hero ? 'PURE RUST · ZERO OPENJPEG' : (i === 7 || i === 9 ? 'PURE RUST · MAX_ABS = 0.0' : 'READ + WRITE'), rx + 968, y + 25);
         ctx.restore();
       }
 
@@ -1211,9 +1211,9 @@
         // 4 bold architectural metric slabs locking on each beat
         const slabs = [
           ['0', 'C RUNTIME LIBRARIES', PAL.white],
-          ['1.74 MiB', 'SELF-CONTAINED WHEEL', PAL.cyan],
+          ['1.90 MiB', 'SELF-CONTAINED WHEEL', PAL.cyan],
           ['0.0', 'MAX_ABS vs ecCodes', PAL.teal],
-          ['39.5 MiB', 'LAZY IMPORT PEAK RSS', PAL.white],
+          ['29.3 MiB', 'LAZY IMPORT PEAK RSS', PAL.white],
         ];
         const sw = 414, gap = 24;
         const sx0 = W / 2 - (sw * 4 + gap * 3) / 2;
@@ -1249,10 +1249,10 @@
       const beatIdx = Math.min(3, Math.floor(localT / BEAT));
       const bt = (localT % BEAT) / BEAT;
       const cards = [
-        ['XARRAY CHUNKING', 'PREFERRED_CHUNKS ALIGNED', 'chunks="auto" NEVER SPLITS A HORIZONTAL GRIB MESSAGE', 'LATITUDE & LONGITUDE STAY 100% INTACT'],
-        ['DASK DISTRIBUTED', '240 B WORKER PICKLES', 'ZERO MMAP HANDLES SERIALIZED ACROSS CLUSTER NODES', 'PRESERVES LAZY GRIBJUMP SLICING'],
-        ['ZERO-XARRAY CONTRACT', 'GRID_SPEC() & VERTICAL_COORDS()', 'CANONICAL F / O / N / HEALPIX / AK · BK DESCRIPTORS', '0 NUMPY · 0 XARRAY · 0 PANDAS IMPORTS'],
-        ['STREAMING CLI', '3.73 GB/s GRIB_FILTER ENGINE', 'O(1) SEQUENTIAL STREAMING PASS-THROUGH · 5.81× FASTER', 'ZERO SUBPROCESSES · RUST NATIVE BINARY'],
+        ['PREDICATE PUSHDOWN', '7.5× FASTER FILTER_BY_KEYS', 'TWO-TIER RUST SCANNER · ZERO PLUGIN-SCAN OVERHEAD', '4.09× LOWER PEAK MEMORY ON SELECTIVE READS'],
+        ['DASK & CHUNKING', 'ALIGNED PREFERRED_CHUNKS', '240 B WORKER PICKLES · ZERO MMAP SERIALIZATION', 'PRESERVES LAZY GRIBJUMP SLICING ACROSS CLUSTER'],
+        ['FULL METADATA', 'PDTs 4.51–4.91 · MARS SEC2', 'GRID_SPEC() · VERTICAL_COORDS() · DEFINITIONS OVERLAY', '0 NUMPY · 0 XARRAY · 0 PANDAS ON IMPORT'],
+        ['STREAMING CLI', '3.73 GB/s GRIB_FILTER ENGINE', 'O(1) SEQUENTIAL PASS-THROUGH · 5.81× FASTER', 'ZERO SUBPROCESSES · RUST NATIVE BINARY'],
       ];
       const [eyebrow, headline, sub1, sub2] = cards[beatIdx];
       const dark = beatIdx % 2 === 0;
@@ -1271,7 +1271,14 @@
       ctx.fillStyle = dark ? PAL.cyan : PAL.cobalt;
       ctx.fillText(eyebrow, 0, -130);
 
-      ctx.font = `900 88px ${DISPLAY_FONT}`;
+      let headSize = 76;
+      ctx.font = `900 ${headSize}px ${DISPLAY_FONT}`;
+      const maxHeadW = 1600;
+      const hw = ctx.measureText(headline).width;
+      if (hw > maxHeadW) {
+        headSize = Math.floor(headSize * (maxHeadW / hw));
+        ctx.font = `900 ${headSize}px ${DISPLAY_FONT}`;
+      }
       ctx.fillStyle = dark ? PAL.white : PAL.boneInk;
       ctx.fillText(headline, 0, 0);
 
@@ -1347,7 +1354,7 @@
 
         ctx.font = `600 20px ${MONO_FONT}`;
         ctx.fillStyle = PAL.ash;
-        ctx.fillText('github.com/skyborn-org/gribx  ·  v0.2.0', W / 2, 766);
+        ctx.fillText('github.com/skyborn-org/gribx  ·  v0.3.0', W / 2, 766);
         ctx.restore();
       }
 
