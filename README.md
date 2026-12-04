@@ -52,7 +52,7 @@
 - **Read, jump & write in pure Rust**: Zero-plugin-scan `gribx.open_dataset(..., filter_by_keys=...)` with Rust-side predicate pushdown (`7.5×` faster selective open) and `Dataset.sizes`, drop-in `xr.open_dataset(..., engine="gribx")`, multi-file `gribx.open_mfdataset`, regional `GribJump` slicing & `gribx.extract_points`, HTTP Range `gribx.open_remote` / `open_remote_async`, and native GRIB1/GRIB2 export via `gribx.to_grib`.
 - **Zero-copy chunks, metadata contract & Dask hardening**: `GribIndex.from_chunks` multi-buffer indexing, lightweight `grid_spec()` / `vertical_coords()` APIs (zero `xarray`/`numpy` import), and GRIB-message-aligned `preferred_chunks` with process-safe Dask Distributed pickling.
 - **Zero-subprocess CLI & filter/repack**: Built-in `gribx` CLI (`ls`, `dump`, `copy`, `filter`, `compare`, `repack`) and `gribx.filter_grib` / `repack_grib` / `compare_grib` with zero child processes.
-- **Bit-exact WMO codecs & projections**: Verified `max_abs = 0.0` across full GRIB1/GRIB2 codecs (`<=64-bit` Simple/Complex, `5.1` Matrix, `5.40` JPEG2000, `5.53` Bi-Fourier ALADIN/AROME, `5.40000`/`5.40010`, `5.50000`–`5.50002`), radar `3.120` & icosahedral `3.100`, and PDTs `4.51`–`4.91` + MARS Section 2, with `pip install "gribx[eccodes]"` optional only for custom/exotic templates.
+- **Bit-exact WMO codecs & projections**: Verified `max_abs = 0.0` across full GRIB1/GRIB2 codecs (`<=64-bit` Simple/Complex, `5.1` Matrix, `5.40` JPEG2000, `5.53` Bi-Fourier ALADIN/AROME, `5.40000`/`5.40010`, `5.50000`–`5.50002`), radar `3.120` & icosahedral `3.100`, and PDTs `4.51`–`4.91` + MARS Section 2.
 
 ---
 
