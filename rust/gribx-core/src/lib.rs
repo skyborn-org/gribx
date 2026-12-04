@@ -7,9 +7,11 @@ pub mod encode;
 pub mod error;
 pub mod filter;
 pub mod grid;
+pub mod grids_ext;
 pub mod header;
 pub mod healpix;
 pub mod j2k;
+pub mod local_sec2;
 pub mod pdt_ext;
 pub mod projections;
 pub mod remote_index;
@@ -53,14 +55,20 @@ pub use grid::{
 };
 pub use header::{
     extract_submessage_grid, extract_submessage_meta, probe_bytes, probe_file, scan_bytes,
-    scan_bytes_with_mode, GribFile, SectionSpan, SharedBytes, SubmessageMeta, SubmessageRef,
+    scan_bytes_with_mode, FilterClause, FilterKeyCast, FilterPredicate, FilterScalarValue,
+    FilteredSubmessageMeta, GribFile, SectionSpan, SharedBytes, SubmessageMeta, SubmessageRef,
 };
 pub use healpix::{
     build_grib2_healpix_section3, healpix_latlons, parse_grib2_healpix_section3, HealpixParams,
 };
+pub use local_sec2::{parse_grib1_local, parse_grib2_section2, LocalSectionInfo};
 pub use pdt_ext::{
     build_extended_section4, encode_dual_surface_layer, encode_scaled_i32,
-    parse_grib2_satellite_pdt, ExtendedPdtSpec, SatellitePdtInfo, SpectralBandInfo,
+    parse_grib2_satellite_pdt, parse_specialized_pdt, AerosolOpticalPdtInfo, CategoricalPdtInfo,
+    CategoryLimitSpec, ChemicalDistributionPdtInfo, ChemicalSourceSinkPdtInfo, ClusterDomain,
+    ClusterPdtInfo, ExtendedPdtSpec, LocalTimeForecastEntry, LocalTimePdtInfo, PartitionedPdtInfo,
+    PostProcessedPdtInfo, QuantilePdtInfo, ReforecastPdtInfo, SatellitePdtInfo, SpecializedPdtInfo,
+    SpectralBandInfo, TilePdtInfo, WavePeriodRangePdtInfo, WaveSpectraPdtInfo,
     WavelengthIntervalSpec,
 };
 pub use projections::{

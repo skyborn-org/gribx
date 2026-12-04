@@ -60,10 +60,18 @@ impl<'a> From<&'a Vec<f64>> for InputValues<'a> {
 /// Supported pure-Rust GRIB2 data representation templates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackingSpec {
-    /// Template `5.0`: Grid point data - simple packing (`bits_per_value` in `0..=32`).
+    /// Template `5.0`: Grid point data - simple packing (`bits_per_value` in `0..=64`).
     Simple {
         bits_per_value: u8,
         decimal_scale_factor: i16,
+    },
+    /// Template `5.1`: Matrix values at grid point - simple packing (`bits_per_value` in `0..=64`).
+    SimpleMatrix {
+        bits_per_value: u8,
+        decimal_scale_factor: i16,
+        nr: u16,
+        nc: u16,
+        matrix_bitmaps_present: bool,
     },
     /// Template `5.2` / `5.3`: Complex packing (`spatial_diff_order=0`) and spatial differencing (`1 | 2`).
     Complex {
@@ -104,6 +112,17 @@ pub enum PackingSpec {
         bits_per_value: u8,
         decimal_scale_factor: i16,
         sub_trunc: Option<u16>,
+        laplacian_bits: Option<u64>,
+    },
+    /// Template `5.53`: Bi-Fourier spectral LAM data - complex packing.
+    BifourierComplex {
+        bits_per_value: u8,
+        decimal_scale_factor: i16,
+        sub_i: Option<u16>,
+        sub_j: Option<u16>,
+        sub_trunc_type: u8,
+        packing_mode_for_axes: u8,
+        unpacked_precision: u8,
         laplacian_bits: Option<u64>,
     },
     /// Template `5.61`: Grid point data - simple packing with logarithm pre-processing.
@@ -392,12 +411,25 @@ fn scan_values(values: InputValues<'_>) -> Result<ValueScan, EncodeError> {
     }
 }
 
-fn compute_scale_params_from_scan(
-    scan: &ValueScan,
+#[inline]
+fn maxn_u64(bpv: u8) -> u64 {
+    if bpv == 0 {
+        0
+    } else if bpv >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bpv) - 1
+    }
+}
+
+fn compute_scale_params_from_minmax(
+    n_coded: usize,
+    min_raw: f64,
+    max_raw: f64,
     requested_bpv: u8,
     requested_dec_scale: i16,
 ) -> Result<ScaleParams, EncodeError> {
-    if scan.n_coded == 0 {
+    if n_coded == 0 {
         return Ok(ScaleParams {
             ref_f32: 0.0,
             bin_scale: 0,
@@ -407,14 +439,11 @@ fn compute_scale_params_from_scan(
         });
     }
 
-    if requested_bpv == 0 || scan.min_raw == scan.max_raw {
-        let mut ref_f32 = scan.min_raw as f32;
+    if requested_bpv == 0 || min_raw == max_raw {
+        let mut ref_f32 = min_raw as f32;
         if !ref_f32.is_finite() {
             return Err(EncodeError::InvalidParameter {
-                msg: format!(
-                    "constant value {} overflows IEEE f32 referenceValue",
-                    scan.min_raw
-                ),
+                msg: format!("constant value {min_raw} overflows IEEE f32 referenceValue"),
             });
         }
         if ref_f32 == 0.0 && ref_f32.is_sign_negative() {
@@ -430,8 +459,8 @@ fn compute_scale_params_from_scan(
     }
 
     let d_factor = 10.0_f64.powi(requested_dec_scale as i32);
-    let min_scaled = scan.min_raw * d_factor;
-    let max_scaled = scan.max_raw * d_factor;
+    let min_scaled = min_raw * d_factor;
+    let max_scaled = max_raw * d_factor;
     if !min_scaled.is_finite() || !max_scaled.is_finite() {
         return Err(EncodeError::InvalidParameter {
             msg: format!(
@@ -458,7 +487,7 @@ fn compute_scale_params_from_scan(
     let range = max_scaled - ref_f64;
     if range <= 0.0 {
         return Ok(ScaleParams {
-            ref_f32: scan.min_raw as f32,
+            ref_f32: min_raw as f32,
             bin_scale: 0,
             dec_scale: 0,
             bpv: 0,
@@ -466,7 +495,7 @@ fn compute_scale_params_from_scan(
         });
     }
 
-    let max_int = ((1u64 << requested_bpv) - 1) as f64;
+    let max_int = maxn_u64(requested_bpv) as f64;
     let ratio = range / max_int;
     let mut e = ratio.log2().ceil() as i32;
     while e > -32767 && (range * 2.0_f64.powi(-(e - 1))).round() <= max_int {
@@ -488,6 +517,20 @@ fn compute_scale_params_from_scan(
         bpv: requested_bpv,
         is_constant: false,
     })
+}
+
+fn compute_scale_params_from_scan(
+    scan: &ValueScan,
+    requested_bpv: u8,
+    requested_dec_scale: i16,
+) -> Result<ScaleParams, EncodeError> {
+    compute_scale_params_from_minmax(
+        scan.n_coded,
+        scan.min_raw,
+        scan.max_raw,
+        requested_bpv,
+        requested_dec_scale,
+    )
 }
 
 fn append_section6_from_slice<T: InputFloat>(out: &mut Vec<u8>, values: &[T], has_nan: bool) {
@@ -624,7 +667,7 @@ fn append_simple_payload_slice<T: InputFloat>(
     };
     let ref_f64 = sp.ref_f32 as f64;
     let inv_bin = 2.0_f64.powi(-(sp.bin_scale as i32));
-    let max_int = (1u64 << sp.bpv) - 1;
+    let max_int = maxn_u64(sp.bpv);
     let max_int_f = max_int as f64;
 
     if !has_nan {
@@ -703,6 +746,24 @@ fn append_simple_payload_slice<T: InputFloat>(
                     max_int_f,
                     max_int,
                     |q: u64, slot: &mut [u8]| slot.copy_from_slice(&(q as u32).to_be_bytes())
+                );
+                return;
+            }
+            64 => {
+                let start = out.len();
+                out.resize(start + payload_len, 0);
+                let dst = &mut out[start..start + payload_len];
+                pack_byte_aligned_dense!(
+                    values,
+                    dst,
+                    8,
+                    sp.dec_scale,
+                    d_factor,
+                    ref_f64,
+                    inv_bin,
+                    max_int_f,
+                    max_int,
+                    |q: u64, slot: &mut [u8]| slot.copy_from_slice(&q.to_be_bytes())
                 );
                 return;
             }
@@ -790,6 +851,21 @@ fn append_simple_payload_slice<T: InputFloat>(
                         max_int_f,
                         max_int,
                     ) as u32;
+                    out.extend_from_slice(&q.to_be_bytes());
+                }
+            }
+        }
+        64 => {
+            for &v in values {
+                if !v.is_nan_val() {
+                    let q = quantize_sample_scaled(
+                        v.as_f64(),
+                        d_factor,
+                        ref_f64,
+                        inv_bin,
+                        max_int_f,
+                        max_int,
+                    );
                     out.extend_from_slice(&q.to_be_bytes());
                 }
             }
@@ -924,6 +1000,9 @@ pub fn estimate_sections_5_6_7_len(values_len: usize, packing: PackingSpec) -> u
         PackingSpec::Simple { bits_per_value, .. } | PackingSpec::Png { bits_per_value, .. } => {
             21 + 6 + 5 + (values_len * bits_per_value as usize).div_ceil(8)
         }
+        PackingSpec::SimpleMatrix { bits_per_value, .. } => {
+            35 + 6 + values_len.div_ceil(8) + 5 + (values_len * bits_per_value as usize).div_ceil(8)
+        }
         PackingSpec::Jpeg2000 { bits_per_value, .. } => {
             23 + 6 + 5 + (values_len * bits_per_value as usize).div_ceil(8).max(128)
         }
@@ -945,6 +1024,13 @@ pub fn estimate_sections_5_6_7_len(values_len: usize, packing: PackingSpec) -> u
             24 + 6 + 5 + (values_len * bits_per_value as usize).div_ceil(8)
         }
         PackingSpec::SpectralComplex { bits_per_value, .. } => {
+            35 + 6
+                + 5
+                + (values_len * bits_per_value as usize)
+                    .div_ceil(8)
+                    .max(values_len * 4)
+        }
+        PackingSpec::BifourierComplex { bits_per_value, .. } => {
             35 + 6
                 + 5
                 + (values_len * bits_per_value as usize)
@@ -990,16 +1076,17 @@ pub fn append_grib2_sections_5_6_7<'a>(
     ni: Option<u32>,
     nj: Option<u32>,
 ) -> Result<(), EncodeError> {
-    append_grib2_sections_5_6_7_with_spectral(out, values, packing, ni, nj, None)
+    append_grib2_sections_5_6_7_with_all_trunc(out, values, packing, ni, nj, None, None)
 }
 
-pub(crate) fn append_grib2_sections_5_6_7_with_spectral<'a>(
+pub(crate) fn append_grib2_sections_5_6_7_with_all_trunc<'a>(
     out: &mut Vec<u8>,
     values: impl Into<InputValues<'a>>,
     packing: PackingSpec,
     ni: Option<u32>,
     nj: Option<u32>,
     spectral_trunc: Option<(u32, u32, u32)>,
+    bifourier_trunc: Option<(u32, u32, u8)>,
 ) -> Result<(), EncodeError> {
     let values = values.into();
 
@@ -1008,9 +1095,9 @@ pub(crate) fn append_grib2_sections_5_6_7_with_spectral<'a>(
             bits_per_value,
             decimal_scale_factor,
         } => {
-            if bits_per_value > 32 {
+            if bits_per_value > 64 {
                 return Err(EncodeError::UnsupportedPacking {
-                    msg: format!("simple packing bits_per_value={bits_per_value} exceeds max 32"),
+                    msg: format!("simple packing bits_per_value={bits_per_value} exceeds max 64"),
                 });
             }
             let scan = scan_values(values)?;
@@ -1041,6 +1128,21 @@ pub(crate) fn append_grib2_sections_5_6_7_with_spectral<'a>(
             }
             Ok(())
         }
+        PackingSpec::SimpleMatrix {
+            bits_per_value,
+            decimal_scale_factor,
+            nr,
+            nc,
+            matrix_bitmaps_present,
+        } => append_matrix_sections_5_6_7(
+            out,
+            values,
+            bits_per_value,
+            decimal_scale_factor,
+            nr,
+            nc,
+            matrix_bitmaps_present,
+        ),
         PackingSpec::Ieee { precision } => {
             if precision != 1 && precision != 2 {
                 return Err(EncodeError::UnsupportedPacking {
@@ -1303,13 +1405,25 @@ pub(crate) fn append_grib2_sections_5_6_7_with_spectral<'a>(
             bits_per_value,
             decimal_scale_factor,
             spatial_diff_order,
-        } => crate::encode::complex::append_complex_sections_5_6_7(
-            out,
-            values,
-            bits_per_value,
-            decimal_scale_factor,
-            spatial_diff_order,
-        ),
+        } => {
+            if bits_per_value <= 24 {
+                crate::encode::complex::append_complex_sections_5_6_7(
+                    out,
+                    values,
+                    bits_per_value,
+                    decimal_scale_factor,
+                    spatial_diff_order,
+                )
+            } else {
+                append_complex_wide_sections_5_6_7(
+                    out,
+                    values,
+                    bits_per_value,
+                    decimal_scale_factor,
+                    spatial_diff_order,
+                )
+            }
+        }
         PackingSpec::SpectralSimple {
             bits_per_value,
             decimal_scale_factor,
@@ -1342,6 +1456,43 @@ pub(crate) fn append_grib2_sections_5_6_7_with_spectral<'a>(
                 s,
                 bits_per_value,
                 decimal_scale_factor,
+                lap,
+            )
+        }
+        PackingSpec::BifourierComplex {
+            bits_per_value,
+            decimal_scale_factor,
+            sub_i,
+            sub_j,
+            sub_trunc_type,
+            packing_mode_for_axes,
+            unpacked_precision,
+            laplacian_bits,
+        } => {
+            let (bif_i, bif_j, bif_trunc_type) = match bifourier_trunc {
+                Some(t) => t,
+                None => extract_bifourier_from_msg_prefix(out).ok_or_else(|| {
+                    EncodeError::InvalidParameter {
+                        msg: "BifourierComplex packing requires Bi-Fourier Section 3 (3.61-3.63) or append_bifourier_complex_sections_5_6_7".to_string(),
+                    }
+                })?,
+            };
+            let si = sub_i.unwrap_or_else(|| ((bif_i / 2).min(10)) as u16);
+            let sj = sub_j.unwrap_or_else(|| ((bif_j / 2).min(10)) as u16);
+            let lap = laplacian_bits.map(f64::from_bits);
+            append_bifourier_complex_sections_5_6_7(
+                out,
+                values,
+                bif_i,
+                bif_j,
+                bif_trunc_type,
+                si,
+                sj,
+                sub_trunc_type,
+                packing_mode_for_axes,
+                bits_per_value,
+                decimal_scale_factor,
+                unpacked_precision,
                 lap,
             )
         }
@@ -1392,6 +1543,849 @@ pub fn pack_grib2_sections_5_6_7<'a>(
         combined[s6_off..s7_off].to_vec(),
         combined[s7_off..].to_vec(),
     ))
+}
+
+fn extract_bifourier_from_msg_prefix(buf: &[u8]) -> Option<(u32, u32, u8)> {
+    if buf.len() < 40 || &buf[0..16] != &[0u8; 16] {
+        return None;
+    }
+    let mut cur = 16usize;
+    while cur + 5 <= buf.len() {
+        let slen =
+            u32::from_be_bytes([buf[cur], buf[cur + 1], buf[cur + 2], buf[cur + 3]]) as usize;
+        let snum = buf[cur + 4];
+        if slen < 5 || cur + slen > buf.len() {
+            return None;
+        }
+        if snum == 3 {
+            let s3 = &buf[cur..cur + slen];
+            if s3.len() >= 24 {
+                let gdt = u16::from_be_bytes([s3[12], s3[13]]);
+                if matches!(gdt, 61..=63) {
+                    let bif_i = u32::from_be_bytes([s3[15], s3[16], s3[17], s3[18]]);
+                    let bif_j = u32::from_be_bytes([s3[19], s3[20], s3[21], s3[22]]);
+                    return Some((bif_i, bif_j, s3[23]));
+                }
+            }
+            return None;
+        }
+        cur += slen;
+    }
+    None
+}
+
+fn append_matrix_sections_5_6_7(
+    out: &mut Vec<u8>,
+    values: InputValues<'_>,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+    nr: u16,
+    nc: u16,
+    matrix_bitmaps_present: bool,
+) -> Result<(), EncodeError> {
+    if bits_per_value > 64 {
+        return Err(EncodeError::UnsupportedPacking {
+            msg: format!("Template 5.1 bits_per_value={bits_per_value} exceeds max 64"),
+        });
+    }
+    let scan = scan_values(values)?;
+    let sp = compute_scale_params_from_scan(&scan, bits_per_value, decimal_scale_factor)?;
+
+    let mut primary_bmp = Vec::new();
+    let mut sec_bmp = Vec::new();
+    if matrix_bitmaps_present {
+        let datum_size = if nr > 0 && nc > 0 {
+            (nr as usize) * (nc as usize)
+        } else {
+            1
+        };
+        if values.len() % datum_size != 0 {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!(
+                    "Template 5.1 values length {} not divisible by datum_size {}",
+                    values.len(),
+                    datum_size
+                ),
+            });
+        }
+        let n_matrices = values.len() / datum_size;
+        primary_bmp.resize(n_matrices.div_ceil(8), 0);
+        let mut active_flags = vec![false; values.len()];
+        let mut active_count = 0usize;
+        for m_idx in 0..n_matrices {
+            let base = m_idx * datum_size;
+            let mut any_valid = false;
+            for j in 0..datum_size {
+                let is_valid = match values {
+                    InputValues::F32(s) => !s[base + j].is_nan(),
+                    InputValues::F64(s) => !s[base + j].is_nan(),
+                };
+                if is_valid {
+                    any_valid = true;
+                    active_flags[base + j] = true;
+                }
+            }
+            if any_valid {
+                primary_bmp[m_idx >> 3] |= 1u8 << (7 - (m_idx & 7));
+                active_count += 1;
+            }
+        }
+        sec_bmp.resize((active_count * datum_size).div_ceil(8), 0);
+        let mut sec_bit = 0usize;
+        for m_idx in 0..n_matrices {
+            if (primary_bmp[m_idx >> 3] >> (7 - (m_idx & 7))) & 1 != 0 {
+                let base = m_idx * datum_size;
+                for j in 0..datum_size {
+                    if active_flags[base + j] {
+                        sec_bmp[sec_bit >> 3] |= 1u8 << (7 - (sec_bit & 7));
+                    }
+                    sec_bit += 1;
+                }
+            }
+        }
+    }
+
+    let sec5_len = 35 + sec_bmp.len();
+    let s5_start = out.len();
+    out.resize(s5_start + sec5_len, 0);
+    {
+        let sec5 = &mut out[s5_start..s5_start + sec5_len];
+        sec5[0..4].copy_from_slice(&(sec5_len as u32).to_be_bytes());
+        sec5[4] = 5;
+        sec5[5..9].copy_from_slice(&(scan.n_coded as u32).to_be_bytes());
+        sec5[9..11].copy_from_slice(&1u16.to_be_bytes());
+        sec5[11..15].copy_from_slice(&sp.ref_f32.to_be_bytes());
+        sec5[15..17].copy_from_slice(&encode_signed2(sp.bin_scale as i64)?);
+        sec5[17..19].copy_from_slice(&encode_signed2(sp.dec_scale as i64)?);
+        sec5[19] = sp.bpv;
+        sec5[20] = u8::from(matrix_bitmaps_present);
+        sec5[21..25].copy_from_slice(&(scan.n_coded as u32).to_be_bytes());
+        sec5[25..27].copy_from_slice(&nr.to_be_bytes());
+        sec5[27..29].copy_from_slice(&nc.to_be_bytes());
+        // 29..35: coord value defs, NC1=0, NC2=0, physical significances = 0
+        if !sec_bmp.is_empty() {
+            sec5[35..].copy_from_slice(&sec_bmp);
+        }
+    }
+
+    if matrix_bitmaps_present {
+        let sec6_len = 6 + primary_bmp.len();
+        out.extend_from_slice(&(sec6_len as u32).to_be_bytes());
+        out.push(6);
+        out.push(0);
+        out.extend_from_slice(&primary_bmp);
+    } else {
+        append_section6(out, values, scan.has_nan);
+    }
+
+    if sp.is_constant || sp.bpv == 0 || scan.n_coded == 0 {
+        out.extend_from_slice(&[0, 0, 0, 5, 7]);
+        return Ok(());
+    }
+
+    match values {
+        InputValues::F32(s) => {
+            append_simple_payload_slice(out, s, scan.has_nan, scan.n_coded, &sp);
+        }
+        InputValues::F64(s) => {
+            append_simple_payload_slice(out, s, scan.has_nan, scan.n_coded, &sp);
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn bits_needed_u64(val: u64) -> u8 {
+    if val == 0 {
+        0
+    } else {
+        (64 - val.leading_zeros()) as u8
+    }
+}
+
+#[inline]
+fn bits_needed_u128(val: u128) -> u8 {
+    if val == 0 {
+        0
+    } else {
+        (128 - val.leading_zeros()) as u8
+    }
+}
+
+fn append_complex_wide_sections_5_6_7(
+    out: &mut Vec<u8>,
+    values: InputValues<'_>,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+    spatial_diff_order: u8,
+) -> Result<(), EncodeError> {
+    if bits_per_value > 64 {
+        return Err(EncodeError::UnsupportedPacking {
+            msg: format!("complex packing bits_per_value={bits_per_value} exceeds max 64"),
+        });
+    }
+    if spatial_diff_order > 2 {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!(
+                "unsupported GRIB2 complex spatial_diff_order={spatial_diff_order}; expected 0, 1, or 2"
+            ),
+        });
+    }
+
+    let scan = scan_values(values)?;
+    let effective_order = if spatial_diff_order == 0 || scan.n_coded <= spatial_diff_order as usize
+    {
+        0u8
+    } else {
+        spatial_diff_order
+    };
+    let drt: u16 = if effective_order == 0 { 2 } else { 3 };
+    let sp = compute_scale_params_from_scan(&scan, bits_per_value, decimal_scale_factor)?;
+
+    let write_sec5 = |out: &mut Vec<u8>,
+                      n_coded: usize,
+                      drt: u16,
+                      sp: &ScaleParams,
+                      bpv: u8,
+                      ngroups: usize,
+                      ref_gw: u8,
+                      nbits_gw: u8,
+                      ref_gl: u32,
+                      true_last: u32,
+                      nbits_gl: u8,
+                      order_spd: u8,
+                      octets_extra: u8|
+     -> Result<(), EncodeError> {
+        let sec_len: usize = if drt == 3 { 49 } else { 47 };
+        let start = out.len();
+        out.resize(start + sec_len, 0);
+        let sec5 = &mut out[start..start + sec_len];
+        sec5[0..4].copy_from_slice(&(sec_len as u32).to_be_bytes());
+        sec5[4] = 5;
+        sec5[5..9].copy_from_slice(&(n_coded as u32).to_be_bytes());
+        sec5[9..11].copy_from_slice(&drt.to_be_bytes());
+        sec5[11..15].copy_from_slice(&sp.ref_f32.to_be_bytes());
+        sec5[15..17].copy_from_slice(&encode_signed2(sp.bin_scale as i64)?);
+        sec5[17..19].copy_from_slice(&encode_signed2(sp.dec_scale as i64)?);
+        sec5[19] = bpv;
+        sec5[20] = 0;
+        sec5[21] = 1;
+        sec5[22] = 0;
+        sec5[23..27].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
+        sec5[27..31].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
+        sec5[31..35].copy_from_slice(&(ngroups as u32).to_be_bytes());
+        sec5[35] = ref_gw;
+        sec5[36] = nbits_gw;
+        sec5[37..41].copy_from_slice(&ref_gl.to_be_bytes());
+        sec5[41] = 1;
+        sec5[42..46].copy_from_slice(&true_last.to_be_bytes());
+        sec5[46] = nbits_gl;
+        if drt == 3 {
+            sec5[47] = order_spd;
+            sec5[48] = octets_extra;
+        }
+        Ok(())
+    };
+
+    if sp.is_constant || sp.bpv == 0 || scan.n_coded == 0 {
+        write_sec5(
+            out,
+            scan.n_coded,
+            drt,
+            &sp,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            effective_order,
+            0,
+        )?;
+        append_section6(out, values, scan.has_nan);
+        out.extend_from_slice(&[0, 0, 0, 5, 7]);
+        return Ok(());
+    }
+
+    let d_factor = if sp.dec_scale == 0 {
+        1.0
+    } else {
+        10.0_f64.powi(sp.dec_scale as i32)
+    };
+    let ref_f64 = sp.ref_f32 as f64;
+    let inv_bin = 2.0_f64.powi(-(sp.bin_scale as i32));
+    let max_int = maxn_u64(sp.bpv);
+    let max_int_f = max_int as f64;
+
+    let mut sec_val: Vec<i128> = Vec::with_capacity(scan.n_coded);
+    match values {
+        InputValues::F32(sl) => {
+            for &v in sl {
+                if !v.is_nan() {
+                    let q = quantize_sample_scaled(
+                        v as f64, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+                    );
+                    sec_val.push(q as i128);
+                }
+            }
+        }
+        InputValues::F64(sl) => {
+            for &v in sl {
+                if !v.is_nan() {
+                    let q =
+                        quantize_sample_scaled(v, d_factor, ref_f64, inv_bin, max_int_f, max_int);
+                    sec_val.push(q as i128);
+                }
+            }
+        }
+    }
+
+    let mut extras = [0i128; 2];
+    let mut bias = 0i128;
+    let mut octets_extra = 0u8;
+    if effective_order == 1 {
+        extras[0] = sec_val[0];
+        let mut min_diff = i128::MAX;
+        let mut prev = sec_val[0];
+        for v in sec_val.iter_mut().skip(1) {
+            let cur = *v;
+            let d = cur - prev;
+            *v = d;
+            if d < min_diff {
+                min_diff = d;
+            }
+            prev = cur;
+        }
+        bias = min_diff;
+        for v in sec_val.iter_mut().skip(1) {
+            *v -= bias;
+        }
+        sec_val[0] = sec_val[1];
+        let extra_bits = bits_needed_u128(extras[0].unsigned_abs()).max(1);
+        let bias_bits = bits_needed_u128(bias.unsigned_abs().saturating_add(1)) + 1;
+        octets_extra = extra_bits.max(bias_bits).div_ceil(8).clamp(1, 8);
+    } else if effective_order == 2 {
+        extras[0] = sec_val[0];
+        extras[1] = sec_val[1];
+        let mut min_diff = i128::MAX;
+        let mut pen = sec_val[0];
+        let mut last = sec_val[1];
+        for v in sec_val.iter_mut().skip(2) {
+            let cur = *v;
+            let d = cur - 2 * last + pen;
+            *v = d;
+            if d < min_diff {
+                min_diff = d;
+            }
+            pen = last;
+            last = cur;
+        }
+        bias = min_diff;
+        for v in sec_val.iter_mut().skip(2) {
+            *v -= bias;
+        }
+        sec_val[0] = sec_val[2];
+        sec_val[1] = sec_val[2];
+        let max_extra = extras[0].unsigned_abs().max(extras[1].unsigned_abs());
+        let extra_bits = bits_needed_u128(max_extra).max(1);
+        let bias_bits = bits_needed_u128(bias.unsigned_abs().saturating_add(1)) + 1;
+        octets_extra = extra_bits.max(bias_bits).div_ceil(8).clamp(1, 8);
+    }
+
+    // Group splitting with 64-bit dynamic range
+    #[derive(Clone, Copy)]
+    struct WideGroup {
+        len: usize,
+        min_val: i128,
+        max_val: i128,
+    }
+    impl WideGroup {
+        #[inline]
+        fn width(&self) -> u8 {
+            bits_needed_u128((self.max_val - self.min_val) as u128)
+        }
+    }
+
+    let mut groups: Vec<WideGroup> = Vec::with_capacity((sec_val.len() / 32).clamp(1, 4096));
+    let mut start = 0usize;
+    let mut g_min = sec_val[0];
+    let mut g_max = sec_val[0];
+    let mut g_w = 0u8;
+    for (i, &v) in sec_val.iter().enumerate().skip(1) {
+        let cmin = g_min.min(v);
+        let cmax = g_max.max(v);
+        let cw = bits_needed_u128((cmax - cmin) as u128);
+        if cw > g_w && (i - start) * ((cw - g_w) as usize) >= 24 {
+            groups.push(WideGroup {
+                len: i - start,
+                min_val: g_min,
+                max_val: g_max,
+            });
+            start = i;
+            g_min = v;
+            g_max = v;
+            g_w = 0;
+        } else {
+            g_min = cmin;
+            g_max = cmax;
+            g_w = cw;
+        }
+    }
+    groups.push(WideGroup {
+        len: sec_val.len() - start,
+        min_val: g_min,
+        max_val: g_max,
+    });
+
+    let ngroups = groups.len();
+    let max_ref = groups
+        .iter()
+        .map(|g| g.min_val.max(0) as u64)
+        .max()
+        .unwrap_or(0);
+    let bpv = bits_needed_u64(max_ref);
+    let min_width = groups.iter().map(WideGroup::width).min().unwrap_or(0);
+    let max_width = groups.iter().map(WideGroup::width).max().unwrap_or(0);
+    let nbits_gw = bits_needed_u64((max_width - min_width) as u64);
+
+    let (ref_gl, true_last, nbits_gl) = if ngroups <= 1 {
+        let l0 = groups.first().map_or(0, |g| g.len) as u32;
+        (l0, l0, 0u8)
+    } else {
+        let min_l = groups[..ngroups - 1]
+            .iter()
+            .map(|g| g.len)
+            .min()
+            .unwrap_or(0);
+        let max_l = groups[..ngroups - 1]
+            .iter()
+            .map(|g| g.len)
+            .max()
+            .unwrap_or(0);
+        (
+            min_l as u32,
+            groups[ngroups - 1].len as u32,
+            bits_needed_u64((max_l - min_l) as u64),
+        )
+    };
+
+    let total_val_bits: usize = groups.iter().map(|g| g.len * (g.width() as usize)).sum();
+    let spd_bits = if effective_order > 0 {
+        (1 + effective_order as usize) * (octets_extra as usize) * 8
+    } else {
+        0
+    };
+    let ref_bytes = (spd_bits + ngroups * (bpv as usize)).div_ceil(8);
+    let width_bytes = (ngroups * (nbits_gw as usize)).div_ceil(8);
+    let len_bytes = (ngroups * (nbits_gl as usize)).div_ceil(8);
+    let val_bytes = total_val_bits.div_ceil(8);
+    let sec7_len = 5 + ref_bytes + width_bytes + len_bytes + val_bytes;
+
+    write_sec5(
+        out,
+        scan.n_coded,
+        drt,
+        &sp,
+        bpv,
+        ngroups,
+        min_width,
+        nbits_gw,
+        ref_gl,
+        true_last,
+        nbits_gl,
+        effective_order,
+        octets_extra,
+    )?;
+    append_section6(out, values, scan.has_nan);
+
+    out.extend_from_slice(&(sec7_len as u32).to_be_bytes());
+    out.push(7);
+    {
+        let mut bw = DirectBitWriter::new(out);
+        if effective_order > 0 {
+            let extra_bits = octets_extra * 8;
+            for &ex in extras[..effective_order as usize].iter() {
+                bw.write_bits(ex as u64, extra_bits);
+            }
+            let sign_bit = if bias < 0 {
+                1u64 << (extra_bits - 1)
+            } else {
+                0
+            };
+            bw.write_bits(sign_bit | (bias.unsigned_abs() as u64), extra_bits);
+        }
+        for g in &groups {
+            bw.write_bits(g.min_val as u64, bpv);
+        }
+        bw.align_to_byte();
+
+        for g in &groups {
+            bw.write_bits((g.width() - min_width) as u64, nbits_gw);
+        }
+        bw.align_to_byte();
+
+        for (idx, g) in groups.iter().enumerate() {
+            let scaled = if idx + 1 == ngroups {
+                0u64
+            } else {
+                (g.len - ref_gl as usize) as u64
+            };
+            bw.write_bits(scaled, nbits_gl);
+        }
+        bw.align_to_byte();
+
+        let mut pos = 0usize;
+        for g in &groups {
+            let gl = g.len;
+            let w = g.width();
+            if w > 0 {
+                let min_v = g.min_val;
+                for &v in &sec_val[pos..pos + gl] {
+                    bw.write_bits((v - min_v) as u64, w);
+                }
+            }
+            pos += gl;
+        }
+        bw.align_to_byte();
+    }
+
+    Ok(())
+}
+
+/// Encode GRIB2 Sections 5, 6, and 7 using Template `5.53` (`bifourier_complex`).
+#[allow(clippy::too_many_arguments)]
+pub fn append_bifourier_complex_sections_5_6_7<'a>(
+    out: &mut Vec<u8>,
+    values: impl Into<InputValues<'a>>,
+    bif_i: u32,
+    bif_j: u32,
+    bif_trunc_type: u8,
+    sub_i: u16,
+    sub_j: u16,
+    sub_trunc_type: u8,
+    packing_mode_for_axes: u8,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+    unpacked_precision: u8,
+    laplacian: Option<f64>,
+) -> Result<(), EncodeError> {
+    use crate::decode::bifourier::{
+        bifourier_sub_count, compute_truncations, is_in_subtruncation, BiFourierTruncationType,
+    };
+
+    if bits_per_value > 64 {
+        return Err(EncodeError::UnsupportedPacking {
+            msg: format!("Template 5.53 bits_per_value={bits_per_value} exceeds max 64"),
+        });
+    }
+    if !matches!(unpacked_precision, 1 | 2) {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!(
+                "Template 5.53 unpacked_precision={unpacked_precision} must be 1 (f32) or 2 (f64)"
+            ),
+        });
+    }
+    let bif_trunc = BiFourierTruncationType::try_from(bif_trunc_type).map_err(|_| {
+        EncodeError::InvalidParameter {
+            msg: format!("unsupported Bi-Fourier truncation type {bif_trunc_type}"),
+        }
+    })?;
+    let sub_trunc = BiFourierTruncationType::try_from(sub_trunc_type).map_err(|_| {
+        EncodeError::InvalidParameter {
+            msg: format!("unsupported Bi-Fourier sub-truncation type {sub_trunc_type}"),
+        }
+    })?;
+
+    let values = values.into();
+    let bi = bif_i as usize;
+    let bj = bif_j as usize;
+    let si = sub_i as usize;
+    let sj = sub_j as usize;
+    let keep_axes = packing_mode_for_axes != 0 && packing_mode_for_axes != 255;
+
+    let (itrunc_bif, _) = compute_truncations(bif_trunc, bi, bj);
+    let (itrunc_sub, jtrunc_sub) = compute_truncations(sub_trunc, si, sj);
+
+    let mut n_vals_bif = 0usize;
+    for &lim in &itrunc_bif {
+        if lim >= 0 {
+            n_vals_bif += 4 * (lim as usize + 1);
+        }
+    }
+    if values.len() != n_vals_bif {
+        return Err(EncodeError::GridSizeMismatch {
+            expected: n_vals_bif,
+            actual: values.len(),
+        });
+    }
+
+    let mut vals = Vec::with_capacity(n_vals_bif);
+    match values {
+        InputValues::F32(sl) => {
+            for &v in sl {
+                if !v.is_finite() {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: "Template 5.53 does not allow NaN or non-finite coefficients"
+                            .to_string(),
+                    });
+                }
+                vals.push(v as f64);
+            }
+        }
+        InputValues::F64(sl) => {
+            for &v in sl {
+                if !v.is_finite() {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: "Template 5.53 does not allow NaN or non-finite coefficients"
+                            .to_string(),
+                    });
+                }
+                vals.push(v);
+            }
+        }
+    }
+
+    let n_vals_sub =
+        bifourier_sub_count(&itrunc_bif, bj, si, sj, &itrunc_sub, &jtrunc_sub, keep_axes);
+
+    let lap_raw = if let Some(l) = laplacian {
+        l
+    } else {
+        // Compute optimal Laplacian exponent matching DataG2BifourierPacking.cc::laplam
+        let kmax = 1 + bi * bi + bj * bj;
+        let mut itab1 = vec![0isize; kmax];
+        let mut itab2 = Vec::new();
+        for (j, &lim) in itrunc_bif.iter().enumerate().take(bj + 1) {
+            if lim < 0 {
+                continue;
+            }
+            for i in 0..=(lim as usize) {
+                if !is_in_subtruncation(i, j, si, sj, &itrunc_sub, &jtrunc_sub, keep_axes) {
+                    let kk = i * i + j * j;
+                    if kk > 0 {
+                        itab1[kk] = 1;
+                    }
+                }
+            }
+        }
+        for (k, slot) in itab1.iter_mut().enumerate() {
+            if *slot != 0 {
+                *slot = itab2.len() as isize;
+                itab2.push(k);
+            }
+        }
+        let lmax = itab2.len();
+        if lmax <= 1 {
+            0.0
+        } else {
+            let mut znorm = vec![0.0_f64; lmax];
+            let mut isp = 0usize;
+            for (j, &lim) in itrunc_bif.iter().enumerate().take(bj + 1) {
+                if lim < 0 {
+                    continue;
+                }
+                for i in 0..=(lim as usize) {
+                    if !is_in_subtruncation(i, j, si, sj, &itrunc_sub, &jtrunc_sub, keep_axes) {
+                        let kk = i * i + j * j;
+                        if kk > 0 {
+                            let ll = itab1[kk] as usize;
+                            for m in 0..4 {
+                                znorm[ll] = znorm[ll].max(vals[isp + m].abs());
+                            }
+                        }
+                    }
+                    isp += 4;
+                }
+            }
+            const ZEPS: f64 = 1.0e-15;
+            let mut zw = vec![0.0_f64; lmax];
+            for l in 0..lmax {
+                zw[l] = (lmax as f64) / ((l + 1) as f64);
+                if znorm[l] < ZEPS {
+                    znorm[l] = ZEPS;
+                    zw[l] = 100.0 * ZEPS;
+                }
+            }
+            let mut zxmw = 0.0;
+            let mut zymw = 0.0;
+            let mut zwsum = 0.0;
+            for l in 0..lmax {
+                let zx = (itab2[l] as f64).ln();
+                let zy = znorm[l].ln();
+                zxmw += zx * zw[l];
+                zymw += zy * zw[l];
+                zwsum += zw[l];
+            }
+            zxmw /= zwsum;
+            zymw /= zwsum;
+            let mut zsum1 = 0.0;
+            let mut zsum2 = 0.0;
+            for l in 0..lmax {
+                let zx = (itab2[l] as f64).ln();
+                let zy = znorm[l].ln();
+                zsum1 += zw[l] * (zy - zymw) * (zx - zxmw);
+                zsum2 += zw[l] * (zx - zxmw) * (zx - zxmw);
+            }
+            let zp = if zsum2 != 0.0 { -(zsum1 / zsum2) } else { 0.0 };
+            zp.clamp(-9.999, 9.999)
+        }
+    };
+
+    let lap_scaled = (lap_raw * 1_000_000.0).trunc() as i64;
+    let lap_eff = (lap_scaled as f64) / 1_000_000.0;
+
+    let mut packed_count = 0usize;
+    let mut min_p = f64::INFINITY;
+    let mut max_p = f64::NEG_INFINITY;
+    let mut isp = 0usize;
+    for (j, &lim) in itrunc_bif.iter().enumerate().take(bj + 1) {
+        if lim < 0 {
+            continue;
+        }
+        for i in 0..=(lim as usize) {
+            if !is_in_subtruncation(i, j, si, sj, &itrunc_sub, &jtrunc_sub, keep_axes) {
+                let k2 = (i * i + j * j) as f64;
+                let s_ij = if k2 == 0.0 && lap_eff != 0.0 {
+                    1.0
+                } else {
+                    k2.powf(lap_eff)
+                };
+                for m in 0..4 {
+                    let v = vals[isp + m] * s_ij;
+                    if v < min_p {
+                        min_p = v;
+                    }
+                    if v > max_p {
+                        max_p = v;
+                    }
+                    packed_count += 1;
+                }
+            }
+            isp += 4;
+        }
+    }
+
+    let sp = if packed_count == 0 {
+        ScaleParams {
+            ref_f32: 0.0,
+            bin_scale: 0,
+            dec_scale: 0,
+            bpv: bits_per_value,
+            is_constant: true,
+        }
+    } else {
+        compute_scale_params_from_minmax(
+            packed_count,
+            min_p,
+            max_p,
+            bits_per_value,
+            decimal_scale_factor,
+        )?
+    };
+
+    let elem_bytes = if unpacked_precision == 1 {
+        4usize
+    } else {
+        8usize
+    };
+    let hsize = n_vals_sub * elem_bytes;
+    let lsize = if sp.is_constant || sp.bpv == 0 || packed_count == 0 {
+        0
+    } else {
+        (packed_count * sp.bpv as usize).div_ceil(8)
+    };
+
+    out.reserve(35 + 6 + 5 + hsize + lsize);
+
+    let s5_start = out.len();
+    out.resize(s5_start + 35, 0);
+    {
+        let sec5 = &mut out[s5_start..s5_start + 35];
+        sec5[0..4].copy_from_slice(&35u32.to_be_bytes());
+        sec5[4] = 5;
+        sec5[5..9].copy_from_slice(&(n_vals_bif as u32).to_be_bytes());
+        sec5[9..11].copy_from_slice(&53u16.to_be_bytes());
+        sec5[11..15].copy_from_slice(&sp.ref_f32.to_be_bytes());
+        sec5[15..17].copy_from_slice(&encode_signed2(sp.bin_scale as i64)?);
+        sec5[17..19].copy_from_slice(&encode_signed2(sp.dec_scale as i64)?);
+        sec5[19] = sp.bpv;
+        sec5[20] = sub_trunc_type;
+        sec5[21] = packing_mode_for_axes;
+        sec5[22..26].copy_from_slice(&encode_signed4(lap_scaled)?);
+        sec5[26..28].copy_from_slice(&sub_i.to_be_bytes());
+        sec5[28..30].copy_from_slice(&sub_j.to_be_bytes());
+        sec5[30..34].copy_from_slice(&(n_vals_sub as u32).to_be_bytes());
+        sec5[34] = unpacked_precision;
+    }
+
+    // Section 6: no bitmap
+    out.extend_from_slice(&[0, 0, 0, 6, 6, 255]);
+
+    // Section 7
+    let sec7_len = 5 + hsize + lsize;
+    out.extend_from_slice(&(sec7_len as u32).to_be_bytes());
+    out.push(7);
+
+    // High-resolution unpacked IEEE subset first
+    isp = 0;
+    for (j, &lim) in itrunc_bif.iter().enumerate().take(bj + 1) {
+        if lim < 0 {
+            continue;
+        }
+        for i in 0..=(lim as usize) {
+            if is_in_subtruncation(i, j, si, sj, &itrunc_sub, &jtrunc_sub, keep_axes) {
+                for m in 0..4 {
+                    let v = vals[isp + m];
+                    if unpacked_precision == 1 {
+                        out.extend_from_slice(&(v as f32).to_be_bytes());
+                    } else {
+                        out.extend_from_slice(&v.to_be_bytes());
+                    }
+                }
+            }
+            isp += 4;
+        }
+    }
+
+    // Packed tail
+    if lsize > 0 {
+        let d_factor = if sp.dec_scale == 0 {
+            1.0
+        } else {
+            10.0_f64.powi(sp.dec_scale as i32)
+        };
+        let ref_f64 = sp.ref_f32 as f64;
+        let inv_bin = 2.0_f64.powi(-(sp.bin_scale as i32));
+        let max_int = maxn_u64(sp.bpv);
+        let max_int_f = max_int as f64;
+        let mut bw = DirectBitWriter::new(out);
+        isp = 0;
+        for (j, &lim) in itrunc_bif.iter().enumerate().take(bj + 1) {
+            if lim < 0 {
+                continue;
+            }
+            for i in 0..=(lim as usize) {
+                if !is_in_subtruncation(i, j, si, sj, &itrunc_sub, &jtrunc_sub, keep_axes) {
+                    let k2 = (i * i + j * j) as f64;
+                    let s_ij = if k2 == 0.0 && lap_eff != 0.0 {
+                        1.0
+                    } else {
+                        k2.powf(lap_eff)
+                    };
+                    for m in 0..4 {
+                        let c = (((vals[isp + m] * d_factor) * s_ij) - ref_f64) * inv_bin;
+                        let q = quantize_nonneg(c, max_int_f, max_int);
+                        bw.write_bits(q, sp.bpv);
+                    }
+                }
+                isp += 4;
+            }
+        }
+        bw.align_to_byte();
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1713,6 +2707,155 @@ sys.stdout.buffer.write(struct.pack(f'<{len(vals)}d', *vals))
                         out[i],
                         ec_val
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simple_and_complex_33_to_64_bit_roundtrip() {
+        use crate::decode::{decode_submessage, DecodeOptions};
+        use crate::encode::{encode_grib2_message, Grib2EncodeSpec, GridSpec};
+        use crate::header::{extract_submessage_grid, scan_bytes};
+
+        let mut spec = Grib2EncodeSpec::default();
+        spec.grid = GridSpec::RegularLl {
+            ni: 6,
+            nj: 4,
+            lat_first: 30.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 50.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+
+        let dense: Vec<f64> = (0..24)
+            .map(|i| 100.0 + (i as f64) * 1.234567890123)
+            .collect();
+        let mut with_nan = dense.clone();
+        with_nan[3] = f64::NAN;
+        with_nan[17] = f64::NAN;
+
+        for bpv in [33u8, 40, 48, 53, 64] {
+            for packing in [
+                PackingSpec::Simple {
+                    bits_per_value: bpv,
+                    decimal_scale_factor: 0,
+                },
+                PackingSpec::Complex {
+                    bits_per_value: bpv,
+                    decimal_scale_factor: 0,
+                    spatial_diff_order: 0,
+                },
+                PackingSpec::Complex {
+                    bits_per_value: bpv,
+                    decimal_scale_factor: 0,
+                    spatial_diff_order: 1,
+                },
+                PackingSpec::Complex {
+                    bits_per_value: bpv,
+                    decimal_scale_factor: 0,
+                    spatial_diff_order: 2,
+                },
+            ] {
+                for vals in [&dense, &with_nan] {
+                    let msg = encode_grib2_message(InputValues::F64(vals), &spec, packing).unwrap();
+                    let subs = scan_bytes(&msg);
+                    assert_eq!(subs.len(), 1);
+                    let grid = extract_submessage_grid(&msg, &subs[0]);
+                    let mut out = vec![0.0_f64; 24];
+                    let mut os = OutputSlice::F64(&mut out);
+                    decode_submessage(
+                        &msg,
+                        &subs[0],
+                        &grid,
+                        DecodeOptions {
+                            missing_value: f64::NAN,
+                            apply_alternative_row_scan: false,
+                        },
+                        &mut os,
+                    )
+                    .unwrap();
+                    let max_int = if bpv >= 64 {
+                        u64::MAX as f64
+                    } else {
+                        ((1u64 << bpv) - 1) as f64
+                    };
+                    let tol = ((dense[23] - dense[0]) / max_int).max(1e-11) * 2.0;
+                    for i in 0..24 {
+                        if vals[i].is_nan() {
+                            assert!(out[i].is_nan());
+                        } else {
+                            assert!(
+                                (out[i] - vals[i]).abs() <= tol,
+                                "bpv={bpv} packing={packing:?} idx={i} got={} expected={} tol={tol}",
+                                out[i],
+                                vals[i]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matrix_5_1_encode_decode_roundtrip() {
+        let mut spec = Grib2EncodeSpec::default();
+        spec.grid = GridSpec::RegularLl {
+            ni: 4,
+            nj: 2,
+            lat_first: 20.0,
+            lat_last: 10.0,
+            lon_first: 0.0,
+            lon_last: 30.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        let vals = vec![
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            1.25,
+            f64::NAN,
+            3.5,
+            4.75,
+        ];
+        for mat_bmp in [false, true] {
+            let msg = encode_grib2_message(
+                InputValues::F64(&vals),
+                &spec,
+                PackingSpec::SimpleMatrix {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                    nr: 2,
+                    nc: 2,
+                    matrix_bitmaps_present: mat_bmp,
+                },
+            )
+            .unwrap();
+            let subs = scan_bytes(&msg);
+            let grid = extract_submessage_grid(&msg, &subs[0]);
+            let mut out = vec![0.0_f64; 8];
+            let mut os = OutputSlice::F64(&mut out);
+            decode_submessage(&msg, &subs[0], &grid, DecodeOptions::default(), &mut os).unwrap();
+            for i in 0..8 {
+                if vals[i].is_nan() {
+                    assert!(out[i].is_nan());
+                } else {
+                    assert!((out[i] - vals[i]).abs() < 1e-3);
                 }
             }
         }

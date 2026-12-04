@@ -1,6 +1,7 @@
 //! Zero-copy `Mmap` GRIB1 & GRIB2 scanner, stateful multi-field submessage indexer,
 //! and full `cfgrib 0.9.15.1` 73-key metadata extractor.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
@@ -12,17 +13,24 @@ use memmap2::Mmap;
 use memmap2::{Advice, UncheckedAdvice};
 use rayon::prelude::*;
 
+use gribx_registry::time::grib1_date;
 use gribx_registry::{
-    resolve_grib1, resolve_grib2, Grib1Fields, Grib2Fields, Grib2TimeRangeSpec, Registry,
-    ResolvedMetadata,
+    resolve_grib1, resolve_grib2, Grib1Fields, Grib2Fields, Registry, ResolvedMetadata, StepValue,
 };
 
-use crate::bitstream::{
-    signed1_opt, signed4, signed4_opt, u16_be, u24_be, u32_be, u32_opt, u64_be,
-};
+use crate::bitstream::{u16_be, u24_be, u32_be, u64_be};
 use crate::error::HeaderError;
-use crate::grid::{parse_grib1_grid, parse_grib2_grid, read_grib1_pv, read_grib2_pv, GridInfo};
-use crate::pdt_ext::{parse_grib2_satellite_pdt, SatellitePdtInfo};
+use crate::grid::{
+    parse_grib1_grid_with_centre, parse_grib2_grid, read_grib1_pv, read_grib2_pv, GridInfo,
+};
+use crate::local_sec2::{
+    parse_expver_bytes, parse_grib1_local, parse_grib2_section2, scan_grib1_local_header,
+    scan_grib2_sec2_header, LocalSectionInfo,
+};
+use crate::pdt_ext::{
+    extract_grib2_pdt_tier1, parse_grib2_pdt_full, parse_grib2_satellite_pdt, SatellitePdtInfo,
+    SpecializedPdtInfo,
+};
 
 /// Byte span of one GRIB section inside [`GribFile`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,9 +77,227 @@ pub struct SubmessageMeta {
     pub number_of_frequencies: Option<i64>,
     pub pv: Option<Arc<[f64]>>,
     pub satellite: Option<SatellitePdtInfo>,
+    pub local: Option<LocalSectionInfo>,
+    pub specialized_pdt: Option<SpecializedPdtInfo>,
     pub msg_offset: usize,
     pub msg_len: usize,
     pub sub_index: u32,
+}
+
+/// Scalar literal value used in [`FilterClause`] choices.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FilterScalarValue {
+    Int(i64),
+    Float(f64),
+    Str(String),
+}
+
+/// Optional `:int` / `:float` / `:str` type cast suffix on a `filter_by_keys` key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterKeyCast {
+    None,
+    Int,
+    Float,
+    Str,
+}
+
+/// One `key[:cast] in choices` predicate inside [`FilterPredicate`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilterClause {
+    pub raw_key: String,
+    pub key: String,
+    pub cast: FilterKeyCast,
+    pub choices: Vec<FilterScalarValue>,
+}
+
+impl FilterClause {
+    /// Parse `raw_key` (e.g. `"shortName"` or `"level:float"`) and choice values.
+    /// Returns `None` if the `:type` cast suffix is unrecognized.
+    pub fn new(raw_key: impl Into<String>, choices: Vec<FilterScalarValue>) -> Option<Self> {
+        let raw_key = raw_key.into();
+        let (key, cast) = match raw_key.split_once(':') {
+            Some((k, "int")) => (k.to_string(), FilterKeyCast::Int),
+            Some((k, "float")) => (k.to_string(), FilterKeyCast::Float),
+            Some((k, "str")) => (k.to_string(), FilterKeyCast::Str),
+            Some(_) => return None,
+            None => (raw_key.clone(), FilterKeyCast::None),
+        };
+        Some(Self {
+            raw_key,
+            key,
+            cast,
+            choices,
+        })
+    }
+
+    pub fn eq_int(raw_key: impl Into<String>, value: i64) -> Option<Self> {
+        Self::new(raw_key, vec![FilterScalarValue::Int(value)])
+    }
+
+    pub fn eq_float(raw_key: impl Into<String>, value: f64) -> Option<Self> {
+        Self::new(raw_key, vec![FilterScalarValue::Float(value)])
+    }
+
+    pub fn eq_str(raw_key: impl Into<String>, value: impl Into<String>) -> Option<Self> {
+        Self::new(raw_key, vec![FilterScalarValue::Str(value.into())])
+    }
+}
+
+/// One matched submessage returned by [`GribFile::resolve_metadata_filtered`],
+/// carrying its original index in `GribFile::submessages()`.
+#[derive(Debug, Clone)]
+pub struct FilteredSubmessageMeta {
+    pub index: usize,
+    pub meta: SubmessageMeta,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier1Key {
+    Edition,
+    SubCentre,
+    DataDate,
+    DataTime,
+    Number,
+    TotalNumber,
+    Discipline,
+    ParameterCategory,
+    ParameterNumber,
+    Table2Version,
+    IndicatorOfParameter,
+    TablesVersion,
+    LocalTablesVersion,
+    ProductDefinitionTemplateNumber,
+    TypeOfFirstFixedSurface,
+    TypeOfSecondFixedSurface,
+    Level,
+    LocalDefinitionNumber,
+    ExperimentVersionNumber,
+    ConstituentType,
+    AerosolType,
+    DirectionNumber,
+    FrequencyNumber,
+    NumberOfDirections,
+    NumberOfFrequencies,
+    SatelliteSeries,
+    SatelliteNumber,
+    InstrumentType,
+    NumberOfSpectralBands,
+    MsgOffset,
+    MsgLen,
+    SubIndex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier2Key {
+    TypeOfLevel,
+    ParamId,
+    ShortName,
+    Centre,
+    DataType,
+    StepType,
+    MarsClass,
+    MarsType,
+    MarsStream,
+    DatasetForLocal,
+    Mtg2Switch,
+}
+
+/// Conservative two-tier predicate for [`GribFile::resolve_metadata_filtered`].
+///
+/// - **Tier-1**: evaluates unambiguous raw Section 0/1/2/4 header bytes before any Section 3
+///   grid parsing, MD5 hex formatting, `pv` reading, or Registry concept evaluation.
+/// - **Tier-2**: evaluates only requested concept keys (`shortName`, `paramId`, `typeOfLevel`,
+///   `centre`, `dataType`, `stepType`, `marsClass`, `marsType`, `marsStream`, etc.) on a
+///   zero-`HashMap`-alloc header view before Section 3 grid parsing or `SubmessageMeta` build.
+/// - **Safety**: any non-whitelisted, computed, or context-dependent key (`step`, `time`,
+///   `valid_time`, `packingType`, `gridType`, etc.) sets `can_pushdown = false` and is safely
+///   evaluated in post-filtering so zero false negatives can ever occur.
+#[derive(Debug, Clone, Default)]
+pub struct FilterPredicate {
+    clauses: Vec<FilterClause>,
+    /// `true` iff every clause in `clauses` is on the safe Tier-1/Tier-2 pushdown whitelist.
+    pub can_pushdown: bool,
+    /// `true` if any clause refers to a key unknown to `gribx-core` `SubmessageMeta`.
+    pub has_unknown_keys: bool,
+    tier1: Vec<(Tier1Key, FilterKeyCast, Vec<FilterScalarValue>)>,
+    tier2: Vec<(Tier2Key, FilterKeyCast, Vec<FilterScalarValue>)>,
+    post: Vec<(FilterClause, bool)>,
+}
+
+impl FilterPredicate {
+    /// Empty predicate matching all submessages.
+    pub fn empty() -> Self {
+        Self {
+            clauses: Vec::new(),
+            can_pushdown: true,
+            has_unknown_keys: false,
+            tier1: Vec::new(),
+            tier2: Vec::new(),
+            post: Vec::new(),
+        }
+    }
+
+    /// Build a conservative two-tier [`FilterPredicate`] from [`FilterClause`] entries.
+    pub fn new(clauses: Vec<FilterClause>) -> Self {
+        let mut can_pushdown = true;
+        let mut has_unknown_keys = false;
+        let mut tier1 = Vec::new();
+        let mut tier2 = Vec::new();
+        let mut post = Vec::new();
+
+        for clause in &clauses {
+            if let Some(t1) = classify_tier1_key(&clause.key, clause.cast) {
+                tier1.push((t1, clause.cast, clause.choices.clone()));
+            } else if let Some(t2) = classify_tier2_key(&clause.key, clause.cast) {
+                tier2.push((t2, clause.cast, clause.choices.clone()));
+            } else {
+                can_pushdown = false;
+                let known_post = is_known_post_key(&clause.key, clause.cast);
+                if !known_post {
+                    has_unknown_keys = true;
+                }
+                post.push((clause.clone(), known_post));
+            }
+        }
+
+        // Order Tier-2 cheapest-first: code tables & level concept before heavy paramId/shortName.
+        tier2.sort_by_key(|(k, _, _)| tier2_cost_rank(*k));
+
+        Self {
+            clauses,
+            can_pushdown,
+            has_unknown_keys,
+            tier1,
+            tier2,
+            post,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.clauses.is_empty()
+    }
+
+    #[inline]
+    pub fn clauses(&self) -> &[FilterClause] {
+        &self.clauses
+    }
+
+    /// Evaluate whether a resolved [`SubmessageMeta`] matches all known clauses in this predicate.
+    pub fn matches_meta(&self, meta: &SubmessageMeta) -> bool {
+        for clause in &self.clauses {
+            if let Some(val) = eval_meta_key(meta, &clause.key, clause.cast) {
+                if !clause
+                    .choices
+                    .iter()
+                    .any(|c| matches_filter_scalar(&val, c))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Thread-safe borrowed byte buffer backing for zero-copy in-memory `GribFile` instances.
@@ -164,6 +390,11 @@ impl GribFile {
     }
 
     /// Wrap a thread-safe shared byte buffer with zero copies.
+    pub fn from_shared(shared: Arc<dyn SharedBytes>) -> Self {
+        Self::from_shared_with_options(shared, false)
+    }
+
+    /// Wrap a thread-safe shared byte buffer with explicit `skip_corrupted` recovery mode.
     pub fn from_shared_with_options(shared: Arc<dyn SharedBytes>, skip_corrupted: bool) -> Self {
         let (submessages, skipped_offsets) =
             scan_bytes_with_mode(shared.as_slice(), skip_corrupted);
@@ -254,6 +485,195 @@ impl GribFile {
         &self.skipped_offsets
     }
 
+    /// Zero-copy raw GRIB2 Section 2 slice access for submessage `index` (`None` for GRIB1
+    /// where Section 2 is the Grid Description Section, or when GRIB2 has no Section 2).
+    #[inline]
+    pub fn submessage_section2_bytes(&self, index: usize) -> Option<&[u8]> {
+        let sub = self.submessages.get(index)?;
+        if sub.edition != 2 {
+            return None;
+        }
+        let data = self.submessage_bytes(index);
+        sub.sections[2].map(|s| s.slice(data))
+    }
+
+    /// Zero-copy raw local-use byte slice access for submessage `index`:
+    /// GRIB2 Section 2 or GRIB1 Section 1 local tail (`&sec1[40..]`).
+    #[inline]
+    pub fn submessage_local_bytes(&self, index: usize) -> Option<&[u8]> {
+        let sub = self.submessages.get(index)?;
+        let data = self.submessage_bytes(index);
+        if sub.edition == 2 {
+            sub.sections[2].map(|s| s.slice(data))
+        } else {
+            let sec1 = sub.sections[1]?.slice(data);
+            (sec1.len() > 40).then(|| &sec1[40..])
+        }
+    }
+
+    /// Conservative two-tier filtered metadata resolution.
+    ///
+    /// Evaluates Tier-1 raw header bytes and Tier-2 minimal concept lookups **before**
+    /// parsing Section 3 grids, formatting MD5 hex strings, reading `pv`, or constructing
+    /// full [`SubmessageMeta`] records for unmatched submessages.
+    pub fn resolve_metadata_filtered(
+        &self,
+        reg: &Registry,
+        prefer_local_concepts: bool,
+        read_pv: bool,
+        predicate: &FilterPredicate,
+    ) -> Vec<FilteredSubmessageMeta> {
+        if predicate.is_empty() {
+            return self
+                .resolve_all_meta(reg, prefer_local_concepts, read_pv)
+                .into_iter()
+                .enumerate()
+                .map(|(index, meta)| FilteredSubmessageMeta { index, meta })
+                .collect();
+        }
+
+        let needs_sec2_for_tier2 = !predicate.tier2.is_empty();
+        let matches_pushdown = |i: usize| -> bool {
+            let sub = &self.submessages[i];
+            let data = self.submessage_bytes(i);
+            let logical_offset = self.logical_msg_offset(i);
+            if !eval_tier1(data, sub, logical_offset, &predicate.tier1) {
+                return false;
+            }
+            if needs_sec2_for_tier2
+                && !eval_tier2(data, sub, reg, prefer_local_concepts, &predicate.tier2)
+            {
+                return false;
+            }
+            true
+        };
+
+        let matched_indices: Vec<usize> = if self.submessages.len() >= 256
+            && (!predicate.tier1.is_empty() || !predicate.tier2.is_empty())
+        {
+            (0..self.submessages.len())
+                .into_par_iter()
+                .filter(|&i| matches_pushdown(i))
+                .collect()
+        } else {
+            (0..self.submessages.len())
+                .filter(|&i| matches_pushdown(i))
+                .collect()
+        };
+
+        if matched_indices.is_empty() {
+            return Vec::new();
+        }
+
+        let mut grid_cache: HashMap<(u8, [u8; 16], usize), GridInfo> = HashMap::new();
+        let mut md5_hex_cache: HashMap<[u8; 16], String> = HashMap::new();
+        let mut pv_cache: HashMap<&[u8], Arc<[f64]>> = HashMap::new();
+
+        for &i in &matched_indices {
+            let sub = &self.submessages[i];
+            let data = self.submessage_bytes(i);
+            let nv = submessage_nv(data, sub);
+            grid_cache
+                .entry((sub.edition, sub.md5_grid_section, nv))
+                .or_insert_with(|| {
+                    if sub.edition == 1 {
+                        let centre = sub.sections[1]
+                            .map(|s| s.slice(data))
+                            .filter(|s| s.len() >= 5)
+                            .map(|s| s[4] as u16);
+                        sub.sections[2]
+                            .map(|s| parse_grib1_grid_with_centre(s.slice(data), centre))
+                            .unwrap_or_default()
+                    } else {
+                        let sec3 = sub.sections[3].map(|s| s.slice(data)).unwrap_or(&[]);
+                        parse_grib2_grid(sec3, nv)
+                    }
+                });
+            md5_hex_cache
+                .entry(sub.md5_grid_section)
+                .or_insert_with(|| hex_lower_16(&sub.md5_grid_section));
+            if read_pv {
+                if let Some(raw_pv) = raw_pv_slice(data, sub) {
+                    pv_cache.entry(raw_pv).or_insert_with(|| {
+                        let vec = if sub.edition == 1 {
+                            sub.sections[2]
+                                .map(|s| read_grib1_pv(s.slice(data)))
+                                .unwrap_or_default()
+                        } else {
+                            let sec4 = sub.sections[4].map(|s| s.slice(data)).unwrap_or(&[]);
+                            read_grib2_pv(sec4)
+                        };
+                        Arc::from(vec)
+                    });
+                }
+            }
+        }
+
+        let caches = MetaResolveCaches {
+            grids: &grid_cache,
+            md5_hex: &md5_hex_cache,
+            pvs: &pv_cache,
+        };
+
+        let mut resolved_items: Vec<FilteredSubmessageMeta> = if matched_indices.len() >= 64 {
+            matched_indices
+                .par_iter()
+                .map(|&i| {
+                    let sub = &self.submessages[i];
+                    let mut meta = extract_submessage_meta_cached(
+                        self.submessage_bytes(i),
+                        sub,
+                        reg,
+                        prefer_local_concepts,
+                        read_pv,
+                        Some(&caches),
+                    );
+                    meta.msg_offset = self.logical_msg_offset(i);
+                    FilteredSubmessageMeta { index: i, meta }
+                })
+                .collect()
+        } else {
+            matched_indices
+                .iter()
+                .map(|&i| {
+                    let sub = &self.submessages[i];
+                    let mut meta = extract_submessage_meta_cached(
+                        self.submessage_bytes(i),
+                        sub,
+                        reg,
+                        prefer_local_concepts,
+                        read_pv,
+                        Some(&caches),
+                    );
+                    meta.msg_offset = self.logical_msg_offset(i);
+                    FilteredSubmessageMeta { index: i, meta }
+                })
+                .collect()
+        };
+
+        if !predicate.post.is_empty() {
+            resolved_items.retain(|item| {
+                for (clause, known) in &predicate.post {
+                    if !*known {
+                        continue;
+                    }
+                    if let Some(val) = eval_meta_key(&item.meta, &clause.key, clause.cast) {
+                        if !clause
+                            .choices
+                            .iter()
+                            .any(|c| matches_filter_scalar(&val, c))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+        }
+
+        resolved_items
+    }
+
     /// Resolve full metadata for all indexed submessages, reusing cached grids, `pv`,
     /// and MD5 hex strings across Rayon workers for large files.
     pub fn resolve_all_meta(
@@ -273,8 +693,12 @@ impl GribFile {
                 .entry((sub.edition, sub.md5_grid_section, nv))
                 .or_insert_with(|| {
                     if sub.edition == 1 {
+                        let centre = sub.sections[1]
+                            .map(|s| s.slice(data))
+                            .filter(|s| s.len() >= 5)
+                            .map(|s| s[4] as u16);
                         sub.sections[2]
-                            .map(|s| parse_grib1_grid(s.slice(data)))
+                            .map(|s| parse_grib1_grid_with_centre(s.slice(data), centre))
                             .unwrap_or_default()
                     } else {
                         let sec3 = sub.sections[3].map(|s| s.slice(data)).unwrap_or(&[]);
@@ -1207,8 +1631,12 @@ impl FilterMetaCache {
         let key = (sub.edition, sub.md5_grid_section, nv);
         self.grids.entry(key).or_insert_with(|| {
             if sub.edition == 1 {
+                let centre = sub.sections[1]
+                    .map(|s| s.slice(data))
+                    .filter(|s| s.len() >= 5)
+                    .map(|s| s[4] as u16);
                 sub.sections[2]
-                    .map(|s| parse_grib1_grid(s.slice(data)))
+                    .map(|s| parse_grib1_grid_with_centre(s.slice(data), centre))
                     .unwrap_or_default()
             } else {
                 let sec3 = sub.sections[3].map(|s| s.slice(data)).unwrap_or(&[]);
@@ -1282,8 +1710,12 @@ fn raw_pv_slice<'a>(data: &'a [u8], sub: &SubmessageRef) -> Option<&'a [u8]> {
 /// Extract only [`GridInfo`] from a [`SubmessageRef`] without registry resolution or string allocations.
 pub fn extract_submessage_grid(data: &[u8], sub: &SubmessageRef) -> GridInfo {
     if sub.edition == 1 {
+        let centre = sub.sections[1]
+            .map(|s| s.slice(data))
+            .filter(|s| s.len() >= 5)
+            .map(|s| s[4] as u16);
         sub.sections[2]
-            .map(|s| parse_grib1_grid(s.slice(data)))
+            .map(|s| parse_grib1_grid_with_centre(s.slice(data), centre))
             .unwrap_or_default()
     } else {
         let nv = submessage_nv(data, sub);
@@ -1318,30 +1750,17 @@ fn extract_submessage_meta_cached<'a>(
     }
 }
 
-fn extract_grib1_meta<'a>(
-    data: &'a [u8],
-    sub: &SubmessageRef,
-    reg: &Registry,
-    prefer_local_concepts: bool,
-    read_pv: bool,
-    caches: Option<&MetaResolveCaches<'a>>,
-) -> SubmessageMeta {
-    let sec1 = sub.sections[1].map(|s| s.slice(data)).unwrap_or(&[]);
-    let sec2 = sub.sections[2].map(|s| s.slice(data));
-    let sec4 = sub.sections[4].map(|s| s.slice(data)).unwrap_or(&[]);
-
-    let table2_version = sec1[3] as i64;
-    let centre = sec1[4] as i64;
-    let generating_process_identifier = sec1[5] as i64;
-    let grid_definition = sec2.map(|s| s[5] as i64).unwrap_or(sec1[6] as i64);
-    let indicator_of_parameter = sec1[8] as i64;
+#[inline]
+fn parse_grib1_level_fields(sec1: &[u8]) -> (Option<i64>, Option<i64>, Option<i64>) {
+    if sec1.len() < 12 {
+        return (None, None, None);
+    }
     let indicator_of_type_of_level = sec1[9] as i64;
-
     let is_split_level = matches!(
         indicator_of_type_of_level,
         101 | 104 | 106 | 108 | 110 | 112 | 114 | 116 | 120 | 121 | 128 | 141
     );
-    let (level, top_level, bottom_level) = if is_split_level {
+    if is_split_level {
         let tl = if sec1[10] == 0xff {
             None
         } else {
@@ -1361,45 +1780,32 @@ fn extract_grib1_meta<'a>(
             Some(raw_lvl as i64)
         };
         (lvl, None, None)
-    };
-
-    let sub_centre = sec1[25] as i64;
-    let mut local_definition_number = None;
-    let mut mars_class = None;
-    let mut mars_type = None;
-    let mut mars_stream = None;
-    let mut number = None;
-    let mut total_number = None;
-
-    if sec1.len() > 40 && (centre == 98 || sub_centre == 98) {
-        let ldn = sec1[40] as i64;
-        local_definition_number = Some(ldn);
-        if sec1.len() >= 45 && ldn != 192 {
-            mars_class = Some(sec1[41] as i64);
-            mars_type = Some(sec1[42] as i64);
-            mars_stream = Some(u16_be(&sec1[43..45]) as i64);
-        } else if ldn == 192 && sec1.len() >= 52 {
-            mars_class = Some(sec1[46] as i64);
-            mars_type = Some(sec1[47] as i64);
-            mars_stream = Some(u16_be(&sec1[48..50]) as i64);
-        }
-
-        // Ensemble perturbation number & totalNumber in ECMWF local definitions
-        // `mars_labeling` occupies bytes 41..49 (8 bytes), so local fields start at byte 49!
-        if sec1.len() >= 51 && matches!(ldn, 1 | 2 | 14 | 17 | 18 | 26 | 30 | 32 | 36) {
-            // `local.98.26.def` has wrongPadding=1 -> same offset 49/50 for number/totalNumber
-            number = Some(sec1[49] as i64);
-            total_number = Some(sec1[50] as i64);
-        } else if sec1.len() >= 64 && matches!(ldn, 12 | 16) {
-            number = Some(u16_be(&sec1[49..51]) as i64);
-            total_number = Some(u16_be(&sec1[62..64]) as i64);
-        } else if sec1.len() >= 57 && matches!(ldn, 15 | 23) {
-            number = Some(u16_be(&sec1[49..51]) as i64);
-            if ldn == 15 {
-                total_number = Some(u16_be(&sec1[55..57]) as i64);
-            }
-        }
     }
+}
+
+fn extract_grib1_meta<'a>(
+    data: &'a [u8],
+    sub: &SubmessageRef,
+    reg: &Registry,
+    prefer_local_concepts: bool,
+    read_pv: bool,
+    caches: Option<&MetaResolveCaches<'a>>,
+) -> SubmessageMeta {
+    let sec1 = sub.sections[1].map(|s| s.slice(data)).unwrap_or(&[]);
+    let sec2 = sub.sections[2].map(|s| s.slice(data));
+    let sec4 = sub.sections[4].map(|s| s.slice(data)).unwrap_or(&[]);
+
+    let table2_version = sec1[3] as i64;
+    let centre = sec1[4] as i64;
+    let generating_process_identifier = sec1[5] as i64;
+    let grid_definition = sec2.map(|s| s[5] as i64).unwrap_or(sec1[6] as i64);
+    let indicator_of_parameter = sec1[8] as i64;
+    let indicator_of_type_of_level = sec1[9] as i64;
+    let (level, top_level, bottom_level) = parse_grib1_level_fields(sec1);
+    let sub_centre = sec1[25] as i64;
+
+    let local_hdr = scan_grib1_local_header(sec1);
+    let local = parse_grib1_local(sec1, reg);
 
     let fields = Grib1Fields {
         table2_version,
@@ -1422,10 +1828,10 @@ fn extract_grib1_meta<'a>(
         time_range_indicator: sec1[20] as i64,
         century: sec1[24] as i64,
         sub_centre,
-        local_definition_number,
-        mars_class,
-        mars_type,
-        mars_stream,
+        local_definition_number: local_hdr.local_definition_number,
+        mars_class: local_hdr.mars_class_code,
+        mars_type: local_hdr.mars_type_code,
+        mars_stream: local_hdr.mars_stream_code,
         step_units: 1,
         prefer_local_concepts,
         extra_ints: Vec::new(),
@@ -1438,7 +1844,10 @@ fn extract_grib1_meta<'a>(
         .unwrap_or(0);
     let grid = caches
         .and_then(|c| c.grids.get(&(1, sub.md5_grid_section, nv)).cloned())
-        .unwrap_or_else(|| sec2.map(parse_grib1_grid).unwrap_or_default());
+        .unwrap_or_else(|| {
+            sec2.map(|s| parse_grib1_grid_with_centre(s, Some(centre as u16)))
+                .unwrap_or_default()
+        });
     let pv = if read_pv && grid.nv > 0 {
         caches
             .and_then(|c| raw_pv_slice(data, sub).and_then(|s| c.pvs.get(s).cloned()))
@@ -1460,14 +1869,16 @@ fn extract_grib1_meta<'a>(
         drt_number: None,
         missing_value: 9999.0,
         md5_grid_section,
-        number,
-        total_number,
+        number: local_hdr.number,
+        total_number: local_hdr.total_number,
         direction_number: None,
         frequency_number: None,
         number_of_directions: None,
         number_of_frequencies: None,
         pv,
         satellite: None,
+        local,
+        specialized_pdt: None,
         msg_offset: sub.msg_offset,
         msg_len: sub.msg_len,
         sub_index: sub.sub_index,
@@ -1558,8 +1969,14 @@ fn extract_grib2_meta<'a>(
         f.type_of_processed_data = sec1[20] as i64;
     }
 
-    if let Some(s2) = sec2 {
-        parse_grib2_sec2(s2, &mut f);
+    let local = sec2
+        .and_then(|s2| parse_grib2_section2(s2, f.centre, f.sub_centre, f.production_status, reg));
+    if let Some(ref loc) = local {
+        f.mars_class = loc.mars_class_code;
+        f.mars_type = loc.mars_type_code;
+        f.mars_stream = loc.mars_stream_code;
+        f.destine_dataset = loc.destine_dataset;
+        f.generation = loc.generation;
     }
     if sec3.len() >= 14 {
         f.grid_definition_template_number = u16_be(&sec3[12..14]) as i64;
@@ -1567,12 +1984,27 @@ fn extract_grib2_meta<'a>(
 
     let mut number = None;
     let mut total_number = None;
+    let mut direction_number = None;
+    let mut frequency_number = None;
+    let mut number_of_directions = None;
+    let mut number_of_frequencies = None;
     let mut satellite = None;
+    let mut specialized_pdt = None;
+
     if sec4.len() >= 9 {
         f.nv = u16_be(&sec4[5..7]) as i64;
         let pdt = u16_be(&sec4[7..9]) as i64;
         f.product_definition_template_number = pdt;
-        parse_grib2_pdt(pdt, &sec4[9..], &mut f, &mut number, &mut total_number);
+        let parsed =
+            parse_grib2_pdt_full(pdt, &sec4[9..], sec4.len(), f.nv.max(0) as usize, &mut f);
+        number = parsed.number;
+        total_number = parsed.total_number;
+        direction_number = parsed.direction_number;
+        frequency_number = parsed.frequency_number;
+        number_of_directions = parsed.number_of_directions;
+        number_of_frequencies = parsed.number_of_frequencies;
+        specialized_pdt = parsed.specialized;
+
         if matches!(pdt, 32..=34) {
             satellite = parse_grib2_satellite_pdt(pdt, &sec4[9..]);
             if let Some(ref sat) = satellite {
@@ -1614,12 +2046,14 @@ fn extract_grib2_meta<'a>(
         md5_grid_section,
         number,
         total_number,
-        direction_number: None,
-        frequency_number: None,
-        number_of_directions: None,
-        number_of_frequencies: None,
+        direction_number,
+        frequency_number,
+        number_of_directions,
+        number_of_frequencies,
         pv,
         satellite,
+        local,
+        specialized_pdt,
         msg_offset: sub.msg_offset,
         msg_len: sub.msg_len,
         sub_index: sub.sub_index,
@@ -1640,221 +2074,1255 @@ fn parse_grib2_packing(sec5: &[u8]) -> (String, u8, Option<u16>) {
     };
     let name = match drt {
         0 => "grid_simple",
+        1 => "grid_simple_matrix",
         2 => "grid_complex",
         3 => "grid_complex_spatial_differencing",
         4 => "grid_ieee",
-        40 => "grid_jpeg",
-        41 => "grid_png",
+        40 | 40000 => "grid_jpeg",
+        41 | 40010 => "grid_png",
         42 => "grid_ccsds",
         50 => "spectral_simple",
         51 => "spectral_complex",
-        53 | 50002 => "bifourier_complex",
+        53 => "bifourier_complex",
         61 => "grid_simple_log_preprocessing",
         200 => "grid_run_length",
+        50000 => "spectral_ieee",
+        50001 | 50002 => "grid_second_order",
         _ => "unknown",
     };
     (name.to_string(), bpv, Some(drt))
 }
 
-fn parse_grib2_sec2(sec2: &[u8], f: &mut Grib2Fields) {
-    if sec2.len() <= 5 {
-        return;
-    }
-    let mut pos = 5usize;
-    let ps = f.production_status;
-    if ps == 12 || ps == 13 {
-        if pos + 4 > sec2.len() {
-            return;
-        }
-        let ver = u16_be(&sec2[pos..pos + 2]);
-        let dataset = u16_be(&sec2[pos + 2..pos + 4]);
-        f.destine_dataset = Some(dataset as i64);
-        pos += 4;
-        if dataset == 1 || dataset == 3 {
-            if pos + 10 <= sec2.len() {
-                f.generation = Some(sec2[pos + 4] as i64);
-                pos += 10;
-            }
-        } else if (dataset == 2 || dataset == 4) && ver == 2 && pos + 2 <= sec2.len() {
-            pos += 2;
-        }
-        if ver == 2 && pos + 2 <= sec2.len() {
-            pos += 2;
-        }
-    } else if matches!(ps, 4..=11 | 14..=17) {
-        if pos + 2 > sec2.len() {
-            return;
-        }
-        pos += 2;
-    }
+// ============================================================================
+// Conservative Two-Tier Predicate Pushdown (Issue #27)
+// ============================================================================
 
-    if pos + 2 > sec2.len() {
-        return;
+fn classify_tier1_key(key: &str, cast: FilterKeyCast) -> Option<Tier1Key> {
+    let (tk, is_float, is_str) = match key {
+        "edition" => (Tier1Key::Edition, false, false),
+        "subCentre" => (Tier1Key::SubCentre, false, false),
+        "dataDate" => (Tier1Key::DataDate, false, false),
+        "dataTime" => (Tier1Key::DataTime, false, false),
+        "number" => (Tier1Key::Number, false, false),
+        "totalNumber" => (Tier1Key::TotalNumber, false, false),
+        "discipline" => (Tier1Key::Discipline, false, false),
+        "parameterCategory" => (Tier1Key::ParameterCategory, false, false),
+        "parameterNumber" => (Tier1Key::ParameterNumber, false, false),
+        "table2Version" | "gribTablesVersionNo" => (Tier1Key::Table2Version, false, false),
+        "indicatorOfParameter" => (Tier1Key::IndicatorOfParameter, false, false),
+        "tablesVersion" => (Tier1Key::TablesVersion, false, false),
+        "localTablesVersion" => (Tier1Key::LocalTablesVersion, false, false),
+        "productDefinitionTemplateNumber" => {
+            (Tier1Key::ProductDefinitionTemplateNumber, false, false)
+        }
+        "typeOfFirstFixedSurface" => (Tier1Key::TypeOfFirstFixedSurface, false, false),
+        "typeOfSecondFixedSurface" => (Tier1Key::TypeOfSecondFixedSurface, false, false),
+        "level" => (Tier1Key::Level, true, false),
+        "localDefinitionNumber" => (Tier1Key::LocalDefinitionNumber, false, false),
+        "experimentVersionNumber" => (Tier1Key::ExperimentVersionNumber, false, true),
+        "constituentType" => (Tier1Key::ConstituentType, false, false),
+        "aerosolType" => (Tier1Key::AerosolType, false, false),
+        "directionNumber" => (Tier1Key::DirectionNumber, false, false),
+        "frequencyNumber" => (Tier1Key::FrequencyNumber, false, false),
+        "numberOfDirections" => (Tier1Key::NumberOfDirections, false, false),
+        "numberOfFrequencies" => (Tier1Key::NumberOfFrequencies, false, false),
+        "satelliteSeries" => (Tier1Key::SatelliteSeries, false, false),
+        "satelliteNumber" => (Tier1Key::SatelliteNumber, false, false),
+        "instrumentType" => (Tier1Key::InstrumentType, false, false),
+        "NB" | "numberOfSpectralBands" => (Tier1Key::NumberOfSpectralBands, false, false),
+        "msgOffset" => (Tier1Key::MsgOffset, false, false),
+        "msgLen" => (Tier1Key::MsgLen, false, false),
+        "subIndex" => (Tier1Key::SubIndex, false, false),
+        _ => return None,
+    };
+    if is_float && cast == FilterKeyCast::Str {
+        return None;
     }
-    let local_sec_num = u16_be(&sec2[pos..pos + 2]);
-    pos += 2;
-    if local_sec_num == 0 {
-        return;
-    }
-    let centre_for_local = if f.sub_centre == 98 { 98 } else { f.centre };
-    if centre_for_local == 98 && pos + 6 <= sec2.len() {
-        f.mars_class = Some(u16_be(&sec2[pos..pos + 2]) as i64);
-        f.mars_type = Some(u16_be(&sec2[pos + 2..pos + 4]) as i64);
-        f.mars_stream = Some(u16_be(&sec2[pos + 4..pos + 6]) as i64);
+    let _ = is_str;
+    Some(tk)
+}
+
+fn classify_tier2_key(key: &str, _cast: FilterKeyCast) -> Option<Tier2Key> {
+    match key {
+        "typeOfLevel" => Some(Tier2Key::TypeOfLevel),
+        "paramId" => Some(Tier2Key::ParamId),
+        "shortName" => Some(Tier2Key::ShortName),
+        "centre" => Some(Tier2Key::Centre),
+        "dataType" => Some(Tier2Key::DataType),
+        "stepType" => Some(Tier2Key::StepType),
+        "marsClass" => Some(Tier2Key::MarsClass),
+        "marsType" => Some(Tier2Key::MarsType),
+        "marsStream" => Some(Tier2Key::MarsStream),
+        "datasetForLocal" => Some(Tier2Key::DatasetForLocal),
+        "MTG2Switch" => Some(Tier2Key::Mtg2Switch),
+        _ => None,
     }
 }
 
-fn parse_grib2_pdt(
-    pdt: i64,
-    b: &[u8],
-    f: &mut Grib2Fields,
-    number: &mut Option<i64>,
-    total_number: &mut Option<i64>,
-) {
-    if b.len() < 2 {
-        return;
+fn tier2_cost_rank(k: Tier2Key) -> u8 {
+    match k {
+        Tier2Key::Centre
+        | Tier2Key::DataType
+        | Tier2Key::MarsClass
+        | Tier2Key::MarsType
+        | Tier2Key::MarsStream
+        | Tier2Key::DatasetForLocal => 0,
+        Tier2Key::Mtg2Switch | Tier2Key::StepType => 1,
+        Tier2Key::TypeOfLevel => 2,
+        Tier2Key::ParamId | Tier2Key::ShortName => 3,
     }
-    f.parameter_category = b[0] as i64;
-    f.parameter_number = b[1] as i64;
-    let mut pos = 2usize;
+}
 
-    match pdt {
-        40..=43 => {
-            if pos + 2 > b.len() {
-                return;
-            }
-            f.constituent_type = Some(u16_be(&b[pos..pos + 2]) as i64);
-            pos += 2;
+fn is_known_post_key(key: &str, cast: FilterKeyCast) -> bool {
+    let (known, is_float, is_list) = match key {
+        "time" | "step" | "stepUnits" | "valid_time" | "endStep" if cast == FilterKeyCast::None => {
+            return true;
         }
-        57 | 58 | 67 | 68 => {
-            if pos + 4 > b.len() {
-                return;
-            }
-            f.constituent_type = Some(u16_be(&b[pos..pos + 2]) as i64);
-            pos += 4;
-        }
-        76..=79 => {
-            if pos + 3 > b.len() {
-                return;
-            }
-            f.constituent_type = Some(u16_be(&b[pos..pos + 2]) as i64);
-            pos += 3;
-        }
-        44..=47 | 50 | 85 => {
-            if pos + 13 > b.len() {
-                return;
-            }
-            f.aerosol_type = Some(u16_be(&b[pos..pos + 2]) as i64);
-            pos += 13;
-        }
-        48 | 49 => {
-            if pos + 24 > b.len() {
-                return;
-            }
-            f.aerosol_type = Some(u16_be(&b[pos..pos + 2]) as i64);
-            pos += 24;
-        }
-        70..=73 => {
-            if pos + 4 > b.len() {
-                return;
-            }
-            pos += 4;
-        }
-        _ => {}
-    }
-
-    let ft_bytes = if pdt == 44 { 9usize } else { 11usize };
-    if pos + ft_bytes > b.len() {
-        return;
-    }
-    f.type_of_generating_process = b[pos] as i64;
-    f.background_process = b[pos + 1] as i64;
-    f.generating_process_identifier = b[pos + 2] as i64;
-    f.indicator_of_unit_of_time_range = b[pos + 6] as i64;
-    f.forecast_time = if pdt == 44 {
-        u16_be(&b[pos + 7..pos + 9]) as i64
-    } else {
-        signed4(&b[pos + 7..pos + 11])
+        "centreDescription"
+        | "name"
+        | "units"
+        | "cfName"
+        | "cfVarName"
+        | "stepUnits"
+        | "startStep"
+        | "endStep"
+        | "validityDate"
+        | "validityTime"
+        | "gridDefinitionDescription"
+        | "gridType"
+        | "packingType"
+        | "bitsPerValue"
+        | "dataRepresentationTemplateNumber"
+        | "numberOfPoints"
+        | "NV"
+        | "md5GridSection"
+        | "uvRelativeToGrid"
+        | "iScansNegatively"
+        | "jScansPositively"
+        | "jPointsAreConsecutive"
+        | "alternativeRowScanning"
+        | "Ni"
+        | "Nx"
+        | "Nj"
+        | "Ny"
+        | "N"
+        | "Nside"
+        | "orderingConvention"
+        | "gridPointPosition"
+        | "J"
+        | "pentagonalResolutionParameterJ"
+        | "K"
+        | "pentagonalResolutionParameterK"
+        | "M"
+        | "pentagonalResolutionParameterM"
+        | "Xo"
+        | "Yo"
+        | "numberOfGridUsed"
+        | "numberOfGridInReference"
+        | "uuidOfHGrid" => (true, false, false),
+        "missingValue"
+        | "latitudeOfFirstGridPointInDegrees"
+        | "latitudeOfLastGridPointInDegrees"
+        | "longitudeOfFirstGridPointInDegrees"
+        | "longitudeOfLastGridPointInDegrees"
+        | "iDirectionIncrementInDegrees"
+        | "jDirectionIncrementInDegrees"
+        | "angleOfRotationInDegrees"
+        | "latitudeOfSouthernPoleInDegrees"
+        | "longitudeOfSouthernPoleInDegrees"
+        | "LaDInDegrees"
+        | "LoVInDegrees"
+        | "Latin1InDegrees"
+        | "Latin2InDegrees"
+        | "DxInMetres"
+        | "DyInMetres"
+        | "stretchingFactor"
+        | "latitudeOfStretchingPoleInDegrees"
+        | "longitudeOfStretchingPoleInDegrees"
+        | "standardParallelInDegrees"
+        | "centralLongitudeInDegrees"
+        | "LapInDegrees"
+        | "LopInDegrees"
+        | "XpInGridLengths"
+        | "YpInGridLengths"
+        | "orientationOfTheGridInDegrees"
+        | "NrInRadiusOfEarth"
+        | "scaleFactorAtReferencePoint"
+        | "XRInMetres"
+        | "YRInMetres"
+        | "centralWavelengthInMicrometres" => (true, true, false),
+        "pl" | "pv" => (true, false, true),
+        _ => (false, false, false),
     };
-    pos += ft_bytes;
+    if !known {
+        return false;
+    }
+    if is_list && cast != FilterKeyCast::None {
+        return false;
+    }
+    if is_float && cast == FilterKeyCast::Str {
+        return false;
+    }
+    true
+}
 
-    if matches!(pdt, 32..=34) {
-        return;
+#[derive(Clone, Debug)]
+enum EvalVal<'a> {
+    Int(i64),
+    Float(f64),
+    Str(Cow<'a, str>),
+}
+
+impl<'a> EvalVal<'a> {
+    #[inline]
+    fn undef() -> Self {
+        Self::Str(Cow::Borrowed("undef"))
+    }
+}
+
+#[inline]
+fn eq_int_float(i: i64, f: f64) -> bool {
+    if !f.is_finite() || f.fract() != 0.0 {
+        return false;
+    }
+    if f < -9223372036854775808.0_f64 || f >= 9223372036854775808.0_f64 {
+        return false;
+    }
+    (f as i64) == i
+}
+
+#[inline]
+fn matches_filter_scalar(val: &EvalVal<'_>, choice: &FilterScalarValue) -> bool {
+    match (val, choice) {
+        (EvalVal::Int(a), FilterScalarValue::Int(b)) => a == b,
+        (EvalVal::Float(a), FilterScalarValue::Float(b)) => a == b,
+        (EvalVal::Int(a), FilterScalarValue::Float(b)) => eq_int_float(*a, *b),
+        (EvalVal::Float(a), FilterScalarValue::Int(b)) => eq_int_float(*b, *a),
+        (EvalVal::Str(a), FilterScalarValue::Str(b)) => a.as_ref() == b.as_str(),
+        _ => false,
+    }
+}
+
+#[inline]
+fn cast_int<'a>(v: i64, cast: FilterKeyCast) -> EvalVal<'a> {
+    match cast {
+        FilterKeyCast::None | FilterKeyCast::Int => EvalVal::Int(v),
+        FilterKeyCast::Float => EvalVal::Float(v as f64),
+        FilterKeyCast::Str => EvalVal::Str(Cow::Owned(v.to_string())),
+    }
+}
+
+#[inline]
+fn cast_opt_int<'a>(opt: Option<i64>, cast: FilterKeyCast) -> EvalVal<'a> {
+    match opt {
+        Some(v) => cast_int(v, cast),
+        None => EvalVal::undef(),
+    }
+}
+
+#[inline]
+fn cast_f64<'a>(v: f64, cast: FilterKeyCast) -> EvalVal<'a> {
+    match cast {
+        FilterKeyCast::None | FilterKeyCast::Float => EvalVal::Float(v),
+        FilterKeyCast::Int => {
+            if !v.is_finite() || v < -9223372036854775808.0_f64 || v >= 9223372036854775808.0_f64 {
+                EvalVal::undef()
+            } else {
+                EvalVal::Int(v.trunc() as i64)
+            }
+        }
+        FilterKeyCast::Str => EvalVal::undef(),
+    }
+}
+
+#[inline]
+fn cast_opt_f64<'a>(opt: Option<f64>, cast: FilterKeyCast) -> EvalVal<'a> {
+    match opt {
+        Some(v) => cast_f64(v, cast),
+        None => EvalVal::undef(),
+    }
+}
+
+#[inline]
+fn cast_str<'a>(s: &'a str, cast: FilterKeyCast) -> EvalVal<'a> {
+    match cast {
+        FilterKeyCast::None | FilterKeyCast::Str => EvalVal::Str(Cow::Borrowed(s)),
+        FilterKeyCast::Int => match s.trim().parse::<i64>() {
+            Ok(v) => EvalVal::Int(v),
+            Err(_) => EvalVal::undef(),
+        },
+        FilterKeyCast::Float => match s.trim().parse::<f64>() {
+            Ok(v) => EvalVal::Float(v),
+            Err(_) => EvalVal::undef(),
+        },
+    }
+}
+
+#[inline]
+fn cast_opt_str<'a>(opt: Option<&'a str>, cast: FilterKeyCast) -> EvalVal<'a> {
+    match opt {
+        Some(s) => cast_str(s, cast),
+        None => EvalVal::undef(),
+    }
+}
+
+#[inline]
+fn cast_str_owned<'a>(s: String, cast: FilterKeyCast) -> EvalVal<'a> {
+    match cast {
+        FilterKeyCast::None | FilterKeyCast::Str => EvalVal::Str(Cow::Owned(s)),
+        FilterKeyCast::Int => match s.trim().parse::<i64>() {
+            Ok(v) => EvalVal::Int(v),
+            Err(_) => EvalVal::undef(),
+        },
+        FilterKeyCast::Float => match s.trim().parse::<f64>() {
+            Ok(v) => EvalVal::Float(v),
+            Err(_) => EvalVal::undef(),
+        },
+    }
+}
+
+#[inline]
+fn compute_g2_level_and_punits(
+    type_first: Option<i64>,
+    scale_first: Option<i64>,
+    val_first: Option<i64>,
+    production_status: i64,
+) -> (f64, &'static str) {
+    let Some(type_first) = type_first else {
+        return (0.0, "hPa");
+    };
+    let Some(val_first) = val_first else {
+        return (0.0, "hPa");
+    };
+    let mut scale_first = scale_first;
+    let mut v = val_first as f64;
+    if let Some(mut sf) = scale_first {
+        if type_first == 109 {
+            let is_tigge = production_status == 4 || production_status == 5;
+            sf -= if is_tigge { 6 } else { 9 };
+        }
+        while sf < 0 && v != 0.0 {
+            v *= 10.0;
+            sf += 1;
+        }
+        while sf > 0 && v != 0.0 {
+            v /= 10.0;
+            sf -= 1;
+        }
+        scale_first = Some(sf);
+    }
+    let mut pressure_units = "hPa";
+    if type_first == 100 {
+        let x = (v / 100.0) as i64;
+        if scale_first == Some(0) && x == 0 {
+            pressure_units = "Pa";
+        } else {
+            v = x as f64;
+        }
+    }
+    (v, pressure_units)
+}
+
+fn eval_tier1(
+    data: &[u8],
+    sub: &SubmessageRef,
+    logical_offset: usize,
+    clauses: &[(Tier1Key, FilterKeyCast, Vec<FilterScalarValue>)],
+) -> bool {
+    if clauses.is_empty() {
+        return true;
     }
 
-    if pos + 12 > b.len() {
-        return;
+    let sec1 = sub.sections[1].map(|s| s.slice(data)).unwrap_or(&[]);
+    let sec4 = sub.sections[4].map(|s| s.slice(data)).unwrap_or(&[]);
+
+    // Lazily populated only when a Tier-1 clause actually touches PDT / local blocks.
+    let mut pdt_cache = None;
+    let mut g1_local_cache = None;
+    let mut g2_sec2_cache = None;
+
+    for (key, cast, choices) in clauses {
+        let val: EvalVal<'_> = match key {
+            Tier1Key::Edition => cast_int(i64::from(sub.edition), *cast),
+            Tier1Key::MsgOffset => cast_int(i64::try_from(logical_offset).unwrap_or(0), *cast),
+            Tier1Key::MsgLen => cast_int(i64::try_from(sub.msg_len).unwrap_or(0), *cast),
+            Tier1Key::SubIndex => cast_int(i64::from(sub.sub_index), *cast),
+            Tier1Key::SubCentre => {
+                let sc = if sub.edition == 1 {
+                    sec1.get(25).map(|&b| b as i64).unwrap_or(0)
+                } else if sec1.len() >= 21 {
+                    u16_be(&sec1[7..9]) as i64
+                } else {
+                    0
+                };
+                cast_int(sc, *cast)
+            }
+            Tier1Key::DataDate => {
+                let d = if sub.edition == 1 {
+                    if sec1.len() >= 25 {
+                        grib1_date(
+                            sec1[24] as i64,
+                            sec1[12] as i64,
+                            sec1[13] as i64,
+                            sec1[14] as i64,
+                        )
+                    } else {
+                        0
+                    }
+                } else if sec1.len() >= 21 {
+                    (u16_be(&sec1[12..14]) as i64) * 10_000
+                        + (sec1[14] as i64) * 100
+                        + (sec1[15] as i64)
+                } else {
+                    2000 * 10_000 + 101
+                };
+                cast_int(d, *cast)
+            }
+            Tier1Key::DataTime => {
+                let t = if sub.edition == 1 {
+                    if sec1.len() >= 17 {
+                        (sec1[15] as i64) * 100 + (sec1[16] as i64)
+                    } else {
+                        0
+                    }
+                } else if sec1.len() >= 21 {
+                    (sec1[16] as i64) * 100 + (sec1[17] as i64)
+                } else {
+                    0
+                };
+                cast_int(t, *cast)
+            }
+            Tier1Key::Table2Version => {
+                if sub.edition == 1 && sec1.len() >= 4 {
+                    cast_int(sec1[3] as i64, *cast)
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::IndicatorOfParameter => {
+                if sub.edition == 1 && sec1.len() >= 9 {
+                    cast_int(sec1[8] as i64, *cast)
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::Discipline => {
+                if sub.edition == 2 {
+                    cast_int(i64::from(sub.discipline), *cast)
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::TablesVersion => {
+                if sub.edition == 2 {
+                    let tv = if sec1.len() >= 21 { sec1[9] as i64 } else { 33 };
+                    cast_int(tv, *cast)
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::LocalTablesVersion => {
+                if sub.edition == 2 {
+                    let ltv = if sec1.len() >= 21 { sec1[10] as i64 } else { 0 };
+                    cast_int(ltv, *cast)
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::ProductDefinitionTemplateNumber => {
+                if sub.edition == 2 {
+                    let pdt = if sec4.len() >= 9 {
+                        u16_be(&sec4[7..9]) as i64
+                    } else {
+                        0
+                    };
+                    cast_int(pdt, *cast)
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::ParameterCategory => {
+                if sub.edition == 2 && sec4.len() >= 11 {
+                    cast_int(sec4[9] as i64, *cast)
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::ParameterNumber => {
+                if sub.edition == 2 && sec4.len() >= 11 {
+                    cast_int(sec4[10] as i64, *cast)
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::Level => {
+                let lvl = if sub.edition == 1 {
+                    let (level, top_level, _) = parse_grib1_level_fields(sec1);
+                    top_level.unwrap_or_else(|| level.unwrap_or(0)) as f64
+                } else {
+                    let t1 = *pdt_cache.get_or_insert_with(|| tier1_pdt_view(sec4));
+                    let ps = if sec1.len() >= 21 { sec1[19] as i64 } else { 0 };
+                    compute_g2_level_and_punits(
+                        t1.type_of_first_fixed_surface,
+                        t1.scale_factor_of_first_fixed_surface,
+                        t1.scaled_value_of_first_fixed_surface,
+                        ps,
+                    )
+                    .0
+                };
+                cast_f64(lvl, *cast)
+            }
+            Tier1Key::TypeOfFirstFixedSurface => {
+                if sub.edition == 2 {
+                    let t1 = *pdt_cache.get_or_insert_with(|| tier1_pdt_view(sec4));
+                    cast_opt_int(t1.type_of_first_fixed_surface, *cast)
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::TypeOfSecondFixedSurface => {
+                if sub.edition == 2 {
+                    let t1 = *pdt_cache.get_or_insert_with(|| tier1_pdt_view(sec4));
+                    cast_opt_int(t1.type_of_second_fixed_surface, *cast)
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::Number => {
+                let n = if sub.edition == 1 {
+                    g1_local_cache
+                        .get_or_insert_with(|| scan_grib1_local_header(sec1))
+                        .number
+                } else {
+                    pdt_cache.get_or_insert_with(|| tier1_pdt_view(sec4)).number
+                };
+                cast_opt_int(n, *cast)
+            }
+            Tier1Key::TotalNumber => {
+                let n = if sub.edition == 1 {
+                    g1_local_cache
+                        .get_or_insert_with(|| scan_grib1_local_header(sec1))
+                        .total_number
+                } else {
+                    pdt_cache
+                        .get_or_insert_with(|| tier1_pdt_view(sec4))
+                        .total_number
+                };
+                cast_opt_int(n, *cast)
+            }
+            Tier1Key::LocalDefinitionNumber => {
+                let ldn = if sub.edition == 1 {
+                    g1_local_cache
+                        .get_or_insert_with(|| scan_grib1_local_header(sec1))
+                        .local_definition_number
+                } else {
+                    let s2h = *g2_sec2_cache.get_or_insert_with(|| {
+                        let sec2 = sub.sections[2].map(|s| s.slice(data));
+                        let (c, sc, ps) = if sec1.len() >= 21 {
+                            (
+                                u16_be(&sec1[5..7]) as i64,
+                                u16_be(&sec1[7..9]) as i64,
+                                sec1[19] as i64,
+                            )
+                        } else {
+                            (0, 0, 0)
+                        };
+                        sec2.map(|s| scan_grib2_sec2_header(s, c, sc, ps))
+                            .unwrap_or_default()
+                    });
+                    s2h.local_definition_number
+                };
+                cast_opt_int(ldn, *cast)
+            }
+            Tier1Key::ExperimentVersionNumber => {
+                let ev_bytes = if sub.edition == 1 {
+                    g1_local_cache
+                        .get_or_insert_with(|| scan_grib1_local_header(sec1))
+                        .expver_bytes
+                } else {
+                    let s2h = *g2_sec2_cache.get_or_insert_with(|| {
+                        let sec2 = sub.sections[2].map(|s| s.slice(data));
+                        let (c, sc, ps) = if sec1.len() >= 21 {
+                            (
+                                u16_be(&sec1[5..7]) as i64,
+                                u16_be(&sec1[7..9]) as i64,
+                                sec1[19] as i64,
+                            )
+                        } else {
+                            (0, 0, 0)
+                        };
+                        sec2.map(|s| scan_grib2_sec2_header(s, c, sc, ps))
+                            .unwrap_or_default()
+                    });
+                    s2h.expver_bytes
+                };
+                match ev_bytes.and_then(|b| parse_expver_bytes(&b)) {
+                    Some(s) => cast_str_owned(s, *cast),
+                    None => EvalVal::undef(),
+                }
+            }
+            Tier1Key::ConstituentType => {
+                if sub.edition == 2 {
+                    cast_opt_int(
+                        pdt_cache
+                            .get_or_insert_with(|| tier1_pdt_view(sec4))
+                            .constituent_type,
+                        *cast,
+                    )
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::AerosolType => {
+                if sub.edition == 2 {
+                    cast_opt_int(
+                        pdt_cache
+                            .get_or_insert_with(|| tier1_pdt_view(sec4))
+                            .aerosol_type,
+                        *cast,
+                    )
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::DirectionNumber => {
+                if sub.edition == 2 {
+                    cast_opt_int(
+                        pdt_cache
+                            .get_or_insert_with(|| tier1_pdt_view(sec4))
+                            .direction_number,
+                        *cast,
+                    )
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::FrequencyNumber => {
+                if sub.edition == 2 {
+                    cast_opt_int(
+                        pdt_cache
+                            .get_or_insert_with(|| tier1_pdt_view(sec4))
+                            .frequency_number,
+                        *cast,
+                    )
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::NumberOfDirections => {
+                if sub.edition == 2 {
+                    cast_opt_int(
+                        pdt_cache
+                            .get_or_insert_with(|| tier1_pdt_view(sec4))
+                            .number_of_directions,
+                        *cast,
+                    )
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::NumberOfFrequencies => {
+                if sub.edition == 2 {
+                    cast_opt_int(
+                        pdt_cache
+                            .get_or_insert_with(|| tier1_pdt_view(sec4))
+                            .number_of_frequencies,
+                        *cast,
+                    )
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::SatelliteSeries => {
+                if sub.edition == 2 {
+                    cast_opt_int(
+                        pdt_cache
+                            .get_or_insert_with(|| tier1_pdt_view(sec4))
+                            .satellite_series,
+                        *cast,
+                    )
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::SatelliteNumber => {
+                if sub.edition == 2 {
+                    cast_opt_int(
+                        pdt_cache
+                            .get_or_insert_with(|| tier1_pdt_view(sec4))
+                            .satellite_number,
+                        *cast,
+                    )
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::InstrumentType => {
+                if sub.edition == 2 {
+                    cast_opt_int(
+                        pdt_cache
+                            .get_or_insert_with(|| tier1_pdt_view(sec4))
+                            .instrument_type,
+                        *cast,
+                    )
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::NumberOfSpectralBands => {
+                if sub.edition == 2 {
+                    cast_opt_int(
+                        pdt_cache.get_or_insert_with(|| tier1_pdt_view(sec4)).nb,
+                        *cast,
+                    )
+                } else {
+                    EvalVal::undef()
+                }
+            }
+        };
+
+        if !choices.iter().any(|c| matches_filter_scalar(&val, c)) {
+            return false;
+        }
     }
-    let t1 = b[pos] as i64;
-    f.type_of_first_fixed_surface = if t1 == 255 { None } else { Some(t1) };
-    f.scale_factor_of_first_fixed_surface = signed1_opt(b[pos + 1]);
-    f.scaled_value_of_first_fixed_surface = u32_opt(&b[pos + 2..pos + 6]);
+    true
+}
 
-    let t2 = b[pos + 6] as i64;
-    f.type_of_second_fixed_surface = Some(t2);
-    f.scale_factor_of_second_fixed_surface = signed1_opt(b[pos + 7]);
-    f.scaled_value_of_second_fixed_surface = u32_opt(&b[pos + 8..pos + 12]);
-    pos += 12;
+#[inline]
+fn tier1_pdt_view(sec4: &[u8]) -> crate::pdt_ext::PdtTier1Fields {
+    if sec4.len() < 9 {
+        return crate::pdt_ext::PdtTier1Fields::default();
+    }
+    let nv = u16_be(&sec4[5..7]) as usize;
+    let pdt = u16_be(&sec4[7..9]) as i64;
+    extract_grib2_pdt_tier1(pdt, &sec4[9..], sec4.len(), nv)
+}
 
-    match pdt {
-        1 | 11 | 41 | 43 | 45 | 47 | 54 | 58 | 59 | 63 | 68 | 71 | 73 | 77 | 79 | 85 => {
-            if pos + 3 <= b.len() {
-                *number = Some(b[pos + 1] as i64);
-                *total_number = Some(b[pos + 2] as i64);
-                pos += 3;
-            }
+// ============================================================================
+// Tier-2 Minimal Concept Rejection (Zero Section 3 Grid / PV / MD5 Parsing)
+// ============================================================================
+
+fn compute_dataset_for_local_tier2(f: &Grib2Fields) -> &'static str {
+    if f.production_status == 12 || f.production_status == 13 {
+        if f.generation == Some(1) {
+            return "destinegen1";
         }
-        2 | 12 => {
-            if pos + 2 <= b.len() {
-                f.derived_forecast = Some(b[pos] as i64);
-                *total_number = Some(b[pos + 1] as i64);
-                pos += 2;
-            }
-        }
-        5 | 9 => {
-            if pos + 13 <= b.len() {
-                f.probability_type = Some(b[pos + 2] as i64);
-                f.scale_factor_of_lower_limit = signed1_opt(b[pos + 3]);
-                f.scaled_value_of_lower_limit = signed4_opt(&b[pos + 4..pos + 8]);
-                f.scale_factor_of_upper_limit = signed1_opt(b[pos + 8]);
-                f.scaled_value_of_upper_limit = signed4_opt(&b[pos + 9..pos + 13]);
-                pos += 13;
-            }
-        }
-        6 | 10 => {
-            if pos < b.len() {
-                f.percentile_value = Some(b[pos] as i64);
-                pos += 1;
-            }
-        }
+        return "destine";
+    }
+    match f.production_status {
+        4 | 5 => return "tigge",
+        6 | 7 => return "s2s",
+        8..=11 => return "uerra",
+        14 | 15 => return "lcgcr",
+        16 | 17 => return "wpmip",
         _ => {}
     }
+    match f.mars_class {
+        Some(50) => "cerise",
+        Some(40) => "era6",
+        Some(35 | 38) => "hydro_legacy",
+        Some(42 | 43 | 48 | 49) => "hydro",
+        Some(39) => "fire",
+        Some(3 | 5 | 14 | 21..=24 | 30 | 33) => "era",
+        Some(53) => "nextgems",
+        _ => "unknown",
+    }
+}
 
-    if gribx_registry::dispatch::is_statistical_pdt(pdt) && pos + 12 <= b.len() {
-        let ey = u16_be(&b[pos..pos + 2]) as i64;
-        let em = b[pos + 2] as i64;
-        let ed = b[pos + 3] as i64;
-        let eh = b[pos + 4] as i64;
-        let emin = b[pos + 5] as i64;
-        let esec = b[pos + 6] as i64;
-        f.end_of_overall_time_interval = Some((ey, em, ed, eh, emin, esec));
-        let nr = b[pos + 7] as usize;
-        pos += 12;
-        for _ in 0..nr {
-            if pos + 12 > b.len() {
-                break;
+fn eval_tier2(
+    data: &[u8],
+    sub: &SubmessageRef,
+    reg: &Registry,
+    prefer_local_concepts: bool,
+    clauses: &[(Tier2Key, FilterKeyCast, Vec<FilterScalarValue>)],
+) -> bool {
+    if clauses.is_empty() {
+        return true;
+    }
+    let sec1 = sub.sections[1].map(|s| s.slice(data)).unwrap_or(&[]);
+    let sec2 = sub.sections[2].map(|s| s.slice(data));
+    let sec4 = sub.sections[4].map(|s| s.slice(data)).unwrap_or(&[]);
+
+    let needs_full_concept = clauses.iter().any(|(k, _, _)| {
+        matches!(
+            k,
+            Tier2Key::TypeOfLevel
+                | Tier2Key::ParamId
+                | Tier2Key::ShortName
+                | Tier2Key::StepType
+                | Tier2Key::Mtg2Switch
+        )
+    });
+
+    if sub.edition == 1 {
+        let centre = sec1.get(4).map(|&b| b as i64).unwrap_or(0);
+        let sub_centre = sec1.get(25).map(|&b| b as i64).unwrap_or(0);
+        let local_hdr = scan_grib1_local_header(sec1);
+        let mut resolved_opt: Option<ResolvedMetadata> = None;
+
+        if needs_full_concept {
+            let table2_version = sec1[3] as i64;
+            let grid_definition = sec2.map(|s| s[5] as i64).unwrap_or(sec1[6] as i64);
+            let (level, top_level, bottom_level) = parse_grib1_level_fields(sec1);
+            let fields = Grib1Fields {
+                table2_version,
+                centre,
+                generating_process_identifier: sec1[5] as i64,
+                grid_definition,
+                indicator_of_parameter: sec1[8] as i64,
+                indicator_of_type_of_level: sec1[9] as i64,
+                level,
+                top_level,
+                bottom_level,
+                year_of_century: sec1[12] as i64,
+                month: sec1[13] as i64,
+                day: sec1[14] as i64,
+                hour: sec1[15] as i64,
+                minute: sec1[16] as i64,
+                unit_of_time_range: sec1[17] as i64,
+                p1: sec1[18] as i64,
+                p2: sec1[19] as i64,
+                time_range_indicator: sec1[20] as i64,
+                century: sec1[24] as i64,
+                sub_centre,
+                local_definition_number: local_hdr.local_definition_number,
+                mars_class: local_hdr.mars_class_code,
+                mars_type: local_hdr.mars_type_code,
+                mars_stream: local_hdr.mars_stream_code,
+                step_units: 1,
+                prefer_local_concepts,
+                extra_ints: Vec::new(),
+            };
+            resolved_opt = Some(resolve_grib1(reg, &fields));
+        }
+
+        for (key, cast, choices) in clauses {
+            let val: EvalVal<'_> = match key {
+                Tier2Key::Centre => cast_str(reg.centre(1, centre).0, *cast),
+                Tier2Key::DataType => {
+                    let dt = local_hdr
+                        .mars_type_code
+                        .and_then(|mt| reg.mars_type(mt))
+                        .unwrap_or("an");
+                    cast_str(dt, *cast)
+                }
+                Tier2Key::MarsClass => eval_mars_code_val(
+                    local_hdr.mars_class_code,
+                    local_hdr.mars_class_code.and_then(|c| reg.mars_class(c)),
+                    *cast,
+                ),
+                Tier2Key::MarsType => eval_mars_code_val(
+                    local_hdr.mars_type_code,
+                    local_hdr.mars_type_code.and_then(|c| reg.mars_type(c)),
+                    *cast,
+                ),
+                Tier2Key::MarsStream => eval_mars_code_val(
+                    local_hdr.mars_stream_code,
+                    local_hdr.mars_stream_code.and_then(|c| reg.mars_stream(c)),
+                    *cast,
+                ),
+                Tier2Key::DatasetForLocal => cast_str("unknown", *cast),
+                Tier2Key::Mtg2Switch => cast_int(-1, *cast),
+                Tier2Key::StepType => cast_str(&resolved_opt.as_ref().unwrap().step_type, *cast),
+                Tier2Key::TypeOfLevel => {
+                    cast_str(&resolved_opt.as_ref().unwrap().type_of_level, *cast)
+                }
+                Tier2Key::ParamId => cast_int(resolved_opt.as_ref().unwrap().param_id, *cast),
+                Tier2Key::ShortName => cast_str(&resolved_opt.as_ref().unwrap().short_name, *cast),
+            };
+            if !choices.iter().any(|c| matches_filter_scalar(&val, c)) {
+                return false;
             }
-            f.time_ranges.push(Grib2TimeRangeSpec {
-                type_of_statistical_processing: b[pos] as i64,
-                type_of_time_increment: b[pos + 1] as i64,
-                indicator_of_unit_for_time_range: b[pos + 2] as i64,
-                length_of_time_range: u32_be(&b[pos + 3..pos + 7]) as i64,
-                indicator_of_unit_for_time_increment: b[pos + 7] as i64,
-                time_increment: u32_be(&b[pos + 8..pos + 12]) as i64,
-            });
-            pos += 12;
+        }
+        return true;
+    }
+
+    // GRIB2 Tier-2: zero Section 3 grid parsing (reads only 2 bytes of Sec 3 if present).
+    let mut f = Grib2Fields::default();
+    f.discipline = sub.discipline as i64;
+    f.prefer_local_concepts = prefer_local_concepts;
+    if sec1.len() >= 21 {
+        f.centre = u16_be(&sec1[5..7]) as i64;
+        f.sub_centre = u16_be(&sec1[7..9]) as i64;
+        f.tables_version = sec1[9] as i64;
+        f.local_tables_version = sec1[10] as i64;
+        f.year = u16_be(&sec1[12..14]) as i64;
+        f.month = sec1[14] as i64;
+        f.day = sec1[15] as i64;
+        f.hour = sec1[16] as i64;
+        f.minute = sec1[17] as i64;
+        f.second = sec1[18] as i64;
+        f.production_status = sec1[19] as i64;
+        f.type_of_processed_data = sec1[20] as i64;
+    }
+    if let Some(s2) = sec2 {
+        let s2h = scan_grib2_sec2_header(s2, f.centre, f.sub_centre, f.production_status);
+        f.mars_class = s2h.mars_class_code;
+        f.mars_type = s2h.mars_type_code;
+        f.mars_stream = s2h.mars_stream_code;
+        f.destine_dataset = s2h.destine_dataset;
+        f.generation = s2h.generation;
+    }
+
+    let resolved_opt: Option<ResolvedMetadata> = if needs_full_concept {
+        if let Some(sec3_span) = sub.sections[3] {
+            let sec3 = sec3_span.slice(data);
+            if sec3.len() >= 14 {
+                f.grid_definition_template_number = u16_be(&sec3[12..14]) as i64;
+            }
+        }
+        if sec4.len() >= 9 {
+            f.nv = u16_be(&sec4[5..7]) as i64;
+            let pdt = u16_be(&sec4[7..9]) as i64;
+            f.product_definition_template_number = pdt;
+            let _ = parse_grib2_pdt_full(pdt, &sec4[9..], sec4.len(), f.nv.max(0) as usize, &mut f);
+        }
+        Some(resolve_grib2(reg, &f))
+    } else {
+        None
+    };
+
+    for (key, cast, choices) in clauses {
+        let val: EvalVal<'_> = match key {
+            Tier2Key::Centre => cast_str(reg.centre(2, f.centre).0, *cast),
+            Tier2Key::DataType => {
+                let dt = f
+                    .mars_type
+                    .and_then(|mt| reg.mars_type(mt))
+                    .or_else(|| reg.grib2_data_type(f.type_of_processed_data))
+                    .unwrap_or("missing");
+                cast_str(dt, *cast)
+            }
+            Tier2Key::MarsClass => eval_mars_code_val(
+                f.mars_class,
+                f.mars_class.and_then(|c| reg.mars_class(c)),
+                *cast,
+            ),
+            Tier2Key::MarsType => eval_mars_code_val(
+                f.mars_type,
+                f.mars_type.and_then(|c| reg.mars_type(c)),
+                *cast,
+            ),
+            Tier2Key::MarsStream => eval_mars_code_val(
+                f.mars_stream,
+                f.mars_stream.and_then(|c| reg.mars_stream(c)),
+                *cast,
+            ),
+            Tier2Key::DatasetForLocal => cast_str(compute_dataset_for_local_tier2(&f), *cast),
+            Tier2Key::Mtg2Switch => cast_int(resolved_opt.as_ref().unwrap().mtg2_switch, *cast),
+            Tier2Key::StepType => cast_str(&resolved_opt.as_ref().unwrap().step_type, *cast),
+            Tier2Key::TypeOfLevel => cast_str(&resolved_opt.as_ref().unwrap().type_of_level, *cast),
+            Tier2Key::ParamId => cast_int(resolved_opt.as_ref().unwrap().param_id, *cast),
+            Tier2Key::ShortName => cast_str(&resolved_opt.as_ref().unwrap().short_name, *cast),
+        };
+        if !choices.iter().any(|c| matches_filter_scalar(&val, c)) {
+            return false;
         }
     }
+    true
+}
+
+#[inline]
+fn eval_mars_code_val<'a>(
+    code: Option<i64>,
+    abbrev: Option<&'a str>,
+    cast: FilterKeyCast,
+) -> EvalVal<'a> {
+    match (code, abbrev) {
+        (None, _) => EvalVal::undef(),
+        (Some(c), Some(s)) => match cast {
+            FilterKeyCast::Int => EvalVal::Int(c),
+            FilterKeyCast::Float => EvalVal::Float(c as f64),
+            FilterKeyCast::None | FilterKeyCast::Str => EvalVal::Str(Cow::Borrowed(s)),
+        },
+        (Some(c), None) => cast_int(c, cast),
+    }
+}
+
+#[inline]
+fn is_leap_year_post(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+#[inline]
+fn days_in_month_post(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year_post(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn from_grib_date_time_post(date: i64, time: i64) -> Option<i64> {
+    if date <= 0 || time < 0 {
+        return None;
+    }
+    let hour = time / 100;
+    let minute = time % 100;
+    let year = date / 10000;
+    let month = (date / 100) % 100;
+    let day = date % 100;
+    if !(1..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month_post(year, month)).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+    {
+        return None;
+    }
+    Some(
+        gribx_registry::time::days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60,
+    )
+}
+
+#[inline]
+fn step_unit_to_seconds_post(step_unit: i64) -> Option<i64> {
+    match step_unit {
+        0 => Some(60),
+        1 => Some(3600),
+        2 => Some(86400),
+        10 => Some(10800),
+        11 => Some(21600),
+        12 => Some(43200),
+        13 => Some(1),
+        14 => Some(900),
+        15 => Some(1800),
+        _ => None,
+    }
+}
+
+fn from_grib_step_post(step: &StepValue, step_unit: i64) -> Option<f64> {
+    match step {
+        StepValue::Int(raw) => {
+            let to_sec = step_unit_to_seconds_post(step_unit)?;
+            Some((*raw as i128 * i128::from(to_sec)) as f64 / 3600.0)
+        }
+        StepValue::Text(s) => {
+            let mut text = s.trim();
+            if text.is_empty() || text == "unavailable" {
+                return None;
+            }
+            if let Some(first_ch) = text.chars().next() {
+                let rest = &text[first_ch.len_utf8()..];
+                if let Some(pos) = rest.rfind('-') {
+                    text = &rest[pos + 1..];
+                }
+            }
+            let last = text.chars().last()?;
+            let suffix_sec = match last {
+                's' => Some(1.0_f64),
+                'm' => Some(60.0_f64),
+                'h' => Some(3600.0_f64),
+                'D' | 'd' => Some(86400.0_f64),
+                _ => None,
+            };
+            if let Some(unit_sec) = suffix_sec {
+                let num: f64 = text[..text.len() - last.len_utf8()].trim().parse().ok()?;
+                return num.is_finite().then_some(num * unit_sec / 3600.0);
+            }
+            let to_sec = step_unit_to_seconds_post(step_unit)?;
+            let num: i128 = text.trim().parse().ok()?;
+            Some((num * i128::from(to_sec)) as f64 / 3600.0)
+        }
+        StepValue::Unavailable => None,
+    }
+}
+
+fn eval_step_value_post<'a>(step: &'a StepValue, cast: FilterKeyCast) -> EvalVal<'a> {
+    match step {
+        StepValue::Int(v) => cast_int(*v, cast),
+        StepValue::Text(s) => cast_str(s, cast),
+        StepValue::Unavailable => match cast {
+            FilterKeyCast::None | FilterKeyCast::Str => EvalVal::Str(Cow::Borrowed("unavailable")),
+            FilterKeyCast::Int | FilterKeyCast::Float => EvalVal::undef(),
+        },
+    }
+}
+
+fn eval_meta_key<'a>(
+    meta: &'a SubmessageMeta,
+    key: &str,
+    cast: FilterKeyCast,
+) -> Option<EvalVal<'a>> {
+    let m = &meta.resolved;
+    let g = &meta.grid;
+    if cast == FilterKeyCast::None {
+        match key {
+            "time" => {
+                return Some(match from_grib_date_time_post(m.data_date, m.data_time) {
+                    Some(v) => EvalVal::Int(v),
+                    None => EvalVal::undef(),
+                });
+            }
+            "step" | "endStep" => {
+                return Some(match from_grib_step_post(&m.end_step, m.step_units) {
+                    Some(v) => EvalVal::Float(v),
+                    None => EvalVal::undef(),
+                });
+            }
+            "stepUnits" => return Some(EvalVal::Int(1)),
+            "valid_time" => {
+                return Some(
+                    match from_grib_date_time_post(m.validity_date, m.validity_time) {
+                        Some(v) => EvalVal::Int(v),
+                        None => EvalVal::undef(),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let v = match key {
+        "edition" => cast_int(i64::from(m.edition), cast),
+        "centre" => cast_str(&m.centre, cast),
+        "centreDescription" => cast_str(&m.centre_description, cast),
+        "subCentre" => cast_int(m.sub_centre, cast),
+        "paramId" => cast_int(m.param_id, cast),
+        "shortName" => cast_str(&m.short_name, cast),
+        "name" => cast_str(&m.name, cast),
+        "units" => cast_str(&m.units, cast),
+        "cfName" => cast_str(&m.cf_name, cast),
+        "cfVarName" => cast_str(&m.cf_var_name, cast),
+        "typeOfLevel" => cast_str(&m.type_of_level, cast),
+        "level" => {
+            if cast == FilterKeyCast::Str {
+                return None;
+            }
+            cast_f64(m.level, cast)
+        }
+        "stepUnits" => cast_int(m.step_units, cast),
+        "stepType" => cast_str(&m.step_type, cast),
+        "dataDate" => cast_int(m.data_date, cast),
+        "dataTime" => cast_int(m.data_time, cast),
+        "startStep" => eval_step_value_post(&m.start_step, cast),
+        "endStep" => eval_step_value_post(&m.end_step, cast),
+        "validityDate" => cast_int(m.validity_date, cast),
+        "validityTime" => cast_int(m.validity_time, cast),
+        "dataType" => cast_str(&m.data_type, cast),
+        "gridDefinitionDescription" => cast_str(&m.grid_definition_description, cast),
+        "MTG2Switch" => cast_int(m.mtg2_switch, cast),
+        "datasetForLocal" => cast_str(&m.dataset_for_local, cast),
+        "gridType" => cast_str(&g.grid_type, cast),
+        "packingType" => cast_str(&meta.packing_type, cast),
+        "bitsPerValue" => cast_int(i64::from(meta.bits_per_value), cast),
+        "dataRepresentationTemplateNumber" => cast_opt_int(meta.drt_number.map(i64::from), cast),
+        "numberOfPoints" => cast_int(i64::try_from(g.number_of_points).unwrap_or(0), cast),
+        "missingValue" => {
+            if cast == FilterKeyCast::Str {
+                return None;
+            }
+            cast_f64(meta.missing_value, cast)
+        }
+        "NV" => cast_int(i64::try_from(g.nv).unwrap_or(0), cast),
+        "md5GridSection" => cast_str(&meta.md5_grid_section, cast),
+        "uvRelativeToGrid" => cast_int(g.uv_relative_to_grid, cast),
+        "iScansNegatively" => cast_int(i64::from(g.i_scans_negatively), cast),
+        "jScansPositively" => cast_int(i64::from(g.j_scans_positively), cast),
+        "jPointsAreConsecutive" => cast_int(i64::from(g.j_points_are_consecutive), cast),
+        "alternativeRowScanning" => cast_int(i64::from(g.alternative_row_scanning), cast),
+        "msgOffset" => cast_int(i64::try_from(meta.msg_offset).unwrap_or(0), cast),
+        "msgLen" => cast_int(i64::try_from(meta.msg_len).unwrap_or(0), cast),
+        "subIndex" => cast_int(i64::from(meta.sub_index), cast),
+        "Ni" | "Nx" => cast_opt_int(g.ni.map(i64::from), cast),
+        "Nj" | "Ny" => cast_opt_int(g.nj.map(i64::from), cast),
+        "N" => cast_opt_int(g.n.map(i64::from), cast),
+        "Nside" => cast_opt_int(
+            if g.grid_type == "healpix" {
+                g.n.map(i64::from)
+            } else {
+                None
+            },
+            cast,
+        ),
+        "orderingConvention" => cast_opt_str(g.ordering_convention.as_deref(), cast),
+        "gridPointPosition" => cast_opt_int(g.grid_point_position.map(i64::from), cast),
+        "J" | "pentagonalResolutionParameterJ" => cast_opt_int(g.j_param.map(i64::from), cast),
+        "K" | "pentagonalResolutionParameterK" => cast_opt_int(g.k_param.map(i64::from), cast),
+        "M" | "pentagonalResolutionParameterM" => cast_opt_int(g.m_param.map(i64::from), cast),
+        "number" => cast_opt_int(meta.number, cast),
+        "totalNumber" => cast_opt_int(meta.total_number, cast),
+        "directionNumber" => cast_opt_int(meta.direction_number, cast),
+        "frequencyNumber" => cast_opt_int(meta.frequency_number, cast),
+        "numberOfDirections" => cast_opt_int(meta.number_of_directions, cast),
+        "numberOfFrequencies" => cast_opt_int(meta.number_of_frequencies, cast),
+        "satelliteSeries" => cast_opt_int(
+            meta.satellite
+                .as_ref()
+                .and_then(|s| s.satellite_series)
+                .map(i64::from),
+            cast,
+        ),
+        "satelliteNumber" => cast_opt_int(
+            meta.satellite
+                .as_ref()
+                .and_then(|s| s.satellite_number)
+                .map(i64::from),
+            cast,
+        ),
+        "instrumentType" => cast_opt_int(
+            meta.satellite
+                .as_ref()
+                .and_then(|s| s.instrument_type)
+                .map(i64::from),
+            cast,
+        ),
+        "NB" | "numberOfSpectralBands" => {
+            cast_opt_int(meta.satellite.as_ref().map(|s| i64::from(s.nb)), cast)
+        }
+        "localDefinitionNumber" => cast_opt_int(
+            meta.local.as_ref().and_then(|l| l.local_definition_number),
+            cast,
+        ),
+        "marsClass" => match meta.local.as_ref() {
+            Some(l) => eval_mars_code_val(l.mars_class_code, l.mars_class.as_deref(), cast),
+            None => EvalVal::undef(),
+        },
+        "marsType" => match meta.local.as_ref() {
+            Some(l) => eval_mars_code_val(l.mars_type_code, l.mars_type.as_deref(), cast),
+            None => EvalVal::undef(),
+        },
+        "marsStream" => match meta.local.as_ref() {
+            Some(l) => eval_mars_code_val(l.mars_stream_code, l.mars_stream.as_deref(), cast),
+            None => EvalVal::undef(),
+        },
+        "experimentVersionNumber" => cast_opt_str(
+            meta.local
+                .as_ref()
+                .and_then(|l| l.experiment_version_number.as_deref()),
+            cast,
+        ),
+        "latitudeOfFirstGridPointInDegrees" => cast_opt_f64(g.lat_first, cast),
+        "latitudeOfLastGridPointInDegrees" => cast_opt_f64(g.lat_last, cast),
+        "longitudeOfFirstGridPointInDegrees" => cast_opt_f64(g.lon_first, cast),
+        "longitudeOfLastGridPointInDegrees" => cast_opt_f64(g.lon_last, cast),
+        "iDirectionIncrementInDegrees" => cast_opt_f64(g.di, cast),
+        "jDirectionIncrementInDegrees" => cast_opt_f64(g.dj, cast),
+        "angleOfRotationInDegrees" => cast_opt_f64(g.angle_of_rotation, cast),
+        "latitudeOfSouthernPoleInDegrees" => cast_opt_f64(g.lat_south_pole, cast),
+        "longitudeOfSouthernPoleInDegrees" => cast_opt_f64(g.lon_south_pole, cast),
+        "LaDInDegrees" => cast_opt_f64(g.lad, cast),
+        "LoVInDegrees" => cast_opt_f64(g.lov, cast),
+        "Latin1InDegrees" => cast_opt_f64(g.latin1, cast),
+        "Latin2InDegrees" => cast_opt_f64(g.latin2, cast),
+        "DxInMetres" => cast_opt_f64(g.dx_metres, cast),
+        "DyInMetres" => cast_opt_f64(g.dy_metres, cast),
+        "centralWavelengthInMicrometres" => cast_opt_f64(
+            meta.satellite
+                .as_ref()
+                .and_then(|s| s.central_wavelength_um),
+            cast,
+        ),
+        _ => return None,
+    };
+    Some(v)
 }
 
 #[cfg(test)]
@@ -2257,5 +3725,355 @@ mod tests {
             let _ = multi_gf.as_bytes();
         }));
         assert!(panicked.is_err());
+    }
+
+    fn make_grib2_rich_msg(
+        cat: u8,
+        num: u8,
+        level_pa: u32,
+        ens_number: Option<u8>,
+        date: (u16, u8, u8),
+        hour: u8,
+        step_hours: i32,
+        mars: Option<(u16, u16, u16, &[u8; 4])>,
+        corrupt_sec3: bool,
+    ) -> Vec<u8> {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(b"GRIB\0\0\0\x02");
+        let len_pos = msg.len();
+        msg.extend_from_slice(&0u64.to_be_bytes());
+
+        let mut s1 = vec![0u8; 21];
+        s1[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s1[4] = 1;
+        s1[5..7].copy_from_slice(&98u16.to_be_bytes());
+        s1[9] = 35;
+        s1[12..14].copy_from_slice(&date.0.to_be_bytes());
+        s1[14] = date.1;
+        s1[15] = date.2;
+        s1[16] = hour;
+        msg.extend_from_slice(&s1);
+
+        if let Some((mc, mt, ms, expver)) = mars {
+            let mut s2 = vec![0u8; 17];
+            s2[0..4].copy_from_slice(&17u32.to_be_bytes());
+            s2[4] = 2;
+            s2[5..7].copy_from_slice(&1u16.to_be_bytes()); // ldn=1
+            s2[7..9].copy_from_slice(&mc.to_be_bytes());
+            s2[9..11].copy_from_slice(&mt.to_be_bytes());
+            s2[11..13].copy_from_slice(&ms.to_be_bytes());
+            s2[13..17].copy_from_slice(expver);
+            msg.extend_from_slice(&s2);
+        }
+
+        let mut s3 = make_grib2_sec3_ll();
+        if corrupt_sec3 {
+            // Put an invalid/exotic grid template number (65530) with short len that would yield unknown grid
+            s3[12..14].copy_from_slice(&65530u16.to_be_bytes());
+        }
+        msg.extend_from_slice(&s3);
+
+        let (pdt, s4_len) = if ens_number.is_some() {
+            (1u16, 37usize)
+        } else {
+            (0u16, 34usize)
+        };
+        let mut s4 = vec![0u8; s4_len];
+        s4[0..4].copy_from_slice(&(s4_len as u32).to_be_bytes());
+        s4[4] = 4;
+        s4[7..9].copy_from_slice(&pdt.to_be_bytes());
+        s4[9] = cat;
+        s4[10] = num;
+        s4[11] = 1;
+        s4[17] = 1; // hours
+        s4[18..22].copy_from_slice(&step_hours.to_be_bytes());
+        s4[22] = 100; // isobaricInPa -> hPa
+        s4[24..28].copy_from_slice(&level_pa.to_be_bytes());
+        s4[28] = 255;
+        if let Some(n) = ens_number {
+            s4[34] = 3;
+            s4[35] = n;
+            s4[36] = 50;
+        }
+        msg.extend_from_slice(&s4);
+
+        let mut s5 = vec![0u8; 12];
+        s5[0..4].copy_from_slice(&12u32.to_be_bytes());
+        s5[4] = 5;
+        s5[5..9].copy_from_slice(&4u32.to_be_bytes());
+        s5[9..11].copy_from_slice(&4u16.to_be_bytes());
+        s5[11] = 2;
+        msg.extend_from_slice(&s5);
+
+        msg.extend_from_slice(&[0, 0, 0, 6, 6, 255]);
+        msg.extend_from_slice(&37u32.to_be_bytes());
+        msg.push(7);
+        for v in [1.0_f64, 2.0, 3.0, 4.0] {
+            msg.extend_from_slice(&v.to_be_bytes());
+        }
+        msg.extend_from_slice(b"7777");
+        let total = msg.len() as u64;
+        msg[len_pos..len_pos + 8].copy_from_slice(&total.to_be_bytes());
+        msg
+    }
+
+    fn assert_filtered_equals_full(
+        gf: &GribFile,
+        reg: &Registry,
+        pred: &FilterPredicate,
+        expected_pushdown: bool,
+    ) {
+        assert_eq!(
+            pred.can_pushdown, expected_pushdown,
+            "pushdown flag mismatch"
+        );
+        let full = gf.resolve_all_meta(reg, false, false);
+        let expected: Vec<(usize, String, f64, Option<i64>, i64)> = full
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| pred.matches_meta(m))
+            .map(|(i, m)| {
+                (
+                    i,
+                    m.resolved.short_name.clone(),
+                    m.resolved.level,
+                    m.number,
+                    m.resolved.data_date,
+                )
+            })
+            .collect();
+
+        let filtered = gf.resolve_metadata_filtered(reg, false, false, pred);
+        let actual: Vec<(usize, String, f64, Option<i64>, i64)> = filtered
+            .iter()
+            .map(|f| {
+                (
+                    f.index,
+                    f.meta.resolved.short_name.clone(),
+                    f.meta.resolved.level,
+                    f.meta.number,
+                    f.meta.resolved.data_date,
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected, "filtered parity mismatch");
+    }
+
+    #[test]
+    fn predicate_pushdown_two_tier_exact_parity_and_overlay() {
+        let reg = Registry::global();
+        let m0 = make_grib1_msg(130, 500, [1, 2, 3, 4], None); // t @ 500 hPa, 20240101
+        let m1 = make_grib2_rich_msg(
+            0,
+            0,
+            50_000,
+            Some(3),
+            (2024, 1, 2),
+            6,
+            12,
+            Some((23, 11, 1030, b"0005")),
+            false,
+        ); // t @ 500 hPa, number=3
+        let m2 = make_grib2_rich_msg(
+            2,
+            2,
+            85_000,
+            Some(7),
+            (2024, 1, 2),
+            12,
+            24,
+            Some((23, 11, 1030, b"0007")),
+            false,
+        ); // u @ 850 hPa, number=7
+        let m3 = make_grib2_rich_msg(0, 0, 85_000, None, (2024, 1, 3), 0, 6, None, true); // t @ 850 hPa, exotic sec3
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&m0);
+        stream.extend_from_slice(&m1);
+        stream.extend_from_slice(&m2);
+        stream.extend_from_slice(&m3);
+
+        // Test via from_shared too
+        let shared: Arc<dyn SharedBytes> = Arc::new(VecShared(stream.clone()));
+        let gf = GribFile::from_shared(shared);
+        assert_eq!(gf.submessages().len(), 4);
+
+        // 1. Empty predicate -> all 4
+        assert_filtered_equals_full(&gf, reg, &FilterPredicate::empty(), true);
+
+        // 2. Tier-1 only filters
+        let p_ed1 = FilterPredicate::new(vec![FilterClause::eq_int("edition", 1).unwrap()]);
+        assert_filtered_equals_full(&gf, reg, &p_ed1, true);
+
+        let p_lvl = FilterPredicate::new(vec![
+            FilterClause::eq_int("edition", 2).unwrap(),
+            FilterClause::eq_float("level", 500.0).unwrap(),
+            FilterClause::eq_int("number", 3).unwrap(),
+        ]);
+        let res_lvl = gf.resolve_metadata_filtered(reg, false, false, &p_lvl);
+        assert_eq!(res_lvl.len(), 1);
+        assert_eq!(res_lvl[0].index, 1);
+        assert_filtered_equals_full(&gf, reg, &p_lvl, true);
+
+        // 3. Tier-1 raw parameter triplet + date + expver
+        let p_raw = FilterPredicate::new(vec![
+            FilterClause::eq_int("discipline", 0).unwrap(),
+            FilterClause::eq_int("parameterCategory", 2).unwrap(),
+            FilterClause::eq_int("parameterNumber", 2).unwrap(),
+            FilterClause::eq_str("experimentVersionNumber", "0007").unwrap(),
+        ]);
+        assert_filtered_equals_full(&gf, reg, &p_raw, true);
+
+        // 4. Tier-2 concept filters (shortName, typeOfLevel, marsClass, marsStream, multi-choice)
+        let p_t2 = FilterPredicate::new(vec![
+            FilterClause::new(
+                "shortName",
+                vec![
+                    FilterScalarValue::Str("t".into()),
+                    FilterScalarValue::Str("u".into()),
+                ],
+            )
+            .unwrap(),
+            FilterClause::eq_str("typeOfLevel", "isobaricInhPa").unwrap(),
+            FilterClause::eq_str("marsClass", "ea").unwrap(),
+        ]);
+        assert_filtered_equals_full(&gf, reg, &p_t2, true);
+
+        // 5. Tier-1 rejects exotic/unmatched Sec3 message cleanly
+        let p_skip_m3 = FilterPredicate::new(vec![
+            FilterClause::eq_int("dataDate", 20240102).unwrap(),
+            FilterClause::eq_str("shortName", "t").unwrap(),
+        ]);
+        let res_skip = gf.resolve_metadata_filtered(reg, false, false, &p_skip_m3);
+        assert_eq!(res_skip.len(), 1);
+        assert_eq!(res_skip[0].index, 1);
+        assert_filtered_equals_full(&gf, reg, &p_skip_m3, true);
+
+        // 6. Non-whitelisted computed keys -> can_pushdown = false, 0 false negatives
+        let p_computed = FilterPredicate::new(vec![
+            FilterClause::eq_str("shortName", "u").unwrap(),
+            FilterClause::eq_int("step", 24).unwrap(),
+        ]);
+        assert_filtered_equals_full(&gf, reg, &p_computed, false);
+
+        let p_packing = FilterPredicate::new(vec![
+            FilterClause::eq_str("packingType", "grid_ieee").unwrap(),
+            FilterClause::eq_int("bitsPerValue", 0).unwrap(),
+        ]);
+        assert_filtered_equals_full(&gf, reg, &p_packing, false);
+
+        // 7. Casts (:str, :int) and empty choice list -> 0 matches
+        let p_cast = FilterPredicate::new(vec![
+            FilterClause::eq_str("edition:str", "2").unwrap(),
+            FilterClause::eq_int("level:int", 850).unwrap(),
+        ]);
+        assert_filtered_equals_full(&gf, reg, &p_cast, true);
+
+        let p_empty_choice =
+            FilterPredicate::new(vec![FilterClause::new("shortName", vec![]).unwrap()]);
+        assert_filtered_equals_full(&gf, reg, &p_empty_choice, true);
+        assert!(gf
+            .resolve_metadata_filtered(reg, false, false, &p_empty_choice)
+            .is_empty());
+
+        // 8. Unknown key -> can_pushdown = false & has_unknown_keys = true -> no false negative
+        let p_unknown = FilterPredicate::new(vec![
+            FilterClause::eq_int("edition", 2).unwrap(),
+            FilterClause::eq_str("customPythonOnlyKey", "abc").unwrap(),
+        ]);
+        assert!(!p_unknown.can_pushdown);
+        assert!(p_unknown.has_unknown_keys);
+        assert_eq!(
+            gf.resolve_metadata_filtered(reg, false, false, &p_unknown)
+                .len(),
+            3
+        );
+
+        // 9. Hot-overlay definitions_path parity
+        let overlay_dir =
+            std::env::temp_dir().join(format!("gribx_pushdown_overlay_{}", std::process::id()));
+        let g2_local = overlay_dir.join("grib2/localConcepts/ecmf");
+        std::fs::create_dir_all(&g2_local).unwrap();
+        std::fs::write(
+            g2_local.join("shortName.def"),
+            "'custom_t' = { discipline = 0; parameterCategory = 0; parameterNumber = 0; typeOfFirstFixedSurface = 100; typeOfSecondFixedSurface = 255; }\n",
+        )
+        .unwrap();
+        let overlay_reg = reg.with_overlay_paths(&[overlay_dir.clone()]).unwrap();
+        let p_ov = FilterPredicate::new(vec![
+            FilterClause::eq_int("edition", 2).unwrap(),
+            FilterClause::eq_str("shortName", "custom_t").unwrap(),
+        ]);
+        assert_filtered_equals_full(&gf, &overlay_reg, &p_ov, true);
+        let ov_res = gf.resolve_metadata_filtered(&overlay_reg, false, false, &p_ov);
+        assert_eq!(ov_res.len(), 1);
+        assert_eq!(ov_res[0].index, 3);
+        std::fs::remove_dir_all(&overlay_dir).ok();
+
+        // 10. Chunked GribFile filtered parity
+        let split = m0.len() + 10;
+        let chunk_gf = GribFile::from_chunks_with_options(
+            vec![
+                Arc::new(VecShared(stream[..split].to_vec())),
+                Arc::new(VecShared(stream[split..].to_vec())),
+            ],
+            false,
+        );
+        assert_filtered_equals_full(&chunk_gf, reg, &p_t2, true);
+        assert_filtered_equals_full(&chunk_gf, reg, &p_computed, false);
+    }
+
+    #[test]
+    fn predicate_pushdown_parallel_500_submessages_and_lightweight_table() {
+        let reg = Registry::global();
+        let params: &[(u8, u8)] = &[(0, 0), (0, 1), (2, 2), (2, 3), (3, 5)];
+        let levels: &[u32] = &[
+            1000_00, 850_00, 700_00, 500_00, 300_00, 200_00, 100_00, 50_00, 20_00, 10_00,
+        ];
+        let mut blob = Vec::new();
+        for step in [0, 6, 12, 18, 24, 30, 36, 42, 48, 54] {
+            for &(cat, num) in params {
+                for &lvl in levels {
+                    blob.extend_from_slice(&make_grib2_rich_msg(
+                        cat,
+                        num,
+                        lvl,
+                        Some((step % 5) as u8),
+                        (2024, 2, 1),
+                        0,
+                        step,
+                        Some((23, 11, 1030, b"0001")),
+                        false,
+                    ));
+                }
+            }
+        }
+
+        let gf = GribFile::from_bytes(blob);
+        assert_eq!(gf.submessages().len(), 500);
+        // Verify lightweight SubmessageRef table size (< 0.5 MiB even for 2500 msgs)
+        let ref_table_bytes = gf.submessages().len() * std::mem::size_of::<SubmessageRef>();
+        assert!(
+            ref_table_bytes < 128 * 1024,
+            "500 SubmessageRefs took {ref_table_bytes} bytes"
+        );
+
+        // Sequential reuse of the same GribFile across multiple variable queries
+        let p_t_500 = FilterPredicate::new(vec![
+            FilterClause::eq_str("shortName", "t").unwrap(),
+            FilterClause::eq_float("level", 500.0).unwrap(),
+        ]);
+        assert_filtered_equals_full(&gf, reg, &p_t_500, true);
+        let res_t = gf.resolve_metadata_filtered(reg, false, false, &p_t_500);
+        assert_eq!(res_t.len(), 10);
+
+        let p_u_mixed = FilterPredicate::new(vec![
+            FilterClause::eq_str("shortName", "u").unwrap(),
+            FilterClause::eq_float("level", 850.0).unwrap(),
+            FilterClause::eq_int("step", 24).unwrap(),
+        ]);
+        assert_filtered_equals_full(&gf, reg, &p_u_mixed, false);
+        let res_u = gf.resolve_metadata_filtered(reg, false, false, &p_u_mixed);
+        assert_eq!(res_u.len(), 1);
     }
 }

@@ -49,7 +49,7 @@
 
 - **Zero `libeccodes` runtime**: Self-contained wheel with embedded WMO parameter tables; depends only on `numpy` and `xarray`.
 - **Zero `.idx` sidecars**: Scans GRIB1/GRIB2 headers directly in memory with lock-free multi-threaded decoding.
-- **Read, jump & write in pure Rust**: Drop-in `xr.open_dataset(..., engine="gribx")`, multi-file `gribx.open_mfdataset`, regional `GribJump` slicing & `gribx.extract_points`, HTTP Range `gribx.open_remote` / `open_remote_async`, and native GRIB2 export via `gribx.to_grib`.
+- **Read, jump & write in pure Rust**: Zero-plugin-scan `gribx.open_dataset(..., filter_by_keys=...)` fast path, drop-in `xr.open_dataset(..., engine="gribx")`, multi-file `gribx.open_mfdataset`, regional `GribJump` slicing & `gribx.extract_points`, HTTP Range `gribx.open_remote` / `open_remote_async`, and native GRIB2 export via `gribx.to_grib`.
 - **Zero-copy chunks, metadata contract & Dask hardening**: `GribIndex.from_chunks` multi-buffer indexing, lightweight `grid_spec()` / `vertical_coords()` APIs (zero `xarray`/`numpy` import), and GRIB-message-aligned `preferred_chunks` with process-safe Dask Distributed pickling.
 - **Zero-subprocess CLI & filter/repack**: Built-in `gribx` CLI (`ls`, `dump`, `copy`, `filter`, `compare`, `repack`) and `gribx.filter_grib` / `repack_grib` / `compare_grib` with zero child processes.
 - **Bit-exact & low peak RSS**: Verified `max_abs = 0.0` across all 10 major GRIB2 packing codecs (including up to 32-bit `5.0` Simple and lossless/lossy `5.40` JPEG2000), with `pip install "gribx[eccodes]"` optional only for custom/exotic templates.
@@ -91,8 +91,14 @@ pip install gribx
 import gribx
 import xarray as xr
 
+# Zero-plugin-scan fast path (bypasses xarray engine entry-point scan)
+ds = gribx.open_dataset(
+    "forecast_levels.grib",
+    filter_by_keys={"typeOfLevel": "isobaricInhPa"},
+)
+
 # Drop-in xarray engine
-ds = xr.open_dataset(
+ds_xr = xr.open_dataset(
     "forecast_levels.grib",
     engine="gribx",
     backend_kwargs={"filter_by_keys": {"typeOfLevel": "isobaricInhPa"}},

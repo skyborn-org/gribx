@@ -373,14 +373,13 @@ def test_eccodes_fallback_bifourier_multifield_and_lazy_import():
     import gribx
     from gribx.fallback import decode_with_eccodes_fallback
 
-    # 1. Bifourier complex sample via raw_message_bytes + fallback
+    # 1. Bifourier complex sample native decode & eccodes fallback parity
     ec_dir = _sample_dir("eccodes")
     if ec_dir is not None and (ec_dir / "lambert_bf_grib2.tmpl").is_file():
         fpath = ec_dir / "lambert_bf_grib2.tmpl"
         idx = gribx.GribIndex.open(str(fpath))
         meta = idx.metadata()[0]
-        with pytest.raises(gribx.UnsupportedPackingError):
-            idx.decode_one(0, dtype="float64")
+        native_vals = idx.decode_one(0, dtype="float64")
         fb_vals = decode_with_eccodes_fallback(
             idx.raw_message_bytes(0), meta["subIndex"], dtype="float64"
         )
@@ -390,6 +389,7 @@ def test_eccodes_fallback_bifourier_multifield_and_lazy_import():
             ec_vals = eccodes.codes_get_values(gid)
         finally:
             eccodes.codes_release(gid)
+        np.testing.assert_allclose(native_vals, ec_vals, rtol=0.0, atol=1e-12)
         np.testing.assert_allclose(fb_vals, ec_vals, rtol=0.0, atol=1e-12)
 
     # 2. Multi-field GRIB2 sub_index support in fallback

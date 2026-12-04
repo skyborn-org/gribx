@@ -205,11 +205,11 @@ def test_pure_error_guards_and_corrupted_recovery(tmp_path):
     assert exc_info.value.bits_per_value == 33
     assert exc_info.value.max_supported == 32
 
-    # Unsupported DRT 53 must raise UnsupportedPackingError
-    msg_53 = _build_grib2_message(53, b"\x00" * 4, b"\x00" * 8)
-    idx_53 = gribx.GribIndex.from_bytes(msg_53)
+    # Unsupported DRT 65534 must raise UnsupportedPackingError
+    msg_unsupported = _build_grib2_message(65534, b"\x00" * 4, b"\x00" * 8)
+    idx_unsupported = gribx.GribIndex.from_bytes(msg_unsupported)
     with pytest.raises(gribx.UnsupportedPackingError):
-        idx_53.decode_one(0)
+        idx_unsupported.decode_one(0)
 
 
 def test_meta_one_sub_index_and_build_field_index(tmp_path):
@@ -306,7 +306,11 @@ def test_grib_index_lru_cache_and_invalidation(tmp_path, monkeypatch):
     monkeypatch.setattr(hypercube, "GribIndex", _CountingGribIndex)
 
     try:
-        # Repeated open_dataset calls with different filter_by_keys reuse cached GribIndex
+        # Unfiltered open populates the LRU cache, then filtered opens reuse it.
+        with xr.open_dataset(path, engine="gribx") as ds_all:
+            assert ds_all["t"].shape == (2, 2, 2)
+        assert open_calls == 1
+
         with xr.open_dataset(
             path, engine="gribx", backend_kwargs={"filter_by_keys": {"level": 850}}
         ) as ds_850:

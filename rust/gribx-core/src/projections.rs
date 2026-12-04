@@ -247,15 +247,15 @@ fn decode_scaled_value(scale_factor: u8, scaled_value: u32) -> Option<f64> {
     Some(val)
 }
 
-/// Parse GRIB2 `shapeOfTheEarth` block (`sec3[14..30]`).
-pub fn parse_earth_shape(sec3: &[u8]) -> Result<EarthShape, DecodeError> {
-    if sec3.len() < 30 {
+/// Parse GRIB2 `shapeOfTheEarth` block from a 16-byte slice (`sec3[14..30]`, or `sec3[72..88]` in `3.61`–`3.63`).
+pub fn parse_earth_shape_slice(block: &[u8]) -> Result<EarthShape, DecodeError> {
+    if block.len() < 16 {
         return Err(DecodeError::Truncated {
-            offset: sec3.len(),
-            msg: "GRIB2 Section 3 truncated before earth shape",
+            offset: block.len(),
+            msg: "GRIB2 earth shape block shorter than 16 bytes",
         });
     }
-    let shape_code = sec3[14];
+    let shape_code = block[0];
     let earth = match shape_code {
         0 => EarthShape::Sphere {
             shape_code,
@@ -263,7 +263,7 @@ pub fn parse_earth_shape(sec3: &[u8]) -> Result<EarthShape, DecodeError> {
         },
         1 => EarthShape::Sphere {
             shape_code,
-            radius_m: decode_scaled_value(sec3[15], u32_be(&sec3[16..20])).unwrap_or(6_367_470.0),
+            radius_m: decode_scaled_value(block[1], u32_be(&block[2..6])).unwrap_or(6_367_470.0),
         },
         2 => EarthShape::Oblate {
             shape_code,
@@ -272,10 +272,10 @@ pub fn parse_earth_shape(sec3: &[u8]) -> Result<EarthShape, DecodeError> {
         },
         3 => EarthShape::Oblate {
             shape_code,
-            major_m: decode_scaled_value(sec3[20], u32_be(&sec3[21..25]))
+            major_m: decode_scaled_value(block[6], u32_be(&block[7..11]))
                 .map(|v| v * 1000.0)
                 .unwrap_or(6_378_137.0),
-            minor_m: decode_scaled_value(sec3[25], u32_be(&sec3[26..30]))
+            minor_m: decode_scaled_value(block[11], u32_be(&block[12..16]))
                 .map(|v| v * 1000.0)
                 .unwrap_or(6_356_752.314),
         },
@@ -290,8 +290,9 @@ pub fn parse_earth_shape(sec3: &[u8]) -> Result<EarthShape, DecodeError> {
         },
         7 => EarthShape::Oblate {
             shape_code,
-            major_m: decode_scaled_value(sec3[20], u32_be(&sec3[21..25])).unwrap_or(6_378_137.0),
-            minor_m: decode_scaled_value(sec3[25], u32_be(&sec3[26..30])).unwrap_or(6_356_752.314),
+            major_m: decode_scaled_value(block[6], u32_be(&block[7..11])).unwrap_or(6_378_137.0),
+            minor_m: decode_scaled_value(block[11], u32_be(&block[12..16]))
+                .unwrap_or(6_356_752.314),
         },
         8 => EarthShape::Sphere {
             shape_code,
@@ -310,24 +311,35 @@ pub fn parse_earth_shape(sec3: &[u8]) -> Result<EarthShape, DecodeError> {
     Ok(earth)
 }
 
-/// Write GRIB2 `shapeOfTheEarth` block into `sec3[14..30]`.
-pub fn write_earth_shape(sec3: &mut [u8], earth: &EarthShape) -> Result<(), EncodeError> {
+/// Parse GRIB2 `shapeOfTheEarth` block (`sec3[14..30]`).
+pub fn parse_earth_shape(sec3: &[u8]) -> Result<EarthShape, DecodeError> {
     if sec3.len() < 30 {
-        return Err(EncodeError::InvalidParameter {
-            msg: "Section 3 buffer smaller than 30 bytes".to_string(),
+        return Err(DecodeError::Truncated {
+            offset: sec3.len(),
+            msg: "GRIB2 Section 3 truncated before earth shape",
         });
     }
-    sec3[15..30].fill(0xff);
+    parse_earth_shape_slice(&sec3[14..30])
+}
+
+/// Write GRIB2 `shapeOfTheEarth` block into a 16-byte slice.
+pub fn write_earth_shape_slice(block: &mut [u8], earth: &EarthShape) -> Result<(), EncodeError> {
+    if block.len() < 16 {
+        return Err(EncodeError::InvalidParameter {
+            msg: "earth shape slice smaller than 16 bytes".to_string(),
+        });
+    }
+    block[1..16].fill(0xff);
     match *earth {
         EarthShape::Sphere {
             shape_code,
             radius_m,
         } => {
-            sec3[14] = shape_code;
+            block[0] = shape_code;
             if shape_code == 1 {
                 let (sf, sv) = encode_scaled_value(radius_m, "earth radius")?;
-                sec3[15] = sf;
-                sec3[16..20].copy_from_slice(&sv.to_be_bytes());
+                block[1] = sf;
+                block[2..6].copy_from_slice(&sv.to_be_bytes());
             }
         }
         EarthShape::Oblate {
@@ -335,19 +347,29 @@ pub fn write_earth_shape(sec3: &mut [u8], earth: &EarthShape) -> Result<(), Enco
             major_m,
             minor_m,
         } => {
-            sec3[14] = shape_code;
+            block[0] = shape_code;
             if shape_code == 3 || shape_code == 7 {
                 let scale = if shape_code == 3 { 0.001 } else { 1.0 };
                 let (sf_maj, sv_maj) = encode_scaled_value(major_m * scale, "earth major axis")?;
                 let (sf_min, sv_min) = encode_scaled_value(minor_m * scale, "earth minor axis")?;
-                sec3[20] = sf_maj;
-                sec3[21..25].copy_from_slice(&sv_maj.to_be_bytes());
-                sec3[25] = sf_min;
-                sec3[26..30].copy_from_slice(&sv_min.to_be_bytes());
+                block[6] = sf_maj;
+                block[7..11].copy_from_slice(&sv_maj.to_be_bytes());
+                block[11] = sf_min;
+                block[12..16].copy_from_slice(&sv_min.to_be_bytes());
             }
         }
     }
     Ok(())
+}
+
+/// Write GRIB2 `shapeOfTheEarth` block into `sec3[14..30]`.
+pub fn write_earth_shape(sec3: &mut [u8], earth: &EarthShape) -> Result<(), EncodeError> {
+    if sec3.len() < 30 {
+        return Err(EncodeError::InvalidParameter {
+            msg: "Section 3 buffer smaller than 30 bytes".to_string(),
+        });
+    }
+    write_earth_shape_slice(&mut sec3[14..30], earth)
 }
 
 fn validate_sec3_header(

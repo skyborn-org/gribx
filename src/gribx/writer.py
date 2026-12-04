@@ -185,6 +185,12 @@ def _detect_spatial_dims(da: xr.DataArray) -> tuple[tuple[str, ...], str]:
         return ("lat", "lon"), "latlon"
     if {"y", "x"}.issubset(dims):
         return ("y", "x"), "yx"
+    if {"radial", "bin"}.issubset(dims):
+        return ("radial", "bin"), "radial_bin"
+    if {"vertical", "horizontal"}.issubset(dims):
+        return ("vertical", "horizontal"), "cross_section"
+    if {"time_step", "horizontal"}.issubset(dims):
+        return ("time_step", "horizontal"), "hovmoller"
     if "values" in dims:
         return ("values",), "values"
     raise ValueError(
@@ -290,12 +296,70 @@ def _populate_spatial_meta(
                 meta["Nside"] = _infer_healpix_nside(
                     int(da.sizes["values"]), f"1D 'values' variable {da.name!r}"
                 )
-        elif meta.get("gridType") == "unstructured_grid":
+        elif meta.get("gridType") in ("unstructured_grid", "triangular_grid", "irregular_latlon"):
+            meta.setdefault("numberOfPoints", int(da.sizes["values"]))
+            if meta.get("gridType") == "irregular_latlon":
+                n_pts = int(da.sizes["values"])
+                if "latitude" in da.coords and da.coords["latitude"].size == n_pts:
+                    meta.setdefault(
+                        "latitudes",
+                        np.asarray(da.coords["latitude"].values, dtype=np.float64).tolist(),
+                    )
+                if "longitude" in da.coords and da.coords["longitude"].size == n_pts:
+                    meta.setdefault(
+                        "longitudes",
+                        np.asarray(da.coords["longitude"].values, dtype=np.float64).tolist(),
+                    )
+        elif meta.get("gridType") in (
+            "sh",
+            "rotated_sh",
+            "stretched_sh",
+            "stretched_rotated_sh",
+            "mercator_bf",
+            "polar_stereographic_bf",
+            "lambert_bf",
+        ):
             meta.setdefault("numberOfPoints", int(da.sizes["values"]))
         elif "gridType" not in meta:
             raise ValueError(
                 f"1D 'values' variable {da.name!r} requires 'gridType' and grid metadata (e.g. 'pl' or 'healpix')"
             )
+
+    elif layout_kind == "radial_bin":
+        nr = int(da.sizes["radial"])
+        nb = int(da.sizes["bin"])
+        meta.setdefault("Nr", nr)
+        meta.setdefault("numberOfRadials", nr)
+        meta.setdefault("Nb", nb)
+        meta.setdefault("numberOfDataBinsAlongRadials", nb)
+        meta.setdefault("numberOfPoints", nr * nb)
+        meta.setdefault("gridType", "azimuth_range")
+        if "range" in da.coords and da.coords["range"].size >= 2:
+            ranges = np.asarray(da.coords["range"].values, dtype=np.float64)
+            dx = float(np.mean(np.diff(ranges)))
+            meta.setdefault("Dx", dx)
+            meta.setdefault("Dstart", max(0.0, float(ranges[0]) - 0.5 * dx))
+        if "azimuth" in da.coords and da.coords["azimuth"].size == nr:
+            meta.setdefault(
+                "azimuths",
+                np.asarray(da.coords["azimuth"].values, dtype=np.float64).tolist(),
+            )
+
+    elif layout_kind == "cross_section":
+        nv = int(da.sizes["vertical"])
+        nh = int(da.sizes["horizontal"])
+        meta.setdefault("numberOfHorizontalPoints", nh)
+        meta.setdefault("numberOfVerticalPoints", nv)
+        meta.setdefault("numberOfPoints", nv * nh)
+        meta.setdefault("gridType", "cross_section")
+
+    elif layout_kind == "hovmoller":
+        nt = int(da.sizes["time_step"])
+        nh = int(da.sizes["horizontal"])
+        meta.setdefault("numberOfHorizontalPoints", nh)
+        meta.setdefault("numberOfTimeSteps", nt)
+        meta.setdefault("numberOfPoints", nt * nh)
+        meta.setdefault("gridType", "Hovmoller")
 
     elif layout_kind == "yx":
         ny = int(da.sizes["y"])
@@ -476,6 +540,8 @@ def _encode_kwargs_from_meta(meta: dict[str, Any]) -> tuple[dict[str, Any], dict
     bits_per_value = int(
         bpv_arg if bpv_arg is not None else (bpv_camel if bpv_camel is not None else 16)
     )
+    if not (0 <= bits_per_value <= 64):
+        raise ValueError(f"bits_per_value={bits_per_value} must be in 0..=64")
     dec_camel = clean_meta.pop("decimalScaleFactor", None)
     dec_arg = clean_meta.pop("decimal_scale_factor", None)
     decimal_scale_factor = int(
@@ -504,26 +570,58 @@ def _encode_kwargs_from_meta(meta: dict[str, Any]) -> tuple[dict[str, Any], dict
 def encode_grib2(values: Any, **meta: Any) -> bytes:
     """Encode a NumPy array and metadata keyword arguments into one raw GRIB1/GRIB2 message."""
     raw = np.asarray(values)
-    target_dtype = np.float32 if (raw.dtype.kind == "f" and raw.dtype.itemsize == 4) else np.float64
-    arr = np.ascontiguousarray(raw, dtype=target_dtype)
     clean_meta, enc = _encode_kwargs_from_meta(meta)
+    target_dtype = (
+        np.float32
+        if (enc["bits_per_value"] <= 32 and raw.dtype.kind == "f" and raw.dtype.itemsize == 4)
+        else np.float64
+    )
+    arr = np.ascontiguousarray(raw, dtype=target_dtype)
     edition = enc["edition"]
     if edition not in (1, 2):
         raise ValueError(f"unsupported GRIB edition {edition!r}, expected 1 or 2")
     needs_eccodes_jpeg = _validate_fallback_and_packing(enc["packing"], enc["fallback"])
+    grid_type = clean_meta.get("gridType", "regular_ll")
     if (
         arr.ndim == 2
         and "Nx" not in clean_meta
         and "Ni" not in clean_meta
         and "Ny" not in clean_meta
         and "Nj" not in clean_meta
-        and clean_meta.get("gridType", "regular_ll")
-        not in ("reduced_gg", "healpix", "unstructured_grid", "sh")
+        and grid_type
+        not in (
+            "reduced_gg",
+            "healpix",
+            "unstructured_grid",
+            "triangular_grid",
+            "irregular_latlon",
+            "azimuth_range",
+            "cross_section",
+            "Hovmoller",
+            "hovmoller",
+            "time_section",
+            "sh",
+            "rotated_sh",
+            "stretched_sh",
+            "stretched_rotated_sh",
+            "mercator_bf",
+            "polar_stereographic_bf",
+            "lambert_bf",
+        )
     ):
         clean_meta["Ny"], clean_meta["Nx"] = int(arr.shape[0]), int(arr.shape[1])
     elif (
+        arr.ndim == 2
+        and grid_type == "azimuth_range"
+        and "Nr" not in clean_meta
+        and "numberOfRadials" not in clean_meta
+        and "Nb" not in clean_meta
+        and "numberOfDataBinsAlongRadials" not in clean_meta
+    ):
+        clean_meta["Nr"], clean_meta["Nb"] = int(arr.shape[0]), int(arr.shape[1])
+    elif (
         arr.ndim == 1
-        and clean_meta.get("gridType") == "healpix"
+        and grid_type == "healpix"
         and "Nside" not in clean_meta
         and "N" not in clean_meta
     ):
@@ -639,7 +737,11 @@ def _build_messages_for_var(
     header_dims = tuple(d for d in da.dims if d not in spatial_dims)
     da_ordered = da.transpose(*(header_dims + spatial_dims))
     raw_vals = np.asarray(da_ordered.values)
-    target_dtype = np.float32 if (raw_vals.dtype.kind == "f" and raw_vals.dtype.itemsize == 4) else np.float64
+    target_dtype = (
+        np.float32
+        if (bits_per_value <= 32 and raw_vals.dtype.kind == "f" and raw_vals.dtype.itemsize == 4)
+        else np.float64
+    )
     arr_np = np.ascontiguousarray(raw_vals, dtype=target_dtype)
 
     # Pre-extract scalar coordinates not in header_dims
@@ -818,6 +920,8 @@ def to_grib(
         if bits_per_value is _UNSET
         else bits_per_value
     )
+    if not (0 <= resolved_bpv <= 64):
+        raise ValueError(f"bits_per_value={resolved_bpv} must be in 0..=64")
     resolved_dec_scale = int(
         (gk_dec_scale if gk_dec_scale is not None else 0)
         if decimal_scale_factor is _UNSET

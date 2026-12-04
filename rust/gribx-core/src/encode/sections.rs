@@ -5,6 +5,7 @@ use gribx_registry::time::compute_validity_datetime;
 use crate::encode::packing::{encode_signed1, encode_signed4};
 use crate::error::EncodeError;
 use crate::grid::gaussian_latitudes;
+use crate::grids_ext::{build_extended_section3, ExtendedGridSpec};
 use crate::pdt_ext::ExtendedPdtSpec;
 use crate::projections::{build_projection_section3, ProjectionGrid};
 
@@ -266,6 +267,7 @@ pub struct Grib2EncodeSpec {
     pub ensemble: Option<EnsembleSpec>,
     pub statistical: Option<StatisticalSpec>,
     pub extended_pdt: Option<ExtendedPdtSpec>,
+    pub extended_grid: Option<ExtendedGridSpec>,
     pub pv: Vec<f32>,
 }
 
@@ -319,6 +321,7 @@ impl Default for Grib2EncodeSpec {
             ensemble: None,
             statistical: None,
             extended_pdt: None,
+            extended_grid: None,
             pv: Vec::new(),
         }
     }
@@ -561,6 +564,9 @@ fn write_latlon_common(
 }
 
 pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
+    if let Some(ref ext) = spec.extended_grid {
+        return build_extended_section3(spec, ext);
+    }
     let (n_points, _, _) = spec.grid.expected_points()?;
     let n_pts_u32 = u32::try_from(n_points).map_err(|_| EncodeError::InvalidParameter {
         msg: format!("numberOfPoints {n_points} overflows u32"),

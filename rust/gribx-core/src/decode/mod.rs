@@ -1,10 +1,12 @@
 //! Pure-Rust GRIB1/GRIB2 data payload decoders and lock-free Rayon batch orchestration.
 
+pub mod bifourier;
 pub mod codecs;
 pub mod extra_codecs;
 pub mod grib1;
 pub mod grib2;
 pub mod jump;
+pub mod legacy_packing;
 pub mod scanning;
 pub mod spectral;
 
