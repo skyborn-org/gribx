@@ -21,7 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Cross-PR integration hardening (#46–#52)**: fixed `nearest_points` Section 6 / GRIB1 BMS bitmap decoding on masked grids, aligned CLI MARS `-w` expression translation across subcommands, and updated CI wheel budget parity gates.
 
 ### Changed
-- Updated `README.md`, `CHANGELOG.md`, bilingual documentation site (`docs/`), and the 1080p60 launch promo film & demo GIF (with frameless open-silhouette `GribX` emblem) for `v0.4.0`.
+- Updated `README.md`, `CHANGELOG.md`, bilingual documentation site (`docs/`), and the 1080p60 launch promo film & demo GIF for `v0.4.0`.
 
 ## [0.3.2] - 2026-12-05
 
