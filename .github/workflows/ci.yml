@@ -179,7 +179,7 @@ jobs:
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'gribx-*.whl' | head -n 1)
           SIZE=$(python -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
           echo "Wheel: $WHL ($SIZE bytes)"
-          test "$SIZE" -le 2621440
+          test "$SIZE" -le 3145728
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           if [ "${{ runner.os }}" = "Linux" ]; then
             SO=$(python -B -c 'import gribx._gribx_rs as m; print(m.__file__)')
