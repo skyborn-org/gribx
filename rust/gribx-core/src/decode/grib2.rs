@@ -216,6 +216,218 @@ fn maxn_for_bits(bits: usize) -> u64 {
     }
 }
 
+/// Count missing data points in a GRIB2 message without heap allocation.
+///
+/// For Templates `5.2` / `5.3` with `missingValueManagementUsed` in `1 | 2` and `ngroups > 0`,
+/// scans Section 7 group descriptors and bit-packed group values directly in O(1) auxiliary memory,
+/// returning `bitmap_missing + embedded_missing`. For all other templates or `missing_mgmt == 0` /
+/// `ngroups == 0`, returns `bitmap_missing` (which is `0` when no Section 6 bitmap is present).
+pub fn count_grib2_complex_missing(
+    data: &[u8],
+    sub: &SubmessageRef,
+    n_points: usize,
+) -> Result<usize, DecodeError> {
+    let sec5 = sub.sections[5]
+        .ok_or(DecodeError::Truncated {
+            offset: sub.msg_offset,
+            msg: "GRIB2 missing Section 5",
+        })?
+        .slice(data);
+    if sec5.len() < 11 {
+        return Err(DecodeError::Truncated {
+            offset: sub.msg_offset,
+            msg: "GRIB2 Section 5 too short",
+        });
+    }
+    let drt = u16_be(&sec5[9..11]);
+    let sec6 = sub.sections[6].map(|s| s.slice(data));
+    let bitmap = grib2_bitmap(sec6, sub.msg_offset, sub.msg_len, sub.sub_index)?;
+    let (n_vals, bmp_missing) = match bitmap {
+        Some(bmp) => {
+            let valid = bmp.count_valid(n_points)?;
+            (valid, n_points.saturating_sub(valid))
+        }
+        None => (n_points, 0),
+    };
+    if drt != 2 && drt != 3 {
+        return Ok(bmp_missing);
+    }
+
+    let tpl = &sec5[11..];
+    let min_tpl_len = if drt == 3 { 38 } else { 36 };
+    if tpl.len() < min_tpl_len {
+        return Err(DecodeError::Truncated {
+            offset: tpl.len(),
+            msg: "GRIB2 complex template header truncated",
+        });
+    }
+
+    let bpv = tpl[8] as usize;
+    let missing_mgmt = tpl[11];
+    let ngroups = u32_be(&tpl[20..24]) as usize;
+    if missing_mgmt == 0 || ngroups == 0 {
+        return Ok(bmp_missing);
+    }
+    if missing_mgmt != 1 && missing_mgmt != 2 {
+        return Err(DecodeError::InvalidData {
+            msg: format!("unsupported missingValueManagementUsed={missing_mgmt}"),
+        });
+    }
+
+    let sec7 = sub.sections[7]
+        .ok_or(DecodeError::Truncated {
+            offset: sub.msg_offset,
+            msg: "GRIB2 missing Section 7",
+        })?
+        .slice(data);
+    if sec7.len() < 5 {
+        return Err(DecodeError::Truncated {
+            offset: sub.msg_offset,
+            msg: "GRIB2 Section 7 too short",
+        });
+    }
+    let payload = &sec7[5..];
+
+    let ref_group_widths = tpl[24] as usize;
+    let nbits_group_widths = tpl[25] as usize;
+    let ref_group_lengths = u32_be(&tpl[26..30]) as usize;
+    let len_inc = tpl[30] as usize;
+    let true_len_last = u32_be(&tpl[31..35]) as usize;
+    let nbits_group_lengths = tpl[35] as usize;
+
+    let (order_spd, octets_extra) = if drt == 3 {
+        (tpl[36] as usize, tpl[37] as usize)
+    } else {
+        (0usize, 0usize)
+    };
+    if order_spd != 0 && order_spd != 1 && order_spd != 2 {
+        return Err(DecodeError::InvalidData {
+            msg: format!("unsupported GRIB2 spatial differencing order {order_spd}"),
+        });
+    }
+    if bpv > 64 || octets_extra > 8 {
+        return Err(DecodeError::InvalidData {
+            msg: format!(
+                "GRIB2 complex packing width exceeds 64 bits (bpv={bpv}, octets_extra={octets_extra})"
+            ),
+        });
+    }
+
+    let spd_bits = if order_spd > 0 {
+        (1 + order_spd) * octets_extra * 8
+    } else {
+        0
+    };
+    let ref_byte_len = ngroups
+        .checked_mul(bpv)
+        .and_then(|v| v.checked_add(spd_bits))
+        .ok_or(DecodeError::InvalidData {
+            msg: "GRIB2 complex ref_byte_len overflow".to_string(),
+        })?
+        .div_ceil(8);
+    let width_byte_len = ngroups
+        .checked_mul(nbits_group_widths)
+        .ok_or(DecodeError::InvalidData {
+            msg: "GRIB2 complex width_byte_len overflow".to_string(),
+        })?
+        .div_ceil(8);
+    let len_byte_len = ngroups
+        .checked_mul(nbits_group_lengths)
+        .ok_or(DecodeError::InvalidData {
+            msg: "GRIB2 complex len_byte_len overflow".to_string(),
+        })?
+        .div_ceil(8);
+    let hdr_bytes = ref_byte_len
+        .checked_add(width_byte_len)
+        .and_then(|v| v.checked_add(len_byte_len))
+        .ok_or(DecodeError::InvalidData {
+            msg: "GRIB2 complex descriptor header overflow".to_string(),
+        })?;
+    if payload.len() < hdr_bytes {
+        return Err(DecodeError::Truncated {
+            offset: payload.len(),
+            msg: "GRIB2 complex group descriptor arrays truncated",
+        });
+    }
+
+    let buf_ref = payload;
+    let buf_width = &payload[ref_byte_len..];
+    let buf_length = &payload[ref_byte_len + width_byte_len..];
+    let buf_vals = &payload[hdr_bytes..];
+
+    let mut r_ref = BitReader::new_at_bit(buf_ref, spd_bits);
+    let mut r_width = BitReader::new(buf_width);
+    let mut r_len = BitReader::new(buf_length);
+    let mut r_vals = BitReader::new(buf_vals);
+
+    let maxn_bpv = maxn_for_bits(bpv);
+    let maxn2_bpv = maxn_bpv.saturating_sub(1);
+    let mut vcount = 0usize;
+    let mut embedded_missing = 0usize;
+
+    for i in 0..ngroups {
+        let group_ref = r_ref.read_u64(bpv)?;
+        let scaled_len = r_len.read_u64(nbits_group_lengths)? as usize;
+        let raw_width = r_width.read_u64(nbits_group_widths)? as usize;
+
+        let nvals_per_group = if i + 1 == ngroups {
+            true_len_last
+        } else {
+            scaled_len
+                .checked_mul(len_inc)
+                .and_then(|v| v.checked_add(ref_group_lengths))
+                .ok_or(DecodeError::InvalidData {
+                    msg: "GRIB2 complex group length overflow".to_string(),
+                })?
+        };
+        let nbits_group_val = raw_width + ref_group_widths;
+        if nbits_group_val > 64 {
+            return Err(DecodeError::InvalidData {
+                msg: format!("complex group bit width {nbits_group_val} exceeds 64"),
+            });
+        }
+        if vcount.saturating_add(nvals_per_group) > n_vals {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "complex group sum {} exceeds coded value count {n_vals}",
+                    vcount.saturating_add(nvals_per_group)
+                ),
+            });
+        }
+
+        if nbits_group_val == 0 {
+            let is_missing_group = if missing_mgmt == 1 {
+                group_ref == maxn_bpv
+            } else {
+                group_ref == maxn_bpv || group_ref == maxn2_bpv
+            };
+            if is_missing_group {
+                embedded_missing += nvals_per_group;
+            }
+        } else {
+            let maxn_w = maxn_for_bits(nbits_group_val);
+            if missing_mgmt == 1 {
+                for _ in 0..nvals_per_group {
+                    if r_vals.read_u64(nbits_group_val)? == maxn_w {
+                        embedded_missing += 1;
+                    }
+                }
+            } else {
+                let maxn2_w = maxn_w.saturating_sub(1);
+                for _ in 0..nvals_per_group {
+                    let tmp = r_vals.read_u64(nbits_group_val)?;
+                    if tmp == maxn_w || tmp == maxn2_w {
+                        embedded_missing += 1;
+                    }
+                }
+            }
+        }
+        vcount += nvals_per_group;
+    }
+
+    Ok(bmp_missing + embedded_missing)
+}
+
 /// Port of `DataG22OrderPacking::unpack` (`DataG22OrderPacking.cc:1487-1750` & `298-357`).
 fn decode_grib2_complex(
     tpl: &[u8],
@@ -719,5 +931,330 @@ fn post_process_spd_i128(vals: &mut [i128], order: usize, bias: i128, extras: [i
             }
             j += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::GridInfo;
+    use crate::header::scan_bytes;
+
+    struct BitWriterBe {
+        bytes: Vec<u8>,
+        cur: u8,
+        bit_pos: u8,
+    }
+
+    impl BitWriterBe {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur: 0,
+                bit_pos: 0,
+            }
+        }
+
+        fn push_u64(&mut self, val: u64, nbits: usize) {
+            for i in (0..nbits).rev() {
+                let bit = ((val >> i) & 1) as u8;
+                self.cur |= bit << (7 - self.bit_pos);
+                self.bit_pos += 1;
+                if self.bit_pos == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.bit_pos = 0;
+                }
+            }
+        }
+
+        fn pad_byte(&mut self) {
+            if self.bit_pos > 0 {
+                self.bytes.push(self.cur);
+                self.cur = 0;
+                self.bit_pos = 0;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_complex_msg_raw(
+        drt: u16,
+        missing_mgmt: u8,
+        type_orig: u8,
+        prim_sub: u32,
+        sec_sub: u32,
+        bpv: usize,
+        groups: &[(u64, usize, Vec<u64>)], // (group_ref, nbits_val, raw_vals)
+        order_spd: usize,
+        octets_extra: usize,
+        bitmap_bits: Option<&[bool]>,
+    ) -> (Vec<u8>, usize) {
+        let n_points =
+            bitmap_bits.map_or_else(|| groups.iter().map(|(_, _, v)| v.len()).sum(), |b| b.len());
+        let n_coded: usize = groups.iter().map(|(_, _, v)| v.len()).sum();
+
+        let mut s1 = vec![0u8; 21];
+        s1[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s1[4] = 1;
+        s1[5..7].copy_from_slice(&98u16.to_be_bytes());
+        s1[9] = 35;
+        s1[12..14].copy_from_slice(&2024u16.to_be_bytes());
+        s1[14] = 1;
+        s1[15] = 1;
+
+        let mut s3 = vec![0u8; 72];
+        s3[0..4].copy_from_slice(&72u32.to_be_bytes());
+        s3[4] = 3;
+        s3[6..10].copy_from_slice(&(n_points as u32).to_be_bytes());
+        s3[30..34].copy_from_slice(&(n_points as u32).to_be_bytes());
+        s3[34..38].copy_from_slice(&1u32.to_be_bytes());
+
+        let mut s4 = vec![0u8; 34];
+        s4[0..4].copy_from_slice(&34u32.to_be_bytes());
+        s4[4] = 4;
+
+        let ngroups = groups.len();
+        let ref_group_widths = groups.iter().map(|(_, w, _)| *w).min().unwrap_or(0);
+        let max_raw_w = groups
+            .iter()
+            .map(|(_, w, _)| w - ref_group_widths)
+            .max()
+            .unwrap_or(0);
+        let nbits_group_widths = if max_raw_w == 0 {
+            0usize
+        } else {
+            (usize::BITS - max_raw_w.leading_zeros()) as usize
+        };
+        let non_last_lens: Vec<usize> = groups
+            .iter()
+            .take(ngroups.saturating_sub(1))
+            .map(|(_, _, v)| v.len())
+            .collect();
+        let ref_group_lengths = non_last_lens.iter().copied().min().unwrap_or(0);
+        let max_len_delta = non_last_lens
+            .iter()
+            .map(|&l| l - ref_group_lengths)
+            .max()
+            .unwrap_or(0);
+        let nbits_group_lengths = if max_len_delta == 0 {
+            0usize
+        } else {
+            (usize::BITS - max_len_delta.leading_zeros()) as usize
+        };
+        let true_len_last = groups.last().map_or(0, |(_, _, v)| v.len());
+
+        let s5_len = if drt == 3 { 49 } else { 47 };
+        let mut s5 = vec![0u8; s5_len];
+        s5[0..4].copy_from_slice(&(s5_len as u32).to_be_bytes());
+        s5[4] = 5;
+        s5[5..9].copy_from_slice(&(n_coded as u32).to_be_bytes());
+        s5[9..11].copy_from_slice(&drt.to_be_bytes());
+        s5[11..15].copy_from_slice(&100.0f32.to_be_bytes()); // ref_val
+        s5[19] = bpv as u8;
+        s5[20] = type_orig;
+        s5[21] = 1;
+        s5[22] = missing_mgmt;
+        s5[23..27].copy_from_slice(&prim_sub.to_be_bytes());
+        s5[27..31].copy_from_slice(&sec_sub.to_be_bytes());
+        s5[31..35].copy_from_slice(&(ngroups as u32).to_be_bytes());
+        s5[35] = ref_group_widths as u8;
+        s5[36] = nbits_group_widths as u8;
+        s5[37..41].copy_from_slice(&(ref_group_lengths as u32).to_be_bytes());
+        s5[41] = 1; // len_inc
+        s5[42..46].copy_from_slice(&(true_len_last as u32).to_be_bytes());
+        s5[46] = nbits_group_lengths as u8;
+        if drt == 3 {
+            s5[47] = order_spd as u8;
+            s5[48] = octets_extra as u8;
+        }
+
+        let s6 = match bitmap_bits {
+            Some(bits) => {
+                let bmp_bytes = bits.len().div_ceil(8);
+                let sec6_len = 6 + bmp_bytes;
+                let mut v = vec![0u8; sec6_len];
+                v[0..4].copy_from_slice(&(sec6_len as u32).to_be_bytes());
+                v[4] = 6;
+                v[5] = 0;
+                for (i, &valid) in bits.iter().enumerate() {
+                    if valid {
+                        v[6 + i / 8] |= 1 << (7 - (i % 8));
+                    }
+                }
+                v
+            }
+            None => vec![0, 0, 0, 6, 6, 255],
+        };
+
+        let mut bw = BitWriterBe::new();
+        if drt == 3 && order_spd > 0 {
+            let extra_bits = octets_extra * 8;
+            for _ in 0..order_spd {
+                bw.push_u64(1, extra_bits);
+            }
+            bw.push_u64(0, extra_bits); // bias = 0
+        }
+        for (gref, _, _) in groups {
+            bw.push_u64(*gref, bpv);
+        }
+        bw.pad_byte();
+        for (_, w, _) in groups {
+            bw.push_u64((w - ref_group_widths) as u64, nbits_group_widths);
+        }
+        bw.pad_byte();
+        for (idx, (_, _, vals)) in groups.iter().enumerate() {
+            let scaled = if idx + 1 == ngroups {
+                0
+            } else {
+                vals.len() - ref_group_lengths
+            };
+            bw.push_u64(scaled as u64, nbits_group_lengths);
+        }
+        bw.pad_byte();
+        for (_, w, vals) in groups {
+            if *w > 0 {
+                for &v in vals {
+                    bw.push_u64(v, *w);
+                }
+            }
+        }
+        bw.pad_byte();
+
+        let s7_len = 5 + bw.bytes.len();
+        let mut s7 = Vec::with_capacity(s7_len);
+        s7.extend_from_slice(&(s7_len as u32).to_be_bytes());
+        s7.push(7);
+        s7.extend_from_slice(&bw.bytes);
+
+        let tot = 16 + s1.len() + s3.len() + s4.len() + s5.len() + s6.len() + s7.len() + 4;
+        let mut msg = Vec::with_capacity(tot);
+        msg.extend_from_slice(b"GRIB\0\0\0\x02");
+        msg.extend_from_slice(&(tot as u64).to_be_bytes());
+        msg.extend_from_slice(&s1);
+        msg.extend_from_slice(&s3);
+        msg.extend_from_slice(&s4);
+        msg.extend_from_slice(&s5);
+        msg.extend_from_slice(&s6);
+        msg.extend_from_slice(&s7);
+        msg.extend_from_slice(b"7777");
+        (msg, n_points)
+    }
+
+    fn count_decoded_nans(msg: &[u8], n_points: usize) -> usize {
+        let subs = scan_bytes(msg);
+        assert_eq!(subs.len(), 1);
+        let grid = GridInfo {
+            number_of_points: n_points,
+            ..Default::default()
+        };
+        let mut buf = vec![0.0_f64; n_points];
+        let mut out = OutputSlice::F64(&mut buf);
+        decode_grib2(msg, &subs[0], &grid, f64::NAN, &mut out).unwrap();
+        buf.iter().filter(|v| v.is_nan()).count()
+    }
+
+    #[test]
+    fn count_grib2_complex_missing_matches_decode_nan_count() {
+        // Test DRT 5.2 and 5.3, missing_mgmt = 1 & 2, mixed width=0 and width>0 groups
+        // Group 0: width=0, gref=maxn_bpv (all missing in mgmt 1 & 2) -> 3 vals
+        // Group 1: width=0, gref=maxn_bpv-1 (missing ONLY in mgmt 2!) -> 2 vals
+        // Group 2: width=0, gref=5 (0 missing) -> 2 vals
+        // Group 3: width=4 (maxn=15, maxn2=14), [1, 15, 14, 2] -> 1 missing (mgmt 1) / 2 missing (mgmt 2)
+        // Total points = 11
+        let bpv = 8usize;
+        let maxn_bpv = (1u64 << bpv) - 1;
+        let groups = vec![
+            (maxn_bpv, 0usize, vec![0, 0, 0]),
+            (maxn_bpv - 1, 0usize, vec![0, 0]),
+            (5u64, 0usize, vec![0, 0]),
+            (10u64, 4usize, vec![1, 15, 14, 2]),
+        ];
+
+        for &(drt, order_spd, octets_extra) in &[(2u16, 0usize, 0usize), (3u16, 2usize, 2usize)] {
+            for (mgmt, expected_missing) in [(0u8, 0usize), (1u8, 4usize), (2u8, 7usize)] {
+                let (msg, n_points) = build_complex_msg_raw(
+                    drt,
+                    mgmt,
+                    0,
+                    (-999.0f32).to_bits(),
+                    (-888.0f32).to_bits(),
+                    bpv,
+                    &groups,
+                    order_spd,
+                    octets_extra,
+                    None,
+                );
+                let subs = scan_bytes(&msg);
+                let counted = count_grib2_complex_missing(&msg, &subs[0], n_points).unwrap();
+                let decoded_nans = count_decoded_nans(&msg, n_points);
+                assert_eq!(
+                    counted, expected_missing,
+                    "drt={drt} mgmt={mgmt} counted={counted} expected={expected_missing}"
+                );
+                assert_eq!(
+                    counted, decoded_nans,
+                    "drt={drt} mgmt={mgmt} counted={counted} decoded_nans={decoded_nans}"
+                );
+            }
+        }
+
+        // Also test wide (>32-bit) width group (e.g., 40-bit group values) with mgmt=2
+        let wide_groups = vec![
+            (
+                100u64,
+                40usize,
+                vec![7, (1u64 << 40) - 1, (1u64 << 40) - 2, 42],
+            ),
+            ((1u64 << 40) - 1, 0usize, vec![0, 0]),
+        ];
+        let (wide_msg, wide_n) = build_complex_msg_raw(
+            2,
+            2,
+            0,
+            (-999.0f32).to_bits(),
+            (-888.0f32).to_bits(),
+            40,
+            &wide_groups,
+            0,
+            0,
+            None,
+        );
+        let wide_subs = scan_bytes(&wide_msg);
+        assert_eq!(
+            count_grib2_complex_missing(&wide_msg, &wide_subs[0], wide_n).unwrap(),
+            4
+        );
+        assert_eq!(count_decoded_nans(&wide_msg, wide_n), 4);
+
+        // Also test combined Section 6 bitmap + embedded missing (2 bmp missing + 2 embedded = 4)
+        let bmp_bits = [false, true, false, true, true, true];
+        let bmp_groups = vec![(10u64, 4usize, vec![1, 15, 14, 2])];
+        let (bmp_msg, bmp_n) = build_complex_msg_raw(
+            3,
+            2,
+            0,
+            (-999.0f32).to_bits(),
+            (-888.0f32).to_bits(),
+            8,
+            &bmp_groups,
+            1,
+            2,
+            Some(&bmp_bits),
+        );
+        let bmp_subs = scan_bytes(&bmp_msg);
+        assert_eq!(
+            count_grib2_complex_missing(&bmp_msg, &bmp_subs[0], bmp_n).unwrap(),
+            4
+        );
+        assert_eq!(count_decoded_nans(&bmp_msg, bmp_n), 4);
+
+        // Also test ngroups=0 constant complex field with non-zero grid points -> 0 missing
+        let (const_msg, _) = build_complex_msg_raw(2, 1, 0, 0, 0, 0, &[], 0, 0, None);
+        let const_subs = scan_bytes(&const_msg);
+        assert_eq!(
+            count_grib2_complex_missing(&const_msg, &const_subs[0], 4).unwrap(),
+            0
+        );
     }
 }

@@ -1,5 +1,5 @@
 //! WMO sign-magnitude integer encoders, fast MSB-first `BitWriter`,
-//! Section 6 bitmap builder, and GRIB2 data packing (`5.0` Simple, `5.2`/`5.3` Complex/SPD, `5.4` IEEE, `5.40` JPEG2000, `5.41` PNG, `5.42` CCSDS).
+//! Section 6 bitmap builder, and GRIB2 data packing (`5.0` Simple, `5.2`/`5.3` Complex/SPD, `5.4` IEEE, `5.40` JPEG2000, `5.41` PNG, `5.42` CCSDS, `5.50001`/`5.50002` SecondOrder).
 
 use std::io::BufWriter;
 
@@ -78,6 +78,14 @@ pub enum PackingSpec {
         bits_per_value: u8,
         decimal_scale_factor: i16,
         spatial_diff_order: u8,
+    },
+    /// Template `5.50001` / `5.50002`: ECMWF second-order grid packing (`drt`: `50001 | 50002`).
+    SecondOrder {
+        bits_per_value: u8,
+        decimal_scale_factor: i16,
+        spatial_diff_order: u8,
+        boustrophedonic: bool,
+        drt: u16,
     },
     /// Template `5.4`: Grid point data - IEEE floating point (`precision=1` f32, `precision=2` f64).
     Ieee { precision: u8 },
@@ -1020,6 +1028,20 @@ pub fn estimate_sections_5_6_7_len(values_len: usize, packing: PackingSpec) -> u
             let sec5 = if spatial_diff_order > 0 { 49 } else { 47 };
             sec5 + 6 + 5 + (values_len * bits_per_value as usize).div_ceil(8)
         }
+        PackingSpec::SecondOrder {
+            bits_per_value,
+            spatial_diff_order,
+            drt,
+            ..
+        } => {
+            let base = if drt == 50002 { 33 } else { 32 };
+            let spd = if spatial_diff_order > 0 {
+                1 + (spatial_diff_order as usize + 1) * 4
+            } else {
+                0
+            };
+            base + spd + 6 + 5 + (values_len * bits_per_value as usize).div_ceil(8)
+        }
         PackingSpec::SpectralSimple { bits_per_value, .. } => {
             24 + 6 + 5 + (values_len * bits_per_value as usize).div_ceil(8)
         }
@@ -1076,15 +1098,43 @@ pub fn append_grib2_sections_5_6_7<'a>(
     ni: Option<u32>,
     nj: Option<u32>,
 ) -> Result<(), EncodeError> {
-    append_grib2_sections_5_6_7_with_all_trunc(out, values, packing, ni, nj, None, None)
+    append_grib2_sections_5_6_7_full(out, values, packing, ni, nj, None, false, None, None)
 }
 
-pub(crate) fn append_grib2_sections_5_6_7_with_all_trunc<'a>(
+/// Encode GRIB2 Sections 5, 6, and 7 directly into `out` with full row-geometry
+/// metadata (`pl` row lengths for reduced grids and `j_points_are_consecutive` scan order).
+#[allow(clippy::too_many_arguments)]
+pub fn append_grib2_sections_5_6_7_with_grid<'a>(
     out: &mut Vec<u8>,
     values: impl Into<InputValues<'a>>,
     packing: PackingSpec,
     ni: Option<u32>,
     nj: Option<u32>,
+    pl: Option<&[u32]>,
+    j_points_are_consecutive: bool,
+) -> Result<(), EncodeError> {
+    append_grib2_sections_5_6_7_full(
+        out,
+        values,
+        packing,
+        ni,
+        nj,
+        pl,
+        j_points_are_consecutive,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_grib2_sections_5_6_7_full<'a>(
+    out: &mut Vec<u8>,
+    values: impl Into<InputValues<'a>>,
+    packing: PackingSpec,
+    ni: Option<u32>,
+    nj: Option<u32>,
+    pl: Option<&[u32]>,
+    j_points_are_consecutive: bool,
     spectral_trunc: Option<(u32, u32, u32)>,
     bifourier_trunc: Option<(u32, u32, u8)>,
 ) -> Result<(), EncodeError> {
@@ -1424,6 +1474,41 @@ pub(crate) fn append_grib2_sections_5_6_7_with_all_trunc<'a>(
                 )
             }
         }
+        PackingSpec::SecondOrder {
+            bits_per_value,
+            decimal_scale_factor,
+            spatial_diff_order,
+            boustrophedonic,
+            drt,
+        } => {
+            let mut eff_ni = ni;
+            let mut eff_nj = nj;
+            let mut owned_pl: Option<std::sync::Arc<[u32]>> = None;
+            let mut eff_j_consec = j_points_are_consecutive;
+            if boustrophedonic && pl.is_none() {
+                if let Some(s3) = extract_sec3_from_msg_prefix(out) {
+                    let g = crate::grid::parse_grib2_grid(s3, 0);
+                    eff_ni = g.ni.or(eff_ni);
+                    eff_nj = g.nj.or(eff_nj);
+                    owned_pl = g.pl;
+                    eff_j_consec = g.j_points_are_consecutive;
+                }
+            }
+            let eff_pl = pl.or(owned_pl.as_deref());
+            crate::encode::second_order::append_second_order_sections_5_6_7(
+                out,
+                values,
+                bits_per_value,
+                decimal_scale_factor,
+                spatial_diff_order,
+                boustrophedonic,
+                drt,
+                eff_ni,
+                eff_nj,
+                eff_pl,
+                eff_j_consec,
+            )
+        }
         PackingSpec::SpectralSimple {
             bits_per_value,
             decimal_scale_factor,
@@ -1545,7 +1630,7 @@ pub fn pack_grib2_sections_5_6_7<'a>(
     ))
 }
 
-fn extract_bifourier_from_msg_prefix(buf: &[u8]) -> Option<(u32, u32, u8)> {
+fn extract_sec3_from_msg_prefix(buf: &[u8]) -> Option<&[u8]> {
     if buf.len() < 40 || &buf[0..16] != &[0u8; 16] {
         return None;
     }
@@ -1558,18 +1643,22 @@ fn extract_bifourier_from_msg_prefix(buf: &[u8]) -> Option<(u32, u32, u8)> {
             return None;
         }
         if snum == 3 {
-            let s3 = &buf[cur..cur + slen];
-            if s3.len() >= 24 {
-                let gdt = u16::from_be_bytes([s3[12], s3[13]]);
-                if matches!(gdt, 61..=63) {
-                    let bif_i = u32::from_be_bytes([s3[15], s3[16], s3[17], s3[18]]);
-                    let bif_j = u32::from_be_bytes([s3[19], s3[20], s3[21], s3[22]]);
-                    return Some((bif_i, bif_j, s3[23]));
-                }
-            }
-            return None;
+            return Some(&buf[cur..cur + slen]);
         }
         cur += slen;
+    }
+    None
+}
+
+fn extract_bifourier_from_msg_prefix(buf: &[u8]) -> Option<(u32, u32, u8)> {
+    let s3 = extract_sec3_from_msg_prefix(buf)?;
+    if s3.len() >= 24 {
+        let gdt = u16::from_be_bytes([s3[12], s3[13]]);
+        if matches!(gdt, 61..=63) {
+            let bif_i = u32::from_be_bytes([s3[15], s3[16], s3[17], s3[18]]);
+            let bif_j = u32::from_be_bytes([s3[19], s3[20], s3[21], s3[22]]);
+            return Some((bif_i, bif_j, s3[23]));
+        }
     }
     None
 }

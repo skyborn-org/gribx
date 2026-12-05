@@ -10,49 +10,180 @@ use gribx_registry::time::{
 
 use crate::bitstream::{signed2, signed4, u16_be, u32_be, u64_be};
 use crate::encode::packing::{
-    append_grib2_sections_5_6_7_with_all_trunc, encode_signed1, encode_signed4,
-    estimate_sections_5_6_7_len, InputValues, PackingSpec,
+    append_grib2_sections_5_6_7_full, encode_signed1, encode_signed4, estimate_sections_5_6_7_len,
+    InputValues, PackingSpec,
 };
 use crate::encode::sections::{build_section0, encode_surface_level, step_type_to_stat_proc};
 use crate::error::EncodeError;
 use crate::grid::parse_grib2_grid;
 
-/// Optional Section 0, Section 1, and Section 4 overrides applied when cloning a GRIB2 template.
+/// All GRIB2 override keys supported by [`TemplateOverrides`] and template cloning.
+pub const SUPPORTED_TEMPLATE_OVERRIDE_KEYS: &[&str] = &[
+    // Section 0
+    "discipline",
+    // Section 1
+    "centre",
+    "subCentre",
+    "tablesVersion",
+    "localTablesVersion",
+    "significanceOfReferenceTime",
+    "dataDate",
+    "dataTime",
+    "productionStatusOfProcessedData",
+    "typeOfProcessedData",
+    "dataType",
+    // Section 2 (local-use / MARS)
+    "localDefinitionNumber",
+    "marsClass",
+    "marsType",
+    "marsStream",
+    "experimentVersionNumber",
+    "expver",
+    // Section 4 (parameter)
+    "parameterCategory",
+    "parameterNumber",
+    "shortName",
+    "paramId",
+    // Section 4 (process & cutoff)
+    "typeOfGeneratingProcess",
+    "backgroundProcess",
+    "generatingProcessIdentifier",
+    "hoursAfterDataCutoff",
+    "minutesAfterDataCutoff",
+    // Section 4 (levels / fixed surfaces)
+    "typeOfLevel",
+    "level",
+    "topLevel",
+    "typeOfSecondFixedSurface",
+    "scaleFactorOfSecondFixedSurface",
+    "scaledValueOfSecondFixedSurface",
+    "secondLevel",
+    "bottomLevel",
+    "level2",
+    // Section 4 (time / step / statistical)
+    "stepUnits",
+    "indicatorOfUnitOfTimeRange",
+    "stepRange",
+    "startStep",
+    "forecastTime",
+    "endStep",
+    "stepType",
+    // Section 4 (ensemble)
+    "typeOfEnsembleForecast",
+    "perturbationNumber",
+    "number",
+    "numberOfForecastsInEnsemble",
+    "totalNumber",
+];
+
+/// Return `true` if `key` is a supported template override key name.
+#[inline]
+pub fn is_supported_template_override_key(key: &str) -> bool {
+    SUPPORTED_TEMPLATE_OVERRIDE_KEYS.contains(&key)
+}
+
+/// Optional Section 0, Section 1, Section 2, and Section 4 overrides applied when cloning a GRIB2 template.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TemplateOverrides {
+    // Section 0
     pub discipline: Option<u8>,
+    // Section 1
     pub centre: Option<u16>,
     pub sub_centre: Option<u16>,
+    pub tables_version: Option<u8>,
+    pub local_tables_version: Option<u8>,
+    pub significance_of_reference_time: Option<u8>,
     pub data_date: Option<u32>,
     pub data_time: Option<u32>,
+    pub production_status: Option<u8>,
+    pub type_of_processed_data: Option<u8>,
+    // Section 2 (local-use / MARS)
+    pub local_definition_number: Option<u16>,
+    pub mars_class: Option<u16>,
+    pub mars_type: Option<u16>,
+    pub mars_stream: Option<u16>,
+    pub experiment_version_number: Option<[u8; 4]>,
+    // Section 4 (parameter, process & cutoff)
     pub parameter_category: Option<u8>,
     pub parameter_number: Option<u8>,
+    pub type_of_generating_process: Option<u8>,
+    pub background_process: Option<u8>,
     pub generating_process_identifier: Option<u8>,
+    pub hours_after_data_cutoff: Option<u16>,
+    pub minutes_after_data_cutoff: Option<u8>,
+    // Section 4 (fixed surfaces)
     pub type_of_level: Option<String>,
     pub level: Option<f64>,
+    pub type_of_second_fixed_surface: Option<u8>,
+    pub scale_factor_of_second_fixed_surface: Option<Option<i8>>,
+    pub scaled_value_of_second_fixed_surface: Option<Option<u32>>,
+    pub second_level: Option<f64>,
+    // Section 4 (step & statistical)
     pub step_units: Option<u8>,
     pub start_step: Option<i32>,
     pub end_step: Option<i32>,
     pub step_type: Option<String>,
+    // Section 4 (ensemble)
+    pub type_of_ensemble_forecast: Option<u8>,
+    pub perturbation_number: Option<u8>,
+    pub number_of_forecasts_in_ensemble: Option<u8>,
 }
 
 impl TemplateOverrides {
     #[inline]
+    pub fn has_sec1_overrides(&self) -> bool {
+        self.centre.is_some()
+            || self.sub_centre.is_some()
+            || self.tables_version.is_some()
+            || self.local_tables_version.is_some()
+            || self.significance_of_reference_time.is_some()
+            || self.data_date.is_some()
+            || self.data_time.is_some()
+            || self.production_status.is_some()
+            || self.type_of_processed_data.is_some()
+    }
+
+    #[inline]
+    pub fn has_sec2_overrides(&self) -> bool {
+        self.local_definition_number.is_some()
+            || self.mars_class.is_some()
+            || self.mars_type.is_some()
+            || self.mars_stream.is_some()
+            || self.experiment_version_number.is_some()
+    }
+
+    #[inline]
+    pub fn has_sec4_overrides(&self) -> bool {
+        self.parameter_category.is_some()
+            || self.parameter_number.is_some()
+            || self.type_of_generating_process.is_some()
+            || self.background_process.is_some()
+            || self.generating_process_identifier.is_some()
+            || self.hours_after_data_cutoff.is_some()
+            || self.minutes_after_data_cutoff.is_some()
+            || self.type_of_level.is_some()
+            || self.level.is_some()
+            || self.type_of_second_fixed_surface.is_some()
+            || self.scale_factor_of_second_fixed_surface.is_some()
+            || self.scaled_value_of_second_fixed_surface.is_some()
+            || self.second_level.is_some()
+            || self.step_units.is_some()
+            || self.start_step.is_some()
+            || self.end_step.is_some()
+            || self.step_type.is_some()
+            || self.type_of_ensemble_forecast.is_some()
+            || self.perturbation_number.is_some()
+            || self.number_of_forecasts_in_ensemble.is_some()
+            || self.data_date.is_some()
+            || self.data_time.is_some()
+    }
+
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.discipline.is_none()
-            && self.centre.is_none()
-            && self.sub_centre.is_none()
-            && self.data_date.is_none()
-            && self.data_time.is_none()
-            && self.parameter_category.is_none()
-            && self.parameter_number.is_none()
-            && self.generating_process_identifier.is_none()
-            && self.type_of_level.is_none()
-            && self.level.is_none()
-            && self.step_units.is_none()
-            && self.start_step.is_none()
-            && self.end_step.is_none()
-            && self.step_type.is_none()
+            && !self.has_sec1_overrides()
+            && !self.has_sec2_overrides()
+            && !self.has_sec4_overrides()
     }
 }
 
@@ -615,7 +746,26 @@ fn resolve_template_packing(
                 decimal_scale_factor: dec,
             })
         }
-        50000 | 50001 | 50002 => Err(EncodeError::UnsupportedPacking {
+        50001 | 50002 => {
+            let min_len = if drt == 50002 { 33 } else { 32 };
+            if s5.len() < min_len {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: format!("template Section 5.{drt} too short ({} bytes)", s5.len()),
+                });
+            }
+            let tpl_bpv = s5[19];
+            let tpl_dec = signed2(&s5[17..19]) as i16;
+            let boustrophedonic = drt == 50002 && (s5[31] & 0x80) != 0;
+            let spatial_diff_order = if drt == 50002 { s5[32] } else { s5[31] };
+            Ok(PackingSpec::SecondOrder {
+                bits_per_value: resolve_bpv(tpl_bpv),
+                decimal_scale_factor: dec_override.unwrap_or(tpl_dec),
+                spatial_diff_order,
+                boustrophedonic,
+                drt,
+            })
+        }
+        50000 => Err(EncodeError::UnsupportedPacking {
             msg: format!(
                 "template uses decode-only packing template 5.{drt}; pass an explicit packing= override (e.g. packing='simple')"
             ),
@@ -733,12 +883,19 @@ fn write_statistical_block(
     Ok(())
 }
 
+#[inline]
+fn layer_type_of_level_to_grib2_surface(tol: &str) -> Option<(u8, f64)> {
+    match tol {
+        "depthBelowLandLayer" => Some((106, 1.0)),
+        "isobaricLayer" => Some((100, 100.0)),
+        "sigmaLayer" => Some((104, 1.0)),
+        "hybridLayer" => Some((105, 1.0)),
+        _ => None,
+    }
+}
+
 fn patch_section1(s1: &mut [u8], overrides: &TemplateOverrides) -> Result<(), EncodeError> {
-    if overrides.centre.is_none()
-        && overrides.sub_centre.is_none()
-        && overrides.data_date.is_none()
-        && overrides.data_time.is_none()
-    {
+    if !overrides.has_sec1_overrides() {
         return Ok(());
     }
     if s1.len() < 19 {
@@ -749,11 +906,30 @@ fn patch_section1(s1: &mut [u8], overrides: &TemplateOverrides) -> Result<(), En
             ),
         });
     }
+    if (overrides.production_status.is_some() || overrides.type_of_processed_data.is_some())
+        && s1.len() < 21
+    {
+        return Err(EncodeError::InvalidTemplate {
+            msg: format!(
+                "GRIB2 template Section 1 too short ({} bytes) for productionStatus/typeOfProcessedData override",
+                s1.len()
+            ),
+        });
+    }
     if let Some(centre) = overrides.centre {
         s1[5..7].copy_from_slice(&centre.to_be_bytes());
     }
     if let Some(sub_centre) = overrides.sub_centre {
         s1[7..9].copy_from_slice(&sub_centre.to_be_bytes());
+    }
+    if let Some(tv) = overrides.tables_version {
+        s1[9] = tv;
+    }
+    if let Some(ltv) = overrides.local_tables_version {
+        s1[10] = ltv;
+    }
+    if let Some(srt) = overrides.significance_of_reference_time {
+        s1[11] = srt;
     }
     if let Some(dd) = overrides.data_date {
         let year = u16::try_from(dd / 10_000).map_err(|_| EncodeError::InvalidParameter {
@@ -776,6 +952,241 @@ fn patch_section1(s1: &mut [u8], overrides: &TemplateOverrides) -> Result<(), En
         s1[17] = mm;
         s1[18] = ss;
     }
+    if let Some(ps) = overrides.production_status {
+        s1[19] = ps;
+    }
+    if let Some(topd) = overrides.type_of_processed_data {
+        s1[20] = topd;
+    }
+    Ok(())
+}
+
+pub(crate) fn patch_section2(
+    s2: &mut Vec<u8>,
+    s1: &[u8],
+    overrides: &TemplateOverrides,
+) -> Result<(), EncodeError> {
+    if !overrides.has_sec2_overrides() {
+        return Ok(());
+    }
+    if s1.len() < 9 {
+        return Err(EncodeError::InvalidTemplate {
+            msg: format!(
+                "GRIB2 template Section 1 too short ({} bytes) for Section 2 override",
+                s1.len()
+            ),
+        });
+    }
+    if s2.len() <= 5 {
+        return Err(EncodeError::InvalidTemplate {
+            msg: format!(
+                "GRIB2 template Section 2 too short ({} bytes) for local override",
+                s2.len()
+            ),
+        });
+    }
+
+    let centre = u16_be(&s1[5..7]);
+    let sub_centre = u16_be(&s1[7..9]);
+    let production_status = if s1.len() > 19 { s1[19] } else { 0 };
+
+    let mut pos = 5usize;
+    match production_status {
+        4 | 5 => {
+            if pos + 4 > s2.len() {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: "GRIB2 template Section 2 truncated in TIGGE-LAM prefix".to_string(),
+                });
+            }
+            pos += 4;
+        }
+        8 | 9 => {
+            if pos + 6 > s2.len() {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: "GRIB2 template Section 2 truncated in UERRA prefix".to_string(),
+                });
+            }
+            pos += 6;
+        }
+        10 | 11 => {
+            if pos + 2 > s2.len() {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: "GRIB2 template Section 2 truncated in CRRA version prefix".to_string(),
+                });
+            }
+            let ver = u16_be(&s2[pos..pos + 2]);
+            pos += 2;
+            if pos + 2 > s2.len() {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: "GRIB2 template Section 2 truncated in CRRA suiteName prefix".to_string(),
+                });
+            }
+            pos += 2;
+            if ver == 2 {
+                if pos + 4 > s2.len() {
+                    return Err(EncodeError::InvalidTemplate {
+                        msg: "GRIB2 template Section 2 truncated in CRRA v2 expver prefix"
+                            .to_string(),
+                    });
+                }
+                pos += 4;
+            } else if ver == 3 {
+                if centre != 98 {
+                    if pos + 2 > s2.len() {
+                        return Err(EncodeError::InvalidTemplate {
+                            msg: "GRIB2 template Section 2 truncated in CRRA v3 class prefix"
+                                .to_string(),
+                        });
+                    }
+                    pos += 2;
+                }
+                if pos + 4 > s2.len() {
+                    return Err(EncodeError::InvalidTemplate {
+                        msg: "GRIB2 template Section 2 truncated in CRRA v3 expver prefix"
+                            .to_string(),
+                    });
+                }
+                pos += 4;
+            }
+        }
+        12 | 13 => {
+            if pos + 4 > s2.len() {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: "GRIB2 template Section 2 truncated in DestinE prefix".to_string(),
+                });
+            }
+            let ver = u16_be(&s2[pos..pos + 2]);
+            let dataset = u16_be(&s2[pos + 2..pos + 4]);
+            pos += 4;
+            if dataset == 1 || dataset == 3 {
+                if pos + 10 > s2.len() {
+                    return Err(EncodeError::InvalidTemplate {
+                        msg: "GRIB2 template Section 2 truncated in DestinE climate-dt prefix"
+                            .to_string(),
+                    });
+                }
+                pos += 10;
+            } else if dataset == 4 {
+                if pos + 8 > s2.len() {
+                    return Err(EncodeError::InvalidTemplate {
+                        msg: "GRIB2 template Section 2 truncated in DestinE extremes-dt prefix"
+                            .to_string(),
+                    });
+                }
+                pos += 8;
+            }
+            if ver == 2 {
+                if pos + 2 > s2.len() {
+                    return Err(EncodeError::InvalidTemplate {
+                        msg: "GRIB2 template Section 2 truncated in DestinE v2 prefix".to_string(),
+                    });
+                }
+                pos += 2;
+            }
+        }
+        14..=17 => {
+            if pos + 2 > s2.len() {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: "GRIB2 template Section 2 truncated in local version prefix".to_string(),
+                });
+            }
+            pos += 2;
+        }
+        _ => {}
+    }
+
+    if pos + 2 > s2.len() {
+        return Err(EncodeError::InvalidTemplate {
+            msg: format!(
+                "GRIB2 template Section 2 truncated before localDefinitionNumber at offset {pos}"
+            ),
+        });
+    }
+    if let Some(ldn) = overrides.local_definition_number {
+        s2[pos..pos + 2].copy_from_slice(&ldn.to_be_bytes());
+    }
+    let eff_ldn = u16_be(&s2[pos..pos + 2]);
+    pos += 2;
+
+    let has_mars_overrides = overrides.mars_class.is_some()
+        || overrides.mars_type.is_some()
+        || overrides.mars_stream.is_some()
+        || overrides.experiment_version_number.is_some();
+    if !has_mars_overrides {
+        return Ok(());
+    }
+
+    if eff_ldn == 0 {
+        return Err(EncodeError::InvalidTemplate {
+            msg: "cannot patch MARS fields on Section 2 with localDefinitionNumber=0".to_string(),
+        });
+    }
+
+    let centre_for_local = if centre != 98 && sub_centre == 98 {
+        98
+    } else {
+        centre
+    };
+
+    if centre_for_local == 98 {
+        let needed = if overrides.experiment_version_number.is_some() {
+            10
+        } else {
+            6
+        };
+        if pos + needed > s2.len() {
+            return Err(EncodeError::InvalidTemplate {
+                msg: format!(
+                    "GRIB2 template Section 2 too short ({} bytes) for ECMWF MARS block at offset {pos}",
+                    s2.len()
+                ),
+            });
+        }
+        if let Some(mc) = overrides.mars_class {
+            s2[pos..pos + 2].copy_from_slice(&mc.to_be_bytes());
+        }
+        if let Some(mt) = overrides.mars_type {
+            s2[pos + 2..pos + 4].copy_from_slice(&mt.to_be_bytes());
+        }
+        if let Some(ms) = overrides.mars_stream {
+            s2[pos + 4..pos + 6].copy_from_slice(&ms.to_be_bytes());
+        }
+        if let Some(expver) = overrides.experiment_version_number {
+            s2[pos + 6..pos + 10].copy_from_slice(&expver);
+        }
+    } else if centre_for_local == 82 {
+        if pos + 8 > s2.len() {
+            return Err(EncodeError::InvalidTemplate {
+                msg: format!(
+                    "GRIB2 template Section 2 too short ({} bytes) for centre 82 MARS block at offset {pos}",
+                    s2.len()
+                ),
+            });
+        }
+        if let Some(mc) = overrides.mars_class {
+            s2[pos] = u8::try_from(mc).map_err(|_| EncodeError::InvalidParameter {
+                msg: format!("marsClass {mc} out of u8 range for centre 82"),
+            })?;
+        }
+        if let Some(mt) = overrides.mars_type {
+            s2[pos + 1] = u8::try_from(mt).map_err(|_| EncodeError::InvalidParameter {
+                msg: format!("marsType {mt} out of u8 range for centre 82"),
+            })?;
+        }
+        if let Some(ms) = overrides.mars_stream {
+            s2[pos + 2..pos + 4].copy_from_slice(&ms.to_be_bytes());
+        }
+        if let Some(expver) = overrides.experiment_version_number {
+            s2[pos + 4..pos + 8].copy_from_slice(&expver);
+        }
+    } else {
+        return Err(EncodeError::InvalidTemplate {
+            msg: format!(
+                "Section 2 MARS overrides require centre/subCentre 98 or 82, got centre={centre}, subCentre={sub_centre}"
+            ),
+        });
+    }
+
     Ok(())
 }
 
@@ -784,18 +1195,7 @@ fn patch_section4(
     s1: &[u8],
     overrides: &TemplateOverrides,
 ) -> Result<(), EncodeError> {
-    if overrides.parameter_category.is_none()
-        && overrides.parameter_number.is_none()
-        && overrides.generating_process_identifier.is_none()
-        && overrides.type_of_level.is_none()
-        && overrides.level.is_none()
-        && overrides.step_units.is_none()
-        && overrides.start_step.is_none()
-        && overrides.end_step.is_none()
-        && overrides.step_type.is_none()
-        && overrides.data_date.is_none()
-        && overrides.data_time.is_none()
-    {
+    if !overrides.has_sec4_overrides() {
         return Ok(());
     }
     if s4.len() < 11 {
@@ -811,12 +1211,28 @@ fn patch_section4(
         s4[10] = num;
     }
 
-    let Some((pdt, ft_pos, surf_pos)) = grib2_pdt_offsets(s4) else {
+    let Some((mut pdt, ft_pos, surf_pos)) = grib2_pdt_offsets(s4) else {
         return Err(EncodeError::InvalidTemplate {
             msg: "GRIB2 template Section 4 missing PDT header".to_string(),
         });
     };
 
+    if let Some(tgp) = overrides.type_of_generating_process {
+        if ft_pos + 1 > s4.len() {
+            return Err(EncodeError::InvalidTemplate {
+                msg: format!("template Section 4.{pdt} truncated before typeOfGeneratingProcess"),
+            });
+        }
+        s4[ft_pos] = tgp;
+    }
+    if let Some(bp) = overrides.background_process {
+        if ft_pos + 2 > s4.len() {
+            return Err(EncodeError::InvalidTemplate {
+                msg: format!("template Section 4.{pdt} truncated before backgroundProcess"),
+            });
+        }
+        s4[ft_pos + 1] = bp;
+    }
     if let Some(gpi) = overrides.generating_process_identifier {
         if ft_pos + 3 > s4.len() {
             return Err(EncodeError::InvalidTemplate {
@@ -827,9 +1243,31 @@ fn patch_section4(
         }
         s4[ft_pos + 2] = gpi;
     }
+    if let Some(hours) = overrides.hours_after_data_cutoff {
+        if ft_pos + 5 > s4.len() {
+            return Err(EncodeError::InvalidTemplate {
+                msg: format!("template Section 4.{pdt} truncated before hoursAfterDataCutoff"),
+            });
+        }
+        s4[ft_pos + 3..ft_pos + 5].copy_from_slice(&hours.to_be_bytes());
+    }
+    if let Some(mins) = overrides.minutes_after_data_cutoff {
+        if ft_pos + 6 > s4.len() {
+            return Err(EncodeError::InvalidTemplate {
+                msg: format!("template Section 4.{pdt} truncated before minutesAfterDataCutoff"),
+            });
+        }
+        s4[ft_pos + 5] = mins;
+    }
 
     let production_status = if s1.len() > 19 { s1[19] } else { 0 };
-    if overrides.type_of_level.is_some() || overrides.level.is_some() {
+    let has_first_surface = overrides.type_of_level.is_some() || overrides.level.is_some();
+    let has_second_surface = overrides.type_of_second_fixed_surface.is_some()
+        || overrides.scale_factor_of_second_fixed_surface.is_some()
+        || overrides.scaled_value_of_second_fixed_surface.is_some()
+        || overrides.second_level.is_some();
+
+    if has_first_surface || has_second_surface {
         if matches!(pdt, 32..=34) {
             return Err(EncodeError::InvalidParameter {
                 msg: format!(
@@ -844,11 +1282,16 @@ fn patch_section4(
         }
 
         if let Some(tol) = overrides.type_of_level.as_deref() {
-            let (surf_type, mult) = type_of_level_to_grib2_surface(tol).ok_or_else(|| {
-                EncodeError::InvalidParameter {
-                    msg: format!("unsupported GRIB2 typeOfLevel '{tol}'"),
-                }
-            })?;
+            let (surf_type, mult, is_layer) =
+                if let Some((s, m)) = type_of_level_to_grib2_surface(tol) {
+                    (s, m, false)
+                } else if let Some((s, m)) = layer_type_of_level_to_grib2_surface(tol) {
+                    (s, m, true)
+                } else {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!("unsupported GRIB2 typeOfLevel '{tol}'"),
+                    });
+                };
             s4[surf_pos] = surf_type;
             if let Some(lvl) = overrides.level {
                 let (sf, sv) = encode_surface_level(lvl * mult, surf_type, production_status)?;
@@ -862,8 +1305,16 @@ fn patch_section4(
                 s4[surf_pos + 1] = 0xff;
                 s4[surf_pos + 2..surf_pos + 6].fill(0xff);
             }
-            // Switching to a single-surface level clears the second fixed surface.
-            s4[surf_pos + 6..surf_pos + 12].fill(0xff);
+            if is_layer {
+                let prev_t2 = s4[surf_pos + 6];
+                s4[surf_pos + 6] = surf_type;
+                if prev_t2 != surf_type {
+                    s4[surf_pos + 7..surf_pos + 12].fill(0xff);
+                }
+            } else {
+                // Switching to a single-surface level clears the second fixed surface.
+                s4[surf_pos + 6..surf_pos + 12].fill(0xff);
+            }
         } else if let Some(lvl) = overrides.level {
             let surf_type = s4[surf_pos];
             let mult = if surf_type == 100 { 100.0 } else { 1.0 };
@@ -874,6 +1325,103 @@ fn patch_section4(
             };
             s4[surf_pos + 2..surf_pos + 6]
                 .copy_from_slice(&sv.unwrap_or(0xffff_ffff).to_be_bytes());
+        }
+
+        // Apply second-surface overrides AFTER any first-surface clearing.
+        if let Some(t2) = overrides.type_of_second_fixed_surface {
+            s4[surf_pos + 6] = t2;
+            if t2 == 255
+                && overrides.second_level.is_none()
+                && overrides.scale_factor_of_second_fixed_surface.is_none()
+                && overrides.scaled_value_of_second_fixed_surface.is_none()
+            {
+                s4[surf_pos + 7..surf_pos + 12].fill(0xff);
+            }
+        } else if overrides.second_level.is_some() && s4[surf_pos + 6] == 255 {
+            s4[surf_pos + 6] = s4[surf_pos];
+        }
+
+        if let Some(lvl2) = overrides.second_level {
+            let t2 = s4[surf_pos + 6];
+            let mult2 = if t2 == 100 {
+                if overrides.type_of_level.as_deref() == Some("isobaricInPa") {
+                    1.0
+                } else {
+                    100.0
+                }
+            } else {
+                1.0
+            };
+            let (sf2, sv2) = encode_surface_level(lvl2 * mult2, t2, production_status)?;
+            s4[surf_pos + 7] = match sf2 {
+                Some(v) => encode_signed1(v as i64)?,
+                None => 0xff,
+            };
+            s4[surf_pos + 8..surf_pos + 12]
+                .copy_from_slice(&sv2.unwrap_or(0xffff_ffff).to_be_bytes());
+        }
+
+        if let Some(sf2_opt) = overrides.scale_factor_of_second_fixed_surface {
+            s4[surf_pos + 7] = match sf2_opt {
+                Some(v) => encode_signed1(v as i64)?,
+                None => 0xff,
+            };
+        }
+        if let Some(sv2_opt) = overrides.scaled_value_of_second_fixed_surface {
+            s4[surf_pos + 8..surf_pos + 12]
+                .copy_from_slice(&sv2_opt.unwrap_or(0xffff_ffff).to_be_bytes());
+        }
+    }
+
+    // Run ensemble promotion (0->1 / 8->11) BEFORE statistical block patching/promotion (0<->8 / 1<->11)
+    // so `stat_pos` (34 vs 37) is always exact.
+    let has_ens_override = overrides.type_of_ensemble_forecast.is_some()
+        || overrides.perturbation_number.is_some()
+        || overrides.number_of_forecasts_in_ensemble.is_some();
+    if has_ens_override {
+        match pdt {
+            0 | 8 => {
+                if s4.len() < 34 {
+                    return Err(EncodeError::InvalidTemplate {
+                        msg: format!("template Section 4.{pdt} shorter than 34 bytes"),
+                    });
+                }
+                let pert = overrides.perturbation_number.unwrap_or(0);
+                let ens_type =
+                    overrides
+                        .type_of_ensemble_forecast
+                        .unwrap_or(if pert > 0 { 3 } else { 1 });
+                let total = overrides.number_of_forecasts_in_ensemble.unwrap_or(0);
+                s4.splice(34..34, [ens_type, pert, total]);
+                let new_pdt: u16 = if pdt == 0 { 1 } else { 11 };
+                s4[7..9].copy_from_slice(&new_pdt.to_be_bytes());
+                let new_len = (s4.len() as u32).to_be_bytes();
+                s4[0..4].copy_from_slice(&new_len);
+                pdt = new_pdt;
+            }
+            1 | 11 => {
+                if s4.len() < 37 {
+                    return Err(EncodeError::InvalidTemplate {
+                        msg: format!("template Section 4.{pdt} shorter than 37 bytes"),
+                    });
+                }
+                if let Some(t) = overrides.type_of_ensemble_forecast {
+                    s4[34] = t;
+                }
+                if let Some(p) = overrides.perturbation_number {
+                    s4[35] = p;
+                }
+                if let Some(n) = overrides.number_of_forecasts_in_ensemble {
+                    s4[36] = n;
+                }
+            }
+            _ => {
+                return Err(EncodeError::InvalidParameter {
+                    msg: format!(
+                        "ensemble overrides are only supported for PDT 4.0/4.1/4.8/4.11, got PDT 4.{pdt}"
+                    ),
+                });
+            }
         }
     }
 
@@ -1141,20 +1689,27 @@ pub fn encode_from_template_with_options<'a>(
 
     let discipline = overrides.discipline.unwrap_or(tpl.discipline);
     let mut patched_s1: Option<Vec<u8>> = None;
+    let mut patched_s2: Option<Vec<u8>> = None;
     let mut patched_s4: Option<Vec<u8>> = None;
 
-    if overrides.centre.is_some()
-        || overrides.sub_centre.is_some()
-        || overrides.data_date.is_some()
-        || overrides.data_time.is_some()
-    {
+    if overrides.has_sec1_overrides() {
         let mut v = tpl.sec1.to_vec();
         patch_section1(&mut v, overrides)?;
         patched_s1 = Some(v);
     }
     let s1_ref: &[u8] = patched_s1.as_deref().unwrap_or(tpl.sec1);
 
-    if !overrides.is_empty() {
+    if overrides.has_sec2_overrides() {
+        let s2 = tpl.sec2.ok_or_else(|| EncodeError::InvalidTemplate {
+            msg: "GRIB2 template has no Section 2 for local/MARS override".to_string(),
+        })?;
+        let mut v = s2.to_vec();
+        patch_section2(&mut v, s1_ref, overrides)?;
+        patched_s2 = Some(v);
+    }
+    let s2_ref: Option<&[u8]> = patched_s2.as_deref().or(tpl.sec2);
+
+    if overrides.has_sec4_overrides() {
         let mut v = tpl.sec4.to_vec();
         patch_section4(&mut v, s1_ref, overrides)?;
         patched_s4 = Some(v);
@@ -1163,7 +1718,7 @@ pub fn encode_from_template_with_options<'a>(
 
     let cap = 16
         + s1_ref.len()
-        + tpl.sec2.map_or(0, |s| s.len())
+        + s2_ref.map_or(0, |s| s.len())
         + tpl.sec3.len()
         + s4_ref.len()
         + estimate_sections_5_6_7_len(values.len(), resolved_packing)
@@ -1171,17 +1726,19 @@ pub fn encode_from_template_with_options<'a>(
     let mut out = Vec::with_capacity(cap);
     out.resize(16, 0);
     out.extend_from_slice(s1_ref);
-    if let Some(s2) = tpl.sec2 {
+    if let Some(s2) = s2_ref {
         out.extend_from_slice(s2);
     }
     out.extend_from_slice(tpl.sec3);
     out.extend_from_slice(s4_ref);
-    append_grib2_sections_5_6_7_with_all_trunc(
+    append_grib2_sections_5_6_7_full(
         &mut out,
         values,
         resolved_packing,
         grid.ni,
         grid.nj,
+        grid.pl.as_deref(),
+        grid.j_points_are_consecutive,
         spectral_trunc,
         bifourier_trunc,
     )?;
@@ -1423,5 +1980,525 @@ mod tests {
             msg.contains("2") && msg.contains("2 submessage"),
             "got: {msg}"
         );
+    }
+
+    fn inject_sec2(raw_msg: &[u8], s2: &[u8]) -> Vec<u8> {
+        let subs = scan_bytes(raw_msg);
+        let s1 = subs[0].sections[1].unwrap().slice(raw_msg);
+        let s3 = subs[0].sections[3].unwrap().slice(raw_msg);
+        let s4 = subs[0].sections[4].unwrap().slice(raw_msg);
+        let s5 = subs[0].sections[5].unwrap().slice(raw_msg);
+        let s6 = subs[0].sections[6].unwrap().slice(raw_msg);
+        let s7 = subs[0].sections[7].unwrap().slice(raw_msg);
+        let mut out = Vec::new();
+        out.resize(16, 0);
+        out.extend_from_slice(s1);
+        out.extend_from_slice(s2);
+        out.extend_from_slice(s3);
+        out.extend_from_slice(s4);
+        out.extend_from_slice(s5);
+        out.extend_from_slice(s6);
+        out.extend_from_slice(s7);
+        out.extend_from_slice(b"7777");
+        let total = out.len() as u64;
+        out[0..16].copy_from_slice(&build_section0(raw_msg[6], total));
+        out
+    }
+
+    #[test]
+    fn template_override_key_registry_and_flags() {
+        assert!(is_supported_template_override_key("discipline"));
+        assert!(is_supported_template_override_key("tablesVersion"));
+        assert!(is_supported_template_override_key("marsClass"));
+        assert!(is_supported_template_override_key("expver"));
+        assert!(is_supported_template_override_key("hoursAfterDataCutoff"));
+        assert!(is_supported_template_override_key("secondLevel"));
+        assert!(is_supported_template_override_key("bottomLevel"));
+        assert!(is_supported_template_override_key("perturbationNumber"));
+        assert!(!is_supported_template_override_key("unknownNonExistentKey"));
+
+        let empty = TemplateOverrides::default();
+        assert!(empty.is_empty());
+        assert!(!empty.has_sec1_overrides());
+        assert!(!empty.has_sec2_overrides());
+        assert!(!empty.has_sec4_overrides());
+
+        let sec1_only = TemplateOverrides {
+            tables_version: Some(33),
+            ..Default::default()
+        };
+        assert!(!sec1_only.is_empty());
+        assert!(sec1_only.has_sec1_overrides());
+        assert!(!sec1_only.has_sec2_overrides());
+        assert!(!sec1_only.has_sec4_overrides());
+
+        let sec2_only = TemplateOverrides {
+            mars_class: Some(23),
+            ..Default::default()
+        };
+        assert!(!sec2_only.is_empty());
+        assert!(!sec2_only.has_sec1_overrides());
+        assert!(sec2_only.has_sec2_overrides());
+        assert!(!sec2_only.has_sec4_overrides());
+    }
+
+    #[test]
+    fn template_extended_section1_overrides_and_length_validation() {
+        let spec = base_spec();
+        let vals: Vec<f64> = (0..12).map(|i| 250.0 + i as f64).collect();
+        let tpl = encode_grib2_message(
+            &vals,
+            &spec,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+
+        let ov = TemplateOverrides {
+            tables_version: Some(34),
+            local_tables_version: Some(2),
+            significance_of_reference_time: Some(3),
+            production_status: Some(2),
+            type_of_processed_data: Some(4),
+            ..Default::default()
+        };
+        let cloned =
+            encode_from_template_with_options(&tpl, &vals, &ov, TemplatePacking::default(), 0)
+                .unwrap();
+        let subs = scan_bytes(&cloned);
+        let s1 = subs[0].sections[1].unwrap().slice(&cloned);
+        assert_eq!(s1[9], 34);
+        assert_eq!(s1[10], 2);
+        assert_eq!(s1[11], 3);
+        assert_eq!(s1[19], 2);
+        assert_eq!(s1[20], 4);
+
+        let mut short_s1 = vec![0u8; 19];
+        short_s1[0..4].copy_from_slice(&19u32.to_be_bytes());
+        short_s1[4] = 1;
+        let err = patch_section1(&mut short_s1, &ov).unwrap_err();
+        assert!(matches!(err, EncodeError::InvalidTemplate { .. }));
+    }
+
+    #[test]
+    fn template_section2_mars_patching_centres_and_prefixes() {
+        let vals: Vec<f64> = (0..12).map(|i| 250.0 + i as f64).collect();
+        let mut spec98 = base_spec();
+        spec98.centre = 98;
+        let raw98 = encode_grib2_message(
+            &vals,
+            &spec98,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+
+        // Missing Section 2 fails cleanly when Section 2 override is requested.
+        let ov_missing = TemplateOverrides {
+            mars_class: Some(23),
+            ..Default::default()
+        };
+        let err_missing = encode_from_template_with_options(
+            &raw98,
+            &vals,
+            &ov_missing,
+            TemplatePacking::default(),
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err_missing, EncodeError::InvalidTemplate { .. }));
+
+        // Centre 98 standard ECMWF Section 2 with trailing custom payload preserved verbatim.
+        let mut s2_98 = vec![
+            0, 0, 0, 21, 2, // header (len=21)
+            0, 1, // ldn = 1
+            0, 1, // class = od (1)
+            0, 9, // type = fc (9)
+            4, 1, // stream = oper (1025)
+            b'0', b'0', b'0', b'1', // expver = "0001"
+            0xaa, 0xbb, 0xcc, 0xdd, // trailing local bytes
+        ];
+        let tpl98 = inject_sec2(&raw98, &s2_98);
+        let ov98 = TemplateOverrides {
+            local_definition_number: Some(15),
+            mars_class: Some(23),    // ea
+            mars_type: Some(2),      // an
+            mars_stream: Some(1030), // enda
+            experiment_version_number: Some(*b"0042"),
+            ..Default::default()
+        };
+        let out98 =
+            encode_from_template_with_options(&tpl98, &vals, &ov98, TemplatePacking::default(), 0)
+                .unwrap();
+        let subs98 = scan_bytes(&out98);
+        let patched_s2_98 = subs98[0].sections[2].unwrap().slice(&out98);
+        assert_eq!(patched_s2_98.len(), 21);
+        assert_eq!(&patched_s2_98[5..7], &15u16.to_be_bytes());
+        assert_eq!(&patched_s2_98[7..9], &23u16.to_be_bytes());
+        assert_eq!(&patched_s2_98[9..11], &2u16.to_be_bytes());
+        assert_eq!(&patched_s2_98[11..13], &1030u16.to_be_bytes());
+        assert_eq!(&patched_s2_98[13..17], b"0042");
+        assert_eq!(&patched_s2_98[17..21], &[0xaa, 0xbb, 0xcc, 0xdd]);
+        let meta98 = extract_submessage_meta(&out98, &subs98[0], Registry::global(), false, true);
+        let loc98 = meta98.local.as_ref().unwrap();
+        assert_eq!(loc98.local_definition_number, Some(15));
+        assert_eq!(loc98.mars_class.as_deref(), Some("ea"));
+        assert_eq!(loc98.mars_type.as_deref(), Some("an"));
+        assert_eq!(loc98.mars_stream.as_deref(), Some("enda"));
+        assert_eq!(loc98.experiment_version_number.as_deref(), Some("0042"));
+
+        // DestinE prefix (production_status=12, dataset=1, ver=1) + trailing bytes preserved.
+        let mut spec_destine = base_spec();
+        spec_destine.centre = 98;
+        spec_destine.production_status = 12;
+        let raw_destine = encode_grib2_message(
+            &vals,
+            &spec_destine,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+        // DestinE Sec2: len(4)+2(1) + ver(2=1)+dataset(2=1) + 10B climate-dt + ldn(2=1) + class(2)+type(2)+stream(2)+expver(4)
+        let s2_destine = vec![
+            0, 0, 0, 31, 2, // 5 bytes
+            0, 1, 0, 1, // ver=1, dataset=1 (4 bytes)
+            0, 0, 0, 0, 2, 0, 0, 0xff, 0, 0, // climate-dt 10 bytes (prefix bytes)
+            0, 1, // ldn = 1 at offset 19..21
+            0, 1, // class = 1
+            0, 9, // type = 9
+            4, 1, // stream = 1025
+            b'0', b'0', b'0', b'1', // expver
+        ];
+        let tpl_destine = inject_sec2(&raw_destine, &s2_destine);
+        let ov_destine = TemplateOverrides {
+            mars_class: Some(23),
+            experiment_version_number: Some(*b"0009"),
+            ..Default::default()
+        };
+        let out_destine = encode_from_template_with_options(
+            &tpl_destine,
+            &vals,
+            &ov_destine,
+            TemplatePacking::default(),
+            0,
+        )
+        .unwrap();
+        let subs_destine = scan_bytes(&out_destine);
+        let ps2_d = subs_destine[0].sections[2].unwrap().slice(&out_destine);
+        assert_eq!(&ps2_d[5..19], &s2_destine[5..19]);
+        assert_eq!(&ps2_d[21..23], &23u16.to_be_bytes());
+        assert_eq!(&ps2_d[27..31], b"0009");
+
+        // Centre 82 (u8 class/type, u16 stream, 4B expver) + subCentre=98 delegation check.
+        let mut spec82 = base_spec();
+        spec82.centre = 82;
+        let raw82 = encode_grib2_message(
+            &vals,
+            &spec82,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+        let s2_82 = vec![
+            0, 0, 0, 16, 2, // 5 bytes
+            0, 1, // ldn = 1
+            1, // class (u8)
+            9, // type (u8)
+            4, 1, // stream (u16)
+            b'0', b'0', b'0', b'1', // expver (4B)
+            0x7f, // trailing byte
+        ];
+        let tpl82 = inject_sec2(&raw82, &s2_82);
+        let ov82 = TemplateOverrides {
+            mars_class: Some(23),
+            mars_type: Some(2),
+            mars_stream: Some(1030),
+            experiment_version_number: Some(*b"8201"),
+            ..Default::default()
+        };
+        let out82 =
+            encode_from_template_with_options(&tpl82, &vals, &ov82, TemplatePacking::default(), 0)
+                .unwrap();
+        let subs82 = scan_bytes(&out82);
+        let ps2_82 = subs82[0].sections[2].unwrap().slice(&out82);
+        assert_eq!(ps2_82[7], 23);
+        assert_eq!(ps2_82[8], 2);
+        assert_eq!(&ps2_82[9..11], &1030u16.to_be_bytes());
+        assert_eq!(&ps2_82[11..15], b"8201");
+        assert_eq!(ps2_82[15], 0x7f);
+
+        // Centre 82 u8 overflow returns InvalidParameter.
+        let ov82_overflow = TemplateOverrides {
+            mars_class: Some(300),
+            ..Default::default()
+        };
+        let err_ov = encode_from_template_with_options(
+            &tpl82,
+            &vals,
+            &ov82_overflow,
+            TemplatePacking::default(),
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err_ov, EncodeError::InvalidParameter { .. }));
+
+        // ldn == 0 rejects MARS override.
+        s2_98[5..7].copy_from_slice(&0u16.to_be_bytes());
+        let tpl_ldn0 = inject_sec2(&raw98, &s2_98);
+        let err_ldn0 = encode_from_template_with_options(
+            &tpl_ldn0,
+            &vals,
+            &ov_missing,
+            TemplatePacking::default(),
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err_ldn0, EncodeError::InvalidTemplate { .. }));
+    }
+
+    #[test]
+    fn template_sec4_process_cutoff_and_second_surface_layers() {
+        let spec = base_spec();
+        let vals: Vec<f64> = (0..12).map(|i| 250.0 + i as f64).collect();
+        let tpl = encode_grib2_message(
+            &vals,
+            &spec,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+
+        // 1. Process/cutoff + typeOfLevel="surface" WITH explicit second surface overrides
+        //    (must NOT be wiped out by single-surface clearing).
+        let ov1 = TemplateOverrides {
+            type_of_generating_process: Some(4),
+            background_process: Some(12),
+            generating_process_identifier: Some(99),
+            hours_after_data_cutoff: Some(3),
+            minutes_after_data_cutoff: Some(45),
+            type_of_level: Some("surface".to_string()),
+            type_of_second_fixed_surface: Some(100),
+            second_level: Some(850.0),
+            ..Default::default()
+        };
+        let out1 =
+            encode_from_template_with_options(&tpl, &vals, &ov1, TemplatePacking::default(), 0)
+                .unwrap();
+        let subs1 = scan_bytes(&out1);
+        let s4_1 = subs1[0].sections[4].unwrap().slice(&out1);
+        assert_eq!(u32_be(&s4_1[0..4]) as usize, s4_1.len());
+        assert_eq!(s4_1[11], 4);
+        assert_eq!(s4_1[12], 12);
+        assert_eq!(s4_1[13], 99);
+        assert_eq!(u16_be(&s4_1[14..16]), 3);
+        assert_eq!(s4_1[16], 45);
+        assert_eq!(s4_1[22], 1);
+        assert_eq!(s4_1[28], 100);
+        assert_eq!(s4_1[29], 0);
+        assert_eq!(u32_be(&s4_1[30..34]), 85_000);
+
+        // 2. Layer override: depthBelowLandLayer with level=0.07, second_level=0.28.
+        let ov2 = TemplateOverrides {
+            type_of_level: Some("depthBelowLandLayer".to_string()),
+            level: Some(0.07),
+            second_level: Some(0.28),
+            ..Default::default()
+        };
+        let out2 =
+            encode_from_template_with_options(&tpl, &vals, &ov2, TemplatePacking::default(), 0)
+                .unwrap();
+        let subs2 = scan_bytes(&out2);
+        let meta2 = extract_submessage_meta(&out2, &subs2[0], Registry::global(), false, true);
+        assert_eq!(meta2.resolved.type_of_level, "depthBelowLandLayer");
+
+        // 3. isobaricInhPa + second_level=1000.0 without explicit type_of_second_fixed_surface -> isobaricLayer.
+        let ov3 = TemplateOverrides {
+            type_of_level: Some("isobaricInhPa".to_string()),
+            level: Some(500.0),
+            second_level: Some(1000.0),
+            ..Default::default()
+        };
+        let out3 =
+            encode_from_template_with_options(&tpl, &vals, &ov3, TemplatePacking::default(), 0)
+                .unwrap();
+        let subs3 = scan_bytes(&out3);
+        let meta3 = extract_submessage_meta(&out3, &subs3[0], Registry::global(), false, true);
+        assert_eq!(meta3.resolved.type_of_level, "isobaricLayer");
+
+        // 4. Explicit scaleFactorOfSecondFixedSurface / scaledValueOfSecondFixedSurface (Some(None) & Some(Some(_))).
+        let ov4 = TemplateOverrides {
+            scale_factor_of_second_fixed_surface: Some(Some(-2)),
+            scaled_value_of_second_fixed_surface: Some(Some(42)),
+            ..Default::default()
+        };
+        let out4 =
+            encode_from_template_with_options(&out3, &vals, &ov4, TemplatePacking::default(), 0)
+                .unwrap();
+        let subs4 = scan_bytes(&out4);
+        let s4_4 = subs4[0].sections[4].unwrap().slice(&out4);
+        assert_eq!(s4_4[29], encode_signed1(-2).unwrap());
+        assert_eq!(u32_be(&s4_4[30..34]), 42);
+
+        let ov5 = TemplateOverrides {
+            scale_factor_of_second_fixed_surface: Some(None),
+            scaled_value_of_second_fixed_surface: Some(None),
+            ..Default::default()
+        };
+        let out5 =
+            encode_from_template_with_options(&out4, &vals, &ov5, TemplatePacking::default(), 0)
+                .unwrap();
+        let subs5 = scan_bytes(&out5);
+        let s4_5 = subs5[0].sections[4].unwrap().slice(&out5);
+        assert_eq!(s4_5[29], 0xff);
+        assert_eq!(u32_be(&s4_5[30..34]), 0xffff_ffff);
+    }
+
+    #[test]
+    fn template_ensemble_promotion_and_pv_preservation() {
+        let vals: Vec<f64> = (0..12).map(|i| 250.0 + i as f64).collect();
+
+        // Start with PDT 4.0 + pv coordinates.
+        let mut spec0 = base_spec();
+        spec0.pv = vec![1.0, 2.0, 3.0, 4.0];
+        let tpl0 = encode_grib2_message(
+            &vals,
+            &spec0,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+
+        // Promote 4.0 -> 4.1 via perturbation_number + totalNumber (auto typeOfEnsembleForecast = 3).
+        let ov_0_to_1 = TemplateOverrides {
+            perturbation_number: Some(7),
+            number_of_forecasts_in_ensemble: Some(50),
+            ..Default::default()
+        };
+        let out1 = encode_from_template_with_options(
+            &tpl0,
+            &vals,
+            &ov_0_to_1,
+            TemplatePacking::default(),
+            0,
+        )
+        .unwrap();
+        let subs1 = scan_bytes(&out1);
+        let s4_1 = subs1[0].sections[4].unwrap().slice(&out1);
+        assert_eq!(u32_be(&s4_1[0..4]) as usize, s4_1.len());
+        assert_eq!(u16_be(&s4_1[7..9]), 1);
+        assert_eq!(s4_1[34], 3);
+        assert_eq!(s4_1[35], 7);
+        assert_eq!(s4_1[36], 50);
+        let meta1 = extract_submessage_meta(&out1, &subs1[0], Registry::global(), false, true);
+        assert_eq!(meta1.pv.as_deref(), Some(&[1.0, 2.0, 3.0, 4.0][..]));
+
+        // Promote 4.0 -> 4.11 in one shot (ensemble + statistical) preserving pv.
+        let ov_0_to_11 = TemplateOverrides {
+            type_of_ensemble_forecast: Some(2),
+            perturbation_number: Some(0),
+            number_of_forecasts_in_ensemble: Some(51),
+            step_type: Some("accum".to_string()),
+            start_step: Some(0),
+            end_step: Some(6),
+            ..Default::default()
+        };
+        let out11 = encode_from_template_with_options(
+            &tpl0,
+            &vals,
+            &ov_0_to_11,
+            TemplatePacking::default(),
+            0,
+        )
+        .unwrap();
+        let subs11 = scan_bytes(&out11);
+        let s4_11 = subs11[0].sections[4].unwrap().slice(&out11);
+        assert_eq!(u32_be(&s4_11[0..4]) as usize, s4_11.len());
+        assert_eq!(u16_be(&s4_11[7..9]), 11);
+        assert_eq!(s4_11[34], 2);
+        assert_eq!(s4_11[35], 0);
+        assert_eq!(s4_11[36], 51);
+        let meta11 = extract_submessage_meta(&out11, &subs11[0], Registry::global(), false, true);
+        assert_eq!(meta11.resolved.step_type, "accum");
+        assert_eq!(meta11.resolved.end_step, gribx_registry::StepValue::Int(6));
+        assert_eq!(meta11.pv.as_deref(), Some(&[1.0, 2.0, 3.0, 4.0][..]));
+
+        // Start with PDT 4.8 + pv coordinates and promote 4.8 -> 4.11 (preserving statistical block + pv).
+        let mut spec8 = base_spec();
+        spec8.pv = vec![10.0, 20.0];
+        spec8.statistical = Some(StatisticalSpec {
+            type_of_statistical_processing: 1,
+            end_step: 12,
+            type_of_time_increment: 2,
+        });
+        let tpl8 = encode_grib2_message(
+            &vals,
+            &spec8,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+
+        let ov_8_to_11 = TemplateOverrides {
+            perturbation_number: Some(0),
+            number_of_forecasts_in_ensemble: Some(25),
+            ..Default::default()
+        };
+        let out_8_to_11 = encode_from_template_with_options(
+            &tpl8,
+            &vals,
+            &ov_8_to_11,
+            TemplatePacking::default(),
+            0,
+        )
+        .unwrap();
+        let subs_8_11 = scan_bytes(&out_8_to_11);
+        let s4_8_11 = subs_8_11[0].sections[4].unwrap().slice(&out_8_to_11);
+        assert_eq!(u32_be(&s4_8_11[0..4]) as usize, s4_8_11.len());
+        assert_eq!(u16_be(&s4_8_11[7..9]), 11);
+        assert_eq!(s4_8_11[34], 1); // pert == 0 -> type 1
+        assert_eq!(s4_8_11[35], 0);
+        assert_eq!(s4_8_11[36], 25);
+        let meta_8_11 =
+            extract_submessage_meta(&out_8_to_11, &subs_8_11[0], Registry::global(), false, true);
+        assert_eq!(meta_8_11.resolved.step_type, "accum");
+        assert_eq!(
+            meta_8_11.resolved.end_step,
+            gribx_registry::StepValue::Int(12)
+        );
+        assert_eq!(meta_8_11.pv.as_deref(), Some(&[10.0, 20.0][..]));
+
+        // In-place patch on PDT 4.11.
+        let ov_inplace = TemplateOverrides {
+            perturbation_number: Some(9),
+            ..Default::default()
+        };
+        let out_inplace = encode_from_template_with_options(
+            &out_8_to_11,
+            &vals,
+            &ov_inplace,
+            TemplatePacking::default(),
+            0,
+        )
+        .unwrap();
+        let subs_ip = scan_bytes(&out_inplace);
+        let s4_ip = subs_ip[0].sections[4].unwrap().slice(&out_inplace);
+        assert_eq!(u16_be(&s4_ip[7..9]), 11);
+        assert_eq!(s4_ip[34], 1);
+        assert_eq!(s4_ip[35], 9);
+        assert_eq!(s4_ip[36], 25);
     }
 }

@@ -22,7 +22,12 @@ use pyo3::types::{
 use rayon::prelude::*;
 
 use gribx_core::encode::template::{
-    encode_from_template_with_options, inspect_template_hints, TemplateOverrides, TemplatePacking,
+    encode_from_template_with_options, inspect_template_hints, is_supported_template_override_key,
+    TemplateOverrides, TemplatePacking,
+};
+use gribx_core::encode::{
+    encode_grib1_from_template, encode_grib1_message_with_packing, Grib1Packing,
+    Grib1TemplateOverrides, Grib1TemplatePacking,
 };
 use gribx_core::grids_ext::{
     grid_spec_enrichment, AzimuthRangeGrid, BiFourierGridInfo, CrossSectionGrid,
@@ -30,25 +35,25 @@ use gribx_core::grids_ext::{
     HovmollerGrid, IrregularLatLonGrid, RadarRadial, TimeSectionGrid, TriangularGrid,
     VarResLatLonGrid,
 };
+use gribx_core::header::{exact_number_of_missing, format_step_range};
 use gribx_core::pdt_ext::SpecializedPdtInfo;
 use gribx_core::{
     build_grid_coordinates, build_jump_plan, build_virtual_dataset_references_json,
     build_virtual_references_json, bundle_grib2_messages_slices, bundle_grib2_messages_to_writer,
     coalesce_byte_ranges, compare_grib_files, decode_batch_f32_file, decode_batch_f64_file,
     decode_grib_ranges, decode_submessage, decode_submessage_sliced_payload,
-    encode_and_write_grib1_wavefront, encode_and_write_grib2_wavefront, encode_dual_surface_layer,
-    encode_grib1_message, encode_grib2_batch, encode_grib2_message, encode_surface_level,
-    extract_submessage_grid, extract_submessage_meta, filter_grib_file, filter_grib_files,
-    gaussian_latitudes, grid_family_and_name, inspect_grib_headers, parse_remote_index,
-    parse_uuid_hex, plan_submessage_byte_ranges, probe_file, repack_grib_file,
-    scan_files_metadata_parallel_with_options, step_type_to_stat_proc,
-    vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp, CompareConfig, DecodeError,
-    DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause,
-    FilterConfig, FilterError, FilterPredicate, FilterReport, FilterScalarValue, FilterValue,
-    Grib1EncodeJob, Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo,
-    GridSpec, InputValues, InspectOptions, JumpPlan, LambertAzimuthalEqualAreaGrid, OutputSlice,
-    PackingSpec, ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan, SharedBytes,
-    SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind,
+    encode_and_write_grib2_wavefront, encode_dual_surface_layer, encode_grib2_batch,
+    encode_grib2_message, encode_surface_level, extract_submessage_grid, extract_submessage_meta,
+    filter_grib_file, filter_grib_files, gaussian_latitudes, grid_family_and_name,
+    inspect_grib_headers, parse_remote_index, parse_uuid_hex, plan_submessage_byte_ranges,
+    probe_file, repack_grib_file, scan_files_metadata_parallel_with_options,
+    step_type_to_stat_proc, vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp,
+    CompareConfig, DecodeError, DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec,
+    ExtendedPdtSpec, FilterClause, FilterConfig, FilterError, FilterPredicate, FilterReport,
+    FilterScalarValue, FilterValue, Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates,
+    GridInfo, GridSpec, InputValues, InspectOptions, JumpPlan, LambertAzimuthalEqualAreaGrid,
+    OutputSlice, PackingSpec, ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan,
+    SharedBytes, SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind,
     SubmessageByteRange, SubmessageMeta, SubmessageRef, TransverseMercatorGrid, UnstructuredGrid,
     VirtualChunkRef, VirtualVarSpec, WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE,
     DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
@@ -115,6 +120,8 @@ struct PyMetaCache<'a, 'py> {
     pl_cache: HashMap<&'a str, Bound<'py, PyList>>,
     pv_cache: HashMap<usize, Bound<'py, PyList>>,
     str_cache: HashMap<&'a str, Bound<'py, PyString>>,
+    step_range_cache: HashMap<(i64, i64), Bound<'py, PyString>>,
+    prev: Option<(&'a SubmessageMeta, Bound<'py, PyDict>)>,
 }
 
 impl<'a, 'py> PyMetaCache<'a, 'py> {
@@ -123,6 +130,8 @@ impl<'a, 'py> PyMetaCache<'a, 'py> {
             pl_cache: HashMap::new(),
             pv_cache: HashMap::new(),
             str_cache: HashMap::new(),
+            step_range_cache: HashMap::new(),
+            prev: None,
         }
     }
 
@@ -131,6 +140,30 @@ impl<'a, 'py> PyMetaCache<'a, 'py> {
         self.str_cache
             .entry(s)
             .or_insert_with(|| PyString::new(py, s))
+    }
+
+    #[inline]
+    fn cached_int_step_range(
+        &mut self,
+        py: Python<'py>,
+        start: i64,
+        end: i64,
+    ) -> &Bound<'py, PyString> {
+        self.step_range_cache
+            .entry((start, end))
+            .or_insert_with(|| {
+                use std::io::Write;
+                let mut buf = [0u8; 48];
+                let mut cur = std::io::Cursor::new(&mut buf[..]);
+                if start == end {
+                    let _ = write!(cur, "{start}");
+                } else {
+                    let _ = write!(cur, "{start}-{end}");
+                }
+                let len = cur.position() as usize;
+                let s = std::str::from_utf8(&buf[..len]).unwrap_or("");
+                PyString::new(py, s)
+            })
     }
 
     fn cached_pl(
@@ -245,14 +278,529 @@ fn resolved_to_pydict<'py>(py: Python<'py>, m: &ResolvedMetadata) -> PyResult<Bo
     Ok(d)
 }
 
+#[inline]
+fn grib2_type_of_processed_data_abbrev(code: u8) -> Option<&'static str> {
+    match code {
+        0 => Some("an"),
+        1 => Some("fc"),
+        2 => Some("af"),
+        3 => Some("cf"),
+        4 => Some("pf"),
+        5 => Some("cp"),
+        6 => Some("sa"),
+        7 => Some("ra"),
+        8 => Some("ep"),
+        _ => None,
+    }
+}
+
+#[inline]
+fn opt_arc_eq<T: PartialEq>(a: &Option<Arc<[T]>>, b: &Option<Arc<[T]>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y) || x.as_ref() == y.as_ref(),
+        _ => false,
+    }
+}
+
+#[inline]
+fn opt_f64_bits_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.to_bits() == y.to_bits(),
+        _ => false,
+    }
+}
+
+#[inline]
+fn grid_eq_simple(a: &GridInfo, b: &GridInfo) -> bool {
+    a.projection.is_none()
+        && b.projection.is_none()
+        && a.ext.is_none()
+        && b.ext.is_none()
+        && a.grid_type == b.grid_type
+        && a.number_of_points == b.number_of_points
+        && a.nv == b.nv
+        && a.uv_relative_to_grid == b.uv_relative_to_grid
+        && a.i_scans_negatively == b.i_scans_negatively
+        && a.j_scans_positively == b.j_scans_positively
+        && a.j_points_are_consecutive == b.j_points_are_consecutive
+        && a.alternative_row_scanning == b.alternative_row_scanning
+        && a.ni == b.ni
+        && a.nj == b.nj
+        && a.n == b.n
+        && a.ordering_convention == b.ordering_convention
+        && a.grid_point_position == b.grid_point_position
+        && opt_arc_eq(&a.pl, &b.pl)
+        && a.j_param == b.j_param
+        && a.k_param == b.k_param
+        && a.m_param == b.m_param
+        && opt_f64_bits_eq(a.lat_first, b.lat_first)
+        && opt_f64_bits_eq(a.lat_last, b.lat_last)
+        && opt_f64_bits_eq(a.lon_first, b.lon_first)
+        && opt_f64_bits_eq(a.lon_last, b.lon_last)
+        && opt_f64_bits_eq(a.di, b.di)
+        && opt_f64_bits_eq(a.dj, b.dj)
+        && opt_f64_bits_eq(a.angle_of_rotation, b.angle_of_rotation)
+        && opt_f64_bits_eq(a.lat_south_pole, b.lat_south_pole)
+        && opt_f64_bits_eq(a.lon_south_pole, b.lon_south_pole)
+        && opt_f64_bits_eq(a.lad, b.lad)
+        && opt_f64_bits_eq(a.lov, b.lov)
+        && opt_f64_bits_eq(a.latin1, b.latin1)
+        && opt_f64_bits_eq(a.latin2, b.latin2)
+        && opt_f64_bits_eq(a.dx_metres, b.dx_metres)
+        && opt_f64_bits_eq(a.dy_metres, b.dy_metres)
+        && opt_f64_bits_eq(a.orientation_of_grid, b.orientation_of_grid)
+        && a.projection_centre_flag == b.projection_centre_flag
+}
+
+#[inline]
+fn set_step_value_item<'a, 'py>(
+    d: &Bound<'py, PyDict>,
+    py: Python<'py>,
+    key: &Bound<'py, PyString>,
+    val: &'a StepValue,
+) -> PyResult<()> {
+    match val {
+        StepValue::Int(v) => d.set_item(key, *v),
+        StepValue::Text(s) => d.set_item(key, s),
+        StepValue::Unavailable => d.set_item(key, intern!(py, "unavailable")),
+    }
+}
+
+#[inline]
+fn set_step_range_item<'a, 'py>(
+    d: &Bound<'py, PyDict>,
+    py: Python<'py>,
+    start: &'a StepValue,
+    end: &'a StepValue,
+    cache: &mut Option<&mut PyMetaCache<'a, 'py>>,
+) -> PyResult<()> {
+    let key = intern!(py, "stepRange");
+    match (start, end) {
+        (StepValue::Int(0), StepValue::Int(0)) => d.set_item(key, intern!(py, "0")),
+        (StepValue::Int(s), StepValue::Int(e)) => match cache.as_deref_mut() {
+            Some(c) => {
+                let sr = c.cached_int_step_range(py, *s, *e);
+                d.set_item(key, sr)
+            }
+            None => {
+                let mut buf = [0u8; 48];
+                let mut cur = std::io::Cursor::new(&mut buf[..]);
+                if s == e {
+                    let _ = write!(cur, "{s}");
+                } else {
+                    let _ = write!(cur, "{s}-{e}");
+                }
+                let len = cur.position() as usize;
+                let text = std::str::from_utf8(&buf[..len]).unwrap_or("");
+                d.set_item(key, text)
+            }
+        },
+        (StepValue::Text(s), StepValue::Text(e)) if s == e => set_str_item(d, py, key, s, cache),
+        (StepValue::Unavailable, StepValue::Unavailable) => {
+            d.set_item(key, intern!(py, "unavailable"))
+        }
+        (s, e) => {
+            let sr = format_step_range(s, e);
+            d.set_item(key, sr)
+        }
+    }
+}
+
+#[inline]
+fn sync_opt_val<T>(
+    d: &Bound<'_, PyDict>,
+    key: &Bound<'_, PyString>,
+    cur: Option<T>,
+    prev: Option<T>,
+) -> PyResult<()>
+where
+    T: PartialEq + for<'py> IntoPyObject<'py>,
+{
+    if cur != prev {
+        match cur {
+            Some(v) => d.set_item(key, v)?,
+            None => {
+                let _ = d.del_item(key);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn sync_opt_f64(
+    d: &Bound<'_, PyDict>,
+    key: &Bound<'_, PyString>,
+    cur: Option<f64>,
+    prev: Option<f64>,
+) -> PyResult<()> {
+    if !opt_f64_bits_eq(cur, prev) {
+        match cur {
+            Some(v) => d.set_item(key, v)?,
+            None => {
+                let _ = d.del_item(key);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn diff_submessage_meta_dict<'a, 'py>(
+    py: Python<'py>,
+    meta: &'a SubmessageMeta,
+    prev: &'a SubmessageMeta,
+    prev_dict: &Bound<'py, PyDict>,
+    mut cache: Option<&mut PyMetaCache<'a, 'py>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = prev_dict.copy()?;
+    let m = &meta.resolved;
+    let pm = &prev.resolved;
+
+    if m.edition != pm.edition {
+        let ed = m.edition;
+        d.set_item(intern!(py, "edition"), ed)?;
+        d.set_item(intern!(py, "editionNumber"), ed)?;
+    }
+    if m.centre != pm.centre {
+        set_str_item(&d, py, intern!(py, "centre"), &m.centre, &mut cache)?;
+    }
+    if m.centre_description != pm.centre_description {
+        set_str_item(
+            &d,
+            py,
+            intern!(py, "centreDescription"),
+            &m.centre_description,
+            &mut cache,
+        )?;
+    }
+    if m.sub_centre != pm.sub_centre {
+        d.set_item(intern!(py, "subCentre"), m.sub_centre)?;
+    }
+    if m.param_id != pm.param_id {
+        d.set_item(intern!(py, "paramId"), m.param_id)?;
+    }
+    if m.short_name != pm.short_name {
+        set_str_item(&d, py, intern!(py, "shortName"), &m.short_name, &mut cache)?;
+    }
+    if m.name != pm.name {
+        set_str_item(&d, py, intern!(py, "name"), &m.name, &mut cache)?;
+    }
+    if m.units != pm.units {
+        set_str_item(&d, py, intern!(py, "units"), &m.units, &mut cache)?;
+    }
+    if m.cf_name != pm.cf_name {
+        set_str_item(&d, py, intern!(py, "cfName"), &m.cf_name, &mut cache)?;
+    }
+    if m.cf_var_name != pm.cf_var_name {
+        set_str_item(&d, py, intern!(py, "cfVarName"), &m.cf_var_name, &mut cache)?;
+    }
+    if m.type_of_level != pm.type_of_level {
+        set_str_item(
+            &d,
+            py,
+            intern!(py, "typeOfLevel"),
+            &m.type_of_level,
+            &mut cache,
+        )?;
+    }
+    if m.level.to_bits() != pm.level.to_bits() {
+        d.set_item(intern!(py, "level"), m.level)?;
+    }
+    if m.step_units != pm.step_units {
+        d.set_item(intern!(py, "stepUnits"), m.step_units)?;
+    }
+    if m.step_type != pm.step_type {
+        set_str_item(&d, py, intern!(py, "stepType"), &m.step_type, &mut cache)?;
+    }
+    if m.data_date != pm.data_date {
+        d.set_item(intern!(py, "dataDate"), m.data_date)?;
+    }
+    if m.data_time != pm.data_time {
+        d.set_item(intern!(py, "dataTime"), m.data_time)?;
+    }
+    let start_changed = m.start_step != pm.start_step;
+    let end_changed = m.end_step != pm.end_step;
+    if start_changed {
+        set_step_value_item(&d, py, intern!(py, "startStep"), &m.start_step)?;
+    }
+    if end_changed {
+        set_step_value_item(&d, py, intern!(py, "endStep"), &m.end_step)?;
+    }
+    if start_changed || end_changed {
+        set_step_range_item(&d, py, &m.start_step, &m.end_step, &mut cache)?;
+    }
+    if m.validity_date != pm.validity_date {
+        d.set_item(intern!(py, "validityDate"), m.validity_date)?;
+    }
+    if m.validity_time != pm.validity_time {
+        d.set_item(intern!(py, "validityTime"), m.validity_time)?;
+    }
+    if m.data_type != pm.data_type {
+        set_str_item(&d, py, intern!(py, "dataType"), &m.data_type, &mut cache)?;
+    }
+    if m.grid_definition_description != pm.grid_definition_description {
+        set_str_item(
+            &d,
+            py,
+            intern!(py, "gridDefinitionDescription"),
+            &m.grid_definition_description,
+            &mut cache,
+        )?;
+    }
+    if m.mtg2_switch != pm.mtg2_switch {
+        d.set_item(intern!(py, "MTG2Switch"), m.mtg2_switch)?;
+    }
+    if m.dataset_for_local != pm.dataset_for_local {
+        set_str_item(
+            &d,
+            py,
+            intern!(py, "datasetForLocal"),
+            &m.dataset_for_local,
+            &mut cache,
+        )?;
+    }
+
+    sync_opt_val(
+        &d,
+        intern!(py, "tablesVersion"),
+        meta.tables_version,
+        prev.tables_version,
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "table2Version"),
+        meta.table2_version,
+        prev.table2_version,
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "localTablesVersion"),
+        meta.local_tables_version,
+        prev.local_tables_version,
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "significanceOfReferenceTime"),
+        meta.significance_of_reference_time,
+        prev.significance_of_reference_time,
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "productionStatusOfProcessedData"),
+        meta.production_status,
+        prev.production_status,
+    )?;
+    if meta.type_of_processed_data != prev.type_of_processed_data {
+        let k = intern!(py, "typeOfProcessedData");
+        match meta.type_of_processed_data {
+            Some(c) => match grib2_type_of_processed_data_abbrev(c) {
+                Some(s) => set_str_item(&d, py, k, s, &mut cache)?,
+                None => d.set_item(k, c.to_string())?,
+            },
+            None => {
+                let _ = d.del_item(k);
+            }
+        }
+    }
+    sync_opt_val(
+        &d,
+        intern!(py, "generatingProcessIdentifier"),
+        meta.generating_process_identifier,
+        prev.generating_process_identifier,
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "backgroundProcess"),
+        meta.background_process,
+        prev.background_process,
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "typeOfGeneratingProcess"),
+        meta.type_of_generating_process,
+        prev.type_of_generating_process,
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "missingValueManagementUsed"),
+        meta.missing_value_management_used,
+        prev.missing_value_management_used,
+    )?;
+    sync_opt_f64(
+        &d,
+        intern!(py, "primaryMissingValueSubstitute"),
+        meta.primary_missing_value_substitute,
+        prev.primary_missing_value_substitute,
+    )?;
+    sync_opt_f64(
+        &d,
+        intern!(py, "secondaryMissingValueSubstitute"),
+        meta.secondary_missing_value_substitute,
+        prev.secondary_missing_value_substitute,
+    )?;
+
+    if meta.number_of_coded_values != prev.number_of_coded_values {
+        d.set_item(
+            intern!(py, "numberOfCodedValues"),
+            meta.number_of_coded_values,
+        )?;
+    }
+    if meta.packing_type != prev.packing_type {
+        set_str_item(
+            &d,
+            py,
+            intern!(py, "packingType"),
+            &meta.packing_type,
+            &mut cache,
+        )?;
+    }
+    if meta.bits_per_value != prev.bits_per_value {
+        d.set_item(intern!(py, "bitsPerValue"), meta.bits_per_value)?;
+    }
+    sync_opt_val(
+        &d,
+        intern!(py, "dataRepresentationTemplateNumber"),
+        meta.drt_number,
+        prev.drt_number,
+    )?;
+    if meta.missing_value.to_bits() != prev.missing_value.to_bits() {
+        d.set_item(intern!(py, "missingValue"), meta.missing_value)?;
+    }
+    if meta.bitmap_present != prev.bitmap_present {
+        d.set_item(intern!(py, "bitmapPresent"), i64::from(meta.bitmap_present))?;
+    }
+    if meta.number_of_missing != prev.number_of_missing {
+        d.set_item(intern!(py, "numberOfMissing"), meta.number_of_missing)?;
+    }
+    if meta.msg_offset != prev.msg_offset {
+        d.set_item(intern!(py, "msgOffset"), meta.msg_offset)?;
+    }
+    if meta.msg_len != prev.msg_len {
+        d.set_item(intern!(py, "msgLen"), meta.msg_len)?;
+    }
+    if meta.sub_index != prev.sub_index {
+        d.set_item(intern!(py, "subIndex"), meta.sub_index)?;
+    }
+
+    sync_opt_val(&d, intern!(py, "number"), meta.number, prev.number)?;
+    sync_opt_val(
+        &d,
+        intern!(py, "totalNumber"),
+        meta.total_number,
+        prev.total_number,
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "directionNumber"),
+        meta.direction_number,
+        prev.direction_number,
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "frequencyNumber"),
+        meta.frequency_number,
+        prev.frequency_number,
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "numberOfDirections"),
+        meta.number_of_directions,
+        prev.number_of_directions,
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "numberOfFrequencies"),
+        meta.number_of_frequencies,
+        prev.number_of_frequencies,
+    )?;
+
+    Ok(d)
+}
+
 fn submessage_meta_to_pydict<'a, 'py>(
     py: Python<'py>,
     meta: &'a SubmessageMeta,
     mut cache: Option<&mut PyMetaCache<'a, 'py>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if let Some(c) = cache.as_deref_mut() {
+        if let Some((prev_meta, prev_dict)) = c.prev.take() {
+            if meta.satellite.is_none()
+                && prev_meta.satellite.is_none()
+                && meta.specialized_pdt.is_none()
+                && prev_meta.specialized_pdt.is_none()
+                && meta.md5_grid_section == prev_meta.md5_grid_section
+                && grid_eq_simple(&meta.grid, &prev_meta.grid)
+                && opt_arc_eq(&meta.pv, &prev_meta.pv)
+                && meta.local == prev_meta.local
+            {
+                let d = diff_submessage_meta_dict(py, meta, prev_meta, &prev_dict, Some(c))?;
+                c.prev = Some((meta, d.clone()));
+                return Ok(d);
+            }
+        }
+    }
+
     let d = PyDict::new(py);
     populate_resolved_dict(py, &d, &meta.resolved, cache.as_deref_mut())?;
     let g = &meta.grid;
+    d.set_item(intern!(py, "editionNumber"), meta.resolved.edition)?;
+    set_step_range_item(
+        &d,
+        py,
+        &meta.resolved.start_step,
+        &meta.resolved.end_step,
+        &mut cache,
+    )?;
+    if let Some(v) = meta.tables_version {
+        d.set_item(intern!(py, "tablesVersion"), v)?;
+    }
+    if let Some(v) = meta.table2_version {
+        d.set_item(intern!(py, "table2Version"), v)?;
+    }
+    if let Some(v) = meta.local_tables_version {
+        d.set_item(intern!(py, "localTablesVersion"), v)?;
+    }
+    if let Some(v) = meta.significance_of_reference_time {
+        d.set_item(intern!(py, "significanceOfReferenceTime"), v)?;
+    }
+    if let Some(v) = meta.production_status {
+        d.set_item(intern!(py, "productionStatusOfProcessedData"), v)?;
+    }
+    if let Some(c) = meta.type_of_processed_data {
+        match grib2_type_of_processed_data_abbrev(c) {
+            Some(s) => set_str_item(&d, py, intern!(py, "typeOfProcessedData"), s, &mut cache)?,
+            None => d.set_item(intern!(py, "typeOfProcessedData"), c.to_string())?,
+        }
+    }
+    if let Some(v) = meta.generating_process_identifier {
+        d.set_item(intern!(py, "generatingProcessIdentifier"), v)?;
+    }
+    if let Some(v) = meta.background_process {
+        d.set_item(intern!(py, "backgroundProcess"), v)?;
+    }
+    if let Some(v) = meta.type_of_generating_process {
+        d.set_item(intern!(py, "typeOfGeneratingProcess"), v)?;
+    }
+    if let Some(v) = meta.missing_value_management_used {
+        d.set_item(intern!(py, "missingValueManagementUsed"), v)?;
+    }
+    if let Some(v) = meta.primary_missing_value_substitute {
+        d.set_item(intern!(py, "primaryMissingValueSubstitute"), v)?;
+    }
+    if let Some(v) = meta.secondary_missing_value_substitute {
+        d.set_item(intern!(py, "secondaryMissingValueSubstitute"), v)?;
+    }
+    d.set_item(
+        intern!(py, "numberOfCodedValues"),
+        meta.number_of_coded_values,
+    )?;
+    d.set_item(intern!(py, "PLPresent"), i64::from(g.pl.is_some()))?;
+    d.set_item(
+        intern!(py, "PVPresent"),
+        i64::from(g.nv > 0 || meta.pv.is_some()),
+    )?;
     set_str_item(&d, py, intern!(py, "gridType"), &g.grid_type, &mut cache)?;
     set_str_item(
         &d,
@@ -868,6 +1416,9 @@ fn submessage_meta_to_pydict<'a, 'py>(
     if let Some(v) = meta.number_of_frequencies {
         d.set_item(intern!(py, "numberOfFrequencies"), v)?;
     }
+    if let Some(c) = cache {
+        c.prev = Some((meta, d.clone()));
+    }
     Ok(d)
 }
 
@@ -886,6 +1437,22 @@ enum NativeKey {
     ComputedStepUnits,
     ComputedValidTime,
     Edition,
+    TablesVersion,
+    Table2Version,
+    LocalTablesVersion,
+    SignificanceOfReferenceTime,
+    ProductionStatusOfProcessedData,
+    TypeOfProcessedData,
+    GeneratingProcessIdentifier,
+    BackgroundProcess,
+    TypeOfGeneratingProcess,
+    MissingValueManagementUsed,
+    PrimaryMissingValueSubstitute,
+    SecondaryMissingValueSubstitute,
+    NumberOfCodedValues,
+    PlPresent,
+    PvPresent,
+    StepRange,
     Centre,
     CentreDescription,
     SubCentre,
@@ -1089,7 +1656,27 @@ fn compile_key_spec(item: &str) -> Option<KeySpec> {
     }
 
     let (key, is_float_field, is_list_field) = match key_name {
-        "edition" => (NativeKey::Edition, false, false),
+        "edition" | "editionNumber" => (NativeKey::Edition, false, false),
+        "stepRange" => (NativeKey::StepRange, false, false),
+        "tablesVersion" => (NativeKey::TablesVersion, false, false),
+        "table2Version" | "gribTablesVersionNo" => (NativeKey::Table2Version, false, false),
+        "localTablesVersion" => (NativeKey::LocalTablesVersion, false, false),
+        "significanceOfReferenceTime" => (NativeKey::SignificanceOfReferenceTime, false, false),
+        "productionStatusOfProcessedData" => {
+            (NativeKey::ProductionStatusOfProcessedData, false, false)
+        }
+        "typeOfProcessedData" => (NativeKey::TypeOfProcessedData, false, false),
+        "generatingProcessIdentifier" => (NativeKey::GeneratingProcessIdentifier, false, false),
+        "backgroundProcess" => (NativeKey::BackgroundProcess, false, false),
+        "typeOfGeneratingProcess" => (NativeKey::TypeOfGeneratingProcess, false, false),
+        "missingValueManagementUsed" => (NativeKey::MissingValueManagementUsed, false, false),
+        "primaryMissingValueSubstitute" => (NativeKey::PrimaryMissingValueSubstitute, true, false),
+        "secondaryMissingValueSubstitute" => {
+            (NativeKey::SecondaryMissingValueSubstitute, true, false)
+        }
+        "numberOfCodedValues" => (NativeKey::NumberOfCodedValues, false, false),
+        "PLPresent" => (NativeKey::PlPresent, false, false),
+        "PVPresent" => (NativeKey::PvPresent, false, false),
         "centre" => (NativeKey::Centre, false, false),
         "centreDescription" => (NativeKey::CentreDescription, false, false),
         "subCentre" => (NativeKey::SubCentre, false, false),
@@ -1482,7 +2069,11 @@ fn apply_cast_str_owned<'a>(s: String, cast: KeyCast) -> RawVal<'a> {
     }
 }
 
-fn eval_key<'a>(meta: &'a SubmessageMeta, spec: KeySpec) -> RawVal<'a> {
+fn eval_key<'a>(
+    meta: &'a SubmessageMeta,
+    spec: KeySpec,
+    lazy_ctx: Option<(&GribFile, usize)>,
+) -> RawVal<'a> {
     let m = &meta.resolved;
     let g = &meta.grid;
     match spec.key {
@@ -1502,6 +2093,60 @@ fn eval_key<'a>(meta: &'a SubmessageMeta, spec: KeySpec) -> RawVal<'a> {
             }
         }
         NativeKey::Edition => apply_cast_int(i64::from(m.edition), spec.cast),
+        NativeKey::StepRange => {
+            apply_cast_str_owned(format_step_range(&m.start_step, &m.end_step), spec.cast)
+        }
+        NativeKey::TablesVersion => {
+            apply_cast_opt_int(meta.tables_version.map(i64::from), spec.cast)
+        }
+        NativeKey::Table2Version => {
+            apply_cast_opt_int(meta.table2_version.map(i64::from), spec.cast)
+        }
+        NativeKey::LocalTablesVersion => {
+            apply_cast_opt_int(meta.local_tables_version.map(i64::from), spec.cast)
+        }
+        NativeKey::SignificanceOfReferenceTime => apply_cast_opt_int(
+            meta.significance_of_reference_time.map(i64::from),
+            spec.cast,
+        ),
+        NativeKey::ProductionStatusOfProcessedData => {
+            apply_cast_opt_int(meta.production_status.map(i64::from), spec.cast)
+        }
+        NativeKey::TypeOfProcessedData => match meta.type_of_processed_data {
+            None => RawVal::undef(),
+            Some(c) => match spec.cast {
+                KeyCast::Int => RawVal::Int(i64::from(c)),
+                KeyCast::Float => RawVal::Float(f64::from(c)),
+                KeyCast::None | KeyCast::Str => match grib2_type_of_processed_data_abbrev(c) {
+                    Some(s) => RawVal::Str(Cow::Borrowed(s)),
+                    None => RawVal::Str(Cow::Owned(c.to_string())),
+                },
+            },
+        },
+        NativeKey::GeneratingProcessIdentifier => {
+            apply_cast_opt_int(meta.generating_process_identifier.map(i64::from), spec.cast)
+        }
+        NativeKey::BackgroundProcess => {
+            apply_cast_opt_int(meta.background_process.map(i64::from), spec.cast)
+        }
+        NativeKey::TypeOfGeneratingProcess => {
+            apply_cast_opt_int(meta.type_of_generating_process.map(i64::from), spec.cast)
+        }
+        NativeKey::MissingValueManagementUsed => {
+            apply_cast_opt_int(meta.missing_value_management_used.map(i64::from), spec.cast)
+        }
+        NativeKey::PrimaryMissingValueSubstitute => {
+            apply_cast_opt_f64(meta.primary_missing_value_substitute, spec.cast)
+        }
+        NativeKey::SecondaryMissingValueSubstitute => {
+            apply_cast_opt_f64(meta.secondary_missing_value_substitute, spec.cast)
+        }
+        NativeKey::NumberOfCodedValues => apply_cast_int(
+            i64::try_from(meta.number_of_coded_values).unwrap_or(0),
+            spec.cast,
+        ),
+        NativeKey::PlPresent => apply_cast_int(i64::from(g.pl.is_some()), spec.cast),
+        NativeKey::PvPresent => apply_cast_int(i64::from(g.nv > 0 || meta.pv.is_some()), spec.cast),
         NativeKey::Centre => apply_cast_str(&m.centre, spec.cast),
         NativeKey::CentreDescription => apply_cast_str(&m.centre_description, spec.cast),
         NativeKey::SubCentre => apply_cast_int(m.sub_centre, spec.cast),
@@ -1538,10 +2183,22 @@ fn eval_key<'a>(meta: &'a SubmessageMeta, spec: KeySpec) -> RawVal<'a> {
         }
         NativeKey::MissingValue => apply_cast_f64(meta.missing_value, spec.cast),
         NativeKey::BitmapPresent => apply_cast_int(i64::from(meta.bitmap_present), spec.cast),
-        NativeKey::NumberOfMissing => apply_cast_int(
-            i64::try_from(meta.number_of_missing).unwrap_or(0),
-            spec.cast,
-        ),
+        NativeKey::NumberOfMissing => {
+            let n_missing = if !meta.bitmap_present
+                && matches!(meta.drt_number, Some(2 | 3))
+                && matches!(meta.missing_value_management_used, Some(1 | 2))
+            {
+                if let Some((gf, file_idx)) = lazy_ctx {
+                    let sub = &gf.submessages()[file_idx];
+                    exact_number_of_missing(gf.submessage_bytes(file_idx), sub, meta)
+                } else {
+                    meta.number_of_missing
+                }
+            } else {
+                meta.number_of_missing
+            };
+            apply_cast_int(i64::try_from(n_missing).unwrap_or(0), spec.cast)
+        }
         NativeKey::Nv => apply_cast_int(i64::try_from(g.nv).unwrap_or(0), spec.cast),
         NativeKey::Md5GridSection => apply_cast_str(&meta.md5_grid_section, spec.cast),
         NativeKey::UvRelativeToGrid => apply_cast_int(g.uv_relative_to_grid, spec.cast),
@@ -2586,7 +3243,7 @@ fn resolve_grib_index_meta(
         if !parsed.extra_specs.is_empty() {
             items.retain(|item| {
                 for (spec, choices) in &parsed.extra_specs {
-                    let val = eval_key(&item.meta, *spec);
+                    let val = eval_key(&item.meta, *spec, Some((gf, item.index)));
                     if !choices.iter().any(|c| matches_filter(&val, c)) {
                         return false;
                     }
@@ -3158,7 +3815,18 @@ impl GribIndex {
                 self.metas.len()
             )));
         }
-        submessage_meta_to_pydict(py, &self.metas[index], None)
+        let meta = &self.metas[index];
+        let d = submessage_meta_to_pydict(py, meta, None)?;
+        if !meta.bitmap_present
+            && matches!(meta.drt_number, Some(2 | 3))
+            && matches!(meta.missing_value_management_used, Some(1 | 2))
+        {
+            let file_idx = self.resolve_file_idx(index);
+            let sub = &self.file.submessages()[file_idx];
+            let exact = exact_number_of_missing(self.file.submessage_bytes(file_idx), sub, meta);
+            d.set_item(intern!(py, "numberOfMissing"), exact)?;
+        }
+        Ok(d)
     }
 
     fn sub_index(&self, index: usize) -> PyResult<u32> {
@@ -3208,9 +3876,10 @@ impl GribIndex {
         let mut row: Vec<GroupAtom> = Vec::with_capacity(key_specs.len());
 
         for (msg_idx, meta) in self.metas.iter().enumerate() {
+            let file_idx = self.resolve_file_idx(msg_idx);
             let mut matched = true;
             for (spec, choices) in &filter_specs {
-                let val = eval_key(meta, *spec);
+                let val = eval_key(meta, *spec, Some((&self.file, file_idx)));
                 if !choices.iter().any(|c| matches_filter(&val, c)) {
                     matched = false;
                     break;
@@ -3222,7 +3891,7 @@ impl GribIndex {
 
             row.clear();
             for &spec in &key_specs {
-                let atom = match eval_key(meta, spec) {
+                let atom = match eval_key(meta, spec, Some((&self.file, file_idx))) {
                     RawVal::Int(i) => GroupAtom::Int(i),
                     RawVal::Float(f) => GroupAtom::from_f64(f),
                     RawVal::Str(s) => GroupAtom::Str(pools.intern_str(s)),
@@ -4316,9 +4985,10 @@ fn vertical_coords_to_pydict<'py>(
         }
         let mut out = Vec::new();
         for (i, meta) in metas.iter().enumerate() {
+            let file_idx = map_orig_idx(orig_indices, i);
             let mut ok = true;
             for (spec, choices) in &filter_specs {
-                let val = eval_key(meta, *spec);
+                let val = eval_key(meta, *spec, Some((file, file_idx)));
                 if !choices.iter().any(|c| matches_filter(&val, c)) {
                     ok = false;
                     break;
@@ -4660,6 +5330,49 @@ fn parse_packing_spec(
             decimal_scale_factor,
             spatial_diff_order: 1,
         }),
+        "grid_second_order_50001" | "second_order_50001" | "5.50001" => {
+            if bits_per_value > 32 {
+                return Err(PyValueError::new_err(format!(
+                    "second-order packing bits_per_value={bits_per_value} exceeds max 32"
+                )));
+            }
+            let spatial_diff_order = match meta {
+                Some(d) => dict_opt_u8(d, &["orderOfSpatialDifferencing", "spatialDiffOrder"])?,
+                None => None,
+            }
+            .unwrap_or(2);
+            Ok(PackingSpec::SecondOrder {
+                bits_per_value,
+                decimal_scale_factor,
+                spatial_diff_order,
+                boustrophedonic: false,
+                drt: 50001,
+            })
+        }
+        "grid_second_order_50002" | "second_order_50002" | "5.50002" => {
+            if bits_per_value > 32 {
+                return Err(PyValueError::new_err(format!(
+                    "second-order packing bits_per_value={bits_per_value} exceeds max 32"
+                )));
+            }
+            let spatial_diff_order = match meta {
+                Some(d) => dict_opt_u8(d, &["orderOfSpatialDifferencing", "spatialDiffOrder"])?,
+                None => None,
+            }
+            .unwrap_or(2);
+            let boustrophedonic = match meta {
+                Some(d) => dict_opt_bool(d, &["boustrophedonicOrdering", "boustrophedonic"])?,
+                None => None,
+            }
+            .unwrap_or(false);
+            Ok(PackingSpec::SecondOrder {
+                bits_per_value,
+                decimal_scale_factor,
+                spatial_diff_order,
+                boustrophedonic,
+                drt: 50002,
+            })
+        }
         "ieee" | "grid_ieee" => Ok(PackingSpec::Ieee { precision }),
         "jpeg" | "grid_jpeg" => {
             if bits_per_value > 32 {
@@ -4808,7 +5521,7 @@ fn parse_packing_spec(
             })
         }
         other => Err(PyValueError::new_err(format!(
-            "unsupported GRIB2 packing '{other}', expected 'simple', 'grid_simple_matrix', 'complex', 'complex_spatial', 'complex_spatial_1', 'ieee', 'jpeg', 'png', 'ccsds', 'spectral_simple', 'spectral_complex', 'bifourier_complex', 'log_simple', or 'run_length'"
+            "unsupported GRIB2 packing '{other}', expected 'simple', 'grid_simple_matrix', 'complex', 'complex_spatial', 'complex_spatial_1', 'grid_second_order_50001', 'grid_second_order_50002', 'ieee', 'jpeg', 'png', 'ccsds', 'spectral_simple', 'spectral_complex', 'bifourier_complex', 'log_simple', or 'run_length'"
         ))),
     }
 }
@@ -4995,23 +5708,273 @@ fn surface_code_to_type_of_level(code: u8) -> Option<&'static str> {
     }
 }
 
+#[inline]
+fn is_handled_grib2_override_key(key: &str) -> bool {
+    is_supported_template_override_key(key)
+        || matches!(key, "grib2LocalSectionNumber" | "class" | "type" | "stream")
+}
+
+fn validate_grib2_key_overrides(ko: &Bound<'_, PyDict>) -> PyResult<()> {
+    for (k_obj, _) in ko.iter() {
+        let k_str = k_obj
+            .extract::<String>()
+            .map_err(|_| PyValueError::new_err("key_overrides keys must be strings"))?;
+        if !is_handled_grib2_override_key(&k_str) {
+            return Err(PyValueError::new_err(format!(
+                "unsupported or read-only GRIB2 template override key '{k_str}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn merge_pydicts<'py>(
+    py: Python<'py>,
+    base: Option<&Bound<'py, PyDict>>,
+    overlay: Option<&Bound<'py, PyDict>>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let Some(ov) = overlay else {
+        return Ok(base.cloned());
+    };
+    if ov.is_empty() {
+        return Ok(base.cloned());
+    }
+    let merged = match base {
+        Some(b) => b.copy()?,
+        None => PyDict::new(py),
+    };
+    for (k, v) in ov.iter() {
+        merged.set_item(k, v)?;
+    }
+    Ok(Some(merged))
+}
+
+fn ko_then_meta_item<'py>(
+    ko: Option<&Bound<'py, PyDict>>,
+    meta: Option<&Bound<'py, PyDict>>,
+    keys: &[&str],
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if let Some(d) = ko {
+        if let Some(v) = dict_opt_item(d, keys)? {
+            return Ok(Some(v));
+        }
+    }
+    if let Some(d) = meta {
+        if let Some(v) = dict_opt_item(d, keys)? {
+            return Ok(Some(v));
+        }
+    }
+    Ok(None)
+}
+
+fn ko_then_meta_u8(
+    ko: Option<&Bound<'_, PyDict>>,
+    meta: Option<&Bound<'_, PyDict>>,
+    keys: &[&str],
+) -> PyResult<Option<u8>> {
+    let Some(v) = ko_then_meta_item(ko, meta, keys)? else {
+        return Ok(None);
+    };
+    let val = if v.is_instance_of::<PyBool>() {
+        i64::from(v.extract::<bool>()?)
+    } else {
+        v.extract::<i64>()?
+    };
+    u8::try_from(val).map(Some).map_err(|_| {
+        PyValueError::new_err(format!(
+            "metadata key '{}'={val} out of u8 range (0..=255)",
+            keys[0]
+        ))
+    })
+}
+
+fn ko_then_meta_u16(
+    ko: Option<&Bound<'_, PyDict>>,
+    meta: Option<&Bound<'_, PyDict>>,
+    keys: &[&str],
+) -> PyResult<Option<u16>> {
+    let Some(v) = ko_then_meta_item(ko, meta, keys)? else {
+        return Ok(None);
+    };
+    let val = if v.is_instance_of::<PyBool>() {
+        i64::from(v.extract::<bool>()?)
+    } else {
+        v.extract::<i64>()?
+    };
+    u16::try_from(val).map(Some).map_err(|_| {
+        PyValueError::new_err(format!("metadata key '{}'={val} out of u16 range", keys[0]))
+    })
+}
+
+fn ko_then_meta_i64(
+    ko: Option<&Bound<'_, PyDict>>,
+    meta: Option<&Bound<'_, PyDict>>,
+    keys: &[&str],
+) -> PyResult<Option<i64>> {
+    let Some(v) = ko_then_meta_item(ko, meta, keys)? else {
+        return Ok(None);
+    };
+    if v.is_instance_of::<PyBool>() {
+        return Ok(Some(i64::from(v.extract::<bool>()?)));
+    }
+    v.extract::<i64>().map(Some)
+}
+
+fn ko_then_meta_f64(
+    ko: Option<&Bound<'_, PyDict>>,
+    meta: Option<&Bound<'_, PyDict>>,
+    keys: &[&str],
+) -> PyResult<Option<f64>> {
+    let Some(v) = ko_then_meta_item(ko, meta, keys)? else {
+        return Ok(None);
+    };
+    v.extract::<f64>().map(Some)
+}
+
+fn ko_then_meta_str(
+    ko: Option<&Bound<'_, PyDict>>,
+    meta: Option<&Bound<'_, PyDict>>,
+    keys: &[&str],
+) -> PyResult<Option<String>> {
+    let Some(v) = ko_then_meta_item(ko, meta, keys)? else {
+        return Ok(None);
+    };
+    v.extract::<String>().map(Some)
+}
+
+fn dict_has_raw_item<'py>(
+    d: Option<&Bound<'py, PyDict>>,
+    keys: &[&str],
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Some(dict) = d else {
+        return Ok(None);
+    };
+    for &k in keys {
+        if let Some(v) = dict.get_item(k)? {
+            return Ok(Some(v));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_nullable_i8(
+    ko: Option<&Bound<'_, PyDict>>,
+    meta: Option<&Bound<'_, PyDict>>,
+    keys: &[&str],
+) -> PyResult<Option<Option<i8>>> {
+    let raw = match dict_has_raw_item(ko, keys)? {
+        Some(v) => Some(v),
+        None => dict_has_raw_item(meta, keys)?,
+    };
+    let Some(v) = raw else {
+        return Ok(None);
+    };
+    if v.is_none() {
+        return Ok(Some(None));
+    }
+    if v.is_instance_of::<PyBool>() {
+        return Err(PyValueError::new_err(format!(
+            "{} cannot be a bool",
+            keys[0]
+        )));
+    }
+    let val = v.extract::<i64>()?;
+    if val == 255 {
+        return Ok(Some(None));
+    }
+    let iv = i8::try_from(val).map_err(|_| {
+        PyValueError::new_err(format!("metadata key '{}'={val} out of i8 range", keys[0]))
+    })?;
+    Ok(Some(Some(iv)))
+}
+
+fn parse_nullable_u32(
+    ko: Option<&Bound<'_, PyDict>>,
+    meta: Option<&Bound<'_, PyDict>>,
+    keys: &[&str],
+) -> PyResult<Option<Option<u32>>> {
+    let raw = match dict_has_raw_item(ko, keys)? {
+        Some(v) => Some(v),
+        None => dict_has_raw_item(meta, keys)?,
+    };
+    let Some(v) = raw else {
+        return Ok(None);
+    };
+    if v.is_none() {
+        return Ok(Some(None));
+    }
+    if v.is_instance_of::<PyBool>() {
+        return Err(PyValueError::new_err(format!(
+            "{} cannot be a bool",
+            keys[0]
+        )));
+    }
+    let val = v.extract::<i64>()?;
+    let uv = u32::try_from(val).map_err(|_| {
+        PyValueError::new_err(format!("metadata key '{}'={val} out of u32 range", keys[0]))
+    })?;
+    if uv == u32::MAX {
+        return Ok(Some(None));
+    }
+    Ok(Some(Some(uv)))
+}
+
+fn parse_grib2_processed_data_type(v: &Bound<'_, PyAny>, reg: &Registry) -> PyResult<u8> {
+    if v.is_instance_of::<PyBool>() {
+        return Err(PyValueError::new_err(
+            "typeOfProcessedData/dataType cannot be a bool",
+        ));
+    }
+    if let Ok(code) = v.extract::<i64>() {
+        return u8::try_from(code).map_err(|_| {
+            PyValueError::new_err(format!(
+                "typeOfProcessedData {code} out of u8 range (0..=255)"
+            ))
+        });
+    }
+    let dt = v.extract::<String>()?;
+    match dt.as_str() {
+        "an" => Ok(0),
+        "fc" => Ok(1),
+        "af" => Ok(2),
+        "cf" => Ok(3),
+        "pf" => Ok(4),
+        "cp" | "em" => Ok(5),
+        "sa" | "es" => Ok(6),
+        "ra" => Ok(7),
+        "ep" => Ok(8),
+        other => reg
+            .grib2_data_type_code(other)
+            .and_then(|c| u8::try_from(c).ok())
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "unknown GRIB2 typeOfProcessedData/dataType '{other}'"
+                ))
+            }),
+    }
+}
+
 fn parse_template_overrides(
     meta: Option<&Bound<'_, PyDict>>,
+    key_overrides: Option<&Bound<'_, PyDict>>,
     template: &[u8],
     sub_index: usize,
     reg: &Registry,
 ) -> PyResult<TemplateOverrides> {
-    let Some(d) = meta else {
-        return Ok(TemplateOverrides::default());
-    };
-    if d.is_empty() {
+    if let Some(ko) = key_overrides {
+        validate_grib2_key_overrides(ko)?;
+    }
+    let meta_empty = meta.map_or(true, |d| d.is_empty());
+    let ko_empty = key_overrides.map_or(true, |d| d.is_empty());
+    if meta_empty && ko_empty {
         return Ok(TemplateOverrides::default());
     }
 
-    let hints = inspect_template_hints(template, sub_index).map_err(encode_err_to_py)?;
+    let ko = key_overrides;
     let mut ov = TemplateOverrides::default();
 
-    if let Some(v) = dict_opt_item(d, &["centre"])? {
+    // Section 1
+    if let Some(v) = ko_then_meta_item(ko, meta, &["centre"])? {
         if !v.is_instance_of::<PyBool>() {
             if let Ok(code) = v.extract::<i64>() {
                 ov.centre = Some(u16::try_from(code).map_err(|_| {
@@ -5029,36 +5992,193 @@ fn parse_template_overrides(
         }
     }
 
-    ov.sub_centre = dict_opt_u16(d, &["subCentre"])?;
+    ov.sub_centre = ko_then_meta_u16(ko, meta, &["subCentre"])?;
+    ov.tables_version = ko_then_meta_u8(ko, meta, &["tablesVersion"])?;
+    ov.local_tables_version = ko_then_meta_u8(ko, meta, &["localTablesVersion"])?;
+    ov.significance_of_reference_time =
+        ko_then_meta_u8(ko, meta, &["significanceOfReferenceTime"])?;
 
-    if let Some(dd) = dict_opt_i64(d, &["dataDate"])? {
+    if let Some(dd) = ko_then_meta_i64(ko, meta, &["dataDate"])? {
         ov.data_date = Some(
             u32::try_from(dd)
                 .map_err(|_| PyValueError::new_err(format!("invalid dataDate {dd}")))?,
         );
     }
 
-    if let Some(dt) = dict_opt_i64(d, &["dataTime"])? {
+    if let Some(dt) = ko_then_meta_i64(ko, meta, &["dataTime"])? {
         ov.data_time = Some(
             u32::try_from(dt)
                 .map_err(|_| PyValueError::new_err(format!("invalid dataTime {dt}")))?,
         );
     }
 
-    ov.generating_process_identifier = dict_opt_u8(d, &["generatingProcessIdentifier"])?;
-    ov.type_of_level = dict_opt_str(d, &["typeOfLevel"])?;
-    ov.level = dict_opt_f64(d, &["level"])?;
+    ov.production_status = ko_then_meta_u8(ko, meta, &["productionStatusOfProcessedData"])?;
+    if let Some(v) = ko_then_meta_item(ko, meta, &["typeOfProcessedData", "dataType"])? {
+        ov.type_of_processed_data = Some(parse_grib2_processed_data_type(&v, reg)?);
+    }
 
-    if let Some(su_obj) = dict_opt_item(d, &["stepUnits", "indicatorOfUnitOfTimeRange"])? {
+    // Section 2 (local-use / MARS)
+    ov.local_definition_number = ko_then_meta_u16(
+        ko,
+        meta,
+        &["localDefinitionNumber", "grib2LocalSectionNumber"],
+    )?;
+
+    if let Some(v) = ko_then_meta_item(ko, meta, &["marsClass", "class"])? {
+        if v.is_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err("marsClass cannot be a bool"));
+        }
+        if let Ok(code) = v.extract::<i64>() {
+            ov.mars_class = Some(u16::try_from(code).map_err(|_| {
+                PyValueError::new_err(format!("marsClass code {code} out of u16 range"))
+            })?);
+        } else {
+            let abbrev = v.extract::<String>()?;
+            let code = reg
+                .mars_class_code(&abbrev)
+                .ok_or_else(|| PyValueError::new_err(format!("unknown MARS class '{abbrev}'")))?;
+            ov.mars_class = Some(u16::try_from(code).map_err(|_| {
+                PyValueError::new_err(format!("marsClass code {code} out of u16 range"))
+            })?);
+        }
+    }
+
+    if let Some(v) = ko_then_meta_item(ko, meta, &["marsType", "type"])? {
+        if v.is_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err("marsType cannot be a bool"));
+        }
+        if let Ok(code) = v.extract::<i64>() {
+            ov.mars_type = Some(u16::try_from(code).map_err(|_| {
+                PyValueError::new_err(format!("marsType code {code} out of u16 range"))
+            })?);
+        } else {
+            let abbrev = v.extract::<String>()?;
+            let code = reg
+                .mars_type_code(&abbrev)
+                .ok_or_else(|| PyValueError::new_err(format!("unknown MARS type '{abbrev}'")))?;
+            ov.mars_type = Some(u16::try_from(code).map_err(|_| {
+                PyValueError::new_err(format!("marsType code {code} out of u16 range"))
+            })?);
+        }
+    }
+
+    if let Some(v) = ko_then_meta_item(ko, meta, &["marsStream", "stream"])? {
+        if v.is_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err("marsStream cannot be a bool"));
+        }
+        if let Ok(code) = v.extract::<i64>() {
+            ov.mars_stream = Some(u16::try_from(code).map_err(|_| {
+                PyValueError::new_err(format!("marsStream code {code} out of u16 range"))
+            })?);
+        } else {
+            let abbrev = v.extract::<String>()?;
+            let code = reg
+                .mars_stream_code(&abbrev)
+                .ok_or_else(|| PyValueError::new_err(format!("unknown MARS stream '{abbrev}'")))?;
+            ov.mars_stream = Some(u16::try_from(code).map_err(|_| {
+                PyValueError::new_err(format!("marsStream code {code} out of u16 range"))
+            })?);
+        }
+    }
+
+    if let Some(v) = ko_then_meta_item(ko, meta, &["experimentVersionNumber", "expver"])? {
+        if v.is_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err(
+                "experimentVersionNumber cannot be a bool",
+            ));
+        }
+        let s = if let Ok(code) = v.extract::<i64>() {
+            if !(0..=9999).contains(&code) {
+                return Err(PyValueError::new_err(format!(
+                    "integer experimentVersionNumber {code} must be in 0..=9999"
+                )));
+            }
+            format!("{code:04}")
+        } else {
+            v.extract::<String>()?
+        };
+        let bytes = s.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 4
+            || !bytes.iter().all(|&b| b.is_ascii() && !b.is_ascii_control())
+        {
+            return Err(PyValueError::new_err(format!(
+                "experimentVersionNumber '{s}' must be 1..=4 printable ASCII characters"
+            )));
+        }
+        let mut buf = [b' '; 4];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        ov.experiment_version_number = Some(buf);
+    }
+
+    // Section 4 (process, cutoff, fixed surfaces)
+    ov.type_of_generating_process = ko_then_meta_u8(ko, meta, &["typeOfGeneratingProcess"])?;
+    ov.background_process = ko_then_meta_u8(ko, meta, &["backgroundProcess"])?;
+    ov.generating_process_identifier = ko_then_meta_u8(ko, meta, &["generatingProcessIdentifier"])?;
+    ov.hours_after_data_cutoff = ko_then_meta_u16(ko, meta, &["hoursAfterDataCutoff"])?;
+    ov.minutes_after_data_cutoff = ko_then_meta_u8(ko, meta, &["minutesAfterDataCutoff"])?;
+
+    ov.type_of_level = ko_then_meta_str(ko, meta, &["typeOfLevel"])?;
+    ov.level = ko_then_meta_f64(ko, meta, &["level", "topLevel"])?;
+    ov.type_of_second_fixed_surface = ko_then_meta_u8(ko, meta, &["typeOfSecondFixedSurface"])?;
+    ov.scale_factor_of_second_fixed_surface =
+        parse_nullable_i8(ko, meta, &["scaleFactorOfSecondFixedSurface"])?;
+    ov.scaled_value_of_second_fixed_surface =
+        parse_nullable_u32(ko, meta, &["scaledValueOfSecondFixedSurface"])?;
+    ov.second_level = ko_then_meta_f64(ko, meta, &["secondLevel", "bottomLevel", "level2"])?;
+
+    // Section 4 (time / step / statistical)
+    if let Some(su_obj) = ko_then_meta_item(ko, meta, &["stepUnits", "indicatorOfUnitOfTimeRange"])?
+    {
         ov.step_units = Some(parse_step_unit_obj(&su_obj)?);
     }
 
-    let step_range = dict_opt_item(d, &["stepRange"])?
+    let ko_step_range = ko
+        .map(|d| dict_opt_item(d, &["stepRange"]))
+        .transpose()?
+        .flatten()
         .map(|v| parse_step_range(&v))
         .transpose()?;
-    let start_i64 =
-        dict_opt_i64(d, &["startStep", "forecastTime"])?.or_else(|| step_range.map(|p| p.0));
-    let end_i64 = dict_opt_i64(d, &["endStep"])?.or_else(|| step_range.map(|p| p.1));
+    let ko_start = ko
+        .map(|d| dict_opt_i64(d, &["startStep", "forecastTime"]))
+        .transpose()?
+        .flatten()
+        .or_else(|| ko_step_range.map(|p| p.0));
+    let ko_end = ko
+        .map(|d| dict_opt_i64(d, &["endStep"]))
+        .transpose()?
+        .flatten()
+        .or_else(|| ko_step_range.map(|p| p.1));
+
+    let meta_step_range = if ko_step_range.is_none() {
+        meta.map(|d| dict_opt_item(d, &["stepRange"]))
+            .transpose()?
+            .flatten()
+            .map(|v| parse_step_range(&v))
+            .transpose()?
+    } else {
+        None
+    };
+    let start_i64 = ko_start.or_else(|| {
+        if ko_step_range.is_some() {
+            None
+        } else {
+            meta.and_then(|d| {
+                dict_opt_i64(d, &["startStep", "forecastTime"])
+                    .ok()
+                    .flatten()
+            })
+            .or_else(|| meta_step_range.map(|p| p.0))
+        }
+    });
+    let end_i64 = ko_end.or_else(|| {
+        if ko_step_range.is_some() {
+            None
+        } else {
+            meta.and_then(|d| dict_opt_i64(d, &["endStep"]).ok().flatten())
+                .or_else(|| meta_step_range.map(|p| p.1))
+        }
+    });
 
     ov.start_step = start_i64
         .map(|v| {
@@ -5072,17 +6192,55 @@ fn parse_template_overrides(
                 .map_err(|_| PyValueError::new_err(format!("endStep {v} out of i32 range")))
         })
         .transpose()?;
-    ov.step_type = dict_opt_str(d, &["stepType"])?;
+    ov.step_type = ko_then_meta_str(ko, meta, &["stepType"])?;
 
-    let disc_opt = dict_opt_u8(d, &["discipline"])?;
-    let cat_opt = dict_opt_u8(d, &["parameterCategory"])?;
-    let num_opt = dict_opt_u8(d, &["parameterNumber"])?;
-    let short_name = dict_opt_str(d, &["shortName"])?;
-    let param_id = dict_opt_i64(d, &["paramId"])?;
+    // Section 4 (ensemble)
+    ov.type_of_ensemble_forecast = ko_then_meta_u8(ko, meta, &["typeOfEnsembleForecast"])?;
+    ov.perturbation_number = ko_then_meta_u8(ko, meta, &["perturbationNumber", "number"])?;
+    ov.number_of_forecasts_in_ensemble =
+        ko_then_meta_u8(ko, meta, &["numberOfForecastsInEnsemble", "totalNumber"])?;
+
+    // Section 0 & Section 4 parameter resolution
+    let disc_opt = ko_then_meta_u8(ko, meta, &["discipline"])?;
+    let cat_opt = ko_then_meta_u8(ko, meta, &["parameterCategory"])?;
+    let num_opt = ko_then_meta_u8(ko, meta, &["parameterNumber"])?;
+    let ko_has_param = ko
+        .map(|d| Ok::<bool, PyErr>(dict_opt_item(d, &["shortName", "paramId"])?.is_some()))
+        .transpose()?
+        .unwrap_or(false);
+    let (short_name, param_id) = if ko_has_param {
+        (
+            dict_opt_str(ko.unwrap(), &["shortName"])?,
+            dict_opt_i64(ko.unwrap(), &["paramId"])?,
+        )
+    } else {
+        let ko_has_raw = ko
+            .map(|d| {
+                Ok::<bool, PyErr>(
+                    dict_opt_item(d, &["discipline", "parameterCategory", "parameterNumber"])?
+                        .is_some(),
+                )
+            })
+            .transpose()?
+            .unwrap_or(false);
+        if ko_has_raw {
+            (None, None)
+        } else {
+            (
+                meta.map(|d| dict_opt_str(d, &["shortName"]))
+                    .transpose()?
+                    .flatten(),
+                meta.map(|d| dict_opt_i64(d, &["paramId"]))
+                    .transpose()?
+                    .flatten(),
+            )
+        }
+    };
 
     if (short_name.is_some() || param_id.is_some())
         && (disc_opt.is_none() || cat_opt.is_none() || num_opt.is_none())
     {
+        let hints = inspect_template_hints(template, sub_index).map_err(encode_err_to_py)?;
         let eff_tol = ov.type_of_level.as_deref().or_else(|| {
             hints
                 .type_of_first_fixed_surface
@@ -5149,24 +6307,10 @@ fn parse_grib2_encode_spec(
     if let Some(ps) = dict_opt_u8(d, &["productionStatusOfProcessedData"])? {
         spec.production_status = ps;
     }
-    if let Some(topd) = dict_opt_u8(d, &["typeOfProcessedData"])? {
-        spec.type_of_processed_data = topd;
-    } else if let Some(dt) = dict_opt_str(d, &["dataType"])? {
-        spec.type_of_processed_data = match dt.as_str() {
-            "an" => 0,
-            "fc" => 1,
-            "af" => 2,
-            "cf" => 3,
-            "pf" => 4,
-            "em" => 5,
-            "es" => 6,
-            other => reg
-                .grib2_data_type_code(other)
-                .and_then(|c| u8::try_from(c).ok())
-                .ok_or_else(|| {
-                    PyValueError::new_err(format!("unknown GRIB2 dataType '{other}'"))
-                })?,
-        };
+    if let Some(v) = dict_opt_item(d, &["typeOfProcessedData"])? {
+        spec.type_of_processed_data = parse_grib2_processed_data_type(&v, reg)?;
+    } else if let Some(v) = dict_opt_item(d, &["dataType"])? {
+        spec.type_of_processed_data = parse_grib2_processed_data_type(&v, reg)?;
     }
 
     if let Some(dd) = dict_opt_i64(d, &["dataDate"])? {
@@ -7019,6 +8163,295 @@ fn parse_grid_spec(
     Ok(grid)
 }
 
+fn grib1_short_name_to_param(sn: &str) -> Option<u8> {
+    match sn {
+        "z" => Some(129),
+        "t" => Some(130),
+        "u" => Some(131),
+        "v" => Some(132),
+        "q" => Some(133),
+        "sp" => Some(134),
+        "w" => Some(135),
+        "msl" => Some(151),
+        "gh" => Some(156),
+        "r" => Some(157),
+        "tcc" => Some(164),
+        "10u" => Some(165),
+        "10v" => Some(166),
+        "2t" => Some(167),
+        "2d" => Some(168),
+        "tp" => Some(228),
+        _ => None,
+    }
+}
+
+fn grib1_type_of_level_to_code(tol: &str) -> Option<u8> {
+    match tol {
+        "surface" => Some(1),
+        "meanSea" => Some(102),
+        "isobaricInhPa" => Some(100),
+        "heightAboveGround" => Some(105),
+        "hybrid" => Some(109),
+        "depthBelowLand" => Some(111),
+        "depthBelowLandLayer" => Some(112),
+        "entireAtmosphere" => Some(200),
+        _ => None,
+    }
+}
+
+fn parse_grib1_packing(packing: &str, meta: Option<&Bound<'_, PyDict>>) -> PyResult<Grib1Packing> {
+    match packing {
+        "simple" | "grid_simple" => Ok(Grib1Packing::Simple),
+        "spectral_simple" => Ok(Grib1Packing::SpectralSimple),
+        "spectral_complex" => {
+            let sub_trunc = match meta {
+                Some(d) => dict_opt_u8(d, &["subTruncation", "subJ", "subK", "subM"])?,
+                None => None,
+            };
+            let laplacian = match meta {
+                Some(d) => dict_opt_f64(d, &["laplacianOperator"])?,
+                None => None,
+            };
+            Ok(Grib1Packing::SpectralComplex {
+                sub_trunc,
+                laplacian,
+            })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "unsupported GRIB1 packing '{other}', expected 'simple', 'grid_simple', 'spectral_simple', or 'spectral_complex'"
+        ))),
+    }
+}
+
+#[inline]
+fn is_supported_grib1_override_key(key: &str) -> bool {
+    matches!(
+        key,
+        "centre"
+            | "subCentre"
+            | "table2Version"
+            | "gribTablesVersionNo"
+            | "generatingProcessIdentifier"
+            | "indicatorOfParameter"
+            | "paramId"
+            | "shortName"
+            | "indicatorOfTypeOfLevel"
+            | "typeOfLevel"
+            | "level"
+            | "topLevel"
+            | "level2"
+            | "bottomLevel"
+            | "dataDate"
+            | "dataTime"
+            | "stepUnits"
+            | "indicatorOfUnitOfTimeRange"
+            | "P1"
+            | "startStep"
+            | "P2"
+            | "endStep"
+            | "stepRange"
+            | "timeRangeIndicator"
+            | "stepType"
+    )
+}
+
+fn parse_grib1_template_overrides(
+    meta: Option<&Bound<'_, PyDict>>,
+    key_overrides: Option<&Bound<'_, PyDict>>,
+    reg: &Registry,
+) -> PyResult<Grib1TemplateOverrides> {
+    if let Some(ko) = key_overrides {
+        for (k_obj, _) in ko.iter() {
+            let k_str = k_obj
+                .extract::<String>()
+                .map_err(|_| PyValueError::new_err("key_overrides keys must be strings"))?;
+            if !is_supported_grib1_override_key(&k_str) {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported or read-only GRIB1 template override key '{k_str}'"
+                )));
+            }
+        }
+    }
+    let meta_empty = meta.map_or(true, |d| d.is_empty());
+    let ko_empty = key_overrides.map_or(true, |d| d.is_empty());
+    if meta_empty && ko_empty {
+        return Ok(Grib1TemplateOverrides::default());
+    }
+
+    let ko = key_overrides;
+    let mut ov = Grib1TemplateOverrides::default();
+
+    if let Some(v) = ko_then_meta_item(ko, meta, &["centre"])? {
+        if v.is_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err("centre cannot be a bool"));
+        }
+        if let Ok(code) = v.extract::<i64>() {
+            ov.centre = Some(u8::try_from(code).map_err(|_| {
+                PyValueError::new_err(format!("GRIB1 centre {code} out of u8 range"))
+            })?);
+        } else {
+            let abbrev = v.extract::<String>()?;
+            let code = reg.centre_code(1, &abbrev).ok_or_else(|| {
+                PyValueError::new_err(format!("unknown GRIB1 centre abbreviation '{abbrev}'"))
+            })?;
+            ov.centre = Some(u8::try_from(code).map_err(|_| {
+                PyValueError::new_err(format!("GRIB1 centre {code} out of u8 range"))
+            })?);
+        }
+    }
+
+    ov.sub_centre = ko_then_meta_u8(ko, meta, &["subCentre"])?;
+    ov.table2_version = ko_then_meta_u8(ko, meta, &["table2Version", "gribTablesVersionNo"])?;
+    ov.generating_process_identifier = ko_then_meta_u8(ko, meta, &["generatingProcessIdentifier"])?;
+
+    if let Some(param) = ko_then_meta_u8(ko, meta, &["indicatorOfParameter"])? {
+        ov.indicator_of_parameter = Some(param);
+    } else if let Some(pid) = ko_then_meta_i64(ko, meta, &["paramId"])? {
+        if pid >= 1000 {
+            if ov.table2_version.is_none() {
+                ov.table2_version = Some(u8::try_from(pid / 1000).unwrap_or(128));
+            }
+            ov.indicator_of_parameter = Some((pid % 1000) as u8);
+        } else {
+            ov.indicator_of_parameter = Some(u8::try_from(pid).map_err(|_| {
+                PyValueError::new_err(format!("GRIB1 paramId {pid} out of u8 range"))
+            })?);
+        }
+    } else if let Some(sn) = ko_then_meta_str(ko, meta, &["shortName"])? {
+        ov.indicator_of_parameter = Some(grib1_short_name_to_param(&sn).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "cannot map shortName '{sn}' to GRIB1 indicatorOfParameter; pass indicatorOfParameter or paramId explicitly"
+            ))
+        })?);
+    }
+
+    if let Some(itol) = ko_then_meta_u8(ko, meta, &["indicatorOfTypeOfLevel"])? {
+        ov.indicator_of_type_of_level = Some(itol);
+    } else if let Some(tol) = ko_then_meta_str(ko, meta, &["typeOfLevel"])? {
+        ov.indicator_of_type_of_level =
+            Some(grib1_type_of_level_to_code(&tol).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported GRIB1 typeOfLevel '{tol}'"))
+            })?);
+    }
+
+    if let Some(v) = ko_then_meta_item(ko, meta, &["level", "topLevel"])? {
+        if v.is_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err("level cannot be a bool"));
+        }
+        let lvl_i64 = if let Ok(i) = v.extract::<i64>() {
+            i
+        } else if let Ok(f) = v.extract::<f64>() {
+            if !f.is_finite() || f.fract() != 0.0 || f < 0.0 || f > 65535.0 {
+                return Err(PyValueError::new_err(format!(
+                    "GRIB1 level {f} must be a finite integer in 0..=65535"
+                )));
+            }
+            f as i64
+        } else {
+            v.extract::<i64>()?
+        };
+        ov.level = Some(u16::try_from(lvl_i64).map_err(|_| {
+            PyValueError::new_err(format!(
+                "GRIB1 level {lvl_i64} out of u16 range (0..=65535)"
+            ))
+        })?);
+    }
+    if let Some(v) = ko_then_meta_item(ko, meta, &["level2", "bottomLevel"])? {
+        if v.is_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err("level2 cannot be a bool"));
+        }
+        let l2_i64 = if let Ok(i) = v.extract::<i64>() {
+            i
+        } else if let Ok(f) = v.extract::<f64>() {
+            if !f.is_finite() || f.fract() != 0.0 || f < 0.0 || f > 255.0 {
+                return Err(PyValueError::new_err(format!(
+                    "GRIB1 level2 {f} must be a finite integer in 0..=255"
+                )));
+            }
+            f as i64
+        } else {
+            v.extract::<i64>()?
+        };
+        ov.level2 = Some(u8::try_from(l2_i64).map_err(|_| {
+            PyValueError::new_err(format!("GRIB1 level2 {l2_i64} out of u8 range (0..=255)"))
+        })?);
+    }
+
+    if let Some(dd) = ko_then_meta_i64(ko, meta, &["dataDate"])? {
+        ov.data_date = Some(
+            u32::try_from(dd)
+                .map_err(|_| PyValueError::new_err(format!("invalid GRIB1 dataDate {dd}")))?,
+        );
+    }
+    if let Some(dt) = ko_then_meta_i64(ko, meta, &["dataTime"])? {
+        ov.data_time = Some(
+            u32::try_from(dt)
+                .map_err(|_| PyValueError::new_err(format!("invalid GRIB1 dataTime {dt}")))?,
+        );
+    }
+
+    if let Some(su_obj) = ko_then_meta_item(ko, meta, &["stepUnits", "indicatorOfUnitOfTimeRange"])?
+    {
+        ov.unit_of_time_range = Some(parse_step_unit_obj(&su_obj)?);
+    }
+
+    let ko_sr = ko
+        .map(|d| dict_opt_item(d, &["stepRange"]))
+        .transpose()?
+        .flatten()
+        .map(|v| parse_step_range(&v))
+        .transpose()?;
+    let meta_sr = if ko_sr.is_none() {
+        meta.map(|d| dict_opt_item(d, &["stepRange"]))
+            .transpose()?
+            .flatten()
+            .map(|v| parse_step_range(&v))
+            .transpose()?
+    } else {
+        None
+    };
+    let p1_opt = ko_then_meta_i64(ko, meta, &["P1", "startStep"])?
+        .or_else(|| ko_sr.map(|p| p.0))
+        .or_else(|| meta_sr.map(|p| p.0));
+    let p2_opt = ko_then_meta_i64(ko, meta, &["P2", "endStep"])?
+        .or_else(|| ko_sr.map(|p| p.1))
+        .or_else(|| meta_sr.map(|p| p.1));
+
+    if let Some(p1_val) = p1_opt {
+        ov.p1 = Some(u8::try_from(p1_val).map_err(|_| {
+            PyValueError::new_err(format!(
+                "GRIB1 P1/startStep {p1_val} out of u8 range (0..=255)"
+            ))
+        })?);
+    }
+    if let Some(p2_val) = p2_opt {
+        ov.p2 = Some(u8::try_from(p2_val).map_err(|_| {
+            PyValueError::new_err(format!(
+                "GRIB1 P2/endStep {p2_val} out of u8 range (0..=255)"
+            ))
+        })?);
+    }
+
+    if let Some(tri) = ko_then_meta_u8(ko, meta, &["timeRangeIndicator"])? {
+        ov.time_range_indicator = Some(tri);
+    } else if let Some(st) = ko_then_meta_str(ko, meta, &["stepType"])? {
+        ov.time_range_indicator = match st.as_str() {
+            "instant" => Some(0),
+            "avg" => Some(3),
+            "accum" => Some(4),
+            _ => None,
+        };
+    } else if (ko_sr.is_some() || meta_sr.is_some())
+        && p2_opt.is_some()
+        && p1_opt.is_some()
+        && p2_opt > p1_opt
+    {
+        ov.time_range_indicator = Some(4);
+    }
+
+    Ok(ov)
+}
+
 fn parse_grib1_encode_spec(
     meta: Option<&Bound<'_, PyDict>>,
     n_values: usize,
@@ -7104,49 +8537,19 @@ fn parse_grib1_encode_spec(
             })?;
         }
     } else if let Some(sn) = dict_opt_str(d, &["shortName"])? {
-        spec.indicator_of_parameter = match sn.as_str() {
-            "z" => 129,
-            "t" => 130,
-            "u" => 131,
-            "v" => 132,
-            "q" => 133,
-            "sp" => 134,
-            "w" => 135,
-            "msl" => 151,
-            "gh" => 156,
-            "r" => 157,
-            "tcc" => 164,
-            "10u" => 165,
-            "10v" => 166,
-            "2t" => 167,
-            "2d" => 168,
-            "tp" => 228,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "cannot map shortName '{other}' to GRIB1 indicatorOfParameter; pass indicatorOfParameter or paramId explicitly"
-                )));
-            }
-        };
+        spec.indicator_of_parameter = grib1_short_name_to_param(&sn).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "cannot map shortName '{sn}' to GRIB1 indicatorOfParameter; pass indicatorOfParameter or paramId explicitly"
+            ))
+        })?;
     }
 
     if let Some(itol) = dict_opt_u8(d, &["indicatorOfTypeOfLevel"])? {
         spec.indicator_of_type_of_level = itol;
     } else if let Some(tol) = dict_opt_str(d, &["typeOfLevel"])? {
-        spec.indicator_of_type_of_level = match tol.as_str() {
-            "surface" => 1,
-            "meanSea" => 102,
-            "isobaricInhPa" => 100,
-            "heightAboveGround" => 105,
-            "hybrid" => 109,
-            "depthBelowLand" => 111,
-            "depthBelowLandLayer" => 112,
-            "entireAtmosphere" => 200,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unsupported GRIB1 typeOfLevel '{other}'"
-                )));
-            }
-        };
+        spec.indicator_of_type_of_level = grib1_type_of_level_to_code(&tol).ok_or_else(|| {
+            PyValueError::new_err(format!("unsupported GRIB1 typeOfLevel '{tol}'"))
+        })?;
     }
 
     if let Some(lvl_i64) = dict_opt_intlike_i64(d, &["level", "topLevel"])? {
@@ -7199,7 +8602,14 @@ fn parse_grib1_encode_spec(
         spec.pv = extract_f64_values(&pv_obj)?;
     }
 
-    let grid_type = dict_opt_str(d, &["gridType"])?.unwrap_or_else(|| "regular_ll".to_string());
+    let grid_type = match dict_opt_str(d, &["gridType"])? {
+        Some(gt) => gt,
+        None if dict_opt_item(d, &["pl"])?.is_some() => "reduced_gg".to_string(),
+        None if dict_opt_item(d, &["J", "pentagonalResolutionParameterJ"])?.is_some() => {
+            "sh".to_string()
+        }
+        None => "regular_ll".to_string(),
+    };
     spec.grid = parse_grid_spec(d, &grid_type, 6, None, n_values)?;
     let (expected, _, _) = spec.grid.expected_points().map_err(encode_err_to_py)?;
     if expected != n_values {
@@ -7349,7 +8759,7 @@ fn extract_bytes_slice<'py>(
 #[pyfunction]
 #[pyo3(
     name = "encode_grib2_message",
-    signature = (values, meta, packing=None, bits_per_value=None, decimal_scale_factor=None, precision=1, template=None, definitions_path=None, edition=2, sub_index=0)
+    signature = (values, meta=None, packing=None, bits_per_value=None, decimal_scale_factor=None, precision=1, template=None, definitions_path=None, edition=2, sub_index=0, key_overrides=None)
 )]
 #[allow(clippy::too_many_arguments)]
 fn encode_grib2_message_py<'py>(
@@ -7364,6 +8774,7 @@ fn encode_grib2_message_py<'py>(
     definitions_path: Option<Vec<String>>,
     edition: u8,
     sub_index: usize,
+    key_overrides: Option<Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     if !matches!(edition, 1 | 2) {
         return Err(PyValueError::new_err(format!(
@@ -7372,35 +8783,65 @@ fn encode_grib2_message_py<'py>(
     }
     let mut owners: Vec<Py<PyAny>> = Vec::with_capacity(2);
     let send_vals = extract_input_values(values, &mut owners)?;
+    let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
+    let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
+
     if edition == 1 {
-        if template.is_some() {
-            return Err(PyValueError::new_err(
-                "template cloning is only supported for GRIB edition 2",
-            ));
-        }
-        let pack_name = packing.unwrap_or("simple");
-        if !matches!(pack_name, "simple" | "grid_simple") {
-            return Err(PyValueError::new_err(format!(
-                "unsupported GRIB1 packing '{pack_name}', expected 'simple' or 'grid_simple'"
-            )));
-        }
-        let bpv = bits_per_value.unwrap_or(16);
-        let dec = decimal_scale_factor.unwrap_or(0);
-        let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
-        let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
-        let spec = parse_grib1_encode_spec(meta.as_ref(), send_vals.len(), reg)?;
-        let bytes = py
-            .detach(move || unsafe {
-                encode_grib1_message(send_vals.as_input_values(), &spec, bpv, dec)
+        let bytes = if let Some(tmpl_obj) = template {
+            let send_tmpl = extract_bytes_slice(tmpl_obj, &mut owners)?;
+            let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
+            let tpl_packing = match packing {
+                None | Some("template") => Grib1TemplatePacking::Inherit {
+                    bits_per_value,
+                    decimal_scale_factor,
+                },
+                Some(pack_name) => Grib1TemplatePacking::Explicit {
+                    packing: parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+                    bits_per_value: bits_per_value.unwrap_or(16),
+                    decimal_scale_factor: decimal_scale_factor.unwrap_or(0),
+                },
+            };
+            let overrides =
+                parse_grib1_template_overrides(meta.as_ref(), key_overrides.as_ref(), reg)?;
+            py.detach(move || unsafe {
+                encode_grib1_from_template(
+                    send_tmpl.as_slice(),
+                    send_vals.as_input_values(),
+                    &overrides,
+                    tpl_packing,
+                )
             })
-            .map_err(encode_err_to_py)?;
+            .map_err(encode_err_to_py)?
+        } else {
+            let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
+            let spec = parse_grib1_encode_spec(eff_meta.as_ref(), send_vals.len(), reg)?;
+            let g1_packing = match packing {
+                Some(pack_name) => parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+                None => match &spec.grid {
+                    GridSpec::SphericalHarmonics { .. } => Grib1Packing::SpectralSimple,
+                    _ => Grib1Packing::Simple,
+                },
+            };
+            let bpv = bits_per_value.unwrap_or(16);
+            let dec = decimal_scale_factor.unwrap_or(0);
+            py.detach(move || unsafe {
+                encode_grib1_message_with_packing(
+                    send_vals.as_input_values(),
+                    &spec,
+                    g1_packing,
+                    bpv,
+                    dec,
+                )
+            })
+            .map_err(encode_err_to_py)?
+        };
         drop(owners);
         return Ok(PyBytes::new(py, &bytes));
     }
-    let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
-    let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
+
     let bytes = if let Some(tmpl_obj) = template {
         let send_tmpl = extract_bytes_slice(tmpl_obj, &mut owners)?;
+        let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
         let tpl_packing = match packing {
             None | Some("template") => TemplatePacking::Inherit {
                 bits_per_value,
@@ -7411,11 +8852,12 @@ fn encode_grib2_message_py<'py>(
                 bits_per_value.unwrap_or(16),
                 decimal_scale_factor.unwrap_or(0),
                 precision,
-                meta.as_ref(),
+                eff_meta.as_ref(),
             )?),
         };
         let overrides = parse_template_overrides(
             meta.as_ref(),
+            key_overrides.as_ref(),
             unsafe { send_tmpl.as_slice() },
             sub_index,
             reg,
@@ -7431,15 +8873,16 @@ fn encode_grib2_message_py<'py>(
         })
         .map_err(encode_err_to_py)?
     } else {
+        let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
         let pack_name = packing.unwrap_or("simple");
         let pack_spec = parse_packing_spec(
             pack_name,
             bits_per_value.unwrap_or(16),
             decimal_scale_factor.unwrap_or(0),
             precision,
-            meta.as_ref(),
+            eff_meta.as_ref(),
         )?;
-        let spec = parse_grib2_encode_spec(meta.as_ref(), send_vals.len(), reg)?;
+        let spec = parse_grib2_encode_spec(eff_meta.as_ref(), send_vals.len(), reg)?;
         py.detach(move || unsafe {
             encode_grib2_message(send_vals.as_input_values(), &spec, pack_spec)
         })
@@ -7452,31 +8895,72 @@ fn encode_grib2_message_py<'py>(
 #[pyfunction]
 #[pyo3(
     name = "encode_grib1_message",
-    signature = (values, meta, bits_per_value=16, decimal_scale_factor=0, definitions_path=None)
+    signature = (values, meta=None, bits_per_value=None, decimal_scale_factor=None, definitions_path=None, *, packing=None, template=None, key_overrides=None)
 )]
+#[allow(clippy::too_many_arguments)]
 fn encode_grib1_message_py<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     meta: Option<Bound<'py, PyDict>>,
-    bits_per_value: u8,
-    decimal_scale_factor: i16,
+    bits_per_value: Option<u8>,
+    decimal_scale_factor: Option<i16>,
     definitions_path: Option<Vec<String>>,
+    packing: Option<&str>,
+    template: Option<&Bound<'py, PyAny>>,
+    key_overrides: Option<Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let mut owners: Vec<Py<PyAny>> = Vec::with_capacity(1);
+    let mut owners: Vec<Py<PyAny>> = Vec::with_capacity(2);
     let send_vals = extract_input_values(values, &mut owners)?;
     let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
     let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
-    let spec = parse_grib1_encode_spec(meta.as_ref(), send_vals.len(), reg)?;
-    let bytes = py
-        .detach(move || unsafe {
-            encode_grib1_message(
-                send_vals.as_input_values(),
-                &spec,
+
+    let bytes = if let Some(tmpl_obj) = template {
+        let send_tmpl = extract_bytes_slice(tmpl_obj, &mut owners)?;
+        let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
+        let tpl_packing = match packing {
+            None | Some("template") => Grib1TemplatePacking::Inherit {
                 bits_per_value,
                 decimal_scale_factor,
+            },
+            Some(pack_name) => Grib1TemplatePacking::Explicit {
+                packing: parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+                bits_per_value: bits_per_value.unwrap_or(16),
+                decimal_scale_factor: decimal_scale_factor.unwrap_or(0),
+            },
+        };
+        let overrides = parse_grib1_template_overrides(meta.as_ref(), key_overrides.as_ref(), reg)?;
+        py.detach(move || unsafe {
+            encode_grib1_from_template(
+                send_tmpl.as_slice(),
+                send_vals.as_input_values(),
+                &overrides,
+                tpl_packing,
             )
         })
-        .map_err(encode_err_to_py)?;
+        .map_err(encode_err_to_py)?
+    } else {
+        let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
+        let spec = parse_grib1_encode_spec(eff_meta.as_ref(), send_vals.len(), reg)?;
+        let g1_packing = match packing {
+            Some(pack_name) => parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+            None => match &spec.grid {
+                GridSpec::SphericalHarmonics { .. } => Grib1Packing::SpectralSimple,
+                _ => Grib1Packing::Simple,
+            },
+        };
+        let bpv = bits_per_value.unwrap_or(16);
+        let dec = decimal_scale_factor.unwrap_or(0);
+        py.detach(move || unsafe {
+            encode_grib1_message_with_packing(
+                send_vals.as_input_values(),
+                &spec,
+                g1_packing,
+                bpv,
+                dec,
+            )
+        })
+        .map_err(encode_err_to_py)?
+    };
     drop(owners);
     Ok(PyBytes::new(py, &bytes))
 }
@@ -7518,15 +9002,24 @@ enum OwnedEncodeJob {
     },
 }
 
-struct OwnedGrib1Job {
-    values: SendValues,
-    spec: Grib1EncodeSpec,
-    bits_per_value: u8,
-    decimal_scale_factor: i16,
+enum OwnedGrib1Job {
+    FromSpec {
+        values: SendValues,
+        spec: Grib1EncodeSpec,
+        packing: Grib1Packing,
+        bits_per_value: u8,
+        decimal_scale_factor: i16,
+    },
+    FromTemplate {
+        template: SendBytes,
+        values: SendValues,
+        overrides: Grib1TemplateOverrides,
+        packing: Grib1TemplatePacking,
+    },
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, messages, mode="wb", definitions_path=None, bundle_submessages=false, edition=2))]
+#[pyo3(signature = (path, messages, mode="wb", definitions_path=None, bundle_submessages=false, edition=2, key_overrides=None))]
 fn write_grib2_messages<'py>(
     py: Python<'py>,
     path: PathBuf,
@@ -7535,6 +9028,7 @@ fn write_grib2_messages<'py>(
     definitions_path: Option<Vec<String>>,
     bundle_submessages: bool,
     edition: u8,
+    key_overrides: Option<Bound<'py, PyDict>>,
 ) -> PyResult<usize> {
     if !matches!(edition, 1 | 2) {
         return Err(PyValueError::new_err(format!(
@@ -7559,12 +9053,12 @@ fn write_grib2_messages<'py>(
     for item_res in messages.try_iter()? {
         let item = item_res?;
         let tup = item.cast::<PyTuple>().map_err(|_| {
-            PyValueError::new_err("each message entry must be a 7-tuple or 8-tuple")
+            PyValueError::new_err("each message entry must be a 7-tuple, 8-tuple, or 9-tuple")
         })?;
         let tup_len = tup.len();
-        if tup_len != 7 && tup_len != 8 {
+        if !(7..=9).contains(&tup_len) {
             return Err(PyValueError::new_err(format!(
-                "each message entry must have 7 or 8 items, got {tup_len}"
+                "each message entry must have 7, 8, or 9 items, got {tup_len}"
             )));
         }
         let values = extract_input_values(&tup.get_item(0)?, &mut owners)?;
@@ -7578,11 +9072,12 @@ fn write_grib2_messages<'py>(
         let bpv_opt: Option<u8> = tup.get_item(3)?.extract()?;
         let dec_opt: Option<i16> = tup.get_item(4)?.extract()?;
 
-        let (precision, template, row_edition, sub_index): (
+        let (precision, template, row_edition, sub_index, row_ko): (
             u8,
             Option<SendBytes>,
             Option<u8>,
             usize,
+            Option<Bound<'_, PyDict>>,
         ) = if tup_len == 7 {
             let precision: u8 = tup.get_item(5)?.extract()?;
             let tmpl_obj = tup.get_item(6)?;
@@ -7591,11 +9086,21 @@ fn write_grib2_messages<'py>(
             } else {
                 Some(extract_bytes_slice(&tmpl_obj, &mut owners)?)
             };
-            (precision, template, None, 0)
+            (precision, template, None, 0, None)
         } else {
             let item5 = tup.get_item(5)?;
+            let ko_item: Option<Bound<'_, PyDict>> = if tup_len == 9 {
+                let obj8 = tup.get_item(8)?;
+                if obj8.is_none() {
+                    None
+                } else {
+                    Some(obj8.extract()?)
+                }
+            } else {
+                None
+            };
             if item5.is_instance_of::<PyInt>() && !item5.is_instance_of::<PyBool>() {
-                // (values, meta, packing, bpv, dec_scale, precision, template, sub_index)
+                // (values, meta, packing, bpv, dec_scale, precision, template, sub_index[, key_overrides])
                 let precision: u8 = item5.extract()?;
                 let tmpl_obj = tup.get_item(6)?;
                 let template = if tmpl_obj.is_none() {
@@ -7604,9 +9109,9 @@ fn write_grib2_messages<'py>(
                     Some(extract_bytes_slice(&tmpl_obj, &mut owners)?)
                 };
                 let sub_idx: usize = tup.get_item(7)?.extract()?;
-                (precision, template, None, sub_idx)
+                (precision, template, None, sub_idx, ko_item)
             } else {
-                // (values, meta, packing, bpv, dec_scale, template, edition, sub_index)
+                // (values, meta, packing, bpv, dec_scale, template, edition, sub_index[, key_overrides])
                 let template = if item5.is_none() {
                     None
                 } else {
@@ -7614,9 +9119,11 @@ fn write_grib2_messages<'py>(
                 };
                 let row_ed: Option<u8> = tup.get_item(6)?.extract()?;
                 let sub_idx: usize = tup.get_item(7)?.extract()?;
-                (1, template, row_ed, sub_idx)
+                (1, template, row_ed, sub_idx, ko_item)
             }
         };
+
+        let merged_ko = merge_pydicts(py, row_ko.as_ref(), key_overrides.as_ref())?;
 
         if let Some(re) = row_edition {
             if re != edition {
@@ -7627,28 +9134,50 @@ fn write_grib2_messages<'py>(
         }
 
         if edition == 1 {
-            if template.is_some() {
-                return Err(PyValueError::new_err(
-                    "template cloning is only supported for GRIB edition 2",
-                ));
+            if let Some(tmpl) = template {
+                let eff_meta = merge_pydicts(py, meta_dict.as_ref(), merged_ko.as_ref())?;
+                let tpl_packing = match packing_opt.as_deref() {
+                    None | Some("template") => Grib1TemplatePacking::Inherit {
+                        bits_per_value: bpv_opt,
+                        decimal_scale_factor: dec_opt,
+                    },
+                    Some(pack_name) => Grib1TemplatePacking::Explicit {
+                        packing: parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+                        bits_per_value: bpv_opt.unwrap_or(16),
+                        decimal_scale_factor: dec_opt.unwrap_or(0),
+                    },
+                };
+                let overrides =
+                    parse_grib1_template_overrides(meta_dict.as_ref(), merged_ko.as_ref(), reg)?;
+                grib1_jobs.push(OwnedGrib1Job::FromTemplate {
+                    template: tmpl,
+                    values,
+                    overrides,
+                    packing: tpl_packing,
+                });
+            } else {
+                let eff_meta = merge_pydicts(py, meta_dict.as_ref(), merged_ko.as_ref())?;
+                let spec = parse_grib1_encode_spec(eff_meta.as_ref(), values.len(), reg)?;
+                let g1_packing = match packing_opt.as_deref() {
+                    Some(pack_name) => parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+                    None => match &spec.grid {
+                        GridSpec::SphericalHarmonics { .. } => Grib1Packing::SpectralSimple,
+                        _ => Grib1Packing::Simple,
+                    },
+                };
+                grib1_jobs.push(OwnedGrib1Job::FromSpec {
+                    values,
+                    spec,
+                    packing: g1_packing,
+                    bits_per_value: bpv_opt.unwrap_or(16),
+                    decimal_scale_factor: dec_opt.unwrap_or(0),
+                });
             }
-            let pack_name = packing_opt.as_deref().unwrap_or("simple");
-            if !matches!(pack_name, "simple" | "grid_simple") {
-                return Err(PyValueError::new_err(format!(
-                    "unsupported GRIB1 packing '{pack_name}', expected 'simple' or 'grid_simple'"
-                )));
-            }
-            let spec = parse_grib1_encode_spec(meta_dict.as_ref(), values.len(), reg)?;
-            grib1_jobs.push(OwnedGrib1Job {
-                values,
-                spec,
-                bits_per_value: bpv_opt.unwrap_or(16),
-                decimal_scale_factor: dec_opt.unwrap_or(0),
-            });
             continue;
         }
 
         if let Some(tmpl) = template {
+            let eff_meta = merge_pydicts(py, meta_dict.as_ref(), merged_ko.as_ref())?;
             let tpl_packing = match packing_opt.as_deref() {
                 None | Some("template") => TemplatePacking::Inherit {
                     bits_per_value: bpv_opt,
@@ -7659,11 +9188,12 @@ fn write_grib2_messages<'py>(
                     bpv_opt.unwrap_or(16),
                     dec_opt.unwrap_or(0),
                     precision,
-                    meta_dict.as_ref(),
+                    eff_meta.as_ref(),
                 )?),
             };
             let overrides = parse_template_overrides(
                 meta_dict.as_ref(),
+                merged_ko.as_ref(),
                 unsafe { tmpl.as_slice() },
                 sub_index,
                 reg,
@@ -7676,15 +9206,16 @@ fn write_grib2_messages<'py>(
                 sub_index,
             });
         } else {
+            let eff_meta = merge_pydicts(py, meta_dict.as_ref(), merged_ko.as_ref())?;
             let pack_name = packing_opt.as_deref().unwrap_or("simple");
             let pack_spec = parse_packing_spec(
                 pack_name,
                 bpv_opt.unwrap_or(16),
                 dec_opt.unwrap_or(0),
                 precision,
-                meta_dict.as_ref(),
+                eff_meta.as_ref(),
             )?;
-            let spec = parse_grib2_encode_spec(meta_dict.as_ref(), values.len(), reg)?;
+            let spec = parse_grib2_encode_spec(eff_meta.as_ref(), values.len(), reg)?;
             owned_jobs.push(OwnedEncodeJob::FromSpec {
                 values,
                 spec,
@@ -7708,21 +9239,53 @@ fn write_grib2_messages<'py>(
                 })?;
             let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
             let written = if edition == 1 {
-                let jobs: Vec<Grib1EncodeJob<'_>> = grib1_jobs
-                    .iter()
-                    .map(|j| Grib1EncodeJob {
-                        values: unsafe { j.values.as_input_values() },
-                        spec: &j.spec,
-                        bits_per_value: j.bits_per_value,
-                        decimal_scale_factor: j.decimal_scale_factor,
-                    })
-                    .collect();
-                encode_and_write_grib1_wavefront(
-                    &jobs,
-                    &mut writer,
-                    DEFAULT_WRITE_WAVEFRONT_BYTES,
-                    &path_display,
-                )?
+                let run_one = |job: &OwnedGrib1Job| -> Result<Vec<u8>, EncodeError> {
+                    match job {
+                        OwnedGrib1Job::FromSpec {
+                            values,
+                            spec,
+                            packing,
+                            bits_per_value,
+                            decimal_scale_factor,
+                        } => encode_grib1_message_with_packing(
+                            unsafe { values.as_input_values() },
+                            spec,
+                            *packing,
+                            *bits_per_value,
+                            *decimal_scale_factor,
+                        ),
+                        OwnedGrib1Job::FromTemplate {
+                            template,
+                            values,
+                            overrides,
+                            packing,
+                        } => encode_grib1_from_template(
+                            unsafe { template.as_slice() },
+                            unsafe { values.as_input_values() },
+                            overrides,
+                            *packing,
+                        ),
+                    }
+                };
+                let mut total = 0usize;
+                for chunk in grib1_jobs.chunks(64) {
+                    let encoded: Vec<Vec<u8>> = if chunk.len() <= 1 {
+                        chunk.iter().map(run_one).collect::<Result<Vec<_>, _>>()?
+                    } else {
+                        chunk
+                            .par_iter()
+                            .map(run_one)
+                            .collect::<Result<Vec<_>, _>>()?
+                    };
+                    for msg in &encoded {
+                        writer.write_all(msg).map_err(|source| EncodeError::Io {
+                            path: path_display.clone(),
+                            source,
+                        })?;
+                        total += msg.len();
+                    }
+                }
+                total
             } else {
                 let jobs: Vec<EncodeJob<'_>> = owned_jobs
                     .iter()
