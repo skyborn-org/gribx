@@ -378,3 +378,13 @@ def inspect_grib_headers(
     prefer_local: bool = False,
     definitions_path: list[str] | None = None,
 ) -> list[dict[str, Any]]: ...
+def validate_grib_files(
+    inputs: Any,
+    strict: bool = False,
+    workers: int | None = None,
+) -> list[dict[str, Any]]: ...
+def validate_grib_bytes(
+    data: bytes | bytearray | memoryview,
+    label: str = "<bytes>",
+    strict: bool = False,
+) -> dict[str, Any]: ...

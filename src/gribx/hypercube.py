@@ -24,6 +24,7 @@ from . import (
     __version__,
 )
 from ._defs import defs_list_or_none
+from .filter import _compile_mars_matcher
 
 sys.dont_write_bytecode = True
 
@@ -1031,12 +1032,36 @@ class GribFieldIndex:
     def subindex(self, filter_by_keys: Mapping[str, Any] = {}, **query: Any) -> GribFieldIndex:
         merged_query = dict(query)
         merged_query.update(filter_by_keys)
-        raw_query = [(self.index_keys.index(k), v) for k, v in merged_query.items()]
+
+        def _resolve_cols(raw_key: str) -> list[int]:
+            if raw_key in self.index_keys:
+                return [self.index_keys.index(raw_key)]
+            base, _, cast = raw_key.partition(":")
+            if base == "param":
+                cols: list[int] = []
+                for cand in ("shortName", "paramId"):
+                    target = f"{cand}:{cast}" if cast else cand
+                    if target in self.index_keys:
+                        cols.append(self.index_keys.index(target))
+                if cols:
+                    return cols
+            alias_map = {
+                "levelist": ("level", "level:float", "level:int"),
+                "level": ("level", "level:float", "level:int"),
+                "levtype": ("typeOfLevel",),
+                "date": ("dataDate",),
+            }
+            for cand in alias_map.get(base, ()):
+                target = f"{cand}:{cast}" if cast and ":" not in cand else cand
+                if target in self.index_keys:
+                    return [self.index_keys.index(target)]
+            return [self.index_keys.index(raw_key)]
+
+        raw_query = [(_resolve_cols(k), _compile_mars_matcher(k, v)) for k, v in merged_query.items()]
         filtered: list[tuple[tuple[Any, ...], list[int]]] = []
         for header_vals, field_ids in self.field_ids_index:
-            for idx, val in raw_query:
-                choices = val if isinstance(val, (list, tuple)) else [val]
-                if header_vals[idx] not in choices:
+            for cols, pred in raw_query:
+                if not any(pred(header_vals[idx]) for idx in cols):
                     break
             else:
                 filtered.append((header_vals, field_ids))
@@ -2520,15 +2545,29 @@ class Dataset:
         return extract_mars_attributes(self._resolve_grib_index().meta_one(index))
 
 
+def _canonicalize_index_key(raw_key: str) -> str:
+    base, _, cast = raw_key.partition(":")
+    if base == "levelist":
+        return f"level:{cast}" if cast else "level:float"
+    if base == "levtype":
+        return f"typeOfLevel:{cast}" if cast else "typeOfLevel"
+    if base == "date":
+        return f"dataDate:{cast}" if cast else "dataDate"
+    if base == "param":
+        return f"shortName:{cast}" if cast else "shortName"
+    return raw_key
+
+
 def compute_index_keys(
     time_dims: Sequence[str] = ("time", "step"),
     extra_coords: Mapping[str, str] | None = None,
     filter_by_keys: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Compute sorted union of header/time/filter index keys."""
+    fbk_keys = {_canonicalize_index_key(k) for k in (filter_by_keys or {})}
     return sorted(
         set(INDEX_KEYS)
-        | set(filter_by_keys or {})
+        | fbk_keys
         | set(time_dims)
         | set(extra_coords or {})
     )

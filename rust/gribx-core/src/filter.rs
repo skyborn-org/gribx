@@ -32,7 +32,8 @@ use crate::encode::{
 use crate::error::{DecodeError, EncodeError, HeaderError};
 use crate::grid::{read_grib1_pv, GridInfo};
 use crate::header::{
-    extract_submessage_meta, scan_bytes, FilterMetaCache, SectionSpan, SubmessageRef,
+    extract_submessage_meta, matches_filter_scalar, scan_bytes, EvalVal as HeaderEvalVal,
+    FilterMetaCache, FilterScalarValue, SectionSpan, SubmessageRef,
 };
 
 /// Default per-worker reusable I/O buffer size (1 MiB) for pass-through `pread` writing.
@@ -1118,6 +1119,11 @@ pub enum Expr {
         op: CmpOp,
         rhs: String,
     },
+    MarsIn {
+        key: String,
+        negate: bool,
+        choices: Vec<FilterScalarValue>,
+    },
     Truthy(String),
     Defined(String),
     Not(Box<Expr>),
@@ -1266,6 +1272,7 @@ enum TokKind {
     OrOr,
     Bang,
     Comma,
+    Slash,
 }
 
 #[derive(Debug, Clone)]
@@ -1273,6 +1280,8 @@ struct Tok {
     kind: TokKind,
     line: usize,
     col: usize,
+    start: usize,
+    end: usize,
 }
 
 fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
@@ -1317,6 +1326,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::LParen,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 1,
                 });
                 i += 1;
                 col += 1;
@@ -1326,6 +1337,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::RParen,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 1,
                 });
                 i += 1;
                 col += 1;
@@ -1335,6 +1348,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::LBrace,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 1,
                 });
                 i += 1;
                 col += 1;
@@ -1344,6 +1359,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::RBrace,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 1,
                 });
                 i += 1;
                 col += 1;
@@ -1353,6 +1370,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::Semi,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 1,
                 });
                 i += 1;
                 col += 1;
@@ -1362,6 +1381,19 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::Comma,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 1,
+                });
+                i += 1;
+                col += 1;
+            }
+            b'/' => {
+                toks.push(Tok {
+                    kind: TokKind::Slash,
+                    line,
+                    col: start_col,
+                    start: i,
+                    end: i + 1,
                 });
                 i += 1;
                 col += 1;
@@ -1372,6 +1404,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::EqEq,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 2,
                     });
                     i += 2;
                     col += 2;
@@ -1380,6 +1414,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Eq,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 1,
                     });
                     i += 1;
                     col += 1;
@@ -1391,6 +1427,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Ne,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 2,
                     });
                     i += 2;
                     col += 2;
@@ -1399,6 +1437,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Bang,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 1,
                     });
                     i += 1;
                     col += 1;
@@ -1410,6 +1450,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Le,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 2,
                     });
                     i += 2;
                     col += 2;
@@ -1418,6 +1460,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Lt,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 1,
                     });
                     i += 1;
                     col += 1;
@@ -1429,6 +1473,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Ge,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 2,
                     });
                     i += 2;
                     col += 2;
@@ -1437,6 +1483,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Gt,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 1,
                     });
                     i += 1;
                     col += 1;
@@ -1447,6 +1495,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::AndAnd,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 2,
                 });
                 i += 2;
                 col += 2;
@@ -1456,11 +1506,14 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::OrOr,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 2,
                 });
                 i += 2;
                 col += 2;
             }
             b'"' | b'\'' => {
+                let tok_start = i;
                 let quote = b;
                 i += 1;
                 col += 1;
@@ -1514,6 +1567,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::Str(out),
                     line,
                     col: start_col,
+                    start: tok_start,
+                    end: i,
                 });
             }
             b'-' | b'0'..=b'9' => {
@@ -1565,6 +1620,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Float(v),
                         line,
                         col: start_col,
+                        start,
+                        end: i,
                     });
                 } else {
                     // Always base-10 so `0600` parses as decimal `600`.
@@ -1577,6 +1634,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Int(v),
                         line,
                         col: start_col,
+                        start,
+                        end: i,
                     });
                 }
             }
@@ -1593,6 +1652,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::Ident(ident),
                     line,
                     col: start_col,
+                    start,
+                    end: i,
                 });
             }
             other => {
@@ -1608,12 +1669,14 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
     Ok(toks)
 }
 
-struct Parser {
+struct Parser<'a> {
+    src: &'a str,
     toks: Vec<Tok>,
     pos: usize,
+    allow_where_shorthand: bool,
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos)
     }
@@ -1906,6 +1969,22 @@ impl Parser {
         Ok(Stmt::Print { template })
     }
 
+    fn parse_where_comma_and(&mut self) -> Result<Expr, FilterError> {
+        let mut lhs = self.parse_or()?;
+        while matches!(
+            self.peek(),
+            Some(Tok {
+                kind: TokKind::Comma,
+                ..
+            })
+        ) {
+            self.pos += 1;
+            let rhs = self.parse_or()?;
+            lhs = Expr::And(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
     fn parse_or(&mut self) -> Result<Expr, FilterError> {
         let mut lhs = self.parse_and()?;
         while let Some(t) = self.peek() {
@@ -1995,13 +2074,21 @@ impl Parser {
             }
         };
 
-        // Optional comparison operator: ==, !=, <, <=, >, >=, is, is not
+        // Optional comparison operator: ==, !=, <, <=, >, >=, is, is not (and `=` in where expressions)
+        let mut op_was_single_eq = false;
         let op = match self.peek() {
             Some(Tok {
                 kind: TokKind::EqEq,
                 ..
             }) => {
                 self.pos += 1;
+                Some(CmpOp::Eq)
+            }
+            Some(Tok {
+                kind: TokKind::Eq, ..
+            }) if self.allow_where_shorthand => {
+                self.pos += 1;
+                op_was_single_eq = true;
                 Some(CmpOp::Eq)
             }
             Some(Tok {
@@ -2062,37 +2149,115 @@ impl Parser {
         let rhs = self
             .next()
             .ok_or_else(|| self.err_here("expected right-hand operand in comparison"))?;
+
+        if self.allow_where_shorthand
+            && matches!(
+                rhs.kind,
+                TokKind::Int(_) | TokKind::Float(_) | TokKind::Ident(_)
+            )
+        {
+            let has_adjacent_ident = matches!(
+                self.peek(),
+                Some(next)
+                    if next.start == rhs.end
+                        && matches!(
+                            next.kind,
+                            TokKind::Int(_) | TokKind::Float(_) | TokKind::Ident(_)
+                        )
+            );
+            let has_slash = matches!(
+                self.peek(),
+                Some(Tok {
+                    kind: TokKind::Slash,
+                    ..
+                })
+            );
+            if has_adjacent_ident || has_slash {
+                let mut text = self.src[rhs.start..rhs.end].to_string();
+                let mut cur_end = rhs.end;
+                while let Some(next) = self.peek() {
+                    if next.start == cur_end
+                        && matches!(
+                            next.kind,
+                            TokKind::Int(_) | TokKind::Float(_) | TokKind::Ident(_)
+                        )
+                    {
+                        text.push_str(&self.src[next.start..next.end]);
+                        cur_end = next.end;
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                while matches!(
+                    self.peek(),
+                    Some(Tok {
+                        kind: TokKind::Slash,
+                        ..
+                    })
+                ) {
+                    self.pos += 1;
+                    text.push('/');
+                    let seg = self.next().ok_or_else(|| {
+                        self.err_here("expected segment after '/' in MARS query expression")
+                    })?;
+                    if !matches!(
+                        seg.kind,
+                        TokKind::Int(_) | TokKind::Float(_) | TokKind::Ident(_)
+                    ) {
+                        return Err(FilterError::RuleParse {
+                            line: seg.line,
+                            col: seg.col,
+                            msg: "expected value segment after '/' in MARS query expression"
+                                .to_string(),
+                        });
+                    }
+                    text.push_str(&self.src[seg.start..seg.end]);
+                    cur_end = seg.end;
+                    while let Some(next) = self.peek() {
+                        if next.start == cur_end
+                            && matches!(
+                                next.kind,
+                                TokKind::Int(_) | TokKind::Float(_) | TokKind::Ident(_)
+                            )
+                        {
+                            text.push_str(&self.src[next.start..next.end]);
+                            cur_end = next.end;
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                return lower_mars_cmp(key, op, Literal::Str(text), rhs.line, rhs.col);
+            }
+        }
+
+        let rhs_line = rhs.line;
+        let rhs_col = rhs.col;
         match rhs.kind {
-            TokKind::Int(v) => Ok(Expr::Cmp {
-                key,
-                op,
-                val: Literal::Int(v),
-            }),
-            TokKind::Float(v) => Ok(Expr::Cmp {
-                key,
-                op,
-                val: Literal::Float(v),
-            }),
-            TokKind::Str(s) => Ok(Expr::Cmp {
-                key,
-                op,
-                val: Literal::Str(s),
-            }),
-            TokKind::Ident(s) if s == "true" => Ok(Expr::Cmp {
-                key,
-                op,
-                val: Literal::Bool(true),
-            }),
-            TokKind::Ident(s) if s == "false" => Ok(Expr::Cmp {
-                key,
-                op,
-                val: Literal::Bool(false),
-            }),
-            TokKind::Ident(rhs_key) => Ok(Expr::CmpKey {
-                lhs: key,
-                op,
-                rhs: rhs_key,
-            }),
+            TokKind::Int(v) => lower_mars_cmp(key, op, Literal::Int(v), rhs_line, rhs_col),
+            TokKind::Float(v) => lower_mars_cmp(key, op, Literal::Float(v), rhs_line, rhs_col),
+            TokKind::Str(s) => lower_mars_cmp(key, op, Literal::Str(s), rhs_line, rhs_col),
+            TokKind::Ident(s) if s == "true" => {
+                lower_mars_cmp(key, op, Literal::Bool(true), rhs_line, rhs_col)
+            }
+            TokKind::Ident(s) if s == "false" => {
+                lower_mars_cmp(key, op, Literal::Bool(false), rhs_line, rhs_col)
+            }
+            TokKind::Ident(rhs_key) => {
+                if self.allow_where_shorthand
+                    && (op_was_single_eq || ResolvedKeyId::from_name(&rhs_key).is_none())
+                {
+                    lower_mars_cmp(key, op, Literal::Str(rhs_key), rhs_line, rhs_col)
+                } else {
+                    Ok(Expr::CmpKey {
+                        lhs: key,
+                        op,
+                        rhs: rhs_key,
+                    })
+                }
+            }
             _ => Err(FilterError::RuleParse {
                 line: rhs.line,
                 col: rhs.col,
@@ -2102,18 +2267,61 @@ impl Parser {
     }
 }
 
+fn lower_mars_cmp(
+    key: String,
+    op: CmpOp,
+    val: Literal,
+    line: usize,
+    col: usize,
+) -> Result<Expr, FilterError> {
+    if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+        if let Literal::Str(ref s) = val {
+            if s.contains('/') || matches!(key.as_str(), "levtype" | "param" | "date" | "levelist")
+            {
+                let choices = crate::mars::parse_mars_value(&key, s)
+                    .map_err(|msg| FilterError::RuleParse { line, col, msg })?;
+                return Ok(Expr::MarsIn {
+                    key,
+                    negate: op == CmpOp::Ne,
+                    choices,
+                });
+            }
+        }
+    }
+    Ok(Expr::Cmp { key, op, val })
+}
+
+fn lower_where_clause(clause: &WhereClause) -> Result<Expr, FilterError> {
+    match clause {
+        WhereClause::Cmp { key, op, value } => {
+            lower_mars_cmp(key.clone(), *op, value.to_literal(), 1, 1)
+        }
+        WhereClause::Expr(raw) => parse_filter_expr(raw),
+    }
+}
+
 /// Parse an `ecCodes grib_filter` rule script into an AST [`Vec<Stmt>`].
 pub fn parse_filter_rules(source: &str) -> Result<Vec<Stmt>, FilterError> {
     let toks = tokenize_filter(source)?;
-    let mut parser = Parser { toks, pos: 0 };
+    let mut parser = Parser {
+        src: source,
+        toks,
+        pos: 0,
+        allow_where_shorthand: false,
+    };
     parser.parse_stmts(false)
 }
 
 /// Parse a standalone boolean filter expression (e.g. `"shortName == \"t\" && level <= 500"`).
 pub fn parse_filter_expr(expr: &str) -> Result<Expr, FilterError> {
     let toks = tokenize_filter(expr)?;
-    let mut parser = Parser { toks, pos: 0 };
-    let e = parser.parse_or()?;
+    let mut parser = Parser {
+        src: expr,
+        toks,
+        pos: 0,
+        allow_where_shorthand: true,
+    };
+    let e = parser.parse_where_comma_and()?;
     if parser.peek().is_some() {
         return Err(parser.err_here("unexpected trailing tokens in filter expression"));
     }
@@ -2169,8 +2377,8 @@ impl ResolvedKeyId {
             "validityTime" => Some(Self::ValidityTime),
             "shortName" | "param" => Some(Self::ShortName),
             "paramId" => Some(Self::ParamId),
-            "typeOfLevel" => Some(Self::TypeOfLevel),
-            "level" => Some(Self::Level),
+            "typeOfLevel" | "levtype" => Some(Self::TypeOfLevel),
+            "level" | "levelist" => Some(Self::Level),
             "topLevel" => Some(Self::TopLevel),
             "bottomLevel" => Some(Self::BottomLevel),
             "step" | "stepRange" => Some(Self::Step),
@@ -2331,14 +2539,7 @@ pub fn compile_filter_config(
     if !config.where_clauses.is_empty() {
         let mut combined: Option<Expr> = None;
         for clause in &config.where_clauses {
-            let e = match clause {
-                WhereClause::Cmp { key, op, value } => Expr::Cmp {
-                    key: key.clone(),
-                    op: *op,
-                    val: value.to_literal(),
-                },
-                WhereClause::Expr(raw) => parse_filter_expr(raw)?,
-            };
+            let e = lower_where_clause(clause)?;
             combined = Some(match combined {
                 None => e,
                 Some(prev) => Expr::And(Box::new(prev), Box::new(e)),
@@ -2940,6 +3141,20 @@ fn eval_cmp_lit(
             return cmp_ord(keys.centre_code.cmp(code), op);
         }
     }
+    // Special case: `param` can match both `shortName` ("t") and `paramId` (130 / "130").
+    if key_name == "param" && !transient.contains_key("param") {
+        match lit {
+            Literal::Int(pid) => return cmp_ord(keys.param_id.cmp(pid), op),
+            Literal::Str(s)
+                if !s.trim().is_empty() && s.trim().bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                if let Ok(pid) = s.trim().parse::<i64>() {
+                    return cmp_ord(keys.param_id.cmp(&pid), op);
+                }
+            }
+            _ => {}
+        }
+    }
 
     let lhs = resolve_eval_val(keys, msg_index, key_name, interner, transient);
     match (lhs, lit) {
@@ -3006,6 +3221,38 @@ fn cmp_ord(ord: std::cmp::Ordering, op: CmpOp) -> bool {
     }
 }
 
+fn eval_mars_in(
+    keys: &FilterKeys,
+    msg_index: usize,
+    key_name: &str,
+    choices: &[FilterScalarValue],
+    interner: &KeyInterner,
+    transient: &HashMap<String, Literal>,
+) -> bool {
+    if key_name == "param" && !transient.contains_key("param") {
+        let sn = HeaderEvalVal::Str(Cow::Borrowed(interner.resolve(keys.short_name)));
+        let pid = HeaderEvalVal::Int(keys.param_id);
+        return choices
+            .iter()
+            .any(|c| matches_filter_scalar(&sn, c) || matches_filter_scalar(&pid, c));
+    }
+    if key_name == "centre" && !transient.contains_key("centre") {
+        let sym = HeaderEvalVal::Str(Cow::Borrowed(interner.resolve(keys.centre)));
+        let code = HeaderEvalVal::Int(keys.centre_code);
+        return choices
+            .iter()
+            .any(|c| matches_filter_scalar(&sym, c) || matches_filter_scalar(&code, c));
+    }
+    let lhs = resolve_eval_val(keys, msg_index, key_name, interner, transient);
+    let hv = match lhs {
+        EvalVal::Int(v) => HeaderEvalVal::Int(v),
+        EvalVal::Float(v) => HeaderEvalVal::Float(v),
+        EvalVal::Str(s) => HeaderEvalVal::Str(Cow::Borrowed(s)),
+        EvalVal::Missing => return false,
+    };
+    choices.iter().any(|c| matches_filter_scalar(&hv, c))
+}
+
 fn eval_expr(
     expr: &Expr,
     keys: &FilterKeys,
@@ -3036,6 +3283,18 @@ fn eval_expr(
         },
         Expr::Cmp { key, op, val } => {
             eval_cmp_lit(keys, msg_index, key, *op, val, interner, transient)
+        }
+        Expr::MarsIn {
+            key,
+            negate,
+            choices,
+        } => {
+            let matched = eval_mars_in(keys, msg_index, key, choices, interner, transient);
+            if *negate {
+                !matched
+            } else {
+                matched
+            }
         }
         Expr::CmpKey { lhs, op, rhs } => {
             let lv = resolve_eval_val(keys, msg_index, lhs, interner, transient);
@@ -5661,14 +5920,7 @@ pub fn inspect_grib_headers(
 
     let mut filter_expr: Option<Expr> = None;
     for clause in &opts.where_clauses {
-        let e = match clause {
-            WhereClause::Cmp { key, op, value } => Expr::Cmp {
-                key: key.clone(),
-                op: *op,
-                val: value.to_literal(),
-            },
-            WhereClause::Expr(raw) => parse_filter_expr(raw)?,
-        };
+        let e = lower_where_clause(clause)?;
         filter_expr = Some(match filter_expr {
             None => e,
             Some(prev) => Expr::And(Box::new(prev), Box::new(e)),
