@@ -45,9 +45,10 @@ use gribx_core::{
     encode_and_write_grib2_wavefront, encode_dual_surface_layer, encode_grib2_batch,
     encode_grib2_message, encode_surface_level, extract_submessage_grid, extract_submessage_meta,
     filter_grib_file, filter_grib_files, gaussian_latitudes, grid_family_and_name,
-    inspect_grib_headers, parse_remote_index, parse_uuid_hex, plan_submessage_byte_ranges,
-    probe_file, repack_grib_file, scan_files_metadata_parallel_with_options,
-    step_type_to_stat_proc, vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp,
+    inspect_grib_headers, match_scalar_parts, parse_mars_value, parse_remote_index, parse_uuid_hex,
+    plan_submessage_byte_ranges, probe_file, repack_grib_file,
+    scan_files_metadata_parallel_with_options, step_type_to_stat_proc, validate_grib_bytes,
+    validate_grib_files, vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp,
     CompareConfig, DecodeError, DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec,
     ExtendedPdtSpec, FilterClause, FilterConfig, FilterError, FilterPredicate, FilterReport,
     FilterScalarValue, FilterValue, Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates,
@@ -55,8 +56,9 @@ use gribx_core::{
     OutputSlice, PackingSpec, ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan,
     SharedBytes, SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind,
     SubmessageByteRange, SubmessageMeta, SubmessageRef, TransverseMercatorGrid, UnstructuredGrid,
-    VirtualChunkRef, VirtualVarSpec, WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE,
-    DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
+    ValidateFileReport, VirtualChunkRef, VirtualVarSpec, WavelengthIntervalSpec, WhereClause,
+    DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
+    DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 use gribx_registry::{
     resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface, Grib1Fields, Grib2Fields,
@@ -1458,6 +1460,7 @@ enum NativeKey {
     SubCentre,
     ParamId,
     ShortName,
+    Param,
     Name,
     Units,
     CfName,
@@ -1682,15 +1685,16 @@ fn compile_key_spec(item: &str) -> Option<KeySpec> {
         "subCentre" => (NativeKey::SubCentre, false, false),
         "paramId" => (NativeKey::ParamId, false, false),
         "shortName" => (NativeKey::ShortName, false, false),
+        "param" => (NativeKey::Param, false, false),
         "name" => (NativeKey::Name, false, false),
         "units" => (NativeKey::Units, false, false),
         "cfName" => (NativeKey::CfName, false, false),
         "cfVarName" => (NativeKey::CfVarName, false, false),
-        "typeOfLevel" => (NativeKey::TypeOfLevel, false, false),
-        "level" => (NativeKey::Level, true, false),
+        "typeOfLevel" | "levtype" => (NativeKey::TypeOfLevel, false, false),
+        "level" | "levelist" => (NativeKey::Level, true, false),
         "stepUnits" => (NativeKey::StepUnits, false, false),
         "stepType" => (NativeKey::StepType, false, false),
-        "dataDate" => (NativeKey::DataDate, false, false),
+        "dataDate" | "date" => (NativeKey::DataDate, false, false),
         "dataTime" => (NativeKey::DataTime, false, false),
         "startStep" => (NativeKey::StartStep, false, false),
         "endStep" => (NativeKey::EndStep, false, false),
@@ -2151,7 +2155,7 @@ fn eval_key<'a>(
         NativeKey::CentreDescription => apply_cast_str(&m.centre_description, spec.cast),
         NativeKey::SubCentre => apply_cast_int(m.sub_centre, spec.cast),
         NativeKey::ParamId => apply_cast_int(m.param_id, spec.cast),
-        NativeKey::ShortName => apply_cast_str(&m.short_name, spec.cast),
+        NativeKey::ShortName | NativeKey::Param => apply_cast_str(&m.short_name, spec.cast),
         NativeKey::Name => apply_cast_str(&m.name, spec.cast),
         NativeKey::Units => apply_cast_str(&m.units, spec.cast),
         NativeKey::CfName => apply_cast_str(&m.cf_name, spec.cast),
@@ -2840,52 +2844,78 @@ fn eval_key<'a>(
     }
 }
 
-#[derive(Clone)]
-enum FilterScalar {
-    Int(i64),
-    Float(f64),
-    Str(String),
-}
-
-fn extract_filter_scalar(obj: &Bound<'_, PyAny>) -> Option<FilterScalar> {
+fn extract_filter_scalar(obj: &Bound<'_, PyAny>) -> Option<FilterScalarValue> {
     if let Ok(s) = obj.extract::<String>() {
-        return Some(FilterScalar::Str(s));
+        return Some(FilterScalarValue::Str(s));
     }
     if obj.is_instance_of::<PyBool>() {
         let b = obj.extract::<bool>().ok()?;
-        return Some(FilterScalar::Int(i64::from(b)));
+        return Some(FilterScalarValue::Int(i64::from(b)));
     }
     if let Ok(i) = obj.extract::<i64>() {
-        return Some(FilterScalar::Int(i));
+        return Some(FilterScalarValue::Int(i));
     }
     if let Ok(f) = obj.extract::<f64>() {
-        return Some(FilterScalar::Float(f));
+        return Some(FilterScalarValue::Float(f));
     }
     None
 }
 
-fn parse_filter_choices(val: &Bound<'_, PyAny>) -> Option<Vec<FilterScalar>> {
+fn parse_filter_choices_for_key(
+    key: &str,
+    val: &Bound<'_, PyAny>,
+) -> PyResult<Vec<FilterScalarValue>> {
     if val.is_instance_of::<PyList>() || val.is_instance_of::<PyTuple>() {
-        let mut out = Vec::with_capacity(val.len().ok()?);
-        for item in val.try_iter().ok()? {
-            let elem = item.ok()?;
-            out.push(extract_filter_scalar(&elem)?);
+        let mut out = Vec::with_capacity(val.len()?);
+        for item in val.try_iter()? {
+            let elem = item?;
+            if let Ok(s) = elem.extract::<String>() {
+                let expanded = parse_mars_value(key, &s).map_err(PyValueError::new_err)?;
+                out.extend(expanded);
+            } else {
+                let scalar = extract_filter_scalar(&elem).ok_or_else(|| {
+                    PyValueError::new_err(format!("unsupported filter value for key '{key}'"))
+                })?;
+                out.push(scalar);
+            }
         }
-        return Some(out);
+        return Ok(out);
     }
-    Some(vec![extract_filter_scalar(val)?])
+    if let Ok(s) = val.extract::<String>() {
+        return parse_mars_value(key, &s).map_err(PyValueError::new_err);
+    }
+    let scalar = extract_filter_scalar(val).ok_or_else(|| {
+        PyValueError::new_err(format!("unsupported filter value for key '{key}'"))
+    })?;
+    Ok(vec![scalar])
 }
 
 #[inline]
-fn matches_filter(val: &RawVal<'_>, choice: &FilterScalar) -> bool {
-    match (val, choice) {
-        (RawVal::Int(a), FilterScalar::Int(b)) => a == b,
-        (RawVal::Float(a), FilterScalar::Float(b)) => a == b,
-        (RawVal::Int(a), FilterScalar::Float(b)) => eq_int_float(*a, *b),
-        (RawVal::Float(a), FilterScalar::Int(b)) => eq_int_float(*b, *a),
-        (RawVal::Str(a), FilterScalar::Str(b)) => a.as_ref() == b.as_str(),
-        _ => false,
+fn matches_filter(val: &RawVal<'_>, choice: &FilterScalarValue) -> bool {
+    match val {
+        RawVal::Int(a) => match_scalar_parts(Some(*a), None, None, choice),
+        RawVal::Float(a) => match_scalar_parts(None, Some(*a), None, choice),
+        RawVal::Str(a) => match_scalar_parts(None, None, Some(a.as_ref()), choice),
+        RawVal::U32List(_) | RawVal::F64List(_) => false,
     }
+}
+
+#[inline]
+fn matches_key_spec_choices(
+    meta: &SubmessageMeta,
+    spec: KeySpec,
+    lazy_ctx: Option<(&GribFile, usize)>,
+    choices: &[FilterScalarValue],
+) -> bool {
+    if spec.key == NativeKey::Param {
+        let sn = apply_cast_str(&meta.resolved.short_name, spec.cast);
+        let pid = apply_cast_int(meta.resolved.param_id, spec.cast);
+        return choices
+            .iter()
+            .any(|c| matches_filter(&sn, c) || matches_filter(&pid, c));
+    }
+    let val = eval_key(meta, spec, lazy_ctx);
+    choices.iter().any(|c| matches_filter(&val, c))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3186,7 +3216,7 @@ fn py_any_to_shared_bytes(
 
 struct ParsedFilterByKeys {
     predicate: FilterPredicate,
-    extra_specs: Vec<(KeySpec, Vec<FilterScalar>)>,
+    extra_specs: Vec<(KeySpec, Vec<FilterScalarValue>)>,
 }
 
 fn parse_filter_by_keys_dict(
@@ -3202,23 +3232,13 @@ fn parse_filter_by_keys_dict(
     let mut extra_specs = Vec::new();
     for (k_obj, v_obj) in dict.iter() {
         let key = k_obj.extract::<String>()?;
-        let choices = parse_filter_choices(&v_obj).ok_or_else(|| {
-            PyValueError::new_err(format!("unsupported filter value for key '{key}'"))
-        })?;
-        let core_choices: Vec<FilterScalarValue> = choices
-            .iter()
-            .map(|c| match c {
-                FilterScalar::Int(i) => FilterScalarValue::Int(*i),
-                FilterScalar::Float(f) => FilterScalarValue::Float(*f),
-                FilterScalar::Str(s) => FilterScalarValue::Str(s.clone()),
-            })
-            .collect();
-        let clause = FilterClause::new(&key, core_choices).ok_or_else(|| {
+        let core_choices = parse_filter_choices_for_key(&key, &v_obj)?;
+        let clause = FilterClause::new(&key, core_choices.clone()).ok_or_else(|| {
             PyValueError::new_err(format!("unsupported filter key cast in '{key}'"))
         })?;
         clauses.push(clause);
         if let Some(spec) = compile_key_spec(&key) {
-            extra_specs.push((spec, choices));
+            extra_specs.push((spec, core_choices));
         }
     }
     let predicate = FilterPredicate::new(clauses);
@@ -3243,8 +3263,8 @@ fn resolve_grib_index_meta(
         if !parsed.extra_specs.is_empty() {
             items.retain(|item| {
                 for (spec, choices) in &parsed.extra_specs {
-                    let val = eval_key(&item.meta, *spec, Some((gf, item.index)));
-                    if !choices.iter().any(|c| matches_filter(&val, c)) {
+                    if !matches_key_spec_choices(&item.meta, *spec, Some((gf, item.index)), choices)
+                    {
                         return false;
                     }
                 }
@@ -3854,7 +3874,7 @@ impl GribIndex {
             key_specs.push(spec);
         }
 
-        let mut filter_specs: Vec<(KeySpec, Vec<FilterScalar>)> = Vec::new();
+        let mut filter_specs: Vec<(KeySpec, Vec<FilterScalarValue>)> = Vec::new();
         if let Some(fbk) = filter_by_keys.as_ref() {
             for (k_obj, v_obj) in fbk.iter() {
                 let Ok(k_str) = k_obj.extract::<String>() else {
@@ -3863,9 +3883,7 @@ impl GribIndex {
                 let Some(spec) = compile_key_spec(&k_str) else {
                     return Ok(None);
                 };
-                let Some(choices) = parse_filter_choices(&v_obj) else {
-                    return Ok(None);
-                };
+                let choices = parse_filter_choices_for_key(&k_str, &v_obj)?;
                 filter_specs.push((spec, choices));
             }
         }
@@ -3879,8 +3897,7 @@ impl GribIndex {
             let file_idx = self.resolve_file_idx(msg_idx);
             let mut matched = true;
             for (spec, choices) in &filter_specs {
-                let val = eval_key(meta, *spec, Some((&self.file, file_idx)));
-                if !choices.iter().any(|c| matches_filter(&val, c)) {
+                if !matches_key_spec_choices(meta, *spec, Some((&self.file, file_idx)), choices) {
                     matched = false;
                     break;
                 }
@@ -4970,16 +4987,14 @@ fn vertical_coords_to_pydict<'py>(
         if metas.is_empty() {
             return Err(PyValueError::new_err("GribIndex contains no submessages"));
         }
-        let mut filter_specs: Vec<(KeySpec, Vec<FilterScalar>)> = Vec::new();
+        let mut filter_specs: Vec<(KeySpec, Vec<FilterScalarValue>)> = Vec::new();
         if let Some(fbk) = filter_by_keys.as_ref() {
             for (k_obj, v_obj) in fbk.iter() {
                 let k_str = k_obj.extract::<String>()?;
                 let spec = compile_key_spec(&k_str).ok_or_else(|| {
                     PyValueError::new_err(format!("unsupported filter key '{k_str}'"))
                 })?;
-                let choices = parse_filter_choices(&v_obj).ok_or_else(|| {
-                    PyValueError::new_err(format!("unsupported filter value for key '{k_str}'"))
-                })?;
+                let choices = parse_filter_choices_for_key(&k_str, &v_obj)?;
                 filter_specs.push((spec, choices));
             }
         }
@@ -4988,8 +5003,7 @@ fn vertical_coords_to_pydict<'py>(
             let file_idx = map_orig_idx(orig_indices, i);
             let mut ok = true;
             for (spec, choices) in &filter_specs {
-                let val = eval_key(meta, *spec, Some((file, file_idx)));
-                if !choices.iter().any(|c| matches_filter(&val, c)) {
+                if !matches_key_spec_choices(meta, *spec, Some((file, file_idx)), choices) {
                     ok = false;
                     break;
                 }
@@ -10622,6 +10636,67 @@ fn inspect_grib_headers_py<'py>(
     Ok(out)
 }
 
+fn validate_report_to_pydict<'py>(
+    py: Python<'py>,
+    rep: ValidateFileReport,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("valid", rep.valid)?;
+    d.set_item("file", rep.file)?;
+    d.set_item("message_count", rep.message_count)?;
+    let issues = PyList::empty(py);
+    for iss in rep.issues {
+        let item = PyDict::new(py);
+        item.set_item("message_index", iss.message_index)?;
+        item.set_item("offset", iss.offset)?;
+        item.set_item("section", iss.section)?;
+        item.set_item("code", iss.code)?;
+        item.set_item("detail", iss.detail)?;
+        issues.append(item)?;
+    }
+    d.set_item("issues", issues)?;
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(
+    name = "validate_grib_files",
+    signature = (inputs, strict=false, workers=None)
+)]
+fn validate_grib_files_py<'py>(
+    py: Python<'py>,
+    inputs: &Bound<'py, PyAny>,
+    strict: bool,
+    workers: Option<usize>,
+) -> PyResult<Bound<'py, PyList>> {
+    let paths = extract_input_paths(inputs)?;
+    let reports = py
+        .detach(move || validate_grib_files(&paths, strict, workers))
+        .map_err(|e| filter_err_to_py(py, e))?;
+    let out = PyList::empty(py);
+    for rep in reports {
+        out.append(validate_report_to_pydict(py, rep)?)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(
+    name = "validate_grib_bytes",
+    signature = (data, label="<bytes>", strict=false)
+)]
+fn validate_grib_bytes_py<'py>(
+    py: Python<'py>,
+    data: &Bound<'py, PyAny>,
+    label: &str,
+    strict: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let shared = py_any_to_shared_bytes(py, data)?;
+    let label_owned = label.to_string();
+    let rep = py.detach(move || validate_grib_bytes(shared.as_slice(), &label_owned, strict));
+    validate_report_to_pydict(py, rep)
+}
+
 #[pymodule]
 fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -10653,5 +10728,7 @@ fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(repack_grib_file_py, m)?)?;
     m.add_function(wrap_pyfunction!(compare_grib_files_py, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_grib_headers_py, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_grib_files_py, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_grib_bytes_py, m)?)?;
     Ok(())
 }

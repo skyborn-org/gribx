@@ -1,0 +1,1419 @@
+//! Pure-Rust structural GRIB1/GRIB2 validator with zero-decode default pass
+//! and optional `strict` Section 7 payload decode verification.
+
+use std::fs::File;
+use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use memmap2::Advice;
+use memmap2::Mmap;
+use rayon::prelude::*;
+
+use crate::bitstream::{u16_be, u24_be, u32_be, u64_be, OutputSlice};
+use crate::decode::{decode_submessage, DecodeOptions};
+use crate::filter::FilterError;
+use crate::grid::{parse_grib1_grid_with_centre, parse_grib2_grid};
+use crate::header::{SectionSpan, SubmessageRef};
+
+/// Single structural or decode diagnostic detected during GRIB validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationIssue {
+    pub message_index: Option<usize>,
+    pub offset: u64,
+    pub section: Option<u8>,
+    pub code: String,
+    pub detail: String,
+}
+
+/// Validation summary for a single GRIB file or byte stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidateFileReport {
+    pub valid: bool,
+    pub file: String,
+    pub message_count: usize,
+    pub issues: Vec<ValidationIssue>,
+}
+
+trait ByteSource {
+    fn len(&self) -> u64;
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize>;
+}
+
+struct FileByteSource {
+    file: File,
+    len: u64,
+}
+
+impl FileByteSource {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self { file, len })
+    }
+}
+
+impl ByteSource for FileByteSource {
+    #[inline]
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+        let mut total = 0usize;
+        while total < dst.len() {
+            #[cfg(unix)]
+            let n = self
+                .file
+                .read_at(&mut dst[total..], offset + total as u64)?;
+            #[cfg(windows)]
+            let n = self
+                .file
+                .seek_read(&mut dst[total..], offset + total as u64)?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        Ok(total)
+    }
+}
+
+struct SliceByteSource<'a>(&'a [u8]);
+
+impl<'a> ByteSource for SliceByteSource<'a> {
+    #[inline]
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+        let Ok(off) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        if off >= self.0.len() {
+            return Ok(0);
+        }
+        let avail = self.0.len() - off;
+        let take = avail.min(dst.len());
+        dst[..take].copy_from_slice(&self.0[off..off + take]);
+        Ok(take)
+    }
+}
+
+fn read_exact_at<S: ByteSource>(src: &S, offset: u64, dst: &mut [u8]) -> io::Result<bool> {
+    let n = src.read_at(offset, dst)?;
+    Ok(n == dst.len())
+}
+
+fn find_next_grib_magic_source<S: ByteSource>(
+    src: &S,
+    start: u64,
+    buf: &mut Vec<u8>,
+) -> io::Result<Option<u64>> {
+    let total = src.len();
+    if start + 4 > total {
+        return Ok(None);
+    }
+    const CHUNK: usize = 64 * 1024;
+    if buf.len() < CHUNK + 3 {
+        buf.resize(CHUNK + 3, 0);
+    }
+    let mut pos = start;
+    while pos + 4 <= total {
+        let want = ((total - pos) as usize).min(CHUNK + 3);
+        let got = src.read_at(pos, &mut buf[..want])?;
+        if got < 4 {
+            return Ok(None);
+        }
+        if let Some(rel) = buf[..got].windows(4).position(|w| w == b"GRIB") {
+            return Ok(Some(pos + rel as u64));
+        }
+        if pos + got as u64 >= total {
+            return Ok(None);
+        }
+        pos += (got - 3) as u64;
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_issue(
+    issues: &mut Vec<ValidationIssue>,
+    message_index: Option<usize>,
+    offset: u64,
+    section: Option<u8>,
+    code: &str,
+    detail: impl Into<String>,
+) {
+    issues.push(ValidationIssue {
+        message_index,
+        offset,
+        section,
+        code: code.to_string(),
+        detail: detail.into(),
+    });
+}
+
+#[derive(Default)]
+struct Grib1StructMeta {
+    sec1: Option<SectionSpan>,
+    sec2: Option<SectionSpan>,
+    sec3: Option<SectionSpan>,
+    sec4: Option<SectionSpan>,
+    n_points: usize,
+    struct_ok: bool,
+}
+
+#[derive(Default)]
+struct Grib2StructSub {
+    discipline: u8,
+    msg_offset: usize,
+    msg_len: usize,
+    sub_index: u32,
+    sections: [Option<SectionSpan>; 8],
+    nv: usize,
+    n_points: usize,
+    can_decode: bool,
+}
+
+fn validate_grib1_message<S: ByteSource>(
+    src: &S,
+    msg_start: u64,
+    msg_index: usize,
+    raw_tlen: u64,
+    issues: &mut Vec<ValidationIssue>,
+    scratch: &mut Vec<u8>,
+) -> io::Result<(Option<u64>, Grib1StructMeta)> {
+    let file_len = src.len();
+    let mut cursor = msg_start + 8;
+    let mut meta = Grib1StructMeta::default();
+
+    // Section 1 (PDS)
+    let mut hdr3 = [0u8; 3];
+    if cursor + 3 > file_len || !read_exact_at(src, cursor, &mut hdr3)? {
+        push_issue(
+            issues,
+            Some(msg_index),
+            cursor,
+            Some(1),
+            "TRUNCATED_SECTION",
+            "truncated GRIB1 Section 1 header",
+        );
+        return Ok((None, meta));
+    }
+    let sec1_len = u24_be(&hdr3) as u64;
+    if sec1_len < 28 {
+        push_issue(
+            issues,
+            Some(msg_index),
+            cursor,
+            Some(1),
+            "INVALID_SECTION_LENGTH",
+            format!("GRIB1 Section 1 length {sec1_len} is less than minimum 28 bytes"),
+        );
+        return Ok((None, meta));
+    }
+    if cursor + sec1_len > file_len {
+        push_issue(
+            issues,
+            Some(msg_index),
+            cursor,
+            Some(1),
+            "TRUNCATED_SECTION",
+            format!("GRIB1 Section 1 length {sec1_len} exceeds file length {file_len}"),
+        );
+        return Ok((None, meta));
+    }
+    let mut sec1_head = [0u8; 8];
+    read_exact_at(src, cursor, &mut sec1_head)?;
+    let centre = sec1_head[4] as u16;
+    let flags = sec1_head[7];
+    let has_sec2 = (flags & 0x80) != 0;
+    let has_sec3 = (flags & 0x40) != 0;
+    meta.sec1 = Some(SectionSpan {
+        offset: cursor as usize,
+        len: sec1_len as usize,
+    });
+    cursor += sec1_len;
+
+    // Section 2 (GDS)
+    let mut gds_n_points: Option<usize> = None;
+    if has_sec2 {
+        if cursor + 3 > file_len || !read_exact_at(src, cursor, &mut hdr3)? {
+            push_issue(
+                issues,
+                Some(msg_index),
+                cursor,
+                Some(2),
+                "TRUNCATED_SECTION",
+                "truncated GRIB1 Section 2 header",
+            );
+            return Ok((None, meta));
+        }
+        let sec2_len = u24_be(&hdr3) as u64;
+        if sec2_len < 6 {
+            push_issue(
+                issues,
+                Some(msg_index),
+                cursor,
+                Some(2),
+                "INVALID_SECTION_LENGTH",
+                format!("GRIB1 Section 2 length {sec2_len} is less than minimum 6 bytes"),
+            );
+            return Ok((None, meta));
+        }
+        if cursor + sec2_len > file_len {
+            push_issue(
+                issues,
+                Some(msg_index),
+                cursor,
+                Some(2),
+                "TRUNCATED_SECTION",
+                format!("GRIB1 Section 2 length {sec2_len} exceeds file length {file_len}"),
+            );
+            return Ok((None, meta));
+        }
+        scratch.resize(sec2_len as usize, 0);
+        read_exact_at(src, cursor, scratch)?;
+        let grid = parse_grib1_grid_with_centre(scratch, Some(centre));
+        gds_n_points = Some(grid.number_of_points);
+        meta.n_points = grid.number_of_points;
+        meta.sec2 = Some(SectionSpan {
+            offset: cursor as usize,
+            len: sec2_len as usize,
+        });
+        cursor += sec2_len;
+    }
+
+    // Section 3 (BMS)
+    if has_sec3 {
+        if cursor + 3 > file_len || !read_exact_at(src, cursor, &mut hdr3)? {
+            push_issue(
+                issues,
+                Some(msg_index),
+                cursor,
+                Some(3),
+                "TRUNCATED_SECTION",
+                "truncated GRIB1 Section 3 header",
+            );
+            return Ok((None, meta));
+        }
+        let sec3_len = u24_be(&hdr3) as u64;
+        if sec3_len < 6 {
+            push_issue(
+                issues,
+                Some(msg_index),
+                cursor,
+                Some(3),
+                "INVALID_SECTION_LENGTH",
+                format!("GRIB1 Section 3 length {sec3_len} is less than minimum 6 bytes"),
+            );
+            return Ok((None, meta));
+        }
+        if cursor + sec3_len > file_len {
+            push_issue(
+                issues,
+                Some(msg_index),
+                cursor,
+                Some(3),
+                "TRUNCATED_SECTION",
+                format!("GRIB1 Section 3 length {sec3_len} exceeds file length {file_len}"),
+            );
+            return Ok((None, meta));
+        }
+        let mut sec3_hdr = [0u8; 6];
+        read_exact_at(src, cursor, &mut sec3_hdr)?;
+        let unused_bits = sec3_hdr[3] as usize;
+        let table_ref = u16_be(&sec3_hdr[4..6]);
+        if table_ref == 0 {
+            if let Some(np) = gds_n_points {
+                let need_bytes = np.div_ceil(8);
+                let avail_bytes = (sec3_len as usize).saturating_sub(6);
+                let avail_bits = avail_bytes.saturating_mul(8).saturating_sub(unused_bits);
+                if avail_bytes < need_bytes || avail_bytes > need_bytes + 1 || avail_bits < np {
+                    push_issue(
+                        issues,
+                        Some(msg_index),
+                        cursor,
+                        Some(3),
+                        "BITMAP_LENGTH_MISMATCH",
+                        format!(
+                            "GRIB1 Section 3 bitmap ({avail_bytes} bytes, {unused_bits} unused bits) does not match grid point count {np} (expected {need_bytes} bytes)"
+                        ),
+                    );
+                }
+            }
+        }
+        meta.sec3 = Some(SectionSpan {
+            offset: cursor as usize,
+            len: sec3_len as usize,
+        });
+        cursor += sec3_len;
+    }
+
+    // Section 4 (BDS)
+    if cursor + 3 > file_len || !read_exact_at(src, cursor, &mut hdr3)? {
+        push_issue(
+            issues,
+            Some(msg_index),
+            cursor,
+            Some(4),
+            "TRUNCATED_SECTION",
+            "truncated GRIB1 Section 4 header",
+        );
+        return Ok((None, meta));
+    }
+    let coded_sec4_len = u24_be(&hdr3) as u64;
+    let is_gribex_large = (raw_tlen & 0x80_0000) != 0 && coded_sec4_len < 120;
+    let actual_total = if is_gribex_large {
+        let base = (raw_tlen & 0x7f_ffff) * 120;
+        let Some(sub) = base.checked_sub(coded_sec4_len) else {
+            push_issue(
+                issues,
+                Some(msg_index),
+                msg_start,
+                Some(0),
+                "INVALID_MESSAGE_LENGTH",
+                "invalid GRIB1 GRIBEX large-message length calculation",
+            );
+            return Ok((None, meta));
+        };
+        sub + 4
+    } else {
+        raw_tlen
+    };
+
+    if actual_total < 40 {
+        push_issue(
+            issues,
+            Some(msg_index),
+            msg_start,
+            Some(0),
+            "INVALID_MESSAGE_LENGTH",
+            format!("GRIB1 total length {actual_total} is less than minimum 40 bytes"),
+        );
+        return Ok((None, meta));
+    }
+    let Some(msg_end) = msg_start.checked_add(actual_total) else {
+        push_issue(
+            issues,
+            Some(msg_index),
+            msg_start,
+            Some(0),
+            "INVALID_MESSAGE_LENGTH",
+            "GRIB1 message length overflow",
+        );
+        return Ok((None, meta));
+    };
+    if msg_end > file_len {
+        push_issue(
+            issues,
+            Some(msg_index),
+            msg_start,
+            Some(0),
+            "TRUNCATED_MESSAGE",
+            format!(
+                "GRIB1 message expects {actual_total} bytes (end {msg_end}) but file ends at {file_len}"
+            ),
+        );
+        return Ok((None, meta));
+    }
+
+    let mut tail = [0u8; 4];
+    read_exact_at(src, msg_end - 4, &mut tail)?;
+    let has_7777 = &tail == b"7777";
+    if !has_7777 {
+        push_issue(
+            issues,
+            Some(msg_index),
+            msg_end - 4,
+            Some(5),
+            "MISSING_END_MARKER",
+            "missing trailing '7777' end-of-message marker",
+        );
+    }
+
+    let Some(actual_sec4_len) = (msg_end - 4).checked_sub(cursor) else {
+        push_issue(
+            issues,
+            Some(msg_index),
+            cursor,
+            Some(4),
+            "INCONSISTENT_SECTION_LENGTH",
+            "GRIB1 sections 1-3 extend past message end marker",
+        );
+        return Ok((Some(msg_end), meta));
+    };
+    if actual_sec4_len < 11 {
+        push_issue(
+            issues,
+            Some(msg_index),
+            cursor,
+            Some(4),
+            "INVALID_SECTION_LENGTH",
+            format!("GRIB1 Section 4 length {actual_sec4_len} is less than minimum 11 bytes"),
+        );
+        return Ok((Some(msg_end), meta));
+    }
+    if !is_gribex_large && coded_sec4_len != actual_sec4_len {
+        push_issue(
+            issues,
+            Some(msg_index),
+            cursor,
+            Some(4),
+            "INCONSISTENT_SECTION_LENGTH",
+            format!(
+                "GRIB1 Section 4 header length {coded_sec4_len} does not match remaining payload length {actual_sec4_len}"
+            ),
+        );
+        return Ok((Some(msg_end), meta));
+    }
+
+    meta.sec4 = Some(SectionSpan {
+        offset: cursor as usize,
+        len: actual_sec4_len as usize,
+    });
+    meta.struct_ok = has_7777 && has_sec2;
+    Ok((Some(msg_end), meta))
+}
+
+fn validate_grib2_message<S: ByteSource>(
+    src: &S,
+    msg_start: u64,
+    msg_index: usize,
+    discipline: u8,
+    total_len: u64,
+    issues: &mut Vec<ValidationIssue>,
+    scratch: &mut Vec<u8>,
+) -> io::Result<(Option<u64>, Vec<Grib2StructSub>)> {
+    let file_len = src.len();
+    let mut subs = Vec::new();
+
+    if total_len < 20 {
+        push_issue(
+            issues,
+            Some(msg_index),
+            msg_start,
+            Some(0),
+            "INVALID_MESSAGE_LENGTH",
+            format!("GRIB2 total length {total_len} is less than minimum 20 bytes"),
+        );
+        return Ok((None, subs));
+    }
+    let Some(msg_end) = msg_start.checked_add(total_len) else {
+        push_issue(
+            issues,
+            Some(msg_index),
+            msg_start,
+            Some(0),
+            "INVALID_MESSAGE_LENGTH",
+            "GRIB2 total length overflow",
+        );
+        return Ok((None, subs));
+    };
+    if msg_end > file_len {
+        push_issue(
+            issues,
+            Some(msg_index),
+            msg_start,
+            Some(0),
+            "TRUNCATED_MESSAGE",
+            format!(
+                "GRIB2 message expects {total_len} bytes (end {msg_end}) but file ends at {file_len}"
+            ),
+        );
+        return Ok((None, subs));
+    }
+
+    let mut tail = [0u8; 4];
+    read_exact_at(src, msg_end - 4, &mut tail)?;
+    if &tail != b"7777" {
+        push_issue(
+            issues,
+            Some(msg_index),
+            msg_end - 4,
+            Some(8),
+            "MISSING_END_MARKER",
+            "missing trailing '7777' end-of-message marker",
+        );
+    }
+
+    let body_end = msg_end - 4;
+    let mut cursor = msg_start + 16;
+    if cursor >= body_end {
+        push_issue(
+            issues,
+            Some(msg_index),
+            cursor,
+            None,
+            "MISSING_SECTIONS",
+            "GRIB2 message contains no body sections between Section 0 and end marker",
+        );
+        return Ok((Some(msg_end), subs));
+    }
+
+    let mut last_sec_num: Option<u8> = None;
+    let mut sec1_opt: Option<SectionSpan> = None;
+    let mut sec2_opt: Option<SectionSpan> = None;
+    let mut sec3_opt: Option<SectionSpan> = None;
+    let mut sec4_opt: Option<SectionSpan> = None;
+    let mut sec5_opt: Option<SectionSpan> = None;
+    let mut sec6_opt: Option<SectionSpan> = None;
+    let mut prev_sec6_opt: Option<SectionSpan> = None;
+    let mut prev_bitmap_bytes: Option<usize> = None;
+    let mut nv: usize = 0;
+    let mut n_points: Option<usize> = None;
+    let mut has_any_sec7 = false;
+    let mut unclosed_sections = false;
+    let mut sub_index: u32 = 0;
+
+    while cursor < body_end {
+        if cursor + 5 > body_end {
+            push_issue(
+                issues,
+                Some(msg_index),
+                cursor,
+                None,
+                "INCONSISTENT_SECTION_LENGTH",
+                format!(
+                    "truncated section header at offset {cursor} before message body end {body_end}"
+                ),
+            );
+            unclosed_sections = false;
+            break;
+        }
+        let mut hdr5 = [0u8; 5];
+        read_exact_at(src, cursor, &mut hdr5)?;
+        let sec_len = u32_be(&hdr5[0..4]) as u64;
+        let sec_num = hdr5[4];
+
+        if sec_len < 5 {
+            push_issue(
+                issues,
+                Some(msg_index),
+                cursor,
+                Some(sec_num),
+                "INVALID_SECTION_LENGTH",
+                format!("GRIB2 Section {sec_num} length {sec_len} is less than minimum 5 bytes"),
+            );
+            unclosed_sections = false;
+            break;
+        }
+        let Some(sec_end) = cursor.checked_add(sec_len) else {
+            push_issue(
+                issues,
+                Some(msg_index),
+                cursor,
+                Some(sec_num),
+                "INVALID_SECTION_LENGTH",
+                "GRIB2 section length overflow",
+            );
+            unclosed_sections = false;
+            break;
+        };
+        if sec_end > body_end {
+            push_issue(
+                issues,
+                Some(msg_index),
+                cursor,
+                Some(sec_num),
+                "INCONSISTENT_SECTION_LENGTH",
+                format!(
+                    "GRIB2 Section {sec_num} length {sec_len} extends past message body end {body_end}"
+                ),
+            );
+            unclosed_sections = false;
+            break;
+        }
+
+        if !(1..=7).contains(&sec_num) {
+            push_issue(
+                issues,
+                Some(msg_index),
+                cursor,
+                Some(sec_num),
+                "INVALID_SECTION_NUMBER",
+                format!("invalid GRIB2 section number {sec_num} (expected 1..=7)"),
+            );
+            cursor = sec_end;
+            continue;
+        }
+
+        let min_len = match sec_num {
+            1 => 21,
+            2 => 5,
+            3 => 14,
+            4 => 9,
+            5 => 11,
+            6 => 6,
+            7 => 5,
+            _ => 5,
+        };
+        let mut sec_len_ok = true;
+        if sec_len < min_len {
+            sec_len_ok = false;
+            push_issue(
+                issues,
+                Some(msg_index),
+                cursor,
+                Some(sec_num),
+                "INVALID_SECTION_LENGTH",
+                format!(
+                    "GRIB2 Section {sec_num} length {sec_len} is less than minimum {min_len} bytes"
+                ),
+            );
+        }
+
+        match last_sec_num {
+            None => {
+                if sec_num != 1 {
+                    push_issue(
+                        issues,
+                        Some(msg_index),
+                        cursor,
+                        Some(sec_num),
+                        "INVALID_SECTION_SEQUENCE",
+                        format!("GRIB2 message must begin with Section 1, found Section {sec_num}"),
+                    );
+                }
+            }
+            Some(7) => {
+                if sec_num == 1 || sec_num == 7 {
+                    push_issue(
+                        issues,
+                        Some(msg_index),
+                        cursor,
+                        Some(sec_num),
+                        "INVALID_SECTION_SEQUENCE",
+                        format!("unexpected GRIB2 Section {sec_num} immediately after Section 7"),
+                    );
+                }
+            }
+            Some(prev) => {
+                if sec_num <= prev {
+                    push_issue(
+                        issues,
+                        Some(msg_index),
+                        cursor,
+                        Some(sec_num),
+                        "INVALID_SECTION_SEQUENCE",
+                        format!("out-of-order GRIB2 Section {sec_num} following Section {prev}"),
+                    );
+                }
+            }
+        }
+        last_sec_num = Some(sec_num);
+
+        let span = SectionSpan {
+            offset: cursor as usize,
+            len: sec_len as usize,
+        };
+        match sec_num {
+            1 => {
+                sec1_opt = Some(span);
+                sec2_opt = None;
+                sec3_opt = None;
+                sec4_opt = None;
+                sec5_opt = None;
+                sec6_opt = None;
+                n_points = None;
+                nv = 0;
+                unclosed_sections = true;
+            }
+            2 => {
+                sec2_opt = Some(span);
+                sec4_opt = None;
+                sec5_opt = None;
+                sec6_opt = None;
+                unclosed_sections = true;
+            }
+            3 => {
+                sec3_opt = Some(span);
+                sec4_opt = None;
+                sec5_opt = None;
+                sec6_opt = None;
+                unclosed_sections = true;
+                if sec_len_ok {
+                    scratch.resize(sec_len as usize, 0);
+                    read_exact_at(src, cursor, scratch)?;
+                    let raw_np = u32_be(&scratch[6..10]) as usize;
+                    let parsed_np = parse_grib2_grid(scratch, 0).number_of_points;
+                    n_points = Some(if parsed_np > 0 { parsed_np } else { raw_np });
+                }
+            }
+            4 => {
+                sec4_opt = Some(span);
+                sec5_opt = None;
+                sec6_opt = None;
+                unclosed_sections = true;
+                if sec_len_ok {
+                    let mut hdr7 = [0u8; 7];
+                    read_exact_at(src, cursor, &mut hdr7)?;
+                    nv = u16_be(&hdr7[5..7]) as usize;
+                }
+            }
+            5 => {
+                sec5_opt = Some(span);
+                unclosed_sections = true;
+            }
+            6 => {
+                unclosed_sections = true;
+                if sec_len_ok {
+                    let mut hdr6 = [0u8; 6];
+                    read_exact_at(src, cursor, &mut hdr6)?;
+                    let ind = hdr6[5];
+                    match ind {
+                        0 => {
+                            sec6_opt = Some(span);
+                            prev_sec6_opt = Some(span);
+                            let bmp_bytes = (sec_len as usize) - 6;
+                            prev_bitmap_bytes = Some(bmp_bytes);
+                            if let Some(np) = n_points {
+                                let expected = np.div_ceil(8);
+                                if bmp_bytes != expected {
+                                    push_issue(
+                                        issues,
+                                        Some(msg_index),
+                                        cursor,
+                                        Some(6),
+                                        "BITMAP_LENGTH_MISMATCH",
+                                        format!(
+                                            "Section 6 bitmap length {bmp_bytes} bytes does not match grid point count {np} (expected {expected} bytes)"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        254 => {
+                            sec6_opt = prev_sec6_opt;
+                            if sec_len != 6 {
+                                push_issue(
+                                    issues,
+                                    Some(msg_index),
+                                    cursor,
+                                    Some(6),
+                                    "INVALID_SECTION_LENGTH",
+                                    format!(
+                                        "Section 6 with bitmap indicator 254 must be 6 bytes, got {sec_len}"
+                                    ),
+                                );
+                            }
+                            match prev_bitmap_bytes {
+                                None => {
+                                    push_issue(
+                                        issues,
+                                        Some(msg_index),
+                                        cursor,
+                                        Some(6),
+                                        "BITMAP_LENGTH_MISMATCH",
+                                        "Section 6 uses indicator 254 (reuse previous bitmap) but no prior bitmap exists in message",
+                                    );
+                                }
+                                Some(bmp_bytes) => {
+                                    if let Some(np) = n_points {
+                                        let expected = np.div_ceil(8);
+                                        if bmp_bytes != expected {
+                                            push_issue(
+                                                issues,
+                                                Some(msg_index),
+                                                cursor,
+                                                Some(6),
+                                                "BITMAP_LENGTH_MISMATCH",
+                                                format!(
+                                                    "reused Section 6 bitmap length {bmp_bytes} bytes does not match grid point count {np} (expected {expected} bytes)"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        255 => {
+                            sec6_opt = Some(span);
+                            if sec_len != 6 {
+                                push_issue(
+                                    issues,
+                                    Some(msg_index),
+                                    cursor,
+                                    Some(6),
+                                    "INVALID_SECTION_LENGTH",
+                                    format!(
+                                        "Section 6 with bitmap indicator 255 (no bitmap) must be 6 bytes, got {sec_len}"
+                                    ),
+                                );
+                            }
+                        }
+                        _ => {
+                            sec6_opt = Some(span);
+                        }
+                    }
+                } else {
+                    sec6_opt = Some(span);
+                }
+            }
+            7 => {
+                has_any_sec7 = true;
+                unclosed_sections = false;
+                if sec1_opt.is_none()
+                    || sec3_opt.is_none()
+                    || sec4_opt.is_none()
+                    || sec5_opt.is_none()
+                    || sec6_opt.is_none()
+                {
+                    let mut missing = Vec::new();
+                    if sec1_opt.is_none() {
+                        missing.push("1");
+                    }
+                    if sec3_opt.is_none() {
+                        missing.push("3");
+                    }
+                    if sec4_opt.is_none() {
+                        missing.push("4");
+                    }
+                    if sec5_opt.is_none() {
+                        missing.push("5");
+                    }
+                    if sec6_opt.is_none() {
+                        missing.push("6");
+                    }
+                    push_issue(
+                        issues,
+                        Some(msg_index),
+                        cursor,
+                        Some(7),
+                        "INVALID_SECTION_SEQUENCE",
+                        format!(
+                            "Section 7 reached without preceding Section(s) {}",
+                            missing.join(", ")
+                        ),
+                    );
+                } else if let (Ok(m_off), Ok(m_len)) =
+                    (usize::try_from(msg_start), usize::try_from(total_len))
+                {
+                    subs.push(Grib2StructSub {
+                        discipline,
+                        msg_offset: m_off,
+                        msg_len: m_len,
+                        sub_index,
+                        sections: [
+                            None,
+                            sec1_opt,
+                            sec2_opt,
+                            sec3_opt,
+                            sec4_opt,
+                            sec5_opt,
+                            sec6_opt,
+                            Some(span),
+                        ],
+                        nv,
+                        n_points: n_points.unwrap_or(0),
+                        can_decode: sec_len_ok,
+                    });
+                }
+                sub_index += 1;
+            }
+            _ => {}
+        }
+
+        cursor = sec_end;
+    }
+
+    if unclosed_sections || !has_any_sec7 {
+        push_issue(
+            issues,
+            Some(msg_index),
+            cursor,
+            None,
+            "INVALID_SECTION_SEQUENCE",
+            "GRIB2 message ended without closing Section 7",
+        );
+    }
+
+    Ok((Some(msg_end), subs))
+}
+
+enum StrictDecodeItem {
+    Grib1 {
+        msg_index: usize,
+        msg_offset: usize,
+        msg_len: usize,
+        sections: [Option<SectionSpan>; 8],
+    },
+    Grib2 {
+        msg_index: usize,
+        sub: Grib2StructSub,
+    },
+}
+
+fn validate_source<S: ByteSource>(
+    src: &S,
+    label: &str,
+    strict: bool,
+    raw_bytes_for_strict: Option<&[u8]>,
+    file_path_for_strict: Option<&Path>,
+) -> io::Result<ValidateFileReport> {
+    let file_len = src.len();
+    let mut issues = Vec::new();
+    let mut message_count = 0usize;
+
+    if file_len == 0 {
+        push_issue(
+            &mut issues,
+            None,
+            0,
+            None,
+            "EMPTY_FILE",
+            "file is empty (0 bytes)",
+        );
+        return Ok(ValidateFileReport {
+            valid: false,
+            file: label.to_string(),
+            message_count: 0,
+            issues,
+        });
+    }
+
+    let mut pos: u64 = 0;
+    let mut search_buf = Vec::new();
+    let mut scratch = Vec::new();
+    let mut strict_items: Vec<StrictDecodeItem> = Vec::new();
+
+    while pos < file_len {
+        let mut hdr4 = [0u8; 4];
+        let got4 = src.read_at(pos, &mut hdr4)?;
+        if got4 < 4 || &hdr4 != b"GRIB" {
+            let is_partial_grib = got4 > 0 && b"GRIB".starts_with(&hdr4[..got4]);
+            let next = find_next_grib_magic_source(src, pos + 1, &mut search_buf)?;
+            if pos == 0 && next.is_none() {
+                let code = if is_partial_grib {
+                    "TRUNCATED_HEADER"
+                } else {
+                    "NO_GRIB_MAGIC"
+                };
+                push_issue(
+                    &mut issues,
+                    None,
+                    0,
+                    Some(0),
+                    code,
+                    "no valid 'GRIB' message header found in file",
+                );
+                break;
+            }
+            let code = if is_partial_grib {
+                "TRUNCATED_HEADER"
+            } else if message_count == 0 {
+                "INVALID_MAGIC"
+            } else {
+                "UNEXPECTED_TRAILING_BYTES"
+            };
+            push_issue(
+                &mut issues,
+                None,
+                pos,
+                Some(0),
+                code,
+                format!("expected 'GRIB' header at byte offset {pos}"),
+            );
+            if let Some(found) = next {
+                pos = found;
+                continue;
+            }
+            break;
+        }
+
+        let msg_start = pos;
+        let msg_idx = message_count;
+        message_count += 1;
+
+        let mut s0_min = [0u8; 8];
+        if !read_exact_at(src, msg_start, &mut s0_min)? {
+            push_issue(
+                &mut issues,
+                Some(msg_idx),
+                msg_start,
+                Some(0),
+                "TRUNCATED_SECTION0",
+                "truncated GRIB Section 0 header (fewer than 8 bytes)",
+            );
+            break;
+        }
+        let edition = s0_min[7];
+        match edition {
+            1 => {
+                let raw_tlen = u24_be(&s0_min[4..7]) as u64;
+                let (next_pos, meta) = validate_grib1_message(
+                    src,
+                    msg_start,
+                    msg_idx,
+                    raw_tlen,
+                    &mut issues,
+                    &mut scratch,
+                )?;
+                if strict && meta.struct_ok {
+                    if let (Some(s1), Some(s4)) = (meta.sec1, meta.sec4) {
+                        strict_items.push(StrictDecodeItem::Grib1 {
+                            msg_index: msg_idx,
+                            msg_offset: msg_start as usize,
+                            msg_len: next_pos.unwrap_or(file_len).saturating_sub(msg_start)
+                                as usize,
+                            sections: [
+                                None,
+                                Some(s1),
+                                meta.sec2,
+                                meta.sec3,
+                                Some(s4),
+                                None,
+                                None,
+                                None,
+                            ],
+                        });
+                    }
+                }
+                if let Some(np) = next_pos {
+                    pos = np;
+                } else {
+                    if let Some(found) =
+                        find_next_grib_magic_source(src, msg_start + 4, &mut search_buf)?
+                    {
+                        pos = found;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            2 => {
+                let mut s0_g2 = [0u8; 16];
+                if !read_exact_at(src, msg_start, &mut s0_g2)? {
+                    push_issue(
+                        &mut issues,
+                        Some(msg_idx),
+                        msg_start,
+                        Some(0),
+                        "TRUNCATED_SECTION0",
+                        "truncated GRIB2 Section 0 header (fewer than 16 bytes)",
+                    );
+                    break;
+                }
+                let discipline = s0_g2[6];
+                let total_len = u64_be(&s0_g2[8..16]);
+                let (next_pos, subs) = validate_grib2_message(
+                    src,
+                    msg_start,
+                    msg_idx,
+                    discipline,
+                    total_len,
+                    &mut issues,
+                    &mut scratch,
+                )?;
+                if strict {
+                    for sub in subs {
+                        if sub.can_decode {
+                            strict_items.push(StrictDecodeItem::Grib2 {
+                                msg_index: msg_idx,
+                                sub,
+                            });
+                        }
+                    }
+                }
+                if let Some(np) = next_pos {
+                    pos = np;
+                } else {
+                    if let Some(found) =
+                        find_next_grib_magic_source(src, msg_start + 4, &mut search_buf)?
+                    {
+                        pos = found;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            other => {
+                push_issue(
+                    &mut issues,
+                    Some(msg_idx),
+                    msg_start,
+                    Some(0),
+                    "UNSUPPORTED_EDITION",
+                    format!("unsupported GRIB edition {other} at offset {msg_start}"),
+                );
+                if let Some(found) =
+                    find_next_grib_magic_source(src, msg_start + 4, &mut search_buf)?
+                {
+                    pos = found;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    if strict && !strict_items.is_empty() {
+        let mmap_guard: Option<Mmap> = match raw_bytes_for_strict {
+            Some(_) => None,
+            None => {
+                if let Some(path) = file_path_for_strict {
+                    let f = File::open(path)?;
+                    // SAFETY: Read-only mapping for strict payload verification.
+                    let m = unsafe { Mmap::map(&f)? };
+                    #[cfg(unix)]
+                    let _ = m.advise(Advice::Sequential);
+                    Some(m)
+                } else {
+                    None
+                }
+            }
+        };
+        let data_slice: &[u8] = if let Some(b) = raw_bytes_for_strict {
+            b
+        } else if let Some(ref m) = mmap_guard {
+            &m[..]
+        } else {
+            &[]
+        };
+
+        let mut decode_buf: Vec<f32> = Vec::new();
+        for item in strict_items {
+            match item {
+                StrictDecodeItem::Grib1 {
+                    msg_index,
+                    msg_offset,
+                    msg_len,
+                    sections,
+                } => {
+                    let centre = sections[1]
+                        .map(|s| s.slice(data_slice))
+                        .filter(|s| s.len() >= 5)
+                        .map(|s| s[4] as u16);
+                    let grid = sections[2]
+                        .map(|s| parse_grib1_grid_with_centre(s.slice(data_slice), centre))
+                        .unwrap_or_default();
+                    let sub = SubmessageRef {
+                        msg_offset,
+                        msg_len,
+                        sub_index: 0,
+                        edition: 1,
+                        discipline: 0,
+                        sections,
+                        md5_grid_section: [0u8; 16],
+                    };
+                    if let Err(err) = run_strict_decode(data_slice, &sub, &grid, &mut decode_buf) {
+                        push_issue(
+                            &mut issues,
+                            Some(msg_index),
+                            msg_offset as u64,
+                            Some(4),
+                            "PAYLOAD_DECODE_ERROR",
+                            err,
+                        );
+                    }
+                }
+                StrictDecodeItem::Grib2 { msg_index, sub: gs } => {
+                    let sec3 = gs.sections[3].map(|s| s.slice(data_slice)).unwrap_or(&[]);
+                    let mut grid = parse_grib2_grid(sec3, gs.nv);
+                    if grid.number_of_points == 0 && gs.n_points > 0 {
+                        grid.number_of_points = gs.n_points;
+                    }
+                    let sub = SubmessageRef {
+                        msg_offset: gs.msg_offset,
+                        msg_len: gs.msg_len,
+                        sub_index: gs.sub_index,
+                        edition: 2,
+                        discipline: gs.discipline,
+                        sections: gs.sections,
+                        md5_grid_section: [0u8; 16],
+                    };
+                    if let Err(err) = run_strict_decode(data_slice, &sub, &grid, &mut decode_buf) {
+                        push_issue(
+                            &mut issues,
+                            Some(msg_index),
+                            gs.sections[7]
+                                .map(|s| s.offset as u64)
+                                .unwrap_or(gs.msg_offset as u64),
+                            Some(7),
+                            "PAYLOAD_DECODE_ERROR",
+                            if gs.sub_index > 0 {
+                                format!("submessage {}: {err}", gs.sub_index)
+                            } else {
+                                err
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ValidateFileReport {
+        valid: issues.is_empty(),
+        file: label.to_string(),
+        message_count,
+        issues,
+    })
+}
+
+fn run_strict_decode(
+    data: &[u8],
+    sub: &SubmessageRef,
+    grid: &crate::grid::GridInfo,
+    buf: &mut Vec<f32>,
+) -> Result<(), String> {
+    let n_pts = grid.number_of_points;
+    if buf.len() < n_pts {
+        let extra = n_pts - buf.len();
+        buf.try_reserve_exact(extra).map_err(|_| {
+            format!("grid point count {n_pts} exceeds available memory for payload decode")
+        })?;
+        buf.resize(n_pts, 0.0);
+    }
+    let mut os = OutputSlice::F32(&mut buf[..n_pts]);
+    decode_submessage(data, sub, grid, DecodeOptions::default(), &mut os).map_err(|e| e.to_string())
+}
+
+/// Validate a single GRIB1/GRIB2 file on disk.
+///
+/// By default (`strict = false`), validates headers, section lengths, section numbers/ordering,
+/// Section 6/3 bitmap lengths vs grid point counts, and trailing `7777` markers without reading
+/// or decompressing Section 7 payloads. When `strict = true`, also verifies Section 7/4 decode.
+pub fn validate_grib_file(path: &Path, strict: bool) -> Result<ValidateFileReport, FilterError> {
+    let src = FileByteSource::open(path).map_err(|e| FilterError::Io {
+        path: path.display().to_string(),
+        source: e,
+    })?;
+    let label = path.to_string_lossy().into_owned();
+    validate_source(&src, &label, strict, None, Some(path)).map_err(|e| FilterError::Io {
+        path: label,
+        source: e,
+    })
+}
+
+/// Validate an in-memory GRIB1/GRIB2 byte slice.
+pub fn validate_grib_bytes(data: &[u8], label: &str, strict: bool) -> ValidateFileReport {
+    let src = SliceByteSource(data);
+    validate_source(&src, label, strict, Some(data), None).unwrap_or_else(|e| ValidateFileReport {
+        valid: false,
+        file: label.to_string(),
+        message_count: 0,
+        issues: vec![ValidationIssue {
+            message_index: None,
+            offset: 0,
+            section: None,
+            code: "IO_ERROR".to_string(),
+            detail: e.to_string(),
+        }],
+    })
+}
+
+/// Validate multiple GRIB1/GRIB2 files in parallel using Rayon.
+pub fn validate_grib_files(
+    paths: &[PathBuf],
+    strict: bool,
+    workers: Option<usize>,
+) -> Result<Vec<ValidateFileReport>, FilterError> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    if paths.len() == 1 {
+        return Ok(vec![validate_grib_file(&paths[0], strict)?]);
+    }
+    let n_threads = workers
+        .unwrap_or_else(|| rayon::current_num_threads().min(paths.len()).max(1))
+        .max(1);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n_threads)
+        .build()
+        .map_err(|e| FilterError::InvalidConfig {
+            msg: format!("failed to build validation thread pool: {e}"),
+        })?;
+    pool.install(|| {
+        paths
+            .par_iter()
+            .map(|p| validate_grib_file(p, strict))
+            .collect()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_valid_grib2(ni: u32, nj: u32, sec7_payload: &[u8]) -> Vec<u8> {
+        let mut s1 = vec![0u8; 21];
+        s1[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s1[4] = 1;
+        s1[12..14].copy_from_slice(&2024u16.to_be_bytes());
+        s1[14] = 1;
+        s1[15] = 1;
+
+        let n_pts = ni * nj;
+        let mut s3 = vec![0u8; 72];
+        s3[0..4].copy_from_slice(&72u32.to_be_bytes());
+        s3[4] = 3;
+        s3[6..10].copy_from_slice(&n_pts.to_be_bytes());
+        s3[30..34].copy_from_slice(&ni.to_be_bytes());
+        s3[34..38].copy_from_slice(&nj.to_be_bytes());
+
+        let mut s4 = vec![0u8; 34];
+        s4[0..4].copy_from_slice(&34u32.to_be_bytes());
+        s4[4] = 4;
+
+        let mut s5 = vec![0u8; 21];
+        s5[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s5[4] = 5;
+        s5[5..9].copy_from_slice(&n_pts.to_be_bytes());
+        s5[19] = 8;
+
+        let s6 = vec![0, 0, 0, 6, 6, 255];
+        let mut s7 = vec![0, 0, 0, 0, 7];
+        s7.extend_from_slice(sec7_payload);
+        let s7_len = s7.len() as u32;
+        s7[0..4].copy_from_slice(&s7_len.to_be_bytes());
+
+        let tot = 16 + s1.len() + s3.len() + s4.len() + s5.len() + s6.len() + s7.len() + 4;
+        let mut out = Vec::with_capacity(tot);
+        out.extend_from_slice(b"GRIB\0\0\0\x02");
+        out.extend_from_slice(&(tot as u64).to_be_bytes());
+        out.extend_from_slice(&s1);
+        out.extend_from_slice(&s3);
+        out.extend_from_slice(&s4);
+        out.extend_from_slice(&s5);
+        out.extend_from_slice(&s6);
+        out.extend_from_slice(&s7);
+        out.extend_from_slice(b"7777");
+        out
+    }
+
+    #[test]
+    fn validate_bytes_catches_structural_and_strict_errors() {
+        let ok = make_valid_grib2(2, 2, &[1, 2, 3, 4]);
+        let rep = validate_grib_bytes(&ok, "<mem>", true);
+        assert!(rep.valid, "expected valid: {:?}", rep.issues);
+        assert_eq!(rep.message_count, 1);
+
+        // Missing 7777
+        let mut no7777 = ok.clone();
+        let n = no7777.len();
+        no7777[n - 4..n].copy_from_slice(b"XXXX");
+        let rep_7777 = validate_grib_bytes(&no7777, "<mem>", false);
+        assert!(!rep_7777.valid);
+        assert!(rep_7777
+            .issues
+            .iter()
+            .any(|i| i.code == "MISSING_END_MARKER"));
+
+        // Truncated Section 7 payload: valid structure (strict=false), fails decode (strict=true)
+        let short_p = make_valid_grib2(2, 2, &[1]);
+        assert!(validate_grib_bytes(&short_p, "<mem>", false).valid);
+        let rep_strict = validate_grib_bytes(&short_p, "<mem>", true);
+        assert!(!rep_strict.valid);
+        assert!(rep_strict
+            .issues
+            .iter()
+            .any(|i| i.code == "PAYLOAD_DECODE_ERROR" && i.section == Some(7)));
+    }
+}
