@@ -20,6 +20,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - **Cross-PR integration hardening (#46–#52)**: fixed `nearest_points` Section 6 / GRIB1 BMS bitmap decoding on masked grids, aligned CLI MARS `-w` expression translation across subcommands, and updated CI wheel budget parity gates.
 
+### Performance
+- **Zero-precision-change Python hot-path speedups**: added lazy per-key column caching (`dict.fromkeys`), O(1) `_key_to_col` lookups, and single-pass `partition_by` in `GribFieldIndex`; added O(1) full-axis & contiguous `slice` bypasses and O(K) direct dict lookups in `GribxOnDiskArray`; reused `md5GridSection` shapes in `FieldList.to_numpy`; pre-compiled MARS matchers in `remote._finalize_entries`; indexed waypoint lookups in `extract_trajectory`; and hoisted loop-invariant coordinate conversions in `writer._build_messages_for_var` (cutting `ERA5 O320`/`SH` `open_dataset` latency by 33%–41% and hypercube assembly by 2.2x–4.6x with bit-exact parity).
+
 ### Changed
 - Updated `README.md`, `CHANGELOG.md`, bilingual documentation site (`docs/`), and the 1080p60 launch promo film & demo GIF for `v0.4.0`.
 
