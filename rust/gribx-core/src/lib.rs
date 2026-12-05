@@ -20,9 +20,11 @@ pub use bitstream::OutputSlice;
 pub use decode::{
     build_jump_plan, decode_batch_f32, decode_batch_f32_file, decode_batch_f32_managed,
     decode_batch_f64, decode_batch_f64_file, decode_batch_f64_managed, decode_complex_ranges,
-    decode_grib_ranges, decode_submessage, decode_submessage_sliced_payload,
-    plan_submessage_byte_ranges, BitmapJumpIndex, CcsdsRsiIndex, ComplexGroupIndex, DecodeOptions,
-    JumpPlan, RangeSpec, SubmessageByteRange,
+    decode_grib_ranges, decode_grib_ranges_arrow, decode_grib_ranges_compact, decode_submessage,
+    decode_submessage_arrow, decode_submessage_compact, decode_submessage_sliced_payload,
+    msb_bitmap_to_lsb, plan_submessage_byte_ranges, ArrowDecodeResult, BitmapJumpIndex,
+    CcsdsRsiIndex, CompactDecodeResult, CompactDtype, CompactValues, ComplexGroupIndex,
+    DecodeOptions, JumpPlan, RangeSpec, SubmessageByteRange,
 };
 pub use encode::{
     append_ccsds_sections_5_6_7, append_complex_sections_5_6_7, append_log_simple_sections_5_6_7,
