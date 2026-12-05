@@ -4818,13 +4818,8 @@ impl GribIndex {
             let data = file.submessage_bytes(file_idx);
             let sub = &file.submessages()[file_idx];
             let grid = &metas[index].grid;
-            let plan = get_or_build_jump_plan(
-                &file,
-                &metas,
-                orig_indices.as_deref(),
-                &jump_plans,
-                index,
-            )?;
+            let plan =
+                get_or_build_jump_plan(&file, &metas, orig_indices.as_deref(), &jump_plans, index)?;
             let lsm_c = match &extracted_lsm {
                 ExtractedLsm::None => LsmConstraint::None,
                 ExtractedLsm::SelfValues => LsmConstraint::SelfValues { threshold: 0.5 },

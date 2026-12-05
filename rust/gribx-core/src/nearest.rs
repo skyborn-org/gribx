@@ -428,10 +428,10 @@ pub fn find_nearest_candidates(
                             }
                         } else {
                             let base_target = (query_lon - lon_offset).rem_euclid(360.0);
-                            let iphi_center =
-                                ((base_target / dlon) + fodd - 1.0).round() as isize;
+                            let iphi_center = ((base_target / dlon) + fodd - 1.0).round() as isize;
                             for delta in -window..=window {
-                                let iphi_0 = (iphi_center + delta).rem_euclid(n_ring as isize) as usize;
+                                let iphi_0 =
+                                    (iphi_center + delta).rem_euclid(n_ring as isize) as usize;
                                 let idx = ring_start + iphi_0;
                                 if idx >= n_points {
                                     continue;
@@ -545,14 +545,24 @@ pub fn find_nearest_candidates(
                     let lat = latitudes[idx];
                     let lon = longitudes[idx];
                     let a = haversine_a(q_lat_rad, q_cos_lat, query_lon, lat, lon);
-                    collector.push(RawCandidate { a, index: idx, lat, lon });
+                    collector.push(RawCandidate {
+                        a,
+                        index: idx,
+                        lat,
+                        lon,
+                    });
                 }
             } else {
                 for idx in 0..len {
                     let lat = latitudes[idx];
                     let lon = longitudes[idx];
                     let a = haversine_a(q_lat_rad, q_cos_lat, query_lon, lat, lon);
-                    collector.push(RawCandidate { a, index: idx, lat, lon });
+                    collector.push(RawCandidate {
+                        a,
+                        index: idx,
+                        lat,
+                        lon,
+                    });
                 }
             }
         }
@@ -767,8 +777,7 @@ pub fn nearest_points_with_stats(
             let mut all_sliced = true;
 
             loop {
-                let cands =
-                    find_nearest_candidates(grid, query_lat, query_lon, batch_limit, None)?;
+                let cands = find_nearest_candidates(grid, query_lat, query_lon, batch_limit, None)?;
                 if checked < cands.len() {
                     let slice = &cands[checked..];
                     let (vals, stats) =
@@ -823,8 +832,7 @@ pub fn nearest_points(
     k: usize,
     lsm: LsmConstraint<'_>,
 ) -> Result<Vec<NearestPoint>, DecodeError> {
-    let (pts, _) =
-        nearest_points_with_stats(data, sub, grid, plan, query_lat, query_lon, k, lsm)?;
+    let (pts, _) = nearest_points_with_stats(data, sub, grid, plan, query_lat, query_lon, k, lsm)?;
     Ok(pts)
 }
 
@@ -832,7 +840,9 @@ pub fn nearest_points(
 mod tests {
     use super::*;
     use crate::decode::build_jump_plan;
-    use crate::encode::{encode_grib2_message, Grib2EncodeSpec, GridSpec, InputValues, PackingSpec};
+    use crate::encode::{
+        encode_grib2_message, Grib2EncodeSpec, GridSpec, InputValues, PackingSpec,
+    };
     use crate::header::{extract_submessage_grid, scan_bytes};
 
     fn make_reg_ll_bytes(
@@ -878,7 +888,8 @@ mod tests {
             },
             ..Grib2EncodeSpec::default()
         };
-        encode_grib2_message(InputValues::F64(values), &spec, packing).expect("encode should succeed")
+        encode_grib2_message(InputValues::F64(values), &spec, packing)
+            .expect("encode should succeed")
     }
 
     #[test]

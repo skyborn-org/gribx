@@ -10,7 +10,8 @@ import re
 import signal
 import sys
 import tempfile
-from collections.abc import Sequence
+from contextlib import contextmanager
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -59,14 +60,15 @@ def _write_line(line: str) -> None:
     sys.stdout.write(line + "\n")
 
 
-def _atomic_write_bytes(path: str | os.PathLike[str], data: bytes) -> int:
+@contextmanager
+def _atomic_open_binary(path: str | os.PathLike[str]) -> Iterator[Any]:
     target = Path(path)
     parent = target.parent if str(target.parent) else Path(".")
     parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.tmp.", dir=str(parent))
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
+            yield fh
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, target)
@@ -76,11 +78,13 @@ def _atomic_write_bytes(path: str | os.PathLike[str], data: bytes) -> int:
         except OSError:
             pass
         raise
-    return len(data)
 
 
 def _atomic_write_text(path: str | os.PathLike[str], text: str) -> int:
-    return _atomic_write_bytes(path, text.encode("utf-8"))
+    data = text.encode("utf-8")
+    with _atomic_open_binary(path) as fh:
+        fh.write(data)
+    return len(data)
 
 
 def _emit_output(text: str, output_path: str | None = None) -> None:
@@ -609,47 +613,49 @@ def _cmd_set(args: argparse.Namespace) -> int:
     else:
         matched_set = set(range(len(idx)))
 
-    chunks: list[bytes] = []
     modified_count = 0
     written_count = 0
-    for msg_idx in range(len(idx)):
-        if msg_idx not in matched_set:
-            if args.strict:
+    bytes_written = 0
+    with _atomic_open_binary(output_path) as out_fh:
+        for msg_idx in range(len(idx)):
+            if msg_idx not in matched_set:
+                if args.strict:
+                    continue
+                raw_msg = idx.raw_message_bytes(msg_idx)
+                out_fh.write(raw_msg)
+                bytes_written += len(raw_msg)
+                written_count += 1
                 continue
-            chunks.append(idx.raw_message_bytes(msg_idx))
+
+            raw = idx.raw_message_bytes(msg_idx)
+            meta = idx.meta_one(msg_idx)
+            edition = int(meta["edition"])
+            vals = idx.decode_one(msg_idx, dtype="float64", apply_alternative_row_scan=False)
+            if edition == 2:
+                encoded = encode_grib2_message(
+                    vals,
+                    template=raw,
+                    packing=packing,
+                    bits_per_value=bpv,
+                    decimal_scale_factor=dec_scale,
+                    sub_index=idx.sub_index(msg_idx),
+                    key_overrides=key_overrides,
+                )
+            elif edition == 1:
+                encoded = encode_grib1_message(
+                    vals,
+                    template=raw,
+                    packing=packing,
+                    bits_per_value=bpv,
+                    decimal_scale_factor=dec_scale,
+                    key_overrides=key_overrides,
+                )
+            else:
+                raise ValueError(f"unsupported GRIB edition {edition}")
+            out_fh.write(encoded)
+            bytes_written += len(encoded)
+            modified_count += 1
             written_count += 1
-            continue
-
-        raw = idx.raw_message_bytes(msg_idx)
-        meta = idx.meta_one(msg_idx)
-        edition = int(meta["edition"])
-        vals = idx.decode_one(msg_idx, dtype="float64", apply_alternative_row_scan=False)
-        if edition == 2:
-            encoded = encode_grib2_message(
-                vals,
-                template=raw,
-                packing=packing,
-                bits_per_value=bpv,
-                decimal_scale_factor=dec_scale,
-                sub_index=idx.sub_index(msg_idx),
-                key_overrides=key_overrides,
-            )
-        elif edition == 1:
-            encoded = encode_grib1_message(
-                vals,
-                template=raw,
-                packing=packing,
-                bits_per_value=bpv,
-                decimal_scale_factor=dec_scale,
-                key_overrides=key_overrides,
-            )
-        else:
-            raise ValueError(f"unsupported GRIB edition {edition}")
-        chunks.append(encoded)
-        modified_count += 1
-        written_count += 1
-
-    bytes_written = _atomic_write_bytes(output_path, b"".join(chunks))
     report = {
         "total_messages": len(idx),
         "modified_messages": modified_count,
