@@ -1,16 +1,21 @@
-"""Pure-Rust-backed ``gribx`` CLI (ls, dump, copy, filter, compare, repack)."""
+"""Pure-Rust-backed ``gribx`` CLI (ls, dump, copy, filter, compare, repack, nearest, count, set, get-data, stats, to-netcdf)."""
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
+import re
 import signal
 import sys
-from collections.abc import Sequence
+import tempfile
+from contextlib import contextmanager
+from collections.abc import Iterator, Sequence
+from pathlib import Path
 from typing import Any
 
-from . import GribIndex
+from . import GribIndex, encode_grib1_message, encode_grib2_message
 from .filter import check_grib, compare_grib, filter_grib, inspect_grib, repack_grib
 
 sys.dont_write_bytecode = True
@@ -27,6 +32,9 @@ _DEFAULT_LS_KEYS = [
     "gridType",
     "packingType",
 ]
+
+_INT_RE = re.compile(r"^[+-]?\d+$")
+_FLOAT_RE = re.compile(r"^[+-]?(?:(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)$")
 
 
 def _install_sigpipe_handler() -> None:
@@ -52,6 +60,184 @@ def _write_line(line: str) -> None:
     sys.stdout.write(line + "\n")
 
 
+@contextmanager
+def _atomic_open_binary(path: str | os.PathLike[str]) -> Iterator[Any]:
+    target = Path(path)
+    parent = target.parent if str(target.parent) else Path(".")
+    parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.tmp.", dir=str(parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            yield fh
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_text(path: str | os.PathLike[str], text: str) -> int:
+    data = text.encode("utf-8")
+    with _atomic_open_binary(path) as fh:
+        fh.write(data)
+    return len(data)
+
+
+def _emit_output(text: str, output_path: str | None = None) -> None:
+    if output_path is not None:
+        _atomic_write_text(output_path, text if text.endswith("\n") else text + "\n")
+    else:
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+
+
+def _split_top_level_commas(raw: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escape = False
+    for ch in raw:
+        if escape:
+            buf.append(ch)
+            escape = False
+            continue
+        if ch == "\\" and quote is not None:
+            buf.append(ch)
+            escape = True
+            continue
+        if ch in ('"', "'"):
+            if quote is None:
+                quote = ch
+            elif quote == ch:
+                quote = None
+            buf.append(ch)
+            continue
+        if ch == "," and quote is None:
+            piece = "".join(buf).strip()
+            if piece:
+                parts.append(piece)
+            buf.clear()
+            continue
+        buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _format_where_literal(val: str, cast: str | None = None) -> str:
+    raw = val.strip()
+    if cast == "s":
+        unquoted = (
+            raw[1:-1]
+            if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"')
+            else raw
+        )
+        return json.dumps(unquoted)
+    if cast == "i":
+        return str(int(raw))
+    if cast == "d":
+        return repr(float(raw))
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        return raw
+    low = raw.lower()
+    if low in ("true", "false"):
+        return low
+    if _INT_RE.match(raw) or _FLOAT_RE.match(raw):
+        return raw
+    return json.dumps(raw)
+
+
+def _normalize_where_clauses(clauses: Sequence[str] | None) -> list[str] | None:
+    if not clauses:
+        return None
+    out: list[str] = []
+    for clause in clauses:
+        text = clause.strip()
+        if not text:
+            continue
+        if any(op in text for op in ("==", "!=", "<=", ">=", "<", ">", "&&", "||", " is ", "defined(")):
+            out.append(text)
+            continue
+        if "=" not in text:
+            out.append(text)
+            continue
+        for item in _split_top_level_commas(text):
+            if "=" not in item:
+                out.append(item)
+                continue
+            key_part, val_part = item.split("=", 1)
+            key_part = key_part.strip()
+            val_part = val_part.strip()
+            cast: str | None = None
+            if ":" in key_part:
+                k_base, k_cast = key_part.rsplit(":", 1)
+                if k_cast in ("i", "d", "s"):
+                    key_part = k_base.strip()
+                    cast = k_cast
+            if "/" in val_part and not (
+                len(val_part) >= 2 and val_part[0] == val_part[-1] and val_part[0] in ("'", '"')
+            ):
+                alts = [
+                    f"{key_part} == {_format_where_literal(v, cast)}"
+                    for v in val_part.split("/")
+                    if v.strip()
+                ]
+                out.append("(" + " || ".join(alts) + ")" if alts else "false")
+            else:
+                out.append(f"{key_part} == {_format_where_literal(val_part, cast)}")
+    return out or None
+
+
+def _parse_typed_value(raw_val: str, cast: str | None = None) -> Any:
+    val = raw_val.strip()
+    if cast == "s":
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            return val[1:-1]
+        return val
+    if cast == "i":
+        return int(val)
+    if cast == "d":
+        return float(val)
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1]
+    low = val.lower()
+    if low in ("none", "null"):
+        return None
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if _INT_RE.match(val):
+        return int(val)
+    if _FLOAT_RE.match(val):
+        return float(val)
+    return val
+
+
+def _parse_set_key_overrides(set_args: Sequence[str]) -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    for raw in set_args:
+        for item in _split_top_level_commas(raw):
+            if "=" not in item:
+                raise ValueError(f"set argument must be 'key=value', got {item!r}")
+            key_part, val_part = item.split("=", 1)
+            key = key_part.strip()
+            cast: str | None = None
+            if ":" in key:
+                k_base, k_cast = key.rsplit(":", 1)
+                if k_cast in ("i", "d", "s"):
+                    key = k_base.strip()
+                    cast = k_cast
+            if not key:
+                raise ValueError(f"empty key in set argument {item!r}")
+            overrides[key] = _parse_typed_value(val_part, cast)
+    return overrides
+
+
 def _format_cell(val: Any) -> str:
     if val is None:
         return "-"
@@ -64,7 +250,7 @@ def _cmd_ls(args: argparse.Namespace) -> int:
     keys = [k.strip() for k in args.keys.split(",") if k.strip()] if args.keys else _DEFAULT_LS_KEYS
     records = inspect_grib(
         args.path,
-        where=args.where or None,
+        where=_normalize_where_clauses(args.where),
         limit=args.limit,
         include_keys=keys if args.keys else None,
         skip_corrupted=args.skip_corrupted,
@@ -97,7 +283,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
     keys = [k.strip() for k in args.keys.split(",") if k.strip()] if args.keys else None
     records = inspect_grib(
         args.path,
-        where=args.where or None,
+        where=_normalize_where_clauses(args.where),
         limit=args.limit,
         include_keys=keys,
         skip_corrupted=args.skip_corrupted,
@@ -144,7 +330,7 @@ def _cmd_copy(args: argparse.Namespace) -> int:
 
     rep = filter_grib(
         inputs,
-        where=args.where or None,
+        where=_normalize_where_clauses(args.where),
         set_keys=args.set or None,
         output=output,
         packing=args.packing,
@@ -191,7 +377,7 @@ def _cmd_filter(args: argparse.Namespace) -> int:
         inputs,
         rules=args.rule_text,
         rule_file=rules_path,
-        where=args.where or None,
+        where=_normalize_where_clauses(args.where),
         set_keys=args.set or None,
         output=args.output,
         packing=args.packing,
@@ -258,6 +444,517 @@ def _cmd_repack(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_nearest(args: argparse.Namespace) -> int:
+    from .nearest import _resolve_lsm
+
+    where_clauses = _normalize_where_clauses(args.where)
+    idx = GribIndex.open(args.path, skip_corrupted=args.skip_corrupted)
+    if args.index is not None:
+        if args.index < 0 or args.index >= len(idx):
+            raise IndexError(f"message index {args.index} out of range (len={len(idx)})")
+        meta = idx.meta_one(args.index)
+        records = [
+            {
+                "msg_index": args.index,
+                "shortName": meta.get("shortName"),
+                "typeOfLevel": meta.get("typeOfLevel"),
+                "level": meta.get("level"),
+                "dataDate": meta.get("dataDate"),
+                "dataTime": meta.get("dataTime"),
+                "step": meta.get("step"),
+                "gridType": meta.get("gridType"),
+            }
+        ]
+    else:
+        records = inspect_grib(
+            args.path,
+            where=where_clauses,
+            limit=args.limit,
+            include_keys=[
+                "msg_index",
+                "shortName",
+                "typeOfLevel",
+                "level",
+                "dataDate",
+                "dataTime",
+                "step",
+                "gridType",
+            ],
+            skip_corrupted=args.skip_corrupted,
+        )
+
+    if args.lsm_self:
+        resolved_lsm: Any = True
+    elif args.lsm is not None:
+        resolved_lsm = _resolve_lsm(
+            args.lsm,
+            lsm_index=0,
+            prefer_local=False,
+            definitions_path=None,
+            skip_corrupted=args.skip_corrupted,
+        )
+    else:
+        resolved_lsm = None
+
+    results: list[dict[str, Any]] = []
+    for rec in records:
+        msg_idx = int(rec["msg_index"])
+        pts, stats = idx.nearest_points_with_stats(
+            args.lat,
+            args.lon,
+            k=args.k,
+            index=msg_idx,
+            lsm=resolved_lsm,
+        )
+        results.append(
+            {
+                "msg_index": msg_idx,
+                "shortName": rec.get("shortName"),
+                "typeOfLevel": rec.get("typeOfLevel"),
+                "level": rec.get("level"),
+                "dataDate": rec.get("dataDate"),
+                "dataTime": rec.get("dataTime"),
+                "step": rec.get("step"),
+                "gridType": rec.get("gridType"),
+                "query": {"lat": args.lat, "lon": args.lon, "k": args.k},
+                "points": pts,
+                "decode_stats": stats,
+            }
+        )
+
+    if args.json:
+        _emit_output(json.dumps(results, indent=2 if args.pretty else None), args.output)
+        return 0
+
+    lines: list[str] = []
+    for item in results:
+        lines.append(
+            f"# msg[{item['msg_index']}] {item.get('shortName', '-')} "
+            f"level={item.get('level', '-')} ({item.get('gridType', '-')})"
+        )
+        lines.append("index       lat        lon             value  distance_km  bearing_deg")
+        for pt in item["points"]:
+            val_str = f"{pt['value']:.6g}" if pt["value"] == pt["value"] else "NaN"
+            lines.append(
+                f"{pt['index']:<9d}  {pt['lat']:>8.4f}  {pt['lon']:>9.4f}  "
+                f"{val_str:>16s}  {pt['distance_km']:>11.3f}  {pt['bearing_deg']:>11.2f}"
+            )
+    _emit_output("\n".join(lines), args.output)
+    return 0
+
+
+def _cmd_count(args: argparse.Namespace) -> int:
+    where_clauses = _normalize_where_clauses(args.where)
+    file_counts: list[dict[str, Any]] = []
+    total = 0
+    for path in args.paths:
+        recs = inspect_grib(
+            path,
+            where=where_clauses,
+            include_keys=["msg_index"],
+            skip_corrupted=args.skip_corrupted,
+        )
+        c = len(recs)
+        total += c
+        file_counts.append({"path": path, "count": c})
+
+    if args.json:
+        payload = {"count": total, "files": file_counts}
+        _emit_output(json.dumps(payload, indent=2), args.output)
+    else:
+        _emit_output(str(total), args.output)
+    return 0
+
+
+def _cmd_set(args: argparse.Namespace) -> int:
+    if args.output is not None:
+        if len(args.paths) != 1:
+            raise ValueError("set with -o/--output expects a single <input> path")
+        input_path = args.paths[0]
+        output_path = args.output
+    else:
+        if len(args.paths) != 2:
+            raise ValueError("set requires <input> <output> or <input> -o/--output <output>")
+        input_path, output_path = args.paths
+
+    if not args.set:
+        raise ValueError("set requires at least one -s/--set key=value override")
+
+    raw_overrides = _parse_set_key_overrides(args.set)
+    packing = args.packing
+    bpv = args.bits_per_value
+    dec_scale = args.decimal_scale
+
+    if "packingType" in raw_overrides:
+        pt = raw_overrides.pop("packingType")
+        if packing is None and pt is not None:
+            packing = str(pt)
+    if "bitsPerValue" in raw_overrides:
+        bpv_v = raw_overrides.pop("bitsPerValue")
+        if bpv is None and bpv_v is not None:
+            bpv = int(bpv_v)
+    if "decimalScaleFactor" in raw_overrides:
+        dec_v = raw_overrides.pop("decimalScaleFactor")
+        if dec_scale is None and dec_v is not None:
+            dec_scale = int(dec_v)
+
+    key_overrides = raw_overrides or None
+    where_clauses = _normalize_where_clauses(args.where)
+    idx = GribIndex.open(input_path, skip_corrupted=args.skip_corrupted)
+
+    if where_clauses is not None:
+        matched_recs = inspect_grib(
+            input_path,
+            where=where_clauses,
+            include_keys=["msg_index"],
+            skip_corrupted=args.skip_corrupted,
+        )
+        matched_set = {int(r["msg_index"]) for r in matched_recs}
+    else:
+        matched_set = set(range(len(idx)))
+
+    modified_count = 0
+    written_count = 0
+    bytes_written = 0
+    with _atomic_open_binary(output_path) as out_fh:
+        for msg_idx in range(len(idx)):
+            if msg_idx not in matched_set:
+                if args.strict:
+                    continue
+                raw_msg = idx.raw_message_bytes(msg_idx)
+                out_fh.write(raw_msg)
+                bytes_written += len(raw_msg)
+                written_count += 1
+                continue
+
+            raw = idx.raw_message_bytes(msg_idx)
+            meta = idx.meta_one(msg_idx)
+            edition = int(meta["edition"])
+            vals = idx.decode_one(msg_idx, dtype="float64", apply_alternative_row_scan=False)
+            if edition == 2:
+                encoded = encode_grib2_message(
+                    vals,
+                    template=raw,
+                    packing=packing,
+                    bits_per_value=bpv,
+                    decimal_scale_factor=dec_scale,
+                    sub_index=idx.sub_index(msg_idx),
+                    key_overrides=key_overrides,
+                )
+            elif edition == 1:
+                encoded = encode_grib1_message(
+                    vals,
+                    template=raw,
+                    packing=packing,
+                    bits_per_value=bpv,
+                    decimal_scale_factor=dec_scale,
+                    key_overrides=key_overrides,
+                )
+            else:
+                raise ValueError(f"unsupported GRIB edition {edition}")
+            out_fh.write(encoded)
+            bytes_written += len(encoded)
+            modified_count += 1
+            written_count += 1
+    report = {
+        "total_messages": len(idx),
+        "modified_messages": modified_count,
+        "written_messages": written_count,
+        "bytes_written": bytes_written,
+        "output_file": str(output_path),
+    }
+    if args.json:
+        _write_line(json.dumps(report, indent=2))
+    elif not args.quiet:
+        _write_line(
+            f"Updated {modified_count}/{written_count} messages "
+            f"({bytes_written} bytes) -> {output_path}"
+        )
+    return 0
+
+
+def _flatten_grid_coords(gcoords: dict[str, Any], j_consec: bool = False) -> tuple[Any, Any]:
+    import numpy as np
+
+    kind = gcoords["kind"]
+    if kind == "regular_1d":
+        lats_1d = np.asarray(gcoords["latitudes"], dtype=np.float64)
+        lons_1d = np.asarray(gcoords["longitudes"], dtype=np.float64)
+        nj = int(lats_1d.size)
+        ni = int(lons_1d.size)
+        if j_consec:
+            lats = np.tile(lats_1d, ni)
+            lons = np.repeat(lons_1d, nj)
+        else:
+            lats = np.repeat(lats_1d, ni)
+            lons = np.tile(lons_1d, nj)
+        return lats, lons
+    if "latitudes" in gcoords and "longitudes" in gcoords:
+        return (
+            np.asarray(gcoords["latitudes"], dtype=np.float64).ravel(),
+            np.asarray(gcoords["longitudes"], dtype=np.float64).ravel(),
+        )
+    raise ValueError(f"get-data does not support grid kind {kind!r}")
+
+
+def _cmd_get_data(args: argparse.Namespace) -> int:
+    import math
+
+    where_clauses = _normalize_where_clauses(args.where)
+    records = inspect_grib(
+        args.path,
+        where=where_clauses,
+        limit=args.limit,
+        include_keys=["msg_index", "shortName", "typeOfLevel", "level", "dataDate", "dataTime", "step"],
+        skip_corrupted=args.skip_corrupted,
+    )
+    idx = GribIndex.open(args.path, skip_corrupted=args.skip_corrupted)
+
+    json_msgs: list[dict[str, Any]] = []
+    text_lines: list[str] = []
+    fmt_spec = f".{args.precision}g"
+
+    for rec in records:
+        msg_idx = int(rec["msg_index"])
+        gcoords = idx.grid_coordinates(msg_idx)
+        spec = idx.grid_spec(msg_idx)
+        j_consec = bool(spec.get("scanning", {}).get("j_points_are_consecutive", False))
+        lats, lons = _flatten_grid_coords(gcoords, j_consec=j_consec)
+        vals = idx.decode_one(msg_idx, dtype="float64", apply_alternative_row_scan=True).ravel()
+
+        n_pts = min(int(lats.size), int(lons.size), int(vals.size))
+        if args.point_limit is not None:
+            n_pts = min(n_pts, max(0, int(args.point_limit)))
+
+        if args.json:
+            pts_list: list[dict[str, float | None]] = []
+            for i in range(n_pts):
+                v = float(vals[i])
+                is_nan = math.isnan(v)
+                if args.skip_missing and is_nan:
+                    continue
+                pts_list.append(
+                    {
+                        "lat": float(lats[i]),
+                        "lon": float(lons[i]),
+                        "value": None if is_nan else v,
+                    }
+                )
+            json_msgs.append(
+                {
+                    "msg_index": msg_idx,
+                    "shortName": rec.get("shortName"),
+                    "typeOfLevel": rec.get("typeOfLevel"),
+                    "level": rec.get("level"),
+                    "dataDate": rec.get("dataDate"),
+                    "dataTime": rec.get("dataTime"),
+                    "step": rec.get("step"),
+                    "points": pts_list,
+                }
+            )
+        else:
+            text_lines.append(
+                f"# msg[{msg_idx}] {rec.get('shortName', '-')} "
+                f"level={rec.get('level', '-')} n={n_pts}"
+            )
+            text_lines.append("Latitude    Longitude    Value")
+            for i in range(n_pts):
+                v = float(vals[i])
+                is_nan = math.isnan(v)
+                if args.skip_missing and is_nan:
+                    continue
+                v_str = "NaN" if is_nan else format(v, fmt_spec)
+                text_lines.append(f"{float(lats[i]):9.4f}  {float(lons[i]):10.4f}  {v_str}")
+
+    if args.json:
+        _emit_output(json.dumps(json_msgs, indent=2), args.output)
+    else:
+        _emit_output("\n".join(text_lines), args.output)
+    return 0
+
+
+def _cmd_stats(args: argparse.Namespace) -> int:
+    import numpy as np
+
+    where_clauses = _normalize_where_clauses(args.where)
+    records = inspect_grib(
+        args.path,
+        where=where_clauses,
+        limit=args.limit,
+        include_keys=["msg_index", "shortName", "typeOfLevel", "level", "dataDate", "dataTime", "step"],
+        skip_corrupted=args.skip_corrupted,
+    )
+    idx = GribIndex.open(args.path, skip_corrupted=args.skip_corrupted)
+
+    stats_rows: list[dict[str, Any]] = []
+    for rec in records:
+        msg_idx = int(rec["msg_index"])
+        arr = idx.decode_one(msg_idx, dtype="float64", apply_alternative_row_scan=True)
+        finite = arr[np.isfinite(arr)]
+        n_total = int(arr.size)
+        n_finite = int(finite.size)
+        stats_rows.append(
+            {
+                "msg_index": msg_idx,
+                "shortName": rec.get("shortName"),
+                "typeOfLevel": rec.get("typeOfLevel"),
+                "level": rec.get("level"),
+                "dataDate": rec.get("dataDate"),
+                "dataTime": rec.get("dataTime"),
+                "step": rec.get("step"),
+                "count": n_total,
+                "finite_count": n_finite,
+                "nan_count": n_total - n_finite,
+                "min": float(np.min(finite)) if n_finite else None,
+                "max": float(np.max(finite)) if n_finite else None,
+                "mean": float(np.mean(finite)) if n_finite else None,
+                "std": float(np.std(finite)) if n_finite else None,
+            }
+        )
+
+    if args.json:
+        _emit_output(json.dumps(stats_rows, indent=2), args.output)
+        return 0
+
+    if not stats_rows:
+        if args.output is not None:
+            _emit_output("", args.output)
+        return 0
+
+    cols = ["msg_index", "shortName", "level", "count", "nan_count", "min", "max", "mean", "std"]
+    str_rows: list[list[str]] = []
+    widths = {c: len(c) for c in cols}
+    for r in stats_rows:
+        row: list[str] = []
+        for c in cols:
+            v = r[c]
+            if v is None:
+                s = "-"
+            elif isinstance(v, float):
+                s = f"{v:.6g}"
+            else:
+                s = str(v)
+            row.append(s)
+            if len(s) > widths[c]:
+                widths[c] = len(s)
+        str_rows.append(row)
+
+    header = "  ".join(c.ljust(widths[c]) for c in cols)
+    lines = [header, "-" * len(header)]
+    for row in str_rows:
+        lines.append("  ".join(cell.ljust(widths[c]) for c, cell in zip(cols, row)))
+    _emit_output("\n".join(lines), args.output)
+    return 0
+
+
+def _pick_netcdf_engine(requested: str | None) -> str:
+    if requested is not None:
+        return requested
+    for mod_name, eng_name in (("netCDF4", "netcdf4"), ("h5netcdf", "h5netcdf"), ("scipy", "scipy")):
+        if importlib.util.find_spec(mod_name) is not None:
+            return eng_name
+    raise RuntimeError(
+        "to-netcdf requires a NetCDF backend (install 'netCDF4', 'h5netcdf', or 'scipy')"
+    )
+
+
+def _try_extract_simple_fbk(clauses: Sequence[str] | None) -> dict[str, Any] | None:
+    if not clauses:
+        return {}
+    fbk: dict[str, Any] = {}
+    for c in clauses:
+        if "||" in c or "&&" in c or "!=" in c or "<" in c or ">" in c or "defined(" in c:
+            return None
+        if "==" not in c:
+            return None
+        left, right = c.split("==", 1)
+        key = left.strip()
+        val_raw = right.strip()
+        if not key or key in fbk:
+            return None
+        fbk[key] = _parse_typed_value(val_raw)
+    return fbk
+
+
+def _cmd_to_netcdf(args: argparse.Namespace) -> int:
+    if args.output is not None:
+        output_path = args.output
+    elif args.output_path is not None:
+        output_path = args.output_path
+    else:
+        raise ValueError("to-netcdf requires <output> or -o/--output")
+
+    try:
+        import xarray as xr
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("to-netcdf requires xarray to be installed") from exc
+
+    engine = _pick_netcdf_engine(args.engine)
+    where_clauses = _normalize_where_clauses(args.where)
+    simple_fbk = _try_extract_simple_fbk(where_clauses)
+
+    target = Path(output_path)
+    parent = target.parent if str(target.parent) else Path(".")
+    parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.tmp.", suffix=".nc", dir=str(parent))
+    os.close(fd)
+
+    tmp_grib_dir: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        if simple_fbk is not None:
+            ds = xr.open_dataset(
+                args.input_path,
+                engine="gribx",
+                backend_kwargs={"filter_by_keys": simple_fbk} if simple_fbk else None,
+            )
+        else:
+            tmp_grib_dir = tempfile.TemporaryDirectory(prefix="gribx_nc_")
+            filtered_grib = os.path.join(tmp_grib_dir.name, "filtered.grib2")
+            rep = filter_grib(args.input_path, where=where_clauses, output=filtered_grib)
+            if rep["written_messages"] == 0:
+                raise ValueError("no GRIB messages matched -w filter")
+            ds = xr.open_dataset(filtered_grib, engine="gribx")
+
+        try:
+            encoding: dict[str, dict[str, Any]] | None = None
+            if args.compression is not None and engine in ("netcdf4", "h5netcdf"):
+                encoding = {
+                    str(v): {"zlib": True, "complevel": int(args.compression)}
+                    for v in ds.data_vars
+                }
+            ds.to_netcdf(tmp_name, engine=engine, encoding=encoding)
+            var_names = [str(v) for v in ds.data_vars]
+        finally:
+            ds.close()
+
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    finally:
+        if tmp_grib_dir is not None:
+            tmp_grib_dir.cleanup()
+
+    bytes_written = target.stat().st_size
+    report = {
+        "input_path": str(args.input_path),
+        "output_path": str(target),
+        "engine": engine,
+        "variables": var_names,
+        "bytes_written": bytes_written,
+    }
+    if args.json:
+        _write_line(json.dumps(report, indent=2))
+    elif not args.quiet:
+        _write_line(
+            f"Converted {args.input_path} -> {target} ({bytes_written} bytes, engine={engine}, vars={len(var_names)})"
+        )
+    return 0
+
+
 def _cmd_validate(args: argparse.Namespace) -> int:
     target = args.paths[0] if len(args.paths) == 1 else args.paths
     result = check_grib(target, strict=args.strict, workers=args.workers)
@@ -282,7 +979,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gribx",
-        description="Pure-Rust GRIB1/GRIB2 inspection, filtering, repacking, and comparison CLI.",
+        description="Pure-Rust GRIB1/GRIB2 inspection, filtering, repacking, nearest-point, and comparison CLI.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -368,6 +1065,85 @@ def build_parser() -> argparse.ArgumentParser:
     p_repack.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
     p_repack.add_argument("--json", action="store_true", help="Emit JSON report.")
     p_repack.set_defaults(func=_cmd_repack)
+
+    # nearest
+    p_near = sub.add_parser(
+        "nearest",
+        help="Find k nearest grid points to (lat, lon) using partial-range decoding.",
+    )
+    p_near.add_argument("path", help="Input GRIB file path.")
+    p_near.add_argument("--lat", type=float, required=True, help="Query latitude in degrees.")
+    p_near.add_argument("--lon", type=float, required=True, help="Query longitude in degrees.")
+    p_near.add_argument("-k", "--npoints", dest="k", type=int, default=1, help="Number of nearest points.")
+    p_near.add_argument("--lsm", default=None, help="Optional land-sea mask GRIB file path.")
+    p_near.add_argument("--lsm-self", action="store_true", help="Treat target field (>= 0.5) as LSM.")
+    p_near.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
+    p_near.add_argument("--index", type=int, default=None, help="Explicit 0-based message index.")
+    p_near.add_argument("-n", "--limit", type=int, default=None, help="Maximum messages to query.")
+    p_near.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
+    p_near.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
+    p_near.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_near.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    p_near.set_defaults(func=_cmd_nearest)
+
+    # count
+    p_count = sub.add_parser("count", help="Count matching GRIB messages.")
+    p_count.add_argument("paths", nargs="+", help="Input GRIB file path(s).")
+    p_count.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
+    p_count.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
+    p_count.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
+    p_count.add_argument("--json", action="store_true", help="Emit JSON report.")
+    p_count.set_defaults(func=_cmd_count)
+
+    # set
+    p_set = sub.add_parser("set", help="Set GRIB header/template keys via key_overrides.")
+    p_set.add_argument("paths", nargs="+", help="Input GRIB path (and output path if -o is omitted).")
+    p_set.add_argument("-o", "--output", default=None, help="Output GRIB file path (written atomically).")
+    p_set.add_argument("-s", "--set", action="append", default=[], help="Key override key=value.")
+    p_set.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
+    p_set.add_argument("-S", "--strict", action="store_true", help="Only write messages matching -w.")
+    p_set.add_argument("--packing", default=None, help="Target packingType.")
+    p_set.add_argument("--bits-per-value", type=int, default=None, help="Target bitsPerValue.")
+    p_set.add_argument("--decimal-scale", type=int, default=None, help="Target decimalScaleFactor.")
+    p_set.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
+    p_set.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
+    p_set.add_argument("--json", action="store_true", help="Emit JSON report.")
+    p_set.set_defaults(func=_cmd_set)
+
+    # get-data
+    p_data = sub.add_parser("get-data", help="Print (lat, lon, value) grid points.")
+    p_data.add_argument("path", help="Input GRIB file path.")
+    p_data.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
+    p_data.add_argument("-n", "--limit", type=int, default=None, help="Maximum messages to output.")
+    p_data.add_argument("--point-limit", type=int, default=None, help="Maximum points per message.")
+    p_data.add_argument("--skip-missing", action="store_true", help="Omit missing/NaN grid points.")
+    p_data.add_argument("--precision", type=int, default=6, help="Significant digits for value formatting.")
+    p_data.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
+    p_data.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
+    p_data.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_data.set_defaults(func=_cmd_get_data)
+
+    # stats
+    p_stats = sub.add_parser("stats", help="Compute summary statistics per matching message.")
+    p_stats.add_argument("path", help="Input GRIB file path.")
+    p_stats.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
+    p_stats.add_argument("-n", "--limit", type=int, default=None, help="Maximum messages to summarize.")
+    p_stats.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
+    p_stats.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
+    p_stats.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_stats.set_defaults(func=_cmd_stats)
+
+    # to-netcdf
+    p_nc = sub.add_parser("to-netcdf", help="Convert a GRIB file to NetCDF (requires xarray + NetCDF backend).")
+    p_nc.add_argument("input_path", help="Input GRIB file path.")
+    p_nc.add_argument("output_path", nargs="?", default=None, help="Output NetCDF file path.")
+    p_nc.add_argument("-o", "--output", default=None, help="Explicit output NetCDF path (written atomically).")
+    p_nc.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
+    p_nc.add_argument("--engine", default=None, choices=["netcdf4", "h5netcdf", "scipy"], help="NetCDF backend.")
+    p_nc.add_argument("--compression", type=int, default=None, help="Zlib compression level (0-9).")
+    p_nc.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
+    p_nc.add_argument("--json", action="store_true", help="Emit JSON report.")
+    p_nc.set_defaults(func=_cmd_to_netcdf)
 
     # validate
     p_val = sub.add_parser(

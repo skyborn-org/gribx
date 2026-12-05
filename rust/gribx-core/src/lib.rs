@@ -13,6 +13,7 @@ pub mod healpix;
 pub mod j2k;
 pub mod local_sec2;
 pub mod mars;
+pub mod nearest;
 pub mod pdt_ext;
 pub mod polytope;
 pub mod projections;
@@ -27,9 +28,10 @@ pub use decode::{
     decode_grib_ranges, decode_grib_ranges_arrow, decode_grib_ranges_compact, decode_submessage,
     decode_submessage_arrow, decode_submessage_compact, decode_submessage_sliced_payload,
     decode_submessage_sliced_payload_with_bitmap, index_jump_info_entries, jump_decode_from_source,
-    msb_bitmap_to_lsb, plan_submessage_byte_ranges, ArrowDecodeResult, BitmapJumpIndex,
-    CcsdsRsiIndex, CompactDecodeResult, CompactDtype, CompactValues, ComplexGroupIndex,
-    DecodeOptions, JumpInfo, JumpInfoKind, JumpPlan, RangeSpec, SubmessageByteRange,
+    logical_to_physical_ranges, msb_bitmap_to_lsb, plan_submessage_byte_ranges, ArrowDecodeResult,
+    BitmapJumpIndex, CcsdsRsiIndex, CompactDecodeResult, CompactDtype, CompactValues,
+    ComplexGroupIndex, DecodeOptions, JumpInfo, JumpInfoKind, JumpPlan, RangeSpec,
+    SubmessageByteRange,
 };
 pub use encode::{
     append_ccsds_sections_5_6_7, append_ccsds_sections_5_6_7_with_jump_info,
@@ -73,6 +75,11 @@ pub use healpix::{
 };
 pub use local_sec2::{parse_grib1_local, parse_grib2_section2, LocalSectionInfo};
 pub use mars::{expand_mars_date_range, match_scalar_parts, parse_mars_value};
+pub use nearest::{
+    find_nearest_candidates, haversine_distance_km, initial_bearing_deg, nearest_points,
+    nearest_points_with_stats, wrap_dlon_deg, LsmConstraint, NearestCandidate, NearestDecodeStats,
+    NearestPoint, WMO_EARTH_RADIUS_KM,
+};
 pub use pdt_ext::{
     build_extended_section4, encode_dual_surface_layer, encode_scaled_i32,
     parse_grib2_satellite_pdt, parse_specialized_pdt, AerosolOpticalPdtInfo, CategoricalPdtInfo,
