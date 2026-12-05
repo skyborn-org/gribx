@@ -10,8 +10,8 @@ pub const GRIB2_HEALPIX_TEMPLATE: u16 = 150;
 /// Length in bytes of a GRIB2 Section 3 with Template 3.150.
 pub const GRIB2_HEALPIX_SECTION3_LEN: usize = 42;
 
-const JRLL: [i64; 12] = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4];
-const JPLL: [i64; 12] = [1, 3, 5, 7, 0, 2, 4, 6, 1, 3, 5, 7];
+pub(crate) const JRLL: [i64; 12] = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4];
+pub(crate) const JPLL: [i64; 12] = [1, 3, 5, 7, 0, 2, 4, 6, 1, 3, 5, 7];
 
 /// Parameters extracted from or encoded into GRIB2 Grid Definition Template 3.150 (HEALPix).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -144,7 +144,7 @@ fn compact_even_bits(mut x: u64) -> i64 {
 }
 
 #[inline(always)]
-fn wrap_lon_360(mut lon: f64) -> f64 {
+pub(crate) fn wrap_lon_360(mut lon: f64) -> f64 {
     if lon < 0.0 {
         lon += 360.0;
     }
@@ -159,7 +159,7 @@ fn wrap_lon_360(mut lon: f64) -> f64 {
 }
 
 /// Precompute per-ring `(lat_deg, dlon_deg)` for rings `jr = 1..=(4*nside - 1)`.
-fn build_ring_table(nside: u64, fact1: f64, fact2: f64) -> Vec<(f64, f64)> {
+pub(crate) fn build_ring_table(nside: u64, fact1: f64, fact2: f64) -> Vec<(f64, f64)> {
     let n_rings = (4 * nside - 1) as usize;
     let mut table = vec![(0.0_f64, 0.0_f64); n_rings];
     let dlon_eq = 90.0 / (nside as f64);
@@ -182,6 +182,49 @@ fn build_ring_table(nside: u64, fact1: f64, fact2: f64) -> Vec<(f64, f64)> {
         }
     }
     table
+}
+
+/// Compute `(lat_deg, lon_deg)` for a single nested-order HEALPix pixel `(face, ix, iy)`.
+#[inline]
+pub(crate) fn nested_ix_iy_latlon(
+    nside_i64: i64,
+    face: usize,
+    ix: i64,
+    iy: i64,
+    ring_table: &[(f64, f64)],
+    lon_offset: f64,
+    zero_offset: bool,
+) -> (f64, f64) {
+    let jr_base = JRLL[face] * nside_i64 - 1;
+    let jpll_face = JPLL[face];
+    let jr = jr_base - ix - iy;
+    let (lat_deg, dlon) = ring_table[(jr - 1) as usize];
+    let (nr, kshift) = if jr < nside_i64 {
+        (jr, 0i64)
+    } else if jr > 3 * nside_i64 {
+        (4 * nside_i64 - jr, 0i64)
+    } else {
+        (nside_i64, (jr - nside_i64) & 1)
+    };
+    let mut jp = (jpll_face * nr + ix - iy + 1 + kshift) >> 1;
+    let n4 = 4 * nr;
+    if jp > n4 {
+        jp -= n4;
+    }
+    if jp < 1 {
+        jp += n4;
+    }
+    let base_lon = ((jp as f64) - ((kshift + 1) as f64) * 0.5) * dlon;
+    let lon_deg = if zero_offset {
+        if base_lon >= 360.0 {
+            0.0
+        } else {
+            base_lon
+        }
+    } else {
+        wrap_lon_360(base_lon + lon_offset)
+    };
+    (lat_deg, lon_deg)
 }
 
 /// Generate HEALPix pixel-center `(latitudes_deg, longitudes_deg)` in ring or nested ordering.

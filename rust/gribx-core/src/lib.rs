@@ -14,6 +14,7 @@ pub mod j2k;
 pub mod local_sec2;
 pub mod mars;
 pub mod pdt_ext;
+pub mod polytope;
 pub mod projections;
 pub mod remote_index;
 pub mod validate;
@@ -75,6 +76,11 @@ pub use pdt_ext::{
     PostProcessedPdtInfo, QuantilePdtInfo, ReforecastPdtInfo, SatellitePdtInfo, SpecializedPdtInfo,
     SpectralBandInfo, TilePdtInfo, WavePeriodRangePdtInfo, WaveSpectraPdtInfo,
     WavelengthIntervalSpec,
+};
+pub use polytope::{
+    coalesce_range_specs, decode_grouped_ranges_f32, decode_grouped_ranges_f64,
+    nearest_point_index, plan_bbox_ranges, plan_polygon_ranges, validate_grid_hash, GeoPolygon,
+    PoleMode, PolygonPlan,
 };
 pub use projections::{
     build_projection_section3, parse_projection_section3, parse_uuid_hex, projection_latlons,
