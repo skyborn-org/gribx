@@ -9,7 +9,7 @@ import math
 import os
 import sys
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -1087,91 +1087,141 @@ def _build_messages_for_var(
     else:
         default_total_number = None
 
-    # Pre-cache 1D header coordinate arrays
-    header_coord_arrays: dict[str, np.ndarray] = {}
-    for d in header_dims:
-        if d in da.coords:
-            header_coord_arrays[d] = np.asarray(da.coords[d].values)
-        else:
-            header_coord_arrays[d] = np.arange(da.sizes[d], dtype=np.int64)
-
+    # Pre-cache 1D header coordinate values and pre-apply invariant metadata once.
     step_units_hint = da.coords[step_coord].attrs.get("units") if step_coord else None
     step_type_default = str(meta_base.get("stepType", "instant"))
+    is_stat_step = step_type_default in _STAT_STEP_TYPES
 
+    time_ax = header_dims.index(time_coord) if (time_coord is not None and time_coord in header_dims) else None
+    step_ax = header_dims.index(step_coord) if (step_coord is not None and step_coord in header_dims) else None
+    number_ax = header_dims.index(number_coord) if (number_coord is not None and number_coord in header_dims) else None
+    level_ax = header_dims.index(level_coord) if (level_coord is not None and level_coord in header_dims) else None
+
+    if time_ax is not None:
+        raw_t = (
+            np.asarray(da.coords[time_coord].values)
+            if time_coord in da.coords
+            else np.arange(da.sizes[time_coord], dtype=np.int64)
+        )
+        time_pairs = [
+            (dt.year * 10000 + dt.month * 100 + dt.day, dt.hour * 100 + dt.minute)
+            for dt in (_to_datetime(v) for v in raw_t)
+        ]
+    else:
+        time_pairs = []
+        if scalar_time is not None:
+            meta_base["dataDate"] = scalar_time.year * 10000 + scalar_time.month * 100 + scalar_time.day
+            meta_base["dataTime"] = scalar_time.hour * 100 + scalar_time.minute
+
+    if step_ax is not None:
+        raw_s = (
+            np.asarray(da.coords[step_coord].values)
+            if step_coord in da.coords
+            else np.arange(da.sizes[step_coord], dtype=np.int64)
+        )
+        step_pairs = [_to_step_units_and_value(v, step_units_hint) for v in raw_s]
+    else:
+        step_pairs = []
+        if scalar_step is not None:
+            su, sv = scalar_step
+            meta_base["stepUnits"] = su
+            if is_stat_step:
+                meta_base.setdefault("startStep", 0)
+                meta_base["endStep"] = sv
+            else:
+                meta_base["startStep"] = sv
+                meta_base["endStep"] = sv
+        elif not has_template:
+            meta_base.setdefault("stepUnits", 1)
+            meta_base.setdefault("startStep", 0)
+            meta_base.setdefault("endStep", 0)
+
+    if number_ax is not None:
+        raw_n = (
+            np.asarray(da.coords[number_coord].values)
+            if number_coord in da.coords
+            else np.arange(da.sizes[number_coord], dtype=np.int64)
+        )
+        number_vals = [int(v) for v in raw_n]
+        if default_total_number is not None:
+            meta_base.setdefault("totalNumber", default_total_number)
+            meta_base.setdefault("dataType", "pf")
+    else:
+        number_vals = []
+        if scalar_number is not None:
+            meta_base["number"] = scalar_number
+        if "number" in meta_base and default_total_number is not None:
+            meta_base.setdefault("totalNumber", default_total_number)
+            meta_base.setdefault("dataType", "pf")
+
+    if level_ax is not None:
+        raw_l = (
+            np.asarray(da.coords[level_coord].values)
+            if level_coord in da.coords
+            else np.arange(da.sizes[level_coord], dtype=np.int64)
+        )
+        level_vals = [_normalize_value(v) for v in raw_l]
+    else:
+        level_vals = []
+        if scalar_level is not None:
+            meta_base["level"] = scalar_level
+        elif not has_template:
+            meta_base.setdefault("level", 0)
+
+    pop_start_step = False
+    pop_end_step = False
+    post_overrides: dict[str, Any] = {}
+    if grib_keys:
+        if "stepRange" in grib_keys:
+            if "startStep" not in grib_keys and "forecastTime" not in grib_keys:
+                meta_base.pop("startStep", None)
+                meta_base.pop("forecastTime", None)
+                pop_start_step = True
+            if "endStep" not in grib_keys:
+                meta_base.pop("endStep", None)
+                pop_end_step = True
+        meta_base.update(grib_keys)
+        if time_ax is not None or step_ax is not None or number_ax is not None or level_ax is not None:
+            post_overrides = {k: v for k, v in grib_keys.items() if k not in _PACKING_META_KEYS}
+    for key in _PACKING_META_KEYS:
+        meta_base.pop(key, None)
+
+    has_default_start_step = "startStep" in meta_base
     messages: list[
         tuple[np.ndarray, dict[str, Any], str | None, int | None, int | None, int, bytes | None, int]
     ] = []
-    index_ranges = [range(da.sizes[d]) for d in header_dims]
-    index_tuples = list(itertools.product(*index_ranges)) if header_dims else [()]
+    index_iter: Iterable[tuple[int, ...]] = (
+        itertools.product(*(range(da.sizes[d]) for d in header_dims)) if header_dims else ((),)
+    )
 
-    for idx_tuple in index_tuples:
+    for idx_tuple in index_iter:
         msg_meta = dict(meta_base)
-        coord_pos = dict(zip(header_dims, idx_tuple))
 
-        # Time
-        if time_coord is not None and time_coord in coord_pos:
-            dt = _to_datetime(header_coord_arrays[time_coord][coord_pos[time_coord]])
-            msg_meta["dataDate"] = dt.year * 10000 + dt.month * 100 + dt.day
-            msg_meta["dataTime"] = dt.hour * 100 + dt.minute
-        elif scalar_time is not None:
-            msg_meta["dataDate"] = scalar_time.year * 10000 + scalar_time.month * 100 + scalar_time.day
-            msg_meta["dataTime"] = scalar_time.hour * 100 + scalar_time.minute
+        if time_ax is not None:
+            d_date, d_time = time_pairs[idx_tuple[time_ax]]
+            msg_meta["dataDate"] = d_date
+            msg_meta["dataTime"] = d_time
 
-        # Step
-        if step_coord is not None and step_coord in coord_pos:
-            su, sv = _to_step_units_and_value(
-                header_coord_arrays[step_coord][coord_pos[step_coord]],
-                step_units_hint,
-            )
+        if step_ax is not None:
+            su, sv = step_pairs[idx_tuple[step_ax]]
             msg_meta["stepUnits"] = su
-            if step_type_default in _STAT_STEP_TYPES:
-                msg_meta.setdefault("startStep", 0)
+            if not pop_start_step:
+                if is_stat_step:
+                    if not has_default_start_step:
+                        msg_meta["startStep"] = 0
+                else:
+                    msg_meta["startStep"] = sv
+            if not pop_end_step:
                 msg_meta["endStep"] = sv
-            else:
-                msg_meta["startStep"] = sv
-                msg_meta["endStep"] = sv
-        elif scalar_step is not None:
-            su, sv = scalar_step
-            msg_meta["stepUnits"] = su
-            if step_type_default in _STAT_STEP_TYPES:
-                msg_meta.setdefault("startStep", 0)
-                msg_meta["endStep"] = sv
-            else:
-                msg_meta["startStep"] = sv
-                msg_meta["endStep"] = sv
-        elif not has_template:
-            msg_meta.setdefault("stepUnits", 1)
-            msg_meta.setdefault("startStep", 0)
-            msg_meta.setdefault("endStep", 0)
 
-        # Ensemble member
-        if number_coord is not None and number_coord in coord_pos:
-            msg_meta["number"] = int(header_coord_arrays[number_coord][coord_pos[number_coord]])
-        elif scalar_number is not None:
-            msg_meta["number"] = scalar_number
-        if "number" in msg_meta and default_total_number is not None:
-            msg_meta.setdefault("totalNumber", default_total_number)
-            msg_meta.setdefault("dataType", "pf")
+        if number_ax is not None:
+            msg_meta["number"] = number_vals[idx_tuple[number_ax]]
 
-        # Vertical level
-        if level_coord is not None and level_coord in coord_pos:
-            msg_meta["level"] = _normalize_value(header_coord_arrays[level_coord][coord_pos[level_coord]])
-        elif scalar_level is not None:
-            msg_meta["level"] = scalar_level
-        elif not has_template:
-            msg_meta.setdefault("level", 0)
+        if level_ax is not None:
+            msg_meta["level"] = level_vals[idx_tuple[level_ax]]
 
-        # Explicit grib_keys win over inferred coordinate values
-        if grib_keys:
-            if "stepRange" in grib_keys:
-                if "startStep" not in grib_keys and "forecastTime" not in grib_keys:
-                    msg_meta.pop("startStep", None)
-                    msg_meta.pop("forecastTime", None)
-                if "endStep" not in grib_keys:
-                    msg_meta.pop("endStep", None)
-            msg_meta.update(grib_keys)
-        for key in _PACKING_META_KEYS:
-            msg_meta.pop(key, None)
+        if post_overrides:
+            msg_meta.update(post_overrides)
 
         slice_arr = arr_np[idx_tuple] if idx_tuple else arr_np
         values_1d = (

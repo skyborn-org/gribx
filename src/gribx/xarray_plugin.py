@@ -626,8 +626,9 @@ def open_datasets(
     )
 
     raw_datasets: list[xr.Dataset] = []
-    for param_id in sorted(root_index.get("paramId", [])):
-        param_index = root_index.subindex(paramId=param_id)
+    for param_id, param_index in sorted(
+        root_index.partition_by("paramId"), key=lambda item: item[0]
+    ):
         param_bk = bk.copy()
         param_fbk = dict(base_fbk)
         param_fbk["paramId"] = param_id

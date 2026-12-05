@@ -3,6 +3,7 @@ native sparse HEALPix/reduced_gg slicing, and bounded-memory streaming iteration
 
 from __future__ import annotations
 
+import bisect
 import datetime as _dt
 import glob as _glob
 import os as _os
@@ -175,6 +176,9 @@ def _check_grid_hash(
         expected_norm = expected_hash.strip().lower()
     else:
         expected_norm = None
+
+    if expected_norm is None and not lock_first:
+        return None
 
     for idx in msg_indices:
         actual = grib_index.grid_hash(idx).strip().lower()
@@ -387,8 +391,9 @@ def _extract_polygon_single(
                 missing_value=float(missing_value),
                 apply_alternative_row_scan=alt_scan,
             )
-            if len(matched_sorted) == expected_fields and matched_sorted == sorted(
-                matched, key=lambda item: item[0]
+            if len(matched_sorted) == expected_fields and all(
+                matched_sorted[i - 1][0] <= matched_sorted[i][0]
+                for i in range(1, len(matched_sorted))
             ):
                 out_arr = extracted.reshape(header_shape + (n_pts,))
             else:
@@ -653,6 +658,13 @@ def extract_trajectory(
     for file_idx, (src_label, src_item) in enumerate(sources):
         if isinstance(src_item, GribIndex):
             gidx = src_item
+        elif isinstance(src_item, str) and fbk:
+            gidx = GribIndex.open(
+                src_item,
+                prefer_local=prefer_local,
+                definitions_path=defs_list,
+                filter_by_keys=fbk,
+            )
         else:
             gidx = _open_lightweight_grib_index(
                 src_item,
@@ -660,15 +672,6 @@ def extract_trajectory(
                 definitions_path=defs_list,
                 read_pv=False,
             )
-            if fbk:
-                # Filter via GribIndex.open(..., filter_by_keys=...) when path is given
-                if isinstance(src_item, str):
-                    gidx = GribIndex.open(
-                        src_item,
-                        prefer_local=prefer_local,
-                        definitions_path=defs_list,
-                        filter_by_keys=fbk,
-                    )
         metas = gidx.metadata()
         matched_entries: list[tuple[int, dict[str, Any], int | None, float | None]] = []
         matched_ids: list[int] = []
@@ -711,42 +714,61 @@ def extract_trajectory(
         vn: [None] * n_obs for vn in var_names_seen
     }
 
-    # Build lookup index per (file_idx, shortName)
+    # Single pass to group candidate messages per shortName
+    candidates_by_var: dict[str, list[tuple[int, int, int | None, float | None]]] = {}
+    for f_idx, (_, _, entries) in enumerate(file_records):
+        for m_idx, meta, v_ep, lv_f in entries:
+            candidates_by_var.setdefault(str(meta.get("shortName", "var")), []).append(
+                (f_idx, m_idx, v_ep, lv_f)
+            )
+
     for vn in var_names_seen:
-        candidates: list[tuple[int, int, int | None, float | None, int]] = []
-        for f_idx, (_, _, entries) in enumerate(file_records):
-            for m_idx, meta, v_ep, lv_f in entries:
-                if str(meta.get("shortName", "var")) == vn:
-                    candidates.append((f_idx, m_idx, v_ep, lv_f, int(meta.get("msgOffset", m_idx))))
+        candidates = candidates_by_var.get(vn)
         if not candidates:
             continue
 
+        by_epoch: dict[int, list[tuple[int, int, int, float | None]]] = {}
+        for ord_i, (f_idx, m_idx, v_ep, lv_f) in enumerate(candidates):
+            if v_ep is not None:
+                by_epoch.setdefault(v_ep, []).append((ord_i, f_idx, m_idx, lv_f))
+        sorted_epochs = sorted(by_epoch) if (tol_sec is not None and by_epoch) else []
+
+        target_list = var_wp_target[vn]
         for w in range(n_obs):
             t_req = q_epochs[w] if q_epochs is not None else None
             l_req = q_levels_f[w] if q_levels_f is not None else None
-            best_cand: tuple[int, int, int] | None = None
-            best_dt = 1 << 60
-            for f_idx, m_idx, v_ep, lv_f, m_off in candidates:
-                if l_req is not None:
-                    if lv_f is None or abs(lv_f - l_req) > 1.0e-6:
-                        continue
-                if t_req is not None and t_req >= 0:
-                    if v_ep is None:
-                        continue
-                    dt = abs(v_ep - t_req)
-                    if tol_sec is None:
-                        if dt != 0:
-                            continue
-                    elif dt > tol_sec:
-                        continue
-                    if dt < best_dt:
-                        best_dt = dt
-                        best_cand = (f_idx, m_idx, m_off)
+            if t_req is not None and t_req >= 0:
+                if tol_sec is None:
+                    for _, f_idx, m_idx, lv_f in by_epoch.get(t_req, ()):
+                        if l_req is None or (lv_f is not None and abs(lv_f - l_req) <= 1.0e-6):
+                            target_list[w] = (f_idx, m_idx)
+                            break
                 else:
-                    best_cand = (f_idx, m_idx, m_off)
-                    break
-            if best_cand is not None:
-                var_wp_target[vn][w] = (best_cand[0], best_cand[1])
+                    lo_i = bisect.bisect_left(sorted_epochs, t_req - tol_sec)
+                    hi_i = bisect.bisect_right(sorted_epochs, t_req + tol_sec)
+                    best_pair: tuple[int, int] | None = None
+                    best_dt = 1 << 60
+                    best_ord = 1 << 60
+                    for e_pos in range(lo_i, hi_i):
+                        ep = sorted_epochs[e_pos]
+                        dt = abs(ep - t_req)
+                        if dt > best_dt:
+                            continue
+                        for ord_i, f_idx, m_idx, lv_f in by_epoch[ep]:
+                            if l_req is not None and (lv_f is None or abs(lv_f - l_req) > 1.0e-6):
+                                continue
+                            if dt < best_dt or ord_i < best_ord:
+                                best_dt = dt
+                                best_ord = ord_i
+                                best_pair = (f_idx, m_idx)
+                            break
+                    if best_pair is not None:
+                        target_list[w] = best_pair
+            else:
+                for f_idx, m_idx, _, lv_f in candidates:
+                    if l_req is None or (lv_f is not None and abs(lv_f - l_req) <= 1.0e-6):
+                        target_list[w] = (f_idx, m_idx)
+                        break
 
     # Plan spatial ranges per (file_idx, msg_idx) grouped across all variables & waypoints!
     # Cache waypoint spatial plans by (md5GridSection, waypoint_idx) so multiple vars/times on the same grid reuse it.
@@ -824,7 +846,8 @@ def extract_trajectory(
     wp_values: dict[tuple[str, int], np.ndarray] = {}
 
     for f_idx in sorted(per_file_msgs):
-        _, gidx, _ = file_records[f_idx]
+        _, gidx, entries = file_records[f_idx]
+        meta_by_msg = {m_i: meta for m_i, meta, _, _ in entries}
         msg_map = per_file_msgs[f_idx]
         # Order messages within file by msgOffset ascending
         ordered_msgs = sorted(msg_map.keys(), key=lambda m: gidx.msg_offset(m))
@@ -838,7 +861,7 @@ def extract_trajectory(
             coalesced = _coalesce_range_tuples(combined_ranges)
             req_ranges.append(coalesced)
             req_expanded_pts.append(_expand_range_tuples(coalesced))
-            m_meta = gidx.meta_one(m_idx)
+            m_meta = meta_by_msg[m_idx]
             alt_flags.append(
                 bool(m_meta.get("alternativeRowScanning", 0))
                 and not bool(m_meta.get("PLPresent", 0))

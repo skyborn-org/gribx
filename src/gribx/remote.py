@@ -253,6 +253,36 @@ def _probe_content_length_sync(
     return None
 
 
+_FETCHER_SPEC_CACHE: dict[Any, tuple[bool, bool, bool, bool, int]] = {}
+
+
+def _analyze_fetcher(fetcher: Any) -> tuple[bool, bool, bool, bool, int]:
+    try:
+        cached = _FETCHER_SPEC_CACHE.get(fetcher)
+        if cached is not None:
+            return cached
+        hashable = True
+    except TypeError:
+        hashable = False
+
+    params = inspect.signature(fetcher).parameters
+    has_headers = "headers" in params
+    has_timeout = "timeout" in params
+    has_byte_range = "byte_range" in params
+    has_range_header = "range_header" in params
+    pos_count = sum(
+        1
+        for p in params.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    spec = (has_headers, has_timeout, has_byte_range, has_range_header, pos_count)
+    if hashable:
+        if len(_FETCHER_SPEC_CACHE) >= 256:
+            _FETCHER_SPEC_CACHE.clear()
+        _FETCHER_SPEC_CACHE[fetcher] = spec
+    return spec
+
+
 def _invoke_sync_fetcher(
     fetcher: Callable[..., Any],
     url: str,
@@ -262,37 +292,31 @@ def _invoke_sync_fetcher(
     read_timeout: float,
 ) -> bytes:
     resolved = resolve_remote_url(url)
-    sig = inspect.signature(fetcher)
-    params = sig.parameters
+    has_headers, has_timeout, has_byte_range, has_range_header, pos_count = _analyze_fetcher(fetcher)
     headers = (
         {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"}
         if byte_range is not None
         else None
     )
     kwargs: dict[str, Any] = {}
-    if "headers" in params:
+    if has_headers:
         kwargs["headers"] = headers
-    if "timeout" in params:
+    if has_timeout:
         kwargs["timeout"] = _effective_timeout(connect_timeout, read_timeout)
-    if "byte_range" in params:
+    if has_byte_range:
         kwargs["byte_range"] = byte_range
         return bytes(fetcher(resolved, **kwargs))
-    if "range_header" in params:
+    if has_range_header:
         kwargs["range_header"] = headers["Range"] if headers else None
         return bytes(fetcher(resolved, **kwargs))
-    if "headers" in params:
+    if has_headers:
         return bytes(fetcher(resolved, **kwargs))
 
-    pos_params = [
-        p
-        for p in params.values()
-        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    if len(pos_params) >= 3:
+    if pos_count >= 3:
         if byte_range is None:
             return bytes(fetcher(resolved, None, None, **kwargs))
         return bytes(fetcher(resolved, byte_range[0], byte_range[1], **kwargs))
-    if len(pos_params) == 2:
+    if pos_count == 2:
         return bytes(fetcher(resolved, byte_range, **kwargs))
     if byte_range is not None:
         raise TypeError("custom fetcher must accept a byte_range/headers/start+end argument for Range pulls")
@@ -309,38 +333,32 @@ async def _invoke_async_fetcher(
 ) -> bytes:
     if inspect.iscoroutinefunction(fetcher):
         resolved = resolve_remote_url(url)
-        sig = inspect.signature(fetcher)
-        params = sig.parameters
+        has_headers, has_timeout, has_byte_range, _, pos_count = _analyze_fetcher(fetcher)
         headers = (
             {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"}
             if byte_range is not None
             else None
         )
         kwargs: dict[str, Any] = {}
-        if "headers" in params:
+        if has_headers:
             kwargs["headers"] = headers
-        if "timeout" in params:
+        if has_timeout:
             kwargs["timeout"] = _effective_timeout(connect_timeout, read_timeout)
-        if "byte_range" in params:
+        if has_byte_range:
             kwargs["byte_range"] = byte_range
             res = await fetcher(resolved, **kwargs)
             return bytes(res)
-        if "headers" in params:
+        if has_headers:
             res = await fetcher(resolved, **kwargs)
             return bytes(res)
-        pos_params = [
-            p
-            for p in params.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        if len(pos_params) >= 3:
+        if pos_count >= 3:
             res = await (
                 fetcher(resolved, None, None, **kwargs)
                 if byte_range is None
                 else fetcher(resolved, byte_range[0], byte_range[1], **kwargs)
             )
             return bytes(res)
-        if len(pos_params) == 2:
+        if pos_count == 2:
             res = await fetcher(resolved, byte_range, **kwargs)
             return bytes(res)
         res = await fetcher(resolved, **kwargs)
@@ -359,61 +377,98 @@ async def _invoke_async_fetcher(
     return bytes(res_or_coro)
 
 
-def _match_entry(entry: Mapping[str, Any], filter_by_keys: Mapping[str, Any] | None) -> bool:
+def _compile_entry_matcher(
+    filter_by_keys: Mapping[str, Any] | None,
+) -> Callable[[Mapping[str, Any]], bool]:
     if not filter_by_keys:
-        return True
+        return lambda _entry: True
     from .filter import _compile_mars_matcher
 
-    attrs = entry.get("attrs", {})
+    checks: list[Callable[[Mapping[str, Any], Mapping[str, Any]], bool]] = []
     for key, raw_target in filter_by_keys.items():
         pred = _compile_mars_matcher(key, raw_target)
         if key in ("shortName", "short_name", "param"):
-            sn = entry.get("short_name") or attrs.get("param")
-            pid = entry.get("param_id")
-            if not (pred(sn) or (pid is not None and pred(int(pid)))):
-                return False
+            def _chk_param(entry: Mapping[str, Any], attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
+                sn = entry.get("short_name") or attrs.get("param")
+                pid = entry.get("param_id")
+                return bool(_pred(sn) or (pid is not None and _pred(int(pid))))
+            checks.append(_chk_param)
         elif key in ("paramId", "param_id"):
-            val = entry.get("param_id")
-            if val is None or not pred(int(val)):
-                return False
+            def _chk_pid(entry: Mapping[str, Any], _attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
+                val = entry.get("param_id")
+                return val is not None and bool(_pred(int(val)))
+            checks.append(_chk_pid)
         elif key in ("typeOfLevel", "type_of_level", "levtype"):
-            val = entry.get("type_of_level") or attrs.get("levtype")
-            if not pred(val):
-                return False
+            def _chk_tol(entry: Mapping[str, Any], attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
+                val = entry.get("type_of_level") or attrs.get("levtype")
+                return bool(_pred(val))
+            checks.append(_chk_tol)
         elif key in ("level", "levelist"):
-            val = entry.get("level")
-            if val is None or not pred(float(val)):
-                return False
+            def _chk_lvl(entry: Mapping[str, Any], _attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
+                val = entry.get("level")
+                return val is not None and bool(_pred(float(val)))
+            checks.append(_chk_lvl)
         elif key in ("dataDate", "date"):
-            val = entry.get("date")
-            if val is None or not pred(val):
-                return False
+            def _chk_date(entry: Mapping[str, Any], _attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
+                val = entry.get("date")
+                return val is not None and bool(_pred(val))
+            checks.append(_chk_date)
         elif key in ("dataTime", "time"):
-            val = entry.get("time")
-            if val is None:
-                return False
             choices = (
                 list(raw_target)
                 if isinstance(raw_target, (list, tuple, set))
                 else [raw_target]
             )
-            norm_val = str(val).zfill(4) if str(val).isdigit() else str(val)
             norm_choices = {str(c).zfill(4) if str(c).isdigit() else str(c) for c in choices}
-            if norm_val not in norm_choices and not pred(val):
-                return False
+
+            def _chk_time(
+                entry: Mapping[str, Any],
+                _attrs: Mapping[str, Any],
+                _pred: Any = pred,
+                _norm_choices: set[str] = norm_choices,
+            ) -> bool:
+                val = entry.get("time")
+                if val is None:
+                    return False
+                norm_val = str(val).zfill(4) if str(val).isdigit() else str(val)
+                return norm_val in _norm_choices or bool(_pred(val))
+
+            checks.append(_chk_time)
         elif key in ("step", "endStep", "startStep"):
-            val = entry.get("step")
-            if val is None or not pred(val):
-                return False
+            def _chk_step(entry: Mapping[str, Any], _attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
+                val = entry.get("step")
+                return val is not None and bool(_pred(val))
+            checks.append(_chk_step)
         elif key == "number":
-            val = entry.get("number")
-            if val is None or not pred(int(val)):
-                return False
+            def _chk_num(entry: Mapping[str, Any], _attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
+                val = entry.get("number")
+                return val is not None and bool(_pred(int(val)))
+            checks.append(_chk_num)
         else:
-            val = attrs.get(key)
-            if val is None or not pred(val):
+            def _chk_attr(
+                _entry: Mapping[str, Any],
+                attrs: Mapping[str, Any],
+                _key: str = key,
+                _pred: Any = pred,
+            ) -> bool:
+                val = attrs.get(_key)
+                return val is not None and bool(_pred(val))
+            checks.append(_chk_attr)
+
+    checks_tuple = tuple(checks)
+
+    def _matches(entry: Mapping[str, Any]) -> bool:
+        attrs = entry.get("attrs", {})
+        for chk in checks_tuple:
+            if not chk(entry, attrs):
                 return False
-    return True
+        return True
+
+    return _matches
+
+
+def _match_entry(entry: Mapping[str, Any], filter_by_keys: Mapping[str, Any] | None) -> bool:
+    return _compile_entry_matcher(filter_by_keys)(entry)
 
 
 def _normalize_lon_range(lon_arr: np.ndarray, lo: float, hi: float) -> np.ndarray:
@@ -477,7 +532,7 @@ def _resolve_regional_ranges(
             j_idx = list(range(ny))
         elif _is_coord_selector(lat_slice, ny):
             lo, hi = _slice_bounds(lat_slice)
-            j_idx = [int(j) for j in np.flatnonzero((lats >= lo - 1e-9) & (lats <= hi + 1e-9))]
+            j_idx = np.flatnonzero((lats >= lo - 1e-9) & (lats <= hi + 1e-9)).tolist()
         elif isinstance(lat_slice, slice):
             j_idx = list(range(*lat_slice.indices(ny)))
         else:
@@ -495,7 +550,7 @@ def _resolve_regional_ranges(
                 )
             )
             mask = _normalize_lon_range(lons, lo, hi)
-            i_idx = [int(i) for i in np.flatnonzero(mask)]
+            i_idx = np.flatnonzero(mask).tolist()
         elif isinstance(lon_slice, slice):
             i_idx = list(range(*lon_slice.indices(nx)))
         else:
@@ -562,7 +617,7 @@ def _resolve_regional_ranges(
                 )
             )
             mask &= _normalize_lon_range(lons, lo, hi)
-        pts = [int(p) for p in np.flatnonzero(mask)]
+        pts = np.flatnonzero(mask).tolist()
         if not pts:
             raise ValueError("regional lat_slice/lon_slice selected zero reduced_gg points")
         ranges = hypercube._build_contiguous_ranges_1d(pts) or []
@@ -791,9 +846,16 @@ def _finalize_entries(
     idx_text: str,
     filter_by_keys: Mapping[str, Any] | None,
     total_file_bytes: int | None,
+    *,
+    entries: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    entries = parse_index(idx_text, total_file_bytes=total_file_bytes)
-    matched = [e for e in entries if _match_entry(e, filter_by_keys)]
+    if entries is None or total_file_bytes is not None:
+        entries = parse_index(idx_text, total_file_bytes=total_file_bytes)
+    if filter_by_keys:
+        matcher = _compile_entry_matcher(filter_by_keys)
+        matched = [e for e in entries if matcher(e)]
+    else:
+        matched = list(entries)
     if not matched:
         raise ValueError(f"no remote index entries matched filter_by_keys={filter_by_keys!r}")
     for e in matched:
@@ -1304,7 +1366,7 @@ def open_remote(
                 allow_env_proxy=allow_env_proxy,
                 fetcher=fetcher,
             )
-        matched = _finalize_entries(idx_text, filter_by_keys, total_bytes)
+        matched = _finalize_entries(idx_text, filter_by_keys, total_bytes, entries=entries)
         msg_total_bytes = sum(int(e["length"]) for e in matched)
 
         eff_ji_input = jump_info
@@ -1569,7 +1631,7 @@ async def open_remote_async(
             ),
             timeout=req_timeout,
         )
-    matched = _finalize_entries(idx_text, filter_by_keys, total_bytes)
+    matched = _finalize_entries(idx_text, filter_by_keys, total_bytes, entries=entries)
     msg_total_bytes = sum(int(e["length"]) for e in matched)
 
     eff_ji_input = jump_info
