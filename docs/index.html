@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>gribx — Pure-Rust GRIB1/GRIB2 Reader &amp; GRIB2 Writer</title>
   <meta name="description" content="Pure-Rust GRIB1 and GRIB2 reader and GRIB2 writer for NumPy and xarray. Zero C library installs, zero .idx files, bit-exact parity." />
-  <link rel="icon" type="image/svg+xml" href="assets/gribx-logo.svg?v=0.3.0" />
+  <link rel="icon" type="image/svg+xml" href="assets/gribx-logo.svg?v=0.4.0" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="styles.css?v=0.3.0" />
+  <link rel="stylesheet" href="styles.css?v=0.4.0" />
   <script>
     (function () {
       try {
@@ -29,7 +29,7 @@
     <div class="rail topbar-inner">
       <div class="topbar-left">
         <a href="#gribx" class="brand-cell" aria-label="gribx home">
-          <img src="assets/gribx-logo.svg?v=0.3.0" alt="GribX" width="26" height="26" />
+          <img src="assets/gribx-logo.svg?v=0.4.0" alt="GribX" width="26" height="26" />
         </a>
         <nav class="topbar-nav" aria-label="Primary navigation">
           <a href="#gribx" class="nav-link hud-label is-active" data-section="gribx" data-i18n="nav.gribx">GRIBX</a>
@@ -63,11 +63,11 @@
       <div class="rail">
         <div class="eyebrow-bar">
           <span class="eyebrow-bar__left hud-label" data-i18n="eye.gribx">01 / GRIBX</span>
-          <span class="eyebrow-bar__right hud-label" data-i18n="eye.gribxMeta">PURE RUST · GRIB1 &amp; GRIB2 · V0.3.0</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.gribxMeta">PURE RUST · GRIB1 &amp; GRIB2 · V0.4.0</span>
         </div>
 
         <div class="section-body section-body--hero">
-          <img class="hero-emblem" src="assets/gribx-logo.svg?v=0.3.0" alt="GribX emblem" width="128" height="128" />
+          <img class="hero-emblem" src="assets/gribx-logo.svg?v=0.4.0" alt="GribX emblem" width="128" height="128" />
 
           <div class="hero-tag">
             <span class="hero-tag__name">Grib<span class="hero-tag__accent">X</span></span>
@@ -95,10 +95,10 @@
               <span class="hud-label promo-stage__meta" data-i18n="hero.reelMeta">26.25 S · SOUND ON VIA CONTROLS</span>
             </div>
             <video class="promo-video" controls autoplay muted loop playsinline preload="metadata">
-              <source src="assets/gribx-promo.mp4?v=0.3.0" type="video/mp4" />
+              <source src="assets/gribx-promo.mp4?v=0.4.0" type="video/mp4" />
             </video>
             <figcaption class="promo-stage__cap" data-i18n="hero.reelCap">
-              Zero C libraries, full WMO GRIB1/GRIB2 codecs (5.53 Bi-Fourier, 5.40 JPEG2000, &le;64-bit packing), radar 3.120 &amp; icosahedral 3.100 grids, and 38.3× faster decoding.
+              Zero C libraries, lazy FieldList &amp; Polytope extraction, pure-Rust Arrow C Data Interface, remote bitmap GribJump, full GRIB1/GRIB2 codecs (5.53 Bi-Fourier, 5.40 JPEG2000, 5.50000 spectral_ieee, &le;64-bit), and 38.3× faster decoding.
             </figcaption>
           </figure>
         </div>
@@ -137,7 +137,7 @@
             <article class="hairline-cell">
               <span class="cell-num hud-label">03</span>
               <h3 class="cell-title" data-i18n="hl.c3Title">Bit-Exact Parity</h3>
-              <p class="cell-desc" data-i18n="hl.c3Desc">Verified max_abs = 0.0 across 5.53 Bi-Fourier, 5.1, 5.40000/5.40010, 5.50000–5.50002, up to 64-bit Simple/Complex, 5.40 JPEG2000, radar 3.120, and icosahedral 3.100.</p>
+              <p class="cell-desc" data-i18n="hl.c3Desc">Verified max_abs = 0.0 across 5.53 Bi-Fourier, 5.1, 5.40000/5.40010, 5.50000–5.50002, up to 64-bit Simple/Complex, 5.40 JPEG2000, radar 3.120, icosahedral 3.100, and GRIB1 grid_ieee/grid_second_order.</p>
             </article>
             <article class="hairline-cell">
               <span class="cell-num hud-label">04</span>
@@ -147,12 +147,12 @@
             <article class="hairline-cell">
               <span class="cell-num hud-label">05</span>
               <h3 class="cell-title" data-i18n="hl.c5Title">Native GRIB1 &amp; GRIB2 Writing</h3>
-              <p class="cell-desc" data-i18n="hl.c5Desc">Write GRIB1/GRIB2 via gribx.to_grib (simple &le;32b, complex/SPD, IEEE, 5.40 JPEG2000, PNG, CCSDS, spectral, log, RLE, submessage bundling) and decode specialized PDTs 4.51–4.91 with MARS Section 2 local metadata.</p>
+              <p class="cell-desc" data-i18n="hl.c5Desc">Write GRIB1 (grid_simple, grid_ieee, grid_second_order, spectral_*) and GRIB2 (simple &le;32b, complex/SPD, IEEE, 5.40 JPEG2000, PNG, CCSDS, 5.50000 spectral_ieee, 5.50001/50002, log, RLE, bundling) plus PDTs 4.51–4.91 &amp; MARS Sec 2.</p>
             </article>
             <article class="hairline-cell">
               <span class="cell-num hud-label">06</span>
-              <h3 class="cell-title" data-i18n="hl.c6Title">GribJump, Remote &amp; Contracts</h3>
-              <p class="cell-desc" data-i18n="hl.c6Desc">Rust-side filter_by_keys predicate pushdown (7.5× faster selective open), Dataset.sizes, GribJump slicing, HTTP Range from_chunks, Dask-aligned preferred_chunks, grid_spec()/vertical_coords(), and zero-subprocess gribx CLI.</p>
+              <h3 class="cell-title" data-i18n="hl.c6Title">FieldList, Polytope, Arrow &amp; CLI</h3>
+              <p class="cell-desc" data-i18n="hl.c6Desc">Lazy FieldList/open_fieldset, Polytope extract_polygon &amp; 4D extract_trajectory (sparse HEALPix/RGG), JumpPlan nearest_points (+ LSM), ByteRangeSource bitmap GribJump (JumpInfo/JumpStats), Arrow C Data Interface, check_grib/MARS syntax, and 13 CLI subcommands.</p>
             </article>
           </div>
         </div>
@@ -293,7 +293,7 @@
               <div class="spec-list">
                 <div class="spec-row">
                   <span class="spec-row__key">GRIB1 Read &amp; Write</span>
-                  <span class="spec-row__val">simple, matrix, ieee, 4× second-order, spectral simple/complex; write edition=1</span>
+                  <span class="spec-row__val">simple, matrix, ieee, 4× second-order, spectral simple/complex; write edition=1 (simple, grid_ieee, grid_second_order, spectral)</span>
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">GRIB2 5.0–5.4</span>
@@ -313,7 +313,7 @@
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">GRIB2 Write &amp; PDTs</span>
-                  <span class="spec-row__val">simple, complex/SPD, ieee, jpeg (5.40), png, ccsds, spectral, log, rle, bundling; PDTs 4.0–4.91 &amp; MARS Sec 2</span>
+                  <span class="spec-row__val">simple, complex/SPD, ieee, jpeg (5.40), png, ccsds, spectral (5.50/5.51/5.50000), 5.50001/50002, log, rle, bundling; PDTs 4.0–4.91 &amp; MARS Sec 2</span>
                 </div>
               </div>
             </div>
@@ -378,7 +378,7 @@
                 <button type="button" id="copy-install-btn" class="invert-block hud-label" data-i18n="btn.copy">COPY</button>
               </div>
               <p class="cell-desc" data-i18n="get.extraDesc">
-                Self-contained Rust wheel (~2 MiB) with embedded WMO &amp; MARS tables — zero C libraries or external binaries required.
+                Self-contained Rust wheel (~2.5 MiB) with embedded WMO &amp; MARS tables — zero C libraries or external binaries required.
               </p>
             </div>
 
@@ -440,6 +440,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=0.3.0"></script>
+  <script src="app.js?v=0.4.0"></script>
 </body>
 </html>
