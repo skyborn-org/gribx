@@ -8,8 +8,9 @@ use std::cmp::Ordering;
 use std::f64::consts::PI;
 
 use crate::bitstream::OutputSlice;
+use crate::decode::jump::submessage_bitmap;
 use crate::decode::{
-    decode_grib_ranges, decode_submessage_sliced_payload, logical_to_physical_ranges,
+    decode_grib_ranges, decode_submessage_sliced_payload_with_bitmap, logical_to_physical_ranges,
     plan_submessage_byte_ranges, DecodeOptions, JumpPlan, RangeSpec, SubmessageByteRange,
 };
 use crate::error::DecodeError;
@@ -667,11 +668,13 @@ fn decode_candidate_values(
             if valid_bounds {
                 let sec1 = sub.sections[1].map(|s| s.slice(data));
                 let data_hdr = hdr_sec.slice(data);
+                let bmp = submessage_bitmap(data, sub)?;
                 let mut os = OutputSlice::F64(&mut decoded_unique);
-                decode_submessage_sliced_payload(
+                decode_submessage_sliced_payload_with_bitmap(
                     sub.edition,
                     if sub.edition == 1 { sec1 } else { None },
                     data_hdr,
+                    bmp,
                     grid,
                     opts,
                     &slices,
@@ -1059,5 +1062,88 @@ mod tests {
             })
             .unwrap();
         assert_eq!(hp_cands[0].index, best_idx);
+    }
+
+    #[test]
+    fn nearest_bitmapped_simple_partial_decode_parity() {
+        use crate::decode::decode_submessage;
+
+        let ni = 36;
+        let nj = 19;
+        let mut vals: Vec<f64> = (0..(ni * nj)).map(|i| 250.0 + (i as f64) * 0.25).collect();
+        // Inject missing points before and at candidate targets to exercise bitmap rank slicing.
+        for idx in (0..vals.len()).step_by(7) {
+            vals[idx] = f64::NAN;
+        }
+        // Target (lat=20, lon=250 -> j=7, i=25 -> idx=277, finite; neighbor 273 is NaN)
+        let target_nan_idx = 11 * ni + 25; // (lat=0, lon=250 -> 421); make sure some missing exist
+        vals[target_nan_idx] = f64::NAN;
+
+        let bytes = make_reg_ll_bytes(
+            ni,
+            nj,
+            90.0,
+            -90.0,
+            0.0,
+            350.0,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 1,
+            },
+            &vals,
+        );
+        let subs = scan_bytes(&bytes);
+        let sub = &subs[0];
+        let grid = extract_submessage_grid(&bytes, sub);
+
+        let mut full = vec![0.0_f64; grid.number_of_points];
+        decode_submessage(
+            &bytes,
+            sub,
+            &grid,
+            DecodeOptions::default(),
+            &mut OutputSlice::F64(&mut full),
+        )
+        .expect("full decode ok");
+
+        // 1. Finite nearest points (with preceding NaNs compressing bitmap offsets)
+        let (pts, stats) = nearest_points_with_stats(
+            &bytes,
+            sub,
+            &grid,
+            None,
+            25.0,
+            -110.0,
+            4,
+            LsmConstraint::None,
+        )
+        .expect("bitmapped nearest ok");
+        assert!(stats.used_sliced_payload);
+        assert_eq!(pts.len(), 4);
+        for p in &pts {
+            let expected = full[p.index];
+            if expected.is_nan() {
+                assert!(p.value.is_nan(), "expected NaN at idx {}", p.index);
+            } else {
+                assert_eq!(p.value.to_bits(), expected.to_bits());
+            }
+        }
+
+        // 2. Query directly hitting an explicitly masked (NaN) grid point
+        let (pts_nan, stats_nan) = nearest_points_with_stats(
+            &bytes,
+            sub,
+            &grid,
+            None,
+            -20.0,
+            -110.0,
+            2,
+            LsmConstraint::None,
+        )
+        .expect("bitmapped NaN target ok");
+        assert!(stats_nan.used_sliced_payload);
+        assert_eq!(pts_nan[0].index, target_nan_idx);
+        assert!(pts_nan[0].value.is_nan());
+        assert_eq!(pts_nan[1].value.to_bits(), full[pts_nan[1].index].to_bits());
     }
 }

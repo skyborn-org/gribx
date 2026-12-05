@@ -178,8 +178,16 @@ def _normalize_where_clauses(clauses: Sequence[str] | None) -> list[str] | None:
                 if k_cast in ("i", "d", "s"):
                     key_part = k_base.strip()
                     cast = k_cast
-            if "/" in val_part and not (
-                len(val_part) >= 2 and val_part[0] == val_part[-1] and val_part[0] in ("'", '"')
+            if cast is None and (
+                "/" in val_part or key_part in ("date", "levelist", "levtype", "param")
+            ):
+                out.append(f"{key_part}={val_part}")
+            elif (
+                "/" in val_part
+                and "/to/" not in val_part.lower()
+                and not (
+                    len(val_part) >= 2 and val_part[0] == val_part[-1] and val_part[0] in ("'", '"')
+                )
             ):
                 alts = [
                     f"{key_part} == {_format_where_literal(v, cast)}"
