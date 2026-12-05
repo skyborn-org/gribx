@@ -1,118 +1,143 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 512 512" role="img" aria-label="GribX atmospheric wavefront emblem">
   <defs>
-    <!-- Oceanic cobalt -> deep midnight navy squircle backdrop -->
-    <linearGradient id="gx-bg" x1="24" y1="16" x2="488" y2="496" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#2277EC"/>
-      <stop offset="0.5" stop-color="#0E4D92"/>
-      <stop offset="1" stop-color="#051B3A"/>
+    <!-- Open synoptic ring gradient: readable on white, light-gray, and obsidian backgrounds -->
+    <linearGradient id="gx-ring-outer" x1="48" y1="48" x2="464" y2="464" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38BDF8"/>
+      <stop offset="0.5" stop-color="#2563EB"/>
+      <stop offset="1" stop-color="#2DD4BF"/>
     </linearGradient>
 
-    <!-- Radial atmospheric core glow -->
-    <radialGradient id="gx-glow" cx="50%" cy="46%" r="54%">
-      <stop offset="0" stop-color="#38BDF8" stop-opacity="0.34"/>
-      <stop offset="0.58" stop-color="#0EA5E9" stop-opacity="0.10"/>
-      <stop offset="1" stop-color="#051B3A" stop-opacity="0"/>
-    </radialGradient>
-
-    <!-- Upper-left specular sheen -->
-    <linearGradient id="gx-sheen" x1="16" y1="16" x2="360" y2="340" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
-      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.04"/>
-      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    <linearGradient id="gx-ring-inner" x1="420" y1="96" x2="96" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38BDF8"/>
+      <stop offset="1" stop-color="#3B82F6"/>
     </linearGradient>
 
-    <!-- Inner glass rim stroke -->
-    <linearGradient id="gx-rim" x1="8" y1="8" x2="8" y2="504" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.44"/>
-      <stop offset="0.5" stop-color="#BAE6FD" stop-opacity="0.14"/>
-      <stop offset="1" stop-color="#020B1A" stop-opacity="0.48"/>
+    <!-- Primary aerodynamic blade (top-left -> bottom-right): oceanic cobalt -> deep sapphire -->
+    <linearGradient id="gx-blade-cobalt" x1="64" y1="64" x2="448" y2="448" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3B82F6"/>
+      <stop offset="0.48" stop-color="#155BA0"/>
+      <stop offset="1" stop-color="#0A2E5C"/>
     </linearGradient>
 
-    <!-- Primary tapered aerodynamic blade (cool white -> ice blue) -->
-    <linearGradient id="gx-blade-light" x1="112" y1="112" x2="400" y2="400" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="0.55" stop-color="#F0F9FF"/>
-      <stop offset="1" stop-color="#BAE6FD"/>
+    <!-- Specular bevel highlight along upper edge of primary blade -->
+    <linearGradient id="gx-blade-bevel" x1="72" y1="72" x2="440" y2="440" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#93C5FD"/>
+      <stop offset="0.5" stop-color="#60A5FA"/>
+      <stop offset="1" stop-color="#38BDF8"/>
     </linearGradient>
 
-    <!-- Secondary cross-stream wavefront blade (luminous sky blue -> aurora cyan) -->
-    <linearGradient id="gx-blade-cyan" x1="112" y1="400" x2="400" y2="112" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#2DD4BF"/>
-      <stop offset="0.5" stop-color="#38BDF8"/>
-      <stop offset="1" stop-color="#7DD3FC"/>
+    <!-- Secondary cross-stream blade (bottom-left -> top-right): aurora teal -> luminous sky cyan -->
+    <linearGradient id="gx-blade-cyan" x1="64" y1="448" x2="448" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0D9488"/>
+      <stop offset="0.52" stop-color="#0EA5E9"/>
+      <stop offset="1" stop-color="#38BDF8"/>
     </linearGradient>
 
-    <!-- Soft drop shadow beneath primary blade for dimensional overlap -->
-    <filter id="gx-blade-shadow" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#020E24" flood-opacity="0.45"/>
-    </filter>
+    <!-- Crisp spine highlight along secondary blade -->
+    <linearGradient id="gx-cyan-spine" x1="96" y1="416" x2="416" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#99F6E4"/>
+      <stop offset="0.5" stop-color="#BAE6FD"/>
+      <stop offset="1" stop-color="#E0F2FE"/>
+    </linearGradient>
 
-    <clipPath id="gx-squircle-clip">
-      <rect x="8" y="8" width="496" height="496" rx="112"/>
+    <!-- Overlap shadow strictly clipped to secondary blade so nothing leaks onto viewBox edges -->
+    <clipPath id="gx-clip-cyan">
+      <path d="M 64 448
+               C 70 392, 148 292, 224 224
+               C 304 152, 392 78, 448 64
+               C 442 120, 364 220, 288 288
+               C 208 360, 120 434, 64 448 Z"/>
     </clipPath>
+
+    <radialGradient id="gx-overlap-shade" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#04152E" stop-opacity="0.62"/>
+      <stop offset="0.6" stop-color="#04152E" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#04152E" stop-opacity="0"/>
+    </radialGradient>
   </defs>
 
   <title>GribX</title>
 
-  <g clip-path="url(#gx-squircle-clip)">
-    <!-- Full-bleed squircle plate -->
-    <rect x="8" y="8" width="496" height="496" rx="112" fill="url(#gx-bg)"/>
-    <rect x="8" y="8" width="496" height="496" rx="112" fill="url(#gx-glow)"/>
-    <path d="M8 8 L504 8 L504 230 C390 190 190 250 8 310 Z" fill="url(#gx-sheen)"/>
-
-    <!-- Minimalist synoptic isobar contours (two concentric broken rings) -->
-    <g fill="none" stroke="#BAE6FD" stroke-linecap="round">
-      <circle cx="256" cy="256" r="178" stroke-opacity="0.24" stroke-width="3.5" stroke-dasharray="198 82 198 82" transform="rotate(-18 256 256)"/>
-      <circle cx="256" cy="256" r="128" stroke-opacity="0.16" stroke-width="2.5" stroke-dasharray="145 56 145 56" transform="rotate(26 256 256)"/>
-    </g>
-
-    <!-- Subtle N / S / E / W coordinate tick marks -->
-    <g stroke="#7DD3FC" stroke-opacity="0.42" stroke-width="4" stroke-linecap="round">
-      <line x1="256" y1="36" x2="256" y2="56"/>
-      <line x1="256" y1="456" x2="256" y2="476"/>
-      <line x1="36" y1="256" x2="56" y2="256"/>
-      <line x1="456" y1="256" x2="476" y2="256"/>
-    </g>
-
-    <!-- Cross-stream wavefront blade (bottom-left -> top-right) -->
-    <path
-      d="M 114 398
-         C 118 358, 174 282, 232 232
-         C 294 178, 356 124, 398 114
-         C 394 154, 338 230, 280 280
-         C 218 334, 156 388, 114 398 Z"
-      fill="url(#gx-blade-cyan)"
-      filter="url(#gx-blade-shadow)"
+  <!-- Open synoptic isobar halo (frameless, zero outer box) -->
+  <g fill="none" stroke-linecap="round">
+    <circle
+      cx="256" cy="256" r="214"
+      stroke="url(#gx-ring-outer)"
+      stroke-opacity="0.68"
+      stroke-width="6"
+      stroke-dasharray="230 106 230 106"
+      transform="rotate(-22 256 256)"
     />
-
-    <!-- Subtle hydrodynamic fin notch highlights on cyan blade -->
-    <path
-      d="M 140 374 C 192 310, 312 198, 376 136"
-      fill="none"
-      stroke="#E0F2FE"
-      stroke-opacity="0.45"
-      stroke-width="3"
-      stroke-linecap="round"
+    <circle
+      cx="256" cy="256" r="154"
+      stroke="url(#gx-ring-inner)"
+      stroke-opacity="0.42"
+      stroke-width="4"
+      stroke-dasharray="165 77 165 77"
+      transform="rotate(28 256 256)"
     />
-
-    <!-- Primary aerodynamic wavefront blade (top-left -> bottom-right) -->
-    <path
-      d="M 114 114
-         C 162 122, 234 176, 284 228
-         C 334 280, 386 352, 398 398
-         C 350 390, 278 336, 228 284
-         C 178 232, 126 160, 114 114 Z"
-      fill="url(#gx-blade-light)"
-      filter="url(#gx-blade-shadow)"
-    />
-
-    <!-- Crisp pure-white center pressure convergence node -->
-    <circle cx="256" cy="256" r="21" fill="#0E4D92" fill-opacity="0.55"/>
-    <circle cx="256" cy="256" r="15" fill="#FFFFFF"/>
-    <circle cx="256" cy="256" r="6" fill="#0D4F8B"/>
   </g>
 
-  <!-- Crisp inner glass rim border -->
-  <rect x="9.25" y="9.25" width="493.5" height="493.5" rx="110.75" fill="none" stroke="url(#gx-rim)" stroke-width="2.5"/>
+  <!-- Minimalist cardinal coordinate ticks -->
+  <g stroke="#0EA5E9" stroke-opacity="0.72" stroke-width="5.5" stroke-linecap="round">
+    <line x1="256" y1="20" x2="256" y2="44"/>
+    <line x1="256" y1="468" x2="256" y2="492"/>
+    <line x1="20" y1="256" x2="44" y2="256"/>
+    <line x1="468" y1="256" x2="492" y2="256"/>
+  </g>
+
+  <!-- Secondary cross-stream wavefront blade (bottom-left -> top-right) -->
+  <path
+    d="M 64 448
+       C 70 392, 148 292, 224 224
+       C 304 152, 392 78, 448 64
+       C 442 120, 364 220, 288 288
+       C 208 360, 120 434, 64 448 Z"
+    fill="url(#gx-blade-cyan)"
+    stroke="#0284C7"
+    stroke-opacity="0.28"
+    stroke-width="1.5"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M 102 410 C 174 328, 328 178, 410 102"
+    fill="none"
+    stroke="url(#gx-cyan-spine)"
+    stroke-opacity="0.58"
+    stroke-width="4"
+    stroke-linecap="round"
+  />
+
+  <!-- Soft dimensional cast shadow from primary blade onto crossing blade (strictly clipped) -->
+  <g clip-path="url(#gx-clip-cyan)">
+    <ellipse cx="256" cy="256" rx="112" ry="74" transform="rotate(45 256 256)" fill="url(#gx-overlap-shade)"/>
+  </g>
+
+  <!-- Primary aerodynamic wavefront blade (top-left -> bottom-right) -->
+  <path
+    d="M 64 64
+       C 126 74, 224 146, 290 214
+       C 356 282, 430 382, 448 448
+       C 386 438, 288 366, 222 298
+       C 156 230, 82 130, 64 64 Z"
+    fill="url(#gx-blade-cobalt)"
+    stroke="url(#gx-blade-bevel)"
+    stroke-opacity="0.65"
+    stroke-width="2"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M 100 98 C 176 146, 314 284, 412 414"
+    fill="none"
+    stroke="url(#gx-blade-bevel)"
+    stroke-opacity="0.48"
+    stroke-width="3.5"
+    stroke-linecap="round"
+  />
+
+  <!-- Precision convergence eye -->
+  <circle cx="256" cy="256" r="28" fill="#0D4F8B"/>
+  <circle cx="256" cy="256" r="19" fill="#FFFFFF"/>
+  <circle cx="256" cy="256" r="8.5" fill="#072448"/>
 </svg>

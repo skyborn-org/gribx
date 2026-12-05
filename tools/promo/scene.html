@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>gribx v0.3.0 — Promo Film Canvas</title>
+  <title>gribx v0.4.0 — Promo Film Canvas</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Geist+Mono:wght@400..700&display=swap" rel="stylesheet" />
@@ -178,123 +178,203 @@
     }
 
     function drawEmblem(ctx, cx, cy, scale, rotIsobar, glowBoost = 0) {
+      // Frameless open-silhouette GribX emblem matching docs/assets/gribx-logo.svg (viewBox 512x512).
+      // Maps SVG coordinates centered at (256, 256) by k = 0.74 into [-180, 180] local space.
+      const k = 0.74;
+      const traceCyanBlade = () => {
+        ctx.beginPath();
+        ctx.moveTo(-192 * k, 192 * k);
+        ctx.bezierCurveTo(-186 * k, 136 * k, -108 * k, 36 * k, -32 * k, -32 * k);
+        ctx.bezierCurveTo(48 * k, -104 * k, 136 * k, -178 * k, 192 * k, -192 * k);
+        ctx.bezierCurveTo(186 * k, -136 * k, 108 * k, -36 * k, 32 * k, 32 * k);
+        ctx.bezierCurveTo(-48 * k, 104 * k, -136 * k, 178 * k, -192 * k, 192 * k);
+        ctx.closePath();
+      };
+
       ctx.save();
       ctx.translate(cx, cy);
       ctx.scale(scale, scale);
 
-      // Squircle backdrop
-      const r = 180;
-      const rad = 42;
-      ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(-r + rad, -r);
-      ctx.lineTo(r - rad, -r);
-      ctx.quadraticCurveTo(r, -r, r, -r + rad);
-      ctx.lineTo(r, r - rad);
-      ctx.quadraticCurveTo(r, r, r - rad, r);
-      ctx.lineTo(-r + rad, r);
-      ctx.quadraticCurveTo(-r, r, -r, r - rad);
-      ctx.lineTo(-r, -r + rad);
-      ctx.quadraticCurveTo(-r, -r, -r + rad, -r);
-      ctx.closePath();
-
-      const bgGrad = ctx.createLinearGradient(-r, -r, r, r);
-      bgGrad.addColorStop(0, '#2277EC');
-      bgGrad.addColorStop(0.5, '#0E4D92');
-      bgGrad.addColorStop(1, '#051B3A');
-      ctx.fillStyle = bgGrad;
-      ctx.fill();
-      ctx.clip();
-
-      // Atmospheric radial glow
-      const glow = ctx.createRadialGradient(0, -12, 10, 0, 0, 195);
-      glow.addColorStop(0, `rgba(56, 189, 248, ${0.38 + glowBoost * 0.25})`);
-      glow.addColorStop(0.6, 'rgba(14, 165, 233, 0.10)');
-      glow.addColorStop(1, 'rgba(5, 27, 58, 0)');
+      // Subtle frameless atmospheric radial glow (zero outer box/squircle)
+      const glow = ctx.createRadialGradient(0, 0, 12 * k, 0, 0, 260 * k);
+      glow.addColorStop(0, `rgba(56, 189, 248, ${0.22 + glowBoost * 0.24})`);
+      glow.addColorStop(0.55, 'rgba(14, 165, 233, 0.07)');
+      glow.addColorStop(1, 'rgba(9, 11, 16, 0)');
       ctx.fillStyle = glow;
-      ctx.fillRect(-r, -r, r * 2, r * 2);
+      ctx.beginPath();
+      ctx.arc(0, 0, 260 * k, 0, Math.PI * 2);
+      ctx.fill();
 
-      // Rotating dashed synoptic isobars
+      // Concentric broken cyan/cobalt synoptic isobar rings
       ctx.save();
-      ctx.rotate(rotIsobar);
-      ctx.strokeStyle = 'rgba(186, 230, 253, 0.28)';
-      ctx.lineWidth = 2.6;
-      ctx.setLineDash([140, 58, 140, 58]);
-      ctx.beginPath();
-      ctx.arc(0, 0, 128, 0, Math.PI * 2);
-      ctx.stroke();
+      ctx.lineCap = 'round';
 
-      ctx.rotate(-rotIsobar * 1.7 + 0.6);
-      ctx.strokeStyle = 'rgba(186, 230, 253, 0.18)';
-      ctx.lineWidth = 2;
-      ctx.setLineDash([100, 42, 100, 42]);
+      ctx.save();
+      ctx.rotate((-22 * Math.PI) / 180 + rotIsobar);
+      const outerRingGrad = ctx.createLinearGradient(-208 * k, -208 * k, 208 * k, 208 * k);
+      outerRingGrad.addColorStop(0, '#38BDF8');
+      outerRingGrad.addColorStop(0.5, '#2563EB');
+      outerRingGrad.addColorStop(1, '#2DD4BF');
+      ctx.strokeStyle = outerRingGrad;
+      ctx.globalAlpha = 0.68;
+      ctx.lineWidth = 6 * k;
+      ctx.setLineDash([230 * k, 106 * k, 230 * k, 106 * k]);
       ctx.beginPath();
-      ctx.arc(0, 0, 92, 0, Math.PI * 2);
+      ctx.arc(0, 0, 214 * k, 0, Math.PI * 2);
       ctx.stroke();
+      ctx.restore();
+
+      ctx.save();
+      ctx.rotate((28 * Math.PI) / 180 - rotIsobar * 1.45);
+      const innerRingGrad = ctx.createLinearGradient(164 * k, -160 * k, -160 * k, 164 * k);
+      innerRingGrad.addColorStop(0, '#38BDF8');
+      innerRingGrad.addColorStop(1, '#3B82F6');
+      ctx.strokeStyle = innerRingGrad;
+      ctx.globalAlpha = 0.42;
+      ctx.lineWidth = 4 * k;
+      ctx.setLineDash([165 * k, 77 * k, 165 * k, 77 * k]);
+      ctx.beginPath();
+      ctx.arc(0, 0, 154 * k, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+
       ctx.setLineDash([]);
       ctx.restore();
 
-      // Cardinal ticks
-      ctx.strokeStyle = 'rgba(125, 211, 252, 0.45)';
-      ctx.lineWidth = 3;
-      strokeLine(ctx, 0, -155, 0, -140, ctx.strokeStyle, 3);
-      strokeLine(ctx, 0, 140, 0, 155, ctx.strokeStyle, 3);
-      strokeLine(ctx, -155, 0, -140, 0, ctx.strokeStyle, 3);
-      strokeLine(ctx, 140, 0, 155, 0, ctx.strokeStyle, 3);
-
-      // Cross-stream cyan blade (bottom-left -> top-right)
+      // Minimalist N/S/E/W cardinal coordinate ticks
       ctx.save();
-      ctx.shadowColor = 'rgba(56, 189, 248, 0.6)';
-      ctx.shadowBlur = 18 + glowBoost * 24;
-      const cyanGrad = ctx.createLinearGradient(-105, 105, 105, -105);
-      cyanGrad.addColorStop(0, '#2DD4BF');
-      cyanGrad.addColorStop(0.5, '#38BDF8');
-      cyanGrad.addColorStop(1, '#7DD3FC');
+      ctx.strokeStyle = '#0EA5E9';
+      ctx.globalAlpha = 0.72;
+      ctx.lineWidth = 5.5 * k;
+      ctx.lineCap = 'round';
+      for (const [x1, y1, x2, y2] of [
+        [0, -236 * k, 0, -212 * k],
+        [0, 212 * k, 0, 236 * k],
+        [-236 * k, 0, -212 * k, 0],
+        [212 * k, 0, 236 * k, 0],
+      ]) {
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Secondary cross-stream aurora-teal/cyan blade (bottom-left -> top-right) + spine highlight
+      ctx.save();
+      ctx.shadowColor = 'rgba(56, 189, 248, 0.42)';
+      ctx.shadowBlur = 14 + glowBoost * 20;
+      const cyanGrad = ctx.createLinearGradient(-192 * k, 192 * k, 192 * k, -192 * k);
+      cyanGrad.addColorStop(0, '#0D9488');
+      cyanGrad.addColorStop(0.52, '#0EA5E9');
+      cyanGrad.addColorStop(1, '#38BDF8');
       ctx.fillStyle = cyanGrad;
-      ctx.beginPath();
-      ctx.moveTo(-103, 103);
-      ctx.bezierCurveTo(-100, 74, -60, 18, -17, -17);
-      ctx.bezierCurveTo(27, -56, 72, -96, 103, -103);
-      ctx.bezierCurveTo(100, -74, 60, -18, 17, 17);
-      ctx.bezierCurveTo(-27, 56, -72, 96, -103, 103);
-      ctx.closePath();
+      traceCyanBlade();
       ctx.fill();
       ctx.restore();
 
-      // Primary ice-white blade (top-left -> bottom-right)
+      ctx.save();
+      ctx.strokeStyle = '#0284C7';
+      ctx.globalAlpha = 0.28;
+      ctx.lineWidth = 1.5 * k;
+      ctx.lineJoin = 'round';
+      traceCyanBlade();
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.save();
+      const spineGrad = ctx.createLinearGradient(-160 * k, 160 * k, 160 * k, -160 * k);
+      spineGrad.addColorStop(0, '#99F6E4');
+      spineGrad.addColorStop(0.5, '#BAE6FD');
+      spineGrad.addColorStop(1, '#E0F2FE');
+      ctx.strokeStyle = spineGrad;
+      ctx.globalAlpha = 0.58;
+      ctx.lineWidth = 4 * k;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-154 * k, 154 * k);
+      ctx.bezierCurveTo(-82 * k, 72 * k, 72 * k, -78 * k, 154 * k, -154 * k);
+      ctx.stroke();
+      ctx.restore();
+
+      // Clipped center cast shadow from primary blade onto crossing blade
+      ctx.save();
+      traceCyanBlade();
+      ctx.clip();
+      ctx.rotate(Math.PI / 4);
+      ctx.scale(1, 74 / 112);
+      const shadeGrad = ctx.createRadialGradient(0, 0, 0, 0, 0, 112 * k);
+      shadeGrad.addColorStop(0, 'rgba(4, 21, 46, 0.62)');
+      shadeGrad.addColorStop(0.6, 'rgba(4, 21, 46, 0.28)');
+      shadeGrad.addColorStop(1, 'rgba(4, 21, 46, 0)');
+      ctx.fillStyle = shadeGrad;
+      ctx.beginPath();
+      ctx.arc(0, 0, 112 * k, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // Primary cobalt aerodynamic blade (top-left -> bottom-right) + bevel highlight
+      const traceCobaltBlade = () => {
+        ctx.beginPath();
+        ctx.moveTo(-192 * k, -192 * k);
+        ctx.bezierCurveTo(-130 * k, -182 * k, -32 * k, -110 * k, 34 * k, -42 * k);
+        ctx.bezierCurveTo(100 * k, 26 * k, 174 * k, 126 * k, 192 * k, 192 * k);
+        ctx.bezierCurveTo(130 * k, 182 * k, 32 * k, 110 * k, -34 * k, 42 * k);
+        ctx.bezierCurveTo(-100 * k, -26 * k, -174 * k, -126 * k, -192 * k, -192 * k);
+        ctx.closePath();
+      };
+
+      const cobaltGrad = ctx.createLinearGradient(-192 * k, -192 * k, 192 * k, 192 * k);
+      cobaltGrad.addColorStop(0, '#3B82F6');
+      cobaltGrad.addColorStop(0.48, '#155BA0');
+      cobaltGrad.addColorStop(1, '#0A2E5C');
+
+      const bevelGrad = ctx.createLinearGradient(-184 * k, -184 * k, 184 * k, 184 * k);
+      bevelGrad.addColorStop(0, '#93C5FD');
+      bevelGrad.addColorStop(0.5, '#60A5FA');
+      bevelGrad.addColorStop(1, '#38BDF8');
+
       ctx.save();
       ctx.shadowColor = 'rgba(2, 14, 36, 0.55)';
       ctx.shadowBlur = 14;
-      const whiteGrad = ctx.createLinearGradient(-105, -105, 105, 105);
-      whiteGrad.addColorStop(0, '#FFFFFF');
-      whiteGrad.addColorStop(0.55, '#F0F9FF');
-      whiteGrad.addColorStop(1, '#BAE6FD');
-      ctx.fillStyle = whiteGrad;
-      ctx.beginPath();
-      ctx.moveTo(-103, -103);
-      ctx.bezierCurveTo(-68, -97, -16, -58, 20, -20);
-      ctx.bezierCurveTo(56, 16, 94, 69, 103, 103);
-      ctx.bezierCurveTo(68, 97, 16, 58, -20, 20);
-      ctx.bezierCurveTo(-56, -16, -94, -69, -103, -103);
-      ctx.closePath();
+      ctx.fillStyle = cobaltGrad;
+      traceCobaltBlade();
       ctx.fill();
       ctx.restore();
 
-      // Center convergence node
-      ctx.fillStyle = 'rgba(14, 77, 146, 0.55)';
-      ctx.beginPath(); ctx.arc(0, 0, 16, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = '#FFFFFF';
-      ctx.beginPath(); ctx.arc(0, 0, 11, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = '#0D4F8B';
-      ctx.beginPath(); ctx.arc(0, 0, 4.5, 0, Math.PI * 2); ctx.fill();
+      ctx.save();
+      ctx.strokeStyle = bevelGrad;
+      ctx.globalAlpha = 0.65;
+      ctx.lineWidth = 2 * k;
+      ctx.lineJoin = 'round';
+      traceCobaltBlade();
+      ctx.stroke();
       ctx.restore();
 
-      // Crisp inner rim
-      ctx.strokeStyle = 'rgba(186, 230, 253, 0.42)';
-      ctx.lineWidth = 2;
+      ctx.save();
+      ctx.strokeStyle = bevelGrad;
+      ctx.globalAlpha = 0.48;
+      ctx.lineWidth = 3.5 * k;
+      ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.roundRect(-r + 1, -r + 1, r * 2 - 2, r * 2 - 2, rad - 1);
+      ctx.moveTo(-156 * k, -158 * k);
+      ctx.bezierCurveTo(-80 * k, -110 * k, 58 * k, 28 * k, 156 * k, 158 * k);
       ctx.stroke();
+      ctx.restore();
+
+      // Precision convergence eye
+      ctx.fillStyle = '#0D4F8B';
+      ctx.beginPath();
+      ctx.arc(0, 0, 28 * k, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(0, 0, 19 * k, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#072448';
+      ctx.beginPath();
+      ctx.arc(0, 0, 8.5 * k, 0, Math.PI * 2);
+      ctx.fill();
 
       ctx.restore();
     }
@@ -396,7 +476,7 @@
 
       // Bar 1 DROP (1.875s): Giant GRIBX typographic reveal
       if (t >= BAR - 0.03) {
-        drawEyebrow(ctx, 'GRIBX ENGINE', 'PURE RUST · GRIB1 & GRIB2 · V0.3.0', true);
+        drawEyebrow(ctx, 'GRIBX ENGINE', 'PURE RUST · GRIB1 & GRIB2 · V0.4.0', true);
         const slam = outExpo(mapRange(t, BAR, BAR + 0.30));
         const sc = lerp(1.16, 1.0, slam) + beatPulse * 0.014;
         ctx.save();
@@ -425,9 +505,9 @@
         ctx.fillText('WEATHER DATA, DECODED & WRITTEN IN PURE RUST.', W / 2, 718);
 
         const specs = [
-          ['0 C LIBRARIES', 'SELF-CONTAINED 1.90 MiB WHEEL'],
-          ['FULL GRIB1 & GRIB2', '5.40 J2K · 5.53 BI-FOURIER · 64-BIT'],
-          ['38.3× SPEEDUP', 'BIT-EXACT MAX_ABS = 0.0 vs ecCodes'],
+          ['0 C LIBRARIES', '2.50 MiB WHEEL · PURE-RUST ARROW C DATA'],
+          ['POLYTOPE & FIELDLIST', 'POLYGON/4D TRAJ · MARS · GRIB1/2 ENCODE'],
+          ['38.3× SPEEDUP', 'BIT-EXACT MAX_ABS = 0.0 · 23.96× JUMP'],
         ];
         const cardW = 470;
         const gap = 28;
@@ -802,7 +882,7 @@
       const localT = t - 6 * BAR;
       ctx.fillStyle = PAL.bone;
       ctx.fillRect(0, 0, W, H);
-      drawEyebrow(ctx, 'PURE-RUST CODECS · FULL WMO GRIB1 & GRIB2', 'ZERO OPENJPEG · 5.53 BI-FOURIER · UP TO 64-BIT', false);
+      drawEyebrow(ctx, 'PURE-RUST CODECS · FULL WMO GRIB1 & GRIB2', '5.50000 SPECTRAL_IEEE · GRIB1 2ND-ORDER · 64-BIT', false);
 
       // Left: 2D 5/3 Wavelet Decomposition Pyramid (640 x 640 diagram)
       const dx = 96, dy = 170, ds = 680;
@@ -878,14 +958,14 @@
       const codecs = [
         ['5.0 / 5.1', 'Simple & Matrix Packing (up to 64-bit)', false],
         ['5.2 / 5.3', 'Complex & Spatial Diff (up to 64-bit)', false],
-        ['5.4', 'IEEE 32 / 64 Floating Point', false],
+        ['5.4 / G1 IEEE', 'IEEE 32 / 64 Float & GRIB1 grid_ieee', false],
         ['5.40 / 40000', 'JPEG2000 (READ & WRITE · 32-bit)', true],
         ['5.41 / 40010', 'Portable Network Graphics (PNG)', false],
         ['5.42', 'CCSDS / AEC Adaptive Entropy', false],
         ['5.50 / 5.51', 'Spherical Harmonics Simple & Complex', false],
         ['5.53', 'Bi-Fourier Complex (ALADIN / AROME)', false],
         ['5.61 / 5.200', 'Logarithmic & Run-Length (RLE)', false],
-        ['5.50000–02', 'Spectral IEEE & ECMWF Second-Order', false],
+        ['5.50000–02', 'Spectral IEEE & ECMWF 2nd-Order (G1/G2)', false],
       ];
 
       const rowH = 44;
@@ -912,7 +992,7 @@
         ctx.textAlign = 'right';
         ctx.font = `600 15px ${MONO_FONT}`;
         ctx.fillStyle = hero ? '#BAE6FD' : PAL.teal;
-        ctx.fillText(hero ? 'PURE RUST · ZERO OPENJPEG' : (i === 7 || i === 9 ? 'PURE RUST · MAX_ABS = 0.0' : 'READ + WRITE'), rx + 968, y + 25);
+        ctx.fillText(hero ? 'PURE RUST · ZERO OPENJPEG' : (i === 7 ? 'PURE RUST · MAX_ABS = 0.0' : 'READ + WRITE · MAX_ABS = 0.0'), rx + 968, y + 25);
         ctx.restore();
       }
 
@@ -946,7 +1026,7 @@
       const localT = t - 8 * BAR;
       ctx.fillStyle = PAL.ink;
       ctx.fillRect(0, 0, W, H);
-      drawEyebrow(ctx, 'GRIBJUMP SLICING · ZERO-COPY FROM_CHUNKS', 'SUB-MESSAGE BYTE RANGES · MINIMAL HEAP', true);
+      drawEyebrow(ctx, 'GRIBJUMP · BYTERANGESOURCE · ARROW C DATA', 'REMOTE BITMAP JUMP · COMPACT BITMAPS · FROM_CHUNKS', true);
 
       // TOP HALF: GribJump Laser Slicing
       ctx.textAlign = 'left';
@@ -994,9 +1074,9 @@
       ctx.fillText('23.96×', 1438, 322);
       ctx.font = `600 17px ${MONO_FONT}`;
       ctx.fillStyle = PAL.bone;
-      ctx.fillText('REGIONAL N320 SLICE SPEEDUP', 1438, 366);
+      ctx.fillText('REGIONAL & BITMAP JUMP', 1438, 366);
       ctx.fillStyle = PAL.ash;
-      ctx.fillText('ONLY 22.2% HTTP RANGE BYTES', 1438, 394);
+      ctx.fillText('JUMPINFO · JUMPSTATS · 22.2% BYTES', 1438, 394);
 
       // BOTTOM HALF: Zero-copy GribIndex.from_chunks heap comparison
       strokeLine(ctx, 96, 470, W - 96, 470, 'rgba(242, 241, 238, 0.16)', 1.5);
@@ -1059,14 +1139,14 @@
       if (isFlat) {
         ctx.fillStyle = PAL.teal;
         ctx.textAlign = 'right';
-        ctx.fillText('GribIndex.from_chunks(chunks) -> 0.0001 MiB', ox + ow - 30, oy + 42);
+        ctx.fillText('from_chunks / ByteRangeSource -> 0.0001 MiB', ox + ow - 30, oy + 42);
       }
 
       // Right heap reduction cards
       ctx.textAlign = 'left';
       const cards = [
         ['-100%', 'PYTHON HEAP (tracemalloc)', PAL.teal, 588],
-        ['-98.4%', 'PROCESS RSS DELTA ON 64 MiB PULL', PAL.cyan, 778],
+        ['-98.4%', 'RSS DELTA · ZERO-COPY ARROW C DATA', PAL.cyan, 778],
       ];
       for (const [val, desc, col, cy] of cards) {
         ctx.fillStyle = PAL.panel;
@@ -1211,7 +1291,7 @@
         // 4 bold architectural metric slabs locking on each beat
         const slabs = [
           ['0', 'C RUNTIME LIBRARIES', PAL.white],
-          ['1.90 MiB', 'SELF-CONTAINED WHEEL', PAL.cyan],
+          ['2.50 MiB', 'SELF-CONTAINED WHEEL', PAL.cyan],
           ['0.0', 'MAX_ABS vs ecCodes', PAL.teal],
           ['29.3 MiB', 'LAZY IMPORT PEAK RSS', PAL.white],
         ];
@@ -1249,10 +1329,10 @@
       const beatIdx = Math.min(3, Math.floor(localT / BEAT));
       const bt = (localT % BEAT) / BEAT;
       const cards = [
-        ['PREDICATE PUSHDOWN', '7.5× FASTER FILTER_BY_KEYS', 'TWO-TIER RUST SCANNER · ZERO PLUGIN-SCAN OVERHEAD', '4.09× LOWER PEAK MEMORY ON SELECTIVE READS'],
-        ['DASK & CHUNKING', 'ALIGNED PREFERRED_CHUNKS', '240 B WORKER PICKLES · ZERO MMAP SERIALIZATION', 'PRESERVES LAZY GRIBJUMP SLICING ACROSS CLUSTER'],
-        ['FULL METADATA', 'PDTs 4.51–4.91 · MARS SEC2', 'GRID_SPEC() · VERTICAL_COORDS() · DEFINITIONS OVERLAY', '0 NUMPY · 0 XARRAY · 0 PANDAS ON IMPORT'],
-        ['STREAMING CLI', '3.73 GB/s GRIB_FILTER ENGINE', 'O(1) SEQUENTIAL PASS-THROUGH · 5.81× FASTER', 'ZERO SUBPROCESSES · RUST NATIVE BINARY'],
+        ['FIELDLIST & ARROW', 'LAZY FIELDLIST & ARROW FFI', 'OPEN_FIELDSET · SEL() PUSHDOWN · DECODE_ARROW', 'COMPACT VALID-VALUES BITMAP · MASKEDARRAY'],
+        ['POLYTOPE & SPATIAL', 'EXTRACT_POLYGON & 4D TRAJECTORY', 'SPARSE HEALPIX / REDUCED_GG · EXTRACTIONITERATOR', 'JUMPPLAN NEAREST_POINTS (+ LSM) · GRID-HASH GUARD'],
+        ['VALIDATE & MARS', 'CHECK_GRIB & MARS SYNTAX', 'STRICT SEC 7 DECODE · DATE=.../TO/.../BY/... · LEVELIST', 'BYTERANGESOURCE · BITMAP JUMP · JUMPINFO / JUMPSTATS'],
+        ['ZERO-SUBPROCESS CLI', '13 PURE-RUST CLI SUBCOMMANDS', 'NEAREST · COUNT · SET · GET-DATA · STATS · TO-NETCDF', 'VALIDATE · FILTER · REPACK · COMPARE · LS · DUMP · COPY'],
       ];
       const [eyebrow, headline, sub1, sub2] = cards[beatIdx];
       const dark = beatIdx % 2 === 0;
@@ -1354,7 +1434,7 @@
 
         ctx.font = `600 20px ${MONO_FONT}`;
         ctx.fillStyle = PAL.ash;
-        ctx.fillText('github.com/skyborn-org/gribx  ·  v0.3.0', W / 2, 766);
+        ctx.fillText('github.com/skyborn-org/gribx  ·  v0.4.0', W / 2, 766);
         ctx.restore();
       }
 

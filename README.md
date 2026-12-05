@@ -36,7 +36,7 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-demo.gif" alt="gribx v0.3.0 overview — pure-Rust GRIB1/GRIB2 decoder and writer" width="100%" />
+  <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-demo.gif" alt="gribx v0.4.0 overview — pure-Rust GRIB1/GRIB2 decoder and writer" width="100%" />
 </p>
 <p align="center">
   <sub><i>26.25 s launch film showcase — <a href="https://github.com/skyborn-org/gribx/blob/main/docs/assets/gribx-promo.mp4">watch 1080p60 MP4 with soundtrack</a></i></sub>
@@ -47,12 +47,13 @@
 <a id="highlights"></a>
 ## Highlights
 
-- **Zero `libeccodes` runtime**: Self-contained wheel with embedded WMO parameter tables; depends only on `numpy` and `xarray`.
+- **Zero `libeccodes` runtime**: Self-contained ~2.5 MiB wheel with embedded WMO & MARS parameter tables; depends only on `numpy` and `xarray`.
 - **Zero `.idx` sidecars**: Scans GRIB1/GRIB2 headers directly in memory with lock-free multi-threaded decoding.
-- **Read, jump & write in pure Rust**: Zero-plugin-scan `gribx.open_dataset(..., filter_by_keys=...)` with Rust-side predicate pushdown (`7.5×` faster selective open) and `Dataset.sizes`, drop-in `xr.open_dataset(..., engine="gribx")`, multi-file `gribx.open_mfdataset`, regional `GribJump` slicing & `gribx.extract_points`, HTTP Range `gribx.open_remote` / `open_remote_async`, and native GRIB1/GRIB2 export via `gribx.to_grib`.
+- **Lazy `FieldList`, `Polytope` & `nearest_points`**: `gribx.open_fieldlist` (and `open_fieldset`) lazy message collections with `sel()` pushdown, Polytope-style `extract_polygon` / 4D `extract_trajectory` / `ExtractionIterator` on sparse `HEALPix` & `reduced_gg`, and `JumpPlan`-accelerated `nearest_points` with optional land-sea mask (`lsm`).
+- **Read, jump & Arrow zero-copy**: Zero-plugin-scan `gribx.open_dataset(..., filter_by_keys=...)` (`7.5×` faster selective open), `GribJump` + `ByteRangeSource` remote & bitmap slicing (`JumpInfo` / `JumpStats` via `open_remote_with_stats`), compact valid-values bitmaps (`decode_compact`, `decode_masked`), and pure-Rust Arrow C Data Interface (`decode_arrow` / `GribArrowArray.__arrow_c_array__`).
 - **Zero-copy chunks, metadata contract & Dask hardening**: `GribIndex.from_chunks` multi-buffer indexing, lightweight `grid_spec()` / `vertical_coords()` APIs (zero `xarray`/`numpy` import), and GRIB-message-aligned `preferred_chunks` with process-safe Dask Distributed pickling.
-- **Zero-subprocess CLI & filter/repack**: Built-in `gribx` CLI (`ls`, `dump`, `copy`, `filter`, `compare`, `repack`) and `gribx.filter_grib` / `repack_grib` / `compare_grib` with zero child processes.
-- **Bit-exact WMO codecs & projections**: Verified `max_abs = 0.0` across full GRIB1/GRIB2 codecs (`<=64-bit` Simple/Complex, `5.1` Matrix, `5.40` JPEG2000, `5.53` Bi-Fourier ALADIN/AROME, `5.40000`/`5.40010`, `5.50000`–`5.50002`), radar `3.120` & icosahedral `3.100`, and PDTs `4.51`–`4.91` + MARS Section 2.
+- **Zero-subprocess CLI, `check_grib` & MARS syntax**: 13-command pure-Rust `gribx` CLI (`ls`, `dump`, `copy`, `filter`, `compare`, `repack`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `validate`), `gribx.check_grib` structural/strict validation, and native MARS query syntax (`date=.../to/.../by/...`, `levelist`, `param`, `levtype`).
+- **Bit-exact WMO codecs, encoders & projections**: Verified `max_abs = 0.0` across full GRIB1/GRIB2 read & write codecs (`<=64-bit` Simple/Complex, `5.1` Matrix, `5.40` JPEG2000, `5.53` Bi-Fourier ALADIN/AROME, `5.50000` `spectral_ieee`, GRIB1 `grid_ieee` & `grid_second_order`), radar `3.120` & icosahedral `3.100`, and PDTs `4.51`–`4.91` + MARS Section 2.
 
 ---
 
@@ -110,34 +111,58 @@ datasets = gribx.open_datasets("multi_grid.grib")
 # cfgrib-compatible hypercube reader
 hc = gribx.open_file("forecast_levels.grib")
 
-# Lazy GribJump regional slicing & nearest-point station extraction
+# Lazy FieldList, fieldset & MARS-style filtering
+fl = gribx.open_fieldlist("forecast_levels.grib").sel(param="t", levtype="pl", levelist=[500, 850])
+ds_fl = fl.to_xarray()
+ds_fs = gribx.open_fieldset([raw_msg_a, raw_msg_b])
+
+# Lazy GribJump regional slicing, polygon/4D trajectory & nearest-point lookup (with optional LSM)
 sub = ds["t"].isel(latitude=slice(10, 30), longitude=slice(20, 50)).load()
-pts = gribx.extract_points("forecast_levels.grib", [39.9, 51.5], [116.4, -0.1])
+poly = gribx.extract_polygon("forecast_levels.grib", [(20.0, 100.0), (45.0, 100.0), (45.0, 130.0), (20.0, 130.0)])
+traj = gribx.extract_trajectory("forecast_levels.grib", [(39.9, 116.4, "2024-01-01T00:00:00", 500)])
+pts = gribx.nearest_points("forecast_levels.grib", 39.9, 116.4, k=4, lsm="lsm.grib")
+
+# Zero-copy Arrow C Data Interface & compact MaskedArray decode
+arrow_arr = gribx.decode_arrow("forecast_levels.grib", 0)
+schema_cap, array_cap = arrow_arr.__arrow_c_array__()
+masked = gribx.decode_masked("forecast_levels.grib", 0)
 
 # Parallel multi-file dataset opening (preserves lazy GribJump & aligned Dask chunks)
 mf = gribx.open_mfdataset("runs/era5_*.grib2", parallel=True, chunks="auto")
 
-# Remote HTTP Range pull via .index / .idx (sync or async)
-rem = gribx.open_remote("https://example.org/forecast.grib2", lat_slice=(20.0, 45.0), lon_slice=(100.0, 130.0))
+# Remote HTTP Range pull via .index / .idx with opt-in JumpInfo & JumpStats telemetry
+rem, jstats = gribx.open_remote_with_stats(
+    "https://example.org/forecast.grib2",
+    lat_slice=(20.0, 45.0),
+    lon_slice=(100.0, 130.0),
+)
 
 # Lightweight structured grid & vertical metadata (zero numpy/xarray import overhead)
 gs = gribx.grid_spec("forecast_levels.grib")
 vc = gribx.vertical_coords("forecast_levels.grib")
 ```
 
-### Filter, Repack & CLI (`gribx`)
+### Filter, Validate, Repack & CLI (`gribx`)
 
 ```python
 import gribx
 
-# Pure-Rust ecCodes-style filter rules & parallel repacking (zero subprocesses)
+# Pure-Rust structural/strict validation, MARS filters, parallel repacking & comparison
+report_val = gribx.check_grib("era5_24h.grib2", strict=True)
 gribx.filter_grib("era5_24h.grib2", rule_file="split.rules")
 gribx.repack_grib("in.grib2", "out_ccsds.grib2", packing="grid_ccsds", bits_per_value=16)
 report = gribx.compare_grib("in.grib2", "out_ccsds.grib2", atol=1e-4)
 ```
 
 ```bash
-gribx ls forecast.grib2 --where "shortName == 't' && level <= 500"
+gribx ls forecast.grib2 -w "date=20240101/to/20240103/by/1,levtype=pl,levelist=500/850,param=t"
+gribx validate forecast.grib2 --strict
+gribx nearest forecast.grib2 --lat 39.9 --lon 116.4 -k 4 --lsm lsm.grib
+gribx count forecast.grib2 -w "shortName=t"
+gribx set forecast.grib2 -o patched.grib2 -s centre=ecmf -w "level=500"
+gribx get-data forecast.grib2 --skip-missing -n 1
+gribx stats forecast.grib2 --json
+gribx to-netcdf forecast.grib2 -o forecast.nc
 gribx repack forecast.grib2 compact.grib2 --packing grid_ccsds --bits-per-value 16
 gribx compare forecast.grib2 compact.grib2 --atol 1e-4
 ```
@@ -147,12 +172,12 @@ gribx compare forecast.grib2 compact.grib2 --atol 1e-4
 ```python
 import gribx
 
-# Pure-Rust GRIB2 encoding: simple, complex, complex_spatial, ieee, jpeg, png, ccsds, log_simple, run_length
+# Pure-Rust GRIB2 encoding: simple, complex, complex_spatial, ieee, jpeg, png, ccsds, spectral_ieee (5.50000), log_simple, run_length
 gribx.to_grib(ds, "output.grib2", packing="ccsds", bits_per_value=16)
 
-# Bundle compatible fields into multi-submessage GRIB2 or write GRIB Edition 1 directly
+# Bundle compatible fields into multi-submessage GRIB2 or write GRIB1 (grid_simple, grid_ieee, grid_second_order, spectral_*)
 gribx.to_grib(ds, "bundled.grib2", packing="complex_spatial", bundle_submessages=True)
-gribx.to_grib(ds, "legacy.grib1", edition=1, bits_per_value=16)
+gribx.to_grib(ds, "legacy.grib1", edition=1, packing="grid_second_order", bits_per_value=16)
 
 # Also supports cfgrib-style grib_keys passthrough (explicit kwargs take precedence)
 gribx.to_grib(
@@ -180,9 +205,9 @@ For full API reference, low-level batch decoding, and custom table overlays, see
 
 | Category | Coverage |
 | :--- | :--- |
-| **GRIB1 Read & Write** | Read `grid_simple`, `grid_simple_matrix`, `grid_ieee`, 4× `grid_second_order*`, `spectral_simple`, `spectral_complex`; Write GRIB1 (`edition=1`) |
+| **GRIB1 Read & Write** | Read `grid_simple`, `grid_simple_matrix`, `grid_ieee`, 4× `grid_second_order*`, `spectral_simple`, `spectral_complex`; Write GRIB1 (`edition=1`, `grid_simple`, `grid_ieee`, `grid_second_order`, `spectral_simple`, `spectral_complex`) |
 | **GRIB2 Read** | `5.0` Simple (`<=64b`), `5.1` Matrix, `5.2`/`5.3` Complex/SPD (`<=64b`), `5.4` IEEE, `5.40` JPEG2000 (`<=32b`), `5.41` PNG, `5.42` CCSDS/AEC, `5.50`/`5.51` Spectral, `5.53` Bi-Fourier (ALADIN/AROME), `5.61` Log, `5.200` RLE, legacy `5.40000`/`5.40010` & `5.50000`–`5.50002` |
-| **GRIB2 Write** | `simple` (`5.0`, `<=32b`), `complex`/`complex_spatial` (`5.2`/`5.3`), `ieee` (`5.4`), `jpeg` (`5.40`, lossless & lossy), `png` (`5.41`), `ccsds` (`5.42`), `spectral_simple`/`spectral_complex` (`5.50`/`5.51`), `log_simple` (`5.61`), `run_length` (`5.200`), submessage bundling (`bundle_submessages=True`) |
+| **GRIB2 Write** | `simple` (`5.0`, `<=32b`), `complex`/`complex_spatial` (`5.2`/`5.3`), `ieee` (`5.4`), `jpeg` (`5.40`, lossless & lossy), `png` (`5.41`), `ccsds` (`5.42`), `spectral_simple`/`spectral_complex`/`spectral_ieee` (`5.50`/`5.51`/`5.50000`), `grid_second_order_50001`/`50002`, `log_simple` (`5.61`), `run_length` (`5.200`), submessage bundling (`bundle_submessages=True`) |
 | **Projections** | `regular_ll`/`reduced_ll`, `regular_gg`/`reduced_gg`, `rotated_*`/`stretched_*` (`3.1`–`3.5`, `3.41`–`3.43`), `lambert` (`3.30`/`3.33`), `laea` (`3.140`), `albers` (`3.31`), `mercator` (`3.10`/`3.13`), `transverse_mercator` (`3.12`), `polar_stereographic` (`3.20`/`3.23`), `space_view` (`3.90`), `icosahedral` (`3.100`), `unstructured_grid` (`3.101`), `equatorial_azimuthal` (`3.110`), `radar` (`3.120`), `irregular_latlon` (`3.130`), `healpix` (`3.150`), `bi_fourier` LAM (`3.61`–`3.63`), `cross_section`/`hovmoller` (`3.1000`–`3.1200`), `sh` (`3.50`/`3.53`), GRIB1 `13`/`80`/`192`/`193` |
 | **PDTs & MARS** | Section 4 PDTs `4.0`–`4.91` (`4.51`–`4.91` ensemble, percentiles, optical, satellite, chemical/post-processed), GRIB1/GRIB2 MARS Section 2 local-use metadata & custom `definitions_path` overlay |
 

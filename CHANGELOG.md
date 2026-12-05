@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-05
+
+### Added
+- **Lazy `FieldList` & `Field` collection layer (#43, #46)**: added `gribx.open_fieldlist`, `FieldList` (`from_files`, `from_bytes`, `from_grib_index`, `sel`, `isel`, `order_by`, `group_by`, `unique_values`, `batched`, `to_numpy`, `to_grib`, `to_xarray`, `to_datasets`), `Field`, and `concat_fieldlists` alongside `gribx.open_fieldset`, featuring lazy virtual message handles, Rust `build_field_index` `sel()` predicate pushdown, `GribIndex` reuse in `to_xarray`/`to_datasets`, and zero-copy passthrough `to_grib` streaming.
+- **Polytope polygon, 4D trajectory & sparse `HEALPix`/`reduced_gg` extraction (#40, #49)**: added `gribx.extract_polygon`, `gribx.extract_trajectory`, `ExtractionIterator`, `ExtractedRecord`, and `GridHashMismatchError` with native sparse `HEALPix` (`3.150`) and `reduced_gg` slicing, coalesced `JumpPlan` byte-range decoding, and streaming `expected_grid_hash` (`md5GridSection`) validation.
+- **`ByteRangeSource`, remote bitmap jump & opt-in `JumpInfo`/`JumpStats` (#39, #51)**: introduced the pure-Rust `ByteRangeSource` positioned/remote/chunked byte-range I/O trait (`PositionedFileSource`, `ChunkedRangeSource`, `RemoteRangeSource`, `CountingRangeSource`), cold Section 6 / GRIB1 BMS bitmap handling in `GribJump`, opt-in `JumpInfo` sidecars (`jump_info`, `build_jump_infos`, `JumpInfo.sidecar_to_json`/`sidecar_from_json`) and `JumpStats` telemetry (`open_remote_with_stats`, `open_remote_async_with_stats`, `to_virtual_references(..., jump_info=...)`).
+- **Compact valid-values bitmaps & pure-Rust Arrow C Data Interface (#41, #47)**: added zero-NaN-padding `decode_compact`, `decode_masked`, `compact_to_masked_array`, `decode_arrow`, and `GribArrowArray` (`__arrow_c_schema__`, `__arrow_c_array__`, `from_compact`, `to_masked`, `to_numpy`) plus `GribIndex.decode_one_compact`, `GribIndex.decode_ranges_compact`, `GribIndex.decode_arrow`, and `GribIndex.decode_ranges_arrow` for zero-copy Arrow interop.
+- **Pure-Rust `check_grib`/`validate` & native MARS query syntax (#44, #48)**: added structural and optional Section 7 decode verification via `gribx.check_grib`, `validate_grib_files`, `validate_grib_bytes`, and `gribx validate [--strict]`, plus native MARS query syntax (`date=YYYYMMDD/to/YYYYMMDD/by/N`, `levelist=500/850`, `param=t/u`, `levtype=pl`/`sfc`/`ml`/`pt`/`pv`) across `-w`/`where` and `filter_by_keys`.
+- **GRIB2 `5.50000` (`spectral_ieee`) & GRIB1 `grid_ieee` / `grid_second_order` encoders (#45, #50)**: implemented native Rust encoding for GRIB2 Template `5.50000` (`spectral_ieee`, 32/64-bit) and GRIB1 `grid_ieee` (`32`/`64`-bit) and `grid_second_order` (including `orderOfSPD` and boustrophedonic ordering) across `encode_grib1_message`, `encode_grib2_message`, `to_grib`, `filter_grib`, and `repack_grib`.
+- **`JumpPlan`-accelerated `nearest_points` & expanded pure-Rust CLI (#42, #52)**: added `gribx.nearest_points` (spherical k-NN with partial-range `JumpPlan` decode, optional `lsm` land-sea mask, and `return_stats`) and six new zero-subprocess CLI subcommands (`nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`) with atomic output writes.
+
+### Fixed
+- **Cross-PR integration hardening (#46–#52)**: fixed `nearest_points` Section 6 / GRIB1 BMS bitmap decoding on masked grids, aligned CLI MARS `-w` expression translation across subcommands, and updated CI wheel budget parity gates.
+
+### Changed
+- Updated `README.md`, `CHANGELOG.md`, bilingual documentation site (`docs/`), and the 1080p60 launch promo film & demo GIF (with frameless open-silhouette `GribX` emblem) for `v0.4.0`.
+
 ## [0.3.2] - 2026-12-05
 
 ### Added
@@ -90,7 +107,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - Initial pure-Rust GRIB1/GRIB2 decoder, compiled embedded ecCodes 2.50.0 registry, GRIB2 encoder (`to_grib`), `xarray` backend, and cross-platform wheels.
 
-[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/skyborn-org/gribx/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/skyborn-org/gribx/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/skyborn-org/gribx/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/skyborn-org/gribx/compare/v0.2.0...v0.3.0
