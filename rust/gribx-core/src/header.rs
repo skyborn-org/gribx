@@ -68,6 +68,8 @@ pub struct SubmessageMeta {
     pub bits_per_value: u8,
     pub drt_number: Option<u16>,
     pub missing_value: f64,
+    pub bitmap_present: bool,
+    pub number_of_missing: usize,
     pub md5_grid_section: String,
     pub number: Option<i64>,
     pub total_number: Option<i64>,
@@ -200,6 +202,8 @@ enum Tier2Key {
     MarsStream,
     DatasetForLocal,
     Mtg2Switch,
+    BitmapPresent,
+    NumberOfMissing,
 }
 
 /// Conservative two-tier predicate for [`GribFile::resolve_metadata_filtered`].
@@ -1783,6 +1787,49 @@ fn parse_grib1_level_fields(sec1: &[u8]) -> (Option<i64>, Option<i64>, Option<i6
     }
 }
 
+#[inline]
+fn grib1_bitmap_present(sec3: Option<&[u8]>) -> bool {
+    sec3.is_some()
+}
+
+#[inline]
+fn grib1_number_of_missing(sec3: Option<&[u8]>, n_points: usize) -> usize {
+    match sec3 {
+        Some(s3) if s3.len() >= 6 && u16_be(&s3[4..6]) == 0 => {
+            crate::decode::scanning::BitmapRef { bytes: &s3[6..] }
+                .count_valid(n_points)
+                .ok()
+                .map_or(0, |n_valid| n_points.saturating_sub(n_valid))
+        }
+        _ => 0,
+    }
+}
+
+#[inline]
+fn grib2_bitmap_present(sec6: Option<&[u8]>) -> bool {
+    sec6.is_some_and(|s6| s6.len() >= 6 && s6[5] == 0)
+}
+
+#[inline]
+fn grib2_number_of_missing(sec5: &[u8], sec6: Option<&[u8]>, n_points: usize) -> usize {
+    let Some(s6) = sec6 else {
+        return 0;
+    };
+    if s6.len() < 6 || s6[5] != 0 {
+        return 0;
+    }
+    if sec5.len() >= 9 {
+        let n_coded = u32_be(&sec5[5..9]) as usize;
+        if n_coded <= n_points {
+            return n_points - n_coded;
+        }
+    }
+    crate::decode::scanning::BitmapRef { bytes: &s6[6..] }
+        .count_valid(n_points)
+        .ok()
+        .map_or(0, |n_valid| n_points.saturating_sub(n_valid))
+}
+
 fn extract_grib1_meta<'a>(
     data: &'a [u8],
     sub: &SubmessageRef,
@@ -1793,6 +1840,7 @@ fn extract_grib1_meta<'a>(
 ) -> SubmessageMeta {
     let sec1 = sub.sections[1].map(|s| s.slice(data)).unwrap_or(&[]);
     let sec2 = sub.sections[2].map(|s| s.slice(data));
+    let sec3 = sub.sections[3].map(|s| s.slice(data));
     let sec4 = sub.sections[4].map(|s| s.slice(data)).unwrap_or(&[]);
 
     let table2_version = sec1[3] as i64;
@@ -1860,6 +1908,12 @@ fn extract_grib1_meta<'a>(
         .unwrap_or_else(|| hex_lower_16(&sub.md5_grid_section));
 
     let (packing_type, bits_per_value) = parse_grib1_packing(sec4);
+    let bitmap_present = grib1_bitmap_present(sec3);
+    let number_of_missing = if bitmap_present {
+        grib1_number_of_missing(sec3, grid.number_of_points)
+    } else {
+        0
+    };
 
     SubmessageMeta {
         resolved,
@@ -1868,6 +1922,8 @@ fn extract_grib1_meta<'a>(
         bits_per_value,
         drt_number: None,
         missing_value: 9999.0,
+        bitmap_present,
+        number_of_missing,
         md5_grid_section,
         number: local_hdr.number,
         total_number: local_hdr.total_number,
@@ -1949,6 +2005,7 @@ fn extract_grib2_meta<'a>(
     let sec3 = sub.sections[3].map(|s| s.slice(data)).unwrap_or(&[]);
     let sec4 = sub.sections[4].map(|s| s.slice(data)).unwrap_or(&[]);
     let sec5 = sub.sections[5].map(|s| s.slice(data)).unwrap_or(&[]);
+    let sec6 = sub.sections[6].map(|s| s.slice(data));
 
     let mut f = Grib2Fields::default();
     f.discipline = sub.discipline as i64;
@@ -2035,6 +2092,12 @@ fn extract_grib2_meta<'a>(
         .unwrap_or_else(|| hex_lower_16(&sub.md5_grid_section));
 
     let (packing_type, bits_per_value, drt_number) = parse_grib2_packing(sec5);
+    let bitmap_present = grib2_bitmap_present(sec6);
+    let number_of_missing = if bitmap_present {
+        grib2_number_of_missing(sec5, sec6, grid.number_of_points)
+    } else {
+        0
+    };
 
     SubmessageMeta {
         resolved,
@@ -2043,6 +2106,8 @@ fn extract_grib2_meta<'a>(
         bits_per_value,
         drt_number,
         missing_value: 9999.0,
+        bitmap_present,
+        number_of_missing,
         md5_grid_section,
         number,
         total_number,
@@ -2155,6 +2220,8 @@ fn classify_tier2_key(key: &str, _cast: FilterKeyCast) -> Option<Tier2Key> {
         "marsStream" => Some(Tier2Key::MarsStream),
         "datasetForLocal" => Some(Tier2Key::DatasetForLocal),
         "MTG2Switch" => Some(Tier2Key::Mtg2Switch),
+        "bitmapPresent" => Some(Tier2Key::BitmapPresent),
+        "numberOfMissing" => Some(Tier2Key::NumberOfMissing),
         _ => None,
     }
 }
@@ -2166,7 +2233,9 @@ fn tier2_cost_rank(k: Tier2Key) -> u8 {
         | Tier2Key::MarsClass
         | Tier2Key::MarsType
         | Tier2Key::MarsStream
-        | Tier2Key::DatasetForLocal => 0,
+        | Tier2Key::DatasetForLocal
+        | Tier2Key::BitmapPresent
+        | Tier2Key::NumberOfMissing => 0,
         Tier2Key::Mtg2Switch | Tier2Key::StepType => 1,
         Tier2Key::TypeOfLevel => 2,
         Tier2Key::ParamId | Tier2Key::ShortName => 3,
@@ -2194,6 +2263,9 @@ fn is_known_post_key(key: &str, cast: FilterKeyCast) -> bool {
         | "bitsPerValue"
         | "dataRepresentationTemplateNumber"
         | "numberOfPoints"
+        | "bitmapPresent"
+        | "numberOfMissing"
+        | "projectionCentreFlag"
         | "NV"
         | "md5GridSection"
         | "uvRelativeToGrid"
@@ -2236,6 +2308,8 @@ fn is_known_post_key(key: &str, cast: FilterKeyCast) -> bool {
         | "Latin2InDegrees"
         | "DxInMetres"
         | "DyInMetres"
+        | "DiInMetres"
+        | "DjInMetres"
         | "stretchingFactor"
         | "latitudeOfStretchingPoleInDegrees"
         | "longitudeOfStretchingPoleInDegrees"
@@ -2923,6 +2997,25 @@ fn eval_tier2(
                 ),
                 Tier2Key::DatasetForLocal => cast_str("unknown", *cast),
                 Tier2Key::Mtg2Switch => cast_int(-1, *cast),
+                Tier2Key::BitmapPresent => cast_int(
+                    i64::from(grib1_bitmap_present(sub.sections[3].map(|s| s.slice(data)))),
+                    *cast,
+                ),
+                Tier2Key::NumberOfMissing => {
+                    let sec3 = sub.sections[3].map(|s| s.slice(data));
+                    let n_missing = if grib1_bitmap_present(sec3) {
+                        let n_pts = sec2
+                            .map(|s| {
+                                parse_grib1_grid_with_centre(s, Some(centre as u16))
+                                    .number_of_points
+                            })
+                            .unwrap_or(0);
+                        grib1_number_of_missing(sec3, n_pts)
+                    } else {
+                        0
+                    };
+                    cast_int(i64::try_from(n_missing).unwrap_or(0), *cast)
+                }
                 Tier2Key::StepType => cast_str(&resolved_opt.as_ref().unwrap().step_type, *cast),
                 Tier2Key::TypeOfLevel => {
                     cast_str(&resolved_opt.as_ref().unwrap().type_of_level, *cast)
@@ -2982,6 +3075,9 @@ fn eval_tier2(
         None
     };
 
+    let sec5 = sub.sections[5].map(|s| s.slice(data)).unwrap_or(&[]);
+    let sec6 = sub.sections[6].map(|s| s.slice(data));
+
     for (key, cast, choices) in clauses {
         let val: EvalVal<'_> = match key {
             Tier2Key::Centre => cast_str(reg.centre(2, f.centre).0, *cast),
@@ -3010,6 +3106,26 @@ fn eval_tier2(
             ),
             Tier2Key::DatasetForLocal => cast_str(compute_dataset_for_local_tier2(&f), *cast),
             Tier2Key::Mtg2Switch => cast_int(resolved_opt.as_ref().unwrap().mtg2_switch, *cast),
+            Tier2Key::BitmapPresent => cast_int(i64::from(grib2_bitmap_present(sec6)), *cast),
+            Tier2Key::NumberOfMissing => {
+                let n_missing = if grib2_bitmap_present(sec6) {
+                    let sec3 = sub.sections[3].map(|s| s.slice(data)).unwrap_or(&[]);
+                    let raw_npts = if sec3.len() >= 10 {
+                        u32_be(&sec3[6..10]) as usize
+                    } else {
+                        0
+                    };
+                    let n_pts = if raw_npts > 0 {
+                        raw_npts
+                    } else {
+                        parse_grib2_grid(sec3, 0).number_of_points
+                    };
+                    grib2_number_of_missing(sec5, sec6, n_pts)
+                } else {
+                    0
+                };
+                cast_int(i64::try_from(n_missing).unwrap_or(0), *cast)
+            }
             Tier2Key::StepType => cast_str(&resolved_opt.as_ref().unwrap().step_type, *cast),
             Tier2Key::TypeOfLevel => cast_str(&resolved_opt.as_ref().unwrap().type_of_level, *cast),
             Tier2Key::ParamId => cast_int(resolved_opt.as_ref().unwrap().param_id, *cast),
@@ -3215,6 +3331,8 @@ fn eval_meta_key<'a>(
         "bitsPerValue" => cast_int(i64::from(meta.bits_per_value), cast),
         "dataRepresentationTemplateNumber" => cast_opt_int(meta.drt_number.map(i64::from), cast),
         "numberOfPoints" => cast_int(i64::try_from(g.number_of_points).unwrap_or(0), cast),
+        "bitmapPresent" => cast_int(i64::from(meta.bitmap_present), cast),
+        "numberOfMissing" => cast_int(i64::try_from(meta.number_of_missing).unwrap_or(0), cast),
         "missingValue" => {
             if cast == FilterKeyCast::Str {
                 return None;
@@ -3314,6 +3432,38 @@ fn eval_meta_key<'a>(
         "Latin2InDegrees" => cast_opt_f64(g.latin2, cast),
         "DxInMetres" => cast_opt_f64(g.dx_metres, cast),
         "DyInMetres" => cast_opt_f64(g.dy_metres, cast),
+        "DiInMetres" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::TransverseMercator(tm)) => {
+                    Some(tm.di_metres)
+                }
+                _ if matches!(g.grid_type.as_str(), "mercator" | "mercator_lam") => g.dx_metres,
+                _ => None,
+            },
+            cast,
+        ),
+        "DjInMetres" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::TransverseMercator(tm)) => {
+                    Some(tm.dj_metres)
+                }
+                _ if matches!(g.grid_type.as_str(), "mercator" | "mercator_lam") => g.dy_metres,
+                _ => None,
+            },
+            cast,
+        ),
+        "orientationOfTheGridInDegrees" => cast_opt_f64(
+            if matches!(
+                g.grid_type.as_str(),
+                "polar_stereographic" | "polar_stereographic_lam"
+            ) {
+                g.orientation_of_grid.or(g.lov)
+            } else {
+                g.orientation_of_grid
+            },
+            cast,
+        ),
+        "projectionCentreFlag" => cast_opt_int(g.projection_centre_flag.map(i64::from), cast),
         "centralWavelengthInMicrometres" => cast_opt_f64(
             meta.satellite
                 .as_ref()
@@ -4075,5 +4225,272 @@ mod tests {
         assert_filtered_equals_full(&gf, reg, &p_u_mixed, false);
         let res_u = gf.resolve_metadata_filtered(reg, false, false, &p_u_mixed);
         assert_eq!(res_u.len(), 1);
+    }
+
+    fn make_grib2_bitmap_msg(
+        n_points: u32,
+        sec5_n_coded: u32,
+        sec6_opt: Option<Vec<u8>>,
+    ) -> Vec<u8> {
+        let mut sec1 = vec![0u8; 21];
+        let s1_len = sec1.len() as u32;
+        sec1[0..4].copy_from_slice(&s1_len.to_be_bytes());
+        sec1[4] = 1;
+        sec1[5..7].copy_from_slice(&98u16.to_be_bytes());
+        sec1[12..14].copy_from_slice(&2024u16.to_be_bytes());
+        sec1[14] = 1;
+        sec1[15] = 15;
+
+        let mut sec3 = vec![0u8; 72];
+        let s3_len = sec3.len() as u32;
+        sec3[0..4].copy_from_slice(&s3_len.to_be_bytes());
+        sec3[4] = 3;
+        sec3[6..10].copy_from_slice(&n_points.to_be_bytes());
+        sec3[30..34].copy_from_slice(&n_points.to_be_bytes());
+        sec3[34..38].copy_from_slice(&1u32.to_be_bytes());
+
+        let mut sec4 = vec![0u8; 34];
+        let s4_len = sec4.len() as u32;
+        sec4[0..4].copy_from_slice(&s4_len.to_be_bytes());
+        sec4[4] = 4;
+
+        let mut sec5 = vec![0u8; 21];
+        let s5_len = sec5.len() as u32;
+        sec5[0..4].copy_from_slice(&s5_len.to_be_bytes());
+        sec5[4] = 5;
+        sec5[5..9].copy_from_slice(&sec5_n_coded.to_be_bytes());
+
+        let sec6 = sec6_opt.unwrap_or_else(|| {
+            let mut s = vec![0u8; 6];
+            s[0..4].copy_from_slice(&6u32.to_be_bytes());
+            s[4] = 6;
+            s[5] = 255;
+            s
+        });
+
+        let sec7 = vec![0, 0, 0, 5, 7];
+
+        let total =
+            16 + sec1.len() + sec3.len() + sec4.len() + sec5.len() + sec6.len() + sec7.len() + 4;
+        let mut msg = Vec::with_capacity(total);
+        msg.extend_from_slice(b"GRIB");
+        msg.extend_from_slice(&[0, 0, 0, 2]);
+        msg.extend_from_slice(&(total as u64).to_be_bytes());
+        msg.extend_from_slice(&sec1);
+        msg.extend_from_slice(&sec3);
+        msg.extend_from_slice(&sec4);
+        msg.extend_from_slice(&sec5);
+        msg.extend_from_slice(&sec6);
+        msg.extend_from_slice(&sec7);
+        msg.extend_from_slice(b"7777");
+        msg
+    }
+
+    #[test]
+    fn issue29_bitmap_present_number_of_missing_and_tier2_parity() {
+        let reg = Registry::global();
+
+        // 1. GRIB2 without bitmap (indicator 255)
+        let m_no_bmp = make_grib2_bitmap_msg(8, 8, None);
+
+        // 2. GRIB2 with partial-NaN inline bitmap (3 missing out of 8, sec5 n_coded = 5)
+        let mut s6_partial = vec![0u8; 7];
+        s6_partial[0..4].copy_from_slice(&7u32.to_be_bytes());
+        s6_partial[4] = 6;
+        s6_partial[5] = 0;
+        s6_partial[6] = 0b1111_1000;
+        let m_partial = make_grib2_bitmap_msg(8, 5, Some(s6_partial));
+
+        // 3. GRIB2 with all-NaN inline bitmap (8 missing out of 8, sec5 n_coded = 0)
+        let mut s6_all_nan = vec![0u8; 7];
+        s6_all_nan[0..4].copy_from_slice(&7u32.to_be_bytes());
+        s6_all_nan[4] = 6;
+        s6_all_nan[5] = 0;
+        s6_all_nan[6] = 0b0000_0000;
+        let m_all_nan = make_grib2_bitmap_msg(8, 0, Some(s6_all_nan));
+
+        // 4. Multi-submessage GRIB2 reusing bitmap via indicator 254
+        let mut s1 = vec![0u8; 21];
+        s1[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s1[4] = 1;
+        let mut s3 = vec![0u8; 72];
+        s3[0..4].copy_from_slice(&72u32.to_be_bytes());
+        s3[4] = 3;
+        s3[6..10].copy_from_slice(&8u32.to_be_bytes());
+        s3[30..34].copy_from_slice(&8u32.to_be_bytes());
+        s3[34..38].copy_from_slice(&1u32.to_be_bytes());
+        let mut s4_a = vec![0u8; 34];
+        s4_a[0..4].copy_from_slice(&34u32.to_be_bytes());
+        s4_a[4] = 4;
+        let mut s5_a = vec![0u8; 21];
+        s5_a[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s5_a[4] = 5;
+        s5_a[5..9].copy_from_slice(&6u32.to_be_bytes());
+        let s6_a = vec![0, 0, 0, 7, 6, 0, 0b1111_1100]; // 6 valid, 2 missing
+        let s7_a = vec![0, 0, 0, 5, 7];
+
+        let mut s4_b = vec![0u8; 34];
+        s4_b[0..4].copy_from_slice(&34u32.to_be_bytes());
+        s4_b[4] = 4;
+        let mut s5_b = vec![0u8; 21];
+        s5_b[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s5_b[4] = 5;
+        s5_b[5..9].copy_from_slice(&6u32.to_be_bytes());
+        let s6_b_reuse = vec![0, 0, 0, 6, 6, 254];
+        let s7_b = vec![0, 0, 0, 5, 7];
+        let tot_multi = 16
+            + s1.len()
+            + s3.len()
+            + s4_a.len()
+            + s5_a.len()
+            + s6_a.len()
+            + s7_a.len()
+            + s4_b.len()
+            + s5_b.len()
+            + s6_b_reuse.len()
+            + s7_b.len()
+            + 4;
+        let mut m_multi = Vec::with_capacity(tot_multi);
+        m_multi.extend_from_slice(b"GRIB");
+        m_multi.extend_from_slice(&[0, 0, 0, 2]);
+        m_multi.extend_from_slice(&(tot_multi as u64).to_be_bytes());
+        for sec in [
+            &s1,
+            &s3,
+            &s4_a,
+            &s5_a,
+            &s6_a,
+            &s7_a,
+            &s4_b,
+            &s5_b,
+            &s6_b_reuse,
+            &s7_b,
+        ] {
+            m_multi.extend_from_slice(sec);
+        }
+        m_multi.extend_from_slice(b"7777");
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&m_no_bmp);
+        stream.extend_from_slice(&m_partial);
+        stream.extend_from_slice(&m_all_nan);
+        stream.extend_from_slice(&m_multi);
+
+        let gf = GribFile::from_bytes(stream);
+        let metas = gf.resolve_all_meta(reg, false, false);
+        assert_eq!(metas.len(), 5);
+
+        assert!(!metas[0].bitmap_present);
+        assert_eq!(metas[0].number_of_missing, 0);
+
+        assert!(metas[1].bitmap_present);
+        assert_eq!(metas[1].number_of_missing, 3);
+
+        assert!(metas[2].bitmap_present);
+        assert_eq!(metas[2].number_of_missing, 8);
+
+        assert!(metas[3].bitmap_present);
+        assert_eq!(metas[3].number_of_missing, 2);
+
+        assert!(metas[4].bitmap_present);
+        assert_eq!(metas[4].number_of_missing, 2);
+
+        // Fallback check: sec5_n_coded > n_points forces BitmapRef::count_valid fallback
+        assert_eq!(
+            grib2_number_of_missing(&[0, 0, 0, 21, 5, 0, 0, 0, 99], Some(&s6_a), 8),
+            2
+        );
+
+        // Tier-2 pushdown parity for bitmapPresent and numberOfMissing
+        let p_bmp1 = FilterPredicate::new(vec![FilterClause::eq_int("bitmapPresent", 1).unwrap()]);
+        assert_filtered_equals_full(&gf, reg, &p_bmp1, true);
+        assert_eq!(
+            gf.resolve_metadata_filtered(reg, false, false, &p_bmp1)
+                .len(),
+            4
+        );
+
+        let p_bmp0 = FilterPredicate::new(vec![FilterClause::eq_int("bitmapPresent", 0).unwrap()]);
+        assert_filtered_equals_full(&gf, reg, &p_bmp0, true);
+        assert_eq!(
+            gf.resolve_metadata_filtered(reg, false, false, &p_bmp0)
+                .len(),
+            1
+        );
+
+        let p_miss2 = FilterPredicate::new(vec![
+            FilterClause::eq_int("bitmapPresent", 1).unwrap(),
+            FilterClause::eq_int("numberOfMissing", 2).unwrap(),
+        ]);
+        assert_filtered_equals_full(&gf, reg, &p_miss2, true);
+        let res_miss2 = gf.resolve_metadata_filtered(reg, false, false, &p_miss2);
+        assert_eq!(res_miss2.len(), 2);
+        assert_eq!(res_miss2[0].index, 3);
+        assert_eq!(res_miss2[1].index, 4);
+
+        // GRIB1 inline bitmap end-to-end test (sec1[7] = 0xc0 => GDS + BMS present)
+        let mut g1_s1 = vec![0u8; 28];
+        g1_s1[0..3].copy_from_slice(&[0, 0, 28]);
+        g1_s1[3] = 128;
+        g1_s1[4] = 98;
+        g1_s1[7] = 0xc0; // GDS (0x80) + BMS (0x40)
+        g1_s1[8] = 130;
+        g1_s1[9] = 100;
+        g1_s1[12] = 24;
+        g1_s1[13] = 1;
+        g1_s1[14] = 15;
+        g1_s1[24] = 21;
+        let mut g1_s2 = vec![0u8; 32];
+        g1_s2[0..3].copy_from_slice(&[0, 0, 32]);
+        g1_s2[5] = 0;
+        g1_s2[6..8].copy_from_slice(&2u16.to_be_bytes());
+        g1_s2[8..10].copy_from_slice(&2u16.to_be_bytes());
+        let g1_s3 = vec![0, 0, 7, 0, 0, 0, 0b1010_0000]; // 2 valid bits out of 4 -> 2 missing
+        let g1_s4 = vec![0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 16, 0];
+        let g1_tot = 8 + g1_s1.len() + g1_s2.len() + g1_s3.len() + g1_s4.len() + 4;
+        let mut g1_msg = Vec::with_capacity(g1_tot);
+        g1_msg.extend_from_slice(b"GRIB");
+        g1_msg.extend_from_slice(&[(g1_tot >> 16) as u8, (g1_tot >> 8) as u8, g1_tot as u8, 1]);
+        g1_msg.extend_from_slice(&g1_s1);
+        g1_msg.extend_from_slice(&g1_s2);
+        g1_msg.extend_from_slice(&g1_s3);
+        g1_msg.extend_from_slice(&g1_s4);
+        g1_msg.extend_from_slice(b"7777");
+
+        // Second GRIB1 message without bitmap (sec1[7] = 0x80 => GDS only)
+        let mut g1_nobmp_s1 = g1_s1.clone();
+        g1_nobmp_s1[7] = 0x80;
+        let g1_nobmp_tot = 8 + g1_nobmp_s1.len() + g1_s2.len() + g1_s4.len() + 4;
+        let mut g1_nobmp = Vec::with_capacity(g1_nobmp_tot);
+        g1_nobmp.extend_from_slice(b"GRIB");
+        g1_nobmp.extend_from_slice(&[
+            (g1_nobmp_tot >> 16) as u8,
+            (g1_nobmp_tot >> 8) as u8,
+            g1_nobmp_tot as u8,
+            1,
+        ]);
+        g1_nobmp.extend_from_slice(&g1_nobmp_s1);
+        g1_nobmp.extend_from_slice(&g1_s2);
+        g1_nobmp.extend_from_slice(&g1_s4);
+        g1_nobmp.extend_from_slice(b"7777");
+
+        let mut g1_stream = Vec::new();
+        g1_stream.extend_from_slice(&g1_msg);
+        g1_stream.extend_from_slice(&g1_nobmp);
+        let gf1 = GribFile::from_bytes(g1_stream);
+        let m1 = gf1.resolve_all_meta(reg, false, false);
+        assert_eq!(m1.len(), 2);
+        assert!(m1[0].bitmap_present);
+        assert_eq!(m1[0].number_of_missing, 2);
+        assert!(!m1[1].bitmap_present);
+        assert_eq!(m1[1].number_of_missing, 0);
+        assert_filtered_equals_full(&gf1, reg, &p_bmp1, true);
+        assert_filtered_equals_full(&gf1, reg, &p_bmp0, true);
+        assert_filtered_equals_full(&gf1, reg, &p_miss2, true);
+        assert_eq!(
+            gf1.resolve_metadata_filtered(reg, false, false, &p_miss2)
+                .len(),
+            1
+        );
     }
 }

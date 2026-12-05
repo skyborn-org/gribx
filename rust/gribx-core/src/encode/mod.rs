@@ -42,7 +42,10 @@ pub use sections::{
     build_section0, build_section1, build_section3, build_section4, encode_surface_level,
     step_type_to_stat_proc, EnsembleSpec, Grib2EncodeSpec, GridSpec, StatisticalSpec,
 };
-pub use template::encode_from_template;
+pub use template::{
+    encode_from_template, encode_from_template_with_options, inspect_template_hints, TemplateHints,
+    TemplateOverrides, TemplatePacking,
+};
 
 use crate::error::EncodeError;
 
@@ -127,6 +130,13 @@ pub enum EncodeJob<'a> {
         values: InputValues<'a>,
         packing: PackingSpec,
     },
+    FromTemplateWithOptions {
+        template: &'a [u8],
+        values: InputValues<'a>,
+        overrides: &'a TemplateOverrides,
+        packing: TemplatePacking,
+        sub_index: usize,
+    },
 }
 
 #[inline]
@@ -142,6 +152,20 @@ fn estimate_job_output_bytes(job: &EncodeJob<'_>) -> usize {
             values,
             packing,
         } => template.len().min(4096) + 256 + estimate_sections_5_6_7_len(values.len(), *packing),
+        EncodeJob::FromTemplateWithOptions {
+            template,
+            values,
+            packing,
+            ..
+        } => {
+            let pack_est = match packing {
+                TemplatePacking::Explicit(spec) => estimate_sections_5_6_7_len(values.len(), *spec),
+                TemplatePacking::Inherit { bits_per_value, .. } => {
+                    64 + (values.len() * bits_per_value.unwrap_or(16) as usize).div_ceil(8)
+                }
+            };
+            template.len().min(4096) + 256 + pack_est
+        }
     }
 }
 
@@ -159,6 +183,15 @@ pub fn encode_grib2_batch(jobs: &[EncodeJob<'_>]) -> Result<Vec<Vec<u8>>, Encode
                 values,
                 packing,
             } => encode_from_template(template, *values, *packing),
+            EncodeJob::FromTemplateWithOptions {
+                template,
+                values,
+                overrides,
+                packing,
+                sub_index,
+            } => encode_from_template_with_options(
+                template, *values, overrides, *packing, *sub_index,
+            ),
         }
     };
 

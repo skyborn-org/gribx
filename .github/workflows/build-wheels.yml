@@ -112,6 +112,9 @@ jobs:
               for tag in $TAGS; do
                 if [ -x "/opt/python/${tag}/bin/python" ]; then
                   INTERPS+=("/opt/python/${tag}/bin/python")
+                else
+                  echo "Missing expected Python interpreter: /opt/python/${tag}/bin/python" >&2
+                  exit 1
                 fi
               done
               /opt/python/cp312-cp312/bin/maturin build --profile dist --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
@@ -127,19 +130,30 @@ jobs:
           set -euo pipefail
           python -m pip install --upgrade pip numpy xarray
           python -B - <<'PY'
-          import fnmatch, pathlib, re, zipfile
+          import fnmatch, os, pathlib, re, zipfile
           whls = sorted(pathlib.Path("dist").glob("*.whl"))
           assert whls, "No wheels found in dist/"
+          expected_tags = (
+              {"cp39", "cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
+              if os.environ.get("FULL_MATRIX") == "true"
+              else {"cp312"}
+          )
           allow = re.compile(r"^(gribx/[^/]+\.(py|pyi)|gribx/_gribx_rs[^/]*|gribx-[^/]+\.dist-info/.+)$")
+          built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, "*manylinux2014_x86_64*.whl"), f"Unexpected wheel tag: {whl.name}"
+              assert whl.stat().st_size <= 2621440, f"Wheel exceeds 2.5 MiB: {whl.name} ({whl.stat().st_size} bytes)"
+              built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
                   for name in zf.namelist():
                       if name.endswith("/"):
                           continue
                       assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
                       assert not name.endswith((".rs", ".pyc")) and "__pycache__" not in name
-          print(f"Linux wheel allowlist verified ({len(whls)} wheels)")
+          assert built_tags == expected_tags and len(whls) == len(expected_tags), (
+              f"Linux wheel matrix parity mismatch: expected {sorted(expected_tags)}, got {sorted(built_tags)} ({len(whls)} files)"
+          )
+          print(f"Linux wheel allowlist & parity verified ({len(whls)} wheels)")
           PY
           WHL=$(find dist -name '*-cp312-*manylinux2014_x86_64*.whl' | head -n 1)
           pip install --no-deps "$WHL"
@@ -207,39 +221,55 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$FULL_MATRIX" = "true" ]; then
-            VERS="3.10 3.11 3.12 3.13 3.14"
+            VERS="3.9 3.10 3.11 3.12 3.13 3.14 3.15"
           else
             VERS="3.12"
           fi
           INTERPS=()
           for v in $VERS; do
-            uv python install "$v"
-            INTERPS+=("$(uv python find "$v")")
+            uv python install --managed-python "$v"
+            INTERPS+=("$(uv python find --managed-python "$v")")
           done
-          uv tool install maturin
+          uv tool install "maturin>=1.0,<2.0"
           maturin build --profile dist --out dist --target "${{ matrix.target }}" -i "${INTERPS[@]}"
       - name: Smoke test macOS wheel
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          PY312=$(uv python find 3.12)
+          PY312=$(uv python find --managed-python 3.12)
           WHL=$(find dist -name '*-cp312-*.whl' | head -n 1)
           uv venv --python "$PY312" "$RUNNER_TEMP/smoke-venv"
           uv pip install --python "$RUNNER_TEMP/smoke-venv/bin/python" numpy xarray
           uv pip install --python "$RUNNER_TEMP/smoke-venv/bin/python" --no-deps "$WHL"
           "$RUNNER_TEMP/smoke-venv/bin/python" -B - <<'PY'
-          import pathlib, re, zipfile
+          import fnmatch, os, pathlib, re, zipfile
           whls = sorted(pathlib.Path("dist").glob("*.whl"))
           assert whls, "No wheels found in dist/"
+          expected_tags = (
+              {"cp39", "cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
+              if os.environ.get("FULL_MATRIX") == "true"
+              else {"cp312"}
+          )
+          target = os.environ["TARGET"]
+          plat_glob = "*macosx_*_arm64*.whl" if target.startswith("aarch64-") else "*macosx_*_x86_64*.whl"
           allow = re.compile(r"^(gribx/[^/]+\.(py|pyi)|gribx/_gribx_rs[^/]*|gribx-[^/]+\.dist-info/.+)$")
+          built_tags = set()
           for whl in whls:
+              assert fnmatch.fnmatch(whl.name, plat_glob), f"Unexpected wheel tag for {target}: {whl.name}"
+              assert whl.stat().st_size <= 2621440, f"Wheel exceeds 2.5 MiB: {whl.name} ({whl.stat().st_size} bytes)"
+              built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
                   for name in zf.namelist():
                       if name.endswith("/"):
                           continue
                       assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
                       assert not name.endswith((".rs", ".pyc")) and "__pycache__" not in name
-          print(f"macOS wheel allowlist verified ({len(whls)} wheels)")
+          assert built_tags == expected_tags and len(whls) == len(expected_tags), (
+              f"macOS wheel matrix parity mismatch for {target}: expected {sorted(expected_tags)}, got {sorted(built_tags)} ({len(whls)} files)"
+          )
+          print(f"macOS wheel allowlist & parity verified ({len(whls)} wheels)")
           PY
           SO=$("$RUNNER_TEMP/smoke-venv/bin/python" -B -c 'import gribx._gribx_rs as m; print(m.__file__)')
           if otool -L "$SO" | grep -E "eccodes|openjp2|aec|png"; then
@@ -294,39 +324,51 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$FULL_MATRIX" = "true" ]; then
-            VERS="3.10 3.11 3.12 3.13 3.14"
+            VERS="3.9 3.10 3.11 3.12 3.13 3.14 3.15"
           else
             VERS="3.12"
           fi
           INTERPS=()
           for v in $VERS; do
-            uv python install "$v"
-            INTERPS+=("$(uv python find "$v")")
+            uv python install --managed-python "$v"
+            INTERPS+=("$(uv python find --managed-python "$v")")
           done
-          uv tool install maturin
+          uv tool install "maturin>=1.0,<2.0"
           maturin build --profile dist --out dist -i "${INTERPS[@]}"
       - name: Smoke test Windows wheel
         shell: bash
         run: |
           set -euo pipefail
-          PY312=$(uv python find 3.12)
+          PY312=$(uv python find --managed-python 3.12)
           WHL=$(find dist -name '*-cp312-*.whl' | head -n 1)
           uv venv --python "$PY312" "$RUNNER_TEMP/smoke-venv"
           uv pip install --python "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" numpy xarray
           uv pip install --python "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" --no-deps "$WHL"
           "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" -B - <<'PY'
-          import pathlib, re, zipfile
+          import fnmatch, os, pathlib, re, zipfile
           whls = sorted(pathlib.Path("dist").glob("*.whl"))
           assert whls, "No wheels found in dist/"
+          expected_tags = (
+              {"cp39", "cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
+              if os.environ.get("FULL_MATRIX") == "true"
+              else {"cp312"}
+          )
           allow = re.compile(r"^(gribx/[^/]+\.(py|pyi)|gribx/_gribx_rs[^/]*|gribx-[^/]+\.dist-info/.+)$")
+          built_tags = set()
           for whl in whls:
+              assert fnmatch.fnmatch(whl.name, "*win_amd64.whl"), f"Unexpected wheel tag: {whl.name}"
+              assert whl.stat().st_size <= 2621440, f"Wheel exceeds 2.5 MiB: {whl.name} ({whl.stat().st_size} bytes)"
+              built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
                   for name in zf.namelist():
                       if name.endswith("/"):
                           continue
                       assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
                       assert not name.endswith((".rs", ".pyc")) and "__pycache__" not in name
-          print(f"Windows wheel allowlist verified ({len(whls)} wheels)")
+          assert built_tags == expected_tags and len(whls) == len(expected_tags), (
+              f"Windows wheel matrix parity mismatch: expected {sorted(expected_tags)}, got {sorted(built_tags)} ({len(whls)} files)"
+          )
+          print(f"Windows wheel allowlist & parity verified ({len(whls)} wheels)")
           PY
           "$RUNNER_TEMP/smoke-venv/Scripts/python.exe" -B - <<'PY'
           import numpy as np, gribx
@@ -380,6 +422,30 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Verify full 28-wheel cross-platform matrix parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import fnmatch, pathlib
+          whls = sorted(pathlib.Path("artifacts").glob("*.whl"))
+          expected_tags = {"cp39", "cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
+          platforms = {
+              "linux_x86_64": "*manylinux2014_x86_64*.whl",
+              "macos_arm64": "*macosx_*_arm64*.whl",
+              "macos_x86_64": "*macosx_*_x86_64*.whl",
+              "win_amd64": "*win_amd64.whl",
+          }
+          for plat, pat in platforms.items():
+              matched = [w for w in whls if fnmatch.fnmatch(w.name, pat)]
+              tags = {w.name.split("-")[2] for w in matched}
+              assert tags == expected_tags and len(matched) == len(expected_tags), (
+                  f"Publish matrix mismatch for {plat}: expected {sorted(expected_tags)}, got {sorted(tags)} ({len(matched)} files)"
+              )
+          assert len(whls) == 28, f"Expected 28 wheels, found {len(whls)}"
+          print("Publish matrix parity verified (28 wheels across 4 platforms x cp39-cp315)")
+          PY
 
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:

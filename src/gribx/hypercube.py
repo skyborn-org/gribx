@@ -2187,7 +2187,7 @@ def build_variable_components(
     data_var_attrs = enforce_unique_attributes(index, DATA_ATTRIBUTES_KEYS, fbk)
     grid_type = index.getone("gridType") if "gridType" in index.header_values else "unknown"
     grid_type_keys = GRID_TYPE_MAP.get(grid_type, [])
-    extra_keys = sorted(list(read_keys) + EXTRA_DATA_ATTRIBUTES_KEYS + grid_type_keys)
+    extra_keys = sorted(set(read_keys) | set(EXTRA_DATA_ATTRIBUTES_KEYS) | set(grid_type_keys))
     first = index.first()
     extra_attrs = read_data_var_attrs(first, extra_keys)
     data_var_attrs.update(extra_attrs)

@@ -17,10 +17,13 @@ use pyo3::exceptions::{PyIOError, PyIndexError, PyNotImplementedError, PyValueEr
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyBytes, PyBytesMethods, PyDict, PyList, PyMemoryView, PyString, PyTuple,
+    PyBool, PyBytes, PyBytesMethods, PyDict, PyInt, PyList, PyMemoryView, PyString, PyTuple,
 };
 use rayon::prelude::*;
 
+use gribx_core::encode::template::{
+    encode_from_template_with_options, inspect_template_hints, TemplateOverrides, TemplatePacking,
+};
 use gribx_core::grids_ext::{
     grid_spec_enrichment, AzimuthRangeGrid, BiFourierGridInfo, CrossSectionGrid,
     EquatorialAzimuthalEquidistantGrid, ExtendedGridInfo, ExtendedGridSpec, GridSpecField,
@@ -34,10 +37,10 @@ use gribx_core::{
     coalesce_byte_ranges, compare_grib_files, decode_batch_f32_file, decode_batch_f64_file,
     decode_grib_ranges, decode_submessage, decode_submessage_sliced_payload,
     encode_and_write_grib1_wavefront, encode_and_write_grib2_wavefront, encode_dual_surface_layer,
-    encode_from_template, encode_grib1_message, encode_grib2_batch, encode_grib2_message,
-    encode_surface_level, extract_submessage_grid, extract_submessage_meta, filter_grib_file,
-    filter_grib_files, gaussian_latitudes, grid_family_and_name, inspect_grib_headers,
-    parse_remote_index, parse_uuid_hex, plan_submessage_byte_ranges, probe_file, repack_grib_file,
+    encode_grib1_message, encode_grib2_batch, encode_grib2_message, encode_surface_level,
+    extract_submessage_grid, extract_submessage_meta, filter_grib_file, filter_grib_files,
+    gaussian_latitudes, grid_family_and_name, inspect_grib_headers, parse_remote_index,
+    parse_uuid_hex, plan_submessage_byte_ranges, probe_file, repack_grib_file,
     scan_files_metadata_parallel_with_options, step_type_to_stat_proc,
     vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp, CompareConfig, DecodeError,
     DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause,
@@ -264,6 +267,8 @@ fn submessage_meta_to_pydict<'a, 'py>(
     }
     d.set_item(intern!(py, "numberOfPoints"), g.number_of_points)?;
     d.set_item(intern!(py, "missingValue"), meta.missing_value)?;
+    d.set_item(intern!(py, "bitmapPresent"), i64::from(meta.bitmap_present))?;
+    d.set_item(intern!(py, "numberOfMissing"), meta.number_of_missing)?;
     d.set_item(intern!(py, "NV"), g.nv)?;
     set_str_item(
         &d,
@@ -380,9 +385,29 @@ fn submessage_meta_to_pydict<'a, 'py>(
     }
     if let Some(v) = g.dx_metres {
         d.set_item(intern!(py, "DxInMetres"), v)?;
+        if matches!(g.grid_type.as_str(), "mercator" | "mercator_lam") {
+            d.set_item(intern!(py, "DiInMetres"), v)?;
+        }
     }
     if let Some(v) = g.dy_metres {
         d.set_item(intern!(py, "DyInMetres"), v)?;
+        if matches!(g.grid_type.as_str(), "mercator" | "mercator_lam") {
+            d.set_item(intern!(py, "DjInMetres"), v)?;
+        }
+    }
+    let orientation = if matches!(
+        g.grid_type.as_str(),
+        "polar_stereographic" | "polar_stereographic_lam"
+    ) {
+        g.orientation_of_grid.or(g.lov)
+    } else {
+        g.orientation_of_grid
+    };
+    if let Some(v) = orientation {
+        d.set_item(intern!(py, "orientationOfTheGridInDegrees"), v)?;
+    }
+    if let Some(flag) = g.projection_centre_flag {
+        d.set_item(intern!(py, "projectionCentreFlag"), i64::from(flag))?;
     }
     if let Some(ref proj) = g.projection {
         match proj {
@@ -401,7 +426,6 @@ fn submessage_meta_to_pydict<'a, 'py>(
                 d.set_item(intern!(py, "LopInDegrees"), sv.lop)?;
                 d.set_item(intern!(py, "XpInGridLengths"), sv.xp)?;
                 d.set_item(intern!(py, "YpInGridLengths"), sv.yp)?;
-                d.set_item(intern!(py, "orientationOfTheGridInDegrees"), sv.orientation)?;
                 d.set_item(intern!(py, "NrInRadiusOfEarth"), sv.nr)?;
                 d.set_item(intern!(py, "Xo"), sv.xo)?;
                 d.set_item(intern!(py, "Yo"), sv.yo)?;
@@ -550,13 +574,8 @@ fn submessage_meta_to_pydict<'a, 'py>(
                     d.set_item(intern!(py, "longitudeOfStretchingPoleInDegrees"), v)?;
                 }
             }
-            ExtendedGridInfo::EquatorialAzimuthalEquidistant(eq) => {
-                d.set_item(
-                    intern!(py, "projectionCentreFlag"),
-                    eq.projection_centre_flag,
-                )?;
-            }
-            ExtendedGridInfo::VarResLatLon(_)
+            ExtendedGridInfo::EquatorialAzimuthalEquidistant(_)
+            | ExtendedGridInfo::VarResLatLon(_)
             | ExtendedGridInfo::IrregularLatLon(_)
             | ExtendedGridInfo::Grib1Local(_) => {}
         }
@@ -896,6 +915,8 @@ enum NativeKey {
     DataRepresentationTemplateNumber,
     NumberOfPoints,
     MissingValue,
+    BitmapPresent,
+    NumberOfMissing,
     Nv,
     Md5GridSection,
     UvRelativeToGrid,
@@ -932,6 +953,9 @@ enum NativeKey {
     Latin2,
     DxMetres,
     DyMetres,
+    DiMetres,
+    DjMetres,
+    ProjectionCentreFlag,
     Number,
     TotalNumber,
     DirectionNumber,
@@ -1097,6 +1121,8 @@ fn compile_key_spec(item: &str) -> Option<KeySpec> {
         }
         "numberOfPoints" => (NativeKey::NumberOfPoints, false, false),
         "missingValue" => (NativeKey::MissingValue, true, false),
+        "bitmapPresent" => (NativeKey::BitmapPresent, false, false),
+        "numberOfMissing" => (NativeKey::NumberOfMissing, false, false),
         "NV" => (NativeKey::Nv, false, false),
         "md5GridSection" => (NativeKey::Md5GridSection, false, false),
         "uvRelativeToGrid" => (NativeKey::UvRelativeToGrid, false, false),
@@ -1133,6 +1159,9 @@ fn compile_key_spec(item: &str) -> Option<KeySpec> {
         "Latin2InDegrees" => (NativeKey::Latin2, true, false),
         "DxInMetres" => (NativeKey::DxMetres, true, false),
         "DyInMetres" => (NativeKey::DyMetres, true, false),
+        "DiInMetres" => (NativeKey::DiMetres, true, false),
+        "DjInMetres" => (NativeKey::DjMetres, true, false),
+        "projectionCentreFlag" => (NativeKey::ProjectionCentreFlag, false, false),
         "number" => (NativeKey::Number, false, false),
         "totalNumber" => (NativeKey::TotalNumber, false, false),
         "directionNumber" => (NativeKey::DirectionNumber, false, false),
@@ -1508,6 +1537,11 @@ fn eval_key<'a>(meta: &'a SubmessageMeta, spec: KeySpec) -> RawVal<'a> {
             apply_cast_int(i64::try_from(g.number_of_points).unwrap_or(0), spec.cast)
         }
         NativeKey::MissingValue => apply_cast_f64(meta.missing_value, spec.cast),
+        NativeKey::BitmapPresent => apply_cast_int(i64::from(meta.bitmap_present), spec.cast),
+        NativeKey::NumberOfMissing => apply_cast_int(
+            i64::try_from(meta.number_of_missing).unwrap_or(0),
+            spec.cast,
+        ),
         NativeKey::Nv => apply_cast_int(i64::try_from(g.nv).unwrap_or(0), spec.cast),
         NativeKey::Md5GridSection => apply_cast_str(&meta.md5_grid_section, spec.cast),
         NativeKey::UvRelativeToGrid => apply_cast_int(g.uv_relative_to_grid, spec.cast),
@@ -1576,6 +1610,25 @@ fn eval_key<'a>(meta: &'a SubmessageMeta, spec: KeySpec) -> RawVal<'a> {
         NativeKey::Latin2 => apply_cast_opt_f64(g.latin2, spec.cast),
         NativeKey::DxMetres => apply_cast_opt_f64(g.dx_metres, spec.cast),
         NativeKey::DyMetres => apply_cast_opt_f64(g.dy_metres, spec.cast),
+        NativeKey::DiMetres => apply_cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(ProjectionGrid::TransverseMercator(tm)) => Some(tm.di_metres),
+                _ if matches!(g.grid_type.as_str(), "mercator" | "mercator_lam") => g.dx_metres,
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::DjMetres => apply_cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(ProjectionGrid::TransverseMercator(tm)) => Some(tm.dj_metres),
+                _ if matches!(g.grid_type.as_str(), "mercator" | "mercator_lam") => g.dy_metres,
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::ProjectionCentreFlag => {
+            apply_cast_opt_int(g.projection_centre_flag.map(i64::from), spec.cast)
+        }
         NativeKey::Number => apply_cast_opt_int(meta.number, spec.cast),
         NativeKey::TotalNumber => apply_cast_opt_int(meta.total_number, spec.cast),
         NativeKey::DirectionNumber => apply_cast_opt_int(meta.direction_number, spec.cast),
@@ -1676,6 +1729,13 @@ fn eval_key<'a>(meta: &'a SubmessageMeta, spec: KeySpec) -> RawVal<'a> {
         NativeKey::OrientationOfGrid => apply_cast_opt_f64(
             match g.projection.as_ref() {
                 Some(ProjectionGrid::SpaceView(sv)) => Some(sv.orientation),
+                _ if matches!(
+                    g.grid_type.as_str(),
+                    "polar_stereographic" | "polar_stereographic_lam"
+                ) =>
+                {
+                    g.orientation_of_grid.or(g.lov)
+                }
                 _ => g.orientation_of_grid,
             },
             spec.cast,
@@ -4853,10 +4913,7 @@ fn dict_opt_bool(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<bool>>
     Ok(Some(v.extract::<i64>()? != 0))
 }
 
-fn parse_step_unit_code(d: &Bound<'_, PyDict>) -> PyResult<u8> {
-    let Some(v) = dict_opt_item(d, &["stepUnits", "indicatorOfUnitOfTimeRange"])? else {
-        return Ok(1);
-    };
+fn parse_step_unit_obj(v: &Bound<'_, PyAny>) -> PyResult<u8> {
     if let Ok(code) = v.extract::<i64>() {
         return u8::try_from(code)
             .map_err(|_| PyValueError::new_err(format!("stepUnits {code} out of u8 range")));
@@ -4878,6 +4935,177 @@ fn parse_step_unit_code(d: &Bound<'_, PyDict>) -> PyResult<u8> {
             "unsupported stepUnits string '{other}'"
         ))),
     }
+}
+
+fn parse_step_unit_code(d: &Bound<'_, PyDict>) -> PyResult<u8> {
+    let Some(v) = dict_opt_item(d, &["stepUnits", "indicatorOfUnitOfTimeRange"])? else {
+        return Ok(1);
+    };
+    parse_step_unit_obj(&v)
+}
+
+fn parse_step_range(v: &Bound<'_, PyAny>) -> PyResult<(i64, i64)> {
+    if !v.is_instance_of::<PyBool>() {
+        if let Ok(step) = v.extract::<i64>() {
+            return Ok((step, step));
+        }
+    }
+    if let Ok(raw) = v.extract::<String>() {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err(PyValueError::new_err("stepRange string cannot be empty"));
+        }
+        if let Some(rel_idx) = s.as_bytes()[1..].iter().position(|&b| b == b'-') {
+            let split = 1 + rel_idx;
+            let start_str = s[..split].trim();
+            let end_str = s[split + 1..].trim();
+            let start = start_str.parse::<i64>().map_err(|_| {
+                PyValueError::new_err(format!("invalid start in stepRange '{raw}'"))
+            })?;
+            let end = end_str
+                .parse::<i64>()
+                .map_err(|_| PyValueError::new_err(format!("invalid end in stepRange '{raw}'")))?;
+            return Ok((start, end));
+        }
+        let step = s
+            .parse::<i64>()
+            .map_err(|_| PyValueError::new_err(format!("invalid stepRange '{raw}'")))?;
+        return Ok((step, step));
+    }
+    Err(PyValueError::new_err(
+        "stepRange must be an integer or string (e.g. '6' or '0-6')",
+    ))
+}
+
+fn surface_code_to_type_of_level(code: u8) -> Option<&'static str> {
+    match code {
+        1 => Some("surface"),
+        4 => Some("isothermZero"),
+        7 => Some("tropopause"),
+        8 => Some("nominalTop"),
+        10 => Some("entireAtmosphere"),
+        100 => Some("isobaricInhPa"),
+        101 => Some("meanSea"),
+        103 => Some("heightAboveGround"),
+        104 => Some("sigma"),
+        105 => Some("hybrid"),
+        106 => Some("depthBelowLand"),
+        109 => Some("potentialVorticity"),
+        _ => None,
+    }
+}
+
+fn parse_template_overrides(
+    meta: Option<&Bound<'_, PyDict>>,
+    template: &[u8],
+    sub_index: usize,
+    reg: &Registry,
+) -> PyResult<TemplateOverrides> {
+    let Some(d) = meta else {
+        return Ok(TemplateOverrides::default());
+    };
+    if d.is_empty() {
+        return Ok(TemplateOverrides::default());
+    }
+
+    let hints = inspect_template_hints(template, sub_index).map_err(encode_err_to_py)?;
+    let mut ov = TemplateOverrides::default();
+
+    if let Some(v) = dict_opt_item(d, &["centre"])? {
+        if !v.is_instance_of::<PyBool>() {
+            if let Ok(code) = v.extract::<i64>() {
+                ov.centre = Some(u16::try_from(code).map_err(|_| {
+                    PyValueError::new_err(format!("centre code {code} out of u16 range"))
+                })?);
+            } else {
+                let abbrev = v.extract::<String>()?;
+                let code = reg.centre_code(2, &abbrev).ok_or_else(|| {
+                    PyValueError::new_err(format!("unknown GRIB2 centre abbreviation '{abbrev}'"))
+                })?;
+                ov.centre = Some(code as u16);
+            }
+        } else {
+            return Err(PyValueError::new_err("centre cannot be a bool"));
+        }
+    }
+
+    ov.sub_centre = dict_opt_u16(d, &["subCentre"])?;
+
+    if let Some(dd) = dict_opt_i64(d, &["dataDate"])? {
+        ov.data_date = Some(
+            u32::try_from(dd)
+                .map_err(|_| PyValueError::new_err(format!("invalid dataDate {dd}")))?,
+        );
+    }
+
+    if let Some(dt) = dict_opt_i64(d, &["dataTime"])? {
+        ov.data_time = Some(
+            u32::try_from(dt)
+                .map_err(|_| PyValueError::new_err(format!("invalid dataTime {dt}")))?,
+        );
+    }
+
+    ov.generating_process_identifier = dict_opt_u8(d, &["generatingProcessIdentifier"])?;
+    ov.type_of_level = dict_opt_str(d, &["typeOfLevel"])?;
+    ov.level = dict_opt_f64(d, &["level"])?;
+
+    if let Some(su_obj) = dict_opt_item(d, &["stepUnits", "indicatorOfUnitOfTimeRange"])? {
+        ov.step_units = Some(parse_step_unit_obj(&su_obj)?);
+    }
+
+    let step_range = dict_opt_item(d, &["stepRange"])?
+        .map(|v| parse_step_range(&v))
+        .transpose()?;
+    let start_i64 =
+        dict_opt_i64(d, &["startStep", "forecastTime"])?.or_else(|| step_range.map(|p| p.0));
+    let end_i64 = dict_opt_i64(d, &["endStep"])?.or_else(|| step_range.map(|p| p.1));
+
+    ov.start_step = start_i64
+        .map(|v| {
+            i32::try_from(v)
+                .map_err(|_| PyValueError::new_err(format!("startStep {v} out of i32 range")))
+        })
+        .transpose()?;
+    ov.end_step = end_i64
+        .map(|v| {
+            i32::try_from(v)
+                .map_err(|_| PyValueError::new_err(format!("endStep {v} out of i32 range")))
+        })
+        .transpose()?;
+    ov.step_type = dict_opt_str(d, &["stepType"])?;
+
+    let disc_opt = dict_opt_u8(d, &["discipline"])?;
+    let cat_opt = dict_opt_u8(d, &["parameterCategory"])?;
+    let num_opt = dict_opt_u8(d, &["parameterNumber"])?;
+    let short_name = dict_opt_str(d, &["shortName"])?;
+    let param_id = dict_opt_i64(d, &["paramId"])?;
+
+    if (short_name.is_some() || param_id.is_some())
+        && (disc_opt.is_none() || cat_opt.is_none() || num_opt.is_none())
+    {
+        let eff_tol = ov.type_of_level.as_deref().or_else(|| {
+            hints
+                .type_of_first_fixed_surface
+                .and_then(surface_code_to_type_of_level)
+        });
+        let looked = reg
+            .lookup_grib2_param(short_name.as_deref(), param_id, eff_tol)
+            .or_else(|| reg.lookup_grib2_param(short_name.as_deref(), param_id, None))
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "failed to resolve GRIB2 parameter triplet from shortName={short_name:?}, paramId={param_id:?}, typeOfLevel={eff_tol:?}"
+                ))
+            })?;
+        ov.discipline = Some(disc_opt.unwrap_or(looked.discipline));
+        ov.parameter_category = Some(cat_opt.unwrap_or(looked.parameter_category));
+        ov.parameter_number = Some(num_opt.unwrap_or(looked.parameter_number));
+    } else {
+        ov.discipline = disc_opt;
+        ov.parameter_category = cat_opt;
+        ov.parameter_number = num_opt;
+    }
+
+    Ok(ov)
 }
 
 fn parse_grib2_encode_spec(
@@ -5058,8 +5286,13 @@ fn parse_grib2_encode_spec(
     }
 
     spec.indicator_of_unit_of_time_range = parse_step_unit_code(d)?;
-    let start_step = dict_opt_i64(d, &["startStep", "forecastTime"])?.unwrap_or(0);
-    let end_step = dict_opt_i64(d, &["endStep"])?;
+    let step_range = dict_opt_item(d, &["stepRange"])?
+        .map(|v| parse_step_range(&v))
+        .transpose()?;
+    let start_step = dict_opt_i64(d, &["startStep", "forecastTime"])?
+        .or_else(|| step_range.map(|p| p.0))
+        .unwrap_or(0);
+    let end_step = dict_opt_i64(d, &["endStep"])?.or_else(|| step_range.map(|p| p.1));
     spec.forecast_time = start_step;
 
     let step_type = dict_opt_str(d, &["stepType"])?;
@@ -6932,14 +7165,35 @@ fn parse_grib1_encode_spec(
     }
 
     spec.unit_of_time_range = parse_step_unit_code(d)?;
-    if let Some(p1) = dict_opt_u8(d, &["P1", "startStep"])? {
-        spec.p1 = p1;
+    let step_range = dict_opt_item(d, &["stepRange"])?
+        .map(|v| parse_step_range(&v))
+        .transpose()?;
+    if let Some(p1_val) = dict_opt_i64(d, &["P1", "startStep"])?.or_else(|| step_range.map(|p| p.0))
+    {
+        spec.p1 = u8::try_from(p1_val).map_err(|_| {
+            PyValueError::new_err(format!(
+                "GRIB1 P1/startStep {p1_val} out of u8 range (0..=255)"
+            ))
+        })?;
     }
-    if let Some(p2) = dict_opt_u8(d, &["P2", "endStep"])? {
-        spec.p2 = p2;
+    if let Some(p2_val) = dict_opt_i64(d, &["P2", "endStep"])?.or_else(|| step_range.map(|p| p.1)) {
+        spec.p2 = u8::try_from(p2_val).map_err(|_| {
+            PyValueError::new_err(format!(
+                "GRIB1 P2/endStep {p2_val} out of u8 range (0..=255)"
+            ))
+        })?;
     }
     if let Some(tri) = dict_opt_u8(d, &["timeRangeIndicator"])? {
         spec.time_range_indicator = tri;
+    } else if let Some(st) = dict_opt_str(d, &["stepType"])? {
+        spec.time_range_indicator = match st.as_str() {
+            "instant" => 0,
+            "avg" => 3,
+            "accum" => 4,
+            _ => spec.time_range_indicator,
+        };
+    } else if step_range.is_some() && spec.p2 > spec.p1 {
+        spec.time_range_indicator = 4;
     }
     if let Some(pv_obj) = dict_opt_item(d, &["pv"])? {
         spec.pv = extract_f64_values(&pv_obj)?;
@@ -7095,20 +7349,21 @@ fn extract_bytes_slice<'py>(
 #[pyfunction]
 #[pyo3(
     name = "encode_grib2_message",
-    signature = (values, meta, packing="simple", bits_per_value=16, decimal_scale_factor=0, precision=1, template=None, definitions_path=None, edition=2)
+    signature = (values, meta, packing=None, bits_per_value=None, decimal_scale_factor=None, precision=1, template=None, definitions_path=None, edition=2, sub_index=0)
 )]
 #[allow(clippy::too_many_arguments)]
 fn encode_grib2_message_py<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     meta: Option<Bound<'py, PyDict>>,
-    packing: &str,
-    bits_per_value: u8,
-    decimal_scale_factor: i16,
+    packing: Option<&str>,
+    bits_per_value: Option<u8>,
+    decimal_scale_factor: Option<i16>,
     precision: u8,
     template: Option<&Bound<'py, PyAny>>,
     definitions_path: Option<Vec<String>>,
     edition: u8,
+    sub_index: usize,
 ) -> PyResult<Bound<'py, PyBytes>> {
     if !matches!(edition, 1 | 2) {
         return Err(PyValueError::new_err(format!(
@@ -7123,43 +7378,67 @@ fn encode_grib2_message_py<'py>(
                 "template cloning is only supported for GRIB edition 2",
             ));
         }
-        if !matches!(packing, "simple" | "grid_simple") {
+        let pack_name = packing.unwrap_or("simple");
+        if !matches!(pack_name, "simple" | "grid_simple") {
             return Err(PyValueError::new_err(format!(
-                "unsupported GRIB1 packing '{packing}', expected 'simple' or 'grid_simple'"
+                "unsupported GRIB1 packing '{pack_name}', expected 'simple' or 'grid_simple'"
             )));
         }
+        let bpv = bits_per_value.unwrap_or(16);
+        let dec = decimal_scale_factor.unwrap_or(0);
         let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
         let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
         let spec = parse_grib1_encode_spec(meta.as_ref(), send_vals.len(), reg)?;
         let bytes = py
             .detach(move || unsafe {
-                encode_grib1_message(
-                    send_vals.as_input_values(),
-                    &spec,
-                    bits_per_value,
-                    decimal_scale_factor,
-                )
+                encode_grib1_message(send_vals.as_input_values(), &spec, bpv, dec)
             })
             .map_err(encode_err_to_py)?;
         drop(owners);
         return Ok(PyBytes::new(py, &bytes));
     }
-    let pack_spec = parse_packing_spec(
-        packing,
-        bits_per_value,
-        decimal_scale_factor,
-        precision,
-        meta.as_ref(),
-    )?;
+    let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
+    let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
     let bytes = if let Some(tmpl_obj) = template {
         let send_tmpl = extract_bytes_slice(tmpl_obj, &mut owners)?;
+        let tpl_packing = match packing {
+            None | Some("template") => TemplatePacking::Inherit {
+                bits_per_value,
+                decimal_scale_factor,
+            },
+            Some(pack_name) => TemplatePacking::Explicit(parse_packing_spec(
+                pack_name,
+                bits_per_value.unwrap_or(16),
+                decimal_scale_factor.unwrap_or(0),
+                precision,
+                meta.as_ref(),
+            )?),
+        };
+        let overrides = parse_template_overrides(
+            meta.as_ref(),
+            unsafe { send_tmpl.as_slice() },
+            sub_index,
+            reg,
+        )?;
         py.detach(move || unsafe {
-            encode_from_template(send_tmpl.as_slice(), send_vals.as_input_values(), pack_spec)
+            encode_from_template_with_options(
+                send_tmpl.as_slice(),
+                send_vals.as_input_values(),
+                &overrides,
+                tpl_packing,
+                sub_index,
+            )
         })
         .map_err(encode_err_to_py)?
     } else {
-        let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
-        let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
+        let pack_name = packing.unwrap_or("simple");
+        let pack_spec = parse_packing_spec(
+            pack_name,
+            bits_per_value.unwrap_or(16),
+            decimal_scale_factor.unwrap_or(0),
+            precision,
+            meta.as_ref(),
+        )?;
         let spec = parse_grib2_encode_spec(meta.as_ref(), send_vals.len(), reg)?;
         py.detach(move || unsafe {
             encode_grib2_message(send_vals.as_input_values(), &spec, pack_spec)
@@ -7233,7 +7512,9 @@ enum OwnedEncodeJob {
     FromTemplate {
         template: SendBytes,
         values: SendValues,
-        packing: PackingSpec,
+        overrides: TemplateOverrides,
+        packing: TemplatePacking,
+        sub_index: usize,
     },
 }
 
@@ -7278,14 +7559,12 @@ fn write_grib2_messages<'py>(
     for item_res in messages.try_iter()? {
         let item = item_res?;
         let tup = item.cast::<PyTuple>().map_err(|_| {
-            PyValueError::new_err(
-                "each message entry must be a 7-tuple (values, meta, packing, bpv, dec_scale, precision, template)",
-            )
+            PyValueError::new_err("each message entry must be a 7-tuple or 8-tuple")
         })?;
-        if tup.len() != 7 {
+        let tup_len = tup.len();
+        if tup_len != 7 && tup_len != 8 {
             return Err(PyValueError::new_err(format!(
-                "each message entry must have 7 items, got {}",
-                tup.len()
+                "each message entry must have 7 or 8 items, got {tup_len}"
             )));
         }
         let values = extract_input_values(&tup.get_item(0)?, &mut owners)?;
@@ -7295,16 +7574,57 @@ fn write_grib2_messages<'py>(
         } else {
             Some(meta_obj.extract()?)
         };
-        let packing_str: String = tup.get_item(2)?.extract()?;
-        let bpv: u8 = tup.get_item(3)?.extract()?;
-        let dec_scale: i16 = tup.get_item(4)?.extract()?;
-        let precision: u8 = tup.get_item(5)?.extract()?;
-        let tmpl_obj = tup.get_item(6)?;
-        let template: Option<SendBytes> = if tmpl_obj.is_none() {
-            None
+        let packing_opt: Option<String> = tup.get_item(2)?.extract()?;
+        let bpv_opt: Option<u8> = tup.get_item(3)?.extract()?;
+        let dec_opt: Option<i16> = tup.get_item(4)?.extract()?;
+
+        let (precision, template, row_edition, sub_index): (
+            u8,
+            Option<SendBytes>,
+            Option<u8>,
+            usize,
+        ) = if tup_len == 7 {
+            let precision: u8 = tup.get_item(5)?.extract()?;
+            let tmpl_obj = tup.get_item(6)?;
+            let template = if tmpl_obj.is_none() {
+                None
+            } else {
+                Some(extract_bytes_slice(&tmpl_obj, &mut owners)?)
+            };
+            (precision, template, None, 0)
         } else {
-            Some(extract_bytes_slice(&tmpl_obj, &mut owners)?)
+            let item5 = tup.get_item(5)?;
+            if item5.is_instance_of::<PyInt>() && !item5.is_instance_of::<PyBool>() {
+                // (values, meta, packing, bpv, dec_scale, precision, template, sub_index)
+                let precision: u8 = item5.extract()?;
+                let tmpl_obj = tup.get_item(6)?;
+                let template = if tmpl_obj.is_none() {
+                    None
+                } else {
+                    Some(extract_bytes_slice(&tmpl_obj, &mut owners)?)
+                };
+                let sub_idx: usize = tup.get_item(7)?.extract()?;
+                (precision, template, None, sub_idx)
+            } else {
+                // (values, meta, packing, bpv, dec_scale, template, edition, sub_index)
+                let template = if item5.is_none() {
+                    None
+                } else {
+                    Some(extract_bytes_slice(&item5, &mut owners)?)
+                };
+                let row_ed: Option<u8> = tup.get_item(6)?.extract()?;
+                let sub_idx: usize = tup.get_item(7)?.extract()?;
+                (1, template, row_ed, sub_idx)
+            }
         };
+
+        if let Some(re) = row_edition {
+            if re != edition {
+                return Err(PyValueError::new_err(format!(
+                    "message entry edition {re} does not match write_grib2_messages edition={edition}"
+                )));
+            }
+        }
 
         if edition == 1 {
             if template.is_some() {
@@ -7312,30 +7632,58 @@ fn write_grib2_messages<'py>(
                     "template cloning is only supported for GRIB edition 2",
                 ));
             }
-            if !matches!(packing_str.as_str(), "simple" | "grid_simple") {
+            let pack_name = packing_opt.as_deref().unwrap_or("simple");
+            if !matches!(pack_name, "simple" | "grid_simple") {
                 return Err(PyValueError::new_err(format!(
-                    "unsupported GRIB1 packing '{packing_str}', expected 'simple' or 'grid_simple'"
+                    "unsupported GRIB1 packing '{pack_name}', expected 'simple' or 'grid_simple'"
                 )));
             }
             let spec = parse_grib1_encode_spec(meta_dict.as_ref(), values.len(), reg)?;
             grib1_jobs.push(OwnedGrib1Job {
                 values,
                 spec,
-                bits_per_value: bpv,
-                decimal_scale_factor: dec_scale,
+                bits_per_value: bpv_opt.unwrap_or(16),
+                decimal_scale_factor: dec_opt.unwrap_or(0),
             });
             continue;
         }
 
-        let pack_spec =
-            parse_packing_spec(&packing_str, bpv, dec_scale, precision, meta_dict.as_ref())?;
         if let Some(tmpl) = template {
+            let tpl_packing = match packing_opt.as_deref() {
+                None | Some("template") => TemplatePacking::Inherit {
+                    bits_per_value: bpv_opt,
+                    decimal_scale_factor: dec_opt,
+                },
+                Some(pack_name) => TemplatePacking::Explicit(parse_packing_spec(
+                    pack_name,
+                    bpv_opt.unwrap_or(16),
+                    dec_opt.unwrap_or(0),
+                    precision,
+                    meta_dict.as_ref(),
+                )?),
+            };
+            let overrides = parse_template_overrides(
+                meta_dict.as_ref(),
+                unsafe { tmpl.as_slice() },
+                sub_index,
+                reg,
+            )?;
             owned_jobs.push(OwnedEncodeJob::FromTemplate {
                 template: tmpl,
                 values,
-                packing: pack_spec,
+                overrides,
+                packing: tpl_packing,
+                sub_index,
             });
         } else {
+            let pack_name = packing_opt.as_deref().unwrap_or("simple");
+            let pack_spec = parse_packing_spec(
+                pack_name,
+                bpv_opt.unwrap_or(16),
+                dec_opt.unwrap_or(0),
+                precision,
+                meta_dict.as_ref(),
+            )?;
             let spec = parse_grib2_encode_spec(meta_dict.as_ref(), values.len(), reg)?;
             owned_jobs.push(OwnedEncodeJob::FromSpec {
                 values,
@@ -7391,11 +7739,15 @@ fn write_grib2_messages<'py>(
                         OwnedEncodeJob::FromTemplate {
                             template,
                             values,
+                            overrides,
                             packing,
-                        } => EncodeJob::FromTemplate {
+                            sub_index,
+                        } => EncodeJob::FromTemplateWithOptions {
                             template: unsafe { template.as_slice() },
                             values: unsafe { values.as_input_values() },
+                            overrides,
                             packing: *packing,
+                            sub_index: *sub_index,
                         },
                     })
                     .collect();

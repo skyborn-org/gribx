@@ -156,16 +156,18 @@ def lookup_grib2_param(
 #   "bifourier_complex"
 #   "log_simple" | "grid_simple_log_preprocessing"
 #   "run_length" | "grid_run_length"
+#   "template" (when encoding from a template; equivalent to packing=None)
 def encode_grib2_message(
     values: Any,
     meta: dict[str, Any] | None = None,
-    packing: str = "simple",
-    bits_per_value: int = 16,
-    decimal_scale_factor: int = 0,
+    packing: str | None = None,
+    bits_per_value: int | None = None,
+    decimal_scale_factor: int | None = None,
     precision: int = 1,
     template: bytes | None = None,
     definitions_path: list[str] | None = None,
     edition: int = 2,
+    sub_index: int = 0,
 ) -> bytes: ...
 def encode_grib1_message(
     values: Any,
@@ -177,7 +179,29 @@ def encode_grib1_message(
 def bundle_grib2_messages(messages: list[bytes]) -> bytes: ...
 def write_grib2_messages(
     path: str,
-    messages: list[tuple[Any, dict[str, Any] | None, str, int, int, int, bytes | None]],
+    messages: list[
+        tuple[Any, dict[str, Any] | None, str | None, int | None, int | None, int, bytes | None]
+        | tuple[
+            Any,
+            dict[str, Any] | None,
+            str | None,
+            int | None,
+            int | None,
+            int,
+            bytes | None,
+            int,
+        ]
+        | tuple[
+            Any,
+            dict[str, Any] | None,
+            str | None,
+            int | None,
+            int | None,
+            bytes | None,
+            int | None,
+            int,
+        ]
+    ],
     mode: str = "wb",
     definitions_path: list[str] | None = None,
     bundle_submessages: bool = False,

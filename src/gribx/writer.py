@@ -97,6 +97,7 @@ _IGNORED_GRIB_ATTRS = frozenset(
 )
 
 _UNSET = object()
+_STAT_STEP_TYPES = ("accum", "avg", "max", "min", "diff", "rms", "sd", "cov", "ratio")
 _PACKING_META_KEYS = ("packingType", "bitsPerValue", "decimalScaleFactor", "precision")
 
 
@@ -212,6 +213,233 @@ def _infer_lon_scan(lons: np.ndarray) -> tuple[int, float]:
         return 0, float(np.mean(diffs_pos))
     diffs_neg = np.where(diffs > 180.0, diffs - 360.0, diffs)
     return 1, float(np.mean(-diffs_neg))
+
+
+_PROJECTED_FIRST_CORNER_GRIDS = frozenset(
+    {
+        "lambert",
+        "lambert_lam",
+        "mercator",
+        "mercator_lam",
+        "polar_stereographic",
+        "polar_stereographic_lam",
+        "lambert_azimuthal_equal_area",
+        "laea",
+        "albers",
+        "transverse_mercator",
+        "equatorial_azimuthal_equidistant",
+    }
+)
+_PROJECTED_LAST_CORNER_GRIDS = frozenset({"mercator", "mercator_lam"})
+
+
+def _normalize_grib2_lon(lon: float) -> float:
+    """Normalize a finite longitude in degrees to WMO GRIB2 ``[0.0, 360.0)``."""
+    norm = float(lon) % 360.0
+    if norm == 360.0 or norm == 0.0:
+        return 0.0
+    return norm
+
+
+def _find_2d_coord(
+    da: xr.DataArray,
+    candidates: tuple[str, ...],
+    y_dim: str,
+    x_dim: str,
+) -> xr.DataArray | None:
+    """Return the first 2D coordinate in ``candidates`` spanning ``{y_dim, x_dim}``."""
+    target_dims = {y_dim, x_dim}
+    for name in candidates:
+        if name in da.coords:
+            coord = da.coords[name]
+            if coord.ndim == 2 and set(coord.dims) == target_dims:
+                return coord
+    return None
+
+
+def _extract_2d_corners(
+    lat_coord: xr.DataArray,
+    lon_coord: xr.DataArray,
+    y_dim: str,
+    x_dim: str,
+    *,
+    need_last: bool,
+) -> tuple[float, float, float | None, float | None]:
+    """Extract ``(lat_first, lon_first, lat_last, lon_last)`` in O(1).
+
+    In-memory NumPy coordinates are indexed directly without copying; Dask-backed
+    coordinates are batched into a single ``dask.compute(...)`` scheduler call.
+    """
+    values: list[float | None] = [None, None, None, None]
+    dask_slots: list[tuple[int, Any]] = []
+
+    for coord_idx, coord in enumerate((lat_coord, lon_coord)):
+        raw_data = getattr(getattr(coord, "variable", None), "_data", None)
+        if isinstance(raw_data, np.ndarray):
+            values[coord_idx] = float(raw_data[0, 0])
+            if need_last:
+                y_axis = coord.dims.index(y_dim)
+                x_axis = coord.dims.index(x_dim)
+                idx_last = [0, 0]
+                idx_last[y_axis] = -1
+                idx_last[x_axis] = -1
+                values[2 + coord_idx] = float(raw_data[tuple(idx_last)])
+            continue
+
+        slices = [(coord_idx, coord.isel({y_dim: 0, x_dim: 0}))]
+        if need_last:
+            slices.append((2 + coord_idx, coord.isel({y_dim: -1, x_dim: -1})))
+
+        for slot_idx, sl in slices:
+            data_obj = sl.data
+            if hasattr(data_obj, "__dask_graph__"):
+                dask_slots.append((slot_idx, data_obj))
+            else:
+                values[slot_idx] = float(sl.values)
+
+    if dask_slots:
+        import dask
+
+        computed = dask.compute(*(obj for _, obj in dask_slots))
+        for (slot_idx, _), val in zip(dask_slots, computed):
+            values[slot_idx] = float(val)
+
+    return values[0], values[1], values[2], values[3]  # type: ignore[return-value]
+
+
+def _geo_to_rotated_latlon(
+    geo_lat: float,
+    geo_lon: float,
+    south_pole_lat: float,
+    south_pole_lon: float,
+    angle_of_rotation: float = 0.0,
+) -> tuple[float, float]:
+    """Invert spherical unrotation from geographic ``(lat, lon)`` to rotated ``(lat, lon)``."""
+    lat_rad = math.radians(geo_lat)
+    lon_rad = math.radians(geo_lon + angle_of_rotation)
+    cos_lat = math.cos(lat_rad)
+    x = math.cos(lon_rad) * cos_lat
+    y = math.sin(lon_rad) * cos_lat
+    z = math.sin(lat_rad)
+
+    t = math.radians(-(90.0 + south_pole_lat))
+    o = math.radians(-south_pole_lon)
+    sin_t = math.sin(t)
+    cos_t = math.cos(t)
+    sin_o = math.sin(o)
+    cos_o = math.cos(o)
+
+    x_rot_z = cos_o * x - sin_o * y
+    yd = sin_o * x + cos_o * y
+    xd = cos_t * x_rot_z - sin_t * z
+    zd = max(-1.0, min(1.0, sin_t * x_rot_z + cos_t * z))
+
+    rlat = math.degrees(math.asin(zd))
+    rlon = math.degrees(math.atan2(yd, xd))
+    return rlat, _normalize_grib2_lon(rlon)
+
+
+def _populate_yx_projected_corners(
+    da: xr.DataArray,
+    y_dim: str,
+    x_dim: str,
+    ny: int,
+    nx: int,
+    meta: dict[str, Any],
+) -> None:
+    """Derive GRIB2 Section 3 corner lat/lon in O(1) from 2D ``(y, x)`` coordinates."""
+    if ny <= 0 or nx <= 0:
+        return
+    grid_type = str(meta.get("gridType", "")).strip()
+    is_rotated = grid_type == "rotated_ll"
+    if not is_rotated and grid_type not in _PROJECTED_FIRST_CORNER_GRIDS:
+        return
+
+    if is_rotated:
+        need_last = True
+        if (
+            "latitudeOfSouthernPoleInDegrees" not in meta
+            or "longitudeOfSouthernPoleInDegrees" not in meta
+        ):
+            return
+        try:
+            sp_lat = float(meta["latitudeOfSouthernPoleInDegrees"])
+            sp_lon = float(meta["longitudeOfSouthernPoleInDegrees"])
+            angle = float(meta.get("angleOfRotationInDegrees", 0.0))
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(sp_lat) and math.isfinite(sp_lon) and math.isfinite(angle)):
+            return
+        if (
+            "latitudeOfFirstGridPointInDegrees" in meta
+            and "longitudeOfFirstGridPointInDegrees" in meta
+            and "latitudeOfLastGridPointInDegrees" in meta
+            and "longitudeOfLastGridPointInDegrees" in meta
+            and "jScansPositively" in meta
+        ):
+            return
+    else:
+        need_last = grid_type in _PROJECTED_LAST_CORNER_GRIDS
+        has_first = (
+            "latitudeOfFirstGridPointInDegrees" in meta
+            and "longitudeOfFirstGridPointInDegrees" in meta
+        )
+        has_last = (
+            "latitudeOfLastGridPointInDegrees" in meta
+            and "longitudeOfLastGridPointInDegrees" in meta
+        )
+        if has_first and (not need_last or has_last):
+            return
+
+    lat_coord = _find_2d_coord(da, ("latitude", "lat"), y_dim, x_dim)
+    lon_coord = _find_2d_coord(da, ("longitude", "lon"), y_dim, x_dim)
+    if lat_coord is None or lon_coord is None:
+        return
+
+    try:
+        lat_first, lon_first, lat_last, lon_last = _extract_2d_corners(
+            lat_coord, lon_coord, y_dim, x_dim, need_last=need_last
+        )
+    except (TypeError, ValueError):
+        return
+
+    if not (math.isfinite(lat_first) and math.isfinite(lon_first)):
+        return
+    if need_last and (
+        lat_last is None
+        or lon_last is None
+        or not (math.isfinite(lat_last) and math.isfinite(lon_last))
+    ):
+        return
+
+    if is_rotated:
+        assert lat_last is not None and lon_last is not None
+        rlat_first, rlon_first = _geo_to_rotated_latlon(
+            lat_first, lon_first, sp_lat, sp_lon, angle
+        )
+        rlat_last, rlon_last = _geo_to_rotated_latlon(
+            lat_last, lon_last, sp_lat, sp_lon, angle
+        )
+        if not (
+            math.isfinite(rlat_first)
+            and math.isfinite(rlon_first)
+            and math.isfinite(rlat_last)
+            and math.isfinite(rlon_last)
+        ):
+            return
+        meta.setdefault("latitudeOfFirstGridPointInDegrees", rlat_first)
+        meta.setdefault("longitudeOfFirstGridPointInDegrees", rlon_first)
+        meta.setdefault("latitudeOfLastGridPointInDegrees", rlat_last)
+        meta.setdefault("longitudeOfLastGridPointInDegrees", rlon_last)
+        meta.setdefault("jScansPositively", 1 if (ny > 1 and rlat_last > rlat_first) else 0)
+        return
+
+    meta.setdefault("latitudeOfFirstGridPointInDegrees", lat_first)
+    meta.setdefault("longitudeOfFirstGridPointInDegrees", _normalize_grib2_lon(lon_first))
+    if need_last:
+        assert lat_last is not None and lon_last is not None
+        meta.setdefault("latitudeOfLastGridPointInDegrees", lat_last)
+        meta.setdefault("longitudeOfLastGridPointInDegrees", _normalize_grib2_lon(lon_last))
 
 
 def _populate_spatial_meta(
@@ -362,8 +590,9 @@ def _populate_spatial_meta(
         meta.setdefault("gridType", "Hovmoller")
 
     elif layout_kind == "yx":
-        ny = int(da.sizes["y"])
-        nx = int(da.sizes["x"])
+        y_dim, x_dim = spatial_dims
+        ny = int(da.sizes[y_dim])
+        nx = int(da.sizes[x_dim])
         meta["Nx"] = nx
         meta["Ni"] = nx
         meta["Ny"] = ny
@@ -372,6 +601,7 @@ def _populate_spatial_meta(
             raise ValueError(
                 f"2D ('y', 'x') variable {da.name!r} requires 'GRIB_gridType' or grib_keys['gridType']"
             )
+        _populate_yx_projected_corners(da, y_dim, x_dim, ny, nx, meta)
 
     # Arrays coming from xarray are already un-alternated and row-major.
     meta["jPointsAreConsecutive"] = 0
@@ -528,30 +758,46 @@ def _as_dataset(dataset: xr.Dataset | xr.DataArray) -> xr.Dataset:
 def _encode_kwargs_from_meta(meta: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Separate top-level encoder control arguments from metadata dictionary."""
     clean_meta = {k: _normalize_value(v) for k, v in meta.items() if v is not None}
-    packing_type = clean_meta.pop("packingType", None)
-    packing_arg = clean_meta.pop("packing", None)
-    packing = str(
-        packing_arg
-        if packing_arg is not None
-        else (packing_type if packing_type is not None else "simple")
-    )
-    bpv_camel = clean_meta.pop("bitsPerValue", None)
-    bpv_arg = clean_meta.pop("bits_per_value", None)
-    bits_per_value = int(
-        bpv_arg if bpv_arg is not None else (bpv_camel if bpv_camel is not None else 16)
-    )
-    if not (0 <= bits_per_value <= 64):
-        raise ValueError(f"bits_per_value={bits_per_value} must be in 0..=64")
-    dec_camel = clean_meta.pop("decimalScaleFactor", None)
-    dec_arg = clean_meta.pop("decimal_scale_factor", None)
-    decimal_scale_factor = int(
-        dec_arg if dec_arg is not None else (dec_camel if dec_camel is not None else 0)
-    )
-    precision = int(clean_meta.pop("precision", 1))
-    edition = int(clean_meta.pop("edition", 2))
     template = clean_meta.pop("template", None)
     if template is not None:
         template = bytes(template)
+    has_template = template is not None
+    sub_index = int(clean_meta.pop("sub_index", 0))
+    if sub_index < 0:
+        raise ValueError(f"sub_index={sub_index} must be >= 0")
+
+    packing_type = clean_meta.pop("packingType", None)
+    packing_arg = clean_meta.pop("packing", None)
+    raw_packing = packing_arg if packing_arg is not None else packing_type
+    if has_template:
+        packing: str | None = str(raw_packing) if raw_packing is not None else None
+    else:
+        packing = str(raw_packing) if raw_packing is not None else "simple"
+
+    bpv_camel = clean_meta.pop("bitsPerValue", None)
+    bpv_arg = clean_meta.pop("bits_per_value", None)
+    raw_bpv = bpv_arg if bpv_arg is not None else bpv_camel
+    if raw_bpv is not None:
+        bits_per_value: int | None = int(raw_bpv)
+        if not (0 <= bits_per_value <= 64):
+            raise ValueError(f"bits_per_value={bits_per_value} must be in 0..=64")
+    elif has_template:
+        bits_per_value = None
+    else:
+        bits_per_value = 16
+
+    dec_camel = clean_meta.pop("decimalScaleFactor", None)
+    dec_arg = clean_meta.pop("decimal_scale_factor", None)
+    raw_dec = dec_arg if dec_arg is not None else dec_camel
+    if raw_dec is not None:
+        decimal_scale_factor: int | None = int(raw_dec)
+    elif has_template:
+        decimal_scale_factor = None
+    else:
+        decimal_scale_factor = 0
+
+    precision = int(clean_meta.pop("precision", 1))
+    edition = int(clean_meta.pop("edition", 2))
     fallback = str(clean_meta.pop("fallback", "none"))
     raw_defs = clean_meta.pop("definitions_path", None)
     defs_list = [os.fspath(p) for p in raw_defs] if raw_defs is not None else None
@@ -562,6 +808,7 @@ def _encode_kwargs_from_meta(meta: dict[str, Any]) -> tuple[dict[str, Any], dict
         "precision": precision,
         "edition": edition,
         "template": template,
+        "sub_index": sub_index,
         "fallback": fallback,
         "definitions_path": defs_list,
     }
@@ -571,61 +818,65 @@ def encode_grib2(values: Any, **meta: Any) -> bytes:
     """Encode a NumPy array and metadata keyword arguments into one raw GRIB1/GRIB2 message."""
     raw = np.asarray(values)
     clean_meta, enc = _encode_kwargs_from_meta(meta)
+    bpv = enc["bits_per_value"]
     target_dtype = (
         np.float32
-        if (enc["bits_per_value"] <= 32 and raw.dtype.kind == "f" and raw.dtype.itemsize == 4)
+        if (bpv is not None and bpv <= 32 and raw.dtype.kind == "f" and raw.dtype.itemsize == 4)
         else np.float64
     )
     arr = np.ascontiguousarray(raw, dtype=target_dtype)
     edition = enc["edition"]
     if edition not in (1, 2):
         raise ValueError(f"unsupported GRIB edition {edition!r}, expected 1 or 2")
-    needs_eccodes_jpeg = _validate_fallback_and_packing(enc["packing"], enc["fallback"])
-    grid_type = clean_meta.get("gridType", "regular_ll")
-    if (
-        arr.ndim == 2
-        and "Nx" not in clean_meta
-        and "Ni" not in clean_meta
-        and "Ny" not in clean_meta
-        and "Nj" not in clean_meta
-        and grid_type
-        not in (
-            "reduced_gg",
-            "healpix",
-            "unstructured_grid",
-            "triangular_grid",
-            "irregular_latlon",
-            "azimuth_range",
-            "cross_section",
-            "Hovmoller",
-            "hovmoller",
-            "time_section",
-            "sh",
-            "rotated_sh",
-            "stretched_sh",
-            "stretched_rotated_sh",
-            "mercator_bf",
-            "polar_stereographic_bf",
-            "lambert_bf",
-        )
-    ):
-        clean_meta["Ny"], clean_meta["Nx"] = int(arr.shape[0]), int(arr.shape[1])
-    elif (
-        arr.ndim == 2
-        and grid_type == "azimuth_range"
-        and "Nr" not in clean_meta
-        and "numberOfRadials" not in clean_meta
-        and "Nb" not in clean_meta
-        and "numberOfDataBinsAlongRadials" not in clean_meta
-    ):
-        clean_meta["Nr"], clean_meta["Nb"] = int(arr.shape[0]), int(arr.shape[1])
-    elif (
-        arr.ndim == 1
-        and grid_type == "healpix"
-        and "Nside" not in clean_meta
-        and "N" not in clean_meta
-    ):
-        clean_meta["Nside"] = _infer_healpix_nside(int(arr.size), "encode_grib2 array")
+    needs_eccodes_jpeg = _validate_fallback_and_packing(
+        enc["packing"] or "template", enc["fallback"]
+    )
+    if enc["template"] is None:
+        grid_type = clean_meta.get("gridType", "regular_ll")
+        if (
+            arr.ndim == 2
+            and "Nx" not in clean_meta
+            and "Ni" not in clean_meta
+            and "Ny" not in clean_meta
+            and "Nj" not in clean_meta
+            and grid_type
+            not in (
+                "reduced_gg",
+                "healpix",
+                "unstructured_grid",
+                "triangular_grid",
+                "irregular_latlon",
+                "azimuth_range",
+                "cross_section",
+                "Hovmoller",
+                "hovmoller",
+                "time_section",
+                "sh",
+                "rotated_sh",
+                "stretched_sh",
+                "stretched_rotated_sh",
+                "mercator_bf",
+                "polar_stereographic_bf",
+                "lambert_bf",
+            )
+        ):
+            clean_meta["Ny"], clean_meta["Nx"] = int(arr.shape[0]), int(arr.shape[1])
+        elif (
+            arr.ndim == 2
+            and grid_type == "azimuth_range"
+            and "Nr" not in clean_meta
+            and "numberOfRadials" not in clean_meta
+            and "Nb" not in clean_meta
+            and "numberOfDataBinsAlongRadials" not in clean_meta
+        ):
+            clean_meta["Nr"], clean_meta["Nb"] = int(arr.shape[0]), int(arr.shape[1])
+        elif (
+            arr.ndim == 1
+            and grid_type == "healpix"
+            and "Nside" not in clean_meta
+            and "N" not in clean_meta
+        ):
+            clean_meta["Nside"] = _infer_healpix_nside(int(arr.size), "encode_grib2 array")
 
     defs_list = enc["definitions_path"]
     if needs_eccodes_jpeg:
@@ -641,6 +892,7 @@ def encode_grib2(values: Any, **meta: Any) -> bytes:
                 precision=2,
                 template=enc["template"],
                 definitions_path=defs_list,
+                sub_index=enc["sub_index"],
             )
             if defs_list is not None
             else encode_grib2_message(
@@ -649,13 +901,16 @@ def encode_grib2(values: Any, **meta: Any) -> bytes:
                 packing="ieee",
                 precision=2,
                 template=enc["template"],
+                sub_index=enc["sub_index"],
             )
         )
         return repack_with_eccodes(
             raw_ieee,
             "grid_jpeg",
-            bits_per_value=enc["bits_per_value"],
-            decimal_scale_factor=enc["decimal_scale_factor"],
+            bits_per_value=bpv if bpv is not None else 16,
+            decimal_scale_factor=(
+                enc["decimal_scale_factor"] if enc["decimal_scale_factor"] is not None else 0
+            ),
         )
 
     kwargs: dict[str, Any] = {
@@ -665,6 +920,8 @@ def encode_grib2(values: Any, **meta: Any) -> bytes:
         "precision": enc["precision"],
         "template": enc["template"],
     }
+    if enc["sub_index"] != 0:
+        kwargs["sub_index"] = enc["sub_index"]
     if defs_list is not None:
         kwargs["definitions_path"] = defs_list
     if edition != 2:
@@ -686,51 +943,57 @@ def _build_messages_for_var(
     grib_keys: dict[str, Any],
     *,
     no_warn: bool,
-    packing: str,
-    bits_per_value: int,
-    decimal_scale_factor: int,
+    packing: str | None,
+    bits_per_value: int | None,
+    decimal_scale_factor: int | None,
     precision: int,
     template_bytes: bytes | None,
     definitions_path: list[str] | None = None,
-) -> list[tuple[np.ndarray, dict[str, Any], str, int, int, int, bytes | None]]:
+    sub_index: int = 0,
+) -> list[tuple[np.ndarray, dict[str, Any], str | None, int | None, int | None, int, bytes | None, int]]:
+    has_template = template_bytes is not None
     spatial_dims, layout_kind = _detect_spatial_dims(da)
     meta_base = dict(global_meta)
     meta_base.update(_extract_grib_attrs(da.attrs))
     meta_base.update(grib_keys)
     # Apply explicit overrides only after reading coordinate defaults below too.
 
-    _populate_spatial_meta(da, spatial_dims, layout_kind, meta_base)
+    if not has_template:
+        _populate_spatial_meta(da, spatial_dims, layout_kind, meta_base)
 
     time_coord = _extract_time_coord(da)
     step_coord = "step" if ("step" in da.dims or "step" in da.coords) else None
     number_coord = "number" if ("number" in da.dims or "number" in da.coords) else None
     level_coord, resolved_tol = _find_vertical_coord(da, meta_base)
-    if (
-        level_coord is None
-        and "typeOfLevel" not in meta_base
-        and "typeOfLevel" not in grib_keys
-    ):
-        lookup_key = str(meta_base.get("shortName") or var_name)
-        if lookup_key in _DEFAULT_LEVEL_FOR_VAR:
-            default_tol, default_lvl = _DEFAULT_LEVEL_FOR_VAR[lookup_key]
-            resolved_tol = default_tol
-            meta_base.setdefault("level", default_lvl)
-    meta_base["typeOfLevel"] = grib_keys.get("typeOfLevel", resolved_tol)
+    if not has_template:
+        if (
+            level_coord is None
+            and "typeOfLevel" not in meta_base
+            and "typeOfLevel" not in grib_keys
+        ):
+            lookup_key = str(meta_base.get("shortName") or var_name)
+            if lookup_key in _DEFAULT_LEVEL_FOR_VAR:
+                default_tol, default_lvl = _DEFAULT_LEVEL_FOR_VAR[lookup_key]
+                resolved_tol = default_tol
+                meta_base.setdefault("level", default_lvl)
+        meta_base["typeOfLevel"] = grib_keys.get("typeOfLevel", resolved_tol)
 
-    if "dataDate" not in meta_base and time_coord is None and not no_warn:
-        warnings.warn(
-            f"variable {var_name!r} has no 'time' coordinate or GRIB_dataDate; defaulting to 2024-01-01",
-            UserWarning,
-            stacklevel=3,
-        )
-    meta_base.setdefault("dataDate", 20240101)
-    meta_base.setdefault("dataTime", 0)
-    meta_base.setdefault("centre", "ecmf")
+        if "dataDate" not in meta_base and time_coord is None and not no_warn:
+            warnings.warn(
+                f"variable {var_name!r} has no 'time' coordinate or GRIB_dataDate; defaulting to 2024-01-01",
+                UserWarning,
+                stacklevel=3,
+            )
+        meta_base.setdefault("dataDate", 20240101)
+        meta_base.setdefault("dataTime", 0)
+        meta_base.setdefault("centre", "ecmf")
+    elif level_coord is not None or "typeOfLevel" in meta_base or "typeOfLevel" in grib_keys:
+        meta_base["typeOfLevel"] = grib_keys.get("typeOfLevel", resolved_tol)
 
     _resolve_param_triplet(
         var_name,
         meta_base,
-        has_template=template_bytes is not None,
+        has_template=has_template,
         definitions_path=definitions_path,
     )
 
@@ -739,7 +1002,12 @@ def _build_messages_for_var(
     raw_vals = np.asarray(da_ordered.values)
     target_dtype = (
         np.float32
-        if (bits_per_value <= 32 and raw_vals.dtype.kind == "f" and raw_vals.dtype.itemsize == 4)
+        if (
+            bits_per_value is not None
+            and bits_per_value <= 32
+            and raw_vals.dtype.kind == "f"
+            and raw_vals.dtype.itemsize == 4
+        )
         else np.float64
     )
     arr_np = np.ascontiguousarray(raw_vals, dtype=target_dtype)
@@ -792,7 +1060,9 @@ def _build_messages_for_var(
     step_units_hint = da.coords[step_coord].attrs.get("units") if step_coord else None
     step_type_default = str(meta_base.get("stepType", "instant"))
 
-    messages: list[tuple[np.ndarray, dict[str, Any], str, int, int, int, bytes | None]] = []
+    messages: list[
+        tuple[np.ndarray, dict[str, Any], str | None, int | None, int | None, int, bytes | None, int]
+    ] = []
     index_ranges = [range(da.sizes[d]) for d in header_dims]
     index_tuples = list(itertools.product(*index_ranges)) if header_dims else [()]
 
@@ -816,7 +1086,7 @@ def _build_messages_for_var(
                 step_units_hint,
             )
             msg_meta["stepUnits"] = su
-            if step_type_default in ("accum", "avg", "max", "min"):
+            if step_type_default in _STAT_STEP_TYPES:
                 msg_meta.setdefault("startStep", 0)
                 msg_meta["endStep"] = sv
             else:
@@ -825,13 +1095,13 @@ def _build_messages_for_var(
         elif scalar_step is not None:
             su, sv = scalar_step
             msg_meta["stepUnits"] = su
-            if step_type_default in ("accum", "avg", "max", "min"):
+            if step_type_default in _STAT_STEP_TYPES:
                 msg_meta.setdefault("startStep", 0)
                 msg_meta["endStep"] = sv
             else:
                 msg_meta["startStep"] = sv
                 msg_meta["endStep"] = sv
-        else:
+        elif not has_template:
             msg_meta.setdefault("stepUnits", 1)
             msg_meta.setdefault("startStep", 0)
             msg_meta.setdefault("endStep", 0)
@@ -850,11 +1120,17 @@ def _build_messages_for_var(
             msg_meta["level"] = _normalize_value(header_coord_arrays[level_coord][coord_pos[level_coord]])
         elif scalar_level is not None:
             msg_meta["level"] = scalar_level
-        else:
+        elif not has_template:
             msg_meta.setdefault("level", 0)
 
         # Explicit grib_keys win over inferred coordinate values
         if grib_keys:
+            if "stepRange" in grib_keys:
+                if "startStep" not in grib_keys and "forecastTime" not in grib_keys:
+                    msg_meta.pop("startStep", None)
+                    msg_meta.pop("forecastTime", None)
+                if "endStep" not in grib_keys:
+                    msg_meta.pop("endStep", None)
             msg_meta.update(grib_keys)
         for key in _PACKING_META_KEYS:
             msg_meta.pop(key, None)
@@ -874,6 +1150,7 @@ def _build_messages_for_var(
                 decimal_scale_factor,
                 precision,
                 template_bytes,
+                sub_index,
             )
         )
 
@@ -887,20 +1164,23 @@ def to_grib(
     no_warn: bool = False,
     grib_keys: Mapping[str, Any] | None = None,
     *,
-    packing: str | Any = _UNSET,
-    bits_per_value: int | Any = _UNSET,
-    decimal_scale_factor: int | Any = _UNSET,
+    packing: str | None | Any = _UNSET,
+    bits_per_value: int | None | Any = _UNSET,
+    decimal_scale_factor: int | None | Any = _UNSET,
     precision: int | Any = _UNSET,
     template: bytes | bytearray | memoryview | None = None,
     definitions_path: Sequence[str | os.PathLike[str]] | None = None,
     fallback: str = "none",
     edition: int | Any = _UNSET,
     bundle_submessages: bool = False,
+    sub_index: int = 0,
 ) -> None:
     """Write an ``xarray.Dataset`` or ``xarray.DataArray`` to a GRIB1 or GRIB2 file."""
     ds = _as_dataset(dataset)
     if not ds.data_vars:
         raise ValueError("cannot write empty Dataset with no data variables to GRIB2")
+    if sub_index < 0:
+        raise ValueError(f"sub_index={sub_index} must be >= 0")
 
     norm_mode = _normalize_mode(mode)
     clean_grib_keys = {k: _normalize_value(v) for k, v in (grib_keys or {}).items() if v is not None}
@@ -910,23 +1190,37 @@ def to_grib(
     gk_precision = clean_grib_keys.pop("precision", None)
     gk_edition = clean_grib_keys.pop("edition", None)
 
-    resolved_packing = str(
-        (gk_packing if gk_packing is not None else "simple")
-        if packing is _UNSET
-        else packing
-    )
-    resolved_bpv = int(
-        (gk_bpv if gk_bpv is not None else 16)
-        if bits_per_value is _UNSET
-        else bits_per_value
-    )
-    if not (0 <= resolved_bpv <= 64):
+    has_template = template is not None
+    if packing is _UNSET:
+        resolved_packing: str | None = (
+            str(gk_packing) if gk_packing is not None else (None if has_template else "simple")
+        )
+    elif packing is None:
+        resolved_packing = None if has_template else "simple"
+    else:
+        resolved_packing = str(packing)
+
+    if bits_per_value is _UNSET:
+        resolved_bpv: int | None = (
+            int(gk_bpv) if gk_bpv is not None else (None if has_template else 16)
+        )
+    elif bits_per_value is None:
+        resolved_bpv = None if has_template else 16
+    else:
+        resolved_bpv = int(bits_per_value)
+
+    if resolved_bpv is not None and not (0 <= resolved_bpv <= 64):
         raise ValueError(f"bits_per_value={resolved_bpv} must be in 0..=64")
-    resolved_dec_scale = int(
-        (gk_dec_scale if gk_dec_scale is not None else 0)
-        if decimal_scale_factor is _UNSET
-        else decimal_scale_factor
-    )
+
+    if decimal_scale_factor is _UNSET:
+        resolved_dec_scale: int | None = (
+            int(gk_dec_scale) if gk_dec_scale is not None else (None if has_template else 0)
+        )
+    elif decimal_scale_factor is None:
+        resolved_dec_scale = None if has_template else 0
+    else:
+        resolved_dec_scale = int(decimal_scale_factor)
+
     resolved_precision = int(
         (gk_precision if gk_precision is not None else 1)
         if precision is _UNSET
@@ -942,7 +1236,9 @@ def to_grib(
     if resolved_edition == 1 and bundle_submessages:
         raise ValueError("bundle_submessages=True is only supported for GRIB edition 2")
 
-    needs_eccodes_jpeg = _validate_fallback_and_packing(resolved_packing, fallback)
+    needs_eccodes_jpeg = _validate_fallback_and_packing(
+        resolved_packing or "template", fallback
+    )
     if needs_eccodes_jpeg and resolved_edition != 2:
         raise ValueError("fallback='eccodes' JPEG encoding is only supported for edition=2")
     defs_list = [os.fspath(p) for p in definitions_path] if definitions_path is not None else None
@@ -950,7 +1246,9 @@ def to_grib(
     global_meta = _extract_grib_attrs(ds.attrs)
     template_bytes = bytes(template) if template is not None else None
 
-    all_messages: list[tuple[np.ndarray, dict[str, Any], str, int, int, int, bytes | None]] = []
+    all_messages: list[
+        tuple[np.ndarray, dict[str, Any], str | None, int | None, int | None, int, bytes | None, int]
+    ] = []
     for var_name, da in ds.data_vars.items():
         all_messages.extend(
             _build_messages_for_var(
@@ -965,6 +1263,7 @@ def to_grib(
                 precision=resolved_precision,
                 template_bytes=template_bytes,
                 definitions_path=defs_list,
+                sub_index=sub_index,
             )
         )
 
@@ -972,7 +1271,7 @@ def to_grib(
         from .fallback import repack_with_eccodes
 
         repacked_msgs: list[bytes] = []
-        for values_1d, msg_meta, _, bpv, dec_scale, _, tmpl in all_messages:
+        for values_1d, msg_meta, _, bpv, dec_scale, _, tmpl, s_idx in all_messages:
             raw_ieee = (
                 encode_grib2_message(
                     values_1d,
@@ -981,6 +1280,7 @@ def to_grib(
                     precision=2,
                     template=tmpl,
                     definitions_path=defs_list,
+                    sub_index=s_idx,
                 )
                 if defs_list is not None
                 else encode_grib2_message(
@@ -989,14 +1289,15 @@ def to_grib(
                     packing="ieee",
                     precision=2,
                     template=tmpl,
+                    sub_index=s_idx,
                 )
             )
             repacked_msgs.append(
                 repack_with_eccodes(
                     raw_ieee,
                     "grid_jpeg",
-                    bits_per_value=bpv,
-                    decimal_scale_factor=dec_scale,
+                    bits_per_value=bpv if bpv is not None else 16,
+                    decimal_scale_factor=dec_scale if dec_scale is not None else 0,
                 )
             )
         with open(os.fspath(path), norm_mode) as fh:

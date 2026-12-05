@@ -56,6 +56,7 @@ pub struct GridInfo {
     pub dx_metres: Option<f64>,
     pub dy_metres: Option<f64>,
     pub orientation_of_grid: Option<f64>,
+    pub projection_centre_flag: Option<u8>,
     pub south_pole_on_plane: bool,
     pub earth_is_oblate: bool,
     pub earth_radius_metres: Option<f64>,
@@ -103,6 +104,7 @@ impl Default for GridInfo {
             dx_metres: None,
             dy_metres: None,
             orientation_of_grid: None,
+            projection_centre_flag: None,
             south_pole_on_plane: false,
             earth_is_oblate: false,
             earth_radius_metres: None,
@@ -497,6 +499,7 @@ pub fn parse_grib1_grid_with_centre(sec2: &[u8], centre: Option<u16>) -> GridInf
             g.lov = Some(signed3(&sec2[17..20]) as f64 / 1000.0);
             g.dx_metres = Some(u24_be(&sec2[20..23]) as f64);
             g.dy_metres = Some(u24_be(&sec2[23..26]) as f64);
+            g.projection_centre_flag = Some(sec2[26]);
             g.south_pole_on_plane = (sec2[26] & 0x80) != 0;
             g.scan_flags_grib1(sec2[27]);
             let latin1 = signed3(&sec2[28..31]) as f64 / 1000.0;
@@ -510,6 +513,7 @@ pub fn parse_grib1_grid_with_centre(sec2: &[u8], centre: Option<u16>) -> GridInf
             g.lov = Some(signed3(&sec2[17..20]) as f64 / 1000.0);
             g.dx_metres = Some(u24_be(&sec2[20..23]) as f64);
             g.dy_metres = Some(u24_be(&sec2[23..26]) as f64);
+            g.projection_centre_flag = Some(sec2[26]);
             g.south_pole_on_plane = (sec2[26] & 0x80) != 0;
             g.lad = Some(60.0);
         } else if matches!(drt, 6 | 7 | 9) && sec2.len() >= 28 {
@@ -978,6 +982,7 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
             g.lov = Some(signed4(&sec3[51..55]) as f64 * 1e-6);
             g.dx_metres = Some(u32_be(&sec3[55..59]) as f64 * 1e-3);
             g.dy_metres = Some(u32_be(&sec3[59..63]) as f64 * 1e-3);
+            g.projection_centre_flag = Some(sec3[63]);
             g.south_pole_on_plane = (sec3[63] & 0x80) != 0;
             g.scan_flags_grib2(sec3[64]);
             if gdt == 23 && sec3.len() >= 81 {
@@ -1008,6 +1013,7 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
             g.lov = Some(u32_be(&sec3[51..55]) as f64 * 1e-6);
             g.dx_metres = Some(u32_be(&sec3[55..59]) as f64 * 1e-3);
             g.dy_metres = Some(u32_be(&sec3[59..63]) as f64 * 1e-3);
+            g.projection_centre_flag = Some(sec3[63]);
             g.south_pole_on_plane = (sec3[63] & 0x80) != 0;
             g.scan_flags_grib2(sec3[64]);
             g.latin1 = Some(signed4(&sec3[65..69]) as f64 * 1e-6);
@@ -1075,6 +1081,7 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
                         g.latin2 = Some(a.latin2);
                         g.lat_south_pole = Some(a.lat_south_pole);
                         g.lon_south_pole = Some(a.lon_south_pole);
+                        g.projection_centre_flag = Some(a.projection_centre_flag);
                         g.south_pole_on_plane = (a.projection_centre_flag & 0x80) != 0;
                         g.uv_relative_to_grid = i64::from(a.scanning.uv_relative_to_grid);
                         g.scan_flags_grib2(a.scanning.to_scan_byte());
@@ -1143,6 +1150,7 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
                         g.uv_relative_to_grid = ((sec3[96] >> 3) & 1) as i64;
                         g.lad = Some(signed4(&sec3[97..101]) as f64 * 1e-6);
                         g.lov = Some(signed4(&sec3[101..105]) as f64 * 1e-6);
+                        g.projection_centre_flag = Some(sec3[105]);
                         g.south_pole_on_plane = (sec3[105] & 0x80) != 0;
                     }
                     63 if sec3.len() >= 121 => {
@@ -1150,6 +1158,7 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
                         g.lon_first = Some(u32_be(&sec3[92..96]) as f64 * 1e-6);
                         g.lad = Some(signed4(&sec3[96..100]) as f64 * 1e-6);
                         g.lov = Some(u32_be(&sec3[100..104]) as f64 * 1e-6);
+                        g.projection_centre_flag = Some(sec3[104]);
                         g.south_pole_on_plane = (sec3[104] & 0x80) != 0;
                         g.latin1 = Some(signed4(&sec3[105..109]) as f64 * 1e-6);
                         g.latin2 = Some(signed4(&sec3[109..113]) as f64 * 1e-6);
@@ -1197,6 +1206,7 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
                 g.dy_metres = Some(eq.dy_metres);
                 g.uv_relative_to_grid = i64::from(eq.scanning.uv_relative_to_grid);
                 g.scan_flags_grib2(eq.scanning.to_scan_byte());
+                g.projection_centre_flag = Some(eq.projection_centre_flag);
                 g.south_pole_on_plane = (eq.projection_centre_flag & 0x80) != 0;
                 if g.number_of_points == 0 {
                     g.number_of_points = (eq.nx as usize).saturating_mul(eq.ny as usize);
@@ -2836,5 +2846,65 @@ mod tests {
             vertical_coordinate_system_and_units("unknownLevel"),
             ("other", "1")
         );
+    }
+
+    #[test]
+    fn parse_grib2_and_grib1_projection_centre_flag_raw_byte() {
+        // GRIB2 GDT 20 (Polar Stereographic): sec3[63] = 0 (North) and 128 (South)
+        let mut sec3_ps = vec![0u8; 65];
+        sec3_ps[4] = 3;
+        sec3_ps[6..10].copy_from_slice(&12u32.to_be_bytes());
+        sec3_ps[12..14].copy_from_slice(&20u16.to_be_bytes());
+        sec3_ps[30..34].copy_from_slice(&4u32.to_be_bytes());
+        sec3_ps[34..38].copy_from_slice(&3u32.to_be_bytes());
+        sec3_ps[51..55].copy_from_slice(&260_000_000i32.to_be_bytes());
+        sec3_ps[55..59].copy_from_slice(&50_000_000u32.to_be_bytes());
+        sec3_ps[59..63].copy_from_slice(&50_000_000u32.to_be_bytes());
+        sec3_ps[63] = 0;
+        let g_np = parse_grib2_grid(&sec3_ps, 0);
+        assert_eq!(g_np.grid_type, "polar_stereographic");
+        assert_eq!(g_np.projection_centre_flag, Some(0));
+        assert!(!g_np.south_pole_on_plane);
+        assert_eq!(g_np.lov, Some(260.0));
+
+        sec3_ps[63] = 128;
+        let g_sp = parse_grib2_grid(&sec3_ps, 0);
+        assert_eq!(g_sp.projection_centre_flag, Some(128));
+        assert!(g_sp.south_pole_on_plane);
+
+        // GRIB2 GDT 30 (Lambert): sec3[63] = 128
+        let mut sec3_lam = vec![0u8; 81];
+        sec3_lam[4] = 3;
+        sec3_lam[6..10].copy_from_slice(&12u32.to_be_bytes());
+        sec3_lam[12..14].copy_from_slice(&30u16.to_be_bytes());
+        sec3_lam[30..34].copy_from_slice(&4u32.to_be_bytes());
+        sec3_lam[34..38].copy_from_slice(&3u32.to_be_bytes());
+        sec3_lam[63] = 128;
+        let g_lam = parse_grib2_grid(&sec3_lam, 0);
+        assert_eq!(g_lam.grid_type, "lambert");
+        assert_eq!(g_lam.projection_centre_flag, Some(128));
+        assert!(g_lam.south_pole_on_plane);
+
+        // GRIB1 DRT 5 (Polar Stereographic): sec2[26] = 128
+        let mut sec2_ps = vec![0u8; 32];
+        sec2_ps[5] = 5;
+        sec2_ps[6..8].copy_from_slice(&4u16.to_be_bytes());
+        sec2_ps[8..10].copy_from_slice(&3u16.to_be_bytes());
+        sec2_ps[26] = 128;
+        let g1_ps = parse_grib1_grid_with_centre(&sec2_ps, None);
+        assert_eq!(g1_ps.grid_type, "polar_stereographic");
+        assert_eq!(g1_ps.projection_centre_flag, Some(128));
+        assert!(g1_ps.south_pole_on_plane);
+
+        // GRIB1 DRT 3 (Lambert): sec2[26] = 0
+        let mut sec2_lam = vec![0u8; 42];
+        sec2_lam[5] = 3;
+        sec2_lam[6..8].copy_from_slice(&4u16.to_be_bytes());
+        sec2_lam[8..10].copy_from_slice(&3u16.to_be_bytes());
+        sec2_lam[26] = 0;
+        let g1_lam = parse_grib1_grid_with_centre(&sec2_lam, None);
+        assert_eq!(g1_lam.grid_type, "lambert");
+        assert_eq!(g1_lam.projection_centre_flag, Some(0));
+        assert!(!g1_lam.south_pole_on_plane);
     }
 }
