@@ -146,6 +146,8 @@ def lookup_grib2_param(
 #   "complex" | "grid_complex"
 #   "complex_spatial" | "complex_spd" | "grid_complex_spatial_differencing" | "grid_second_order"
 #   "complex_spatial_1" | "complex_spd_1"
+#   "grid_second_order_50001" | "second_order_50001" | "5.50001"
+#   "grid_second_order_50002" | "second_order_50002" | "5.50002"
 #   "ieee" | "grid_ieee"
 #   "jpeg" | "grid_jpeg"
 #   "png" | "grid_png"
@@ -168,13 +170,18 @@ def encode_grib2_message(
     definitions_path: list[str] | None = None,
     edition: int = 2,
     sub_index: int = 0,
+    key_overrides: dict[str, Any] | None = None,
 ) -> bytes: ...
 def encode_grib1_message(
     values: Any,
     meta: dict[str, Any] | None = None,
-    bits_per_value: int = 16,
-    decimal_scale_factor: int = 0,
+    bits_per_value: int | None = None,
+    decimal_scale_factor: int | None = None,
     definitions_path: list[str] | None = None,
+    *,
+    packing: str | None = None,
+    template: bytes | None = None,
+    key_overrides: dict[str, Any] | None = None,
 ) -> bytes: ...
 def bundle_grib2_messages(messages: list[bytes]) -> bytes: ...
 def write_grib2_messages(
@@ -201,11 +208,34 @@ def write_grib2_messages(
             int | None,
             int,
         ]
+        | tuple[
+            Any,
+            dict[str, Any] | None,
+            str | None,
+            int | None,
+            int | None,
+            int,
+            bytes | None,
+            int,
+            dict[str, Any] | None,
+        ]
+        | tuple[
+            Any,
+            dict[str, Any] | None,
+            str | None,
+            int | None,
+            int | None,
+            bytes | None,
+            int | None,
+            int,
+            dict[str, Any] | None,
+        ]
     ],
     mode: str = "wb",
     definitions_path: list[str] | None = None,
     bundle_submessages: bool = False,
     edition: int = 2,
+    key_overrides: dict[str, Any] | None = None,
 ) -> int: ...
 def inspect_grib_prefix(
     prefix_bytes: bytes | bytearray | memoryview,
