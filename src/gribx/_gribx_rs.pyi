@@ -21,6 +21,31 @@ class PrecisionLimitError(ValueError):
     msg_len: int
     sub_index: int
 
+class GribArrowArray:
+    @staticmethod
+    def from_compact(
+        values: Any,
+        validity_bitmap: NDArray[np.uint8] | None = None,
+        n_total: int | None = None,
+        fill_value: float = float("nan"),
+    ) -> GribArrowArray: ...
+    def __len__(self) -> int: ...
+    @property
+    def null_count(self) -> int: ...
+    @property
+    def dtype(self) -> str: ...
+    @property
+    def arrow_format(self) -> str: ...
+    @property
+    def data_ptr(self) -> int: ...
+    @property
+    def validity_ptr(self) -> int | None: ...
+    def __arrow_c_schema__(self) -> Any: ...
+    def __arrow_c_array__(self, requested_schema: Any = None) -> tuple[Any, Any]: ...
+    def validity_bitmap(self) -> NDArray[np.uint8] | None: ...
+    def to_numpy(self, missing_value: float = float("nan")) -> NDArray[np.float32] | NDArray[np.float64]: ...
+    def to_masked(self, fill_value: float = float("nan")) -> np.ma.MaskedArray: ...
+
 class GribIndex:
     @staticmethod
     def open(
@@ -75,6 +100,32 @@ class GribIndex:
         missing_value: float = float("nan"),
         apply_alternative_row_scan: bool = False,
     ) -> NDArray[np.float32] | NDArray[np.float64]: ...
+    def decode_one_compact(
+        self,
+        index: int,
+        dtype: str = "float32",
+        apply_alternative_row_scan: bool = False,
+    ) -> tuple[NDArray[np.float32] | NDArray[np.float64], NDArray[np.uint8] | None]: ...
+    def decode_arrow(
+        self,
+        index: int,
+        dtype: str = "float32",
+        apply_alternative_row_scan: bool = False,
+    ) -> GribArrowArray: ...
+    def decode_ranges_compact(
+        self,
+        msg_idx: int,
+        ranges: Any,
+        dtype: str = "float64",
+        apply_alternative_row_scan: bool = False,
+    ) -> tuple[NDArray[np.float32] | NDArray[np.float64], NDArray[np.uint8] | None]: ...
+    def decode_ranges_arrow(
+        self,
+        msg_idx: int,
+        ranges: Any,
+        dtype: str = "float64",
+        apply_alternative_row_scan: bool = False,
+    ) -> GribArrowArray: ...
     def decode_batch(
         self,
         indices: list[int],

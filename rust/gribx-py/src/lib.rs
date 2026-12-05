@@ -21,6 +21,9 @@ use pyo3::types::{
 };
 use rayon::prelude::*;
 
+mod arrow_ffi;
+
+use arrow_ffi::GribArrowArray;
 use gribx_core::encode::template::{
     encode_from_template_with_options, inspect_template_hints, is_supported_template_override_key,
     TemplateOverrides, TemplatePacking,
@@ -41,22 +44,24 @@ use gribx_core::{
     build_grid_coordinates, build_jump_plan, build_virtual_dataset_references_json,
     build_virtual_references_json, bundle_grib2_messages_slices, bundle_grib2_messages_to_writer,
     coalesce_byte_ranges, compare_grib_files, decode_batch_f32_file, decode_batch_f64_file,
-    decode_grib_ranges, decode_submessage, decode_submessage_sliced_payload,
+    decode_grib_ranges, decode_grib_ranges_arrow, decode_grib_ranges_compact, decode_submessage,
+    decode_submessage_arrow, decode_submessage_compact, decode_submessage_sliced_payload,
     encode_and_write_grib2_wavefront, encode_dual_surface_layer, encode_grib2_batch,
     encode_grib2_message, encode_surface_level, extract_submessage_grid, extract_submessage_meta,
     filter_grib_file, filter_grib_files, gaussian_latitudes, grid_family_and_name,
     inspect_grib_headers, parse_remote_index, parse_uuid_hex, plan_submessage_byte_ranges,
     probe_file, repack_grib_file, scan_files_metadata_parallel_with_options,
     step_type_to_stat_proc, vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp,
-    CompareConfig, DecodeError, DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec,
-    ExtendedPdtSpec, FilterClause, FilterConfig, FilterError, FilterPredicate, FilterReport,
-    FilterScalarValue, FilterValue, Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates,
-    GridInfo, GridSpec, InputValues, InspectOptions, JumpPlan, LambertAzimuthalEqualAreaGrid,
-    OutputSlice, PackingSpec, ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan,
-    SharedBytes, SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind,
-    SubmessageByteRange, SubmessageMeta, SubmessageRef, TransverseMercatorGrid, UnstructuredGrid,
-    VirtualChunkRef, VirtualVarSpec, WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE,
-    DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
+    CompactDecodeResult, CompactDtype, CompactValues, CompareConfig, DecodeError, DecodeOptions,
+    EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause, FilterConfig,
+    FilterError, FilterPredicate, FilterReport, FilterScalarValue, FilterValue, Grib1EncodeSpec,
+    Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec, InputValues, InspectOptions,
+    JumpPlan, LambertAzimuthalEqualAreaGrid, OutputSlice, PackingSpec, ProjectionGrid, RangeSpec,
+    RepackConfig, ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid, StatisticalSpec,
+    StretchedRotatedGrid, StretchedRotatedKind, SubmessageByteRange, SubmessageMeta, SubmessageRef,
+    TransverseMercatorGrid, UnstructuredGrid, VirtualChunkRef, VirtualVarSpec,
+    WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS,
+    DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 use gribx_registry::{
     resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface, Grib1Fields, Grib2Fields,
@@ -69,6 +74,28 @@ create_exception!(
     PyNotImplementedError
 );
 create_exception!(gribx._gribx_rs, PrecisionLimitError, PyValueError);
+
+fn parse_compact_dtype(dtype: &str) -> PyResult<CompactDtype> {
+    match dtype {
+        "float32" | "f32" => Ok(CompactDtype::F32),
+        "float64" | "f64" => Ok(CompactDtype::F64),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported dtype '{other}', expected 'float32' or 'float64'"
+        ))),
+    }
+}
+
+fn compact_result_to_py<'py>(
+    py: Python<'py>,
+    res: CompactDecodeResult,
+) -> (Bound<'py, PyAny>, Option<Bound<'py, PyArray1<u8>>>) {
+    let vals = match res.values {
+        CompactValues::F32(v) => PyArray1::from_vec(py, v).into_any(),
+        CompactValues::F64(v) => PyArray1::from_vec(py, v).into_any(),
+    };
+    let bmp = res.validity_bitmap.map(|b| PyArray1::from_vec(py, b));
+    (vals, bmp)
+}
 
 struct SendMutPtr<T>(*mut T);
 // SAFETY: Used strictly to transfer exclusive ownership of a freshly-allocated
@@ -4228,6 +4255,198 @@ impl GribIndex {
                 "unsupported dtype '{other}', expected 'float32' or 'float64'"
             ))),
         }
+    }
+
+    #[pyo3(signature = (index, dtype="float32", apply_alternative_row_scan=false))]
+    fn decode_one_compact<'py>(
+        &self,
+        py: Python<'py>,
+        index: usize,
+        dtype: &str,
+        apply_alternative_row_scan: bool,
+    ) -> PyResult<(Bound<'py, PyAny>, Option<Bound<'py, PyArray1<u8>>>)> {
+        if index >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {index} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let c_dtype = parse_compact_dtype(dtype)?;
+        let opts = DecodeOptions {
+            missing_value: f64::NAN,
+            apply_alternative_row_scan,
+        };
+        let file = Arc::clone(&self.file);
+        let metas = Arc::clone(&self.metas);
+        let file_idx = self.resolve_file_idx(index);
+        let res = py
+            .detach(move || {
+                let sub = &file.submessages()[file_idx];
+                let grid = &metas[index].grid;
+                decode_submessage_compact(file.submessage_bytes(file_idx), sub, grid, opts, c_dtype)
+            })
+            .map_err(|e| decode_err_to_py(py, e))?;
+        Ok(compact_result_to_py(py, res))
+    }
+
+    #[pyo3(signature = (index, dtype="float32", apply_alternative_row_scan=false))]
+    fn decode_arrow(
+        &self,
+        py: Python<'_>,
+        index: usize,
+        dtype: &str,
+        apply_alternative_row_scan: bool,
+    ) -> PyResult<GribArrowArray> {
+        if index >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {index} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let c_dtype = parse_compact_dtype(dtype)?;
+        let opts = DecodeOptions {
+            missing_value: f64::NAN,
+            apply_alternative_row_scan,
+        };
+        let file = Arc::clone(&self.file);
+        let metas = Arc::clone(&self.metas);
+        let file_idx = self.resolve_file_idx(index);
+        let res = py
+            .detach(move || {
+                let sub = &file.submessages()[file_idx];
+                let grid = &metas[index].grid;
+                decode_submessage_arrow(file.submessage_bytes(file_idx), sub, grid, opts, c_dtype)
+            })
+            .map_err(|e| decode_err_to_py(py, e))?;
+        Ok(GribArrowArray::from_arrow_result(res))
+    }
+
+    #[pyo3(signature = (msg_idx, ranges, dtype="float64", apply_alternative_row_scan=false))]
+    fn decode_ranges_compact<'py>(
+        &self,
+        py: Python<'py>,
+        msg_idx: usize,
+        ranges: &Bound<'py, PyAny>,
+        dtype: &str,
+        apply_alternative_row_scan: bool,
+    ) -> PyResult<(Bound<'py, PyAny>, Option<Bound<'py, PyArray1<u8>>>)> {
+        if msg_idx >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {msg_idx} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let c_dtype = parse_compact_dtype(dtype)?;
+        let range_specs = extract_ranges(ranges)?;
+        let n_points = self.metas[msg_idx].grid.number_of_points;
+        for r in &range_specs {
+            let end = r
+                .start
+                .checked_add(r.len)
+                .ok_or_else(|| PyValueError::new_err("range start + len overflow"))?;
+            if end > n_points {
+                return Err(PyValueError::new_err(format!(
+                    "range [{}..{end}) exceeds grid numberOfPoints {n_points}",
+                    r.start
+                )));
+            }
+        }
+        let opts = DecodeOptions {
+            missing_value: f64::NAN,
+            apply_alternative_row_scan,
+        };
+        let file = Arc::clone(&self.file);
+        let metas = Arc::clone(&self.metas);
+        let orig_indices = self.orig_indices.as_ref().map(Arc::clone);
+        let jump_plans = Arc::clone(&self.jump_plans);
+        let file_idx = self.resolve_file_idx(msg_idx);
+        let res = py
+            .detach(move || {
+                let plan = get_or_build_jump_plan(
+                    &file,
+                    &metas,
+                    orig_indices.as_deref(),
+                    &jump_plans,
+                    msg_idx,
+                )?;
+                let sub = &file.submessages()[file_idx];
+                let grid = &metas[msg_idx].grid;
+                decode_grib_ranges_compact(
+                    file.submessage_bytes(file_idx),
+                    sub,
+                    grid,
+                    Some(plan),
+                    opts,
+                    &range_specs,
+                    c_dtype,
+                )
+            })
+            .map_err(|e| decode_err_to_py(py, e))?;
+        Ok(compact_result_to_py(py, res))
+    }
+
+    #[pyo3(signature = (msg_idx, ranges, dtype="float64", apply_alternative_row_scan=false))]
+    fn decode_ranges_arrow(
+        &self,
+        py: Python<'_>,
+        msg_idx: usize,
+        ranges: &Bound<'_, PyAny>,
+        dtype: &str,
+        apply_alternative_row_scan: bool,
+    ) -> PyResult<GribArrowArray> {
+        if msg_idx >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {msg_idx} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let c_dtype = parse_compact_dtype(dtype)?;
+        let range_specs = extract_ranges(ranges)?;
+        let n_points = self.metas[msg_idx].grid.number_of_points;
+        for r in &range_specs {
+            let end = r
+                .start
+                .checked_add(r.len)
+                .ok_or_else(|| PyValueError::new_err("range start + len overflow"))?;
+            if end > n_points {
+                return Err(PyValueError::new_err(format!(
+                    "range [{}..{end}) exceeds grid numberOfPoints {n_points}",
+                    r.start
+                )));
+            }
+        }
+        let opts = DecodeOptions {
+            missing_value: f64::NAN,
+            apply_alternative_row_scan,
+        };
+        let file = Arc::clone(&self.file);
+        let metas = Arc::clone(&self.metas);
+        let orig_indices = self.orig_indices.as_ref().map(Arc::clone);
+        let jump_plans = Arc::clone(&self.jump_plans);
+        let file_idx = self.resolve_file_idx(msg_idx);
+        let res = py
+            .detach(move || {
+                let plan = get_or_build_jump_plan(
+                    &file,
+                    &metas,
+                    orig_indices.as_deref(),
+                    &jump_plans,
+                    msg_idx,
+                )?;
+                let sub = &file.submessages()[file_idx];
+                let grid = &metas[msg_idx].grid;
+                decode_grib_ranges_arrow(
+                    file.submessage_bytes(file_idx),
+                    sub,
+                    grid,
+                    Some(plan),
+                    opts,
+                    &range_specs,
+                    c_dtype,
+                )
+            })
+            .map_err(|e| decode_err_to_py(py, e))?;
+        Ok(GribArrowArray::from_arrow_result(res))
     }
 
     #[pyo3(signature = (msg_indices, ranges, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=false))]
@@ -10626,6 +10845,7 @@ fn inspect_grib_headers_py<'py>(
 fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<GribIndex>()?;
+    m.add_class::<GribArrowArray>()?;
     m.add(
         "UnsupportedPackingError",
         m.py().get_type::<UnsupportedPackingError>(),

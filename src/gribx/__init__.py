@@ -15,6 +15,7 @@ __path__ = extend_path(__path__, __name__)
 
 try:
     from ._gribx_rs import (
+        GribArrowArray,
         GribIndex,
         PrecisionLimitError,
         UnsupportedPackingError,
@@ -50,6 +51,11 @@ except ImportError:  # pragma: no cover
 
     class PrecisionLimitError(ValueError):
         pass
+
+    class GribArrowArray:  # type: ignore[no-redef]
+        @staticmethod
+        def from_compact(*args, **kwargs):
+            raise RuntimeError("gribx._gribx_rs extension is not built")
 
     class GribIndex:  # type: ignore[no-redef]
         @staticmethod
@@ -201,6 +207,10 @@ def vertical_coords(
     return idx.vertical_coords(index=index, filter_by_keys=filter_by_keys)
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "compact_to_masked_array": (".compact", "compact_to_masked_array"),
+    "decode_arrow": (".compact", "decode_arrow"),
+    "decode_compact": (".compact", "decode_compact"),
+    "decode_masked": (".compact", "decode_masked"),
     "DatasetBuildError": (".hypercube", "DatasetBuildError"),
     "clear_index_cache": (".hypercube", "clear_index_cache"),
     "extract_points": (".hypercube", "extract_points"),
@@ -222,7 +232,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"hypercube", "mfdataset", "remote", "writer", "xarray_plugin"}
+    {"compact", "hypercube", "mfdataset", "remote", "writer", "xarray_plugin"}
 )
 
 
@@ -246,6 +256,7 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "DatasetBuildError",
+    "GribArrowArray",
     "GribIndex",
     "GribxBackendEntrypoint",
     "PrecisionLimitError",
@@ -257,8 +268,12 @@ __all__ = [
     "clear_index_cache",
     "coalesce_byte_ranges",
     "coalesce_ranges",
+    "compact_to_masked_array",
     "compare_grib",
     "compare_grib_files",
+    "decode_arrow",
+    "decode_compact",
+    "decode_masked",
     "decode_sliced_payload",
     "encode_grib1_message",
     "encode_grib2",

@@ -309,6 +309,34 @@ pub fn decode_grib2_second_order(
     missing_value: f64,
     out: &mut OutputSlice<'_>,
 ) -> Result<(), DecodeError> {
+    let _ = decode_grib2_second_order_inner(
+        tpl,
+        drt,
+        payload,
+        sub,
+        grid,
+        n_points,
+        bitmap,
+        missing_value,
+        true,
+        out,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_grib2_second_order_inner(
+    tpl: &[u8],
+    drt: u16,
+    payload: &[u8],
+    sub: &SubmessageRef,
+    grid: &GridInfo,
+    n_points: usize,
+    bitmap: Option<BitmapRef<'_>>,
+    missing_value: f64,
+    apply_boustro: bool,
+    out: &mut OutputSlice<'_>,
+) -> Result<bool, DecodeError> {
     if tpl.len() < 9 {
         return Err(DecodeError::Truncated {
             offset: sub.msg_offset,
@@ -328,7 +356,8 @@ pub fn decode_grib2_second_order(
     let bpv = tpl[8] as usize;
 
     if bpv == 0 {
-        return fill_constant_with_bitmap(n_points, ref_val, bitmap, missing_value, out);
+        fill_constant_with_bitmap(n_points, ref_val, bitmap, missing_value, out)?;
+        return Ok(false);
     }
 
     let min_len = if drt == 50002 { 22 } else { 21 };
@@ -362,7 +391,8 @@ pub fn decode_grib2_second_order(
     }
 
     if ngroups == 0 {
-        return fill_constant_with_bitmap(n_points, ref_val, bitmap, missing_value, out);
+        fill_constant_with_bitmap(n_points, ref_val, bitmap, missing_value, out)?;
+        return Ok(boustrophedonic);
     }
 
     let mut spd_vals = [0i128; 3];
@@ -602,10 +632,10 @@ pub fn decode_grib2_second_order(
         )?;
     }
 
-    if boustrophedonic {
+    if boustrophedonic && apply_boustro {
         apply_boustrophedonic_in_place(out, grid);
     }
-    Ok(())
+    Ok(boustrophedonic)
 }
 
 #[cfg(test)]
