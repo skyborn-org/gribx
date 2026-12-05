@@ -968,14 +968,32 @@ class FieldList(Sequence[Field]):
             return FieldList._from_parts(self._sources, self._entries)
 
         rust_filters, py_filters = _split_filters_for_rust(merged)
+        py_keys = list(py_filters.keys())
+        py_preds = list(py_filters.values())
 
-        candidate_entries: list[tuple[int, int]]
-        if rust_filters:
-            matched_by_src: dict[int, set[int] | None] = {}
-            for src_pos in {s for s, _ in self._entries}:
-                src = self._sources[src_pos]
-                build_fn = getattr(src.index, "build_field_index", None)
-                groups = build_fn([], rust_filters) if build_fn is not None else None
+        matched_by_src: dict[int, set[int] | None] = {}
+        for src_pos in {s for s, _ in self._entries}:
+            src = self._sources[src_pos]
+            build_fn = getattr(src.index, "build_field_index", None)
+            if build_fn is None:
+                matched_by_src[src_pos] = None
+                continue
+
+            if py_keys:
+                groups = build_fn(py_keys, rust_filters or None)
+                if groups is None:
+                    matched_by_src[src_pos] = None
+                else:
+                    allowed: set[int] = set()
+                    for hdr_tuple, msg_ids in groups:
+                        if all(
+                            _matches_predicate(None if val == "undef" else val, pred)
+                            for val, pred in zip(hdr_tuple, py_preds)
+                        ):
+                            allowed.update(msg_ids)
+                    matched_by_src[src_pos] = allowed
+            else:
+                groups = build_fn([], rust_filters)
                 if groups is None:
                     matched_by_src[src_pos] = None
                 elif not groups:
@@ -983,34 +1001,21 @@ class FieldList(Sequence[Field]):
                 else:
                     matched_by_src[src_pos] = set(groups[0][1])
 
-            candidate_entries = []
-            for entry in self._entries:
-                src_pos, msg_idx = entry
-                matched_set = matched_by_src[src_pos]
-                if matched_set is None:
-                    meta = self._sources[src_pos].meta_one(msg_idx)
-                    if all(
-                        _matches_predicate(_resolve_meta_key(meta, k, default=None), v)
-                        for k, v in rust_filters.items()
-                    ):
-                        candidate_entries.append(entry)
-                elif msg_idx in matched_set:
-                    candidate_entries.append(entry)
-        else:
-            candidate_entries = list(self._entries)
-
-        if not py_filters or not candidate_entries:
-            return FieldList._from_parts(self._sources, candidate_entries)
-
-        py_items = list(py_filters.items())
+        merged_items = list(merged.items())
         filtered: list[tuple[int, int]] = []
-        for src_pos, msg_idx in candidate_entries:
-            meta = self._sources[src_pos].meta_one(msg_idx)
-            if all(
-                _matches_predicate(_resolve_meta_key(meta, k, default=None), v)
-                for k, v in py_items
-            ):
-                filtered.append((src_pos, msg_idx))
+        for entry in self._entries:
+            src_pos, msg_idx = entry
+            matched_set = matched_by_src[src_pos]
+            if matched_set is None:
+                meta = self._sources[src_pos].meta_one(msg_idx)
+                if all(
+                    _matches_predicate(_resolve_meta_key(meta, k, default=None), v)
+                    for k, v in merged_items
+                ):
+                    filtered.append(entry)
+            elif msg_idx in matched_set:
+                filtered.append(entry)
+
         return FieldList._from_parts(self._sources, filtered)
 
     def isel(
@@ -1292,9 +1297,12 @@ class FieldList(Sequence[Field]):
         atomic: bool,
         bundle_submessages: bool,
     ) -> None:
-        raw_chunks = [field.raw_message_bytes() for field in self]
-        if bundle_submessages and raw_chunks:
-            raw_chunks = [bundle_grib2_messages(raw_chunks)]
+        if bundle_submessages and self._entries:
+            raw_chunks: Iterable[bytes] = [
+                bundle_grib2_messages([field.raw_message_bytes() for field in self])
+            ]
+        else:
+            raw_chunks = (field.raw_message_bytes() for field in self)
         _write_chunks_atomic(dest_path, raw_chunks, append=append, atomic=atomic)
 
     def _write_converted_editions(
@@ -1481,41 +1489,212 @@ class FieldList(Sequence[Field]):
                 except OSError:
                     pass
 
-    def _prepare_xarray_source(self, kwargs: dict[str, Any]) -> Any:
-        intact_path = self._is_intact_single_file()
-        if intact_path is not None:
-            bk = dict(kwargs.get("backend_kwargs") or {})
-            bk.setdefault("grib_index", self._sources[0].index)
-            kwargs["backend_kwargs"] = bk
-            return intact_path
-        if len(self._sources) == 1 and len(self._entries) == len(self._sources[0].index):
-            if all(m == i for i, (_, m) in enumerate(self._entries)):
-                bk = dict(kwargs.get("backend_kwargs") or {})
-                bk.setdefault("grib_index", self._sources[0].index)
-                kwargs["backend_kwargs"] = bk
-        return [f.raw_message_bytes() for f in self]
+    def _can_reuse_single_index(self, bk: Mapping[str, Any]) -> bool:
+        if len(self._sources) != 1:
+            return False
+        if "pv" in set(bk.get("read_keys", ())):
+            return False
+        if bk.get("definitions_path") is not None or bk.get("prefer_local", False):
+            return False
+        return True
+
+    def _build_single_source_field_index(
+        self,
+        bk: Mapping[str, Any],
+    ) -> Any:
+        from . import hypercube
+
+        src = self._sources[0]
+        fbk = dict(bk.get("filter_by_keys") or {})
+        time_dims = tuple(bk.get("time_dims", ("time", "step")))
+        extra_coords = bk.get("extra_coords", None)
+        ignored = set(bk.get("ignore_keys", ()))
+        index_keys = [
+            k
+            for k in hypercube.compute_index_keys(time_dims, extra_coords, fbk)
+            if k not in ignored
+        ]
+        if src.path is not None:
+            source_spec = hypercube._build_source_spec(
+                src.path,
+                read_keys=list(bk.get("read_keys", ())),
+                errors=bk.get("errors", "warn"),
+                prefer_local=bk.get("prefer_local", False),
+                definitions_path=bk.get("definitions_path", None),
+                filter_by_keys=None,
+            )
+        else:
+            source_spec = ("memory", False, False, (), True)
+
+        field_index = hypercube.GribFieldIndex.from_grib_index(
+            src.index,
+            src.label,
+            index_keys,
+            filter_by_keys=fbk or None,
+            source_spec=source_spec,
+        )
+        is_full_order = len(self._entries) == len(src.index) and all(
+            m == i for i, (_, m) in enumerate(self._entries)
+        )
+        if not is_full_order:
+            allowed = {m for _, m in self._entries}
+            field_index.field_ids_index = [
+                (hdr, kept)
+                for hdr, msg_ids in field_index.field_ids_index
+                if (kept := [mid for mid in msg_ids if mid in allowed])
+            ]
+        return field_index
 
     def to_xarray(self, **kwargs: Any) -> Any:
         """Convert this ``FieldList`` into an ``xarray.Dataset`` via :func:`gribx.open_dataset`."""
         if not self._entries:
             raise EOFError("No valid GRIB message found in empty FieldList")
-        from .xarray_plugin import open_dataset
+        from .xarray_plugin import (
+            GribxBackendEntrypoint,
+            GribxDataStore,
+            _decode_store_to_dataset,
+            apply_preferred_chunks,
+            open_dataset,
+        )
 
         call_kwargs = dict(kwargs)
-        source = self._prepare_xarray_source(call_kwargs)
+        if "engine" in call_kwargs and call_kwargs["engine"] not in ("gribx", GribxBackendEntrypoint):
+            raise ValueError("only engine=='gribx' is supported")
+
+        bk = dict(call_kwargs.get("backend_kwargs") or {})
+        top_fbk = call_kwargs.get("filter_by_keys")
+        if top_fbk is not None:
+            existing_fbk = bk.get("filter_by_keys")
+            merged_fbk = dict(existing_fbk) if isinstance(existing_fbk, Mapping) else {}
+            merged_fbk.update(top_fbk)
+            bk["filter_by_keys"] = merged_fbk
+
+        advanced_chunk_keys = (
+            "chunked_array_type",
+            "overwrite_encoded_chunks",
+            "inline_array",
+            "from_array_kwargs",
+        )
+        decode_param_names = {
+            "mask_and_scale",
+            "decode_times",
+            "concat_characters",
+            "decode_coords",
+            "drop_variables",
+            "use_cftime",
+            "decode_timedelta",
+        }
+        allowed_top_keys = decode_param_names | {
+            "engine",
+            "filter_by_keys",
+            "backend_kwargs",
+            "chunks",
+        }
+        has_extra_xr_kwargs = any(k not in allowed_top_keys for k in call_kwargs) or any(
+            k in call_kwargs for k in advanced_chunk_keys
+        )
+
+        if self._can_reuse_single_index(bk) and not has_extra_xr_kwargs:
+            field_index = self._build_single_source_field_index(bk)
+            if not field_index.field_ids_index:
+                raise ValueError(f"no GRIB messages matched filter_by_keys={bk.get('filter_by_keys')!r}")
+            store_bk = {k: v for k, v in bk.items() if k != "filter_by_keys"}
+            store = GribxDataStore(
+                self._sources[0].label,
+                field_index=field_index,
+                filter_by_keys=bk.get("filter_by_keys"),
+                **store_bk,
+            )
+            decode_kwargs = {k: v for k, v in call_kwargs.items() if k in decode_param_names}
+            ds = _decode_store_to_dataset(store, **decode_kwargs)
+            chunks = call_kwargs.get("chunks")
+            if chunks is not None:
+                ds = apply_preferred_chunks(ds, chunks)
+            return ds
+
+        intact_path = self._is_intact_single_file()
+        source: Any = intact_path if intact_path is not None else [f.raw_message_bytes() for f in self]
         return open_dataset(source, **call_kwargs)
 
     def to_datasets(self, **kwargs: Any) -> list[Any]:
         """Convert a possibly heterogeneous ``FieldList`` into ``list[xr.Dataset]`` via :func:`gribx.open_datasets`."""
         if not self._entries:
             return []
-        from .xarray_plugin import open_datasets
+        from .xarray_plugin import (
+            _prune_preferred_chunks,
+            _raw_open_datasets_from_index,
+            apply_preferred_chunks,
+            merge_datasets,
+            open_datasets,
+        )
 
         call_kwargs = dict(kwargs)
-        if self._is_intact_single_file() is not None:
-            source: Any = self._sources[0].path
-        else:
-            source = [f.raw_message_bytes() for f in self]
+        if "engine" in call_kwargs and call_kwargs["engine"] != "gribx":
+            raise ValueError("only engine=='gribx' is supported")
+        bk = dict(call_kwargs.get("backend_kwargs") or {})
+        top_fbk = call_kwargs.get("filter_by_keys")
+        if top_fbk is not None:
+            existing_fbk = bk.get("filter_by_keys")
+            merged_fbk = dict(existing_fbk) if isinstance(existing_fbk, Mapping) else {}
+            merged_fbk.update(top_fbk)
+            bk["filter_by_keys"] = merged_fbk
+
+        if self._can_reuse_single_index(bk):
+            squeeze = bk.get("squeeze", True)
+            bk["squeeze"] = False
+            chunks = call_kwargs.get("chunks")
+            decode_param_names = {
+                "mask_and_scale",
+                "decode_times",
+                "concat_characters",
+                "decode_coords",
+                "drop_variables",
+                "use_cftime",
+                "decode_timedelta",
+            }
+            decode_kwargs = {k: v for k, v in call_kwargs.items() if k in decode_param_names}
+            root_index = self._build_single_source_field_index(bk)
+            base_fbk = dict(bk.get("filter_by_keys") or {})
+            source_label = self._sources[0].label
+
+            raw_datasets: list[Any] = []
+            for param_id in sorted(root_index.get("paramId", [])):
+                param_index = root_index.subindex(paramId=param_id)
+                param_bk = bk.copy()
+                param_fbk = dict(base_fbk)
+                param_fbk["paramId"] = param_id
+                param_bk["filter_by_keys"] = param_fbk
+                raw_datasets.extend(
+                    _raw_open_datasets_from_index(param_index, source_label, param_bk, decode_kwargs)
+                )
+
+            type_of_level_datasets: dict[str, list[Any]] = {}
+            for ds in raw_datasets:
+                seen_types: set[str] = set()
+                for _, da in ds.data_vars.items():
+                    type_of_level = da.attrs.get("GRIB_typeOfLevel", "undef")
+                    if type_of_level not in seen_types:
+                        seen_types.add(type_of_level)
+                        type_of_level_datasets.setdefault(type_of_level, []).append(ds)
+
+            merged: list[Any] = []
+            for type_of_level in sorted(type_of_level_datasets):
+                for ds in merge_datasets(
+                    type_of_level_datasets[type_of_level],
+                    join="exact",
+                    combine_attrs="identical",
+                    compat="no_conflicts",
+                ):
+                    out = ds.squeeze() if squeeze else ds
+                    if squeeze:
+                        _prune_preferred_chunks(out)
+                    if chunks is not None:
+                        out = apply_preferred_chunks(out, chunks)
+                    merged.append(out)
+            return merged
+
+        intact_path = self._is_intact_single_file()
+        source: Any = intact_path if intact_path is not None else [f.raw_message_bytes() for f in self]
         return open_datasets(source, **call_kwargs)
 
     def __repr__(self) -> str:

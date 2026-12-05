@@ -542,6 +542,17 @@ def test_to_xarray_to_datasets_and_open_fieldset_interop(tmp_path: Path) -> None
 
     fl = gribx.open_fieldlist(src_path)
 
+    # Intact single-file to_xarray(filter_by_keys=...)
+    ds_intact = fl.to_xarray(
+        filter_by_keys={"edition": 2, "typeOfLevel": "isobaricInhPa"},
+        backend_kwargs={"values_dtype": np.float64},
+    )
+    try:
+        assert set(ds_intact.data_vars) == {"t", "z"}
+        assert ds_intact["t"].shape == (3, 3, 5, 8)
+    finally:
+        ds_intact.close()
+
     # Homogeneous GRIB2 subset -> single Dataset matching gribx.open_dataset
     g2_iso = fl.sel(edition=2, typeOfLevel="isobaricInhPa")
     ds = g2_iso.to_xarray(backend_kwargs={"values_dtype": np.float64})
@@ -570,6 +581,89 @@ def test_to_xarray_to_datasets_and_open_fieldset_interop(tmp_path: Path) -> None
     hc_fl = gribx.open_fieldset(g2_iso.sel(shortName="t"))
     assert "t" in hc_fl.variables
     assert hc_fl.variables["t"].data.shape == (3, 3, 5, 8)
+
+
+def test_zero_meta_one_in_sel_slice_zero_copy_xarray_and_streaming_to_grib(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tracemalloc
+    import gribx
+
+    # Build a ~6 MiB GRIB2 archive (30 messages * ~200 KB each)
+    ni, nj = 256, 200
+    grid = _make_grid(ni, nj)
+    vals = _make_values(nj, ni, 270.0).ravel()
+    msgs = [
+        gribx.encode_grib2_message(
+            vals,
+            {
+                **grid,
+                "shortName": "t" if i % 2 == 0 else "z",
+                "typeOfLevel": "isobaricInhPa",
+                "level": 100 + (i % 10) * 100,
+                "dataDate": 20240704,
+                "dataTime": 0,
+                "startStep": i,
+                "endStep": i,
+            },
+            packing="simple",
+            bits_per_value=16,
+        )
+        for i in range(30)
+    ]
+    src = tmp_path / "streaming.grib2"
+    src.write_bytes(b"".join(msgs))
+    total_bytes = src.stat().st_size
+    assert total_bytes > 2 * 1024 * 1024
+
+    fl = gribx.open_fieldlist(src)
+
+    # 1. sel(level=slice(...)) must evaluate via Rust build_field_index with zero meta_one() calls
+    meta_one_calls: list[int] = []
+    orig_meta_one = gribx.GribIndex.meta_one
+
+    def spy_meta_one(self, idx):
+        meta_one_calls.append(idx)
+        return orig_meta_one(self, idx)
+
+    monkeypatch.setattr(gribx.GribIndex, "meta_one", spy_meta_one)
+    sub = fl.sel(shortName="t", level=slice(200, 600))
+    assert len(sub) > 0
+    assert meta_one_calls == []
+
+    # 2. Single-source subset to_xarray & to_datasets must NOT copy raw_message_bytes
+    raw_calls: list[int] = []
+    orig_raw = gribx.GribIndex.raw_message_bytes
+
+    def spy_raw(self, idx):
+        raw_calls.append(idx)
+        return orig_raw(self, idx)
+
+    monkeypatch.setattr(gribx.GribIndex, "raw_message_bytes", spy_raw)
+    ds_sub = fl.sel(shortName="t", level=500).to_xarray()
+    try:
+        assert "t" in ds_sub
+    finally:
+        ds_sub.close()
+    dss = fl.sel(level=500).to_datasets()
+    for d in dss:
+        d.close()
+    assert raw_calls == []
+
+    # 3. Streaming to_grib() must not buffer all raw messages in Python RAM simultaneously
+    monkeypatch.undo()
+    out_path = tmp_path / "streamed_out.grib2"
+    tracemalloc.start()
+    try:
+        fl.to_grib(out_path)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert out_path.stat().st_size == total_bytes
+    # Peak traced Python memory during streaming passthrough should stay far below full file size
+    assert peak_bytes < total_bytes * 0.4, f"peak_bytes={peak_bytes} vs total_bytes={total_bytes}"
 
 
 def test_optional_eccodes_and_cfgrib_samples_parity() -> None:
