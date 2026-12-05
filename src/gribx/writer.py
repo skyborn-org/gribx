@@ -757,7 +757,20 @@ def _as_dataset(dataset: xr.Dataset | xr.DataArray) -> xr.Dataset:
 
 def _encode_kwargs_from_meta(meta: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Separate top-level encoder control arguments from metadata dictionary."""
-    clean_meta = {k: _normalize_value(v) for k, v in meta.items() if v is not None}
+    raw_meta = dict(meta)
+    raw_key_overrides = raw_meta.pop("key_overrides", None)
+    if raw_key_overrides is not None:
+        if not isinstance(raw_key_overrides, Mapping):
+            raise TypeError(
+                f"key_overrides must be a mapping, got {type(raw_key_overrides).__name__}"
+            )
+        key_overrides: dict[str, Any] | None = {
+            str(k): _normalize_value(v) for k, v in raw_key_overrides.items()
+        }
+    else:
+        key_overrides = None
+
+    clean_meta = {k: _normalize_value(v) for k, v in raw_meta.items() if v is not None}
     template = clean_meta.pop("template", None)
     if template is not None:
         template = bytes(template)
@@ -811,6 +824,7 @@ def _encode_kwargs_from_meta(meta: dict[str, Any]) -> tuple[dict[str, Any], dict
         "sub_index": sub_index,
         "fallback": fallback,
         "definitions_path": defs_list,
+        "key_overrides": key_overrides,
     }
 
 
@@ -926,6 +940,8 @@ def encode_grib2(values: Any, **meta: Any) -> bytes:
         kwargs["definitions_path"] = defs_list
     if edition != 2:
         kwargs["edition"] = edition
+    if enc["key_overrides"] is not None:
+        kwargs["key_overrides"] = enc["key_overrides"]
     return encode_grib2_message(arr, clean_meta, **kwargs)
 
 
@@ -950,6 +966,7 @@ def _build_messages_for_var(
     template_bytes: bytes | None,
     definitions_path: list[str] | None = None,
     sub_index: int = 0,
+    edition: int = 2,
 ) -> list[tuple[np.ndarray, dict[str, Any], str | None, int | None, int | None, int, bytes | None, int]]:
     has_template = template_bytes is not None
     spatial_dims, layout_kind = _detect_spatial_dims(da)
@@ -990,12 +1007,32 @@ def _build_messages_for_var(
     elif level_coord is not None or "typeOfLevel" in meta_base or "typeOfLevel" in grib_keys:
         meta_base["typeOfLevel"] = grib_keys.get("typeOfLevel", resolved_tol)
 
-    _resolve_param_triplet(
-        var_name,
-        meta_base,
-        has_template=has_template,
-        definitions_path=definitions_path,
-    )
+    if edition == 2:
+        _resolve_param_triplet(
+            var_name,
+            meta_base,
+            has_template=has_template,
+            definitions_path=definitions_path,
+        )
+    elif (
+        not has_template
+        and "indicatorOfParameter" not in meta_base
+        and "paramId" not in meta_base
+        and "shortName" not in meta_base
+    ):
+        _resolve_param_triplet(
+            var_name,
+            meta_base,
+            has_template=True,
+            definitions_path=definitions_path,
+        )
+        if (
+            "shortName" not in meta_base
+            and "cfVarName" not in meta_base
+            and var_name
+            and var_name != "unknown"
+        ):
+            meta_base["shortName"] = _CF_TO_SHORTNAME.get(var_name, var_name)
 
     header_dims = tuple(d for d in da.dims if d not in spatial_dims)
     da_ordered = da.transpose(*(header_dims + spatial_dims))
@@ -1174,6 +1211,7 @@ def to_grib(
     edition: int | Any = _UNSET,
     bundle_submessages: bool = False,
     sub_index: int = 0,
+    key_overrides: Mapping[str, Any] | None = None,
 ) -> None:
     """Write an ``xarray.Dataset`` or ``xarray.DataArray`` to a GRIB1 or GRIB2 file."""
     ds = _as_dataset(dataset)
@@ -1243,6 +1281,17 @@ def to_grib(
         raise ValueError("fallback='eccodes' JPEG encoding is only supported for edition=2")
     defs_list = [os.fspath(p) for p in definitions_path] if definitions_path is not None else None
 
+    if key_overrides is not None:
+        if not isinstance(key_overrides, Mapping):
+            raise TypeError(
+                f"key_overrides must be a mapping, got {type(key_overrides).__name__}"
+            )
+        clean_key_overrides: dict[str, Any] | None = {
+            str(k): _normalize_value(v) for k, v in key_overrides.items()
+        }
+    else:
+        clean_key_overrides = None
+
     global_meta = _extract_grib_attrs(ds.attrs)
     template_bytes = bytes(template) if template is not None else None
 
@@ -1264,6 +1313,7 @@ def to_grib(
                 template_bytes=template_bytes,
                 definitions_path=defs_list,
                 sub_index=sub_index,
+                edition=resolved_edition,
             )
         )
 
@@ -1312,6 +1362,8 @@ def to_grib(
         write_kwargs["bundle_submessages"] = True
     if resolved_edition != 2:
         write_kwargs["edition"] = resolved_edition
+    if clean_key_overrides is not None:
+        write_kwargs["key_overrides"] = clean_key_overrides
     write_grib2_messages(os.fspath(path), all_messages, **write_kwargs)
 
 

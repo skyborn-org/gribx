@@ -866,6 +866,42 @@ impl Registry {
             .and_then(|e| self.base.strings.get_str(e.abbrev))
     }
 
+    fn lookup_grib2_table_code_by_abbrev(&self, kind: CodeTableKind, abbrev: &str) -> Option<i64> {
+        let trimmed = abbrev.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(table) = self.base.code_tables.get(&(EDITION_GRIB2, kind, 0, 0)) {
+            let mut matched: Option<i64> = None;
+            for (&code, entry) in table {
+                if let Some(a) = self.base.strings.get_str(entry.abbrev) {
+                    if a.eq_ignore_ascii_case(trimmed) {
+                        matched = Some(match matched {
+                            Some(prev) => prev.min(code),
+                            None => code,
+                        });
+                    }
+                }
+            }
+            if matched.is_some() {
+                return matched;
+            }
+        }
+        trimmed.parse::<i64>().ok().filter(|&v| v >= 0)
+    }
+
+    pub fn mars_class_code(&self, abbrev: &str) -> Option<i64> {
+        self.lookup_grib2_table_code_by_abbrev(CodeTableKind::MarsClass, abbrev)
+    }
+
+    pub fn mars_type_code(&self, abbrev: &str) -> Option<i64> {
+        self.lookup_grib2_table_code_by_abbrev(CodeTableKind::MarsType, abbrev)
+    }
+
+    pub fn mars_stream_code(&self, abbrev: &str) -> Option<i64> {
+        self.lookup_grib2_table_code_by_abbrev(CodeTableKind::MarsStream, abbrev)
+    }
+
     pub fn grib1_param_fallback(
         &self,
         centre_for_table2: i64,
@@ -1404,5 +1440,36 @@ fn cond_matches_int(c: &CompactCond, aux: &CondAux, target: i64) -> bool {
             aux.ints[start..end].contains(&target)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mars_reverse_lookup_case_insensitive_and_numeric_fallback() {
+        let reg = Registry::global();
+
+        assert_eq!(reg.mars_class_code("ea"), Some(23));
+        assert_eq!(reg.mars_class_code("EA"), Some(23));
+        assert_eq!(reg.mars_class_code(" od "), Some(1));
+        assert_eq!(reg.mars_class_code("23"), Some(23));
+        assert_eq!(reg.mars_class_code("__invalid__"), None);
+        assert_eq!(reg.mars_class_code(""), None);
+        assert_eq!(reg.mars_class_code("-1"), None);
+
+        assert_eq!(reg.mars_type_code("an"), Some(2));
+        assert_eq!(reg.mars_type_code("AN"), Some(2));
+        assert_eq!(reg.mars_type_code("fc"), Some(9));
+        assert_eq!(reg.mars_type_code("pf"), Some(11));
+        assert_eq!(reg.mars_type_code("9"), Some(9));
+        assert_eq!(reg.mars_type_code("__invalid__"), None);
+
+        assert_eq!(reg.mars_stream_code("oper"), Some(1025));
+        assert_eq!(reg.mars_stream_code("OPER"), Some(1025));
+        assert_eq!(reg.mars_stream_code("enda"), Some(1030));
+        assert_eq!(reg.mars_stream_code("1030"), Some(1030));
+        assert_eq!(reg.mars_stream_code("__invalid__"), None);
     }
 }

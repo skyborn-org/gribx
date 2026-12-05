@@ -18,7 +18,7 @@ use gribx_registry::{
     resolve_grib1, resolve_grib2, Grib1Fields, Grib2Fields, Registry, ResolvedMetadata, StepValue,
 };
 
-use crate::bitstream::{u16_be, u24_be, u32_be, u64_be};
+use crate::bitstream::{f32_be, signed4, u16_be, u24_be, u32_be, u64_be};
 use crate::error::HeaderError;
 use crate::grid::{
     parse_grib1_grid_with_centre, parse_grib2_grid, read_grib1_pv, read_grib2_pv, GridInfo,
@@ -70,6 +70,19 @@ pub struct SubmessageMeta {
     pub missing_value: f64,
     pub bitmap_present: bool,
     pub number_of_missing: usize,
+    pub number_of_coded_values: usize,
+    pub tables_version: Option<u8>,
+    pub table2_version: Option<u8>,
+    pub local_tables_version: Option<u8>,
+    pub significance_of_reference_time: Option<u8>,
+    pub production_status: Option<u8>,
+    pub type_of_processed_data: Option<u8>,
+    pub type_of_generating_process: Option<u8>,
+    pub background_process: Option<u8>,
+    pub generating_process_identifier: Option<u8>,
+    pub missing_value_management_used: Option<u8>,
+    pub primary_missing_value_substitute: Option<f64>,
+    pub secondary_missing_value_substitute: Option<f64>,
     pub md5_grid_section: String,
     pub number: Option<i64>,
     pub total_number: Option<i64>,
@@ -168,6 +181,8 @@ enum Tier1Key {
     IndicatorOfParameter,
     TablesVersion,
     LocalTablesVersion,
+    SignificanceOfReferenceTime,
+    ProductionStatusOfProcessedData,
     ProductDefinitionTemplateNumber,
     TypeOfFirstFixedSurface,
     TypeOfSecondFixedSurface,
@@ -204,6 +219,10 @@ enum Tier2Key {
     Mtg2Switch,
     BitmapPresent,
     NumberOfMissing,
+    NumberOfCodedValues,
+    TypeOfProcessedData,
+    MissingValueManagementUsed,
+    PvPresent,
 }
 
 /// Conservative two-tier predicate for [`GribFile::resolve_metadata_filtered`].
@@ -1811,6 +1830,85 @@ fn grib2_bitmap_present(sec6: Option<&[u8]>) -> bool {
 }
 
 #[inline]
+fn grib2_missing_mgmt(sec5: &[u8]) -> Option<u8> {
+    if sec5.len() >= 23 && matches!(u16_be(&sec5[9..11]), 2 | 3) {
+        Some(sec5[22])
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn grib2_type_of_processed_data_abbrev(code: u8) -> Option<&'static str> {
+    match code {
+        0 => Some("an"),
+        1 => Some("fc"),
+        2 => Some("af"),
+        3 => Some("cf"),
+        4 => Some("pf"),
+        5 => Some("cp"),
+        6 => Some("sa"),
+        7 => Some("ra"),
+        8 => Some("ep"),
+        _ => None,
+    }
+}
+
+#[inline]
+fn eval_type_of_processed_data(opt: Option<u8>, cast: FilterKeyCast) -> EvalVal<'static> {
+    match opt {
+        None => EvalVal::undef(),
+        Some(c) => match cast {
+            FilterKeyCast::Int => EvalVal::Int(i64::from(c)),
+            FilterKeyCast::Float => EvalVal::Float(f64::from(c)),
+            FilterKeyCast::None | FilterKeyCast::Str => {
+                match grib2_type_of_processed_data_abbrev(c) {
+                    Some(s) => EvalVal::Str(Cow::Borrowed(s)),
+                    None => EvalVal::Str(Cow::Owned(c.to_string())),
+                }
+            }
+        },
+    }
+}
+
+/// Format `ecCodes`-compatible `stepRange` (`"{s}"` when start == end, else `"{s}-{e}"`).
+pub fn format_step_range(start: &StepValue, end: &StepValue) -> String {
+    #[inline]
+    fn step_to_cow(v: &StepValue) -> Cow<'_, str> {
+        match v {
+            StepValue::Int(n) => Cow::Owned(n.to_string()),
+            StepValue::Text(s) => Cow::Borrowed(s.as_str()),
+            StepValue::Unavailable => Cow::Borrowed("unavailable"),
+        }
+    }
+    let s = step_to_cow(start);
+    let e = step_to_cow(end);
+    if s == e {
+        s.into_owned()
+    } else {
+        format!("{s}-{e}")
+    }
+}
+
+/// Lazily compute the exact missing-value count for a submessage.
+///
+/// Returns `meta.number_of_missing` in O(1) for all formats except GRIB2 Templates `5.2`/`5.3`
+/// with `missingValueManagementUsed` in `1 | 2` and no Section 6 bitmap, where it scans Section 7
+/// in O(1) memory via [`crate::decode::grib2::count_grib2_complex_missing`].
+#[inline]
+pub fn exact_number_of_missing(data: &[u8], sub: &SubmessageRef, meta: &SubmessageMeta) -> usize {
+    if !meta.bitmap_present
+        && matches!(meta.drt_number, Some(2 | 3))
+        && matches!(meta.missing_value_management_used, Some(1 | 2))
+    {
+        crate::decode::grib2::count_grib2_complex_missing(data, sub, meta.grid.number_of_points)
+            .unwrap_or(meta.number_of_missing)
+    } else {
+        meta.number_of_missing
+    }
+}
+
+#[inline]
 fn grib2_number_of_missing(sec5: &[u8], sec6: Option<&[u8]>, n_points: usize) -> usize {
     let Some(s6) = sec6 else {
         return 0;
@@ -1914,6 +2012,7 @@ fn extract_grib1_meta<'a>(
     } else {
         0
     };
+    let number_of_coded_values = grid.number_of_points.saturating_sub(number_of_missing);
 
     SubmessageMeta {
         resolved,
@@ -1924,6 +2023,19 @@ fn extract_grib1_meta<'a>(
         missing_value: 9999.0,
         bitmap_present,
         number_of_missing,
+        number_of_coded_values,
+        tables_version: None,
+        table2_version: sec1.get(3).copied(),
+        local_tables_version: None,
+        significance_of_reference_time: None,
+        production_status: None,
+        type_of_processed_data: None,
+        type_of_generating_process: None,
+        background_process: None,
+        generating_process_identifier: sec1.get(5).copied(),
+        missing_value_management_used: None,
+        primary_missing_value_substitute: None,
+        secondary_missing_value_substitute: None,
         md5_grid_section,
         number: local_hdr.number,
         total_number: local_hdr.total_number,
@@ -2098,6 +2210,41 @@ fn extract_grib2_meta<'a>(
     } else {
         0
     };
+    let number_of_coded_values = if sec5.len() >= 9 {
+        u32_be(&sec5[5..9]) as usize
+    } else {
+        grid.number_of_points.saturating_sub(number_of_missing)
+    };
+    let missing_value_management_used = grib2_missing_mgmt(sec5);
+    let decode_sub = |slice: &[u8]| -> Option<f64> {
+        match sec5[20] {
+            0 => Some(f32_be(slice) as f64),
+            1 => Some(signed4(slice) as f64),
+            _ => None,
+        }
+    };
+    let primary_missing_value_substitute =
+        if matches!(missing_value_management_used, Some(1 | 2)) && sec5.len() >= 27 {
+            decode_sub(&sec5[23..27])
+        } else {
+            None
+        };
+    let secondary_missing_value_substitute =
+        if missing_value_management_used == Some(2) && sec5.len() >= 31 {
+            decode_sub(&sec5[27..31])
+        } else {
+            None
+        };
+    let (type_of_generating_process, background_process, generating_process_identifier) =
+        if sec4.len() >= 14 {
+            (
+                u8::try_from(f.type_of_generating_process).ok(),
+                u8::try_from(f.background_process).ok(),
+                u8::try_from(f.generating_process_identifier).ok(),
+            )
+        } else {
+            (None, None, None)
+        };
 
     SubmessageMeta {
         resolved,
@@ -2108,6 +2255,19 @@ fn extract_grib2_meta<'a>(
         missing_value: 9999.0,
         bitmap_present,
         number_of_missing,
+        number_of_coded_values,
+        tables_version: sec1.get(9).copied(),
+        table2_version: None,
+        local_tables_version: sec1.get(10).copied(),
+        significance_of_reference_time: sec1.get(11).copied(),
+        production_status: sec1.get(19).copied(),
+        type_of_processed_data: sec1.get(20).copied(),
+        type_of_generating_process,
+        background_process,
+        generating_process_identifier,
+        missing_value_management_used,
+        primary_missing_value_substitute,
+        secondary_missing_value_substitute,
         md5_grid_section,
         number,
         total_number,
@@ -2164,7 +2324,7 @@ fn parse_grib2_packing(sec5: &[u8]) -> (String, u8, Option<u16>) {
 
 fn classify_tier1_key(key: &str, cast: FilterKeyCast) -> Option<Tier1Key> {
     let (tk, is_float, is_str) = match key {
-        "edition" => (Tier1Key::Edition, false, false),
+        "edition" | "editionNumber" => (Tier1Key::Edition, false, false),
         "subCentre" => (Tier1Key::SubCentre, false, false),
         "dataDate" => (Tier1Key::DataDate, false, false),
         "dataTime" => (Tier1Key::DataTime, false, false),
@@ -2177,6 +2337,10 @@ fn classify_tier1_key(key: &str, cast: FilterKeyCast) -> Option<Tier1Key> {
         "indicatorOfParameter" => (Tier1Key::IndicatorOfParameter, false, false),
         "tablesVersion" => (Tier1Key::TablesVersion, false, false),
         "localTablesVersion" => (Tier1Key::LocalTablesVersion, false, false),
+        "significanceOfReferenceTime" => (Tier1Key::SignificanceOfReferenceTime, false, false),
+        "productionStatusOfProcessedData" => {
+            (Tier1Key::ProductionStatusOfProcessedData, false, false)
+        }
         "productDefinitionTemplateNumber" => {
             (Tier1Key::ProductDefinitionTemplateNumber, false, false)
         }
@@ -2222,6 +2386,10 @@ fn classify_tier2_key(key: &str, _cast: FilterKeyCast) -> Option<Tier2Key> {
         "MTG2Switch" => Some(Tier2Key::Mtg2Switch),
         "bitmapPresent" => Some(Tier2Key::BitmapPresent),
         "numberOfMissing" => Some(Tier2Key::NumberOfMissing),
+        "numberOfCodedValues" => Some(Tier2Key::NumberOfCodedValues),
+        "typeOfProcessedData" => Some(Tier2Key::TypeOfProcessedData),
+        "missingValueManagementUsed" => Some(Tier2Key::MissingValueManagementUsed),
+        "PVPresent" => Some(Tier2Key::PvPresent),
         _ => None,
     }
 }
@@ -2235,7 +2403,11 @@ fn tier2_cost_rank(k: Tier2Key) -> u8 {
         | Tier2Key::MarsStream
         | Tier2Key::DatasetForLocal
         | Tier2Key::BitmapPresent
-        | Tier2Key::NumberOfMissing => 0,
+        | Tier2Key::NumberOfMissing
+        | Tier2Key::NumberOfCodedValues
+        | Tier2Key::TypeOfProcessedData
+        | Tier2Key::MissingValueManagementUsed
+        | Tier2Key::PvPresent => 0,
         Tier2Key::Mtg2Switch | Tier2Key::StepType => 1,
         Tier2Key::TypeOfLevel => 2,
         Tier2Key::ParamId | Tier2Key::ShortName => 3,
@@ -2248,15 +2420,28 @@ fn is_known_post_key(key: &str, cast: FilterKeyCast) -> bool {
             return true;
         }
         "centreDescription"
+        | "editionNumber"
         | "name"
         | "units"
         | "cfName"
         | "cfVarName"
         | "stepUnits"
+        | "stepRange"
         | "startStep"
         | "endStep"
         | "validityDate"
         | "validityTime"
+        | "tablesVersion"
+        | "table2Version"
+        | "gribTablesVersionNo"
+        | "localTablesVersion"
+        | "significanceOfReferenceTime"
+        | "productionStatusOfProcessedData"
+        | "typeOfProcessedData"
+        | "generatingProcessIdentifier"
+        | "backgroundProcess"
+        | "typeOfGeneratingProcess"
+        | "missingValueManagementUsed"
         | "gridDefinitionDescription"
         | "gridType"
         | "packingType"
@@ -2265,6 +2450,9 @@ fn is_known_post_key(key: &str, cast: FilterKeyCast) -> bool {
         | "numberOfPoints"
         | "bitmapPresent"
         | "numberOfMissing"
+        | "numberOfCodedValues"
+        | "PLPresent"
+        | "PVPresent"
         | "projectionCentreFlag"
         | "NV"
         | "md5GridSection"
@@ -2293,6 +2481,8 @@ fn is_known_post_key(key: &str, cast: FilterKeyCast) -> bool {
         | "numberOfGridInReference"
         | "uuidOfHGrid" => (true, false, false),
         "missingValue"
+        | "primaryMissingValueSubstitute"
+        | "secondaryMissingValueSubstitute"
         | "latitudeOfFirstGridPointInDegrees"
         | "latitudeOfLastGridPointInDegrees"
         | "longitudeOfFirstGridPointInDegrees"
@@ -2340,7 +2530,7 @@ fn is_known_post_key(key: &str, cast: FilterKeyCast) -> bool {
     true
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum EvalVal<'a> {
     Int(i64),
     Float(f64),
@@ -2599,6 +2789,20 @@ fn eval_tier1(
                 if sub.edition == 2 {
                     let ltv = if sec1.len() >= 21 { sec1[10] as i64 } else { 0 };
                     cast_int(ltv, *cast)
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::SignificanceOfReferenceTime => {
+                if sub.edition == 2 {
+                    cast_opt_int(sec1.get(11).map(|&b| i64::from(b)), *cast)
+                } else {
+                    EvalVal::undef()
+                }
+            }
+            Tier1Key::ProductionStatusOfProcessedData => {
+                if sub.edition == 2 {
+                    cast_opt_int(sec1.get(19).map(|&b| i64::from(b)), *cast)
                 } else {
                     EvalVal::undef()
                 }
@@ -3016,6 +3220,29 @@ fn eval_tier2(
                     };
                     cast_int(i64::try_from(n_missing).unwrap_or(0), *cast)
                 }
+                Tier2Key::NumberOfCodedValues => {
+                    let sec3 = sub.sections[3].map(|s| s.slice(data));
+                    let n_pts = sec2
+                        .map(|s| {
+                            parse_grib1_grid_with_centre(s, Some(centre as u16)).number_of_points
+                        })
+                        .unwrap_or(0);
+                    let n_missing = if grib1_bitmap_present(sec3) {
+                        grib1_number_of_missing(sec3, n_pts)
+                    } else {
+                        0
+                    };
+                    cast_int(
+                        i64::try_from(n_pts.saturating_sub(n_missing)).unwrap_or(0),
+                        *cast,
+                    )
+                }
+                Tier2Key::TypeOfProcessedData => EvalVal::undef(),
+                Tier2Key::MissingValueManagementUsed => EvalVal::undef(),
+                Tier2Key::PvPresent => {
+                    let has_pv = sec2.is_some_and(|s2| s2.len() >= 4 && s2[3] > 0);
+                    cast_int(i64::from(has_pv), *cast)
+                }
                 Tier2Key::StepType => cast_str(&resolved_opt.as_ref().unwrap().step_type, *cast),
                 Tier2Key::TypeOfLevel => {
                     cast_str(&resolved_opt.as_ref().unwrap().type_of_level, *cast)
@@ -3108,23 +3335,57 @@ fn eval_tier2(
             Tier2Key::Mtg2Switch => cast_int(resolved_opt.as_ref().unwrap().mtg2_switch, *cast),
             Tier2Key::BitmapPresent => cast_int(i64::from(grib2_bitmap_present(sec6)), *cast),
             Tier2Key::NumberOfMissing => {
-                let n_missing = if grib2_bitmap_present(sec6) {
+                let g2_n_pts = || {
                     let sec3 = sub.sections[3].map(|s| s.slice(data)).unwrap_or(&[]);
                     let raw_npts = if sec3.len() >= 10 {
                         u32_be(&sec3[6..10]) as usize
                     } else {
                         0
                     };
-                    let n_pts = if raw_npts > 0 {
+                    if raw_npts > 0 {
                         raw_npts
                     } else {
                         parse_grib2_grid(sec3, 0).number_of_points
-                    };
-                    grib2_number_of_missing(sec5, sec6, n_pts)
+                    }
+                };
+                let n_missing = if grib2_bitmap_present(sec6) {
+                    grib2_number_of_missing(sec5, sec6, g2_n_pts())
+                } else if matches!(grib2_missing_mgmt(sec5), Some(1 | 2)) {
+                    crate::decode::grib2::count_grib2_complex_missing(data, sub, g2_n_pts())
+                        .unwrap_or(0)
                 } else {
                     0
                 };
                 cast_int(i64::try_from(n_missing).unwrap_or(0), *cast)
+            }
+            Tier2Key::NumberOfCodedValues => {
+                let n_coded = if sec5.len() >= 9 {
+                    u32_be(&sec5[5..9]) as usize
+                } else {
+                    let sec3 = sub.sections[3].map(|s| s.slice(data)).unwrap_or(&[]);
+                    let raw_npts = if sec3.len() >= 10 {
+                        u32_be(&sec3[6..10]) as usize
+                    } else {
+                        parse_grib2_grid(sec3, 0).number_of_points
+                    };
+                    let n_missing = if grib2_bitmap_present(sec6) {
+                        grib2_number_of_missing(sec5, sec6, raw_npts)
+                    } else {
+                        0
+                    };
+                    raw_npts.saturating_sub(n_missing)
+                };
+                cast_int(i64::try_from(n_coded).unwrap_or(0), *cast)
+            }
+            Tier2Key::TypeOfProcessedData => {
+                eval_type_of_processed_data(sec1.get(20).copied(), *cast)
+            }
+            Tier2Key::MissingValueManagementUsed => {
+                cast_opt_int(grib2_missing_mgmt(sec5).map(i64::from), *cast)
+            }
+            Tier2Key::PvPresent => {
+                let has_pv = sec4.len() >= 7 && u16_be(&sec4[5..7]) > 0;
+                cast_int(i64::from(has_pv), *cast)
             }
             Tier2Key::StepType => cast_str(&resolved_opt.as_ref().unwrap().step_type, *cast),
             Tier2Key::TypeOfLevel => cast_str(&resolved_opt.as_ref().unwrap().type_of_level, *cast),
@@ -3297,7 +3558,7 @@ fn eval_meta_key<'a>(
     }
 
     let v = match key {
-        "edition" => cast_int(i64::from(m.edition), cast),
+        "edition" | "editionNumber" => cast_int(i64::from(m.edition), cast),
         "centre" => cast_str(&m.centre, cast),
         "centreDescription" => cast_str(&m.centre_description, cast),
         "subCentre" => cast_int(m.sub_centre, cast),
@@ -3316,6 +3577,7 @@ fn eval_meta_key<'a>(
         }
         "stepUnits" => cast_int(m.step_units, cast),
         "stepType" => cast_str(&m.step_type, cast),
+        "stepRange" => cast_str_owned(format_step_range(&m.start_step, &m.end_step), cast),
         "dataDate" => cast_int(m.data_date, cast),
         "dataTime" => cast_int(m.data_time, cast),
         "startStep" => eval_step_value_post(&m.start_step, cast),
@@ -3333,6 +3595,46 @@ fn eval_meta_key<'a>(
         "numberOfPoints" => cast_int(i64::try_from(g.number_of_points).unwrap_or(0), cast),
         "bitmapPresent" => cast_int(i64::from(meta.bitmap_present), cast),
         "numberOfMissing" => cast_int(i64::try_from(meta.number_of_missing).unwrap_or(0), cast),
+        "numberOfCodedValues" => cast_int(
+            i64::try_from(meta.number_of_coded_values).unwrap_or(0),
+            cast,
+        ),
+        "tablesVersion" => cast_opt_int(meta.tables_version.map(i64::from), cast),
+        "table2Version" | "gribTablesVersionNo" => {
+            cast_opt_int(meta.table2_version.map(i64::from), cast)
+        }
+        "localTablesVersion" => cast_opt_int(meta.local_tables_version.map(i64::from), cast),
+        "significanceOfReferenceTime" => {
+            cast_opt_int(meta.significance_of_reference_time.map(i64::from), cast)
+        }
+        "productionStatusOfProcessedData" => {
+            cast_opt_int(meta.production_status.map(i64::from), cast)
+        }
+        "typeOfProcessedData" => eval_type_of_processed_data(meta.type_of_processed_data, cast),
+        "generatingProcessIdentifier" => {
+            cast_opt_int(meta.generating_process_identifier.map(i64::from), cast)
+        }
+        "backgroundProcess" => cast_opt_int(meta.background_process.map(i64::from), cast),
+        "typeOfGeneratingProcess" => {
+            cast_opt_int(meta.type_of_generating_process.map(i64::from), cast)
+        }
+        "missingValueManagementUsed" => {
+            cast_opt_int(meta.missing_value_management_used.map(i64::from), cast)
+        }
+        "primaryMissingValueSubstitute" => {
+            if cast == FilterKeyCast::Str {
+                return None;
+            }
+            cast_opt_f64(meta.primary_missing_value_substitute, cast)
+        }
+        "secondaryMissingValueSubstitute" => {
+            if cast == FilterKeyCast::Str {
+                return None;
+            }
+            cast_opt_f64(meta.secondary_missing_value_substitute, cast)
+        }
+        "PLPresent" => cast_int(i64::from(g.pl.is_some()), cast),
+        "PVPresent" => cast_int(i64::from(g.nv > 0 || meta.pv.is_some()), cast),
         "missingValue" => {
             if cast == FilterKeyCast::Str {
                 return None;
@@ -4492,5 +4794,298 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn issue37_derived_keys_and_complex_embedded_missing_metadata() {
+        let reg = Registry::global();
+
+        // 1. GRIB1 metadata check: table2Version, generatingProcessIdentifier, editionNumber, stepRange, PLPresent, PVPresent, numberOfCodedValues
+        let g1_msg = make_grib1_msg(130, 850, [1, 2, 3, 4], Some(&[0x4110_0000, 0x4120_0000]));
+        let gf1 = GribFile::from_bytes(g1_msg);
+        let m1 = &gf1.resolve_all_meta(reg, false, true)[0];
+        assert_eq!(m1.table2_version, Some(128));
+        assert_eq!(m1.tables_version, None);
+        assert_eq!(m1.local_tables_version, None);
+        assert_eq!(m1.significance_of_reference_time, None);
+        assert_eq!(m1.production_status, None);
+        assert_eq!(m1.type_of_processed_data, None);
+        assert_eq!(m1.type_of_generating_process, None);
+        assert_eq!(m1.background_process, None);
+        assert_eq!(m1.generating_process_identifier, Some(1));
+        assert_eq!(m1.missing_value_management_used, None);
+        assert_eq!(m1.primary_missing_value_substitute, None);
+        assert_eq!(m1.secondary_missing_value_substitute, None);
+        assert_eq!(m1.number_of_coded_values, 4);
+        assert_eq!(
+            eval_meta_key(m1, "editionNumber", FilterKeyCast::None),
+            Some(EvalVal::Int(1))
+        );
+        assert_eq!(
+            eval_meta_key(m1, "table2Version", FilterKeyCast::None),
+            Some(EvalVal::Int(128))
+        );
+        assert_eq!(
+            eval_meta_key(m1, "generatingProcessIdentifier", FilterKeyCast::None),
+            Some(EvalVal::Int(1))
+        );
+        assert_eq!(
+            eval_meta_key(m1, "PVPresent", FilterKeyCast::None),
+            Some(EvalVal::Int(1))
+        );
+        assert_eq!(
+            eval_meta_key(m1, "PLPresent", FilterKeyCast::None),
+            Some(EvalVal::Int(0))
+        );
+        assert_eq!(
+            eval_meta_key(m1, "stepRange", FilterKeyCast::None),
+            Some(EvalVal::Str(Cow::Borrowed("0")))
+        );
+
+        // 2. format_step_range tests
+        assert_eq!(
+            format_step_range(&StepValue::Int(0), &StepValue::Int(0)),
+            "0"
+        );
+        assert_eq!(
+            format_step_range(&StepValue::Int(6), &StepValue::Int(6)),
+            "6"
+        );
+        assert_eq!(
+            format_step_range(&StepValue::Int(0), &StepValue::Int(6)),
+            "0-6"
+        );
+        assert_eq!(
+            format_step_range(&StepValue::Int(6), &StepValue::Int(12)),
+            "6-12"
+        );
+        assert_eq!(
+            format_step_range(
+                &StepValue::Text("30m".to_string()),
+                &StepValue::Text("30m".to_string())
+            ),
+            "30m"
+        );
+        assert_eq!(
+            format_step_range(&StepValue::Unavailable, &StepValue::Unavailable),
+            "unavailable"
+        );
+
+        // 3. GRIB2 DRT 5.2 with missingValueManagementUsed=2, float & int substitutes, and Section 1/4 keys
+        // 4 points: 1 group of 4 values (width=4, maxn=15, maxn2=14), values=[1, 15, 14, 2] -> 2 missing
+        let mut s1 = vec![0u8; 21];
+        s1[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s1[4] = 1;
+        s1[5..7].copy_from_slice(&98u16.to_be_bytes());
+        s1[9] = 35; // tablesVersion
+        s1[10] = 2; // localTablesVersion
+        s1[11] = 1; // significanceOfReferenceTime
+        s1[12..14].copy_from_slice(&2024u16.to_be_bytes());
+        s1[14] = 1;
+        s1[15] = 1;
+        s1[19] = 4; // productionStatusOfProcessedData (tigge)
+        s1[20] = 2; // typeOfProcessedData -> "af"
+
+        let mut s3 = make_grib2_sec3_ll();
+        s3[6..10].copy_from_slice(&4u32.to_be_bytes());
+
+        // PDT 4.8 statistical interval (0..6h) so stepRange = "0-6"
+        let mut s4 = vec![0u8; 58];
+        s4[0..4].copy_from_slice(&58u32.to_be_bytes());
+        s4[4] = 4;
+        s4[7..9].copy_from_slice(&8u16.to_be_bytes());
+        s4[11] = 2; // typeOfGeneratingProcess
+        s4[12] = 7; // backgroundProcess
+        s4[13] = 142; // generatingProcessIdentifier
+        s4[17] = 1; // hour
+        s4[18..22].copy_from_slice(&0u32.to_be_bytes()); // forecast_time = 0
+        s4[22] = 100;
+        s4[28] = 255;
+        s4[41] = 1; // nr = 1
+        s4[46] = 1; // statistical processing = accum
+        s4[48] = 1; // hour
+        s4[49..53].copy_from_slice(&6u32.to_be_bytes()); // length = 6h
+
+        // Section 5 Template 5.2 with mgmt=2, float substitutes (-999.0, -888.0)
+        let mut s5 = vec![0u8; 47];
+        s5[0..4].copy_from_slice(&47u32.to_be_bytes());
+        s5[4] = 5;
+        s5[5..9].copy_from_slice(&4u32.to_be_bytes());
+        s5[9..11].copy_from_slice(&2u16.to_be_bytes());
+        s5[19] = 8; // bpv
+        s5[20] = 0; // float original values
+        s5[21] = 1;
+        s5[22] = 2; // mgmt = 2
+        s5[23..27].copy_from_slice(&(-999.0f32).to_bits().to_be_bytes());
+        s5[27..31].copy_from_slice(&(-888.0f32).to_bits().to_be_bytes());
+        s5[31..35].copy_from_slice(&1u32.to_be_bytes()); // ngroups = 1
+        s5[35] = 4; // ref_group_widths = 4
+        s5[42..46].copy_from_slice(&4u32.to_be_bytes()); // true_len_last = 4
+
+        let s6 = vec![0, 0, 0, 6, 6, 255];
+        // Sec 7: ref(1B=10) | width(0B) | len(0B) | vals([1, 15, 14, 2] as 4-bit nibbles = 0x1F, 0xE2)
+        let s7 = vec![0, 0, 0, 8, 7, 10, 0x1F, 0xE2];
+
+        let tot = 16 + s1.len() + s3.len() + s4.len() + s5.len() + s6.len() + s7.len() + 4;
+        let mut g2_float = Vec::with_capacity(tot);
+        g2_float.extend_from_slice(b"GRIB\0\0\0\x02");
+        g2_float.extend_from_slice(&(tot as u64).to_be_bytes());
+        g2_float.extend_from_slice(&s1);
+        g2_float.extend_from_slice(&s3);
+        g2_float.extend_from_slice(&s4);
+        g2_float.extend_from_slice(&s5);
+        g2_float.extend_from_slice(&s6);
+        g2_float.extend_from_slice(&s7);
+        g2_float.extend_from_slice(b"7777");
+
+        // Second GRIB2 message with typeOfOriginalFieldValues=1 (GRIB2 sign-magnitude int -77, 1234) and mgmt=1
+        let mut s5_int = s5.clone();
+        s5_int[20] = 1; // integer original values
+        s5_int[22] = 1; // mgmt = 1 (only 15 is missing -> 1 missing)
+        s5_int[23..27].copy_from_slice(&(0x8000_0000u32 | 77u32).to_be_bytes());
+        s5_int[27..31].copy_from_slice(&1234u32.to_be_bytes());
+        let mut g2_int = Vec::with_capacity(tot);
+        g2_int.extend_from_slice(b"GRIB\0\0\0\x02");
+        g2_int.extend_from_slice(&(tot as u64).to_be_bytes());
+        g2_int.extend_from_slice(&s1);
+        g2_int.extend_from_slice(&s3);
+        g2_int.extend_from_slice(&s4);
+        g2_int.extend_from_slice(&s5_int);
+        g2_int.extend_from_slice(&s6);
+        g2_int.extend_from_slice(&s7);
+        g2_int.extend_from_slice(b"7777");
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&g2_float);
+        stream.extend_from_slice(&g2_int);
+
+        let gf2 = GribFile::from_bytes(stream);
+        let m2 = gf2.resolve_all_meta(reg, false, false);
+        assert_eq!(m2.len(), 2);
+
+        // Verify O(1) extract_grib2_meta invariant: number_of_missing stays 0 during bulk indexing
+        assert_eq!(m2[0].number_of_missing, 0);
+        assert_eq!(m2[1].number_of_missing, 0);
+        assert_eq!(m2[0].number_of_coded_values, 4);
+        assert_eq!(m2[1].number_of_coded_values, 4);
+
+        // Verify exact_number_of_missing lazily returns 2 (mgmt=2) and 1 (mgmt=1)
+        assert_eq!(
+            exact_number_of_missing(gf2.submessage_bytes(0), &gf2.submessages()[0], &m2[0]),
+            2
+        );
+        assert_eq!(
+            exact_number_of_missing(gf2.submessage_bytes(1), &gf2.submessages()[1], &m2[1]),
+            1
+        );
+
+        assert_eq!(m2[0].tables_version, Some(35));
+        assert_eq!(m2[0].table2_version, None);
+        assert_eq!(m2[0].local_tables_version, Some(2));
+        assert_eq!(m2[0].significance_of_reference_time, Some(1));
+        assert_eq!(m2[0].production_status, Some(4));
+        assert_eq!(m2[0].type_of_processed_data, Some(2));
+        assert_eq!(m2[0].type_of_generating_process, Some(2));
+        assert_eq!(m2[0].background_process, Some(7));
+        assert_eq!(m2[0].generating_process_identifier, Some(142));
+        assert_eq!(m2[0].missing_value_management_used, Some(2));
+        assert_eq!(m2[0].primary_missing_value_substitute, Some(-999.0));
+        assert_eq!(m2[0].secondary_missing_value_substitute, Some(-888.0));
+
+        assert_eq!(m2[1].missing_value_management_used, Some(1));
+        assert_eq!(m2[1].primary_missing_value_substitute, Some(-77.0));
+        assert_eq!(m2[1].secondary_missing_value_substitute, None);
+
+        // Verify eval_meta_key for all new keys
+        assert_eq!(
+            eval_meta_key(&m2[0], "editionNumber", FilterKeyCast::None),
+            Some(EvalVal::Int(2))
+        );
+        assert_eq!(
+            eval_meta_key(&m2[0], "stepRange", FilterKeyCast::None),
+            Some(EvalVal::Str(Cow::Borrowed("0-6")))
+        );
+        assert_eq!(
+            eval_meta_key(&m2[0], "typeOfProcessedData", FilterKeyCast::None),
+            Some(EvalVal::Str(Cow::Borrowed("af")))
+        );
+        assert_eq!(
+            eval_meta_key(&m2[0], "typeOfProcessedData", FilterKeyCast::Int),
+            Some(EvalVal::Int(2))
+        );
+        assert_eq!(
+            eval_meta_key(
+                &m2[0],
+                "productionStatusOfProcessedData",
+                FilterKeyCast::None
+            ),
+            Some(EvalVal::Int(4))
+        );
+        assert_eq!(
+            eval_meta_key(&m2[0], "significanceOfReferenceTime", FilterKeyCast::None),
+            Some(EvalVal::Int(1))
+        );
+        assert_eq!(
+            eval_meta_key(&m2[0], "typeOfGeneratingProcess", FilterKeyCast::None),
+            Some(EvalVal::Int(2))
+        );
+        assert_eq!(
+            eval_meta_key(&m2[0], "backgroundProcess", FilterKeyCast::None),
+            Some(EvalVal::Int(7))
+        );
+        assert_eq!(
+            eval_meta_key(&m2[0], "generatingProcessIdentifier", FilterKeyCast::None),
+            Some(EvalVal::Int(142))
+        );
+        assert_eq!(
+            eval_meta_key(&m2[0], "numberOfCodedValues", FilterKeyCast::None),
+            Some(EvalVal::Int(4))
+        );
+        assert_eq!(
+            eval_meta_key(&m2[0], "PLPresent", FilterKeyCast::None),
+            Some(EvalVal::Int(0))
+        );
+        assert_eq!(
+            eval_meta_key(&m2[0], "PVPresent", FilterKeyCast::None),
+            Some(EvalVal::Int(0))
+        );
+
+        // Verify FilterPredicate Tier-1/Tier-2 pushdown on complex numberOfMissing & derived keys
+        let p_miss2 =
+            FilterPredicate::new(vec![FilterClause::eq_int("numberOfMissing", 2).unwrap()]);
+        assert!(p_miss2.can_pushdown);
+        assert!(!p_miss2.has_unknown_keys);
+        let r_miss2 = gf2.resolve_metadata_filtered(reg, false, false, &p_miss2);
+        assert_eq!(r_miss2.len(), 1);
+        assert_eq!(r_miss2[0].index, 0);
+
+        let p_af = FilterPredicate::new(vec![
+            FilterClause::eq_str("typeOfProcessedData", "af").unwrap(),
+            FilterClause::eq_int("editionNumber", 2).unwrap(),
+            FilterClause::eq_int("productionStatusOfProcessedData", 4).unwrap(),
+            FilterClause::eq_int("significanceOfReferenceTime", 1).unwrap(),
+            FilterClause::eq_int("missingValueManagementUsed", 1).unwrap(),
+            FilterClause::eq_int("numberOfCodedValues", 4).unwrap(),
+            FilterClause::eq_int("PVPresent", 0).unwrap(),
+        ]);
+        assert!(p_af.can_pushdown);
+        assert!(!p_af.has_unknown_keys);
+        let r_af = gf2.resolve_metadata_filtered(reg, false, false, &p_af);
+        assert_eq!(r_af.len(), 1);
+        assert_eq!(r_af[0].index, 1);
+
+        let p_post = FilterPredicate::new(vec![
+            FilterClause::eq_str("stepRange", "0-6").unwrap(),
+            FilterClause::eq_float("primaryMissingValueSubstitute", -999.0).unwrap(),
+            FilterClause::eq_float("secondaryMissingValueSubstitute", -888.0).unwrap(),
+            FilterClause::eq_int("generatingProcessIdentifier", 142).unwrap(),
+            FilterClause::eq_int("backgroundProcess", 7).unwrap(),
+            FilterClause::eq_int("typeOfGeneratingProcess", 2).unwrap(),
+            FilterClause::eq_int("PLPresent", 0).unwrap(),
+        ]);
+        assert!(!p_post.has_unknown_keys);
+        let r_post = gf2.resolve_metadata_filtered(reg, false, false, &p_post);
+        assert_eq!(r_post.len(), 1);
+        assert_eq!(r_post[0].index, 0);
     }
 }

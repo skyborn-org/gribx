@@ -1,10 +1,10 @@
 //! Pure-Rust GRIB Edition 1 writer and multi-submessage GRIB2 message bundler.
 
-use crate::bitstream::{ibm_to_f64, u32_be, u64_be};
+use crate::bitstream::{ibm_to_f64, signed2, u24_be, u32_be, u64_be};
 use crate::encode::packing::{encode_signed2, DirectBitWriter, InputValues};
 use crate::encode::sections::{build_section0, GridSpec};
 use crate::error::EncodeError;
-use crate::grid::gaussian_latitudes;
+use crate::grid::{gaussian_latitudes, parse_grib1_grid_with_centre};
 
 const IBM_MAX_F64: f64 = 7.237_005_145_973_115_5e75;
 
@@ -401,6 +401,35 @@ fn compute_latlon_increments(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn write_grib1_latlon_body_with_flags(
+    s2: &mut [u8],
+    drt: u8,
+    ni: u16,
+    nj: u16,
+    lat1: f64,
+    lon1: f64,
+    lat2: f64,
+    lon2: f64,
+    res_flags: u8,
+    di_raw: u16,
+    dj_or_n_raw: u16,
+    scan: u8,
+) -> Result<(), EncodeError> {
+    s2[5] = drt;
+    s2[6..8].copy_from_slice(&ni.to_be_bytes());
+    s2[8..10].copy_from_slice(&nj.to_be_bytes());
+    s2[10..13].copy_from_slice(&lat_milli(lat1)?);
+    s2[13..16].copy_from_slice(&lon_milli(lon1)?);
+    s2[16] = res_flags;
+    s2[17..20].copy_from_slice(&lat_milli(lat2)?);
+    s2[20..23].copy_from_slice(&lon_milli(lon2)?);
+    s2[23..25].copy_from_slice(&di_raw.to_be_bytes());
+    s2[25..27].copy_from_slice(&dj_or_n_raw.to_be_bytes());
+    s2[27] = scan;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_grib1_latlon_body(
     s2: &mut [u8],
     drt: u8,
@@ -415,18 +444,20 @@ fn write_grib1_latlon_body(
     dj_or_n_raw: u16,
     scan: u8,
 ) -> Result<(), EncodeError> {
-    s2[5] = drt;
-    s2[6..8].copy_from_slice(&ni.to_be_bytes());
-    s2[8..10].copy_from_slice(&nj.to_be_bytes());
-    s2[10..13].copy_from_slice(&lat_milli(lat1)?);
-    s2[13..16].copy_from_slice(&lon_milli(lon1)?);
-    s2[16] = 0x80 | (u8::from(uv_rel) << 3);
-    s2[17..20].copy_from_slice(&lat_milli(lat2)?);
-    s2[20..23].copy_from_slice(&lon_milli(lon2)?);
-    s2[23..25].copy_from_slice(&di_raw.to_be_bytes());
-    s2[25..27].copy_from_slice(&dj_or_n_raw.to_be_bytes());
-    s2[27] = scan;
-    Ok(())
+    write_grib1_latlon_body_with_flags(
+        s2,
+        drt,
+        ni,
+        nj,
+        lat1,
+        lon1,
+        lat2,
+        lon2,
+        0x80 | (u8::from(uv_rel) << 3),
+        di_raw,
+        dj_or_n_raw,
+        scan,
+    )
 }
 
 fn build_grib1_section2(spec: &Grib1EncodeSpec) -> Result<Vec<u8>, EncodeError> {
@@ -434,20 +465,23 @@ fn build_grib1_section2(spec: &Grib1EncodeSpec) -> Result<Vec<u8>, EncodeError> 
         msg: format!("GRIB1 pv length {} exceeds u8::MAX", spec.pv.len()),
     })?;
 
-    let base_len: usize = match &spec.grid {
+    let (base_len, extra_len): (usize, usize) = match &spec.grid {
         GridSpec::RegularLl { .. }
         | GridSpec::RegularGg { .. }
-        | GridSpec::PolarStereographic { .. } => 32,
-        GridSpec::RotatedLl { .. } | GridSpec::Mercator { .. } | GridSpec::Lambert { .. } => 42,
-        GridSpec::ReducedGg { .. } => {
-            return Err(EncodeError::UnsupportedGrid {
-                grid_type: "reduced_gg".to_string(),
-            });
+        | GridSpec::PolarStereographic { .. }
+        | GridSpec::SphericalHarmonics { .. } => (32, 0),
+        GridSpec::RotatedLl { .. } | GridSpec::Mercator { .. } | GridSpec::Lambert { .. } => {
+            (42, 0)
         }
-        GridSpec::SphericalHarmonics { .. } => {
-            return Err(EncodeError::UnsupportedGrid {
-                grid_type: "sh".to_string(),
-            });
+        GridSpec::ReducedGg { n, pl, .. } => {
+            if pl.is_empty() {
+                return Err(EncodeError::InvalidParameter {
+                    msg: "GRIB1 reduced_gg requires non-empty pl array".to_string(),
+                });
+            }
+            let _ = u16_grid_dim(pl.len() as u32, "nj")?;
+            let _ = u16_grid_dim(*n, "n")?;
+            (32, pl.len() * 2)
         }
         GridSpec::Healpix { .. } => {
             return Err(EncodeError::UnsupportedGrid {
@@ -479,11 +513,20 @@ fn build_grib1_section2(spec: &Grib1EncodeSpec) -> Result<Vec<u8>, EncodeError> 
         }
     };
 
-    let total_len = base_len + 4 * (nv as usize);
+    let total_len = base_len + 4 * (nv as usize) + extra_len;
+    if total_len > 0xff_ffff {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!("GRIB1 Section 2 length {total_len} exceeds 24-bit limit"),
+        });
+    }
     let mut s2 = vec![0u8; total_len];
     write_u24_be(&mut s2[0..3], total_len);
     s2[3] = nv;
-    s2[4] = if nv > 0 { (base_len + 1) as u8 } else { 255 };
+    s2[4] = if nv > 0 || matches!(&spec.grid, GridSpec::ReducedGg { .. }) {
+        (base_len + 1) as u8
+    } else {
+        255
+    };
 
     match &spec.grid {
         GridSpec::RegularLl {
@@ -780,10 +823,80 @@ fn build_grib1_section2(spec: &Grib1EncodeSpec) -> Result<Vec<u8>, EncodeError> 
             s2[34..37].copy_from_slice(&lat_milli(*lat_south_pole)?);
             s2[37..40].copy_from_slice(&lon_milli(*lon_south_pole)?);
         }
-        GridSpec::ReducedGg { .. }
-        | GridSpec::SphericalHarmonics { .. }
-        | GridSpec::Healpix { .. }
-        | GridSpec::Projection(_) => unreachable!(),
+        GridSpec::ReducedGg {
+            n,
+            pl,
+            lat_first,
+            lat_last,
+            lon_first,
+            lon_last,
+            i_scans_negatively,
+            j_scans_positively,
+            j_points_are_consecutive,
+            alternative_row_scanning,
+            uv_relative_to_grid,
+        } => {
+            let nj16 = u16_grid_dim(pl.len() as u32, "nj")?;
+            let n16 = u16_grid_dim(*n, "n")?;
+            let (def_lat1, def_lat2) = if lat_first.is_none() || lat_last.is_none() {
+                let glats = gaussian_latitudes(*n as usize)
+                    .map_err(|e| EncodeError::InvalidParameter { msg: e.to_string() })?;
+                if *j_scans_positively {
+                    (glats[glats.len() - 1], glats[0])
+                } else {
+                    (glats[0], glats[glats.len() - 1])
+                }
+            } else {
+                (0.0, 0.0)
+            };
+            let lat1 = lat_first.unwrap_or(def_lat1);
+            let lat2 = lat_last.unwrap_or(def_lat2);
+            let max_pl = (*pl.iter().max().unwrap_or(&1)).max(1);
+            let lon2 = lon_last.unwrap_or_else(|| 360.0 - 360.0 / (max_pl as f64));
+            let scan = pack_grib1_scan(
+                *i_scans_negatively,
+                *j_scans_positively,
+                *j_points_are_consecutive,
+                *alternative_row_scanning,
+            )?;
+            write_grib1_latlon_body_with_flags(
+                &mut s2,
+                4,
+                0xffff,
+                nj16,
+                lat1,
+                *lon_first,
+                lat2,
+                lon2,
+                u8::from(*uv_relative_to_grid) << 3,
+                0xffff,
+                n16,
+                scan,
+            )?;
+            let pl_off = base_len + 4 * (nv as usize);
+            for (idx, &count) in pl.iter().enumerate() {
+                let off = pl_off + idx * 2;
+                s2[off..off + 2].copy_from_slice(&count.to_be_bytes());
+            }
+        }
+        GridSpec::SphericalHarmonics { j, k, m } => {
+            let j16 = u16::try_from(*j).map_err(|_| EncodeError::InvalidParameter {
+                msg: format!("GRIB1 spherical harmonics J={j} exceeds u16::MAX"),
+            })?;
+            let k16 = u16::try_from(*k).map_err(|_| EncodeError::InvalidParameter {
+                msg: format!("GRIB1 spherical harmonics K={k} exceeds u16::MAX"),
+            })?;
+            let m16 = u16::try_from(*m).map_err(|_| EncodeError::InvalidParameter {
+                msg: format!("GRIB1 spherical harmonics M={m} exceeds u16::MAX"),
+            })?;
+            s2[5] = 50;
+            s2[6..8].copy_from_slice(&j16.to_be_bytes());
+            s2[8..10].copy_from_slice(&k16.to_be_bytes());
+            s2[10..12].copy_from_slice(&m16.to_be_bytes());
+            s2[12] = 1;
+            s2[13] = 1;
+        }
+        GridSpec::Healpix { .. } | GridSpec::Projection(_) => unreachable!(),
     }
 
     for (idx, &pv_val) in spec.pv.iter().enumerate() {
@@ -1260,6 +1373,194 @@ fn append_grib1_payload_slice<T: Grib1InputFloat>(
     }
 }
 
+/// Supported GRIB Edition 1 binary data packing algorithms.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Grib1Packing {
+    Simple,
+    SpectralSimple,
+    SpectralComplex {
+        sub_trunc: Option<u8>,
+        laplacian: Option<f64>,
+    },
+}
+
+/// Optional Section 1 overrides applied when cloning a GRIB Edition 1 template.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Grib1TemplateOverrides {
+    pub centre: Option<u8>,
+    pub sub_centre: Option<u8>,
+    pub table2_version: Option<u8>,
+    pub generating_process_identifier: Option<u8>,
+    pub indicator_of_parameter: Option<u8>,
+    pub indicator_of_type_of_level: Option<u8>,
+    pub level: Option<u16>,
+    pub level2: Option<u8>,
+    pub data_date: Option<u32>,
+    pub data_time: Option<u32>,
+    pub unit_of_time_range: Option<u8>,
+    pub p1: Option<u8>,
+    pub p2: Option<u8>,
+    pub time_range_indicator: Option<u8>,
+}
+
+/// Packing selection when encoding from a GRIB Edition 1 template.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Grib1TemplatePacking {
+    Inherit {
+        bits_per_value: Option<u8>,
+        decimal_scale_factor: Option<i16>,
+    },
+    Explicit {
+        packing: Grib1Packing,
+        bits_per_value: u8,
+        decimal_scale_factor: i16,
+    },
+}
+
+impl Default for Grib1TemplatePacking {
+    fn default() -> Self {
+        Self::Inherit {
+            bits_per_value: None,
+            decimal_scale_factor: None,
+        }
+    }
+}
+
+fn values_are_constant(values: InputValues<'_>) -> bool {
+    match values {
+        InputValues::F32(slice) => {
+            let mut first: Option<f32> = None;
+            for &v in slice {
+                if v.is_nan() {
+                    continue;
+                }
+                match first {
+                    None => first = Some(v),
+                    Some(f) if v != f => return false,
+                    _ => {}
+                }
+            }
+            true
+        }
+        InputValues::F64(slice) => {
+            let mut first: Option<f64> = None;
+            for &v in slice {
+                if v.is_nan() {
+                    continue;
+                }
+                match first {
+                    None => first = Some(v),
+                    Some(f) if v != f => return false,
+                    _ => {}
+                }
+            }
+            true
+        }
+    }
+}
+
+fn check_no_nan_nonfinite(values: InputValues<'_>, context: &str) -> Result<Vec<f64>, EncodeError> {
+    let mut out = Vec::with_capacity(values.len());
+    match values {
+        InputValues::F32(sl) => {
+            for &v in sl {
+                if !v.is_finite() {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!("{context} does not permit non-finite or NaN value {v}"),
+                    });
+                }
+                out.push(v as f64);
+            }
+        }
+        InputValues::F64(sl) => {
+            for &v in sl {
+                if !v.is_finite() {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!("{context} does not permit non-finite or NaN value {v}"),
+                    });
+                }
+                out.push(v);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn estimate_grib1_laplacian_operator(vals: &[f64], pen_j: usize, sub_k: usize) -> f64 {
+    let mut sum_x = 0.0_f64;
+    let mut sum_y = 0.0_f64;
+    let mut sum_xx = 0.0_f64;
+    let mut sum_xy = 0.0_f64;
+    let mut count = 0usize;
+
+    let mut maxv = pen_j + 1;
+    let mut mmax = 0usize;
+    let mut sub_k_rem = sub_k as isize;
+    let mut idx = 0usize;
+
+    while maxv > 0 {
+        let mut hcount = 0usize;
+        if sub_k_rem >= 0 {
+            let hc = (sub_k_rem as usize) + 1;
+            idx += 2 * hc;
+            hcount = hc;
+            sub_k_rem -= 1;
+        }
+        for n in (mmax + hcount)..=pen_j {
+            let re = vals[idx];
+            let im = if mmax == 0 { 0.0 } else { vals[idx + 1] };
+            idx += 2;
+            let amp = re.abs().max(im.abs());
+            if amp > 0.0 && n > 0 {
+                let x = ((n * (n + 1)) as f64).ln();
+                let y = amp.ln();
+                sum_x += x;
+                sum_y += y;
+                sum_xx += x * x;
+                sum_xy += x * y;
+                count += 1;
+            }
+        }
+        maxv -= 1;
+        mmax += 1;
+    }
+
+    if count < 2 {
+        return 0.0;
+    }
+    let nf = count as f64;
+    let denom = nf * sum_xx - sum_x * sum_x;
+    if denom.abs() < 1e-12 {
+        return 0.0;
+    }
+    let slope = (nf * sum_xy - sum_x * sum_y) / denom;
+    (-slope).clamp(-5.0, 5.0)
+}
+
+fn build_grib1_section0(total_len: usize) -> Result<([u8; 8], Option<usize>), EncodeError> {
+    let mut s0 = [0u8; 8];
+    s0[0..4].copy_from_slice(b"GRIB");
+    s0[7] = 1;
+    if total_len < 0x80_0000 {
+        write_u24_be(&mut s0[4..7], total_len);
+        Ok((s0, None))
+    } else {
+        // GRIBEX 120-byte block length trick with bit-23 flag (`0x80_0000`)
+        let body_len = total_len - 4;
+        let rem = body_len % 120;
+        let coded_s4 = if rem == 0 { 0 } else { 120 - rem };
+        let k_blocks = (body_len + coded_s4) / 120;
+        if k_blocks > 0x7f_ffff {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!("GRIB1 total length {total_len} exceeds ~1 GiB GRIBEX limit"),
+            });
+        }
+        let raw_tlen = k_blocks | 0x80_0000;
+        write_u24_be(&mut s0[4..7], raw_tlen);
+        Ok((s0, Some(coded_s4)))
+    }
+}
+
 fn append_grib1_section4(
     out: &mut Vec<u8>,
     values: InputValues<'_>,
@@ -1297,13 +1598,483 @@ fn append_grib1_section4(
     Ok(())
 }
 
-/// Encode a single GRIB Edition 1 message (`grid_simple`, optional BMS, GRIBEX >= 8 MiB length).
-pub fn encode_grib1_message(
+#[allow(clippy::too_many_arguments)]
+fn assemble_grib1_message(
+    s1: &mut [u8],
+    s2: Option<&[u8]>,
     values: InputValues<'_>,
-    spec: &Grib1EncodeSpec,
+    sh_jkm: Option<(u32, u32, u32)>,
+    packing: Grib1Packing,
     bits_per_value: u8,
     decimal_scale_factor: i16,
 ) -> Result<Vec<u8>, EncodeError> {
+    let s2_len = s2.map_or(0, |v| v.len());
+    match packing {
+        Grib1Packing::Simple => {
+            if sh_jkm.is_some() {
+                return Err(EncodeError::UnsupportedPacking {
+                    msg: "GRIB1 grid_simple packing cannot be used with spherical harmonics grid"
+                        .to_string(),
+                });
+            }
+            let scan = scan_values(values)?;
+            let sp = compute_grib1_scale(&scan, bits_per_value, decimal_scale_factor)?;
+            s1[7] = (s1[7] & !0x40) | if scan.has_nan { 0x40 } else { 0 };
+            s1[26..28].copy_from_slice(&encode_signed2(sp.dec_scale as i64)?);
+
+            let s3_info = if scan.has_nan {
+                Some(grib1_section3_len(values.len())?)
+            } else {
+                None
+            };
+            let total_bits = scan.n_coded.checked_mul(sp.bpv as usize).ok_or_else(|| {
+                EncodeError::InvalidParameter {
+                    msg: "GRIB1 packed bit count overflows usize".to_string(),
+                }
+            })?;
+            let raw_payload_bytes = total_bits.div_ceil(8);
+            let padded_payload_bytes = if (11 + raw_payload_bytes) % 2 == 1 {
+                raw_payload_bytes + 1
+            } else {
+                raw_payload_bytes
+            };
+            let actual_sec4_len = 11 + padded_payload_bytes;
+            let unused_bits = (padded_payload_bytes * 8 - total_bits) as u8;
+            let s3_len = s3_info.map_or(0, |(len, _)| len);
+            let total_len = 8 + s1.len() + s2_len + s3_len + actual_sec4_len + 4;
+            let (s0, gribex_s4) = build_grib1_section0(total_len)?;
+            let coded_sec4_len = gribex_s4.unwrap_or(actual_sec4_len);
+
+            let mut out = Vec::with_capacity(total_len);
+            out.extend_from_slice(&s0);
+            out.extend_from_slice(s1);
+            if let Some(sec2) = s2 {
+                out.extend_from_slice(sec2);
+            }
+            if let Some((len, u_bits)) = s3_info {
+                append_grib1_section3(&mut out, values, len, u_bits);
+            }
+            append_grib1_section4(
+                &mut out,
+                values,
+                scan.has_nan,
+                scan.n_coded,
+                raw_payload_bytes,
+                padded_payload_bytes,
+                unused_bits,
+                coded_sec4_len,
+                &sp,
+            )?;
+            out.extend_from_slice(b"7777");
+            debug_assert_eq!(out.len(), total_len);
+            Ok(out)
+        }
+        Grib1Packing::SpectralSimple => {
+            if sh_jkm.is_none() {
+                return Err(EncodeError::UnsupportedPacking {
+                    msg: "GRIB1 spectral_simple packing requires spherical harmonics grid"
+                        .to_string(),
+                });
+            }
+            let vals = check_no_nan_nonfinite(values, "GRIB1 spectral_simple")?;
+            if vals.is_empty() {
+                return Err(EncodeError::InvalidParameter {
+                    msg: "GRIB1 spectral_simple requires at least 1 coefficient".to_string(),
+                });
+            }
+            if vals[0].abs() > IBM_MAX_F64 {
+                return Err(EncodeError::InvalidParameter {
+                    msg: format!(
+                        "GRIB1 spectral_simple realPartOf00 {} overflows IBM f32",
+                        vals[0]
+                    ),
+                });
+            }
+            let real_00_bytes = encode_ibm_f32(vals[0]);
+            let tail = &vals[1..];
+            let tail_scan = scan_values(InputValues::F64(tail))?;
+            let sp = compute_grib1_scale(&tail_scan, bits_per_value, decimal_scale_factor)?;
+
+            s1[7] &= !0x40;
+            s1[26..28].copy_from_slice(&encode_signed2(sp.dec_scale as i64)?);
+
+            let total_bits = if sp.is_constant || sp.bpv == 0 || tail.is_empty() {
+                0
+            } else {
+                tail.len().checked_mul(sp.bpv as usize).ok_or_else(|| {
+                    EncodeError::InvalidParameter {
+                        msg: "GRIB1 spectral_simple packed bit count overflows usize".to_string(),
+                    }
+                })?
+            };
+            let raw_payload_bytes = total_bits.div_ceil(8);
+            let padded_payload_bytes = if (15 + raw_payload_bytes) % 2 == 1 {
+                raw_payload_bytes + 1
+            } else {
+                raw_payload_bytes
+            };
+            let actual_sec4_len = 15 + padded_payload_bytes;
+            let unused_bits = (padded_payload_bytes * 8 - total_bits) as u8;
+            let total_len = 8 + s1.len() + s2_len + actual_sec4_len + 4;
+            let (s0, gribex_s4) = build_grib1_section0(total_len)?;
+            let coded_sec4_len = gribex_s4.unwrap_or(actual_sec4_len);
+
+            let mut out = Vec::with_capacity(total_len);
+            out.extend_from_slice(&s0);
+            out.extend_from_slice(s1);
+            if let Some(sec2) = s2 {
+                out.extend_from_slice(sec2);
+            }
+            let s4_start = out.len();
+            out.resize(s4_start + 15, 0);
+            let hdr = &mut out[s4_start..s4_start + 15];
+            write_u24_be(&mut hdr[0..3], coded_sec4_len);
+            hdr[3] = 0x80 | (unused_bits & 0x0f);
+            hdr[4..6].copy_from_slice(&encode_signed2(sp.bin_scale as i64)?);
+            hdr[6..10].copy_from_slice(&sp.ref_bytes);
+            hdr[10] = sp.bpv;
+            hdr[11..15].copy_from_slice(&real_00_bytes);
+
+            if !sp.is_constant && sp.bpv > 0 && !tail.is_empty() {
+                append_grib1_payload_slice(
+                    &mut out,
+                    tail,
+                    false,
+                    tail.len(),
+                    raw_payload_bytes,
+                    &sp,
+                );
+            }
+            if padded_payload_bytes > raw_payload_bytes {
+                out.resize(out.len() + (padded_payload_bytes - raw_payload_bytes), 0);
+            }
+            out.extend_from_slice(b"7777");
+            debug_assert_eq!(out.len(), total_len);
+            Ok(out)
+        }
+        Grib1Packing::SpectralComplex {
+            sub_trunc,
+            laplacian,
+        } => {
+            let Some((j, k, m)) = sh_jkm else {
+                return Err(EncodeError::UnsupportedPacking {
+                    msg: "GRIB1 spectral_complex packing requires spherical harmonics grid"
+                        .to_string(),
+                });
+            };
+            if j != k || j != m {
+                return Err(EncodeError::InvalidParameter {
+                    msg: format!(
+                        "GRIB1 spectral_complex requires triangular truncation J=K=M ({j},{k},{m})"
+                    ),
+                });
+            }
+            if bits_per_value > 24 {
+                return Err(EncodeError::UnsupportedPacking {
+                    msg: format!(
+                        "GRIB1 spectral_complex bits_per_value={bits_per_value} exceeds 24"
+                    ),
+                });
+            }
+            let pen_j = j as usize;
+            let n_vals = (pen_j + 1) * (pen_j + 2);
+            let vals = check_no_nan_nonfinite(values, "GRIB1 spectral_complex")?;
+            if vals.len() != n_vals {
+                return Err(EncodeError::GridSizeMismatch {
+                    expected: n_vals,
+                    actual: vals.len(),
+                });
+            }
+
+            let sub_k = match sub_trunc {
+                Some(s) => {
+                    let su = s as usize;
+                    if su > pen_j {
+                        return Err(EncodeError::InvalidParameter {
+                            msg: format!(
+                                "GRIB1 spectral_complex sub_trunc ({su}) exceeds J ({pen_j})"
+                            ),
+                        });
+                    }
+                    su
+                }
+                None => {
+                    if pen_j == 0 {
+                        0
+                    } else {
+                        (pen_j / 2).min(20).max(1)
+                    }
+                }
+            };
+            let sub_u8 = u8::try_from(sub_k).map_err(|_| EncodeError::InvalidParameter {
+                msg: format!("GRIB1 spectral_complex sub_trunc ({sub_k}) exceeds u8::MAX"),
+            })?;
+
+            let p_raw = match laplacian {
+                Some(p) => {
+                    if !p.is_finite() {
+                        return Err(EncodeError::InvalidParameter {
+                            msg: format!(
+                                "GRIB1 spectral_complex non-finite laplacian_operator {p}"
+                            ),
+                        });
+                    }
+                    p
+                }
+                None => estimate_grib1_laplacian_operator(&vals, pen_j, sub_k),
+            };
+            let p_scaled = (p_raw * 1000.0).round() as i64;
+            let p_bytes = encode_signed2(p_scaled)?;
+            let p_eff = (p_scaled as f64) / 1000.0;
+
+            let unpacked_count = (sub_k + 1) * (sub_k + 2);
+            let unpacked_bytes = 4 * unpacked_count;
+            let s4_off = 8 + s1.len() + s2_len;
+            let n_octet = (s4_off + 18 + unpacked_bytes).min(u16::MAX as usize) as u16;
+
+            if sub_k == pen_j {
+                let d_factor = if decimal_scale_factor == 0 {
+                    1.0
+                } else {
+                    10.0_f64.powi(decimal_scale_factor as i32)
+                };
+                s1[7] &= !0x40;
+                s1[26..28].copy_from_slice(&encode_signed2(decimal_scale_factor as i64)?);
+
+                let actual_sec4_len = 18 + unpacked_bytes;
+                let total_len = 8 + s1.len() + s2_len + actual_sec4_len + 4;
+                let (s0, gribex_s4) = build_grib1_section0(total_len)?;
+                let coded_sec4_len = gribex_s4.unwrap_or(actual_sec4_len);
+
+                let mut out = Vec::with_capacity(total_len);
+                out.extend_from_slice(&s0);
+                out.extend_from_slice(s1);
+                if let Some(sec2) = s2 {
+                    out.extend_from_slice(sec2);
+                }
+                let s4_start = out.len();
+                out.resize(s4_start + 18, 0);
+                let hdr = &mut out[s4_start..s4_start + 18];
+                write_u24_be(&mut hdr[0..3], coded_sec4_len);
+                hdr[3] = 0xC0;
+                hdr[11..13].copy_from_slice(&n_octet.to_be_bytes());
+                hdr[13..15].copy_from_slice(&p_bytes);
+                hdr[15] = sub_u8;
+                hdr[16] = sub_u8;
+                hdr[17] = sub_u8;
+
+                for &v in &vals {
+                    let scaled = v * d_factor;
+                    if !scaled.is_finite() || scaled.abs() > IBM_MAX_F64 {
+                        return Err(EncodeError::InvalidParameter {
+                            msg: format!(
+                                "GRIB1 spectral_complex unpacked value {scaled} overflows IBM f32"
+                            ),
+                        });
+                    }
+                    out.extend_from_slice(&encode_ibm_f32(scaled));
+                }
+                out.extend_from_slice(b"7777");
+                debug_assert_eq!(out.len(), total_len);
+                return Ok(out);
+            }
+
+            let mut op_factors = vec![1.0_f64; pen_j + 1];
+            for (n, slot) in op_factors.iter_mut().enumerate().skip(1) {
+                *slot = ((n * (n + 1)) as f64).powf(p_eff);
+            }
+
+            let h_pairs = unpacked_count / 2;
+            let total_pairs = n_vals / 2;
+            let packed_pairs = total_pairs - h_pairs;
+
+            let mut unpacked_prefix = Vec::with_capacity(unpacked_bytes);
+            let mut packed_vals = Vec::with_capacity(packed_pairs * 2);
+            let mut min_v = f64::INFINITY;
+            let mut max_v = f64::NEG_INFINITY;
+
+            let mut maxv = pen_j + 1;
+            let mut mmax = 0usize;
+            let mut sub_k_rem = sub_k as isize;
+            let mut idx = 0usize;
+
+            while maxv > 0 {
+                let mut hcount = 0usize;
+                if sub_k_rem >= 0 {
+                    let hc_max = sub_k_rem as usize;
+                    let hc = hc_max + 1;
+                    for i_hc in 0..hc {
+                        let n = mmax + i_hc;
+                        // Match GRIB1 GRIBEX/ecCodes `gribex_sh_bug_present`: boundary `n == sub_k`
+                        // in the unpacked subset is multiplied by `(n*(n+1))^p` on encode and
+                        // divided by the same factor on decode.
+                        let scale_bug = if i_hc == hc_max && n > 0 {
+                            op_factors[n]
+                        } else {
+                            1.0
+                        };
+                        let re = vals[idx] * scale_bug;
+                        let im = vals[idx + 1] * scale_bug;
+                        if !re.is_finite()
+                            || re.abs() > IBM_MAX_F64
+                            || !im.is_finite()
+                            || im.abs() > IBM_MAX_F64
+                        {
+                            return Err(EncodeError::InvalidParameter {
+                                msg: format!(
+                                    "GRIB1 spectral_complex unpacked coefficient ({re}, {im}) overflows IBM f32"
+                                ),
+                            });
+                        }
+                        unpacked_prefix.extend_from_slice(&encode_ibm_f32(re));
+                        unpacked_prefix.extend_from_slice(&encode_ibm_f32(im));
+                        idx += 2;
+                    }
+                    hcount = hc;
+                    sub_k_rem -= 1;
+                }
+
+                for n in (mmax + hcount)..=pen_j {
+                    let operat = op_factors[n];
+                    let re_s = vals[idx] * operat;
+                    if !re_s.is_finite() {
+                        return Err(EncodeError::InvalidParameter {
+                            msg: format!(
+                                "GRIB1 Laplacian-scaled spectral coefficient overflowed at n={n}"
+                            ),
+                        });
+                    }
+                    if re_s < min_v {
+                        min_v = re_s;
+                    }
+                    if re_s > max_v {
+                        max_v = re_s;
+                    }
+                    packed_vals.push(re_s);
+
+                    if mmax == 0 {
+                        packed_vals.push(f64::NAN);
+                    } else {
+                        let im_s = vals[idx + 1] * operat;
+                        if !im_s.is_finite() {
+                            return Err(EncodeError::InvalidParameter {
+                                msg: format!(
+                                    "GRIB1 Laplacian-scaled spectral coefficient overflowed at n={n}"
+                                ),
+                            });
+                        }
+                        if im_s < min_v {
+                            min_v = im_s;
+                        }
+                        if im_s > max_v {
+                            max_v = im_s;
+                        }
+                        packed_vals.push(im_s);
+                    }
+                    idx += 2;
+                }
+
+                maxv -= 1;
+                mmax += 1;
+            }
+
+            let n_coded_packed = packed_vals.len();
+            let packed_scan = ValueScan {
+                n_coded: n_coded_packed,
+                has_nan: false,
+                min_raw: min_v,
+                max_raw: max_v,
+            };
+            let sp = compute_grib1_scale(&packed_scan, bits_per_value, decimal_scale_factor)?;
+
+            s1[7] &= !0x40;
+            s1[26..28].copy_from_slice(&encode_signed2(sp.dec_scale as i64)?);
+
+            let total_bits = if sp.is_constant || sp.bpv == 0 {
+                0
+            } else {
+                n_coded_packed.checked_mul(sp.bpv as usize).ok_or_else(|| {
+                    EncodeError::InvalidParameter {
+                        msg: "GRIB1 spectral_complex bit count overflows usize".to_string(),
+                    }
+                })?
+            };
+            let raw_packed_bytes = total_bits.div_ceil(8);
+            let padded_packed_bytes = if (18 + unpacked_bytes + raw_packed_bytes) % 2 == 1 {
+                raw_packed_bytes + 1
+            } else {
+                raw_packed_bytes
+            };
+            let actual_sec4_len = 18 + unpacked_bytes + padded_packed_bytes;
+            let unused_bits = (padded_packed_bytes * 8 - total_bits) as u8;
+            let total_len = 8 + s1.len() + s2_len + actual_sec4_len + 4;
+            let (s0, gribex_s4) = build_grib1_section0(total_len)?;
+            let coded_sec4_len = gribex_s4.unwrap_or(actual_sec4_len);
+
+            let mut out = Vec::with_capacity(total_len);
+            out.extend_from_slice(&s0);
+            out.extend_from_slice(s1);
+            if let Some(sec2) = s2 {
+                out.extend_from_slice(sec2);
+            }
+            let s4_start = out.len();
+            out.resize(s4_start + 18, 0);
+            let hdr = &mut out[s4_start..s4_start + 18];
+            write_u24_be(&mut hdr[0..3], coded_sec4_len);
+            hdr[3] = 0xC0 | (unused_bits & 0x0f);
+            hdr[4..6].copy_from_slice(&encode_signed2(sp.bin_scale as i64)?);
+            hdr[6..10].copy_from_slice(&sp.ref_bytes);
+            hdr[10] = sp.bpv;
+            hdr[11..13].copy_from_slice(&n_octet.to_be_bytes());
+            hdr[13..15].copy_from_slice(&p_bytes);
+            hdr[15] = sub_u8;
+            hdr[16] = sub_u8;
+            hdr[17] = sub_u8;
+            out.extend_from_slice(&unpacked_prefix);
+
+            if !sp.is_constant && sp.bpv > 0 {
+                let d_factor = if sp.dec_scale == 0 {
+                    1.0
+                } else {
+                    10.0_f64.powi(sp.dec_scale as i32)
+                };
+                let ref_f64 = sp.ref_f64;
+                let inv_bin = 2.0_f64.powi(-(sp.bin_scale as i32));
+                let max_int = (1u64 << sp.bpv) - 1;
+                let max_int_f = max_int as f64;
+
+                let mut bw = DirectBitWriter::new(&mut out);
+                for &v in &packed_vals {
+                    if v.is_nan() {
+                        bw.write_bits(0, sp.bpv);
+                    } else {
+                        let scaled = if sp.dec_scale == 0 { v } else { v * d_factor };
+                        let q = quantize_nonneg((scaled - ref_f64) * inv_bin, max_int_f, max_int);
+                        bw.write_bits(q, sp.bpv);
+                    }
+                }
+                bw.align_to_byte();
+            }
+            if padded_packed_bytes > raw_packed_bytes {
+                out.resize(out.len() + (padded_packed_bytes - raw_packed_bytes), 0);
+            }
+            out.extend_from_slice(b"7777");
+            debug_assert_eq!(out.len(), total_len);
+            Ok(out)
+        }
+    }
+}
+
+/// Encode a single GRIB Edition 1 message with explicit [`Grib1Packing`] (`Simple`,
+/// `SpectralSimple`, or `SpectralComplex`).
+pub fn encode_grib1_message_with_packing<'a>(
+    values: impl Into<InputValues<'a>>,
+    spec: &Grib1EncodeSpec,
+    packing: Grib1Packing,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+) -> Result<Vec<u8>, EncodeError> {
+    let values = values.into();
     let (expected_points, _, _) = spec.grid.expected_points()?;
     if values.len() != expected_points {
         return Err(EncodeError::GridSizeMismatch {
@@ -1312,79 +2083,389 @@ pub fn encode_grib1_message(
         });
     }
 
-    let scan = scan_values(values)?;
-    let sp = compute_grib1_scale(&scan, bits_per_value, decimal_scale_factor)?;
-
-    let s1 = build_grib1_section1(spec, scan.has_nan, sp.dec_scale)?;
+    let sh_jkm = match spec.grid {
+        GridSpec::SphericalHarmonics { j, k, m } => Some((j, k, m)),
+        _ => None,
+    };
+    let mut s1 = build_grib1_section1(spec, false, decimal_scale_factor)?;
     let s2 = build_grib1_section2(spec)?;
-    let s3_info = if scan.has_nan {
-        Some(grib1_section3_len(values.len())?)
+    assemble_grib1_message(
+        &mut s1,
+        Some(&s2),
+        values,
+        sh_jkm,
+        packing,
+        bits_per_value,
+        decimal_scale_factor,
+    )
+}
+
+/// Encode a single GRIB Edition 1 message (`grid_simple` for grid-point data, `spectral_simple`
+/// for spherical harmonics, optional BMS, GRIBEX >= 8 MiB length).
+pub fn encode_grib1_message(
+    values: InputValues<'_>,
+    spec: &Grib1EncodeSpec,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+) -> Result<Vec<u8>, EncodeError> {
+    let packing = match &spec.grid {
+        GridSpec::SphericalHarmonics { .. } => Grib1Packing::SpectralSimple,
+        _ => Grib1Packing::Simple,
+    };
+    encode_grib1_message_with_packing(values, spec, packing, bits_per_value, decimal_scale_factor)
+}
+
+struct ParsedGrib1Template<'a> {
+    sec1: &'a [u8],
+    sec2: Option<&'a [u8]>,
+    sec4: &'a [u8],
+}
+
+fn parse_grib1_template(template: &[u8]) -> Result<ParsedGrib1Template<'_>, EncodeError> {
+    if template.len() < 40 || &template[0..4] != b"GRIB" {
+        return Err(EncodeError::InvalidTemplate {
+            msg: "GRIB1 template must start with GRIB magic and be >= 40 bytes".to_string(),
+        });
+    }
+    if template[7] != 1 {
+        return Err(EncodeError::InvalidTemplate {
+            msg: format!("expected GRIB edition 1, got {}", template[7]),
+        });
+    }
+
+    let raw_tlen = u24_be(&template[4..7]);
+    let mut cursor = 8usize;
+
+    if cursor + 3 > template.len() {
+        return Err(EncodeError::InvalidTemplate {
+            msg: "truncated GRIB1 template Section 1 header".to_string(),
+        });
+    }
+    let sec1_len = u24_be(&template[cursor..cursor + 3]);
+    if sec1_len < 28 || cursor + sec1_len > template.len() {
+        return Err(EncodeError::InvalidTemplate {
+            msg: format!("invalid GRIB1 template Section 1 length {sec1_len}"),
+        });
+    }
+    let sec1 = &template[cursor..cursor + sec1_len];
+    let flags = sec1[7];
+    let has_sec2 = (flags & 0x80) != 0;
+    let has_sec3 = (flags & 0x40) != 0;
+    cursor += sec1_len;
+
+    let sec2 = if has_sec2 {
+        if cursor + 3 > template.len() {
+            return Err(EncodeError::InvalidTemplate {
+                msg: "truncated GRIB1 template Section 2 header".to_string(),
+            });
+        }
+        let sec2_len = u24_be(&template[cursor..cursor + 3]);
+        if sec2_len < 6 || cursor + sec2_len > template.len() {
+            return Err(EncodeError::InvalidTemplate {
+                msg: format!("invalid GRIB1 template Section 2 length {sec2_len}"),
+            });
+        }
+        let s2 = &template[cursor..cursor + sec2_len];
+        cursor += sec2_len;
+        Some(s2)
     } else {
         None
     };
 
-    let total_bits =
-        scan.n_coded
-            .checked_mul(sp.bpv as usize)
-            .ok_or_else(|| EncodeError::InvalidParameter {
-                msg: "GRIB1 packed bit count overflows usize".to_string(),
-            })?;
-    let raw_payload_bytes = total_bits.div_ceil(8);
-    let padded_payload_bytes = if (11 + raw_payload_bytes) % 2 == 1 {
-        raw_payload_bytes + 1
-    } else {
-        raw_payload_bytes
-    };
-    let actual_sec4_len = 11 + padded_payload_bytes;
-    let unused_bits = (padded_payload_bytes * 8 - total_bits) as u8;
-
-    let s3_len = s3_info.map_or(0, |(len, _)| len);
-    let total_len = 8 + s1.len() + s2.len() + s3_len + actual_sec4_len + 4;
-
-    let mut s0 = [0u8; 8];
-    s0[0..4].copy_from_slice(b"GRIB");
-    s0[7] = 1;
-
-    let coded_sec4_len = if total_len < 0x80_0000 {
-        write_u24_be(&mut s0[4..7], total_len);
-        actual_sec4_len
-    } else {
-        // GRIBEX 120-byte block length trick with bit-23 flag (`0x80_0000`)
-        let body_len = total_len - 4;
-        let rem = body_len % 120;
-        let coded_s4 = if rem == 0 { 0 } else { 120 - rem };
-        let k_blocks = (body_len + coded_s4) / 120;
-        if k_blocks > 0x7f_ffff {
-            return Err(EncodeError::InvalidParameter {
-                msg: format!("GRIB1 total length {total_len} exceeds ~1 GiB GRIBEX limit"),
+    if has_sec3 {
+        if cursor + 3 > template.len() {
+            return Err(EncodeError::InvalidTemplate {
+                msg: "truncated GRIB1 template Section 3 header".to_string(),
             });
         }
-        let raw_tlen = k_blocks | 0x80_0000;
-        write_u24_be(&mut s0[4..7], raw_tlen);
-        coded_s4
+        let sec3_len = u24_be(&template[cursor..cursor + 3]);
+        if sec3_len < 6 || cursor + sec3_len > template.len() {
+            return Err(EncodeError::InvalidTemplate {
+                msg: format!("invalid GRIB1 template Section 3 length {sec3_len}"),
+            });
+        }
+        cursor += sec3_len;
+    }
+
+    if cursor + 3 > template.len() {
+        return Err(EncodeError::InvalidTemplate {
+            msg: "truncated GRIB1 template Section 4 header".to_string(),
+        });
+    }
+    let coded_sec4_len = u24_be(&template[cursor..cursor + 3]);
+    let actual_total = if (raw_tlen & 0x80_0000) != 0 && coded_sec4_len < 120 {
+        (raw_tlen & 0x7f_ffff) * 120 - coded_sec4_len + 4
+    } else {
+        raw_tlen
+    };
+    if actual_total < 40 || actual_total > template.len() {
+        return Err(EncodeError::InvalidTemplate {
+            msg: format!(
+                "invalid GRIB1 template totalLength {actual_total} for buffer length {}",
+                template.len()
+            ),
+        });
+    }
+    if &template[actual_total - 4..actual_total] != b"7777" {
+        return Err(EncodeError::InvalidTemplate {
+            msg: "GRIB1 template missing 7777 end marker".to_string(),
+        });
+    }
+    let actual_sec4_len = (actual_total - 4)
+        .checked_sub(cursor)
+        .filter(|&len| len >= 11)
+        .ok_or_else(|| EncodeError::InvalidTemplate {
+            msg: "GRIB1 template Section 4 shorter than 11 bytes".to_string(),
+        })?;
+
+    Ok(ParsedGrib1Template {
+        sec1,
+        sec2,
+        sec4: &template[cursor..cursor + actual_sec4_len],
+    })
+}
+
+fn resolve_grib1_template_packing(
+    sec1: &[u8],
+    sec4: &[u8],
+    bpv_override: Option<u8>,
+    dec_override: Option<i16>,
+    values: InputValues<'_>,
+) -> Result<(Grib1Packing, u8, i16), EncodeError> {
+    let data_flag = sec4[3];
+    let sh = (data_flag & 0x80) != 0;
+    let complex = (data_flag & 0x40) != 0;
+    let int_pts = (data_flag & 0x20) != 0;
+    let add_flag = (data_flag & 0x10) != 0;
+    let tpl_bpv = sec4[10];
+    let tpl_dec = signed2(&sec1[26..28]) as i16;
+
+    let eff_bpv = match bpv_override {
+        Some(explicit) => explicit,
+        None if tpl_bpv == 0 && !values_are_constant(values) => 16,
+        None => tpl_bpv,
+    };
+    let eff_dec = dec_override.unwrap_or(tpl_dec);
+
+    if !sh && !complex {
+        if int_pts && add_flag {
+            return Err(EncodeError::UnsupportedPacking {
+                msg: "GRIB1 template uses decode-only packing 'grid_ieee'; pass an explicit packing override".to_string(),
+            });
+        }
+        if add_flag {
+            return Err(EncodeError::UnsupportedPacking {
+                msg: "GRIB1 template uses decode-only packing 'grid_simple_matrix'; pass an explicit packing override".to_string(),
+            });
+        }
+        return Ok((Grib1Packing::Simple, eff_bpv, eff_dec));
+    }
+    if sh && !complex && !add_flag {
+        return Ok((Grib1Packing::SpectralSimple, eff_bpv, eff_dec));
+    }
+    if sh && complex && !add_flag {
+        if sec4.len() < 18 {
+            return Err(EncodeError::InvalidTemplate {
+                msg: "GRIB1 template spectral_complex Section 4 shorter than 18 bytes".to_string(),
+            });
+        }
+        let p_scaled = signed2(&sec4[13..15]);
+        let laplacian = (p_scaled as f64) / 1000.0;
+        let sub_j = sec4[15];
+        let sub_k = sec4[16];
+        let sub_m = sec4[17];
+        if sub_j != sub_k || sub_j != sub_m {
+            return Err(EncodeError::InvalidTemplate {
+                msg: format!(
+                    "GRIB1 template spectral_complex has non-triangular sub-truncation ({sub_j},{sub_k},{sub_m})"
+                ),
+            });
+        }
+        return Ok((
+            Grib1Packing::SpectralComplex {
+                sub_trunc: Some(sub_k),
+                laplacian: Some(laplacian),
+            },
+            eff_bpv,
+            eff_dec,
+        ));
+    }
+    if !sh && complex {
+        return Err(EncodeError::UnsupportedPacking {
+            msg: "GRIB1 template uses decode-only packing 'grid_second_order'; pass an explicit packing override".to_string(),
+        });
+    }
+    Err(EncodeError::UnsupportedPacking {
+        msg: "GRIB1 template uses unsupported packing; pass an explicit packing override"
+            .to_string(),
+    })
+}
+
+fn patch_grib1_section1(
+    s1: &mut [u8],
+    overrides: &Grib1TemplateOverrides,
+) -> Result<(), EncodeError> {
+    if let Some(v) = overrides.table2_version {
+        s1[3] = v;
+    }
+    if let Some(v) = overrides.centre {
+        s1[4] = v;
+    }
+    if let Some(v) = overrides.generating_process_identifier {
+        s1[5] = v;
+    }
+    if let Some(v) = overrides.indicator_of_parameter {
+        s1[8] = v;
+    }
+    let orig_level_type = s1[9];
+    if let Some(v) = overrides.indicator_of_type_of_level {
+        s1[9] = v;
+    }
+    let eff_level_type = s1[9];
+    if let Some(l2) = overrides.level2 {
+        if !is_split_level_type(eff_level_type) {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!("level2 specified for non-split GRIB1 level type {eff_level_type}"),
+            });
+        }
+        if let Some(lvl) = overrides.level {
+            let l1 = u8::try_from(lvl).map_err(|_| EncodeError::InvalidParameter {
+                msg: format!("split level1 {lvl} exceeds u8::MAX"),
+            })?;
+            s1[10] = l1;
+        }
+        s1[11] = l2;
+    } else if let Some(lvl) = overrides.level {
+        if is_split_level_type(eff_level_type) {
+            let l1 = u8::try_from(lvl).map_err(|_| EncodeError::InvalidParameter {
+                msg: format!("split level1 {lvl} exceeds u8::MAX"),
+            })?;
+            s1[10] = l1;
+            if !is_split_level_type(orig_level_type) {
+                s1[11] = 0;
+            }
+        } else {
+            s1[10..12].copy_from_slice(&lvl.to_be_bytes());
+        }
+    }
+
+    if let Some(dd) = overrides.data_date {
+        let year = dd / 10_000;
+        let month = (dd / 100) % 100;
+        let day = dd % 100;
+        if year == 0 || year > 25500 {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!("GRIB1 dataDate {dd} year {year} out of 1..=25500"),
+            });
+        }
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!("invalid GRIB1 dataDate {dd}"),
+            });
+        }
+        s1[12] = ((year - 1) % 100 + 1) as u8;
+        s1[13] = month as u8;
+        s1[14] = day as u8;
+        s1[24] = ((year - 1) / 100 + 1) as u8;
+    }
+
+    if let Some(dt) = overrides.data_time {
+        let (hh, mm, ss) = if dt <= 2359 {
+            (dt / 100, dt % 100, 0)
+        } else if (10_000..=235_959).contains(&dt) {
+            (dt / 10_000, (dt / 100) % 100, dt % 100)
+        } else {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!("invalid GRIB1 dataTime {dt} (expected HHMM or HHMMSS)"),
+            });
+        };
+        if hh > 23 || mm > 59 || ss > 59 {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!("invalid GRIB1 dataTime {dt}"),
+            });
+        }
+        s1[15] = hh as u8;
+        s1[16] = mm as u8;
+    }
+
+    if let Some(v) = overrides.unit_of_time_range {
+        s1[17] = v;
+    }
+    if let Some(v) = overrides.p1 {
+        s1[18] = v;
+    }
+    if let Some(v) = overrides.p2 {
+        s1[19] = v;
+    }
+    if let Some(v) = overrides.time_range_indicator {
+        s1[20] = v;
+    }
+    if let Some(v) = overrides.sub_centre {
+        s1[25] = v;
+    }
+    Ok(())
+}
+
+/// Clone a GRIB Edition 1 template message, preserving Section 1 local bytes (`sec1[28..]`)
+/// and Section 2 GDS bytes verbatim, applying optional PDS overrides and re-encoding Section 3/4.
+pub fn encode_grib1_from_template<'a>(
+    template: &[u8],
+    values: impl Into<InputValues<'a>>,
+    overrides: &Grib1TemplateOverrides,
+    packing: Grib1TemplatePacking,
+) -> Result<Vec<u8>, EncodeError> {
+    let values = values.into();
+    let tpl = parse_grib1_template(template)?;
+    let sec2 = tpl.sec2.ok_or_else(|| EncodeError::InvalidTemplate {
+        msg: "GRIB1 template missing Section 2 (GDS)".to_string(),
+    })?;
+    let grid = parse_grib1_grid_with_centre(sec2, Some(tpl.sec1[4] as u16));
+    if grid.number_of_points == 0 && grid.grid_type == "unknown" {
+        return Err(EncodeError::InvalidTemplate {
+            msg: "GRIB1 template has unsupported or invalid Section 2 grid definition".to_string(),
+        });
+    }
+    if values.len() != grid.number_of_points {
+        return Err(EncodeError::GridSizeMismatch {
+            expected: grid.number_of_points,
+            actual: values.len(),
+        });
+    }
+
+    let (eff_packing, eff_bpv, eff_dec) = match packing {
+        Grib1TemplatePacking::Inherit {
+            bits_per_value,
+            decimal_scale_factor,
+        } => resolve_grib1_template_packing(
+            tpl.sec1,
+            tpl.sec4,
+            bits_per_value,
+            decimal_scale_factor,
+            values,
+        )?,
+        Grib1TemplatePacking::Explicit {
+            packing,
+            bits_per_value,
+            decimal_scale_factor,
+        } => (packing, bits_per_value, decimal_scale_factor),
     };
 
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(&s0);
-    out.extend_from_slice(&s1);
-    out.extend_from_slice(&s2);
-    if let Some((len, u_bits)) = s3_info {
-        append_grib1_section3(&mut out, values, len, u_bits);
-    }
-    append_grib1_section4(
-        &mut out,
+    let sh_jkm = match (grid.j_param, grid.k_param, grid.m_param) {
+        (Some(j), Some(k), Some(m)) => Some((j, k, m)),
+        _ => None,
+    };
+
+    let mut s1 = tpl.sec1.to_vec();
+    patch_grib1_section1(&mut s1, overrides)?;
+    assemble_grib1_message(
+        &mut s1,
+        Some(sec2),
         values,
-        scan.has_nan,
-        scan.n_coded,
-        raw_payload_bytes,
-        padded_payload_bytes,
-        unused_bits,
-        coded_sec4_len,
-        &sp,
-    )?;
-    out.extend_from_slice(b"7777");
-    debug_assert_eq!(out.len(), total_len);
-    Ok(out)
+        sh_jkm,
+        eff_packing,
+        eff_bpv,
+        eff_dec,
+    )
 }
 
 struct ParsedGrib2Field<'a> {
@@ -1674,7 +2755,7 @@ pub fn bundle_grib2_messages_to_writer<T: AsRef<[u8]>, W: std::io::Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bitstream::OutputSlice;
+    use crate::bitstream::{u16_be, OutputSlice};
     use crate::decode::{decode_submessage, DecodeOptions};
     use crate::encode::{encode_grib2_message, Grib2EncodeSpec, PackingSpec};
     use crate::grid::{build_grid_coordinates, read_grib1_pv};
@@ -2105,17 +3186,566 @@ mod tests {
 
         // Unsupported GRIB1 grids & flags
         let mut bad = Grib1EncodeSpec::default();
-        bad.grid = GridSpec::SphericalHarmonics {
-            j: 10,
-            k: 10,
-            m: 10,
+        bad.grid = GridSpec::Healpix {
+            nside: 2,
+            ordering_convention: 0,
+            lon_first: 0.0,
+            grid_point_position: 4,
+            scanning_mode: 0x40,
+            uv_relative_to_grid: false,
         };
-        let sh_vals = vec![0.0_f64; bad.grid.expected_points().unwrap().0];
-        assert!(encode_grib1_message(InputValues::F64(&sh_vals), &bad, 16, 0).is_err());
+        let hp_vals = vec![0.0_f64; bad.grid.expected_points().unwrap().0];
+        assert!(encode_grib1_message(InputValues::F64(&hp_vals), &bad, 16, 0).is_err());
         assert!(
             encode_grib1_message(InputValues::F64(&[1.0]), &Grib1EncodeSpec::default(), 25, 0)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn grib1_reduced_gg_with_pv_and_bitmap_roundtrip() {
+        let pl = vec![4u16, 8, 8, 4];
+        let total: usize = pl.iter().map(|&v| v as usize).sum();
+        let mut vals: Vec<f64> = (0..total).map(|i| 250.0 + (i as f64) * 1.25).collect();
+        vals[3] = f64::NAN;
+        vals[15] = f64::NAN;
+
+        let mut spec = Grib1EncodeSpec::default();
+        spec.pv = vec![0.0, 1000.0, 0.5, 0.25];
+        spec.grid = GridSpec::ReducedGg {
+            n: 2,
+            pl: pl.clone(),
+            lat_first: None,
+            lat_last: None,
+            lon_first: 0.0,
+            lon_last: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+
+        let msg = encode_grib1_message(InputValues::F64(&vals), &spec, 16, 0).unwrap();
+        let gf = GribFile::from_bytes(msg);
+        assert_eq!(gf.submessages().len(), 1);
+        let sub = &gf.submessages()[0];
+        let s2 = sub.sections[2].unwrap().slice(gf.as_bytes());
+        assert_eq!(s2.len(), 32 + 4 * 4 + 2 * 4);
+        assert_eq!(s2[3], 4);
+        assert_eq!(s2[4], 33);
+        assert_eq!(s2[5], 4);
+        assert_eq!(u16_be(&s2[6..8]), 0xffff);
+        assert_eq!(u16_be(&s2[8..10]), 4);
+        assert_eq!(s2[16], 0x00);
+        assert_eq!(u16_be(&s2[23..25]), 0xffff);
+        assert_eq!(u16_be(&s2[25..27]), 2);
+        assert_eq!(read_grib1_pv(s2), spec.pv);
+
+        let meta = extract_submessage_meta(gf.as_bytes(), sub, Registry::global(), false, true);
+        assert_eq!(meta.grid.grid_type, "reduced_gg");
+        assert_eq!(meta.grid.number_of_points, total);
+        assert_eq!(meta.grid.pl.as_deref(), Some(&[4u32, 8, 8, 4][..]));
+        assert!(meta.bitmap_present);
+        assert_eq!(meta.number_of_missing, 2);
+
+        let coords = build_grid_coordinates(&meta.grid).unwrap();
+        match coords {
+            crate::grid::GridCoordinates::Reduced1D {
+                latitudes,
+                longitudes,
+            } => {
+                assert_eq!(latitudes.len(), total);
+                assert_eq!(longitudes.len(), total);
+            }
+            other => panic!("expected Reduced coordinates, got {other:?}"),
+        }
+
+        let mut out = vec![0.0_f64; total];
+        let mut os = OutputSlice::F64(&mut out);
+        decode_submessage(
+            gf.as_bytes(),
+            sub,
+            &meta.grid,
+            DecodeOptions {
+                missing_value: -9999.0,
+                ..Default::default()
+            },
+            &mut os,
+        )
+        .unwrap();
+        for (i, (&orig, &dec)) in vals.iter().zip(out.iter()).enumerate() {
+            if orig.is_nan() {
+                assert_eq!(dec, -9999.0, "idx={i}");
+            } else {
+                assert!((orig - dec).abs() < 0.01, "idx={i}: {orig} vs {dec}");
+            }
+        }
+
+        // Also verify nv == 0 still sets pv_loc = 33 (never 255)
+        let mut spec_no_pv = spec;
+        spec_no_pv.pv.clear();
+        let msg_no_pv =
+            encode_grib1_message(InputValues::F64(&vec![1.0_f64; total]), &spec_no_pv, 8, 0)
+                .unwrap();
+        let gf_no_pv = GribFile::from_bytes(msg_no_pv);
+        let sub_no_pv = &gf_no_pv.submessages()[0];
+        let s2_no_pv = sub_no_pv.sections[2].unwrap().slice(gf_no_pv.as_bytes());
+        assert_eq!(s2_no_pv[3], 0);
+        assert_eq!(s2_no_pv[4], 33);
+        let meta_no_pv = extract_submessage_meta(
+            gf_no_pv.as_bytes(),
+            sub_no_pv,
+            Registry::global(),
+            false,
+            true,
+        );
+        assert_eq!(meta_no_pv.grid.grid_type, "reduced_gg");
+        assert_eq!(meta_no_pv.grid.number_of_points, total);
+    }
+
+    #[test]
+    fn grib1_spherical_harmonics_simple_and_complex_roundtrip() {
+        let j = 6u32;
+        let n_vals = ((j + 1) * (j + 2)) as usize;
+        let mut vals = Vec::with_capacity(n_vals);
+        let mut idx = 0usize;
+        for m in 0..=j {
+            for n in m..=j {
+                let amp = 10.0 / (((n + 1) * (n + 1)) as f64);
+                let re = amp * ((idx as f64) * 0.37).sin();
+                let im = if m == 0 {
+                    0.0
+                } else {
+                    amp * ((idx as f64) * 0.53).cos()
+                };
+                vals.push(re);
+                vals.push(im);
+                idx += 1;
+            }
+        }
+
+        let mut spec = Grib1EncodeSpec::default();
+        spec.grid = GridSpec::SphericalHarmonics { j, k: j, m: j };
+
+        // 1. Default encode_grib1_message uses spectral_simple
+        let msg_simple = encode_grib1_message(InputValues::F64(&vals), &spec, 16, 0).unwrap();
+        let gf_simple = GribFile::from_bytes(msg_simple);
+        let sub_simple = &gf_simple.submessages()[0];
+        let meta_simple = extract_submessage_meta(
+            gf_simple.as_bytes(),
+            sub_simple,
+            Registry::global(),
+            false,
+            true,
+        );
+        assert_eq!(meta_simple.grid.grid_type, "sh");
+        assert_eq!(meta_simple.packing_type, "spectral_simple");
+        assert_eq!(meta_simple.bits_per_value, 16);
+        let mut out_simple = vec![0.0_f64; n_vals];
+        let mut os_simple = OutputSlice::F64(&mut out_simple);
+        decode_submessage(
+            gf_simple.as_bytes(),
+            sub_simple,
+            &meta_simple.grid,
+            DecodeOptions::default(),
+            &mut os_simple,
+        )
+        .unwrap();
+        for (i, (&orig, &dec)) in vals.iter().zip(out_simple.iter()).enumerate() {
+            assert!((orig - dec).abs() < 1e-3, "simple idx={i}: {orig} vs {dec}");
+        }
+
+        // 2. spectral_complex with explicit and auto sub_trunc/laplacian, plus sub_k == pen_j
+        for packing in [
+            Grib1Packing::SpectralComplex {
+                sub_trunc: Some(2),
+                laplacian: Some(0.5),
+            },
+            Grib1Packing::SpectralComplex {
+                sub_trunc: None,
+                laplacian: None,
+            },
+            Grib1Packing::SpectralComplex {
+                sub_trunc: Some(j as u8),
+                laplacian: Some(0.0),
+            },
+        ] {
+            let msg_cx =
+                encode_grib1_message_with_packing(InputValues::F64(&vals), &spec, packing, 16, 0)
+                    .unwrap();
+            let gf_cx = GribFile::from_bytes(msg_cx);
+            let sub_cx = &gf_cx.submessages()[0];
+            let meta_cx =
+                extract_submessage_meta(gf_cx.as_bytes(), sub_cx, Registry::global(), false, true);
+            assert_eq!(meta_cx.grid.grid_type, "sh");
+            assert_eq!(meta_cx.packing_type, "spectral_complex");
+
+            let mut out_cx = vec![0.0_f64; n_vals];
+            let mut os_cx = OutputSlice::F64(&mut out_cx);
+            decode_submessage(
+                gf_cx.as_bytes(),
+                sub_cx,
+                &meta_cx.grid,
+                DecodeOptions::default(),
+                &mut os_cx,
+            )
+            .unwrap();
+            for (i, (&orig, &dec)) in vals.iter().zip(out_cx.iter()).enumerate() {
+                assert!(
+                    (orig - dec).abs() < 1e-3,
+                    "complex {packing:?} idx={i}: {orig} vs {dec}"
+                );
+            }
+        }
+
+        // 3. Reject NaN cleanly on spherical harmonics
+        let mut vals_nan = vals;
+        vals_nan[4] = f64::NAN;
+        assert!(encode_grib1_message(InputValues::F64(&vals_nan), &spec, 16, 0).is_err());
+        assert!(encode_grib1_message_with_packing(
+            InputValues::F64(&vals_nan),
+            &spec,
+            Grib1Packing::SpectralComplex {
+                sub_trunc: Some(2),
+                laplacian: Some(0.5),
+            },
+            16,
+            0
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn grib1_from_template_preserves_local_bytes_inherits_packing_and_upgrades_bpv0() {
+        // Build a base GRIB1 message on a reduced_gg grid, then append ECMWF local bytes sec1[28..52]
+        let pl = vec![4u16, 6, 6, 4];
+        let n_pts: usize = pl.iter().map(|&v| v as usize).sum();
+        let mut spec = Grib1EncodeSpec::default();
+        spec.centre = 98;
+        spec.indicator_of_parameter = 130;
+        spec.indicator_of_type_of_level = 100;
+        spec.level = 500;
+        spec.pv = vec![1.0, 2.0];
+        spec.grid = GridSpec::ReducedGg {
+            n: 2,
+            pl,
+            lat_first: None,
+            lat_last: None,
+            lon_first: 0.0,
+            lon_last: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+
+        // Constant template (bpv == 0) with custom ECMWF local definition bytes in sec1[28..52]
+        let const_vals = vec![273.15_f64; n_pts];
+        let raw_tpl = encode_grib1_message(InputValues::F64(&const_vals), &spec, 0, 0).unwrap();
+        let s1_len_orig = u24_be(&raw_tpl[8..11]);
+        assert_eq!(s1_len_orig, 28);
+        let local_ext: Vec<u8> = (0..24).map(|i| 0xa0 + i as u8).collect();
+        let mut tpl_with_local = Vec::with_capacity(raw_tpl.len() + local_ext.len());
+        tpl_with_local.extend_from_slice(&raw_tpl[..8 + 28]);
+        tpl_with_local.extend_from_slice(&local_ext);
+        tpl_with_local.extend_from_slice(&raw_tpl[8 + 28..]);
+        write_u24_be(&mut tpl_with_local[8..11], 28 + local_ext.len());
+        let new_tot = tpl_with_local.len();
+        write_u24_be(&mut tpl_with_local[4..7], new_tot);
+
+        // Clone with varying values & metadata overrides; bpv=0 must auto-upgrade to bpv=16
+        let mut new_vals: Vec<f64> = (0..n_pts).map(|i| 260.0 + (i as f64) * 0.75).collect();
+        new_vals[5] = f64::NAN;
+        let overrides = Grib1TemplateOverrides {
+            sub_centre: Some(12),
+            indicator_of_parameter: Some(157),
+            indicator_of_type_of_level: Some(100),
+            level: Some(850),
+            data_date: Some(20250315),
+            data_time: Some(1830),
+            p1: Some(6),
+            ..Default::default()
+        };
+        let cloned = encode_grib1_from_template(
+            &tpl_with_local,
+            InputValues::F64(&new_vals),
+            &overrides,
+            Grib1TemplatePacking::default(),
+        )
+        .unwrap();
+
+        let gf = GribFile::from_bytes(cloned);
+        let sub = &gf.submessages()[0];
+        let s1 = sub.sections[1].unwrap().slice(gf.as_bytes());
+        assert_eq!(s1.len(), 52);
+        assert_eq!(&s1[28..52], &local_ext[..]);
+        assert_eq!(s1[25], 12);
+        assert_eq!(s1[8], 157);
+        assert_eq!(s1[18], 6);
+
+        let meta = extract_submessage_meta(gf.as_bytes(), sub, Registry::global(), false, true);
+        assert_eq!(meta.grid.grid_type, "reduced_gg");
+        assert_eq!(meta.bits_per_value, 16);
+        assert_eq!(meta.resolved.data_date, 20250315);
+        assert_eq!(meta.resolved.data_time, 1830);
+        assert_eq!(meta.resolved.level, 850.0);
+        assert!(meta.bitmap_present);
+        assert_eq!(meta.number_of_missing, 1);
+
+        let mut decoded = vec![0.0_f64; n_pts];
+        let mut os = OutputSlice::F64(&mut decoded);
+        decode_submessage(
+            gf.as_bytes(),
+            sub,
+            &meta.grid,
+            DecodeOptions {
+                missing_value: -9999.0,
+                ..Default::default()
+            },
+            &mut os,
+        )
+        .unwrap();
+        for (i, (&orig, &dec)) in new_vals.iter().zip(decoded.iter()).enumerate() {
+            if orig.is_nan() {
+                assert_eq!(dec, -9999.0, "idx={i}");
+            } else {
+                assert!((orig - dec).abs() < 0.01, "idx={i}: {orig} vs {dec}");
+            }
+        }
+
+        // Inherit spectral_complex packing from SH template
+        let mut sh_spec = Grib1EncodeSpec::default();
+        sh_spec.grid = GridSpec::SphericalHarmonics { j: 5, k: 5, m: 5 };
+        let n_sh = sh_spec.grid.expected_points().unwrap().0;
+        let mut sh_vals = Vec::with_capacity(n_sh);
+        for m in 0..=5u32 {
+            for n in m..=5u32 {
+                sh_vals.push(((n + m + 1) as f64) * 0.25);
+                sh_vals.push(if m == 0 {
+                    0.0
+                } else {
+                    -((n + 1) as f64) * 0.125
+                });
+            }
+        }
+        let sh_tpl = encode_grib1_message_with_packing(
+            InputValues::F64(&sh_vals),
+            &sh_spec,
+            Grib1Packing::SpectralComplex {
+                sub_trunc: Some(2),
+                laplacian: Some(0.5),
+            },
+            16,
+            0,
+        )
+        .unwrap();
+        let sh_vals2: Vec<f64> = sh_vals.iter().map(|&v| v * 1.5).collect();
+        let sh_cloned = encode_grib1_from_template(
+            &sh_tpl,
+            InputValues::F64(&sh_vals2),
+            &Grib1TemplateOverrides::default(),
+            Grib1TemplatePacking::default(),
+        )
+        .unwrap();
+        let gf_sh = GribFile::from_bytes(sh_cloned);
+        let sub_sh = &gf_sh.submessages()[0];
+        let meta_sh =
+            extract_submessage_meta(gf_sh.as_bytes(), sub_sh, Registry::global(), false, true);
+        assert_eq!(meta_sh.packing_type, "spectral_complex");
+        let s4_sh = sub_sh.sections[4].unwrap().slice(gf_sh.as_bytes());
+        assert_eq!(s4_sh[15..18], [2, 2, 2]);
+        let mut dec_sh = vec![0.0_f64; n_sh];
+        let mut os_sh = OutputSlice::F64(&mut dec_sh);
+        decode_submessage(
+            gf_sh.as_bytes(),
+            sub_sh,
+            &meta_sh.grid,
+            DecodeOptions::default(),
+            &mut os_sh,
+        )
+        .unwrap();
+        for (i, (&orig, &dec)) in sh_vals2.iter().zip(dec_sh.iter()).enumerate() {
+            assert!(
+                (orig - dec).abs() < 1e-3,
+                "sh clone idx={i}: {orig} vs {dec}"
+            );
+        }
+
+        // Decode-only packing in sec4 returns UnsupportedPacking for Inherit, succeeds for Explicit
+        let mut second_order_tpl = raw_tpl.clone();
+        let s4_off = 8 + 28 + sub.sections[2].unwrap().len;
+        second_order_tpl[s4_off + 3] = 0x40; // complex grid_second_order
+        let err = encode_grib1_from_template(
+            &second_order_tpl,
+            InputValues::F64(&const_vals),
+            &Grib1TemplateOverrides::default(),
+            Grib1TemplatePacking::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, EncodeError::UnsupportedPacking { .. }));
+        let ok_explicit = encode_grib1_from_template(
+            &second_order_tpl,
+            InputValues::F64(&const_vals),
+            &Grib1TemplateOverrides::default(),
+            Grib1TemplatePacking::Explicit {
+                packing: Grib1Packing::Simple,
+                bits_per_value: 12,
+                decimal_scale_factor: 0,
+            },
+        );
+        assert!(ok_explicit.is_ok());
+    }
+
+    #[test]
+    fn grib1_eccodes_250_live_crosscheck() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let run_py = |script: &str, stdin_bytes: &[u8]| -> Option<String> {
+            let mut child = Command::new("python3")
+                .arg("-B")
+                .arg("-c")
+                .arg(script)
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .ok()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(stdin_bytes).ok()?;
+            }
+            let output = child.wait_with_output().ok()?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.contains("No module named 'eccodes'")
+                    || stderr.contains("ModuleNotFoundError")
+                    || stderr.contains("Unable to load ecCodes")
+                    || stderr.contains("Cannot find the ecCodes library")
+                {
+                    return None;
+                }
+                panic!("ecCodes cross-check failed:\nstderr: {stderr}");
+            }
+            Some(String::from_utf8(output.stdout).unwrap())
+        };
+
+        // 1. Cross-check reduced_gg (with & without pv, and with NaN bitmap)
+        let pl = vec![4u16, 8, 8, 4];
+        let total: usize = pl.iter().map(|&v| v as usize).sum();
+        let mut rgg_vals: Vec<f64> = (0..total).map(|i| 240.0 + (i as f64) * 1.5).collect();
+        rgg_vals[2] = f64::NAN;
+        let mut rgg_spec = Grib1EncodeSpec::default();
+        rgg_spec.pv = vec![0.0, 1000.0, 0.5, 0.25];
+        rgg_spec.grid = GridSpec::ReducedGg {
+            n: 2,
+            pl,
+            lat_first: None,
+            lat_last: None,
+            lon_first: 0.0,
+            lon_last: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        let rgg_msg = encode_grib1_message(InputValues::F64(&rgg_vals), &rgg_spec, 16, 0).unwrap();
+        let py_rgg = r#"
+import sys, math, eccodes as ec
+gid = ec.codes_new_from_message(sys.stdin.buffer.read())
+assert ec.codes_get(gid, 'edition') == 1
+assert ec.codes_get(gid, 'gridType') == 'reduced_gg'
+assert ec.codes_get(gid, 'N') == 2
+assert list(ec.codes_get_array(gid, 'pl')) == [4, 8, 8, 4]
+assert list(ec.codes_get_array(gid, 'pv')) == [0.0, 1000.0, 0.5, 0.25]
+assert ec.codes_get(gid, 'bitmapPresent') == 1
+vals = ec.codes_get_values(gid)
+miss = ec.codes_get(gid, 'missingValue')
+ec.codes_release(gid)
+for v in vals:
+    print('nan' if v == miss else repr(float(v)))
+"#;
+        if let Some(stdout) = run_py(py_rgg, &rgg_msg) {
+            let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+            assert_eq!(lines.len(), total);
+            for (i, (line, &orig)) in lines.iter().zip(rgg_vals.iter()).enumerate() {
+                if orig.is_nan() {
+                    assert_eq!(*line, "nan", "rgg idx={i}");
+                } else {
+                    let v: f64 = line.parse().unwrap();
+                    assert!((v - orig).abs() < 0.01, "rgg idx={i}: {v} vs {orig}");
+                }
+            }
+        }
+
+        // 2. Cross-check sh spectral_simple & spectral_complex
+        let j = 6u32;
+        let n_sh = ((j + 1) * (j + 2)) as usize;
+        let mut sh_vals = Vec::with_capacity(n_sh);
+        let mut idx = 0usize;
+        for m in 0..=j {
+            for n in m..=j {
+                let amp = 10.0 / (((n + 1) * (n + 1)) as f64);
+                sh_vals.push(amp * ((idx as f64) * 0.37).sin());
+                sh_vals.push(if m == 0 {
+                    0.0
+                } else {
+                    amp * ((idx as f64) * 0.53).cos()
+                });
+                idx += 1;
+            }
+        }
+        let mut sh_spec = Grib1EncodeSpec::default();
+        sh_spec.grid = GridSpec::SphericalHarmonics { j, k: j, m: j };
+        for (expected_pt, packing) in [
+            ("spectral_simple", Grib1Packing::SpectralSimple),
+            (
+                "spectral_complex",
+                Grib1Packing::SpectralComplex {
+                    sub_trunc: Some(2),
+                    laplacian: Some(0.5),
+                },
+            ),
+        ] {
+            let sh_msg = encode_grib1_message_with_packing(
+                InputValues::F64(&sh_vals),
+                &sh_spec,
+                packing,
+                16,
+                0,
+            )
+            .unwrap();
+            let py_sh = format!(
+                r#"
+import sys, eccodes as ec
+gid = ec.codes_new_from_message(sys.stdin.buffer.read())
+assert ec.codes_get(gid, 'edition') == 1
+assert ec.codes_get(gid, 'gridType') == 'sh'
+assert ec.codes_get(gid, 'packingType') == '{expected_pt}'
+vals = ec.codes_get_values(gid)
+ec.codes_release(gid)
+for v in vals:
+    print(repr(float(v)))
+"#
+            );
+            if let Some(stdout) = run_py(&py_sh, &sh_msg) {
+                let ec_vals: Vec<f64> = stdout
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().parse().unwrap())
+                    .collect();
+                assert_eq!(ec_vals.len(), n_sh);
+                for (i, (&orig, &ev)) in sh_vals.iter().zip(ec_vals.iter()).enumerate() {
+                    assert!(
+                        (orig - ev).abs() < 1e-3,
+                        "{expected_pt} ecCodes idx={i}: orig={orig} ec={ev}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

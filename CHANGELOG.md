@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-05
+
+### Added
+- **Extended GRIB2 template `key_overrides` (#34)**: expanded binary Section 1 (`tablesVersion`, `localTablesVersion`, `significanceOfReferenceTime`, `productionStatusOfProcessedData`, `typeOfProcessedData`), Section 2 MARS (`localDefinitionNumber`, `marsClass`/`class`, `marsType`/`type`, `marsStream`/`stream` via reverse registry lookup, `experimentVersionNumber`, skipping TIGGE/UERRA/CRRA/DestinE prefixes), and Section 4 (`typeOfGeneratingProcess`, `backgroundProcess`, cutoff hours/minutes, second fixed surface / layer overrides, ensemble keys + PDT `4.0→4.1` & `4.8→4.11` promotion) patching while keeping untouched bytes verbatim; added strict validation raising explicitly on unsupported/read-only `key_overrides` across `encode_grib2_message`, `encode_grib1_message`, `write_grib2_messages`, `encode_grib2`, and `to_grib`.
+- **Pure-Rust GRIB1 `reduced_gg`, `sh`, and template cloning (#35)**: added GRIB1 reduced Gaussian (`drt=4` with `pv`/`pl` and bitmap), spherical harmonics (`drt=50` with `spectral_simple` and `spectral_complex`), and `encode_grib1_from_template` (cloning Section 1 local bytes and Section 2 GDS verbatim, inheriting packing/scale parameters with `bpv=0` non-constant safety promotion, and wiring through `encode_grib1_message`, `encode_grib2_message(..., edition=1)`, and `to_grib(..., edition=1, template=...)`).
+- **Pure-Rust ECMWF `grid_second_order` (`5.50001` / `5.50002`) encoder (#36)**: implemented native Rust `5.50001` and `5.50002` encoding (`orderOfSPD` `0/1/2`, optional boustrophedonic odd-row scanning on regular & reduced grids, NaN bitmaps, and O(N) greedy group partitioning), wired `packing="grid_second_order_50001"` / `"grid_second_order_50002"` and enabled seamless `packing="template"` / `None` inheritance on `5.50001`/`5.50002` templates while preserving `packing="grid_second_order"` -> WMO `5.3`.
+- **Remaining `<1%` `cfgrib` read-key & complex-packing missing parity (#37)**: added zero-heap-allocation lazy `count_grib2_complex_missing` / `exact_number_of_missing` for GRIB2 `5.2`/`5.3` embedded missing values (`missingValueManagementUsed != 0`, `bitMapIndicator == 255`), exposed 17 additional header/derived keys (`editionNumber`, `stepRange`, `tablesVersion`, `table2Version`, `localTablesVersion`, `significanceOfReferenceTime`, `productionStatusOfProcessedData`, `typeOfProcessedData`, `generatingProcessIdentifier`, `backgroundProcess`, `typeOfGeneratingProcess`, `missingValueManagementUsed`, `primaryMissingValueSubstitute`, `secondaryMissingValueSubstitute`, `numberOfCodedValues`, `PLPresent`, `PVPresent`), and wired strict `errors="raise"/"warn"` validation for unknown `read_keys` in `open_dataset`.
+
+### Performance
+- **Copy-and-diff bulk metadata construction (#37)**: added `PyMetaCache::prev` template snapshot reuse (`PyDict_Copy` + minimal changed-field patching) in `GribIndex::metadata()`, eliminating empty-dict resize cascades and cutting 2,192-message ERA5 O320 `metadata()` latency by **52.9%–67.4%** vs `v0.3.1` while maintaining exact type/value parity with `meta_one()`.
+
 ## [0.3.1] - 2026-12-05
 
 ### Added
@@ -79,7 +90,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - Initial pure-Rust GRIB1/GRIB2 decoder, compiled embedded ecCodes 2.50.0 registry, GRIB2 encoder (`to_grib`), `xarray` backend, and cross-platform wheels.
 
-[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/skyborn-org/gribx/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/skyborn-org/gribx/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/skyborn-org/gribx/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/skyborn-org/gribx/compare/v0.1.2...v0.2.0

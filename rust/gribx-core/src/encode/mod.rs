@@ -1,5 +1,6 @@
 //! Pure-Rust GRIB Edition 1 & Edition 2 encoders (`5.0` Simple, `5.2`/`5.3` Complex/SPD,
-//! `5.4` IEEE Float, `5.41` PNG, `5.42` CCSDS/AEC, `5.50`/`5.51` Spectral, `5.61` Log, `5.200` RLE)
+//! `5.4` IEEE Float, `5.41` PNG, `5.42` CCSDS/AEC, `5.50`/`5.51` Spectral, `5.61` Log,
+//! `5.200` RLE, `5.50001`/`5.50002` SecondOrder)
 //! with WMO sign-magnitude integers, automatic Section 6 NaN bitmaps, template cloning,
 //! and Rayon-parallel batch encoding.
 
@@ -8,6 +9,7 @@ pub mod complex;
 pub mod extra_codecs;
 pub mod grib1;
 pub mod packing;
+pub mod second_order;
 pub mod sections;
 pub mod template;
 
@@ -29,22 +31,26 @@ pub use extra_codecs::{
 };
 pub use grib1::{
     bundle_grib2_messages, bundle_grib2_messages_slices, bundle_grib2_messages_to_writer,
-    encode_grib1_message, encode_ibm_f32, Grib1EncodeSpec,
+    encode_grib1_from_template, encode_grib1_message, encode_grib1_message_with_packing,
+    encode_ibm_f32, Grib1EncodeSpec, Grib1Packing, Grib1TemplateOverrides, Grib1TemplatePacking,
 };
 
-use packing::append_grib2_sections_5_6_7_with_all_trunc;
+use packing::append_grib2_sections_5_6_7_full;
 pub use packing::{
-    append_bifourier_complex_sections_5_6_7, append_grib2_sections_5_6_7, build_section6,
-    encode_signed1, encode_signed2, encode_signed4, estimate_sections_5_6_7_len,
-    pack_grib2_sections_5_6_7, BitWriter, InputValues, PackingSpec,
+    append_bifourier_complex_sections_5_6_7, append_grib2_sections_5_6_7,
+    append_grib2_sections_5_6_7_with_grid, build_section6, encode_signed1, encode_signed2,
+    encode_signed4, estimate_sections_5_6_7_len, pack_grib2_sections_5_6_7, BitWriter, InputValues,
+    PackingSpec,
 };
+pub use second_order::append_second_order_sections_5_6_7;
 pub use sections::{
     build_section0, build_section1, build_section3, build_section4, encode_surface_level,
     step_type_to_stat_proc, EnsembleSpec, Grib2EncodeSpec, GridSpec, StatisticalSpec,
 };
 pub use template::{
-    encode_from_template, encode_from_template_with_options, inspect_template_hints, TemplateHints,
-    TemplateOverrides, TemplatePacking,
+    encode_from_template, encode_from_template_with_options, inspect_template_hints,
+    is_supported_template_override_key, TemplateHints, TemplateOverrides, TemplatePacking,
+    SUPPORTED_TEMPLATE_OVERRIDE_KEYS,
 };
 
 use crate::error::EncodeError;
@@ -102,12 +108,26 @@ pub fn encode_grib2_message<'a>(
     } else {
         None
     };
-    append_grib2_sections_5_6_7_with_all_trunc(
+    let (pl, j_points_are_consecutive) = if matches!(
+        packing,
+        PackingSpec::SecondOrder {
+            boustrophedonic: true,
+            ..
+        }
+    ) {
+        let g = crate::grid::parse_grib2_grid(&s3, 0);
+        (g.pl, g.j_points_are_consecutive)
+    } else {
+        (None, false)
+    };
+    append_grib2_sections_5_6_7_full(
         &mut out,
         values,
         packing,
         ni,
         nj,
+        pl.as_deref(),
+        j_points_are_consecutive,
         spectral_trunc,
         bifourier_trunc,
     )?;

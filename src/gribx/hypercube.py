@@ -2116,18 +2116,32 @@ def encode_cf_first(
     return coords_map
 
 
-def read_data_var_attrs(first: SubmessageView, extra_keys: list[str]) -> dict[str, Any]:
+def read_data_var_attrs(
+    first: SubmessageView,
+    extra_keys: list[str],
+    *,
+    required_keys: Iterable[str] = (),
+    errors: str = "ignore",
+    log: logging.Logger = LOG,
+) -> dict[str, Any]:
     """Read variable-level ``GRIB_*`` attributes from the first submessage."""
+    required_set = set(required_keys)
     attributes: dict[str, Any] = {}
     for key in extra_keys:
         try:
             value = first[key]
         except Exception:
+            value = None
+        if value is None:
+            if key in required_set:
+                if errors == "raise":
+                    raise KeyError(f"Unrecognized GRIB read_key: {key!r}")
+                if errors == "warn":
+                    log.warning("Unrecognized GRIB read_key %r ignored", key)
             continue
-        if value is not None:
-            if isinstance(value, list):
-                value = np.asarray(value)
-            attributes["GRIB_" + key] = value
+        if isinstance(value, list):
+            value = np.asarray(value)
+        attributes["GRIB_" + key] = value
     return attributes
 
 
@@ -2187,9 +2201,18 @@ def build_variable_components(
     data_var_attrs = enforce_unique_attributes(index, DATA_ATTRIBUTES_KEYS, fbk)
     grid_type = index.getone("gridType") if "gridType" in index.header_values else "unknown"
     grid_type_keys = GRID_TYPE_MAP.get(grid_type, [])
-    extra_keys = sorted(set(read_keys) | set(EXTRA_DATA_ATTRIBUTES_KEYS) | set(grid_type_keys))
+    read_keys_tuple = tuple(read_keys)
+    extra_keys = sorted(
+        set(read_keys_tuple) | set(EXTRA_DATA_ATTRIBUTES_KEYS) | set(grid_type_keys)
+    )
     first = index.first()
-    extra_attrs = read_data_var_attrs(first, extra_keys)
+    extra_attrs = read_data_var_attrs(
+        first,
+        extra_keys,
+        required_keys=read_keys_tuple,
+        errors=errors,
+        log=log,
+    )
     data_var_attrs.update(extra_attrs)
 
     coords_map = encode_cf_first(data_var_attrs, encode_cf, time_dims)
