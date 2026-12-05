@@ -1361,7 +1361,7 @@ fn compute_increment(
 }
 
 #[inline]
-fn normalise_longitude(mut lon: f64) -> f64 {
+pub(crate) fn normalise_longitude(mut lon: f64) -> f64 {
     while lon < 0.0 {
         lon += 360.0;
     }
@@ -1541,7 +1541,7 @@ fn binary_search_gaussian_lat(lats: &[f64], target: f64) -> Option<usize> {
     None
 }
 
-fn binary_search_descending_floor(lats: &[f64], x: f64) -> usize {
+pub(crate) fn binary_search_descending_floor(lats: &[f64], x: f64) -> usize {
     let mut jl = 0usize;
     let mut ju = lats.len() - 1;
     while ju - jl > 1 {
@@ -1558,7 +1558,7 @@ fn binary_search_descending_floor(lats: &[f64], x: f64) -> usize {
     jl
 }
 
-fn is_gaussian_global(
+pub(crate) fn is_gaussian_global(
     lat1: f64,
     lat2: f64,
     lon1: f64,
@@ -1582,7 +1582,7 @@ fn is_gaussian_global(
 
 /// Compute `npoints` and `olon_first` for one row of a reduced Gaussian subarea
 /// (`grib_gaussian_reduced.cc:270-310`). Uses exact rational microdegree comparison.
-fn reduced_row_subarea(pl_j: u32, lon_first: f64, lon_last: f64) -> (usize, f64) {
+pub(crate) fn reduced_row_subarea(pl_j: u32, lon_first: f64, lon_last: f64) -> (usize, f64) {
     let mut lon_e = lon_last;
     while lon_e < lon_first {
         lon_e += 360.0;
@@ -1692,7 +1692,7 @@ fn compute_ellipsoid_t(eccent: f64, phi: f64, sinphi: f64) -> f64 {
     (0.5 * (std::f64::consts::FRAC_PI_2 - phi)).tan() / factor
 }
 
-fn build_regular_ll_1d(grid: &GridInfo) -> Result<(Vec<f64>, Vec<f64>), DecodeError> {
+pub(crate) fn build_regular_ll_1d(grid: &GridInfo) -> Result<(Vec<f64>, Vec<f64>), DecodeError> {
     let ni = grid.ni.ok_or_else(|| DecodeError::InvalidData {
         msg: format!("{} missing Ni", grid.grid_type),
     })? as usize;
@@ -1726,7 +1726,7 @@ fn build_regular_ll_1d(grid: &GridInfo) -> Result<(Vec<f64>, Vec<f64>), DecodeEr
     Ok((lats, lons))
 }
 
-fn build_regular_gg_1d(grid: &GridInfo) -> Result<(Vec<f64>, Vec<f64>), DecodeError> {
+pub(crate) fn build_regular_gg_1d(grid: &GridInfo) -> Result<(Vec<f64>, Vec<f64>), DecodeError> {
     let ni = grid.ni.ok_or_else(|| DecodeError::InvalidData {
         msg: format!("{} missing Ni", grid.grid_type),
     })? as usize;

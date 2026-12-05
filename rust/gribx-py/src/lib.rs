@@ -43,26 +43,29 @@ use gribx_core::pdt_ext::SpecializedPdtInfo;
 use gribx_core::{
     build_grid_coordinates, build_jump_plan, build_virtual_dataset_references_json,
     build_virtual_references_json, bundle_grib2_messages_slices, bundle_grib2_messages_to_writer,
-    coalesce_byte_ranges, compare_grib_files, decode_batch_f32_file, decode_batch_f64_file,
-    decode_grib_ranges, decode_grib_ranges_arrow, decode_grib_ranges_compact, decode_submessage,
-    decode_submessage_arrow, decode_submessage_compact, decode_submessage_sliced_payload,
-    encode_and_write_grib2_wavefront, encode_dual_surface_layer, encode_grib2_batch,
-    encode_grib2_message, encode_surface_level, extract_submessage_grid, extract_submessage_meta,
-    filter_grib_file, filter_grib_files, gaussian_latitudes, grid_family_and_name,
-    inspect_grib_headers, match_scalar_parts, parse_mars_value, parse_remote_index, parse_uuid_hex,
+    coalesce_byte_ranges, coalesce_range_specs, compare_grib_files, decode_batch_f32_file,
+    decode_batch_f64_file, decode_grib_ranges, decode_grib_ranges_arrow,
+    decode_grib_ranges_compact, decode_grouped_ranges_f32, decode_grouped_ranges_f64,
+    decode_submessage, decode_submessage_arrow, decode_submessage_compact,
+    decode_submessage_sliced_payload, encode_and_write_grib2_wavefront, encode_dual_surface_layer,
+    encode_grib2_batch, encode_grib2_message, encode_surface_level, extract_submessage_grid,
+    extract_submessage_meta, filter_grib_file, filter_grib_files, gaussian_latitudes,
+    grid_family_and_name, inspect_grib_headers, match_scalar_parts, nearest_point_index,
+    parse_mars_value, parse_remote_index, parse_uuid_hex, plan_bbox_ranges, plan_polygon_ranges,
     plan_submessage_byte_ranges, probe_file, repack_grib_file,
     scan_files_metadata_parallel_with_options, step_type_to_stat_proc, validate_grib_bytes,
-    validate_grib_files, vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp,
-    CompactDecodeResult, CompactDtype, CompactValues, CompareConfig, DecodeError, DecodeOptions,
-    EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause, FilterConfig,
-    FilterError, FilterPredicate, FilterReport, FilterScalarValue, FilterValue, Grib1EncodeSpec,
-    Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec, InputValues, InspectOptions,
-    JumpPlan, LambertAzimuthalEqualAreaGrid, OutputSlice, PackingSpec, ProjectionGrid, RangeSpec,
-    RepackConfig, ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid, StatisticalSpec,
-    StretchedRotatedGrid, StretchedRotatedKind, SubmessageByteRange, SubmessageMeta, SubmessageRef,
-    TransverseMercatorGrid, UnstructuredGrid, ValidateFileReport, VirtualChunkRef, VirtualVarSpec,
-    WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS,
-    DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
+    validate_grib_files, validate_grid_hash, vertical_coordinate_system_and_units, AlbersGrid,
+    ByteSpan, CmpOp, CompactDecodeResult, CompactDtype, CompactValues, CompareConfig, DecodeError,
+    DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause,
+    FilterConfig, FilterError, FilterPredicate, FilterReport, FilterScalarValue, FilterValue,
+    GeoPolygon, Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec,
+    InputValues, InspectOptions, JumpPlan, LambertAzimuthalEqualAreaGrid, OutputSlice, PackingSpec,
+    PolygonPlan, ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan, SharedBytes,
+    SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind,
+    SubmessageByteRange, SubmessageMeta, SubmessageRef, TransverseMercatorGrid, UnstructuredGrid,
+    ValidateFileReport, VirtualChunkRef, VirtualVarSpec, WavelengthIntervalSpec, WhereClause,
+    DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
+    DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 use gribx_registry::{
     resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface, Grib1Fields, Grib2Fields,
@@ -3585,6 +3588,31 @@ fn logical_to_physical_ranges(
     out
 }
 
+fn polygon_plan_to_pydict<'py>(
+    py: Python<'py>,
+    meta: &SubmessageMeta,
+    plan: PolygonPlan,
+    include_coords: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    let ranges_list = PyList::new(py, plan.ranges.iter().map(|r| (r.start, r.len)))?;
+    d.set_item("ranges", ranges_list)?;
+    d.set_item("total_points", plan.total_points)?;
+    d.set_item("md5GridSection", &meta.md5_grid_section)?;
+    d.set_item("gridType", &meta.grid.grid_type)?;
+    d.set_item("numberOfPoints", meta.grid.number_of_points)?;
+    let alt_scan = meta.grid.pl.is_none()
+        && meta.grid.ni.is_some()
+        && meta.grid.nj.is_some()
+        && meta.grid.alternative_row_scanning;
+    d.set_item("apply_alternative_row_scan", alt_scan)?;
+    if include_coords {
+        d.set_item("latitudes", PyArray1::from_vec(py, plan.latitudes))?;
+        d.set_item("longitudes", PyArray1::from_vec(py, plan.longitudes))?;
+    }
+    Ok(d)
+}
+
 fn grid_coords_to_pydict<'py>(
     py: Python<'py>,
     coords: GridCoordinates,
@@ -4908,6 +4936,385 @@ impl GribIndex {
             list.append(d)?;
         }
         Ok(Some(list))
+    }
+
+    fn grid_hash(&self, index: usize) -> PyResult<String> {
+        if index >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {index} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        Ok(self.metas[index].md5_grid_section.clone())
+    }
+
+    fn msg_offset(&self, index: usize) -> PyResult<usize> {
+        if index >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {index} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        Ok(self.metas[index].msg_offset)
+    }
+
+    #[pyo3(signature = (msg_idx, polygon, include_coords=true))]
+    fn plan_polygon_ranges<'py>(
+        &self,
+        py: Python<'py>,
+        msg_idx: usize,
+        polygon: Vec<(f64, f64)>,
+        include_coords: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if msg_idx >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {msg_idx} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let meta = &self.metas[msg_idx];
+        let grid = meta.grid.clone();
+        let plan = py
+            .detach(move || {
+                let poly = GeoPolygon::new(&polygon)?;
+                plan_polygon_ranges(&grid, &poly, include_coords)
+            })
+            .map_err(|e| decode_err_to_py(py, e))?;
+        polygon_plan_to_pydict(py, meta, plan, include_coords)
+    }
+
+    #[pyo3(signature = (msg_idx, lat_min, lat_max, lon_min, lon_max, include_coords=true))]
+    fn plan_bbox_ranges<'py>(
+        &self,
+        py: Python<'py>,
+        msg_idx: usize,
+        lat_min: f64,
+        lat_max: f64,
+        lon_min: f64,
+        lon_max: f64,
+        include_coords: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if msg_idx >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {msg_idx} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let meta = &self.metas[msg_idx];
+        let grid = meta.grid.clone();
+        let plan = py
+            .detach(move || {
+                plan_bbox_ranges(&grid, lat_min, lat_max, lon_min, lon_max, include_coords)
+            })
+            .map_err(|e| decode_err_to_py(py, e))?;
+        polygon_plan_to_pydict(py, meta, plan, include_coords)
+    }
+
+    fn nearest_point<'py>(
+        &self,
+        py: Python<'py>,
+        msg_idx: usize,
+        lat: f64,
+        lon: f64,
+    ) -> PyResult<(usize, f64, f64)> {
+        if msg_idx >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {msg_idx} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let grid = self.metas[msg_idx].grid.clone();
+        py.detach(move || nearest_point_index(&grid, lat, lon))
+            .map_err(|e| decode_err_to_py(py, e))
+    }
+
+    #[pyo3(signature = (msg_indices, per_msg_ranges, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=false, expected_grid_hash=None))]
+    fn decode_moving_windows<'py>(
+        &self,
+        py: Python<'py>,
+        msg_indices: Vec<usize>,
+        per_msg_ranges: Vec<Bound<'py, PyAny>>,
+        dtype: &str,
+        missing_value: f64,
+        apply_alternative_row_scan: bool,
+        expected_grid_hash: Option<&str>,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        if msg_indices.len() != per_msg_ranges.len() {
+            return Err(PyValueError::new_err(format!(
+                "msg_indices len ({}) must match per_msg_ranges len ({})",
+                msg_indices.len(),
+                per_msg_ranges.len()
+            )));
+        }
+        let mut parsed_ranges: Vec<Vec<RangeSpec>> = Vec::with_capacity(per_msg_ranges.len());
+        let mut row_offsets: Vec<usize> = Vec::with_capacity(msg_indices.len() + 1);
+        let mut lengths: Vec<i64> = Vec::with_capacity(msg_indices.len());
+        row_offsets.push(0);
+        let mut total_pts = 0usize;
+
+        for (pos, (&idx, r_obj)) in msg_indices.iter().zip(per_msg_ranges.iter()).enumerate() {
+            if idx >= self.metas.len() {
+                return Err(PyIndexError::new_err(format!(
+                    "submessage index {idx} out of range (len={})",
+                    self.metas.len()
+                )));
+            }
+            let mut rvec = extract_ranges(&r_obj)?;
+            coalesce_range_specs(&mut rvec);
+            let n_points = self.metas[idx].grid.number_of_points;
+            let mut row_pts = 0usize;
+            for r in &rvec {
+                let end = r
+                    .start
+                    .checked_add(r.len)
+                    .ok_or_else(|| PyValueError::new_err("range start + len overflow"))?;
+                if end > n_points {
+                    return Err(PyValueError::new_err(format!(
+                        "range [{}..{end}) exceeds grid numberOfPoints {n_points} at request {pos} (submessage {idx})",
+                        r.start
+                    )));
+                }
+                row_pts = row_pts
+                    .checked_add(r.len)
+                    .ok_or_else(|| PyValueError::new_err("window point count overflow"))?;
+            }
+            total_pts = total_pts.checked_add(row_pts).ok_or_else(|| {
+                PyValueError::new_err("total grouped decode point count overflow")
+            })?;
+            lengths
+                .push(i64::try_from(row_pts).map_err(|_| PyValueError::new_err("len overflow"))?);
+            row_offsets.push(total_pts);
+            parsed_ranges.push(rvec);
+        }
+
+        if let Some(expected) = expected_grid_hash {
+            validate_grid_hash(&self.metas, &msg_indices, expected)
+                .map_err(|e| decode_err_to_py(py, e))?;
+        }
+
+        let opts = DecodeOptions {
+            missing_value,
+            apply_alternative_row_scan,
+        };
+        let expected_owned = expected_grid_hash.map(str::to_string);
+        let file = Arc::clone(&self.file);
+        let metas = Arc::clone(&self.metas);
+        let orig_indices = self.orig_indices.as_ref().map(Arc::clone);
+        let jump_plans = Arc::clone(&self.jump_plans);
+        let len_arr = PyArray1::from_vec(py, lengths).into_any();
+
+        match dtype {
+            "float32" | "f32" => {
+                if total_pts == 0 {
+                    return Ok((PyArray1::<f32>::zeros(py, 0, false).into_any(), len_arr));
+                }
+                let arr = unsafe { PyArray1::<f32>::new(py, total_pts, false) };
+                let ptr = SendMutPtr(arr.data());
+                py.detach(move || {
+                    let _ = &ptr;
+                    let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
+                    decode_grouped_ranges_f32(
+                        &file,
+                        &metas,
+                        orig_indices.as_deref(),
+                        &jump_plans,
+                        &msg_indices,
+                        &parsed_ranges,
+                        opts,
+                        expected_owned.as_deref(),
+                        out_slice,
+                        &row_offsets,
+                    )
+                })
+                .map_err(|e| decode_err_to_py(py, e))?;
+                Ok((arr.into_any(), len_arr))
+            }
+            "float64" | "f64" => {
+                if total_pts == 0 {
+                    return Ok((PyArray1::<f64>::zeros(py, 0, false).into_any(), len_arr));
+                }
+                let arr = unsafe { PyArray1::<f64>::new(py, total_pts, false) };
+                let ptr = SendMutPtr(arr.data());
+                py.detach(move || {
+                    let _ = &ptr;
+                    let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
+                    decode_grouped_ranges_f64(
+                        &file,
+                        &metas,
+                        orig_indices.as_deref(),
+                        &jump_plans,
+                        &msg_indices,
+                        &parsed_ranges,
+                        opts,
+                        expected_owned.as_deref(),
+                        out_slice,
+                        &row_offsets,
+                    )
+                })
+                .map_err(|e| decode_err_to_py(py, e))?;
+                Ok((arr.into_any(), len_arr))
+            }
+            other => Err(PyValueError::new_err(format!(
+                "unsupported dtype '{other}', expected 'float32' or 'float64'"
+            ))),
+        }
+    }
+
+    #[pyo3(signature = (msg_indices, polygon, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=None, expected_grid_hash=None))]
+    fn extract_polygon_values<'py>(
+        &self,
+        py: Python<'py>,
+        msg_indices: Vec<usize>,
+        polygon: Vec<(f64, f64)>,
+        dtype: &str,
+        missing_value: f64,
+        apply_alternative_row_scan: Option<bool>,
+        expected_grid_hash: Option<&str>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if msg_indices.is_empty() {
+            return Err(PyValueError::new_err(
+                "extract_polygon_values requires at least one message index",
+            ));
+        }
+        for &idx in &msg_indices {
+            if idx >= self.metas.len() {
+                return Err(PyIndexError::new_err(format!(
+                    "submessage index {idx} out of range (len={})",
+                    self.metas.len()
+                )));
+            }
+        }
+        let first_hash = self.metas[msg_indices[0]].md5_grid_section.clone();
+        let guard_hash = expected_grid_hash.unwrap_or(&first_hash);
+        validate_grid_hash(&self.metas, &msg_indices, guard_hash)
+            .map_err(|e| decode_err_to_py(py, e))?;
+
+        let first_grid = self.metas[msg_indices[0]].grid.clone();
+        let alt_scan = apply_alternative_row_scan.unwrap_or_else(|| {
+            first_grid.pl.is_none()
+                && first_grid.ni.is_some()
+                && first_grid.nj.is_some()
+                && first_grid.alternative_row_scanning
+        });
+
+        let plan = py
+            .detach(move || {
+                let poly = GeoPolygon::new(&polygon)?;
+                plan_polygon_ranges(&first_grid, &poly, true)
+            })
+            .map_err(|e| decode_err_to_py(py, e))?;
+
+        let rows = msg_indices.len();
+        let total_pts = plan.total_points;
+        let opts = DecodeOptions {
+            missing_value,
+            apply_alternative_row_scan: alt_scan,
+        };
+        let file = Arc::clone(&self.file);
+        let metas = Arc::clone(&self.metas);
+        let orig_indices = self.orig_indices.as_ref().map(Arc::clone);
+        let jump_plans = Arc::clone(&self.jump_plans);
+        let ranges = plan.ranges.clone();
+
+        let values_any: Bound<'py, PyAny> = match dtype {
+            "float32" | "f32" => {
+                if total_pts == 0 {
+                    PyArray2::<f32>::zeros(py, [rows, 0], false).into_any()
+                } else {
+                    let len = rows
+                        .checked_mul(total_pts)
+                        .ok_or_else(|| PyValueError::new_err("polygon decode buffer overflow"))?;
+                    let arr = unsafe { PyArray2::<f32>::new(py, [rows, total_pts], false) };
+                    let ptr = SendMutPtr(arr.data());
+                    py.detach(move || -> Result<(), DecodeError> {
+                        let _ = &ptr;
+                        let subs = file.submessages();
+                        let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
+                        out_slice
+                            .par_chunks_exact_mut(total_pts)
+                            .zip(msg_indices.par_iter())
+                            .try_for_each(|(chunk, &idx)| {
+                                let file_idx = map_orig_idx(orig_indices.as_deref(), idx);
+                                let jplan = get_or_build_jump_plan(
+                                    &file,
+                                    &metas,
+                                    orig_indices.as_deref(),
+                                    &jump_plans,
+                                    idx,
+                                )?;
+                                let mut os = OutputSlice::F32(chunk);
+                                decode_grib_ranges(
+                                    file.submessage_bytes(file_idx),
+                                    &subs[file_idx],
+                                    &metas[idx].grid,
+                                    Some(jplan),
+                                    opts,
+                                    &ranges,
+                                    &mut os,
+                                )
+                            })
+                    })
+                    .map_err(|e| decode_err_to_py(py, e))?;
+                    arr.into_any()
+                }
+            }
+            "float64" | "f64" => {
+                if total_pts == 0 {
+                    PyArray2::<f64>::zeros(py, [rows, 0], false).into_any()
+                } else {
+                    let len = rows
+                        .checked_mul(total_pts)
+                        .ok_or_else(|| PyValueError::new_err("polygon decode buffer overflow"))?;
+                    let arr = unsafe { PyArray2::<f64>::new(py, [rows, total_pts], false) };
+                    let ptr = SendMutPtr(arr.data());
+                    py.detach(move || -> Result<(), DecodeError> {
+                        let _ = &ptr;
+                        let subs = file.submessages();
+                        let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
+                        out_slice
+                            .par_chunks_exact_mut(total_pts)
+                            .zip(msg_indices.par_iter())
+                            .try_for_each(|(chunk, &idx)| {
+                                let file_idx = map_orig_idx(orig_indices.as_deref(), idx);
+                                let jplan = get_or_build_jump_plan(
+                                    &file,
+                                    &metas,
+                                    orig_indices.as_deref(),
+                                    &jump_plans,
+                                    idx,
+                                )?;
+                                let mut os = OutputSlice::F64(chunk);
+                                decode_grib_ranges(
+                                    file.submessage_bytes(file_idx),
+                                    &subs[file_idx],
+                                    &metas[idx].grid,
+                                    Some(jplan),
+                                    opts,
+                                    &ranges,
+                                    &mut os,
+                                )
+                            })
+                    })
+                    .map_err(|e| decode_err_to_py(py, e))?;
+                    arr.into_any()
+                }
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported dtype '{other}', expected 'float32' or 'float64'"
+                )));
+            }
+        };
+
+        let out = PyDict::new(py);
+        out.set_item("values", values_any)?;
+        out.set_item("latitudes", PyArray1::from_vec(py, plan.latitudes))?;
+        out.set_item("longitudes", PyArray1::from_vec(py, plan.longitudes))?;
+        let ranges_list = PyList::new(py, plan.ranges.iter().map(|r| (r.start, r.len)))?;
+        out.set_item("ranges", ranges_list)?;
+        out.set_item("total_points", total_pts)?;
+        out.set_item("md5GridSection", first_hash)?;
+        Ok(out)
     }
 
     fn raw_message_bytes<'py>(

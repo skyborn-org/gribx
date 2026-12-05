@@ -217,11 +217,16 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "decode_compact": (".compact", "decode_compact"),
     "decode_masked": (".compact", "decode_masked"),
     "DatasetBuildError": (".hypercube", "DatasetBuildError"),
+    "ExtractedRecord": (".polytope", "ExtractedRecord"),
+    "ExtractionIterator": (".polytope", "ExtractionIterator"),
     "Field": (".fieldlist", "Field"),
     "FieldList": (".fieldlist", "FieldList"),
+    "GridHashMismatchError": (".polytope", "GridHashMismatchError"),
     "clear_index_cache": (".hypercube", "clear_index_cache"),
     "concat_fieldlists": (".fieldlist", "concat_fieldlists"),
     "extract_points": (".hypercube", "extract_points"),
+    "extract_polygon": (".polytope", "extract_polygon"),
+    "extract_trajectory": (".polytope", "extract_trajectory"),
     "open_fieldlist": (".fieldlist", "open_fieldlist"),
     "open_fieldset": (".hypercube", "open_fieldset"),
     "open_file": (".hypercube", "open_file"),
@@ -241,7 +246,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"compact", "fieldlist", "hypercube", "mfdataset", "remote", "writer", "xarray_plugin"}
+    {"compact", "fieldlist", "hypercube", "mfdataset", "polytope", "remote", "writer", "xarray_plugin"}
 )
 
 
@@ -265,9 +270,12 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "DatasetBuildError",
+    "ExtractedRecord",
+    "ExtractionIterator",
     "Field",
     "FieldList",
     "GribArrowArray",
+    "GridHashMismatchError",
     "GribIndex",
     "GribxBackendEntrypoint",
     "PrecisionLimitError",
@@ -292,6 +300,8 @@ __all__ = [
     "encode_grib2",
     "encode_grib2_message",
     "extract_points",
+    "extract_polygon",
+    "extract_trajectory",
     "filter_grib",
     "filter_grib_async",
     "filter_grib_files",
