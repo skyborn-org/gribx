@@ -202,8 +202,13 @@ def vertical_coords(
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "DatasetBuildError": (".hypercube", "DatasetBuildError"),
+    "ExtractedRecord": (".polytope", "ExtractedRecord"),
+    "ExtractionIterator": (".polytope", "ExtractionIterator"),
+    "GridHashMismatchError": (".polytope", "GridHashMismatchError"),
     "clear_index_cache": (".hypercube", "clear_index_cache"),
     "extract_points": (".hypercube", "extract_points"),
+    "extract_polygon": (".polytope", "extract_polygon"),
+    "extract_trajectory": (".polytope", "extract_trajectory"),
     "open_fieldset": (".hypercube", "open_fieldset"),
     "open_file": (".hypercube", "open_file"),
     "open_mfdataset": (".mfdataset", "open_mfdataset"),
@@ -222,7 +227,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"hypercube", "mfdataset", "remote", "writer", "xarray_plugin"}
+    {"hypercube", "mfdataset", "polytope", "remote", "writer", "xarray_plugin"}
 )
 
 
@@ -246,6 +251,9 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "DatasetBuildError",
+    "ExtractedRecord",
+    "ExtractionIterator",
+    "GridHashMismatchError",
     "GribIndex",
     "GribxBackendEntrypoint",
     "PrecisionLimitError",
@@ -264,6 +272,8 @@ __all__ = [
     "encode_grib2",
     "encode_grib2_message",
     "extract_points",
+    "extract_polygon",
+    "extract_trajectory",
     "filter_grib",
     "filter_grib_async",
     "filter_grib_files",

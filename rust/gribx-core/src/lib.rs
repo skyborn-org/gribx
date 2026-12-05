@@ -13,6 +13,7 @@ pub mod healpix;
 pub mod j2k;
 pub mod local_sec2;
 pub mod pdt_ext;
+pub mod polytope;
 pub mod projections;
 pub mod remote_index;
 
@@ -82,4 +83,9 @@ pub use remote_index::{
     parse_ecmwf_index, parse_noaa_idx, parse_remote_index, scan_files_metadata_parallel,
     scan_files_metadata_parallel_with_options, ByteSpan, CoalescedRange, CoalescedSlice,
     RemoteIndexEntry, VirtualChunkRef, VirtualVarSpec,
+};
+pub use polytope::{
+    coalesce_range_specs, decode_grouped_ranges_f32, decode_grouped_ranges_f64,
+    nearest_point_index, plan_bbox_ranges, plan_polygon_ranges, validate_grid_hash, GeoPolygon,
+    PoleMode, PolygonPlan,
 };
