@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-05
+
+### Added
+- **Bitmap & projected metadata parity (#29)**: exposed `bitmapPresent` (`0`/`1`) and `numberOfMissing` (`int`) in Rust `SubmessageMeta`, PyO3 `submessage_meta_to_pydict`, `read_keys`, and Tier-2 `filter_by_keys` pushdown (O(1) via GRIB2 Section 5/6 with GRIB1 BMS and indicator `254` reuse support); added raw WMO `projectionCentreFlag` (`0`/`128`) and aligned `DiInMetres`, `DjInMetres`, and `orientationOfTheGridInDegrees` for `mercator` and `polar_stereographic` grids while preserving backward-compatible `DxInMetres`/`DyInMetres`/`LoVInDegrees` keys.
+- **Template-cloning Section 1/4 overrides, packing inheritance & multi-submessage `sub_index` (#30)**: extended `encode_from_template`, `encode_grib2_message`, `write_grib2_messages`, `encode_grib2`, and `to_grib` with binary Section 0/1/4 header patching (`centre`, `subCentre`, `generatingProcessIdentifier`, `dataDate`, `dataTime`, `paramId`/`shortName`, `typeOfLevel`, `level`, `stepRange`, `startStep`/`endStep`/`stepType`, PDT `0↔8` and `1↔11` transitions preserving `pv`) while keeping Section 2 and Section 3 bytes bit-for-bit verbatim; added `packing=None`/`"template"` inheritance (with constant-template `bpv=0` non-constant safety promotion to `16`-bit and clear errors for decode-only DRTs `5.50000`–`5.50002`) and `sub_index` selection on multi-submessage bundled templates.
+- **O(1) projected corner auto-derivation in `yx` layout (#31)**: `to_grib` automatically derives missing `latitudeOfFirstGridPointInDegrees` / `longitudeOfFirstGridPointInDegrees` (and last-corner lat/lon where required, e.g. `mercator`, plus exact inverse spherical rotation for `rotated_ll`) from 2D `latitude`/`longitude` coordinates (handling `(x, y)` transposes, WMO `[0, 360)` longitude normalization, explicit `GRIB_*` preservation, and single-call batched `dask.compute(...)` for lazy coordinates without full-grid materialization).
+
+### Fixed
+- **Template write default preservation (#30)**: prevented `to_grib(..., template=...)` from injecting synthetic fallback defaults (`20240101`, `"ecmf"`, `"surface"`, `step=0`, `level=0`) over untouched template headers and preserved `float64` precision when `bits_per_value=None`.
+- **Cross-platform wheel matrix parity (#32)**: aligned macOS (`arm64`, `x86_64`) and Windows (`win_amd64`) release wheel matrices with Linux (`cp39`–`cp315`, 28 wheels total) using `uv --managed-python`, added explicit 28-wheel and `<= 2.5 MiB` parity gates in `.github/workflows/build-wheels.yml`, and added Python `3.9` to `.github/workflows/ci.yml`.
+
 ## [0.3.0] - 2026-12-04
 
 ### Added
@@ -68,7 +79,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - Initial pure-Rust GRIB1/GRIB2 decoder, compiled embedded ecCodes 2.50.0 registry, GRIB2 encoder (`to_grib`), `xarray` backend, and cross-platform wheels.
 
-[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/skyborn-org/gribx/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/skyborn-org/gribx/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/skyborn-org/gribx/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/skyborn-org/gribx/compare/v0.1.1...v0.1.2
