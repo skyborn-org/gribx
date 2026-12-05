@@ -704,6 +704,119 @@ pub fn append_spectral_complex_sections_5_6_7<'a>(
     Ok(())
 }
 
+/// Encode GRIB2 Sections 5, 6, and 7 using Template `5.50000` (`spectral_ieee`,
+/// ECMWF local spherical harmonics IEEE floating-point packing).
+///
+/// Section 5 (`29` bytes):
+/// - `sec5[5..9]`: `numberOfValues` (`(j + 1) * (j + 2)`)
+/// - `sec5[9..11]`: DRT `50000`
+/// - `sec5[11..15]`: `referenceValue` (`0.0_f32` BE)
+/// - `sec5[15..17]`: `binaryScaleFactor` (`0`)
+/// - `sec5[17..19]`: `decimalScaleFactor` (`0`)
+/// - `sec5[19]`: `bitsPerValue` (`0`)
+/// - `sec5[20..24]`: `laplacianScalingFactor` (`0`)
+/// - `sec5[24..28]`: `TS` (`(j + 1) * (j + 2)`)
+/// - `sec5[28]`: `unpackedSubsetPrecision` (`1` = IEEE 32-bit, `2` = IEEE 64-bit)
+#[allow(clippy::too_many_arguments)]
+pub fn append_spectral_ieee_sections_5_6_7<'a>(
+    out: &mut Vec<u8>,
+    values: impl Into<InputValues<'a>>,
+    j: u32,
+    k: u32,
+    m: u32,
+    precision: u8,
+) -> Result<(), EncodeError> {
+    if precision != 1 && precision != 2 {
+        return Err(EncodeError::UnsupportedPacking {
+            msg: format!(
+                "Template 5.50000 unpackedSubsetPrecision={precision} must be 1 (32-bit) or 2 (64-bit)"
+            ),
+        });
+    }
+    if j != k || j != m {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!("Template 5.50000 requires triangular truncation J=K=M ({j},{k},{m})"),
+        });
+    }
+
+    let values = values.into();
+    let expected = (j as usize + 1) * (j as usize + 2);
+    if values.len() != expected {
+        return Err(EncodeError::GridSizeMismatch {
+            expected,
+            actual: values.len(),
+        });
+    }
+
+    match values {
+        InputValues::F32(sl) => {
+            for &v in sl {
+                if !v.is_finite() {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!("Template 5.50000 does not permit non-finite value {v}"),
+                    });
+                }
+            }
+        }
+        InputValues::F64(sl) => {
+            for &v in sl {
+                if !v.is_finite() {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!("Template 5.50000 does not permit non-finite value {v}"),
+                    });
+                }
+            }
+        }
+    }
+
+    let elem_bytes = if precision == 1 { 4 } else { 8 };
+    let payload_len = expected * elem_bytes;
+    out.reserve(29 + 6 + 5 + payload_len);
+
+    // Section 5 (29 bytes)
+    let s5_start = out.len();
+    out.resize(s5_start + 29, 0);
+    let sec5 = &mut out[s5_start..s5_start + 29];
+    sec5[0..4].copy_from_slice(&29u32.to_be_bytes());
+    sec5[4] = 5;
+    sec5[5..9].copy_from_slice(&(expected as u32).to_be_bytes());
+    sec5[9..11].copy_from_slice(&50000u16.to_be_bytes());
+    sec5[24..28].copy_from_slice(&(expected as u32).to_be_bytes());
+    sec5[28] = precision;
+
+    // Section 6 (no bitmap)
+    out.extend_from_slice(&[0, 0, 0, 6, 6, 255]);
+
+    // Section 7
+    let sec7_len = 5 + payload_len;
+    out.extend_from_slice(&(sec7_len as u32).to_be_bytes());
+    out.push(7);
+    match (values, precision) {
+        (InputValues::F32(sl), 1) => {
+            for &v in sl {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        (InputValues::F32(sl), _) => {
+            for &v in sl {
+                out.extend_from_slice(&(v as f64).to_be_bytes());
+            }
+        }
+        (InputValues::F64(sl), 1) => {
+            for &v in sl {
+                out.extend_from_slice(&(v as f32).to_be_bytes());
+            }
+        }
+        (InputValues::F64(sl), _) => {
+            for &v in sl {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Encode GRIB2 Sections 5, 6, and 7 using Template `5.61` (`grid_simple_log_preprocessing`).
 ///
 /// Chooses shift `b` (`preProcessingParameter`) so `v + b > 0` (when `None`, `b = 1.0 - min_val`
@@ -1807,5 +1920,61 @@ ec.codes_release(gid)
             ),
             Err(EncodeError::InvalidParameter { .. })
         ));
+    }
+
+    #[test]
+    fn spectral_ieee_5_50000_roundtrip_prec1_and_prec2() {
+        use crate::encode::{encode_grib2_message, PackingSpec};
+        use crate::header::extract_submessage_meta;
+        use gribx_registry::Registry;
+
+        let j = 4u32;
+        let n_vals = ((j + 1) * (j + 2)) as usize;
+        let vals32: Vec<f32> = (0..n_vals).map(|i| (i as f32 - 10.0) * 0.125).collect();
+        let vals64: Vec<f64> = (0..n_vals)
+            .map(|i| 100.0 + (i as f64) * 1.234567890123e-2)
+            .collect();
+
+        let mut spec = Grib2EncodeSpec::default();
+        spec.grid = GridSpec::SphericalHarmonics { j, k: j, m: j };
+
+        let msg1 = encode_grib2_message(&vals32, &spec, PackingSpec::SpectralIeee { precision: 1 })
+            .unwrap();
+        let gf1 = GribFile::from_bytes(msg1);
+        let sub1 = &gf1.submessages()[0];
+        let meta1 = extract_submessage_meta(gf1.as_bytes(), sub1, Registry::global(), false, true);
+        assert_eq!(meta1.packing_type, "spectral_ieee");
+        assert_eq!(meta1.drt_number, Some(50000));
+        let mut dec1 = vec![0.0_f64; n_vals];
+        decode_submessage(
+            gf1.as_bytes(),
+            sub1,
+            &meta1.grid,
+            DecodeOptions::default(),
+            &mut OutputSlice::F64(&mut dec1),
+        )
+        .unwrap();
+        for (&orig, &got) in vals32.iter().zip(dec1.iter()) {
+            assert_eq!(got, orig as f64);
+        }
+
+        let msg2 = encode_grib2_message(&vals64, &spec, PackingSpec::SpectralIeee { precision: 2 })
+            .unwrap();
+        let gf2 = GribFile::from_bytes(msg2);
+        let sub2 = &gf2.submessages()[0];
+        let meta2 = extract_submessage_meta(gf2.as_bytes(), sub2, Registry::global(), false, true);
+        assert_eq!(meta2.packing_type, "spectral_ieee");
+        let mut dec2 = vec![0.0_f64; n_vals];
+        decode_submessage(
+            gf2.as_bytes(),
+            sub2,
+            &meta2.grid,
+            DecodeOptions::default(),
+            &mut OutputSlice::F64(&mut dec2),
+        )
+        .unwrap();
+        for (&orig, &got) in vals64.iter().zip(dec2.iter()) {
+            assert_eq!(got, orig);
+        }
     }
 }
