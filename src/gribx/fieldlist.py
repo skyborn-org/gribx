@@ -5,12 +5,14 @@ from __future__ import annotations
 import datetime
 import glob
 import io
+import math
 import os
 import re
 import struct
 import sys
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from operator import itemgetter
 from typing import Any
 
 from . import (
@@ -577,6 +579,8 @@ def _compact_entries(
     """Drop unreferenced ``_SourceRef``s and remap entry source slots deterministically."""
     if not entries:
         return (), ()
+    if len(sources) == 1:
+        return (sources[0],), tuple(entries)
     remap: dict[int, int] = {}
     new_sources: list[_SourceRef] = []
     new_entries: list[tuple[int, int]] = []
@@ -972,7 +976,8 @@ class FieldList(Sequence[Field]):
         py_preds = list(py_filters.values())
 
         matched_by_src: dict[int, set[int] | None] = {}
-        for src_pos in {s for s, _ in self._entries}:
+        src_positions = (0,) if len(self._sources) == 1 else {s for s, _ in self._entries}
+        for src_pos in src_positions:
             src = self._sources[src_pos]
             build_fn = getattr(src.index, "build_field_index", None)
             if build_fn is None:
@@ -1001,20 +1006,23 @@ class FieldList(Sequence[Field]):
                 else:
                     matched_by_src[src_pos] = set(groups[0][1])
 
-        merged_items = list(merged.items())
-        filtered: list[tuple[int, int]] = []
-        for entry in self._entries:
-            src_pos, msg_idx = entry
-            matched_set = matched_by_src[src_pos]
-            if matched_set is None:
-                meta = self._sources[src_pos].meta_one(msg_idx)
-                if all(
-                    _matches_predicate(_resolve_meta_key(meta, k, default=None), v)
-                    for k, v in merged_items
-                ):
+        if len(self._sources) == 1 and (mset := matched_by_src[0]) is not None:
+            filtered = [entry for entry in self._entries if entry[1] in mset]
+        else:
+            merged_items = list(merged.items())
+            filtered = []
+            for entry in self._entries:
+                src_pos, msg_idx = entry
+                matched_set = matched_by_src[src_pos]
+                if matched_set is None:
+                    meta = self._sources[src_pos].meta_one(msg_idx)
+                    if all(
+                        _matches_predicate(_resolve_meta_key(meta, k, default=None), v)
+                        for k, v in merged_items
+                    ):
+                        filtered.append(entry)
+                elif msg_idx in matched_set:
                     filtered.append(entry)
-            elif msg_idx in matched_set:
-                filtered.append(entry)
 
         return FieldList._from_parts(self._sources, filtered)
 
@@ -1038,12 +1046,15 @@ class FieldList(Sequence[Field]):
             return FieldList._from_parts(self._sources, self._entries)
 
         key_list = list(merged.keys())
-        rows = self._eval_keys_per_entry(key_list, default=None)
-        uniques = self.unique_values(*key_list, sort=True)
+        rows = self._eval_keys_per_entry(key_list, default=_UNSET)
 
         allowed_sets: list[set[Any]] = []
-        for k, idx_spec in merged.items():
-            vals = uniques[k]
+        for col_idx, (k, idx_spec) in enumerate(merged.items()):
+            bucket = dict.fromkeys(map(itemgetter(col_idx), rows))
+            bucket.pop(_UNSET, None)
+            bucket.pop(None, None)
+            vals = list(bucket.keys())
+            vals.sort(key=_sort_key_atom)
             if isinstance(idx_spec, slice):
                 chosen = vals[idx_spec]
             elif isinstance(idx_spec, int) and not isinstance(idx_spec, bool):
@@ -1060,7 +1071,10 @@ class FieldList(Sequence[Field]):
         filtered = [
             entry
             for entry, row in zip(self._entries, rows)
-            if all(val in allowed for val, allowed in zip(row, allowed_sets))
+            if all(
+                (None if val is _UNSET else val) in allowed
+                for val, allowed in zip(row, allowed_sets)
+            )
         ]
         return FieldList._from_parts(self._sources, filtered)
 
@@ -1150,14 +1164,11 @@ class FieldList(Sequence[Field]):
             key_list = list(keys)
 
         rows = self._eval_keys_per_entry(key_list, default=_UNSET)
-        buckets: list[dict[Any, None]] = [{} for _ in key_list]
-        for row in rows:
-            for col_idx, val in enumerate(row):
-                if val is not _UNSET and val is not None:
-                    buckets[col_idx].setdefault(val, None)
-
         out: dict[str, list[Any]] = {}
-        for key, bucket in zip(key_list, buckets):
+        for col_idx, key in enumerate(key_list):
+            bucket = dict.fromkeys(map(itemgetter(col_idx), rows))
+            bucket.pop(_UNSET, None)
+            bucket.pop(None, None)
             vals = list(bucket.keys())
             if sort:
                 vals.sort(key=_sort_key_atom)
@@ -1190,6 +1201,40 @@ class FieldList(Sequence[Field]):
         for start in range(0, len(self._entries), size):
             yield self[start : start + size]
 
+    def _resolve_entry_shapes(self) -> list[tuple[int, ...]]:
+        """Infer spatial shape per entry, reusing ``md5GridSection`` groups to avoid N× ``meta_one`` FFI calls."""
+        needed_by_src: dict[int, set[int]] = {}
+        for s, m in self._entries:
+            needed_by_src.setdefault(s, set()).add(m)
+
+        shapes_by_src: dict[int, dict[int, tuple[int, ...]]] = {}
+        for src_pos, needed_msgs in needed_by_src.items():
+            src = self._sources[src_pos]
+            src_shapes: dict[int, tuple[int, ...]] = {}
+            if len(needed_msgs) > 4:
+                build_fn = getattr(src.index, "build_field_index", None)
+                groups = build_fn(["md5GridSection"], None) if build_fn is not None else None
+                if groups is not None:
+                    for hdr_tuple, msg_ids in groups:
+                        md5_val = hdr_tuple[0]
+                        if isinstance(md5_val, str) and md5_val and md5_val != "undef":
+                            rep_m: int | None = None
+                            for mid in msg_ids:
+                                if mid in needed_msgs:
+                                    rep_m = mid
+                                    break
+                            if rep_m is not None:
+                                rep_shape = _infer_shape_from_meta(src.meta_one(rep_m))
+                                for mid in msg_ids:
+                                    if mid in needed_msgs:
+                                        src_shapes[mid] = rep_shape
+            for mid in needed_msgs:
+                if mid not in src_shapes:
+                    src_shapes[mid] = _infer_shape_from_meta(src.meta_one(mid))
+            shapes_by_src[src_pos] = src_shapes
+
+        return [shapes_by_src[s][m] for s, m in self._entries]
+
     def to_numpy(
         self,
         dtype: Any = "float32",
@@ -1206,9 +1251,9 @@ class FieldList(Sequence[Field]):
         if n == 0:
             return np.empty((0,), dtype=np_dt)
 
-        shapes = [Field(self._sources[s], m).shape for s, m in self._entries]
+        shapes = self._resolve_entry_shapes()
         if flatten:
-            total_pts = {int(np.prod(sh)) for sh in shapes}
+            total_pts = {math.prod(sh) for sh in set(shapes)}
             if len(total_pts) != 1:
                 raise ValueError(
                     f"FieldList.to_numpy(flatten=True) requires uniform numberOfPoints; got {sorted(total_pts)}"
@@ -1658,8 +1703,9 @@ class FieldList(Sequence[Field]):
             source_label = self._sources[0].label
 
             raw_datasets: list[Any] = []
-            for param_id in sorted(root_index.get("paramId", [])):
-                param_index = root_index.subindex(paramId=param_id)
+            for param_id, param_index in sorted(
+                root_index.partition_by("paramId"), key=lambda item: item[0]
+            ):
                 param_bk = bk.copy()
                 param_fbk = dict(base_fbk)
                 param_fbk["paramId"] = param_id

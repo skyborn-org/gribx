@@ -734,17 +734,20 @@ def _cmd_get_data(args: argparse.Namespace) -> int:
         if args.point_limit is not None:
             n_pts = min(n_pts, max(0, int(args.point_limit)))
 
+        lats_list = lats[:n_pts].tolist()
+        lons_list = lons[:n_pts].tolist()
+        vals_list = vals[:n_pts].tolist()
+
         if args.json:
             pts_list: list[dict[str, float | None]] = []
-            for i in range(n_pts):
-                v = float(vals[i])
+            for la, lo, v in zip(lats_list, lons_list, vals_list):
                 is_nan = math.isnan(v)
                 if args.skip_missing and is_nan:
                     continue
                 pts_list.append(
                     {
-                        "lat": float(lats[i]),
-                        "lon": float(lons[i]),
+                        "lat": la,
+                        "lon": lo,
                         "value": None if is_nan else v,
                     }
                 )
@@ -766,13 +769,12 @@ def _cmd_get_data(args: argparse.Namespace) -> int:
                 f"level={rec.get('level', '-')} n={n_pts}"
             )
             text_lines.append("Latitude    Longitude    Value")
-            for i in range(n_pts):
-                v = float(vals[i])
+            for la, lo, v in zip(lats_list, lons_list, vals_list):
                 is_nan = math.isnan(v)
                 if args.skip_missing and is_nan:
                     continue
                 v_str = "NaN" if is_nan else format(v, fmt_spec)
-                text_lines.append(f"{float(lats[i]):9.4f}  {float(lons[i]):10.4f}  {v_str}")
+                text_lines.append(f"{la:9.4f}  {lo:10.4f}  {v_str}")
 
     if args.json:
         _emit_output(json.dumps(json_msgs, indent=2), args.output)

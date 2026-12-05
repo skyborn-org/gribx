@@ -5,14 +5,17 @@ from __future__ import annotations
 import datetime
 import inspect
 import io
+import itertools
 import json
 import logging
+import math
 import os
 import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from operator import itemgetter
 from typing import Any
 
 import numpy as np
@@ -35,6 +38,16 @@ DEFAULT_EPOCH = datetime.datetime(1970, 1, 1)
 DEFAULT_VALUES_DTYPE = np.dtype("float32")
 MISSING_VALUE_INDICATOR = float(np.finfo(np.float32).max)
 _DATE_TIME_CACHE: dict[tuple[int, int], int] = {}
+_GET0 = itemgetter(0)
+_COL_GETTERS: dict[int, Any] = {}
+
+
+def _col_getter(col: int) -> Any:
+    getter = _COL_GETTERS.get(col)
+    if getter is None:
+        getter = itemgetter(col)
+        _COL_GETTERS[col] = getter
+    return getter
 
 # Taken from ecCodes stepUnits.table (seconds per step unit)
 GRIB_STEP_UNITS_TO_SECONDS: list[int | None] = [
@@ -901,6 +914,7 @@ class GribFieldIndex:
         field_ids_index: list[tuple[tuple[Any, ...], list[int]]],
         filter_by_keys: dict[str, Any] | None = None,
         source_spec: tuple[Any, ...] | None = None,
+        _key_to_col: dict[str, int] | None = None,
     ) -> None:
         self.grib_index = grib_index
         self.metas = metas
@@ -909,6 +923,16 @@ class GribFieldIndex:
         self.field_ids_index = field_ids_index
         self.filter_by_keys = dict(filter_by_keys or {})
         self._header_values: dict[str, list[Any]] | None = None
+        self._col_values: dict[str, list[Any]] = {}
+        self._header_rows: list[tuple[Any, ...]] | None = None
+        self._cached_rows_ref: Any = field_ids_index
+        if _key_to_col is not None:
+            self._key_to_col = _key_to_col
+        else:
+            key_to_col: dict[str, int] = {}
+            for i, k in enumerate(index_keys):
+                key_to_col.setdefault(k, i)
+            self._key_to_col = key_to_col
         if source_spec is not None:
             self._source_spec: tuple[Any, ...] = source_spec
         elif source_path not in (
@@ -922,6 +946,36 @@ class GribFieldIndex:
             self._source_spec = ("file", os.path.abspath(source_path), False, False, (), True)
         else:
             self._source_spec = ("memory", False, False, (), True)
+
+    def _sync_cache(self) -> None:
+        if self._cached_rows_ref is not self.field_ids_index:
+            self._col_values.clear()
+            self._header_values = None
+            self._header_rows = None
+            self._cached_rows_ref = self.field_ids_index
+
+    def _get_header_rows(self) -> list[tuple[Any, ...]]:
+        if self._header_rows is None:
+            self._header_rows = list(map(_GET0, self.field_ids_index))
+        return self._header_rows
+
+    def _get_col_values(self, item: str) -> list[Any] | None:
+        self._sync_cache()
+        if not self.field_ids_index:
+            return None
+        cached = self._col_values.get(item)
+        if cached is not None:
+            return cached
+        if self._header_values is not None:
+            return self._header_values.get(item)
+        col = self._key_to_col.get(item)
+        if col is None:
+            return None
+        if len(self._key_to_col) == len(self.index_keys):
+            vals = list(dict.fromkeys(map(_col_getter(col), self._get_header_rows())))
+            self._col_values[item] = vals
+            return vals
+        return self.header_values.get(item)
 
     def meta_for(self, msg_idx: int) -> dict[str, Any]:
         """Return full metadata dict for ``msg_idx`` without materializing all messages."""
@@ -1007,21 +1061,44 @@ class GribFieldIndex:
 
     @property
     def header_values(self) -> dict[str, list[Any]]:
+        self._sync_cache()
         if self._header_values is None:
-            all_values: dict[str, dict[Any, None]] = {}
-            for header_vals, _ in self.field_ids_index:
-                for i, val in enumerate(header_vals):
-                    bucket = all_values.setdefault(self.index_keys[i], {})
-                    if val not in bucket:
-                        bucket[val] = None
-            self._header_values = {k: list(v) for k, v in all_values.items()}
+            if not self.field_ids_index:
+                self._header_values = {}
+            elif len(self._key_to_col) == len(self.index_keys):
+                headers = self._get_header_rows()
+                col_values = self._col_values
+                out: dict[str, list[Any]] = {}
+                for k, col in self._key_to_col.items():
+                    vals = col_values.get(k)
+                    if vals is None:
+                        vals = list(dict.fromkeys(map(_col_getter(col), headers)))
+                        col_values[k] = vals
+                    out[k] = vals
+                self._header_values = out
+            else:
+                all_values: dict[str, dict[Any, None]] = {}
+                for header_vals, _ in self.field_ids_index:
+                    for i, val in enumerate(header_vals):
+                        bucket = all_values.setdefault(self.index_keys[i], {})
+                        if val not in bucket:
+                            bucket[val] = None
+                self._header_values = {k: list(v) for k, v in all_values.items()}
         return self._header_values
 
+    def __contains__(self, item: object) -> bool:
+        self._sync_cache()
+        return isinstance(item, str) and bool(self.field_ids_index) and item in self._key_to_col
+
     def __getitem__(self, item: str) -> list[Any]:
-        return self.header_values[item]
+        vals = self._get_col_values(item)
+        if vals is None:
+            raise KeyError(item)
+        return vals
 
     def get(self, item: str, default: Any = None) -> Any:
-        return self.header_values.get(item, default)
+        vals = self._get_col_values(item)
+        return default if vals is None else vals
 
     def getone(self, item: str) -> Any:
         values = self[item]
@@ -1029,20 +1106,52 @@ class GribFieldIndex:
             raise ValueError(f"not one value for {item!r}: {len(values)!r}")
         return values[0]
 
+    def partition_by(self, key: str) -> list[tuple[Any, GribFieldIndex]]:
+        self._sync_cache()
+        col = self._key_to_col.get(key)
+        if col is None or not self.field_ids_index:
+            return []
+        groups: dict[Any, list[tuple[tuple[Any, ...], list[int]]]] = {}
+        for item in self.field_ids_index:
+            groups.setdefault(item[0][col], []).append(item)
+        no_dup_keys = len(self._key_to_col) == len(self.index_keys)
+        out: list[tuple[Any, GribFieldIndex]] = []
+        for val, grp_rows in groups.items():
+            combined_fbk = dict(self.filter_by_keys)
+            combined_fbk[key] = val
+            sub = GribFieldIndex(
+                grib_index=self.grib_index,
+                metas=self.metas,
+                source_path=self.source_path,
+                index_keys=self.index_keys,
+                field_ids_index=grp_rows,
+                filter_by_keys=combined_fbk,
+                source_spec=self._source_spec,
+                _key_to_col=self._key_to_col,
+            )
+            if no_dup_keys:
+                sub._col_values[key] = [val]
+            out.append((val, sub))
+        return out
+
     def subindex(self, filter_by_keys: Mapping[str, Any] = {}, **query: Any) -> GribFieldIndex:
+        self._sync_cache()
         merged_query = dict(query)
         merged_query.update(filter_by_keys)
+        key_to_col = self._key_to_col
 
         def _resolve_cols(raw_key: str) -> list[int]:
-            if raw_key in self.index_keys:
-                return [self.index_keys.index(raw_key)]
+            col = key_to_col.get(raw_key)
+            if col is not None:
+                return [col]
             base, _, cast = raw_key.partition(":")
             if base == "param":
                 cols: list[int] = []
                 for cand in ("shortName", "paramId"):
                     target = f"{cand}:{cast}" if cast else cand
-                    if target in self.index_keys:
-                        cols.append(self.index_keys.index(target))
+                    tcol = key_to_col.get(target)
+                    if tcol is not None:
+                        cols.append(tcol)
                 if cols:
                     return cols
             alias_map = {
@@ -1053,18 +1162,74 @@ class GribFieldIndex:
             }
             for cand in alias_map.get(base, ()):
                 target = f"{cand}:{cast}" if cast and ":" not in cand else cand
-                if target in self.index_keys:
-                    return [self.index_keys.index(target)]
+                tcol = key_to_col.get(target)
+                if tcol is not None:
+                    return [tcol]
             return [self.index_keys.index(raw_key)]
 
-        raw_query = [(_resolve_cols(k), _compile_mars_matcher(k, v)) for k, v in merged_query.items()]
-        filtered: list[tuple[tuple[Any, ...], list[int]]] = []
-        for header_vals, field_ids in self.field_ids_index:
-            for cols, pred in raw_query:
-                if not any(pred(header_vals[idx]) for idx in cols):
+        def _is_plain_scalar(x: Any) -> bool:
+            if isinstance(x, bool):
+                return False
+            if isinstance(x, (int, float)):
+                return True
+            return isinstance(x, str) and "/" not in x
+
+        fast_single: list[tuple[int, Any]] = []
+        fast_multi: list[tuple[int, frozenset[Any]]] = []
+        can_fast = bool(merged_query)
+        if can_fast:
+            for k, v in merged_query.items():
+                base = k.partition(":")[0]
+                col = key_to_col.get(k)
+                if col is None or base in ("param", "levtype", "date", "levelist"):
+                    can_fast = False
                     break
+                if _is_plain_scalar(v):
+                    fast_single.append((col, v))
+                elif isinstance(v, (list, tuple, set)) and all(_is_plain_scalar(item) for item in v):
+                    if len(v) == 1:
+                        fast_single.append((col, next(iter(v))))
+                    else:
+                        fast_multi.append((col, frozenset(v)))
+                else:
+                    can_fast = False
+                    break
+
+        if can_fast:
+            if len(fast_single) == 1 and not fast_multi:
+                col0, target0 = fast_single[0]
+                filtered = [item for item in self.field_ids_index if item[0][col0] == target0]
             else:
-                filtered.append((header_vals, field_ids))
+                filtered = []
+                for item in self.field_ids_index:
+                    hv = item[0]
+                    ok = True
+                    for col, target in fast_single:
+                        if hv[col] != target:
+                            ok = False
+                            break
+                    if not ok:
+                        continue
+                    for col, choices in fast_multi:
+                        if hv[col] not in choices:
+                            ok = False
+                            break
+                    if ok:
+                        filtered.append(item)
+        else:
+            raw_query = [
+                (_resolve_cols(k), _compile_mars_matcher(k, v)) for k, v in merged_query.items()
+            ]
+            filtered = []
+            for header_vals, field_ids in self.field_ids_index:
+                for cols, pred in raw_query:
+                    if len(cols) == 1:
+                        if not pred(header_vals[cols[0]]):
+                            break
+                    elif not any(pred(header_vals[idx]) for idx in cols):
+                        break
+                else:
+                    filtered.append((header_vals, field_ids))
         combined_fbk = dict(self.filter_by_keys)
         combined_fbk.update(merged_query)
         return GribFieldIndex(
@@ -1075,6 +1240,7 @@ class GribFieldIndex:
             field_ids_index=filtered,
             filter_by_keys=combined_fbk,
             source_spec=self._source_spec,
+            _key_to_col=key_to_col,
         )
 
     def first_index(self) -> int:
@@ -1596,6 +1762,31 @@ class GribxOnDiskArray:
         alt_scan = self.geo_ndim == 2
 
         if self.geo_ndim == 1:
+            if isinstance(padded[0], slice):
+                start, stop, step = padded[0].indices(geo_shape[0])
+                if step == 1:
+                    if start == 0 and stop == geo_shape[0]:
+                        return None
+                    n_sel = max(0, stop - start)
+                    if n_sel == 0:
+                        return np.empty((len(batch_indices), 0), dtype=self.dtype), (0,), (False,)
+                    if not batch_indices:
+                        return np.empty((0, n_sel), dtype=self.dtype), (n_sel,), (False,)
+                    if hasattr(self.index, "decode_ranges_batch"):
+                        try:
+                            decoded = self.index.decode_ranges_batch(
+                                batch_indices,
+                                [(start, n_sel)],
+                                dtype=dtype_str,
+                                missing_value=float("nan"),
+                                apply_alternative_row_scan=False,
+                            )
+                            return decoded, (n_sel,), (False,)
+                        except (UnsupportedPackingError, PrecisionLimitError):
+                            if self.fallback == "eccodes":
+                                return None
+                            raise
+
             idx_list, is_int, is_full = _expand_axis_indices(padded[0], geo_shape[0])
             if is_full:
                 return None
@@ -1633,6 +1824,41 @@ class GribxOnDiskArray:
                 raise
 
         ny, nx = geo_shape
+        if isinstance(padded[0], slice) and isinstance(padded[1], slice):
+            j_start, j_stop, j_step = padded[0].indices(ny)
+            i_start, i_stop, i_step = padded[1].indices(nx)
+            if j_step == 1 and i_step == 1:
+                if j_start == 0 and j_stop == ny and i_start == 0 and i_stop == nx:
+                    return None
+                j_len = max(0, j_stop - j_start)
+                i_len = max(0, i_stop - i_start)
+                out_geo_shape = (j_len, i_len)
+                squeeze_mask = (False, False)
+                total_pts = j_len * i_len
+                if total_pts == 0:
+                    return np.empty((len(batch_indices), 0), dtype=self.dtype), out_geo_shape, squeeze_mask
+                if not batch_indices:
+                    return np.empty((0, total_pts), dtype=self.dtype), out_geo_shape, squeeze_mask
+                if hasattr(self.index, "decode_ranges_batch"):
+                    ranges_2d = (
+                        [(j_start * nx, j_len * nx)]
+                        if i_len == nx
+                        else [(j * nx + i_start, i_len) for j in range(j_start, j_stop)]
+                    )
+                    try:
+                        decoded = self.index.decode_ranges_batch(
+                            batch_indices,
+                            ranges_2d,
+                            dtype=dtype_str,
+                            missing_value=float("nan"),
+                            apply_alternative_row_scan=alt_scan,
+                        )
+                        return decoded, out_geo_shape, squeeze_mask
+                    except (UnsupportedPackingError, PrecisionLimitError):
+                        if self.fallback == "eccodes":
+                            return None
+                        raise
+
         j_list, j_is_int, j_full = _expand_axis_indices(padded[0], ny)
         i_list, i_is_int, i_full = _expand_axis_indices(padded[1], nx)
         if j_full and i_full:
@@ -1681,29 +1907,68 @@ class GribxOnDiskArray:
         header_item_tuple = item[:header_ndim]
         header_shape = self.shape[:header_ndim]
         header_item_list = expand_item(header_item_tuple, header_shape)
-        header_item = [{ix: pos for pos, ix in enumerate(it)} for it in header_item_list]
         geo_shape = self.shape[header_ndim:]
         geo_item = item[header_ndim:]
         out_header_shape = tuple(len(it) for it in header_item_list)
         array_field_shape = out_header_shape + geo_shape
 
-        matched_targets: list[tuple[tuple[int, ...], int]] = []
-        for header_indexes, message_ids in self.field_id_index.items():
-            try:
-                array_field_indexes = tuple(
-                    it[ix] for it, ix in zip(header_item, header_indexes)
-                )
-            except KeyError:
-                continue
-            matched_targets.append((array_field_indexes, message_ids[0]))
+        expected_fields = math.prod(out_header_shape)
+        fidx = self.field_id_index
+        is_basic_header = all(
+            isinstance(it, (int, np.integer, slice)) for it in header_item_tuple
+        )
 
-        expected_fields = 1
-        for dim_len in array_field_shape[:header_ndim]:
-            expected_fields *= dim_len
+        matched_targets: list[tuple[tuple[int, ...], int]] = []
+        already_sorted = False
+        if is_basic_header and expected_fields <= len(fidx):
+            already_sorted = True
+            if header_ndim == 0:
+                mids = fidx.get(())
+                if mids is not None:
+                    matched_targets.append(((), mids[0]))
+            elif header_ndim == 1:
+                for p0, i0 in enumerate(header_item_list[0]):
+                    mids = fidx.get((i0,))
+                    if mids is not None:
+                        matched_targets.append(((p0,), mids[0]))
+            elif header_ndim == 2:
+                h0, h1 = header_item_list
+                for p0, i0 in enumerate(h0):
+                    for p1, i1 in enumerate(h1):
+                        mids = fidx.get((i0, i1))
+                        if mids is not None:
+                            matched_targets.append(((p0, p1), mids[0]))
+            elif header_ndim == 3:
+                h0, h1, h2 = header_item_list
+                for p0, i0 in enumerate(h0):
+                    for p1, i1 in enumerate(h1):
+                        for p2, i2 in enumerate(h2):
+                            mids = fidx.get((i0, i1, i2))
+                            if mids is not None:
+                                matched_targets.append(((p0, p1, p2), mids[0]))
+            else:
+                for out_idx, in_idx in zip(
+                    itertools.product(*(range(n) for n in out_header_shape)),
+                    itertools.product(*header_item_list),
+                ):
+                    mids = fidx.get(in_idx)
+                    if mids is not None:
+                        matched_targets.append((out_idx, mids[0]))
+        else:
+            header_item = [{ix: pos for pos, ix in enumerate(it)} for it in header_item_list]
+            for header_indexes, message_ids in fidx.items():
+                try:
+                    array_field_indexes = tuple(
+                        it[ix] for it, ix in zip(header_item, header_indexes)
+                    )
+                except KeyError:
+                    continue
+                matched_targets.append((array_field_indexes, message_ids[0]))
 
         # Fast regional GribJump path when a strict subset of geographic points is requested.
         if matched_targets and len(matched_targets) == expected_fields:
-            matched_targets.sort(key=lambda pair: pair[0])
+            if not already_sorted:
+                matched_targets.sort(key=lambda pair: pair[0])
             jump_res = self._try_decode_geo_subset(
                 [msg_idx for _, msg_idx in matched_targets],
                 geo_item,
@@ -2203,6 +2468,9 @@ def _clone_geo_coords(
     return geo_dims, geo_shape, cloned
 
 
+_EXTRA_KEYS_BY_GRID_TYPE: dict[str, list[str]] = {}
+
+
 def build_variable_components(
     index: GribFieldIndex,
     encode_cf: Sequence[str] = (),
@@ -2224,12 +2492,21 @@ def build_variable_components(
     coords_as_attrs = coords_as_attributes or {}
 
     data_var_attrs = enforce_unique_attributes(index, DATA_ATTRIBUTES_KEYS, fbk)
-    grid_type = index.getone("gridType") if "gridType" in index.header_values else "unknown"
-    grid_type_keys = GRID_TYPE_MAP.get(grid_type, [])
+    grid_type = index.getone("gridType") if "gridType" in index else "unknown"
     read_keys_tuple = tuple(read_keys)
-    extra_keys = sorted(
-        set(read_keys_tuple) | set(EXTRA_DATA_ATTRIBUTES_KEYS) | set(grid_type_keys)
-    )
+    if not read_keys_tuple:
+        extra_keys = _EXTRA_KEYS_BY_GRID_TYPE.get(grid_type)
+        if extra_keys is None:
+            extra_keys = sorted(
+                set(EXTRA_DATA_ATTRIBUTES_KEYS) | set(GRID_TYPE_MAP.get(grid_type, ()))
+            )
+            _EXTRA_KEYS_BY_GRID_TYPE[grid_type] = extra_keys
+    else:
+        extra_keys = sorted(
+            set(read_keys_tuple)
+            | set(EXTRA_DATA_ATTRIBUTES_KEYS)
+            | set(GRID_TYPE_MAP.get(grid_type, ()))
+        )
     first = index.first()
     extra_attrs = read_data_var_attrs(
         first,
@@ -2305,42 +2582,75 @@ def build_variable_components(
             header_value_index[dim] = {v: i for i, v in enumerate(coord_vars[dim].data.tolist())}
 
     all_dims = header_dimensions + extra_dims
+    key_to_col = index._key_to_col
     dim_col_indices = [
-        index.index_keys.index(coord_name_key_map.get(dim, dim)) for dim in all_dims
-    ]
-    dim_is_header = [dim in header_dimensions for dim in all_dims]
-    dim_extra_checks = [
-        [
-            (
-                coord_name,
-                index.index_keys.index(coord_name_key_map.get(coord_name, coord_name)),
-            )
-            for coord_name, target_dim in extra_coords_map.items()
-            if dim == target_dim
-        ]
+        col if (col := key_to_col.get(k := coord_name_key_map.get(dim, dim))) is not None
+        else index.index_keys.index(k)
         for dim in all_dims
     ]
     dim_value_maps = [header_value_index[dim] for dim in all_dims]
 
-    for header_values, message_ids in index.iter_index():
-        header_indexes: list[int] = []
-        for dim, col_idx, is_hdr, extra_checks, val_map in zip(
-            all_dims, dim_col_indices, dim_is_header, dim_extra_checks, dim_value_maps
-        ):
-            header_value = header_values[col_idx]
-            if is_hdr:
-                header_indexes.append(val_map[header_value])
-            for coord_name, coord_col_idx in extra_checks:
-                coord_value = header_values[coord_col_idx]
-                saved = extra_coords_data[coord_name].get(header_value, coord_value)
-                if saved != coord_value:
-                    raise ValueError(
-                        f"'{coord_name}' cannot be indexed by dimension '{dim}': \n"
-                        f"found two '{coord_name}' distinct values ({saved}, {coord_value}) "
-                        f"for '{dim}' value {header_value}."
-                    )
-                extra_coords_data[coord_name][header_value] = coord_value
-        offsets[tuple(header_indexes)] = message_ids
+    if not extra_coords_map:
+        n_hdr = len(header_dimensions)
+        if n_hdr == 0:
+            offsets = {(): message_ids for _, message_ids in index.iter_index()}
+        elif n_hdr == 1:
+            c0 = dim_col_indices[0]
+            m0 = dim_value_maps[0]
+            offsets = {(m0[hv[c0]],): message_ids for hv, message_ids in index.iter_index()}
+        elif n_hdr == 2:
+            c0, c1 = dim_col_indices
+            m0, m1 = dim_value_maps
+            offsets = {
+                (m0[hv[c0]], m1[hv[c1]]): message_ids
+                for hv, message_ids in index.iter_index()
+            }
+        elif n_hdr == 3:
+            c0, c1, c2 = dim_col_indices
+            m0, m1, m2 = dim_value_maps
+            offsets = {
+                (m0[hv[c0]], m1[hv[c1]], m2[hv[c2]]): message_ids
+                for hv, message_ids in index.iter_index()
+            }
+        else:
+            col_map_pairs = tuple(zip(dim_col_indices, dim_value_maps))
+            offsets = {
+                tuple(val_map[hv[col_idx]] for col_idx, val_map in col_map_pairs): message_ids
+                for hv, message_ids in index.iter_index()
+            }
+    else:
+        dim_is_header = [dim in header_dimensions for dim in all_dims]
+        dim_extra_checks = [
+            [
+                (
+                    coord_name,
+                    col if (col := key_to_col.get(ck := coord_name_key_map.get(coord_name, coord_name))) is not None
+                    else index.index_keys.index(ck),
+                )
+                for coord_name, target_dim in extra_coords_map.items()
+                if dim == target_dim
+            ]
+            for dim in all_dims
+        ]
+        for header_values, message_ids in index.iter_index():
+            header_indexes: list[int] = []
+            for dim, col_idx, is_hdr, extra_checks, val_map in zip(
+                all_dims, dim_col_indices, dim_is_header, dim_extra_checks, dim_value_maps
+            ):
+                header_value = header_values[col_idx]
+                if is_hdr:
+                    header_indexes.append(val_map[header_value])
+                for coord_name, coord_col_idx in extra_checks:
+                    coord_value = header_values[coord_col_idx]
+                    saved = extra_coords_data[coord_name].get(header_value, coord_value)
+                    if saved != coord_value:
+                        raise ValueError(
+                            f"'{coord_name}' cannot be indexed by dimension '{dim}': \n"
+                            f"found two '{coord_name}' distinct values ({saved}, {coord_value}) "
+                            f"for '{dim}' value {header_value}."
+                        )
+                    extra_coords_data[coord_name][header_value] = coord_value
+            offsets[tuple(header_indexes)] = message_ids
 
     on_disk_array = GribxOnDiskArray(
         index=index.grib_index,
@@ -2437,8 +2747,7 @@ def build_dataset_components(
             ALL_REF_TIME_KEYS,
         )
 
-    for param_id in index.get("paramId", []):
-        var_index = index.subindex(paramId=param_id)
+    for param_id, var_index in index.partition_by("paramId"):
         try:
             dims, data_var, coord_vars = build_variable_components(
                 var_index,
@@ -2558,12 +2867,17 @@ def _canonicalize_index_key(raw_key: str) -> str:
     return raw_key
 
 
+_DEFAULT_INDEX_KEYS: tuple[str, ...] = tuple(sorted(set(INDEX_KEYS) | {"time", "step"}))
+
+
 def compute_index_keys(
     time_dims: Sequence[str] = ("time", "step"),
     extra_coords: Mapping[str, str] | None = None,
     filter_by_keys: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Compute sorted union of header/time/filter index keys."""
+    if not extra_coords and not filter_by_keys and tuple(time_dims) == ("time", "step"):
+        return list(_DEFAULT_INDEX_KEYS)
     fbk_keys = {_canonicalize_index_key(k) for k in (filter_by_keys or {})}
     return sorted(
         set(INDEX_KEYS)
