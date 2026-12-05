@@ -5447,6 +5447,27 @@ fn parse_packing_spec(
                 laplacian_bits,
             })
         }
+        "spectral_ieee" | "5.50000" => {
+            let unpacked_prec = match meta {
+                Some(d) => dict_opt_u8(d, &["unpackedSubsetPrecision", "unpackedPrecision"])?,
+                None => None,
+            }
+            .unwrap_or_else(|| {
+                if precision == 2 || (precision == 1 && bits_per_value == 64) {
+                    2
+                } else {
+                    precision
+                }
+            });
+            if !matches!(unpacked_prec, 1 | 2) {
+                return Err(PyValueError::new_err(format!(
+                    "spectral_ieee unpackedSubsetPrecision={unpacked_prec} must be 1 (32-bit) or 2 (64-bit)"
+                )));
+            }
+            Ok(PackingSpec::SpectralIeee {
+                precision: unpacked_prec,
+            })
+        }
         "bifourier_complex" => {
             if bits_per_value > 64 {
                 return Err(PyValueError::new_err(format!(
@@ -8199,9 +8220,86 @@ fn grib1_type_of_level_to_code(tol: &str) -> Option<u8> {
     }
 }
 
-fn parse_grib1_packing(packing: &str, meta: Option<&Bound<'_, PyDict>>) -> PyResult<Grib1Packing> {
+fn parse_grib1_packing(
+    packing: &str,
+    precision: u8,
+    bits_per_value: Option<u8>,
+    meta: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Grib1Packing> {
     match packing {
         "simple" | "grid_simple" => Ok(Grib1Packing::Simple),
+        "ieee" | "grid_ieee" => {
+            let eff_prec = match meta {
+                Some(d) => dict_opt_u8(d, &["precision"])?,
+                None => None,
+            }
+            .unwrap_or_else(|| {
+                if precision == 2 || (precision == 1 && bits_per_value == Some(64)) {
+                    2
+                } else {
+                    precision
+                }
+            });
+            if !matches!(eff_prec, 1 | 2) {
+                return Err(PyValueError::new_err(format!(
+                    "GRIB1 grid_ieee precision={eff_prec} must be 1 (32-bit) or 2 (64-bit)"
+                )));
+            }
+            Ok(Grib1Packing::Ieee {
+                precision: eff_prec,
+            })
+        }
+        "second_order"
+        | "grid_second_order"
+        | "grid_second_order_no_SPD"
+        | "second_order_no_SPD"
+        | "grid_second_order_SPD1"
+        | "second_order_SPD1"
+        | "grid_second_order_SPD2"
+        | "second_order_SPD2"
+        | "grid_second_order_SPD3"
+        | "second_order_SPD3"
+        | "grid_second_order_boustrophedonic"
+        | "second_order_boustrophedonic"
+        | "grid_second_order_no_boustrophedonic"
+        | "second_order_no_boustrophedonic" => {
+            let default_spd = match packing {
+                "grid_second_order_no_SPD" | "second_order_no_SPD" => 0,
+                "grid_second_order_SPD1" | "second_order_SPD1" => 1,
+                "grid_second_order_SPD3" | "second_order_SPD3" => 3,
+                _ => 2,
+            };
+            let spatial_diff_order = match meta {
+                Some(d) => dict_opt_u8(
+                    d,
+                    &[
+                        "orderOfSpatialDifferencing",
+                        "orderOfSPD",
+                        "spatialDiffOrder",
+                    ],
+                )?,
+                None => None,
+            }
+            .unwrap_or(default_spd);
+            if spatial_diff_order > 3 {
+                return Err(PyValueError::new_err(format!(
+                    "GRIB1 second-order spatial_diff_order={spatial_diff_order} must be in 0..=3"
+                )));
+            }
+            let default_boustro = matches!(
+                packing,
+                "grid_second_order_boustrophedonic" | "second_order_boustrophedonic"
+            );
+            let boustrophedonic = match meta {
+                Some(d) => dict_opt_bool(d, &["boustrophedonicOrdering", "boustrophedonic"])?,
+                None => None,
+            }
+            .unwrap_or(default_boustro);
+            Ok(Grib1Packing::SecondOrder {
+                spatial_diff_order,
+                boustrophedonic,
+            })
+        }
         "spectral_simple" => Ok(Grib1Packing::SpectralSimple),
         "spectral_complex" => {
             let sub_trunc = match meta {
@@ -8218,7 +8316,7 @@ fn parse_grib1_packing(packing: &str, meta: Option<&Bound<'_, PyDict>>) -> PyRes
             })
         }
         other => Err(PyValueError::new_err(format!(
-            "unsupported GRIB1 packing '{other}', expected 'simple', 'grid_simple', 'spectral_simple', or 'spectral_complex'"
+            "unsupported GRIB1 packing '{other}', expected 'simple', 'grid_simple', 'grid_ieee', 'grid_second_order', 'spectral_simple', or 'spectral_complex'"
         ))),
     }
 }
@@ -8796,7 +8894,12 @@ fn encode_grib2_message_py<'py>(
                     decimal_scale_factor,
                 },
                 Some(pack_name) => Grib1TemplatePacking::Explicit {
-                    packing: parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+                    packing: parse_grib1_packing(
+                        pack_name,
+                        precision,
+                        bits_per_value,
+                        eff_meta.as_ref(),
+                    )?,
                     bits_per_value: bits_per_value.unwrap_or(16),
                     decimal_scale_factor: decimal_scale_factor.unwrap_or(0),
                 },
@@ -8816,7 +8919,9 @@ fn encode_grib2_message_py<'py>(
             let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
             let spec = parse_grib1_encode_spec(eff_meta.as_ref(), send_vals.len(), reg)?;
             let g1_packing = match packing {
-                Some(pack_name) => parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+                Some(pack_name) => {
+                    parse_grib1_packing(pack_name, precision, bits_per_value, eff_meta.as_ref())?
+                }
                 None => match &spec.grid {
                     GridSpec::SphericalHarmonics { .. } => Grib1Packing::SpectralSimple,
                     _ => Grib1Packing::Simple,
@@ -8895,7 +9000,7 @@ fn encode_grib2_message_py<'py>(
 #[pyfunction]
 #[pyo3(
     name = "encode_grib1_message",
-    signature = (values, meta=None, bits_per_value=None, decimal_scale_factor=None, definitions_path=None, *, packing=None, template=None, key_overrides=None)
+    signature = (values, meta=None, bits_per_value=None, decimal_scale_factor=None, definitions_path=None, *, packing=None, template=None, key_overrides=None, precision=1)
 )]
 #[allow(clippy::too_many_arguments)]
 fn encode_grib1_message_py<'py>(
@@ -8908,6 +9013,7 @@ fn encode_grib1_message_py<'py>(
     packing: Option<&str>,
     template: Option<&Bound<'py, PyAny>>,
     key_overrides: Option<Bound<'py, PyDict>>,
+    precision: u8,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let mut owners: Vec<Py<PyAny>> = Vec::with_capacity(2);
     let send_vals = extract_input_values(values, &mut owners)?;
@@ -8923,7 +9029,12 @@ fn encode_grib1_message_py<'py>(
                 decimal_scale_factor,
             },
             Some(pack_name) => Grib1TemplatePacking::Explicit {
-                packing: parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+                packing: parse_grib1_packing(
+                    pack_name,
+                    precision,
+                    bits_per_value,
+                    eff_meta.as_ref(),
+                )?,
                 bits_per_value: bits_per_value.unwrap_or(16),
                 decimal_scale_factor: decimal_scale_factor.unwrap_or(0),
             },
@@ -8942,7 +9053,9 @@ fn encode_grib1_message_py<'py>(
         let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
         let spec = parse_grib1_encode_spec(eff_meta.as_ref(), send_vals.len(), reg)?;
         let g1_packing = match packing {
-            Some(pack_name) => parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+            Some(pack_name) => {
+                parse_grib1_packing(pack_name, precision, bits_per_value, eff_meta.as_ref())?
+            }
             None => match &spec.grid {
                 GridSpec::SphericalHarmonics { .. } => Grib1Packing::SpectralSimple,
                 _ => Grib1Packing::Simple,
@@ -9142,7 +9255,12 @@ fn write_grib2_messages<'py>(
                         decimal_scale_factor: dec_opt,
                     },
                     Some(pack_name) => Grib1TemplatePacking::Explicit {
-                        packing: parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+                        packing: parse_grib1_packing(
+                            pack_name,
+                            precision,
+                            bpv_opt,
+                            eff_meta.as_ref(),
+                        )?,
                         bits_per_value: bpv_opt.unwrap_or(16),
                         decimal_scale_factor: dec_opt.unwrap_or(0),
                     },
@@ -9159,7 +9277,9 @@ fn write_grib2_messages<'py>(
                 let eff_meta = merge_pydicts(py, meta_dict.as_ref(), merged_ko.as_ref())?;
                 let spec = parse_grib1_encode_spec(eff_meta.as_ref(), values.len(), reg)?;
                 let g1_packing = match packing_opt.as_deref() {
-                    Some(pack_name) => parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+                    Some(pack_name) => {
+                        parse_grib1_packing(pack_name, precision, bpv_opt, eff_meta.as_ref())?
+                    }
                     None => match &spec.grid {
                         GridSpec::SphericalHarmonics { .. } => Grib1Packing::SpectralSimple,
                         _ => Grib1Packing::Simple,

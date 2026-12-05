@@ -2,6 +2,11 @@
 
 use crate::bitstream::{ibm_to_f64, signed2, u24_be, u32_be, u64_be};
 use crate::encode::packing::{encode_signed2, DirectBitWriter, InputValues};
+use crate::encode::second_order::{
+    apply_spatial_differencing_ext, bits_needed_u64, build_bitmap_in_coding_order,
+    quantize_and_build_bitmap_with_params, resolve_row_layout, split_groups_dynamic,
+    write_second_order_payload,
+};
 use crate::encode::sections::{build_section0, GridSpec};
 use crate::error::EncodeError;
 use crate::grid::{gaussian_latitudes, parse_grib1_grid_with_centre};
@@ -1377,6 +1382,13 @@ fn append_grib1_payload_slice<T: Grib1InputFloat>(
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Grib1Packing {
     Simple,
+    Ieee {
+        precision: u8,
+    },
+    SecondOrder {
+        spatial_diff_order: u8,
+        boustrophedonic: bool,
+    },
     SpectralSimple,
     SpectralComplex {
         sub_trunc: Option<u8>,
@@ -1598,6 +1610,352 @@ fn append_grib1_section4(
     Ok(())
 }
 
+fn append_grib1_section3_from_bitmap_bytes(
+    out: &mut Vec<u8>,
+    bmp: &[u8],
+    sec_len: usize,
+    unused_bits: u8,
+) {
+    let start = out.len();
+    out.resize(start + sec_len, 0);
+    let s3 = &mut out[start..start + sec_len];
+    write_u24_be(&mut s3[0..3], sec_len);
+    s3[3] = unused_bits;
+    let copy_len = bmp.len().min(sec_len - 6);
+    s3[6..6 + copy_len].copy_from_slice(&bmp[..copy_len]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_grib1_ieee(
+    s1: &mut [u8],
+    s2: Option<&[u8]>,
+    values: InputValues<'_>,
+    precision: u8,
+) -> Result<Vec<u8>, EncodeError> {
+    if precision != 1 && precision != 2 {
+        return Err(EncodeError::UnsupportedPacking {
+            msg: format!("GRIB1 grid_ieee precision={precision} must be 1 (32-bit) or 2 (64-bit)"),
+        });
+    }
+    let scan = scan_values(values)?;
+    s1[7] = (s1[7] & !0x40) | if scan.has_nan { 0x40 } else { 0 };
+    s1[26..28].copy_from_slice(&[0, 0]);
+
+    let s2_len = s2.map_or(0, |v| v.len());
+    let s3_info = if scan.has_nan {
+        Some(grib1_section3_len(values.len())?)
+    } else {
+        None
+    };
+    let s3_len = s3_info.map_or(0, |(len, _)| len);
+    let elem_bytes = if precision == 1 { 4 } else { 8 };
+    let actual_sec4_len = 12 + scan.n_coded * elem_bytes;
+    let total_len = 8 + s1.len() + s2_len + s3_len + actual_sec4_len + 4;
+    let (s0, gribex_s4) = build_grib1_section0(total_len)?;
+    let coded_sec4_len = gribex_s4.unwrap_or(actual_sec4_len);
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&s0);
+    out.extend_from_slice(s1);
+    if let Some(sec2) = s2 {
+        out.extend_from_slice(sec2);
+    }
+    if let Some((len, u_bits)) = s3_info {
+        append_grib1_section3(&mut out, values, len, u_bits);
+    }
+
+    let s4_start = out.len();
+    out.resize(s4_start + 12, 0);
+    let hdr = &mut out[s4_start..s4_start + 12];
+    write_u24_be(&mut hdr[0..3], coded_sec4_len);
+    hdr[3] = 0x30; // integerPointValues (0x20) + additionalFlagPresent (0x10)
+    hdr[10] = 0;
+    hdr[11] = precision;
+
+    match (values, precision) {
+        (InputValues::F32(sl), 1) => {
+            for &v in sl {
+                if !v.is_nan() {
+                    out.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+        }
+        (InputValues::F32(sl), _) => {
+            for &v in sl {
+                if !v.is_nan() {
+                    out.extend_from_slice(&(v as f64).to_be_bytes());
+                }
+            }
+        }
+        (InputValues::F64(sl), 1) => {
+            for &v in sl {
+                if !v.is_nan() {
+                    out.extend_from_slice(&(v as f32).to_be_bytes());
+                }
+            }
+        }
+        (InputValues::F64(sl), _) => {
+            for &v in sl {
+                if !v.is_nan() {
+                    out.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+        }
+    }
+    out.extend_from_slice(b"7777");
+    debug_assert_eq!(out.len(), total_len);
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_grib1_second_order(
+    s1: &mut [u8],
+    s2: Option<&[u8]>,
+    values: InputValues<'_>,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+    spatial_diff_order: u8,
+    boustrophedonic: bool,
+) -> Result<Vec<u8>, EncodeError> {
+    if spatial_diff_order > 3 {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!(
+                "unsupported GRIB1 second-order spatial_diff_order={spatial_diff_order}; expected 0..=3"
+            ),
+        });
+    }
+
+    let (ni, nj, pl, j_consec) = if boustrophedonic {
+        if let Some(sec2) = s2 {
+            let g = parse_grib1_grid_with_centre(sec2, Some(s1[4] as u16));
+            (g.ni, g.nj, g.pl, g.j_points_are_consecutive)
+        } else {
+            (None, None, None, false)
+        }
+    } else {
+        (None, None, None, false)
+    };
+    let layout = resolve_row_layout(
+        values.len(),
+        boustrophedonic,
+        ni,
+        nj,
+        pl.as_deref(),
+        j_consec,
+    )?;
+
+    let scan = scan_values(values)?;
+    let sp = compute_grib1_scale(&scan, bits_per_value, decimal_scale_factor)?;
+    s1[7] = (s1[7] & !0x40) | if scan.has_nan { 0x40 } else { 0 };
+    s1[26..28].copy_from_slice(&encode_signed2(sp.dec_scale as i64)?);
+
+    let s2_len = s2.map_or(0, |v| v.len());
+    let s3_info = if scan.has_nan {
+        Some(grib1_section3_len(values.len())?)
+    } else {
+        None
+    };
+    let s3_len = s3_info.map_or(0, |(len, _)| len);
+
+    if scan.n_coded == 0 || sp.is_constant {
+        let bmp = if scan.has_nan {
+            if scan.n_coded == 0 {
+                vec![0u8; values.len().div_ceil(8)]
+            } else {
+                build_bitmap_in_coding_order(values, &layout)
+            }
+        } else {
+            Vec::new()
+        };
+        let (ngroups, num_second_order, width_of_lengths, gl_bytes) = if scan.n_coded == 0 {
+            (0usize, 0usize, 0u8, 0usize)
+        } else {
+            let wl = bits_needed_u64(scan.n_coded as u64).max(1);
+            (1usize, scan.n_coded, wl, (wl as usize).div_ceil(8))
+        };
+        let nl = 26u16;
+        let n1 = (26 + gl_bytes).min(u16::MAX as usize) as u16;
+        let n2 = n1;
+        let actual_sec4_len = 25 + gl_bytes;
+        let total_len = 8 + s1.len() + s2_len + s3_len + actual_sec4_len + 4;
+        let (s0, gribex_s4) = build_grib1_section0(total_len)?;
+        let coded_sec4_len = gribex_s4.unwrap_or(actual_sec4_len);
+
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&s0);
+        out.extend_from_slice(s1);
+        if let Some(sec2) = s2 {
+            out.extend_from_slice(sec2);
+        }
+        if let Some((len, u_bits)) = s3_info {
+            append_grib1_section3_from_bitmap_bytes(&mut out, &bmp, len, u_bits);
+        }
+
+        let s4_start = out.len();
+        out.resize(s4_start + 25, 0);
+        let hdr = &mut out[s4_start..s4_start + 25];
+        write_u24_be(&mut hdr[0..3], coded_sec4_len);
+        hdr[3] = 0x40; // complexPacking = 1, halfByte = 0
+        hdr[4..6].copy_from_slice(&encode_signed2(sp.bin_scale as i64)?);
+        hdr[6..10].copy_from_slice(&sp.ref_bytes);
+        hdr[10] = 0; // widthOfFirstOrderValues
+        hdr[11..13].copy_from_slice(&n1.to_be_bytes());
+        hdr[13] = 0x18 | if boustrophedonic { 0x04 } else { 0 };
+        hdr[14..16].copy_from_slice(&n2.to_be_bytes());
+        hdr[16..18].copy_from_slice(&(ngroups as u16).to_be_bytes());
+        hdr[18..20].copy_from_slice(&(num_second_order as u16).to_be_bytes());
+        hdr[20] = 0;
+        hdr[21] = 0;
+        hdr[22] = width_of_lengths;
+        hdr[23..25].copy_from_slice(&nl.to_be_bytes());
+        if ngroups == 1 {
+            let mut bw = DirectBitWriter::new(&mut out);
+            bw.write_bits(scan.n_coded as u64, width_of_lengths);
+            bw.align_to_byte();
+        }
+        out.extend_from_slice(b"7777");
+        debug_assert_eq!(out.len(), total_len);
+        return Ok(out);
+    }
+
+    let effective_order = if spatial_diff_order == 0 || scan.n_coded <= spatial_diff_order as usize
+    {
+        0u8
+    } else {
+        spatial_diff_order
+    };
+
+    let (mut sec_val, bmp) = quantize_and_build_bitmap_with_params(
+        values,
+        scan.n_coded,
+        scan.has_nan,
+        sp.bpv,
+        sp.ref_f64,
+        sp.bin_scale,
+        sp.dec_scale,
+        &layout,
+    );
+
+    let (extras, bias, width_of_spd) =
+        apply_spatial_differencing_ext(&mut sec_val, effective_order);
+    let residuals = &sec_val[effective_order as usize..];
+    let num_second_order = residuals.len();
+    let groups = split_groups_dynamic(residuals);
+    let ngroups = groups.len();
+
+    let max_fov = groups.iter().map(|g| g.min_val as u64).max().unwrap_or(0);
+    let width_of_fov = bits_needed_u64(max_fov);
+
+    let mut max_gw = 0u8;
+    let mut max_gl = 0u32;
+    let mut total_val_bits = 0usize;
+    for g in &groups {
+        let w = g.width();
+        if w > max_gw {
+            max_gw = w;
+        }
+        if g.len > max_gl {
+            max_gl = g.len;
+        }
+        total_val_bits += g.len() * (w as usize);
+    }
+    let width_of_widths = bits_needed_u64(max_gw as u64);
+    let width_of_lengths = bits_needed_u64(max_gl as u64);
+
+    if width_of_fov > 64
+        || max_gw > 64
+        || width_of_widths > 64
+        || width_of_lengths > 64
+        || width_of_spd > 64
+    {
+        return Err(EncodeError::InvalidParameter {
+            msg: "GRIB1 second-order descriptor bit width exceeds 64".to_string(),
+        });
+    }
+
+    let extra_values = u8::try_from(ngroups >> 16).map_err(|_| EncodeError::InvalidParameter {
+        msg: format!("GRIB1 second-order numberOfGroups {ngroups} exceeds 24-bit limit"),
+    })?;
+    let coded_num_groups = (ngroups & 0xffff) as u16;
+
+    let spd_bytes = if effective_order > 0 {
+        1 + ((width_of_spd as usize) * (effective_order as usize + 1)).div_ceil(8)
+    } else {
+        0
+    };
+    let gw_bytes = (ngroups * (width_of_widths as usize)).div_ceil(8);
+    let gl_bytes = (ngroups * (width_of_lengths as usize)).div_ceil(8);
+    let fov_bytes = (ngroups * (width_of_fov as usize)).div_ceil(8);
+    let val_bytes = total_val_bits.div_ceil(8);
+
+    let header_end = 25 + spd_bytes;
+    let nl = (1 + header_end + gw_bytes).min(u16::MAX as usize) as u16;
+    let n1 = (1 + header_end + gw_bytes + gl_bytes).min(u16::MAX as usize) as u16;
+    let n2 = (1 + header_end + gw_bytes + gl_bytes + fov_bytes).min(u16::MAX as usize) as u16;
+    let actual_sec4_len = header_end + gw_bytes + gl_bytes + fov_bytes + val_bytes;
+    let total_len = 8 + s1.len() + s2_len + s3_len + actual_sec4_len + 4;
+    let (s0, gribex_s4) = build_grib1_section0(total_len)?;
+    let coded_sec4_len = gribex_s4.unwrap_or(actual_sec4_len);
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&s0);
+    out.extend_from_slice(s1);
+    if let Some(sec2) = s2 {
+        out.extend_from_slice(sec2);
+    }
+    if let Some((len, u_bits)) = s3_info {
+        append_grib1_section3_from_bitmap_bytes(&mut out, &bmp, len, u_bits);
+    }
+
+    let s4_start = out.len();
+    out.resize(s4_start + 25, 0);
+    {
+        let hdr = &mut out[s4_start..s4_start + 25];
+        write_u24_be(&mut hdr[0..3], coded_sec4_len);
+        hdr[3] = 0x40;
+        hdr[4..6].copy_from_slice(&encode_signed2(sp.bin_scale as i64)?);
+        hdr[6..10].copy_from_slice(&sp.ref_bytes);
+        hdr[10] = width_of_fov;
+        hdr[11..13].copy_from_slice(&n1.to_be_bytes());
+        hdr[13] = 0x18 | (if boustrophedonic { 0x04 } else { 0 }) | (effective_order & 0x03);
+        hdr[14..16].copy_from_slice(&n2.to_be_bytes());
+        hdr[16..18].copy_from_slice(&coded_num_groups.to_be_bytes());
+        hdr[18..20].copy_from_slice(&(num_second_order as u16).to_be_bytes());
+        hdr[20] = extra_values;
+        hdr[21] = width_of_widths;
+        hdr[22] = width_of_lengths;
+        hdr[23..25].copy_from_slice(&nl.to_be_bytes());
+    }
+
+    if effective_order > 0 {
+        out.push(width_of_spd);
+        let mut bw = DirectBitWriter::new(&mut out);
+        for &ex in extras[..effective_order as usize].iter() {
+            bw.write_bits(ex as u64, width_of_spd);
+        }
+        let sign_bit = if bias < 0 {
+            1u64 << (width_of_spd - 1)
+        } else {
+            0
+        };
+        bw.write_bits(sign_bit | bias.unsigned_abs(), width_of_spd);
+        bw.align_to_byte();
+    }
+
+    let unused_bits = write_second_order_payload(
+        &mut out,
+        &groups,
+        residuals,
+        width_of_widths,
+        width_of_lengths,
+        width_of_fov,
+    );
+    out[s4_start + 3] = 0x40 | (unused_bits & 0x0f);
+    out.extend_from_slice(b"7777");
+    debug_assert_eq!(out.len(), total_len);
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble_grib1_message(
     s1: &mut [u8],
@@ -1668,6 +2026,35 @@ fn assemble_grib1_message(
             out.extend_from_slice(b"7777");
             debug_assert_eq!(out.len(), total_len);
             Ok(out)
+        }
+        Grib1Packing::Ieee { precision } => {
+            if sh_jkm.is_some() {
+                return Err(EncodeError::UnsupportedPacking {
+                    msg: "GRIB1 grid_ieee packing cannot be used with spherical harmonics grid"
+                        .to_string(),
+                });
+            }
+            assemble_grib1_ieee(s1, s2, values, precision)
+        }
+        Grib1Packing::SecondOrder {
+            spatial_diff_order,
+            boustrophedonic,
+        } => {
+            if sh_jkm.is_some() {
+                return Err(EncodeError::UnsupportedPacking {
+                    msg: "GRIB1 grid_second_order packing cannot be used with spherical harmonics grid"
+                        .to_string(),
+                });
+            }
+            assemble_grib1_second_order(
+                s1,
+                s2,
+                values,
+                bits_per_value,
+                decimal_scale_factor,
+                spatial_diff_order,
+                boustrophedonic,
+            )
         }
         Grib1Packing::SpectralSimple => {
             if sh_jkm.is_none() {
@@ -2249,9 +2636,30 @@ fn resolve_grib1_template_packing(
 
     if !sh && !complex {
         if int_pts && add_flag {
-            return Err(EncodeError::UnsupportedPacking {
-                msg: "GRIB1 template uses decode-only packing 'grid_ieee'; pass an explicit packing override".to_string(),
-            });
+            if sec4.len() < 12 {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: "GRIB1 template grid_ieee Section 4 shorter than 12 bytes".to_string(),
+                });
+            }
+            let tpl_prec = sec4[11];
+            if !matches!(tpl_prec, 1 | 2) {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: format!("GRIB1 template grid_ieee has invalid IEEE precision {tpl_prec}"),
+                });
+            }
+            let precision = match bpv_override {
+                Some(32) => 1,
+                Some(64) => 2,
+                Some(other) => {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!(
+                            "GRIB1 grid_ieee packing requires bits_per_value 32 or 64, got {other}"
+                        ),
+                    });
+                }
+                None => tpl_prec,
+            };
+            return Ok((Grib1Packing::Ieee { precision }, 0, 0));
         }
         if add_flag {
             return Err(EncodeError::UnsupportedPacking {
@@ -2291,6 +2699,25 @@ fn resolve_grib1_template_packing(
         ));
     }
     if !sh && complex {
+        if sec4.len() >= 25 && (sec4[13] & 0x08) != 0 {
+            let ext = sec4[13];
+            let boustrophedonic = (ext & 0x04) != 0;
+            let spatial_diff_order = (ext & 0x01) + 2 * ((ext >> 1) & 0x01);
+            let so_bpv = match bpv_override {
+                Some(explicit) => explicit,
+                None if values_are_constant(values) => 0,
+                // Note: GRIB1 sec4[10] is widthOfFirstOrderValues, not bitsPerValue.
+                None => tpl_bpv.clamp(16, 24),
+            };
+            return Ok((
+                Grib1Packing::SecondOrder {
+                    spatial_diff_order,
+                    boustrophedonic,
+                },
+                so_bpv,
+                eff_dec,
+            ));
+        }
         return Err(EncodeError::UnsupportedPacking {
             msg: "GRIB1 template uses decode-only packing 'grid_second_order'; pass an explicit packing override".to_string(),
         });
@@ -3923,5 +4350,122 @@ for v in vals:
                 .unwrap()
                 .slice(gf_s2.as_bytes())
         );
+    }
+
+    #[test]
+    fn grib1_ieee_and_second_order_roundtrip_and_template_cloning() {
+        let mut spec = Grib1EncodeSpec::default();
+        spec.grid = GridSpec::RegularLl {
+            ni: 6,
+            nj: 4,
+            lat_first: 30.0,
+            lat_last: 15.0,
+            lon_first: 100.0,
+            lon_last: 125.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        let mut vals: Vec<f64> = (0..24)
+            .map(|i| 270.0 + (i as f64) * 1.1234567890123)
+            .collect();
+        vals[6] = f64::NAN;
+        vals[19] = f64::NAN;
+
+        for prec in [1u8, 2] {
+            let raw = encode_grib1_message_with_packing(
+                InputValues::F64(&vals),
+                &spec,
+                Grib1Packing::Ieee { precision: prec },
+                0,
+                0,
+            )
+            .unwrap();
+            let gf = GribFile::from_bytes(raw.clone());
+            let sub = &gf.submessages()[0];
+            let meta = extract_submessage_meta(gf.as_bytes(), sub, Registry::global(), false, true);
+            assert_eq!(meta.packing_type, "grid_ieee");
+            let mut dec = vec![0.0_f64; 24];
+            decode_submessage(
+                gf.as_bytes(),
+                sub,
+                &meta.grid,
+                DecodeOptions {
+                    missing_value: f64::NAN,
+                    ..Default::default()
+                },
+                &mut OutputSlice::F64(&mut dec),
+            )
+            .unwrap();
+            for (&orig, &got) in vals.iter().zip(dec.iter()) {
+                if orig.is_nan() {
+                    assert!(got.is_nan());
+                } else if prec == 1 {
+                    assert_eq!(got, (orig as f32) as f64);
+                } else {
+                    assert_eq!(got, orig);
+                }
+            }
+
+            let cloned = encode_grib1_from_template(
+                &raw,
+                InputValues::F64(&vals),
+                &Grib1TemplateOverrides::default(),
+                Grib1TemplatePacking::default(),
+            )
+            .unwrap();
+            assert_eq!(cloned, raw);
+        }
+
+        for spd in 0u8..=3 {
+            for boustro in [false, true] {
+                let raw = encode_grib1_message_with_packing(
+                    InputValues::F64(&vals),
+                    &spec,
+                    Grib1Packing::SecondOrder {
+                        spatial_diff_order: spd,
+                        boustrophedonic: boustro,
+                    },
+                    16,
+                    0,
+                )
+                .unwrap();
+                let gf = GribFile::from_bytes(raw.clone());
+                let sub = &gf.submessages()[0];
+                let meta =
+                    extract_submessage_meta(gf.as_bytes(), sub, Registry::global(), false, true);
+                assert_eq!(
+                    meta.packing_type,
+                    if spd == 0 {
+                        "grid_second_order_no_SPD"
+                    } else {
+                        "grid_second_order"
+                    }
+                );
+                let mut dec = vec![0.0_f64; 24];
+                decode_submessage(
+                    gf.as_bytes(),
+                    sub,
+                    &meta.grid,
+                    DecodeOptions {
+                        missing_value: f64::NAN,
+                        ..Default::default()
+                    },
+                    &mut OutputSlice::F64(&mut dec),
+                )
+                .unwrap();
+                for (&orig, &got) in vals.iter().zip(dec.iter()) {
+                    if orig.is_nan() {
+                        assert!(got.is_nan());
+                    } else {
+                        assert!((orig - got).abs() < 1e-3);
+                    }
+                }
+            }
+        }
     }
 }

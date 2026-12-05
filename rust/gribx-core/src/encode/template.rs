@@ -765,11 +765,34 @@ fn resolve_template_packing(
                 drt,
             })
         }
-        50000 => Err(EncodeError::UnsupportedPacking {
-            msg: format!(
-                "template uses decode-only packing template 5.{drt}; pass an explicit packing= override (e.g. packing='simple')"
-            ),
-        }),
+        50000 => {
+            if s5.len() < 29 {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: format!("template Section 5.50000 too short ({} bytes)", s5.len()),
+                });
+            }
+            let tpl_prec = s5[28];
+            if !matches!(tpl_prec, 1 | 2) {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: format!(
+                        "template Section 5.50000 has invalid unpackedSubsetPrecision {tpl_prec}"
+                    ),
+                });
+            }
+            let precision = match bpv_override {
+                Some(32) => 1,
+                Some(64) => 2,
+                Some(other) => {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!(
+                            "spectral_ieee packing requires bits_per_value 32 or 64, got {other}"
+                        ),
+                    });
+                }
+                None => tpl_prec,
+            };
+            Ok(PackingSpec::SpectralIeee { precision })
+        }
         other => Err(EncodeError::UnsupportedPacking {
             msg: format!(
                 "template uses unsupported packing template 5.{other}; pass an explicit packing= override"
