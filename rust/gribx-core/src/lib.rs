@@ -12,6 +12,7 @@ pub mod header;
 pub mod healpix;
 pub mod j2k;
 pub mod local_sec2;
+pub mod nearest;
 pub mod pdt_ext;
 pub mod projections;
 pub mod remote_index;
@@ -21,8 +22,8 @@ pub use decode::{
     build_jump_plan, decode_batch_f32, decode_batch_f32_file, decode_batch_f32_managed,
     decode_batch_f64, decode_batch_f64_file, decode_batch_f64_managed, decode_complex_ranges,
     decode_grib_ranges, decode_submessage, decode_submessage_sliced_payload,
-    plan_submessage_byte_ranges, BitmapJumpIndex, CcsdsRsiIndex, ComplexGroupIndex, DecodeOptions,
-    JumpPlan, RangeSpec, SubmessageByteRange,
+    logical_to_physical_ranges, plan_submessage_byte_ranges, BitmapJumpIndex, CcsdsRsiIndex,
+    ComplexGroupIndex, DecodeOptions, JumpPlan, RangeSpec, SubmessageByteRange,
 };
 pub use encode::{
     append_ccsds_sections_5_6_7, append_complex_sections_5_6_7, append_log_simple_sections_5_6_7,
@@ -62,6 +63,11 @@ pub use healpix::{
     build_grib2_healpix_section3, healpix_latlons, parse_grib2_healpix_section3, HealpixParams,
 };
 pub use local_sec2::{parse_grib1_local, parse_grib2_section2, LocalSectionInfo};
+pub use nearest::{
+    find_nearest_candidates, haversine_distance_km, initial_bearing_deg, nearest_points,
+    nearest_points_with_stats, wrap_dlon_deg, LsmConstraint, NearestCandidate, NearestDecodeStats,
+    NearestPoint, WMO_EARTH_RADIUS_KM,
+};
 pub use pdt_ext::{
     build_extended_section4, encode_dual_surface_layer, encode_scaled_i32,
     parse_grib2_satellite_pdt, parse_specialized_pdt, AerosolOpticalPdtInfo, CategoricalPdtInfo,

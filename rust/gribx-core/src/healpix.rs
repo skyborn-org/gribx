@@ -144,7 +144,7 @@ fn compact_even_bits(mut x: u64) -> i64 {
 }
 
 #[inline(always)]
-fn wrap_lon_360(mut lon: f64) -> f64 {
+pub(crate) fn wrap_lon_360(mut lon: f64) -> f64 {
     if lon < 0.0 {
         lon += 360.0;
     }
@@ -159,7 +159,7 @@ fn wrap_lon_360(mut lon: f64) -> f64 {
 }
 
 /// Precompute per-ring `(lat_deg, dlon_deg)` for rings `jr = 1..=(4*nside - 1)`.
-fn build_ring_table(nside: u64, fact1: f64, fact2: f64) -> Vec<(f64, f64)> {
+pub(crate) fn build_ring_table(nside: u64, fact1: f64, fact2: f64) -> Vec<(f64, f64)> {
     let n_rings = (4 * nside - 1) as usize;
     let mut table = vec![(0.0_f64, 0.0_f64); n_rings];
     let dlon_eq = 90.0 / (nside as f64);

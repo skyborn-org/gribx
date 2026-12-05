@@ -12,8 +12,8 @@ pub mod spectral;
 
 pub use jump::{
     build_jump_plan, decode_complex_ranges, decode_grib_ranges, decode_submessage_sliced_payload,
-    plan_submessage_byte_ranges, BitmapJumpIndex, CcsdsRsiIndex, ComplexGroupIndex, JumpPlan,
-    RangeSpec, SubmessageByteRange,
+    logical_to_physical_ranges, plan_submessage_byte_ranges, BitmapJumpIndex, CcsdsRsiIndex,
+    ComplexGroupIndex, JumpPlan, RangeSpec, SubmessageByteRange,
 };
 
 use rayon::prelude::*;

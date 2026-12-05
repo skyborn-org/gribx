@@ -1361,7 +1361,7 @@ fn compute_increment(
 }
 
 #[inline]
-fn normalise_longitude(mut lon: f64) -> f64 {
+pub(crate) fn normalise_longitude(mut lon: f64) -> f64 {
     while lon < 0.0 {
         lon += 360.0;
     }
@@ -1558,7 +1558,7 @@ fn binary_search_descending_floor(lats: &[f64], x: f64) -> usize {
     jl
 }
 
-fn is_gaussian_global(
+pub(crate) fn is_gaussian_global(
     lat1: f64,
     lat2: f64,
     lon1: f64,
