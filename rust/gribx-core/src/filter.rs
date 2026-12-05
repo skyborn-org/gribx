@@ -5071,13 +5071,15 @@ fn parse_grib1_repack_packing(
                 _ => 1,
             },
         }),
-        "grid_second_order" | "second_order" | "grid_second_order_SPD2" | "second_order_SPD2"
-        | "grid_second_order_no_boustrophedonic" | "second_order_no_boustrophedonic" => {
-            Ok(Grib1Packing::SecondOrder {
-                spatial_diff_order: 2,
-                boustrophedonic: false,
-            })
-        }
+        "grid_second_order"
+        | "second_order"
+        | "grid_second_order_SPD2"
+        | "second_order_SPD2"
+        | "grid_second_order_no_boustrophedonic"
+        | "second_order_no_boustrophedonic" => Ok(Grib1Packing::SecondOrder {
+            spatial_diff_order: 2,
+            boustrophedonic: false,
+        }),
         "grid_second_order_no_SPD" | "second_order_no_SPD" => Ok(Grib1Packing::SecondOrder {
             spatial_diff_order: 0,
             boustrophedonic: false,

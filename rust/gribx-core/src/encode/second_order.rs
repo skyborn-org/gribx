@@ -499,7 +499,10 @@ pub(crate) fn quantize_and_build_bitmap_with_params(
     }
 }
 
-fn build_bitmap_in_coding_order_slice<T: InputFloat>(slice: &[T], layout: &RowLayout<'_>) -> Vec<u8> {
+fn build_bitmap_in_coding_order_slice<T: InputFloat>(
+    slice: &[T],
+    layout: &RowLayout<'_>,
+) -> Vec<u8> {
     let mut bmp = vec![0u8; slice.len().div_ceil(8)];
     match layout {
         RowLayout::Linear => {

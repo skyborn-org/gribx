@@ -2644,9 +2644,7 @@ fn resolve_grib1_template_packing(
             let tpl_prec = sec4[11];
             if !matches!(tpl_prec, 1 | 2) {
                 return Err(EncodeError::InvalidTemplate {
-                    msg: format!(
-                        "GRIB1 template grid_ieee has invalid IEEE precision {tpl_prec}"
-                    ),
+                    msg: format!("GRIB1 template grid_ieee has invalid IEEE precision {tpl_prec}"),
                 });
             }
             let precision = match bpv_override {
@@ -4389,8 +4387,7 @@ for v in vals:
             .unwrap();
             let gf = GribFile::from_bytes(raw.clone());
             let sub = &gf.submessages()[0];
-            let meta =
-                extract_submessage_meta(gf.as_bytes(), sub, Registry::global(), false, true);
+            let meta = extract_submessage_meta(gf.as_bytes(), sub, Registry::global(), false, true);
             assert_eq!(meta.packing_type, "grid_ieee");
             let mut dec = vec![0.0_f64; 24];
             decode_submessage(
