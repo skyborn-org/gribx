@@ -21,9 +21,13 @@ use pyo3::types::{
 };
 use rayon::prelude::*;
 
+mod arrow_ffi;
+
+use arrow_ffi::GribArrowArray;
+use gribx_core::decode::scanning::{grib1_bitmap, grib2_bitmap};
 use gribx_core::encode::template::{
-    encode_from_template_with_options, inspect_template_hints, is_supported_template_override_key,
-    TemplateOverrides, TemplatePacking,
+    encode_from_template_with_options_and_jump_info, inspect_template_hints,
+    is_supported_template_override_key, TemplateOverrides, TemplatePacking,
 };
 use gribx_core::encode::{
     encode_grib1_from_template, encode_grib1_message_with_packing, Grib1Packing,
@@ -39,26 +43,34 @@ use gribx_core::header::{exact_number_of_missing, format_step_range};
 use gribx_core::pdt_ext::SpecializedPdtInfo;
 use gribx_core::{
     build_grid_coordinates, build_jump_plan, build_virtual_dataset_references_json,
-    build_virtual_references_json, bundle_grib2_messages_slices, bundle_grib2_messages_to_writer,
-    coalesce_byte_ranges, compare_grib_files, decode_batch_f32_file, decode_batch_f64_file,
-    decode_grib_ranges, decode_submessage, decode_submessage_sliced_payload,
-    encode_and_write_grib2_wavefront, encode_dual_surface_layer, encode_grib2_batch,
-    encode_grib2_message, encode_surface_level, extract_submessage_grid, extract_submessage_meta,
-    filter_grib_file, filter_grib_files, gaussian_latitudes, grid_family_and_name,
-    inspect_grib_headers, logical_to_physical_ranges, nearest_points_with_stats,
-    parse_remote_index, parse_uuid_hex, plan_submessage_byte_ranges, probe_file, repack_grib_file,
-    scan_files_metadata_parallel_with_options, step_type_to_stat_proc,
-    vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp, CompareConfig, DecodeError,
-    DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause,
-    FilterConfig, FilterError, FilterPredicate, FilterReport, FilterScalarValue, FilterValue,
-    Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec, InputValues,
-    InspectOptions, JumpPlan, LambertAzimuthalEqualAreaGrid, LsmConstraint, NearestDecodeStats,
-    NearestPoint, OutputSlice, PackingSpec, ProjectionGrid, RangeSpec, RepackConfig, ScanningMode,
-    SectionSpan, SharedBytes, SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid,
-    StretchedRotatedKind, SubmessageByteRange, SubmessageMeta, SubmessageRef,
-    TransverseMercatorGrid, UnstructuredGrid, VirtualChunkRef, VirtualVarSpec,
-    WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS,
-    DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
+    build_virtual_dataset_references_json_with_jump_info, build_virtual_references_json,
+    bundle_grib2_messages_slices, bundle_grib2_messages_to_writer, coalesce_byte_ranges,
+    coalesce_range_specs, compare_grib_files, decode_batch_f32_file, decode_batch_f64_file,
+    decode_grib_ranges, decode_grib_ranges_arrow, decode_grib_ranges_compact,
+    decode_grouped_ranges_f32, decode_grouped_ranges_f64, decode_submessage,
+    decode_submessage_arrow, decode_submessage_compact,
+    decode_submessage_sliced_payload_with_bitmap, encode_and_write_grib2_wavefront,
+    encode_and_write_grib2_wavefront_with_jump_info, encode_dual_surface_layer, encode_grib2_batch,
+    encode_grib2_message_with_jump_info, encode_surface_level, extract_submessage_grid,
+    extract_submessage_meta, filter_grib_file, filter_grib_files, gaussian_latitudes,
+    grid_family_and_name, inspect_grib_headers, jump_decode_from_source,
+    logical_to_physical_ranges, match_scalar_parts, nearest_point_index, nearest_points_with_stats,
+    parse_mars_value, parse_remote_index, parse_uuid_hex, plan_bbox_ranges, plan_polygon_ranges,
+    plan_submessage_byte_ranges, probe_file, repack_grib_file,
+    scan_files_metadata_parallel_with_options, scan_headers_from_source, step_type_to_stat_proc,
+    validate_grib_bytes, validate_grib_files, validate_grid_hash,
+    vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp, CompactDecodeResult,
+    CompactDtype, CompactValues, CompareConfig, DecodeError, DecodeOptions, EarthShape,
+    EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause, FilterConfig, FilterError,
+    FilterPredicate, FilterReport, FilterScalarValue, FilterValue, GeoPolygon, Grib1EncodeSpec,
+    Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec, InputValues, InspectOptions,
+    JumpInfo, JumpInfoKind, JumpPlan, JumpStats, LambertAzimuthalEqualAreaGrid, LsmConstraint,
+    NearestDecodeStats, NearestPoint, OutputSlice, PackingSpec, PolygonPlan, PositionedFileSource,
+    ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid,
+    StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind, SubmessageByteRange,
+    SubmessageMeta, SubmessageRef, TransverseMercatorGrid, UnstructuredGrid, ValidateFileReport,
+    VirtualChunkRef, VirtualVarSpec, WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE,
+    DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 use gribx_registry::{
     resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface, Grib1Fields, Grib2Fields,
@@ -71,6 +83,28 @@ create_exception!(
     PyNotImplementedError
 );
 create_exception!(gribx._gribx_rs, PrecisionLimitError, PyValueError);
+
+fn parse_compact_dtype(dtype: &str) -> PyResult<CompactDtype> {
+    match dtype {
+        "float32" | "f32" => Ok(CompactDtype::F32),
+        "float64" | "f64" => Ok(CompactDtype::F64),
+        other => Err(PyValueError::new_err(format!(
+            "unsupported dtype '{other}', expected 'float32' or 'float64'"
+        ))),
+    }
+}
+
+fn compact_result_to_py<'py>(
+    py: Python<'py>,
+    res: CompactDecodeResult,
+) -> (Bound<'py, PyAny>, Option<Bound<'py, PyArray1<u8>>>) {
+    let vals = match res.values {
+        CompactValues::F32(v) => PyArray1::from_vec(py, v).into_any(),
+        CompactValues::F64(v) => PyArray1::from_vec(py, v).into_any(),
+    };
+    let bmp = res.validity_bitmap.map(|b| PyArray1::from_vec(py, b));
+    (vals, bmp)
+}
 
 struct SendMutPtr<T>(*mut T);
 // SAFETY: Used strictly to transfer exclusive ownership of a freshly-allocated
@@ -114,8 +148,279 @@ fn decode_err_to_py(py: Python<'_>, err: DecodeError) -> PyErr {
             let _ = val.setattr("sub_index", sub_index);
             py_err
         }
+        DecodeError::Io { .. } => PyIOError::new_err(msg),
         _ => PyValueError::new_err(msg),
     }
+}
+
+#[pyclass(name = "JumpStats", from_py_object)]
+#[derive(Debug, Clone)]
+struct PyJumpStats {
+    #[pyo3(get)]
+    bytes_read: u64,
+    #[pyo3(get)]
+    message_bytes: u64,
+    #[pyo3(get)]
+    ranges_before: usize,
+    #[pyo3(get)]
+    ranges_after: usize,
+    #[pyo3(get)]
+    strategy: String,
+}
+
+impl From<JumpStats> for PyJumpStats {
+    #[inline]
+    fn from(s: JumpStats) -> Self {
+        Self {
+            bytes_read: s.bytes_read,
+            message_bytes: s.message_bytes,
+            ranges_before: s.ranges_before,
+            ranges_after: s.ranges_after,
+            strategy: s.strategy.to_string(),
+        }
+    }
+}
+
+#[pymethods]
+impl PyJumpStats {
+    #[new]
+    #[pyo3(signature = (bytes_read, message_bytes, ranges_before, ranges_after, strategy))]
+    fn new(
+        bytes_read: u64,
+        message_bytes: u64,
+        ranges_before: usize,
+        ranges_after: usize,
+        strategy: String,
+    ) -> Self {
+        Self {
+            bytes_read,
+            message_bytes,
+            ranges_before,
+            ranges_after,
+            strategy,
+        }
+    }
+
+    #[getter]
+    fn bytes_saved(&self) -> u64 {
+        self.message_bytes.saturating_sub(self.bytes_read)
+    }
+
+    #[getter]
+    fn savings_ratio(&self) -> f64 {
+        if self.message_bytes == 0 {
+            0.0
+        } else {
+            1.0 - (self.bytes_read as f64 / self.message_bytes as f64)
+        }
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("bytes_read", self.bytes_read)?;
+        d.set_item("message_bytes", self.message_bytes)?;
+        d.set_item("ranges_before", self.ranges_before)?;
+        d.set_item("ranges_after", self.ranges_after)?;
+        d.set_item("strategy", &self.strategy)?;
+        d.set_item("bytes_saved", self.bytes_saved())?;
+        d.set_item("savings_ratio", self.savings_ratio())?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "JumpStats(bytes_read={}, message_bytes={}, ranges_before={}, ranges_after={}, strategy={:?})",
+            self.bytes_read, self.message_bytes, self.ranges_before, self.ranges_after, self.strategy
+        )
+    }
+}
+
+#[pyclass(name = "JumpInfo", from_py_object)]
+#[derive(Debug, Clone)]
+struct PyJumpInfo {
+    inner: JumpInfo,
+}
+
+#[pymethods]
+impl PyJumpInfo {
+    #[getter]
+    fn msg_index(&self) -> usize {
+        self.inner.msg_index
+    }
+
+    #[getter]
+    fn msg_offset(&self) -> u64 {
+        self.inner.msg_offset
+    }
+
+    #[getter]
+    fn msg_len(&self) -> u64 {
+        self.inner.msg_len
+    }
+
+    #[getter]
+    fn packing(&self) -> &str {
+        &self.inner.packing
+    }
+
+    #[getter]
+    fn sec6_offset(&self) -> Option<u64> {
+        self.inner.sec6_offset
+    }
+
+    #[getter]
+    fn sec6_len(&self) -> Option<u64> {
+        self.inner.sec6_len
+    }
+
+    #[getter]
+    fn sec7_payload_offset(&self) -> u64 {
+        self.inner.sec7_payload_offset
+    }
+
+    #[getter]
+    fn sec7_payload_len(&self) -> u64 {
+        self.inner.sec7_payload_len
+    }
+
+    #[getter]
+    fn n_vals(&self) -> usize {
+        self.inner.n_vals()
+    }
+
+    #[getter]
+    fn rsi_bit_offsets(&self) -> Option<Vec<Option<u64>>> {
+        match &self.inner.kind {
+            JumpInfoKind::Ccsds {
+                rsi_bit_offsets, ..
+            } => Some(
+                rsi_bit_offsets
+                    .iter()
+                    .map(|&v| (v != u64::MAX).then_some(v))
+                    .collect(),
+            ),
+            JumpInfoKind::Complex { .. } => None,
+        }
+    }
+
+    #[getter]
+    fn group_starts(&self) -> Option<Vec<usize>> {
+        match &self.inner.kind {
+            JumpInfoKind::Complex { group_starts, .. } => Some(group_starts.clone()),
+            JumpInfoKind::Ccsds { .. } => None,
+        }
+    }
+
+    #[getter]
+    fn group_bit_offsets(&self) -> Option<Vec<u64>> {
+        match &self.inner.kind {
+            JumpInfoKind::Complex {
+                group_bit_offsets, ..
+            } => Some(group_bit_offsets.clone()),
+            JumpInfoKind::Ccsds { .. } => None,
+        }
+    }
+
+    fn to_json(&self) -> String {
+        self.inner.to_json()
+    }
+
+    #[staticmethod]
+    fn from_json(text: &str) -> PyResult<Self> {
+        let inner = JumpInfo::from_json(text).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    #[staticmethod]
+    fn sidecar_to_json(entries: &Bound<'_, PyAny>) -> PyResult<String> {
+        let mut items = Vec::new();
+        for item_res in entries.try_iter()? {
+            let item = item_res?;
+            items.push(extract_jump_info(&item)?);
+        }
+        Ok(JumpInfo::sidecar_to_json(&items))
+    }
+
+    #[staticmethod]
+    fn sidecar_from_json(text: &str) -> PyResult<Vec<(Option<String>, Self)>> {
+        let parsed =
+            JumpInfo::sidecar_from_json(text).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(parsed
+            .into_iter()
+            .map(|(k, inner)| (k, Self { inner }))
+            .collect())
+    }
+
+    fn save(&self, path: PathBuf) -> PyResult<()> {
+        let json = self.inner.to_json();
+        atomic_write_string(&path, &json)
+    }
+
+    #[staticmethod]
+    fn load(path: PathBuf) -> PyResult<Vec<Self>> {
+        let text = fs::read_to_string(&path).map_err(|e| PyIOError::new_err(e.to_string()))?;
+        let parsed =
+            JumpInfo::sidecar_from_json(&text).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(parsed
+            .into_iter()
+            .map(|(_, inner)| Self { inner })
+            .collect())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let json_mod = py.import("json")?;
+        let loads = json_mod.getattr("loads")?;
+        let obj = loads.call1((self.inner.to_json(),))?;
+        Ok(obj.cast_into::<PyDict>()?)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "JumpInfo(msg_index={}, packing={:?}, n_vals={}, sec7_payload_len={})",
+            self.inner.msg_index,
+            self.inner.packing,
+            self.inner.n_vals(),
+            self.inner.sec7_payload_len
+        )
+    }
+}
+
+fn atomic_write_string(path: &Path, content: &str) -> PyResult<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("jump_info");
+    let tmp_path = parent.join(format!(".{fname}.tmp.{}", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp_path).map_err(|e| PyIOError::new_err(e.to_string()))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        f.flush().map_err(|e| PyIOError::new_err(e.to_string()))?;
+    }
+    fs::rename(&tmp_path, path).map_err(|e| PyIOError::new_err(e.to_string()))?;
+    Ok(())
+}
+
+fn extract_jump_info(obj: &Bound<'_, PyAny>) -> PyResult<JumpInfo> {
+    if let Ok(py_ji) = obj.extract::<PyRef<'_, PyJumpInfo>>() {
+        return Ok(py_ji.inner.clone());
+    }
+    if let Ok(s) = obj.extract::<String>() {
+        return JumpInfo::from_json(&s).map_err(|e| PyValueError::new_err(e.to_string()));
+    }
+    if let Ok(d) = obj.cast::<PyDict>() {
+        let json_mod = obj.py().import("json")?;
+        let dumps = json_mod.getattr("dumps")?;
+        let s: String = dumps.call1((d,))?.extract()?;
+        return JumpInfo::from_json(&s).map_err(|e| PyValueError::new_err(e.to_string()));
+    }
+    Err(PyValueError::new_err(
+        "jump_info must be a JumpInfo instance, JSON string, or dict",
+    ))
 }
 
 struct PyMetaCache<'a, 'py> {
@@ -1460,6 +1765,7 @@ enum NativeKey {
     SubCentre,
     ParamId,
     ShortName,
+    Param,
     Name,
     Units,
     CfName,
@@ -1684,15 +1990,16 @@ fn compile_key_spec(item: &str) -> Option<KeySpec> {
         "subCentre" => (NativeKey::SubCentre, false, false),
         "paramId" => (NativeKey::ParamId, false, false),
         "shortName" => (NativeKey::ShortName, false, false),
+        "param" => (NativeKey::Param, false, false),
         "name" => (NativeKey::Name, false, false),
         "units" => (NativeKey::Units, false, false),
         "cfName" => (NativeKey::CfName, false, false),
         "cfVarName" => (NativeKey::CfVarName, false, false),
-        "typeOfLevel" => (NativeKey::TypeOfLevel, false, false),
-        "level" => (NativeKey::Level, true, false),
+        "typeOfLevel" | "levtype" => (NativeKey::TypeOfLevel, false, false),
+        "level" | "levelist" => (NativeKey::Level, true, false),
         "stepUnits" => (NativeKey::StepUnits, false, false),
         "stepType" => (NativeKey::StepType, false, false),
-        "dataDate" => (NativeKey::DataDate, false, false),
+        "dataDate" | "date" => (NativeKey::DataDate, false, false),
         "dataTime" => (NativeKey::DataTime, false, false),
         "startStep" => (NativeKey::StartStep, false, false),
         "endStep" => (NativeKey::EndStep, false, false),
@@ -2153,7 +2460,7 @@ fn eval_key<'a>(
         NativeKey::CentreDescription => apply_cast_str(&m.centre_description, spec.cast),
         NativeKey::SubCentre => apply_cast_int(m.sub_centre, spec.cast),
         NativeKey::ParamId => apply_cast_int(m.param_id, spec.cast),
-        NativeKey::ShortName => apply_cast_str(&m.short_name, spec.cast),
+        NativeKey::ShortName | NativeKey::Param => apply_cast_str(&m.short_name, spec.cast),
         NativeKey::Name => apply_cast_str(&m.name, spec.cast),
         NativeKey::Units => apply_cast_str(&m.units, spec.cast),
         NativeKey::CfName => apply_cast_str(&m.cf_name, spec.cast),
@@ -2842,52 +3149,78 @@ fn eval_key<'a>(
     }
 }
 
-#[derive(Clone)]
-enum FilterScalar {
-    Int(i64),
-    Float(f64),
-    Str(String),
-}
-
-fn extract_filter_scalar(obj: &Bound<'_, PyAny>) -> Option<FilterScalar> {
+fn extract_filter_scalar(obj: &Bound<'_, PyAny>) -> Option<FilterScalarValue> {
     if let Ok(s) = obj.extract::<String>() {
-        return Some(FilterScalar::Str(s));
+        return Some(FilterScalarValue::Str(s));
     }
     if obj.is_instance_of::<PyBool>() {
         let b = obj.extract::<bool>().ok()?;
-        return Some(FilterScalar::Int(i64::from(b)));
+        return Some(FilterScalarValue::Int(i64::from(b)));
     }
     if let Ok(i) = obj.extract::<i64>() {
-        return Some(FilterScalar::Int(i));
+        return Some(FilterScalarValue::Int(i));
     }
     if let Ok(f) = obj.extract::<f64>() {
-        return Some(FilterScalar::Float(f));
+        return Some(FilterScalarValue::Float(f));
     }
     None
 }
 
-fn parse_filter_choices(val: &Bound<'_, PyAny>) -> Option<Vec<FilterScalar>> {
+fn parse_filter_choices_for_key(
+    key: &str,
+    val: &Bound<'_, PyAny>,
+) -> PyResult<Vec<FilterScalarValue>> {
     if val.is_instance_of::<PyList>() || val.is_instance_of::<PyTuple>() {
-        let mut out = Vec::with_capacity(val.len().ok()?);
-        for item in val.try_iter().ok()? {
-            let elem = item.ok()?;
-            out.push(extract_filter_scalar(&elem)?);
+        let mut out = Vec::with_capacity(val.len()?);
+        for item in val.try_iter()? {
+            let elem = item?;
+            if let Ok(s) = elem.extract::<String>() {
+                let expanded = parse_mars_value(key, &s).map_err(PyValueError::new_err)?;
+                out.extend(expanded);
+            } else {
+                let scalar = extract_filter_scalar(&elem).ok_or_else(|| {
+                    PyValueError::new_err(format!("unsupported filter value for key '{key}'"))
+                })?;
+                out.push(scalar);
+            }
         }
-        return Some(out);
+        return Ok(out);
     }
-    Some(vec![extract_filter_scalar(val)?])
+    if let Ok(s) = val.extract::<String>() {
+        return parse_mars_value(key, &s).map_err(PyValueError::new_err);
+    }
+    let scalar = extract_filter_scalar(val).ok_or_else(|| {
+        PyValueError::new_err(format!("unsupported filter value for key '{key}'"))
+    })?;
+    Ok(vec![scalar])
 }
 
 #[inline]
-fn matches_filter(val: &RawVal<'_>, choice: &FilterScalar) -> bool {
-    match (val, choice) {
-        (RawVal::Int(a), FilterScalar::Int(b)) => a == b,
-        (RawVal::Float(a), FilterScalar::Float(b)) => a == b,
-        (RawVal::Int(a), FilterScalar::Float(b)) => eq_int_float(*a, *b),
-        (RawVal::Float(a), FilterScalar::Int(b)) => eq_int_float(*b, *a),
-        (RawVal::Str(a), FilterScalar::Str(b)) => a.as_ref() == b.as_str(),
-        _ => false,
+fn matches_filter(val: &RawVal<'_>, choice: &FilterScalarValue) -> bool {
+    match val {
+        RawVal::Int(a) => match_scalar_parts(Some(*a), None, None, choice),
+        RawVal::Float(a) => match_scalar_parts(None, Some(*a), None, choice),
+        RawVal::Str(a) => match_scalar_parts(None, None, Some(a.as_ref()), choice),
+        RawVal::U32List(_) | RawVal::F64List(_) => false,
     }
+}
+
+#[inline]
+fn matches_key_spec_choices(
+    meta: &SubmessageMeta,
+    spec: KeySpec,
+    lazy_ctx: Option<(&GribFile, usize)>,
+    choices: &[FilterScalarValue],
+) -> bool {
+    if spec.key == NativeKey::Param {
+        let sn = apply_cast_str(&meta.resolved.short_name, spec.cast);
+        let pid = apply_cast_int(meta.resolved.param_id, spec.cast);
+        return choices
+            .iter()
+            .any(|c| matches_filter(&sn, c) || matches_filter(&pid, c));
+    }
+    let val = eval_key(meta, spec, lazy_ctx);
+    choices.iter().any(|c| matches_filter(&val, c))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3188,7 +3521,7 @@ fn py_any_to_shared_bytes(
 
 struct ParsedFilterByKeys {
     predicate: FilterPredicate,
-    extra_specs: Vec<(KeySpec, Vec<FilterScalar>)>,
+    extra_specs: Vec<(KeySpec, Vec<FilterScalarValue>)>,
 }
 
 fn parse_filter_by_keys_dict(
@@ -3204,23 +3537,13 @@ fn parse_filter_by_keys_dict(
     let mut extra_specs = Vec::new();
     for (k_obj, v_obj) in dict.iter() {
         let key = k_obj.extract::<String>()?;
-        let choices = parse_filter_choices(&v_obj).ok_or_else(|| {
-            PyValueError::new_err(format!("unsupported filter value for key '{key}'"))
-        })?;
-        let core_choices: Vec<FilterScalarValue> = choices
-            .iter()
-            .map(|c| match c {
-                FilterScalar::Int(i) => FilterScalarValue::Int(*i),
-                FilterScalar::Float(f) => FilterScalarValue::Float(*f),
-                FilterScalar::Str(s) => FilterScalarValue::Str(s.clone()),
-            })
-            .collect();
-        let clause = FilterClause::new(&key, core_choices).ok_or_else(|| {
+        let core_choices = parse_filter_choices_for_key(&key, &v_obj)?;
+        let clause = FilterClause::new(&key, core_choices.clone()).ok_or_else(|| {
             PyValueError::new_err(format!("unsupported filter key cast in '{key}'"))
         })?;
         clauses.push(clause);
         if let Some(spec) = compile_key_spec(&key) {
-            extra_specs.push((spec, choices));
+            extra_specs.push((spec, core_choices));
         }
     }
     let predicate = FilterPredicate::new(clauses);
@@ -3245,8 +3568,8 @@ fn resolve_grib_index_meta(
         if !parsed.extra_specs.is_empty() {
             items.retain(|item| {
                 for (spec, choices) in &parsed.extra_specs {
-                    let val = eval_key(&item.meta, *spec, Some((gf, item.index)));
-                    if !choices.iter().any(|c| matches_filter(&val, c)) {
+                    if !matches_key_spec_choices(&item.meta, *spec, Some((gf, item.index)), choices)
+                    {
                         return false;
                     }
                 }
@@ -3557,6 +3880,31 @@ fn nearest_stats_to_pydict<'py>(
     d.set_item("total_points", stats.total_points)?;
     d.set_item("used_sliced_payload", stats.used_sliced_payload)?;
     d.set_item("sliced_bytes", stats.sliced_bytes)?;
+    Ok(d)
+}
+
+fn polygon_plan_to_pydict<'py>(
+    py: Python<'py>,
+    meta: &SubmessageMeta,
+    plan: PolygonPlan,
+    include_coords: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    let ranges_list = PyList::new(py, plan.ranges.iter().map(|r| (r.start, r.len)))?;
+    d.set_item("ranges", ranges_list)?;
+    d.set_item("total_points", plan.total_points)?;
+    d.set_item("md5GridSection", &meta.md5_grid_section)?;
+    d.set_item("gridType", &meta.grid.grid_type)?;
+    d.set_item("numberOfPoints", meta.grid.number_of_points)?;
+    let alt_scan = meta.grid.pl.is_none()
+        && meta.grid.ni.is_some()
+        && meta.grid.nj.is_some()
+        && meta.grid.alternative_row_scanning;
+    d.set_item("apply_alternative_row_scan", alt_scan)?;
+    if include_coords {
+        d.set_item("latitudes", PyArray1::from_vec(py, plan.latitudes))?;
+        d.set_item("longitudes", PyArray1::from_vec(py, plan.longitudes))?;
+    }
     Ok(d)
 }
 
@@ -3875,7 +4223,7 @@ impl GribIndex {
             key_specs.push(spec);
         }
 
-        let mut filter_specs: Vec<(KeySpec, Vec<FilterScalar>)> = Vec::new();
+        let mut filter_specs: Vec<(KeySpec, Vec<FilterScalarValue>)> = Vec::new();
         if let Some(fbk) = filter_by_keys.as_ref() {
             for (k_obj, v_obj) in fbk.iter() {
                 let Ok(k_str) = k_obj.extract::<String>() else {
@@ -3884,9 +4232,7 @@ impl GribIndex {
                 let Some(spec) = compile_key_spec(&k_str) else {
                     return Ok(None);
                 };
-                let Some(choices) = parse_filter_choices(&v_obj) else {
-                    return Ok(None);
-                };
+                let choices = parse_filter_choices_for_key(&k_str, &v_obj)?;
                 filter_specs.push((spec, choices));
             }
         }
@@ -3900,8 +4246,7 @@ impl GribIndex {
             let file_idx = self.resolve_file_idx(msg_idx);
             let mut matched = true;
             for (spec, choices) in &filter_specs {
-                let val = eval_key(meta, *spec, Some((&self.file, file_idx)));
-                if !choices.iter().any(|c| matches_filter(&val, c)) {
+                if !matches_key_spec_choices(meta, *spec, Some((&self.file, file_idx)), choices) {
                     matched = false;
                     break;
                 }
@@ -4249,6 +4594,198 @@ impl GribIndex {
                 "unsupported dtype '{other}', expected 'float32' or 'float64'"
             ))),
         }
+    }
+
+    #[pyo3(signature = (index, dtype="float32", apply_alternative_row_scan=false))]
+    fn decode_one_compact<'py>(
+        &self,
+        py: Python<'py>,
+        index: usize,
+        dtype: &str,
+        apply_alternative_row_scan: bool,
+    ) -> PyResult<(Bound<'py, PyAny>, Option<Bound<'py, PyArray1<u8>>>)> {
+        if index >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {index} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let c_dtype = parse_compact_dtype(dtype)?;
+        let opts = DecodeOptions {
+            missing_value: f64::NAN,
+            apply_alternative_row_scan,
+        };
+        let file = Arc::clone(&self.file);
+        let metas = Arc::clone(&self.metas);
+        let file_idx = self.resolve_file_idx(index);
+        let res = py
+            .detach(move || {
+                let sub = &file.submessages()[file_idx];
+                let grid = &metas[index].grid;
+                decode_submessage_compact(file.submessage_bytes(file_idx), sub, grid, opts, c_dtype)
+            })
+            .map_err(|e| decode_err_to_py(py, e))?;
+        Ok(compact_result_to_py(py, res))
+    }
+
+    #[pyo3(signature = (index, dtype="float32", apply_alternative_row_scan=false))]
+    fn decode_arrow(
+        &self,
+        py: Python<'_>,
+        index: usize,
+        dtype: &str,
+        apply_alternative_row_scan: bool,
+    ) -> PyResult<GribArrowArray> {
+        if index >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {index} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let c_dtype = parse_compact_dtype(dtype)?;
+        let opts = DecodeOptions {
+            missing_value: f64::NAN,
+            apply_alternative_row_scan,
+        };
+        let file = Arc::clone(&self.file);
+        let metas = Arc::clone(&self.metas);
+        let file_idx = self.resolve_file_idx(index);
+        let res = py
+            .detach(move || {
+                let sub = &file.submessages()[file_idx];
+                let grid = &metas[index].grid;
+                decode_submessage_arrow(file.submessage_bytes(file_idx), sub, grid, opts, c_dtype)
+            })
+            .map_err(|e| decode_err_to_py(py, e))?;
+        Ok(GribArrowArray::from_arrow_result(res))
+    }
+
+    #[pyo3(signature = (msg_idx, ranges, dtype="float64", apply_alternative_row_scan=false))]
+    fn decode_ranges_compact<'py>(
+        &self,
+        py: Python<'py>,
+        msg_idx: usize,
+        ranges: &Bound<'py, PyAny>,
+        dtype: &str,
+        apply_alternative_row_scan: bool,
+    ) -> PyResult<(Bound<'py, PyAny>, Option<Bound<'py, PyArray1<u8>>>)> {
+        if msg_idx >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {msg_idx} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let c_dtype = parse_compact_dtype(dtype)?;
+        let range_specs = extract_ranges(ranges)?;
+        let n_points = self.metas[msg_idx].grid.number_of_points;
+        for r in &range_specs {
+            let end = r
+                .start
+                .checked_add(r.len)
+                .ok_or_else(|| PyValueError::new_err("range start + len overflow"))?;
+            if end > n_points {
+                return Err(PyValueError::new_err(format!(
+                    "range [{}..{end}) exceeds grid numberOfPoints {n_points}",
+                    r.start
+                )));
+            }
+        }
+        let opts = DecodeOptions {
+            missing_value: f64::NAN,
+            apply_alternative_row_scan,
+        };
+        let file = Arc::clone(&self.file);
+        let metas = Arc::clone(&self.metas);
+        let orig_indices = self.orig_indices.as_ref().map(Arc::clone);
+        let jump_plans = Arc::clone(&self.jump_plans);
+        let file_idx = self.resolve_file_idx(msg_idx);
+        let res = py
+            .detach(move || {
+                let plan = get_or_build_jump_plan(
+                    &file,
+                    &metas,
+                    orig_indices.as_deref(),
+                    &jump_plans,
+                    msg_idx,
+                )?;
+                let sub = &file.submessages()[file_idx];
+                let grid = &metas[msg_idx].grid;
+                decode_grib_ranges_compact(
+                    file.submessage_bytes(file_idx),
+                    sub,
+                    grid,
+                    Some(plan),
+                    opts,
+                    &range_specs,
+                    c_dtype,
+                )
+            })
+            .map_err(|e| decode_err_to_py(py, e))?;
+        Ok(compact_result_to_py(py, res))
+    }
+
+    #[pyo3(signature = (msg_idx, ranges, dtype="float64", apply_alternative_row_scan=false))]
+    fn decode_ranges_arrow(
+        &self,
+        py: Python<'_>,
+        msg_idx: usize,
+        ranges: &Bound<'_, PyAny>,
+        dtype: &str,
+        apply_alternative_row_scan: bool,
+    ) -> PyResult<GribArrowArray> {
+        if msg_idx >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {msg_idx} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let c_dtype = parse_compact_dtype(dtype)?;
+        let range_specs = extract_ranges(ranges)?;
+        let n_points = self.metas[msg_idx].grid.number_of_points;
+        for r in &range_specs {
+            let end = r
+                .start
+                .checked_add(r.len)
+                .ok_or_else(|| PyValueError::new_err("range start + len overflow"))?;
+            if end > n_points {
+                return Err(PyValueError::new_err(format!(
+                    "range [{}..{end}) exceeds grid numberOfPoints {n_points}",
+                    r.start
+                )));
+            }
+        }
+        let opts = DecodeOptions {
+            missing_value: f64::NAN,
+            apply_alternative_row_scan,
+        };
+        let file = Arc::clone(&self.file);
+        let metas = Arc::clone(&self.metas);
+        let orig_indices = self.orig_indices.as_ref().map(Arc::clone);
+        let jump_plans = Arc::clone(&self.jump_plans);
+        let file_idx = self.resolve_file_idx(msg_idx);
+        let res = py
+            .detach(move || {
+                let plan = get_or_build_jump_plan(
+                    &file,
+                    &metas,
+                    orig_indices.as_deref(),
+                    &jump_plans,
+                    msg_idx,
+                )?;
+                let sub = &file.submessages()[file_idx];
+                let grid = &metas[msg_idx].grid;
+                decode_grib_ranges_arrow(
+                    file.submessage_bytes(file_idx),
+                    sub,
+                    grid,
+                    Some(plan),
+                    opts,
+                    &range_specs,
+                    c_dtype,
+                )
+            })
+            .map_err(|e| decode_err_to_py(py, e))?;
+        Ok(GribArrowArray::from_arrow_result(res))
     }
 
     #[pyo3(signature = (msg_indices, ranges, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=false))]
@@ -4696,6 +5233,385 @@ impl GribIndex {
         Ok(Some(list))
     }
 
+    fn grid_hash(&self, index: usize) -> PyResult<String> {
+        if index >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {index} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        Ok(self.metas[index].md5_grid_section.clone())
+    }
+
+    fn msg_offset(&self, index: usize) -> PyResult<usize> {
+        if index >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {index} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        Ok(self.metas[index].msg_offset)
+    }
+
+    #[pyo3(signature = (msg_idx, polygon, include_coords=true))]
+    fn plan_polygon_ranges<'py>(
+        &self,
+        py: Python<'py>,
+        msg_idx: usize,
+        polygon: Vec<(f64, f64)>,
+        include_coords: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if msg_idx >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {msg_idx} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let meta = &self.metas[msg_idx];
+        let grid = meta.grid.clone();
+        let plan = py
+            .detach(move || {
+                let poly = GeoPolygon::new(&polygon)?;
+                plan_polygon_ranges(&grid, &poly, include_coords)
+            })
+            .map_err(|e| decode_err_to_py(py, e))?;
+        polygon_plan_to_pydict(py, meta, plan, include_coords)
+    }
+
+    #[pyo3(signature = (msg_idx, lat_min, lat_max, lon_min, lon_max, include_coords=true))]
+    fn plan_bbox_ranges<'py>(
+        &self,
+        py: Python<'py>,
+        msg_idx: usize,
+        lat_min: f64,
+        lat_max: f64,
+        lon_min: f64,
+        lon_max: f64,
+        include_coords: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if msg_idx >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {msg_idx} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let meta = &self.metas[msg_idx];
+        let grid = meta.grid.clone();
+        let plan = py
+            .detach(move || {
+                plan_bbox_ranges(&grid, lat_min, lat_max, lon_min, lon_max, include_coords)
+            })
+            .map_err(|e| decode_err_to_py(py, e))?;
+        polygon_plan_to_pydict(py, meta, plan, include_coords)
+    }
+
+    fn nearest_point<'py>(
+        &self,
+        py: Python<'py>,
+        msg_idx: usize,
+        lat: f64,
+        lon: f64,
+    ) -> PyResult<(usize, f64, f64)> {
+        if msg_idx >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {msg_idx} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let grid = self.metas[msg_idx].grid.clone();
+        py.detach(move || nearest_point_index(&grid, lat, lon))
+            .map_err(|e| decode_err_to_py(py, e))
+    }
+
+    #[pyo3(signature = (msg_indices, per_msg_ranges, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=false, expected_grid_hash=None))]
+    fn decode_moving_windows<'py>(
+        &self,
+        py: Python<'py>,
+        msg_indices: Vec<usize>,
+        per_msg_ranges: Vec<Bound<'py, PyAny>>,
+        dtype: &str,
+        missing_value: f64,
+        apply_alternative_row_scan: bool,
+        expected_grid_hash: Option<&str>,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        if msg_indices.len() != per_msg_ranges.len() {
+            return Err(PyValueError::new_err(format!(
+                "msg_indices len ({}) must match per_msg_ranges len ({})",
+                msg_indices.len(),
+                per_msg_ranges.len()
+            )));
+        }
+        let mut parsed_ranges: Vec<Vec<RangeSpec>> = Vec::with_capacity(per_msg_ranges.len());
+        let mut row_offsets: Vec<usize> = Vec::with_capacity(msg_indices.len() + 1);
+        let mut lengths: Vec<i64> = Vec::with_capacity(msg_indices.len());
+        row_offsets.push(0);
+        let mut total_pts = 0usize;
+
+        for (pos, (&idx, r_obj)) in msg_indices.iter().zip(per_msg_ranges.iter()).enumerate() {
+            if idx >= self.metas.len() {
+                return Err(PyIndexError::new_err(format!(
+                    "submessage index {idx} out of range (len={})",
+                    self.metas.len()
+                )));
+            }
+            let mut rvec = extract_ranges(&r_obj)?;
+            coalesce_range_specs(&mut rvec);
+            let n_points = self.metas[idx].grid.number_of_points;
+            let mut row_pts = 0usize;
+            for r in &rvec {
+                let end = r
+                    .start
+                    .checked_add(r.len)
+                    .ok_or_else(|| PyValueError::new_err("range start + len overflow"))?;
+                if end > n_points {
+                    return Err(PyValueError::new_err(format!(
+                        "range [{}..{end}) exceeds grid numberOfPoints {n_points} at request {pos} (submessage {idx})",
+                        r.start
+                    )));
+                }
+                row_pts = row_pts
+                    .checked_add(r.len)
+                    .ok_or_else(|| PyValueError::new_err("window point count overflow"))?;
+            }
+            total_pts = total_pts.checked_add(row_pts).ok_or_else(|| {
+                PyValueError::new_err("total grouped decode point count overflow")
+            })?;
+            lengths
+                .push(i64::try_from(row_pts).map_err(|_| PyValueError::new_err("len overflow"))?);
+            row_offsets.push(total_pts);
+            parsed_ranges.push(rvec);
+        }
+
+        if let Some(expected) = expected_grid_hash {
+            validate_grid_hash(&self.metas, &msg_indices, expected)
+                .map_err(|e| decode_err_to_py(py, e))?;
+        }
+
+        let opts = DecodeOptions {
+            missing_value,
+            apply_alternative_row_scan,
+        };
+        let expected_owned = expected_grid_hash.map(str::to_string);
+        let file = Arc::clone(&self.file);
+        let metas = Arc::clone(&self.metas);
+        let orig_indices = self.orig_indices.as_ref().map(Arc::clone);
+        let jump_plans = Arc::clone(&self.jump_plans);
+        let len_arr = PyArray1::from_vec(py, lengths).into_any();
+
+        match dtype {
+            "float32" | "f32" => {
+                if total_pts == 0 {
+                    return Ok((PyArray1::<f32>::zeros(py, 0, false).into_any(), len_arr));
+                }
+                let arr = unsafe { PyArray1::<f32>::new(py, total_pts, false) };
+                let ptr = SendMutPtr(arr.data());
+                py.detach(move || {
+                    let _ = &ptr;
+                    let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
+                    decode_grouped_ranges_f32(
+                        &file,
+                        &metas,
+                        orig_indices.as_deref(),
+                        &jump_plans,
+                        &msg_indices,
+                        &parsed_ranges,
+                        opts,
+                        expected_owned.as_deref(),
+                        out_slice,
+                        &row_offsets,
+                    )
+                })
+                .map_err(|e| decode_err_to_py(py, e))?;
+                Ok((arr.into_any(), len_arr))
+            }
+            "float64" | "f64" => {
+                if total_pts == 0 {
+                    return Ok((PyArray1::<f64>::zeros(py, 0, false).into_any(), len_arr));
+                }
+                let arr = unsafe { PyArray1::<f64>::new(py, total_pts, false) };
+                let ptr = SendMutPtr(arr.data());
+                py.detach(move || {
+                    let _ = &ptr;
+                    let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
+                    decode_grouped_ranges_f64(
+                        &file,
+                        &metas,
+                        orig_indices.as_deref(),
+                        &jump_plans,
+                        &msg_indices,
+                        &parsed_ranges,
+                        opts,
+                        expected_owned.as_deref(),
+                        out_slice,
+                        &row_offsets,
+                    )
+                })
+                .map_err(|e| decode_err_to_py(py, e))?;
+                Ok((arr.into_any(), len_arr))
+            }
+            other => Err(PyValueError::new_err(format!(
+                "unsupported dtype '{other}', expected 'float32' or 'float64'"
+            ))),
+        }
+    }
+
+    #[pyo3(signature = (msg_indices, polygon, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=None, expected_grid_hash=None))]
+    fn extract_polygon_values<'py>(
+        &self,
+        py: Python<'py>,
+        msg_indices: Vec<usize>,
+        polygon: Vec<(f64, f64)>,
+        dtype: &str,
+        missing_value: f64,
+        apply_alternative_row_scan: Option<bool>,
+        expected_grid_hash: Option<&str>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if msg_indices.is_empty() {
+            return Err(PyValueError::new_err(
+                "extract_polygon_values requires at least one message index",
+            ));
+        }
+        for &idx in &msg_indices {
+            if idx >= self.metas.len() {
+                return Err(PyIndexError::new_err(format!(
+                    "submessage index {idx} out of range (len={})",
+                    self.metas.len()
+                )));
+            }
+        }
+        let first_hash = self.metas[msg_indices[0]].md5_grid_section.clone();
+        let guard_hash = expected_grid_hash.unwrap_or(&first_hash);
+        validate_grid_hash(&self.metas, &msg_indices, guard_hash)
+            .map_err(|e| decode_err_to_py(py, e))?;
+
+        let first_grid = self.metas[msg_indices[0]].grid.clone();
+        let alt_scan = apply_alternative_row_scan.unwrap_or_else(|| {
+            first_grid.pl.is_none()
+                && first_grid.ni.is_some()
+                && first_grid.nj.is_some()
+                && first_grid.alternative_row_scanning
+        });
+
+        let plan = py
+            .detach(move || {
+                let poly = GeoPolygon::new(&polygon)?;
+                plan_polygon_ranges(&first_grid, &poly, true)
+            })
+            .map_err(|e| decode_err_to_py(py, e))?;
+
+        let rows = msg_indices.len();
+        let total_pts = plan.total_points;
+        let opts = DecodeOptions {
+            missing_value,
+            apply_alternative_row_scan: alt_scan,
+        };
+        let file = Arc::clone(&self.file);
+        let metas = Arc::clone(&self.metas);
+        let orig_indices = self.orig_indices.as_ref().map(Arc::clone);
+        let jump_plans = Arc::clone(&self.jump_plans);
+        let ranges = plan.ranges.clone();
+
+        let values_any: Bound<'py, PyAny> = match dtype {
+            "float32" | "f32" => {
+                if total_pts == 0 {
+                    PyArray2::<f32>::zeros(py, [rows, 0], false).into_any()
+                } else {
+                    let len = rows
+                        .checked_mul(total_pts)
+                        .ok_or_else(|| PyValueError::new_err("polygon decode buffer overflow"))?;
+                    let arr = unsafe { PyArray2::<f32>::new(py, [rows, total_pts], false) };
+                    let ptr = SendMutPtr(arr.data());
+                    py.detach(move || -> Result<(), DecodeError> {
+                        let _ = &ptr;
+                        let subs = file.submessages();
+                        let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
+                        out_slice
+                            .par_chunks_exact_mut(total_pts)
+                            .zip(msg_indices.par_iter())
+                            .try_for_each(|(chunk, &idx)| {
+                                let file_idx = map_orig_idx(orig_indices.as_deref(), idx);
+                                let jplan = get_or_build_jump_plan(
+                                    &file,
+                                    &metas,
+                                    orig_indices.as_deref(),
+                                    &jump_plans,
+                                    idx,
+                                )?;
+                                let mut os = OutputSlice::F32(chunk);
+                                decode_grib_ranges(
+                                    file.submessage_bytes(file_idx),
+                                    &subs[file_idx],
+                                    &metas[idx].grid,
+                                    Some(jplan),
+                                    opts,
+                                    &ranges,
+                                    &mut os,
+                                )
+                            })
+                    })
+                    .map_err(|e| decode_err_to_py(py, e))?;
+                    arr.into_any()
+                }
+            }
+            "float64" | "f64" => {
+                if total_pts == 0 {
+                    PyArray2::<f64>::zeros(py, [rows, 0], false).into_any()
+                } else {
+                    let len = rows
+                        .checked_mul(total_pts)
+                        .ok_or_else(|| PyValueError::new_err("polygon decode buffer overflow"))?;
+                    let arr = unsafe { PyArray2::<f64>::new(py, [rows, total_pts], false) };
+                    let ptr = SendMutPtr(arr.data());
+                    py.detach(move || -> Result<(), DecodeError> {
+                        let _ = &ptr;
+                        let subs = file.submessages();
+                        let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
+                        out_slice
+                            .par_chunks_exact_mut(total_pts)
+                            .zip(msg_indices.par_iter())
+                            .try_for_each(|(chunk, &idx)| {
+                                let file_idx = map_orig_idx(orig_indices.as_deref(), idx);
+                                let jplan = get_or_build_jump_plan(
+                                    &file,
+                                    &metas,
+                                    orig_indices.as_deref(),
+                                    &jump_plans,
+                                    idx,
+                                )?;
+                                let mut os = OutputSlice::F64(chunk);
+                                decode_grib_ranges(
+                                    file.submessage_bytes(file_idx),
+                                    &subs[file_idx],
+                                    &metas[idx].grid,
+                                    Some(jplan),
+                                    opts,
+                                    &ranges,
+                                    &mut os,
+                                )
+                            })
+                    })
+                    .map_err(|e| decode_err_to_py(py, e))?;
+                    arr.into_any()
+                }
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported dtype '{other}', expected 'float32' or 'float64'"
+                )));
+            }
+        };
+
+        let out = PyDict::new(py);
+        out.set_item("values", values_any)?;
+        out.set_item("latitudes", PyArray1::from_vec(py, plan.latitudes))?;
+        out.set_item("longitudes", PyArray1::from_vec(py, plan.longitudes))?;
+        let ranges_list = PyList::new(py, plan.ranges.iter().map(|r| (r.start, r.len)))?;
+        out.set_item("ranges", ranges_list)?;
+        out.set_item("total_points", total_pts)?;
+        out.set_item("md5GridSection", first_hash)?;
+        Ok(out)
+    }
+
     fn raw_message_bytes<'py>(
         &self,
         py: Python<'py>,
@@ -4789,6 +5705,154 @@ impl GribIndex {
             index,
             filter_by_keys,
         )
+    }
+
+    fn jump_info(&self, py: Python<'_>, msg_idx: usize) -> PyResult<Option<PyJumpInfo>> {
+        if msg_idx >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {msg_idx} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let file_idx = self.resolve_file_idx(msg_idx);
+        let sub = &self.file.submessages()[file_idx];
+        let grid = &self.metas[msg_idx].grid;
+        let mut ji =
+            JumpInfo::from_submessage(self.file.submessage_bytes(file_idx), sub, grid, msg_idx)
+                .map_err(|e| decode_err_to_py(py, e))?;
+        if let Some(ref mut info) = ji {
+            info.msg_offset = self.file.logical_msg_offset(file_idx) as u64;
+        }
+        Ok(ji.map(|inner| PyJumpInfo { inner }))
+    }
+
+    fn build_jump_infos(&self, py: Python<'_>) -> PyResult<Vec<PyJumpInfo>> {
+        let mut out = Vec::new();
+        for msg_idx in 0..self.metas.len() {
+            if let Some(ji) = self.jump_info(py, msg_idx)? {
+                out.push(ji);
+            }
+        }
+        Ok(out)
+    }
+
+    #[pyo3(signature = (msg_idx, ranges, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=false, jump_info=None))]
+    fn decode_ranges_with_stats<'py>(
+        &self,
+        py: Python<'py>,
+        msg_idx: usize,
+        ranges: &Bound<'py, PyAny>,
+        dtype: &str,
+        missing_value: f64,
+        apply_alternative_row_scan: bool,
+        jump_info: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<(Bound<'py, PyAny>, PyJumpStats)> {
+        if msg_idx >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {msg_idx} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let range_specs = extract_ranges(ranges)?;
+        let total_pts = range_specs
+            .iter()
+            .try_fold(0usize, |acc, r| acc.checked_add(r.len))
+            .ok_or_else(|| PyValueError::new_err("total requested point count overflow"))?;
+        let n_points = self.metas[msg_idx].grid.number_of_points;
+        for r in &range_specs {
+            let end = r
+                .start
+                .checked_add(r.len)
+                .ok_or_else(|| PyValueError::new_err("range start + len overflow"))?;
+            if end > n_points {
+                return Err(PyValueError::new_err(format!(
+                    "range [{}..{end}) exceeds grid numberOfPoints {n_points}",
+                    r.start
+                )));
+            }
+        }
+        let parsed_ji = jump_info.map(extract_jump_info).transpose()?;
+        let opts = DecodeOptions {
+            missing_value,
+            apply_alternative_row_scan,
+        };
+        let file = Arc::clone(&self.file);
+        let file_idx = self.resolve_file_idx(msg_idx);
+        let sub = &file.submessages()[file_idx];
+        let msg_offset = sub.msg_offset as u64;
+        let sub_idx = sub.sub_index;
+
+        match dtype {
+            "float32" | "f32" => {
+                if total_pts == 0 {
+                    let arr = PyArray1::<f32>::zeros(py, 0, false).into_any();
+                    let stats = PyJumpStats {
+                        bytes_read: 0,
+                        message_bytes: sub.msg_len as u64,
+                        ranges_before: 0,
+                        ranges_after: 0,
+                        strategy: "empty".to_string(),
+                    };
+                    return Ok((arr, stats));
+                }
+                let arr = unsafe { PyArray1::<f32>::new(py, total_pts, false) };
+                let ptr = SendMutPtr(arr.data());
+                let stats = py
+                    .detach(move || {
+                        let _ = &ptr;
+                        let data = file.submessage_bytes(file_idx);
+                        let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
+                        let mut os = OutputSlice::F32(out_slice);
+                        jump_decode_from_source(
+                            data,
+                            msg_offset,
+                            sub_idx,
+                            opts,
+                            parsed_ji.as_ref(),
+                            &range_specs,
+                            &mut os,
+                        )
+                    })
+                    .map_err(|e| decode_err_to_py(py, e))?;
+                Ok((arr.into_any(), PyJumpStats::from(stats)))
+            }
+            "float64" | "f64" => {
+                if total_pts == 0 {
+                    let arr = PyArray1::<f64>::zeros(py, 0, false).into_any();
+                    let stats = PyJumpStats {
+                        bytes_read: 0,
+                        message_bytes: sub.msg_len as u64,
+                        ranges_before: 0,
+                        ranges_after: 0,
+                        strategy: "empty".to_string(),
+                    };
+                    return Ok((arr, stats));
+                }
+                let arr = unsafe { PyArray1::<f64>::new(py, total_pts, false) };
+                let ptr = SendMutPtr(arr.data());
+                let stats = py
+                    .detach(move || {
+                        let _ = &ptr;
+                        let data = file.submessage_bytes(file_idx);
+                        let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
+                        let mut os = OutputSlice::F64(out_slice);
+                        jump_decode_from_source(
+                            data,
+                            msg_offset,
+                            sub_idx,
+                            opts,
+                            parsed_ji.as_ref(),
+                            &range_specs,
+                            &mut os,
+                        )
+                    })
+                    .map_err(|e| decode_err_to_py(py, e))?;
+                Ok((arr.into_any(), PyJumpStats::from(stats)))
+            }
+            other => Err(PyValueError::new_err(format!(
+                "unsupported dtype '{other}', expected 'float32' or 'float64'"
+            ))),
+        }
     }
 }
 
@@ -5061,16 +6125,14 @@ fn vertical_coords_to_pydict<'py>(
         if metas.is_empty() {
             return Err(PyValueError::new_err("GribIndex contains no submessages"));
         }
-        let mut filter_specs: Vec<(KeySpec, Vec<FilterScalar>)> = Vec::new();
+        let mut filter_specs: Vec<(KeySpec, Vec<FilterScalarValue>)> = Vec::new();
         if let Some(fbk) = filter_by_keys.as_ref() {
             for (k_obj, v_obj) in fbk.iter() {
                 let k_str = k_obj.extract::<String>()?;
                 let spec = compile_key_spec(&k_str).ok_or_else(|| {
                     PyValueError::new_err(format!("unsupported filter key '{k_str}'"))
                 })?;
-                let choices = parse_filter_choices(&v_obj).ok_or_else(|| {
-                    PyValueError::new_err(format!("unsupported filter value for key '{k_str}'"))
-                })?;
+                let choices = parse_filter_choices_for_key(&k_str, &v_obj)?;
                 filter_specs.push((spec, choices));
             }
         }
@@ -5079,8 +6141,7 @@ fn vertical_coords_to_pydict<'py>(
             let file_idx = map_orig_idx(orig_indices, i);
             let mut ok = true;
             for (spec, choices) in &filter_specs {
-                let val = eval_key(meta, *spec, Some((file, file_idx)));
-                if !choices.iter().any(|c| matches_filter(&val, c)) {
+                if !matches_key_spec_choices(meta, *spec, Some((file, file_idx)), choices) {
                     ok = false;
                     break;
                 }
@@ -5536,6 +6597,27 @@ fn parse_packing_spec(
                 decimal_scale_factor,
                 sub_trunc,
                 laplacian_bits,
+            })
+        }
+        "spectral_ieee" | "5.50000" => {
+            let unpacked_prec = match meta {
+                Some(d) => dict_opt_u8(d, &["unpackedSubsetPrecision", "unpackedPrecision"])?,
+                None => None,
+            }
+            .unwrap_or_else(|| {
+                if precision == 2 || (precision == 1 && bits_per_value == 64) {
+                    2
+                } else {
+                    precision
+                }
+            });
+            if !matches!(unpacked_prec, 1 | 2) {
+                return Err(PyValueError::new_err(format!(
+                    "spectral_ieee unpackedSubsetPrecision={unpacked_prec} must be 1 (32-bit) or 2 (64-bit)"
+                )));
+            }
+            Ok(PackingSpec::SpectralIeee {
+                precision: unpacked_prec,
             })
         }
         "bifourier_complex" => {
@@ -8290,9 +9372,86 @@ fn grib1_type_of_level_to_code(tol: &str) -> Option<u8> {
     }
 }
 
-fn parse_grib1_packing(packing: &str, meta: Option<&Bound<'_, PyDict>>) -> PyResult<Grib1Packing> {
+fn parse_grib1_packing(
+    packing: &str,
+    precision: u8,
+    bits_per_value: Option<u8>,
+    meta: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Grib1Packing> {
     match packing {
         "simple" | "grid_simple" => Ok(Grib1Packing::Simple),
+        "ieee" | "grid_ieee" => {
+            let eff_prec = match meta {
+                Some(d) => dict_opt_u8(d, &["precision"])?,
+                None => None,
+            }
+            .unwrap_or_else(|| {
+                if precision == 2 || (precision == 1 && bits_per_value == Some(64)) {
+                    2
+                } else {
+                    precision
+                }
+            });
+            if !matches!(eff_prec, 1 | 2) {
+                return Err(PyValueError::new_err(format!(
+                    "GRIB1 grid_ieee precision={eff_prec} must be 1 (32-bit) or 2 (64-bit)"
+                )));
+            }
+            Ok(Grib1Packing::Ieee {
+                precision: eff_prec,
+            })
+        }
+        "second_order"
+        | "grid_second_order"
+        | "grid_second_order_no_SPD"
+        | "second_order_no_SPD"
+        | "grid_second_order_SPD1"
+        | "second_order_SPD1"
+        | "grid_second_order_SPD2"
+        | "second_order_SPD2"
+        | "grid_second_order_SPD3"
+        | "second_order_SPD3"
+        | "grid_second_order_boustrophedonic"
+        | "second_order_boustrophedonic"
+        | "grid_second_order_no_boustrophedonic"
+        | "second_order_no_boustrophedonic" => {
+            let default_spd = match packing {
+                "grid_second_order_no_SPD" | "second_order_no_SPD" => 0,
+                "grid_second_order_SPD1" | "second_order_SPD1" => 1,
+                "grid_second_order_SPD3" | "second_order_SPD3" => 3,
+                _ => 2,
+            };
+            let spatial_diff_order = match meta {
+                Some(d) => dict_opt_u8(
+                    d,
+                    &[
+                        "orderOfSpatialDifferencing",
+                        "orderOfSPD",
+                        "spatialDiffOrder",
+                    ],
+                )?,
+                None => None,
+            }
+            .unwrap_or(default_spd);
+            if spatial_diff_order > 3 {
+                return Err(PyValueError::new_err(format!(
+                    "GRIB1 second-order spatial_diff_order={spatial_diff_order} must be in 0..=3"
+                )));
+            }
+            let default_boustro = matches!(
+                packing,
+                "grid_second_order_boustrophedonic" | "second_order_boustrophedonic"
+            );
+            let boustrophedonic = match meta {
+                Some(d) => dict_opt_bool(d, &["boustrophedonicOrdering", "boustrophedonic"])?,
+                None => None,
+            }
+            .unwrap_or(default_boustro);
+            Ok(Grib1Packing::SecondOrder {
+                spatial_diff_order,
+                boustrophedonic,
+            })
+        }
         "spectral_simple" => Ok(Grib1Packing::SpectralSimple),
         "spectral_complex" => {
             let sub_trunc = match meta {
@@ -8309,7 +9468,7 @@ fn parse_grib1_packing(packing: &str, meta: Option<&Bound<'_, PyDict>>) -> PyRes
             })
         }
         other => Err(PyValueError::new_err(format!(
-            "unsupported GRIB1 packing '{other}', expected 'simple', 'grid_simple', 'spectral_simple', or 'spectral_complex'"
+            "unsupported GRIB1 packing '{other}', expected 'simple', 'grid_simple', 'grid_ieee', 'grid_second_order', 'spectral_simple', or 'spectral_complex'"
         ))),
     }
 }
@@ -8850,7 +10009,7 @@ fn extract_bytes_slice<'py>(
 #[pyfunction]
 #[pyo3(
     name = "encode_grib2_message",
-    signature = (values, meta=None, packing=None, bits_per_value=None, decimal_scale_factor=None, precision=1, template=None, definitions_path=None, edition=2, sub_index=0, key_overrides=None)
+    signature = (values, meta=None, packing=None, bits_per_value=None, decimal_scale_factor=None, precision=1, template=None, definitions_path=None, edition=2, sub_index=0, key_overrides=None, capture_jump_info=false)
 )]
 #[allow(clippy::too_many_arguments)]
 fn encode_grib2_message_py<'py>(
@@ -8866,7 +10025,8 @@ fn encode_grib2_message_py<'py>(
     edition: u8,
     sub_index: usize,
     key_overrides: Option<Bound<'py, PyDict>>,
-) -> PyResult<Bound<'py, PyBytes>> {
+    capture_jump_info: bool,
+) -> PyResult<Py<PyAny>> {
     if !matches!(edition, 1 | 2) {
         return Err(PyValueError::new_err(format!(
             "unsupported GRIB edition {edition}, expected 1 or 2"
@@ -8887,7 +10047,12 @@ fn encode_grib2_message_py<'py>(
                     decimal_scale_factor,
                 },
                 Some(pack_name) => Grib1TemplatePacking::Explicit {
-                    packing: parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+                    packing: parse_grib1_packing(
+                        pack_name,
+                        precision,
+                        bits_per_value,
+                        eff_meta.as_ref(),
+                    )?,
                     bits_per_value: bits_per_value.unwrap_or(16),
                     decimal_scale_factor: decimal_scale_factor.unwrap_or(0),
                 },
@@ -8907,7 +10072,9 @@ fn encode_grib2_message_py<'py>(
             let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
             let spec = parse_grib1_encode_spec(eff_meta.as_ref(), send_vals.len(), reg)?;
             let g1_packing = match packing {
-                Some(pack_name) => parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+                Some(pack_name) => {
+                    parse_grib1_packing(pack_name, precision, bits_per_value, eff_meta.as_ref())?
+                }
                 None => match &spec.grid {
                     GridSpec::SphericalHarmonics { .. } => Grib1Packing::SpectralSimple,
                     _ => Grib1Packing::Simple,
@@ -8927,10 +10094,14 @@ fn encode_grib2_message_py<'py>(
             .map_err(encode_err_to_py)?
         };
         drop(owners);
-        return Ok(PyBytes::new(py, &bytes));
+        let py_bytes = PyBytes::new(py, &bytes);
+        if capture_jump_info {
+            return Ok(PyTuple::new(py, [py_bytes.into_any(), py.None().into_bound(py)])?.into());
+        }
+        return Ok(py_bytes.into_any().unbind());
     }
 
-    let bytes = if let Some(tmpl_obj) = template {
+    let (bytes, jump_info) = if let Some(tmpl_obj) = template {
         let send_tmpl = extract_bytes_slice(tmpl_obj, &mut owners)?;
         let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
         let tpl_packing = match packing {
@@ -8954,12 +10125,13 @@ fn encode_grib2_message_py<'py>(
             reg,
         )?;
         py.detach(move || unsafe {
-            encode_from_template_with_options(
+            encode_from_template_with_options_and_jump_info(
                 send_tmpl.as_slice(),
                 send_vals.as_input_values(),
                 &overrides,
                 tpl_packing,
                 sub_index,
+                capture_jump_info,
             )
         })
         .map_err(encode_err_to_py)?
@@ -8975,18 +10147,32 @@ fn encode_grib2_message_py<'py>(
         )?;
         let spec = parse_grib2_encode_spec(eff_meta.as_ref(), send_vals.len(), reg)?;
         py.detach(move || unsafe {
-            encode_grib2_message(send_vals.as_input_values(), &spec, pack_spec)
+            encode_grib2_message_with_jump_info(
+                send_vals.as_input_values(),
+                &spec,
+                pack_spec,
+                capture_jump_info,
+            )
         })
         .map_err(encode_err_to_py)?
     };
     drop(owners);
-    Ok(PyBytes::new(py, &bytes))
+    let py_bytes = PyBytes::new(py, &bytes);
+    if capture_jump_info {
+        let ji_obj = match jump_info {
+            Some(inner) => Py::new(py, PyJumpInfo { inner })?.into_any(),
+            None => py.None(),
+        };
+        Ok(PyTuple::new(py, [py_bytes.into_any().unbind(), ji_obj])?.into())
+    } else {
+        Ok(py_bytes.into_any().unbind())
+    }
 }
 
 #[pyfunction]
 #[pyo3(
     name = "encode_grib1_message",
-    signature = (values, meta=None, bits_per_value=None, decimal_scale_factor=None, definitions_path=None, *, packing=None, template=None, key_overrides=None)
+    signature = (values, meta=None, bits_per_value=None, decimal_scale_factor=None, definitions_path=None, *, packing=None, template=None, key_overrides=None, precision=1)
 )]
 #[allow(clippy::too_many_arguments)]
 fn encode_grib1_message_py<'py>(
@@ -8999,6 +10185,7 @@ fn encode_grib1_message_py<'py>(
     packing: Option<&str>,
     template: Option<&Bound<'py, PyAny>>,
     key_overrides: Option<Bound<'py, PyDict>>,
+    precision: u8,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let mut owners: Vec<Py<PyAny>> = Vec::with_capacity(2);
     let send_vals = extract_input_values(values, &mut owners)?;
@@ -9014,7 +10201,12 @@ fn encode_grib1_message_py<'py>(
                 decimal_scale_factor,
             },
             Some(pack_name) => Grib1TemplatePacking::Explicit {
-                packing: parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+                packing: parse_grib1_packing(
+                    pack_name,
+                    precision,
+                    bits_per_value,
+                    eff_meta.as_ref(),
+                )?,
                 bits_per_value: bits_per_value.unwrap_or(16),
                 decimal_scale_factor: decimal_scale_factor.unwrap_or(0),
             },
@@ -9033,7 +10225,9 @@ fn encode_grib1_message_py<'py>(
         let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
         let spec = parse_grib1_encode_spec(eff_meta.as_ref(), send_vals.len(), reg)?;
         let g1_packing = match packing {
-            Some(pack_name) => parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+            Some(pack_name) => {
+                parse_grib1_packing(pack_name, precision, bits_per_value, eff_meta.as_ref())?
+            }
             None => match &spec.grid {
                 GridSpec::SphericalHarmonics { .. } => Grib1Packing::SpectralSimple,
                 _ => Grib1Packing::Simple,
@@ -9110,7 +10304,8 @@ enum OwnedGrib1Job {
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, messages, mode="wb", definitions_path=None, bundle_submessages=false, edition=2, key_overrides=None))]
+#[pyo3(signature = (path, messages, mode="wb", definitions_path=None, bundle_submessages=false, edition=2, key_overrides=None, return_jump_info=false))]
+#[allow(clippy::too_many_arguments)]
 fn write_grib2_messages<'py>(
     py: Python<'py>,
     path: PathBuf,
@@ -9120,7 +10315,8 @@ fn write_grib2_messages<'py>(
     bundle_submessages: bool,
     edition: u8,
     key_overrides: Option<Bound<'py, PyDict>>,
-) -> PyResult<usize> {
+    return_jump_info: bool,
+) -> PyResult<Py<PyAny>> {
     if !matches!(edition, 1 | 2) {
         return Err(PyValueError::new_err(format!(
             "unsupported GRIB edition {edition}, expected 1 or 2"
@@ -9233,7 +10429,12 @@ fn write_grib2_messages<'py>(
                         decimal_scale_factor: dec_opt,
                     },
                     Some(pack_name) => Grib1TemplatePacking::Explicit {
-                        packing: parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+                        packing: parse_grib1_packing(
+                            pack_name,
+                            precision,
+                            bpv_opt,
+                            eff_meta.as_ref(),
+                        )?,
                         bits_per_value: bpv_opt.unwrap_or(16),
                         decimal_scale_factor: dec_opt.unwrap_or(0),
                     },
@@ -9250,7 +10451,9 @@ fn write_grib2_messages<'py>(
                 let eff_meta = merge_pydicts(py, meta_dict.as_ref(), merged_ko.as_ref())?;
                 let spec = parse_grib1_encode_spec(eff_meta.as_ref(), values.len(), reg)?;
                 let g1_packing = match packing_opt.as_deref() {
-                    Some(pack_name) => parse_grib1_packing(pack_name, eff_meta.as_ref())?,
+                    Some(pack_name) => {
+                        parse_grib1_packing(pack_name, precision, bpv_opt, eff_meta.as_ref())?
+                    }
                     None => match &spec.grid {
                         GridSpec::SphericalHarmonics { .. } => Grib1Packing::SpectralSimple,
                         _ => Grib1Packing::Simple,
@@ -9316,8 +10519,8 @@ fn write_grib2_messages<'py>(
     }
 
     let path_display = path.display().to_string();
-    let total_bytes = py
-        .detach(move || -> Result<usize, EncodeError> {
+    let (total_bytes, captured_jump_infos) = py
+        .detach(move || -> Result<(usize, Vec<JumpInfo>), EncodeError> {
             let file = OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -9328,7 +10531,13 @@ fn write_grib2_messages<'py>(
                     path: path_display.clone(),
                     source,
                 })?;
+            let base_offset = if append {
+                file.metadata().map(|m| m.len()).unwrap_or(0)
+            } else {
+                0
+            };
             let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+            let mut jump_infos: Vec<JumpInfo> = Vec::new();
             let written = if edition == 1 {
                 let run_one = |job: &OwnedGrib1Job| -> Result<Vec<u8>, EncodeError> {
                     match job {
@@ -9407,7 +10616,36 @@ fn write_grib2_messages<'py>(
                     .collect();
                 if bundle_submessages {
                     let encoded = encode_grib2_batch(&jobs)?;
-                    bundle_grib2_messages_to_writer(&encoded, &mut writer, &path_display)?
+                    let w = bundle_grib2_messages_to_writer(&encoded, &mut writer, &path_display)?;
+                    if return_jump_info {
+                        if let Ok(bundled) = gribx_core::bundle_grib2_messages_slices(
+                            &encoded.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+                        ) {
+                            let gf = GribFile::from_bytes(bundled);
+                            let metas = gf.resolve_all_meta(Registry::global(), false, false);
+                            for (si, (sub, meta)) in
+                                gf.submessages().iter().zip(metas.iter()).enumerate()
+                            {
+                                if let Ok(Some(mut ji)) =
+                                    JumpInfo::from_submessage(gf.as_bytes(), sub, &meta.grid, si)
+                                {
+                                    ji.msg_offset = base_offset;
+                                    jump_infos.push(ji);
+                                }
+                            }
+                        }
+                    }
+                    w
+                } else if return_jump_info {
+                    let (w, captured) = encode_and_write_grib2_wavefront_with_jump_info(
+                        &jobs,
+                        &mut writer,
+                        DEFAULT_WRITE_WAVEFRONT_BYTES,
+                        base_offset,
+                        &path_display,
+                    )?;
+                    jump_infos = captured;
+                    w
                 } else {
                     encode_and_write_grib2_wavefront(
                         &jobs,
@@ -9421,12 +10659,24 @@ fn write_grib2_messages<'py>(
                 path: path_display.clone(),
                 source,
             })?;
-            Ok(written)
+            Ok((written, jump_infos))
         })
         .map_err(encode_err_to_py)?;
 
     drop(owners);
-    Ok(total_bytes)
+    if return_jump_info {
+        let list = PyList::empty(py);
+        for inner in captured_jump_infos {
+            list.append(Py::new(py, PyJumpInfo { inner })?)?;
+        }
+        Ok(PyTuple::new(
+            py,
+            [total_bytes.into_pyobject(py)?.into_any(), list.into_any()],
+        )?
+        .into())
+    } else {
+        Ok(total_bytes.into_pyobject(py)?.into_any().unbind())
+    }
 }
 
 #[inline]
@@ -9653,13 +10903,105 @@ fn scan_prefix_submessage(prefix: &[u8]) -> PyResult<(SubmessageRef, usize, usiz
 }
 
 #[pyfunction]
-#[pyo3(signature = (prefix_bytes, prefer_local=false, definitions_path=None, include_coords=true))]
+fn probe_prefix_needed_bytes(prefix_bytes: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
+    let mut owners = Vec::with_capacity(1);
+    let send_prefix = extract_bytes_slice(prefix_bytes, &mut owners)?;
+    let prefix = unsafe { send_prefix.as_slice() };
+    if prefix.len() < 8 || &prefix[0..4] != b"GRIB" {
+        return Ok(None);
+    }
+    let edition = prefix[7];
+    let needed = match edition {
+        1 => {
+            let raw_tlen = be_u24(&prefix[4..7]);
+            let mut cursor = 8usize;
+            if cursor + 8 > prefix.len() {
+                return Ok(None);
+            }
+            let sec1_len = be_u24(&prefix[cursor..cursor + 3]);
+            if sec1_len < 28 || cursor + sec1_len > prefix.len() {
+                return Ok(None);
+            }
+            let flags = prefix[cursor + 7];
+            let has_sec2 = (flags & 0x80) != 0;
+            let has_sec3 = (flags & 0x40) != 0;
+            cursor += sec1_len;
+            if has_sec2 {
+                if cursor + 3 > prefix.len() {
+                    return Ok(None);
+                }
+                let sec2_len = be_u24(&prefix[cursor..cursor + 3]);
+                if sec2_len < 6 {
+                    return Ok(None);
+                }
+                if cursor + sec2_len > prefix.len() {
+                    return Ok(Some(
+                        (cursor + sec2_len + 12).min(raw_tlen.max(cursor + sec2_len)),
+                    ));
+                }
+                cursor += sec2_len;
+            }
+            if has_sec3 {
+                if cursor + 3 > prefix.len() {
+                    return Ok(None);
+                }
+                let sec3_len = be_u24(&prefix[cursor..cursor + 3]);
+                if sec3_len < 6 {
+                    return Ok(None);
+                }
+                if cursor + sec3_len > prefix.len() {
+                    return Ok(Some(cursor + sec3_len + 12));
+                }
+                cursor += sec3_len;
+            }
+            if cursor + 12 > prefix.len() {
+                return Ok(Some(cursor + 12));
+            }
+            None
+        }
+        2 => {
+            if prefix.len() < 16 {
+                return Ok(None);
+            }
+            let total_len = be_u64(&prefix[8..16]);
+            let mut cursor = 16usize;
+            while cursor + 5 <= prefix.len() {
+                if &prefix[cursor..cursor + 4] == b"7777" {
+                    return Ok(None);
+                }
+                let sec_len = be_u32(&prefix[cursor..cursor + 4]);
+                let sec_num = prefix[cursor + 4];
+                if sec_num == 7 {
+                    return Ok(None);
+                }
+                if sec_len < 5 {
+                    return Ok(None);
+                }
+                if cursor + sec_len > prefix.len() {
+                    if sec_num == 6 && cursor + 6 <= prefix.len() && prefix[cursor + 5] != 0 {
+                        return Ok(Some((cursor + sec_len + 5).min(total_len)));
+                    }
+                    return Ok(Some((cursor + sec_len + 5).min(total_len)));
+                }
+                cursor += sec_len;
+            }
+            None
+        }
+        _ => None,
+    };
+    drop(owners);
+    Ok(needed)
+}
+
+#[pyfunction]
+#[pyo3(signature = (prefix_bytes, prefer_local=false, definitions_path=None, include_coords=true, has_jump_info=false))]
 fn inspect_grib_prefix<'py>(
     py: Python<'py>,
     prefix_bytes: &Bound<'py, PyAny>,
     prefer_local: bool,
     definitions_path: Option<Vec<String>>,
     include_coords: bool,
+    has_jump_info: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mut owners = Vec::with_capacity(1);
     let send_prefix = extract_bytes_slice(prefix_bytes, &mut owners)?;
@@ -9668,9 +11010,19 @@ fn inspect_grib_prefix<'py>(
     let (sub, data_sec_offset, msg_len) = scan_prefix_submessage(prefix_slice)?;
     let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
     let meta = extract_submessage_meta(prefix_slice, &sub, reg, prefer_local, false);
-    let can_slice_bytes = plan_submessage_byte_ranges(prefix_slice, &sub, &meta.grid, &[])
+    let can_slice_fixed = plan_submessage_byte_ranges(prefix_slice, &sub, &meta.grid, &[])
         .map(|opt| opt.is_some())
         .unwrap_or(false);
+    let can_slice_jump_info = has_jump_info
+        && sub.edition == 2
+        && !meta.grid.grid_type.ends_with("sh")
+        && !meta.grid.grid_type.contains("spectral")
+        && sub.sections[5]
+            .map(|s| s.slice(prefix_slice))
+            .is_some_and(|s5| {
+                s5.len() >= 11 && matches!(u16::from_be_bytes([s5[9], s5[10]]), 2 | 3 | 42)
+            });
+    let can_slice_bytes = can_slice_fixed || can_slice_jump_info;
 
     let out = PyDict::new(py);
     out.set_item("meta", submessage_meta_to_pydict(py, &meta, None)?)?;
@@ -9691,22 +11043,61 @@ fn inspect_grib_prefix<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (prefix_bytes, ranges, apply_alternative_row_scan=false))]
+#[pyo3(signature = (prefix_bytes, ranges, apply_alternative_row_scan=false, jump_info=None, max_gap_bytes=65536, max_chunk_bytes=8_388_608))]
 fn plan_prefix_byte_ranges<'py>(
     py: Python<'py>,
     prefix_bytes: &Bound<'py, PyAny>,
     ranges: &Bound<'py, PyAny>,
     apply_alternative_row_scan: bool,
+    jump_info: Option<&Bound<'py, PyAny>>,
+    max_gap_bytes: u64,
+    max_chunk_bytes: u64,
 ) -> PyResult<Option<Bound<'py, PyList>>> {
     let mut owners = Vec::with_capacity(1);
     let send_prefix = extract_bytes_slice(prefix_bytes, &mut owners)?;
     let range_specs = extract_ranges(ranges)?;
+    let parsed_ji = jump_info.map(extract_jump_info).transpose()?;
     let prefix_slice = unsafe { send_prefix.as_slice() };
     let (sub, data_sec_offset, _) = scan_prefix_submessage(prefix_slice)?;
     let grid = extract_submessage_grid(prefix_slice, &sub);
     let phys_ranges = logical_to_physical_ranges(&range_specs, &grid, apply_alternative_row_scan);
-    let planned = plan_submessage_byte_ranges(prefix_slice, &sub, &grid, &phys_ranges)
-        .map_err(|e| decode_err_to_py(py, e))?;
+    let planned = if let Some(ref ji) = parsed_ji {
+        let fixed = plan_submessage_byte_ranges(prefix_slice, &sub, &grid, &phys_ranges)
+            .map_err(|e| decode_err_to_py(py, e))?;
+        if fixed.is_some() {
+            fixed
+        } else {
+            let bmp = if sub.edition == 1 {
+                grib1_bitmap(
+                    sub.sections[3].map(|s| s.slice(prefix_slice)),
+                    sub.msg_offset,
+                    sub.msg_len,
+                    sub.sub_index,
+                )
+            } else {
+                grib2_bitmap(
+                    sub.sections[6].map(|s| s.slice(prefix_slice)),
+                    sub.msg_offset,
+                    sub.msg_len,
+                    sub.sub_index,
+                )
+            }
+            .map_err(|e| decode_err_to_py(py, e))?;
+            Some(
+                ji.plan_byte_ranges(
+                    bmp.as_ref(),
+                    grid.number_of_points,
+                    &phys_ranges,
+                    max_gap_bytes,
+                    max_chunk_bytes,
+                )
+                .map_err(|e| decode_err_to_py(py, e))?,
+            )
+        }
+    } else {
+        plan_submessage_byte_ranges(prefix_slice, &sub, &grid, &phys_ranges)
+            .map_err(|e| decode_err_to_py(py, e))?
+    };
     let Some(byte_ranges) = planned else {
         drop(owners);
         return Ok(None);
@@ -9763,7 +11154,8 @@ fn extract_byte_range_item(obj: &Bound<'_, PyAny>) -> PyResult<SubmessageByteRan
 }
 
 #[pyfunction]
-#[pyo3(signature = (prefix_bytes, slices, ranges, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=false))]
+#[pyo3(signature = (prefix_bytes, slices, ranges, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=false, jump_info=None))]
+#[allow(clippy::too_many_arguments)]
 fn decode_sliced_payload<'py>(
     py: Python<'py>,
     prefix_bytes: &Bound<'py, PyAny>,
@@ -9772,10 +11164,12 @@ fn decode_sliced_payload<'py>(
     dtype: &str,
     missing_value: f64,
     apply_alternative_row_scan: bool,
+    jump_info: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let mut owners = Vec::new();
     let send_prefix = extract_bytes_slice(prefix_bytes, &mut owners)?;
     let range_specs = extract_ranges(ranges)?;
+    let parsed_ji = jump_info.map(extract_jump_info).transpose()?;
 
     let mut owned_slices: Vec<(SubmessageByteRange, SendBytes)> = Vec::new();
     for item_res in slices.try_iter()? {
@@ -9815,26 +11209,62 @@ fn decode_sliced_payload<'py>(
             let ptr = SendMutPtr(arr.data());
             let edition = sub.edition;
             let sec1_span = sub.sections[1];
+            let sec3_span = sub.sections[3];
+            let sec6_span = sub.sections[6];
             let data_span = if edition == 1 {
                 sub.sections[4]
             } else {
                 sub.sections[5]
             };
+            let msg_offset = sub.msg_offset;
+            let msg_len = sub.msg_len;
+            let sub_index = sub.sub_index;
             py.detach(move || {
                 let _ = &ptr;
                 let p_bytes = unsafe { send_prefix.as_slice() };
                 let sec1 = sec1_span.map(|s| s.slice(p_bytes));
                 let data_hdr = data_span.map(|s| s.slice(p_bytes)).unwrap_or(&[]);
+                let bmp = if edition == 1 {
+                    grib1_bitmap(
+                        sec3_span.map(|s| s.slice(p_bytes)),
+                        msg_offset,
+                        msg_len,
+                        sub_index,
+                    )?
+                } else {
+                    grib2_bitmap(
+                        sec6_span.map(|s| s.slice(p_bytes)),
+                        msg_offset,
+                        msg_len,
+                        sub_index,
+                    )?
+                };
                 let slice_refs: Vec<(SubmessageByteRange, &[u8])> = owned_slices
                     .iter()
                     .map(|(br, sb)| (*br, unsafe { sb.as_slice() }))
                     .collect();
                 let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
                 let mut os = OutputSlice::F32(out_slice);
-                decode_submessage_sliced_payload(
+                if let Some(ref ji) = parsed_ji {
+                    let is_fixed = edition == 2
+                        && data_hdr.len() >= 11
+                        && matches!(u16::from_be_bytes([data_hdr[9], data_hdr[10]]), 0 | 4);
+                    if !is_fixed {
+                        return ji.decode_sliced(
+                            bmp.as_ref(),
+                            &grid,
+                            opts,
+                            &slice_refs,
+                            &range_specs,
+                            &mut os,
+                        );
+                    }
+                }
+                decode_submessage_sliced_payload_with_bitmap(
                     edition,
                     if edition == 1 { sec1 } else { None },
                     data_hdr,
+                    bmp,
                     &grid,
                     opts,
                     &slice_refs,
@@ -9855,26 +11285,62 @@ fn decode_sliced_payload<'py>(
             let ptr = SendMutPtr(arr.data());
             let edition = sub.edition;
             let sec1_span = sub.sections[1];
+            let sec3_span = sub.sections[3];
+            let sec6_span = sub.sections[6];
             let data_span = if edition == 1 {
                 sub.sections[4]
             } else {
                 sub.sections[5]
             };
+            let msg_offset = sub.msg_offset;
+            let msg_len = sub.msg_len;
+            let sub_index = sub.sub_index;
             py.detach(move || {
                 let _ = &ptr;
                 let p_bytes = unsafe { send_prefix.as_slice() };
                 let sec1 = sec1_span.map(|s| s.slice(p_bytes));
                 let data_hdr = data_span.map(|s| s.slice(p_bytes)).unwrap_or(&[]);
+                let bmp = if edition == 1 {
+                    grib1_bitmap(
+                        sec3_span.map(|s| s.slice(p_bytes)),
+                        msg_offset,
+                        msg_len,
+                        sub_index,
+                    )?
+                } else {
+                    grib2_bitmap(
+                        sec6_span.map(|s| s.slice(p_bytes)),
+                        msg_offset,
+                        msg_len,
+                        sub_index,
+                    )?
+                };
                 let slice_refs: Vec<(SubmessageByteRange, &[u8])> = owned_slices
                     .iter()
                     .map(|(br, sb)| (*br, unsafe { sb.as_slice() }))
                     .collect();
                 let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
                 let mut os = OutputSlice::F64(out_slice);
-                decode_submessage_sliced_payload(
+                if let Some(ref ji) = parsed_ji {
+                    let is_fixed = edition == 2
+                        && data_hdr.len() >= 11
+                        && matches!(u16::from_be_bytes([data_hdr[9], data_hdr[10]]), 0 | 4);
+                    if !is_fixed {
+                        return ji.decode_sliced(
+                            bmp.as_ref(),
+                            &grid,
+                            opts,
+                            &slice_refs,
+                            &range_specs,
+                            &mut os,
+                        );
+                    }
+                }
+                decode_submessage_sliced_payload_with_bitmap(
                     edition,
                     if edition == 1 { sec1 } else { None },
                     data_hdr,
+                    bmp,
                     &grid,
                     opts,
                     &slice_refs,
@@ -9885,6 +11351,121 @@ fn decode_sliced_payload<'py>(
             .map_err(|e| decode_err_to_py(py, e))?;
             drop(owners);
             Ok(arr.into_any())
+        }
+        other => Err(PyValueError::new_err(format!(
+            "unsupported dtype '{other}', expected 'float32' or 'float64'"
+        ))),
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, ranges, msg_index=0, msg_offset=None, sub_index=0, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=false, jump_info=None))]
+#[allow(clippy::too_many_arguments)]
+fn jump_decode_file<'py>(
+    py: Python<'py>,
+    path: PathBuf,
+    ranges: &Bound<'py, PyAny>,
+    msg_index: usize,
+    msg_offset: Option<u64>,
+    sub_index: u32,
+    dtype: &str,
+    missing_value: f64,
+    apply_alternative_row_scan: bool,
+    jump_info: Option<&Bound<'py, PyAny>>,
+) -> PyResult<(Bound<'py, PyAny>, PyJumpStats)> {
+    let range_specs = extract_ranges(ranges)?;
+    let parsed_ji = jump_info.map(extract_jump_info).transpose()?;
+    let total_pts = range_specs
+        .iter()
+        .try_fold(0usize, |acc, r| acc.checked_add(r.len))
+        .ok_or_else(|| PyValueError::new_err("total requested point count overflow"))?;
+    let opts = DecodeOptions {
+        missing_value,
+        apply_alternative_row_scan,
+    };
+
+    let source =
+        PositionedFileSource::open(&path).map_err(|e| PyIOError::new_err(e.to_string()))?;
+    let (resolved_offset, resolved_sub_index) = if let Some(off) = msg_offset {
+        (off, sub_index)
+    } else if msg_index == 0 {
+        (0u64, sub_index)
+    } else {
+        let subs = scan_headers_from_source(&source, false)
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        let sub = subs.get(msg_index).ok_or_else(|| {
+            PyIndexError::new_err(format!(
+                "submessage index {msg_index} out of range (len={})",
+                subs.len()
+            ))
+        })?;
+        (sub.msg_offset as u64, sub.sub_index)
+    };
+
+    match dtype {
+        "float32" | "f32" => {
+            if total_pts == 0 {
+                let arr = PyArray1::<f32>::zeros(py, 0, false).into_any();
+                let stats = PyJumpStats {
+                    bytes_read: 0,
+                    message_bytes: source.len(),
+                    ranges_before: 0,
+                    ranges_after: 0,
+                    strategy: "empty".to_string(),
+                };
+                return Ok((arr, stats));
+            }
+            let arr = unsafe { PyArray1::<f32>::new(py, total_pts, false) };
+            let ptr = SendMutPtr(arr.data());
+            let stats = py
+                .detach(move || {
+                    let _ = &ptr;
+                    let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
+                    let mut os = OutputSlice::F32(out_slice);
+                    jump_decode_from_source(
+                        &source,
+                        resolved_offset,
+                        resolved_sub_index,
+                        opts,
+                        parsed_ji.as_ref(),
+                        &range_specs,
+                        &mut os,
+                    )
+                })
+                .map_err(|e| decode_err_to_py(py, e))?;
+            Ok((arr.into_any(), PyJumpStats::from(stats)))
+        }
+        "float64" | "f64" => {
+            if total_pts == 0 {
+                let arr = PyArray1::<f64>::zeros(py, 0, false).into_any();
+                let stats = PyJumpStats {
+                    bytes_read: 0,
+                    message_bytes: source.len(),
+                    ranges_before: 0,
+                    ranges_after: 0,
+                    strategy: "empty".to_string(),
+                };
+                return Ok((arr, stats));
+            }
+            let arr = unsafe { PyArray1::<f64>::new(py, total_pts, false) };
+            let ptr = SendMutPtr(arr.data());
+            let stats = py
+                .detach(move || {
+                    let _ = &ptr;
+                    let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
+                    let mut os = OutputSlice::F64(out_slice);
+                    jump_decode_from_source(
+                        &source,
+                        resolved_offset,
+                        resolved_sub_index,
+                        opts,
+                        parsed_ji.as_ref(),
+                        &range_specs,
+                        &mut os,
+                    )
+                })
+                .map_err(|e| decode_err_to_py(py, e))?;
+            Ok((arr.into_any(), PyJumpStats::from(stats)))
         }
         other => Err(PyValueError::new_err(format!(
             "unsupported dtype '{other}', expected 'float32' or 'float64'"
@@ -9988,11 +11569,12 @@ fn coalesce_byte_ranges_py<'py>(
 }
 
 #[pyfunction]
-#[pyo3(name = "build_virtual_references_json", signature = (entries, specs=None, default_url=None))]
+#[pyo3(name = "build_virtual_references_json", signature = (entries, specs=None, default_url=None, jump_info=None))]
 fn build_virtual_references_json_py(
     entries: &Bound<'_, PyAny>,
     specs: Option<&Bound<'_, PyAny>>,
     default_url: Option<String>,
+    jump_info: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<String> {
     let mut rust_entries = Vec::new();
     for (idx, item_res) in entries.try_iter()?.enumerate() {
@@ -10133,12 +11715,40 @@ fn build_virtual_references_json_py(
         }
     }
 
-    if rust_specs.is_empty() {
+    let mut jump_pairs: Vec<(String, String)> = Vec::new();
+    if let Some(ji_obj) = jump_info {
+        if let Ok(d) = ji_obj.cast::<PyDict>() {
+            for (k, v) in d.iter() {
+                let key_str: String = k.str()?.extract()?;
+                let ji = extract_jump_info(&v)?;
+                jump_pairs.push((key_str, ji.to_json()));
+            }
+        } else {
+            for (i, item_res) in ji_obj.try_iter()?.enumerate() {
+                let item = item_res?;
+                let ji = extract_jump_info(&item)?;
+                let key = rust_entries
+                    .get(ji.msg_index)
+                    .or_else(|| rust_entries.get(i))
+                    .map(|e| e.full_key().into_owned())
+                    .unwrap_or_else(|| format!("msg_{}", ji.msg_index));
+                jump_pairs.push((key, ji.to_json()));
+            }
+        }
+    }
+
+    if rust_specs.is_empty() && jump_pairs.is_empty() {
         Ok(build_virtual_references_json(&rust_entries))
-    } else {
+    } else if jump_pairs.is_empty() {
         Ok(build_virtual_dataset_references_json(
             &rust_specs,
             &rust_entries,
+        ))
+    } else {
+        Ok(build_virtual_dataset_references_json_with_jump_info(
+            &rust_specs,
+            &rust_entries,
+            &jump_pairs,
         ))
     }
 }
@@ -10713,10 +12323,74 @@ fn inspect_grib_headers_py<'py>(
     Ok(out)
 }
 
+fn validate_report_to_pydict<'py>(
+    py: Python<'py>,
+    rep: ValidateFileReport,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("valid", rep.valid)?;
+    d.set_item("file", rep.file)?;
+    d.set_item("message_count", rep.message_count)?;
+    let issues = PyList::empty(py);
+    for iss in rep.issues {
+        let item = PyDict::new(py);
+        item.set_item("message_index", iss.message_index)?;
+        item.set_item("offset", iss.offset)?;
+        item.set_item("section", iss.section)?;
+        item.set_item("code", iss.code)?;
+        item.set_item("detail", iss.detail)?;
+        issues.append(item)?;
+    }
+    d.set_item("issues", issues)?;
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(
+    name = "validate_grib_files",
+    signature = (inputs, strict=false, workers=None)
+)]
+fn validate_grib_files_py<'py>(
+    py: Python<'py>,
+    inputs: &Bound<'py, PyAny>,
+    strict: bool,
+    workers: Option<usize>,
+) -> PyResult<Bound<'py, PyList>> {
+    let paths = extract_input_paths(inputs)?;
+    let reports = py
+        .detach(move || validate_grib_files(&paths, strict, workers))
+        .map_err(|e| filter_err_to_py(py, e))?;
+    let out = PyList::empty(py);
+    for rep in reports {
+        out.append(validate_report_to_pydict(py, rep)?)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(
+    name = "validate_grib_bytes",
+    signature = (data, label="<bytes>", strict=false)
+)]
+fn validate_grib_bytes_py<'py>(
+    py: Python<'py>,
+    data: &Bound<'py, PyAny>,
+    label: &str,
+    strict: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let shared = py_any_to_shared_bytes(py, data)?;
+    let label_owned = label.to_string();
+    let rep = py.detach(move || validate_grib_bytes(shared.as_slice(), &label_owned, strict));
+    validate_report_to_pydict(py, rep)
+}
+
 #[pymodule]
 fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<GribIndex>()?;
+    m.add_class::<PyJumpInfo>()?;
+    m.add_class::<PyJumpStats>()?;
+    m.add_class::<GribArrowArray>()?;
     m.add(
         "UnsupportedPackingError",
         m.py().get_type::<UnsupportedPackingError>(),
@@ -10733,9 +12407,11 @@ fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode_grib1_message_py, m)?)?;
     m.add_function(wrap_pyfunction!(bundle_grib2_messages_py, m)?)?;
     m.add_function(wrap_pyfunction!(write_grib2_messages, m)?)?;
+    m.add_function(wrap_pyfunction!(probe_prefix_needed_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_grib_prefix, m)?)?;
     m.add_function(wrap_pyfunction!(plan_prefix_byte_ranges, m)?)?;
     m.add_function(wrap_pyfunction!(decode_sliced_payload, m)?)?;
+    m.add_function(wrap_pyfunction!(jump_decode_file, m)?)?;
     m.add_function(wrap_pyfunction!(parse_remote_index_py, m)?)?;
     m.add_function(wrap_pyfunction!(coalesce_byte_ranges_py, m)?)?;
     m.add_function(wrap_pyfunction!(build_virtual_references_json_py, m)?)?;
@@ -10744,5 +12420,7 @@ fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(repack_grib_file_py, m)?)?;
     m.add_function(wrap_pyfunction!(compare_grib_files_py, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_grib_headers_py, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_grib_files_py, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_grib_bytes_py, m)?)?;
     Ok(())
 }

@@ -99,12 +99,27 @@ pub struct SubmessageMeta {
     pub sub_index: u32,
 }
 
-/// Scalar literal value used in [`FilterClause`] choices.
+/// Scalar or MARS range value used in [`FilterClause`] choices.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilterScalarValue {
     Int(i64),
     Float(f64),
     Str(String),
+    DateRange {
+        start_days: i64,
+        end_days: i64,
+        step_days: i64,
+    },
+    IntRange {
+        start: i64,
+        end: i64,
+        step: i64,
+    },
+    FloatRange {
+        start: f64,
+        end: f64,
+        step: f64,
+    },
 }
 
 /// Optional `:int` / `:float` / `:str` type cast suffix on a `filter_by_keys` key.
@@ -209,6 +224,7 @@ enum Tier2Key {
     TypeOfLevel,
     ParamId,
     ShortName,
+    Param,
     Centre,
     DataType,
     StepType,
@@ -309,6 +325,18 @@ impl FilterPredicate {
     /// Evaluate whether a resolved [`SubmessageMeta`] matches all known clauses in this predicate.
     pub fn matches_meta(&self, meta: &SubmessageMeta) -> bool {
         for clause in &self.clauses {
+            if clause.key == "param" {
+                let sn = eval_meta_key(meta, "shortName", clause.cast);
+                let pid = eval_meta_key(meta, "paramId", clause.cast);
+                let matched = clause.choices.iter().any(|c| {
+                    sn.as_ref().is_some_and(|v| matches_filter_scalar(v, c))
+                        || pid.as_ref().is_some_and(|v| matches_filter_scalar(v, c))
+                });
+                if !matched {
+                    return false;
+                }
+                continue;
+            }
             if let Some(val) = eval_meta_key(meta, &clause.key, clause.cast) {
                 if !clause
                     .choices
@@ -678,6 +706,18 @@ impl GribFile {
             resolved_items.retain(|item| {
                 for (clause, known) in &predicate.post {
                     if !*known {
+                        continue;
+                    }
+                    if clause.key == "param" {
+                        let sn = eval_meta_key(&item.meta, "shortName", clause.cast);
+                        let pid = eval_meta_key(&item.meta, "paramId", clause.cast);
+                        let matched = clause.choices.iter().any(|c| {
+                            sn.as_ref().is_some_and(|v| matches_filter_scalar(v, c))
+                                || pid.as_ref().is_some_and(|v| matches_filter_scalar(v, c))
+                        });
+                        if !matched {
+                            return false;
+                        }
                         continue;
                     }
                     if let Some(val) = eval_meta_key(&item.meta, &clause.key, clause.cast) {
@@ -2326,7 +2366,7 @@ fn classify_tier1_key(key: &str, cast: FilterKeyCast) -> Option<Tier1Key> {
     let (tk, is_float, is_str) = match key {
         "edition" | "editionNumber" => (Tier1Key::Edition, false, false),
         "subCentre" => (Tier1Key::SubCentre, false, false),
-        "dataDate" => (Tier1Key::DataDate, false, false),
+        "dataDate" | "date" => (Tier1Key::DataDate, false, false),
         "dataTime" => (Tier1Key::DataTime, false, false),
         "number" => (Tier1Key::Number, false, false),
         "totalNumber" => (Tier1Key::TotalNumber, false, false),
@@ -2346,7 +2386,7 @@ fn classify_tier1_key(key: &str, cast: FilterKeyCast) -> Option<Tier1Key> {
         }
         "typeOfFirstFixedSurface" => (Tier1Key::TypeOfFirstFixedSurface, false, false),
         "typeOfSecondFixedSurface" => (Tier1Key::TypeOfSecondFixedSurface, false, false),
-        "level" => (Tier1Key::Level, true, false),
+        "level" | "levelist" => (Tier1Key::Level, true, false),
         "localDefinitionNumber" => (Tier1Key::LocalDefinitionNumber, false, false),
         "experimentVersionNumber" => (Tier1Key::ExperimentVersionNumber, false, true),
         "constituentType" => (Tier1Key::ConstituentType, false, false),
@@ -2373,9 +2413,10 @@ fn classify_tier1_key(key: &str, cast: FilterKeyCast) -> Option<Tier1Key> {
 
 fn classify_tier2_key(key: &str, _cast: FilterKeyCast) -> Option<Tier2Key> {
     match key {
-        "typeOfLevel" => Some(Tier2Key::TypeOfLevel),
+        "typeOfLevel" | "levtype" => Some(Tier2Key::TypeOfLevel),
         "paramId" => Some(Tier2Key::ParamId),
         "shortName" => Some(Tier2Key::ShortName),
+        "param" => Some(Tier2Key::Param),
         "centre" => Some(Tier2Key::Centre),
         "dataType" => Some(Tier2Key::DataType),
         "stepType" => Some(Tier2Key::StepType),
@@ -2410,7 +2451,7 @@ fn tier2_cost_rank(k: Tier2Key) -> u8 {
         | Tier2Key::PvPresent => 0,
         Tier2Key::Mtg2Switch | Tier2Key::StepType => 1,
         Tier2Key::TypeOfLevel => 2,
-        Tier2Key::ParamId | Tier2Key::ShortName => 3,
+        Tier2Key::ParamId | Tier2Key::ShortName | Tier2Key::Param => 3,
     }
 }
 
@@ -2531,7 +2572,7 @@ fn is_known_post_key(key: &str, cast: FilterKeyCast) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum EvalVal<'a> {
+pub(crate) enum EvalVal<'a> {
     Int(i64),
     Float(f64),
     Str(Cow<'a, str>),
@@ -2539,31 +2580,17 @@ enum EvalVal<'a> {
 
 impl<'a> EvalVal<'a> {
     #[inline]
-    fn undef() -> Self {
+    pub(crate) fn undef() -> Self {
         Self::Str(Cow::Borrowed("undef"))
     }
 }
 
 #[inline]
-fn eq_int_float(i: i64, f: f64) -> bool {
-    if !f.is_finite() || f.fract() != 0.0 {
-        return false;
-    }
-    if f < -9223372036854775808.0_f64 || f >= 9223372036854775808.0_f64 {
-        return false;
-    }
-    (f as i64) == i
-}
-
-#[inline]
-fn matches_filter_scalar(val: &EvalVal<'_>, choice: &FilterScalarValue) -> bool {
-    match (val, choice) {
-        (EvalVal::Int(a), FilterScalarValue::Int(b)) => a == b,
-        (EvalVal::Float(a), FilterScalarValue::Float(b)) => a == b,
-        (EvalVal::Int(a), FilterScalarValue::Float(b)) => eq_int_float(*a, *b),
-        (EvalVal::Float(a), FilterScalarValue::Int(b)) => eq_int_float(*b, *a),
-        (EvalVal::Str(a), FilterScalarValue::Str(b)) => a.as_ref() == b.as_str(),
-        _ => false,
+pub(crate) fn matches_filter_scalar(val: &EvalVal<'_>, choice: &FilterScalarValue) -> bool {
+    match val {
+        EvalVal::Int(a) => crate::mars::match_scalar_parts(Some(*a), None, None, choice),
+        EvalVal::Float(a) => crate::mars::match_scalar_parts(None, Some(*a), None, choice),
+        EvalVal::Str(a) => crate::mars::match_scalar_parts(None, None, Some(a.as_ref()), choice),
     }
 }
 
@@ -3127,6 +3154,7 @@ fn eval_tier2(
             Tier2Key::TypeOfLevel
                 | Tier2Key::ParamId
                 | Tier2Key::ShortName
+                | Tier2Key::Param
                 | Tier2Key::StepType
                 | Tier2Key::Mtg2Switch
         )
@@ -3249,6 +3277,17 @@ fn eval_tier2(
                 }
                 Tier2Key::ParamId => cast_int(resolved_opt.as_ref().unwrap().param_id, *cast),
                 Tier2Key::ShortName => cast_str(&resolved_opt.as_ref().unwrap().short_name, *cast),
+                Tier2Key::Param => {
+                    let resolved = resolved_opt.as_ref().unwrap();
+                    let sn_val = cast_str(&resolved.short_name, *cast);
+                    let pid_val = cast_int(resolved.param_id, *cast);
+                    if !choices.iter().any(|c| {
+                        matches_filter_scalar(&sn_val, c) || matches_filter_scalar(&pid_val, c)
+                    }) {
+                        return false;
+                    }
+                    continue;
+                }
             };
             if !choices.iter().any(|c| matches_filter_scalar(&val, c)) {
                 return false;
@@ -3391,6 +3430,17 @@ fn eval_tier2(
             Tier2Key::TypeOfLevel => cast_str(&resolved_opt.as_ref().unwrap().type_of_level, *cast),
             Tier2Key::ParamId => cast_int(resolved_opt.as_ref().unwrap().param_id, *cast),
             Tier2Key::ShortName => cast_str(&resolved_opt.as_ref().unwrap().short_name, *cast),
+            Tier2Key::Param => {
+                let resolved = resolved_opt.as_ref().unwrap();
+                let sn_val = cast_str(&resolved.short_name, *cast);
+                let pid_val = cast_int(resolved.param_id, *cast);
+                if !choices.iter().any(|c| {
+                    matches_filter_scalar(&sn_val, c) || matches_filter_scalar(&pid_val, c)
+                }) {
+                    return false;
+                }
+                continue;
+            }
         };
         if !choices.iter().any(|c| matches_filter_scalar(&val, c)) {
             return false;
@@ -3568,8 +3618,8 @@ fn eval_meta_key<'a>(
         "units" => cast_str(&m.units, cast),
         "cfName" => cast_str(&m.cf_name, cast),
         "cfVarName" => cast_str(&m.cf_var_name, cast),
-        "typeOfLevel" => cast_str(&m.type_of_level, cast),
-        "level" => {
+        "typeOfLevel" | "levtype" => cast_str(&m.type_of_level, cast),
+        "level" | "levelist" => {
             if cast == FilterKeyCast::Str {
                 return None;
             }
@@ -3578,7 +3628,7 @@ fn eval_meta_key<'a>(
         "stepUnits" => cast_int(m.step_units, cast),
         "stepType" => cast_str(&m.step_type, cast),
         "stepRange" => cast_str_owned(format_step_range(&m.start_step, &m.end_step), cast),
-        "dataDate" => cast_int(m.data_date, cast),
+        "dataDate" | "date" => cast_int(m.data_date, cast),
         "dataTime" => cast_int(m.data_time, cast),
         "startStep" => eval_step_value_post(&m.start_step, cast),
         "endStep" => eval_step_value_post(&m.end_step, cast),

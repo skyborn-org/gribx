@@ -15,7 +15,10 @@ __path__ = extend_path(__path__, __name__)
 
 try:
     from ._gribx_rs import (
+        GribArrowArray,
         GribIndex,
+        JumpInfo,
+        JumpStats,
         PrecisionLimitError,
         UnsupportedPackingError,
         __version__,
@@ -29,14 +32,18 @@ try:
         filter_grib_files,
         inspect_grib_headers,
         inspect_grib_prefix,
+        jump_decode_file,
         lookup_grib2_param,
         parse_remote_index,
         plan_prefix_byte_ranges,
         probe_file_metadata,
+        probe_prefix_needed_bytes,
         registry_info,
         repack_grib_file,
         resolve_metadata,
         scan_files_parallel,
+        validate_grib_bytes,
+        validate_grib_files,
         write_grib2_messages,
     )
 except ImportError:  # pragma: no cover
@@ -50,6 +57,11 @@ except ImportError:  # pragma: no cover
 
     class PrecisionLimitError(ValueError):
         pass
+
+    class GribArrowArray:  # type: ignore[no-redef]
+        @staticmethod
+        def from_compact(*args, **kwargs):
+            raise RuntimeError("gribx._gribx_rs extension is not built")
 
     class GribIndex:  # type: ignore[no-redef]
         @staticmethod
@@ -74,6 +86,12 @@ except ImportError:  # pragma: no cover
         ) -> dict[str, Any]:
             raise RuntimeError("gribx._gribx_rs extension is not built")
 
+    class JumpInfo:  # type: ignore[no-redef]
+        pass
+
+    class JumpStats:  # type: ignore[no-redef]
+        pass
+
     def _not_built(*args, **kwargs):  # type: ignore[misc]
         raise RuntimeError("gribx._gribx_rs extension is not built")
 
@@ -85,9 +103,11 @@ except ImportError:  # pragma: no cover
     encode_grib1_message = _not_built
     bundle_grib2_messages = _not_built
     write_grib2_messages = _not_built
+    probe_prefix_needed_bytes = _not_built
     inspect_grib_prefix = _not_built
     plan_prefix_byte_ranges = _not_built
     decode_sliced_payload = _not_built
+    jump_decode_file = _not_built
     parse_remote_index = _not_built
     coalesce_byte_ranges = _not_built
     build_virtual_references_json = _not_built
@@ -96,9 +116,12 @@ except ImportError:  # pragma: no cover
     repack_grib_file = _not_built
     compare_grib_files = _not_built
     inspect_grib_headers = _not_built
+    validate_grib_files = _not_built
+    validate_grib_bytes = _not_built
 
 
 from .filter import (  # noqa: E402
+    check_grib,
     compare_grib,
     filter_grib,
     filter_grib_async,
@@ -201,15 +224,30 @@ def vertical_coords(
     return idx.vertical_coords(index=index, filter_by_keys=filter_by_keys)
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "compact_to_masked_array": (".compact", "compact_to_masked_array"),
+    "decode_arrow": (".compact", "decode_arrow"),
+    "decode_compact": (".compact", "decode_compact"),
+    "decode_masked": (".compact", "decode_masked"),
     "DatasetBuildError": (".hypercube", "DatasetBuildError"),
+    "ExtractedRecord": (".polytope", "ExtractedRecord"),
+    "ExtractionIterator": (".polytope", "ExtractionIterator"),
+    "Field": (".fieldlist", "Field"),
+    "FieldList": (".fieldlist", "FieldList"),
+    "GridHashMismatchError": (".polytope", "GridHashMismatchError"),
     "clear_index_cache": (".hypercube", "clear_index_cache"),
+    "concat_fieldlists": (".fieldlist", "concat_fieldlists"),
     "extract_points": (".hypercube", "extract_points"),
+    "extract_polygon": (".polytope", "extract_polygon"),
+    "extract_trajectory": (".polytope", "extract_trajectory"),
+    "open_fieldlist": (".fieldlist", "open_fieldlist"),
     "open_fieldset": (".hypercube", "open_fieldset"),
     "open_file": (".hypercube", "open_file"),
     "open_mfdataset": (".mfdataset", "open_mfdataset"),
     "coalesce_ranges": (".remote", "coalesce_ranges"),
     "open_remote": (".remote", "open_remote"),
     "open_remote_async": (".remote", "open_remote_async"),
+    "open_remote_async_with_stats": (".remote", "open_remote_async_with_stats"),
+    "open_remote_with_stats": (".remote", "open_remote_with_stats"),
     "parse_index": (".remote", "parse_index"),
     "resolve_remote_url": (".remote", "resolve_remote_url"),
     "to_virtual_references": (".remote", "to_virtual_references"),
@@ -223,7 +261,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"hypercube", "mfdataset", "nearest", "remote", "writer", "xarray_plugin"}
+    {"compact", "fieldlist", "hypercube", "mfdataset", "nearest", "polytope", "remote", "writer", "xarray_plugin"}
 )
 
 
@@ -247,24 +285,40 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "DatasetBuildError",
+    "ExtractedRecord",
+    "ExtractionIterator",
+    "Field",
+    "FieldList",
+    "GribArrowArray",
+    "GridHashMismatchError",
     "GribIndex",
     "GribxBackendEntrypoint",
+    "JumpInfo",
+    "JumpStats",
     "PrecisionLimitError",
     "UnsupportedPackingError",
     "__version__",
     "build_virtual_references_json",
     "bundle_grib2_messages",
     "canonical_dataset_to_grib",
+    "check_grib",
     "clear_index_cache",
     "coalesce_byte_ranges",
     "coalesce_ranges",
+    "compact_to_masked_array",
     "compare_grib",
     "compare_grib_files",
+    "concat_fieldlists",
+    "decode_arrow",
+    "decode_compact",
+    "decode_masked",
     "decode_sliced_payload",
     "encode_grib1_message",
     "encode_grib2",
     "encode_grib2_message",
     "extract_points",
+    "extract_polygon",
+    "extract_trajectory",
     "filter_grib",
     "filter_grib_async",
     "filter_grib_files",
@@ -272,19 +326,24 @@ __all__ = [
     "inspect_grib",
     "inspect_grib_headers",
     "inspect_grib_prefix",
+    "jump_decode_file",
     "lookup_grib2_param",
     "nearest_points",
     "open_dataset",
     "open_datasets",
+    "open_fieldlist",
     "open_fieldset",
     "open_file",
     "open_mfdataset",
     "open_remote",
     "open_remote_async",
+    "open_remote_async_with_stats",
+    "open_remote_with_stats",
     "parse_index",
     "parse_remote_index",
     "plan_prefix_byte_ranges",
     "probe_file_metadata",
+    "probe_prefix_needed_bytes",
     "registry_info",
     "repack_grib",
     "repack_grib_file",
@@ -293,6 +352,8 @@ __all__ = [
     "scan_files_parallel",
     "to_grib",
     "to_virtual_references",
+    "validate_grib_bytes",
+    "validate_grib_files",
     "vertical_coords",
     "write_grib2_messages",
 ]

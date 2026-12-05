@@ -2,19 +2,32 @@
 
 pub mod bifourier;
 pub mod codecs;
+pub mod compact;
 pub mod extra_codecs;
 pub mod grib1;
 pub mod grib2;
 pub mod jump;
+pub mod jump_info;
 pub mod legacy_packing;
 pub mod scanning;
 pub mod spectral;
 
+pub use compact::{
+    decode_grib_ranges_arrow, decode_grib_ranges_compact, decode_submessage_arrow,
+    decode_submessage_compact, msb_bitmap_to_lsb, ArrowDecodeResult, CompactDecodeResult,
+    CompactDtype, CompactValues,
+};
+
 pub use jump::{
     build_jump_plan, decode_complex_ranges, decode_grib_ranges, decode_submessage_sliced_payload,
-    logical_to_physical_ranges, plan_submessage_byte_ranges, BitmapJumpIndex, CcsdsRsiIndex,
-    ComplexGroupIndex, JumpPlan, RangeSpec, SubmessageByteRange,
+    decode_submessage_sliced_payload_with_bitmap, logical_to_physical_ranges,
+    plan_submessage_byte_ranges, BitmapJumpIndex, CcsdsRsiIndex, ComplexGroupIndex, JumpPlan,
+    RangeSpec, SubmessageByteRange,
 };
+pub(crate) use jump_info::{
+    build_ccsds_jump_info_from_capture, build_complex_jump_info_from_capture,
+};
+pub use jump_info::{index_jump_info_entries, jump_decode_from_source, JumpInfo, JumpInfoKind};
 
 use rayon::prelude::*;
 

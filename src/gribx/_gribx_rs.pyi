@@ -21,6 +21,88 @@ class PrecisionLimitError(ValueError):
     msg_len: int
     sub_index: int
 
+class JumpStats:
+    bytes_read: int
+    message_bytes: int
+    ranges_before: int
+    ranges_after: int
+    strategy: str
+    def __init__(
+        self,
+        bytes_read: int,
+        message_bytes: int,
+        ranges_before: int,
+        ranges_after: int,
+        strategy: str,
+    ) -> None: ...
+    @property
+    def bytes_saved(self) -> int: ...
+    @property
+    def savings_ratio(self) -> float: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class JumpInfo:
+    @property
+    def msg_index(self) -> int: ...
+    @property
+    def msg_offset(self) -> int: ...
+    @property
+    def msg_len(self) -> int: ...
+    @property
+    def packing(self) -> str: ...
+    @property
+    def sec6_offset(self) -> int | None: ...
+    @property
+    def sec6_len(self) -> int | None: ...
+    @property
+    def sec7_payload_offset(self) -> int: ...
+    @property
+    def sec7_payload_len(self) -> int: ...
+    @property
+    def n_vals(self) -> int: ...
+    @property
+    def rsi_bit_offsets(self) -> list[int | None] | None: ...
+    @property
+    def group_starts(self) -> list[int] | None: ...
+    @property
+    def group_bit_offsets(self) -> list[int] | None: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(text: str) -> JumpInfo: ...
+    @staticmethod
+    def sidecar_to_json(entries: Any) -> str: ...
+    @staticmethod
+    def sidecar_from_json(text: str) -> list[tuple[str | None, JumpInfo]]: ...
+    def save(self, path: str) -> None: ...
+    @staticmethod
+    def load(path: str) -> list[JumpInfo]: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class GribArrowArray:
+    @staticmethod
+    def from_compact(
+        values: Any,
+        validity_bitmap: NDArray[np.uint8] | None = None,
+        n_total: int | None = None,
+        fill_value: float = float("nan"),
+    ) -> GribArrowArray: ...
+    def __len__(self) -> int: ...
+    @property
+    def null_count(self) -> int: ...
+    @property
+    def dtype(self) -> str: ...
+    @property
+    def arrow_format(self) -> str: ...
+    @property
+    def data_ptr(self) -> int: ...
+    @property
+    def validity_ptr(self) -> int | None: ...
+    def __arrow_c_schema__(self) -> Any: ...
+    def __arrow_c_array__(self, requested_schema: Any = None) -> tuple[Any, Any]: ...
+    def validity_bitmap(self) -> NDArray[np.uint8] | None: ...
+    def to_numpy(self, missing_value: float = float("nan")) -> NDArray[np.float32] | NDArray[np.float64]: ...
+    def to_masked(self, fill_value: float = float("nan")) -> np.ma.MaskedArray: ...
+
 class GribIndex:
     @staticmethod
     def open(
@@ -75,6 +157,32 @@ class GribIndex:
         missing_value: float = float("nan"),
         apply_alternative_row_scan: bool = False,
     ) -> NDArray[np.float32] | NDArray[np.float64]: ...
+    def decode_one_compact(
+        self,
+        index: int,
+        dtype: str = "float32",
+        apply_alternative_row_scan: bool = False,
+    ) -> tuple[NDArray[np.float32] | NDArray[np.float64], NDArray[np.uint8] | None]: ...
+    def decode_arrow(
+        self,
+        index: int,
+        dtype: str = "float32",
+        apply_alternative_row_scan: bool = False,
+    ) -> GribArrowArray: ...
+    def decode_ranges_compact(
+        self,
+        msg_idx: int,
+        ranges: Any,
+        dtype: str = "float64",
+        apply_alternative_row_scan: bool = False,
+    ) -> tuple[NDArray[np.float32] | NDArray[np.float64], NDArray[np.uint8] | None]: ...
+    def decode_ranges_arrow(
+        self,
+        msg_idx: int,
+        ranges: Any,
+        dtype: str = "float64",
+        apply_alternative_row_scan: bool = False,
+    ) -> GribArrowArray: ...
     def decode_batch(
         self,
         indices: list[int],
@@ -112,6 +220,42 @@ class GribIndex:
         ranges: Any,
         apply_alternative_row_scan: bool = False,
     ) -> list[dict[str, Any]] | None: ...
+    def grid_hash(self, index: int) -> str: ...
+    def msg_offset(self, index: int) -> int: ...
+    def plan_polygon_ranges(
+        self,
+        msg_idx: int,
+        polygon: list[tuple[float, float]],
+        include_coords: bool = True,
+    ) -> dict[str, Any]: ...
+    def plan_bbox_ranges(
+        self,
+        msg_idx: int,
+        lat_min: float,
+        lat_max: float,
+        lon_min: float,
+        lon_max: float,
+        include_coords: bool = True,
+    ) -> dict[str, Any]: ...
+    def nearest_point(self, msg_idx: int, lat: float, lon: float) -> tuple[int, float, float]: ...
+    def decode_moving_windows(
+        self,
+        msg_indices: list[int],
+        per_msg_ranges: list[Any],
+        dtype: str = "float64",
+        missing_value: float = float("nan"),
+        apply_alternative_row_scan: bool = False,
+        expected_grid_hash: str | None = None,
+    ) -> tuple[NDArray[np.float32] | NDArray[np.float64], NDArray[np.int64]]: ...
+    def extract_polygon_values(
+        self,
+        msg_indices: list[int],
+        polygon: list[tuple[float, float]],
+        dtype: str = "float64",
+        missing_value: float = float("nan"),
+        apply_alternative_row_scan: bool | None = None,
+        expected_grid_hash: str | None = None,
+    ) -> dict[str, Any]: ...
     def grid_coordinates(self, index: int) -> dict[str, Any]: ...
     def nearest_points(
         self,
@@ -137,6 +281,17 @@ class GribIndex:
     ) -> dict[str, Any]: ...
     def raw_message_bytes(self, index: int) -> bytes: ...
     def raw_message(self, index: int) -> bytes: ...
+    def jump_info(self, msg_idx: int) -> JumpInfo | None: ...
+    def build_jump_infos(self) -> list[JumpInfo]: ...
+    def decode_ranges_with_stats(
+        self,
+        msg_idx: int,
+        ranges: Any,
+        dtype: str = "float64",
+        missing_value: float = float("nan"),
+        apply_alternative_row_scan: bool = False,
+        jump_info: JumpInfo | str | dict[str, Any] | None = None,
+    ) -> tuple[NDArray[np.float32] | NDArray[np.float64], JumpStats]: ...
 
 def registry_info() -> dict[str, Any]: ...
 def probe_file_metadata(
@@ -170,7 +325,7 @@ def lookup_grib2_param(
 #   "ccsds" | "grid_ccsds"
 #   "spectral_simple"
 #   "spectral_complex"
-#   "spectral_ieee"
+#   "spectral_ieee" | "5.50000"
 #   "bifourier_complex"
 #   "log_simple" | "grid_simple_log_preprocessing"
 #   "run_length" | "grid_run_length"
@@ -187,7 +342,8 @@ def encode_grib2_message(
     edition: int = 2,
     sub_index: int = 0,
     key_overrides: dict[str, Any] | None = None,
-) -> bytes: ...
+    capture_jump_info: bool = False,
+) -> bytes | tuple[bytes, JumpInfo | None]: ...
 def encode_grib1_message(
     values: Any,
     meta: dict[str, Any] | None = None,
@@ -198,6 +354,7 @@ def encode_grib1_message(
     packing: str | None = None,
     template: bytes | None = None,
     key_overrides: dict[str, Any] | None = None,
+    precision: int = 1,
 ) -> bytes: ...
 def bundle_grib2_messages(messages: list[bytes]) -> bytes: ...
 def write_grib2_messages(
@@ -252,17 +409,23 @@ def write_grib2_messages(
     bundle_submessages: bool = False,
     edition: int = 2,
     key_overrides: dict[str, Any] | None = None,
-) -> int: ...
+    return_jump_info: bool = False,
+) -> int | tuple[int, list[JumpInfo]]: ...
+def probe_prefix_needed_bytes(prefix_bytes: bytes | bytearray | memoryview) -> int | None: ...
 def inspect_grib_prefix(
     prefix_bytes: bytes | bytearray | memoryview,
     prefer_local: bool = False,
     definitions_path: list[str] | None = None,
     include_coords: bool = True,
+    has_jump_info: bool = False,
 ) -> dict[str, Any]: ...
 def plan_prefix_byte_ranges(
     prefix_bytes: bytes | bytearray | memoryview,
     ranges: Any,
     apply_alternative_row_scan: bool = False,
+    jump_info: JumpInfo | str | dict[str, Any] | None = None,
+    max_gap_bytes: int = 65536,
+    max_chunk_bytes: int = 8388608,
 ) -> list[dict[str, Any]] | None: ...
 def decode_sliced_payload(
     prefix_bytes: bytes | bytearray | memoryview,
@@ -271,7 +434,19 @@ def decode_sliced_payload(
     dtype: str = "float64",
     missing_value: float = float("nan"),
     apply_alternative_row_scan: bool = False,
+    jump_info: JumpInfo | str | dict[str, Any] | None = None,
 ) -> NDArray[np.float32] | NDArray[np.float64]: ...
+def jump_decode_file(
+    path: str,
+    ranges: Any,
+    msg_index: int = 0,
+    msg_offset: int | None = None,
+    sub_index: int = 0,
+    dtype: str = "float64",
+    missing_value: float = float("nan"),
+    apply_alternative_row_scan: bool = False,
+    jump_info: JumpInfo | str | dict[str, Any] | None = None,
+) -> tuple[NDArray[np.float32] | NDArray[np.float64], JumpStats]: ...
 def parse_remote_index(
     text: str,
     total_file_bytes: int | None = None,
@@ -285,6 +460,7 @@ def build_virtual_references_json(
     entries: Any,
     specs: Any = None,
     default_url: str | None = None,
+    jump_info: Any = None,
 ) -> str: ...
 def scan_files_parallel(
     paths: list[str],
@@ -342,3 +518,13 @@ def inspect_grib_headers(
     prefer_local: bool = False,
     definitions_path: list[str] | None = None,
 ) -> list[dict[str, Any]]: ...
+def validate_grib_files(
+    inputs: Any,
+    strict: bool = False,
+    workers: int | None = None,
+) -> list[dict[str, Any]]: ...
+def validate_grib_bytes(
+    data: bytes | bytearray | memoryview,
+    label: str = "<bytes>",
+    strict: bool = False,
+) -> dict[str, Any]: ...

@@ -20,14 +20,16 @@ use std::sync::mpsc;
 use rayon::prelude::*;
 
 pub use ccsds::{
-    append_ccsds_sections_5_6_7, encode_ccsds_aec, CCSDS_FLAG_DATA_3BYTE,
-    CCSDS_FLAG_DATA_PREPROCESS, CCSDS_FLAG_DATA_SIGNED, CCSDS_FLAG_MSB, CCSDS_FLAG_PAD_RSI,
-    CCSDS_FLAG_RESTRICTED, DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
+    append_ccsds_sections_5_6_7, append_ccsds_sections_5_6_7_with_jump_info, encode_ccsds_aec,
+    CCSDS_FLAG_DATA_3BYTE, CCSDS_FLAG_DATA_PREPROCESS, CCSDS_FLAG_DATA_SIGNED, CCSDS_FLAG_MSB,
+    CCSDS_FLAG_PAD_RSI, CCSDS_FLAG_RESTRICTED, DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS,
+    DEFAULT_CCSDS_RSI,
 };
-pub use complex::append_complex_sections_5_6_7;
+pub use complex::{append_complex_sections_5_6_7, append_complex_sections_5_6_7_with_jump_info};
 pub use extra_codecs::{
     append_log_simple_sections_5_6_7, append_run_length_sections_5_6_7,
-    append_spectral_complex_sections_5_6_7, append_spectral_simple_sections_5_6_7,
+    append_spectral_complex_sections_5_6_7, append_spectral_ieee_sections_5_6_7,
+    append_spectral_simple_sections_5_6_7,
 };
 pub use grib1::{
     bundle_grib2_messages, bundle_grib2_messages_slices, bundle_grib2_messages_to_writer,
@@ -35,7 +37,7 @@ pub use grib1::{
     encode_ibm_f32, Grib1EncodeSpec, Grib1Packing, Grib1TemplateOverrides, Grib1TemplatePacking,
 };
 
-use packing::append_grib2_sections_5_6_7_full;
+use packing::append_grib2_sections_5_6_7_full_with_jump_info;
 pub use packing::{
     append_bifourier_complex_sections_5_6_7, append_grib2_sections_5_6_7,
     append_grib2_sections_5_6_7_with_grid, build_section6, encode_signed1, encode_signed2,
@@ -48,7 +50,8 @@ pub use sections::{
     step_type_to_stat_proc, EnsembleSpec, Grib2EncodeSpec, GridSpec, StatisticalSpec,
 };
 pub use template::{
-    encode_from_template, encode_from_template_with_options, inspect_template_hints,
+    encode_from_template, encode_from_template_with_options,
+    encode_from_template_with_options_and_jump_info, inspect_template_hints,
     is_supported_template_override_key, TemplateHints, TemplateOverrides, TemplatePacking,
     SUPPORTED_TEMPLATE_OVERRIDE_KEYS,
 };
@@ -64,6 +67,18 @@ pub fn encode_grib2_message<'a>(
     spec: &Grib2EncodeSpec,
     packing: PackingSpec,
 ) -> Result<Vec<u8>, EncodeError> {
+    let (bytes, _) = encode_grib2_message_with_jump_info(values, spec, packing, false)?;
+    Ok(bytes)
+}
+
+/// Encode a single GRIB2 message and optionally capture [`crate::decode::JumpInfo`]
+/// (CCSDS RSI / Complex group offsets) in one pass with zero extra bitstream scan.
+pub fn encode_grib2_message_with_jump_info<'a>(
+    values: impl Into<InputValues<'a>>,
+    spec: &Grib2EncodeSpec,
+    packing: PackingSpec,
+    capture_jump_info: bool,
+) -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
     let values = values.into();
     let (expected_points, ni, nj) = if let Some(ref ext) = spec.extended_grid {
         ext.expected_points()?
@@ -120,7 +135,8 @@ pub fn encode_grib2_message<'a>(
     } else {
         (None, false)
     };
-    append_grib2_sections_5_6_7_full(
+    let mut jump_info = None;
+    append_grib2_sections_5_6_7_full_with_jump_info(
         &mut out,
         values,
         packing,
@@ -130,12 +146,16 @@ pub fn encode_grib2_message<'a>(
         j_points_are_consecutive,
         spectral_trunc,
         bifourier_trunc,
+        capture_jump_info.then_some(&mut jump_info),
     )?;
     out.extend_from_slice(b"7777");
 
     let total_len = out.len() as u64;
     out[0..16].copy_from_slice(&build_section0(spec.discipline, total_len));
-    Ok(out)
+    if let Some(ref mut ji) = jump_info {
+        ji.msg_len = total_len;
+    }
+    Ok((out, jump_info))
 }
 
 /// One encoding job for [`encode_grib2_batch`] and [`encode_and_write_grib2_wavefront`].
@@ -360,6 +380,80 @@ pub fn encode_and_write_grib2_wavefront<W: Write + Send>(
 ) -> Result<usize, EncodeError> {
     let waves = plan_wavefront_ranges_by(jobs, wavefront_bytes, estimate_job_output_bytes);
     write_wavefronts(jobs, waves, writer, path_for_err, encode_grib2_batch)
+}
+
+/// Encode `jobs` in bounded parallel wavefronts, stream directly into `writer`, and capture
+/// [`crate::decode::JumpInfo`] records with exact file byte offsets in a single pass.
+pub fn encode_and_write_grib2_wavefront_with_jump_info<W: Write + Send>(
+    jobs: &[EncodeJob<'_>],
+    writer: &mut W,
+    wavefront_bytes: usize,
+    base_offset: u64,
+    path_for_err: &str,
+) -> Result<(usize, Vec<crate::decode::JumpInfo>), EncodeError> {
+    let waves = plan_wavefront_ranges_by(jobs, wavefront_bytes, estimate_job_output_bytes);
+    let mut jump_infos = Vec::new();
+    let mut msg_idx = 0usize;
+    let mut cur_offset = base_offset;
+    let mut total_written = 0usize;
+
+    for wave in waves {
+        let slice = &jobs[wave];
+        let run_one = |job: &EncodeJob<'_>| -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
+            match job {
+                EncodeJob::FromSpec {
+                    values,
+                    spec,
+                    packing,
+                } => encode_grib2_message_with_jump_info(*values, spec, *packing, true),
+                EncodeJob::FromTemplate {
+                    template,
+                    values,
+                    packing,
+                } => {
+                    let b = encode_from_template(template, *values, *packing)?;
+                    Ok((b, None))
+                }
+                EncodeJob::FromTemplateWithOptions {
+                    template,
+                    values,
+                    overrides,
+                    packing,
+                    sub_index,
+                } => encode_from_template_with_options_and_jump_info(
+                    template, *values, overrides, *packing, *sub_index, true,
+                ),
+            }
+        };
+        let encoded: Vec<(Vec<u8>, Option<crate::decode::JumpInfo>)> = if slice.len() <= 1 {
+            slice.iter().map(run_one).collect::<Result<Vec<_>, _>>()?
+        } else {
+            slice
+                .par_iter()
+                .map(run_one)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for (msg, ji_opt) in encoded {
+            writer.write_all(&msg).map_err(|source| EncodeError::Io {
+                path: path_for_err.to_string(),
+                source,
+            })?;
+            if let Some(mut ji) = ji_opt {
+                ji.msg_index = msg_idx;
+                ji.msg_offset = cur_offset;
+                ji.msg_len = msg.len() as u64;
+                jump_infos.push(ji);
+            }
+            cur_offset += msg.len() as u64;
+            total_written += msg.len();
+            msg_idx += 1;
+        }
+    }
+    writer.flush().map_err(|source| EncodeError::Io {
+        path: path_for_err.to_string(),
+        source,
+    })?;
+    Ok((total_written, jump_infos))
 }
 
 /// Encode GRIB1 `jobs` in bounded parallel wavefronts and stream directly into `writer`.

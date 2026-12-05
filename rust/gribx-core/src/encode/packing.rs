@@ -122,6 +122,8 @@ pub enum PackingSpec {
         sub_trunc: Option<u16>,
         laplacian_bits: Option<u64>,
     },
+    /// Template `5.50000`: Spectral data - IEEE floating point (`precision=1` f32, `precision=2` f64).
+    SpectralIeee { precision: u8 },
     /// Template `5.53`: Bi-Fourier spectral LAM data - complex packing.
     BifourierComplex {
         bits_per_value: u8,
@@ -1052,6 +1054,9 @@ pub fn estimate_sections_5_6_7_len(values_len: usize, packing: PackingSpec) -> u
                     .div_ceil(8)
                     .max(values_len * 4)
         }
+        PackingSpec::SpectralIeee { precision } => {
+            29 + 6 + 5 + values_len * if precision == 1 { 4 } else { 8 }
+        }
         PackingSpec::BifourierComplex { bits_per_value, .. } => {
             35 + 6
                 + 5
@@ -1137,6 +1142,33 @@ pub(crate) fn append_grib2_sections_5_6_7_full<'a>(
     j_points_are_consecutive: bool,
     spectral_trunc: Option<(u32, u32, u32)>,
     bifourier_trunc: Option<(u32, u32, u8)>,
+) -> Result<(), EncodeError> {
+    append_grib2_sections_5_6_7_full_with_jump_info(
+        out,
+        values,
+        packing,
+        ni,
+        nj,
+        pl,
+        j_points_are_consecutive,
+        spectral_trunc,
+        bifourier_trunc,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_grib2_sections_5_6_7_full_with_jump_info<'a>(
+    out: &mut Vec<u8>,
+    values: impl Into<InputValues<'a>>,
+    packing: PackingSpec,
+    ni: Option<u32>,
+    nj: Option<u32>,
+    pl: Option<&[u32]>,
+    j_points_are_consecutive: bool,
+    spectral_trunc: Option<(u32, u32, u32)>,
+    bifourier_trunc: Option<(u32, u32, u8)>,
+    jump_out: Option<&mut Option<crate::decode::JumpInfo>>,
 ) -> Result<(), EncodeError> {
     let values = values.into();
 
@@ -1442,7 +1474,7 @@ pub(crate) fn append_grib2_sections_5_6_7_full<'a>(
             block_size,
             rsi,
             flags,
-        } => crate::encode::ccsds::append_ccsds_sections_5_6_7(
+        } => crate::encode::ccsds::append_ccsds_sections_5_6_7_with_jump_info(
             out,
             values,
             bits_per_value,
@@ -1450,6 +1482,7 @@ pub(crate) fn append_grib2_sections_5_6_7_full<'a>(
             block_size,
             rsi,
             flags,
+            jump_out,
         ),
         PackingSpec::Complex {
             bits_per_value,
@@ -1457,12 +1490,13 @@ pub(crate) fn append_grib2_sections_5_6_7_full<'a>(
             spatial_diff_order,
         } => {
             if bits_per_value <= 24 {
-                crate::encode::complex::append_complex_sections_5_6_7(
+                crate::encode::complex::append_complex_sections_5_6_7_with_jump_info(
                     out,
                     values,
                     bits_per_value,
                     decimal_scale_factor,
                     spatial_diff_order,
+                    jump_out,
                 )
             } else {
                 append_complex_wide_sections_5_6_7(
@@ -1542,6 +1576,15 @@ pub(crate) fn append_grib2_sections_5_6_7_full<'a>(
                 bits_per_value,
                 decimal_scale_factor,
                 lap,
+            )
+        }
+        PackingSpec::SpectralIeee { precision } => {
+            let (j, k, m) = match spectral_trunc {
+                Some(t) => t,
+                None => infer_triangular_truncation(values.len())?,
+            };
+            crate::encode::extra_codecs::append_spectral_ieee_sections_5_6_7(
+                out, values, j, k, m, precision,
             )
         }
         PackingSpec::BifourierComplex {

@@ -10,8 +10,7 @@ use gribx_registry::time::{
 
 use crate::bitstream::{signed2, signed4, u16_be, u32_be, u64_be};
 use crate::encode::packing::{
-    append_grib2_sections_5_6_7_full, encode_signed1, encode_signed4, estimate_sections_5_6_7_len,
-    InputValues, PackingSpec,
+    encode_signed1, encode_signed4, estimate_sections_5_6_7_len, InputValues, PackingSpec,
 };
 use crate::encode::sections::{build_section0, encode_surface_level, step_type_to_stat_proc};
 use crate::error::EncodeError;
@@ -765,11 +764,34 @@ fn resolve_template_packing(
                 drt,
             })
         }
-        50000 => Err(EncodeError::UnsupportedPacking {
-            msg: format!(
-                "template uses decode-only packing template 5.{drt}; pass an explicit packing= override (e.g. packing='simple')"
-            ),
-        }),
+        50000 => {
+            if s5.len() < 29 {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: format!("template Section 5.50000 too short ({} bytes)", s5.len()),
+                });
+            }
+            let tpl_prec = s5[28];
+            if !matches!(tpl_prec, 1 | 2) {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: format!(
+                        "template Section 5.50000 has invalid unpackedSubsetPrecision {tpl_prec}"
+                    ),
+                });
+            }
+            let precision = match bpv_override {
+                Some(32) => 1,
+                Some(64) => 2,
+                Some(other) => {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!(
+                            "spectral_ieee packing requires bits_per_value 32 or 64, got {other}"
+                        ),
+                    });
+                }
+                None => tpl_prec,
+            };
+            Ok(PackingSpec::SpectralIeee { precision })
+        }
         other => Err(EncodeError::UnsupportedPacking {
             msg: format!(
                 "template uses unsupported packing template 5.{other}; pass an explicit packing= override"
@@ -1644,6 +1666,21 @@ pub fn encode_from_template_with_options<'a>(
     packing: TemplatePacking,
     sub_index: usize,
 ) -> Result<Vec<u8>, EncodeError> {
+    let (bytes, _) = encode_from_template_with_options_and_jump_info(
+        template, values, overrides, packing, sub_index, false,
+    )?;
+    Ok(bytes)
+}
+
+/// Clone `template` with overrides and optionally capture [`crate::decode::JumpInfo`] in one pass.
+pub fn encode_from_template_with_options_and_jump_info<'a>(
+    template: &[u8],
+    values: impl Into<InputValues<'a>>,
+    overrides: &TemplateOverrides,
+    packing: TemplatePacking,
+    sub_index: usize,
+    capture_jump_info: bool,
+) -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
     let values = values.into();
     let tpl = extract_template_submessage(template, sub_index)?;
 
@@ -1731,7 +1768,8 @@ pub fn encode_from_template_with_options<'a>(
     }
     out.extend_from_slice(tpl.sec3);
     out.extend_from_slice(s4_ref);
-    append_grib2_sections_5_6_7_full(
+    let mut jump_info = None;
+    crate::encode::packing::append_grib2_sections_5_6_7_full_with_jump_info(
         &mut out,
         values,
         resolved_packing,
@@ -1741,11 +1779,15 @@ pub fn encode_from_template_with_options<'a>(
         grid.j_points_are_consecutive,
         spectral_trunc,
         bifourier_trunc,
+        capture_jump_info.then_some(&mut jump_info),
     )?;
     out.extend_from_slice(b"7777");
     let total_out_len = out.len() as u64;
     out[0..16].copy_from_slice(&build_section0(discipline, total_out_len));
-    Ok(out)
+    if let Some(ref mut ji) = jump_info {
+        ji.msg_len = total_out_len;
+    }
+    Ok((out, jump_info))
 }
 
 #[cfg(test)]
