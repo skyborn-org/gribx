@@ -12,18 +12,22 @@ pub mod header;
 pub mod healpix;
 pub mod j2k;
 pub mod local_sec2;
+pub mod mars;
 pub mod pdt_ext;
 pub mod polytope;
 pub mod projections;
 pub mod remote_index;
+pub mod validate;
 
 pub use bitstream::OutputSlice;
 pub use decode::{
     build_jump_plan, decode_batch_f32, decode_batch_f32_file, decode_batch_f32_managed,
     decode_batch_f64, decode_batch_f64_file, decode_batch_f64_managed, decode_complex_ranges,
-    decode_grib_ranges, decode_submessage, decode_submessage_sliced_payload,
-    plan_submessage_byte_ranges, BitmapJumpIndex, CcsdsRsiIndex, ComplexGroupIndex, DecodeOptions,
-    JumpPlan, RangeSpec, SubmessageByteRange,
+    decode_grib_ranges, decode_grib_ranges_arrow, decode_grib_ranges_compact, decode_submessage,
+    decode_submessage_arrow, decode_submessage_compact, decode_submessage_sliced_payload,
+    msb_bitmap_to_lsb, plan_submessage_byte_ranges, ArrowDecodeResult, BitmapJumpIndex,
+    CcsdsRsiIndex, CompactDecodeResult, CompactDtype, CompactValues, ComplexGroupIndex,
+    DecodeOptions, JumpPlan, RangeSpec, SubmessageByteRange,
 };
 pub use encode::{
     append_ccsds_sections_5_6_7, append_complex_sections_5_6_7, append_log_simple_sections_5_6_7,
@@ -63,6 +67,7 @@ pub use healpix::{
     build_grib2_healpix_section3, healpix_latlons, parse_grib2_healpix_section3, HealpixParams,
 };
 pub use local_sec2::{parse_grib1_local, parse_grib2_section2, LocalSectionInfo};
+pub use mars::{expand_mars_date_range, match_scalar_parts, parse_mars_value};
 pub use pdt_ext::{
     build_extended_section4, encode_dual_surface_layer, encode_scaled_i32,
     parse_grib2_satellite_pdt, parse_specialized_pdt, AerosolOpticalPdtInfo, CategoricalPdtInfo,
@@ -88,4 +93,8 @@ pub use remote_index::{
     parse_ecmwf_index, parse_noaa_idx, parse_remote_index, scan_files_metadata_parallel,
     scan_files_metadata_parallel_with_options, ByteSpan, CoalescedRange, CoalescedSlice,
     RemoteIndexEntry, VirtualChunkRef, VirtualVarSpec,
+};
+pub use validate::{
+    validate_grib_bytes, validate_grib_file, validate_grib_files, ValidateFileReport,
+    ValidationIssue,
 };
