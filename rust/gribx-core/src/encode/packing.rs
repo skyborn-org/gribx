@@ -122,6 +122,8 @@ pub enum PackingSpec {
         sub_trunc: Option<u16>,
         laplacian_bits: Option<u64>,
     },
+    /// Template `5.50000`: Spectral data - IEEE floating point (`precision=1` f32, `precision=2` f64).
+    SpectralIeee { precision: u8 },
     /// Template `5.53`: Bi-Fourier spectral LAM data - complex packing.
     BifourierComplex {
         bits_per_value: u8,
@@ -1052,6 +1054,9 @@ pub fn estimate_sections_5_6_7_len(values_len: usize, packing: PackingSpec) -> u
                     .div_ceil(8)
                     .max(values_len * 4)
         }
+        PackingSpec::SpectralIeee { precision } => {
+            29 + 6 + 5 + values_len * if precision == 1 { 4 } else { 8 }
+        }
         PackingSpec::BifourierComplex { bits_per_value, .. } => {
             35 + 6
                 + 5
@@ -1542,6 +1547,15 @@ pub(crate) fn append_grib2_sections_5_6_7_full<'a>(
                 bits_per_value,
                 decimal_scale_factor,
                 lap,
+            )
+        }
+        PackingSpec::SpectralIeee { precision } => {
+            let (j, k, m) = match spectral_trunc {
+                Some(t) => t,
+                None => infer_triangular_truncation(values.len())?,
+            };
+            crate::encode::extra_codecs::append_spectral_ieee_sections_5_6_7(
+                out, values, j, k, m, precision,
             )
         }
         PackingSpec::BifourierComplex {

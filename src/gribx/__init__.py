@@ -212,8 +212,12 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "decode_compact": (".compact", "decode_compact"),
     "decode_masked": (".compact", "decode_masked"),
     "DatasetBuildError": (".hypercube", "DatasetBuildError"),
+    "Field": (".fieldlist", "Field"),
+    "FieldList": (".fieldlist", "FieldList"),
     "clear_index_cache": (".hypercube", "clear_index_cache"),
+    "concat_fieldlists": (".fieldlist", "concat_fieldlists"),
     "extract_points": (".hypercube", "extract_points"),
+    "open_fieldlist": (".fieldlist", "open_fieldlist"),
     "open_fieldset": (".hypercube", "open_fieldset"),
     "open_file": (".hypercube", "open_file"),
     "open_mfdataset": (".mfdataset", "open_mfdataset"),
@@ -232,7 +236,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"compact", "hypercube", "mfdataset", "remote", "writer", "xarray_plugin"}
+    {"compact", "fieldlist", "hypercube", "mfdataset", "remote", "writer", "xarray_plugin"}
 )
 
 
@@ -256,6 +260,8 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "DatasetBuildError",
+    "Field",
+    "FieldList",
     "GribArrowArray",
     "GribIndex",
     "GribxBackendEntrypoint",
@@ -271,6 +277,7 @@ __all__ = [
     "compact_to_masked_array",
     "compare_grib",
     "compare_grib_files",
+    "concat_fieldlists",
     "decode_arrow",
     "decode_compact",
     "decode_masked",
@@ -289,6 +296,7 @@ __all__ = [
     "lookup_grib2_param",
     "open_dataset",
     "open_datasets",
+    "open_fieldlist",
     "open_fieldset",
     "open_file",
     "open_mfdataset",
