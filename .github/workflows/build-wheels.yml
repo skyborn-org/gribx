@@ -158,7 +158,7 @@ jobs:
           WHL=$(find dist -name '*-cp312-*manylinux2014_x86_64*.whl' | head -n 1)
           pip install --no-deps "$WHL"
           SO=$(python -B -c 'import gribx._gribx_rs as m; print(m.__file__)')
-          if ldd "$SO" | grep -E "eccodes|openjp2|aec|png"; then
+          if ldd "$SO" | grep -iE "lib(eccodes|openjp2|aec|png)"; then
             exit 1
           fi
           python -B - <<'PY'
@@ -272,7 +272,7 @@ jobs:
           print(f"macOS wheel allowlist & parity verified ({len(whls)} wheels)")
           PY
           SO=$("$RUNNER_TEMP/smoke-venv/bin/python" -B -c 'import gribx._gribx_rs as m; print(m.__file__)')
-          if otool -L "$SO" | grep -E "eccodes|openjp2|aec|png"; then
+          if otool -L "$SO" | grep -iE "lib(eccodes|openjp2|aec|png)"; then
             exit 1
           fi
           "$RUNNER_TEMP/smoke-venv/bin/python" -B - <<'PY'
