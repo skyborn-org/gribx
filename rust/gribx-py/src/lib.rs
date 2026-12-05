@@ -4843,10 +4843,11 @@ impl GribIndex {
                     .checked_add(r.len)
                     .ok_or_else(|| PyValueError::new_err("window point count overflow"))?;
             }
-            total_pts = total_pts
-                .checked_add(row_pts)
-                .ok_or_else(|| PyValueError::new_err("total grouped decode point count overflow"))?;
-            lengths.push(i64::try_from(row_pts).map_err(|_| PyValueError::new_err("len overflow"))?);
+            total_pts = total_pts.checked_add(row_pts).ok_or_else(|| {
+                PyValueError::new_err("total grouped decode point count overflow")
+            })?;
+            lengths
+                .push(i64::try_from(row_pts).map_err(|_| PyValueError::new_err("len overflow"))?);
             row_offsets.push(total_pts);
             parsed_ranges.push(rvec);
         }
@@ -5074,10 +5075,7 @@ impl GribIndex {
         out.set_item("values", values_any)?;
         out.set_item("latitudes", PyArray1::from_vec(py, plan.latitudes))?;
         out.set_item("longitudes", PyArray1::from_vec(py, plan.longitudes))?;
-        let ranges_list = PyList::new(
-            py,
-            plan.ranges.iter().map(|r| (r.start, r.len)),
-        )?;
+        let ranges_list = PyList::new(py, plan.ranges.iter().map(|r| (r.start, r.len)))?;
         out.set_item("ranges", ranges_list)?;
         out.set_item("total_points", total_pts)?;
         out.set_item("md5GridSection", first_hash)?;

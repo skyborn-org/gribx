@@ -691,8 +691,8 @@ fn plan_intervals_reduced_gg(
                 }
                 let i_lo =
                     (((a - COORD_EPS) / dlon).floor() as isize - 1).clamp(0, row_count as isize);
-                let i_hi =
-                    (((b + COORD_EPS) / dlon).ceil() as isize + 1).clamp(-1, row_count as isize - 1);
+                let i_hi = (((b + COORD_EPS) / dlon).ceil() as isize + 1)
+                    .clamp(-1, row_count as isize - 1);
                 if i_lo <= i_hi {
                     for i in (i_lo as usize)..=(i_hi as usize) {
                         let lon_i = (i as f64) * 360.0 / rc_f;
@@ -1042,16 +1042,16 @@ fn recurse_healpix_nested(
         min_dot = min_dot.min(dot3(c_xyz, latlon_to_unit_xyz(clat, clon)));
     }
     let r_max = min_dot.clamp(-1.0, 1.0).acos() + ctx.pixel_margin_rad;
-    let (full_lon, dlon_cap) = if lat_c.abs().to_radians() + r_max >= std::f64::consts::FRAC_PI_2 - 1.0e-5
-    {
-        (true, 180.0)
-    } else {
-        let cap = (r_max.sin() / lat_c.to_radians().cos())
-            .clamp(-1.0, 1.0)
-            .asin()
-            .to_degrees();
-        (cap >= 180.0 - 1.0e-4, cap)
-    };
+    let (full_lon, dlon_cap) =
+        if lat_c.abs().to_radians() + r_max >= std::f64::consts::FRAC_PI_2 - 1.0e-5 {
+            (true, 180.0)
+        } else {
+            let cap = (r_max.sin() / lat_c.to_radians().cos())
+                .clamp(-1.0, 1.0)
+                .asin()
+                .to_degrees();
+            (cap >= 180.0 - 1.0e-4, cap)
+        };
 
     match decide_quad(lat_lo, lat_hi, lat_c, lon_c, dlon_cap, full_lon) {
         QuadDecision::Prune => {}
@@ -1068,16 +1068,7 @@ fn recurse_healpix_nested(
         }
         QuadDecision::Recurse => {
             let sub_block = (half as usize) * (half as usize);
-            recurse_healpix_nested(
-                ctx,
-                face,
-                ix0,
-                iy0,
-                half,
-                ipf_base,
-                decide_quad,
-                test_leaf,
-            );
+            recurse_healpix_nested(ctx, face, ix0, iy0, half, ipf_base, decide_quad, test_leaf);
             recurse_healpix_nested(
                 ctx,
                 face,
@@ -1225,7 +1216,8 @@ fn plan_healpix_with_polygon(
                 quad_lons.clear();
                 push_wrapped_lon_span(&mut quad_lons, lon_c - dlon_cap, lon_c + dlon_cap);
                 coalesce_lon_intervals(&mut quad_lons);
-                if !poly.is_polar && !intervals_overlap(&quad_lons, &poly.wrapped_lon_bounds, COORD_EPS)
+                if !poly.is_polar
+                    && !intervals_overlap(&quad_lons, &poly.wrapped_lon_bounds, COORD_EPS)
                 {
                     return QuadDecision::Prune;
                 }
@@ -1540,9 +1532,7 @@ pub fn plan_bbox_ranges(
     }
 
     plan_fallback_coords(grid, lat_lo, lat_hi, include_coords, |lat, lon, _| {
-        lat >= lat_lo - COORD_EPS
-            && lat <= lat_hi + COORD_EPS
-            && lon_in_intervals(lon, &lon_ivs)
+        lat >= lat_lo - COORD_EPS && lat <= lat_hi + COORD_EPS && lon_in_intervals(lon, &lon_ivs)
     })
 }
 
@@ -1580,14 +1570,8 @@ pub fn nearest_point_index(
                     } else {
                         (d_lat / q_lat.to_radians().cos()).min(180.0)
                     };
-                    let plan = plan_bbox_ranges(
-                        grid,
-                        lat_lo,
-                        lat_hi,
-                        q_lon - d_lon,
-                        q_lon + d_lon,
-                        true,
-                    )?;
+                    let plan =
+                        plan_bbox_ranges(grid, lat_lo, lat_hi, q_lon - d_lon, q_lon + d_lon, true)?;
                     if !plan.ranges.is_empty() && plan.total_points > 0 {
                         let (idx, lat, lon, best_dot) = best_from_plan(&plan, q_xyz)?;
                         if d_lat >= 180.0 || best_dot >= d_lat.to_radians().cos() {
@@ -1611,14 +1595,8 @@ pub fn nearest_point_index(
                     } else {
                         (d_deg / q_lat.to_radians().cos()).min(180.0)
                     };
-                    let plan = plan_bbox_ranges(
-                        grid,
-                        lat_lo,
-                        lat_hi,
-                        q_lon - d_lon,
-                        q_lon + d_lon,
-                        true,
-                    )?;
+                    let plan =
+                        plan_bbox_ranges(grid, lat_lo, lat_hi, q_lon - d_lon, q_lon + d_lon, true)?;
                     if !plan.ranges.is_empty() && plan.total_points > 0 {
                         let (idx, lat, lon, best_dot) = best_from_plan(&plan, q_xyz)?;
                         if d_deg >= 180.0 || best_dot >= d_deg.to_radians().cos() {
@@ -2074,8 +2052,7 @@ mod tests {
             GeoPolygon::new(&[(10.0, 165.0), (15.0, -165.0), (50.0, -170.0), (45.0, 170.0)])
                 .unwrap(),
             GeoPolygon::new(&[(72.0, 0.0), (78.0, 90.0), (72.0, 180.0), (75.0, 270.0)]).unwrap(),
-            GeoPolygon::new(&[(-40.0, 345.0), (-40.0, 20.0), (10.0, 10.0), (5.0, 350.0)])
-                .unwrap(),
+            GeoPolygon::new(&[(-40.0, 345.0), (-40.0, 20.0), (10.0, 10.0), (5.0, 350.0)]).unwrap(),
         ] {
             let plan = plan_polygon_ranges(&grid, &poly, true).unwrap();
             let (exp_idx, exp_lats, exp_lons) = brute_force_polygon_points(&grid, &poly);
@@ -2177,9 +2154,7 @@ mod tests {
             make_meta("0123456789abcdef0123456789abcdef", 0),
             make_meta("fedcba9876543210fedcba9876543210", 128),
         ];
-        assert!(
-            validate_grid_hash(&metas, &[0], "0123456789ABCDEF0123456789ABCDEF").is_ok()
-        );
+        assert!(validate_grid_hash(&metas, &[0], "0123456789ABCDEF0123456789ABCDEF").is_ok());
         let err =
             validate_grid_hash(&metas, &[0, 1], "0123456789abcdef0123456789abcdef").unwrap_err();
         let msg = err.to_string();

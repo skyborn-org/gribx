@@ -72,6 +72,11 @@ pub use pdt_ext::{
     SpectralBandInfo, TilePdtInfo, WavePeriodRangePdtInfo, WaveSpectraPdtInfo,
     WavelengthIntervalSpec,
 };
+pub use polytope::{
+    coalesce_range_specs, decode_grouped_ranges_f32, decode_grouped_ranges_f64,
+    nearest_point_index, plan_bbox_ranges, plan_polygon_ranges, validate_grid_hash, GeoPolygon,
+    PoleMode, PolygonPlan,
+};
 pub use projections::{
     build_projection_section3, parse_projection_section3, parse_uuid_hex, projection_latlons,
     AlbersGrid, EarthShape, LambertAzimuthalEqualAreaGrid, ProjectionGrid, ScanningMode,
@@ -83,9 +88,4 @@ pub use remote_index::{
     parse_ecmwf_index, parse_noaa_idx, parse_remote_index, scan_files_metadata_parallel,
     scan_files_metadata_parallel_with_options, ByteSpan, CoalescedRange, CoalescedSlice,
     RemoteIndexEntry, VirtualChunkRef, VirtualVarSpec,
-};
-pub use polytope::{
-    coalesce_range_specs, decode_grouped_ranges_f32, decode_grouped_ranges_f64,
-    nearest_point_index, plan_bbox_ranges, plan_polygon_ranges, validate_grid_hash, GeoPolygon,
-    PoleMode, PolygonPlan,
 };
