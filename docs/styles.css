@@ -450,7 +450,7 @@ pre {
   width: 128px;
   height: 128px;
   margin-bottom: 26px;
-  filter: drop-shadow(0 10px 22px rgba(13, 79, 139, 0.22));
+  filter: drop-shadow(0 12px 24px rgba(0, 0, 0, 0.22));
 }
 
 .hero-tag {

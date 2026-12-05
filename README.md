@@ -6,7 +6,10 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-logo.svg" alt="gribx emblem" width="112" height="112" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-logo.svg" />
+    <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-logo.svg" alt="gribx emblem" width="112" height="112" />
+  </picture>
 </p>
 
 <h1 align="center">gribx</h1>
