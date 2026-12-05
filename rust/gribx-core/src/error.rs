@@ -41,6 +41,12 @@ pub enum DecodeError {
         msg_len: usize,
         sub_index: u32,
     },
+    #[error("I/O error reading byte offset {offset}: {source}")]
+    Io {
+        offset: u64,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 #[derive(Debug, Error)]

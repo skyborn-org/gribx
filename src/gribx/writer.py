@@ -16,6 +16,7 @@ import numpy as np
 import xarray as xr
 
 from . import (
+    JumpInfo,
     encode_grib2_message,
     lookup_grib2_param,
     write_grib2_messages,
@@ -1212,7 +1213,9 @@ def to_grib(
     bundle_submessages: bool = False,
     sub_index: int = 0,
     key_overrides: Mapping[str, Any] | None = None,
-) -> None:
+    jump_info_path: str | os.PathLike[str] | None = None,
+    return_jump_info: bool = False,
+) -> list[JumpInfo] | None:
     """Write an ``xarray.Dataset`` or ``xarray.DataArray`` to a GRIB1 or GRIB2 file."""
     ds = _as_dataset(dataset)
     if not ds.data_vars:
@@ -1355,6 +1358,7 @@ def to_grib(
                 fh.write(msg_bytes)
         return
 
+    want_jump_info = jump_info_path is not None or bool(return_jump_info)
     write_kwargs: dict[str, Any] = {"mode": norm_mode}
     if defs_list is not None:
         write_kwargs["definitions_path"] = defs_list
@@ -1364,7 +1368,20 @@ def to_grib(
         write_kwargs["edition"] = resolved_edition
     if clean_key_overrides is not None:
         write_kwargs["key_overrides"] = clean_key_overrides
+    if want_jump_info:
+        write_kwargs["return_jump_info"] = True
+        _, jump_infos = write_grib2_messages(os.fspath(path), all_messages, **write_kwargs)
+        if jump_info_path is not None:
+            sidecar_p = os.fspath(jump_info_path)
+            parent = os.path.dirname(sidecar_p) or "."
+            base = os.path.basename(sidecar_p)
+            tmp_p = os.path.join(parent, f".{base}.tmp.{os.getpid()}")
+            with open(tmp_p, "w", encoding="utf-8") as fh:
+                fh.write(JumpInfo.sidecar_to_json(jump_infos))
+            os.replace(tmp_p, sidecar_p)
+        return jump_infos if return_jump_info else None
     write_grib2_messages(os.fspath(path), all_messages, **write_kwargs)
+    return None
 
 
 canonical_dataset_to_grib = to_grib

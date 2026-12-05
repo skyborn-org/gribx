@@ -6,15 +6,20 @@ pub mod extra_codecs;
 pub mod grib1;
 pub mod grib2;
 pub mod jump;
+pub mod jump_info;
 pub mod legacy_packing;
 pub mod scanning;
 pub mod spectral;
 
 pub use jump::{
     build_jump_plan, decode_complex_ranges, decode_grib_ranges, decode_submessage_sliced_payload,
-    plan_submessage_byte_ranges, BitmapJumpIndex, CcsdsRsiIndex, ComplexGroupIndex, JumpPlan,
-    RangeSpec, SubmessageByteRange,
+    decode_submessage_sliced_payload_with_bitmap, plan_submessage_byte_ranges, BitmapJumpIndex,
+    CcsdsRsiIndex, ComplexGroupIndex, JumpPlan, RangeSpec, SubmessageByteRange,
 };
+pub(crate) use jump_info::{
+    build_ccsds_jump_info_from_capture, build_complex_jump_info_from_capture,
+};
+pub use jump_info::{index_jump_info_entries, jump_decode_from_source, JumpInfo, JumpInfoKind};
 
 use rayon::prelude::*;
 

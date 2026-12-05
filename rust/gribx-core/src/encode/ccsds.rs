@@ -1,5 +1,7 @@
 //! Pure-Rust CCSDS 121.0-B-3 Adaptive Entropy Coding (AEC) and GRIB2 Template `5.42` encoder.
 
+use crate::bitstream::{codes_pow10, codes_pow2};
+use crate::decode::{build_ccsds_jump_info_from_capture, JumpInfo};
 use crate::encode::packing::{encode_signed2, InputValues};
 use crate::error::EncodeError;
 
@@ -353,10 +355,39 @@ struct StreamingAecEncoder<'a> {
     block_in_rsi: usize,
     zero_run: Option<ZeroRunState>,
     coded_buf: [u32; 64],
+    payload_start: usize,
+    rsi_samples: usize,
+    num_rsis: usize,
+    blocks_emitted: usize,
+    rsi_bit_offsets: Option<&'a mut Vec<u64>>,
 }
 
 impl<'a> StreamingAecEncoder<'a> {
-    fn new(out: &'a mut Vec<u8>, bits_per_sample: u8, block_size: u8, rsi: u16, flags: u8) -> Self {
+    fn new(
+        out: &'a mut Vec<u8>,
+        bits_per_sample: u8,
+        block_size: u8,
+        rsi: u16,
+        flags: u8,
+        n_vals: usize,
+        mut rsi_bit_offsets: Option<&'a mut Vec<u64>>,
+    ) -> Self {
+        let payload_start = out.len();
+        let bs = block_size as usize;
+        let rsi_usize = rsi as usize;
+        let rsi_samples = bs.saturating_mul(rsi_usize);
+        let num_rsis = if rsi_samples > 0 {
+            n_vals.div_ceil(rsi_samples)
+        } else {
+            0
+        };
+        if let Some(ref mut offsets) = rsi_bit_offsets {
+            offsets.clear();
+            if num_rsis > 0 {
+                offsets.reserve(num_rsis);
+                offsets.push(0u64);
+            }
+        }
         let preprocess = (flags & CCSDS_FLAG_DATA_PREPROCESS) != 0;
         let signed = (flags & CCSDS_FLAG_DATA_SIGNED) != 0;
         let pad_rsi = (flags & CCSDS_FLAG_PAD_RSI) != 0;
@@ -365,8 +396,8 @@ impl<'a> StreamingAecEncoder<'a> {
         Self {
             writer: AecBitWriter::new(out),
             bps: bits_per_sample,
-            bs: block_size as usize,
-            rsi_usize: rsi as usize,
+            bs,
+            rsi_usize,
             preprocess,
             signed,
             pad_rsi,
@@ -376,6 +407,28 @@ impl<'a> StreamingAecEncoder<'a> {
             block_in_rsi: 0,
             zero_run: None,
             coded_buf: [0u32; 64],
+            payload_start,
+            rsi_samples,
+            num_rsis,
+            blocks_emitted: 0,
+            rsi_bit_offsets,
+        }
+    }
+
+    #[inline]
+    fn record_captured_rsi(&mut self, restartable: bool) {
+        if let Some(ref mut offsets) = self.rsi_bit_offsets {
+            let samples_done = self.blocks_emitted.saturating_mul(self.bs);
+            let bit_pos = ((self.writer.buf.len() - self.payload_start) * 8
+                + self.writer.bits_in_acc as usize) as u64;
+            while offsets.len() < self.num_rsis && samples_done >= offsets.len() * self.rsi_samples
+            {
+                if samples_done == offsets.len() * self.rsi_samples && restartable {
+                    offsets.push(bit_pos);
+                } else {
+                    offsets.push(u64::MAX);
+                }
+            }
         }
     }
 
@@ -389,6 +442,7 @@ impl<'a> StreamingAecEncoder<'a> {
                 zr.run,
                 zr.ros_target,
             );
+            self.blocks_emitted += zr.run as usize;
             self.block_in_rsi += zr.run as usize;
             if self.block_in_rsi >= self.rsi_usize {
                 self.block_in_rsi %= self.rsi_usize;
@@ -396,6 +450,8 @@ impl<'a> StreamingAecEncoder<'a> {
                     self.writer.align_to_byte();
                 }
             }
+            let restartable = self.block_in_rsi == 0 || !self.pad_rsi;
+            self.record_captured_rsi(restartable);
         }
     }
 
@@ -491,23 +547,10 @@ impl<'a> StreamingAecEncoder<'a> {
                 ros_target,
                 max_seg,
             };
-            if zr.run == zr.max_seg {
-                write_zero_run(
-                    &mut self.writer,
-                    self.id_len,
-                    zr.ref_sample,
-                    zr.run,
-                    zr.ros_target,
-                );
-                self.block_in_rsi += zr.run as usize;
-                if self.block_in_rsi >= self.rsi_usize {
-                    self.block_in_rsi %= self.rsi_usize;
-                    if self.pad_rsi {
-                        self.writer.align_to_byte();
-                    }
-                }
-            } else {
-                self.zero_run = Some(zr);
+            let flush_now = zr.run == zr.max_seg;
+            self.zero_run = Some(zr);
+            if flush_now {
+                self.flush_zero_run();
             }
             return;
         }
@@ -541,6 +584,7 @@ impl<'a> StreamingAecEncoder<'a> {
             }
         }
 
+        self.blocks_emitted += 1;
         self.block_in_rsi += 1;
         if self.preprocess && self.block_in_rsi >= self.rsi_usize {
             self.block_in_rsi = 0;
@@ -548,6 +592,8 @@ impl<'a> StreamingAecEncoder<'a> {
                 self.writer.align_to_byte();
             }
         }
+        let restartable = self.block_in_rsi == 0 || (!self.preprocess && !self.pad_rsi);
+        self.record_captured_rsi(restartable);
     }
 
     #[inline]
@@ -610,7 +656,15 @@ pub fn encode_ccsds_aec(
         .div_ceil(8)
         + samples.len().div_ceil(block_size as usize);
     let mut out = Vec::with_capacity(est_bytes);
-    let mut enc = StreamingAecEncoder::new(&mut out, bits_per_sample, block_size, rsi, flags);
+    let mut enc = StreamingAecEncoder::new(
+        &mut out,
+        bits_per_sample,
+        block_size,
+        rsi,
+        flags,
+        samples.len(),
+        None,
+    );
     for chunk in samples.chunks(block_size as usize) {
         enc.push_block(chunk);
     }
@@ -835,10 +889,12 @@ fn stream_quantized_ccsds<T: InputFloat>(
     out: &mut Vec<u8>,
     slice: &[T],
     has_nan: bool,
+    n_coded: usize,
     sp: &ScaleParams,
     block_size: u8,
     rsi: u16,
     ccsds_flags: u8,
+    rsi_bit_offsets: Option<&mut Vec<u64>>,
 ) {
     let ref_f64 = sp.ref_f32 as f64;
     let inv_bin = 2.0_f64.powi(-(sp.bin_scale as i32));
@@ -847,7 +903,15 @@ fn stream_quantized_ccsds<T: InputFloat>(
     let max_int = max_int_u64 as u32;
     let bs = block_size as usize;
 
-    let mut enc = StreamingAecEncoder::new(out, sp.bpv, block_size, rsi, ccsds_flags);
+    let mut enc = StreamingAecEncoder::new(
+        out,
+        sp.bpv,
+        block_size,
+        rsi,
+        ccsds_flags,
+        n_coded,
+        rsi_bit_offsets,
+    );
     let mut block_buf = [0u32; 64];
 
     if !has_nan {
@@ -976,6 +1040,31 @@ pub fn append_ccsds_sections_5_6_7(
     rsi: u16,
     ccsds_flags: u8,
 ) -> Result<(), EncodeError> {
+    append_ccsds_sections_5_6_7_with_jump_info(
+        out,
+        values,
+        bits_per_value,
+        decimal_scale_factor,
+        block_size,
+        rsi,
+        ccsds_flags,
+        None,
+    )
+}
+
+/// Encode GRIB2 Sections 5 (`5.42`), 6, and 7 directly into `out`, optionally capturing
+/// [`JumpInfo`] (exact RSI bit offsets) in a single pass with zero bitstream re-scan.
+#[allow(clippy::too_many_arguments)]
+pub fn append_ccsds_sections_5_6_7_with_jump_info(
+    out: &mut Vec<u8>,
+    values: InputValues<'_>,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+    block_size: u8,
+    rsi: u16,
+    ccsds_flags: u8,
+    jump_out: Option<&mut Option<JumpInfo>>,
+) -> Result<(), EncodeError> {
     if bits_per_value > 32 {
         return Err(EncodeError::UnsupportedPacking {
             msg: format!("CCSDS packing bits_per_value={bits_per_value} exceeds max 32"),
@@ -1006,11 +1095,33 @@ pub fn append_ccsds_sections_5_6_7(
     if sp.is_constant || sp.bpv == 0 || scan.n_coded == 0 {
         out.reserve(25 + sec6_len + 5);
         append_section5_template42(out, scan.n_coded, &sp, ccsds_flags, block_size, rsi)?;
+        let sec6_start = out.len();
         match values {
             InputValues::F32(s) => append_section6_direct(out, s, scan.has_nan),
             InputValues::F64(s) => append_section6_direct(out, s, scan.has_nan),
         }
+        let sec7_start = out.len();
         out.extend_from_slice(&[0, 0, 0, 5, 7]);
+        if let Some(slot) = jump_out {
+            *slot = Some(build_ccsds_jump_info_from_capture(
+                0,
+                0,
+                0,
+                scan.has_nan.then_some(sec6_start as u64),
+                scan.has_nan.then_some(sec6_len as u64),
+                (sec7_start + 5) as u64,
+                0,
+                ccsds_flags,
+                sp.bpv,
+                block_size as u16,
+                rsi,
+                scan.n_coded,
+                sp.ref_f32 as f64,
+                codes_pow2(sp.bin_scale as i32),
+                codes_pow10(-(sp.dec_scale as i32) as i64),
+                Vec::new(),
+            ));
+        }
         return Ok(());
     }
 
@@ -1019,6 +1130,7 @@ pub fn append_ccsds_sections_5_6_7(
     out.reserve(25 + sec6_len + 5 + est_payload);
 
     append_section5_template42(out, scan.n_coded, &sp, ccsds_flags, block_size, rsi)?;
+    let sec6_start = out.len();
     match values {
         InputValues::F32(s) => append_section6_direct(out, s, scan.has_nan),
         InputValues::F64(s) => append_section6_direct(out, s, scan.has_nan),
@@ -1026,19 +1138,61 @@ pub fn append_ccsds_sections_5_6_7(
 
     let sec7_start = out.len();
     out.extend_from_slice(&[0, 0, 0, 0, 7]);
+    let mut captured_offsets = Vec::new();
+    let offsets_opt = jump_out.as_ref().map(|_| &mut captured_offsets);
     match values {
         InputValues::F32(s) => {
-            stream_quantized_ccsds(out, s, scan.has_nan, &sp, block_size, rsi, ccsds_flags);
+            stream_quantized_ccsds(
+                out,
+                s,
+                scan.has_nan,
+                scan.n_coded,
+                &sp,
+                block_size,
+                rsi,
+                ccsds_flags,
+                offsets_opt,
+            );
         }
         InputValues::F64(s) => {
-            stream_quantized_ccsds(out, s, scan.has_nan, &sp, block_size, rsi, ccsds_flags);
+            stream_quantized_ccsds(
+                out,
+                s,
+                scan.has_nan,
+                scan.n_coded,
+                &sp,
+                block_size,
+                rsi,
+                ccsds_flags,
+                offsets_opt,
+            );
         }
     }
-    let sec7_len =
-        u32::try_from(out.len() - sec7_start).map_err(|_| EncodeError::EncodingFailed {
-            msg: "CCSDS Section 7 payload exceeds u32::MAX".to_string(),
-        })?;
+    let sec7_len_usize = out.len() - sec7_start;
+    let sec7_len = u32::try_from(sec7_len_usize).map_err(|_| EncodeError::EncodingFailed {
+        msg: "CCSDS Section 7 payload exceeds u32::MAX".to_string(),
+    })?;
     out[sec7_start..sec7_start + 4].copy_from_slice(&sec7_len.to_be_bytes());
+    if let Some(slot) = jump_out {
+        *slot = Some(build_ccsds_jump_info_from_capture(
+            0,
+            0,
+            0,
+            scan.has_nan.then_some(sec6_start as u64),
+            scan.has_nan.then_some(sec6_len as u64),
+            (sec7_start + 5) as u64,
+            sec7_len_usize.saturating_sub(5) as u64,
+            ccsds_flags,
+            sp.bpv,
+            block_size as u16,
+            rsi,
+            scan.n_coded,
+            sp.ref_f32 as f64,
+            codes_pow2(sp.bin_scale as i32),
+            codes_pow10(-(sp.dec_scale as i32) as i64),
+            captured_offsets,
+        ));
+    }
     Ok(())
 }
 
@@ -1476,5 +1630,62 @@ mod tests {
             DEFAULT_CCSDS_FLAGS
         )
         .is_err());
+    }
+
+    #[test]
+    fn ccsds_capture_matches_rsi_index_build_bit_for_bit() {
+        use crate::decode::{CcsdsRsiIndex, JumpInfoKind};
+
+        let n = 311usize;
+        let mut vals: Vec<f64> = (0..n)
+            .map(|i| {
+                if i < 90 {
+                    250.0 // long constant run -> triggers zero-run + ROS
+                } else if i % 13 == 0 {
+                    f64::NAN
+                } else {
+                    260.0 + ((i * 17) % 97) as f64 * 0.25
+                }
+            })
+            .collect();
+        vals[40] = f64::NAN;
+
+        for flags in [
+            DEFAULT_CCSDS_FLAGS,
+            DEFAULT_CCSDS_FLAGS | CCSDS_FLAG_PAD_RSI,
+            CCSDS_FLAG_MSB | CCSDS_FLAG_PAD_RSI,
+        ] {
+            let mut buf = Vec::new();
+            let mut captured = None;
+            append_ccsds_sections_5_6_7_with_jump_info(
+                &mut buf,
+                InputValues::F64(&vals),
+                16,
+                0,
+                16,
+                3,
+                flags,
+                Some(&mut captured),
+            )
+            .unwrap();
+            let ji = captured.expect("expected captured JumpInfo for non-constant CCSDS");
+            let (sec5, sec6, sec7) = split_sections_5_6_7(&buf);
+            let n_coded = u32::from_be_bytes([sec5[5], sec5[6], sec5[7], sec5[8]]) as usize;
+            let rebuilt = CcsdsRsiIndex::build(&sec5[11..], &sec7[5..], n_coded).unwrap();
+
+            assert_eq!(ji.sec6_len, Some(sec6.len() as u64));
+            assert_eq!(ji.sec7_payload_len, (sec7.len() - 5) as u64);
+            match ji.kind {
+                JumpInfoKind::Ccsds {
+                    rsi_bit_offsets,
+                    n_vals,
+                    ..
+                } => {
+                    assert_eq!(n_vals, n_coded);
+                    assert_eq!(rsi_bit_offsets, rebuilt.rsi_bit_offsets);
+                }
+                _ => panic!("expected JumpInfoKind::Ccsds"),
+            }
+        }
     }
 }

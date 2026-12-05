@@ -14,6 +14,7 @@ pub mod j2k;
 pub mod local_sec2;
 pub mod pdt_ext;
 pub mod projections;
+pub mod range_source;
 pub mod remote_index;
 
 pub use bitstream::OutputSlice;
@@ -21,19 +22,23 @@ pub use decode::{
     build_jump_plan, decode_batch_f32, decode_batch_f32_file, decode_batch_f32_managed,
     decode_batch_f64, decode_batch_f64_file, decode_batch_f64_managed, decode_complex_ranges,
     decode_grib_ranges, decode_submessage, decode_submessage_sliced_payload,
+    decode_submessage_sliced_payload_with_bitmap, index_jump_info_entries, jump_decode_from_source,
     plan_submessage_byte_ranges, BitmapJumpIndex, CcsdsRsiIndex, ComplexGroupIndex, DecodeOptions,
-    JumpPlan, RangeSpec, SubmessageByteRange,
+    JumpInfo, JumpInfoKind, JumpPlan, RangeSpec, SubmessageByteRange,
 };
 pub use encode::{
-    append_ccsds_sections_5_6_7, append_complex_sections_5_6_7, append_log_simple_sections_5_6_7,
-    append_run_length_sections_5_6_7, append_spectral_complex_sections_5_6_7,
-    append_spectral_simple_sections_5_6_7, bundle_grib2_messages, bundle_grib2_messages_slices,
-    bundle_grib2_messages_to_writer, encode_and_write_grib1_wavefront,
-    encode_and_write_grib2_wavefront, encode_ccsds_aec, encode_from_template, encode_grib1_message,
-    encode_grib2_batch, encode_grib2_message, encode_ibm_f32, encode_signed1, encode_signed2,
-    encode_signed4, encode_surface_level, step_type_to_stat_proc, BitWriter, EncodeJob,
-    EnsembleSpec, Grib1EncodeJob, Grib1EncodeSpec, Grib2EncodeSpec, GridSpec, InputValues,
-    PackingSpec, StatisticalSpec, CCSDS_FLAG_DATA_3BYTE, CCSDS_FLAG_DATA_PREPROCESS,
+    append_ccsds_sections_5_6_7, append_ccsds_sections_5_6_7_with_jump_info,
+    append_complex_sections_5_6_7, append_complex_sections_5_6_7_with_jump_info,
+    append_log_simple_sections_5_6_7, append_run_length_sections_5_6_7,
+    append_spectral_complex_sections_5_6_7, append_spectral_simple_sections_5_6_7,
+    bundle_grib2_messages, bundle_grib2_messages_slices, bundle_grib2_messages_to_writer,
+    encode_and_write_grib1_wavefront, encode_and_write_grib2_wavefront,
+    encode_and_write_grib2_wavefront_with_jump_info, encode_ccsds_aec, encode_from_template,
+    encode_from_template_with_options_and_jump_info, encode_grib1_message, encode_grib2_batch,
+    encode_grib2_message, encode_grib2_message_with_jump_info, encode_ibm_f32, encode_signed1,
+    encode_signed2, encode_signed4, encode_surface_level, step_type_to_stat_proc, BitWriter,
+    EncodeJob, EnsembleSpec, Grib1EncodeJob, Grib1EncodeSpec, Grib2EncodeSpec, GridSpec,
+    InputValues, PackingSpec, StatisticalSpec, CCSDS_FLAG_DATA_3BYTE, CCSDS_FLAG_DATA_PREPROCESS,
     CCSDS_FLAG_DATA_SIGNED, CCSDS_FLAG_MSB, CCSDS_FLAG_PAD_RSI, CCSDS_FLAG_RESTRICTED,
     DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
     DEFAULT_WRITE_WAVEFRONT_BYTES,
@@ -77,9 +82,14 @@ pub use projections::{
     SpaceViewGrid, StretchedRotatedGrid, StretchedRotatedKind, TransverseMercatorGrid,
     UnstructuredGrid,
 };
+pub use range_source::{
+    scan_headers_from_source, ByteRangeSource, ChunkedRangeSource, CountingRangeSource, JumpStats,
+    PositionedFileSource, RemoteRangeSource, DEFAULT_SOURCE_MAX_CHUNK_BYTES,
+    DEFAULT_SOURCE_MAX_GAP_BYTES,
+};
 pub use remote_index::{
-    build_virtual_dataset_references_json, build_virtual_references_json, coalesce_byte_ranges,
-    parse_ecmwf_index, parse_noaa_idx, parse_remote_index, scan_files_metadata_parallel,
-    scan_files_metadata_parallel_with_options, ByteSpan, CoalescedRange, CoalescedSlice,
-    RemoteIndexEntry, VirtualChunkRef, VirtualVarSpec,
+    build_virtual_dataset_references_json, build_virtual_dataset_references_json_with_jump_info,
+    build_virtual_references_json, coalesce_byte_ranges, parse_ecmwf_index, parse_noaa_idx,
+    parse_remote_index, scan_files_metadata_parallel, scan_files_metadata_parallel_with_options,
+    ByteSpan, CoalescedRange, CoalescedSlice, RemoteIndexEntry, VirtualChunkRef, VirtualVarSpec,
 };

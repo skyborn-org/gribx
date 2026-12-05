@@ -739,7 +739,7 @@ fn record_rsi_boundaries(
 }
 
 #[inline]
-fn write_scaled_ccsds_slice(
+pub(crate) fn write_scaled_ccsds_slice(
     raw: &[u8],
     nbytes: usize,
     ref_val: f64,
@@ -807,37 +807,58 @@ fn write_scaled_ccsds_slice(
 /// and metadata header for Template `5.3` Complex Spatial (`order 1/2` zero-allocation streaming).
 #[derive(Debug, Clone)]
 pub struct ComplexGroupIndex {
-    ref_val: f64,
-    bin_scale: f64,
-    dec_scale: f64,
-    bpv: usize,
-    missing_mgmt: u8,
-    ngroups: usize,
-    n_vals: usize,
-    ref_group_widths: usize,
-    nbits_group_widths: usize,
-    ref_group_lengths: usize,
-    len_inc: usize,
-    true_len_last: usize,
-    nbits_group_lengths: usize,
-    order_spd: usize,
-    octets_extra: usize,
-    extras: [i64; 2],
-    bias: i64,
-    ref_byte_len: usize,
-    width_byte_len: usize,
-    hdr_bytes: usize,
+    pub(crate) ref_val: f64,
+    pub(crate) bin_scale: f64,
+    pub(crate) dec_scale: f64,
+    pub(crate) bpv: usize,
+    pub(crate) missing_mgmt: u8,
+    pub(crate) ngroups: usize,
+    pub(crate) n_vals: usize,
+    pub(crate) ref_group_widths: usize,
+    pub(crate) nbits_group_widths: usize,
+    pub(crate) ref_group_lengths: usize,
+    pub(crate) len_inc: usize,
+    pub(crate) true_len_last: usize,
+    pub(crate) nbits_group_lengths: usize,
+    pub(crate) order_spd: usize,
+    pub(crate) octets_extra: usize,
+    pub(crate) extras: [i64; 2],
+    pub(crate) bias: i64,
+    pub(crate) ref_byte_len: usize,
+    pub(crate) width_byte_len: usize,
+    pub(crate) hdr_bytes: usize,
     // Populated for order_spd == 0 (Template 5.2) to skip non-overlapping groups in O(log ngroups).
-    group_starts: Vec<usize>,
-    group_bit_offsets: Vec<usize>,
-    group_refs: Vec<i64>,
-    group_widths: Vec<u16>,
-    bitmap: Option<BitmapJumpIndex>,
+    pub(crate) group_starts: Vec<usize>,
+    pub(crate) group_bit_offsets: Vec<usize>,
+    pub(crate) group_refs: Vec<i64>,
+    pub(crate) group_widths: Vec<u16>,
+    pub(crate) bitmap: Option<BitmapJumpIndex>,
 }
 
 impl ComplexGroupIndex {
     /// Build a [`ComplexGroupIndex`] from GRIB2 Template `5.2` or `5.3` and Section 7 `payload`.
     pub fn build(tpl: &[u8], drt: u16, payload: &[u8], n_vals: usize) -> Result<Self, DecodeError> {
+        Self::build_internal(tpl, drt, payload, n_vals, false)
+    }
+
+    /// Build a [`ComplexGroupIndex`] and also collect group tables for `5.3` spatial differencing
+    /// (used when building serializable [`crate::JumpInfo`] tables).
+    pub(crate) fn build_with_groups(
+        tpl: &[u8],
+        drt: u16,
+        payload: &[u8],
+        n_vals: usize,
+    ) -> Result<Self, DecodeError> {
+        Self::build_internal(tpl, drt, payload, n_vals, true)
+    }
+
+    fn build_internal(
+        tpl: &[u8],
+        drt: u16,
+        payload: &[u8],
+        n_vals: usize,
+        collect_for_spd: bool,
+    ) -> Result<Self, DecodeError> {
         let min_tpl_len = if drt == 3 { 38 } else { 36 };
         if tpl.len() < min_tpl_len {
             return Err(DecodeError::Truncated {
@@ -931,7 +952,7 @@ impl ComplexGroupIndex {
             bias = r_spd.read_signed_sm(extra_bits)?;
         }
 
-        if order_spd > 0 {
+        if order_spd > 0 && !collect_for_spd {
             return Ok(Self {
                 ref_val,
                 bin_scale,
@@ -1023,7 +1044,7 @@ impl ComplexGroupIndex {
             len_inc,
             true_len_last,
             nbits_group_lengths,
-            order_spd: 0,
+            order_spd,
             octets_extra,
             extras,
             bias,
@@ -1066,7 +1087,7 @@ fn maxn_for_bits(bits: usize) -> u64 {
 }
 
 #[inline]
-fn decode_complex_raw_sample(
+pub(crate) fn decode_complex_raw_sample(
     raw: u64,
     group_ref: i64,
     bpv: usize,
@@ -1111,7 +1132,7 @@ fn decode_complex_raw_sample(
 }
 
 #[inline]
-fn scale_i64_sample(
+pub(crate) fn scale_i64_sample(
     xv: i64,
     check_sentinel: bool,
     ref_val: f64,
@@ -1720,14 +1741,14 @@ pub fn build_jump_plan(
 }
 
 #[derive(Clone, Copy)]
-struct PhysSegment {
-    phys_start: usize,
-    len: usize,
-    out_offset: usize,
-    reverse: bool,
+pub(crate) struct PhysSegment {
+    pub(crate) phys_start: usize,
+    pub(crate) len: usize,
+    pub(crate) out_offset: usize,
+    pub(crate) reverse: bool,
 }
 
-fn expand_logical_ranges(
+pub(crate) fn expand_logical_ranges(
     ranges: &[RangeSpec],
     grid: &GridInfo,
     apply_alt_scan: bool,
@@ -2106,7 +2127,7 @@ pub fn decode_grib_ranges(
     }
 }
 
-fn submessage_bitmap<'a>(
+pub(crate) fn submessage_bitmap<'a>(
     data: &'a [u8],
     sub: &SubmessageRef,
 ) -> Result<Option<BitmapRef<'a>>, DecodeError> {
@@ -2119,7 +2140,7 @@ fn submessage_bitmap<'a>(
     }
 }
 
-fn decode_segs_with_bitmap<F>(
+pub(crate) fn decode_segs_with_bitmap<F>(
     segs: &[PhysSegment],
     bmp: &BitmapRef<'_>,
     bmp_idx: &BitmapJumpIndex,
@@ -2167,7 +2188,7 @@ where
 }
 
 #[inline]
-fn apply_segment_reversals(segs: &[PhysSegment], out: &mut OutputSlice<'_>) {
+pub(crate) fn apply_segment_reversals(segs: &[PhysSegment], out: &mut OutputSlice<'_>) {
     for s in segs {
         if s.reverse && s.len > 1 {
             out.reverse_range(s.out_offset, s.out_offset + s.len);
@@ -2467,7 +2488,7 @@ fn unpack_ieee_chunk(
     }
 }
 
-enum FixedWidthKind {
+pub(crate) enum FixedWidthKind {
     Simple {
         hdr_bytes: usize,
         bpv: u8,
@@ -2481,7 +2502,7 @@ enum FixedWidthKind {
     },
 }
 
-fn inspect_fixed_width_packing(
+pub(crate) fn inspect_fixed_width_packing(
     edition: u8,
     sec1: Option<&[u8]>,
     data_header: &[u8],
@@ -2599,11 +2620,15 @@ fn inspect_fixed_width_packing(
 }
 
 /// Plan coalesced Section 7 (GRIB2) or Section 4 BDS (GRIB1) byte ranges for
-/// fixed-width Simple (`5.0` / GRIB1) and IEEE (`5.4` / GRIB1) fields WITHOUT bitmaps
-/// across grid-point geometries (such as `regular_ll` and `reduced_gg`).
+/// fixed-width Simple (`5.0` / GRIB1) and IEEE (`5.4` / GRIB1) fields, both with and
+/// without bitmaps, across grid-point geometries (such as `regular_ll` and `reduced_gg`).
 ///
-/// Returns `Ok(None)` when fixed-width byte slicing is not applicable (e.g., bitmaps,
-/// `5.42` CCSDS, `5.2`/`5.3` complex, `5.40`/`5.41`, or spectral grids).
+/// When a Section 6 (or GRIB1 Section 3) bitmap is present, builds a [`BitmapJumpIndex`],
+/// maps physical grid-point ranges through [`BitmapJumpIndex::rank`] into coded-value
+/// ranges, and plans only the required coalesced Section 7 / BDS byte spans.
+///
+/// Returns `Ok(None)` when fixed-width byte slicing is not applicable (e.g., `5.42` CCSDS,
+/// `5.2`/`5.3` complex, `5.40`/`5.41`, or spectral grids).
 pub fn plan_submessage_byte_ranges(
     data: &[u8],
     sub: &SubmessageRef,
@@ -2611,10 +2636,6 @@ pub fn plan_submessage_byte_ranges(
     ranges: &[RangeSpec],
 ) -> Result<Option<Vec<SubmessageByteRange>>, DecodeError> {
     if grid.grid_type.ends_with("sh") || grid.grid_type.contains("spectral") {
-        return Ok(None);
-    }
-
-    if submessage_bitmap(data, sub)?.is_some() {
         return Ok(None);
     }
 
@@ -2654,7 +2675,18 @@ pub fn plan_submessage_byte_ranges(
         return Ok(None);
     };
 
-    let (hdr_bytes, elem_bits) = match kind {
+    let bmp_opt = submessage_bitmap(data, sub)?;
+    plan_fixed_width_byte_ranges_from_kind(&kind, bmp_opt.as_ref(), grid.number_of_points, ranges)
+        .map(Some)
+}
+
+pub(crate) fn plan_fixed_width_byte_ranges_from_kind(
+    kind: &FixedWidthKind,
+    bmp_opt: Option<&BitmapRef<'_>>,
+    n_points: usize,
+    ranges: &[RangeSpec],
+) -> Result<Vec<SubmessageByteRange>, DecodeError> {
+    let (hdr_bytes, elem_bits) = match *kind {
         FixedWidthKind::Simple { hdr_bytes, bpv, .. } => (hdr_bytes, bpv as usize),
         FixedWidthKind::Ieee {
             hdr_bytes,
@@ -2662,8 +2694,7 @@ pub fn plan_submessage_byte_ranges(
         } => (hdr_bytes, if precision == 1 { 32 } else { 64 }),
     };
 
-    let n_points = grid.number_of_points;
-    let mut non_empty: Vec<RangeSpec> = Vec::with_capacity(ranges.len());
+    let mut has_non_empty = false;
     for &r in ranges {
         if r.start.saturating_add(r.len) > n_points {
             return Err(DecodeError::InvalidData {
@@ -2675,11 +2706,38 @@ pub fn plan_submessage_byte_ranges(
             });
         }
         if r.len > 0 {
-            non_empty.push(r);
+            has_non_empty = true;
+        }
+    }
+    if !has_non_empty {
+        return Ok(Vec::new());
+    }
+
+    let mut non_empty: Vec<RangeSpec> = Vec::with_capacity(ranges.len());
+    if let Some(bmp) = bmp_opt {
+        let bmp_idx = BitmapJumpIndex::from_bitmap(bmp, n_points)?;
+        for &r in ranges {
+            if r.len == 0 {
+                continue;
+            }
+            let c_start = bmp_idx.rank(bmp, r.start);
+            let c_end = bmp_idx.rank(bmp, r.start + r.len);
+            if c_end > c_start {
+                non_empty.push(RangeSpec {
+                    start: c_start,
+                    len: c_end - c_start,
+                });
+            }
+        }
+    } else {
+        for &r in ranges {
+            if r.len > 0 {
+                non_empty.push(r);
+            }
         }
     }
     if non_empty.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok(Vec::new());
     }
 
     non_empty.sort_unstable_by_key(|r| r.start);
@@ -2707,7 +2765,7 @@ pub fn plan_submessage_byte_ranges(
         }
     }
     out.push(make_byte_range(hdr_bytes, elem_bits, cur_start, cur_end));
-    Ok(Some(out))
+    Ok(out)
 }
 
 #[inline]
@@ -2750,6 +2808,33 @@ pub fn decode_submessage_sliced_payload(
     ranges: &[RangeSpec],
     out: &mut OutputSlice<'_>,
 ) -> Result<(), DecodeError> {
+    decode_submessage_sliced_payload_with_bitmap(
+        edition,
+        sec1,
+        data_header,
+        None,
+        grid,
+        opts,
+        slices,
+        ranges,
+        out,
+    )
+}
+
+/// Decode requested `ranges` using ONLY fetched [`SubmessageByteRange`] payload chunks,
+/// optional Section 6 (GRIB2) / Section 3 (GRIB1) bitmap, and message headers.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_submessage_sliced_payload_with_bitmap(
+    edition: u8,
+    sec1: Option<&[u8]>,
+    data_header: &[u8],
+    bitmap: Option<BitmapRef<'_>>,
+    grid: &GridInfo,
+    opts: DecodeOptions,
+    slices: &[(SubmessageByteRange, &[u8])],
+    ranges: &[RangeSpec],
+    out: &mut OutputSlice<'_>,
+) -> Result<(), DecodeError> {
     let n_points = grid.number_of_points;
     let total_req = validate_ranges(ranges, n_points, out.len())?;
     if total_req == 0 {
@@ -2764,6 +2849,20 @@ pub fn decode_submessage_sliced_payload(
     })?;
 
     let segs = expand_logical_ranges(ranges, grid, opts.apply_alternative_row_scan);
+
+    if let Some(bmp) = bitmap {
+        let bmp_idx = BitmapJumpIndex::from_bitmap(&bmp, n_points)?;
+        return decode_segs_with_bitmap(
+            &segs,
+            &bmp,
+            &bmp_idx,
+            opts.missing_value,
+            out,
+            |coded_ranges, coded_out| {
+                decode_fixed_width_coded_slices(&kind, slices, coded_ranges, coded_out)
+            },
+        );
+    }
 
     match kind {
         FixedWidthKind::Simple {
@@ -2836,7 +2935,91 @@ pub fn decode_submessage_sliced_payload(
     Ok(())
 }
 
-fn find_covering_slice<'a>(
+fn decode_fixed_width_coded_slices(
+    kind: &FixedWidthKind,
+    slices: &[(SubmessageByteRange, &[u8])],
+    coded_ranges: &[RangeSpec],
+    coded_out: &mut OutputSlice<'_>,
+) -> Result<(), DecodeError> {
+    let total_coded = coded_out.len();
+    if total_coded == 0 {
+        return Ok(());
+    }
+    match *kind {
+        FixedWidthKind::Simple {
+            bpv,
+            ref_val,
+            bin_scale,
+            dec_scale,
+            ..
+        } => {
+            if bpv == 0 {
+                fill_prefix(coded_out, total_coded, ref_val);
+                return Ok(());
+            }
+            let width = bpv as usize;
+            let unit_d = dec_scale == 1.0;
+            let mut coded_off = 0usize;
+            for &cr in coded_ranges {
+                if cr.len == 0 {
+                    continue;
+                }
+                let (br, chunk) = find_covering_slice(slices, cr.start, cr.len)?;
+                let need_end_bits =
+                    (cr.start + cr.len) * width - ((br.start_point * width) / 8) * 8;
+                if chunk.len() * 8 < need_end_bits {
+                    return Err(DecodeError::Truncated {
+                        offset: chunk.len(),
+                        msg: "sliced Section 7 chunk shorter than expected bit span",
+                    });
+                }
+                unpack_simple_range_at(
+                    chunk,
+                    br.start_point,
+                    cr.start,
+                    cr.len,
+                    width,
+                    ref_val,
+                    bin_scale,
+                    dec_scale,
+                    unit_d,
+                    coded_off,
+                    coded_out,
+                );
+                coded_off += cr.len;
+            }
+        }
+        FixedWidthKind::Ieee { precision, .. } => {
+            let elem_bytes = if precision == 1 { 4 } else { 8 };
+            let mut coded_off = 0usize;
+            for &cr in coded_ranges {
+                if cr.len == 0 {
+                    continue;
+                }
+                let (br, chunk) = find_covering_slice(slices, cr.start, cr.len)?;
+                let local_start = (cr.start - br.start_point) * elem_bytes;
+                let local_end = local_start + cr.len * elem_bytes;
+                if chunk.len() < local_end {
+                    return Err(DecodeError::Truncated {
+                        offset: chunk.len(),
+                        msg: "sliced IEEE chunk shorter than expected byte span",
+                    });
+                }
+                unpack_ieee_chunk(
+                    &chunk[local_start..local_end],
+                    elem_bytes,
+                    cr.len,
+                    coded_off,
+                    coded_out,
+                );
+                coded_off += cr.len;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn find_covering_slice<'a>(
     slices: &'a [(SubmessageByteRange, &'a [u8])],
     phys_start: usize,
     len: usize,
@@ -2859,7 +3042,7 @@ fn find_covering_slice<'a>(
 }
 
 #[inline]
-fn validate_ranges(
+pub(crate) fn validate_ranges(
     ranges: &[RangeSpec],
     n_limit: usize,
     out_len: usize,
@@ -2893,7 +3076,7 @@ fn validate_ranges(
 }
 
 #[inline]
-fn fill_prefix(out: &mut OutputSlice<'_>, len: usize, val: f64) {
+pub(crate) fn fill_prefix(out: &mut OutputSlice<'_>, len: usize, val: f64) {
     match out {
         OutputSlice::F32(dst) => dst[..len].fill(val as f32),
         OutputSlice::F64(dst) => dst[..len].fill(val),
@@ -3809,28 +3992,72 @@ mod tests {
             .is_none());
         }
 
-        // 3. Bitmapped 5.0 must return Ok(None) from plan_submessage_byte_ranges
+        // 3. Bitmapped 5.0 and 5.4 must plan coded byte ranges via BitmapJumpIndex::rank() and decode bit-exactly
         let mut bmp_vals = vals.clone();
         bmp_vals[2] = f64::NAN;
-        let msg_bmp = encode_grib2_message(
-            InputValues::F64(&bmp_vals),
-            &spec_ll,
-            PackingSpec::Simple {
-                bits_per_value: 8,
-                decimal_scale_factor: 0,
-            },
-        )
-        .unwrap();
-        let gf_bmp = GribFile::from_bytes(msg_bmp);
-        let meta_bmp = gf_bmp.resolve_all_meta(Registry::global(), false, false);
-        assert!(plan_submessage_byte_ranges(
-            gf_bmp.as_bytes(),
-            &gf_bmp.submessages()[0],
-            &meta_bmp[0].grid,
-            &ranges,
-        )
-        .unwrap()
-        .is_none());
+        bmp_vals[5] = f64::NAN;
+        bmp_vals[31] = f64::NAN;
+        for (packing, elem_bits) in [
+            (
+                PackingSpec::Simple {
+                    bits_per_value: 8,
+                    decimal_scale_factor: 0,
+                },
+                8usize,
+            ),
+            (PackingSpec::Ieee { precision: 2 }, 64usize),
+        ] {
+            let msg_bmp =
+                encode_grib2_message(InputValues::F64(&bmp_vals), &spec_ll, packing).unwrap();
+            let gf_bmp = GribFile::from_bytes(msg_bmp);
+            let meta_bmp = gf_bmp.resolve_all_meta(Registry::global(), false, false);
+            let sub_bmp = &gf_bmp.submessages()[0];
+            let planned_bmp =
+                plan_submessage_byte_ranges(gf_bmp.as_bytes(), sub_bmp, &meta_bmp[0].grid, &ranges)
+                    .unwrap()
+                    .expect("bitmapped 5.0/5.4 must support byte range planning");
+            let sec7_off = sub_bmp.sections[7].unwrap().offset;
+            let sec5 = sub_bmp.sections[5].unwrap().slice(gf_bmp.as_bytes());
+            let sec6 = sub_bmp.sections[6].unwrap().slice(gf_bmp.as_bytes());
+            let bmp_ref = grib2_bitmap(Some(sec6), 0, gf_bmp.as_bytes().len(), 0)
+                .unwrap()
+                .unwrap();
+            let slices_bmp: Vec<(SubmessageByteRange, &[u8])> = planned_bmp
+                .iter()
+                .map(|&br| {
+                    let s = sec7_off + br.section7_rel_offset;
+                    (br, &gf_bmp.as_bytes()[s..s + br.byte_len])
+                })
+                .collect();
+            let total_req: usize = ranges.iter().map(|r| r.len).sum();
+            let mut sliced_out = vec![0.0_f64; total_req];
+            let mut sliced_os = OutputSlice::F64(&mut sliced_out);
+            decode_submessage_sliced_payload_with_bitmap(
+                2,
+                None,
+                sec5,
+                Some(bmp_ref),
+                &meta_bmp[0].grid,
+                DecodeOptions::default(),
+                &slices_bmp,
+                &ranges,
+                &mut sliced_os,
+            )
+            .unwrap();
+            let mut full_out = vec![0.0_f64; n];
+            let mut full_os = OutputSlice::F64(&mut full_out);
+            decode_submessage(
+                gf_bmp.as_bytes(),
+                sub_bmp,
+                &meta_bmp[0].grid,
+                DecodeOptions::default(),
+                &mut full_os,
+            )
+            .unwrap();
+            assert_bit_exact_f64(&sliced_out, &full_out, &ranges);
+            let fetched_bytes: usize = planned_bmp.iter().map(|br| br.byte_len).sum();
+            assert!(fetched_bytes <= (total_req * elem_bits).div_ceil(8) + 8);
+        }
 
         // 4. Spectral 5.50 must return Ok(None) from plan_submessage_byte_ranges
         let spec_sh = Grib2EncodeSpec {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import http.client
 import inspect
+import os
 import sys
 import urllib.error
 import urllib.parse
@@ -67,10 +68,13 @@ def to_virtual_references(
     specs: Iterable[dict[str, Any]] | None = None,
     *,
     url: str | None = None,
+    jump_info: Any = None,
 ) -> str:
     """Build a Kerchunk v1 / VirtualiZarr JSON document from remote index or chunk-ref entries."""
     specs_list = list(specs) if specs is not None else None
-    return _gribx_rs.build_virtual_references_json(entries, specs_list, default_url=url)
+    return _gribx_rs.build_virtual_references_json(
+        entries, specs_list, default_url=url, jump_info=jump_info
+    )
 
 
 def _effective_timeout(connect_timeout: float, read_timeout: float) -> float:
@@ -823,6 +827,106 @@ def _extract_coalesced_views(
     return out
 
 
+def _resolve_jump_info_map(
+    jump_info: Any,
+    matched: Sequence[Mapping[str, Any]],
+) -> dict[int, Any]:
+    """Normalize opt-in ``JumpInfo`` (object, list, dict, JSON text, or file path) per matched msg."""
+    if jump_info is None:
+        return {}
+
+    parsed_pairs: list[tuple[str | None, Any]] = []
+    if isinstance(jump_info, _gribx_rs.JumpInfo):
+        parsed_pairs.append((None, jump_info))
+    elif isinstance(jump_info, os.PathLike):
+        with open(os.fspath(jump_info), encoding="utf-8") as fh:
+            parsed_pairs.extend(_gribx_rs.JumpInfo.sidecar_from_json(fh.read()))
+    elif isinstance(jump_info, str):
+        s = jump_info.strip()
+        if s.startswith("{") or s.startswith("["):
+            parsed_pairs.extend(_gribx_rs.JumpInfo.sidecar_from_json(s))
+        else:
+            with open(jump_info, encoding="utf-8") as fh:
+                parsed_pairs.extend(_gribx_rs.JumpInfo.sidecar_from_json(fh.read()))
+    elif isinstance(jump_info, Mapping):
+        if "version" in jump_info and ("refs" in jump_info or "entries" in jump_info):
+            import json as _json
+
+            parsed_pairs.extend(_gribx_rs.JumpInfo.sidecar_from_json(_json.dumps(jump_info)))
+        elif "kind" in jump_info and "sec7_payload_offset" in jump_info:
+            import json as _json
+
+            parsed_pairs.append((None, _gribx_rs.JumpInfo.from_json(_json.dumps(jump_info))))
+        else:
+            for k, v in jump_info.items():
+                ji = (
+                    v
+                    if isinstance(v, _gribx_rs.JumpInfo)
+                    else _gribx_rs.JumpInfo.from_json(v)
+                    if isinstance(v, str)
+                    else v
+                )
+                parsed_pairs.append((str(k), ji))
+    else:
+        for item in jump_info:
+            if isinstance(item, _gribx_rs.JumpInfo):
+                parsed_pairs.append((None, item))
+            elif isinstance(item, str):
+                parsed_pairs.extend(_gribx_rs.JumpInfo.sidecar_from_json(item))
+            elif isinstance(item, Mapping):
+                import json as _json
+
+                parsed_pairs.append((None, _gribx_rs.JumpInfo.from_json(_json.dumps(item))))
+            else:
+                parsed_pairs.append((None, item))
+
+    by_key: dict[str, Any] = {}
+    by_msg_idx: dict[int, Any] = {}
+    by_offset: dict[int, Any] = {}
+    for key, ji in parsed_pairs:
+        if key is not None:
+            by_key[key] = ji
+            if key.isdigit():
+                by_msg_idx[int(key)] = ji
+        if hasattr(ji, "msg_index"):
+            by_msg_idx.setdefault(int(ji.msg_index), ji)
+        if hasattr(ji, "msg_offset") and int(ji.msg_offset) > 0:
+            by_offset.setdefault(int(ji.msg_offset), ji)
+
+    resolved: dict[int, Any] = {}
+    for i, entry in enumerate(matched):
+        idx = int(entry.get("msg_index", i))
+        off = int(entry.get("offset", 0))
+        short_name = entry.get("short_name") or entry.get("shortName") or "var"
+        chunk_key = entry.get("chunk_key") or f"{short_name}/{idx}.0.0"
+        if chunk_key in by_key:
+            resolved[i] = by_key[chunk_key]
+        elif idx in by_msg_idx:
+            resolved[i] = by_msg_idx[idx]
+        elif off in by_offset:
+            resolved[i] = by_offset[off]
+        elif len(matched) == 1 and len(parsed_pairs) == 1:
+            resolved[i] = parsed_pairs[0][1]
+    return resolved
+
+
+def _collect_bitmap_tail_spans(
+    matched: Sequence[Mapping[str, Any]],
+    prefixes: Mapping[int, bytes],
+) -> list[tuple[int, int, int]]:
+    tail_spans: list[tuple[int, int, int]] = []
+    for i, entry in enumerate(matched):
+        needed = _gribx_rs.probe_prefix_needed_bytes(prefixes[i])
+        if needed is None:
+            continue
+        msg_len = int(entry["length"])
+        target = min(msg_len, int(needed))
+        have = len(prefixes[i])
+        if target > have:
+            tail_spans.append((i, int(entry["offset"]) + have, target - have))
+    return tail_spans
+
+
 def _plan_sliced_pull(
     matched: Sequence[Mapping[str, Any]],
     prefixes: Mapping[int, bytes],
@@ -831,6 +935,7 @@ def _plan_sliced_pull(
     *,
     max_gap_bytes: int,
     max_chunk_bytes: int,
+    resolved_ji: Mapping[int, Any] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[tuple[int, int]],
@@ -838,11 +943,19 @@ def _plan_sliced_pull(
     list[list[dict[str, Any]]],
     list[tuple[int, int]],
     list[dict[str, Any]],
+    dict[tuple[int, int], bytes],
+    int,
+    str,
 ] | None:
+    ji_map = resolved_ji or {}
     inspected: list[dict[str, Any]] = []
     for i in range(len(matched)):
         try:
-            info = _gribx_rs.inspect_grib_prefix(prefixes[i], include_coords=(i == 0))
+            info = _gribx_rs.inspect_grib_prefix(
+                prefixes[i],
+                include_coords=(i == 0),
+                has_jump_info=(i in ji_map),
+            )
         except Exception:
             return None
         if not info.get("can_slice_bytes", False):
@@ -860,23 +973,79 @@ def _plan_sliced_pull(
     all_spans: list[tuple[int, int, int]] = []
     per_msg_plans: list[list[dict[str, Any]]] = []
     span_id_map: list[tuple[int, int]] = []
+    cached_slices: dict[tuple[int, int], bytes] = {}
+    ranges_before = 0
+    has_bitmap = False
+    has_ccsds = False
+    has_complex = False
+    has_complex_spd = False
+    has_ieee = False
+
     for msg_i in range(len(matched)):
+        ji = ji_map.get(msg_i)
         planned = _gribx_rs.plan_prefix_byte_ranges(
-            prefixes[msg_i], ranges, apply_alternative_row_scan=alt_scan
+            prefixes[msg_i],
+            ranges,
+            apply_alternative_row_scan=alt_scan,
+            jump_info=ji,
+            max_gap_bytes=max_gap_bytes,
+            max_chunk_bytes=max_chunk_bytes,
         )
         if planned is None:
             return None
         per_msg_plans.append(planned)
+        ranges_before += len(planned)
+        meta_i = inspected[msg_i]["meta"]
+        if meta_i.get("bitmapPresent"):
+            has_bitmap = True
+        pt = str(meta_i.get("packingType", ""))
+        if "ccsds" in pt:
+            has_ccsds = True
+        elif "complex_spatial" in pt:
+            has_complex_spd = True
+        elif "complex" in pt:
+            has_complex = True
+        elif "ieee" in pt:
+            has_ieee = True
+
         base_off = int(matched[msg_i]["offset"])
+        pref = prefixes[msg_i]
         for slice_j, br in enumerate(planned):
-            sid = len(all_spans)
-            span_id_map.append((msg_i, slice_j))
-            all_spans.append((sid, base_off + int(br["msg_rel_offset"]), int(br["byte_len"])))
+            rel = int(br["msg_rel_offset"])
+            blen = int(br["byte_len"])
+            if rel + blen <= len(pref):
+                cached_slices[(msg_i, slice_j)] = pref[rel : rel + blen]
+            else:
+                sid = len(all_spans)
+                span_id_map.append((msg_i, slice_j))
+                all_spans.append((sid, base_off + rel, blen))
 
     coalesced_data = coalesce_ranges(
         all_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
     )
-    return inspected, ranges, geo_info, per_msg_plans, span_id_map, coalesced_data
+    prefix_strat = "bitmap_" if has_bitmap else ""
+    if has_ccsds:
+        strategy = f"{prefix_strat}ccsds_rsi_jump"
+    elif has_complex_spd:
+        strategy = f"{prefix_strat}complex_spatial_prefix"
+    elif has_complex:
+        strategy = f"{prefix_strat}complex_group_jump"
+    elif has_ieee:
+        strategy = f"{prefix_strat}ieee_slice"
+    else:
+        strategy = f"{prefix_strat}simple_slice"
+
+    return (
+        inspected,
+        ranges,
+        geo_info,
+        per_msg_plans,
+        span_id_map,
+        coalesced_data,
+        cached_slices,
+        ranges_before,
+        strategy,
+    )
 
 
 def _decode_sliced_pull(
@@ -889,13 +1058,18 @@ def _decode_sliced_pull(
     span_id_map: list[tuple[int, int]],
     coalesced_data: Sequence[Mapping[str, Any]],
     data_buffers: Sequence[bytes],
+    cached_slices: Mapping[tuple[int, int], bytes],
     *,
     dtype_str: str,
     decode_times: bool,
     values_dtype: np.dtype[Any],
+    resolved_ji: Mapping[int, Any] | None = None,
 ) -> xr.Dataset:
     alt_scan = bool(geo_info.get("alt_scan", False))
+    ji_map = resolved_ji or {}
     fetched_slices: list[list[tuple[dict[str, Any], bytes]]] = [[] for _ in range(matched_len)]
+    for (msg_i, slice_j), buf in cached_slices.items():
+        fetched_slices[msg_i].append((per_msg_plans[msg_i][slice_j], buf))
     for cr, buf in zip(coalesced_data, data_buffers):
         for it in cr["items"]:
             sid = int(it["id"])
@@ -912,6 +1086,7 @@ def _decode_sliced_pull(
             dtype=dtype_str,
             missing_value=float("nan"),
             apply_alternative_row_scan=alt_scan,
+            jump_info=ji_map.get(msg_i),
         )
         for msg_i in range(matched_len)
     ]
@@ -1024,6 +1199,34 @@ def _is_missing_index_error(exc: Exception) -> bool:
     return isinstance(exc, (FileNotFoundError, KeyError, LookupError))
 
 
+def _initial_prefix_len(entry: Mapping[str, Any], ji: Any, prefix_bytes: int) -> int:
+    msg_len = int(entry["length"])
+    if ji is not None and hasattr(ji, "sec7_payload_offset"):
+        # Header + optional Section 6 bitmap ends right at sec7_payload_offset!
+        return min(msg_len, max(512, int(ji.sec7_payload_offset)))
+    return min(msg_len, max(512, int(prefix_bytes)))
+
+
+def _record_jump_stats(
+    stats_out: list[Any] | None,
+    bytes_read: int,
+    message_bytes: int,
+    ranges_before: int,
+    ranges_after: int,
+    strategy: str,
+) -> Any:
+    st = _gribx_rs.JumpStats(
+        int(bytes_read),
+        int(message_bytes),
+        int(ranges_before),
+        int(ranges_after),
+        strategy,
+    )
+    if stats_out is not None:
+        stats_out.append(st)
+    return st
+
+
 def open_remote(
     url: str,
     index_url: str | None = None,
@@ -1036,14 +1239,20 @@ def open_remote(
     max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
     fetcher: Callable[..., Any] | None = None,
     allow_env_proxy: bool = False,
+    *,
+    jump_info: Any = None,
+    jump_info_url: str | None = None,
+    prefix_bytes: int = _DEFAULT_PREFIX_BYTES,
+    stats_out: list[Any] | None = None,
     **dataset_kwargs: Any,
 ) -> xr.Dataset:
     """Open a remote GRIB2/GRIB1 object via HTTP Range requests using ``.index`` / ``.idx`` sidecars.
 
     When ``lat_slice`` or ``lon_slice`` is specified, only message header prefixes
-    are pulled first; for uncompressed fixed-width packings (Simple ``5.0`` /
-    IEEE ``5.4`` without bitmap), only the coalesced sub-message Section 7 byte
-    spans are downloaded.
+    are pulled first; for fixed-width packings (Simple ``5.0`` / IEEE ``5.4`` with or
+    without a Section 6 bitmap), only the compact bitmap (if needed) and coalesced
+    Section 7 spans are downloaded. With opt-in ``jump_info`` / ``jump_info_url``,
+    CCSDS (``5.42``) and Complex (``5.2``/``5.3``) messages also perform partial jumps.
     """
 
     http_client = (
@@ -1092,6 +1301,12 @@ def open_remote(
                 fetcher=fetcher,
             )
         matched = _finalize_entries(idx_text, filter_by_keys, total_bytes)
+        msg_total_bytes = sum(int(e["length"]) for e in matched)
+
+        eff_ji_input = jump_info
+        if eff_ji_input is None and jump_info_url is not None:
+            eff_ji_input = fetch(jump_info_url, None).decode("utf-8")
+        resolved_ji = _resolve_jump_info_map(eff_ji_input, matched)
 
         decode_times = bool(dataset_kwargs.get("decode_times", True))
         values_dtype = np.dtype(dataset_kwargs.get("values_dtype", np.float32))
@@ -1101,13 +1316,23 @@ def open_remote(
             spans = [(i, int(e["offset"]), int(e["length"])) for i, e in enumerate(matched)]
             coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes)
             buffers = [fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in coalesced]
+            bytes_read = sum(len(b) for b in buffers)
             msg_views = _extract_coalesced_views(coalesced, buffers)
             msg_chunks = [msg_views[i] for i in range(len(matched))]
             del msg_views, buffers
-            return _open_from_chunks_and_slice(msg_chunks, filter_by_keys, dataset_kwargs)
+            ds = _open_from_chunks_and_slice(msg_chunks, filter_by_keys, dataset_kwargs)
+            _record_jump_stats(
+                stats_out,
+                bytes_read,
+                msg_total_bytes,
+                len(spans),
+                len(coalesced),
+                "full_fetch",
+            )
+            return ds
 
         prefix_spans = [
-            (i, int(e["offset"]), min(int(e["length"]), _DEFAULT_PREFIX_BYTES))
+            (i, int(e["offset"]), _initial_prefix_len(e, resolved_ji.get(i), prefix_bytes))
             for i, e in enumerate(matched)
         ]
         prefix_coalesced = coalesce_ranges(
@@ -1116,7 +1341,21 @@ def open_remote(
         pref_buffers = [
             fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in prefix_coalesced
         ]
+        bytes_read = sum(len(b) for b in pref_buffers)
         prefixes = _extract_coalesced_items(prefix_coalesced, pref_buffers)
+
+        bmp_tail_spans = _collect_bitmap_tail_spans(matched, prefixes)
+        if bmp_tail_spans:
+            bmp_coalesced = coalesce_ranges(
+                bmp_tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
+            )
+            bmp_buffers = [
+                fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in bmp_coalesced
+            ]
+            bytes_read += sum(len(b) for b in bmp_buffers)
+            bmp_tails = _extract_coalesced_items(bmp_coalesced, bmp_buffers)
+            for idx, tail_bytes in bmp_tails.items():
+                prefixes[idx] = prefixes[idx] + tail_bytes
 
         plan = _plan_sliced_pull(
             matched,
@@ -1125,13 +1364,25 @@ def open_remote(
             lon_slice,
             max_gap_bytes=max_gap_bytes,
             max_chunk_bytes=max_chunk_bytes,
+            resolved_ji=resolved_ji,
         )
         if plan is not None:
-            inspected, ranges, geo_info, per_msg_plans, span_id_map, coalesced_data = plan
+            (
+                inspected,
+                ranges,
+                geo_info,
+                per_msg_plans,
+                span_id_map,
+                coalesced_data,
+                cached_slices,
+                ranges_before,
+                strategy,
+            ) = plan
             data_buffers = [
                 fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in coalesced_data
             ]
-            return _decode_sliced_pull(
+            bytes_read += sum(len(b) for b in data_buffers)
+            ds = _decode_sliced_pull(
                 len(matched),
                 inspected,
                 prefixes,
@@ -1141,10 +1392,21 @@ def open_remote(
                 span_id_map,
                 coalesced_data,
                 data_buffers,
+                cached_slices,
                 dtype_str=dtype_str,
                 decode_times=decode_times,
                 values_dtype=values_dtype,
+                resolved_ji=resolved_ji,
             )
+            _record_jump_stats(
+                stats_out,
+                bytes_read,
+                msg_total_bytes,
+                ranges_before,
+                len(coalesced_data),
+                strategy,
+            )
+            return ds
 
         tail_spans = [
             (i, int(e["offset"]) + len(prefixes[i]), int(e["length"]) - len(prefixes[i]))
@@ -1152,13 +1414,16 @@ def open_remote(
             if int(e["length"]) > len(prefixes[i])
         ]
         tails: dict[int, bytes] = {}
+        tail_coalesced_len = 0
         if tail_spans:
             tail_coalesced = coalesce_ranges(
                 tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
             )
+            tail_coalesced_len = len(tail_coalesced)
             tail_buffers = [
                 fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in tail_coalesced
             ]
+            bytes_read += sum(len(b) for b in tail_buffers)
             tails = _extract_coalesced_items(tail_coalesced, tail_buffers)
 
         msg0 = prefixes.pop(0) + tails.pop(0, b"")
@@ -1166,7 +1431,7 @@ def open_remote(
             msg0 if i == 0 else (prefixes.pop(i) + tails.pop(i, b""))
             for i in range(len(matched))
         ]
-        return _open_from_chunks_and_slice(
+        ds = _open_from_chunks_and_slice(
             msg_chunks,
             filter_by_keys,
             dataset_kwargs,
@@ -1174,9 +1439,26 @@ def open_remote(
             lat_slice=lat_slice,
             lon_slice=lon_slice,
         )
+        _record_jump_stats(
+            stats_out,
+            bytes_read,
+            msg_total_bytes,
+            len(matched),
+            len(prefix_coalesced) + tail_coalesced_len,
+            "full_fallback",
+        )
+        return ds
     finally:
         if http_client is not None:
             http_client.close()
+
+
+def open_remote_with_stats(*args: Any, **kwargs: Any) -> tuple[xr.Dataset, Any]:
+    """Convenience wrapper around :func:`open_remote` returning ``(dataset, JumpStats)``."""
+    stats_out: list[Any] = []
+    kwargs["stats_out"] = stats_out
+    ds = open_remote(*args, **kwargs)
+    return ds, stats_out[0]
 
 
 async def open_remote_async(
@@ -1193,6 +1475,11 @@ async def open_remote_async(
     fetcher: Callable[..., Any] | None = None,
     allow_env_proxy: bool = False,
     session: Any = None,
+    *,
+    jump_info: Any = None,
+    jump_info_url: str | None = None,
+    prefix_bytes: int = _DEFAULT_PREFIX_BYTES,
+    stats_out: list[Any] | None = None,
     **dataset_kwargs: Any,
 ) -> xr.Dataset:
     """Async counterpart to :func:`open_remote` with bounded concurrency (``asyncio.Semaphore``)."""
@@ -1279,6 +1566,12 @@ async def open_remote_async(
             timeout=req_timeout,
         )
     matched = _finalize_entries(idx_text, filter_by_keys, total_bytes)
+    msg_total_bytes = sum(int(e["length"]) for e in matched)
+
+    eff_ji_input = jump_info
+    if eff_ji_input is None and jump_info_url is not None:
+        eff_ji_input = (await fetch_range(jump_info_url, None)).decode("utf-8")
+    resolved_ji = _resolve_jump_info_map(eff_ji_input, matched)
 
     decode_times = bool(dataset_kwargs.get("decode_times", True))
     values_dtype = np.dtype(dataset_kwargs.get("values_dtype", np.float32))
@@ -1288,20 +1581,42 @@ async def open_remote_async(
         spans = [(i, int(e["offset"]), int(e["length"])) for i, e in enumerate(matched)]
         coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes)
         buffers = await gather_coalesced(coalesced)
+        bytes_read = sum(len(b) for b in buffers)
         msg_views = _extract_coalesced_views(coalesced, buffers)
         msg_chunks = [msg_views[i] for i in range(len(matched))]
         del msg_views, buffers
-        return _open_from_chunks_and_slice(msg_chunks, filter_by_keys, dataset_kwargs)
+        ds = _open_from_chunks_and_slice(msg_chunks, filter_by_keys, dataset_kwargs)
+        _record_jump_stats(
+            stats_out,
+            bytes_read,
+            msg_total_bytes,
+            len(spans),
+            len(coalesced),
+            "full_fetch",
+        )
+        return ds
 
     prefix_spans = [
-        (i, int(e["offset"]), min(int(e["length"]), _DEFAULT_PREFIX_BYTES))
+        (i, int(e["offset"]), _initial_prefix_len(e, resolved_ji.get(i), prefix_bytes))
         for i, e in enumerate(matched)
     ]
     prefix_coalesced = coalesce_ranges(
         prefix_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
     )
     pref_buffers = await gather_coalesced(prefix_coalesced)
+    bytes_read = sum(len(b) for b in pref_buffers)
     prefixes = _extract_coalesced_items(prefix_coalesced, pref_buffers)
+
+    bmp_tail_spans = _collect_bitmap_tail_spans(matched, prefixes)
+    if bmp_tail_spans:
+        bmp_coalesced = coalesce_ranges(
+            bmp_tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
+        )
+        bmp_buffers = await gather_coalesced(bmp_coalesced)
+        bytes_read += sum(len(b) for b in bmp_buffers)
+        bmp_tails = _extract_coalesced_items(bmp_coalesced, bmp_buffers)
+        for idx, tail_bytes in bmp_tails.items():
+            prefixes[idx] = prefixes[idx] + tail_bytes
 
     plan = _plan_sliced_pull(
         matched,
@@ -1310,11 +1625,23 @@ async def open_remote_async(
         lon_slice,
         max_gap_bytes=max_gap_bytes,
         max_chunk_bytes=max_chunk_bytes,
+        resolved_ji=resolved_ji,
     )
     if plan is not None:
-        inspected, ranges, geo_info, per_msg_plans, span_id_map, coalesced_data = plan
+        (
+            inspected,
+            ranges,
+            geo_info,
+            per_msg_plans,
+            span_id_map,
+            coalesced_data,
+            cached_slices,
+            ranges_before,
+            strategy,
+        ) = plan
         data_buffers = await gather_coalesced(coalesced_data)
-        return _decode_sliced_pull(
+        bytes_read += sum(len(b) for b in data_buffers)
+        ds = _decode_sliced_pull(
             len(matched),
             inspected,
             prefixes,
@@ -1324,10 +1651,21 @@ async def open_remote_async(
             span_id_map,
             coalesced_data,
             data_buffers,
+            cached_slices,
             dtype_str=dtype_str,
             decode_times=decode_times,
             values_dtype=values_dtype,
+            resolved_ji=resolved_ji,
         )
+        _record_jump_stats(
+            stats_out,
+            bytes_read,
+            msg_total_bytes,
+            ranges_before,
+            len(coalesced_data),
+            strategy,
+        )
+        return ds
 
     tail_spans = [
         (i, int(e["offset"]) + len(prefixes[i]), int(e["length"]) - len(prefixes[i]))
@@ -1335,11 +1673,14 @@ async def open_remote_async(
         if int(e["length"]) > len(prefixes[i])
     ]
     tails: dict[int, bytes] = {}
+    tail_coalesced_len = 0
     if tail_spans:
         tail_coalesced = coalesce_ranges(
             tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
         )
+        tail_coalesced_len = len(tail_coalesced)
         tail_buffers = await gather_coalesced(tail_coalesced)
+        bytes_read += sum(len(b) for b in tail_buffers)
         tails = _extract_coalesced_items(tail_coalesced, tail_buffers)
 
     msg0 = prefixes.pop(0) + tails.pop(0, b"")
@@ -1347,7 +1688,7 @@ async def open_remote_async(
         msg0 if i == 0 else (prefixes.pop(i) + tails.pop(i, b""))
         for i in range(len(matched))
     ]
-    return _open_from_chunks_and_slice(
+    ds = _open_from_chunks_and_slice(
         msg_chunks,
         filter_by_keys,
         dataset_kwargs,
@@ -1355,12 +1696,31 @@ async def open_remote_async(
         lat_slice=lat_slice,
         lon_slice=lon_slice,
     )
+    _record_jump_stats(
+        stats_out,
+        bytes_read,
+        msg_total_bytes,
+        len(matched),
+        len(prefix_coalesced) + tail_coalesced_len,
+        "full_fallback",
+    )
+    return ds
+
+
+async def open_remote_async_with_stats(*args: Any, **kwargs: Any) -> tuple[xr.Dataset, Any]:
+    """Convenience async wrapper around :func:`open_remote_async` returning ``(dataset, JumpStats)``."""
+    stats_out: list[Any] = []
+    kwargs["stats_out"] = stats_out
+    ds = await open_remote_async(*args, **kwargs)
+    return ds, stats_out[0]
 
 
 __all__ = [
     "coalesce_ranges",
     "open_remote",
     "open_remote_async",
+    "open_remote_async_with_stats",
+    "open_remote_with_stats",
     "parse_index",
     "resolve_remote_url",
     "to_virtual_references",
