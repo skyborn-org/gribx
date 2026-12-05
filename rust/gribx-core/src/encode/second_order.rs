@@ -11,20 +11,20 @@ use crate::encode::packing::{encode_signed2, DirectBitWriter, InputValues};
 use crate::error::EncodeError;
 
 #[derive(Debug, Clone, Copy)]
-struct Group {
-    len: u32,
-    min_val: i64,
-    max_val: i64,
+pub(crate) struct Group {
+    pub(crate) len: u32,
+    pub(crate) min_val: i64,
+    pub(crate) max_val: i64,
 }
 
 impl Group {
     #[inline(always)]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.len as usize
     }
 
     #[inline(always)]
-    fn width(&self) -> u8 {
+    pub(crate) fn width(&self) -> u8 {
         bits_needed_u64((self.max_val - self.min_val) as u64)
     }
 }
@@ -38,7 +38,7 @@ fn push_group(groups: &mut Vec<Group>, g: Group) {
 }
 
 #[inline(always)]
-fn bits_needed_u64(val: u64) -> u8 {
+pub(crate) fn bits_needed_u64(val: u64) -> u8 {
     if val == 0 {
         0
     } else {
@@ -265,13 +265,13 @@ fn compute_scale(
     })
 }
 
-enum RowLayout<'a> {
+pub(crate) enum RowLayout<'a> {
     Linear,
     Regular { rows: usize, cols: usize },
     Ragged(&'a [u32]),
 }
 
-fn resolve_row_layout<'a>(
+pub(crate) fn resolve_row_layout<'a>(
     n_points: usize,
     boustrophedonic: bool,
     ni: Option<u32>,
@@ -358,25 +358,28 @@ impl Quantizer {
     }
 }
 
-/// Quantize non-NaN values in coding order and build Section 6 bitmap bytes (in the same
-/// coding order so boustrophedonic odd-row reversal matches `decode_grib2_second_order` and `ecCodes`).
+/// Quantize non-NaN values in coding order and build bitmap bytes (in the same
+/// coding order so boustrophedonic odd-row reversal matches `decode_grib2_second_order`,
+/// `decode_grib1_second_order`, and `ecCodes`).
 fn quantize_and_build_bitmap_slice<T: InputFloat>(
     slice: &[T],
     n_coded: usize,
     has_nan: bool,
     requested_bpv: u8,
-    scale: &SecondOrderScale,
+    ref_f64: f64,
+    bin_scale: i16,
+    dec_scale: i16,
     layout: &RowLayout<'_>,
 ) -> (Vec<i64>, Vec<u8>) {
     let max_int = (1u64 << requested_bpv) - 1;
     let qz = Quantizer {
-        d_factor: if scale.dec_scale == 0 {
+        d_factor: if dec_scale == 0 {
             1.0
         } else {
-            10.0_f64.powi(scale.dec_scale as i32)
+            10.0_f64.powi(dec_scale as i32)
         },
-        ref_f64: scale.ref_f32 as f64,
-        inv_bin: 2.0_f64.powi(-(scale.bin_scale as i32)),
+        ref_f64,
+        inv_bin: 2.0_f64.powi(-(bin_scale as i32)),
         max_int_f: max_int as f64,
         max_int,
     };
@@ -462,29 +465,116 @@ fn quantize_and_build_bitmap_slice<T: InputFloat>(
     (out_q, bmp)
 }
 
-fn quantize_and_build_bitmap(
+pub(crate) fn quantize_and_build_bitmap_with_params(
     values: InputValues<'_>,
     n_coded: usize,
     has_nan: bool,
     requested_bpv: u8,
-    scale: &SecondOrderScale,
+    ref_f64: f64,
+    bin_scale: i16,
+    dec_scale: i16,
     layout: &RowLayout<'_>,
 ) -> (Vec<i64>, Vec<u8>) {
     match values {
-        InputValues::F32(s) => {
-            quantize_and_build_bitmap_slice(s, n_coded, has_nan, requested_bpv, scale, layout)
-        }
-        InputValues::F64(s) => {
-            quantize_and_build_bitmap_slice(s, n_coded, has_nan, requested_bpv, scale, layout)
-        }
+        InputValues::F32(s) => quantize_and_build_bitmap_slice(
+            s,
+            n_coded,
+            has_nan,
+            requested_bpv,
+            ref_f64,
+            bin_scale,
+            dec_scale,
+            layout,
+        ),
+        InputValues::F64(s) => quantize_and_build_bitmap_slice(
+            s,
+            n_coded,
+            has_nan,
+            requested_bpv,
+            ref_f64,
+            bin_scale,
+            dec_scale,
+            layout,
+        ),
     }
 }
 
-/// Apply spatial differencing in-place on `vals` and return `(extras, bias, width_of_spd)`.
-/// After return, `&vals[order as usize..]` holds the non-negative residuals to group-pack.
-fn apply_spatial_differencing(vals: &mut [i64], order: u8) -> ([i64; 2], i64, u8) {
+fn build_bitmap_in_coding_order_slice<T: InputFloat>(slice: &[T], layout: &RowLayout<'_>) -> Vec<u8> {
+    let mut bmp = vec![0u8; slice.len().div_ceil(8)];
+    match layout {
+        RowLayout::Linear => {
+            for (idx, &v) in slice.iter().enumerate() {
+                if !v.is_nan_val() {
+                    bmp[idx >> 3] |= 1u8 << (7 - (idx & 7));
+                }
+            }
+        }
+        RowLayout::Regular { rows, cols } => {
+            let mut pos = 0usize;
+            for j in 0..*rows {
+                let start = j * cols;
+                let end = start + cols;
+                if j % 2 == 0 {
+                    for &v in &slice[start..end] {
+                        if !v.is_nan_val() {
+                            bmp[pos >> 3] |= 1u8 << (7 - (pos & 7));
+                        }
+                        pos += 1;
+                    }
+                } else {
+                    for &v in slice[start..end].iter().rev() {
+                        if !v.is_nan_val() {
+                            bmp[pos >> 3] |= 1u8 << (7 - (pos & 7));
+                        }
+                        pos += 1;
+                    }
+                }
+            }
+        }
+        RowLayout::Ragged(pl) => {
+            let mut offset = 0usize;
+            let mut pos = 0usize;
+            for (j, &len_j) in pl.iter().enumerate() {
+                let rlen = len_j as usize;
+                let row = &slice[offset..offset + rlen];
+                if j % 2 == 0 {
+                    for &v in row {
+                        if !v.is_nan_val() {
+                            bmp[pos >> 3] |= 1u8 << (7 - (pos & 7));
+                        }
+                        pos += 1;
+                    }
+                } else {
+                    for &v in row.iter().rev() {
+                        if !v.is_nan_val() {
+                            bmp[pos >> 3] |= 1u8 << (7 - (pos & 7));
+                        }
+                        pos += 1;
+                    }
+                }
+                offset += rlen;
+            }
+        }
+    }
+    bmp
+}
+
+pub(crate) fn build_bitmap_in_coding_order(
+    values: InputValues<'_>,
+    layout: &RowLayout<'_>,
+) -> Vec<u8> {
+    match values {
+        InputValues::F32(s) => build_bitmap_in_coding_order_slice(s, layout),
+        InputValues::F64(s) => build_bitmap_in_coding_order_slice(s, layout),
+    }
+}
+
+/// Apply spatial differencing (order 0, 1, 2, or 3) in-place on `vals` and return
+/// `(extras, bias, width_of_spd)`. After return, `&vals[order as usize..]` holds the
+/// non-negative residuals to group-pack.
+pub(crate) fn apply_spatial_differencing_ext(vals: &mut [i64], order: u8) -> ([i64; 3], i64, u8) {
     let n = vals.len();
-    let mut extras = [0i64; 2];
+    let mut extras = [0i64; 3];
     if order == 0 || n <= order as usize {
         return (extras, 0, 0);
     }
@@ -512,27 +602,60 @@ fn apply_spatial_differencing(vals: &mut [i64], order: u8) -> ([i64; 2], i64, u8
         return (extras, bias, width_of_spd);
     }
 
-    // order == 2
     extras[1] = vals[1];
+    if order == 2 {
+        let mut min_diff = i64::MAX;
+        let mut penultimate = vals[0];
+        let mut last = vals[1];
+        for v in vals.iter_mut().skip(2) {
+            let cur = *v;
+            let d = cur - 2 * last + penultimate;
+            *v = d;
+            if d < min_diff {
+                min_diff = d;
+            }
+            penultimate = last;
+            last = cur;
+        }
+        let bias = min_diff;
+        for v in vals.iter_mut().skip(2) {
+            *v -= bias;
+        }
+
+        let max_extra = (extras[0] as u64).max(extras[1] as u64);
+        let extra_bits = bits_needed_u64(max_extra).max(1);
+        let bias_bits = bits_needed_u64(bias.unsigned_abs()) + 1;
+        let width_of_spd = extra_bits.max(bias_bits);
+        return (extras, bias, width_of_spd);
+    }
+
+    // order == 3
+    extras[2] = vals[2];
     let mut min_diff = i64::MAX;
-    let mut penultimate = vals[0];
-    let mut last = vals[1];
-    for v in vals.iter_mut().skip(2) {
+    let mut d1 = vals[2] - vals[1];
+    let mut d2 = d1 - (vals[1] - vals[0]);
+    let mut w = vals[2];
+    for v in vals.iter_mut().skip(3) {
         let cur = *v;
-        let d = cur - 2 * last + penultimate;
+        let y_new = cur - w;
+        let z_new = y_new - d1;
+        let d = z_new - d2;
         *v = d;
         if d < min_diff {
             min_diff = d;
         }
-        penultimate = last;
-        last = cur;
+        w = cur;
+        d1 = y_new;
+        d2 = z_new;
     }
     let bias = min_diff;
-    for v in vals.iter_mut().skip(2) {
+    for v in vals.iter_mut().skip(3) {
         *v -= bias;
     }
 
-    let max_extra = (extras[0] as u64).max(extras[1] as u64);
+    let max_extra = (extras[0] as u64)
+        .max(extras[1] as u64)
+        .max(extras[2] as u64);
     let extra_bits = bits_needed_u64(max_extra).max(1);
     let bias_bits = bits_needed_u64(bias.unsigned_abs()) + 1;
     let width_of_spd = extra_bits.max(bias_bits);
@@ -541,7 +664,7 @@ fn apply_spatial_differencing(vals: &mut [i64], order: u8) -> ([i64; 2], i64, u8
 
 /// Single-pass O(N) greedy variance-aware group splitting with an in-place
 /// cost-based adjacent merge pass (mirrors `encode/complex.rs`).
-fn split_groups_dynamic(residuals: &[i64]) -> Vec<Group> {
+pub(crate) fn split_groups_dynamic(residuals: &[i64]) -> Vec<Group> {
     let n = residuals.len();
     if n == 0 {
         return Vec::new();
@@ -896,16 +1019,20 @@ pub fn append_second_order_sections_5_6_7<'a>(
         spatial_diff_order
     };
 
-    let (mut sec_val, bmp) = quantize_and_build_bitmap(
+    let (mut sec_val, bmp) = quantize_and_build_bitmap_with_params(
         values,
         scan.n_coded,
         scan.has_nan,
         bits_per_value,
-        &scale,
+        scale.ref_f32 as f64,
+        scale.bin_scale,
+        scale.dec_scale,
         &layout,
     );
 
-    let (extras, bias, width_of_spd) = apply_spatial_differencing(&mut sec_val, effective_order);
+    let (extras_3, bias, width_of_spd) =
+        apply_spatial_differencing_ext(&mut sec_val, effective_order);
+    let extras = [extras_3[0], extras_3[1]];
     let residuals = &sec_val[effective_order as usize..];
     let num_second_order = residuals.len();
     let groups = split_groups_dynamic(residuals);
@@ -981,39 +1108,61 @@ pub fn append_second_order_sections_5_6_7<'a>(
     out.push(7);
 
     // Section 7 payload: byte-aligned [groupWidths] | [groupLengths] | [firstOrderValues] | [secondOrderValues]
-    {
-        let mut bw = DirectBitWriter::new(out);
-        for g in &groups {
-            bw.write_bits(g.width() as u64, width_of_widths);
-        }
-        bw.align_to_byte();
-
-        for g in &groups {
-            bw.write_bits(g.len as u64, width_of_lengths);
-        }
-        bw.align_to_byte();
-
-        for g in &groups {
-            bw.write_bits(g.min_val as u64, width_of_fov);
-        }
-        bw.align_to_byte();
-
-        let mut pos = 0usize;
-        for g in &groups {
-            let gl = g.len();
-            let w = g.width();
-            if w > 0 {
-                let fov = g.min_val;
-                for &v in &residuals[pos..pos + gl] {
-                    bw.write_bits((v - fov) as u64, w);
-                }
-            }
-            pos += gl;
-        }
-        bw.align_to_byte();
-    }
+    let _ = write_second_order_payload(
+        out,
+        &groups,
+        residuals,
+        width_of_widths,
+        width_of_lengths,
+        width_of_fov,
+    );
 
     Ok(())
+}
+
+/// Write byte-aligned `[groupWidths] | [groupLengths] | [firstOrderValues] | [secondOrderValues]`
+/// into `out` and return the unused bit count (`0..=7`) in the final byte of `secondOrderValues`.
+pub(crate) fn write_second_order_payload(
+    out: &mut Vec<u8>,
+    groups: &[Group],
+    residuals: &[i64],
+    width_of_widths: u8,
+    width_of_lengths: u8,
+    width_of_fov: u8,
+) -> u8 {
+    let mut total_val_bits = 0usize;
+    let mut bw = DirectBitWriter::new(out);
+    for g in groups {
+        bw.write_bits(g.width() as u64, width_of_widths);
+    }
+    bw.align_to_byte();
+
+    for g in groups {
+        bw.write_bits(g.len as u64, width_of_lengths);
+    }
+    bw.align_to_byte();
+
+    for g in groups {
+        bw.write_bits(g.min_val as u64, width_of_fov);
+    }
+    bw.align_to_byte();
+
+    let mut pos = 0usize;
+    for g in groups {
+        let gl = g.len();
+        let w = g.width();
+        if w > 0 {
+            let fov = g.min_val;
+            for &v in &residuals[pos..pos + gl] {
+                bw.write_bits((v - fov) as u64, w);
+            }
+            total_val_bits += gl * (w as usize);
+        }
+        pos += gl;
+    }
+    bw.align_to_byte();
+    let val_bytes = total_val_bits.div_ceil(8);
+    (val_bytes * 8 - total_val_bits) as u8
 }
 
 #[cfg(test)]
