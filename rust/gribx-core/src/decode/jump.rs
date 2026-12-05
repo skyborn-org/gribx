@@ -807,32 +807,32 @@ fn write_scaled_ccsds_slice(
 /// and metadata header for Template `5.3` Complex Spatial (`order 1/2` zero-allocation streaming).
 #[derive(Debug, Clone)]
 pub struct ComplexGroupIndex {
-    ref_val: f64,
-    bin_scale: f64,
-    dec_scale: f64,
-    bpv: usize,
-    missing_mgmt: u8,
-    ngroups: usize,
-    n_vals: usize,
-    ref_group_widths: usize,
-    nbits_group_widths: usize,
-    ref_group_lengths: usize,
-    len_inc: usize,
-    true_len_last: usize,
-    nbits_group_lengths: usize,
-    order_spd: usize,
-    octets_extra: usize,
-    extras: [i64; 2],
-    bias: i64,
-    ref_byte_len: usize,
-    width_byte_len: usize,
-    hdr_bytes: usize,
+    pub(crate) ref_val: f64,
+    pub(crate) bin_scale: f64,
+    pub(crate) dec_scale: f64,
+    pub(crate) bpv: usize,
+    pub(crate) missing_mgmt: u8,
+    pub(crate) ngroups: usize,
+    pub(crate) n_vals: usize,
+    pub(crate) ref_group_widths: usize,
+    pub(crate) nbits_group_widths: usize,
+    pub(crate) ref_group_lengths: usize,
+    pub(crate) len_inc: usize,
+    pub(crate) true_len_last: usize,
+    pub(crate) nbits_group_lengths: usize,
+    pub(crate) order_spd: usize,
+    pub(crate) octets_extra: usize,
+    pub(crate) extras: [i64; 2],
+    pub(crate) bias: i64,
+    pub(crate) ref_byte_len: usize,
+    pub(crate) width_byte_len: usize,
+    pub(crate) hdr_bytes: usize,
     // Populated for order_spd == 0 (Template 5.2) to skip non-overlapping groups in O(log ngroups).
-    group_starts: Vec<usize>,
-    group_bit_offsets: Vec<usize>,
-    group_refs: Vec<i64>,
-    group_widths: Vec<u16>,
-    bitmap: Option<BitmapJumpIndex>,
+    pub(crate) group_starts: Vec<usize>,
+    pub(crate) group_bit_offsets: Vec<usize>,
+    pub(crate) group_refs: Vec<i64>,
+    pub(crate) group_widths: Vec<u16>,
+    pub(crate) bitmap: Option<BitmapJumpIndex>,
 }
 
 impl ComplexGroupIndex {
@@ -1066,7 +1066,7 @@ fn maxn_for_bits(bits: usize) -> u64 {
 }
 
 #[inline]
-fn decode_complex_raw_sample(
+pub(crate) fn decode_complex_raw_sample(
     raw: u64,
     group_ref: i64,
     bpv: usize,
@@ -1111,7 +1111,7 @@ fn decode_complex_raw_sample(
 }
 
 #[inline]
-fn scale_i64_sample(
+pub(crate) fn scale_i64_sample(
     xv: i64,
     check_sentinel: bool,
     ref_val: f64,
@@ -1720,14 +1720,14 @@ pub fn build_jump_plan(
 }
 
 #[derive(Clone, Copy)]
-struct PhysSegment {
-    phys_start: usize,
-    len: usize,
-    out_offset: usize,
-    reverse: bool,
+pub(crate) struct PhysSegment {
+    pub(crate) phys_start: usize,
+    pub(crate) len: usize,
+    pub(crate) out_offset: usize,
+    pub(crate) reverse: bool,
 }
 
-fn expand_logical_ranges(
+pub(crate) fn expand_logical_ranges(
     ranges: &[RangeSpec],
     grid: &GridInfo,
     apply_alt_scan: bool,
@@ -2106,7 +2106,7 @@ pub fn decode_grib_ranges(
     }
 }
 
-fn submessage_bitmap<'a>(
+pub(crate) fn submessage_bitmap<'a>(
     data: &'a [u8],
     sub: &SubmessageRef,
 ) -> Result<Option<BitmapRef<'a>>, DecodeError> {
@@ -2214,7 +2214,7 @@ fn decode_via_full_fallback(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn unpack_simple_ranges(
+pub(crate) fn unpack_simple_ranges(
     packed: &[u8],
     bpv: u8,
     n_vals: usize,
@@ -2402,7 +2402,7 @@ fn unpack_simple_range_at(
     }
 }
 
-fn unpack_ieee_ranges(
+pub(crate) fn unpack_ieee_ranges(
     payload: &[u8],
     precision: u8,
     n_vals: usize,
@@ -2859,7 +2859,7 @@ fn find_covering_slice<'a>(
 }
 
 #[inline]
-fn validate_ranges(
+pub(crate) fn validate_ranges(
     ranges: &[RangeSpec],
     n_limit: usize,
     out_len: usize,

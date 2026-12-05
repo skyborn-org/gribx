@@ -428,16 +428,29 @@ pub fn count_grib2_complex_missing(
     Ok(bmp_missing + embedded_missing)
 }
 
-/// Port of `DataG22OrderPacking::unpack` (`DataG22OrderPacking.cc:1487-1750` & `298-357`).
-fn decode_grib2_complex(
+pub(crate) enum ComplexInts {
+    Const(f64),
+    I64(Vec<i64>),
+    I128(Vec<i128>),
+}
+
+pub(crate) struct ComplexUnpacked {
+    pub ints: ComplexInts,
+    pub bin_scale: f64,
+    pub dec_scale: f64,
+    pub ref_val: f64,
+    pub missing_mgmt: u8,
+}
+
+/// Unpack GRIB2 Template `5.2` or `5.3` coded integers (with SPD post-processing) without
+/// scattering into a dense grid buffer.
+pub(crate) fn decode_grib2_complex_to_ints(
     tpl: &[u8],
     drt: u16,
     payload: &[u8],
     n_points: usize,
     bitmap: Option<BitmapRef<'_>>,
-    missing_value: f64,
-    out: &mut OutputSlice<'_>,
-) -> Result<(), DecodeError> {
+) -> Result<ComplexUnpacked, DecodeError> {
     let min_tpl_len = if drt == 3 { 38 } else { 36 };
     if tpl.len() < min_tpl_len {
         return Err(DecodeError::Truncated {
@@ -475,29 +488,18 @@ fn decode_grib2_complex(
         None => n_points,
     };
 
+    let binary_s = codes_pow2(bin_scale);
+    let decimal_s = codes_pow10(-dec_scale as i64);
+
     if ngroups == 0 {
         // ECC-2095: Constant field with 0 groups
-        if let Some(bmp) = bitmap {
-            for i in 0..n_points {
-                out.set(
-                    i,
-                    if bmp.is_valid(i) {
-                        ref_val
-                    } else {
-                        missing_value
-                    },
-                );
-            }
-        } else {
-            if out.len() < n_points {
-                return Err(DecodeError::BufferTooSmall {
-                    expected: n_points,
-                    actual: out.len(),
-                });
-            }
-            out.fill(ref_val);
-        }
-        return Ok(());
+        return Ok(ComplexUnpacked {
+            ints: ComplexInts::Const(ref_val),
+            bin_scale: binary_s,
+            dec_scale: decimal_s,
+            ref_val,
+            missing_mgmt,
+        });
     }
 
     let spd_bits = if order_spd > 0 {
@@ -539,11 +541,8 @@ fn decode_grib2_complex(
         usize::MAX
     };
     if bpv > 32 || octets_extra > 4 || max_group_width_bound > 32 {
-        return decode_grib2_complex_wide(
+        let sec_val = decode_grib2_complex_wide_ints(
             bpv,
-            ref_val,
-            bin_scale,
-            dec_scale,
             missing_mgmt,
             ngroups,
             ref_group_widths,
@@ -560,11 +559,14 @@ fn decode_grib2_complex(
             &mut r_len,
             &mut r_vals,
             n_vals,
-            n_points,
-            bitmap,
-            missing_value,
-            out,
-        );
+        )?;
+        return Ok(ComplexUnpacked {
+            ints: ComplexInts::I128(sec_val),
+            bin_scale: binary_s,
+            dec_scale: decimal_s,
+            ref_val,
+            missing_mgmt,
+        });
     }
 
     let mut sec_val = vec![0i64; n_vals];
@@ -660,20 +662,73 @@ fn decode_grib2_complex(
         post_process_spd(&mut sec_val, order_spd, bias, extras);
     }
 
-    let binary_s = codes_pow2(bin_scale);
-    let decimal_s = codes_pow10(-dec_scale as i64);
-
-    apply_scaled_i64_with_bitmap(
-        &sec_val,
-        binary_s,
+    Ok(ComplexUnpacked {
+        ints: ComplexInts::I64(sec_val),
+        bin_scale: binary_s,
+        dec_scale: decimal_s,
         ref_val,
-        decimal_s,
-        missing_mgmt != 0,
-        bitmap,
-        n_points,
-        missing_value,
-        out,
-    )
+        missing_mgmt,
+    })
+}
+
+/// Port of `DataG22OrderPacking::unpack` (`DataG22OrderPacking.cc:1487-1750` & `298-357`).
+fn decode_grib2_complex(
+    tpl: &[u8],
+    drt: u16,
+    payload: &[u8],
+    n_points: usize,
+    bitmap: Option<BitmapRef<'_>>,
+    missing_value: f64,
+    out: &mut OutputSlice<'_>,
+) -> Result<(), DecodeError> {
+    let unpacked = decode_grib2_complex_to_ints(tpl, drt, payload, n_points, bitmap)?;
+    match unpacked.ints {
+        ComplexInts::Const(ref_val) => {
+            if let Some(bmp) = bitmap {
+                for i in 0..n_points {
+                    out.set(
+                        i,
+                        if bmp.is_valid(i) {
+                            ref_val
+                        } else {
+                            missing_value
+                        },
+                    );
+                }
+            } else {
+                if out.len() < n_points {
+                    return Err(DecodeError::BufferTooSmall {
+                        expected: n_points,
+                        actual: out.len(),
+                    });
+                }
+                out.fill(ref_val);
+            }
+            Ok(())
+        }
+        ComplexInts::I64(sec_val) => apply_scaled_i64_with_bitmap(
+            &sec_val,
+            unpacked.bin_scale,
+            unpacked.ref_val,
+            unpacked.dec_scale,
+            unpacked.missing_mgmt != 0,
+            bitmap,
+            n_points,
+            missing_value,
+            out,
+        ),
+        ComplexInts::I128(sec_val) => apply_scaled_i128_with_bitmap(
+            &sec_val,
+            unpacked.bin_scale,
+            unpacked.ref_val,
+            unpacked.dec_scale,
+            unpacked.missing_mgmt != 0,
+            bitmap,
+            n_points,
+            missing_value,
+            out,
+        ),
+    }
 }
 
 /// Port of `DataG22OrderPacking.cc:298-357`.
@@ -737,11 +792,8 @@ fn post_process_spd(vals: &mut [i64], order: usize, bias: i64, extras: [i64; 2])
 /// Wide (`33..=64`-bit) GRIB2 complex / spatial differencing decoder using `i128` arithmetic
 /// (`i128::MIN` missing sentinel) so `<=32-bit` hot paths stay branch-free and zero-overhead.
 #[allow(clippy::too_many_arguments)]
-fn decode_grib2_complex_wide(
+fn decode_grib2_complex_wide_ints(
     bpv: usize,
-    ref_val: f64,
-    bin_scale: i32,
-    dec_scale: i32,
     missing_mgmt: u8,
     ngroups: usize,
     ref_group_widths: usize,
@@ -758,11 +810,7 @@ fn decode_grib2_complex_wide(
     r_len: &mut BitReader<'_>,
     r_vals: &mut BitReader<'_>,
     n_vals: usize,
-    n_points: usize,
-    bitmap: Option<BitmapRef<'_>>,
-    missing_value: f64,
-    out: &mut OutputSlice<'_>,
-) -> Result<(), DecodeError> {
+) -> Result<Vec<i128>, DecodeError> {
     let mut sec_val = vec![0i128; n_vals];
     let mut vcount = 0usize;
 
@@ -861,20 +909,7 @@ fn decode_grib2_complex_wide(
         post_process_spd_i128(&mut sec_val, order_spd, bias, extras);
     }
 
-    let binary_s = codes_pow2(bin_scale);
-    let decimal_s = codes_pow10(-dec_scale as i64);
-
-    apply_scaled_i128_with_bitmap(
-        &sec_val,
-        binary_s,
-        ref_val,
-        decimal_s,
-        missing_mgmt != 0,
-        bitmap,
-        n_points,
-        missing_value,
-        out,
-    )
+    Ok(sec_val)
 }
 
 fn post_process_spd_i128(vals: &mut [i128], order: usize, bias: i128, extras: [i128; 2]) {

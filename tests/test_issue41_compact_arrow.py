@@ -1,0 +1,513 @@
+"""Tests for Issue #41: compact (values, validity_bitmap) decode, MaskedArray, and pure-Rust Arrow C Data Interface."""
+
+from __future__ import annotations
+
+import ctypes
+import gc
+import subprocess
+import sys
+import tracemalloc
+from typing import Any
+
+import numpy as np
+import pytest
+
+import gribx
+from gribx import GribArrowArray, GribIndex
+
+sys.dont_write_bytecode = True
+
+try:
+    import pyarrow as pa
+except ImportError:  # pragma: no cover
+    pa = None
+
+
+class CArrowSchema(ctypes.Structure):
+    pass
+
+
+CArrowSchema._fields_ = [
+    ("format", ctypes.c_char_p),
+    ("name", ctypes.c_char_p),
+    ("metadata", ctypes.c_char_p),
+    ("flags", ctypes.c_int64),
+    ("n_children", ctypes.c_int64),
+    ("children", ctypes.POINTER(ctypes.POINTER(CArrowSchema))),
+    ("dictionary", ctypes.POINTER(CArrowSchema)),
+    ("release", ctypes.CFUNCTYPE(None, ctypes.POINTER(CArrowSchema))),
+    ("private_data", ctypes.c_void_p),
+]
+
+
+class CArrowArray(ctypes.Structure):
+    pass
+
+
+CArrowArray._fields_ = [
+    ("length", ctypes.c_int64),
+    ("null_count", ctypes.c_int64),
+    ("offset", ctypes.c_int64),
+    ("n_buffers", ctypes.c_int64),
+    ("n_children", ctypes.c_int64),
+    ("buffers", ctypes.POINTER(ctypes.c_void_p)),
+    ("children", ctypes.POINTER(ctypes.POINTER(CArrowArray))),
+    ("dictionary", ctypes.POINTER(CArrowArray)),
+    ("release", ctypes.CFUNCTYPE(None, ctypes.POINTER(CArrowArray))),
+    ("private_data", ctypes.c_void_p),
+]
+
+_PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
+_PyCapsule_GetPointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+_PyCapsule_GetPointer.restype = ctypes.c_void_p
+
+
+def _grid(ni: int = 12, nj: int = 8, *, alt_scan: bool = False) -> dict[str, Any]:
+    di = 1.0
+    dj = 1.0
+    return {
+        "gridType": "regular_ll",
+        "Ni": ni,
+        "Nj": nj,
+        "latitudeOfFirstGridPointInDegrees": 40.0,
+        "latitudeOfLastGridPointInDegrees": 40.0 - (nj - 1) * dj,
+        "longitudeOfFirstGridPointInDegrees": 10.0,
+        "longitudeOfLastGridPointInDegrees": 10.0 + (ni - 1) * di,
+        "iDirectionIncrementInDegrees": di,
+        "jDirectionIncrementInDegrees": dj,
+        "iScansNegatively": 0,
+        "jScansPositively": 0,
+        "jPointsAreConsecutive": 0,
+        "alternativeRowScanning": 1 if alt_scan else 0,
+    }
+
+
+def _assert_compact_matches_dense(
+    idx: GribIndex,
+    msg_idx: int,
+    *,
+    dtype: str,
+    alt_scan: bool = False,
+) -> None:
+    dense = idx.decode_one(msg_idx, dtype=dtype, apply_alternative_row_scan=alt_scan)
+    compact_vals, validity_bmp = idx.decode_one_compact(
+        msg_idx, dtype=dtype, apply_alternative_row_scan=alt_scan
+    )
+    n_total = len(dense)
+    valid_mask = ~np.isnan(dense)
+    expected_valid = dense[valid_mask]
+
+    assert compact_vals.dtype == np.dtype(dtype)
+    assert not np.isnan(compact_vals).any()
+    assert len(compact_vals) == len(expected_valid)
+    if len(expected_valid) > 0:
+        max_abs = float(np.max(np.abs(compact_vals - expected_valid)))
+        assert max_abs == 0.0
+
+    if validity_bmp is None:
+        assert valid_mask.all()
+    else:
+        assert validity_bmp.dtype == np.uint8
+        assert len(validity_bmp) == (n_total + 7) // 8
+        unpacked = np.unpackbits(validity_bmp, bitorder="little", count=n_total).astype(bool)
+        assert np.array_equal(unpacked, valid_mask)
+        # Ensure trailing padding bits in final byte are zeroed
+        rem = n_total & 7
+        if rem > 0:
+            assert (int(validity_bmp[-1]) >> rem) == 0
+
+    masked = gribx.compact_to_masked_array(compact_vals, validity_bmp, n_total=n_total)
+    assert isinstance(masked, np.ma.MaskedArray)
+    assert len(masked) == n_total
+    assert np.array_equal(np.ma.getmaskarray(masked), ~valid_mask)
+    if len(expected_valid) > 0:
+        assert float(np.max(np.abs(masked.compressed() - expected_valid))) == 0.0
+
+
+@pytest.mark.parametrize("packing", ["simple", "complex", "complex_spatial", "ccsds", "ieee"])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_compact_grib2_bitmapped_and_dense_parity(packing: str, dtype: str) -> None:
+    ni, nj = 13, 7
+    n = ni * nj
+    vals = np.linspace(250.0, 310.0, n, dtype=np.float64)
+    vals[0] = np.nan
+    vals[5] = np.nan
+    vals[17:24] = np.nan
+    vals[-1] = np.nan
+
+    kwargs: dict[str, Any] = {"packing": packing}
+    if packing != "ieee":
+        kwargs["bits_per_value"] = 16
+    msg = gribx.encode_grib2_message(vals, {**_grid(ni, nj), "shortName": "t"}, **kwargs)
+    idx = GribIndex.from_bytes(msg)
+    _assert_compact_matches_dense(idx, 0, dtype=dtype)
+
+    # Also verify non-bitmapped (all valid -> validity_bitmap is None)
+    clean_vals = np.linspace(250.0, 310.0, n, dtype=np.float64)
+    msg_clean = gribx.encode_grib2_message(
+        clean_vals, {**_grid(ni, nj), "shortName": "t"}, **kwargs
+    )
+    idx_clean = GribIndex.from_bytes(msg_clean)
+    c_vals, c_bmp = idx_clean.decode_one_compact(0, dtype=dtype)
+    assert c_bmp is None
+    dense_clean = idx_clean.decode_one(0, dtype=dtype)
+    assert float(np.max(np.abs(c_vals - dense_clean))) == 0.0
+
+
+def test_compact_grib2_complex_embedded_missing_and_alt_scan() -> None:
+    ni, nj = 11, 6
+    n = ni * nj
+    vals = np.linspace(100.0, 200.0, n, dtype=np.float64)
+    vals[[0, 1, 9, 14, 29, 30, 52, n - 1]] = np.nan
+
+    for packing in ("complex", "complex_spatial"):
+        for missing_mgmt in (1, 2):
+            msg = gribx.encode_grib2_message(
+                vals,
+                {**_grid(ni, nj, alt_scan=True), "shortName": "t"},
+                packing=packing,
+                bits_per_value=16,
+                key_overrides={"missingValueManagementUsed": missing_mgmt},
+            )
+            idx = GribIndex.from_bytes(msg)
+            for alt_scan in (False, True):
+                _assert_compact_matches_dense(idx, 0, dtype="float32", alt_scan=alt_scan)
+                _assert_compact_matches_dense(idx, 0, dtype="float64", alt_scan=alt_scan)
+
+
+def test_compact_grib1_and_second_order_boustrophedonic() -> None:
+    ni, nj = 10, 5
+    n = ni * nj
+    vals = np.linspace(260.0, 305.0, n, dtype=np.float64)
+    vals[[2, 11, 22, 33, 49]] = np.nan
+
+    msg_grib1 = gribx.encode_grib1_message(
+        vals,
+        {**_grid(ni, nj, alt_scan=False), "shortName": "t"},
+        packing="simple",
+        bits_per_value=16,
+    )
+    idx_grib1 = GribIndex.from_bytes(msg_grib1)
+    _assert_compact_matches_dense(idx_grib1, 0, dtype="float32", alt_scan=False)
+    _assert_compact_matches_dense(idx_grib1, 0, dtype="float64", alt_scan=False)
+
+    # GRIB2 Template 5.50002 (boustrophedonic second-order) + alternativeRowScanning
+    msg_50002 = gribx.encode_grib2_message(
+        vals,
+        {**_grid(ni, nj, alt_scan=True), "shortName": "t"},
+        packing="second_order_50002",
+        bits_per_value=16,
+    )
+    idx_50002 = GribIndex.from_bytes(msg_50002)
+    for alt_scan in (False, True):
+        _assert_compact_matches_dense(idx_50002, 0, dtype="float32", alt_scan=alt_scan)
+        _assert_compact_matches_dense(idx_50002, 0, dtype="float64", alt_scan=alt_scan)
+        arrow_50002 = idx_50002.decode_arrow(0, dtype="float64", apply_alternative_row_scan=alt_scan)
+        dense_50002 = idx_50002.decode_one(0, dtype="float64", apply_alternative_row_scan=alt_scan)
+        valid_mask = ~np.isnan(dense_50002)
+        np_arr = arrow_50002.to_numpy()
+        assert np.array_equal(~np.isnan(np_arr), valid_mask)
+        assert float(np.max(np.abs(np_arr[valid_mask] - dense_50002[valid_mask]))) == 0.0
+
+
+def test_compact_all_missing_field() -> None:
+    ni, nj = 5, 4
+    vals = np.full(ni * nj, np.nan, dtype=np.float64)
+    msg = gribx.encode_grib2_message(
+        vals, {**_grid(ni, nj), "shortName": "t"}, packing="simple", bits_per_value=16
+    )
+    idx = GribIndex.from_bytes(msg)
+    c_vals, c_bmp = idx.decode_one_compact(0, dtype="float32")
+    assert len(c_vals) == 0
+    assert c_bmp is not None
+    assert np.all(c_bmp == 0)
+
+    arr_obj = idx.decode_arrow(0, dtype="float32")
+    assert len(arr_obj) == ni * nj
+    assert arr_obj.null_count == ni * nj
+
+
+@pytest.mark.parametrize("packing", ["simple", "complex", "complex_spatial", "ccsds"])
+def test_compact_jump_plan_partial_ranges_parity(packing: str) -> None:
+    ni, nj = 15, 9
+    n = ni * nj
+    vals = np.linspace(-20.0, 40.0, n, dtype=np.float64)
+    vals[[0, 7, 16, 44, 45, 78, 120, n - 1]] = np.nan
+
+    msg = gribx.encode_grib2_message(
+        vals,
+        {**_grid(ni, nj, alt_scan=True), "shortName": "t"},
+        packing=packing,
+        bits_per_value=16,
+    )
+    idx = GribIndex.from_bytes(msg)
+    ranges = [(3, 19), (30, 25), (90, 40)]
+    total_req = sum(length for _, length in ranges)
+
+    for alt_scan in (False, True):
+        for dtype in ("float32", "float64"):
+            dense_part = idx.decode_ranges(
+                0, ranges, dtype=dtype, apply_alternative_row_scan=alt_scan
+            )
+            c_vals, c_bmp = idx.decode_ranges_compact(
+                0, ranges, dtype=dtype, apply_alternative_row_scan=alt_scan
+            )
+            valid_mask = ~np.isnan(dense_part)
+            expected = dense_part[valid_mask]
+            assert not np.isnan(c_vals).any()
+            assert float(np.max(np.abs(c_vals - expected))) == 0.0
+            assert c_bmp is not None
+            unpacked = np.unpackbits(c_bmp, bitorder="little", count=total_req).astype(bool)
+            assert np.array_equal(unpacked, valid_mask)
+
+            arrow_part = idx.decode_ranges_arrow(
+                0, ranges, dtype=dtype, apply_alternative_row_scan=alt_scan
+            )
+            assert len(arrow_part) == total_req
+            assert arrow_part.null_count == int((~valid_mask).sum())
+            np_from_arrow = arrow_part.to_numpy()
+            assert np.array_equal(~np.isnan(np_from_arrow), valid_mask)
+            assert float(np.max(np.abs(np_from_arrow[valid_mask] - expected))) == 0.0
+
+
+def test_arrow_c_data_interface_abi_via_ctypes() -> None:
+    ni, nj = 9, 5
+    n = ni * nj
+    vals = np.linspace(10.0, 54.0, n, dtype=np.float64)
+    vals[[1, 8, 15, 44]] = np.nan
+    msg = gribx.encode_grib2_message(
+        vals, {**_grid(ni, nj), "shortName": "t"}, packing="simple", bits_per_value=16
+    )
+    idx = GribIndex.from_bytes(msg)
+
+    for dtype, expected_fmt, c_float in (
+        ("float32", b"f", ctypes.c_float),
+        ("float64", b"g", ctypes.c_double),
+    ):
+        dense = idx.decode_one(0, dtype=dtype)
+        valid_mask = ~np.isnan(dense)
+        arrow_obj = idx.decode_arrow(0, dtype=dtype)
+
+        schema_cap, array_cap = arrow_obj.__arrow_c_array__()
+        schema_ptr = _PyCapsule_GetPointer(schema_cap, b"arrow_schema")
+        array_ptr = _PyCapsule_GetPointer(array_cap, b"arrow_array")
+        c_schema = CArrowSchema.from_address(schema_ptr)
+        c_array = CArrowArray.from_address(array_ptr)
+
+        assert c_schema.format == expected_fmt
+        assert c_schema.flags == 2  # ARROW_FLAG_NULLABLE
+        assert c_schema.n_children == 0
+        assert bool(c_schema.release)
+
+        assert c_array.length == n
+        assert c_array.null_count == 4
+        assert c_array.offset == 0
+        assert c_array.n_buffers == 2
+        assert c_array.n_children == 0
+        assert c_array.buffers[0] == arrow_obj.validity_ptr
+        assert c_array.buffers[1] == arrow_obj.data_ptr
+        assert bool(c_array.release)
+
+        # Simulate Arrow consumer moving struct out & clearing capsule release callbacks
+        consumed_schema = CArrowSchema()
+        ctypes.memmove(ctypes.byref(consumed_schema), schema_ptr, ctypes.sizeof(CArrowSchema))
+        c_schema.release = ctypes.CFUNCTYPE(None, ctypes.POINTER(CArrowSchema))()
+
+        consumed_array = CArrowArray()
+        ctypes.memmove(ctypes.byref(consumed_array), array_ptr, ctypes.sizeof(CArrowArray))
+        c_array.release = ctypes.CFUNCTYPE(None, ctypes.POINTER(CArrowArray))()
+
+        # Drop original Python wrapper & capsules while consumer still holds moved structs
+        del schema_cap, array_cap, arrow_obj
+        gc.collect()
+
+        # Consumer reads validity bitmap + data buffer zero-copy
+        bmp_bytes = ctypes.string_at(consumed_array.buffers[0], (n + 7) // 8)
+        bmp_np = np.frombuffer(bmp_bytes, dtype=np.uint8)
+        unpacked = np.unpackbits(bmp_np, bitorder="little", count=n).astype(bool)
+        assert np.array_equal(unpacked, valid_mask)
+
+        data_arr = (c_float * n).from_address(consumed_array.buffers[1])
+        read_back = np.ctypeslib.as_array(data_arr)
+        assert float(np.max(np.abs(read_back[valid_mask] - dense[valid_mask]))) == 0.0
+
+        # Consumer invokes release callbacks
+        consumed_schema.release(ctypes.byref(consumed_schema))
+        consumed_array.release(ctypes.byref(consumed_array))
+        assert not bool(consumed_array.release)
+        assert not consumed_array.private_data
+
+
+def test_arrow_requested_schema_and_no_null_layout() -> None:
+    vals = np.arange(16, dtype=np.float32) + 1.5
+    msg = gribx.encode_grib2_message(
+        vals, {**_grid(4, 4), "shortName": "t"}, packing="ieee"
+    )
+    idx = GribIndex.from_bytes(msg)
+    arr_f32 = idx.decode_arrow(0, dtype="float32")
+    assert arr_f32.null_count == 0
+    assert arr_f32.validity_ptr is None
+    assert arr_f32.arrow_format == "f"
+
+    schema_cap, array_cap = arr_f32.__arrow_c_array__()
+    c_array = CArrowArray.from_address(_PyCapsule_GetPointer(array_cap, b"arrow_array"))
+    assert c_array.n_buffers == 2
+    assert c_array.buffers[0] is None
+    assert c_array.buffers[1] == arr_f32.data_ptr
+
+    # Cast f -> g via requested_schema PyCapsule
+    arr_f64 = idx.decode_arrow(0, dtype="float64")
+    req_g = arr_f64.__arrow_c_schema__()
+    cast_schema_cap, cast_array_cap = arr_f32.__arrow_c_array__(requested_schema=req_g)
+    cast_schema = CArrowSchema.from_address(_PyCapsule_GetPointer(cast_schema_cap, b"arrow_schema"))
+    cast_array = CArrowArray.from_address(_PyCapsule_GetPointer(cast_array_cap, b"arrow_array"))
+    assert cast_schema.format == b"g"
+    cast_vals = np.ctypeslib.as_array((ctypes.c_double * 16).from_address(cast_array.buffers[1]))
+    assert float(np.max(np.abs(cast_vals - vals.astype(np.float64)))) == 0.0
+    del schema_cap, array_cap, req_g, cast_schema_cap, cast_array_cap
+
+
+def test_arrow_c_data_interface_1000_iter_leak_stress() -> None:
+    ni, nj = 64, 32
+    vals = np.linspace(0.0, 100.0, ni * nj, dtype=np.float64)
+    vals[::7] = np.nan
+    msg = gribx.encode_grib2_message(
+        vals, {**_grid(ni, nj), "shortName": "t"}, packing="simple", bits_per_value=16
+    )
+    idx = GribIndex.from_bytes(msg)
+
+    # Warm up once before measuring tracemalloc baseline
+    _ = idx.decode_arrow(0, dtype="float32").__arrow_c_array__()
+    gc.collect()
+    tracemalloc.start()
+    snap_start = tracemalloc.take_snapshot()
+
+    for _ in range(1000):
+        obj = idx.decode_arrow(0, dtype="float32")
+        s_cap, a_cap = obj.__arrow_c_array__()
+        s_ptr = _PyCapsule_GetPointer(s_cap, b"arrow_schema")
+        a_ptr = _PyCapsule_GetPointer(a_cap, b"arrow_array")
+        cs = CArrowSchema.from_address(s_ptr)
+        ca = CArrowArray.from_address(a_ptr)
+        # Simulate consumer release directly
+        cs.release(ctypes.byref(cs))
+        ca.release(ctypes.byref(ca))
+        del s_cap, a_cap, obj
+
+    # Also stress 500 unconsumed capsules dropped by Python GC
+    for _ in range(500):
+        obj = idx.decode_arrow(0, dtype="float64")
+        caps = obj.__arrow_c_array__()
+        del caps, obj
+
+    gc.collect()
+    current, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    del snap_start
+    assert current < 512 * 1024
+    assert peak < 2 * 1024 * 1024
+
+
+@pytest.mark.skipif(pa is None, reason="pyarrow is not installed")
+def test_pyarrow_zero_copy_and_1000_iter_leak_stress() -> None:
+    ni, nj = 32, 16
+    n = ni * nj
+    vals = np.linspace(250.0, 300.0, n, dtype=np.float64)
+    vals[::5] = np.nan
+    msg_bmp = gribx.encode_grib2_message(
+        vals, {**_grid(ni, nj), "shortName": "t"}, packing="simple", bits_per_value=16
+    )
+    msg_clean = gribx.encode_grib2_message(
+        np.linspace(250.0, 300.0, n, dtype=np.float64),
+        {**_grid(ni, nj), "shortName": "t"},
+        packing="simple",
+        bits_per_value=16,
+    )
+    idx_bmp = GribIndex.from_bytes(msg_bmp)
+    idx_clean = GribIndex.from_bytes(msg_clean)
+
+    for dtype, expected_pa_type in (("float32", pa.float32()), ("float64", pa.float64())):
+        dense = idx_bmp.decode_one(0, dtype=dtype)
+        valid_mask = ~np.isnan(dense)
+        arrow_obj = idx_bmp.decode_arrow(0, dtype=dtype)
+        pa_arr = pa.array(arrow_obj)
+        assert pa_arr.type == expected_pa_type
+        assert len(pa_arr) == n
+        assert pa_arr.null_count == int((~valid_mask).sum())
+        bufs = pa_arr.buffers()
+        assert bufs[0].address == arrow_obj.validity_ptr
+        assert bufs[1].address == arrow_obj.data_ptr
+        np_view = pa_arr.to_numpy(zero_copy_only=False)
+        assert float(np.max(np.abs(np_view[valid_mask] - dense[valid_mask]))) == 0.0
+
+        clean_obj = idx_clean.decode_arrow(0, dtype=dtype)
+        pa_clean = pa.array(clean_obj)
+        assert pa_clean.null_count == 0
+        assert pa_clean.buffers()[0] is None
+        assert pa_clean.buffers()[1].address == clean_obj.data_ptr
+
+    # Verify requested_schema cast via pyarrow.array(..., type=pa.float64())
+    arr_f32 = idx_bmp.decode_arrow(0, dtype="float32")
+    pa_cast = pa.array(arr_f32, type=pa.float64())
+    assert pa_cast.type == pa.float64()
+    assert pa_cast.null_count == arr_f32.null_count
+
+    # 1000-iteration pyarrow.array(...) leak stress check
+    gc.collect()
+    tracemalloc.start()
+    for _ in range(1000):
+        obj = idx_bmp.decode_arrow(0, dtype="float32")
+        arr = pa.array(obj)
+        del arr, obj
+    gc.collect()
+    current, _ = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert current < 512 * 1024
+
+
+def test_masked_array_helpers_and_from_compact() -> None:
+    ni, nj = 6, 4
+    vals = np.linspace(1.0, 24.0, ni * nj, dtype=np.float64)
+    vals[[0, 7, 13, 23]] = np.nan
+    msg = gribx.encode_grib2_message(
+        vals, {**_grid(ni, nj), "shortName": "t"}, packing="simple", bits_per_value=16
+    )
+
+    masked = gribx.decode_masked(msg, dtype="float32", reshape=True, fill_value=-999.0)
+    assert isinstance(masked, np.ma.MaskedArray)
+    assert masked.shape == (nj, ni)
+    assert masked.dtype == np.float32
+    assert masked.fill_value == np.float32(-999.0)
+
+    c_vals, c_bmp = gribx.decode_compact(msg, dtype="float32")
+    arrow_from_compact = GribArrowArray.from_compact(c_vals, c_bmp, n_total=ni * nj)
+    assert len(arrow_from_compact) == ni * nj
+    assert arrow_from_compact.null_count == 4
+    masked2 = arrow_from_compact.to_masked(fill_value=-999.0).reshape(nj, ni)
+    assert np.array_equal(np.ma.getmaskarray(masked), np.ma.getmaskarray(masked2))
+    assert float(np.max(np.abs(masked.compressed() - masked2.compressed()))) == 0.0
+
+    arrow_via_helper = gribx.decode_arrow(msg, dtype="float64")
+    assert len(arrow_via_helper) == ni * nj
+    assert arrow_via_helper.dtype == "float64"
+
+
+def test_import_gribx_stays_lazy_with_compact_exports() -> None:
+    code = (
+        "import sys; import gribx; "
+        "assert 'numpy' not in sys.modules; "
+        "assert 'pyarrow' not in sys.modules; "
+        "assert 'gribx.compact' not in sys.modules; "
+        "assert hasattr(gribx, 'GribArrowArray'); "
+        "assert 'decode_masked' in gribx.__all__; "
+        "assert 'decode_compact' in gribx.__all__; "
+        "assert 'decode_arrow' in gribx.__all__; "
+        "assert 'compact_to_masked_array' in gribx.__all__"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr

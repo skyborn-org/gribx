@@ -258,16 +258,14 @@ pub(crate) fn decode_ieee_slice(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_grib1_second_order(
+pub(crate) fn decode_grib1_second_order_to_ints(
     sec4: &[u8],
     grid: &GridInfo,
     bin_scale: i32,
     dec_scale: i32,
     ref_val: f64,
     bitmap: Option<BitmapRef<'_>>,
-    missing_value: f64,
-    out: &mut OutputSlice<'_>,
-) -> Result<(), DecodeError> {
+) -> Result<(Vec<i64>, f64, f64, f64, bool), DecodeError> {
     if sec4.len() < 21 {
         return Err(DecodeError::Truncated {
             offset: sec4.len(),
@@ -286,7 +284,6 @@ fn decode_grib1_second_order(
     let num_second_order = u16_be(&sec4[18..20]) as usize;
     let extra_values = sec4[20] as usize;
     let num_groups = coded_num_groups + 65536 * extra_values;
-    let n_points = grid.number_of_points;
 
     let s = codes_pow2(bin_scale);
     let d = codes_pow10(-dec_scale as i64);
@@ -609,6 +606,23 @@ fn decode_grib1_second_order(
         ints
     };
 
+    Ok((ints, s, ref_val, d, boustrophedonic))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_grib1_second_order(
+    sec4: &[u8],
+    grid: &GridInfo,
+    bin_scale: i32,
+    dec_scale: i32,
+    ref_val: f64,
+    bitmap: Option<BitmapRef<'_>>,
+    missing_value: f64,
+    out: &mut OutputSlice<'_>,
+) -> Result<(), DecodeError> {
+    let n_points = grid.number_of_points;
+    let (ints, s, ref_val, d, boustrophedonic) =
+        decode_grib1_second_order_to_ints(sec4, grid, bin_scale, dec_scale, ref_val, bitmap)?;
     apply_scaled_i64_with_bitmap(
         &ints,
         s,
