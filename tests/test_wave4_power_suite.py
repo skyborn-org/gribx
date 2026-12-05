@@ -283,10 +283,29 @@ class _RangeStats:
             self.requests.clear()
 
 
-def _make_range_handler(blobs: dict[str, bytes], stats: _RangeStats, slow_delay: float = 0.0):
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        return
+
+
+def _make_range_handler(
+    blobs: dict[str, bytes],
+    stats: _RangeStats,
+    slow_delay: float = 0.0,
+    stop_event: threading.Event | None = None,
+):
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
+
+        def _safe_write(self, payload: bytes) -> None:
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
 
         def do_HEAD(self) -> None:
             data = blobs.get(self.path)
@@ -301,7 +320,12 @@ def _make_range_handler(blobs: dict[str, bytes], stats: _RangeStats, slow_delay:
 
         def do_GET(self) -> None:
             if self.path.startswith("/slow"):
-                time.sleep(slow_delay)
+                if stop_event is not None:
+                    stop_event.wait(slow_delay)
+                    if stop_event.is_set():
+                        return
+                else:
+                    time.sleep(slow_delay)
             data = blobs.get(self.path)
             if data is None:
                 self.send_response(404)
@@ -326,7 +350,7 @@ def _make_range_handler(blobs: dict[str, bytes], stats: _RangeStats, slow_delay:
                 self.send_header("Content-Length", str(len(chunk)))
                 self.send_header("Accept-Ranges", "bytes")
                 self.end_headers()
-                self.wfile.write(chunk)
+                self._safe_write(chunk)
                 return
 
             with stats.lock:
@@ -335,7 +359,7 @@ def _make_range_handler(blobs: dict[str, bytes], stats: _RangeStats, slow_delay:
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
-            self.wfile.write(data)
+            self._safe_write(data)
 
     return _Handler
 
@@ -474,7 +498,11 @@ def test_remote_http_range_submessage_async_timeout_and_virtual_refs(
         "/slow.grib2": blob,
         "/slow.grib2.index": ecmwf_index,
     }
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_range_handler(blobs, stats, slow_delay=1.5))
+    stop_event = threading.Event()
+    server = _QuietThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        _make_range_handler(blobs, stats, slow_delay=1.5, stop_event=stop_event),
+    )
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -556,8 +584,10 @@ def test_remote_http_range_submessage_async_timeout_and_virtual_refs(
     finally:
         ds_local_t.close()
         ds_local_u.close()
+        stop_event.set()
         server.shutdown()
         server.server_close()
+        thread.join(timeout=2.0)
 
 
 def test_remote_submessage_byte_savings_large_simple():
@@ -585,7 +615,7 @@ def test_remote_submessage_byte_savings_large_simple():
 
     stats = _RangeStats()
     blobs = {"/big.grib2": msg, "/big.grib2.index": index_bytes}
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_range_handler(blobs, stats))
+    server = _QuietThreadingHTTPServer(("127.0.0.1", 0), _make_range_handler(blobs, stats))
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -960,7 +990,7 @@ def test_remote_large_bitmap_fallback_over_64k(tmp_path: Path):
     idx_bytes = (json.dumps({"shortName": "t", "_offset": 0, "_length": len(msg)}) + "\n").encode("utf-8")
     stats = _RangeStats()
     blobs = {"/bmp.grib2": msg, "/bmp.grib2.index": idx_bytes}
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_range_handler(blobs, stats))
+    server = _QuietThreadingHTTPServer(("127.0.0.1", 0), _make_range_handler(blobs, stats))
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -998,7 +1028,7 @@ def test_remote_wraparound_lon_slice_alt_scan_parity(tmp_path: Path):
     idx_bytes = (json.dumps({"shortName": "t", "_offset": 0, "_length": len(msg)}) + "\n").encode("utf-8")
     stats = _RangeStats()
     blobs = {"/alt.grib2": msg, "/alt.grib2.index": idx_bytes}
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_range_handler(blobs, stats))
+    server = _QuietThreadingHTTPServer(("127.0.0.1", 0), _make_range_handler(blobs, stats))
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1026,7 +1056,11 @@ def test_remote_timeouts_do_not_double_or_ignore_read_timeout():
 
     stats = _RangeStats()
     blobs = {"/slow.grib2": b"GRIB", "/slow.grib2.index": b"{}\n"}
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_range_handler(blobs, stats, slow_delay=1.5))
+    stop_event = threading.Event()
+    server = _QuietThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        _make_range_handler(blobs, stats, slow_delay=1.5, stop_event=stop_event),
+    )
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1059,5 +1093,7 @@ def test_remote_timeouts_do_not_double_or_ignore_read_timeout():
             )
         assert (time.monotonic() - t2) < 0.45
     finally:
+        stop_event.set()
         server.shutdown()
         server.server_close()
+        thread.join(timeout=2.0)

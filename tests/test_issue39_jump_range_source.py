@@ -68,6 +68,14 @@ class _RangeTracker:
             return total
 
 
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        return
+
+
 def _start_range_server(blobs: dict[str, bytes]):
     tracker = _RangeTracker()
 
@@ -106,15 +114,21 @@ def _start_range_server(blobs: dict[str, bytes]):
                 self.send_header("Content-Length", str(len(chunk)))
                 self.send_header("Accept-Ranges", "bytes")
                 self.end_headers()
-                self.wfile.write(chunk)
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
                 return
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server = _QuietThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, tracker, f"http://127.0.0.1:{server.server_address[1]}"
