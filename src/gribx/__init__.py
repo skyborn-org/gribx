@@ -202,8 +202,12 @@ def vertical_coords(
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "DatasetBuildError": (".hypercube", "DatasetBuildError"),
+    "Field": (".fieldlist", "Field"),
+    "FieldList": (".fieldlist", "FieldList"),
     "clear_index_cache": (".hypercube", "clear_index_cache"),
+    "concat_fieldlists": (".fieldlist", "concat_fieldlists"),
     "extract_points": (".hypercube", "extract_points"),
+    "open_fieldlist": (".fieldlist", "open_fieldlist"),
     "open_fieldset": (".hypercube", "open_fieldset"),
     "open_file": (".hypercube", "open_file"),
     "open_mfdataset": (".mfdataset", "open_mfdataset"),
@@ -222,7 +226,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"hypercube", "mfdataset", "remote", "writer", "xarray_plugin"}
+    {"fieldlist", "hypercube", "mfdataset", "remote", "writer", "xarray_plugin"}
 )
 
 
@@ -246,6 +250,8 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "DatasetBuildError",
+    "Field",
+    "FieldList",
     "GribIndex",
     "GribxBackendEntrypoint",
     "PrecisionLimitError",
@@ -259,6 +265,7 @@ __all__ = [
     "coalesce_ranges",
     "compare_grib",
     "compare_grib_files",
+    "concat_fieldlists",
     "decode_sliced_payload",
     "encode_grib1_message",
     "encode_grib2",
@@ -274,6 +281,7 @@ __all__ = [
     "lookup_grib2_param",
     "open_dataset",
     "open_datasets",
+    "open_fieldlist",
     "open_fieldset",
     "open_file",
     "open_mfdataset",

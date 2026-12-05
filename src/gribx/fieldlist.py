@@ -1,0 +1,1690 @@
+"""Lazy FieldList / Field collection layer for heterogeneous GRIB1/GRIB2 workflows."""
+
+from __future__ import annotations
+
+import datetime
+import glob
+import io
+import os
+import re
+import struct
+import sys
+import tempfile
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from typing import Any
+
+from . import (
+    GribIndex,
+    bundle_grib2_messages,
+    encode_grib1_message,
+    encode_grib2_message,
+    filter_grib_files,
+)
+from ._defs import defs_list_or_none
+
+sys.dont_write_bytecode = True
+
+_UNSET = object()
+_MISSING = object()
+_DEFAULT_EPOCH = datetime.datetime(1970, 1, 1)
+_DATE_TIME_CACHE: dict[tuple[int, int], int] = {}
+
+_GRIB_STEP_UNITS_TO_SECONDS: tuple[int | None, ...] = (
+    60,     # 0: m
+    3600,   # 1: h
+    86400,  # 2: D
+    None,   # 3: M
+    None,   # 4: Y
+    None,   # 5: 10Y
+    None,   # 6: 30Y
+    None,   # 7: C
+    None,   # 8:
+    None,   # 9:
+    10800,  # 10: 3h
+    21600,  # 11: 6h
+    43200,  # 12: 12h
+    1,      # 13: s
+    900,    # 14: 15m
+    1800,   # 15: 30m
+)
+
+_STEP_SUFFIX_TO_SECONDS: dict[str, int] = {
+    "s": 1,
+    "m": 60,
+    "h": 3600,
+    "D": 86400,
+    "d": 86400,
+}
+
+_NON_2D_GRID_TYPES = frozenset(
+    {
+        "reduced_gg",
+        "reduced_ll",
+        "sh",
+        "healpix",
+        "unstructured_grid",
+        "triangular_grid",
+    }
+)
+
+
+def _from_grib_date_time(
+    meta: Mapping[str, Any],
+    date_key: str = "dataDate",
+    time_key: str = "dataTime",
+) -> int:
+    date = int(meta[date_key])
+    time = int(meta[time_key])
+    cache_key = (date, time)
+    cached = _DATE_TIME_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    hour = time // 100
+    minute = time % 100
+    year = date // 10000
+    month = date // 100 % 100
+    day = date % 100
+    result = int((datetime.datetime(year, month, day, hour, minute) - _DEFAULT_EPOCH).total_seconds())
+    if len(_DATE_TIME_CACHE) >= 4096:
+        _DATE_TIME_CACHE.clear()
+    _DATE_TIME_CACHE[cache_key] = result
+    return result
+
+
+def _from_grib_step(
+    meta: Mapping[str, Any],
+    step_key: str = "endStep",
+    step_unit_key: str = "stepUnits",
+) -> float:
+    raw_step = meta[step_key]
+    step_unit = int(meta.get(step_unit_key, 1))
+    to_seconds = (
+        _GRIB_STEP_UNITS_TO_SECONDS[step_unit]
+        if 0 <= step_unit < len(_GRIB_STEP_UNITS_TO_SECONDS)
+        else None
+    )
+    if isinstance(raw_step, (int, float)) and not isinstance(raw_step, bool):
+        if to_seconds is None:
+            raise ValueError(f"unsupported stepUnit {step_unit!r}")
+        return float(raw_step * to_seconds / 3600.0)
+    if isinstance(raw_step, str):
+        text = raw_step.strip()
+        if not text or text == "unavailable":
+            raise KeyError(step_key)
+        if "-" in text[1:]:
+            text = text.rsplit("-", 1)[-1]
+        if text[-1] in _STEP_SUFFIX_TO_SECONDS:
+            return float(float(text[:-1]) * _STEP_SUFFIX_TO_SECONDS[text[-1]] / 3600.0)
+        if to_seconds is None:
+            raise ValueError(f"unsupported stepUnit {step_unit!r}")
+        return float(int(text) * to_seconds / 3600.0)
+    raise TypeError(f"unsupported step value {raw_step!r}")
+
+
+def _from_grib_month(meta: Mapping[str, Any], key: str = "verifyingMonth") -> int:
+    date = int(meta[key])
+    year = date // 100
+    month = date % 100
+    return int((datetime.datetime(year, month, 1, 0, 0) - _DEFAULT_EPOCH).total_seconds())
+
+
+_COMPUTED_GETTERS: dict[str, Any] = {
+    "time": lambda m: _from_grib_date_time(m, "dataDate", "dataTime"),
+    "step": lambda m: _from_grib_step(m),
+    "endStep": lambda m: _from_grib_step(m),
+    "stepUnits": lambda _m: 1,
+    "valid_time": lambda m: _from_grib_date_time(m, "validityDate", "validityTime"),
+    "verifying_time": lambda m: _from_grib_month(m, "verifyingMonth"),
+    "indexing_time": lambda m: _from_grib_date_time(m, "indexingDate", "indexingTime"),
+    "valid_month": lambda m: _from_grib_date_time(m, "monthlyVerificationDate", "validityTime"),
+}
+
+_KEY_TYPES: dict[str, type | None] = {
+    "float": float,
+    "int": int,
+    "str": str,
+    "": None,
+}
+
+
+def _resolve_meta_key(meta: Mapping[str, Any], item: str, default: Any = _UNSET) -> Any:
+    """Resolve raw, typed (``key:int``/``float``/``str``), or CF computed GRIB metadata keys."""
+    try:
+        if item in _COMPUTED_GETTERS:
+            return _COMPUTED_GETTERS[item](meta)
+        key, _, key_type_text = item.partition(":")
+        if key_type_text not in _KEY_TYPES:
+            raise ValueError(f"key type not supported {key_type_text!r}")
+        if key in _COMPUTED_GETTERS and not key_type_text:
+            return _COMPUTED_GETTERS[key](meta)
+        val = meta[key]
+        if val is None:
+            raise KeyError(item)
+        cast = _KEY_TYPES[key_type_text]
+        return cast(val) if cast is not None else val
+    except (KeyError, ValueError, TypeError):
+        if default is not _UNSET:
+            return default
+        raise KeyError(item)
+
+
+def _infer_shape_from_meta(meta: Mapping[str, Any]) -> tuple[int, ...]:
+    """Infer spatial field shape from indexed header keys without decoding Section 7."""
+    n_points = int(meta["numberOfPoints"])
+    grid_type = str(meta.get("gridType", ""))
+    if grid_type in _NON_2D_GRID_TYPES or meta.get("PLPresent"):
+        return (n_points,)
+
+    if grid_type == "azimuth_range":
+        nr = meta.get("Nr") or meta.get("numberOfRadials")
+        nb = meta.get("Nb") or meta.get("numberOfDataBinsAlongRadials")
+        if nr is not None and nb is not None and int(nr) * int(nb) == n_points:
+            return (int(nr), int(nb))
+        return (n_points,)
+
+    if grid_type in ("cross_section", "hovmoller", "Hovmoller"):
+        nh = meta.get("numberOfHorizontalPoints") or meta.get("Ni")
+        n2_key = "numberOfLevels" if grid_type == "cross_section" else "numberOfTimeSteps"
+        n2 = meta.get(n2_key) or meta.get("Nj")
+        if nh is not None and n2 is not None and int(nh) * int(n2) == n_points:
+            j_consec = int(meta.get("jPointsAreConsecutive", 0))
+            return (int(n2), int(nh)) if j_consec else (int(nh), int(n2))
+        return (n_points,)
+
+    ny = meta.get("Ny")
+    nx = meta.get("Nx")
+    if ny is not None and nx is not None and int(ny) * int(nx) == n_points:
+        return (int(ny), int(nx))
+    nj = meta.get("Nj")
+    ni = meta.get("Ni")
+    if nj is not None and ni is not None and int(nj) * int(ni) == n_points:
+        return (int(nj), int(ni))
+    return (n_points,)
+
+
+def _extract_single_grib2_submessage(raw: bytes, target_sub_idx: int) -> bytes:
+    """Slice one self-contained GRIB2 message from a single- or multi-field GRIB2 message."""
+    if len(raw) < 20 or raw[:4] != b"GRIB" or raw[7] != 2:
+        return raw
+
+    total_len = struct.unpack_from(">Q", raw, 8)[0]
+    if total_len > len(raw) or raw[total_len - 4 : total_len] != b"7777":
+        return raw
+
+    discipline = raw[6]
+    body_end = total_len - 4
+    cursor = 16
+    sec1: bytes | None = None
+    sec2: bytes | None = None
+    sec3: bytes | None = None
+    sec4: bytes | None = None
+    sec5: bytes | None = None
+    sec6: bytes | None = None
+    prev_sec6: bytes | None = None
+    sub_idx = 0
+
+    while cursor + 5 <= body_end:
+        sec_len = struct.unpack_from(">I", raw, cursor)[0]
+        sec_num = raw[cursor + 4]
+        if sec_len < 5 or cursor + sec_len > body_end:
+            break
+        span = raw[cursor : cursor + sec_len]
+        cursor += sec_len
+
+        if sec_num == 1:
+            sec1 = span
+            sec2 = sec3 = sec4 = sec5 = sec6 = None
+        elif sec_num == 2:
+            sec2 = span
+            sec4 = sec5 = sec6 = None
+        elif sec_num == 3:
+            sec3 = span
+            sec4 = sec5 = sec6 = None
+        elif sec_num == 4:
+            sec4 = span
+            sec5 = sec6 = None
+        elif sec_num == 5:
+            sec5 = span
+        elif sec_num == 6:
+            if sec_len >= 6 and span[5] == 254:
+                sec6 = prev_sec6
+            else:
+                sec6 = span
+                if sec_len >= 6 and span[5] == 0:
+                    prev_sec6 = span
+        elif sec_num == 7:
+            if sub_idx == target_sub_idx:
+                if target_sub_idx == 0 and cursor == body_end:
+                    return raw
+                if sec1 is None or sec3 is None or sec4 is None or sec5 is None or sec6 is None:
+                    return raw
+                parts = [sec1]
+                if sec2 is not None:
+                    parts.append(sec2)
+                parts.extend((sec3, sec4, sec5, sec6, span))
+                out_len = 16 + sum(len(p) for p in parts) + 4
+                sec0 = struct.pack(">4sHBB Q", b"GRIB", 0, discipline, 2, out_len)
+                return b"".join((sec0, *parts, b"7777"))
+            sub_idx += 1
+        else:
+            break
+
+    return raw
+
+
+def _normalize_dtype(dtype: Any) -> tuple[Any, str, bool]:
+    """Return ``(np_dtype, rust_dtype_str, needs_cast)`` using lazy NumPy import."""
+    import numpy as np
+
+    np_dt = np.dtype("float32") if dtype is None else np.dtype(dtype)
+    if np_dt == np.dtype("float32"):
+        return np_dt, "float32", False
+    if np_dt == np.dtype("float64"):
+        return np_dt, "float64", False
+    return np_dt, "float64", True
+
+
+def _sort_key_atom(val: Any) -> tuple[int, int, Any]:
+    """Return a total-ordered sort key safe across heterogeneous missing/numeric/str values."""
+    if val is None or val == "undef":
+        return (1, 99, "")
+    if isinstance(val, bool):
+        return (0, 0, int(val))
+    if isinstance(val, (int, float)):
+        return (0, 0, val)
+    if isinstance(val, str):
+        return (0, 1, val)
+    if isinstance(val, (tuple, list)):
+        return (0, 2, tuple(_sort_key_atom(x) for x in val))
+    return (0, 3, str(val))
+
+
+def _is_rust_filter_scalar(val: Any) -> bool:
+    return isinstance(val, (str, int, float)) and not isinstance(val, bool)
+
+
+def _split_filters_for_rust(
+    filters: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Split filters into Rust-pushdownable scalar/choice clauses and Python-only clauses."""
+    rust_filters: dict[str, Any] = {}
+    py_filters: dict[str, Any] = {}
+    for key, val in filters.items():
+        if _is_rust_filter_scalar(val):
+            rust_filters[key] = val
+        elif isinstance(val, (list, tuple, set, frozenset, range)):
+            choices = list(val)
+            if choices and all(_is_rust_filter_scalar(x) for x in choices):
+                rust_filters[key] = choices
+            else:
+                py_filters[key] = val
+        else:
+            py_filters[key] = val
+    return rust_filters, py_filters
+
+
+def _matches_predicate(actual: Any, expected: Any) -> bool:
+    """Evaluate scalar, sequence, range, slice, regex, or callable metadata filter."""
+    if actual is None:
+        return expected is None
+    if callable(expected):
+        return bool(expected(actual))
+    if isinstance(expected, slice):
+        if expected.start is not None and actual < expected.start:
+            return False
+        if expected.stop is not None and actual > expected.stop:
+            return False
+        return True
+    if isinstance(expected, re.Pattern):
+        return bool(expected.search(str(actual)))
+    if isinstance(expected, (list, tuple, set, frozenset, range)):
+        return any(_matches_predicate(actual, choice) for choice in expected)
+    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+        if isinstance(actual, bool) != isinstance(expected, bool):
+            return False
+        return actual == expected
+    return actual == expected
+
+
+def _write_chunks_atomic(dest_path: str, chunks: Iterable[bytes], *, append: bool, atomic: bool) -> None:
+    """Write byte chunks to ``dest_path`` with optional append or atomic temp-replace."""
+    if append or not atomic:
+        mode = "ab" if append else "wb"
+        with open(dest_path, mode) as fh:
+            for chunk in chunks:
+                fh.write(chunk)
+        return
+
+    parent = os.path.dirname(os.path.abspath(dest_path)) or "."
+    fd, tmp_name = tempfile.mkstemp(prefix=".gribx_tmp_", suffix=".grib2", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            for chunk in chunks:
+                fh.write(chunk)
+            fh.flush()
+        os.replace(tmp_name, dest_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+class _SourceRef:
+    """Shared lightweight owner for one opened ``GribIndex`` and its optional disk path."""
+
+    __slots__ = ("index", "label", "path", "is_bytes_backed", "_meta_all")
+
+    def __init__(
+        self,
+        index: GribIndex,
+        label: str,
+        *,
+        path: str | None = None,
+        is_bytes_backed: bool = False,
+    ) -> None:
+        self.index = index
+        self.label = label
+        self.path = path
+        self.is_bytes_backed = is_bytes_backed
+        self._meta_all: list[dict[str, Any]] | None = None
+
+    def meta_one(self, msg_idx: int) -> dict[str, Any]:
+        if self._meta_all is not None:
+            return self._meta_all[msg_idx]
+        return self.index.meta_one(msg_idx)
+
+
+class Field:
+    """Lazy handle to a single GRIB1/GRIB2 message or submessage backed by ``GribIndex``."""
+
+    __slots__ = ("_src", "_msg_idx", "_meta_cache", "_shape_cache")
+
+    def __init__(
+        self,
+        source_ref: _SourceRef,
+        msg_idx: int,
+        *,
+        _meta_cache: dict[str, Any] | None = None,
+    ) -> None:
+        self._src = source_ref
+        self._msg_idx = int(msg_idx)
+        self._meta_cache = _meta_cache
+        self._shape_cache: tuple[int, ...] | None = None
+
+    def _raw_meta(self) -> dict[str, Any]:
+        if self._meta_cache is None:
+            self._meta_cache = self._src.meta_one(self._msg_idx)
+        return self._meta_cache
+
+    @property
+    def grib_index(self) -> GribIndex:
+        """Underlying ``GribIndex`` backing this field."""
+        return self._src.index
+
+    @property
+    def index(self) -> int:
+        """Zero-based message/submessage index within :attr:`grib_index`."""
+        return self._msg_idx
+
+    @property
+    def sub_index(self) -> int:
+        """GRIB2 submessage index within the containing GRIB message."""
+        return int(self._src.index.sub_index(self._msg_idx))
+
+    @property
+    def source(self) -> str:
+        """Human-readable source path or buffer label."""
+        return self._src.label
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Spatial grid shape inferred from Section 3 headers without decoding Section 7."""
+        if self._shape_cache is None:
+            self._shape_cache = _infer_shape_from_meta(self._raw_meta())
+        return self._shape_cache
+
+    def metadata(self, *keys: str, default: Any = _UNSET) -> Any:
+        """Return full metadata dict (no args) or resolved value(s) for ``keys``."""
+        meta = self._raw_meta()
+        if not keys:
+            return dict(meta)
+        if len(keys) == 1:
+            return _resolve_meta_key(meta, keys[0], default=default)
+        return tuple(_resolve_meta_key(meta, k, default=default) for k in keys)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """Return metadata value for ``key`` or ``default`` when absent."""
+        return _resolve_meta_key(self._raw_meta(), key, default=default)
+
+    def __getitem__(self, key: str) -> Any:
+        return _resolve_meta_key(self._raw_meta(), key)
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        return _resolve_meta_key(self._raw_meta(), key, default=_MISSING) is not _MISSING
+
+    def grid_spec(self) -> dict[str, Any]:
+        """Return structured grid specification without decoding Section 7."""
+        return self._src.index.grid_spec(self._msg_idx)
+
+    def grid_coordinates(self) -> dict[str, Any]:
+        """Return grid coordinate dictionary from Section 3 without decoding Section 7."""
+        return self._src.index.grid_coordinates(self._msg_idx)
+
+    def latlons(self) -> tuple[Any, Any]:
+        """Return ``(latitudes, longitudes)`` NumPy arrays shaped to match :attr:`shape`."""
+        import numpy as np
+
+        gcoords = self.grid_coordinates()
+        if "latitudes" not in gcoords or "longitudes" not in gcoords:
+            raise ValueError(
+                f"gridType={self.get('gridType')!r} does not provide latitude/longitude coordinates"
+            )
+        kind = gcoords.get("kind")
+        lats = np.asarray(gcoords["latitudes"], dtype=np.float64)
+        lons = np.asarray(gcoords["longitudes"], dtype=np.float64)
+        shape = self.shape
+        if kind == "regular_1d" and len(shape) == 2 and lats.ndim == 1 and lons.ndim == 1:
+            return np.meshgrid(lats, lons, indexing="ij")
+        if len(shape) == 2 and lats.size == shape[0] * shape[1] and lons.size == shape[0] * shape[1]:
+            return lats.reshape(shape), lons.reshape(shape)
+        return lats.ravel(), lons.ravel()
+
+    def raw_message_bytes(self) -> bytes:
+        """Return a self-contained GRIB1/GRIB2 message without decoding Section 7."""
+        raw = self._src.index.raw_message_bytes(self._msg_idx)
+        sub_idx = self.sub_index
+        if sub_idx > 0 or (
+            self._msg_idx + 1 < len(self._src.index)
+            and self._src.index.sub_index(self._msg_idx + 1) > 0
+        ):
+            return _extract_single_grib2_submessage(raw, sub_idx)
+        if len(raw) >= 20 and raw[:4] == b"GRIB" and raw[7] == 2:
+            # Handle a GribIndex pre-filtered down to sub_index==0 of a multi-field message.
+            return _extract_single_grib2_submessage(raw, 0)
+        return raw
+
+    def to_numpy(
+        self,
+        dtype: Any = "float32",
+        *,
+        missing_value: float = float("nan"),
+        flatten: bool = False,
+        apply_alternative_row_scan: bool | None = None,
+    ) -> Any:
+        """Decode Section 7 values into a NumPy array (2D for regular grids unless ``flatten=True``)."""
+        np_dt, rust_dt, needs_cast = _normalize_dtype(dtype)
+        shape = self.shape
+        alt_scan = (
+            (len(shape) == 2)
+            if apply_alternative_row_scan is None
+            else bool(apply_alternative_row_scan)
+        )
+        arr = self._src.index.decode_one(
+            self._msg_idx,
+            dtype=rust_dt,
+            missing_value=float(missing_value),
+            apply_alternative_row_scan=alt_scan,
+        )
+        if needs_cast:
+            arr = arr.astype(np_dt, copy=False)
+        if flatten or len(shape) <= 1:
+            return arr
+        return arr.reshape(shape)
+
+    @property
+    def values(self) -> Any:
+        """Decoded grid values as ``float32`` NumPy array."""
+        return self.to_numpy()
+
+    def to_grib(self, path: str | os.PathLike[str], **kwargs: Any) -> None:
+        """Write this single field to a GRIB file."""
+        FieldList._from_parts((self._src,), ((0, self._msg_idx),)).to_grib(path, **kwargs)
+
+    def to_xarray(self, **kwargs: Any) -> Any:
+        """Convert this single field to an ``xarray.Dataset`` via :func:`gribx.open_dataset`."""
+        return FieldList._from_parts((self._src,), ((0, self._msg_idx),)).to_xarray(**kwargs)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Field):
+            return NotImplemented
+        if self._src.index is other._src.index and self._msg_idx == other._msg_idx:
+            return True
+        return self.raw_message_bytes() == other.raw_message_bytes()
+
+    def __repr__(self) -> str:
+        meta = self._raw_meta()
+        sn = meta.get("shortName", "?")
+        tol = meta.get("typeOfLevel", "?")
+        lvl = meta.get("level", "?")
+        date = meta.get("dataDate", "?")
+        time = meta.get("dataTime", "?")
+        step = meta.get("endStep", "?")
+        ed = meta.get("edition", "?")
+        return (
+            f"Field(shortName={sn!r}, typeOfLevel={tol!r}, level={lvl!r}, "
+            f"dataDate={date!r}, dataTime={time!r}, step={step!r}, edition={ed!r})"
+        )
+
+
+def _compact_entries(
+    sources: Sequence[_SourceRef],
+    entries: Sequence[tuple[int, int]],
+) -> tuple[tuple[_SourceRef, ...], tuple[tuple[int, int], ...]]:
+    """Drop unreferenced ``_SourceRef``s and remap entry source slots deterministically."""
+    if not entries:
+        return (), ()
+    remap: dict[int, int] = {}
+    new_sources: list[_SourceRef] = []
+    new_entries: list[tuple[int, int]] = []
+    for src_pos, msg_idx in entries:
+        mapped = remap.get(src_pos)
+        if mapped is None:
+            mapped = len(new_sources)
+            remap[src_pos] = mapped
+            new_sources.append(sources[src_pos])
+        new_entries.append((mapped, msg_idx))
+    return tuple(new_sources), tuple(new_entries)
+
+
+def _expand_path_inputs(
+    paths: str | os.PathLike[str] | Iterable[str | os.PathLike[str]],
+) -> list[str]:
+    """Expand a path, glob pattern, or iterable of paths/globs into concrete file paths."""
+    if isinstance(paths, (str, os.PathLike)):
+        raw = os.fspath(paths)
+        if glob.has_magic(raw):
+            matched = sorted(glob.glob(raw, recursive=True))
+            if not matched:
+                raise FileNotFoundError(f"no GRIB files matched {raw!r}")
+            return matched
+        return [raw]
+
+    out: list[str] = []
+    for item in paths:
+        raw = os.fspath(item)
+        if glob.has_magic(raw):
+            matched = sorted(glob.glob(raw, recursive=True))
+            if not matched:
+                raise FileNotFoundError(f"no GRIB files matched {raw!r}")
+            out.extend(matched)
+        else:
+            out.append(raw)
+    return out
+
+
+def _check_corrupted(
+    idx: GribIndex,
+    label: str,
+    errors: str,
+    *,
+    allow_empty: bool = False,
+) -> None:
+    skipped = getattr(idx, "skipped_offsets", None)
+    if skipped:
+        if errors == "raise":
+            raise ValueError(
+                f"corrupted GRIB message(s) at byte offsets {skipped} in {label!r}"
+            )
+        if errors == "warn":
+            import logging
+
+            log = logging.getLogger(__name__)
+            for off in skipped:
+                log.warning("skipping corrupted GRIB message at offset %d in %r", off, label)
+    if not allow_empty and len(idx) == 0:
+        raise EOFError(f"No valid GRIB message found: {label!r}")
+
+
+def _build_source_from_path_list(
+    paths: list[str],
+    *,
+    prefer_local: bool = False,
+    definitions_path: list[str] | None = None,
+    read_pv: bool = False,
+    errors: str = "warn",
+    filter_by_keys: dict[str, Any] | None = None,
+) -> list[_SourceRef]:
+    skip_corrupted = errors != "raise"
+    if not paths:
+        return []
+    if len(paths) == 1:
+        p = paths[0]
+        idx = GribIndex.open(
+            p,
+            prefer_local=prefer_local,
+            definitions_path=definitions_path,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+            filter_by_keys=filter_by_keys,
+        )
+        _check_corrupted(idx, p, errors, allow_empty=bool(filter_by_keys))
+        return [_SourceRef(idx, p, path=p)]
+
+    indices = GribIndex.open_parallel(
+        paths,
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
+        read_pv=read_pv,
+        skip_corrupted=skip_corrupted,
+    )
+    refs: list[_SourceRef] = []
+    for p, idx in zip(paths, indices):
+        _check_corrupted(idx, p, errors, allow_empty=False)
+        refs.append(_SourceRef(idx, p, path=p))
+    return refs
+
+
+def _normalize_write_mode(mode: str) -> bool:
+    if mode in ("wb", "w"):
+        return False
+    if mode in ("ab", "a"):
+        return True
+    raise ValueError(f"unsupported write mode {mode!r}; expected 'wb' or 'ab'")
+
+
+class FieldList(Sequence[Field]):
+    """Lazy, zero-decode collection of :class:`Field` handles across GRIB1/GRIB2 sources."""
+
+    __slots__ = ("_sources", "_entries")
+
+    def __init__(self, fields: Iterable[Field] = ()) -> None:
+        src_map: dict[int, int] = {}
+        sources: list[_SourceRef] = []
+        entries: list[tuple[int, int]] = []
+        for item in fields:
+            if not isinstance(item, Field):
+                raise TypeError(f"FieldList expected Field instances, got {type(item).__name__}")
+            key = id(item._src)
+            src_pos = src_map.get(key)
+            if src_pos is None:
+                src_pos = len(sources)
+                src_map[key] = src_pos
+                sources.append(item._src)
+            entries.append((src_pos, item._msg_idx))
+        self._sources: tuple[_SourceRef, ...] = tuple(sources)
+        self._entries: tuple[tuple[int, int], ...] = tuple(entries)
+
+    @classmethod
+    def _from_parts(
+        cls,
+        sources: Sequence[_SourceRef],
+        entries: Sequence[tuple[int, int]],
+    ) -> FieldList:
+        obj = cls.__new__(cls)
+        comp_sources, comp_entries = _compact_entries(sources, entries)
+        obj._sources = comp_sources
+        obj._entries = comp_entries
+        return obj
+
+    @classmethod
+    def _from_source_refs(cls, refs: Sequence[_SourceRef]) -> FieldList:
+        obj = cls.__new__(cls)
+        sources = tuple(refs)
+        entries: list[tuple[int, int]] = []
+        for src_pos, ref in enumerate(sources):
+            n = len(ref.index)
+            entries.extend((src_pos, i) for i in range(n))
+        obj._sources = sources
+        obj._entries = tuple(entries)
+        return obj
+
+    @classmethod
+    def from_files(
+        cls,
+        paths: str | os.PathLike[str] | Iterable[str | os.PathLike[str]],
+        *,
+        filter_by_keys: Mapping[str, Any] | None = None,
+        read_keys: Iterable[str] = (),
+        errors: str = "warn",
+        prefer_local: bool = False,
+        definitions_path: Sequence[str] | None = None,
+        cache_index: bool = True,
+    ) -> FieldList:
+        """Open one file, glob pattern, or sequence of files lazily without decoding payloads."""
+        _ = cache_index  # Accepted for parity with open_grib_index/open_file.
+        file_list = _expand_path_inputs(paths)
+        if not file_list:
+            return cls()
+        defs_list = defs_list_or_none(definitions_path)
+        read_pv = "pv" in set(read_keys)
+        fbk = dict(filter_by_keys) if filter_by_keys else None
+        rust_fbk: dict[str, Any] | None = None
+        py_fbk: dict[str, Any] | None = None
+        if fbk:
+            rust_part, py_part = _split_filters_for_rust(fbk)
+            rust_fbk = rust_part if (len(file_list) == 1 and not py_part and rust_part) else None
+            py_fbk = fbk if rust_fbk is None else None
+
+        refs = _build_source_from_path_list(
+            file_list,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+            read_pv=read_pv,
+            errors=errors,
+            filter_by_keys=rust_fbk,
+        )
+        fl = cls._from_source_refs(refs)
+        if py_fbk:
+            return fl.sel(py_fbk)
+        return fl
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes | bytearray | memoryview | Sequence[bytes | bytearray | memoryview],
+        *,
+        filter_by_keys: Mapping[str, Any] | None = None,
+        read_keys: Iterable[str] = (),
+        errors: str = "warn",
+        prefer_local: bool = False,
+        definitions_path: Sequence[str] | None = None,
+    ) -> FieldList:
+        """Open an in-memory GRIB buffer or chunk sequence without decoding payloads."""
+        defs_list = defs_list_or_none(definitions_path)
+        read_pv = "pv" in set(read_keys)
+        skip_corrupted = errors != "raise"
+        fbk = dict(filter_by_keys) if filter_by_keys else None
+        rust_fbk, py_fbk = _split_filters_for_rust(fbk) if fbk else ({}, {})
+        pushdown_fbk = rust_fbk if (rust_fbk and not py_fbk) else None
+
+        if isinstance(data, (list, tuple)):
+            idx = GribIndex.from_chunks(
+                data,
+                prefer_local=prefer_local,
+                definitions_path=defs_list,
+                read_pv=read_pv,
+                skip_corrupted=skip_corrupted,
+                filter_by_keys=pushdown_fbk,
+            )
+            label = "<chunks>"
+        else:
+            raw = bytes(data) if isinstance(data, bytearray) else data
+            idx = GribIndex.from_bytes(
+                raw,
+                prefer_local=prefer_local,
+                definitions_path=defs_list,
+                read_pv=read_pv,
+                skip_corrupted=skip_corrupted,
+                filter_by_keys=pushdown_fbk,
+            )
+            label = "<bytes>"
+
+        _check_corrupted(idx, label, errors, allow_empty=bool(pushdown_fbk))
+        fl = cls._from_source_refs((_SourceRef(idx, label, is_bytes_backed=True),))
+        if fbk and pushdown_fbk is None:
+            return fl.sel(fbk)
+        return fl
+
+    @classmethod
+    def from_grib_index(
+        cls,
+        grib_index: GribIndex,
+        *,
+        source: str | None = None,
+        filter_by_keys: Mapping[str, Any] | None = None,
+    ) -> FieldList:
+        """Wrap an existing ``GribIndex`` without re-opening or decoding payloads."""
+        if not isinstance(grib_index, GribIndex):
+            raise TypeError(f"expected GribIndex, got {type(grib_index).__name__}")
+        label = source or "<GribIndex>"
+        path = source if source and os.path.exists(source) else None
+        fl = cls._from_source_refs((_SourceRef(grib_index, label, path=path),))
+        if filter_by_keys:
+            return fl.sel(filter_by_keys)
+        return fl
+
+    @classmethod
+    def concat(cls, fieldlists: Iterable[FieldList | Field]) -> FieldList:
+        """Concatenate multiple ``FieldList`` or ``Field`` objects lazily."""
+        return concat_fieldlists(fieldlists)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __bool__(self) -> bool:
+        return len(self._entries) > 0
+
+    def __getitem__(self, item: int | slice | Sequence[int] | Any) -> Field | FieldList:
+        if isinstance(item, slice):
+            return FieldList._from_parts(self._sources, self._entries[item])
+        if isinstance(item, int) and not isinstance(item, bool):
+            src_pos, msg_idx = self._entries[item]
+            return Field(self._sources[src_pos], msg_idx)
+        # Support numpy integer scalars without importing numpy at module level
+        if hasattr(item, "__index__") and not isinstance(item, bool):
+            src_pos, msg_idx = self._entries[item.__index__()]
+            return Field(self._sources[src_pos], msg_idx)
+        if isinstance(item, Sequence) and not isinstance(item, (str, bytes, bytearray)):
+            return self._select_positions(item)
+        if hasattr(item, "tolist") and hasattr(item, "dtype"):
+            return self._select_positions(item.tolist())
+        raise TypeError(
+            f"FieldList indices must be integers, slices, or sequences, not {type(item).__name__}"
+        )
+
+    def _select_positions(self, positions: Iterable[Any]) -> FieldList:
+        pos_list = list(positions)
+        if not pos_list:
+            return FieldList()
+        if all(isinstance(x, bool) for x in pos_list):
+            if len(pos_list) != len(self._entries):
+                raise IndexError(
+                    f"boolean mask length {len(pos_list)} does not match FieldList length {len(self._entries)}"
+                )
+            chosen = [entry for entry, flag in zip(self._entries, pos_list) if flag]
+            return FieldList._from_parts(self._sources, chosen)
+        n = len(self._entries)
+        chosen = []
+        for idx_raw in pos_list:
+            if isinstance(idx_raw, bool):
+                raise TypeError("cannot mix bool and int in FieldList positional indexing")
+            idx = int(idx_raw)
+            if idx < 0:
+                idx += n
+            if idx < 0 or idx >= n:
+                raise IndexError(f"FieldList index {idx_raw} out of range for length {n}")
+            chosen.append(self._entries[idx])
+        return FieldList._from_parts(self._sources, chosen)
+
+    def __iter__(self) -> Iterator[Field]:
+        sources = self._sources
+        for src_pos, msg_idx in self._entries:
+            yield Field(sources[src_pos], msg_idx)
+
+    def __add__(self, other: FieldList | Field) -> FieldList:
+        if isinstance(other, FieldList):
+            return concat_fieldlists(self, other)
+        if isinstance(other, Field):
+            return concat_fieldlists(self, FieldList((other,)))
+        return NotImplemented
+
+    def __radd__(self, other: Field) -> FieldList:
+        if isinstance(other, Field):
+            return concat_fieldlists(FieldList((other,)), self)
+        return NotImplemented
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, FieldList):
+            return NotImplemented
+        if len(self) != len(other):
+            return False
+        return all(a == b for a, b in zip(self, other))
+
+    def _eval_keys_per_entry(
+        self,
+        keys: Sequence[str],
+        *,
+        default: Any = None,
+    ) -> list[tuple[Any, ...]]:
+        """Evaluate ``keys`` for every entry using Rust ``build_field_index`` where possible."""
+        if not self._entries:
+            return []
+        key_list = list(keys)
+        n = len(self._entries)
+        out: list[tuple[Any, ...] | None] = [None] * n
+
+        by_src: dict[int, list[tuple[int, int]]] = {}
+        for pos, (src_pos, msg_idx) in enumerate(self._entries):
+            by_src.setdefault(src_pos, []).append((pos, msg_idx))
+
+        for src_pos, items in by_src.items():
+            src = self._sources[src_pos]
+            build_fn = getattr(src.index, "build_field_index", None)
+            rust_groups = build_fn(key_list, None) if (build_fn is not None and key_list) else None
+            if rust_groups is not None:
+                msg_to_row: dict[int, tuple[Any, ...]] = {}
+                for hdr_tuple, msg_ids in rust_groups:
+                    cleaned = tuple(default if v == "undef" else v for v in hdr_tuple)
+                    for mid in msg_ids:
+                        msg_to_row[mid] = cleaned
+                for pos, msg_idx in items:
+                    row = msg_to_row.get(msg_idx)
+                    if row is None:
+                        meta = src.meta_one(msg_idx)
+                        row = tuple(_resolve_meta_key(meta, k, default=default) for k in key_list)
+                    out[pos] = row
+            else:
+                for pos, msg_idx in items:
+                    meta = src.meta_one(msg_idx)
+                    out[pos] = tuple(_resolve_meta_key(meta, k, default=default) for k in key_list)
+
+        return out  # type: ignore[return-value]
+
+    def sel(
+        self,
+        filter_by_keys: Mapping[str, Any] | None = None,
+        **filters: Any,
+    ) -> FieldList:
+        """Return a lazy subset matching metadata ``filters`` without decoding payloads."""
+        merged: dict[str, Any] = {}
+        if filter_by_keys is not None:
+            merged.update(filter_by_keys)
+        merged.update(filters)
+        if not merged or not self._entries:
+            return FieldList._from_parts(self._sources, self._entries)
+
+        rust_filters, py_filters = _split_filters_for_rust(merged)
+
+        candidate_entries: list[tuple[int, int]]
+        if rust_filters:
+            matched_by_src: dict[int, set[int] | None] = {}
+            for src_pos in {s for s, _ in self._entries}:
+                src = self._sources[src_pos]
+                build_fn = getattr(src.index, "build_field_index", None)
+                groups = build_fn([], rust_filters) if build_fn is not None else None
+                if groups is None:
+                    matched_by_src[src_pos] = None
+                elif not groups:
+                    matched_by_src[src_pos] = set()
+                else:
+                    matched_by_src[src_pos] = set(groups[0][1])
+
+            candidate_entries = []
+            for entry in self._entries:
+                src_pos, msg_idx = entry
+                matched_set = matched_by_src[src_pos]
+                if matched_set is None:
+                    meta = self._sources[src_pos].meta_one(msg_idx)
+                    if all(
+                        _matches_predicate(_resolve_meta_key(meta, k, default=None), v)
+                        for k, v in rust_filters.items()
+                    ):
+                        candidate_entries.append(entry)
+                elif msg_idx in matched_set:
+                    candidate_entries.append(entry)
+        else:
+            candidate_entries = list(self._entries)
+
+        if not py_filters or not candidate_entries:
+            return FieldList._from_parts(self._sources, candidate_entries)
+
+        py_items = list(py_filters.items())
+        filtered: list[tuple[int, int]] = []
+        for src_pos, msg_idx in candidate_entries:
+            meta = self._sources[src_pos].meta_one(msg_idx)
+            if all(
+                _matches_predicate(_resolve_meta_key(meta, k, default=None), v)
+                for k, v in py_items
+            ):
+                filtered.append((src_pos, msg_idx))
+        return FieldList._from_parts(self._sources, filtered)
+
+    def isel(
+        self,
+        indexers: int | slice | Sequence[int] | Mapping[str, Any] | None = None,
+        /,
+        **key_indexers: Any,
+    ) -> Field | FieldList:
+        """Select fields by positional index or by positional index into sorted unique key values."""
+        if indexers is not None and not isinstance(indexers, Mapping):
+            if key_indexers:
+                raise TypeError("cannot mix positional indexer with keyword key indexers in isel()")
+            return self[indexers]
+
+        merged: dict[str, Any] = {}
+        if isinstance(indexers, Mapping):
+            merged.update(indexers)
+        merged.update(key_indexers)
+        if not merged:
+            return FieldList._from_parts(self._sources, self._entries)
+
+        key_list = list(merged.keys())
+        rows = self._eval_keys_per_entry(key_list, default=None)
+        uniques = self.unique_values(*key_list, sort=True)
+
+        allowed_sets: list[set[Any]] = []
+        for k, idx_spec in merged.items():
+            vals = uniques[k]
+            if isinstance(idx_spec, slice):
+                chosen = vals[idx_spec]
+            elif isinstance(idx_spec, int) and not isinstance(idx_spec, bool):
+                chosen = [vals[idx_spec]]
+            elif isinstance(idx_spec, Iterable) and not isinstance(idx_spec, (str, bytes)):
+                chosen = [vals[int(i)] for i in idx_spec]
+            else:
+                raise TypeError(
+                    f"unsupported isel indexer {idx_spec!r} for key {k!r}; "
+                    "expected int, slice, or iterable of ints"
+                )
+            allowed_sets.append(set(chosen))
+
+        filtered = [
+            entry
+            for entry, row in zip(self._entries, rows)
+            if all(val in allowed for val, allowed in zip(row, allowed_sets))
+        ]
+        return FieldList._from_parts(self._sources, filtered)
+
+    def order_by(
+        self,
+        *keys: str | Sequence[str] | Mapping[str, Any],
+        ascending: bool | Sequence[bool] = True,
+    ) -> FieldList:
+        """Return a lazily reordered ``FieldList`` sorted by metadata ``keys``."""
+        if not self._entries:
+            return FieldList()
+
+        key_list: list[str] = []
+        asc_list: list[bool] = []
+        if len(keys) == 1 and isinstance(keys[0], Mapping):
+            for k, direction in keys[0].items():
+                key_list.append(str(k))
+                if isinstance(direction, bool):
+                    asc_list.append(direction)
+                elif isinstance(direction, str):
+                    d_low = direction.lower()
+                    if d_low in ("asc", "ascending"):
+                        asc_list.append(True)
+                    elif d_low in ("desc", "descending"):
+                        asc_list.append(False)
+                    else:
+                        raise ValueError(f"unsupported sort direction {direction!r}")
+                else:
+                    raise TypeError(f"unsupported sort direction {direction!r}")
+        else:
+            if len(keys) == 1 and isinstance(keys[0], (list, tuple)):
+                key_list = [str(k) for k in keys[0]]
+            else:
+                key_list = [str(k) for k in keys]
+            if not key_list:
+                raise ValueError("at least one metadata key is required for order_by()")
+            if isinstance(ascending, bool):
+                asc_list = [ascending] * len(key_list)
+            else:
+                asc_list = [bool(a) for a in ascending]
+                if len(asc_list) != len(key_list):
+                    raise ValueError(
+                        f"ascending length {len(asc_list)} must match keys length {len(key_list)}"
+                    )
+
+        rows = self._eval_keys_per_entry(key_list, default=None)
+        order = list(range(len(self._entries)))
+        # Multi-pass stable sort from least-significant key to most-significant key.
+        for col_idx in range(len(key_list) - 1, -1, -1):
+            is_asc = asc_list[col_idx]
+            order.sort(key=lambda pos, c=col_idx: _sort_key_atom(rows[pos][c]), reverse=not is_asc)
+
+        sorted_entries = [self._entries[pos] for pos in order]
+        return FieldList._from_parts(self._sources, sorted_entries)
+
+    def group_by(self, *keys: str | Sequence[str]) -> dict[Any, FieldList]:
+        """Group fields lazily by one or more metadata keys, returning ``{key_or_tuple: FieldList}``."""
+        if len(keys) == 1 and isinstance(keys[0], (list, tuple)):
+            key_list = [str(k) for k in keys[0]]
+        else:
+            key_list = [str(k) for k in keys]
+        if not key_list:
+            raise ValueError("at least one grouping key is required for group_by()")
+
+        rows = self._eval_keys_per_entry(key_list, default=None)
+        buckets: dict[Any, list[tuple[int, int]]] = {}
+        single_key = len(key_list) == 1
+        for entry, row in zip(self._entries, rows):
+            grp_key = row[0] if single_key else row
+            buckets.setdefault(grp_key, []).append(entry)
+
+        return {
+            grp_key: FieldList._from_parts(self._sources, grp_entries)
+            for grp_key, grp_entries in buckets.items()
+        }
+
+    def unique_values(self, *keys: str, sort: bool = True) -> dict[str, list[Any]]:
+        """Return unique non-missing metadata values for each requested key."""
+        if not self._entries:
+            return {k: [] for k in keys}
+        if not keys:
+            all_keys: set[str] = set()
+            for field in self:
+                all_keys.update(field._raw_meta().keys())
+            key_list = sorted(all_keys)
+        else:
+            key_list = list(keys)
+
+        rows = self._eval_keys_per_entry(key_list, default=_UNSET)
+        buckets: list[dict[Any, None]] = [{} for _ in key_list]
+        for row in rows:
+            for col_idx, val in enumerate(row):
+                if val is not _UNSET and val is not None:
+                    buckets[col_idx].setdefault(val, None)
+
+        out: dict[str, list[Any]] = {}
+        for key, bucket in zip(key_list, buckets):
+            vals = list(bucket.keys())
+            if sort:
+                vals.sort(key=_sort_key_atom)
+            out[key] = vals
+        return out
+
+    def metadata(
+        self,
+        *keys: str,
+        default: Any = None,
+        astype: type | None = None,
+    ) -> list[Any]:
+        """Return metadata across all fields without decoding Section 7 payloads."""
+        if not keys:
+            return [f.metadata() for f in self]
+        rows = self._eval_keys_per_entry(keys, default=default)
+        if astype is dict:
+            return [dict(zip(keys, row)) for row in rows]
+        if astype is list:
+            return [list(row) for row in rows]
+        if len(keys) == 1:
+            return [row[0] for row in rows]
+        return rows
+
+    def batched(self, batch_size: int) -> Iterator[FieldList]:
+        """Yield consecutive ``FieldList`` slices of up to ``batch_size`` fields lazily."""
+        size = int(batch_size)
+        if size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size!r}")
+        for start in range(0, len(self._entries), size):
+            yield self[start : start + size]
+
+    def to_numpy(
+        self,
+        dtype: Any = "float32",
+        *,
+        missing_value: float = float("nan"),
+        flatten: bool = False,
+        apply_alternative_row_scan: bool | None = None,
+    ) -> Any:
+        """Decode all fields via batched Rust ``decode_batch`` into a stacked NumPy array."""
+        import numpy as np
+
+        np_dt, rust_dt, needs_cast = _normalize_dtype(dtype)
+        n = len(self._entries)
+        if n == 0:
+            return np.empty((0,), dtype=np_dt)
+
+        shapes = [Field(self._sources[s], m).shape for s, m in self._entries]
+        if flatten:
+            total_pts = {int(np.prod(sh)) for sh in shapes}
+            if len(total_pts) != 1:
+                raise ValueError(
+                    f"FieldList.to_numpy(flatten=True) requires uniform numberOfPoints; got {sorted(total_pts)}"
+                )
+            field_shape: tuple[int, ...] = (next(iter(total_pts)),)
+        else:
+            unique_shapes = set(shapes)
+            if len(unique_shapes) != 1:
+                raise ValueError(
+                    "FieldList.to_numpy() requires uniform field shapes across the collection; "
+                    f"got {sorted(unique_shapes)}. Filter with .sel(...) or .group_by(...) first."
+                )
+            field_shape = shapes[0]
+
+        alt_scan = (
+            (len(shapes[0]) == 2)
+            if apply_alternative_row_scan is None
+            else bool(apply_alternative_row_scan)
+        )
+
+        # Fast path: single source with homogeneous shape decodes straight into one buffer.
+        if len(self._sources) == 1:
+            idx = self._sources[0].index
+            msg_indices = [m for _, m in self._entries]
+            arr = idx.decode_batch(
+                msg_indices,
+                dtype=rust_dt,
+                missing_value=float(missing_value),
+                apply_alternative_row_scan=alt_scan,
+            )
+            if needs_cast:
+                arr = arr.astype(np_dt, copy=False)
+            return arr.reshape((n,) + field_shape)
+
+        out = np.empty((n,) + field_shape, dtype=np_dt)
+        grouped: dict[tuple[int, bool], list[tuple[int, int]]] = {}
+        for pos, ((src_pos, msg_idx), sh) in enumerate(zip(self._entries, shapes)):
+            entry_alt = (
+                (len(sh) == 2)
+                if apply_alternative_row_scan is None
+                else bool(apply_alternative_row_scan)
+            )
+            grouped.setdefault((src_pos, entry_alt), []).append((pos, msg_idx))
+
+        for (src_pos, entry_alt), items in grouped.items():
+            idx = self._sources[src_pos].index
+            msg_indices = [m for _, m in items]
+            decoded = idx.decode_batch(
+                msg_indices,
+                dtype=rust_dt,
+                missing_value=float(missing_value),
+                apply_alternative_row_scan=entry_alt,
+            )
+            if needs_cast:
+                decoded = decoded.astype(np_dt, copy=False)
+            decoded = decoded.reshape((len(items),) + field_shape)
+            out_positions = [pos for pos, _ in items]
+            out[out_positions] = decoded
+
+        return out
+
+    @property
+    def values(self) -> Any:
+        """Decoded stacked ``float32`` NumPy array for all fields in this list."""
+        return self.to_numpy()
+
+    def _is_intact_single_file(self) -> str | None:
+        if len(self._sources) != 1:
+            return None
+        src = self._sources[0]
+        if src.path is None:
+            return None
+        n_total = len(src.index)
+        if len(self._entries) != n_total:
+            return None
+        for expected_idx, (_, msg_idx) in enumerate(self._entries):
+            if msg_idx != expected_idx:
+                return None
+        return src.path
+
+    def _write_raw_passthrough(
+        self,
+        dest_path: str,
+        *,
+        append: bool,
+        atomic: bool,
+        bundle_submessages: bool,
+    ) -> None:
+        raw_chunks = [field.raw_message_bytes() for field in self]
+        if bundle_submessages and raw_chunks:
+            raw_chunks = [bundle_grib2_messages(raw_chunks)]
+        _write_chunks_atomic(dest_path, raw_chunks, append=append, atomic=atomic)
+
+    def _write_converted_editions(
+        self,
+        dest_path: str,
+        *,
+        edition: int,
+        packing: str | None,
+        bits_per_value: int | None,
+        decimal_scale_factor: int | None,
+        set_keys: Mapping[str, Any] | None,
+        append: bool,
+        atomic: bool,
+        defs_list: list[str] | None,
+        bundle_submessages: bool,
+    ) -> None:
+        if edition not in (1, 2):
+            raise ValueError(f"unsupported GRIB edition {edition!r}, expected 1 or 2")
+        if edition == 1 and bundle_submessages:
+            raise ValueError("bundle_submessages=True is only supported for GRIB edition 2")
+
+        overrides = dict(set_keys or {})
+        encoded_msgs: list[bytes] = []
+        for field in self:
+            raw = field.raw_message_bytes()
+            cur_ed = int(field.metadata("edition"))
+            if (
+                cur_ed == edition
+                and packing is None
+                and bits_per_value is None
+                and decimal_scale_factor is None
+                and not overrides
+            ):
+                encoded_msgs.append(raw)
+                continue
+
+            meta = field.metadata()
+            if overrides:
+                meta.update(overrides)
+            vals = field.to_numpy(dtype="float64", flatten=True, apply_alternative_row_scan=False)
+            if edition == 2:
+                encoded_msgs.append(
+                    encode_grib2_message(
+                        vals,
+                        meta=meta,
+                        packing=packing or ("simple" if cur_ed == 1 else None),
+                        bits_per_value=bits_per_value,
+                        decimal_scale_factor=decimal_scale_factor,
+                        template=raw if cur_ed == 2 else None,
+                        definitions_path=defs_list,
+                        edition=2,
+                        key_overrides=overrides or None,
+                    )
+                )
+            else:
+                encoded_msgs.append(
+                    encode_grib1_message(
+                        vals,
+                        meta=meta,
+                        bits_per_value=bits_per_value,
+                        decimal_scale_factor=decimal_scale_factor,
+                        definitions_path=defs_list,
+                        packing=packing,
+                        template=raw if cur_ed == 1 else None,
+                        key_overrides=overrides or None,
+                    )
+                )
+
+        if bundle_submessages and encoded_msgs:
+            encoded_msgs = [bundle_grib2_messages(encoded_msgs)]
+        _write_chunks_atomic(dest_path, encoded_msgs, append=append, atomic=atomic)
+
+    def to_grib(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        mode: str = "wb",
+        packing: str | None = None,
+        bits_per_value: int | None = None,
+        decimal_scale_factor: int | None = None,
+        edition: int | None = None,
+        set_keys: Mapping[str, Any] | None = None,
+        atomic: bool = True,
+        workers: int | None = None,
+        definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+        bundle_submessages: bool = False,
+    ) -> None:
+        """Write selected/ordered fields to a GRIB file via Rust passthrough or repack/mutate."""
+        append = _normalize_write_mode(mode)
+        dest_path = os.fspath(path)
+        parent = os.path.dirname(os.path.abspath(dest_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        defs_list = defs_list_or_none(definitions_path)
+
+        if not self._entries:
+            self._write_raw_passthrough(
+                dest_path,
+                append=append,
+                atomic=atomic,
+                bundle_submessages=False,
+            )
+            return
+
+        if edition is not None:
+            editions = self.unique_values("edition", sort=False).get("edition", [])
+            if any(int(ed) != int(edition) for ed in editions):
+                self._write_converted_editions(
+                    dest_path,
+                    edition=int(edition),
+                    packing=packing,
+                    bits_per_value=bits_per_value,
+                    decimal_scale_factor=decimal_scale_factor,
+                    set_keys=set_keys,
+                    append=append,
+                    atomic=atomic,
+                    defs_list=defs_list,
+                    bundle_submessages=bundle_submessages,
+                )
+                return
+
+        needs_repack_or_mutate = (
+            packing is not None
+            or bits_per_value is not None
+            or decimal_scale_factor is not None
+            or bool(set_keys)
+        )
+        if not needs_repack_or_mutate:
+            self._write_raw_passthrough(
+                dest_path,
+                append=append,
+                atomic=atomic,
+                bundle_submessages=bundle_submessages,
+            )
+            return
+
+        if bundle_submessages:
+            self._write_converted_editions(
+                dest_path,
+                edition=2,
+                packing=packing,
+                bits_per_value=bits_per_value,
+                decimal_scale_factor=decimal_scale_factor,
+                set_keys=set_keys,
+                append=append,
+                atomic=atomic,
+                defs_list=defs_list,
+                bundle_submessages=True,
+            )
+            return
+
+        intact_path = self._is_intact_single_file()
+        tmp_stage: str | None = None
+        try:
+            if intact_path is not None:
+                input_path = intact_path
+            else:
+                stage_dir = parent or "."
+                fd, tmp_stage = tempfile.mkstemp(
+                    prefix=".gribx_stage_", suffix=".grib2", dir=stage_dir
+                )
+                with os.fdopen(fd, "wb") as fh:
+                    for field in self:
+                        fh.write(field.raw_message_bytes())
+                    fh.flush()
+                input_path = tmp_stage
+
+            filter_grib_files(
+                [input_path],
+                set_keys=dict(set_keys) if set_keys else None,
+                output_template=dest_path,
+                packing=packing,
+                bits_per_value=bits_per_value,
+                decimal_scale_factor=decimal_scale_factor,
+                append=append,
+                atomic=atomic,
+                workers=workers,
+                definitions_path=defs_list,
+            )
+        finally:
+            if tmp_stage is not None:
+                try:
+                    os.unlink(tmp_stage)
+                except OSError:
+                    pass
+
+    def _prepare_xarray_source(self, kwargs: dict[str, Any]) -> Any:
+        intact_path = self._is_intact_single_file()
+        if intact_path is not None:
+            bk = dict(kwargs.get("backend_kwargs") or {})
+            bk.setdefault("grib_index", self._sources[0].index)
+            kwargs["backend_kwargs"] = bk
+            return intact_path
+        if len(self._sources) == 1 and len(self._entries) == len(self._sources[0].index):
+            if all(m == i for i, (_, m) in enumerate(self._entries)):
+                bk = dict(kwargs.get("backend_kwargs") or {})
+                bk.setdefault("grib_index", self._sources[0].index)
+                kwargs["backend_kwargs"] = bk
+        return [f.raw_message_bytes() for f in self]
+
+    def to_xarray(self, **kwargs: Any) -> Any:
+        """Convert this ``FieldList`` into an ``xarray.Dataset`` via :func:`gribx.open_dataset`."""
+        if not self._entries:
+            raise EOFError("No valid GRIB message found in empty FieldList")
+        from .xarray_plugin import open_dataset
+
+        call_kwargs = dict(kwargs)
+        source = self._prepare_xarray_source(call_kwargs)
+        return open_dataset(source, **call_kwargs)
+
+    def to_datasets(self, **kwargs: Any) -> list[Any]:
+        """Convert a possibly heterogeneous ``FieldList`` into ``list[xr.Dataset]`` via :func:`gribx.open_datasets`."""
+        if not self._entries:
+            return []
+        from .xarray_plugin import open_datasets
+
+        call_kwargs = dict(kwargs)
+        if self._is_intact_single_file() is not None:
+            source: Any = self._sources[0].path
+        else:
+            source = [f.raw_message_bytes() for f in self]
+        return open_datasets(source, **call_kwargs)
+
+    def __repr__(self) -> str:
+        return f"FieldList(len={len(self._entries)}, sources={len(self._sources)})"
+
+
+def concat_fieldlists(*fieldlists: FieldList | Field | Iterable[FieldList | Field]) -> FieldList:
+    """Concatenate multiple ``FieldList`` (or ``Field``) objects lazily without decoding payloads."""
+    items: list[FieldList | Field]
+    if len(fieldlists) == 1 and not isinstance(fieldlists[0], (FieldList, Field)):
+        items = list(fieldlists[0])
+    else:
+        items = list(fieldlists)  # type: ignore[arg-type]
+
+    if not items:
+        return FieldList()
+
+    sources: list[_SourceRef] = []
+    src_map: dict[int, int] = {}
+    entries: list[tuple[int, int]] = []
+
+    for item in items:
+        if isinstance(item, FieldList):
+            local_remap: dict[int, int] = {}
+            for i, src in enumerate(item._sources):
+                key = id(src)
+                pos = src_map.get(key)
+                if pos is None:
+                    pos = len(sources)
+                    src_map[key] = pos
+                    sources.append(src)
+                local_remap[i] = pos
+            for src_pos, msg_idx in item._entries:
+                entries.append((local_remap[src_pos], msg_idx))
+        elif isinstance(item, Field):
+            key = id(item._src)
+            pos = src_map.get(key)
+            if pos is None:
+                pos = len(sources)
+                src_map[key] = pos
+                sources.append(item._src)
+            entries.append((pos, item._msg_idx))
+        else:
+            raise TypeError(
+                f"concat_fieldlists expected FieldList or Field, got {type(item).__name__}"
+            )
+
+    return FieldList._from_parts(sources, entries)
+
+
+def open_fieldlist(
+    source: Any,
+    *,
+    filter_by_keys: Mapping[str, Any] | None = None,
+    read_keys: Iterable[str] = (),
+    errors: str = "warn",
+    prefer_local: bool = False,
+    definitions_path: Sequence[str] | None = None,
+    cache_index: bool = True,
+) -> FieldList:
+    """Open a file, glob, file list, bytes/chunks, stream, or ``GribIndex`` as a lazy ``FieldList``."""
+    _ = cache_index
+    defs_list = defs_list_or_none(definitions_path)
+    read_pv = "pv" in set(read_keys)
+    skip_corrupted = errors != "raise"
+    fbk = dict(filter_by_keys) if filter_by_keys else None
+
+    if isinstance(source, FieldList):
+        return source.sel(fbk) if fbk else FieldList._from_parts(source._sources, source._entries)
+    if isinstance(source, Field):
+        fl = FieldList((source,))
+        return fl.sel(fbk) if fbk else fl
+    if isinstance(source, GribIndex):
+        return FieldList.from_grib_index(source, filter_by_keys=fbk)
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return FieldList.from_bytes(
+            source,
+            filter_by_keys=fbk,
+            read_keys=read_keys,
+            errors=errors,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+        )
+    if isinstance(source, io.BytesIO):
+        if source.closed:
+            raise ValueError("I/O operation on closed file.")
+        raw = source.getvalue() if source.tell() == 0 else source.read()
+        idx = GribIndex.from_bytes(
+            raw,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+        )
+        _check_corrupted(idx, "<BytesIO>", errors)
+        fl = FieldList._from_source_refs((_SourceRef(idx, "<BytesIO>", is_bytes_backed=True),))
+        return fl.sel(fbk) if fbk else fl
+    read_fn = getattr(source, "read", None)
+    if callable(read_fn):
+        raw = read_fn()
+        if isinstance(raw, (bytearray, memoryview)):
+            raw = bytes(raw)
+        if not isinstance(raw, bytes):
+            raise TypeError(f"stream read() must return bytes, got {type(raw).__name__}")
+        name = getattr(source, "name", None)
+        label = str(name) if isinstance(name, (str, os.PathLike)) else "<file-like>"
+        idx = GribIndex.from_bytes(
+            raw,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+        )
+        _check_corrupted(idx, label, errors)
+        fl = FieldList._from_source_refs((_SourceRef(idx, label, is_bytes_backed=True),))
+        return fl.sel(fbk) if fbk else fl
+    if isinstance(source, (str, os.PathLike)):
+        return FieldList.from_files(
+            source,
+            filter_by_keys=fbk,
+            read_keys=read_keys,
+            errors=errors,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+            cache_index=cache_index,
+        )
+    if isinstance(source, Iterable) and not isinstance(source, Mapping):
+        items = list(source)
+        if not items:
+            return FieldList()
+        if all(isinstance(x, (bytes, bytearray, memoryview)) for x in items):
+            return FieldList.from_bytes(
+                items,
+                filter_by_keys=fbk,
+                read_keys=read_keys,
+                errors=errors,
+                prefer_local=prefer_local,
+                definitions_path=defs_list,
+            )
+        if all(isinstance(x, (str, os.PathLike)) for x in items):
+            return FieldList.from_files(
+                items,
+                filter_by_keys=fbk,
+                read_keys=read_keys,
+                errors=errors,
+                prefer_local=prefer_local,
+                definitions_path=defs_list,
+                cache_index=cache_index,
+            )
+        parts = [
+            open_fieldlist(
+                item,
+                read_keys=read_keys,
+                errors=errors,
+                prefer_local=prefer_local,
+                definitions_path=defs_list,
+                cache_index=cache_index,
+            )
+            for item in items
+        ]
+        combined = concat_fieldlists(parts)
+        return combined.sel(fbk) if fbk else combined
+
+    raise TypeError(f"unsupported GRIB source type for open_fieldlist: {type(source).__name__}")
+
+
+__all__ = [
+    "Field",
+    "FieldList",
+    "concat_fieldlists",
+    "open_fieldlist",
+]

@@ -1,0 +1,600 @@
+"""Tests for Issue #43: Lazy FieldList / Field collection layer for heterogeneous GRIB workflows."""
+
+from __future__ import annotations
+
+import io
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+sys.dont_write_bytecode = True
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_REPO_SRC = _REPO_ROOT / "src"
+
+
+def _make_grid(ni: int = 8, nj: int = 5, *, lat0: float = 40.0, lon0: float = 0.0) -> dict[str, Any]:
+    di = 360.0 / ni
+    dj = 80.0 / max(nj - 1, 1)
+    return {
+        "gridType": "regular_ll",
+        "Ni": ni,
+        "Nj": nj,
+        "latitudeOfFirstGridPointInDegrees": lat0,
+        "latitudeOfLastGridPointInDegrees": lat0 - dj * (nj - 1),
+        "longitudeOfFirstGridPointInDegrees": lon0,
+        "longitudeOfLastGridPointInDegrees": lon0 + di * (ni - 1),
+        "iDirectionIncrementInDegrees": di,
+        "jDirectionIncrementInDegrees": dj,
+        "iScansNegatively": 0,
+        "jScansPositively": 0,
+        "jPointsAreConsecutive": 0,
+        "alternativeRowScanning": 0,
+    }
+
+
+def _make_values(nj: int, ni: int, base: float) -> np.ndarray:
+    jj, ii = np.meshgrid(
+        np.arange(nj, dtype=np.float64),
+        np.arange(ni, dtype=np.float64),
+        indexing="ij",
+    )
+    return np.round(base + 0.5 * jj + 0.1 * ii, 2)
+
+
+def _encode_heterogeneous_messages() -> list[tuple[dict[str, Any], np.ndarray, bytes]]:
+    import gribx
+
+    grid_main = _make_grid(8, 5)
+    items: list[tuple[dict[str, Any], np.ndarray, bytes]] = []
+
+    # 1. GRIB1 surface temperature (2t)
+    v_g1_sfc = _make_values(5, 8, 285.0)
+    m_g1_sfc = {
+        **grid_main,
+        "shortName": "2t",
+        "paramId": 167,
+        "typeOfLevel": "surface",
+        "level": 0,
+        "dataDate": 20240701,
+        "dataTime": 0,
+        "startStep": 0,
+        "endStep": 0,
+    }
+    raw_g1_sfc = gribx.encode_grib1_message(v_g1_sfc.ravel(), m_g1_sfc, bits_per_value=16)
+    items.append(({**m_g1_sfc, "edition": 1}, v_g1_sfc, raw_g1_sfc))
+
+    # 2. GRIB1 isobaric temperature at 850 hPa
+    v_g1_850 = _make_values(5, 8, 275.0)
+    m_g1_850 = {
+        **grid_main,
+        "shortName": "t",
+        "paramId": 130,
+        "typeOfLevel": "isobaricInhPa",
+        "level": 850,
+        "dataDate": 20240701,
+        "dataTime": 0,
+        "startStep": 0,
+        "endStep": 0,
+    }
+    raw_g1_850 = gribx.encode_grib1_message(v_g1_850.ravel(), m_g1_850, bits_per_value=16)
+    items.append(({**m_g1_850, "edition": 1}, v_g1_850, raw_g1_850))
+
+    # 3. GRIB2 isobaric t & z across levels (850, 500, 200) and steps (0, 6, 12)
+    for step in (6, 0, 12):
+        for level in (850, 200, 500):
+            for sn, base in (("t", 220.0 + level * 0.05 + step), ("z", 5000.0 + level * 5.0 + step)):
+                vals = _make_values(5, 8, base)
+                meta = {
+                    **grid_main,
+                    "shortName": sn,
+                    "typeOfLevel": "isobaricInhPa",
+                    "level": level,
+                    "dataDate": 20240702,
+                    "dataTime": 1200,
+                    "startStep": step,
+                    "endStep": step,
+                }
+                raw = gribx.encode_grib2_message(vals.ravel(), meta, packing="simple", bits_per_value=16)
+                items.append(({**meta, "edition": 2}, vals, raw))
+
+    return items
+
+
+def _build_bundled_grib2_bytes() -> tuple[bytes, list[np.ndarray]]:
+    import gribx
+
+    grid = _make_grid(6, 4)
+    msgs: list[bytes] = []
+    arrays: list[np.ndarray] = []
+    for idx, (sn, lvl, base) in enumerate((("t", 850, 270.0), ("t", 500, 250.0), ("u", 500, 12.5))):
+        arr = _make_values(4, 6, base + idx)
+        arrays.append(arr)
+        msgs.append(
+            gribx.encode_grib2_message(
+                arr.ravel(),
+                {
+                    **grid,
+                    "shortName": sn,
+                    "typeOfLevel": "isobaricInhPa",
+                    "level": lvl,
+                    "dataDate": 20240703,
+                    "dataTime": 0,
+                    "step": 0,
+                },
+                packing="simple",
+                bits_per_value=16,
+            )
+        )
+    return gribx.bundle_grib2_messages(msgs), arrays
+
+
+def test_lazy_imports_and_zero_heavy_deps_during_metadata_ops(tmp_path: Path) -> None:
+    items = _encode_heterogeneous_messages()
+    grib_path = tmp_path / "hetero.grib"
+    grib_path.write_bytes(b"".join(raw for _, _, raw in items))
+
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    pythonpath_parts = [str(_REPO_SRC)]
+    existing_pp = env.get("PYTHONPATH")
+    if existing_pp:
+        pythonpath_parts.append(existing_pp)
+    env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
+
+    out_copy = tmp_path / "copied.grib"
+    code = f"""
+import sys
+import gribx
+
+assert "gribx.fieldlist" not in sys.modules
+assert not ({{"numpy", "xarray", "pandas"}} & set(sys.modules))
+
+fl = gribx.open_fieldlist({str(grib_path)!r})
+assert "gribx.fieldlist" in sys.modules
+assert len(fl) == {len(items)}
+sub = fl.sel(edition=2, shortName="t").order_by("level", "step")
+assert len(sub) == 9
+uv = sub.unique_values("level", "step")
+assert uv == {{"level": [200, 500, 850], "step": [0.0, 6.0, 12.0]}}
+metas = sub.metadata("shortName", "level", "step")
+assert len(metas) == 9
+sub.to_grib({str(out_copy)!r})
+
+heavy = sorted({{"numpy", "xarray", "pandas"}} & set(sys.modules))
+assert not heavy, f"heavy deps imported during metadata/passthrough workflow: {{heavy}}"
+print("LAZY_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "LAZY_OK" in proc.stdout
+    assert out_copy.is_file()
+
+
+def test_zero_payload_decode_verified_with_spy_and_corrupt_section7(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gribx
+
+    items = _encode_heterogeneous_messages()
+    grib_path = tmp_path / "spy.grib"
+    grib_path.write_bytes(b"".join(raw for _, _, raw in items))
+
+    decode_calls: list[tuple[str, Any]] = []
+    orig_decode_one = gribx.GribIndex.decode_one
+    orig_decode_batch = gribx.GribIndex.decode_batch
+
+    def spy_decode_one(self, index, *args, **kwargs):
+        decode_calls.append(("decode_one", index))
+        return orig_decode_one(self, index, *args, **kwargs)
+
+    def spy_decode_batch(self, indices, *args, **kwargs):
+        decode_calls.append(("decode_batch", list(indices)))
+        return orig_decode_batch(self, indices, *args, **kwargs)
+
+    monkeypatch.setattr(gribx.GribIndex, "decode_one", spy_decode_one)
+    monkeypatch.setattr(gribx.GribIndex, "decode_batch", spy_decode_batch)
+
+    fl = gribx.open_fieldlist(grib_path)
+    assert len(fl) == len(items)
+    f0 = fl[0]
+    _ = f0.shape
+    _ = f0.metadata("shortName", "level")
+    _ = f0.grid_spec()
+
+    sub = fl.sel(edition=2, shortName="t").order_by("level", "step")
+    _ = sub[1:5]
+    _ = sub.isel(level=0)
+    _ = sub.group_by("level")
+    _ = sub.unique_values("level", "step")
+    _ = sub.metadata("shortName", "level", "step")
+    _ = fl[:2] + fl[-2:]
+    _ = gribx.concat_fieldlists([fl[:1], fl[1:2]])
+    passthru_out = tmp_path / "passthru.grib"
+    sub.to_grib(passthru_out)
+
+    assert decode_calls == [], f"unexpected payload decode calls: {decode_calls}"
+
+    # Decoding happens only on .to_numpy() / .values
+    arr = sub[0].values
+    assert arr.shape == (5, 8)
+    assert len(decode_calls) == 1
+
+    batch_arr = sub.to_numpy(dtype="float64")
+    assert batch_arr.shape == (9, 5, 8)
+    assert len(decode_calls) == 2
+
+    # Also prove Section 7 is untouched by writing a GRIB2 message with truncated/invalid Section 7 payload
+    good_raw = bytearray(items[2][2])
+    # Flip Section 5 template to an unsupported packing (e.g. template=255) while keeping valid lengths
+    sec5_idx = good_raw.find(b"\x00\x00\x00\x15\x05")
+    assert sec5_idx != -1
+    good_raw[sec5_idx + 10] = 255  # unsupported DRT number in Section 5 byte 11 (offset 10 from sec5 start)
+    bad_payload_bytes = bytes(good_raw)
+
+    fl_bad = gribx.open_fieldlist([items[0][2], bad_payload_bytes])
+    assert len(fl_bad) == 2
+    assert fl_bad.sel(edition=2).metadata("shortName") == ["t"]
+    assert fl_bad.order_by("edition")[0].metadata("edition") == 1
+    assert fl_bad[0].to_numpy().shape == (5, 8)
+    with pytest.raises(gribx.UnsupportedPackingError):
+        _ = fl_bad[1].to_numpy()
+
+
+def test_sources_concat_sequence_indexing_and_slicing(tmp_path: Path) -> None:
+    import gribx
+
+    items = _encode_heterogeneous_messages()
+    f1 = tmp_path / "part_01.grib"
+    f2 = tmp_path / "part_02.grib"
+    f1.write_bytes(b"".join(raw for _, _, raw in items[:4]))
+    f2.write_bytes(b"".join(raw for _, _, raw in items[4:]))
+
+    # Single file path
+    fl_single = gribx.open_fieldlist(f1)
+    assert len(fl_single) == 4
+
+    # Glob pattern
+    fl_glob = gribx.open_fieldlist(str(tmp_path / "part_*.grib"))
+    assert len(fl_glob) == len(items)
+
+    # Non-matching glob raises FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        gribx.open_fieldlist(str(tmp_path / "does_not_exist_*.grib2"))
+
+    # File list via FieldList.from_files
+    fl_files = gribx.FieldList.from_files([f1, f2])
+    assert len(fl_files) == len(items)
+
+    # bytes / bytearray / memoryview / BytesIO / file-like / chunks / GribIndex
+    blob = b"".join(raw for _, _, raw in items[:3])
+    fl_bytes = gribx.open_fieldlist(blob)
+    fl_ba = gribx.open_fieldlist(bytearray(blob))
+    fl_mv = gribx.open_fieldlist(memoryview(blob))
+    fl_bio = gribx.open_fieldlist(io.BytesIO(blob))
+    fl_chunks = gribx.open_fieldlist([raw for _, _, raw in items[:3]])
+    idx_direct = gribx.GribIndex.from_bytes(blob)
+    fl_idx = gribx.open_fieldlist(idx_direct)
+
+    for cand in (fl_bytes, fl_ba, fl_mv, fl_bio, fl_chunks, fl_idx):
+        assert len(cand) == 3
+        assert cand.metadata("shortName") == ["2t", "t", "t"]
+
+    class _DummyStream:
+        name = "inmem.grib"
+
+        def read(self) -> bytes:
+            return blob
+
+    fl_stream = gribx.open_fieldlist(_DummyStream())
+    assert len(fl_stream) == 3
+    assert fl_stream[0].source == "inmem.grib"
+
+    # Concatenation: +, FieldList.concat, concat_fieldlists
+    fl_f2 = gribx.open_fieldlist(f2)
+    fl_plus = fl_single + fl_f2
+    fl_concat1 = gribx.concat_fieldlists(fl_single, fl_f2)
+    fl_concat2 = gribx.concat_fieldlists([fl_single, fl_f2])
+    fl_concat3 = gribx.FieldList.concat([fl_single, fl_f2])
+    fl_plus_field = fl_single + fl_f2[0]
+    fl_field_plus = fl_single[0] + fl_f2
+
+    assert len(fl_plus) == len(items)
+    assert len(fl_concat1) == len(items)
+    assert len(fl_concat2) == len(items)
+    assert len(fl_concat3) == len(items)
+    assert len(fl_plus_field) == 5
+    assert len(fl_field_plus) == len(fl_f2) + 1
+
+    # Multi-source batched decode across separate files/GribIndex objects
+    multi_t = fl_files.sel(shortName="t").order_by("edition", "level", "step")
+    multi_arr = multi_t.to_numpy(dtype="float64")
+    assert multi_arr.shape == (10, 5, 8)
+    np.testing.assert_allclose(multi_arr[0], items[1][1], atol=1e-2)
+
+    # Empty FieldList edge cases
+    empty = fl_files.sel(shortName="nonexistent_var")
+    assert len(empty) == 0
+    assert not empty
+    assert empty.to_numpy().shape == (0,)
+    assert empty.to_datasets() == []
+    assert empty.unique_values("shortName") == {"shortName": []}
+    with pytest.raises(EOFError):
+        _ = empty.to_xarray()
+    empty_out = tmp_path / "empty.grib2"
+    empty.to_grib(empty_out)
+    assert empty_out.read_bytes() == b""
+
+    # Sequence indexing, negative indexing, slicing, boolean & integer list indexing
+    assert isinstance(fl_plus[0], gribx.Field)
+    assert fl_plus[-1].metadata("edition") == 2
+    sl = fl_plus[1:5]
+    assert isinstance(sl, gribx.FieldList)
+    assert len(sl) == 4
+    picked = fl_plus[[0, -1]]
+    assert len(picked) == 2
+    assert picked[0].metadata("shortName") == "2t"
+    mask = [i in (0, 1) for i in range(len(fl_plus))]
+    assert len(fl_plus[mask]) == 2
+
+
+def test_declarative_metadata_ops_sel_isel_order_group_unique(tmp_path: Path) -> None:
+    import gribx
+
+    items = _encode_heterogeneous_messages()
+    grib_path = tmp_path / "ops.grib"
+    grib_path.write_bytes(b"".join(raw for _, _, raw in items))
+
+    fl = gribx.open_fieldlist(grib_path)
+
+    # .sel with scalar, sequence, slice, regex, callable, computed keys, typed keys
+    sel_t = fl.sel(shortName="t")
+    assert len(sel_t) == 10  # 1 GRIB1 + 9 GRIB2
+
+    sel_levels = fl.sel(edition=2, shortName="t", level=[200, 850])
+    assert len(sel_levels) == 6
+    assert set(sel_levels.metadata("level")) == {200, 850}
+
+    sel_slice = fl.sel(edition=2, shortName="z", level=slice(400, 900))
+    assert len(sel_slice) == 6
+    assert set(sel_slice.metadata("level")) == {500, 850}
+
+    sel_regex = fl.sel(typeOfLevel=re.compile(r"^isobaric"))
+    assert len(sel_regex) == len(items) - 1
+
+    sel_callable = fl.sel(level=lambda lv: lv >= 500, step=lambda st: st >= 6.0)
+    assert len(sel_callable) == 8
+
+    sel_computed = fl.sel(step=12.0, shortName="t")
+    assert len(sel_computed) == 3
+
+    # .isel positional & key-based
+    assert fl.isel(0) == fl[0]
+    assert len(fl.isel(slice(0, 3))) == 3
+    assert len(fl.isel([0, 2, 4])) == 3
+    assert set(fl.sel(edition=2).isel(level=0).metadata("level")) == {200}
+    assert set(fl.sel(edition=2).isel(level=[0, 2], step=slice(1, 3)).metadata("step")) == {6.0, 12.0}
+
+    # .order_by multi-key with mixed ascending
+    ordered = fl.sel(edition=2).order_by("shortName", "level", "step", ascending=[True, False, True])
+    meta_rows = ordered.metadata("shortName", "level", "step")
+    expected_rows = sorted(
+        meta_rows,
+        key=lambda r: (r[0], -r[1], r[2]),
+    )
+    assert meta_rows == expected_rows
+
+    # Dict form order_by
+    ordered_dict = fl.sel(edition=2, shortName="t").order_by({"level": "desc", "step": "asc"})
+    assert ordered_dict.metadata("level", "step") == [
+        (850, 0.0), (850, 6.0), (850, 12.0),
+        (500, 0.0), (500, 6.0), (500, 12.0),
+        (200, 0.0), (200, 6.0), (200, 12.0),
+    ]
+
+    # .group_by single and multi-key
+    by_edition = fl.group_by("edition")
+    assert set(by_edition.keys()) == {1, 2}
+    assert len(by_edition[1]) == 2
+    assert len(by_edition[2]) == len(items) - 2
+
+    by_tol_sn = fl.group_by("typeOfLevel", "shortName")
+    assert len(by_tol_sn[("surface", "2t")]) == 1
+    assert len(by_tol_sn[("isobaricInhPa", "t")]) == 10
+    assert len(by_tol_sn[("isobaricInhPa", "z")]) == 9
+
+    # .unique_values & .metadata
+    uv = fl.unique_values("edition", "typeOfLevel", "level")
+    assert uv["edition"] == [1, 2]
+    assert uv["typeOfLevel"] == ["isobaricInhPa", "surface"]
+    assert uv["level"] == [0, 200, 500, 850]
+
+    assert fl.sel(shortName="2t").metadata("shortName", "missingKey", default="NA", astype=dict) == [
+        {"shortName": "2t", "missingKey": "NA"}
+    ]
+    f0 = fl[0]
+    assert f0["shortName"] == "2t"
+    assert f0.get("missingKey", 42) == 42
+    assert "shortName" in f0
+    assert "missingKey" not in f0
+
+
+def test_materialization_batched_latlons_and_bundled_submessages(tmp_path: Path) -> None:
+    import gribx
+
+    bundled_bytes, expected_arrays = _build_bundled_grib2_bytes()
+    fl = gribx.open_fieldlist(bundled_bytes)
+    assert len(fl) == 3
+    assert [f.sub_index for f in fl] == [0, 1, 2]
+
+    # Decode each submessage individually and stacked
+    for idx, (field, exp) in enumerate(zip(fl, expected_arrays)):
+        np.testing.assert_allclose(field.to_numpy(dtype="float64"), exp, atol=1e-2)
+        lats, lons = field.latlons()
+        assert lats.shape == (4, 6)
+        assert lons.shape == (4, 6)
+
+    stacked = fl.to_numpy(dtype="float64")
+    assert stacked.shape == (3, 4, 6)
+    for i, exp in enumerate(expected_arrays):
+        np.testing.assert_allclose(stacked[i], exp, atol=1e-2)
+
+    # .batched(batch_size)
+    batches = list(fl.batched(2))
+    assert [len(b) for b in batches] == [2, 1]
+    assert isinstance(batches[0], gribx.FieldList)
+    np.testing.assert_allclose(batches[0].to_numpy(dtype="float64")[1], expected_arrays[1], atol=1e-2)
+
+    # Extract single submessage via to_grib roundtrip (must NOT write all 3 submessages!)
+    out_single = tmp_path / "sub_1_only.grib2"
+    fl.sel(level=500, shortName="u").to_grib(out_single)
+    reopened = gribx.open_fieldlist(out_single)
+    assert len(reopened) == 1
+    assert reopened[0].metadata("shortName", "level") == ("u", 500)
+    np.testing.assert_allclose(reopened[0].to_numpy(dtype="float64"), expected_arrays[2], atol=1e-2)
+
+    # Heterogeneous shape guard in to_numpy
+    other_grid = _make_grid(3, 2)
+    other_raw = gribx.encode_grib2_message(
+        np.ones((2, 3), dtype=np.float64).ravel(),
+        {
+            **other_grid,
+            "shortName": "2t",
+            "typeOfLevel": "heightAboveGround",
+            "level": 2,
+            "dataDate": 20240703,
+            "dataTime": 0,
+            "startStep": 0,
+            "endStep": 0,
+        },
+    )
+    mixed = fl + gribx.open_fieldlist(other_raw)
+    with pytest.raises(ValueError, match="uniform field shapes"):
+        _ = mixed.to_numpy()
+
+
+def test_to_grib_roundtrip_repack_append_and_edition_convert(tmp_path: Path) -> None:
+    import gribx
+
+    items = _encode_heterogeneous_messages()
+    src_path = tmp_path / "all.grib"
+    src_path.write_bytes(b"".join(raw for _, _, raw in items))
+
+    fl = gribx.open_fieldlist(src_path)
+
+    # 1. Filtered + reordered roundtrip passthrough
+    subset = fl.sel(edition=2, shortName="t").order_by("level", "step")
+    out_sub = tmp_path / "subset.grib2"
+    subset.to_grib(out_sub)
+    fl_sub = gribx.open_fieldlist(out_sub)
+    assert len(fl_sub) == len(subset)
+    assert fl_sub.metadata("shortName", "level", "step") == subset.metadata("shortName", "level", "step")
+    np.testing.assert_allclose(fl_sub.to_numpy(dtype="float64"), subset.to_numpy(dtype="float64"), atol=0.0)
+
+    # 2. Append mode
+    fl.sel(edition=1, shortName="2t").to_grib(out_sub, mode="ab")
+    fl_appended = gribx.open_fieldlist(out_sub)
+    assert len(fl_appended) == len(subset) + 1
+    assert fl_appended[-1].metadata("edition", "shortName") == (1, "2t")
+
+    # 3. Repack + set_keys via Rust filter_grib_files
+    out_repacked = tmp_path / "repacked.grib2"
+    subset.to_grib(
+        out_repacked,
+        packing="complex",
+        bits_per_value=12,
+        set_keys={"centre": 7},
+    )
+    fl_rep = gribx.open_fieldlist(out_repacked)
+    assert len(fl_rep) == len(subset)
+    assert set(fl_rep.metadata("centre")) == {"kwbc"}
+    assert set(fl_rep.metadata("bitsPerValue")) == {12}
+    np.testing.assert_allclose(fl_rep.to_numpy(dtype="float64"), subset.to_numpy(dtype="float64"), atol=0.1)
+
+    # 4. Edition conversion (GRIB1 + GRIB2 -> pure GRIB2)
+    out_ed2 = tmp_path / "unified_grib2.grib2"
+    fl.sel(shortName="t", level=850).to_grib(out_ed2, edition=2)
+    fl_ed2 = gribx.open_fieldlist(out_ed2)
+    assert set(fl_ed2.metadata("edition")) == {2}
+    assert len(fl_ed2) == 4
+
+
+def test_to_xarray_to_datasets_and_open_fieldset_interop(tmp_path: Path) -> None:
+    import xarray as xr
+    import gribx
+
+    items = _encode_heterogeneous_messages()
+    src_path = tmp_path / "xr_interop.grib"
+    src_path.write_bytes(b"".join(raw for _, _, raw in items))
+
+    fl = gribx.open_fieldlist(src_path)
+
+    # Homogeneous GRIB2 subset -> single Dataset matching gribx.open_dataset
+    g2_iso = fl.sel(edition=2, typeOfLevel="isobaricInhPa")
+    ds = g2_iso.to_xarray(backend_kwargs={"values_dtype": np.float64})
+    try:
+        assert isinstance(ds, xr.Dataset)
+        assert set(ds.data_vars) == {"t", "z"}
+        assert ds["t"].shape == (3, 3, 5, 8)  # (step=3, isobaricInhPa=3, lat=5, lon=8)
+        ref = gribx.open_dataset(src_path, filter_by_keys={"edition": 2}, backend_kwargs={"values_dtype": np.float64})
+        try:
+            np.testing.assert_allclose(ds["t"].values, ref["t"].values)
+            np.testing.assert_allclose(ds["z"].values, ref["z"].values)
+        finally:
+            ref.close()
+    finally:
+        ds.close()
+
+    # Heterogeneous full collection -> to_datasets splits cleanly
+    datasets = fl.to_datasets()
+    assert len(datasets) >= 2
+    all_vars = {v for d in datasets for v in d.data_vars}
+    assert {"t2m", "t", "z"} <= all_vars or {"2t", "t", "z"} <= all_vars
+    for d in datasets:
+        d.close()
+
+    # Existing open_fieldset interop with FieldList and Field
+    hc_fl = gribx.open_fieldset(g2_iso.sel(shortName="t"))
+    assert "t" in hc_fl.variables
+    assert hc_fl.variables["t"].data.shape == (3, 3, 5, 8)
+
+
+def test_optional_eccodes_and_cfgrib_samples_parity() -> None:
+    import gribx
+
+    eccodes = pytest.importorskip("eccodes")
+    samples_to_load = ("regular_ll_sfc_grib1", "regular_ll_sfc_grib2")
+    raw_msgs: list[bytes] = []
+    for name in samples_to_load:
+        try:
+            gid = eccodes.codes_grib_new_from_samples(name)
+        except Exception:
+            continue
+        try:
+            raw_msgs.append(eccodes.codes_get_message(gid))
+        finally:
+            eccodes.codes_release(gid)
+
+    if len(raw_msgs) < 2:
+        pytest.skip("eccodes regular_ll_sfc_grib1/grib2 samples unavailable")
+
+    fl = gribx.open_fieldlist(b"".join(raw_msgs))
+    assert len(fl) == 2
+    assert fl.unique_values("edition") == {"edition": [1, 2]}
+    datasets = fl.to_datasets()
+    assert len(datasets) >= 1
+    for d in datasets:
+        d.close()
