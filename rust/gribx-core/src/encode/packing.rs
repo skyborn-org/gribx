@@ -1143,6 +1143,33 @@ pub(crate) fn append_grib2_sections_5_6_7_full<'a>(
     spectral_trunc: Option<(u32, u32, u32)>,
     bifourier_trunc: Option<(u32, u32, u8)>,
 ) -> Result<(), EncodeError> {
+    append_grib2_sections_5_6_7_full_with_jump_info(
+        out,
+        values,
+        packing,
+        ni,
+        nj,
+        pl,
+        j_points_are_consecutive,
+        spectral_trunc,
+        bifourier_trunc,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_grib2_sections_5_6_7_full_with_jump_info<'a>(
+    out: &mut Vec<u8>,
+    values: impl Into<InputValues<'a>>,
+    packing: PackingSpec,
+    ni: Option<u32>,
+    nj: Option<u32>,
+    pl: Option<&[u32]>,
+    j_points_are_consecutive: bool,
+    spectral_trunc: Option<(u32, u32, u32)>,
+    bifourier_trunc: Option<(u32, u32, u8)>,
+    jump_out: Option<&mut Option<crate::decode::JumpInfo>>,
+) -> Result<(), EncodeError> {
     let values = values.into();
 
     match packing {
@@ -1447,7 +1474,7 @@ pub(crate) fn append_grib2_sections_5_6_7_full<'a>(
             block_size,
             rsi,
             flags,
-        } => crate::encode::ccsds::append_ccsds_sections_5_6_7(
+        } => crate::encode::ccsds::append_ccsds_sections_5_6_7_with_jump_info(
             out,
             values,
             bits_per_value,
@@ -1455,6 +1482,7 @@ pub(crate) fn append_grib2_sections_5_6_7_full<'a>(
             block_size,
             rsi,
             flags,
+            jump_out,
         ),
         PackingSpec::Complex {
             bits_per_value,
@@ -1462,12 +1490,13 @@ pub(crate) fn append_grib2_sections_5_6_7_full<'a>(
             spatial_diff_order,
         } => {
             if bits_per_value <= 24 {
-                crate::encode::complex::append_complex_sections_5_6_7(
+                crate::encode::complex::append_complex_sections_5_6_7_with_jump_info(
                     out,
                     values,
                     bits_per_value,
                     decimal_scale_factor,
                     spatial_diff_order,
+                    jump_out,
                 )
             } else {
                 append_complex_wide_sections_5_6_7(

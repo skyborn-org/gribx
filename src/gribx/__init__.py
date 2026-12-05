@@ -17,6 +17,8 @@ try:
     from ._gribx_rs import (
         GribArrowArray,
         GribIndex,
+        JumpInfo,
+        JumpStats,
         PrecisionLimitError,
         UnsupportedPackingError,
         __version__,
@@ -30,10 +32,12 @@ try:
         filter_grib_files,
         inspect_grib_headers,
         inspect_grib_prefix,
+        jump_decode_file,
         lookup_grib2_param,
         parse_remote_index,
         plan_prefix_byte_ranges,
         probe_file_metadata,
+        probe_prefix_needed_bytes,
         registry_info,
         repack_grib_file,
         resolve_metadata,
@@ -82,6 +86,12 @@ except ImportError:  # pragma: no cover
         ) -> dict[str, Any]:
             raise RuntimeError("gribx._gribx_rs extension is not built")
 
+    class JumpInfo:  # type: ignore[no-redef]
+        pass
+
+    class JumpStats:  # type: ignore[no-redef]
+        pass
+
     def _not_built(*args, **kwargs):  # type: ignore[misc]
         raise RuntimeError("gribx._gribx_rs extension is not built")
 
@@ -93,9 +103,11 @@ except ImportError:  # pragma: no cover
     encode_grib1_message = _not_built
     bundle_grib2_messages = _not_built
     write_grib2_messages = _not_built
+    probe_prefix_needed_bytes = _not_built
     inspect_grib_prefix = _not_built
     plan_prefix_byte_ranges = _not_built
     decode_sliced_payload = _not_built
+    jump_decode_file = _not_built
     parse_remote_index = _not_built
     coalesce_byte_ranges = _not_built
     build_virtual_references_json = _not_built
@@ -234,6 +246,8 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "coalesce_ranges": (".remote", "coalesce_ranges"),
     "open_remote": (".remote", "open_remote"),
     "open_remote_async": (".remote", "open_remote_async"),
+    "open_remote_async_with_stats": (".remote", "open_remote_async_with_stats"),
+    "open_remote_with_stats": (".remote", "open_remote_with_stats"),
     "parse_index": (".remote", "parse_index"),
     "resolve_remote_url": (".remote", "resolve_remote_url"),
     "to_virtual_references": (".remote", "to_virtual_references"),
@@ -278,6 +292,8 @@ __all__ = [
     "GridHashMismatchError",
     "GribIndex",
     "GribxBackendEntrypoint",
+    "JumpInfo",
+    "JumpStats",
     "PrecisionLimitError",
     "UnsupportedPackingError",
     "__version__",
@@ -309,6 +325,7 @@ __all__ = [
     "inspect_grib",
     "inspect_grib_headers",
     "inspect_grib_prefix",
+    "jump_decode_file",
     "lookup_grib2_param",
     "open_dataset",
     "open_datasets",
@@ -318,10 +335,13 @@ __all__ = [
     "open_mfdataset",
     "open_remote",
     "open_remote_async",
+    "open_remote_async_with_stats",
+    "open_remote_with_stats",
     "parse_index",
     "parse_remote_index",
     "plan_prefix_byte_ranges",
     "probe_file_metadata",
+    "probe_prefix_needed_bytes",
     "registry_info",
     "repack_grib",
     "repack_grib_file",

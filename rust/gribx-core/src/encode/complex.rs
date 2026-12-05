@@ -5,6 +5,8 @@
 //! `BitWriter`, `encode_signed2`, `build_section6`) and produces byte-aligned
 //! group descriptor arrays matching [`crate::decode::grib2`] and `ecCodes`.
 
+use crate::bitstream::{codes_pow10, codes_pow2};
+use crate::decode::{build_complex_jump_info_from_capture, JumpInfo};
 use crate::encode::packing::{encode_signed2, DirectBitWriter, InputValues};
 use crate::error::EncodeError;
 
@@ -607,6 +609,26 @@ pub fn append_complex_sections_5_6_7(
     decimal_scale_factor: i16,
     spatial_diff_order: u8,
 ) -> Result<(), EncodeError> {
+    append_complex_sections_5_6_7_with_jump_info(
+        out,
+        values,
+        bits_per_value,
+        decimal_scale_factor,
+        spatial_diff_order,
+        None,
+    )
+}
+
+/// Append GRIB2 Sections 5 (`5.2`/`5.3`), 6, and 7, optionally capturing [`JumpInfo`] group
+/// offsets directly from the encoder without re-scanning the bitstream.
+pub fn append_complex_sections_5_6_7_with_jump_info(
+    out: &mut Vec<u8>,
+    values: InputValues<'_>,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+    spatial_diff_order: u8,
+    jump_out: Option<&mut Option<JumpInfo>>,
+) -> Result<(), EncodeError> {
     if bits_per_value > 24 {
         return Err(EncodeError::UnsupportedPacking {
             msg: format!("complex packing bits_per_value={bits_per_value} exceeds max 24"),
@@ -647,8 +669,39 @@ pub fn append_complex_sections_5_6_7(
             effective_order,
             0,
         )?;
+        let sec6_start = out.len();
         append_section6_direct(out, values, scan.has_nan);
+        let sec6_len = out.len() - sec6_start;
+        let sec7_start = out.len();
         out.extend_from_slice(&[0, 0, 0, 5, 7]);
+        if let Some(slot) = jump_out {
+            *slot = Some(build_complex_jump_info_from_capture(
+                0,
+                0,
+                0,
+                scan.has_nan.then_some(sec6_start as u64),
+                scan.has_nan.then_some(sec6_len as u64),
+                (sec7_start + 5) as u64,
+                0,
+                drt,
+                0,
+                0,
+                0,
+                scan.n_coded,
+                scale.ref_f32 as f64,
+                codes_pow2(scale.bin_scale as i32),
+                codes_pow10(-(scale.dec_scale as i32) as i64),
+                effective_order,
+                0,
+                [0, 0],
+                0,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
         return Ok(());
     }
 
@@ -711,7 +764,8 @@ pub fn append_complex_sections_5_6_7(
     let width_bytes = (ngroups * (nbits_group_widths as usize)).div_ceil(8);
     let len_bytes = (ngroups * (nbits_group_lengths as usize)).div_ceil(8);
     let val_bytes = total_val_bits.div_ceil(8);
-    let sec7_len = 5 + ref_bytes + width_bytes + len_bytes + val_bytes;
+    let hdr_bytes = ref_bytes + width_bytes + len_bytes;
+    let sec7_len = 5 + hdr_bytes + val_bytes;
     let sec5_len = if drt == 3 { 49 } else { 47 };
     let sec6_len = if scan.has_nan {
         6 + values.len().div_ceil(8)
@@ -737,10 +791,58 @@ pub fn append_complex_sections_5_6_7(
         octets_extra,
     )?;
 
+    let sec6_start = out.len();
     append_section6_direct(out, values, scan.has_nan);
 
+    let sec7_start = out.len();
     out.extend_from_slice(&(sec7_len as u32).to_be_bytes());
     out.push(7);
+
+    if let Some(slot) = jump_out {
+        let mut group_starts = Vec::with_capacity(ngroups + 1);
+        let mut group_bit_offsets = Vec::with_capacity(ngroups);
+        let mut group_refs = Vec::with_capacity(ngroups);
+        let mut group_widths = Vec::with_capacity(ngroups);
+        let mut vpos = 0usize;
+        let mut bpos = 0u64;
+        group_starts.push(0);
+        for g in &groups {
+            let gl = g.len();
+            let gw = g.width() as u16;
+            group_refs.push(g.min_val as i64);
+            group_widths.push(gw);
+            group_bit_offsets.push(bpos);
+            vpos += gl;
+            bpos += (gl as u64) * (gw as u64);
+            group_starts.push(vpos);
+        }
+        *slot = Some(build_complex_jump_info_from_capture(
+            0,
+            0,
+            0,
+            scan.has_nan.then_some(sec6_start as u64),
+            scan.has_nan.then_some(sec6_len as u64),
+            (sec7_start + 5) as u64,
+            (sec7_len - 5) as u64,
+            drt,
+            bpv,
+            0,
+            ngroups,
+            scan.n_coded,
+            scale.ref_f32 as f64,
+            codes_pow2(scale.bin_scale as i32),
+            codes_pow10(-(scale.dec_scale as i32) as i64),
+            effective_order,
+            octets_extra,
+            [extras[0] as i64, extras[1] as i64],
+            bias as i64,
+            hdr_bytes,
+            group_starts,
+            group_bit_offsets,
+            group_refs,
+            group_widths,
+        ));
+    }
 
     // Section 7 payload: byte-aligned [SPD + group_refs] | [group_widths] | [group_lengths] | [packed_vals]
     {

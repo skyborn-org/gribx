@@ -613,7 +613,21 @@ pub fn build_virtual_dataset_references_json(
     vars: &[VirtualVarSpec],
     entries: &[VirtualChunkRef],
 ) -> String {
-    let est = 64 + vars.len() * 256 + entries.len() * 96;
+    build_virtual_dataset_references_json_with_jump_info(vars, entries, &[])
+}
+
+/// Emit a Kerchunk v1 / VirtualiZarr reference JSON document with optional variable metadata
+/// and optional precomputed `(chunk_key, jump_info_json)` entries embedded under top-level `"jump_info"`.
+pub fn build_virtual_dataset_references_json_with_jump_info(
+    vars: &[VirtualVarSpec],
+    entries: &[VirtualChunkRef],
+    jump_info_json: &[(String, String)],
+) -> String {
+    let extra_ji: usize = jump_info_json
+        .iter()
+        .map(|(k, v)| k.len() + v.len() + 8)
+        .sum();
+    let est = 64 + vars.len() * 256 + entries.len() * 96 + extra_ji;
     let mut out = String::with_capacity(est);
     out.push_str("{\"version\":1,\"refs\":{\".zgroup\":");
     push_json_string(&mut out, "{\"zarr_format\":2}");
@@ -643,7 +657,20 @@ pub fn build_virtual_dataset_references_json(
         let _ = write!(out, ",{},{}]", entry.offset, entry.length);
     }
 
-    out.push_str("}}");
+    out.push('}');
+    if !jump_info_json.is_empty() {
+        out.push_str(",\"jump_info\":{");
+        for (i, (key, raw_json)) in jump_info_json.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_string(&mut out, key);
+            out.push(':');
+            out.push_str(raw_json);
+        }
+        out.push('}');
+    }
+    out.push('}');
     out
 }
 
@@ -677,7 +704,7 @@ pub fn scan_files_metadata_parallel_with_options(
 // Internal helpers: zero-copy JSON parser, NOAA helpers, JSON escaping
 // ---------------------------------------------------------------------------
 
-enum JsonVal<'a> {
+pub(crate) enum JsonVal<'a> {
     Str(Cow<'a, str>),
     Num(&'a str),
     Bool(bool),
@@ -687,7 +714,7 @@ enum JsonVal<'a> {
 }
 
 impl<'a> JsonVal<'a> {
-    fn as_u64(&self) -> Option<u64> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
             JsonVal::Num(s) => s.parse::<u64>().ok(),
             JsonVal::Str(s) => s.trim().parse::<u64>().ok(),
@@ -695,7 +722,7 @@ impl<'a> JsonVal<'a> {
         }
     }
 
-    fn as_i64(&self) -> Option<i64> {
+    pub(crate) fn as_i64(&self) -> Option<i64> {
         match self {
             JsonVal::Num(s) => s.parse::<i64>().ok(),
             JsonVal::Str(s) => s.trim().parse::<i64>().ok(),
@@ -704,7 +731,7 @@ impl<'a> JsonVal<'a> {
         }
     }
 
-    fn as_f64(&self) -> Option<f64> {
+    pub(crate) fn as_f64(&self) -> Option<f64> {
         match self {
             JsonVal::Num(s) => s.parse::<f64>().ok(),
             JsonVal::Str(s) => s.trim().parse::<f64>().ok(),
@@ -713,7 +740,7 @@ impl<'a> JsonVal<'a> {
         }
     }
 
-    fn as_scalar_string(&self) -> Option<Cow<'a, str>> {
+    pub(crate) fn as_scalar_string(&self) -> Option<Cow<'a, str>> {
         match self {
             JsonVal::Str(Cow::Borrowed(s)) => Some(Cow::Borrowed(s)),
             JsonVal::Str(Cow::Owned(s)) => Some(Cow::Owned(s.clone())),
@@ -1062,6 +1089,16 @@ impl<'a> JsonScanner<'a> {
     }
 }
 
+pub(crate) fn parse_json_value<'a>(src: &'a str) -> Result<JsonVal<'a>, HeaderError> {
+    let mut scanner = JsonScanner::new(src, 0);
+    let val = scanner.parse_value()?;
+    scanner.skip_ws();
+    if scanner.pos != src.len() {
+        return Err(scanner.err("trailing characters after JSON value"));
+    }
+    Ok(val)
+}
+
 fn parse_json_object_line<'a>(
     line: &'a str,
     line_offset: usize,
@@ -1130,7 +1167,7 @@ fn push_usize_array(out: &mut String, vals: &[usize]) {
     out.push(']');
 }
 
-fn push_json_string(out: &mut String, s: &str) {
+pub(crate) fn push_json_string(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
