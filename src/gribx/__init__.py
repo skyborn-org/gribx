@@ -253,6 +253,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "to_virtual_references": (".remote", "to_virtual_references"),
     "canonical_dataset_to_grib": (".writer", "canonical_dataset_to_grib"),
     "encode_grib2": (".writer", "encode_grib2"),
+    "nearest_points": (".nearest", "nearest_points"),
     "to_grib": (".writer", "to_grib"),
     "GribxBackendEntrypoint": (".xarray_plugin", "GribxBackendEntrypoint"),
     "open_dataset": (".xarray_plugin", "open_dataset"),
@@ -260,7 +261,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"compact", "fieldlist", "hypercube", "mfdataset", "polytope", "remote", "writer", "xarray_plugin"}
+    {"compact", "fieldlist", "hypercube", "mfdataset", "nearest", "polytope", "remote", "writer", "xarray_plugin"}
 )
 
 
@@ -327,6 +328,7 @@ __all__ = [
     "inspect_grib_prefix",
     "jump_decode_file",
     "lookup_grib2_param",
+    "nearest_points",
     "open_dataset",
     "open_datasets",
     "open_fieldlist",

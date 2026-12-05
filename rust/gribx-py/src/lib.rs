@@ -53,9 +53,10 @@ use gribx_core::{
     encode_and_write_grib2_wavefront_with_jump_info, encode_dual_surface_layer, encode_grib2_batch,
     encode_grib2_message_with_jump_info, encode_surface_level, extract_submessage_grid,
     extract_submessage_meta, filter_grib_file, filter_grib_files, gaussian_latitudes,
-    grid_family_and_name, inspect_grib_headers, jump_decode_from_source, match_scalar_parts,
-    nearest_point_index, parse_mars_value, parse_remote_index, parse_uuid_hex, plan_bbox_ranges,
-    plan_polygon_ranges, plan_submessage_byte_ranges, probe_file, repack_grib_file,
+    grid_family_and_name, inspect_grib_headers, jump_decode_from_source,
+    logical_to_physical_ranges, match_scalar_parts, nearest_point_index, nearest_points_with_stats,
+    parse_mars_value, parse_remote_index, parse_uuid_hex, plan_bbox_ranges, plan_polygon_ranges,
+    plan_submessage_byte_ranges, probe_file, repack_grib_file,
     scan_files_metadata_parallel_with_options, scan_headers_from_source, step_type_to_stat_proc,
     validate_grib_bytes, validate_grib_files, validate_grid_hash,
     vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp, CompactDecodeResult,
@@ -63,13 +64,13 @@ use gribx_core::{
     EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause, FilterConfig, FilterError,
     FilterPredicate, FilterReport, FilterScalarValue, FilterValue, GeoPolygon, Grib1EncodeSpec,
     Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec, InputValues, InspectOptions,
-    JumpInfo, JumpInfoKind, JumpPlan, JumpStats, LambertAzimuthalEqualAreaGrid, OutputSlice,
-    PackingSpec, PolygonPlan, PositionedFileSource, ProjectionGrid, RangeSpec, RepackConfig,
-    ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid,
-    StretchedRotatedKind, SubmessageByteRange, SubmessageMeta, SubmessageRef,
-    TransverseMercatorGrid, UnstructuredGrid, ValidateFileReport, VirtualChunkRef, VirtualVarSpec,
-    WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS,
-    DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
+    JumpInfo, JumpInfoKind, JumpPlan, JumpStats, LambertAzimuthalEqualAreaGrid, LsmConstraint,
+    NearestDecodeStats, NearestPoint, OutputSlice, PackingSpec, PolygonPlan, PositionedFileSource,
+    ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid,
+    StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind, SubmessageByteRange,
+    SubmessageMeta, SubmessageRef, TransverseMercatorGrid, UnstructuredGrid, ValidateFileReport,
+    VirtualChunkRef, VirtualVarSpec, WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE,
+    DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 use gribx_registry::{
     resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface, Grib1Fields, Grib2Fields,
@@ -3796,71 +3797,90 @@ fn extract_flat_indices(flat_indices: &Bound<'_, PyAny>) -> PyResult<Vec<usize>>
     Ok(out)
 }
 
-fn logical_to_physical_ranges(
-    ranges: &[RangeSpec],
-    grid: &GridInfo,
-    apply_alt_scan: bool,
-) -> Vec<RangeSpec> {
-    let alt_dims = if apply_alt_scan && grid.alternative_row_scanning && grid.pl.is_none() {
-        match (grid.ni, grid.nj) {
-            (Some(ni), Some(nj)) if (ni as usize) > 1 => {
-                let cols = ni as usize;
-                let rows = nj as usize;
-                if rows.saturating_mul(cols) <= grid.number_of_points {
-                    Some((rows, cols))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
+enum ExtractedLsm {
+    None,
+    SelfValues,
+    Mask(Vec<bool>),
+}
 
-    let Some((rows, cols)) = alt_dims else {
-        return ranges.to_vec();
+fn extract_lsm_constraint(lsm_obj: Option<&Bound<'_, PyAny>>) -> PyResult<ExtractedLsm> {
+    let Some(obj) = lsm_obj else {
+        return Ok(ExtractedLsm::None);
     };
-
-    let limit_2d = rows * cols;
-    let mut out = Vec::with_capacity(ranges.len());
-    for &r in ranges {
-        if r.len == 0 {
-            continue;
-        }
-        let mut cur = r.start;
-        let end = r.start + r.len;
-        while cur < end {
-            if cur >= limit_2d {
-                let take = end - cur;
-                out.push(RangeSpec {
-                    start: cur,
-                    len: take,
-                });
-                cur += take;
-                continue;
-            }
-            let row = cur / cols;
-            let col = cur % cols;
-            let row_end = ((row + 1) * cols).min(end);
-            let take = row_end - cur;
-            if row % 2 == 1 {
-                let col_end = col + take;
-                let phys_start = row * cols + (cols - col_end);
-                out.push(RangeSpec {
-                    start: phys_start,
-                    len: take,
-                });
-            } else {
-                out.push(RangeSpec {
-                    start: cur,
-                    len: take,
-                });
-            }
-            cur += take;
+    if obj.is_none() {
+        return Ok(ExtractedLsm::None);
+    }
+    if obj.is_instance_of::<PyBool>() {
+        return Ok(if obj.extract::<bool>()? {
+            ExtractedLsm::SelfValues
+        } else {
+            ExtractedLsm::None
+        });
+    }
+    if let Ok(arr_b) = obj.extract::<PyReadonlyArray1<'_, bool>>() {
+        return Ok(ExtractedLsm::Mask(arr_b.as_slice()?.to_vec()));
+    }
+    if let Ok(arr_f64) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
+        let mask = arr_f64
+            .as_slice()?
+            .iter()
+            .map(|&v| v.is_finite() && v >= 0.5)
+            .collect();
+        return Ok(ExtractedLsm::Mask(mask));
+    }
+    if let Ok(arr_f32) = obj.extract::<PyReadonlyArray1<'_, f32>>() {
+        let mask = arr_f32
+            .as_slice()?
+            .iter()
+            .map(|&v| v.is_finite() && v >= 0.5)
+            .collect();
+        return Ok(ExtractedLsm::Mask(mask));
+    }
+    if let Ok(arr_i64) = obj.extract::<PyReadonlyArray1<'_, i64>>() {
+        let mask = arr_i64.as_slice()?.iter().map(|&v| v >= 1).collect();
+        return Ok(ExtractedLsm::Mask(mask));
+    }
+    let mut mask = Vec::new();
+    for item_res in obj.try_iter()? {
+        let item = item_res?;
+        if item.is_instance_of::<PyBool>() {
+            mask.push(item.extract::<bool>()?);
+        } else {
+            let v: f64 = item.extract()?;
+            mask.push(v.is_finite() && v >= 0.5);
         }
     }
-    out
+    Ok(ExtractedLsm::Mask(mask))
+}
+
+fn nearest_points_to_pylist<'py>(
+    py: Python<'py>,
+    pts: &[NearestPoint],
+) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(py);
+    for pt in pts {
+        let d = PyDict::new(py);
+        d.set_item("index", pt.index)?;
+        d.set_item("lat", pt.lat)?;
+        d.set_item("lon", pt.lon)?;
+        d.set_item("value", pt.value)?;
+        d.set_item("distance_km", pt.distance_km)?;
+        d.set_item("bearing_deg", pt.bearing_deg)?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+fn nearest_stats_to_pydict<'py>(
+    py: Python<'py>,
+    stats: NearestDecodeStats,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("decoded_points", stats.decoded_points)?;
+    d.set_item("total_points", stats.total_points)?;
+    d.set_item("used_sliced_payload", stats.used_sliced_payload)?;
+    d.set_item("sliced_bytes", stats.sliced_bytes)?;
+    Ok(d)
 }
 
 fn polygon_plan_to_pydict<'py>(
@@ -5628,6 +5648,37 @@ impl GribIndex {
         Ok(d)
     }
 
+    #[pyo3(signature = (lat, lon, k=1, index=0, lsm=None))]
+    fn nearest_points<'py>(
+        &self,
+        py: Python<'py>,
+        lat: f64,
+        lon: f64,
+        k: usize,
+        index: usize,
+        lsm: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let (pts, _) = self.nearest_points_inner(py, lat, lon, k, index, lsm)?;
+        nearest_points_to_pylist(py, &pts)
+    }
+
+    #[pyo3(signature = (lat, lon, k=1, index=0, lsm=None))]
+    fn nearest_points_with_stats<'py>(
+        &self,
+        py: Python<'py>,
+        lat: f64,
+        lon: f64,
+        k: usize,
+        index: usize,
+        lsm: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyDict>)> {
+        let (pts, stats) = self.nearest_points_inner(py, lat, lon, k, index, lsm)?;
+        Ok((
+            nearest_points_to_pylist(py, &pts)?,
+            nearest_stats_to_pydict(py, stats)?,
+        ))
+    }
+
     #[pyo3(signature = (index=0))]
     fn grid_spec<'py>(&self, py: Python<'py>, index: usize) -> PyResult<Bound<'py, PyDict>> {
         if index >= self.metas.len() {
@@ -5802,6 +5853,45 @@ impl GribIndex {
                 "unsupported dtype '{other}', expected 'float32' or 'float64'"
             ))),
         }
+    }
+}
+
+impl GribIndex {
+    fn nearest_points_inner(
+        &self,
+        py: Python<'_>,
+        lat: f64,
+        lon: f64,
+        k: usize,
+        index: usize,
+        lsm: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Vec<NearestPoint>, NearestDecodeStats)> {
+        if index >= self.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {index} out of range (len={})",
+                self.metas.len()
+            )));
+        }
+        let extracted_lsm = extract_lsm_constraint(lsm)?;
+        let file = Arc::clone(&self.file);
+        let metas = Arc::clone(&self.metas);
+        let orig_indices = self.orig_indices.as_ref().map(Arc::clone);
+        let jump_plans = Arc::clone(&self.jump_plans);
+        py.detach(move || {
+            let file_idx = map_orig_idx(orig_indices.as_deref(), index);
+            let data = file.submessage_bytes(file_idx);
+            let sub = &file.submessages()[file_idx];
+            let grid = &metas[index].grid;
+            let plan =
+                get_or_build_jump_plan(&file, &metas, orig_indices.as_deref(), &jump_plans, index)?;
+            let lsm_c = match &extracted_lsm {
+                ExtractedLsm::None => LsmConstraint::None,
+                ExtractedLsm::SelfValues => LsmConstraint::SelfValues { threshold: 0.5 },
+                ExtractedLsm::Mask(mask) => LsmConstraint::Mask(mask.as_slice()),
+            };
+            nearest_points_with_stats(data, sub, grid, Some(plan), lat, lon, k, lsm_c)
+        })
+        .map_err(|e| decode_err_to_py(py, e))
     }
 }
 

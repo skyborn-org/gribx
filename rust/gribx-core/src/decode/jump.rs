@@ -1748,6 +1748,74 @@ pub(crate) struct PhysSegment {
     pub(crate) reverse: bool,
 }
 
+/// Map logical grid-point ranges to physical payload point ranges when `alternativeRowScanning` is active.
+pub fn logical_to_physical_ranges(
+    ranges: &[RangeSpec],
+    grid: &GridInfo,
+    apply_alt_scan: bool,
+) -> Vec<RangeSpec> {
+    let alt_dims = if apply_alt_scan && grid.alternative_row_scanning && grid.pl.is_none() {
+        match (grid.ni, grid.nj) {
+            (Some(ni), Some(nj)) if (ni as usize) > 1 => {
+                let cols = ni as usize;
+                let rows = nj as usize;
+                if rows.saturating_mul(cols) <= grid.number_of_points {
+                    Some((rows, cols))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let Some((rows, cols)) = alt_dims else {
+        return ranges.to_vec();
+    };
+
+    let limit_2d = rows * cols;
+    let mut out = Vec::with_capacity(ranges.len());
+    for &r in ranges {
+        if r.len == 0 {
+            continue;
+        }
+        let mut cur = r.start;
+        let end = r.start + r.len;
+        while cur < end {
+            if cur >= limit_2d {
+                let take = end - cur;
+                out.push(RangeSpec {
+                    start: cur,
+                    len: take,
+                });
+                cur += take;
+                continue;
+            }
+            let row = cur / cols;
+            let col = cur % cols;
+            let row_end = ((row + 1) * cols).min(end);
+            let take = row_end - cur;
+            if row % 2 == 1 {
+                let col_end = col + take;
+                let phys_start = row * cols + (cols - col_end);
+                out.push(RangeSpec {
+                    start: phys_start,
+                    len: take,
+                });
+            } else {
+                out.push(RangeSpec {
+                    start: cur,
+                    len: take,
+                });
+            }
+            cur += take;
+        }
+    }
+    out
+}
+
 pub(crate) fn expand_logical_ranges(
     ranges: &[RangeSpec],
     grid: &GridInfo,

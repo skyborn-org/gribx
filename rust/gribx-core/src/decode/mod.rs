@@ -20,8 +20,9 @@ pub use compact::{
 
 pub use jump::{
     build_jump_plan, decode_complex_ranges, decode_grib_ranges, decode_submessage_sliced_payload,
-    decode_submessage_sliced_payload_with_bitmap, plan_submessage_byte_ranges, BitmapJumpIndex,
-    CcsdsRsiIndex, ComplexGroupIndex, JumpPlan, RangeSpec, SubmessageByteRange,
+    decode_submessage_sliced_payload_with_bitmap, logical_to_physical_ranges,
+    plan_submessage_byte_ranges, BitmapJumpIndex, CcsdsRsiIndex, ComplexGroupIndex, JumpPlan,
+    RangeSpec, SubmessageByteRange,
 };
 pub(crate) use jump_info::{
     build_ccsds_jump_info_from_capture, build_complex_jump_info_from_capture,

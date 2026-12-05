@@ -257,6 +257,22 @@ class GribIndex:
         expected_grid_hash: str | None = None,
     ) -> dict[str, Any]: ...
     def grid_coordinates(self, index: int) -> dict[str, Any]: ...
+    def nearest_points(
+        self,
+        lat: float,
+        lon: float,
+        k: int = 1,
+        index: int = 0,
+        lsm: Any = None,
+    ) -> list[dict[str, Any]]: ...
+    def nearest_points_with_stats(
+        self,
+        lat: float,
+        lon: float,
+        k: int = 1,
+        index: int = 0,
+        lsm: Any = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]: ...
     def grid_spec(self, index: int = 0) -> dict[str, Any]: ...
     def vertical_coords(
         self,
