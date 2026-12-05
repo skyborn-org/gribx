@@ -487,7 +487,10 @@ def test_grib1_second_order_reduced_gg_constant_all_nan_template_to_grib_and_rep
     assert ec_rgg_info["orderOfSPD"] == 2
     _assert_exact_with_nans(gx_rgg, ec_rgg_vals, atol=0.0)
 
-    # reduced_gg with boustrophedonic + template cloning (ecCodes <2.50 segfaults on GRIB1 rgg boustro)
+    # reduced_gg with boustrophedonic + template cloning:
+    # ecCodes C data_apply_boustrophedonic segfaults on GRIB1 reduced_gg (Ni=missing),
+    # so verify round-trip via gribx; non-boustro reduced_gg and regular_ll boustro are
+    # cross-checked against ecCodes above and below.
     tpl_so = gribx.encode_grib1_message(
         vals1,
         {
@@ -514,13 +517,6 @@ def test_grib1_second_order_reduced_gg_constant_all_nan_template_to_grib_and_rep
     assert m0["pl"] == pl
     gx_cloned = gi.decode_one(0, dtype="float64")
     _assert_exact_with_nans(gx_cloned, vals2, atol=5e-3)
-    eccodes = pytest.importorskip("eccodes")
-    ec_ver = tuple(int(p) for p in eccodes.__version__.split(".")[:2])
-    if ec_ver >= (2, 50):
-        ec_info, ec_vals = _eccodes_decode(cloned)
-        assert ec_info["boustrophedonicOrdering"] == 1
-        assert ec_info["orderOfSPD"] == 2
-        _assert_exact_with_nans(gx_cloned, ec_vals, atol=0.0)
 
     # Constant and all-NaN fields in GRIB1 grid_second_order
     const_vals = np.full((6, 8), 273.15, dtype=np.float64)
