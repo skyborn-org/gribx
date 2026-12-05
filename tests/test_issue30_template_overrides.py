@@ -462,7 +462,7 @@ def test_constant_template_bpv0_guard_never_flattens_nonconstant_values():
     assert idx_z.meta_one(0)["bitsPerValue"] == 0
 
 
-@pytest.mark.parametrize("drt", [50000])
+@pytest.mark.parametrize("drt", [65534])
 def test_decode_only_template_drt_errors_cleanly_unless_packing_overridden(drt: int):
     base = _make_base_template(packing="simple", bits_per_value=16)
     sec5_mut = bytearray(_extract_grib2_sections(base)[5])

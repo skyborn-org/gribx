@@ -154,7 +154,7 @@ def lookup_grib2_param(
 #   "ccsds" | "grid_ccsds"
 #   "spectral_simple"
 #   "spectral_complex"
-#   "spectral_ieee"
+#   "spectral_ieee" | "5.50000"
 #   "bifourier_complex"
 #   "log_simple" | "grid_simple_log_preprocessing"
 #   "run_length" | "grid_run_length"
@@ -182,6 +182,7 @@ def encode_grib1_message(
     packing: str | None = None,
     template: bytes | None = None,
     key_overrides: dict[str, Any] | None = None,
+    precision: int = 1,
 ) -> bytes: ...
 def bundle_grib2_messages(messages: list[bytes]) -> bytes: ...
 def write_grib2_messages(
