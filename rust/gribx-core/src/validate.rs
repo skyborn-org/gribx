@@ -1,6 +1,7 @@
 //! Pure-Rust structural GRIB1/GRIB2 validator with zero-decode default pass
 //! and optional `strict` Section 7 payload decode verification.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 #[cfg(unix)]
@@ -1162,7 +1163,7 @@ fn validate_source<S: ByteSource>(
                     // SAFETY: Read-only mapping for strict payload verification.
                     let m = unsafe { Mmap::map(&f)? };
                     #[cfg(unix)]
-                    let _ = m.advise(Advice::Sequential);
+                    let _ = m.advise(Advice::Random);
                     Some(m)
                 } else {
                     None
@@ -1177,8 +1178,53 @@ fn validate_source<S: ByteSource>(
             &[]
         };
 
-        let mut decode_buf: Vec<f32> = Vec::new();
-        for item in strict_items {
+        let mut grid_cache: HashMap<(u8, &[u8], usize), usize> = HashMap::with_capacity(8);
+        let mut grids: Vec<crate::grid::GridInfo> = Vec::with_capacity(8);
+        let mut item_grid_idx: Vec<usize> = Vec::with_capacity(strict_items.len());
+        for item in &strict_items {
+            let idx = match item {
+                StrictDecodeItem::Grib1 { sections, .. } => {
+                    let key_bytes = sections[2].map(|s| s.slice(data_slice)).unwrap_or(&[]);
+                    let centre = sections[1]
+                        .map(|s| s.slice(data_slice))
+                        .filter(|s| s.len() >= 5)
+                        .map(|s| s[4] as u16);
+                    let nv = usize::from(centre.unwrap_or(0));
+                    if let Some(&existing) = grid_cache.get(&(1u8, key_bytes, nv)) {
+                        existing
+                    } else {
+                        let g = sections[2]
+                            .map(|s| parse_grib1_grid_with_centre(s.slice(data_slice), centre))
+                            .unwrap_or_default();
+                        let new_idx = grids.len();
+                        grids.push(g);
+                        grid_cache.insert((1u8, key_bytes, nv), new_idx);
+                        new_idx
+                    }
+                }
+                StrictDecodeItem::Grib2 { sub: gs, .. } => {
+                    let sec3 = gs.sections[3].map(|s| s.slice(data_slice)).unwrap_or(&[]);
+                    if let Some(&existing) = grid_cache.get(&(2u8, sec3, gs.nv)) {
+                        existing
+                    } else {
+                        let mut g = parse_grib2_grid(sec3, gs.nv);
+                        if g.number_of_points == 0 && gs.n_points > 0 {
+                            g.number_of_points = gs.n_points;
+                        }
+                        let new_idx = grids.len();
+                        grids.push(g);
+                        grid_cache.insert((2u8, sec3, gs.nv), new_idx);
+                        new_idx
+                    }
+                }
+            };
+            item_grid_idx.push(idx);
+        }
+
+        let decode_one_item = |decode_buf: &mut Vec<f32>,
+                               (item, &g_idx): (&StrictDecodeItem, &usize)|
+         -> Option<ValidationIssue> {
+            let grid = &grids[g_idx];
             match item {
                 StrictDecodeItem::Grib1 {
                     msg_index,
@@ -1186,39 +1232,26 @@ fn validate_source<S: ByteSource>(
                     msg_len,
                     sections,
                 } => {
-                    let centre = sections[1]
-                        .map(|s| s.slice(data_slice))
-                        .filter(|s| s.len() >= 5)
-                        .map(|s| s[4] as u16);
-                    let grid = sections[2]
-                        .map(|s| parse_grib1_grid_with_centre(s.slice(data_slice), centre))
-                        .unwrap_or_default();
                     let sub = SubmessageRef {
-                        msg_offset,
-                        msg_len,
+                        msg_offset: *msg_offset,
+                        msg_len: *msg_len,
                         sub_index: 0,
                         edition: 1,
                         discipline: 0,
-                        sections,
+                        sections: *sections,
                         md5_grid_section: [0u8; 16],
                     };
-                    if let Err(err) = run_strict_decode(data_slice, &sub, &grid, &mut decode_buf) {
-                        push_issue(
-                            &mut issues,
-                            Some(msg_index),
-                            msg_offset as u64,
-                            Some(4),
-                            "PAYLOAD_DECODE_ERROR",
-                            err,
-                        );
-                    }
+                    run_strict_decode(data_slice, &sub, grid, decode_buf)
+                        .err()
+                        .map(|err| ValidationIssue {
+                            message_index: Some(*msg_index),
+                            offset: *msg_offset as u64,
+                            section: Some(4),
+                            code: "PAYLOAD_DECODE_ERROR".to_string(),
+                            detail: err,
+                        })
                 }
                 StrictDecodeItem::Grib2 { msg_index, sub: gs } => {
-                    let sec3 = gs.sections[3].map(|s| s.slice(data_slice)).unwrap_or(&[]);
-                    let mut grid = parse_grib2_grid(sec3, gs.nv);
-                    if grid.number_of_points == 0 && gs.n_points > 0 {
-                        grid.number_of_points = gs.n_points;
-                    }
                     let sub = SubmessageRef {
                         msg_offset: gs.msg_offset,
                         msg_len: gs.msg_len,
@@ -1228,23 +1261,42 @@ fn validate_source<S: ByteSource>(
                         sections: gs.sections,
                         md5_grid_section: [0u8; 16],
                     };
-                    if let Err(err) = run_strict_decode(data_slice, &sub, &grid, &mut decode_buf) {
-                        push_issue(
-                            &mut issues,
-                            Some(msg_index),
-                            gs.sections[7]
+                    run_strict_decode(data_slice, &sub, grid, decode_buf)
+                        .err()
+                        .map(|err| ValidationIssue {
+                            message_index: Some(*msg_index),
+                            offset: gs.sections[7]
                                 .map(|s| s.offset as u64)
                                 .unwrap_or(gs.msg_offset as u64),
-                            Some(7),
-                            "PAYLOAD_DECODE_ERROR",
-                            if gs.sub_index > 0 {
+                            section: Some(7),
+                            code: "PAYLOAD_DECODE_ERROR".to_string(),
+                            detail: if gs.sub_index > 0 {
                                 format!("submessage {}: {err}", gs.sub_index)
                             } else {
                                 err
                             },
-                        );
-                    }
+                        })
                 }
+            }
+        };
+
+        if strict_items.len() <= 1 {
+            let mut decode_buf = Vec::new();
+            for pair in strict_items.iter().zip(item_grid_idx.iter()) {
+                if let Some(iss) = decode_one_item(&mut decode_buf, pair) {
+                    issues.push(iss);
+                }
+            }
+        } else {
+            let decode_issues: Vec<Option<ValidationIssue>> = strict_items
+                .par_iter()
+                .zip(item_grid_idx.par_iter())
+                .map_init(Vec::<f32>::new, |decode_buf, pair| {
+                    decode_one_item(decode_buf, pair)
+                })
+                .collect();
+            for iss in decode_issues.into_iter().flatten() {
+                issues.push(iss);
             }
         }
     }
@@ -1318,24 +1370,31 @@ pub fn validate_grib_files(
     if paths.is_empty() {
         return Ok(Vec::new());
     }
+    if let Some(w) = workers {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(w.max(1))
+            .build()
+            .map_err(|e| FilterError::InvalidConfig {
+                msg: format!("failed to build validation thread pool: {e}"),
+            })?;
+        return pool.install(|| {
+            if paths.len() == 1 {
+                Ok(vec![validate_grib_file(&paths[0], strict)?])
+            } else {
+                paths
+                    .par_iter()
+                    .map(|p| validate_grib_file(p, strict))
+                    .collect()
+            }
+        });
+    }
     if paths.len() == 1 {
         return Ok(vec![validate_grib_file(&paths[0], strict)?]);
     }
-    let n_threads = workers
-        .unwrap_or_else(|| rayon::current_num_threads().min(paths.len()).max(1))
-        .max(1);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads)
-        .build()
-        .map_err(|e| FilterError::InvalidConfig {
-            msg: format!("failed to build validation thread pool: {e}"),
-        })?;
-    pool.install(|| {
-        paths
-            .par_iter()
-            .map(|p| validate_grib_file(p, strict))
-            .collect()
-    })
+    paths
+        .par_iter()
+        .map(|p| validate_grib_file(p, strict))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1415,5 +1474,18 @@ mod tests {
             .issues
             .iter()
             .any(|i| i.code == "PAYLOAD_DECODE_ERROR" && i.section == Some(7)));
+
+        // Multi-message strict parallel decode preserves deterministic message_index ordering
+        let mut multi = Vec::new();
+        multi.extend_from_slice(&ok);
+        multi.extend_from_slice(&short_p);
+        multi.extend_from_slice(&ok);
+        multi.extend_from_slice(&short_p);
+        let rep_multi = validate_grib_bytes(&multi, "<multi>", true);
+        assert!(!rep_multi.valid);
+        assert_eq!(rep_multi.message_count, 4);
+        let err_msgs: Vec<Option<usize>> =
+            rep_multi.issues.iter().map(|i| i.message_index).collect();
+        assert_eq!(err_msgs, vec![Some(1), Some(3)]);
     }
 }
