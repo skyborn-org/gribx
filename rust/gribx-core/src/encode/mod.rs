@@ -28,7 +28,8 @@ pub use ccsds::{
 pub use complex::{append_complex_sections_5_6_7, append_complex_sections_5_6_7_with_jump_info};
 pub use extra_codecs::{
     append_log_simple_sections_5_6_7, append_run_length_sections_5_6_7,
-    append_spectral_complex_sections_5_6_7, append_spectral_simple_sections_5_6_7,
+    append_spectral_complex_sections_5_6_7, append_spectral_ieee_sections_5_6_7,
+    append_spectral_simple_sections_5_6_7,
 };
 pub use grib1::{
     bundle_grib2_messages, bundle_grib2_messages_slices, bundle_grib2_messages_to_writer,

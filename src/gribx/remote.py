@@ -362,52 +362,56 @@ async def _invoke_async_fetcher(
 def _match_entry(entry: Mapping[str, Any], filter_by_keys: Mapping[str, Any] | None) -> bool:
     if not filter_by_keys:
         return True
+    from .filter import _compile_mars_matcher
+
     attrs = entry.get("attrs", {})
     for key, raw_target in filter_by_keys.items():
-        choices = (
-            list(raw_target)
-            if isinstance(raw_target, (list, tuple, set))
-            else [raw_target]
-        )
+        pred = _compile_mars_matcher(key, raw_target)
         if key in ("shortName", "short_name", "param"):
-            val = entry.get("short_name") or attrs.get("param")
-            if str(val) not in {str(c) for c in choices}:
+            sn = entry.get("short_name") or attrs.get("param")
+            pid = entry.get("param_id")
+            if not (pred(sn) or (pid is not None and pred(int(pid)))):
                 return False
         elif key in ("paramId", "param_id"):
             val = entry.get("param_id")
-            if val is None or int(val) not in {int(c) for c in choices}:
+            if val is None or not pred(int(val)):
                 return False
         elif key in ("typeOfLevel", "type_of_level", "levtype"):
             val = entry.get("type_of_level") or attrs.get("levtype")
-            if str(val) not in {str(c) for c in choices}:
+            if not pred(val):
                 return False
         elif key in ("level", "levelist"):
             val = entry.get("level")
-            if val is None or not any(abs(float(val) - float(c)) < 1e-9 for c in choices):
+            if val is None or not pred(float(val)):
                 return False
         elif key in ("dataDate", "date"):
             val = entry.get("date")
-            if val is None or str(val) not in {str(c) for c in choices}:
+            if val is None or not pred(val):
                 return False
         elif key in ("dataTime", "time"):
             val = entry.get("time")
             if val is None:
                 return False
+            choices = (
+                list(raw_target)
+                if isinstance(raw_target, (list, tuple, set))
+                else [raw_target]
+            )
             norm_val = str(val).zfill(4) if str(val).isdigit() else str(val)
             norm_choices = {str(c).zfill(4) if str(c).isdigit() else str(c) for c in choices}
-            if norm_val not in norm_choices:
+            if norm_val not in norm_choices and not pred(val):
                 return False
         elif key in ("step", "endStep", "startStep"):
             val = entry.get("step")
-            if val is None or str(val) not in {str(c) for c in choices}:
+            if val is None or not pred(val):
                 return False
         elif key == "number":
             val = entry.get("number")
-            if val is None or int(val) not in {int(c) for c in choices}:
+            if val is None or not pred(int(val)):
                 return False
         else:
             val = attrs.get(key)
-            if val is None or str(val) not in {str(c) for c in choices}:
+            if val is None or not pred(val):
                 return False
     return True
 

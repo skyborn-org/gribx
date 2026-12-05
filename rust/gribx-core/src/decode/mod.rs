@@ -2,6 +2,7 @@
 
 pub mod bifourier;
 pub mod codecs;
+pub mod compact;
 pub mod extra_codecs;
 pub mod grib1;
 pub mod grib2;
@@ -10,6 +11,12 @@ pub mod jump_info;
 pub mod legacy_packing;
 pub mod scanning;
 pub mod spectral;
+
+pub use compact::{
+    decode_grib_ranges_arrow, decode_grib_ranges_compact, decode_submessage_arrow,
+    decode_submessage_compact, msb_bitmap_to_lsb, ArrowDecodeResult, CompactDecodeResult,
+    CompactDtype, CompactValues,
+};
 
 pub use jump::{
     build_jump_plan, decode_complex_ranges, decode_grib_ranges, decode_submessage_sliced_payload,

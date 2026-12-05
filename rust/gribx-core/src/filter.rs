@@ -22,16 +22,18 @@ use thiserror::Error;
 use crate::bitstream::{u16_be, u24_be, u32_be, u64_be, OutputSlice};
 use crate::decode::{decode_submessage, DecodeOptions};
 use crate::encode::{
-    append_spectral_complex_sections_5_6_7, append_spectral_simple_sections_5_6_7, build_section0,
-    encode_from_template, encode_grib1_message, encode_signed1, encode_signed4,
-    encode_surface_level, Grib1EncodeSpec, GridSpec, InputValues, PackingSpec,
-    DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
-    DEFAULT_WRITE_WAVEFRONT_BYTES,
+    append_spectral_complex_sections_5_6_7, append_spectral_ieee_sections_5_6_7,
+    append_spectral_simple_sections_5_6_7, build_section0, encode_from_template,
+    encode_grib1_from_template, encode_grib1_message_with_packing, encode_signed1, encode_signed4,
+    encode_surface_level, Grib1EncodeSpec, Grib1Packing, Grib1TemplateOverrides,
+    Grib1TemplatePacking, GridSpec, InputValues, PackingSpec, DEFAULT_CCSDS_BLOCK_SIZE,
+    DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 use crate::error::{DecodeError, EncodeError, HeaderError};
 use crate::grid::{read_grib1_pv, GridInfo};
 use crate::header::{
-    extract_submessage_meta, scan_bytes, FilterMetaCache, SectionSpan, SubmessageRef,
+    extract_submessage_meta, matches_filter_scalar, scan_bytes, EvalVal as HeaderEvalVal,
+    FilterMetaCache, FilterScalarValue, SectionSpan, SubmessageRef,
 };
 
 /// Default per-worker reusable I/O buffer size (1 MiB) for pass-through `pread` writing.
@@ -1117,6 +1119,11 @@ pub enum Expr {
         op: CmpOp,
         rhs: String,
     },
+    MarsIn {
+        key: String,
+        negate: bool,
+        choices: Vec<FilterScalarValue>,
+    },
     Truthy(String),
     Defined(String),
     Not(Box<Expr>),
@@ -1265,6 +1272,7 @@ enum TokKind {
     OrOr,
     Bang,
     Comma,
+    Slash,
 }
 
 #[derive(Debug, Clone)]
@@ -1272,6 +1280,8 @@ struct Tok {
     kind: TokKind,
     line: usize,
     col: usize,
+    start: usize,
+    end: usize,
 }
 
 fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
@@ -1316,6 +1326,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::LParen,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 1,
                 });
                 i += 1;
                 col += 1;
@@ -1325,6 +1337,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::RParen,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 1,
                 });
                 i += 1;
                 col += 1;
@@ -1334,6 +1348,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::LBrace,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 1,
                 });
                 i += 1;
                 col += 1;
@@ -1343,6 +1359,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::RBrace,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 1,
                 });
                 i += 1;
                 col += 1;
@@ -1352,6 +1370,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::Semi,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 1,
                 });
                 i += 1;
                 col += 1;
@@ -1361,6 +1381,19 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::Comma,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 1,
+                });
+                i += 1;
+                col += 1;
+            }
+            b'/' => {
+                toks.push(Tok {
+                    kind: TokKind::Slash,
+                    line,
+                    col: start_col,
+                    start: i,
+                    end: i + 1,
                 });
                 i += 1;
                 col += 1;
@@ -1371,6 +1404,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::EqEq,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 2,
                     });
                     i += 2;
                     col += 2;
@@ -1379,6 +1414,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Eq,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 1,
                     });
                     i += 1;
                     col += 1;
@@ -1390,6 +1427,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Ne,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 2,
                     });
                     i += 2;
                     col += 2;
@@ -1398,6 +1437,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Bang,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 1,
                     });
                     i += 1;
                     col += 1;
@@ -1409,6 +1450,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Le,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 2,
                     });
                     i += 2;
                     col += 2;
@@ -1417,6 +1460,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Lt,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 1,
                     });
                     i += 1;
                     col += 1;
@@ -1428,6 +1473,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Ge,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 2,
                     });
                     i += 2;
                     col += 2;
@@ -1436,6 +1483,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Gt,
                         line,
                         col: start_col,
+                        start: i,
+                        end: i + 1,
                     });
                     i += 1;
                     col += 1;
@@ -1446,6 +1495,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::AndAnd,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 2,
                 });
                 i += 2;
                 col += 2;
@@ -1455,11 +1506,14 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::OrOr,
                     line,
                     col: start_col,
+                    start: i,
+                    end: i + 2,
                 });
                 i += 2;
                 col += 2;
             }
             b'"' | b'\'' => {
+                let tok_start = i;
                 let quote = b;
                 i += 1;
                 col += 1;
@@ -1513,6 +1567,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::Str(out),
                     line,
                     col: start_col,
+                    start: tok_start,
+                    end: i,
                 });
             }
             b'-' | b'0'..=b'9' => {
@@ -1564,6 +1620,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Float(v),
                         line,
                         col: start_col,
+                        start,
+                        end: i,
                     });
                 } else {
                     // Always base-10 so `0600` parses as decimal `600`.
@@ -1576,6 +1634,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         kind: TokKind::Int(v),
                         line,
                         col: start_col,
+                        start,
+                        end: i,
                     });
                 }
             }
@@ -1592,6 +1652,8 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                     kind: TokKind::Ident(ident),
                     line,
                     col: start_col,
+                    start,
+                    end: i,
                 });
             }
             other => {
@@ -1607,12 +1669,14 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
     Ok(toks)
 }
 
-struct Parser {
+struct Parser<'a> {
+    src: &'a str,
     toks: Vec<Tok>,
     pos: usize,
+    allow_where_shorthand: bool,
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos)
     }
@@ -1905,6 +1969,22 @@ impl Parser {
         Ok(Stmt::Print { template })
     }
 
+    fn parse_where_comma_and(&mut self) -> Result<Expr, FilterError> {
+        let mut lhs = self.parse_or()?;
+        while matches!(
+            self.peek(),
+            Some(Tok {
+                kind: TokKind::Comma,
+                ..
+            })
+        ) {
+            self.pos += 1;
+            let rhs = self.parse_or()?;
+            lhs = Expr::And(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
     fn parse_or(&mut self) -> Result<Expr, FilterError> {
         let mut lhs = self.parse_and()?;
         while let Some(t) = self.peek() {
@@ -1994,13 +2074,21 @@ impl Parser {
             }
         };
 
-        // Optional comparison operator: ==, !=, <, <=, >, >=, is, is not
+        // Optional comparison operator: ==, !=, <, <=, >, >=, is, is not (and `=` in where expressions)
+        let mut op_was_single_eq = false;
         let op = match self.peek() {
             Some(Tok {
                 kind: TokKind::EqEq,
                 ..
             }) => {
                 self.pos += 1;
+                Some(CmpOp::Eq)
+            }
+            Some(Tok {
+                kind: TokKind::Eq, ..
+            }) if self.allow_where_shorthand => {
+                self.pos += 1;
+                op_was_single_eq = true;
                 Some(CmpOp::Eq)
             }
             Some(Tok {
@@ -2061,37 +2149,115 @@ impl Parser {
         let rhs = self
             .next()
             .ok_or_else(|| self.err_here("expected right-hand operand in comparison"))?;
+
+        if self.allow_where_shorthand
+            && matches!(
+                rhs.kind,
+                TokKind::Int(_) | TokKind::Float(_) | TokKind::Ident(_)
+            )
+        {
+            let has_adjacent_ident = matches!(
+                self.peek(),
+                Some(next)
+                    if next.start == rhs.end
+                        && matches!(
+                            next.kind,
+                            TokKind::Int(_) | TokKind::Float(_) | TokKind::Ident(_)
+                        )
+            );
+            let has_slash = matches!(
+                self.peek(),
+                Some(Tok {
+                    kind: TokKind::Slash,
+                    ..
+                })
+            );
+            if has_adjacent_ident || has_slash {
+                let mut text = self.src[rhs.start..rhs.end].to_string();
+                let mut cur_end = rhs.end;
+                while let Some(next) = self.peek() {
+                    if next.start == cur_end
+                        && matches!(
+                            next.kind,
+                            TokKind::Int(_) | TokKind::Float(_) | TokKind::Ident(_)
+                        )
+                    {
+                        text.push_str(&self.src[next.start..next.end]);
+                        cur_end = next.end;
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                while matches!(
+                    self.peek(),
+                    Some(Tok {
+                        kind: TokKind::Slash,
+                        ..
+                    })
+                ) {
+                    self.pos += 1;
+                    text.push('/');
+                    let seg = self.next().ok_or_else(|| {
+                        self.err_here("expected segment after '/' in MARS query expression")
+                    })?;
+                    if !matches!(
+                        seg.kind,
+                        TokKind::Int(_) | TokKind::Float(_) | TokKind::Ident(_)
+                    ) {
+                        return Err(FilterError::RuleParse {
+                            line: seg.line,
+                            col: seg.col,
+                            msg: "expected value segment after '/' in MARS query expression"
+                                .to_string(),
+                        });
+                    }
+                    text.push_str(&self.src[seg.start..seg.end]);
+                    cur_end = seg.end;
+                    while let Some(next) = self.peek() {
+                        if next.start == cur_end
+                            && matches!(
+                                next.kind,
+                                TokKind::Int(_) | TokKind::Float(_) | TokKind::Ident(_)
+                            )
+                        {
+                            text.push_str(&self.src[next.start..next.end]);
+                            cur_end = next.end;
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                return lower_mars_cmp(key, op, Literal::Str(text), rhs.line, rhs.col);
+            }
+        }
+
+        let rhs_line = rhs.line;
+        let rhs_col = rhs.col;
         match rhs.kind {
-            TokKind::Int(v) => Ok(Expr::Cmp {
-                key,
-                op,
-                val: Literal::Int(v),
-            }),
-            TokKind::Float(v) => Ok(Expr::Cmp {
-                key,
-                op,
-                val: Literal::Float(v),
-            }),
-            TokKind::Str(s) => Ok(Expr::Cmp {
-                key,
-                op,
-                val: Literal::Str(s),
-            }),
-            TokKind::Ident(s) if s == "true" => Ok(Expr::Cmp {
-                key,
-                op,
-                val: Literal::Bool(true),
-            }),
-            TokKind::Ident(s) if s == "false" => Ok(Expr::Cmp {
-                key,
-                op,
-                val: Literal::Bool(false),
-            }),
-            TokKind::Ident(rhs_key) => Ok(Expr::CmpKey {
-                lhs: key,
-                op,
-                rhs: rhs_key,
-            }),
+            TokKind::Int(v) => lower_mars_cmp(key, op, Literal::Int(v), rhs_line, rhs_col),
+            TokKind::Float(v) => lower_mars_cmp(key, op, Literal::Float(v), rhs_line, rhs_col),
+            TokKind::Str(s) => lower_mars_cmp(key, op, Literal::Str(s), rhs_line, rhs_col),
+            TokKind::Ident(s) if s == "true" => {
+                lower_mars_cmp(key, op, Literal::Bool(true), rhs_line, rhs_col)
+            }
+            TokKind::Ident(s) if s == "false" => {
+                lower_mars_cmp(key, op, Literal::Bool(false), rhs_line, rhs_col)
+            }
+            TokKind::Ident(rhs_key) => {
+                if self.allow_where_shorthand
+                    && (op_was_single_eq || ResolvedKeyId::from_name(&rhs_key).is_none())
+                {
+                    lower_mars_cmp(key, op, Literal::Str(rhs_key), rhs_line, rhs_col)
+                } else {
+                    Ok(Expr::CmpKey {
+                        lhs: key,
+                        op,
+                        rhs: rhs_key,
+                    })
+                }
+            }
             _ => Err(FilterError::RuleParse {
                 line: rhs.line,
                 col: rhs.col,
@@ -2101,18 +2267,61 @@ impl Parser {
     }
 }
 
+fn lower_mars_cmp(
+    key: String,
+    op: CmpOp,
+    val: Literal,
+    line: usize,
+    col: usize,
+) -> Result<Expr, FilterError> {
+    if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+        if let Literal::Str(ref s) = val {
+            if s.contains('/') || matches!(key.as_str(), "levtype" | "param" | "date" | "levelist")
+            {
+                let choices = crate::mars::parse_mars_value(&key, s)
+                    .map_err(|msg| FilterError::RuleParse { line, col, msg })?;
+                return Ok(Expr::MarsIn {
+                    key,
+                    negate: op == CmpOp::Ne,
+                    choices,
+                });
+            }
+        }
+    }
+    Ok(Expr::Cmp { key, op, val })
+}
+
+fn lower_where_clause(clause: &WhereClause) -> Result<Expr, FilterError> {
+    match clause {
+        WhereClause::Cmp { key, op, value } => {
+            lower_mars_cmp(key.clone(), *op, value.to_literal(), 1, 1)
+        }
+        WhereClause::Expr(raw) => parse_filter_expr(raw),
+    }
+}
+
 /// Parse an `ecCodes grib_filter` rule script into an AST [`Vec<Stmt>`].
 pub fn parse_filter_rules(source: &str) -> Result<Vec<Stmt>, FilterError> {
     let toks = tokenize_filter(source)?;
-    let mut parser = Parser { toks, pos: 0 };
+    let mut parser = Parser {
+        src: source,
+        toks,
+        pos: 0,
+        allow_where_shorthand: false,
+    };
     parser.parse_stmts(false)
 }
 
 /// Parse a standalone boolean filter expression (e.g. `"shortName == \"t\" && level <= 500"`).
 pub fn parse_filter_expr(expr: &str) -> Result<Expr, FilterError> {
     let toks = tokenize_filter(expr)?;
-    let mut parser = Parser { toks, pos: 0 };
-    let e = parser.parse_or()?;
+    let mut parser = Parser {
+        src: expr,
+        toks,
+        pos: 0,
+        allow_where_shorthand: true,
+    };
+    let e = parser.parse_where_comma_and()?;
     if parser.peek().is_some() {
         return Err(parser.err_here("unexpected trailing tokens in filter expression"));
     }
@@ -2168,8 +2377,8 @@ impl ResolvedKeyId {
             "validityTime" => Some(Self::ValidityTime),
             "shortName" | "param" => Some(Self::ShortName),
             "paramId" => Some(Self::ParamId),
-            "typeOfLevel" => Some(Self::TypeOfLevel),
-            "level" => Some(Self::Level),
+            "typeOfLevel" | "levtype" => Some(Self::TypeOfLevel),
+            "level" | "levelist" => Some(Self::Level),
             "topLevel" => Some(Self::TopLevel),
             "bottomLevel" => Some(Self::BottomLevel),
             "step" | "stepRange" => Some(Self::Step),
@@ -2330,14 +2539,7 @@ pub fn compile_filter_config(
     if !config.where_clauses.is_empty() {
         let mut combined: Option<Expr> = None;
         for clause in &config.where_clauses {
-            let e = match clause {
-                WhereClause::Cmp { key, op, value } => Expr::Cmp {
-                    key: key.clone(),
-                    op: *op,
-                    val: value.to_literal(),
-                },
-                WhereClause::Expr(raw) => parse_filter_expr(raw)?,
-            };
+            let e = lower_where_clause(clause)?;
             combined = Some(match combined {
                 None => e,
                 Some(prev) => Expr::And(Box::new(prev), Box::new(e)),
@@ -2939,6 +3141,20 @@ fn eval_cmp_lit(
             return cmp_ord(keys.centre_code.cmp(code), op);
         }
     }
+    // Special case: `param` can match both `shortName` ("t") and `paramId` (130 / "130").
+    if key_name == "param" && !transient.contains_key("param") {
+        match lit {
+            Literal::Int(pid) => return cmp_ord(keys.param_id.cmp(pid), op),
+            Literal::Str(s)
+                if !s.trim().is_empty() && s.trim().bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                if let Ok(pid) = s.trim().parse::<i64>() {
+                    return cmp_ord(keys.param_id.cmp(&pid), op);
+                }
+            }
+            _ => {}
+        }
+    }
 
     let lhs = resolve_eval_val(keys, msg_index, key_name, interner, transient);
     match (lhs, lit) {
@@ -3005,6 +3221,38 @@ fn cmp_ord(ord: std::cmp::Ordering, op: CmpOp) -> bool {
     }
 }
 
+fn eval_mars_in(
+    keys: &FilterKeys,
+    msg_index: usize,
+    key_name: &str,
+    choices: &[FilterScalarValue],
+    interner: &KeyInterner,
+    transient: &HashMap<String, Literal>,
+) -> bool {
+    if key_name == "param" && !transient.contains_key("param") {
+        let sn = HeaderEvalVal::Str(Cow::Borrowed(interner.resolve(keys.short_name)));
+        let pid = HeaderEvalVal::Int(keys.param_id);
+        return choices
+            .iter()
+            .any(|c| matches_filter_scalar(&sn, c) || matches_filter_scalar(&pid, c));
+    }
+    if key_name == "centre" && !transient.contains_key("centre") {
+        let sym = HeaderEvalVal::Str(Cow::Borrowed(interner.resolve(keys.centre)));
+        let code = HeaderEvalVal::Int(keys.centre_code);
+        return choices
+            .iter()
+            .any(|c| matches_filter_scalar(&sym, c) || matches_filter_scalar(&code, c));
+    }
+    let lhs = resolve_eval_val(keys, msg_index, key_name, interner, transient);
+    let hv = match lhs {
+        EvalVal::Int(v) => HeaderEvalVal::Int(v),
+        EvalVal::Float(v) => HeaderEvalVal::Float(v),
+        EvalVal::Str(s) => HeaderEvalVal::Str(Cow::Borrowed(s)),
+        EvalVal::Missing => return false,
+    };
+    choices.iter().any(|c| matches_filter_scalar(&hv, c))
+}
+
 fn eval_expr(
     expr: &Expr,
     keys: &FilterKeys,
@@ -3035,6 +3283,18 @@ fn eval_expr(
         },
         Expr::Cmp { key, op, val } => {
             eval_cmp_lit(keys, msg_index, key, *op, val, interner, transient)
+        }
+        Expr::MarsIn {
+            key,
+            negate,
+            choices,
+        } => {
+            let matched = eval_mars_in(keys, msg_index, key, choices, interner, transient);
+            if *negate {
+                !matched
+            } else {
+                matched
+            }
         }
         Expr::CmpKey { lhs, op, rhs } => {
             let lv = resolve_eval_val(keys, msg_index, lhs, interner, transient);
@@ -3806,12 +4066,19 @@ pub fn repack_grib_files(
         });
     }
 
-    // Validate packing spec early.
-    let _ = parse_packing_spec(
+    // Validate packing spec early (accept both GRIB2 and GRIB1 packing names).
+    if parse_packing_spec(
         &config.packing,
         config.bits_per_value,
         config.decimal_scale_factor,
-    )?;
+    )
+    .is_err()
+        && parse_grib1_repack_packing(&config.packing, config.bits_per_value).is_err()
+    {
+        return Err(FilterError::Unsupported {
+            msg: format!("unsupported packingType '{}'", config.packing),
+        });
+    }
 
     let scan = scan_files_filter_headers(inputs, reg, false, false, config.workers)?;
     let total_messages = scan.messages.len();
@@ -4830,7 +5097,9 @@ fn process_mutating_job(
 
         if matches!(
             packing_spec,
-            PackingSpec::SpectralSimple { .. } | PackingSpec::SpectralComplex { .. }
+            PackingSpec::SpectralSimple { .. }
+                | PackingSpec::SpectralComplex { .. }
+                | PackingSpec::SpectralIeee { .. }
         ) {
             return encode_grib2_spectral_from_template(
                 &msg_buf,
@@ -4856,12 +5125,23 @@ fn process_mutating_job(
             return Ok(msg_buf);
         }
 
-        let target_packing = job.packing_override.as_deref().unwrap_or("grid_simple");
-        if target_packing != "grid_simple" && target_packing != "simple" {
-            return Err(FilterError::Unsupported {
-                msg: format!("GRIB1 repack only supports 'grid_simple', got '{target_packing}'"),
-            });
-        }
+        let target_packing = job
+            .packing_override
+            .as_deref()
+            .unwrap_or(meta.packing_type.as_str());
+        let g1_packing = parse_grib1_repack_packing(target_packing, job.bpv_override)?;
+        let bpv = job.bpv_override.unwrap_or_else(|| {
+            if matches!(g1_packing, Grib1Packing::SecondOrder { .. })
+                && meta.packing_type.starts_with("grid_second_order")
+            {
+                meta.bits_per_value.clamp(16, 24)
+            } else if meta.bits_per_value == 0 {
+                16
+            } else {
+                meta.bits_per_value
+            }
+        });
+        let dec = job.dec_scale_override.unwrap_or(0);
 
         let mut values = vec![0.0_f64; meta.grid.number_of_points];
         let mut os = OutputSlice::F64(&mut values);
@@ -4876,17 +5156,28 @@ fn process_mutating_job(
             &mut os,
         )?;
 
-        let s1 = sec1_span.slice(&msg_buf);
-        let s2 = single_sub.sections[2].map(|s| s.slice(&msg_buf));
-        let g1_spec = build_grib1_encode_spec(s1, s2, &meta.grid)?;
-        let bpv = job.bpv_override.unwrap_or(meta.bits_per_value.max(1));
-        let dec = job.dec_scale_override.unwrap_or(0);
-        Ok(encode_grib1_message(
-            InputValues::F64(&values),
-            &g1_spec,
-            bpv,
-            dec,
-        )?)
+        if single_sub.sections[2].is_some() {
+            Ok(encode_grib1_from_template(
+                &msg_buf,
+                InputValues::F64(&values),
+                &Grib1TemplateOverrides::default(),
+                Grib1TemplatePacking::Explicit {
+                    packing: g1_packing,
+                    bits_per_value: bpv,
+                    decimal_scale_factor: dec,
+                },
+            )?)
+        } else {
+            let s1 = sec1_span.slice(&msg_buf);
+            let g1_spec = build_grib1_encode_spec(s1, None, &meta.grid)?;
+            Ok(encode_grib1_message_with_packing(
+                InputValues::F64(&values),
+                &g1_spec,
+                g1_packing,
+                bpv,
+                dec,
+            )?)
+        }
     }
 }
 
@@ -5009,12 +5300,72 @@ fn encode_grib2_spectral_from_template(
                 laplacian_bits.map(f64::from_bits),
             )?;
         }
+        PackingSpec::SpectralIeee { precision } => {
+            append_spectral_ieee_sections_5_6_7(
+                &mut out,
+                InputValues::F64(values),
+                j,
+                k,
+                m,
+                precision,
+            )?;
+        }
         _ => unreachable!(),
     }
     out.extend_from_slice(b"7777");
     let total_len = out.len() as u64;
     out[0..16].copy_from_slice(&build_section0(template[6], total_len));
     Ok(out)
+}
+
+fn parse_grib1_repack_packing(
+    packing: &str,
+    bits_per_value: Option<u8>,
+) -> Result<Grib1Packing, FilterError> {
+    match packing {
+        "grid_simple" | "simple" => Ok(Grib1Packing::Simple),
+        "grid_ieee" | "ieee" => Ok(Grib1Packing::Ieee {
+            precision: match bits_per_value {
+                Some(64) => 2,
+                _ => 1,
+            },
+        }),
+        "grid_second_order"
+        | "second_order"
+        | "grid_second_order_SPD2"
+        | "second_order_SPD2"
+        | "grid_second_order_no_boustrophedonic"
+        | "second_order_no_boustrophedonic" => Ok(Grib1Packing::SecondOrder {
+            spatial_diff_order: 2,
+            boustrophedonic: false,
+        }),
+        "grid_second_order_no_SPD" | "second_order_no_SPD" => Ok(Grib1Packing::SecondOrder {
+            spatial_diff_order: 0,
+            boustrophedonic: false,
+        }),
+        "grid_second_order_SPD1" | "second_order_SPD1" => Ok(Grib1Packing::SecondOrder {
+            spatial_diff_order: 1,
+            boustrophedonic: false,
+        }),
+        "grid_second_order_SPD3" | "second_order_SPD3" => Ok(Grib1Packing::SecondOrder {
+            spatial_diff_order: 3,
+            boustrophedonic: false,
+        }),
+        "grid_second_order_boustrophedonic" | "second_order_boustrophedonic" => {
+            Ok(Grib1Packing::SecondOrder {
+                spatial_diff_order: 2,
+                boustrophedonic: true,
+            })
+        }
+        "spectral_simple" => Ok(Grib1Packing::SpectralSimple),
+        "spectral_complex" => Ok(Grib1Packing::SpectralComplex {
+            sub_trunc: None,
+            laplacian: None,
+        }),
+        other => Err(FilterError::Unsupported {
+            msg: format!("GRIB1 repack unsupported packingType '{other}'"),
+        }),
+    }
 }
 
 /// Convert a string packing name + optional `(bits_per_value, decimal_scale_factor)` into [`PackingSpec`].
@@ -5041,11 +5392,30 @@ pub fn parse_packing_spec(
             decimal_scale_factor: dec,
             spatial_diff_order: 0,
         }),
-        "grid_complex_spatial_differencing" | "complex_spatial_differencing" => {
-            Ok(PackingSpec::Complex {
+        "grid_complex_spatial_differencing"
+        | "complex_spatial_differencing"
+        | "grid_second_order"
+        | "second_order" => Ok(PackingSpec::Complex {
+            bits_per_value: bits_per_value.unwrap_or(16),
+            decimal_scale_factor: dec,
+            spatial_diff_order: 2,
+        }),
+        "grid_second_order_50001" | "second_order_50001" | "5.50001" => {
+            Ok(PackingSpec::SecondOrder {
                 bits_per_value: bits_per_value.unwrap_or(16),
                 decimal_scale_factor: dec,
                 spatial_diff_order: 2,
+                boustrophedonic: false,
+                drt: 50001,
+            })
+        }
+        "grid_second_order_50002" | "second_order_50002" | "5.50002" => {
+            Ok(PackingSpec::SecondOrder {
+                bits_per_value: bits_per_value.unwrap_or(16),
+                decimal_scale_factor: dec,
+                spatial_diff_order: 2,
+                boustrophedonic: false,
+                drt: 50002,
             })
         }
         "grid_ieee" | "ieee" => Ok(PackingSpec::Ieee {
@@ -5073,6 +5443,12 @@ pub fn parse_packing_spec(
             decimal_scale_factor: dec,
             sub_trunc: None,
             laplacian_bits: None,
+        }),
+        "spectral_ieee" | "5.50000" => Ok(PackingSpec::SpectralIeee {
+            precision: match bits_per_value {
+                Some(64) => 2,
+                _ => 1,
+            },
         }),
         "grid_simple_log_preprocessing" | "log_simple" => Ok(PackingSpec::LogSimple {
             bits_per_value: bits_per_value.unwrap_or(16),
@@ -5544,14 +5920,7 @@ pub fn inspect_grib_headers(
 
     let mut filter_expr: Option<Expr> = None;
     for clause in &opts.where_clauses {
-        let e = match clause {
-            WhereClause::Cmp { key, op, value } => Expr::Cmp {
-                key: key.clone(),
-                op: *op,
-                val: value.to_literal(),
-            },
-            WhereClause::Expr(raw) => parse_filter_expr(raw)?,
-        };
+        let e = lower_where_clause(clause)?;
         filter_expr = Some(match filter_expr {
             None => e,
             Some(prev) => Expr::And(Box::new(prev), Box::new(e)),
@@ -6027,7 +6396,7 @@ fn compare_single_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::{encode_grib2_message, Grib2EncodeSpec};
+    use crate::encode::{encode_grib1_message, encode_grib2_message, Grib2EncodeSpec};
     use crate::header::GribFile;
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -7466,5 +7835,102 @@ mod tests {
             doubled.extend_from_slice(exp);
             assert_eq!(sha256_hex(&fs::read(&p).unwrap()), sha256_hex(&doubled));
         }
+    }
+
+    #[test]
+    fn repack_spectral_ieee_and_grib1_niche_packings() {
+        let dir = TempDir::new("repack_niche");
+        let reg = Registry::global();
+
+        // 1. GRIB2 spectral_simple -> spectral_ieee (64-bit)
+        let j = 4u32;
+        let n_sh = ((j + 1) * (j + 2)) as usize;
+        let sh_vals: Vec<f64> = (0..n_sh).map(|i| 10.0 + (i as f64) * 0.25).collect();
+        let mut sh_spec = Grib2EncodeSpec::default();
+        sh_spec.grid = GridSpec::SphericalHarmonics { j, k: j, m: j };
+        let sh_msg = encode_grib2_message(
+            InputValues::F64(&sh_vals),
+            &sh_spec,
+            PackingSpec::SpectralSimple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+        let sh_src = dir.path.join("sh_simple.grib2");
+        let sh_dst = dir.path.join("sh_ieee.grib2");
+        fs::write(&sh_src, &sh_msg).unwrap();
+        let rep_sh = repack_grib_file(
+            &sh_src,
+            &sh_dst,
+            &RepackConfig {
+                packing: "spectral_ieee".to_string(),
+                bits_per_value: Some(64),
+                decimal_scale_factor: None,
+                atomic: true,
+                workers: Some(1),
+                wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+            },
+            reg,
+        )
+        .unwrap();
+        assert_eq!(rep_sh.written_messages, 1);
+        let insp_sh = inspect_grib_headers(&sh_dst, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_sh.records[0].packing_type, "spectral_ieee");
+
+        // 2. GRIB1 grid_simple -> grid_second_order_boustrophedonic -> grid_ieee (64-bit)
+        let g1_vals: Vec<f64> = (0..12).map(|i| 280.0 + (i as f64) * 0.5).collect();
+        let g1_msg = make_test_grib1_msg(130, 20240501, 0, 500, &g1_vals, 16);
+        let g1_src = dir.path.join("g1_simple.grib1");
+        let g1_so = dir.path.join("g1_so.grib1");
+        let g1_ieee = dir.path.join("g1_ieee.grib1");
+        fs::write(&g1_src, &g1_msg).unwrap();
+
+        repack_grib_file(
+            &g1_src,
+            &g1_so,
+            &RepackConfig {
+                packing: "grid_second_order_boustrophedonic".to_string(),
+                bits_per_value: Some(16),
+                decimal_scale_factor: None,
+                atomic: true,
+                workers: Some(1),
+                wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+            },
+            reg,
+        )
+        .unwrap();
+        let insp_so = inspect_grib_headers(&g1_so, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_so.records[0].packing_type, "grid_second_order");
+
+        repack_grib_file(
+            &g1_so,
+            &g1_ieee,
+            &RepackConfig {
+                packing: "grid_ieee".to_string(),
+                bits_per_value: Some(64),
+                decimal_scale_factor: None,
+                atomic: true,
+                workers: Some(1),
+                wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+            },
+            reg,
+        )
+        .unwrap();
+        let insp_ieee = inspect_grib_headers(&g1_ieee, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_ieee.records[0].packing_type, "grid_ieee");
+        let cmp = compare_grib_files(
+            &g1_so,
+            &g1_ieee,
+            &CompareConfig {
+                atol: 0.0,
+                rtol: 0.0,
+                check_metadata: false,
+                ..Default::default()
+            },
+            reg,
+        )
+        .unwrap();
+        assert!(cmp.is_equal);
     }
 }

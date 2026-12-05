@@ -78,6 +78,31 @@ class JumpInfo:
     def load(path: str) -> list[JumpInfo]: ...
     def to_dict(self) -> dict[str, Any]: ...
 
+class GribArrowArray:
+    @staticmethod
+    def from_compact(
+        values: Any,
+        validity_bitmap: NDArray[np.uint8] | None = None,
+        n_total: int | None = None,
+        fill_value: float = float("nan"),
+    ) -> GribArrowArray: ...
+    def __len__(self) -> int: ...
+    @property
+    def null_count(self) -> int: ...
+    @property
+    def dtype(self) -> str: ...
+    @property
+    def arrow_format(self) -> str: ...
+    @property
+    def data_ptr(self) -> int: ...
+    @property
+    def validity_ptr(self) -> int | None: ...
+    def __arrow_c_schema__(self) -> Any: ...
+    def __arrow_c_array__(self, requested_schema: Any = None) -> tuple[Any, Any]: ...
+    def validity_bitmap(self) -> NDArray[np.uint8] | None: ...
+    def to_numpy(self, missing_value: float = float("nan")) -> NDArray[np.float32] | NDArray[np.float64]: ...
+    def to_masked(self, fill_value: float = float("nan")) -> np.ma.MaskedArray: ...
+
 class GribIndex:
     @staticmethod
     def open(
@@ -132,6 +157,32 @@ class GribIndex:
         missing_value: float = float("nan"),
         apply_alternative_row_scan: bool = False,
     ) -> NDArray[np.float32] | NDArray[np.float64]: ...
+    def decode_one_compact(
+        self,
+        index: int,
+        dtype: str = "float32",
+        apply_alternative_row_scan: bool = False,
+    ) -> tuple[NDArray[np.float32] | NDArray[np.float64], NDArray[np.uint8] | None]: ...
+    def decode_arrow(
+        self,
+        index: int,
+        dtype: str = "float32",
+        apply_alternative_row_scan: bool = False,
+    ) -> GribArrowArray: ...
+    def decode_ranges_compact(
+        self,
+        msg_idx: int,
+        ranges: Any,
+        dtype: str = "float64",
+        apply_alternative_row_scan: bool = False,
+    ) -> tuple[NDArray[np.float32] | NDArray[np.float64], NDArray[np.uint8] | None]: ...
+    def decode_ranges_arrow(
+        self,
+        msg_idx: int,
+        ranges: Any,
+        dtype: str = "float64",
+        apply_alternative_row_scan: bool = False,
+    ) -> GribArrowArray: ...
     def decode_batch(
         self,
         indices: list[int],
@@ -169,6 +220,42 @@ class GribIndex:
         ranges: Any,
         apply_alternative_row_scan: bool = False,
     ) -> list[dict[str, Any]] | None: ...
+    def grid_hash(self, index: int) -> str: ...
+    def msg_offset(self, index: int) -> int: ...
+    def plan_polygon_ranges(
+        self,
+        msg_idx: int,
+        polygon: list[tuple[float, float]],
+        include_coords: bool = True,
+    ) -> dict[str, Any]: ...
+    def plan_bbox_ranges(
+        self,
+        msg_idx: int,
+        lat_min: float,
+        lat_max: float,
+        lon_min: float,
+        lon_max: float,
+        include_coords: bool = True,
+    ) -> dict[str, Any]: ...
+    def nearest_point(self, msg_idx: int, lat: float, lon: float) -> tuple[int, float, float]: ...
+    def decode_moving_windows(
+        self,
+        msg_indices: list[int],
+        per_msg_ranges: list[Any],
+        dtype: str = "float64",
+        missing_value: float = float("nan"),
+        apply_alternative_row_scan: bool = False,
+        expected_grid_hash: str | None = None,
+    ) -> tuple[NDArray[np.float32] | NDArray[np.float64], NDArray[np.int64]]: ...
+    def extract_polygon_values(
+        self,
+        msg_indices: list[int],
+        polygon: list[tuple[float, float]],
+        dtype: str = "float64",
+        missing_value: float = float("nan"),
+        apply_alternative_row_scan: bool | None = None,
+        expected_grid_hash: str | None = None,
+    ) -> dict[str, Any]: ...
     def grid_coordinates(self, index: int) -> dict[str, Any]: ...
     def grid_spec(self, index: int = 0) -> dict[str, Any]: ...
     def vertical_coords(
@@ -222,7 +309,7 @@ def lookup_grib2_param(
 #   "ccsds" | "grid_ccsds"
 #   "spectral_simple"
 #   "spectral_complex"
-#   "spectral_ieee"
+#   "spectral_ieee" | "5.50000"
 #   "bifourier_complex"
 #   "log_simple" | "grid_simple_log_preprocessing"
 #   "run_length" | "grid_run_length"
@@ -251,6 +338,7 @@ def encode_grib1_message(
     packing: str | None = None,
     template: bytes | None = None,
     key_overrides: dict[str, Any] | None = None,
+    precision: int = 1,
 ) -> bytes: ...
 def bundle_grib2_messages(messages: list[bytes]) -> bytes: ...
 def write_grib2_messages(
@@ -414,3 +502,13 @@ def inspect_grib_headers(
     prefer_local: bool = False,
     definitions_path: list[str] | None = None,
 ) -> list[dict[str, Any]]: ...
+def validate_grib_files(
+    inputs: Any,
+    strict: bool = False,
+    workers: int | None = None,
+) -> list[dict[str, Any]]: ...
+def validate_grib_bytes(
+    data: bytes | bytearray | memoryview,
+    label: str = "<bytes>",
+    strict: bool = False,
+) -> dict[str, Any]: ...

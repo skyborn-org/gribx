@@ -2235,7 +2235,7 @@ fn decode_via_full_fallback(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn unpack_simple_ranges(
+pub(crate) fn unpack_simple_ranges(
     packed: &[u8],
     bpv: u8,
     n_vals: usize,
@@ -2423,7 +2423,7 @@ fn unpack_simple_range_at(
     }
 }
 
-fn unpack_ieee_ranges(
+pub(crate) fn unpack_ieee_ranges(
     payload: &[u8],
     precision: u8,
     n_vals: usize,
