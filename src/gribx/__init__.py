@@ -38,6 +38,8 @@ try:
         repack_grib_file,
         resolve_metadata,
         scan_files_parallel,
+        validate_grib_bytes,
+        validate_grib_files,
         write_grib2_messages,
     )
 except ImportError:  # pragma: no cover
@@ -102,9 +104,12 @@ except ImportError:  # pragma: no cover
     repack_grib_file = _not_built
     compare_grib_files = _not_built
     inspect_grib_headers = _not_built
+    validate_grib_files = _not_built
+    validate_grib_bytes = _not_built
 
 
 from .filter import (  # noqa: E402
+    check_grib,
     compare_grib,
     filter_grib,
     filter_grib_async,
@@ -271,6 +276,7 @@ __all__ = [
     "build_virtual_references_json",
     "bundle_grib2_messages",
     "canonical_dataset_to_grib",
+    "check_grib",
     "clear_index_cache",
     "coalesce_byte_ranges",
     "coalesce_ranges",
@@ -314,6 +320,8 @@ __all__ = [
     "scan_files_parallel",
     "to_grib",
     "to_virtual_references",
+    "validate_grib_bytes",
+    "validate_grib_files",
     "vertical_coords",
     "write_grib2_messages",
 ]

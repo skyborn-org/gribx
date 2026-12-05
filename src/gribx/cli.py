@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from . import GribIndex
-from .filter import compare_grib, filter_grib, inspect_grib, repack_grib
+from .filter import check_grib, compare_grib, filter_grib, inspect_grib, repack_grib
 
 sys.dont_write_bytecode = True
 
@@ -258,6 +258,27 @@ def _cmd_repack(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_validate(args: argparse.Namespace) -> int:
+    target = args.paths[0] if len(args.paths) == 1 else args.paths
+    result = check_grib(target, strict=args.strict, workers=args.workers)
+    reports = result if isinstance(result, list) else [result]
+    all_valid = all(bool(r["valid"]) for r in reports)
+    if args.json:
+        _write_line(json.dumps(result, indent=2))
+    else:
+        for rep in reports:
+            status = "VALID" if rep["valid"] else "INVALID"
+            _write_line(
+                f"{status}: {rep['file']} (messages={rep['message_count']}, issues={len(rep['issues'])})"
+            )
+            for iss in rep["issues"]:
+                _write_line(
+                    f"  msg={iss['message_index']} offset={iss['offset']} "
+                    f"sec={iss['section']} [{iss['code']}] {iss['detail']}"
+                )
+    return 0 if all_valid else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gribx",
@@ -347,6 +368,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_repack.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
     p_repack.add_argument("--json", action="store_true", help="Emit JSON report.")
     p_repack.set_defaults(func=_cmd_repack)
+
+    # validate
+    p_val = sub.add_parser(
+        "validate",
+        help="Validate GRIB1/GRIB2 structure and optional Section 7 decode.",
+    )
+    p_val.add_argument(
+        "paths",
+        nargs="+",
+        help="Input GRIB file(s), directories, or glob patterns.",
+    )
+    p_val.add_argument(
+        "--strict",
+        action="store_true",
+        help="Also verify Section 7 payload decode.",
+    )
+    p_val.add_argument("--workers", type=int, default=None, help="Worker thread count.")
+    p_val.add_argument("--json", action="store_true", help="Emit JSON diagnostics.")
+    p_val.set_defaults(func=_cmd_validate)
 
     return parser
 
