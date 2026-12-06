@@ -317,6 +317,7 @@ where
 
     let slice = &mut out[..expected];
     if indices.len() == 1 {
+        file.prefetch_submessage_indices(indices);
         return decode_wave(indices, grids, slice);
     }
 
@@ -332,12 +333,14 @@ where
             .zip(indices.chunks(wave_rows))
             .zip(grids.chunks(wave_rows))
         {
+            file.prefetch_submessage_indices(idx_chunk);
             decode_wave(idx_chunk, grid_chunk, out_chunk)?;
             wave_subs.clear();
             wave_subs.extend(idx_chunk.iter().map(|&idx| &subs[idx]));
             file.release_submessage_pages(&wave_subs);
         }
     } else {
+        file.prefetch_submessage_indices(indices);
         decode_wave(indices, grids, slice)?;
         if total_msg_bytes > 8 * 1024 * 1024 {
             let wave_subs: Vec<&SubmessageRef> = indices.iter().map(|&idx| &subs[idx]).collect();

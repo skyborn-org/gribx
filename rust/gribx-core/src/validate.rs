@@ -1162,7 +1162,9 @@ fn validate_source<S: ByteSource>(
                     let f = File::open(path)?;
                     // SAFETY: Read-only mapping for strict payload verification.
                     let m = unsafe { Mmap::map(&f)? };
-                    #[cfg(unix)]
+                    #[cfg(target_os = "linux")]
+                    let _ = m.advise(Advice::Sequential);
+                    #[cfg(all(unix, not(target_os = "linux")))]
                     let _ = m.advise(Advice::Random);
                     Some(m)
                 } else {

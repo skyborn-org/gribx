@@ -4353,6 +4353,7 @@ impl GribIndex {
                 let ptr = SendMutPtr(arr.data());
                 py.detach(move || {
                     let _ = &ptr;
+                    file.prefetch_submessage_index(file_idx);
                     let sub = &file.submessages()[file_idx];
                     let grid = &metas[index].grid;
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, n_points) };
@@ -4370,6 +4371,7 @@ impl GribIndex {
                 let ptr = SendMutPtr(arr.data());
                 py.detach(move || {
                     let _ = &ptr;
+                    file.prefetch_submessage_index(file_idx);
                     let sub = &file.submessages()[file_idx];
                     let grid = &metas[index].grid;
                     let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, n_points) };
@@ -4620,6 +4622,7 @@ impl GribIndex {
         let file_idx = self.resolve_file_idx(index);
         let res = py
             .detach(move || {
+                file.prefetch_submessage_index(file_idx);
                 let sub = &file.submessages()[file_idx];
                 let grid = &metas[index].grid;
                 decode_submessage_compact(file.submessage_bytes(file_idx), sub, grid, opts, c_dtype)
@@ -4652,6 +4655,7 @@ impl GribIndex {
         let file_idx = self.resolve_file_idx(index);
         let res = py
             .detach(move || {
+                file.prefetch_submessage_index(file_idx);
                 let sub = &file.submessages()[file_idx];
                 let grid = &metas[index].grid;
                 decode_submessage_arrow(file.submessage_bytes(file_idx), sub, grid, opts, c_dtype)
