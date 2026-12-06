@@ -288,7 +288,7 @@ jobs:
 
           leaks = []
           for path in paths_to_scan:
-              if path.suffix == ".zst":
+              if path.suffix.lower() in {".zst", ".mp4", ".gif", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff2"}:
                   continue
               text = path.read_text(encoding="utf-8", errors="ignore")
               for lineno, line in enumerate(text.splitlines(), 1):
