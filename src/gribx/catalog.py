@@ -20,6 +20,22 @@ sys.dont_write_bytecode = True
 
 _SCHEMA_VERSION = 1
 _DEFAULT_GRIB_EXTENSIONS = frozenset({".grib", ".grib2", ".grb", ".grb2"})
+_DEFAULT_ARCHIVE_EXTENSIONS = (
+    ".grib.gz",
+    ".grib2.gz",
+    ".grb.gz",
+    ".grb2.gz",
+    ".grib.zst",
+    ".grib2.zst",
+    ".grb.zst",
+    ".grb2.zst",
+    ".tar.gz",
+    ".tgz",
+    ".tar.zst",
+    ".tzst",
+    ".zip",
+    ".tar",
+)
 _MAX_SQL_IN_EXPAND = 500
 _LEVTYPE_ALIASES: dict[str, str] = {
     "pl": "isobaricInhPa",
@@ -488,7 +504,7 @@ def _compile_key_value_sql(
             return "0 = 1"
         return _compile_choices_sql(raw_key, col, kind, cast, items, params, residuals)
 
-    if isinstance(raw_val, str) and "/" in raw_val:
+    if col != "f.file_path" and isinstance(raw_val, str) and "/" in raw_val:
         segs = [s.strip() for s in raw_val.split("/")]
         if any(not s for s in segs):
             raise ValueError(f"invalid empty segment in MARS list/range {raw_val!r} for {raw_key!r}")
@@ -604,7 +620,7 @@ def _compile_choices_sql(
 
     expanded_items: list[Any] = []
     for item in items:
-        if isinstance(item, str) and "/" in item:
+        if col != "f.file_path" and isinstance(item, str) and "/" in item:
             # Nested MARS string inside a list, e.g. ["20240101/to/20240103", "20240110"]
             sub_sql = _compile_key_value_sql(raw_key, item, params, residuals)
             if len(items) == 1:
@@ -896,13 +912,23 @@ def _normalize_patterns(pattern: str | Sequence[str] | None) -> tuple[str, ...] 
     return tuple(str(p) for p in pattern)
 
 
-def _matches_filename(name: str, patterns: tuple[str, ...] | None) -> bool:
+def _matches_filename(
+    name: str,
+    patterns: tuple[str, ...] | None,
+    *,
+    include_archives: bool = True,
+) -> bool:
     if name.startswith("."):
         return False
     if patterns is not None:
         return any(fnmatch.fnmatch(name, pat) for pat in patterns)
-    _, ext = os.path.splitext(name)
-    return ext.lower() in _DEFAULT_GRIB_EXTENSIONS
+    low = name.lower()
+    _, ext = os.path.splitext(low)
+    if ext in _DEFAULT_GRIB_EXTENSIONS:
+        return True
+    if include_archives and any(low.endswith(suf) for suf in _DEFAULT_ARCHIVE_EXTENSIONS):
+        return True
+    return False
 
 
 def _discover_grib_files(
@@ -913,6 +939,7 @@ def _discover_grib_files(
     follow_symlinks: bool = False,
     exclude_paths: frozenset[str] = frozenset(),
     allow_missing_explicit: bool = False,
+    include_archives: bool = True,
 ) -> list[str]:
     patterns = _normalize_patterns(pattern)
     raw_items = [os.fspath(paths)] if isinstance(paths, (str, os.PathLike)) else [os.fspath(p) for p in paths]
@@ -932,7 +959,7 @@ def _discover_grib_files(
                 for root, dirs, files in os.walk(raw, followlinks=follow_symlinks):
                     dirs[:] = sorted(d for d in dirs if not d.startswith("."))
                     for fname in files:
-                        if _matches_filename(fname, patterns):
+                        if _matches_filename(fname, patterns, include_archives=include_archives):
                             ap = os.path.abspath(os.path.join(root, fname))
                             if ap not in exclude_paths:
                                 discovered.add(ap)
@@ -940,7 +967,7 @@ def _discover_grib_files(
                 with os.scandir(raw) as it:
                     for entry in it:
                         if entry.is_file(follow_symlinks=follow_symlinks) and _matches_filename(
-                            entry.name, patterns
+                            entry.name, patterns, include_archives=include_archives
                         ):
                             ap = os.path.abspath(entry.path)
                             if ap not in exclude_paths:
@@ -1040,6 +1067,62 @@ def _row_tuple_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
         "totalNumber": total_number,
         "jump_info_json": jump_info_json,
     }
+
+
+def _coerce_step_atom(val: Any) -> Any:
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit() or (s.startswith("-") and s[1:].isdigit()):
+            return int(s)
+    return val
+
+
+def _catalog_row_to_field_meta(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Convert a SQLite catalog row dict into a ``Field.metadata()`` dict."""
+    meta: dict[str, Any] = {
+        "edition": row["edition"],
+        "editionNumber": row["edition"],
+        "centre": row["centre"],
+        "paramId": row["paramId"],
+        "shortName": row["shortName"],
+        "name": row["name"],
+        "units": row["units"],
+        "cfVarName": row["cfVarName"],
+        "dataDate": row["dataDate"],
+        "dataTime": row["dataTime"],
+        "validityDate": row["validityDate"],
+        "validityTime": row["validityTime"],
+        "stepType": row["stepType"],
+        "stepUnits": row["stepUnits"],
+        "startStep": _coerce_step_atom(row["startStep"]),
+        "endStep": _coerce_step_atom(row["endStep"]),
+        "step": row["step"],
+        "typeOfLevel": row["typeOfLevel"],
+        "levtype": row["levtype"],
+        "level": row["level"],
+        "dataType": row["dataType"],
+        "gridType": row["gridType"],
+        "md5GridSection": row["md5GridSection"],
+        "packingType": row["packingType"],
+        "bitsPerValue": row["bitsPerValue"],
+        "numberOfPoints": row["numberOfPoints"],
+        "subIndex": row["subIndex"],
+        "msgOffset": row["msgOffset"],
+        "msgLen": row["msgLen"],
+        "file_path": row["file_path"],
+        "msg_index": row["msg_index"],
+    }
+    if row["Ni"] is not None:
+        meta["Ni"] = row["Ni"]
+    if row["Nj"] is not None:
+        meta["Nj"] = row["Nj"]
+    if row["number"] is not None:
+        meta["number"] = row["number"]
+    if row["totalNumber"] is not None:
+        meta["totalNumber"] = row["totalNumber"]
+    if row["jump_info_json"] is not None:
+        meta["jump_info_json"] = row["jump_info_json"]
+    return meta
 
 
 class GribCatalog:
@@ -1188,6 +1271,7 @@ class GribCatalog:
         skip_corrupted: bool = False,
         definitions_path: Sequence[str] | None = None,
         follow_symlinks: bool = False,
+        include_archives: bool = True,
     ) -> GribCatalog:
         """Build (or incrementally rebuild) a persistent catalog from ``paths``."""
         if db_path is None:
@@ -1208,6 +1292,7 @@ class GribCatalog:
                 skip_corrupted=skip_corrupted,
                 definitions_path=definitions_path,
                 follow_symlinks=follow_symlinks,
+                include_archives=include_archives,
                 _allow_missing_explicit=False,
             )
         except Exception:
@@ -1240,6 +1325,7 @@ class GribCatalog:
         skip_corrupted: bool = False,
         definitions_path: Sequence[str] | None = None,
         follow_symlinks: bool = False,
+        include_archives: bool | None = None,
         _allow_missing_explicit: bool = True,
     ) -> dict[str, int]:
         """Incrementally update catalog entries using ``(file_path, mtime_ns, file_size)``."""
@@ -1262,6 +1348,9 @@ class GribCatalog:
         use_jump_info = prev_ji if include_jump_info is None else bool(include_jump_info)
         upgrade_jump_info = use_jump_info and not prev_ji
 
+        prev_archives = self._get_meta("include_archives", "1") == "1"
+        use_archives = prev_archives if include_archives is None else bool(include_archives)
+
         discovered = _discover_grib_files(
             resolved_inputs,
             recursive=recursive,
@@ -1269,6 +1358,7 @@ class GribCatalog:
             follow_symlinks=follow_symlinks,
             exclude_paths=self._exclude_db_paths(),
             allow_missing_explicit=_allow_missing_explicit,
+            include_archives=use_archives,
         )
         discovered_set = set(discovered)
 
@@ -1337,6 +1427,7 @@ class GribCatalog:
                     messages_added += len(rows)
 
             self._set_meta("include_jump_info", "1" if use_jump_info else "0")
+            self._set_meta("include_archives", "1" if use_archives else "0")
             self._set_meta("updated_at_ns", str(now_ns))
             if isinstance(resolved_inputs, list):
                 self._set_meta("root_paths", json.dumps(resolved_inputs))
@@ -1527,78 +1618,52 @@ class GribCatalog:
         skip_corrupted: bool = False,
         **filters: Any,
     ) -> Any:
-        """Query the catalog via SQL pushdown and return a lazy ``FieldList``."""
-        from . import _gribx_rs
+        """Query the catalog via SQL pushdown and return a truly lazy ``FieldList`` (zero file I/O)."""
         from ._defs import defs_list_or_none
         from .fieldlist import FieldList, _SourceRef
 
-        where_sql, params, residuals = self._build_where_sql(where, filter_by_keys, filters)
-        order_sql = _normalize_order_by(order_by)
-        if not residuals:
-            sql = (
-                "SELECT f.file_path, m.msg_offset, m.msg_len, m.sub_index "
-                "FROM messages AS m JOIN files AS f ON m.file_id = f.file_id "
-                f"{where_sql} {order_sql}"
-            ).strip()
-            if limit is not None:
-                lim = int(limit)
-                if lim < 0:
-                    raise ValueError(f"limit must be non-negative, got {limit}")
-                sql += " LIMIT ?"
-                params.append(lim)
-            matched_rows = [
-                (str(fp), int(off), int(mlen), int(sub))
-                for fp, off, mlen, sub in self._conn.execute(sql, params).fetchall()
-            ]
-        else:
-            dict_rows = self.query_rows(
-                where,
-                filter_by_keys=filter_by_keys,
-                order_by=order_by,
-                limit=limit,
-                **filters,
-            )
-            matched_rows = [
-                (str(r["file_path"]), int(r["msgOffset"]), int(r["msgLen"]), int(r["subIndex"]))
-                for r in dict_rows
-            ]
-
-        if not matched_rows:
+        dict_rows = self.query_rows(
+            where,
+            filter_by_keys=filter_by_keys,
+            order_by=order_by,
+            limit=limit,
+            **filters,
+        )
+        if not dict_rows:
             return FieldList()
 
-        grouped: dict[str, list[tuple[int, int, int]]] = {}
-        file_order: list[str] = []
-        row_slots: list[tuple[int, int]] = []
-        file_slot_map: dict[str, int] = {}
+        defs_list = defs_list_or_none(definitions_path)
+        defs_tuple = tuple(defs_list) if defs_list is not None else None
+        catalog_opts = (bool(prefer_local), defs_tuple, bool(read_pv), bool(skip_corrupted))
 
-        for fp, off, mlen, sub in matched_rows:
+        slots_by_file: dict[str, list[tuple[int, int, int]]] = {}
+        metas_by_file: dict[str, list[dict[str, Any]]] = {}
+        file_order: list[str] = []
+        file_slot_map: dict[str, int] = {}
+        entries: list[tuple[int, int]] = []
+
+        for row in dict_rows:
+            fp = str(row["file_path"])
             fslot = file_slot_map.get(fp)
             if fslot is None:
                 fslot = len(file_order)
                 file_slot_map[fp] = fslot
                 file_order.append(fp)
-                grouped[fp] = []
-            req_idx = len(grouped[fp])
-            grouped[fp].append((off, mlen, sub))
-            row_slots.append((fslot, req_idx))
-
-        file_requests = [(fp, grouped[fp]) for fp in file_order]
-        defs_list = defs_list_or_none(definitions_path)
-        opened = _gribx_rs.open_catalog_sources(
-            file_requests,
-            prefer_local=prefer_local,
-            definitions_path=defs_list,
-            read_pv=read_pv,
-            skip_corrupted=skip_corrupted,
-        )
+                slots_by_file[fp] = []
+                metas_by_file[fp] = []
+            local_slot = len(slots_by_file[fp])
+            slots_by_file[fp].append((int(row["msgOffset"]), int(row["msgLen"]), int(row["subIndex"])))
+            metas_by_file[fp].append(_catalog_row_to_field_meta(row))
+            entries.append((fslot, local_slot))
 
         sources = [
-            _SourceRef(idx, fp, path=None)
-            for fp, (idx, _) in zip(file_order, opened)
-        ]
-        entries = [
-            (fslot, opened[fslot][1][req_idx])
-            for fslot, req_idx in row_slots
+            _SourceRef.from_catalog(
+                fp,
+                slots_by_file[fp],
+                metas_by_file[fp],
+                catalog_opts=catalog_opts,
+            )
+            for fp in file_order
         ]
         return FieldList._from_parts(sources, entries)
 

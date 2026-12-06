@@ -189,50 +189,61 @@ fn open_one_sliced_source(
     read_pv: bool,
     skip_corrupted: bool,
 ) -> Result<(GribIndex, Vec<usize>), HeaderError> {
-    let mut unique_spans: Vec<(u64, usize)> = Vec::new();
-    let mut span_seen: HashMap<(u64, usize), usize> = HashMap::new();
-    for &(off, len, _) in requests {
-        let len_usize = usize::try_from(len).map_err(|_| HeaderError::Io {
-            path: path.display().to_string(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "message length exceeds addressable memory",
-            ),
-        })?;
-        let key = (off, len_usize);
-        if !span_seen.contains_key(&key) {
-            span_seen.insert(key, unique_spans.len());
-            unique_spans.push(key);
+    let (gf, loc_to_file_idx) = if gribx_core::archive::is_container_path(path) {
+        let gf = GribFile::open_with_options(path, skip_corrupted)?;
+        let mut map: HashMap<(u64, u32), usize> = HashMap::with_capacity(gf.submessages().len());
+        for (file_idx, sub) in gf.submessages().iter().enumerate() {
+            let logical = gf.logical_msg_offset(file_idx) as u64;
+            map.insert((logical, sub.sub_index), file_idx);
         }
-    }
+        (gf, map)
+    } else {
+        let mut unique_spans: Vec<(u64, usize)> = Vec::new();
+        let mut span_seen: HashMap<(u64, usize), usize> = HashMap::new();
+        for &(off, len, _) in requests {
+            let len_usize = usize::try_from(len).map_err(|_| HeaderError::Io {
+                path: path.display().to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "message length exceeds addressable memory",
+                ),
+            })?;
+            let key = (off, len_usize);
+            if !span_seen.contains_key(&key) {
+                span_seen.insert(key, unique_spans.len());
+                unique_spans.push(key);
+            }
+        }
 
-    let raw_chunks = read_file_byte_spans(path, &unique_spans).map_err(|e| HeaderError::Io {
-        path: path.display().to_string(),
-        source: std::io::Error::other(e.to_string()),
-    })?;
+        let raw_chunks =
+            read_file_byte_spans(path, &unique_spans).map_err(|e| HeaderError::Io {
+                path: path.display().to_string(),
+                source: std::io::Error::other(e.to_string()),
+            })?;
 
-    let mut chunk_starts: Vec<u64> = Vec::with_capacity(unique_spans.len());
-    let mut cur_start: u64 = 0;
-    let mut shared_chunks: Vec<Arc<dyn SharedBytes>> = Vec::with_capacity(raw_chunks.len());
-    for chunk in raw_chunks {
-        chunk_starts.push(cur_start);
-        cur_start = cur_start.saturating_add(chunk.len() as u64);
-        shared_chunks.push(Arc::new(OwnedChunkBytes(chunk)));
-    }
+        let mut chunk_starts: Vec<u64> = Vec::with_capacity(unique_spans.len());
+        let mut cur_start: u64 = 0;
+        let mut shared_chunks: Vec<Arc<dyn SharedBytes>> = Vec::with_capacity(raw_chunks.len());
+        for chunk in raw_chunks {
+            chunk_starts.push(cur_start);
+            cur_start = cur_start.saturating_add(chunk.len() as u64);
+            shared_chunks.push(Arc::new(OwnedChunkBytes(chunk)));
+        }
 
-    let gf = GribFile::from_chunks_with_options(shared_chunks, skip_corrupted);
+        let gf = GribFile::from_chunks_with_options(shared_chunks, skip_corrupted);
+        let mut map: HashMap<(u64, u32), usize> = HashMap::with_capacity(gf.submessages().len());
+        for (file_idx, sub) in gf.submessages().iter().enumerate() {
+            let logical = gf.logical_msg_offset(file_idx) as u64;
+            let chunk_idx = chunk_starts
+                .partition_point(|&start| start <= logical)
+                .saturating_sub(1);
+            let orig_offset = unique_spans[chunk_idx].0;
+            map.insert((orig_offset, sub.sub_index), file_idx);
+        }
+        (gf, map)
+    };
+
     let mut all_metas = gf.resolve_all_meta(reg, prefer_local, read_pv);
-
-    let mut loc_to_file_idx: HashMap<(u64, u32), usize> =
-        HashMap::with_capacity(gf.submessages().len());
-    for (file_idx, sub) in gf.submessages().iter().enumerate() {
-        let logical = gf.logical_msg_offset(file_idx) as u64;
-        let chunk_idx = chunk_starts
-            .partition_point(|&start| start <= logical)
-            .saturating_sub(1);
-        let orig_offset = unique_spans[chunk_idx].0;
-        loc_to_file_idx.insert((orig_offset, sub.sub_index), file_idx);
-    }
 
     let mut kept_file_indices: Vec<usize> = Vec::with_capacity(requests.len());
     let mut kept_metas: Vec<SubmessageMeta> = Vec::with_capacity(requests.len());
@@ -305,8 +316,147 @@ fn open_catalog_sources(
     Ok(results)
 }
 
+enum CatalogRangeSource {
+    File(File),
+    Container {
+        gf: GribFile,
+        target_idx: usize,
+        local_offset: u64,
+    },
+}
+
+impl CatalogRangeSource {
+    fn open(path: &Path, msg_offset: u64, sub_index: u32) -> PyResult<Self> {
+        if gribx_core::archive::is_container_path(path) {
+            let gf = GribFile::open_with_options(path, false)
+                .map_err(|e| PyIOError::new_err(e.to_string()))?;
+            let target_idx = gf
+                .submessages()
+                .iter()
+                .enumerate()
+                .find(|(i, sub)| {
+                    gf.logical_msg_offset(*i) as u64 == msg_offset && sub.sub_index == sub_index
+                })
+                .map(|(i, _)| i)
+                .ok_or_else(|| {
+                    PyIOError::new_err(format!(
+                        "catalog entry (offset={msg_offset}, sub_index={sub_index}) not found in '{}'; catalog may be stale",
+                        path.display()
+                    ))
+                })?;
+            let local_offset = gf.submessages()[target_idx].msg_offset as u64;
+            return Ok(Self::Container {
+                gf,
+                target_idx,
+                local_offset,
+            });
+        }
+        let file = File::open(path)
+            .map_err(|e| PyIOError::new_err(format!("failed to open '{}': {e}", path.display())))?;
+        Ok(Self::File(file))
+    }
+
+    fn decode(
+        &self,
+        msg_offset: u64,
+        sub_index: u32,
+        opts: DecodeOptions,
+        parsed_ji: Option<&JumpInfo>,
+        range_specs: &[gribx_core::RangeSpec],
+        out: &mut OutputSlice<'_>,
+    ) -> Result<gribx_core::JumpStats, gribx_core::DecodeError> {
+        match self {
+            Self::File(file) => jump_decode_from_source(
+                file,
+                msg_offset,
+                sub_index,
+                opts,
+                parsed_ji,
+                range_specs,
+                out,
+            ),
+            Self::Container {
+                gf,
+                target_idx,
+                local_offset,
+            } => jump_decode_from_source(
+                gf.submessage_bytes(*target_idx),
+                *local_offset,
+                sub_index,
+                opts,
+                parsed_ji,
+                range_specs,
+                out,
+            ),
+        }
+    }
+}
+
+fn empty_jump_stats() -> PyJumpStats {
+    PyJumpStats {
+        bytes_read: 0,
+        message_bytes: 0,
+        ranges_before: 0,
+        ranges_after: 0,
+        strategy: "empty".to_string(),
+    }
+}
+
+trait OutputElement: numpy::Element {
+    fn wrap_slice(slice: &mut [Self]) -> OutputSlice<'_>;
+}
+
+impl OutputElement for f32 {
+    #[inline]
+    fn wrap_slice(slice: &mut [Self]) -> OutputSlice<'_> {
+        OutputSlice::F32(slice)
+    }
+}
+
+impl OutputElement for f64 {
+    #[inline]
+    fn wrap_slice(slice: &mut [Self]) -> OutputSlice<'_> {
+        OutputSlice::F64(slice)
+    }
+}
+
+fn decode_typed_ranges<'py, T: OutputElement>(
+    py: Python<'py>,
+    total_pts: usize,
+    source: CatalogRangeSource,
+    msg_offset: u64,
+    sub_index: u32,
+    opts: DecodeOptions,
+    parsed_ji: Option<JumpInfo>,
+    range_specs: Vec<gribx_core::RangeSpec>,
+) -> PyResult<(Bound<'py, PyAny>, PyJumpStats)> {
+    if total_pts == 0 {
+        let arr = PyArray1::<T>::zeros(py, 0, false).into_any();
+        return Ok((arr, empty_jump_stats()));
+    }
+    let arr = unsafe { PyArray1::<T>::new(py, total_pts, false) };
+    let ptr = SendMutPtr(arr.data());
+    let stats = py
+        .detach(move || {
+            let _ = &ptr;
+            let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
+            let mut os = T::wrap_slice(out_slice);
+            source.decode(
+                msg_offset,
+                sub_index,
+                opts,
+                parsed_ji.as_ref(),
+                &range_specs,
+                &mut os,
+            )
+        })
+        .map_err(|e| decode_err_to_py(py, e))?;
+    Ok((arr.into_any(), PyJumpStats::from(stats)))
+}
+
 /// Directly partial-decode flat grid ranges from `path` at `(msg_offset, sub_index)` using
-/// positioned `File` reads and an optional persisted [`JumpInfo`] JSON string.
+/// positioned `File` reads (or transparent archive container extraction) and an optional
+/// persisted [`JumpInfo`] JSON string.
 #[pyfunction]
 #[pyo3(signature = (path, msg_offset, sub_index, ranges, jump_info_json=None, dtype="float32", missing_value=f64::NAN, apply_alternative_row_scan=false))]
 #[allow(clippy::too_many_arguments)]
@@ -334,74 +484,29 @@ fn decode_catalog_ranges<'py>(
         missing_value,
         apply_alternative_row_scan,
     };
-    let file = File::open(&path)
-        .map_err(|e| PyIOError::new_err(format!("failed to open '{}': {e}", path.display())))?;
+    let source = CatalogRangeSource::open(&path, msg_offset, sub_index)?;
 
     match dtype {
-        "float32" | "f32" => {
-            if total_pts == 0 {
-                let arr = PyArray1::<f32>::zeros(py, 0, false).into_any();
-                let stats = PyJumpStats {
-                    bytes_read: 0,
-                    message_bytes: 0,
-                    ranges_before: 0,
-                    ranges_after: 0,
-                    strategy: "empty".to_string(),
-                };
-                return Ok((arr, stats));
-            }
-            let arr = unsafe { PyArray1::<f32>::new(py, total_pts, false) };
-            let ptr = SendMutPtr(arr.data());
-            let stats = py
-                .detach(move || {
-                    let _ = &ptr;
-                    let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
-                    let mut os = OutputSlice::F32(out_slice);
-                    jump_decode_from_source(
-                        &file,
-                        msg_offset,
-                        sub_index,
-                        opts,
-                        parsed_ji.as_ref(),
-                        &range_specs,
-                        &mut os,
-                    )
-                })
-                .map_err(|e| decode_err_to_py(py, e))?;
-            Ok((arr.into_any(), PyJumpStats::from(stats)))
-        }
-        "float64" | "f64" => {
-            if total_pts == 0 {
-                let arr = PyArray1::<f64>::zeros(py, 0, false).into_any();
-                let stats = PyJumpStats {
-                    bytes_read: 0,
-                    message_bytes: 0,
-                    ranges_before: 0,
-                    ranges_after: 0,
-                    strategy: "empty".to_string(),
-                };
-                return Ok((arr, stats));
-            }
-            let arr = unsafe { PyArray1::<f64>::new(py, total_pts, false) };
-            let ptr = SendMutPtr(arr.data());
-            let stats = py
-                .detach(move || {
-                    let _ = &ptr;
-                    let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, total_pts) };
-                    let mut os = OutputSlice::F64(out_slice);
-                    jump_decode_from_source(
-                        &file,
-                        msg_offset,
-                        sub_index,
-                        opts,
-                        parsed_ji.as_ref(),
-                        &range_specs,
-                        &mut os,
-                    )
-                })
-                .map_err(|e| decode_err_to_py(py, e))?;
-            Ok((arr.into_any(), PyJumpStats::from(stats)))
-        }
+        "float32" | "f32" => decode_typed_ranges::<f32>(
+            py,
+            total_pts,
+            source,
+            msg_offset,
+            sub_index,
+            opts,
+            parsed_ji,
+            range_specs,
+        ),
+        "float64" | "f64" => decode_typed_ranges::<f64>(
+            py,
+            total_pts,
+            source,
+            msg_offset,
+            sub_index,
+            opts,
+            parsed_ji,
+            range_specs,
+        ),
         other => Err(PyValueError::new_err(format!(
             "unsupported dtype '{other}', expected 'float32' or 'float64'"
         ))),
