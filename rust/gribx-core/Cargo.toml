@@ -10,6 +10,9 @@ description = "Pure-Rust zero-copy GRIB1/GRIB2 scanner, header probe, and decodi
 [dependencies]
 gribx-registry = { workspace = true }
 thiserror = { workspace = true }
+zstd = { workspace = true }
+flate2 = { workspace = true }
+crc32fast = { workspace = true }
 memmap2 = { workspace = true }
 md-5 = { workspace = true }
 rayon = { workspace = true }

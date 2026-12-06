@@ -1,6 +1,7 @@
 //! Pure-Rust zero-copy GRIB1/GRIB2 scanner, 73-key metadata extractor,
 //! Gaussian/latlon grid coordinate generators, and bit-exact data decoders.
 
+pub mod archive;
 pub mod bitstream;
 pub mod decode;
 pub mod encode;

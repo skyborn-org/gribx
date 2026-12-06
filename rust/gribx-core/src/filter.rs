@@ -33,7 +33,7 @@ use crate::error::{DecodeError, EncodeError, HeaderError};
 use crate::grid::{read_grib1_pv, GridInfo};
 use crate::header::{
     extract_submessage_meta, matches_filter_scalar, scan_bytes, EvalVal as HeaderEvalVal,
-    FilterMetaCache, FilterScalarValue, SectionSpan, SubmessageRef,
+    FilterMetaCache, FilterScalarValue, GribFile, SectionSpan, SubmessageRef,
 };
 
 /// Default per-worker reusable I/O buffer size (1 MiB) for pass-through `pread` writing.
@@ -226,6 +226,114 @@ pub struct ScanResult {
     pub skipped_offsets: Vec<(u32, u64)>,
 }
 
+fn scan_grib_file_filter_headers(
+    gf: &GribFile,
+    src_file_idx: u32,
+    reg: &Registry,
+    prefer_local_concepts: bool,
+    interner: &mut KeyInterner,
+) -> (Vec<ScannedMessage>, Vec<u64>) {
+    let subs = gf.submessages();
+    let mut out = Vec::with_capacity(subs.len());
+    let mut meta_cache = FilterMetaCache::new();
+    for (i, sub) in subs.iter().enumerate() {
+        let data = gf.submessage_bytes(i);
+        let keys = if sub.edition == 1 {
+            build_grib1_filter_keys(
+                data,
+                sub,
+                reg,
+                prefer_local_concepts,
+                interner,
+                &mut meta_cache,
+            )
+        } else {
+            build_grib2_filter_keys(
+                data,
+                sub,
+                reg,
+                prefer_local_concepts,
+                interner,
+                &mut meta_cache,
+            )
+        };
+        out.push(ScannedMessage {
+            src_file_idx,
+            msg_index: i,
+            msg_offset: gf.logical_msg_offset(i) as u64,
+            msg_len: sub.msg_len as u64,
+            sub_index: sub.sub_index,
+            is_multifield: false,
+            keys,
+        });
+    }
+    let mut start = 0usize;
+    while start < out.len() {
+        let off = out[start].msg_offset;
+        let mut end = start + 1;
+        while end < out.len() && out[end].msg_offset == off && out[end].sub_index > 0 {
+            end += 1;
+        }
+        if end - start > 1 && subs[start].edition == 2 {
+            for m in &mut out[start..end] {
+                m.is_multifield = true;
+            }
+        }
+        start = end;
+    }
+    let skipped = gf.skipped_offsets().iter().map(|&o| o as u64).collect();
+    (out, skipped)
+}
+
+enum FilterSrc {
+    File(File),
+    Grib(GribFile),
+}
+
+impl FilterSrc {
+    fn open(path: &Path) -> Result<Self, FilterError> {
+        let file = File::open(path).map_err(|e| io_err(path, e))?;
+        let mut head4 = [0u8; 4];
+        let n4 = read_up_to_at(&file, &mut head4, 0).map_err(|e| io_err(path, e))?;
+        if n4 >= 4 && &head4 == b"GRIB" {
+            return Ok(Self::File(file));
+        }
+        let mut head512 = [0u8; 512];
+        head512[..n4].copy_from_slice(&head4[..n4]);
+        let n_rest = if n4 == 4 {
+            read_up_to_at(&file, &mut head512[4..], 4).map_err(|e| io_err(path, e))?
+        } else {
+            0
+        };
+        let total = n4 + n_rest;
+        if crate::archive::detect_container_kind_from_prefix(&head512[..total]).is_some() {
+            drop(file);
+            let gf = GribFile::open(path)?;
+            return Ok(Self::Grib(gf));
+        }
+        Ok(Self::File(file))
+    }
+
+    fn read_exact_at(&self, dst: &mut [u8], offset: u64) -> std::io::Result<()> {
+        match self {
+            Self::File(f) => read_exact_at(f, dst, offset),
+            Self::Grib(gf) => {
+                let off = usize::try_from(offset).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow")
+                })?;
+                if gf.read_logical_range(off, dst) {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF reading archive stream",
+                    ))
+                }
+            }
+        }
+    }
+}
+
 /// Seek-based file scanner that reads only Section 0..=4 (plus the ~20-byte Section 5 header)
 /// and seeks straight past Section 6/7 payloads to `msg_offset + msg_len`.
 ///
@@ -240,6 +348,34 @@ pub fn scan_file_filter_headers(
 ) -> Result<(Vec<ScannedMessage>, Vec<u64>), FilterError> {
     let mut file = File::open(path).map_err(|e| io_err(path, e))?;
     let file_len = file.metadata().map_err(|e| io_err(path, e))?.len();
+    if file_len == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let mut head4 = [0u8; 4];
+    let n4 = read_up_to_at(&file, &mut head4, 0).map_err(|e| io_err(path, e))?;
+    if n4 < 4 || &head4 != b"GRIB" {
+        let mut head512 = [0u8; 512];
+        head512[..n4].copy_from_slice(&head4[..n4]);
+        let n_rest = if n4 == 4 {
+            read_up_to_at(&file, &mut head512[4..], 4).map_err(|e| io_err(path, e))?
+        } else {
+            0
+        };
+        let total = n4 + n_rest;
+        if crate::archive::detect_container_kind_from_prefix(&head512[..total]).is_some() {
+            drop(file);
+            let gf = GribFile::open_with_options(path, skip_corrupted)?;
+            return Ok(scan_grib_file_filter_headers(
+                &gf,
+                src_file_idx,
+                reg,
+                prefer_local_concepts,
+                interner,
+            ));
+        }
+    }
+
     if file_len < 8 {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -3899,6 +4035,7 @@ pub fn filter_grib_files(
         && config.packing.is_none()
         && config.bits_per_value.is_none()
         && config.decimal_scale_factor.is_none()
+        && !crate::archive::is_container_path(&inputs[0])
     {
         return run_single_pass_streaming_passthrough(
             &inputs[0],
@@ -3968,7 +4105,7 @@ pub fn filter_grib_files(
 
     let mut src_files = Vec::with_capacity(inputs.len());
     for p in inputs {
-        src_files.push(File::open(p).map_err(|e| io_err(p, e))?);
+        src_files.push(FilterSrc::open(p)?);
     }
 
     let mut passthrough_groups: Vec<(PathBuf, Vec<MessageWriteJob>)> = Vec::new();
@@ -4102,7 +4239,7 @@ pub fn repack_grib_files(
 
     let mut src_files = Vec::with_capacity(inputs.len());
     for p in inputs {
-        src_files.push(File::open(p).map_err(|e| io_err(p, e))?);
+        src_files.push(FilterSrc::open(p)?);
     }
 
     let groups = vec![(output.to_path_buf(), jobs)];
@@ -4836,7 +4973,7 @@ fn run_single_pass_streaming_passthrough(
 
 /// Zero-decode parallel `pread` writer: each Rayon worker owns one reusable 2 MiB buffer.
 fn run_passthrough_pread_writers(
-    src_files: &[File],
+    src_files: &[FilterSrc],
     groups: &[(PathBuf, Vec<MessageWriteJob>)],
     atomic: bool,
     workers: Option<usize>,
@@ -4870,7 +5007,7 @@ fn run_passthrough_pread_writers(
                     let mut cur_off = start_off;
                     while rem > 0 {
                         let chunk = (rem.min(buf.len() as u64)) as usize;
-                        read_exact_at(src, &mut buf[..chunk], cur_off)
+                        src.read_exact_at(&mut buf[..chunk], cur_off)
                             .map_err(|e| io_err(err_path, e))?;
                         writer
                             .write_all(&buf[..chunk])
@@ -4927,7 +5064,7 @@ fn run_passthrough_pread_writers(
 
 /// Bounded-wavefront (`<= 48 MiB`) parallel mutating filter & repack writer.
 fn run_mutating_wavefront_writers(
-    src_files: &[File],
+    src_files: &[FilterSrc],
     groups: &[(PathBuf, Vec<MessageWriteJob>)],
     reg: &Registry,
     atomic: bool,
@@ -5023,16 +5160,17 @@ fn estimate_mutating_job_mem(job: &MessageWriteJob) -> usize {
 }
 
 fn process_mutating_job(
-    src_files: &[File],
+    src_files: &[FilterSrc],
     job: &MessageWriteJob,
     reg: &Registry,
 ) -> Result<Vec<u8>, FilterError> {
     let mut raw = vec![0u8; job.msg_len as usize];
     let src = &src_files[job.src_file_idx as usize];
-    read_exact_at(src, &mut raw, job.msg_offset).map_err(|e| FilterError::Io {
-        path: format!("src_file_{}", job.src_file_idx),
-        source: e,
-    })?;
+    src.read_exact_at(&mut raw, job.msg_offset)
+        .map_err(|e| FilterError::Io {
+            path: format!("src_file_{}", job.src_file_idx),
+            source: e,
+        })?;
 
     let subs = scan_bytes(&raw);
     let sub = subs
@@ -6103,8 +6241,8 @@ pub fn compare_grib_files(
     let right_count = r_msgs.len();
     let compared_count = left_count.min(right_count);
 
-    let l_file = File::open(left).map_err(|e| io_err(left, e))?;
-    let r_file = File::open(right).map_err(|e| io_err(right, e))?;
+    let l_file = FilterSrc::open(left)?;
+    let r_file = FilterSrc::open(right)?;
 
     let mut global_max_abs = 0.0_f64;
     let mut global_max_rel = 0.0_f64;
@@ -6200,8 +6338,8 @@ pub fn compare_grib_files(
 #[allow(clippy::too_many_arguments)]
 fn compare_single_message(
     msg_index: usize,
-    l_file: &File,
-    r_file: &File,
+    l_file: &FilterSrc,
+    r_file: &FilterSrc,
     left_path: &Path,
     right_path: &Path,
     lm: &ScannedMessage,
@@ -6292,9 +6430,13 @@ fn compare_single_message(
 
     if config.check_values && lk.number_of_points == rk.number_of_points {
         let mut l_raw = vec![0u8; lm.msg_len as usize];
-        read_exact_at(l_file, &mut l_raw, lm.msg_offset).map_err(|e| io_err(left_path, e))?;
+        l_file
+            .read_exact_at(&mut l_raw, lm.msg_offset)
+            .map_err(|e| io_err(left_path, e))?;
         let mut r_raw = vec![0u8; rm.msg_len as usize];
-        read_exact_at(r_file, &mut r_raw, rm.msg_offset).map_err(|e| io_err(right_path, e))?;
+        r_file
+            .read_exact_at(&mut r_raw, rm.msg_offset)
+            .map_err(|e| io_err(right_path, e))?;
 
         let l_subs = scan_bytes(&l_raw);
         let r_subs = scan_bytes(&r_raw);
