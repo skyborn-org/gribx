@@ -56,7 +56,10 @@ pub use template::{
     is_supported_template_override_key, TemplateHints, TemplateOverrides, TemplatePacking,
     SUPPORTED_TEMPLATE_OVERRIDE_KEYS,
 };
-pub use writer::{Grib1StreamJob, GribStreamWriter, TemplateFile, TemplateSubmessageInfo};
+pub use writer::{
+    CompressedWriter, CountingWriter, Grib1StreamJob, GribStreamWriter, OutputCompression,
+    TemplateFile, TemplateSubmessageInfo,
+};
 
 use crate::error::EncodeError;
 
@@ -382,6 +385,36 @@ pub fn encode_and_write_grib2_wavefront<W: Write + Send>(
 ) -> Result<usize, EncodeError> {
     let waves = plan_wavefront_ranges_by(jobs, wavefront_bytes, estimate_job_output_bytes);
     write_wavefronts(jobs, waves, writer, path_for_err, encode_grib2_batch)
+}
+
+/// Encode `jobs` in bounded parallel wavefronts, stream directly into `writer`, and invoke
+/// `on_wave(wave_msg_count, writer)` on the caller thread after each flushed wavefront.
+pub fn encode_and_write_grib2_wavefront_with_progress<W: Write>(
+    jobs: &[EncodeJob<'_>],
+    writer: &mut W,
+    wavefront_bytes: usize,
+    path_for_err: &str,
+    on_wave: &mut dyn FnMut(usize, &W) -> Result<(), EncodeError>,
+) -> Result<usize, EncodeError> {
+    let waves = plan_wavefront_ranges_by(jobs, wavefront_bytes, estimate_job_output_bytes);
+    let mut written = 0usize;
+    for wave in waves {
+        let slice = &jobs[wave];
+        let encoded = encode_grib2_batch(slice)?;
+        for msg in &encoded {
+            writer.write_all(msg).map_err(|source| EncodeError::Io {
+                path: path_for_err.to_string(),
+                source,
+            })?;
+            written += msg.len();
+        }
+        writer.flush().map_err(|source| EncodeError::Io {
+            path: path_for_err.to_string(),
+            source,
+        })?;
+        on_wave(slice.len(), writer)?;
+    }
+    Ok(written)
 }
 
 /// Encode `jobs` in bounded parallel wavefronts, stream directly into `writer`, and capture

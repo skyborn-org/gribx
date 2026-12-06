@@ -25,9 +25,10 @@ use crate::encode::{
     append_spectral_complex_sections_5_6_7, append_spectral_ieee_sections_5_6_7,
     append_spectral_simple_sections_5_6_7, build_section0, encode_from_template,
     encode_grib1_from_template, encode_grib1_message_with_packing, encode_signed1, encode_signed4,
-    encode_surface_level, Grib1EncodeSpec, Grib1Packing, Grib1TemplateOverrides,
-    Grib1TemplatePacking, GridSpec, InputValues, PackingSpec, DEFAULT_CCSDS_BLOCK_SIZE,
-    DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
+    encode_surface_level, CompressedWriter, Grib1EncodeSpec, Grib1Packing, Grib1TemplateOverrides,
+    Grib1TemplatePacking, GridSpec, InputValues, OutputCompression, PackingSpec,
+    DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
+    DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 use crate::error::{DecodeError, EncodeError, HeaderError};
 use crate::grid::{read_grib1_pv, GridInfo};
@@ -35,6 +36,7 @@ use crate::header::{
     extract_submessage_meta, matches_filter_scalar, scan_bytes, EvalVal as HeaderEvalVal,
     FilterMetaCache, FilterScalarValue, GribFile, SectionSpan, SubmessageRef,
 };
+use crate::progress::{ProgressMode, ProgressReporter, WriteProgress};
 
 /// Default per-worker reusable I/O buffer size (1 MiB) for pass-through `pread` writing.
 const PASSTHROUGH_BUF_BYTES: usize = 1024 * 1024;
@@ -1368,6 +1370,8 @@ pub struct FilterConfig {
     pub atomic: bool,
     pub workers: Option<usize>,
     pub append: bool,
+    pub compression: Option<String>,
+    pub compression_level: Option<i32>,
 }
 
 impl Default for FilterConfig {
@@ -1382,6 +1386,8 @@ impl Default for FilterConfig {
             atomic: true,
             workers: None,
             append: false,
+            compression: None,
+            compression_level: None,
         }
     }
 }
@@ -4005,6 +4011,128 @@ pub struct FilterReport {
     pub used_switch_fast_path: bool,
 }
 
+/// Progress output target for [`filter_grib_files_with_progress`] and
+/// [`repack_grib_files_with_progress`].
+pub enum ProgressTarget<'a> {
+    /// Pure-Rust, zero-GIL stderr progress bar (adapts cleanly to TTY/line/worker contexts).
+    Stderr {
+        label: &'static str,
+        mode: ProgressMode,
+        is_child_worker: bool,
+        target_name: Option<String>,
+    },
+    /// Caller-thread callback invoked at wavefront/batch/streaming boundaries.
+    Callback(&'a mut dyn FnMut(WriteProgress) -> Result<(), FilterError>),
+}
+
+enum ProgressDriver<'a> {
+    None,
+    Stderr(ProgressReporter),
+    Callback {
+        cb: &'a mut dyn FnMut(WriteProgress) -> Result<(), FilterError>,
+        start: std::time::Instant,
+        total_messages: Option<usize>,
+    },
+}
+
+impl<'a> ProgressDriver<'a> {
+    fn new(
+        target: Option<ProgressTarget<'a>>,
+        compression_name: &'static str,
+        total_messages: Option<usize>,
+    ) -> Self {
+        match target {
+            None => Self::None,
+            Some(ProgressTarget::Stderr {
+                label,
+                mode,
+                is_child_worker,
+                target_name,
+            }) => {
+                let rep = ProgressReporter::for_stderr(
+                    label,
+                    compression_name,
+                    total_messages,
+                    target_name,
+                    mode,
+                    is_child_worker,
+                );
+                if rep.is_enabled() {
+                    Self::Stderr(rep)
+                } else {
+                    Self::None
+                }
+            }
+            Some(ProgressTarget::Callback(cb)) => Self::Callback {
+                cb,
+                start: std::time::Instant::now(),
+                total_messages,
+            },
+        }
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    fn update(
+        &mut self,
+        messages_done: usize,
+        raw_bytes: u64,
+        compressed_bytes: u64,
+    ) -> Result<(), FilterError> {
+        match self {
+            Self::None => Ok(()),
+            Self::Stderr(rep) => {
+                rep.update(messages_done, raw_bytes, compressed_bytes);
+                Ok(())
+            }
+            Self::Callback {
+                cb,
+                start,
+                total_messages,
+            } => cb(WriteProgress {
+                messages_done,
+                messages_total: *total_messages,
+                raw_bytes,
+                compressed_bytes,
+                elapsed_s: start.elapsed().as_secs_f64(),
+                done: false,
+            }),
+        }
+    }
+
+    #[inline]
+    fn finish(
+        &mut self,
+        messages_done: usize,
+        raw_bytes: u64,
+        compressed_bytes: u64,
+    ) -> Result<(), FilterError> {
+        match self {
+            Self::None => Ok(()),
+            Self::Stderr(rep) => {
+                rep.finish(messages_done, raw_bytes, compressed_bytes);
+                Ok(())
+            }
+            Self::Callback {
+                cb,
+                start,
+                total_messages,
+            } => cb(WriteProgress {
+                messages_done,
+                messages_total: Some(total_messages.unwrap_or(messages_done)),
+                raw_bytes,
+                compressed_bytes,
+                elapsed_s: start.elapsed().as_secs_f64(),
+                done: true,
+            }),
+        }
+    }
+}
+
 /// Filter a single GRIB1/GRIB2 file using optional `ecCodes grib_filter` rules and/or [`FilterConfig`].
 pub fn filter_grib_file(
     input: &Path,
@@ -4022,11 +4150,27 @@ pub fn filter_grib_files(
     config: &FilterConfig,
     reg: &Registry,
 ) -> Result<FilterReport, FilterError> {
+    filter_grib_files_with_progress(inputs, rules_source, config, reg, None)
+}
+
+/// Filter one or more GRIB1/GRIB2 files with optional [`ProgressTarget`].
+pub fn filter_grib_files_with_progress(
+    inputs: &[PathBuf],
+    rules_source: Option<&str>,
+    config: &FilterConfig,
+    reg: &Registry,
+    progress: Option<ProgressTarget<'_>>,
+) -> Result<FilterReport, FilterError> {
     if inputs.is_empty() {
         return Err(FilterError::InvalidConfig {
             msg: "at least one input GRIB path is required".to_string(),
         });
     }
+    OutputCompression::validate_mode(
+        config.compression.as_deref(),
+        config.compression_level,
+        config.output_template.as_deref().map(Path::new),
+    )?;
 
     let mut early_interner = KeyInterner::new();
     let early_compiled = compile_filter_config(config, rules_source, &mut early_interner, reg)?;
@@ -4043,6 +4187,7 @@ pub fn filter_grib_files(
             config,
             &mut early_interner,
             reg,
+            progress,
         );
     }
 
@@ -4120,35 +4265,67 @@ pub fn filter_grib_files(
         }
     }
 
+    let comp_name = if let Some(first_dest) = dest_order.first() {
+        OutputCompression::resolve(
+            config.compression.as_deref(),
+            config.compression_level,
+            first_dest,
+        )?
+        .name()
+    } else {
+        "none"
+    };
+    let mut driver = ProgressDriver::new(progress, comp_name, Some(written_messages));
     let used_passthrough = !passthrough_groups.is_empty();
-    let mut bytes_written = 0u64;
+    let mut done_msgs = 0usize;
+    let mut done_raw = 0u64;
+    let mut done_comp = 0u64;
 
     if !passthrough_groups.is_empty() {
-        bytes_written += run_passthrough_pread_writers(
+        let (raw_b, comp_b, msgs_b) = run_passthrough_pread_writers(
             &src_files,
             &passthrough_groups,
             config.atomic,
             config.workers,
+            config.compression.as_deref(),
+            config.compression_level,
+            &mut driver,
+            done_msgs,
+            done_raw,
+            done_comp,
         )?;
+        done_raw += raw_b;
+        done_comp += comp_b;
+        done_msgs += msgs_b;
     }
 
     if !mutating_groups.is_empty() {
-        bytes_written += run_mutating_wavefront_writers(
+        let (raw_b, comp_b, _msgs_b) = run_mutating_wavefront_writers(
             &src_files,
             &mutating_groups,
             reg,
             config.atomic,
             config.workers,
             DEFAULT_WRITE_WAVEFRONT_BYTES,
+            config.compression.as_deref(),
+            config.compression_level,
+            &mut driver,
+            done_msgs,
+            done_raw,
+            done_comp,
         )?;
+        done_raw += raw_b;
+        done_comp += comp_b;
     }
+
+    driver.finish(written_messages, done_raw, done_comp)?;
 
     Ok(FilterReport {
         total_messages,
         matched_messages,
         written_messages,
         skipped_messages,
-        bytes_written,
+        bytes_written: done_raw,
         output_files: dest_order,
         printed,
         used_passthrough,
@@ -4165,6 +4342,8 @@ pub struct RepackConfig {
     pub atomic: bool,
     pub workers: Option<usize>,
     pub wavefront_bytes: usize,
+    pub compression: Option<String>,
+    pub compression_level: Option<i32>,
 }
 
 impl Default for RepackConfig {
@@ -4176,6 +4355,8 @@ impl Default for RepackConfig {
             atomic: true,
             workers: None,
             wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+            compression: None,
+            compression_level: None,
         }
     }
 }
@@ -4197,11 +4378,27 @@ pub fn repack_grib_files(
     config: &RepackConfig,
     reg: &Registry,
 ) -> Result<FilterReport, FilterError> {
+    repack_grib_files_with_progress(inputs, output, config, reg, None)
+}
+
+/// Repack one or more GRIB files into `output` with optional [`ProgressTarget`].
+pub fn repack_grib_files_with_progress(
+    inputs: &[PathBuf],
+    output: &Path,
+    config: &RepackConfig,
+    reg: &Registry,
+    progress: Option<ProgressTarget<'_>>,
+) -> Result<FilterReport, FilterError> {
     if inputs.is_empty() {
         return Err(FilterError::InvalidConfig {
             msg: "at least one input GRIB path is required".to_string(),
         });
     }
+    let out_comp = OutputCompression::resolve(
+        config.compression.as_deref(),
+        config.compression_level,
+        output,
+    )?;
 
     // Validate packing spec early (accept both GRIB2 and GRIB1 packing names).
     if parse_packing_spec(
@@ -4248,14 +4445,22 @@ pub fn repack_grib_files(
     } else {
         config.wavefront_bytes
     };
-    let bytes_written = run_mutating_wavefront_writers(
+    let mut driver = ProgressDriver::new(progress, out_comp.name(), Some(total_messages));
+    let (bytes_written, comp_written, _) = run_mutating_wavefront_writers(
         &src_files,
         &groups,
         reg,
         config.atomic,
         config.workers,
         wavefront,
+        config.compression.as_deref(),
+        config.compression_level,
+        &mut driver,
+        0,
+        0,
+        0,
     )?;
+    driver.finish(total_messages, bytes_written, comp_written)?;
 
     Ok(FilterReport {
         total_messages,
@@ -4389,19 +4594,20 @@ fn open_output_writer(
     dest: &Path,
     atomic: bool,
     append: bool,
-) -> Result<(BufWriter<File>, Option<PathBuf>), FilterError> {
+    compression: OutputCompression,
+) -> Result<(CompressedWriter, Option<PathBuf>), FilterError> {
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
         }
     }
-    if append {
+    let (file, tmp_path) = if append {
         let f = OpenOptions::new()
             .create(true)
             .append(true)
             .open(dest)
             .map_err(|e| io_err(dest, e))?;
-        Ok((BufWriter::with_capacity(WRITER_BUF_BYTES, f), None))
+        (f, None)
     } else if atomic {
         let tmp_name = format!(
             "{}.tmp.{}",
@@ -4410,31 +4616,47 @@ fn open_output_writer(
         );
         let tmp_path = dest.with_file_name(tmp_name);
         let f = File::create(&tmp_path).map_err(|e| io_err(&tmp_path, e))?;
-        Ok((
-            BufWriter::with_capacity(WRITER_BUF_BYTES, f),
-            Some(tmp_path),
-        ))
+        (f, Some(tmp_path))
     } else {
         let f = File::create(dest).map_err(|e| io_err(dest, e))?;
-        Ok((BufWriter::with_capacity(WRITER_BUF_BYTES, f), None))
-    }
+        (f, None)
+    };
+    let buf_writer = BufWriter::with_capacity(WRITER_BUF_BYTES, file);
+    let writer = match CompressedWriter::new(buf_writer, compression) {
+        Ok(w) => w,
+        Err(e) => {
+            let err_path = tmp_path.as_deref().unwrap_or(dest);
+            if let Some(ref tmp) = tmp_path {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(io_err(err_path, e));
+        }
+    };
+    Ok((writer, tmp_path))
 }
 
 fn finish_output_writer(
-    mut writer: BufWriter<File>,
+    writer: CompressedWriter,
     tmp_path: Option<&Path>,
     dest: &Path,
-) -> Result<(), FilterError> {
+) -> Result<(u64, u64), FilterError> {
     let path_for_err = tmp_path.unwrap_or(dest);
-    writer.flush().map_err(|e| io_err(path_for_err, e))?;
-    drop(writer);
+    let (raw_b, comp_b) = match writer.finish() {
+        Ok((_, raw_b, comp_b)) => (raw_b, comp_b),
+        Err(e) => {
+            if let Some(tmp) = tmp_path {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(io_err(path_for_err, e));
+        }
+    };
     if let Some(tmp) = tmp_path {
         if let Err(e) = fs::rename(tmp, dest) {
             let _ = fs::remove_file(tmp);
             return Err(io_err(dest, e));
         }
     }
-    Ok(())
+    Ok((raw_b, comp_b))
 }
 
 /// Sequential 4 MiB buffered GRIB1/GRIB2 stream reader (zero `mmap`, zero `pread` seeks).
@@ -4677,6 +4899,7 @@ struct DestWriterState {
     dest: PathBuf,
     tmp_path: Option<PathBuf>,
     append: bool,
+    compression: OutputCompression,
     created_tmp: bool,
     opened_once: bool,
 }
@@ -4690,7 +4913,7 @@ impl DestWriterState {
 
 struct OpenWriterSlot {
     dest_idx: usize,
-    writer: BufWriter<File>,
+    writer: CompressedWriter,
     last_used: u64,
 }
 
@@ -4698,24 +4921,45 @@ struct OpenWriterSlot {
 /// `append` semantics across arbitrary numbers of output destinations.
 struct StreamingWriterCache {
     atomic: bool,
+    compression: Option<String>,
+    compression_level: Option<i32>,
     dests: Vec<DestWriterState>,
     open: Vec<OpenWriterSlot>,
     tick: u64,
+    closed_raw_bytes: u64,
+    closed_compressed_bytes: u64,
     committed: bool,
 }
 
 impl StreamingWriterCache {
-    fn new(atomic: bool) -> Self {
+    fn new(atomic: bool, compression: Option<String>, compression_level: Option<i32>) -> Self {
         Self {
             atomic,
+            compression,
+            compression_level,
             dests: Vec::new(),
             open: Vec::with_capacity(MAX_OPEN_WRITERS),
             tick: 0,
+            closed_raw_bytes: 0,
+            closed_compressed_bytes: 0,
             committed: false,
         }
     }
 
-    fn register_dest(&mut self, dest: PathBuf, append: bool) -> usize {
+    #[inline]
+    fn totals(&self) -> (u64, u64) {
+        let mut raw = self.closed_raw_bytes;
+        let mut comp = self.closed_compressed_bytes;
+        for slot in &self.open {
+            raw += slot.writer.raw_bytes_written();
+            comp += slot.writer.compressed_bytes_written();
+        }
+        (raw, comp)
+    }
+
+    fn register_dest(&mut self, dest: PathBuf, append: bool) -> Result<usize, FilterError> {
+        let compression =
+            OutputCompression::resolve(self.compression.as_deref(), self.compression_level, &dest)?;
         let idx = self.dests.len();
         let tmp_path = if self.atomic && !append {
             let tmp_name = format!(
@@ -4731,10 +4975,11 @@ impl StreamingWriterCache {
             dest,
             tmp_path,
             append,
+            compression,
             created_tmp: false,
             opened_once: false,
         });
-        idx
+        Ok(idx)
     }
 
     fn write_all(&mut self, dest_idx: usize, payload: &[u8]) -> Result<(), FilterError> {
@@ -4760,10 +5005,11 @@ impl StreamingWriterCache {
                 .min_by_key(|(_, slot)| slot.last_used)
                 .map(|(i, _)| i)
                 .expect("non-empty open writer cache");
-            let mut victim = self.open.swap_remove(evict_pos);
+            let victim = self.open.swap_remove(evict_pos);
             let err_path = self.dests[victim.dest_idx].active_path();
-            victim.writer.flush().map_err(|e| io_err(err_path, e))?;
-            drop(victim);
+            let (_, raw_b, comp_b) = victim.writer.finish().map_err(|e| io_err(err_path, e))?;
+            self.closed_raw_bytes += raw_b;
+            self.closed_compressed_bytes += comp_b;
         }
 
         let state = &mut self.dests[dest_idx];
@@ -4804,19 +5050,25 @@ impl StreamingWriterCache {
         };
         state.opened_once = true;
 
+        let buf_w = BufWriter::with_capacity(STREAM_WRITER_BUF_BYTES, file);
+        let writer = CompressedWriter::new(buf_w, state.compression)
+            .map_err(|e| io_err(state.active_path(), e))?;
+
         self.tick += 1;
         self.open.push(OpenWriterSlot {
             dest_idx,
-            writer: BufWriter::with_capacity(STREAM_WRITER_BUF_BYTES, file),
+            writer,
             last_used: self.tick,
         });
         Ok(self.open.len() - 1)
     }
 
-    fn finish_all(mut self) -> Result<(), FilterError> {
-        for mut slot in self.open.drain(..) {
+    fn finish_all(mut self) -> Result<(u64, u64), FilterError> {
+        for slot in self.open.drain(..) {
             let err_path = self.dests[slot.dest_idx].active_path();
-            slot.writer.flush().map_err(|e| io_err(err_path, e))?;
+            let (_, raw_b, comp_b) = slot.writer.finish().map_err(|e| io_err(err_path, e))?;
+            self.closed_raw_bytes += raw_b;
+            self.closed_compressed_bytes += comp_b;
         }
         for state in &mut self.dests {
             if state.created_tmp {
@@ -4827,7 +5079,7 @@ impl StreamingWriterCache {
             }
         }
         self.committed = true;
-        Ok(())
+        Ok((self.closed_raw_bytes, self.closed_compressed_bytes))
     }
 }
 
@@ -4853,9 +5105,36 @@ fn run_single_pass_streaming_passthrough(
     config: &FilterConfig,
     interner: &mut KeyInterner,
     reg: &Registry,
+    progress: Option<ProgressTarget<'_>>,
 ) -> Result<FilterReport, FilterError> {
     let file = File::open(input).map_err(|e| io_err(input, e))?;
     let file_len = file.metadata().map_err(|e| io_err(input, e))?.len();
+
+    let comp_hint = config
+        .output_template
+        .as_deref()
+        .and_then(|t| {
+            OutputCompression::resolve(
+                config.compression.as_deref(),
+                config.compression_level,
+                Path::new(t),
+            )
+            .ok()
+        })
+        .or_else(|| {
+            match config
+                .compression
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("gzip") => Some(OutputCompression::Gzip(None)),
+                Some("zstd") => Some(OutputCompression::Zstd(None)),
+                _ => None,
+            }
+        })
+        .unwrap_or(OutputCompression::None);
+    let mut driver = ProgressDriver::new(progress, comp_hint.name(), None);
 
     let mut dest_order: Vec<PathBuf> = Vec::new();
     let mut dest_map: HashMap<PathBuf, usize> = HashMap::new();
@@ -4865,12 +5144,18 @@ fn run_single_pass_streaming_passthrough(
     let mut written_messages = 0usize;
     let mut skipped_messages = 0usize;
     let mut bytes_written = 0u64;
+    let mut final_raw = 0u64;
+    let mut final_comp = 0u64;
 
     if file_len >= 8 {
         let mut reader = SeqGribReader::new(file, file_len);
         let mut meta_cache = FilterMetaCache::new();
         let mut msg_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
-        let mut writers = StreamingWriterCache::new(config.atomic);
+        let mut writers = StreamingWriterCache::new(
+            config.atomic,
+            config.compression.clone(),
+            config.compression_level,
+        );
 
         while let Some(msg_len) = reader
             .read_next_message(&mut msg_buf)
@@ -4946,17 +5231,25 @@ fn run_single_pass_streaming_passthrough(
                             let idx = dest_order.len();
                             dest_order.push(dest.clone());
                             dest_map.insert(dest.clone(), idx);
-                            writers.register_dest(dest, job.append)
+                            writers.register_dest(dest, job.append)?
                         };
                         writers.write_all(dest_idx, payload)?;
                         bytes_written += payload.len() as u64;
+                        if driver.is_active() {
+                            let (raw_t, comp_t) = writers.totals();
+                            driver.update(written_messages, raw_t, comp_t)?;
+                        }
                     }
                 }
             }
         }
 
-        writers.finish_all()?;
+        let (raw_b, comp_b) = writers.finish_all()?;
+        final_raw = raw_b;
+        final_comp = comp_b;
     }
+
+    driver.finish(written_messages, final_raw, final_comp)?;
 
     Ok(FilterReport {
         total_messages,
@@ -4972,74 +5265,94 @@ fn run_single_pass_streaming_passthrough(
 }
 
 /// Zero-decode parallel `pread` writer: each Rayon worker owns one reusable 2 MiB buffer.
+#[allow(clippy::too_many_arguments)]
 fn run_passthrough_pread_writers(
     src_files: &[FilterSrc],
     groups: &[(PathBuf, Vec<MessageWriteJob>)],
     atomic: bool,
     workers: Option<usize>,
-) -> Result<u64, FilterError> {
+    compression: Option<&str>,
+    compression_level: Option<i32>,
+    driver: &mut ProgressDriver<'_>,
+    base_msgs: usize,
+    base_raw: u64,
+    base_comp: u64,
+) -> Result<(u64, u64, usize), FilterError> {
     let n_workers = effective_workers(workers).min(groups.len().max(1));
 
-    let write_one_group =
-        |buf: &mut Vec<u8>, dest: &Path, jobs: &[MessageWriteJob]| -> Result<u64, FilterError> {
-            let append = jobs.first().is_some_and(|j| j.append);
-            let (mut writer, tmp_path) = open_output_writer(dest, atomic, append)?;
-            let err_path = tmp_path.as_deref().unwrap_or(dest);
-            let mut written = 0u64;
+    let write_one_group = |buf: &mut Vec<u8>,
+                           dest: &Path,
+                           jobs: &[MessageWriteJob]|
+     -> Result<(u64, u64, usize), FilterError> {
+        let append = jobs.first().is_some_and(|j| j.append);
+        let comp = OutputCompression::resolve(compression, compression_level, dest)?;
+        let (mut writer, tmp_path) = open_output_writer(dest, atomic, append, comp)?;
+        let err_path = tmp_path.as_deref().unwrap_or(dest);
 
-            let res: Result<(), FilterError> = (|| {
-                let mut i = 0usize;
-                while i < jobs.len() {
-                    let src_idx = jobs[i].src_file_idx;
-                    let start_off = jobs[i].msg_offset;
-                    let mut total_len = jobs[i].msg_len;
-                    let mut j = i + 1;
-                    while j < jobs.len()
-                        && jobs[j].src_file_idx == src_idx
-                        && jobs[j].msg_offset == start_off + total_len
-                    {
-                        total_len += jobs[j].msg_len;
-                        j += 1;
-                    }
-
-                    let src = &src_files[src_idx as usize];
-                    let mut rem = total_len;
-                    let mut cur_off = start_off;
-                    while rem > 0 {
-                        let chunk = (rem.min(buf.len() as u64)) as usize;
-                        src.read_exact_at(&mut buf[..chunk], cur_off)
-                            .map_err(|e| io_err(err_path, e))?;
-                        writer
-                            .write_all(&buf[..chunk])
-                            .map_err(|e| io_err(err_path, e))?;
-                        cur_off += chunk as u64;
-                        rem -= chunk as u64;
-                        written += chunk as u64;
-                    }
-                    i = j;
+        let res: Result<(), FilterError> = (|| {
+            let mut i = 0usize;
+            while i < jobs.len() {
+                let src_idx = jobs[i].src_file_idx;
+                let start_off = jobs[i].msg_offset;
+                let mut total_len = jobs[i].msg_len;
+                let mut j = i + 1;
+                while j < jobs.len()
+                    && jobs[j].src_file_idx == src_idx
+                    && jobs[j].msg_offset == start_off + total_len
+                {
+                    total_len += jobs[j].msg_len;
+                    j += 1;
                 }
-                Ok(())
-            })();
 
-            if let Err(e) = res {
-                drop(writer);
-                if let Some(ref tmp) = tmp_path {
-                    let _ = fs::remove_file(tmp);
+                let src = &src_files[src_idx as usize];
+                let mut rem = total_len;
+                let mut cur_off = start_off;
+                while rem > 0 {
+                    let chunk = (rem.min(buf.len() as u64)) as usize;
+                    src.read_exact_at(&mut buf[..chunk], cur_off)
+                        .map_err(|e| io_err(err_path, e))?;
+                    writer
+                        .write_all(&buf[..chunk])
+                        .map_err(|e| io_err(err_path, e))?;
+                    cur_off += chunk as u64;
+                    rem -= chunk as u64;
                 }
-                return Err(e);
+                i = j;
             }
+            Ok(())
+        })();
 
-            finish_output_writer(writer, tmp_path.as_deref(), dest)?;
-            Ok(written)
-        };
-
-    if n_workers <= 1 || groups.len() <= 1 {
-        let mut buf = vec![0u8; PASSTHROUGH_BUF_BYTES];
-        let mut total = 0u64;
-        for (dest, jobs) in groups {
-            total += write_one_group(&mut buf, dest, jobs)?;
+        if let Err(e) = res {
+            drop(writer);
+            if let Some(ref tmp) = tmp_path {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(e);
         }
-        return Ok(total);
+
+        let (raw_b, comp_b) = finish_output_writer(writer, tmp_path.as_deref(), dest)?;
+        Ok((raw_b, comp_b, jobs.len()))
+    };
+
+    if n_workers <= 1 || groups.len() <= 1 || driver.is_active() {
+        let mut buf = vec![0u8; PASSTHROUGH_BUF_BYTES];
+        let mut total_raw = 0u64;
+        let mut total_comp = 0u64;
+        let mut total_msgs = 0usize;
+        for (dest, jobs) in groups {
+            let (r, c, m) = write_one_group(&mut buf, dest, jobs)?;
+            total_raw += r;
+            total_comp += c;
+            total_msgs += m;
+            if driver.is_active() {
+                driver.update(
+                    base_msgs + total_msgs,
+                    base_raw + total_raw,
+                    base_comp + total_comp,
+                )?;
+            }
+        }
+        return Ok((total_raw, total_comp, total_msgs));
     }
 
     let pool = rayon::ThreadPoolBuilder::new()
@@ -5056,13 +5369,19 @@ fn run_passthrough_pread_writers(
                 || vec![0u8; PASSTHROUGH_BUF_BYTES],
                 |buf, (dest, jobs)| write_one_group(buf, dest, jobs),
             )
-            .collect::<Result<Vec<u64>, FilterError>>()
+            .collect::<Result<Vec<(u64, u64, usize)>, FilterError>>()
     })?;
-
-    Ok(counts.into_iter().sum())
+    let (mut total_raw, mut total_comp, mut total_msgs) = (0u64, 0u64, 0usize);
+    for (r, c, m) in counts {
+        total_raw += r;
+        total_comp += c;
+        total_msgs += m;
+    }
+    Ok((total_raw, total_comp, total_msgs))
 }
 
 /// Bounded-wavefront (`<= 48 MiB`) parallel mutating filter & repack writer.
+#[allow(clippy::too_many_arguments)]
 fn run_mutating_wavefront_writers(
     src_files: &[FilterSrc],
     groups: &[(PathBuf, Vec<MessageWriteJob>)],
@@ -5070,7 +5389,13 @@ fn run_mutating_wavefront_writers(
     atomic: bool,
     workers: Option<usize>,
     wavefront_bytes: usize,
-) -> Result<u64, FilterError> {
+    compression: Option<&str>,
+    compression_level: Option<i32>,
+    driver: &mut ProgressDriver<'_>,
+    base_msgs: usize,
+    base_raw: u64,
+    base_comp: u64,
+) -> Result<(u64, u64, usize), FilterError> {
     let n_workers = effective_workers(workers);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(n_workers)
@@ -5085,14 +5410,16 @@ fn run_mutating_wavefront_writers(
         wavefront_bytes
     };
 
-    let mut total_written = 0u64;
+    let mut total_raw = 0u64;
+    let mut total_comp = 0u64;
+    let mut total_msgs = 0usize;
     for (dest, jobs) in groups {
         let append = jobs.first().is_some_and(|j| j.append);
-        let (mut writer, tmp_path) = open_output_writer(dest, atomic, append)?;
+        let comp = OutputCompression::resolve(compression, compression_level, dest)?;
+        let (mut writer, tmp_path) = open_output_writer(dest, atomic, append, comp)?;
         let err_path = tmp_path.as_deref().unwrap_or(dest);
 
-        let res: Result<u64, FilterError> = (|| {
-            let mut written = 0u64;
+        let res: Result<(), FilterError> = (|| {
             let mut start = 0usize;
             while start < jobs.len() {
                 let mut end = start;
@@ -5125,19 +5452,27 @@ fn run_mutating_wavefront_writers(
                     writer
                         .write_all(msg_bytes)
                         .map_err(|e| io_err(err_path, e))?;
-                    written += msg_bytes.len() as u64;
                 }
                 writer.flush().map_err(|e| io_err(err_path, e))?;
+                if driver.is_active() {
+                    driver.update(
+                        base_msgs + total_msgs + end,
+                        base_raw + total_raw + writer.raw_bytes_written(),
+                        base_comp + total_comp + writer.compressed_bytes_written(),
+                    )?;
+                }
                 drop(encoded_batch);
                 start = end;
             }
-            Ok(written)
+            Ok(())
         })();
 
         match res {
-            Ok(w) => {
-                finish_output_writer(writer, tmp_path.as_deref(), dest)?;
-                total_written += w;
+            Ok(()) => {
+                let (r, c) = finish_output_writer(writer, tmp_path.as_deref(), dest)?;
+                total_raw += r;
+                total_comp += c;
+                total_msgs += jobs.len();
             }
             Err(e) => {
                 drop(writer);
@@ -5149,7 +5484,7 @@ fn run_mutating_wavefront_writers(
         }
     }
 
-    Ok(total_written)
+    Ok((total_raw, total_comp, total_msgs))
 }
 
 #[inline]
@@ -7057,6 +7392,7 @@ mod tests {
             atomic: true,
             workers: Some(2),
             wavefront_bytes: 1024, // force multiple bounded wavefronts
+            ..Default::default()
         };
         let r_rep = repack_grib_file(&src_path, &repacked_path, &r_cfg, reg).unwrap();
         assert_eq!(r_rep.written_messages, 2);
@@ -8012,6 +8348,7 @@ mod tests {
                 atomic: true,
                 workers: Some(1),
                 wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+                ..Default::default()
             },
             reg,
         )
@@ -8038,6 +8375,7 @@ mod tests {
                 atomic: true,
                 workers: Some(1),
                 wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+                ..Default::default()
             },
             reg,
         )
@@ -8055,6 +8393,7 @@ mod tests {
                 atomic: true,
                 workers: Some(1),
                 wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+                ..Default::default()
             },
             reg,
         )

@@ -9,8 +9,8 @@ import math
 import os
 import sys
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -1523,6 +1523,9 @@ def to_grib(
     strict: bool = True,
     append: bool = False,
     variables: Sequence[str] | None = None,
+    compression: str = "auto",
+    compression_level: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
 ) -> list[JumpInfo] | None:
     """Write an ``xarray.Dataset`` or ``xarray.DataArray`` to a GRIB1 or GRIB2 file."""
     ds = _as_dataset(dataset)
@@ -1625,6 +1628,9 @@ def to_grib(
             edition=(resolved_edition if ctrl["edition_explicit"] else None),
             key_overrides=clean_key_overrides,
             return_jump_info=want_jump_info,
+            compression=compression,
+            compression_level=compression_level,
+            progress=progress,
         )
         if want_jump_info:
             _, jump_infos = res
@@ -1655,7 +1661,12 @@ def to_grib(
             )
         )
 
-    write_kwargs: dict[str, Any] = {"mode": norm_mode}
+    write_kwargs: dict[str, Any] = {
+        "mode": norm_mode,
+        "compression": compression,
+        "compression_level": compression_level,
+        "progress": progress,
+    }
     if defs_list is not None:
         write_kwargs["definitions_path"] = defs_list
     if bundle_submessages:
@@ -1704,6 +1715,9 @@ class GribWriter:
         collect_jump_info: bool = False,
         jump_info_path: str | os.PathLike[str] | None = None,
         no_warn: bool = False,
+        compression: str = "auto",
+        compression_level: int | None = None,
+        progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
     ) -> None:
         if _RustGribWriter is None:
             raise RuntimeError("gribx._gribx_rs extension is not built")
@@ -1757,7 +1771,22 @@ class GribWriter:
             template_bytes=template_bytes,
             definitions_path=self._definitions_path,
             collect_jump_info=self._collect_jump_info,
+            compression=compression,
+            compression_level=compression_level,
+            progress=progress,
         )
+
+    @property
+    def compression(self) -> str:
+        return str(self._rs.compression)
+
+    @property
+    def raw_bytes_written(self) -> int:
+        return int(self._rs.raw_bytes_written)
+
+    @property
+    def compressed_bytes_written(self) -> int:
+        return int(self._rs.compressed_bytes_written)
 
     @property
     def path(self) -> str:

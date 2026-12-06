@@ -347,6 +347,9 @@ def _cmd_copy(args: argparse.Namespace) -> int:
         edition=args.edition,
         append=args.append,
         workers=args.workers,
+        compression=args.compression,
+        compression_level=args.compression_level,
+        progress=_resolve_cli_progress(args),
     )
     if args.json:
         _write_line(json.dumps(rep, indent=2))
@@ -394,6 +397,9 @@ def _cmd_filter(args: argparse.Namespace) -> int:
         edition=args.edition,
         append=args.append,
         workers=args.workers,
+        compression=args.compression,
+        compression_level=args.compression_level,
+        progress=_resolve_cli_progress(args),
     )
     for line in rep.get("printed", []):
         _write_line(line)
@@ -442,6 +448,9 @@ def _cmd_repack(args: argparse.Namespace) -> int:
         edition=args.edition,
         set_keys=args.set or None,
         workers=args.workers,
+        compression=args.compression,
+        compression_level=args.compression_level,
+        progress=_resolve_cli_progress(args),
     )
     if args.json:
         _write_line(json.dumps(rep, indent=2))
@@ -621,16 +630,28 @@ def _cmd_set(args: argparse.Namespace) -> int:
     else:
         matched_set = set(range(len(idx)))
 
+    from .writer import GribWriter
+
+    target = Path(output_path)
+    parent = target.parent if str(target.parent) else Path(".")
+    parent.mkdir(parents=True, exist_ok=True)
+
     modified_count = 0
     written_count = 0
     bytes_written = 0
-    with _atomic_open_binary(output_path) as out_fh:
+    with GribWriter(
+        target,
+        atomic=True,
+        compression=args.compression,
+        compression_level=args.compression_level,
+        progress=_resolve_cli_progress(args),
+    ) as writer:
         for msg_idx in range(len(idx)):
             if msg_idx not in matched_set:
                 if args.strict:
                     continue
                 raw_msg = idx.raw_message_bytes(msg_idx)
-                out_fh.write(raw_msg)
+                writer.write_message(raw_msg)
                 bytes_written += len(raw_msg)
                 written_count += 1
                 continue
@@ -660,7 +681,7 @@ def _cmd_set(args: argparse.Namespace) -> int:
                 )
             else:
                 raise ValueError(f"unsupported GRIB edition {edition}")
-            out_fh.write(encoded)
+            writer.write_message(encoded)
             bytes_written += len(encoded)
             modified_count += 1
             written_count += 1
@@ -1165,6 +1186,44 @@ def _cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_compression_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--compression",
+        choices=["auto", "none", "gzip", "zstd"],
+        default="auto",
+        help="Output compression format (default: auto, inferred from .gz/.zst extension).",
+    )
+    subparser.add_argument(
+        "--compression-level",
+        type=int,
+        default=None,
+        help="Compression level (gzip: 0-9, zstd: 1-22).",
+    )
+    subparser.add_argument(
+        "--progress",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Show write/compression progress bar on stderr.",
+    )
+    subparser.add_argument(
+        "--progress-mode",
+        choices=["auto", "tty", "line", "off"],
+        default=None,
+        help="Progress bar rendering mode (auto, tty, line, or off).",
+    )
+
+
+def _resolve_cli_progress(args: argparse.Namespace) -> bool | str:
+    if getattr(args, "progress", None) is False or getattr(args, "progress_mode", None) == "off":
+        return False
+    mode = getattr(args, "progress_mode", None)
+    if mode is not None:
+        return str(mode)
+    if getattr(args, "progress", None) is True:
+        return "auto"
+    return False
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gribx",
@@ -1206,6 +1265,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_copy.add_argument("--edition", type=int, choices=[1, 2], default=None, help="GRIB edition filter.")
     p_copy.add_argument("--append", action="store_true", help="Append to output file.")
     p_copy.add_argument("--workers", type=int, default=None, help="Worker thread count.")
+    _add_compression_args(p_copy)
     p_copy.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
     p_copy.add_argument("--json", action="store_true", help="Emit JSON report.")
     p_copy.set_defaults(func=_cmd_copy)
@@ -1224,6 +1284,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_filter.add_argument("--edition", type=int, choices=[1, 2], default=None, help="GRIB edition filter.")
     p_filter.add_argument("--append", action="store_true", help="Append to output file.")
     p_filter.add_argument("--workers", type=int, default=None, help="Worker thread count.")
+    _add_compression_args(p_filter)
     p_filter.add_argument("--json", action="store_true", help="Emit JSON report.")
     p_filter.set_defaults(func=_cmd_filter)
 
@@ -1251,6 +1312,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_repack.add_argument("--edition", type=int, choices=[1, 2], default=None, help="Require GRIB edition.")
     p_repack.add_argument("-s", "--set", action="append", default=[], help="Key mutation key=value.")
     p_repack.add_argument("--workers", type=int, default=None, help="Worker thread count.")
+    _add_compression_args(p_repack)
     p_repack.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
     p_repack.add_argument("--json", action="store_true", help="Emit JSON report.")
     p_repack.set_defaults(func=_cmd_repack)
@@ -1295,6 +1357,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_set.add_argument("--bits-per-value", type=int, default=None, help="Target bitsPerValue.")
     p_set.add_argument("--decimal-scale", type=int, default=None, help="Target decimalScaleFactor.")
     p_set.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
+    _add_compression_args(p_set)
     p_set.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
     p_set.add_argument("--json", action="store_true", help="Emit JSON report.")
     p_set.set_defaults(func=_cmd_set)
