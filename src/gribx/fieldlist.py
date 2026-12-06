@@ -373,14 +373,108 @@ def _write_chunks_atomic(dest_path: str, chunks: Iterable[bytes], *, append: boo
         raise
 
 
-class _SourceRef:
-    """Shared lightweight owner for one opened ``GribIndex`` and its optional disk path."""
+def _resolve_catalog_meta_key(
+    meta: Mapping[str, Any],
+    item: str,
+    *,
+    default: Any = _UNSET,
+) -> Any:
+    """Resolve metadata key on a catalog-backed row with MARS key aliases."""
+    res = _resolve_meta_key(meta, item, default=_MISSING)
+    if res is not _MISSING:
+        return res
+    base, _, cast = item.partition(":")
+    if base == "date":
+        mapped = "dataDate" if not cast else f"dataDate:{cast}"
+        return _resolve_meta_key(meta, mapped, default=default)
+    if base == "levelist":
+        mapped = "level" if not cast else f"level:{cast}"
+        return _resolve_meta_key(meta, mapped, default=default)
+    if base == "param":
+        mapped = "shortName" if not cast else f"shortName:{cast}"
+        return _resolve_meta_key(meta, mapped, default=default)
+    if default is not _UNSET:
+        return default
+    raise KeyError(item)
 
-    __slots__ = ("index", "label", "path", "is_bytes_backed", "_meta_all")
+
+def _matches_catalog_key(meta: Mapping[str, Any], key: str, expected: Any) -> bool:
+    """Evaluate a ``FieldList.sel()`` predicate against a SQLite catalog metadata row."""
+    base, _, cast = key.partition(":")
+    if not cast:
+        if base == "param":
+            return _matches_predicate(meta.get("shortName"), expected) or _matches_predicate(
+                meta.get("paramId"), expected
+            )
+        if base == "levtype":
+            return _matches_predicate(meta.get("levtype"), expected) or _matches_predicate(
+                meta.get("typeOfLevel"), expected
+            )
+        if base == "date":
+            return _matches_predicate(meta.get("dataDate"), expected)
+        if base == "levelist":
+            return _matches_predicate(meta.get("level"), expected)
+    return _matches_predicate(_resolve_meta_key(meta, key, default=None), expected)
+
+
+def _materialize_catalog_slot_groups(
+    src_and_slots: Sequence[tuple[_SourceRef, list[int]]],
+) -> None:
+    """Batch-materialize missing catalog spans in parallel via ``_gribx_rs.open_catalog_sources``."""
+    if not src_and_slots:
+        return
+    from . import _gribx_rs
+
+    by_opts: dict[
+        tuple[bool, tuple[str, ...] | None, bool, bool],
+        list[tuple[_SourceRef, list[int]]],
+    ] = {}
+    for src, slots in src_and_slots:
+        assert src._catalog_opts is not None
+        by_opts.setdefault(src._catalog_opts, []).append((src, slots))
+
+    for opts, items in by_opts.items():
+        prefer_local, defs_tuple, read_pv, skip_corrupted = opts
+        file_requests: list[tuple[str, list[tuple[int, int, int]]]] = []
+        for src, slots in items:
+            assert src._catalog_path is not None and src._catalog_slots is not None
+            reqs = [src._catalog_slots[s] for s in slots]
+            file_requests.append((src._catalog_path, reqs))
+
+        opened = _gribx_rs.open_catalog_sources(
+            file_requests,
+            prefer_local=prefer_local,
+            definitions_path=list(defs_tuple) if defs_tuple is not None else None,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+        )
+        for (src, slots), (grib_idx, mapped_indices) in zip(items, opened):
+            assert src._slot_handles is not None
+            for slot_idx, grib_msg_idx in zip(slots, mapped_indices):
+                src._slot_handles[slot_idx] = (grib_idx, grib_msg_idx)
+            if src.index is None:
+                src.index = grib_idx
+
+
+class _SourceRef:
+    """Shared lightweight owner for one opened ``GribIndex`` or lazy catalog file slice."""
+
+    __slots__ = (
+        "index",
+        "label",
+        "path",
+        "is_bytes_backed",
+        "_meta_all",
+        "_catalog_path",
+        "_catalog_slots",
+        "_catalog_metas",
+        "_catalog_opts",
+        "_slot_handles",
+    )
 
     def __init__(
         self,
-        index: GribIndex,
+        index: GribIndex | None,
         label: str,
         *,
         path: str | None = None,
@@ -391,11 +485,63 @@ class _SourceRef:
         self.path = path
         self.is_bytes_backed = is_bytes_backed
         self._meta_all: list[dict[str, Any]] | None = None
+        self._catalog_path: str | None = None
+        self._catalog_slots: tuple[tuple[int, int, int], ...] | None = None
+        self._catalog_metas: tuple[dict[str, Any], ...] | None = None
+        self._catalog_opts: tuple[bool, tuple[str, ...] | None, bool, bool] | None = None
+        self._slot_handles: dict[int, tuple[GribIndex, int]] | None = None
+
+    @classmethod
+    def from_catalog(
+        cls,
+        file_path: str,
+        slots: Sequence[tuple[int, int, int]],
+        metas: Sequence[dict[str, Any]],
+        *,
+        catalog_opts: tuple[bool, tuple[str, ...] | None, bool, bool],
+    ) -> _SourceRef:
+        """Create a zero-I/O lazy ``_SourceRef`` backed purely by SQLite catalog metadata."""
+        ref = cls(None, file_path, path=None, is_bytes_backed=False)
+        ref._catalog_path = file_path
+        ref._catalog_slots = tuple(slots)
+        ref._catalog_metas = tuple(metas)
+        ref._catalog_opts = catalog_opts
+        ref._slot_handles = {}
+        return ref
+
+    @property
+    def is_catalog_lazy(self) -> bool:
+        return self._catalog_slots is not None
 
     def meta_one(self, msg_idx: int) -> dict[str, Any]:
+        if self._catalog_metas is not None:
+            return self._catalog_metas[msg_idx]
         if self._meta_all is not None:
             return self._meta_all[msg_idx]
+        assert self.index is not None
         return self.index.meta_one(msg_idx)
+
+    def sub_index_for(self, msg_idx: int) -> int:
+        if self._catalog_slots is not None:
+            return int(self._catalog_slots[msg_idx][2])
+        assert self.index is not None
+        return int(self.index.sub_index(msg_idx))
+
+    def resolve_handle(self, msg_idx: int) -> tuple[GribIndex, int]:
+        if self._slot_handles is not None:
+            return self._slot_handles[msg_idx]
+        assert self.index is not None
+        return self.index, msg_idx
+
+    def materialize_one(self, msg_idx: int) -> tuple[GribIndex, int]:
+        if self._slot_handles is not None:
+            cached = self._slot_handles.get(msg_idx)
+            if cached is not None:
+                return cached
+            _materialize_catalog_slot_groups([(self, [msg_idx])])
+            return self._slot_handles[msg_idx]
+        assert self.index is not None
+        return self.index, msg_idx
 
 
 class Field:
@@ -423,17 +569,22 @@ class Field:
     @property
     def grib_index(self) -> GribIndex:
         """Underlying ``GribIndex`` backing this field."""
+        if self._src.is_catalog_lazy:
+            return self._src.materialize_one(self._msg_idx)[0]
+        assert self._src.index is not None
         return self._src.index
 
     @property
     def index(self) -> int:
         """Zero-based message/submessage index within :attr:`grib_index`."""
+        if self._src.is_catalog_lazy:
+            return self._src.materialize_one(self._msg_idx)[1]
         return self._msg_idx
 
     @property
     def sub_index(self) -> int:
         """GRIB2 submessage index within the containing GRIB message."""
-        return int(self._src.index.sub_index(self._msg_idx))
+        return self._src.sub_index_for(self._msg_idx)
 
     @property
     def source(self) -> str:
@@ -470,11 +621,13 @@ class Field:
 
     def grid_spec(self) -> dict[str, Any]:
         """Return structured grid specification without decoding Section 7."""
-        return self._src.index.grid_spec(self._msg_idx)
+        idx, grib_idx = self._src.materialize_one(self._msg_idx)
+        return idx.grid_spec(grib_idx)
 
     def grid_coordinates(self) -> dict[str, Any]:
         """Return grid coordinate dictionary from Section 3 without decoding Section 7."""
-        return self._src.index.grid_coordinates(self._msg_idx)
+        idx, grib_idx = self._src.materialize_one(self._msg_idx)
+        return idx.grid_coordinates(grib_idx)
 
     def latlons(self) -> tuple[Any, Any]:
         """Return ``(latitudes, longitudes)`` NumPy arrays shaped to match :attr:`shape`."""
@@ -497,12 +650,10 @@ class Field:
 
     def raw_message_bytes(self) -> bytes:
         """Return a self-contained GRIB1/GRIB2 message without decoding Section 7."""
-        raw = self._src.index.raw_message_bytes(self._msg_idx)
+        idx, grib_idx = self._src.materialize_one(self._msg_idx)
+        raw = idx.raw_message_bytes(grib_idx)
         sub_idx = self.sub_index
-        if sub_idx > 0 or (
-            self._msg_idx + 1 < len(self._src.index)
-            and self._src.index.sub_index(self._msg_idx + 1) > 0
-        ):
+        if sub_idx > 0 or (grib_idx + 1 < len(idx) and idx.sub_index(grib_idx + 1) > 0):
             return _extract_single_grib2_submessage(raw, sub_idx)
         if len(raw) >= 20 and raw[:4] == b"GRIB" and raw[7] == 2:
             # Handle a GribIndex pre-filtered down to sub_index==0 of a multi-field message.
@@ -525,8 +676,9 @@ class Field:
             if apply_alternative_row_scan is None
             else bool(apply_alternative_row_scan)
         )
-        arr = self._src.index.decode_one(
-            self._msg_idx,
+        idx, grib_idx = self._src.materialize_one(self._msg_idx)
+        arr = idx.decode_one(
+            grib_idx,
             dtype=rust_dt,
             missing_value=float(missing_value),
             apply_alternative_row_scan=alt_scan,
@@ -553,7 +705,14 @@ class Field:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Field):
             return NotImplemented
-        if self._src.index is other._src.index and self._msg_idx == other._msg_idx:
+        if self._src is other._src and self._msg_idx == other._msg_idx:
+            return True
+        if (
+            not self._src.is_catalog_lazy
+            and not other._src.is_catalog_lazy
+            and self._src.index is other._src.index
+            and self._msg_idx == other._msg_idx
+        ):
             return True
         return self.raw_message_bytes() == other.raw_message_bytes()
 
@@ -937,6 +1096,13 @@ class FieldList(Sequence[Field]):
 
         for src_pos, items in by_src.items():
             src = self._sources[src_pos]
+            if src.is_catalog_lazy:
+                for pos, msg_idx in items:
+                    meta = src.meta_one(msg_idx)
+                    out[pos] = tuple(
+                        _resolve_catalog_meta_key(meta, k, default=default) for k in key_list
+                    )
+                continue
             build_fn = getattr(src.index, "build_field_index", None)
             rust_groups = build_fn(key_list, None) if (build_fn is not None and key_list) else None
             if rust_groups is not None:
@@ -979,6 +1145,9 @@ class FieldList(Sequence[Field]):
         src_positions = (0,) if len(self._sources) == 1 else {s for s, _ in self._entries}
         for src_pos in src_positions:
             src = self._sources[src_pos]
+            if src.is_catalog_lazy:
+                matched_by_src[src_pos] = None
+                continue
             build_fn = getattr(src.index, "build_field_index", None)
             if build_fn is None:
                 matched_by_src[src_pos] = None
@@ -1015,8 +1184,12 @@ class FieldList(Sequence[Field]):
                 src_pos, msg_idx = entry
                 matched_set = matched_by_src[src_pos]
                 if matched_set is None:
-                    meta = self._sources[src_pos].meta_one(msg_idx)
-                    if all(
+                    src = self._sources[src_pos]
+                    meta = src.meta_one(msg_idx)
+                    if src.is_catalog_lazy:
+                        if all(_matches_catalog_key(meta, k, v) for k, v in merged_items):
+                            filtered.append(entry)
+                    elif all(
                         _matches_predicate(_resolve_meta_key(meta, k, default=None), v)
                         for k, v in merged_items
                     ):
@@ -1211,7 +1384,7 @@ class FieldList(Sequence[Field]):
         for src_pos, needed_msgs in needed_by_src.items():
             src = self._sources[src_pos]
             src_shapes: dict[int, tuple[int, ...]] = {}
-            if len(needed_msgs) > 4:
+            if not src.is_catalog_lazy and len(needed_msgs) > 4:
                 build_fn = getattr(src.index, "build_field_index", None)
                 groups = build_fn(["md5GridSection"], None) if build_fn is not None else None
                 if groups is not None:
@@ -1234,6 +1407,28 @@ class FieldList(Sequence[Field]):
             shapes_by_src[src_pos] = src_shapes
 
         return [shapes_by_src[s][m] for s, m in self._entries]
+
+    def _materialize_catalog_sources(self) -> None:
+        """Materialize all uncached catalog-backed spans in one batched parallel Rust call."""
+        if not self._entries:
+            return
+        needed_by_src: dict[int, list[int]] = {}
+        seen_by_src: dict[int, set[int]] = {}
+        for src_pos, slot_idx in self._entries:
+            src = self._sources[src_pos]
+            if not src.is_catalog_lazy:
+                continue
+            assert src._slot_handles is not None
+            if slot_idx in src._slot_handles:
+                continue
+            seen = seen_by_src.setdefault(src_pos, set())
+            if slot_idx not in seen:
+                seen.add(slot_idx)
+                needed_by_src.setdefault(src_pos, []).append(slot_idx)
+        if not needed_by_src:
+            return
+        groups = [(self._sources[src_pos], slots) for src_pos, slots in needed_by_src.items()]
+        _materialize_catalog_slot_groups(groups)
 
     def to_numpy(
         self,
@@ -1274,9 +1469,12 @@ class FieldList(Sequence[Field]):
             else bool(apply_alternative_row_scan)
         )
 
-        # Fast path: single source with homogeneous shape decodes straight into one buffer.
-        if len(self._sources) == 1:
+        self._materialize_catalog_sources()
+
+        # Fast path: single non-catalog source with homogeneous shape decodes straight into one buffer.
+        if len(self._sources) == 1 and not self._sources[0].is_catalog_lazy:
             idx = self._sources[0].index
+            assert idx is not None
             msg_indices = [m for _, m in self._entries]
             arr = idx.decode_batch(
                 msg_indices,
@@ -1290,16 +1488,34 @@ class FieldList(Sequence[Field]):
 
         out = np.empty((n,) + field_shape, dtype=np_dt)
         grouped: dict[tuple[int, bool], list[tuple[int, int]]] = {}
+        idx_by_id: dict[int, GribIndex] = {}
         for pos, ((src_pos, msg_idx), sh) in enumerate(zip(self._entries, shapes)):
+            idx, grib_msg_idx = self._sources[src_pos].resolve_handle(msg_idx)
+            idx_key = id(idx)
+            idx_by_id[idx_key] = idx
             entry_alt = (
                 (len(sh) == 2)
                 if apply_alternative_row_scan is None
                 else bool(apply_alternative_row_scan)
             )
-            grouped.setdefault((src_pos, entry_alt), []).append((pos, msg_idx))
+            grouped.setdefault((idx_key, entry_alt), []).append((pos, grib_msg_idx))
 
-        for (src_pos, entry_alt), items in grouped.items():
-            idx = self._sources[src_pos].index
+        if len(grouped) == 1:
+            (idx_key, entry_alt), items = next(iter(grouped.items()))
+            idx = idx_by_id[idx_key]
+            msg_indices = [m for _, m in items]
+            arr = idx.decode_batch(
+                msg_indices,
+                dtype=rust_dt,
+                missing_value=float(missing_value),
+                apply_alternative_row_scan=entry_alt,
+            )
+            if needs_cast:
+                arr = arr.astype(np_dt, copy=False)
+            return arr.reshape((n,) + field_shape)
+
+        for (idx_key, entry_alt), items in grouped.items():
+            idx = idx_by_id[idx_key]
             msg_indices = [m for _, m in items]
             decoded = idx.decode_batch(
                 msg_indices,
@@ -1384,7 +1600,11 @@ class FieldList(Sequence[Field]):
                 encoded_msgs.append(raw)
                 continue
 
-            meta = field.metadata()
+            if field._src.is_catalog_lazy:
+                idx, grib_idx = field._src.materialize_one(field._msg_idx)
+                meta = idx.meta_one(grib_idx)
+            else:
+                meta = field.metadata()
             if overrides:
                 meta.update(overrides)
             vals = field.to_numpy(dtype="float64", flatten=True, apply_alternative_row_scan=False)
@@ -1451,6 +1671,8 @@ class FieldList(Sequence[Field]):
                 bundle_submessages=False,
             )
             return
+
+        self._materialize_catalog_sources()
 
         if edition is not None:
             editions = self.unique_values("edition", sort=False).get("edition", [])
@@ -1541,6 +1763,13 @@ class FieldList(Sequence[Field]):
             return False
         if bk.get("definitions_path") is not None or bk.get("prefer_local", False):
             return False
+        src = self._sources[0]
+        if src.is_catalog_lazy:
+            if not self._entries:
+                return False
+            first_idx = src.resolve_handle(self._entries[0][1])[0]
+            if any(src.resolve_handle(m)[0] is not first_idx for _, m in self._entries[1:]):
+                return False
         return True
 
     def _build_single_source_field_index(
@@ -1550,6 +1779,14 @@ class FieldList(Sequence[Field]):
         from . import hypercube
 
         src = self._sources[0]
+        if src.is_catalog_lazy:
+            grib_index = src.resolve_handle(self._entries[0][1])[0]
+            grib_msg_indices = [src.resolve_handle(m)[1] for _, m in self._entries]
+        else:
+            assert src.index is not None
+            grib_index = src.index
+            grib_msg_indices = [m for _, m in self._entries]
+
         fbk = dict(bk.get("filter_by_keys") or {})
         time_dims = tuple(bk.get("time_dims", ("time", "step")))
         extra_coords = bk.get("extra_coords", None)
@@ -1572,17 +1809,17 @@ class FieldList(Sequence[Field]):
             source_spec = ("memory", False, False, (), True)
 
         field_index = hypercube.GribFieldIndex.from_grib_index(
-            src.index,
+            grib_index,
             src.label,
             index_keys,
             filter_by_keys=fbk or None,
             source_spec=source_spec,
         )
-        is_full_order = len(self._entries) == len(src.index) and all(
-            m == i for i, (_, m) in enumerate(self._entries)
+        is_full_order = len(grib_msg_indices) == len(grib_index) and all(
+            m == i for i, m in enumerate(grib_msg_indices)
         )
         if not is_full_order:
-            allowed = {m for _, m in self._entries}
+            allowed = set(grib_msg_indices)
             field_index.field_ids_index = [
                 (hdr, kept)
                 for hdr, msg_ids in field_index.field_ids_index
@@ -1594,6 +1831,7 @@ class FieldList(Sequence[Field]):
         """Convert this ``FieldList`` into an ``xarray.Dataset`` via :func:`gribx.open_dataset`."""
         if not self._entries:
             raise EOFError("No valid GRIB message found in empty FieldList")
+        self._materialize_catalog_sources()
         from .xarray_plugin import (
             GribxBackendEntrypoint,
             GribxDataStore,
@@ -1665,6 +1903,7 @@ class FieldList(Sequence[Field]):
         """Convert a possibly heterogeneous ``FieldList`` into ``list[xr.Dataset]`` via :func:`gribx.open_datasets`."""
         if not self._entries:
             return []
+        self._materialize_catalog_sources()
         from .xarray_plugin import (
             _prune_preferred_chunks,
             _raw_open_datasets_from_index,
