@@ -727,7 +727,7 @@ COORD_ATTRS: dict[str, dict[str, Any]] = {
 
 GEOCACHE: dict[
     tuple[str, tuple[str, ...]],
-    tuple[tuple[str, ...], tuple[int, ...], dict[str, "Variable"]],
+    tuple[tuple[str, ...], tuple[int, ...], dict[str, Variable]],
 ] = {}
 
 
@@ -1486,12 +1486,12 @@ def _open_index_from_bytes(
         try:
             return (
                 GribIndex.from_bytes(
-                    raw_bytes,  # type: ignore[arg-type]
+                    raw_bytes,
                     prefer_local=prefer_local,
                     definitions_path=definitions_path,
                     read_pv=read_pv,
                     skip_corrupted=skip_corrupted,
-                    filter_by_keys=filter_by_keys,  # type: ignore[call-arg]
+                    filter_by_keys=filter_by_keys,
                 ),
                 True,
             )
@@ -1500,7 +1500,7 @@ def _open_index_from_bytes(
     try:
         return (
             GribIndex.from_bytes(
-                raw_bytes,  # type: ignore[arg-type]
+                raw_bytes,
                 prefer_local=prefer_local,
                 definitions_path=definitions_path,
                 read_pv=read_pv,
@@ -1511,7 +1511,7 @@ def _open_index_from_bytes(
     except TypeError:
         return (
             GribIndex.from_bytes(
-                raw_bytes,  # type: ignore[arg-type]
+                raw_bytes,
                 prefer_local=prefer_local,
                 definitions_path=definitions_path,
                 read_pv=read_pv,
@@ -1790,8 +1790,8 @@ class GribxOnDiskArray:
             idx_list, is_int, is_full = _expand_axis_indices(padded[0], geo_shape[0])
             if is_full:
                 return None
-            out_geo_shape = (len(idx_list),)
-            squeeze_mask = (is_int,)
+            out_geo_shape: tuple[int, ...] = (len(idx_list),)
+            squeeze_mask: tuple[bool, ...] = (is_int,)
             if len(idx_list) == 0:
                 return np.empty((len(batch_indices), 0), dtype=self.dtype), out_geo_shape, squeeze_mask
             if not batch_indices:
@@ -1872,12 +1872,12 @@ class GribxOnDiskArray:
         if not batch_indices:
             return np.empty((0, total_pts), dtype=self.dtype), out_geo_shape, squeeze_mask
 
-        ranges_2d = _build_contiguous_ranges_2d(j_list, i_list, nx)
+        ranges_2d_opt = _build_contiguous_ranges_2d(j_list, i_list, nx)
         try:
-            if ranges_2d is not None and hasattr(self.index, "decode_ranges_batch"):
+            if ranges_2d_opt is not None and hasattr(self.index, "decode_ranges_batch"):
                 decoded = self.index.decode_ranges_batch(
                     batch_indices,
-                    ranges_2d,
+                    ranges_2d_opt,
                     dtype=dtype_str,
                     missing_value=float("nan"),
                     apply_alternative_row_scan=alt_scan,
@@ -2159,6 +2159,8 @@ def _build_section_geo_coords(
         if "latitudes" in gcoords and "longitudes" in gcoords:
             lats = np.asarray(gcoords["latitudes"], dtype=np.float64)
             lons = np.asarray(gcoords["longitudes"], dtype=np.float64)
+            lat_data: np.ndarray | None
+            lon_data: np.ndarray | None
             if lats.size == nh and lons.size == nh:
                 lat_dims: tuple[str, ...] = ("horizontal",)
                 lat_data, lon_data = lats.ravel(), lons.ravel()
@@ -3026,7 +3028,7 @@ def _open_grib_index_with_status(
                         definitions_path=defs_list,
                         read_pv=read_pv,
                         skip_corrupted=skip_corrupted,
-                        filter_by_keys=fbk,  # type: ignore[call-arg]
+                        filter_by_keys=fbk,
                     )
                     is_partial_filtered = True
                 except TypeError:
