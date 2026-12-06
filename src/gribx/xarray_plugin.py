@@ -211,8 +211,11 @@ class GribxDataStore(AbstractDataStore):
         prefer_local: bool = False,
         definitions_path: Sequence[str] | None = None,
         grib_index: Any = None,
+        cf_grid_mapping: bool = False,
     ) -> None:
         _ = (lock, indexpath)  # Accepted for cfgrib API parity; gribx is lock-free and indexless.
+        self.cf_grid_mapping = bool(cf_grid_mapping)
+        self._crs_coord_names: tuple[str, ...] = ()
         if field_index is not None:
             _ = cache_index
             self.ds: hypercube.Dataset | None = hypercube.open_from_index(
@@ -276,9 +279,24 @@ class GribxDataStore(AbstractDataStore):
 
     def get_variables(self) -> xr.core.utils.FrozenDict[Any, Any]:
         assert self.ds is not None
-        return xr.core.utils.FrozenDict(
-            (k, self.open_store_variable(v)) for k, v in self.ds.variables.items()
-        )
+        if not self.cf_grid_mapping:
+            return xr.core.utils.FrozenDict(
+                (k, self.open_store_variable(v)) for k, v in self.ds.variables.items()
+            )
+        from .cf_crs import resolve_dataset_crs_mapping
+
+        var_grid_map, crs_vars = resolve_dataset_crs_mapping(self.ds)
+        self._crs_coord_names = tuple(crs_vars.keys())
+        out: dict[str, xr.Variable] = {}
+        for k, v in self.ds.variables.items():
+            xv = self.open_store_variable(v)
+            crs_name = var_grid_map.get(k)
+            if crs_name is not None:
+                xv.attrs["grid_mapping"] = crs_name
+            out[k] = xv
+        for crs_name, crs_attrs in crs_vars.items():
+            out[crs_name] = xr.Variable((), np.int32(0), dict(crs_attrs))
+        return xr.core.utils.FrozenDict(out)
 
     def get_attrs(self) -> xr.core.utils.Frozen[Any, Any]:
         assert self.ds is not None
@@ -321,6 +339,9 @@ def _decode_store_to_dataset(
             use_cftime=use_cftime,
             decode_timedelta=decode_timedelta,
         )
+        if store.cf_grid_mapping and decode_coords is not False:
+            coord_names = set(coord_names)
+            coord_names.update(store._crs_coord_names)
         ds = xr.Dataset(vars_dict, attrs=attrs)
         ds = ds.set_coords(coord_names.intersection(vars_dict))
         ds.set_close(store.close)
@@ -359,6 +380,7 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         "fallback",
         "prefer_local",
         "definitions_path",
+        "cf_grid_mapping",
     )
 
     def guess_can_open(self, filename_or_obj: Any) -> bool:
@@ -425,6 +447,7 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         fallback: str = "none",
         prefer_local: bool = False,
         definitions_path: Sequence[str] | None = None,
+        cf_grid_mapping: bool = False,
     ) -> xr.Dataset:
         store = GribxDataStore(
             filename_or_obj,
@@ -445,6 +468,7 @@ class GribxBackendEntrypoint(BackendEntrypoint):
             fallback=fallback,
             prefer_local=prefer_local,
             definitions_path=definitions_path,
+            cf_grid_mapping=cf_grid_mapping,
         )
         return _decode_store_to_dataset(
             store,
@@ -463,6 +487,7 @@ def open_dataset(
     *,
     filter_by_keys: Mapping[str, Any] | None = None,
     backend_kwargs: Mapping[str, Any] | None = None,
+    cf_grid_mapping: bool = False,
     **kwargs: Any,
 ) -> xr.Dataset:
     """Return an ``xr.Dataset`` from a GRIB file, ``bytes`` buffer, or stream using ``GribxBackendEntrypoint``."""
@@ -471,8 +496,10 @@ def open_dataset(
     # Pass the BackendEntrypoint class directly to bypass xarray's full entry_points() scan.
     kwargs = dict(kwargs)
     kwargs["engine"] = GribxBackendEntrypoint
-    if filter_by_keys is not None or backend_kwargs is not None:
+    if cf_grid_mapping or filter_by_keys is not None or backend_kwargs is not None:
         merged_bk = dict(backend_kwargs or {})
+        if cf_grid_mapping:
+            merged_bk["cf_grid_mapping"] = True
         if filter_by_keys is not None:
             existing_fbk = merged_bk.get("filter_by_keys")
             if isinstance(existing_fbk, Mapping):
@@ -555,6 +582,8 @@ def _raw_open_datasets_from_index(
 def open_datasets(
     path: Any,
     backend_kwargs: dict[str, Any] | None = None,
+    *,
+    cf_grid_mapping: bool = False,
     **kwargs: Any,
 ) -> list[xr.Dataset]:
     """Open a GRIB file, ``bytes`` buffer, or stream grouping incompatible hypercubes into Datasets.
@@ -566,6 +595,8 @@ def open_datasets(
     if "engine" in kwargs and kwargs.pop("engine") != "gribx":
         raise ValueError("only engine=='gribx' is supported")
     bk = dict(backend_kwargs or {})
+    if cf_grid_mapping:
+        bk["cf_grid_mapping"] = True
     squeeze = bk.get("squeeze", True)
     bk["squeeze"] = False
 

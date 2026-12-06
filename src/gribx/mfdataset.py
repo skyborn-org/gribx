@@ -418,6 +418,7 @@ def open_mfdataset(
     concat_dim: str | Sequence[str] | None = None,
     compat: str = "no_conflicts",
     combine_attrs: str = "override",
+    cf_grid_mapping: bool = False,
     **kwargs: Any,
 ) -> xr.Dataset:
     """Open multiple GRIB1/GRIB2 files as a single lazy ``xr.Dataset``.
@@ -434,6 +435,8 @@ def open_mfdataset(
     defs_list = defs_list_or_none(definitions_path)
 
     backend_kwargs = dict(kwargs.pop("backend_kwargs", {}) or {})
+    if cf_grid_mapping:
+        backend_kwargs["cf_grid_mapping"] = True
     user_squeeze = backend_kwargs.pop("squeeze", kwargs.pop("squeeze", True))
     if filter_by_keys is not None:
         merged_fbk = dict(backend_kwargs.get("filter_by_keys") or {})
