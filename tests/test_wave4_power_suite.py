@@ -474,7 +474,7 @@ def test_remote_http_range_submessage_async_timeout_and_virtual_refs(
         f"1:{off0}:d=2024060100:TMP:500 mb:anl:\n"
         f"2:{off1}:d=2024060100:UGRD:500 mb:anl:\n"
         f"3:{off2}:d=2024060100:VGRD:surface:anl:\n"
-    ).encode("utf-8")
+    ).encode()
 
     local_path = tmp_path / "full_ref.grib2"
     local_path.write_bytes(blob)

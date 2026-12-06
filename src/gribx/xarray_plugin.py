@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import os
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -20,15 +20,15 @@ _GRIB_EXTENSIONS = {".grib", ".grib2", ".grb", ".grb2"}
 
 
 def compute_preferred_chunks(
-    dims: tuple[str, ...],
+    dims: Sequence[Hashable],
     shape: tuple[int, ...],
     geo_ndim: int,
-) -> dict[str, int]:
+) -> dict[Hashable, int]:
     """Return GRIB-message-aligned preferred chunks (1 per leading slice, full horizontal field)."""
     if len(dims) != len(shape):
         raise ValueError(f"dims {dims!r} and shape {shape!r} must have the same length")
     n_lead = max(0, len(dims) - max(0, int(geo_ndim)))
-    preferred: dict[str, int] = {}
+    preferred: dict[Hashable, int] = {}
     for i, (dim, size) in enumerate(zip(dims, shape)):
         preferred[dim] = 1 if i < n_lead else int(size)
     return preferred
@@ -55,8 +55,8 @@ def apply_preferred_chunks(ds: xr.Dataset, chunks: Any) -> xr.Dataset:
 
     import dask.array as da
 
-    per_var_chunks: dict[str, dict[str, tuple[int, ...]]] = {}
-    merged_dim_chunks: dict[str, Any] = {}
+    per_var_chunks: dict[Hashable, dict[Hashable, tuple[int, ...]]] = {}
+    merged_dim_chunks: dict[Hashable, Any] = {}
     consistent = True
 
     for name, var in ds._variables.items():
@@ -277,7 +277,7 @@ class GribxDataStore(AbstractDataStore):
         _ = state
         self.ds = None
 
-    def get_variables(self) -> xr.core.utils.FrozenDict[Any, Any]:
+    def get_variables(self) -> xr.core.utils.Frozen[Any, xr.Variable]:
         assert self.ds is not None
         if not self.cf_grid_mapping:
             return xr.core.utils.FrozenDict(
@@ -287,7 +287,7 @@ class GribxDataStore(AbstractDataStore):
 
         var_grid_map, crs_vars = resolve_dataset_crs_mapping(self.ds)
         self._crs_coord_names = tuple(crs_vars.keys())
-        out: dict[str, xr.Variable] = {}
+        out: dict[Any, xr.Variable] = {}
         for k, v in self.ds.variables.items():
             xv = self.open_store_variable(v)
             crs_name = var_grid_map.get(k)

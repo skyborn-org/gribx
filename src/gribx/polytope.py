@@ -601,7 +601,7 @@ def extract_trajectory(
         q_lats = [float(wp["lat"]) for wp in w_list] if all("lat" in wp for wp in w_list) else None
         q_lons = [float(wp["lon"]) for wp in w_list] if all("lon" in wp for wp in w_list) else None
         if boxes is None and all("box" in wp for wp in w_list):
-            boxes = [tuple(wp["box"]) for wp in w_list]  # type: ignore[misc]
+            boxes = [tuple(wp["box"]) for wp in w_list]
         if polygons is None and all("polygon" in wp for wp in w_list):
             polygons = [wp["polygon"] for wp in w_list]
     else:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal, overload
 
 from . import GribIndex, _open_lightweight_grib_index
 
@@ -35,6 +35,57 @@ def _resolve_lsm(
         )
         return lsm_idx.decode_one(lsm_index, dtype="float64", apply_alternative_row_scan=True)
     return lsm
+
+
+@overload
+def nearest_points(
+    source: Any,
+    lat: float,
+    lon: float,
+    k: int = 1,
+    *,
+    index: int = 0,
+    lsm: Any = None,
+    lsm_index: int = 0,
+    prefer_local: bool = False,
+    definitions_path: Sequence[str] | None = None,
+    skip_corrupted: bool = False,
+    return_stats: Literal[False] = False,
+) -> list[dict[str, Any]]: ...
+
+
+@overload
+def nearest_points(
+    source: Any,
+    lat: float,
+    lon: float,
+    k: int = 1,
+    *,
+    index: int = 0,
+    lsm: Any = None,
+    lsm_index: int = 0,
+    prefer_local: bool = False,
+    definitions_path: Sequence[str] | None = None,
+    skip_corrupted: bool = False,
+    return_stats: Literal[True],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]: ...
+
+
+@overload
+def nearest_points(
+    source: Any,
+    lat: float,
+    lon: float,
+    k: int = 1,
+    *,
+    index: int = 0,
+    lsm: Any = None,
+    lsm_index: int = 0,
+    prefer_local: bool = False,
+    definitions_path: Sequence[str] | None = None,
+    skip_corrupted: bool = False,
+    return_stats: bool = False,
+) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], dict[str, Any]]: ...
 
 
 def nearest_points(

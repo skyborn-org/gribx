@@ -528,7 +528,7 @@ def _compile_key_value_sql(
                 return f"({col} >= ? AND {col} <= ?)"
 
             as_int = kind in ("int", "time")
-            expanded_num, lo, hi, step_val = _expand_numeric_range(
+            expanded_num, lo_num, hi_num, step_val = _expand_numeric_range(
                 start_s, end_s, by_s, as_int=as_int
             )
             if expanded_num is not None:
@@ -537,7 +537,7 @@ def _compile_key_value_sql(
                 placeholders = ", ".join("?" for _ in expanded_num)
                 params.extend(expanded_num)
                 return f"{col} IN ({placeholders})"
-            params.extend((lo, hi))
+            params.extend((lo_num, hi_num))
             residuals.append((raw_key, raw_val))
             return f"({col} >= ? AND {col} <= ?)"
 
@@ -675,8 +675,8 @@ class _WhereExprParser:
         if not self.tokens:
             return "1 = 1"
         sql = self._parse_or()
-        if self._peek() is not None:
-            raise ValueError(f"unexpected trailing token {self._peek()[1]!r} in where expression")
+        if (trailing := self._peek()) is not None:
+            raise ValueError(f"unexpected trailing token {trailing[1]!r} in where expression")
         return sql
 
     def _parse_or(self) -> str:
@@ -832,7 +832,7 @@ def _compile_where_clause(
             op in text for op in ("==", "!=", "<>", "<=", ">=", "<", ">", "&&", "||")
         ) or bool(re.search(r"(?i)\b(?:and|or|not|in)\b", text))
         if not has_bool_or_cmp and "=" in text:
-            parts: list[str] = []
+            kv_parts: list[str] = []
             for item in _split_top_level_commas(text):
                 if "=" not in item:
                     raise ValueError(f"expected 'key=value' in where clause, got {item!r}")
@@ -841,8 +841,8 @@ def _compile_where_clause(
                 v = v.strip()
                 if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
                     v = v[1:-1]
-                parts.append(_compile_key_value_sql(k, v, params, residuals))
-            return "(" + " AND ".join(parts) + ")" if parts else "1 = 1"
+                kv_parts.append(_compile_key_value_sql(k, v, params, residuals))
+            return "(" + " AND ".join(kv_parts) + ")" if kv_parts else "1 = 1"
         return _WhereExprParser(text, params, residuals).parse()
 
     if isinstance(clause, Sequence) and not isinstance(clause, (bytes, bytearray)):
@@ -1327,7 +1327,7 @@ class GribCatalog:
         follow_symlinks: bool = False,
         include_archives: bool | None = None,
         _allow_missing_explicit: bool = True,
-    ) -> dict[str, int]:
+    ) -> dict[str, Any]:
         """Incrementally update catalog entries using ``(file_path, mtime_ns, file_size)``."""
         if self.readonly:
             raise PermissionError("cannot update a readonly GribCatalog")
