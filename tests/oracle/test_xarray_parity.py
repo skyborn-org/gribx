@@ -71,8 +71,6 @@ def _assert_datasets_parity(
         assert vg.dtype == vc.dtype, f"var {vname} dtype mismatch"
         np.testing.assert_allclose(vg.values, vc.values, rtol=0.0, atol=data_atol, equal_nan=True)
         for ak, aval in vc.attrs.items():
-            if ak == "GRIB_missingValue":
-                continue
             assert ak in vg.attrs, f"missing attr {ak} on {vname}"
             if isinstance(aval, np.ndarray):
                 np.testing.assert_allclose(vg.attrs[ak], aval, rtol=1e-6, atol=1e-9)
@@ -364,3 +362,77 @@ def test_dense_zero_copy_and_sparse_bounded_chunk_paths(monkeypatch: pytest.Monk
         expected_masked = expected.copy()
         expected_masked[0, 1, 0] = np.nan
         np.testing.assert_allclose(actual_sparse, expected_masked, rtol=0.0, atol=0.0, equal_nan=True)
+
+
+def test_xarray_missing_value_indicator_and_low_level_parity() -> None:
+    import gribx
+    import gribx.hypercube as hypercube
+
+    path = _sample_path("fields_with_missing_values.grib")
+    expected_indicator = float(np.finfo(np.float32).max)
+
+    # Low-level GribIndex preserves ecCodes' 9999.0 missingValue
+    idx = gribx.GribIndex.open(str(path))
+    assert idx.meta_one(0)["missingValue"] == 9999.0
+
+    # All xarray paths expose cfgrib-compatible float32 max GRIB_missingValue
+    with xr.open_dataset(path, engine="gribx") as ds_xr:
+        assert ds_xr["t2m"].attrs["GRIB_missingValue"] == expected_indicator
+
+    with gribx.open_dataset(path) as ds_gx:
+        assert ds_gx["t2m"].attrs["GRIB_missingValue"] == expected_indicator
+
+    ds_list = gribx.open_datasets(path)
+    try:
+        assert len(ds_list) == 1
+        assert ds_list[0]["t2m"].attrs["GRIB_missingValue"] == expected_indicator
+    finally:
+        for d in ds_list:
+            d.close()
+
+    with hypercube.extract_points(path, [0.0], [0.0]) as ds_pts:
+        assert ds_pts["t2m"].attrs["GRIB_missingValue"] == expected_indicator
+
+
+def test_grib1_ldn17_sst_total_number_parity(tmp_path: pathlib.Path) -> None:
+    eccodes = pytest.importorskip("eccodes")
+    pytest.importorskip("cfgrib")
+    import gribx
+
+    gid = eccodes.codes_grib_new_from_samples("GRIB1")
+    try:
+        eccodes.codes_set(gid, "centre", 98)
+        eccodes.codes_set(gid, "table2Version", 128)
+        eccodes.codes_set(gid, "indicatorOfParameter", 34)  # sst
+        eccodes.codes_set(gid, "indicatorOfTypeOfLevel", 1)  # surface
+        eccodes.codes_set(gid, "setLocalDefinition", 1)
+        eccodes.codes_set(gid, "localDefinitionNumber", 17)
+        eccodes.codes_set(gid, "marsClass", "ea")
+        eccodes.codes_set(gid, "marsType", "an")
+        eccodes.codes_set(gid, "marsStream", "oper")
+        eccodes.codes_set(gid, "experimentVersionNumber", "0001")
+        eccodes.codes_set(gid, "perturbationNumber", 0)
+        raw_msg = bytearray(eccodes.codes_get_message(gid))
+    finally:
+        eccodes.codes_release(gid)
+
+    # Set sec1[50] (octet 51, numberOfForecastsInEnsemble slot) to non-zero 51;
+    # ecCodes still leaves totalNumber undefined for ldn=17.
+    raw_msg[8 + 50] = 51
+    grib_path = tmp_path / "sst_ldn17.grib"
+    grib_path.write_bytes(bytes(raw_msg))
+
+    gi = gribx.GribIndex.open(str(grib_path))
+    meta = gi.meta_one(0)
+    assert meta["localDefinitionNumber"] == 17
+    assert meta["number"] == 0
+    assert "totalNumber" not in meta
+    assert meta["missingValue"] == 9999.0
+
+    with (
+        xr.open_dataset(grib_path, engine="gribx") as ds_gx,
+        xr.open_dataset(grib_path, engine="cfgrib", backend_kwargs={"indexpath": ""}) as ds_cf,
+    ):
+        _assert_datasets_parity(ds_gx, ds_cf)
+        assert "GRIB_totalNumber" not in ds_gx["sst"].attrs
+        assert ds_gx["sst"].attrs["GRIB_missingValue"] == float(np.finfo(np.float32).max)
