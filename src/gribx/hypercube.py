@@ -2418,6 +2418,11 @@ def read_data_var_attrs(
     required_set = set(required_keys)
     attributes: dict[str, Any] = {}
     for key in extra_keys:
+        if key == "missingValue":
+            # cfgrib overrides ecCodes' missingValue (9999.0) with float32 max on DataArray attrs
+            # while low-level GribIndex metadata keeps 9999.0 for ecCodes parity.
+            attributes["GRIB_missingValue"] = MISSING_VALUE_INDICATOR
+            continue
         try:
             value = first[key]
         except Exception:

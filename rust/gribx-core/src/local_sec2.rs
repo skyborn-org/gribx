@@ -280,17 +280,31 @@ pub(crate) fn scan_grib1_local_header(sec1: &[u8]) -> Grib1LocalHeader {
         }
     }
 
-    if sec1.len() >= 51 && matches!(ldn, 1 | 2 | 14 | 17 | 18 | 26 | 30 | 32 | 36) {
-        out.number = Some(sec1[49] as i64);
-        out.total_number = Some(sec1[50] as i64);
-    } else if sec1.len() >= 64 && matches!(ldn, 12 | 16) {
-        out.number = Some(u16_be(&sec1[49..51]) as i64);
-        out.total_number = Some(u16_be(&sec1[62..64]) as i64);
-    } else if sec1.len() >= 57 && matches!(ldn, 15 | 23) {
-        out.number = Some(u16_be(&sec1[49..51]) as i64);
-        if ldn == 15 {
+    match ldn {
+        // ECMWF GRIB1 local definitions verified against ecCodes 2.50.0:
+        // ldn 17 (SST/sea-ice) defines `number` (1 byte @ 49) but leaves `totalNumber` undefined.
+        1 | 2 | 14 | 18 | 26 | 30 | 32 | 36 if sec1.len() >= 51 => {
+            out.number = Some(sec1[49] as i64);
+            out.total_number = Some(sec1[50] as i64);
+        }
+        17 if sec1.len() >= 50 => {
+            out.number = Some(sec1[49] as i64);
+        }
+        12 | 16 if sec1.len() >= 64 => {
+            out.number = Some(u16_be(&sec1[49..51]) as i64);
+            out.total_number = Some(u16_be(&sec1[62..64]) as i64);
+        }
+        15 if sec1.len() >= 57 => {
+            out.number = Some(u16_be(&sec1[49..51]) as i64);
             out.total_number = Some(u16_be(&sec1[55..57]) as i64);
         }
+        23 if sec1.len() >= 51 => {
+            out.number = Some(u16_be(&sec1[49..51]) as i64);
+            if sec1.len() >= 82 {
+                out.total_number = Some(u16_be(&sec1[80..82]) as i64);
+            }
+        }
+        _ => {}
     }
     out
 }
@@ -852,6 +866,33 @@ mod tests {
         assert_eq!(parsed.extension_int("systemNumber"), Some(5));
         assert_eq!(parsed.extension_int("methodNumber"), Some(1));
         assert_eq!(parsed.raw_slice(), &s1[40..]);
+
+        // ldn=17 (SST/sea-ice): number is defined at byte 49, totalNumber is undefined
+        // even when byte 50 is non-zero.
+        let mut s1_17 = vec![0u8; 96];
+        s1_17[4] = 98;
+        s1_17[40] = 17;
+        s1_17[41] = 23;
+        s1_17[42] = 2;
+        s1_17[43..45].copy_from_slice(&1025u16.to_be_bytes());
+        s1_17[45..49].copy_from_slice(b"0001");
+        s1_17[49] = 0;
+        s1_17[50] = 51;
+        let hdr_17 = scan_grib1_local_header(&s1_17);
+        assert_eq!(hdr_17.local_definition_number, Some(17));
+        assert_eq!(hdr_17.number, Some(0));
+        assert_eq!(hdr_17.total_number, None);
+
+        // ldn=23 (coupled means): 2-byte number at [49..51], 2-byte totalNumber at [80..82]
+        let mut s1_23 = vec![0u8; 84];
+        s1_23[4] = 98;
+        s1_23[40] = 23;
+        s1_23[49..51].copy_from_slice(&300u16.to_be_bytes());
+        s1_23[80..82].copy_from_slice(&400u16.to_be_bytes());
+        let hdr_23 = scan_grib1_local_header(&s1_23);
+        assert_eq!(hdr_23.local_definition_number, Some(23));
+        assert_eq!(hdr_23.number, Some(300));
+        assert_eq!(hdr_23.total_number, Some(400));
     }
 
     fn hex_to_bytes(hex: &str) -> Vec<u8> {
@@ -901,6 +942,22 @@ for ldn, extra in [
     eccodes.codes_release(gid)
     print(f'g2_{ldn}:{msg.hex()}')
 
+# GRIB1 ECMWF local definitions audited for number / totalNumber parity
+for ldn in [1, 2, 12, 14, 15, 16, 17, 18, 23, 26, 30, 32, 36]:
+    gid = eccodes.codes_grib_new_from_samples('GRIB1')
+    eccodes.codes_set(gid, 'centre', 98)
+    eccodes.codes_set(gid, 'setLocalDefinition', 1)
+    eccodes.codes_set(gid, 'localDefinitionNumber', ldn)
+    num_key = 'clusterNumber' if ldn in (2, 32) else 'perturbationNumber'
+    tot_key = 'totalNumberOfClusters' if ldn in (2, 32) else 'numberOfForecastsInEnsemble'
+    eccodes.codes_set(gid, num_key, 0 if ldn == 17 else 7)
+    eccodes.codes_set(gid, tot_key, 51)
+    exp_num = eccodes.codes_get(gid, 'number') if eccodes.codes_is_defined(gid, 'number') else -1
+    exp_tot = eccodes.codes_get(gid, 'totalNumber') if eccodes.codes_is_defined(gid, 'totalNumber') else -1
+    msg = eccodes.codes_get_message(gid)
+    eccodes.codes_release(gid)
+    print(f'g1_audit_{ldn}:{exp_num}:{exp_tot}:{msg.hex()}')
+
 # GRIB1 ECMWF local definition 15
 gid = eccodes.codes_grib_new_from_samples('GRIB1')
 eccodes.codes_set(gid, 'centre', 98)
@@ -930,6 +987,33 @@ print(f'g1_15:{msg.hex()}')
         let stdout = String::from_utf8(out.stdout).unwrap();
         let mut seen = 0usize;
         for line in stdout.lines() {
+            if let Some(rest) = line.strip_prefix("g1_audit_") {
+                let parts: Vec<&str> = rest.splitn(4, ':').collect();
+                assert_eq!(parts.len(), 4);
+                let ldn: i64 = parts[0].parse().unwrap();
+                let exp_num: i64 = parts[1].parse().unwrap();
+                let exp_tot: i64 = parts[2].parse().unwrap();
+                let raw = hex_to_bytes(parts[3]);
+                let gf = GribFile::from_bytes(raw);
+                let metas = gf.resolve_all_meta(reg, false, false);
+                assert_eq!(metas.len(), 1);
+                assert_eq!(
+                    metas[0].number,
+                    (exp_num >= 0).then_some(exp_num),
+                    "number mismatch for GRIB1 ldn={ldn}"
+                );
+                assert_eq!(
+                    metas[0].total_number,
+                    (exp_tot >= 0).then_some(exp_tot),
+                    "total_number mismatch for GRIB1 ldn={ldn}"
+                );
+                if ldn == 17 {
+                    assert_eq!(metas[0].number, Some(0));
+                    assert_eq!(metas[0].total_number, None);
+                }
+                seen += 1;
+                continue;
+            }
             let Some((tag, hx)) = line.split_once(':') else {
                 continue;
             };
@@ -974,7 +1058,7 @@ print(f'g1_15:{msg.hex()}')
             }
             seen += 1;
         }
-        assert_eq!(seen, 5);
+        assert_eq!(seen, 18);
     }
 
     #[test]
