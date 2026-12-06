@@ -12,6 +12,7 @@ pub mod packing;
 pub mod second_order;
 pub mod sections;
 pub mod template;
+pub mod writer;
 
 use std::io::Write;
 use std::ops::Range;
@@ -55,6 +56,7 @@ pub use template::{
     is_supported_template_override_key, TemplateHints, TemplateOverrides, TemplatePacking,
     SUPPORTED_TEMPLATE_OVERRIDE_KEYS,
 };
+pub use writer::{Grib1StreamJob, GribStreamWriter, TemplateFile, TemplateSubmessageInfo};
 
 use crate::error::EncodeError;
 

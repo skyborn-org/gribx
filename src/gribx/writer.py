@@ -10,10 +10,9 @@ import os
 import sys
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import xarray as xr
 
 from . import (
     JumpInfo,
@@ -21,6 +20,24 @@ from . import (
     lookup_grib2_param,
     write_grib2_messages,
 )
+
+if TYPE_CHECKING:
+    import xarray as xr
+
+try:
+    from ._gribx_rs import (
+        _RustGribWriter,
+        write_grib_from_template_file as _write_grib_from_template_file,
+    )
+except ImportError:  # pragma: no cover
+    _RustGribWriter = None  # type: ignore[assignment,misc]
+    _write_grib_from_template_file = None  # type: ignore[assignment]
+
+
+def _xr():
+    import xarray as xr
+
+    return xr
 
 sys.dont_write_bytecode = True
 
@@ -740,6 +757,7 @@ def _normalize_mode(mode: str) -> str:
 
 
 def _as_dataset(dataset: xr.Dataset | xr.DataArray) -> xr.Dataset:
+    xr = _xr()
     if isinstance(dataset, xr.Dataset):
         return dataset
     if isinstance(dataset, xr.DataArray):
@@ -754,6 +772,94 @@ def _as_dataset(dataset: xr.Dataset | xr.DataArray) -> xr.Dataset:
                 name = "unknown"
         return dataset.to_dataset(name=name, promote_attrs=False)
     raise TypeError(f"expected xarray.Dataset or xarray.DataArray, got {type(dataset).__name__}")
+
+
+def _contiguous_float_array(raw: np.ndarray, *, bits_per_value: int | None) -> np.ndarray:
+    """Return a C-contiguous ``float32`` or ``float64`` view/copy without unnecessary f32->f64 promotion."""
+    target_dtype = (
+        np.float32
+        if (
+            (bits_per_value is None or bits_per_value <= 32)
+            and raw.dtype.kind == "f"
+            and raw.dtype.itemsize == 4
+        )
+        else np.float64
+    )
+    return np.ascontiguousarray(raw, dtype=target_dtype)
+
+
+def _infer_array_grid_meta(arr: np.ndarray, meta: dict[str, Any]) -> None:
+    """Populate default 2D/1D grid dimensions onto ``meta`` when encoding without a template."""
+    grid_type = meta.get("gridType", "regular_ll")
+    if (
+        arr.ndim == 2
+        and "Nx" not in meta
+        and "Ni" not in meta
+        and "Ny" not in meta
+        and "Nj" not in meta
+        and grid_type
+        not in (
+            "reduced_gg",
+            "healpix",
+            "unstructured_grid",
+            "triangular_grid",
+            "irregular_latlon",
+            "azimuth_range",
+            "cross_section",
+            "Hovmoller",
+            "hovmoller",
+            "time_section",
+            "sh",
+            "rotated_sh",
+            "stretched_sh",
+            "stretched_rotated_sh",
+            "mercator_bf",
+            "polar_stereographic_bf",
+            "lambert_bf",
+        )
+    ):
+        meta["Ny"], meta["Nx"] = int(arr.shape[0]), int(arr.shape[1])
+    elif (
+        arr.ndim == 2
+        and grid_type == "azimuth_range"
+        and "Nr" not in meta
+        and "numberOfRadials" not in meta
+        and "Nb" not in meta
+        and "numberOfDataBinsAlongRadials" not in meta
+    ):
+        meta["Nr"], meta["Nb"] = int(arr.shape[0]), int(arr.shape[1])
+    elif (
+        arr.ndim == 1
+        and grid_type == "healpix"
+        and "Nside" not in meta
+        and "N" not in meta
+    ):
+        meta["Nside"] = _infer_healpix_nside(int(arr.size), "encode_grib2 array")
+
+
+def _classify_template(
+    template: bytes | bytearray | memoryview | str | os.PathLike[str] | None,
+) -> tuple[bytes | None, str | None]:
+    """Return ``(template_bytes, template_path)`` for a bytes-like or path-like template."""
+    if template is None:
+        return None, None
+    if isinstance(template, (str, os.PathLike)):
+        fspath = os.fspath(template)
+        return None, os.fsdecode(fspath) if isinstance(fspath, bytes) else fspath
+    if isinstance(template, (bytes, bytearray, memoryview)):
+        return bytes(template), None
+    raise TypeError(f"template must be bytes-like or path-like, got {type(template).__name__}")
+
+
+def _write_jump_info_sidecar(sidecar_path: str | os.PathLike[str], jump_infos: list[JumpInfo]) -> None:
+    """Atomically write a ``JumpInfo`` JSON sidecar file."""
+    sidecar_p = os.fspath(sidecar_path)
+    parent = os.path.dirname(sidecar_p) or "."
+    base = os.path.basename(sidecar_p)
+    tmp_p = os.path.join(parent, f".{base}.tmp.{os.getpid()}")
+    with open(tmp_p, "w", encoding="utf-8") as fh:
+        fh.write(JumpInfo.sidecar_to_json(jump_infos))
+    os.replace(tmp_p, sidecar_p)
 
 
 def _encode_kwargs_from_meta(meta: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -834,12 +940,7 @@ def encode_grib2(values: Any, **meta: Any) -> bytes:
     raw = np.asarray(values)
     clean_meta, enc = _encode_kwargs_from_meta(meta)
     bpv = enc["bits_per_value"]
-    target_dtype = (
-        np.float32
-        if (bpv is not None and bpv <= 32 and raw.dtype.kind == "f" and raw.dtype.itemsize == 4)
-        else np.float64
-    )
-    arr = np.ascontiguousarray(raw, dtype=target_dtype)
+    arr = _contiguous_float_array(raw, bits_per_value=bpv)
     edition = enc["edition"]
     if edition not in (1, 2):
         raise ValueError(f"unsupported GRIB edition {edition!r}, expected 1 or 2")
@@ -847,51 +948,7 @@ def encode_grib2(values: Any, **meta: Any) -> bytes:
         enc["packing"] or "template", enc["fallback"]
     )
     if enc["template"] is None:
-        grid_type = clean_meta.get("gridType", "regular_ll")
-        if (
-            arr.ndim == 2
-            and "Nx" not in clean_meta
-            and "Ni" not in clean_meta
-            and "Ny" not in clean_meta
-            and "Nj" not in clean_meta
-            and grid_type
-            not in (
-                "reduced_gg",
-                "healpix",
-                "unstructured_grid",
-                "triangular_grid",
-                "irregular_latlon",
-                "azimuth_range",
-                "cross_section",
-                "Hovmoller",
-                "hovmoller",
-                "time_section",
-                "sh",
-                "rotated_sh",
-                "stretched_sh",
-                "stretched_rotated_sh",
-                "mercator_bf",
-                "polar_stereographic_bf",
-                "lambert_bf",
-            )
-        ):
-            clean_meta["Ny"], clean_meta["Nx"] = int(arr.shape[0]), int(arr.shape[1])
-        elif (
-            arr.ndim == 2
-            and grid_type == "azimuth_range"
-            and "Nr" not in clean_meta
-            and "numberOfRadials" not in clean_meta
-            and "Nb" not in clean_meta
-            and "numberOfDataBinsAlongRadials" not in clean_meta
-        ):
-            clean_meta["Nr"], clean_meta["Nb"] = int(arr.shape[0]), int(arr.shape[1])
-        elif (
-            arr.ndim == 1
-            and grid_type == "healpix"
-            and "Nside" not in clean_meta
-            and "N" not in clean_meta
-        ):
-            clean_meta["Nside"] = _infer_healpix_nside(int(arr.size), "encode_grib2 array")
+        _infer_array_grid_meta(arr, clean_meta)
 
     defs_list = enc["definitions_path"]
     if needs_eccodes_jpeg:
@@ -953,28 +1010,73 @@ def _extract_time_coord(da: xr.DataArray) -> str | None:
     return None
 
 
-def _build_messages_for_var(
+def _resolve_template_match_keys(
+    var_name: str,
+    da: xr.DataArray,
+    grib_keys: Mapping[str, Any],
+) -> tuple[str | None, str | None, int | None, str | None, int | None]:
+    """Return ``(match_sn, match_cf, match_pid, fallback_sn, fallback_pid)`` for template file lookup."""
+    attr_sn_raw = da.attrs.get("GRIB_shortName")
+    attr_cf_raw = da.attrs.get("GRIB_cfVarName")
+    attr_pid_raw = da.attrs.get("GRIB_paramId")
+    attr_sn = str(attr_sn_raw) if attr_sn_raw not in (None, "", "unknown", "undef") else None
+    attr_cf = str(attr_cf_raw) if attr_cf_raw not in (None, "", "unknown", "undef") else None
+    attr_pid = int(attr_pid_raw) if attr_pid_raw not in (None, 0) else None
+
+    var_sn = (
+        None
+        if var_name in ("unknown", "undef", "")
+        else _CF_TO_SHORTNAME.get(var_name, var_name)
+    )
+    var_cf = None if var_name in ("unknown", "undef", "") else var_name
+
+    gk_sn_raw = grib_keys.get("shortName")
+    gk_pid_raw = grib_keys.get("paramId")
+    gk_sn = str(gk_sn_raw) if gk_sn_raw not in (None, "", "unknown", "undef") else None
+    gk_pid = int(gk_pid_raw) if gk_pid_raw not in (None, 0) else None
+
+    match_sn = attr_sn or var_sn
+    match_cf = attr_cf or var_cf
+    match_pid = attr_pid
+    if match_sn is None and match_cf is None and match_pid is None:
+        return gk_sn, None, gk_pid, None, None
+    return match_sn, match_cf, match_pid, gk_sn, gk_pid
+
+
+def _prepare_var_fields(
     var_name: str,
     da: xr.DataArray,
     global_meta: dict[str, Any],
     grib_keys: dict[str, Any],
     *,
     no_warn: bool,
-    packing: str | None,
     bits_per_value: int | None,
-    decimal_scale_factor: int | None,
-    precision: int,
-    template_bytes: bytes | None,
+    has_template: bool,
+    strip_attr_param: bool = False,
     definitions_path: list[str] | None = None,
-    sub_index: int = 0,
     edition: int = 2,
-) -> list[tuple[np.ndarray, dict[str, Any], str | None, int | None, int | None, int, bytes | None, int]]:
-    has_template = template_bytes is not None
+) -> tuple[np.ndarray, list[dict[str, Any]]]:
+    """Prepare contiguous ``(n_fields, n_pts)`` float values and per-field metadata dicts."""
     spatial_dims, layout_kind = _detect_spatial_dims(da)
     meta_base = dict(global_meta)
-    meta_base.update(_extract_grib_attrs(da.attrs))
+    attr_meta = _extract_grib_attrs(da.attrs)
+    if has_template:
+        if attr_meta.get("shortName") in ("unknown", "undef"):
+            attr_meta.pop("shortName", None)
+        if attr_meta.get("cfVarName") in ("unknown", "undef"):
+            attr_meta.pop("cfVarName", None)
+        if attr_meta.get("paramId") == 0:
+            attr_meta.pop("paramId", None)
+        if attr_meta.get("typeOfLevel") in ("unknown", "undef"):
+            attr_meta.pop("typeOfLevel", None)
+        if attr_meta.get("stepType") in ("unknown", "undef"):
+            attr_meta.pop("stepType", None)
+        if strip_attr_param:
+            attr_meta.pop("shortName", None)
+            attr_meta.pop("cfVarName", None)
+            attr_meta.pop("paramId", None)
+    meta_base.update(attr_meta)
     meta_base.update(grib_keys)
-    # Apply explicit overrides only after reading coordinate defaults below too.
 
     if not has_template:
         _populate_spatial_meta(da, spatial_dims, layout_kind, meta_base)
@@ -1008,52 +1110,46 @@ def _build_messages_for_var(
     elif level_coord is not None or "typeOfLevel" in meta_base or "typeOfLevel" in grib_keys:
         meta_base["typeOfLevel"] = grib_keys.get("typeOfLevel", resolved_tol)
 
-    if edition == 2:
-        _resolve_param_triplet(
-            var_name,
-            meta_base,
-            has_template=has_template,
-            definitions_path=definitions_path,
-        )
-    elif (
-        not has_template
-        and "indicatorOfParameter" not in meta_base
-        and "paramId" not in meta_base
-        and "shortName" not in meta_base
-    ):
-        _resolve_param_triplet(
-            var_name,
-            meta_base,
-            has_template=True,
-            definitions_path=definitions_path,
-        )
-        if (
-            "shortName" not in meta_base
-            and "cfVarName" not in meta_base
-            and var_name
-            and var_name != "unknown"
+    if not (has_template and strip_attr_param):
+        if edition == 2:
+            _resolve_param_triplet(
+                var_name,
+                meta_base,
+                has_template=has_template,
+                definitions_path=definitions_path,
+            )
+        elif (
+            not has_template
+            and "indicatorOfParameter" not in meta_base
+            and "paramId" not in meta_base
+            and "shortName" not in meta_base
         ):
-            meta_base["shortName"] = _CF_TO_SHORTNAME.get(var_name, var_name)
+            _resolve_param_triplet(
+                var_name,
+                meta_base,
+                has_template=True,
+                definitions_path=definitions_path,
+            )
+            if (
+                "shortName" not in meta_base
+                and "cfVarName" not in meta_base
+                and var_name
+                and var_name != "unknown"
+            ):
+                meta_base["shortName"] = _CF_TO_SHORTNAME.get(var_name, var_name)
 
     header_dims = tuple(d for d in da.dims if d not in spatial_dims)
     da_ordered = da.transpose(*(header_dims + spatial_dims))
     raw_vals = np.asarray(da_ordered.values)
-    target_dtype = (
-        np.float32
-        if (
-            bits_per_value is not None
-            and bits_per_value <= 32
-            and raw_vals.dtype.kind == "f"
-            and raw_vals.dtype.itemsize == 4
-        )
-        else np.float64
-    )
-    arr_np = np.ascontiguousarray(raw_vals, dtype=target_dtype)
+    arr_np = _contiguous_float_array(raw_vals, bits_per_value=bits_per_value)
 
     # Pre-extract scalar coordinates not in header_dims
     scalar_time = (
         _to_datetime(np.asarray(da.coords[time_coord].values)[()])
-        if time_coord is not None and time_coord not in header_dims and da.coords[time_coord].ndim == 0
+        if time_coord is not None
+        and time_coord in da.coords
+        and time_coord not in header_dims
+        and da.coords[time_coord].ndim == 0
         else None
     )
     scalar_step = (
@@ -1061,12 +1157,16 @@ def _build_messages_for_var(
             np.asarray(da.coords[step_coord].values)[()],
             da.coords[step_coord].attrs.get("units"),
         )
-        if step_coord is not None and step_coord not in header_dims and da.coords[step_coord].ndim == 0
+        if step_coord is not None
+        and step_coord in da.coords
+        and step_coord not in header_dims
+        and da.coords[step_coord].ndim == 0
         else None
     )
     scalar_number = (
         int(da.coords[number_coord].values.item())
         if number_coord is not None
+        and number_coord in da.coords
         and number_coord not in header_dims
         and da.coords[number_coord].ndim == 0
         else None
@@ -1074,12 +1174,13 @@ def _build_messages_for_var(
     scalar_level = (
         _normalize_value(da.coords[level_coord].values.item())
         if level_coord is not None
+        and level_coord in da.coords
         and level_coord not in header_dims
         and da.coords[level_coord].ndim == 0
         else None
     )
 
-    if number_coord is not None and number_coord in header_dims:
+    if number_coord is not None and number_coord in header_dims and number_coord in da.coords:
         num_vals = np.asarray(da.coords[number_coord].values, dtype=np.int64)
         default_total_number = int(max(num_vals.size, int(num_vals.max()) if num_vals.size else 0))
     elif scalar_number is not None:
@@ -1087,15 +1188,50 @@ def _build_messages_for_var(
     else:
         default_total_number = None
 
-    # Pre-cache 1D header coordinate values and pre-apply invariant metadata once.
-    step_units_hint = da.coords[step_coord].attrs.get("units") if step_coord else None
+    step_units_hint = (
+        da.coords[step_coord].attrs.get("units")
+        if step_coord and step_coord in da.coords
+        else None
+    )
     step_type_default = str(meta_base.get("stepType", "instant"))
     is_stat_step = step_type_default in _STAT_STEP_TYPES
 
-    time_ax = header_dims.index(time_coord) if (time_coord is not None and time_coord in header_dims) else None
-    step_ax = header_dims.index(step_coord) if (step_coord is not None and step_coord in header_dims) else None
-    number_ax = header_dims.index(number_coord) if (number_coord is not None and number_coord in header_dims) else None
-    level_ax = header_dims.index(level_coord) if (level_coord is not None and level_coord in header_dims) else None
+    time_ax = (
+        header_dims.index(time_coord)
+        if (
+            time_coord is not None
+            and time_coord in header_dims
+            and (not has_template or time_coord in da.coords)
+        )
+        else None
+    )
+    step_ax = (
+        header_dims.index(step_coord)
+        if (
+            step_coord is not None
+            and step_coord in header_dims
+            and (not has_template or step_coord in da.coords)
+        )
+        else None
+    )
+    number_ax = (
+        header_dims.index(number_coord)
+        if (
+            number_coord is not None
+            and number_coord in header_dims
+            and (not has_template or number_coord in da.coords)
+        )
+        else None
+    )
+    level_ax = (
+        header_dims.index(level_coord)
+        if (
+            level_coord is not None
+            and level_coord in header_dims
+            and (not has_template or level_coord in da.coords)
+        )
+        else None
+    )
 
     if time_ax is not None:
         raw_t = (
@@ -1187,9 +1323,7 @@ def _build_messages_for_var(
         meta_base.pop(key, None)
 
     has_default_start_step = "startStep" in meta_base
-    messages: list[
-        tuple[np.ndarray, dict[str, Any], str | None, int | None, int | None, int, bytes | None, int]
-    ] = []
+    field_metas: list[dict[str, Any]] = []
     index_iter: Iterable[tuple[int, ...]] = (
         itertools.product(*(range(da.sizes[d]) for d in header_dims)) if header_dims else ((),)
     )
@@ -1223,57 +1357,71 @@ def _build_messages_for_var(
         if post_overrides:
             msg_meta.update(post_overrides)
 
-        slice_arr = arr_np[idx_tuple] if idx_tuple else arr_np
-        values_1d = (
-            slice_arr.ravel()
-            if slice_arr.flags.c_contiguous
-            else np.ascontiguousarray(slice_arr, dtype=target_dtype).ravel()
-        )
-        messages.append(
-            (
-                values_1d,
-                msg_meta,
-                packing,
-                bits_per_value,
-                decimal_scale_factor,
-                precision,
-                template_bytes,
-                sub_index,
-            )
-        )
+        field_metas.append(msg_meta)
 
-    return messages
+    n_fields = len(field_metas)
+    n_pts = math.prod(int(da.sizes[d]) for d in spatial_dims)
+    arr_2d = arr_np.reshape(n_fields, n_pts)
+    return arr_2d, field_metas
 
 
-def to_grib(
-    dataset: xr.Dataset | xr.DataArray,
-    path: str | os.PathLike[str],
-    mode: str = "wb",
-    no_warn: bool = False,
-    grib_keys: Mapping[str, Any] | None = None,
+def _build_messages_for_var(
+    var_name: str,
+    da: xr.DataArray,
+    global_meta: dict[str, Any],
+    grib_keys: dict[str, Any],
     *,
-    packing: str | None | Any = _UNSET,
-    bits_per_value: int | None | Any = _UNSET,
-    decimal_scale_factor: int | None | Any = _UNSET,
-    precision: int | Any = _UNSET,
-    template: bytes | bytearray | memoryview | None = None,
-    definitions_path: Sequence[str | os.PathLike[str]] | None = None,
-    fallback: str = "none",
-    edition: int | Any = _UNSET,
-    bundle_submessages: bool = False,
+    no_warn: bool,
+    packing: str | None,
+    bits_per_value: int | None,
+    decimal_scale_factor: int | None,
+    precision: int,
+    template_bytes: bytes | None,
+    definitions_path: list[str] | None = None,
     sub_index: int = 0,
-    key_overrides: Mapping[str, Any] | None = None,
-    jump_info_path: str | os.PathLike[str] | None = None,
-    return_jump_info: bool = False,
-) -> list[JumpInfo] | None:
-    """Write an ``xarray.Dataset`` or ``xarray.DataArray`` to a GRIB1 or GRIB2 file."""
-    ds = _as_dataset(dataset)
-    if not ds.data_vars:
-        raise ValueError("cannot write empty Dataset with no data variables to GRIB2")
-    if sub_index < 0:
-        raise ValueError(f"sub_index={sub_index} must be >= 0")
+    edition: int = 2,
+) -> list[tuple[np.ndarray, dict[str, Any], str | None, int | None, int | None, int, bytes | None, int]]:
+    arr_2d, field_metas = _prepare_var_fields(
+        var_name,
+        da,
+        global_meta,
+        grib_keys,
+        no_warn=no_warn,
+        bits_per_value=bits_per_value,
+        has_template=(template_bytes is not None),
+        strip_attr_param=False,
+        definitions_path=definitions_path,
+        edition=edition,
+    )
+    return [
+        (
+            arr_2d[i],
+            msg_meta,
+            packing,
+            bits_per_value,
+            decimal_scale_factor,
+            precision,
+            template_bytes,
+            sub_index,
+        )
+        for i, msg_meta in enumerate(field_metas)
+    ]
 
-    norm_mode = _normalize_mode(mode)
+
+def _resolve_writer_controls(
+    grib_keys: Mapping[str, Any] | None,
+    *,
+    packing: str | None | Any,
+    bits_per_value: int | None | Any,
+    decimal_scale_factor: int | None | Any,
+    precision: int | Any,
+    edition: int | Any,
+    has_template: bool,
+    fallback: str = "none",
+    key_overrides: Mapping[str, Any] | None = None,
+    definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+) -> dict[str, Any]:
+    """Normalize shared encoding controls for ``to_grib`` and ``GribWriter``."""
     clean_grib_keys = {k: _normalize_value(v) for k, v in (grib_keys or {}).items() if v is not None}
     gk_packing = clean_grib_keys.pop("packingType", None)
     gk_bpv = clean_grib_keys.pop("bitsPerValue", None)
@@ -1281,7 +1429,6 @@ def to_grib(
     gk_precision = clean_grib_keys.pop("precision", None)
     gk_edition = clean_grib_keys.pop("edition", None)
 
-    has_template = template is not None
     if packing is _UNSET:
         resolved_packing: str | None = (
             str(gk_packing) if gk_packing is not None else (None if has_template else "simple")
@@ -1317,6 +1464,7 @@ def to_grib(
         if precision is _UNSET
         else precision
     )
+    edition_explicit = (edition is not _UNSET) or (gk_edition is not None)
     resolved_edition = int(
         (gk_edition if gk_edition is not None else 2)
         if edition is _UNSET
@@ -1324,14 +1472,8 @@ def to_grib(
     )
     if resolved_edition not in (1, 2):
         raise ValueError(f"unsupported GRIB edition {resolved_edition!r}, expected 1 or 2")
-    if resolved_edition == 1 and bundle_submessages:
-        raise ValueError("bundle_submessages=True is only supported for GRIB edition 2")
 
-    needs_eccodes_jpeg = _validate_fallback_and_packing(
-        resolved_packing or "template", fallback
-    )
-    if needs_eccodes_jpeg and resolved_edition != 2:
-        raise ValueError("fallback='eccodes' JPEG encoding is only supported for edition=2")
+    _validate_fallback_and_packing(resolved_packing or "template", fallback)
     defs_list = [os.fspath(p) for p in definitions_path] if definitions_path is not None else None
 
     if key_overrides is not None:
@@ -1345,16 +1487,159 @@ def to_grib(
     else:
         clean_key_overrides = None
 
+    return {
+        "grib_keys": clean_grib_keys,
+        "packing": resolved_packing,
+        "bits_per_value": resolved_bpv,
+        "decimal_scale_factor": resolved_dec_scale,
+        "precision": resolved_precision,
+        "edition": resolved_edition,
+        "edition_explicit": edition_explicit,
+        "definitions_path": defs_list,
+        "key_overrides": clean_key_overrides,
+    }
+
+
+def to_grib(
+    dataset: xr.Dataset | xr.DataArray,
+    path: str | os.PathLike[str],
+    mode: str = "wb",
+    no_warn: bool = False,
+    grib_keys: Mapping[str, Any] | None = None,
+    *,
+    packing: str | None | Any = _UNSET,
+    bits_per_value: int | None | Any = _UNSET,
+    decimal_scale_factor: int | None | Any = _UNSET,
+    precision: int | Any = _UNSET,
+    template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
+    definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+    fallback: str = "none",
+    edition: int | Any = _UNSET,
+    bundle_submessages: bool = False,
+    sub_index: int = 0,
+    key_overrides: Mapping[str, Any] | None = None,
+    jump_info_path: str | os.PathLike[str] | None = None,
+    return_jump_info: bool = False,
+    strict: bool = True,
+    append: bool = False,
+    variables: Sequence[str] | None = None,
+) -> list[JumpInfo] | None:
+    """Write an ``xarray.Dataset`` or ``xarray.DataArray`` to a GRIB1 or GRIB2 file."""
+    ds = _as_dataset(dataset)
+    if not ds.data_vars:
+        raise ValueError("cannot write empty Dataset with no data variables to GRIB2")
+    if sub_index < 0:
+        raise ValueError(f"sub_index={sub_index} must be >= 0")
+
+    if variables is not None:
+        var_list = [str(v) for v in variables]
+        if not var_list:
+            raise ValueError("cannot write empty variable selection to GRIB2")
+        missing_vars = [v for v in var_list if v not in ds.data_vars]
+        if missing_vars:
+            raise ValueError(
+                f"variable(s) {missing_vars!r} not found in Dataset; available: {list(ds.data_vars)}"
+            )
+        selected_items = [(v, ds[v]) for v in var_list]
+    else:
+        selected_items = [(str(k), v) for k, v in ds.data_vars.items()]
+
+    norm_mode = _normalize_mode(mode)
+    if append:
+        norm_mode = "ab"
+
+    template_bytes, template_path = _classify_template(template)
+    has_template = template is not None
+    ctrl = _resolve_writer_controls(
+        grib_keys,
+        packing=packing,
+        bits_per_value=bits_per_value,
+        decimal_scale_factor=decimal_scale_factor,
+        precision=precision,
+        edition=edition,
+        has_template=has_template,
+        fallback=fallback,
+        key_overrides=key_overrides,
+        definitions_path=definitions_path,
+    )
+    resolved_edition: int = ctrl["edition"]
+    if resolved_edition == 1 and bundle_submessages:
+        raise ValueError("bundle_submessages=True is only supported for GRIB edition 2")
+
     global_meta = _extract_grib_attrs(ds.attrs)
-    template_bytes = bytes(template) if template is not None else None
+    clean_grib_keys = ctrl["grib_keys"]
+    resolved_packing = ctrl["packing"]
+    resolved_bpv = ctrl["bits_per_value"]
+    resolved_dec_scale = ctrl["decimal_scale_factor"]
+    resolved_precision = ctrl["precision"]
+    defs_list = ctrl["definitions_path"]
+    clean_key_overrides = ctrl["key_overrides"]
+    want_jump_info = jump_info_path is not None or bool(return_jump_info)
+
+    if template_path is not None:
+        if _write_grib_from_template_file is None:
+            raise RuntimeError("gribx._gribx_rs extension is not built")
+        var_entries = []
+        for var_name, da in selected_items:
+            match_sn, match_cf, match_pid, fb_sn, fb_pid = _resolve_template_match_keys(
+                var_name, da, clean_grib_keys
+            )
+            arr_2d, field_metas = _prepare_var_fields(
+                var_name,
+                da,
+                global_meta,
+                clean_grib_keys,
+                no_warn=no_warn,
+                bits_per_value=resolved_bpv,
+                has_template=True,
+                strip_attr_param=True,
+                definitions_path=defs_list,
+                edition=resolved_edition,
+            )
+            var_entries.append(
+                (
+                    var_name,
+                    match_sn,
+                    match_cf,
+                    match_pid,
+                    fb_sn,
+                    fb_pid,
+                    arr_2d,
+                    field_metas,
+                    resolved_packing,
+                    resolved_bpv,
+                    resolved_dec_scale,
+                    resolved_precision,
+                    None,
+                )
+            )
+
+        res = _write_grib_from_template_file(
+            os.fspath(path),
+            template_path,
+            var_entries,
+            mode=norm_mode,
+            strict=bool(strict),
+            definitions_path=defs_list,
+            bundle_submessages=bundle_submessages,
+            edition=(resolved_edition if ctrl["edition_explicit"] else None),
+            key_overrides=clean_key_overrides,
+            return_jump_info=want_jump_info,
+        )
+        if want_jump_info:
+            _, jump_infos = res
+            if jump_info_path is not None:
+                _write_jump_info_sidecar(jump_info_path, jump_infos)
+            return jump_infos if return_jump_info else None
+        return None
 
     all_messages: list[
         tuple[np.ndarray, dict[str, Any], str | None, int | None, int | None, int, bytes | None, int]
     ] = []
-    for var_name, da in ds.data_vars.items():
+    for var_name, da in selected_items:
         all_messages.extend(
             _build_messages_for_var(
-                str(var_name),
+                var_name,
                 da,
                 global_meta,
                 clean_grib_keys,
@@ -1370,45 +1655,6 @@ def to_grib(
             )
         )
 
-    if needs_eccodes_jpeg:
-        from .fallback import repack_with_eccodes
-
-        repacked_msgs: list[bytes] = []
-        for values_1d, msg_meta, _, bpv, dec_scale, _, tmpl, s_idx in all_messages:
-            raw_ieee = (
-                encode_grib2_message(
-                    values_1d,
-                    msg_meta,
-                    packing="ieee",
-                    precision=2,
-                    template=tmpl,
-                    definitions_path=defs_list,
-                    sub_index=s_idx,
-                )
-                if defs_list is not None
-                else encode_grib2_message(
-                    values_1d,
-                    msg_meta,
-                    packing="ieee",
-                    precision=2,
-                    template=tmpl,
-                    sub_index=s_idx,
-                )
-            )
-            repacked_msgs.append(
-                repack_with_eccodes(
-                    raw_ieee,
-                    "grid_jpeg",
-                    bits_per_value=bpv if bpv is not None else 16,
-                    decimal_scale_factor=dec_scale if dec_scale is not None else 0,
-                )
-            )
-        with open(os.fspath(path), norm_mode) as fh:
-            for msg_bytes in repacked_msgs:
-                fh.write(msg_bytes)
-        return
-
-    want_jump_info = jump_info_path is not None or bool(return_jump_info)
     write_kwargs: dict[str, Any] = {"mode": norm_mode}
     if defs_list is not None:
         write_kwargs["definitions_path"] = defs_list
@@ -1422,16 +1668,597 @@ def to_grib(
         write_kwargs["return_jump_info"] = True
         _, jump_infos = write_grib2_messages(os.fspath(path), all_messages, **write_kwargs)
         if jump_info_path is not None:
-            sidecar_p = os.fspath(jump_info_path)
-            parent = os.path.dirname(sidecar_p) or "."
-            base = os.path.basename(sidecar_p)
-            tmp_p = os.path.join(parent, f".{base}.tmp.{os.getpid()}")
-            with open(tmp_p, "w", encoding="utf-8") as fh:
-                fh.write(JumpInfo.sidecar_to_json(jump_infos))
-            os.replace(tmp_p, sidecar_p)
+            _write_jump_info_sidecar(jump_info_path, jump_infos)
         return jump_infos if return_jump_info else None
     write_grib2_messages(os.fspath(path), all_messages, **write_kwargs)
     return None
+
+
+class GribWriter:
+    """Streaming GRIB1/GRIB2 writer backed by a persistent Rust ``BufWriter<File>``.
+
+    Supports context-manager atomic temp-file replacement (``atomic=True`` in ``mode="wb"``),
+    append mode (``mode="ab"`` or ``append=True``), single-message writes, Rayon-parallel
+    ``write_batch``, zero-copy ``write_array`` for ``xarray.DataArray``, raw ``write_message``,
+    optional template cloning (bytes or multi-message file path), and on-the-fly
+    ``JumpInfo`` collection.
+    """
+
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        mode: str = "wb",
+        *,
+        append: bool = False,
+        atomic: bool = True,
+        template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
+        packing: str | None | Any = _UNSET,
+        bits_per_value: int | None | Any = _UNSET,
+        decimal_scale_factor: int | None | Any = _UNSET,
+        precision: int | Any = _UNSET,
+        edition: int | Any = _UNSET,
+        sub_index: int = 0,
+        definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+        key_overrides: Mapping[str, Any] | None = None,
+        grib_keys: Mapping[str, Any] | None = None,
+        collect_jump_info: bool = False,
+        jump_info_path: str | os.PathLike[str] | None = None,
+        no_warn: bool = False,
+    ) -> None:
+        if _RustGribWriter is None:
+            raise RuntimeError("gribx._gribx_rs extension is not built")
+        if sub_index < 0:
+            raise ValueError(f"sub_index={sub_index} must be >= 0")
+
+        norm_mode = _normalize_mode(mode)
+        eff_append = bool(append) or (norm_mode == "ab")
+        template_bytes, template_path = _classify_template(template)
+        has_template = template is not None
+
+        ctrl = _resolve_writer_controls(
+            grib_keys,
+            packing=packing,
+            bits_per_value=bits_per_value,
+            decimal_scale_factor=decimal_scale_factor,
+            precision=precision,
+            edition=edition,
+            has_template=has_template,
+            key_overrides=key_overrides,
+            definitions_path=definitions_path,
+        )
+
+        self._path = os.fspath(path)
+        self._mode = "ab" if eff_append else "wb"
+        self._append = eff_append
+        self._atomic = bool(atomic)
+        self._template_bytes = template_bytes
+        self._template_path = template_path
+        self._grib_keys: dict[str, Any] = ctrl["grib_keys"]
+        self._packing: str | None = ctrl["packing"]
+        self._bits_per_value: int | None = ctrl["bits_per_value"]
+        self._decimal_scale_factor: int | None = ctrl["decimal_scale_factor"]
+        self._precision: int = ctrl["precision"]
+        self._edition: int = ctrl["edition"]
+        self._edition_explicit: bool = ctrl["edition_explicit"]
+        self._sub_index: int = int(sub_index)
+        self._definitions_path: list[str] | None = ctrl["definitions_path"]
+        self._key_overrides: dict[str, Any] | None = ctrl["key_overrides"]
+        self._collect_jump_info = bool(collect_jump_info) or (jump_info_path is not None)
+        self._jump_info_path = (
+            os.fspath(jump_info_path) if jump_info_path is not None else None
+        )
+        self._no_warn = bool(no_warn)
+
+        self._rs = _RustGribWriter(
+            self._path,
+            append=eff_append,
+            atomic=self._atomic,
+            template_path=template_path,
+            template_bytes=template_bytes,
+            definitions_path=self._definitions_path,
+            collect_jump_info=self._collect_jump_info,
+        )
+
+    @property
+    def path(self) -> str:
+        return self._path
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._rs.closed)
+
+    @property
+    def bytes_written(self) -> int:
+        return int(self._rs.bytes_written)
+
+    @property
+    def message_count(self) -> int:
+        return int(self._rs.message_count)
+
+    @property
+    def jump_infos(self) -> list[JumpInfo]:
+        return list(self._rs.jump_infos)
+
+    def _ensure_open(self) -> None:
+        if self._rs.closed:
+            raise ValueError("I/O operation on closed GribWriter")
+
+    def _merge_key_overrides(
+        self,
+        call_ko: Mapping[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        if call_ko is None:
+            return self._key_overrides
+        if not isinstance(call_ko, Mapping):
+            raise TypeError(
+                f"key_overrides must be a mapping, got {type(call_ko).__name__}"
+            )
+        clean_call = {str(k): _normalize_value(v) for k, v in call_ko.items()}
+        if self._key_overrides is None:
+            return clean_call
+        merged = dict(self._key_overrides)
+        merged.update(clean_call)
+        return merged
+
+    def write(self, values: Any, **meta: Any) -> int:
+        """Encode and stream a single GRIB1/GRIB2 message."""
+        self._ensure_open()
+        raw = np.asarray(values)
+        call_meta = dict(self._grib_keys)
+        call_meta.update(meta)
+
+        raw_tmpl = call_meta.pop("template", None)
+        call_tpl_bytes, call_tpl_path = _classify_template(raw_tmpl)
+        has_tpl = (
+            raw_tmpl is not None
+            or self._template_bytes is not None
+            or self._template_path is not None
+        )
+
+        sub_idx_explicit = "sub_index" in call_meta
+        clean_meta, enc = _encode_kwargs_from_meta(call_meta)
+
+        if raw_tmpl is None and not has_tpl:
+            packing = enc["packing"] if ("packing" in call_meta or "packingType" in call_meta) else self._packing
+            bpv = (
+                enc["bits_per_value"]
+                if ("bits_per_value" in call_meta or "bitsPerValue" in call_meta)
+                else self._bits_per_value
+            )
+            dec_scale = (
+                enc["decimal_scale_factor"]
+                if ("decimal_scale_factor" in call_meta or "decimalScaleFactor" in call_meta)
+                else self._decimal_scale_factor
+            )
+        else:
+            if "packing" in call_meta or "packingType" in call_meta:
+                packing = enc["packing"]
+            else:
+                packing = self._packing
+            if "bits_per_value" in call_meta or "bitsPerValue" in call_meta:
+                bpv = enc["bits_per_value"]
+            else:
+                bpv = self._bits_per_value
+            if "decimal_scale_factor" in call_meta or "decimalScaleFactor" in call_meta:
+                dec_scale = enc["decimal_scale_factor"]
+            else:
+                dec_scale = self._decimal_scale_factor
+
+        precision = enc["precision"] if "precision" in call_meta else self._precision
+        edition = enc["edition"] if "edition" in call_meta else self._edition
+        if edition not in (1, 2):
+            raise ValueError(f"unsupported GRIB edition {edition!r}, expected 1 or 2")
+        defs_list = enc["definitions_path"] if "definitions_path" in call_meta else self._definitions_path
+        ko = self._merge_key_overrides(enc["key_overrides"])
+
+        arr = _contiguous_float_array(raw, bits_per_value=bpv)
+        if not has_tpl:
+            _infer_array_grid_meta(arr, clean_meta)
+
+        if call_tpl_path is not None:
+            return int(
+                self._rs.write_batch_contiguous(
+                    arr.reshape(1, -1),
+                    [clean_meta],
+                    packing=packing,
+                    bits_per_value=bpv,
+                    decimal_scale_factor=dec_scale,
+                    precision=precision,
+                    definitions_path=defs_list,
+                    edition=(edition if ("edition" in call_meta or self._edition_explicit) else None),
+                    template_path=call_tpl_path,
+                    sub_indices=([enc["sub_index"]] if sub_idx_explicit else None),
+                    key_overrides=ko,
+                )
+            )
+
+        if sub_idx_explicit:
+            sub_idx_arg: int | None = enc["sub_index"]
+        elif self._sub_index != 0:
+            sub_idx_arg = self._sub_index
+        else:
+            sub_idx_arg = None
+
+        return int(
+            self._rs.write_one(
+                arr,
+                clean_meta,
+                packing=packing,
+                bits_per_value=bpv,
+                decimal_scale_factor=dec_scale,
+                precision=precision,
+                template=call_tpl_bytes,
+                definitions_path=defs_list,
+                edition=edition,
+                sub_index=sub_idx_arg,
+                key_overrides=ko,
+            )
+        )
+
+    def write_batch(
+        self,
+        values_batch: Any,
+        metas: Sequence[Mapping[str, Any] | None] | None = None,
+        *,
+        packing: str | None | Any = _UNSET,
+        bits_per_value: int | None | Any = _UNSET,
+        decimal_scale_factor: int | None | Any = _UNSET,
+        precision: int | Any = _UNSET,
+        edition: int | Any = _UNSET,
+        template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
+        sub_index: int | Sequence[int] | None = None,
+        key_overrides: Mapping[str, Any] | None = None,
+        grib_keys: Mapping[str, Any] | None = None,
+        bundle_submessages: bool = False,
+    ) -> int:
+        """Encode and stream a batch of fields in parallel via Rayon inside ``py.detach``."""
+        self._ensure_open()
+        call_tpl_bytes, call_tpl_path = _classify_template(template)
+        has_tpl = (
+            template is not None
+            or self._template_bytes is not None
+            or self._template_path is not None
+        )
+
+        eff_packing = self._packing if packing is _UNSET else (None if packing is None and has_tpl else (str(packing) if packing is not None else "simple"))
+        eff_bpv = self._bits_per_value if bits_per_value is _UNSET else (None if bits_per_value is None and has_tpl else (int(bits_per_value) if bits_per_value is not None else 16))
+        if eff_bpv is not None and not (0 <= eff_bpv <= 64):
+            raise ValueError(f"bits_per_value={eff_bpv} must be in 0..=64")
+        eff_dec = self._decimal_scale_factor if decimal_scale_factor is _UNSET else (None if decimal_scale_factor is None and has_tpl else (int(decimal_scale_factor) if decimal_scale_factor is not None else 0))
+        eff_prec = self._precision if precision is _UNSET else int(precision)
+        eff_edition = self._edition if edition is _UNSET else int(edition)
+        if eff_edition not in (1, 2):
+            raise ValueError(f"unsupported GRIB edition {eff_edition!r}, expected 1 or 2")
+        if eff_edition == 1 and bundle_submessages:
+            raise ValueError("bundle_submessages=True is only supported for GRIB edition 2")
+        eff_ko = self._merge_key_overrides(key_overrides)
+        batch_gk = dict(self._grib_keys)
+        if grib_keys:
+            batch_gk.update({k: _normalize_value(v) for k, v in grib_keys.items() if v is not None})
+
+        # Fast path: single contiguous ndarray with batch axis 0
+        if isinstance(values_batch, np.ndarray) and values_batch.ndim >= 2:
+            n_fields = int(values_batch.shape[0])
+            if metas is not None and len(metas) != n_fields:
+                raise ValueError(
+                    f"values_batch length ({n_fields}) != metas length ({len(metas)})"
+                )
+            if n_fields == 0:
+                return 0
+            arr = _contiguous_float_array(values_batch, bits_per_value=eff_bpv)
+            spatial_shape = values_batch.shape[1:]
+            arr_2d = arr.reshape(n_fields, -1)
+            metas_list: list[dict[str, Any]] = []
+            for i in range(n_fields):
+                m = dict(batch_gk)
+                if metas is not None and metas[i] is not None:
+                    m.update({k: _normalize_value(v) for k, v in metas[i].items() if v is not None})
+                if not has_tpl and len(spatial_shape) == 2:
+                    dummy = np.empty((0,), dtype=arr.dtype)
+                    _ = dummy
+                    grid_type = m.get("gridType", "regular_ll")
+                    if (
+                        "Nx" not in m
+                        and "Ni" not in m
+                        and "Ny" not in m
+                        and "Nj" not in m
+                        and grid_type not in ("reduced_gg", "azimuth_range", "cross_section", "Hovmoller", "hovmoller")
+                    ):
+                        m["Ny"], m["Nx"] = int(spatial_shape[0]), int(spatial_shape[1])
+                metas_list.append(m)
+
+            if sub_index is None:
+                sub_indices = None if (self._sub_index == 0 and (self._template_path or call_tpl_path)) else [self._sub_index] * n_fields
+            elif isinstance(sub_index, int):
+                sub_indices = [sub_index] * n_fields
+            else:
+                sub_indices = [int(s) for s in sub_index]
+
+            return int(
+                self._rs.write_batch_contiguous(
+                    arr_2d,
+                    metas_list,
+                    packing=eff_packing,
+                    bits_per_value=eff_bpv,
+                    decimal_scale_factor=eff_dec,
+                    precision=eff_prec,
+                    definitions_path=self._definitions_path,
+                    edition=(eff_edition if (edition is not _UNSET or self._edition_explicit or not (self._template_path or call_tpl_path)) else None),
+                    template_bytes=call_tpl_bytes,
+                    template_path=call_tpl_path,
+                    sub_indices=sub_indices,
+                    key_overrides=eff_ko,
+                    bundle_submessages=bundle_submessages,
+                )
+            )
+
+        vals_seq = list(values_batch)
+        n_items = len(vals_seq)
+        if metas is None:
+            metas_seq: list[Mapping[str, Any] | None] = [None] * n_items
+        else:
+            metas_seq = list(metas)
+            if len(metas_seq) != n_items:
+                raise ValueError(
+                    f"values_batch length ({n_items}) != metas length ({len(metas_seq)})"
+                )
+        if n_items == 0:
+            return 0
+
+        if sub_index is None:
+            si_list: list[int | None] = [
+                None if (self._sub_index == 0 and self._template_path is not None) else self._sub_index
+            ] * n_items
+        elif isinstance(sub_index, int):
+            si_list = [sub_index] * n_items
+        else:
+            si_list = [int(s) for s in sub_index]
+            if len(si_list) != n_items:
+                raise ValueError(f"sub_index length ({len(si_list)}) != values_batch length ({n_items})")
+
+        if call_tpl_path is not None:
+            # All items share call_tpl_path; if same point count, stack once into contiguous 2D array
+            arrays = [_contiguous_float_array(np.asarray(v), bits_per_value=eff_bpv) for v in vals_seq]
+            sizes = {a.size for a in arrays}
+            if len(sizes) == 1:
+                arr_2d = np.ascontiguousarray(np.stack([a.ravel() for a in arrays], axis=0))
+                metas_list = []
+                for m_in in metas_seq:
+                    m = dict(batch_gk)
+                    if m_in is not None:
+                        m.update({k: _normalize_value(v) for k, v in m_in.items() if v is not None})
+                    metas_list.append(m)
+                return int(
+                    self._rs.write_batch_contiguous(
+                        arr_2d,
+                        metas_list,
+                        packing=eff_packing,
+                        bits_per_value=eff_bpv,
+                        decimal_scale_factor=eff_dec,
+                        precision=eff_prec,
+                        definitions_path=self._definitions_path,
+                        edition=(eff_edition if (edition is not _UNSET or self._edition_explicit) else None),
+                        template_path=call_tpl_path,
+                        sub_indices=([s for s in si_list if s is not None] if all(s is not None for s in si_list) else None),
+                        key_overrides=eff_ko,
+                        bundle_submessages=bundle_submessages,
+                    )
+                )
+
+        batch_tuples = []
+        for idx, (v_raw, m_in) in enumerate(zip(vals_seq, metas_seq)):
+            row_meta = dict(batch_gk)
+            if m_in is not None:
+                row_meta.update(m_in)
+            clean_row, row_enc = _encode_kwargs_from_meta(row_meta)
+            row_bpv = row_enc["bits_per_value"] if (m_in is not None and ("bits_per_value" in m_in or "bitsPerValue" in m_in)) else eff_bpv
+            row_pack = row_enc["packing"] if (m_in is not None and ("packing" in m_in or "packingType" in m_in)) else eff_packing
+            row_dec = row_enc["decimal_scale_factor"] if (m_in is not None and ("decimal_scale_factor" in m_in or "decimalScaleFactor" in m_in)) else eff_dec
+            row_prec = row_enc["precision"] if (m_in is not None and "precision" in m_in) else eff_prec
+            row_tmpl = row_enc["template"] if row_enc["template"] is not None else call_tpl_bytes
+            row_si = row_enc["sub_index"] if (m_in is not None and "sub_index" in m_in) else si_list[idx]
+            arr = _contiguous_float_array(np.asarray(v_raw), bits_per_value=row_bpv)
+            if row_tmpl is None and self._template_bytes is None and self._template_path is None:
+                _infer_array_grid_meta(arr, clean_row)
+            batch_tuples.append(
+                (
+                    arr,
+                    clean_row,
+                    row_pack,
+                    row_bpv,
+                    row_dec,
+                    row_prec,
+                    row_tmpl,
+                    row_si,
+                    row_enc["key_overrides"],
+                )
+            )
+
+        return int(
+            self._rs.write_batch(
+                batch_tuples,
+                definitions_path=self._definitions_path,
+                edition=eff_edition,
+                key_overrides=eff_ko,
+                bundle_submessages=bundle_submessages,
+                template_path=call_tpl_path,
+            )
+        )
+
+    def write_array(
+        self,
+        da: xr.DataArray,
+        *,
+        grib_keys: Mapping[str, Any] | None = None,
+        packing: str | None | Any = _UNSET,
+        bits_per_value: int | None | Any = _UNSET,
+        decimal_scale_factor: int | None | Any = _UNSET,
+        precision: int | Any = _UNSET,
+        edition: int | Any = _UNSET,
+        template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
+        sub_index: int | None = None,
+        key_overrides: Mapping[str, Any] | None = None,
+        strict: bool = True,
+        bundle_submessages: bool = False,
+        no_warn: bool | None = None,
+    ) -> int:
+        """Encode and stream an ``xarray.DataArray`` using zero-copy ``PyReadonlyArray`` borrowing."""
+        self._ensure_open()
+        xr = _xr()
+        if not isinstance(da, xr.DataArray):
+            raise TypeError(f"write_array expected xarray.DataArray, got {type(da).__name__}")
+
+        call_tpl_bytes, call_tpl_path = _classify_template(template)
+        has_tpl = (
+            template is not None
+            or self._template_bytes is not None
+            or self._template_path is not None
+        )
+        uses_tpl_file = (
+            call_tpl_path is not None
+            or (template is None and self._template_path is not None)
+        )
+
+        eff_gk = dict(self._grib_keys)
+        if grib_keys:
+            eff_gk.update({k: _normalize_value(v) for k, v in grib_keys.items() if v is not None})
+        gk_pack = eff_gk.pop("packingType", None)
+        gk_bpv = eff_gk.pop("bitsPerValue", None)
+        gk_dec = eff_gk.pop("decimalScaleFactor", None)
+        gk_prec = eff_gk.pop("precision", None)
+        gk_ed = eff_gk.pop("edition", None)
+
+        if packing is _UNSET:
+            eff_packing = str(gk_pack) if gk_pack is not None else self._packing
+        elif packing is None:
+            eff_packing = None if has_tpl else "simple"
+        else:
+            eff_packing = str(packing)
+
+        if bits_per_value is _UNSET:
+            eff_bpv = int(gk_bpv) if gk_bpv is not None else self._bits_per_value
+        elif bits_per_value is None:
+            eff_bpv = None if has_tpl else 16
+        else:
+            eff_bpv = int(bits_per_value)
+
+        if eff_bpv is not None and not (0 <= eff_bpv <= 64):
+            raise ValueError(f"bits_per_value={eff_bpv} must be in 0..=64")
+
+        if decimal_scale_factor is _UNSET:
+            eff_dec = int(gk_dec) if gk_dec is not None else self._decimal_scale_factor
+        elif decimal_scale_factor is None:
+            eff_dec = None if has_tpl else 0
+        else:
+            eff_dec = int(decimal_scale_factor)
+
+        eff_prec = int(gk_prec) if (precision is _UNSET and gk_prec is not None) else (self._precision if precision is _UNSET else int(precision))
+        ed_explicit = (edition is not _UNSET) or (gk_ed is not None) or self._edition_explicit
+        eff_ed = int(gk_ed) if (edition is _UNSET and gk_ed is not None) else (self._edition if edition is _UNSET else int(edition))
+        if eff_ed not in (1, 2):
+            raise ValueError(f"unsupported GRIB edition {eff_ed!r}, expected 1 or 2")
+        if eff_ed == 1 and bundle_submessages:
+            raise ValueError("bundle_submessages=True is only supported for GRIB edition 2")
+
+        eff_ko = self._merge_key_overrides(key_overrides)
+        var_name = str(da.name) if da.name is not None else (
+            str(da.attrs.get("GRIB_cfVarName") or da.attrs.get("GRIB_shortName") or "unknown")
+        )
+        if var_name in ("undef",):
+            var_name = "unknown"
+
+        arr_2d, field_metas = _prepare_var_fields(
+            var_name,
+            da,
+            {},
+            eff_gk,
+            no_warn=(self._no_warn if no_warn is None else bool(no_warn)),
+            bits_per_value=eff_bpv,
+            has_template=has_tpl,
+            strip_attr_param=(uses_tpl_file and sub_index is None),
+            definitions_path=self._definitions_path,
+            edition=eff_ed,
+        )
+        n_fields = len(field_metas)
+
+        tpl_entry_indices: list[int] | None = None
+        sub_indices: list[int] | None = None
+        match_spec: tuple[str, str | None, str | None, int | None, str | None, int | None, bool] | None = None
+        if uses_tpl_file:
+            if sub_index is not None:
+                if call_tpl_path is None and self._template_path is not None:
+                    tpl_entry_indices = [int(sub_index)] * n_fields
+                else:
+                    sub_indices = [int(sub_index)] * n_fields
+            else:
+                match_sn, match_cf, match_pid, fb_sn, fb_pid = _resolve_template_match_keys(
+                    var_name, da, eff_gk
+                )
+                match_spec = (
+                    var_name,
+                    match_sn,
+                    match_cf,
+                    match_pid,
+                    fb_sn,
+                    fb_pid,
+                    bool(strict),
+                )
+        elif call_tpl_bytes is not None or (template is None and self._template_bytes is not None):
+            si = self._sub_index if sub_index is None else int(sub_index)
+            sub_indices = [si] * n_fields
+
+        return int(
+            self._rs.write_batch_contiguous(
+                arr_2d,
+                field_metas,
+                packing=eff_packing,
+                bits_per_value=eff_bpv,
+                decimal_scale_factor=eff_dec,
+                precision=eff_prec,
+                definitions_path=self._definitions_path,
+                edition=(eff_ed if (ed_explicit or not uses_tpl_file) else None),
+                template_bytes=call_tpl_bytes,
+                template_path=call_tpl_path,
+                sub_indices=sub_indices,
+                tpl_entry_indices=tpl_entry_indices,
+                match_spec=match_spec,
+                key_overrides=eff_ko,
+                bundle_submessages=bundle_submessages,
+            )
+        )
+
+    def write_message(self, raw_bytes: bytes | bytearray | memoryview) -> int:
+        """Write raw pre-encoded GRIB bytes directly to the buffered stream."""
+        self._ensure_open()
+        return int(self._rs.write_message(raw_bytes))
+
+    def flush(self) -> None:
+        """Flush buffered bytes to the underlying file handle."""
+        self._ensure_open()
+        self._rs.flush()
+
+    def close(self) -> None:
+        """Flush, close the file, finalize atomic replacement, and write any JumpInfo sidecar."""
+        if self._rs.closed:
+            return
+        self._rs.close()
+        if self._jump_info_path is not None:
+            _write_jump_info_sidecar(self._jump_info_path, self.jump_infos)
+
+    def __enter__(self) -> GribWriter:
+        self._ensure_open()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        if exc_type is not None:
+            self._rs.abort()
+        else:
+            self.close()
+        return False
 
 
 canonical_dataset_to_grib = to_grib
