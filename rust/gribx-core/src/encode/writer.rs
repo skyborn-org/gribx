@@ -201,6 +201,7 @@ pub struct CompressedWriter {
 
 impl CompressedWriter {
     /// Wrap `inner` with the requested [`OutputCompression`].
+    #[inline(never)]
     pub fn new(inner: BufWriter<File>, compression: OutputCompression) -> std::io::Result<Self> {
         let counting = CountingWriter::new(inner);
         let inner = match compression {
@@ -230,7 +231,7 @@ impl CompressedWriter {
     }
 
     /// Compressed bytes emitted to the underlying `BufWriter<File>` so far.
-    #[inline]
+    #[inline(never)]
     pub fn compressed_bytes_written(&self) -> u64 {
         match &self.inner {
             CompressedInner::Plain(cw) => cw.bytes_written(),
@@ -241,6 +242,7 @@ impl CompressedWriter {
 
     /// Finish any active compression frame/member and flush the underlying `BufWriter<File>`,
     /// returning `(buf_writer, raw_bytes_written, compressed_bytes_written)`.
+    #[inline(never)]
     pub fn finish(self) -> std::io::Result<(BufWriter<File>, u64, u64)> {
         let raw_bytes = self.raw_bytes;
         let (mut bw, comp_bytes) = match self.inner {
@@ -254,7 +256,7 @@ impl CompressedWriter {
 }
 
 impl Write for CompressedWriter {
-    #[inline]
+    #[inline(never)]
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = match &mut self.inner {
             CompressedInner::Plain(w) => w.write(buf)?,
@@ -265,7 +267,7 @@ impl Write for CompressedWriter {
         Ok(n)
     }
 
-    #[inline]
+    #[inline(never)]
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         match &mut self.inner {
             CompressedInner::Plain(w) => w.write_all(buf)?,
@@ -276,7 +278,7 @@ impl Write for CompressedWriter {
         Ok(())
     }
 
-    #[inline]
+    #[inline(never)]
     fn flush(&mut self) -> std::io::Result<()> {
         match &mut self.inner {
             CompressedInner::Plain(w) => w.flush(),
@@ -474,13 +476,29 @@ impl GribStreamWriter {
         collect_jump_info: bool,
         compression: OutputCompression,
     ) -> Result<Self, EncodeError> {
+        Self::open_with_compression_impl(
+            path.as_ref(),
+            append,
+            atomic,
+            collect_jump_info,
+            compression,
+        )
+    }
+
+    fn open_with_compression_impl(
+        path: &Path,
+        append: bool,
+        atomic: bool,
+        collect_jump_info: bool,
+        compression: OutputCompression,
+    ) -> Result<Self, EncodeError> {
         if collect_jump_info && compression.is_compressed() {
             return Err(EncodeError::InvalidParameter {
                 msg: "collect_jump_info=True is not supported when output compression is active (compressed stream byte offsets are not GRIB message offsets)".to_string(),
             });
         }
 
-        let target_path = path.as_ref().to_path_buf();
+        let target_path = path.to_path_buf();
         let path_display = target_path.display().to_string();
 
         let (file, temp_path, current_offset) = if !append && atomic {

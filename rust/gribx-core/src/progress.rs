@@ -1,6 +1,7 @@
 //! Zero-dependency pure-Rust progress reporter for streaming GRIB writes and compression.
 
 use std::env;
+use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -430,7 +431,10 @@ impl ProgressReporter {
 
     /// Format one single-line progress status string for `snap`.
     pub fn format_line(&self, snap: &WriteProgress) -> String {
-        let (filled, msg_part) = match snap.messages_total.or(self.total_messages) {
+        let mut out = String::with_capacity(144);
+        let _ = write!(out, "  {:<5}  ", self.label);
+
+        let (filled, total_opt) = match snap.messages_total.or(self.total_messages) {
             Some(total) => {
                 let frac = if total == 0 {
                     if snap.done {
@@ -441,11 +445,12 @@ impl ProgressReporter {
                 } else {
                     (snap.messages_done as f64 / total as f64).clamp(0.0, 1.0)
                 };
-                let f = ((frac * BAR_WIDTH as f64).round() as usize).min(BAR_WIDTH);
-                let pct = frac * 100.0;
-                (f, format!("{}/{total} msg ({pct:.1}%)", snap.messages_done))
+                (
+                    ((frac * BAR_WIDTH as f64).round() as usize).min(BAR_WIDTH),
+                    Some((total, frac * 100.0)),
+                )
             }
-            None => (BAR_WIDTH, format!("{} msg", snap.messages_done)),
+            None => (BAR_WIDTH, None),
         };
 
         let (fill_ch, empty_ch) = if self.use_unicode {
@@ -453,85 +458,94 @@ impl ProgressReporter {
         } else {
             ('#', '-')
         };
-        let mut bar_inner = String::with_capacity(BAR_WIDTH * 3);
+        if self.use_color {
+            out.push_str("\x1b[96m[");
+        } else {
+            out.push('[');
+        }
         for _ in 0..filled {
-            bar_inner.push(fill_ch);
+            out.push(fill_ch);
         }
         for _ in filled..BAR_WIDTH {
-            bar_inner.push(empty_ch);
+            out.push(empty_ch);
+        }
+        if self.use_color {
+            out.push_str("]\x1b[0m ");
+        } else {
+            out.push_str("] ");
         }
 
-        let bar_str = if self.use_color {
-            format!("\x1b[96m[{bar_inner}]\x1b[0m")
-        } else {
-            format!("[{bar_inner}]")
-        };
+        match total_opt {
+            Some((total, pct)) => {
+                let _ = write!(out, "{}/{total} msg ({pct:.1}%) | ", snap.messages_done);
+            }
+            None => {
+                let _ = write!(out, "{} msg | ", snap.messages_done);
+            }
+        }
 
-        let raw_str = format_iec_bytes(snap.raw_bytes);
-        let size_part = if self.compression_name != "none" {
-            let comp_str = format_iec_bytes(snap.compressed_bytes);
+        out.push_str("raw ");
+        out.push_str(&format_iec_bytes(snap.raw_bytes));
+        if self.compression_name != "none" {
             let ratio = if snap.compressed_bytes > 0 {
                 snap.raw_bytes as f64 / snap.compressed_bytes as f64
             } else {
                 1.0
             };
-            format!(
-                "raw {raw_str} -> {} {comp_str} ({ratio:.2}x)",
-                self.compression_name
-            )
-        } else {
-            format!("raw {raw_str}")
-        };
+            let _ = write!(
+                out,
+                " -> {} {} ({ratio:.2}x)",
+                self.compression_name,
+                format_iec_bytes(snap.compressed_bytes)
+            );
+        }
+        out.push_str(" | ");
 
         let rate_mib = if snap.elapsed_s > 0.0 {
             (snap.raw_bytes as f64 / (1024.0 * 1024.0)) / snap.elapsed_s
         } else {
             0.0
         };
-        let rate_raw = format!("{rate_mib:.1} MiB/s");
-        let rate_str = if self.use_color {
-            format!("\x1b[92m{rate_raw}\x1b[0m")
+        if self.use_color {
+            let _ = write!(out, "\x1b[92m{rate_mib:.1} MiB/s\x1b[0m | ");
         } else {
-            rate_raw
-        };
+            let _ = write!(out, "{rate_mib:.1} MiB/s | ");
+        }
 
-        let eta_raw = if snap.done {
-            "ETA=done".to_string()
-        } else if let Some(total) = snap.messages_total.or(self.total_messages) {
+        if self.use_color {
+            out.push_str("\x1b[93m");
+        }
+        if snap.done {
+            out.push_str("ETA=done");
+        } else if let Some((total, _)) = total_opt {
             if snap.messages_done == 0 || snap.elapsed_s <= 0.0 {
-                "ETA=--:--".to_string()
+                out.push_str("ETA=--:--");
             } else {
                 let rem = total.saturating_sub(snap.messages_done);
                 let eta_s = snap.elapsed_s * (rem as f64 / snap.messages_done as f64);
-                format!("ETA={}", format_duration(eta_s))
+                out.push_str("ETA=");
+                out.push_str(&format_duration(eta_s));
             }
         } else {
-            format!("elapsed={}", format_duration(snap.elapsed_s))
-        };
-        let eta_str = if self.use_color {
-            format!("\x1b[93m{eta_raw}\x1b[0m")
-        } else {
-            eta_raw
-        };
-
-        format!(
-            "  {:<5}  {bar_str} {msg_part} | {size_part} | {rate_str} | {eta_str}",
-            self.label
-        )
+            out.push_str("elapsed=");
+            out.push_str(&format_duration(snap.elapsed_s));
+        }
+        if self.use_color {
+            out.push_str("\x1b[0m");
+        }
+        out
     }
 
-    fn format_line_mode_prefix(&self) -> String {
-        let mut prefix = String::with_capacity(64);
+    fn push_line_mode_prefix(&self, out: &mut String) {
         if let Some(ref r) = self.rank {
-            prefix.push_str(&format!("[rank={r} pid={}] ", self.pid));
+            let _ = write!(out, "[rank={r} pid={}] ", self.pid);
         } else {
-            prefix.push_str(&format!("[pid={}] ", self.pid));
+            let _ = write!(out, "[pid={}] ", self.pid);
         }
         if let Some(ref target) = self.target_name {
-            prefix.push_str(target);
-            prefix.push(' ');
+            out.push_str(target);
+            out.push(' ');
         }
-        prefix
     }
 
     /// Throttled update writing directly to `stderr`.
@@ -576,6 +590,17 @@ impl ProgressReporter {
     pub fn emit_to<W: Write>(
         &mut self,
         out: &mut W,
+        messages_done: usize,
+        raw_bytes: u64,
+        compressed_bytes: u64,
+        done: bool,
+    ) -> io::Result<()> {
+        self.emit_to_dyn(out, messages_done, raw_bytes, compressed_bytes, done)
+    }
+
+    fn emit_to_dyn(
+        &mut self,
+        out: &mut dyn Write,
         messages_done: usize,
         raw_bytes: u64,
         compressed_bytes: u64,
@@ -673,7 +698,7 @@ impl ProgressReporter {
                 if downgrade_nl {
                     frame.push('\n');
                 }
-                frame.push_str(&self.format_line_mode_prefix());
+                self.push_line_mode_prefix(&mut frame);
                 frame.push_str(line.trim_start());
                 frame.push('\n');
                 if done {
