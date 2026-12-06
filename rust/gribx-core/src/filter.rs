@@ -5314,7 +5314,7 @@ fn run_passthrough_pread_writers(
         Ok((raw_b, comp_b, jobs.len()))
     };
 
-    if n_workers <= 1 || groups.len() <= 1 {
+    if n_workers <= 1 || groups.len() <= 1 || driver.is_active() {
         let mut buf = vec![0u8; PASSTHROUGH_BUF_BYTES];
         let mut total_raw = 0u64;
         let mut total_comp = 0u64;
@@ -5342,72 +5342,22 @@ fn run_passthrough_pread_writers(
             msg: format!("failed to build Rayon pass-through pool: {e}"),
         })?;
 
-    if !driver.is_active() {
-        let counts = pool.install(|| {
-            groups
-                .par_iter()
-                .map_init(
-                    || vec![0u8; PASSTHROUGH_BUF_BYTES],
-                    |buf, (dest, jobs)| write_one_group(buf, dest, jobs),
-                )
-                .collect::<Result<Vec<(u64, u64, usize)>, FilterError>>()
-        })?;
-        let (mut total_raw, mut total_comp, mut total_msgs) = (0u64, 0u64, 0usize);
-        for (r, c, m) in counts {
-            total_raw += r;
-            total_comp += c;
-            total_msgs += m;
-        }
-        return Ok((total_raw, total_comp, total_msgs));
+    let counts = pool.install(|| {
+        groups
+            .par_iter()
+            .map_init(
+                || vec![0u8; PASSTHROUGH_BUF_BYTES],
+                |buf, (dest, jobs)| write_one_group(buf, dest, jobs),
+            )
+            .collect::<Result<Vec<(u64, u64, usize)>, FilterError>>()
+    })?;
+    let (mut total_raw, mut total_comp, mut total_msgs) = (0u64, 0u64, 0usize);
+    for (r, c, m) in counts {
+        total_raw += r;
+        total_comp += c;
+        total_msgs += m;
     }
-
-    // With active progress callback, forward completed group deltas to the caller thread.
-    std::thread::scope(|scope| {
-        let (tx, rx) = std::sync::mpsc::channel::<Result<(u64, u64, usize), FilterError>>();
-        let worker_handle = scope.spawn(move || {
-            let _ = pool.install(|| {
-                groups.par_iter().for_each_init(
-                    || vec![0u8; PASSTHROUGH_BUF_BYTES],
-                    |buf, (dest, jobs)| {
-                        let _ = tx.send(write_one_group(buf, dest, jobs));
-                    },
-                );
-            });
-        });
-
-        let mut total_raw = 0u64;
-        let mut total_comp = 0u64;
-        let mut total_msgs = 0usize;
-        let mut first_err: Option<FilterError> = None;
-        for item in rx {
-            match item {
-                Ok((r, c, m)) => {
-                    total_raw += r;
-                    total_comp += c;
-                    total_msgs += m;
-                    if first_err.is_none() {
-                        if let Err(e) = driver.update(
-                            base_msgs + total_msgs,
-                            base_raw + total_raw,
-                            base_comp + total_comp,
-                        ) {
-                            first_err = Some(e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-        let _ = worker_handle.join();
-        if let Some(e) = first_err {
-            return Err(e);
-        }
-        Ok((total_raw, total_comp, total_msgs))
-    })
+    Ok((total_raw, total_comp, total_msgs))
 }
 
 /// Bounded-wavefront (`<= 48 MiB`) parallel mutating filter & repack writer.

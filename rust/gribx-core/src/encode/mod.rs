@@ -389,16 +389,13 @@ pub fn encode_and_write_grib2_wavefront<W: Write + Send>(
 
 /// Encode `jobs` in bounded parallel wavefronts, stream directly into `writer`, and invoke
 /// `on_wave(wave_msg_count, writer)` on the caller thread after each flushed wavefront.
-pub fn encode_and_write_grib2_wavefront_with_progress<W: Write, F>(
+pub fn encode_and_write_grib2_wavefront_with_progress<W: Write>(
     jobs: &[EncodeJob<'_>],
     writer: &mut W,
     wavefront_bytes: usize,
     path_for_err: &str,
-    mut on_wave: F,
-) -> Result<usize, EncodeError>
-where
-    F: FnMut(usize, &W) -> Result<(), EncodeError>,
-{
+    on_wave: &mut dyn FnMut(usize, &W) -> Result<(), EncodeError>,
+) -> Result<usize, EncodeError> {
     let waves = plan_wavefront_ranges_by(jobs, wavefront_bytes, estimate_job_output_bytes);
     let mut written = 0usize;
     for wave in waves {

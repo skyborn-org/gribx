@@ -40,6 +40,35 @@ unsafe fn slice_send_values<'a>(sv: &'a SendValues, offset: usize, len: usize) -
     }
 }
 
+fn emit_writer_progress(
+    prog_guard: &mut Option<ProgressReporter>,
+    cb_opt: Option<&Py<PyAny>>,
+    start_t: Instant,
+    done: usize,
+    raw_b: u64,
+    comp_b: u64,
+    cb_py_err: &mut Option<PyErr>,
+) -> Result<(), EncodeError> {
+    if let Some(ref mut rep) = *prog_guard {
+        rep.update(done, raw_b, comp_b);
+    } else if let Some(cb) = cb_opt {
+        call_py_progress_detached(
+            cb,
+            WriteProgress {
+                messages_done: done,
+                messages_total: None,
+                raw_bytes: raw_b,
+                compressed_bytes: comp_b,
+                elapsed_s: start_t.elapsed().as_secs_f64(),
+                done: false,
+            },
+            cb_py_err,
+        )
+        .map_err(|msg| EncodeError::InvalidParameter { msg })?;
+    }
+    Ok(())
+}
+
 fn extract_bytes_like<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
@@ -1571,24 +1600,15 @@ impl PyGribWriter {
             })?;
             let has_prog = prog_guard.is_some() || cb_opt.is_some();
             let mut on_wave = |done: usize, raw_b: u64, comp_b: u64| -> Result<(), EncodeError> {
-                if let Some(ref mut rep) = *prog_guard {
-                    rep.update(done, raw_b, comp_b);
-                } else if let Some(ref cb) = cb_opt {
-                    call_py_progress_detached(
-                        cb,
-                        WriteProgress {
-                            messages_done: done,
-                            messages_total: None,
-                            raw_bytes: raw_b,
-                            compressed_bytes: comp_b,
-                            elapsed_s: start_t.elapsed().as_secs_f64(),
-                            done: false,
-                        },
-                        &mut cb_py_err,
-                    )
-                    .map_err(|msg| EncodeError::InvalidParameter { msg })?;
-                }
-                Ok(())
+                emit_writer_progress(
+                    &mut prog_guard,
+                    cb_opt.as_ref(),
+                    start_t,
+                    done,
+                    raw_b,
+                    comp_b,
+                    &mut cb_py_err,
+                )
             };
 
             let mut total = 0usize;
@@ -2083,24 +2103,15 @@ impl PyGribWriter {
             })?;
             let has_prog = prog_guard.is_some() || cb_opt.is_some();
             let mut on_wave = |done: usize, raw_b: u64, comp_b: u64| -> Result<(), EncodeError> {
-                if let Some(ref mut rep) = *prog_guard {
-                    rep.update(done, raw_b, comp_b);
-                } else if let Some(ref cb) = cb_opt {
-                    call_py_progress_detached(
-                        cb,
-                        WriteProgress {
-                            messages_done: done,
-                            messages_total: None,
-                            raw_bytes: raw_b,
-                            compressed_bytes: comp_b,
-                            elapsed_s: start_t.elapsed().as_secs_f64(),
-                            done: false,
-                        },
-                        &mut cb_py_err,
-                    )
-                    .map_err(|msg| EncodeError::InvalidParameter { msg })?;
-                }
-                Ok(())
+                emit_writer_progress(
+                    &mut prog_guard,
+                    cb_opt.as_ref(),
+                    start_t,
+                    done,
+                    raw_b,
+                    comp_b,
+                    &mut cb_py_err,
+                )
             };
 
             let mut total = 0usize;

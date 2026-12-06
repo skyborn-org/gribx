@@ -715,26 +715,18 @@ impl GribStreamWriter {
         wavefront_bytes: usize,
         bundle_submessages: bool,
     ) -> Result<usize, EncodeError> {
-        self.write_jobs_grib2_with_progress(
-            jobs,
-            wavefront_bytes,
-            bundle_submessages,
-            None::<&mut fn(usize, u64, u64) -> Result<(), EncodeError>>,
-        )
+        self.write_jobs_grib2_with_progress(jobs, wavefront_bytes, bundle_submessages, None)
     }
 
     /// Encode GRIB2 `jobs` in bounded parallel Rayon wavefronts, invoking optional `on_progress`
     /// `(messages_done, raw_bytes_written, compressed_bytes_written)` on the caller thread after each wavefront.
-    pub fn write_jobs_grib2_with_progress<F>(
+    pub fn write_jobs_grib2_with_progress(
         &mut self,
         jobs: &[EncodeJob<'_>],
         wavefront_bytes: usize,
         bundle_submessages: bool,
-        mut on_progress: Option<&mut F>,
-    ) -> Result<usize, EncodeError>
-    where
-        F: FnMut(usize, u64, u64) -> Result<(), EncodeError>,
-    {
+        mut on_progress: Option<&mut dyn FnMut(usize, u64, u64) -> Result<(), EncodeError>>,
+    ) -> Result<usize, EncodeError> {
         if jobs.is_empty() {
             let _ = self.ensure_open_parts()?;
             return Ok(0);
@@ -823,7 +815,7 @@ impl GribStreamWriter {
                 writer,
                 wf,
                 &path_str,
-                |wave_msgs, wr| {
+                &mut |wave_msgs, wr| {
                     done_in_call += wave_msgs;
                     cb(
                         base_msg_idx + done_in_call,
@@ -865,23 +857,16 @@ impl GribStreamWriter {
         jobs: &[Grib1StreamJob<'_>],
         chunk_size: usize,
     ) -> Result<usize, EncodeError> {
-        self.write_jobs_grib1_with_progress(
-            jobs,
-            chunk_size,
-            None::<&mut fn(usize, u64, u64) -> Result<(), EncodeError>>,
-        )
+        self.write_jobs_grib1_with_progress(jobs, chunk_size, None)
     }
 
     /// Encode GRIB1 `jobs` in parallel Rayon chunks, invoking optional `on_progress` after each chunk.
-    pub fn write_jobs_grib1_with_progress<F>(
+    pub fn write_jobs_grib1_with_progress(
         &mut self,
         jobs: &[Grib1StreamJob<'_>],
         chunk_size: usize,
-        mut on_progress: Option<&mut F>,
-    ) -> Result<usize, EncodeError>
-    where
-        F: FnMut(usize, u64, u64) -> Result<(), EncodeError>,
-    {
+        mut on_progress: Option<&mut dyn FnMut(usize, u64, u64) -> Result<(), EncodeError>>,
+    ) -> Result<usize, EncodeError> {
         if jobs.is_empty() {
             let _ = self.ensure_open_parts()?;
             return Ok(0);
