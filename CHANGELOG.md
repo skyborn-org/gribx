@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-06
+
+### Added
+- **Streaming `GribWriter` & multi-message file-path template cloning (#53, #62)**: pure-Rust streaming `GribWriter` (`BufWriter<File>`, context-manager atomic `.tmp` replacement, append mode `mode="ab"`/`append=True`, `write`, Rayon-parallel `write_batch`, zero-copy `write_array` for `xarray.DataArray`, raw `write_message`, and on-the-fly `JumpInfo` collection) plus file-path multi-message `template` cloning, `variables=`, and `append=` support in `to_grib`.
+- **Opt-in SQLite `GribCatalog` & `gribx catalog` CLI (#54, #64)**: persistent directory catalog `gribx.GribCatalog` (`build`, `open`, incremental `update` via `(file_path, mtime_ns, file_size)` fingerprinting, SQL-pushed `query` returning a lazy `FieldList`, `query_rows`, `open_dataset`, `open_datasets`, `decode_ranges`, `count`, `files`, `stats`, and MARS/where predicate compilation) backed by a Rayon-parallel Rust scanner, plus `gribx catalog` (`build`, `update`, `ls`, `query`), expanding the pure-Rust CLI to 14 subcommands.
+- **Transparent compressed & archive GRIB reading (#55, #63)**: magic-byte container detection (`ContainerKind`) and transparent reading of `.zip` (Store zero-copy `MmapSlice` & Deflate, ZIP64), `.tar` (POSIX USTAR/PAX/GNU), `.grib.gz` (single & multi-member gzip), `.grib.zst` (standard & seekable zstd frames), and nested `.tar.gz`/`.tar.zst` across `GribIndex.open`, `open_dataset`, `open_datasets`, `open_fieldlist`, `filter_grib`, `validate_grib_files`, and CLI commands, with automatic non-GRIB sidecar skipping and `GRIBX_MAX_ARCHIVE_BYTES` decompression-bomb protection (reusing workspace `flate2`/`zstd`/`crc32fast`).
+- **Optional CF-1.8 `grid_mapping` / CRS coordinate injection (#56, #61)**: opt-in `cf_grid_mapping=True` across `open_dataset`, `open_datasets`, `open_mfdataset`, and `xr.open_dataset(..., engine="gribx", backend_kwargs={"cf_grid_mapping": True})`, synthesizing CF-1.8 `crs` scalar coordinates with `grid_mapping_name`, projection/ellipsoid attributes, and ISO 19162 WKT2 `crs_wkt` for `latitude_longitude`, `rotated_latitude_longitude`, `lambert_conformal_conic`, `polar_stereographic`, `mercator`, `lambert_azimuthal_equal_area`, `albers_conical_equal_area`, `transverse_mercator`, `vertical_perspective`, `orthographic`, and `healpix` while preserving default behavior unchanged.
+
+### Performance
+- **Linux `MADV_WILLNEED` page-range prefetching (#58, #59)**: Linux-only coalesced page-aligned `MADV_WILLNEED` advisory prefetching in `GribIndex` for batch decoding, single large-message (`>= 16 KiB`) decoding, and strict validation to reduce cold mmap/NFS page-fault stalls, remaining a compile-time no-op on macOS and Windows.
+
+### Fixed
+- **xarray `GRIB_missingValue` & GRIB1 MARS `ldn=17`/`ldn=23` parity (#57, #60)**: aligned xarray DataArray `GRIB_missingValue` attribute to `MISSING_VALUE_INDICATOR` (`float32` max, matching `cfgrib`), fixed GRIB1 ECMWF local definition `ldn=17` (SST/sea-ice) so `totalNumber` is not spuriously populated, and added GRIB1 `ldn=23` (`number` and `totalNumber`) parsing.
+
+### Changed
+- Updated `README.md`, `ARCHITECTURE.md`, `CHANGELOG.md`, bilingual documentation site (`docs/`), and the 1080p60 launch promo film & demo GIF for `v0.5.0`.
+
 ## [0.4.0] - 2026-12-05
 
 ### Added
@@ -110,7 +127,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - Initial pure-Rust GRIB1/GRIB2 decoder, compiled embedded ecCodes 2.50.0 registry, GRIB2 encoder (`to_grib`), `xarray` backend, and cross-platform wheels.
 
-[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/skyborn-org/gribx/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/skyborn-org/gribx/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/skyborn-org/gribx/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/skyborn-org/gribx/compare/v0.3.0...v0.3.1

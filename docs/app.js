@@ -25,32 +25,32 @@
       'nav.formats': 'FORMATS',
       'nav.getit': 'GET IT',
       'eye.gribx': '01 / GRIBX',
-      'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.4.0',
+      'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.5.0',
       'hero.title': 'Weather data, <span class="accent">decoded &amp; written</span> in pure Rust.',
-      'hero.sub': 'Read GRIB1 and GRIB2 directly into NumPy, xarray, and Arrow, or write datasets back to GRIB1/GRIB2 with gribx.to_grib—with zero C library installs and zero .idx files.',
+      'hero.sub': 'Read GRIB1, GRIB2, and .zip/.tar/.gz/.zst archives directly into NumPy, xarray (+ optional CF-1.8 CRS), and Arrow, or stream datasets back with GribWriter and gribx.to_grib—with zero C library installs and zero .idx files.',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
       'hero.ctaDocs': 'DOCUMENTATION ↗',
       'hero.ctaGithub': 'VIEW ON GITHUB ↗',
       'hero.meta': 'APACHE-2.0 · MACOS · LINUX · WINDOWS',
       'hero.reelLabel': 'LAUNCH REEL · 1080P60',
       'hero.reelMeta': '26.25 S · SOUND ON VIA CONTROLS',
-      'hero.reelCap': 'Zero C libraries, lazy FieldList &amp; Polytope extraction, pure-Rust Arrow C Data Interface, remote bitmap GribJump, full GRIB1/GRIB2 codecs (5.53 Bi-Fourier, 5.40 JPEG2000, 5.50000 spectral_ieee, &le;64-bit), and 38.3× faster decoding.',
+      'hero.reelCap': 'Zero C libraries, streaming GribWriter &amp; multi-message template cloning, opt-in SQLite GribCatalog, transparent .zip/.tar/.gz/.zst archives, CF-1.8 CRS injection, Linux MADV_WILLNEED prefetch, and 38.3× faster decoding.',
       'eye.highlights': '02 / HIGHLIGHTS',
       'eye.highlightsMeta': 'ZERO C LIBS · ZERO .IDX',
       'hl.title': 'Fast by <span class="accent">design.</span>',
       'hl.lead': 'Built to replace C library setup and sidecar index locks with self-contained Rust wheels.',
       'hl.c1Title': 'Zero C Dependencies',
-      'hl.c1Desc': 'Ships an embedded WMO parameter registry inside a self-contained wheel requiring only numpy and xarray.',
-      'hl.c2Title': 'Zero .idx Sidecars',
-      'hl.c2Desc': 'Scans GRIB1 and GRIB2 headers directly in memory with lock-free multi-threaded decoding.',
+      'hl.c1Desc': 'Ships an embedded WMO parameter registry inside a self-contained (&lt;3 MiB) wheel requiring only numpy and xarray.',
+      'hl.c2Title': 'Zero .idx Sidecars &amp; Prefetch',
+      'hl.c2Desc': 'Scans GRIB1/GRIB2 headers and .zip/.tar/.gz/.zst containers in memory with lock-free Rayon decoding and Linux MADV_WILLNEED cold-read prefetch.',
       'hl.c3Title': 'Bit-Exact Parity',
-      'hl.c3Desc': 'Verified max_abs = 0.0 across 5.53 Bi-Fourier, 5.1, 5.40000/5.40010, 5.50000–5.50002, up to 64-bit Simple/Complex, 5.40 JPEG2000, radar 3.120, icosahedral 3.100, and GRIB1 grid_ieee/grid_second_order.',
-      'hl.c4Title': 'Low Peak Memory',
-      'hl.c4Desc': 'Streams multi-GiB batches directly into preallocated NumPy, MaskedArray, and zero-copy Arrow buffers with minimal memory overhead.',
-      'hl.c5Title': 'Native GRIB1 &amp; GRIB2 Writing',
-      'hl.c5Desc': 'Write GRIB1 (grid_simple, grid_ieee, grid_second_order, spectral_*) and GRIB2 (simple &le;32b, complex/SPD, IEEE, 5.40 JPEG2000, PNG, CCSDS, 5.50000 spectral_ieee, 5.50001/50002, log, RLE, bundling) plus PDTs 4.51–4.91 &amp; MARS Sec 2.',
-      'hl.c6Title': 'FieldList, Polytope, Arrow &amp; CLI',
-      'hl.c6Desc': 'Lazy FieldList/open_fieldset, Polytope extract_polygon &amp; 4D extract_trajectory (sparse HEALPix/RGG), JumpPlan nearest_points (+ LSM), ByteRangeSource bitmap GribJump (JumpInfo/JumpStats), Arrow C Data Interface, check_grib/MARS syntax, and 13 CLI subcommands.',
+      'hl.c3Desc': 'Verified max_abs = 0.0 across 5.53 Bi-Fourier, 5.1, 5.40000/5.40010, 5.50000–5.50002, &le;64-bit Simple/Complex, 5.40 JPEG2000, radar 3.120, icosahedral 3.100, and GRIB1 grid_ieee/second-order + ldn 17/23 parity.',
+      'hl.c4Title': 'Low Peak Memory &amp; Catalog',
+      'hl.c4Desc': 'Streams multi-GiB batches into preallocated NumPy, MaskedArray, and Arrow buffers, plus opt-in SQLite GribCatalog SQL predicate pushdown.',
+      'hl.c5Title': 'Streaming GribWriter &amp; GRIB1/2',
+      'hl.c5Desc': 'Stream atomic/append writes with GribWriter (write, write_batch, write_array) and multi-message file-path template cloning across GRIB1 and GRIB2 codecs (5.40 J2K, CCSDS, SPD, 5.50000 spectral_ieee, bundling).',
+      'hl.c6Title': 'FieldList, CF CRS, Polytope &amp; CLI',
+      'hl.c6Desc': 'Opt-in cf_grid_mapping CF-1.8 CRS + WKT2, lazy FieldList/open_fieldset, Polytope polygon/4D trajectory (HEALPix/RGG), JumpPlan nearest_points (+ LSM), ByteRangeSource GribJump, Arrow FFI, check_grib/MARS syntax, and 14 CLI subcommands.',
       'eye.benchmarks': '03 / BENCHMARKS',
       'eye.benchmarksMeta': 'BIT-EXACT · MAX_ABS = 0.0 · 26 THREADS',
       'bench.title': '38× faster. <span class="accent">Lower RSS.</span>',
@@ -82,7 +82,7 @@
       'get.title': 'Install <span class="accent">in seconds.</span>',
       'get.lead': 'Prebuilt wheels for macOS, Linux, and Windows. Only numpy and xarray required.',
       'get.pkgHead': 'PYTHON PACKAGE',
-      'get.extraDesc': 'Self-contained Rust wheel (~2.5 MiB) with embedded WMO &amp; MARS tables — zero C libraries or external binaries required.',
+      'get.extraDesc': 'Self-contained Rust wheel (&lt;3 MiB) with embedded WMO &amp; MARS tables — zero C libraries or external binaries required.',
       'get.resHead': 'RESOURCES',
       'get.resDesc': 'Explore API references, guides, and release wheels on Read the Docs and GitHub.',
       'get.docsBtn': 'READ THE DOCS ↗',
@@ -99,32 +99,32 @@
       'nav.formats': '格式支持',
       'nav.getit': '快速安装',
       'eye.gribx': '01 / GRIBX',
-      'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.4.0',
+      'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.5.0',
       'hero.title': '气象栅格数据，<span class="accent">纯 Rust 原生读写</span>。',
-      'hero.sub': '无需安装任何 C 库与 .idx 索引文件，纯 Rust 直接将 GRIB1/GRIB2 解码至 NumPy、xarray 与 Arrow，并通过 gribx.to_grib 原生写出 GRIB1/GRIB2。',
+      'hero.sub': '无需安装 C 库与 .idx 文件，纯 Rust 原生透明读取 GRIB1/GRIB2 及 .zip/.tar/.gz/.zst 归档至 NumPy、xarray（支持可选 CF-1.8 CRS）与 Arrow，并通过 GribWriter 与 gribx.to_grib 流式写出。',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
       'hero.ctaDocs': '在线文档 ↗',
       'hero.ctaGithub': '访问 GITHUB ↗',
       'hero.meta': 'APACHE-2.0 · MACOS · LINUX · WINDOWS',
       'hero.reelLabel': '发布宣传片 · 1080P60',
       'hero.reelMeta': '26.25 秒 · 点击控制器开启音轨',
-      'hero.reelCap': '零 C 运行时依赖、惰性 FieldList 与 Polytope 几何提取、纯 Rust Arrow C 接口、远程位图 GribJump、完整 GRIB1/GRIB2 编解码（5.53 双傅里叶、5.40 JPEG2000、5.50000 spectral_ieee、&le;64 位）及 38.3× 加速。',
+      'hero.reelCap': '零 C 运行时依赖、流式 GribWriter 与多报文文件路径模板克隆、可选 SQLite GribCatalog 目录、.zip/.tar/.gz/.zst 透明归档读取、CF-1.8 CRS 坐标注入、Linux MADV_WILLNEED 预取及 38.3× 加速。',
       'eye.highlights': '02 / 核心特性',
       'eye.highlightsMeta': '零 C 依赖 · 零 .IDX 文件',
       'hl.title': '生而<span class="accent">极速。</span>',
       'hl.lead': '用独立 Rust 轮子取代繁琐的 C 库环境与磁盘索引锁竞争。',
       'hl.c1Title': '零 C 运行时依赖',
-      'hl.c1Desc': '内置完整 WMO 参数表，安装轮子仅依赖 numpy 与 xarray，开箱即用。',
-      'hl.c2Title': '无 .idx 磁盘索引',
-      'hl.c2Desc': '纯内存并行扫描 GRIB1/GRIB2 报文段并无锁解码，杜绝磁盘副作用与锁竞争。',
+      'hl.c1Desc': '内置完整 WMO 参数表，&lt;3 MiB 自包含轮子仅依赖 numpy 与 xarray，开箱即用。',
+      'hl.c2Title': '无 .idx 索引与预取加速',
+      'hl.c2Desc': '纯内存并行扫描 GRIB1/GRIB2 与 .zip/.tar/.gz/.zst 容器，无锁解码并在 Linux 下启用 MADV_WILLNEED 合并页预取减少冷读卡顿。',
       'hl.c3Title': '比特级精度对齐',
-      'hl.c3Desc': '在 5.53 双傅里叶、5.1、5.40000/5.40010、5.50000–5.50002、&le;64 位简单/复杂打包、5.40 JPEG2000、雷达 3.120、二十面体 3.100 与 GRIB1 grid_ieee/grid_second_order 上验证 max_abs = 0.0。',
-      'hl.c4Title': '低内存峰值控制',
-      'hl.c4Desc': '分波前直接解码写入预分配 NumPy、MaskedArray 与零拷贝 Arrow 缓冲区，内存占用显著低于传统方案。',
-      'hl.c5Title': '原生 GRIB1 &amp; GRIB2 写出',
-      'hl.c5Desc': '原生写出 GRIB1（grid_simple、grid_ieee、grid_second_order、spectral_*）与 GRIB2（&le;32 位 simple、complex/SPD、IEEE、5.40 JPEG2000、PNG、CCSDS、5.50000 spectral_ieee、5.50001/50002、对数、游程及子报文打包），并支持 4.51–4.91 PDT 与 MARS Sec 2。',
-      'hl.c6Title': 'FieldList、Polytope、Arrow 与 CLI',
-      'hl.c6Desc': '惰性 FieldList/open_fieldset、Polytope 多边形与 4D 轨迹提取（稀疏 HEALPix/RGG）、JumpPlan nearest_points（含 LSM）、ByteRangeSource 远程位图 GribJump（JumpInfo/JumpStats）、Arrow C 接口、check_grib/MARS 语法及 13 个零子进程 CLI 命令。',
+      'hl.c3Desc': '在 5.53 双傅里叶、5.1、5.40000/5.40010、5.50000–5.50002、&le;64 位简单/复杂打包、5.40 JPEG2000、雷达 3.120、二十面体 3.100 与 GRIB1 grid_ieee/二阶打包（含 ldn 17/23）上验证 max_abs = 0.0。',
+      'hl.c4Title': '低内存峰值与 SQLite 目录',
+      'hl.c4Desc': '分波前直接解码写入预分配 NumPy、MaskedArray 与零拷贝 Arrow 缓冲区，支持可选 SQLite GribCatalog 持久索引与 SQL 谓词下推。',
+      'hl.c5Title': '流式 GribWriter 与原生写出',
+      'hl.c5Desc': '通过 GribWriter（write、write_batch、write_array）实现原子/追加流式写出，并支持多报文文件路径模板克隆与全系列 GRIB1/GRIB2 编码（5.40 J2K、CCSDS、SPD、5.50000 spectral_ieee、子报文打包）。',
+      'hl.c6Title': 'FieldList、CF CRS、Polytope 与 CLI',
+      'hl.c6Desc': '支持可选 cf_grid_mapping CF-1.8 CRS + WKT2、惰性 FieldList/open_fieldset、Polytope 多边形与 4D 轨迹提取（稀疏 HEALPix/RGG）、JumpPlan nearest_points（含 LSM）、Arrow C 接口及 14 个零子进程 CLI 命令。',
       'eye.benchmarks': '03 / 性能基准',
       'eye.benchmarksMeta': '比特对齐 · MAX_ABS = 0.0 · 26 线程',
       'bench.title': '提速 38 倍，<span class="accent">内存更低。</span>',
@@ -156,7 +156,7 @@
       'get.title': '几秒即可 <span class="accent">安装就绪。</span>',
       'get.lead': '提供 macOS、Linux 与 Windows 预编译轮子，仅需 numpy 与 xarray。',
       'get.pkgHead': 'PYTHON 安装包',
-      'get.extraDesc': '约 2.5 MiB 自包含纯 Rust 轮子，内置完整 WMO 与 MARS 参数表，无需安装任何 C 库或外部二进制依赖。',
+      'get.extraDesc': '&lt;3 MiB 自包含纯 Rust 轮子，内置完整 WMO 与 MARS 参数表，无需安装任何 C 库或外部二进制依赖。',
       'get.resHead': '文档与源码',
       'get.resDesc': '在 Read the Docs 查阅完整 API 文档，或在 GitHub 获取发布版本。',
       'get.docsBtn': '阅读文档 ↗',
@@ -173,9 +173,9 @@
         'import gribx',
         'import xarray as xr',
         '',
-        '# Lazy FieldList with Rust sel() pushdown + zero-plugin-scan xarray open',
-        'fl = gribx.open_fieldlist("forecast_levels.grib").sel(param="t", levtype="pl", levelist=[500, 850])',
-        'ds = gribx.open_dataset("forecast_levels.grib", filter_by_keys={"typeOfLevel": "isobaricInhPa"})',
+        '# Lazy FieldList with Rust sel() pushdown + transparent .zst archive & CF-1.8 CRS',
+        'fl = gribx.open_fieldlist("forecast_levels.grib.zst").sel(param="t", levtype="pl", levelist=[500, 850])',
+        'ds = gribx.open_dataset("forecast_levels.grib.zst", filter_by_keys={"typeOfLevel": "isobaricInhPa"}, cf_grid_mapping=True)',
         '',
         '# Polytope polygon / 4D trajectory extraction & JumpPlan nearest_points (with LSM)',
         'poly = gribx.extract_polygon("forecast_levels.grib", [(20.0, 100.0), (45.0, 100.0), (45.0, 130.0), (20.0, 130.0)])',
@@ -187,12 +187,16 @@
         'schema_cap, array_cap = arrow_arr.__arrow_c_array__()',
         'masked = gribx.decode_masked("forecast_levels.grib", 0)'
       ].join('\n'),
-      footEn: 'Pushes MARS/filter_by_keys predicates into Rust, decodes sparse HEALPix/reduced_gg polygons & trajectories via JumpPlan, and exports zero-copy Arrow arrays.',
-      footZh: '在 Rust 端下推 MARS/filter_by_keys 谓词，通过 JumpPlan 支持稀疏 HEALPix/reduced_gg 多边形与 4D 轨迹提取，并提供零拷贝 Arrow C 接口输出。'
+      footEn: 'Transparently decodes .zip/.tar/.grib.gz/.grib.zst containers, injects optional CF-1.8 grid_mapping/WKT2 CRS, extracts sparse HEALPix/reduced_gg polygons via JumpPlan, and exports zero-copy Arrow arrays.',
+      footZh: '透明读取 .zip/.tar/.grib.gz/.grib.zst 压缩与归档容器，支持可选 CF-1.8 grid_mapping/WKT2 坐标注入、JumpPlan 几何提取与零拷贝 Arrow C 接口输出。'
     },
     multigrid: {
       code: [
         'import gribx',
+        '',
+        '# Opt-in persistent SQLite catalog with Rayon scanner & SQL pushdown',
+        'cat = gribx.GribCatalog.build("runs/", "catalog.sqlite")',
+        'ds_cat = cat.open_dataset(where={"shortName": "t", "level": 500})',
         '',
         '# Multi-grid split & lazy fieldset / multi-file Dask opening',
         'datasets = gribx.open_datasets("multi_grid.grib")',
@@ -207,8 +211,8 @@
         '    lon_slice=(100.0, 130.0),',
         ')'
       ].join('\n'),
-      footEn: 'Uses ByteRangeSource & opt-in JumpInfo to pull only coalesced Section 6/7 byte ranges over HTTP and report JumpStats.',
-      footZh: '通过 ByteRangeSource 与可选 JumpInfo 仅拉取合并后的 Section 6/7 字节区间，并输出 JumpStats 遥测统计。'
+      footEn: 'Combines SQLite GribCatalog predicate pushdown, ByteRangeSource & JumpInfo coalesced HTTP Range pulls, and Dask-safe multi-file loading.',
+      footZh: '结合 SQLite GribCatalog 谓词下推、ByteRangeSource/JumpInfo 合并 HTTP Range 拉取与 Dask 安全分块加载。'
     },
     write: {
       code: [
@@ -224,6 +228,12 @@
         'gribx.to_grib(ds, "bundled.grib2", bundle_submessages=True)',
         'gribx.to_grib(ds, "legacy.grib1", edition=1, packing="grid_second_order")',
         '',
+        '# Multi-message file-path template cloning + streaming GribWriter',
+        'gribx.to_grib(ds, "templated.grib2", template="ref.grib2")',
+        'with gribx.GribWriter("streamed.grib2", template="ref.grib2", packing="ccsds") as writer:',
+        '    writer.write_array(ds["t"])',
+        '    writer.write_batch([(vals_500, {"shortName": "t", "level": 500})])',
+        '',
         '# Also supports cfgrib-style grib_keys packingType passthrough',
         'gribx.to_grib(',
         '    ds,',
@@ -231,8 +241,8 @@
         '    grib_keys={"packingType": "grid_complex_spatial_differencing"},',
         ')'
       ].join('\n'),
-      footEn: 'Encodes Datasets/DataArrays to WMO GRIB1 (grid_ieee, grid_second_order, spectral) and GRIB2 (including 5.40 JPEG2000, 5.42 CCSDS, 5.50000 spectral_ieee, and bundling) with zero C libraries.',
-      footZh: '无需任何 C 库，直接将 Dataset/DataArray 编码写出为 WMO GRIB1（grid_ieee、grid_second_order、spectral）与 GRIB2（含 5.40 JPEG2000、5.42 CCSDS、5.50000 spectral_ieee 与子报文打包）。'
+      footEn: 'Supports streaming atomic/append writes via GribWriter, file-path multi-message template cloning, GRIB1, GRIB2 (5.40 JPEG2000, CCSDS, 5.50000 spectral_ieee), and bundling.',
+      footZh: '支持 GribWriter 原子/追加流式写出、文件路径多报文模板克隆、GRIB1 与全系列 GRIB2 编码（含 5.40 JPEG2000、CCSDS、5.50000 spectral_ieee）及子报文打包。'
     },
     batch: {
       code: [
@@ -245,8 +255,8 @@
         'rep = gribx.compare_grib("in.grib2", "out_ccsds.grib2", atol=1e-4)',
         'print("Valid:", val["ok"], "Equal:", rep["is_equal"], "max_abs:", rep["global_max_abs"])'
       ].join('\n'),
-      footEn: 'Also available via the 13-command `gribx` CLI (`ls`, `dump`, `copy`, `filter`, `compare`, `repack`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `validate`).',
-      footZh: '同步提供 13 个零子进程 `gribx` CLI 命令（`ls`、`dump`、`copy`、`filter`、`compare`、`repack`、`nearest`、`count`、`set`、`get-data`、`stats`、`to-netcdf`、`validate`）。'
+      footEn: 'Also available via the 14-command `gribx` CLI (`catalog`, `ls`, `dump`, `copy`, `filter`, `compare`, `repack`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `validate`).',
+      footZh: '同步提供 14 个零子进程 `gribx` CLI 命令（`catalog`、`ls`、`dump`、`copy`、`filter`、`compare`、`repack`、`nearest`、`count`、`set`、`get-data`、`stats`、`to-netcdf`、`validate`）。'
     }
   };
 
@@ -298,7 +308,7 @@
             return '<span class="syn-str">' + m + '</span>';
           })
           .replace(/\b(import|from|as|for|in|if|True|False|None)\b/g, '<span class="syn-kw">$1</span>')
-          .replace(/\b(open_dataset|open_datasets|open_file|open_fieldlist|open_fieldset|open_mfdataset|open_remote|open_remote_with_stats|extract_points|extract_polygon|extract_trajectory|nearest_points|decode_arrow|decode_compact|decode_masked|check_grib|filter_grib|repack_grib|compare_grib|to_grib|to_xarray|sel|GribIndex|FieldList|open|metadata|decode_batch|load|print|enumerate)\b/g, '<span class="syn-fn">$1</span>');
+          .replace(/\b(open_dataset|open_datasets|open_file|open_fieldlist|open_fieldset|open_mfdataset|open_remote|open_remote_with_stats|extract_points|extract_polygon|extract_trajectory|nearest_points|decode_arrow|decode_compact|decode_masked|check_grib|filter_grib|repack_grib|compare_grib|to_grib|to_xarray|sel|build|query|write_batch|write_array|GribIndex|FieldList|GribWriter|GribCatalog|open|metadata|decode_batch|load|print|enumerate)\b/g, '<span class="syn-fn">$1</span>');
 
         if (cmtPart) {
           html += '<span class="syn-cmt">' + escapeHtml(cmtPart) + '</span>';
