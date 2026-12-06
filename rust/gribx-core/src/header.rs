@@ -890,6 +890,132 @@ impl GribFile {
             let _ = subs;
         }
     }
+
+    /// Prefetch OS page-cache ranges (`MADV_WILLNEED`) on Linux for a batch of submessage indices.
+    ///
+    /// No-op on non-Linux targets (such as macOS where `MADV_WILLNEED` can stall synchronously)
+    /// and for non-`mmap` backings.
+    pub fn prefetch_submessage_indices(&self, indices: &[usize]) {
+        #[cfg(target_os = "linux")]
+        {
+            let Backing::Mmap(ref mmap) = self.backing else {
+                return;
+            };
+            if indices.is_empty() {
+                return;
+            }
+            const PAGE_SIZE: usize = if cfg!(target_arch = "aarch64") {
+                65536
+            } else {
+                4096
+            };
+            let spans: Vec<(usize, usize)> = indices
+                .iter()
+                .filter_map(|&idx| {
+                    let sub = self.submessages.get(idx)?;
+                    (sub.msg_len > 0)
+                        .then(|| (sub.msg_offset, sub.msg_offset.saturating_add(sub.msg_len)))
+                })
+                .collect();
+            for (s, e) in coalesce_prefetch_ranges(&spans, mmap.len(), PAGE_SIZE) {
+                let _ = mmap.advise_range(Advice::WillNeed, s, e - s);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = indices;
+        }
+    }
+
+    /// Prefetch OS page-cache pages (`MADV_WILLNEED`) on Linux for one submessage when `msg_len >= 16 KiB`.
+    ///
+    /// No-op on non-Linux targets, for tiny submessages (`< 16 KiB`), and for non-`mmap` backings.
+    pub fn prefetch_submessage_index(&self, index: usize) {
+        #[cfg(target_os = "linux")]
+        {
+            let Backing::Mmap(ref mmap) = self.backing else {
+                return;
+            };
+            let Some(sub) = self.submessages.get(index) else {
+                return;
+            };
+            if sub.msg_len < 16 * 1024 {
+                return;
+            }
+            const PAGE_SIZE: usize = if cfg!(target_arch = "aarch64") {
+                65536
+            } else {
+                4096
+            };
+            if let Some((s, e)) = align_prefetch_span(
+                sub.msg_offset,
+                sub.msg_offset.saturating_add(sub.msg_len),
+                mmap.len(),
+                PAGE_SIZE,
+            ) {
+                let _ = mmap.advise_range(Advice::WillNeed, s, e - s);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = index;
+        }
+    }
+}
+
+#[inline]
+fn align_prefetch_span(
+    raw_start: usize,
+    raw_end: usize,
+    max_len: usize,
+    page_size: usize,
+) -> Option<(usize, usize)> {
+    if max_len == 0 {
+        return None;
+    }
+    let page = page_size.max(1);
+    let start = raw_start.min(max_len);
+    let end = raw_end.min(max_len);
+    if end <= start {
+        return None;
+    }
+    let aligned_start = (start / page) * page;
+    let aligned_end = (((end - 1) / page) + 1).saturating_mul(page).min(max_len);
+    (aligned_end > aligned_start).then_some((aligned_start, aligned_end))
+}
+
+/// Page-align byte spans outward (start down, end up clamped to `max_len`) and merge
+/// sorted intervals only when `next_start <= cur_end.saturating_add(4096)`.
+pub fn coalesce_prefetch_ranges(
+    spans: &[(usize, usize)],
+    max_len: usize,
+    page_size: usize,
+) -> Vec<(usize, usize)> {
+    if spans.is_empty() || max_len == 0 {
+        return Vec::new();
+    }
+    let mut ranges: Vec<(usize, usize)> = spans
+        .iter()
+        .filter_map(|&(s, e)| align_prefetch_span(s, e, max_len, page_size))
+        .collect();
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    ranges.sort_unstable_by_key(|&(s, e)| (s, e));
+
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    let (mut cur_s, mut cur_e) = ranges[0];
+    for &(s, e) in &ranges[1..] {
+        if s <= cur_e.saturating_add(4096) {
+            cur_e = cur_e.max(e);
+        } else {
+            merged.push((cur_s, cur_e));
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    merged.push((cur_s, cur_e));
+    merged
 }
 
 #[inline]
@@ -5137,5 +5263,126 @@ mod tests {
         let r_post = gf2.resolve_metadata_filtered(reg, false, false, &p_post);
         assert_eq!(r_post.len(), 1);
         assert_eq!(r_post[0].index, 0);
+    }
+
+    #[test]
+    fn coalesce_prefetch_ranges_handles_empty_and_degenerate_inputs() {
+        assert_eq!(
+            coalesce_prefetch_ranges(&[], 4096, 4096),
+            Vec::<(usize, usize)>::new()
+        );
+        assert_eq!(
+            coalesce_prefetch_ranges(&[(0, 100)], 0, 4096),
+            Vec::<(usize, usize)>::new()
+        );
+        assert_eq!(
+            coalesce_prefetch_ranges(&[(100, 100), (300, 200), (5000, 6000)], 4096, 4096),
+            Vec::<(usize, usize)>::new()
+        );
+    }
+
+    #[test]
+    fn coalesce_prefetch_ranges_aligns_outward_and_clamps_to_max_len() {
+        assert_eq!(
+            coalesce_prefetch_ranges(&[(4100, 8000)], 100_000, 4096),
+            vec![(4096, 8192)]
+        );
+        // Unaligned tail clamped to max_len
+        assert_eq!(
+            coalesce_prefetch_ranges(&[(8000, 9000)], 9000, 4096),
+            vec![(4096, 9000)]
+        );
+        // Span starting inside page 0 and ending past max_len
+        assert_eq!(
+            coalesce_prefetch_ranges(&[(17, 25_000)], 10_000, 4096),
+            vec![(0, 10_000)]
+        );
+        // 16 KiB / 64 KiB pages (Apple Silicon / ARM64)
+        assert_eq!(
+            coalesce_prefetch_ranges(&[(100, 20_000)], 100_000, 16_384),
+            vec![(0, 32_768)]
+        );
+        assert_eq!(
+            coalesce_prefetch_ranges(&[(65_537, 70_000)], 80_000, 65_536),
+            vec![(65_536, 80_000)]
+        );
+        // Zero page_size is safely guarded
+        assert_eq!(
+            coalesce_prefetch_ranges(&[(10, 20)], 100, 0),
+            vec![(10, 20)]
+        );
+    }
+
+    #[test]
+    fn coalesce_prefetch_ranges_respects_4096_gap_threshold_and_sorts() {
+        // Adjacent aligned pages merge
+        assert_eq!(
+            coalesce_prefetch_ranges(&[(10, 200), (4096, 5000)], 100_000, 4096),
+            vec![(0, 8192)]
+        );
+        // Exact 4096-byte gap after alignment: cur_end=4096, next_start=8192 <= 4096 + 4096 -> merge
+        assert_eq!(
+            coalesce_prefetch_ranges(&[(10, 200), (8192, 9000)], 100_000, 4096),
+            vec![(0, 12_288)]
+        );
+        // Gap > 4096 bytes after alignment: cur_end=4096, next_start=12288 > 8192 -> keep separate
+        assert_eq!(
+            coalesce_prefetch_ranges(&[(10, 200), (12_288, 13_000)], 100_000, 4096),
+            vec![(0, 4096), (12_288, 16_384)]
+        );
+        // Unsorted, overlapping, and interleaved multi-variable spans
+        assert_eq!(
+            coalesce_prefetch_ranges(
+                &[
+                    (40_000, 45_000),
+                    (100, 300),
+                    (500, 5000),
+                    (200, 400),
+                    (9000, 10_000),
+                ],
+                100_000,
+                4096
+            ),
+            vec![(0, 12_288), (36_864, 45_056)]
+        );
+    }
+
+    #[test]
+    fn coalesce_prefetch_ranges_avoids_usize_overflow() {
+        let max_len = usize::MAX;
+        let start = usize::MAX - 100;
+        let res = coalesce_prefetch_ranges(&[(start, usize::MAX)], max_len, 4096);
+        assert_eq!(res, vec![((start / 4096) * 4096, usize::MAX)]);
+    }
+
+    #[test]
+    fn prefetch_submessage_methods_handle_owned_mmap_and_oob_safely() {
+        let small = make_grib1_msg(167, 500, [0x41, 0, 0, 0], None);
+        assert!(small.len() < 16 * 1024);
+
+        let gf_owned = GribFile::from_bytes(small.clone());
+        gf_owned.prefetch_submessage_index(0);
+        gf_owned.prefetch_submessage_index(999);
+        gf_owned.prefetch_submessage_indices(&[0, 999]);
+        gf_owned.prefetch_submessage_indices(&[]);
+
+        // Also exercise mmap-backed GribFile with both tiny (<16 KiB) and >=16 KiB messages
+        let large_pv = vec![0u32; 4500]; // 4500 * 4 = 18000 bytes > 16 KiB
+        let large = make_grib1_msg(130, 850, [0x42, 0, 0, 0], Some(&large_pv));
+        assert!(large.len() >= 16 * 1024);
+
+        let mut blob = small;
+        blob.extend_from_slice(&large);
+        let tmp_path =
+            std::env::temp_dir().join(format!("gribx_prefetch_test_{}.grib", std::process::id()));
+        std::fs::write(&tmp_path, &blob).unwrap();
+        let gf_mmap = GribFile::open(&tmp_path).unwrap();
+        assert_eq!(gf_mmap.submessages().len(), 2);
+        gf_mmap.prefetch_submessage_index(0); // < 16 KiB skip path
+        gf_mmap.prefetch_submessage_index(1); // >= 16 KiB path
+        gf_mmap.prefetch_submessage_index(42); // OOB path
+        gf_mmap.prefetch_submessage_indices(&[0, 1, 42]);
+        drop(gf_mmap);
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
