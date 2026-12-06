@@ -39,7 +39,7 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-demo.gif" alt="gribx v0.5.0 overview — pure-Rust GRIB1/GRIB2 decoder and writer" width="100%" />
+  <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-demo.gif" alt="gribx v0.6.0 overview — pure-Rust GRIB1/GRIB2 decoder and writer" width="100%" />
 </p>
 <p align="center">
   <sub><i>26.25 s launch film showcase — <a href="https://github.com/skyborn-org/gribx/blob/main/docs/assets/gribx-promo.mp4">watch 1080p60 MP4 with soundtrack</a></i></sub>
@@ -50,14 +50,14 @@
 <a id="highlights"></a>
 ## Highlights
 
-- **Zero `libeccodes` runtime**: Self-contained `<3 MiB` wheel with embedded WMO & MARS parameter tables; depends only on `numpy` and `xarray`.
+- **Zero `libeccodes` runtime & PEP 561 typed**: Self-contained `~3 MiB` prebuilt wheels for **Linux (`manylinux2014 x86_64 / aarch64`)**, **macOS (`arm64 / x86_64`)**, and **Windows (`win_amd64`)** (Python `>=3.10`), shipping `py.typed` and 1:1 `_gribx_rs.pyi` stubs with embedded WMO & MARS parameter tables; depends only on `numpy` and `xarray`.
 - **Zero `.idx` sidecars & Linux `MADV_WILLNEED`**: Scans GRIB1/GRIB2 headers directly in memory with lock-free multi-threaded decoding and Linux-only coalesced `MADV_WILLNEED` page prefetching for cold mmap/NFS reads.
-- **Transparent archives & streaming `GribWriter`**: Reads `.zip` (Store/Deflate/ZIP64), `.tar` (USTAR/PAX/GNU), `.grib.gz`, `.grib.zst`, and `.tar.gz`/`.tar.zst` containers transparently, and streams atomic/append GRIB1/GRIB2 writes via `GribWriter` (`write`, `write_batch`, `write_array`, `write_message`) and multi-message file-path `to_grib(..., template="ref.grib2")` cloning.
-- **Opt-in `GribCatalog` & CF-1.8 CRS injection**: Persistent SQLite directory catalog `gribx.GribCatalog` (`build`, `update`, `query`, `open_dataset`) backed by Rayon parallel scanning, plus opt-in `cf_grid_mapping=True` synthesizing CF-1.8 `crs` coordinates and ISO 19162 WKT2 `crs_wkt`.
+- **Symmetric compressed I/O & streaming `GribWriter`**: Reads `.zip` (Store/Deflate/ZIP64), `.tar` (USTAR/PAX/GNU), `.grib.gz`, `.grib.zst`, and `.tar.gz`/`.tar.zst` containers transparently, and writes `.grib.gz` / `.grib.zst` transparently via `GribWriter`, `to_grib`, `repack_grib`, `filter_grib`, and CLI (`compression="auto"`), with a multi-process-safe pure-Rust progress bar (`progress=True|"auto"|"line"|"off"|callable`, `GRIBX_PROGRESS`) and multi-message file-path `template` cloning.
+- **Lazy `GribCatalog` & CF-1.8 CRS injection**: Persistent SQLite directory catalog `gribx.GribCatalog` (`build`, `update`, zero-`pread` lazy SQLite `query`, archive container indexing, `open_dataset`) backed by Rayon parallel scanning, plus opt-in `cf_grid_mapping=True` synthesizing CF-1.8 `crs` coordinates and ISO 19162 WKT2 `crs_wkt`.
 - **Lazy `FieldList`, `Polytope` & `nearest_points`**: `gribx.open_fieldlist` (and `open_fieldset`) lazy message collections with `sel()` pushdown, Polytope-style `extract_polygon` / 4D `extract_trajectory` / `ExtractionIterator` on sparse `HEALPix` & `reduced_gg`, and `JumpPlan`-accelerated `nearest_points` with optional land-sea mask (`lsm`).
 - **Read, jump & Arrow zero-copy**: Zero-plugin-scan `gribx.open_dataset(..., filter_by_keys=...)` (`7.5×` faster selective open), `GribJump` + `ByteRangeSource` remote & bitmap slicing (`JumpInfo` / `JumpStats` via `open_remote_with_stats`), compact valid-values bitmaps (`decode_compact`, `decode_masked`), and pure-Rust Arrow C Data Interface (`decode_arrow` / `GribArrowArray.__arrow_c_array__`).
 - **Zero-copy chunks, metadata contract & Dask hardening**: `GribIndex.from_chunks` multi-buffer indexing, lightweight `grid_spec()` / `vertical_coords()` APIs (zero `xarray`/`numpy` import), and GRIB-message-aligned `preferred_chunks` with process-safe Dask Distributed pickling.
-- **Zero-subprocess CLI, `check_grib` & MARS syntax**: 14-command pure-Rust `gribx` CLI (`ls`, `dump`, `copy`, `filter`, `compare`, `repack`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `validate`, `catalog`), `gribx.check_grib` structural/strict validation, and native MARS query syntax (`date=.../to/.../by/...`, `levelist`, `param`, `levtype`).
+- **Zero-subprocess CLI, `check_grib` & MARS syntax**: 15-command pure-Rust `gribx` CLI (`info`, `ls`, `dump`, `copy`, `filter`, `compare`, `repack`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `validate`, `catalog`), `gribx.check_grib` structural/strict validation, and native MARS query syntax (`date=.../to/.../by/...`, `levelist`, `param`, `levtype`).
 - **Bit-exact WMO codecs, encoders & projections**: Verified `max_abs = 0.0` across full GRIB1/GRIB2 read & write codecs (`<=64-bit` Simple/Complex, `5.1` Matrix, `5.40` JPEG2000, `5.53` Bi-Fourier ALADIN/AROME, `5.50000` `spectral_ieee`, GRIB1 `grid_ieee` & `grid_second_order`), radar `3.120` & icosahedral `3.100`, and PDTs `4.51`–`4.91` + MARS Section 2.
 
 ---
@@ -165,6 +165,7 @@ report = gribx.compare_grib("in.grib2", "out_ccsds.grib2", atol=1e-4)
 ```
 
 ```bash
+gribx info forecast.grib.zst
 gribx ls forecast.grib2 -w "date=20240101/to/20240103/by/1,levtype=pl,levelist=500/850,param=t"
 gribx catalog build runs/ -d catalog.sqlite
 gribx catalog query catalog.sqlite -w "shortName=t,level=500"
@@ -175,8 +176,8 @@ gribx set forecast.grib2 -o patched.grib2 -s centre=ecmf -w "level=500"
 gribx get-data forecast.grib2 --skip-missing -n 1
 gribx stats forecast.grib2 --json
 gribx to-netcdf forecast.grib2 -o forecast.nc
-gribx repack forecast.grib2 compact.grib2 --packing grid_ccsds --bits-per-value 16
-gribx compare forecast.grib2 compact.grib2 --atol 1e-4
+gribx repack forecast.grib2 compact.grib2.zst --packing grid_ccsds --bits-per-value 16 --progress
+gribx compare forecast.grib2 compact.grib2.zst --atol 1e-4
 ```
 
 ### Write GRIB1 & GRIB2 (`gribx.to_grib`)
@@ -229,7 +230,7 @@ For full API reference, low-level batch decoding, and custom table overlays, see
 | **GRIB2 Write** | `simple` (`5.0`, `<=32b`), `complex`/`complex_spatial` (`5.2`/`5.3`), `ieee` (`5.4`), `jpeg` (`5.40`, lossless & lossy), `png` (`5.41`), `ccsds` (`5.42`), `spectral_simple`/`spectral_complex`/`spectral_ieee` (`5.50`/`5.51`/`5.50000`), `grid_second_order_50001`/`50002`, `log_simple` (`5.61`), `run_length` (`5.200`), submessage bundling (`bundle_submessages=True`) |
 | **Projections** | `regular_ll`/`reduced_ll`, `regular_gg`/`reduced_gg`, `rotated_*`/`stretched_*` (`3.1`–`3.5`, `3.41`–`3.43`), `lambert` (`3.30`/`3.33`), `laea` (`3.140`), `albers` (`3.31`), `mercator` (`3.10`/`3.13`), `transverse_mercator` (`3.12`), `polar_stereographic` (`3.20`/`3.23`), `space_view` (`3.90`), `icosahedral` (`3.100`), `unstructured_grid` (`3.101`), `equatorial_azimuthal` (`3.110`), `radar` (`3.120`), `irregular_latlon` (`3.130`), `healpix` (`3.150`), `bi_fourier` LAM (`3.61`–`3.63`), `cross_section`/`hovmoller` (`3.1000`–`3.1200`), `sh` (`3.50`/`3.53`), GRIB1 `13`/`80`/`192`/`193` |
 | **PDTs & MARS** | Section 4 PDTs `4.0`–`4.91` (`4.51`–`4.91` ensemble, percentiles, optical, satellite, chemical/post-processed), GRIB1/GRIB2 MARS Section 2 local-use metadata & custom `definitions_path` overlay |
-| **Containers, Catalog & CF** | Transparent `.zip` (Store/Deflate/ZIP64), `.tar` (USTAR/PAX/GNU), `.grib.gz`, `.grib.zst` (standard/seekable), `.tar.gz`/`.tar.zst` reading; opt-in SQLite `GribCatalog`; opt-in CF-1.8 `cf_grid_mapping` / WKT2 CRS |
+| **Containers, Catalog & CF** | Symmetric `.grib.gz`/`.grib.zst` read & write (plus `.zip`, `.tar`, `.tar.gz`/`.tar.zst` read); opt-in lazy SQLite `GribCatalog`; opt-in CF-1.8 `cf_grid_mapping` / WKT2 CRS |
 
 ---
 

@@ -81,9 +81,19 @@ jobs:
 
   build_linux:
     needs: [preflight]
-    name: Build Linux wheels (manylinux2014 x86_64)
-    runs-on: ubuntu-latest
+    name: Build Linux wheels (manylinux2014 ${{ matrix.arch }})
+    runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs-on: ubuntu-latest
+            arch: x86_64
+            image: quay.io/pypa/manylinux2014_x86_64:latest
+          - runs-on: ubuntu-24.04-arm
+            arch: aarch64
+            image: quay.io/pypa/manylinux2014_aarch64:latest
     steps:
       - uses: actions/checkout@v7
         with:
@@ -93,7 +103,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          IMAGE="quay.io/pypa/manylinux2014_x86_64:latest"
+          IMAGE="${{ matrix.image }}"
           docker pull "$IMAGE"
           docker run --rm \
             -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
@@ -126,11 +136,15 @@ jobs:
           python-version: "3.12"
 
       - name: Smoke test Linux wheel
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip numpy xarray
           python -B - <<'PY'
           import fnmatch, os, pathlib, re, zipfile
+          arch = os.environ["ARCH"]
+          plat_glob = f"*manylinux2014_{arch}*.whl"
           whls = sorted(pathlib.Path("dist").glob("*.whl"))
           assert whls, "No wheels found in dist/"
           expected_tags = (
@@ -141,7 +155,7 @@ jobs:
           allow = re.compile(r"^(gribx/py\.typed|gribx/[^/]+\.(py|pyi)|gribx/_gribx_rs[^/]*|gribx-[^/]+\.dist-info/.+)$")
           built_tags = set()
           for whl in whls:
-              assert fnmatch.fnmatch(whl.name, "*manylinux2014_x86_64*.whl"), f"Unexpected wheel tag: {whl.name}"
+              assert fnmatch.fnmatch(whl.name, plat_glob), f"Unexpected wheel tag for {arch}: {whl.name}"
               assert whl.stat().st_size <= 3670016, f"Wheel exceeds 3.5 MiB: {whl.name} ({whl.stat().st_size} bytes)"
               built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
@@ -153,11 +167,11 @@ jobs:
                       assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
                       assert not name.endswith((".rs", ".pyc")) and "__pycache__" not in name
           assert built_tags == expected_tags and len(whls) == len(expected_tags), (
-              f"Linux wheel matrix parity mismatch: expected {sorted(expected_tags)}, got {sorted(built_tags)} ({len(whls)} files)"
+              f"Linux ({arch}) wheel matrix parity mismatch: expected {sorted(expected_tags)}, got {sorted(built_tags)} ({len(whls)} files)"
           )
-          print(f"Linux wheel allowlist & parity verified ({len(whls)} wheels)")
+          print(f"Linux ({arch}) wheel allowlist & parity verified ({len(whls)} wheels)")
           PY
-          WHL=$(find dist -name '*-cp312-*manylinux2014_x86_64*.whl' | head -n 1)
+          WHL=$(find dist -name "*-cp312-*manylinux2014_${ARCH}*.whl" | head -n 1)
           pip install --no-deps "$WHL"
           SO=$(python -B -c 'import gribx._gribx_rs as m; print(m.__file__)')
           if ldd "$SO" | grep -iE "lib(eccodes|openjp2|aec|png)"; then
@@ -193,7 +207,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: wheels-linux-x86_64
+          name: wheels-linux-${{ matrix.arch }}
           path: dist/*.whl
           if-no-files-found: error
 
@@ -429,7 +443,7 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Verify full 24-wheel cross-platform matrix parity
+      - name: Verify full 30-wheel cross-platform matrix parity
         shell: bash
         run: |
           set -euo pipefail
@@ -439,6 +453,7 @@ jobs:
           expected_tags = {"cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
           platforms = {
               "linux_x86_64": "*manylinux2014_x86_64*.whl",
+              "linux_aarch64": "*manylinux2014_aarch64*.whl",
               "macos_arm64": "*macosx_*_arm64*.whl",
               "macos_x86_64": "*macosx_*_x86_64*.whl",
               "win_amd64": "*win_amd64.whl",
@@ -449,8 +464,8 @@ jobs:
               assert tags == expected_tags and len(matched) == len(expected_tags), (
                   f"Publish matrix mismatch for {plat}: expected {sorted(expected_tags)}, got {sorted(tags)} ({len(matched)} files)"
               )
-          assert len(whls) == 24, f"Expected 24 wheels, found {len(whls)}"
-          print("Publish matrix parity verified (24 wheels across 4 platforms x cp310-cp315)")
+          assert len(whls) == 30, f"Expected 30 wheels, found {len(whls)}"
+          print("Publish matrix parity verified (30 wheels across 5 platforms x cp310-cp315)")
           PY
 
       - uses: pypa/gh-action-pypi-publish@release/v1

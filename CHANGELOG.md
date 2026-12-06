@@ -6,8 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-06
+
+### Added
+- **Transparent compressed GRIB output & multi-process Rust progress bar (#67, #71)**: added `compression` (`"auto"`, `"none"`, `"gzip"`, `"zstd"`), `compression_level`, and pure-Rust stderr `progress` (`bool | "auto" | "tty" | "line" | "off" | callable` plus `GRIBX_PROGRESS` override) across `GribWriter`, `to_grib`, `repack_grib`, `filter_grib`, and CLI (`copy`, `filter`, `repack`, `set`). Single `write_all` atomic frames (`< PIPE_BUF`), zero-import child-process checks, HPC rank env detection, and `ACTIVE_PROGRESS_BARS` concurrency downgrading keep concurrent multi-process/multi-thread runs free of `\r` clobbering or torn lines.
+- **Pure-Rust `gribx info` summary CLI & `info_grib()` (#68, #69)**: added `gribx info` (`ncdump -h` / `cdo sinfon`-style summary for GRIB files and archives with `--where`, `--json`, `-o/--output`) and `gribx.info_grib()` with zero `numpy`/`xarray`/`pandas` import overhead, expanding the pure-Rust CLI to 15 subcommands.
+- **Native Linux `aarch64` (`manylinux2014_aarch64`) wheels**: expanded Linux wheel builds onto native `ubuntu-24.04-arm` runners (`quay.io/pypa/manylinux2014_aarch64:latest`) and `CI/python-test` (`ubuntu-24.04-arm`), growing the release matrix to 30 prebuilt wheels across 5 platforms × `cp310`–`cp315`.
+
+### Performance
+- **Truly lazy zero-`pread` `GribCatalog.query()` & archive container cataloging (#66, #70)**: kept `GribCatalog.query()` SQLite-only so querying returns a lazy `FieldList` without calling `open_catalog_sources` or reading GRIB bytes until array decoding, alongside transparent `.zip`/`.tar`/`.grib.gz`/`.grib.zst` archive container discovery and indexing.
+- **Lean `zstd` static linkage**: disabled unused `zstd` default features (`legacy`, `zdict_builder`, `arrays`) in `Cargo.toml` to keep `--profile dist` wheels compact without sacrificing runtime compression/decompression throughput.
+
 ### Changed
-- **Drop EOL Python 3.9 & complete PEP 561 typing (#65)**: bumped `requires-python` to `>=3.10`, tightened the release wheel matrix to 24 wheels (`cp310`–`cp315`), added `src/gribx/py.typed`, synced `src/gribx/_gribx_rs.pyi` to 1:1 runtime parity, modernized type annotations (`ruff` `UP` + `mypy`), and added `@overload`/`Literal` return precision on multi-return public APIs.
+- **Drop EOL Python 3.9 & complete PEP 561 typing (#65, #72)**: bumped `requires-python` to `>=3.10`, updated Ruff (`py310` + `UP`) and CI `mypy src/gribx` static checking, added `src/gribx/py.typed` (packaged inside built wheels), synced `src/gribx/_gribx_rs.pyi` to 1:1 runtime parity, preserved `from __future__ import annotations` lazy imports across `src/gribx/`, and added `@overload`/`Literal` return precision on multi-return public APIs.
 
 ## [0.5.0] - 2026-12-06
 
@@ -130,7 +141,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - Initial pure-Rust GRIB1/GRIB2 decoder, compiled embedded ecCodes 2.50.0 registry, GRIB2 encoder (`to_grib`), `xarray` backend, and cross-platform wheels.
 
-[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/skyborn-org/gribx/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/skyborn-org/gribx/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/skyborn-org/gribx/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/skyborn-org/gribx/compare/v0.3.1...v0.3.2

@@ -25,7 +25,7 @@
       'nav.formats': 'FORMATS',
       'nav.getit': 'GET IT',
       'eye.gribx': '01 / GRIBX',
-      'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.5.0',
+      'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.6.0',
       'hero.title': 'Weather data, <span class="accent">decoded &amp; written</span> in pure Rust.',
       'hero.sub': 'Read GRIB1, GRIB2, and .zip/.tar/.gz/.zst archives directly into NumPy, xarray (+ optional CF-1.8 CRS), and Arrow, or stream datasets back with GribWriter and gribx.to_grib—with zero C library installs and zero .idx files.',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
@@ -50,7 +50,7 @@
       'hl.c5Title': 'Streaming GribWriter &amp; GRIB1/2',
       'hl.c5Desc': 'Stream atomic/append writes with GribWriter (write, write_batch, write_array) and multi-message file-path template cloning across GRIB1 and GRIB2 codecs (5.40 J2K, CCSDS, SPD, 5.50000 spectral_ieee, bundling).',
       'hl.c6Title': 'FieldList, CF CRS, Polytope &amp; CLI',
-      'hl.c6Desc': 'Opt-in cf_grid_mapping CF-1.8 CRS + WKT2, lazy FieldList/open_fieldset, Polytope polygon/4D trajectory (HEALPix/RGG), JumpPlan nearest_points (+ LSM), ByteRangeSource GribJump, Arrow FFI, check_grib/MARS syntax, and 14 CLI subcommands.',
+      'hl.c6Desc': 'Opt-in cf_grid_mapping CF-1.8 CRS + WKT2, lazy FieldList/open_fieldset, Polytope polygon/4D trajectory (HEALPix/RGG), JumpPlan nearest_points (+ LSM), ByteRangeSource GribJump, Arrow FFI, check_grib/MARS syntax, and 15 CLI subcommands.',
       'eye.benchmarks': '03 / BENCHMARKS',
       'eye.benchmarksMeta': 'BIT-EXACT · MAX_ABS = 0.0 · 26 THREADS',
       'bench.title': '38× faster. <span class="accent">Lower RSS.</span>',
@@ -99,7 +99,7 @@
       'nav.formats': '格式支持',
       'nav.getit': '快速安装',
       'eye.gribx': '01 / GRIBX',
-      'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.5.0',
+      'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.6.0',
       'hero.title': '气象栅格数据，<span class="accent">纯 Rust 原生读写</span>。',
       'hero.sub': '无需安装 C 库与 .idx 文件，纯 Rust 原生透明读取 GRIB1/GRIB2 及 .zip/.tar/.gz/.zst 归档至 NumPy、xarray（支持可选 CF-1.8 CRS）与 Arrow，并通过 GribWriter 与 gribx.to_grib 流式写出。',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
@@ -124,7 +124,7 @@
       'hl.c5Title': '流式 GribWriter 与原生写出',
       'hl.c5Desc': '通过 GribWriter（write、write_batch、write_array）实现原子/追加流式写出，并支持多报文文件路径模板克隆与全系列 GRIB1/GRIB2 编码（5.40 J2K、CCSDS、SPD、5.50000 spectral_ieee、子报文打包）。',
       'hl.c6Title': 'FieldList、CF CRS、Polytope 与 CLI',
-      'hl.c6Desc': '支持可选 cf_grid_mapping CF-1.8 CRS + WKT2、惰性 FieldList/open_fieldset、Polytope 多边形与 4D 轨迹提取（稀疏 HEALPix/RGG）、JumpPlan nearest_points（含 LSM）、Arrow C 接口及 14 个零子进程 CLI 命令。',
+      'hl.c6Desc': '支持可选 cf_grid_mapping CF-1.8 CRS + WKT2、惰性 FieldList/open_fieldset、Polytope 多边形与 4D 轨迹提取（稀疏 HEALPix/RGG）、JumpPlan nearest_points（含 LSM）、Arrow C 接口及 15 个零子进程 CLI 命令。',
       'eye.benchmarks': '03 / 性能基准',
       'eye.benchmarksMeta': '比特对齐 · MAX_ABS = 0.0 · 26 线程',
       'bench.title': '提速 38 倍，<span class="accent">内存更低。</span>',
@@ -255,8 +255,8 @@
         'rep = gribx.compare_grib("in.grib2", "out_ccsds.grib2", atol=1e-4)',
         'print("Valid:", val["ok"], "Equal:", rep["is_equal"], "max_abs:", rep["global_max_abs"])'
       ].join('\n'),
-      footEn: 'Also available via the 14-command `gribx` CLI (`catalog`, `ls`, `dump`, `copy`, `filter`, `compare`, `repack`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `validate`).',
-      footZh: '同步提供 14 个零子进程 `gribx` CLI 命令（`catalog`、`ls`、`dump`、`copy`、`filter`、`compare`、`repack`、`nearest`、`count`、`set`、`get-data`、`stats`、`to-netcdf`、`validate`）。'
+      footEn: 'Also available via the 15-command `gribx` CLI (`info`, `catalog`, `ls`, `dump`, `copy`, `filter`, `compare`, `repack`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `validate`).',
+      footZh: '同步提供 15 个零子进程 `gribx` CLI 命令（`info`、`catalog`、`ls`、`dump`、`copy`、`filter`、`compare`、`repack`、`nearest`、`count`、`set`、`get-data`、`stats`、`to-netcdf`、`validate`）。'
     }
   };
 
