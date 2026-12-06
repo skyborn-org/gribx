@@ -1,0 +1,674 @@
+"""Tests for Issue #56: optional CF-1.8 grid_mapping / CRS coordinate injection."""
+
+from __future__ import annotations
+
+import ast
+import inspect
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import xarray as xr
+
+sys.dont_write_bytecode = True
+
+
+def _base_meta(**overrides: Any) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "shortName": "t",
+        "typeOfLevel": "surface",
+        "level": 0,
+        "dataDate": 20240601,
+        "dataTime": 0,
+        "step": 0,
+    }
+    meta.update(overrides)
+    return meta
+
+
+def _grid_specs_for_all_projections() -> list[tuple[str, str, tuple[int, ...], dict[str, Any]]]:
+    """Return ``(label, expected_grid_mapping_name, shape, meta)`` for all 10 projection groups."""
+    pl_rgg = [18, 22, 22, 18]
+    return [
+        (
+            "regular_ll",
+            "latitude_longitude",
+            (3, 4),
+            _base_meta(
+                gridType="regular_ll",
+                Ni=4,
+                Nj=3,
+                latitudeOfFirstGridPointInDegrees=20.0,
+                latitudeOfLastGridPointInDegrees=0.0,
+                longitudeOfFirstGridPointInDegrees=0.0,
+                longitudeOfLastGridPointInDegrees=30.0,
+                iDirectionIncrementInDegrees=10.0,
+                jDirectionIncrementInDegrees=10.0,
+            ),
+        ),
+        (
+            "regular_gg",
+            "latitude_longitude",
+            (4, 4),
+            _base_meta(
+                gridType="regular_gg",
+                Ni=4,
+                Nj=4,
+                N=2,
+                latitudeOfFirstGridPointInDegrees=59.444,
+                latitudeOfLastGridPointInDegrees=-59.444,
+                longitudeOfFirstGridPointInDegrees=0.0,
+                longitudeOfLastGridPointInDegrees=270.0,
+                iDirectionIncrementInDegrees=90.0,
+            ),
+        ),
+        (
+            "reduced_gg",
+            "latitude_longitude",
+            (sum(pl_rgg),),
+            _base_meta(
+                gridType="reduced_gg",
+                N=2,
+                pl=pl_rgg,
+                latitudeOfFirstGridPointInDegrees=59.444,
+                latitudeOfLastGridPointInDegrees=-59.444,
+                longitudeOfFirstGridPointInDegrees=0.0,
+                longitudeOfLastGridPointInDegrees=340.0,
+            ),
+        ),
+        (
+            "rotated_ll",
+            "rotated_latitude_longitude",
+            (3, 4),
+            _base_meta(
+                gridType="rotated_ll",
+                Ni=4,
+                Nj=3,
+                latitudeOfFirstGridPointInDegrees=10.0,
+                latitudeOfLastGridPointInDegrees=-10.0,
+                longitudeOfFirstGridPointInDegrees=-15.0,
+                longitudeOfLastGridPointInDegrees=15.0,
+                iDirectionIncrementInDegrees=10.0,
+                jDirectionIncrementInDegrees=10.0,
+                latitudeOfSouthernPoleInDegrees=-39.25,
+                longitudeOfSouthernPoleInDegrees=18.0,
+                angleOfRotationInDegrees=0.0,
+            ),
+        ),
+        (
+            "rotated_gg",
+            "rotated_latitude_longitude",
+            (4, 4),
+            _base_meta(
+                gridType="rotated_gg",
+                Ni=4,
+                Nj=4,
+                N=2,
+                latitudeOfFirstGridPointInDegrees=59.444,
+                latitudeOfLastGridPointInDegrees=-59.444,
+                longitudeOfFirstGridPointInDegrees=0.0,
+                longitudeOfLastGridPointInDegrees=270.0,
+                iDirectionIncrementInDegrees=90.0,
+                latitudeOfSouthernPoleInDegrees=-30.0,
+                longitudeOfSouthernPoleInDegrees=10.0,
+                angleOfRotationInDegrees=0.0,
+            ),
+        ),
+        (
+            "lambert_2sp",
+            "lambert_conformal_conic",
+            (3, 4),
+            _base_meta(
+                gridType="lambert",
+                Nx=4,
+                Ny=3,
+                latitudeOfFirstGridPointInDegrees=30.0,
+                longitudeOfFirstGridPointInDegrees=250.0,
+                LaDInDegrees=38.5,
+                LoVInDegrees=262.5,
+                Latin1InDegrees=30.0,
+                Latin2InDegrees=60.0,
+                DxInMetres=25000.0,
+                DyInMetres=25000.0,
+            ),
+        ),
+        (
+            "lambert_1sp",
+            "lambert_conformal_conic",
+            (3, 4),
+            _base_meta(
+                gridType="lambert",
+                Nx=4,
+                Ny=3,
+                latitudeOfFirstGridPointInDegrees=35.0,
+                longitudeOfFirstGridPointInDegrees=260.0,
+                LaDInDegrees=38.5,
+                LoVInDegrees=262.5,
+                Latin1InDegrees=38.5,
+                Latin2InDegrees=38.5,
+                DxInMetres=3000.0,
+                DyInMetres=3000.0,
+            ),
+        ),
+        (
+            "polar_stereographic_north",
+            "polar_stereographic",
+            (3, 4),
+            _base_meta(
+                gridType="polar_stereographic",
+                Nx=4,
+                Ny=3,
+                latitudeOfFirstGridPointInDegrees=50.0,
+                longitudeOfFirstGridPointInDegrees=250.0,
+                LaDInDegrees=60.0,
+                LoVInDegrees=255.0,
+                DxInMetres=25000.0,
+                DyInMetres=25000.0,
+                projectionCentreFlag=0,
+            ),
+        ),
+        (
+            "polar_stereographic_south",
+            "polar_stereographic",
+            (3, 4),
+            _base_meta(
+                gridType="polar_stereographic",
+                Nx=4,
+                Ny=3,
+                latitudeOfFirstGridPointInDegrees=-55.0,
+                longitudeOfFirstGridPointInDegrees=10.0,
+                LaDInDegrees=-60.0,
+                LoVInDegrees=0.0,
+                DxInMetres=25000.0,
+                DyInMetres=25000.0,
+                projectionCentreFlag=128,
+            ),
+        ),
+        (
+            "mercator",
+            "mercator",
+            (3, 4),
+            _base_meta(
+                gridType="mercator",
+                Ni=4,
+                Nj=3,
+                latitudeOfFirstGridPointInDegrees=10.0,
+                longitudeOfFirstGridPointInDegrees=0.0,
+                latitudeOfLastGridPointInDegrees=30.0,
+                longitudeOfLastGridPointInDegrees=30.0,
+                LaDInDegrees=20.0,
+                DxInMetres=50000.0,
+                DyInMetres=50000.0,
+            ),
+        ),
+        (
+            "lambert_azimuthal_equal_area",
+            "lambert_azimuthal_equal_area",
+            (3, 4),
+            _base_meta(
+                gridType="lambert_azimuthal_equal_area",
+                Nx=4,
+                Ny=3,
+                latitudeOfFirstGridPointInDegrees=45.0,
+                longitudeOfFirstGridPointInDegrees=5.0,
+                standardParallelInDegrees=52.0,
+                centralLongitudeInDegrees=10.0,
+                DxInMetres=25000.0,
+                DyInMetres=25000.0,
+            ),
+        ),
+        (
+            "albers",
+            "albers_conical_equal_area",
+            (3, 4),
+            _base_meta(
+                gridType="albers",
+                Nx=4,
+                Ny=3,
+                latitudeOfFirstGridPointInDegrees=30.0,
+                longitudeOfFirstGridPointInDegrees=250.0,
+                LaDInDegrees=35.0,
+                LoVInDegrees=265.0,
+                Latin1InDegrees=29.5,
+                Latin2InDegrees=45.5,
+                DxInMetres=30000.0,
+                DyInMetres=30000.0,
+            ),
+        ),
+        (
+            "transverse_mercator",
+            "transverse_mercator",
+            (3, 4),
+            _base_meta(
+                gridType="transverse_mercator",
+                Ni=4,
+                Nj=3,
+                latitudeOfReferencePointInDegrees=0.0,
+                longitudeOfReferencePointInDegrees=9.0,
+                scaleFactorAtReferencePoint=0.9996,
+                XRInMetres=500000.0,
+                YRInMetres=0.0,
+                DiInMetres=10000.0,
+                DjInMetres=10000.0,
+                X1InMetres=480000.0,
+                Y1InMetres=5200000.0,
+                X2InMetres=510000.0,
+                Y2InMetres=5220000.0,
+            ),
+        ),
+        (
+            "space_view",
+            "vertical_perspective",
+            (4, 4),
+            _base_meta(
+                gridType="space_view",
+                Nx=4,
+                Ny=4,
+                LapInDegrees=0.0,
+                LopInDegrees=0.0,
+                dx=3600,
+                dy=3600,
+                XpInGridLengths=1.5,
+                YpInGridLengths=1.5,
+                NrInRadiusOfEarth=6.610839,
+            ),
+        ),
+        (
+            "healpix",
+            "healpix",
+            (12 * 2 * 2,),
+            _base_meta(
+                gridType="healpix",
+                Nside=2,
+                orderingConvention="ring",
+                longitudeOfFirstGridPointInDegrees=45.0,
+            ),
+        ),
+    ]
+
+
+def test_zero_heavy_gis_runtime_imports_in_src() -> None:
+    """Verify no module in src/gribx/ imports pyproj, cartopy, or osgeo."""
+    src_dir = Path(__file__).resolve().parents[1] / "src" / "gribx"
+    forbidden = {"pyproj", "cartopy", "osgeo"}
+    for py_file in sorted(src_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in forbidden, (
+                        f"{py_file.name} must not import {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module.split(".")[0] not in forbidden, (
+                    f"{py_file.name} must not import from {node.module}"
+                )
+
+
+def test_default_false_signatures_and_zero_overhead(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default cf_grid_mapping=False executes zero grid_spec calls and preserves cfgrib parity."""
+    import gribx
+    from gribx.mfdataset import open_mfdataset
+    from gribx.xarray_plugin import GribxBackendEntrypoint, GribxDataStore, open_dataset, open_datasets
+
+    for fn in (
+        GribxDataStore.__init__,
+        GribxBackendEntrypoint.open_dataset,
+        open_dataset,
+        open_datasets,
+        open_mfdataset,
+    ):
+        sig = inspect.signature(fn)
+        assert "cf_grid_mapping" in sig.parameters
+        assert sig.parameters["cf_grid_mapping"].default is False
+
+    assert "cf_grid_mapping" in GribxBackendEntrypoint.open_dataset_parameters
+
+    vals = np.linspace(270.0, 290.0, 12, dtype=np.float64).reshape(3, 4)
+    raw = gribx.encode_grib2_message(
+        vals.ravel(),
+        _base_meta(
+            gridType="regular_ll",
+            Ni=4,
+            Nj=3,
+            latitudeOfFirstGridPointInDegrees=20.0,
+            latitudeOfLastGridPointInDegrees=0.0,
+            longitudeOfFirstGridPointInDegrees=0.0,
+            longitudeOfLastGridPointInDegrees=30.0,
+            iDirectionIncrementInDegrees=10.0,
+            jDirectionIncrementInDegrees=10.0,
+        ),
+    )
+    fpath = tmp_path / "default_false.grib2"
+    fpath.write_bytes(raw)
+
+    sys.modules.pop("gribx.cf_crs", None)
+
+    def _forbid_grid_spec(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("grid_spec() must not be called when cf_grid_mapping=False")
+
+    monkeypatch.setattr(gribx._gribx_rs.GribIndex, "grid_spec", _forbid_grid_spec)
+
+    with gribx.open_dataset(fpath) as ds:
+        assert "crs" not in ds
+        assert "grid_mapping" not in ds["t"].attrs
+        assert "gribx.cf_crs" not in sys.modules
+
+    ds_list = gribx.open_datasets(fpath)
+    try:
+        assert len(ds_list) == 1
+        assert "crs" not in ds_list[0]
+        assert "grid_mapping" not in ds_list[0]["t"].attrs
+    finally:
+        for ds_item in ds_list:
+            ds_item.close()
+
+    with gribx.open_mfdataset([fpath]) as ds_mf:
+        assert "crs" not in ds_mf
+        assert "grid_mapping" not in ds_mf["t"].attrs
+    assert "gribx.cf_crs" not in sys.modules
+
+
+def test_all_ten_projections_cf_attrs_and_wkt2(tmp_path: Path) -> None:
+    """All 10 GRIB grid families emit valid CF-1.8 crs coords and WKT2 strings."""
+    pyproj = pytest.importorskip("pyproj")
+    import gribx
+
+    for label, expected_name, shape, meta in _grid_specs_for_all_projections():
+        n_pts = int(np.prod(shape))
+        vals = np.linspace(260.0, 295.0, n_pts, dtype=np.float64)
+        raw = gribx.encode_grib2_message(vals, meta)
+        fpath = tmp_path / f"{label}.grib2"
+        fpath.write_bytes(raw)
+
+        with gribx.open_dataset(fpath, cf_grid_mapping=True) as ds:
+            assert "crs" in ds.coords, f"{label}: crs missing from ds.coords"
+            assert "crs" not in ds.data_vars, f"{label}: crs must be a coordinate, not a data_var"
+            crs_da = ds.coords["crs"]
+            assert crs_da.dtype == np.int32
+            assert crs_da.shape == ()
+            assert int(crs_da.values) == 0
+            assert ds["t"].attrs.get("grid_mapping") == "crs"
+            assert crs_da.attrs["grid_mapping_name"] == expected_name
+            assert isinstance(crs_da.attrs.get("crs_wkt"), str) and crs_da.attrs["crs_wkt"]
+            assert crs_da.attrs["spatial_ref"] == crs_da.attrs["crs_wkt"]
+
+            # WKT2 must parse cleanly in PROJ/pyproj for every single grid including healpix
+            wkt_crs = pyproj.CRS.from_wkt(crs_da.attrs["crs_wkt"])
+            assert wkt_crs is not None
+
+            if expected_name == "healpix":
+                assert crs_da.attrs["healpix_nside"] == 2
+                assert crs_da.attrs["refinement_level"] == 1
+                assert crs_da.attrs["indexing_scheme"] == "ring"
+                assert wkt_crs.coordinate_operation is not None
+                assert "healpix" in wkt_crs.coordinate_operation.method_name.lower()
+            else:
+                cf_crs = pyproj.CRS.from_cf(dict(crs_da.attrs))
+                assert cf_crs == wkt_crs, f"{label}: from_cf and from_wkt mismatch"
+                if expected_name == "polar_stereographic":
+                    expected_lat0 = -90.0 if "south" in label else 90.0
+                    assert crs_da.attrs["latitude_of_projection_origin"] == expected_lat0
+                    assert crs_da.attrs["standard_parallel"] == (-60.0 if "south" in label else 60.0)
+                    assert crs_da.attrs["straight_vertical_longitude_from_pole"] == meta["LoVInDegrees"]
+                elif expected_name == "rotated_latitude_longitude":
+                    assert crs_da.attrs["grid_north_pole_latitude"] == -meta["latitudeOfSouthernPoleInDegrees"]
+                    assert "grid_north_pole_longitude" in crs_da.attrs
+                    assert crs_da.attrs["north_pole_grid_longitude"] == 0.0
+                elif expected_name == "transverse_mercator":
+                    assert crs_da.attrs["scale_factor_at_central_meridian"] == pytest.approx(0.9996, rel=1e-6)
+                    assert crs_da.attrs["false_easting"] == pytest.approx(500000.0)
+                    assert crs_da.attrs["false_northing"] == pytest.approx(0.0)
+
+
+def test_oblate_earth_and_grib1_south_polar_stereographic(tmp_path: Path) -> None:
+    """Verify oblate semi-axes and GRIB1 South Polar Stereographic hemisphere sign handling."""
+    pyproj = pytest.importorskip("pyproj")
+    import gribx
+
+    # Oblate WGS84-like Lambert Conformal Conic (shapeOfTheEarth=4)
+    vals = np.linspace(260.0, 290.0, 12, dtype=np.float64)
+    raw_oblate = gribx.encode_grib2_message(
+        vals,
+        _base_meta(
+            gridType="lambert",
+            Nx=4,
+            Ny=3,
+            latitudeOfFirstGridPointInDegrees=30.0,
+            longitudeOfFirstGridPointInDegrees=250.0,
+            LaDInDegrees=38.5,
+            LoVInDegrees=262.5,
+            Latin1InDegrees=30.0,
+            Latin2InDegrees=60.0,
+            DxInMetres=25000.0,
+            DyInMetres=25000.0,
+            shapeOfTheEarth=4,
+        ),
+    )
+    with gribx.open_dataset(raw_oblate, cf_grid_mapping=True) as ds_ob:
+        attrs = ds_ob.coords["crs"].attrs
+        assert "earth_radius" not in attrs
+        assert attrs["semi_major_axis"] == pytest.approx(6378137.0)
+        assert attrs["semi_minor_axis"] == pytest.approx(6356752.314)
+        cf_crs = pyproj.CRS.from_cf(dict(attrs))
+        wkt_crs = pyproj.CRS.from_wkt(attrs["crs_wkt"])
+        assert cf_crs == wkt_crs
+
+    # Synthetic South Polar Stereographic grid_spec matching GRIB1 drt=5 (lad=+60 with south_pole_on_plane=True)
+    from gribx.cf_crs import cf_crs_from_grid_spec
+
+    ps_attrs = cf_crs_from_grid_spec(
+        {
+            "grid_type": "polar_stereographic",
+            "south_pole_on_plane": True,
+            "lad": 60.0,
+            "lov": 15.0,
+            "earth": {"is_oblate": False, "radius_m": 6367470.0, "major_axis_m": None, "minor_axis_m": None},
+        }
+    )
+    assert ps_attrs is not None
+    assert ps_attrs["latitude_of_projection_origin"] == -90.0
+    assert ps_attrs["standard_parallel"] == -60.0
+    assert pyproj.CRS.from_cf(ps_attrs) == pyproj.CRS.from_wkt(ps_attrs["crs_wkt"])
+
+
+def test_o1_grid_spec_calls_per_unique_md5_and_cache_speed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """grid_spec() is called O(1) per unique md5GridSection regardless of message/variable count."""
+    import gribx
+    from gribx import cf_crs
+    from gribx.cf_crs import _CF_CRS_CACHE, cf_crs_from_grid_spec
+
+    msgs: list[bytes] = []
+    vals = np.linspace(260.0, 290.0, 12, dtype=np.float64)
+    for hour in (0, 6, 12, 18):
+        for level in (500, 850):
+            for sname in ("t", "u", "v"):
+                msgs.append(
+                    gribx.encode_grib2_message(
+                        vals,
+                        {
+                            "gridType": "lambert",
+                            "Nx": 4,
+                            "Ny": 3,
+                            "latitudeOfFirstGridPointInDegrees": 30.0,
+                            "longitudeOfFirstGridPointInDegrees": 250.0,
+                            "LaDInDegrees": 38.5,
+                            "LoVInDegrees": 262.5,
+                            "Latin1InDegrees": 30.0,
+                            "Latin2InDegrees": 60.0,
+                            "DxInMetres": 25000.0,
+                            "DyInMetres": 25000.0,
+                            "shortName": sname,
+                            "typeOfLevel": "isobaricInhPa",
+                            "level": level,
+                            "dataDate": 20240601,
+                            "dataTime": hour * 100,
+                            "step": 0,
+                        },
+                    )
+                )
+    fpath = tmp_path / "multi_var_24msgs.grib2"
+    fpath.write_bytes(b"".join(msgs))
+
+    grid_spec_calls = 0
+    build_calls = 0
+    orig_grid_spec = gribx._gribx_rs.GribIndex.grid_spec
+    orig_build = cf_crs._build_cf_attrs_and_wkt
+
+    def _counting_grid_spec(self: Any, index: int = 0) -> dict[str, Any]:
+        nonlocal grid_spec_calls
+        grid_spec_calls += 1
+        return orig_grid_spec(self, index)
+
+    def _counting_build(*args: Any, **kwargs: Any) -> dict[str, Any] | None:
+        nonlocal build_calls
+        build_calls += 1
+        return orig_build(*args, **kwargs)
+
+    _CF_CRS_CACHE.clear()
+    monkeypatch.setattr(gribx._gribx_rs.GribIndex, "grid_spec", _counting_grid_spec)
+    monkeypatch.setattr(cf_crs, "_build_cf_attrs_and_wkt", _counting_build)
+
+    # Single variable across 8 messages -> exactly 1 grid_spec call, 1 build call
+    with gribx.open_dataset(fpath, filter_by_keys={"shortName": "t"}, cf_grid_mapping=True) as ds_single:
+        assert grid_spec_calls == 1
+        assert build_calls == 1
+        assert "crs" in ds_single.coords
+
+    # Multi-variable (3 vars, 24 messages) -> O(1) per var, still 0 additional WKT2 builds due to md5 cache
+    grid_spec_calls = 0
+    with gribx.open_dataset(fpath, cf_grid_mapping=True) as ds:
+        assert grid_spec_calls <= len(ds.data_vars)
+        assert grid_spec_calls < 24
+        assert build_calls == 1
+        assert "crs" in ds.coords
+        for vname in ("t", "u", "v"):
+            assert ds[vname].attrs["grid_mapping"] == "crs"
+
+    # Cached cf_crs_from_grid_spec lookup must be sub-50us
+    spec = gribx.GribIndex.open(str(fpath)).grid_spec(0)
+    cf_crs_from_grid_spec(spec)
+    t0 = time.perf_counter()
+    for _ in range(1000):
+        cf_crs_from_grid_spec(spec)
+    per_call_ms = (time.perf_counter() - t0) * 1000.0 / 1000.0
+    assert per_call_ms < 0.05, f"cached cf_crs_from_grid_spec took {per_call_ms:.4f} ms"
+
+
+def test_multiple_distinct_grids_named_crs_and_crs_1() -> None:
+    """Datasets containing distinct spatial grids emit crs, crs_1, ... cleanly."""
+    from gribx.cf_crs import resolve_dataset_crs_mapping
+
+    class _FakeIndex:
+        def __init__(self, specs: dict[int, dict[str, Any]]) -> None:
+            self._specs = specs
+
+        def grid_spec(self, idx: int) -> dict[str, Any]:
+            return self._specs[idx]
+
+    class _FakeArray:
+        def __init__(self, idx: _FakeIndex, msg_idx: int, md5: str) -> None:
+            self.index = idx
+            self.field_id_index = {(0,): [msg_idx]}
+            self.metas = [{"md5GridSection": md5}, {"md5GridSection": md5}]
+
+    class _FakeVar:
+        def __init__(self, data: Any) -> None:
+            self.data = data
+
+    class _FakeDs:
+        def __init__(self, variables: dict[str, Any]) -> None:
+            self.variables = variables
+
+    earth = {"is_oblate": False, "radius_m": 6371229.0, "major_axis_m": None, "minor_axis_m": None}
+    fake_idx = _FakeIndex(
+        {
+            0: {"grid_type": "regular_ll", "md5_grid_section": "md5_a", "earth": earth},
+            1: {
+                "grid_type": "mercator",
+                "md5_grid_section": "md5_b",
+                "lad": 20.0,
+                "earth": earth,
+            },
+        }
+    )
+    fake_ds = _FakeDs(
+        {
+            "t": _FakeVar(_FakeArray(fake_idx, 0, "md5_a")),
+            "u": _FakeVar(_FakeArray(fake_idx, 1, "md5_b")),
+            "v": _FakeVar(_FakeArray(fake_idx, 0, "md5_a")),
+        }
+    )
+    var_map, crs_vars = resolve_dataset_crs_mapping(fake_ds)
+    assert var_map == {"t": "crs", "u": "crs_1", "v": "crs"}
+    assert list(crs_vars.keys()) == ["crs", "crs_1"]
+    assert crs_vars["crs"]["grid_mapping_name"] == "latitude_longitude"
+    assert crs_vars["crs_1"]["grid_mapping_name"] == "mercator"
+
+
+def test_open_datasets_open_mfdataset_and_xr_engine_forwarding(tmp_path: Path) -> None:
+    """Verify cf_grid_mapping=True works via xr.open_dataset, open_datasets, and open_mfdataset."""
+    import gribx
+
+    vals = np.linspace(260.0, 290.0, 12, dtype=np.float64)
+    files: list[Path] = []
+    for hour in (0, 6):
+        msgs = [
+            gribx.encode_grib2_message(
+                vals + hour,
+                _base_meta(
+                    gridType="lambert",
+                    Nx=4,
+                    Ny=3,
+                    latitudeOfFirstGridPointInDegrees=30.0,
+                    longitudeOfFirstGridPointInDegrees=250.0,
+                    LaDInDegrees=38.5,
+                    LoVInDegrees=262.5,
+                    Latin1InDegrees=30.0,
+                    Latin2InDegrees=60.0,
+                    DxInMetres=25000.0,
+                    DyInMetres=25000.0,
+                    shortName=sname,
+                    dataTime=hour * 100,
+                ),
+            )
+            for sname in ("t", "u")
+        ]
+        p = tmp_path / f"lcc_{hour:02d}.grib2"
+        p.write_bytes(b"".join(msgs))
+        files.append(p)
+
+    # 1. xr.open_dataset with GribxBackendEntrypoint + cf_grid_mapping kwarg
+    with xr.open_dataset(files[0], engine=gribx.GribxBackendEntrypoint, cf_grid_mapping=True) as ds_xr:
+        assert "crs" in ds_xr.coords
+        assert ds_xr["t"].attrs["grid_mapping"] == "crs"
+        assert ds_xr["u"].attrs["grid_mapping"] == "crs"
+
+    # 2. gribx.open_dataset with backend_kwargs={"cf_grid_mapping": True}
+    with gribx.open_dataset(files[0], backend_kwargs={"cf_grid_mapping": True}) as ds_bk:
+        assert "crs" in ds_bk.coords
+        assert ds_bk["t"].attrs["grid_mapping"] == "crs"
+
+    # 3. gribx.open_datasets(..., cf_grid_mapping=True)
+    ds_list = gribx.open_datasets(files[0], cf_grid_mapping=True)
+    try:
+        assert len(ds_list) == 1
+        assert "crs" in ds_list[0].coords
+        assert ds_list[0]["t"].attrs["grid_mapping"] == "crs"
+        assert ds_list[0]["u"].attrs["grid_mapping"] == "crs"
+    finally:
+        for ds_item in ds_list:
+            ds_item.close()
+
+    # 4. gribx.open_mfdataset(..., cf_grid_mapping=True) across multiple files
+    with gribx.open_mfdataset(files, cf_grid_mapping=True) as ds_mf:
+        assert "crs" in ds_mf.coords
+        assert ds_mf.coords["crs"].shape == ()
+        assert ds_mf["t"].attrs["grid_mapping"] == "crs"
+        assert ds_mf["u"].attrs["grid_mapping"] == "crs"
+        assert ds_mf["t"].shape == (2, 3, 4)
