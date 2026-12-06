@@ -10,8 +10,6 @@ from pathlib import Path
 import subprocess
 import sys
 
-import pytest
-
 sys.dont_write_bytecode = True
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -209,17 +207,35 @@ assert not heavy, f"heavyweight modules imported by gribx/gribx.info: {{heavy}}"
 
 
 def test_pyproject_requires_py310_and_ruff_up() -> None:
-    if not _PYPROJECT.is_file():
-        pytest.skip("pyproject.toml not present in installed-only test context")
-    import tomllib
+    from importlib import metadata
+    import gribx
 
-    data = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))
-    proj = data["project"]
-    assert proj["requires-python"] == ">=3.10"
-    assert "Programming Language :: Python :: 3.9" not in proj["classifiers"]
-    assert data["tool"]["ruff"]["target-version"] == "py310"
-    assert "UP" in data["tool"]["ruff"]["lint"]["select"]
-    assert data["tool"]["mypy"]["python_version"] == "3.10"
+    pkg_dir = Path(gribx.__file__).resolve().parent
+    is_source_tree = (_REPO_SRC / "gribx").is_dir() and pkg_dir == (_REPO_SRC / "gribx").resolve()
+    if not is_source_tree:
+        meta = metadata.metadata("gribx")
+        assert meta["Requires-Python"] == ">=3.10"
+        assert "Programming Language :: Python :: 3.9" not in meta.get_all("Classifier", [])
+
+    if not _PYPROJECT.is_file():
+        return
+    raw_text = _PYPROJECT.read_text(encoding="utf-8")
+    if sys.version_info >= (3, 11):
+        import tomllib
+
+        data = tomllib.loads(raw_text)
+        proj = data["project"]
+        assert proj["requires-python"] == ">=3.10"
+        assert "Programming Language :: Python :: 3.9" not in proj["classifiers"]
+        assert data["tool"]["ruff"]["target-version"] == "py310"
+        assert "UP" in data["tool"]["ruff"]["lint"]["select"]
+        assert data["tool"]["mypy"]["python_version"] == "3.10"
+    else:
+        assert 'requires-python = ">=3.10"' in raw_text
+        assert "Programming Language :: Python :: 3.9" not in raw_text
+        assert 'target-version = "py310"' in raw_text
+        assert '"UP"' in raw_text
+        assert 'python_version = "3.10"' in raw_text
 
 
 def test_overload_public_apis_runtime_contracts(tmp_path: Path) -> None:
