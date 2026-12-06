@@ -9,13 +9,14 @@ use pyo3::exceptions::{PyIOError, PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyBytesMethods, PyDict, PyList, PyTuple};
 
+use gribx_core::encode::template::encode_from_template_with_options_and_jump_info;
 use gribx_core::encode::template::{TemplateOverrides, TemplatePacking};
 use gribx_core::encode::{
-    encode_grib1_from_template, encode_grib1_message_with_packing, encode_grib2_message_with_jump_info,
-    Grib1EncodeSpec, Grib1Packing, Grib1StreamJob, Grib1TemplateOverrides, Grib1TemplatePacking,
-    GribStreamWriter, TemplateFile, DEFAULT_WRITE_WAVEFRONT_BYTES,
+    encode_grib1_from_template, encode_grib1_message_with_packing,
+    encode_grib2_message_with_jump_info, Grib1EncodeSpec, Grib1Packing, Grib1StreamJob,
+    Grib1TemplateOverrides, Grib1TemplatePacking, GribStreamWriter, TemplateFile,
+    DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
-use gribx_core::encode::template::encode_from_template_with_options_and_jump_info;
 use gribx_core::{
     EncodeError, EncodeJob, Grib2EncodeSpec, GridSpec, InputValues, JumpInfo, PackingSpec,
 };
@@ -186,9 +187,9 @@ fn write_grib_from_template_file<'py>(
 
     for item_res in var_entries.try_iter()? {
         let item = item_res?;
-        let tup = item.cast::<PyTuple>().map_err(|_| {
-            PyValueError::new_err("each var_entry must be a 13-tuple")
-        })?;
+        let tup = item
+            .cast::<PyTuple>()
+            .map_err(|_| PyValueError::new_err("each var_entry must be a 13-tuple"))?;
         if tup.len() != 13 {
             return Err(PyValueError::new_err(format!(
                 "var_entry must have 13 items, got {}",
@@ -230,11 +231,8 @@ fn write_grib_from_template_file<'py>(
         };
         let merged_ko = merge_pydicts(py, row_ko.as_ref(), key_overrides.as_ref())?;
 
-        let mut matched = tpl_file.match_entries(
-            match_sn.as_deref(),
-            match_cf.as_deref(),
-            match_pid,
-        );
+        let mut matched =
+            tpl_file.match_entries(match_sn.as_deref(), match_cf.as_deref(), match_pid);
         if matched.is_empty() && (fb_sn.is_some() || fb_pid.is_some()) {
             matched = tpl_file.match_entries(fb_sn.as_deref(), None, fb_pid);
         }
@@ -291,8 +289,7 @@ fn write_grib_from_template_file<'py>(
                     precision,
                     eff_meta.as_ref(),
                 )?;
-                let overrides =
-                    parse_grib1_template_overrides(meta_ref, merged_ko.as_ref(), reg)?;
+                let overrides = parse_grib1_template_overrides(meta_ref, merged_ko.as_ref(), reg)?;
                 jobs.push(PreparedTplJob::Grib1 {
                     var_idx,
                     offset,
@@ -336,8 +333,7 @@ fn write_grib_from_template_file<'py>(
                 match &jobs[idx] {
                     PreparedTplJob::Grib2 { .. } => {
                         let start = idx;
-                        while idx < jobs.len()
-                            && matches!(jobs[idx], PreparedTplJob::Grib2 { .. })
+                        while idx < jobs.len() && matches!(jobs[idx], PreparedTplJob::Grib2 { .. })
                         {
                             idx += 1;
                         }
@@ -374,8 +370,7 @@ fn write_grib_from_template_file<'py>(
                     }
                     PreparedTplJob::Grib1 { .. } => {
                         let start = idx;
-                        while idx < jobs.len()
-                            && matches!(jobs[idx], PreparedTplJob::Grib1 { .. })
+                        while idx < jobs.len() && matches!(jobs[idx], PreparedTplJob::Grib1 { .. })
                         {
                             idx += 1;
                         }
@@ -564,10 +559,7 @@ impl PyGribWriter {
         Ok(0)
     }
 
-    fn effective_registry<'a>(
-        &'a self,
-        call_overlay: &'a Option<Registry>,
-    ) -> &'a Registry {
+    fn effective_registry<'a>(&'a self, call_overlay: &'a Option<Registry>) -> &'a Registry {
         if let Some(ref r) = call_overlay {
             r
         } else if let Some(ref r) = self.registry {
@@ -587,9 +579,11 @@ impl PyGribWriter {
             let mut guard = arc.lock().map_err(|_| EncodeError::EncodingFailed {
                 msg: "GribWriter mutex poisoned".to_string(),
             })?;
-            let sw = guard.as_mut().ok_or_else(|| EncodeError::InvalidParameter {
-                msg: "I/O operation on closed GribWriter".to_string(),
-            })?;
+            let sw = guard
+                .as_mut()
+                .ok_or_else(|| EncodeError::InvalidParameter {
+                    msg: "I/O operation on closed GribWriter".to_string(),
+                })?;
             f(sw)
         })
         .map_err(encode_err_to_py)
@@ -954,9 +948,12 @@ impl PyGribWriter {
             if edition == 1 {
                 let spec = parse_grib1_encode_spec(eff_meta.as_ref(), send_vals.len(), reg)?;
                 let g1_packing = match packing {
-                    Some(pack_name) => {
-                        parse_grib1_packing(pack_name, precision, bits_per_value, eff_meta.as_ref())?
-                    }
+                    Some(pack_name) => parse_grib1_packing(
+                        pack_name,
+                        precision,
+                        bits_per_value,
+                        eff_meta.as_ref(),
+                    )?,
                     None => match &spec.grid {
                         GridSpec::SphericalHarmonics { .. } => Grib1Packing::SpectralSimple,
                         _ => Grib1Packing::Simple,
@@ -991,9 +988,11 @@ impl PyGribWriter {
                 let mut guard = inner_arc.lock().map_err(|_| EncodeError::EncodingFailed {
                     msg: "GribWriter mutex poisoned".to_string(),
                 })?;
-                let sw = guard.as_mut().ok_or_else(|| EncodeError::InvalidParameter {
-                    msg: "I/O operation on closed GribWriter".to_string(),
-                })?;
+                let sw = guard
+                    .as_mut()
+                    .ok_or_else(|| EncodeError::InvalidParameter {
+                        msg: "I/O operation on closed GribWriter".to_string(),
+                    })?;
                 if sw.is_closed() {
                     return Err(EncodeError::InvalidParameter {
                         msg: "I/O operation on closed GribWriter".to_string(),
@@ -1040,12 +1039,7 @@ impl PyGribWriter {
                         let (tpl_slice, sub_idx, _) =
                             tf.submessage_slice(entry_idx).expect("validated entry_idx");
                         encode_from_template_with_options_and_jump_info(
-                            tpl_slice,
-                            vals,
-                            &overrides,
-                            packing,
-                            sub_idx,
-                            collect_ji,
+                            tpl_slice, vals, &overrides, packing, sub_idx, collect_ji,
                         )?
                     }
                     OneJob::Grib1Spec {
@@ -1134,11 +1128,16 @@ impl PyGribWriter {
         let call_overlay = load_registry_with_opt_overlay(definitions_path)?;
         let reg = self.effective_registry(&call_overlay);
         let call_tpl_file = if let Some(tp) = template_path {
-            Some(Arc::new(TemplateFile::open(&tp, reg).map_err(encode_err_to_py)?))
+            Some(Arc::new(
+                TemplateFile::open(&tp, reg).map_err(encode_err_to_py)?,
+            ))
         } else {
             None
         };
-        let eff_tpl_file = call_tpl_file.as_ref().or(self.template_file.as_ref()).cloned();
+        let eff_tpl_file = call_tpl_file
+            .as_ref()
+            .or(self.template_file.as_ref())
+            .cloned();
         let mut owners: Vec<Py<PyAny>> = Vec::new();
         let mut jobs: Vec<OwnedWriterBatchJob> = Vec::new();
 
@@ -1367,9 +1366,11 @@ impl PyGribWriter {
                 let mut guard = inner_arc.lock().map_err(|_| EncodeError::EncodingFailed {
                     msg: "GribWriter mutex poisoned".to_string(),
                 })?;
-                let sw = guard.as_mut().ok_or_else(|| EncodeError::InvalidParameter {
-                    msg: "I/O operation on closed GribWriter".to_string(),
-                })?;
+                let sw = guard
+                    .as_mut()
+                    .ok_or_else(|| EncodeError::InvalidParameter {
+                        msg: "I/O operation on closed GribWriter".to_string(),
+                    })?;
                 if jobs.is_empty() {
                     return Ok(0);
                 }
@@ -1604,17 +1605,19 @@ impl PyGribWriter {
         } else {
             None
         };
-        let eff_tpl_file = call_tpl_file.as_ref().or(self.template_file.as_ref()).cloned();
+        let eff_tpl_file = call_tpl_file
+            .as_ref()
+            .or(self.template_file.as_ref())
+            .cloned();
         let resolved_tpl_indices: Option<Vec<usize>> = if tpl_entry_indices.is_some() {
             tpl_entry_indices
         } else if let Some((var_name, match_sn, match_cf, match_pid, fb_sn, fb_pid, strict)) =
             match_spec
         {
-            let tf = eff_tpl_file.as_ref().ok_or_else(|| {
-                PyValueError::new_err("match_spec requires a template file path")
-            })?;
-            let mut matched =
-                tf.match_entries(match_sn.as_deref(), match_cf.as_deref(), match_pid);
+            let tf = eff_tpl_file
+                .as_ref()
+                .ok_or_else(|| PyValueError::new_err("match_spec requires a template file path"))?;
+            let mut matched = tf.match_entries(match_sn.as_deref(), match_cf.as_deref(), match_pid);
             if matched.is_empty() && (fb_sn.is_some() || fb_pid.is_some()) {
                 matched = tf.match_entries(fb_sn.as_deref(), None, fb_pid);
             }
@@ -1797,9 +1800,12 @@ impl PyGribWriter {
                 if ed == 1 {
                     let spec = parse_grib1_encode_spec(eff_meta.as_ref(), n_pts, reg)?;
                     let g1_packing = match packing {
-                        Some(pack_name) => {
-                            parse_grib1_packing(pack_name, precision, bits_per_value, eff_meta.as_ref())?
-                        }
+                        Some(pack_name) => parse_grib1_packing(
+                            pack_name,
+                            precision,
+                            bits_per_value,
+                            eff_meta.as_ref(),
+                        )?,
                         None => match &spec.grid {
                             GridSpec::SphericalHarmonics { .. } => Grib1Packing::SpectralSimple,
                             _ => Grib1Packing::Simple,
@@ -1840,9 +1846,11 @@ impl PyGribWriter {
                 let mut guard = inner_arc.lock().map_err(|_| EncodeError::EncodingFailed {
                     msg: "GribWriter mutex poisoned".to_string(),
                 })?;
-                let sw = guard.as_mut().ok_or_else(|| EncodeError::InvalidParameter {
-                    msg: "I/O operation on closed GribWriter".to_string(),
-                })?;
+                let sw = guard
+                    .as_mut()
+                    .ok_or_else(|| EncodeError::InvalidParameter {
+                        msg: "I/O operation on closed GribWriter".to_string(),
+                    })?;
                 let mut total = 0usize;
                 let mut idx = 0usize;
                 while idx < jobs.len() {

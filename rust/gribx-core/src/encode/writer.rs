@@ -137,10 +137,11 @@ impl TemplateFile {
             .enumerate()
             .filter_map(|(i, e)| {
                 let pid_match = valid_pid.is_some_and(|pid| e.param_id == pid);
-                let sn_match = short_name
-                    .is_some_and(|sn| e.short_name == sn || (!e.cf_var_name.is_empty() && e.cf_var_name == sn));
-                let cf_match = cf_var_name
-                    .is_some_and(|cf| e.cf_var_name == cf || e.short_name == cf);
+                let sn_match = short_name.is_some_and(|sn| {
+                    e.short_name == sn || (!e.cf_var_name.is_empty() && e.cf_var_name == sn)
+                });
+                let cf_match =
+                    cf_var_name.is_some_and(|cf| e.cf_var_name == cf || e.short_name == cf);
                 (pid_match || sn_match || cf_match).then_some(i)
             })
             .collect()
@@ -297,9 +298,7 @@ impl GribStreamWriter {
             .to_string()
     }
 
-    fn ensure_open_parts(
-        &mut self,
-    ) -> Result<(&mut BufWriter<File>, String), EncodeError> {
+    fn ensure_open_parts(&mut self) -> Result<(&mut BufWriter<File>, String), EncodeError> {
         if self.closed || self.writer.is_none() {
             return Err(EncodeError::InvalidParameter {
                 msg: "I/O operation on closed GribWriter".to_string(),
@@ -409,12 +408,13 @@ impl GribStreamWriter {
                 if let Ok(bundled) = bundle_grib2_messages_slices(&slices) {
                     let gf = GribFile::from_bytes(bundled);
                     let metas = gf.resolve_all_meta(Registry::global(), false, false);
-                    for (si, (sub, meta)) in
-                        gf.submessages().iter().zip(metas.iter()).enumerate()
-                    {
-                        if let Ok(Some(mut ji)) =
-                            JumpInfo::from_submessage(gf.as_bytes(), sub, &meta.grid, base_msg_idx + si)
-                        {
+                    for (si, (sub, meta)) in gf.submessages().iter().zip(metas.iter()).enumerate() {
+                        if let Ok(Some(mut ji)) = JumpInfo::from_submessage(
+                            gf.as_bytes(),
+                            sub,
+                            &meta.grid,
+                            base_msg_idx + si,
+                        ) {
                             ji.msg_offset = base_offset;
                             jis.push(ji);
                         }
@@ -423,9 +423,12 @@ impl GribStreamWriter {
             }
             (w, jis)
         } else if collect_ji {
-            let writer = self.writer.as_mut().ok_or_else(|| EncodeError::InvalidParameter {
-                msg: "I/O operation on closed GribWriter".to_string(),
-            })?;
+            let writer = self
+                .writer
+                .as_mut()
+                .ok_or_else(|| EncodeError::InvalidParameter {
+                    msg: "I/O operation on closed GribWriter".to_string(),
+                })?;
             encode_and_write_grib2_wavefront_with_jump_info(
                 jobs,
                 writer,
@@ -434,9 +437,12 @@ impl GribStreamWriter {
                 &path_str,
             )?
         } else {
-            let writer = self.writer.as_mut().ok_or_else(|| EncodeError::InvalidParameter {
-                msg: "I/O operation on closed GribWriter".to_string(),
-            })?;
+            let writer = self
+                .writer
+                .as_mut()
+                .ok_or_else(|| EncodeError::InvalidParameter {
+                    msg: "I/O operation on closed GribWriter".to_string(),
+                })?;
             let w = encode_and_write_grib2_wavefront(jobs, writer, wf, &path_str)?;
             (w, Vec::new())
         };
@@ -496,7 +502,10 @@ impl GribStreamWriter {
             let encoded: Vec<Vec<u8>> = if chunk.len() <= 1 {
                 chunk.iter().map(run_one).collect::<Result<Vec<_>, _>>()?
             } else {
-                chunk.par_iter().map(run_one).collect::<Result<Vec<_>, _>>()?
+                chunk
+                    .par_iter()
+                    .map(run_one)
+                    .collect::<Result<Vec<_>, _>>()?
             };
             for msg in &encoded {
                 writer.write_all(msg).map_err(|source| EncodeError::Io {
@@ -578,8 +587,8 @@ impl Drop for GribStreamWriter {
 mod tests {
     use super::*;
     use crate::encode::sections::{Grib2EncodeSpec, GridSpec};
-    use crate::encode::{encode_grib2_message, PackingSpec};
     use crate::encode::template::{TemplateOverrides, TemplatePacking};
+    use crate::encode::{encode_grib2_message, PackingSpec};
 
     fn make_test_msg(short_name: &str, level: i32, vals: &[f64]) -> Vec<u8> {
         let reg = Registry::global();
@@ -621,7 +630,8 @@ mod tests {
 
     #[test]
     fn template_file_matching_and_atomic_streaming_roundtrip() {
-        let tmp_dir = std::env::temp_dir().join(format!("gribx_writer_test_{}", std::process::id()));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("gribx_writer_test_{}", std::process::id()));
         fs::create_dir_all(&tmp_dir).unwrap();
         let tpl_path = tmp_dir.join("tpl.grib2");
         let out_path = tmp_dir.join("out.grib2");
@@ -694,10 +704,7 @@ mod tests {
             assert_eq!(sw.jump_infos().len(), 2);
             assert_eq!(sw.jump_infos()[0].msg_index, 0);
             assert_eq!(sw.jump_infos()[1].msg_index, 1);
-            assert_eq!(
-                sw.jump_infos()[1].msg_offset,
-                sw.jump_infos()[0].msg_len
-            );
+            assert_eq!(sw.jump_infos()[1].msg_offset, sw.jump_infos()[0].msg_len);
         }
         assert!(out_path.exists());
         let gf = GribFile::open(&out_path).unwrap();
