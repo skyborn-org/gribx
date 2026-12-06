@@ -233,6 +233,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "ExtractionIterator": (".polytope", "ExtractionIterator"),
     "Field": (".fieldlist", "Field"),
     "FieldList": (".fieldlist", "FieldList"),
+    "GribCatalog": (".catalog", "GribCatalog"),
     "GridHashMismatchError": (".polytope", "GridHashMismatchError"),
     "clear_index_cache": (".hypercube", "clear_index_cache"),
     "concat_fieldlists": (".fieldlist", "concat_fieldlists"),
@@ -262,7 +263,18 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"compact", "fieldlist", "hypercube", "mfdataset", "nearest", "polytope", "remote", "writer", "xarray_plugin"}
+    {
+        "catalog",
+        "compact",
+        "fieldlist",
+        "hypercube",
+        "mfdataset",
+        "nearest",
+        "polytope",
+        "remote",
+        "writer",
+        "xarray_plugin",
+    }
 )
 
 
@@ -291,6 +303,7 @@ __all__ = [
     "Field",
     "FieldList",
     "GribArrowArray",
+    "GribCatalog",
     "GridHashMismatchError",
     "GribIndex",
     "GribWriter",
