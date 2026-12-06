@@ -10,7 +10,7 @@ import os
 import sys
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -1525,7 +1525,7 @@ def to_grib(
     variables: Sequence[str] | None = None,
     compression: str = "auto",
     compression_level: int | None = None,
-    progress: bool | Callable[[dict[str, Any]], None] = False,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
 ) -> list[JumpInfo] | None:
     """Write an ``xarray.Dataset`` or ``xarray.DataArray`` to a GRIB1 or GRIB2 file."""
     ds = _as_dataset(dataset)
@@ -1717,7 +1717,7 @@ class GribWriter:
         no_warn: bool = False,
         compression: str = "auto",
         compression_level: int | None = None,
-        progress: bool | Callable[[dict[str, Any]], None] = False,
+        progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
     ) -> None:
         if _RustGribWriter is None:
             raise RuntimeError("gribx._gribx_rs extension is not built")

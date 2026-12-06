@@ -20,7 +20,7 @@ gribx-registry = { path = "rust/gribx-registry" }
 gribx-core = { path = "rust/gribx-core" }
 
 thiserror = "2"
-zstd = "0.14"
+zstd = { version = "0.14", default-features = false }
 flate2 = "1.1"
 crc32fast = "1.5"
 memmap2 = "0.9"

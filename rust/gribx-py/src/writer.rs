@@ -25,11 +25,11 @@ use gribx_core::{
 use gribx_registry::Registry;
 
 use super::{
-    call_py_progress_detached, encode_err_to_py, extract_bytes_slice, extract_input_values,
-    ko_then_meta_item, load_registry_with_opt_overlay, merge_pydicts, parse_grib1_encode_spec,
-    parse_grib1_packing, parse_grib1_template_overrides, parse_grib2_encode_spec,
-    parse_packing_spec, parse_progress_arg, parse_template_overrides, write_progress_to_pydict,
-    PyJumpInfo, PyProgressArg, SendBytes, SendValues,
+    call_py_progress_detached, detect_py_child_worker, encode_err_to_py, extract_bytes_slice,
+    extract_input_values, ko_then_meta_item, load_registry_with_opt_overlay, make_stderr_reporter,
+    merge_pydicts, parse_grib1_encode_spec, parse_grib1_packing, parse_grib1_template_overrides,
+    parse_grib2_encode_spec, parse_packing_spec, parse_progress_arg, parse_template_overrides,
+    path_target_name, write_progress_to_pydict, PyJumpInfo, PyProgressArg, SendBytes, SendValues,
 };
 
 #[inline]
@@ -193,6 +193,8 @@ fn write_grib_from_template_file<'py>(
         ));
     }
     let progress_arg = parse_progress_arg(progress)?;
+    let is_child_worker = detect_py_child_worker(py);
+    let target_name = path_target_name(&path);
     if let Some(ed) = edition {
         if !matches!(ed, 1 | 2) {
             return Err(PyValueError::new_err(format!(
@@ -386,9 +388,14 @@ fn write_grib_from_template_file<'py>(
             out_comp,
         )?;
         let start_t = Instant::now();
-        let use_cb = !matches!(progress_arg, PyProgressArg::None);
-        let mut stderr_rep = matches!(progress_arg, PyProgressArg::Stderr)
-            .then(|| ProgressReporter::new("WRITE", out_comp.name(), Some(total_expected_msgs)));
+        let mut stderr_rep = make_stderr_reporter(
+            &progress_arg,
+            out_comp.name(),
+            Some(total_expected_msgs),
+            target_name,
+            is_child_worker,
+        );
+        let use_cb = stderr_rep.is_some() || matches!(progress_arg, PyProgressArg::Callback(_));
         let cb_ref = match &progress_arg {
             PyProgressArg::Callback(cb) => Some(cb),
             _ => None,
@@ -777,13 +784,21 @@ impl PyGribWriter {
             ));
         }
         let progress_arg = parse_progress_arg(progress)?;
-        let (progress_stderr, progress_cb) = match progress_arg {
+        let is_child_worker = detect_py_child_worker(py);
+        let target_name = path_target_name(&path);
+        let (progress_stderr, progress_cb) = match &progress_arg {
             PyProgressArg::None => (None, None),
-            PyProgressArg::Stderr => (
-                Some(ProgressReporter::new("WRITE", out_comp.name(), None)),
+            PyProgressArg::Mode(_) => (
+                make_stderr_reporter(
+                    &progress_arg,
+                    out_comp.name(),
+                    None,
+                    target_name,
+                    is_child_worker,
+                ),
                 None,
             ),
-            PyProgressArg::Callback(cb) => (None, Some(cb)),
+            PyProgressArg::Callback(cb) => (None, Some(cb.clone_ref(py))),
         };
         let overlay_reg = load_registry_with_opt_overlay(definitions_path)?.map(Arc::new);
         let tpl_file = if let Some(tp) = template_path {

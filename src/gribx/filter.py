@@ -8,7 +8,7 @@ import glob
 import os
 import sys
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from . import (
     compare_grib_files,
@@ -66,7 +66,7 @@ def filter_grib(
     definitions_path: Sequence[str] | None = None,
     compression: str = "auto",
     compression_level: int | None = None,
-    progress: bool | Callable[[dict[str, Any]], None] = False,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
 ) -> dict[str, Any]:
     """Filter, split, mutate, or repack GRIB1/GRIB2 files in pure Rust with zero subprocesses."""
     input_paths = _coerce_input_list(inputs)
@@ -111,7 +111,7 @@ async def filter_grib_async(
     definitions_path: Sequence[str] | None = None,
     compression: str = "auto",
     compression_level: int | None = None,
-    progress: bool | Callable[[dict[str, Any]], None] = False,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
     semaphore: asyncio.Semaphore | None = None,
     max_concurrency: int = _ASYNC_DEFAULT_CONCURRENCY,
 ) -> dict[str, Any]:
@@ -155,7 +155,7 @@ def repack_grib(
     definitions_path: Sequence[str] | None = None,
     compression: str = "auto",
     compression_level: int | None = None,
-    progress: bool | Callable[[dict[str, Any]], None] = False,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
 ) -> dict[str, Any]:
     """Repack a GRIB1/GRIB2 file to target packing/precision in bounded-memory Rust wavefronts."""
     return repack_grib_file(

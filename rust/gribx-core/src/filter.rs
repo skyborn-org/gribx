@@ -36,7 +36,7 @@ use crate::header::{
     extract_submessage_meta, matches_filter_scalar, scan_bytes, EvalVal as HeaderEvalVal,
     FilterMetaCache, FilterScalarValue, GribFile, SectionSpan, SubmessageRef,
 };
-use crate::progress::{ProgressReporter, WriteProgress};
+use crate::progress::{ProgressMode, ProgressReporter, WriteProgress};
 
 /// Default per-worker reusable I/O buffer size (1 MiB) for pass-through `pread` writing.
 const PASSTHROUGH_BUF_BYTES: usize = 1024 * 1024;
@@ -4014,8 +4014,13 @@ pub struct FilterReport {
 /// Progress output target for [`filter_grib_files_with_progress`] and
 /// [`repack_grib_files_with_progress`].
 pub enum ProgressTarget<'a> {
-    /// Pure-Rust, zero-GIL single-line stderr progress bar.
-    Stderr { label: &'static str },
+    /// Pure-Rust, zero-GIL stderr progress bar (adapts cleanly to TTY/line/worker contexts).
+    Stderr {
+        label: &'static str,
+        mode: ProgressMode,
+        is_child_worker: bool,
+        target_name: Option<String>,
+    },
     /// Caller-thread callback invoked at wavefront/batch/streaming boundaries.
     Callback(&'a mut dyn FnMut(WriteProgress) -> Result<(), FilterError>),
 }
@@ -4038,11 +4043,26 @@ impl<'a> ProgressDriver<'a> {
     ) -> Self {
         match target {
             None => Self::None,
-            Some(ProgressTarget::Stderr { label }) => Self::Stderr(ProgressReporter::new(
+            Some(ProgressTarget::Stderr {
                 label,
-                compression_name,
-                total_messages,
-            )),
+                mode,
+                is_child_worker,
+                target_name,
+            }) => {
+                let rep = ProgressReporter::for_stderr(
+                    label,
+                    compression_name,
+                    total_messages,
+                    target_name,
+                    mode,
+                    is_child_worker,
+                );
+                if rep.is_enabled() {
+                    Self::Stderr(rep)
+                } else {
+                    Self::None
+                }
+            }
             Some(ProgressTarget::Callback(cb)) => Self::Callback {
                 cb,
                 start: std::time::Instant::now(),

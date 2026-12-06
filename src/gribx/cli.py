@@ -349,7 +349,7 @@ def _cmd_copy(args: argparse.Namespace) -> int:
         workers=args.workers,
         compression=args.compression,
         compression_level=args.compression_level,
-        progress=args.progress,
+        progress=_resolve_cli_progress(args),
     )
     if args.json:
         _write_line(json.dumps(rep, indent=2))
@@ -397,6 +397,9 @@ def _cmd_filter(args: argparse.Namespace) -> int:
         edition=args.edition,
         append=args.append,
         workers=args.workers,
+        compression=args.compression,
+        compression_level=args.compression_level,
+        progress=_resolve_cli_progress(args),
     )
     for line in rep.get("printed", []):
         _write_line(line)
@@ -447,7 +450,7 @@ def _cmd_repack(args: argparse.Namespace) -> int:
         workers=args.workers,
         compression=args.compression,
         compression_level=args.compression_level,
-        progress=args.progress,
+        progress=_resolve_cli_progress(args),
     )
     if args.json:
         _write_line(json.dumps(rep, indent=2))
@@ -641,7 +644,7 @@ def _cmd_set(args: argparse.Namespace) -> int:
         atomic=True,
         compression=args.compression,
         compression_level=args.compression_level,
-        progress=args.progress,
+        progress=_resolve_cli_progress(args),
     ) as writer:
         for msg_idx in range(len(idx)):
             if msg_idx not in matched_set:
@@ -1199,9 +1202,26 @@ def _add_compression_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument(
         "--progress",
         action=argparse.BooleanOptionalAction,
-        default=False,
+        default=None,
         help="Show write/compression progress bar on stderr.",
     )
+    subparser.add_argument(
+        "--progress-mode",
+        choices=["auto", "tty", "line", "off"],
+        default=None,
+        help="Progress bar rendering mode (auto, tty, line, or off).",
+    )
+
+
+def _resolve_cli_progress(args: argparse.Namespace) -> bool | str:
+    if getattr(args, "progress", None) is False or getattr(args, "progress_mode", None) == "off":
+        return False
+    mode = getattr(args, "progress_mode", None)
+    if mode is not None:
+        return str(mode)
+    if getattr(args, "progress", None) is True:
+        return "auto"
+    return False
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1264,6 +1284,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_filter.add_argument("--edition", type=int, choices=[1, 2], default=None, help="GRIB edition filter.")
     p_filter.add_argument("--append", action="store_true", help="Append to output file.")
     p_filter.add_argument("--workers", type=int, default=None, help="Worker thread count.")
+    _add_compression_args(p_filter)
     p_filter.add_argument("--json", action="store_true", help="Emit JSON report.")
     p_filter.set_defaults(func=_cmd_filter)
 

@@ -22,22 +22,28 @@ sys.dont_write_bytecode = True
 _REPO_SRC = Path(__file__).resolve().parents[1] / "src"
 
 
-def _subproc_env() -> dict[str, str]:
+def _subproc_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if _REPO_SRC.is_dir():
         existing = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{_REPO_SRC}{os.pathsep}{existing}" if existing else str(_REPO_SRC)
+    if extra:
+        env.update(extra)
     return env
 
 
-def _run_cli(*cli_args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _run_cli(
+    *cli_args: str,
+    check: bool = True,
+    env_extra: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
         [sys.executable, "-B", "-m", "gribx.cli", *cli_args],
         capture_output=True,
         text=True,
         timeout=30,
-        env=_subproc_env(),
+        env=_subproc_env(env_extra),
     )
     if check and proc.returncode != 0:
         raise AssertionError(
@@ -481,3 +487,221 @@ with gribx.GribWriter({str(tmp_path / 'subproc_gw.grib.gz')!r}, progress=True) a
     assert "zstd" in proc.stderr
     assert "gzip" in proc.stderr
     assert "\x1b[" not in proc.stderr
+
+
+def test_progress_modes_env_overrides_and_validation(tmp_path: Path) -> None:
+    ds = _make_sample_dataset()
+    src = tmp_path / "modes_src.grib2"
+    gribx.to_grib(ds, src, packing="simple", bits_per_value=16)
+
+    with pytest.raises(ValueError, match="progress mode"):
+        gribx.to_grib(ds, tmp_path / "bad_mode.grib2", progress="bogus")
+    with pytest.raises(TypeError, match="progress must be"):
+        gribx.to_grib(ds, tmp_path / "bad_type.grib2", progress=123)  # type: ignore[arg-type]
+
+    # progress="line", "off", "auto" + GRIBX_PROGRESS=off / line + progress=False never turned on by env
+    script = f"""
+import gribx
+ds = gribx.open_dataset({str(src)!r}).load()
+gribx.to_grib(ds, {str(tmp_path / 'mode_off.grib.zst')!r}, progress="off")
+gribx.to_grib(ds, {str(tmp_path / 'mode_line.grib.zst')!r}, progress="line")
+gribx.to_grib(ds, {str(tmp_path / 'mode_auto.grib.gz')!r}, progress="auto")
+"""
+    p_normal = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=_subproc_env(),
+    )
+    assert p_normal.returncode == 0, p_normal.stderr
+    assert "\r" not in p_normal.stderr
+    lines = [ln for ln in p_normal.stderr.splitlines() if ln.strip()]
+    assert not any("mode_off.grib.zst" in ln for ln in lines)
+    assert any("mode_line.grib.zst" in ln and "[pid=" in ln and "ETA=done" in ln for ln in lines)
+    assert any("mode_auto.grib.gz" in ln and "[pid=" in ln and "ETA=done" in ln for ln in lines)
+
+    # GRIBX_PROGRESS=off suppresses progress=True and progress="line"
+    p_env_off = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=_subproc_env({"GRIBX_PROGRESS": "off"}),
+    )
+    assert p_env_off.returncode == 0, p_env_off.stderr
+    assert p_env_off.stderr == ""
+
+    # GRIBX_PROGRESS=line must NOT enable progress when progress=False
+    quiet_script = f"""
+import gribx
+ds = gribx.open_dataset({str(src)!r}).load()
+gribx.to_grib(ds, {str(tmp_path / 'stay_quiet.grib.zst')!r}, progress=False)
+with gribx.GribWriter({str(tmp_path / 'stay_quiet_gw.grib.gz')!r}, progress=False) as w:
+    w.write_array(ds["t"])
+"""
+    p_quiet = subprocess.run(
+        [sys.executable, "-B", "-c", quiet_script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=_subproc_env({"GRIBX_PROGRESS": "line"}),
+    )
+    assert p_quiet.returncode == 0, p_quiet.stderr
+    assert p_quiet.stderr == ""
+
+    # CLI --progress-mode line and gribx filter --progress --compression
+    cli_line_out = tmp_path / "cli_mode_line.grib.zst"
+    p_cli_line = _run_cli(
+        "repack",
+        str(src),
+        str(cli_line_out),
+        "--progress-mode",
+        "line",
+        "--quiet",
+    )
+    assert "\r" not in p_cli_line.stderr
+    assert "[pid=" in p_cli_line.stderr
+    assert "cli_mode_line.grib.zst" in p_cli_line.stderr
+    assert "ETA=done" in p_cli_line.stderr
+
+    flt_out = tmp_path / "cli_filter_prog.grib.gz"
+    p_flt = _run_cli(
+        "filter",
+        str(src),
+        "-w",
+        "shortName=t",
+        "-o",
+        str(flt_out),
+        "--compression",
+        "gzip",
+        "--progress",
+        "--json",
+    )
+    assert json.loads(p_flt.stdout)["written_messages"] == 2
+    assert flt_out.read_bytes()[:2] == b"\x1f\x8b"
+    assert "ETA=done" in p_flt.stderr
+
+
+def test_progress_concurrency_subprocesses_multiprocessing_and_threads(tmp_path: Path) -> None:
+    import re
+
+    ds = _make_sample_dataset()
+    src = tmp_path / "conc_src.grib2"
+    gribx.to_grib(ds, src, packing="simple", bits_per_value=16)
+
+    # 1. 4-way concurrent CLI subprocesses sharing a single captured stderr pipe
+    r_fd, w_fd = os.pipe()
+    procs: list[subprocess.Popen[str]] = []
+    outs = [tmp_path / f"sub_conc_{i}.grib.zst" for i in range(4)]
+    try:
+        for out in outs:
+            p = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "gribx.cli",
+                    "repack",
+                    str(src),
+                    str(out),
+                    "--packing",
+                    "grid_simple",
+                    "--progress",
+                    "--quiet",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=w_fd,
+                text=True,
+                env=_subproc_env(),
+            )
+            procs.append(p)
+    finally:
+        os.close(w_fd)
+
+    chunks: list[bytes] = []
+    with os.fdopen(r_fd, "rb") as rf:
+        while True:
+            buf = rf.read(4096)
+            if not buf:
+                break
+            chunks.append(buf)
+    for p in procs:
+        out_txt, _ = p.communicate(timeout=30)
+        assert p.returncode == 0, out_txt
+
+    pipe_stderr = b"".join(chunks).decode("utf-8")
+    assert "\r" not in pipe_stderr
+    pipe_lines = [ln for ln in pipe_stderr.splitlines() if ln.strip()]
+    assert len(pipe_lines) >= 4
+    done_lines = [ln for ln in pipe_lines if "ETA=done" in ln]
+    assert len(done_lines) == 4
+    pids_seen: set[int] = set()
+    for ln in pipe_lines:
+        m = re.match(r"^\[pid=(\d+)\]\s+\S+\s+WRITE\s+\[[^\]]+\].*$", ln)
+        assert m is not None, f"torn or malformed line: {ln!r}"
+        pids_seen.add(int(m.group(1)))
+    assert pids_seen == {p.pid for p in procs}
+
+    # 2. multiprocessing child process detects non-MainProcess -> line mode with [pid=...]
+    mp_script = tmp_path / "mp_worker_test.py"
+    mp_out = tmp_path / "mp_child.grib.zst"
+    mp_script.write_text(
+        f"""
+import multiprocessing as mp
+import sys
+sys.dont_write_bytecode = True
+import gribx
+
+def _worker(src_p: str, out_p: str) -> None:
+    ds = gribx.open_dataset(src_p).load()
+    gribx.to_grib(ds, out_p, progress=True)
+
+if __name__ == "__main__":
+    proc = mp.Process(target=_worker, args=({str(src)!r}, {str(mp_out)!r}))
+    proc.start()
+    proc.join(timeout=30)
+    assert proc.exitcode == 0, f"child exited {{proc.exitcode}}"
+""",
+        encoding="utf-8",
+    )
+    p_mp = subprocess.run(
+        [sys.executable, "-B", str(mp_script)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=_subproc_env(),
+    )
+    assert p_mp.returncode == 0, p_mp.stderr
+    assert "\r" not in p_mp.stderr
+    assert "[pid=" in p_mp.stderr
+    assert "mp_child.grib.zst" in p_mp.stderr
+    assert "ETA=done" in p_mp.stderr
+    assert len(gribx.GribIndex.open(str(mp_out))) == 4
+
+    # 3. Multi-threaded concurrent to_grib(..., progress=True)
+    thr_outs = [tmp_path / f"thr_{i}.grib.zst" for i in range(4)]
+    thr_script = f"""
+from concurrent.futures import ThreadPoolExecutor
+import gribx
+
+ds = gribx.open_dataset({str(src)!r}).load()
+outs = {[str(p) for p in thr_outs]!r}
+with ThreadPoolExecutor(max_workers=4) as ex:
+    futs = [ex.submit(gribx.to_grib, ds, p, progress=True) for p in outs]
+    for f in futs:
+        f.result()
+"""
+    p_thr = subprocess.run(
+        [sys.executable, "-B", "-c", thr_script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=_subproc_env(),
+    )
+    assert p_thr.returncode == 0, p_thr.stderr
+    assert "\r" not in p_thr.stderr
+    thr_done = [ln for ln in p_thr.stderr.splitlines() if "ETA=done" in ln]
+    assert len(thr_done) == 4
+    for p in thr_outs:
+        assert len(gribx.GribIndex.open(str(p))) == 4

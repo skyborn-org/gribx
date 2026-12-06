@@ -47,7 +47,7 @@ use gribx_core::grids_ext::{
 };
 use gribx_core::header::{exact_number_of_missing, format_step_range};
 use gribx_core::pdt_ext::SpecializedPdtInfo;
-use gribx_core::progress::{ProgressReporter, WriteProgress};
+use gribx_core::progress::{ProgressMode, ProgressReporter, WriteProgress};
 use gribx_core::{
     build_grid_coordinates, build_jump_plan, build_virtual_dataset_references_json,
     build_virtual_dataset_references_json_with_jump_info, build_virtual_references_json,
@@ -6401,7 +6401,7 @@ fn resolve_metadata<'py>(
 
 pub(crate) enum PyProgressArg {
     None,
-    Stderr,
+    Mode(ProgressMode),
     Callback(Py<PyAny>),
 }
 
@@ -6415,18 +6415,78 @@ pub(crate) fn parse_progress_arg(progress: Option<&Bound<'_, PyAny>>) -> PyResul
     if obj.is_instance_of::<PyBool>() {
         let enabled: bool = obj.extract()?;
         return Ok(if enabled {
-            PyProgressArg::Stderr
+            PyProgressArg::Mode(ProgressMode::Auto)
         } else {
             PyProgressArg::None
+        });
+    }
+    if obj.is_instance_of::<PyString>() {
+        let s: &str = obj.extract()?;
+        let mode = ProgressMode::parse(s).map_err(PyValueError::new_err)?;
+        return Ok(match mode {
+            ProgressMode::Off => PyProgressArg::None,
+            other => PyProgressArg::Mode(other),
         });
     }
     if obj.is_callable() {
         return Ok(PyProgressArg::Callback(obj.clone().unbind()));
     }
     Err(PyTypeError::new_err(format!(
-        "progress must be bool or callable, got {}",
+        "progress must be bool, 'auto'/'tty'/'line'/'off', or callable, got {}",
         obj.get_type().name()?
     )))
+}
+
+pub(crate) fn detect_py_child_worker(py: Python<'_>) -> bool {
+    let Ok(sys) = py.import("sys") else {
+        return false;
+    };
+    let Ok(modules) = sys.getattr("modules") else {
+        return false;
+    };
+    let Ok(mp) = modules.call_method1("get", ("multiprocessing",)) else {
+        return false;
+    };
+    if mp.is_none() {
+        return false;
+    }
+    let Ok(proc) = mp.call_method0("current_process") else {
+        return false;
+    };
+    let Ok(name_obj) = proc.getattr("name") else {
+        return false;
+    };
+    let Ok(name) = name_obj.extract::<String>() else {
+        return false;
+    };
+    name != "MainProcess"
+}
+
+pub(crate) fn path_target_name(path: &Path) -> Option<String> {
+    path.file_name().and_then(|s| s.to_str()).map(str::to_owned)
+}
+
+pub(crate) fn make_stderr_reporter(
+    arg: &PyProgressArg,
+    compression_name: &'static str,
+    total_messages: Option<usize>,
+    target_name: Option<String>,
+    is_child_worker: bool,
+) -> Option<ProgressReporter> {
+    match arg {
+        PyProgressArg::Mode(mode) => {
+            let rep = ProgressReporter::for_stderr(
+                "WRITE",
+                compression_name,
+                total_messages,
+                target_name,
+                *mode,
+                is_child_worker,
+            );
+            rep.is_enabled().then_some(rep)
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn write_progress_to_pydict<'py>(
@@ -10416,6 +10476,8 @@ fn write_grib2_messages<'py>(
         ));
     }
     let progress_arg = parse_progress_arg(progress)?;
+    let is_child_worker = detect_py_child_worker(py);
+    let target_name = path_target_name(&path);
     let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
     let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
     let append = match mode {
@@ -10629,9 +10691,14 @@ fn write_grib2_messages<'py>(
             out_comp,
         )?;
         let start = Instant::now();
-        let use_cb = !matches!(progress_arg, PyProgressArg::None);
-        let mut stderr_rep = matches!(progress_arg, PyProgressArg::Stderr)
-            .then(|| ProgressReporter::new("WRITE", out_comp.name(), Some(total_expected_msgs)));
+        let mut stderr_rep = make_stderr_reporter(
+            &progress_arg,
+            out_comp.name(),
+            Some(total_expected_msgs),
+            target_name,
+            is_child_worker,
+        );
+        let use_cb = stderr_rep.is_some() || matches!(progress_arg, PyProgressArg::Callback(_));
         let cb_ref = match &progress_arg {
             PyProgressArg::Callback(cb) => Some(cb),
             _ => None,
@@ -12140,6 +12207,11 @@ fn filter_grib_files_py<'py>(
         ));
     }
     let progress_arg = parse_progress_arg(progress)?;
+    let is_child_worker = detect_py_child_worker(py);
+    let target_name = output_template
+        .as_deref()
+        .map(Path::new)
+        .and_then(path_target_name);
     let input_paths = extract_input_paths(inputs)?;
     let rules_src = match (rule_text, rule_path) {
         (Some(txt), None) => Some(txt),
@@ -12178,12 +12250,17 @@ fn filter_grib_files_py<'py>(
             PyProgressArg::None => {
                 filter_grib_files(&input_paths, rules_src.as_deref(), &config, reg)
             }
-            PyProgressArg::Stderr => filter_grib_files_with_progress(
+            PyProgressArg::Mode(mode) => filter_grib_files_with_progress(
                 &input_paths,
                 rules_src.as_deref(),
                 &config,
                 reg,
-                Some(ProgressTarget::Stderr { label: "WRITE" }),
+                Some(ProgressTarget::Stderr {
+                    label: "WRITE",
+                    mode: *mode,
+                    is_child_worker,
+                    target_name: target_name.clone(),
+                }),
             ),
             PyProgressArg::Callback(cb) => {
                 let mut cb_fn = |p: WriteProgress| -> Result<(), FilterError> {
@@ -12251,6 +12328,8 @@ fn repack_grib_file_py<'py>(
         }
     }
     let progress_arg = parse_progress_arg(progress)?;
+    let is_child_worker = detect_py_child_worker(py);
+    let target_name = path_target_name(&output_path);
     let sets = extract_set_keys(set_keys)?;
     let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
     let compression_owned = compression.map(str::to_owned);
@@ -12292,12 +12371,17 @@ fn repack_grib_file_py<'py>(
             };
             match &progress_arg {
                 PyProgressArg::None => filter_grib_file(&input_path, None, &cfg, reg),
-                PyProgressArg::Stderr => filter_grib_files_with_progress(
+                PyProgressArg::Mode(mode) => filter_grib_files_with_progress(
                     std::slice::from_ref(&input_path),
                     None,
                     &cfg,
                     reg,
-                    Some(ProgressTarget::Stderr { label: "WRITE" }),
+                    Some(ProgressTarget::Stderr {
+                        label: "WRITE",
+                        mode: *mode,
+                        is_child_worker,
+                        target_name: target_name.clone(),
+                    }),
                 ),
                 PyProgressArg::Callback(_) => filter_grib_files_with_progress(
                     std::slice::from_ref(&input_path),
@@ -12320,12 +12404,17 @@ fn repack_grib_file_py<'py>(
             };
             match &progress_arg {
                 PyProgressArg::None => repack_grib_file(&input_path, &output_path, &cfg, reg),
-                PyProgressArg::Stderr => repack_grib_files_with_progress(
+                PyProgressArg::Mode(mode) => repack_grib_files_with_progress(
                     std::slice::from_ref(&input_path),
                     &output_path,
                     &cfg,
                     reg,
-                    Some(ProgressTarget::Stderr { label: "WRITE" }),
+                    Some(ProgressTarget::Stderr {
+                        label: "WRITE",
+                        mode: *mode,
+                        is_child_worker,
+                        target_name: target_name.clone(),
+                    }),
                 ),
                 PyProgressArg::Callback(_) => repack_grib_files_with_progress(
                     std::slice::from_ref(&input_path),
