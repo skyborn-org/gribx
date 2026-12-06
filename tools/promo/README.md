@@ -8,18 +8,18 @@ Reproducible, zero-npm cinema pipeline generating `docs/assets/gribx-promo.mp4` 
 - `gen_audio.py`: Pure Python 3 stdlib `48 kHz` stereo 128 BPM electronic soundtrack and SFX generator locked to the exact visual beat grid.
 - `render.mjs`: Headless Chrome CDP controller piping lossless PNG frames to `ffmpeg` (`--stills`, `--gif-only`, `--mp4-only`, or full export).
 
-## Scene Plates (128 BPM · 14 Bars = 26.25 s · `v0.4.0`)
+## Scene Plates (128 BPM · 14 Bars = 26.25 s · `v0.5.0`)
 
 | Plate | Time | Theme | Focus |
 | :--- | :--- | :--- | :--- |
-| 1. Open | `0.00–3.75 s` | Obsidian | Crop-mark bookend, glowing wavefront ignition, `GribX` emblem & `v0.4.0` spec cards (`2.50 MiB` wheel, Arrow C Data, Polytope & `FieldList`, `38.3×` speedup) |
+| 1. Open | `0.00–3.75 s` | Obsidian | Crop-mark bookend, glowing wavefront ignition, `GribX` emblem & `v0.5.0` spec cards (`<3 MiB` wheel & `.zip`/`.tar`/`.gz`/`.zst` archives, `GribWriter` + `GribCatalog` + CF-1.8 CRS, `38.3×` speedup & Linux `MADV_WILLNEED`) |
 | 2. Legacy | `3.75–7.50 s` | Bone Paper | Legacy stack failure audit, red `C DEPS`/`.IDX LOCK`/`99.85 s` stamps & cyan diagonal cut |
-| 3. Scan | `7.50–11.25 s` | Obsidian | Rotating 3D wireframe Earth (`O320`/`HEALPix`/`Radar 3.120`/`Icosahedral`/`LAM`) & live zero-copy `mmap` hex scanner |
-| 4. Codecs | `11.25–15.00 s` | Bone Paper | 2D 5/3 DWT wavelet pyramid & full pure-Rust GRIB1/GRIB2 read+write codecs (`5.0–5.61`, `5.40` J2K, `5.53` Bi-Fourier, `5.50000` `spectral_ieee`, GRIB1 `grid_ieee` & `grid_second_order`, up to 64-bit) |
+| 3. Scan | `7.50–11.25 s` | Obsidian | Rotating 3D wireframe Earth (`O320`/`HEALPix`/`Radar 3.120`/`Icosahedral`/`LAM`) & live zero-copy `mmap` hex scanner (`MADV_WILLNEED` + wavefront `MADV_DONTNEED`) |
+| 4. Codecs | `11.25–15.00 s` | Bone Paper | 2D 5/3 DWT wavelet pyramid & `GribWriter` streaming + multi-message templates across full GRIB1/GRIB2 codecs (`5.0–5.61`, `5.40` J2K, `5.53` Bi-Fourier, `5.50000` `spectral_ieee`, up to 64-bit) |
 | 5. Jump | `15.00–18.75 s` | Obsidian | `GribJump` `23.96×` Section 7 ray slicing, `ByteRangeSource` + remote bitmap jump (`JumpInfo`/`JumpStats`), Arrow C Data Interface & `GribIndex.from_chunks` `−100%` heap spike kill |
-| 6. Scale | `18.75–22.50 s` | Bone → Obsidian | `3.63 GiB` wall-clock benchmark (`99.85 s` vs `2.61 s`) + kinetic **`38.3×`** typographic climax & core spec slabs (`2.50 MiB` wheel, `29.3 MiB` lazy RSS) |
-| 7. Ecosystem | `22.50–24.375 s` | Obsidian ↔ Bone | 4-beat rapid cards: lazy `FieldList`/`open_fieldset` & `decode_arrow` + compact bitmaps, `Polytope` (`extract_polygon`/`extract_trajectory` + `JumpPlan` `nearest_points`), `check_grib`/MARS query syntax + `ByteRangeSource`, and 13 pure-Rust CLI subcommands (`nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `validate`, `filter`, `repack`, `compare`, `ls`, `dump`, `copy`) |
-| 8. Bookend | `24.375–26.25 s` | Obsidian | High-speed reverse flash collapse back into Frame 0 crop-marks & `GribX` emblem (`pip install gribx` · `v0.4.0`) |
+| 6. Scale | `18.75–22.50 s` | Bone → Obsidian | `3.63 GiB` wall-clock benchmark (`99.85 s` vs `2.61 s`) + kinetic **`38.3×`** typographic climax & core spec slabs (`<3 MiB` wheel, `29.3 MiB` lazy RSS) |
+| 7. Ecosystem | `22.50–24.375 s` | Obsidian ↔ Bone | 4-beat rapid cards: `GribWriter` streaming & transparent `.zip`/`.tar`/`.grib.gz`/`.grib.zst` archive I/O, opt-in SQLite `GribCatalog` & CF-1.8 `grid_mapping` + WKT2 CRS, `check_grib`/MARS query syntax + `ByteRangeSource`, and 14 pure-Rust CLI subcommands (`catalog`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `validate`, `filter`, `repack`, `compare`, `ls`, `dump`, `copy`) |
+| 8. Bookend | `24.375–26.25 s` | Obsidian | High-speed reverse flash collapse back into Frame 0 crop-marks & `GribX` emblem (`pip install gribx` · `v0.5.0`) |
 
 ## Reproduce
 

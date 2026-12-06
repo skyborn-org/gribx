@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>gribx v0.4.0 — Promo Film Canvas</title>
+  <title>gribx v0.5.0 — Promo Film Canvas</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Geist+Mono:wght@400..700&display=swap" rel="stylesheet" />
@@ -396,7 +396,7 @@
 
       // Bar 1 DROP (1.875s): Giant GRIBX typographic reveal
       if (t >= BAR - 0.03) {
-        drawEyebrow(ctx, 'GRIBX ENGINE', 'PURE RUST · GRIB1 & GRIB2 · V0.4.0', true);
+        drawEyebrow(ctx, 'GRIBX ENGINE', 'PURE RUST · GRIB1 & GRIB2 · V0.5.0', true);
         const slam = outExpo(mapRange(t, BAR, BAR + 0.30));
         const sc = lerp(1.16, 1.0, slam) + beatPulse * 0.014;
         ctx.save();
@@ -425,9 +425,9 @@
         ctx.fillText('WEATHER DATA, DECODED & WRITTEN IN PURE RUST.', W / 2, 718);
 
         const specs = [
-          ['0 C LIBRARIES', '2.50 MiB WHEEL · PURE-RUST ARROW C DATA'],
-          ['POLYTOPE & FIELDLIST', 'POLYGON/4D TRAJ · MARS · GRIB1/2 ENCODE'],
-          ['38.3× SPEEDUP', 'BIT-EXACT MAX_ABS = 0.0 · 23.96× JUMP'],
+          ['0 C LIBRARIES', '<3 MiB WHEEL · .ZIP / .TAR / .GZ / .ZST'],
+          ['STREAM & CATALOG', 'GRIBWRITER · SQLITE CATALOG · CF-1.8 CRS'],
+          ['38.3× SPEEDUP', 'MAX_ABS = 0.0 · LINUX MADV_WILLNEED'],
         ];
         const cardW = 470;
         const gap = 28;
@@ -636,7 +636,7 @@
 
       ctx.font = `500 15px ${MONO_FONT}`;
       ctx.fillStyle = PAL.ash;
-      ctx.fillText('MADV_RANDOM + WAVEFRONT MADV_DONTNEED · 26 RAYON THREADS', 130, 474);
+      ctx.fillText('MADV_WILLNEED + WAVEFRONT MADV_DONTNEED · 26 RAYON THREADS', 130, 474);
 
       // Scrolling hex dump panel highlighting GRIB headers (47 52 49 42)
       ctx.fillStyle = '#0D111A';
@@ -802,7 +802,7 @@
       const localT = t - 6 * BAR;
       ctx.fillStyle = PAL.bone;
       ctx.fillRect(0, 0, W, H);
-      drawEyebrow(ctx, 'PURE-RUST CODECS · FULL WMO GRIB1 & GRIB2', '5.50000 SPECTRAL_IEEE · GRIB1 2ND-ORDER · 64-BIT', false);
+      drawEyebrow(ctx, 'PURE-RUST CODECS · FULL WMO GRIB1 & GRIB2', 'GRIBWRITER STREAMING · MULTI-MSG TEMPLATES · 64-BIT', false);
 
       // Left: 2D 5/3 Wavelet Decomposition Pyramid (640 x 640 diagram)
       const dx = 96, dy = 170, ds = 680;
@@ -1211,7 +1211,7 @@
         // 4 bold architectural metric slabs locking on each beat
         const slabs = [
           ['0', 'C RUNTIME LIBRARIES', PAL.white],
-          ['2.50 MiB', 'SELF-CONTAINED WHEEL', PAL.cyan],
+          ['<3 MiB', 'SELF-CONTAINED WHEEL', PAL.cyan],
           ['0.0', 'MAX_ABS vs ecCodes', PAL.teal],
           ['29.3 MiB', 'LAZY IMPORT PEAK RSS', PAL.white],
         ];
@@ -1249,10 +1249,10 @@
       const beatIdx = Math.min(3, Math.floor(localT / BEAT));
       const bt = (localT % BEAT) / BEAT;
       const cards = [
-        ['FIELDLIST & ARROW', 'LAZY FIELDLIST & ARROW FFI', 'OPEN_FIELDSET · SEL() PUSHDOWN · DECODE_ARROW', 'COMPACT VALID-VALUES BITMAP · MASKEDARRAY'],
-        ['POLYTOPE & SPATIAL', 'EXTRACT_POLYGON & 4D TRAJECTORY', 'SPARSE HEALPIX / REDUCED_GG · EXTRACTIONITERATOR', 'JUMPPLAN NEAREST_POINTS (+ LSM) · GRID-HASH GUARD'],
-        ['VALIDATE & MARS', 'CHECK_GRIB & MARS SYNTAX', 'STRICT SEC 7 DECODE · DATE=.../TO/.../BY/... · LEVELIST', 'BYTERANGESOURCE · BITMAP JUMP · JUMPINFO / JUMPSTATS'],
-        ['ZERO-SUBPROCESS CLI', '13 PURE-RUST CLI SUBCOMMANDS', 'NEAREST · COUNT · SET · GET-DATA · STATS · TO-NETCDF', 'VALIDATE · FILTER · REPACK · COMPARE · LS · DUMP · COPY'],
+        ['STREAM & ARCHIVES', 'GRIBWRITER & ARCHIVE I/O', 'STREAMING WRITE_BATCH · MULTI-MSG TEMPLATE CLONE', 'TRANSPARENT .ZIP · .TAR · .GRIB.GZ · .GRIB.ZST'],
+        ['CATALOG & CF-1.8 CRS', 'GRIBCATALOG & GRID_MAPPING', 'OPT-IN SQLITE DIRECTORY INDEX · SQL PUSHDOWN', 'CF-1.8 CRS + WKT2 · POLYTOPE · FIELDLIST · ARROW'],
+        ['VALIDATE & JUMP', 'CHECK_GRIB · MARS · GRIBJUMP', 'STRICT SEC 7 DECODE · DATE=.../TO/.../BY/... · LEVELIST', 'BYTERANGESOURCE · BITMAP JUMP · JUMPINFO / JUMPSTATS'],
+        ['ZERO-SUBPROCESS CLI', '14 PURE-RUST CLI SUBCOMMANDS', 'CATALOG · NEAREST · COUNT · SET · GET-DATA · STATS', 'TO-NETCDF · VALIDATE · FILTER · REPACK · COMPARE · LS'],
       ];
       const [eyebrow, headline, sub1, sub2] = cards[beatIdx];
       const dark = beatIdx % 2 === 0;
@@ -1354,7 +1354,7 @@
 
         ctx.font = `600 20px ${MONO_FONT}`;
         ctx.fillStyle = PAL.ash;
-        ctx.fillText('github.com/skyborn-org/gribx  ·  v0.4.0', W / 2, 766);
+        ctx.fillText('github.com/skyborn-org/gribx  ·  v0.5.0', W / 2, 766);
         ctx.restore();
       }
 
