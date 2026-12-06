@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 #[cfg(windows)]
@@ -1335,14 +1335,111 @@ fn run_strict_decode(
 /// Section 6/3 bitmap lengths vs grid point counts, and trailing `7777` markers without reading
 /// or decompressing Section 7 payloads. When `strict = true`, also verifies Section 7/4 decode.
 pub fn validate_grib_file(path: &Path, strict: bool) -> Result<ValidateFileReport, FilterError> {
+    let label = path.to_string_lossy().into_owned();
+    let mut head = [0u8; 512];
+    let head_len = {
+        let mut f = File::open(path).map_err(|e| FilterError::Io {
+            path: label.clone(),
+            source: e,
+        })?;
+        let mut total = 0usize;
+        while total < head.len() {
+            let n = f.read(&mut head[total..]).map_err(|e| FilterError::Io {
+                path: label.clone(),
+                source: e,
+            })?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+            if total >= 4 && &head[..4] == b"GRIB" {
+                break;
+            }
+        }
+        total
+    };
+
+    if let Some(kind) = crate::archive::detect_container_kind_from_prefix(&head[..head_len]) {
+        return validate_archive_file(path, &label, kind, strict);
+    }
+
     let src = FileByteSource::open(path).map_err(|e| FilterError::Io {
-        path: path.display().to_string(),
+        path: label.clone(),
         source: e,
     })?;
-    let label = path.to_string_lossy().into_owned();
     validate_source(&src, &label, strict, None, Some(path)).map_err(|e| FilterError::Io {
         path: label,
         source: e,
+    })
+}
+
+fn validate_archive_file(
+    path: &Path,
+    label: &str,
+    kind: crate::archive::ContainerKind,
+    strict: bool,
+) -> Result<ValidateFileReport, FilterError> {
+    let chunks = match crate::archive::open_container_from_path(path, kind) {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(ValidateFileReport {
+                valid: false,
+                file: label.to_string(),
+                message_count: 0,
+                issues: vec![ValidationIssue {
+                    message_index: None,
+                    offset: 0,
+                    section: None,
+                    code: "ARCHIVE_ERROR".to_string(),
+                    detail: e.to_string(),
+                }],
+            });
+        }
+    };
+
+    if chunks.is_empty() {
+        return Ok(ValidateFileReport {
+            valid: false,
+            file: label.to_string(),
+            message_count: 0,
+            issues: vec![ValidationIssue {
+                message_index: None,
+                offset: 0,
+                section: None,
+                code: "NO_GRIB_MAGIC".to_string(),
+                detail: "no valid 'GRIB' message header found in archive".to_string(),
+            }],
+        });
+    }
+
+    let mut total_messages = 0usize;
+    let mut byte_base = 0u64;
+    let mut all_issues = Vec::new();
+    for chunk in &chunks {
+        let data = chunk.as_slice();
+        let src = SliceByteSource(data);
+        let rep = validate_source(&src, label, strict, Some(data), None).map_err(|e| {
+            FilterError::Io {
+                path: label.to_string(),
+                source: e,
+            }
+        })?;
+        for mut issue in rep.issues {
+            if let Some(ref mut idx) = issue.message_index {
+                *idx += total_messages;
+            }
+            issue.offset = byte_base.saturating_add(issue.offset);
+            all_issues.push(issue);
+        }
+        total_messages += rep.message_count;
+        byte_base = byte_base.saturating_add(data.len() as u64);
+    }
+
+    Ok(ValidateFileReport {
+        valid: all_issues.is_empty(),
+        file: label.to_string(),
+        message_count: total_messages,
+        issues: all_issues,
     })
 }
 

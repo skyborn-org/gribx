@@ -160,6 +160,8 @@ dependencies = [
 name = "gribx-core"
 version = "0.4.0"
 dependencies = [
+ "crc32fast",
+ "flate2",
  "gribx-registry",
  "hayro-jpeg2000",
  "md-5",
@@ -168,6 +170,7 @@ dependencies = [
  "rayon",
  "rust-aec",
  "thiserror",
+ "zstd",
 ]
 
 [[package]]

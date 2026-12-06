@@ -21,6 +21,8 @@ gribx-core = { path = "rust/gribx-core" }
 
 thiserror = "2"
 zstd = "0.14"
+flate2 = "1.1"
+crc32fast = "1.5"
 memmap2 = "0.9"
 md-5 = "0.11"
 rayon = "1.12"

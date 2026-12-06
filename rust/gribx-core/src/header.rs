@@ -380,6 +380,7 @@ pub struct GribFile {
     skipped_offsets: Vec<usize>,
     submessage_chunks: Vec<u32>,
     submessage_logical_offsets: Vec<usize>,
+    stream_chunk_count: usize,
 }
 
 impl GribFile {
@@ -388,7 +389,7 @@ impl GribFile {
         Self::open_with_options(path, false)
     }
 
-    /// Open a GRIB file with explicit `skip_corrupted` recovery mode.
+    /// Open a GRIB file (or `.zip`/`.tar`/`.grib.gz`/`.grib.zst` container) with explicit `skip_corrupted` recovery mode.
     pub fn open_with_options(path: &Path, skip_corrupted: bool) -> Result<Self, HeaderError> {
         let file = File::open(path).map_err(|source| HeaderError::Io {
             path: path.display().to_string(),
@@ -398,28 +399,72 @@ impl GribFile {
             path: path.display().to_string(),
             source,
         })?;
-        let backing = if meta.len() == 0 {
-            Backing::Empty
-        } else {
-            // SAFETY: Read-only mapping of an immutable scientific data file.
-            let mmap = unsafe { Mmap::map(&file) }.map_err(|source| HeaderError::Io {
-                path: path.display().to_string(),
-                source,
-            })?;
+        if meta.len() == 0 {
+            return Ok(Self {
+                backing: Backing::Empty,
+                submessages: Vec::new(),
+                skipped_offsets: Vec::new(),
+                submessage_chunks: Vec::new(),
+                submessage_logical_offsets: Vec::new(),
+                stream_chunk_count: 0,
+            });
+        }
+
+        // SAFETY: Read-only mapping of an immutable scientific data file.
+        let mmap = unsafe { Mmap::map(&file) }.map_err(|source| HeaderError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+
+        // O(1) fast path: plain GRIB files start with `b"GRIB"` and incur zero container inspection.
+        let prefix_len = mmap.len().min(512);
+        if prefix_len >= 4 && &mmap[..4] == b"GRIB" {
             #[cfg(unix)]
             {
                 let _ = mmap.advise(Advice::Random);
             }
-            Backing::Mmap(mmap)
-        };
-        let (submessages, skipped_offsets) =
-            scan_bytes_with_mode(backing_bytes(&backing), skip_corrupted);
+            let (submessages, skipped_offsets) = scan_bytes_with_mode(&mmap[..], skip_corrupted);
+            return Ok(Self {
+                backing: Backing::Mmap(mmap),
+                submessages,
+                skipped_offsets,
+                submessage_chunks: Vec::new(),
+                submessage_logical_offsets: Vec::new(),
+                stream_chunk_count: 0,
+            });
+        }
+
+        if let Some(kind) = crate::archive::detect_container_kind_from_prefix(&mmap[..prefix_len]) {
+            let chunks = crate::archive::open_container_chunks(Arc::new(mmap), path, kind)?;
+            return Ok(match chunks.len() {
+                0 => Self {
+                    backing: Backing::Empty,
+                    submessages: Vec::new(),
+                    skipped_offsets: Vec::new(),
+                    submessage_chunks: Vec::new(),
+                    submessage_logical_offsets: Vec::new(),
+                    stream_chunk_count: 0,
+                },
+                1 => Self::from_shared_with_options(
+                    chunks.into_iter().next().unwrap(),
+                    skip_corrupted,
+                ),
+                _ => Self::from_chunks_with_options(chunks, skip_corrupted),
+            });
+        }
+
+        #[cfg(unix)]
+        {
+            let _ = mmap.advise(Advice::Random);
+        }
+        let (submessages, skipped_offsets) = scan_bytes_with_mode(&mmap[..], skip_corrupted);
         Ok(Self {
-            backing,
+            backing: Backing::Mmap(mmap),
             submessages,
             skipped_offsets,
             submessage_chunks: Vec::new(),
             submessage_logical_offsets: Vec::new(),
+            stream_chunk_count: 0,
         })
     }
 
@@ -437,6 +482,7 @@ impl GribFile {
             skipped_offsets,
             submessage_chunks: Vec::new(),
             submessage_logical_offsets: Vec::new(),
+            stream_chunk_count: 0,
         }
     }
 
@@ -455,6 +501,7 @@ impl GribFile {
             skipped_offsets,
             submessage_chunks: Vec::new(),
             submessage_logical_offsets: Vec::new(),
+            stream_chunk_count: 0,
         }
     }
 
@@ -479,6 +526,28 @@ impl GribFile {
             skipped_offsets,
             submessage_chunks,
             submessage_logical_offsets,
+            stream_chunk_count: input_count,
+        }
+    }
+
+    /// Copy `dst.len()` bytes starting at cumulative `logical_offset` across the backing stream.
+    pub fn read_logical_range(&self, logical_offset: usize, dst: &mut [u8]) -> bool {
+        match &self.backing {
+            Backing::Chunks(chunks) => {
+                let stream = ChunkStream::new(&chunks[..self.stream_chunk_count]);
+                stream.read_exact_into(logical_offset, dst)
+            }
+            _ => {
+                let bytes = self.as_bytes();
+                if logical_offset
+                    .checked_add(dst.len())
+                    .is_none_or(|end| end > bytes.len())
+                {
+                    return false;
+                }
+                dst.copy_from_slice(&bytes[logical_offset..logical_offset + dst.len()]);
+                true
+            }
         }
     }
 
