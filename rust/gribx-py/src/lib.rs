@@ -4,16 +4,16 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn};
 use pyo3::buffer::PyBuffer;
 use pyo3::create_exception;
-use pyo3::exceptions::{PyIOError, PyIndexError, PyNotImplementedError, PyValueError};
+use pyo3::exceptions::{PyIOError, PyIndexError, PyNotImplementedError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{
@@ -32,8 +32,11 @@ use gribx_core::encode::template::{
     is_supported_template_override_key, TemplateOverrides, TemplatePacking,
 };
 use gribx_core::encode::{
-    encode_grib1_from_template, encode_grib1_message_with_packing, Grib1Packing,
-    Grib1TemplateOverrides, Grib1TemplatePacking,
+    encode_grib1_from_template, encode_grib1_message_with_packing, Grib1Packing, Grib1StreamJob,
+    Grib1TemplateOverrides, Grib1TemplatePacking, OutputCompression,
+};
+use gribx_core::filter::{
+    filter_grib_files_with_progress, repack_grib_files_with_progress, ProgressTarget,
 };
 use gribx_core::grids_ext::{
     grid_spec_enrichment, AzimuthRangeGrid, BiFourierGridInfo, CrossSectionGrid,
@@ -43,22 +46,20 @@ use gribx_core::grids_ext::{
 };
 use gribx_core::header::{exact_number_of_missing, format_step_range};
 use gribx_core::pdt_ext::SpecializedPdtInfo;
+use gribx_core::progress::{ProgressMode, ProgressReporter, WriteProgress};
 use gribx_core::{
     build_grid_coordinates, build_jump_plan, build_virtual_dataset_references_json,
     build_virtual_dataset_references_json_with_jump_info, build_virtual_references_json,
-    bundle_grib2_messages_slices, bundle_grib2_messages_to_writer, coalesce_byte_ranges,
-    coalesce_range_specs, compare_grib_files, decode_batch_f32_file, decode_batch_f64_file,
-    decode_grib_ranges, decode_grib_ranges_arrow, decode_grib_ranges_compact,
-    decode_grouped_ranges_f32, decode_grouped_ranges_f64, decode_submessage,
-    decode_submessage_arrow, decode_submessage_compact,
-    decode_submessage_sliced_payload_with_bitmap, encode_and_write_grib2_wavefront,
-    encode_and_write_grib2_wavefront_with_jump_info, encode_dual_surface_layer, encode_grib2_batch,
+    bundle_grib2_messages_slices, coalesce_byte_ranges, coalesce_range_specs, compare_grib_files,
+    decode_batch_f32_file, decode_batch_f64_file, decode_grib_ranges, decode_grib_ranges_arrow,
+    decode_grib_ranges_compact, decode_grouped_ranges_f32, decode_grouped_ranges_f64,
+    decode_submessage, decode_submessage_arrow, decode_submessage_compact,
+    decode_submessage_sliced_payload_with_bitmap, encode_dual_surface_layer,
     encode_grib2_message_with_jump_info, encode_surface_level, extract_submessage_grid,
-    extract_submessage_meta, filter_grib_file, filter_grib_files, gaussian_latitudes,
-    grid_family_and_name, inspect_grib_headers, jump_decode_from_source,
-    logical_to_physical_ranges, match_scalar_parts, nearest_point_index, nearest_points_with_stats,
-    parse_mars_value, parse_remote_index, parse_uuid_hex, plan_bbox_ranges, plan_polygon_ranges,
-    plan_submessage_byte_ranges, probe_file, repack_grib_file,
+    extract_submessage_meta, gaussian_latitudes, grid_family_and_name, inspect_grib_headers,
+    jump_decode_from_source, logical_to_physical_ranges, match_scalar_parts, nearest_point_index,
+    nearest_points_with_stats, parse_mars_value, parse_remote_index, parse_uuid_hex,
+    plan_bbox_ranges, plan_polygon_ranges, plan_submessage_byte_ranges, probe_file,
     scan_files_metadata_parallel_with_options, scan_headers_from_source, step_type_to_stat_proc,
     validate_grib_bytes, validate_grib_files, validate_grid_hash,
     vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp, CompactDecodeResult,
@@ -6396,6 +6397,128 @@ fn resolve_metadata<'py>(
     resolved_to_pydict(py, &meta)
 }
 
+pub(crate) enum PyProgressArg {
+    None,
+    Mode(ProgressMode),
+    Callback(Py<PyAny>),
+}
+
+pub(crate) fn parse_progress_arg(progress: Option<&Bound<'_, PyAny>>) -> PyResult<PyProgressArg> {
+    let Some(obj) = progress else {
+        return Ok(PyProgressArg::None);
+    };
+    if obj.is_none() {
+        return Ok(PyProgressArg::None);
+    }
+    if obj.is_instance_of::<PyBool>() {
+        let enabled: bool = obj.extract()?;
+        return Ok(if enabled {
+            PyProgressArg::Mode(ProgressMode::Auto)
+        } else {
+            PyProgressArg::None
+        });
+    }
+    if obj.is_instance_of::<PyString>() {
+        let s: &str = obj.extract()?;
+        let mode = ProgressMode::parse(s).map_err(PyValueError::new_err)?;
+        return Ok(match mode {
+            ProgressMode::Off => PyProgressArg::None,
+            other => PyProgressArg::Mode(other),
+        });
+    }
+    if obj.is_callable() {
+        return Ok(PyProgressArg::Callback(obj.clone().unbind()));
+    }
+    Err(PyTypeError::new_err(format!(
+        "progress must be bool, 'auto'/'tty'/'line'/'off', or callable, got {}",
+        obj.get_type().name()?
+    )))
+}
+
+pub(crate) fn detect_py_child_worker(py: Python<'_>) -> bool {
+    let Ok(sys) = py.import("sys") else {
+        return false;
+    };
+    let Ok(modules) = sys.getattr("modules") else {
+        return false;
+    };
+    let Ok(mp) = modules.call_method1("get", ("multiprocessing",)) else {
+        return false;
+    };
+    if mp.is_none() {
+        return false;
+    }
+    let Ok(proc) = mp.call_method0("current_process") else {
+        return false;
+    };
+    let Ok(name_obj) = proc.getattr("name") else {
+        return false;
+    };
+    let Ok(name) = name_obj.extract::<String>() else {
+        return false;
+    };
+    name != "MainProcess"
+}
+
+pub(crate) fn path_target_name(path: &Path) -> Option<String> {
+    path.file_name().and_then(|s| s.to_str()).map(str::to_owned)
+}
+
+pub(crate) fn make_stderr_reporter(
+    arg: &PyProgressArg,
+    compression_name: &'static str,
+    total_messages: Option<usize>,
+    target_name: Option<String>,
+    is_child_worker: bool,
+) -> Option<ProgressReporter> {
+    match arg {
+        PyProgressArg::Mode(mode) => {
+            let rep = ProgressReporter::for_stderr(
+                "WRITE",
+                compression_name,
+                total_messages,
+                target_name,
+                *mode,
+                is_child_worker,
+            );
+            rep.is_enabled().then_some(rep)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn write_progress_to_pydict<'py>(
+    py: Python<'py>,
+    p: WriteProgress,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("messages_done", p.messages_done)?;
+    d.set_item("messages_total", p.messages_total)?;
+    d.set_item("raw_bytes", p.raw_bytes)?;
+    d.set_item("compressed_bytes", p.compressed_bytes)?;
+    d.set_item("elapsed_s", p.elapsed_s)?;
+    d.set_item("done", p.done)?;
+    Ok(d)
+}
+
+pub(crate) fn call_py_progress_detached(
+    cb: &Py<PyAny>,
+    p: WriteProgress,
+    err_slot: &mut Option<PyErr>,
+) -> Result<(), String> {
+    Python::attach(|py| {
+        let res = write_progress_to_pydict(py, p).and_then(|d| cb.call1(py, (d,)).map(|_| ()));
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                *err_slot = Some(e);
+                Err(msg)
+            }
+        }
+    })
+}
+
 fn encode_err_to_py(err: EncodeError) -> PyErr {
     match err {
         EncodeError::Io { .. } => PyIOError::new_err(err.to_string()),
@@ -10310,7 +10433,19 @@ enum OwnedGrib1Job {
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, messages, mode="wb", definitions_path=None, bundle_submessages=false, edition=2, key_overrides=None, return_jump_info=false))]
+#[pyo3(signature = (
+    path,
+    messages,
+    mode="wb",
+    definitions_path=None,
+    bundle_submessages=false,
+    edition=2,
+    key_overrides=None,
+    return_jump_info=false,
+    compression="auto",
+    compression_level=None,
+    progress=None,
+))]
 #[allow(clippy::too_many_arguments)]
 fn write_grib2_messages<'py>(
     py: Python<'py>,
@@ -10322,12 +10457,23 @@ fn write_grib2_messages<'py>(
     edition: u8,
     key_overrides: Option<Bound<'py, PyDict>>,
     return_jump_info: bool,
+    compression: Option<&str>,
+    compression_level: Option<i32>,
+    progress: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     if !matches!(edition, 1 | 2) {
         return Err(PyValueError::new_err(format!(
             "unsupported GRIB edition {edition}, expected 1 or 2"
         )));
     }
+    let out_comp = OutputCompression::resolve(compression, compression_level, &path)
+        .map_err(encode_err_to_py)?;
+    if return_jump_info && out_comp.is_compressed() {
+        return Err(PyValueError::new_err(
+            "return_jump_info=True is not supported when output compression is active (compressed stream byte offsets are not GRIB message offsets)",
+        ));
+    }
+    let progress_arg = parse_progress_arg(progress)?;
     let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
     let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
     let append = match mode {
@@ -10524,165 +10670,88 @@ fn write_grib2_messages<'py>(
         }
     }
 
-    let path_display = path.display().to_string();
-    let (total_bytes, captured_jump_infos) = py
-        .detach(move || -> Result<(usize, Vec<JumpInfo>), EncodeError> {
-            let file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(!append)
-                .append(append)
-                .open(&path)
-                .map_err(|source| EncodeError::Io {
-                    path: path_display.clone(),
-                    source,
-                })?;
-            let base_offset = if append {
-                file.metadata().map(|m| m.len()).unwrap_or(0)
-            } else {
-                0
-            };
-            let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-            let mut jump_infos: Vec<JumpInfo> = Vec::new();
-            let written = if edition == 1 {
-                let run_one = |job: &OwnedGrib1Job| -> Result<Vec<u8>, EncodeError> {
-                    match job {
-                        OwnedGrib1Job::FromSpec {
-                            values,
-                            spec,
-                            packing,
-                            bits_per_value,
-                            decimal_scale_factor,
-                        } => encode_grib1_message_with_packing(
-                            unsafe { values.as_input_values() },
-                            spec,
-                            *packing,
-                            *bits_per_value,
-                            *decimal_scale_factor,
-                        ),
-                        OwnedGrib1Job::FromTemplate {
-                            template,
-                            values,
-                            overrides,
-                            packing,
-                        } => encode_grib1_from_template(
-                            unsafe { template.as_slice() },
-                            unsafe { values.as_input_values() },
-                            overrides,
-                            *packing,
-                        ),
-                    }
-                };
-                let mut total = 0usize;
-                for chunk in grib1_jobs.chunks(64) {
-                    let encoded: Vec<Vec<u8>> = if chunk.len() <= 1 {
-                        chunk.iter().map(run_one).collect::<Result<Vec<_>, _>>()?
-                    } else {
-                        chunk
-                            .par_iter()
-                            .map(run_one)
-                            .collect::<Result<Vec<_>, _>>()?
-                    };
-                    for msg in &encoded {
-                        writer.write_all(msg).map_err(|source| EncodeError::Io {
-                            path: path_display.clone(),
-                            source,
-                        })?;
-                        total += msg.len();
-                    }
-                }
-                total
-            } else {
-                let jobs: Vec<EncodeJob<'_>> = owned_jobs
-                    .iter()
-                    .map(|j| match j {
-                        OwnedEncodeJob::FromSpec {
-                            values,
-                            spec,
-                            packing,
-                        } => EncodeJob::FromSpec {
-                            values: unsafe { values.as_input_values() },
-                            spec,
-                            packing: *packing,
-                        },
-                        OwnedEncodeJob::FromTemplate {
-                            template,
-                            values,
-                            overrides,
-                            packing,
-                            sub_index,
-                        } => EncodeJob::FromTemplateWithOptions {
-                            template: unsafe { template.as_slice() },
-                            values: unsafe { values.as_input_values() },
-                            overrides,
-                            packing: *packing,
-                            sub_index: *sub_index,
-                        },
-                    })
-                    .collect();
-                if bundle_submessages {
-                    let encoded = encode_grib2_batch(&jobs)?;
-                    let w = bundle_grib2_messages_to_writer(&encoded, &mut writer, &path_display)?;
-                    if return_jump_info {
-                        if let Ok(bundled) = gribx_core::bundle_grib2_messages_slices(
-                            &encoded.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-                        ) {
-                            let gf = GribFile::from_bytes(bundled);
-                            let metas = gf.resolve_all_meta(Registry::global(), false, false);
-                            for (si, (sub, meta)) in
-                                gf.submessages().iter().zip(metas.iter()).enumerate()
-                            {
-                                if let Ok(Some(mut ji)) =
-                                    JumpInfo::from_submessage(gf.as_bytes(), sub, &meta.grid, si)
-                                {
-                                    ji.msg_offset = base_offset;
-                                    jump_infos.push(ji);
-                                }
-                            }
-                        }
-                    }
-                    w
-                } else if return_jump_info {
-                    let (w, captured) = encode_and_write_grib2_wavefront_with_jump_info(
-                        &jobs,
-                        &mut writer,
-                        DEFAULT_WRITE_WAVEFRONT_BYTES,
-                        base_offset,
-                        &path_display,
-                    )?;
-                    jump_infos = captured;
-                    w
-                } else {
-                    encode_and_write_grib2_wavefront(
-                        &jobs,
-                        &mut writer,
-                        DEFAULT_WRITE_WAVEFRONT_BYTES,
-                        &path_display,
-                    )?
-                }
-            };
-            writer.flush().map_err(|source| EncodeError::Io {
-                path: path_display.clone(),
-                source,
-            })?;
-            Ok((written, jump_infos))
-        })
-        .map_err(encode_err_to_py)?;
-
-    drop(owners);
-    if return_jump_info {
-        let list = PyList::empty(py);
-        for inner in captured_jump_infos {
-            list.append(Py::new(py, PyJumpInfo { inner })?)?;
-        }
-        Ok(PyTuple::new(
-            py,
-            [total_bytes.into_pyobject(py)?.into_any(), list.into_any()],
-        )?
-        .into())
+    let total_expected_msgs = if edition == 1 {
+        grib1_jobs.len()
+    } else if bundle_submessages {
+        usize::from(!owned_jobs.is_empty())
     } else {
-        Ok(total_bytes.into_pyobject(py)?.into_any().unbind())
-    }
+        owned_jobs.len()
+    };
+    let batches = if edition == 1 {
+        let g1_stream: Vec<Grib1StreamJob<'_>> = grib1_jobs
+            .iter()
+            .map(|job| match job {
+                OwnedGrib1Job::FromSpec {
+                    values,
+                    spec,
+                    packing,
+                    bits_per_value,
+                    decimal_scale_factor,
+                } => Grib1StreamJob::FromSpec {
+                    values: unsafe { values.as_input_values() },
+                    spec,
+                    packing: *packing,
+                    bits_per_value: *bits_per_value,
+                    decimal_scale_factor: *decimal_scale_factor,
+                },
+                OwnedGrib1Job::FromTemplate {
+                    template,
+                    values,
+                    overrides,
+                    packing,
+                } => Grib1StreamJob::FromTemplate {
+                    template: unsafe { template.as_slice() },
+                    values: unsafe { values.as_input_values() },
+                    overrides,
+                    packing: *packing,
+                },
+            })
+            .collect();
+        vec![writer::DetachedBatch::Grib1(g1_stream)]
+    } else {
+        let jobs: Vec<EncodeJob<'_>> = owned_jobs
+            .iter()
+            .map(|j| match j {
+                OwnedEncodeJob::FromSpec {
+                    values,
+                    spec,
+                    packing,
+                } => EncodeJob::FromSpec {
+                    values: unsafe { values.as_input_values() },
+                    spec,
+                    packing: *packing,
+                },
+                OwnedEncodeJob::FromTemplate {
+                    template,
+                    values,
+                    overrides,
+                    packing,
+                    sub_index,
+                } => EncodeJob::FromTemplateWithOptions {
+                    template: unsafe { template.as_slice() },
+                    values: unsafe { values.as_input_values() },
+                    overrides,
+                    packing: *packing,
+                    sub_index: *sub_index,
+                },
+            })
+            .collect();
+        vec![writer::DetachedBatch::Grib2(jobs)]
+    };
+
+    let out = writer::stream_batches_to_file_py(
+        py,
+        &path,
+        append,
+        return_jump_info,
+        out_comp,
+        &progress_arg,
+        total_expected_msgs,
+        bundle_submessages,
+        batches,
+    )?;
+    drop(owners);
+    Ok(out)
 }
 
 #[inline]
@@ -12024,7 +12093,10 @@ fn validate_edition_filter(
     append=false,
     atomic=true,
     workers=None,
-    definitions_path=None
+    definitions_path=None,
+    compression="auto",
+    compression_level=None,
+    progress=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn filter_grib_files_py<'py>(
@@ -12043,12 +12115,21 @@ fn filter_grib_files_py<'py>(
     atomic: bool,
     workers: Option<usize>,
     definitions_path: Option<Vec<String>>,
+    compression: Option<&str>,
+    compression_level: Option<i32>,
+    progress: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if rule_text.is_some() && rule_path.is_some() {
         return Err(PyValueError::new_err(
             "specify either rule_text or rule_path, not both",
         ));
     }
+    let progress_arg = parse_progress_arg(progress)?;
+    let is_child_worker = detect_py_child_worker(py);
+    let target_name = output_template
+        .as_deref()
+        .map(Path::new)
+        .and_then(path_target_name);
     let input_paths = extract_input_paths(inputs)?;
     let rules_src = match (rule_text, rule_path) {
         (Some(txt), None) => Some(txt),
@@ -12076,14 +12157,36 @@ fn filter_grib_files_py<'py>(
         atomic,
         workers,
         append,
+        compression: compression.map(str::to_owned),
+        compression_level,
     };
 
-    let report = py
-        .detach(move || {
-            let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
-            filter_grib_files(&input_paths, rules_src.as_deref(), &config, reg)
-        })
-        .map_err(|e| filter_err_to_py(py, e))?;
+    let mut cb_py_err: Option<PyErr> = None;
+    let report = py.detach(|| {
+        let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
+        let mut cb_fn = |p: WriteProgress| -> Result<(), FilterError> {
+            match &progress_arg {
+                PyProgressArg::Callback(cb) => call_py_progress_detached(cb, p, &mut cb_py_err)
+                    .map_err(|msg| FilterError::InvalidConfig { msg }),
+                _ => Ok(()),
+            }
+        };
+        let target = match &progress_arg {
+            PyProgressArg::None => None,
+            PyProgressArg::Mode(mode) => Some(ProgressTarget::Stderr {
+                label: "WRITE",
+                mode: *mode,
+                is_child_worker,
+                target_name: target_name.clone(),
+            }),
+            PyProgressArg::Callback(_) => Some(ProgressTarget::Callback(&mut cb_fn)),
+        };
+        filter_grib_files_with_progress(&input_paths, rules_src.as_deref(), &config, reg, target)
+    });
+    if let Some(py_err) = cb_py_err {
+        return Err(py_err);
+    }
+    let report = report.map_err(|e| filter_err_to_py(py, e))?;
 
     filter_report_to_pydict(py, report)
 }
@@ -12101,7 +12204,10 @@ fn filter_grib_files_py<'py>(
     set_keys=None,
     atomic=true,
     workers=None,
-    definitions_path=None
+    definitions_path=None,
+    compression="auto",
+    compression_level=None,
+    progress=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn repack_grib_file_py<'py>(
@@ -12116,6 +12222,9 @@ fn repack_grib_file_py<'py>(
     atomic: bool,
     workers: Option<usize>,
     definitions_path: Option<Vec<String>>,
+    compression: Option<&str>,
+    compression_level: Option<i32>,
+    progress: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if let Some(ed) = edition {
         if !matches!(ed, 1 | 2) {
@@ -12124,49 +12233,83 @@ fn repack_grib_file_py<'py>(
             )));
         }
     }
+    let progress_arg = parse_progress_arg(progress)?;
+    let is_child_worker = detect_py_child_worker(py);
+    let target_name = path_target_name(&output_path);
     let sets = extract_set_keys(set_keys)?;
     let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
+    let compression_owned = compression.map(str::to_owned);
 
-    let report = py
-        .detach(move || {
-            let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
-            if let Some(ed) = edition {
-                let insp = inspect_grib_headers(&input_path, &InspectOptions::default(), reg)?;
-                if let Some(mismatch) = insp.records.iter().find(|r| r.edition != ed) {
-                    return Err(FilterError::Unsupported {
-                        msg: format!(
-                            "repack_grib_file cannot convert edition {} message to edition {} (use gribx.to_grib)",
-                            mismatch.edition, ed
-                        ),
-                    });
-                }
+    let mut cb_py_err: Option<PyErr> = None;
+    let report = py.detach(|| {
+        let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
+        if let Some(ed) = edition {
+            let insp = inspect_grib_headers(&input_path, &InspectOptions::default(), reg)?;
+            if let Some(mismatch) = insp.records.iter().find(|r| r.edition != ed) {
+                return Err(FilterError::Unsupported {
+                    msg: format!(
+                        "repack_grib_file cannot convert edition {} message to edition {} (use gribx.to_grib)",
+                        mismatch.edition, ed
+                    ),
+                });
             }
-            if !sets.is_empty() {
-                let cfg = FilterConfig {
-                    where_clauses: Vec::new(),
-                    set_keys: sets,
-                    output_template: Some(output_path.to_string_lossy().into_owned()),
-                    packing,
-                    bits_per_value,
-                    decimal_scale_factor,
-                    atomic,
-                    workers,
-                    append: false,
-                };
-                filter_grib_file(&input_path, None, &cfg, reg)
-            } else {
-                let cfg = RepackConfig {
-                    packing: packing.unwrap_or_else(|| "grid_ccsds".to_string()),
-                    bits_per_value,
-                    decimal_scale_factor,
-                    atomic,
-                    workers,
-                    wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
-                };
-                repack_grib_file(&input_path, &output_path, &cfg, reg)
+        }
+        let mut cb_fn = |p: WriteProgress| -> Result<(), FilterError> {
+            match &progress_arg {
+                PyProgressArg::Callback(cb) => call_py_progress_detached(cb, p, &mut cb_py_err)
+                    .map_err(|msg| FilterError::InvalidConfig { msg }),
+                _ => Ok(()),
             }
-        })
-        .map_err(|e| filter_err_to_py(py, e))?;
+        };
+        let target = match &progress_arg {
+            PyProgressArg::None => None,
+            PyProgressArg::Mode(mode) => Some(ProgressTarget::Stderr {
+                label: "WRITE",
+                mode: *mode,
+                is_child_worker,
+                target_name: target_name.clone(),
+            }),
+            PyProgressArg::Callback(_) => Some(ProgressTarget::Callback(&mut cb_fn)),
+        };
+        if !sets.is_empty() {
+            let cfg = FilterConfig {
+                where_clauses: Vec::new(),
+                set_keys: sets,
+                output_template: Some(output_path.to_string_lossy().into_owned()),
+                packing,
+                bits_per_value,
+                decimal_scale_factor,
+                atomic,
+                workers,
+                append: false,
+                compression: compression_owned,
+                compression_level,
+            };
+            filter_grib_files_with_progress(std::slice::from_ref(&input_path), None, &cfg, reg, target)
+        } else {
+            let cfg = RepackConfig {
+                packing: packing.unwrap_or_else(|| "grid_ccsds".to_string()),
+                bits_per_value,
+                decimal_scale_factor,
+                atomic,
+                workers,
+                wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+                compression: compression_owned,
+                compression_level,
+            };
+            repack_grib_files_with_progress(
+                std::slice::from_ref(&input_path),
+                &output_path,
+                &cfg,
+                reg,
+                target,
+            )
+        }
+    });
+    if let Some(py_err) = cb_py_err {
+        return Err(py_err);
+    }
+    let report = report.map_err(|e| filter_err_to_py(py, e))?;
 
     filter_report_to_pydict(py, report)
 }
