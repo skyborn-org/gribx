@@ -1,5 +1,5 @@
-//! Streaming GRIB writer (`BufWriter<File>` + atomic temp replacement) and
-//! zero-copy mmap multi-message template file matcher.
+//! Streaming GRIB writer (`BufWriter<File>` + transparent gzip/zstd + atomic temp replacement)
+//! and zero-copy mmap multi-message template file matcher.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -18,13 +18,273 @@ use crate::encode::grib1::{
 use crate::encode::packing::InputValues;
 use crate::encode::{
     encode_and_write_grib2_wavefront, encode_and_write_grib2_wavefront_with_jump_info,
-    encode_grib2_batch, EncodeJob, DEFAULT_WRITE_WAVEFRONT_BYTES,
+    encode_and_write_grib2_wavefront_with_progress, encode_grib2_batch, EncodeJob,
+    DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 use crate::error::{EncodeError, HeaderError};
 use crate::grid::parse_grib2_grid;
 use crate::header::{scan_bytes, GribFile};
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Output stream compression format for GRIB writers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputCompression {
+    #[default]
+    None,
+    Gzip(Option<u32>),
+    Zstd(Option<i32>),
+}
+
+impl OutputCompression {
+    /// Return `true` when output compression (`gzip` or `zstd`) is active.
+    #[inline]
+    pub fn is_compressed(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Canonical lowercase compression name (`"none"`, `"gzip"`, or `"zstd"`).
+    #[inline]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Gzip(_) => "gzip",
+            Self::Zstd(_) => "zstd",
+        }
+    }
+
+    #[inline]
+    fn validate_gzip_level(level: Option<i32>) -> Result<Option<u32>, EncodeError> {
+        match level {
+            None => Ok(None),
+            Some(l) if (0..=9).contains(&l) => Ok(Some(l as u32)),
+            Some(l) => Err(EncodeError::InvalidParameter {
+                msg: format!("invalid gzip compression_level {l}, expected 0..=9"),
+            }),
+        }
+    }
+
+    #[inline]
+    fn validate_zstd_level(level: Option<i32>) -> Result<Option<i32>, EncodeError> {
+        match level {
+            None => Ok(None),
+            Some(l) if (1..=22).contains(&l) => Ok(Some(l)),
+            Some(l) => Err(EncodeError::InvalidParameter {
+                msg: format!("invalid zstd compression_level {l}, expected 1..=22"),
+            }),
+        }
+    }
+
+    /// Validate `compression` mode and optional `compression_level` when statically determinable.
+    pub fn validate_mode(
+        compression: Option<&str>,
+        compression_level: Option<i32>,
+        hint_path: Option<&Path>,
+    ) -> Result<(), EncodeError> {
+        let mode = compression.unwrap_or("auto").trim().to_ascii_lowercase();
+        match mode.as_str() {
+            "auto" => {
+                if let Some(p) = hint_path {
+                    let _ = Self::resolve(Some("auto"), compression_level, p)?;
+                }
+                Ok(())
+            }
+            "none" => Ok(()),
+            "gzip" => {
+                Self::validate_gzip_level(compression_level)?;
+                Ok(())
+            }
+            "zstd" => {
+                Self::validate_zstd_level(compression_level)?;
+                Ok(())
+            }
+            other => Err(EncodeError::InvalidParameter {
+                msg: format!(
+                    "unsupported compression '{other}', expected 'auto', 'none', 'gzip', or 'zstd'"
+                ),
+            }),
+        }
+    }
+
+    /// Resolve output compression from explicit mode (`"auto"`, `"none"`, `"gzip"`, `"zstd"`)
+    /// and target file extension (`.gz` -> Gzip, `.zst` -> Zstd).
+    pub fn resolve(
+        compression: Option<&str>,
+        compression_level: Option<i32>,
+        path: &Path,
+    ) -> Result<Self, EncodeError> {
+        let mode = compression.unwrap_or("auto").trim().to_ascii_lowercase();
+        match mode.as_str() {
+            "auto" => {
+                match path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("gz") => Ok(Self::Gzip(Self::validate_gzip_level(compression_level)?)),
+                    Some("zst") => Ok(Self::Zstd(Self::validate_zstd_level(compression_level)?)),
+                    _ => Ok(Self::None),
+                }
+            }
+            "none" => Ok(Self::None),
+            "gzip" => Ok(Self::Gzip(Self::validate_gzip_level(compression_level)?)),
+            "zstd" => Ok(Self::Zstd(Self::validate_zstd_level(compression_level)?)),
+            other => Err(EncodeError::InvalidParameter {
+                msg: format!(
+                    "unsupported compression '{other}', expected 'auto', 'none', 'gzip', or 'zstd'"
+                ),
+            }),
+        }
+    }
+}
+
+/// Tiny O(1) byte-counting wrapper around an underlying writer (e.g. `BufWriter<File>`).
+pub struct CountingWriter<W> {
+    inner: W,
+    bytes: u64,
+}
+
+impl<W> CountingWriter<W> {
+    /// Wrap `inner` starting at 0 counted bytes.
+    #[inline]
+    pub fn new(inner: W) -> Self {
+        Self { inner, bytes: 0 }
+    }
+
+    /// Total bytes written through this wrapper so far.
+    #[inline]
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Consume the wrapper and return `(inner, total_bytes)`.
+    #[inline]
+    pub fn into_inner(self) -> (W, u64) {
+        (self.inner, self.bytes)
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes += n as u64;
+        Ok(n)
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.inner.write_all(buf)?;
+        self.bytes += buf.len() as u64;
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+enum CompressedInner {
+    Plain(CountingWriter<BufWriter<File>>),
+    Gzip(flate2::write::GzEncoder<CountingWriter<BufWriter<File>>>),
+    Zstd(zstd::stream::write::Encoder<'static, CountingWriter<BufWriter<File>>>),
+}
+
+/// Buffered file writer transparently wrapping plain, gzip, or zstd output streams
+/// while tracking both uncompressed `raw_bytes_written` and post-compression `compressed_bytes_written`.
+pub struct CompressedWriter {
+    inner: CompressedInner,
+    raw_bytes: u64,
+}
+
+impl CompressedWriter {
+    /// Wrap `inner` with the requested [`OutputCompression`].
+    pub fn new(inner: BufWriter<File>, compression: OutputCompression) -> std::io::Result<Self> {
+        let counting = CountingWriter::new(inner);
+        let inner = match compression {
+            OutputCompression::None => CompressedInner::Plain(counting),
+            OutputCompression::Gzip(level) => {
+                let comp = level
+                    .map(flate2::Compression::new)
+                    .unwrap_or_else(flate2::Compression::default);
+                CompressedInner::Gzip(flate2::write::GzEncoder::new(counting, comp))
+            }
+            OutputCompression::Zstd(level) => {
+                let lvl = level.unwrap_or(zstd::DEFAULT_COMPRESSION_LEVEL);
+                let enc = zstd::stream::write::Encoder::new(counting, lvl)?;
+                CompressedInner::Zstd(enc)
+            }
+        };
+        Ok(Self {
+            inner,
+            raw_bytes: 0,
+        })
+    }
+
+    /// Uncompressed bytes passed into this writer.
+    #[inline]
+    pub fn raw_bytes_written(&self) -> u64 {
+        self.raw_bytes
+    }
+
+    /// Compressed bytes emitted to the underlying `BufWriter<File>` so far.
+    #[inline]
+    pub fn compressed_bytes_written(&self) -> u64 {
+        match &self.inner {
+            CompressedInner::Plain(cw) => cw.bytes_written(),
+            CompressedInner::Gzip(enc) => enc.get_ref().bytes_written(),
+            CompressedInner::Zstd(enc) => enc.get_ref().bytes_written(),
+        }
+    }
+
+    /// Finish any active compression frame/member and flush the underlying `BufWriter<File>`,
+    /// returning `(buf_writer, raw_bytes_written, compressed_bytes_written)`.
+    pub fn finish(self) -> std::io::Result<(BufWriter<File>, u64, u64)> {
+        let raw_bytes = self.raw_bytes;
+        let (mut bw, comp_bytes) = match self.inner {
+            CompressedInner::Plain(cw) => cw.into_inner(),
+            CompressedInner::Gzip(enc) => enc.finish()?.into_inner(),
+            CompressedInner::Zstd(enc) => enc.finish()?.into_inner(),
+        };
+        bw.flush()?;
+        Ok((bw, raw_bytes, comp_bytes))
+    }
+}
+
+impl Write for CompressedWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = match &mut self.inner {
+            CompressedInner::Plain(w) => w.write(buf)?,
+            CompressedInner::Gzip(w) => w.write(buf)?,
+            CompressedInner::Zstd(w) => w.write(buf)?,
+        };
+        self.raw_bytes += n as u64;
+        Ok(n)
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match &mut self.inner {
+            CompressedInner::Plain(w) => w.write_all(buf)?,
+            CompressedInner::Gzip(w) => w.write_all(buf)?,
+            CompressedInner::Zstd(w) => w.write_all(buf)?,
+        }
+        self.raw_bytes += buf.len() as u64;
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        match &mut self.inner {
+            CompressedInner::Plain(w) => w.flush(),
+            CompressedInner::Gzip(w) => w.flush(),
+            CompressedInner::Zstd(w) => w.flush(),
+        }
+    }
+}
 
 /// Metadata summary for one sub-message in a memory-mapped template GRIB file.
 #[derive(Debug, Clone)]
@@ -165,15 +425,17 @@ pub enum Grib1StreamJob<'a> {
     },
 }
 
-/// Persistent buffered GRIB file writer with optional atomic temp-file replacement
-/// in the target directory and single-pass [`JumpInfo`] capture.
+/// Persistent buffered GRIB file writer with optional transparent compression,
+/// atomic temp-file replacement in the target directory, and single-pass [`JumpInfo`] capture.
 pub struct GribStreamWriter {
     target_path: PathBuf,
     temp_path: Option<PathBuf>,
-    writer: Option<BufWriter<File>>,
+    writer: Option<CompressedWriter>,
+    compression: OutputCompression,
     append: bool,
     atomic: bool,
     bytes_written: u64,
+    compressed_bytes_written: u64,
     current_offset: u64,
     msg_count: usize,
     collect_jump_info: bool,
@@ -182,7 +444,7 @@ pub struct GribStreamWriter {
 }
 
 impl GribStreamWriter {
-    /// Open a streaming writer for `path`.
+    /// Open a streaming writer for `path` with no compression.
     ///
     /// When `append` is `false` and `atomic` is `true`, writes go to a hidden temporary file
     /// in the same directory and atomically replace `path` upon [`GribStreamWriter::close`].
@@ -192,6 +454,32 @@ impl GribStreamWriter {
         atomic: bool,
         collect_jump_info: bool,
     ) -> Result<Self, EncodeError> {
+        Self::open_with_compression(
+            path,
+            append,
+            atomic,
+            collect_jump_info,
+            OutputCompression::None,
+        )
+    }
+
+    /// Open a streaming writer for `path` with explicit [`OutputCompression`].
+    ///
+    /// Rejects `collect_jump_info=true` when `compression` is active because compressed stream
+    /// byte offsets are not GRIB message offsets.
+    pub fn open_with_compression(
+        path: impl AsRef<Path>,
+        append: bool,
+        atomic: bool,
+        collect_jump_info: bool,
+        compression: OutputCompression,
+    ) -> Result<Self, EncodeError> {
+        if collect_jump_info && compression.is_compressed() {
+            return Err(EncodeError::InvalidParameter {
+                msg: "collect_jump_info=True is not supported when output compression is active (compressed stream byte offsets are not GRIB message offsets)".to_string(),
+            });
+        }
+
         let target_path = path.as_ref().to_path_buf();
         let path_display = target_path.display().to_string();
 
@@ -234,20 +522,44 @@ impl GribStreamWriter {
             (f, None, off)
         };
 
-        let writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+        let buf_writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+        let writer = match CompressedWriter::new(buf_writer, compression) {
+            Ok(w) => w,
+            Err(source) => {
+                let err_path = temp_path
+                    .as_ref()
+                    .unwrap_or(&target_path)
+                    .display()
+                    .to_string();
+                if let Some(tp) = temp_path {
+                    let _ = fs::remove_file(tp);
+                }
+                return Err(EncodeError::Io {
+                    path: err_path,
+                    source,
+                });
+            }
+        };
         Ok(Self {
             target_path,
             temp_path,
             writer: Some(writer),
+            compression,
             append,
             atomic,
             bytes_written: 0,
+            compressed_bytes_written: 0,
             current_offset,
             msg_count: 0,
             collect_jump_info,
             jump_infos: Vec::new(),
             closed: false,
         })
+    }
+
+    #[inline]
+    pub fn compression(&self) -> OutputCompression {
+        self.compression
     }
 
     #[inline]
@@ -276,6 +588,20 @@ impl GribStreamWriter {
     }
 
     #[inline]
+    pub fn raw_bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    #[inline]
+    pub fn compressed_bytes_written(&self) -> u64 {
+        self.writer
+            .as_ref()
+            .map_or(self.compressed_bytes_written, |w| {
+                w.compressed_bytes_written()
+            })
+    }
+
+    #[inline]
     pub fn message_count(&self) -> usize {
         self.msg_count
     }
@@ -298,7 +624,7 @@ impl GribStreamWriter {
             .to_string()
     }
 
-    fn ensure_open_parts(&mut self) -> Result<(&mut BufWriter<File>, String), EncodeError> {
+    fn ensure_open_parts(&mut self) -> Result<(&mut CompressedWriter, String), EncodeError> {
         if self.closed || self.writer.is_none() {
             return Err(EncodeError::InvalidParameter {
                 msg: "I/O operation on closed GribWriter".to_string(),
@@ -315,11 +641,14 @@ impl GribStreamWriter {
         msg: &[u8],
         jump_info: Option<JumpInfo>,
     ) -> Result<usize, EncodeError> {
-        let (w, path_str) = self.ensure_open_parts()?;
-        w.write_all(msg).map_err(|source| EncodeError::Io {
-            path: path_str,
-            source,
-        })?;
+        let comp_b = {
+            let (w, path_str) = self.ensure_open_parts()?;
+            w.write_all(msg).map_err(|source| EncodeError::Io {
+                path: path_str,
+                source,
+            })?;
+            w.compressed_bytes_written()
+        };
         let msg_offset = self.current_offset;
         let msg_len = msg.len() as u64;
         if self.collect_jump_info {
@@ -332,6 +661,7 @@ impl GribStreamWriter {
         }
         self.current_offset += msg_len;
         self.bytes_written += msg_len;
+        self.compressed_bytes_written = comp_b;
         self.msg_count += 1;
         Ok(msg.len())
     }
@@ -372,6 +702,9 @@ impl GribStreamWriter {
         }
         self.current_offset += len_u64;
         self.bytes_written += len_u64;
+        if let Some(ref w) = self.writer {
+            self.compressed_bytes_written = w.compressed_bytes_written();
+        }
         Ok(raw.len())
     }
 
@@ -382,6 +715,26 @@ impl GribStreamWriter {
         wavefront_bytes: usize,
         bundle_submessages: bool,
     ) -> Result<usize, EncodeError> {
+        self.write_jobs_grib2_with_progress(
+            jobs,
+            wavefront_bytes,
+            bundle_submessages,
+            None::<&mut fn(usize, u64, u64) -> Result<(), EncodeError>>,
+        )
+    }
+
+    /// Encode GRIB2 `jobs` in bounded parallel Rayon wavefronts, invoking optional `on_progress`
+    /// `(messages_done, raw_bytes_written, compressed_bytes_written)` on the caller thread after each wavefront.
+    pub fn write_jobs_grib2_with_progress<F>(
+        &mut self,
+        jobs: &[EncodeJob<'_>],
+        wavefront_bytes: usize,
+        bundle_submessages: bool,
+        mut on_progress: Option<&mut F>,
+    ) -> Result<usize, EncodeError>
+    where
+        F: FnMut(usize, u64, u64) -> Result<(), EncodeError>,
+    {
         if jobs.is_empty() {
             let _ = self.ensure_open_parts()?;
             return Ok(0);
@@ -393,6 +746,7 @@ impl GribStreamWriter {
         };
         let base_offset = self.current_offset;
         let base_msg_idx = self.msg_count;
+        let base_raw_bytes = self.bytes_written;
         let collect_ji = self.collect_jump_info;
         let path_str = self.err_path();
 
@@ -421,6 +775,18 @@ impl GribStreamWriter {
                     }
                 }
             }
+            if let Some(cb) = on_progress.as_mut() {
+                let writer = self.writer.as_mut().expect("checked open");
+                writer.flush().map_err(|source| EncodeError::Io {
+                    path: path_str.clone(),
+                    source,
+                })?;
+                cb(
+                    base_msg_idx + 1,
+                    base_raw_bytes + w as u64,
+                    writer.compressed_bytes_written(),
+                )?;
+            }
             (w, jis)
         } else if collect_ji {
             let writer = self
@@ -429,13 +795,44 @@ impl GribStreamWriter {
                 .ok_or_else(|| EncodeError::InvalidParameter {
                     msg: "I/O operation on closed GribWriter".to_string(),
                 })?;
-            encode_and_write_grib2_wavefront_with_jump_info(
+            let (w, jis) = encode_and_write_grib2_wavefront_with_jump_info(
                 jobs,
                 writer,
                 wf,
                 base_offset,
                 &path_str,
-            )?
+            )?;
+            if let Some(cb) = on_progress.as_mut() {
+                cb(
+                    base_msg_idx + jobs.len(),
+                    base_raw_bytes + w as u64,
+                    writer.compressed_bytes_written(),
+                )?;
+            }
+            (w, jis)
+        } else if let Some(cb) = on_progress.as_mut() {
+            let writer = self
+                .writer
+                .as_mut()
+                .ok_or_else(|| EncodeError::InvalidParameter {
+                    msg: "I/O operation on closed GribWriter".to_string(),
+                })?;
+            let mut done_in_call = 0usize;
+            let w = encode_and_write_grib2_wavefront_with_progress(
+                jobs,
+                writer,
+                wf,
+                &path_str,
+                |wave_msgs, wr| {
+                    done_in_call += wave_msgs;
+                    cb(
+                        base_msg_idx + done_in_call,
+                        wr.raw_bytes_written(),
+                        wr.compressed_bytes_written(),
+                    )
+                },
+            )?;
+            (w, Vec::new())
         } else {
             let writer = self
                 .writer
@@ -455,6 +852,9 @@ impl GribStreamWriter {
         }
         self.current_offset += written as u64;
         self.bytes_written += written as u64;
+        if let Some(ref w) = self.writer {
+            self.compressed_bytes_written = w.compressed_bytes_written();
+        }
         self.msg_count += if bundle_submessages { 1 } else { jobs.len() };
         Ok(written)
     }
@@ -465,12 +865,30 @@ impl GribStreamWriter {
         jobs: &[Grib1StreamJob<'_>],
         chunk_size: usize,
     ) -> Result<usize, EncodeError> {
+        self.write_jobs_grib1_with_progress(
+            jobs,
+            chunk_size,
+            None::<&mut fn(usize, u64, u64) -> Result<(), EncodeError>>,
+        )
+    }
+
+    /// Encode GRIB1 `jobs` in parallel Rayon chunks, invoking optional `on_progress` after each chunk.
+    pub fn write_jobs_grib1_with_progress<F>(
+        &mut self,
+        jobs: &[Grib1StreamJob<'_>],
+        chunk_size: usize,
+        mut on_progress: Option<&mut F>,
+    ) -> Result<usize, EncodeError>
+    where
+        F: FnMut(usize, u64, u64) -> Result<(), EncodeError>,
+    {
         if jobs.is_empty() {
             let _ = self.ensure_open_parts()?;
             return Ok(0);
         }
         let csize = chunk_size.max(1);
         let path_str = self.err_path();
+        let base_msg_idx = self.msg_count;
         let (writer, _) = self.ensure_open_parts()?;
 
         let run_one = |job: &Grib1StreamJob<'_>| -> Result<Vec<u8>, EncodeError> {
@@ -498,6 +916,7 @@ impl GribStreamWriter {
         };
 
         let mut total = 0usize;
+        let mut done_in_call = 0usize;
         for chunk in jobs.chunks(csize) {
             let encoded: Vec<Vec<u8>> = if chunk.len() <= 1 {
                 chunk.iter().map(run_one).collect::<Result<Vec<_>, _>>()?
@@ -514,41 +933,65 @@ impl GribStreamWriter {
                 })?;
                 total += msg.len();
             }
+            done_in_call += chunk.len();
+            if let Some(cb) = on_progress.as_mut() {
+                writer.flush().map_err(|source| EncodeError::Io {
+                    path: path_str.clone(),
+                    source,
+                })?;
+                cb(
+                    base_msg_idx + done_in_call,
+                    writer.raw_bytes_written(),
+                    writer.compressed_bytes_written(),
+                )?;
+            }
         }
+        let comp_bytes = writer.compressed_bytes_written();
         self.current_offset += total as u64;
         self.bytes_written += total as u64;
+        self.compressed_bytes_written = comp_bytes;
         self.msg_count += jobs.len();
         Ok(total)
     }
 
     /// Flush buffered bytes to the underlying file handle.
     pub fn flush(&mut self) -> Result<(), EncodeError> {
-        let (w, path_str) = self.ensure_open_parts()?;
-        w.flush().map_err(|source| EncodeError::Io {
-            path: path_str,
-            source,
-        })
+        let comp_b = {
+            let (w, path_str) = self.ensure_open_parts()?;
+            w.flush().map_err(|source| EncodeError::Io {
+                path: path_str,
+                source,
+            })?;
+            w.compressed_bytes_written()
+        };
+        self.compressed_bytes_written = comp_b;
+        Ok(())
     }
 
-    /// Flush, close the underlying file handle, and perform atomic replacement if enabled.
+    /// Finish any compression stream, flush and close the underlying file handle,
+    /// and perform atomic replacement if enabled.
     pub fn close(&mut self) -> Result<(), EncodeError> {
         if self.closed {
             return Ok(());
         }
         let path_str = self.err_path();
-        if let Some(mut w) = self.writer.take() {
-            if let Err(source) = w.flush() {
-                drop(w);
-                if let Some(tp) = self.temp_path.take() {
-                    let _ = fs::remove_file(tp);
+        if let Some(w) = self.writer.take() {
+            match w.finish() {
+                Ok((_, raw_b, comp_b)) => {
+                    self.bytes_written = raw_b;
+                    self.compressed_bytes_written = comp_b;
                 }
-                self.closed = true;
-                return Err(EncodeError::Io {
-                    path: path_str,
-                    source,
-                });
+                Err(source) => {
+                    if let Some(tp) = self.temp_path.take() {
+                        let _ = fs::remove_file(tp);
+                    }
+                    self.closed = true;
+                    return Err(EncodeError::Io {
+                        path: path_str,
+                        source,
+                    });
+                }
             }
-            drop(w);
         }
         if let Some(tp) = self.temp_path.take() {
             if let Err(source) = fs::rename(&tp, &self.target_path) {

@@ -17,6 +17,7 @@ pub mod mars;
 pub mod nearest;
 pub mod pdt_ext;
 pub mod polytope;
+pub mod progress;
 pub mod projections;
 pub mod range_source;
 pub mod remote_index;

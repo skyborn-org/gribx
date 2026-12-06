@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyIOError, PyIndexError, PyValueError};
@@ -14,19 +15,21 @@ use gribx_core::encode::template::{TemplateOverrides, TemplatePacking};
 use gribx_core::encode::{
     encode_grib1_from_template, encode_grib1_message_with_packing,
     encode_grib2_message_with_jump_info, Grib1EncodeSpec, Grib1Packing, Grib1StreamJob,
-    Grib1TemplateOverrides, Grib1TemplatePacking, GribStreamWriter, TemplateFile,
-    DEFAULT_WRITE_WAVEFRONT_BYTES,
+    Grib1TemplateOverrides, Grib1TemplatePacking, GribStreamWriter, OutputCompression,
+    TemplateFile, DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
+use gribx_core::progress::{ProgressReporter, WriteProgress};
 use gribx_core::{
     EncodeError, EncodeJob, Grib2EncodeSpec, GridSpec, InputValues, JumpInfo, PackingSpec,
 };
 use gribx_registry::Registry;
 
 use super::{
-    encode_err_to_py, extract_bytes_slice, extract_input_values, ko_then_meta_item,
-    load_registry_with_opt_overlay, merge_pydicts, parse_grib1_encode_spec, parse_grib1_packing,
-    parse_grib1_template_overrides, parse_grib2_encode_spec, parse_packing_spec,
-    parse_template_overrides, PyJumpInfo, SendBytes, SendValues,
+    call_py_progress_detached, encode_err_to_py, extract_bytes_slice, extract_input_values,
+    ko_then_meta_item, load_registry_with_opt_overlay, merge_pydicts, parse_grib1_encode_spec,
+    parse_grib1_packing, parse_grib1_template_overrides, parse_grib2_encode_spec,
+    parse_packing_spec, parse_progress_arg, parse_template_overrides, write_progress_to_pydict,
+    PyJumpInfo, PyProgressArg, SendBytes, SendValues,
 };
 
 #[inline]
@@ -132,6 +135,9 @@ fn build_tpl_grib1_packing(
     edition=None,
     key_overrides=None,
     return_jump_info=false,
+    compression="auto",
+    compression_level=None,
+    progress=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn write_grib_from_template_file<'py>(
@@ -146,7 +152,18 @@ fn write_grib_from_template_file<'py>(
     edition: Option<u8>,
     key_overrides: Option<Bound<'py, PyDict>>,
     return_jump_info: bool,
+    compression: Option<&str>,
+    compression_level: Option<i32>,
+    progress: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    let out_comp = OutputCompression::resolve(compression, compression_level, &path)
+        .map_err(encode_err_to_py)?;
+    if return_jump_info && out_comp.is_compressed() {
+        return Err(PyValueError::new_err(
+            "return_jump_info=True is not supported when output compression is active (compressed stream byte offsets are not GRIB message offsets)",
+        ));
+    }
+    let progress_arg = parse_progress_arg(progress)?;
     if let Some(ed) = edition {
         if !matches!(ed, 1 | 2) {
             return Err(PyValueError::new_err(format!(
@@ -325,89 +342,151 @@ fn write_grib_from_template_file<'py>(
         }
     }
 
-    let (total_bytes, captured_jump_infos) = py
-        .detach(move || -> Result<(usize, Vec<JumpInfo>), EncodeError> {
-            let mut sw = GribStreamWriter::open(&path, append, false, return_jump_info)?;
-            let mut idx = 0usize;
-            while idx < jobs.len() {
-                match &jobs[idx] {
-                    PreparedTplJob::Grib2 { .. } => {
-                        let start = idx;
-                        while idx < jobs.len() && matches!(jobs[idx], PreparedTplJob::Grib2 { .. })
-                        {
-                            idx += 1;
-                        }
-                        let mut batch = Vec::with_capacity(idx - start);
-                        for j in &jobs[start..idx] {
-                            if let PreparedTplJob::Grib2 {
-                                var_idx,
-                                offset,
-                                len,
-                                entry_idx,
-                                overrides,
-                                packing,
-                            } = j
-                            {
-                                let (tpl_slice, tpl_sub_idx, _) = tpl_file
-                                    .submessage_slice(*entry_idx)
-                                    .expect("validated entry_idx");
-                                batch.push(EncodeJob::FromTemplateWithOptions {
-                                    template: tpl_slice,
-                                    values: unsafe {
-                                        slice_send_values(&var_values[*var_idx], *offset, *len)
-                                    },
-                                    overrides,
-                                    packing: *packing,
-                                    sub_index: tpl_sub_idx,
-                                });
-                            }
-                        }
-                        sw.write_jobs_grib2(
-                            &batch,
-                            DEFAULT_WRITE_WAVEFRONT_BYTES,
-                            bundle_submessages,
-                        )?;
+    let total_expected_msgs = if bundle_submessages {
+        usize::from(!jobs.is_empty())
+    } else {
+        jobs.len()
+    };
+    let mut cb_py_err: Option<PyErr> = None;
+    let res = py.detach(|| -> Result<(usize, Vec<JumpInfo>), EncodeError> {
+        let mut sw = GribStreamWriter::open_with_compression(
+            &path,
+            append,
+            !append,
+            return_jump_info,
+            out_comp,
+        )?;
+        let start_t = Instant::now();
+        let use_cb = !matches!(progress_arg, PyProgressArg::None);
+        let mut stderr_rep = matches!(progress_arg, PyProgressArg::Stderr)
+            .then(|| ProgressReporter::new("WRITE", out_comp.name(), Some(total_expected_msgs)));
+        let cb_ref = match &progress_arg {
+            PyProgressArg::Callback(cb) => Some(cb),
+            _ => None,
+        };
+        let mut on_wave = |done: usize, raw_b: u64, comp_b: u64| -> Result<(), EncodeError> {
+            if let Some(ref mut rep) = stderr_rep {
+                rep.update(done, raw_b, comp_b);
+            } else if let Some(cb) = cb_ref {
+                call_py_progress_detached(
+                    cb,
+                    WriteProgress {
+                        messages_done: done,
+                        messages_total: Some(total_expected_msgs),
+                        raw_bytes: raw_b,
+                        compressed_bytes: comp_b,
+                        elapsed_s: start_t.elapsed().as_secs_f64(),
+                        done: false,
+                    },
+                    &mut cb_py_err,
+                )
+                .map_err(|msg| EncodeError::InvalidParameter { msg })?;
+            }
+            Ok(())
+        };
+
+        let mut idx = 0usize;
+        while idx < jobs.len() {
+            match &jobs[idx] {
+                PreparedTplJob::Grib2 { .. } => {
+                    let start = idx;
+                    while idx < jobs.len() && matches!(jobs[idx], PreparedTplJob::Grib2 { .. }) {
+                        idx += 1;
                     }
-                    PreparedTplJob::Grib1 { .. } => {
-                        let start = idx;
-                        while idx < jobs.len() && matches!(jobs[idx], PreparedTplJob::Grib1 { .. })
+                    let mut batch = Vec::with_capacity(idx - start);
+                    for j in &jobs[start..idx] {
+                        if let PreparedTplJob::Grib2 {
+                            var_idx,
+                            offset,
+                            len,
+                            entry_idx,
+                            overrides,
+                            packing,
+                        } = j
                         {
-                            idx += 1;
-                        }
-                        let mut batch = Vec::with_capacity(idx - start);
-                        for j in &jobs[start..idx] {
-                            if let PreparedTplJob::Grib1 {
-                                var_idx,
-                                offset,
-                                len,
-                                entry_idx,
+                            let (tpl_slice, tpl_sub_idx, _) = tpl_file
+                                .submessage_slice(*entry_idx)
+                                .expect("validated entry_idx");
+                            batch.push(EncodeJob::FromTemplateWithOptions {
+                                template: tpl_slice,
+                                values: unsafe {
+                                    slice_send_values(&var_values[*var_idx], *offset, *len)
+                                },
                                 overrides,
-                                packing,
-                            } = j
-                            {
-                                let (tpl_slice, _, _) = tpl_file
-                                    .submessage_slice(*entry_idx)
-                                    .expect("validated entry_idx");
-                                batch.push(Grib1StreamJob::FromTemplate {
-                                    template: tpl_slice,
-                                    values: unsafe {
-                                        slice_send_values(&var_values[*var_idx], *offset, *len)
-                                    },
-                                    overrides,
-                                    packing: *packing,
-                                });
-                            }
+                                packing: *packing,
+                                sub_index: tpl_sub_idx,
+                            });
                         }
-                        sw.write_jobs_grib1(&batch, 64)?;
                     }
+                    sw.write_jobs_grib2_with_progress(
+                        &batch,
+                        DEFAULT_WRITE_WAVEFRONT_BYTES,
+                        bundle_submessages,
+                        use_cb.then_some(&mut on_wave),
+                    )?;
+                }
+                PreparedTplJob::Grib1 { .. } => {
+                    let start = idx;
+                    while idx < jobs.len() && matches!(jobs[idx], PreparedTplJob::Grib1 { .. }) {
+                        idx += 1;
+                    }
+                    let mut batch = Vec::with_capacity(idx - start);
+                    for j in &jobs[start..idx] {
+                        if let PreparedTplJob::Grib1 {
+                            var_idx,
+                            offset,
+                            len,
+                            entry_idx,
+                            overrides,
+                            packing,
+                        } = j
+                        {
+                            let (tpl_slice, _, _) = tpl_file
+                                .submessage_slice(*entry_idx)
+                                .expect("validated entry_idx");
+                            batch.push(Grib1StreamJob::FromTemplate {
+                                template: tpl_slice,
+                                values: unsafe {
+                                    slice_send_values(&var_values[*var_idx], *offset, *len)
+                                },
+                                overrides,
+                                packing: *packing,
+                            });
+                        }
+                    }
+                    sw.write_jobs_grib1_with_progress(&batch, 64, use_cb.then_some(&mut on_wave))?;
                 }
             }
-            let written = sw.bytes_written() as usize;
-            let jis = sw.jump_infos().to_vec();
-            sw.close()?;
-            Ok((written, jis))
-        })
-        .map_err(encode_err_to_py)?;
+        }
+        let written = sw.bytes_written() as usize;
+        let jis = sw.jump_infos().to_vec();
+        let msgs_done = sw.message_count();
+        sw.close()?;
+        let final_raw = sw.raw_bytes_written();
+        let final_comp = sw.compressed_bytes_written();
+        if let Some(ref mut rep) = stderr_rep {
+            rep.finish(msgs_done, final_raw, final_comp);
+        } else if let Some(cb) = cb_ref {
+            call_py_progress_detached(
+                cb,
+                WriteProgress {
+                    messages_done: msgs_done,
+                    messages_total: Some(total_expected_msgs),
+                    raw_bytes: final_raw,
+                    compressed_bytes: final_comp,
+                    elapsed_s: start_t.elapsed().as_secs_f64(),
+                    done: true,
+                },
+                &mut cb_py_err,
+            )
+            .map_err(|msg| EncodeError::InvalidParameter { msg })?;
+        }
+        Ok((written, jis))
+    });
+    if let Some(py_err) = cb_py_err {
+        return Err(py_err);
+    }
+    let (total_bytes, captured_jump_infos) = res.map_err(encode_err_to_py)?;
 
     drop(owners);
     if return_jump_info {
@@ -516,6 +595,10 @@ pub(crate) struct PyGribWriter {
     path: String,
     append: bool,
     atomic: bool,
+    compression: &'static str,
+    progress_stderr: Arc<Mutex<Option<ProgressReporter>>>,
+    progress_cb: Option<Py<PyAny>>,
+    start_time: Instant,
     template_file: Option<Arc<TemplateFile>>,
     template_bytes: Option<Arc<Vec<u8>>>,
     registry: Option<Arc<Registry>>,
@@ -569,6 +652,44 @@ impl PyGribWriter {
         }
     }
 
+    fn snapshot(&self) -> PyResult<(usize, u64, u64)> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyIOError::new_err("GribWriter mutex poisoned"))?;
+        Ok(guard.as_ref().map_or((0, 0, 0), |sw| {
+            (
+                sw.message_count(),
+                sw.raw_bytes_written(),
+                sw.compressed_bytes_written(),
+            )
+        }))
+    }
+
+    fn emit_cb_outside_detach(
+        &self,
+        py: Python<'_>,
+        messages_total: Option<usize>,
+        done: bool,
+    ) -> PyResult<()> {
+        if let Some(ref cb) = self.progress_cb {
+            let (msgs, raw_b, comp_b) = self.snapshot()?;
+            let d = write_progress_to_pydict(
+                py,
+                WriteProgress {
+                    messages_done: msgs,
+                    messages_total,
+                    raw_bytes: raw_b,
+                    compressed_bytes: comp_b,
+                    elapsed_s: self.start_time.elapsed().as_secs_f64(),
+                    done,
+                },
+            )?;
+            cb.call1(py, (d,))?;
+        }
+        Ok(())
+    }
+
     fn with_open_writer<F, R>(&self, py: Python<'_>, f: F) -> PyResult<R>
     where
         F: FnOnce(&mut GribStreamWriter) -> Result<R, EncodeError> + Send,
@@ -601,7 +722,11 @@ impl PyGribWriter {
         template_bytes=None,
         definitions_path=None,
         collect_jump_info=false,
+        compression="auto",
+        compression_level=None,
+        progress=None,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         path: PathBuf,
@@ -611,7 +736,26 @@ impl PyGribWriter {
         template_bytes: Option<Vec<u8>>,
         definitions_path: Option<Vec<String>>,
         collect_jump_info: bool,
+        compression: Option<&str>,
+        compression_level: Option<i32>,
+        progress: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let out_comp = OutputCompression::resolve(compression, compression_level, &path)
+            .map_err(encode_err_to_py)?;
+        if collect_jump_info && out_comp.is_compressed() {
+            return Err(PyValueError::new_err(
+                "collect_jump_info=True is not supported when output compression is active (compressed stream byte offsets are not GRIB message offsets)",
+            ));
+        }
+        let progress_arg = parse_progress_arg(progress)?;
+        let (progress_stderr, progress_cb) = match progress_arg {
+            PyProgressArg::None => (None, None),
+            PyProgressArg::Stderr => (
+                Some(ProgressReporter::new("WRITE", out_comp.name(), None)),
+                None,
+            ),
+            PyProgressArg::Callback(cb) => (None, Some(cb)),
+        };
         let overlay_reg = load_registry_with_opt_overlay(definitions_path)?.map(Arc::new);
         let tpl_file = if let Some(tp) = template_path {
             let reg_clone = overlay_reg.clone();
@@ -626,17 +770,32 @@ impl PyGribWriter {
             None
         };
         let path_str = path.display().to_string();
-        let sw = GribStreamWriter::open(&path, append, atomic, collect_jump_info)
-            .map_err(encode_err_to_py)?;
+        let sw = GribStreamWriter::open_with_compression(
+            &path,
+            append,
+            atomic,
+            collect_jump_info,
+            out_comp,
+        )
+        .map_err(encode_err_to_py)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(Some(sw))),
             path: path_str,
             append,
             atomic,
+            compression: out_comp.name(),
+            progress_stderr: Arc::new(Mutex::new(progress_stderr)),
+            progress_cb,
+            start_time: Instant::now(),
             template_file: tpl_file,
             template_bytes: template_bytes.map(Arc::new),
             registry: overlay_reg,
         })
+    }
+
+    #[getter]
+    fn compression(&self) -> &str {
+        self.compression
     }
 
     #[getter]
@@ -670,6 +829,24 @@ impl PyGribWriter {
             .lock()
             .map_err(|_| PyIOError::new_err("GribWriter mutex poisoned"))?;
         Ok(guard.as_ref().map_or(0, |sw| sw.bytes_written()))
+    }
+
+    #[getter]
+    fn raw_bytes_written(&self) -> PyResult<u64> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyIOError::new_err("GribWriter mutex poisoned"))?;
+        Ok(guard.as_ref().map_or(0, |sw| sw.raw_bytes_written()))
+    }
+
+    #[getter]
+    fn compressed_bytes_written(&self) -> PyResult<u64> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| PyIOError::new_err("GribWriter mutex poisoned"))?;
+        Ok(guard.as_ref().map_or(0, |sw| sw.compressed_bytes_written()))
     }
 
     #[getter]
@@ -983,6 +1160,7 @@ impl PyGribWriter {
         };
 
         let inner_arc = Arc::clone(&self.inner);
+        let prog_arc = Arc::clone(&self.progress_stderr);
         let written = py
             .detach(move || -> Result<usize, EncodeError> {
                 let mut guard = inner_arc.lock().map_err(|_| EncodeError::EncodingFailed {
@@ -1086,11 +1264,22 @@ impl PyGribWriter {
                         )
                     }
                 };
-                sw.write_encoded_message(&bytes, ji_opt)
+                let w = sw.write_encoded_message(&bytes, ji_opt)?;
+                if let Ok(mut pg) = prog_arc.lock() {
+                    if let Some(ref mut rep) = *pg {
+                        rep.update(
+                            sw.message_count(),
+                            sw.raw_bytes_written(),
+                            sw.compressed_bytes_written(),
+                        );
+                    }
+                }
+                Ok(w)
             })
             .map_err(encode_err_to_py)?;
 
         drop(owners);
+        self.emit_cb_outside_detach(py, None, false)?;
         Ok(written)
     }
 
@@ -1361,144 +1550,179 @@ impl PyGribWriter {
 
         let tpl_file_opt = eff_tpl_file;
         let inner_arc = Arc::clone(&self.inner);
-        let written = py
-            .detach(move || -> Result<usize, EncodeError> {
-                let mut guard = inner_arc.lock().map_err(|_| EncodeError::EncodingFailed {
-                    msg: "GribWriter mutex poisoned".to_string(),
+        let prog_arc = Arc::clone(&self.progress_stderr);
+        let cb_opt = self.progress_cb.as_ref().map(|c| c.clone_ref(py));
+        let start_t = self.start_time;
+        let mut cb_py_err: Option<PyErr> = None;
+        let res = py.detach(|| -> Result<usize, EncodeError> {
+            let mut guard = inner_arc.lock().map_err(|_| EncodeError::EncodingFailed {
+                msg: "GribWriter mutex poisoned".to_string(),
+            })?;
+            let sw = guard
+                .as_mut()
+                .ok_or_else(|| EncodeError::InvalidParameter {
+                    msg: "I/O operation on closed GribWriter".to_string(),
                 })?;
-                let sw = guard
-                    .as_mut()
-                    .ok_or_else(|| EncodeError::InvalidParameter {
-                        msg: "I/O operation on closed GribWriter".to_string(),
-                    })?;
-                if jobs.is_empty() {
-                    return Ok(0);
+            if jobs.is_empty() {
+                return Ok(0);
+            }
+            let mut prog_guard = prog_arc.lock().map_err(|_| EncodeError::EncodingFailed {
+                msg: "GribWriter progress mutex poisoned".to_string(),
+            })?;
+            let has_prog = prog_guard.is_some() || cb_opt.is_some();
+            let mut on_wave = |done: usize, raw_b: u64, comp_b: u64| -> Result<(), EncodeError> {
+                if let Some(ref mut rep) = *prog_guard {
+                    rep.update(done, raw_b, comp_b);
+                } else if let Some(ref cb) = cb_opt {
+                    call_py_progress_detached(
+                        cb,
+                        WriteProgress {
+                            messages_done: done,
+                            messages_total: None,
+                            raw_bytes: raw_b,
+                            compressed_bytes: comp_b,
+                            elapsed_s: start_t.elapsed().as_secs_f64(),
+                            done: false,
+                        },
+                        &mut cb_py_err,
+                    )
+                    .map_err(|msg| EncodeError::InvalidParameter { msg })?;
                 }
+                Ok(())
+            };
 
-                let mut total = 0usize;
-                let mut idx = 0usize;
-                while idx < jobs.len() {
-                    let is_g2 = matches!(
+            let mut total = 0usize;
+            let mut idx = 0usize;
+            while idx < jobs.len() {
+                let is_g2 = matches!(
+                    jobs[idx],
+                    OwnedWriterBatchJob::Grib2Spec { .. }
+                        | OwnedWriterBatchJob::Grib2TemplateBytes { .. }
+                        | OwnedWriterBatchJob::Grib2TemplateFile { .. }
+                );
+                let start = idx;
+                while idx < jobs.len()
+                    && matches!(
                         jobs[idx],
                         OwnedWriterBatchJob::Grib2Spec { .. }
                             | OwnedWriterBatchJob::Grib2TemplateBytes { .. }
                             | OwnedWriterBatchJob::Grib2TemplateFile { .. }
-                    );
-                    let start = idx;
-                    while idx < jobs.len()
-                        && matches!(
-                            jobs[idx],
-                            OwnedWriterBatchJob::Grib2Spec { .. }
-                                | OwnedWriterBatchJob::Grib2TemplateBytes { .. }
-                                | OwnedWriterBatchJob::Grib2TemplateFile { .. }
-                        ) == is_g2
-                    {
-                        idx += 1;
-                    }
-                    if is_g2 {
-                        let mut g2_jobs = Vec::with_capacity(idx - start);
-                        for j in &jobs[start..idx] {
-                            match j {
-                                OwnedWriterBatchJob::Grib2Spec {
-                                    values,
-                                    spec,
-                                    packing,
-                                } => g2_jobs.push(EncodeJob::FromSpec {
-                                    values: unsafe { values.as_input_values() },
-                                    spec,
-                                    packing: *packing,
-                                }),
-                                OwnedWriterBatchJob::Grib2TemplateBytes {
-                                    template,
-                                    values,
-                                    overrides,
-                                    packing,
-                                    sub_index,
-                                } => g2_jobs.push(EncodeJob::FromTemplateWithOptions {
-                                    template: unsafe { template.as_slice() },
-                                    values: unsafe { values.as_input_values() },
-                                    overrides,
-                                    packing: *packing,
-                                    sub_index: *sub_index,
-                                }),
-                                OwnedWriterBatchJob::Grib2TemplateFile {
-                                    entry_idx,
-                                    values,
-                                    overrides,
-                                    packing,
-                                } => {
-                                    let tf = tpl_file_opt.as_ref().expect("template_file present");
-                                    let (tpl_slice, sub_idx, _) =
-                                        tf.submessage_slice(*entry_idx).expect("valid entry");
-                                    g2_jobs.push(EncodeJob::FromTemplateWithOptions {
-                                        template: tpl_slice,
-                                        values: unsafe { values.as_input_values() },
-                                        overrides,
-                                        packing: *packing,
-                                        sub_index: sub_idx,
-                                    });
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                        total += sw.write_jobs_grib2(
-                            &g2_jobs,
-                            DEFAULT_WRITE_WAVEFRONT_BYTES,
-                            bundle_submessages,
-                        )?;
-                    } else {
-                        let mut g1_jobs = Vec::with_capacity(idx - start);
-                        for j in &jobs[start..idx] {
-                            match j {
-                                OwnedWriterBatchJob::Grib1Spec {
-                                    values,
-                                    spec,
-                                    packing,
-                                    bits_per_value,
-                                    decimal_scale_factor,
-                                } => g1_jobs.push(Grib1StreamJob::FromSpec {
-                                    values: unsafe { values.as_input_values() },
-                                    spec,
-                                    packing: *packing,
-                                    bits_per_value: *bits_per_value,
-                                    decimal_scale_factor: *decimal_scale_factor,
-                                }),
-                                OwnedWriterBatchJob::Grib1TemplateBytes {
-                                    template,
-                                    values,
-                                    overrides,
-                                    packing,
-                                } => g1_jobs.push(Grib1StreamJob::FromTemplate {
-                                    template: unsafe { template.as_slice() },
-                                    values: unsafe { values.as_input_values() },
-                                    overrides,
-                                    packing: *packing,
-                                }),
-                                OwnedWriterBatchJob::Grib1TemplateFile {
-                                    entry_idx,
-                                    values,
-                                    overrides,
-                                    packing,
-                                } => {
-                                    let tf = tpl_file_opt.as_ref().expect("template_file present");
-                                    let (tpl_slice, _, _) =
-                                        tf.submessage_slice(*entry_idx).expect("valid entry");
-                                    g1_jobs.push(Grib1StreamJob::FromTemplate {
-                                        template: tpl_slice,
-                                        values: unsafe { values.as_input_values() },
-                                        overrides,
-                                        packing: *packing,
-                                    });
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                        total += sw.write_jobs_grib1(&g1_jobs, 64)?;
-                    }
+                    ) == is_g2
+                {
+                    idx += 1;
                 }
-                Ok(total)
-            })
-            .map_err(encode_err_to_py)?;
+                if is_g2 {
+                    let mut g2_jobs = Vec::with_capacity(idx - start);
+                    for j in &jobs[start..idx] {
+                        match j {
+                            OwnedWriterBatchJob::Grib2Spec {
+                                values,
+                                spec,
+                                packing,
+                            } => g2_jobs.push(EncodeJob::FromSpec {
+                                values: unsafe { values.as_input_values() },
+                                spec,
+                                packing: *packing,
+                            }),
+                            OwnedWriterBatchJob::Grib2TemplateBytes {
+                                template,
+                                values,
+                                overrides,
+                                packing,
+                                sub_index,
+                            } => g2_jobs.push(EncodeJob::FromTemplateWithOptions {
+                                template: unsafe { template.as_slice() },
+                                values: unsafe { values.as_input_values() },
+                                overrides,
+                                packing: *packing,
+                                sub_index: *sub_index,
+                            }),
+                            OwnedWriterBatchJob::Grib2TemplateFile {
+                                entry_idx,
+                                values,
+                                overrides,
+                                packing,
+                            } => {
+                                let tf = tpl_file_opt.as_ref().expect("template_file present");
+                                let (tpl_slice, sub_idx, _) =
+                                    tf.submessage_slice(*entry_idx).expect("valid entry");
+                                g2_jobs.push(EncodeJob::FromTemplateWithOptions {
+                                    template: tpl_slice,
+                                    values: unsafe { values.as_input_values() },
+                                    overrides,
+                                    packing: *packing,
+                                    sub_index: sub_idx,
+                                });
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    total += sw.write_jobs_grib2_with_progress(
+                        &g2_jobs,
+                        DEFAULT_WRITE_WAVEFRONT_BYTES,
+                        bundle_submessages,
+                        has_prog.then_some(&mut on_wave),
+                    )?;
+                } else {
+                    let mut g1_jobs = Vec::with_capacity(idx - start);
+                    for j in &jobs[start..idx] {
+                        match j {
+                            OwnedWriterBatchJob::Grib1Spec {
+                                values,
+                                spec,
+                                packing,
+                                bits_per_value,
+                                decimal_scale_factor,
+                            } => g1_jobs.push(Grib1StreamJob::FromSpec {
+                                values: unsafe { values.as_input_values() },
+                                spec,
+                                packing: *packing,
+                                bits_per_value: *bits_per_value,
+                                decimal_scale_factor: *decimal_scale_factor,
+                            }),
+                            OwnedWriterBatchJob::Grib1TemplateBytes {
+                                template,
+                                values,
+                                overrides,
+                                packing,
+                            } => g1_jobs.push(Grib1StreamJob::FromTemplate {
+                                template: unsafe { template.as_slice() },
+                                values: unsafe { values.as_input_values() },
+                                overrides,
+                                packing: *packing,
+                            }),
+                            OwnedWriterBatchJob::Grib1TemplateFile {
+                                entry_idx,
+                                values,
+                                overrides,
+                                packing,
+                            } => {
+                                let tf = tpl_file_opt.as_ref().expect("template_file present");
+                                let (tpl_slice, _, _) =
+                                    tf.submessage_slice(*entry_idx).expect("valid entry");
+                                g1_jobs.push(Grib1StreamJob::FromTemplate {
+                                    template: tpl_slice,
+                                    values: unsafe { values.as_input_values() },
+                                    overrides,
+                                    packing: *packing,
+                                });
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    total += sw.write_jobs_grib1_with_progress(
+                        &g1_jobs,
+                        64,
+                        has_prog.then_some(&mut on_wave),
+                    )?;
+                }
+            }
+            Ok(total)
+        });
+        if let Some(py_err) = cb_py_err {
+            return Err(py_err);
+        }
+        let written = res.map_err(encode_err_to_py)?;
 
         drop(owners);
         Ok(written)
@@ -1841,166 +2065,194 @@ impl PyGribWriter {
 
         let self_tb = self.template_bytes.clone();
         let inner_arc = Arc::clone(&self.inner);
-        let written = py
-            .detach(move || -> Result<usize, EncodeError> {
-                let mut guard = inner_arc.lock().map_err(|_| EncodeError::EncodingFailed {
-                    msg: "GribWriter mutex poisoned".to_string(),
+        let prog_arc = Arc::clone(&self.progress_stderr);
+        let cb_opt = self.progress_cb.as_ref().map(|c| c.clone_ref(py));
+        let start_t = self.start_time;
+        let mut cb_py_err: Option<PyErr> = None;
+        let res = py.detach(|| -> Result<usize, EncodeError> {
+            let mut guard = inner_arc.lock().map_err(|_| EncodeError::EncodingFailed {
+                msg: "GribWriter mutex poisoned".to_string(),
+            })?;
+            let sw = guard
+                .as_mut()
+                .ok_or_else(|| EncodeError::InvalidParameter {
+                    msg: "I/O operation on closed GribWriter".to_string(),
                 })?;
-                let sw = guard
-                    .as_mut()
-                    .ok_or_else(|| EncodeError::InvalidParameter {
-                        msg: "I/O operation on closed GribWriter".to_string(),
-                    })?;
-                let mut total = 0usize;
-                let mut idx = 0usize;
-                while idx < jobs.len() {
-                    let is_g2 = matches!(
+            let mut prog_guard = prog_arc.lock().map_err(|_| EncodeError::EncodingFailed {
+                msg: "GribWriter progress mutex poisoned".to_string(),
+            })?;
+            let has_prog = prog_guard.is_some() || cb_opt.is_some();
+            let mut on_wave = |done: usize, raw_b: u64, comp_b: u64| -> Result<(), EncodeError> {
+                if let Some(ref mut rep) = *prog_guard {
+                    rep.update(done, raw_b, comp_b);
+                } else if let Some(ref cb) = cb_opt {
+                    call_py_progress_detached(
+                        cb,
+                        WriteProgress {
+                            messages_done: done,
+                            messages_total: None,
+                            raw_bytes: raw_b,
+                            compressed_bytes: comp_b,
+                            elapsed_s: start_t.elapsed().as_secs_f64(),
+                            done: false,
+                        },
+                        &mut cb_py_err,
+                    )
+                    .map_err(|msg| EncodeError::InvalidParameter { msg })?;
+                }
+                Ok(())
+            };
+
+            let mut total = 0usize;
+            let mut idx = 0usize;
+            while idx < jobs.len() {
+                let is_g2 = matches!(
+                    jobs[idx],
+                    OwnedContigJob::Grib2Spec { .. }
+                        | OwnedContigJob::Grib2TemplateBytes { .. }
+                        | OwnedContigJob::Grib2TemplateFile { .. }
+                );
+                let start = idx;
+                while idx < jobs.len()
+                    && matches!(
                         jobs[idx],
                         OwnedContigJob::Grib2Spec { .. }
                             | OwnedContigJob::Grib2TemplateBytes { .. }
                             | OwnedContigJob::Grib2TemplateFile { .. }
-                    );
-                    let start = idx;
-                    while idx < jobs.len()
-                        && matches!(
-                            jobs[idx],
-                            OwnedContigJob::Grib2Spec { .. }
-                                | OwnedContigJob::Grib2TemplateBytes { .. }
-                                | OwnedContigJob::Grib2TemplateFile { .. }
-                        ) == is_g2
-                    {
-                        idx += 1;
-                    }
-                    if is_g2 {
-                        let mut g2_jobs = Vec::with_capacity(idx - start);
-                        for j in &jobs[start..idx] {
-                            match j {
-                                OwnedContigJob::Grib2Spec {
-                                    offset,
-                                    len,
-                                    spec,
-                                    packing,
-                                } => g2_jobs.push(EncodeJob::FromSpec {
-                                    values: unsafe { slice_send_values(&send_vals, *offset, *len) },
-                                    spec,
-                                    packing: *packing,
-                                }),
-                                OwnedContigJob::Grib2TemplateBytes {
-                                    offset,
-                                    len,
-                                    overrides,
-                                    packing,
-                                    sub_index,
-                                } => {
-                                    let tpl_slice = if let Some(ref cb) = call_tpl_bytes {
-                                        unsafe { cb.as_slice() }
-                                    } else {
-                                        self_tb.as_ref().expect("template_bytes").as_slice()
-                                    };
-                                    g2_jobs.push(EncodeJob::FromTemplateWithOptions {
-                                        template: tpl_slice,
-                                        values: unsafe {
-                                            slice_send_values(&send_vals, *offset, *len)
-                                        },
-                                        overrides,
-                                        packing: *packing,
-                                        sub_index: *sub_index,
-                                    });
-                                }
-                                OwnedContigJob::Grib2TemplateFile {
-                                    offset,
-                                    len,
-                                    entry_idx,
-                                    overrides,
-                                    packing,
-                                } => {
-                                    let tf = eff_tpl_file.as_ref().expect("tpl_file");
-                                    let (tpl_slice, sub_idx, _) =
-                                        tf.submessage_slice(*entry_idx).expect("valid entry");
-                                    g2_jobs.push(EncodeJob::FromTemplateWithOptions {
-                                        template: tpl_slice,
-                                        values: unsafe {
-                                            slice_send_values(&send_vals, *offset, *len)
-                                        },
-                                        overrides,
-                                        packing: *packing,
-                                        sub_index: sub_idx,
-                                    });
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                        total += sw.write_jobs_grib2(
-                            &g2_jobs,
-                            DEFAULT_WRITE_WAVEFRONT_BYTES,
-                            bundle_submessages,
-                        )?;
-                    } else {
-                        let mut g1_jobs = Vec::with_capacity(idx - start);
-                        for j in &jobs[start..idx] {
-                            match j {
-                                OwnedContigJob::Grib1Spec {
-                                    offset,
-                                    len,
-                                    spec,
-                                    packing,
-                                    bits_per_value,
-                                    decimal_scale_factor,
-                                } => g1_jobs.push(Grib1StreamJob::FromSpec {
-                                    values: unsafe { slice_send_values(&send_vals, *offset, *len) },
-                                    spec,
-                                    packing: *packing,
-                                    bits_per_value: *bits_per_value,
-                                    decimal_scale_factor: *decimal_scale_factor,
-                                }),
-                                OwnedContigJob::Grib1TemplateBytes {
-                                    offset,
-                                    len,
-                                    overrides,
-                                    packing,
-                                } => {
-                                    let tpl_slice = if let Some(ref cb) = call_tpl_bytes {
-                                        unsafe { cb.as_slice() }
-                                    } else {
-                                        self_tb.as_ref().expect("template_bytes").as_slice()
-                                    };
-                                    g1_jobs.push(Grib1StreamJob::FromTemplate {
-                                        template: tpl_slice,
-                                        values: unsafe {
-                                            slice_send_values(&send_vals, *offset, *len)
-                                        },
-                                        overrides,
-                                        packing: *packing,
-                                    });
-                                }
-                                OwnedContigJob::Grib1TemplateFile {
-                                    offset,
-                                    len,
-                                    entry_idx,
-                                    overrides,
-                                    packing,
-                                } => {
-                                    let tf = eff_tpl_file.as_ref().expect("tpl_file");
-                                    let (tpl_slice, _, _) =
-                                        tf.submessage_slice(*entry_idx).expect("valid entry");
-                                    g1_jobs.push(Grib1StreamJob::FromTemplate {
-                                        template: tpl_slice,
-                                        values: unsafe {
-                                            slice_send_values(&send_vals, *offset, *len)
-                                        },
-                                        overrides,
-                                        packing: *packing,
-                                    });
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                        total += sw.write_jobs_grib1(&g1_jobs, 64)?;
-                    }
+                    ) == is_g2
+                {
+                    idx += 1;
                 }
-                Ok(total)
-            })
-            .map_err(encode_err_to_py)?;
+                if is_g2 {
+                    let mut g2_jobs = Vec::with_capacity(idx - start);
+                    for j in &jobs[start..idx] {
+                        match j {
+                            OwnedContigJob::Grib2Spec {
+                                offset,
+                                len,
+                                spec,
+                                packing,
+                            } => g2_jobs.push(EncodeJob::FromSpec {
+                                values: unsafe { slice_send_values(&send_vals, *offset, *len) },
+                                spec,
+                                packing: *packing,
+                            }),
+                            OwnedContigJob::Grib2TemplateBytes {
+                                offset,
+                                len,
+                                overrides,
+                                packing,
+                                sub_index,
+                            } => {
+                                let tpl_slice = if let Some(ref cb) = call_tpl_bytes {
+                                    unsafe { cb.as_slice() }
+                                } else {
+                                    self_tb.as_ref().expect("template_bytes").as_slice()
+                                };
+                                g2_jobs.push(EncodeJob::FromTemplateWithOptions {
+                                    template: tpl_slice,
+                                    values: unsafe { slice_send_values(&send_vals, *offset, *len) },
+                                    overrides,
+                                    packing: *packing,
+                                    sub_index: *sub_index,
+                                });
+                            }
+                            OwnedContigJob::Grib2TemplateFile {
+                                offset,
+                                len,
+                                entry_idx,
+                                overrides,
+                                packing,
+                            } => {
+                                let tf = eff_tpl_file.as_ref().expect("tpl_file");
+                                let (tpl_slice, sub_idx, _) =
+                                    tf.submessage_slice(*entry_idx).expect("valid entry");
+                                g2_jobs.push(EncodeJob::FromTemplateWithOptions {
+                                    template: tpl_slice,
+                                    values: unsafe { slice_send_values(&send_vals, *offset, *len) },
+                                    overrides,
+                                    packing: *packing,
+                                    sub_index: sub_idx,
+                                });
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    total += sw.write_jobs_grib2_with_progress(
+                        &g2_jobs,
+                        DEFAULT_WRITE_WAVEFRONT_BYTES,
+                        bundle_submessages,
+                        has_prog.then_some(&mut on_wave),
+                    )?;
+                } else {
+                    let mut g1_jobs = Vec::with_capacity(idx - start);
+                    for j in &jobs[start..idx] {
+                        match j {
+                            OwnedContigJob::Grib1Spec {
+                                offset,
+                                len,
+                                spec,
+                                packing,
+                                bits_per_value,
+                                decimal_scale_factor,
+                            } => g1_jobs.push(Grib1StreamJob::FromSpec {
+                                values: unsafe { slice_send_values(&send_vals, *offset, *len) },
+                                spec,
+                                packing: *packing,
+                                bits_per_value: *bits_per_value,
+                                decimal_scale_factor: *decimal_scale_factor,
+                            }),
+                            OwnedContigJob::Grib1TemplateBytes {
+                                offset,
+                                len,
+                                overrides,
+                                packing,
+                            } => {
+                                let tpl_slice = if let Some(ref cb) = call_tpl_bytes {
+                                    unsafe { cb.as_slice() }
+                                } else {
+                                    self_tb.as_ref().expect("template_bytes").as_slice()
+                                };
+                                g1_jobs.push(Grib1StreamJob::FromTemplate {
+                                    template: tpl_slice,
+                                    values: unsafe { slice_send_values(&send_vals, *offset, *len) },
+                                    overrides,
+                                    packing: *packing,
+                                });
+                            }
+                            OwnedContigJob::Grib1TemplateFile {
+                                offset,
+                                len,
+                                entry_idx,
+                                overrides,
+                                packing,
+                            } => {
+                                let tf = eff_tpl_file.as_ref().expect("tpl_file");
+                                let (tpl_slice, _, _) =
+                                    tf.submessage_slice(*entry_idx).expect("valid entry");
+                                g1_jobs.push(Grib1StreamJob::FromTemplate {
+                                    template: tpl_slice,
+                                    values: unsafe { slice_send_values(&send_vals, *offset, *len) },
+                                    overrides,
+                                    packing: *packing,
+                                });
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    total += sw.write_jobs_grib1_with_progress(
+                        &g1_jobs,
+                        64,
+                        has_prog.then_some(&mut on_wave),
+                    )?;
+                }
+            }
+            Ok(total)
+        });
+        if let Some(py_err) = cb_py_err {
+            return Err(py_err);
+        }
+        let written = res.map_err(encode_err_to_py)?;
 
         drop(owners);
         Ok(written)
@@ -2013,10 +2265,22 @@ impl PyGribWriter {
     ) -> PyResult<usize> {
         let mut owners: Vec<Py<PyAny>> = Vec::with_capacity(1);
         let send_bytes = extract_bytes_like(py, raw_bytes, &mut owners)?;
+        let prog_arc = Arc::clone(&self.progress_stderr);
         let written = self.with_open_writer(py, |sw| {
-            sw.write_raw_bytes(unsafe { send_bytes.as_slice() })
+            let w = sw.write_raw_bytes(unsafe { send_bytes.as_slice() })?;
+            if let Ok(mut pg) = prog_arc.lock() {
+                if let Some(ref mut rep) = *pg {
+                    rep.update(
+                        sw.message_count(),
+                        sw.raw_bytes_written(),
+                        sw.compressed_bytes_written(),
+                    );
+                }
+            }
+            Ok(w)
         })?;
         drop(owners);
+        self.emit_cb_outside_detach(py, None, false)?;
         Ok(written)
     }
 
@@ -2026,25 +2290,49 @@ impl PyGribWriter {
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let arc = Arc::clone(&self.inner);
-        py.detach(move || -> Result<(), EncodeError> {
-            let mut guard = arc.lock().map_err(|_| EncodeError::EncodingFailed {
-                msg: "GribWriter mutex poisoned".to_string(),
-            })?;
-            if let Some(ref mut sw) = *guard {
-                sw.close()?;
-            }
-            Ok(())
-        })
-        .map_err(encode_err_to_py)
+        let prog_arc = Arc::clone(&self.progress_stderr);
+        let did_close = py
+            .detach(move || -> Result<bool, EncodeError> {
+                let mut guard = arc.lock().map_err(|_| EncodeError::EncodingFailed {
+                    msg: "GribWriter mutex poisoned".to_string(),
+                })?;
+                if let Some(ref mut sw) = *guard {
+                    if sw.is_closed() {
+                        return Ok(false);
+                    }
+                    sw.close()?;
+                    if let Ok(mut pg) = prog_arc.lock() {
+                        if let Some(ref mut rep) = *pg {
+                            rep.finish(
+                                sw.message_count(),
+                                sw.raw_bytes_written(),
+                                sw.compressed_bytes_written(),
+                            );
+                        }
+                    }
+                    return Ok(true);
+                }
+                Ok(false)
+            })
+            .map_err(encode_err_to_py)?;
+        if did_close {
+            let (msgs, _, _) = self.snapshot()?;
+            self.emit_cb_outside_detach(py, Some(msgs), true)?;
+        }
+        Ok(())
     }
 
     fn abort(&self, py: Python<'_>) -> PyResult<()> {
         let arc = Arc::clone(&self.inner);
+        let prog_arc = Arc::clone(&self.progress_stderr);
         py.detach(move || {
             if let Ok(mut guard) = arc.lock() {
                 if let Some(ref mut sw) = *guard {
                     sw.abort();
                 }
+            }
+            if let Ok(mut pg) = prog_arc.lock() {
+                let _ = pg.take();
             }
         });
         Ok(())
