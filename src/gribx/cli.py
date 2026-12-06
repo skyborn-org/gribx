@@ -1148,6 +1148,23 @@ def _cmd_catalog_query(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_info(args: argparse.Namespace) -> int:
+    from .info import format_info_summary, info_grib
+
+    summary = info_grib(
+        args.path,
+        where=_normalize_where_clauses(args.where),
+        prefer_local=args.prefer_local,
+        definitions_path=args.definitions_path,
+        skip_corrupted=args.skip_corrupted,
+    )
+    if args.json:
+        _emit_output(json.dumps(summary, indent=2), args.output)
+    else:
+        _emit_output(format_info_summary(summary), args.output)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gribx",
@@ -1393,6 +1410,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_cat_q.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_cat_q.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
     p_cat_q.set_defaults(func=_cmd_catalog_query)
+
+    # info
+    p_info = sub.add_parser(
+        "info",
+        help="Print ncdump -h / cdo sinfon-style summary of a GRIB file or archive.",
+    )
+    p_info.add_argument("path", help="Input GRIB file or archive path.")
+    p_info.add_argument("-w", "--where", action="append", default=[], help="Filter expression.")
+    p_info.add_argument("--prefer-local", action="store_true", help="Prefer local ecCodes concepts.")
+    p_info.add_argument(
+        "--definitions-path",
+        action="append",
+        default=None,
+        help="Optional ecCodes definitions overlay directory (repeatable).",
+    )
+    p_info.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
+    p_info.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
+    p_info.add_argument("--json", action="store_true", help="Emit JSON summary.")
+    p_info.set_defaults(func=_cmd_info)
 
     return parser
 
