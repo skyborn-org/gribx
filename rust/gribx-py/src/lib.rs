@@ -22,6 +22,7 @@ use pyo3::types::{
 use rayon::prelude::*;
 
 mod arrow_ffi;
+mod writer;
 
 use arrow_ffi::GribArrowArray;
 use gribx_core::decode::scanning::{grib1_bitmap, grib2_bitmap};
@@ -12426,5 +12427,6 @@ fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(inspect_grib_headers_py, m)?)?;
     m.add_function(wrap_pyfunction!(validate_grib_files_py, m)?)?;
     m.add_function(wrap_pyfunction!(validate_grib_bytes_py, m)?)?;
+    writer::register(m)?;
     Ok(())
 }
