@@ -21,6 +21,8 @@ pub mod range_source;
 pub mod remote_index;
 pub mod validate;
 
+pub mod catalog;
+
 pub use bitstream::OutputSlice;
 pub use decode::{
     build_jump_plan, decode_batch_f32, decode_batch_f32_file, decode_batch_f32_managed,

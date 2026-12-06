@@ -986,6 +986,168 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 0 if all_valid else 1
 
 
+_DEFAULT_CATALOG_LS_KEYS = [
+    "file_path",
+    "msg_index",
+    "dataDate",
+    "dataTime",
+    "shortName",
+    "typeOfLevel",
+    "level",
+    "step",
+    "gridType",
+]
+
+
+def _format_table(records: Sequence[dict[str, Any]], keys: Sequence[str]) -> str:
+    if not records:
+        return ""
+    widths = {k: len(k) for k in keys}
+    rows: list[list[str]] = []
+    for rec in records:
+        row = [_format_cell(rec.get(k)) for k in keys]
+        for k, cell in zip(keys, row):
+            if len(cell) > widths[k]:
+                widths[k] = len(cell)
+        rows.append(row)
+    header = "  ".join(k.ljust(widths[k]) for k in keys)
+    lines = [header, "-" * len(header)]
+    for row in rows:
+        lines.append("  ".join(cell.ljust(widths[k]) for k, cell in zip(keys, row)))
+    return "\n".join(lines)
+
+
+def _cmd_catalog_build(args: argparse.Namespace) -> int:
+    from .catalog import GribCatalog
+
+    inputs: Any = args.paths[0] if len(args.paths) == 1 else args.paths
+    with GribCatalog.build(
+        inputs,
+        db_path=args.db,
+        recursive=not args.no_recursive,
+        pattern=args.pattern,
+        include_jump_info=args.jump_info,
+        prefer_local=args.prefer_local,
+        skip_corrupted=args.skip_corrupted,
+    ) as cat:
+        stats = cat.stats()
+    if args.json:
+        _write_line(json.dumps(stats, indent=2 if args.pretty else None))
+    elif not args.quiet:
+        _write_line(
+            f"Built catalog {stats['db_path']} "
+            f"(files={stats['total_files']}, messages={stats['total_messages']}, "
+            f"jump_info={stats['jump_info_count']})"
+        )
+    return 0
+
+
+def _cmd_catalog_update(args: argparse.Namespace) -> int:
+    from .catalog import GribCatalog
+
+    inputs: Any = None
+    if args.paths:
+        inputs = args.paths[0] if len(args.paths) == 1 else args.paths
+    with GribCatalog(args.db, readonly=False) as cat:
+        report = cat.update(
+            inputs,
+            recursive=not args.no_recursive,
+            pattern=args.pattern,
+            include_jump_info=True if args.jump_info else None,
+            prune=not args.no_prune,
+            prefer_local=args.prefer_local,
+            skip_corrupted=args.skip_corrupted,
+        )
+        report["db_path"] = cat.db_path
+    if args.json:
+        _write_line(json.dumps(report, indent=2 if args.pretty else None))
+    elif not args.quiet:
+        _write_line(
+            f"Updated catalog {report['db_path']} "
+            f"(scanned={report['scanned']}, skipped={report['skipped']}, "
+            f"pruned={report['pruned']}, total_messages={report['total_messages']})"
+        )
+    return 0
+
+
+def _cmd_catalog_ls(args: argparse.Namespace) -> int:
+    from .catalog import GribCatalog
+
+    with GribCatalog(args.db, readonly=True) as cat:
+        if args.files:
+            records = cat.files()
+            if args.limit is not None:
+                records = records[: max(0, int(args.limit))]
+            keys = (
+                [k.strip() for k in args.keys.split(",") if k.strip()]
+                if args.keys
+                else ["file_path", "message_count", "file_size", "mtime_ns"]
+            )
+        else:
+            where = args.where if args.where else None
+            records = cat.query_rows(where=where, limit=args.limit)
+            keys = (
+                [k.strip() for k in args.keys.split(",") if k.strip()]
+                if args.keys
+                else _DEFAULT_CATALOG_LS_KEYS
+            )
+
+    if args.json:
+        _emit_output(json.dumps(records, indent=2 if args.pretty else None), args.output)
+        return 0
+
+    table = _format_table(records, keys)
+    if table:
+        _emit_output(table, args.output)
+    elif args.output is not None:
+        _emit_output("", args.output)
+    return 0
+
+
+def _cmd_catalog_query(args: argparse.Namespace) -> int:
+    from .catalog import GribCatalog
+
+    where = args.where if args.where else None
+    with GribCatalog(args.db, readonly=True) as cat:
+        if args.count:
+            matched = cat.count(where=where)
+            if args.json:
+                _emit_output(json.dumps({"count": matched}, indent=2 if args.pretty else None), args.output)
+            else:
+                _emit_output(str(matched), args.output)
+            return 0
+
+        if args.output is not None and not args.json and Path(args.output).suffix.lower() in (
+            ".grib",
+            ".grib2",
+            ".grb",
+            ".grb2",
+        ):
+            fl = cat.query(where=where, order_by=args.order_by, limit=args.limit)
+            fl.to_grib(args.output)
+            if not args.quiet:
+                _write_line(f"Wrote {len(fl)} matched message(s) to {args.output}")
+            return 0
+
+        records = cat.query_rows(where=where, order_by=args.order_by, limit=args.limit)
+        keys = (
+            [k.strip() for k in args.keys.split(",") if k.strip()]
+            if args.keys
+            else _DEFAULT_CATALOG_LS_KEYS
+        )
+
+    if args.json:
+        _emit_output(json.dumps(records, indent=2 if args.pretty else None), args.output)
+        return 0
+
+    table = _format_table(records, keys)
+    if table:
+        _emit_output(table, args.output)
+    elif args.output is not None:
+        _emit_output("", args.output)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gribx",
@@ -1173,6 +1335,64 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--workers", type=int, default=None, help="Worker thread count.")
     p_val.add_argument("--json", action="store_true", help="Emit JSON diagnostics.")
     p_val.set_defaults(func=_cmd_validate)
+
+    # catalog
+    p_cat = sub.add_parser(
+        "catalog",
+        help="Build, update, list, and query opt-in SQLite GRIB catalogs.",
+    )
+    cat_sub = p_cat.add_subparsers(dest="catalog_command", required=True)
+
+    p_cat_build = cat_sub.add_parser("build", help="Build a persistent SQLite GRIB catalog.")
+    p_cat_build.add_argument("paths", nargs="+", help="GRIB files, directories, or glob patterns.")
+    p_cat_build.add_argument("-d", "--db", default=None, help="Output catalog SQLite path.")
+    p_cat_build.add_argument("--no-recursive", action="store_true", help="Do not recurse subdirectories.")
+    p_cat_build.add_argument("--pattern", default=None, help="Filename glob pattern filter (e.g. '*.grib2').")
+    p_cat_build.add_argument("--jump-info", action="store_true", help="Persist serialized JumpInfo for CCSDS/Complex fields.")
+    p_cat_build.add_argument("--prefer-local", action="store_true", help="Prefer local ecCodes concepts.")
+    p_cat_build.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
+    p_cat_build.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
+    p_cat_build.add_argument("--json", action="store_true", help="Emit JSON summary.")
+    p_cat_build.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    p_cat_build.set_defaults(func=_cmd_catalog_build)
+
+    p_cat_upd = cat_sub.add_parser("update", help="Incrementally update an existing GRIB catalog.")
+    p_cat_upd.add_argument("db", help="Catalog SQLite database path.")
+    p_cat_upd.add_argument("paths", nargs="*", help="Optional override paths (defaults to stored roots).")
+    p_cat_upd.add_argument("--no-recursive", action="store_true", help="Do not recurse subdirectories.")
+    p_cat_upd.add_argument("--pattern", default=None, help="Filename glob pattern filter.")
+    p_cat_upd.add_argument("--jump-info", action="store_true", help="Persist JumpInfo for CCSDS/Complex fields.")
+    p_cat_upd.add_argument("--no-prune", action="store_true", help="Keep deleted files in catalog.")
+    p_cat_upd.add_argument("--prefer-local", action="store_true", help="Prefer local ecCodes concepts.")
+    p_cat_upd.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
+    p_cat_upd.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
+    p_cat_upd.add_argument("--json", action="store_true", help="Emit JSON update report.")
+    p_cat_upd.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    p_cat_upd.set_defaults(func=_cmd_catalog_update)
+
+    p_cat_ls = cat_sub.add_parser("ls", help="List indexed entries or files in a catalog.")
+    p_cat_ls.add_argument("db", help="Catalog SQLite database path.")
+    p_cat_ls.add_argument("-w", "--where", action="append", default=[], help="Filter expression.")
+    p_cat_ls.add_argument("-p", "--keys", default=None, help="Comma-separated columns to print.")
+    p_cat_ls.add_argument("-n", "--limit", type=int, default=None, help="Maximum rows to list.")
+    p_cat_ls.add_argument("--files", action="store_true", help="List indexed files instead of messages.")
+    p_cat_ls.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
+    p_cat_ls.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_cat_ls.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    p_cat_ls.set_defaults(func=_cmd_catalog_ls)
+
+    p_cat_q = cat_sub.add_parser("query", help="Query a catalog via indexed SQL predicate pushdown.")
+    p_cat_q.add_argument("db", help="Catalog SQLite database path.")
+    p_cat_q.add_argument("-w", "--where", action="append", default=[], help="Filter expression.")
+    p_cat_q.add_argument("-p", "--keys", default=None, help="Comma-separated columns to print.")
+    p_cat_q.add_argument("--order-by", default=None, help="Comma-separated sort columns.")
+    p_cat_q.add_argument("-n", "--limit", type=int, default=None, help="Maximum rows to return.")
+    p_cat_q.add_argument("--count", action="store_true", help="Print only matched message count.")
+    p_cat_q.add_argument("-o", "--output", default=None, help="Output file (.grib2 exports GRIB messages; else text/JSON).")
+    p_cat_q.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line when writing GRIB.")
+    p_cat_q.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_cat_q.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    p_cat_q.set_defaults(func=_cmd_catalog_query)
 
     return parser
 
