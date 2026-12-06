@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **Drop EOL Python 3.9 & complete PEP 561 typing (#65)**: bumped `requires-python` to `>=3.10`, tightened the release wheel matrix to 24 wheels (`cp310`–`cp315`), added `src/gribx/py.typed`, synced `src/gribx/_gribx_rs.pyi` to 1:1 runtime parity, modernized type annotations (`ruff` `UP` + `mypy`), and added `@overload`/`Literal` return precision on multi-return public APIs.
+
 ## [0.5.0] - 2026-12-06
 
 ### Added

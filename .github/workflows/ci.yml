@@ -144,8 +144,6 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            python-version: "3.9"
-          - os: ubuntu-24.04
             python-version: "3.10"
           - os: ubuntu-24.04
             python-version: "3.12"
@@ -195,7 +193,7 @@ jobs:
 
       - name: Run zero-ecCodes pytest suite
         shell: bash
-        run: python -B -m pytest -p no:cacheprovider -v tests/test_imports.py tests/test_pure_grib.py
+        run: python -B -m pytest -p no:cacheprovider -v tests/test_imports.py tests/test_pure_grib.py tests/test_issue65_typing_and_stubs.py
 
   oracle-parity:
     needs: changes
@@ -257,6 +255,18 @@ jobs:
         uses: astral-sh/ruff-action@v3
         with:
           args: check src tests tools
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Static typecheck with Mypy
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m pip install --upgrade pip "mypy>=1.10" numpy xarray
+          mypy src/gribx
 
       - name: Lint GitHub Actions workflows
         env:

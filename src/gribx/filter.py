@@ -8,7 +8,7 @@ import glob
 import os
 import sys
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any, Literal
+from typing import Any, Literal, overload
 
 from . import (
     compare_grib_files,
@@ -64,7 +64,7 @@ def filter_grib(
     atomic: bool = True,
     workers: int | None = None,
     definitions_path: Sequence[str] | None = None,
-    compression: str = "auto",
+    compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
     compression_level: int | None = None,
     progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
 ) -> dict[str, Any]:
@@ -109,7 +109,7 @@ async def filter_grib_async(
     atomic: bool = True,
     workers: int | None = None,
     definitions_path: Sequence[str] | None = None,
-    compression: str = "auto",
+    compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
     compression_level: int | None = None,
     progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
     semaphore: asyncio.Semaphore | None = None,
@@ -153,7 +153,7 @@ def repack_grib(
     atomic: bool = True,
     workers: int | None = None,
     definitions_path: Sequence[str] | None = None,
-    compression: str = "auto",
+    compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
     compression_level: int | None = None,
     progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
 ) -> dict[str, Any]:
@@ -273,6 +273,33 @@ def _expand_validate_inputs(
     if not out:
         raise ValueError("at least one input GRIB path is required")
     return out, True
+
+
+@overload
+def check_grib(
+    inputs: bytes | bytearray | memoryview,
+    *,
+    strict: bool = False,
+    workers: int | None = None,
+) -> dict[str, Any]: ...
+
+
+@overload
+def check_grib(
+    inputs: list[str | os.PathLike[str]] | tuple[str | os.PathLike[str], ...],
+    *,
+    strict: bool = False,
+    workers: int | None = None,
+) -> list[dict[str, Any]]: ...
+
+
+@overload
+def check_grib(
+    inputs: str | os.PathLike[str] | Iterable[str | os.PathLike[str]],
+    *,
+    strict: bool = False,
+    workers: int | None = None,
+) -> dict[str, Any] | list[dict[str, Any]]: ...
 
 
 def check_grib(

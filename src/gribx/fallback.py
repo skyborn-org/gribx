@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import tempfile
-from typing import Tuple
+from typing import Any
 
 import numpy as np
 
@@ -37,7 +37,7 @@ def decode_with_eccodes_fallback(
     dtype: str = "float32",
     missing_value: float = float("nan"),
     apply_alternative_row_scan: bool = False,
-    shape: Tuple[int, ...] | None = None,
+    shape: tuple[int, ...] | None = None,
 ) -> np.ndarray:
     """Decode one GRIB1/GRIB2 message (or submessage) via an opt-in ``eccodes`` installation.
 
@@ -63,6 +63,7 @@ def decode_with_eccodes_fallback(
             "Opt-in fallback requires `eccodes`. Install with `pip install gribx[eccodes]`."
         ) from exc
 
+    np_dtype: np.dtype[Any]
     if dtype in ("float32", "f32"):
         np_dtype = np.dtype(np.float32)
     elif dtype in ("float64", "f64"):

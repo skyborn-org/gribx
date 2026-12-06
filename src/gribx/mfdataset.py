@@ -6,8 +6,8 @@ import bisect
 import glob
 import os
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from typing import Any, cast
 
 import numpy as np
 import xarray as xr
@@ -176,7 +176,7 @@ def _find_lazy_concat_dim(
     elif combine == "by_coords":
         # Identify the single dimension whose coordinate varies across files.
         first = datasets[0]
-        varying: list[str] = []
+        varying: list[Hashable] = []
         for d in first.dims:
             if d in _GEO_DIMS:
                 continue
@@ -190,7 +190,7 @@ def _find_lazy_concat_dim(
                 if ov.shape != ref_vals.shape or not np.array_equal(ov, ref_vals):
                     varying.append(d)
                     break
-        if len(varying) != 1:
+        if len(varying) != 1 or not isinstance(varying[0], str):
             return None
         cdim = varying[0]
         ordered = datasets
@@ -242,28 +242,28 @@ def _combine_lazy_mfdataset(
     if combine == "by_coords":
         combined = xr.combine_by_coords(
             coord_only,
-            compat=compat,
-            combine_attrs=combine_attrs,
+            compat=cast(Any, compat),
+            combine_attrs=cast(Any, combine_attrs),
             join="outer",
         )
     elif combine == "nested":
         combined = xr.combine_nested(
             coord_only,
             concat_dim=cdim,
-            compat=compat,
-            combine_attrs=combine_attrs,
+            compat=cast(Any, compat),
+            combine_attrs=cast(Any, combine_attrs),
             join="outer",
         )
     else:
         combined = xr.concat(
             coord_only,
             dim=cdim,
-            compat=compat,
-            combine_attrs=combine_attrs,
+            compat=cast(Any, compat),
+            combine_attrs=cast(Any, combine_attrs),
             join="outer",
         )
 
-    if cdim not in combined.coords:
+    if not isinstance(combined, xr.Dataset) or cdim not in combined.coords:
         return None
     combined_coord = np.asarray(combined.coords[cdim].values)
     if combined_coord.ndim != 1:
@@ -493,44 +493,48 @@ def open_mfdataset(
         if len(datasets) == 1:
             combined = datasets[0]
         else:
-            combined = _combine_lazy_mfdataset(
+            maybe_combined = _combine_lazy_mfdataset(
                 datasets,
                 combine=combine,
                 concat_dim=concat_dim,
                 compat=compat,
                 combine_attrs=combine_attrs,
             )
-            if combined is None:
+            if maybe_combined is not None:
+                combined = maybe_combined
+            else:
                 if combine == "by_coords":
-                    combined = xr.combine_by_coords(
+                    combined_raw = xr.combine_by_coords(
                         datasets,
-                        compat=compat,
-                        combine_attrs=combine_attrs,
+                        compat=cast(Any, compat),
+                        combine_attrs=cast(Any, combine_attrs),
                         join="outer",
                     )
                 elif combine == "nested":
                     if concat_dim is None:
                         raise ValueError("combine='nested' requires concat_dim")
-                    combined = xr.combine_nested(
+                    combined_raw = xr.combine_nested(
                         datasets,
                         concat_dim=concat_dim,
-                        compat=compat,
-                        combine_attrs=combine_attrs,
+                        compat=cast(Any, compat),
+                        combine_attrs=cast(Any, combine_attrs),
                         join="outer",
                     )
                 elif combine == "concat":
                     dim = concat_dim or "time"
-                    combined = xr.concat(
+                    combined_raw = xr.concat(
                         datasets,
                         dim=dim,
-                        compat=compat,
-                        combine_attrs=combine_attrs,
+                        compat=cast(Any, compat),
+                        combine_attrs=cast(Any, combine_attrs),
                         join="outer",
                     )
                 else:
                     raise ValueError(
                         f"unsupported combine mode {combine!r}, expected 'by_coords', 'nested', or 'concat'"
                     )
+                assert isinstance(combined_raw, xr.Dataset)
+                combined = combined_raw
 
         if user_squeeze:
             squeeze_dims = [

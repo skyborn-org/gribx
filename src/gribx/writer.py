@@ -10,7 +10,7 @@ import os
 import sys
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
@@ -898,9 +898,10 @@ def _encode_kwargs_from_meta(meta: dict[str, Any]) -> tuple[dict[str, Any], dict
     bpv_arg = clean_meta.pop("bits_per_value", None)
     raw_bpv = bpv_arg if bpv_arg is not None else bpv_camel
     if raw_bpv is not None:
-        bits_per_value: int | None = int(raw_bpv)
-        if not (0 <= bits_per_value <= 64):
-            raise ValueError(f"bits_per_value={bits_per_value} must be in 0..=64")
+        bpv_int = int(raw_bpv)
+        if not (0 <= bpv_int <= 64):
+            raise ValueError(f"bits_per_value={bpv_int} must be in 0..=64")
+        bits_per_value: int | None = bpv_int
     elif has_template:
         bits_per_value = None
     else:
@@ -1500,6 +1501,67 @@ def _resolve_writer_controls(
     }
 
 
+@overload
+def to_grib(
+    dataset: xr.Dataset | xr.DataArray,
+    path: str | os.PathLike[str],
+    mode: str = "wb",
+    no_warn: bool = False,
+    grib_keys: Mapping[str, Any] | None = None,
+    *,
+    packing: str | None | Any = _UNSET,
+    bits_per_value: int | None | Any = _UNSET,
+    decimal_scale_factor: int | None | Any = _UNSET,
+    precision: int | Any = _UNSET,
+    template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
+    definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+    fallback: str = "none",
+    edition: int | Any = _UNSET,
+    bundle_submessages: bool = False,
+    sub_index: int = 0,
+    key_overrides: Mapping[str, Any] | None = None,
+    jump_info_path: str | os.PathLike[str] | None = None,
+    return_jump_info: Literal[False] = False,
+    strict: bool = True,
+    append: bool = False,
+    variables: Sequence[str] | None = None,
+    compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
+    compression_level: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
+) -> None: ...
+
+
+@overload
+def to_grib(
+    dataset: xr.Dataset | xr.DataArray,
+    path: str | os.PathLike[str],
+    mode: str = "wb",
+    no_warn: bool = False,
+    grib_keys: Mapping[str, Any] | None = None,
+    *,
+    packing: str | None | Any = _UNSET,
+    bits_per_value: int | None | Any = _UNSET,
+    decimal_scale_factor: int | None | Any = _UNSET,
+    precision: int | Any = _UNSET,
+    template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
+    definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+    fallback: str = "none",
+    edition: int | Any = _UNSET,
+    bundle_submessages: bool = False,
+    sub_index: int = 0,
+    key_overrides: Mapping[str, Any] | None = None,
+    jump_info_path: str | os.PathLike[str] | None = None,
+    return_jump_info: Literal[True],
+    strict: bool = True,
+    append: bool = False,
+    variables: Sequence[str] | None = None,
+    compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
+    compression_level: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
+) -> list[JumpInfo]: ...
+
+
+@overload
 def to_grib(
     dataset: xr.Dataset | xr.DataArray,
     path: str | os.PathLike[str],
@@ -1523,7 +1585,36 @@ def to_grib(
     strict: bool = True,
     append: bool = False,
     variables: Sequence[str] | None = None,
-    compression: str = "auto",
+    compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
+    compression_level: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
+) -> list[JumpInfo] | None: ...
+
+
+def to_grib(
+    dataset: xr.Dataset | xr.DataArray,
+    path: str | os.PathLike[str],
+    mode: str = "wb",
+    no_warn: bool = False,
+    grib_keys: Mapping[str, Any] | None = None,
+    *,
+    packing: str | None | Any = _UNSET,
+    bits_per_value: int | None | Any = _UNSET,
+    decimal_scale_factor: int | None | Any = _UNSET,
+    precision: int | Any = _UNSET,
+    template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
+    definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+    fallback: str = "none",
+    edition: int | Any = _UNSET,
+    bundle_submessages: bool = False,
+    sub_index: int = 0,
+    key_overrides: Mapping[str, Any] | None = None,
+    jump_info_path: str | os.PathLike[str] | None = None,
+    return_jump_info: bool = False,
+    strict: bool = True,
+    append: bool = False,
+    variables: Sequence[str] | None = None,
+    compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
     compression_level: int | None = None,
     progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
 ) -> list[JumpInfo] | None:
@@ -1633,6 +1724,7 @@ def to_grib(
             progress=progress,
         )
         if want_jump_info:
+            assert isinstance(res, tuple)
             _, jump_infos = res
             if jump_info_path is not None:
                 _write_jump_info_sidecar(jump_info_path, jump_infos)
@@ -1715,7 +1807,7 @@ class GribWriter:
         collect_jump_info: bool = False,
         jump_info_path: str | os.PathLike[str] | None = None,
         no_warn: bool = False,
-        compression: str = "auto",
+        compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
         compression_level: int | None = None,
         progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
     ) -> None:
@@ -1984,8 +2076,10 @@ class GribWriter:
             metas_list: list[dict[str, Any]] = []
             for i in range(n_fields):
                 m = dict(batch_gk)
-                if metas is not None and metas[i] is not None:
-                    m.update({k: _normalize_value(v) for k, v in metas[i].items() if v is not None})
+                if metas is not None:
+                    m_in = metas[i]
+                    if m_in is not None:
+                        m.update({k: _normalize_value(v) for k, v in m_in.items() if v is not None})
                 if not has_tpl and len(spatial_shape) == 2:
                     dummy = np.empty((0,), dtype=arr.dtype)
                     _ = dummy
@@ -2282,7 +2376,7 @@ class GribWriter:
         self._ensure_open()
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Literal[False]:
         if exc_type is not None:
             self._rs.abort()
         else:

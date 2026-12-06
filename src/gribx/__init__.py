@@ -6,7 +6,7 @@ import importlib
 import sys
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
 from pkgutil import extend_path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 sys.dont_write_bytecode = True
 
@@ -52,10 +52,10 @@ except ImportError:  # pragma: no cover
     except PackageNotFoundError:
         __version__ = "0.0.0+unknown"
 
-    class UnsupportedPackingError(NotImplementedError):
+    class UnsupportedPackingError(NotImplementedError):  # type: ignore[no-redef]
         pass
 
-    class PrecisionLimitError(ValueError):
+    class PrecisionLimitError(ValueError):  # type: ignore[no-redef]
         pass
 
     class GribArrowArray:  # type: ignore[no-redef]
@@ -92,7 +92,7 @@ except ImportError:  # pragma: no cover
     class JumpStats:  # type: ignore[no-redef]
         pass
 
-    def _not_built(*args, **kwargs):  # type: ignore[misc]
+    def _not_built(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("gribx._gribx_rs extension is not built")
 
     registry_info = _not_built
@@ -146,7 +146,7 @@ def _open_lightweight_grib_index(
     defs_list = defs_list_or_none(definitions_path)
     if isinstance(source, (bytes, memoryview)):
         return GribIndex.from_bytes(
-            source,  # type: ignore[arg-type]
+            source,
             prefer_local=prefer_local,
             definitions_path=defs_list,
             read_pv=read_pv,
@@ -278,6 +278,72 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "xarray_plugin",
     }
 )
+
+if TYPE_CHECKING:
+    from . import (
+        catalog as catalog,
+        compact as compact,
+        fieldlist as fieldlist,
+        hypercube as hypercube,
+        info as info,
+        mfdataset as mfdataset,
+        nearest as nearest,
+        polytope as polytope,
+        remote as remote,
+        writer as writer,
+        xarray_plugin as xarray_plugin,
+    )
+    from .catalog import GribCatalog as GribCatalog
+    from .compact import (
+        compact_to_masked_array as compact_to_masked_array,
+        decode_arrow as decode_arrow,
+        decode_compact as decode_compact,
+        decode_masked as decode_masked,
+    )
+    from .fieldlist import (
+        Field as Field,
+        FieldList as FieldList,
+        concat_fieldlists as concat_fieldlists,
+        open_fieldlist as open_fieldlist,
+    )
+    from .hypercube import (
+        DatasetBuildError as DatasetBuildError,
+        clear_index_cache as clear_index_cache,
+        extract_points as extract_points,
+        open_fieldset as open_fieldset,
+        open_file as open_file,
+    )
+    from .info import info_grib as info_grib
+    from .mfdataset import open_mfdataset as open_mfdataset
+    from .nearest import nearest_points as nearest_points
+    from .polytope import (
+        ExtractedRecord as ExtractedRecord,
+        ExtractionIterator as ExtractionIterator,
+        GridHashMismatchError as GridHashMismatchError,
+        extract_polygon as extract_polygon,
+        extract_trajectory as extract_trajectory,
+    )
+    from .remote import (
+        coalesce_ranges as coalesce_ranges,
+        open_remote as open_remote,
+        open_remote_async as open_remote_async,
+        open_remote_async_with_stats as open_remote_async_with_stats,
+        open_remote_with_stats as open_remote_with_stats,
+        parse_index as parse_index,
+        resolve_remote_url as resolve_remote_url,
+        to_virtual_references as to_virtual_references,
+    )
+    from .writer import (
+        GribWriter as GribWriter,
+        canonical_dataset_to_grib as canonical_dataset_to_grib,
+        encode_grib2 as encode_grib2,
+        to_grib as to_grib,
+    )
+    from .xarray_plugin import (
+        GribxBackendEntrypoint as GribxBackendEntrypoint,
+        open_dataset as open_dataset,
+        open_datasets as open_datasets,
+    )
 
 
 def __getattr__(name: str) -> Any:

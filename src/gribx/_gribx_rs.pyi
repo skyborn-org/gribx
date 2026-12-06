@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from typing import Any
+import os
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any, Literal, overload
+
 import numpy as np
 from numpy.typing import NDArray
 
@@ -40,6 +43,7 @@ class JumpStats:
     @property
     def savings_ratio(self) -> float: ...
     def to_dict(self) -> dict[str, Any]: ...
+    def __repr__(self) -> str: ...
 
 class JumpInfo:
     @property
@@ -73,10 +77,11 @@ class JumpInfo:
     def sidecar_to_json(entries: Any) -> str: ...
     @staticmethod
     def sidecar_from_json(text: str) -> list[tuple[str | None, JumpInfo]]: ...
-    def save(self, path: str) -> None: ...
+    def save(self, path: str | os.PathLike[str]) -> None: ...
     @staticmethod
-    def load(path: str) -> list[JumpInfo]: ...
+    def load(path: str | os.PathLike[str]) -> list[JumpInfo]: ...
     def to_dict(self) -> dict[str, Any]: ...
+    def __repr__(self) -> str: ...
 
 class GribArrowArray:
     @staticmethod
@@ -115,7 +120,7 @@ class GribIndex:
     ) -> GribIndex: ...
     @staticmethod
     def open_parallel(
-        paths: list[str],
+        paths: Sequence[str | os.PathLike[str]],
         prefer_local: bool = False,
         definitions_path: list[str] | None = None,
         read_pv: bool = False,
@@ -293,6 +298,96 @@ class GribIndex:
         jump_info: JumpInfo | str | dict[str, Any] | None = None,
     ) -> tuple[NDArray[np.float32] | NDArray[np.float64], JumpStats]: ...
 
+class _RustGribWriter:
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        append: bool = False,
+        atomic: bool = True,
+        template_path: str | os.PathLike[str] | None = None,
+        template_bytes: bytes | bytearray | memoryview | None = None,
+        definitions_path: list[str] | None = None,
+        collect_jump_info: bool = False,
+        compression: Literal["auto", "none", "gzip", "zstd"] | str | None = "auto",
+        compression_level: int | None = None,
+        progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
+    ) -> None: ...
+    @property
+    def compression(self) -> str: ...
+    @property
+    def path(self) -> str: ...
+    @property
+    def append(self) -> bool: ...
+    @property
+    def atomic(self) -> bool: ...
+    @property
+    def closed(self) -> bool: ...
+    @property
+    def bytes_written(self) -> int: ...
+    @property
+    def raw_bytes_written(self) -> int: ...
+    @property
+    def compressed_bytes_written(self) -> int: ...
+    @property
+    def message_count(self) -> int: ...
+    @property
+    def jump_infos(self) -> list[JumpInfo]: ...
+    @property
+    def has_template_file(self) -> bool: ...
+    @property
+    def template_len(self) -> int | None: ...
+    def match_template_entries(
+        self,
+        short_name: str | None = None,
+        cf_var_name: str | None = None,
+        param_id: int | None = None,
+    ) -> list[int]: ...
+    def write_one(
+        self,
+        values: Any,
+        meta: dict[str, Any] | None = None,
+        packing: str | None = None,
+        bits_per_value: int | None = None,
+        decimal_scale_factor: int | None = None,
+        precision: int = 1,
+        template: bytes | bytearray | memoryview | None = None,
+        definitions_path: list[str] | None = None,
+        edition: int = 2,
+        sub_index: int | None = None,
+        key_overrides: dict[str, Any] | None = None,
+    ) -> int: ...
+    def write_batch(
+        self,
+        items: Iterable[Any],
+        definitions_path: list[str] | None = None,
+        edition: int = 2,
+        key_overrides: dict[str, Any] | None = None,
+        bundle_submessages: bool = False,
+        template_path: str | os.PathLike[str] | None = None,
+    ) -> int: ...
+    def write_batch_contiguous(
+        self,
+        values_2d: Any,
+        metas: Sequence[dict[str, Any] | None],
+        packing: str | None = None,
+        bits_per_value: int | None = None,
+        decimal_scale_factor: int | None = None,
+        precision: int = 1,
+        definitions_path: list[str] | None = None,
+        edition: int | None = None,
+        template_bytes: bytes | bytearray | memoryview | None = None,
+        template_path: str | os.PathLike[str] | None = None,
+        sub_indices: list[int] | None = None,
+        tpl_entry_indices: list[int] | None = None,
+        match_spec: tuple[str, str | None, str | None, int | None, str | None, int | None, bool] | None = None,
+        key_overrides: dict[str, Any] | None = None,
+        bundle_submessages: bool = False,
+    ) -> int: ...
+    def write_message(self, raw_bytes: bytes | bytearray | memoryview) -> int: ...
+    def flush(self) -> None: ...
+    def close(self) -> None: ...
+    def abort(self) -> None: ...
+
 def registry_info() -> dict[str, Any]: ...
 def probe_file_metadata(
     path: str,
@@ -311,25 +406,38 @@ def lookup_grib2_param(
     type_of_level: str | None = None,
     definitions_path: list[str] | None = None,
 ) -> dict[str, int] | None: ...
-# Supported `packing` values (up to 64-bit integer packing for Simple/Complex):
-#   "simple" | "grid_simple"
-#   "grid_simple_matrix"
-#   "complex" | "grid_complex"
-#   "complex_spatial" | "complex_spd" | "grid_complex_spatial_differencing" | "grid_second_order"
-#   "complex_spatial_1" | "complex_spd_1"
-#   "grid_second_order_50001" | "second_order_50001" | "5.50001"
-#   "grid_second_order_50002" | "second_order_50002" | "5.50002"
-#   "ieee" | "grid_ieee"
-#   "jpeg" | "grid_jpeg"
-#   "png" | "grid_png"
-#   "ccsds" | "grid_ccsds"
-#   "spectral_simple"
-#   "spectral_complex"
-#   "spectral_ieee" | "5.50000"
-#   "bifourier_complex"
-#   "log_simple" | "grid_simple_log_preprocessing"
-#   "run_length" | "grid_run_length"
-#   "template" (when encoding from a template; equivalent to packing=None)
+@overload
+def encode_grib2_message(
+    values: Any,
+    meta: dict[str, Any] | None = None,
+    packing: str | None = None,
+    bits_per_value: int | None = None,
+    decimal_scale_factor: int | None = None,
+    precision: int = 1,
+    template: bytes | None = None,
+    definitions_path: list[str] | None = None,
+    edition: int = 2,
+    sub_index: int = 0,
+    key_overrides: dict[str, Any] | None = None,
+    capture_jump_info: Literal[False] = False,
+) -> bytes: ...
+@overload
+def encode_grib2_message(
+    values: Any,
+    meta: dict[str, Any] | None = None,
+    packing: str | None = None,
+    bits_per_value: int | None = None,
+    decimal_scale_factor: int | None = None,
+    precision: int = 1,
+    template: bytes | None = None,
+    definitions_path: list[str] | None = None,
+    edition: int = 2,
+    sub_index: int = 0,
+    key_overrides: dict[str, Any] | None = None,
+    *,
+    capture_jump_info: Literal[True],
+) -> tuple[bytes, JumpInfo | None]: ...
+@overload
 def encode_grib2_message(
     values: Any,
     meta: dict[str, Any] | None = None,
@@ -356,10 +464,128 @@ def encode_grib1_message(
     key_overrides: dict[str, Any] | None = None,
     precision: int = 1,
 ) -> bytes: ...
-def bundle_grib2_messages(messages: list[bytes]) -> bytes: ...
+def bundle_grib2_messages(messages: Iterable[bytes | bytearray | memoryview]) -> bytes: ...
+@overload
 def write_grib2_messages(
-    path: str,
-    messages: list[
+    path: str | os.PathLike[str],
+    messages: Sequence[
+        tuple[Any, dict[str, Any] | None, str | None, int | None, int | None, int, bytes | None]
+        | tuple[
+            Any,
+            dict[str, Any] | None,
+            str | None,
+            int | None,
+            int | None,
+            int,
+            bytes | None,
+            int,
+        ]
+        | tuple[
+            Any,
+            dict[str, Any] | None,
+            str | None,
+            int | None,
+            int | None,
+            bytes | None,
+            int | None,
+            int,
+        ]
+        | tuple[
+            Any,
+            dict[str, Any] | None,
+            str | None,
+            int | None,
+            int | None,
+            int,
+            bytes | None,
+            int,
+            dict[str, Any] | None,
+        ]
+        | tuple[
+            Any,
+            dict[str, Any] | None,
+            str | None,
+            int | None,
+            int | None,
+            bytes | None,
+            int | None,
+            int,
+            dict[str, Any] | None,
+        ]
+    ],
+    mode: str = "wb",
+    definitions_path: list[str] | None = None,
+    bundle_submessages: bool = False,
+    edition: int = 2,
+    key_overrides: dict[str, Any] | None = None,
+    return_jump_info: Literal[False] = False,
+    compression: Literal["auto", "none", "gzip", "zstd"] | str | None = "auto",
+    compression_level: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
+) -> int: ...
+@overload
+def write_grib2_messages(
+    path: str | os.PathLike[str],
+    messages: Sequence[
+        tuple[Any, dict[str, Any] | None, str | None, int | None, int | None, int, bytes | None]
+        | tuple[
+            Any,
+            dict[str, Any] | None,
+            str | None,
+            int | None,
+            int | None,
+            int,
+            bytes | None,
+            int,
+        ]
+        | tuple[
+            Any,
+            dict[str, Any] | None,
+            str | None,
+            int | None,
+            int | None,
+            bytes | None,
+            int | None,
+            int,
+        ]
+        | tuple[
+            Any,
+            dict[str, Any] | None,
+            str | None,
+            int | None,
+            int | None,
+            int,
+            bytes | None,
+            int,
+            dict[str, Any] | None,
+        ]
+        | tuple[
+            Any,
+            dict[str, Any] | None,
+            str | None,
+            int | None,
+            int | None,
+            bytes | None,
+            int | None,
+            int,
+            dict[str, Any] | None,
+        ]
+    ],
+    mode: str = "wb",
+    definitions_path: list[str] | None = None,
+    bundle_submessages: bool = False,
+    edition: int = 2,
+    key_overrides: dict[str, Any] | None = None,
+    *,
+    return_jump_info: Literal[True],
+    compression: Literal["auto", "none", "gzip", "zstd"] | str | None = "auto",
+    compression_level: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[int, list[JumpInfo]]: ...
+@overload
+def write_grib2_messages(
+    path: str | os.PathLike[str],
+    messages: Sequence[
         tuple[Any, dict[str, Any] | None, str | None, int | None, int | None, int, bytes | None]
         | tuple[
             Any,
@@ -410,6 +636,58 @@ def write_grib2_messages(
     edition: int = 2,
     key_overrides: dict[str, Any] | None = None,
     return_jump_info: bool = False,
+    compression: Literal["auto", "none", "gzip", "zstd"] | str | None = "auto",
+    compression_level: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
+) -> int | tuple[int, list[JumpInfo]]: ...
+@overload
+def write_grib_from_template_file(
+    path: str | os.PathLike[str],
+    template_path: str | os.PathLike[str],
+    var_entries: Iterable[Any],
+    mode: str = "wb",
+    strict: bool = True,
+    definitions_path: list[str] | None = None,
+    bundle_submessages: bool = False,
+    edition: int | None = None,
+    key_overrides: dict[str, Any] | None = None,
+    return_jump_info: Literal[False] = False,
+    compression: Literal["auto", "none", "gzip", "zstd"] | str | None = "auto",
+    compression_level: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
+) -> int: ...
+@overload
+def write_grib_from_template_file(
+    path: str | os.PathLike[str],
+    template_path: str | os.PathLike[str],
+    var_entries: Iterable[Any],
+    mode: str = "wb",
+    strict: bool = True,
+    definitions_path: list[str] | None = None,
+    bundle_submessages: bool = False,
+    edition: int | None = None,
+    key_overrides: dict[str, Any] | None = None,
+    *,
+    return_jump_info: Literal[True],
+    compression: Literal["auto", "none", "gzip", "zstd"] | str | None = "auto",
+    compression_level: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[int, list[JumpInfo]]: ...
+@overload
+def write_grib_from_template_file(
+    path: str | os.PathLike[str],
+    template_path: str | os.PathLike[str],
+    var_entries: Iterable[Any],
+    mode: str = "wb",
+    strict: bool = True,
+    definitions_path: list[str] | None = None,
+    bundle_submessages: bool = False,
+    edition: int | None = None,
+    key_overrides: dict[str, Any] | None = None,
+    return_jump_info: bool = False,
+    compression: Literal["auto", "none", "gzip", "zstd"] | str | None = "auto",
+    compression_level: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
 ) -> int | tuple[int, list[JumpInfo]]: ...
 def probe_prefix_needed_bytes(prefix_bytes: bytes | bytearray | memoryview) -> int | None: ...
 def inspect_grib_prefix(
@@ -463,7 +741,7 @@ def build_virtual_references_json(
     jump_info: Any = None,
 ) -> str: ...
 def scan_files_parallel(
-    paths: list[str],
+    paths: Sequence[str | os.PathLike[str]],
     skip_corrupted: bool = False,
     strict_meta: bool = False,
     definitions_path: list[str] | None = None,
@@ -471,7 +749,7 @@ def scan_files_parallel(
 def filter_grib_files(
     inputs: Any,
     rule_text: str | None = None,
-    rule_path: str | None = None,
+    rule_path: str | os.PathLike[str] | None = None,
     where_clauses: Any = None,
     set_keys: Any = None,
     output_template: str | None = None,
@@ -483,10 +761,13 @@ def filter_grib_files(
     atomic: bool = True,
     workers: int | None = None,
     definitions_path: list[str] | None = None,
+    compression: Literal["auto", "none", "gzip", "zstd"] | str | None = "auto",
+    compression_level: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]: ...
 def repack_grib_file(
-    input_path: str,
-    output_path: str,
+    input_path: str | os.PathLike[str],
+    output_path: str | os.PathLike[str],
     packing: str | None = None,
     bits_per_value: int | None = None,
     decimal_scale_factor: int | None = None,
@@ -495,10 +776,13 @@ def repack_grib_file(
     atomic: bool = True,
     workers: int | None = None,
     definitions_path: list[str] | None = None,
+    compression: Literal["auto", "none", "gzip", "zstd"] | str | None = "auto",
+    compression_level: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]: ...
 def compare_grib_files(
-    path_a: str,
-    path_b: str,
+    path_a: str | os.PathLike[str],
+    path_b: str | os.PathLike[str],
     atol: float = 0.0,
     rtol: float = 0.0,
     header_only: bool = False,
@@ -510,7 +794,7 @@ def compare_grib_files(
     definitions_path: list[str] | None = None,
 ) -> dict[str, Any]: ...
 def inspect_grib_headers(
-    path: str,
+    path: str | os.PathLike[str],
     where_clauses: Any = None,
     limit: int | None = None,
     include_keys: list[str] | None = None,
@@ -528,3 +812,27 @@ def validate_grib_bytes(
     label: str = "<bytes>",
     strict: bool = False,
 ) -> dict[str, Any]: ...
+def scan_catalog_files(
+    paths: Sequence[str | os.PathLike[str]],
+    include_jump_info: bool = False,
+    prefer_local: bool = False,
+    skip_corrupted: bool = False,
+    definitions_path: list[str] | None = None,
+) -> list[tuple[str, int, int, list[int], list[tuple[Any, ...]]]]: ...
+def open_catalog_sources(
+    file_requests: Sequence[tuple[str | os.PathLike[str], Sequence[tuple[int, int, int]]]],
+    prefer_local: bool = False,
+    definitions_path: list[str] | None = None,
+    read_pv: bool = False,
+    skip_corrupted: bool = False,
+) -> list[tuple[GribIndex, list[int]]]: ...
+def decode_catalog_ranges(
+    path: str | os.PathLike[str],
+    msg_offset: int,
+    sub_index: int,
+    ranges: Any,
+    jump_info_json: str | None = None,
+    dtype: str = "float32",
+    missing_value: float = float("nan"),
+    apply_alternative_row_scan: bool = False,
+) -> tuple[NDArray[np.float32] | NDArray[np.float64], JumpStats]: ...

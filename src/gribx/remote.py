@@ -1384,7 +1384,7 @@ def open_remote(
             buffers = [fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in coalesced]
             bytes_read = sum(len(b) for b in buffers)
             msg_views = _extract_coalesced_views(coalesced, buffers)
-            msg_chunks = [msg_views[i] for i in range(len(matched))]
+            msg_chunks: list[bytes | memoryview] = [msg_views[i] for i in range(len(matched))]
             del msg_views, buffers
             ds = _open_from_chunks_and_slice(msg_chunks, filter_by_keys, dataset_kwargs)
             _record_jump_stats(
@@ -1649,7 +1649,7 @@ async def open_remote_async(
         buffers = await gather_coalesced(coalesced)
         bytes_read = sum(len(b) for b in buffers)
         msg_views = _extract_coalesced_views(coalesced, buffers)
-        msg_chunks = [msg_views[i] for i in range(len(matched))]
+        msg_chunks: list[bytes | memoryview] = [msg_views[i] for i in range(len(matched))]
         del msg_views, buffers
         ds = _open_from_chunks_and_slice(msg_chunks, filter_by_keys, dataset_kwargs)
         _record_jump_stats(

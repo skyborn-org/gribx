@@ -13,7 +13,7 @@ import tempfile
 from contextlib import contextmanager
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 from . import GribIndex, encode_grib1_message, encode_grib2_message
 from .filter import check_grib, compare_grib, filter_grib, inspect_grib, repack_grib
@@ -953,7 +953,7 @@ def _cmd_to_netcdf(args: argparse.Namespace) -> int:
                     str(v): {"zlib": True, "complevel": int(args.compression)}
                     for v in ds.data_vars
                 }
-            ds.to_netcdf(tmp_name, engine=engine, encoding=encoding)
+            ds.to_netcdf(tmp_name, engine=cast(Any, engine), encoding=encoding)
             var_names = [str(v) for v in ds.data_vars]
         finally:
             ds.close()
@@ -1213,12 +1213,21 @@ def _add_compression_args(subparser: argparse.ArgumentParser) -> None:
     )
 
 
-def _resolve_cli_progress(args: argparse.Namespace) -> bool | str:
+def _resolve_cli_progress(args: argparse.Namespace) -> bool | Literal["auto", "tty", "line", "off"]:
     if getattr(args, "progress", None) is False or getattr(args, "progress_mode", None) == "off":
         return False
     mode = getattr(args, "progress_mode", None)
     if mode is not None:
-        return str(mode)
+        m = str(mode)
+        if m == "auto":
+            return "auto"
+        if m == "tty":
+            return "tty"
+        if m == "line":
+            return "line"
+        if m == "off":
+            return "off"
+        raise ValueError(f"unsupported progress mode {mode!r}")
     if getattr(args, "progress", None) is True:
         return "auto"
     return False

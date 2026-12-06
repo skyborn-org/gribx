@@ -84,7 +84,7 @@ def compact_to_masked_array(
     dense = np.full(n_total, fill, dtype=vals_arr.dtype)
     if n_valid > 0:
         dense[valid_mask] = vals_arr
-    mask = ~valid_mask
+    mask: np.ndarray = ~valid_mask
     if shape is not None:
         dense = dense.reshape(shape)
         mask = mask.reshape(shape)

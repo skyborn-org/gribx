@@ -13,7 +13,7 @@ import sys
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from operator import itemgetter
-from typing import Any
+from typing import Any, overload
 
 from . import (
     GribIndex,
@@ -889,6 +889,7 @@ class FieldList(Sequence[Field]):
         sources = tuple(refs)
         entries: list[tuple[int, int]] = []
         for src_pos, ref in enumerate(sources):
+            assert ref.index is not None
             n = len(ref.index)
             entries.extend((src_pos, i) for i in range(n))
         obj._sources = sources
@@ -954,17 +955,7 @@ class FieldList(Sequence[Field]):
         rust_fbk, py_fbk = _split_filters_for_rust(fbk) if fbk else ({}, {})
         pushdown_fbk = rust_fbk if (rust_fbk and not py_fbk) else None
 
-        if isinstance(data, (list, tuple)):
-            idx = GribIndex.from_chunks(
-                data,
-                prefer_local=prefer_local,
-                definitions_path=defs_list,
-                read_pv=read_pv,
-                skip_corrupted=skip_corrupted,
-                filter_by_keys=pushdown_fbk,
-            )
-            label = "<chunks>"
-        else:
+        if isinstance(data, (bytes, bytearray, memoryview)):
             raw = bytes(data) if isinstance(data, bytearray) else data
             idx = GribIndex.from_bytes(
                 raw,
@@ -975,6 +966,16 @@ class FieldList(Sequence[Field]):
                 filter_by_keys=pushdown_fbk,
             )
             label = "<bytes>"
+        else:
+            idx = GribIndex.from_chunks(
+                data,
+                prefer_local=prefer_local,
+                definitions_path=defs_list,
+                read_pv=read_pv,
+                skip_corrupted=skip_corrupted,
+                filter_by_keys=pushdown_fbk,
+            )
+            label = "<chunks>"
 
         _check_corrupted(idx, label, errors, allow_empty=bool(pushdown_fbk))
         fl = cls._from_source_refs((_SourceRef(idx, label, is_bytes_backed=True),))
@@ -1011,7 +1012,16 @@ class FieldList(Sequence[Field]):
     def __bool__(self) -> bool:
         return len(self._entries) > 0
 
-    def __getitem__(self, item: int | slice | Sequence[int] | Any) -> Field | FieldList:
+    @overload
+    def __getitem__(self, item: int, /) -> Field: ...
+
+    @overload
+    def __getitem__(self, item: slice, /) -> FieldList: ...
+
+    @overload
+    def __getitem__(self, item: Sequence[int] | Any, /) -> FieldList: ...
+
+    def __getitem__(self, item: int | slice | Sequence[int] | Any, /) -> Field | FieldList:
         if isinstance(item, slice):
             return FieldList._from_parts(self._sources, self._entries[item])
         if isinstance(item, int) and not isinstance(item, bool):
@@ -1298,7 +1308,11 @@ class FieldList(Sequence[Field]):
         # Multi-pass stable sort from least-significant key to most-significant key.
         for col_idx in range(len(key_list) - 1, -1, -1):
             is_asc = asc_list[col_idx]
-            order.sort(key=lambda pos, c=col_idx: _sort_key_atom(rows[pos][c]), reverse=not is_asc)
+
+            def _col_key(pos: int, c: int = col_idx) -> tuple[Any, ...]:
+                return _sort_key_atom(rows[pos][c])
+
+            order.sort(key=_col_key, reverse=not is_asc)
 
         sorted_entries = [self._entries[pos] for pos in order]
         return FieldList._from_parts(self._sources, sorted_entries)
@@ -1540,7 +1554,7 @@ class FieldList(Sequence[Field]):
         if len(self._sources) != 1:
             return None
         src = self._sources[0]
-        if src.path is None:
+        if src.path is None or src.index is None:
             return None
         n_total = len(src.index)
         if len(self._entries) != n_total:

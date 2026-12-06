@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       full_matrix:
-        description: "Build full cp39-cp315 matrix (otherwise cp312 smoke test)"
+        description: "Build full cp310-cp315 matrix (otherwise cp312 smoke test)"
         type: boolean
         default: false
   release:
@@ -104,7 +104,7 @@ jobs:
               export PATH="$HOME/.cargo/bin:$PATH"
               /opt/python/cp312-cp312/bin/pip install --no-cache-dir --only-binary=:all: "maturin>=1.0,<2.0"
               if [ "$FULL_MATRIX" = "true" ]; then
-                TAGS="cp39-cp39 cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314 cp315-cp315"
+                TAGS="cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314 cp315-cp315"
               else
                 TAGS="cp312-cp312"
               fi
@@ -134,18 +134,20 @@ jobs:
           whls = sorted(pathlib.Path("dist").glob("*.whl"))
           assert whls, "No wheels found in dist/"
           expected_tags = (
-              {"cp39", "cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
+              {"cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
               if os.environ.get("FULL_MATRIX") == "true"
               else {"cp312"}
           )
-          allow = re.compile(r"^(gribx/[^/]+\.(py|pyi)|gribx/_gribx_rs[^/]*|gribx-[^/]+\.dist-info/.+)$")
+          allow = re.compile(r"^(gribx/py\.typed|gribx/[^/]+\.(py|pyi)|gribx/_gribx_rs[^/]*|gribx-[^/]+\.dist-info/.+)$")
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, "*manylinux2014_x86_64*.whl"), f"Unexpected wheel tag: {whl.name}"
               assert whl.stat().st_size <= 3670016, f"Wheel exceeds 3.5 MiB: {whl.name} ({whl.stat().st_size} bytes)"
               built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
-                  for name in zf.namelist():
+                  names = zf.namelist()
+                  assert "gribx/py.typed" in names, f"Missing gribx/py.typed in {whl.name}"
+                  for name in names:
                       if name.endswith("/"):
                           continue
                       assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
@@ -221,7 +223,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$FULL_MATRIX" = "true" ]; then
-            VERS="3.9 3.10 3.11 3.12 3.13 3.14 3.15"
+            VERS="3.10 3.11 3.12 3.13 3.14 3.15"
           else
             VERS="3.12"
           fi
@@ -248,20 +250,22 @@ jobs:
           whls = sorted(pathlib.Path("dist").glob("*.whl"))
           assert whls, "No wheels found in dist/"
           expected_tags = (
-              {"cp39", "cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
+              {"cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
               if os.environ.get("FULL_MATRIX") == "true"
               else {"cp312"}
           )
           target = os.environ["TARGET"]
           plat_glob = "*macosx_*_arm64*.whl" if target.startswith("aarch64-") else "*macosx_*_x86_64*.whl"
-          allow = re.compile(r"^(gribx/[^/]+\.(py|pyi)|gribx/_gribx_rs[^/]*|gribx-[^/]+\.dist-info/.+)$")
+          allow = re.compile(r"^(gribx/py\.typed|gribx/[^/]+\.(py|pyi)|gribx/_gribx_rs[^/]*|gribx-[^/]+\.dist-info/.+)$")
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, plat_glob), f"Unexpected wheel tag for {target}: {whl.name}"
               assert whl.stat().st_size <= 3670016, f"Wheel exceeds 3.5 MiB: {whl.name} ({whl.stat().st_size} bytes)"
               built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
-                  for name in zf.namelist():
+                  names = zf.namelist()
+                  assert "gribx/py.typed" in names, f"Missing gribx/py.typed in {whl.name}"
+                  for name in names:
                       if name.endswith("/"):
                           continue
                       assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
@@ -324,7 +328,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$FULL_MATRIX" = "true" ]; then
-            VERS="3.9 3.10 3.11 3.12 3.13 3.14 3.15"
+            VERS="3.10 3.11 3.12 3.13 3.14 3.15"
           else
             VERS="3.12"
           fi
@@ -349,18 +353,20 @@ jobs:
           whls = sorted(pathlib.Path("dist").glob("*.whl"))
           assert whls, "No wheels found in dist/"
           expected_tags = (
-              {"cp39", "cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
+              {"cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
               if os.environ.get("FULL_MATRIX") == "true"
               else {"cp312"}
           )
-          allow = re.compile(r"^(gribx/[^/]+\.(py|pyi)|gribx/_gribx_rs[^/]*|gribx-[^/]+\.dist-info/.+)$")
+          allow = re.compile(r"^(gribx/py\.typed|gribx/[^/]+\.(py|pyi)|gribx/_gribx_rs[^/]*|gribx-[^/]+\.dist-info/.+)$")
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, "*win_amd64.whl"), f"Unexpected wheel tag: {whl.name}"
               assert whl.stat().st_size <= 3670016, f"Wheel exceeds 3.5 MiB: {whl.name} ({whl.stat().st_size} bytes)"
               built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
-                  for name in zf.namelist():
+                  names = zf.namelist()
+                  assert "gribx/py.typed" in names, f"Missing gribx/py.typed in {whl.name}"
+                  for name in names:
                       if name.endswith("/"):
                           continue
                       assert allow.match(name), f"Disallowed wheel entry in {whl.name}: {name}"
@@ -423,14 +429,14 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Verify full 28-wheel cross-platform matrix parity
+      - name: Verify full 24-wheel cross-platform matrix parity
         shell: bash
         run: |
           set -euo pipefail
           python3 -B - <<'PY'
           import fnmatch, pathlib
           whls = sorted(pathlib.Path("artifacts").glob("*.whl"))
-          expected_tags = {"cp39", "cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
+          expected_tags = {"cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
           platforms = {
               "linux_x86_64": "*manylinux2014_x86_64*.whl",
               "macos_arm64": "*macosx_*_arm64*.whl",
@@ -443,8 +449,8 @@ jobs:
               assert tags == expected_tags and len(matched) == len(expected_tags), (
                   f"Publish matrix mismatch for {plat}: expected {sorted(expected_tags)}, got {sorted(tags)} ({len(matched)} files)"
               )
-          assert len(whls) == 28, f"Expected 28 wheels, found {len(whls)}"
-          print("Publish matrix parity verified (28 wheels across 4 platforms x cp39-cp315)")
+          assert len(whls) == 24, f"Expected 24 wheels, found {len(whls)}"
+          print("Publish matrix parity verified (24 wheels across 4 platforms x cp310-cp315)")
           PY
 
       - uses: pypa/gh-action-pypi-publish@release/v1
