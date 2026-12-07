@@ -1,4 +1,4 @@
-"""Tests for Issue #56: optional CF-1.8 grid_mapping / CRS coordinate injection."""
+"""Tests for optional CF-1.8 grid_mapping / CRS coordinate injection."""
 
 from __future__ import annotations
 

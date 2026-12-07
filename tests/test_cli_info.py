@@ -1,4 +1,4 @@
-"""Tests for Issue #68: zero-NumPy/zero-xarray 'gribx info' summary API and CLI."""
+"""Tests for zero-NumPy/zero-xarray 'gribx info' summary API and CLI."""
 
 from __future__ import annotations
 

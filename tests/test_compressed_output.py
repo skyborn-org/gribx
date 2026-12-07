@@ -1,4 +1,4 @@
-"""Tests for Issue #67: transparent compressed output (.grib.gz / .grib.zst) and progress."""
+"""Tests for transparent compressed output (.grib.gz / .grib.zst) and progress."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Phase 3 parity tests: Templates 5.40/5.41/5.42, 6 map projections, and opt-in eccodes fallback."""
+"""Parity tests for codec packings (Templates 5.40/5.41/5.42), 6 map projections, and opt-in eccodes fallback."""
 
 from __future__ import annotations
 

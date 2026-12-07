@@ -1,4 +1,4 @@
-"""Tests for Issue #42: pure-Rust nearest_points with partial decoding and CLI subcommands."""
+"""Tests for pure-Rust nearest_points with partial decoding and CLI subcommands."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Tests for Issue #66: truly lazy zero-pread GribCatalog.query() and archive containers."""
+"""Tests for truly lazy zero-pread GribCatalog.query() and archive containers."""
 
 from __future__ import annotations
 

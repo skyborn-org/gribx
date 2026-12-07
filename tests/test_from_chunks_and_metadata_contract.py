@@ -1,4 +1,4 @@
-"""Tests for GribIndex.from_chunks (Issue #20) and grid_spec / vertical_coords (Issue #21)."""
+"""Tests for GribIndex.from_chunks and grid_spec / vertical_coords."""
 
 from __future__ import annotations
 

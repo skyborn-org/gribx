@@ -1,4 +1,4 @@
-"""Tests for Issue #43: Lazy FieldList / Field collection layer for heterogeneous GRIB workflows."""
+"""Tests for Lazy FieldList / Field collection layer for heterogeneous GRIB workflows."""
 
 from __future__ import annotations
 

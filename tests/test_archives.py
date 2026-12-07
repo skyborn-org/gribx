@@ -1,4 +1,4 @@
-"""Tests for Issue #55: Transparent reading of compressed & archive GRIB containers."""
+"""Tests for transparent reading of compressed & archive GRIB containers."""
 
 from __future__ import annotations
 

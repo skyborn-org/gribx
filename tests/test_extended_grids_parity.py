@@ -1,4 +1,4 @@
-"""Parity tests for Issue #22 and Issue #25 grids against ecCodes 2.50.0."""
+"""Parity tests for extended GRIB2/GRIB1 grids against ecCodes 2.50.0."""
 
 from __future__ import annotations
 
@@ -70,7 +70,7 @@ def _synth_grib1(
         eccodes.codes_release(gid)
 
 
-def _require_v3_grids_extension() -> Any:
+def _require_extended_grids_extension() -> Any:
     import gribx
 
     probe = _synth_grib2(
@@ -88,12 +88,12 @@ def _require_v3_grids_extension() -> Any:
     )
     idx = gribx.GribIndex.from_bytes(probe)
     if idx.metadata()[0].get("gridType") != "azimuth_range":
-        pytest.skip("installed _gribx_rs wheel precedes v0.3.0 v3-grids bindings")
+        pytest.skip("installed _gribx_rs wheel lacks extended grid bindings")
     return gribx
 
 
 def test_gdt_3_120_azimuth_range_coords_and_spec_parity():
-    gribx = _require_v3_grids_extension()
+    gribx = _require_extended_grids_extension()
 
     nb, nr = 4, 3
     lat_c, lon_c = 35.0, 120.0
@@ -154,7 +154,7 @@ def test_gdt_3_120_azimuth_range_coords_and_spec_parity():
 
 
 def test_gdt_3_100_triangular_grid_coords_and_spec_parity():
-    gribx = _require_v3_grids_extension()
+    gribx = _require_extended_grids_extension()
     ni, nd = 4, 10
     nt = nd * (ni + 1) * (ni + 1)
     vals = np.linspace(0.0, 100.0, nt, dtype=np.float64)
@@ -186,7 +186,7 @@ def test_gdt_3_100_triangular_grid_coords_and_spec_parity():
 
 
 def test_gdt_3_1000_1100_1200_section_grids():
-    gribx = _require_v3_grids_extension()
+    gribx = _require_extended_grids_extension()
 
     raw_1000 = _synth_grib2(
         1000,
@@ -239,7 +239,7 @@ def test_gdt_3_1000_1100_1200_section_grids():
 
 
 def test_gdt_3_4_3_5_3_130_3_110_parity():
-    gribx = _require_v3_grids_extension()
+    gribx = _require_extended_grids_extension()
 
     raw_4 = _synth_grib2(
         4,
@@ -295,7 +295,7 @@ def test_gdt_3_4_3_5_3_130_3_110_parity():
 
 def test_gdt_3_13_23_33_lam_and_3_61_62_63_bifourier_and_3_53_parity():
     eccodes = pytest.importorskip("eccodes")
-    gribx = _require_v3_grids_extension()
+    gribx = _require_extended_grids_extension()
 
     # 3.33 lambert_lam parity against ecCodes iterator
     raw_33 = _synth_grib2(
@@ -365,7 +365,7 @@ def test_gdt_3_13_23_33_lam_and_3_61_62_63_bifourier_and_3_53_parity():
 
 
 def test_grib1_legacy_and_local_grids_parity():
-    gribx = _require_v3_grids_extension()
+    gribx = _require_extended_grids_extension()
 
     raw_192_98 = _synth_grib1(
         192,

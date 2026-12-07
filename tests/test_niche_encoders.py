@@ -1,4 +1,4 @@
-"""Tests for Issue #45: GRIB2 5.50000 (spectral_ieee), GRIB1 grid_ieee, and GRIB1 grid_second_order encoders."""
+"""Tests for GRIB2 5.50000 (spectral_ieee), GRIB1 grid_ieee, and GRIB1 grid_second_order encoders."""
 
 from __future__ import annotations
 

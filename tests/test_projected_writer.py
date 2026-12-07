@@ -1,4 +1,4 @@
-"""Tests for Issue #31: O(1) 2D projected corner derivation in gribx.writer."""
+"""Tests for O(1) 2D projected corner derivation in gribx.writer."""
 
 from __future__ import annotations
 
