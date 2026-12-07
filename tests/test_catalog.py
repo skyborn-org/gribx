@@ -1,4 +1,4 @@
-"""Tests for Issue #54: opt-in persistent directory catalog (GribCatalog) & CLI."""
+"""Tests for opt-in persistent directory catalog (GribCatalog) & CLI."""
 
 from __future__ import annotations
 

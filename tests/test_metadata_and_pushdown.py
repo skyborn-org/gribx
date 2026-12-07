@@ -137,7 +137,7 @@ def test_filter_by_keys_parity_and_sequential_reuse(tmp_path: Path) -> None:
     )
     assert set(ds_multi.data_vars) == {"t", "u"}
 
-    # GribIndex parity against direct filter_by_keys (if Wave 2 PyO3 kwarg is present)
+    # GribIndex parity against direct filter_by_keys (if PyO3 kwarg is present)
     idx_full = GribIndex.open(str(grib_path))
     full_metas = idx_full.metadata()
     assert len(full_metas) == 18
@@ -171,7 +171,7 @@ def test_definitions_path_hot_overlay_with_filter_by_keys(tmp_path: Path) -> Non
 
     overlay_root = tmp_path / "defs"
     rule_txt = (
-        "'custom_v3_t' = {\n"
+        "'custom_overlay_t' = {\n"
         "  discipline = 0;\n"
         "  parameterCategory = 0;\n"
         "  parameterNumber = 0;\n"
@@ -188,15 +188,15 @@ def test_definitions_path_hot_overlay_with_filter_by_keys(tmp_path: Path) -> Non
     idx = GribIndex.open(str(grib_path), definitions_path=[str(overlay_root)])
     metas = idx.metadata()
     assert len(metas) == 2
-    assert metas[0]["shortName"] == "custom_v3_t"
+    assert metas[0]["shortName"] == "custom_overlay_t"
 
     ds_ov = gribx.open_dataset(
         str(grib_path),
         backend_kwargs={"definitions_path": [str(overlay_root)]},
-        filter_by_keys={"shortName": "custom_v3_t"},
+        filter_by_keys={"shortName": "custom_overlay_t"},
     )
-    assert list(ds_ov.data_vars) == ["custom_v3_t"]
-    assert float(ds_ov["custom_v3_t"].values[0, 0]) == pytest.approx(260.0, abs=1e-2)
+    assert list(ds_ov.data_vars) == ["custom_overlay_t"]
+    assert float(ds_ov["custom_overlay_t"].values[0, 0]) == pytest.approx(260.0, abs=1e-2)
 
 
 def test_cold_and_warm_sequential_filter_timing(tmp_path: Path) -> None:
@@ -253,9 +253,9 @@ def test_specialized_pdts_and_mars_sec2_roundtrip_read(tmp_path: Path) -> None:
     idx = GribIndex.open(str(path))
     metas = idx.metadata()
     assert len(metas) == len(msgs)
-    # Full PDT 4.53..4.91 surface parsing and Section 2 MARS keys land in _gribx_rs once Wave 2 rebuilds.
-    has_wave2 = any("marsClass" in m for m in metas)
-    if has_wave2:
+    # Full PDT 4.53..4.91 surface parsing and Section 2 MARS keys require _gribx_rs build support.
+    has_mars_sec2 = any("marsClass" in m for m in metas)
+    if has_mars_sec2:
         for m in metas:
             assert m["typeOfLevel"] == "isobaricInhPa"
             assert m["level"] == 500.0

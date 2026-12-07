@@ -1,4 +1,4 @@
-"""Comprehensive tests for Issue #36: GRIB2 second-order packing (5.50001 / 5.50002) Python & template wiring."""
+"""Comprehensive tests for GRIB2 second-order packing (5.50001 / 5.50002) Python & template wiring."""
 
 from __future__ import annotations
 

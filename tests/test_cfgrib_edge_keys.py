@@ -1,4 +1,4 @@
-"""Comprehensive tests for Issue #37: cfgrib-compatible edge metadata keys & lazy complex numberOfMissing."""
+"""Comprehensive tests for cfgrib-compatible edge metadata keys & lazy complex numberOfMissing."""
 
 from __future__ import annotations
 
@@ -102,7 +102,7 @@ def _build_grib2_complex_embedded_missing(drt: int = 3, mgmt: int = 2) -> bytes:
     return bytes(out)
 
 
-def test_issue37_all_17_keys_and_eccodes_crosscheck():
+def test_cfgrib_edge_keys_and_eccodes_crosscheck():
     # GRIB2 with pv & pl (reduced_gg)
     pl = [4, 8, 8, 4]
     pv = [0.0, 1000.0, 0.5, 0.25]

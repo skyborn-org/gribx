@@ -1,4 +1,4 @@
-"""Comprehensive tests for Issue #53: file-path multi-message template cloning in to_grib and streaming GribWriter."""
+"""Comprehensive tests for file-path multi-message template cloning in to_grib and streaming GribWriter."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""End-to-end integration tests for Projections (#8), Extra Codecs (#9), Extended PDTs (#10), and GRIB1/Bundling (#12)."""
+"""End-to-end integration tests for Projections, Extra Codecs, Extended PDTs, and GRIB1/Bundling."""
 
 from __future__ import annotations
 

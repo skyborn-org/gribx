@@ -1,4 +1,4 @@
-"""Tests for Issue #41: compact (values, validity_bitmap) decode, MaskedArray, and pure-Rust Arrow C Data Interface."""
+"""Tests for compact (values, validity_bitmap) decode, MaskedArray, and pure-Rust Arrow C Data Interface."""
 
 from __future__ import annotations
 

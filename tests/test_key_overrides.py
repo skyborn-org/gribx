@@ -1,4 +1,4 @@
-"""Comprehensive tests for Issue #34: extended GRIB2 template key_overrides and Section 1/2/4 patching."""
+"""Comprehensive tests for extended GRIB2 template key_overrides and Section 1/2/4 patching."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Tests for Issue #29: bitmapPresent/numberOfMissing read keys and projected GRID_TYPE_MAP alignment."""
+"""Tests for bitmapPresent/numberOfMissing read keys and projected GRID_TYPE_MAP alignment."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import pytest
 sys.dont_write_bytecode = True
 
 
-def _require_issue29_extension() -> Any:
+def _require_bitmap_meta_extension() -> Any:
     import gribx
 
     eccodes = pytest.importorskip("eccodes")
@@ -163,7 +163,7 @@ def _build_multi_submessage_grib2_with_reused_bitmap(
     return out_hdr + bytes(body) + b"7777"
 
 
-def test_hypercube_submessage_view_and_grid_type_map_issue29() -> None:
+def test_hypercube_submessage_view_and_grid_type_map() -> None:
     from gribx.hypercube import GRID_TYPE_MAP, SubmessageView, read_data_var_attrs
 
     view = SubmessageView(
@@ -229,7 +229,7 @@ def test_hypercube_submessage_view_and_grid_type_map_issue29() -> None:
 def test_grib2_bitmap_present_and_number_of_missing_parity(
     tmp_path: Path, use_bitmap: bool, n_missing: int
 ) -> None:
-    gribx = _require_issue29_extension()
+    gribx = _require_bitmap_meta_extension()
     raw, ec_bmp, ec_miss = _synth_grib2_bitmap(
         short_name="t",
         use_bitmap=use_bitmap,
@@ -269,7 +269,7 @@ def test_grib2_bitmap_present_and_number_of_missing_parity(
 def test_grib1_bitmap_present_and_number_of_missing_parity(
     tmp_path: Path, use_bitmap: bool, n_missing: int
 ) -> None:
-    gribx = _require_issue29_extension()
+    gribx = _require_bitmap_meta_extension()
     raw, ec_bmp, ec_miss = _synth_grib1_bitmap(
         short_name="t",
         use_bitmap=use_bitmap,
@@ -295,7 +295,7 @@ def test_grib1_bitmap_present_and_number_of_missing_parity(
 
 
 def test_grib2_reused_bitmap_254_and_filter_by_keys_pushdown(tmp_path: Path) -> None:
-    gribx = _require_issue29_extension()
+    gribx = _require_bitmap_meta_extension()
     eccodes = pytest.importorskip("eccodes")
 
     blob = _build_multi_submessage_grib2_with_reused_bitmap(n_missing_bmp=3)
@@ -364,7 +364,7 @@ def test_grib2_reused_bitmap_254_and_filter_by_keys_pushdown(tmp_path: Path) -> 
 
 
 def test_mercator_metadata_and_xarray_attrs_parity(tmp_path: Path) -> None:
-    gribx = _require_issue29_extension()
+    gribx = _require_bitmap_meta_extension()
     eccodes = pytest.importorskip("eccodes")
 
     gid = eccodes.codes_grib_new_from_samples("GRIB2")
@@ -420,7 +420,7 @@ def test_mercator_metadata_and_xarray_attrs_parity(tmp_path: Path) -> None:
 def test_polar_stereographic_metadata_and_xarray_attrs_parity(
     tmp_path: Path, proj_flag: int
 ) -> None:
-    gribx = _require_issue29_extension()
+    gribx = _require_bitmap_meta_extension()
     eccodes = pytest.importorskip("eccodes")
 
     gid = eccodes.codes_grib_new_from_samples("GRIB2")

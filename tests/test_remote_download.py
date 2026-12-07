@@ -1,4 +1,4 @@
-"""Mocked HTTP Range, probe, retry, S3-redirect, and selective GRIB download tests for Issue #74."""
+"""Mocked HTTP Range, probe, retry, S3-redirect, and selective GRIB download tests."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Comprehensive tests for Issue #35: GRIB1 reduced_gg, sh (spectral_simple/spectral_complex), and template cloning."""
+"""Comprehensive tests for GRIB1 reduced_gg, sh (spectral_simple/spectral_complex), and template cloning."""
 
 from __future__ import annotations
 

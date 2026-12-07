@@ -1,4 +1,4 @@
-"""Oracle parity tests for Issues #23 (Bi-Fourier 5.53) & #24 (5.1, 5.40000/5.40010, 5.50000/5.50001/5.50002, 33..64-bit)."""
+"""Oracle parity tests for Bi-Fourier (5.53) and extended codecs (5.1, 5.40000/5.40010, 5.50000/5.50001/5.50002, 33..64-bit)."""
 
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ def _bifourier_coeff_count(trunc_type: int, ni: int, nj: int) -> int:
     return total
 
 
-def _has_wave2_ext() -> bool:
+def _has_64bit_packing_ext() -> bool:
     import gribx
 
     try:
@@ -86,8 +86,8 @@ def _gribx_decode(raw: bytes) -> tuple[dict, np.ndarray]:
     try:
         arr = np.asarray(idx.decode_one(0, dtype="float64"), dtype=np.float64)
     except gribx.UnsupportedPackingError:
-        if not _has_wave2_ext():
-            pytest.skip("requires Wave-2 _gribx_rs rebuild")
+        if not _has_64bit_packing_ext():
+            pytest.skip("requires _gribx_rs build with extended codec support")
         raise
     return meta, arr
 

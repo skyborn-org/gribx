@@ -1,4 +1,4 @@
-"""Comprehensive tests for Issue #40: Polytope extract_polygon, 4D extract_trajectory,
+"""Comprehensive tests for Polytope extract_polygon, 4D extract_trajectory,
 native HEALPix/reduced_gg sparse slicing, ExtractionIterator, and md5GridSection guard."""
 
 from __future__ import annotations

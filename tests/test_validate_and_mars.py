@@ -1,4 +1,4 @@
-"""Tests for Issue #44: pure-Rust gribx validate / check_grib() and MARS-style range/list queries."""
+"""Tests for pure-Rust gribx validate / check_grib() and MARS-style range/list queries."""
 
 from __future__ import annotations
 

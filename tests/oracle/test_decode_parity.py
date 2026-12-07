@@ -13,7 +13,7 @@ import pytest
 
 sys.dont_write_bytecode = True
 
-PHASE2_PACKINGS = {
+SUPPORTED_PACKINGS = {
     "grid_simple",
     "grid_complex",
     "grid_complex_spatial_differencing",
@@ -38,7 +38,7 @@ PHASE2_PACKINGS = {
     "grid_simple_matrix",
 }
 
-PHASE3_REJECTED_PACKINGS: set[str] = set()
+UNSUPPORTED_PACKINGS: set[str] = set()
 
 
 def _resolve_corpus_dirs() -> list[tuple[str, pathlib.Path]]:
@@ -192,7 +192,7 @@ def test_decode_data_and_metadata_parity_across_corpus():
                     ec_meta["pv"] = None
 
                 packing = ec_meta["packingType"]
-                vals = eccodes.codes_get_values(gid) if (packing in PHASE2_PACKINGS or packing in PHASE3_REJECTED_PACKINGS) else None
+                vals = eccodes.codes_get_values(gid) if (packing in SUPPORTED_PACKINGS or packing in UNSUPPORTED_PACKINGS) else None
 
                 coords = None
                 gtype = ec_meta["gridType"]
@@ -245,7 +245,7 @@ def test_decode_data_and_metadata_parity_across_corpus():
                 np.testing.assert_allclose(gcoords["longitudes"], ec_lons, rtol=0.0, atol=1e-11)
 
             packing = ec_meta["packingType"]
-            if packing in PHASE2_PACKINGS and ec_vals is not None:
+            if packing in SUPPORTED_PACKINGS and ec_vals is not None:
                 checked_data += 1
                 gx_vals = idx.decode_one(i, dtype="float64", missing_value=9999.0, apply_alternative_row_scan=False)
                 assert gx_vals.shape == ec_vals.shape
@@ -254,7 +254,7 @@ def test_decode_data_and_metadata_parity_across_corpus():
                 else:
                     max_abs = float(np.max(np.abs(gx_vals - ec_vals)))
                     assert max_abs <= 1e-12, f"{grib_file.name}[{i}] ({packing}) max_abs={max_abs}"
-            elif packing in PHASE3_REJECTED_PACKINGS:
+            elif packing in UNSUPPORTED_PACKINGS:
                 checked_rejected += 1
                 with pytest.raises(gribx.UnsupportedPackingError) as exc_info:
                     idx.decode_one(i, dtype="float64")

@@ -195,7 +195,7 @@ jobs:
 
       - name: Run zero-ecCodes pytest suite
         shell: bash
-        run: python -B -m pytest -p no:cacheprovider -v tests/test_imports.py tests/test_pure_grib.py tests/test_issue65_typing_and_stubs.py
+        run: python -B -m pytest -p no:cacheprovider -v tests/test_imports.py tests/test_pure_grib.py tests/test_typing_and_stubs.py
 
   oracle-parity:
     needs: changes

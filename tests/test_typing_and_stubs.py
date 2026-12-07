@@ -1,4 +1,4 @@
-"""Tests for Issue #65: Python >=3.10 metadata, PEP 561 py.typed, _gribx_rs.pyi parity, and startup hygiene."""
+"""Tests for Python >=3.10 metadata, PEP 561 py.typed, _gribx_rs.pyi parity, and startup hygiene."""
 
 from __future__ import annotations
 

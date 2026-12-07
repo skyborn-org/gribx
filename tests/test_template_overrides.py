@@ -1,4 +1,4 @@
-"""Comprehensive tests for Issue #30: Section 1/4 template overrides, packing inheritance, and sub_index selection."""
+"""Comprehensive tests for Section 1/4 template overrides, packing inheritance, and sub_index selection."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Comprehensive integration & parity test suite for Wave 4 (#14 GribJump, #15 Remote, #16 MFDataset, #17 Filter/CLI)."""
+"""Comprehensive integration & parity test suite for GribJump, Remote Range, MFDataset, and Filter/CLI."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ def _eccodes_decode_msg(raw: bytes) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# #14: GribJump Regional Slicing, Point Extraction, and Sub-message Byte Plans
+# GribJump Regional Slicing, Point Extraction, and Sub-message Byte Plans
 # ---------------------------------------------------------------------------
 
 
@@ -267,7 +267,7 @@ def test_plan_submessage_byte_ranges_regular_ll_and_reduced_gg(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# #15: Remote HTTP Range Server, Sub-message Pull, Async, Timeout, Zero Proxy
+# Remote HTTP Range Server, Sub-message Pull, Async, Timeout, Zero Proxy
 # ---------------------------------------------------------------------------
 
 
@@ -641,7 +641,7 @@ def test_remote_submessage_byte_savings_large_simple():
 
 
 # ---------------------------------------------------------------------------
-# #16: open_mfdataset across 12 multi-hour/multi-var GRIB2 files
+# open_mfdataset across 12 multi-hour/multi-var GRIB2 files
 # ---------------------------------------------------------------------------
 
 
@@ -743,11 +743,11 @@ def test_open_mfdataset_12_files_glob_and_lazy_gribjump(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# #17: filter_grib, filter_grib_async, repack_grib, compare_grib, and CLI
+# filter_grib, filter_grib_async, repack_grib, compare_grib, and CLI
 # ---------------------------------------------------------------------------
 
 
-def test_filter_repack_compare_and_cli_wave4(tmp_path: Path):
+def test_filter_repack_compare_and_cli(tmp_path: Path):
     import gribx
 
     ni, nj = 24, 13
@@ -889,7 +889,7 @@ def test_filter_repack_compare_and_cli_wave4(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# Regression tests for verifier findings (#15, #16, #17)
+# Regression tests for remote, mfdataset, and filter edge cases
 # ---------------------------------------------------------------------------
 
 
