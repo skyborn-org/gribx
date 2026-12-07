@@ -3,26 +3,67 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import http.client
 import inspect
 import os
+import random
+import socket
+import ssl
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
-import numpy as np
-import xarray as xr
+from . import _gribx_rs
+from ._defs import defs_list_or_none
 
-from . import _gribx_rs, hypercube
+if TYPE_CHECKING:
+    import numpy as np
+    import xarray as xr
+
+    from . import hypercube as hypercube
 
 sys.dont_write_bytecode = True
 
 _DEFAULT_PREFIX_BYTES = 65536
 _DEFAULT_MAX_GAP_BYTES = 65536
 _DEFAULT_MAX_CHUNK_BYTES = 8 * 1024 * 1024
+_DEFAULT_PROBE_BYTES = 4096
+_DEFAULT_MAX_PROBE_MESSAGES = 256
+_DEFAULT_MAX_RETRIES = 3
+_DEFAULT_RETRY_BACKOFF = 0.5
+_RETRY_AFTER_CAP_SECONDS = 10.0
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+_TRANSIENT_TRANSPORT_ERRORS = (
+    ConnectionResetError,
+    BrokenPipeError,
+    ConnectionAbortedError,
+    http.client.RemoteDisconnected,
+    http.client.IncompleteRead,
+)
+_GRIB_SUFFIXES = (".grib2", ".grb2", ".grib", ".grb")
+
+
+def _is_transient_transport_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ssl.SSLError, socket.gaierror)):
+        return False
+    if isinstance(exc, _TRANSIENT_TRANSPORT_ERRORS):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, (TimeoutError, ssl.SSLError, socket.gaierror)):
+            return False
+        if isinstance(reason, _TRANSIENT_TRANSPORT_ERRORS):
+            return True
+    cause = getattr(exc, "__cause__", None) or getattr(exc, "os_error", None)
+    if isinstance(cause, BaseException) and cause is not exc:
+        return _is_transient_transport_error(cause)
+    return False
 
 
 def resolve_remote_url(url: str) -> str:
@@ -46,7 +87,27 @@ def _candidate_index_urls(url: str) -> list[str]:
     parsed = urllib.parse.urlsplit(url)
     query = f"?{parsed.query}" if parsed.query else ""
     base = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
-    return [f"{base}.index{query}", f"{base}.idx{query}"]
+    path_lower = parsed.path.lower()
+    candidates: list[str] = []
+    matched_ext: str | None = None
+    for ext in _GRIB_SUFFIXES:
+        if path_lower.endswith(ext):
+            matched_ext = ext
+            break
+    if matched_ext is not None:
+        stem_path = parsed.path[: -len(matched_ext)]
+        stem = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, stem_path, "", ""))
+        candidates.extend(
+            [
+                f"{base}.index{query}",
+                f"{stem}.index{query}",
+                f"{base}.idx{query}",
+                f"{stem}.idx{query}",
+            ]
+        )
+    else:
+        candidates.extend([f"{base}.index{query}", f"{base}.idx{query}"])
+    return list(dict.fromkeys(candidates))
 
 
 def parse_index(text: str, total_file_bytes: int | None = None) -> list[dict[str, Any]]:
@@ -87,6 +148,100 @@ def _build_opener(allow_env_proxy: bool) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def _rewrite_s3_region_redirect(
+    url: str,
+    status: int,
+    headers: Mapping[str, str],
+) -> str | None:
+    if status != 301:
+        return None
+    if headers.get("location"):
+        return None
+    region = (headers.get("x-amz-bucket-region") or "").strip()
+    if not region:
+        return None
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ""
+    suffix = ".s3.amazonaws.com"
+    if not host.lower().endswith(suffix) or len(host) <= len(suffix):
+        return None
+    bucket = host[: -len(suffix)]
+    new_netloc = f"{bucket}.s3.{region}.amazonaws.com"
+    if parsed.port is not None:
+        new_netloc = f"{new_netloc}:{parsed.port}"
+    return urllib.parse.urlunsplit(("https", new_netloc, parsed.path, parsed.query, ""))
+
+
+def _extract_total_bytes_from_headers(
+    status: int,
+    headers: Mapping[str, str],
+    body_len: int | None = None,
+) -> int | None:
+    if status == 206:
+        cr = headers.get("content-range", "")
+        if "/" in cr:
+            tail = cr.rsplit("/", 1)[1].strip()
+            if tail.isdigit():
+                return int(tail)
+        return None
+    if status == 200:
+        cl = headers.get("content-length")
+        if cl is not None:
+            cl_str = str(cl).strip()
+            if cl_str.isdigit():
+                return int(cl_str)
+        if body_len is not None:
+            return int(body_len)
+    return None
+
+
+def _compute_retry_delay(
+    attempt: int,
+    retry_backoff: float,
+    headers: Mapping[str, str] | None = None,
+) -> float:
+    base = max(0.0, float(retry_backoff)) * (2**attempt)
+    jitter = random.uniform(0.0, 0.25 * base) if base > 0.0 else 0.0
+    delay = min(_RETRY_AFTER_CAP_SECONDS, base + jitter)
+    if headers:
+        ra = headers.get("retry-after")
+        if ra is None:
+            for k, v in headers.items():
+                if str(k).lower() == "retry-after":
+                    ra = v
+                    break
+        if ra is not None:
+            try:
+                ra_val = float(str(ra).strip())
+            except ValueError:
+                ra_val = -1.0
+            if ra_val >= 0.0:
+                delay = min(_RETRY_AFTER_CAP_SECONDS, max(delay, ra_val))
+    return max(0.0, min(_RETRY_AFTER_CAP_SECONDS, delay))
+
+
+def _extract_http_error_info(exc: BaseException) -> tuple[int | None, dict[str, str]]:
+    status = getattr(exc, "code", None)
+    if status is None:
+        status = getattr(exc, "status", None)
+    if status is None:
+        status = getattr(exc, "status_code", None)
+    raw_headers = getattr(exc, "headers", None)
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        if status is None:
+            status = getattr(resp, "status_code", None)
+        if raw_headers is None:
+            raw_headers = getattr(resp, "headers", None)
+    hdrs: dict[str, str] = {}
+    if raw_headers is not None:
+        try:
+            hdrs = {str(k).lower(): str(v) for k, v in raw_headers.items()}
+        except Exception:
+            hdrs = {}
+    return (int(status) if status is not None else None), hdrs
+
+
 class _HttpKeepAliveClient:
     """Lightweight persistent HTTP/HTTPS connection pool for direct zero-proxy Range pulls."""
 
@@ -95,6 +250,20 @@ class _HttpKeepAliveClient:
         self.allow_env_proxy = allow_env_proxy
         self._conns: dict[tuple[str, str], http.client.HTTPConnection] = {}
         self._opener: urllib.request.OpenerDirector | None = None
+        self._redirect_hosts: dict[str, str] = {}
+
+    def _apply_cached_redirect(self, url: str) -> str:
+        parsed = urllib.parse.urlsplit(url)
+        new_netloc = self._redirect_hosts.get(parsed.netloc)
+        if new_netloc:
+            return urllib.parse.urlunsplit(("https", new_netloc, parsed.path, parsed.query, ""))
+        return url
+
+    def _remember_redirect(self, orig_url: str, rewritten_url: str) -> None:
+        orig_netloc = urllib.parse.urlsplit(orig_url).netloc
+        new_netloc = urllib.parse.urlsplit(rewritten_url).netloc
+        if orig_netloc and new_netloc:
+            self._redirect_hosts[orig_netloc] = new_netloc
 
     def fetch(
         self,
@@ -102,78 +271,174 @@ class _HttpKeepAliveClient:
         byte_range: tuple[int, int] | None,
         *,
         method: str = "GET",
+        max_retries: int = _DEFAULT_MAX_RETRIES,
+        retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
     ) -> tuple[bytes, dict[str, str]]:
-        resolved = resolve_remote_url(url)
-        if not self.allow_env_proxy:
-            parsed = urllib.parse.urlsplit(resolved)
-            scheme = parsed.scheme.lower()
-            if scheme in ("http", "https") and parsed.netloc:
-                path = parsed.path or "/"
-                if parsed.query:
-                    path = f"{path}?{parsed.query}"
-                headers: dict[str, str] = {"Connection": "keep-alive"}
-                if byte_range is not None:
-                    headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
-                key = (scheme, parsed.netloc)
-                for attempt in range(2):
-                    conn = self._conns.get(key)
-                    if conn is None:
-                        cls = (
-                            http.client.HTTPSConnection
-                            if scheme == "https"
-                            else http.client.HTTPConnection
-                        )
-                        conn = cls(parsed.netloc, timeout=self.timeout)
-                        self._conns[key] = conn
-                    try:
-                        conn.request(method, path, headers=headers)
-                        resp = conn.getresponse()
-                        status = resp.status
-                        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-                        body = b"" if method == "HEAD" else resp.read()
-                        if resp.will_close:
-                            self._conns.pop(key, None)
-                            conn.close()
-                        if 300 <= status < 400:
-                            break
-                        if status >= 400:
-                            raise urllib.error.HTTPError(
-                                resolved, status, resp.reason, resp.headers, None
-                            )
-                        if byte_range is not None and status == 200 and body:
-                            body = body[byte_range[0] : byte_range[1] + 1]
-                        return body, resp_headers
-                    except urllib.error.HTTPError:
-                        raise
-                    except TimeoutError:
-                        self._conns.pop(key, None)
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
-                        raise
-                    except (http.client.HTTPException, OSError):
-                        self._conns.pop(key, None)
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
-                        if attempt == 1:
-                            raise
-
-        if self._opener is None:
-            self._opener = _build_opener(self.allow_env_proxy)
-        headers_fb: dict[str, str] = {}
-        if byte_range is not None:
-            headers_fb["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
-        req = urllib.request.Request(resolved, headers=headers_fb, method=method)
-        with self._opener.open(req, timeout=self.timeout) as resp:
-            status = getattr(resp, "status", 200)
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()} if resp.headers else {}
-            body = b"" if method == "HEAD" else resp.read()
-        if byte_range is not None and status == 200 and body:
-            body = body[byte_range[0] : byte_range[1] + 1]
+        body, _, resp_headers = self.fetch_with_meta(
+            url,
+            byte_range,
+            method=method,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
+        )
         return body, resp_headers
+
+    def fetch_with_meta(
+        self,
+        url: str,
+        byte_range: tuple[int, int] | None,
+        *,
+        method: str = "GET",
+        max_retries: int = _DEFAULT_MAX_RETRIES,
+        retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+    ) -> tuple[bytes, int, dict[str, str]]:
+        current_url = self._apply_cached_redirect(resolve_remote_url(url))
+        retries = max(0, int(max_retries))
+        s3_redirected = False
+        attempt = 0
+
+        while True:
+            use_opener = self.allow_env_proxy
+            if not use_opener:
+                parsed = urllib.parse.urlsplit(current_url)
+                scheme = parsed.scheme.lower()
+                if scheme in ("http", "https") and parsed.netloc:
+                    path = parsed.path or "/"
+                    if parsed.query:
+                        path = f"{path}?{parsed.query}"
+                    headers: dict[str, str] = {"Connection": "keep-alive"}
+                    if byte_range is not None:
+                        headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+                    key = (scheme, parsed.netloc)
+                    for sock_try in range(2):
+                        conn = self._conns.get(key)
+                        if conn is None:
+                            cls = (
+                                http.client.HTTPSConnection
+                                if scheme == "https"
+                                else http.client.HTTPConnection
+                            )
+                            conn = cls(parsed.netloc, timeout=self.timeout)
+                            self._conns[key] = conn
+                        try:
+                            conn.request(method, path, headers=headers)
+                            resp = conn.getresponse()
+                            status = resp.status
+                            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                            body = b"" if method == "HEAD" else resp.read()
+                            if resp.will_close:
+                                self._conns.pop(key, None)
+                                conn.close()
+
+                            if status == 301 and not s3_redirected:
+                                rewritten = _rewrite_s3_region_redirect(
+                                    current_url, status, resp_headers
+                                )
+                                if rewritten is not None:
+                                    self._remember_redirect(current_url, rewritten)
+                                    current_url = rewritten
+                                    s3_redirected = True
+                                    break
+                            if 300 <= status < 400:
+                                use_opener = True
+                                break
+                            if status in _TRANSIENT_HTTP_STATUSES:
+                                if attempt < retries:
+                                    delay = _compute_retry_delay(
+                                        attempt, retry_backoff, resp_headers
+                                    )
+                                    if delay > 0.0:
+                                        time.sleep(delay)
+                                    attempt += 1
+                                    break
+                                raise urllib.error.HTTPError(
+                                    current_url, status, resp.reason, resp.headers, None
+                                )
+                            if status >= 400:
+                                raise urllib.error.HTTPError(
+                                    current_url, status, resp.reason, resp.headers, None
+                                )
+                            if status == 200 and "content-length" not in resp_headers and body:
+                                resp_headers["content-length"] = str(len(body))
+                            if byte_range is not None and status == 200 and body:
+                                body = body[byte_range[0] : byte_range[1] + 1]
+                            return body, status, resp_headers
+                        except urllib.error.HTTPError:
+                            raise
+                        except TimeoutError:
+                            self._conns.pop(key, None)
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                            raise
+                        except (http.client.HTTPException, OSError) as exc:
+                            self._conns.pop(key, None)
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                            if isinstance(exc, (ssl.SSLError, socket.gaierror)):
+                                raise
+                            if sock_try == 1:
+                                if _is_transient_transport_error(exc) and attempt < retries:
+                                    delay = _compute_retry_delay(attempt, retry_backoff)
+                                    if delay > 0.0:
+                                        time.sleep(delay)
+                                    attempt += 1
+                                    break
+                                raise
+                    if not use_opener:
+                        continue
+                else:
+                    use_opener = True
+
+            if self._opener is None:
+                self._opener = _build_opener(self.allow_env_proxy)
+            headers_fb: dict[str, str] = {}
+            if byte_range is not None:
+                headers_fb["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+            req = urllib.request.Request(current_url, headers=headers_fb, method=method)
+            try:
+                with self._opener.open(req, timeout=self.timeout) as resp:
+                    status = int(getattr(resp, "status", 200))
+                    resp_headers = (
+                        {k.lower(): v for k, v in resp.headers.items()} if resp.headers else {}
+                    )
+                    body = b"" if method == "HEAD" else resp.read()
+                if status == 200 and "content-length" not in resp_headers and body:
+                    resp_headers["content-length"] = str(len(body))
+                if byte_range is not None and status == 200 and body:
+                    body = body[byte_range[0] : byte_range[1] + 1]
+                return body, status, resp_headers
+            except urllib.error.HTTPError as exc:
+                err_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+                if exc.code == 301 and not s3_redirected:
+                    rewritten = _rewrite_s3_region_redirect(current_url, 301, err_headers)
+                    if rewritten is not None:
+                        self._remember_redirect(current_url, rewritten)
+                        current_url = rewritten
+                        s3_redirected = True
+                        continue
+                if exc.code in _TRANSIENT_HTTP_STATUSES and attempt < retries:
+                    delay = _compute_retry_delay(attempt, retry_backoff, err_headers)
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                raise
+            except TimeoutError:
+                raise
+            except (http.client.HTTPException, OSError) as exc:
+                if _is_transient_transport_error(exc) and attempt < retries:
+                    delay = _compute_retry_delay(attempt, retry_backoff)
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError):
+                    raise exc.reason
+                raise
 
     def close(self) -> None:
         for conn in self._conns.values():
@@ -184,6 +449,99 @@ class _HttpKeepAliveClient:
         self._conns.clear()
 
 
+def _maybe_apply_s3_redirect(
+    current_url: str,
+    status: int | None,
+    headers: Mapping[str, str],
+    s3_redirected: bool,
+    redirect_cache: dict[str, str] | None,
+) -> str | None:
+    if s3_redirected or status != 301:
+        return None
+    rewritten = _rewrite_s3_region_redirect(current_url, 301, headers)
+    if rewritten is None:
+        return None
+    if redirect_cache is not None:
+        orig_netloc = urllib.parse.urlsplit(current_url).netloc
+        new_netloc = urllib.parse.urlsplit(rewritten).netloc
+        if orig_netloc and new_netloc:
+            redirect_cache[orig_netloc] = new_netloc
+    return rewritten
+
+
+def _fetch_http_sync_with_meta(
+    url: str,
+    byte_range: tuple[int, int] | None,
+    *,
+    connect_timeout: float,
+    read_timeout: float,
+    allow_env_proxy: bool,
+    method: str = "GET",
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+    redirect_cache: dict[str, str] | None = None,
+) -> tuple[bytes, int, dict[str, str]]:
+    current_url = resolve_remote_url(url)
+    if redirect_cache:
+        parsed = urllib.parse.urlsplit(current_url)
+        new_netloc = redirect_cache.get(parsed.netloc)
+        if new_netloc:
+            current_url = urllib.parse.urlunsplit(("https", new_netloc, parsed.path, parsed.query, ""))
+    timeout = _effective_timeout(connect_timeout, read_timeout)
+    headers: dict[str, str] = {}
+    if byte_range is not None:
+        start, end_inclusive = byte_range
+        headers["Range"] = f"bytes={start}-{end_inclusive}"
+    opener = _build_opener(allow_env_proxy)
+    retries = max(0, int(max_retries))
+    s3_redirected = False
+    attempt = 0
+
+    while True:
+        req = urllib.request.Request(current_url, headers=headers, method=method)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                status = int(getattr(resp, "status", 200))
+                resp_headers = (
+                    {k.lower(): v for k, v in resp.headers.items()} if resp.headers else {}
+                )
+                body = b"" if method == "HEAD" else resp.read()
+            if status == 200 and "content-length" not in resp_headers and body:
+                resp_headers["content-length"] = str(len(body))
+            if byte_range is not None and status == 200 and body:
+                start, end_inclusive = byte_range
+                body = body[start : end_inclusive + 1]
+            return body, status, resp_headers
+        except TimeoutError:
+            raise
+        except urllib.error.HTTPError as exc:
+            err_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            rewritten = _maybe_apply_s3_redirect(
+                current_url, exc.code, err_headers, s3_redirected, redirect_cache
+            )
+            if rewritten is not None:
+                current_url = rewritten
+                s3_redirected = True
+                continue
+            if exc.code in _TRANSIENT_HTTP_STATUSES and attempt < retries:
+                delay = _compute_retry_delay(attempt, retry_backoff, err_headers)
+                if delay > 0.0:
+                    time.sleep(delay)
+                attempt += 1
+                continue
+            raise
+        except (http.client.HTTPException, OSError) as exc:
+            if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError):
+                raise exc.reason
+            if _is_transient_transport_error(exc) and attempt < retries:
+                delay = _compute_retry_delay(attempt, retry_backoff)
+                if delay > 0.0:
+                    time.sleep(delay)
+                attempt += 1
+                continue
+            raise
+
+
 def _fetch_http_sync(
     url: str,
     byte_range: tuple[int, int] | None,
@@ -192,22 +550,19 @@ def _fetch_http_sync(
     read_timeout: float,
     allow_env_proxy: bool,
     method: str = "GET",
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
 ) -> tuple[bytes, dict[str, str]]:
-    resolved = resolve_remote_url(url)
-    timeout = _effective_timeout(connect_timeout, read_timeout)
-    headers: dict[str, str] = {}
-    if byte_range is not None:
-        start, end_inclusive = byte_range
-        headers["Range"] = f"bytes={start}-{end_inclusive}"
-    req = urllib.request.Request(resolved, headers=headers, method=method)
-    opener = _build_opener(allow_env_proxy)
-    with opener.open(req, timeout=timeout) as resp:
-        status = getattr(resp, "status", 200)
-        resp_headers = {k.lower(): v for k, v in resp.headers.items()} if resp.headers else {}
-        body = b"" if method == "HEAD" else resp.read()
-    if byte_range is not None and status == 200 and body:
-        start, end_inclusive = byte_range
-        body = body[start : end_inclusive + 1]
+    body, _, resp_headers = _fetch_http_sync_with_meta(
+        url,
+        byte_range,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+        allow_env_proxy=allow_env_proxy,
+        method=method,
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
+    )
     return body, resp_headers
 
 
@@ -218,36 +573,39 @@ def _probe_content_length_sync(
     read_timeout: float,
     allow_env_proxy: bool,
     fetcher: Callable[..., Any] | None = None,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
 ) -> int | None:
     if fetcher is not None:
         return None
     try:
-        _, hdrs = _fetch_http_sync(
+        _, status, hdrs = _fetch_http_sync_with_meta(
             url,
             None,
             connect_timeout=connect_timeout,
             read_timeout=read_timeout,
             allow_env_proxy=allow_env_proxy,
             method="HEAD",
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
         )
-        if "content-length" in hdrs:
-            return int(hdrs["content-length"])
+        total = _extract_total_bytes_from_headers(status, hdrs)
+        if total is not None:
+            return total
     except Exception:
         pass
     try:
-        _, hdrs = _fetch_http_sync(
+        _, status, hdrs = _fetch_http_sync_with_meta(
             url,
             (0, 0),
             connect_timeout=connect_timeout,
             read_timeout=read_timeout,
             allow_env_proxy=allow_env_proxy,
             method="GET",
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
         )
-        cr = hdrs.get("content-range", "")
-        if "/" in cr:
-            tail = cr.rsplit("/", 1)[1].strip()
-            if tail.isdigit():
-                return int(tail)
+        return _extract_total_bytes_from_headers(status, hdrs)
     except Exception:
         pass
     return None
@@ -377,81 +735,373 @@ async def _invoke_async_fetcher(
     return bytes(res_or_coro)
 
 
+def _invoke_sync_fetcher_with_retry(
+    fetcher: Callable[..., Any],
+    url: str,
+    byte_range: tuple[int, int] | None,
+    *,
+    connect_timeout: float,
+    read_timeout: float,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+) -> bytes:
+    retries = max(0, int(max_retries))
+    for attempt in range(retries + 1):
+        try:
+            return _invoke_sync_fetcher(
+                fetcher,
+                url,
+                byte_range,
+                connect_timeout=connect_timeout,
+                read_timeout=read_timeout,
+            )
+        except TimeoutError:
+            raise
+        except Exception as exc:
+            status, hdrs = _extract_http_error_info(exc)
+            if status in _TRANSIENT_HTTP_STATUSES and attempt < retries:
+                delay = _compute_retry_delay(attempt, retry_backoff, hdrs)
+                if delay > 0.0:
+                    time.sleep(delay)
+                continue
+            raise
+    raise RuntimeError("unreachable")
+
+
+async def _invoke_async_fetcher_with_retry(
+    fetcher: Callable[..., Any],
+    url: str,
+    byte_range: tuple[int, int] | None,
+    *,
+    connect_timeout: float,
+    read_timeout: float,
+    req_timeout: float,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+) -> bytes:
+    retries = max(0, int(max_retries))
+    for attempt in range(retries + 1):
+        try:
+            return await asyncio.wait_for(
+                _invoke_async_fetcher(
+                    fetcher,
+                    url,
+                    byte_range,
+                    connect_timeout=connect_timeout,
+                    read_timeout=read_timeout,
+                ),
+                timeout=req_timeout,
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            raise
+        except Exception as exc:
+            status, hdrs = _extract_http_error_info(exc)
+            if status in _TRANSIENT_HTTP_STATUSES and attempt < retries:
+                delay = _compute_retry_delay(attempt, retry_backoff, hdrs)
+                if delay > 0.0:
+                    await asyncio.sleep(delay)
+                continue
+            raise
+    raise RuntimeError("unreachable")
+
+
+async def _consume_async_session_response(
+    resp: Any,
+    byte_range: tuple[int, int] | None,
+    method: str,
+) -> tuple[bytes, int, dict[str, str], Any]:
+    status_raw = getattr(resp, "status", None)
+    if status_raw is None:
+        status_raw = getattr(resp, "status_code", None)
+    status = 200 if status_raw is None else int(status_raw)
+    raw_hdrs = getattr(resp, "headers", None)
+    resp_headers = (
+        {str(k).lower(): str(v) for k, v in raw_hdrs.items()} if raw_hdrs else {}
+    )
+    if status == 301 or status in _TRANSIENT_HTTP_STATUSES:
+        return b"", status, resp_headers, resp
+    resp.raise_for_status()
+    if method == "HEAD":
+        data = b""
+    elif callable(getattr(resp, "read", None)):
+        maybe_bytes = resp.read()
+        data = bytes(await maybe_bytes) if inspect.isawaitable(maybe_bytes) else bytes(maybe_bytes)
+    elif callable(getattr(resp, "aread", None)):
+        data = bytes(await resp.aread())
+    elif hasattr(resp, "content"):
+        data = bytes(resp.content)
+    else:
+        raise TypeError("session response must implement read(), aread(), or content")
+    if status == 200 and "content-length" not in resp_headers and data:
+        resp_headers["content-length"] = str(len(data))
+    if byte_range is not None and status == 200 and data:
+        data = data[byte_range[0] : byte_range[1] + 1]
+    return data, status, resp_headers, resp
+
+
+async def _fetch_session_async_with_meta(
+    session: Any,
+    url: str,
+    byte_range: tuple[int, int] | None,
+    *,
+    req_timeout: float,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+    redirect_cache: dict[str, str] | None = None,
+    method: str = "GET",
+) -> tuple[bytes, int, dict[str, str]]:
+    current_url = resolve_remote_url(url)
+    if redirect_cache:
+        parsed = urllib.parse.urlsplit(current_url)
+        new_netloc = redirect_cache.get(parsed.netloc)
+        if new_netloc:
+            current_url = urllib.parse.urlunsplit(("https", new_netloc, parsed.path, parsed.query, ""))
+    headers = {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"} if byte_range is not None else {}
+    retries = max(0, int(max_retries))
+    s3_redirected = False
+
+    async def _single_req(target: str) -> tuple[bytes, int, dict[str, str], Any]:
+        req_fn: Any = getattr(session, "head", None) if method == "HEAD" else getattr(session, "get")
+        if method == "HEAD" and not callable(req_fn):
+            req_fn = getattr(session, "get")
+        req_obj = req_fn(target, headers=headers)
+        if hasattr(req_obj, "__aenter__"):
+            async with req_obj as resp:
+                return await _consume_async_session_response(resp, byte_range, method)
+        if inspect.isawaitable(req_obj):
+            resp = await req_obj
+            try:
+                return await _consume_async_session_response(resp, byte_range, method)
+            finally:
+                aclose = getattr(resp, "aclose", None)
+                if callable(aclose):
+                    maybe_close = aclose()
+                    if inspect.isawaitable(maybe_close):
+                        await maybe_close
+        raise TypeError("session.get() must return an async context manager or awaitable response")
+
+    attempt = 0
+    while True:
+        try:
+            data, status, resp_headers, resp_obj = await asyncio.wait_for(
+                _single_req(current_url), timeout=req_timeout
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            raise
+        except Exception as exc:
+            status_err, hdrs_err = _extract_http_error_info(exc)
+            rewritten = _maybe_apply_s3_redirect(
+                current_url, status_err, hdrs_err, s3_redirected, redirect_cache
+            )
+            if rewritten is not None:
+                current_url = rewritten
+                s3_redirected = True
+                continue
+            if status_err in _TRANSIENT_HTTP_STATUSES and attempt < retries:
+                delay = _compute_retry_delay(attempt, retry_backoff, hdrs_err)
+                if delay > 0.0:
+                    await asyncio.sleep(delay)
+                attempt += 1
+                continue
+            if _is_transient_transport_error(exc) and attempt < retries:
+                delay = _compute_retry_delay(attempt, retry_backoff)
+                if delay > 0.0:
+                    await asyncio.sleep(delay)
+                attempt += 1
+                continue
+            raise
+
+        if status == 301:
+            rewritten = _maybe_apply_s3_redirect(
+                current_url, 301, resp_headers, s3_redirected, redirect_cache
+            )
+            if rewritten is not None:
+                current_url = rewritten
+                s3_redirected = True
+                continue
+            resp_obj.raise_for_status()
+        if status in _TRANSIENT_HTTP_STATUSES:
+            if attempt < retries:
+                delay = _compute_retry_delay(attempt, retry_backoff, resp_headers)
+                if delay > 0.0:
+                    await asyncio.sleep(delay)
+                attempt += 1
+                continue
+            resp_obj.raise_for_status()
+        return data, status, resp_headers
+
+
+def _normalize_date_token(val: Any) -> str | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return f"{val:08d}" if val >= 0 else str(val)
+    s = str(val).strip()
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        s = f"{s[:4]}{s[5:7]}{s[8:10]}"
+    return s
+
+
 def _compile_entry_matcher(
-    filter_by_keys: Mapping[str, Any] | None,
+    filter_by_keys: Mapping[str, Any] | Callable[[Mapping[str, Any]], bool] | None,
 ) -> Callable[[Mapping[str, Any]], bool]:
+    if filter_by_keys is None:
+        return lambda _entry: True
+    if callable(filter_by_keys):
+        return filter_by_keys
     if not filter_by_keys:
         return lambda _entry: True
     from .filter import _compile_mars_matcher
 
     checks: list[Callable[[Mapping[str, Any], Mapping[str, Any]], bool]] = []
     for key, raw_target in filter_by_keys.items():
-        pred = _compile_mars_matcher(key, raw_target)
+        is_pred_callable = callable(raw_target)
+        pred = raw_target if is_pred_callable else _compile_mars_matcher(key, raw_target)
         if key in ("shortName", "short_name", "param"):
-            def _chk_param(entry: Mapping[str, Any], attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
-                sn = entry.get("short_name") or attrs.get("param")
+            def _chk_param(
+                entry: Mapping[str, Any],
+                attrs: Mapping[str, Any],
+                _pred: Any = pred,
+                _is_cb: bool = is_pred_callable,
+            ) -> bool:
+                sn = entry.get("short_name") or attrs.get("param") or attrs.get("shortName")
                 pid = entry.get("param_id")
+                if _is_cb:
+                    return (sn is not None and bool(_pred(sn))) or (
+                        sn is None and pid is not None and bool(_pred(int(pid)))
+                    )
                 return bool(_pred(sn) or (pid is not None and _pred(int(pid))))
             checks.append(_chk_param)
         elif key in ("paramId", "param_id"):
-            def _chk_pid(entry: Mapping[str, Any], _attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
+            def _chk_pid(entry: Mapping[str, Any], attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
                 val = entry.get("param_id")
+                if val is None:
+                    val = attrs.get("paramId")
                 return val is not None and bool(_pred(int(val)))
             checks.append(_chk_pid)
         elif key in ("typeOfLevel", "type_of_level", "levtype"):
-            def _chk_tol(entry: Mapping[str, Any], attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
-                val = entry.get("type_of_level") or attrs.get("levtype")
+            def _chk_tol(
+                entry: Mapping[str, Any],
+                attrs: Mapping[str, Any],
+                _pred: Any = pred,
+                _is_cb: bool = is_pred_callable,
+            ) -> bool:
+                val = entry.get("type_of_level") or attrs.get("levtype") or attrs.get("typeOfLevel")
+                if _is_cb:
+                    return val is not None and bool(_pred(val))
                 return bool(_pred(val))
             checks.append(_chk_tol)
         elif key in ("level", "levelist"):
-            def _chk_lvl(entry: Mapping[str, Any], _attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
+            def _chk_lvl(entry: Mapping[str, Any], attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
                 val = entry.get("level")
+                if val is None:
+                    val = attrs.get("levelist") if attrs.get("levelist") is not None else attrs.get("level")
                 return val is not None and bool(_pred(float(val)))
             checks.append(_chk_lvl)
         elif key in ("dataDate", "date"):
-            def _chk_date(entry: Mapping[str, Any], _attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
+            raw_choices = (
+                list(raw_target)
+                if (not is_pred_callable and isinstance(raw_target, (list, tuple, set)))
+                else ([] if is_pred_callable else [raw_target])
+            )
+            norm_date_choices = {
+                tok for c in raw_choices if (tok := _normalize_date_token(c)) is not None
+            }
+
+            def _chk_date(
+                entry: Mapping[str, Any],
+                attrs: Mapping[str, Any],
+                _pred: Any = pred,
+                _is_cb: bool = is_pred_callable,
+                _norm_choices: set[str] = norm_date_choices,
+            ) -> bool:
                 val = entry.get("date")
-                return val is not None and bool(_pred(val))
+                if val is None:
+                    val = attrs.get("dataDate") if attrs.get("dataDate") is not None else attrs.get("date")
+                if val is None:
+                    return False
+                if _is_cb:
+                    return bool(_pred(val))
+                norm_val = _normalize_date_token(val)
+                if norm_val is not None and norm_val in _norm_choices:
+                    return True
+                if bool(_pred(val)):
+                    return True
+                if norm_val is not None:
+                    if bool(_pred(norm_val)):
+                        return True
+                    if norm_val.isdigit() and bool(_pred(int(norm_val))):
+                        return True
+                return False
             checks.append(_chk_date)
         elif key in ("dataTime", "time"):
             choices = (
                 list(raw_target)
-                if isinstance(raw_target, (list, tuple, set))
-                else [raw_target]
+                if (not is_pred_callable and isinstance(raw_target, (list, tuple, set)))
+                else ([] if is_pred_callable else [raw_target])
             )
             norm_choices = {str(c).zfill(4) if str(c).isdigit() else str(c) for c in choices}
 
             def _chk_time(
                 entry: Mapping[str, Any],
-                _attrs: Mapping[str, Any],
+                attrs: Mapping[str, Any],
                 _pred: Any = pred,
+                _is_cb: bool = is_pred_callable,
                 _norm_choices: set[str] = norm_choices,
             ) -> bool:
                 val = entry.get("time")
                 if val is None:
+                    val = attrs.get("dataTime") if attrs.get("dataTime") is not None else attrs.get("time")
+                if val is None:
                     return False
+                if _is_cb:
+                    return bool(_pred(val))
                 norm_val = str(val).zfill(4) if str(val).isdigit() else str(val)
-                return norm_val in _norm_choices or bool(_pred(val))
+                return (
+                    norm_val in _norm_choices
+                    or bool(_pred(val))
+                    or (str(val).isdigit() and bool(_pred(int(val))))
+                )
 
             checks.append(_chk_time)
-        elif key in ("step", "endStep", "startStep"):
-            def _chk_step(entry: Mapping[str, Any], _attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
-                val = entry.get("step")
-                return val is not None and bool(_pred(val))
+        elif key in ("step", "endStep", "startStep", "stepRange"):
+            def _chk_step(
+                entry: Mapping[str, Any],
+                attrs: Mapping[str, Any],
+                _key: str = key,
+                _pred: Any = pred,
+                _is_cb: bool = is_pred_callable,
+            ) -> bool:
+                val = attrs.get("stepRange") if _key == "stepRange" else None
+                if val is None:
+                    val = entry.get("step")
+                if val is None:
+                    val = attrs.get(_key) or attrs.get("stepRange") or attrs.get("endStep")
+                if val is None:
+                    return False
+                if _is_cb:
+                    return bool(_pred(val))
+                return bool(_pred(val)) or (
+                    isinstance(val, str) and val.isdigit() and bool(_pred(int(val)))
+                )
             checks.append(_chk_step)
         elif key == "number":
-            def _chk_num(entry: Mapping[str, Any], _attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
+            def _chk_num(entry: Mapping[str, Any], attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
                 val = entry.get("number")
+                if val is None:
+                    val = attrs.get("number")
                 return val is not None and bool(_pred(int(val)))
             checks.append(_chk_num)
         else:
             def _chk_attr(
-                _entry: Mapping[str, Any],
+                entry: Mapping[str, Any],
                 attrs: Mapping[str, Any],
                 _key: str = key,
                 _pred: Any = pred,
             ) -> bool:
                 val = attrs.get(_key)
+                if val is None:
+                    val = entry.get(_key)
                 return val is not None and bool(_pred(val))
             checks.append(_chk_attr)
 
@@ -467,12 +1117,17 @@ def _compile_entry_matcher(
     return _matches
 
 
-def _match_entry(entry: Mapping[str, Any], filter_by_keys: Mapping[str, Any] | None) -> bool:
+def _match_entry(
+    entry: Mapping[str, Any],
+    filter_by_keys: Mapping[str, Any] | Callable[[Mapping[str, Any]], bool] | None,
+) -> bool:
     return _compile_entry_matcher(filter_by_keys)(entry)
 
 
 def _normalize_lon_range(lon_arr: np.ndarray, lo: float, hi: float) -> np.ndarray:
     """Return boolean mask of ``lon_arr`` points inside ``[lo, hi]`` modulo 360 degrees."""
+    import numpy as np
+
     lo_m = lo % 360.0
     hi_m = hi % 360.0
     arr_m = np.mod(lon_arr, 360.0)
@@ -521,6 +1176,10 @@ def _resolve_regional_ranges(
     lon_slice: Any,
 ) -> tuple[list[tuple[int, int]], dict[str, Any]]:
     """Compute coalesced ``RangeSpec`` list and output grid metadata for ``lat_slice`` / ``lon_slice``."""
+    import numpy as np
+
+    from . import hypercube
+
     kind = grid_coords["kind"]
     if kind == "regular_1d":
         lats = np.asarray(grid_coords["latitudes"], dtype=np.float64)
@@ -656,9 +1315,16 @@ def _build_dataset_from_sliced_messages(
     geo_info: dict[str, Any],
     *,
     decode_times: bool = True,
-    values_dtype: np.dtype[Any] = np.dtype("float32"),
+    values_dtype: Any = None,
 ) -> xr.Dataset:
     """Assemble an ``xr.Dataset`` from sub-message HTTP Range decoded regional arrays."""
+    import numpy as np
+    import xarray as xr
+
+    from . import hypercube
+
+    if values_dtype is None:
+        values_dtype = np.dtype("float32")
     by_var: dict[str, list[tuple[dict[str, Any], np.ndarray]]] = {}
     for info, arr in zip(inspected, decoded_arrays):
         meta = info["meta"]
@@ -796,6 +1462,8 @@ def _apply_region_isel(
 ) -> xr.Dataset:
     if lat_slice is None and lon_slice is None:
         return ds
+    import numpy as np
+
     kind = grid_coords["kind"]
     if kind == "regular_1d":
         lats = np.asarray(grid_coords["latitudes"], dtype=np.float64)
@@ -843,14 +1511,21 @@ def _apply_region_isel(
 
 
 def _finalize_entries(
-    idx_text: str,
-    filter_by_keys: Mapping[str, Any] | None,
+    idx_text: str | None,
+    filter_by_keys: Mapping[str, Any] | Callable[[Mapping[str, Any]], bool] | None,
     total_file_bytes: int | None,
     *,
     entries: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    if entries is None or total_file_bytes is not None:
+    if entries is None:
+        if idx_text is None:
+            raise ValueError("either idx_text or entries must be provided")
         entries = parse_index(idx_text, total_file_bytes=total_file_bytes)
+    elif total_file_bytes is not None and any(e.get("length") is None for e in entries):
+        if idx_text is not None:
+            entries = parse_index(idx_text, total_file_bytes=total_file_bytes)
+        else:
+            entries = _normalize_entries(entries, total_file_bytes=total_file_bytes)
     if filter_by_keys:
         matcher = _compile_entry_matcher(filter_by_keys)
         matched = [e for e in entries if matcher(e)]
@@ -1201,13 +1876,14 @@ _DECODE_PARAM_NAMES = frozenset(
 
 def _open_from_chunks_and_slice(
     chunks: Sequence[bytes | bytearray | memoryview],
-    filter_by_keys: Mapping[str, Any] | None,
+    filter_by_keys: Mapping[str, Any] | Callable[[Mapping[str, Any]], bool] | None,
     dataset_kwargs: Mapping[str, Any],
     *,
     prefix0: bytes | None = None,
     lat_slice: Any = None,
     lon_slice: Any = None,
 ) -> xr.Dataset:
+    from . import hypercube
     from .xarray_plugin import GribxDataStore, _decode_store_to_dataset, apply_preferred_chunks
 
     ds_kwargs = dict(dataset_kwargs)
@@ -1221,9 +1897,6 @@ def _open_from_chunks_and_slice(
             backend_kwargs.setdefault(key, val)
         else:
             raise TypeError(f"unexpected dataset keyword argument {key!r}")
-
-    if filter_by_keys and "filter_by_keys" not in backend_kwargs:
-        backend_kwargs["filter_by_keys"] = dict(filter_by_keys)
 
     read_keys = backend_kwargs.get("read_keys", ())
     errors = str(backend_kwargs.get("errors", "warn"))
@@ -1255,12 +1928,9 @@ def _is_missing_index_error(exc: Exception) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code in (400, 403, 404, 405, 410)
     if isinstance(exc, urllib.error.URLError):
-        reason = exc.reason
-        if isinstance(reason, (TimeoutError, ConnectionError)):
-            return False
         return False
-    status = getattr(exc, "status", None)
-    if isinstance(status, int):
+    status, _ = _extract_http_error_info(exc)
+    if status is not None:
         return status in (400, 403, 404, 405, 410)
     return isinstance(exc, (FileNotFoundError, KeyError, LookupError))
 
@@ -1293,10 +1963,1191 @@ def _record_jump_stats(
     return st
 
 
+def _normalize_entries(
+    entries: Iterable[Mapping[str, Any]],
+    *,
+    total_file_bytes: int | None = None,
+) -> list[dict[str, Any]]:
+    """Normalize snake_case or ecCodes camelCase remote index entries into canonical dicts."""
+    normalized: list[dict[str, Any]] = []
+    _core_skip = frozenset(
+        {
+            "msg_index",
+            "offset",
+            "_offset",
+            "length",
+            "_length",
+            "short_name",
+            "shortName",
+            "param_id",
+            "paramId",
+            "type_of_level",
+            "typeOfLevel",
+            "level",
+            "date",
+            "dataDate",
+            "time",
+            "dataTime",
+            "step",
+            "endStep",
+            "number",
+            "attrs",
+            "_inferred",
+        }
+    )
+
+    for idx, raw in enumerate(entries):
+        off_raw = raw.get("offset")
+        if off_raw is None:
+            off_raw = raw.get("_offset")
+        if off_raw is None:
+            raise ValueError(f"remote index entry {idx} missing 'offset' / '_offset'")
+        offset = int(off_raw)
+        if offset < 0:
+            raise ValueError(f"remote index entry {idx} has negative offset {offset}")
+
+        len_raw = raw.get("length")
+        if len_raw is None:
+            len_raw = raw.get("_length")
+        length = int(len_raw) if len_raw is not None else None
+        if length is not None and length < 0:
+            raise ValueError(f"remote index entry {idx} has negative length {length}")
+
+        msg_idx_raw = raw.get("msg_index")
+        msg_index = int(msg_idx_raw) if msg_idx_raw is not None else idx
+
+        short_name_raw = raw.get("short_name")
+        if short_name_raw is None:
+            short_name_raw = raw.get("shortName")
+        if short_name_raw is None:
+            short_name_raw = raw.get("param")
+        short_name = str(short_name_raw) if short_name_raw is not None else None
+
+        param_id_raw = raw.get("param_id")
+        if param_id_raw is None:
+            param_id_raw = raw.get("paramId")
+        param_id = int(param_id_raw) if param_id_raw is not None else None
+
+        tol_raw = raw.get("type_of_level")
+        if tol_raw is None:
+            tol_raw = raw.get("typeOfLevel")
+        if tol_raw is None:
+            tol_raw = raw.get("levtype")
+        type_of_level = str(tol_raw) if tol_raw is not None else None
+
+        level_raw = raw.get("level")
+        if level_raw is None:
+            level_raw = raw.get("levelist")
+        level: float | None
+        if level_raw is None:
+            level = None
+        else:
+            try:
+                level = float(level_raw)
+            except (TypeError, ValueError):
+                level = None
+
+        date_raw = raw.get("date")
+        if date_raw is None:
+            date_raw = raw.get("dataDate")
+        date_str = _normalize_date_token(date_raw)
+
+        time_raw = raw.get("time")
+        if time_raw is None:
+            time_raw = raw.get("dataTime")
+        if time_raw is None:
+            time_str = None
+        else:
+            t_s = str(time_raw).strip()
+            time_str = t_s.zfill(4) if t_s.isdigit() else t_s
+
+        step_raw = raw.get("step")
+        if step_raw is None:
+            step_raw = raw.get("endStep")
+        if step_raw is None:
+            step_raw = raw.get("stepRange")
+        step_str = str(step_raw) if step_raw is not None else None
+
+        number_raw = raw.get("number")
+        number = int(number_raw) if number_raw is not None else None
+
+        raw_attrs = raw.get("attrs")
+        attrs: dict[str, Any] = dict(raw_attrs) if isinstance(raw_attrs, Mapping) else {}
+        for k, v in raw.items():
+            if k not in _core_skip and v is not None and k not in attrs:
+                attrs[str(k)] = v
+
+        item: dict[str, Any] = {
+            "msg_index": msg_index,
+            "offset": offset,
+            "length": length,
+            "short_name": short_name,
+            "param_id": param_id,
+            "type_of_level": type_of_level,
+            "level": level,
+            "date": date_str,
+            "time": time_str,
+            "step": step_str,
+            "number": number,
+            "attrs": attrs,
+        }
+        if raw.get("_inferred"):
+            item["_inferred"] = True
+        normalized.append(item)
+
+    if total_file_bytes is not None and any(e["length"] is None for e in normalized):
+        order = sorted(range(len(normalized)), key=lambda i: normalized[i]["offset"])
+        for pos, idx in enumerate(order):
+            if normalized[idx]["length"] is None:
+                if pos + 1 < len(order):
+                    nxt_off = normalized[order[pos + 1]]["offset"]
+                    normalized[idx]["length"] = max(0, nxt_off - normalized[idx]["offset"])
+                else:
+                    normalized[idx]["length"] = max(0, int(total_file_bytes) - normalized[idx]["offset"])
+    return normalized
+
+
+def _entry_from_prefix_info(
+    msg_index: int,
+    offset: int,
+    info: Mapping[str, Any],
+) -> dict[str, Any]:
+    meta = info["meta"]
+    msg_len = int(info["msg_len"])
+    attrs: dict[str, Any] = {}
+    for k, v in meta.items():
+        if v is not None and not isinstance(v, (list, dict)):
+            attrs[str(k)] = v
+    step_val = meta.get("endStep")
+    if step_val is None or step_val == "unavailable":
+        step_val = meta.get("stepRange")
+    raw_entry: dict[str, Any] = {
+        "msg_index": msg_index,
+        "offset": int(offset),
+        "length": msg_len,
+        "shortName": meta.get("shortName"),
+        "paramId": meta.get("paramId"),
+        "typeOfLevel": meta.get("typeOfLevel"),
+        "level": meta.get("level"),
+        "dataDate": meta.get("dataDate"),
+        "dataTime": meta.get("dataTime"),
+        "step": step_val,
+        "number": meta.get("number"),
+        "attrs": attrs,
+    }
+    return _normalize_entries([raw_entry])[0]
+
+
+def _regular_var_key(entry: Mapping[str, Any]) -> tuple[Any, ...]:
+    attrs = entry.get("attrs") or {}
+    return (
+        entry.get("short_name"),
+        entry.get("param_id"),
+        entry.get("type_of_level"),
+        entry.get("level"),
+        entry.get("number"),
+        attrs.get("stepType"),
+        attrs.get("dataType"),
+    )
+
+
+def _regular_time_key(entry: Mapping[str, Any]) -> tuple[str | None, str | None, str | None]:
+    return (
+        entry.get("date"),
+        entry.get("time"),
+        entry.get("step"),
+    )
+
+
+def _parse_grib_datetime(date_str: str | None, time_str: str | None) -> datetime.datetime | None:
+    if not date_str or len(date_str) != 8 or not date_str.isdigit():
+        return None
+    t_norm = (time_str or "0000").strip()
+    if not t_norm.isdigit():
+        return None
+    t_norm = t_norm.zfill(4)
+    hh = int(t_norm[:2])
+    mm = int(t_norm[2:4])
+    if hh >= 24 or mm >= 60:
+        return None
+    try:
+        return datetime.datetime(int(date_str[:4]), int(date_str[4:6]), int(date_str[6:8]), hh, mm)
+    except ValueError:
+        return None
+
+
+def _compute_time_progression(
+    t0: tuple[str | None, str | None, str | None],
+    t1: tuple[str | None, str | None, str | None],
+) -> Callable[[int], tuple[str | None, str | None, str | None]]:
+    d0, tm0, s0 = t0
+    d1, tm1, s1 = t1
+    if (d0, tm0) != (d1, tm1):
+        if s0 != s1:
+            raise ValueError(f"irregular time/step progression from {t0!r} to {t1!r}")
+        dt0 = _parse_grib_datetime(d0, tm0)
+        dt1 = _parse_grib_datetime(d1, tm1)
+        if dt0 is None or dt1 is None or dt1 <= dt0:
+            raise ValueError(f"non-monotonic or unparseable date/time progression {t0!r} -> {t1!r}")
+        delta = dt1 - dt0
+
+        def _predict_dt(block_idx: int) -> tuple[str | None, str | None, str | None]:
+            dt = dt0 + delta * block_idx
+            return (f"{dt.year:04d}{dt.month:02d}{dt.day:02d}", f"{dt.hour:02d}{dt.minute:02d}", s0)
+
+        return _predict_dt
+
+    if s0 != s1 and s0 is not None and s1 is not None:
+        try:
+            i0 = int(s0)
+            i1 = int(s1)
+        except ValueError as exc:
+            raise ValueError(f"cannot infer non-integer step progression {s0!r} -> {s1!r}") from exc
+        step_delta = i1 - i0
+        if step_delta <= 0:
+            raise ValueError(f"non-monotonic step progression {s0!r} -> {s1!r}")
+
+        def _predict_step(block_idx: int) -> tuple[str | None, str | None, str | None]:
+            return (d0, tm0, str(i0 + step_delta * block_idx))
+
+        return _predict_step
+
+    raise ValueError(f"cannot infer time progression from {t0!r} to {t1!r}")
+
+
+def _build_inferred_regular_entries(
+    n_slots: int,
+    stride: int,
+    template: Sequence[Mapping[str, Any]],
+    probed_cache: Mapping[int, dict[str, Any]],
+    predict_time: Callable[[int], tuple[str | None, str | None, str | None]],
+) -> list[dict[str, Any]]:
+    k_per_time = len(template)
+    n_times = n_slots // k_per_time
+    out: list[dict[str, Any]] = []
+    for block_idx in range(n_times):
+        pred_date, pred_time, pred_step = predict_time(block_idx)
+        for inner_idx in range(k_per_time):
+            slot_idx = block_idx * k_per_time + inner_idx
+            existing = probed_cache.get(slot_idx)
+            if existing is not None:
+                entry = dict(existing)
+                entry["attrs"] = dict(existing.get("attrs", {}))
+                entry.pop("_inferred", None)
+                out.append(entry)
+                continue
+            tmpl = template[inner_idx]
+            attrs = dict(tmpl.get("attrs", {}))
+            if pred_date is not None:
+                attrs["dataDate"] = int(pred_date) if pred_date.isdigit() else pred_date
+            if pred_time is not None:
+                attrs["dataTime"] = int(pred_time) if pred_time.isdigit() else pred_time
+            if pred_step is not None:
+                step_val: Any = int(pred_step) if pred_step.isdigit() else pred_step
+                attrs["endStep"] = step_val
+                attrs["startStep"] = step_val
+                attrs["stepRange"] = pred_step
+            out.append(
+                {
+                    "msg_index": slot_idx,
+                    "offset": slot_idx * stride,
+                    "length": tmpl["length"],
+                    "short_name": tmpl.get("short_name"),
+                    "param_id": tmpl.get("param_id"),
+                    "type_of_level": tmpl.get("type_of_level"),
+                    "level": tmpl.get("level"),
+                    "date": pred_date,
+                    "time": pred_time,
+                    "step": pred_step,
+                    "number": tmpl.get("number"),
+                    "attrs": attrs,
+                    "_inferred": True,
+                }
+            )
+    return out
+
+
+def _inspect_probe_bytes(
+    hdr: bytes,
+    offset: int,
+    msg_index: int,
+    *,
+    prefer_local: bool,
+    defs_list: list[str] | None,
+    fetch_extra: Callable[[int, int], bytes] | None = None,
+    total_file_bytes: int | None = None,
+) -> dict[str, Any]:
+    for step_i in range(4):
+        needed = _gribx_rs.probe_prefix_needed_bytes(hdr)
+        if needed is not None and int(needed) > len(hdr) and fetch_extra is not None:
+            extra_end = offset + int(needed) - 1
+            if total_file_bytes is not None:
+                extra_end = min(extra_end, total_file_bytes - 1)
+            if extra_end >= offset + len(hdr):
+                hdr = hdr + fetch_extra(offset + len(hdr), extra_end)
+        try:
+            info = _gribx_rs.inspect_grib_prefix(
+                hdr,
+                prefer_local=prefer_local,
+                definitions_path=defs_list,
+                include_coords=False,
+            )
+            return _entry_from_prefix_info(msg_index, offset, info)
+        except ValueError:
+            if fetch_extra is None or step_i == 3:
+                raise
+            next_needed = _gribx_rs.probe_prefix_needed_bytes(hdr)
+            if next_needed is not None and int(next_needed) > len(hdr):
+                grow_target = int(next_needed)
+            else:
+                grow_target = max(len(hdr) * 4, 65536)
+                if len(hdr) >= 16 and hdr[:4] == b"GRIB" and hdr[7] == 2:
+                    grow_target = min(grow_target, int.from_bytes(hdr[8:16], "big"))
+            extra_end = offset + grow_target - 1
+            if total_file_bytes is not None:
+                extra_end = min(extra_end, total_file_bytes - 1)
+            if extra_end < offset + len(hdr):
+                raise
+            hdr = hdr + fetch_extra(offset + len(hdr), extra_end)
+    raise RuntimeError("unreachable")
+
+
+def _validate_probe_args(
+    stride_bytes: int | Literal["auto"] | None,
+    probe_bytes: int,
+    max_probe_messages: int,
+) -> tuple[int | Literal["auto"] | None, int, int]:
+    if stride_bytes is not None and stride_bytes != "auto":
+        if isinstance(stride_bytes, bool) or not isinstance(stride_bytes, int) or stride_bytes <= 0:
+            raise ValueError(f"stride_bytes must be a positive integer, 'auto', or None, got {stride_bytes!r}")
+    p_bytes = int(probe_bytes)
+    if p_bytes < 64:
+        raise ValueError(f"probe_bytes must be >= 64, got {probe_bytes!r}")
+    m_msgs = int(max_probe_messages)
+    if m_msgs < 1:
+        raise ValueError(f"max_probe_messages must be >= 1, got {max_probe_messages!r}")
+    return stride_bytes, p_bytes, m_msgs
+
+
+def _probe_remote_index_sync_impl(
+    url: str,
+    *,
+    stride_bytes: int | Literal["auto"] | None,
+    probe_bytes: int,
+    max_probe_messages: int,
+    fetch_obj_range: Callable[[tuple[int, int]], bytes],
+    get_total_bytes: Callable[[], int | None],
+    prefer_local: bool,
+    defs_list: list[str] | None,
+) -> tuple[list[dict[str, Any]], int | None]:
+    stride_bytes, probe_bytes, max_probe_messages = _validate_probe_args(
+        stride_bytes, probe_bytes, max_probe_messages
+    )
+    probed_by_slot: dict[int, dict[str, Any]] = {}
+
+    def fetch_window(off: int, length: int) -> bytes:
+        tot = get_total_bytes()
+        end = off + length - 1
+        if tot is not None:
+            if off >= tot:
+                return b""
+            end = min(end, tot - 1)
+        if end < off:
+            return b""
+        return fetch_obj_range((off, end))
+
+    def probe_at(off: int, msg_index: int, *, allow_pad_skip: bool = False) -> tuple[dict[str, Any] | None, bytes]:
+        hdr = fetch_window(off, probe_bytes)
+        if not hdr:
+            return None, b""
+        if hdr[:4] != b"GRIB":
+            if allow_pad_skip:
+                pad = hdr.find(b"GRIB")
+                if pad > 0 and all(b == 0 for b in hdr[:pad]):
+                    off = off + pad
+                    hdr = hdr[pad:]
+                    if len(hdr) < probe_bytes:
+                        tot = get_total_bytes()
+                        extra = fetch_window(off + len(hdr), probe_bytes - len(hdr))
+                        if extra:
+                            hdr = hdr + extra
+                elif all(b == 0 for b in hdr):
+                    tot = get_total_bytes()
+                    if tot is None or off + len(hdr) >= tot:
+                        return None, b""
+            if hdr[:4] != b"GRIB":
+                raise ValueError(f"expected GRIB magic at offset {off}")
+
+        entry = _inspect_probe_bytes(
+            hdr,
+            off,
+            msg_index,
+            prefer_local=prefer_local,
+            defs_list=defs_list,
+            fetch_extra=lambda s, e: fetch_obj_range((s, e)),
+            total_file_bytes=get_total_bytes(),
+        )
+        return entry, hdr
+
+    entry0, hdr0 = probe_at(0, 0)
+    if entry0 is None:
+        raise ValueError(f"empty remote GRIB object at {url!r}")
+    probed_by_slot[0] = entry0
+    msg0_len = int(entry0["length"])
+    total_bytes = get_total_bytes()
+
+    if total_bytes is not None and msg0_len == total_bytes:
+        return [entry0], total_bytes
+
+    fixed_stride: int | None = None
+    n_slots: int | None = None
+
+    if isinstance(stride_bytes, int):
+        if msg0_len > stride_bytes:
+            raise ValueError(f"message 0 length ({msg0_len}) exceeds fixed stride_bytes ({stride_bytes})")
+        fixed_stride = stride_bytes
+        if total_bytes is not None:
+            if total_bytes % fixed_stride != 0:
+                raise ValueError(
+                    f"total_file_bytes ({total_bytes}) is not divisible by stride_bytes ({fixed_stride})"
+                )
+            n_slots = total_bytes // fixed_stride
+            for s_idx in sorted({idx for idx in (1, n_slots // 2, n_slots - 1) if 0 < idx < n_slots}):
+                magic = fetch_window(s_idx * fixed_stride, 4)
+                if magic != b"GRIB":
+                    raise ValueError(
+                        f"expected GRIB magic at slot {s_idx} (offset {s_idx * fixed_stride})"
+                    )
+    elif stride_bytes == "auto" and total_bytes is not None:
+        tail0 = hdr0[msg0_len:] if len(hdr0) > msg0_len else b""
+        if len(tail0) < 4:
+            tail0 = fetch_window(msg0_len, 4096)
+        pad_idx = tail0.find(b"GRIB")
+        if pad_idx != -1 and all(b == 0 for b in tail0[:pad_idx]):
+            cand = msg0_len + pad_idx
+            if cand > 0 and total_bytes % cand == 0:
+                n_cand = total_bytes // cand
+                anchors_ok = True
+                for s_idx in sorted({idx for idx in (1, n_cand // 2, n_cand - 1) if 0 < idx < n_cand}):
+                    if fetch_window(s_idx * cand, 4) != b"GRIB":
+                        anchors_ok = False
+                        break
+                if anchors_ok:
+                    fixed_stride = cand
+                    n_slots = n_cand
+
+    if fixed_stride is not None:
+        if n_slots is None:
+            # No total_bytes exposed (e.g. custom headerless fetcher): probe sequentially by stride
+            entries = [entry0]
+            for s_idx in range(1, max_probe_messages):
+                ent, _ = probe_at(s_idx * fixed_stride, s_idx)
+                if ent is None:
+                    break
+                if int(ent["length"]) > fixed_stride:
+                    raise ValueError(
+                        f"slot {s_idx} length ({ent['length']}) exceeds stride_bytes ({fixed_stride})"
+                    )
+                entries.append(ent)
+            return entries, get_total_bytes()
+
+        if n_slots <= max_probe_messages:
+            entries = [entry0]
+            for s_idx in range(1, n_slots):
+                ent, _ = probe_at(s_idx * fixed_stride, s_idx)
+                assert ent is not None
+                entries.append(ent)
+            return entries, total_bytes
+
+        def get_slot(s_idx: int) -> dict[str, Any]:
+            cached = probed_by_slot.get(s_idx)
+            if cached is not None:
+                return cached
+            ent, _ = probe_at(s_idx * fixed_stride, s_idx)
+            if ent is None:
+                raise ValueError(f"unexpected EOF probing slot {s_idx}")
+            probed_by_slot[s_idx] = ent
+            return ent
+
+        t0 = _regular_time_key(entry0)
+        lo = 0
+        hi = 1
+        while hi < n_slots:
+            if _regular_time_key(get_slot(hi)) != t0:
+                break
+            lo = hi
+            hi *= 2
+        if hi >= n_slots:
+            if _regular_time_key(get_slot(n_slots - 1)) == t0:
+                raise ValueError(
+                    "cannot infer regular structure: all slots share the same time key and exceed max_probe_messages"
+                )
+            hi = n_slots - 1
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if _regular_time_key(get_slot(mid)) == t0:
+                lo = mid
+            else:
+                hi = mid
+        slots_per_time = hi
+        if slots_per_time <= 0 or slots_per_time >= n_slots:
+            raise ValueError(f"cannot infer regular structure with slots_per_time={slots_per_time}")
+        if n_slots % slots_per_time != 0:
+            raise ValueError(
+                f"irregular fixed-stride structure: n_slots={n_slots} not divisible by slots_per_time={slots_per_time}"
+            )
+        if slots_per_time > max(max_probe_messages * 16, 4096):
+            raise ValueError(f"slots_per_time={slots_per_time} exceeds regular-structure probe budget")
+
+        template: list[dict[str, Any]] = [entry0]
+        for j in range(1, slots_per_time):
+            ent = get_slot(j)
+            if _regular_time_key(ent) != t0:
+                raise ValueError(f"irregular time key at slot {j} within first block")
+            template.append(ent)
+
+        first_b1 = get_slot(slots_per_time)
+        if _regular_var_key(first_b1) != _regular_var_key(template[0]) or first_b1["length"] != template[0]["length"]:
+            raise ValueError("irregular inner variable cycle at second time block")
+        predict_time = _compute_time_progression(t0, _regular_time_key(first_b1))
+
+        n_times = n_slots // slots_per_time
+        anchor_blocks = sorted({b for b in (1, 2, n_times // 2, n_times - 1) if 1 <= b < n_times})
+        anchor_inners = sorted({0, slots_per_time // 2, slots_per_time - 1})
+        for b in anchor_blocks:
+            expected_t = predict_time(b)
+            for j in anchor_inners:
+                ent = get_slot(b * slots_per_time + j)
+                if _regular_var_key(ent) != _regular_var_key(template[j]):
+                    raise ValueError(f"irregular variable at block {b}, inner slot {j}")
+                if _regular_time_key(ent) != expected_t:
+                    raise ValueError(f"irregular time at block {b}, inner slot {j}: {ent!r}")
+                if ent["length"] != template[j]["length"]:
+                    raise ValueError(f"irregular message length at block {b}, inner slot {j}")
+
+        return (
+            _build_inferred_regular_entries(n_slots, fixed_stride, template, probed_by_slot, predict_time),
+            total_bytes,
+        )
+
+    # Variable-stride sequential header-hop
+    entries = [entry0]
+    offset = int(entry0["offset"]) + msg0_len
+    while len(entries) < max_probe_messages:
+        tot = get_total_bytes()
+        if tot is not None and offset >= tot:
+            break
+        ent, _ = probe_at(offset, len(entries), allow_pad_skip=True)
+        if ent is None:
+            break
+        entries.append(ent)
+        offset = int(ent["offset"]) + int(ent["length"])
+    return entries, get_total_bytes()
+
+
+def probe_remote_index(
+    url: str,
+    stride_bytes: int | Literal["auto"] | None = None,
+    probe_bytes: int = _DEFAULT_PROBE_BYTES,
+    max_probe_messages: int = _DEFAULT_MAX_PROBE_MESSAGES,
+    connect_timeout: float = 10.0,
+    read_timeout: float = 30.0,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+    fetcher: Callable[..., Any] | None = None,
+    allow_env_proxy: bool = False,
+    prefer_local: bool = False,
+    definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Discover GRIB message offsets and metadata via HTTP Range header probes without sidecars."""
+    http_client = (
+        _HttpKeepAliveClient(_effective_timeout(connect_timeout, read_timeout), allow_env_proxy)
+        if fetcher is None
+        else None
+    )
+    observed_total: list[int | None] = [None]
+    defs_list = defs_list_or_none(definitions_path)
+
+    def fetch_obj_range(byte_range: tuple[int, int]) -> bytes:
+        if fetcher is not None:
+            return _invoke_sync_fetcher_with_retry(
+                fetcher,
+                url,
+                byte_range,
+                connect_timeout=connect_timeout,
+                read_timeout=read_timeout,
+                max_retries=max_retries,
+                retry_backoff=retry_backoff,
+            )
+        assert http_client is not None
+        body, status, hdrs = http_client.fetch_with_meta(
+            url,
+            byte_range,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
+        )
+        tot = _extract_total_bytes_from_headers(status, hdrs, len(body))
+        if tot is not None:
+            observed_total[0] = tot
+        return body
+
+    try:
+        entries, _ = _probe_remote_index_sync_impl(
+            url,
+            stride_bytes=stride_bytes,
+            probe_bytes=probe_bytes,
+            max_probe_messages=max_probe_messages,
+            fetch_obj_range=fetch_obj_range,
+            get_total_bytes=lambda: observed_total[0],
+            prefer_local=prefer_local,
+            defs_list=defs_list,
+        )
+        return entries
+    finally:
+        if http_client is not None:
+            http_client.close()
+
+
+async def _probe_remote_index_async_impl(
+    url: str,
+    *,
+    stride_bytes: int | Literal["auto"] | None,
+    probe_bytes: int,
+    max_probe_messages: int,
+    fetch_obj_range: Callable[[tuple[int, int]], Any],
+    get_total_bytes: Callable[[], int | None],
+    prefer_local: bool,
+    defs_list: list[str] | None,
+) -> tuple[list[dict[str, Any]], int | None]:
+    stride_bytes, probe_bytes, max_probe_messages = _validate_probe_args(
+        stride_bytes, probe_bytes, max_probe_messages
+    )
+    probed_by_slot: dict[int, dict[str, Any]] = {}
+
+    async def fetch_window(off: int, length: int) -> bytes:
+        tot = get_total_bytes()
+        end = off + length - 1
+        if tot is not None:
+            if off >= tot:
+                return b""
+            end = min(end, tot - 1)
+        if end < off:
+            return b""
+        return await fetch_obj_range((off, end))
+
+    async def probe_at(
+        off: int, msg_index: int, *, allow_pad_skip: bool = False
+    ) -> tuple[dict[str, Any] | None, bytes]:
+        hdr = await fetch_window(off, probe_bytes)
+        if not hdr:
+            return None, b""
+        if hdr[:4] != b"GRIB":
+            if allow_pad_skip:
+                pad = hdr.find(b"GRIB")
+                if pad > 0 and all(b == 0 for b in hdr[:pad]):
+                    off = off + pad
+                    hdr = hdr[pad:]
+                    if len(hdr) < probe_bytes:
+                        extra = await fetch_window(off + len(hdr), probe_bytes - len(hdr))
+                        if extra:
+                            hdr = hdr + extra
+                elif all(b == 0 for b in hdr):
+                    tot = get_total_bytes()
+                    if tot is None or off + len(hdr) >= tot:
+                        return None, b""
+            if hdr[:4] != b"GRIB":
+                raise ValueError(f"expected GRIB magic at offset {off}")
+
+        tot = get_total_bytes()
+        for step_i in range(4):
+            needed = _gribx_rs.probe_prefix_needed_bytes(hdr)
+            if needed is not None and int(needed) > len(hdr):
+                extra_end = off + int(needed) - 1
+                if tot is not None:
+                    extra_end = min(extra_end, tot - 1)
+                if extra_end >= off + len(hdr):
+                    hdr = hdr + await fetch_obj_range((off + len(hdr), extra_end))
+            try:
+                info = _gribx_rs.inspect_grib_prefix(
+                    hdr,
+                    prefer_local=prefer_local,
+                    definitions_path=defs_list,
+                    include_coords=False,
+                )
+                return _entry_from_prefix_info(msg_index, off, info), hdr
+            except ValueError:
+                if step_i == 3:
+                    raise
+                next_needed = _gribx_rs.probe_prefix_needed_bytes(hdr)
+                if next_needed is not None and int(next_needed) > len(hdr):
+                    grow_target = int(next_needed)
+                else:
+                    grow_target = max(len(hdr) * 4, 65536)
+                    if len(hdr) >= 16 and hdr[:4] == b"GRIB" and hdr[7] == 2:
+                        grow_target = min(grow_target, int.from_bytes(hdr[8:16], "big"))
+                extra_end = off + grow_target - 1
+                if tot is not None:
+                    extra_end = min(extra_end, tot - 1)
+                if extra_end < off + len(hdr):
+                    raise
+                hdr = hdr + await fetch_obj_range((off + len(hdr), extra_end))
+        raise RuntimeError("unreachable")
+
+    entry0, hdr0 = await probe_at(0, 0)
+    if entry0 is None:
+        raise ValueError(f"empty remote GRIB object at {url!r}")
+    probed_by_slot[0] = entry0
+    msg0_len = int(entry0["length"])
+    total_bytes = get_total_bytes()
+
+    if total_bytes is not None and msg0_len == total_bytes:
+        return [entry0], total_bytes
+
+    fixed_stride: int | None = None
+    n_slots: int | None = None
+
+    if isinstance(stride_bytes, int):
+        if msg0_len > stride_bytes:
+            raise ValueError(f"message 0 length ({msg0_len}) exceeds fixed stride_bytes ({stride_bytes})")
+        fixed_stride = stride_bytes
+        if total_bytes is not None:
+            if total_bytes % fixed_stride != 0:
+                raise ValueError(
+                    f"total_file_bytes ({total_bytes}) is not divisible by stride_bytes ({fixed_stride})"
+                )
+            n_slots = total_bytes // fixed_stride
+            check_slots = sorted({idx for idx in (1, n_slots // 2, n_slots - 1) if 0 < idx < n_slots})
+            if check_slots:
+                magics = await asyncio.gather(*(fetch_window(idx * fixed_stride, 4) for idx in check_slots))
+                for s_idx, magic in zip(check_slots, magics):
+                    if magic != b"GRIB":
+                        raise ValueError(
+                            f"expected GRIB magic at slot {s_idx} (offset {s_idx * fixed_stride})"
+                        )
+    elif stride_bytes == "auto" and total_bytes is not None:
+        tail0 = hdr0[msg0_len:] if len(hdr0) > msg0_len else b""
+        if len(tail0) < 4:
+            tail0 = await fetch_window(msg0_len, 4096)
+        pad_idx = tail0.find(b"GRIB")
+        if pad_idx != -1 and all(b == 0 for b in tail0[:pad_idx]):
+            cand = msg0_len + pad_idx
+            if cand > 0 and total_bytes % cand == 0:
+                n_cand = total_bytes // cand
+                check_slots = sorted({idx for idx in (1, n_cand // 2, n_cand - 1) if 0 < idx < n_cand})
+                magics = (
+                    await asyncio.gather(*(fetch_window(idx * cand, 4) for idx in check_slots))
+                    if check_slots
+                    else []
+                )
+                if all(m == b"GRIB" for m in magics):
+                    fixed_stride = cand
+                    n_slots = n_cand
+
+    if fixed_stride is not None:
+        if n_slots is None:
+            entries = [entry0]
+            for s_idx in range(1, max_probe_messages):
+                ent, _ = await probe_at(s_idx * fixed_stride, s_idx)
+                if ent is None:
+                    break
+                if int(ent["length"]) > fixed_stride:
+                    raise ValueError(
+                        f"slot {s_idx} length ({ent['length']}) exceeds stride_bytes ({fixed_stride})"
+                    )
+                entries.append(ent)
+            return entries, get_total_bytes()
+
+        if n_slots <= max_probe_messages:
+            rest = await asyncio.gather(*(probe_at(s_idx * fixed_stride, s_idx) for s_idx in range(1, n_slots)))
+            entries = [entry0] + [ent for ent, _ in rest if ent is not None]
+            return entries, total_bytes
+
+        async def get_slot(s_idx: int) -> dict[str, Any]:
+            cached = probed_by_slot.get(s_idx)
+            if cached is not None:
+                return cached
+            ent, _ = await probe_at(s_idx * fixed_stride, s_idx)
+            if ent is None:
+                raise ValueError(f"unexpected EOF probing slot {s_idx}")
+            probed_by_slot[s_idx] = ent
+            return ent
+
+        async def ensure_slots(indices: Sequence[int]) -> None:
+            missing = [idx for idx in dict.fromkeys(indices) if idx not in probed_by_slot]
+            if not missing:
+                return
+            res = await asyncio.gather(*(probe_at(idx * fixed_stride, idx) for idx in missing))
+            for idx, (ent, _) in zip(missing, res):
+                if ent is None:
+                    raise ValueError(f"unexpected EOF probing slot {idx}")
+                probed_by_slot[idx] = ent
+
+        t0 = _regular_time_key(entry0)
+        lo = 0
+        hi = 1
+        while hi < n_slots:
+            if _regular_time_key(await get_slot(hi)) != t0:
+                break
+            lo = hi
+            hi *= 2
+        if hi >= n_slots:
+            if _regular_time_key(await get_slot(n_slots - 1)) == t0:
+                raise ValueError(
+                    "cannot infer regular structure: all slots share the same time key and exceed max_probe_messages"
+                )
+            hi = n_slots - 1
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if _regular_time_key(await get_slot(mid)) == t0:
+                lo = mid
+            else:
+                hi = mid
+        slots_per_time = hi
+        if slots_per_time <= 0 or slots_per_time >= n_slots:
+            raise ValueError(f"cannot infer regular structure with slots_per_time={slots_per_time}")
+        if n_slots % slots_per_time != 0:
+            raise ValueError(
+                f"irregular fixed-stride structure: n_slots={n_slots} not divisible by slots_per_time={slots_per_time}"
+            )
+        if slots_per_time > max(max_probe_messages * 16, 4096):
+            raise ValueError(f"slots_per_time={slots_per_time} exceeds regular-structure probe budget")
+
+        await ensure_slots(list(range(1, slots_per_time)))
+        template = [probed_by_slot[j] for j in range(slots_per_time)]
+        for j, ent in enumerate(template):
+            if _regular_time_key(ent) != t0:
+                raise ValueError(f"irregular time key at slot {j} within first block")
+
+        first_b1 = await get_slot(slots_per_time)
+        if _regular_var_key(first_b1) != _regular_var_key(template[0]) or first_b1["length"] != template[0]["length"]:
+            raise ValueError("irregular inner variable cycle at second time block")
+        predict_time = _compute_time_progression(t0, _regular_time_key(first_b1))
+
+        n_times = n_slots // slots_per_time
+        anchor_blocks = sorted({b for b in (1, 2, n_times // 2, n_times - 1) if 1 <= b < n_times})
+        anchor_inners = sorted({0, slots_per_time // 2, slots_per_time - 1})
+        await ensure_slots([b * slots_per_time + j for b in anchor_blocks for j in anchor_inners])
+        for b in anchor_blocks:
+            expected_t = predict_time(b)
+            for j in anchor_inners:
+                ent = probed_by_slot[b * slots_per_time + j]
+                if _regular_var_key(ent) != _regular_var_key(template[j]):
+                    raise ValueError(f"irregular variable at block {b}, inner slot {j}")
+                if _regular_time_key(ent) != expected_t:
+                    raise ValueError(f"irregular time at block {b}, inner slot {j}: {ent!r}")
+                if ent["length"] != template[j]["length"]:
+                    raise ValueError(f"irregular message length at block {b}, inner slot {j}")
+
+        return (
+            _build_inferred_regular_entries(n_slots, fixed_stride, template, probed_by_slot, predict_time),
+            total_bytes,
+        )
+
+    entries = [entry0]
+    offset = int(entry0["offset"]) + msg0_len
+    while len(entries) < max_probe_messages:
+        tot = get_total_bytes()
+        if tot is not None and offset >= tot:
+            break
+        ent, _ = await probe_at(offset, len(entries), allow_pad_skip=True)
+        if ent is None:
+            break
+        entries.append(ent)
+        offset = int(ent["offset"]) + int(ent["length"])
+    return entries, get_total_bytes()
+
+
+async def probe_remote_index_async(
+    url: str,
+    stride_bytes: int | Literal["auto"] | None = None,
+    probe_bytes: int = _DEFAULT_PROBE_BYTES,
+    max_probe_messages: int = _DEFAULT_MAX_PROBE_MESSAGES,
+    connect_timeout: float = 10.0,
+    read_timeout: float = 30.0,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+    max_concurrency: int = 8,
+    session: Any = None,
+    fetcher: Callable[..., Any] | None = None,
+    allow_env_proxy: bool = False,
+    prefer_local: bool = False,
+    definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Async counterpart to :func:`probe_remote_index` with bounded concurrency."""
+    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+    req_timeout = _effective_timeout(connect_timeout, read_timeout)
+    observed_total: list[int | None] = [None]
+    redirect_cache: dict[str, str] = {}
+    defs_list = defs_list_or_none(definitions_path)
+
+    async def fetch_obj_range(byte_range: tuple[int, int]) -> bytes:
+        async with sem:
+            if fetcher is not None:
+                return await _invoke_async_fetcher_with_retry(
+                    fetcher,
+                    url,
+                    byte_range,
+                    connect_timeout=connect_timeout,
+                    read_timeout=read_timeout,
+                    req_timeout=req_timeout,
+                    max_retries=max_retries,
+                    retry_backoff=retry_backoff,
+                )
+            if session is not None:
+                data, status, hdrs = await _fetch_session_async_with_meta(
+                    session,
+                    url,
+                    byte_range,
+                    req_timeout=req_timeout,
+                    max_retries=max_retries,
+                    retry_backoff=retry_backoff,
+                    redirect_cache=redirect_cache,
+                )
+                tot = _extract_total_bytes_from_headers(status, hdrs, len(data))
+                if tot is not None:
+                    observed_total[0] = tot
+                return data
+
+            def _sync_call() -> tuple[bytes, int, dict[str, str]]:
+                return _fetch_http_sync_with_meta(
+                    url,
+                    byte_range,
+                    connect_timeout=connect_timeout,
+                    read_timeout=read_timeout,
+                    allow_env_proxy=allow_env_proxy,
+                    max_retries=max_retries,
+                    retry_backoff=retry_backoff,
+                    redirect_cache=redirect_cache,
+                )
+
+            data, status, hdrs = await asyncio.wait_for(asyncio.to_thread(_sync_call), timeout=req_timeout)
+            tot = _extract_total_bytes_from_headers(status, hdrs, len(data))
+            if tot is not None:
+                observed_total[0] = tot
+            return data
+
+    entries, _ = await _probe_remote_index_async_impl(
+        url,
+        stride_bytes=stride_bytes,
+        probe_bytes=probe_bytes,
+        max_probe_messages=max_probe_messages,
+        fetch_obj_range=fetch_obj_range,
+        get_total_bytes=lambda: observed_total[0],
+        prefer_local=prefer_local,
+        defs_list=defs_list,
+    )
+    return entries
+
+
+def _resolve_remote_entries_sync(
+    url: str,
+    *,
+    index_url: str | None,
+    index_text: str | None,
+    entries: Iterable[Mapping[str, Any]] | None,
+    filter_by_keys: Mapping[str, Any] | Callable[[Mapping[str, Any]], bool] | None,
+    stride_bytes: int | Literal["auto"] | None,
+    header_probe: bool,
+    probe_bytes: int,
+    max_probe_messages: int,
+    connect_timeout: float,
+    read_timeout: float,
+    max_retries: int,
+    retry_backoff: float,
+    allow_env_proxy: bool,
+    fetcher: Callable[..., Any] | None,
+    prefer_local: bool,
+    defs_list: list[str] | None,
+    fetch_fn: Callable[[str, tuple[int, int] | None], bytes],
+    fetch_obj_range: Callable[[tuple[int, int]], bytes],
+    observed_total: list[int | None],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    idx_text_eff: str | None = None
+    index_source: str
+    raw_entries: list[dict[str, Any]]
+
+    if entries is not None:
+        index_source = "entries"
+        raw_entries = _normalize_entries(entries)
+    elif index_text is not None:
+        index_source = "index_text"
+        idx_text_eff = index_text
+        raw_entries = parse_index(idx_text_eff)
+    elif index_url is not None:
+        index_source = "index_url"
+        idx_text_eff = fetch_fn(index_url, None).decode("utf-8")
+        raw_entries = parse_index(idx_text_eff)
+    elif stride_bytes is not None:
+        index_source = "probe"
+        raw_entries, _ = _probe_remote_index_sync_impl(
+            url,
+            stride_bytes=stride_bytes,
+            probe_bytes=probe_bytes,
+            max_probe_messages=max_probe_messages,
+            fetch_obj_range=fetch_obj_range,
+            get_total_bytes=lambda: observed_total[0],
+            prefer_local=prefer_local,
+            defs_list=defs_list,
+        )
+    else:
+        last_err: Exception | None = None
+        for cand in _candidate_index_urls(url):
+            try:
+                idx_text_eff = fetch_fn(cand, None).decode("utf-8")
+                break
+            except Exception as exc:
+                if not _is_missing_index_error(exc):
+                    raise
+                last_err = exc
+        if idx_text_eff is not None:
+            index_source = "sidecar"
+            raw_entries = parse_index(idx_text_eff)
+        elif header_probe:
+            index_source = "probe"
+            raw_entries, _ = _probe_remote_index_sync_impl(
+                url,
+                stride_bytes=None,
+                probe_bytes=probe_bytes,
+                max_probe_messages=max_probe_messages,
+                fetch_obj_range=fetch_obj_range,
+                get_total_bytes=lambda: observed_total[0],
+                prefer_local=prefer_local,
+                defs_list=defs_list,
+            )
+        else:
+            assert last_err is not None
+            raise last_err
+
+    if observed_total[0] is None and any(e.get("length") is None for e in raw_entries):
+        observed_total[0] = _probe_content_length_sync(
+            url,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            allow_env_proxy=allow_env_proxy,
+            fetcher=fetcher,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
+        )
+    matched = _finalize_entries(
+        idx_text_eff,
+        filter_by_keys,
+        observed_total[0],
+        entries=raw_entries,
+    )
+    return raw_entries, matched, index_source
+
+
+async def _resolve_remote_entries_async(
+    url: str,
+    *,
+    index_url: str | None,
+    index_text: str | None,
+    entries: Iterable[Mapping[str, Any]] | None,
+    filter_by_keys: Mapping[str, Any] | Callable[[Mapping[str, Any]], bool] | None,
+    stride_bytes: int | Literal["auto"] | None,
+    header_probe: bool,
+    probe_bytes: int,
+    max_probe_messages: int,
+    connect_timeout: float,
+    read_timeout: float,
+    req_timeout: float,
+    max_retries: int,
+    retry_backoff: float,
+    allow_env_proxy: bool,
+    fetcher: Callable[..., Any] | None,
+    session: Any,
+    prefer_local: bool,
+    defs_list: list[str] | None,
+    fetch_fn: Callable[[str, tuple[int, int] | None], Any],
+    fetch_obj_range: Callable[[tuple[int, int]], Any],
+    observed_total: list[int | None],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    idx_text_eff: str | None = None
+    index_source: str
+    raw_entries: list[dict[str, Any]]
+
+    if entries is not None:
+        index_source = "entries"
+        raw_entries = _normalize_entries(entries)
+    elif index_text is not None:
+        index_source = "index_text"
+        idx_text_eff = index_text
+        raw_entries = parse_index(idx_text_eff)
+    elif index_url is not None:
+        index_source = "index_url"
+        idx_text_eff = (await fetch_fn(index_url, None)).decode("utf-8")
+        raw_entries = parse_index(idx_text_eff)
+    elif stride_bytes is not None:
+        index_source = "probe"
+        raw_entries, _ = await _probe_remote_index_async_impl(
+            url,
+            stride_bytes=stride_bytes,
+            probe_bytes=probe_bytes,
+            max_probe_messages=max_probe_messages,
+            fetch_obj_range=fetch_obj_range,
+            get_total_bytes=lambda: observed_total[0],
+            prefer_local=prefer_local,
+            defs_list=defs_list,
+        )
+    else:
+        last_err: Exception | None = None
+        for cand in _candidate_index_urls(url):
+            try:
+                idx_text_eff = (await fetch_fn(cand, None)).decode("utf-8")
+                break
+            except Exception as exc:
+                if not _is_missing_index_error(exc):
+                    raise
+                last_err = exc
+        if idx_text_eff is not None:
+            index_source = "sidecar"
+            raw_entries = parse_index(idx_text_eff)
+        elif header_probe:
+            index_source = "probe"
+            raw_entries, _ = await _probe_remote_index_async_impl(
+                url,
+                stride_bytes=None,
+                probe_bytes=probe_bytes,
+                max_probe_messages=max_probe_messages,
+                fetch_obj_range=fetch_obj_range,
+                get_total_bytes=lambda: observed_total[0],
+                prefer_local=prefer_local,
+                defs_list=defs_list,
+            )
+        else:
+            assert last_err is not None
+            raise last_err
+
+    if observed_total[0] is None and any(e.get("length") is None for e in raw_entries):
+        if session is not None and fetcher is None:
+            await fetch_obj_range((0, 0))
+        else:
+            observed_total[0] = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _probe_content_length_sync,
+                    url,
+                    connect_timeout=connect_timeout,
+                    read_timeout=read_timeout,
+                    allow_env_proxy=allow_env_proxy,
+                    fetcher=fetcher,
+                    max_retries=max_retries,
+                    retry_backoff=retry_backoff,
+                ),
+                timeout=req_timeout,
+            )
+    matched = _finalize_entries(
+        idx_text_eff,
+        filter_by_keys,
+        observed_total[0],
+        entries=raw_entries,
+    )
+    return raw_entries, matched, index_source
+
+
 def open_remote(
     url: str,
     index_url: str | None = None,
-    filter_by_keys: Mapping[str, Any] | None = None,
+    filter_by_keys: Mapping[str, Any] | Callable[[Mapping[str, Any]], bool] | None = None,
     lat_slice: Any = None,
     lon_slice: Any = None,
     connect_timeout: float = 10.0,
@@ -1306,13 +3157,21 @@ def open_remote(
     fetcher: Callable[..., Any] | None = None,
     allow_env_proxy: bool = False,
     *,
+    index_text: str | None = None,
+    entries: Iterable[Mapping[str, Any]] | None = None,
+    stride_bytes: int | Literal["auto"] | None = None,
+    header_probe: bool = False,
+    probe_bytes: int = _DEFAULT_PROBE_BYTES,
+    max_probe_messages: int = _DEFAULT_MAX_PROBE_MESSAGES,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
     jump_info: Any = None,
     jump_info_url: str | None = None,
     prefix_bytes: int = _DEFAULT_PREFIX_BYTES,
     stats_out: list[Any] | None = None,
     **dataset_kwargs: Any,
 ) -> xr.Dataset:
-    """Open a remote GRIB2/GRIB1 object via HTTP Range requests using ``.index`` / ``.idx`` sidecars.
+    """Open a remote GRIB2/GRIB1 object via HTTP Range requests using ``.index`` / ``.idx`` sidecars or header probes.
 
     When ``lat_slice`` or ``lon_slice`` is specified, only message header prefixes
     are pulled first; for fixed-width packings (Simple ``5.0`` / IEEE ``5.4`` with or
@@ -1320,53 +3179,68 @@ def open_remote(
     Section 7 spans are downloaded. With opt-in ``jump_info`` / ``jump_info_url``,
     CCSDS (``5.42``) and Complex (``5.2``/``5.3``) messages also perform partial jumps.
     """
+    import numpy as np
 
     http_client = (
         _HttpKeepAliveClient(_effective_timeout(connect_timeout, read_timeout), allow_env_proxy)
         if fetcher is None
         else None
     )
+    observed_total: list[int | None] = [None]
+    backend_kw = dataset_kwargs.get("backend_kwargs") or {}
+    prefer_local = bool(dataset_kwargs.get("prefer_local", backend_kw.get("prefer_local", False)))
+    defs_list = defs_list_or_none(
+        dataset_kwargs.get("definitions_path", backend_kw.get("definitions_path", None))
+    )
 
     def fetch(target_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
         if fetcher is not None:
-            return _invoke_sync_fetcher(
+            return _invoke_sync_fetcher_with_retry(
                 fetcher,
                 target_url,
                 byte_range,
                 connect_timeout=connect_timeout,
                 read_timeout=read_timeout,
+                max_retries=max_retries,
+                retry_backoff=retry_backoff,
             )
         assert http_client is not None
-        body, _ = http_client.fetch(target_url, byte_range)
+        body, status, hdrs = http_client.fetch_with_meta(
+            target_url,
+            byte_range,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
+        )
+        if target_url == url:
+            tot = _extract_total_bytes_from_headers(status, hdrs, len(body))
+            if tot is not None:
+                observed_total[0] = tot
         return body
 
     try:
-        idx_text: str | None = None
-        last_err: Exception | None = None
-        candidates = [index_url] if index_url is not None else _candidate_index_urls(url)
-        for cand in candidates:
-            try:
-                idx_text = fetch(cand, None).decode("utf-8")
-                break
-            except Exception as exc:
-                if index_url is not None or not _is_missing_index_error(exc):
-                    raise
-                last_err = exc
-        if idx_text is None:
-            assert last_err is not None
-            raise last_err
-
-        entries = parse_index(idx_text)
-        total_bytes: int | None = None
-        if any(e.get("length") is None for e in entries):
-            total_bytes = _probe_content_length_sync(
-                url,
-                connect_timeout=connect_timeout,
-                read_timeout=read_timeout,
-                allow_env_proxy=allow_env_proxy,
-                fetcher=fetcher,
-            )
-        matched = _finalize_entries(idx_text, filter_by_keys, total_bytes, entries=entries)
+        _, matched_raw, _ = _resolve_remote_entries_sync(
+            url,
+            index_url=index_url,
+            index_text=index_text,
+            entries=entries,
+            filter_by_keys=filter_by_keys,
+            stride_bytes=stride_bytes,
+            header_probe=header_probe,
+            probe_bytes=probe_bytes,
+            max_probe_messages=max_probe_messages,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
+            allow_env_proxy=allow_env_proxy,
+            fetcher=fetcher,
+            prefer_local=prefer_local,
+            defs_list=defs_list,
+            fetch_fn=fetch,
+            fetch_obj_range=lambda rng: fetch(url, rng),
+            observed_total=observed_total,
+        )
+        matched = [dict(e) for e in _deduplicate_matched_spans(matched_raw)]
         msg_total_bytes = sum(int(e["length"]) for e in matched)
 
         eff_ji_input = jump_info
@@ -1530,7 +3404,7 @@ def open_remote_with_stats(*args: Any, **kwargs: Any) -> tuple[xr.Dataset, Any]:
 async def open_remote_async(
     url: str,
     index_url: str | None = None,
-    filter_by_keys: Mapping[str, Any] | None = None,
+    filter_by_keys: Mapping[str, Any] | Callable[[Mapping[str, Any]], bool] | None = None,
     lat_slice: Any = None,
     lon_slice: Any = None,
     connect_timeout: float = 10.0,
@@ -1542,6 +3416,14 @@ async def open_remote_async(
     allow_env_proxy: bool = False,
     session: Any = None,
     *,
+    index_text: str | None = None,
+    entries: Iterable[Mapping[str, Any]] | None = None,
+    stride_bytes: int | Literal["auto"] | None = None,
+    header_probe: bool = False,
+    probe_bytes: int = _DEFAULT_PROBE_BYTES,
+    max_probe_messages: int = _DEFAULT_MAX_PROBE_MESSAGES,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
     jump_info: Any = None,
     jump_info_url: str | None = None,
     prefix_bytes: int = _DEFAULT_PREFIX_BYTES,
@@ -1549,51 +3431,65 @@ async def open_remote_async(
     **dataset_kwargs: Any,
 ) -> xr.Dataset:
     """Async counterpart to :func:`open_remote` with bounded concurrency (``asyncio.Semaphore``)."""
+    import numpy as np
+
     sem = asyncio.Semaphore(max(1, int(max_concurrency)))
     req_timeout = _effective_timeout(connect_timeout, read_timeout)
+    observed_total: list[int | None] = [None]
+    redirect_cache: dict[str, str] = {}
+    backend_kw = dataset_kwargs.get("backend_kwargs") or {}
+    prefer_local = bool(dataset_kwargs.get("prefer_local", backend_kw.get("prefer_local", False)))
+    defs_list = defs_list_or_none(
+        dataset_kwargs.get("definitions_path", backend_kw.get("definitions_path", None))
+    )
 
     async def fetch_range(target_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
         async with sem:
             if fetcher is not None:
-                return await asyncio.wait_for(
-                    _invoke_async_fetcher(
-                        fetcher,
-                        target_url,
-                        byte_range,
-                        connect_timeout=connect_timeout,
-                        read_timeout=read_timeout,
-                    ),
-                    timeout=req_timeout,
+                return await _invoke_async_fetcher_with_retry(
+                    fetcher,
+                    target_url,
+                    byte_range,
+                    connect_timeout=connect_timeout,
+                    read_timeout=read_timeout,
+                    req_timeout=req_timeout,
+                    max_retries=max_retries,
+                    retry_backoff=retry_backoff,
                 )
             if session is not None:
-                resolved = resolve_remote_url(target_url)
-                headers = (
-                    {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"}
-                    if byte_range is not None
-                    else {}
+                data, status, hdrs = await _fetch_session_async_with_meta(
+                    session,
+                    target_url,
+                    byte_range,
+                    req_timeout=req_timeout,
+                    max_retries=max_retries,
+                    retry_backoff=retry_backoff,
+                    redirect_cache=redirect_cache,
                 )
+                if target_url == url:
+                    tot = _extract_total_bytes_from_headers(status, hdrs, len(data))
+                    if tot is not None:
+                        observed_total[0] = tot
+                return data
 
-                async def _aiohttp_get() -> bytes:
-                    async with session.get(resolved, headers=headers) as resp:
-                        resp.raise_for_status()
-                        data = await resp.read()
-                        if byte_range is not None and getattr(resp, "status", 200) == 200:
-                            data = data[byte_range[0] : byte_range[1] + 1]
-                        return bytes(data)
-
-                return await asyncio.wait_for(_aiohttp_get(), timeout=req_timeout)
-
-            def _sync_call() -> bytes:
-                body, _ = _fetch_http_sync(
+            def _sync_call() -> tuple[bytes, int, dict[str, str]]:
+                return _fetch_http_sync_with_meta(
                     target_url,
                     byte_range,
                     connect_timeout=connect_timeout,
                     read_timeout=read_timeout,
                     allow_env_proxy=allow_env_proxy,
+                    max_retries=max_retries,
+                    retry_backoff=retry_backoff,
+                    redirect_cache=redirect_cache,
                 )
-                return body
 
-            return await asyncio.wait_for(asyncio.to_thread(_sync_call), timeout=req_timeout)
+            data, status, hdrs = await asyncio.wait_for(asyncio.to_thread(_sync_call), timeout=req_timeout)
+            if target_url == url:
+                tot = _extract_total_bytes_from_headers(status, hdrs, len(data))
+                if tot is not None:
+                    observed_total[0] = tot
+            return data
 
     async def gather_coalesced(coalesced: Sequence[Mapping[str, Any]]) -> list[bytes]:
         return list(
@@ -1602,36 +3498,31 @@ async def open_remote_async(
             )
         )
 
-    idx_text: str | None = None
-    last_err: Exception | None = None
-    candidates = [index_url] if index_url is not None else _candidate_index_urls(url)
-    for cand in candidates:
-        try:
-            idx_text = (await fetch_range(cand, None)).decode("utf-8")
-            break
-        except Exception as exc:
-            if index_url is not None or not _is_missing_index_error(exc):
-                raise
-            last_err = exc
-    if idx_text is None:
-        assert last_err is not None
-        raise last_err
-
-    entries = parse_index(idx_text)
-    total_bytes: int | None = None
-    if any(e.get("length") is None for e in entries):
-        total_bytes = await asyncio.wait_for(
-            asyncio.to_thread(
-                _probe_content_length_sync,
-                url,
-                connect_timeout=connect_timeout,
-                read_timeout=read_timeout,
-                allow_env_proxy=allow_env_proxy,
-                fetcher=fetcher,
-            ),
-            timeout=req_timeout,
-        )
-    matched = _finalize_entries(idx_text, filter_by_keys, total_bytes, entries=entries)
+    _, matched_raw, _ = await _resolve_remote_entries_async(
+        url,
+        index_url=index_url,
+        index_text=index_text,
+        entries=entries,
+        filter_by_keys=filter_by_keys,
+        stride_bytes=stride_bytes,
+        header_probe=header_probe,
+        probe_bytes=probe_bytes,
+        max_probe_messages=max_probe_messages,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+        req_timeout=req_timeout,
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
+        allow_env_proxy=allow_env_proxy,
+        fetcher=fetcher,
+        session=session,
+        prefer_local=prefer_local,
+        defs_list=defs_list,
+        fetch_fn=fetch_range,
+        fetch_obj_range=lambda rng: fetch_range(url, rng),
+        observed_total=observed_total,
+    )
+    matched = [dict(e) for e in _deduplicate_matched_spans(matched_raw)]
     msg_total_bytes = sum(int(e["length"]) for e in matched)
 
     eff_ji_input = jump_info
@@ -1781,13 +3672,489 @@ async def open_remote_async_with_stats(*args: Any, **kwargs: Any) -> tuple[xr.Da
     return ds, stats_out[0]
 
 
+def _deduplicate_matched_spans(
+    matched: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    seen: set[tuple[int, int]] = set()
+    unique: list[Mapping[str, Any]] = []
+    for entry in matched:
+        key = (int(entry["offset"]), int(entry["length"]))
+        if key not in seen:
+            seen.add(key)
+            unique.append(entry)
+    return unique
+
+
+def _validate_downloaded_message(
+    mv: memoryview,
+    entry: Mapping[str, Any],
+    *,
+    validate: bool,
+    strict: bool,
+    prefer_local: bool,
+    defs_list: list[str] | None,
+    probe_bytes: int,
+) -> None:
+    ln = len(mv)
+    if ln < 12 or bytes(mv[:4]) != b"GRIB" or bytes(mv[-4:]) != b"7777":
+        raise ValueError(f"invalid GRIB message framing at offset {entry['offset']} (len={ln})")
+    ed = mv[7]
+    if ed == 2:
+        if ln < 16 or int.from_bytes(mv[8:16], "big") != ln:
+            raise ValueError(f"GRIB2 declared length mismatch at offset {entry['offset']}")
+    if validate:
+        rep = _gribx_rs.validate_grib_bytes(mv, strict=strict)
+        if not rep.get("valid", False) or int(rep.get("message_count", 0)) != 1:
+            raise ValueError(
+                f"GRIB validation failed at offset {entry['offset']}: {rep.get('issues', [])!r}"
+            )
+    if entry.get("_inferred"):
+        pref_len = min(ln, max(probe_bytes, 4096))
+        pref = bytes(mv[:pref_len])
+        needed = _gribx_rs.probe_prefix_needed_bytes(pref)
+        if needed is not None and int(needed) > pref_len:
+            pref = bytes(mv[: min(ln, int(needed))])
+        try:
+            info = _gribx_rs.inspect_grib_prefix(
+                pref,
+                prefer_local=prefer_local,
+                definitions_path=defs_list,
+                include_coords=False,
+            )
+        except ValueError:
+            if len(pref) < ln:
+                info = _gribx_rs.inspect_grib_prefix(
+                    bytes(mv),
+                    prefer_local=prefer_local,
+                    definitions_path=defs_list,
+                    include_coords=False,
+                )
+            else:
+                raise
+        if int(info["msg_len"]) != ln:
+            raise ValueError(
+                f"inferred GRIB length mismatch at offset {entry['offset']}: expected {ln}, got {info['msg_len']}"
+            )
+        actual = _entry_from_prefix_info(int(entry.get("msg_index", 0)), int(entry["offset"]), info)
+        if _regular_var_key(actual) != _regular_var_key(entry) or _regular_time_key(
+            actual
+        ) != _regular_time_key(entry):
+            raise ValueError(
+                f"inferred GRIB header mismatch at offset {entry['offset']}: expected {entry!r}, got {actual!r}"
+            )
+
+
+def _write_coalesced_chunk_items(
+    fh: Any,
+    cr: Mapping[str, Any],
+    buf: bytes,
+    unique_entries: Sequence[Mapping[str, Any]],
+    *,
+    validate: bool,
+    strict: bool,
+    prefer_local: bool,
+    defs_list: list[str] | None,
+    probe_bytes: int,
+) -> int:
+    expected_len = int(cr["end_inclusive"]) - int(cr["start"]) + 1
+    if len(buf) < expected_len:
+        raise OSError(
+            f"short HTTP Range response for bytes={cr['start']}-{cr['end_inclusive']}: "
+            f"expected {expected_len}, got {len(buf)}"
+        )
+    written = 0
+    mv_buf = memoryview(buf)
+    try:
+        for it in cr["items"]:
+            eid = int(it["id"])
+            rel = int(it["rel_offset"])
+            ln = int(it["length"])
+            mv = mv_buf[rel : rel + ln]
+            try:
+                _validate_downloaded_message(
+                    mv,
+                    unique_entries[eid],
+                    validate=validate,
+                    strict=strict,
+                    prefer_local=prefer_local,
+                    defs_list=defs_list,
+                    probe_bytes=probe_bytes,
+                )
+                fh.write(mv)
+                written += ln
+            finally:
+                mv.release()
+    finally:
+        mv_buf.release()
+    return written
+
+
+def _build_transfer_stats(
+    *,
+    url: str,
+    out_path: str,
+    index_source: str,
+    total_messages: int,
+    matched_messages: int,
+    written_messages: int,
+    written_bytes: int,
+    downloaded_bytes: int,
+    full_object_bytes: int | None,
+    range_requests: int,
+    ranges_before_coalesce: int,
+) -> dict[str, Any]:
+    if full_object_bytes is not None:
+        saved = max(0, int(full_object_bytes) - int(downloaded_bytes))
+        bytes_saved: int | None = saved
+        savings_ratio: float | None = (
+            (saved / full_object_bytes) if full_object_bytes > 0 else 0.0
+        )
+    else:
+        bytes_saved = None
+        savings_ratio = None
+    return {
+        "url": str(url),
+        "output": out_path,
+        "index_source": index_source,
+        "total_messages": total_messages,
+        "matched_messages": matched_messages,
+        "written_messages": written_messages,
+        "written_bytes": written_bytes,
+        "downloaded_bytes": downloaded_bytes,
+        "full_object_bytes": full_object_bytes,
+        "bytes_saved": bytes_saved,
+        "savings_ratio": savings_ratio,
+        "range_requests": range_requests,
+        "ranges_before_coalesce": ranges_before_coalesce,
+    }
+
+
+def download_remote_grib(
+    url: str,
+    output: str | os.PathLike[str],
+    *,
+    index_url: str | None = None,
+    index_text: str | None = None,
+    entries: Iterable[Mapping[str, Any]] | None = None,
+    filter_by_keys: Mapping[str, Any] | Callable[[Mapping[str, Any]], bool] | None = None,
+    stride_bytes: int | Literal["auto"] | None = None,
+    header_probe: bool = False,
+    probe_bytes: int = _DEFAULT_PROBE_BYTES,
+    max_probe_messages: int = _DEFAULT_MAX_PROBE_MESSAGES,
+    connect_timeout: float = 10.0,
+    read_timeout: float = 30.0,
+    max_gap_bytes: int = _DEFAULT_MAX_GAP_BYTES,
+    max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+    fetcher: Callable[..., Any] | None = None,
+    allow_env_proxy: bool = False,
+    prefer_local: bool = False,
+    definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+    validate: bool = True,
+    strict: bool = False,
+    overwrite: bool = True,
+) -> dict[str, Any]:
+    """Selectively download matching GRIB messages via coalesced HTTP Range requests to ``output``."""
+    out_path = os.fspath(output)
+    out_dir = os.path.dirname(os.path.abspath(out_path)) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    if not overwrite and os.path.exists(out_path):
+        raise FileExistsError(f"output path already exists: {out_path!r}")
+
+    http_client = (
+        _HttpKeepAliveClient(_effective_timeout(connect_timeout, read_timeout), allow_env_proxy)
+        if fetcher is None
+        else None
+    )
+    observed_total: list[int | None] = [None]
+    defs_list = defs_list_or_none(definitions_path)
+
+    def fetch(target_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
+        if fetcher is not None:
+            return _invoke_sync_fetcher_with_retry(
+                fetcher,
+                target_url,
+                byte_range,
+                connect_timeout=connect_timeout,
+                read_timeout=read_timeout,
+                max_retries=max_retries,
+                retry_backoff=retry_backoff,
+            )
+        assert http_client is not None
+        body, status, hdrs = http_client.fetch_with_meta(
+            target_url,
+            byte_range,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
+        )
+        if target_url == url:
+            tot = _extract_total_bytes_from_headers(status, hdrs, len(body))
+            if tot is not None:
+                observed_total[0] = tot
+        return body
+
+    try:
+        all_entries, matched, index_source = _resolve_remote_entries_sync(
+            url,
+            index_url=index_url,
+            index_text=index_text,
+            entries=entries,
+            filter_by_keys=filter_by_keys,
+            stride_bytes=stride_bytes,
+            header_probe=header_probe,
+            probe_bytes=probe_bytes,
+            max_probe_messages=max_probe_messages,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
+            allow_env_proxy=allow_env_proxy,
+            fetcher=fetcher,
+            prefer_local=prefer_local,
+            defs_list=defs_list,
+            fetch_fn=fetch,
+            fetch_obj_range=lambda rng: fetch(url, rng),
+            observed_total=observed_total,
+        )
+
+        unique_entries = _deduplicate_matched_spans(matched)
+        spans = [(i, int(e["offset"]), int(e["length"])) for i, e in enumerate(unique_entries)]
+        coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes)
+
+        downloaded_bytes = 0
+        written_bytes = 0
+        fd, tmp_path = tempfile.mkstemp(prefix=".gribx_dl_", suffix=".tmp", dir=out_dir)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                for cr in coalesced:
+                    buf = fetch(url, (int(cr["start"]), int(cr["end_inclusive"])))
+                    downloaded_bytes += len(buf)
+                    written_bytes += _write_coalesced_chunk_items(
+                        fh,
+                        cr,
+                        buf,
+                        unique_entries,
+                        validate=validate,
+                        strict=strict,
+                        prefer_local=prefer_local,
+                        defs_list=defs_list,
+                        probe_bytes=probe_bytes,
+                    )
+                    del buf
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+        return _build_transfer_stats(
+            url=url,
+            out_path=out_path,
+            index_source=index_source,
+            total_messages=len(all_entries),
+            matched_messages=len(matched),
+            written_messages=len(unique_entries),
+            written_bytes=written_bytes,
+            downloaded_bytes=downloaded_bytes,
+            full_object_bytes=observed_total[0],
+            range_requests=len(coalesced),
+            ranges_before_coalesce=len(spans),
+        )
+    finally:
+        if http_client is not None:
+            http_client.close()
+
+
+async def download_remote_grib_async(
+    url: str,
+    output: str | os.PathLike[str],
+    *,
+    index_url: str | None = None,
+    index_text: str | None = None,
+    entries: Iterable[Mapping[str, Any]] | None = None,
+    filter_by_keys: Mapping[str, Any] | Callable[[Mapping[str, Any]], bool] | None = None,
+    stride_bytes: int | Literal["auto"] | None = None,
+    header_probe: bool = False,
+    probe_bytes: int = _DEFAULT_PROBE_BYTES,
+    max_probe_messages: int = _DEFAULT_MAX_PROBE_MESSAGES,
+    connect_timeout: float = 10.0,
+    read_timeout: float = 30.0,
+    max_gap_bytes: int = _DEFAULT_MAX_GAP_BYTES,
+    max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
+    max_concurrency: int = 8,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+    fetcher: Callable[..., Any] | None = None,
+    allow_env_proxy: bool = False,
+    session: Any = None,
+    prefer_local: bool = False,
+    definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+    validate: bool = True,
+    strict: bool = False,
+    overwrite: bool = True,
+) -> dict[str, Any]:
+    """Async counterpart to :func:`download_remote_grib` with bounded streaming memory."""
+    out_path = os.fspath(output)
+    out_dir = os.path.dirname(os.path.abspath(out_path)) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    if not overwrite and os.path.exists(out_path):
+        raise FileExistsError(f"output path already exists: {out_path!r}")
+
+    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+    req_timeout = _effective_timeout(connect_timeout, read_timeout)
+    observed_total: list[int | None] = [None]
+    redirect_cache: dict[str, str] = {}
+    defs_list = defs_list_or_none(definitions_path)
+
+    async def fetch_range(target_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
+        async with sem:
+            if fetcher is not None:
+                return await _invoke_async_fetcher_with_retry(
+                    fetcher,
+                    target_url,
+                    byte_range,
+                    connect_timeout=connect_timeout,
+                    read_timeout=read_timeout,
+                    req_timeout=req_timeout,
+                    max_retries=max_retries,
+                    retry_backoff=retry_backoff,
+                )
+            if session is not None:
+                data, status, hdrs = await _fetch_session_async_with_meta(
+                    session,
+                    target_url,
+                    byte_range,
+                    req_timeout=req_timeout,
+                    max_retries=max_retries,
+                    retry_backoff=retry_backoff,
+                    redirect_cache=redirect_cache,
+                )
+                if target_url == url:
+                    tot = _extract_total_bytes_from_headers(status, hdrs, len(data))
+                    if tot is not None:
+                        observed_total[0] = tot
+                return data
+
+            def _sync_call() -> tuple[bytes, int, dict[str, str]]:
+                return _fetch_http_sync_with_meta(
+                    target_url,
+                    byte_range,
+                    connect_timeout=connect_timeout,
+                    read_timeout=read_timeout,
+                    allow_env_proxy=allow_env_proxy,
+                    max_retries=max_retries,
+                    retry_backoff=retry_backoff,
+                    redirect_cache=redirect_cache,
+                )
+
+            data, status, hdrs = await asyncio.wait_for(asyncio.to_thread(_sync_call), timeout=req_timeout)
+            if target_url == url:
+                tot = _extract_total_bytes_from_headers(status, hdrs, len(data))
+                if tot is not None:
+                    observed_total[0] = tot
+            return data
+
+    all_entries, matched, index_source = await _resolve_remote_entries_async(
+        url,
+        index_url=index_url,
+        index_text=index_text,
+        entries=entries,
+        filter_by_keys=filter_by_keys,
+        stride_bytes=stride_bytes,
+        header_probe=header_probe,
+        probe_bytes=probe_bytes,
+        max_probe_messages=max_probe_messages,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+        req_timeout=req_timeout,
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
+        allow_env_proxy=allow_env_proxy,
+        fetcher=fetcher,
+        session=session,
+        prefer_local=prefer_local,
+        defs_list=defs_list,
+        fetch_fn=fetch_range,
+        fetch_obj_range=lambda rng: fetch_range(url, rng),
+        observed_total=observed_total,
+    )
+
+    unique_entries = _deduplicate_matched_spans(matched)
+    spans = [(i, int(e["offset"]), int(e["length"])) for i, e in enumerate(unique_entries)]
+    coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes)
+
+    # Bound in-flight chunk buffers to O(max_chunk_bytes) rather than O(total_download_bytes).
+    window = max(1, min(int(max_concurrency), 2 if int(max_chunk_bytes) >= 512 * 1024 else 4))
+    downloaded_bytes = 0
+    written_bytes = 0
+    fd, tmp_path = tempfile.mkstemp(prefix=".gribx_dl_", suffix=".tmp", dir=out_dir)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            for w_start in range(0, len(coalesced), window):
+                batch = coalesced[w_start : w_start + window]
+                buffers = list(
+                    await asyncio.gather(
+                        *(fetch_range(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in batch)
+                    )
+                )
+                for cr_idx, cr in enumerate(batch):
+                    buf = buffers[cr_idx]
+                    buffers[cr_idx] = b""
+                    downloaded_bytes += len(buf)
+                    written_bytes += _write_coalesced_chunk_items(
+                        fh,
+                        cr,
+                        buf,
+                        unique_entries,
+                        validate=validate,
+                        strict=strict,
+                        prefer_local=prefer_local,
+                        defs_list=defs_list,
+                        probe_bytes=probe_bytes,
+                    )
+                    del buf
+                del buffers
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    return _build_transfer_stats(
+        url=url,
+        out_path=out_path,
+        index_source=index_source,
+        total_messages=len(all_entries),
+        matched_messages=len(matched),
+        written_messages=len(unique_entries),
+        written_bytes=written_bytes,
+        downloaded_bytes=downloaded_bytes,
+        full_object_bytes=observed_total[0],
+        range_requests=len(coalesced),
+        ranges_before_coalesce=len(spans),
+    )
+
+
 __all__ = [
     "coalesce_ranges",
+    "download_remote_grib",
+    "download_remote_grib_async",
     "open_remote",
     "open_remote_async",
     "open_remote_async_with_stats",
     "open_remote_with_stats",
     "parse_index",
+    "probe_remote_index",
+    "probe_remote_index_async",
     "resolve_remote_url",
     "to_virtual_references",
 ]

@@ -237,9 +237,19 @@ def test_templates_5_50000_5_50001_and_5_50002_parity():
     # 5.50000 (spectral_ieee) - load ecCodes's native IFS spectral_ieee sample
     # (`codes_set(gid, 'packingType', 'spectral_ieee')` on sh_ml_grib2 does not repack read-only sec7).
     orig_samples = eccodes.codes_samples_path()
-    eccodes.codes_set_samples_path("/MEMFS/ifs_samples/grib1_mlgrib2_ieee64")
+    candidate_paths: list[str] = []
+    for seg in orig_samples.split(":"):
+        p = pathlib.Path(seg)
+        if p.name == "samples":
+            candidate_paths.append(str(p.parent / "ifs_samples" / "grib1_mlgrib2_ieee64"))
+    candidate_paths.append("/MEMFS/ifs_samples/grib1_mlgrib2_ieee64")
+    ifs_search_path = ":".join(dict.fromkeys(candidate_paths))
+    eccodes.codes_set_samples_path(ifs_search_path)
     try:
-        gid_sh = eccodes.codes_grib_new_from_samples("sh_ml")
+        try:
+            gid_sh = eccodes.codes_grib_new_from_samples("sh_ml")
+        except eccodes.CodesInternalError as exc:
+            pytest.skip(f"ecCodes IFS spectral_ieee sample 'sh_ml' unavailable: {exc}")
         try:
             raw_sh = bytes(eccodes.codes_get_message(gid_sh))
         finally:
