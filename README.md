@@ -39,7 +39,7 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-demo.gif" alt="gribx v0.6.0 overview — pure-Rust GRIB1/GRIB2 decoder and writer" width="100%" />
+  <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-demo.gif" alt="gribx v0.6.1 overview — pure-Rust GRIB1/GRIB2 decoder and writer" width="100%" />
 </p>
 <p align="center">
   <sub><i>26.25 s launch film showcase — <a href="https://github.com/skyborn-org/gribx/blob/main/docs/assets/gribx-promo.mp4">watch 1080p60 MP4 with soundtrack</a></i></sub>
@@ -55,7 +55,7 @@
 - **Symmetric compressed I/O & streaming `GribWriter`**: Reads `.zip` (Store/Deflate/ZIP64), `.tar` (USTAR/PAX/GNU), `.grib.gz`, `.grib.zst`, and `.tar.gz`/`.tar.zst` containers transparently, and writes `.grib.gz` / `.grib.zst` transparently via `GribWriter`, `to_grib`, `repack_grib`, `filter_grib`, and CLI (`compression="auto"`), with a multi-process-safe pure-Rust progress bar (`progress=True|"auto"|"line"|"off"|callable`, `GRIBX_PROGRESS`) and multi-message file-path `template` cloning.
 - **Lazy `GribCatalog` & CF-1.8 CRS injection**: Persistent SQLite directory catalog `gribx.GribCatalog` (`build`, `update`, zero-`pread` lazy SQLite `query`, archive container indexing, `open_dataset`) backed by Rayon parallel scanning, plus opt-in `cf_grid_mapping=True` synthesizing CF-1.8 `crs` coordinates and ISO 19162 WKT2 `crs_wkt`.
 - **Lazy `FieldList`, `Polytope` & `nearest_points`**: `gribx.open_fieldlist` (and `open_fieldset`) lazy message collections with `sel()` pushdown, Polytope-style `extract_polygon` / 4D `extract_trajectory` / `ExtractionIterator` on sparse `HEALPix` & `reduced_gg`, and `JumpPlan`-accelerated `nearest_points` with optional land-sea mask (`lsm`).
-- **Read, jump & Arrow zero-copy**: Zero-plugin-scan `gribx.open_dataset(..., filter_by_keys=...)` (`7.5×` faster selective open), `GribJump` + `ByteRangeSource` remote & bitmap slicing (`JumpInfo` / `JumpStats` via `open_remote_with_stats`), compact valid-values bitmaps (`decode_compact`, `decode_masked`), and pure-Rust Arrow C Data Interface (`decode_arrow` / `GribArrowArray.__arrow_c_array__`).
+- **Read, jump, selective download & Arrow zero-copy**: Zero-plugin-scan `gribx.open_dataset(..., filter_by_keys=...)` (`7.5×` faster selective open), `GribJump` + `ByteRangeSource` remote slicing (`JumpInfo` / `JumpStats` via `open_remote_with_stats`), zero-decode selective raw-byte cloud downloads (`download_remote_grib` / `download_remote_grib_async`, inline `index_text`, and `probe_remote_index` for sidecar-free/fixed-stride archives), compact valid-values bitmaps (`decode_compact`, `decode_masked`), and pure-Rust Arrow C Data Interface (`decode_arrow` / `GribArrowArray.__arrow_c_array__`).
 - **Zero-copy chunks, metadata contract & Dask hardening**: `GribIndex.from_chunks` multi-buffer indexing, lightweight `grid_spec()` / `vertical_coords()` APIs (zero `xarray`/`numpy` import), and GRIB-message-aligned `preferred_chunks` with process-safe Dask Distributed pickling.
 - **Zero-subprocess CLI, `check_grib` & MARS syntax**: 15-command pure-Rust `gribx` CLI (`info`, `ls`, `dump`, `copy`, `filter`, `compare`, `repack`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `validate`, `catalog`), `gribx.check_grib` structural/strict validation, and native MARS query syntax (`date=.../to/.../by/...`, `levelist`, `param`, `levtype`).
 - **Bit-exact WMO codecs, encoders & projections**: Verified `max_abs = 0.0` across full GRIB1/GRIB2 read & write codecs (`<=64-bit` Simple/Complex, `5.1` Matrix, `5.40` JPEG2000, `5.53` Bi-Fourier ALADIN/AROME, `5.50000` `spectral_ieee`, GRIB1 `grid_ieee` & `grid_second_order`), radar `3.120` & icosahedral `3.100`, and PDTs `4.51`–`4.91` + MARS Section 2.
@@ -140,11 +140,17 @@ masked = gribx.decode_masked("forecast_levels.grib", 0)
 # Parallel multi-file dataset opening (preserves lazy GribJump & aligned Dask chunks)
 mf = gribx.open_mfdataset("runs/era5_*.grib2", parallel=True, chunks="auto")
 
-# Remote HTTP Range pull via .index / .idx with opt-in JumpInfo & JumpStats telemetry
+# Remote HTTP Range pull & zero-decode selective raw-byte download (.index / .idx / stride_bytes / header_probe)
 rem, jstats = gribx.open_remote_with_stats(
     "https://example.org/forecast.grib2",
     lat_slice=(20.0, 45.0),
     lon_slice=(100.0, 130.0),
+)
+dl_stats = gribx.download_remote_grib(
+    "https://example.org/daily_archive.grb2",
+    "subset_t_500.grb2",
+    filter_by_keys={"shortName": "t", "level": 500},
+    stride_bytes="auto",
 )
 
 # Lightweight structured grid & vertical metadata (zero numpy/xarray import overhead)

@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-07
+
+### Added
+- **Raw byte-range selective GRIB downloader (#74)**: added `download_remote_grib` and `download_remote_grib_async` supporting `filter_by_keys` (combinations of `shortName`/`param`, `paramId`, `dataDate`/`date`, `dataTime`/`time`, `step`/`stepRange`, `typeOfLevel`/`levtype`, `level`/`levelist`, `number`, per-key callables, and callable entry predicates), `(offset, length)` submessage span deduplication, `coalesce_ranges` merging, default `allow_env_proxy=False`, external `aiohttp`/`httpx` `session=` or `fetcher=` injection, `O(max_chunk_bytes)` bounded-memory streaming atomic file writes, `GRIB...7777`/Header/Strict validation, and 13-key transfer telemetry (`matched_messages`, `written_bytes`, `downloaded_bytes`, `full_object_bytes`, `bytes_saved`, `savings_ratio`, `range_requests`, `ranges_before_coalesce`).
+- **Sidecar-free remote index & header probing (#74)**: added `probe_remote_index` / `probe_remote_index_async` and unified `index_text`, `entries`, `stride_bytes` (`int | "auto"` with `O(log N)` regular-structure discovery, anchor checks, and zero-padding stripping), and `header_probe=True` support across `open_remote`, `open_remote_async`, `download_remote_grib`, and `download_remote_grib_async`.
+
+### Fixed
+- **Cloud HTTP Range & alias compatibility (#74)**: added `<stem>.index` discovery before `.grib2.index` fallback (ECMWF Open Data), automatic AWS S3 `301` (`x-amz-bucket-region`) host rewriting with per-client caching, bounded exponential backoff + jitter (`max_retries`, `retry_backoff`, capped `Retry-After`) for transient HTTP `429`/`500`/`502`/`503`/`504` and socket resets while keeping `TimeoutError`/`404`/`SSLError`/DNS failures non-retriable, and prevented `open_remote*` from re-filtering already-matched message chunks with index-level aliases (`param`/`levtype`, NOAA `TMP`/`mb`).
+- **Test portability across ecCodes installations**: derived `ifs_samples` paths dynamically for filesystem-backed `libeccodes` (`test_templates_5_50000_5_50001_and_5_50002_parity`), gated strict 16-bit lossy JPEG2000 oracle parity when `libeccodes` links legacy `libjasper` (`test_pure_rust_j2k_lossy_and_validation`), and skipped corpus oracle parity cleanly when `eccodes != 2.50.x`.
+
+### Performance
+- **Zero-NumPy/zero-xarray remote download & probe startup**: moved `numpy` and `xarray` imports out of top-level `gribx.remote` so `download_remote_grib*`, `probe_remote_index*`, and `parse_index` keep heavy scientific dependencies unloaded.
+
 ## [0.6.0] - 2026-12-06
 
 ### Added
