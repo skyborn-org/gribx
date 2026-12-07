@@ -25,7 +25,7 @@
       'nav.formats': 'FORMATS',
       'nav.getit': 'GET IT',
       'eye.gribx': '01 / GRIBX',
-      'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.6.0',
+      'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.6.1',
       'hero.title': 'Weather data, <span class="accent">decoded &amp; written</span> in pure Rust.',
       'hero.sub': 'Read GRIB1, GRIB2, and .zip/.tar/.gz/.zst archives directly into NumPy, xarray (+ optional CF-1.8 CRS), and Arrow, or stream datasets back with GribWriter and gribx.to_grib—with zero C library installs and zero .idx files.',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
@@ -99,7 +99,7 @@
       'nav.formats': '格式支持',
       'nav.getit': '快速安装',
       'eye.gribx': '01 / GRIBX',
-      'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.6.0',
+      'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.6.1',
       'hero.title': '气象栅格数据，<span class="accent">纯 Rust 原生读写</span>。',
       'hero.sub': '无需安装 C 库与 .idx 文件，纯 Rust 原生透明读取 GRIB1/GRIB2 及 .zip/.tar/.gz/.zst 归档至 NumPy、xarray（支持可选 CF-1.8 CRS）与 Arrow，并通过 GribWriter 与 gribx.to_grib 流式写出。',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
@@ -203,12 +203,18 @@
         'ds_fs = gribx.open_fieldset([raw_msg_a, raw_msg_b])',
         'mf = gribx.open_mfdataset("runs/*.grib2", parallel=True, chunks="auto")',
         '',
-        '# Remote HTTP Range pull via .index / .idx (supports bitmap JumpInfo & JumpStats)',
+        '# Remote HTTP Range pull & selective raw-byte download (.index / .idx / stride_bytes)',
         'ds_remote, jstats = gribx.open_remote_with_stats(',
         '    "https://example.org/forecast.grib2",',
         '    filter_by_keys={"shortName": "t", "level": 500},',
         '    lat_slice=(20.0, 45.0),',
         '    lon_slice=(100.0, 130.0),',
+        ')',
+        'dl_stats = gribx.download_remote_grib(',
+        '    "https://example.org/daily_archive.grb2",',
+        '    "subset_t_500.grb2",',
+        '    filter_by_keys={"shortName": "t", "level": 500},',
+        '    stride_bytes="auto",',
         ')'
       ].join('\n'),
       footEn: 'Combines SQLite GribCatalog predicate pushdown, ByteRangeSource & JumpInfo coalesced HTTP Range pulls, and Dask-safe multi-file loading.',
@@ -308,7 +314,7 @@
             return '<span class="syn-str">' + m + '</span>';
           })
           .replace(/\b(import|from|as|for|in|if|True|False|None)\b/g, '<span class="syn-kw">$1</span>')
-          .replace(/\b(open_dataset|open_datasets|open_file|open_fieldlist|open_fieldset|open_mfdataset|open_remote|open_remote_with_stats|extract_points|extract_polygon|extract_trajectory|nearest_points|decode_arrow|decode_compact|decode_masked|check_grib|filter_grib|repack_grib|compare_grib|to_grib|to_xarray|sel|build|query|write_batch|write_array|GribIndex|FieldList|GribWriter|GribCatalog|open|metadata|decode_batch|load|print|enumerate)\b/g, '<span class="syn-fn">$1</span>');
+          .replace(/\b(open_dataset|open_datasets|open_file|open_fieldlist|open_fieldset|open_mfdataset|open_remote|open_remote_async|open_remote_with_stats|download_remote_grib|download_remote_grib_async|probe_remote_index|probe_remote_index_async|extract_points|extract_polygon|extract_trajectory|nearest_points|decode_arrow|decode_compact|decode_masked|check_grib|filter_grib|repack_grib|compare_grib|to_grib|to_xarray|sel|build|query|write_batch|write_array|GribIndex|FieldList|GribWriter|GribCatalog|open|metadata|decode_batch|load|print|enumerate)\b/g, '<span class="syn-fn">$1</span>');
 
         if (cmtPart) {
           html += '<span class="syn-cmt">' + escapeHtml(cmtPart) + '</span>';
