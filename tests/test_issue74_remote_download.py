@@ -1,0 +1,1133 @@
+"""Mocked HTTP Range, probe, retry, S3-redirect, and selective GRIB download tests for Issue #74."""
+
+from __future__ import annotations
+
+import asyncio
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import tracemalloc
+from typing import Any
+import urllib.error
+import urllib.parse
+
+import numpy as np
+import pytest
+
+import gribx
+from gribx import remote as gribx_remote
+
+sys.dont_write_bytecode = True
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _make_grid_meta(
+    ni: int = 8,
+    nj: int = 5,
+    *,
+    short_name: str = "t",
+    level: int = 0,
+    type_of_level: str = "surface",
+    data_date: int = 20240601,
+    data_time: int = 0,
+    step: int = 0,
+    **extra: Any,
+) -> dict[str, Any]:
+    di = 360.0 / ni
+    dj = 180.0 / (nj - 1)
+    meta: dict[str, Any] = {
+        "gridType": "regular_ll",
+        "Ni": ni,
+        "Nj": nj,
+        "latitudeOfFirstGridPointInDegrees": 90.0,
+        "latitudeOfLastGridPointInDegrees": -90.0,
+        "longitudeOfFirstGridPointInDegrees": 0.0,
+        "longitudeOfLastGridPointInDegrees": 360.0 - di,
+        "iDirectionIncrementInDegrees": di,
+        "jDirectionIncrementInDegrees": dj,
+        "shortName": short_name,
+        "typeOfLevel": type_of_level,
+        "level": level,
+        "dataDate": data_date,
+        "dataTime": data_time,
+        "step": step,
+    }
+    meta.update(extra)
+    return meta
+
+
+def _encode_msg(
+    *,
+    ni: int = 8,
+    nj: int = 5,
+    seed: int = 1,
+    packing: str = "simple",
+    bits_per_value: int = 16,
+    with_nan_mask: bool = False,
+    **meta_kw: Any,
+) -> bytes:
+    y = np.linspace(-1.0, 1.0, nj, dtype=np.float64)[:, None]
+    x = np.linspace(0.0, 2.0 * np.pi, ni, endpoint=False, dtype=np.float64)[None, :]
+    arr = 275.0 + 12.0 * np.cos(y + 0.1 * seed) + 3.0 * np.sin(x + 0.2 * seed)
+    if with_nan_mask:
+        mask = ((np.arange(nj)[:, None] * 5 + np.arange(ni)[None, :] * 3 + seed) % 4) == 0
+        arr = np.where(mask, np.nan, arr)
+    kwargs: dict[str, Any] = {"packing": packing}
+    if packing == "simple":
+        kwargs["bits_per_value"] = bits_per_value
+    return gribx.encode_grib2_message(arr, _make_grid_meta(ni, nj, **meta_kw), **kwargs)
+
+
+class _QuietHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        return
+
+
+def _start_mock_server(
+    blobs: dict[str, bytes],
+    *,
+    transient_plan: dict[str, list[tuple[int, dict[str, str]]]] | None = None,
+    slow_paths: dict[str, float] | None = None,
+    force_200_paths: set[str] | None = None,
+):
+    lock = threading.Lock()
+    requests: list[dict[str, Any]] = []
+    plan = {k: list(v) for k, v in (transient_plan or {}).items()}
+    slow = dict(slow_paths or {})
+    force_200 = set(force_200_paths or set())
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_HEAD(self) -> None:
+            with lock:
+                requests.append({"method": "HEAD", "path": self.path, "range": None})
+            data = blobs.get(self.path)
+            if data is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            rng = self.headers.get("Range")
+            with lock:
+                requests.append({"method": "GET", "path": self.path, "range": rng})
+                planned = plan.get(self.path)
+                queued = planned.pop(0) if planned else None
+            delay = slow.get(self.path, 0.0)
+            if delay > 0.0:
+                time.sleep(delay)
+            if queued is not None:
+                code, hdrs = queued
+                self.send_response(code)
+                for hk, hv in hdrs.items():
+                    self.send_header(hk, hv)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            data = blobs.get(self.path)
+            if data is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            if rng and rng.startswith("bytes=") and self.path not in force_200:
+                spec = rng[6:].split(",", 1)[0].strip()
+                s_str, e_str = spec.split("-", 1)
+                start = int(s_str) if s_str else 0
+                end = min(int(e_str) if e_str else len(data) - 1, len(data) - 1)
+                chunk = data[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+
+    server = _QuietHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, requests, lock, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def test_exports_and_lazy_import_hygiene() -> None:
+    expected = {
+        "download_remote_grib",
+        "download_remote_grib_async",
+        "probe_remote_index",
+        "probe_remote_index_async",
+    }
+    assert expected <= set(gribx.__all__)
+    assert expected <= set(gribx_remote.__all__)
+    for name in expected:
+        assert getattr(gribx, name) is getattr(gribx_remote, name)
+
+    code = """
+import sys
+import gribx
+from gribx import (
+    download_remote_grib,
+    download_remote_grib_async,
+    parse_index,
+    probe_remote_index,
+    probe_remote_index_async,
+)
+assert callable(download_remote_grib)
+assert callable(download_remote_grib_async)
+assert callable(parse_index)
+assert callable(probe_remote_index)
+assert callable(probe_remote_index_async)
+heavy = sorted({"numpy", "xarray", "pandas"} & set(sys.modules))
+assert not heavy, f"heavy modules imported eagerly: {heavy}"
+"""
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONPATH"] = str(_REPO_ROOT / "src")
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_candidate_index_urls_extensions_and_deduplication() -> None:
+    assert gribx_remote._candidate_index_urls("https://example.org/data/run.grib2?x=1") == [
+        "https://example.org/data/run.grib2.index?x=1",
+        "https://example.org/data/run.index?x=1",
+        "https://example.org/data/run.grib2.idx?x=1",
+        "https://example.org/data/run.idx?x=1",
+    ]
+    assert gribx_remote._candidate_index_urls("https://example.org/data/RUN.GRB2") == [
+        "https://example.org/data/RUN.GRB2.index",
+        "https://example.org/data/RUN.index",
+        "https://example.org/data/RUN.GRB2.idx",
+        "https://example.org/data/RUN.idx",
+    ]
+    assert gribx_remote._candidate_index_urls("s3://bucket/a.grb") == [
+        "s3://bucket/a.grb.index",
+        "s3://bucket/a.index",
+        "s3://bucket/a.grb.idx",
+        "s3://bucket/a.idx",
+    ]
+    assert gribx_remote._candidate_index_urls("https://example.org/data/gfs.t00z.pgrb2.0p25.f000") == [
+        "https://example.org/data/gfs.t00z.pgrb2.0p25.f000.index",
+        "https://example.org/data/gfs.t00z.pgrb2.0p25.f000.idx",
+    ]
+    # Preserves percent-encoded path segments verbatim
+    assert gribx_remote._candidate_index_urls("https://example.org/2026-12-06T06%3A00/f.grib") == [
+        "https://example.org/2026-12-06T06%3A00/f.grib.index",
+        "https://example.org/2026-12-06T06%3A00/f.index",
+        "https://example.org/2026-12-06T06%3A00/f.grib.idx",
+        "https://example.org/2026-12-06T06%3A00/f.idx",
+    ]
+
+
+def test_s3_301_region_redirect_sync_and_async(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    assert (
+        gribx_remote._rewrite_s3_region_redirect(
+            "https://my-bucket.s3.amazonaws.com/dir/obj.grib2?v=1",
+            301,
+            {"x-amz-bucket-region": "eu-central-1"},
+        )
+        == "https://my-bucket.s3.eu-central-1.amazonaws.com/dir/obj.grib2?v=1"
+    )
+    assert (
+        gribx_remote._rewrite_s3_region_redirect(
+            "https://my-bucket.s3.amazonaws.com/dir/obj.grib2",
+            301,
+            {"location": "https://other.example/x", "x-amz-bucket-region": "eu-central-1"},
+        )
+        is None
+    )
+
+    msg = _encode_msg(short_name="t", level=500, type_of_level="isobaricInhPa")
+    idx_bytes = (
+        json.dumps({"shortName": "t", "typeOfLevel": "isobaricInhPa", "level": 500, "_offset": 0, "_length": len(msg)})
+        + "\n"
+    ).encode("utf-8")
+
+    seen_hosts: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, status: int, headers: dict[str, str], body: bytes) -> None:
+            self.status = status
+            self.reason = "Moved Permanently" if status == 301 else "OK"
+            self.headers = http.client.HTTPMessage()
+            for k, v in headers.items():
+                self.headers[k] = v
+            self._headers_list = list(headers.items())
+            self._body = body
+            self.will_close = False
+
+        def getheaders(self) -> list[tuple[str, str]]:
+            return list(self._headers_list)
+
+        def read(self) -> bytes:
+            return self._body
+
+    class _FakeHTTPSConnection:
+        def __init__(self, host: str, timeout: float = 10.0) -> None:
+            self.host = host
+            self.timeout = timeout
+            self._last_req: tuple[str, str, dict[str, str]] = ("GET", "/", {})
+
+        def request(self, method: str, path: str, headers: dict[str, str] | None = None) -> None:
+            seen_hosts.append(self.host)
+            self._last_req = (method, path, dict(headers or {}))
+
+        def getresponse(self) -> _FakeResp:
+            _, path, req_hdrs = self._last_req
+            if self.host == "demo-bucket.s3.amazonaws.com":
+                return _FakeResp(301, {"x-amz-bucket-region": "eu-central-1"}, b"")
+            assert self.host == "demo-bucket.s3.eu-central-1.amazonaws.com"
+            if path.endswith(".index"):
+                return _FakeResp(200, {"Content-Length": str(len(idx_bytes))}, idx_bytes)
+            rng = req_hdrs.get("Range", "")
+            s_str, e_str = rng.removeprefix("bytes=").split("-", 1)
+            s, e = int(s_str), min(int(e_str), len(msg) - 1)
+            chunk = msg[s : e + 1]
+            return _FakeResp(
+                206,
+                {"Content-Range": f"bytes {s}-{e}/{len(msg)}", "Content-Length": str(len(chunk))},
+                chunk,
+            )
+
+        def close(self) -> None:
+            return
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", _FakeHTTPSConnection)
+    out_sync = tmp_path / "s3_sync.grib2"
+    stats_sync = gribx.download_remote_grib("s3://demo-bucket/file.grib2", out_sync)
+    assert stats_sync["written_messages"] == 1
+    assert stats_sync["full_object_bytes"] == len(msg)
+    assert seen_hosts[0] == "demo-bucket.s3.amazonaws.com"
+    assert "demo-bucket.s3.eu-central-1.amazonaws.com" in seen_hosts
+
+    # Async session compatibility: both aiohttp (context manager) and httpx (awaitable)
+    class _AsyncSessionCM:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+            self.calls: list[str] = []
+
+        def get(self, url: str, headers: dict[str, str] | None = None) -> Any:
+            self.calls.append(url)
+            parsed = urllib.parse.urlsplit(url)
+            req_hdrs = headers or {}
+
+            class _Resp:
+                def __init__(self) -> None:
+                    if parsed.netloc == "demo-bucket.s3.amazonaws.com":
+                        self.status = 301
+                        self.status_code = 301
+                        self.headers = {"x-amz-bucket-region": "eu-central-1"}
+                        self._data = b""
+                    elif parsed.path.endswith(".index"):
+                        self.status = 200
+                        self.status_code = 200
+                        self.headers = {"Content-Length": str(len(idx_bytes))}
+                        self._data = idx_bytes
+                    else:
+                        rng = req_hdrs.get("Range", "")
+                        s_str, e_str = rng.removeprefix("bytes=").split("-", 1)
+                        s, e = int(s_str), min(int(e_str), len(msg) - 1)
+                        self._data = msg[s : e + 1]
+                        self.status = 206
+                        self.status_code = 206
+                        self.headers = {
+                            "Content-Range": f"bytes {s}-{e}/{len(msg)}",
+                            "Content-Length": str(len(self._data)),
+                        }
+                    self.content = self._data
+
+                def raise_for_status(self) -> None:
+                    if self.status >= 300:
+                        raise RuntimeError(f"http {self.status}")
+
+                async def read(self) -> bytes:
+                    return self._data
+
+            if self.mode == "aiohttp":
+                class _CM:
+                    async def __aenter__(self) -> _Resp:
+                        return _Resp()
+
+                    async def __aexit__(self, *args: Any) -> None:
+                        return None
+
+                return _CM()
+
+            async def _coro() -> _Resp:
+                return _Resp()
+
+            return _coro()
+
+    for idx_m, mode in enumerate(("aiohttp", "httpx")):
+        sess = _AsyncSessionCM(mode)
+        out_async = tmp_path / f"s3_{mode}_{idx_m}.grib2"
+        stats_a = asyncio.run(
+            gribx.download_remote_grib_async(
+                "s3://demo-bucket/file.grib2",
+                out_async,
+                session=sess,
+            )
+        )
+        assert stats_a["written_messages"] == 1
+        assert stats_a["full_object_bytes"] == len(msg)
+        assert any("demo-bucket.s3.eu-central-1.amazonaws.com" in c for c in sess.calls)
+
+
+def test_transient_retries_retry_after_and_no_retry_on_4xx_or_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Retry-After capped at 10.0s
+    d_cap = gribx_remote._compute_retry_delay(0, 0.5, {"Retry-After": "99"})
+    assert d_cap == 10.0
+    d_exact = gribx_remote._compute_retry_delay(0, 0.0, {"Retry-After": "0.02"})
+    assert d_exact == pytest.approx(0.02, abs=1e-6)
+
+    msg = _encode_msg(short_name="t")
+    idx_bytes = (
+        json.dumps({"shortName": "t", "_offset": 0, "_length": len(msg)}) + "\n"
+    ).encode("utf-8")
+    blobs = {
+        "/ok.grib2": msg,
+        "/ok.grib2.index": idx_bytes,
+        "/slow.grib2": msg,
+        "/slow.grib2.index": idx_bytes,
+        "/bad403.grib2": msg,
+        "/bad403.grib2.index": idx_bytes,
+    }
+    transient_plan = {
+        "/ok.grib2.index": [(503, {"Retry-After": "0.01"}), (429, {"Retry-After": "0.01"})],
+        "/ok.grib2": [(502, {}), (504, {})],
+        "/bad403.grib2.index": [(403, {})],
+        "/bad403.grib2": [(416, {})],
+    }
+    server, reqs, lock, base = _start_mock_server(
+        blobs,
+        transient_plan=transient_plan,
+        slow_paths={"/slow.grib2.index": 0.45},
+    )
+    try:
+        out_ok = tmp_path / "retried.grib2"
+        stats = gribx.download_remote_grib(
+            f"{base}/ok.grib2",
+            out_ok,
+            max_retries=3,
+            retry_backoff=0.01,
+        )
+        assert stats["written_messages"] == 1
+        assert stats["written_bytes"] == len(msg)
+
+        # 403 must NOT retry (and when index is explicit 403, immediate failure after 1 attempt)
+        with lock:
+            reqs.clear()
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            gribx.download_remote_grib(
+                f"{base}/bad403.grib2",
+                tmp_path / "fail403.grib2",
+                index_url=f"{base}/bad403.grib2.index",
+                max_retries=3,
+                retry_backoff=0.01,
+            )
+        assert exc_info.value.code == 403
+        with lock:
+            assert len([r for r in reqs if r["path"] == "/bad403.grib2.index"]) == 1
+
+        # 416 on object pull must NOT retry
+        with lock:
+            reqs.clear()
+        with pytest.raises(urllib.error.HTTPError) as exc_416:
+            gribx.download_remote_grib(
+                f"{base}/bad403.grib2",
+                tmp_path / "fail416.grib2",
+                index_text=idx_bytes.decode("utf-8"),
+                max_retries=3,
+                retry_backoff=0.01,
+            )
+        assert exc_416.value.code == 416
+        with lock:
+            assert len([r for r in reqs if r["path"] == "/bad403.grib2"]) == 1
+
+        # TimeoutError must NOT retry
+        with lock:
+            reqs.clear()
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            gribx.download_remote_grib(
+                f"{base}/slow.grib2",
+                tmp_path / "fail_timeout.grib2",
+                connect_timeout=0.15,
+                read_timeout=0.15,
+                max_retries=3,
+                retry_backoff=0.2,
+            )
+        assert (time.monotonic() - t0) < 0.4
+        with lock:
+            assert len([r for r in reqs if r["path"] == "/slow.grib2.index"]) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_enhanced_entry_matcher_and_normalize_entries() -> None:
+    raw_entries = [
+        {
+            "shortName": "t",
+            "paramId": 130,
+            "typeOfLevel": "isobaricInhPa",
+            "level": 500,
+            "dataDate": 20240601,
+            "dataTime": 0,
+            "endStep": 6,
+            "stepRange": "0-6",
+            "_offset": 0,
+            "_length": 100,
+            "domain": "g",
+        },
+        {
+            "short_name": "u",
+            "param_id": 131,
+            "type_of_level": "isobaricInhPa",
+            "level": 850.0,
+            "date": "2024-06-01",
+            "time": "1200",
+            "step": "12",
+            "offset": 100,
+            "length": None,
+        },
+    ]
+    norm = gribx_remote._normalize_entries(raw_entries, total_file_bytes=250)
+    assert norm[0]["offset"] == 0 and norm[0]["length"] == 100
+    assert norm[0]["date"] == "20240601" and norm[0]["time"] == "0000"
+    assert norm[1]["offset"] == 100 and norm[1]["length"] == 150
+    assert norm[1]["date"] == "20240601" and norm[1]["time"] == "1200"
+
+    m_fn = gribx_remote._compile_entry_matcher(lambda e: e.get("short_name") == "u")
+    assert not m_fn(norm[0]) and m_fn(norm[1])
+
+    m_per_key = gribx_remote._compile_entry_matcher(
+        {
+            "shortName": lambda s: s in ("t", "q"),
+            "level": lambda lv: 400.0 <= lv <= 600.0,
+            "stepRange": "0-6",
+            "dataDate": 20240601,
+            "dataTime": 0,
+        }
+    )
+    assert m_per_key(norm[0])
+    assert not m_per_key(norm[1])
+
+    m_iso = gribx_remote._compile_entry_matcher({"date": "2024-06-01", "time": 1200})
+    assert not m_iso(norm[0]) and m_iso(norm[1])
+
+
+def test_probe_remote_index_variable_and_fixed_stride_regular_discovery() -> None:
+    # 1. Variable stride with 0x00 padding between messages (no sidecar)
+    m0 = _encode_msg(ni=8, nj=5, short_name="t", level=500, type_of_level="isobaricInhPa", seed=1)
+    m1 = _encode_msg(
+        ni=8,
+        nj=5,
+        short_name="u",
+        level=850,
+        type_of_level="isobaricInhPa",
+        packing="ieee",
+        with_nan_mask=True,
+        seed=2,
+    )
+    m2 = _encode_msg(ni=8, nj=5, short_name="v", level=850, type_of_level="isobaricInhPa", seed=3)
+    var_blob = m0 + (b"\x00" * 32) + m1 + m2
+
+    # 2. Fixed stride small (n_slots <= max_probe_messages) and large (O(log N) discovery)
+    # 12 hourly steps x 3 variables = 36 slots, each padded to fixed stride
+    raw_slots: list[bytes] = []
+    for hr in range(12):
+        for var_i, (sn, lv) in enumerate((("t", 500), ("u", 850), ("v", 850))):
+            raw_slots.append(
+                _encode_msg(
+                    ni=8,
+                    nj=5,
+                    short_name=sn,
+                    level=lv,
+                    type_of_level="isobaricInhPa",
+                    data_date=20240601,
+                    data_time=hr * 100,
+                    seed=hr * 10 + var_i,
+                )
+            )
+    max_slot_len = max(len(x) for x in raw_slots)
+    fixed_stride = ((max_slot_len + 64) + 63) // 64 * 64
+    fixed_blob = b"".join(x.ljust(fixed_stride, b"\x00") for x in raw_slots)
+
+    # 3. Irregular fixed-stride file (same stride, corrupted inner variable at midpoint)
+    irreg_slots = list(raw_slots)
+    irreg_slots[len(irreg_slots) // 2] = _encode_msg(
+        ni=8, nj=5, short_name="q", level=700, type_of_level="isobaricInhPa", data_date=20240601, data_time=600, seed=99
+    )
+    irreg_blob = b"".join(x.ljust(fixed_stride, b"\x00") for x in irreg_slots)
+
+    blobs = {
+        "/var.grib2": var_blob,
+        "/fixed.grib2": fixed_blob,
+        "/irreg.grib2": irreg_blob,
+    }
+    server, reqs, lock, base = _start_mock_server(blobs)
+    try:
+        # Variable-stride auto fallback
+        var_entries = gribx.probe_remote_index(f"{base}/var.grib2", stride_bytes="auto", probe_bytes=128)
+        assert [e["short_name"] for e in var_entries] == ["t", "u", "v"]
+        assert [e["length"] for e in var_entries] == [len(m0), len(m1), len(m2)]
+        assert var_entries[1]["offset"] == len(m0) + 32
+
+        # Variable-stride max_probe_messages cap
+        capped = gribx.probe_remote_index(f"{base}/var.grib2", max_probe_messages=2)
+        assert len(capped) == 2
+
+        # Fixed-stride small: all 36 slots probed directly when max_probe_messages=64
+        all_probed = gribx.probe_remote_index(f"{base}/fixed.grib2", stride_bytes="auto", max_probe_messages=64)
+        assert len(all_probed) == 36
+        assert all(not e.get("_inferred") for e in all_probed)
+        assert all(e["length"] == len(raw_slots[i]) for i, e in enumerate(all_probed))
+
+        # Fixed-stride large: O(log N) regular discovery when max_probe_messages=10 < 36
+        with lock:
+            reqs.clear()
+        inferred_sync = gribx.probe_remote_index(
+            f"{base}/fixed.grib2",
+            stride_bytes="auto",
+            max_probe_messages=10,
+            probe_bytes=256,
+        )
+        with lock:
+            sync_req_count = len(reqs)
+        assert len(inferred_sync) == 36
+        assert sync_req_count < 24  # far fewer than 36 slots
+        assert any(e.get("_inferred") for e in inferred_sync)
+        assert inferred_sync[25]["short_name"] == "u"
+        assert inferred_sync[25]["time"] == "0800"
+        assert inferred_sync[25]["length"] == len(raw_slots[25])
+
+        # Async parity
+        inferred_async = asyncio.run(
+            gribx.probe_remote_index_async(
+                f"{base}/fixed.grib2",
+                stride_bytes=fixed_stride,
+                max_probe_messages=10,
+                probe_bytes=256,
+            )
+        )
+        assert [(e["offset"], e["length"], e["short_name"], e["time"]) for e in inferred_async] == [
+            (e["offset"], e["length"], e["short_name"], e["time"]) for e in inferred_sync
+        ]
+
+        # Irregular large fixed-stride file must fail loudly with ValueError
+        with pytest.raises(ValueError, match="irregular"):
+            gribx.probe_remote_index(
+                f"{base}/irreg.grib2",
+                stride_bytes="auto",
+                max_probe_messages=10,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_open_remote_precedence_and_download_remote_grib_e2e(tmp_path: Path) -> None:
+    ni, nj = 16, 9
+    m_t500 = _encode_msg(ni=ni, nj=nj, short_name="t", level=500, type_of_level="isobaricInhPa", seed=1)
+    m_u850 = _encode_msg(ni=ni, nj=nj, short_name="u", level=850, type_of_level="isobaricInhPa", seed=2)
+    m_v850 = _encode_msg(ni=ni, nj=nj, short_name="v", level=850, type_of_level="isobaricInhPa", seed=3)
+    m_t850 = _encode_msg(ni=ni, nj=nj, short_name="t", level=850, type_of_level="isobaricInhPa", seed=4)
+
+    stride = ((max(len(m_t500), len(m_u850), len(m_v850), len(m_t850)) + 128) // 64) * 64
+    fixed_blob = b"".join(m.ljust(stride, b"\x00") for m in (m_t500, m_u850, m_v850, m_t850))
+    # Sidecar with duplicate span (two entries pointing to same (offset, length) for m_t500)
+    raw_blob = m_t500 + m_u850 + m_v850 + m_t850
+    off1 = len(m_t500)
+    off2 = off1 + len(m_u850)
+    off3 = off2 + len(m_v850)
+    stem_idx = "\n".join(
+        [
+            json.dumps({"shortName": "t", "typeOfLevel": "isobaricInhPa", "level": 500, "_offset": 0, "_length": len(m_t500)}),
+            json.dumps({"shortName": "t", "typeOfLevel": "isobaricInhPa", "level": 500, "_offset": 0, "_length": len(m_t500)}),
+            json.dumps({"shortName": "u", "typeOfLevel": "isobaricInhPa", "level": 850, "_offset": off1, "_length": len(m_u850)}),
+            json.dumps({"shortName": "v", "typeOfLevel": "isobaricInhPa", "level": 850, "_offset": off2, "_length": len(m_v850)}),
+            json.dumps({"shortName": "t", "typeOfLevel": "isobaricInhPa", "level": 850, "_offset": off3, "_length": len(m_t850)}),
+        ]
+    )
+
+    blobs = {
+        "/ecmwf_like.grib2": raw_blob,
+        "/ecmwf_like.index": stem_idx.encode("utf-8"),
+        "/nosidecar.grib2": fixed_blob,
+    }
+    server, _, _, base = _start_mock_server(blobs)
+    try:
+        # 1. open_remote precedence: inline entries -> index_text -> sidecar -> header_probe
+        inline_entries = [
+            {"shortName": "v", "typeOfLevel": "isobaricInhPa", "level": 850, "_offset": off2, "_length": len(m_v850)}
+        ]
+        ds_entries = gribx.open_remote(f"{base}/ecmwf_like.grib2", entries=inline_entries)
+        assert list(ds_entries.data_vars) == ["v"]
+
+        ds_text = gribx.open_remote(
+            f"{base}/ecmwf_like.grib2",
+            index_text=stem_idx,
+            filter_by_keys={"shortName": "u"},
+        )
+        assert list(ds_text.data_vars) == ["u"]
+
+        # Stem .index discovery (ECMWF Open Data style: <stem>.index)
+        ds_stem = gribx.open_remote(f"{base}/ecmwf_like.grib2", filter_by_keys={"shortName": "u"})
+        assert list(ds_stem.data_vars) == ["u"]
+
+        # Header probe fallback when sidecar is missing
+        ds_probe = asyncio.run(
+            gribx.open_remote_async(
+                f"{base}/nosidecar.grib2",
+                header_probe=True,
+                filter_by_keys={"shortName": "t", "level": 500},
+            )
+        )
+        assert list(ds_probe.data_vars) == ["t"]
+
+        # 2. download_remote_grib with span deduplication + coalescing + strict validation
+        out_dedup = tmp_path / "dedup_coalesced.grib2"
+        stats_dedup = gribx.download_remote_grib(
+            f"{base}/ecmwf_like.grib2",
+            out_dedup,
+            filter_by_keys={"shortName": "t"},
+            max_gap_bytes=16384,
+            strict=True,
+        )
+        assert stats_dedup["index_source"] == "sidecar"
+        assert stats_dedup["total_messages"] == 5
+        assert stats_dedup["matched_messages"] == 3  # two duplicate t500 + one t850
+        assert stats_dedup["written_messages"] == 2
+        assert stats_dedup["ranges_before_coalesce"] == 2
+        assert stats_dedup["range_requests"] == 1  # coalesced across gap
+        assert stats_dedup["written_bytes"] == len(m_t500) + len(m_t850)
+        assert out_dedup.stat().st_size == stats_dedup["written_bytes"]
+        assert stats_dedup["full_object_bytes"] == len(raw_blob)
+        assert stats_dedup["bytes_saved"] == len(raw_blob) - stats_dedup["downloaded_bytes"]
+        assert gribx.check_grib(out_dedup, strict=True)["valid"] is True
+
+        # overwrite=False guard
+        with pytest.raises(FileExistsError):
+            gribx.download_remote_grib(f"{base}/ecmwf_like.grib2", out_dedup, overwrite=False)
+
+        # 3. download_remote_grib_async on inferred fixed-stride file (padding stripped!)
+        slots_multi: list[bytes] = []
+        for hr in range(6):
+            for sn, lv in (("t", 500), ("u", 850)):
+                slots_multi.append(
+                    _encode_msg(
+                        ni=ni,
+                        nj=nj,
+                        short_name=sn,
+                        level=lv,
+                        type_of_level="isobaricInhPa",
+                        data_date=20240601,
+                        data_time=hr * 100,
+                        seed=hr + lv,
+                    )
+                )
+        s_len = ((max(len(x) for x in slots_multi) + 64) // 64) * 64
+        blob_multi = b"".join(x.ljust(s_len, b"\x00") for x in slots_multi)
+        out_multi = tmp_path / "multi_inferred.grib2"
+
+        # Serve via HTTP so total_file_bytes is exposed on 206 Content-Range
+        srv2, _, _, base2 = _start_mock_server({"/multi.grib2": blob_multi})
+        try:
+            stats_m = asyncio.run(
+                gribx.download_remote_grib_async(
+                    f"{base2}/multi.grib2",
+                    out_multi,
+                    stride_bytes="auto",
+                    max_probe_messages=4,
+                    max_gap_bytes=0,
+                    filter_by_keys={"shortName": "u", "time": [0, 300, 500]},
+                    strict=True,
+                )
+            )
+            assert stats_m["index_source"] == "probe"
+            assert stats_m["total_messages"] == 12
+            assert stats_m["written_messages"] == 3
+            assert stats_m["written_bytes"] == len(slots_multi[1]) + len(slots_multi[7]) + len(slots_multi[11])
+            assert stats_m["full_object_bytes"] == len(blob_multi)
+            assert stats_m["savings_ratio"] > 0.5
+            rep = gribx.check_grib(out_multi, strict=True)
+            assert rep["valid"] is True and rep["message_count"] == 3
+            ds_dl = gribx.open_dataset(out_multi)
+            assert "u" in ds_dl.data_vars
+            ds_dl.close()
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_download_streaming_bounded_memory_and_atomic_cleanup(tmp_path: Path) -> None:
+    # Build a multi-message stream where total size >> max_chunk_bytes to verify O(max_chunk_bytes) peak memory
+    msg = _encode_msg(ni=360, nj=181, short_name="t", packing="simple", bits_per_value=16, seed=7)
+    n_msgs = 64  # ~64 * ~130 KiB ~= 8.3 MiB
+    entries = [
+        {"offset": i * len(msg), "length": len(msg), "shortName": "t", "level": i}
+        for i in range(n_msgs)
+    ]
+
+    def _fetcher(_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
+        assert byte_range is not None
+        s, e = byte_range
+        out = bytearray()
+        cur = s
+        while cur <= e:
+            in_msg = cur % len(msg)
+            take = min(e - cur + 1, len(msg) - in_msg)
+            out.extend(msg[in_msg : in_msg + take])
+            cur += take
+        return bytes(out)
+
+    max_chunk = 512 * 1024
+    out_sync = tmp_path / "stream_sync.grib2"
+    tracemalloc.start()
+    try:
+        stats_s = gribx.download_remote_grib(
+            "https://example.org/big.grib2",
+            out_sync,
+            entries=entries,
+            fetcher=_fetcher,
+            max_gap_bytes=0,
+            max_chunk_bytes=max_chunk,
+            validate=False,
+        )
+        _, peak_sync = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    total_written = n_msgs * len(msg)
+    assert stats_s["written_bytes"] == total_written
+    assert stats_s["range_requests"] >= total_written // max_chunk
+    assert peak_sync < max_chunk * 4  # strictly O(max_chunk_bytes), not O(total_written)
+
+    out_async = tmp_path / "stream_async.grib2"
+    tracemalloc.start()
+    try:
+        stats_a = asyncio.run(
+            gribx.download_remote_grib_async(
+                "https://example.org/big.grib2",
+                out_async,
+                entries=entries,
+                fetcher=_fetcher,
+                max_gap_bytes=0,
+                max_chunk_bytes=max_chunk,
+                max_concurrency=4,
+                validate=False,
+            )
+        )
+        _, peak_async = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert stats_a["written_bytes"] == total_written
+    assert peak_async < max_chunk * 6
+
+    # Atomic failure cleanup: corrupted payload fails validation and leaves no .tmp or partial output
+    bad_target = tmp_path / "keep.grib2"
+    bad_target.write_bytes(b"ORIGINAL")
+
+    def _corrupt_fetcher(_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
+        assert byte_range is not None
+        return b"X" * (byte_range[1] - byte_range[0] + 1)
+
+    with pytest.raises(ValueError, match="framing"):
+        gribx.download_remote_grib(
+            "https://example.org/bad.grib2",
+            bad_target,
+            entries=[{"offset": 0, "length": 64, "shortName": "t"}],
+            fetcher=_corrupt_fetcher,
+        )
+    assert bad_target.read_bytes() == b"ORIGINAL"
+    assert not list(tmp_path.glob(".gribx_dl_*.tmp"))
+
+
+def test_open_remote_noaa_and_ecmwf_aliases_and_span_dedup() -> None:
+    ni, nj = 12, 7
+    m_t500 = _encode_msg(ni=ni, nj=nj, short_name="t", level=500, type_of_level="isobaricInhPa", seed=1)
+    m_z500 = _encode_msg(ni=ni, nj=nj, short_name="gh", level=500, type_of_level="isobaricInhPa", seed=2)
+    m_2t = _encode_msg(ni=ni, nj=nj, short_name="2t", level=2, type_of_level="heightAboveGround", seed=3)
+
+    noaa_blob = m_t500 + m_z500
+    # NOAA .idx uses TMP / HGT / "500 mb" and may contain duplicate (offset, length) entries
+    noaa_idx = "\n".join(
+        [
+            "1:0:d=2024060100:TMP:500 mb:anl:",
+            "2:0:d=2024060100:TMP:500 mb:anl:",
+            f"3:{len(m_t500)}:d=2024060100:HGT:500 mb:anl:",
+        ]
+    )
+    ecmwf_idx = "\n".join(
+        [
+            json.dumps(
+                {
+                    "domain": "g",
+                    "date": "20240601",
+                    "time": "0000",
+                    "step": "0",
+                    "levtype": "sfc",
+                    "param": "2t",
+                    "_offset": 0,
+                    "_length": len(m_2t),
+                }
+            ),
+        ]
+    )
+
+    blobs = {
+        "/noaa.grib2": noaa_blob,
+        "/noaa.grib2.idx": noaa_idx.encode("utf-8"),
+        "/ecmwf.grib2": m_2t,
+        "/ecmwf.index": ecmwf_idx.encode("utf-8"),
+    }
+    server, reqs, lock, base = _start_mock_server(blobs)
+    try:
+        ds_noaa, st_noaa = gribx.open_remote_with_stats(
+            f"{base}/noaa.grib2",
+            filter_by_keys={"shortName": "TMP", "typeOfLevel": "mb", "level": 500},
+        )
+        assert "t" in ds_noaa.data_vars
+        assert ds_noaa["t"].shape == (nj, ni)
+        # Span deduplication ensures duplicate matching entries are fetched only once
+        assert st_noaa.bytes_read == len(m_t500)
+        assert st_noaa.ranges_before == 1
+        ds_noaa.close()
+
+        ds_noaa_hgt = asyncio.run(
+            gribx.open_remote_async(
+                f"{base}/noaa.grib2",
+                filter_by_keys={"shortName": "HGT", "typeOfLevel": "mb", "level": 500},
+            )
+        )
+        assert "gh" in ds_noaa_hgt.data_vars
+        assert ds_noaa_hgt["gh"].shape == (nj, ni)
+        ds_noaa_hgt.close()
+
+        ds_ecmwf = asyncio.run(
+            gribx.open_remote_async(
+                f"{base}/ecmwf.grib2",
+                filter_by_keys={"param": "2t", "levtype": "sfc"},
+            )
+        )
+        assert "t2m" in ds_ecmwf.data_vars
+        assert ds_ecmwf["t2m"].shape == (nj, ni)
+        ds_ecmwf.close()
+
+        # Also check sync open_remote on ECMWF aliases
+        with lock:
+            reqs.clear()
+        ds_ecmwf_sync = gribx.open_remote(
+            f"{base}/ecmwf.grib2",
+            filter_by_keys={"param": "2t", "levtype": "sfc"},
+        )
+        assert "t2m" in ds_ecmwf_sync.data_vars
+        ds_ecmwf_sync.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_transient_transport_error_retry_and_fatal_error_no_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    msg = _encode_msg(short_name="t")
+    idx_bytes = (
+        json.dumps({"shortName": "t", "_offset": 0, "_length": len(msg)}) + "\n"
+    ).encode("utf-8")
+
+    # 1. Helper classification check
+    assert gribx_remote._is_transient_transport_error(ConnectionResetError(104, "reset"))
+    assert gribx_remote._is_transient_transport_error(
+        urllib.error.URLError(ConnectionResetError(104, "reset"))
+    )
+    assert gribx_remote._is_transient_transport_error(http.client.RemoteDisconnected("bye"))
+    assert gribx_remote._is_transient_transport_error(http.client.IncompleteRead(b"ab", 10))
+    assert not gribx_remote._is_transient_transport_error(TimeoutError("timed out"))
+    assert not gribx_remote._is_transient_transport_error(ssl.SSLError("bad cert"))
+    assert not gribx_remote._is_transient_transport_error(socket.gaierror(-2, "dns"))
+    assert not gribx_remote._is_transient_transport_error(
+        urllib.error.URLError(ssl.SSLError("bad cert"))
+    )
+    assert not gribx_remote._is_transient_transport_error(
+        urllib.error.URLError(socket.gaierror(-2, "dns"))
+    )
+
+    # 2. _fetch_http_sync_with_meta recovers from URLError(ConnectionResetError)
+    attempts = {"n": 0}
+
+    class _FakeRespCtx:
+        def __init__(self, body: bytes) -> None:
+            self.status = 200
+            self.headers = {"Content-Length": str(len(body))}
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> _FakeRespCtx:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    class _FakeOpener:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        def open(self, req: Any, timeout: float = 10.0) -> _FakeRespCtx:
+            attempts["n"] += 1
+            if self.mode == "reset_twice" and attempts["n"] <= 2:
+                raise urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+            if self.mode == "ssl":
+                raise urllib.error.URLError(ssl.SSLError("handshake failed"))
+            if self.mode == "dns":
+                raise urllib.error.URLError(socket.gaierror(-2, "name not known"))
+            return _FakeRespCtx(msg if req.get_header("Range") else idx_bytes)
+
+    monkeypatch.setattr(gribx_remote, "_build_opener", lambda _allow: _FakeOpener("reset_twice"))
+    body, status, _ = gribx_remote._fetch_http_sync_with_meta(
+        "https://example.org/x.grib2",
+        (0, len(msg) - 1),
+        connect_timeout=5.0,
+        read_timeout=5.0,
+        allow_env_proxy=False,
+        max_retries=3,
+        retry_backoff=0.0,
+    )
+    assert status == 200 and body == msg and attempts["n"] == 3
+
+    # Fatal SSL and DNS errors must NOT retry
+    for mode, expected_exc in (("ssl", urllib.error.URLError), ("dns", urllib.error.URLError)):
+        attempts["n"] = 0
+        monkeypatch.setattr(gribx_remote, "_build_opener", lambda _allow, _m=mode: _FakeOpener(_m))
+        with pytest.raises(expected_exc):
+            gribx_remote._fetch_http_sync_with_meta(
+                "https://example.org/x.grib2",
+                (0, 15),
+                connect_timeout=5.0,
+                read_timeout=5.0,
+                allow_env_proxy=False,
+                max_retries=3,
+                retry_backoff=0.0,
+            )
+        assert attempts["n"] == 1
+
+    # 3. _HttpKeepAliveClient recovers from ConnectionResetError across retries
+    ka_calls = {"n": 0}
+
+    class _ResetHTTPSConn:
+        def __init__(self, host: str, timeout: float = 10.0) -> None:
+            self.host = host
+
+        def request(self, method: str, path: str, headers: dict[str, str] | None = None) -> None:
+            ka_calls["n"] += 1
+            if ka_calls["n"] <= 3:
+                raise ConnectionResetError(104, "reset by peer")
+
+        def getresponse(self) -> Any:
+            class _R:
+                status = 206
+                reason = "Partial Content"
+                will_close = False
+                headers = http.client.HTTPMessage()
+
+                def getheaders(self) -> list[tuple[str, str]]:
+                    return [("Content-Range", f"bytes 0-{len(msg) - 1}/{len(msg)}")]
+
+                def read(self) -> bytes:
+                    return msg
+
+            return _R()
+
+        def close(self) -> None:
+            return
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", _ResetHTTPSConn)
+    out_ka = tmp_path / "ka_reset.grib2"
+    stats_ka = gribx.download_remote_grib(
+        "https://example.org/ka.grib2",
+        out_ka,
+        entries=[{"offset": 0, "length": len(msg), "shortName": "t"}],
+        max_retries=3,
+        retry_backoff=0.0,
+    )
+    assert stats_ka["written_messages"] == 1
+    assert ka_calls["n"] == 4
+
+    # 4. Async session recovers from ConnectionResetError
+    sess_calls = {"n": 0}
+
+    class _ResetSession:
+        async def get(self, url: str, headers: dict[str, str] | None = None) -> Any:
+            sess_calls["n"] += 1
+            if sess_calls["n"] <= 2:
+                raise ConnectionResetError(104, "Connection reset by peer")
+
+            class _Resp:
+                status_code = 206
+                headers = {
+                    "Content-Range": f"bytes 0-{len(msg) - 1}/{len(msg)}",
+                    "Content-Length": str(len(msg)),
+                }
+                content = msg
+
+                def raise_for_status(self) -> None:
+                    return
+
+            return _Resp()
+
+    out_sess = tmp_path / "sess_reset.grib2"
+    stats_sess = asyncio.run(
+        gribx.download_remote_grib_async(
+            "https://example.org/sess.grib2",
+            out_sess,
+            entries=[{"offset": 0, "length": len(msg), "shortName": "t"}],
+            session=_ResetSession(),
+            max_retries=3,
+            retry_backoff=0.0,
+        )
+    )
+    assert stats_sess["written_messages"] == 1
+    assert sess_calls["n"] == 3

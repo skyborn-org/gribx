@@ -99,10 +99,39 @@ def test_pure_rust_j2k_lossless_roundtrip_and_eccodes_parity(bpv: int) -> None:
     np.testing.assert_allclose(decoded, ec_vals, rtol=0.0, atol=1e-12)
 
 
+def _eccodes_supports_16bit_lossy_j2k(eccodes_mod: object, vals: np.ndarray) -> bool:
+    nj, ni = vals.shape
+    try:
+        gid = eccodes_mod.codes_grib_new_from_samples("regular_ll_sfc_grib2")  # type: ignore[attr-defined]
+        try:
+            eccodes_mod.codes_set(gid, "Ni", ni)  # type: ignore[attr-defined]
+            eccodes_mod.codes_set(gid, "Nj", nj)  # type: ignore[attr-defined]
+            eccodes_mod.codes_set(gid, "numberOfDataPoints", ni * nj)  # type: ignore[attr-defined]
+            eccodes_mod.codes_set(gid, "packingType", "grid_jpeg")  # type: ignore[attr-defined]
+            eccodes_mod.codes_set(gid, "bitsPerValue", 16)  # type: ignore[attr-defined]
+            eccodes_mod.codes_set(gid, "typeOfCompressionUsed", 1)  # type: ignore[attr-defined]
+            eccodes_mod.codes_set(gid, "targetCompressionRatio", 5)  # type: ignore[attr-defined]
+            eccodes_mod.codes_set_values(gid, vals.ravel())  # type: ignore[attr-defined]
+            self_raw = bytes(eccodes_mod.codes_get_message(gid))  # type: ignore[attr-defined]
+        finally:
+            eccodes_mod.codes_release(gid)  # type: ignore[attr-defined]
+        ec_self = _eccodes_decode(self_raw)
+        return bool(np.all(np.isfinite(ec_self)) and float(np.max(np.abs(ec_self - vals.ravel()))) < 2.0)
+    except Exception:
+        return False
+
+
 def test_pure_rust_j2k_lossy_and_validation() -> None:
     ni, nj = 48, 32
     jj, ii = np.meshgrid(np.arange(nj, dtype=np.float64), np.arange(ni, dtype=np.float64), indexing="ij")
     vals = 280.0 + 15.0 * np.sin(0.18 * jj) * np.cos(0.15 * ii)
+
+    try:
+        import eccodes  # type: ignore[import-not-found]
+    except ImportError:
+        eccodes = None
+
+    oracle_ok = eccodes is not None and _eccodes_supports_16bit_lossy_j2k(eccodes, vals)
 
     for ratio in (5, 10):
         raw = gribx.encode_grib2(
@@ -119,10 +148,9 @@ def test_pure_rust_j2k_lossy_and_validation() -> None:
         assert np.all(np.isfinite(gx))
         assert float(np.max(np.abs(gx - vals.ravel()))) < 1.5
 
-        eccodes = pytest.importorskip("eccodes")
-        _ = eccodes
-        ec_vals = _eccodes_decode(raw)
-        np.testing.assert_allclose(gx, ec_vals, rtol=0.0, atol=5e-3)
+        if oracle_ok:
+            ec_vals = _eccodes_decode(raw)
+            np.testing.assert_allclose(gx, ec_vals, rtol=0.0, atol=5e-3)
 
     # Validation errors for lossy compression ratio
     with pytest.raises(ValueError, match="targetCompressionRatio"):
