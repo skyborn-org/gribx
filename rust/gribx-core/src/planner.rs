@@ -2422,10 +2422,7 @@ pub fn plan_io_budget_with_env(
             || (eff_workers == 1 && rayon_threads_per_worker <= cpus_per_numa)
     };
 
-    let eff_total = match eff_explicit_max {
-        Some(b) => (mem.total_bytes as u128).min(b.max(1)),
-        None => mem.total_bytes as u128,
-    };
+    let eff_total = mem.total_bytes as u128;
     let eff_ceiling = resolve_low_ram_ceiling_from_env(
         low_ram_ceiling_bytes,
         None,
@@ -2725,10 +2722,7 @@ pub fn plan_worker_pool_with_env(
         (safe_pool.saturating_add(eff_base) / footprint_per_worker).max(1) as usize
     };
 
-    let effective_total = match eff_explicit_max {
-        Some(b) => (mem.total_bytes as u128).min(b.max(1)),
-        None => mem.total_bytes as u128,
-    };
+    let effective_total = mem.total_bytes as u128;
     let eff_ceiling = resolve_low_ram_ceiling_from_env(
         low_ram_ceiling_bytes,
         None,
@@ -4014,5 +4008,120 @@ VmRSS:\t  262144 kB
         .unwrap();
         assert!(!unclamped.ultra_low_ram_clamped);
         assert!(unclamped.decode_wave_rows > 1);
+    }
+
+    #[test]
+    fn scoped_explicit_max_mem_on_large_host_does_not_falsely_clamp_low_ram() {
+        let server_64g = SystemMemoryInfo {
+            total_bytes: 64 * GIB,
+            available_bytes: 48 * GIB,
+            process_rss_bytes: 256 * MIB,
+            cgroup_limit_bytes: None,
+            cgroup_usage_bytes: None,
+            scheduler_limit_bytes: None,
+            logical_cpus: 32,
+            allocation_cpus: 32,
+            physical_cpus: 16,
+            numa_nodes: 2,
+            compressed_bytes: None,
+            probe_source: "linux_proc_meminfo".to_string(),
+        };
+        // A 560 MiB scoped working-set cap on a 64 GiB server must bound budget_bytes
+        // without triggering low_ram_clamped or ultra_low_ram_clamped.
+        let scoped_plan = plan_io_budget_with_env(
+            100,
+            10_000,
+            4,
+            0,
+            Some(4),
+            Some(2),
+            16 * MIB,
+            8 * MIB,
+            Some(560 * MIB_128),
+            8 * MIB,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&server_64g),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!scoped_plan.low_ram_clamped);
+        assert!(!scoped_plan.ultra_low_ram_clamped);
+        assert!(scoped_plan.decode_wave_rows > 1);
+        assert!(scoped_plan.extraction_batch_size > 1);
+        assert_eq!(scoped_plan.per_worker_budget_bytes, 128 * MIB_128);
+
+        let scoped_pool = plan_worker_pool_with_env(
+            Some(8),
+            0,
+            8 * MIB,
+            0,
+            None,
+            Some(4),
+            Some(2),
+            16 * MIB,
+            Some(560 * MIB_128),
+            false,
+            0,
+            None,
+            Some(&server_64g),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!scoped_pool.low_ram_clamped);
+        assert_eq!(scoped_pool.num_workers, 2);
+
+        let scoped_pool_2g = plan_worker_pool_with_env(
+            Some(8),
+            0,
+            8 * MIB,
+            0,
+            None,
+            Some(4),
+            Some(2),
+            16 * MIB,
+            Some(2 * GIB as u128),
+            false,
+            0,
+            None,
+            Some(&server_64g),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!scoped_pool_2g.low_ram_clamped);
+        assert_eq!(scoped_pool_2g.num_workers, 4);
     }
 }
