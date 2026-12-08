@@ -3614,7 +3614,7 @@ static MMAP_FILE_PTRS: OnceLock<std::sync::Mutex<std::collections::HashSet<usize
     OnceLock::new();
 
 fn register_mmap_file(file: &Arc<GribFile>) {
-    if !file.as_bytes().is_empty() {
+    if !file.submessages().is_empty() {
         let set = MMAP_FILE_PTRS.get_or_init(|| std::sync::Mutex::new(Default::default()));
         if let Ok(mut guard) = set.lock() {
             guard.insert(Arc::as_ptr(file) as usize);
@@ -3623,9 +3623,6 @@ fn register_mmap_file(file: &Arc<GribFile>) {
 }
 
 fn is_registered_mmap_file(file: &Arc<GribFile>) -> bool {
-    if file.as_bytes().is_empty() {
-        return false;
-    }
     MMAP_FILE_PTRS
         .get()
         .and_then(|set| set.lock().ok())
@@ -3634,7 +3631,7 @@ fn is_registered_mmap_file(file: &Arc<GribFile>) -> bool {
 
 impl Drop for GribIndex {
     fn drop(&mut self) {
-        if !self.file.as_bytes().is_empty() && Arc::strong_count(&self.file) == 1 {
+        if Arc::strong_count(&self.file) == 1 {
             if let Some(set) = MMAP_FILE_PTRS.get() {
                 if let Ok(mut guard) = set.lock() {
                     guard.remove(&(Arc::as_ptr(&self.file) as usize));
