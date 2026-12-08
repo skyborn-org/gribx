@@ -1918,6 +1918,7 @@ mod lock_impl {
     const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
     const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
     const ERROR_LOCK_VIOLATION: i32 = 33;
+    const WIN_LOCK_OFFSET: u32 = 0x7FFF_FFFE;
 
     #[repr(C)]
     #[derive(Default)]
@@ -1949,7 +1950,10 @@ mod lock_impl {
     }
 
     pub fn try_lock_exclusive(file: &File) -> io::Result<bool> {
-        let mut ov = Overlapped::default();
+        let mut ov = Overlapped {
+            offset: WIN_LOCK_OFFSET,
+            ..Default::default()
+        };
         let ok = unsafe {
             LockFileEx(
                 file.as_raw_handle(),
@@ -1971,7 +1975,10 @@ mod lock_impl {
     }
 
     pub fn unlock(file: &File) {
-        let mut ov = Overlapped::default();
+        let mut ov = Overlapped {
+            offset: WIN_LOCK_OFFSET,
+            ..Default::default()
+        };
         unsafe {
             let _ = UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut ov);
         }
@@ -2021,9 +2028,20 @@ impl HostLease {
             return;
         }
         self.released = true;
-        let _ = fs::remove_file(&self.path);
-        if let Some(f) = self.file.take() {
-            lock_impl::unlock(&f);
+        #[cfg(windows)]
+        {
+            if let Some(f) = self.file.take() {
+                lock_impl::unlock(&f);
+                drop(f);
+            }
+            let _ = fs::remove_file(&self.path);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_file(&self.path);
+            if let Some(f) = self.file.take() {
+                lock_impl::unlock(&f);
+            }
         }
     }
 }
@@ -2142,8 +2160,17 @@ pub fn active_host_leased_bytes(lease_dir: Option<&Path>) -> Result<u64> {
         match lock_impl::try_lock_exclusive(&file) {
             Ok(true) => {
                 // Lock succeeded: original process exited/crashed. Reap stale file.
-                let _ = fs::remove_file(&path);
-                lock_impl::unlock(&file);
+                #[cfg(windows)]
+                {
+                    lock_impl::unlock(&file);
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = fs::remove_file(&path);
+                    lock_impl::unlock(&file);
+                }
             }
             Ok(false) => {
                 // Active lock held by a live process: read reserved byte count from line 1.
