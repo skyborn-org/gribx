@@ -430,8 +430,47 @@ def active_host_leased_bytes(
     return int(fn(lease_dir=dir_arg))
 
 
+_PLAN_ATTRS = (
+    "max_mem_bytes",
+    "budget_bytes",
+    "per_worker_budget_bytes",
+    "estimated_total_rss_bytes",
+    "num_workers",
+    "max_threads",
+    "rayon_threads_per_worker",
+    "threads_per_worker",
+    "wavefront_bytes",
+    "shared_mmap_bytes",
+    "extra_private_bytes",
+    "low_ram_ceiling_bytes",
+    "ultra_low_ram_ceiling_bytes",
+    "max_wavefront_bytes",
+    "ultra_low_ram_clamped",
+    "total_bytes",
+    "available_bytes",
+)
+
+
+def _coerce_budget_mapping(budget: Any) -> Mapping[str, Any] | None:
+    if budget is None:
+        return None
+    if isinstance(budget, Mapping):
+        return budget
+    extracted: dict[str, Any] = {}
+    found = False
+    for attr in _PLAN_ATTRS:
+        if hasattr(budget, attr):
+            found = True
+            extracted[attr] = getattr(budget, attr)
+    if not found:
+        raise TypeError(
+            f"budget must be a Mapping, plan object, or None, got {type(budget).__name__}"
+        )
+    return extracted
+
+
 def _resolve_budget_fields(
-    budget: Mapping[str, Any] | None,
+    budget: Any,
     *,
     max_mem_bytes: int | None,
     num_workers: int | None,
@@ -442,24 +481,9 @@ def _resolve_budget_fields(
     low_ram_ceiling_bytes: int | None = None,
     max_wavefront_bytes: int | None = None,
 ) -> dict[str, Any]:
-    if budget is not None and not isinstance(budget, Mapping):
-        raise TypeError(f"budget must be a Mapping or None, got {type(budget).__name__}")
-
-    parent = current_resource_budget() if budget is None else None
-    src: Mapping[str, Any] = budget if budget is not None else (parent or {})
-
-    # Extract standard keys from gribx or duck-typed FullPos plan mappings.
-    raw_mem = max_mem_bytes
-    per_worker_budget: int | None = None
-    if raw_mem is None:
-        for key in ("max_mem_bytes", "budget_bytes", "per_worker_budget_bytes"):
-            if src.get(key) is not None:
-                raw_mem = int(src[key])
-                break
-        if src.get("per_worker_budget_bytes") is not None:
-            per_worker_budget = int(src["per_worker_budget_bytes"])
-    elif parent is not None and parent.get("per_worker_budget_bytes") is not None:
-        per_worker_budget = None
+    budget_map = _coerce_budget_mapping(budget)
+    parent = current_resource_budget() if budget_map is None else None
+    src: Mapping[str, Any] = budget_map if budget_map is not None else (parent or {})
 
     raw_workers = num_workers
     if raw_workers is None and src.get("num_workers") is not None:
@@ -471,6 +495,8 @@ def _resolve_budget_fields(
             raw_threads = int(src["max_threads"])
         elif src.get("rayon_threads_per_worker") is not None:
             raw_threads = int(src["rayon_threads_per_worker"])
+        elif src.get("threads_per_worker") is not None:
+            raw_threads = int(src["threads_per_worker"])
 
     raw_wavefront = wavefront_bytes
     if raw_wavefront is None and src.get("wavefront_bytes") is not None:
@@ -483,6 +509,25 @@ def _resolve_budget_fields(
     raw_private = extra_private_bytes
     if raw_private is None:
         raw_private = int(src["extra_private_bytes"]) if src.get("extra_private_bytes") is not None else 0
+
+    # Resolve host-total max_mem_bytes without double-dividing per-worker budgets by num_workers.
+    raw_mem = max_mem_bytes
+    per_worker_budget: int | None = None
+    if raw_mem is None:
+        if src.get("per_worker_budget_bytes") is not None:
+            per_worker_budget = int(src["per_worker_budget_bytes"])
+        elif src.get("budget_bytes") is not None:
+            per_worker_budget = int(src["budget_bytes"])
+
+        if src.get("max_mem_bytes") is not None:
+            raw_mem = int(src["max_mem_bytes"])
+        elif src.get("estimated_total_rss_bytes") is not None:
+            raw_mem = int(src["estimated_total_rss_bytes"])
+        elif per_worker_budget is not None:
+            eff_w = max(1, int(raw_workers)) if raw_workers is not None else 1
+            eff_priv = max(0, int(raw_private)) if raw_private is not None else 0
+            eff_shared = max(0, int(raw_shared)) if raw_shared is not None else 0
+            raw_mem = (per_worker_budget + eff_priv) * eff_w + eff_shared
 
     raw_low_ram = low_ram_ceiling_bytes
     if raw_low_ram is None and src.get("low_ram_ceiling_bytes") is not None:
@@ -502,7 +547,11 @@ def _resolve_budget_fields(
         "low_ram_ceiling_bytes": _opt_int(raw_low_ram, name="low_ram_ceiling_bytes", min_value=0),
         "max_wavefront_bytes": _opt_int(raw_max_wf, name="max_wavefront_bytes", min_value=0),
     }
-    if per_worker_budget is not None and max_mem_bytes is None:
+    if (
+        per_worker_budget is not None
+        and max_mem_bytes is None
+        and (num_workers is None or num_workers == src.get("num_workers"))
+    ):
         resolved["per_worker_budget_bytes"] = _opt_int(
             per_worker_budget, name="per_worker_budget_bytes", min_value=1
         )
@@ -514,7 +563,7 @@ class _ResourceBudgetContext(AbstractContextManager[dict[str, Any]], ContextDeco
 
     def __init__(
         self,
-        budget: Mapping[str, Any] | None = None,
+        budget: Any = None,
         *,
         max_mem_bytes: int | None = None,
         num_workers: int | None = None,
@@ -630,7 +679,7 @@ class _ResourceBudgetContext(AbstractContextManager[dict[str, Any]], ContextDeco
 
 
 def resource_budget(
-    budget: Mapping[str, Any] | None = None,
+    budget: Any = None,
     *,
     max_mem_bytes: int | None = None,
     num_workers: int | None = None,
@@ -811,7 +860,7 @@ def plan_dataset_chunks(
     geo_ndim: int,
     itemsize: int = 4,
     *,
-    budget: Mapping[str, Any] | None = None,
+    budget: Any = None,
     max_mem_bytes: int | None = None,
     num_workers: int | None = None,
     ultra_low_ram_ceiling_bytes: int | None = None,
@@ -821,8 +870,7 @@ def plan_dataset_chunks(
         raise ValueError(f"dims {dims!r} and shape {shape!r} must have the same length")
     if itemsize < 1:
         raise ValueError(f"itemsize must be >= 1, got {itemsize}")
-    if budget is not None and not isinstance(budget, Mapping):
-        raise TypeError(f"budget must be a Mapping or None, got {type(budget).__name__}")
+    budget_map = _coerce_budget_mapping(budget)
     ultra_ceiling_arg = _opt_int(
         ultra_low_ram_ceiling_bytes,
         name="ultra_low_ram_ceiling_bytes",
@@ -843,7 +891,7 @@ def plan_dataset_chunks(
         total_messages=total_messages,
         geo_points=geo_points,
         itemsize=int(itemsize),
-        budget=budget,
+        budget=budget_map,
         max_mem_bytes=max_mem_bytes,
         num_workers=num_workers,
         ultra_low_ram_ceiling_bytes=ultra_ceiling_arg,

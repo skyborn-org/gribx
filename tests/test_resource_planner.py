@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import subprocess
@@ -406,7 +407,7 @@ def test_resource_budget_fullpos_duck_typing_nested_and_asyncio_isolation() -> N
     with gribx.resource_budget(fullpos_worker_plan) as outer:
         assert outer["num_workers"] == 4
         assert outer["max_threads"] == 2
-        assert outer["max_mem_bytes"] == 512 * 1024**2
+        assert outer["max_mem_bytes"] == (512 + 16) * 4 * 1024**2 + 64 * 1024**2
         assert outer["per_worker_budget_bytes"] == 512 * 1024**2
         assert outer["shared_mmap_bytes"] == 64 * 1024**2
         assert outer["extra_private_bytes"] == 16 * 1024**2
@@ -416,9 +417,36 @@ def test_resource_budget_fullpos_duck_typing_nested_and_asyncio_isolation() -> N
             with gribx.resource_budget(fullpos_stream_plan) as inner:
                 assert inner["num_workers"] == 2
                 assert inner["max_threads"] == 3
-                assert inner["max_mem_bytes"] == 256 * 1024**2
+                assert inner["max_mem_bytes"] == (256 + 4) * 2 * 1024**2 + 8 * 1024**2
+                assert inner["per_worker_budget_bytes"] == 256 * 1024**2
                 assert inner["wavefront_bytes"] == 32 * 1024**2
                 raise RuntimeError("boom")
+
+        assert gribx.current_resource_budget() == outer
+
+        # Attribute-based dataclass plan objects (matching FullPos WorkerPoolPlan) work too.
+        @dataclass(frozen=True, slots=True)
+        class _DataclassPlan:
+            num_workers: int
+            rayon_threads_per_worker: int
+            per_worker_budget_bytes: int
+            estimated_total_rss_bytes: int
+            shared_mmap_bytes: int
+            extra_private_bytes: int
+
+        dc_plan = _DataclassPlan(
+            num_workers=4,
+            rayon_threads_per_worker=2,
+            per_worker_budget_bytes=128 * 1024**2,
+            estimated_total_rss_bytes=560 * 1024**2,
+            shared_mmap_bytes=16 * 1024**2,
+            extra_private_bytes=8 * 1024**2,
+        )
+        with gribx.resource_budget(dc_plan) as dc_scoped:
+            assert dc_scoped["max_mem_bytes"] == 560 * 1024**2
+            assert dc_scoped["per_worker_budget_bytes"] == 128 * 1024**2
+            assert dc_scoped["num_workers"] == 4
+            assert dc_scoped["max_threads"] == 2
 
         assert gribx.current_resource_budget() == outer
 
@@ -999,3 +1027,53 @@ def test_ultra_low_ram_clamping_rust_and_override(
         },
     )
     assert normal_plan["ultra_low_ram_clamped"] is False
+
+
+def test_resource_budget_fullpos_preserves_per_worker_budget_without_double_division() -> None:
+    import gribx
+
+    @dataclass(frozen=True, slots=True)
+    class _WorkerPoolPlan:
+        num_workers: int
+        rayon_threads_per_worker: int
+        per_worker_budget_bytes: int
+        estimated_total_rss_bytes: int
+        shared_mmap_bytes: int
+        extra_private_bytes: int
+
+    high_mem_override = {
+        "total_bytes": 64 * 1024**3,
+        "available_bytes": 48 * 1024**3,
+        "process_rss_bytes": 64 * 1024**2,
+        "logical_cpus": 16,
+        "allocation_cpus": 16,
+        "physical_cpus": 8,
+        "numa_nodes": 1,
+    }
+    fp_dict = {
+        "num_workers": 4,
+        "rayon_threads_per_worker": 2,
+        "per_worker_budget_bytes": 128 * 1024**2,
+        "estimated_total_rss_bytes": 560 * 1024**2,
+        "shared_mmap_bytes": 16 * 1024**2,
+        "extra_private_bytes": 8 * 1024**2,
+    }
+    fp_no_total = {
+        "num_workers": 4,
+        "rayon_threads_per_worker": 2,
+        "per_worker_budget_bytes": 128 * 1024**2,
+        "shared_mmap_bytes": 16 * 1024**2,
+        "extra_private_bytes": 8 * 1024**2,
+    }
+    fp_dataclass = _WorkerPoolPlan(**fp_dict)
+
+    for candidate in (fp_dict, fp_no_total, fp_dataclass):
+        with gribx.resource_budget(candidate):
+            p = gribx.plan_io_budget(100, 10000, mem_info_override=high_mem_override)
+            assert p["per_worker_budget_bytes"] == 128 * 1024**2
+            assert p["ultra_low_ram_clamped"] is False
+            assert p["decode_wave_rows"] > 1
+            assert p["extraction_batch_size"] > 1
+
+            p_live = gribx.plan_io_budget(100, 10000, use_cooperative_leases=False)
+            assert p_live["per_worker_budget_bytes"] == 128 * 1024**2
