@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from typing import Any, Literal, overload
 
 import numpy as np
@@ -303,7 +304,7 @@ class GribIndex:
         dtype: str = "float32",
     ) -> dict[str, int]: ...
 
-class HostLease:
+class HostLease(AbstractContextManager[HostLease]):  # type: ignore[misc]
     @property
     def bytes(self) -> int: ...
     @property
@@ -311,13 +312,6 @@ class HostLease:
     @property
     def released(self) -> bool: ...
     def release(self) -> None: ...
-    def __enter__(self) -> HostLease: ...
-    def __exit__(
-        self,
-        _exc_type: Any = None,
-        _exc_val: Any = None,
-        _exc_tb: Any = None,
-    ) -> Literal[False]: ...
 
 class _RustGribWriter:
     def __init__(
