@@ -1810,11 +1810,14 @@ class GribWriter:
         compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
         compression_level: int | None = None,
         progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
+        wavefront_bytes: int | None = None,
     ) -> None:
         if _RustGribWriter is None:
             raise RuntimeError("gribx._gribx_rs extension is not built")
         if sub_index < 0:
             raise ValueError(f"sub_index={sub_index} must be >= 0")
+        if wavefront_bytes is not None and (isinstance(wavefront_bytes, bool) or int(wavefront_bytes) < 1):
+            raise ValueError(f"wavefront_bytes must be >= 1, got {wavefront_bytes!r}")
 
         norm_mode = _normalize_mode(mode)
         eff_append = bool(append) or (norm_mode == "ab")
@@ -1854,6 +1857,7 @@ class GribWriter:
             os.fspath(jump_info_path) if jump_info_path is not None else None
         )
         self._no_warn = bool(no_warn)
+        self._wavefront_bytes: int | None = int(wavefront_bytes) if wavefront_bytes is not None else None
 
         self._rs = _RustGribWriter(
             self._path,
@@ -1903,6 +1907,117 @@ class GribWriter:
     @property
     def jump_infos(self) -> list[JumpInfo]:
         return list(self._rs.jump_infos)
+
+    def _effective_wavefront_bytes(self, *, wavefront_bytes: int | None = None) -> int | None:
+        if wavefront_bytes is not None:
+            if isinstance(wavefront_bytes, bool) or int(wavefront_bytes) < 1:
+                raise ValueError(f"wavefront_bytes must be >= 1, got {wavefront_bytes!r}")
+            return int(wavefront_bytes)
+        if self._wavefront_bytes is not None:
+            return self._wavefront_bytes
+        try:
+            from .planner import current_resource_budget
+
+            active = current_resource_budget()
+        except (ImportError, AttributeError, RuntimeError):
+            return None
+        if active is None:
+            return None
+        if active.get("wavefront_bytes") is not None:
+            return max(1, int(active["wavefront_bytes"]))
+        if active.get("max_mem_bytes") is not None:
+            try:
+                from .planner import plan_io_budget
+
+                plan = plan_io_budget()
+                if plan.get("wavefront_bytes") is not None:
+                    return max(1, int(plan["wavefront_bytes"]))
+            except (ImportError, AttributeError, RuntimeError):
+                pass
+            return max(1, int(active["max_mem_bytes"]))
+        return None
+
+    def estimate_buffer_bytes(
+        self,
+        message_count: int = 1,
+        points_per_message: int = 0,
+        bits_per_value: int = 16,
+        itemsize: int = 4,
+    ) -> dict[str, int]:
+        """Estimate input, encoded, and wavefront buffer sizes for planned GRIB writes."""
+        n_msgs = int(message_count)
+        n_pts = int(points_per_message)
+        bpv = int(bits_per_value)
+        isz = int(itemsize)
+        if n_msgs < 0:
+            raise ValueError(f"message_count must be >= 0, got {n_msgs}")
+        if n_pts < 0:
+            raise ValueError(f"points_per_message must be >= 0, got {n_pts}")
+        if bpv < 0:
+            raise ValueError(f"bits_per_value must be >= 0, got {bpv}")
+        if isz < 1:
+            raise ValueError(f"itemsize must be >= 1, got {isz}")
+
+        input_bytes = n_msgs * n_pts * isz
+        packed_bytes = n_msgs * ((n_pts * bpv + 7) // 8)
+        header_bytes = n_msgs * (512 if n_pts > 0 else 256)
+        encoded_bytes = packed_bytes + header_bytes
+        template_bytes = len(self._template_bytes) if self._template_bytes is not None else 0
+        total_bytes = input_bytes + encoded_bytes + template_bytes
+
+        wf = self._effective_wavefront_bytes()
+        if wf is None:
+            try:
+                from .planner import plan_io_budget
+
+                per_msg_enc = encoded_bytes // max(1, n_msgs)
+                plan = plan_io_budget(
+                    message_count=max(1, n_msgs),
+                    points_per_message=n_pts,
+                    itemsize=isz,
+                    compressed_bytes_per_message=per_msg_enc,
+                )
+                wf = max(1, int(plan.get("wavefront_bytes") or 64 * 1024 * 1024))
+            except (ImportError, AttributeError, RuntimeError):
+                wf = 64 * 1024 * 1024
+
+        per_msg_bytes = max(1, (input_bytes + encoded_bytes) // max(1, n_msgs)) if n_msgs > 0 else 1
+        recommended_batch_messages = max(1, wf // per_msg_bytes)
+        return {
+            "message_count": n_msgs,
+            "points_per_message": n_pts,
+            "input_bytes": input_bytes,
+            "encoded_bytes": encoded_bytes,
+            "template_bytes": template_bytes,
+            "total_bytes": total_bytes,
+            "wavefront_bytes": int(wf),
+            "recommended_batch_messages": recommended_batch_messages,
+        }
+
+    def _wavefront_batch_size(
+        self,
+        *,
+        n_messages: int,
+        points_per_message: int,
+        bits_per_value: int | None,
+        itemsize: int,
+        wavefront_bytes: int | None,
+        bundle_submessages: bool,
+    ) -> int:
+        if bundle_submessages or n_messages <= 1:
+            return n_messages
+        eff_wf = self._effective_wavefront_bytes(wavefront_bytes=wavefront_bytes)
+        if eff_wf is None:
+            return n_messages
+        bpv = 16 if bits_per_value is None else int(bits_per_value)
+        est = self.estimate_buffer_bytes(
+            message_count=1,
+            points_per_message=max(0, int(points_per_message)),
+            bits_per_value=bpv,
+            itemsize=max(1, int(itemsize)),
+        )
+        per_msg = max(1, est["input_bytes"] + est["encoded_bytes"])
+        return max(1, min(n_messages, eff_wf // per_msg))
 
     def _ensure_open(self) -> None:
         if self._rs.closed:
@@ -2035,6 +2150,7 @@ class GribWriter:
         key_overrides: Mapping[str, Any] | None = None,
         grib_keys: Mapping[str, Any] | None = None,
         bundle_submessages: bool = False,
+        wavefront_bytes: int | None = None,
     ) -> int:
         """Encode and stream a batch of fields in parallel via Rayon inside ``py.detach``."""
         self._ensure_open()
@@ -2101,23 +2217,40 @@ class GribWriter:
             else:
                 sub_indices = [int(s) for s in sub_index]
 
-            return int(
-                self._rs.write_batch_contiguous(
-                    arr_2d,
-                    metas_list,
-                    packing=eff_packing,
-                    bits_per_value=eff_bpv,
-                    decimal_scale_factor=eff_dec,
-                    precision=eff_prec,
-                    definitions_path=self._definitions_path,
-                    edition=(eff_edition if (edition is not _UNSET or self._edition_explicit or not (self._template_path or call_tpl_path)) else None),
-                    template_bytes=call_tpl_bytes,
-                    template_path=call_tpl_path,
-                    sub_indices=sub_indices,
-                    key_overrides=eff_ko,
-                    bundle_submessages=bundle_submessages,
-                )
+            step = self._wavefront_batch_size(
+                n_messages=n_fields,
+                points_per_message=int(arr_2d.shape[1]),
+                bits_per_value=eff_bpv,
+                itemsize=int(arr_2d.dtype.itemsize),
+                wavefront_bytes=wavefront_bytes,
+                bundle_submessages=bundle_submessages,
             )
+            eff_ed_arg = (
+                eff_edition
+                if (edition is not _UNSET or self._edition_explicit or not (self._template_path or call_tpl_path))
+                else None
+            )
+            total_written = 0
+            for w_start in range(0, n_fields, step):
+                w_end = min(n_fields, w_start + step)
+                total_written += int(
+                    self._rs.write_batch_contiguous(
+                        arr_2d[w_start:w_end],
+                        metas_list[w_start:w_end],
+                        packing=eff_packing,
+                        bits_per_value=eff_bpv,
+                        decimal_scale_factor=eff_dec,
+                        precision=eff_prec,
+                        definitions_path=self._definitions_path,
+                        edition=eff_ed_arg,
+                        template_bytes=call_tpl_bytes,
+                        template_path=call_tpl_path,
+                        sub_indices=(sub_indices[w_start:w_end] if sub_indices is not None else None),
+                        key_overrides=eff_ko,
+                        bundle_submessages=bundle_submessages,
+                    )
+                )
+            return total_written
 
         vals_seq = list(values_batch)
         n_items = len(vals_seq)
@@ -2155,22 +2288,40 @@ class GribWriter:
                     if m_in is not None:
                         m.update({k: _normalize_value(v) for k, v in m_in.items() if v is not None})
                     metas_list.append(m)
-                return int(
-                    self._rs.write_batch_contiguous(
-                        arr_2d,
-                        metas_list,
-                        packing=eff_packing,
-                        bits_per_value=eff_bpv,
-                        decimal_scale_factor=eff_dec,
-                        precision=eff_prec,
-                        definitions_path=self._definitions_path,
-                        edition=(eff_edition if (edition is not _UNSET or self._edition_explicit) else None),
-                        template_path=call_tpl_path,
-                        sub_indices=([s for s in si_list if s is not None] if all(s is not None for s in si_list) else None),
-                        key_overrides=eff_ko,
-                        bundle_submessages=bundle_submessages,
-                    )
+                sub_idx_list = (
+                    [s for s in si_list if s is not None]
+                    if all(s is not None for s in si_list)
+                    else None
                 )
+                step = self._wavefront_batch_size(
+                    n_messages=n_items,
+                    points_per_message=int(arr_2d.shape[1]),
+                    bits_per_value=eff_bpv,
+                    itemsize=int(arr_2d.dtype.itemsize),
+                    wavefront_bytes=wavefront_bytes,
+                    bundle_submessages=bundle_submessages,
+                )
+                eff_ed_arg = eff_edition if (edition is not _UNSET or self._edition_explicit) else None
+                total_written = 0
+                for w_start in range(0, n_items, step):
+                    w_end = min(n_items, w_start + step)
+                    total_written += int(
+                        self._rs.write_batch_contiguous(
+                            arr_2d[w_start:w_end],
+                            metas_list[w_start:w_end],
+                            packing=eff_packing,
+                            bits_per_value=eff_bpv,
+                            decimal_scale_factor=eff_dec,
+                            precision=eff_prec,
+                            definitions_path=self._definitions_path,
+                            edition=eff_ed_arg,
+                            template_path=call_tpl_path,
+                            sub_indices=(sub_idx_list[w_start:w_end] if sub_idx_list is not None else None),
+                            key_overrides=eff_ko,
+                            bundle_submessages=bundle_submessages,
+                        )
+                    )
+                return total_written
 
         batch_tuples = []
         for idx, (v_raw, m_in) in enumerate(zip(vals_seq, metas_seq)):
@@ -2201,16 +2352,30 @@ class GribWriter:
                 )
             )
 
-        return int(
-            self._rs.write_batch(
-                batch_tuples,
-                definitions_path=self._definitions_path,
-                edition=eff_edition,
-                key_overrides=eff_ko,
-                bundle_submessages=bundle_submessages,
-                template_path=call_tpl_path,
-            )
+        max_pts = max((int(t[0].size) for t in batch_tuples), default=0)
+        max_isz = max((int(t[0].dtype.itemsize) for t in batch_tuples), default=4)
+        step = self._wavefront_batch_size(
+            n_messages=len(batch_tuples),
+            points_per_message=max_pts,
+            bits_per_value=eff_bpv,
+            itemsize=max_isz,
+            wavefront_bytes=wavefront_bytes,
+            bundle_submessages=bundle_submessages,
         )
+        total_written = 0
+        for w_start in range(0, len(batch_tuples), step):
+            w_end = min(len(batch_tuples), w_start + step)
+            total_written += int(
+                self._rs.write_batch(
+                    batch_tuples[w_start:w_end],
+                    definitions_path=self._definitions_path,
+                    edition=eff_edition,
+                    key_overrides=eff_ko,
+                    bundle_submessages=bundle_submessages,
+                    template_path=call_tpl_path,
+                )
+            )
+        return total_written
 
     def write_array(
         self,
@@ -2228,6 +2393,7 @@ class GribWriter:
         strict: bool = True,
         bundle_submessages: bool = False,
         no_warn: bool | None = None,
+        wavefront_bytes: int | None = None,
     ) -> int:
         """Encode and stream an ``xarray.DataArray`` using zero-copy ``PyReadonlyArray`` borrowing."""
         self._ensure_open()
@@ -2334,25 +2500,38 @@ class GribWriter:
             si = self._sub_index if sub_index is None else int(sub_index)
             sub_indices = [si] * n_fields
 
-        return int(
-            self._rs.write_batch_contiguous(
-                arr_2d,
-                field_metas,
-                packing=eff_packing,
-                bits_per_value=eff_bpv,
-                decimal_scale_factor=eff_dec,
-                precision=eff_prec,
-                definitions_path=self._definitions_path,
-                edition=(eff_ed if (ed_explicit or not uses_tpl_file) else None),
-                template_bytes=call_tpl_bytes,
-                template_path=call_tpl_path,
-                sub_indices=sub_indices,
-                tpl_entry_indices=tpl_entry_indices,
-                match_spec=match_spec,
-                key_overrides=eff_ko,
-                bundle_submessages=bundle_submessages,
-            )
+        step = self._wavefront_batch_size(
+            n_messages=n_fields,
+            points_per_message=(int(arr_2d.shape[1]) if arr_2d.ndim >= 2 else int(arr_2d.size)),
+            bits_per_value=eff_bpv,
+            itemsize=int(arr_2d.dtype.itemsize),
+            wavefront_bytes=wavefront_bytes,
+            bundle_submessages=bundle_submessages,
         )
+        eff_ed_arg = eff_ed if (ed_explicit or not uses_tpl_file) else None
+        total_written = 0
+        for w_start in range(0, n_fields, step):
+            w_end = min(n_fields, w_start + step)
+            total_written += int(
+                self._rs.write_batch_contiguous(
+                    arr_2d[w_start:w_end],
+                    field_metas[w_start:w_end],
+                    packing=eff_packing,
+                    bits_per_value=eff_bpv,
+                    decimal_scale_factor=eff_dec,
+                    precision=eff_prec,
+                    definitions_path=self._definitions_path,
+                    edition=eff_ed_arg,
+                    template_bytes=call_tpl_bytes,
+                    template_path=call_tpl_path,
+                    sub_indices=(sub_indices[w_start:w_end] if sub_indices is not None else None),
+                    tpl_entry_indices=(tpl_entry_indices[w_start:w_end] if tpl_entry_indices is not None else None),
+                    match_spec=match_spec,
+                    key_overrides=eff_ko,
+                    bundle_submessages=bundle_submessages,
+                )
+            )
+        return total_written
 
     def write_message(self, raw_bytes: bytes | bytearray | memoryview) -> int:
         """Write raw pre-encoded GRIB bytes directly to the buffered stream."""
