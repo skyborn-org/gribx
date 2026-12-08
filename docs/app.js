@@ -25,16 +25,16 @@
       'nav.formats': 'FORMATS',
       'nav.getit': 'GET IT',
       'eye.gribx': '01 / GRIBX',
-      'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.6.1',
+      'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.6.2',
       'hero.title': 'Weather data, <span class="accent">decoded &amp; written</span> in pure Rust.',
-      'hero.sub': 'Read GRIB1, GRIB2, and .zip/.tar/.gz/.zst archives directly into NumPy, xarray (+ optional CF-1.8 CRS), and Arrow, or stream datasets back with GribWriter and gribx.to_grib—with zero C library installs and zero .idx files.',
+      'hero.sub': 'Read GRIB1, GRIB2, and .zip/.tar/.gz/.zst archives directly into NumPy, xarray (+ optional CF-1.8 CRS), and Arrow, stream datasets back with GribWriter and gribx.to_grib, and size jobs safely with a dynamic OS/cgroup/HPC resource planner and FullPos budget interoperability—with zero C library installs and zero .idx files.',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
       'hero.ctaDocs': 'DOCUMENTATION ↗',
       'hero.ctaGithub': 'VIEW ON GITHUB ↗',
       'hero.meta': 'APACHE-2.0 · MACOS · LINUX · WINDOWS',
       'hero.reelLabel': 'LAUNCH REEL · 1080P60',
       'hero.reelMeta': '26.25 S · SOUND ON VIA CONTROLS',
-      'hero.reelCap': 'Zero C libraries, streaming GribWriter &amp; multi-message template cloning, opt-in SQLite GribCatalog, transparent .zip/.tar/.gz/.zst archives, CF-1.8 CRS injection, Linux MADV_WILLNEED prefetch, and 38.3× faster decoding.',
+      'hero.reelCap': 'Zero C libraries, dynamic OS/cgroup/HPC resource planner &amp; FullPos budget interoperability, streaming GribWriter &amp; multi-message template cloning, opt-in SQLite GribCatalog, transparent .zip/.tar/.gz/.zst archives, CF-1.8 CRS injection, Linux MADV_WILLNEED prefetch, and 38.3× faster decoding.',
       'eye.highlights': '02 / HIGHLIGHTS',
       'eye.highlightsMeta': 'ZERO C LIBS · ZERO .IDX',
       'hl.title': 'Fast by <span class="accent">design.</span>',
@@ -45,8 +45,8 @@
       'hl.c2Desc': 'Scans GRIB1/GRIB2 headers and .zip/.tar/.gz/.zst containers in memory with lock-free Rayon decoding and Linux MADV_WILLNEED cold-read prefetch.',
       'hl.c3Title': 'Bit-Exact Parity',
       'hl.c3Desc': 'Verified max_abs = 0.0 across 5.53 Bi-Fourier, 5.1, 5.40000/5.40010, 5.50000–5.50002, &le;64-bit Simple/Complex, 5.40 JPEG2000, radar 3.120, icosahedral 3.100, and GRIB1 grid_ieee/second-order + ldn 17/23 parity.',
-      'hl.c4Title': 'Low Peak Memory &amp; Catalog',
-      'hl.c4Desc': 'Streams multi-GiB batches into preallocated NumPy, MaskedArray, and Arrow buffers, plus opt-in SQLite GribCatalog SQL predicate pushdown.',
+      'hl.c4Title': 'Dynamic Resource Planner &amp; Catalog',
+      'hl.c4Desc': 'Probes OS/cgroup/HPC limits (probe_system_memory), plans u128 I/O &amp; worker budgets (resource_budget with duck-typed FullPos plans, chunks=&quot;plan&quot;, configurable RAM ceilings, opt-in HostLease), streams low-RSS wavefronts into NumPy/Arrow, and pushes SQL predicates to SQLite GribCatalog.',
       'hl.c5Title': 'Streaming GribWriter &amp; GRIB1/2',
       'hl.c5Desc': 'Stream atomic/append writes with GribWriter (write, write_batch, write_array) and multi-message file-path template cloning across GRIB1 and GRIB2 codecs (5.40 J2K, CCSDS, SPD, 5.50000 spectral_ieee, bundling).',
       'hl.c6Title': 'FieldList, CF CRS, Polytope &amp; CLI',
@@ -68,7 +68,7 @@
       'tab.read': 'xarray Read',
       'tab.multigrid': 'Multi-Grid',
       'tab.write': 'Write GRIB2',
-      'tab.batch': 'Batch & Recovery',
+      'tab.batch': 'Planner, Batch &amp; CLI',
       'btn.copy': 'COPY',
       'btn.copied': 'COPIED',
       'eye.formats': '05 / FORMATS',
@@ -99,16 +99,16 @@
       'nav.formats': '格式支持',
       'nav.getit': '快速安装',
       'eye.gribx': '01 / GRIBX',
-      'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.6.1',
+      'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.6.2',
       'hero.title': '气象栅格数据，<span class="accent">纯 Rust 原生读写</span>。',
-      'hero.sub': '无需安装 C 库与 .idx 文件，纯 Rust 原生透明读取 GRIB1/GRIB2 及 .zip/.tar/.gz/.zst 归档至 NumPy、xarray（支持可选 CF-1.8 CRS）与 Arrow，并通过 GribWriter 与 gribx.to_grib 流式写出。',
+      'hero.sub': '无需安装 C 库与 .idx 文件，纯 Rust 原生透明读取 GRIB1/GRIB2 及 .zip/.tar/.gz/.zst 归档至 NumPy、xarray（支持可选 CF-1.8 CRS）与 Arrow，通过 GribWriter 与 gribx.to_grib 流式写出，并借助动态 OS/cgroup/HPC 资源规划器与零耦合 FullPos 预算互通实现防 OOM 安全并发。',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
       'hero.ctaDocs': '在线文档 ↗',
       'hero.ctaGithub': '访问 GITHUB ↗',
       'hero.meta': 'APACHE-2.0 · MACOS · LINUX · WINDOWS',
       'hero.reelLabel': '发布宣传片 · 1080P60',
       'hero.reelMeta': '26.25 秒 · 点击控制器开启音轨',
-      'hero.reelCap': '零 C 运行时依赖、流式 GribWriter 与多报文文件路径模板克隆、可选 SQLite GribCatalog 目录、.zip/.tar/.gz/.zst 透明归档读取、CF-1.8 CRS 坐标注入、Linux MADV_WILLNEED 预取及 38.3× 加速。',
+      'hero.reelCap': '零 C 运行时依赖、动态 OS/cgroup/HPC 资源规划与 FullPos 预算互通、流式 GribWriter 与多报文文件路径模板克隆、可选 SQLite GribCatalog 目录、.zip/.tar/.gz/.zst 透明归档读取、CF-1.8 CRS 坐标注入、Linux MADV_WILLNEED 预取及 38.3× 加速。',
       'eye.highlights': '02 / 核心特性',
       'eye.highlightsMeta': '零 C 依赖 · 零 .IDX 文件',
       'hl.title': '生而<span class="accent">极速。</span>',
@@ -119,8 +119,8 @@
       'hl.c2Desc': '纯内存并行扫描 GRIB1/GRIB2 与 .zip/.tar/.gz/.zst 容器，无锁解码并在 Linux 下启用 MADV_WILLNEED 合并页预取减少冷读卡顿。',
       'hl.c3Title': '比特级精度对齐',
       'hl.c3Desc': '在 5.53 双傅里叶、5.1、5.40000/5.40010、5.50000–5.50002、&le;64 位简单/复杂打包、5.40 JPEG2000、雷达 3.120、二十面体 3.100 与 GRIB1 grid_ieee/二阶打包（含 ldn 17/23）上验证 max_abs = 0.0。',
-      'hl.c4Title': '低内存峰值与 SQLite 目录',
-      'hl.c4Desc': '分波前直接解码写入预分配 NumPy、MaskedArray 与零拷贝 Arrow 缓冲区，支持可选 SQLite GribCatalog 持久索引与 SQL 谓词下推。',
+      'hl.c4Title': '动态资源规划与 SQLite 目录',
+      'hl.c4Desc': '零子进程探测 OS/cgroup/HPC 内存与 NUMA（probe_system_memory），基于 u128 规划 I/O 与进程池预算（resource_budget 兼容 FullPos 鸭子类型计划、chunks=&quot;plan&quot;、可配安全阈值与可选 HostLease），分波前直写 NumPy/Arrow，并支持 SQLite GribCatalog 谓词下推。',
       'hl.c5Title': '流式 GribWriter 与原生写出',
       'hl.c5Desc': '通过 GribWriter（write、write_batch、write_array）实现原子/追加流式写出，并支持多报文文件路径模板克隆与全系列 GRIB1/GRIB2 编码（5.40 J2K、CCSDS、SPD、5.50000 spectral_ieee、子报文打包）。',
       'hl.c6Title': 'FieldList、CF CRS、Polytope 与 CLI',
@@ -142,7 +142,7 @@
       'tab.read': 'xarray 读取',
       'tab.multigrid': '多网格拆分',
       'tab.write': '写出 GRIB2',
-      'tab.batch': '批量与容错',
+      'tab.batch': '资源规划与批量容错',
       'btn.copy': '复制',
       'btn.copied': '已复制',
       'eye.formats': '05 / 格式支持',
@@ -254,6 +254,12 @@
       code: [
         'import gribx',
         '',
+        '# Dynamic OS/cgroup/HPC resource planner & zero-coupling FullPos budget interoperability',
+        'mem = gribx.probe_system_memory()',
+        'plan = gribx.plan_io_budget(message_count=200, points_per_message=1_038_240)',
+        'with gribx.resource_budget(plan, low_ram_ceiling_bytes=32 * 1024**3):',
+        '    mf = gribx.open_mfdataset("runs/*.grib2", parallel=True, chunks="plan")',
+        '',
         '# Pure-Rust validation (structural + strict Section 7), MARS filtering, repacking & compare',
         'val = gribx.check_grib("era5_24h.grib2", strict=True)',
         'gribx.filter_grib("era5_24h.grib2", where="date=20240101/to/20240103/by/1,levtype=pl,levelist=500/850")',
@@ -261,8 +267,8 @@
         'rep = gribx.compare_grib("in.grib2", "out_ccsds.grib2", atol=1e-4)',
         'print("Valid:", val["ok"], "Equal:", rep["is_equal"], "max_abs:", rep["global_max_abs"])'
       ].join('\n'),
-      footEn: 'Also available via the 15-command `gribx` CLI (`info`, `catalog`, `ls`, `dump`, `copy`, `filter`, `compare`, `repack`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `validate`).',
-      footZh: '同步提供 15 个零子进程 `gribx` CLI 命令（`info`、`catalog`、`ls`、`dump`、`copy`、`filter`、`compare`、`repack`、`nearest`、`count`、`set`、`get-data`、`stats`、`to-netcdf`、`validate`）。'
+      footEn: 'Scopes memory/thread/wavefront budgets across Rust & Python (including duck-typed FullPos plans and GRIBX_*/SKYBORN_*/FULLPOS_* env vars), plus the 15-command `gribx` CLI (`info`, `catalog`, `ls`, `dump`, `copy`, `filter`, `compare`, `repack`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `validate`).',
+      footZh: '支持跨 Rust 与 Python 的线程/波前预算作用域（兼容 FullPos 鸭子类型计划与 GRIBX_*/SKYBORN_*/FULLPOS_* 环境变量），并同步提供 15 个零子进程 `gribx` CLI 命令。'
     }
   };
 
@@ -313,8 +319,8 @@
           .replace(/(&quot;|")([^"]*?)(\1)|'([^']*?)'/g, function (m) {
             return '<span class="syn-str">' + m + '</span>';
           })
-          .replace(/\b(import|from|as|for|in|if|True|False|None)\b/g, '<span class="syn-kw">$1</span>')
-          .replace(/\b(open_dataset|open_datasets|open_file|open_fieldlist|open_fieldset|open_mfdataset|open_remote|open_remote_async|open_remote_with_stats|download_remote_grib|download_remote_grib_async|probe_remote_index|probe_remote_index_async|extract_points|extract_polygon|extract_trajectory|nearest_points|decode_arrow|decode_compact|decode_masked|check_grib|filter_grib|repack_grib|compare_grib|to_grib|to_xarray|sel|build|query|write_batch|write_array|GribIndex|FieldList|GribWriter|GribCatalog|open|metadata|decode_batch|load|print|enumerate)\b/g, '<span class="syn-fn">$1</span>');
+          .replace(/\b(import|from|as|for|in|if|with|True|False|None)\b/g, '<span class="syn-kw">$1</span>')
+          .replace(/\b(open_dataset|open_datasets|open_file|open_fieldlist|open_fieldset|open_mfdataset|open_remote|open_remote_async|open_remote_with_stats|download_remote_grib|download_remote_grib_async|probe_remote_index|probe_remote_index_async|extract_points|extract_polygon|extract_trajectory|nearest_points|decode_arrow|decode_compact|decode_masked|check_grib|filter_grib|repack_grib|compare_grib|to_grib|to_xarray|sel|build|query|write_batch|write_array|probe_system_memory|plan_io_budget|plan_worker_pool|resource_budget|plan_dataset_chunks|acquire_host_lease|GribIndex|FieldList|GribWriter|GribCatalog|open|metadata|decode_batch|load|print|enumerate)\b/g, '<span class="syn-fn">$1</span>');
 
         if (cmtPart) {
           html += '<span class="syn-cmt">' + escapeHtml(cmtPart) + '</span>';
