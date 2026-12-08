@@ -243,7 +243,7 @@ pub fn encode_grib2_batch(jobs: &[EncodeJob<'_>]) -> Result<Vec<Vec<u8>>, Encode
     if jobs.len() <= 1 {
         jobs.iter().map(run_one).collect()
     } else {
-        jobs.par_iter().map(run_one).collect()
+        crate::planner::run_with_scoped_threads(|| jobs.par_iter().map(run_one).collect())
     }
 }
 
@@ -271,11 +271,7 @@ where
     if jobs.is_empty() {
         return Vec::new();
     }
-    let limit = if wavefront_bytes == 0 {
-        DEFAULT_WRITE_WAVEFRONT_BYTES
-    } else {
-        wavefront_bytes
-    };
+    let limit = crate::planner::effective_write_wavefront_bytes(wavefront_bytes);
     let mut ranges = Vec::new();
     let mut start = 0usize;
     let mut acc = 0usize;
@@ -463,10 +459,9 @@ pub fn encode_and_write_grib2_wavefront_with_jump_info<W: Write + Send>(
         let encoded: Vec<(Vec<u8>, Option<crate::decode::JumpInfo>)> = if slice.len() <= 1 {
             slice.iter().map(run_one).collect::<Result<Vec<_>, _>>()?
         } else {
-            slice
-                .par_iter()
-                .map(run_one)
-                .collect::<Result<Vec<_>, _>>()?
+            crate::planner::run_with_scoped_threads(|| {
+                slice.par_iter().map(run_one).collect::<Result<Vec<_>, _>>()
+            })?
         };
         for (msg, ji_opt) in encoded {
             writer.write_all(&msg).map_err(|source| EncodeError::Io {
@@ -506,7 +501,7 @@ pub fn encode_and_write_grib1_wavefront<W: Write + Send>(
         if slice.len() <= 1 {
             slice.iter().map(run_one).collect()
         } else {
-            slice.par_iter().map(run_one).collect()
+            crate::planner::run_with_scoped_threads(|| slice.par_iter().map(run_one).collect())
         }
     })
 }

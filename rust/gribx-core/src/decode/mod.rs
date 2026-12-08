@@ -176,7 +176,142 @@ pub fn decode_batch_f64(
         })
 }
 
-fn decode_batch_managed_inner<T, F>(
+struct DecodeWavePlan {
+    wave_rows: usize,
+    per_msg_bytes: u64,
+    available_bytes: u64,
+    budget_bytes: u128,
+    num_workers: usize,
+    shared_mmap_bytes: u64,
+    extra_private_bytes: u64,
+    thread_cap: Option<usize>,
+    has_scoped: bool,
+}
+
+fn plan_decode_waves(
+    n_msgs: usize,
+    total_msg_bytes: usize,
+    decoded_row_bytes: usize,
+) -> Option<DecodeWavePlan> {
+    let scoped = crate::planner::current_scoped_budget();
+    let total_decoded = n_msgs.saturating_mul(decoded_row_bytes);
+    if scoped.is_none() && total_msg_bytes <= 32 * 1024 * 1024 && total_decoded <= 64 * 1024 * 1024
+    {
+        return None;
+    }
+
+    let avg_compressed = (total_msg_bytes / n_msgs.max(1)).max(1) as u64;
+    let per_msg_bytes = avg_compressed
+        .saturating_add(decoded_row_bytes as u64)
+        .max(1);
+
+    let (
+        num_workers,
+        max_threads,
+        shared_mmap_bytes,
+        extra_private_bytes,
+        explicit_max_mem_bytes,
+        scoped_wf,
+    ) = match &scoped {
+        Some(b) => (
+            b.num_workers,
+            b.max_threads,
+            b.shared_mmap_bytes,
+            b.extra_private_bytes,
+            b.max_mem_bytes,
+            b.wavefront_bytes,
+        ),
+        None => (None, None, 0, 0, None, None),
+    };
+
+    let thread_cap = crate::planner::scoped_thread_cap();
+    let plan = crate::planner::plan_io_budget(
+        n_msgs,
+        decoded_row_bytes,
+        1,
+        avg_compressed,
+        num_workers,
+        max_threads,
+        shared_mmap_bytes,
+        extra_private_bytes,
+        explicit_max_mem_bytes,
+        8 * 1024 * 1024,
+        false,
+        None,
+        None,
+    );
+
+    let (avail_bytes, budget_bytes, eff_workers, eff_threads, mut wave_rows) = match plan {
+        Ok(p) => (
+            p.available_bytes,
+            p.budget_bytes,
+            p.num_workers,
+            p.rayon_threads_per_worker,
+            p.decode_wave_rows,
+        ),
+        Err(_) => (
+            512 * 1024 * 1024,
+            256 * 1024 * 1024,
+            1,
+            rayon::current_num_threads().max(1),
+            ((48 * 1024 * 1024) / (per_msg_bytes as usize).max(1)).clamp(1, n_msgs.max(1)),
+        ),
+    };
+
+    if let Some(wf) = scoped_wf {
+        if wf > 0 {
+            let wf_rows = (wf / (per_msg_bytes as usize).max(1)).clamp(1, n_msgs.max(1));
+            wave_rows = wave_rows.min(wf_rows);
+        }
+    }
+
+    if scoped.is_none() {
+        let min_wave = (eff_threads * 4).max(32);
+        let max_budget_rows = (budget_bytes / (per_msg_bytes as u128)).max(1) as usize;
+        wave_rows = wave_rows.max(min_wave).min(max_budget_rows).min(n_msgs);
+    } else {
+        wave_rows = wave_rows.clamp(1, n_msgs.max(1));
+    }
+
+    Some(DecodeWavePlan {
+        wave_rows,
+        per_msg_bytes,
+        available_bytes: avail_bytes,
+        budget_bytes,
+        num_workers: eff_workers,
+        shared_mmap_bytes,
+        extra_private_bytes,
+        thread_cap,
+        has_scoped: scoped.is_some(),
+    })
+}
+
+fn adjust_next_decode_wave(plan: &mut DecodeWavePlan, baseline_rss: u64, remaining: usize) {
+    let cur_rss = crate::planner::probe_process_rss_bytes();
+    let cur_wf = plan
+        .wave_rows
+        .saturating_mul(plan.per_msg_bytes as usize)
+        .max(1);
+    if let Ok(adj) = crate::planner::adjust_io_wavefront(
+        plan.wave_rows,
+        cur_wf,
+        plan.per_msg_bytes,
+        baseline_rss,
+        cur_rss,
+        plan.available_bytes,
+        plan.budget_bytes,
+        cur_wf as u128,
+        true,
+        Some(remaining.max(1)),
+        Some(plan.num_workers),
+        plan.shared_mmap_bytes,
+        plan.extra_private_bytes,
+    ) {
+        plan.wave_rows = adj.next_wave_rows.clamp(1, remaining.max(1));
+    }
+}
+
+fn decode_batch_managed_inner<T: Send, F>(
     file: &crate::header::GribFile,
     targets: &[(&SubmessageRef, &GridInfo)],
     stride: usize,
@@ -184,7 +319,7 @@ fn decode_batch_managed_inner<T, F>(
     decode_wave: F,
 ) -> Result<(), DecodeError>
 where
-    F: Fn(&[u8], &[(&SubmessageRef, &GridInfo)], &mut [T]) -> Result<(), DecodeError>,
+    F: Fn(&[u8], &[(&SubmessageRef, &GridInfo)], &mut [T]) -> Result<(), DecodeError> + Sync,
 {
     let expected = targets.len() * stride;
     if out.len() < expected {
@@ -199,29 +334,53 @@ where
     }
 
     let total_msg_bytes: usize = targets.iter().map(|&(sub, _)| sub.msg_len).sum();
-    if total_msg_bytes > 32 * 1024 * 1024 {
-        let avg_bytes = (total_msg_bytes / targets.len()).max(1);
-        let min_wave = (rayon::current_num_threads() * 4).max(32);
-        let wave_rows = ((48 * 1024 * 1024) / avg_bytes).max(min_wave);
-        let mut wave_subs: Vec<&SubmessageRef> = Vec::with_capacity(wave_rows);
-
-        for (out_chunk, target_chunk) in slice
-            .chunks_mut(wave_rows * stride)
-            .zip(targets.chunks(wave_rows))
-        {
-            decode_wave(file.as_bytes(), target_chunk, out_chunk)?;
-            wave_subs.clear();
-            wave_subs.extend(target_chunk.iter().map(|&(s, _)| s));
-            file.release_submessage_pages(&wave_subs);
-        }
-    } else {
+    let Some(mut plan) = plan_decode_waves(
+        targets.len(),
+        total_msg_bytes,
+        stride * std::mem::size_of::<T>(),
+    ) else {
         decode_wave(file.as_bytes(), targets, slice)?;
         if total_msg_bytes > 8 * 1024 * 1024 {
             let subs: Vec<&SubmessageRef> = targets.iter().map(|&(s, _)| s).collect();
             file.release_submessage_pages(&subs);
         }
-    }
-    Ok(())
+        return Ok(());
+    };
+
+    let thread_cap = plan.thread_cap;
+    crate::planner::run_with_thread_cap(thread_cap, || {
+        if plan.wave_rows >= targets.len() {
+            decode_wave(file.as_bytes(), targets, slice)?;
+            if total_msg_bytes > 8 * 1024 * 1024 || plan.has_scoped {
+                let subs: Vec<&SubmessageRef> = targets.iter().map(|&(s, _)| s).collect();
+                file.release_submessage_pages(&subs);
+            }
+            return Ok(());
+        }
+
+        let baseline_rss = crate::planner::probe_process_rss_bytes();
+        let mut wave_subs: Vec<&SubmessageRef> = Vec::with_capacity(plan.wave_rows);
+        let mut pos = 0usize;
+        while pos < targets.len() {
+            let take = plan.wave_rows.min(targets.len() - pos);
+            let out_start = pos * stride;
+            let out_end = out_start + take * stride;
+            let target_chunk = &targets[pos..pos + take];
+            decode_wave(
+                file.as_bytes(),
+                target_chunk,
+                &mut slice[out_start..out_end],
+            )?;
+            wave_subs.clear();
+            wave_subs.extend(target_chunk.iter().map(|&(s, _)| s));
+            file.release_submessage_pages(&wave_subs);
+            pos += take;
+            if pos < targets.len() {
+                adjust_next_decode_wave(&mut plan, baseline_rss, targets.len() - pos);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Decode a batch of uniform-grid submessages in wavefronts and release consumed mmap pages.
@@ -322,32 +481,54 @@ where
     }
 
     let total_msg_bytes: usize = indices.iter().map(|&idx| subs[idx].msg_len).sum();
-    if total_msg_bytes > 32 * 1024 * 1024 {
-        let avg_bytes = (total_msg_bytes / indices.len()).max(1);
-        let min_wave = (rayon::current_num_threads() * 4).max(32);
-        let wave_rows = ((48 * 1024 * 1024) / avg_bytes).max(min_wave);
-        let mut wave_subs: Vec<&SubmessageRef> = Vec::with_capacity(wave_rows);
-
-        for ((out_chunk, idx_chunk), grid_chunk) in slice
-            .chunks_mut(wave_rows * stride)
-            .zip(indices.chunks(wave_rows))
-            .zip(grids.chunks(wave_rows))
-        {
-            file.prefetch_submessage_indices(idx_chunk);
-            decode_wave(idx_chunk, grid_chunk, out_chunk)?;
-            wave_subs.clear();
-            wave_subs.extend(idx_chunk.iter().map(|&idx| &subs[idx]));
-            file.release_submessage_pages(&wave_subs);
-        }
-    } else {
+    let Some(mut plan) = plan_decode_waves(
+        indices.len(),
+        total_msg_bytes,
+        stride * std::mem::size_of::<T>(),
+    ) else {
         file.prefetch_submessage_indices(indices);
         decode_wave(indices, grids, slice)?;
         if total_msg_bytes > 8 * 1024 * 1024 {
             let wave_subs: Vec<&SubmessageRef> = indices.iter().map(|&idx| &subs[idx]).collect();
             file.release_submessage_pages(&wave_subs);
         }
-    }
-    Ok(())
+        return Ok(());
+    };
+
+    let thread_cap = plan.thread_cap;
+    crate::planner::run_with_thread_cap(thread_cap, || {
+        if plan.wave_rows >= indices.len() {
+            file.prefetch_submessage_indices(indices);
+            decode_wave(indices, grids, slice)?;
+            if total_msg_bytes > 8 * 1024 * 1024 || plan.has_scoped {
+                let wave_subs: Vec<&SubmessageRef> =
+                    indices.iter().map(|&idx| &subs[idx]).collect();
+                file.release_submessage_pages(&wave_subs);
+            }
+            return Ok(());
+        }
+
+        let baseline_rss = crate::planner::probe_process_rss_bytes();
+        let mut wave_subs: Vec<&SubmessageRef> = Vec::with_capacity(plan.wave_rows);
+        let mut pos = 0usize;
+        while pos < indices.len() {
+            let take = plan.wave_rows.min(indices.len() - pos);
+            let out_start = pos * stride;
+            let out_end = out_start + take * stride;
+            let idx_chunk = &indices[pos..pos + take];
+            let grid_chunk = &grids[pos..pos + take];
+            file.prefetch_submessage_indices(idx_chunk);
+            decode_wave(idx_chunk, grid_chunk, &mut slice[out_start..out_end])?;
+            wave_subs.clear();
+            wave_subs.extend(idx_chunk.iter().map(|&idx| &subs[idx]));
+            file.release_submessage_pages(&wave_subs);
+            pos += take;
+            if pos < indices.len() {
+                adjust_next_decode_wave(&mut plan, baseline_rss, indices.len() - pos);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Decode a batch of uniform-grid submessages from a [`crate::header::GribFile`] (including
