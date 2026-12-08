@@ -10,7 +10,7 @@ import os as _os
 import sys
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -991,14 +991,20 @@ class ExtractionIterator:
         filter_by_keys: Mapping[str, Any] | None = None,
         expected_grid_hash: str | None = None,
         lock_grid_hash: bool = False,
-        batch_size: int = 16,
+        batch_size: int | Literal["auto"] = 16,
         dtype: Any = "float64",
         missing_value: float = float("nan"),
         prefer_local: bool = False,
         definitions_path: Sequence[str] | None = None,
     ) -> None:
-        if batch_size < 1:
-            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        if batch_size == "auto":
+            self._batch_size_auto = True
+            resolved_batch_size = 16
+        else:
+            if isinstance(batch_size, bool) or int(batch_size) < 1:
+                raise ValueError(f"batch_size must be >= 1 or 'auto', got {batch_size}")
+            self._batch_size_auto = False
+            resolved_batch_size = int(batch_size)
         mode_count = sum(x is not None for x in (polygon, bbox, points, ranges))
         if mode_count != 1:
             raise ValueError("specify exactly one of polygon, bbox, points, or ranges")
@@ -1021,7 +1027,7 @@ class ExtractionIterator:
         self._fbk = dict(filter_by_keys or {})
         self._expected_grid_hash = expected_grid_hash
         self._lock_grid_hash = lock_grid_hash
-        self._batch_size = int(batch_size)
+        self._batch_size = resolved_batch_size
         self._missing_value = float(missing_value)
         self._prefer_local = prefer_local
         self._defs_list = defs_list_or_none(definitions_path)
@@ -1081,6 +1087,69 @@ class ExtractionIterator:
         plan_cache[ghash] = plan
         return plan
 
+    def _resolve_batch_size(
+        self,
+        gidx: GribIndex,
+        matched: list[tuple[int, int, int, dict[str, Any]]],
+        plan_cache: dict[str, dict[str, Any]],
+    ) -> int:
+        from .planner import current_resource_budget, plan_io_budget
+
+        if not self._batch_size_auto and current_resource_budget() is None:
+            return self._batch_size
+        if not matched:
+            return self._batch_size
+
+        itemsize = max(1, int(self._np_dtype.itemsize))
+        points_per_message = 0
+        compressed_bytes_per_message = 0
+        shared_mmap_bytes = 0
+        extra_private_bytes = 0
+
+        est_fn = getattr(gidx, "estimate_working_set_bytes", None)
+        first_msg_idx = matched[0][2]
+        if callable(est_fn):
+            try:
+                est = est_fn(indices=[first_msg_idx], dtype=self._dtype_str)
+                points_per_message = max(0, int(est.get("decoded_bytes", 0)) // itemsize)
+                compressed_bytes_per_message = max(0, int(est.get("compressed_bytes", 0)))
+                shared_mmap_bytes = max(0, int(est.get("shared_mmap_bytes", 0)))
+                extra_private_bytes = max(0, int(est.get("extra_private_bytes", 0)))
+            except Exception:
+                pass
+
+        if points_per_message <= 0:
+            meta0 = matched[0][3]
+            raw_pts = meta0.get("numberOfDataPoints") or meta0.get("numberOfValues")
+            if raw_pts is not None:
+                points_per_message = max(0, int(raw_pts))
+            elif meta0.get("Ni") is not None and meta0.get("Nj") is not None:
+                points_per_message = max(0, int(meta0["Ni"]) * int(meta0["Nj"]))
+            elif self._points is not None:
+                points_per_message = len(self._points[0])
+            elif self._explicit_ranges is not None:
+                points_per_message = sum(rlen for _, rlen in self._explicit_ranges)
+            else:
+                pl = self._plan_for_grid(gidx, first_msg_idx, plan_cache)
+                points_per_message = sum(rlen for _, rlen in pl["ranges"])
+
+        try:
+            plan = plan_io_budget(
+                message_count=len(matched),
+                points_per_message=points_per_message,
+                itemsize=itemsize,
+                compressed_bytes_per_message=compressed_bytes_per_message,
+                shared_mmap_bytes=shared_mmap_bytes,
+                extra_private_bytes=extra_private_bytes,
+            )
+            planned_bs = max(1, int(plan.get("extraction_batch_size") or self._batch_size))
+        except (ImportError, AttributeError, RuntimeError):
+            return self._batch_size
+
+        if self._batch_size_auto:
+            return planned_bs
+        return max(1, min(self._batch_size, planned_bs))
+
     def iter_batches(self) -> Iterator[list[ExtractedRecord]]:
         """Yield lists of up to ``batch_size`` :class:`ExtractedRecord` objects in ``(file, offset)`` order."""
         guard_hash = self._expected_grid_hash
@@ -1128,9 +1197,10 @@ class ExtractionIterator:
                     )
                 # Strict (file, msgOffset, subIndex) order
                 matched.sort(key=lambda item: (item[0], item[1], item[2]))
+                eff_batch_size = self._resolve_batch_size(gidx, matched, plan_cache)
 
-                for b_start in range(0, len(matched), self._batch_size):
-                    chunk = matched[b_start : b_start + self._batch_size]
+                for b_start in range(0, len(matched), eff_batch_size):
+                    chunk = matched[b_start : b_start + eff_batch_size]
                     chunk_ids = [item[2] for item in chunk]
                     guard_hash = _check_grid_hash(
                         gidx,
