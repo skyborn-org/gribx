@@ -15,6 +15,8 @@ const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB_128: u128 = 1024 * 1024;
 const LOW_RAM_SINGLE_WORKER_CEILING: u64 = 32 * GIB;
+const DEFAULT_ULTRA_LOW_RAM_CEILING_BYTES: u64 = 4 * GIB;
+const DEFAULT_ULTRA_LOW_WAVEFRONT_CAP: usize = 16 * 1024 * 1024;
 const DEFAULT_WORKER_MIN_BUDGET: u128 = 64 * MIB_128;
 const DEFAULT_WAVEFRONT_CAP_BYTES: usize = 48 * 1024 * 1024;
 const DEFAULT_MAX_DEFAULT_WORKERS: usize = 16;
@@ -96,6 +98,7 @@ pub struct IoBudgetPlan {
     pub leased_host_bytes: u64,
     pub oversubscribed: bool,
     pub low_ram_clamped: bool,
+    pub ultra_low_ram_clamped: bool,
     pub env_recommendations: BTreeMap<String, String>,
     pub warnings: Vec<String>,
 }
@@ -628,13 +631,11 @@ pub fn resolve_max_wavefront_bytes_from_env(
     Some(DEFAULT_WAVEFRONT_CAP_BYTES)
 }
 
-/// Resolve low-RAM single-worker ceiling (`None` disables clamping when `0` is configured).
-pub fn resolve_low_ram_ceiling_from_env(
+fn resolve_ceiling_bytes(
     explicit: Option<u64>,
     scoped: Option<u64>,
-    gribx_env: Option<&str>,
-    skyborn_env: Option<&str>,
-    fullpos_env: Option<&str>,
+    envs: &[Option<&str>],
+    default_bytes: u64,
 ) -> Option<u64> {
     if let Some(v) = explicit {
         return if v == 0 { None } else { Some(v) };
@@ -642,7 +643,7 @@ pub fn resolve_low_ram_ceiling_from_env(
     if let Some(v) = scoped {
         return if v == 0 { None } else { Some(v) };
     }
-    for raw in [gribx_env, skyborn_env, fullpos_env].into_iter().flatten() {
+    for raw in envs.iter().flatten() {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
@@ -654,7 +655,38 @@ pub fn resolve_low_ram_ceiling_from_env(
             return Some(bytes);
         }
     }
-    Some(LOW_RAM_SINGLE_WORKER_CEILING)
+    Some(default_bytes)
+}
+
+/// Resolve low-RAM single-worker ceiling (`None` disables clamping when `0` is configured).
+pub fn resolve_low_ram_ceiling_from_env(
+    explicit: Option<u64>,
+    scoped: Option<u64>,
+    gribx_env: Option<&str>,
+    skyborn_env: Option<&str>,
+    fullpos_env: Option<&str>,
+) -> Option<u64> {
+    resolve_ceiling_bytes(
+        explicit,
+        scoped,
+        &[gribx_env, skyborn_env, fullpos_env],
+        LOW_RAM_SINGLE_WORKER_CEILING,
+    )
+}
+
+/// Resolve ultra-low-RAM single-message downshift ceiling (`None` disables when `0` is configured).
+pub fn resolve_ultra_low_ram_ceiling_from_env(
+    explicit: Option<u64>,
+    gribx_env: Option<&str>,
+    skyborn_env: Option<&str>,
+    fullpos_env: Option<&str>,
+) -> Option<u64> {
+    resolve_ceiling_bytes(
+        explicit,
+        None,
+        &[gribx_env, skyborn_env, fullpos_env],
+        DEFAULT_ULTRA_LOW_RAM_CEILING_BYTES,
+    )
 }
 
 fn resolve_worker_min_budget_from_env(
@@ -2185,6 +2217,7 @@ pub fn plan_io_budget(
     prefer_physical_cores: bool,
     use_cooperative_leases: Option<bool>,
     low_ram_ceiling_bytes: Option<u64>,
+    ultra_low_ram_ceiling_bytes: Option<u64>,
     max_wavefront_bytes: Option<usize>,
     mem_info_override: Option<&SystemMemoryInfo>,
 ) -> Result<IoBudgetPlan> {
@@ -2197,6 +2230,9 @@ pub fn plan_io_budget(
     let gribx_ceil_env = std::env::var("GRIBX_LOW_RAM_CEILING_BYTES").ok();
     let skyborn_ceil_env = std::env::var("SKYBORN_LOW_RAM_CEILING_BYTES").ok();
     let fullpos_ceil_env = std::env::var("FULLPOS_LOW_RAM_CEILING_BYTES").ok();
+    let gribx_ultra_env = std::env::var("GRIBX_ULTRA_LOW_RAM_CEILING_BYTES").ok();
+    let skyborn_ultra_env = std::env::var("SKYBORN_ULTRA_LOW_RAM_CEILING_BYTES").ok();
+    let fullpos_ultra_env = std::env::var("FULLPOS_ULTRA_LOW_RAM_CEILING_BYTES").ok();
     let gribx_wf_env = std::env::var("GRIBX_MAX_WAVEFRONT_BYTES").ok();
     let skyborn_wf_env = std::env::var("SKYBORN_MAX_WAVEFRONT_BYTES").ok();
 
@@ -2228,6 +2264,7 @@ pub fn plan_io_budget(
         prefer_physical_cores,
         leased_host_bytes,
         low_ram_ceiling_bytes.or(scoped_ceil),
+        ultra_low_ram_ceiling_bytes,
         max_wavefront_bytes.or(scoped_max_wf),
         mem_info_override,
         gribx_w.as_deref(),
@@ -2238,6 +2275,9 @@ pub fn plan_io_budget(
         gribx_ceil_env.as_deref(),
         skyborn_ceil_env.as_deref(),
         fullpos_ceil_env.as_deref(),
+        gribx_ultra_env.as_deref(),
+        skyborn_ultra_env.as_deref(),
+        fullpos_ultra_env.as_deref(),
         gribx_wf_env.as_deref(),
         skyborn_wf_env.as_deref(),
     )
@@ -2259,6 +2299,7 @@ pub fn plan_io_budget_with_env(
     prefer_physical_cores: bool,
     leased_host_bytes: u64,
     low_ram_ceiling_bytes: Option<u64>,
+    ultra_low_ram_ceiling_bytes: Option<u64>,
     max_wavefront_bytes: Option<usize>,
     mem_info_override: Option<&SystemMemoryInfo>,
     gribx_workers_env: Option<&str>,
@@ -2269,6 +2310,9 @@ pub fn plan_io_budget_with_env(
     gribx_ceil_env: Option<&str>,
     skyborn_ceil_env: Option<&str>,
     fullpos_ceil_env: Option<&str>,
+    gribx_ultra_env: Option<&str>,
+    skyborn_ultra_env: Option<&str>,
+    fullpos_ultra_env: Option<&str>,
     gribx_wf_env: Option<&str>,
     skyborn_wf_env: Option<&str>,
 ) -> Result<IoBudgetPlan> {
@@ -2417,14 +2461,25 @@ pub fn plan_io_budget_with_env(
     let pareto_cap = (rayon_threads_per_worker.max(1) as u128)
         .saturating_mul(8 * MIB_128)
         .clamp((16 * MIB_128).min(eff_wf_cap_128), eff_wf_cap_128);
+    let ultra_ceiling_opt = resolve_ultra_low_ram_ceiling_from_env(
+        ultra_low_ram_ceiling_bytes,
+        gribx_ultra_env,
+        skyborn_ultra_env,
+        fullpos_ultra_env,
+    );
+    let ultra_low_ram_clamped = ultra_ceiling_opt.is_some_and(|c| {
+        let c128 = c as u128;
+        eff_total <= c128 || (mem.available_bytes as u128) <= (c128 / 2)
+    });
+
     let wavefront_cap = (budget_bytes / 2)
         .max(1)
         .min(eff_wf_cap_128)
         .min(budget_bytes.max(1));
-    let wavefront_bytes = wavefront_cap.clamp(1, usize::MAX as u128) as usize;
+    let mut wavefront_bytes = wavefront_cap.clamp(1, usize::MAX as u128) as usize;
 
     let decode_cap = pareto_cap.min(budget_bytes.max(1));
-    let decode_wave_rows = if message_count == 0 {
+    let mut decode_wave_rows = if message_count == 0 {
         0
     } else if points_per_message == 0 && compressed_bytes_per_message == 0 {
         ((decode_cap / (256 * 1024)).clamp(1, message_count as u128)) as usize
@@ -2441,8 +2496,18 @@ pub fn plan_io_budget_with_env(
     } else {
         256
     };
-    let extraction_batch_size =
+    let mut extraction_batch_size =
         ((extraction_cap / per_msg_total).clamp(1, extraction_max)) as usize;
+
+    if ultra_low_ram_clamped {
+        if message_count > 0 {
+            decode_wave_rows = 1;
+            extraction_batch_size = 1;
+        }
+        if max_wavefront_bytes.is_none() {
+            wavefront_bytes = wavefront_bytes.min(DEFAULT_ULTRA_LOW_WAVEFRONT_CAP);
+        }
+    }
 
     let env_recommendations = build_env_recommendations(eff_workers, rayon_threads_per_worker);
 
@@ -2468,6 +2533,7 @@ pub fn plan_io_budget_with_env(
         leased_host_bytes,
         oversubscribed,
         low_ram_clamped,
+        ultra_low_ram_clamped,
         env_recommendations,
         warnings,
     })
@@ -3280,12 +3346,16 @@ VmRSS:\t  262144 kB
             0,
             None,
             None,
+            None,
             Some(&hpc_mem),
             None,
             None,
             None,
             None,
             Some("8"), // 4 * 8 = 32 > 16 physical cores -> oversubscribed!
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -3466,8 +3536,12 @@ VmRSS:\t  262144 kB
             false,
             0,
             None,
+            None,
             Some(128 * 1024 * 1024),
             Some(&small_node),
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -3729,5 +3803,216 @@ VmRSS:\t  262144 kB
         drop(l2);
         assert_eq!(active_host_leased_bytes(Some(&dir)).unwrap(), 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ultra_low_ram_downshift_to_one_and_disable_override() {
+        let laptop_4g = SystemMemoryInfo {
+            total_bytes: 4 * GIB,
+            available_bytes: 2560 * MIB,
+            process_rss_bytes: 128 * MIB,
+            cgroup_limit_bytes: None,
+            cgroup_usage_bytes: None,
+            scheduler_limit_bytes: None,
+            logical_cpus: 8,
+            allocation_cpus: 8,
+            physical_cpus: 4,
+            numa_nodes: 1,
+            compressed_bytes: None,
+            probe_source: "linux_proc_meminfo".to_string(),
+        };
+        let clamped_4g = plan_io_budget_with_env(
+            64,
+            1_000_000,
+            4,
+            512 * 1024,
+            None,
+            None,
+            0,
+            0,
+            None,
+            8 * MIB,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&laptop_4g),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(clamped_4g.ultra_low_ram_clamped);
+        assert!(clamped_4g.low_ram_clamped);
+        assert_eq!(clamped_4g.num_workers, 1);
+        assert_eq!(clamped_4g.decode_wave_rows, 1);
+        assert_eq!(clamped_4g.extraction_batch_size, 1);
+        assert!(clamped_4g.wavefront_bytes <= DEFAULT_ULTRA_LOW_WAVEFRONT_CAP);
+
+        // Low available memory (<= ceiling / 2 = 2 GiB) also triggers ultra-low-RAM clamp.
+        let low_avail = SystemMemoryInfo {
+            total_bytes: 16 * GIB,
+            available_bytes: 2 * GIB,
+            ..laptop_4g.clone()
+        };
+        let clamped_avail = plan_io_budget_with_env(
+            64,
+            1_000_000,
+            4,
+            512 * 1024,
+            None,
+            None,
+            0,
+            0,
+            None,
+            8 * MIB,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&low_avail),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(clamped_avail.ultra_low_ram_clamped);
+        assert_eq!(clamped_avail.decode_wave_rows, 1);
+        assert_eq!(clamped_avail.extraction_batch_size, 1);
+
+        // Disabling via explicit ultra_low_ram_ceiling_bytes = Some(0) keeps multi-message waves.
+        let disabled_explicit = plan_io_budget_with_env(
+            64,
+            1_000_000,
+            4,
+            512 * 1024,
+            None,
+            None,
+            0,
+            0,
+            None,
+            8 * MIB,
+            false,
+            0,
+            None,
+            Some(0),
+            None,
+            Some(&laptop_4g),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!disabled_explicit.ultra_low_ram_clamped);
+        assert!(disabled_explicit.decode_wave_rows > 1);
+
+        // Disabling via GRIBX_ULTRA_LOW_RAM_CEILING_BYTES = "0" also disables the clamp.
+        let disabled_env = plan_io_budget_with_env(
+            64,
+            1_000_000,
+            4,
+            512 * 1024,
+            None,
+            None,
+            0,
+            0,
+            None,
+            8 * MIB,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&laptop_4g),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("0"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!disabled_env.ultra_low_ram_clamped);
+        assert!(disabled_env.decode_wave_rows > 1);
+
+        // Normal >= 8 GiB host stays unclamped.
+        let normal_8g = SystemMemoryInfo {
+            total_bytes: 8 * GIB,
+            available_bytes: 6 * GIB,
+            ..laptop_4g
+        };
+        let unclamped = plan_io_budget_with_env(
+            64,
+            1_000_000,
+            4,
+            512 * 1024,
+            None,
+            None,
+            0,
+            0,
+            None,
+            8 * MIB,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&normal_8g),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!unclamped.ultra_low_ram_clamped);
+        assert!(unclamped.decode_wave_rows > 1);
     }
 }
