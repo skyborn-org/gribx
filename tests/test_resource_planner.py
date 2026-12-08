@@ -221,6 +221,7 @@ def test_plan_io_budget_low_ram_clamping_oversubscription_and_shared_vs_private(
         "leased_host_bytes",
         "oversubscribed",
         "low_ram_clamped",
+        "ultra_low_ram_clamped",
         "env_recommendations",
         "warnings",
     }
@@ -854,3 +855,147 @@ def test_configurable_thresholds_and_fullpos_alignment(
     assert isinstance(numa_pool["numa_aligned"], bool)
     assert numa_pool["numa_aligned"] is True
     assert isinstance(expanded_plan["numa_aligned"], bool)
+
+
+def test_ultra_low_ram_plan_dataset_chunks_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gribx
+    from gribx import planner
+
+    dims = ("time", "isobaricInhPa", "latitude", "longitude")
+    shape = (8, 4, 20, 40)
+
+    # Pure-Python fallback / duck-typed ultra-low-RAM host (< 4 GiB) keeps all leading dims at 1.
+    ultra_budget = {
+        "total_bytes": 4 * 1024**3,
+        "available_bytes": 2 * 1024**3,
+        "per_worker_budget_bytes": 512 * 1024**2,
+        "ultra_low_ram_clamped": True,
+    }
+    assert gribx.plan_dataset_chunks(dims, shape, geo_ndim=2, itemsize=4, budget=ultra_budget) == {
+        "time": 1,
+        "isobaricInhPa": 1,
+        "latitude": 20,
+        "longitude": 40,
+    }
+
+    # Explicit ultra_low_ram_ceiling_bytes=0 disables downshift on the fallback path too.
+    unclamped_budget = {
+        "total_bytes": 4 * 1024**3,
+        "available_bytes": 2 * 1024**3,
+        "per_worker_budget_bytes": 64 * 1024,
+    }
+    coalesced = gribx.plan_dataset_chunks(
+        dims,
+        shape,
+        geo_ndim=2,
+        itemsize=4,
+        budget=unclamped_budget,
+        ultra_low_ram_ceiling_bytes=0,
+    )
+    assert coalesced["isobaricInhPa"] > 1
+
+    # Mocked plan_io_budget ultra_low_ram_clamped=True forces leading dims == 1.
+    monkeypatch.setattr(
+        planner,
+        "_get_rs_attr",
+        lambda name: (
+            (lambda *a, **kw: {"ultra_low_ram_clamped": True, "wavefront_bytes": 16 * 1024**2})
+            if name == "plan_io_budget"
+            else None
+        ),
+    )
+    assert gribx.plan_dataset_chunks(dims, shape, geo_ndim=2, itemsize=4) == {
+        "time": 1,
+        "isobaricInhPa": 1,
+        "latitude": 20,
+        "longitude": 40,
+    }
+
+
+def test_ultra_low_ram_clamping_rust_and_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gribx
+
+    dims = ("time", "isobaricInhPa", "latitude", "longitude")
+    shape = (8, 4, 20, 40)
+
+    for total_gib, avail_gib in ((2, 1), (4, 2)):
+        mem = {
+            "total_bytes": total_gib * 1024**3,
+            "available_bytes": avail_gib * 1024**3,
+            "process_rss_bytes": 64 * 1024**2,
+            "logical_cpus": 4,
+            "allocation_cpus": 4,
+            "physical_cpus": 2,
+            "numa_nodes": 1,
+        }
+        plan = gribx.plan_io_budget(
+            message_count=64,
+            points_per_message=800,
+            itemsize=4,
+            mem_info_override=mem,
+        )
+        assert plan["ultra_low_ram_clamped"] is True
+        assert plan["decode_wave_rows"] == 1
+        assert plan["extraction_batch_size"] == 1
+        assert gribx.plan_dataset_chunks(dims, shape, geo_ndim=2, itemsize=4, budget=plan) == {
+            "time": 1,
+            "isobaricInhPa": 1,
+            "latitude": 20,
+            "longitude": 40,
+        }
+
+        unclamped = gribx.plan_io_budget(
+            message_count=64,
+            points_per_message=800,
+            itemsize=4,
+            mem_info_override=mem,
+            ultra_low_ram_ceiling_bytes=0,
+        )
+        assert unclamped["ultra_low_ram_clamped"] is False
+        assert unclamped["decode_wave_rows"] > 1
+        assert gribx.plan_dataset_chunks(
+            dims,
+            shape,
+            geo_ndim=2,
+            itemsize=4,
+            budget=unclamped,
+            ultra_low_ram_ceiling_bytes=0,
+        )["isobaricInhPa"] > 1
+
+    monkeypatch.setenv("GRIBX_ULTRA_LOW_RAM_CEILING_BYTES", "0")
+    env_unclamped = gribx.plan_io_budget(
+        message_count=64,
+        points_per_message=800,
+        itemsize=4,
+        mem_info_override={
+            "total_bytes": 2 * 1024**3,
+            "available_bytes": 1 * 1024**3,
+            "process_rss_bytes": 64 * 1024**2,
+            "logical_cpus": 4,
+            "allocation_cpus": 4,
+            "physical_cpus": 2,
+            "numa_nodes": 1,
+        },
+    )
+    assert env_unclamped["ultra_low_ram_clamped"] is False
+    monkeypatch.delenv("GRIBX_ULTRA_LOW_RAM_CEILING_BYTES")
+
+    normal_plan = gribx.plan_io_budget(
+        message_count=64,
+        points_per_message=800,
+        itemsize=4,
+        mem_info_override={
+            "total_bytes": 16 * 1024**3,
+            "available_bytes": 12 * 1024**3,
+            "process_rss_bytes": 64 * 1024**2,
+            "logical_cpus": 8,
+            "allocation_cpus": 8,
+            "physical_cpus": 4,
+            "numa_nodes": 1,
+        },
+    )
+    assert normal_plan["ultra_low_ram_clamped"] is False

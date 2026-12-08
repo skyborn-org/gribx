@@ -55,6 +55,7 @@ class IoBudgetPlan(TypedDict):
     leased_host_bytes: int
     oversubscribed: bool
     low_ram_clamped: bool
+    ultra_low_ram_clamped: bool
     env_recommendations: dict[str, str]
     warnings: list[str]
 
@@ -80,11 +81,13 @@ class WorkerPoolPlan(TypedDict):
     waves: int | None
     oversubscribed: bool
     low_ram_clamped: bool
+    ultra_low_ram_clamped: bool
     env_recommendations: dict[str, str]
     warnings: list[str]
 
 
 _DEFAULT_WAVEFRONT_FALLBACK_BYTES = 64 * 1024 * 1024
+_DEFAULT_ULTRA_LOW_RAM_CEILING_BYTES = 4 * 1024 * 1024 * 1024
 
 _PY_BUDGET_VAR: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "gribx_resource_budget", default=None
@@ -194,8 +197,9 @@ def _apply_active_budget_to_io_args(
     extra_private_bytes: int,
     explicit_max_mem_bytes: int | None,
     low_ram_ceiling_bytes: int | None = None,
+    ultra_low_ram_ceiling_bytes: int | None = None,
     max_wavefront_bytes: int | None = None,
-) -> tuple[int | None, int | None, int, int, int | None, int | None, int | None]:
+) -> tuple[int | None, int | None, int, int, int | None, int | None, int | None, int | None]:
     active = current_resource_budget()
     if active is None:
         return (
@@ -205,6 +209,7 @@ def _apply_active_budget_to_io_args(
             extra_private_bytes,
             explicit_max_mem_bytes,
             low_ram_ceiling_bytes,
+            ultra_low_ram_ceiling_bytes,
             max_wavefront_bytes,
         )
     if explicit_max_mem_bytes is None and active.get("max_mem_bytes") is not None:
@@ -219,6 +224,8 @@ def _apply_active_budget_to_io_args(
         extra_private_bytes = int(active["extra_private_bytes"])
     if low_ram_ceiling_bytes is None and active.get("low_ram_ceiling_bytes") is not None:
         low_ram_ceiling_bytes = int(active["low_ram_ceiling_bytes"])
+    if ultra_low_ram_ceiling_bytes is None and active.get("ultra_low_ram_ceiling_bytes") is not None:
+        ultra_low_ram_ceiling_bytes = int(active["ultra_low_ram_ceiling_bytes"])
     if max_wavefront_bytes is None and active.get("max_wavefront_bytes") is not None:
         max_wavefront_bytes = int(active["max_wavefront_bytes"])
     return (
@@ -228,6 +235,7 @@ def _apply_active_budget_to_io_args(
         extra_private_bytes,
         explicit_max_mem_bytes,
         low_ram_ceiling_bytes,
+        ultra_low_ram_ceiling_bytes,
         max_wavefront_bytes,
     )
 
@@ -248,6 +256,7 @@ def plan_io_budget(
     use_cooperative_leases: bool | None = None,
     mem_info_override: Mapping[str, Any] | None = None,
     low_ram_ceiling_bytes: int | None = None,
+    ultra_low_ram_ceiling_bytes: int | None = None,
     max_wavefront_bytes: int | None = None,
 ) -> IoBudgetPlan:
     """Compute a cooperative memory, thread, wavefront, and batch-size plan for GRIB I/O."""
@@ -259,6 +268,7 @@ def plan_io_budget(
         eff_private,
         eff_max_mem,
         eff_low_ram,
+        eff_ultra_low_ram,
         eff_max_wf,
     ) = _apply_active_budget_to_io_args(
         num_workers=num_workers,
@@ -267,12 +277,15 @@ def plan_io_budget(
         extra_private_bytes=extra_private_bytes,
         explicit_max_mem_bytes=explicit_max_mem_bytes,
         low_ram_ceiling_bytes=low_ram_ceiling_bytes,
+        ultra_low_ram_ceiling_bytes=ultra_low_ram_ceiling_bytes,
         max_wavefront_bytes=max_wavefront_bytes,
     )
     override_dict = dict(mem_info_override) if mem_info_override is not None else None
     extra_kwargs: dict[str, Any] = {}
     if eff_low_ram is not None:
         extra_kwargs["low_ram_ceiling_bytes"] = int(eff_low_ram)
+    if eff_ultra_low_ram is not None:
+        extra_kwargs["ultra_low_ram_ceiling_bytes"] = int(eff_ultra_low_ram)
     if eff_max_wf is not None:
         extra_kwargs["max_wavefront_bytes"] = int(eff_max_wf)
     return fn(
@@ -648,6 +661,73 @@ def resource_budget(
     )
 
 
+def _parse_env_size_bytes(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    upper = s.upper()
+    mult = 1
+    for suffix, factor in (
+        ("GIB", 1024**3),
+        ("MIB", 1024**2),
+        ("KIB", 1024),
+        ("GB", 1000**3),
+        ("MB", 1000**2),
+        ("KB", 1000),
+        ("G", 1024**3),
+        ("M", 1024**2),
+        ("K", 1024),
+        ("B", 1),
+    ):
+        if upper.endswith(suffix):
+            s = upper[: -len(suffix)].strip()
+            mult = factor
+            break
+    try:
+        val = int(s)
+    except ValueError:
+        return None
+    return max(0, val * mult)
+
+
+def _resolve_ultra_low_ram_ceiling_bytes(explicit: int | None) -> int:
+    if explicit is not None:
+        return max(0, int(explicit))
+    for env_key in (
+        "GRIBX_ULTRA_LOW_RAM_CEILING_BYTES",
+        "SKYBORN_ULTRA_LOW_RAM_CEILING_BYTES",
+        "FULLPOS_ULTRA_LOW_RAM_CEILING_BYTES",
+    ):
+        parsed = _parse_env_size_bytes(os.environ.get(env_key))
+        if parsed is not None:
+            return parsed
+    return _DEFAULT_ULTRA_LOW_RAM_CEILING_BYTES
+
+
+def _is_ultra_low_ram_clamped(
+    *,
+    src: Mapping[str, Any] | None,
+    ultra_low_ram_ceiling_bytes: int | None,
+) -> bool:
+    eff_ceiling = _resolve_ultra_low_ram_ceiling_bytes(ultra_low_ram_ceiling_bytes)
+    if eff_ceiling == 0:
+        return False
+    if src is not None:
+        if "ultra_low_ram_clamped" in src and ultra_low_ram_ceiling_bytes is None:
+            return bool(src["ultra_low_ram_clamped"])
+        if src.get("total_bytes") is not None or src.get("available_bytes") is not None:
+            tot = int(src["total_bytes"]) if src.get("total_bytes") is not None else eff_ceiling + 1
+            avail = (
+                int(src["available_bytes"])
+                if src.get("available_bytes") is not None
+                else eff_ceiling + 1
+            )
+            return tot <= eff_ceiling or avail <= (eff_ceiling // 2)
+    return False
+
+
 def _resolve_per_worker_chunk_budget(
     *,
     total_messages: int,
@@ -656,9 +736,15 @@ def _resolve_per_worker_chunk_budget(
     budget: Mapping[str, Any] | None,
     max_mem_bytes: int | None,
     num_workers: int | None,
-) -> int:
+    ultra_low_ram_ceiling_bytes: int | None = None,
+) -> tuple[int, bool]:
     active = current_resource_budget() if budget is None else None
     src: Mapping[str, Any] | None = budget if budget is not None else active
+
+    ultra_clamped = _is_ultra_low_ram_clamped(
+        src=src,
+        ultra_low_ram_ceiling_bytes=ultra_low_ram_ceiling_bytes,
+    )
 
     eff_workers = _opt_int(num_workers, name="num_workers", min_value=1)
     if eff_workers is None and src is not None and src.get("num_workers") is not None:
@@ -683,14 +769,14 @@ def _resolve_per_worker_chunk_budget(
         cap = per_worker_budget
         if wavefront_cap is not None:
             cap = min(cap, wavefront_cap)
-        return max(1, cap)
+        return max(1, cap), ultra_clamped
 
     if explicit_total is not None:
         workers = eff_workers if eff_workers is not None else 1
         cap = max(1, explicit_total // workers)
         if budget is not None and wavefront_cap is not None:
             cap = min(cap, wavefront_cap)
-        return max(1, cap)
+        return max(1, cap), ultra_clamped
 
     if _get_rs_attr("plan_io_budget") is not None:
         plan = plan_io_budget(
@@ -698,15 +784,25 @@ def _resolve_per_worker_chunk_budget(
             points_per_message=max(0, geo_points),
             itemsize=itemsize,
             num_workers=eff_workers,
+            ultra_low_ram_ceiling_bytes=ultra_low_ram_ceiling_bytes,
         )
+        if bool(plan.get("ultra_low_ram_clamped", False)):
+            ultra_clamped = True
         cap = int(plan.get("wavefront_bytes") or plan.get("per_worker_budget_bytes") or _DEFAULT_WAVEFRONT_FALLBACK_BYTES)
         if plan.get("per_worker_budget_bytes") is not None:
             cap = min(cap, max(1, int(plan["per_worker_budget_bytes"])))
         if wavefront_cap is not None:
             cap = min(cap, wavefront_cap)
-        return max(1, cap)
+        return max(1, cap), ultra_clamped
 
-    return wavefront_cap if wavefront_cap is not None else _DEFAULT_WAVEFRONT_FALLBACK_BYTES
+    if not ultra_clamped and _get_rs_attr("probe_system_memory") is not None:
+        eff_ceiling = _resolve_ultra_low_ram_ceiling_bytes(ultra_low_ram_ceiling_bytes)
+        if eff_ceiling > 0:
+            mem = probe_system_memory()
+            if int(mem["total_bytes"]) <= eff_ceiling or int(mem["available_bytes"]) <= (eff_ceiling // 2):
+                ultra_clamped = True
+
+    return (wavefront_cap if wavefront_cap is not None else _DEFAULT_WAVEFRONT_FALLBACK_BYTES), ultra_clamped
 
 
 def plan_dataset_chunks(
@@ -718,6 +814,7 @@ def plan_dataset_chunks(
     budget: Mapping[str, Any] | None = None,
     max_mem_bytes: int | None = None,
     num_workers: int | None = None,
+    ultra_low_ram_ceiling_bytes: int | None = None,
 ) -> dict[Hashable, int]:
     """Plan GRIB-message-aligned Dask chunks without splitting horizontal dimensions."""
     if len(dims) != len(shape):
@@ -726,6 +823,11 @@ def plan_dataset_chunks(
         raise ValueError(f"itemsize must be >= 1, got {itemsize}")
     if budget is not None and not isinstance(budget, Mapping):
         raise TypeError(f"budget must be a Mapping or None, got {type(budget).__name__}")
+    ultra_ceiling_arg = _opt_int(
+        ultra_low_ram_ceiling_bytes,
+        name="ultra_low_ram_ceiling_bytes",
+        min_value=0,
+    )
 
     n_geo = max(0, int(geo_ndim))
     n_lead = max(0, len(dims) - n_geo)
@@ -737,14 +839,21 @@ def plan_dataset_chunks(
     total_messages = math.prod(int(s) for s in shape[:n_lead]) if n_lead > 0 else 1
     msg_bytes = max(1, geo_points * int(itemsize))
 
-    eff_budget_bytes = _resolve_per_worker_chunk_budget(
+    eff_budget_bytes, ultra_clamped = _resolve_per_worker_chunk_budget(
         total_messages=total_messages,
         geo_points=geo_points,
         itemsize=int(itemsize),
         budget=budget,
         max_mem_bytes=max_mem_bytes,
         num_workers=num_workers,
+        ultra_low_ram_ceiling_bytes=ultra_ceiling_arg,
     )
+
+    if ultra_clamped:
+        return {
+            dim: (1 if i < n_lead else int(size))
+            for i, (dim, size) in enumerate(zip(dims, shape))
+        }
 
     max_msgs_per_chunk = max(1, eff_budget_bytes // msg_bytes)
 
