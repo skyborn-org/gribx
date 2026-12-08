@@ -37,6 +37,7 @@ fn mem_info_to_dict<'py>(py: Python<'py>, info: &SystemMemoryInfo) -> PyResult<B
     d.set_item("allocation_cpus", info.allocation_cpus)?;
     d.set_item("physical_cpus", info.physical_cpus)?;
     d.set_item("numa_nodes", info.numa_nodes)?;
+    d.set_item("compressed_bytes", info.compressed_bytes)?;
     d.set_item("probe_source", &info.probe_source)?;
     Ok(d)
 }
@@ -78,6 +79,9 @@ fn mem_info_from_dict(d: &Bound<'_, PyDict>) -> PyResult<SystemMemoryInfo> {
         .get_item("numa_nodes")?
         .map_or(Ok(1), |v| v.extract())?
         .max(1);
+    let compressed_bytes: Option<u64> = d
+        .get_item("compressed_bytes")?
+        .map_or(Ok(None), |v| v.extract())?;
     let probe_source: String = d
         .get_item("probe_source")?
         .map_or(Ok("override".to_string()), |v| v.extract())?;
@@ -93,6 +97,7 @@ fn mem_info_from_dict(d: &Bound<'_, PyDict>) -> PyResult<SystemMemoryInfo> {
         allocation_cpus,
         physical_cpus,
         numa_nodes,
+        compressed_bytes,
         probe_source,
     })
 }
@@ -120,6 +125,8 @@ fn probe_system_memory(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     max_chunk_bytes=8388608,
     prefer_physical_cores=false,
     use_cooperative_leases=None,
+    low_ram_ceiling_bytes=None,
+    max_wavefront_bytes=None,
     mem_info_override=None,
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -137,6 +144,8 @@ fn plan_io_budget<'py>(
     max_chunk_bytes: u64,
     prefer_physical_cores: bool,
     use_cooperative_leases: Option<bool>,
+    low_ram_ceiling_bytes: Option<u64>,
+    max_wavefront_bytes: Option<usize>,
     mem_info_override: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let parsed_override = mem_info_override.map(mem_info_from_dict).transpose()?;
@@ -155,6 +164,8 @@ fn plan_io_budget<'py>(
                 max_chunk_bytes,
                 prefer_physical_cores,
                 use_cooperative_leases,
+                low_ram_ceiling_bytes,
+                max_wavefront_bytes,
                 parsed_override.as_ref(),
             )
         })
@@ -173,6 +184,7 @@ fn plan_io_budget<'py>(
     d.set_item("logical_cpus", plan.logical_cpus)?;
     d.set_item("physical_cpus", plan.physical_cpus)?;
     d.set_item("numa_nodes", plan.numa_nodes)?;
+    d.set_item("numa_aligned", plan.numa_aligned)?;
     d.set_item("num_workers", plan.num_workers)?;
     d.set_item("rayon_threads_per_worker", plan.rayon_threads_per_worker)?;
     d.set_item("per_worker_budget_bytes", plan.per_worker_budget_bytes)?;
@@ -206,6 +218,7 @@ fn plan_io_budget<'py>(
     prefer_physical_cores=false,
     use_cooperative_leases=None,
     mem_info_override=None,
+    low_ram_ceiling_bytes=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn plan_worker_pool<'py>(
@@ -222,6 +235,7 @@ fn plan_worker_pool<'py>(
     prefer_physical_cores: bool,
     use_cooperative_leases: Option<bool>,
     mem_info_override: Option<&Bound<'py, PyDict>>,
+    low_ram_ceiling_bytes: Option<u64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let parsed_override = mem_info_override.map(mem_info_from_dict).transpose()?;
     let plan = py
@@ -238,6 +252,7 @@ fn plan_worker_pool<'py>(
                 explicit_max_mem_bytes,
                 prefer_physical_cores,
                 use_cooperative_leases,
+                low_ram_ceiling_bytes,
                 parsed_override.as_ref(),
             )
         })
@@ -255,6 +270,7 @@ fn plan_worker_pool<'py>(
     d.set_item("logical_cpus", plan.logical_cpus)?;
     d.set_item("physical_cpus", plan.physical_cpus)?;
     d.set_item("numa_nodes", plan.numa_nodes)?;
+    d.set_item("numa_aligned", plan.numa_aligned)?;
     d.set_item("num_workers", plan.num_workers)?;
     d.set_item("rayon_threads_per_worker", plan.rayon_threads_per_worker)?;
     d.set_item("per_worker_budget_bytes", plan.per_worker_budget_bytes)?;
@@ -288,6 +304,7 @@ fn plan_worker_pool<'py>(
     num_workers=None,
     shared_mmap_bytes=0,
     extra_private_bytes=0,
+    max_wavefront_bytes=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn adjust_io_wavefront(
@@ -305,6 +322,7 @@ fn adjust_io_wavefront(
     num_workers: Option<usize>,
     shared_mmap_bytes: u64,
     extra_private_bytes: u64,
+    max_wavefront_bytes: Option<usize>,
 ) -> PyResult<Bound<'_, PyDict>> {
     let adj = rs_adjust_io_wavefront(
         current_wave_rows,
@@ -320,6 +338,7 @@ fn adjust_io_wavefront(
         num_workers,
         shared_mmap_bytes,
         extra_private_bytes,
+        max_wavefront_bytes,
     )
     .map_err(planner_err_to_py)?;
 
@@ -340,7 +359,10 @@ fn adjust_io_wavefront(
     wavefront_bytes=None,
     shared_mmap_bytes=0,
     extra_private_bytes=0,
+    low_ram_ceiling_bytes=None,
+    max_wavefront_bytes=None,
 ))]
+#[allow(clippy::too_many_arguments)]
 fn _push_resource_budget(
     max_mem_bytes: Option<u128>,
     num_workers: Option<usize>,
@@ -348,6 +370,8 @@ fn _push_resource_budget(
     wavefront_bytes: Option<usize>,
     shared_mmap_bytes: u64,
     extra_private_bytes: u64,
+    low_ram_ceiling_bytes: Option<u64>,
+    max_wavefront_bytes: Option<usize>,
 ) -> PyResult<u64> {
     if num_workers == Some(0) {
         return Err(PyValueError::new_err("num_workers must be positive"));
@@ -362,6 +386,8 @@ fn _push_resource_budget(
         wavefront_bytes,
         shared_mmap_bytes,
         extra_private_bytes,
+        low_ram_ceiling_bytes,
+        max_wavefront_bytes,
     }))
 }
 
@@ -383,6 +409,8 @@ fn _current_resource_budget(py: Python<'_>) -> PyResult<Option<Bound<'_, PyDict>
     d.set_item("wavefront_bytes", b.wavefront_bytes)?;
     d.set_item("shared_mmap_bytes", b.shared_mmap_bytes)?;
     d.set_item("extra_private_bytes", b.extra_private_bytes)?;
+    d.set_item("low_ram_ceiling_bytes", b.low_ram_ceiling_bytes)?;
+    d.set_item("max_wavefront_bytes", b.max_wavefront_bytes)?;
     Ok(Some(d))
 }
 
