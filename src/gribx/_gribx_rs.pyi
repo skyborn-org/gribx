@@ -866,9 +866,10 @@ def plan_io_budget(
     max_chunk_bytes: int = 8388608,
     prefer_physical_cores: bool = False,
     use_cooperative_leases: bool | None = None,
-    mem_info_override: Mapping[str, Any] | None = None,
     low_ram_ceiling_bytes: int | None = None,
+    ultra_low_ram_ceiling_bytes: int | None = None,
     max_wavefront_bytes: int | None = None,
+    mem_info_override: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]: ...
 def plan_worker_pool(
     task_count: int | None = None,
