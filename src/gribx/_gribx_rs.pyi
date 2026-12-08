@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from typing import Any, Literal, overload
 
 import numpy as np
@@ -297,6 +298,20 @@ class GribIndex:
         apply_alternative_row_scan: bool = False,
         jump_info: JumpInfo | str | dict[str, Any] | None = None,
     ) -> tuple[NDArray[np.float32] | NDArray[np.float64], JumpStats]: ...
+    def estimate_working_set_bytes(
+        self,
+        indices: Sequence[int] | None = None,
+        dtype: str = "float32",
+    ) -> dict[str, int]: ...
+
+class HostLease(AbstractContextManager[HostLease]):  # type: ignore[misc]
+    @property
+    def bytes(self) -> int: ...
+    @property
+    def path(self) -> str: ...
+    @property
+    def released(self) -> bool: ...
+    def release(self) -> None: ...
 
 class _RustGribWriter:
     def __init__(
@@ -836,3 +851,75 @@ def decode_catalog_ranges(
     missing_value: float = float("nan"),
     apply_alternative_row_scan: bool = False,
 ) -> tuple[NDArray[np.float32] | NDArray[np.float64], JumpStats]: ...
+def probe_system_memory() -> dict[str, Any]: ...
+def plan_io_budget(
+    message_count: int = 1,
+    points_per_message: int = 0,
+    itemsize: int = 4,
+    compressed_bytes_per_message: int = 0,
+    *,
+    num_workers: int | None = None,
+    max_threads: int | None = None,
+    shared_mmap_bytes: int = 0,
+    extra_private_bytes: int = 0,
+    explicit_max_mem_bytes: int | None = None,
+    max_chunk_bytes: int = 8388608,
+    prefer_physical_cores: bool = False,
+    use_cooperative_leases: bool | None = None,
+    low_ram_ceiling_bytes: int | None = None,
+    ultra_low_ram_ceiling_bytes: int | None = None,
+    max_wavefront_bytes: int | None = None,
+    mem_info_override: Mapping[str, Any] | None = None,
+) -> dict[str, Any]: ...
+def plan_worker_pool(
+    task_count: int | None = None,
+    per_worker_base_bytes: int = 0,
+    extra_private_bytes: int = 0,
+    per_task_bytes: int = 0,
+    min_worker_budget_bytes: int | None = None,
+    max_workers: int | None = None,
+    threads_per_worker: int | None = None,
+    shared_mmap_bytes: int = 0,
+    explicit_max_mem_bytes: int | None = None,
+    prefer_physical_cores: bool = False,
+    use_cooperative_leases: bool | None = None,
+    mem_info_override: Mapping[str, Any] | None = None,
+    low_ram_ceiling_bytes: int | None = None,
+) -> dict[str, Any]: ...
+def adjust_io_wavefront(
+    current_wave_rows: int,
+    current_wavefront_bytes: int,
+    per_message_bytes: int,
+    baseline_rss_bytes: int,
+    current_rss_bytes: int,
+    available_bytes: int,
+    budget_bytes: int,
+    estimated_working_set_bytes: int,
+    *,
+    allow_coalesce: bool = True,
+    max_wave_rows: int | None = None,
+    num_workers: int | None = None,
+    shared_mmap_bytes: int = 0,
+    extra_private_bytes: int = 0,
+    max_wavefront_bytes: int | None = None,
+) -> dict[str, Any]: ...
+def _push_resource_budget(
+    max_mem_bytes: int | None = None,
+    num_workers: int | None = None,
+    max_threads: int | None = None,
+    wavefront_bytes: int | None = None,
+    shared_mmap_bytes: int = 0,
+    extra_private_bytes: int = 0,
+    low_ram_ceiling_bytes: int | None = None,
+    max_wavefront_bytes: int | None = None,
+) -> int: ...
+def _pop_resource_budget(token: int | None = None) -> None: ...
+def _current_resource_budget() -> dict[str, Any] | None: ...
+def acquire_host_lease(
+    bytes_reserved: int,
+    label: str = "gribx",
+    lease_dir: str | os.PathLike[str] | None = None,
+) -> HostLease: ...
+def active_host_leased_bytes(
+    lease_dir: str | os.PathLike[str] | None = None,
+) -> int: ...

@@ -23,6 +23,7 @@ use rayon::prelude::*;
 
 mod arrow_ffi;
 mod catalog;
+mod planner;
 mod writer;
 
 use arrow_ffi::GribArrowArray;
@@ -60,20 +61,20 @@ use gribx_core::{
     jump_decode_from_source, logical_to_physical_ranges, match_scalar_parts, nearest_point_index,
     nearest_points_with_stats, parse_mars_value, parse_remote_index, parse_uuid_hex,
     plan_bbox_ranges, plan_polygon_ranges, plan_submessage_byte_ranges, probe_file,
-    scan_files_metadata_parallel_with_options, scan_headers_from_source, step_type_to_stat_proc,
-    validate_grib_bytes, validate_grib_files, validate_grid_hash,
-    vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp, CompactDecodeResult,
-    CompactDtype, CompactValues, CompareConfig, DecodeError, DecodeOptions, EarthShape,
-    EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause, FilterConfig, FilterError,
-    FilterPredicate, FilterReport, FilterScalarValue, FilterValue, GeoPolygon, Grib1EncodeSpec,
-    Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec, InputValues, InspectOptions,
-    JumpInfo, JumpInfoKind, JumpPlan, JumpStats, LambertAzimuthalEqualAreaGrid, LsmConstraint,
-    NearestDecodeStats, NearestPoint, OutputSlice, PackingSpec, PolygonPlan, PositionedFileSource,
-    ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid,
-    StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind, SubmessageByteRange,
-    SubmessageMeta, SubmessageRef, TransverseMercatorGrid, UnstructuredGrid, ValidateFileReport,
-    VirtualChunkRef, VirtualVarSpec, WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE,
-    DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI, DEFAULT_WRITE_WAVEFRONT_BYTES,
+    run_with_thread_cap, scan_files_metadata_parallel_with_options, scan_headers_from_source,
+    scoped_thread_cap, step_type_to_stat_proc, validate_grib_bytes, validate_grib_files,
+    validate_grid_hash, vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp,
+    CompactDecodeResult, CompactDtype, CompactValues, CompareConfig, DecodeError, DecodeOptions,
+    EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause, FilterConfig,
+    FilterError, FilterPredicate, FilterReport, FilterScalarValue, FilterValue, GeoPolygon,
+    Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec, InputValues,
+    InspectOptions, JumpInfo, JumpInfoKind, JumpPlan, JumpStats, LambertAzimuthalEqualAreaGrid,
+    LsmConstraint, NearestDecodeStats, NearestPoint, OutputSlice, PackingSpec, PolygonPlan,
+    PositionedFileSource, ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan,
+    SharedBytes, SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind,
+    SubmessageByteRange, SubmessageMeta, SubmessageRef, TransverseMercatorGrid, UnstructuredGrid,
+    ValidateFileReport, VirtualChunkRef, VirtualVarSpec, WavelengthIntervalSpec, WhereClause,
+    DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
 };
 use gribx_registry::{
     resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface, Grib1Fields, Grib2Fields,
@@ -3609,6 +3610,37 @@ struct GribIndex {
     jump_plans: Arc<Vec<OnceLock<Arc<JumpPlan>>>>,
 }
 
+static MMAP_FILE_PTRS: OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+    OnceLock::new();
+
+fn register_mmap_file(file: &Arc<GribFile>) {
+    if !file.submessages().is_empty() {
+        let set = MMAP_FILE_PTRS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+        if let Ok(mut guard) = set.lock() {
+            guard.insert(Arc::as_ptr(file) as usize);
+        }
+    }
+}
+
+fn is_registered_mmap_file(file: &Arc<GribFile>) -> bool {
+    MMAP_FILE_PTRS
+        .get()
+        .and_then(|set| set.lock().ok())
+        .is_some_and(|guard| guard.contains(&(Arc::as_ptr(file) as usize)))
+}
+
+impl Drop for GribIndex {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.file) == 1 {
+            if let Some(set) = MMAP_FILE_PTRS.get() {
+                if let Ok(mut guard) = set.lock() {
+                    guard.remove(&(Arc::as_ptr(&self.file) as usize));
+                }
+            }
+        }
+    }
+}
+
 impl GribIndex {
     #[inline]
     fn resolve_file_idx(&self, index: usize) -> usize {
@@ -4022,6 +4054,7 @@ impl GribIndex {
                 Ok((Arc::new(gf), metas, orig_indices))
             })
             .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        register_mmap_file(&file);
         let jump_plans = make_jump_plan_slots(metas.len());
         Ok(Self {
             file,
@@ -4042,23 +4075,28 @@ impl GribIndex {
         skip_corrupted: bool,
     ) -> PyResult<Vec<Self>> {
         let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
+        let thread_cap = scoped_thread_cap().map(|c| c.min(paths.len().max(1)));
         let opened = py
             .detach(move || {
                 let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
-                paths
-                    .par_iter()
-                    .map(|p| -> Result<Self, gribx_core::HeaderError> {
-                        let gf = GribFile::open_with_options(p, skip_corrupted)?;
-                        let metas = gf.resolve_all_meta(reg, prefer_local, read_pv);
-                        let jump_plans = make_jump_plan_slots(metas.len());
-                        Ok(Self {
-                            file: Arc::new(gf),
-                            metas: Arc::new(metas),
-                            orig_indices: None,
-                            jump_plans,
+                run_with_thread_cap(thread_cap, || {
+                    paths
+                        .par_iter()
+                        .map(|p| -> Result<Self, gribx_core::HeaderError> {
+                            let gf = GribFile::open_with_options(p, skip_corrupted)?;
+                            let file = Arc::new(gf);
+                            register_mmap_file(&file);
+                            let metas = file.resolve_all_meta(reg, prefer_local, read_pv);
+                            let jump_plans = make_jump_plan_slots(metas.len());
+                            Ok(Self {
+                                file,
+                                metas: Arc::new(metas),
+                                orig_indices: None,
+                                jump_plans,
+                            })
                         })
-                    })
-                    .collect::<Result<Vec<_>, _>>()
+                        .collect::<Result<Vec<_>, _>>()
+                })
             })
             .map_err(|e| PyIOError::new_err(e.to_string()))?;
         Ok(opened)
@@ -5860,6 +5898,73 @@ impl GribIndex {
                 "unsupported dtype '{other}', expected 'float32' or 'float64'"
             ))),
         }
+    }
+
+    #[pyo3(signature = (indices=None, dtype="float32"))]
+    fn estimate_working_set_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        indices: Option<Vec<usize>>,
+        dtype: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let itemsize: u128 = match dtype {
+            "float32" | "f32" => 4,
+            "float64" | "f64" => 8,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported dtype '{other}', expected 'float32' or 'float64'"
+                )));
+            }
+        };
+        let subs = self.file.submessages();
+        let mut message_count: usize = 0;
+        let mut compressed_bytes: u128 = 0;
+        let mut decoded_bytes: u128 = 0;
+
+        match indices {
+            Some(idxs) => {
+                for idx in idxs {
+                    if idx >= self.metas.len() {
+                        return Err(PyIndexError::new_err(format!(
+                            "submessage index {idx} out of range (len={})",
+                            self.metas.len()
+                        )));
+                    }
+                    let file_idx = self.resolve_file_idx(idx);
+                    message_count += 1;
+                    compressed_bytes =
+                        compressed_bytes.saturating_add(subs[file_idx].msg_len as u128);
+                    decoded_bytes = decoded_bytes.saturating_add(
+                        (self.metas[idx].grid.number_of_points as u128).saturating_mul(itemsize),
+                    );
+                }
+            }
+            None => {
+                message_count = self.metas.len();
+                for idx in 0..self.metas.len() {
+                    let file_idx = self.resolve_file_idx(idx);
+                    compressed_bytes =
+                        compressed_bytes.saturating_add(subs[file_idx].msg_len as u128);
+                    decoded_bytes = decoded_bytes.saturating_add(
+                        (self.metas[idx].grid.number_of_points as u128).saturating_mul(itemsize),
+                    );
+                }
+            }
+        }
+
+        let (shared_mmap_bytes, extra_private_bytes) = if is_registered_mmap_file(&self.file) {
+            (compressed_bytes, 0u128)
+        } else {
+            (0u128, compressed_bytes)
+        };
+
+        let d = PyDict::new(py);
+        d.set_item("message_count", message_count)?;
+        d.set_item("compressed_bytes", compressed_bytes)?;
+        d.set_item("decoded_bytes", decoded_bytes)?;
+        d.set_item("shared_mmap_bytes", shared_mmap_bytes)?;
+        d.set_item("extra_private_bytes", extra_private_bytes)?;
+        Ok(d)
     }
 }
 
@@ -12293,7 +12398,7 @@ fn repack_grib_file_py<'py>(
                 decimal_scale_factor,
                 atomic,
                 workers,
-                wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+                wavefront_bytes: 0,
                 compression: compression_owned,
                 compression_level,
             };
@@ -12572,6 +12677,7 @@ fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(validate_grib_files_py, m)?)?;
     m.add_function(wrap_pyfunction!(validate_grib_bytes_py, m)?)?;
     catalog::register(m)?;
+    planner::register(m)?;
     writer::register(m)?;
     Ok(())
 }

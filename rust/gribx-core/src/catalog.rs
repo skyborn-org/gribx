@@ -205,10 +205,19 @@ pub fn scan_catalog_files_parallel(
     reg: &Registry,
     opts: CatalogScanOptions,
 ) -> Vec<Result<CatalogFileScan, HeaderError>> {
-    paths
-        .par_iter()
-        .map(|path| scan_catalog_file(path, reg, opts))
-        .collect()
+    if paths.len() <= 1 {
+        return paths
+            .iter()
+            .map(|path| scan_catalog_file(path, reg, opts))
+            .collect();
+    }
+    let cap = crate::planner::scoped_thread_cap().map(|c| c.min(paths.len()));
+    crate::planner::run_with_thread_cap(cap, || {
+        paths
+            .par_iter()
+            .map(|path| scan_catalog_file(path, reg, opts))
+            .collect()
+    })
 }
 
 /// Read only the requested `(offset, len)` byte spans from `path` via positioned `pread`/`seek_read`.

@@ -48,9 +48,9 @@ def apply_preferred_chunks(ds: xr.Dataset, chunks: Any) -> xr.Dataset:
     """Chunk ``ds`` while honoring GRIB-message-aligned ``encoding['preferred_chunks']``."""
     if chunks is None:
         return ds
-    if not isinstance(chunks, (int, Mapping)) and chunks != "auto":
+    if not isinstance(chunks, (int, Mapping)) and chunks not in ("auto", "plan"):
         raise ValueError(
-            f"chunks must be an int, dict, 'auto', or None. Instead found {chunks!r}."
+            f"chunks must be an int, dict, 'auto', 'plan', or None. Instead found {chunks!r}."
         )
 
     import dask.array as da
@@ -82,6 +82,18 @@ def apply_preferred_chunks(ds: xr.Dataset, chunks: Any) -> xr.Dataset:
                 else:
                     req_list.append("auto")
             req_shape = tuple(req_list)
+        elif chunks == "plan":
+            from .planner import plan_dataset_chunks
+
+            geo_ndim = 0
+            for d, s in zip(reversed(dims), reversed(shape)):
+                if int(pref.get(d, s)) == int(s):
+                    geo_ndim += 1
+                else:
+                    break
+            itemsize = int(var.dtype.itemsize) if getattr(var, "dtype", None) is not None else 4
+            planned = plan_dataset_chunks(dims, shape, geo_ndim, itemsize=itemsize)
+            req_shape = tuple(planned[d] for d in dims)
         elif isinstance(chunks, Mapping):
             req_list = []
             for d, s, p in zip(dims, shape, preferred_chunk_shape):
@@ -120,7 +132,7 @@ def apply_preferred_chunks(ds: xr.Dataset, chunks: Any) -> xr.Dataset:
 
     close_fn = ds._close
     if not per_var_chunks:
-        out = ds.chunk(chunks)
+        out = ds.chunk("auto" if chunks == "plan" else chunks)
         if close_fn is not None:
             out.set_close(close_fn)
         return out

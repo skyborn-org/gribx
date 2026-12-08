@@ -38,6 +38,57 @@ _DEFAULT_MAX_PROBE_MESSAGES = 256
 _DEFAULT_MAX_RETRIES = 3
 _DEFAULT_RETRY_BACKOFF = 0.5
 _RETRY_AFTER_CAP_SECONDS = 10.0
+
+
+def _resolve_remote_window(
+    max_concurrency: int,
+    max_chunk_bytes: int,
+    *,
+    message_count: int = 1,
+    compressed_bytes_per_message: int = 0,
+) -> int:
+    conc = max(1, int(max_concurrency))
+    chunk_b = max(1, int(max_chunk_bytes))
+    fallback = max(1, min(conc, 2 if chunk_b >= 512 * 1024 else 4))
+    try:
+        from .planner import plan_io_budget
+
+        plan = plan_io_budget(
+            message_count=max(1, int(message_count)),
+            compressed_bytes_per_message=max(0, int(compressed_bytes_per_message)),
+            max_chunk_bytes=chunk_b,
+        )
+        planned = int(plan.get("remote_window") or fallback)
+        return max(1, min(conc, planned))
+    except (ImportError, AttributeError, RuntimeError):
+        return fallback
+
+
+def _resolve_effective_chunk_bytes(max_chunk_bytes: int) -> int:
+    chunk_b = max(1, int(max_chunk_bytes))
+    try:
+        from .planner import current_resource_budget
+
+        active = current_resource_budget()
+    except (ImportError, AttributeError, RuntimeError):
+        return chunk_b
+    if active is None:
+        return chunk_b
+    wf = active.get("wavefront_bytes")
+    if wf is not None:
+        return max(1, min(chunk_b, int(wf)))
+    mem = active.get("max_mem_bytes")
+    if mem is not None:
+        try:
+            from .planner import plan_io_budget
+
+            plan = plan_io_budget(max_chunk_bytes=chunk_b)
+            planned_wf = plan.get("wavefront_bytes")
+            if planned_wf is not None:
+                return max(1, min(chunk_b, int(planned_wf)))
+        except (ImportError, AttributeError, RuntimeError):
+            return max(1, min(chunk_b, int(mem)))
+    return chunk_b
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 _TRANSIENT_TRANSPORT_ERRORS = (
     ConnectionResetError,
@@ -3242,6 +3293,14 @@ def open_remote(
         )
         matched = [dict(e) for e in _deduplicate_matched_spans(matched_raw)]
         msg_total_bytes = sum(int(e["length"]) for e in matched)
+        eff_chunk_bytes = _resolve_effective_chunk_bytes(max_chunk_bytes)
+        avg_msg_bytes = msg_total_bytes // max(1, len(matched))
+        _ = _resolve_remote_window(
+            1,
+            eff_chunk_bytes,
+            message_count=len(matched),
+            compressed_bytes_per_message=avg_msg_bytes,
+        )
 
         eff_ji_input = jump_info
         if eff_ji_input is None and jump_info_url is not None:
@@ -3254,7 +3313,7 @@ def open_remote(
 
         if lat_slice is None and lon_slice is None:
             spans = [(i, int(e["offset"]), int(e["length"])) for i, e in enumerate(matched)]
-            coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes)
+            coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes)
             buffers = [fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in coalesced]
             bytes_read = sum(len(b) for b in buffers)
             msg_views = _extract_coalesced_views(coalesced, buffers)
@@ -3276,7 +3335,7 @@ def open_remote(
             for i, e in enumerate(matched)
         ]
         prefix_coalesced = coalesce_ranges(
-            prefix_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
+            prefix_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes
         )
         pref_buffers = [
             fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in prefix_coalesced
@@ -3287,7 +3346,7 @@ def open_remote(
         bmp_tail_spans = _collect_bitmap_tail_spans(matched, prefixes)
         if bmp_tail_spans:
             bmp_coalesced = coalesce_ranges(
-                bmp_tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
+                bmp_tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes
             )
             bmp_buffers = [
                 fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in bmp_coalesced
@@ -3303,7 +3362,7 @@ def open_remote(
             lat_slice,
             lon_slice,
             max_gap_bytes=max_gap_bytes,
-            max_chunk_bytes=max_chunk_bytes,
+            max_chunk_bytes=eff_chunk_bytes,
             resolved_ji=resolved_ji,
         )
         if plan is not None:
@@ -3357,7 +3416,7 @@ def open_remote(
         tail_coalesced_len = 0
         if tail_spans:
             tail_coalesced = coalesce_ranges(
-                tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
+                tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes
             )
             tail_coalesced_len = len(tail_coalesced)
             tail_buffers = [
@@ -3433,7 +3492,9 @@ async def open_remote_async(
     """Async counterpart to :func:`open_remote` with bounded concurrency (``asyncio.Semaphore``)."""
     import numpy as np
 
-    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+    eff_chunk_bytes = _resolve_effective_chunk_bytes(max_chunk_bytes)
+    window = _resolve_remote_window(max_concurrency, eff_chunk_bytes)
+    sem = asyncio.Semaphore(window)
     req_timeout = _effective_timeout(connect_timeout, read_timeout)
     observed_total: list[int | None] = [None]
     redirect_cache: dict[str, str] = {}
@@ -3492,11 +3553,18 @@ async def open_remote_async(
             return data
 
     async def gather_coalesced(coalesced: Sequence[Mapping[str, Any]]) -> list[bytes]:
-        return list(
-            await asyncio.gather(
-                *(fetch_range(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in coalesced)
+        if not coalesced:
+            return []
+        buffers: list[bytes] = []
+        w_size = max(1, window)
+        for w_start in range(0, len(coalesced), w_size):
+            batch = coalesced[w_start : w_start + w_size]
+            buffers.extend(
+                await asyncio.gather(
+                    *(fetch_range(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in batch)
+                )
             )
-        )
+        return buffers
 
     _, matched_raw, _ = await _resolve_remote_entries_async(
         url,
@@ -3524,6 +3592,13 @@ async def open_remote_async(
     )
     matched = [dict(e) for e in _deduplicate_matched_spans(matched_raw)]
     msg_total_bytes = sum(int(e["length"]) for e in matched)
+    avg_msg_bytes = msg_total_bytes // max(1, len(matched))
+    window = _resolve_remote_window(
+        max_concurrency,
+        eff_chunk_bytes,
+        message_count=len(matched),
+        compressed_bytes_per_message=avg_msg_bytes,
+    )
 
     eff_ji_input = jump_info
     if eff_ji_input is None and jump_info_url is not None:
@@ -3536,7 +3611,7 @@ async def open_remote_async(
 
     if lat_slice is None and lon_slice is None:
         spans = [(i, int(e["offset"]), int(e["length"])) for i, e in enumerate(matched)]
-        coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes)
+        coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes)
         buffers = await gather_coalesced(coalesced)
         bytes_read = sum(len(b) for b in buffers)
         msg_views = _extract_coalesced_views(coalesced, buffers)
@@ -3558,7 +3633,7 @@ async def open_remote_async(
         for i, e in enumerate(matched)
     ]
     prefix_coalesced = coalesce_ranges(
-        prefix_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
+        prefix_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes
     )
     pref_buffers = await gather_coalesced(prefix_coalesced)
     bytes_read = sum(len(b) for b in pref_buffers)
@@ -3567,7 +3642,7 @@ async def open_remote_async(
     bmp_tail_spans = _collect_bitmap_tail_spans(matched, prefixes)
     if bmp_tail_spans:
         bmp_coalesced = coalesce_ranges(
-            bmp_tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
+            bmp_tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes
         )
         bmp_buffers = await gather_coalesced(bmp_coalesced)
         bytes_read += sum(len(b) for b in bmp_buffers)
@@ -3581,7 +3656,7 @@ async def open_remote_async(
         lat_slice,
         lon_slice,
         max_gap_bytes=max_gap_bytes,
-        max_chunk_bytes=max_chunk_bytes,
+        max_chunk_bytes=eff_chunk_bytes,
         resolved_ji=resolved_ji,
     )
     if plan is not None:
@@ -3919,8 +3994,16 @@ def download_remote_grib(
         )
 
         unique_entries = _deduplicate_matched_spans(matched)
+        eff_chunk_bytes = _resolve_effective_chunk_bytes(max_chunk_bytes)
+        avg_msg_bytes = sum(int(e["length"]) for e in unique_entries) // max(1, len(unique_entries))
+        _ = _resolve_remote_window(
+            1,
+            eff_chunk_bytes,
+            message_count=len(unique_entries),
+            compressed_bytes_per_message=avg_msg_bytes,
+        )
         spans = [(i, int(e["offset"]), int(e["length"])) for i, e in enumerate(unique_entries)]
-        coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes)
+        coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes)
 
         downloaded_bytes = 0
         written_bytes = 0
@@ -4005,7 +4088,8 @@ async def download_remote_grib_async(
     if not overwrite and os.path.exists(out_path):
         raise FileExistsError(f"output path already exists: {out_path!r}")
 
-    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+    eff_chunk_bytes = _resolve_effective_chunk_bytes(max_chunk_bytes)
+    sem = asyncio.Semaphore(_resolve_remote_window(max_concurrency, eff_chunk_bytes))
     req_timeout = _effective_timeout(connect_timeout, read_timeout)
     observed_total: list[int | None] = [None]
     redirect_cache: dict[str, str] = {}
@@ -4086,10 +4170,16 @@ async def download_remote_grib_async(
 
     unique_entries = _deduplicate_matched_spans(matched)
     spans = [(i, int(e["offset"]), int(e["length"])) for i, e in enumerate(unique_entries)]
-    coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes)
+    coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes)
 
-    # Bound in-flight chunk buffers to O(max_chunk_bytes) rather than O(total_download_bytes).
-    window = max(1, min(int(max_concurrency), 2 if int(max_chunk_bytes) >= 512 * 1024 else 4))
+    # Bound in-flight chunk buffers to planned remote_window rather than O(total_download_bytes).
+    avg_msg_bytes = sum(int(e["length"]) for e in unique_entries) // max(1, len(unique_entries))
+    window = _resolve_remote_window(
+        max_concurrency,
+        eff_chunk_bytes,
+        message_count=len(unique_entries),
+        compressed_bytes_per_message=avg_msg_bytes,
+    )
     downloaded_bytes = 0
     written_bytes = 0
     fd, tmp_path = tempfile.mkstemp(prefix=".gribx_dl_", suffix=".tmp", dir=out_dir)

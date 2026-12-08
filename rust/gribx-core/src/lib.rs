@@ -16,6 +16,7 @@ pub mod local_sec2;
 pub mod mars;
 pub mod nearest;
 pub mod pdt_ext;
+pub mod planner;
 pub mod polytope;
 pub mod progress;
 pub mod projections;
@@ -92,6 +93,15 @@ pub use pdt_ext::{
     PostProcessedPdtInfo, QuantilePdtInfo, ReforecastPdtInfo, SatellitePdtInfo, SpecializedPdtInfo,
     SpectralBandInfo, TilePdtInfo, WavePeriodRangePdtInfo, WaveSpectraPdtInfo,
     WavelengthIntervalSpec,
+};
+pub use planner::{
+    acquire_host_lease, active_host_leased_bytes, adjust_io_wavefront, current_scoped_budget,
+    default_lease_dir, effective_workers, effective_write_wavefront_bytes,
+    has_active_scoped_budget, plan_io_budget, plan_worker_pool, pop_scoped_budget,
+    probe_allocation_parallelism, probe_process_rss_bytes, probe_system_memory, push_scoped_budget,
+    run_with_scoped_threads, run_with_thread_cap, scoped_thread_cap, ActiveResourceBudget,
+    AdjustedWavefront, HostLease, IoBudgetPlan, PlannerError, ScopedBudgetGuard, SystemMemoryInfo,
+    WorkerPoolPlan,
 };
 pub use polytope::{
     coalesce_range_specs, decode_grouped_ranges_f32, decode_grouped_ranges_f64,

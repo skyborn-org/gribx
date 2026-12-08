@@ -1469,31 +1469,30 @@ pub fn validate_grib_files(
     if paths.is_empty() {
         return Ok(Vec::new());
     }
+    if paths.len() == 1 {
+        return Ok(vec![validate_grib_file(&paths[0], strict)?]);
+    }
     if let Some(w) = workers {
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(w.max(1))
+            .num_threads(w.max(1).min(paths.len()))
             .build()
             .map_err(|e| FilterError::InvalidConfig {
                 msg: format!("failed to build validation thread pool: {e}"),
             })?;
         return pool.install(|| {
-            if paths.len() == 1 {
-                Ok(vec![validate_grib_file(&paths[0], strict)?])
-            } else {
-                paths
-                    .par_iter()
-                    .map(|p| validate_grib_file(p, strict))
-                    .collect()
-            }
+            paths
+                .par_iter()
+                .map(|p| validate_grib_file(p, strict))
+                .collect()
         });
     }
-    if paths.len() == 1 {
-        return Ok(vec![validate_grib_file(&paths[0], strict)?]);
-    }
-    paths
-        .par_iter()
-        .map(|p| validate_grib_file(p, strict))
-        .collect()
+    let cap = crate::planner::scoped_thread_cap().map(|c| c.min(paths.len()));
+    crate::planner::run_with_thread_cap(cap, || {
+        paths
+            .par_iter()
+            .map(|p| validate_grib_file(p, strict))
+            .collect()
+    })
 }
 
 #[cfg(test)]
