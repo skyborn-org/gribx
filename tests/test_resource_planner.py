@@ -158,6 +158,7 @@ def test_probe_system_memory_schema() -> None:
         "total_bytes",
         "available_bytes",
         "process_rss_bytes",
+        "compressed_bytes",
         "cgroup_limit_bytes",
         "cgroup_usage_bytes",
         "scheduler_limit_bytes",
@@ -168,6 +169,7 @@ def test_probe_system_memory_schema() -> None:
         "probe_source",
     }
     assert expected_keys.issubset(info.keys())
+    assert info["compressed_bytes"] is None or int(info["compressed_bytes"]) >= 0
     assert int(info["total_bytes"]) > 0
     assert int(info["available_bytes"]) > 0
     assert int(info["process_rss_bytes"]) > 0
@@ -205,6 +207,7 @@ def test_plan_io_budget_low_ram_clamping_oversubscription_and_shared_vs_private(
         "logical_cpus",
         "physical_cpus",
         "numa_nodes",
+        "numa_aligned",
         "num_workers",
         "rayon_threads_per_worker",
         "per_worker_budget_bytes",
@@ -722,3 +725,132 @@ def test_remote_adaptive_window_bounds_concurrency(
         assert max_observed <= 3
     finally:
         ds.close()
+
+
+def test_resource_budget_duck_typed_thresholds_and_writer_wavefront(tmp_path: Path) -> None:
+    import gribx
+
+    duck_plan = {
+        "num_workers": 4,
+        "rayon_threads_per_worker": 32,
+        "per_worker_budget_bytes": 512 * 1024**2,
+        "wavefront_bytes": 128 * 1024**2,
+        "low_ram_ceiling_bytes": 0,
+        "max_wavefront_bytes": 128 * 1024**2,
+    }
+    with gribx.resource_budget(duck_plan) as scoped:
+        assert scoped["max_threads"] == 32
+        assert scoped["wavefront_bytes"] == 128 * 1024**2
+        assert scoped["low_ram_ceiling_bytes"] == 0
+        assert scoped["max_wavefront_bytes"] == 128 * 1024**2
+        with gribx.GribWriter(tmp_path / "wf128.grib2", no_warn=True) as writer:
+            est = writer.estimate_buffer_bytes(message_count=10, points_per_message=1000)
+            assert est["wavefront_bytes"] == 128 * 1024**2
+
+
+def test_configurable_thresholds_and_fullpos_alignment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gribx
+
+    # 1. low_ram_ceiling_bytes=0 and GRIBX_LOW_RAM_CEILING_BYTES=0 disable 32 GiB clamping.
+    low_ram_override = {
+        "total_bytes": 16 * 1024**3,
+        "available_bytes": 12 * 1024**3,
+        "process_rss_bytes": 64 * 1024**2,
+        "compressed_bytes": 256 * 1024**2,
+        "logical_cpus": 8,
+        "allocation_cpus": 8,
+        "physical_cpus": 4,
+        "numa_nodes": 1,
+    }
+    clamped_pool = gribx.plan_worker_pool(
+        task_count=4,
+        per_worker_base_bytes=128 * 1024**2,
+        mem_info_override=low_ram_override,
+    )
+    assert clamped_pool["low_ram_clamped"] is True
+
+    unclamped_arg = gribx.plan_worker_pool(
+        task_count=4,
+        per_worker_base_bytes=128 * 1024**2,
+        mem_info_override=low_ram_override,
+        low_ram_ceiling_bytes=0,
+    )
+    assert unclamped_arg["low_ram_clamped"] is False
+    assert unclamped_arg["num_workers"] > 1
+
+    monkeypatch.setenv("GRIBX_LOW_RAM_CEILING_BYTES", "0")
+    unclamped_env = gribx.plan_worker_pool(
+        task_count=4,
+        per_worker_base_bytes=128 * 1024**2,
+        mem_info_override=low_ram_override,
+    )
+    assert unclamped_env["low_ram_clamped"] is False
+    assert unclamped_env["num_workers"] > 1
+    monkeypatch.delenv("GRIBX_LOW_RAM_CEILING_BYTES")
+
+    # 3. max_wavefront_bytes=128 MiB & resource_budget(wavefront_bytes=128 MiB) surpass 48 MiB default cap.
+    big_mem_override = {
+        "total_bytes": 256 * 1024**3,
+        "available_bytes": 192 * 1024**3,
+        "process_rss_bytes": 128 * 1024**2,
+        "compressed_bytes": 512 * 1024**2,
+        "logical_cpus": 64,
+        "allocation_cpus": 64,
+        "physical_cpus": 32,
+        "numa_nodes": 2,
+    }
+    default_plan = gribx.plan_io_budget(
+        message_count=200,
+        points_per_message=1_000_000,
+        itemsize=4,
+        mem_info_override=big_mem_override,
+    )
+    assert default_plan["wavefront_bytes"] <= 48 * 1024**2
+
+    expanded_plan = gribx.plan_io_budget(
+        message_count=200,
+        points_per_message=1_000_000,
+        itemsize=4,
+        mem_info_override=big_mem_override,
+        max_wavefront_bytes=128 * 1024**2,
+    )
+    assert 48 * 1024**2 < expanded_plan["wavefront_bytes"] <= 128 * 1024**2
+
+    with gribx.resource_budget(wavefront_bytes=128 * 1024**2, max_wavefront_bytes=128 * 1024**2):
+        cur = gribx.current_resource_budget()
+        assert cur is not None and cur["wavefront_bytes"] == 128 * 1024**2
+
+    # 4. resource_budget(max_threads=32) & RAYON_NUM_THREADS=32 bypass auto 16-thread cap.
+    with gribx.resource_budget(max_threads=32):
+        scoped_32 = gribx.plan_io_budget(
+            message_count=8,
+            points_per_message=10_000,
+            mem_info_override=big_mem_override,
+        )
+        assert scoped_32["rayon_threads_per_worker"] == 32
+
+    monkeypatch.setenv("RAYON_NUM_THREADS", "32")
+    env_32 = gribx.plan_io_budget(
+        message_count=8,
+        points_per_message=10_000,
+        mem_info_override=big_mem_override,
+    )
+    assert env_32["rayon_threads_per_worker"] == 32
+    monkeypatch.delenv("RAYON_NUM_THREADS")
+
+    # 5. compressed_bytes + numa_aligned parity with FullPos#70.
+    probe = gribx.probe_system_memory()
+    assert "compressed_bytes" in probe
+    if sys.platform == "darwin":
+        assert isinstance(probe["compressed_bytes"], int) and probe["compressed_bytes"] >= 0
+
+    numa_pool = gribx.plan_worker_pool(
+        task_count=16,
+        per_worker_base_bytes=64 * 1024**2,
+        mem_info_override=big_mem_override,
+    )
+    assert isinstance(numa_pool["numa_aligned"], bool)
+    assert numa_pool["numa_aligned"] is True
+    assert isinstance(expanded_plan["numa_aligned"], bool)
