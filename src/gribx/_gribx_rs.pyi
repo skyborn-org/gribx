@@ -314,9 +314,9 @@ class HostLease:
     def __enter__(self) -> HostLease: ...
     def __exit__(
         self,
-        exc_type: Any = None,
-        exc_val: Any = None,
-        exc_tb: Any = None,
+        _exc_type: Any = None,
+        _exc_val: Any = None,
+        _exc_tb: Any = None,
     ) -> Literal[False]: ...
 
 class _RustGribWriter:
@@ -873,6 +873,8 @@ def plan_io_budget(
     prefer_physical_cores: bool = False,
     use_cooperative_leases: bool | None = None,
     mem_info_override: Mapping[str, Any] | None = None,
+    low_ram_ceiling_bytes: int | None = None,
+    max_wavefront_bytes: int | None = None,
 ) -> dict[str, Any]: ...
 def plan_worker_pool(
     task_count: int | None = None,
@@ -887,6 +889,7 @@ def plan_worker_pool(
     prefer_physical_cores: bool = False,
     use_cooperative_leases: bool | None = None,
     mem_info_override: Mapping[str, Any] | None = None,
+    low_ram_ceiling_bytes: int | None = None,
 ) -> dict[str, Any]: ...
 def adjust_io_wavefront(
     current_wave_rows: int,
@@ -903,6 +906,7 @@ def adjust_io_wavefront(
     num_workers: int | None = None,
     shared_mmap_bytes: int = 0,
     extra_private_bytes: int = 0,
+    max_wavefront_bytes: int | None = None,
 ) -> dict[str, Any]: ...
 def _push_resource_budget(
     max_mem_bytes: int | None = None,
@@ -911,6 +915,8 @@ def _push_resource_budget(
     wavefront_bytes: int | None = None,
     shared_mmap_bytes: int = 0,
     extra_private_bytes: int = 0,
+    low_ram_ceiling_bytes: int | None = None,
+    max_wavefront_bytes: int | None = None,
 ) -> int: ...
 def _pop_resource_budget(token: int | None = None) -> None: ...
 def _current_resource_budget() -> dict[str, Any] | None: ...

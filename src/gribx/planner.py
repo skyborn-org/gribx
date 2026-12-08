@@ -9,9 +9,80 @@ import math
 import os
 import sys
 import threading
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 sys.dont_write_bytecode = True
+
+
+class SystemMemoryInfo(TypedDict):
+    """Schema returned by :func:`probe_system_memory`."""
+
+    total_bytes: int
+    available_bytes: int
+    process_rss_bytes: int
+    compressed_bytes: int | None
+    cgroup_limit_bytes: int | None
+    cgroup_usage_bytes: int | None
+    scheduler_limit_bytes: int | None
+    logical_cpus: int
+    allocation_cpus: int
+    physical_cpus: int
+    numa_nodes: int
+    probe_source: str
+
+
+class IoBudgetPlan(TypedDict):
+    """Schema returned by :func:`plan_io_budget`."""
+
+    probe_source: str
+    total_bytes: int
+    available_bytes: int
+    process_rss_bytes: int
+    logical_cpus: int
+    physical_cpus: int
+    numa_nodes: int
+    numa_aligned: bool
+    num_workers: int
+    rayon_threads_per_worker: int
+    per_worker_budget_bytes: int
+    budget_bytes: int
+    wavefront_bytes: int
+    decode_wave_rows: int
+    remote_window: int
+    extraction_batch_size: int
+    shared_mmap_bytes: int
+    extra_private_bytes: int
+    leased_host_bytes: int
+    oversubscribed: bool
+    low_ram_clamped: bool
+    env_recommendations: dict[str, str]
+    warnings: list[str]
+
+
+class WorkerPoolPlan(TypedDict):
+    """Schema returned by :func:`plan_worker_pool`."""
+
+    probe_source: str
+    total_bytes: int
+    available_bytes: int
+    logical_cpus: int
+    physical_cpus: int
+    numa_nodes: int
+    numa_aligned: bool
+    num_workers: int
+    rayon_threads_per_worker: int
+    per_worker_budget_bytes: int
+    estimated_total_rss_bytes: int
+    shared_mmap_bytes: int
+    extra_private_bytes: int
+    leased_host_bytes: int
+    task_count: int | None
+    waves: int | None
+    oversubscribed: bool
+    low_ram_clamped: bool
+    env_recommendations: dict[str, str]
+    warnings: list[str]
+
 
 _DEFAULT_WAVEFRONT_FALLBACK_BYTES = 64 * 1024 * 1024
 
@@ -75,9 +146,9 @@ except (ImportError, AttributeError):  # pragma: no cover
 
         def __exit__(
             self,
-            exc_type: Any = None,
-            exc_val: Any = None,
-            exc_tb: Any = None,
+            _exc_type: Any = None,
+            _exc_val: Any = None,
+            _exc_tb: Any = None,
         ) -> Literal[False]:
             return False
 
@@ -93,10 +164,10 @@ def _opt_int(value: Any, *, name: str, min_value: int = 0) -> int | None:
     return iv
 
 
-def probe_system_memory() -> dict[str, Any]:
+def probe_system_memory() -> SystemMemoryInfo:
     """Probe physical/cgroup/scheduler memory limits, RSS, and CPU/NUMA topology."""
     fn = _require_rs_attr("probe_system_memory")
-    return dict(fn())
+    return fn()
 
 
 def current_resource_budget() -> dict[str, Any] | None:
@@ -122,7 +193,9 @@ def _apply_active_budget_to_io_args(
     shared_mmap_bytes: int,
     extra_private_bytes: int,
     explicit_max_mem_bytes: int | None,
-) -> tuple[int | None, int | None, int, int, int | None]:
+    low_ram_ceiling_bytes: int | None = None,
+    max_wavefront_bytes: int | None = None,
+) -> tuple[int | None, int | None, int, int, int | None, int | None, int | None]:
     active = current_resource_budget()
     if active is None:
         return (
@@ -131,6 +204,8 @@ def _apply_active_budget_to_io_args(
             shared_mmap_bytes,
             extra_private_bytes,
             explicit_max_mem_bytes,
+            low_ram_ceiling_bytes,
+            max_wavefront_bytes,
         )
     if explicit_max_mem_bytes is None and active.get("max_mem_bytes") is not None:
         explicit_max_mem_bytes = int(active["max_mem_bytes"])
@@ -142,12 +217,18 @@ def _apply_active_budget_to_io_args(
         shared_mmap_bytes = int(active["shared_mmap_bytes"])
     if extra_private_bytes == 0 and active.get("extra_private_bytes"):
         extra_private_bytes = int(active["extra_private_bytes"])
+    if low_ram_ceiling_bytes is None and active.get("low_ram_ceiling_bytes") is not None:
+        low_ram_ceiling_bytes = int(active["low_ram_ceiling_bytes"])
+    if max_wavefront_bytes is None and active.get("max_wavefront_bytes") is not None:
+        max_wavefront_bytes = int(active["max_wavefront_bytes"])
     return (
         num_workers,
         max_threads,
         shared_mmap_bytes,
         extra_private_bytes,
         explicit_max_mem_bytes,
+        low_ram_ceiling_bytes,
+        max_wavefront_bytes,
     )
 
 
@@ -166,7 +247,9 @@ def plan_io_budget(
     prefer_physical_cores: bool = False,
     use_cooperative_leases: bool | None = None,
     mem_info_override: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
+    low_ram_ceiling_bytes: int | None = None,
+    max_wavefront_bytes: int | None = None,
+) -> IoBudgetPlan:
     """Compute a cooperative memory, thread, wavefront, and batch-size plan for GRIB I/O."""
     fn = _require_rs_attr("plan_io_budget")
     (
@@ -175,30 +258,38 @@ def plan_io_budget(
         eff_shared,
         eff_private,
         eff_max_mem,
+        eff_low_ram,
+        eff_max_wf,
     ) = _apply_active_budget_to_io_args(
         num_workers=num_workers,
         max_threads=max_threads,
         shared_mmap_bytes=shared_mmap_bytes,
         extra_private_bytes=extra_private_bytes,
         explicit_max_mem_bytes=explicit_max_mem_bytes,
+        low_ram_ceiling_bytes=low_ram_ceiling_bytes,
+        max_wavefront_bytes=max_wavefront_bytes,
     )
     override_dict = dict(mem_info_override) if mem_info_override is not None else None
-    return dict(
-        fn(
-            message_count,
-            points_per_message,
-            itemsize,
-            compressed_bytes_per_message,
-            num_workers=eff_workers,
-            max_threads=eff_threads,
-            shared_mmap_bytes=eff_shared,
-            extra_private_bytes=eff_private,
-            explicit_max_mem_bytes=eff_max_mem,
-            max_chunk_bytes=max_chunk_bytes,
-            prefer_physical_cores=prefer_physical_cores,
-            use_cooperative_leases=use_cooperative_leases,
-            mem_info_override=override_dict,
-        )
+    extra_kwargs: dict[str, Any] = {}
+    if eff_low_ram is not None:
+        extra_kwargs["low_ram_ceiling_bytes"] = int(eff_low_ram)
+    if eff_max_wf is not None:
+        extra_kwargs["max_wavefront_bytes"] = int(eff_max_wf)
+    return fn(
+        message_count,
+        points_per_message,
+        itemsize,
+        compressed_bytes_per_message,
+        num_workers=eff_workers,
+        max_threads=eff_threads,
+        shared_mmap_bytes=eff_shared,
+        extra_private_bytes=eff_private,
+        explicit_max_mem_bytes=eff_max_mem,
+        max_chunk_bytes=max_chunk_bytes,
+        prefer_physical_cores=prefer_physical_cores,
+        use_cooperative_leases=use_cooperative_leases,
+        mem_info_override=override_dict,
+        **extra_kwargs,
     )
 
 
@@ -215,7 +306,8 @@ def plan_worker_pool(
     prefer_physical_cores: bool = False,
     use_cooperative_leases: bool | None = None,
     mem_info_override: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
+    low_ram_ceiling_bytes: int | None = None,
+) -> WorkerPoolPlan:
     """Plan worker-pool concurrency and per-worker memory budgets."""
     fn = _require_rs_attr("plan_worker_pool")
     active = current_resource_budget()
@@ -230,22 +322,26 @@ def plan_worker_pool(
             shared_mmap_bytes = int(active["shared_mmap_bytes"])
         if extra_private_bytes == 0 and active.get("extra_private_bytes"):
             extra_private_bytes = int(active["extra_private_bytes"])
+        if low_ram_ceiling_bytes is None and active.get("low_ram_ceiling_bytes") is not None:
+            low_ram_ceiling_bytes = int(active["low_ram_ceiling_bytes"])
     override_dict = dict(mem_info_override) if mem_info_override is not None else None
-    return dict(
-        fn(
-            task_count,
-            per_worker_base_bytes,
-            extra_private_bytes,
-            per_task_bytes,
-            min_worker_budget_bytes,
-            max_workers,
-            threads_per_worker,
-            shared_mmap_bytes,
-            explicit_max_mem_bytes,
-            prefer_physical_cores,
-            use_cooperative_leases,
-            override_dict,
-        )
+    extra_kwargs: dict[str, Any] = {}
+    if low_ram_ceiling_bytes is not None:
+        extra_kwargs["low_ram_ceiling_bytes"] = int(low_ram_ceiling_bytes)
+    return fn(
+        task_count,
+        per_worker_base_bytes,
+        extra_private_bytes,
+        per_task_bytes,
+        min_worker_budget_bytes,
+        max_workers,
+        threads_per_worker,
+        shared_mmap_bytes,
+        explicit_max_mem_bytes,
+        prefer_physical_cores,
+        use_cooperative_leases,
+        override_dict,
+        **extra_kwargs,
     )
 
 
@@ -264,6 +360,7 @@ def adjust_io_wavefront(
     num_workers: int | None = None,
     shared_mmap_bytes: int = 0,
     extra_private_bytes: int = 0,
+    max_wavefront_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Adapt an active I/O wavefront based on observed RSS growth and remaining headroom."""
     fn = _require_rs_attr("adjust_io_wavefront")
@@ -275,6 +372,11 @@ def adjust_io_wavefront(
             shared_mmap_bytes = int(active["shared_mmap_bytes"])
         if extra_private_bytes == 0 and active.get("extra_private_bytes"):
             extra_private_bytes = int(active["extra_private_bytes"])
+        if max_wavefront_bytes is None and active.get("max_wavefront_bytes") is not None:
+            max_wavefront_bytes = int(active["max_wavefront_bytes"])
+    extra_kwargs: dict[str, Any] = {}
+    if max_wavefront_bytes is not None:
+        extra_kwargs["max_wavefront_bytes"] = int(max_wavefront_bytes)
     return dict(
         fn(
             current_wave_rows,
@@ -290,6 +392,7 @@ def adjust_io_wavefront(
             num_workers=num_workers,
             shared_mmap_bytes=shared_mmap_bytes,
             extra_private_bytes=extra_private_bytes,
+            **extra_kwargs,
         )
     )
 
@@ -323,6 +426,8 @@ def _resolve_budget_fields(
     wavefront_bytes: int | None,
     shared_mmap_bytes: int | None,
     extra_private_bytes: int | None,
+    low_ram_ceiling_bytes: int | None = None,
+    max_wavefront_bytes: int | None = None,
 ) -> dict[str, Any]:
     if budget is not None and not isinstance(budget, Mapping):
         raise TypeError(f"budget must be a Mapping or None, got {type(budget).__name__}")
@@ -366,6 +471,14 @@ def _resolve_budget_fields(
     if raw_private is None:
         raw_private = int(src["extra_private_bytes"]) if src.get("extra_private_bytes") is not None else 0
 
+    raw_low_ram = low_ram_ceiling_bytes
+    if raw_low_ram is None and src.get("low_ram_ceiling_bytes") is not None:
+        raw_low_ram = int(src["low_ram_ceiling_bytes"])
+
+    raw_max_wf = max_wavefront_bytes
+    if raw_max_wf is None and src.get("max_wavefront_bytes") is not None:
+        raw_max_wf = int(src["max_wavefront_bytes"])
+
     resolved: dict[str, Any] = {
         "max_mem_bytes": _opt_int(raw_mem, name="max_mem_bytes", min_value=1),
         "num_workers": _opt_int(raw_workers, name="num_workers", min_value=1),
@@ -373,6 +486,8 @@ def _resolve_budget_fields(
         "wavefront_bytes": _opt_int(raw_wavefront, name="wavefront_bytes", min_value=1),
         "shared_mmap_bytes": _opt_int(raw_shared, name="shared_mmap_bytes", min_value=0) or 0,
         "extra_private_bytes": _opt_int(raw_private, name="extra_private_bytes", min_value=0) or 0,
+        "low_ram_ceiling_bytes": _opt_int(raw_low_ram, name="low_ram_ceiling_bytes", min_value=0),
+        "max_wavefront_bytes": _opt_int(raw_max_wf, name="max_wavefront_bytes", min_value=0),
     }
     if per_worker_budget is not None and max_mem_bytes is None:
         resolved["per_worker_budget_bytes"] = _opt_int(
@@ -394,6 +509,8 @@ class _ResourceBudgetContext(AbstractContextManager[dict[str, Any]], ContextDeco
         wavefront_bytes: int | None = None,
         shared_mmap_bytes: int | None = None,
         extra_private_bytes: int | None = None,
+        low_ram_ceiling_bytes: int | None = None,
+        max_wavefront_bytes: int | None = None,
         lease_bytes: int | None = None,
         lease_label: str = "gribx",
         lease_dir: str | os.PathLike[str] | None = None,
@@ -405,6 +522,8 @@ class _ResourceBudgetContext(AbstractContextManager[dict[str, Any]], ContextDeco
         self._wavefront_bytes = wavefront_bytes
         self._shared_mmap_bytes = shared_mmap_bytes
         self._extra_private_bytes = extra_private_bytes
+        self._low_ram_ceiling_bytes = low_ram_ceiling_bytes
+        self._max_wavefront_bytes = max_wavefront_bytes
         self._lease_bytes = _opt_int(lease_bytes, name="lease_bytes", min_value=0)
         self._lease_label = lease_label
         self._lease_dir = lease_dir
@@ -419,6 +538,8 @@ class _ResourceBudgetContext(AbstractContextManager[dict[str, Any]], ContextDeco
             wavefront_bytes=self._wavefront_bytes,
             shared_mmap_bytes=self._shared_mmap_bytes,
             extra_private_bytes=self._extra_private_bytes,
+            low_ram_ceiling_bytes=self._low_ram_ceiling_bytes,
+            max_wavefront_bytes=self._max_wavefront_bytes,
         )
         lease: HostLease | None = None
         if self._lease_bytes is not None and self._lease_bytes > 0:
@@ -434,16 +555,19 @@ class _ResourceBudgetContext(AbstractContextManager[dict[str, Any]], ContextDeco
         try:
             rs_push = _get_rs_attr("_push_resource_budget")
             if rs_push is not None:
-                rs_token = int(
-                    rs_push(
-                        max_mem_bytes=resolved["max_mem_bytes"],
-                        num_workers=resolved["num_workers"],
-                        max_threads=resolved["max_threads"],
-                        wavefront_bytes=resolved["wavefront_bytes"],
-                        shared_mmap_bytes=resolved["shared_mmap_bytes"],
-                        extra_private_bytes=resolved["extra_private_bytes"],
-                    )
-                )
+                push_kwargs: dict[str, Any] = {
+                    "max_mem_bytes": resolved["max_mem_bytes"],
+                    "num_workers": resolved["num_workers"],
+                    "max_threads": resolved["max_threads"],
+                    "wavefront_bytes": resolved["wavefront_bytes"],
+                    "shared_mmap_bytes": resolved["shared_mmap_bytes"],
+                    "extra_private_bytes": resolved["extra_private_bytes"],
+                }
+                if resolved["low_ram_ceiling_bytes"] is not None:
+                    push_kwargs["low_ram_ceiling_bytes"] = resolved["low_ram_ceiling_bytes"]
+                if resolved["max_wavefront_bytes"] is not None:
+                    push_kwargs["max_wavefront_bytes"] = resolved["max_wavefront_bytes"]
+                rs_token = int(rs_push(**push_kwargs))
                 enter_tid = threading.get_ident()
                 _inc_thread_owned_depth()
         except BaseException:
@@ -501,6 +625,8 @@ def resource_budget(
     wavefront_bytes: int | None = None,
     shared_mmap_bytes: int | None = None,
     extra_private_bytes: int | None = None,
+    low_ram_ceiling_bytes: int | None = None,
+    max_wavefront_bytes: int | None = None,
     lease_bytes: int | None = None,
     lease_label: str = "gribx",
     lease_dir: str | os.PathLike[str] | None = None,
@@ -514,6 +640,8 @@ def resource_budget(
         wavefront_bytes=wavefront_bytes,
         shared_mmap_bytes=shared_mmap_bytes,
         extra_private_bytes=extra_private_bytes,
+        low_ram_ceiling_bytes=low_ram_ceiling_bytes,
+        max_wavefront_bytes=max_wavefront_bytes,
         lease_bytes=lease_bytes,
         lease_label=lease_label,
         lease_dir=lease_dir,
@@ -646,6 +774,9 @@ def _iter_active_budget_check() -> Iterator[dict[str, Any] | None]:
 
 __all__ = [
     "HostLease",
+    "IoBudgetPlan",
+    "SystemMemoryInfo",
+    "WorkerPoolPlan",
     "acquire_host_lease",
     "active_host_leased_bytes",
     "adjust_io_wavefront",
