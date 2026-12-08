@@ -190,10 +190,11 @@ pub fn pop_scoped_budget(token: Option<u64>) {
     }
 }
 
-/// Fast-path check whether any thread currently has an active scoped resource budget.
+/// Fast-path check whether the current thread has an active scoped resource budget.
 #[inline]
 pub fn has_active_scoped_budget() -> bool {
     ACTIVE_SCOPED_BUDGET_DEPTH.load(Ordering::Acquire) > 0
+        && SCOPED_BUDGET_STACK.with(|cell| !cell.borrow().is_empty())
 }
 
 /// Return the top-of-stack scoped resource budget on the current thread, if any.
@@ -3481,19 +3482,20 @@ VmRSS:\t  262144 kB
         .unwrap();
         assert_eq!(big_wf.wavefront_bytes, 128 * 1024 * 1024);
 
-        let tok = push_scoped_budget(ActiveResourceBudget {
-            max_mem_bytes: Some(GIB as u128),
-            num_workers: Some(1),
-            max_threads: Some(24),
-            wavefront_bytes: Some(128 * 1024 * 1024),
-            shared_mmap_bytes: 0,
-            extra_private_bytes: 0,
-            low_ram_ceiling_bytes: Some(0),
-            max_wavefront_bytes: None,
-        });
-        assert_eq!(effective_workers(None), 24);
-        assert_eq!(effective_write_wavefront_bytes(0), 128 * 1024 * 1024);
-        pop_scoped_budget(Some(tok));
+        {
+            let _guard = ScopedBudgetGuard::push(ActiveResourceBudget {
+                max_mem_bytes: Some(GIB as u128),
+                num_workers: Some(1),
+                max_threads: Some(24),
+                wavefront_bytes: Some(128 * 1024 * 1024),
+                shared_mmap_bytes: 0,
+                extra_private_bytes: 0,
+                low_ram_ceiling_bytes: Some(0),
+                max_wavefront_bytes: None,
+            });
+            assert_eq!(effective_workers(None), 24);
+            assert_eq!(effective_write_wavefront_bytes(0), 128 * 1024 * 1024);
+        }
 
         // 5. NUMA snapping on 2-socket 64-core server with 7 max_workers -> snaps to 6 (multiple of 2)
         let numa_node = SystemMemoryInfo {
@@ -3649,7 +3651,7 @@ VmRSS:\t  262144 kB
         assert!(!has_active_scoped_budget());
         assert!(current_scoped_budget().is_none());
 
-        let tok1 = push_scoped_budget(ActiveResourceBudget {
+        let _g1 = ScopedBudgetGuard::push(ActiveResourceBudget {
             max_mem_bytes: Some(256 * MIB_128),
             num_workers: Some(1),
             max_threads: Some(2),
@@ -3663,20 +3665,46 @@ VmRSS:\t  262144 kB
         assert_eq!(scoped_thread_cap(), Some(2));
         assert_eq!(effective_write_wavefront_bytes(0), 4 * 1024 * 1024);
 
-        let tok2 = push_scoped_budget(ActiveResourceBudget {
-            max_mem_bytes: Some(64 * MIB_128),
-            num_workers: Some(1),
-            max_threads: Some(1),
-            wavefront_bytes: None,
-            shared_mmap_bytes: 0,
-            extra_private_bytes: 0,
-            low_ram_ceiling_bytes: None,
-            max_wavefront_bytes: None,
-        });
-        assert_eq!(scoped_thread_cap(), Some(1));
-        pop_scoped_budget(Some(tok2));
+        {
+            let _g2 = ScopedBudgetGuard::push(ActiveResourceBudget {
+                max_mem_bytes: Some(64 * MIB_128),
+                num_workers: Some(1),
+                max_threads: Some(1),
+                wavefront_bytes: None,
+                shared_mmap_bytes: 0,
+                extra_private_bytes: 0,
+                low_ram_ceiling_bytes: None,
+                max_wavefront_bytes: None,
+            });
+            assert_eq!(scoped_thread_cap(), Some(1));
+        }
         assert_eq!(scoped_thread_cap(), Some(2));
-        pop_scoped_budget(Some(tok1));
+        drop(_g1);
+        assert!(!has_active_scoped_budget());
+
+        // Pushing a scoped budget on a sibling thread must never leak to this thread.
+        std::thread::scope(|s| {
+            let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+            let (tx_done, rx_done) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                let _bg = ScopedBudgetGuard::push(ActiveResourceBudget {
+                    max_mem_bytes: Some(32 * MIB_128),
+                    num_workers: Some(1),
+                    max_threads: Some(1),
+                    wavefront_bytes: None,
+                    shared_mmap_bytes: 0,
+                    extra_private_bytes: 0,
+                    low_ram_ceiling_bytes: None,
+                    max_wavefront_bytes: None,
+                });
+                tx_ready.send(()).unwrap();
+                rx_done.recv().unwrap();
+            });
+            rx_ready.recv().unwrap();
+            assert!(!has_active_scoped_budget());
+            assert!(current_scoped_budget().is_none());
+            tx_done.send(()).unwrap();
+        });
         assert!(!has_active_scoped_budget());
 
         let dir = test_temp_dir("leases");
