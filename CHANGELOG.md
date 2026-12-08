@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-08
+
+### Added
+- **Dynamic OS/cgroup/HPC resource planner & safe `FullPos` interoperability (#76, #77)**: zero-subprocess `gribx.probe_system_memory()` (Linux `/proc/meminfo`, `/proc/self/status`, nested cgroup v1/v2, Slurm/PBS/LSF/SGE, sysfs physical cores & NUMA; macOS `libSystem` incl. `compressed_bytes`; Windows `kernel32` + `JobObjectExtendedLimitInformation` + beyond-EOF `LockFileEx`), overflow-safe `u128` `plan_io_budget`, `plan_worker_pool`, closed-loop `adjust_io_wavefront` (`"shrink" | "hold" | "coalesce"`), `shared_mmap_bytes` vs. `extra_private_bytes` accounting, `prefer_physical_cores` & `numa_aligned` snapping, configurable safety thresholds (`low_ram_ceiling_bytes` 32 GiB default / `0` disables, `ultra_low_ram_ceiling_bytes` 4 GiB default downshift-to-1 / `0` disables, `max_wavefront_bytes` 48 MiB default, `GRIBX_MAX_DEFAULT_WORKERS` 16 default, `min_worker_budget_bytes` 64 MiB default), opt-in OS-file-lock cooperative `HostLease` ledger (`acquire_host_lease`, `active_host_leased_bytes`), sync/async `gribx.resource_budget(...)` supporting duck-typed `FullPos` `WorkerPoolPlan`/`StreamRegridPlan` dicts & `@dataclass` objects without double-dividing `per_worker_budget_bytes`, shared env guards (`GRIBX_*` -> `SKYBORN_*` -> `FULLPOS_*`, `RAYON_NUM_THREADS`), `plan_dataset_chunks` / `chunks="plan"`, `GribIndex.estimate_working_set_bytes`, `GribWriter.estimate_buffer_bytes`, `ExtractionIterator(batch_size="auto")`, adaptive remote HTTP Range window, and hot-path wiring into `decode_batch`, `encode`, `GribWriter`, `filter_grib`, `repack_grib`, `compare_grib_files`, `catalog`, and `validate`.
+
+### Performance
+- **Low-footprint planner & bounded decode/write memory**: zero external dependencies added (`Cargo.lock` external crates unchanged; `+99.41 KiB` Linux `cp312` wheel delta); zero eager imports of `numpy`/`xarray`/`dask`/`aiohttp`/`httpx` (`21.52 MiB` fresh-process `probe_system_memory()` RSS; `542.8 µs` probe / `9.03 µs` `resource_budget` enter+exit / `1.85 µs` `estimate_working_set_bytes`); tight `resource_budget(24 MiB, wf=4 MiB)` lowers decode `VmHWM` by `36.86 MiB` (`274.70 MiB -> 237.84 MiB`) while preserving `MADV_DONTNEED` page release and `-6.1%` / `-32.1%` faster large-batch decode/write.
+
+### Changed
+- **Test naming normalization (`e0c0b44`)**: normalized test file names and internal process identifiers across `tests/` to descriptive functional names.
+
 ## [0.6.1] - 2026-12-07
 
 ### Added
