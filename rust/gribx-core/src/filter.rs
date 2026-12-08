@@ -28,7 +28,6 @@ use crate::encode::{
     encode_surface_level, CompressedWriter, Grib1EncodeSpec, Grib1Packing, Grib1TemplateOverrides,
     Grib1TemplatePacking, GridSpec, InputValues, OutputCompression, PackingSpec,
     DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
-    DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 use crate::error::{DecodeError, EncodeError, HeaderError};
 use crate::grid::{read_grib1_pv, GridInfo};
@@ -40,8 +39,6 @@ use crate::progress::{ProgressMode, ProgressReporter, WriteProgress};
 
 /// Default per-worker reusable I/O buffer size (1 MiB) for pass-through `pread` writing.
 const PASSTHROUGH_BUF_BYTES: usize = 1024 * 1024;
-/// Default maximum number of Rayon worker threads.
-const MAX_DEFAULT_WORKERS: usize = 16;
 /// BufWriter capacity per destination file (256 KiB).
 const WRITER_BUF_BYTES: usize = 256 * 1024;
 /// Prefetch window per message header scan (covers Section 0 + Sections 1..5 in 1 pread).
@@ -4306,7 +4303,7 @@ pub fn filter_grib_files_with_progress(
             reg,
             config.atomic,
             config.workers,
-            DEFAULT_WRITE_WAVEFRONT_BYTES,
+            0,
             config.compression.as_deref(),
             config.compression_level,
             &mut driver,
@@ -4354,7 +4351,7 @@ impl Default for RepackConfig {
             decimal_scale_factor: None,
             atomic: true,
             workers: None,
-            wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+            wavefront_bytes: 0,
             compression: None,
             compression_level: None,
         }
@@ -4440,11 +4437,7 @@ pub fn repack_grib_files_with_progress(
     }
 
     let groups = vec![(output.to_path_buf(), jobs)];
-    let wavefront = if config.wavefront_bytes == 0 {
-        DEFAULT_WRITE_WAVEFRONT_BYTES
-    } else {
-        config.wavefront_bytes
-    };
+    let wavefront = crate::planner::effective_write_wavefront_bytes(config.wavefront_bytes);
     let mut driver = ProgressDriver::new(progress, out_comp.name(), Some(total_messages));
     let (bytes_written, comp_written, _) = run_mutating_wavefront_writers(
         &src_files,
@@ -4477,14 +4470,7 @@ pub fn repack_grib_files_with_progress(
 
 #[inline]
 fn effective_workers(workers: Option<usize>) -> usize {
-    workers
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(MAX_DEFAULT_WORKERS)
-        })
-        .max(1)
+    crate::planner::effective_workers(workers)
 }
 
 #[cfg(unix)]
@@ -5404,11 +5390,7 @@ fn run_mutating_wavefront_writers(
             msg: format!("failed to build Rayon mutating pool: {e}"),
         })?;
 
-    let limit = if wavefront_bytes == 0 {
-        DEFAULT_WRITE_WAVEFRONT_BYTES
-    } else {
-        wavefront_bytes
-    };
+    let limit = crate::planner::effective_write_wavefront_bytes(wavefront_bytes);
 
     let mut total_raw = 0u64;
     let mut total_comp = 0u64;
@@ -6588,6 +6570,7 @@ pub fn compare_grib_files(
     let mut matched_count = 0usize;
     let mut differing_messages = Vec::new();
 
+    let cmp_wavefront = crate::planner::effective_write_wavefront_bytes(0);
     let mut start = 0usize;
     while start < compared_count {
         let mut end = start;
@@ -6599,7 +6582,7 @@ pub fn compare_grib_files(
                 .saturating_add(rm.msg_len as usize)
                 .saturating_add(lm.keys.number_of_points.saturating_mul(16))
                 .max(4096);
-            if end > start && budget.saturating_add(est) > DEFAULT_WRITE_WAVEFRONT_BYTES {
+            if end > start && budget.saturating_add(est) > cmp_wavefront {
                 break;
             }
             budget = budget.saturating_add(est);
@@ -8347,7 +8330,7 @@ mod tests {
                 decimal_scale_factor: None,
                 atomic: true,
                 workers: Some(1),
-                wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+                wavefront_bytes: 0,
                 ..Default::default()
             },
             reg,
@@ -8374,7 +8357,7 @@ mod tests {
                 decimal_scale_factor: None,
                 atomic: true,
                 workers: Some(1),
-                wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+                wavefront_bytes: 0,
                 ..Default::default()
             },
             reg,
@@ -8392,7 +8375,7 @@ mod tests {
                 decimal_scale_factor: None,
                 atomic: true,
                 workers: Some(1),
-                wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+                wavefront_bytes: 0,
                 ..Default::default()
             },
             reg,

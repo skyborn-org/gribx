@@ -19,7 +19,6 @@ use crate::encode::packing::InputValues;
 use crate::encode::{
     encode_and_write_grib2_wavefront, encode_and_write_grib2_wavefront_with_jump_info,
     encode_and_write_grib2_wavefront_with_progress, encode_grib2_batch, EncodeJob,
-    DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
 use crate::error::{EncodeError, HeaderError};
 use crate::grid::parse_grib2_grid;
@@ -749,11 +748,7 @@ impl GribStreamWriter {
             let _ = self.ensure_open_parts()?;
             return Ok(0);
         }
-        let wf = if wavefront_bytes == 0 {
-            DEFAULT_WRITE_WAVEFRONT_BYTES
-        } else {
-            wavefront_bytes
-        };
+        let wf = crate::planner::effective_write_wavefront_bytes(wavefront_bytes);
         let base_offset = self.current_offset;
         let base_msg_idx = self.msg_count;
         let base_raw_bytes = self.bytes_written;
@@ -918,16 +913,16 @@ impl GribStreamWriter {
             }
         };
 
+        let thread_cap = crate::planner::scoped_thread_cap();
         let mut total = 0usize;
         let mut done_in_call = 0usize;
         for chunk in jobs.chunks(csize) {
             let encoded: Vec<Vec<u8>> = if chunk.len() <= 1 {
                 chunk.iter().map(run_one).collect::<Result<Vec<_>, _>>()?
             } else {
-                chunk
-                    .par_iter()
-                    .map(run_one)
-                    .collect::<Result<Vec<_>, _>>()?
+                crate::planner::run_with_thread_cap(thread_cap, || {
+                    chunk.par_iter().map(run_one).collect::<Result<Vec<_>, _>>()
+                })?
             };
             for msg in &encoded {
                 writer.write_all(msg).map_err(|source| EncodeError::Io {
