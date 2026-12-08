@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>gribx — Pure-Rust GRIB1/GRIB2 Reader &amp; GRIB2 Writer</title>
   <meta name="description" content="Pure-Rust GRIB1 and GRIB2 reader and GRIB2 writer for NumPy and xarray. Zero C library installs, zero .idx files, bit-exact parity." />
-  <link rel="icon" type="image/svg+xml" href="assets/gribx-logo.svg?v=0.6.1" />
+  <link rel="icon" type="image/svg+xml" href="assets/gribx-logo.svg?v=0.6.2" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="styles.css?v=0.6.1" />
+  <link rel="stylesheet" href="styles.css?v=0.6.2" />
   <script>
     (function () {
       try {
@@ -29,7 +29,7 @@
     <div class="rail topbar-inner">
       <div class="topbar-left">
         <a href="#gribx" class="brand-cell" aria-label="gribx home">
-          <img src="assets/gribx-logo.svg?v=0.6.1" alt="GribX" width="26" height="26" />
+          <img src="assets/gribx-logo.svg?v=0.6.2" alt="GribX" width="26" height="26" />
         </a>
         <nav class="topbar-nav" aria-label="Primary navigation">
           <a href="#gribx" class="nav-link hud-label is-active" data-section="gribx" data-i18n="nav.gribx">GRIBX</a>
@@ -63,11 +63,11 @@
       <div class="rail">
         <div class="eyebrow-bar">
           <span class="eyebrow-bar__left hud-label" data-i18n="eye.gribx">01 / GRIBX</span>
-          <span class="eyebrow-bar__right hud-label" data-i18n="eye.gribxMeta">PURE RUST · GRIB1 &amp; GRIB2 · V0.6.1</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.gribxMeta">PURE RUST · GRIB1 &amp; GRIB2 · V0.6.2</span>
         </div>
 
         <div class="section-body section-body--hero">
-          <img class="hero-emblem" src="assets/gribx-logo.svg?v=0.6.1" alt="GribX emblem" width="128" height="128" />
+          <img class="hero-emblem" src="assets/gribx-logo.svg?v=0.6.2" alt="GribX emblem" width="128" height="128" />
 
           <div class="hero-tag">
             <span class="hero-tag__name">Grib<span class="hero-tag__accent">X</span></span>
@@ -78,7 +78,7 @@
           </h1>
 
           <p class="hero-sub" data-i18n="hero.sub">
-            Read GRIB1, GRIB2, and .zip/.tar/.gz/.zst archives directly into NumPy, xarray (+ optional CF-1.8 CRS), and Arrow, or stream datasets back with GribWriter and gribx.to_grib—with zero C library installs and zero .idx files.
+            Read GRIB1, GRIB2, and .zip/.tar/.gz/.zst archives directly into NumPy, xarray (+ optional CF-1.8 CRS), and Arrow, stream datasets back with GribWriter and gribx.to_grib, and size jobs safely with a dynamic OS/cgroup/HPC resource planner and FullPos budget interoperability—with zero C library installs and zero .idx files.
           </p>
 
           <div class="hero-actions">
@@ -95,10 +95,10 @@
               <span class="hud-label promo-stage__meta" data-i18n="hero.reelMeta">26.25 S · SOUND ON VIA CONTROLS</span>
             </div>
             <video class="promo-video" controls autoplay muted loop playsinline preload="metadata">
-              <source src="assets/gribx-promo.mp4?v=0.6.1" type="video/mp4" />
+              <source src="assets/gribx-promo.mp4?v=0.6.2" type="video/mp4" />
             </video>
             <figcaption class="promo-stage__cap" data-i18n="hero.reelCap">
-              Zero C libraries, streaming GribWriter &amp; multi-message template cloning, opt-in SQLite GribCatalog, transparent .zip/.tar/.gz/.zst archives, CF-1.8 CRS injection, Linux MADV_WILLNEED prefetch, and 38.3× faster decoding.
+              Zero C libraries, dynamic OS/cgroup/HPC resource planner &amp; FullPos budget interoperability, streaming GribWriter &amp; multi-message template cloning, opt-in SQLite GribCatalog, transparent .zip/.tar/.gz/.zst archives, CF-1.8 CRS injection, Linux MADV_WILLNEED prefetch, and 38.3× faster decoding.
             </figcaption>
           </figure>
         </div>
@@ -141,8 +141,8 @@
             </article>
             <article class="hairline-cell">
               <span class="cell-num hud-label">04</span>
-              <h3 class="cell-title" data-i18n="hl.c4Title">Low Peak Memory &amp; Catalog</h3>
-              <p class="cell-desc" data-i18n="hl.c4Desc">Streams multi-GiB batches into preallocated NumPy, MaskedArray, and Arrow buffers, plus opt-in SQLite GribCatalog SQL predicate pushdown.</p>
+              <h3 class="cell-title" data-i18n="hl.c4Title">Dynamic Resource Planner &amp; Catalog</h3>
+              <p class="cell-desc" data-i18n="hl.c4Desc">Probes OS/cgroup/HPC limits (probe_system_memory), plans u128 I/O &amp; worker budgets (resource_budget with duck-typed FullPos plans, chunks=&quot;plan&quot;, configurable RAM ceilings, opt-in HostLease), streams low-RSS wavefronts into NumPy/Arrow, and pushes SQL predicates to SQLite GribCatalog.</p>
             </article>
             <article class="hairline-cell">
               <span class="cell-num hud-label">05</span>
@@ -257,7 +257,7 @@
                 <button type="button" class="code-tab hud-label is-active" role="tab" aria-selected="true" data-tab="read" data-i18n="tab.read">xarray Read</button>
                 <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="multigrid" data-i18n="tab.multigrid">Multi-Grid</button>
                 <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="write" data-i18n="tab.write">Write GRIB2</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="batch" data-i18n="tab.batch">Batch &amp; Recovery</button>
+                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="batch" data-i18n="tab.batch">Planner, Batch &amp; CLI</button>
               </div>
               <button type="button" id="copy-code-btn" class="copy-btn hud-label" data-i18n="btn.copy">COPY</button>
             </div>
@@ -444,6 +444,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=0.6.1"></script>
+  <script src="app.js?v=0.6.2"></script>
 </body>
 </html>
