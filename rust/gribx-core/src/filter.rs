@@ -39,8 +39,6 @@ use crate::progress::{ProgressMode, ProgressReporter, WriteProgress};
 
 /// Default per-worker reusable I/O buffer size (1 MiB) for pass-through `pread` writing.
 const PASSTHROUGH_BUF_BYTES: usize = 1024 * 1024;
-/// Default maximum number of Rayon worker threads.
-const MAX_DEFAULT_WORKERS: usize = 16;
 /// BufWriter capacity per destination file (256 KiB).
 const WRITER_BUF_BYTES: usize = 256 * 1024;
 /// Prefetch window per message header scan (covers Section 0 + Sections 1..5 in 1 pread).
@@ -4472,7 +4470,7 @@ pub fn repack_grib_files_with_progress(
 
 #[inline]
 fn effective_workers(workers: Option<usize>) -> usize {
-    crate::planner::effective_workers(workers).min(MAX_DEFAULT_WORKERS)
+    crate::planner::effective_workers(workers)
 }
 
 #[cfg(unix)]

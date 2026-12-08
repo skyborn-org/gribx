@@ -239,6 +239,8 @@ fn plan_decode_waves(
         false,
         None,
         None,
+        scoped_wf,
+        None,
     );
 
     let (avail_bytes, budget_bytes, eff_workers, eff_threads, mut wave_rows) = match plan {
@@ -306,6 +308,7 @@ fn adjust_next_decode_wave(plan: &mut DecodeWavePlan, baseline_rss: u64, remaini
         Some(plan.num_workers),
         plan.shared_mmap_bytes,
         plan.extra_private_bytes,
+        None,
     ) {
         plan.wave_rows = adj.next_wave_rows.clamp(1, remaining.max(1));
     }

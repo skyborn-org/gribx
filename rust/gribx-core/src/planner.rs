@@ -58,6 +58,8 @@ pub struct SystemMemoryInfo {
     pub physical_cpus: usize,
     /// Number of online NUMA nodes (`>= 1`).
     pub numa_nodes: usize,
+    /// Compressed memory footprint in bytes (macOS VM compressor when available).
+    pub compressed_bytes: Option<u64>,
     /// Identifier of the primary binding memory probe source.
     pub probe_source: String,
 }
@@ -80,6 +82,7 @@ pub struct IoBudgetPlan {
     pub logical_cpus: usize,
     pub physical_cpus: usize,
     pub numa_nodes: usize,
+    pub numa_aligned: bool,
     pub num_workers: usize,
     pub rayon_threads_per_worker: usize,
     pub per_worker_budget_bytes: u128,
@@ -106,6 +109,7 @@ pub struct WorkerPoolPlan {
     pub logical_cpus: usize,
     pub physical_cpus: usize,
     pub numa_nodes: usize,
+    pub numa_aligned: bool,
     pub num_workers: usize,
     pub rayon_threads_per_worker: usize,
     pub per_worker_budget_bytes: u128,
@@ -140,6 +144,8 @@ pub struct ActiveResourceBudget {
     pub wavefront_bytes: Option<usize>,
     pub shared_mmap_bytes: u64,
     pub extra_private_bytes: u64,
+    pub low_ram_ceiling_bytes: Option<u64>,
+    pub max_wavefront_bytes: Option<usize>,
 }
 
 static ACTIVE_SCOPED_BUDGET_DEPTH: AtomicUsize = AtomicUsize::new(0);
@@ -259,14 +265,53 @@ pub fn resolve_cooperative_leases(explicit: Option<bool>) -> bool {
     parse_bool_env(env_val.as_deref()).unwrap_or(false)
 }
 
-/// Parse Slurm/HPC CPU count strings including `"16"`, `"16(x2)"`, and `"4,4"`.
-pub fn parse_hpc_cpu_count(raw: Option<&str>) -> Option<usize> {
-    let s = raw?.trim();
+/// Parse Slurm CPU allocation string (e.g. `"16"`, `"16(x2)"`, `"16(x2),8"`, `"4,4"`)
+/// for a given `node_id` (from `SLURM_NODEID`, defaulting to `0`).
+pub fn parse_slurm_cpu_count(raw: &str, node_id: usize) -> Option<usize> {
+    let s = raw.trim();
     if s.is_empty() {
         return None;
     }
-    let head = s.split(['(', ',', ' ']).next().unwrap_or(s).trim();
-    head.parse::<usize>().ok().filter(|&n| n > 0)
+    let mut expanded: Vec<usize> = Vec::new();
+    for tok in s.split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(open_idx) = t.find("(x") {
+            let count_str = t[..open_idx].trim();
+            let rest = t[open_idx + 2..].trim();
+            let repeat_str = rest.strip_suffix(')')?;
+            let count = count_str.parse::<usize>().ok()?;
+            let repeat = repeat_str.trim().parse::<usize>().ok()?;
+            if count == 0 || repeat == 0 {
+                return None;
+            }
+            for _ in 0..repeat.min(1024) {
+                expanded.push(count);
+            }
+        } else {
+            let count = t.parse::<usize>().ok()?;
+            if count == 0 {
+                return None;
+            }
+            expanded.push(count);
+        }
+    }
+    if expanded.is_empty() {
+        None
+    } else {
+        expanded
+            .get(node_id)
+            .copied()
+            .or_else(|| expanded.first().copied())
+    }
+}
+
+/// Parse Slurm/HPC CPU count strings including `"16"`, `"16(x2)"`, and `"4,4"`.
+pub fn parse_hpc_cpu_count(raw: Option<&str>) -> Option<usize> {
+    let s = raw?.trim();
+    parse_slurm_cpu_count(s, 0)
 }
 
 /// Parse LSF `LSB_MCPU_HOSTS` (`"hostA 8 hostB 8"`), preferring `local_host` if provided.
@@ -315,22 +360,30 @@ pub fn parse_parallelism(
 }
 
 /// Determine host/scheduler CPU allocation excluding per-process `RAYON_NUM_THREADS`.
-pub fn allocation_parallelism(
+#[allow(clippy::too_many_arguments)]
+pub fn allocation_parallelism_with_node(
     slurm_cpus_per_task: Option<&str>,
     slurm_cpus_on_node: Option<&str>,
+    slurm_nodeid: Option<&str>,
     pbs_ncpus: Option<&str>,
     lsf_nproc: Option<&str>,
     lsf_mcpu_hosts: Option<&str>,
     sge_nslots: Option<&str>,
     hw_cpus: usize,
 ) -> usize {
-    for raw in [slurm_cpus_per_task, slurm_cpus_on_node, pbs_ncpus]
+    let node_id = slurm_nodeid
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    for raw in [slurm_cpus_per_task, slurm_cpus_on_node]
         .into_iter()
         .flatten()
     {
-        if let Some(n) = parse_hpc_cpu_count(Some(raw)) {
+        if let Some(n) = parse_slurm_cpu_count(raw, node_id) {
             return n;
         }
+    }
+    if let Some(n) = parse_hpc_cpu_count(pbs_ncpus) {
+        return n;
     }
     let local_host = std::env::var("HOSTNAME").ok();
     if let Some(n) = parse_lsf_mcpu_hosts(lsf_mcpu_hosts, local_host.as_deref()) {
@@ -344,6 +397,28 @@ pub fn allocation_parallelism(
     hw_cpus.max(1)
 }
 
+/// Determine host/scheduler CPU allocation excluding per-process `RAYON_NUM_THREADS`.
+pub fn allocation_parallelism(
+    slurm_cpus_per_task: Option<&str>,
+    slurm_cpus_on_node: Option<&str>,
+    pbs_ncpus: Option<&str>,
+    lsf_nproc: Option<&str>,
+    lsf_mcpu_hosts: Option<&str>,
+    sge_nslots: Option<&str>,
+    hw_cpus: usize,
+) -> usize {
+    allocation_parallelism_with_node(
+        slurm_cpus_per_task,
+        slurm_cpus_on_node,
+        None,
+        pbs_ncpus,
+        lsf_nproc,
+        lsf_mcpu_hosts,
+        sge_nslots,
+        hw_cpus,
+    )
+}
+
 /// Probe host or batch-scheduler CPU allocation excluding `RAYON_NUM_THREADS`.
 pub fn probe_allocation_parallelism() -> usize {
     let hw = std::thread::available_parallelism()
@@ -351,13 +426,15 @@ pub fn probe_allocation_parallelism() -> usize {
         .unwrap_or(1);
     let slurm_task = std::env::var("SLURM_CPUS_PER_TASK").ok();
     let slurm_node = std::env::var("SLURM_CPUS_ON_NODE").ok();
+    let slurm_nodeid = std::env::var("SLURM_NODEID").ok();
     let pbs_env = std::env::var("PBS_NCPUS").ok();
     let lsf_nproc = std::env::var("LSB_DJOB_NUMPROC").ok();
     let lsf_mcpu = std::env::var("LSB_MCPU_HOSTS").ok();
     let sge_nslots = std::env::var("NSLOTS").ok();
-    allocation_parallelism(
+    allocation_parallelism_with_node(
         slurm_task.as_deref(),
         slurm_node.as_deref(),
+        slurm_nodeid.as_deref(),
         pbs_env.as_deref(),
         lsf_nproc.as_deref(),
         lsf_mcpu.as_deref(),
@@ -506,36 +583,179 @@ pub fn run_with_scoped_threads<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     run_with_thread_cap(scoped_thread_cap(), f)
 }
 
+/// Resolve auto default worker thread cap (`GRIBX_MAX_DEFAULT_WORKERS` -> `SKYBORN_MAX_DEFAULT_WORKERS` -> 16; `0` = uncapped).
+pub fn resolve_max_default_workers_from_env(
+    gribx_env: Option<&str>,
+    skyborn_env: Option<&str>,
+) -> Option<usize> {
+    for raw in [gribx_env, skyborn_env].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(n) = trimmed.parse::<usize>() {
+                return if n == 0 { None } else { Some(n) };
+            }
+        }
+    }
+    Some(DEFAULT_MAX_DEFAULT_WORKERS)
+}
+
+/// Resolve max wavefront cap (`None` means uncapped up to effective budget).
+pub fn resolve_max_wavefront_bytes_from_env(
+    explicit: Option<usize>,
+    scoped_max_wf: Option<usize>,
+    gribx_env: Option<&str>,
+    skyborn_env: Option<&str>,
+) -> Option<usize> {
+    if let Some(v) = explicit {
+        return if v == 0 { None } else { Some(v) };
+    }
+    if let Some(v) = scoped_max_wf {
+        return if v == 0 { None } else { Some(v) };
+    }
+    for raw in [gribx_env, skyborn_env].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "0" {
+            return None;
+        }
+        if let Some(bytes) = parse_memory_size_string(trimmed, 1) {
+            return Some(bytes.min(usize::MAX as u64).max(1) as usize);
+        }
+    }
+    Some(DEFAULT_WAVEFRONT_CAP_BYTES)
+}
+
+/// Resolve low-RAM single-worker ceiling (`None` disables clamping when `0` is configured).
+pub fn resolve_low_ram_ceiling_from_env(
+    explicit: Option<u64>,
+    scoped: Option<u64>,
+    gribx_env: Option<&str>,
+    skyborn_env: Option<&str>,
+    fullpos_env: Option<&str>,
+) -> Option<u64> {
+    if let Some(v) = explicit {
+        return if v == 0 { None } else { Some(v) };
+    }
+    if let Some(v) = scoped {
+        return if v == 0 { None } else { Some(v) };
+    }
+    for raw in [gribx_env, skyborn_env, fullpos_env].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "0" {
+            return None;
+        }
+        if let Some(bytes) = parse_memory_size_string(trimmed, 1) {
+            return Some(bytes);
+        }
+    }
+    Some(LOW_RAM_SINGLE_WORKER_CEILING)
+}
+
+fn resolve_worker_min_budget_from_env(
+    explicit: Option<u64>,
+    per_task_bytes: u64,
+    safe_pool: u128,
+    gribx_env: Option<&str>,
+    skyborn_env: Option<&str>,
+) -> Result<u128> {
+    if let Some(v) = explicit {
+        if v == 0 {
+            return Err(PlannerError::InvalidArgument(
+                "min_worker_budget_bytes must be positive".to_string(),
+            ));
+        }
+        return Ok(v as u128);
+    }
+    for raw in [gribx_env, skyborn_env].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(bytes) = parse_memory_size_string(trimmed, 1) {
+            return Ok((bytes as u128).max(per_task_bytes as u128).max(1));
+        }
+    }
+    if per_task_bytes > 0 {
+        Ok(per_task_bytes as u128)
+    } else {
+        Ok(DEFAULT_WORKER_MIN_BUDGET.min(safe_pool))
+    }
+}
+
+/// Deterministic helper for `effective_workers` supporting injected env overrides.
+pub fn effective_workers_with_env(
+    explicit: Option<usize>,
+    scoped_cap: Option<usize>,
+    rayon_threads_env: Option<&str>,
+    gribx_max_default_env: Option<&str>,
+    skyborn_max_default_env: Option<&str>,
+    alloc_cpus: usize,
+    num_workers: usize,
+) -> usize {
+    if let Some(w) = explicit {
+        return w.max(1);
+    }
+    if let Some(cap) = scoped_cap {
+        return cap.max(1);
+    }
+    if let Some(n) = parse_positive_usize_opt(rayon_threads_env) {
+        return n.max(1);
+    }
+    let raw = (alloc_cpus.max(1) / num_workers.max(1)).max(1);
+    match resolve_max_default_workers_from_env(gribx_max_default_env, skyborn_max_default_env) {
+        Some(cap) => raw.min(cap).max(1),
+        None => raw,
+    }
+}
+
 /// Resolve effective Rayon worker thread count honoring explicit `workers`, active scoped budget,
 /// `RAYON_NUM_THREADS`, scheduler allocation, and `num_workers` partitioning.
 pub fn effective_workers(explicit: Option<usize>) -> usize {
     if let Some(w) = explicit {
         return w.max(1);
     }
-    if let Some(cap) = scoped_thread_cap() {
-        return cap.clamp(1, DEFAULT_MAX_DEFAULT_WORKERS);
-    }
-    if let Ok(raw) = std::env::var("RAYON_NUM_THREADS") {
-        if let Some(n) = parse_hpc_cpu_count(Some(&raw)) {
-            return n.clamp(1, DEFAULT_MAX_DEFAULT_WORKERS);
-        }
-    }
+    let scoped_cap = scoped_thread_cap();
+    let rayon_env = std::env::var("RAYON_NUM_THREADS").ok();
+    let gribx_max_def = std::env::var("GRIBX_MAX_DEFAULT_WORKERS").ok();
+    let skyborn_max_def = std::env::var("SKYBORN_MAX_DEFAULT_WORKERS").ok();
     let alloc = probe_allocation_parallelism();
     let workers = resolve_num_workers(None).unwrap_or(1);
-    (alloc / workers.max(1)).clamp(1, DEFAULT_MAX_DEFAULT_WORKERS)
+    effective_workers_with_env(
+        None,
+        scoped_cap,
+        rayon_env.as_deref(),
+        gribx_max_def.as_deref(),
+        skyborn_max_def.as_deref(),
+        alloc,
+        workers,
+    )
 }
 
 /// Resolve effective write wavefront byte cap honoring explicit `> 0`, active scoped budget,
-/// and live host/cgroup pressure (never exceeding `DEFAULT_WAVEFRONT_CAP_BYTES` under pressure).
+/// `GRIBX_MAX_WAVEFRONT_BYTES` / `SKYBORN_MAX_WAVEFRONT_BYTES`, and live host/cgroup pressure.
 pub fn effective_write_wavefront_bytes(explicit: usize) -> usize {
     if explicit > 0 {
         return explicit;
     }
-    if let Some(wf) = with_current_scoped_budget(|opt| {
-        let b = opt?;
+    let gribx_wf_env = std::env::var("GRIBX_MAX_WAVEFRONT_BYTES").ok();
+    let skyborn_wf_env = std::env::var("SKYBORN_MAX_WAVEFRONT_BYTES").ok();
+    enum ScopedWfChoice {
+        Explicit(usize),
+        Derived(usize),
+        None,
+    }
+    let scoped_choice = with_current_scoped_budget(|opt| {
+        let Some(b) = opt else {
+            return ScopedWfChoice::None;
+        };
         if let Some(explicit_wf) = b.wavefront_bytes {
             if explicit_wf > 0 {
-                return Some(explicit_wf.min(DEFAULT_WAVEFRONT_CAP_BYTES));
+                return ScopedWfChoice::Explicit(explicit_wf);
             }
         }
         if let Some(max_mem) = b.max_mem_bytes {
@@ -544,15 +764,40 @@ pub fn effective_write_wavefront_bytes(explicit: usize) -> usize {
             let eff = per_worker
                 .saturating_sub(b.extra_private_bytes as u128)
                 .max(64 * 1024);
-            return Some((eff / 2).clamp(64 * 1024, DEFAULT_WAVEFRONT_CAP_BYTES as u128) as usize);
+            let raw = (eff / 2).clamp(64 * 1024, usize::MAX as u128) as usize;
+            let cap_opt = resolve_max_wavefront_bytes_from_env(
+                None,
+                b.max_wavefront_bytes,
+                gribx_wf_env.as_deref(),
+                skyborn_wf_env.as_deref(),
+            );
+            return ScopedWfChoice::Derived(match cap_opt {
+                Some(cap) => raw.min(cap).max(64 * 1024),
+                None => raw,
+            });
         }
-        None
-    }) {
-        return wf;
+        ScopedWfChoice::None
+    });
+
+    match scoped_choice {
+        ScopedWfChoice::Explicit(wf) | ScopedWfChoice::Derived(wf) => return wf,
+        ScopedWfChoice::None => {}
     }
+
+    let scoped_max_wf = with_current_scoped_budget(|opt| opt.and_then(|b| b.max_wavefront_bytes));
+    let cap_opt = resolve_max_wavefront_bytes_from_env(
+        None,
+        scoped_max_wf,
+        gribx_wf_env.as_deref(),
+        skyborn_wf_env.as_deref(),
+    );
     let mem = probe_system_memory();
     let safe = (mem.available_bytes as u128 / 4).max(1024 * 1024);
-    safe.min(DEFAULT_WAVEFRONT_CAP_BYTES as u128) as usize
+    let capped = match cap_opt {
+        Some(cap) => safe.min(cap as u128),
+        None => safe.min(mem.available_bytes.max(1024 * 1024) as u128),
+    };
+    capped.min(usize::MAX as u128) as usize
 }
 
 /// Parse `/proc/meminfo` text into `(total_bytes, available_bytes)`.
@@ -751,14 +996,39 @@ pub fn parse_memory_size_string(raw: &str, default_unit_bytes: u128) -> Option<u
     Some(bytes_f.min(u64::MAX as f64) as u64)
 }
 
+/// Parse LSF memory limit (`LSB_MAX_MEM_RUSAGE`) honoring `LSF_UNIT_FOR_LIMITS`
+/// (`B`/`KB`/`MB`/`GB`/`TB`; LSF defaults to KiB when a bare integer is given).
+pub fn parse_lsf_memory_limit(raw: &str, unit_for_limits: Option<&str>) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.chars().any(|c| c.is_ascii_alphabetic()) {
+        return parse_memory_size_string(s, 1);
+    }
+    let default_mult: u128 = match unit_for_limits
+        .map(|u| u.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("b") => 1,
+        Some("m") | Some("mb") | Some("mib") => MIB as u128,
+        Some("g") | Some("gb") | Some("gib") => GIB as u128,
+        Some("t") | Some("tb") | Some("tib") => (GIB as u128) * 1024,
+        _ => 1024,
+    };
+    parse_memory_size_string(s, default_mult)
+}
+
 /// Resolve HPC batch scheduler memory limits across Slurm, PBS, LSF, and SGE.
 #[allow(clippy::too_many_arguments)]
 pub fn parse_hpc_memory_limit_full(
     slurm_mem_per_node: Option<&str>,
     slurm_mem_per_cpu: Option<&str>,
     slurm_cpus: Option<&str>,
+    slurm_nodeid: Option<&str>,
     pbs_vmem: Option<&str>,
     lsf_max_mem_rusage: Option<&str>,
+    lsf_unit_for_limits: Option<&str>,
     sge_h_vmem: Option<&str>,
     logical_cpus: usize,
 ) -> Option<(u64, &'static str)> {
@@ -769,6 +1039,9 @@ pub fn parse_hpc_memory_limit_full(
             _ => (val, src),
         });
     };
+    let node_id = slurm_nodeid
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
 
     if let Some(raw) = slurm_mem_per_node {
         if let Some(bytes) = parse_memory_size_string(raw, MIB as u128) {
@@ -778,7 +1051,8 @@ pub fn parse_hpc_memory_limit_full(
 
     if let Some(raw) = slurm_mem_per_cpu {
         if let Some(per_cpu) = parse_memory_size_string(raw, MIB as u128) {
-            let cpus = parse_hpc_cpu_count(slurm_cpus)
+            let cpus = slurm_cpus
+                .and_then(|s| parse_slurm_cpu_count(s, node_id))
                 .map(|c| c as u64)
                 .unwrap_or(logical_cpus.max(1) as u64);
             update_best(&mut best, per_cpu.saturating_mul(cpus), "linux_slurm");
@@ -792,7 +1066,7 @@ pub fn parse_hpc_memory_limit_full(
     }
 
     if let Some(raw) = lsf_max_mem_rusage {
-        if let Some(bytes) = parse_memory_size_string(raw, 1024) {
+        if let Some(bytes) = parse_lsf_memory_limit(raw, lsf_unit_for_limits) {
             update_best(&mut best, bytes, "linux_lsf");
         }
     }
@@ -1016,17 +1290,21 @@ fn probe_system_memory_impl() -> SystemMemoryInfo {
     let slurm_cpus = std::env::var("SLURM_CPUS_PER_TASK")
         .ok()
         .or_else(|| std::env::var("SLURM_CPUS_ON_NODE").ok());
+    let slurm_nodeid = std::env::var("SLURM_NODEID").ok();
     let pbs_vmem = std::env::var("PBS_VMEM")
         .ok()
         .or_else(|| std::env::var("PBS_RESC_MEM").ok());
     let lsf_mem = std::env::var("LSB_MAX_MEM_RUSAGE").ok();
+    let lsf_unit = std::env::var("LSF_UNIT_FOR_LIMITS").ok();
     let sge_vmem = std::env::var("SGE_HGR_h_vmem").ok();
     let sched = parse_hpc_memory_limit_full(
         slurm_node.as_deref(),
         slurm_cpu.as_deref(),
         slurm_cpus.as_deref(),
+        slurm_nodeid.as_deref(),
         pbs_vmem.as_deref(),
         lsf_mem.as_deref(),
+        lsf_unit.as_deref(),
         sge_vmem.as_deref(),
         logical_cpus,
     );
@@ -1074,6 +1352,7 @@ fn probe_system_memory_impl() -> SystemMemoryInfo {
         allocation_cpus,
         physical_cpus,
         numa_nodes,
+        compressed_bytes: None,
         probe_source,
     }
 }
@@ -1243,19 +1522,31 @@ mod macos_probe {
             ) == 0
         };
 
-        let available_bytes = if vm_ok {
+        let (available_bytes, compressed_bytes) = if vm_ok {
             let ps = page_size as u64;
             let free_inactive_purgeable = (vm_stat.free_count as u64)
                 .saturating_add(vm_stat.inactive_count as u64)
                 .saturating_add(vm_stat.purgeable_count as u64);
+            let comp_bytes = (vm_stat.compressor_page_count as u64).saturating_mul(ps);
             let wired_and_compressed = (vm_stat.wire_count as u64)
-                .saturating_add(vm_stat.compressor_page_count as u64)
-                .saturating_mul(ps);
+                .saturating_mul(ps)
+                .saturating_add(comp_bytes);
             let swap_safe_ceiling = total_bytes.saturating_sub(wired_and_compressed);
-            free_inactive_purgeable
+            let raw_avail = free_inactive_purgeable
                 .saturating_mul(ps)
                 .min(swap_safe_ceiling)
-                .min(total_bytes)
+                .min(total_bytes);
+            let effective = if comp_bytes == 0 || raw_avail == 0 {
+                raw_avail
+            } else {
+                let discount = if comp_bytes >= total_bytes / 4 {
+                    comp_bytes
+                } else {
+                    comp_bytes / 2
+                };
+                raw_avail.saturating_sub(discount)
+            };
+            (effective.min(total_bytes), comp_bytes)
         } else {
             return fallback_memory_info(logical_cpus, allocation_cpus);
         };
@@ -1273,6 +1564,7 @@ mod macos_probe {
             allocation_cpus,
             physical_cpus,
             numa_nodes: 1,
+            compressed_bytes: Some(compressed_bytes),
             probe_source: "macos_mach_vm".to_string(),
         }
     }
@@ -1468,6 +1760,7 @@ mod windows_probe {
             allocation_cpus,
             physical_cpus: allocation_cpus.max(1),
             numa_nodes,
+            compressed_bytes: None,
             probe_source,
         }
     }
@@ -1487,6 +1780,7 @@ fn fallback_memory_info(logical_cpus: usize, allocation_cpus: usize) -> SystemMe
         allocation_cpus: alloc,
         physical_cpus: alloc,
         numa_nodes: 1,
+        compressed_bytes: None,
         probe_source: "fallback_conservative".to_string(),
     }
 }
@@ -1889,6 +2183,8 @@ pub fn plan_io_budget(
     max_chunk_bytes: u64,
     prefer_physical_cores: bool,
     use_cooperative_leases: Option<bool>,
+    low_ram_ceiling_bytes: Option<u64>,
+    max_wavefront_bytes: Option<usize>,
     mem_info_override: Option<&SystemMemoryInfo>,
 ) -> Result<IoBudgetPlan> {
     let gribx_w = std::env::var("GRIBX_NUM_WORKERS").ok();
@@ -1897,6 +2193,16 @@ pub fn plan_io_budget(
     let max_mem_env = std::env::var("GRIBX_MAX_MEM_BYTES").ok();
     let rayon_env = std::env::var("RAYON_NUM_THREADS").ok();
     let coop_env = first_nonempty_env(&["GRIBX_COOPERATIVE_LEASES", "SKYBORN_COOPERATIVE_LEASES"]);
+    let gribx_ceil_env = std::env::var("GRIBX_LOW_RAM_CEILING_BYTES").ok();
+    let skyborn_ceil_env = std::env::var("SKYBORN_LOW_RAM_CEILING_BYTES").ok();
+    let fullpos_ceil_env = std::env::var("FULLPOS_LOW_RAM_CEILING_BYTES").ok();
+    let gribx_wf_env = std::env::var("GRIBX_MAX_WAVEFRONT_BYTES").ok();
+    let skyborn_wf_env = std::env::var("SKYBORN_MAX_WAVEFRONT_BYTES").ok();
+
+    let (scoped_ceil, scoped_max_wf) = with_current_scoped_budget(|opt| match opt {
+        Some(b) => (b.low_ram_ceiling_bytes, b.max_wavefront_bytes),
+        None => (None, None),
+    });
 
     let leased_host_bytes = if use_cooperative_leases
         .or_else(|| parse_bool_env(coop_env.as_deref()))
@@ -1920,12 +2226,19 @@ pub fn plan_io_budget(
         max_chunk_bytes,
         prefer_physical_cores,
         leased_host_bytes,
+        low_ram_ceiling_bytes.or(scoped_ceil),
+        max_wavefront_bytes.or(scoped_max_wf),
         mem_info_override,
         gribx_w.as_deref(),
         skyborn_w.as_deref(),
         fullpos_w.as_deref(),
         max_mem_env.as_deref(),
         rayon_env.as_deref(),
+        gribx_ceil_env.as_deref(),
+        skyborn_ceil_env.as_deref(),
+        fullpos_ceil_env.as_deref(),
+        gribx_wf_env.as_deref(),
+        skyborn_wf_env.as_deref(),
     )
 }
 
@@ -1944,12 +2257,19 @@ pub fn plan_io_budget_with_env(
     max_chunk_bytes: u64,
     prefer_physical_cores: bool,
     leased_host_bytes: u64,
+    low_ram_ceiling_bytes: Option<u64>,
+    max_wavefront_bytes: Option<usize>,
     mem_info_override: Option<&SystemMemoryInfo>,
     gribx_workers_env: Option<&str>,
     skyborn_workers_env: Option<&str>,
     fullpos_workers_env: Option<&str>,
     gribx_max_mem_env: Option<&str>,
     rayon_threads_env: Option<&str>,
+    gribx_ceil_env: Option<&str>,
+    skyborn_ceil_env: Option<&str>,
+    fullpos_ceil_env: Option<&str>,
+    gribx_wf_env: Option<&str>,
+    skyborn_wf_env: Option<&str>,
 ) -> Result<IoBudgetPlan> {
     if itemsize == 0 {
         return Err(PlannerError::InvalidArgument(
@@ -2041,21 +2361,40 @@ pub fn plan_io_budget_with_env(
             ));
         }
     }
+    let numa_nodes = mem.numa_nodes.max(1);
+    let cpus_per_numa = (alloc_cpus / numa_nodes).max(1);
     let rayon_threads_per_worker = if oversubscribed {
         recommended_threads
     } else {
         requested_threads.max(1)
+    };
+    let numa_aligned = if numa_nodes <= 1 {
+        true
+    } else {
+        (eff_workers >= numa_nodes
+            && eff_workers % numa_nodes == 0
+            && rayon_threads_per_worker <= cpus_per_numa)
+            || (eff_workers == 1 && rayon_threads_per_worker <= cpus_per_numa)
     };
 
     let eff_total = match eff_explicit_max {
         Some(b) => (mem.total_bytes as u128).min(b.max(1)),
         None => mem.total_bytes as u128,
     };
-    let low_ram_clamped = eff_total <= LOW_RAM_SINGLE_WORKER_CEILING as u128;
+    let eff_ceiling = resolve_low_ram_ceiling_from_env(
+        low_ram_ceiling_bytes,
+        None,
+        gribx_ceil_env,
+        skyborn_ceil_env,
+        fullpos_ceil_env,
+    );
+    let low_ram_clamped = eff_ceiling.is_some_and(|c| eff_total <= c as u128);
     if low_ram_clamped && eff_workers > 1 {
+        let ceil_gib = eff_ceiling.unwrap_or(LOW_RAM_SINGLE_WORKER_CEILING) as f64 / (GIB as f64);
         warnings.push(format!(
-            "Low-RAM environment ({:.1} GiB <= 32 GiB): multi-worker pool ({eff_workers} workers) risks RSS duplication and swap; prefer num_workers=1 with Rayon intra-process parallelism.",
-            (eff_total as f64) / (GIB as f64)
+            "Low-RAM environment ({:.1} GiB <= {:.1} GiB): multi-worker pool ({eff_workers} workers) risks RSS duplication and swap; prefer num_workers=1 with Rayon intra-process parallelism.",
+            (eff_total as f64) / (GIB as f64),
+            ceil_gib
         ));
     }
 
@@ -2063,12 +2402,23 @@ pub fn plan_io_budget_with_env(
     let per_msg_compressed = compressed_bytes_per_message as u128;
     let per_msg_total = per_msg_decoded.saturating_add(per_msg_compressed).max(1);
 
+    let wf_cap_opt = resolve_max_wavefront_bytes_from_env(
+        max_wavefront_bytes,
+        None,
+        gribx_wf_env,
+        skyborn_wf_env,
+    );
+    let eff_wf_cap_128 = wf_cap_opt
+        .map(|c| c as u128)
+        .unwrap_or_else(|| budget_bytes.max(1))
+        .min(usize::MAX as u128)
+        .max(1);
     let pareto_cap = (rayon_threads_per_worker.max(1) as u128)
         .saturating_mul(8 * MIB_128)
-        .clamp(16 * MIB_128, DEFAULT_WAVEFRONT_CAP_BYTES as u128);
+        .clamp((16 * MIB_128).min(eff_wf_cap_128), eff_wf_cap_128);
     let wavefront_cap = (budget_bytes / 2)
         .max(1)
-        .min(DEFAULT_WAVEFRONT_CAP_BYTES as u128)
+        .min(eff_wf_cap_128)
         .min(budget_bytes.max(1));
     let wavefront_bytes = wavefront_cap.clamp(1, usize::MAX as u128) as usize;
 
@@ -2102,7 +2452,8 @@ pub fn plan_io_budget_with_env(
         process_rss_bytes: mem.process_rss_bytes,
         logical_cpus: mem.logical_cpus,
         physical_cpus: mem.physical_cpus,
-        numa_nodes: mem.numa_nodes,
+        numa_nodes,
+        numa_aligned,
         num_workers: eff_workers,
         rayon_threads_per_worker,
         per_worker_budget_bytes,
@@ -2136,6 +2487,7 @@ pub fn plan_worker_pool(
     explicit_max_mem_bytes: Option<u128>,
     prefer_physical_cores: bool,
     use_cooperative_leases: Option<bool>,
+    low_ram_ceiling_bytes: Option<u64>,
     mem_info_override: Option<&SystemMemoryInfo>,
 ) -> Result<WorkerPoolPlan> {
     let gribx_w = std::env::var("GRIBX_NUM_WORKERS").ok();
@@ -2144,6 +2496,13 @@ pub fn plan_worker_pool(
     let max_mem_env = std::env::var("GRIBX_MAX_MEM_BYTES").ok();
     let rayon_env = std::env::var("RAYON_NUM_THREADS").ok();
     let coop_env = first_nonempty_env(&["GRIBX_COOPERATIVE_LEASES", "SKYBORN_COOPERATIVE_LEASES"]);
+    let gribx_ceil_env = std::env::var("GRIBX_LOW_RAM_CEILING_BYTES").ok();
+    let skyborn_ceil_env = std::env::var("SKYBORN_LOW_RAM_CEILING_BYTES").ok();
+    let fullpos_ceil_env = std::env::var("FULLPOS_LOW_RAM_CEILING_BYTES").ok();
+    let gribx_min_b_env = std::env::var("GRIBX_WORKER_MIN_BUDGET_BYTES").ok();
+    let skyborn_min_b_env = std::env::var("SKYBORN_WORKER_MIN_BUDGET_BYTES").ok();
+
+    let scoped_ceil = with_current_scoped_budget(|opt| opt.and_then(|b| b.low_ram_ceiling_bytes));
 
     let leased_host_bytes = if use_cooperative_leases
         .or_else(|| parse_bool_env(coop_env.as_deref()))
@@ -2166,12 +2525,18 @@ pub fn plan_worker_pool(
         explicit_max_mem_bytes,
         prefer_physical_cores,
         leased_host_bytes,
+        low_ram_ceiling_bytes.or(scoped_ceil),
         mem_info_override,
         gribx_w.as_deref(),
         skyborn_w.as_deref(),
         fullpos_w.as_deref(),
         max_mem_env.as_deref(),
         rayon_env.as_deref(),
+        gribx_ceil_env.as_deref(),
+        skyborn_ceil_env.as_deref(),
+        fullpos_ceil_env.as_deref(),
+        gribx_min_b_env.as_deref(),
+        skyborn_min_b_env.as_deref(),
     )
 }
 
@@ -2189,12 +2554,18 @@ pub fn plan_worker_pool_with_env(
     explicit_max_mem_bytes: Option<u128>,
     prefer_physical_cores: bool,
     leased_host_bytes: u64,
+    low_ram_ceiling_bytes: Option<u64>,
     mem_info_override: Option<&SystemMemoryInfo>,
     gribx_workers_env: Option<&str>,
     skyborn_workers_env: Option<&str>,
     fullpos_workers_env: Option<&str>,
     gribx_max_mem_env: Option<&str>,
     rayon_threads_env: Option<&str>,
+    gribx_ceil_env: Option<&str>,
+    skyborn_ceil_env: Option<&str>,
+    fullpos_ceil_env: Option<&str>,
+    gribx_min_budget_env: Option<&str>,
+    skyborn_min_budget_env: Option<&str>,
 ) -> Result<WorkerPoolPlan> {
     if task_count == Some(0) {
         return Err(PlannerError::InvalidArgument(
@@ -2269,15 +2640,13 @@ pub fn plan_worker_pool_with_env(
         mem.process_rss_bytes as u128
     };
     let extra_128 = extra_private_bytes as u128;
-    let min_budget_128: u128 = min_worker_budget_bytes
-        .map(|v| (v as u128).max(1))
-        .unwrap_or_else(|| {
-            if per_task_bytes > 0 {
-                per_task_bytes as u128
-            } else {
-                DEFAULT_WORKER_MIN_BUDGET.min(safe_pool)
-            }
-        });
+    let min_budget_128 = resolve_worker_min_budget_from_env(
+        min_worker_budget_bytes,
+        per_task_bytes,
+        safe_pool,
+        gribx_min_budget_env,
+        skyborn_min_budget_env,
+    )?;
 
     let footprint_per_worker = eff_base
         .saturating_add(extra_128)
@@ -2293,9 +2662,17 @@ pub fn plan_worker_pool_with_env(
         Some(b) => (mem.total_bytes as u128).min(b.max(1)),
         None => mem.total_bytes as u128,
     };
-    let is_low_ram = effective_total <= LOW_RAM_SINGLE_WORKER_CEILING as u128;
+    let eff_ceiling = resolve_low_ram_ceiling_from_env(
+        low_ram_ceiling_bytes,
+        None,
+        gribx_ceil_env,
+        skyborn_ceil_env,
+        fullpos_ceil_env,
+    );
+    let is_low_ram = eff_ceiling.is_some_and(|c| effective_total <= c as u128);
     let mut low_ram_clamped = false;
 
+    let numa_nodes = mem.numa_nodes.max(1);
     let cpu_cap = match threads_per_worker {
         Some(t) => (alloc_cpus / t.max(1)).max(1),
         None => alloc_cpus.max(1),
@@ -2317,14 +2694,27 @@ pub fn plan_worker_pool_with_env(
             || env_workers.is_some_and(|ew| ew > 1)
             || task_count.is_some_and(|tc| tc > 1)
         {
+            let ceil_gib =
+                eff_ceiling.unwrap_or(LOW_RAM_SINGLE_WORKER_CEILING) as f64 / (GIB as f64);
             warnings.push(format!(
-                "Low-RAM environment ({:.1} GiB <= 32 GiB): clamping num_workers=1 to avoid multi-process RSS duplication and swap; using Rayon intra-process parallelism.",
-                (effective_total as f64) / (GIB as f64)
+                "Low-RAM environment ({:.1} GiB <= {:.1} GiB): clamping num_workers=1 to avoid multi-process RSS duplication and swap; using Rayon intra-process parallelism.",
+                (effective_total as f64) / (GIB as f64),
+                ceil_gib
             ));
         }
         1usize
     } else if threads_per_worker.is_some() || max_workers.is_some() || env_workers.is_some() {
-        cap
+        if numa_nodes > 1
+            && env_workers.is_none()
+            && threads_per_worker.is_none()
+            && task_count.is_none()
+            && cap > numa_nodes
+            && !cap.is_multiple_of(numa_nodes)
+        {
+            ((cap / numa_nodes) * numa_nodes).max(numa_nodes)
+        } else {
+            cap
+        }
     } else {
         let target_threads = if alloc_cpus >= 16 {
             4
@@ -2333,10 +2723,20 @@ pub fn plan_worker_pool_with_env(
         } else {
             1
         };
-        (alloc_cpus / target_threads).max(1).min(cap)
+        let raw_auto = (alloc_cpus / target_threads).max(1).min(cap);
+        if numa_nodes > 1 && cap >= numa_nodes {
+            let aligned = ((raw_auto / numa_nodes) * numa_nodes).max(numa_nodes);
+            if aligned <= cap {
+                aligned
+            } else {
+                ((cap / numa_nodes) * numa_nodes).max(1)
+            }
+        } else {
+            raw_auto
+        }
     };
 
-    let waves = if let Some(tc) = task_count {
+    let mut waves = if let Some(tc) = task_count {
         if num_workers > 1 {
             let target_waves = ceil_div_u128(tc as u128, num_workers as u128) as usize;
             let balanced = ceil_div_u128(tc as u128, target_waves.max(1) as u128) as usize;
@@ -2354,7 +2754,30 @@ pub fn plan_worker_pool_with_env(
         None
     };
 
-    let max_threads_per_worker = (alloc_cpus / num_workers).max(1);
+    if numa_nodes > 1
+        && !is_low_ram
+        && env_workers.is_none()
+        && threads_per_worker.is_none()
+        && max_workers.is_none()
+        && num_workers > numa_nodes
+        && !num_workers.is_multiple_of(numa_nodes)
+    {
+        let snapped = ((num_workers / numa_nodes) * numa_nodes).max(numa_nodes);
+        if snapped < num_workers {
+            num_workers = snapped;
+            if let Some(tc) = task_count {
+                waves = Some(ceil_div_u128(tc as u128, num_workers as u128) as usize);
+            }
+        }
+    }
+
+    let cpus_per_numa = (alloc_cpus / numa_nodes).max(1);
+    let max_threads_per_worker =
+        if numa_nodes > 1 && num_workers >= numa_nodes && num_workers.is_multiple_of(numa_nodes) {
+            (alloc_cpus / num_workers).min(cpus_per_numa).max(1)
+        } else {
+            (alloc_cpus / num_workers).max(1)
+        };
     let mut oversubscribed = false;
     let rayon_threads_per_worker = match threads_per_worker {
         Some(req) => {
@@ -2370,6 +2793,15 @@ pub fn plan_worker_pool_with_env(
             }
         }
         None => max_threads_per_worker,
+    };
+
+    let numa_aligned = if numa_nodes <= 1 {
+        true
+    } else {
+        (num_workers >= numa_nodes
+            && num_workers.is_multiple_of(numa_nodes)
+            && rayon_threads_per_worker <= cpus_per_numa)
+            || (num_workers == 1 && rayon_threads_per_worker <= cpus_per_numa)
     };
 
     if let Some(env_r) = parse_positive_usize_opt(rayon_threads_env) {
@@ -2408,7 +2840,8 @@ pub fn plan_worker_pool_with_env(
         available_bytes: mem.available_bytes,
         logical_cpus: alloc_cpus,
         physical_cpus: mem.physical_cpus,
-        numa_nodes: mem.numa_nodes,
+        numa_nodes,
+        numa_aligned,
         num_workers,
         rayon_threads_per_worker,
         per_worker_budget_bytes,
@@ -2441,10 +2874,14 @@ pub fn adjust_io_wavefront(
     num_workers: Option<usize>,
     shared_mmap_bytes: u64,
     extra_private_bytes: u64,
+    max_wavefront_bytes: Option<usize>,
 ) -> Result<AdjustedWavefront> {
     let gribx_w = std::env::var("GRIBX_NUM_WORKERS").ok();
     let skyborn_w = std::env::var("SKYBORN_NUM_WORKERS").ok();
     let fullpos_w = std::env::var("FULLPOS_NUM_WORKERS").ok();
+    let gribx_wf_env = std::env::var("GRIBX_MAX_WAVEFRONT_BYTES").ok();
+    let skyborn_wf_env = std::env::var("SKYBORN_MAX_WAVEFRONT_BYTES").ok();
+    let scoped_max_wf = with_current_scoped_budget(|opt| opt.and_then(|b| b.max_wavefront_bytes));
     adjust_io_wavefront_with_env(
         current_wave_rows,
         current_wavefront_bytes,
@@ -2459,9 +2896,12 @@ pub fn adjust_io_wavefront(
         num_workers,
         shared_mmap_bytes,
         extra_private_bytes,
+        max_wavefront_bytes.or(scoped_max_wf),
         gribx_w.as_deref(),
         skyborn_w.as_deref(),
         fullpos_w.as_deref(),
+        gribx_wf_env.as_deref(),
+        skyborn_wf_env.as_deref(),
     )
 }
 
@@ -2481,9 +2921,12 @@ pub fn adjust_io_wavefront_with_env(
     num_workers: Option<usize>,
     shared_mmap_bytes: u64,
     extra_private_bytes: u64,
+    max_wavefront_bytes: Option<usize>,
     gribx_workers_env: Option<&str>,
     skyborn_workers_env: Option<&str>,
     fullpos_workers_env: Option<&str>,
+    gribx_wf_env: Option<&str>,
+    skyborn_wf_env: Option<&str>,
 ) -> Result<AdjustedWavefront> {
     let eff_workers = resolve_num_workers_from_env(
         num_workers,
@@ -2530,7 +2973,16 @@ pub fn adjust_io_wavefront_with_env(
     {
         let max_rows = max_wave_rows.unwrap_or(usize::MAX).max(1);
         let cand_rows = current_wave_rows.max(1).saturating_mul(2).min(max_rows);
-        let wf_cap = effective_budget.min(DEFAULT_WAVEFRONT_CAP_BYTES as u128) as usize;
+        let wf_cap_opt = resolve_max_wavefront_bytes_from_env(
+            max_wavefront_bytes,
+            None,
+            gribx_wf_env,
+            skyborn_wf_env,
+        );
+        let wf_cap = match wf_cap_opt {
+            Some(c) => effective_budget.min(c as u128) as usize,
+            None => effective_budget.min(usize::MAX as u128) as usize,
+        };
         let cand_wf = current_wavefront_bytes
             .max(1)
             .saturating_mul(2)
@@ -2663,6 +3115,7 @@ VmRSS:\t  262144 kB
     #[test]
     fn hpc_schedulers_slurm_pbs_lsf_sge_and_sysfs_parsers() {
         assert_eq!(parse_hpc_cpu_count(Some("16(x2)")), Some(16));
+        assert_eq!(parse_slurm_cpu_count("8(x2),16", 2), Some(16));
         assert_eq!(parse_hpc_cpu_count(Some("32")), Some(32));
         assert_eq!(
             parse_lsf_mcpu_hosts(Some("nodeA 8 nodeB 16"), Some("nodeB.cluster")),
@@ -2673,8 +3126,21 @@ VmRSS:\t  262144 kB
             Some(12)
         );
         assert_eq!(
-            allocation_parallelism(None, Some("16(x2)"), None, None, None, None, 64),
-            16
+            allocation_parallelism_with_node(
+                None,
+                Some("8(x2),12"),
+                Some("2"),
+                None,
+                None,
+                None,
+                None,
+                64
+            ),
+            12
+        );
+        assert_eq!(
+            allocation_parallelism(None, None, Some("24"), None, None, None, 64),
+            24
         );
         assert_eq!(
             allocation_parallelism(None, None, None, Some("10"), Some("h1 8 h2 8"), None, 64),
@@ -2686,23 +3152,57 @@ VmRSS:\t  262144 kB
         );
 
         assert_eq!(
-            parse_hpc_memory_limit_full(Some("16384"), None, None, None, None, None, 8),
+            parse_hpc_memory_limit_full(Some("16384"), None, None, None, None, None, None, None, 8),
             Some((16_384 * MIB, "linux_slurm"))
         );
         assert_eq!(
-            parse_hpc_memory_limit_full(None, Some("2048"), Some("4(x2)"), None, None, None, 8),
-            Some((8_192 * MIB, "linux_slurm"))
+            parse_hpc_memory_limit_full(
+                None,
+                Some("2048"),
+                Some("4(x2),8"),
+                Some("2"),
+                None,
+                None,
+                None,
+                None,
+                8
+            ),
+            Some((16_384 * MIB, "linux_slurm"))
         );
         assert_eq!(
-            parse_hpc_memory_limit_full(None, None, None, Some("32gb"), None, None, 8),
+            parse_hpc_memory_limit_full(None, None, None, None, Some("32gb"), None, None, None, 8),
             Some((32 * GIB, "linux_pbs"))
         );
         assert_eq!(
-            parse_hpc_memory_limit_full(None, None, None, None, Some("4194304"), None, 8),
+            parse_hpc_memory_limit_full(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("4194304"),
+                None,
+                None,
+                8
+            ),
             Some((4 * GIB, "linux_lsf"))
         );
         assert_eq!(
-            parse_hpc_memory_limit_full(None, None, None, None, None, Some("6G"), 8),
+            parse_hpc_memory_limit_full(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("4096"),
+                Some("MB"),
+                None,
+                8
+            ),
+            Some((4 * GIB, "linux_lsf"))
+        );
+        assert_eq!(
+            parse_hpc_memory_limit_full(None, None, None, None, None, None, None, Some("6G"), 8),
             Some((6 * GIB, "linux_sge"))
         );
         assert_eq!(parse_sysfs_id_list("0-1,4,6-7"), Some(5));
@@ -2757,6 +3257,7 @@ VmRSS:\t  262144 kB
             allocation_cpus: 32,
             physical_cpus: 16,
             numa_nodes: 2,
+            compressed_bytes: None,
             probe_source: "linux_slurm".to_string(),
         };
 
@@ -2776,12 +3277,19 @@ VmRSS:\t  262144 kB
             8 * MIB,
             true, // physical_cpus = 16 -> max threads per worker = 4
             0,
+            None,
+            None,
             Some(&hpc_mem),
             None,
             None,
             None,
             None,
             Some("8"), // 4 * 8 = 32 > 16 physical cores -> oversubscribed!
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(plan.num_workers, 4);
@@ -2790,6 +3298,7 @@ VmRSS:\t  262144 kB
         assert_eq!(plan.rayon_threads_per_worker, 4);
         assert!(plan.oversubscribed);
         assert!(!plan.low_ram_clamped);
+        assert!(plan.numa_aligned);
         assert!(!plan.warnings.is_empty());
 
         // Low-RAM <= 32 GiB clamp in worker pool planner
@@ -2804,6 +3313,7 @@ VmRSS:\t  262144 kB
             allocation_cpus: 12,
             physical_cpus: 8,
             numa_nodes: 1,
+            compressed_bytes: Some(256 * MIB),
             probe_source: "macos_mach_vm".to_string(),
         };
         let wp = plan_worker_pool_with_env(
@@ -2818,7 +3328,13 @@ VmRSS:\t  262144 kB
             None,
             true,
             0,
+            None,
             Some(&laptop),
+            None,
+            None,
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -2828,6 +3344,7 @@ VmRSS:\t  262144 kB
         .unwrap();
         assert_eq!(wp.num_workers, 1);
         assert!(wp.low_ram_clamped);
+        assert!(wp.numa_aligned);
         assert_eq!(wp.rayon_threads_per_worker, 8);
         assert_eq!(
             wp.env_recommendations
@@ -2835,6 +3352,192 @@ VmRSS:\t  262144 kB
                 .map(String::as_str),
             Some("1")
         );
+    }
+
+    #[test]
+    fn configurable_caps_and_numa_alignment() {
+        // 1. effective_workers does NOT clamp explicit max_threads or RAYON_NUM_THREADS to 16
+        assert_eq!(
+            effective_workers_with_env(None, Some(32), None, None, None, 64, 1),
+            32
+        );
+        assert_eq!(
+            effective_workers_with_env(None, None, Some("32"), None, None, 64, 1),
+            32
+        );
+        // Auto mode uses default 16 cap, or env override (0 = uncapped)
+        assert_eq!(
+            effective_workers_with_env(None, None, None, None, None, 64, 1),
+            16
+        );
+        assert_eq!(
+            effective_workers_with_env(None, None, None, Some("0"), None, 64, 1),
+            64
+        );
+
+        // 2. low_ram_ceiling_bytes=0 disables low-RAM single-worker clamp while honoring memory & CPUs
+        let small_node = SystemMemoryInfo {
+            total_bytes: 16 * GIB,
+            available_bytes: 12 * GIB,
+            process_rss_bytes: 64 * MIB,
+            cgroup_limit_bytes: None,
+            cgroup_usage_bytes: None,
+            scheduler_limit_bytes: None,
+            logical_cpus: 16,
+            allocation_cpus: 16,
+            physical_cpus: 8,
+            numa_nodes: 2,
+            compressed_bytes: None,
+            probe_source: "linux_proc_meminfo".to_string(),
+        };
+        let unclamped = plan_worker_pool_with_env(
+            Some(8),
+            0,
+            0,
+            64 * MIB,
+            None,
+            Some(4),
+            None,
+            0,
+            None,
+            false,
+            0,
+            Some(0),
+            Some(&small_node),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!unclamped.low_ram_clamped);
+        assert_eq!(unclamped.num_workers, 4);
+        assert!(unclamped.numa_aligned);
+
+        // 3. GRIBX_WORKER_MIN_BUDGET_BYTES raises min budget per worker
+        let min_b = plan_worker_pool_with_env(
+            Some(16),
+            0,
+            0,
+            0,
+            None,
+            Some(8),
+            None,
+            0,
+            Some(3 * GIB as u128),
+            false,
+            0,
+            Some(0),
+            Some(&small_node),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("1G"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(min_b.num_workers, 2);
+        assert!(min_b.numa_aligned);
+
+        // 4. Configurable max_wavefront_bytes and uncapped explicit scoped wavefront_bytes
+        let big_wf = plan_io_budget_with_env(
+            32,
+            1_000_000,
+            4,
+            1_000_000,
+            Some(1),
+            None,
+            0,
+            0,
+            Some(GIB as u128),
+            8 * MIB,
+            false,
+            0,
+            None,
+            Some(128 * 1024 * 1024),
+            Some(&small_node),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(big_wf.wavefront_bytes, 128 * 1024 * 1024);
+
+        let tok = push_scoped_budget(ActiveResourceBudget {
+            max_mem_bytes: Some(GIB as u128),
+            num_workers: Some(1),
+            max_threads: Some(24),
+            wavefront_bytes: Some(128 * 1024 * 1024),
+            shared_mmap_bytes: 0,
+            extra_private_bytes: 0,
+            low_ram_ceiling_bytes: Some(0),
+            max_wavefront_bytes: None,
+        });
+        assert_eq!(effective_workers(None), 24);
+        assert_eq!(effective_write_wavefront_bytes(0), 128 * 1024 * 1024);
+        pop_scoped_budget(Some(tok));
+
+        // 5. NUMA snapping on 2-socket 64-core server with 7 max_workers -> snaps to 6 (multiple of 2)
+        let numa_node = SystemMemoryInfo {
+            total_bytes: 256 * GIB,
+            available_bytes: 192 * GIB,
+            process_rss_bytes: 256 * MIB,
+            cgroup_limit_bytes: None,
+            cgroup_usage_bytes: None,
+            scheduler_limit_bytes: None,
+            logical_cpus: 64,
+            allocation_cpus: 64,
+            physical_cpus: 64,
+            numa_nodes: 2,
+            compressed_bytes: None,
+            probe_source: "linux_proc_meminfo".to_string(),
+        };
+        let numa_plan = plan_worker_pool_with_env(
+            None,
+            0,
+            0,
+            0,
+            None,
+            Some(7),
+            None,
+            0,
+            None,
+            false,
+            0,
+            None,
+            Some(&numa_node),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(numa_plan.num_workers, 6);
+        assert!(numa_plan.numa_aligned);
     }
 
     #[test]
@@ -2853,6 +3556,9 @@ VmRSS:\t  262144 kB
             Some(1),
             0,
             0,
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -2879,10 +3585,38 @@ VmRSS:\t  262144 kB
             None,
             None,
             None,
+            None,
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(coalesce.action, "coalesce");
         assert_eq!(coalesce.next_wave_rows, 16);
+
+        let big_coalesce = adjust_io_wavefront_with_env(
+            8,
+            64 * 1024 * 1024,
+            512 * 1024,
+            100 * MIB,
+            102 * MIB,
+            2048 * MIB,
+            512 * MIB_128,
+            4 * MIB_128,
+            true,
+            Some(32),
+            Some(1),
+            0,
+            0,
+            Some(128 * 1024 * 1024),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(big_coalesce.action, "coalesce");
+        assert_eq!(big_coalesce.next_wavefront_bytes, 128 * 1024 * 1024);
 
         let hold = adjust_io_wavefront_with_env(
             8,
@@ -2898,6 +3632,9 @@ VmRSS:\t  262144 kB
             Some(1),
             0,
             0,
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -2919,6 +3656,8 @@ VmRSS:\t  262144 kB
             wavefront_bytes: Some(4 * 1024 * 1024),
             shared_mmap_bytes: 0,
             extra_private_bytes: 0,
+            low_ram_ceiling_bytes: None,
+            max_wavefront_bytes: None,
         });
         assert!(has_active_scoped_budget());
         assert_eq!(scoped_thread_cap(), Some(2));
@@ -2931,6 +3670,8 @@ VmRSS:\t  262144 kB
             wavefront_bytes: None,
             shared_mmap_bytes: 0,
             extra_private_bytes: 0,
+            low_ram_ceiling_bytes: None,
+            max_wavefront_bytes: None,
         });
         assert_eq!(scoped_thread_cap(), Some(1));
         pop_scoped_budget(Some(tok2));
