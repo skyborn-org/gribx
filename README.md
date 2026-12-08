@@ -39,7 +39,7 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-demo.gif" alt="gribx v0.6.1 overview — pure-Rust GRIB1/GRIB2 decoder and writer" width="100%" />
+  <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-demo.gif" alt="gribx v0.6.2 overview — pure-Rust GRIB1/GRIB2 decoder and writer" width="100%" />
 </p>
 <p align="center">
   <sub><i>26.25 s launch film showcase — <a href="https://github.com/skyborn-org/gribx/blob/main/docs/assets/gribx-promo.mp4">watch 1080p60 MP4 with soundtrack</a></i></sub>
@@ -57,6 +57,7 @@
 - **Lazy `FieldList`, `Polytope` & `nearest_points`**: `gribx.open_fieldlist` (and `open_fieldset`) lazy message collections with `sel()` pushdown, Polytope-style `extract_polygon` / 4D `extract_trajectory` / `ExtractionIterator` on sparse `HEALPix` & `reduced_gg`, and `JumpPlan`-accelerated `nearest_points` with optional land-sea mask (`lsm`).
 - **Read, jump, selective download & Arrow zero-copy**: Zero-plugin-scan `gribx.open_dataset(..., filter_by_keys=...)` (`7.5×` faster selective open), `GribJump` + `ByteRangeSource` remote slicing (`JumpInfo` / `JumpStats` via `open_remote_with_stats`), zero-decode selective raw-byte cloud downloads (`download_remote_grib` / `download_remote_grib_async`, inline `index_text`, and `probe_remote_index` for sidecar-free/fixed-stride archives), compact valid-values bitmaps (`decode_compact`, `decode_masked`), and pure-Rust Arrow C Data Interface (`decode_arrow` / `GribArrowArray.__arrow_c_array__`).
 - **Zero-copy chunks, metadata contract & Dask hardening**: `GribIndex.from_chunks` multi-buffer indexing, lightweight `grid_spec()` / `vertical_coords()` APIs (zero `xarray`/`numpy` import), and GRIB-message-aligned `preferred_chunks` with process-safe Dask Distributed pickling.
+- **Dynamic resource planner & `FullPos` interoperability**: Zero-subprocess `probe_system_memory()` (OS, cgroup v1/v2, Slurm/PBS/LSF/SGE, NUMA), overflow-safe `u128` `plan_io_budget` / `plan_worker_pool`, closed-loop `adjust_io_wavefront`, sync/async `resource_budget(...)` (accepting explicit kwargs or duck-typed `FullPos` plans without double-dividing `per_worker_budget_bytes`), `plan_dataset_chunks` / `chunks="plan"`, configurable safety ceilings (`low_ram_ceiling_bytes`, `ultra_low_ram_ceiling_bytes`, `max_wavefront_bytes`) with shared `GRIBX_*` / `SKYBORN_*` / `FULLPOS_*` env vars, opt-in OS-file-lock `HostLease`, and `GribIndex.estimate_working_set_bytes` / `GribWriter.estimate_buffer_bytes`.
 - **Zero-subprocess CLI, `check_grib` & MARS syntax**: 15-command pure-Rust `gribx` CLI (`info`, `ls`, `dump`, `copy`, `filter`, `compare`, `repack`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `validate`, `catalog`), `gribx.check_grib` structural/strict validation, and native MARS query syntax (`date=.../to/.../by/...`, `levelist`, `param`, `levtype`).
 - **Bit-exact WMO codecs, encoders & projections**: Verified `max_abs = 0.0` across full GRIB1/GRIB2 read & write codecs (`<=64-bit` Simple/Complex, `5.1` Matrix, `5.40` JPEG2000, `5.53` Bi-Fourier ALADIN/AROME, `5.50000` `spectral_ieee`, GRIB1 `grid_ieee` & `grid_second_order`), radar `3.120` & icosahedral `3.100`, and PDTs `4.51`–`4.91` + MARS Section 2.
 
@@ -212,6 +213,43 @@ gribx.to_grib(
     grib_keys={"packingType": "grid_complex_spatial_differencing", "bitsPerValue": 16},
 )
 ```
+
+### Dynamic Resource Planner & `FullPos` Budget Interoperability
+
+```python
+import gribx
+
+# Probe host, cgroup v1/v2, HPC scheduler limits, and CPU/NUMA topology (zero subprocesses)
+mem = gribx.probe_system_memory()
+io_plan = gribx.plan_io_budget(message_count=200, points_per_message=1_038_240)
+pool_plan = gribx.plan_worker_pool(task_count=16, prefer_physical_cores=True)
+
+# Scope explicit budgets & safety ceilings across decode/write/catalog/filter hot paths
+with gribx.resource_budget(
+    max_mem_bytes=8 * 1024**3,
+    num_workers=4,
+    wavefront_bytes=24 * 1024**2,
+    low_ram_ceiling_bytes=32 * 1024**3,
+    ultra_low_ram_ceiling_bytes=4 * 1024**3,
+    max_wavefront_bytes=48 * 1024**2,
+):
+    ds = gribx.open_mfdataset("runs/era5_*.grib2", parallel=True, chunks="plan")
+
+# Zero-coupling FullPos interoperability: pass a duck-typed WorkerPoolPlan / StreamRegridPlan
+# (mapping or @dataclass) directly without double-dividing per_worker_budget_bytes
+with gribx.resource_budget(fullpos_plan):
+    chunks = gribx.plan_dataset_chunks(("time", "latitude", "longitude"), (120, 721, 1440), geo_ndim=2)
+
+# Pre-flight working-set / write-buffer estimation & opt-in OS-file-lock HostLease
+idx = gribx.GribIndex.open("forecast_levels.grib")
+est_read = idx.estimate_working_set_bytes()
+with gribx.GribWriter("streamed.grib2") as writer:
+    est_write = writer.estimate_buffer_bytes(message_count=24, points_per_message=1_038_240)
+with gribx.acquire_host_lease(2 * 1024**3, label="worker-0"):
+    active_bytes = gribx.active_host_leased_bytes()
+```
+
+Environment overrides resolve in `GRIBX_*` → `SKYBORN_*` → `FULLPOS_*` precedence (including `GRIBX_MAX_MEM_BYTES`, `GRIBX_NUM_WORKERS`, `GRIBX_LOW_RAM_CEILING_BYTES`, `GRIBX_ULTRA_LOW_RAM_CEILING_BYTES`, `GRIBX_MAX_WAVEFRONT_BYTES`, `GRIBX_MAX_DEFAULT_WORKERS`, `GRIBX_WORKER_MIN_BUDGET_BYTES`, and `GRIBX_COOPERATIVE_LEASES`).
 
 For full API reference, low-level batch decoding, and custom table overlays, see the [Documentation on Read the Docs](https://gribx.readthedocs.io/en/latest/).
 
