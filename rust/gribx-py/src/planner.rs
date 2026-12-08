@@ -126,6 +126,7 @@ fn probe_system_memory(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     prefer_physical_cores=false,
     use_cooperative_leases=None,
     low_ram_ceiling_bytes=None,
+    ultra_low_ram_ceiling_bytes=None,
     max_wavefront_bytes=None,
     mem_info_override=None,
 ))]
@@ -145,6 +146,7 @@ fn plan_io_budget<'py>(
     prefer_physical_cores: bool,
     use_cooperative_leases: Option<bool>,
     low_ram_ceiling_bytes: Option<u64>,
+    ultra_low_ram_ceiling_bytes: Option<u64>,
     max_wavefront_bytes: Option<usize>,
     mem_info_override: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -165,6 +167,7 @@ fn plan_io_budget<'py>(
                 prefer_physical_cores,
                 use_cooperative_leases,
                 low_ram_ceiling_bytes,
+                ultra_low_ram_ceiling_bytes,
                 max_wavefront_bytes,
                 parsed_override.as_ref(),
             )
@@ -198,6 +201,7 @@ fn plan_io_budget<'py>(
     d.set_item("leased_host_bytes", plan.leased_host_bytes)?;
     d.set_item("oversubscribed", plan.oversubscribed)?;
     d.set_item("low_ram_clamped", plan.low_ram_clamped)?;
+    d.set_item("ultra_low_ram_clamped", plan.ultra_low_ram_clamped)?;
     d.set_item("env_recommendations", env_dict)?;
     d.set_item("warnings", plan.warnings)?;
     Ok(d)

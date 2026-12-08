@@ -239,26 +239,30 @@ fn plan_decode_waves(
         false,
         None,
         None,
+        None,
         scoped_wf,
         None,
     );
 
-    let (avail_bytes, budget_bytes, eff_workers, eff_threads, mut wave_rows) = match plan {
-        Ok(p) => (
-            p.available_bytes,
-            p.budget_bytes,
-            p.num_workers,
-            p.rayon_threads_per_worker,
-            p.decode_wave_rows,
-        ),
-        Err(_) => (
-            512 * 1024 * 1024,
-            256 * 1024 * 1024,
-            1,
-            rayon::current_num_threads().max(1),
-            ((48 * 1024 * 1024) / (per_msg_bytes as usize).max(1)).clamp(1, n_msgs.max(1)),
-        ),
-    };
+    let (avail_bytes, budget_bytes, eff_workers, eff_threads, mut wave_rows, ultra_low_ram_clamped) =
+        match plan {
+            Ok(p) => (
+                p.available_bytes,
+                p.budget_bytes,
+                p.num_workers,
+                p.rayon_threads_per_worker,
+                p.decode_wave_rows,
+                p.ultra_low_ram_clamped,
+            ),
+            Err(_) => (
+                512 * 1024 * 1024,
+                256 * 1024 * 1024,
+                1,
+                rayon::current_num_threads().max(1),
+                ((48 * 1024 * 1024) / (per_msg_bytes as usize).max(1)).clamp(1, n_msgs.max(1)),
+                false,
+            ),
+        };
 
     if let Some(wf) = scoped_wf {
         if wf > 0 {
@@ -267,7 +271,7 @@ fn plan_decode_waves(
         }
     }
 
-    if scoped.is_none() {
+    if scoped.is_none() && !ultra_low_ram_clamped {
         let min_wave = (eff_threads * 4).max(32);
         let max_budget_rows = (budget_bytes / (per_msg_bytes as u128)).max(1) as usize;
         wave_rows = wave_rows.max(min_wave).min(max_budget_rows).min(n_msgs);
