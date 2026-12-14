@@ -1,0 +1,431 @@
+"""Regression tests for filter, MARS key parsing, CLI, info, and ecCodes fallback."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import subprocess
+import sys
+import types
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+import gribx
+from gribx.cli import _looks_like_text_rule_file, _try_extract_simple_fbk
+from gribx.fallback import decode_with_eccodes_fallback
+from gribx.info import _tokenize_where
+
+sys.dont_write_bytecode = True
+
+_REPO_SRC = Path(__file__).resolve().parents[1] / "src"
+
+
+def _subproc_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if _REPO_SRC.is_dir():
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{_REPO_SRC}{os.pathsep}{existing}" if existing else str(_REPO_SRC)
+    return env
+
+
+def _run_cli(*cli_args: str) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "gribx.cli", *cli_args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=_subproc_env(),
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"CLI failed rc={proc.returncode}: {cli_args}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    return proc
+
+
+def _reg_ll_meta(
+    ni: int = 3,
+    nj: int = 2,
+    *,
+    short_name: str = "t",
+    param_id: int = 130,
+    level: float = 500.0,
+    type_of_level: str = "isobaricInhPa",
+    alt_scan: bool = False,
+) -> dict[str, Any]:
+    return {
+        "gridType": "regular_ll",
+        "Ni": ni,
+        "Nj": nj,
+        "latitudeOfFirstGridPointInDegrees": 10.0,
+        "latitudeOfLastGridPointInDegrees": 0.0,
+        "longitudeOfFirstGridPointInDegrees": 0.0,
+        "longitudeOfLastGridPointInDegrees": 10.0,
+        "iDirectionIncrementInDegrees": 10.0 / max(1, ni - 1),
+        "jDirectionIncrementInDegrees": 10.0 / max(1, nj - 1),
+        "iScansNegatively": 0,
+        "jScansPositively": 0,
+        "jPointsAreConsecutive": 0,
+        "alternativeRowScanning": int(alt_scan),
+        "shortName": short_name,
+        "paramId": param_id,
+        "level": level,
+        "typeOfLevel": type_of_level,
+        "dataDate": 20240101,
+        "dataTime": 0,
+    }
+
+
+def test_eccodes_fallback_preserves_9999_without_bitmap_and_with_bitmap() -> None:
+    eccodes = pytest.importorskip("eccodes")
+
+    data_no_bm = np.array(
+        [[9998.0, 9999.0, 10000.0], [10001.0, 10002.0, 10003.0]],
+        dtype=np.float32,
+    )
+    msg_no_bm = gribx.encode_grib2_message(
+        data_no_bm,
+        _reg_ll_meta(short_name="z", param_id=129),
+    )
+    native = gribx.GribIndex.from_bytes(msg_no_bm).decode_one(0)
+    fb = decode_with_eccodes_fallback(msg_no_bm, dtype="float32", missing_value=float("nan"))
+    np.testing.assert_array_equal(fb, native)
+    assert fb[1] == 9999.0
+
+    # Bitmapped message with 9999.0 at both a masked (NaN) and an unmasked point.
+    data_bm = np.array(
+        [[np.nan, 9999.0, 10000.0], [10001.0, np.nan, 10003.0]],
+        dtype=np.float32,
+    )
+    msg_bm = gribx.encode_grib2_message(
+        data_bm,
+        _reg_ll_meta(short_name="z", param_id=129),
+    )
+    native_bm = gribx.GribIndex.from_bytes(msg_bm).decode_one(0)
+    fb_bm = decode_with_eccodes_fallback(msg_bm, dtype="float32", missing_value=float("nan"))
+    assert np.isnan(fb_bm[0]) and np.isnan(fb_bm[4])
+    assert fb_bm[1] == 9999.0
+    np.testing.assert_array_equal(fb_bm, native_bm)
+
+    # Confirm alternativeRowScanning uses Nj/Ni when shape=None.
+    gid = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+    try:
+        eccodes.codes_set(gid, "Ni", 3)
+        eccodes.codes_set(gid, "Nj", 2)
+        eccodes.codes_set(gid, "alternativeRowScanning", 1)
+        eccodes.codes_set_values(gid, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        raw_alt = eccodes.codes_get_message(gid)
+    finally:
+        eccodes.codes_release(gid)
+
+    fb_alt = decode_with_eccodes_fallback(
+        raw_alt, dtype="float64", apply_alternative_row_scan=True, shape=None
+    )
+    np.testing.assert_allclose(fb_alt, [1.0, 2.0, 3.0, 6.0, 5.0, 4.0])
+
+
+def test_eccodes_fallback_nj_ni_mock_when_ny_nx_undefined(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_vals = np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0], dtype=np.float64)
+    defined = {"missingValue", "bitmapPresent", "numberOfMissing", "alternativeRowScanning", "Nj", "Ni"}
+
+    fake_ec = types.SimpleNamespace(
+        codes_new_from_message=lambda _raw: 1,
+        codes_get_values=lambda _gid: fake_vals,
+        codes_is_defined=lambda _gid, k: k in defined,
+        codes_get=lambda _gid, k: {
+            "missingValue": 9999.0,
+            "bitmapPresent": 0,
+            "numberOfMissing": 0,
+            "alternativeRowScanning": 1,
+            "Nj": 2,
+            "Ni": 3,
+        }[k],
+        codes_release=lambda _gid: None,
+    )
+    monkeypatch.setitem(sys.modules, "eccodes", fake_ec)
+
+    out = decode_with_eccodes_fallback(
+        b"GRIB", dtype="float64", apply_alternative_row_scan=True, shape=None
+    )
+    np.testing.assert_allclose(out, [10.0, 20.0, 30.0, 60.0, 50.0, 40.0])
+
+
+@pytest.mark.parametrize(
+    "bad_expr",
+    [
+        "shortName==t | shortName==u",
+        "level>500 & shortName=t",
+        "(shortName==t | shortName==u)",
+        "defined(",
+        "defined(a",
+        "(",
+    ],
+)
+def test_info_where_rejects_malformed_expressions_without_hang_or_index_error(bad_expr: str) -> None:
+    raw = gribx.encode_grib2_message(
+        np.ones((2, 3), dtype=np.float32),
+        _reg_ll_meta(),
+    )
+    if "&" in bad_expr or "|" in bad_expr:
+        with pytest.raises(ValueError):
+            _tokenize_where(bad_expr)
+    with pytest.raises(ValueError):
+        gribx.info_grib(raw, where=bad_expr)
+
+
+def test_cli_simple_fbk_and_rule_file_detection(tmp_path: Path) -> None:
+    assert _try_extract_simple_fbk(["shortName == 't' or shortName == 'u'"]) is None
+    assert _try_extract_simple_fbk(["shortName == 't' and level == 500"]) is None
+    assert _try_extract_simple_fbk(["not shortName == 't'"]) is None
+    assert _try_extract_simple_fbk(["(shortName == 't')"]) is None
+    assert _try_extract_simple_fbk(["shortName == 't' == 'u'"]) is None
+    assert _try_extract_simple_fbk(["shortName == or"]) is None
+    assert _try_extract_simple_fbk(["shortName == 't'", "level == 500"]) == {
+        "shortName": "t",
+        "level": 500,
+    }
+
+    rule_file = tmp_path / "filter_rules.txt"
+    rule_file.write_text('if (shortName == "t") { write "out.grib2"; }\n', encoding="utf-8")
+    assert _looks_like_text_rule_file(str(rule_file)) is True
+
+    binary_samples = {
+        "sample.grib2.gz": b"\x1f\x8b\x08\x00\x00\x00\x00\x00",
+        "sample.grib2.zst": b"\x28\xb5\x2f\xfd\x00\x00",
+        "sample.zip": b"PK\x03\x04\x14\x00\x00\x00",
+        "sample.bz2": b"BZh91AY&SY",
+        "sample.xz": b"\xfd7zXZ\x00\x00",
+        "sample.tar": (b"header" + b"\x00" * 251 + b"ustar\x00" + b"00" + b"\x00" * 247),
+        "wmo_prefixed.bin": b"ZCZC 001\r\nGRIB\x00\x00\x00\x02",
+        "nulls.bin": b"set x = 1;\x00\x01",
+    }
+    for fname, payload in binary_samples.items():
+        p = tmp_path / fname
+        p.write_bytes(payload)
+        assert _looks_like_text_rule_file(str(p)) is False
+
+
+def test_cli_to_netcdf_boolean_or_and_repack_set_keys_literal_path(tmp_path: Path) -> None:
+    vals = np.full((2, 3), 280.0, dtype=np.float32)
+    m_t = gribx.encode_grib2_message(vals, _reg_ll_meta(short_name="t", param_id=130), packing="grid_simple")
+    m_u = gribx.encode_grib2_message(vals + 5.0, _reg_ll_meta(short_name="u", param_id=131), packing="grid_simple")
+    src = tmp_path / "tu.grib2"
+    src.write_bytes(m_t + m_u)
+
+    # 1. repack_grib with set_keys must default to grid_ccsds and treat [...] literally.
+    bracket_dir = tmp_path / "run_[01]"
+    bracket_dir.mkdir()
+    out_lit = bracket_dir / "repacked.grib2"
+    rep = gribx.repack_grib(src, out_lit, set_keys={"centre": 98})
+    assert rep["written_messages"] == 2
+    assert out_lit.exists()
+    insp = gribx.inspect_grib(out_lit)
+    assert all(r["packingType"] == "grid_ccsds" for r in insp)
+    assert all(r["centre"] == "ecmf" for r in insp)
+
+    # CLI repack -s centre=98 also defaults to grid_ccsds.
+    out_cli = tmp_path / "cli_[02].grib2"
+    _run_cli("repack", str(src), str(out_cli), "-s", "centre=98", "-q")
+    assert out_cli.exists()
+    insp_cli = gribx.inspect_grib(out_cli)
+    assert all(r["packingType"] == "grid_ccsds" for r in insp_cli)
+    assert all(r["centre"] == "ecmf" for r in insp_cli)
+
+    # 2. to-netcdf -w with boolean 'or' must match both t and u (never empty NetCDF).
+    has_nc = any(
+        importlib.util.find_spec(m) is not None for m in ("netCDF4", "h5netcdf", "scipy")
+    )
+    if importlib.util.find_spec("xarray") is not None and has_nc:
+        import xarray as xr
+
+        nc_out = tmp_path / "or_filtered.nc"
+        _run_cli("to-netcdf", str(src), str(nc_out), "-w", "shortName == 't' or shortName == 'u'")
+        with xr.open_dataset(nc_out) as ds:
+            assert set(ds.data_vars) == {"t", "u"}
+
+
+def test_non_mars_slash_keys_literal_filter_and_grib_filter(tmp_path: Path) -> None:
+    eccodes = pytest.importorskip("eccodes")
+
+    g_ll = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+    try:
+        eccodes.codes_set(g_ll, "centre", 98)
+        eccodes.codes_set(g_ll, "shortName", "u")
+        raw_u = eccodes.codes_get_message(g_ll)
+    finally:
+        eccodes.codes_release(g_ll)
+
+    # Significant wave height (discipline=10, cat=0, num=3) has standard units == "m".
+    vals = np.full((2, 3), 1.5, dtype=np.float32)
+    meta_swh = _reg_ll_meta(short_name="swh", param_id=140229, type_of_level="surface", level=0.0)
+    meta_swh.update({"discipline": 10, "parameterCategory": 0, "parameterNumber": 3})
+    raw_m = gribx.encode_grib2_message(vals, meta_swh)
+
+    idx_ll = gribx.GribIndex.from_bytes(
+        raw_u, filter_by_keys={"gridDefinitionDescription": "Latitude/longitude"}
+    )
+    assert len(idx_ll) == 1
+
+    # Overlay defining units="m/s" for u (0, 2, 2, isobaricInhPa=100) to test exact '/' matching vs "m".
+    defs_dir = tmp_path / "defs"
+    ecmf_dir = defs_dir / "grib2" / "localConcepts" / "ecmf"
+    ecmf_dir.mkdir(parents=True)
+    units_rule = (
+        "'m/s' = {\n"
+        "  discipline = 0;\n"
+        "  parameterCategory = 2;\n"
+        "  parameterNumber = 2;\n"
+        "  typeOfFirstFixedSurface = 100;\n"
+        "}\n"
+    )
+    for target_dir in (defs_dir / "grib2", ecmf_dir):
+        for fname in ("units.def", "units.lte33.def", "units.chemsplit.def", "units.legacy.def"):
+            (target_dir / fname).write_text(units_rule, encoding="utf-8")
+
+    bundle = raw_u + raw_m
+    idx_units = gribx.GribIndex.from_bytes(
+        bundle, filter_by_keys={"units": "m/s"}, definitions_path=[str(defs_dir)]
+    )
+    assert len(idx_units) == 1
+    assert idx_units.metadata()[0]["shortName"] == "u"
+
+    src = tmp_path / "um.grib2"
+    src.write_bytes(bundle)
+    out_ms = tmp_path / "only_ms.grib2"
+    out_not_ms = tmp_path / "not_ms.grib2"
+    gribx.filter_grib(src, where=['units == "m/s"'], definitions_path=[str(defs_dir)], output=out_ms)
+    gribx.filter_grib(src, where=['units != "m/s"'], definitions_path=[str(defs_dir)], output=out_not_ms)
+    assert len(gribx.GribIndex.open(str(out_ms))) == 1
+    assert gribx.GribIndex.open(str(out_ms)).metadata()[0]["shortName"] == "u"
+    assert len(gribx.GribIndex.open(str(out_not_ms))) == 1
+    assert gribx.GribIndex.open(str(out_not_ms), definitions_path=[str(defs_dir)]).metadata()[0]["units"] == "m"
+
+
+def test_grib1_mutations_step_split_level_and_param_oracle(tmp_path: Path) -> None:
+    eccodes = pytest.importorskip("eccodes")
+
+    gid = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib1")
+    try:
+        eccodes.codes_set(gid, "centre", 98)
+        eccodes.codes_set(gid, "table2Version", 128)
+        eccodes.codes_set(gid, "indicatorOfParameter", 130)
+        eccodes.codes_set(gid, "indicatorOfTypeOfLevel", 112)
+        eccodes.codes_set(gid, "topLevel", 0)
+        eccodes.codes_set(gid, "bottomLevel", 7)
+        eccodes.codes_set(gid, "step", 6)
+        eccodes.codes_set_values(gid, [280.0] * eccodes.codes_get(gid, "numberOfPoints"))
+        raw_g1 = eccodes.codes_get_message(gid)
+    finally:
+        eccodes.codes_release(gid)
+
+    src = tmp_path / "in.grib1"
+    src.write_bytes(raw_g1)
+
+    out_264 = tmp_path / "step264.grib1"
+    gribx.filter_grib(src, set_keys={"step": 264}, output=out_264)
+    g_check = eccodes.codes_new_from_message(out_264.read_bytes())
+    try:
+        assert eccodes.codes_get(g_check, "step") == 264
+        assert eccodes.codes_get(g_check, "timeRangeIndicator") == 10
+    finally:
+        eccodes.codes_release(g_check)
+
+    out_12 = tmp_path / "step12.grib1"
+    gribx.filter_grib(out_264, set_keys={"step": 12}, output=out_12)
+    g_check2 = eccodes.codes_new_from_message(out_12.read_bytes())
+    try:
+        assert eccodes.codes_get(g_check2, "step") == 12
+    finally:
+        eccodes.codes_release(g_check2)
+
+    out_layer = tmp_path / "layer.grib1"
+    gribx.filter_grib(
+        src,
+        rules=f'set level = 2; set bottomLevel = 28; set shortName = "u"; write "{out_layer}";',
+    )
+    g_layer = eccodes.codes_new_from_message(out_layer.read_bytes())
+    try:
+        assert eccodes.codes_get(g_layer, "topLevel") == 2
+        assert eccodes.codes_get(g_layer, "bottomLevel") == 28
+        assert eccodes.codes_get(g_layer, "shortName") == "u"
+        assert eccodes.codes_get(g_layer, "indicatorOfParameter") == 131
+    finally:
+        eccodes.codes_release(g_layer)
+
+
+def test_compare_grib_non_finite_infinities(tmp_path: Path) -> None:
+    meta = _reg_ll_meta(ni=2, nj=2)
+    m_inf = gribx.encode_grib2_message(
+        np.array([[np.inf, 1.0], [2.0, 3.0]], dtype=np.float32), meta=meta, packing="grid_ieee"
+    )
+    m_zero = gribx.encode_grib2_message(
+        np.array([[0.0, 1.0], [2.0, 3.0]], dtype=np.float32), meta=meta, packing="grid_ieee"
+    )
+    m_ninf = gribx.encode_grib2_message(
+        np.array([[-np.inf, 1.0], [2.0, 3.0]], dtype=np.float32), meta=meta, packing="grid_ieee"
+    )
+
+    p_inf = tmp_path / "inf.grib2"
+    p_zero = tmp_path / "zero.grib2"
+    p_ninf = tmp_path / "ninf.grib2"
+    p_inf.write_bytes(m_inf)
+    p_zero.write_bytes(m_zero)
+    p_ninf.write_bytes(m_ninf)
+
+    for rtol in (0.0, 1e-5):
+        rep_z = gribx.compare_grib(p_inf, p_zero, rtol=rtol)
+        assert rep_z["is_equal"] is False
+        assert rep_z["differing_messages"][0]["value_mismatches"] == 1
+        assert not np.isnan(rep_z["global_rmse"])
+
+        rep_n = gribx.compare_grib(p_inf, p_ninf, rtol=rtol)
+        assert rep_n["is_equal"] is False
+        assert rep_n["differing_messages"][0]["value_mismatches"] == 1
+
+        rep_s = gribx.compare_grib(p_inf, p_inf, rtol=rtol)
+        assert rep_s["is_equal"] is True
+        assert rep_s["global_rmse"] == 0.0
+
+
+def test_filter_centre_switch_param_sync_and_subhourly_step(tmp_path: Path) -> None:
+    eccodes = pytest.importorskip("eccodes")
+
+    gid = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+    try:
+        eccodes.codes_set(gid, "centre", 251)
+        eccodes.codes_set(gid, "indicatorOfUnitOfTimeRange", 0)
+        eccodes.codes_set(gid, "forecastTime", 30)
+        eccodes.codes_set(gid, "typeOfSecondFixedSurface", 100)
+        eccodes.codes_set(gid, "scaleFactorOfSecondFixedSurface", 0)
+        eccodes.codes_set(gid, "scaledValueOfSecondFixedSurface", 100000)
+        eccodes.codes_set_values(gid, [280.0] * eccodes.codes_get(gid, "numberOfPoints"))
+        raw = eccodes.codes_get_message(gid)
+    finally:
+        eccodes.codes_release(gid)
+
+    src = tmp_path / "edge.grib2"
+    src.write_bytes(raw)
+
+    out_250 = tmp_path / "c250.grib2"
+    out_other = tmp_path / "cother.grib2"
+    out_sync = tmp_path / "sync.grib2"
+    rules = (
+        f'if (centre == "ecmf") {{ write "{tmp_path / "cecmf.grib2"}"; }}\n'
+        f'else if (centre == 250) {{ write "{out_250}"; }}\n'
+        f'else {{ write "{out_other}"; }}\n'
+        f'set shortName = "u";\n'
+        f'if (paramId == 131 && stepRange == "30m" && bottomLevel == 1000) {{\n'
+        f'  set paramId = 132;\n'
+        f'  if (shortName == "v") {{ write "{out_sync}"; }}\n'
+        f'}}'
+    )
+    rep = gribx.filter_grib(src, rules=rules)
+    assert rep["written_messages"] == 2
+    assert not out_250.exists()
+    assert out_other.exists()
+    assert out_sync.exists()
+    assert gribx.inspect_grib(out_sync)[0]["shortName"] == "v"
