@@ -13,13 +13,15 @@ use std::os::unix::fs::FileExt;
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use gribx_registry::time::compute_validity_datetime;
+use gribx_registry::time::{
+    add_seconds_to_datetime, compute_validity_datetime, grib2_unit_to_seconds,
+};
 use gribx_registry::{type_of_level_to_grib2_surface, Registry, StepValue};
 use md5::{Digest, Md5};
 use rayon::prelude::*;
 use thiserror::Error;
 
-use crate::bitstream::{u16_be, u24_be, u32_be, u64_be, OutputSlice};
+use crate::bitstream::{signed4, u16_be, u24_be, u32_be, u64_be, OutputSlice};
 use crate::decode::{decode_submessage, DecodeOptions};
 use crate::encode::{
     append_spectral_complex_sections_5_6_7, append_spectral_ieee_sections_5_6_7,
@@ -35,6 +37,7 @@ use crate::header::{
     extract_submessage_meta, matches_filter_scalar, scan_bytes, EvalVal as HeaderEvalVal,
     FilterMetaCache, FilterScalarValue, GribFile, SectionSpan, SubmessageRef,
 };
+use crate::pdt_ext::compute_grib2_pdt_layout;
 use crate::progress::{ProgressMode, ProgressReporter, WriteProgress};
 
 /// Default per-worker reusable I/O buffer size (1 MiB) for pass-through `pread` writing.
@@ -2479,6 +2482,7 @@ pub enum ResolvedKeyId {
     ValidityDate,
     ValidityTime,
     ShortName,
+    Param,
     ParamId,
     TypeOfLevel,
     Level,
@@ -2514,7 +2518,8 @@ impl ResolvedKeyId {
             "dataTime" | "time" => Some(Self::DataTime),
             "validityDate" => Some(Self::ValidityDate),
             "validityTime" => Some(Self::ValidityTime),
-            "shortName" | "param" => Some(Self::ShortName),
+            "shortName" => Some(Self::ShortName),
+            "param" => Some(Self::Param),
             "paramId" => Some(Self::ParamId),
             "typeOfLevel" | "levtype" => Some(Self::TypeOfLevel),
             "level" | "levelist" => Some(Self::Level),
@@ -2861,6 +2866,25 @@ fn resolve_switch_col_kinds(
                     SwitchColKind::CentreSym
                 }
             }
+            ResolvedKeyId::Param => {
+                let is_numeric_lit = |l: &Literal| match l {
+                    Literal::Int(_) => true,
+                    Literal::Str(s) => {
+                        let t = s.trim();
+                        !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
+                    }
+                    _ => false,
+                };
+                if rows.iter().all(|r| is_numeric_lit(&r[col_idx].1)) {
+                    SwitchColKind::Int
+                } else if rows.iter().all(|r| {
+                    matches!(&r[col_idx].1, Literal::Str(_)) && !is_numeric_lit(&r[col_idx].1)
+                }) {
+                    SwitchColKind::Sym
+                } else {
+                    return None;
+                }
+            }
             ResolvedKeyId::ShortName
             | ResolvedKeyId::TypeOfLevel
             | ResolvedKeyId::GridType
@@ -2923,6 +2947,24 @@ fn literal_to_switch_val(
     }
 }
 
+fn build_switch_keys(
+    parsed_rows: &[Vec<(ResolvedKeyId, Literal)>],
+    col_kinds: &[SwitchColKind],
+    interner: &mut KeyInterner,
+    reg: &Registry,
+) -> Option<Vec<SwitchKey>> {
+    let mut switch_keys = Vec::with_capacity(parsed_rows.len());
+    for row in parsed_rows {
+        let mut tuple_vals = Vec::with_capacity(col_kinds.len());
+        for (col_idx, (_, lit)) in row.iter().enumerate() {
+            let sv = literal_to_switch_val(col_kinds[col_idx], lit, interner, reg)?;
+            tuple_vals.push(sv);
+        }
+        switch_keys.push(SwitchKey::from_vec(tuple_vals));
+    }
+    Some(switch_keys)
+}
+
 fn try_compile_if_chain(
     branches: &[(Expr, Vec<Stmt>)],
     else_branch: Option<&[Stmt]>,
@@ -2951,17 +2993,12 @@ fn try_compile_if_chain(
     let Some(col_kinds) = resolve_switch_col_kinds(&keys, &parsed_rows) else {
         return Ok(None);
     };
+    let Some(switch_keys) = build_switch_keys(&parsed_rows, &col_kinds, interner, reg) else {
+        return Ok(None);
+    };
 
     let mut table: HashMap<SwitchKey, Vec<CompiledStmt>> = HashMap::with_capacity(branches.len());
-    for (idx, (_, body)) in branches.iter().enumerate() {
-        let mut tuple_vals = Vec::with_capacity(keys.len());
-        for (col_idx, (_, lit)) in parsed_rows[idx].iter().enumerate() {
-            let Some(sv) = literal_to_switch_val(col_kinds[col_idx], lit, interner, reg) else {
-                return Ok(None);
-            };
-            tuple_vals.push(sv);
-        }
-        let sk = SwitchKey::from_vec(tuple_vals);
+    for (sk, (_, body)) in switch_keys.into_iter().zip(branches.iter()) {
         // In an `if / else if` chain, the first matching branch wins.
         if !table.contains_key(&sk) {
             let comp_body = compile_stmt_list(body, interner, reg, stats)?;
@@ -2993,10 +3030,16 @@ fn stmt_mutates_any(stmts: &[Stmt], keys: &[ResolvedKeyId]) -> bool {
                     if keys.contains(&rk) {
                         return true;
                     }
+                    if (rk == ResolvedKeyId::Level && keys.contains(&ResolvedKeyId::TopLevel))
+                        || (rk == ResolvedKeyId::TopLevel && keys.contains(&ResolvedKeyId::Level))
+                    {
+                        return true;
+                    }
                     // Setting shortName/paramId/discipline/etc. or step can cascade.
                     if matches!(
                         rk,
                         ResolvedKeyId::ShortName
+                            | ResolvedKeyId::Param
                             | ResolvedKeyId::ParamId
                             | ResolvedKeyId::Discipline
                             | ResolvedKeyId::ParameterCategory
@@ -3083,17 +3126,12 @@ fn try_compile_consecutive_ifs(
     let Some(col_kinds) = resolve_switch_col_kinds(&keys, &parsed_rows) else {
         return Ok(None);
     };
+    let Some(switch_keys) = build_switch_keys(&parsed_rows, &col_kinds, interner, reg) else {
+        return Ok(None);
+    };
 
     let mut table: HashMap<SwitchKey, Vec<CompiledStmt>> = HashMap::with_capacity(bodies.len());
-    for (idx, body) in bodies.iter().enumerate() {
-        let mut tuple_vals = Vec::with_capacity(keys.len());
-        for (col_idx, (_, lit)) in parsed_rows[idx].iter().enumerate() {
-            let Some(sv) = literal_to_switch_val(col_kinds[col_idx], lit, interner, reg) else {
-                return Ok(None);
-            };
-            tuple_vals.push(sv);
-        }
-        let sk = SwitchKey::from_vec(tuple_vals);
+    for (sk, body) in switch_keys.into_iter().zip(bodies.iter()) {
         let comp_body = compile_stmt_list(body, interner, reg, stats)?;
         table.entry(sk).or_default().extend(comp_body);
     }
@@ -3142,7 +3180,7 @@ fn extract_switch_val(
                 ResolvedKeyId::DataTime => keys.data_time,
                 ResolvedKeyId::ValidityDate => keys.validity_date,
                 ResolvedKeyId::ValidityTime => keys.validity_time,
-                ResolvedKeyId::ParamId => keys.param_id,
+                ResolvedKeyId::ParamId | ResolvedKeyId::Param => keys.param_id,
                 ResolvedKeyId::StartStep => keys.start_step.as_i64()?,
                 ResolvedKeyId::EndStep => keys.end_step.as_i64()?,
                 ResolvedKeyId::BitsPerValue => keys.bits_per_value as i64,
@@ -3165,7 +3203,7 @@ fn extract_switch_val(
         }
         SwitchColKind::Sym => {
             let sym = match rk {
-                ResolvedKeyId::ShortName => keys.short_name,
+                ResolvedKeyId::ShortName | ResolvedKeyId::Param => keys.short_name,
                 ResolvedKeyId::TypeOfLevel => keys.type_of_level,
                 ResolvedKeyId::GridType => keys.grid_type,
                 ResolvedKeyId::PackingType => keys.packing_type,
@@ -3219,7 +3257,9 @@ fn resolve_eval_val<'a>(
         ResolvedKeyId::DataTime => EvalVal::Int(keys.data_time),
         ResolvedKeyId::ValidityDate => EvalVal::Int(keys.validity_date),
         ResolvedKeyId::ValidityTime => EvalVal::Int(keys.validity_time),
-        ResolvedKeyId::ShortName => EvalVal::Str(interner.resolve(keys.short_name)),
+        ResolvedKeyId::ShortName | ResolvedKeyId::Param => {
+            EvalVal::Str(interner.resolve(keys.short_name))
+        }
         ResolvedKeyId::ParamId => EvalVal::Int(keys.param_id),
         ResolvedKeyId::TypeOfLevel => EvalVal::Str(interner.resolve(keys.type_of_level)),
         ResolvedKeyId::Level => EvalVal::Float(keys.level),
@@ -3635,6 +3675,31 @@ struct EvalExecState<'a> {
 }
 
 impl<'a> EvalExecState<'a> {
+    fn set_param_by_short_name(&mut self, sn: String) {
+        let k_mut = self.keys.to_mut();
+        let tol = self.interner.resolve(k_mut.type_of_level).to_string();
+        if let Some(spec) = self.reg.lookup_grib2_param(Some(&sn), None, Some(&tol)) {
+            k_mut.discipline = spec.discipline;
+            k_mut.parameter_category = spec.parameter_category;
+            k_mut.parameter_number = spec.parameter_number;
+        }
+        k_mut.short_name = self.interner.intern(&sn);
+        k_mut.cf_var_name = k_mut.short_name;
+        self.mutations.push(MutationOp::SetShortName(sn));
+    }
+
+    fn set_param_by_id(&mut self, pid: i64) {
+        let k_mut = self.keys.to_mut();
+        let tol = self.interner.resolve(k_mut.type_of_level).to_string();
+        if let Some(spec) = self.reg.lookup_grib2_param(None, Some(pid), Some(&tol)) {
+            k_mut.discipline = spec.discipline;
+            k_mut.parameter_category = spec.parameter_category;
+            k_mut.parameter_number = spec.parameter_number;
+        }
+        k_mut.param_id = pid;
+        self.mutations.push(MutationOp::SetParamId(pid));
+    }
+
     fn apply_set(&mut self, key: &str, value: &SetValue) -> Result<(), FilterError> {
         let lit = match value {
             SetValue::Literal(l) => l.clone(),
@@ -3762,28 +3827,30 @@ impl<'a> EvalExecState<'a> {
             }
             Some(ResolvedKeyId::ShortName) => {
                 let sn = lit_to_str(&lit);
-                let tol = self.interner.resolve(k_mut.type_of_level).to_string();
-                if let Some(spec) = self.reg.lookup_grib2_param(Some(&sn), None, Some(&tol)) {
-                    k_mut.discipline = spec.discipline;
-                    k_mut.parameter_category = spec.parameter_category;
-                    k_mut.parameter_number = spec.parameter_number;
+                self.set_param_by_short_name(sn);
+            }
+            Some(ResolvedKeyId::Param) => {
+                let numeric_pid = match &lit {
+                    Literal::Int(pid) => Some(*pid),
+                    Literal::Str(s)
+                        if !s.trim().is_empty() && s.trim().bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        s.trim().parse::<i64>().ok()
+                    }
+                    _ => None,
+                };
+                if let Some(pid) = numeric_pid {
+                    self.set_param_by_id(pid);
+                } else {
+                    let sn = lit_to_str(&lit);
+                    self.set_param_by_short_name(sn);
                 }
-                k_mut.short_name = self.interner.intern(&sn);
-                k_mut.cf_var_name = k_mut.short_name;
-                self.mutations.push(MutationOp::SetShortName(sn));
             }
             Some(ResolvedKeyId::ParamId) => {
                 let pid = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
                     msg: format!("invalid paramId value in set: {lit:?}"),
                 })?;
-                let tol = self.interner.resolve(k_mut.type_of_level).to_string();
-                if let Some(spec) = self.reg.lookup_grib2_param(None, Some(pid), Some(&tol)) {
-                    k_mut.discipline = spec.discipline;
-                    k_mut.parameter_category = spec.parameter_category;
-                    k_mut.parameter_number = spec.parameter_number;
-                }
-                k_mut.param_id = pid;
-                self.mutations.push(MutationOp::SetParamId(pid));
+                self.set_param_by_id(pid);
             }
             Some(ResolvedKeyId::Level) => {
                 let lvl = lit_to_f64(&lit).ok_or_else(|| FilterError::InvalidConfig {
@@ -3814,15 +3881,21 @@ impl<'a> EvalExecState<'a> {
                 let num = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
                     msg: format!("invalid number value in set: {lit:?}"),
                 })?;
+                let num_u8 = u8::try_from(num).map_err(|_| FilterError::InvalidConfig {
+                    msg: format!("number value {num} out of u8 range 0..=255"),
+                })?;
                 k_mut.number = Some(num);
-                self.mutations.push(MutationOp::SetNumber(num as u8));
+                self.mutations.push(MutationOp::SetNumber(num_u8));
             }
             Some(ResolvedKeyId::TotalNumber) => {
                 let tot = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
                     msg: format!("invalid totalNumber value in set: {lit:?}"),
                 })?;
+                let tot_u8 = u8::try_from(tot).map_err(|_| FilterError::InvalidConfig {
+                    msg: format!("totalNumber value {tot} out of u8 range 0..=255"),
+                })?;
                 k_mut.total_number = Some(tot);
-                self.mutations.push(MutationOp::SetTotalNumber(tot as u8));
+                self.mutations.push(MutationOp::SetTotalNumber(tot_u8));
             }
             Some(ResolvedKeyId::PackingType) => {
                 let pt = lit_to_str(&lit);
@@ -5920,25 +5993,28 @@ pub fn parse_packing_spec(
     }
 }
 
-fn grib2_pdt_offsets(sec4: &[u8]) -> Option<(i64, usize, usize)> {
-    if sec4.len() < 11 {
-        return None;
+fn read_stat_tr_offset_sec(s4: &[u8], stat_pos: usize) -> i128 {
+    let nr = s4[stat_pos + 7] as usize;
+    let tr_off = if nr == 1 && stat_pos + 24 <= s4.len() {
+        stat_pos + 12
+    } else if nr >= 2 && stat_pos + 12 + nr * 12 <= s4.len() {
+        let mut chosen = 0usize;
+        for i in 0..nr {
+            if s4[stat_pos + 12 + i * 12 + 1] == 2 {
+                chosen = i;
+                break;
+            }
+        }
+        stat_pos + 12 + chosen * 12
+    } else {
+        return 0;
+    };
+    let tr_unit = s4[tr_off + 2] as i64;
+    let tr_len = u32_be(&s4[tr_off + 3..tr_off + 7]);
+    if tr_len == 0xffff_ffff {
+        return 0;
     }
-    let pdt = u16_be(&sec4[7..9]) as i64;
-    let mut pos = 11usize; // 9 + 2 (category, number)
-    match pdt {
-        40..=43 => pos += 2,
-        57 | 58 | 67 | 68 => pos += 4,
-        76..=79 => pos += 3,
-        44..=47 | 50 | 85 => pos += 13,
-        48 | 49 => pos += 24,
-        70..=73 => pos += 4,
-        _ => {}
-    }
-    let ft_bytes = if pdt == 44 { 9usize } else { 11usize };
-    let ft_pos = pos;
-    let surf_pos = ft_pos + ft_bytes;
-    Some((pdt, ft_pos, surf_pos))
+    grib2_unit_to_seconds(tr_unit).map_or(0, |tu| (tr_len as i128) * (tu as i128))
 }
 
 fn apply_grib2_mutations(
@@ -5957,6 +6033,22 @@ fn apply_grib2_mutations(
         msg: "GRIB2 message missing Section 4".to_string(),
     })?;
 
+    let mut cached_layout: Option<crate::pdt_ext::Grib2PdtLayout> = None;
+    let mut active_isobaric_pa: Option<bool> = None;
+    let mut recompute_stat_end = false;
+
+    let get_layout = |cached: &mut Option<crate::pdt_ext::Grib2PdtLayout>,
+                      msg_buf: &[u8]|
+     -> Result<crate::pdt_ext::Grib2PdtLayout, FilterError> {
+        if let Some(l) = *cached {
+            return Ok(l);
+        }
+        let s4 = &msg_buf[s4_span.offset..s4_span.offset + s4_span.len];
+        let l = compute_grib2_pdt_layout(s4).map_err(|msg| FilterError::Unsupported { msg })?;
+        *cached = Some(l);
+        Ok(l)
+    };
+
     for op in mutations {
         match op {
             MutationOp::SetDiscipline(d) => {
@@ -5972,6 +6064,7 @@ fn apply_grib2_mutations(
                     s1[14] = m;
                     s1[15] = d;
                 }
+                recompute_stat_end = true;
             }
             MutationOp::SetDataTime(time) => {
                 let s1 = &mut msg[s1_span.offset..s1_span.offset + s1_span.len];
@@ -5981,6 +6074,7 @@ fn apply_grib2_mutations(
                     s1[16] = hh;
                     s1[17] = mm;
                 }
+                recompute_stat_end = true;
             }
             MutationOp::SetCentreInt(code) => {
                 let s1 = &mut msg[s1_span.offset..s1_span.offset + s1_span.len];
@@ -6035,98 +6129,184 @@ fn apply_grib2_mutations(
                 }
             }
             MutationOp::SetForecastTime(ft) => {
-                let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                if let Some((pdt, ft_pos, _)) = grib2_pdt_offsets(s4) {
-                    if pdt == 44 && ft_pos + 9 <= s4.len() {
-                        s4[ft_pos + 7..ft_pos + 9].copy_from_slice(&(*ft as u16).to_be_bytes());
-                    } else if ft_pos + 11 <= s4.len() {
-                        let enc = encode_signed4(*ft)?;
-                        s4[ft_pos + 7..ft_pos + 11].copy_from_slice(&enc);
-                    }
+                let layout = get_layout(&mut cached_layout, msg)?;
+                let ft_pos = layout.ft_pos.ok_or_else(|| FilterError::Unsupported {
+                    msg: format!(
+                        "PDT 4.{} does not support forecastTime mutation",
+                        layout.pdt
+                    ),
+                })?;
+                if layout.ft_bytes <= 3 {
+                    return Err(FilterError::Unsupported {
+                        msg: format!("PDT 4.{} has no forecastTime field", layout.pdt),
+                    });
                 }
+                let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                if ft_pos + layout.ft_bytes > s4.len() {
+                    return Err(FilterError::InvalidConfig {
+                        msg: format!("truncated Section 4 forecastTime in PDT 4.{}", layout.pdt),
+                    });
+                }
+                // `FilterKeys` evaluates `set step = ...` in hours (`step_unit = 1`).
+                s4[ft_pos + 6] = 1;
+                if layout.ft_bytes == 9 {
+                    let ft_u16 = u16::try_from(*ft).map_err(|_| FilterError::InvalidConfig {
+                        msg: format!(
+                            "PDT 4.44 2-byte forecastTime {ft} out of u16 range 0..=65535"
+                        ),
+                    })?;
+                    s4[ft_pos + 7..ft_pos + 9].copy_from_slice(&ft_u16.to_be_bytes());
+                } else {
+                    let enc = encode_signed4(*ft)?;
+                    s4[ft_pos + 7..ft_pos + 11].copy_from_slice(&enc);
+                }
+                recompute_stat_end = true;
             }
             MutationOp::SetLevel(lvl) => {
+                let layout = get_layout(&mut cached_layout, msg)?;
+                let surf_pos = layout.surf_pos.ok_or_else(|| FilterError::Unsupported {
+                    msg: format!("PDT 4.{} has no fixed-surface level field", layout.pdt),
+                })?;
                 let ps = if s1_span.len >= 20 {
                     msg[s1_span.offset + 19]
                 } else {
                     0
                 };
                 let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                if let Some((pdt, _, surf_pos)) = grib2_pdt_offsets(s4) {
-                    if !matches!(pdt, 32..=34) && surf_pos + 6 <= s4.len() {
-                        let surf_type = s4[surf_pos];
-                        let mult = if surf_type == 100 { 100.0 } else { 1.0 };
-                        let (sf, sv) = encode_surface_level(*lvl * mult, surf_type, ps)?;
-                        s4[surf_pos + 1] = match sf {
-                            Some(v) => encode_signed1(v as i64)?,
-                            None => 0xff,
-                        };
-                        s4[surf_pos + 2..surf_pos + 6]
-                            .copy_from_slice(&sv.unwrap_or(0xffff_ffff).to_be_bytes());
-                    }
+                if surf_pos + 6 > s4.len() {
+                    return Err(FilterError::InvalidConfig {
+                        msg: format!("truncated Section 4 fixed surface in PDT 4.{}", layout.pdt),
+                    });
                 }
+                let is_pa = *active_isobaric_pa.get_or_insert_with(|| {
+                    s4[surf_pos] == 100
+                        && s4[surf_pos + 1] == 0
+                        && u32_be(&s4[surf_pos + 2..surf_pos + 6]) < 100
+                });
+                let surf_type = s4[surf_pos];
+                let mult = if surf_type == 100 && !is_pa {
+                    100.0
+                } else {
+                    1.0
+                };
+                let (sf, sv) = encode_surface_level(*lvl * mult, surf_type, ps)?;
+                s4[surf_pos + 1] = match sf {
+                    Some(v) => encode_signed1(v as i64)?,
+                    None => 0xff,
+                };
+                s4[surf_pos + 2..surf_pos + 6]
+                    .copy_from_slice(&sv.unwrap_or(0xffff_ffff).to_be_bytes());
             }
             MutationOp::SetTypeOfLevel(tol) => {
+                let layout = get_layout(&mut cached_layout, msg)?;
+                let surf_pos = layout.surf_pos.ok_or_else(|| FilterError::Unsupported {
+                    msg: format!(
+                        "PDT 4.{} has no fixed-surface typeOfLevel field",
+                        layout.pdt
+                    ),
+                })?;
                 if let Some((surf_type, _)) = type_of_level_to_grib2_surface(tol) {
                     let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                    if let Some((pdt, _, surf_pos)) = grib2_pdt_offsets(s4) {
-                        if !matches!(pdt, 32..=34) && surf_pos < s4.len() {
-                            s4[surf_pos] = surf_type;
-                        }
+                    if surf_pos < s4.len() {
+                        s4[surf_pos] = surf_type;
                     }
+                    active_isobaric_pa = Some(tol == "isobaricInPa");
                 }
             }
             MutationOp::SetNumber(num) => {
+                let layout = get_layout(&mut cached_layout, msg)?;
+                let pos = layout.number_pos.ok_or_else(|| FilterError::Unsupported {
+                    msg: format!("PDT 4.{} has no perturbationNumber field", layout.pdt),
+                })?;
                 let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                if let Some((pdt, _, surf_pos)) = grib2_pdt_offsets(s4) {
-                    let ens_pos = surf_pos + 12;
-                    if matches!(
-                        pdt,
-                        1 | 11
-                            | 41
-                            | 43
-                            | 45
-                            | 47
-                            | 54
-                            | 58
-                            | 59
-                            | 63
-                            | 68
-                            | 71
-                            | 73
-                            | 77
-                            | 79
-                            | 85
-                    ) && ens_pos + 2 < s4.len()
-                    {
-                        s4[ens_pos + 1] = *num;
-                    }
+                if pos >= s4.len() {
+                    return Err(FilterError::InvalidConfig {
+                        msg: format!(
+                            "truncated Section 4 perturbationNumber in PDT 4.{}",
+                            layout.pdt
+                        ),
+                    });
                 }
+                s4[pos] = *num;
             }
             MutationOp::SetTotalNumber(tot) => {
+                let layout = get_layout(&mut cached_layout, msg)?;
+                let pos = layout
+                    .total_number_pos
+                    .ok_or_else(|| FilterError::Unsupported {
+                        msg: format!(
+                            "PDT 4.{} has no numberOfForecastsInEnsemble field",
+                            layout.pdt
+                        ),
+                    })?;
                 let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                if let Some((pdt, _, surf_pos)) = grib2_pdt_offsets(s4) {
-                    let ens_pos = surf_pos + 12;
-                    if matches!(
-                        pdt,
-                        1 | 11
-                            | 41
-                            | 43
-                            | 45
-                            | 47
-                            | 54
-                            | 58
-                            | 59
-                            | 63
-                            | 68
-                            | 71
-                            | 73
-                            | 77
-                            | 79
-                            | 85
-                    ) && ens_pos + 2 < s4.len()
-                    {
-                        s4[ens_pos + 2] = *tot;
+                if pos >= s4.len() {
+                    return Err(FilterError::InvalidConfig {
+                        msg: format!("truncated Section 4 totalNumber in PDT 4.{}", layout.pdt),
+                    });
+                }
+                s4[pos] = *tot;
+            }
+        }
+    }
+
+    if recompute_stat_end {
+        let s4_ro = &msg[s4_span.offset..s4_span.offset + s4_span.len];
+        let pdt_ro = if s4_ro.len() >= 9 {
+            u16_be(&s4_ro[7..9]) as i64
+        } else {
+            -1
+        };
+        let layout_opt = match get_layout(&mut cached_layout, msg) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                if gribx_registry::dispatch::is_statistical_pdt(pdt_ro) {
+                    return Err(e);
+                }
+                None
+            }
+        };
+        if let Some(layout) = layout_opt {
+            if let (Some(stat_pos), Some(ft_pos)) = (layout.stat_pos, layout.ft_pos) {
+                if layout.ft_bytes > 3 && s1_span.len >= 18 {
+                    let (year, month, day, hour, minute, second) = {
+                        let s1 = &msg[s1_span.offset..s1_span.offset + s1_span.len];
+                        (
+                            u16_be(&s1[12..14]) as i64,
+                            s1[14] as i64,
+                            s1[15] as i64,
+                            s1[16] as i64,
+                            s1[17] as i64,
+                            if s1.len() >= 19 { s1[18] as i64 } else { 0 },
+                        )
+                    };
+                    let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                    if ft_pos + layout.ft_bytes <= s4.len() && stat_pos + 12 <= s4.len() {
+                        let ft_unit = s4[ft_pos + 6] as i64;
+                        let ft_val = if layout.ft_bytes == 9 {
+                            u16_be(&s4[ft_pos + 7..ft_pos + 9]) as i64
+                        } else {
+                            signed4(&s4[ft_pos + 7..ft_pos + 11])
+                        };
+                        if let Some(ft_u_sec) = grib2_unit_to_seconds(ft_unit) {
+                            let tr_offset_sec = read_stat_tr_offset_sec(s4, stat_pos);
+                            let total_sec = (ft_val as i128) * (ft_u_sec as i128) + tr_offset_sec;
+                            let (ey_i64, em, ed, eh, emin, esec) = add_seconds_to_datetime(
+                                year, month, day, hour, minute, second, total_sec,
+                            );
+                            let eyear =
+                                u16::try_from(ey_i64).map_err(|_| FilterError::InvalidConfig {
+                                    msg: format!(
+                                        "endOfOverallTimeInterval year {ey_i64} out of u16 range"
+                                    ),
+                                })?;
+                            s4[stat_pos..stat_pos + 2].copy_from_slice(&eyear.to_be_bytes());
+                            s4[stat_pos + 2] = em;
+                            s4[stat_pos + 3] = ed;
+                            s4[stat_pos + 4] = eh;
+                            s4[stat_pos + 5] = emin;
+                            s4[stat_pos + 6] = esec;
+                        }
                     }
                 }
             }
@@ -8371,5 +8551,153 @@ mod tests {
         )
         .unwrap();
         assert!(cmp.is_equal);
+    }
+
+    #[test]
+    fn switch_compiler_param_int_and_level_toplevel_cascade() {
+        let dir = TempDir::new("switch_param_level");
+        let reg = Registry::global();
+
+        let vals = vec![280.0_f64; 6];
+        let mut s_t = Grib2EncodeSpec::default();
+        s_t.grid = GridSpec::RegularLl {
+            ni: 3,
+            nj: 2,
+            lat_first: 10.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 10.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        s_t.discipline = 0;
+        s_t.parameter_category = 0;
+        s_t.parameter_number = 0; // paramId 130 (t)
+        s_t.type_of_first_fixed_surface = 100;
+        s_t.scale_factor_of_first_fixed_surface = Some(0);
+        s_t.scaled_value_of_first_fixed_surface = Some(50000);
+        let m_t = encode_grib2_message(
+            InputValues::F64(&vals),
+            &s_t,
+            PackingSpec::Ieee { precision: 1 },
+        )
+        .unwrap();
+
+        let mut s_u = s_t.clone();
+        s_u.parameter_category = 2;
+        s_u.parameter_number = 2; // paramId 131 (u)
+        let m_u = encode_grib2_message(
+            InputValues::F64(&vals),
+            &s_u,
+            PackingSpec::Ieee { precision: 1 },
+        )
+        .unwrap();
+
+        let src = dir.path.join("in.grib2");
+        let mut combined = m_t;
+        combined.extend_from_slice(&m_u);
+        fs::write(&src, &combined).unwrap();
+
+        let out_t = dir.path.join("out_t.grib2");
+        let out_u = dir.path.join("out_u.grib2");
+        let out_850 = dir.path.join("out_850.grib2");
+
+        // 1. Multi-branch `param == <int>` must compile to O(1) switch and match paramId
+        let rules_param = format!(
+            "if (param == 130) {{ write \"{}\"; }}\nelse if (param == 131) {{ write \"{}\"; }}",
+            out_t.display(),
+            out_u.display()
+        );
+        let parsed = parse_filter_rules(&rules_param).unwrap();
+        let mut interner = KeyInterner::default();
+        let compiled = compile_filter_rules(&parsed, &mut interner, reg).unwrap();
+        assert_eq!(compiled.switch_count, 1);
+
+        let rep =
+            filter_grib_file(&src, Some(&rules_param), &FilterConfig::default(), reg).unwrap();
+        assert_eq!(rep.matched_messages, 2);
+        assert!(out_t.exists() && out_u.exists());
+
+        // 2. `set level = 850` followed by `if (topLevel == 850)` must not fuse into disjoint switch
+        let rules_cascade = format!(
+            "if (topLevel == 500) {{ set level = 850; }}\nif (topLevel == 850) {{ write \"{}\"; }}",
+            out_850.display()
+        );
+        let rep2 =
+            filter_grib_file(&src, Some(&rules_cascade), &FilterConfig::default(), reg).unwrap();
+        assert_eq!(rep2.matched_messages, 2);
+        let insp = inspect_grib_headers(&out_850, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp.records.len(), 2);
+        assert!(insp.records.iter().all(|r| r.level == 850.0));
+    }
+
+    #[test]
+    fn grib2_mutation_rejects_unsupported_pdt_and_preserves_isobaric_pa() {
+        let dir = TempDir::new("mut_pdt_pa");
+        let reg = Registry::global();
+        let vals = vec![280.0_f64; 6];
+        let mut spec = Grib2EncodeSpec::default();
+        spec.grid = GridSpec::RegularLl {
+            ni: 3,
+            nj: 2,
+            lat_first: 10.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 10.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        spec.type_of_first_fixed_surface = 100;
+        spec.scale_factor_of_first_fixed_surface = Some(0);
+        spec.scaled_value_of_first_fixed_surface = Some(50000);
+        let msg = encode_grib2_message(
+            InputValues::F64(&vals),
+            &spec,
+            PackingSpec::Ieee { precision: 1 },
+        )
+        .unwrap();
+
+        let src = dir.path.join("pl.grib2");
+        let dst = dir.path.join("pa.grib2");
+        fs::write(&src, &msg).unwrap();
+
+        let rules = format!(
+            "set typeOfLevel = \"isobaricInPa\";\nset level = 50;\nwrite \"{}\";",
+            dst.display()
+        );
+        filter_grib_file(&src, Some(&rules), &FilterConfig::default(), reg).unwrap();
+        let insp = inspect_grib_headers(&dst, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp.records[0].type_of_level, "isobaricInPa");
+        assert_eq!(insp.records[0].level, 50.0);
+
+        // Unsupported PDT (e.g. 4.95) must fail cleanly instead of corrupting Section 4
+        let mut bad = msg.clone();
+        let subs = scan_bytes(&bad);
+        let s4 = subs[0].sections[4].unwrap();
+        bad[s4.offset + 7..s4.offset + 9].copy_from_slice(&95u16.to_be_bytes());
+        let bad_src = dir.path.join("bad_pdt.grib2");
+        let bad_dst = dir.path.join("bad_out.grib2");
+        fs::write(&bad_src, &bad).unwrap();
+        let err = filter_grib_file(
+            &bad_src,
+            Some(&format!(
+                "set level = 100; write \"{}\";",
+                bad_dst.display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("4.95"));
     }
 }
