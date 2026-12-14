@@ -672,10 +672,18 @@ pub fn append_log_simple_sections_5_6_7<'a>(
         }
     }
 
+    if let Some(b_user) = pre_processing_parameter {
+        if !b_user.is_finite() {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!("Template 5.61 preProcessingParameter={b_user} must be finite"),
+            });
+        }
+    }
+
     let b_f32: f32 = if n_coded == 0 {
         pre_processing_parameter.unwrap_or(0.0)
     } else if let Some(b_user) = pre_processing_parameter {
-        if !b_user.is_finite() || min_raw + (b_user as f64) <= 0.0 {
+        if min_raw + (b_user as f64) <= 0.0 {
             return Err(EncodeError::InvalidParameter {
                 msg: format!(
                     "Template 5.61 preProcessingParameter={b_user} must satisfy min_val + b > 0 (min_val={min_raw})"

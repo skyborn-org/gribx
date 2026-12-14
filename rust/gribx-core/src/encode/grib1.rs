@@ -3,8 +3,8 @@
 use crate::bitstream::{ibm_to_f64, signed2, u24_be, u32_be, u64_be};
 use crate::encode::common::{
     bits_needed_u64, compute_binary_scale, compute_latlon_increments,
-    compute_second_order_bit_widths, estimate_laplacian_operator, quantize_nonneg,
-    scan_values_grib1 as scan_values, split_groups_dynamic, values_are_constant,
+    compute_second_order_bit_widths, default_gaussian_lon_last, estimate_laplacian_operator,
+    quantize_nonneg, scan_values_grib1 as scan_values, split_groups_dynamic, values_are_constant,
     InputFloat as Grib1InputFloat, ValueScan,
 };
 use crate::encode::packing::{encode_signed2, DirectBitWriter, InputValues};
@@ -578,7 +578,8 @@ fn build_grib1_section2(spec: &Grib1EncodeSpec) -> Result<Vec<u8>, EncodeError> 
             };
             let lat1 = lat_first.unwrap_or(def_lat1);
             let lat2 = lat_last.unwrap_or(def_lat2);
-            let lon2 = lon_last.unwrap_or(360.0 - 360.0 / (*ni as f64));
+            let lon2 = lon_last
+                .unwrap_or_else(|| default_gaussian_lon_last(*lon_first, *ni, *i_scans_negatively));
             let (di_v, _) = compute_latlon_increments(
                 *ni,
                 *nj,
@@ -820,8 +821,10 @@ fn build_grib1_section2(spec: &Grib1EncodeSpec) -> Result<Vec<u8>, EncodeError> 
             };
             let lat1 = lat_first.unwrap_or(def_lat1);
             let lat2 = lat_last.unwrap_or(def_lat2);
-            let max_pl = (*pl.iter().max().unwrap_or(&1)).max(1);
-            let lon2 = lon_last.unwrap_or_else(|| 360.0 - 360.0 / (max_pl as f64));
+            let max_pl = (*pl.iter().max().unwrap_or(&1)).max(1) as u32;
+            let lon2 = lon_last.unwrap_or_else(|| {
+                default_gaussian_lon_last(*lon_first, max_pl, *i_scans_negatively)
+            });
             let scan = pack_grib1_scan(
                 *i_scans_negatively,
                 *j_scans_positively,
@@ -929,6 +932,13 @@ fn compute_grib1_scale(
     }
 
     let d_factor = 10.0_f64.powi(requested_dec_scale as i32);
+    if d_factor == 0.0 || !d_factor.is_finite() {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!(
+                "decimal_scale_factor={requested_dec_scale} underflows or overflows IEEE f64 scaling factor"
+            ),
+        });
+    }
     let min_scaled = scan.min_raw * d_factor;
     let max_scaled = scan.max_raw * d_factor;
     if !min_scaled.is_finite() || !max_scaled.is_finite() {
@@ -938,11 +948,26 @@ fn compute_grib1_scale(
             ),
         });
     }
+    if max_scaled - min_scaled == 0.0 {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!(
+                "scaled value range [{min_scaled}, {max_scaled}] underflows to zero with decimal_scale_factor={requested_dec_scale}"
+            ),
+        });
+    }
 
     let ref_bytes = encode_ibm_f32_floor(min_scaled)?;
     let ref_f64 = ibm_to_f64(u32::from_be_bytes(ref_bytes));
     let range = max_scaled - ref_f64;
     if range <= 0.0 {
+        if !scan.min_raw.is_finite() || scan.min_raw.abs() > IBM_MAX_F64 {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!(
+                    "constant value {} overflows IBM f32 referenceValue",
+                    scan.min_raw
+                ),
+            });
+        }
         let const_bytes = encode_ibm_f32(scan.min_raw);
         return Ok(Grib1ScaleParams {
             ref_bytes: const_bytes,
@@ -2871,8 +2896,27 @@ pub fn bundle_grib2_messages_to_writer<T: AsRef<[u8]>, W: std::io::Write>(
     writer: &mut W,
     path_for_err: &str,
 ) -> Result<usize, EncodeError> {
+    let mut written = 0usize;
+    let mut emitted = 0usize;
+    bundle_grib2_messages_to_writer_tracked(
+        messages,
+        writer,
+        path_for_err,
+        &mut written,
+        &mut emitted,
+    )?;
+    Ok(written)
+}
+
+pub(crate) fn bundle_grib2_messages_to_writer_tracked<T: AsRef<[u8]>, W: std::io::Write>(
+    messages: &[T],
+    writer: &mut W,
+    path_for_err: &str,
+    written: &mut usize,
+    emitted: &mut usize,
+) -> Result<(), EncodeError> {
     if messages.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
 
     let mut all_fields = Vec::with_capacity(messages.len());
@@ -2880,7 +2924,6 @@ pub fn bundle_grib2_messages_to_writer<T: AsRef<[u8]>, W: std::io::Write>(
         all_fields.extend(parse_grib2_fields(msg.as_ref())?);
     }
 
-    let mut written = 0usize;
     let mut idx = 0usize;
     while idx < all_fields.len() {
         let first = &all_fields[idx];
@@ -2927,11 +2970,12 @@ pub fn bundle_grib2_messages_to_writer<T: AsRef<[u8]>, W: std::io::Write>(
             writer.write_all(f.sec7).map_err(map_io)?;
         }
         writer.write_all(b"7777").map_err(map_io)?;
-        written += group_len;
+        *written += group_len;
+        *emitted += end - idx;
         idx = end;
     }
 
-    Ok(written)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -212,6 +212,12 @@ fn run_detached_batches(
                     )?;
                 }
                 DetachedBatch::Grib1(g1_jobs) => {
+                    if bundle_submessages {
+                        return Err(EncodeError::InvalidParameter {
+                            msg: "bundle_submessages=True is only supported for GRIB edition 2"
+                                .to_string(),
+                        });
+                    }
                     total += sw.write_jobs_grib1_with_progress(
                         g1_jobs,
                         64,
@@ -462,7 +468,7 @@ fn write_grib_from_template_file<'py>(
         } else {
             Some(row_ko_obj.extract()?)
         };
-        let merged_ko = merge_pydicts(py, row_ko.as_ref(), key_overrides.as_ref())?;
+        let merged_ko = merge_pydicts(py, key_overrides.as_ref(), row_ko.as_ref())?;
 
         let mut matched =
             tpl_file.match_entries(match_sn.as_deref(), match_cf.as_deref(), match_pid);
@@ -754,6 +760,7 @@ fn prepare_template_file_batch_kind(
     tf: &TemplateFile,
     entry_idx: usize,
     requested_edition: Option<u8>,
+    bundle_submessages: bool,
     packing: Option<&str>,
     bits_per_value: Option<u8>,
     decimal_scale_factor: Option<i16>,
@@ -772,6 +779,11 @@ fn prepare_template_file_batch_kind(
                 "template submessage edition {tpl_ed} does not match requested edition={req_ed}"
             )));
         }
+    }
+    if bundle_submessages && tpl_ed == 1 {
+        return Err(PyValueError::new_err(
+            "bundle_submessages=True is only supported for GRIB edition 2",
+        ));
     }
     if tpl_ed == 1 {
         let pack = build_tpl_grib1_packing(
@@ -1247,7 +1259,7 @@ impl PyGribWriter {
         precision=1,
         template=None,
         definitions_path=None,
-        edition=2,
+        edition=None,
         sub_index=None,
         key_overrides=None,
     ))]
@@ -1263,15 +1275,18 @@ impl PyGribWriter {
         precision: u8,
         template: Option<&Bound<'py, PyAny>>,
         definitions_path: Option<Vec<String>>,
-        edition: u8,
+        edition: Option<u8>,
         sub_index: Option<usize>,
         key_overrides: Option<Bound<'py, PyDict>>,
     ) -> PyResult<usize> {
-        if !matches!(edition, 1 | 2) {
-            return Err(PyValueError::new_err(format!(
-                "unsupported GRIB edition {edition}, expected 1 or 2"
-            )));
+        if let Some(ed) = edition {
+            if !matches!(ed, 1 | 2) {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported GRIB edition {ed}, expected 1 or 2"
+                )));
+            }
         }
+        let default_ed = edition.unwrap_or(2);
         let mut owners: Vec<Py<PyAny>> = Vec::with_capacity(2);
         let send_vals = extract_input_values(values, &mut owners)?;
         let call_overlay = load_registry_with_opt_overlay(definitions_path)?;
@@ -1327,7 +1342,7 @@ impl PyGribWriter {
         let job = if let Some(tmpl_obj) = template {
             let send_tmpl = extract_bytes_like(py, tmpl_obj, &mut owners)?;
             let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
-            if edition == 1 {
+            if default_ed == 1 {
                 let tpl_packing = build_tpl_grib1_packing(
                     packing,
                     bits_per_value,
@@ -1375,13 +1390,15 @@ impl PyGribWriter {
             let (tpl_slice, tpl_sub_idx, tpl_ed) = tf
                 .submessage_slice(entry_idx)
                 .ok_or_else(|| PyIndexError::new_err("template entry index out of range"))?;
-            let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
-            if tpl_ed == 1 || edition == 1 {
-                if tpl_ed != 1 {
+            if let Some(req_ed) = edition {
+                if req_ed != tpl_ed {
                     return Err(PyValueError::new_err(format!(
-                        "template submessage edition {tpl_ed} does not match edition=1"
+                        "template submessage edition {tpl_ed} does not match requested edition={req_ed}"
                     )));
                 }
+            }
+            let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
+            if tpl_ed == 1 {
                 let tpl_packing = build_tpl_grib1_packing(
                     packing,
                     bits_per_value,
@@ -1421,7 +1438,7 @@ impl PyGribWriter {
             }
         } else if let Some(ref tb) = self.template_bytes {
             let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
-            if edition == 1 {
+            if default_ed == 1 {
                 let tpl_packing = build_tpl_grib1_packing(
                     packing,
                     bits_per_value,
@@ -1461,7 +1478,7 @@ impl PyGribWriter {
             }
         } else {
             let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
-            if edition == 1 {
+            if default_ed == 1 {
                 let spec = parse_grib1_encode_spec(eff_meta.as_ref(), send_vals.len(), reg)?;
                 let g1_packing = match packing {
                     Some(pack_name) => parse_grib1_packing(
@@ -1626,7 +1643,7 @@ impl PyGribWriter {
     #[pyo3(signature = (
         items,
         definitions_path=None,
-        edition=2,
+        edition=None,
         key_overrides=None,
         bundle_submessages=false,
         template_path=None,
@@ -1636,21 +1653,24 @@ impl PyGribWriter {
         py: Python<'py>,
         items: &Bound<'py, PyAny>,
         definitions_path: Option<Vec<String>>,
-        edition: u8,
+        edition: Option<u8>,
         key_overrides: Option<Bound<'py, PyDict>>,
         bundle_submessages: bool,
         template_path: Option<PathBuf>,
     ) -> PyResult<usize> {
-        if !matches!(edition, 1 | 2) {
-            return Err(PyValueError::new_err(format!(
-                "unsupported GRIB edition {edition}, expected 1 or 2"
-            )));
+        if let Some(ed) = edition {
+            if !matches!(ed, 1 | 2) {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported GRIB edition {ed}, expected 1 or 2"
+                )));
+            }
+            if ed == 1 && bundle_submessages {
+                return Err(PyValueError::new_err(
+                    "bundle_submessages=True is only supported for GRIB edition 2",
+                ));
+            }
         }
-        if edition == 1 && bundle_submessages {
-            return Err(PyValueError::new_err(
-                "bundle_submessages=True is only supported for GRIB edition 2",
-            ));
-        }
+        let default_ed = edition.unwrap_or(2);
 
         let call_overlay = load_registry_with_opt_overlay(definitions_path)?;
         let reg = self.effective_registry(&call_overlay);
@@ -1713,7 +1733,7 @@ impl PyGribWriter {
             } else {
                 Some(ko_obj.extract()?)
             };
-            let merged_ko = merge_pydicts(py, row_ko.as_ref(), key_overrides.as_ref())?;
+            let merged_ko = merge_pydicts(py, key_overrides.as_ref(), row_ko.as_ref())?;
             let eff_meta = merge_pydicts(py, meta_dict.as_ref(), merged_ko.as_ref())?;
 
             let kind = if let Some(tpl) = row_tmpl {
@@ -1722,7 +1742,7 @@ impl PyGribWriter {
                 let kind = prepare_template_bytes_batch_kind(
                     tpl_idx,
                     tpl_slice,
-                    edition,
+                    default_ed,
                     sub_idx_opt,
                     packing_opt.as_deref(),
                     bpv_opt,
@@ -1742,18 +1762,11 @@ impl PyGribWriter {
                     merged_ko.as_ref(),
                     sub_idx_opt,
                 )?;
-                let (_, _, tpl_ed) = tf
-                    .submessage_slice(entry_idx)
-                    .ok_or_else(|| PyIndexError::new_err("template entry index out of range"))?;
-                if edition == 1 && tpl_ed != 1 {
-                    return Err(PyValueError::new_err(format!(
-                        "template submessage edition {tpl_ed} does not match edition=1"
-                    )));
-                }
                 prepare_template_file_batch_kind(
                     tf,
                     entry_idx,
-                    None,
+                    edition,
+                    bundle_submessages,
                     packing_opt.as_deref(),
                     bpv_opt,
                     dec_opt,
@@ -1768,7 +1781,7 @@ impl PyGribWriter {
                 prepare_template_bytes_batch_kind(
                     tpl_idx,
                     tpl_slice,
-                    edition,
+                    default_ed,
                     sub_idx_opt,
                     packing_opt.as_deref(),
                     bpv_opt,
@@ -1779,7 +1792,7 @@ impl PyGribWriter {
                     eff_meta.as_ref(),
                     reg,
                 )?
-            } else if edition == 1 {
+            } else if default_ed == 1 {
                 let spec = parse_grib1_encode_spec(eff_meta.as_ref(), val_len, reg)?;
                 let g1_packing = match packing_opt.as_deref() {
                     Some(pack_name) => {
@@ -2015,6 +2028,7 @@ impl PyGribWriter {
                     tf,
                     entry_idx,
                     edition,
+                    bundle_submessages,
                     packing,
                     bits_per_value,
                     decimal_scale_factor,

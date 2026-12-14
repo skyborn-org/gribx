@@ -179,18 +179,43 @@ pub(crate) fn maxn_u64(bpv: u8) -> u64 {
 
 #[inline]
 pub(crate) fn compute_binary_scale(range: f64, requested_bpv: u8) -> Result<i16, EncodeError> {
+    if !range.is_finite() || range <= 0.0 || requested_bpv == 0 {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!(
+                "invalid binary scale input range={range}, bits_per_value={requested_bpv}"
+            ),
+        });
+    }
     let max_int = maxn_u64(requested_bpv) as f64;
     let ratio = range / max_int;
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!("computed binary scale ratio {ratio} out of representable f64 bounds"),
+        });
+    }
     let mut e = ratio.log2().ceil() as i32;
-    while e > -32767 && (range * 2.0_f64.powi(-(e - 1))).round() <= max_int {
+    if !(-1023..=1023).contains(&e) {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!("computed binary scale factor {e} out of representable f64 2^±E bounds"),
+        });
+    }
+    while e > -1023 && (range * 2.0_f64.powi(-(e - 1))).round() <= max_int {
         e -= 1;
     }
-    while e < 32767 && (range * 2.0_f64.powi(-e)).round() > max_int {
+    while e < 1023 && (range * 2.0_f64.powi(-e)).round() > max_int {
         e += 1;
     }
-    if !(-32767..=32767).contains(&e) {
+    let inv_scale = 2.0_f64.powi(-e);
+    let fwd_scale = 2.0_f64.powi(e);
+    if !(-1023..=1023).contains(&e)
+        || !inv_scale.is_finite()
+        || inv_scale == 0.0
+        || !fwd_scale.is_finite()
+        || fwd_scale == 0.0
+        || (range * inv_scale).round() > max_int
+    {
         return Err(EncodeError::InvalidParameter {
-            msg: format!("computed binary scale factor {e} out of WMO signed2 range"),
+            msg: format!("computed binary scale factor {e} out of representable f64 2^±E bounds"),
         });
     }
     Ok(e as i16)
@@ -241,12 +266,26 @@ pub(crate) fn compute_scale_params_from_minmax(
     }
 
     let d_factor = 10.0_f64.powi(requested_dec_scale as i32);
+    if d_factor == 0.0 || !d_factor.is_finite() {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!(
+                "decimal_scale_factor={requested_dec_scale} underflows or overflows IEEE f64 scaling factor"
+            ),
+        });
+    }
     let min_scaled = min_raw * d_factor;
     let max_scaled = max_raw * d_factor;
     if !min_scaled.is_finite() || !max_scaled.is_finite() {
         return Err(EncodeError::InvalidParameter {
             msg: format!(
                 "scaled value range [{min_scaled}, {max_scaled}] overflows with decimal_scale_factor={requested_dec_scale}"
+            ),
+        });
+    }
+    if max_scaled - min_scaled == 0.0 {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!(
+                "scaled value range [{min_scaled}, {max_scaled}] underflows to zero with decimal_scale_factor={requested_dec_scale}"
             ),
         });
     }
@@ -269,6 +308,11 @@ pub(crate) fn compute_scale_params_from_minmax(
     let range = max_scaled - ref_f64;
     if range <= 0.0 {
         let mut const_ref = min_raw as f32;
+        if !const_ref.is_finite() {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!("constant value {min_raw} overflows IEEE f32 referenceValue"),
+            });
+        }
         if const_ref == 0.0 && const_ref.is_sign_negative() {
             const_ref = 0.0;
         }
@@ -358,6 +402,24 @@ pub(crate) fn append_nan_section6(out: &mut Vec<u8>, values: InputValues<'_>, ha
         InputValues::F32(s) => append_nan_section6_from_slice(out, s, has_nan),
         InputValues::F64(s) => append_nan_section6_from_slice(out, s, has_nan),
     }
+}
+
+#[inline]
+pub(crate) fn default_gaussian_lon_last(
+    lon_first: f64,
+    n_lon: u32,
+    i_scans_negatively: bool,
+) -> f64 {
+    if n_lon == 0 {
+        return lon_first;
+    }
+    let dlon = 360.0 / (n_lon as f64);
+    let raw = if i_scans_negatively {
+        lon_first - 360.0 + dlon
+    } else {
+        lon_first + 360.0 - dlon
+    };
+    raw.rem_euclid(360.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -781,4 +843,27 @@ pub(crate) fn max_quant_tol_for_test(values: &[f64], bpv: u8, dec_scale: i16) ->
     let range = (max_v - min_v) * d;
     let step = range / (((1u64 << bpv) - 1) as f64);
     (step / d) * 2.0 + 1e-5 * max_v.abs().max(1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaling_rejects_dec_scale_underflow_and_inf_const_ref() {
+        let err = compute_scale_params_from_minmax(4, 100.0, 200.0, 16, -400, None).unwrap_err();
+        assert!(matches!(err, EncodeError::InvalidParameter { .. }));
+
+        let err_inf = compute_scale_params_from_minmax(4, 1e40, 2e40, 16, -400, None).unwrap_err();
+        assert!(matches!(err_inf, EncodeError::InvalidParameter { .. }));
+    }
+
+    #[test]
+    fn compute_binary_scale_rejects_exponent_out_of_f64_bounds() {
+        let err_tiny = compute_binary_scale(1e-310, 16).unwrap_err();
+        assert!(matches!(err_tiny, EncodeError::InvalidParameter { .. }));
+
+        let err_huge = compute_binary_scale(1.5e308, 1).unwrap_err();
+        assert!(matches!(err_huge, EncodeError::InvalidParameter { .. }));
+    }
 }
