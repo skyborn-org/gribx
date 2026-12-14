@@ -282,7 +282,7 @@ pub fn encode_j2k_u32(
             si: usize,
             cbi: usize,
             pass_count: usize,
-            d_bytes: usize,
+            total_bytes: usize,
         }
         let mut steps: Vec<HullStep> = Vec::new();
         for (si, sb_cbs) in encoded_cbs.iter().enumerate() {
@@ -328,16 +328,14 @@ pub fn encode_j2k_u32(
                     cur_d = d;
                 }
                 let _ = cur_p;
-                let mut prev_b = 0usize;
                 for (p_cnt, b, _, slope) in hull {
                     steps.push(HullStep {
                         slope,
                         si,
                         cbi,
                         pass_count: p_cnt,
-                        d_bytes: b - prev_b,
+                        total_bytes: b,
                     });
-                    prev_b = b;
                 }
             }
         }
@@ -346,11 +344,24 @@ pub fn encode_j2k_u32(
         for sb in &mut keep_passes {
             sb.fill(0);
         }
+        let mut accepted_bytes: Vec<Vec<usize>> = encoded_cbs
+            .iter()
+            .map(|sb| vec![0usize; sb.len()])
+            .collect();
+        let mut closed: Vec<Vec<bool>> =
+            encoded_cbs.iter().map(|sb| vec![false; sb.len()]).collect();
         let mut used = 0usize;
         for st in steps {
-            if used + st.d_bytes <= budget {
-                used += st.d_bytes;
+            if closed[st.si][st.cbi] {
+                continue;
+            }
+            let delta = st.total_bytes.saturating_sub(accepted_bytes[st.si][st.cbi]);
+            if used + delta <= budget {
+                used += delta;
+                accepted_bytes[st.si][st.cbi] = st.total_bytes;
                 keep_passes[st.si][st.cbi] = keep_passes[st.si][st.cbi].max(st.pass_count);
+            } else {
+                closed[st.si][st.cbi] = true;
             }
         }
     }
@@ -405,4 +416,44 @@ pub fn encode_j2k_u32(
     codestream.extend_from_slice(&[0xFF, 0xD9]);
 
     Ok(codestream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lossy_pcrd_respects_budget_and_monotonic_sizes() {
+        let ny = 128usize;
+        let nx = 128usize;
+        let mut samples = Vec::with_capacity(ny * nx);
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        for y in 0..ny {
+            for x in 0..nx {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let checker = (((x + y) & 1) as u32) * 30000;
+                let noise = ((state >> 32) as u32) % 5000;
+                samples.push(checker + noise);
+            }
+        }
+
+        let mut prev_len = usize::MAX;
+        for ratio in [10u8, 20, 30, 40, 50, 80, 120] {
+            let cs = encode_j2k_u32(&samples, nx, ny, 16, true, ratio).unwrap();
+            let target = ((samples.len() * 16) / 8 / ratio as usize).max(64);
+            assert!(
+                cs.len() <= target,
+                "ratio={ratio}: codestream {} exceeded target {target}",
+                cs.len()
+            );
+            assert!(
+                cs.len() <= prev_len,
+                "ratio={ratio}: codestream {} grew above previous {prev_len}",
+                cs.len()
+            );
+            prev_len = cs.len();
+        }
+    }
 }

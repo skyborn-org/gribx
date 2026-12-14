@@ -55,6 +55,35 @@ impl Default for DecodeOptions {
     }
 }
 
+/// Return the number of decoded scalar elements produced by [`decode_submessage`] for `sub`.
+///
+/// For most messages this equals `grid.number_of_points`. For GRIB1 `grid_simple_matrix`
+/// with non-zero matrix dimensions (`NR > 0 && NC > 0`), each grid point expands to
+/// `NR * NC` values.
+#[inline]
+pub fn decoded_value_count(data: &[u8], sub: &SubmessageRef, grid: &GridInfo) -> usize {
+    if sub.edition == 1 {
+        if let Some(sec4_span) = sub.sections[4] {
+            let sec4 = sec4_span.slice(data);
+            if sec4.len() >= 24 {
+                let data_flag = sec4[3];
+                let sh = (data_flag & 0x80) != 0;
+                let complex = (data_flag & 0x40) != 0;
+                let int_pts = (data_flag & 0x20) != 0;
+                let add_flag = (data_flag & 0x10) != 0;
+                if !sh && !complex && !int_pts && add_flag {
+                    let nr = u16::from_be_bytes([sec4[14], sec4[15]]) as usize;
+                    let nc = u16::from_be_bytes([sec4[16], sec4[17]]) as usize;
+                    if nr > 0 && nc > 0 {
+                        return grid.number_of_points.saturating_mul(nr).saturating_mul(nc);
+                    }
+                }
+            }
+        }
+    }
+    grid.number_of_points
+}
+
 /// Decode one [`SubmessageRef`] directly into `out`.
 pub fn decode_submessage(
     data: &[u8],
@@ -63,9 +92,10 @@ pub fn decode_submessage(
     opts: DecodeOptions,
     out: &mut OutputSlice<'_>,
 ) -> Result<(), DecodeError> {
-    if out.len() < grid.number_of_points {
+    let expected = decoded_value_count(data, sub, grid);
+    if out.len() < expected {
         return Err(DecodeError::BufferTooSmall {
-            expected: grid.number_of_points,
+            expected,
             actual: out.len(),
         });
     }
@@ -101,12 +131,12 @@ pub fn decode_batch_f32(
             actual: out.len(),
         });
     }
-    for &(_, g) in targets {
-        if g.number_of_points != stride {
+    for &(sub, g) in targets {
+        let count = decoded_value_count(data, sub, g);
+        if count != stride {
             return Err(DecodeError::InvalidData {
                 msg: format!(
-                    "batch decode requires uniform grid point count: expected {stride}, got {}",
-                    g.number_of_points
+                    "batch decode requires uniform grid point count: expected {stride}, got {count}"
                 ),
             });
         }
@@ -147,12 +177,12 @@ pub fn decode_batch_f64(
             actual: out.len(),
         });
     }
-    for &(_, g) in targets {
-        if g.number_of_points != stride {
+    for &(sub, g) in targets {
+        let count = decoded_value_count(data, sub, g);
+        if count != stride {
             return Err(DecodeError::InvalidData {
                 msg: format!(
-                    "batch decode requires uniform grid point count: expected {stride}, got {}",
-                    g.number_of_points
+                    "batch decode requires uniform grid point count: expected {stride}, got {count}"
                 ),
             });
         }
@@ -467,11 +497,11 @@ where
                 ),
             });
         }
-        if g.number_of_points != stride {
+        let count = decoded_value_count(file.submessage_bytes(msg_idx), &subs[msg_idx], g);
+        if count != stride {
             return Err(DecodeError::InvalidData {
                 msg: format!(
-                    "batch decode requires uniform grid point count: expected {stride}, got {}",
-                    g.number_of_points
+                    "batch decode requires uniform grid point count: expected {stride}, got {count}"
                 ),
             });
         }

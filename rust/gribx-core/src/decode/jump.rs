@@ -21,9 +21,11 @@ use crate::bitstream::{
     codes_pow10, codes_pow2, f32_be, f64_be, ibm_to_f64, read_bits_unchecked, signed2, u16_be,
     u32_be, BitReader, OutputSlice, OutputSliceElement,
 };
-use crate::decode::decode_submessage;
-use crate::decode::scanning::{grib1_bitmap, grib2_bitmap, BitmapRef};
-use crate::decode::DecodeOptions;
+use crate::decode::grib2::{
+    advance_complex_vcount, compute_complex_group_len, compute_complex_header_layout,
+};
+use crate::decode::scanning::{alt_row_scan_dims, grib1_bitmap, grib2_bitmap, BitmapRef};
+use crate::decode::{decode_submessage, decoded_value_count, DecodeOptions};
 use crate::encode::{
     CCSDS_FLAG_DATA_PREPROCESS, CCSDS_FLAG_DATA_SIGNED, CCSDS_FLAG_PAD_RSI, CCSDS_FLAG_RESTRICTED,
 };
@@ -1217,15 +1219,16 @@ pub struct ComplexGroupIndex {
     pub(crate) nbits_group_lengths: usize,
     pub(crate) order_spd: usize,
     pub(crate) octets_extra: usize,
-    pub(crate) extras: [i64; 2],
+    pub(crate) extras: [u64; 2],
     pub(crate) bias: i64,
     pub(crate) ref_byte_len: usize,
     pub(crate) width_byte_len: usize,
     pub(crate) hdr_bytes: usize,
+    pub(crate) max_group_width: usize,
     // Populated for order_spd == 0 (Template 5.2) to skip non-overlapping groups in O(log ngroups).
     pub(crate) group_starts: Vec<usize>,
-    pub(crate) group_bit_offsets: Vec<usize>,
-    pub(crate) group_refs: Vec<i64>,
+    pub(crate) group_bit_offsets: Vec<u64>,
+    pub(crate) group_refs: Vec<u64>,
     pub(crate) group_widths: Vec<u16>,
     pub(crate) bitmap: Option<BitmapJumpIndex>,
 }
@@ -1312,6 +1315,7 @@ impl ComplexGroupIndex {
                 ref_byte_len: 0,
                 width_byte_len: 0,
                 hdr_bytes: 0,
+                max_group_width: 0,
                 group_starts: Vec::new(),
                 group_bit_offsets: Vec::new(),
                 group_refs: Vec::new(),
@@ -1320,15 +1324,18 @@ impl ComplexGroupIndex {
             });
         }
 
-        let spd_bits = if order_spd > 0 {
-            (1 + order_spd) * octets_extra * 8
-        } else {
-            0
-        };
-        let ref_byte_len = (ngroups * bpv + spd_bits).div_ceil(8);
-        let width_byte_len = (ngroups * nbits_group_widths).div_ceil(8);
-        let len_byte_len = (ngroups * nbits_group_lengths).div_ceil(8);
-        let hdr_bytes = ref_byte_len + width_byte_len + len_byte_len;
+        let layout = compute_complex_header_layout(
+            ngroups,
+            bpv,
+            nbits_group_widths,
+            nbits_group_lengths,
+            order_spd,
+            octets_extra,
+        )?;
+        let spd_bits = layout.spd_bits;
+        let ref_byte_len = layout.ref_byte_len;
+        let width_byte_len = layout.width_byte_len;
+        let hdr_bytes = layout.hdr_bytes;
         if payload.len() < hdr_bytes {
             return Err(DecodeError::Truncated {
                 offset: payload.len(),
@@ -1336,16 +1343,22 @@ impl ComplexGroupIndex {
             });
         }
 
-        let mut extras = [0i64; 2];
+        let mut extras = [0u64; 2];
         let mut bias = 0i64;
         if order_spd > 0 {
             let mut r_spd = BitReader::new(payload);
             let extra_bits = octets_extra * 8;
             for slot in extras[..order_spd].iter_mut() {
-                *slot = r_spd.read_u64(extra_bits)? as i64;
+                *slot = r_spd.read_u64(extra_bits)?;
             }
             bias = r_spd.read_signed_sm(extra_bits)?;
         }
+
+        let max_group_width_bound = if nbits_group_widths <= 6 {
+            ref_group_widths.saturating_add((1usize << nbits_group_widths) - 1)
+        } else {
+            usize::MAX
+        };
 
         if order_spd > 0 && !collect_for_spd {
             return Ok(Self {
@@ -1369,6 +1382,7 @@ impl ComplexGroupIndex {
                 ref_byte_len,
                 width_byte_len,
                 hdr_bytes,
+                max_group_width: max_group_width_bound,
                 group_starts: Vec::new(),
                 group_bit_offsets: Vec::new(),
                 group_refs: Vec::new(),
@@ -1391,37 +1405,54 @@ impl ComplexGroupIndex {
         let mut group_widths = Vec::with_capacity(ngroups);
 
         let mut vcount = 0usize;
-        let mut bit_off = 0usize;
+        let mut bit_off = 0u64;
+        let mut max_gw = 0usize;
         group_starts.push(0);
 
         for i in 0..ngroups {
-            let gref = r_ref.read_u64(bpv)? as i64;
-            let scaled_len = r_len.read_u64(nbits_group_lengths)? as usize;
+            let gref = r_ref.read_u64(bpv)?;
+            let scaled_len = r_len.read_u64(nbits_group_lengths)?;
             let raw_width = r_width.read_u64(nbits_group_widths)? as usize;
 
-            let nvals_per_group = if i + 1 == ngroups {
-                true_len_last
-            } else {
-                scaled_len * len_inc + ref_group_lengths
-            };
-            let nbits_group_val = raw_width + ref_group_widths;
-            if vcount + nvals_per_group > n_vals {
+            let nvals_per_group = compute_complex_group_len(
+                i,
+                ngroups,
+                scaled_len,
+                len_inc,
+                ref_group_lengths,
+                true_len_last,
+            )?;
+            let nbits_group_val = raw_width.checked_add(ref_group_widths).ok_or_else(|| {
+                DecodeError::InvalidData {
+                    msg: "complex group bit width overflow".to_string(),
+                }
+            })?;
+            if nbits_group_val > 64 {
                 return Err(DecodeError::InvalidData {
-                    msg: format!(
-                        "complex group sum {} exceeds coded value count {n_vals}",
-                        vcount + nvals_per_group
-                    ),
+                    msg: format!("complex group bit width {nbits_group_val} exceeds 64"),
                 });
             }
+            vcount = advance_complex_vcount(vcount, nvals_per_group, n_vals)?;
             let gw_u16 = u16::try_from(nbits_group_val).map_err(|_| DecodeError::InvalidData {
                 msg: format!("complex group width {nbits_group_val} exceeds u16::MAX"),
             })?;
+            let group_bits = (nvals_per_group as u64)
+                .checked_mul(nbits_group_val as u64)
+                .ok_or_else(|| DecodeError::InvalidData {
+                    msg: "complex group bit offset overflow".to_string(),
+                })?;
+            let next_bit_off =
+                bit_off
+                    .checked_add(group_bits)
+                    .ok_or_else(|| DecodeError::InvalidData {
+                        msg: "complex group bit offset overflow".to_string(),
+                    })?;
 
+            max_gw = max_gw.max(nbits_group_val);
             group_refs.push(gref);
             group_widths.push(gw_u16);
             group_bit_offsets.push(bit_off);
-            vcount += nvals_per_group;
-            bit_off = bit_off.saturating_add(nvals_per_group.saturating_mul(nbits_group_val));
+            bit_off = next_bit_off;
             group_starts.push(vcount);
         }
 
@@ -1446,12 +1477,18 @@ impl ComplexGroupIndex {
             ref_byte_len,
             width_byte_len,
             hdr_bytes,
+            max_group_width: max_gw,
             group_starts,
             group_bit_offsets,
             group_refs,
             group_widths,
             bitmap: None,
         })
+    }
+
+    #[inline]
+    pub(crate) fn is_wide(&self) -> bool {
+        self.bpv > 32 || self.octets_extra > 4 || self.max_group_width > 32
     }
 
     #[inline]
@@ -1484,41 +1521,86 @@ fn maxn_for_bits(bits: usize) -> u64 {
 #[inline]
 pub(crate) fn decode_complex_raw_sample(
     raw: u64,
-    group_ref: i64,
+    group_ref: u64,
     bpv: usize,
     gw: usize,
     missing_mgmt: u8,
 ) -> i64 {
+    let gref = group_ref as i64;
     match missing_mgmt {
-        0 => group_ref + (raw as i64),
+        0 => gref + (raw as i64),
         1 => {
             if gw == 0 {
-                let maxn_bpv = maxn_for_bits(bpv) as i64;
-                if group_ref == maxn_bpv {
+                if group_ref == maxn_for_bits(bpv) {
                     i64::MAX
                 } else {
-                    group_ref
+                    gref
                 }
             } else if raw == maxn_for_bits(gw) {
                 i64::MAX
             } else {
-                group_ref + (raw as i64)
+                gref + (raw as i64)
             }
         }
         2 => {
             if gw == 0 {
-                let maxn_bpv = maxn_for_bits(bpv) as i64;
-                if group_ref == maxn_bpv || group_ref == maxn_bpv - 1 {
+                let maxn_bpv = maxn_for_bits(bpv);
+                if group_ref == maxn_bpv || group_ref == maxn_bpv.saturating_sub(1) {
                     i64::MAX
                 } else {
-                    group_ref
+                    gref
                 }
             } else {
                 let maxn_w = maxn_for_bits(gw);
                 if raw == maxn_w || raw == maxn_w.saturating_sub(1) {
                     i64::MAX
                 } else {
-                    group_ref + (raw as i64)
+                    gref + (raw as i64)
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[inline]
+pub(crate) fn decode_complex_raw_sample_i128(
+    raw: u64,
+    group_ref: u64,
+    bpv: usize,
+    gw: usize,
+    missing_mgmt: u8,
+) -> i128 {
+    let gref = group_ref as i128;
+    match missing_mgmt {
+        0 => gref + (raw as i128),
+        1 => {
+            if gw == 0 {
+                if group_ref == maxn_for_bits(bpv) {
+                    i128::MIN
+                } else {
+                    gref
+                }
+            } else if raw == maxn_for_bits(gw) {
+                i128::MIN
+            } else {
+                gref + (raw as i128)
+            }
+        }
+        2 => {
+            if gw == 0 {
+                let maxn_bpv = maxn_for_bits(bpv);
+                if group_ref == maxn_bpv || group_ref == maxn_bpv.saturating_sub(1) {
+                    i128::MIN
+                } else {
+                    gref
+                }
+            } else {
+                let maxn_w = maxn_for_bits(gw);
+                if raw == maxn_w || raw == maxn_w.saturating_sub(1) {
+                    i128::MIN
+                } else {
+                    gref + (raw as i128)
                 }
             }
         }
@@ -1544,15 +1626,101 @@ pub(crate) fn scale_i64_sample(
     }
 }
 
+#[inline]
+pub(crate) fn scale_i128_sample(
+    xv: i128,
+    check_sentinel: bool,
+    ref_val: f64,
+    bin_scale: f64,
+    dec_scale: f64,
+    missing_value: f64,
+) -> f64 {
+    if check_sentinel && xv == i128::MIN {
+        missing_value
+    } else if dec_scale == 1.0 {
+        ((xv as f64) * bin_scale) + ref_val
+    } else {
+        (((xv as f64) * bin_scale) + ref_val) * dec_scale
+    }
+}
+
+/// Shared spatial-differencing recurrence state for `5.3` streaming (`jump.rs` and `jump_info.rs`).
+pub(crate) struct ComplexSpdStepper {
+    order_spd: usize,
+    bias: i128,
+    extras: [i128; 2],
+    seen_non_missing: usize,
+    penultimate: i128,
+    last: i128,
+}
+
+impl ComplexSpdStepper {
+    #[inline]
+    pub(crate) fn new(order_spd: usize, extras: [u64; 2], bias: i64) -> Self {
+        let e0 = extras[0] as i128;
+        let e1 = extras[1] as i128;
+        Self {
+            order_spd,
+            bias: bias as i128,
+            extras: [e0, e1],
+            seen_non_missing: 0,
+            penultimate: e0,
+            last: if order_spd == 1 { e0 } else { e1 },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn step_i64(&mut self, raw_val: i64, check_sentinel: bool) -> i64 {
+        if check_sentinel && raw_val == i64::MAX {
+            return i64::MAX;
+        }
+        self.step_i128(raw_val as i128, false) as i64
+    }
+
+    #[inline]
+    pub(crate) fn step_i128(&mut self, raw_val: i128, check_sentinel: bool) -> i128 {
+        if check_sentinel && raw_val == i128::MIN {
+            return i128::MIN;
+        }
+        if self.order_spd == 1 {
+            if self.seen_non_missing == 0 {
+                self.seen_non_missing = 1;
+                self.last = self.extras[0];
+                self.extras[0]
+            } else {
+                self.last = raw_val.wrapping_add(self.last).wrapping_add(self.bias);
+                self.last
+            }
+        } else if self.seen_non_missing == 0 {
+            self.seen_non_missing = 1;
+            self.penultimate = self.extras[0];
+            self.extras[0]
+        } else if self.seen_non_missing == 1 {
+            self.seen_non_missing = 2;
+            self.last = self.extras[1];
+            self.extras[1]
+        } else {
+            let next_v = raw_val
+                .wrapping_add(self.bias)
+                .wrapping_add(self.last)
+                .wrapping_add(self.last)
+                .wrapping_sub(self.penultimate);
+            self.penultimate = self.last;
+            self.last = next_v;
+            next_v
+        }
+    }
+}
+
 #[inline(always)]
-pub(crate) fn for_each_complex_range_sample<F>(
+fn for_each_complex_range_raw<F>(
     idx: &ComplexGroupIndex,
     buf_vals: &[u8],
     req: RangeSpec,
-    mut on_sample: F,
+    mut on_raw: F,
 ) -> Result<usize, DecodeError>
 where
-    F: FnMut(usize, i64),
+    F: FnMut(usize, u64, u64, usize),
 {
     let req_end = req.start + req.len;
     let mut g = idx
@@ -1560,6 +1728,12 @@ where
         .partition_point(|&s| s <= req.start)
         .saturating_sub(1);
     let mut written = 0usize;
+    let buf_bits =
+        (buf_vals.len() as u64)
+            .checked_mul(8)
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "complex bit stream length overflow".to_string(),
+            })?;
 
     while g < idx.ngroups && idx.group_starts[g] < req_end {
         let gs = idx.group_starts[g];
@@ -1570,18 +1744,43 @@ where
             let gw = idx.group_widths[g] as usize;
             let gref = idx.group_refs[g];
             let cnt = ov_end - ov_start;
-            let mut val_bit_pos = idx.group_bit_offsets[g] + (ov_start - gs) * gw;
             if gw > 64 {
                 return Err(DecodeError::InvalidData {
                     msg: format!("bit width {gw} exceeds 64"),
                 });
             }
-            if val_bit_pos + cnt * gw > buf_vals.len() * 8 {
+            let rel_bits = ((ov_start - gs) as u64)
+                .checked_mul(gw as u64)
+                .ok_or_else(|| DecodeError::InvalidData {
+                    msg: "complex bit offset overflow".to_string(),
+                })?;
+            let bit_start = idx.group_bit_offsets[g]
+                .checked_add(rel_bits)
+                .ok_or_else(|| DecodeError::InvalidData {
+                    msg: "complex bit offset overflow".to_string(),
+                })?;
+            let need_bits =
+                (cnt as u64)
+                    .checked_mul(gw as u64)
+                    .ok_or_else(|| DecodeError::InvalidData {
+                        msg: "complex sample bit span overflow".to_string(),
+                    })?;
+            let bit_end =
+                bit_start
+                    .checked_add(need_bits)
+                    .ok_or_else(|| DecodeError::InvalidData {
+                        msg: "complex bit end overflow".to_string(),
+                    })?;
+            if gw > 0 && bit_end > buf_bits {
                 return Err(DecodeError::Truncated {
-                    offset: val_bit_pos / 8,
+                    offset: (bit_start / 8) as usize,
                     msg: "unexpected EOF in bit stream",
                 });
             }
+            let mut val_bit_pos =
+                usize::try_from(bit_start).map_err(|_| DecodeError::InvalidData {
+                    msg: "complex bit offset exceeds usize".to_string(),
+                })?;
             let rel_base = ov_start - req.start;
             for k in 0..cnt {
                 let raw = if gw == 0 {
@@ -1591,8 +1790,7 @@ where
                     val_bit_pos += gw;
                     v
                 };
-                let xv = decode_complex_raw_sample(raw, gref, idx.bpv, gw, idx.missing_mgmt);
-                on_sample(rel_base + k, xv);
+                on_raw(rel_base + k, raw, gref, gw);
             }
             written += cnt;
         }
@@ -1600,6 +1798,38 @@ where
     }
 
     Ok(written)
+}
+
+#[inline(always)]
+pub(crate) fn for_each_complex_range_sample<F>(
+    idx: &ComplexGroupIndex,
+    buf_vals: &[u8],
+    req: RangeSpec,
+    mut on_sample: F,
+) -> Result<usize, DecodeError>
+where
+    F: FnMut(usize, i64),
+{
+    for_each_complex_range_raw(idx, buf_vals, req, |rel, raw, gref, gw| {
+        let xv = decode_complex_raw_sample(raw, gref, idx.bpv, gw, idx.missing_mgmt);
+        on_sample(rel, xv);
+    })
+}
+
+#[inline(always)]
+pub(crate) fn for_each_complex_range_sample_i128<F>(
+    idx: &ComplexGroupIndex,
+    buf_vals: &[u8],
+    req: RangeSpec,
+    mut on_sample: F,
+) -> Result<usize, DecodeError>
+where
+    F: FnMut(usize, i128),
+{
+    for_each_complex_range_raw(idx, buf_vals, req, |rel, raw, gref, gw| {
+        let xv = decode_complex_raw_sample_i128(raw, gref, idx.bpv, gw, idx.missing_mgmt);
+        on_sample(rel, xv);
+    })
 }
 
 /// Decode requested coded sample ranges (`0..n_vals`) from a GRIB2 `5.2` or `5.3` payload.
@@ -1626,6 +1856,7 @@ pub fn decode_complex_ranges(
     }
 
     let check_sentinel = idx.missing_mgmt != 0;
+    let wide = idx.is_wide();
     let buf_vals = &payload[idx.hdr_bytes..];
 
     if idx.order_spd == 0 {
@@ -1637,45 +1868,74 @@ pub fn decode_complex_ranges(
                 continue;
             }
             if req.start >= total_coded {
+                let v = scale_i64_sample(
+                    0,
+                    check_sentinel,
+                    idx.ref_val,
+                    idx.bin_scale,
+                    idx.dec_scale,
+                    missing_value,
+                );
                 for slot_i in 0..req.len {
-                    let v = scale_i64_sample(
-                        0,
-                        check_sentinel,
-                        idx.ref_val,
-                        idx.bin_scale,
-                        idx.dec_scale,
-                        missing_value,
-                    );
                     out.set(out_off + slot_i, v);
                 }
                 out_off += req.len;
                 continue;
             }
 
-            let mut written = match &mut *out {
-                OutputSlice::F64(dst) => {
-                    for_each_complex_range_sample(idx, buf_vals, req, |rel, xv| {
-                        dst[out_off + rel] = scale_i64_sample(
-                            xv,
-                            check_sentinel,
-                            idx.ref_val,
-                            idx.bin_scale,
-                            idx.dec_scale,
-                            missing_value,
-                        );
-                    })?
+            let mut written = if wide {
+                match &mut *out {
+                    OutputSlice::F64(dst) => {
+                        for_each_complex_range_sample_i128(idx, buf_vals, req, |rel, xv| {
+                            dst[out_off + rel] = scale_i128_sample(
+                                xv,
+                                check_sentinel,
+                                idx.ref_val,
+                                idx.bin_scale,
+                                idx.dec_scale,
+                                missing_value,
+                            );
+                        })?
+                    }
+                    OutputSlice::F32(dst) => {
+                        for_each_complex_range_sample_i128(idx, buf_vals, req, |rel, xv| {
+                            dst[out_off + rel] = scale_i128_sample(
+                                xv,
+                                check_sentinel,
+                                idx.ref_val,
+                                idx.bin_scale,
+                                idx.dec_scale,
+                                missing_value,
+                            ) as f32;
+                        })?
+                    }
                 }
-                OutputSlice::F32(dst) => {
-                    for_each_complex_range_sample(idx, buf_vals, req, |rel, xv| {
-                        dst[out_off + rel] = scale_i64_sample(
-                            xv,
-                            check_sentinel,
-                            idx.ref_val,
-                            idx.bin_scale,
-                            idx.dec_scale,
-                            missing_value,
-                        ) as f32;
-                    })?
+            } else {
+                match &mut *out {
+                    OutputSlice::F64(dst) => {
+                        for_each_complex_range_sample(idx, buf_vals, req, |rel, xv| {
+                            dst[out_off + rel] = scale_i64_sample(
+                                xv,
+                                check_sentinel,
+                                idx.ref_val,
+                                idx.bin_scale,
+                                idx.dec_scale,
+                                missing_value,
+                            );
+                        })?
+                    }
+                    OutputSlice::F32(dst) => {
+                        for_each_complex_range_sample(idx, buf_vals, req, |rel, xv| {
+                            dst[out_off + rel] = scale_i64_sample(
+                                xv,
+                                check_sentinel,
+                                idx.ref_val,
+                                idx.bin_scale,
+                                idx.dec_scale,
+                                missing_value,
+                            ) as f32;
+                        })?
+                    }
                 }
             };
 
@@ -1733,16 +1993,14 @@ pub fn decode_complex_ranges(
     let mut r_width = BitReader::new(buf_width);
     let mut r_len = BitReader::new(buf_length);
     let mut val_bit_pos = 0usize;
-    let buf_vals_bits = buf_vals.len() * 8;
+    let buf_vals_bits =
+        (buf_vals.len() as u64)
+            .checked_mul(8)
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "complex bit stream length overflow".to_string(),
+            })?;
 
-    let mut seen_non_missing = 0usize;
-    let mut penultimate = idx.extras[0];
-    let mut last = if idx.order_spd == 1 {
-        idx.extras[0]
-    } else {
-        idx.extras[1]
-    };
-
+    let mut stepper = ComplexSpdStepper::new(idx.order_spd, idx.extras, idx.bias);
     let mut sample_idx = 0usize;
     let mut active_lo = 0usize;
     let mut next_req_start = intervals[0].start;
@@ -1752,32 +2010,42 @@ pub fn decode_complex_ranges(
         if sample_idx >= max_end {
             break;
         }
-        let gref = r_ref.read_u64(idx.bpv)? as i64;
-        let scaled_len = r_len.read_u64(idx.nbits_group_lengths)? as usize;
+        let gref = r_ref.read_u64(idx.bpv)?;
+        let scaled_len = r_len.read_u64(idx.nbits_group_lengths)?;
         let raw_width = r_width.read_u64(idx.nbits_group_widths)? as usize;
 
-        let nvals_per_group = if g + 1 == idx.ngroups {
-            idx.true_len_last
-        } else {
-            scaled_len * idx.len_inc + idx.ref_group_lengths
-        };
-        let gw = raw_width + idx.ref_group_widths;
-        if vcount + nvals_per_group > n_vals {
-            return Err(DecodeError::InvalidData {
-                msg: format!(
-                    "complex group sum {} exceeds coded value count {n_vals}",
-                    vcount + nvals_per_group
-                ),
-            });
-        }
-        vcount += nvals_per_group;
+        let nvals_per_group = compute_complex_group_len(
+            g,
+            idx.ngroups,
+            scaled_len,
+            idx.len_inc,
+            idx.ref_group_lengths,
+            idx.true_len_last,
+        )?;
+        let gw = raw_width.checked_add(idx.ref_group_widths).ok_or_else(|| {
+            DecodeError::InvalidData {
+                msg: "complex group bit width overflow".to_string(),
+            }
+        })?;
+        vcount = advance_complex_vcount(vcount, nvals_per_group, n_vals)?;
         let group_take = nvals_per_group.min(max_end - sample_idx);
         if gw > 64 {
             return Err(DecodeError::InvalidData {
                 msg: format!("bit width {gw} exceeds 64"),
             });
         }
-        if gw > 0 && val_bit_pos + group_take * gw > buf_vals_bits {
+        let need_bits =
+            (group_take as u64)
+                .checked_mul(gw as u64)
+                .ok_or_else(|| DecodeError::InvalidData {
+                    msg: "complex bit span overflow".to_string(),
+                })?;
+        let end_bit = (val_bit_pos as u64).checked_add(need_bits).ok_or_else(|| {
+            DecodeError::InvalidData {
+                msg: "complex bit offset overflow".to_string(),
+            }
+        })?;
+        if gw > 0 && end_bit > buf_vals_bits {
             return Err(DecodeError::Truncated {
                 offset: val_bit_pos / 8,
                 msg: "unexpected EOF in bit stream",
@@ -1792,53 +2060,42 @@ pub fn decode_complex_ranges(
                 val_bit_pos += gw;
                 v
             };
-            let raw_val = decode_complex_raw_sample(raw, gref, idx.bpv, gw, idx.missing_mgmt);
-            let xv = if check_sentinel && raw_val == i64::MAX {
-                i64::MAX
-            } else if idx.order_spd == 1 {
-                if seen_non_missing == 0 {
-                    seen_non_missing = 1;
-                    last = idx.extras[0];
-                    idx.extras[0]
-                } else {
-                    last = raw_val.wrapping_add(last).wrapping_add(idx.bias);
-                    last
-                }
-            } else {
-                // order_spd == 2
-                if seen_non_missing == 0 {
-                    seen_non_missing = 1;
-                    penultimate = idx.extras[0];
-                    idx.extras[0]
-                } else if seen_non_missing == 1 {
-                    seen_non_missing = 2;
-                    last = idx.extras[1];
-                    idx.extras[1]
-                } else {
-                    let next_v = raw_val
-                        .wrapping_add(idx.bias)
-                        .wrapping_add(last)
-                        .wrapping_add(last)
-                        .wrapping_sub(penultimate);
-                    penultimate = last;
-                    last = next_v;
-                    next_v
-                }
-            };
 
             if sample_idx >= next_req_start {
                 while active_lo < intervals.len() && intervals[active_lo].end <= sample_idx {
                     active_lo += 1;
                 }
                 if active_lo < intervals.len() && intervals[active_lo].start <= sample_idx {
-                    let scaled = scale_i64_sample(
-                        xv,
-                        check_sentinel,
-                        idx.ref_val,
-                        idx.bin_scale,
-                        idx.dec_scale,
-                        missing_value,
-                    );
+                    let scaled = if wide {
+                        let raw_val = decode_complex_raw_sample_i128(
+                            raw,
+                            gref,
+                            idx.bpv,
+                            gw,
+                            idx.missing_mgmt,
+                        );
+                        let xv = stepper.step_i128(raw_val, check_sentinel);
+                        scale_i128_sample(
+                            xv,
+                            check_sentinel,
+                            idx.ref_val,
+                            idx.bin_scale,
+                            idx.dec_scale,
+                            missing_value,
+                        )
+                    } else {
+                        let raw_val =
+                            decode_complex_raw_sample(raw, gref, idx.bpv, gw, idx.missing_mgmt);
+                        let xv = stepper.step_i64(raw_val, check_sentinel);
+                        scale_i64_sample(
+                            xv,
+                            check_sentinel,
+                            idx.ref_val,
+                            idx.bin_scale,
+                            idx.dec_scale,
+                            missing_value,
+                        )
+                    };
                     for iv in &intervals[active_lo..] {
                         if iv.start > sample_idx {
                             break;
@@ -1849,8 +2106,29 @@ pub fn decode_complex_ranges(
                     }
                     next_req_start = intervals[active_lo].start;
                 } else {
+                    if wide {
+                        let raw_val = decode_complex_raw_sample_i128(
+                            raw,
+                            gref,
+                            idx.bpv,
+                            gw,
+                            idx.missing_mgmt,
+                        );
+                        let _ = stepper.step_i128(raw_val, check_sentinel);
+                    } else {
+                        let raw_val =
+                            decode_complex_raw_sample(raw, gref, idx.bpv, gw, idx.missing_mgmt);
+                        let _ = stepper.step_i64(raw_val, check_sentinel);
+                    }
                     next_req_start = intervals.get(active_lo).map_or(usize::MAX, |iv| iv.start);
                 }
+            } else if wide {
+                let raw_val =
+                    decode_complex_raw_sample_i128(raw, gref, idx.bpv, gw, idx.missing_mgmt);
+                let _ = stepper.step_i128(raw_val, check_sentinel);
+            } else {
+                let raw_val = decode_complex_raw_sample(raw, gref, idx.bpv, gw, idx.missing_mgmt);
+                let _ = stepper.step_i64(raw_val, check_sentinel);
             }
             sample_idx += 1;
         }
@@ -1858,52 +2136,36 @@ pub fn decode_complex_ranges(
 
     // Handle trailing zeros beyond declared groups if `vcount < max_end` (matching grib2.rs).
     while sample_idx < max_end {
-        let xv = if idx.order_spd == 1 {
-            if seen_non_missing == 0 {
-                seen_non_missing = 1;
-                last = idx.extras[0];
-                idx.extras[0]
-            } else {
-                last = last.wrapping_add(idx.bias);
-                last
-            }
-        } else if seen_non_missing == 0 {
-            seen_non_missing = 1;
-            penultimate = idx.extras[0];
-            idx.extras[0]
-        } else if seen_non_missing == 1 {
-            seen_non_missing = 2;
-            last = idx.extras[1];
-            idx.extras[1]
-        } else {
-            let next_v = idx
-                .bias
-                .wrapping_add(last)
-                .wrapping_add(last)
-                .wrapping_sub(penultimate);
-            penultimate = last;
-            last = next_v;
-            next_v
-        };
-        while active_lo < intervals.len() && intervals[active_lo].end <= sample_idx {
-            active_lo += 1;
-        }
-        if active_lo < intervals.len() && intervals[active_lo].start <= sample_idx {
-            let scaled = scale_i64_sample(
+        let scaled = if wide {
+            let xv = stepper.step_i128(0, check_sentinel);
+            scale_i128_sample(
                 xv,
                 check_sentinel,
                 idx.ref_val,
                 idx.bin_scale,
                 idx.dec_scale,
                 missing_value,
-            );
-            for iv in &intervals[active_lo..] {
-                if iv.start > sample_idx {
-                    break;
-                }
-                if sample_idx < iv.end {
-                    out.set(iv.out_off + (sample_idx - iv.start), scaled);
-                }
+            )
+        } else {
+            let xv = stepper.step_i64(0, check_sentinel);
+            scale_i64_sample(
+                xv,
+                check_sentinel,
+                idx.ref_val,
+                idx.bin_scale,
+                idx.dec_scale,
+                missing_value,
+            )
+        };
+        while active_lo < intervals.len() && intervals[active_lo].end <= sample_idx {
+            active_lo += 1;
+        }
+        for iv in &intervals[active_lo..] {
+            if iv.start > sample_idx {
+                break;
+            }
+            if sample_idx < iv.end {
+                out.set(iv.out_off + (sample_idx - iv.start), scaled);
             }
         }
         sample_idx += 1;
@@ -2146,19 +2408,8 @@ pub fn logical_to_physical_ranges(
     grid: &GridInfo,
     apply_alt_scan: bool,
 ) -> Vec<RangeSpec> {
-    let alt_dims = if apply_alt_scan && grid.alternative_row_scanning && grid.pl.is_none() {
-        match (grid.ni, grid.nj) {
-            (Some(ni), Some(nj)) if (ni as usize) > 1 => {
-                let cols = ni as usize;
-                let rows = nj as usize;
-                if rows.saturating_mul(cols) <= grid.number_of_points {
-                    Some((rows, cols))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
+    let alt_dims = if apply_alt_scan {
+        alt_row_scan_dims(grid)
     } else {
         None
     };
@@ -2213,19 +2464,8 @@ pub(crate) fn expand_logical_ranges(
     grid: &GridInfo,
     apply_alt_scan: bool,
 ) -> Vec<PhysSegment> {
-    let alt_dims = if apply_alt_scan && grid.alternative_row_scanning && grid.pl.is_none() {
-        match (grid.ni, grid.nj) {
-            (Some(ni), Some(nj)) if (ni as usize) > 1 => {
-                let cols = ni as usize;
-                let rows = nj as usize;
-                if rows.saturating_mul(cols) <= grid.number_of_points {
-                    Some((rows, cols))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
+    let alt_dims = if apply_alt_scan {
+        alt_row_scan_dims(grid)
     } else {
         None
     };
@@ -2310,7 +2550,7 @@ pub fn decode_grib_ranges(
     ranges: &[RangeSpec],
     out: &mut OutputSlice<'_>,
 ) -> Result<(), DecodeError> {
-    let n_points = grid.number_of_points;
+    let n_points = decoded_value_count(data, sub, grid);
     let total_req = validate_ranges(ranges, n_points, out.len())?;
     if total_req == 0 {
         return Ok(());
@@ -2330,10 +2570,7 @@ pub fn decode_grib_ranges(
     }
 
     let bmp_opt = submessage_bitmap(data, sub)?;
-    let needs_alt_scan = opts.apply_alternative_row_scan
-        && grid.alternative_row_scanning
-        && grid.pl.is_none()
-        && matches!((grid.ni, grid.nj), (Some(ni), Some(nj)) if (ni as usize) > 1 && (nj as usize).saturating_mul(ni as usize) <= n_points);
+    let needs_alt_scan = opts.apply_alternative_row_scan && alt_row_scan_dims(grid).is_some();
 
     if bmp_opt.is_none() && !needs_alt_scan {
         match active_plan {
@@ -2672,7 +2909,7 @@ pub(crate) fn decode_via_full_fallback(
         ranges: &[RangeSpec],
         dst: &mut [T],
     ) -> Result<(), DecodeError> {
-        let mut full = vec![T::default(); grid.number_of_points];
+        let mut full = vec![T::default(); decoded_value_count(data, sub, grid)];
         let mut full_os = T::into_output_slice(&mut full);
         decode_submessage(data, sub, grid, opts, &mut full_os)?;
         let mut pos = 0usize;

@@ -8,11 +8,12 @@ use crate::decode::jump::decode_ccsds_aec_into;
 
 use crate::bitstream::{read_bits_unchecked, u16_be, u24_be, u32_be, u64_be, OutputSlice};
 use crate::decode::jump::{
-    apply_segment_reversals, decode_complex_raw_sample, decode_segs_with_bitmap,
-    decode_submessage_sliced_payload_with_bitmap, decode_via_full_fallback, expand_logical_ranges,
-    fill_prefix, inspect_fixed_width_packing, plan_fixed_width_byte_ranges_from_kind,
-    scale_i64_sample, submessage_bitmap, validate_ranges, write_scaled_ccsds_slice,
-    BitmapJumpIndex, CcsdsRsiIndex, ComplexGroupIndex, RangeSpec, SubmessageByteRange,
+    apply_segment_reversals, decode_complex_raw_sample, decode_complex_raw_sample_i128,
+    decode_segs_with_bitmap, decode_submessage_sliced_payload_with_bitmap,
+    decode_via_full_fallback, expand_logical_ranges, fill_prefix, inspect_fixed_width_packing,
+    plan_fixed_width_byte_ranges_from_kind, scale_i128_sample, scale_i64_sample, submessage_bitmap,
+    validate_ranges, write_scaled_ccsds_slice, BitmapJumpIndex, CcsdsRsiIndex, ComplexGroupIndex,
+    ComplexSpdStepper, RangeSpec, SubmessageByteRange,
 };
 use crate::decode::scanning::{grib1_bitmap, grib2_bitmap, BitmapRef};
 use crate::decode::DecodeOptions;
@@ -54,12 +55,12 @@ pub enum JumpInfoKind {
         dec_scale: f64,
         order_spd: u8,
         octets_extra: u8,
-        extras: [i64; 2],
+        extras: [u64; 2],
         bias: i64,
         hdr_bytes: usize,
         group_starts: Vec<usize>,
         group_bit_offsets: Vec<u64>,
-        group_refs: Vec<i64>,
+        group_refs: Vec<u64>,
         group_widths: Vec<u16>,
     },
 }
@@ -175,11 +176,7 @@ impl JumpInfo {
                         bias: idx.bias,
                         hdr_bytes: idx.hdr_bytes,
                         group_starts: idx.group_starts,
-                        group_bit_offsets: idx
-                            .group_bit_offsets
-                            .into_iter()
-                            .map(|b| b as u64)
-                            .collect(),
+                        group_bit_offsets: idx.group_bit_offsets,
                         group_refs: idx.group_refs,
                         group_widths: idx.group_widths,
                     },
@@ -258,9 +255,14 @@ impl JumpInfo {
                     out,
                     ",\"kind\":\"ccsds\",\"flags\":{flags},\"bpv\":{bpv},\"block_size\":{block_size},\
                      \"rsi\":{rsi},\"block_samples\":{block_samples},\"rsi_samples\":{rsi_samples},\
-                     \"n_vals\":{n_vals},\"ref_val\":{ref_val:?},\"bin_scale\":{bin_scale:?},\
-                     \"dec_scale\":{dec_scale:?},\"rsi_bit_offsets\":["
+                     \"n_vals\":{n_vals},\"ref_val\":"
                 );
+                write_json_f64(out, *ref_val);
+                out.push_str(",\"bin_scale\":");
+                write_json_f64(out, *bin_scale);
+                out.push_str(",\"dec_scale\":");
+                write_json_f64(out, *dec_scale);
+                out.push_str(",\"rsi_bit_offsets\":[");
                 for (i, &off) in rsi_bit_offsets.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
@@ -295,9 +297,16 @@ impl JumpInfo {
                 let _ = write!(
                     out,
                     ",\"kind\":\"complex\",\"drt\":{drt},\"bpv\":{bpv},\"missing_mgmt\":{missing_mgmt},\
-                     \"ngroups\":{ngroups},\"n_vals\":{n_vals},\"ref_val\":{ref_val:?},\
-                     \"bin_scale\":{bin_scale:?},\"dec_scale\":{dec_scale:?},\
-                     \"order_spd\":{order_spd},\"octets_extra\":{octets_extra},\
+                     \"ngroups\":{ngroups},\"n_vals\":{n_vals},\"ref_val\":"
+                );
+                write_json_f64(out, *ref_val);
+                out.push_str(",\"bin_scale\":");
+                write_json_f64(out, *bin_scale);
+                out.push_str(",\"dec_scale\":");
+                write_json_f64(out, *dec_scale);
+                let _ = write!(
+                    out,
+                    ",\"order_spd\":{order_spd},\"octets_extra\":{octets_extra},\
                      \"extras\":[{},{}],\"bias\":{bias},\"hdr_bytes\":{hdr_bytes}",
                     extras[0], extras[1]
                 );
@@ -531,8 +540,12 @@ impl JumpInfo {
                     });
                 }
                 let extras = [
-                    ex_arr[0].as_i64().unwrap_or(0),
-                    ex_arr[1].as_i64().unwrap_or(0),
+                    ex_arr[0].as_u64().ok_or_else(|| DecodeError::InvalidData {
+                        msg: "invalid u64 in JumpInfo 'extras[0]'".to_string(),
+                    })?,
+                    ex_arr[1].as_u64().ok_or_else(|| DecodeError::InvalidData {
+                        msg: "invalid u64 in JumpInfo 'extras[1]'".to_string(),
+                    })?,
                 ];
 
                 let parse_usize_vec = |name: &str| -> Result<Vec<usize>, DecodeError> {
@@ -573,24 +586,6 @@ impl JumpInfo {
                         })
                         .collect()
                 };
-                let parse_i64_vec = |name: &str| -> Result<Vec<i64>, DecodeError> {
-                    let JsonVal::Array(arr) =
-                        get(name).ok_or_else(|| DecodeError::InvalidData {
-                            msg: format!("JumpInfo Complex missing '{name}'"),
-                        })?
-                    else {
-                        return Err(DecodeError::InvalidData {
-                            msg: format!("JumpInfo '{name}' must be an array"),
-                        });
-                    };
-                    arr.iter()
-                        .map(|v| {
-                            v.as_i64().ok_or_else(|| DecodeError::InvalidData {
-                                msg: format!("invalid i64 in '{name}'"),
-                            })
-                        })
-                        .collect()
-                };
                 let parse_u16_vec = |name: &str| -> Result<Vec<u16>, DecodeError> {
                     let JsonVal::Array(arr) =
                         get(name).ok_or_else(|| DecodeError::InvalidData {
@@ -604,7 +599,7 @@ impl JumpInfo {
                     arr.iter()
                         .map(|v| {
                             v.as_u64()
-                                .map(|n| n as u16)
+                                .and_then(|n| u16::try_from(n).ok())
                                 .ok_or_else(|| DecodeError::InvalidData {
                                     msg: format!("invalid u16 in '{name}'"),
                                 })
@@ -628,7 +623,7 @@ impl JumpInfo {
                     hdr_bytes,
                     group_starts: parse_usize_vec("group_starts")?,
                     group_bit_offsets: parse_u64_vec("group_bit_offsets")?,
-                    group_refs: parse_i64_vec("group_refs")?,
+                    group_refs: parse_u64_vec("group_refs")?,
                     group_widths: parse_u16_vec("group_widths")?,
                 }
             }
@@ -639,7 +634,7 @@ impl JumpInfo {
             }
         };
 
-        Ok(Self {
+        let info = Self {
             msg_index,
             msg_offset,
             msg_len,
@@ -649,7 +644,125 @@ impl JumpInfo {
             sec7_payload_offset,
             sec7_payload_len,
             kind,
-        })
+        };
+        info.validate()?;
+        Ok(info)
+    }
+
+    /// Validate structural invariants of this [`JumpInfo`].
+    pub fn validate(&self) -> Result<(), DecodeError> {
+        match &self.kind {
+            JumpInfoKind::Ccsds {
+                bpv,
+                rsi_samples,
+                n_vals,
+                rsi_bit_offsets,
+                ..
+            } => {
+                if *bpv > 32 {
+                    return Err(DecodeError::InvalidData {
+                        msg: format!("invalid JumpInfo CCSDS bpv={bpv}"),
+                    });
+                }
+                if *bpv > 0 && *n_vals > 0 && self.sec7_payload_len > 0 {
+                    if *rsi_samples == 0 {
+                        return Err(DecodeError::InvalidData {
+                            msg: "JumpInfo CCSDS rsi_samples must be > 0".to_string(),
+                        });
+                    }
+                    if rsi_bit_offsets.is_empty() {
+                        return Err(DecodeError::InvalidData {
+                            msg: "JumpInfo CCSDS rsi_bit_offsets must not be empty".to_string(),
+                        });
+                    }
+                }
+            }
+            JumpInfoKind::Complex {
+                bpv,
+                missing_mgmt,
+                ngroups,
+                n_vals,
+                order_spd,
+                octets_extra,
+                group_starts,
+                group_bit_offsets,
+                group_refs,
+                group_widths,
+                ..
+            } => {
+                if *bpv > 64 {
+                    return Err(DecodeError::InvalidData {
+                        msg: format!("JumpInfo Complex bpv={bpv} exceeds 64"),
+                    });
+                }
+                if *missing_mgmt > 2 {
+                    return Err(DecodeError::InvalidData {
+                        msg: format!("JumpInfo Complex invalid missing_mgmt={missing_mgmt}"),
+                    });
+                }
+                if *order_spd > 2 {
+                    return Err(DecodeError::InvalidData {
+                        msg: format!("JumpInfo Complex invalid order_spd={order_spd}"),
+                    });
+                }
+                if *octets_extra > 8 {
+                    return Err(DecodeError::InvalidData {
+                        msg: format!("JumpInfo Complex octets_extra={octets_extra} exceeds 8"),
+                    });
+                }
+                if *ngroups > 0 {
+                    if group_starts.len() != *ngroups + 1 {
+                        return Err(DecodeError::InvalidData {
+                            msg: format!(
+                                "JumpInfo Complex group_starts len {} != ngroups + 1 ({})",
+                                group_starts.len(),
+                                *ngroups + 1
+                            ),
+                        });
+                    }
+                    if group_refs.len() != *ngroups
+                        || group_widths.len() != *ngroups
+                        || group_bit_offsets.len() != *ngroups
+                    {
+                        return Err(DecodeError::InvalidData {
+                            msg: "JumpInfo Complex group vector lengths do not match ngroups"
+                                .to_string(),
+                        });
+                    }
+                    if group_starts[0] != 0 || *group_starts.last().unwrap_or(&0) > *n_vals {
+                        return Err(DecodeError::InvalidData {
+                            msg: "JumpInfo Complex group_starts out of n_vals bounds".to_string(),
+                        });
+                    }
+                    for g in 0..*ngroups {
+                        let gs = group_starts[g];
+                        let ge = group_starts[g + 1];
+                        if ge < gs {
+                            return Err(DecodeError::InvalidData {
+                                msg: "JumpInfo Complex group_starts must be monotonic".to_string(),
+                            });
+                        }
+                        let gw = group_widths[g] as u64;
+                        if gw > 64 {
+                            return Err(DecodeError::InvalidData {
+                                msg: format!("JumpInfo Complex group_width {gw} exceeds 64"),
+                            });
+                        }
+                        let bits = ((ge - gs) as u64).checked_mul(gw).ok_or_else(|| {
+                            DecodeError::InvalidData {
+                                msg: "JumpInfo Complex group bit span overflow".to_string(),
+                            }
+                        })?;
+                        group_bit_offsets[g].checked_add(bits).ok_or_else(|| {
+                            DecodeError::InvalidData {
+                                msg: "JumpInfo Complex group bit offset overflow".to_string(),
+                            }
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Plan coalesced Section 7 [`SubmessageByteRange`] spans for `phys_ranges` using this
@@ -662,6 +775,7 @@ impl JumpInfo {
         max_gap_bytes: u64,
         max_chunk_bytes: u64,
     ) -> Result<Vec<SubmessageByteRange>, DecodeError> {
+        self.validate()?;
         let coded_ranges = map_phys_to_coded(bmp, n_points, phys_ranges)?;
         if coded_ranges.is_empty() {
             return Ok(Vec::new());
@@ -745,18 +859,36 @@ impl JumpInfo {
                     if max_end == 0 {
                         return Ok(Vec::new());
                     }
+                    let total_coded = *group_starts.last().unwrap_or(&0);
+                    let coded_end = max_end.min(total_coded);
+                    if coded_end == 0 {
+                        return Ok(Vec::new());
+                    }
                     let g_last = group_starts
-                        .partition_point(|&s| s <= max_end - 1)
+                        .partition_point(|&s| s <= coded_end - 1)
                         .saturating_sub(1)
                         .min(*ngroups - 1);
-                    let take = max_end - group_starts[g_last];
-                    let end_bit =
-                        group_bit_offsets[g_last] + (take as u64) * (group_widths[g_last] as u64);
-                    let byte_end = (*hdr_bytes + end_bit.div_ceil(8) as usize)
+                    let take = coded_end - group_starts[g_last];
+                    let end_bit = (take as u64)
+                        .checked_mul(group_widths[g_last] as u64)
+                        .and_then(|b| group_bit_offsets[g_last].checked_add(b))
+                        .ok_or_else(|| DecodeError::InvalidData {
+                            msg: "JumpInfo Complex bit offset overflow".to_string(),
+                        })?;
+                    let end_bytes = usize::try_from(end_bit.div_ceil(8)).map_err(|_| {
+                        DecodeError::InvalidData {
+                            msg: "JumpInfo Complex byte end exceeds usize".to_string(),
+                        }
+                    })?;
+                    let byte_end = hdr_bytes
+                        .checked_add(end_bytes)
+                        .ok_or_else(|| DecodeError::InvalidData {
+                            msg: "JumpInfo Complex byte end overflow".to_string(),
+                        })?
                         .min(self.sec7_payload_len as usize);
                     let byte_start = (*hdr_bytes).min(byte_end);
                     if byte_end > byte_start {
-                        raw_spans.push((5 + byte_start, byte_end - byte_start, 0, max_end));
+                        raw_spans.push((5 + byte_start, byte_end - byte_start, 0, coded_end));
                     }
                 } else {
                     for &r in &coded_ranges {
@@ -775,11 +907,42 @@ impl JumpInfo {
                             if ov_start < ov_end {
                                 let gw = group_widths[g] as u64;
                                 if gw > 0 {
-                                    let bit_start =
-                                        group_bit_offsets[g] + ((ov_start - gs) as u64) * gw;
-                                    let bit_end = bit_start + ((ov_end - ov_start) as u64) * gw;
-                                    let byte_start = *hdr_bytes + (bit_start >> 3) as usize;
-                                    let byte_end = (*hdr_bytes + bit_end.div_ceil(8) as usize)
+                                    let bit_start = ((ov_start - gs) as u64)
+                                        .checked_mul(gw)
+                                        .and_then(|b| group_bit_offsets[g].checked_add(b))
+                                        .ok_or_else(|| DecodeError::InvalidData {
+                                            msg: "JumpInfo Complex bit start overflow".to_string(),
+                                        })?;
+                                    let bit_end = ((ov_end - ov_start) as u64)
+                                        .checked_mul(gw)
+                                        .and_then(|b| bit_start.checked_add(b))
+                                        .ok_or_else(|| DecodeError::InvalidData {
+                                            msg: "JumpInfo Complex bit end overflow".to_string(),
+                                        })?;
+                                    let start_bytes =
+                                        usize::try_from(bit_start >> 3).map_err(|_| {
+                                            DecodeError::InvalidData {
+                                                msg: "JumpInfo Complex byte start exceeds usize"
+                                                    .to_string(),
+                                            }
+                                        })?;
+                                    let end_bytes =
+                                        usize::try_from(bit_end.div_ceil(8)).map_err(|_| {
+                                            DecodeError::InvalidData {
+                                                msg: "JumpInfo Complex byte end exceeds usize"
+                                                    .to_string(),
+                                            }
+                                        })?;
+                                    let byte_start = hdr_bytes
+                                        .checked_add(start_bytes)
+                                        .ok_or_else(|| DecodeError::InvalidData {
+                                            msg: "JumpInfo Complex byte start overflow".to_string(),
+                                        })?;
+                                    let byte_end = hdr_bytes
+                                        .checked_add(end_bytes)
+                                        .ok_or_else(|| DecodeError::InvalidData {
+                                            msg: "JumpInfo Complex byte end overflow".to_string(),
+                                        })?
                                         .min(self.sec7_payload_len as usize);
                                     if byte_end > byte_start {
                                         raw_spans.push((
@@ -883,6 +1046,7 @@ impl JumpInfo {
         missing_value: f64,
         out: &mut OutputSlice<'_>,
     ) -> Result<(), DecodeError> {
+        self.validate()?;
         let total_req = validate_ranges(coded_ranges, self.n_vals(), out.len())?;
         if total_req == 0 {
             return Ok(());
@@ -1053,6 +1217,7 @@ impl JumpInfo {
                 bin_scale,
                 dec_scale,
                 order_spd,
+                octets_extra,
                 extras,
                 bias,
                 hdr_bytes,
@@ -1066,6 +1231,8 @@ impl JumpInfo {
                     fill_prefix(out, total_req, *ref_val);
                     return Ok(());
                 }
+                let max_gw = group_widths.iter().copied().max().unwrap_or(0) as usize;
+                let wide = (*bpv as usize) > 32 || (*octets_extra as usize) > 4 || max_gw > 32;
                 let check_sentinel = *missing_mgmt != 0;
                 if *order_spd == 0 {
                     let total_coded = *group_starts.last().unwrap_or(&0);
@@ -1076,15 +1243,15 @@ impl JumpInfo {
                         }
                         let req_end = req.start + req.len;
                         if req.start >= total_coded {
+                            let v = scale_i64_sample(
+                                0,
+                                check_sentinel,
+                                *ref_val,
+                                *bin_scale,
+                                *dec_scale,
+                                missing_value,
+                            );
                             for slot_i in 0..req.len {
-                                let v = scale_i64_sample(
-                                    0,
-                                    check_sentinel,
-                                    *ref_val,
-                                    *bin_scale,
-                                    *dec_scale,
-                                    missing_value,
-                                );
                                 out.set(out_off + slot_i, v);
                             }
                             out_off += req.len;
@@ -1101,59 +1268,155 @@ impl JumpInfo {
                             let ov_end = ge.min(req_end);
                             if ov_start < ov_end {
                                 let gw = group_widths[g] as usize;
+                                if gw > 64 {
+                                    return Err(DecodeError::InvalidData {
+                                        msg: format!("bit width {gw} exceeds 64"),
+                                    });
+                                }
                                 let gref = group_refs[g];
                                 let cnt = ov_end - ov_start;
                                 let base_out = out_off + (ov_start - req.start);
                                 if gw == 0 {
-                                    let xv = decode_complex_raw_sample(
-                                        0,
-                                        gref,
-                                        *bpv as usize,
-                                        0,
-                                        *missing_mgmt,
-                                    );
-                                    let v = scale_i64_sample(
-                                        xv,
-                                        check_sentinel,
-                                        *ref_val,
-                                        *bin_scale,
-                                        *dec_scale,
-                                        missing_value,
-                                    );
-                                    for i in 0..cnt {
-                                        out.set(base_out + i, v);
-                                    }
-                                } else {
-                                    let bit_start = group_bit_offsets[g]
-                                        + ((ov_start - gs) as u64) * (gw as u64);
-                                    let bit_end = bit_start + (cnt as u64) * (gw as u64);
-                                    let byte_start = *hdr_bytes + (bit_start >> 3) as usize;
-                                    let byte_end = (*hdr_bytes + bit_end.div_ceil(8) as usize)
-                                        .min(self.sec7_payload_len as usize);
-                                    let raw_span = find_covering_sec7_bytes(
-                                        slices,
-                                        5 + byte_start,
-                                        byte_end.saturating_sub(byte_start),
-                                    )?;
-                                    let mut local_bit = (bit_start & 7) as usize;
-                                    for i in 0..cnt {
-                                        let raw = read_bits_unchecked(raw_span, local_bit, gw);
-                                        local_bit += gw;
-                                        let xv = decode_complex_raw_sample(
-                                            raw,
+                                    let v = if wide {
+                                        let xv = decode_complex_raw_sample_i128(
+                                            0,
                                             gref,
                                             *bpv as usize,
-                                            gw,
+                                            0,
                                             *missing_mgmt,
                                         );
-                                        let v = scale_i64_sample(
+                                        scale_i128_sample(
                                             xv,
                                             check_sentinel,
                                             *ref_val,
                                             *bin_scale,
                                             *dec_scale,
                                             missing_value,
+                                        )
+                                    } else {
+                                        let xv = decode_complex_raw_sample(
+                                            0,
+                                            gref,
+                                            *bpv as usize,
+                                            0,
+                                            *missing_mgmt,
                                         );
+                                        scale_i64_sample(
+                                            xv,
+                                            check_sentinel,
+                                            *ref_val,
+                                            *bin_scale,
+                                            *dec_scale,
+                                            missing_value,
+                                        )
+                                    };
+                                    for i in 0..cnt {
+                                        out.set(base_out + i, v);
+                                    }
+                                } else {
+                                    let bit_start = ((ov_start - gs) as u64)
+                                        .checked_mul(gw as u64)
+                                        .and_then(|b| group_bit_offsets[g].checked_add(b))
+                                        .ok_or_else(|| DecodeError::InvalidData {
+                                            msg: "JumpInfo Complex bit start overflow".to_string(),
+                                        })?;
+                                    let need_bits = (cnt as u64)
+                                        .checked_mul(gw as u64)
+                                        .ok_or_else(|| DecodeError::InvalidData {
+                                            msg: "JumpInfo Complex bit span overflow".to_string(),
+                                        })?;
+                                    let bit_end =
+                                        bit_start.checked_add(need_bits).ok_or_else(|| {
+                                            DecodeError::InvalidData {
+                                                msg: "JumpInfo Complex bit end overflow"
+                                                    .to_string(),
+                                            }
+                                        })?;
+                                    let start_bytes =
+                                        usize::try_from(bit_start >> 3).map_err(|_| {
+                                            DecodeError::InvalidData {
+                                                msg: "JumpInfo Complex byte start exceeds usize"
+                                                    .to_string(),
+                                            }
+                                        })?;
+                                    let end_bytes =
+                                        usize::try_from(bit_end.div_ceil(8)).map_err(|_| {
+                                            DecodeError::InvalidData {
+                                                msg: "JumpInfo Complex byte end exceeds usize"
+                                                    .to_string(),
+                                            }
+                                        })?;
+                                    let byte_start = hdr_bytes
+                                        .checked_add(start_bytes)
+                                        .ok_or_else(|| DecodeError::InvalidData {
+                                            msg: "JumpInfo Complex byte start overflow".to_string(),
+                                        })?;
+                                    let unclamped_byte_end = hdr_bytes
+                                        .checked_add(end_bytes)
+                                        .ok_or_else(|| DecodeError::InvalidData {
+                                            msg: "JumpInfo Complex byte end overflow".to_string(),
+                                        })?;
+                                    if unclamped_byte_end > self.sec7_payload_len as usize {
+                                        return Err(DecodeError::Truncated {
+                                            offset: self.sec7_payload_len as usize,
+                                            msg: "sliced 5.2 Section 7 payload truncated",
+                                        });
+                                    }
+                                    let raw_span = find_covering_sec7_bytes(
+                                        slices,
+                                        5 + byte_start,
+                                        unclamped_byte_end.saturating_sub(byte_start),
+                                    )?;
+                                    let mut local_bit = (bit_start & 7) as usize;
+                                    let local_need = cnt
+                                        .checked_mul(gw)
+                                        .and_then(|n| local_bit.checked_add(n))
+                                        .ok_or_else(|| DecodeError::InvalidData {
+                                            msg: "JumpInfo Complex local bit end overflow"
+                                                .to_string(),
+                                        })?;
+                                    if local_need > raw_span.len().saturating_mul(8) {
+                                        return Err(DecodeError::Truncated {
+                                            offset: raw_span.len(),
+                                            msg: "sliced 5.2 Section 7 span shorter than expected bit span",
+                                        });
+                                    }
+                                    for i in 0..cnt {
+                                        let raw = read_bits_unchecked(raw_span, local_bit, gw);
+                                        local_bit += gw;
+                                        let v = if wide {
+                                            let xv = decode_complex_raw_sample_i128(
+                                                raw,
+                                                gref,
+                                                *bpv as usize,
+                                                gw,
+                                                *missing_mgmt,
+                                            );
+                                            scale_i128_sample(
+                                                xv,
+                                                check_sentinel,
+                                                *ref_val,
+                                                *bin_scale,
+                                                *dec_scale,
+                                                missing_value,
+                                            )
+                                        } else {
+                                            let xv = decode_complex_raw_sample(
+                                                raw,
+                                                gref,
+                                                *bpv as usize,
+                                                gw,
+                                                *missing_mgmt,
+                                            );
+                                            scale_i64_sample(
+                                                xv,
+                                                check_sentinel,
+                                                *ref_val,
+                                                *bin_scale,
+                                                *dec_scale,
+                                                missing_value,
+                                            )
+                                        };
                                         out.set(base_out + i, v);
                                     }
                                 }
@@ -1205,30 +1468,52 @@ impl JumpInfo {
                 }
                 intervals.sort_unstable_by_key(|t| t.start);
 
-                let g_last = group_starts
-                    .partition_point(|&s| s <= max_end - 1)
-                    .saturating_sub(1)
-                    .min(*ngroups - 1);
-                let take_last = max_end - group_starts[g_last];
-                let end_bit =
-                    group_bit_offsets[g_last] + (take_last as u64) * (group_widths[g_last] as u64);
-                let byte_end =
-                    (*hdr_bytes + end_bit.div_ceil(8) as usize).min(self.sec7_payload_len as usize);
-                let need_bytes = byte_end.saturating_sub(*hdr_bytes);
-                let buf_vals = if need_bytes == 0 {
+                let total_coded = *group_starts.last().unwrap_or(&0);
+                let coded_end = max_end.min(total_coded);
+                let buf_vals = if coded_end == 0 {
                     &[][..]
                 } else {
-                    find_covering_sec7_bytes(slices, 5 + *hdr_bytes, need_bytes)?
+                    let g_last = group_starts
+                        .partition_point(|&s| s <= coded_end - 1)
+                        .saturating_sub(1)
+                        .min(*ngroups - 1);
+                    let take_last = coded_end - group_starts[g_last];
+                    let end_bit = (take_last as u64)
+                        .checked_mul(group_widths[g_last] as u64)
+                        .and_then(|b| group_bit_offsets[g_last].checked_add(b))
+                        .ok_or_else(|| DecodeError::InvalidData {
+                            msg: "sliced 5.3 bit end overflow".to_string(),
+                        })?;
+                    let end_bytes = usize::try_from(end_bit.div_ceil(8)).map_err(|_| {
+                        DecodeError::InvalidData {
+                            msg: "sliced 5.3 byte end exceeds usize".to_string(),
+                        }
+                    })?;
+                    let unclamped_byte_end = hdr_bytes.checked_add(end_bytes).ok_or_else(|| {
+                        DecodeError::InvalidData {
+                            msg: "sliced 5.3 byte end overflow".to_string(),
+                        }
+                    })?;
+                    if unclamped_byte_end > self.sec7_payload_len as usize {
+                        return Err(DecodeError::Truncated {
+                            offset: self.sec7_payload_len as usize,
+                            msg: "sliced 5.3 Section 7 payload truncated",
+                        });
+                    }
+                    let need_bytes = unclamped_byte_end.saturating_sub(*hdr_bytes);
+                    if need_bytes == 0 {
+                        &[][..]
+                    } else {
+                        find_covering_sec7_bytes(slices, 5 + *hdr_bytes, need_bytes)?
+                    }
                 };
-                let buf_vals_bits = buf_vals.len() * 8;
+                let buf_vals_bits = (buf_vals.len() as u64).checked_mul(8).ok_or_else(|| {
+                    DecodeError::InvalidData {
+                        msg: "sliced 5.3 bit stream length overflow".to_string(),
+                    }
+                })?;
 
-                let mut seen_non_missing = 0usize;
-                let mut penultimate = extras[0];
-                let mut last = if *order_spd == 1 {
-                    extras[0]
-                } else {
-                    extras[1]
-                };
+                let mut stepper = ComplexSpdStepper::new(*order_spd as usize, *extras, *bias);
                 let mut sample_idx = 0usize;
                 let mut active_lo = 0usize;
                 let mut next_req_start = intervals[0].start;
@@ -1240,9 +1525,25 @@ impl JumpInfo {
                     }
                     let gref = group_refs[g];
                     let gw = group_widths[g] as usize;
+                    if gw > 64 {
+                        return Err(DecodeError::InvalidData {
+                            msg: format!("bit width {gw} exceeds 64"),
+                        });
+                    }
                     let nvals_per_group = group_starts[g + 1] - group_starts[g];
                     let group_take = nvals_per_group.min(max_end - sample_idx);
-                    if gw > 0 && val_bit_pos + group_take * gw > buf_vals_bits {
+                    let need_bits =
+                        (group_take as u64).checked_mul(gw as u64).ok_or_else(|| {
+                            DecodeError::InvalidData {
+                                msg: "sliced 5.3 bit span overflow".to_string(),
+                            }
+                        })?;
+                    let end_bit = (val_bit_pos as u64).checked_add(need_bits).ok_or_else(|| {
+                        DecodeError::InvalidData {
+                            msg: "sliced 5.3 bit offset overflow".to_string(),
+                        }
+                    })?;
+                    if gw > 0 && end_bit > buf_vals_bits {
                         return Err(DecodeError::Truncated {
                             offset: val_bit_pos / 8,
                             msg: "sliced 5.3 stream shorter than expected bit span",
@@ -1256,38 +1557,6 @@ impl JumpInfo {
                             val_bit_pos += gw;
                             v
                         };
-                        let raw_val =
-                            decode_complex_raw_sample(raw, gref, *bpv as usize, gw, *missing_mgmt);
-                        let xv = if check_sentinel && raw_val == i64::MAX {
-                            i64::MAX
-                        } else if *order_spd == 1 {
-                            if seen_non_missing == 0 {
-                                seen_non_missing = 1;
-                                last = extras[0];
-                                extras[0]
-                            } else {
-                                last = raw_val.wrapping_add(last).wrapping_add(*bias);
-                                last
-                            }
-                        } else if seen_non_missing == 0 {
-                            seen_non_missing = 1;
-                            penultimate = extras[0];
-                            extras[0]
-                        } else if seen_non_missing == 1 {
-                            seen_non_missing = 2;
-                            last = extras[1];
-                            extras[1]
-                        } else {
-                            let next_v = raw_val
-                                .wrapping_add(*bias)
-                                .wrapping_add(last)
-                                .wrapping_add(last)
-                                .wrapping_sub(penultimate);
-                            penultimate = last;
-                            last = next_v;
-                            next_v
-                        };
-
                         if sample_idx >= next_req_start {
                             while active_lo < intervals.len()
                                 && intervals[active_lo].end <= sample_idx
@@ -1297,14 +1566,41 @@ impl JumpInfo {
                             if active_lo < intervals.len()
                                 && intervals[active_lo].start <= sample_idx
                             {
-                                let scaled = scale_i64_sample(
-                                    xv,
-                                    check_sentinel,
-                                    *ref_val,
-                                    *bin_scale,
-                                    *dec_scale,
-                                    missing_value,
-                                );
+                                let scaled = if wide {
+                                    let raw_val = decode_complex_raw_sample_i128(
+                                        raw,
+                                        gref,
+                                        *bpv as usize,
+                                        gw,
+                                        *missing_mgmt,
+                                    );
+                                    let xv = stepper.step_i128(raw_val, check_sentinel);
+                                    scale_i128_sample(
+                                        xv,
+                                        check_sentinel,
+                                        *ref_val,
+                                        *bin_scale,
+                                        *dec_scale,
+                                        missing_value,
+                                    )
+                                } else {
+                                    let raw_val = decode_complex_raw_sample(
+                                        raw,
+                                        gref,
+                                        *bpv as usize,
+                                        gw,
+                                        *missing_mgmt,
+                                    );
+                                    let xv = stepper.step_i64(raw_val, check_sentinel);
+                                    scale_i64_sample(
+                                        xv,
+                                        check_sentinel,
+                                        *ref_val,
+                                        *bin_scale,
+                                        *dec_scale,
+                                        missing_value,
+                                    )
+                                };
                                 for iv in &intervals[active_lo..] {
                                     if iv.start > sample_idx {
                                         break;
@@ -1315,22 +1611,72 @@ impl JumpInfo {
                                 }
                                 next_req_start = intervals[active_lo].start;
                             } else {
+                                if wide {
+                                    let raw_val = decode_complex_raw_sample_i128(
+                                        raw,
+                                        gref,
+                                        *bpv as usize,
+                                        gw,
+                                        *missing_mgmt,
+                                    );
+                                    let _ = stepper.step_i128(raw_val, check_sentinel);
+                                } else {
+                                    let raw_val = decode_complex_raw_sample(
+                                        raw,
+                                        gref,
+                                        *bpv as usize,
+                                        gw,
+                                        *missing_mgmt,
+                                    );
+                                    let _ = stepper.step_i64(raw_val, check_sentinel);
+                                }
                                 next_req_start =
                                     intervals.get(active_lo).map_or(usize::MAX, |iv| iv.start);
                             }
+                        } else if wide {
+                            let raw_val = decode_complex_raw_sample_i128(
+                                raw,
+                                gref,
+                                *bpv as usize,
+                                gw,
+                                *missing_mgmt,
+                            );
+                            let _ = stepper.step_i128(raw_val, check_sentinel);
+                        } else {
+                            let raw_val = decode_complex_raw_sample(
+                                raw,
+                                gref,
+                                *bpv as usize,
+                                gw,
+                                *missing_mgmt,
+                            );
+                            let _ = stepper.step_i64(raw_val, check_sentinel);
                         }
                         sample_idx += 1;
                     }
                 }
                 while sample_idx < *n_vals && sample_idx < max_end {
-                    let scaled = scale_i64_sample(
-                        0,
-                        check_sentinel,
-                        *ref_val,
-                        *bin_scale,
-                        *dec_scale,
-                        missing_value,
-                    );
+                    let scaled = if wide {
+                        let xv = stepper.step_i128(0, check_sentinel);
+                        scale_i128_sample(
+                            xv,
+                            check_sentinel,
+                            *ref_val,
+                            *bin_scale,
+                            *dec_scale,
+                            missing_value,
+                        )
+                    } else {
+                        let xv = stepper.step_i64(0, check_sentinel);
+                        scale_i64_sample(
+                            xv,
+                            check_sentinel,
+                            *ref_val,
+                            *bin_scale,
+                            *dec_scale,
+                            missing_value,
+                        )
+                    };
                     while active_lo < intervals.len() && intervals[active_lo].end <= sample_idx {
                         active_lo += 1;
                     }
@@ -1464,7 +1810,19 @@ fn jump_decode_grib1_from_source<S: ByteRangeSource + ?Sized>(
     let mut s1_hdr = [0u8; 8];
     counter.read_exact_at(cursor, &mut s1_hdr)?;
     let sec1_len = u24_be(&s1_hdr[0..3]);
+    if sec1_len < 8 {
+        return Err(DecodeError::Truncated {
+            offset: msg_offset as usize,
+            msg: "GRIB1 Section 1 shorter than 8 bytes",
+        });
+    }
     let sec1 = counter.read_range(cursor, sec1_len)?;
+    if sec1.len() < 8 {
+        return Err(DecodeError::Truncated {
+            offset: msg_offset as usize,
+            msg: "GRIB1 Section 1 shorter than 8 bytes",
+        });
+    }
     let flags = sec1[7];
     let has_sec2 = (flags & 0x80) != 0;
     let has_sec3 = (flags & 0x40) != 0;
@@ -1681,7 +2039,7 @@ fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
             6 => {
                 let ind = if sec_len >= 6 { sh[5] } else { 255 };
                 if ind == 254 {
-                    target_sec6_span = prev_sec6_span;
+                    target_sec6_span = prev_sec6_span.or(Some((cursor, sec_len, ind)));
                 } else {
                     let sp = Some((cursor, sec_len, ind));
                     target_sec6_span = sp;
@@ -1707,14 +2065,14 @@ fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
             msg: format!("sub_index {sub_index} not found in GRIB2 message at {msg_offset}"),
         });
     };
-    if sec1_bytes.is_empty()
-        || sec3_bytes.is_empty()
+    if sec1_bytes.len() < 21
+        || sec3_bytes.len() < 10
         || sec4_bytes.is_empty()
         || sec5_bytes.len() < 11
     {
         return Err(DecodeError::Truncated {
             offset: msg_offset as usize,
-            msg: "GRIB2 missing required Section 1/3/4/5",
+            msg: "GRIB2 missing or truncated required Section 1/3/4/5",
         });
     }
 
@@ -1750,10 +2108,8 @@ fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
     let can_jump_info = !is_spectral && jump_info.is_some() && matches!(drt, 2 | 3 | 42);
 
     if can_jump_fixed || can_jump_info {
-        let sec6_bytes = match target_sec6_span {
-            Some((off, len, 0)) => Some(counter.read_range(off, len)?),
-            _ => None,
-        };
+        let sec6_bytes =
+            fetch_grib2_sec6_bytes(counter, target_sec6_span, msg_offset, msg_len, sub_index)?;
         let bmp = match sec6_bytes.as_deref() {
             Some(s6) => grib2_bitmap(Some(s6), msg_offset as usize, msg_len as usize, sub_index)?,
             None => None,
@@ -1851,10 +2207,8 @@ fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
     }
 
     // Fallback: fetch compactly if single submessage or full message for decode_submessage
-    let sec6_bytes = match target_sec6_span {
-        Some((off, len, 0)) => Some(counter.read_range(off, len)?),
-        _ => None,
-    };
+    let sec6_bytes =
+        fetch_grib2_sec6_bytes(counter, target_sec6_span, msg_offset, msg_len, sub_index)?;
     let sec7_bytes = counter.read_range(sec7_off, sec7_len)?;
 
     let mut assembled = Vec::with_capacity(
@@ -2019,14 +2373,48 @@ pub(crate) fn build_complex_jump_info_from_capture(
             dec_scale,
             order_spd,
             octets_extra,
-            extras,
+            extras: [extras[0] as u64, extras[1] as u64],
             bias,
             hdr_bytes,
             group_starts,
             group_bit_offsets,
-            group_refs,
+            group_refs: group_refs.into_iter().map(|v| v as u64).collect(),
             group_widths,
         },
+    }
+}
+
+#[inline]
+fn write_json_f64(out: &mut String, v: f64) {
+    if v.is_finite() {
+        let _ = write!(out, "{v:?}");
+    } else if v.is_nan() {
+        out.push_str("\"NaN\"");
+    } else if v.is_sign_positive() {
+        out.push_str("\"Infinity\"");
+    } else {
+        out.push_str("\"-Infinity\"");
+    }
+}
+
+fn fetch_grib2_sec6_bytes<S: ByteRangeSource + ?Sized>(
+    counter: &CountingRangeSource<'_, S>,
+    target_sec6_span: Option<(u64, usize, u8)>,
+    msg_offset: u64,
+    msg_len: u64,
+    sub_index: u32,
+) -> Result<Option<Vec<u8>>, DecodeError> {
+    match target_sec6_span {
+        None | Some((_, _, 255)) => Ok(None),
+        Some((off, len, 0)) => Ok(Some(counter.read_range(off, len)?)),
+        Some((_, _, ind)) => Err(DecodeError::UnsupportedTemplate {
+            edition: 2,
+            packing_type: format!("predefined_bitmap_{ind}"),
+            template: Some(ind as u16),
+            msg_offset: msg_offset as usize,
+            msg_len: msg_len as usize,
+            sub_index,
+        }),
     }
 }
 
@@ -2169,5 +2557,124 @@ mod tests {
         }
 
         let _ = (DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_RSI);
+    }
+
+    #[test]
+    fn jump_info_validation_truncated_headers_and_predefined_bitmap_guards() {
+        // 1) Case B: Malformed JumpInfo JSON for Complex (ngroups mismatch) and Ccsds (rsi_samples == 0, empty offsets)
+        let bad_complex_json = r#"{"version":1,"msg_index":0,"msg_offset":0,"msg_len":100,"packing":"complex","sec6_offset":null,"sec6_len":null,"sec7_payload_offset":50,"sec7_payload_len":10,"kind":"complex","drt":2,"bpv":8,"missing_mgmt":0,"ngroups":2,"n_vals":4,"ref_val":0.0,"bin_scale":1.0,"dec_scale":1.0,"order_spd":0,"octets_extra":0,"extras":[0,0],"bias":0,"hdr_bytes":1,"group_starts":[0],"group_bit_offsets":[0],"group_refs":[0],"group_widths":[8]}"#;
+        assert!(matches!(
+            JumpInfo::from_json(bad_complex_json),
+            Err(DecodeError::InvalidData { .. })
+        ));
+
+        let bad_ccsds_json = r#"{"version":1,"msg_index":0,"msg_offset":0,"msg_len":100,"packing":"ccsds","sec6_offset":null,"sec6_len":null,"sec7_payload_offset":50,"sec7_payload_len":10,"kind":"ccsds","flags":0,"bpv":8,"block_size":8,"rsi":1,"block_samples":8,"rsi_samples":0,"n_vals":4,"ref_val":0.0,"bin_scale":1.0,"dec_scale":1.0,"rsi_bit_offsets":[]}"#;
+        assert!(matches!(
+            JumpInfo::from_json(bad_ccsds_json),
+            Err(DecodeError::InvalidData { .. })
+        ));
+
+        // 2) Case C: Truncated GRIB1 Section 1 (< 8 bytes) returns Truncated instead of OOB panic
+        let mut g1 = Vec::new();
+        g1.extend_from_slice(b"GRIB");
+        g1.extend_from_slice(&[0, 0, 20]);
+        g1.push(1);
+        g1.extend_from_slice(&[0, 0, 4, 0]); // sec1_len = 4
+        g1.extend_from_slice(&[0; 8]);
+        let mut out = vec![0.0_f64; 1];
+        let mut os = OutputSlice::F64(&mut out);
+        assert!(matches!(
+            jump_decode_from_source(
+                &g1.as_slice(),
+                0,
+                0,
+                DecodeOptions::default(),
+                None,
+                &[RangeSpec { start: 0, len: 1 }],
+                &mut os,
+            ),
+            Err(DecodeError::Truncated { .. })
+        ));
+
+        // 3) Case D: Truncated GRIB2 Section 3 (< 10 bytes) returns Truncated instead of OOB panic
+        let mut s1 = vec![0u8; 21];
+        s1[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s1[4] = 1;
+        let s3_short = vec![0, 0, 0, 8, 3, 0, 0, 0]; // 8 bytes (< 10)
+        let mut s4 = vec![0u8; 34];
+        s4[0..4].copy_from_slice(&34u32.to_be_bytes());
+        s4[4] = 4;
+        let mut s5 = vec![0u8; 21];
+        s5[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s5[4] = 5;
+        s5[5..9].copy_from_slice(&1u32.to_be_bytes());
+        let s6 = vec![0, 0, 0, 6, 6, 255];
+        let s7 = vec![0, 0, 0, 6, 7, 0];
+        let total = 16 + s1.len() + s3_short.len() + s4.len() + s5.len() + s6.len() + s7.len() + 4;
+        let mut g2 = Vec::with_capacity(total);
+        g2.extend_from_slice(b"GRIB\x00\x00\x00\x02");
+        g2.extend_from_slice(&(total as u64).to_be_bytes());
+        g2.extend_from_slice(&s1);
+        g2.extend_from_slice(&s3_short);
+        g2.extend_from_slice(&s4);
+        g2.extend_from_slice(&s5);
+        g2.extend_from_slice(&s6);
+        g2.extend_from_slice(&s7);
+        g2.extend_from_slice(b"7777");
+        assert!(matches!(
+            jump_decode_from_source(
+                &g2.as_slice(),
+                0,
+                0,
+                DecodeOptions::default(),
+                None,
+                &[RangeSpec { start: 0, len: 1 }],
+                &mut os,
+            ),
+            Err(DecodeError::Truncated { .. })
+        ));
+
+        // 4) Non-finite ref_val JSON round-trip
+        let non_finite_ji = build_complex_jump_info_from_capture(
+            0,
+            0,
+            64,
+            None,
+            None,
+            32,
+            8,
+            3,
+            8,
+            0,
+            1,
+            2,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1,
+            1,
+            [0, 0],
+            0,
+            1,
+            vec![0, 2],
+            vec![0],
+            vec![0],
+            vec![0],
+        );
+        let nf_json = non_finite_ji.to_json();
+        let parsed_nf = JumpInfo::from_json(&nf_json).unwrap();
+        match parsed_nf.kind {
+            JumpInfoKind::Complex {
+                ref_val,
+                bin_scale,
+                dec_scale,
+                ..
+            } => {
+                assert!(ref_val.is_nan());
+                assert!(bin_scale.is_infinite() && bin_scale.is_sign_positive());
+                assert!(dec_scale.is_infinite() && dec_scale.is_sign_negative());
+            }
+            _ => panic!("expected Complex JumpInfo"),
+        }
     }
 }

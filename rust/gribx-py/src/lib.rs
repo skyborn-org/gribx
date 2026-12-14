@@ -4366,7 +4366,12 @@ impl GribIndex {
             )));
         }
         let c_dtype = parse_compact_dtype(dtype)?;
-        let n_points = self.metas[index].grid.number_of_points;
+        let file_idx = self.resolve_file_idx(index);
+        let n_points = gribx_core::decode::decoded_value_count(
+            self.file.submessage_bytes(file_idx),
+            &self.file.submessages()[file_idx],
+            &self.metas[index].grid,
+        );
         if n_points == 0 {
             return Ok(alloc_empty_array1(py, c_dtype));
         }
@@ -4376,7 +4381,6 @@ impl GribIndex {
         };
         let file = Arc::clone(&self.file);
         let metas = Arc::clone(&self.metas);
-        let file_idx = self.resolve_file_idx(index);
         let (arr, ()) = fill_array1_serial(
             py,
             n_points,
@@ -4413,12 +4417,21 @@ impl GribIndex {
                 )));
             }
         }
-        let stride = self.metas[indices[0]].grid.number_of_points;
+        let subs = self.file.submessages();
+        let val_count = |idx: usize| -> usize {
+            let fi = self.resolve_file_idx(idx);
+            gribx_core::decode::decoded_value_count(
+                self.file.submessage_bytes(fi),
+                &subs[fi],
+                &self.metas[idx].grid,
+            )
+        };
+        let stride = val_count(indices[0]);
         for &idx in &indices[1..] {
-            if self.metas[idx].grid.number_of_points != stride {
+            let cnt = val_count(idx);
+            if cnt != stride {
                 return Err(PyValueError::new_err(format!(
-                    "decode_batch requires uniform numberOfPoints across indices (expected {stride}, got {} at index {idx})",
-                    self.metas[idx].grid.number_of_points
+                    "decode_batch requires uniform numberOfPoints across indices (expected {stride}, got {cnt} at index {idx})",
                 )));
             }
         }
@@ -4481,7 +4494,12 @@ impl GribIndex {
             .iter()
             .try_fold(0usize, |acc, r| acc.checked_add(r.len))
             .ok_or_else(|| PyValueError::new_err("total requested point count overflow"))?;
-        let n_points = self.metas[msg_idx].grid.number_of_points;
+        let file_idx = self.resolve_file_idx(msg_idx);
+        let n_points = gribx_core::decode::decoded_value_count(
+            self.file.submessage_bytes(file_idx),
+            &self.file.submessages()[file_idx],
+            &self.metas[msg_idx].grid,
+        );
         for r in &range_specs {
             let end = r
                 .start
@@ -4506,7 +4524,6 @@ impl GribIndex {
         let metas = Arc::clone(&self.metas);
         let orig_indices = self.orig_indices.as_ref().map(Arc::clone);
         let jump_plans = Arc::clone(&self.jump_plans);
-        let file_idx = self.resolve_file_idx(msg_idx);
         let (arr, ()) = fill_array1_serial(
             py,
             total_pts,
@@ -4663,7 +4680,12 @@ impl GribIndex {
                     self.metas.len()
                 )));
             }
-            let n_points = self.metas[idx].grid.number_of_points;
+            let fi = self.resolve_file_idx(idx);
+            let n_points = gribx_core::decode::decoded_value_count(
+                self.file.submessage_bytes(fi),
+                &self.file.submessages()[fi],
+                &self.metas[idx].grid,
+            );
             for r in &range_specs {
                 let end = r
                     .start
@@ -4712,7 +4734,12 @@ impl GribIndex {
                 )));
             }
             if let Some(m) = max_pt {
-                let n_points = self.metas[idx].grid.number_of_points;
+                let fi = self.resolve_file_idx(idx);
+                let n_points = gribx_core::decode::decoded_value_count(
+                    self.file.submessage_bytes(fi),
+                    &self.file.submessages()[fi],
+                    &self.metas[idx].grid,
+                );
                 if m >= n_points {
                     return Err(PyIndexError::new_err(format!(
                         "flat point index {m} out of range for numberOfPoints={n_points} at submessage {idx}"
@@ -5238,7 +5265,12 @@ impl GribIndex {
             .iter()
             .try_fold(0usize, |acc, r| acc.checked_add(r.len))
             .ok_or_else(|| PyValueError::new_err("total requested point count overflow"))?;
-        let n_points = self.metas[msg_idx].grid.number_of_points;
+        let file_idx = self.resolve_file_idx(msg_idx);
+        let n_points = gribx_core::decode::decoded_value_count(
+            self.file.submessage_bytes(file_idx),
+            &self.file.submessages()[file_idx],
+            &self.metas[msg_idx].grid,
+        );
         for r in &range_specs {
             let end = r
                 .start
@@ -5258,7 +5290,6 @@ impl GribIndex {
             apply_alternative_row_scan,
         };
         let file = Arc::clone(&self.file);
-        let file_idx = self.resolve_file_idx(msg_idx);
         let sub = &file.submessages()[file_idx];
         let msg_offset = sub.msg_offset as u64;
         let sub_idx = sub.sub_index;
@@ -5323,7 +5354,12 @@ impl GribIndex {
                     compressed_bytes =
                         compressed_bytes.saturating_add(subs[file_idx].msg_len as u128);
                     decoded_bytes = decoded_bytes.saturating_add(
-                        (self.metas[idx].grid.number_of_points as u128).saturating_mul(itemsize),
+                        (gribx_core::decode::decoded_value_count(
+                            self.file.submessage_bytes(file_idx),
+                            &subs[file_idx],
+                            &self.metas[idx].grid,
+                        ) as u128)
+                            .saturating_mul(itemsize),
                     );
                 }
             }
@@ -5334,7 +5370,12 @@ impl GribIndex {
                     compressed_bytes =
                         compressed_bytes.saturating_add(subs[file_idx].msg_len as u128);
                     decoded_bytes = decoded_bytes.saturating_add(
-                        (self.metas[idx].grid.number_of_points as u128).saturating_mul(itemsize),
+                        (gribx_core::decode::decoded_value_count(
+                            self.file.submessage_bytes(file_idx),
+                            &subs[file_idx],
+                            &self.metas[idx].grid,
+                        ) as u128)
+                            .saturating_mul(itemsize),
                     );
                 }
             }
@@ -5393,7 +5434,12 @@ impl GribIndex {
         }
         let c_dtype = parse_compact_dtype(dtype)?;
         let range_specs = extract_ranges(ranges)?;
-        let n_points = self.metas[msg_idx].grid.number_of_points;
+        let file_idx = self.resolve_file_idx(msg_idx);
+        let n_points = gribx_core::decode::decoded_value_count(
+            self.file.submessage_bytes(file_idx),
+            &self.file.submessages()[file_idx],
+            &self.metas[msg_idx].grid,
+        );
         for r in &range_specs {
             let end = r
                 .start
@@ -5414,7 +5460,6 @@ impl GribIndex {
         let metas = Arc::clone(&self.metas);
         let orig_indices = self.orig_indices.as_ref().map(Arc::clone);
         let jump_plans = Arc::clone(&self.jump_plans);
-        let file_idx = self.resolve_file_idx(msg_idx);
         detach_serial(py, move || {
             let plan = get_or_build_jump_plan(
                 &file,

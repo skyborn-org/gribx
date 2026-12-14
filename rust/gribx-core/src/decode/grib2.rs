@@ -216,6 +216,137 @@ fn maxn_for_bits(bits: usize) -> u64 {
     }
 }
 
+pub(crate) struct ComplexHeaderLayout {
+    pub(crate) spd_bits: usize,
+    pub(crate) ref_byte_len: usize,
+    pub(crate) width_byte_len: usize,
+    pub(crate) hdr_bytes: usize,
+}
+
+impl ComplexHeaderLayout {
+    pub(crate) fn open_readers<'a>(
+        &self,
+        payload: &'a [u8],
+    ) -> Result<(BitReader<'a>, BitReader<'a>, BitReader<'a>, BitReader<'a>), DecodeError> {
+        if payload.len() < self.hdr_bytes {
+            return Err(DecodeError::Truncated {
+                offset: payload.len(),
+                msg: "GRIB2 complex group descriptor arrays truncated",
+            });
+        }
+        let buf_ref = payload;
+        let buf_width = &payload[self.ref_byte_len..];
+        let buf_length = &payload[self.ref_byte_len + self.width_byte_len..];
+        let buf_vals = &payload[self.hdr_bytes..];
+        Ok((
+            BitReader::new_at_bit(buf_ref, self.spd_bits),
+            BitReader::new(buf_width),
+            BitReader::new(buf_length),
+            BitReader::new(buf_vals),
+        ))
+    }
+}
+
+pub(crate) fn compute_complex_header_layout(
+    ngroups: usize,
+    bpv: usize,
+    nbits_group_widths: usize,
+    nbits_group_lengths: usize,
+    order_spd: usize,
+    octets_extra: usize,
+) -> Result<ComplexHeaderLayout, DecodeError> {
+    if bpv > 64 || octets_extra > 8 {
+        return Err(DecodeError::InvalidData {
+            msg: format!(
+                "GRIB2 complex packing width exceeds 64 bits (bpv={bpv}, octets_extra={octets_extra})"
+            ),
+        });
+    }
+    let spd_bits = if order_spd > 0 {
+        (1 + order_spd)
+            .checked_mul(octets_extra)
+            .and_then(|v| v.checked_mul(8))
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "GRIB2 complex SPD bit length overflow".to_string(),
+            })?
+    } else {
+        0
+    };
+    let ref_byte_len = ngroups
+        .checked_mul(bpv)
+        .and_then(|v| v.checked_add(spd_bits))
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "GRIB2 complex ref_byte_len overflow".to_string(),
+        })?
+        .div_ceil(8);
+    let width_byte_len = ngroups
+        .checked_mul(nbits_group_widths)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "GRIB2 complex width_byte_len overflow".to_string(),
+        })?
+        .div_ceil(8);
+    let len_byte_len = ngroups
+        .checked_mul(nbits_group_lengths)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "GRIB2 complex len_byte_len overflow".to_string(),
+        })?
+        .div_ceil(8);
+    let hdr_bytes = ref_byte_len
+        .checked_add(width_byte_len)
+        .and_then(|v| v.checked_add(len_byte_len))
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "GRIB2 complex descriptor header overflow".to_string(),
+        })?;
+    Ok(ComplexHeaderLayout {
+        spd_bits,
+        ref_byte_len,
+        width_byte_len,
+        hdr_bytes,
+    })
+}
+
+#[inline]
+pub(crate) fn compute_complex_group_len(
+    group_idx: usize,
+    ngroups: usize,
+    scaled_len: u64,
+    len_inc: usize,
+    ref_group_lengths: usize,
+    true_len_last: usize,
+) -> Result<usize, DecodeError> {
+    if group_idx + 1 == ngroups {
+        Ok(true_len_last)
+    } else {
+        let sl = usize::try_from(scaled_len).map_err(|_| DecodeError::InvalidData {
+            msg: "GRIB2 complex group length exceeds usize".to_string(),
+        })?;
+        sl.checked_mul(len_inc)
+            .and_then(|v| v.checked_add(ref_group_lengths))
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "GRIB2 complex group length overflow".to_string(),
+            })
+    }
+}
+
+#[inline]
+pub(crate) fn advance_complex_vcount(
+    vcount: usize,
+    nvals_per_group: usize,
+    n_vals: usize,
+) -> Result<usize, DecodeError> {
+    let next = vcount
+        .checked_add(nvals_per_group)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "GRIB2 complex group sum overflow".to_string(),
+        })?;
+    if next > n_vals {
+        return Err(DecodeError::InvalidData {
+            msg: format!("complex group sum {next} exceeds coded value count {n_vals}"),
+        });
+    }
+    Ok(next)
+}
+
 /// Count missing data points in a GRIB2 message without heap allocation.
 ///
 /// For Templates `5.2` / `5.3` with `missingValueManagementUsed` in `1 | 2` and `ngroups > 0`,
@@ -305,60 +436,15 @@ pub fn count_grib2_complex_missing(
             msg: format!("unsupported GRIB2 spatial differencing order {order_spd}"),
         });
     }
-    if bpv > 64 || octets_extra > 8 {
-        return Err(DecodeError::InvalidData {
-            msg: format!(
-                "GRIB2 complex packing width exceeds 64 bits (bpv={bpv}, octets_extra={octets_extra})"
-            ),
-        });
-    }
-
-    let spd_bits = if order_spd > 0 {
-        (1 + order_spd) * octets_extra * 8
-    } else {
-        0
-    };
-    let ref_byte_len = ngroups
-        .checked_mul(bpv)
-        .and_then(|v| v.checked_add(spd_bits))
-        .ok_or(DecodeError::InvalidData {
-            msg: "GRIB2 complex ref_byte_len overflow".to_string(),
-        })?
-        .div_ceil(8);
-    let width_byte_len = ngroups
-        .checked_mul(nbits_group_widths)
-        .ok_or(DecodeError::InvalidData {
-            msg: "GRIB2 complex width_byte_len overflow".to_string(),
-        })?
-        .div_ceil(8);
-    let len_byte_len = ngroups
-        .checked_mul(nbits_group_lengths)
-        .ok_or(DecodeError::InvalidData {
-            msg: "GRIB2 complex len_byte_len overflow".to_string(),
-        })?
-        .div_ceil(8);
-    let hdr_bytes = ref_byte_len
-        .checked_add(width_byte_len)
-        .and_then(|v| v.checked_add(len_byte_len))
-        .ok_or(DecodeError::InvalidData {
-            msg: "GRIB2 complex descriptor header overflow".to_string(),
-        })?;
-    if payload.len() < hdr_bytes {
-        return Err(DecodeError::Truncated {
-            offset: payload.len(),
-            msg: "GRIB2 complex group descriptor arrays truncated",
-        });
-    }
-
-    let buf_ref = payload;
-    let buf_width = &payload[ref_byte_len..];
-    let buf_length = &payload[ref_byte_len + width_byte_len..];
-    let buf_vals = &payload[hdr_bytes..];
-
-    let mut r_ref = BitReader::new_at_bit(buf_ref, spd_bits);
-    let mut r_width = BitReader::new(buf_width);
-    let mut r_len = BitReader::new(buf_length);
-    let mut r_vals = BitReader::new(buf_vals);
+    let layout = compute_complex_header_layout(
+        ngroups,
+        bpv,
+        nbits_group_widths,
+        nbits_group_lengths,
+        order_spd,
+        octets_extra,
+    )?;
+    let (mut r_ref, mut r_width, mut r_len, mut r_vals) = layout.open_readers(payload)?;
 
     let maxn_bpv = maxn_for_bits(bpv);
     let maxn2_bpv = maxn_bpv.saturating_sub(1);
@@ -367,33 +453,29 @@ pub fn count_grib2_complex_missing(
 
     for i in 0..ngroups {
         let group_ref = r_ref.read_u64(bpv)?;
-        let scaled_len = r_len.read_u64(nbits_group_lengths)? as usize;
+        let scaled_len = r_len.read_u64(nbits_group_lengths)?;
         let raw_width = r_width.read_u64(nbits_group_widths)? as usize;
 
-        let nvals_per_group = if i + 1 == ngroups {
-            true_len_last
-        } else {
-            scaled_len
-                .checked_mul(len_inc)
-                .and_then(|v| v.checked_add(ref_group_lengths))
-                .ok_or(DecodeError::InvalidData {
-                    msg: "GRIB2 complex group length overflow".to_string(),
-                })?
-        };
-        let nbits_group_val = raw_width + ref_group_widths;
+        let nvals_per_group = compute_complex_group_len(
+            i,
+            ngroups,
+            scaled_len,
+            len_inc,
+            ref_group_lengths,
+            true_len_last,
+        )?;
+        let nbits_group_val =
+            raw_width
+                .checked_add(ref_group_widths)
+                .ok_or_else(|| DecodeError::InvalidData {
+                    msg: "complex group bit width overflow".to_string(),
+                })?;
         if nbits_group_val > 64 {
             return Err(DecodeError::InvalidData {
                 msg: format!("complex group bit width {nbits_group_val} exceeds 64"),
             });
         }
-        if vcount.saturating_add(nvals_per_group) > n_vals {
-            return Err(DecodeError::InvalidData {
-                msg: format!(
-                    "complex group sum {} exceeds coded value count {n_vals}",
-                    vcount.saturating_add(nvals_per_group)
-                ),
-            });
-        }
+        let _ = advance_complex_vcount(vcount, nvals_per_group, n_vals)?;
 
         if nbits_group_val == 0 {
             let is_missing_group = if missing_mgmt == 1 {
@@ -502,39 +584,17 @@ pub(crate) fn decode_grib2_complex_to_ints(
         });
     }
 
-    let spd_bits = if order_spd > 0 {
-        (1 + order_spd) * octets_extra * 8
-    } else {
-        0
-    };
-    let ref_byte_len = (ngroups * bpv + spd_bits).div_ceil(8);
-    let width_byte_len = (ngroups * nbits_group_widths).div_ceil(8);
-    let len_byte_len = (ngroups * nbits_group_lengths).div_ceil(8);
-    let hdr_bytes = ref_byte_len + width_byte_len + len_byte_len;
-    if payload.len() < hdr_bytes {
-        return Err(DecodeError::Truncated {
-            offset: payload.len(),
-            msg: "GRIB2 complex group descriptor arrays truncated",
-        });
-    }
-
+    let layout = compute_complex_header_layout(
+        ngroups,
+        bpv,
+        nbits_group_widths,
+        nbits_group_lengths,
+        order_spd,
+        octets_extra,
+    )?;
+    let (mut r_ref, mut r_width, mut r_len, mut r_vals) = layout.open_readers(payload)?;
     let buf_ref = payload;
-    let buf_width = &payload[ref_byte_len..];
-    let buf_length = &payload[ref_byte_len + width_byte_len..];
-    let buf_vals = &payload[hdr_bytes..];
 
-    let mut r_ref = BitReader::new_at_bit(buf_ref, spd_bits);
-    let mut r_width = BitReader::new(buf_width);
-    let mut r_len = BitReader::new(buf_length);
-    let mut r_vals = BitReader::new(buf_vals);
-
-    if bpv > 64 || octets_extra > 8 {
-        return Err(DecodeError::InvalidData {
-            msg: format!(
-                "GRIB2 complex packing width exceeds 64 bits (bpv={bpv}, octets_extra={octets_extra})"
-            ),
-        });
-    }
     let max_group_width_bound = if nbits_group_widths <= 6 {
         ref_group_widths + ((1usize << nbits_group_widths) - 1)
     } else {
@@ -574,24 +634,24 @@ pub(crate) fn decode_grib2_complex_to_ints(
 
     for i in 0..ngroups {
         let group_ref = r_ref.read_u64(bpv)? as i64;
-        let scaled_len = r_len.read_u64(nbits_group_lengths)? as usize;
+        let scaled_len = r_len.read_u64(nbits_group_lengths)?;
         let raw_width = r_width.read_u64(nbits_group_widths)? as usize;
 
-        let nvals_per_group = if i + 1 == ngroups {
-            true_len_last
-        } else {
-            scaled_len * len_inc + ref_group_lengths
-        };
-        let nbits_group_val = raw_width + ref_group_widths;
-
-        if vcount + nvals_per_group > n_vals {
-            return Err(DecodeError::InvalidData {
-                msg: format!(
-                    "complex group sum {} exceeds coded value count {n_vals}",
-                    vcount + nvals_per_group
-                ),
-            });
-        }
+        let nvals_per_group = compute_complex_group_len(
+            i,
+            ngroups,
+            scaled_len,
+            len_inc,
+            ref_group_lengths,
+            true_len_last,
+        )?;
+        let nbits_group_val =
+            raw_width
+                .checked_add(ref_group_widths)
+                .ok_or_else(|| DecodeError::InvalidData {
+                    msg: "complex group bit width overflow".to_string(),
+                })?;
+        let _ = advance_complex_vcount(vcount, nvals_per_group, n_vals)?;
 
         match missing_mgmt {
             0 => {
@@ -816,28 +876,29 @@ fn decode_grib2_complex_wide_ints(
 
     for i in 0..ngroups {
         let group_ref = r_ref.read_u64(bpv)?;
-        let scaled_len = r_len.read_u64(nbits_group_lengths)? as usize;
+        let scaled_len = r_len.read_u64(nbits_group_lengths)?;
         let raw_width = r_width.read_u64(nbits_group_widths)? as usize;
 
-        let nvals_per_group = if i + 1 == ngroups {
-            true_len_last
-        } else {
-            scaled_len * len_inc + ref_group_lengths
-        };
-        let nbits_group_val = raw_width + ref_group_widths;
+        let nvals_per_group = compute_complex_group_len(
+            i,
+            ngroups,
+            scaled_len,
+            len_inc,
+            ref_group_lengths,
+            true_len_last,
+        )?;
+        let nbits_group_val =
+            raw_width
+                .checked_add(ref_group_widths)
+                .ok_or_else(|| DecodeError::InvalidData {
+                    msg: "complex group bit width overflow".to_string(),
+                })?;
         if nbits_group_val > 64 {
             return Err(DecodeError::InvalidData {
                 msg: format!("complex group bit width {nbits_group_val} exceeds 64"),
             });
         }
-        if vcount + nvals_per_group > n_vals {
-            return Err(DecodeError::InvalidData {
-                msg: format!(
-                    "complex group sum {} exceeds coded value count {n_vals}",
-                    vcount + nvals_per_group
-                ),
-            });
-        }
+        let _ = advance_complex_vcount(vcount, nvals_per_group, n_vals)?;
 
         let gref_i128 = group_ref as i128;
         match missing_mgmt {

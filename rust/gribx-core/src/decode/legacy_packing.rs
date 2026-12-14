@@ -9,7 +9,7 @@ use crate::bitstream::{
 };
 use crate::decode::scanning::{
     apply_boustrophedonic_in_place, apply_scaled_i128_with_bitmap, apply_scaled_i64_with_bitmap,
-    unpack_simple_into, BitmapRef,
+    expand_matrix_bitmap, unpack_simple_into, BitmapRef,
 };
 use crate::decode::spectral::{decode_spectral_complex, UnpackedFloatFormat};
 use crate::error::DecodeError;
@@ -155,20 +155,7 @@ pub fn decode_grib2_matrix(
     let sec_bmp = BitmapRef {
         bytes: sec_bmp_slice,
     };
-    let mut expanded = vec![0u8; n_points.div_ceil(8)];
-    let mut sec_idx = 0usize;
-    for m_idx in 0..primary_len {
-        if primary_bmp.is_valid(m_idx) {
-            let base = m_idx * datum_size;
-            for j in 0..datum_size {
-                if sec_bmp.is_valid(sec_idx) {
-                    let out_idx = base + j;
-                    expanded[out_idx >> 3] |= 1u8 << (7 - (out_idx & 7));
-                }
-                sec_idx += 1;
-            }
-        }
-    }
+    let expanded = expand_matrix_bitmap(primary_bmp, primary_len, datum_size, Some(sec_bmp));
 
     unpack_simple_into(
         payload,
@@ -355,11 +342,6 @@ pub(crate) fn decode_grib2_second_order_inner(
     let dec_scale = signed2(&tpl[6..8]) as i32;
     let bpv = tpl[8] as usize;
 
-    if bpv == 0 {
-        fill_constant_with_bitmap(n_points, ref_val, bitmap, missing_value, out)?;
-        return Ok(false);
-    }
-
     let min_len = if drt == 50002 { 22 } else { 21 };
     if tpl.len() < min_len {
         return Err(DecodeError::Truncated {
@@ -392,6 +374,9 @@ pub(crate) fn decode_grib2_second_order_inner(
 
     if ngroups == 0 {
         fill_constant_with_bitmap(n_points, ref_val, bitmap, missing_value, out)?;
+        if boustrophedonic && apply_boustro {
+            apply_boustrophedonic_in_place(out, grid);
+        }
         return Ok(boustrophedonic);
     }
 
@@ -490,7 +475,7 @@ pub(crate) fn decode_grib2_second_order_inner(
         Some(bmp) => bmp.count_valid(n_points)?,
         None => n_points,
     };
-    if n_coded < expected_coded {
+    if n_coded < expected_coded || n_coded > expected_coded.max(order_of_spd) {
         return Err(DecodeError::InvalidData {
             msg: format!(
                 "GRIB2 second-order decoded {n_coded} coded values, expected {expected_coded}"

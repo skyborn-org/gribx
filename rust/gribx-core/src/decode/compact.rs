@@ -11,21 +11,20 @@ use crate::bitstream::{
     codes_pow10, codes_pow2, f32_be, ibm_to_f64, signed2, u16_be, u32_be, OutputSlice,
 };
 use crate::decode::codecs::{decode_grib2_ccsds, decode_grib2_jpeg2000, decode_grib2_png};
-use crate::decode::decode_submessage;
 use crate::decode::extra_codecs::{decode_grib1_matrix, decode_grib2_log_simple};
 use crate::decode::grib1::{decode_grib1_second_order_to_ints, decode_ieee_slice};
 use crate::decode::grib2::{decode_grib2_complex_to_ints, ComplexInts};
 use crate::decode::jump::{
-    build_jump_plan, expand_logical_ranges, for_each_complex_range_sample, scale_i64_sample,
-    submessage_bitmap, unpack_ieee_ranges, unpack_simple_ranges, validate_ranges, BitmapJumpIndex,
-    ComplexGroupIndex, JumpPlan, RangeSpec,
+    build_jump_plan, expand_logical_ranges, for_each_complex_range_sample,
+    for_each_complex_range_sample_i128, scale_i64_sample, submessage_bitmap, unpack_ieee_ranges,
+    unpack_simple_ranges, validate_ranges, BitmapJumpIndex, ComplexGroupIndex, JumpPlan, RangeSpec,
 };
 use crate::decode::legacy_packing::{decode_grib2_matrix, decode_grib2_second_order_inner};
 use crate::decode::scanning::{
-    apply_scaled_i128_with_bitmap, apply_scaled_i64_with_bitmap, grib1_bitmap, grib2_bitmap,
-    unpack_simple_into, BitmapRef,
+    alt_row_scan_dims, apply_scaled_i128_with_bitmap, apply_scaled_i64_with_bitmap, grib1_bitmap,
+    grib2_bitmap, unpack_simple_into, BitmapRef,
 };
-use crate::decode::DecodeOptions;
+use crate::decode::{decode_submessage, decoded_value_count, DecodeOptions};
 use crate::error::DecodeError;
 use crate::grid::GridInfo;
 use crate::header::SubmessageRef;
@@ -385,17 +384,9 @@ fn reverse_compact_boustrophedonic(
 }
 
 fn reverse_compact_alt_row_scan(values: &mut CompactValues, validity: &mut [u8], grid: &GridInfo) {
-    if !grid.alternative_row_scanning || grid.pl.is_some() {
-        return;
-    }
-    let (Some(ni), Some(nj)) = (grid.ni, grid.nj) else {
+    let Some((rows, cols)) = alt_row_scan_dims(grid) else {
         return;
     };
-    let rows = nj as usize;
-    let cols = ni as usize;
-    if rows.saturating_mul(cols) > grid.number_of_points || cols <= 1 {
-        return;
-    }
     reverse_compact_rows_uniform(values, validity, rows, cols);
 }
 
@@ -429,17 +420,9 @@ fn reverse_validity_boustrophedonic(validity: &mut [u8], grid: &GridInfo) {
 }
 
 fn reverse_validity_alt_row_scan(validity: &mut [u8], grid: &GridInfo) {
-    if !grid.alternative_row_scanning || grid.pl.is_some() {
-        return;
-    }
-    let (Some(ni), Some(nj)) = (grid.ni, grid.nj) else {
+    let Some((rows, cols)) = alt_row_scan_dims(grid) else {
         return;
     };
-    let rows = nj as usize;
-    let cols = ni as usize;
-    if rows.saturating_mul(cols) > grid.number_of_points || cols <= 1 {
-        return;
-    }
     for j in (1..rows).step_by(2) {
         reverse_bits_range_lsb(validity, j * cols, cols);
     }
@@ -702,8 +685,18 @@ fn has_embedded_missing_or_secondary_bmp(data: &[u8], sub: &SubmessageRef) -> Op
             let data_flag = sec4[3];
             let sh = (data_flag & 0x80) != 0;
             let complex = (data_flag & 0x40) != 0;
+            let int_pts = (data_flag & 0x20) != 0;
+            let add_flag = (data_flag & 0x10) != 0;
             let bin_scale = signed2(&sec4[4..6]) as i32;
-            Some(!sh && !complex && bin_scale == -32767)
+            let is_dummy = !sh && !complex && bin_scale == -32767;
+            let is_matrix_expanded = !sh
+                && !complex
+                && !int_pts
+                && add_flag
+                && sec4.len() >= 24
+                && ((sec4[13] & 0x0c) != 0
+                    || (u16_be(&sec4[14..16]) > 0 && u16_be(&sec4[16..18]) > 0));
+            Some(is_dummy || is_matrix_expanded)
         }
         2 => {
             let sec5 = sub.sections[5]?.slice(data);
@@ -746,7 +739,7 @@ fn is_boustrophedonic_active(data: &[u8], sub: &SubmessageRef) -> bool {
                 return false;
             }
             let drt = u16_be(&sec5[9..11]);
-            drt == 50002 && sec5.len() >= 11 + 21 && (sec5[11 + 20] & 0x80) != 0
+            drt == 50002 && sec5.len() >= 11 + 22 && (sec5[11 + 20] & 0x80) != 0
         }
         _ => false,
     }
@@ -807,6 +800,36 @@ fn decode_grib1_compact(
     let bin_scale = signed2(&sec4[4..6]) as i32;
     let ref_val = ibm_to_f64(u32_be(&sec4[6..10]));
     let n_points = grid.number_of_points;
+    let total_values = decoded_value_count(data, sub, grid);
+    let bitmap = grib1_bitmap(sec3, sub.msg_offset, sub.msg_len, sub.sub_index)?;
+
+    if !sh
+        && !complex
+        && !int_pts
+        && add_flag
+        && bin_scale != -32767
+        && (total_values != n_points || (sec4.len() >= 24 && (sec4[13] & 0x0c) != 0))
+    {
+        let mut dense = CompactValues::with_len_zeroed(dtype, total_values);
+        {
+            let mut os = dense.as_output_slice();
+            let dense_opts = DecodeOptions {
+                missing_value: f64::NAN,
+                apply_alternative_row_scan: opts.apply_alternative_row_scan,
+            };
+            decode_submessage(data, sub, grid, dense_opts, &mut os)?;
+        }
+        return if bitmap.is_some() {
+            Ok(compact_from_dense_nan(dense, total_values))
+        } else {
+            Ok(CompactDecodeResult {
+                values: dense,
+                validity_bitmap: None,
+                n_total: total_values,
+                n_valid: total_values,
+            })
+        };
+    }
 
     if !sh && !complex && bin_scale == -32767 {
         let validity_bitmap = if n_points == 0 {
@@ -822,7 +845,6 @@ fn decode_grib1_compact(
         });
     }
 
-    let bitmap = grib1_bitmap(sec3, sub.msg_offset, sub.msg_len, sub.sub_index)?;
     let (partial, done) = precheck_compact_bitmap(data, sub, grid, opts, dtype, bitmap)?;
     if let Some(res) = done {
         return Ok(res);
@@ -1415,17 +1437,31 @@ fn decode_complex_ranges_compact(
                 continue;
             }
 
-            let mut written = for_each_complex_range_sample(idx, buf_vals, req, |rel, xv| {
-                if xv != i64::MAX {
-                    set_bit_lsb(&mut validity, out_idx + rel);
-                    values.push_f64(scale_f64(
-                        xv as f64,
-                        idx.ref_val,
-                        idx.bin_scale,
-                        idx.dec_scale,
-                    ));
-                }
-            })?;
+            let mut written = if idx.is_wide() {
+                for_each_complex_range_sample_i128(idx, buf_vals, req, |rel, xv| {
+                    if xv != i128::MIN {
+                        set_bit_lsb(&mut validity, out_idx + rel);
+                        values.push_f64(scale_f64(
+                            xv as f64,
+                            idx.ref_val,
+                            idx.bin_scale,
+                            idx.dec_scale,
+                        ));
+                    }
+                })?
+            } else {
+                for_each_complex_range_sample(idx, buf_vals, req, |rel, xv| {
+                    if xv != i64::MAX {
+                        set_bit_lsb(&mut validity, out_idx + rel);
+                        values.push_f64(scale_f64(
+                            xv as f64,
+                            idx.ref_val,
+                            idx.bin_scale,
+                            idx.dec_scale,
+                        ));
+                    }
+                })?
+            };
 
             while written < req.len {
                 let v =
@@ -1470,7 +1506,7 @@ pub fn decode_grib_ranges_compact(
     ranges: &[RangeSpec],
     dtype: CompactDtype,
 ) -> Result<CompactDecodeResult, DecodeError> {
-    let n_points = grid.number_of_points;
+    let n_points = decoded_value_count(data, sub, grid);
     let total_req = validate_ranges(ranges, n_points, usize::MAX)?;
     if total_req == 0 {
         return Ok(CompactDecodeResult {
@@ -1496,10 +1532,7 @@ pub fn decode_grib_ranges_compact(
     }
 
     let bmp_opt = submessage_bitmap(data, sub)?;
-    let needs_alt_scan = opts.apply_alternative_row_scan
-        && grid.alternative_row_scanning
-        && grid.pl.is_none()
-        && matches!((grid.ni, grid.nj), (Some(ni), Some(nj)) if (ni as usize) > 1 && (nj as usize).saturating_mul(ni as usize) <= n_points);
+    let needs_alt_scan = opts.apply_alternative_row_scan && alt_row_scan_dims(grid).is_some();
 
     let is_complex_missing = matches!(active_plan, JumpPlan::Complex(c) if c.missing_mgmt != 0);
     let is_dummy_simple = matches!(active_plan, JumpPlan::Simple { is_dummy: true, .. });
