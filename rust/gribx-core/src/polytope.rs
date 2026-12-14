@@ -20,6 +20,7 @@ use crate::header::{GribFile, SubmessageMeta};
 use crate::healpix::{build_ring_table, nested_ix_iy_latlon, wrap_lon_360, JRLL};
 
 const COORD_EPS: f64 = 1.0e-9;
+pub(crate) const MAX_HEALPIX_NSIDE: u32 = 1 << 20;
 
 /// Polar-encirclement resolution policy for polygons whose unwrapped longitudes wind by `±360°`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -315,7 +316,7 @@ impl GeoPolygon {
         (self.lat_min, self.lat_max)
     }
 
-    fn polar_meridian_contains(&self, lat: f64, lon_deg: f64) -> bool {
+    fn polar_meridian_contains_impl(&self, lat: f64, lon_deg: f64, include_boundary: bool) -> bool {
         let lon_q = wrap_lon_360_clean(lon_deg);
         let mut crossings = 0usize;
         for e in &self.edges {
@@ -325,8 +326,9 @@ impl GeoPolygon {
             let m_hi = ((e_max + COORD_EPS - lon_q) / 360.0).ceil() as i32;
             for m in m_lo..=m_hi {
                 let x_q = lon_q + (m as f64) * 360.0;
-                if point_to_segment_dist_sq(x_q, lat, e.lon0, e.lat0, e.lon1, e.lat1)
-                    <= COORD_EPS * COORD_EPS
+                if include_boundary
+                    && point_to_segment_dist_sq(x_q, lat, e.lon0, e.lat0, e.lon1, e.lat1)
+                        <= COORD_EPS * COORD_EPS
                 {
                     return true;
                 }
@@ -344,6 +346,76 @@ impl GeoPolygon {
             }
         }
         (crossings & 1) == 0
+    }
+
+    fn largest_uncovered_circle_lon(
+        intervals: &[(f64, f64)],
+        avoid_lon: Option<f64>,
+    ) -> Option<f64> {
+        let mut blocked: Vec<(f64, f64)> = intervals.to_vec();
+        if let Some(lon) = avoid_lon {
+            push_wrapped_lon_span(&mut blocked, lon - 1.0e-7, lon + 1.0e-7);
+        }
+        coalesce_lon_intervals(&mut blocked);
+        if blocked.is_empty() {
+            return Some(180.0);
+        }
+        let mut best_width = 0.0_f64;
+        let mut best_mid = 0.0_f64;
+        for i in 0..blocked.len() {
+            let ga = blocked[i].1;
+            let gb = if i + 1 < blocked.len() {
+                blocked[i + 1].0
+            } else {
+                blocked[0].0 + 360.0
+            };
+            let w = gb - ga;
+            if w > best_width {
+                best_width = w;
+                best_mid = wrap_lon_360_clean(0.5 * (ga + gb));
+            }
+        }
+        (best_width > 4.0 * COORD_EPS).then_some(best_mid)
+    }
+
+    fn largest_uncovered_arc_lon(a: f64, b: f64, intervals: &[(f64, f64)]) -> Option<f64> {
+        let mut cur = a;
+        let mut best_width = 0.0_f64;
+        let mut best_mid = 0.0_f64;
+        for shift in [0.0_f64, 360.0_f64] {
+            for &(lo0, hi0) in intervals {
+                let lo = lo0 + shift;
+                let hi = hi0 + shift;
+                if hi <= cur {
+                    continue;
+                }
+                if lo >= b {
+                    break;
+                }
+                if lo > cur {
+                    let w = lo - cur;
+                    if w > best_width {
+                        best_width = w;
+                        best_mid = wrap_lon_360_clean(0.5 * (cur + lo));
+                    }
+                }
+                cur = cur.max(hi);
+                if cur >= b {
+                    break;
+                }
+            }
+            if cur >= b {
+                break;
+            }
+        }
+        if cur < b {
+            let w = b - cur;
+            if w > best_width {
+                best_width = w;
+                best_mid = wrap_lon_360_clean(0.5 * (cur + b));
+            }
+        }
+        (best_width > 4.0 * COORD_EPS).then_some(best_mid)
     }
 
     /// Compute sorted, coalesced longitude intervals in `[0.0, 360.0]` at latitude `lat`
@@ -398,17 +470,21 @@ impl GeoPolygon {
             *x = wrap_lon_360_clean(*x);
         }
         crossings.sort_by(|a, b| a.total_cmp(b));
+        coalesce_lon_intervals(out);
 
         if crossings.is_empty() {
-            if self.polar_meridian_contains(lat, 0.0) {
-                out.push((0.0, 360.0));
+            if let Some(probe_lon) = Self::largest_uncovered_circle_lon(out, None) {
+                if self.polar_meridian_contains_impl(lat, probe_lon, false) {
+                    out.push((0.0, 360.0));
+                }
             }
             coalesce_lon_intervals(out);
             return;
         }
 
         let m = crossings.len();
-        // Find a non-degenerate arc to anchor parity via meridian ray-cast to the pole.
+        // Find a non-degenerate arc outside existing boundary intervals to anchor parity
+        // via strict-interior meridian ray-cast to the pole.
         let mut anchor_idx = None;
         let mut anchor_lon = 0.0_f64;
         for k in 0..m {
@@ -419,13 +495,15 @@ impl GeoPolygon {
                 crossings[0] + 360.0
             };
             if b - a > 1.0e-7 {
-                anchor_idx = Some(k);
-                anchor_lon = wrap_lon_360_clean(0.5 * (a + b));
-                break;
+                if let Some(mid) = Self::largest_uncovered_arc_lon(a, b, out) {
+                    anchor_idx = Some(k);
+                    anchor_lon = mid;
+                    break;
+                }
             }
         }
         if let Some(k0) = anchor_idx {
-            let anchor_inside = self.polar_meridian_contains(lat, anchor_lon);
+            let anchor_inside = self.polar_meridian_contains_impl(lat, anchor_lon, false);
             for k in 0..m {
                 let is_inside = if (k ^ k0) & 1 == 0 {
                     anchor_inside
@@ -448,8 +526,11 @@ impl GeoPolygon {
                     out.push((0.0, b - 360.0));
                 }
             }
-        } else if self.polar_meridian_contains(lat, wrap_lon_360_clean(crossings[0] + 180.0)) {
-            out.push((0.0, 360.0));
+        } else if let Some(probe_lon) = Self::largest_uncovered_circle_lon(out, Some(crossings[0]))
+        {
+            if self.polar_meridian_contains_impl(lat, probe_lon, false) {
+                out.push((0.0, 360.0));
+            }
         }
 
         coalesce_lon_intervals(out);
@@ -789,13 +870,21 @@ fn plan_intervals_reduced_gg(
     })
 }
 
-fn parse_healpix_grid_params(grid: &GridInfo) -> Result<(u32, bool, f64), DecodeError> {
+pub(crate) fn validate_healpix_grid(
+    grid: &GridInfo,
+    require_exact_points: bool,
+) -> Result<(u32, u64, bool, f64), DecodeError> {
     let nside = grid.n.ok_or_else(|| DecodeError::InvalidData {
         msg: "healpix missing Nside".to_string(),
     })?;
     if nside == 0 {
         return Err(DecodeError::InvalidData {
             msg: "HEALPix nside must be >= 1".to_string(),
+        });
+    }
+    if nside > MAX_HEALPIX_NSIDE {
+        return Err(DecodeError::InvalidData {
+            msg: format!("HEALPix nside={nside} exceeds maximum supported {MAX_HEALPIX_NSIDE}"),
         });
     }
     let nested = match grid.ordering_convention.as_deref() {
@@ -818,7 +907,29 @@ fn parse_healpix_grid_params(grid: &GridInfo) -> Result<(u32, bool, f64), Decode
             msg: "HEALPix lon_first_deg must be finite".to_string(),
         });
     }
-    Ok((nside, nested, lon_first_deg))
+    let nside_u64 = u64::from(nside);
+    let npface = nside_u64
+        .checked_mul(nside_u64)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: format!("HEALPix nside^2 overflows u64 for nside={nside}"),
+        })?;
+    let npix_u64 = npface
+        .checked_mul(12)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: format!("HEALPix 12*nside^2 overflows u64 for nside={nside}"),
+        })?;
+    let npix = usize::try_from(npix_u64).map_err(|_| DecodeError::InvalidData {
+        msg: format!("HEALPix point count {npix_u64} overflows usize"),
+    })?;
+    if (require_exact_points || grid.number_of_points != 0) && grid.number_of_points != npix {
+        return Err(DecodeError::InvalidData {
+            msg: format!(
+                "HEALPix numberOfPoints {} does not match 12*nside^2={npix} for nside={nside}",
+                grid.number_of_points
+            ),
+        });
+    }
+    Ok((nside, npix_u64, nested, lon_first_deg))
 }
 
 #[inline]
@@ -1195,9 +1306,8 @@ fn plan_healpix_with_polygon(
     poly: &GeoPolygon,
     include_coords: bool,
 ) -> Result<PolygonPlan, DecodeError> {
-    let (nside, nested, lon_first_deg) = parse_healpix_grid_params(grid)?;
-    let nside_u64 = nside as u64;
-    let npix_u64 = 12 * nside_u64 * nside_u64;
+    let (nside, npix_u64, nested, lon_first_deg) = validate_healpix_grid(grid, false)?;
+    let nside_u64 = u64::from(nside);
     let fact2 = 4.0 / (npix_u64 as f64);
     let fact1 = ((2 * nside_u64) as f64) * fact2;
     let ring_table = build_ring_table(nside_u64, fact1, fact2);
@@ -1487,9 +1597,8 @@ pub fn plan_bbox_ranges(
                 return plan_intervals_reduced_gg(grid, lat_lo, lat_hi, include_coords, fill_iv);
             }
             "healpix" => {
-                let (nside, nested, lon_first_deg) = parse_healpix_grid_params(grid)?;
-                let nside_u64 = nside as u64;
-                let npix_u64 = 12 * nside_u64 * nside_u64;
+                let (nside, npix_u64, nested, lon_first_deg) = validate_healpix_grid(grid, false)?;
+                let nside_u64 = u64::from(nside);
                 let fact2 = 4.0 / (npix_u64 as f64);
                 let fact1 = ((2 * nside_u64) as f64) * fact2;
                 let ring_table = build_ring_table(nside_u64, fact1, fact2);
@@ -1554,6 +1663,45 @@ pub fn plan_bbox_ranges(
     })
 }
 
+#[inline]
+fn spherical_cap_dlon_deg(q_lat: f64, radius_deg: f64) -> f64 {
+    if q_lat.abs() + radius_deg >= 90.0 {
+        return 180.0;
+    }
+    let ratio = radius_deg.to_radians().sin() / q_lat.to_radians().cos();
+    if !ratio.is_finite() || ratio >= 1.0 {
+        180.0
+    } else {
+        (ratio.asin().to_degrees() + 1.0e-9).min(180.0)
+    }
+}
+
+fn nearest_via_expanding_bbox(
+    grid: &GridInfo,
+    q_lat: f64,
+    q_lon: f64,
+    q_xyz: [f64; 3],
+    initial_d_deg: f64,
+) -> Result<Option<(usize, f64, f64)>, DecodeError> {
+    let mut d_deg = initial_d_deg;
+    loop {
+        let lat_lo = (q_lat - d_deg).max(-90.0);
+        let lat_hi = (q_lat + d_deg).min(90.0);
+        let d_lon = spherical_cap_dlon_deg(q_lat, d_deg);
+        let plan = plan_bbox_ranges(grid, lat_lo, lat_hi, q_lon - d_lon, q_lon + d_lon, true)?;
+        if !plan.ranges.is_empty() && plan.total_points > 0 {
+            let (idx, lat, lon, best_dot) = best_from_plan(&plan, q_xyz)?;
+            if d_deg >= 180.0 || best_dot >= d_deg.to_radians().cos() {
+                return Ok(Some((idx, lat, lon)));
+            }
+        }
+        if d_deg >= 180.0 {
+            return Ok(None);
+        }
+        d_deg = (d_deg * 2.5).min(180.0);
+    }
+}
+
 /// Find the nearest grid point `(flat_index, lat_deg, lon_deg)` to `(q_lat, q_lon)`
 /// without expanding full global arrays for `regular_ll`, `regular_gg`, `reduced_gg`, or `healpix`.
 pub fn nearest_point_index(
@@ -1579,52 +1727,16 @@ pub fn nearest_point_index(
                 return nearest_on_1d(grid, &lats, &lons, q_lat, q_lon);
             }
             "reduced_gg" => {
-                let mut d_lat = 2.0_f64;
-                loop {
-                    let lat_lo = (q_lat - d_lat).max(-90.0);
-                    let lat_hi = (q_lat + d_lat).min(90.0);
-                    let d_lon = if q_lat.abs() + d_lat >= 89.0 {
-                        180.0
-                    } else {
-                        (d_lat / q_lat.to_radians().cos()).min(180.0)
-                    };
-                    let plan =
-                        plan_bbox_ranges(grid, lat_lo, lat_hi, q_lon - d_lon, q_lon + d_lon, true)?;
-                    if !plan.ranges.is_empty() && plan.total_points > 0 {
-                        let (idx, lat, lon, best_dot) = best_from_plan(&plan, q_xyz)?;
-                        if d_lat >= 180.0 || best_dot >= d_lat.to_radians().cos() {
-                            return Ok((idx, lat, lon));
-                        }
-                    }
-                    if d_lat >= 180.0 {
-                        break;
-                    }
-                    d_lat = (d_lat * 2.5).min(180.0);
+                if let Some(hit) = nearest_via_expanding_bbox(grid, q_lat, q_lon, q_xyz, 2.0)? {
+                    return Ok(hit);
                 }
             }
             "healpix" => {
-                let (nside, _, _) = parse_healpix_grid_params(grid)?;
-                let mut d_deg = (180.0 / (nside as f64)).max(2.0);
-                loop {
-                    let lat_lo = (q_lat - d_deg).max(-90.0);
-                    let lat_hi = (q_lat + d_deg).min(90.0);
-                    let d_lon = if q_lat.abs() + d_deg >= 89.0 {
-                        180.0
-                    } else {
-                        (d_deg / q_lat.to_radians().cos()).min(180.0)
-                    };
-                    let plan =
-                        plan_bbox_ranges(grid, lat_lo, lat_hi, q_lon - d_lon, q_lon + d_lon, true)?;
-                    if !plan.ranges.is_empty() && plan.total_points > 0 {
-                        let (idx, lat, lon, best_dot) = best_from_plan(&plan, q_xyz)?;
-                        if d_deg >= 180.0 || best_dot >= d_deg.to_radians().cos() {
-                            return Ok((idx, lat, lon));
-                        }
-                    }
-                    if d_deg >= 180.0 {
-                        break;
-                    }
-                    d_deg = (d_deg * 2.5).min(180.0);
+                let (nside, _, _, _) = validate_healpix_grid(grid, false)?;
+                let initial_d = (180.0 / (nside as f64)).max(2.0);
+                if let Some(hit) = nearest_via_expanding_bbox(grid, q_lat, q_lon, q_xyz, initial_d)?
+                {
+                    return Ok(hit);
                 }
             }
             _ => {}
@@ -1648,16 +1760,21 @@ pub fn nearest_point_index(
         } => {
             let mut best_idx = 0usize;
             let mut best_dot = -2.0_f64;
+            let mut found = false;
             for (idx, (&lat, &lon)) in latitudes.iter().zip(longitudes.iter()).enumerate() {
+                if !lat.is_finite() || !lon.is_finite() {
+                    continue;
+                }
                 let d = dot3(q_xyz, latlon_to_unit_xyz(lat, lon));
-                if d > best_dot {
+                if d.is_finite() && (!found || d > best_dot) {
                     best_dot = d;
                     best_idx = idx;
+                    found = true;
                 }
             }
-            if latitudes.is_empty() {
+            if !found {
                 return Err(DecodeError::InvalidData {
-                    msg: "grid has zero points".to_string(),
+                    msg: "grid has zero finite points".to_string(),
                 });
             }
             Ok((best_idx, latitudes[best_idx], longitudes[best_idx]))
@@ -1688,23 +1805,43 @@ fn nearest_on_1d(
     }
     let mut best_i = 0usize;
     let mut best_dlon = f64::INFINITY;
+    let mut found_lon = false;
     for (i, &lon) in lons.iter().enumerate() {
+        if !lon.is_finite() {
+            continue;
+        }
         let d = wrap_180(lon - q_lon).abs();
-        if d < best_dlon {
+        if d.is_finite() && (!found_lon || d < best_dlon) {
             best_dlon = d;
             best_i = i;
+            found_lon = true;
         }
+    }
+    if !found_lon {
+        return Err(DecodeError::InvalidData {
+            msg: "grid has zero finite longitudes".to_string(),
+        });
     }
     let q_xyz = latlon_to_unit_xyz(q_lat, q_lon);
     let mut best_j = 0usize;
     let mut best_dot = -2.0_f64;
+    let mut found_lat = false;
     let lon_best = lons[best_i];
     for (j, &lat) in lats.iter().enumerate() {
+        if !lat.is_finite() {
+            continue;
+        }
         let d = dot3(q_xyz, latlon_to_unit_xyz(lat, lon_best));
-        if d > best_dot {
+        if d.is_finite() && (!found_lat || d > best_dot) {
             best_dot = d;
             best_j = j;
+            found_lat = true;
         }
+    }
+    if !found_lat {
+        return Err(DecodeError::InvalidData {
+            msg: "grid has zero finite latitudes".to_string(),
+        });
     }
     let flat_idx = if grid.j_points_are_consecutive {
         best_i * lats.len() + best_j
@@ -1722,24 +1859,28 @@ fn best_from_plan(
     let mut best_dot = -2.0_f64;
     let mut best_lat = 0.0_f64;
     let mut best_lon = 0.0_f64;
+    let mut found = false;
     let mut pos = 0usize;
     for r in &plan.ranges {
         for off in 0..r.len {
             let lat = plan.latitudes[pos];
             let lon = plan.longitudes[pos];
-            let d = dot3(q_xyz, latlon_to_unit_xyz(lat, lon));
-            if d > best_dot {
-                best_dot = d;
-                best_idx = r.start + off;
-                best_lat = lat;
-                best_lon = lon;
+            if lat.is_finite() && lon.is_finite() {
+                let d = dot3(q_xyz, latlon_to_unit_xyz(lat, lon));
+                if d.is_finite() && (!found || d > best_dot) {
+                    best_dot = d;
+                    best_idx = r.start + off;
+                    best_lat = lat;
+                    best_lon = lon;
+                    found = true;
+                }
             }
             pos += 1;
         }
     }
-    if pos == 0 {
+    if !found {
         return Err(DecodeError::InvalidData {
-            msg: "nearest candidate window selected zero points".to_string(),
+            msg: "nearest candidate window selected zero finite points".to_string(),
         });
     }
     Ok((best_idx, best_lat, best_lon, best_dot))
@@ -2322,5 +2463,244 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("md5GridSection mismatch"));
         assert!(msg.contains("msgOffset=128"));
+    }
+
+    #[test]
+    fn polar_cap_extreme_vertex_and_horizontal_edge_on_prime_meridian() {
+        let ll_grid = GridInfo {
+            grid_type: "regular_ll".to_string(),
+            number_of_points: 36 * 19,
+            ni: Some(36),
+            nj: Some(19),
+            lat_first: Some(90.0),
+            lat_last: Some(-90.0),
+            lon_first: Some(0.0),
+            lon_last: Some(350.0),
+            di: Some(10.0),
+            dj: Some(10.0),
+            ..GridInfo::default()
+        };
+
+        // South polar cap with northernmost vertex at (-70.0, 0.0)
+        let sp_vertex =
+            GeoPolygon::new(&[(-70.0, 0.0), (-80.0, 90.0), (-80.0, 180.0), (-80.0, 270.0)])
+                .unwrap();
+        assert!(sp_vertex.is_polar());
+        assert!(sp_vertex.contains_point(-70.0, 0.0));
+        assert!(!sp_vertex.contains_point(-70.0, 90.0));
+        assert!(!sp_vertex.contains_point(-70.0, 180.0));
+        assert!(!sp_vertex.contains_point(-70.0, 270.0));
+        assert!(sp_vertex.contains_point(-80.0, 180.0));
+        assert!(sp_vertex.contains_point(-90.0, 0.0));
+        let plan_sp_v = plan_polygon_ranges(&ll_grid, &sp_vertex, true).unwrap();
+        let lons_at_m70: Vec<f64> = plan_sp_v
+            .latitudes
+            .iter()
+            .zip(plan_sp_v.longitudes.iter())
+            .filter(|(&la, _)| (la - (-70.0)).abs() < 1e-6)
+            .map(|(_, &lo)| lo)
+            .collect();
+        assert_eq!(lons_at_m70, vec![0.0]);
+
+        // South polar cap with horizontal edge [350, 10] at lat = -70.0
+        let sp_edge = GeoPolygon::new(&[
+            (-70.0, 350.0),
+            (-70.0, 10.0),
+            (-80.0, 90.0),
+            (-80.0, 180.0),
+            (-80.0, 270.0),
+        ])
+        .unwrap();
+        assert!(sp_edge.is_polar());
+        assert!(sp_edge.contains_point(-70.0, 0.0));
+        assert!(sp_edge.contains_point(-70.0, 350.0));
+        assert!(sp_edge.contains_point(-70.0, 10.0));
+        assert!(!sp_edge.contains_point(-70.0, 90.0));
+        assert!(!sp_edge.contains_point(-70.0, 180.0));
+        assert!(!sp_edge.contains_point(-70.0, 270.0));
+        let plan_sp_e = plan_polygon_ranges(&ll_grid, &sp_edge, true).unwrap();
+        let mut lons_m70_e: Vec<f64> = plan_sp_e
+            .latitudes
+            .iter()
+            .zip(plan_sp_e.longitudes.iter())
+            .filter(|(&la, _)| (la - (-70.0)).abs() < 1e-6)
+            .map(|(_, &lo)| lo)
+            .collect();
+        lons_m70_e.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(lons_m70_e, vec![0.0, 10.0, 350.0]);
+
+        // North polar cap with southernmost vertex at (70.0, 0.0)
+        let np_vertex =
+            GeoPolygon::new(&[(70.0, 0.0), (80.0, 90.0), (80.0, 180.0), (80.0, 270.0)]).unwrap();
+        assert!(np_vertex.is_polar());
+        assert!(np_vertex.contains_point(70.0, 0.0));
+        assert!(!np_vertex.contains_point(70.0, 90.0));
+        assert!(!np_vertex.contains_point(70.0, 180.0));
+        assert!(!np_vertex.contains_point(70.0, 270.0));
+        assert!(np_vertex.contains_point(80.0, 180.0));
+        assert!(np_vertex.contains_point(90.0, 0.0));
+        let plan_np_v = plan_polygon_ranges(&ll_grid, &np_vertex, true).unwrap();
+        let lons_at_p70: Vec<f64> = plan_np_v
+            .latitudes
+            .iter()
+            .zip(plan_np_v.longitudes.iter())
+            .filter(|(&la, _)| (la - 70.0).abs() < 1e-6)
+            .map(|(_, &lo)| lo)
+            .collect();
+        assert_eq!(lons_at_p70, vec![0.0]);
+
+        // North polar cap with horizontal edge [350, 10] at lat = 70.0
+        let np_edge = GeoPolygon::new(&[
+            (70.0, 350.0),
+            (70.0, 10.0),
+            (80.0, 90.0),
+            (80.0, 180.0),
+            (80.0, 270.0),
+        ])
+        .unwrap();
+        assert!(np_edge.is_polar());
+        assert!(np_edge.contains_point(70.0, 0.0));
+        assert!(np_edge.contains_point(70.0, 350.0));
+        assert!(np_edge.contains_point(70.0, 10.0));
+        assert!(!np_edge.contains_point(70.0, 90.0));
+        assert!(!np_edge.contains_point(70.0, 180.0));
+        assert!(!np_edge.contains_point(70.0, 270.0));
+    }
+
+    #[test]
+    fn nearest_point_index_skips_off_disk_and_negative_nan() {
+        use crate::projections::{EarthShape, ProjectionGrid, ScanningMode, SpaceViewGrid};
+
+        // 5x5 space_view with off-disk NaN corners and valid central points
+        let sv = SpaceViewGrid {
+            nx: 5,
+            ny: 5,
+            lap: 0.0,
+            lop: 9.5,
+            dx: 3,
+            dy: 3,
+            xp: 2.0,
+            yp: 2.0,
+            orientation: 0.0,
+            nr: 6.6107,
+            xo: 0,
+            yo: 0,
+            earth: EarthShape::Sphere {
+                shape_code: 6,
+                radius_m: 6_371_229.0,
+            },
+            scanning: ScanningMode::default(),
+            res_flags: 0x30,
+        };
+        let valid_grid = GridInfo {
+            grid_type: "space_view".to_string(),
+            number_of_points: 25,
+            ni: Some(5),
+            nj: Some(5),
+            projection: Some(ProjectionGrid::SpaceView(sv.clone())),
+            ..GridInfo::default()
+        };
+        let (idx, lat, lon) = nearest_point_index(&valid_grid, 0.0, 9.5).unwrap();
+        assert!(lat.is_finite() && lon.is_finite());
+        assert_eq!(idx, 12);
+
+        // Off-disk crop (all points NaN) must return Err(InvalidData), never Ok((0, NaN, NaN))
+        let off_disk_sv = SpaceViewGrid {
+            xp: 100.0,
+            yp: 100.0,
+            ..sv
+        };
+        let off_disk_grid = GridInfo {
+            grid_type: "space_view".to_string(),
+            number_of_points: 25,
+            ni: Some(5),
+            nj: Some(5),
+            projection: Some(ProjectionGrid::SpaceView(off_disk_sv)),
+            ..GridInfo::default()
+        };
+        assert!(nearest_point_index(&off_disk_grid, 0.0, 9.5).is_err());
+
+        // Verify valid_grid indeed has off-disk NaN corners
+        let coords = build_grid_coordinates(&valid_grid).unwrap();
+        if let GridCoordinates::Regular2D {
+            latitudes,
+            longitudes,
+            ..
+        } = coords
+        {
+            assert!(latitudes[0].is_nan());
+            assert!(!longitudes.is_empty());
+        } else {
+            unreachable!();
+        }
+    }
+
+    #[test]
+    fn nearest_point_index_spherical_cap_bound_and_healpix_nside_guard() {
+        // 1. Spherical cap half-width exactness proof
+        let cap_dlon = spherical_cap_dlon_deg(86.9, 2.0);
+        assert!(cap_dlon > 40.19 && cap_dlon < 40.20);
+        // Point (87.60, 38.5) is strictly closer to (86.9, 0.0) than (84.95, 0.0)
+        let q = latlon_to_unit_xyz(86.9, 0.0);
+        let d_corner = dot3(q, latlon_to_unit_xyz(87.60, 38.5));
+        let d_south = dot3(q, latlon_to_unit_xyz(84.95, 0.0));
+        assert!(d_corner > d_south);
+        assert!(38.5 < cap_dlon);
+
+        // Construct sparse regional reduced_gg where the true nearest point lies in the
+        // spherical-cap corner outside d_lat / cos(q_lat) (step d_lat=12.5 at q_lat=73.8)
+        let n = 40usize;
+        let full_lats = gaussian_latitudes(n).unwrap();
+        let grid = GridInfo {
+            grid_type: "reduced_gg".to_string(),
+            number_of_points: 12,
+            n: Some(n as u32),
+            pl: Some(Arc::from(vec![4u32, 0, 0, 0, 0, 0, 0, 8])),
+            lat_first: Some(full_lats[5]),
+            lat_last: Some(full_lats[12]),
+            lon_first: Some(0.0),
+            lon_last: Some(315.0),
+            ..GridInfo::default()
+        };
+        let q_lat = 73.8_f64;
+        let q_lon = 44.9_f64;
+        let q_xyz = latlon_to_unit_xyz(q_lat, q_lon);
+        let coords = build_grid_coordinates(&grid).unwrap();
+        let (exp_idx, exp_lat, exp_lon) = match coords {
+            GridCoordinates::Reduced1D {
+                latitudes,
+                longitudes,
+            } => latitudes
+                .iter()
+                .zip(longitudes.iter())
+                .enumerate()
+                .max_by(|(_, (&la, &lo)), (_, (&lb, &lob))| {
+                    dot3(q_xyz, latlon_to_unit_xyz(la, lo))
+                        .total_cmp(&dot3(q_xyz, latlon_to_unit_xyz(lb, lob)))
+                })
+                .map(|(i, (&la, &lo))| (i, la, lo))
+                .unwrap(),
+            _ => unreachable!(),
+        };
+        let (got_idx, got_lat, got_lon) = nearest_point_index(&grid, q_lat, q_lon).unwrap();
+        assert_eq!(got_idx, exp_idx);
+        assert!((got_lat - exp_lat).abs() < 1e-12);
+        assert!((got_lon - exp_lon).abs() < 1e-12);
+
+        // 2. Malformed HEALPix nside values must return Err(InvalidData), never overflow/OOM
+        let poly = GeoPolygon::new(&[(0.0, 0.0), (0.0, 10.0), (10.0, 10.0), (10.0, 0.0)]).unwrap();
+        for bad_nside in [0u32, 100_000_000, 1_239_850_263, u32::MAX] {
+            let bad_hp = GridInfo {
+                grid_type: "healpix".to_string(),
+                number_of_points: 192,
+                n: Some(bad_nside),
+                lon_first: Some(45.0),
+                ordering_convention: Some("ring".to_string()),
+                ..GridInfo::default()
+            };
+            assert!(plan_polygon_ranges(&bad_hp, &poly, false).is_err());
+            assert!(plan_bbox_ranges(&bad_hp, -10.0, 10.0, 0.0, 20.0, false).is_err());
+            assert!(nearest_point_index(&bad_hp, 0.0, 45.0).is_err());
+        }
     }
 }

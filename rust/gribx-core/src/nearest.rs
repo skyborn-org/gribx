@@ -5,6 +5,7 @@
 //! `rotated_ll`, `laea`, `albers`, `space_view`, `transverse_mercator`, etc.).
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::f64::consts::PI;
 
 use crate::bitstream::OutputSlice;
@@ -161,7 +162,8 @@ impl TopKCollector {
 
     #[inline]
     fn push(&mut self, cand: RawCandidate) {
-        if self.limit == 0 {
+        if self.limit == 0 || !cand.a.is_finite() || !cand.lat.is_finite() || !cand.lon.is_finite()
+        {
             return;
         }
         if self.items.len() == self.limit {
@@ -292,7 +294,10 @@ pub fn find_nearest_candidates(
                             }
                         } else {
                             let window = (limit + 2) as isize;
-                            if (window * 2 + 1) as usize >= row_count {
+                            let scan_full_row = query_lat.abs() >= 90.0 - 1.0e-12
+                                || (q_cos_lat * (lat_j * DEG_TO_RAD).cos()).abs()
+                                    <= row_min_a * 1.0e-12;
+                            if scan_full_row || (window * 2 + 1) as usize >= row_count {
                                 for i in 0..row_count {
                                     let lon_i = (i as f64) * dlon;
                                     let a =
@@ -330,32 +335,10 @@ pub fn find_nearest_candidates(
 
     // Fast path 2: Ring-ordered HEALPix without materializing 12*nside^2 coordinates.
     if grid.projection.is_none() && grid.grid_type == "healpix" {
-        let nested = match grid.ordering_convention.as_deref() {
-            Some("nested") | Some("1") => true,
-            Some("ring") | Some("0") | None => false,
-            Some(other) => {
-                return Err(DecodeError::InvalidData {
-                    msg: format!("unsupported HEALPix orderingConvention '{other}'"),
-                });
-            }
-        };
+        let (nside, npix_u64, nested, lon_first) =
+            crate::polytope::validate_healpix_grid(grid, true)?;
         if !nested {
-            let nside = grid.n.ok_or_else(|| DecodeError::InvalidData {
-                msg: "healpix missing Nside".to_string(),
-            })?;
-            if nside == 0 {
-                return Err(DecodeError::InvalidData {
-                    msg: "HEALPix nside must be >= 1".to_string(),
-                });
-            }
-            let lon_first = grid.lon_first.unwrap_or(45.0);
-            if !lon_first.is_finite() {
-                return Err(DecodeError::InvalidData {
-                    msg: "HEALPix lon_first_deg must be finite".to_string(),
-                });
-            }
-            let nside_u64 = nside as u64;
-            let npix_u64 = 12 * nside_u64 * nside_u64;
+            let nside_u64 = u64::from(nside);
             let fact2 = 4.0 / (npix_u64 as f64);
             let fact1 = ((2 * nside_u64) as f64) * fact2;
             let lon_offset = (lon_first - 45.0).rem_euclid(360.0);
@@ -411,7 +394,10 @@ pub fn find_nearest_candidates(
                         }
                     } else {
                         let window = (limit + 2) as isize;
-                        if (window * 2 + 1) as usize >= n_ring {
+                        let scan_full_ring = query_lat.abs() >= 90.0 - 1.0e-12
+                            || (q_cos_lat * (lat_deg * DEG_TO_RAD).cos()).abs()
+                                <= row_min_a * 1.0e-12;
+                        if scan_full_ring || (window * 2 + 1) as usize >= n_ring {
                             for iphi_0 in 0..n_ring {
                                 let idx = ring_start + iphi_0;
                                 if idx >= n_points {
@@ -471,12 +457,18 @@ pub fn find_nearest_candidates(
             let j_consec = grid.j_points_are_consecutive;
             if let Some(mask) = lsm {
                 for (j, &lat_j) in latitudes.iter().enumerate() {
+                    if !lat_j.is_finite() {
+                        continue;
+                    }
                     let half_dlat = 0.5 * ((lat_j - query_lat) * DEG_TO_RAD);
                     let row_min_a = half_dlat.sin().powi(2);
                     if row_min_a > collector.max_a() {
                         continue;
                     }
                     for (i, &lon_i) in longitudes.iter().enumerate() {
+                        if !lon_i.is_finite() {
+                            continue;
+                        }
                         let idx = if j_consec { i * nj + j } else { j * ni + i };
                         if idx >= n_points || !mask[idx] {
                             continue;
@@ -491,39 +483,76 @@ pub fn find_nearest_candidates(
                     }
                 }
             } else {
-                // On Regular1D grids without LSM, the top-k spherical nearest points are guaranteed
-                // to lie within the top-(k+2) longitudes sorted by |wrap_dlon_deg|.
+                // On Regular1D grids without LSM, the top-k spherical nearest points lie within
+                // the top-(k+2) longitudes (including equidistant ties), except on polar/pole-query
+                // rows where all columns share identical distance within floating-point precision.
                 let mut lon_order: Vec<(f64, usize)> = longitudes
                     .iter()
                     .enumerate()
+                    .filter(|(_, &lon)| lon.is_finite())
                     .map(|(i, &lon)| (wrap_dlon_deg(lon - query_lon).abs(), i))
                     .collect();
-                let take_cols = (limit + 2).min(ni);
-                if take_cols < ni {
+                if lon_order.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let take_cols = (limit + 2).min(lon_order.len());
+                let selected_cols: Vec<usize> = if take_cols < lon_order.len() {
                     lon_order.select_nth_unstable_by(take_cols - 1, |a, b| {
                         a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
                     });
-                    lon_order.truncate(take_cols);
-                }
+                    let cutoff = lon_order[take_cols - 1].0;
+                    lon_order
+                        .iter()
+                        .filter(|&&(dlon, _)| dlon <= cutoff + 1.0e-12)
+                        .map(|&(_, i)| i)
+                        .collect()
+                } else {
+                    lon_order.iter().map(|&(_, i)| i).collect()
+                };
                 for (j, &lat_j) in latitudes.iter().enumerate() {
+                    if !lat_j.is_finite() {
+                        continue;
+                    }
                     let half_dlat = 0.5 * ((lat_j - query_lat) * DEG_TO_RAD);
                     let row_min_a = half_dlat.sin().powi(2);
                     if row_min_a > collector.max_a() {
                         continue;
                     }
-                    for &(_, i) in &lon_order {
-                        let idx = if j_consec { i * nj + j } else { j * ni + i };
-                        if idx >= n_points {
-                            continue;
+                    let is_degenerate_row = lat_j.abs() >= 90.0 - 1.0e-12
+                        || query_lat.abs() >= 90.0 - 1.0e-12
+                        || (q_cos_lat * (lat_j * DEG_TO_RAD).cos()).abs() <= row_min_a * 1.0e-12;
+                    if is_degenerate_row {
+                        for (i, &lon_i) in longitudes.iter().enumerate() {
+                            if !lon_i.is_finite() {
+                                continue;
+                            }
+                            let idx = if j_consec { i * nj + j } else { j * ni + i };
+                            if idx >= n_points {
+                                continue;
+                            }
+                            let a = haversine_a(q_lat_rad, q_cos_lat, query_lon, lat_j, lon_i);
+                            collector.push(RawCandidate {
+                                a,
+                                index: idx,
+                                lat: lat_j,
+                                lon: lon_i,
+                            });
                         }
-                        let lon_i = longitudes[i];
-                        let a = haversine_a(q_lat_rad, q_cos_lat, query_lon, lat_j, lon_i);
-                        collector.push(RawCandidate {
-                            a,
-                            index: idx,
-                            lat: lat_j,
-                            lon: lon_i,
-                        });
+                    } else {
+                        for &i in &selected_cols {
+                            let idx = if j_consec { i * nj + j } else { j * ni + i };
+                            if idx >= n_points {
+                                continue;
+                            }
+                            let lon_i = longitudes[i];
+                            let a = haversine_a(q_lat_rad, q_cos_lat, query_lon, lat_j, lon_i);
+                            collector.push(RawCandidate {
+                                a,
+                                index: idx,
+                                lat: lat_j,
+                                lon: lon_i,
+                            });
+                        }
                     }
                 }
             }
@@ -545,6 +574,9 @@ pub fn find_nearest_candidates(
                     }
                     let lat = latitudes[idx];
                     let lon = longitudes[idx];
+                    if !lat.is_finite() || !lon.is_finite() {
+                        continue;
+                    }
                     let a = haversine_a(q_lat_rad, q_cos_lat, query_lon, lat, lon);
                     collector.push(RawCandidate {
                         a,
@@ -557,6 +589,9 @@ pub fn find_nearest_candidates(
                 for idx in 0..len {
                     let lat = latitudes[idx];
                     let lon = longitudes[idx];
+                    if !lat.is_finite() || !lon.is_finite() {
+                        continue;
+                    }
                     let a = haversine_a(q_lat_rad, q_cos_lat, query_lon, lat, lon);
                     collector.push(RawCandidate {
                         a,
@@ -773,7 +808,7 @@ pub fn nearest_points_with_stats(
         LsmConstraint::SelfValues { threshold } => {
             let target_k = k.min(n_points);
             let mut batch_limit = (target_k.saturating_mul(8)).max(32).min(n_points);
-            let mut checked = 0usize;
+            let mut seen_indices: HashSet<usize> = HashSet::with_capacity(batch_limit);
             let mut results: Vec<NearestPoint> = Vec::with_capacity(target_k);
             let mut total_decoded = 0usize;
             let mut total_sliced_bytes = 0usize;
@@ -781,14 +816,17 @@ pub fn nearest_points_with_stats(
 
             loop {
                 let cands = find_nearest_candidates(grid, query_lat, query_lon, batch_limit, None)?;
-                if checked < cands.len() {
-                    let slice = &cands[checked..];
+                let new_cands: Vec<NearestCandidate> = cands
+                    .into_iter()
+                    .filter(|c| seen_indices.insert(c.index))
+                    .collect();
+                if !new_cands.is_empty() {
                     let (vals, stats) =
-                        decode_candidate_values(data, sub, grid, plan, opts, slice)?;
+                        decode_candidate_values(data, sub, grid, plan, opts, &new_cands)?;
                     total_decoded += stats.decoded_points;
                     total_sliced_bytes += stats.sliced_bytes;
                     all_sliced &= stats.used_sliced_payload;
-                    for (c, v) in slice.iter().zip(vals) {
+                    for (c, v) in new_cands.iter().zip(vals) {
                         if v.is_finite() && v >= threshold {
                             results.push(NearestPoint {
                                 index: c.index,
@@ -803,7 +841,6 @@ pub fn nearest_points_with_stats(
                             }
                         }
                     }
-                    checked = cands.len();
                 }
 
                 if results.len() >= target_k || batch_limit >= n_points {
@@ -1145,5 +1182,198 @@ mod tests {
         assert_eq!(pts_nan[0].index, target_nan_idx);
         assert!(pts_nan[0].value.is_nan());
         assert_eq!(pts_nan[1].value.to_bits(), full[pts_nan[1].index].to_bits());
+    }
+
+    #[test]
+    fn nearest_space_view_skips_off_disk_nan_and_negative_nan() {
+        use crate::projections::{EarthShape, ProjectionGrid, ScanningMode, SpaceViewGrid};
+
+        let sv = SpaceViewGrid {
+            nx: 5,
+            ny: 5,
+            lap: 0.0,
+            lop: 9.5,
+            dx: 3,
+            dy: 3,
+            xp: 2.0,
+            yp: 2.0,
+            orientation: 0.0,
+            nr: 6.6107,
+            xo: 0,
+            yo: 0,
+            earth: EarthShape::Sphere {
+                shape_code: 6,
+                radius_m: 6_371_229.0,
+            },
+            scanning: ScanningMode::default(),
+            res_flags: 0x30,
+        };
+        let sv_grid = GridInfo {
+            grid_type: "space_view".to_string(),
+            number_of_points: 25,
+            ni: Some(5),
+            nj: Some(5),
+            projection: Some(ProjectionGrid::SpaceView(sv.clone())),
+            ..GridInfo::default()
+        };
+
+        let coords = build_grid_coordinates(&sv_grid).unwrap();
+        let on_disk_mask: Vec<bool> = match &coords {
+            GridCoordinates::Regular2D {
+                latitudes,
+                longitudes,
+                ..
+            } => latitudes
+                .iter()
+                .zip(longitudes.iter())
+                .map(|(la, lo)| la.is_finite() && lo.is_finite())
+                .collect(),
+            _ => unreachable!(),
+        };
+        let on_disk_count = on_disk_mask.iter().filter(|&&b| b).count();
+        assert!(on_disk_count > 0 && on_disk_count < 25);
+
+        // k > on_disk_count must return only on-disk finite points
+        let cands = find_nearest_candidates(&sv_grid, 0.0, 9.5, 25, None).unwrap();
+        assert_eq!(cands.len(), on_disk_count);
+        for c in &cands {
+            assert!(c.lat.is_finite() && c.lon.is_finite() && c.distance_km.is_finite());
+        }
+
+        // All on-disk points masked out -> empty result (no NaN points)
+        let off_only_mask: Vec<bool> = on_disk_mask.iter().map(|&b| !b).collect();
+        let empty = find_nearest_candidates(&sv_grid, 0.0, 9.5, 4, Some(&off_only_mask)).unwrap();
+        assert!(empty.is_empty());
+
+        // TopKCollector must reject negative NaN (-f64::NAN) candidates
+        let mut collector = TopKCollector::new(2);
+        collector.push(RawCandidate {
+            a: -f64::NAN,
+            index: 0,
+            lat: -f64::NAN,
+            lon: -f64::NAN,
+        });
+        collector.push(RawCandidate {
+            a: 0.01,
+            index: 1,
+            lat: 0.0,
+            lon: 9.5,
+        });
+        let out = collector.into_candidates(0.0, 9.5);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].index, 1);
+
+        // LsmConstraint::SelfValues on space_view with k > on_disk_count via encoded GRIB2 message
+        let vals: Vec<f64> = on_disk_mask
+            .iter()
+            .map(|&on| if on { 1.0 } else { 0.0 })
+            .collect();
+        let spec = Grib2EncodeSpec {
+            grid: GridSpec::Projection(Box::new(ProjectionGrid::SpaceView(sv))),
+            ..Grib2EncodeSpec::default()
+        };
+        let bytes = encode_grib2_message(
+            InputValues::F64(&vals),
+            &spec,
+            PackingSpec::Simple {
+                bits_per_value: 8,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+        let subs = scan_bytes(&bytes);
+        let sub = &subs[0];
+        let grid = extract_submessage_grid(&bytes, sub);
+        let pts = nearest_points(
+            &bytes,
+            sub,
+            &grid,
+            None,
+            0.0,
+            9.5,
+            25,
+            LsmConstraint::SelfValues { threshold: 0.5 },
+        )
+        .unwrap();
+        assert_eq!(pts.len(), on_disk_count);
+        assert!(pts.iter().all(|p| p.lat.is_finite() && p.lon.is_finite()));
+    }
+
+    #[test]
+    fn nearest_self_values_regular1d_pole_row_matches_mask_without_skips_or_dups() {
+        let ni = 144usize;
+        let nj = 2usize;
+        for valid_range in [39usize..55usize, 71usize..73usize] {
+            let mut vals = vec![0.0_f64; ni * nj];
+            for i in valid_range {
+                vals[i] = 1.0;
+            }
+            let bytes = make_reg_ll_bytes(
+                ni,
+                nj,
+                90.0,
+                -85.0,
+                0.0,
+                357.5,
+                PackingSpec::Simple {
+                    bits_per_value: 8,
+                    decimal_scale_factor: 0,
+                },
+                &vals,
+            );
+            let subs = scan_bytes(&bytes);
+            let sub = &subs[0];
+            let grid = extract_submessage_grid(&bytes, sub);
+            let mask: Vec<bool> = vals.iter().map(|&v| v.is_finite() && v >= 0.5).collect();
+
+            let pts_self = nearest_points(
+                &bytes,
+                sub,
+                &grid,
+                None,
+                5.0,
+                180.0,
+                4,
+                LsmConstraint::SelfValues { threshold: 0.5 },
+            )
+            .unwrap();
+            let pts_mask = nearest_points(
+                &bytes,
+                sub,
+                &grid,
+                None,
+                5.0,
+                180.0,
+                4,
+                LsmConstraint::Mask(&mask),
+            )
+            .unwrap();
+            assert_eq!(pts_self.len(), pts_mask.len());
+            for (a, b) in pts_self.iter().zip(pts_mask.iter()) {
+                assert_eq!(a.index, b.index);
+                assert_eq!(a.lat.to_bits(), b.lat.to_bits());
+                assert_eq!(a.lon.to_bits(), b.lon.to_bits());
+                assert_eq!(a.distance_km.to_bits(), b.distance_km.to_bits());
+            }
+            let mut seen = HashSet::new();
+            for p in &pts_self {
+                assert!(seen.insert(p.index), "duplicate index {}", p.index);
+            }
+        }
+    }
+
+    #[test]
+    fn nearest_healpix_rejects_overflow_nside() {
+        for bad_nside in [0u32, 100_000_000, 1_239_850_263, u32::MAX] {
+            let bad_hp = GridInfo {
+                grid_type: "healpix".to_string(),
+                number_of_points: 192,
+                n: Some(bad_nside),
+                lon_first: Some(45.0),
+                ordering_convention: Some("ring".to_string()),
+                ..GridInfo::default()
+            };
+            assert!(find_nearest_candidates(&bad_hp, 0.0, 45.0, 1, None).is_err());
+        }
     }
 }
