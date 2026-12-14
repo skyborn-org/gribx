@@ -731,21 +731,63 @@ pub fn apply_boustrophedonic_in_place(out: &mut OutputSlice<'_>, grid: &GridInfo
     }
 }
 
+/// Expand a primary grid-point bitmap (and optional per-matrix secondary bitmap) into a dense
+/// element-level MSB-first bitmap of `primary_len * datum_size` bits.
+pub(crate) fn expand_matrix_bitmap(
+    primary_bmp: BitmapRef<'_>,
+    primary_len: usize,
+    datum_size: usize,
+    sec_bmp: Option<BitmapRef<'_>>,
+) -> Vec<u8> {
+    let total_bits = primary_len.saturating_mul(datum_size);
+    let mut expanded = vec![0u8; total_bits.div_ceil(8)];
+    let mut sec_idx = 0usize;
+    for m_idx in 0..primary_len {
+        if primary_bmp.is_valid(m_idx) {
+            let base = m_idx * datum_size;
+            for j in 0..datum_size {
+                let valid = match sec_bmp {
+                    Some(sb) => {
+                        let v = sb.is_valid(sec_idx);
+                        sec_idx += 1;
+                        v
+                    }
+                    None => true,
+                };
+                if valid {
+                    let out_idx = base + j;
+                    expanded[out_idx >> 3] |= 1u8 << (7 - (out_idx & 7));
+                }
+            }
+        }
+    }
+    expanded
+}
+
+/// Return `(rows, cols)` for `alternativeRowScanning` on a regular 2D grid when active and valid.
+#[inline]
+pub(crate) fn alt_row_scan_dims(grid: &GridInfo) -> Option<(usize, usize)> {
+    if !grid.alternative_row_scanning || grid.pl.is_some() {
+        return None;
+    }
+    let (ni, nj) = (grid.ni?, grid.nj?);
+    let (rows, cols) = if grid.j_points_are_consecutive {
+        (ni as usize, nj as usize)
+    } else {
+        (nj as usize, ni as usize)
+    };
+    if cols <= 1 || rows.checked_mul(cols)? > grid.number_of_points {
+        return None;
+    }
+    Some((rows, cols))
+}
+
 /// Reverse odd-indexed rows when `cfgrib` `alternativeRowScanning` is active on a 2D regular grid.
 pub fn apply_alternative_row_scanning_in_place(out: &mut OutputSlice<'_>, grid: &GridInfo) {
-    if !grid.alternative_row_scanning {
-        return;
-    }
-    if grid.pl.is_some() {
-        // Only regular 2D grids get 2D reshape in cfgrib (`len(shape) == 2`)
-        return;
-    }
-    let (Some(ni), Some(nj)) = (grid.ni, grid.nj) else {
+    let Some((rows, cols)) = alt_row_scan_dims(grid) else {
         return;
     };
-    let rows = nj as usize;
-    let cols = ni as usize;
-    if rows * cols > out.len() || cols <= 1 {
+    if rows * cols > out.len() {
         return;
     }
     for j in (1..rows).step_by(2) {

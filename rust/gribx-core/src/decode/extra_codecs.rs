@@ -6,7 +6,7 @@
 use crate::bitstream::{
     codes_pow10, codes_pow2, f32_be, read_bits_unchecked, signed2, u16_be, BitReader, OutputSlice,
 };
-use crate::decode::scanning::{unpack_simple_into, BitmapRef};
+use crate::decode::scanning::{expand_matrix_bitmap, unpack_simple_into, BitmapRef};
 use crate::error::DecodeError;
 use crate::header::SubmessageRef;
 
@@ -502,17 +502,6 @@ pub fn decode_grib1_matrix(
     let bpv = sec4[10];
     let octet_data_begins = u16_be(&sec4[11..13]) as usize;
     let ext_flag = sec4[13];
-    if (ext_flag & 0x0c) != 0 {
-        return Err(DecodeError::UnsupportedTemplate {
-            edition: 1,
-            packing_type: "grid_simple_matrix_secondary_bitmap".to_string(),
-            template: None,
-            msg_offset: sub.msg_offset,
-            msg_len: sub.msg_len,
-            sub_index: sub.sub_index,
-        });
-    }
-
     let nr = u16_be(&sec4[14..16]) as usize;
     let nc = u16_be(&sec4[16..18]) as usize;
     let nc1 = sec4[19] as usize;
@@ -536,21 +525,95 @@ pub fn decode_grib1_matrix(
         });
     }
 
-    let data_off = if octet_data_begins > coef_end && octet_data_begins - 1 <= sec4.len() {
-        octet_data_begins - 1
+    let datum_size = if nr > 0 && nc > 0 {
+        nr.checked_mul(nc).ok_or_else(|| DecodeError::InvalidData {
+            msg: "GRIB1 grid_simple_matrix datum size (NR * NC) overflow".to_string(),
+        })?
     } else {
-        coef_end
+        1
     };
-
-    let total_values = if nr > 0 && nc > 0 {
+    let total_values =
         n_points
-            .checked_mul(nr)
-            .and_then(|v| v.checked_mul(nc))
+            .checked_mul(datum_size)
             .ok_or_else(|| DecodeError::InvalidData {
                 msg: "GRIB1 grid_simple_matrix total value count overflow".to_string(),
-            })?
+            })?;
+
+    let expanded_buf: Option<Vec<u8>>;
+    let data_off;
+    let effective_bitmap = if (ext_flag & 0x0c) != 0 {
+        let primary_bmp = bitmap.ok_or_else(|| DecodeError::InvalidData {
+            msg: "GRIB1 grid_simple_matrix matrix bitmap flag requires Section 3 primary bitmap"
+                .to_string(),
+        })?;
+        let active_matrices = primary_bmp.count_valid(n_points)?;
+        let sec_bmp = if (ext_flag & 0x04) != 0 {
+            let n_sec_bmps = if octet_data_begins > 0 {
+                octet_data_begins
+            } else {
+                active_matrices
+            };
+            if n_sec_bmps < active_matrices {
+                return Err(DecodeError::InvalidData {
+                    msg: format!(
+                        "GRIB1 grid_simple_matrix secondary bitmap count {n_sec_bmps} < active matrices {active_matrices}"
+                    ),
+                });
+            }
+            let sec_bmp_bits =
+                n_sec_bmps
+                    .checked_mul(datum_size)
+                    .ok_or_else(|| DecodeError::InvalidData {
+                        msg: "GRIB1 grid_simple_matrix secondary bitmap bit count overflow"
+                            .to_string(),
+                    })?;
+            let sec_bmp_end = coef_end
+                .checked_add(sec_bmp_bits.div_ceil(8))
+                .ok_or_else(|| DecodeError::InvalidData {
+                    msg: "GRIB1 grid_simple_matrix secondary bitmap offset overflow".to_string(),
+                })?;
+            if sec4.len() < sec_bmp_end {
+                return Err(DecodeError::Truncated {
+                    offset: sub.msg_offset,
+                    msg: "GRIB1 grid_simple_matrix secondary bitmap truncated",
+                });
+            }
+            data_off = sec_bmp_end;
+            Some(BitmapRef {
+                bytes: &sec4[coef_end..sec_bmp_end],
+            })
+        } else {
+            data_off = if octet_data_begins > coef_end && octet_data_begins - 1 <= sec4.len() {
+                octet_data_begins - 1
+            } else {
+                coef_end
+            };
+            None
+        };
+        expanded_buf = Some(expand_matrix_bitmap(
+            primary_bmp,
+            n_points,
+            datum_size,
+            sec_bmp,
+        ));
+        expanded_buf.as_deref().map(|b| BitmapRef { bytes: b })
     } else {
-        n_points
+        data_off = if octet_data_begins > coef_end && octet_data_begins - 1 <= sec4.len() {
+            octet_data_begins - 1
+        } else {
+            coef_end
+        };
+        if let Some(bmp) = bitmap {
+            if datum_size > 1 && bmp.bytes.len() < total_values.div_ceil(8) {
+                let _ = bmp.count_valid(n_points)?;
+                expanded_buf = Some(expand_matrix_bitmap(bmp, n_points, datum_size, None));
+                expanded_buf.as_deref().map(|b| BitmapRef { bytes: b })
+            } else {
+                Some(bmp)
+            }
+        } else {
+            None
+        }
     };
 
     let s = codes_pow2(bin_scale);
@@ -563,7 +626,7 @@ pub fn decode_grib1_matrix(
         ref_val,
         s,
         d,
-        bitmap,
+        effective_bitmap,
         missing_value,
         out,
     )
@@ -673,5 +736,59 @@ mod tests {
             decode_grib1_matrix(&sec4[..20], &sub, 4, 0, 0, 0.0, None, f64::NAN, &mut os2),
             Err(DecodeError::Truncated { .. })
         ));
+    }
+
+    #[test]
+    fn grib1_matrix_expands_primary_and_secondary_bitmaps() {
+        let sub = dummy_sub();
+        // 2x2 grid (n_points=4), NR=2, NC=2 -> 16 total matrix values
+        // Primary bitmap [1, 0, 1, 0] (0b1010_0000) -> 8 active matrix cells
+        let primary_bytes = [0b1010_0000u8];
+        let primary_bmp = Some(BitmapRef {
+            bytes: &primary_bytes,
+        });
+
+        // Case 1: Primary grid-point bitmap without secondary bitmap
+        let mut sec4 = vec![0u8; 24 + 8];
+        sec4[0..3].copy_from_slice(&[0, 0, 32]);
+        sec4[3] = 0x10;
+        sec4[10] = 8; // bpv
+        sec4[14..16].copy_from_slice(&2u16.to_be_bytes()); // NR=2
+        sec4[16..18].copy_from_slice(&2u16.to_be_bytes()); // NC=2
+        for (i, slot) in sec4[24..32].iter_mut().enumerate() {
+            *slot = (i + 1) as u8;
+        }
+        let mut out1 = vec![0.0_f64; 16];
+        let mut os1 = OutputSlice::F64(&mut out1);
+        decode_grib1_matrix(&sec4, &sub, 4, 0, 0, 0.0, primary_bmp, -1.0, &mut os1).unwrap();
+        assert_eq!(
+            out1,
+            vec![
+                1.0, 2.0, 3.0, 4.0, -1.0, -1.0, -1.0, -1.0, 5.0, 6.0, 7.0, 8.0, -1.0, -1.0, -1.0,
+                -1.0
+            ]
+        );
+
+        // Case 2: matrixOfValues + secondaryBitmapPresent (ext_flag=0x0c), secondary bitmap [1,0,1,1 | 0,1,0,1]
+        let mut sec4_sec = vec![0u8; 24 + 1 + 5];
+        sec4_sec[0..3].copy_from_slice(&[0, 0, 30]);
+        sec4_sec[3] = 0x10;
+        sec4_sec[10] = 8;
+        sec4_sec[11..13].copy_from_slice(&2u16.to_be_bytes()); // N = 2 active matrices
+        sec4_sec[13] = 0x0c; // matrixOfValues | secondaryBitmapPresent
+        sec4_sec[14..16].copy_from_slice(&2u16.to_be_bytes());
+        sec4_sec[16..18].copy_from_slice(&2u16.to_be_bytes());
+        sec4_sec[24] = 0b1011_0101;
+        sec4_sec[25..30].copy_from_slice(&[10, 20, 30, 40, 50]);
+        let mut out2 = vec![0.0_f64; 16];
+        let mut os2 = OutputSlice::F64(&mut out2);
+        decode_grib1_matrix(&sec4_sec, &sub, 4, 0, 0, 0.0, primary_bmp, -1.0, &mut os2).unwrap();
+        assert_eq!(
+            out2,
+            vec![
+                10.0, -1.0, 20.0, 30.0, -1.0, -1.0, -1.0, -1.0, -1.0, 40.0, -1.0, 50.0, -1.0, -1.0,
+                -1.0, -1.0
+            ]
+        );
     }
 }

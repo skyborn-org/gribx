@@ -279,6 +279,11 @@ pub(crate) fn decode_grib1_second_order_to_ints(
         });
     }
     let width_of_first_order = sec4[10] as usize;
+    if width_of_first_order > 64 {
+        return Err(DecodeError::InvalidData {
+            msg: format!("GRIB1 second-order widthOfFirstOrder={width_of_first_order} exceeds 64"),
+        });
+    }
     let ext = sec4[13];
     let secondary_bitmap_present = (ext & 0x20) != 0;
     let diff_width = (ext & 0x10) != 0;
@@ -290,6 +295,11 @@ pub(crate) fn decode_grib1_second_order_to_ints(
     let num_second_order = u16_be(&sec4[18..20]) as usize;
     let extra_values = sec4[20] as usize;
     let num_groups = coded_num_groups + 65536 * extra_values;
+    let n_points = grid.number_of_points;
+    let expected_coded = match bitmap {
+        Some(bmp) => bmp.count_valid(n_points)?,
+        None => n_points,
+    };
 
     let s = codes_pow2(bin_scale);
     let d = codes_pow10(-dec_scale as i64);
@@ -303,6 +313,11 @@ pub(crate) fn decode_grib1_second_order_to_ints(
         }
         let width_of_widths = sec4[21] as usize;
         let width_of_lengths = sec4[22] as usize;
+        if width_of_widths > 64 || width_of_lengths > 64 {
+            return Err(DecodeError::InvalidData {
+                msg: "GRIB1 second-order descriptor bit width exceeds 64".to_string(),
+            });
+        }
         let mut cur = 25usize;
 
         let mut spd_vals = Vec::new();
@@ -315,26 +330,63 @@ pub(crate) fn decode_grib1_second_order_to_ints(
                 });
             }
             let width_of_spd = sec4[cur] as usize;
+            if width_of_spd > 64 {
+                return Err(DecodeError::InvalidData {
+                    msg: format!("GRIB1 second-order widthOfSPD={width_of_spd} exceeds 64"),
+                });
+            }
             cur += 1;
-            let spd_bytes = (width_of_spd * (order_of_spd + 1)).div_ceil(8);
-            if cur + spd_bytes > sec4.len() {
+            let spd_bytes = width_of_spd
+                .checked_mul(order_of_spd + 1)
+                .ok_or_else(|| DecodeError::InvalidData {
+                    msg: "GRIB1 SPD byte count overflow".to_string(),
+                })?
+                .div_ceil(8);
+            let spd_end = cur
+                .checked_add(spd_bytes)
+                .ok_or_else(|| DecodeError::InvalidData {
+                    msg: "GRIB1 SPD offset overflow".to_string(),
+                })?;
+            if spd_end > sec4.len() {
                 return Err(DecodeError::Truncated {
                     offset: cur,
                     msg: "GRIB1 SPD values truncated",
                 });
             }
-            let mut spd_reader = BitReader::new(&sec4[cur..cur + spd_bytes]);
+            let mut spd_reader = BitReader::new(&sec4[cur..spd_end]);
             for _ in 0..order_of_spd {
                 spd_vals.push(spd_reader.read_u64(width_of_spd)? as i64);
             }
             bias = spd_reader.read_signed_sm(width_of_spd)?;
-            cur += spd_bytes;
+            cur = spd_end;
         }
 
-        let gw_bytes = (width_of_widths * num_groups).div_ceil(8);
-        let gl_bytes = (width_of_lengths * num_groups).div_ceil(8);
-        let fov_bytes = (width_of_first_order * num_groups).div_ceil(8);
-        if cur + gw_bytes + gl_bytes + fov_bytes > sec4.len() {
+        let gw_bytes = width_of_widths
+            .checked_mul(num_groups)
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "GRIB1 second-order group widths size overflow".to_string(),
+            })?
+            .div_ceil(8);
+        let gl_bytes = width_of_lengths
+            .checked_mul(num_groups)
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "GRIB1 second-order group lengths size overflow".to_string(),
+            })?
+            .div_ceil(8);
+        let fov_bytes = width_of_first_order
+            .checked_mul(num_groups)
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "GRIB1 second-order first-order values size overflow".to_string(),
+            })?
+            .div_ceil(8);
+        let hdr_end = cur
+            .checked_add(gw_bytes)
+            .and_then(|v| v.checked_add(gl_bytes))
+            .and_then(|v| v.checked_add(fov_bytes))
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "GRIB1 second-order table offset overflow".to_string(),
+            })?;
+        if hdr_end > sec4.len() {
             return Err(DecodeError::Truncated {
                 offset: cur,
                 msg: "GRIB1 general extended second-order tables truncated",
@@ -344,7 +396,13 @@ pub(crate) fn decode_grib1_second_order_to_ints(
         let mut gw_reader = BitReader::new(&sec4[cur..cur + gw_bytes]);
         let mut group_widths = Vec::with_capacity(num_groups);
         for _ in 0..num_groups {
-            group_widths.push(gw_reader.read_u64(width_of_widths)? as usize);
+            let gw = gw_reader.read_u64(width_of_widths)? as usize;
+            if gw > 64 {
+                return Err(DecodeError::InvalidData {
+                    msg: format!("GRIB1 second-order group width {gw} exceeds 64"),
+                });
+            }
+            group_widths.push(gw);
         }
         cur += gw_bytes;
 
@@ -352,8 +410,16 @@ pub(crate) fn decode_grib1_second_order_to_ints(
         let mut group_lengths = Vec::with_capacity(num_groups);
         let mut sum_lengths = 0usize;
         for _ in 0..num_groups {
-            let l = gl_reader.read_u64(width_of_lengths)? as usize;
-            sum_lengths += l;
+            let l = usize::try_from(gl_reader.read_u64(width_of_lengths)?).map_err(|_| {
+                DecodeError::InvalidData {
+                    msg: "GRIB1 second-order group length exceeds usize".to_string(),
+                }
+            })?;
+            sum_lengths = sum_lengths
+                .checked_add(l)
+                .ok_or_else(|| DecodeError::InvalidData {
+                    msg: "GRIB1 second-order group length sum overflow".to_string(),
+                })?;
             group_lengths.push(l);
         }
         cur += gl_bytes;
@@ -365,7 +431,19 @@ pub(crate) fn decode_grib1_second_order_to_ints(
         }
         cur += fov_bytes;
 
-        let n_coded = sum_lengths + order_of_spd;
+        let n_coded =
+            sum_lengths
+                .checked_add(order_of_spd)
+                .ok_or_else(|| DecodeError::InvalidData {
+                    msg: "GRIB1 second-order coded count overflow".to_string(),
+                })?;
+        if n_coded < expected_coded || n_coded > expected_coded.max(order_of_spd) {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "GRIB1 second-order coded count {n_coded} mismatches expected {expected_coded}"
+                ),
+            });
+        }
         let mut ints = vec![0i64; n_coded];
         let mut n = order_of_spd;
         let mut val_reader = BitReader::new(&sec4[cur..]);
@@ -399,6 +477,13 @@ pub(crate) fn decode_grib1_second_order_to_ints(
             });
         }
         let group_widths = &sec4[cur..cur + num_groups];
+        for &gw_u8 in group_widths {
+            if gw_u8 > 64 {
+                return Err(DecodeError::InvalidData {
+                    msg: format!("GRIB1 second-order group width {gw_u8} exceeds 64"),
+                });
+            }
+        }
         let mut reader = BitReader::new(&sec4[cur + num_groups..]);
         let mut sec_bmp = vec![0u8; num_second_order + 1];
         sec_bmp[num_second_order] = 1;
@@ -415,16 +500,25 @@ pub(crate) fn decode_grib1_second_order_to_ints(
         let mut ints = vec![0i64; num_second_order];
         let mut n = 0usize;
         let mut grp: isize = -1;
-        let mut grp_len = 0usize;
         while n < num_second_order {
-            if sec_bmp[n] != 0 {
-                let mut p = n + 1;
-                grp_len = 1;
-                while p < sec_bmp.len() && sec_bmp[p] == 0 {
-                    grp_len += 1;
-                    p += 1;
-                }
-                grp += 1;
+            if sec_bmp[n] == 0 {
+                return Err(DecodeError::InvalidData {
+                    msg: "GRIB1 second-order secondary bitmap must start group with 1".to_string(),
+                });
+            }
+            let mut p = n + 1;
+            let mut grp_len = 1usize;
+            while p < sec_bmp.len() && sec_bmp[p] == 0 {
+                grp_len += 1;
+                p += 1;
+            }
+            grp += 1;
+            if grp < 0 || (grp as usize) >= num_groups {
+                return Err(DecodeError::InvalidData {
+                    msg: format!(
+                        "GRIB1 second-order secondary bitmap group index {grp} out of range (num_groups={num_groups})"
+                    ),
+                });
             }
             let gi = grp as usize;
             let gw = group_widths[gi] as usize;
@@ -451,12 +545,35 @@ pub(crate) fn decode_grib1_second_order_to_ints(
             });
         }
         let gw = sec4[21] as usize;
+        if gw > 64 {
+            return Err(DecodeError::InvalidData {
+                msg: format!("GRIB1 constant-width second-order width {gw} exceeds 64"),
+            });
+        }
         let mut reader = BitReader::new(&sec4[22..]);
+        let sec_bmp_bytes = num_second_order.div_ceil(8);
+        if 22 + sec_bmp_bytes > sec4.len() {
+            return Err(DecodeError::Truncated {
+                offset: sec4.len(),
+                msg: "GRIB1 constant-width second-order secondary bitmap truncated",
+            });
+        }
         let mut sec_bmp = vec![0u8; num_second_order];
         for slot in sec_bmp.iter_mut() {
             *slot = reader.read_u64(1)? as u8;
         }
         reader.align_to_byte();
+        let fov_bits = num_groups
+            .checked_mul(width_of_first_order)
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "GRIB1 constant-width first-order bit count overflow".to_string(),
+            })?;
+        if fov_bits.div_ceil(8) > sec4.len() - 22 {
+            return Err(DecodeError::Truncated {
+                offset: sec4.len(),
+                msg: "GRIB1 constant-width first-order values truncated",
+            });
+        }
         let mut first_order = Vec::with_capacity(num_groups);
         for _ in 0..num_groups {
             first_order.push(reader.read_u64(width_of_first_order)? as i64);
@@ -490,6 +607,13 @@ pub(crate) fn decode_grib1_second_order_to_ints(
             });
         }
         let group_widths = &sec4[cur..cur + num_groups];
+        for &gw_u8 in group_widths {
+            if gw_u8 > 64 {
+                return Err(DecodeError::InvalidData {
+                    msg: format!("GRIB1 row-by-row second-order width {gw_u8} exceeds 64"),
+                });
+            }
+        }
         let num_rows = if grid.j_points_are_consecutive {
             grid.ni.unwrap_or(0) as usize
         } else {
@@ -609,4 +733,54 @@ fn decode_grib1_second_order(
         apply_boustrophedonic_in_place(out, grid);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grib1_second_order_rejects_malformed_sec_bmp_and_overflow_lengths() {
+        let mut grid = GridInfo::default();
+        grid.number_of_points = 8;
+
+        // 1) general_grib1 with sec_bmp[0] == 0 and excess 1s -> InvalidData (no OOB panic)
+        for sec_bmp_byte in [0x00u8, 0xFFu8] {
+            let mut s4 = vec![0u8; 24];
+            let s4_len = (s4.len() as u32).to_be_bytes();
+            s4[0..3].copy_from_slice(&s4_len[1..4]);
+            s4[3] = 0x50;
+            s4[10] = 8;
+            s4[11..13].copy_from_slice(&21u16.to_be_bytes());
+            s4[13] = 0x30; // secondary_bitmap_present | diff_width
+            s4[14..16].copy_from_slice(&23u16.to_be_bytes());
+            s4[16..18].copy_from_slice(&1u16.to_be_bytes()); // num_groups = 1
+            s4[18..20].copy_from_slice(&8u16.to_be_bytes()); // num_second_order = 8
+            s4[22] = sec_bmp_byte;
+            let err = decode_grib1_second_order_to_ints(&s4, &grid, 0, 0, 0.0, None).unwrap_err();
+            assert!(matches!(err, DecodeError::InvalidData { .. }));
+        }
+
+        // 2) general_ext wrapping sum_lengths [10, u64::MAX - 9] and oversized [1 << 50, 0] -> InvalidData
+        for lengths in [[10u64, u64::MAX - 9], [1u64 << 50, 0]] {
+            let mut s4 = vec![0u8; 26 + 16];
+            let s4_len = (s4.len() as u32).to_be_bytes();
+            s4[0..3].copy_from_slice(&s4_len[1..4]);
+            s4[3] = 0x50;
+            s4[10] = 0;
+            s4[11..13].copy_from_slice(&26u16.to_be_bytes());
+            s4[13] = 0x08; // general_ext
+            s4[14..16].copy_from_slice(&26u16.to_be_bytes());
+            s4[16..18].copy_from_slice(&2u16.to_be_bytes()); // num_groups = 2
+            s4[18..20].copy_from_slice(&8u16.to_be_bytes());
+            s4[20] = 0; // width_of_first_order = 0
+            s4[21] = 0; // width_of_widths = 0
+            s4[22] = 64; // width_of_lengths = 64
+            s4[23] = 0;
+            s4[25..33].copy_from_slice(&lengths[0].to_be_bytes());
+            s4[33..41].copy_from_slice(&lengths[1].to_be_bytes());
+            let err = decode_grib1_second_order_to_ints(&s4, &grid, 0, 0, 0.0, None).unwrap_err();
+            assert!(matches!(err, DecodeError::InvalidData { .. }));
+        }
+    }
 }
