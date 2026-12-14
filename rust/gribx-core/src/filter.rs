@@ -7644,42 +7644,13 @@ mod tests {
 
     #[test]
     fn multifield_grib2_filter_and_repack() {
-        use crate::encode::bundle_grib2_messages_slices;
         let dir = TempDir::new("multifield");
         let reg = Registry::global();
         let src = dir.path.join("bundled.grib2");
         let extracted = dir.path.join("only_850.grib2");
         let repacked = dir.path.join("repacked_ccsds.grib2");
 
-        let v500: Vec<f64> = (0..12).map(|i| 255.0 + i as f64).collect();
-        let v850: Vec<f64> = (0..12).map(|i| 285.0 + i as f64).collect();
-        let m1 = make_test_grib2_msg(
-            0,
-            0,
-            20240801,
-            0,
-            500,
-            0,
-            &v500,
-            PackingSpec::Simple {
-                bits_per_value: 16,
-                decimal_scale_factor: 0,
-            },
-        );
-        let m2 = make_test_grib2_msg(
-            0,
-            0,
-            20240801,
-            0,
-            850,
-            0,
-            &v850,
-            PackingSpec::Simple {
-                bits_per_value: 16,
-                decimal_scale_factor: 0,
-            },
-        );
-        let bundled = bundle_grib2_messages_slices(&[&m1, &m2]).unwrap();
+        let bundled = make_bundled_500_850_grib2();
         fs::write(&src, &bundled).unwrap();
 
         let insp = inspect_grib_headers(&src, &InspectOptions::default(), reg).unwrap();
@@ -8105,15 +8076,8 @@ mod tests {
         assert!(seq.read_next_message(&mut buf).unwrap().is_none());
     }
 
-    #[test]
-    fn single_pass_streaming_multifield_grib2_submessages() {
+    fn make_bundled_500_850_grib2() -> Vec<u8> {
         use crate::encode::bundle_grib2_messages_slices;
-        let dir = TempDir::new("stream_multifield");
-        let reg = Registry::global();
-        let src = dir.path.join("bundled.grib2");
-        let out_500 = dir.path.join("lvl_500.grib2");
-        let out_850 = dir.path.join("lvl_850.grib2");
-
         let v500: Vec<f64> = (0..12).map(|i| 255.0 + i as f64).collect();
         let v850: Vec<f64> = (0..12).map(|i| 285.0 + i as f64).collect();
         let m1 = make_test_grib2_msg(
@@ -8142,7 +8106,18 @@ mod tests {
                 decimal_scale_factor: 0,
             },
         );
-        let bundled = bundle_grib2_messages_slices(&[&m1, &m2]).unwrap();
+        bundle_grib2_messages_slices(&[&m1, &m2]).unwrap()
+    }
+
+    #[test]
+    fn single_pass_streaming_multifield_grib2_submessages() {
+        let dir = TempDir::new("stream_multifield");
+        let reg = Registry::global();
+        let src = dir.path.join("bundled.grib2");
+        let out_500 = dir.path.join("lvl_500.grib2");
+        let out_850 = dir.path.join("lvl_850.grib2");
+
+        let bundled = make_bundled_500_850_grib2();
         fs::write(&src, &bundled).unwrap();
 
         let rules = format!(

@@ -16,4 +16,3 @@ gribx-core = { workspace = true }
 gribx-registry = { workspace = true }
 pyo3 = { workspace = true }
 numpy = { workspace = true }
-rayon = { workspace = true }

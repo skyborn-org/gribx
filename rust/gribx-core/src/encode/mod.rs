@@ -5,6 +5,7 @@
 //! and Rayon-parallel batch encoding.
 
 pub mod ccsds;
+mod common;
 pub mod complex;
 pub mod extra_codecs;
 pub mod grib1;
@@ -78,13 +79,22 @@ pub fn encode_grib2_message<'a>(
 
 /// Encode a single GRIB2 message and optionally capture [`crate::decode::JumpInfo`]
 /// (CCSDS RSI / Complex group offsets) in one pass with zero extra bitstream scan.
+#[inline]
 pub fn encode_grib2_message_with_jump_info<'a>(
     values: impl Into<InputValues<'a>>,
     spec: &Grib2EncodeSpec,
     packing: PackingSpec,
     capture_jump_info: bool,
 ) -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
-    let values = values.into();
+    encode_grib2_message_with_jump_info_inner(values.into(), spec, packing, capture_jump_info)
+}
+
+fn encode_grib2_message_with_jump_info_inner(
+    values: InputValues<'_>,
+    spec: &Grib2EncodeSpec,
+    packing: PackingSpec,
+    capture_jump_info: bool,
+) -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
     let (expected_points, ni, nj) = if let Some(ref ext) = spec.extended_grid {
         ext.expected_points()?
     } else {
@@ -566,6 +576,54 @@ mod tests {
         assert_eq!(br.read_u64(24).unwrap(), 0xabcdef);
     }
 
+    fn test_packing_matrix(
+        simple_specs: &[PackingSpec],
+        include_complex_order1: bool,
+    ) -> Vec<PackingSpec> {
+        let mut out = simple_specs.to_vec();
+        out.extend([
+            PackingSpec::Ieee { precision: 1 },
+            PackingSpec::Ieee { precision: 2 },
+            PackingSpec::Png {
+                bits_per_value: 8,
+                decimal_scale_factor: 0,
+            },
+            PackingSpec::Png {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+            PackingSpec::Png {
+                bits_per_value: 24,
+                decimal_scale_factor: 0,
+            },
+            PackingSpec::Ccsds {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+                block_size: DEFAULT_CCSDS_BLOCK_SIZE,
+                rsi: DEFAULT_CCSDS_RSI,
+                flags: DEFAULT_CCSDS_FLAGS,
+            },
+            PackingSpec::Complex {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+                spatial_diff_order: 0,
+            },
+        ]);
+        if include_complex_order1 {
+            out.push(PackingSpec::Complex {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+                spatial_diff_order: 1,
+            });
+        }
+        out.push(PackingSpec::Complex {
+            bits_per_value: 16,
+            decimal_scale_factor: 0,
+            spatial_diff_order: 2,
+        });
+        out
+    }
+
     #[test]
     fn simple_ieee_png_and_nan_constant_roundtrip() {
         let mut spec = Grib2EncodeSpec::default();
@@ -605,56 +663,24 @@ mod tests {
             275.5,
         ];
 
-        for packing in [
-            PackingSpec::Simple {
-                bits_per_value: 16,
-                decimal_scale_factor: 0,
-            },
-            PackingSpec::Simple {
-                bits_per_value: 12,
-                decimal_scale_factor: 2,
-            },
-            PackingSpec::Simple {
-                bits_per_value: 24,
-                decimal_scale_factor: 0,
-            },
-            PackingSpec::Ieee { precision: 1 },
-            PackingSpec::Ieee { precision: 2 },
-            PackingSpec::Png {
-                bits_per_value: 8,
-                decimal_scale_factor: 0,
-            },
-            PackingSpec::Png {
-                bits_per_value: 16,
-                decimal_scale_factor: 0,
-            },
-            PackingSpec::Png {
-                bits_per_value: 24,
-                decimal_scale_factor: 0,
-            },
-            PackingSpec::Ccsds {
-                bits_per_value: 16,
-                decimal_scale_factor: 0,
-                block_size: DEFAULT_CCSDS_BLOCK_SIZE,
-                rsi: DEFAULT_CCSDS_RSI,
-                flags: DEFAULT_CCSDS_FLAGS,
-            },
-            PackingSpec::Complex {
-                bits_per_value: 16,
-                decimal_scale_factor: 0,
-                spatial_diff_order: 0,
-            },
-            PackingSpec::Complex {
-                bits_per_value: 16,
-                decimal_scale_factor: 0,
-                spatial_diff_order: 1,
-            },
-            PackingSpec::Complex {
-                bits_per_value: 16,
-                decimal_scale_factor: 0,
-                spatial_diff_order: 2,
-            },
-        ] {
+        let packings = test_packing_matrix(
+            &[
+                PackingSpec::Simple {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                },
+                PackingSpec::Simple {
+                    bits_per_value: 12,
+                    decimal_scale_factor: 2,
+                },
+                PackingSpec::Simple {
+                    bits_per_value: 24,
+                    decimal_scale_factor: 0,
+                },
+            ],
+            true,
+        );
+        for packing in packings {
             let msg = encode_grib2_message(&vals, &spec, packing).unwrap();
             let (meta, dec, coords) = decode_single_f64(msg);
             assert_eq!(meta.resolved.short_name, "t");
@@ -996,55 +1022,28 @@ mod tests {
         f32_nan[19] = f32::NAN;
         let f64_nan: Vec<f64> = f32_nan.iter().map(|&v| v as f64).collect();
 
-        for packing in [
-            PackingSpec::Simple {
-                bits_per_value: 8,
-                decimal_scale_factor: 0,
-            },
-            PackingSpec::Simple {
-                bits_per_value: 12,
-                decimal_scale_factor: 1,
-            },
-            PackingSpec::Simple {
-                bits_per_value: 16,
-                decimal_scale_factor: 0,
-            },
-            PackingSpec::Simple {
-                bits_per_value: 24,
-                decimal_scale_factor: 2,
-            },
-            PackingSpec::Ieee { precision: 1 },
-            PackingSpec::Ieee { precision: 2 },
-            PackingSpec::Png {
-                bits_per_value: 8,
-                decimal_scale_factor: 0,
-            },
-            PackingSpec::Png {
-                bits_per_value: 16,
-                decimal_scale_factor: 0,
-            },
-            PackingSpec::Png {
-                bits_per_value: 24,
-                decimal_scale_factor: 0,
-            },
-            PackingSpec::Ccsds {
-                bits_per_value: 16,
-                decimal_scale_factor: 0,
-                block_size: DEFAULT_CCSDS_BLOCK_SIZE,
-                rsi: DEFAULT_CCSDS_RSI,
-                flags: DEFAULT_CCSDS_FLAGS,
-            },
-            PackingSpec::Complex {
-                bits_per_value: 16,
-                decimal_scale_factor: 0,
-                spatial_diff_order: 0,
-            },
-            PackingSpec::Complex {
-                bits_per_value: 16,
-                decimal_scale_factor: 0,
-                spatial_diff_order: 2,
-            },
-        ] {
+        let packings = test_packing_matrix(
+            &[
+                PackingSpec::Simple {
+                    bits_per_value: 8,
+                    decimal_scale_factor: 0,
+                },
+                PackingSpec::Simple {
+                    bits_per_value: 12,
+                    decimal_scale_factor: 1,
+                },
+                PackingSpec::Simple {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                },
+                PackingSpec::Simple {
+                    bits_per_value: 24,
+                    decimal_scale_factor: 2,
+                },
+            ],
+            false,
+        );
+        for packing in packings {
             let msg32 = encode_grib2_message(&f32_dense, &spec, packing).unwrap();
             let msg64 = encode_grib2_message(&f64_dense, &spec, packing).unwrap();
             assert_eq!(

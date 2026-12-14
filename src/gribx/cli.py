@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from . import GribIndex, encode_grib1_message, encode_grib2_message
+from ._query_utils import split_top_level_commas as _split_top_level_commas
 from .filter import check_grib, compare_grib, filter_grib, inspect_grib, repack_grib
 
 sys.dont_write_bytecode = True
@@ -92,40 +93,6 @@ def _emit_output(text: str, output_path: str | None = None) -> None:
         _atomic_write_text(output_path, text if text.endswith("\n") else text + "\n")
     else:
         sys.stdout.write(text if text.endswith("\n") else text + "\n")
-
-
-def _split_top_level_commas(raw: str) -> list[str]:
-    parts: list[str] = []
-    buf: list[str] = []
-    quote: str | None = None
-    escape = False
-    for ch in raw:
-        if escape:
-            buf.append(ch)
-            escape = False
-            continue
-        if ch == "\\" and quote is not None:
-            buf.append(ch)
-            escape = True
-            continue
-        if ch in ('"', "'"):
-            if quote is None:
-                quote = ch
-            elif quote == ch:
-                quote = None
-            buf.append(ch)
-            continue
-        if ch == "," and quote is None:
-            piece = "".join(buf).strip()
-            if piece:
-                parts.append(piece)
-            buf.clear()
-            continue
-        buf.append(ch)
-    tail = "".join(buf).strip()
-    if tail:
-        parts.append(tail)
-    return parts
 
 
 def _format_where_literal(val: str, cast: str | None = None) -> str:

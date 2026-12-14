@@ -16,6 +16,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from ._query_utils import split_top_level_commas as _split_top_level_commas
+
 sys.dont_write_bytecode = True
 
 _SCHEMA_VERSION = 1
@@ -278,40 +280,6 @@ _TOKEN_RE = re.compile(
     """,
     re.VERBOSE,
 )
-
-
-def _split_top_level_commas(raw: str) -> list[str]:
-    parts: list[str] = []
-    buf: list[str] = []
-    quote: str | None = None
-    escape = False
-    for ch in raw:
-        if escape:
-            buf.append(ch)
-            escape = False
-            continue
-        if ch == "\\" and quote is not None:
-            buf.append(ch)
-            escape = True
-            continue
-        if ch in ('"', "'"):
-            if quote is None:
-                quote = ch
-            elif quote == ch:
-                quote = None
-            buf.append(ch)
-            continue
-        if ch == "," and quote is None:
-            piece = "".join(buf).strip()
-            if piece:
-                parts.append(piece)
-            buf.clear()
-            continue
-        buf.append(ch)
-    tail = "".join(buf).strip()
-    if tail:
-        parts.append(tail)
-    return parts
 
 
 def _parse_yyyymmdd(val: Any) -> datetime.date:

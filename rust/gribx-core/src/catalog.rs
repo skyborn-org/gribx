@@ -1,8 +1,10 @@
 //! Rayon parallel multi-file GRIB1/GRIB2 metadata + optional [`JumpInfo`] scanner
 //! for opt-in persistent directory catalogs.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
@@ -11,7 +13,7 @@ use gribx_registry::{Registry, StepValue};
 
 use crate::decode::JumpInfo;
 use crate::error::{DecodeError, HeaderError};
-use crate::header::GribFile;
+use crate::header::{GribFile, SharedBytes, SubmessageMeta};
 use crate::range_source::ByteRangeSource;
 
 /// Options controlling [`scan_catalog_files_parallel`].
@@ -229,6 +231,163 @@ pub fn read_file_byte_spans(
     file.read_ranges(spans)
 }
 
+/// Request entry `(path, [(msg_offset, msg_len, sub_index), ...])` for [`open_catalog_sources_parallel`].
+pub type FileSliceRequest = (PathBuf, Vec<(u64, u64, u32)>);
+
+/// Sliced GRIB source opened from byte spans or container entries for catalog-backed queries.
+pub struct CatalogSlicedSource {
+    pub file: GribFile,
+    pub metas: Vec<SubmessageMeta>,
+    pub orig_indices: Vec<usize>,
+    pub mapped_indices: Vec<usize>,
+}
+
+struct OwnedChunkBytes(Vec<u8>);
+
+impl SharedBytes for OwnedChunkBytes {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+fn open_one_sliced_source(
+    path: &Path,
+    requests: &[(u64, u64, u32)],
+    reg: &Registry,
+    prefer_local: bool,
+    read_pv: bool,
+    skip_corrupted: bool,
+) -> Result<CatalogSlicedSource, HeaderError> {
+    let (gf, loc_to_file_idx) = if crate::archive::is_container_path(path) {
+        let gf = GribFile::open_with_options(path, skip_corrupted)?;
+        let mut map: HashMap<(u64, u32), usize> = HashMap::with_capacity(gf.submessages().len());
+        for (file_idx, sub) in gf.submessages().iter().enumerate() {
+            let logical = gf.logical_msg_offset(file_idx) as u64;
+            map.insert((logical, sub.sub_index), file_idx);
+        }
+        (gf, map)
+    } else {
+        let mut unique_spans: Vec<(u64, usize)> = Vec::new();
+        let mut span_seen: HashMap<(u64, usize), usize> = HashMap::new();
+        for &(off, len, _) in requests {
+            let len_usize = usize::try_from(len).map_err(|_| HeaderError::Io {
+                path: path.display().to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "message length exceeds addressable memory",
+                ),
+            })?;
+            let key = (off, len_usize);
+            if !span_seen.contains_key(&key) {
+                span_seen.insert(key, unique_spans.len());
+                unique_spans.push(key);
+            }
+        }
+
+        let raw_chunks =
+            read_file_byte_spans(path, &unique_spans).map_err(|e| HeaderError::Io {
+                path: path.display().to_string(),
+                source: std::io::Error::other(e.to_string()),
+            })?;
+
+        let mut chunk_starts: Vec<u64> = Vec::with_capacity(unique_spans.len());
+        let mut cur_start: u64 = 0;
+        let mut shared_chunks: Vec<Arc<dyn SharedBytes>> = Vec::with_capacity(raw_chunks.len());
+        for chunk in raw_chunks {
+            chunk_starts.push(cur_start);
+            cur_start = cur_start.saturating_add(chunk.len() as u64);
+            shared_chunks.push(Arc::new(OwnedChunkBytes(chunk)));
+        }
+
+        let gf = GribFile::from_chunks_with_options(shared_chunks, skip_corrupted);
+        let mut map: HashMap<(u64, u32), usize> = HashMap::with_capacity(gf.submessages().len());
+        for (file_idx, sub) in gf.submessages().iter().enumerate() {
+            let logical = gf.logical_msg_offset(file_idx) as u64;
+            let chunk_idx = chunk_starts
+                .partition_point(|&start| start <= logical)
+                .saturating_sub(1);
+            let orig_offset = unique_spans[chunk_idx].0;
+            map.insert((orig_offset, sub.sub_index), file_idx);
+        }
+        (gf, map)
+    };
+
+    let mut all_metas = gf.resolve_all_meta(reg, prefer_local, read_pv);
+
+    let mut kept_file_indices: Vec<usize> = Vec::with_capacity(requests.len());
+    let mut kept_metas: Vec<SubmessageMeta> = Vec::with_capacity(requests.len());
+    let mut file_idx_to_local: HashMap<usize, usize> = HashMap::with_capacity(requests.len());
+    let mut mapped_indices: Vec<usize> = Vec::with_capacity(requests.len());
+
+    for &(off, _len, sub_idx) in requests {
+        let Some(&file_idx) = loc_to_file_idx.get(&(off, sub_idx)) else {
+            return Err(HeaderError::Io {
+                path: path.display().to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "catalog entry (offset={off}, sub_index={sub_idx}) not found in file; catalog may be stale"
+                    ),
+                ),
+            });
+        };
+        let local_idx = if let Some(&existing) = file_idx_to_local.get(&file_idx) {
+            existing
+        } else {
+            let next = kept_file_indices.len();
+            file_idx_to_local.insert(file_idx, next);
+            kept_file_indices.push(file_idx);
+            kept_metas.push(all_metas[file_idx].clone());
+            next
+        };
+        mapped_indices.push(local_idx);
+    }
+    all_metas.clear();
+
+    Ok(CatalogSlicedSource {
+        file: gf,
+        metas: kept_metas,
+        orig_indices: kept_file_indices,
+        mapped_indices,
+    })
+}
+
+/// Open only matched `(msg_offset, msg_len, sub_index)` byte spans across matched files in
+/// parallel using positioned `pread` (never touching unrelated files or unrelated messages),
+/// honoring the active scoped Rayon thread cap.
+pub fn open_catalog_sources_parallel(
+    file_requests: &[FileSliceRequest],
+    reg: &Registry,
+    prefer_local: bool,
+    read_pv: bool,
+    skip_corrupted: bool,
+) -> Result<Vec<CatalogSlicedSource>, HeaderError> {
+    if file_requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    if file_requests.len() == 1 {
+        let (path, reqs) = &file_requests[0];
+        return Ok(vec![open_one_sliced_source(
+            path,
+            reqs,
+            reg,
+            prefer_local,
+            read_pv,
+            skip_corrupted,
+        )?]);
+    }
+    let thread_cap = crate::planner::scoped_thread_cap().map(|c| c.min(file_requests.len().max(1)));
+    crate::planner::run_with_thread_cap(thread_cap, || {
+        file_requests
+            .par_iter()
+            .map(|(path, reqs)| {
+                open_one_sliced_source(path, reqs, reg, prefer_local, read_pv, skip_corrupted)
+            })
+            .collect()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,6 +508,36 @@ mod tests {
 
         let spans = read_file_byte_spans(&file_a, &[(0, msg_a.len())]).unwrap();
         assert_eq!(spans[0], msg_a);
+
+        // Exercise open_catalog_sources_parallel on the same files
+        let reqs: Vec<FileSliceRequest> = vec![
+            (
+                file_a.clone(),
+                vec![(sa.entries[0].msg_offset, sa.entries[0].msg_len, 0)],
+            ),
+            (
+                file_b.clone(),
+                vec![(sb.entries[0].msg_offset, sb.entries[0].msg_len, 0)],
+            ),
+        ];
+        let opened = open_catalog_sources_parallel(&reqs, reg, false, false, false).unwrap();
+        assert_eq!(opened.len(), 2);
+        assert_eq!(opened[0].metas.len(), 1);
+        assert_eq!(opened[0].metas[0].resolved.short_name, "t");
+        assert_eq!(opened[0].mapped_indices, vec![0]);
+        assert_eq!(opened[1].metas[0].resolved.short_name, "u");
+
+        let resolved_files = crate::header::open_and_resolve_files_parallel(
+            &[file_a, file_b],
+            reg,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved_files.len(), 2);
+        assert_eq!(resolved_files[0].1[0].resolved.short_name, "t");
+        assert_eq!(resolved_files[1].1[0].resolved.short_name, "u");
 
         let _ = fs::remove_dir_all(&dir);
     }

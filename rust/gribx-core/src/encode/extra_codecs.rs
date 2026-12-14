@@ -4,33 +4,12 @@
 //! - Template `5.61` (`grid_simple_log_preprocessing`)
 //! - Template `5.200` (`grid_run_length`)
 
+use crate::encode::common::{
+    append_nan_section6, compute_scale_params_from_minmax, estimate_laplacian_operator,
+    quantize_nonneg, ScaleParams,
+};
 use crate::encode::packing::{encode_signed2, encode_signed4, DirectBitWriter, InputValues};
 use crate::error::EncodeError;
-
-#[derive(Debug, Clone, Copy)]
-struct ScaleParams {
-    ref_f32: f32,
-    bin_scale: i16,
-    dec_scale: i16,
-    bpv: u8,
-    is_constant: bool,
-}
-
-#[inline]
-fn f32_step_down(x: f32) -> f32 {
-    if x.is_nan() || x == f32::NEG_INFINITY {
-        return x;
-    }
-    if x == 0.0 {
-        return -f32::from_bits(1);
-    }
-    let bits = x.to_bits();
-    if x > 0.0 {
-        f32::from_bits(bits - 1)
-    } else {
-        f32::from_bits(bits + 1)
-    }
-}
 
 #[inline]
 fn f32_step_up(x: f32) -> f32 {
@@ -45,17 +24,6 @@ fn f32_step_up(x: f32) -> f32 {
         f32::from_bits(bits + 1)
     } else {
         f32::from_bits(bits - 1)
-    }
-}
-
-#[inline(always)]
-fn quantize_nonneg(c: f64, max_int_f: f64, max_int: u64) -> u64 {
-    if c <= 0.0 {
-        0
-    } else if c >= max_int_f {
-        max_int
-    } else {
-        (c + 0.5) as u64
     }
 }
 
@@ -100,106 +68,6 @@ fn input_to_f64_vec(values: InputValues<'_>, allow_nan: bool) -> Result<Vec<f64>
         }
     }
     Ok(out)
-}
-
-fn compute_scale_params_from_minmax(
-    n_coded: usize,
-    min_raw: f64,
-    max_raw: f64,
-    requested_bpv: u8,
-    requested_dec_scale: i16,
-) -> Result<ScaleParams, EncodeError> {
-    if requested_bpv > 24 {
-        return Err(EncodeError::UnsupportedPacking {
-            msg: format!("bits_per_value={requested_bpv} exceeds max 24"),
-        });
-    }
-    if n_coded == 0 {
-        return Ok(ScaleParams {
-            ref_f32: 0.0,
-            bin_scale: 0,
-            dec_scale: 0,
-            bpv: 0,
-            is_constant: true,
-        });
-    }
-    if requested_bpv == 0 || min_raw == max_raw {
-        let mut ref_f32 = min_raw as f32;
-        if !ref_f32.is_finite() {
-            return Err(EncodeError::InvalidParameter {
-                msg: format!("constant value {min_raw} overflows IEEE f32 referenceValue"),
-            });
-        }
-        if ref_f32 == 0.0 && ref_f32.is_sign_negative() {
-            ref_f32 = 0.0;
-        }
-        return Ok(ScaleParams {
-            ref_f32,
-            bin_scale: 0,
-            dec_scale: 0,
-            bpv: 0,
-            is_constant: true,
-        });
-    }
-
-    let d_factor = 10.0_f64.powi(requested_dec_scale as i32);
-    let min_scaled = min_raw * d_factor;
-    let max_scaled = max_raw * d_factor;
-    if !min_scaled.is_finite() || !max_scaled.is_finite() {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!(
-                "scaled range [{min_scaled}, {max_scaled}] overflows with decimal_scale_factor={requested_dec_scale}"
-            ),
-        });
-    }
-
-    let mut ref_f32 = min_scaled as f32;
-    if !ref_f32.is_finite() {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("scaled minimum {min_scaled} overflows IEEE f32 referenceValue"),
-        });
-    }
-    if (ref_f32 as f64) > min_scaled {
-        ref_f32 = f32_step_down(ref_f32);
-    }
-    if ref_f32 == 0.0 && min_scaled >= 0.0 {
-        ref_f32 = 0.0;
-    }
-
-    let ref_f64 = ref_f32 as f64;
-    let range = max_scaled - ref_f64;
-    if range <= 0.0 {
-        return Ok(ScaleParams {
-            ref_f32: min_raw as f32,
-            bin_scale: 0,
-            dec_scale: 0,
-            bpv: 0,
-            is_constant: true,
-        });
-    }
-
-    let max_int = ((1u64 << requested_bpv) - 1) as f64;
-    let ratio = range / max_int;
-    let mut e = ratio.log2().ceil() as i32;
-    while e > -32767 && (range * 2.0_f64.powi(-(e - 1))).round() <= max_int {
-        e -= 1;
-    }
-    while e < 32767 && (range * 2.0_f64.powi(-e)).round() > max_int {
-        e += 1;
-    }
-    if !(-32767..=32767).contains(&e) {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("computed binary scale factor {e} out of WMO signed2 range"),
-        });
-    }
-
-    Ok(ScaleParams {
-        ref_f32,
-        bin_scale: e as i16,
-        dec_scale: requested_dec_scale,
-        bpv: requested_bpv,
-        is_constant: false,
-    })
 }
 
 fn pack_simple_values_into(dst: &mut Vec<u8>, values: &[f64], sp: &ScaleParams) {
@@ -290,37 +158,6 @@ fn pack_simple_values_into(dst: &mut Vec<u8>, values: &[f64], sp: &ScaleParams) 
     }
 }
 
-fn append_nan_section6(out: &mut Vec<u8>, values: InputValues<'_>, has_nan: bool) {
-    if !has_nan {
-        out.extend_from_slice(&[0, 0, 0, 6, 6, 255]);
-        return;
-    }
-    let bmp_bytes = values.len().div_ceil(8);
-    let sec_len = 6 + bmp_bytes;
-    let start = out.len();
-    out.resize(start + sec_len, 0);
-    let sec6 = &mut out[start..start + sec_len];
-    sec6[0..4].copy_from_slice(&(sec_len as u32).to_be_bytes());
-    sec6[4] = 6;
-    sec6[5] = 0;
-    match values {
-        InputValues::F32(sl) => {
-            for (i, &v) in sl.iter().enumerate() {
-                if !v.is_nan() {
-                    sec6[6 + (i >> 3)] |= 1u8 << (7 - (i & 7));
-                }
-            }
-        }
-        InputValues::F64(sl) => {
-            for (i, &v) in sl.iter().enumerate() {
-                if !v.is_nan() {
-                    sec6[6 + (i >> 3)] |= 1u8 << (7 - (i & 7));
-                }
-            }
-        }
-    }
-}
-
 /// Encode GRIB2 Sections 5, 6, and 7 using Template `5.50` (`spectral_simple`).
 ///
 /// Section 5 (`24` bytes):
@@ -357,7 +194,14 @@ pub fn append_spectral_simple_sections_5_6_7<'a>(
 
     let tail = &vals[1..];
     let sp = if tail.is_empty() {
-        compute_scale_params_from_minmax(0, 0.0, 0.0, bits_per_value, decimal_scale_factor)?
+        compute_scale_params_from_minmax(
+            0,
+            0.0,
+            0.0,
+            bits_per_value,
+            decimal_scale_factor,
+            Some(24),
+        )?
     } else {
         let mut min_v = f64::INFINITY;
         let mut max_v = f64::NEG_INFINITY;
@@ -375,6 +219,7 @@ pub fn append_spectral_simple_sections_5_6_7<'a>(
             max_v,
             bits_per_value,
             decimal_scale_factor,
+            Some(24),
         )?
     };
 
@@ -408,57 +253,6 @@ pub fn append_spectral_simple_sections_5_6_7<'a>(
     out.push(7);
     pack_simple_values_into(out, tail, &sp);
     Ok(())
-}
-
-fn estimate_laplacian_operator(vals: &[f64], pen_j: usize, sub_k: usize) -> f64 {
-    let mut sum_x = 0.0_f64;
-    let mut sum_y = 0.0_f64;
-    let mut sum_xx = 0.0_f64;
-    let mut sum_xy = 0.0_f64;
-    let mut count = 0usize;
-
-    let mut maxv = pen_j + 1;
-    let mut mmax = 0usize;
-    let mut sub_k_rem = sub_k as isize;
-    let mut idx = 0usize;
-
-    while maxv > 0 {
-        let mut hcount = 0usize;
-        if sub_k_rem >= 0 {
-            let hc = (sub_k_rem as usize) + 1;
-            idx += 2 * hc;
-            hcount = hc;
-            sub_k_rem -= 1;
-        }
-        for n in (mmax + hcount)..=pen_j {
-            let re = vals[idx];
-            let im = if mmax == 0 { 0.0 } else { vals[idx + 1] };
-            idx += 2;
-            let amp = re.abs().max(im.abs());
-            if amp > 0.0 && n > 0 {
-                let x = ((n * (n + 1)) as f64).ln();
-                let y = amp.ln();
-                sum_x += x;
-                sum_y += y;
-                sum_xx += x * x;
-                sum_xy += x * y;
-                count += 1;
-            }
-        }
-        maxv -= 1;
-        mmax += 1;
-    }
-
-    if count < 2 {
-        return 0.0;
-    }
-    let nf = count as f64;
-    let denom = nf * sum_xx - sum_x * sum_x;
-    if denom.abs() < 1e-12 {
-        return 0.0;
-    }
-    let slope = (nf * sum_xy - sum_x * sum_y) / denom;
-    (-slope).clamp(-5.0, 5.0)
 }
 
 /// Encode GRIB2 Sections 5, 6, and 7 using Template `5.51` (`spectral_complex`).
@@ -639,6 +433,7 @@ pub fn append_spectral_complex_sections_5_6_7<'a>(
         max_v,
         bits_per_value,
         decimal_scale_factor,
+        Some(24),
     )?;
 
     let packed_byte_len = if sp.is_constant || sp.bpv == 0 {
@@ -960,6 +755,7 @@ pub fn append_log_simple_sections_5_6_7<'a>(
         max_log,
         bits_per_value,
         decimal_scale_factor,
+        Some(24),
     )?;
 
     let payload_len = if sp.is_constant || sp.bpv == 0 || n_coded == 0 {
@@ -1257,8 +1053,6 @@ pub fn append_run_length_sections_5_6_7<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use std::process::{Command, Stdio};
 
     use crate::bitstream::{signed2, signed4, u16_be, OutputSlice};
     use crate::decode::extra_codecs::{
@@ -1292,36 +1086,7 @@ mod tests {
     }
 
     fn run_eccodes_python(script: &str, stdin_bytes: &[u8]) -> Option<Vec<u8>> {
-        let mut child = Command::new("python3")
-            .arg("-B")
-            .arg("-c")
-            .arg(script)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .ok()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(stdin_bytes).ok()?;
-        }
-        let output = child.wait_with_output().ok()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("No module named 'eccodes'")
-                || (stderr.contains("eccodes") && stderr.contains("ModuleNotFoundError"))
-                || stderr.contains("Unable to load ecCodes")
-                || stderr.contains("Cannot find the ecCodes library")
-            {
-                return None;
-            }
-            panic!(
-                "ecCodes Python cross-check failed:\nstdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&output.stdout),
-                stderr
-            );
-        }
-        Some(output.stdout)
+        crate::test_support::run_eccodes_python(script, stdin_bytes)
     }
 
     fn parse_f64_lines(stdout: &[u8]) -> Vec<f64> {

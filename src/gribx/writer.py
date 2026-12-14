@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover
     _write_grib_from_template_file = None  # type: ignore[assignment]
 
 
-def _xr():
+def _import_xarray():
     import xarray as xr
 
     return xr
@@ -757,7 +757,7 @@ def _normalize_mode(mode: str) -> str:
 
 
 def _as_dataset(dataset: xr.Dataset | xr.DataArray) -> xr.Dataset:
-    xr = _xr()
+    xr = _import_xarray()
     if isinstance(dataset, xr.Dataset):
         return dataset
     if isinstance(dataset, xr.DataArray):
@@ -2397,7 +2397,7 @@ class GribWriter:
     ) -> int:
         """Encode and stream an ``xarray.DataArray`` using zero-copy ``PyReadonlyArray`` borrowing."""
         self._ensure_open()
-        xr = _xr()
+        xr = _import_xarray()
         if not isinstance(da, xr.DataArray):
             raise TypeError(f"write_array expected xarray.DataArray, got {type(da).__name__}")
 

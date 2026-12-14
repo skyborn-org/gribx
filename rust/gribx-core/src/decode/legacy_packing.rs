@@ -520,42 +520,8 @@ pub(crate) fn decode_grib2_second_order_inner(
                 n += gl;
             }
         }
-        for i in 0..order_of_spd {
-            if i < ints.len() {
-                ints[i] = spd_vals[i] as i64;
-            }
-        }
-        let bias64 = bias as i64;
-        match order_of_spd {
-            1 if ints.len() > 1 => {
-                let mut y = ints[0];
-                for slot in ints.iter_mut().skip(1) {
-                    y = y.wrapping_add(*slot).wrapping_add(bias64);
-                    *slot = y;
-                }
-            }
-            2 if ints.len() > 2 => {
-                let mut y = ints[1].wrapping_sub(ints[0]);
-                let mut z = ints[1];
-                for slot in ints.iter_mut().skip(2) {
-                    y = y.wrapping_add(*slot).wrapping_add(bias64);
-                    z = z.wrapping_add(y);
-                    *slot = z;
-                }
-            }
-            3 if ints.len() > 3 => {
-                let mut y = ints[2].wrapping_sub(ints[1]);
-                let mut z = y.wrapping_sub(ints[1].wrapping_sub(ints[0]));
-                let mut w = ints[2];
-                for slot in ints.iter_mut().skip(3) {
-                    z = z.wrapping_add(*slot).wrapping_add(bias64);
-                    y = y.wrapping_add(z);
-                    w = w.wrapping_add(y);
-                    *slot = w;
-                }
-            }
-            _ => {}
-        }
+        let spd64 = [spd_vals[0] as i64, spd_vals[1] as i64, spd_vals[2] as i64];
+        reconstruct_spd(&mut ints, &spd64, order_of_spd, bias as i64);
         apply_scaled_i64_with_bitmap(
             &ints,
             s,
@@ -584,41 +550,7 @@ pub(crate) fn decode_grib2_second_order_inner(
                 n += gl;
             }
         }
-        for i in 0..order_of_spd {
-            if i < ints.len() {
-                ints[i] = spd_vals[i];
-            }
-        }
-        match order_of_spd {
-            1 if ints.len() > 1 => {
-                let mut y = ints[0];
-                for slot in ints.iter_mut().skip(1) {
-                    y = y.wrapping_add(*slot).wrapping_add(bias);
-                    *slot = y;
-                }
-            }
-            2 if ints.len() > 2 => {
-                let mut y = ints[1].wrapping_sub(ints[0]);
-                let mut z = ints[1];
-                for slot in ints.iter_mut().skip(2) {
-                    y = y.wrapping_add(*slot).wrapping_add(bias);
-                    z = z.wrapping_add(y);
-                    *slot = z;
-                }
-            }
-            3 if ints.len() > 3 => {
-                let mut y = ints[2].wrapping_sub(ints[1]);
-                let mut z = y.wrapping_sub(ints[1].wrapping_sub(ints[0]));
-                let mut w = ints[2];
-                for slot in ints.iter_mut().skip(3) {
-                    z = z.wrapping_add(*slot).wrapping_add(bias);
-                    y = y.wrapping_add(z);
-                    w = w.wrapping_add(y);
-                    *slot = w;
-                }
-            }
-            _ => {}
-        }
+        reconstruct_spd(&mut ints, &spd_vals, order_of_spd, bias);
         apply_scaled_i128_with_bitmap(
             &ints,
             s,
@@ -636,6 +568,77 @@ pub(crate) fn decode_grib2_second_order_inner(
         apply_boustrophedonic_in_place(out, grid);
     }
     Ok(boustrophedonic)
+}
+
+pub(crate) trait SpdInt: Copy {
+    fn wrapping_add(self, rhs: Self) -> Self;
+    fn wrapping_sub(self, rhs: Self) -> Self;
+}
+
+impl SpdInt for i64 {
+    #[inline(always)]
+    fn wrapping_add(self, rhs: Self) -> Self {
+        self.wrapping_add(rhs)
+    }
+
+    #[inline(always)]
+    fn wrapping_sub(self, rhs: Self) -> Self {
+        self.wrapping_sub(rhs)
+    }
+}
+
+impl SpdInt for i128 {
+    #[inline(always)]
+    fn wrapping_add(self, rhs: Self) -> Self {
+        self.wrapping_add(rhs)
+    }
+
+    #[inline(always)]
+    fn wrapping_sub(self, rhs: Self) -> Self {
+        self.wrapping_sub(rhs)
+    }
+}
+
+/// Reconstruct GRIB1/GRIB2 spatial-differenced (`order_of_spd` 1..=3) integers in-place.
+pub(crate) fn reconstruct_spd<T: SpdInt>(
+    ints: &mut [T],
+    spd_vals: &[T],
+    order_of_spd: usize,
+    bias: T,
+) {
+    for (dst, &sv) in ints.iter_mut().zip(spd_vals.iter().take(order_of_spd)) {
+        *dst = sv;
+    }
+    match order_of_spd {
+        1 if ints.len() > 1 => {
+            let mut y = ints[0];
+            for slot in ints.iter_mut().skip(1) {
+                y = y.wrapping_add(*slot).wrapping_add(bias);
+                *slot = y;
+            }
+        }
+        2 if ints.len() > 2 => {
+            let mut y = ints[1].wrapping_sub(ints[0]);
+            let mut z = ints[1];
+            for slot in ints.iter_mut().skip(2) {
+                y = y.wrapping_add(*slot).wrapping_add(bias);
+                z = z.wrapping_add(y);
+                *slot = z;
+            }
+        }
+        3 if ints.len() > 3 => {
+            let mut y = ints[2].wrapping_sub(ints[1]);
+            let mut z = y.wrapping_sub(ints[1].wrapping_sub(ints[0]));
+            let mut w = ints[2];
+            for slot in ints.iter_mut().skip(3) {
+                z = z.wrapping_add(*slot).wrapping_add(bias);
+                y = y.wrapping_add(z);
+                w = w.wrapping_add(y);
+                *slot = w;
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

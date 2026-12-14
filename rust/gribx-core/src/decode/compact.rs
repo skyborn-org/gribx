@@ -16,7 +16,7 @@ use crate::decode::extra_codecs::{decode_grib1_matrix, decode_grib2_log_simple};
 use crate::decode::grib1::{decode_grib1_second_order_to_ints, decode_ieee_slice};
 use crate::decode::grib2::{decode_grib2_complex_to_ints, ComplexInts};
 use crate::decode::jump::{
-    build_jump_plan, decode_complex_raw_sample, expand_logical_ranges, scale_i64_sample,
+    build_jump_plan, expand_logical_ranges, for_each_complex_range_sample, scale_i64_sample,
     submessage_bitmap, unpack_ieee_ranges, unpack_simple_ranges, validate_ranges, BitmapJumpIndex,
     ComplexGroupIndex, JumpPlan, RangeSpec,
 };
@@ -496,9 +496,38 @@ fn compact_from_dense_nan(dense: CompactValues, n_points: usize) -> CompactDecod
     }
 }
 
+trait ComplexIntSample: Copy {
+    fn is_sentinel(self) -> bool;
+    fn to_f64(self) -> f64;
+}
+
+impl ComplexIntSample for i64 {
+    #[inline(always)]
+    fn is_sentinel(self) -> bool {
+        self == i64::MAX
+    }
+
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+}
+
+impl ComplexIntSample for i128 {
+    #[inline(always)]
+    fn is_sentinel(self) -> bool {
+        self == i128::MIN
+    }
+
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn compact_complex_i64(
-    ints: &[i64],
+fn compact_complex_ints<T: ComplexIntSample>(
+    ints: &[T],
     bin_scale: f64,
     ref_val: f64,
     dec_scale: f64,
@@ -541,11 +570,11 @@ fn compact_complex_i64(
         }
         let xv = ints[ci];
         ci += 1;
-        if check_sentinel && xv == i64::MAX {
+        if check_sentinel && xv.is_sentinel() {
             continue;
         }
         set_bit_lsb(&mut validity, i);
-        values.push_f64(scale_f64(xv as f64, ref_val, bin_scale, dec_scale));
+        values.push_f64(scale_f64(xv.to_f64(), ref_val, bin_scale, dec_scale));
     }
 
     let n_valid = values.len();
@@ -563,6 +592,29 @@ fn compact_complex_i64(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn compact_complex_i64(
+    ints: &[i64],
+    bin_scale: f64,
+    ref_val: f64,
+    dec_scale: f64,
+    check_sentinel: bool,
+    bitmap: Option<BitmapRef<'_>>,
+    n_points: usize,
+    dtype: CompactDtype,
+) -> Result<CompactDecodeResult, DecodeError> {
+    compact_complex_ints(
+        ints,
+        bin_scale,
+        ref_val,
+        dec_scale,
+        check_sentinel,
+        bitmap,
+        n_points,
+        dtype,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compact_complex_i128(
     ints: &[i128],
     bin_scale: f64,
@@ -573,59 +625,71 @@ fn compact_complex_i128(
     n_points: usize,
     dtype: CompactDtype,
 ) -> Result<CompactDecodeResult, DecodeError> {
-    if let Some(bmp) = bitmap {
-        let need_bytes = n_points.div_ceil(8);
-        if bmp.bytes.len() < need_bytes {
-            return Err(DecodeError::Truncated {
-                offset: bmp.bytes.len(),
-                msg: "bitmap shorter than numberOfPoints",
-            });
-        }
-    } else if ints.len() < n_points {
-        return Err(DecodeError::InvalidData {
-            msg: format!(
-                "coded value count {} smaller than numberOfPoints {}",
-                ints.len(),
-                n_points
-            ),
-        });
-    }
+    compact_complex_ints(
+        ints,
+        bin_scale,
+        ref_val,
+        dec_scale,
+        check_sentinel,
+        bitmap,
+        n_points,
+        dtype,
+    )
+}
 
-    let mut values = CompactValues::with_capacity(dtype, ints.len().min(n_points));
-    let mut validity = vec![0u8; n_points.div_ceil(8)];
-    let mut ci = 0usize;
-
-    for i in 0..n_points {
-        let bmp_ok = bitmap.is_none_or(|b| b.is_valid(i));
-        if !bmp_ok {
-            continue;
-        }
-        if ci >= ints.len() {
-            return Err(DecodeError::InvalidData {
-                msg: "coded values exhausted before bitmap finished".to_string(),
-            });
-        }
-        let xv = ints[ci];
-        ci += 1;
-        if check_sentinel && xv == i128::MIN {
-            continue;
-        }
-        set_bit_lsb(&mut validity, i);
-        values.push_f64(scale_f64(xv as f64, ref_val, bin_scale, dec_scale));
-    }
-
-    let n_valid = values.len();
-    let validity_bitmap = if n_valid == n_points {
-        None
-    } else {
-        Some(validity)
+fn precheck_compact_bitmap(
+    data: &[u8],
+    sub: &SubmessageRef,
+    grid: &GridInfo,
+    opts: DecodeOptions,
+    dtype: CompactDtype,
+    bitmap: Option<BitmapRef<'_>>,
+) -> Result<(Option<(Vec<u8>, usize)>, Option<CompactDecodeResult>), DecodeError> {
+    let n_points = grid.number_of_points;
+    let Some(bmp) = bitmap else {
+        let mut values = CompactValues::with_len_zeroed(dtype, n_points);
+        let mut os = values.as_output_slice();
+        decode_submessage(data, sub, grid, opts, &mut os)?;
+        return Ok((
+            None,
+            Some(CompactDecodeResult {
+                values,
+                validity_bitmap: None,
+                n_total: n_points,
+                n_valid: n_points,
+            }),
+        ));
     };
-    Ok(CompactDecodeResult {
-        values,
-        validity_bitmap,
-        n_total: n_points,
-        n_valid,
-    })
+
+    let (lsb_bmp, n_valid) = msb_bitmap_to_lsb(bmp.bytes, n_points)?;
+    if n_valid == 0 {
+        let validity_bitmap = if n_points == 0 { None } else { Some(lsb_bmp) };
+        return Ok((
+            None,
+            Some(CompactDecodeResult {
+                values: CompactValues::empty(dtype),
+                validity_bitmap,
+                n_total: n_points,
+                n_valid: 0,
+            }),
+        ));
+    }
+    if n_valid == n_points {
+        let mut values = CompactValues::with_len_zeroed(dtype, n_points);
+        let mut os = values.as_output_slice();
+        decode_submessage(data, sub, grid, opts, &mut os)?;
+        return Ok((
+            None,
+            Some(CompactDecodeResult {
+                values,
+                validity_bitmap: None,
+                n_total: n_points,
+                n_valid: n_points,
+            }),
+        ));
+    }
+
+    Ok((Some((lsb_bmp, n_valid)), None))
 }
 
 fn has_embedded_missing_or_secondary_bmp(data: &[u8], sub: &SubmessageRef) -> Option<bool> {
@@ -759,39 +823,12 @@ fn decode_grib1_compact(
     }
 
     let bitmap = grib1_bitmap(sec3, sub.msg_offset, sub.msg_len, sub.sub_index)?;
-    let Some(bmp) = bitmap else {
-        let mut values = CompactValues::with_len_zeroed(dtype, n_points);
-        let mut os = values.as_output_slice();
-        decode_submessage(data, sub, grid, opts, &mut os)?;
-        return Ok(CompactDecodeResult {
-            values,
-            validity_bitmap: None,
-            n_total: n_points,
-            n_valid: n_points,
-        });
-    };
-
-    let (mut lsb_bmp, n_valid) = msb_bitmap_to_lsb(bmp.bytes, n_points)?;
-    if n_valid == 0 {
-        let validity_bitmap = if n_points == 0 { None } else { Some(lsb_bmp) };
-        return Ok(CompactDecodeResult {
-            values: CompactValues::empty(dtype),
-            validity_bitmap,
-            n_total: n_points,
-            n_valid: 0,
-        });
+    let (partial, done) = precheck_compact_bitmap(data, sub, grid, opts, dtype, bitmap)?;
+    if let Some(res) = done {
+        return Ok(res);
     }
-    if n_valid == n_points {
-        let mut values = CompactValues::with_len_zeroed(dtype, n_points);
-        let mut os = values.as_output_slice();
-        decode_submessage(data, sub, grid, opts, &mut os)?;
-        return Ok(CompactDecodeResult {
-            values,
-            validity_bitmap: None,
-            n_total: n_points,
-            n_valid: n_points,
-        });
-    }
+    let bmp = bitmap.expect("partial implies Some(bmp)");
+    let (mut lsb_bmp, n_valid) = partial.expect("partial implies Some");
 
     let mut values = CompactValues::with_len_zeroed(dtype, n_valid);
     if !sh && !complex {
@@ -1094,39 +1131,11 @@ fn decode_grib2_compact(
         return Ok(compact_from_dense_nan(dense, n_points));
     }
 
-    let Some(bmp) = bitmap else {
-        let mut values = CompactValues::with_len_zeroed(dtype, n_points);
-        let mut os = values.as_output_slice();
-        decode_submessage(data, sub, grid, opts, &mut os)?;
-        return Ok(CompactDecodeResult {
-            values,
-            validity_bitmap: None,
-            n_total: n_points,
-            n_valid: n_points,
-        });
-    };
-
-    let (mut lsb_bmp, n_valid) = msb_bitmap_to_lsb(bmp.bytes, n_points)?;
-    if n_valid == 0 {
-        let validity_bitmap = if n_points == 0 { None } else { Some(lsb_bmp) };
-        return Ok(CompactDecodeResult {
-            values: CompactValues::empty(dtype),
-            validity_bitmap,
-            n_total: n_points,
-            n_valid: 0,
-        });
+    let (partial, done) = precheck_compact_bitmap(data, sub, grid, opts, dtype, bitmap)?;
+    if let Some(res) = done {
+        return Ok(res);
     }
-    if n_valid == n_points {
-        let mut values = CompactValues::with_len_zeroed(dtype, n_points);
-        let mut os = values.as_output_slice();
-        decode_submessage(data, sub, grid, opts, &mut os)?;
-        return Ok(CompactDecodeResult {
-            values,
-            validity_bitmap: None,
-            n_total: n_points,
-            n_valid: n_points,
-        });
-    }
+    let (mut lsb_bmp, n_valid) = partial.expect("partial implies Some");
 
     let mut values = CompactValues::with_len_zeroed(dtype, n_valid);
     let mut boustro = false;
@@ -1394,7 +1403,6 @@ fn decode_complex_ranges_compact(
             if req.len == 0 {
                 continue;
             }
-            let req_end = req.start + req.len;
             if req.start >= total_coded {
                 // Missing-mgmt != 0 with 0 raw coded values still produces valid ref_val in decode_complex_ranges
                 let v =
@@ -1407,59 +1415,17 @@ fn decode_complex_ranges_compact(
                 continue;
             }
 
-            let mut g = idx
-                .group_starts
-                .partition_point(|&s| s <= req.start)
-                .saturating_sub(1);
-            let mut written = 0usize;
-
-            while g < idx.ngroups && idx.group_starts[g] < req_end {
-                let gs = idx.group_starts[g];
-                let ge = idx.group_starts[g + 1];
-                let ov_start = gs.max(req.start);
-                let ov_end = ge.min(req_end);
-                if ov_start < ov_end {
-                    let gw = idx.group_widths[g] as usize;
-                    let gref = idx.group_refs[g];
-                    let cnt = ov_end - ov_start;
-                    let mut val_bit_pos = idx.group_bit_offsets[g] + (ov_start - gs) * gw;
-                    if gw > 64 {
-                        return Err(DecodeError::InvalidData {
-                            msg: format!("bit width {gw} exceeds 64"),
-                        });
-                    }
-                    if val_bit_pos + cnt * gw > buf_vals.len() * 8 {
-                        return Err(DecodeError::Truncated {
-                            offset: val_bit_pos / 8,
-                            msg: "unexpected EOF in bit stream",
-                        });
-                    }
-                    let base_out = out_idx + (ov_start - req.start);
-                    for k in 0..cnt {
-                        let raw = if gw == 0 {
-                            0
-                        } else {
-                            let v =
-                                crate::bitstream::read_bits_unchecked(buf_vals, val_bit_pos, gw);
-                            val_bit_pos += gw;
-                            v
-                        };
-                        let xv =
-                            decode_complex_raw_sample(raw, gref, idx.bpv, gw, idx.missing_mgmt);
-                        if xv != i64::MAX {
-                            set_bit_lsb(&mut validity, base_out + k);
-                            values.push_f64(scale_f64(
-                                xv as f64,
-                                idx.ref_val,
-                                idx.bin_scale,
-                                idx.dec_scale,
-                            ));
-                        }
-                    }
-                    written += cnt;
+            let mut written = for_each_complex_range_sample(idx, buf_vals, req, |rel, xv| {
+                if xv != i64::MAX {
+                    set_bit_lsb(&mut validity, out_idx + rel);
+                    values.push_f64(scale_f64(
+                        xv as f64,
+                        idx.ref_val,
+                        idx.bin_scale,
+                        idx.dec_scale,
+                    ));
                 }
-                g += 1;
-            }
+            })?;
 
             while written < req.len {
                 let v =

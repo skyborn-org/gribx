@@ -7,6 +7,7 @@ use crate::bitstream::{
     OutputSlice,
 };
 use crate::decode::extra_codecs::decode_grib1_matrix;
+use crate::decode::legacy_packing::reconstruct_spd;
 use crate::decode::scanning::{
     apply_boustrophedonic_in_place, apply_scaled_i64_with_bitmap, grib1_bitmap, unpack_simple_into,
     BitmapRef,
@@ -380,42 +381,7 @@ pub(crate) fn decode_grib1_second_order_to_ints(
             }
         }
 
-        for (i, &sv) in spd_vals.iter().enumerate() {
-            if i < ints.len() {
-                ints[i] = sv;
-            }
-        }
-
-        match order_of_spd {
-            1 if ints.len() > 1 => {
-                let mut y = ints[0];
-                for slot in ints.iter_mut().skip(1) {
-                    y = y.wrapping_add(*slot).wrapping_add(bias);
-                    *slot = y;
-                }
-            }
-            2 if ints.len() > 2 => {
-                let mut y = ints[1].wrapping_sub(ints[0]);
-                let mut z = ints[1];
-                for slot in ints.iter_mut().skip(2) {
-                    y = y.wrapping_add(*slot).wrapping_add(bias);
-                    z = z.wrapping_add(y);
-                    *slot = z;
-                }
-            }
-            3 if ints.len() > 3 => {
-                let mut y = ints[2].wrapping_sub(ints[1]);
-                let mut z = y.wrapping_sub(ints[1].wrapping_sub(ints[0]));
-                let mut w = ints[2];
-                for slot in ints.iter_mut().skip(3) {
-                    z = z.wrapping_add(*slot).wrapping_add(bias);
-                    y = y.wrapping_add(z);
-                    w = w.wrapping_add(y);
-                    *slot = w;
-                }
-            }
-            _ => {}
-        }
+        reconstruct_spd(&mut ints, &spd_vals, order_of_spd, bias);
 
         ints
     } else if secondary_bitmap_present && diff_width {

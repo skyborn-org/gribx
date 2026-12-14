@@ -13,7 +13,7 @@ import os
 import sys
 import threading
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from operator import itemgetter
 from typing import Any
@@ -3325,6 +3325,65 @@ def _nearest_grid_point_indices(
     return best_idx, grid_lats[best_idx], grid_lons[best_idx]
 
 
+def _resolve_grib_index_source(
+    source: Any,
+    *,
+    filter_by_keys: Mapping[str, Any] | None,
+    read_keys_list: list[str],
+    ignore_keys: Iterable[str],
+    time_dims_tuple: tuple[str, ...],
+    extra_coords: dict[str, str] | None,
+    errors: str,
+    prefer_local: bool,
+    definitions_path: Sequence[str] | None,
+    cache_index: bool,
+    index_wrapper: Callable[[GribIndex], Any] | None = None,
+) -> tuple[GribIndex, str, GribFieldIndex]:
+    """Open or reuse a ``GribIndex`` and resolve a filtered ``GribFieldIndex``."""
+    fbk = dict(filter_by_keys or {})
+    is_partial_filtered = False
+    if isinstance(source, GribIndex):
+        grib_index = source
+        source_label = "<GribIndex>"
+    else:
+        source_label = source_display_label(source)
+        grib_index, is_partial_filtered = _open_grib_index_with_status(
+            source,
+            read_keys=read_keys_list,
+            errors=errors,
+            prefer_local=prefer_local,
+            definitions_path=defs_list_or_none(definitions_path),
+            cache_index=cache_index,
+            filter_by_keys=fbk or None,
+        )
+    source_spec = _build_source_spec(
+        source,
+        read_keys=read_keys_list,
+        errors=errors,
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
+        filter_by_keys=fbk if is_partial_filtered else None,
+    )
+
+    ignored = set(ignore_keys)
+    index_keys = [
+        k
+        for k in compute_index_keys(time_dims_tuple, extra_coords, fbk)
+        if k not in ignored
+    ]
+    wrapped_index = index_wrapper(grib_index) if index_wrapper is not None else grib_index
+    filtered = GribFieldIndex.from_grib_index(
+        wrapped_index,
+        source_label,
+        index_keys,
+        filter_by_keys=fbk,
+        source_spec=source_spec,
+    )
+    if not filtered.field_ids_index:
+        raise ValueError(f"no GRIB messages matched filter_by_keys={fbk!r}")
+    return grib_index, source_label, filtered
+
+
 def extract_points(
     source: Any,
     lats: Any,
@@ -3371,47 +3430,19 @@ def extract_points(
     n_pts = int(q_lats.size)
 
     read_keys_list = list(read_keys)
-    fbk = dict(filter_by_keys or {})
     time_dims_tuple = tuple(time_dims)
-    is_partial_filtered = False
-    if isinstance(source, GribIndex):
-        grib_index = source
-        source_label = "<GribIndex>"
-    else:
-        source_label = source_display_label(source)
-        grib_index, is_partial_filtered = _open_grib_index_with_status(
-            source,
-            read_keys=read_keys_list,
-            errors=errors,
-            prefer_local=prefer_local,
-            definitions_path=defs_list_or_none(definitions_path),
-            cache_index=cache_index,
-            filter_by_keys=fbk or None,
-        )
-    source_spec = _build_source_spec(
+    grib_index, _, filtered = _resolve_grib_index_source(
         source,
-        read_keys=read_keys_list,
+        filter_by_keys=filter_by_keys,
+        read_keys_list=read_keys_list,
+        ignore_keys=ignore_keys,
+        time_dims_tuple=time_dims_tuple,
+        extra_coords=extra_coords,
         errors=errors,
         prefer_local=prefer_local,
         definitions_path=definitions_path,
-        filter_by_keys=fbk if is_partial_filtered else None,
+        cache_index=cache_index,
     )
-
-    ignored = set(ignore_keys)
-    index_keys = [
-        k
-        for k in compute_index_keys(time_dims_tuple, extra_coords, fbk)
-        if k not in ignored
-    ]
-    filtered = GribFieldIndex.from_grib_index(
-        grib_index,
-        source_label,
-        index_keys,
-        filter_by_keys=fbk,
-        source_spec=source_spec,
-    )
-    if not filtered.field_ids_index:
-        raise ValueError(f"no GRIB messages matched filter_by_keys={fbk!r}")
     _, variables, attributes, encoding = build_dataset_components(
         filtered,
         errors=errors,

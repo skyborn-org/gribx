@@ -2,6 +2,7 @@
 
 use gribx_registry::time::compute_validity_datetime;
 
+use crate::encode::common::compute_latlon_increments;
 use crate::encode::packing::{encode_signed1, encode_signed4};
 use crate::error::EncodeError;
 use crate::grid::gaussian_latitudes;
@@ -493,45 +494,64 @@ pub fn build_section1(spec: &Grib2EncodeSpec) -> Vec<u8> {
     s1
 }
 
-fn compute_latlon_increments(
+#[allow(clippy::too_many_arguments)]
+fn build_latlon_section3_base(
+    sec_len: usize,
+    gdt: u16,
+    n_pts_u32: u32,
+    spec: &Grib2EncodeSpec,
     ni: u32,
     nj: u32,
-    lat1: f64,
-    lat2: f64,
-    lon1: f64,
-    lon2: f64,
+    lat_first: f64,
+    lat_last: f64,
+    lon_first: f64,
+    lon_last: f64,
     di: Option<f64>,
     dj: Option<f64>,
-    i_neg: bool,
-) -> (f64, f64) {
-    let di_val = if let Some(v) = di {
-        v.abs()
-    } else if ni > 1 {
-        let l1 = lon1.rem_euclid(360.0);
-        let l2 = lon2.rem_euclid(360.0);
-        let span = if i_neg {
-            if l1 > l2 {
-                l1 - l2
-            } else {
-                l1 + 360.0 - l2
-            }
-        } else if l2 > l1 {
-            l2 - l1
-        } else {
-            l2 + 360.0 - l1
-        };
-        span / ((ni - 1) as f64)
-    } else {
-        0.0
-    };
-    let dj_val = if let Some(v) = dj {
-        v.abs()
-    } else if nj > 1 {
-        (lat2 - lat1).abs() / ((nj - 1) as f64)
-    } else {
-        0.0
-    };
-    (di_val, dj_val)
+    i_scans_negatively: bool,
+    j_scans_positively: bool,
+    j_points_are_consecutive: bool,
+    alternative_row_scanning: bool,
+    uv_relative_to_grid: bool,
+) -> Result<Vec<u8>, EncodeError> {
+    let mut s3 = vec![0u8; sec_len];
+    s3[0..4].copy_from_slice(&(sec_len as u32).to_be_bytes());
+    s3[4] = 3;
+    s3[6..10].copy_from_slice(&n_pts_u32.to_be_bytes());
+    s3[12..14].copy_from_slice(&gdt.to_be_bytes());
+    write_earth_shape(&mut s3, spec.shape_of_the_earth, spec.earth_radius_metres)?;
+    let (di_v, dj_v) = compute_latlon_increments(
+        ni,
+        nj,
+        lat_first,
+        lat_last,
+        lon_first,
+        lon_last,
+        di,
+        dj,
+        i_scans_negatively,
+    );
+    let res_flags = 0x30 | (u8::from(uv_relative_to_grid) << 3);
+    let scan = pack_scan_flags(
+        i_scans_negatively,
+        j_scans_positively,
+        j_points_are_consecutive,
+        alternative_row_scanning,
+    );
+    write_latlon_common(
+        &mut s3,
+        ni,
+        nj,
+        lat_first,
+        lon_first,
+        lat_last,
+        lon_last,
+        res_flags,
+        (di_v * 1_000_000.0).round() as u32,
+        (dj_v * 1_000_000.0).round() as u32,
+        scan,
+    )?;
+    Ok(s3)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -587,46 +607,25 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
             j_points_are_consecutive,
             alternative_row_scanning,
             uv_relative_to_grid,
-        } => {
-            let mut s3 = vec![0u8; 72];
-            s3[0..4].copy_from_slice(&72u32.to_be_bytes());
-            s3[4] = 3;
-            s3[6..10].copy_from_slice(&n_pts_u32.to_be_bytes());
-            s3[12..14].copy_from_slice(&0u16.to_be_bytes());
-            write_earth_shape(&mut s3, spec.shape_of_the_earth, spec.earth_radius_metres)?;
-            let (di_v, dj_v) = compute_latlon_increments(
-                *ni,
-                *nj,
-                *lat_first,
-                *lat_last,
-                *lon_first,
-                *lon_last,
-                *di,
-                *dj,
-                *i_scans_negatively,
-            );
-            let res_flags = 0x30 | (u8::from(*uv_relative_to_grid) << 3);
-            let scan = pack_scan_flags(
-                *i_scans_negatively,
-                *j_scans_positively,
-                *j_points_are_consecutive,
-                *alternative_row_scanning,
-            );
-            write_latlon_common(
-                &mut s3,
-                *ni,
-                *nj,
-                *lat_first,
-                *lon_first,
-                *lat_last,
-                *lon_last,
-                res_flags,
-                (di_v * 1_000_000.0).round() as u32,
-                (dj_v * 1_000_000.0).round() as u32,
-                scan,
-            )?;
-            Ok(s3)
-        }
+        } => build_latlon_section3_base(
+            72,
+            0,
+            n_pts_u32,
+            spec,
+            *ni,
+            *nj,
+            *lat_first,
+            *lat_last,
+            *lon_first,
+            *lon_last,
+            *di,
+            *dj,
+            *i_scans_negatively,
+            *j_scans_positively,
+            *j_points_are_consecutive,
+            *alternative_row_scanning,
+            *uv_relative_to_grid,
+        ),
         GridSpec::RotatedLl {
             ni,
             nj,
@@ -645,13 +644,11 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
             alternative_row_scanning,
             uv_relative_to_grid,
         } => {
-            let mut s3 = vec![0u8; 84];
-            s3[0..4].copy_from_slice(&84u32.to_be_bytes());
-            s3[4] = 3;
-            s3[6..10].copy_from_slice(&n_pts_u32.to_be_bytes());
-            s3[12..14].copy_from_slice(&1u16.to_be_bytes());
-            write_earth_shape(&mut s3, spec.shape_of_the_earth, spec.earth_radius_metres)?;
-            let (di_v, dj_v) = compute_latlon_increments(
+            let mut s3 = build_latlon_section3_base(
+                84,
+                1,
+                n_pts_u32,
+                spec,
                 *ni,
                 *nj,
                 *lat_first,
@@ -661,26 +658,10 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
                 *di,
                 *dj,
                 *i_scans_negatively,
-            );
-            let res_flags = 0x30 | (u8::from(*uv_relative_to_grid) << 3);
-            let scan = pack_scan_flags(
-                *i_scans_negatively,
                 *j_scans_positively,
                 *j_points_are_consecutive,
                 *alternative_row_scanning,
-            );
-            write_latlon_common(
-                &mut s3,
-                *ni,
-                *nj,
-                *lat_first,
-                *lon_first,
-                *lat_last,
-                *lon_last,
-                res_flags,
-                (di_v * 1_000_000.0).round() as u32,
-                (dj_v * 1_000_000.0).round() as u32,
-                scan,
+                *uv_relative_to_grid,
             )?;
             s3[72..76].copy_from_slice(&encode_signed4(lat_micro_i64(*lat_south_pole)?)?);
             s3[76..80].copy_from_slice(&lon_micro_u32(*lon_south_pole)?.to_be_bytes());

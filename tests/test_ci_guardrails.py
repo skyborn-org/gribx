@@ -1,0 +1,324 @@
+"""Offline unit tests for tools/check_ci_guardrails.py and tools/fast_verify.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import pathlib
+import sys
+
+import pytest
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _load_tool(name: str, rel_path: str):
+    path = REPO_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+guardrails = _load_tool("check_ci_guardrails", "tools/check_ci_guardrails.py")
+fast_verify = _load_tool("fast_verify", "tools/fast_verify.py")
+
+
+def test_lazy_imports_guard_enforces_optional_and_numpy_boundaries() -> None:
+    assert guardrails.check_lazy_imports_source(
+        "import xarray as xr\n",
+        "src/gribx/catalog.py",
+    )
+    assert guardrails.check_lazy_imports_source(
+        "from dask import array as da\n",
+        "src/gribx/hypercube.py",
+    )
+    assert not guardrails.check_lazy_imports_source(
+        "import xarray as xr\n",
+        "src/gribx/xarray_plugin.py",
+    )
+    assert not guardrails.check_lazy_imports_source(
+        "import xarray as xr\n",
+        "src/gribx/mfdataset.py",
+    )
+    assert not guardrails.check_lazy_imports_source(
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import xarray as xr\n",
+        "src/gribx/remote.py",
+    )
+    assert not guardrails.check_lazy_imports_source(
+        "def f():\n    import xarray as xr\n    return xr\n",
+        "src/gribx/hypercube.py",
+    )
+
+    assert guardrails.check_lazy_imports_source(
+        "import numpy as np\n",
+        "src/gribx/info.py",
+    )
+    assert guardrails.check_lazy_imports_source(
+        "import numpy as np\n",
+        "src/gribx/_query_utils.py",
+    )
+    assert not guardrails.check_lazy_imports_source(
+        "import numpy as np\n",
+        "src/gribx/hypercube.py",
+    )
+
+
+def test_internal_lib_helper_name_guard() -> None:
+    errs = guardrails.check_internal_lib_helper_names_source(
+        "def _to_numpy_array(): pass\ndef _xr_helper(): pass\ndef _build_dask_graph(): pass\n",
+        "src/gribx/sample.py",
+    )
+    assert len(errs) == 3
+
+    clean = guardrails.check_internal_lib_helper_names_source(
+        (
+            "def _import_xarray(): pass\n"
+            "def _loaded_xarray(): pass\n"
+            "def _xarray_types(): pass\n"
+            "def _has_dask_array(): pass\n"
+            "def _as_dask_array(): pass\n"
+            "def _extract_grid_values(): pass\n"
+        ),
+        "src/gribx/sample.py",
+    )
+    assert clean == []
+
+
+def test_privacy_scan_and_ramdisk_exemption(tmp_path: pathlib.Path) -> None:
+    (tmp_path / "src" / "gribx").mkdir(parents=True)
+    (tmp_path / "tools").mkdir(parents=True)
+    (tmp_path / "docs").mkdir(parents=True)
+
+    leaked = "/" + "Users/alice/work"
+    (tmp_path / "src" / "gribx" / "leak.py").write_text(
+        f'PATH = "{leaked}"\n', encoding="utf-8"
+    )
+    (tmp_path / "tools" / "with_ramdisk.sh").write_text(
+        'VOLUME_PATH="' + "/" + 'Volumes/GribxRAM"\n', encoding="utf-8"
+    )
+    (tmp_path / "docs" / "logo.png").write_bytes(b"\x89PNG" + leaked.encode("utf-8"))
+
+    errs = guardrails.scan_privacy_and_local_paths(tmp_path)
+    assert len(errs) == 1
+    assert "src/gribx/leak.py" in errs[0]
+
+
+def test_filename_and_pr_diff_guards() -> None:
+    assert guardrails.check_test_filename_issue_suffix("test_decode_42.py") is not None
+    assert guardrails.check_test_filename_issue_suffix("test_ci_guardrails.py") is None
+
+    assert guardrails.check_roadmap_stage_filename("phase2_codec.py") is not None
+    assert guardrails.check_roadmap_stage_filename("test_stage_1a.py") is not None
+    assert guardrails.check_roadmap_stage_filename("ci_guardrails.py") is None
+
+    assert guardrails.check_diff_added_line(
+        "rust/gribx-core/src/lib.rs", "10", "#[allow(dead_code)]"
+    )
+    assert guardrails.check_diff_added_line(
+        "rust/gribx-py/src/lib.rs", "20", "py.detach(|| work())"
+    )
+    assert (
+        guardrails.check_diff_added_line(
+            "rust/gribx-py/src/ffi.rs", "20", "py.detach(|| work())"
+        )
+        is None
+    )
+    assert (
+        guardrails.check_diff_added_line(
+            "rust/gribx-py/src/lib.rs", "20", "// py.detach(|| work())"
+        )
+        is None
+    )
+    assert guardrails.check_diff_added_line(
+        "tests/test_codec.py", "5", "def test_" + "phase2_roundtrip():"
+    )
+    assert guardrails.check_diff_added_line(
+        "rust/gribx-core/src/lib.rs", "5", "fn test_" + "audit_layout() {}"
+    )
+
+    assert guardrails.check_oversized_file_growth("src/gribx/remote.py", 3050, 3100) is not None
+    assert guardrails.check_oversized_file_growth("src/gribx/remote.py", 3100, 3050) is None
+
+
+def test_cpd_detects_clones_and_repo_python_is_zero(tmp_path: pathlib.Path) -> None:
+    src_dir = tmp_path / "src" / "pkg"
+    src_dir.mkdir(parents=True)
+    block = "\n".join(
+        f"    val_{i} = (alpha + beta * {i}) // 3 + len(items)"
+        for i in range(34)
+    )
+    (src_dir / "a.py").write_text(
+        f"def compute_a(alpha, beta, items):\n{block}\n    return val_33\n",
+        encoding="utf-8",
+    )
+    (src_dir / "b.py").write_text(
+        f"def compute_b(alpha, beta, items):\n{block}\n    return val_33\n",
+        encoding="utf-8",
+    )
+    ok, errs = guardrails.run_cpd(
+        tmp_path, min_lines=30, min_tokens=120, threshold=2.0, workers=1
+    )
+    assert not ok
+    assert errs
+
+    py_targets = [t for t in guardrails._collect_cpd_targets(REPO_ROOT) if t[1].startswith("src/")]
+    py_tfs = [
+        guardrails._tokenize_and_hash_worker((str(p), rel, lang, 120))
+        for p, rel, lang in py_targets
+    ]
+    py_matches = guardrails._find_language_clones(py_tfs, min_lines=30, min_tokens=120)
+    assert py_matches == []
+
+
+def test_fast_verify_docs_only_and_python_only_plans() -> None:
+    docs_plan = fast_verify.build_verification_plan(
+        [
+            "docs/index.md",
+            "README.md",
+            "LICENSE",
+            "NOTICE",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".readthedocs.yaml",
+        ],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert docs_plan.tier == "docs"
+    assert not docs_plan.rust_quality
+    assert not docs_plan.rust_test
+    assert not docs_plan.type_check
+    assert not docs_plan.python_test
+    assert not docs_plan.oracle_parity
+
+    py_plan = fast_verify.build_verification_plan(
+        [
+            "src/gribx/info.py",
+            "tests/test_ci_guardrails.py",
+            "tools/check_ci_guardrails.py",
+            ".github/workflows/eccodes-sync.yml",
+        ],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert py_plan.tier == "L1"
+    assert not py_plan.rust_quality
+    assert not py_plan.rust_test
+    assert py_plan.type_check
+    assert py_plan.python_test
+    assert py_plan.oracle_parity
+    assert py_plan.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
+    assert py_plan.python_matrix == fast_verify.FAST_PYTHON_MATRIX
+
+
+def test_fast_verify_rust_crate_dag_and_full_ci_triggers() -> None:
+    core_plan = fast_verify.build_verification_plan(
+        ["rust/gribx-core/src/lib.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert core_plan.tier == "L2"
+    assert core_plan.rust_quality
+    assert core_plan.rust_test
+    assert core_plan.rust_crates == ("gribx-core",)
+    assert core_plan.rust_test_args == "-p gribx-core"
+    assert core_plan.python_test
+    assert core_plan.oracle_parity
+    assert not core_plan.type_check
+
+    defc_plan = fast_verify.build_verification_plan(
+        ["rust/gribx-defc/src/main.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert defc_plan.rust_crates == ("gribx-core", "gribx-defc", "gribx-registry")
+    assert defc_plan.rust_test_args == "--workspace --exclude gribx-py"
+
+    py_ext_plan = fast_verify.build_verification_plan(
+        ["rust/gribx-py/src/lib.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert py_ext_plan.tier == "L2"
+    assert py_ext_plan.rust_quality
+    assert not py_ext_plan.rust_test
+    assert py_ext_plan.rust_crates == ()
+    assert py_ext_plan.clippy_targets == ("gribx-py",)
+    assert py_ext_plan.type_check
+    assert py_ext_plan.python_test
+    assert py_ext_plan.oracle_parity
+
+    labeled_plan = fast_verify.build_verification_plan(
+        ["src/gribx/info.py"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=True,
+    )
+    assert labeled_plan.full_ci
+    assert labeled_plan.rust_quality
+    assert labeled_plan.rust_test
+    assert labeled_plan.oracle_parity
+    assert labeled_plan.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
+    assert labeled_plan.python_matrix == fast_verify.FULL_PYTHON_MATRIX
+
+    sched_plan = fast_verify.build_verification_plan(
+        [],
+        event_name="schedule",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert sched_plan.full_ci
+    assert sched_plan.rust_test
+    assert sched_plan.oracle_parity
+    assert sched_plan.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
+
+
+def test_fast_verify_ci_plan_writes_github_outputs(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_file = tmp_path / "github_output.txt"
+    monkeypatch.setenv("EVENT_NAME", "pull_request")
+    monkeypatch.setenv("REPO_PRIVATE", "false")
+    monkeypatch.setenv("INPUT_FULL_MATRIX", "false")
+    monkeypatch.setenv("PR_HAS_FULL_CI_LABEL", "false")
+
+    rc = fast_verify.main(
+        [
+            "--ci-plan",
+            "--github-output",
+            str(out_file),
+            "--files",
+            "src/gribx/remote.py",
+        ]
+    )
+    assert rc == 0
+    raw = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines())
+    assert set(raw) >= {
+        "rust_quality",
+        "rust_test",
+        "rust_crates",
+        "rust_test_args",
+        "type_check",
+        "python_test",
+        "oracle_parity",
+        "full_ci",
+        "rust_os_matrix",
+        "python_matrix",
+    }
+    assert raw["rust_quality"] == "false"
+    assert raw["python_test"] == "true"
+    assert raw["oracle_parity"] == "true"
+    assert json.loads(raw["rust_os_matrix"]) == ["ubuntu-24.04"]

@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "pyo3::marker::Python::detach", reason = "Use crate::ffi::detach_scoped(...) or crate::ffi::detach_serial(...) so Rayon scopes honor gribx.resource_budget(...)." },
+]
