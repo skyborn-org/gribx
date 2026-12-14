@@ -452,15 +452,19 @@ pub fn probe_allocation_parallelism() -> usize {
     )
 }
 
-/// Determine effective CPU concurrency from `RAYON_NUM_THREADS`, scheduler env vars, and hardware.
-pub fn effective_parallelism() -> usize {
-    let alloc = probe_allocation_parallelism();
+#[inline]
+fn effective_parallelism_with_alloc(allocation_cpus: usize) -> usize {
     if let Ok(raw) = std::env::var("RAYON_NUM_THREADS") {
         if let Some(n) = parse_hpc_cpu_count(Some(&raw)) {
             return n;
         }
     }
-    alloc
+    allocation_cpus.max(1)
+}
+
+/// Determine effective CPU concurrency from `RAYON_NUM_THREADS`, scheduler env vars, and hardware.
+pub fn effective_parallelism() -> usize {
+    effective_parallelism_with_alloc(probe_allocation_parallelism())
 }
 
 /// Resolve effective worker count from explicit `num_workers` or env precedence
@@ -1206,7 +1210,7 @@ pub fn parse_sysfs_id_list(raw: &str) -> Option<usize> {
 }
 
 #[cfg(target_os = "linux")]
-fn probe_linux_topology(fallback_cpus: usize) -> (usize, usize) {
+fn scan_linux_topology() -> (Option<usize>, usize) {
     let mut cores = BTreeSet::<(usize, usize)>::new();
     if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") {
         for entry in entries.flatten() {
@@ -1240,11 +1244,7 @@ fn probe_linux_topology(fallback_cpus: usize) -> (usize, usize) {
             cores.insert((pkg_id, core_id));
         }
     }
-    let physical_cpus = if cores.is_empty() {
-        fallback_cpus.max(1)
-    } else {
-        cores.len()
-    };
+    let detected_physical_cores = (!cores.is_empty()).then_some(cores.len());
 
     let numa_nodes = fs::read_to_string("/sys/devices/system/node/online")
         .ok()
@@ -1266,7 +1266,30 @@ fn probe_linux_topology(fallback_cpus: usize) -> (usize, usize) {
         .unwrap_or(1)
         .max(1);
 
-    (physical_cpus, numa_nodes)
+    (detected_physical_cores, numa_nodes)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn resolve_linux_topology(
+    detected_physical_cores: Option<usize>,
+    numa_nodes: usize,
+    fallback_cpus: usize,
+) -> (usize, usize) {
+    let physical_cpus = match detected_physical_cores {
+        Some(c) if c > 0 => c,
+        _ => fallback_cpus.max(1),
+    };
+    (physical_cpus, numa_nodes.max(1))
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_topology(fallback_cpus: usize) -> (usize, usize) {
+    static LINUX_TOPOLOGY_CACHE: std::sync::OnceLock<(Option<usize>, usize)> =
+        std::sync::OnceLock::new();
+    let &(detected_physical_cores, numa_nodes) =
+        LINUX_TOPOLOGY_CACHE.get_or_init(scan_linux_topology);
+    resolve_linux_topology(detected_physical_cores, numa_nodes, fallback_cpus)
 }
 
 #[cfg(target_os = "linux")]
@@ -1326,7 +1349,7 @@ fn probe_linux_cgroup_fs(
 #[cfg(target_os = "linux")]
 fn probe_system_memory_impl() -> SystemMemoryInfo {
     let allocation_cpus = probe_allocation_parallelism();
-    let logical_cpus = effective_parallelism();
+    let logical_cpus = effective_parallelism_with_alloc(allocation_cpus);
     let (physical_cpus, numa_nodes) = probe_linux_topology(allocation_cpus);
 
     let meminfo = fs::read_to_string("/proc/meminfo").ok();
@@ -1453,7 +1476,8 @@ fn probe_system_memory_impl() -> SystemMemoryInfo {
 #[cfg(target_os = "macos")]
 mod macos_probe {
     use super::{
-        effective_parallelism, fallback_memory_info, probe_allocation_parallelism, SystemMemoryInfo,
+        effective_parallelism_with_alloc, fallback_memory_info, probe_allocation_parallelism,
+        SystemMemoryInfo,
     };
     use core::ffi::{c_char, c_void};
 
@@ -1577,7 +1601,7 @@ mod macos_probe {
     pub fn probe() -> SystemMemoryInfo {
         let hw_physical = sysctl_u32(b"hw.physicalcpu\0").map(|v| v as usize);
         let allocation_cpus = probe_allocation_parallelism().max(1);
-        let logical_cpus = effective_parallelism();
+        let logical_cpus = effective_parallelism_with_alloc(allocation_cpus);
         let physical_cpus = hw_physical.unwrap_or(allocation_cpus).max(1);
 
         let mut total_bytes: u64 = 0;
@@ -1665,7 +1689,8 @@ mod macos_probe {
 #[cfg(target_os = "windows")]
 mod windows_probe {
     use super::{
-        effective_parallelism, fallback_memory_info, probe_allocation_parallelism, SystemMemoryInfo,
+        effective_parallelism_with_alloc, fallback_memory_info, probe_allocation_parallelism,
+        SystemMemoryInfo,
     };
     use core::ffi::c_void;
 
@@ -1779,7 +1804,7 @@ mod windows_probe {
 
     pub fn probe() -> SystemMemoryInfo {
         let allocation_cpus = probe_allocation_parallelism();
-        let logical_cpus = effective_parallelism();
+        let logical_cpus = effective_parallelism_with_alloc(allocation_cpus);
         let mut status = MemoryStatusEx {
             dw_length: core::mem::size_of::<MemoryStatusEx>() as u32,
             dw_memory_load: 0,
@@ -1918,7 +1943,11 @@ pub fn probe_system_memory() -> SystemMemoryInfo {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        fallback_memory_info(effective_parallelism(), probe_allocation_parallelism())
+        let allocation_cpus = probe_allocation_parallelism();
+        fallback_memory_info(
+            effective_parallelism_with_alloc(allocation_cpus),
+            allocation_cpus,
+        )
     }
 }
 
@@ -4460,5 +4489,26 @@ VmRSS:\t  262144 kB
         });
         assert_eq!(active_host_leased_bytes(Some(dir_ref)).unwrap(), 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn topology_resolution_and_effective_parallelism_with_alloc_stability() {
+        assert_eq!(resolve_linux_topology(Some(32), 2, 8), (32, 2));
+        assert_eq!(resolve_linux_topology(Some(0), 0, 8), (8, 1));
+        assert_eq!(resolve_linux_topology(None, 2, 12), (12, 2));
+        assert_eq!(resolve_linux_topology(None, 0, 0), (1, 1));
+
+        let alloc = probe_allocation_parallelism();
+        let eff_from_alloc = effective_parallelism_with_alloc(alloc);
+        assert!(eff_from_alloc >= 1);
+        assert_eq!(eff_from_alloc, effective_parallelism());
+
+        #[cfg(target_os = "linux")]
+        {
+            let first = probe_linux_topology(4);
+            let second = probe_linux_topology(99);
+            assert!(first.0 >= 1 && first.1 >= 1);
+            assert_eq!(first, second);
+        }
     }
 }

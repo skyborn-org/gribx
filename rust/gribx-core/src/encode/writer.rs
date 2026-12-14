@@ -18,7 +18,7 @@ use crate::encode::grib1::{
 use crate::encode::packing::InputValues;
 use crate::encode::{
     encode_and_write_grib2_wavefront_tracked, encode_grib2_batch, encode_grib2_wave_with_jump_info,
-    plan_grib2_wavefronts, EncodeJob,
+    EncodeJob, WriteWaveCursor,
 };
 use crate::error::{EncodeError, HeaderError};
 use crate::grid::parse_grib2_grid;
@@ -760,7 +760,6 @@ impl GribStreamWriter {
             let _ = self.ensure_open_parts()?;
             return Ok(0);
         }
-        let wf = crate::planner::effective_write_wavefront_bytes(wavefront_bytes);
         let collect_ji = self.collect_jump_info;
         let path_str = self.err_path();
         let _ = self.ensure_open_parts()?;
@@ -837,17 +836,24 @@ impl GribStreamWriter {
         }
 
         if collect_ji || on_progress.is_some() {
-            let waves = plan_grib2_wavefronts(jobs, wf);
+            let thread_cap = crate::planner::scoped_thread_cap();
+            let mut cursor = WriteWaveCursor::new_for_encode_jobs(wavefront_bytes, jobs);
             let mut total_written = 0usize;
-            for wave in waves {
-                let encoded: Vec<(Vec<u8>, Option<JumpInfo>)> = if collect_ji {
-                    encode_grib2_wave_with_jump_info(&jobs[wave])?
-                } else {
-                    encode_grib2_batch(&jobs[wave])?
-                        .into_iter()
-                        .map(|m| (m, None))
-                        .collect()
-                };
+            let mut pos = 0usize;
+            while pos < jobs.len() {
+                let (wave, est_wave_bytes) = cursor.next_grib2_range(jobs, pos);
+                let wave_len = wave.len();
+                let end = wave.end;
+                let encoded: Vec<(Vec<u8>, Option<JumpInfo>)> =
+                    crate::planner::run_with_thread_cap(thread_cap, || {
+                        if collect_ji {
+                            encode_grib2_wave_with_jump_info(&jobs[wave])
+                        } else {
+                            encode_grib2_batch(&jobs[wave])
+                                .map(|v| v.into_iter().map(|m| (m, None)).collect())
+                        }
+                    })?;
+                let mut wave_written = 0usize;
                 for (msg, ji_opt) in encoded {
                     let comp_b = {
                         let writer = self.writer.as_mut().expect("checked open");
@@ -868,6 +874,7 @@ impl GribStreamWriter {
                     self.bytes_written += msg_len as u64;
                     self.compressed_bytes_written = comp_b;
                     self.msg_count += 1;
+                    wave_written += msg_len;
                     total_written += msg_len;
                 }
                 let comp_b = {
@@ -882,13 +889,18 @@ impl GribStreamWriter {
                 if let Some(cb) = on_progress.as_mut() {
                     cb(self.msg_count, self.bytes_written, comp_b)?;
                 }
+                pos = end;
+                if pos < jobs.len() {
+                    cursor.advance(wave_len, est_wave_bytes, wave_written, jobs.len() - pos);
+                }
             }
             return Ok(total_written);
         }
 
         let ((written, msgs_done, res), comp_b) = {
             let writer = self.writer.as_mut().expect("checked open");
-            let r = encode_and_write_grib2_wavefront_tracked(jobs, writer, wf, &path_str);
+            let r =
+                encode_and_write_grib2_wavefront_tracked(jobs, writer, wavefront_bytes, &path_str);
             (r, writer.compressed_bytes_written())
         };
         self.compressed_bytes_written = comp_b;
