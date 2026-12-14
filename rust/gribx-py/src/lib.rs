@@ -52,13 +52,14 @@ use gribx_core::grids_ext::{
 use gribx_core::header::{exact_number_of_missing, format_step_range};
 use gribx_core::pdt_ext::SpecializedPdtInfo;
 use gribx_core::progress::{ProgressMode, ProgressReporter, WriteProgress};
+use gribx_core::remote_index::try_coalesce_byte_ranges;
 use gribx_core::{
     build_grid_coordinates, build_jump_plan, build_virtual_dataset_references_json,
     build_virtual_dataset_references_json_with_jump_info, build_virtual_references_json,
-    bundle_grib2_messages_slices, coalesce_byte_ranges, coalesce_range_specs, compare_grib_files,
-    decode_batch_f32_file, decode_batch_f64_file, decode_grib_ranges, decode_grib_ranges_arrow,
-    decode_grib_ranges_compact, decode_grouped_ranges_f32, decode_grouped_ranges_f64,
-    decode_ranges_batch, decode_submessage, decode_submessage_arrow, decode_submessage_compact,
+    bundle_grib2_messages_slices, compare_grib_files, decode_batch_f32_file, decode_batch_f64_file,
+    decode_grib_ranges, decode_grib_ranges_arrow, decode_grib_ranges_compact,
+    decode_grouped_ranges_f32, decode_grouped_ranges_f64, decode_ranges_batch, decode_submessage,
+    decode_submessage_arrow, decode_submessage_compact,
     decode_submessage_sliced_payload_with_bitmap, encode_dual_surface_layer,
     encode_grib2_message_with_jump_info, encode_surface_level, extract_submessage_grid,
     extract_submessage_meta, gaussian_latitudes, grid_family_and_name, inspect_grib_headers,
@@ -67,18 +68,19 @@ use gribx_core::{
     parse_remote_index, parse_uuid_hex, plan_bbox_ranges, plan_polygon_ranges,
     plan_submessage_byte_ranges, probe_file, scan_files_metadata_parallel_with_options,
     scan_headers_from_source, step_type_to_stat_proc, validate_grib_bytes, validate_grib_files,
-    validate_grid_hash, vertical_coordinate_system_and_units, AlbersGrid, ByteSpan, CmpOp,
-    CompactDecodeResult, CompactDtype, CompactValues, CompareConfig, DecodeError, DecodeOptions,
-    EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause, FilterConfig,
-    FilterError, FilterPredicate, FilterReport, FilterScalarValue, FilterValue, GeoPolygon,
-    Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec, InputValues,
-    InspectOptions, JumpInfo, JumpInfoKind, JumpPlan, JumpStats, LambertAzimuthalEqualAreaGrid,
-    LsmConstraint, NearestDecodeStats, NearestPoint, OutputSlice, PackingSpec, PolygonPlan,
-    PositionedFileSource, ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan,
-    SharedBytes, SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind,
-    SubmessageByteRange, SubmessageMeta, SubmessageRef, TransverseMercatorGrid, UnstructuredGrid,
-    ValidateFileReport, VirtualChunkRef, VirtualVarSpec, WavelengthIntervalSpec, WhereClause,
-    DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
+    validate_grid_hash, vertical_coordinate_system_and_units, AlbersGrid, ByteRangeSource,
+    ByteSpan, CmpOp, CompactDecodeResult, CompactDtype, CompactValues, CompareConfig, DecodeError,
+    DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause,
+    FilterConfig, FilterError, FilterPredicate, FilterReport, FilterScalarValue, FilterValue,
+    GeoPolygon, Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec,
+    InputValues, InspectOptions, JumpInfo, JumpInfoKind, JumpPlan, JumpStats,
+    LambertAzimuthalEqualAreaGrid, LsmConstraint, NearestDecodeStats, NearestPoint, OutputSlice,
+    PackingSpec, PolygonPlan, PositionedFileSource, ProjectionGrid, RangeSpec, RepackConfig,
+    ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid,
+    StretchedRotatedKind, SubmessageByteRange, SubmessageMeta, SubmessageRef,
+    TransverseMercatorGrid, UnstructuredGrid, ValidateFileReport, VirtualChunkRef, VirtualVarSpec,
+    WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS,
+    DEFAULT_CCSDS_RSI,
 };
 use gribx_registry::{
     resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface, Grib1Fields, Grib2Fields,
@@ -3159,6 +3161,97 @@ fn extract_filter_scalar(obj: &Bound<'_, PyAny>) -> Option<FilterScalarValue> {
     None
 }
 
+#[inline]
+fn is_mars_slash_key(raw_key: &str) -> bool {
+    let base = raw_key.split_once(':').map_or(raw_key, |(k, _)| k);
+    matches!(
+        base,
+        "date"
+            | "dataDate"
+            | "validityDate"
+            | "indexingDate"
+            | "monthlyVerificationDate"
+            | "level"
+            | "levelist"
+            | "topLevel"
+            | "bottomLevel"
+            | "step"
+            | "startStep"
+            | "endStep"
+            | "stepRange"
+            | "time"
+            | "dataTime"
+            | "validityTime"
+            | "valid_time"
+            | "param"
+            | "paramId"
+            | "shortName"
+            | "levtype"
+            | "typeOfLevel"
+            | "number"
+            | "totalNumber"
+            | "edition"
+            | "editionNumber"
+            | "subCentre"
+            | "centre"
+            | "marsClass"
+            | "marsType"
+            | "marsStream"
+            | "class"
+            | "type"
+            | "stream"
+            | "expver"
+            | "experimentVersionNumber"
+            | "dataType"
+            | "stepType"
+            | "gridType"
+            | "packingType"
+            | "discipline"
+            | "parameterCategory"
+            | "parameterNumber"
+            | "table2Version"
+            | "gribTablesVersionNo"
+            | "tablesVersion"
+            | "localTablesVersion"
+            | "significanceOfReferenceTime"
+            | "productionStatusOfProcessedData"
+            | "productDefinitionTemplateNumber"
+            | "typeOfFirstFixedSurface"
+            | "typeOfSecondFixedSurface"
+            | "bitsPerValue"
+            | "stepUnits"
+            | "numberOfPoints"
+            | "numberOfMissing"
+            | "numberOfCodedValues"
+            | "localDefinitionNumber"
+            | "msg_index"
+            | "count"
+    )
+}
+
+fn parse_filter_string_for_key(key: &str, s: &str) -> PyResult<Vec<FilterScalarValue>> {
+    if s.contains('/') && !is_mars_slash_key(key) {
+        return Ok(vec![FilterScalarValue::Str(s.to_string())]);
+    }
+    parse_mars_value(key, s).map_err(PyValueError::new_err)
+}
+
+fn is_python_only_filter_value(val: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if val.is_instance_of::<PyList>() || val.is_instance_of::<PyTuple>() {
+        for item in val.try_iter()? {
+            let elem = item?;
+            if elem.extract::<String>().is_err() && extract_filter_scalar(&elem).is_none() {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    if val.extract::<String>().is_ok() || extract_filter_scalar(val).is_some() {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 fn parse_filter_choices_for_key(
     key: &str,
     val: &Bound<'_, PyAny>,
@@ -3168,8 +3261,7 @@ fn parse_filter_choices_for_key(
         for item in val.try_iter()? {
             let elem = item?;
             if let Ok(s) = elem.extract::<String>() {
-                let expanded = parse_mars_value(key, &s).map_err(PyValueError::new_err)?;
-                out.extend(expanded);
+                out.extend(parse_filter_string_for_key(key, &s)?);
             } else {
                 let scalar = extract_filter_scalar(&elem).ok_or_else(|| {
                     PyValueError::new_err(format!("unsupported filter value for key '{key}'"))
@@ -3180,7 +3272,7 @@ fn parse_filter_choices_for_key(
         return Ok(out);
     }
     if let Ok(s) = val.extract::<String>() {
-        return parse_mars_value(key, &s).map_err(PyValueError::new_err);
+        return parse_filter_string_for_key(key, &s);
     }
     let scalar = extract_filter_scalar(val).ok_or_else(|| {
         PyValueError::new_err(format!("unsupported filter value for key '{key}'"))
@@ -3512,9 +3604,332 @@ fn py_any_to_shared_bytes(
     Ok(Arc::new(VecSharedBytes(data.extract::<Vec<u8>>()?)))
 }
 
+fn eval_dynamic_meta_key<'a>(
+    meta: &'a SubmessageMeta,
+    base_key: &str,
+    cast: KeyCast,
+) -> Option<RawVal<'a>> {
+    let g = &meta.grid;
+    if let Some(proj) = g.projection.as_ref() {
+        match proj {
+            ProjectionGrid::SpaceView(sv) => match base_key {
+                "dx" => return Some(apply_cast_int(i64::from(sv.dx), cast)),
+                "dy" => return Some(apply_cast_int(i64::from(sv.dy), cast)),
+                _ => {}
+            },
+            ProjectionGrid::TransverseMercator(tm) => match base_key {
+                "latitudeOfReferencePointInDegrees" => return Some(apply_cast_f64(tm.lat0, cast)),
+                "longitudeOfReferencePointInDegrees" => {
+                    return Some(apply_cast_f64(tm.lon0, cast));
+                }
+                "X1InMetres" => return Some(apply_cast_f64(tm.x1, cast)),
+                "Y1InMetres" => return Some(apply_cast_f64(tm.y1, cast)),
+                "X2InMetres" => return Some(apply_cast_f64(tm.x2, cast)),
+                "Y2InMetres" => return Some(apply_cast_f64(tm.y2, cast)),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if let Some(ext) = g.ext.as_deref() {
+        match ext {
+            ExtendedGridInfo::Triangular(t) => match base_key {
+                "latitudeOfThePolePointInDegrees" => return Some(apply_cast_f64(t.lat_pole, cast)),
+                "longitudeOfThePolePointInDegrees" => {
+                    return Some(apply_cast_f64(t.lon_pole, cast));
+                }
+                "longitudeOfFirstDiamondCentreLineInDegrees" => {
+                    return Some(apply_cast_f64(t.lon_first_diamond, cast));
+                }
+                "numberingOrderOfDiamonds" => {
+                    return Some(apply_cast_int(
+                        i64::from(t.numbering_order_of_diamonds),
+                        cast,
+                    ));
+                }
+                "scanningModeForOneDiamond" => {
+                    return Some(apply_cast_int(
+                        i64::from(t.scanning_mode_for_one_diamond),
+                        cast,
+                    ));
+                }
+                "totalNumberOfGridPoints" => {
+                    return Some(apply_cast_int(i64::try_from(t.nt).unwrap_or(0), cast));
+                }
+                _ => {}
+            },
+            ExtendedGridInfo::CrossSection(cs) => match base_key {
+                "typeOfHorizontalLine" => {
+                    return Some(apply_cast_int(i64::from(cs.type_of_horizontal_line), cast));
+                }
+                "meaningOfVerticalCoordinate" => {
+                    return Some(apply_cast_int(
+                        i64::from(cs.meaning_of_vertical_coordinate),
+                        cast,
+                    ));
+                }
+                "verticalCoordinate" => {
+                    return Some(apply_cast_int(i64::from(cs.vertical_coordinate_mode), cast));
+                }
+                "NC" => return Some(apply_cast_int(i64::from(cs.nv), cast)),
+                _ => {}
+            },
+            ExtendedGridInfo::Hovmoller(h) => match base_key {
+                "typeOfHorizontalLine" => {
+                    return Some(apply_cast_int(i64::from(h.type_of_horizontal_line), cast));
+                }
+                "unitOfOffsetFromReferenceTime" => {
+                    return Some(apply_cast_int(
+                        i64::from(h.unit_of_offset_from_ref_time),
+                        cast,
+                    ));
+                }
+                "offsetFromReferenceOfFirstTime" => {
+                    return Some(apply_cast_int(
+                        i64::from(h.offset_from_ref_first_time),
+                        cast,
+                    ));
+                }
+                "typeOfTimeIncrement" => {
+                    return Some(apply_cast_int(i64::from(h.type_of_time_increment), cast));
+                }
+                "unitOfTimeIncrement" => {
+                    return Some(apply_cast_int(i64::from(h.unit_of_time_increment), cast));
+                }
+                "timeIncrement" => return Some(apply_cast_int(i64::from(h.time_increment), cast)),
+                _ => {}
+            },
+            ExtendedGridInfo::TimeSection(ts) => {
+                if base_key == "NC" {
+                    return Some(apply_cast_int(i64::from(ts.nv), cast));
+                }
+            }
+            ExtendedGridInfo::BiFourier(bf) => match base_key {
+                "LxInMetres" => {
+                    return Some(apply_cast_int(i64::try_from(bf.lx_m).unwrap_or(0), cast));
+                }
+                "LuxInMetres" => {
+                    return Some(apply_cast_int(i64::try_from(bf.lux_m).unwrap_or(0), cast));
+                }
+                "LcxInMetres" => {
+                    return Some(apply_cast_int(i64::try_from(bf.lcx_m).unwrap_or(0), cast));
+                }
+                "LyInMetres" => {
+                    return Some(apply_cast_int(i64::try_from(bf.ly_m).unwrap_or(0), cast));
+                }
+                "LuyInMetres" => {
+                    return Some(apply_cast_int(i64::try_from(bf.luy_m).unwrap_or(0), cast));
+                }
+                "LcyInMetres" => {
+                    return Some(apply_cast_int(i64::try_from(bf.lcy_m).unwrap_or(0), cast));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if let Some(ref sat) = meta.satellite {
+        match base_key {
+            "scaleFactorOfCentralWaveNumber" => {
+                return sat
+                    .scale_factor_of_central_wave_number
+                    .map(|v| apply_cast_int(i64::from(v), cast));
+            }
+            "scaledValueOfCentralWaveNumber" => {
+                return sat
+                    .scaled_value_of_central_wave_number
+                    .map(|v| apply_cast_int(i64::from(v), cast));
+            }
+            "centralWavenumberPerMetre" => {
+                return sat
+                    .central_wavenumber_per_m
+                    .map(|v| apply_cast_f64(v, cast));
+            }
+            _ => {}
+        }
+    }
+    if let Some(ref loc) = meta.local {
+        match base_key {
+            "activity" => return loc.destine_activity.map(|v| apply_cast_int(v, cast)),
+            "experiment" => return loc.destine_experiment.map(|v| apply_cast_int(v, cast)),
+            "model" => return loc.destine_model.map(|v| apply_cast_int(v, cast)),
+            "realization" => return loc.destine_realization.map(|v| apply_cast_int(v, cast)),
+            "resolution" => return loc.destine_resolution.map(|v| apply_cast_int(v, cast)),
+            "georef" => return loc.georef.as_deref().map(|s| apply_cast_str(s, cast)),
+            _ => {
+                for (k, v) in &loc.extensions {
+                    if k == base_key {
+                        return Some(apply_cast_int(*v, cast));
+                    }
+                }
+                for (k, v) in &loc.string_extensions {
+                    if k == base_key {
+                        return Some(apply_cast_str(v, cast));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ref sp) = meta.specialized_pdt {
+        match sp {
+            SpecializedPdtInfo::Categorical(c) => {
+                if let Some(first) = c.categories.first() {
+                    match base_key {
+                        "category" => {
+                            return Some(apply_cast_int(i64::from(first.code_figure), cast));
+                        }
+                        "categoryType" => {
+                            return Some(apply_cast_int(i64::from(first.category_type), cast));
+                        }
+                        "lowerLimit" => return first.lower_limit.map(|v| apply_cast_f64(v, cast)),
+                        "upperLimit" => return first.upper_limit.map(|v| apply_cast_f64(v, cast)),
+                        _ => {}
+                    }
+                }
+            }
+            SpecializedPdtInfo::Tile(t) => match base_key {
+                "totalNumberOfTileAttributePairs" => {
+                    return Some(apply_cast_int(
+                        i64::from(t.total_number_of_tile_attribute_pairs),
+                        cast,
+                    ));
+                }
+                "numberOfUsedSpatialTiles" => {
+                    return Some(apply_cast_int(
+                        i64::from(t.number_of_used_spatial_tiles),
+                        cast,
+                    ));
+                }
+                "numberOfUsedTileAttributes" => {
+                    return Some(apply_cast_int(
+                        i64::from(t.number_of_used_tile_attributes),
+                        cast,
+                    ));
+                }
+                _ => {}
+            },
+            SpecializedPdtInfo::ChemicalDistribution(cd) => match base_key {
+                "numberOfModeOfDistribution" => {
+                    return Some(apply_cast_int(
+                        i64::from(cd.number_of_mode_of_distribution),
+                        cast,
+                    ));
+                }
+                "modeNumber" => return Some(apply_cast_int(i64::from(cd.mode_number), cast)),
+                "typeOfDistributionFunction" => {
+                    return Some(apply_cast_int(
+                        i64::from(cd.type_of_distribution_function),
+                        cast,
+                    ));
+                }
+                "numberOfDistributionFunctionParameters" => {
+                    return Some(apply_cast_int(
+                        i64::from(cd.number_of_distribution_function_parameters),
+                        cast,
+                    ));
+                }
+                _ => {}
+            },
+            SpecializedPdtInfo::Reforecast(rf) => match base_key {
+                "HourOfModelVersion" => {
+                    return Some(apply_cast_int(i64::from(rf.hour_of_model_version), cast));
+                }
+                "MinuteOfModelVersion" => {
+                    return Some(apply_cast_int(i64::from(rf.minute_of_model_version), cast));
+                }
+                "SecondOfModelVersion" => {
+                    return Some(apply_cast_int(i64::from(rf.second_of_model_version), cast));
+                }
+                "modelVersionDate" => {
+                    return Some(apply_cast_int(rf.model_version_date, cast));
+                }
+                "modelVersionTime" => {
+                    return Some(apply_cast_int(rf.model_version_time, cast));
+                }
+                _ => {}
+            },
+            SpecializedPdtInfo::ChemicalSourceSink(cs) => {
+                if base_key == "sourceSinkChemicalPhysicalProcess" {
+                    return Some(apply_cast_int(
+                        i64::from(cs.source_sink_chemical_physical_process),
+                        cast,
+                    ));
+                }
+            }
+            SpecializedPdtInfo::AerosolOptical(ao) => match base_key {
+                "sourceSinkChemicalPhysicalProcess" => {
+                    return ao
+                        .source_sink_chemical_physical_process
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "typeOfSizeInterval" => {
+                    return Some(apply_cast_int(i64::from(ao.type_of_size_interval), cast));
+                }
+                "firstSize" => return ao.first_size.map(|v| apply_cast_f64(v, cast)),
+                "secondSize" => return ao.second_size.map(|v| apply_cast_f64(v, cast)),
+                "typeOfWavelengthInterval" => {
+                    return ao
+                        .type_of_wavelength_interval
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "firstWavelength" => return ao.first_wavelength.map(|v| apply_cast_f64(v, cast)),
+                "secondWavelength" => return ao.second_wavelength.map(|v| apply_cast_f64(v, cast)),
+                _ => {}
+            },
+            SpecializedPdtInfo::LocalTime(lt) => {
+                if base_key == "numberOfForecastsUsedInLocalTime" {
+                    return Some(apply_cast_int(
+                        i64::from(lt.number_of_forecasts_used_in_local_time),
+                        cast,
+                    ));
+                }
+            }
+            SpecializedPdtInfo::Cluster(cl) => match base_key {
+                "clusterHighResolution" => {
+                    return Some(apply_cast_int(i64::from(cl.cluster_high_resolution), cast));
+                }
+                "clusterLowResolution" => {
+                    return Some(apply_cast_int(i64::from(cl.cluster_low_resolution), cast));
+                }
+                "totalNumberOfClusters" => {
+                    return Some(apply_cast_int(i64::from(cl.total_number_of_clusters), cast));
+                }
+                "clusteringMethod" => {
+                    return Some(apply_cast_int(i64::from(cl.clustering_method), cast));
+                }
+                "numberOfForecastsInCluster" => {
+                    return Some(apply_cast_int(
+                        i64::from(cl.number_of_forecasts_in_cluster),
+                        cast,
+                    ));
+                }
+                _ => {}
+            },
+            SpecializedPdtInfo::WavePeriodRange(wp) => match base_key {
+                "typeOfWavePeriodInterval" => {
+                    return Some(apply_cast_int(
+                        i64::from(wp.type_of_wave_period_interval),
+                        cast,
+                    ));
+                }
+                "lowerWavePeriodLimit" => {
+                    return wp.lower_wave_period_limit.map(|v| apply_cast_f64(v, cast));
+                }
+                "upperWavePeriodLimit" => {
+                    return wp.upper_wave_period_limit.map(|v| apply_cast_f64(v, cast));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    None
+}
+
 struct ParsedFilterByKeys {
     predicate: FilterPredicate,
     extra_specs: Vec<(KeySpec, Vec<FilterScalarValue>)>,
+    extra_dynamic: Vec<(String, KeyCast, Vec<FilterScalarValue>)>,
 }
 
 fn parse_filter_by_keys_dict(
@@ -3528,6 +3943,7 @@ fn parse_filter_by_keys_dict(
     }
     let mut clauses = Vec::with_capacity(dict.len());
     let mut extra_specs = Vec::new();
+    let mut extra_dynamic = Vec::new();
     for (k_obj, v_obj) in dict.iter() {
         let key = k_obj.extract::<String>()?;
         let core_choices = parse_filter_choices_for_key(&key, &v_obj)?;
@@ -3537,15 +3953,30 @@ fn parse_filter_by_keys_dict(
         clauses.push(clause);
         if let Some(spec) = compile_key_spec(&key) {
             extra_specs.push((spec, core_choices));
+        } else {
+            let (base_key, cast_str) = key.split_once(':').unwrap_or((&key, ""));
+            let cast = match cast_str {
+                "" => KeyCast::None,
+                "int" => KeyCast::Int,
+                "float" => KeyCast::Float,
+                "str" => KeyCast::Str,
+                _ => {
+                    return Err(PyValueError::new_err(format!(
+                        "unsupported filter key cast in '{key}'"
+                    )))
+                }
+            };
+            extra_dynamic.push((base_key.to_string(), cast, core_choices));
         }
     }
     let predicate = FilterPredicate::new(clauses);
-    if !predicate.has_unknown_keys {
+    if !predicate.has_unknown_keys && extra_dynamic.is_empty() {
         extra_specs.clear();
     }
     Ok(Some(ParsedFilterByKeys {
         predicate,
         extra_specs,
+        extra_dynamic,
     }))
 }
 
@@ -3558,11 +3989,19 @@ fn resolve_grib_index_meta(
 ) -> (Arc<Vec<SubmessageMeta>>, Option<Arc<[usize]>>) {
     if let Some(parsed) = filter {
         let mut items = gf.resolve_metadata_filtered(reg, prefer_local, read_pv, &parsed.predicate);
-        if !parsed.extra_specs.is_empty() {
+        if !parsed.extra_specs.is_empty() || !parsed.extra_dynamic.is_empty() {
             items.retain(|item| {
                 for (spec, choices) in &parsed.extra_specs {
                     if !matches_key_spec_choices(&item.meta, *spec, Some((gf, item.index)), choices)
                     {
+                        return false;
+                    }
+                }
+                for (base_key, cast, choices) in &parsed.extra_dynamic {
+                    let Some(val) = eval_dynamic_meta_key(&item.meta, base_key, *cast) else {
+                        return false;
+                    };
+                    if !choices.iter().any(|c| matches_filter(&val, c)) {
                         return false;
                     }
                 }
@@ -4262,6 +4701,9 @@ impl GribIndex {
                 let Some(spec) = compile_key_spec(&k_str) else {
                     return Ok(None);
                 };
+                if is_python_only_filter_value(&v_obj)? {
+                    return Ok(None);
+                }
                 let choices = parse_filter_choices_for_key(&k_str, &v_obj)?;
                 filter_specs.push((spec, choices));
             }
@@ -4942,11 +5384,11 @@ impl GribIndex {
                     self.metas.len()
                 )));
             }
-            let mut rvec = extract_ranges(&r_obj)?;
-            coalesce_range_specs(&mut rvec);
+            let raw_rvec = extract_ranges(&r_obj)?;
             let n_points = self.metas[idx].grid.number_of_points;
             let mut row_pts = 0usize;
-            for r in &rvec {
+            let mut rvec: Vec<RangeSpec> = Vec::with_capacity(raw_rvec.len());
+            for r in raw_rvec {
                 let end = r
                     .start
                     .checked_add(r.len)
@@ -4957,9 +5399,20 @@ impl GribIndex {
                         r.start
                     )));
                 }
+                if r.len == 0 {
+                    continue;
+                }
                 row_pts = row_pts
                     .checked_add(r.len)
                     .ok_or_else(|| PyValueError::new_err("window point count overflow"))?;
+                // Preserve exact caller order and multiplicity; coalesce only directly adjacent in-order spans.
+                if let Some(prev) = rvec.last_mut() {
+                    if prev.start + prev.len == r.start {
+                        prev.len += r.len;
+                        continue;
+                    }
+                }
+                rvec.push(r);
             }
             total_pts = total_pts.checked_add(row_pts).ok_or_else(|| {
                 PyValueError::new_err("total grouped decode point count overflow")
@@ -11016,6 +11469,47 @@ fn decode_sliced_payload<'py>(
     Ok(arr)
 }
 
+fn resolve_sub_index_from_jump_info(source: &PositionedFileSource, ji: &JumpInfo) -> Option<u32> {
+    if ji.msg_index == 0 {
+        return Some(0);
+    }
+    let mut head16 = [0u8; 16];
+    if source.read_exact_at(ji.msg_offset, &mut head16).is_err() {
+        return None;
+    }
+    if &head16[..4] != b"GRIB" || head16[7] != 2 {
+        return Some(0);
+    }
+    let msg_len = u64::from_be_bytes(head16[8..16].try_into().ok()?);
+    let msg_end = ji.msg_offset.checked_add(msg_len)?.checked_sub(4)?;
+    let mut cursor = ji.msg_offset.checked_add(16)?;
+    let mut cur_sub = 0u32;
+    while cursor.saturating_add(5) <= msg_end {
+        let mut sh = [0u8; 5];
+        if source.read_exact_at(cursor, &mut sh).is_err() {
+            break;
+        }
+        if &sh[..4] == b"7777" {
+            break;
+        }
+        let sec_len = u32::from_be_bytes([sh[0], sh[1], sh[2], sh[3]]) as u64;
+        let sec_num = sh[4];
+        if sec_len < 5 || cursor.saturating_add(sec_len) > msg_end {
+            break;
+        }
+        if sec_num == 7 {
+            if (cursor + 5).saturating_sub(ji.msg_offset) == ji.sec7_payload_offset
+                && sec_len.saturating_sub(5) == ji.sec7_payload_len
+            {
+                return Some(cur_sub);
+            }
+            cur_sub = cur_sub.saturating_add(1);
+        }
+        cursor = cursor.saturating_add(sec_len);
+    }
+    None
+}
+
 #[pyfunction]
 #[pyo3(signature = (path, ranges, msg_index=0, msg_offset=None, sub_index=0, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=false, jump_info=None))]
 #[allow(clippy::too_many_arguments)]
@@ -11046,7 +11540,20 @@ fn jump_decode_file<'py>(
         PositionedFileSource::open(&path).map_err(|e| PyIOError::new_err(e.to_string()))?;
     let (resolved_offset, resolved_sub_index) = if let Some(off) = msg_offset {
         (off, sub_index)
-    } else if msg_index == 0 {
+    } else if let Some(ji) = parsed_ji
+        .as_ref()
+        .filter(|ji| msg_index == 0 || ji.msg_index == msg_index)
+    {
+        let resolved_sub = if sub_index != 0 {
+            sub_index
+        } else {
+            resolve_sub_index_from_jump_info(&source, ji).unwrap_or(0)
+        };
+        (ji.msg_offset, resolved_sub)
+    } else if msg_index == 0 && {
+        let mut magic = [0u8; 4];
+        source.len() >= 4 && source.read_exact_at(0, &mut magic).is_ok() && &magic == b"GRIB"
+    } {
         (0u64, sub_index)
     } else {
         let subs = scan_headers_from_source(&source, false)
@@ -11057,7 +11564,14 @@ fn jump_decode_file<'py>(
                 subs.len()
             ))
         })?;
-        (sub.msg_offset as u64, sub.sub_index)
+        (
+            sub.msg_offset as u64,
+            if msg_index == 0 && sub_index != 0 {
+                sub_index
+            } else {
+                sub.sub_index
+            },
+        )
     };
 
     let c_dtype = parse_compact_dtype(dtype)?;
@@ -11160,7 +11674,8 @@ fn coalesce_byte_ranges_py<'py>(
         }
     }
 
-    let coalesced = coalesce_byte_ranges(&rust_spans, max_gap_bytes, max_chunk_bytes);
+    let coalesced = try_coalesce_byte_ranges(&rust_spans, max_gap_bytes, max_chunk_bytes)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let list = PyList::empty(py);
     for c in coalesced {
         let d = PyDict::new(py);
