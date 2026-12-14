@@ -1,7 +1,7 @@
 //! Bitmap parsing, fused simple unpacking, boustrophedonic un-reordering,
 //! and `cfgrib`-style `alternativeRowScanning` odd-row flip.
 
-use crate::bitstream::{read_bits_unchecked, OutputSlice};
+use crate::bitstream::{read_bits_unchecked, FastBitReader, OutputSlice};
 use crate::error::DecodeError;
 use crate::grid::GridInfo;
 
@@ -530,37 +530,18 @@ fn unpack_simple_typed<T: FloatSlot, const UNIT_D: bool>(
             }
         }
         _ => {
-            let mut bit_pos = 0usize;
-            let interior = if width <= 57 && packed.len() >= 8 {
-                let safe_bits = (packed.len() - 7) * 8;
-                safe_bits.div_ceil(width).min(n_points)
-            } else {
-                0
-            };
-            if interior > 0 {
-                let shift_r = 64 - width;
-                for slot in &mut dst[..interior] {
-                    let byte_idx = bit_pos >> 3;
-                    let bit_off = bit_pos & 7;
-                    let word = u64::from_be_bytes([
-                        packed[byte_idx],
-                        packed[byte_idx + 1],
-                        packed[byte_idx + 2],
-                        packed[byte_idx + 3],
-                        packed[byte_idx + 4],
-                        packed[byte_idx + 5],
-                        packed[byte_idx + 6],
-                        packed[byte_idx + 7],
-                    ]);
-                    let raw = ((word << bit_off) >> shift_r) as f64;
+            let mut reader = FastBitReader::new(packed);
+            let nbits = width as u32;
+            if nbits <= 32 {
+                for slot in dst.iter_mut() {
+                    let raw = reader.read_u32_fast(nbits) as f64;
                     *slot = scale_sample::<T, UNIT_D>(raw, ref_val, bin_scale, dec_scale);
-                    bit_pos += width;
                 }
-            }
-            for slot in &mut dst[interior..] {
-                let raw = read_bits_unchecked(packed, bit_pos, width) as f64;
-                *slot = scale_sample::<T, UNIT_D>(raw, ref_val, bin_scale, dec_scale);
-                bit_pos += width;
+            } else {
+                for slot in dst.iter_mut() {
+                    let raw = reader.read_u64_fast(nbits) as f64;
+                    *slot = scale_sample::<T, UNIT_D>(raw, ref_val, bin_scale, dec_scale);
+                }
             }
         }
     }
