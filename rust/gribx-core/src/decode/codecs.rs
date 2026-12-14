@@ -5,9 +5,9 @@ use std::io::Cursor;
 
 use hayro_jpeg2000::{DecodeSettings, DecoderContext, Image};
 use png::{BitDepth, ColorType, Decoder as PngDecoder};
-use rust_aec::{decode as aec_decode, flags_from_grib2_ccsds_flags, AecFlags, AecParams};
 
 use crate::bitstream::{codes_pow10, codes_pow2, f32_be, signed2, u16_be, OutputSlice};
+use crate::decode::jump::decode_ccsds_aec_into;
 use crate::decode::scanning::BitmapRef;
 use crate::error::DecodeError;
 use crate::header::SubmessageRef;
@@ -158,7 +158,7 @@ impl<'a> Iterator for SubBytePngIter<'a> {
 }
 
 /// Decode GRIB2 Template `5.40` (JPEG2000 Code Stream Format) via `hayro-jpeg2000`
-/// for `<= 24`-bit codestreams and pure-Rust `crate::j2k` for `25..=32`-bit precision.
+/// for `<= 19`-bit codestreams and pure-Rust `crate::j2k` for `20..=32`-bit precision.
 pub fn decode_grib2_jpeg2000(
     tpl: &[u8],
     payload: &[u8],
@@ -212,7 +212,7 @@ pub fn decode_grib2_jpeg2000(
     let s = codes_pow2(bin_scale);
     let d = codes_pow10(-dec_scale as i64);
 
-    if bpv <= 24 {
+    if bpv < 20 {
         let settings = DecodeSettings {
             resolve_palette_indices: false,
             strict: false,
@@ -247,7 +247,7 @@ pub fn decode_grib2_jpeg2000(
                 sub_index: sub.sub_index,
             });
         }
-        if comp_depth <= 24 {
+        if comp_depth < 20 {
             let samples = comp.samples();
             if samples.len() < n_vals {
                 return Err(DecodeError::InvalidData {
@@ -281,8 +281,8 @@ pub fn decode_grib2_jpeg2000(
         }
     }
 
-    // High-precision pure-Rust J2K path (`25..=32`-bit, zero f32 truncation).
-    let decoded = crate::j2k::decode_j2k_u32(payload)?;
+    // High-precision pure-Rust J2K path (`20..=32`-bit, exact i64 5/3 and f64 9/7 DWT).
+    let decoded = crate::j2k::decode_j2k_u32_with_expected(payload, Some(n_vals))?;
     if decoded.bit_depth > 32 {
         return Err(DecodeError::PrecisionLimitExceeded {
             bits_per_value: decoded.bit_depth,
@@ -474,8 +474,8 @@ pub fn decode_grib2_ccsds(
     let dec_scale = signed2(&tpl[6..8]) as i32;
     let bpv = tpl[8];
     let ccsds_flags = tpl[10];
-    let ccsds_block_size = tpl[11] as u32;
-    let ccsds_rsi = u16_be(&tpl[12..14]) as u32;
+    let ccsds_block_size = tpl[11];
+    let ccsds_rsi = u16_be(&tpl[12..14]);
 
     if out.len() < n_points {
         return Err(DecodeError::BufferTooSmall {
@@ -496,19 +496,6 @@ pub fn decode_grib2_ccsds(
         return fill_constant_or_missing(n_points, missing_value, None, missing_value, out);
     }
 
-    // Match `DataCcsdsPacking.cc::modify_aec_flags`: disable 3-byte packing and fix MSB byte order.
-    let mut flags = flags_from_grib2_ccsds_flags(ccsds_flags);
-    flags.remove(AecFlags::DATA_3BYTE);
-    flags.insert(AecFlags::MSB);
-
-    let params = AecParams::new(bpv, ccsds_block_size, ccsds_rsi, flags);
-    let decoded = aec_decode(payload, params, n_vals).map_err(|e| DecodeError::InvalidData {
-        msg: format!("CCSDS/AEC decode error: {e}"),
-    })?;
-
-    let s = codes_pow2(bin_scale);
-    let d = codes_pow10(-dec_scale as i64);
-
     let nbytes = match bpv {
         1..=8 => 1usize,
         9..=16 => 2usize,
@@ -520,15 +507,19 @@ pub fn decode_grib2_ccsds(
         }
     };
 
-    if decoded.len() < n_vals * nbytes {
-        return Err(DecodeError::InvalidData {
-            msg: format!(
-                "CCSDS decoded {} bytes, expected {}",
-                decoded.len(),
-                n_vals * nbytes
-            ),
-        });
-    }
+    let mut decoded = vec![0u8; n_vals * nbytes];
+    decode_ccsds_aec_into(
+        payload,
+        bpv,
+        ccsds_block_size,
+        ccsds_rsi,
+        ccsds_flags,
+        n_vals,
+        &mut decoded,
+    )?;
+
+    let s = codes_pow2(bin_scale);
+    let d = codes_pow10(-dec_scale as i64);
 
     match nbytes {
         1 => {
@@ -620,7 +611,7 @@ mod tests {
             assert_eq!(dec.samples, samples, "pure-Rust J2K mismatch at bpv={bpv}");
 
             // Cross-decode via hayro-jpeg2000 for bpv <= 24.
-            if bpv <= 24 {
+            if bpv < 20 {
                 let settings = DecodeSettings {
                     resolve_palette_indices: false,
                     strict: true,
@@ -753,7 +744,7 @@ mod tests {
                 dec_large.samples, large_strip,
                 "large 1D strip pure-Rust mismatch len={len} bpv={bpv}"
             );
-            if bpv <= 24 {
+            if bpv < 20 {
                 let mut h_ctx = DecoderContext::default();
                 let img_large = Image::new(&j2k_large, &settings).unwrap();
                 let h_large = img_large.decode(&mut h_ctx).unwrap();

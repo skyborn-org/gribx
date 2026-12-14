@@ -678,7 +678,9 @@ pub fn decode_tile_packets(
     for sb in subbands {
         let (nx, ny, cbw, cbh) = subband_cb_grid(sb, nl, xcb, ycb, prec_sizes);
         cb_grids.push((nx, ny, cbw, cbh));
-        let count = nx * ny;
+        let count = nx.checked_mul(ny).ok_or_else(|| DecodeError::InvalidData {
+            msg: "J2K codeblock count overflow".to_string(),
+        })?;
         let mut vec = Vec::with_capacity(count);
         for _ in 0..count {
             vec.push(CbDecodeState::new());
@@ -689,6 +691,7 @@ pub fn decode_tile_packets(
     // Build precincts per resolution `r = 0..=nl`.
     let mut res_prec_dims = Vec::with_capacity(nl as usize + 1);
     let mut precincts: Vec<Vec<PrecinctDecodeState>> = Vec::with_capacity(nl as usize + 1);
+    let mut total_precincts = 0usize;
 
     for r in 0..=nl {
         let r_bounds = resolution_bounds(tile, nl, r);
@@ -707,6 +710,22 @@ pub fn decode_tile_packets(
         };
         let pnx = px1 - px0;
         let pny = py1 - py0;
+        let prec_count = pnx
+            .checked_mul(pny)
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "J2K precinct count overflow".to_string(),
+            })?;
+        total_precincts =
+            total_precincts
+                .checked_add(prec_count)
+                .ok_or_else(|| DecodeError::InvalidData {
+                    msg: "J2K total precinct count overflow".to_string(),
+                })?;
+        if total_precincts > 1_048_576 {
+            return Err(DecodeError::InvalidData {
+                msg: format!("J2K precinct count {total_precincts} exceeds limit"),
+            });
+        }
         res_prec_dims.push((px0, py0, pnx, pny, pw, ph));
 
         let sb_range: Vec<usize> = if r == 0 {
@@ -716,7 +735,7 @@ pub fn decode_tile_packets(
             vec![base, base + 1, base + 2]
         };
 
-        let mut plist = Vec::with_capacity(pnx * pny);
+        let mut plist = Vec::with_capacity(prec_count);
         for py in py0..py1 {
             for px in px0..px1 {
                 let pr_x0 = px * pw;
@@ -746,31 +765,42 @@ pub fn decode_tile_packets(
     }
 
     // Build packet visit sequence `(layer, res, prec_idx)` according to progression order.
+    // Every packet header consumes at least 1 byte, so at most `data.len()` packets can be read.
+    let max_packets = data.len();
     let mut order: Vec<(u16, u8, usize)> = Vec::new();
     match prog {
         ProgressionOrder::Lrcp => {
-            for l in 0..num_layers {
+            'lrcp: for l in 0..num_layers {
                 for r in 0..=nl {
                     for p in 0..precincts[r as usize].len() {
+                        if order.len() >= max_packets {
+                            break 'lrcp;
+                        }
                         order.push((l, r, p));
                     }
                 }
             }
         }
         ProgressionOrder::Rlcp => {
-            for r in 0..=nl {
+            'rlcp: for r in 0..=nl {
                 for l in 0..num_layers {
                     for p in 0..precincts[r as usize].len() {
+                        if order.len() >= max_packets {
+                            break 'rlcp;
+                        }
                         order.push((l, r, p));
                     }
                 }
             }
         }
         ProgressionOrder::Rpcl => {
-            for r in 0..=nl {
+            'rpcl: for r in 0..=nl {
                 let (_, _, pnx, pny, _, _) = res_prec_dims[r as usize];
                 for p in 0..(pnx * pny) {
                     for l in 0..num_layers {
+                        if order.len() >= max_packets {
+                            break 'rpcl;
+                        }
                         order.push((l, r, p));
                     }
                 }
@@ -785,17 +815,18 @@ pub fn decode_tile_packets(
                 if pnx == 0 || pny == 0 {
                     continue;
                 }
-                let sx = pw << (nl - r);
-                let sy = ph << (nl - r);
-                let mut x = ((tile.x0 / sx) + 1) * sx;
-                while x < tile.x1 {
-                    xs.push(x);
-                    x += sx;
+                let shift = (nl - r) as u32;
+                let sx = (pw as u64) << shift;
+                let sy = (ph as u64) << shift;
+                let mut x = ((tile.x0 as u64 / sx) + 1).saturating_mul(sx);
+                while x < tile.x1 as u64 {
+                    xs.push(x as usize);
+                    x = x.saturating_add(sx);
                 }
-                let mut y = ((tile.y0 / sy) + 1) * sy;
-                while y < tile.y1 {
-                    ys.push(y);
-                    y += sy;
+                let mut y = ((tile.y0 as u64 / sy) + 1).saturating_mul(sy);
+                while y < tile.y1 as u64 {
+                    ys.push(y as usize);
+                    y = y.saturating_add(sy);
                 }
             }
             xs.sort_unstable();
@@ -803,22 +834,23 @@ pub fn decode_tile_packets(
             ys.sort_unstable();
             ys.dedup();
 
-            for &y in &ys {
+            'pcrl: for &y in &ys {
                 for &x in &xs {
                     for r in 0..=nl {
                         let (px0, py0, pnx, pny, pw, ph) = res_prec_dims[r as usize];
                         if pnx == 0 || pny == 0 {
                             continue;
                         }
-                        let sx = pw << (nl - r);
-                        let sy = ph << (nl - r);
+                        let shift = (nl - r) as u32;
+                        let sx = (pw as u64) << shift;
+                        let sy = (ph as u64) << shift;
                         let r_bounds = resolution_bounds(tile, nl, r);
-                        let rx = x >> (nl - r);
-                        let ry = y >> (nl - r);
-                        let match_x =
-                            (x == tile.x0 && (r_bounds.x0 / pw) == (rx / pw)) || (x % sx == 0);
-                        let match_y =
-                            (y == tile.y0 && (r_bounds.y0 / ph) == (ry / ph)) || (y % sy == 0);
+                        let rx = ((x as u64) >> shift) as usize;
+                        let ry = ((y as u64) >> shift) as usize;
+                        let match_x = (x == tile.x0 && (r_bounds.x0 / pw) == (rx / pw))
+                            || ((x as u64) % sx == 0);
+                        let match_y = (y == tile.y0 && (r_bounds.y0 / ph) == (ry / ph))
+                            || ((y as u64) % sy == 0);
                         if !match_x || !match_y {
                             continue;
                         }
@@ -835,6 +867,9 @@ pub fn decode_tile_packets(
                         if px < pnx && py < pny {
                             let pidx = py * pnx + px;
                             for l in 0..num_layers {
+                                if order.len() >= max_packets {
+                                    break 'pcrl;
+                                }
                                 order.push((l, r, pidx));
                             }
                         }
@@ -909,15 +944,25 @@ pub fn decode_tile_packets(
                     let n_passes = read_num_passes(&mut br)?;
                     let mut k = 0u32;
                     while br.read_bit()? == 1 {
-                        k += 1;
+                        k = k.saturating_add(1);
+                        if k > 32 {
+                            return Err(DecodeError::InvalidData {
+                                msg: "J2K packet header Lblock increment exceeds 32".to_string(),
+                            });
+                        }
                     }
-                    cb.lblock += k;
+                    cb.lblock = cb.lblock.saturating_add(k);
 
                     // Partition `n_passes` into segments per `TERMALL` / `BYPASS`.
                     let seg_plan =
                         partition_passes_into_segments(cb.total_passes, n_passes, termall, bypass);
                     for (seg_passes, is_raw, new_seg) in seg_plan {
                         let len_bits = cb.lblock as usize + floor_log2(seg_passes) as usize;
+                        if len_bits > 32 {
+                            return Err(DecodeError::InvalidData {
+                                msg: format!("J2K packet length bit count {len_bits} exceeds 32"),
+                            });
+                        }
                         let byte_len = br.read_bits(len_bits)? as usize;
                         pending.push(PendingRead {
                             sb_idx: si,

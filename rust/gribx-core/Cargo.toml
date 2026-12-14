@@ -18,4 +18,3 @@ md-5 = { workspace = true }
 rayon = { workspace = true }
 hayro-jpeg2000 = { workspace = true }
 png = { workspace = true }
-rust-aec = { workspace = true }

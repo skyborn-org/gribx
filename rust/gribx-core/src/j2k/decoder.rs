@@ -9,6 +9,9 @@ use super::dwt::{build_subbands, dwt_53_inverse_2d, dwt_97_inverse_2d, Rect, Sub
 use super::tier1::decode_codeblock;
 use super::tier2::{decode_tile_packets, subband_cb_grid, ProgressionOrder};
 
+const MAX_J2K_SAMPLES: usize = 256 * 1024 * 1024;
+const MAX_J2K_TILES: usize = 65_536;
+
 /// Result of decoding a 1-component JPEG2000 codestream at full `u32` precision.
 #[derive(Clone, Debug)]
 pub struct DecodedJ2k {
@@ -76,11 +79,31 @@ fn parse_cod_body(body: &[u8]) -> Result<CodingParams, DecodeError> {
     let csty = body[0];
     let prog = ProgressionOrder::from_byte(body[1])?;
     let num_layers = u16_be(&body[2..4]);
+    if num_layers == 0 {
+        return Err(DecodeError::InvalidData {
+            msg: "invalid J2K COD num_layers=0".to_string(),
+        });
+    }
     let nl = body[5];
+    if nl > 32 {
+        return Err(DecodeError::InvalidData {
+            msg: format!("J2K decomposition levels {nl} exceeds ISO maximum 32"),
+        });
+    }
     let xcb = (body[6] & 0x0F) + 2;
     let ycb = (body[7] & 0x0F) + 2;
+    if xcb > 10 || ycb > 10 || xcb + ycb > 12 {
+        return Err(DecodeError::InvalidData {
+            msg: format!("invalid J2K codeblock exponents xcb={xcb}, ycb={ycb}"),
+        });
+    }
     let cbstyle = body[8];
     let wavelet = body[9];
+    if wavelet > 1 {
+        return Err(DecodeError::InvalidData {
+            msg: format!("unsupported J2K wavelet transform {wavelet}"),
+        });
+    }
     let prec_sizes = parse_prec_sizes(&body[10..], csty, nl)?;
     Ok(CodingParams {
         csty,
@@ -118,10 +141,25 @@ fn parse_coc_override(
     let rest = &body[comp_bytes..];
     let scoc = rest[0];
     let nl = rest[1];
+    if nl > 32 {
+        return Err(DecodeError::InvalidData {
+            msg: format!("J2K COC decomposition levels {nl} exceeds ISO maximum 32"),
+        });
+    }
     let xcb = (rest[2] & 0x0F) + 2;
     let ycb = (rest[3] & 0x0F) + 2;
+    if xcb > 10 || ycb > 10 || xcb + ycb > 12 {
+        return Err(DecodeError::InvalidData {
+            msg: format!("invalid J2K COC codeblock exponents xcb={xcb}, ycb={ycb}"),
+        });
+    }
     let cbstyle = rest[4];
     let wavelet = rest[5];
+    if wavelet > 1 {
+        return Err(DecodeError::InvalidData {
+            msg: format!("unsupported J2K COC wavelet transform {wavelet}"),
+        });
+    }
     let csty = (base.csty & !0x01) | (scoc & 0x01);
     let prec_sizes = parse_prec_sizes(&rest[6..], csty, nl)?;
     Ok(Some(CodingParams {
@@ -242,8 +280,99 @@ fn read_marker_segment(data: &[u8], pos: &mut usize) -> Result<(u16, usize, usiz
     Ok((marker, body_start, body_end))
 }
 
+fn decode_subbands<T: Clone + Default, S, F>(
+    subbands: &[SubbandGeom],
+    pkt_cbs: &[Vec<super::tier2::DecodedCbPackets>],
+    t_cod: &CodingParams,
+    t_qcd: &QuantParams,
+    mut make_scale: S,
+    mut map_sample: F,
+) -> Result<Vec<Vec<T>>, DecodeError>
+where
+    S: FnMut(u8, u16, &SubbandGeom) -> f64,
+    F: FnMut(u64, u8, bool, f64) -> T,
+{
+    let mut sb_data: Vec<Vec<T>> = Vec::with_capacity(subbands.len());
+    for (si, sb) in subbands.iter().enumerate() {
+        if sb.bounds.is_empty() {
+            sb_data.push(Vec::new());
+            continue;
+        }
+        let (eps, mu) = t_qcd.subband_q(si, sb, t_cod.nl)?;
+        let m_b = t_qcd
+            .guard_bits
+            .checked_add(eps)
+            .and_then(|s| s.checked_sub(1))
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: format!(
+                    "invalid J2K quantization parameters (guard_bits={}, eps={eps})",
+                    t_qcd.guard_bits
+                ),
+            })?;
+        let scale = make_scale(eps, mu, sb);
+        let (cb_nx, cb_ny, cbw, cbh) =
+            subband_cb_grid(sb, t_cod.nl, t_cod.xcb, t_cod.ycb, &t_cod.prec_sizes);
+        let sb_w = sb.bounds.width();
+        let sb_h = sb.bounds.height();
+        let sb_cb_x0 = sb.bounds.x0 / cbw;
+        let sb_cb_y0 = sb.bounds.y0 / cbh;
+        let mut coeffs = vec![T::default(); sb_w * sb_h];
+
+        for cy in 0..cb_ny {
+            let gy0 = (sb_cb_y0 + cy) * cbh;
+            let ly0 = gy0.max(sb.bounds.y0) - sb.bounds.y0;
+            let ly1 = (gy0 + cbh).min(sb.bounds.y1) - sb.bounds.y0;
+            let ch = ly1 - ly0;
+            for cx in 0..cb_nx {
+                let gx0 = (sb_cb_x0 + cx) * cbw;
+                let lx0 = gx0.max(sb.bounds.x0) - sb.bounds.x0;
+                let lx1 = (gx0 + cbw).min(sb.bounds.x1) - sb.bounds.x0;
+                let cw = lx1 - lx0;
+                let cb_pkt = &pkt_cbs[si][cy * cb_nx + cx];
+                if cb_pkt.total_passes == 0 {
+                    continue;
+                }
+                let dec = decode_codeblock(
+                    cw,
+                    ch,
+                    sb.orientation,
+                    t_cod.cbstyle,
+                    m_b,
+                    cb_pkt.zero_bitplanes,
+                    cb_pkt.total_passes,
+                    &cb_pkt.segments,
+                );
+                for y in 0..ch {
+                    let dst_row = (ly0 + y) * sb_w;
+                    let src_row = y * cw;
+                    for x in 0..cw {
+                        let raw_mag = dec.mags[src_row + x];
+                        if raw_mag == 0 {
+                            continue;
+                        }
+                        let bp_last = dec.last_bps[src_row + x];
+                        coeffs[dst_row + lx0 + x] =
+                            map_sample(raw_mag, bp_last, dec.signs[src_row + x], scale);
+                    }
+                }
+            }
+        }
+        sb_data.push(coeffs);
+    }
+    Ok(sb_data)
+}
+
 /// Decode a raw ISO/IEC 15444-1 JPEG2000 codestream (`1..=32`-bit single component).
 pub fn decode_j2k_u32(payload: &[u8]) -> Result<DecodedJ2k, DecodeError> {
+    decode_j2k_u32_with_expected(payload, None)
+}
+
+/// Decode a raw ISO/IEC 15444-1 JPEG2000 codestream (`1..=32`-bit single component),
+/// validating image dimensions against `expected_samples` before allocating buffers.
+pub fn decode_j2k_u32_with_expected(
+    payload: &[u8],
+    expected_samples: Option<usize>,
+) -> Result<DecodedJ2k, DecodeError> {
     if payload.len() < 4 || payload[0] != 0xFF || payload[1] != 0x4F {
         return Err(DecodeError::InvalidData {
             msg: "missing JPEG2000 SOC marker".to_string(),
@@ -339,18 +468,51 @@ pub fn decode_j2k_u32(payload: &[u8]) -> Result<DecodedJ2k, DecodeError> {
             msg: "JPEG2000 codestream missing SIZ marker".to_string(),
         });
     }
+    if is_signed {
+        return Err(DecodeError::InvalidData {
+            msg: "signed JPEG2000 components are not supported (expected unsigned GRIB2 samples)"
+                .to_string(),
+        });
+    }
     if bit_depth == 0 || bit_depth > 32 {
         return Err(DecodeError::InvalidData {
             msg: format!("JPEG2000 bit depth {bit_depth} outside 1..=32"),
         });
     }
-    if xsiz <= xosiz || ysiz <= yosiz || xtsiz == 0 || ytsiz == 0 {
+    if xsiz <= xosiz
+        || ysiz <= yosiz
+        || xtsiz == 0
+        || ytsiz == 0
+        || xtosiz > xosiz
+        || ytosiz > yosiz
+        || xosiz >= xtosiz.saturating_add(xtsiz)
+        || yosiz >= ytosiz.saturating_add(ytsiz)
+    {
         return Err(DecodeError::InvalidData {
             msg: "invalid JPEG2000 SIZ dimensions".to_string(),
         });
     }
     let width = xsiz - xosiz;
     let height = ysiz - yosiz;
+    let total_samples = width
+        .checked_mul(height)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "JPEG2000 image dimensions overflow".to_string(),
+        })?;
+    if total_samples > MAX_J2K_SAMPLES {
+        return Err(DecodeError::InvalidData {
+            msg: format!("JPEG2000 sample count {total_samples} exceeds cap {MAX_J2K_SAMPLES}"),
+        });
+    }
+    if let Some(expected) = expected_samples {
+        if total_samples != expected {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "JPEG2000 SIZ dimensions {width}x{height}={total_samples} do not match expected {expected}"
+                ),
+            });
+        }
+    }
     let cod = main_cod.ok_or_else(|| DecodeError::InvalidData {
         msg: "JPEG2000 codestream missing COD marker".to_string(),
     })?;
@@ -366,6 +528,11 @@ pub fn decode_j2k_u32(payload: &[u8]) -> Result<DecodedJ2k, DecodeError> {
             .ok_or_else(|| DecodeError::InvalidData {
                 msg: "J2K tile count overflow".to_string(),
             })?;
+    if num_tiles > MAX_J2K_TILES {
+        return Err(DecodeError::InvalidData {
+            msg: format!("J2K tile count {num_tiles} exceeds ISO limit {MAX_J2K_TILES}"),
+        });
+    }
 
     struct TileAccum<'a> {
         cod: Option<CodingParams>,
@@ -450,7 +617,11 @@ pub fn decode_j2k_u32(payload: &[u8]) -> Result<DecodedJ2k, DecodeError> {
                 payload.len()
             }
         } else {
-            let end = sot_start + psot;
+            let end = sot_start
+                .checked_add(psot)
+                .ok_or_else(|| DecodeError::InvalidData {
+                    msg: "J2K Psot overflow".to_string(),
+                })?;
             if end < data_start {
                 return Err(DecodeError::InvalidData {
                     msg: "J2K Psot smaller than tile-part header".to_string(),
@@ -464,12 +635,8 @@ pub fn decode_j2k_u32(payload: &[u8]) -> Result<DecodedJ2k, DecodeError> {
         pos = data_end;
     }
 
-    let mut out = vec![0u32; width * height];
-    let dc_shift = if is_signed {
-        0i64
-    } else {
-        1i64 << (bit_depth - 1)
-    };
+    let mut out = vec![0u32; total_samples];
+    let dc_shift = 1i64 << (bit_depth - 1);
     let max_sample = if bit_depth == 32 {
         u32::MAX as i64
     } else {
@@ -528,59 +695,26 @@ pub fn decode_j2k_u32(payload: &[u8]) -> Result<DecodedJ2k, DecodeError> {
 
             if t_cod.wavelet == 1 {
                 // 5/3 reversible in i64
-                let mut sb_data: Vec<Vec<i64>> = Vec::with_capacity(subbands.len());
-                for (si, sb) in subbands.iter().enumerate() {
-                    if sb.bounds.is_empty() {
-                        sb_data.push(Vec::new());
-                        continue;
-                    }
-                    let (eps, _) = t_qcd.subband_q(si, sb, t_cod.nl)?;
-                    let m_b = t_qcd.guard_bits + eps - 1;
-                    let (cb_nx, cb_ny, cbw, cbh) =
-                        subband_cb_grid(sb, t_cod.nl, t_cod.xcb, t_cod.ycb, &t_cod.prec_sizes);
-                    let sb_w = sb.bounds.width();
-                    let sb_h = sb.bounds.height();
-                    let sb_cb_x0 = sb.bounds.x0 / cbw;
-                    let sb_cb_y0 = sb.bounds.y0 / cbh;
-                    let mut coeffs = vec![0i64; sb_w * sb_h];
-
-                    for cy in 0..cb_ny {
-                        let gy0 = (sb_cb_y0 + cy) * cbh;
-                        let ly0 = gy0.max(sb.bounds.y0) - sb.bounds.y0;
-                        let ly1 = (gy0 + cbh).min(sb.bounds.y1) - sb.bounds.y0;
-                        let ch = ly1 - ly0;
-                        for cx in 0..cb_nx {
-                            let gx0 = (sb_cb_x0 + cx) * cbw;
-                            let lx0 = gx0.max(sb.bounds.x0) - sb.bounds.x0;
-                            let lx1 = (gx0 + cbw).min(sb.bounds.x1) - sb.bounds.x0;
-                            let cw = lx1 - lx0;
-                            let cb_pkt = &pkt_cbs[si][cy * cb_nx + cx];
-                            if cb_pkt.total_passes == 0 {
-                                continue;
-                            }
-                            let dec = decode_codeblock(
-                                cw,
-                                ch,
-                                sb.orientation,
-                                t_cod.cbstyle,
-                                m_b,
-                                cb_pkt.zero_bitplanes,
-                                cb_pkt.total_passes,
-                                &cb_pkt.segments,
-                            );
-                            for y in 0..ch {
-                                let dst_row = (ly0 + y) * sb_w;
-                                let src_row = y * cw;
-                                for x in 0..cw {
-                                    let mag = dec.mags[src_row + x] as i64;
-                                    coeffs[dst_row + lx0 + x] =
-                                        if dec.signs[src_row + x] { -mag } else { mag };
-                                }
-                            }
+                let sb_data = decode_subbands(
+                    &subbands,
+                    &pkt_cbs,
+                    t_cod,
+                    t_qcd,
+                    |_, _, _| 1.0,
+                    |raw_mag, bp_last, sign, _| {
+                        let mid = if bp_last > 0 {
+                            1u64 << (bp_last - 1)
+                        } else {
+                            0
+                        };
+                        let mag = (raw_mag + mid) as i64;
+                        if sign {
+                            -mag
+                        } else {
+                            mag
                         }
-                    }
-                    sb_data.push(coeffs);
-                }
+                    },
+                )?;
 
                 let recon = dwt_53_inverse_2d(&sb_data, tile_rect, t_cod.nl);
                 let tw = tile_rect.width();
@@ -597,67 +731,25 @@ pub fn decode_j2k_u32(payload: &[u8]) -> Result<DecodedJ2k, DecodeError> {
                 }
             } else {
                 // 9/7 irreversible in f64
-                let mut sb_data: Vec<Vec<f64>> = Vec::with_capacity(subbands.len());
-                for (si, sb) in subbands.iter().enumerate() {
-                    if sb.bounds.is_empty() {
-                        sb_data.push(Vec::new());
-                        continue;
-                    }
-                    let (eps, mu) = t_qcd.subband_q(si, sb, t_cod.nl)?;
-                    let m_b = t_qcd.guard_bits + eps - 1;
-                    let r_b = bit_depth as i32 + sb.orientation.gain() as i32;
-                    let delta_b = 2.0_f64.powi(r_b - eps as i32) * (1.0 + (mu as f64) / 2048.0);
-                    let (cb_nx, cb_ny, cbw, cbh) =
-                        subband_cb_grid(sb, t_cod.nl, t_cod.xcb, t_cod.ycb, &t_cod.prec_sizes);
-                    let sb_w = sb.bounds.width();
-                    let sb_h = sb.bounds.height();
-                    let sb_cb_x0 = sb.bounds.x0 / cbw;
-                    let sb_cb_y0 = sb.bounds.y0 / cbh;
-                    let mut coeffs = vec![0.0_f64; sb_w * sb_h];
-
-                    for cy in 0..cb_ny {
-                        let gy0 = (sb_cb_y0 + cy) * cbh;
-                        let ly0 = gy0.max(sb.bounds.y0) - sb.bounds.y0;
-                        let ly1 = (gy0 + cbh).min(sb.bounds.y1) - sb.bounds.y0;
-                        let ch = ly1 - ly0;
-                        for cx in 0..cb_nx {
-                            let gx0 = (sb_cb_x0 + cx) * cbw;
-                            let lx0 = gx0.max(sb.bounds.x0) - sb.bounds.x0;
-                            let lx1 = (gx0 + cbw).min(sb.bounds.x1) - sb.bounds.x0;
-                            let cw = lx1 - lx0;
-                            let cb_pkt = &pkt_cbs[si][cy * cb_nx + cx];
-                            if cb_pkt.total_passes == 0 {
-                                continue;
-                            }
-                            let dec = decode_codeblock(
-                                cw,
-                                ch,
-                                sb.orientation,
-                                t_cod.cbstyle,
-                                m_b,
-                                cb_pkt.zero_bitplanes,
-                                cb_pkt.total_passes,
-                                &cb_pkt.segments,
-                            );
-                            let mid_offset = 0.5 * ((1u64 << dec.last_bp) as f64);
-                            for y in 0..ch {
-                                let dst_row = (ly0 + y) * sb_w;
-                                let src_row = y * cw;
-                                for x in 0..cw {
-                                    let mag = dec.mags[src_row + x];
-                                    if mag == 0 {
-                                        continue;
-                                    }
-                                    let mag_f = (mag as f64) + mid_offset;
-                                    let val = mag_f * delta_b;
-                                    coeffs[dst_row + lx0 + x] =
-                                        if dec.signs[src_row + x] { -val } else { val };
-                                }
-                            }
+                let sb_data = decode_subbands(
+                    &subbands,
+                    &pkt_cbs,
+                    t_cod,
+                    t_qcd,
+                    |eps, mu, sb| {
+                        let r_b = bit_depth as i32 + sb.orientation.gain() as i32;
+                        2.0_f64.powi(r_b - eps as i32) * (1.0 + (mu as f64) / 2048.0)
+                    },
+                    |raw_mag, bp_last, sign, delta_b| {
+                        let mid_offset = 0.5 * ((1u64 << bp_last) as f64);
+                        let val = ((raw_mag as f64) + mid_offset) * delta_b;
+                        if sign {
+                            -val
+                        } else {
+                            val
                         }
-                    }
-                    sb_data.push(coeffs);
-                }
+                    },
+                )?;
 
                 let recon = dwt_97_inverse_2d(&sb_data, tile_rect, t_cod.nl);
                 let tw = tile_rect.width();
@@ -717,5 +809,158 @@ mod tests {
             &dec_lossy.samples[..10],
             &[29976, 32450, 34770, 36792, 38391, 39466, 39951, 39816, 39069, 37757]
         );
+    }
+
+    #[test]
+    fn malformed_siz_cod_qcd_and_signed_return_invalid_data_without_panics() {
+        let samples = vec![100u32, 200, 300, 400];
+        let valid = crate::j2k::encode_j2k_u32(&samples, 2, 2, 25, false, 255).unwrap();
+
+        let find_marker = |buf: &[u8], marker: [u8; 2]| -> usize {
+            buf.windows(2).position(|w| w == marker).unwrap()
+        };
+
+        // 1. xtosiz > xsiz underflow
+        let mut p1 = valid.clone();
+        let siz = find_marker(&p1, [0xFF, 0x51]);
+        p1[siz + 4 + 26..siz + 4 + 30].copy_from_slice(&16u32.to_be_bytes());
+        assert!(matches!(
+            decode_j2k_u32(&p1),
+            Err(DecodeError::InvalidData { .. })
+        ));
+
+        // 2. huge xsiz/ysiz OOM guard
+        let mut p2 = valid.clone();
+        p2[siz + 4 + 2..siz + 4 + 6].copy_from_slice(&(1u32 << 30).to_be_bytes());
+        p2[siz + 4 + 6..siz + 4 + 10].copy_from_slice(&(1u32 << 30).to_be_bytes());
+        assert!(matches!(
+            decode_j2k_u32(&p2),
+            Err(DecodeError::InvalidData { .. })
+        ));
+
+        // 3. expected_samples mismatch
+        assert!(matches!(
+            decode_j2k_u32_with_expected(&valid, Some(8)),
+            Err(DecodeError::InvalidData { .. })
+        ));
+
+        // 4. guard_bits=0, eps=0 -> m_b underflow prevented
+        let mut p3 = valid.clone();
+        let qcd = find_marker(&p3, [0xFF, 0x5C]);
+        let lqcd = u16::from_be_bytes([p3[qcd + 2], p3[qcd + 3]]) as usize;
+        p3[qcd + 4] = 0x00;
+        for b in &mut p3[qcd + 5..qcd + 2 + lqcd] {
+            *b = 0x00;
+        }
+        assert!(matches!(
+            decode_j2k_u32(&p3),
+            Err(DecodeError::InvalidData { .. })
+        ));
+
+        // 5. signed component rejected cleanly
+        let mut p4 = valid.clone();
+        p4[siz + 4 + 36] |= 0x80;
+        assert!(matches!(
+            decode_j2k_u32(&p4),
+            Err(DecodeError::InvalidData { .. })
+        ));
+
+        // 6. nl > 32 and xcb + ycb > 12 rejected cleanly
+        let cod = find_marker(&valid, [0xFF, 0x52]);
+        let mut p5 = valid.clone();
+        p5[cod + 4 + 5] = 65; // nl = 65 > 32
+        assert!(matches!(
+            decode_j2k_u32(&p5),
+            Err(DecodeError::InvalidData { .. })
+        ));
+
+        let mut p6 = valid;
+        p6[cod + 4 + 6] = 8; // xcb = 10
+        p6[cod + 4 + 7] = 8; // ycb = 10 -> xcb + ycb = 20 > 12
+        assert!(matches!(
+            decode_j2k_u32(&p6),
+            Err(DecodeError::InvalidData { .. })
+        ));
+    }
+
+    #[test]
+    fn tier1_per_sample_last_bp_tracks_mid_bitplane_truncation() {
+        use super::super::dwt::SubbandOrientation;
+        use super::super::tier1::{encode_codeblock, CodeblockSegment};
+
+        // Sample 0 is significant at bp=3 (val=10=0b1010); Sample 1 becomes significant at bp=1 (val=2=0b0010).
+        // Truncate after pass 6 (bitplane 1 SPP):
+        // - bp=3 CUP (pass 1)
+        // - bp=2 SPP (pass 2), MRP (pass 3), CUP (pass 4)
+        // - bp=1 SPP (pass 5) -> sample 1 becomes sig at bp=1, while sample 0 was NOT refined at bp=1!
+        let coeffs = vec![10i64, 2, 0, 0];
+        let enc = encode_codeblock(&coeffs, 2, 2, SubbandOrientation::Ll, 8, 1.0, false);
+        let zbp = enc.zero_bitplanes;
+        let data = enc.into_bytes(5);
+        let dec = decode_codeblock(
+            2,
+            2,
+            SubbandOrientation::Ll,
+            0,
+            8,
+            zbp,
+            5,
+            &[CodeblockSegment {
+                is_raw: false,
+                num_passes: 5,
+                data,
+            }],
+        );
+        assert_eq!(dec.last_bp, 1);
+        assert_eq!(dec.mags[0], 8);
+        assert_eq!(dec.last_bps[0], 2); // refined at bp=2, NOT bp=1
+        assert_eq!(dec.mags[1], 2);
+        assert_eq!(dec.last_bps[1], 1); // became significant at bp=1
+
+        // 5/3 reversible midpoint reconstruction for truncated codeblocks:
+        // sample 0 has last_bp=2 -> midpoint 1<<(2-1) = 2 -> 8+2 = 10 (exact!).
+        // sample 1 has last_bp=1 -> midpoint 1<<(1-1) = 1 -> 2+1 = 3.
+        let rev_recon: Vec<i64> = (0..4)
+            .map(|i| {
+                let raw_mag = dec.mags[i];
+                if raw_mag == 0 {
+                    return 0;
+                }
+                let bp_last = dec.last_bps[i];
+                let mid = if bp_last > 0 {
+                    1u64 << (bp_last - 1)
+                } else {
+                    0
+                };
+                let mag = (raw_mag + mid) as i64;
+                if dec.signs[i] {
+                    -mag
+                } else {
+                    mag
+                }
+            })
+            .collect();
+        assert_eq!(rev_recon, vec![10, 3, 0, 0]);
+
+        // 9/7 irreversible midpoint reconstruction:
+        // sample 0 has last_bp=2 -> 0.5 * (1<<2) = 2.0 -> 8 + 2.0 = 10.0.
+        // sample 1 has last_bp=1 -> 0.5 * (1<<1) = 1.0 -> 2 + 1.0 = 3.0.
+        let irrev_recon: Vec<f64> = (0..4)
+            .map(|i| {
+                let raw_mag = dec.mags[i];
+                if raw_mag == 0 {
+                    return 0.0;
+                }
+                let bp_last = dec.last_bps[i];
+                let mid_offset = 0.5 * ((1u64 << bp_last) as f64);
+                let val = (raw_mag as f64) + mid_offset;
+                if dec.signs[i] {
+                    -val
+                } else {
+                    val
+                }
+            })
+            .collect();
+        assert_eq!(irrev_recon, vec![10.0, 3.0, 0.0, 0.0]);
     }
 }

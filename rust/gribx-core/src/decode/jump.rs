@@ -16,7 +16,6 @@
 use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
-use rust_aec::{decode_into as aec_decode_into, flags_from_grib2_ccsds_flags, AecFlags, AecParams};
 
 use crate::bitstream::{
     codes_pow10, codes_pow2, f32_be, f64_be, ibm_to_f64, read_bits_unchecked, signed2, u16_be,
@@ -25,7 +24,9 @@ use crate::bitstream::{
 use crate::decode::decode_submessage;
 use crate::decode::scanning::{grib1_bitmap, grib2_bitmap, BitmapRef};
 use crate::decode::DecodeOptions;
-use crate::encode::{CCSDS_FLAG_DATA_PREPROCESS, CCSDS_FLAG_PAD_RSI, CCSDS_FLAG_RESTRICTED};
+use crate::encode::{
+    CCSDS_FLAG_DATA_PREPROCESS, CCSDS_FLAG_DATA_SIGNED, CCSDS_FLAG_PAD_RSI, CCSDS_FLAG_RESTRICTED,
+};
 use crate::error::DecodeError;
 use crate::grid::GridInfo;
 use crate::header::{GribFile, SubmessageMeta, SubmessageRef};
@@ -480,6 +481,11 @@ impl CcsdsRsiIndex {
                         let fill1 = rsi_u.saturating_sub(block_in_rsi);
                         let fill2 = 64usize.saturating_sub(block_in_rsi % 64);
                         z_blocks = fill1.min(fill2);
+                        if z_blocks == 0 {
+                            return Err(DecodeError::InvalidData {
+                                msg: "CCSDS zero-block ROS resolved to 0 blocks".to_string(),
+                            });
+                        }
                     } else if z_blocks > ROS {
                         z_blocks -= 1;
                     }
@@ -540,7 +546,7 @@ impl CcsdsRsiIndex {
 
             samples_done = samples_done.saturating_add(bs);
             block_in_rsi = block_in_rsi.saturating_add(1);
-            if preprocess && block_in_rsi >= rsi_u {
+            if block_in_rsi >= rsi_u {
                 block_in_rsi = 0;
                 if pad_rsi {
                     r.align_to_byte();
@@ -552,7 +558,7 @@ impl CcsdsRsiIndex {
                 rsi_samples,
                 num_rsis,
                 r.bit_pos as u64,
-                block_in_rsi == 0 || (!preprocess && !pad_rsi),
+                block_in_rsi == 0 || !pad_rsi,
             );
         }
 
@@ -637,11 +643,6 @@ impl CcsdsRsiIndex {
             is_disjoint_sorted = req_intervals.windows(2).all(|w| w[0].1 <= w[1].0);
         }
 
-        let mut flags = flags_from_grib2_ccsds_flags(self.flags);
-        flags.remove(AecFlags::DATA_3BYTE);
-        flags.insert(AecFlags::MSB);
-        let aec_params = AecParams::new(self.bpv, self.block_size as u32, self.rsi as u32, flags);
-
         let mut shift_buf: Vec<u8> = Vec::new();
         let mut decoded_bytes: Vec<u8> = Vec::new();
 
@@ -684,10 +685,17 @@ impl CcsdsRsiIndex {
                 decoded_bytes.resize(dec_len, 0);
             }
             let dec_buf = &mut decoded_bytes[..dec_len];
-            aec_decode_into(rsi_slice, aec_params, count, dec_buf).map_err(|e| {
-                DecodeError::InvalidData {
-                    msg: format!("CCSDS/AEC RSI {anchor_rsi} decode error: {e}"),
-                }
+            decode_ccsds_aec_into(
+                rsi_slice,
+                self.bpv,
+                self.block_size as u8,
+                self.rsi,
+                self.flags,
+                count,
+                dec_buf,
+            )
+            .map_err(|e| DecodeError::InvalidData {
+                msg: format!("CCSDS/AEC RSI {anchor_rsi} decode error: {e}"),
             })?;
 
             let start_pos = if is_disjoint_sorted {
@@ -721,6 +729,390 @@ impl CcsdsRsiIndex {
 
         Ok(())
     }
+}
+
+#[inline]
+fn sign_extend_u32(raw: u32, bits: u8) -> i64 {
+    if bits == 32 {
+        return (raw as i32) as i64;
+    }
+    let shift = 32 - bits as u32;
+    (((raw << shift) as i32) >> shift) as i64
+}
+
+#[inline]
+fn mask_bpv(v: i64, bits: u8) -> u32 {
+    if bits == 32 {
+        v as u32
+    } else {
+        (v as u32) & ((1u32 << bits) - 1)
+    }
+}
+
+#[inline]
+fn inverse_preprocess_step(x_prev: i64, d: u32, bits_per_sample: u8, signed: bool) -> i64 {
+    let d_u64 = d as u64;
+    if signed {
+        let signed_max: i64 = (1i64 << (bits_per_sample - 1)) - 1;
+        let signed_min: i64 = -signed_max - 1;
+        let theta = if x_prev < 0 {
+            (x_prev - signed_min) as u64
+        } else {
+            (signed_max - x_prev) as u64
+        };
+        if d_u64 <= (theta << 1) {
+            if (d_u64 & 1) == 0 {
+                x_prev + (d_u64 >> 1) as i64
+            } else {
+                x_prev - ((d_u64 + 1) >> 1) as i64
+            }
+        } else if x_prev < 0 {
+            signed_min + d_u64 as i64
+        } else {
+            signed_max - d_u64 as i64
+        }
+    } else {
+        let unsigned_max: u64 = u64::MAX >> (64 - bits_per_sample as u32);
+        let x_prev_u = x_prev as u64;
+        let med: u64 = (unsigned_max >> 1) + 1;
+        let mask: u64 = if (x_prev_u & med) != 0 {
+            unsigned_max
+        } else {
+            0
+        };
+        let theta = mask ^ x_prev_u;
+        let x_curr_u = if d_u64 <= (theta << 1) {
+            if (d_u64 & 1) == 0 {
+                x_prev_u + (d_u64 >> 1)
+            } else {
+                x_prev_u - ((d_u64 + 1) >> 1)
+            }
+        } else {
+            mask ^ d_u64
+        };
+        x_curr_u as i64
+    }
+}
+
+#[inline]
+fn decode_second_extension_pair(m: u32) -> (u32, u32) {
+    let m64 = m as u64;
+    let mut s = ((((8.0 * (m64 as f64) + 1.0).sqrt()) - 1.0) * 0.5) as u64;
+    while (s + 1) * (s + 2) / 2 <= m64 {
+        s += 1;
+    }
+    while s * (s + 1) / 2 > m64 {
+        s -= 1;
+    }
+    let b = m64 - s * (s + 1) / 2;
+    let a = s - b;
+    (a as u32, b as u32)
+}
+
+#[inline]
+fn write_be_sample(out: &mut [u8], idx: usize, val: u32, nbytes: usize) {
+    let pos = idx * nbytes;
+    match nbytes {
+        1 => out[pos] = val as u8,
+        2 => out[pos..pos + 2].copy_from_slice(&(val as u16).to_be_bytes()),
+        4 => out[pos..pos + 4].copy_from_slice(&val.to_be_bytes()),
+        _ => unreachable!(),
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn write_decoded_ccsds_block(
+    out: &mut [u8],
+    samples_written: usize,
+    write_count: usize,
+    nbytes: usize,
+    bpv: u8,
+    preprocess: bool,
+    signed: bool,
+    ref_raw: Option<u32>,
+    coded_buf: &[u32],
+    x_prev: &mut i64,
+) {
+    if preprocess {
+        let mut pos = 0usize;
+        if let Some(rr) = ref_raw {
+            *x_prev = if signed {
+                sign_extend_u32(rr, bpv)
+            } else {
+                rr as i64
+            };
+            write_be_sample(out, samples_written, rr, nbytes);
+            pos = 1;
+        }
+        let rem_write = write_count.saturating_sub(pos);
+        for (i, &coded) in coded_buf[..rem_write].iter().enumerate() {
+            *x_prev = inverse_preprocess_step(*x_prev, coded, bpv, signed);
+            write_be_sample(
+                out,
+                samples_written + pos + i,
+                mask_bpv(*x_prev, bpv),
+                nbytes,
+            );
+        }
+    } else {
+        for (i, &coded) in coded_buf[..write_count].iter().enumerate() {
+            write_be_sample(
+                out,
+                samples_written + i,
+                mask_bpv(coded as i64, bpv),
+                nbytes,
+            );
+        }
+    }
+}
+
+/// Pure-Rust CCSDS 121.0-B-3 Adaptive Entropy Coding (AEC) decoder writing big-endian
+/// `1`/`2`/`4`-byte samples into `out`.
+pub(crate) fn decode_ccsds_aec_into(
+    payload: &[u8],
+    bpv: u8,
+    block_size: u8,
+    rsi: u16,
+    flags: u8,
+    n_vals: usize,
+    out: &mut [u8],
+) -> Result<(), DecodeError> {
+    if !(1..=32).contains(&bpv) {
+        return Err(DecodeError::InvalidData {
+            msg: format!("invalid CCSDS bitsPerValue {bpv}"),
+        });
+    }
+    if !matches!(block_size, 8 | 16 | 32 | 64) {
+        return Err(DecodeError::InvalidData {
+            msg: format!("invalid CCSDS block_size {block_size}"),
+        });
+    }
+    if rsi == 0 {
+        return Err(DecodeError::InvalidData {
+            msg: "invalid CCSDS rsi 0".to_string(),
+        });
+    }
+    let nbytes = match bpv {
+        1..=8 => 1usize,
+        9..=16 => 2usize,
+        17..=32 => 4usize,
+        _ => unreachable!(),
+    };
+    let req_bytes = n_vals.saturating_mul(nbytes);
+    if out.len() < req_bytes {
+        return Err(DecodeError::BufferTooSmall {
+            expected: req_bytes,
+            actual: out.len(),
+        });
+    }
+    if n_vals == 0 {
+        return Ok(());
+    }
+
+    let preprocess = (flags & CCSDS_FLAG_DATA_PREPROCESS) != 0;
+    let signed = (flags & CCSDS_FLAG_DATA_SIGNED) != 0;
+    let restricted = (flags & CCSDS_FLAG_RESTRICTED) != 0;
+    let pad_rsi = (flags & CCSDS_FLAG_PAD_RSI) != 0;
+
+    let mut id_len = if bpv > 16 {
+        5usize
+    } else if bpv > 8 {
+        4usize
+    } else {
+        3usize
+    };
+    if restricted && bpv <= 4 {
+        id_len = if bpv <= 2 { 1 } else { 2 };
+    }
+    let max_id = (1u32 << id_len) - 1;
+
+    let bs = block_size as usize;
+    let rsi_u = rsi as usize;
+    let mut r = ScanBits::new(payload);
+    let mut x_prev = 0i64;
+    let mut block_in_rsi = 0usize;
+    let mut samples_written = 0usize;
+    let mut coded_buf = [0u32; 64];
+
+    while samples_written < n_vals {
+        let at_rsi_start = preprocess && block_in_rsi == 0;
+        let id = r.read_u32(id_len)?;
+
+        if id == 0 {
+            let selector = r.read_u32(1)? != 0;
+            let ref_raw = if at_rsi_start {
+                Some(r.read_u32(bpv as usize)?)
+            } else {
+                None
+            };
+
+            if !selector {
+                let fs = r.read_unary()?;
+                let mut z_blocks = (fs + 1) as usize;
+                const ROS: usize = 5;
+                if z_blocks == ROS {
+                    let fill1 = rsi_u.saturating_sub(block_in_rsi);
+                    let fill2 = 64usize.saturating_sub(block_in_rsi % 64);
+                    z_blocks = fill1.min(fill2);
+                    if z_blocks == 0 {
+                        return Err(DecodeError::InvalidData {
+                            msg: "CCSDS zero-block ROS resolved to 0 blocks".to_string(),
+                        });
+                    }
+                } else if z_blocks > ROS {
+                    z_blocks -= 1;
+                }
+
+                let fill_val = if !preprocess {
+                    0u32
+                } else if let Some(rr) = ref_raw {
+                    x_prev = if signed {
+                        sign_extend_u32(rr, bpv)
+                    } else {
+                        rr as i64
+                    };
+                    rr
+                } else {
+                    mask_bpv(x_prev, bpv)
+                };
+
+                let write_count = z_blocks.saturating_mul(bs).min(n_vals - samples_written);
+                for i in 0..write_count {
+                    write_be_sample(out, samples_written + i, fill_val, nbytes);
+                }
+                samples_written += write_count;
+                block_in_rsi = block_in_rsi.saturating_add(z_blocks);
+                if block_in_rsi >= rsi_u {
+                    block_in_rsi %= rsi_u;
+                    if pad_rsi {
+                        r.align_to_byte();
+                    }
+                }
+                continue;
+            }
+
+            // Second Extension
+            let n_coded = if at_rsi_start { bs - 1 } else { bs };
+            let mut idx = 0usize;
+            if at_rsi_start {
+                let m = r.read_unary()?;
+                if m > 90 {
+                    return Err(DecodeError::InvalidData {
+                        msg: "CCSDS Second Extension unary symbol > 90".to_string(),
+                    });
+                }
+                let (_, b) = decode_second_extension_pair(m);
+                coded_buf[0] = b;
+                idx = 1;
+            }
+            while idx < n_coded {
+                let m = r.read_unary()?;
+                if m > 90 {
+                    return Err(DecodeError::InvalidData {
+                        msg: "CCSDS Second Extension unary symbol > 90".to_string(),
+                    });
+                }
+                let (a, b) = decode_second_extension_pair(m);
+                coded_buf[idx] = a;
+                coded_buf[idx + 1] = b;
+                idx += 2;
+            }
+
+            let write_count = bs.min(n_vals - samples_written);
+            write_decoded_ccsds_block(
+                out,
+                samples_written,
+                write_count,
+                nbytes,
+                bpv,
+                preprocess,
+                signed,
+                ref_raw,
+                &coded_buf,
+                &mut x_prev,
+            );
+        } else if id == max_id {
+            // Uncompressed block
+            let write_count = bs.min(n_vals - samples_written);
+            if preprocess {
+                let mut pos = 0usize;
+                if at_rsi_start {
+                    let rr = r.read_u32(bpv as usize)?;
+                    x_prev = if signed {
+                        sign_extend_u32(rr, bpv)
+                    } else {
+                        rr as i64
+                    };
+                    write_be_sample(out, samples_written, rr, nbytes);
+                    pos = 1;
+                }
+                let n_coded = bs - pos;
+                for i in 0..n_coded {
+                    let d = r.read_u32(bpv as usize)?;
+                    if pos + i < write_count {
+                        x_prev = inverse_preprocess_step(x_prev, d, bpv, signed);
+                        write_be_sample(
+                            out,
+                            samples_written + pos + i,
+                            mask_bpv(x_prev, bpv),
+                            nbytes,
+                        );
+                    }
+                }
+            } else {
+                for i in 0..bs {
+                    let v = r.read_u32(bpv as usize)?;
+                    if i < write_count {
+                        write_be_sample(out, samples_written + i, v, nbytes);
+                    }
+                }
+            }
+        } else {
+            // Rice split block
+            let k = (id - 1) as usize;
+            let ref_raw = if at_rsi_start {
+                Some(r.read_u32(bpv as usize)?)
+            } else {
+                None
+            };
+            let n_coded = if at_rsi_start { bs - 1 } else { bs };
+            for slot in &mut coded_buf[..n_coded] {
+                *slot = r.read_unary()?;
+            }
+            if k > 0 {
+                for slot in &mut coded_buf[..n_coded] {
+                    let rem = r.read_u32(k)?;
+                    *slot = (*slot << k) | rem;
+                }
+            }
+
+            let write_count = bs.min(n_vals - samples_written);
+            write_decoded_ccsds_block(
+                out,
+                samples_written,
+                write_count,
+                nbytes,
+                bpv,
+                preprocess,
+                signed,
+                ref_raw,
+                &coded_buf,
+                &mut x_prev,
+            );
+        }
+
+        samples_written += bs.min(n_vals - samples_written);
+        block_in_rsi = block_in_rsi.saturating_add(1);
+        if block_in_rsi >= rsi_u {
+            block_in_rsi = 0;
+            if pad_rsi {
+                r.align_to_byte();
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[inline]
