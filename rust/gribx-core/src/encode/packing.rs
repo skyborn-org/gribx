@@ -6,8 +6,9 @@ use std::io::BufWriter;
 use png::{BitDepth, ColorType, Encoder as PngEncoder};
 
 use crate::encode::common::{
-    append_nan_section6 as append_section6, compute_scale_params, compute_scale_params_from_minmax,
-    maxn_u64, quantize_nonneg, scan_values, InputFloat, ScaleParams, ValueScan,
+    align_bits_acc, append_nan_section6 as append_section6, compute_scale_params,
+    compute_scale_params_from_minmax, maxn_u64, quantize_nonneg, scan_values, write_bits_acc,
+    InputFloat, ScaleParams, ValueScan,
 };
 use crate::error::EncodeError;
 
@@ -224,34 +225,18 @@ impl BitWriter {
 
     #[inline]
     pub fn write_bits(&mut self, value: u64, nbits: u8) {
-        if nbits == 0 {
-            return;
-        }
-        if nbits > 56 {
-            let hi = nbits - 32;
-            self.write_bits(value >> 32, hi);
-            self.write_bits(value, 32);
-            return;
-        }
-        while self.bits_in_acc >= 8 {
-            self.bits_in_acc -= 8;
-            self.buf.push((self.acc >> self.bits_in_acc) as u8);
-        }
-        let mask = (1u64 << nbits) - 1;
-        self.acc = (self.acc << nbits) | (value & mask);
-        self.bits_in_acc += nbits;
+        write_bits_acc(
+            &mut self.buf,
+            &mut self.acc,
+            &mut self.bits_in_acc,
+            value,
+            nbits,
+        );
     }
 
     #[inline]
     pub fn finish(mut self) -> Vec<u8> {
-        while self.bits_in_acc >= 8 {
-            self.bits_in_acc -= 8;
-            self.buf.push((self.acc >> self.bits_in_acc) as u8);
-        }
-        if self.bits_in_acc > 0 {
-            let pad = 8 - self.bits_in_acc;
-            self.buf.push(((self.acc << pad) & 0xff) as u8);
-        }
+        align_bits_acc(&mut self.buf, &mut self.acc, &mut self.bits_in_acc);
         self.buf
     }
 }
@@ -275,36 +260,12 @@ impl<'a> DirectBitWriter<'a> {
 
     #[inline(always)]
     pub(crate) fn write_bits(&mut self, value: u64, nbits: u8) {
-        if nbits == 0 {
-            return;
-        }
-        if nbits > 56 {
-            let hi = nbits - 32;
-            self.write_bits(value >> 32, hi);
-            self.write_bits(value, 32);
-            return;
-        }
-        while self.bits_in_acc >= 8 {
-            self.bits_in_acc -= 8;
-            self.buf.push((self.acc >> self.bits_in_acc) as u8);
-        }
-        let mask = (1u64 << nbits) - 1;
-        self.acc = (self.acc << nbits) | (value & mask);
-        self.bits_in_acc += nbits;
+        write_bits_acc(self.buf, &mut self.acc, &mut self.bits_in_acc, value, nbits);
     }
 
     #[inline]
     pub(crate) fn align_to_byte(&mut self) {
-        while self.bits_in_acc >= 8 {
-            self.bits_in_acc -= 8;
-            self.buf.push((self.acc >> self.bits_in_acc) as u8);
-        }
-        if self.bits_in_acc > 0 {
-            let pad = 8 - self.bits_in_acc;
-            self.buf.push(((self.acc << pad) & 0xff) as u8);
-            self.acc = 0;
-            self.bits_in_acc = 0;
-        }
+        align_bits_acc(self.buf, &mut self.acc, &mut self.bits_in_acc);
     }
 }
 
@@ -373,24 +334,160 @@ fn quantize_sample_scaled(
     quantize_nonneg((scaled - ref_f64) * inv_bin, max_int_f, max_int)
 }
 
-macro_rules! pack_byte_aligned_dense {
-    ($values:expr, $dst:expr, $chunk:expr, $dec_scale:expr, $d_factor:expr, $ref_f64:expr, $inv_bin:expr, $max_int_f:expr, $max_int:expr, $encode_fn:expr) => {{
-        if $dec_scale == 0 {
-            for (&v, slot) in $values.iter().zip($dst.chunks_exact_mut($chunk)) {
-                let q = quantize_nonneg((v.as_f64() - $ref_f64) * $inv_bin, $max_int_f, $max_int);
-                $encode_fn(q, slot);
-            }
-        } else {
-            for (&v, slot) in $values.iter().zip($dst.chunks_exact_mut($chunk)) {
-                let q = quantize_nonneg(
-                    (v.as_f64() * $d_factor - $ref_f64) * $inv_bin,
-                    $max_int_f,
-                    $max_int,
-                );
-                $encode_fn(q, slot);
+#[inline(always)]
+fn quantize_val<T: InputFloat, const HAS_DEC: bool>(
+    v: T,
+    d_factor: f64,
+    ref_f64: f64,
+    inv_bin: f64,
+    max_int_f: f64,
+    max_int: u64,
+) -> u64 {
+    let scaled = if HAS_DEC {
+        v.as_f64() * d_factor
+    } else {
+        v.as_f64()
+    };
+    quantize_nonneg((scaled - ref_f64) * inv_bin, max_int_f, max_int)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_simple_dense_impl<T: InputFloat, const HAS_DEC: bool>(
+    out: &mut Vec<u8>,
+    values: &[T],
+    bpv: u8,
+    d_factor: f64,
+    ref_f64: f64,
+    inv_bin: f64,
+    max_int_f: f64,
+    max_int: u64,
+) {
+    match bpv {
+        8 => {
+            let mut buf = [0u8; 512];
+            for chunk in values.chunks(512) {
+                for (dst, &v) in buf.iter_mut().zip(chunk) {
+                    *dst = quantize_val::<T, HAS_DEC>(
+                        v, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+                    ) as u8;
+                }
+                out.extend_from_slice(&buf[..chunk.len()]);
             }
         }
-    }};
+        12 => {
+            let mut buf = [0u8; 510]; // 340 samples = 170 pairs = 510 bytes
+            for chunk in values.chunks(340) {
+                let mut pairs = chunk.chunks_exact(2);
+                let mut pos = 0usize;
+                for pair in &mut pairs {
+                    let q0 = quantize_val::<T, HAS_DEC>(
+                        pair[0], d_factor, ref_f64, inv_bin, max_int_f, max_int,
+                    ) as u16;
+                    let q1 = quantize_val::<T, HAS_DEC>(
+                        pair[1], d_factor, ref_f64, inv_bin, max_int_f, max_int,
+                    ) as u16;
+                    buf[pos] = (q0 >> 4) as u8;
+                    buf[pos + 1] = (((q0 & 0x0f) << 4) | (q1 >> 8)) as u8;
+                    buf[pos + 2] = (q1 & 0xff) as u8;
+                    pos += 3;
+                }
+                if let [last] = pairs.remainder() {
+                    let q = quantize_val::<T, HAS_DEC>(
+                        *last, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+                    ) as u16;
+                    buf[pos] = (q >> 4) as u8;
+                    buf[pos + 1] = ((q & 0x0f) << 4) as u8;
+                    pos += 2;
+                }
+                out.extend_from_slice(&buf[..pos]);
+            }
+        }
+        16 => {
+            let mut buf = [0u8; 512]; // 256 samples = 64 quads = 512 bytes
+            for chunk in values.chunks(256) {
+                let mut quads = chunk.chunks_exact(4);
+                let mut pos = 0usize;
+                for quad in &mut quads {
+                    let q0 = quantize_val::<T, HAS_DEC>(
+                        quad[0], d_factor, ref_f64, inv_bin, max_int_f, max_int,
+                    );
+                    let q1 = quantize_val::<T, HAS_DEC>(
+                        quad[1], d_factor, ref_f64, inv_bin, max_int_f, max_int,
+                    );
+                    let q2 = quantize_val::<T, HAS_DEC>(
+                        quad[2], d_factor, ref_f64, inv_bin, max_int_f, max_int,
+                    );
+                    let q3 = quantize_val::<T, HAS_DEC>(
+                        quad[3], d_factor, ref_f64, inv_bin, max_int_f, max_int,
+                    );
+                    let packed = (q0 << 48) | (q1 << 32) | (q2 << 16) | q3;
+                    buf[pos..pos + 8].copy_from_slice(&packed.to_be_bytes());
+                    pos += 8;
+                }
+                for &v in quads.remainder() {
+                    let q = quantize_val::<T, HAS_DEC>(
+                        v, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+                    ) as u16;
+                    buf[pos..pos + 2].copy_from_slice(&q.to_be_bytes());
+                    pos += 2;
+                }
+                out.extend_from_slice(&buf[..pos]);
+            }
+        }
+        24 => {
+            let mut buf = [0u8; 510]; // 170 samples * 3 = 510 bytes
+            for chunk in values.chunks(170) {
+                let mut pos = 0usize;
+                for &v in chunk {
+                    let q = quantize_val::<T, HAS_DEC>(
+                        v, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+                    ) as u32;
+                    buf[pos] = ((q >> 16) & 0xff) as u8;
+                    buf[pos + 1] = ((q >> 8) & 0xff) as u8;
+                    buf[pos + 2] = (q & 0xff) as u8;
+                    pos += 3;
+                }
+                out.extend_from_slice(&buf[..pos]);
+            }
+        }
+        32 => {
+            let mut buf = [0u8; 512]; // 128 samples * 4 = 512 bytes
+            for chunk in values.chunks(128) {
+                let mut pos = 0usize;
+                for &v in chunk {
+                    let q = quantize_val::<T, HAS_DEC>(
+                        v, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+                    ) as u32;
+                    buf[pos..pos + 4].copy_from_slice(&q.to_be_bytes());
+                    pos += 4;
+                }
+                out.extend_from_slice(&buf[..pos]);
+            }
+        }
+        64 => {
+            let mut buf = [0u8; 512]; // 64 samples * 8 = 512 bytes
+            for chunk in values.chunks(64) {
+                let mut pos = 0usize;
+                for &v in chunk {
+                    let q = quantize_val::<T, HAS_DEC>(
+                        v, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+                    );
+                    buf[pos..pos + 8].copy_from_slice(&q.to_be_bytes());
+                    pos += 8;
+                }
+                out.extend_from_slice(&buf[..pos]);
+            }
+        }
+        other => {
+            let mut bw = DirectBitWriter::new(out);
+            for &v in values {
+                let q =
+                    quantize_val::<T, HAS_DEC>(v, d_factor, ref_f64, inv_bin, max_int_f, max_int);
+                bw.write_bits(q, other);
+            }
+            bw.align_to_byte();
+        }
+    }
 }
 
 fn append_simple_payload_slice<T: InputFloat>(
@@ -402,6 +499,7 @@ fn append_simple_payload_slice<T: InputFloat>(
 ) {
     let payload_len = (n_coded * sp.bpv as usize).div_ceil(8);
     let sec7_len = 5 + payload_len;
+    out.reserve(sec7_len);
     out.extend_from_slice(&(sec7_len as u32).to_be_bytes());
     out.push(7);
 
@@ -416,125 +514,16 @@ fn append_simple_payload_slice<T: InputFloat>(
     let max_int_f = max_int as f64;
 
     if !has_nan {
-        match sp.bpv {
-            8 => {
-                let start = out.len();
-                out.resize(start + n_coded, 0);
-                let dst = &mut out[start..start + n_coded];
-                pack_byte_aligned_dense!(
-                    values,
-                    dst,
-                    1,
-                    sp.dec_scale,
-                    d_factor,
-                    ref_f64,
-                    inv_bin,
-                    max_int_f,
-                    max_int,
-                    |q: u64, slot: &mut [u8]| slot[0] = q as u8
-                );
-                return;
-            }
-            16 => {
-                let start = out.len();
-                out.resize(start + payload_len, 0);
-                let dst = &mut out[start..start + payload_len];
-                pack_byte_aligned_dense!(
-                    values,
-                    dst,
-                    2,
-                    sp.dec_scale,
-                    d_factor,
-                    ref_f64,
-                    inv_bin,
-                    max_int_f,
-                    max_int,
-                    |q: u64, slot: &mut [u8]| slot.copy_from_slice(&(q as u16).to_be_bytes())
-                );
-                return;
-            }
-            24 => {
-                let start = out.len();
-                out.resize(start + payload_len, 0);
-                let dst = &mut out[start..start + payload_len];
-                pack_byte_aligned_dense!(
-                    values,
-                    dst,
-                    3,
-                    sp.dec_scale,
-                    d_factor,
-                    ref_f64,
-                    inv_bin,
-                    max_int_f,
-                    max_int,
-                    |q: u64, slot: &mut [u8]| {
-                        let q32 = q as u32;
-                        slot[0] = ((q32 >> 16) & 0xff) as u8;
-                        slot[1] = ((q32 >> 8) & 0xff) as u8;
-                        slot[2] = (q32 & 0xff) as u8;
-                    }
-                );
-                return;
-            }
-            32 => {
-                let start = out.len();
-                out.resize(start + payload_len, 0);
-                let dst = &mut out[start..start + payload_len];
-                pack_byte_aligned_dense!(
-                    values,
-                    dst,
-                    4,
-                    sp.dec_scale,
-                    d_factor,
-                    ref_f64,
-                    inv_bin,
-                    max_int_f,
-                    max_int,
-                    |q: u64, slot: &mut [u8]| slot.copy_from_slice(&(q as u32).to_be_bytes())
-                );
-                return;
-            }
-            64 => {
-                let start = out.len();
-                out.resize(start + payload_len, 0);
-                let dst = &mut out[start..start + payload_len];
-                pack_byte_aligned_dense!(
-                    values,
-                    dst,
-                    8,
-                    sp.dec_scale,
-                    d_factor,
-                    ref_f64,
-                    inv_bin,
-                    max_int_f,
-                    max_int,
-                    |q: u64, slot: &mut [u8]| slot.copy_from_slice(&q.to_be_bytes())
-                );
-                return;
-            }
-            bpv => {
-                let mut bw = BitWriter::with_capacity_bits(n_coded * bpv as usize);
-                if sp.dec_scale == 0 {
-                    for &v in values {
-                        let q =
-                            quantize_nonneg((v.as_f64() - ref_f64) * inv_bin, max_int_f, max_int);
-                        bw.write_bits(q, bpv);
-                    }
-                } else {
-                    for &v in values {
-                        let q = quantize_nonneg(
-                            (v.as_f64() * d_factor - ref_f64) * inv_bin,
-                            max_int_f,
-                            max_int,
-                        );
-                        bw.write_bits(q, bpv);
-                    }
-                }
-                let payload = bw.finish();
-                out.extend_from_slice(&payload);
-                return;
-            }
+        if sp.dec_scale == 0 {
+            append_simple_dense_impl::<T, false>(
+                out, values, sp.bpv, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+            );
+        } else {
+            append_simple_dense_impl::<T, true>(
+                out, values, sp.bpv, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+            );
         }
+        return;
     }
 
     match sp.bpv {
@@ -616,7 +605,7 @@ fn append_simple_payload_slice<T: InputFloat>(
             }
         }
         bpv => {
-            let mut bw = BitWriter::with_capacity_bits(n_coded * bpv as usize);
+            let mut bw = DirectBitWriter::new(out);
             for &v in values {
                 if !v.is_nan_val() {
                     let q = quantize_sample_scaled(
@@ -630,7 +619,7 @@ fn append_simple_payload_slice<T: InputFloat>(
                     bw.write_bits(q, bpv);
                 }
             }
-            out.extend_from_slice(&bw.finish());
+            bw.align_to_byte();
         }
     }
 }
@@ -2830,6 +2819,117 @@ sys.stdout.buffer.write(struct.pack(f'<{len(vals)}d', *vals))
                             "bpv={bpv} order={order} idx={i}: got={got} expected={orig}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bitwriter_and_direct_bitwriter_32bit_batch_parity() {
+        let mut state = 0x5555_aaaa_1234_5678u64;
+        let mut pairs = Vec::with_capacity(400);
+        for i in 0..400 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let nbits = ((i % 64) + 1) as u8;
+            let mask = if nbits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << nbits) - 1
+            };
+            pairs.push((state & mask, nbits));
+        }
+
+        let mut bw = BitWriter::with_capacity_bits(pairs.iter().map(|&(_, b)| b as usize).sum());
+        let mut direct = Vec::new();
+        {
+            let mut dbw = DirectBitWriter::new(&mut direct);
+            for &(v, nbits) in &pairs {
+                bw.write_bits(v, nbits);
+                dbw.write_bits(v, nbits);
+            }
+            dbw.align_to_byte();
+        }
+        let bw_bytes = bw.finish();
+        assert_eq!(bw_bytes, direct);
+    }
+
+    #[test]
+    fn simple_dense_12bit_16bit_unrolled_and_chunked_roundtrip() {
+        let mut spec = Grib2EncodeSpec::default();
+        // 701 samples (> 512 stack chunk size, and odd for 12-bit pair remainder).
+        let n = 701usize;
+        spec.grid = GridSpec::RegularLl {
+            ni: n as u32,
+            nj: 1,
+            lat_first: 0.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 70.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+
+        let vals_f64: Vec<f64> = (0..n)
+            .map(|i| -50.0 + (i as f64) * 0.375 + ((i % 13) as f64) * 0.125)
+            .collect();
+        let vals_f32: Vec<f32> = vals_f64.iter().map(|&v| v as f32).collect();
+
+        for bpv in [5u8, 8, 11, 12, 16, 20, 24, 32, 48, 64] {
+            for dec_scale in [0i16, 2] {
+                let msg64 = encode_grib2_message(
+                    InputValues::F64(&vals_f64),
+                    &spec,
+                    PackingSpec::Simple {
+                        bits_per_value: bpv,
+                        decimal_scale_factor: dec_scale,
+                    },
+                )
+                .unwrap();
+                let msg32 = encode_grib2_message(
+                    InputValues::F32(&vals_f32),
+                    &spec,
+                    PackingSpec::Simple {
+                        bits_per_value: bpv,
+                        decimal_scale_factor: dec_scale,
+                    },
+                )
+                .unwrap();
+                assert_eq!(msg64, msg32, "f64/f32 mismatch bpv={bpv} D={dec_scale}");
+
+                let subs = scan_bytes(&msg64);
+                let grid = extract_submessage_grid(&msg64, &subs[0]);
+                let mut out = vec![0.0_f64; n];
+                let mut os = OutputSlice::F64(&mut out);
+                decode_submessage(
+                    &msg64,
+                    &subs[0],
+                    &grid,
+                    DecodeOptions {
+                        missing_value: f64::NAN,
+                        apply_alternative_row_scan: false,
+                    },
+                    &mut os,
+                )
+                .unwrap();
+                let max_int = if bpv >= 64 {
+                    u64::MAX as f64
+                } else {
+                    ((1u64 << bpv) - 1) as f64
+                };
+                let d = 10.0_f64.powi(dec_scale as i32);
+                let tol = (300.0 * d / max_int / d).max(1e-5) * 2.0;
+                for (i, (&a, &b)) in out.iter().zip(vals_f64.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() <= tol,
+                        "bpv={bpv} D={dec_scale} idx={i} got={a} expected={b} tol={tol}"
+                    );
                 }
             }
         }

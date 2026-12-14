@@ -4,14 +4,19 @@
 use crate::encode::packing::InputValues;
 use crate::error::EncodeError;
 
-pub(crate) trait InputFloat: Copy + std::fmt::Display {
+pub(crate) trait InputFloat: Copy + PartialOrd + std::fmt::Display {
+    const POS_INF: Self;
+    const NEG_INF: Self;
     fn is_nan_val(self) -> bool;
     fn is_finite_val(self) -> bool;
+    fn all_finite_8(chunk: &[Self; 8]) -> bool;
     fn as_f64(self) -> f64;
     fn as_f32(self) -> f32;
 }
 
 impl InputFloat for f32 {
+    const POS_INF: Self = f32::INFINITY;
+    const NEG_INF: Self = f32::NEG_INFINITY;
     #[inline(always)]
     fn is_nan_val(self) -> bool {
         self.is_nan()
@@ -19,6 +24,17 @@ impl InputFloat for f32 {
     #[inline(always)]
     fn is_finite_val(self) -> bool {
         self.is_finite()
+    }
+    #[inline(always)]
+    fn all_finite_8(chunk: &[Self; 8]) -> bool {
+        const EXP_MASK: u32 = 0x7f80_0000;
+        const EXP_LSB: u32 = 0x0080_0000;
+        const SIGN_BIT: u32 = 0x8000_0000;
+        let mut bad = 0u32;
+        for &x in chunk {
+            bad |= (x.to_bits() & EXP_MASK).wrapping_add(EXP_LSB);
+        }
+        (bad & SIGN_BIT) == 0
     }
     #[inline(always)]
     fn as_f64(self) -> f64 {
@@ -31,6 +47,8 @@ impl InputFloat for f32 {
 }
 
 impl InputFloat for f64 {
+    const POS_INF: Self = f64::INFINITY;
+    const NEG_INF: Self = f64::NEG_INFINITY;
     #[inline(always)]
     fn is_nan_val(self) -> bool {
         self.is_nan()
@@ -40,12 +58,83 @@ impl InputFloat for f64 {
         self.is_finite()
     }
     #[inline(always)]
+    fn all_finite_8(chunk: &[Self; 8]) -> bool {
+        const EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+        const EXP_LSB: u64 = 0x0010_0000_0000_0000;
+        const SIGN_BIT: u64 = 0x8000_0000_0000_0000;
+        let mut bad = 0u64;
+        for &x in chunk {
+            bad |= (x.to_bits() & EXP_MASK).wrapping_add(EXP_LSB);
+        }
+        (bad & SIGN_BIT) == 0
+    }
+    #[inline(always)]
     fn as_f64(self) -> f64 {
         self
     }
     #[inline(always)]
     fn as_f32(self) -> f32 {
         self as f32
+    }
+}
+
+/// Shared 64-bit accumulator helper for MSB-first bit writers (`1 <= nbits <= 32`),
+/// flushing 4 bytes at a time via `to_be_bytes`.
+#[inline(always)]
+pub(crate) fn write_bits_u32_acc(
+    buf: &mut Vec<u8>,
+    acc: &mut u64,
+    bits_in_acc: &mut u8,
+    value: u64,
+    nbits: u8,
+) {
+    debug_assert!(nbits <= 32 && *bits_in_acc < 32);
+    let mask = (1u64 << nbits) - 1;
+    *acc = (*acc << nbits) | (value & mask);
+    *bits_in_acc += nbits;
+    if *bits_in_acc >= 32 {
+        *bits_in_acc -= 32;
+        buf.extend_from_slice(&((*acc >> *bits_in_acc) as u32).to_be_bytes());
+    }
+}
+
+/// Shared MSB-first bit-packing helper supporting `0..=64` bits with 32-bit batch flushing.
+#[inline(always)]
+pub(crate) fn write_bits_acc(
+    buf: &mut Vec<u8>,
+    acc: &mut u64,
+    bits_in_acc: &mut u8,
+    value: u64,
+    nbits: u8,
+) {
+    if nbits == 0 {
+        return;
+    }
+    if nbits > 32 {
+        let hi = nbits - 32;
+        write_bits_u32_acc(buf, acc, bits_in_acc, value >> 32, hi);
+        write_bits_u32_acc(buf, acc, bits_in_acc, value, 32);
+        return;
+    }
+    write_bits_u32_acc(buf, acc, bits_in_acc, value, nbits);
+}
+
+/// Flush any buffered bits and zero-pad the final partial byte in `buf`.
+#[inline]
+pub(crate) fn align_bits_acc(buf: &mut Vec<u8>, acc: &mut u64, bits_in_acc: &mut u8) {
+    if *bits_in_acc >= 32 {
+        *bits_in_acc -= 32;
+        buf.extend_from_slice(&((*acc >> *bits_in_acc) as u32).to_be_bytes());
+    }
+    while *bits_in_acc >= 8 {
+        *bits_in_acc -= 8;
+        buf.push((*acc >> *bits_in_acc) as u8);
+    }
+    if *bits_in_acc > 0 {
+        let pad = 8 - *bits_in_acc;
+        buf.push(((*acc << pad) & 0xff) as u8);
+        *acc = 0;
+        *bits_in_acc = 0;
     }
 }
 
@@ -74,32 +163,108 @@ fn non_finite_error(v: f64, edition: &str) -> EncodeError {
     }
 }
 
+#[inline(always)]
+fn fast_min<T: PartialOrd>(a: T, b: T) -> T {
+    if b < a {
+        b
+    } else {
+        a
+    }
+}
+
+#[inline(always)]
+fn fast_max<T: PartialOrd>(a: T, b: T) -> T {
+    if b > a {
+        b
+    } else {
+        a
+    }
+}
+
+#[inline]
+fn scan_scalar_slice<T: InputFloat>(
+    slice: &[T],
+    edition: &'static str,
+    n_coded: &mut usize,
+    has_nan: &mut bool,
+    min0: &mut T,
+    max0: &mut T,
+) -> Result<(), EncodeError> {
+    for &v in slice {
+        if v.is_nan_val() {
+            *has_nan = true;
+            continue;
+        }
+        if !v.is_finite_val() {
+            return Err(non_finite_error(v.as_f64(), edition));
+        }
+        *n_coded += 1;
+        *min0 = fast_min(*min0, v);
+        *max0 = fast_max(*max0, v);
+    }
+    Ok(())
+}
+
 pub(crate) fn scan_slice_with_edition<T: InputFloat>(
     slice: &[T],
     edition: &'static str,
 ) -> Result<ValueScan, EncodeError> {
     let mut n_coded = 0usize;
     let mut has_nan = false;
-    let mut min_raw = f64::INFINITY;
-    let mut max_raw = f64::NEG_INFINITY;
+    let mut min0 = T::POS_INF;
+    let mut min1 = T::POS_INF;
+    let mut min2 = T::POS_INF;
+    let mut min3 = T::POS_INF;
+    let mut max0 = T::NEG_INF;
+    let mut max1 = T::NEG_INF;
+    let mut max2 = T::NEG_INF;
+    let mut max3 = T::NEG_INF;
 
-    for &v in slice {
-        if v.is_nan_val() {
-            has_nan = true;
-            continue;
-        }
-        if !v.is_finite_val() {
-            return Err(non_finite_error(v.as_f64(), edition));
-        }
-        let vf = v.as_f64();
-        n_coded += 1;
-        if vf < min_raw {
-            min_raw = vf;
-        }
-        if vf > max_raw {
-            max_raw = vf;
+    let mut chunks = slice.chunks_exact(8);
+    for chunk in &mut chunks {
+        if let Ok(arr) = <&[T; 8]>::try_from(chunk) {
+            if T::all_finite_8(arr) {
+                n_coded += 8;
+                min0 = fast_min(min0, arr[0]);
+                min1 = fast_min(min1, arr[1]);
+                min2 = fast_min(min2, arr[2]);
+                min3 = fast_min(min3, arr[3]);
+                max0 = fast_max(max0, arr[0]);
+                max1 = fast_max(max1, arr[1]);
+                max2 = fast_max(max2, arr[2]);
+                max3 = fast_max(max3, arr[3]);
+
+                min0 = fast_min(min0, arr[4]);
+                min1 = fast_min(min1, arr[5]);
+                min2 = fast_min(min2, arr[6]);
+                min3 = fast_min(min3, arr[7]);
+                max0 = fast_max(max0, arr[4]);
+                max1 = fast_max(max1, arr[5]);
+                max2 = fast_max(max2, arr[6]);
+                max3 = fast_max(max3, arr[7]);
+            } else {
+                scan_scalar_slice(
+                    arr,
+                    edition,
+                    &mut n_coded,
+                    &mut has_nan,
+                    &mut min0,
+                    &mut max0,
+                )?;
+            }
         }
     }
+    scan_scalar_slice(
+        chunks.remainder(),
+        edition,
+        &mut n_coded,
+        &mut has_nan,
+        &mut min0,
+        &mut max0,
+    )?;
+
+    let min_raw = fast_min(fast_min(min0, min1), fast_min(min2, min3)).as_f64();
+    let max_raw = fast_max(fast_max(max0, max1), fast_max(max2, max3)).as_f64();
 
     Ok(ValueScan {
         n_coded,
@@ -865,5 +1030,41 @@ mod tests {
 
         let err_huge = compute_binary_scale(1.5e308, 1).unwrap_err();
         assert!(matches!(err_huge, EncodeError::InvalidParameter { .. }));
+    }
+
+    #[test]
+    fn scan_slice_fast_path_matches_scalar_for_finite_nan_and_inf() {
+        let mut f64_vals: Vec<f64> = (0..37).map(|i| -12.5 + (i as f64) * 1.75).collect();
+        let scan = scan_slice(&f64_vals).unwrap();
+        assert_eq!(scan.n_coded, 37);
+        assert!(!scan.has_nan);
+        assert_eq!(scan.min_raw, -12.5);
+        assert_eq!(scan.max_raw, -12.5 + 36.0 * 1.75);
+
+        f64_vals[9] = f64::NAN;
+        f64_vals[35] = f64::NAN;
+        let scan_nan = scan_slice(&f64_vals).unwrap();
+        assert_eq!(scan_nan.n_coded, 35);
+        assert!(scan_nan.has_nan);
+
+        f64_vals[12] = f64::NEG_INFINITY;
+        let err = scan_slice_with_edition(&f64_vals, "GRIB1").unwrap_err();
+        assert!(format!("{err}").contains("GRIB1"));
+
+        let f32_vals: Vec<f32> = (0..29).map(|i| (i as f32) * 0.5 - 5.0).collect();
+        let scan32 = scan_slice(&f32_vals).unwrap();
+        assert_eq!(scan32.n_coded, 29);
+        assert!(!scan32.has_nan);
+        assert_eq!(scan32.min_raw, -5.0);
+        assert_eq!(scan32.max_raw, 9.0);
+
+        let mut f32_inf = f32_vals.clone();
+        f32_inf[17] = f32::INFINITY;
+        assert!(scan_slice(&f32_inf).is_err());
+
+        let all_nan = vec![f32::NAN; 19];
+        let scan_all_nan = scan_slice(&all_nan).unwrap();
+        assert_eq!(scan_all_nan.n_coded, 0);
+        assert!(scan_all_nan.has_nan);
     }
 }

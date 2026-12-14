@@ -9,7 +9,8 @@ use crate::bitstream::{codes_pow10, codes_pow2};
 use crate::decode::{build_complex_jump_info_from_capture, JumpInfo};
 use crate::encode::common::{
     append_nan_section6 as append_section6_direct, bits_needed_u64 as bits_needed,
-    compute_scale_params, quantize_nonneg, scan_values, split_groups_dynamic, Group, ScaleParams,
+    compute_scale_params, quantize_nonneg, scan_values, split_groups_dynamic, Group, InputFloat,
+    ScaleParams,
 };
 use crate::encode::packing::{encode_signed2, DirectBitWriter, InputValues};
 use crate::error::EncodeError;
@@ -23,9 +24,43 @@ fn bits_needed_u32(val: u32) -> u8 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn quantize_slice_into<T: InputFloat, const HAS_DEC: bool, const HAS_NAN: bool>(
+    slice: &[T],
+    out: &mut Vec<i32>,
+    d_factor: f64,
+    ref_f64: f64,
+    inv_bin: f64,
+    max_int_f: f64,
+    max_int: u64,
+) {
+    if !HAS_NAN {
+        out.extend(slice.iter().map(|&v| {
+            let scaled = if HAS_DEC {
+                v.as_f64() * d_factor
+            } else {
+                v.as_f64()
+            };
+            quantize_nonneg((scaled - ref_f64) * inv_bin, max_int_f, max_int) as i32
+        }));
+    } else {
+        for &v in slice {
+            if !v.is_nan_val() {
+                let scaled = if HAS_DEC {
+                    v.as_f64() * d_factor
+                } else {
+                    v.as_f64()
+                };
+                out.push(quantize_nonneg((scaled - ref_f64) * inv_bin, max_int_f, max_int) as i32);
+            }
+        }
+    }
+}
+
 fn quantize_coded_values(
     values: InputValues<'_>,
     n_coded: usize,
+    has_nan: bool,
     requested_bpv: u8,
     scale: &ScaleParams,
 ) -> Vec<i32> {
@@ -40,45 +75,46 @@ fn quantize_coded_values(
     let max_int_f = max_int as f64;
 
     let mut out = Vec::with_capacity(n_coded);
-    match values {
-        InputValues::F32(slice) => {
-            if scale.dec_scale == 0 {
-                for &v in slice {
-                    if !v.is_nan() {
-                        let q = quantize_nonneg((v as f64 - ref_f64) * inv_bin, max_int_f, max_int);
-                        out.push(q as i32);
-                    }
-                }
-            } else {
-                for &v in slice {
-                    if !v.is_nan() {
-                        let q = quantize_nonneg(
-                            (v as f64 * d_factor - ref_f64) * inv_bin,
-                            max_int_f,
-                            max_int,
-                        );
-                        out.push(q as i32);
-                    }
-                }
-            }
+    match (values, scale.dec_scale == 0, has_nan) {
+        (InputValues::F32(s), true, false) => {
+            quantize_slice_into::<f32, false, false>(
+                s, &mut out, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+            );
         }
-        InputValues::F64(slice) => {
-            if scale.dec_scale == 0 {
-                for &v in slice {
-                    if !v.is_nan() {
-                        let q = quantize_nonneg((v - ref_f64) * inv_bin, max_int_f, max_int);
-                        out.push(q as i32);
-                    }
-                }
-            } else {
-                for &v in slice {
-                    if !v.is_nan() {
-                        let q =
-                            quantize_nonneg((v * d_factor - ref_f64) * inv_bin, max_int_f, max_int);
-                        out.push(q as i32);
-                    }
-                }
-            }
+        (InputValues::F32(s), true, true) => {
+            quantize_slice_into::<f32, false, true>(
+                s, &mut out, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+            );
+        }
+        (InputValues::F32(s), false, false) => {
+            quantize_slice_into::<f32, true, false>(
+                s, &mut out, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+            );
+        }
+        (InputValues::F32(s), false, true) => {
+            quantize_slice_into::<f32, true, true>(
+                s, &mut out, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+            );
+        }
+        (InputValues::F64(s), true, false) => {
+            quantize_slice_into::<f64, false, false>(
+                s, &mut out, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+            );
+        }
+        (InputValues::F64(s), true, true) => {
+            quantize_slice_into::<f64, false, true>(
+                s, &mut out, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+            );
+        }
+        (InputValues::F64(s), false, false) => {
+            quantize_slice_into::<f64, true, false>(
+                s, &mut out, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+            );
+        }
+        (InputValues::F64(s), false, true) => {
+            quantize_slice_into::<f64, true, true>(
+                s, &mut out, d_factor, ref_f64, inv_bin, max_int_f, max_int,
+            );
         }
     }
     out
@@ -301,7 +337,8 @@ pub fn append_complex_sections_5_6_7_with_jump_info(
         return Ok(());
     }
 
-    let mut sec_val = quantize_coded_values(values, scan.n_coded, bits_per_value, &scale);
+    let mut sec_val =
+        quantize_coded_values(values, scan.n_coded, scan.has_nan, bits_per_value, &scale);
     let (extras, bias, octets_extra) = apply_spatial_differencing(&mut sec_val, effective_order);
     let groups = split_groups_dynamic(&sec_val);
     let ngroups = groups.len();
