@@ -416,4 +416,6 @@ def test_j2k_lossy_97_mid_bitplane_truncated_eccodes_parity(bpv: int, ratio: int
 
     if _eccodes_lossy_oracle_usable(field, nx, ny, bpv, ratio):
         ec_vals = _eccodes_decode(raw)
-        np.testing.assert_allclose(gx_vals, ec_vals, rtol=1e-6, atol=1e-4)
+        # OpenJPEG's f32 9/7 inverse DWT uses two_invK=1.625732422f vs ISO 2/K (~3.3e-5 per pass,
+        # ~8e-4 abs / ~3e-6 rel here), while mid-bitplane truncation bugs (#140) cause ~0.7-2.4 K error.
+        np.testing.assert_allclose(gx_vals, ec_vals, rtol=1e-5, atol=1e-3)

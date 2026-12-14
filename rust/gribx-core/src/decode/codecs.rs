@@ -791,4 +791,51 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn lossy_97_mid_bitplane_truncated_matches_hayro_iso_exact() {
+        let ny = 32usize;
+        let nx = 48usize;
+        let mut field = Vec::with_capacity(ny * nx);
+        for y in 0..ny {
+            let yy = y as f64 / (ny - 1) as f64;
+            for x in 0..nx {
+                let xx = x as f64 / (nx - 1) as f64;
+                field.push(260.0 + 15.0 * (6.0 * yy).sin() * (8.0 * xx).cos() + 2.0 * yy);
+            }
+        }
+        let min_v = field.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_v = field.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let ref_val = (min_v as f32) as f64;
+        let settings = DecodeSettings {
+            resolve_palette_indices: false,
+            strict: false,
+            target_resolution: None,
+        };
+        for &ratio in &[10u8, 20] {
+            for &bpv in &[20u8, 23, 24] {
+                let span = max_v - ref_val;
+                let bin_scale = ((span / ((1u64 << bpv) - 1) as f64).log2().ceil() as i32).max(-30);
+                let s = 2.0_f64.powi(bin_scale);
+                let max_sample = (1u64 << bpv) - 1;
+                let samples: Vec<u32> = field
+                    .iter()
+                    .map(|&v| ((v - ref_val) / s).round().clamp(0.0, max_sample as f64) as u32)
+                    .collect();
+                let cs = crate::j2k::encode_j2k_u32(&samples, nx, ny, bpv, false, ratio).unwrap();
+                let j2k_dec = crate::j2k::decode_j2k_u32(&cs).unwrap();
+                let img = Image::new(&cs, &settings).unwrap();
+                let mut ctx = DecoderContext::default();
+                let hayro_dec = img.decode(&mut ctx).unwrap();
+                let hs = hayro_dec.components()[0].samples();
+                for (i, (&jr, &hf)) in j2k_dec.samples.iter().zip(hs.iter()).enumerate() {
+                    let hr = (hf.round() as i64).clamp(0, max_sample as i64) as u32;
+                    assert_eq!(
+                        jr, hr,
+                        "9/7 ISO parity mismatch at ratio={ratio} bpv={bpv} idx={i}"
+                    );
+                }
+            }
+        }
+    }
 }
