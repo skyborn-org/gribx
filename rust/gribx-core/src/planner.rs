@@ -162,11 +162,16 @@ thread_local! {
 /// Push a scoped resource budget onto the current thread's stack, returning its token.
 pub fn push_scoped_budget(budget: ActiveResourceBudget) -> u64 {
     let token = NEXT_BUDGET_TOKEN.fetch_add(1, Ordering::Relaxed);
+    push_scoped_budget_with_token(token, budget);
+    token
+}
+
+#[inline]
+fn push_scoped_budget_with_token(token: u64, budget: ActiveResourceBudget) {
     SCOPED_BUDGET_STACK.with(|cell| {
         cell.borrow_mut().push((token, budget));
     });
     ACTIVE_SCOPED_BUDGET_DEPTH.fetch_add(1, Ordering::Release);
-    token
 }
 
 /// Pop a scoped resource budget from the current thread's stack (matching `token` if provided).
@@ -564,10 +569,36 @@ pub fn scoped_thread_cap() -> Option<usize> {
     })
 }
 
+struct PoolBudgetGuard<'a> {
+    pool: &'a rayon::ThreadPool,
+    token: Option<u64>,
+}
+
+impl Drop for PoolBudgetGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tok) = self.token.take() {
+            self.pool.broadcast(|_| {
+                pop_scoped_budget(Some(tok));
+            });
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn install_in_capped_pool(limit: usize, f: &mut (dyn FnMut() + Send)) {
+    let inherited = current_scoped_budget();
     if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(limit).build() {
+        let _guard = inherited.map(|budget| {
+            let tok = NEXT_BUDGET_TOKEN.fetch_add(1, Ordering::Relaxed);
+            pool.broadcast(|_| {
+                push_scoped_budget_with_token(tok, budget.clone());
+            });
+            PoolBudgetGuard {
+                pool: &pool,
+                token: Some(tok),
+            }
+        });
         pool.install(f);
     } else {
         f();
@@ -617,18 +648,17 @@ pub fn resolve_max_default_workers_from_env(
     Some(DEFAULT_MAX_DEFAULT_WORKERS)
 }
 
-/// Resolve max wavefront cap (`None` means uncapped up to effective budget).
-pub fn resolve_max_wavefront_bytes_from_env(
+fn resolve_max_wavefront_bytes_and_configured_from_env(
     explicit: Option<usize>,
     scoped_max_wf: Option<usize>,
     gribx_env: Option<&str>,
     skyborn_env: Option<&str>,
-) -> Option<usize> {
+) -> (Option<usize>, bool) {
     if let Some(v) = explicit {
-        return if v == 0 { None } else { Some(v) };
+        return (if v == 0 { None } else { Some(v) }, true);
     }
     if let Some(v) = scoped_max_wf {
-        return if v == 0 { None } else { Some(v) };
+        return (if v == 0 { None } else { Some(v) }, true);
     }
     for raw in [gribx_env, skyborn_env].into_iter().flatten() {
         let trimmed = raw.trim();
@@ -636,13 +666,29 @@ pub fn resolve_max_wavefront_bytes_from_env(
             continue;
         }
         if trimmed == "0" {
-            return None;
+            return (None, true);
         }
         if let Some(bytes) = parse_memory_size_string(trimmed, 1) {
-            return Some(bytes.min(usize::MAX as u64).max(1) as usize);
+            return (Some(bytes.min(usize::MAX as u64).max(1) as usize), true);
         }
     }
-    Some(DEFAULT_WAVEFRONT_CAP_BYTES)
+    (Some(DEFAULT_WAVEFRONT_CAP_BYTES), false)
+}
+
+/// Resolve max wavefront cap (`None` means uncapped up to effective budget).
+pub fn resolve_max_wavefront_bytes_from_env(
+    explicit: Option<usize>,
+    scoped_max_wf: Option<usize>,
+    gribx_env: Option<&str>,
+    skyborn_env: Option<&str>,
+) -> Option<usize> {
+    resolve_max_wavefront_bytes_and_configured_from_env(
+        explicit,
+        scoped_max_wf,
+        gribx_env,
+        skyborn_env,
+    )
+    .0
 }
 
 fn resolve_ceiling_bytes(
@@ -1529,9 +1575,8 @@ mod macos_probe {
     }
 
     pub fn probe() -> SystemMemoryInfo {
-        let hw_logical = sysctl_u32(b"hw.logicalcpu\0").map(|v| v as usize);
         let hw_physical = sysctl_u32(b"hw.physicalcpu\0").map(|v| v as usize);
-        let allocation_cpus = probe_allocation_parallelism().max(hw_logical.unwrap_or(1));
+        let allocation_cpus = probe_allocation_parallelism().max(1);
         let logical_cpus = effective_parallelism();
         let physical_cpus = hw_physical.unwrap_or(allocation_cpus).max(1);
 
@@ -2099,16 +2144,28 @@ pub fn acquire_host_lease(
     let pid = std::process::id();
     let clean_label = sanitize_lease_label(label);
     let mut attempts = 0usize;
-    let (path, mut file) = loop {
+    let (staging_path, final_path, mut file) = loop {
         let seq = NEXT_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!("lease_{pid}_{seq}_{clean_label}.lease"));
+        let stem = format!("lease_{pid}_{seq}_{clean_label}");
+        let candidate_tmp = dir.join(format!("{stem}.lease.tmp"));
+        let candidate_final = dir.join(format!("{stem}.lease"));
+        if candidate_final.exists() {
+            attempts += 1;
+            if attempts < 64 {
+                continue;
+            }
+            return Err(PlannerError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "lease file path collision",
+            )));
+        }
         match OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
-            .open(&candidate)
+            .open(&candidate_tmp)
         {
-            Ok(f) => break (candidate, f),
+            Ok(f) => break (candidate_tmp, candidate_final, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 64 => {
                 attempts += 1;
             }
@@ -2120,27 +2177,35 @@ pub fn acquire_host_lease(
         writeln!(file, "{bytes_reserved}\n{pid}\n{clean_label}").and_then(|_| file.flush())
     {
         drop(file);
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&staging_path);
         return Err(PlannerError::Io(e));
     }
 
     match lock_impl::try_lock_exclusive(&file) {
-        Ok(true) => Ok(HostLease {
-            path,
-            bytes: bytes_reserved,
-            file: Some(file),
-            released: false,
-        }),
+        Ok(true) => {
+            if let Err(e) = fs::rename(&staging_path, &final_path) {
+                lock_impl::unlock(&file);
+                drop(file);
+                let _ = fs::remove_file(&staging_path);
+                return Err(PlannerError::Io(e));
+            }
+            Ok(HostLease {
+                path: final_path,
+                bytes: bytes_reserved,
+                file: Some(file),
+                released: false,
+            })
+        }
         Ok(false) => {
             drop(file);
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(&staging_path);
             Err(PlannerError::InvalidArgument(
                 "newly created lease file unexpectedly contended".to_string(),
             ))
         }
         Err(e) => {
             drop(file);
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(&staging_path);
             Err(PlannerError::Io(e))
         }
     }
@@ -2419,7 +2484,7 @@ pub fn plan_io_budget_with_env(
     };
     let budget_bytes = per_worker_budget_bytes;
 
-    let raw_alloc_cpus = mem.allocation_cpus.max(mem.logical_cpus).max(1);
+    let raw_alloc_cpus = mem.allocation_cpus.max(1);
     let alloc_cpus = if prefer_physical_cores {
         mem.physical_cpus.min(raw_alloc_cpus).max(1)
     } else {
@@ -2485,7 +2550,7 @@ pub fn plan_io_budget_with_env(
     let per_msg_compressed = compressed_bytes_per_message as u128;
     let per_msg_total = per_msg_decoded.saturating_add(per_msg_compressed).max(1);
 
-    let wf_cap_opt = resolve_max_wavefront_bytes_from_env(
+    let (wf_cap_opt, wf_override_configured) = resolve_max_wavefront_bytes_and_configured_from_env(
         max_wavefront_bytes,
         None,
         gribx_wf_env,
@@ -2542,7 +2607,7 @@ pub fn plan_io_budget_with_env(
             decode_wave_rows = 1;
             extraction_batch_size = 1;
         }
-        if max_wavefront_bytes.is_none() {
+        if !wf_override_configured {
             wavefront_bytes = wavefront_bytes.min(DEFAULT_ULTRA_LOW_WAVEFRONT_CAP);
         }
     }
@@ -2705,7 +2770,7 @@ pub fn plan_worker_pool_with_env(
         }
     };
 
-    let raw_alloc_cpus = mem.allocation_cpus.max(mem.logical_cpus).max(1);
+    let raw_alloc_cpus = mem.allocation_cpus.max(1);
     let alloc_cpus = if prefer_physical_cores {
         mem.physical_cpus.min(raw_alloc_cpus).max(1)
     } else {
@@ -4164,5 +4229,236 @@ VmRSS:\t  262144 kB
         .unwrap();
         assert!(!scoped_pool_2g.low_ram_clamped);
         assert_eq!(scoped_pool_2g.num_workers, 4);
+    }
+
+    #[test]
+    fn scoped_budget_propagates_across_capped_rayon_pool() {
+        use rayon::prelude::*;
+
+        let _g = ScopedBudgetGuard::push(ActiveResourceBudget {
+            max_mem_bytes: Some(64 * MIB_128),
+            num_workers: Some(1),
+            max_threads: Some(1),
+            wavefront_bytes: Some(4 * 1024 * 1024),
+            shared_mmap_bytes: 0,
+            extra_private_bytes: 0,
+            low_ram_ceiling_bytes: None,
+            max_wavefront_bytes: None,
+        });
+
+        let (inner_budget, inner_cap, inner_wf, worker_caps) = run_with_scoped_threads(|| {
+            let caps: Vec<Option<usize>> = (0..4)
+                .into_par_iter()
+                .map(|_| scoped_thread_cap())
+                .collect();
+            (
+                current_scoped_budget(),
+                scoped_thread_cap(),
+                effective_write_wavefront_bytes(0),
+                caps,
+            )
+        });
+
+        assert!(inner_budget.is_some());
+        assert_eq!(inner_cap, Some(1));
+        assert_eq!(inner_wf, 4 * 1024 * 1024);
+        assert!(worker_caps.into_iter().all(|c| c == Some(1)));
+        drop(_g);
+        assert!(!has_active_scoped_budget());
+    }
+
+    #[test]
+    fn allocation_cpus_enforced_over_oversubscribed_rayon_and_ultra_low_wf_env() {
+        let sched_4 = SystemMemoryInfo {
+            total_bytes: 64 * GIB,
+            available_bytes: 48 * GIB,
+            process_rss_bytes: 64 * MIB,
+            cgroup_limit_bytes: None,
+            cgroup_usage_bytes: None,
+            scheduler_limit_bytes: None,
+            logical_cpus: 16,
+            allocation_cpus: 4,
+            physical_cpus: 16,
+            numa_nodes: 1,
+            compressed_bytes: None,
+            probe_source: "linux_proc_meminfo".to_string(),
+        };
+        let io_plan = plan_io_budget_with_env(
+            32,
+            10_000,
+            4,
+            0,
+            Some(1),
+            None,
+            0,
+            0,
+            None,
+            8 * MIB,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&sched_4),
+            None,
+            None,
+            None,
+            None,
+            Some("16"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(io_plan.oversubscribed);
+        assert_eq!(io_plan.rayon_threads_per_worker, 4);
+
+        let pool_plan = plan_worker_pool_with_env(
+            Some(4),
+            0,
+            0,
+            0,
+            None,
+            Some(4),
+            None,
+            0,
+            None,
+            false,
+            0,
+            Some(0),
+            Some(&sched_4),
+            None,
+            None,
+            None,
+            None,
+            Some("16"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(pool_plan.num_workers, 4);
+        assert_eq!(pool_plan.rayon_threads_per_worker, 1);
+
+        let ultra_4g = SystemMemoryInfo {
+            total_bytes: 4 * GIB,
+            available_bytes: 2 * GIB,
+            ..sched_4
+        };
+        let wf_env_plan = plan_io_budget_with_env(
+            32,
+            10_000,
+            4,
+            0,
+            Some(1),
+            None,
+            0,
+            0,
+            None,
+            8 * MIB,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&ultra_4g),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("64M"),
+            None,
+        )
+        .unwrap();
+        assert!(wf_env_plan.ultra_low_ram_clamped);
+        assert_eq!(wf_env_plan.wavefront_bytes, 64 * 1024 * 1024);
+
+        let wf_uncapped_plan = plan_io_budget_with_env(
+            32,
+            10_000,
+            4,
+            0,
+            Some(1),
+            None,
+            0,
+            0,
+            None,
+            8 * MIB,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&ultra_4g),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("0"),
+            None,
+        )
+        .unwrap();
+        assert!(wf_uncapped_plan.ultra_low_ram_clamped);
+        assert_eq!(
+            wf_uncapped_plan.wavefront_bytes as u128,
+            wf_uncapped_plan.budget_bytes / 2
+        );
+    }
+
+    #[test]
+    fn concurrent_acquire_host_lease_and_reap_has_no_toctou_race() {
+        let dir = test_temp_dir("lease_race");
+        let dir_ref = &dir;
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for t in 0..4 {
+                handles.push(s.spawn(move || {
+                    for iter in 0..40 {
+                        let lease = acquire_host_lease(MIB, &format!("t{t}_{iter}"), Some(dir_ref))
+                            .expect("acquire_host_lease must not fail under concurrent scan");
+                        assert!(lease.path().exists());
+                        let active = active_host_leased_bytes(Some(dir_ref))
+                            .expect("active_host_leased_bytes ok");
+                        assert!(active >= MIB, "held lease missing from active bytes");
+                        assert!(lease.path().exists(), "live lease file unlinked while held");
+                        drop(lease);
+                    }
+                }));
+            }
+            for _ in 0..4 {
+                handles.push(s.spawn(move || {
+                    for _ in 0..80 {
+                        let _ = active_host_leased_bytes(Some(dir_ref))
+                            .expect("concurrent active_host_leased_bytes ok");
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert_eq!(active_host_leased_bytes(Some(dir_ref)).unwrap(), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

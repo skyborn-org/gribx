@@ -10378,7 +10378,10 @@ fn be_u64(b: &[u8]) -> usize {
     u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as usize
 }
 
-fn scan_prefix_submessage(prefix: &[u8]) -> PyResult<(SubmessageRef, usize, usize)> {
+fn scan_prefix_submessage(
+    prefix: &[u8],
+    target_sub_index: usize,
+) -> PyResult<(SubmessageRef, usize, usize)> {
     if prefix.len() < 8 || &prefix[0..4] != b"GRIB" {
         return Err(PyValueError::new_err(
             "prefix_bytes must start with 'GRIB' magic and be >= 8 bytes",
@@ -10387,6 +10390,11 @@ fn scan_prefix_submessage(prefix: &[u8]) -> PyResult<(SubmessageRef, usize, usiz
     let edition = prefix[7];
     match edition {
         1 => {
+            if target_sub_index != 0 {
+                return Err(PyValueError::new_err(format!(
+                    "GRIB1 message has only sub_index=0, got sub_index={target_sub_index}"
+                )));
+            }
             let raw_tlen = be_u24(&prefix[4..7]);
             let mut cursor = 8usize;
             if cursor + 3 > prefix.len() {
@@ -10495,6 +10503,7 @@ fn scan_prefix_submessage(prefix: &[u8]) -> PyResult<(SubmessageRef, usize, usiz
             let mut sec5 = None;
             let mut sec6 = None;
             let mut prev_sec6 = None;
+            let mut current_sub_index = 0usize;
 
             while cursor + 5 <= prefix.len() {
                 if &prefix[cursor..cursor + 4] == b"7777" {
@@ -10508,21 +10517,31 @@ fn scan_prefix_submessage(prefix: &[u8]) -> PyResult<(SubmessageRef, usize, usiz
                             "GRIB2 prefix missing required Section 1/3/4/5 before Section 7",
                         ));
                     }
-                    let avail = (prefix.len() - cursor).min(sec_len.max(5));
-                    let sec7 = Some(SectionSpan {
-                        offset: cursor,
-                        len: avail,
-                    });
-                    let sub = SubmessageRef {
-                        msg_offset: 0,
-                        msg_len: total_len,
-                        sub_index: 0,
-                        edition: 2,
-                        discipline,
-                        sections: [None, sec1, sec2, sec3, sec4, sec5, sec6, sec7],
-                        md5_grid_section: [0u8; 16],
-                    };
-                    return Ok((sub, cursor, total_len));
+                    if current_sub_index == target_sub_index {
+                        let avail = (prefix.len() - cursor).min(sec_len.max(5));
+                        let sec7 = Some(SectionSpan {
+                            offset: cursor,
+                            len: avail,
+                        });
+                        let sub = SubmessageRef {
+                            msg_offset: 0,
+                            msg_len: total_len,
+                            sub_index: target_sub_index as u32,
+                            edition: 2,
+                            discipline,
+                            sections: [None, sec1, sec2, sec3, sec4, sec5, sec6, sec7],
+                            md5_grid_section: [0u8; 16],
+                        };
+                        return Ok((sub, cursor, total_len));
+                    }
+                    if sec_len < 5 || cursor + sec_len > prefix.len() {
+                        return Err(PyValueError::new_err(format!(
+                            "GRIB2 prefix Section 7 (sub_index {current_sub_index}) truncated before sub_index {target_sub_index}"
+                        )));
+                    }
+                    cursor += sec_len;
+                    current_sub_index += 1;
+                    continue;
                 }
                 if sec_len < 5 || cursor + sec_len > prefix.len() {
                     return Err(PyValueError::new_err(format!(
@@ -10587,7 +10606,11 @@ fn scan_prefix_submessage(prefix: &[u8]) -> PyResult<(SubmessageRef, usize, usiz
 }
 
 #[pyfunction]
-fn probe_prefix_needed_bytes(prefix_bytes: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
+#[pyo3(signature = (prefix_bytes, sub_index=0))]
+fn probe_prefix_needed_bytes(
+    prefix_bytes: &Bound<'_, PyAny>,
+    sub_index: usize,
+) -> PyResult<Option<usize>> {
     let mut owners = Vec::with_capacity(1);
     let send_prefix = extract_bytes_slice(prefix_bytes, &mut owners)?;
     let prefix = unsafe { send_prefix.as_slice() };
@@ -10597,14 +10620,20 @@ fn probe_prefix_needed_bytes(prefix_bytes: &Bound<'_, PyAny>) -> PyResult<Option
     let edition = prefix[7];
     let needed = match edition {
         1 => {
+            if sub_index != 0 {
+                return Ok(None);
+            }
             let raw_tlen = be_u24(&prefix[4..7]);
             let mut cursor = 8usize;
             if cursor + 8 > prefix.len() {
-                return Ok(None);
+                return Ok(Some(cursor + 8));
             }
             let sec1_len = be_u24(&prefix[cursor..cursor + 3]);
-            if sec1_len < 28 || cursor + sec1_len > prefix.len() {
+            if sec1_len < 28 {
                 return Ok(None);
+            }
+            if cursor + sec1_len > prefix.len() {
+                return Ok(Some(cursor + sec1_len + 12));
             }
             let flags = prefix[cursor + 7];
             let has_sec2 = (flags & 0x80) != 0;
@@ -10612,7 +10641,7 @@ fn probe_prefix_needed_bytes(prefix_bytes: &Bound<'_, PyAny>) -> PyResult<Option
             cursor += sec1_len;
             if has_sec2 {
                 if cursor + 3 > prefix.len() {
-                    return Ok(None);
+                    return Ok(Some(cursor + 3));
                 }
                 let sec2_len = be_u24(&prefix[cursor..cursor + 3]);
                 if sec2_len < 6 {
@@ -10627,7 +10656,7 @@ fn probe_prefix_needed_bytes(prefix_bytes: &Bound<'_, PyAny>) -> PyResult<Option
             }
             if has_sec3 {
                 if cursor + 3 > prefix.len() {
-                    return Ok(None);
+                    return Ok(Some(cursor + 3));
                 }
                 let sec3_len = be_u24(&prefix[cursor..cursor + 3]);
                 if sec3_len < 6 {
@@ -10649,6 +10678,8 @@ fn probe_prefix_needed_bytes(prefix_bytes: &Bound<'_, PyAny>) -> PyResult<Option
             }
             let total_len = be_u64(&prefix[8..16]);
             let mut cursor = 16usize;
+            let mut current_sub_index = 0usize;
+            let mut result = None;
             while cursor + 5 <= prefix.len() {
                 if &prefix[cursor..cursor + 4] == b"7777" {
                     return Ok(None);
@@ -10656,20 +10687,40 @@ fn probe_prefix_needed_bytes(prefix_bytes: &Bound<'_, PyAny>) -> PyResult<Option
                 let sec_len = be_u32(&prefix[cursor..cursor + 4]);
                 let sec_num = prefix[cursor + 4];
                 if sec_num == 7 {
-                    return Ok(None);
+                    if current_sub_index == sub_index {
+                        return Ok(None);
+                    }
+                    if sec_len < 5 {
+                        return Ok(None);
+                    }
+                    if cursor + sec_len > prefix.len() {
+                        result = Some((cursor + sec_len + 5).min(total_len));
+                        break;
+                    }
+                    cursor += sec_len;
+                    current_sub_index += 1;
+                    continue;
                 }
                 if sec_len < 5 {
                     return Ok(None);
                 }
                 if cursor + sec_len > prefix.len() {
-                    if sec_num == 6 && cursor + 6 <= prefix.len() && prefix[cursor + 5] != 0 {
-                        return Ok(Some((cursor + sec_len + 5).min(total_len)));
-                    }
-                    return Ok(Some((cursor + sec_len + 5).min(total_len)));
+                    result = Some((cursor + sec_len + 5).min(total_len));
+                    break;
                 }
                 cursor += sec_len;
             }
-            None
+            if result.is_none()
+                && !(cursor + 4 <= prefix.len() && &prefix[cursor..cursor + 4] == b"7777")
+                && total_len > prefix.len()
+                && cursor < total_len
+            {
+                let want = (cursor + 5).min(total_len);
+                if want > prefix.len() {
+                    result = Some(want);
+                }
+            }
+            result
         }
         _ => None,
     };
@@ -10678,7 +10729,7 @@ fn probe_prefix_needed_bytes(prefix_bytes: &Bound<'_, PyAny>) -> PyResult<Option
 }
 
 #[pyfunction]
-#[pyo3(signature = (prefix_bytes, prefer_local=false, definitions_path=None, include_coords=true, has_jump_info=false))]
+#[pyo3(signature = (prefix_bytes, prefer_local=false, definitions_path=None, include_coords=true, has_jump_info=false, sub_index=0))]
 fn inspect_grib_prefix<'py>(
     py: Python<'py>,
     prefix_bytes: &Bound<'py, PyAny>,
@@ -10686,12 +10737,13 @@ fn inspect_grib_prefix<'py>(
     definitions_path: Option<Vec<String>>,
     include_coords: bool,
     has_jump_info: bool,
+    sub_index: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mut owners = Vec::with_capacity(1);
     let send_prefix = extract_bytes_slice(prefix_bytes, &mut owners)?;
     let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
     let prefix_slice = unsafe { send_prefix.as_slice() };
-    let (sub, data_sec_offset, msg_len) = scan_prefix_submessage(prefix_slice)?;
+    let (sub, data_sec_offset, msg_len) = scan_prefix_submessage(prefix_slice, sub_index)?;
     let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
     let meta = extract_submessage_meta(prefix_slice, &sub, reg, prefer_local, false);
     let can_slice_fixed = plan_submessage_byte_ranges(prefix_slice, &sub, &meta.grid, &[])
@@ -10727,7 +10779,8 @@ fn inspect_grib_prefix<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (prefix_bytes, ranges, apply_alternative_row_scan=false, jump_info=None, max_gap_bytes=65536, max_chunk_bytes=8_388_608))]
+#[pyo3(signature = (prefix_bytes, ranges, apply_alternative_row_scan=false, jump_info=None, max_gap_bytes=65536, max_chunk_bytes=8_388_608, sub_index=0))]
+#[allow(clippy::too_many_arguments)]
 fn plan_prefix_byte_ranges<'py>(
     py: Python<'py>,
     prefix_bytes: &Bound<'py, PyAny>,
@@ -10736,13 +10789,14 @@ fn plan_prefix_byte_ranges<'py>(
     jump_info: Option<&Bound<'py, PyAny>>,
     max_gap_bytes: u64,
     max_chunk_bytes: u64,
+    sub_index: usize,
 ) -> PyResult<Option<Bound<'py, PyList>>> {
     let mut owners = Vec::with_capacity(1);
     let send_prefix = extract_bytes_slice(prefix_bytes, &mut owners)?;
     let range_specs = extract_ranges(ranges)?;
     let parsed_ji = jump_info.map(extract_jump_info).transpose()?;
     let prefix_slice = unsafe { send_prefix.as_slice() };
-    let (sub, data_sec_offset, _) = scan_prefix_submessage(prefix_slice)?;
+    let (sub, data_sec_offset, _) = scan_prefix_submessage(prefix_slice, sub_index)?;
     let grid = extract_submessage_grid(prefix_slice, &sub);
     let phys_ranges = logical_to_physical_ranges(&range_specs, &grid, apply_alternative_row_scan);
     let planned = if let Some(ref ji) = parsed_ji {
@@ -10838,7 +10892,7 @@ fn extract_byte_range_item(obj: &Bound<'_, PyAny>) -> PyResult<SubmessageByteRan
 }
 
 #[pyfunction]
-#[pyo3(signature = (prefix_bytes, slices, ranges, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=false, jump_info=None))]
+#[pyo3(signature = (prefix_bytes, slices, ranges, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=false, jump_info=None, sub_index=0))]
 #[allow(clippy::too_many_arguments)]
 fn decode_sliced_payload<'py>(
     py: Python<'py>,
@@ -10849,6 +10903,7 @@ fn decode_sliced_payload<'py>(
     missing_value: f64,
     apply_alternative_row_scan: bool,
     jump_info: Option<&Bound<'py, PyAny>>,
+    sub_index: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
     let mut owners = Vec::new();
     let send_prefix = extract_bytes_slice(prefix_bytes, &mut owners)?;
@@ -10872,7 +10927,7 @@ fn decode_sliced_payload<'py>(
     }
 
     let prefix_slice = unsafe { send_prefix.as_slice() };
-    let (sub, _, _) = scan_prefix_submessage(prefix_slice)?;
+    let (sub, _, _) = scan_prefix_submessage(prefix_slice, sub_index)?;
     let grid = extract_submessage_grid(prefix_slice, &sub);
     let total_pts = range_specs
         .iter()

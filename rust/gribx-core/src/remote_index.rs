@@ -431,15 +431,18 @@ pub fn parse_noaa_idx(
         }
 
         let mut entry = RemoteIndexEntry {
-            msg_index: parse_idx_msg_index(msg_num_str, entries.len()),
+            msg_index: entries.len(),
             offset,
             ..Default::default()
         };
 
-        if msg_num_str.contains('.') {
+        if let Some(sub_index) = parse_idx_sub_index(msg_num_str) {
             entry
                 .attrs
                 .push(("wgrib_msg".to_string(), msg_num_str.to_string()));
+            entry
+                .attrs
+                .push(("sub_index".to_string(), sub_index.to_string()));
         }
 
         if let Some(raw_dt) = date_str.strip_prefix("d=") {
@@ -1128,15 +1131,9 @@ fn is_valid_idx_msg_num(s: &str) -> bool {
     parts.next().is_none()
 }
 
-fn parse_idx_msg_index(msg_num: &str, fallback_idx: usize) -> usize {
-    if msg_num.contains('.') {
-        fallback_idx
-    } else {
-        msg_num
-            .parse::<usize>()
-            .map(|n| n.saturating_sub(1))
-            .unwrap_or(fallback_idx)
-    }
+fn parse_idx_sub_index(msg_num: &str) -> Option<usize> {
+    let (_, sub_str) = msg_num.split_once('.')?;
+    sub_str.parse::<usize>().ok().map(|n| n.saturating_sub(1))
 }
 
 fn parse_noaa_level(level_desc: &str) -> (Option<f64>, Option<String>) {
@@ -1315,6 +1312,17 @@ mod tests {
 ";
         let entries = parse_noaa_idx(idx, Some(1500)).expect("parse submessage idx");
         assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].msg_index, 0);
+        assert_eq!(entries[1].msg_index, 1);
+        assert_eq!(entries[2].msg_index, 2);
+        assert!(entries[0]
+            .attrs
+            .iter()
+            .any(|(k, v)| k == "sub_index" && v == "0"));
+        assert!(entries[1]
+            .attrs
+            .iter()
+            .any(|(k, v)| k == "sub_index" && v == "1"));
         assert_eq!(entries[0].length, Some(800));
         assert_eq!(entries[1].length, Some(800));
         assert_eq!(entries[2].length, Some(600));
