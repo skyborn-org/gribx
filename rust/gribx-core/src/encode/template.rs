@@ -4,11 +4,9 @@
 //! Sections 5/6/7 with updated values.
 
 use gribx_registry::loader::type_of_level_to_grib2_surface;
-use gribx_registry::time::{
-    compute_validity_datetime, days_to_yyyymmdd, grib2_unit_to_seconds, yyyymmdd_to_days,
-};
+use gribx_registry::time::{add_seconds_to_datetime, grib2_unit_to_seconds};
 
-use crate::bitstream::{signed2, signed4, u16_be, u32_be, u64_be};
+use crate::bitstream::{signed1_opt, signed2, signed4, u16_be, u32_be, u64_be};
 use crate::encode::common::values_are_constant;
 use crate::encode::packing::{
     encode_signed1, encode_signed4, estimate_sections_5_6_7_len, InputValues, PackingSpec,
@@ -523,16 +521,16 @@ fn resolve_template_packing(
                 let ref_gw = s5[35];
                 let nbits_gw = s5[36];
                 let gw_span = if nbits_gw >= 8 {
-                    24
+                    64
                 } else {
-                    ((1u32 << nbits_gw) - 1).min(24) as u8
+                    ((1u32 << nbits_gw) - 1).min(64) as u8
                 };
                 let max_gw = ref_gw.saturating_add(gw_span);
                 let est = ref_bpv.max(max_gw);
                 if est == 0 {
                     16
                 } else {
-                    est.min(24)
+                    est.min(64)
                 }
             };
             let spatial_diff_order = if drt == 3 {
@@ -705,9 +703,12 @@ fn resolve_template_packing(
             }
             let tpl_bpv = s5[11];
             let tpl_dec = s5[16];
-            let dec = dec_override
-                .map(|d| d.clamp(0, 255) as u8)
-                .unwrap_or(tpl_dec);
+            let dec = match dec_override {
+                Some(d) => u8::try_from(d).map_err(|_| EncodeError::InvalidParameter {
+                    msg: format!("run_length decimal_scale_factor={d} must be in 0..=255"),
+                })?,
+                None => tpl_dec,
+            };
             Ok(PackingSpec::RunLength {
                 bits_per_value: resolve_bpv(tpl_bpv),
                 decimal_scale_factor: dec,
@@ -786,76 +787,33 @@ fn parse_data_time_hms(dt: u32) -> Result<(u8, u8, u8), EncodeError> {
     Ok((hh as u8, mm as u8, ss as u8))
 }
 
-fn compute_end_datetime(
-    data_date: i64,
-    hour: i64,
-    minute: i64,
-    second: i64,
-    step: i64,
-    unit: i64,
-) -> (u16, u8, u8, u8, u8, u8) {
-    if (unit == 13 || second != 0) && grib2_unit_to_seconds(unit).is_some() {
-        let u_sec = grib2_unit_to_seconds(unit).unwrap();
-        let total_sec = second + step * u_sec;
-        let extra_mins = total_sec.div_euclid(60);
-        let esec = total_sec.rem_euclid(60) as u8;
-        let total_mins = minute + extra_mins;
-        let extra_hrs = total_mins.div_euclid(60);
-        let emin = total_mins.rem_euclid(60) as u8;
-        let total_hrs = hour + extra_hrs;
-        let extra_days = total_hrs.div_euclid(24);
-        let ehour = total_hrs.rem_euclid(24) as u8;
-        let jday = yyyymmdd_to_days(data_date) + extra_days;
-        let eyyyymmdd = days_to_yyyymmdd(jday);
-        return (
-            (eyyyymmdd / 10_000) as u16,
-            ((eyyyymmdd / 100) % 100) as u8,
-            (eyyyymmdd % 100) as u8,
-            ehour,
-            emin,
-            esec,
-        );
-    }
-
-    let (eyyyymmdd, ehhmm) = compute_validity_datetime(data_date, hour * 100 + minute, step, unit);
-    (
-        (eyyyymmdd / 10_000) as u16,
-        ((eyyyymmdd / 100) % 100) as u8,
-        (eyyyymmdd % 100) as u8,
-        (ehhmm / 100) as u8,
-        (ehhmm % 100) as u8,
-        second as u8,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn write_statistical_block(
     dst: &mut [u8],
-    eff_date: i64,
+    eff_year: i64,
+    eff_month: i64,
+    eff_day: i64,
     eff_hour: i64,
     eff_min: i64,
     eff_sec: i64,
-    eff_start_step: i64,
-    eff_end_step: i64,
-    eff_unit: u8,
+    end_offset_sec: i128,
+    stat_unit: u8,
+    range_len: u32,
     stat_proc: u8,
     type_of_time_increment: u8,
 ) -> Result<(), EncodeError> {
-    let range_len = u32::try_from(eff_end_step - eff_start_step).map_err(|_| {
-        EncodeError::InvalidParameter {
-            msg: format!(
-                "statistical time range endStep ({eff_end_step}) < startStep ({eff_start_step})"
-            ),
-        }
-    })?;
-    let (eyear, emonth, eday, ehour, eminute, esecond) = compute_end_datetime(
-        eff_date,
+    let (ey_i64, emonth, eday, ehour, eminute, esecond) = add_seconds_to_datetime(
+        eff_year,
+        eff_month,
+        eff_day,
         eff_hour,
         eff_min,
         eff_sec,
-        eff_end_step,
-        eff_unit as i64,
+        end_offset_sec,
     );
+    let eyear = u16::try_from(ey_i64).map_err(|_| EncodeError::InvalidParameter {
+        msg: format!("endOfOverallTimeInterval year {ey_i64} out of u16 range"),
+    })?;
     dst[0..2].copy_from_slice(&eyear.to_be_bytes());
     dst[2] = emonth;
     dst[3] = eday;
@@ -866,11 +824,32 @@ fn write_statistical_block(
     dst[8..12].copy_from_slice(&0u32.to_be_bytes()); // totalNumberOfDataValuesMissing
     dst[12] = stat_proc;
     dst[13] = type_of_time_increment;
-    dst[14] = eff_unit;
+    dst[14] = stat_unit;
     dst[15..19].copy_from_slice(&range_len.to_be_bytes());
     dst[19] = 0xff; // indicatorOfUnitForTimeIncrement (missing)
     dst[20..24].copy_from_slice(&0u32.to_be_bytes());
     Ok(())
+}
+
+#[inline]
+fn isobaric_surface_is_pa(s4: &[u8], pos: usize) -> bool {
+    let sf = signed1_opt(s4[pos + 1]);
+    let sv = u32_be(&s4[pos + 2..pos + 6]);
+    if sv == u32::MAX {
+        return false;
+    }
+    let sf_val = sf.unwrap_or(0);
+    if sf_val > 0 {
+        return true;
+    }
+    if sf_val == 0 {
+        return sv < 100 || sv % 100 != 0;
+    }
+    if sf_val == -1 {
+        let pa = (sv as u64) * 10;
+        return pa < 100 || pa % 100 != 0;
+    }
+    false
 }
 
 #[inline]
@@ -1271,6 +1250,11 @@ fn patch_section4(
             });
         }
 
+        let orig_t1 = s4[surf_pos];
+        let orig_t2 = s4[surf_pos + 6];
+        let first_was_pa = orig_t1 == 100 && isobaric_surface_is_pa(s4, surf_pos);
+        let second_was_pa = orig_t2 == 100 && isobaric_surface_is_pa(s4, surf_pos + 6);
+
         if let Some(tol) = overrides.type_of_level.as_deref() {
             let (surf_type, mult, is_layer) =
                 if let Some((s, m)) = type_of_level_to_grib2_surface(tol) {
@@ -1307,7 +1291,11 @@ fn patch_section4(
             }
         } else if let Some(lvl) = overrides.level {
             let surf_type = s4[surf_pos];
-            let mult = if surf_type == 100 { 100.0 } else { 1.0 };
+            let mult = if surf_type == 100 && !first_was_pa {
+                100.0
+            } else {
+                1.0
+            };
             let (sf, sv) = encode_surface_level(lvl * mult, surf_type, production_status)?;
             s4[surf_pos + 1] = match sf {
                 Some(v) => encode_signed1(v as i64)?,
@@ -1334,10 +1322,23 @@ fn patch_section4(
         if let Some(lvl2) = overrides.second_level {
             let t2 = s4[surf_pos + 6];
             let mult2 = if t2 == 100 {
-                if overrides.type_of_level.as_deref() == Some("isobaricInPa") {
-                    1.0
+                if let Some(tol) = overrides.type_of_level.as_deref() {
+                    if tol == "isobaricInPa" {
+                        1.0
+                    } else {
+                        100.0
+                    }
                 } else {
-                    100.0
+                    let is_pa = if orig_t2 == 100 {
+                        second_was_pa
+                    } else {
+                        first_was_pa
+                    };
+                    if is_pa {
+                        1.0
+                    } else {
+                        100.0
+                    }
                 }
             } else {
                 1.0
@@ -1445,18 +1446,58 @@ fn patch_section4(
     }
     let eff_unit = s4[ft_pos + 6];
 
-    if let Some(st) = overrides.start_step {
+    let write_start_step = |buf: &mut Vec<u8>, st: i32| -> Result<(), EncodeError> {
         if pdt == 44 {
             let st_u16 = u16::try_from(st).map_err(|_| EncodeError::InvalidParameter {
                 msg: format!("startStep {st} out of u16 range for PDT 4.44"),
             })?;
-            s4[ft_pos + 7..ft_pos + 9].copy_from_slice(&st_u16.to_be_bytes());
+            buf[ft_pos + 7..ft_pos + 9].copy_from_slice(&st_u16.to_be_bytes());
         } else {
             let enc = encode_signed4(st as i64)?;
-            s4[ft_pos + 7..ft_pos + 11].copy_from_slice(&enc);
+            buf[ft_pos + 7..ft_pos + 11].copy_from_slice(&enc);
         }
-    }
-    let eff_start = overrides.start_step.unwrap_or(old_start);
+        Ok(())
+    };
+
+    let eff_start = if let Some(st) = overrides.start_step {
+        write_start_step(s4, st)?;
+        st
+    } else if overrides.step_units.is_some() && old_unit != eff_unit {
+        if old_start == 0 {
+            0
+        } else {
+            let (ou, eu) = match (
+                grib2_unit_to_seconds(old_unit as i64),
+                grib2_unit_to_seconds(eff_unit as i64),
+            ) {
+                (Some(ou), Some(eu)) if eu > 0 => (ou, eu),
+                _ => {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!(
+                            "cannot convert forecastTime={old_start} from stepUnits={old_unit} to stepUnits={eff_unit}; pass startStep explicitly"
+                        ),
+                    });
+                }
+            };
+            let num = i128::from(old_start) * i128::from(ou);
+            let den = i128::from(eu);
+            if num % den != 0 {
+                return Err(EncodeError::InvalidParameter {
+                    msg: format!(
+                        "cannot convert forecastTime={old_start} from stepUnits={old_unit} to stepUnits={eff_unit} without remainder; pass startStep explicitly"
+                    ),
+                });
+            }
+            let converted =
+                i32::try_from(num / den).map_err(|_| EncodeError::InvalidParameter {
+                    msg: format!("converted startStep from forecastTime={old_start} overflows i32"),
+                })?;
+            write_start_step(s4, converted)?;
+            converted
+        }
+    } else {
+        old_start
+    };
 
     let (is_instant_req, requested_stat_proc) = match overrides.step_type.as_deref() {
         None => (false, None),
@@ -1478,7 +1519,6 @@ fn patch_section4(
     let eff_year = u16_be(&s1[12..14]) as i64;
     let eff_month = s1[14] as i64;
     let eff_day = s1[15] as i64;
-    let eff_date = eff_year * 10_000 + eff_month * 100 + eff_day;
     let eff_hour = s1[16] as i64;
     let eff_min = s1[17] as i64;
     let eff_sec = s1[18] as i64;
@@ -1493,13 +1533,16 @@ fn patch_section4(
                     });
                 }
                 let eff_end = overrides.end_step.unwrap_or(eff_start);
-                if eff_end < eff_start {
-                    return Err(EncodeError::InvalidParameter {
+                let range_len = i64::from(eff_end)
+                    .checked_sub(i64::from(eff_start))
+                    .and_then(|d| u32::try_from(d).ok())
+                    .ok_or_else(|| EncodeError::InvalidParameter {
                         msg: format!(
                             "statistical time range endStep ({eff_end}) < startStep ({eff_start})"
                         ),
-                    });
-                }
+                    })?;
+                let eu = grib2_unit_to_seconds(eff_unit as i64).unwrap_or(3600);
+                let end_offset_sec = i128::from(eff_end) * i128::from(eu);
                 s4.splice(stat_pos..stat_pos, [0u8; 24]);
                 let new_pdt: u16 = if pdt == 0 { 8 } else { 11 };
                 s4[7..9].copy_from_slice(&new_pdt.to_be_bytes());
@@ -1507,13 +1550,15 @@ fn patch_section4(
                 s4[0..4].copy_from_slice(&new_len);
                 write_statistical_block(
                     &mut s4[stat_pos..stat_pos + 24],
-                    eff_date,
+                    eff_year,
+                    eff_month,
+                    eff_day,
                     eff_hour,
                     eff_min,
                     eff_sec,
-                    eff_start as i64,
-                    eff_end as i64,
+                    end_offset_sec,
                     eff_unit,
+                    range_len,
                     stat_proc,
                     2,
                 )?;
@@ -1529,8 +1574,23 @@ fn patch_section4(
                     ),
                 });
             }
+            let n_tr = s4[stat_pos + 7] as usize;
+            if n_tr == 0 {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: format!("template Section 4.{pdt} has numberOfTimeRanges=0"),
+                });
+            }
+            let stat_len = 12usize + 12usize * n_tr;
+            if s4.len() < stat_pos + stat_len {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: format!(
+                        "template Section 4.{pdt} shorter than {} bytes for {n_tr} time ranges",
+                        stat_pos + stat_len
+                    ),
+                });
+            }
             if is_instant_req {
-                s4.drain(stat_pos..stat_pos + 24);
+                s4.drain(stat_pos..stat_pos + stat_len);
                 let new_pdt: u16 = if pdt == 8 { 0 } else { 1 };
                 s4[7..9].copy_from_slice(&new_pdt.to_be_bytes());
                 let new_len = (s4.len() as u32).to_be_bytes();
@@ -1539,54 +1599,66 @@ fn patch_section4(
                 let stat_proc = requested_stat_proc.unwrap_or(s4[stat_pos + 12]);
                 let time_inc_type = s4[stat_pos + 13];
                 let old_stat_unit = s4[stat_pos + 14];
-                let old_range_len = u32_be(&s4[stat_pos + 15..stat_pos + 19]) as i64;
-                let old_range_in_eff = if old_stat_unit == eff_unit {
-                    old_range_len
-                } else if let (Some(os), Some(es)) = (
-                    grib2_unit_to_seconds(old_stat_unit as i64),
-                    grib2_unit_to_seconds(eff_unit as i64),
-                ) {
-                    if es > 0 && (old_range_len * os) % es == 0 {
-                        (old_range_len * os) / es
-                    } else {
-                        old_range_len
-                    }
-                } else {
-                    old_range_len
-                };
+                let old_range_len = u32_be(&s4[stat_pos + 15..stat_pos + 19]);
 
-                let eff_end = overrides.end_step.map(i64::from).unwrap_or_else(|| {
-                    if overrides.start_step.is_some() || overrides.step_units.is_some() {
-                        let start_in_eff = if overrides.start_step.is_some() || old_unit == eff_unit
-                        {
-                            i64::from(eff_start)
-                        } else if let (Some(ou), Some(eu)) = (
-                            grib2_unit_to_seconds(old_unit as i64),
-                            grib2_unit_to_seconds(eff_unit as i64),
-                        ) {
-                            if eu > 0 && (i64::from(old_start) * ou) % eu == 0 {
-                                (i64::from(old_start) * ou) / eu
-                            } else {
-                                i64::from(eff_start)
+                let (stat_unit, range_len, end_offset_sec) = if let Some(eff_end) =
+                    overrides.end_step
+                {
+                    let range_len = i64::from(eff_end)
+                            .checked_sub(i64::from(eff_start))
+                            .and_then(|d| u32::try_from(d).ok())
+                            .ok_or_else(|| EncodeError::InvalidParameter {
+                                msg: format!(
+                                    "statistical time range endStep ({eff_end}) < startStep ({eff_start})"
+                                ),
+                            })?;
+                    let eu = grib2_unit_to_seconds(eff_unit as i64).unwrap_or(3600);
+                    (eff_unit, range_len, i128::from(eff_end) * i128::from(eu))
+                } else {
+                    let (su, rl) = if old_stat_unit == eff_unit {
+                        (eff_unit, old_range_len)
+                    } else if old_range_len == 0 {
+                        (eff_unit, 0)
+                    } else if let (Some(os), Some(es)) = (
+                        grib2_unit_to_seconds(old_stat_unit as i64),
+                        grib2_unit_to_seconds(eff_unit as i64),
+                    ) {
+                        let num = i128::from(old_range_len) * i128::from(os);
+                        let den = i128::from(es);
+                        if es > 0 && num % den == 0 {
+                            match u32::try_from(num / den) {
+                                Ok(conv) => (eff_unit, conv),
+                                Err(_) => (old_stat_unit, old_range_len),
                             }
                         } else {
-                            i64::from(eff_start)
-                        };
-                        start_in_eff + old_range_in_eff
+                            (old_stat_unit, old_range_len)
+                        }
                     } else {
-                        i64::from(old_start) + old_range_in_eff
-                    }
-                });
+                        (old_stat_unit, old_range_len)
+                    };
+                    let start_u_sec = grib2_unit_to_seconds(eff_unit as i64).unwrap_or(3600);
+                    let stat_u_sec = grib2_unit_to_seconds(su as i64).unwrap_or(3600);
+                    let offset = i128::from(eff_start) * i128::from(start_u_sec)
+                        + i128::from(rl) * i128::from(stat_u_sec);
+                    (su, rl, offset)
+                };
 
+                if n_tr > 1 {
+                    s4.drain(stat_pos + 24..stat_pos + stat_len);
+                    let new_len = (s4.len() as u32).to_be_bytes();
+                    s4[0..4].copy_from_slice(&new_len);
+                }
                 write_statistical_block(
                     &mut s4[stat_pos..stat_pos + 24],
-                    eff_date,
+                    eff_year,
+                    eff_month,
+                    eff_day,
                     eff_hour,
                     eff_min,
                     eff_sec,
-                    i64::from(eff_start),
-                    eff_end,
-                    eff_unit,
+                    end_offset_sec,
+                    stat_unit,
+                    range_len,
                     stat_proc,
                     time_inc_type,
                 )?;

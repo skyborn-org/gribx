@@ -11,14 +11,14 @@ use rayon::prelude::*;
 
 use crate::decode::JumpInfo;
 use crate::encode::grib1::{
-    bundle_grib2_messages_slices, bundle_grib2_messages_to_writer, encode_grib1_from_template,
-    encode_grib1_message_with_packing, Grib1EncodeSpec, Grib1Packing, Grib1TemplateOverrides,
-    Grib1TemplatePacking,
+    bundle_grib2_messages_slices, bundle_grib2_messages_to_writer_tracked,
+    encode_grib1_from_template, encode_grib1_message_with_packing, Grib1EncodeSpec, Grib1Packing,
+    Grib1TemplateOverrides, Grib1TemplatePacking,
 };
 use crate::encode::packing::InputValues;
 use crate::encode::{
-    encode_and_write_grib2_wavefront, encode_and_write_grib2_wavefront_with_jump_info,
-    encode_and_write_grib2_wavefront_with_progress, encode_grib2_batch, EncodeJob,
+    encode_and_write_grib2_wavefront_tracked, encode_grib2_batch, encode_grib2_wave_with_jump_info,
+    plan_grib2_wavefronts, EncodeJob,
 };
 use crate::error::{EncodeError, HeaderError};
 use crate::grid::parse_grib2_grid;
@@ -438,6 +438,7 @@ pub struct GribStreamWriter {
     bytes_written: u64,
     compressed_bytes_written: u64,
     current_offset: u64,
+    base_msg_index: usize,
     msg_count: usize,
     collect_jump_info: bool,
     jump_infos: Vec<JumpInfo>,
@@ -557,6 +558,15 @@ impl GribStreamWriter {
                 });
             }
         };
+        let base_msg_index =
+            if append && collect_jump_info && current_offset > 0 && !compression.is_compressed() {
+                GribFile::open(&target_path)
+                    .map(|gf| gf.submessages().len())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+
         Ok(Self {
             target_path,
             temp_path,
@@ -567,6 +577,7 @@ impl GribStreamWriter {
             bytes_written: 0,
             compressed_bytes_written: 0,
             current_offset,
+            base_msg_index,
             msg_count: 0,
             collect_jump_info,
             jump_infos: Vec::new(),
@@ -670,7 +681,7 @@ impl GribStreamWriter {
         let msg_len = msg.len() as u64;
         if self.collect_jump_info {
             if let Some(mut ji) = jump_info {
-                ji.msg_index = self.msg_count;
+                ji.msg_index = self.base_msg_index + self.msg_count;
                 ji.msg_offset = msg_offset;
                 ji.msg_len = msg_len;
                 self.jump_infos.push(ji);
@@ -695,27 +706,28 @@ impl GribStreamWriter {
         })?;
         let base_off = self.current_offset;
         let len_u64 = raw.len() as u64;
-        if self.collect_jump_info {
-            let subs = scan_bytes(raw);
-            if subs.is_empty() {
+        let subs = scan_bytes(raw);
+        if subs.is_empty() {
+            if !raw.is_empty() {
                 self.msg_count += 1;
-            } else {
-                for sub in &subs {
-                    if sub.edition == 2 {
-                        let sec3 = sub.sections[3].map(|s| s.slice(raw)).unwrap_or(&[]);
-                        let grid = parse_grib2_grid(sec3, 0);
-                        if let Ok(Some(mut ji)) =
-                            JumpInfo::from_submessage(raw, sub, &grid, self.msg_count)
-                        {
-                            ji.msg_offset = base_off + sub.msg_offset as u64;
-                            self.jump_infos.push(ji);
-                        }
-                    }
-                    self.msg_count += 1;
-                }
             }
         } else {
-            self.msg_count += 1;
+            for sub in &subs {
+                if self.collect_jump_info && sub.edition == 2 {
+                    let sec3 = sub.sections[3].map(|s| s.slice(raw)).unwrap_or(&[]);
+                    let grid = parse_grib2_grid(sec3, 0);
+                    if let Ok(Some(mut ji)) = JumpInfo::from_submessage(
+                        raw,
+                        sub,
+                        &grid,
+                        self.base_msg_index + self.msg_count,
+                    ) {
+                        ji.msg_offset = base_off + sub.msg_offset as u64;
+                        self.jump_infos.push(ji);
+                    }
+                }
+                self.msg_count += 1;
+            }
         }
         self.current_offset += len_u64;
         self.bytes_written += len_u64;
@@ -749,118 +761,141 @@ impl GribStreamWriter {
             return Ok(0);
         }
         let wf = crate::planner::effective_write_wavefront_bytes(wavefront_bytes);
-        let base_offset = self.current_offset;
-        let base_msg_idx = self.msg_count;
-        let base_raw_bytes = self.bytes_written;
         let collect_ji = self.collect_jump_info;
         let path_str = self.err_path();
+        let _ = self.ensure_open_parts()?;
 
-        let (written, captured) = if bundle_submessages {
+        if bundle_submessages {
             let encoded = encode_grib2_batch(jobs)?;
-            let w = {
-                let (writer, _) = self.ensure_open_parts()?;
-                bundle_grib2_messages_to_writer(&encoded, writer, &path_str)?
-            };
-            let mut jis = Vec::new();
-            if collect_ji {
+            let written = if collect_ji {
                 let slices: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
-                if let Ok(bundled) = bundle_grib2_messages_slices(&slices) {
-                    let gf = GribFile::from_bytes(bundled);
-                    let metas = gf.resolve_all_meta(Registry::global(), false, false);
-                    for (si, (sub, meta)) in gf.submessages().iter().zip(metas.iter()).enumerate() {
-                        if let Ok(Some(mut ji)) = JumpInfo::from_submessage(
-                            gf.as_bytes(),
-                            sub,
-                            &meta.grid,
-                            base_msg_idx + si,
-                        ) {
-                            ji.msg_offset = base_offset;
-                            jis.push(ji);
-                        }
+                let bundled = bundle_grib2_messages_slices(&slices)?;
+                let base_offset = self.current_offset;
+                let abs_base = self.base_msg_index + self.msg_count;
+                let w = bundled.len();
+                let comp_b = {
+                    let (writer, _) = self.ensure_open_parts()?;
+                    writer
+                        .write_all(&bundled)
+                        .map_err(|source| EncodeError::Io {
+                            path: path_str.clone(),
+                            source,
+                        })?;
+                    writer.compressed_bytes_written()
+                };
+                self.current_offset += w as u64;
+                self.bytes_written += w as u64;
+                self.compressed_bytes_written = comp_b;
+
+                let gf = GribFile::from_bytes(bundled);
+                let metas = gf.resolve_all_meta(Registry::global(), false, false);
+                let emitted = gf.submessages().len();
+                for (si, (sub, meta)) in gf.submessages().iter().zip(metas.iter()).enumerate() {
+                    if let Ok(Some(mut ji)) =
+                        JumpInfo::from_submessage(gf.as_bytes(), sub, &meta.grid, abs_base + si)
+                    {
+                        ji.msg_offset = base_offset + sub.msg_offset as u64;
+                        self.jump_infos.push(ji);
                     }
                 }
-            }
+                self.msg_count += emitted;
+                w
+            } else {
+                let mut w = 0usize;
+                let mut emitted = 0usize;
+                let (res, comp_b) = {
+                    let writer = self.writer.as_mut().expect("checked open");
+                    let r = bundle_grib2_messages_to_writer_tracked(
+                        &encoded,
+                        writer,
+                        &path_str,
+                        &mut w,
+                        &mut emitted,
+                    );
+                    (r, writer.compressed_bytes_written())
+                };
+                self.compressed_bytes_written = comp_b;
+                self.current_offset += w as u64;
+                self.bytes_written += w as u64;
+                self.msg_count += emitted;
+                res?;
+                w
+            };
             if let Some(cb) = on_progress.as_mut() {
-                let writer = self.writer.as_mut().expect("checked open");
-                writer.flush().map_err(|source| EncodeError::Io {
-                    path: path_str.clone(),
-                    source,
-                })?;
-                cb(
-                    base_msg_idx + 1,
-                    base_raw_bytes + w as u64,
-                    writer.compressed_bytes_written(),
-                )?;
+                let comp_b = {
+                    let writer = self.writer.as_mut().expect("checked open");
+                    writer.flush().map_err(|source| EncodeError::Io {
+                        path: path_str.clone(),
+                        source,
+                    })?;
+                    writer.compressed_bytes_written()
+                };
+                self.compressed_bytes_written = comp_b;
+                cb(self.msg_count, self.bytes_written, comp_b)?;
             }
-            (w, jis)
-        } else if collect_ji {
-            let writer = self
-                .writer
-                .as_mut()
-                .ok_or_else(|| EncodeError::InvalidParameter {
-                    msg: "I/O operation on closed GribWriter".to_string(),
-                })?;
-            let (w, jis) = encode_and_write_grib2_wavefront_with_jump_info(
-                jobs,
-                writer,
-                wf,
-                base_offset,
-                &path_str,
-            )?;
-            if let Some(cb) = on_progress.as_mut() {
-                cb(
-                    base_msg_idx + jobs.len(),
-                    base_raw_bytes + w as u64,
-                    writer.compressed_bytes_written(),
-                )?;
-            }
-            (w, jis)
-        } else if let Some(cb) = on_progress.as_mut() {
-            let writer = self
-                .writer
-                .as_mut()
-                .ok_or_else(|| EncodeError::InvalidParameter {
-                    msg: "I/O operation on closed GribWriter".to_string(),
-                })?;
-            let mut done_in_call = 0usize;
-            let w = encode_and_write_grib2_wavefront_with_progress(
-                jobs,
-                writer,
-                wf,
-                &path_str,
-                &mut |wave_msgs, wr| {
-                    done_in_call += wave_msgs;
-                    cb(
-                        base_msg_idx + done_in_call,
-                        wr.raw_bytes_written(),
-                        wr.compressed_bytes_written(),
-                    )
-                },
-            )?;
-            (w, Vec::new())
-        } else {
-            let writer = self
-                .writer
-                .as_mut()
-                .ok_or_else(|| EncodeError::InvalidParameter {
-                    msg: "I/O operation on closed GribWriter".to_string(),
-                })?;
-            let w = encode_and_write_grib2_wavefront(jobs, writer, wf, &path_str)?;
-            (w, Vec::new())
-        };
-
-        for mut ji in captured {
-            if !bundle_submessages {
-                ji.msg_index += base_msg_idx;
-            }
-            self.jump_infos.push(ji);
+            return Ok(written);
         }
+
+        if collect_ji || on_progress.is_some() {
+            let waves = plan_grib2_wavefronts(jobs, wf);
+            let mut total_written = 0usize;
+            for wave in waves {
+                let encoded: Vec<(Vec<u8>, Option<JumpInfo>)> = if collect_ji {
+                    encode_grib2_wave_with_jump_info(&jobs[wave])?
+                } else {
+                    encode_grib2_batch(&jobs[wave])?
+                        .into_iter()
+                        .map(|m| (m, None))
+                        .collect()
+                };
+                for (msg, ji_opt) in encoded {
+                    let comp_b = {
+                        let writer = self.writer.as_mut().expect("checked open");
+                        writer.write_all(&msg).map_err(|source| EncodeError::Io {
+                            path: path_str.clone(),
+                            source,
+                        })?;
+                        writer.compressed_bytes_written()
+                    };
+                    if let Some(mut ji) = ji_opt {
+                        ji.msg_index = self.base_msg_index + self.msg_count;
+                        ji.msg_offset = self.current_offset;
+                        ji.msg_len = msg.len() as u64;
+                        self.jump_infos.push(ji);
+                    }
+                    let msg_len = msg.len();
+                    self.current_offset += msg_len as u64;
+                    self.bytes_written += msg_len as u64;
+                    self.compressed_bytes_written = comp_b;
+                    self.msg_count += 1;
+                    total_written += msg_len;
+                }
+                let comp_b = {
+                    let writer = self.writer.as_mut().expect("checked open");
+                    writer.flush().map_err(|source| EncodeError::Io {
+                        path: path_str.clone(),
+                        source,
+                    })?;
+                    writer.compressed_bytes_written()
+                };
+                self.compressed_bytes_written = comp_b;
+                if let Some(cb) = on_progress.as_mut() {
+                    cb(self.msg_count, self.bytes_written, comp_b)?;
+                }
+            }
+            return Ok(total_written);
+        }
+
+        let ((written, msgs_done, res), comp_b) = {
+            let writer = self.writer.as_mut().expect("checked open");
+            let r = encode_and_write_grib2_wavefront_tracked(jobs, writer, wf, &path_str);
+            (r, writer.compressed_bytes_written())
+        };
+        self.compressed_bytes_written = comp_b;
         self.current_offset += written as u64;
         self.bytes_written += written as u64;
-        if let Some(ref w) = self.writer {
-            self.compressed_bytes_written = w.compressed_bytes_written();
-        }
-        self.msg_count += if bundle_submessages { 1 } else { jobs.len() };
+        self.msg_count += msgs_done;
+        res?;
         Ok(written)
     }
 
@@ -886,8 +921,7 @@ impl GribStreamWriter {
         }
         let csize = chunk_size.max(1);
         let path_str = self.err_path();
-        let base_msg_idx = self.msg_count;
-        let (writer, _) = self.ensure_open_parts()?;
+        let _ = self.ensure_open_parts()?;
 
         let run_one = |job: &Grib1StreamJob<'_>| -> Result<Vec<u8>, EncodeError> {
             match job {
@@ -915,7 +949,6 @@ impl GribStreamWriter {
 
         let thread_cap = crate::planner::scoped_thread_cap();
         let mut total = 0usize;
-        let mut done_in_call = 0usize;
         for chunk in jobs.chunks(csize) {
             let encoded: Vec<Vec<u8>> = if chunk.len() <= 1 {
                 chunk.iter().map(run_one).collect::<Result<Vec<_>, _>>()?
@@ -925,30 +958,34 @@ impl GribStreamWriter {
                 })?
             };
             for msg in &encoded {
-                writer.write_all(msg).map_err(|source| EncodeError::Io {
-                    path: path_str.clone(),
-                    source,
-                })?;
-                total += msg.len();
+                let comp_b = {
+                    let writer = self.writer.as_mut().expect("checked open");
+                    writer.write_all(msg).map_err(|source| EncodeError::Io {
+                        path: path_str.clone(),
+                        source,
+                    })?;
+                    writer.compressed_bytes_written()
+                };
+                let msg_len = msg.len();
+                self.current_offset += msg_len as u64;
+                self.bytes_written += msg_len as u64;
+                self.compressed_bytes_written = comp_b;
+                self.msg_count += 1;
+                total += msg_len;
             }
-            done_in_call += chunk.len();
             if let Some(cb) = on_progress.as_mut() {
-                writer.flush().map_err(|source| EncodeError::Io {
-                    path: path_str.clone(),
-                    source,
-                })?;
-                cb(
-                    base_msg_idx + done_in_call,
-                    writer.raw_bytes_written(),
-                    writer.compressed_bytes_written(),
-                )?;
+                let comp_b = {
+                    let writer = self.writer.as_mut().expect("checked open");
+                    writer.flush().map_err(|source| EncodeError::Io {
+                        path: path_str.clone(),
+                        source,
+                    })?;
+                    writer.compressed_bytes_written()
+                };
+                self.compressed_bytes_written = comp_b;
+                cb(self.msg_count, self.bytes_written, comp_b)?;
             }
         }
-        let comp_bytes = writer.compressed_bytes_written();
-        self.current_offset += total as u64;
-        self.bytes_written += total as u64;
-        self.compressed_bytes_written = comp_bytes;
-        self.msg_count += jobs.len();
         Ok(total)
     }
 
@@ -1150,6 +1187,146 @@ mod tests {
         assert!(out_path.exists());
         let gf = GribFile::open(&out_path).unwrap();
         assert_eq!(gf.submessages().len(), 2);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn stream_writer_mid_batch_error_keeps_offsets_and_counts_synced() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("gribx_writer_miderr_{}", std::process::id()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let out_path = tmp_dir.join("mid_err.grib2");
+        let v1 = vec![250.0, 255.0, 260.0, 265.0, 270.0, 275.0];
+        let v_inf = vec![250.0, f64::INFINITY, 260.0, 265.0, 270.0, 275.0];
+
+        let make_spec = || {
+            let mut s = Grib2EncodeSpec::default();
+            s.parameter_category = 0;
+            s.parameter_number = 0;
+            s.type_of_first_fixed_surface = 100;
+            s.scale_factor_of_first_fixed_surface = Some(0);
+            s.scaled_value_of_first_fixed_surface = Some(50000);
+            s.grid = GridSpec::RegularLl {
+                ni: 3,
+                nj: 2,
+                lat_first: 20.0,
+                lat_last: 10.0,
+                lon_first: 0.0,
+                lon_last: 20.0,
+                di: None,
+                dj: None,
+                i_scans_negatively: false,
+                j_scans_positively: false,
+                j_points_are_consecutive: false,
+                alternative_row_scanning: false,
+                uv_relative_to_grid: false,
+            };
+            s
+        };
+
+        let spec = make_spec();
+        let pack = PackingSpec::Ccsds {
+            bits_per_value: 16,
+            decimal_scale_factor: 0,
+            block_size: 32,
+            rsi: 128,
+            flags: crate::encode::DEFAULT_CCSDS_FLAGS,
+        };
+        let mut sw = GribStreamWriter::open(&out_path, false, true, true).unwrap();
+
+        // Force two wavefronts (small wf=64 bytes): wave 1 writes job 0, wave 2 fails on job 1 (Inf)
+        let jobs_fail = [
+            EncodeJob::FromSpec {
+                values: InputValues::F64(&v1),
+                spec: &spec,
+                packing: pack,
+            },
+            EncodeJob::FromSpec {
+                values: InputValues::F64(&v_inf),
+                spec: &spec,
+                packing: pack,
+            },
+        ];
+        let err = sw
+            .write_jobs_grib2_with_progress(&jobs_fail, 64, false, None)
+            .unwrap_err();
+        assert!(matches!(err, EncodeError::InvalidParameter { .. }));
+        assert_eq!(sw.message_count(), 1);
+        assert_eq!(sw.jump_infos().len(), 1);
+        assert_eq!(sw.jump_infos()[0].msg_index, 0);
+        assert_eq!(sw.jump_infos()[0].msg_offset, 0);
+        let first_len = sw.bytes_written();
+        assert_eq!(sw.jump_infos()[0].msg_len, first_len);
+
+        // Progress-callback failure on wave 1 after wave 1 is flushed must still leave state synced
+        let jobs_ok = [
+            EncodeJob::FromSpec {
+                values: InputValues::F64(&v1),
+                spec: &spec,
+                packing: pack,
+            },
+            EncodeJob::FromSpec {
+                values: InputValues::F64(&v1),
+                spec: &spec,
+                packing: pack,
+            },
+        ];
+        let mut wave_calls = 0usize;
+        let mut cb = |_done: usize, _raw: u64, _comp: u64| -> Result<(), EncodeError> {
+            wave_calls += 1;
+            if wave_calls == 1 {
+                return Err(EncodeError::InvalidParameter {
+                    msg: "synthetic progress failure".to_string(),
+                });
+            }
+            Ok(())
+        };
+        let cb_err = sw
+            .write_jobs_grib2_with_progress(&jobs_ok, 64, false, Some(&mut cb))
+            .unwrap_err();
+        assert!(matches!(cb_err, EncodeError::InvalidParameter { .. }));
+        assert_eq!(sw.message_count(), 2);
+        assert_eq!(sw.jump_infos().len(), 2);
+        assert_eq!(sw.jump_infos()[1].msg_index, 1);
+        assert_eq!(sw.jump_infos()[1].msg_offset, first_len);
+
+        // GRIB1 chunk error after chunk 1 succeeds must also preserve state
+        let mut g1_spec = Grib1EncodeSpec::default();
+        g1_spec.indicator_of_parameter = 11;
+        g1_spec.grid = spec.grid.clone();
+        let g1_jobs = [
+            Grib1StreamJob::FromSpec {
+                values: InputValues::F64(&v1),
+                spec: &g1_spec,
+                packing: Grib1Packing::Simple,
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+            Grib1StreamJob::FromSpec {
+                values: InputValues::F64(&v_inf),
+                spec: &g1_spec,
+                packing: Grib1Packing::Simple,
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        ];
+        let g1_err = sw
+            .write_jobs_grib1_with_progress(&g1_jobs, 1, None)
+            .unwrap_err();
+        assert!(matches!(g1_err, EncodeError::InvalidParameter { .. }));
+        assert_eq!(sw.message_count(), 3);
+
+        sw.close().unwrap();
+        let gf = GribFile::open(&out_path).unwrap();
+        assert_eq!(gf.submessages().len(), 3);
+        assert_eq!(
+            gf.submessages()[0].msg_offset as u64,
+            sw.jump_infos()[0].msg_offset
+        );
+        assert_eq!(
+            gf.submessages()[1].msg_offset as u64,
+            sw.jump_infos()[1].msg_offset
+        );
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

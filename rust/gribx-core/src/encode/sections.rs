@@ -1,8 +1,8 @@
 //! GRIB2 Section 0, 1, 3, 4, and 8 builders.
 
-use gribx_registry::time::compute_validity_datetime;
+use gribx_registry::time::{add_seconds_to_datetime, grib2_unit_to_seconds};
 
-use crate::encode::common::compute_latlon_increments;
+use crate::encode::common::{compute_latlon_increments, default_gaussian_lon_last};
 use crate::encode::packing::{encode_signed1, encode_signed4};
 use crate::error::EncodeError;
 use crate::grid::gaussian_latitudes;
@@ -412,16 +412,6 @@ fn lat_micro_i64(deg: f64) -> Result<i64, EncodeError> {
 }
 
 #[inline]
-fn deg_micro_i64(deg: f64) -> Result<i64, EncodeError> {
-    if !deg.is_finite() {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("non-finite angle {deg}"),
-        });
-    }
-    Ok((deg * 1_000_000.0).round() as i64)
-}
-
-#[inline]
 fn lon_micro_u32(deg: f64) -> Result<u32, EncodeError> {
     if !deg.is_finite() {
         return Err(EncodeError::InvalidParameter {
@@ -696,13 +686,8 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
             };
             let lat1 = lat_first.unwrap_or(def_lat1);
             let lat2 = lat_last.unwrap_or(def_lat2);
-            let lon2 = lon_last.unwrap_or_else(|| {
-                if *ni > 0 {
-                    360.0 - 360.0 / (*ni as f64)
-                } else {
-                    0.0
-                }
-            });
+            let lon2 = lon_last
+                .unwrap_or_else(|| default_gaussian_lon_last(*lon_first, *ni, *i_scans_negatively));
             let (di_v, _) = compute_latlon_increments(
                 *ni,
                 *nj,
@@ -774,8 +759,10 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
             };
             let lat1 = lat_first.unwrap_or(def_lat1);
             let lat2 = lat_last.unwrap_or(def_lat2);
-            let max_pl = *pl.iter().max().unwrap_or(&1).max(&1);
-            let lon2 = lon_last.unwrap_or_else(|| 360.0 - 360.0 / (max_pl as f64));
+            let max_pl = (*pl.iter().max().unwrap_or(&1)).max(1) as u32;
+            let lon2 = lon_last.unwrap_or_else(|| {
+                default_gaussian_lon_last(*lon_first, max_pl, *i_scans_negatively)
+            });
             let nj = pl.len() as u32;
 
             let sec_len = 72 + pl.len() * 2;
@@ -937,8 +924,8 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
                 *j_points_are_consecutive,
                 *alternative_row_scanning,
             );
-            s3[65..69].copy_from_slice(&encode_signed4(deg_micro_i64(*latin1)?)?);
-            s3[69..73].copy_from_slice(&encode_signed4(deg_micro_i64(*latin2)?)?);
+            s3[65..69].copy_from_slice(&encode_signed4(lat_micro_i64(*latin1)?)?);
+            s3[69..73].copy_from_slice(&encode_signed4(lat_micro_i64(*latin2)?)?);
             s3[73..77].copy_from_slice(&encode_signed4(lat_micro_i64(*lat_south_pole)?)?);
             s3[77..81].copy_from_slice(&lon_micro_u32(*lon_south_pole)?.to_be_bytes());
             Ok(s3)
@@ -1047,39 +1034,43 @@ pub fn build_section4(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
     }
 
     if let Some(stat) = spec.statistical {
-        let data_date = (spec.year as i64) * 10_000 + (spec.month as i64) * 100 + (spec.day as i64);
-        let data_time = (spec.hour as i64) * 100 + (spec.minute as i64);
-        let (eyyyymmdd, ehhmm) = compute_validity_datetime(
-            data_date,
-            data_time,
-            stat.end_step,
-            spec.indicator_of_unit_of_time_range as i64,
+        let u_sec =
+            grib2_unit_to_seconds(spec.indicator_of_unit_of_time_range as i64).unwrap_or(3600);
+        let offset_sec = (stat.end_step as i128) * (u_sec as i128);
+        let (ey_i64, emonth, eday, ehour, eminute, esecond) = add_seconds_to_datetime(
+            spec.year as i64,
+            spec.month as i64,
+            spec.day as i64,
+            spec.hour as i64,
+            spec.minute as i64,
+            spec.second as i64,
+            offset_sec,
         );
-        let eyear = (eyyyymmdd / 10_000) as u16;
-        let emonth = ((eyyyymmdd / 100) % 100) as u8;
-        let eday = (eyyyymmdd % 100) as u8;
-        let ehour = (ehhmm / 100) as u8;
-        let eminute = (ehhmm % 100) as u8;
+        let eyear = u16::try_from(ey_i64).map_err(|_| EncodeError::InvalidParameter {
+            msg: format!("endOfOverallTimeInterval year {ey_i64} out of u16 range"),
+        })?;
 
         s4[pos..pos + 2].copy_from_slice(&eyear.to_be_bytes());
         s4[pos + 2] = emonth;
         s4[pos + 3] = eday;
         s4[pos + 4] = ehour;
         s4[pos + 5] = eminute;
-        s4[pos + 6] = spec.second;
+        s4[pos + 6] = esecond;
         s4[pos + 7] = 1; // numberOfTimeRange
         s4[pos + 8..pos + 12].copy_from_slice(&0u32.to_be_bytes());
         s4[pos + 12] = stat.type_of_statistical_processing;
         s4[pos + 13] = stat.type_of_time_increment;
         s4[pos + 14] = spec.indicator_of_unit_of_time_range;
-        let range_len = u32::try_from(stat.end_step - spec.forecast_time).map_err(|_| {
-            EncodeError::InvalidParameter {
+        let range_len = stat
+            .end_step
+            .checked_sub(spec.forecast_time)
+            .and_then(|d| u32::try_from(d).ok())
+            .ok_or_else(|| EncodeError::InvalidParameter {
                 msg: format!(
                     "statistical time range endStep ({}) < startStep ({})",
                     stat.end_step, spec.forecast_time
                 ),
-            }
-        })?;
+            })?;
         s4[pos + 15..pos + 19].copy_from_slice(&range_len.to_be_bytes());
         s4[pos + 19] = 0xff;
         s4[pos + 20..pos + 24].copy_from_slice(&0u32.to_be_bytes());
