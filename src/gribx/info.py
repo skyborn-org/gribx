@@ -11,6 +11,7 @@ from typing import Any
 
 from . import GribIndex, _open_lightweight_grib_index
 from ._defs import defs_list_or_none
+from ._query_utils import split_top_level_commas as _split_top_level_commas
 from .filter import _compile_mars_matcher, inspect_grib
 
 sys.dont_write_bytecode = True
@@ -124,40 +125,6 @@ def _meta_candidates(meta: Mapping[str, Any], raw_key: str) -> list[Any]:
             if v not in candidates:
                 candidates.append(v)
     return candidates
-
-
-def _split_top_level_commas(raw: str) -> list[str]:
-    parts: list[str] = []
-    buf: list[str] = []
-    quote: str | None = None
-    escape = False
-    for ch in raw:
-        if escape:
-            buf.append(ch)
-            escape = False
-            continue
-        if ch == "\\" and quote is not None:
-            buf.append(ch)
-            escape = True
-            continue
-        if ch in ('"', "'"):
-            if quote is None:
-                quote = ch
-            elif quote == ch:
-                quote = None
-            buf.append(ch)
-            continue
-        if ch == "," and quote is None:
-            piece = "".join(buf).strip()
-            if piece:
-                parts.append(piece)
-            buf.clear()
-            continue
-        buf.append(ch)
-    tail = "".join(buf).strip()
-    if tail:
-        parts.append(tail)
-    return parts
 
 
 def _compile_mapping_predicate(mapping: Mapping[str, Any]) -> Callable[[Mapping[str, Any], int], bool]:

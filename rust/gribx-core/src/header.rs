@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use md5::{Digest, Md5};
@@ -685,55 +685,8 @@ impl GribFile {
             return Vec::new();
         }
 
-        let mut grid_cache: HashMap<(u8, [u8; 16], usize), GridInfo> = HashMap::new();
-        let mut md5_hex_cache: HashMap<[u8; 16], String> = HashMap::new();
-        let mut pv_cache: HashMap<&[u8], Arc<[f64]>> = HashMap::new();
-
-        for &i in &matched_indices {
-            let sub = &self.submessages[i];
-            let data = self.submessage_bytes(i);
-            let nv = submessage_nv(data, sub);
-            grid_cache
-                .entry((sub.edition, sub.md5_grid_section, nv))
-                .or_insert_with(|| {
-                    if sub.edition == 1 {
-                        let centre = sub.sections[1]
-                            .map(|s| s.slice(data))
-                            .filter(|s| s.len() >= 5)
-                            .map(|s| s[4] as u16);
-                        sub.sections[2]
-                            .map(|s| parse_grib1_grid_with_centre(s.slice(data), centre))
-                            .unwrap_or_default()
-                    } else {
-                        let sec3 = sub.sections[3].map(|s| s.slice(data)).unwrap_or(&[]);
-                        parse_grib2_grid(sec3, nv)
-                    }
-                });
-            md5_hex_cache
-                .entry(sub.md5_grid_section)
-                .or_insert_with(|| hex_lower_16(&sub.md5_grid_section));
-            if read_pv {
-                if let Some(raw_pv) = raw_pv_slice(data, sub) {
-                    pv_cache.entry(raw_pv).or_insert_with(|| {
-                        let vec = if sub.edition == 1 {
-                            sub.sections[2]
-                                .map(|s| read_grib1_pv(s.slice(data)))
-                                .unwrap_or_default()
-                        } else {
-                            let sec4 = sub.sections[4].map(|s| s.slice(data)).unwrap_or(&[]);
-                            read_grib2_pv(sec4)
-                        };
-                        Arc::from(vec)
-                    });
-                }
-            }
-        }
-
-        let caches = MetaResolveCaches {
-            grids: &grid_cache,
-            md5_hex: &md5_hex_cache,
-            pvs: &pv_cache,
-        };
+        let cache_store = self.build_meta_caches(matched_indices.iter().copied(), read_pv);
+        let caches = cache_store.as_ref();
 
         let mut resolved_items: Vec<FilteredSubmessageMeta> = if matched_indices.len() >= 64 {
             matched_indices
@@ -806,22 +759,20 @@ impl GribFile {
         resolved_items
     }
 
-    /// Resolve full metadata for all indexed submessages, reusing cached grids, `pv`,
-    /// and MD5 hex strings across Rayon workers for large files.
-    pub fn resolve_all_meta(
-        &self,
-        reg: &Registry,
-        prefer_local_concepts: bool,
+    fn build_meta_caches<'a>(
+        &'a self,
+        indices: impl IntoIterator<Item = usize>,
         read_pv: bool,
-    ) -> Vec<SubmessageMeta> {
-        let mut grid_cache: HashMap<(u8, [u8; 16], usize), GridInfo> = HashMap::new();
-        let mut md5_hex_cache: HashMap<[u8; 16], String> = HashMap::new();
-        let mut pv_cache: HashMap<&[u8], Arc<[f64]>> = HashMap::new();
+    ) -> OwnedMetaCaches<'a> {
+        let mut grids: HashMap<(u8, [u8; 16], usize), GridInfo> = HashMap::new();
+        let mut md5_hex: HashMap<[u8; 16], String> = HashMap::new();
+        let mut pvs: HashMap<&'a [u8], Arc<[f64]>> = HashMap::new();
 
-        for (i, sub) in self.submessages.iter().enumerate() {
+        for i in indices {
+            let sub = &self.submessages[i];
             let data = self.submessage_bytes(i);
             let nv = submessage_nv(data, sub);
-            grid_cache
+            grids
                 .entry((sub.edition, sub.md5_grid_section, nv))
                 .or_insert_with(|| {
                     if sub.edition == 1 {
@@ -837,12 +788,12 @@ impl GribFile {
                         parse_grib2_grid(sec3, nv)
                     }
                 });
-            md5_hex_cache
+            md5_hex
                 .entry(sub.md5_grid_section)
                 .or_insert_with(|| hex_lower_16(&sub.md5_grid_section));
             if read_pv {
                 if let Some(raw_pv) = raw_pv_slice(data, sub) {
-                    pv_cache.entry(raw_pv).or_insert_with(|| {
+                    pvs.entry(raw_pv).or_insert_with(|| {
                         let vec = if sub.edition == 1 {
                             sub.sections[2]
                                 .map(|s| read_grib1_pv(s.slice(data)))
@@ -857,11 +808,23 @@ impl GribFile {
             }
         }
 
-        let caches = MetaResolveCaches {
-            grids: &grid_cache,
-            md5_hex: &md5_hex_cache,
-            pvs: &pv_cache,
-        };
+        OwnedMetaCaches {
+            grids,
+            md5_hex,
+            pvs,
+        }
+    }
+
+    /// Resolve full metadata for all indexed submessages, reusing cached grids, `pv`,
+    /// and MD5 hex strings across Rayon workers for large files.
+    pub fn resolve_all_meta(
+        &self,
+        reg: &Registry,
+        prefer_local_concepts: bool,
+        read_pv: bool,
+    ) -> Vec<SubmessageMeta> {
+        let cache_store = self.build_meta_caches(0..self.submessages.len(), read_pv);
+        let caches = cache_store.as_ref();
 
         if self.submessages.len() >= 64 {
             self.submessages
@@ -1030,6 +993,54 @@ impl GribFile {
             let _ = index;
         }
     }
+}
+
+struct OwnedMetaCaches<'a> {
+    grids: HashMap<(u8, [u8; 16], usize), GridInfo>,
+    md5_hex: HashMap<[u8; 16], String>,
+    pvs: HashMap<&'a [u8], Arc<[f64]>>,
+}
+
+impl<'a> OwnedMetaCaches<'a> {
+    fn as_ref(&'a self) -> MetaResolveCaches<'a> {
+        MetaResolveCaches {
+            grids: &self.grids,
+            md5_hex: &self.md5_hex,
+            pvs: &self.pvs,
+        }
+    }
+}
+
+/// Open and resolve full submessage metadata for multiple GRIB files in parallel,
+/// honoring the active scoped Rayon thread cap.
+pub fn open_and_resolve_files_parallel(
+    paths: &[PathBuf],
+    reg: &Registry,
+    prefer_local: bool,
+    read_pv: bool,
+    skip_corrupted: bool,
+) -> Result<Vec<(Arc<GribFile>, Vec<SubmessageMeta>)>, HeaderError> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    if paths.len() == 1 {
+        let gf = GribFile::open_with_options(&paths[0], skip_corrupted)?;
+        let file = Arc::new(gf);
+        let metas = file.resolve_all_meta(reg, prefer_local, read_pv);
+        return Ok(vec![(file, metas)]);
+    }
+    let thread_cap = crate::planner::scoped_thread_cap().map(|c| c.min(paths.len().max(1)));
+    crate::planner::run_with_thread_cap(thread_cap, || {
+        paths
+            .par_iter()
+            .map(|p| {
+                let gf = GribFile::open_with_options(p, skip_corrupted)?;
+                let file = Arc::new(gf);
+                let metas = file.resolve_all_meta(reg, prefer_local, read_pv);
+                Ok((file, metas))
+            })
+            .collect()
+    })
 }
 
 #[inline]

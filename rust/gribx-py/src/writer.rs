@@ -31,6 +31,7 @@ use super::{
     parse_grib2_encode_spec, parse_packing_spec, parse_progress_arg, parse_template_overrides,
     path_target_name, write_progress_to_pydict, PyJumpInfo, PyProgressArg, SendBytes, SendValues,
 };
+use crate::ffi::{detach_scoped, detach_serial};
 
 #[inline]
 unsafe fn slice_send_values<'a>(sv: &'a SendValues, offset: usize, len: usize) -> InputValues<'a> {
@@ -60,7 +61,7 @@ pub(crate) fn stream_batches_to_file_py<'py>(
     let is_child_worker = detect_py_child_worker(py);
     let target_name = path_target_name(path);
     let mut cb_py_err: Option<PyErr> = None;
-    let res = py.detach(|| -> Result<(usize, Vec<JumpInfo>), EncodeError> {
+    let res = detach_scoped(py, || -> Result<(usize, Vec<JumpInfo>), EncodeError> {
         let mut sw = GribStreamWriter::open_with_compression(
             path,
             append,
@@ -172,7 +173,7 @@ fn run_detached_batches(
     let cb_opt = writer.progress_cb.as_ref().map(|c| c.clone_ref(py));
     let start_t = writer.start_time;
     let mut cb_py_err: Option<PyErr> = None;
-    let res = py.detach(|| -> Result<usize, EncodeError> {
+    let res = detach_scoped(py, || -> Result<usize, EncodeError> {
         let mut guard = inner_arc.lock().map_err(|_| EncodeError::EncodingFailed {
             msg: "GribWriter mutex poisoned".to_string(),
         })?;
@@ -406,12 +407,11 @@ fn write_grib_from_template_file<'py>(
     let reg_arc = overlay_reg.map(Arc::new);
     let tpl_path_clone = template_path.clone();
     let tpl_reg = reg_arc.clone();
-    let tpl_file = py
-        .detach(move || {
-            let reg = tpl_reg.as_deref().unwrap_or_else(|| Registry::global());
-            TemplateFile::open(&tpl_path_clone, reg)
-        })
-        .map_err(encode_err_to_py)?;
+    let tpl_file = detach_serial(py, move || {
+        let reg = tpl_reg.as_deref().unwrap_or_else(|| Registry::global());
+        TemplateFile::open(&tpl_path_clone, reg)
+    })
+    .map_err(encode_err_to_py)?;
     let reg = reg_arc.as_deref().unwrap_or_else(|| Registry::global());
 
     let mut owners: Vec<Py<PyAny>> = Vec::new();
@@ -701,6 +701,110 @@ impl PreparedBatchKind {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn prepare_template_bytes_batch_kind(
+    tpl_idx: usize,
+    tpl_slice: &[u8],
+    edition: u8,
+    sub_idx_opt: Option<usize>,
+    packing: Option<&str>,
+    bits_per_value: Option<u8>,
+    decimal_scale_factor: Option<i16>,
+    precision: u8,
+    meta_ref: Option<&Bound<'_, PyDict>>,
+    key_overrides: Option<&Bound<'_, PyDict>>,
+    eff_meta: Option<&Bound<'_, PyDict>>,
+    reg: &Registry,
+) -> PyResult<PreparedBatchKind> {
+    if edition == 1 {
+        let pack = build_tpl_grib1_packing(
+            packing,
+            bits_per_value,
+            decimal_scale_factor,
+            precision,
+            eff_meta,
+        )?;
+        let overrides = parse_grib1_template_overrides(meta_ref, key_overrides, reg)?;
+        Ok(PreparedBatchKind::Grib1TemplateBytes {
+            tpl_idx,
+            overrides,
+            packing: pack,
+        })
+    } else {
+        let si = sub_idx_opt.unwrap_or(0);
+        let pack = build_tpl_grib2_packing(
+            packing,
+            bits_per_value,
+            decimal_scale_factor,
+            precision,
+            eff_meta,
+        )?;
+        let overrides = parse_template_overrides(meta_ref, key_overrides, tpl_slice, si, reg)?;
+        Ok(PreparedBatchKind::Grib2TemplateBytes {
+            tpl_idx,
+            overrides,
+            packing: pack,
+            sub_index: si,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_template_file_batch_kind(
+    tf: &TemplateFile,
+    entry_idx: usize,
+    requested_edition: Option<u8>,
+    packing: Option<&str>,
+    bits_per_value: Option<u8>,
+    decimal_scale_factor: Option<i16>,
+    precision: u8,
+    meta_ref: Option<&Bound<'_, PyDict>>,
+    key_overrides: Option<&Bound<'_, PyDict>>,
+    eff_meta: Option<&Bound<'_, PyDict>>,
+    reg: &Registry,
+) -> PyResult<PreparedBatchKind> {
+    let (tpl_slice, tpl_sub_idx, tpl_ed) = tf
+        .submessage_slice(entry_idx)
+        .ok_or_else(|| PyIndexError::new_err("template entry index out of range"))?;
+    if let Some(req_ed) = requested_edition {
+        if req_ed != tpl_ed {
+            return Err(PyValueError::new_err(format!(
+                "template submessage edition {tpl_ed} does not match requested edition={req_ed}"
+            )));
+        }
+    }
+    if tpl_ed == 1 {
+        let pack = build_tpl_grib1_packing(
+            packing,
+            bits_per_value,
+            decimal_scale_factor,
+            precision,
+            eff_meta,
+        )?;
+        let overrides = parse_grib1_template_overrides(meta_ref, key_overrides, reg)?;
+        Ok(PreparedBatchKind::Grib1TemplateFile {
+            entry_idx,
+            overrides,
+            packing: pack,
+        })
+    } else {
+        let pack = build_tpl_grib2_packing(
+            packing,
+            bits_per_value,
+            decimal_scale_factor,
+            precision,
+            eff_meta,
+        )?;
+        let overrides =
+            parse_template_overrides(meta_ref, key_overrides, tpl_slice, tpl_sub_idx, reg)?;
+        Ok(PreparedBatchKind::Grib2TemplateFile {
+            entry_idx,
+            overrides,
+            packing: pack,
+        })
+    }
+}
+
 fn build_detached_batches<'a>(
     jobs: &'a [PreparedBatchJob],
     val_store: &'a [SendValues],
@@ -924,7 +1028,7 @@ impl PyGribWriter {
         R: Send,
     {
         let arc = Arc::clone(&self.inner);
-        py.detach(move || {
+        detach_serial(py, move || {
             let mut guard = arc.lock().map_err(|_| EncodeError::EncodingFailed {
                 msg: "GribWriter mutex poisoned".to_string(),
             })?;
@@ -995,12 +1099,11 @@ impl PyGribWriter {
         let overlay_reg = load_registry_with_opt_overlay(definitions_path)?.map(Arc::new);
         let tpl_file = if let Some(tp) = template_path {
             let reg_clone = overlay_reg.clone();
-            let tf = py
-                .detach(move || {
-                    let reg = reg_clone.as_deref().unwrap_or_else(|| Registry::global());
-                    TemplateFile::open(&tp, reg)
-                })
-                .map_err(encode_err_to_py)?;
+            let tf = detach_serial(py, move || {
+                let reg = reg_clone.as_deref().unwrap_or_else(|| Registry::global());
+                TemplateFile::open(&tp, reg)
+            })
+            .map_err(encode_err_to_py)?;
             Some(Arc::new(tf))
         } else {
             None
@@ -1397,122 +1500,121 @@ impl PyGribWriter {
 
         let inner_arc = Arc::clone(&self.inner);
         let prog_arc = Arc::clone(&self.progress_stderr);
-        let written = py
-            .detach(move || -> Result<usize, EncodeError> {
-                let mut guard = inner_arc.lock().map_err(|_| EncodeError::EncodingFailed {
-                    msg: "GribWriter mutex poisoned".to_string(),
+        let written = detach_scoped(py, move || -> Result<usize, EncodeError> {
+            let mut guard = inner_arc.lock().map_err(|_| EncodeError::EncodingFailed {
+                msg: "GribWriter mutex poisoned".to_string(),
+            })?;
+            let sw = guard
+                .as_mut()
+                .ok_or_else(|| EncodeError::InvalidParameter {
+                    msg: "I/O operation on closed GribWriter".to_string(),
                 })?;
-                let sw = guard
-                    .as_mut()
-                    .ok_or_else(|| EncodeError::InvalidParameter {
-                        msg: "I/O operation on closed GribWriter".to_string(),
-                    })?;
-                if sw.is_closed() {
-                    return Err(EncodeError::InvalidParameter {
-                        msg: "I/O operation on closed GribWriter".to_string(),
-                    });
+            if sw.is_closed() {
+                return Err(EncodeError::InvalidParameter {
+                    msg: "I/O operation on closed GribWriter".to_string(),
+                });
+            }
+            let collect_ji = sw.collects_jump_info();
+            let vals = unsafe { send_vals.as_input_values() };
+            let (bytes, ji_opt) = match job {
+                OneJob::Grib2Spec { spec, packing } => {
+                    encode_grib2_message_with_jump_info(vals, &spec, packing, collect_ji)?
                 }
-                let collect_ji = sw.collects_jump_info();
-                let vals = unsafe { send_vals.as_input_values() };
-                let (bytes, ji_opt) = match job {
-                    OneJob::Grib2Spec { spec, packing } => {
-                        encode_grib2_message_with_jump_info(vals, &spec, packing, collect_ji)?
-                    }
-                    OneJob::Grib2TplBytes {
-                        tpl,
-                        overrides,
-                        packing,
-                        sub_index,
-                    } => encode_from_template_with_options_and_jump_info(
+                OneJob::Grib2TplBytes {
+                    tpl,
+                    overrides,
+                    packing,
+                    sub_index,
+                } => encode_from_template_with_options_and_jump_info(
+                    unsafe { tpl.as_slice() },
+                    vals,
+                    &overrides,
+                    packing,
+                    sub_index,
+                    collect_ji,
+                )?,
+                OneJob::Grib2TplOwned {
+                    tpl,
+                    overrides,
+                    packing,
+                    sub_index,
+                } => encode_from_template_with_options_and_jump_info(
+                    tpl.as_slice(),
+                    vals,
+                    &overrides,
+                    packing,
+                    sub_index,
+                    collect_ji,
+                )?,
+                OneJob::Grib2TplFile {
+                    tf,
+                    entry_idx,
+                    overrides,
+                    packing,
+                } => {
+                    let (tpl_slice, sub_idx, _) =
+                        tf.submessage_slice(entry_idx).expect("validated entry_idx");
+                    encode_from_template_with_options_and_jump_info(
+                        tpl_slice, vals, &overrides, packing, sub_idx, collect_ji,
+                    )?
+                }
+                OneJob::Grib1Spec {
+                    spec,
+                    packing,
+                    bpv,
+                    dec,
+                } => (
+                    encode_grib1_message_with_packing(vals, &spec, packing, bpv, dec)?,
+                    None,
+                ),
+                OneJob::Grib1TplBytes {
+                    tpl,
+                    overrides,
+                    packing,
+                } => (
+                    encode_grib1_from_template(
                         unsafe { tpl.as_slice() },
                         vals,
                         &overrides,
                         packing,
-                        sub_index,
-                        collect_ji,
                     )?,
-                    OneJob::Grib2TplOwned {
-                        tpl,
-                        overrides,
-                        packing,
-                        sub_index,
-                    } => encode_from_template_with_options_and_jump_info(
-                        tpl.as_slice(),
-                        vals,
-                        &overrides,
-                        packing,
-                        sub_index,
-                        collect_ji,
-                    )?,
-                    OneJob::Grib2TplFile {
-                        tf,
-                        entry_idx,
-                        overrides,
-                        packing,
-                    } => {
-                        let (tpl_slice, sub_idx, _) =
-                            tf.submessage_slice(entry_idx).expect("validated entry_idx");
-                        encode_from_template_with_options_and_jump_info(
-                            tpl_slice, vals, &overrides, packing, sub_idx, collect_ji,
-                        )?
-                    }
-                    OneJob::Grib1Spec {
-                        spec,
-                        packing,
-                        bpv,
-                        dec,
-                    } => (
-                        encode_grib1_message_with_packing(vals, &spec, packing, bpv, dec)?,
+                    None,
+                ),
+                OneJob::Grib1TplOwned {
+                    tpl,
+                    overrides,
+                    packing,
+                } => (
+                    encode_grib1_from_template(tpl.as_slice(), vals, &overrides, packing)?,
+                    None,
+                ),
+                OneJob::Grib1TplFile {
+                    tf,
+                    entry_idx,
+                    overrides,
+                    packing,
+                } => {
+                    let (tpl_slice, _, _) =
+                        tf.submessage_slice(entry_idx).expect("validated entry_idx");
+                    (
+                        encode_grib1_from_template(tpl_slice, vals, &overrides, packing)?,
                         None,
-                    ),
-                    OneJob::Grib1TplBytes {
-                        tpl,
-                        overrides,
-                        packing,
-                    } => (
-                        encode_grib1_from_template(
-                            unsafe { tpl.as_slice() },
-                            vals,
-                            &overrides,
-                            packing,
-                        )?,
-                        None,
-                    ),
-                    OneJob::Grib1TplOwned {
-                        tpl,
-                        overrides,
-                        packing,
-                    } => (
-                        encode_grib1_from_template(tpl.as_slice(), vals, &overrides, packing)?,
-                        None,
-                    ),
-                    OneJob::Grib1TplFile {
-                        tf,
-                        entry_idx,
-                        overrides,
-                        packing,
-                    } => {
-                        let (tpl_slice, _, _) =
-                            tf.submessage_slice(entry_idx).expect("validated entry_idx");
-                        (
-                            encode_grib1_from_template(tpl_slice, vals, &overrides, packing)?,
-                            None,
-                        )
-                    }
-                };
-                let w = sw.write_encoded_message(&bytes, ji_opt)?;
-                if let Ok(mut pg) = prog_arc.lock() {
-                    if let Some(ref mut rep) = *pg {
-                        rep.update(
-                            sw.message_count(),
-                            sw.raw_bytes_written(),
-                            sw.compressed_bytes_written(),
-                        );
-                    }
+                    )
                 }
-                Ok(w)
-            })
-            .map_err(encode_err_to_py)?;
+            };
+            let w = sw.write_encoded_message(&bytes, ji_opt)?;
+            if let Ok(mut pg) = prog_arc.lock() {
+                if let Some(ref mut rep) = *pg {
+                    rep.update(
+                        sw.message_count(),
+                        sw.raw_bytes_written(),
+                        sw.compressed_bytes_written(),
+                    );
+                }
+            }
+            Ok(w)
+        })
+        .map_err(encode_err_to_py)?;
 
         drop(owners);
         self.emit_cb_outside_detach(py, None, false)?;
@@ -1617,47 +1719,20 @@ impl PyGribWriter {
             let kind = if let Some(tpl) = row_tmpl {
                 let tpl_idx = tpl_store.len();
                 let tpl_slice = unsafe { tpl.as_slice() };
-                let kind = if edition == 1 {
-                    let packing = build_tpl_grib1_packing(
-                        packing_opt.as_deref(),
-                        bpv_opt,
-                        dec_opt,
-                        precision,
-                        eff_meta.as_ref(),
-                    )?;
-                    let overrides = parse_grib1_template_overrides(
-                        meta_dict.as_ref(),
-                        merged_ko.as_ref(),
-                        reg,
-                    )?;
-                    PreparedBatchKind::Grib1TemplateBytes {
-                        tpl_idx,
-                        overrides,
-                        packing,
-                    }
-                } else {
-                    let si = sub_idx_opt.unwrap_or(0);
-                    let packing = build_tpl_grib2_packing(
-                        packing_opt.as_deref(),
-                        bpv_opt,
-                        dec_opt,
-                        precision,
-                        eff_meta.as_ref(),
-                    )?;
-                    let overrides = parse_template_overrides(
-                        meta_dict.as_ref(),
-                        merged_ko.as_ref(),
-                        tpl_slice,
-                        si,
-                        reg,
-                    )?;
-                    PreparedBatchKind::Grib2TemplateBytes {
-                        tpl_idx,
-                        overrides,
-                        packing,
-                        sub_index: si,
-                    }
-                };
+                let kind = prepare_template_bytes_batch_kind(
+                    tpl_idx,
+                    tpl_slice,
+                    edition,
+                    sub_idx_opt,
+                    packing_opt.as_deref(),
+                    bpv_opt,
+                    dec_opt,
+                    precision,
+                    meta_dict.as_ref(),
+                    merged_ko.as_ref(),
+                    eff_meta.as_ref(),
+                    reg,
+                )?;
                 tpl_store.push(tpl);
                 kind
             } else if let Some(ref tf) = eff_tpl_file {
@@ -1667,96 +1742,43 @@ impl PyGribWriter {
                     merged_ko.as_ref(),
                     sub_idx_opt,
                 )?;
-                let (tpl_slice, tpl_sub_idx, tpl_ed) = tf
+                let (_, _, tpl_ed) = tf
                     .submessage_slice(entry_idx)
                     .ok_or_else(|| PyIndexError::new_err("template entry index out of range"))?;
-                if tpl_ed == 1 || edition == 1 {
-                    if tpl_ed != 1 {
-                        return Err(PyValueError::new_err(format!(
-                            "template submessage edition {tpl_ed} does not match edition=1"
-                        )));
-                    }
-                    let packing = build_tpl_grib1_packing(
-                        packing_opt.as_deref(),
-                        bpv_opt,
-                        dec_opt,
-                        precision,
-                        eff_meta.as_ref(),
-                    )?;
-                    let overrides = parse_grib1_template_overrides(
-                        meta_dict.as_ref(),
-                        merged_ko.as_ref(),
-                        reg,
-                    )?;
-                    PreparedBatchKind::Grib1TemplateFile {
-                        entry_idx,
-                        overrides,
-                        packing,
-                    }
-                } else {
-                    let packing = build_tpl_grib2_packing(
-                        packing_opt.as_deref(),
-                        bpv_opt,
-                        dec_opt,
-                        precision,
-                        eff_meta.as_ref(),
-                    )?;
-                    let overrides = parse_template_overrides(
-                        meta_dict.as_ref(),
-                        merged_ko.as_ref(),
-                        tpl_slice,
-                        tpl_sub_idx,
-                        reg,
-                    )?;
-                    PreparedBatchKind::Grib2TemplateFile {
-                        entry_idx,
-                        overrides,
-                        packing,
-                    }
+                if edition == 1 && tpl_ed != 1 {
+                    return Err(PyValueError::new_err(format!(
+                        "template submessage edition {tpl_ed} does not match edition=1"
+                    )));
                 }
+                prepare_template_file_batch_kind(
+                    tf,
+                    entry_idx,
+                    None,
+                    packing_opt.as_deref(),
+                    bpv_opt,
+                    dec_opt,
+                    precision,
+                    meta_dict.as_ref(),
+                    merged_ko.as_ref(),
+                    eff_meta.as_ref(),
+                    reg,
+                )?
             } else if let Some(tpl_idx) = self_tpl_idx {
                 let tpl_slice = unsafe { tpl_store[tpl_idx].as_slice() };
-                if edition == 1 {
-                    let packing = build_tpl_grib1_packing(
-                        packing_opt.as_deref(),
-                        bpv_opt,
-                        dec_opt,
-                        precision,
-                        eff_meta.as_ref(),
-                    )?;
-                    let overrides = parse_grib1_template_overrides(
-                        meta_dict.as_ref(),
-                        merged_ko.as_ref(),
-                        reg,
-                    )?;
-                    PreparedBatchKind::Grib1TemplateBytes {
-                        tpl_idx,
-                        overrides,
-                        packing,
-                    }
-                } else {
-                    let si = sub_idx_opt.unwrap_or(0);
-                    let packing = build_tpl_grib2_packing(
-                        packing_opt.as_deref(),
-                        bpv_opt,
-                        dec_opt,
-                        precision,
-                        eff_meta.as_ref(),
-                    )?;
-                    let overrides = parse_template_overrides(
-                        meta_dict.as_ref(),
-                        merged_ko.as_ref(),
-                        tpl_slice,
-                        si,
-                        reg,
-                    )?;
-                    PreparedBatchKind::Grib2TemplateBytes {
-                        tpl_idx,
-                        overrides,
-                        packing,
-                        sub_index: si,
-                    }
-                }
+                prepare_template_bytes_batch_kind(
+                    tpl_idx,
+                    tpl_slice,
+                    edition,
+                    sub_idx_opt,
+                    packing_opt.as_deref(),
+                    bpv_opt,
+                    dec_opt,
+                    precision,
+                    meta_dict.as_ref(),
+                    merged_ko.as_ref(),
+                    eff_meta.as_ref(),
+                    reg,
+                )?
             } else if edition == 1 {
                 let spec = parse_grib1_encode_spec(eff_meta.as_ref(), val_len, reg)?;
                 let g1_packing = match packing_opt.as_deref() {
@@ -1962,104 +1984,26 @@ impl PyGribWriter {
             let eff_meta = merge_pydicts(py, meta_ref, key_overrides.as_ref())?;
             let offset = field_i * n_pts;
 
-            let kind = if let Some(tpl_idx) = tpl_idx_opt {
-                if eff_tpl_file.is_none() || template_bytes.is_some() {
-                    let si = sub_indices.as_ref().map_or(0, |v| v[field_i]);
-                    let ed = edition.unwrap_or(2);
-                    let tpl_slice = unsafe { tpl_store[tpl_idx].as_slice() };
-                    if ed == 1 {
-                        let pack = build_tpl_grib1_packing(
-                            packing,
-                            bits_per_value,
-                            decimal_scale_factor,
-                            precision,
-                            eff_meta.as_ref(),
-                        )?;
-                        let overrides =
-                            parse_grib1_template_overrides(meta_ref, key_overrides.as_ref(), reg)?;
-                        PreparedBatchKind::Grib1TemplateBytes {
-                            tpl_idx,
-                            overrides,
-                            packing: pack,
-                        }
-                    } else {
-                        let pack = build_tpl_grib2_packing(
-                            packing,
-                            bits_per_value,
-                            decimal_scale_factor,
-                            precision,
-                            eff_meta.as_ref(),
-                        )?;
-                        let overrides = parse_template_overrides(
-                            meta_ref,
-                            key_overrides.as_ref(),
-                            tpl_slice,
-                            si,
-                            reg,
-                        )?;
-                        PreparedBatchKind::Grib2TemplateBytes {
-                            tpl_idx,
-                            overrides,
-                            packing: pack,
-                            sub_index: si,
-                        }
-                    }
-                } else {
-                    let tf = eff_tpl_file.as_ref().expect("tpl_file");
-                    let entry_idx = if let Some(ref eis) = resolved_tpl_indices {
-                        eis[field_i]
-                    } else {
-                        let si = sub_indices.as_ref().map(|v| v[field_i]);
-                        Self::select_template_file_entry(tf, meta_ref, key_overrides.as_ref(), si)?
-                    };
-                    let (tpl_slice, tpl_sub_idx, tpl_ed) =
-                        tf.submessage_slice(entry_idx).ok_or_else(|| {
-                            PyIndexError::new_err("template entry index out of range")
-                        })?;
-                    if let Some(req_ed) = edition {
-                        if req_ed != tpl_ed {
-                            return Err(PyValueError::new_err(format!(
-                                "template submessage edition {tpl_ed} does not match requested edition={req_ed}"
-                            )));
-                        }
-                    }
-                    if tpl_ed == 1 {
-                        let pack = build_tpl_grib1_packing(
-                            packing,
-                            bits_per_value,
-                            decimal_scale_factor,
-                            precision,
-                            eff_meta.as_ref(),
-                        )?;
-                        let overrides =
-                            parse_grib1_template_overrides(meta_ref, key_overrides.as_ref(), reg)?;
-                        PreparedBatchKind::Grib1TemplateFile {
-                            entry_idx,
-                            overrides,
-                            packing: pack,
-                        }
-                    } else {
-                        let pack = build_tpl_grib2_packing(
-                            packing,
-                            bits_per_value,
-                            decimal_scale_factor,
-                            precision,
-                            eff_meta.as_ref(),
-                        )?;
-                        let overrides = parse_template_overrides(
-                            meta_ref,
-                            key_overrides.as_ref(),
-                            tpl_slice,
-                            tpl_sub_idx,
-                            reg,
-                        )?;
-                        PreparedBatchKind::Grib2TemplateFile {
-                            entry_idx,
-                            overrides,
-                            packing: pack,
-                        }
-                    }
-                }
+            let kind = if let Some(tpl_idx) =
+                tpl_idx_opt.filter(|_| eff_tpl_file.is_none() || template_bytes.is_some())
+            {
+                let si = sub_indices.as_ref().map_or(0, |v| v[field_i]);
+                let ed = edition.unwrap_or(2);
+                let tpl_slice = unsafe { tpl_store[tpl_idx].as_slice() };
+                prepare_template_bytes_batch_kind(
+                    tpl_idx,
+                    tpl_slice,
+                    ed,
+                    Some(si),
+                    packing,
+                    bits_per_value,
+                    decimal_scale_factor,
+                    precision,
+                    meta_ref,
+                    key_overrides.as_ref(),
+                    eff_meta.as_ref(),
+                    reg,
+                )?
             } else if let Some(ref tf) = eff_tpl_file {
                 let entry_idx = if let Some(ref eis) = resolved_tpl_indices {
                     eis[field_i]
@@ -2067,52 +2011,19 @@ impl PyGribWriter {
                     let si = sub_indices.as_ref().map(|v| v[field_i]);
                     Self::select_template_file_entry(tf, meta_ref, key_overrides.as_ref(), si)?
                 };
-                let (tpl_slice, tpl_sub_idx, tpl_ed) = tf
-                    .submessage_slice(entry_idx)
-                    .ok_or_else(|| PyIndexError::new_err("template entry index out of range"))?;
-                if let Some(req_ed) = edition {
-                    if req_ed != tpl_ed {
-                        return Err(PyValueError::new_err(format!(
-                            "template submessage edition {tpl_ed} does not match requested edition={req_ed}"
-                        )));
-                    }
-                }
-                if tpl_ed == 1 {
-                    let pack = build_tpl_grib1_packing(
-                        packing,
-                        bits_per_value,
-                        decimal_scale_factor,
-                        precision,
-                        eff_meta.as_ref(),
-                    )?;
-                    let overrides =
-                        parse_grib1_template_overrides(meta_ref, key_overrides.as_ref(), reg)?;
-                    PreparedBatchKind::Grib1TemplateFile {
-                        entry_idx,
-                        overrides,
-                        packing: pack,
-                    }
-                } else {
-                    let pack = build_tpl_grib2_packing(
-                        packing,
-                        bits_per_value,
-                        decimal_scale_factor,
-                        precision,
-                        eff_meta.as_ref(),
-                    )?;
-                    let overrides = parse_template_overrides(
-                        meta_ref,
-                        key_overrides.as_ref(),
-                        tpl_slice,
-                        tpl_sub_idx,
-                        reg,
-                    )?;
-                    PreparedBatchKind::Grib2TemplateFile {
-                        entry_idx,
-                        overrides,
-                        packing: pack,
-                    }
-                }
+                prepare_template_file_batch_kind(
+                    tf,
+                    entry_idx,
+                    edition,
+                    packing,
+                    bits_per_value,
+                    decimal_scale_factor,
+                    precision,
+                    meta_ref,
+                    key_overrides.as_ref(),
+                    eff_meta.as_ref(),
+                    reg,
+                )?
             } else {
                 let ed = edition.unwrap_or(2);
                 if ed == 1 {
@@ -2200,30 +2111,29 @@ impl PyGribWriter {
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let arc = Arc::clone(&self.inner);
         let prog_arc = Arc::clone(&self.progress_stderr);
-        let did_close = py
-            .detach(move || -> Result<bool, EncodeError> {
-                let mut guard = arc.lock().map_err(|_| EncodeError::EncodingFailed {
-                    msg: "GribWriter mutex poisoned".to_string(),
-                })?;
-                if let Some(ref mut sw) = *guard {
-                    if sw.is_closed() {
-                        return Ok(false);
-                    }
-                    sw.close()?;
-                    if let Ok(mut pg) = prog_arc.lock() {
-                        if let Some(ref mut rep) = *pg {
-                            rep.finish(
-                                sw.message_count(),
-                                sw.raw_bytes_written(),
-                                sw.compressed_bytes_written(),
-                            );
-                        }
-                    }
-                    return Ok(true);
+        let did_close = detach_serial(py, move || -> Result<bool, EncodeError> {
+            let mut guard = arc.lock().map_err(|_| EncodeError::EncodingFailed {
+                msg: "GribWriter mutex poisoned".to_string(),
+            })?;
+            if let Some(ref mut sw) = *guard {
+                if sw.is_closed() {
+                    return Ok(false);
                 }
-                Ok(false)
-            })
-            .map_err(encode_err_to_py)?;
+                sw.close()?;
+                if let Ok(mut pg) = prog_arc.lock() {
+                    if let Some(ref mut rep) = *pg {
+                        rep.finish(
+                            sw.message_count(),
+                            sw.raw_bytes_written(),
+                            sw.compressed_bytes_written(),
+                        );
+                    }
+                }
+                return Ok(true);
+            }
+            Ok(false)
+        })
+        .map_err(encode_err_to_py)?;
         if did_close {
             let (msgs, _, _) = self.snapshot()?;
             self.emit_cb_outside_detach(py, Some(msgs), true)?;
@@ -2234,7 +2144,7 @@ impl PyGribWriter {
     fn abort(&self, py: Python<'_>) -> PyResult<()> {
         let arc = Arc::clone(&self.inner);
         let prog_arc = Arc::clone(&self.progress_stderr);
-        py.detach(move || {
+        detach_serial(py, move || {
             if let Ok(mut guard) = arc.lock() {
                 if let Some(ref mut sw) = *guard {
                     sw.abort();

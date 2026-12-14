@@ -5,6 +5,10 @@ use std::io::BufWriter;
 
 use png::{BitDepth, ColorType, Encoder as PngEncoder};
 
+use crate::encode::common::{
+    append_nan_section6 as append_section6, compute_scale_params, compute_scale_params_from_minmax,
+    maxn_u64, quantize_nonneg, scan_values, InputFloat, ScaleParams, ValueScan,
+};
 use crate::error::EncodeError;
 
 /// Zero-copy borrowed input sample slice (`f32` or `f64`).
@@ -305,262 +309,12 @@ impl<'a> DirectBitWriter<'a> {
 }
 
 #[inline]
-fn f32_step_down(x: f32) -> f32 {
-    if x.is_nan() || x == f32::NEG_INFINITY {
-        return x;
-    }
-    if x == 0.0 {
-        return -f32::from_bits(1);
-    }
-    let bits = x.to_bits();
-    if x > 0.0 {
-        f32::from_bits(bits - 1)
-    } else {
-        f32::from_bits(bits + 1)
-    }
-}
-
-trait InputFloat: Copy + std::fmt::Display {
-    fn is_nan_val(self) -> bool;
-    fn is_finite_val(self) -> bool;
-    fn as_f64(self) -> f64;
-    fn as_f32(self) -> f32;
-}
-
-impl InputFloat for f32 {
-    #[inline(always)]
-    fn is_nan_val(self) -> bool {
-        self.is_nan()
-    }
-    #[inline(always)]
-    fn is_finite_val(self) -> bool {
-        self.is_finite()
-    }
-    #[inline(always)]
-    fn as_f64(self) -> f64 {
-        self as f64
-    }
-    #[inline(always)]
-    fn as_f32(self) -> f32 {
-        self
-    }
-}
-
-impl InputFloat for f64 {
-    #[inline(always)]
-    fn is_nan_val(self) -> bool {
-        self.is_nan()
-    }
-    #[inline(always)]
-    fn is_finite_val(self) -> bool {
-        self.is_finite()
-    }
-    #[inline(always)]
-    fn as_f64(self) -> f64 {
-        self
-    }
-    #[inline(always)]
-    fn as_f32(self) -> f32 {
-        self as f32
-    }
-}
-
-struct ValueScan {
-    n_coded: usize,
-    has_nan: bool,
-    min_raw: f64,
-    max_raw: f64,
-}
-
-struct ScaleParams {
-    ref_f32: f32,
-    bin_scale: i16,
-    dec_scale: i16,
-    bpv: u8,
-    is_constant: bool,
-}
-
-fn scan_slice<T: InputFloat>(slice: &[T]) -> Result<ValueScan, EncodeError> {
-    let mut n_coded = 0usize;
-    let mut has_nan = false;
-    let mut min_raw = f64::INFINITY;
-    let mut max_raw = f64::NEG_INFINITY;
-
-    for &v in slice {
-        if v.is_nan_val() {
-            has_nan = true;
-            continue;
-        }
-        if !v.is_finite_val() {
-            return Err(EncodeError::InvalidParameter {
-                msg: format!("non-finite non-NaN value {v} cannot be packed in GRIB2"),
-            });
-        }
-        let vf = v.as_f64();
-        n_coded += 1;
-        if vf < min_raw {
-            min_raw = vf;
-        }
-        if vf > max_raw {
-            max_raw = vf;
-        }
-    }
-
-    Ok(ValueScan {
-        n_coded,
-        has_nan,
-        min_raw,
-        max_raw,
-    })
-}
-
-fn scan_values(values: InputValues<'_>) -> Result<ValueScan, EncodeError> {
-    match values {
-        InputValues::F32(s) => scan_slice(s),
-        InputValues::F64(s) => scan_slice(s),
-    }
-}
-
-#[inline]
-fn maxn_u64(bpv: u8) -> u64 {
-    if bpv == 0 {
-        0
-    } else if bpv >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << bpv) - 1
-    }
-}
-
-fn compute_scale_params_from_minmax(
-    n_coded: usize,
-    min_raw: f64,
-    max_raw: f64,
-    requested_bpv: u8,
-    requested_dec_scale: i16,
-) -> Result<ScaleParams, EncodeError> {
-    if n_coded == 0 {
-        return Ok(ScaleParams {
-            ref_f32: 0.0,
-            bin_scale: 0,
-            dec_scale: 0,
-            bpv: 0,
-            is_constant: true,
-        });
-    }
-
-    if requested_bpv == 0 || min_raw == max_raw {
-        let mut ref_f32 = min_raw as f32;
-        if !ref_f32.is_finite() {
-            return Err(EncodeError::InvalidParameter {
-                msg: format!("constant value {min_raw} overflows IEEE f32 referenceValue"),
-            });
-        }
-        if ref_f32 == 0.0 && ref_f32.is_sign_negative() {
-            ref_f32 = 0.0;
-        }
-        return Ok(ScaleParams {
-            ref_f32,
-            bin_scale: 0,
-            dec_scale: 0,
-            bpv: 0,
-            is_constant: true,
-        });
-    }
-
-    let d_factor = 10.0_f64.powi(requested_dec_scale as i32);
-    let min_scaled = min_raw * d_factor;
-    let max_scaled = max_raw * d_factor;
-    if !min_scaled.is_finite() || !max_scaled.is_finite() {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!(
-                "scaled value range [{min_scaled}, {max_scaled}] overflows with decimal_scale_factor={requested_dec_scale}"
-            ),
-        });
-    }
-
-    let mut ref_f32 = min_scaled as f32;
-    if !ref_f32.is_finite() {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("scaled minimum {min_scaled} overflows IEEE f32 referenceValue"),
-        });
-    }
-    // Underflow guard: ensure `(ref_f32 as f64) <= min_scaled` so quantized integers are >= 0.
-    if (ref_f32 as f64) > min_scaled {
-        ref_f32 = f32_step_down(ref_f32);
-    }
-    if ref_f32 == 0.0 && min_scaled >= 0.0 {
-        ref_f32 = 0.0;
-    }
-
-    let ref_f64 = ref_f32 as f64;
-    let range = max_scaled - ref_f64;
-    if range <= 0.0 {
-        return Ok(ScaleParams {
-            ref_f32: min_raw as f32,
-            bin_scale: 0,
-            dec_scale: 0,
-            bpv: 0,
-            is_constant: true,
-        });
-    }
-
-    let max_int = maxn_u64(requested_bpv) as f64;
-    let ratio = range / max_int;
-    let mut e = ratio.log2().ceil() as i32;
-    while e > -32767 && (range * 2.0_f64.powi(-(e - 1))).round() <= max_int {
-        e -= 1;
-    }
-    while e < 32767 && (range * 2.0_f64.powi(-e)).round() > max_int {
-        e += 1;
-    }
-    if !(-32767..=32767).contains(&e) {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("computed binary scale factor {e} out of WMO signed2 range"),
-        });
-    }
-
-    Ok(ScaleParams {
-        ref_f32,
-        bin_scale: e as i16,
-        dec_scale: requested_dec_scale,
-        bpv: requested_bpv,
-        is_constant: false,
-    })
-}
-
 fn compute_scale_params_from_scan(
     scan: &ValueScan,
     requested_bpv: u8,
     requested_dec_scale: i16,
 ) -> Result<ScaleParams, EncodeError> {
-    compute_scale_params_from_minmax(
-        scan.n_coded,
-        scan.min_raw,
-        scan.max_raw,
-        requested_bpv,
-        requested_dec_scale,
-    )
-}
-
-fn append_section6_from_slice<T: InputFloat>(out: &mut Vec<u8>, values: &[T], has_nan: bool) {
-    if !has_nan {
-        out.extend_from_slice(&[0, 0, 0, 6, 6, 255]);
-        return;
-    }
-    let bmp_bytes = values.len().div_ceil(8);
-    let sec_len = 6 + bmp_bytes;
-    let start = out.len();
-    out.resize(start + sec_len, 0);
-    let sec6 = &mut out[start..start + sec_len];
-    sec6[0..4].copy_from_slice(&(sec_len as u32).to_be_bytes());
-    sec6[4] = 6;
-    sec6[5] = 0; // bitMapIndicator = 0 (bitmap follows)
-    for (i, &v) in values.iter().enumerate() {
-        if !v.is_nan_val() {
-            sec6[6 + (i >> 3)] |= 1u8 << (7 - (i & 7));
-        }
-    }
+    compute_scale_params(scan, requested_bpv, requested_dec_scale, None)
 }
 
 #[inline]
@@ -569,13 +323,6 @@ fn section6_len(values_len: usize, has_nan: bool) -> usize {
         6 + values_len.div_ceil(8)
     } else {
         6
-    }
-}
-
-fn append_section6(out: &mut Vec<u8>, values: InputValues<'_>, has_nan: bool) {
-    match values {
-        InputValues::F32(s) => append_section6_from_slice(out, s, has_nan),
-        InputValues::F64(s) => append_section6_from_slice(out, s, has_nan),
     }
 }
 
@@ -611,18 +358,6 @@ fn append_section5_simple_like(
     sec5[19] = sp.bpv;
     sec5[20] = 0; // original field type = floating point
     Ok(())
-}
-
-/// Non-negative fast quantization without calling `libm::round` on x86_64 SSE2.
-#[inline(always)]
-fn quantize_nonneg(c: f64, max_int_f: f64, max_int: u64) -> u64 {
-    if c <= 0.0 {
-        0
-    } else if c >= max_int_f {
-        max_int
-    } else {
-        (c + 0.5) as u64
-    }
 }
 
 #[inline(always)]
@@ -2413,6 +2148,7 @@ pub fn append_bifourier_complex_sections_5_6_7<'a>(
             max_p,
             bits_per_value,
             decimal_scale_factor,
+            None,
         )?
     };
 

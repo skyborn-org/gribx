@@ -30,9 +30,10 @@ pub use bitstream::OutputSlice;
 pub use decode::{
     build_jump_plan, decode_batch_f32, decode_batch_f32_file, decode_batch_f32_managed,
     decode_batch_f64, decode_batch_f64_file, decode_batch_f64_managed, decode_complex_ranges,
-    decode_grib_ranges, decode_grib_ranges_arrow, decode_grib_ranges_compact, decode_submessage,
-    decode_submessage_arrow, decode_submessage_compact, decode_submessage_sliced_payload,
-    decode_submessage_sliced_payload_with_bitmap, index_jump_info_entries, jump_decode_from_source,
+    decode_grib_ranges, decode_grib_ranges_arrow, decode_grib_ranges_compact, decode_ranges_batch,
+    decode_submessage, decode_submessage_arrow, decode_submessage_compact,
+    decode_submessage_sliced_payload, decode_submessage_sliced_payload_with_bitmap,
+    get_or_build_jump_plan, index_jump_info_entries, jump_decode_from_source,
     logical_to_physical_ranges, msb_bitmap_to_lsb, plan_submessage_byte_ranges, ArrowDecodeResult,
     BitmapJumpIndex, CcsdsRsiIndex, CompactDecodeResult, CompactDtype, CompactValues,
     ComplexGroupIndex, DecodeOptions, JumpInfo, JumpInfoKind, JumpPlan, RangeSpec,
@@ -71,9 +72,10 @@ pub use grid::{
     vertical_coordinate_system_and_units, GridCoordinates, GridInfo,
 };
 pub use header::{
-    extract_submessage_grid, extract_submessage_meta, probe_bytes, probe_file, scan_bytes,
-    scan_bytes_with_mode, FilterClause, FilterKeyCast, FilterPredicate, FilterScalarValue,
-    FilteredSubmessageMeta, GribFile, SectionSpan, SharedBytes, SubmessageMeta, SubmessageRef,
+    extract_submessage_grid, extract_submessage_meta, open_and_resolve_files_parallel, probe_bytes,
+    probe_file, scan_bytes, scan_bytes_with_mode, FilterClause, FilterKeyCast, FilterPredicate,
+    FilterScalarValue, FilteredSubmessageMeta, GribFile, SectionSpan, SharedBytes, SubmessageMeta,
+    SubmessageRef,
 };
 pub use healpix::{
     build_grib2_healpix_section3, healpix_latlons, parse_grib2_healpix_section3, HealpixParams,
@@ -129,3 +131,42 @@ pub use validate::{
     validate_grib_bytes, validate_grib_file, validate_grib_files, ValidateFileReport,
     ValidationIssue,
 };
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    pub(crate) fn run_eccodes_python(script: &str, stdin_bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut child = Command::new("python3")
+            .arg("-B")
+            .arg("-c")
+            .arg(script)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(stdin_bytes).ok()?;
+        }
+        let output = child.wait_with_output().ok()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("No module named 'eccodes'")
+                || (stderr.contains("eccodes") && stderr.contains("ModuleNotFoundError"))
+                || stderr.contains("Unable to load ecCodes")
+                || stderr.contains("Cannot find the ecCodes library")
+            {
+                return None;
+            }
+            panic!(
+                "ecCodes Python cross-check failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                stderr
+            );
+        }
+        Some(output.stdout)
+    }
+}

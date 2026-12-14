@@ -13,11 +13,14 @@
 //!   coalesced Section 7 / BDS byte-range planning and sliced decoding for
 //!   fixed-width Simple (`5.0` / GRIB1) and IEEE (`5.4` / GRIB1) fields without bitmaps.
 
+use std::sync::{Arc, OnceLock};
+
+use rayon::prelude::*;
 use rust_aec::{decode_into as aec_decode_into, flags_from_grib2_ccsds_flags, AecFlags, AecParams};
 
 use crate::bitstream::{
     codes_pow10, codes_pow2, f32_be, f64_be, ibm_to_f64, read_bits_unchecked, signed2, u16_be,
-    u32_be, BitReader, OutputSlice,
+    u32_be, BitReader, OutputSlice, OutputSliceElement,
 };
 use crate::decode::decode_submessage;
 use crate::decode::scanning::{grib1_bitmap, grib2_bitmap, BitmapRef};
@@ -25,7 +28,7 @@ use crate::decode::DecodeOptions;
 use crate::encode::{CCSDS_FLAG_DATA_PREPROCESS, CCSDS_FLAG_PAD_RSI, CCSDS_FLAG_RESTRICTED};
 use crate::error::DecodeError;
 use crate::grid::GridInfo;
-use crate::header::SubmessageRef;
+use crate::header::{GribFile, SubmessageMeta, SubmessageRef};
 
 /// Requested contiguous logical grid-point range `[start .. start + len)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1149,6 +1152,64 @@ pub(crate) fn scale_i64_sample(
     }
 }
 
+#[inline(always)]
+pub(crate) fn for_each_complex_range_sample<F>(
+    idx: &ComplexGroupIndex,
+    buf_vals: &[u8],
+    req: RangeSpec,
+    mut on_sample: F,
+) -> Result<usize, DecodeError>
+where
+    F: FnMut(usize, i64),
+{
+    let req_end = req.start + req.len;
+    let mut g = idx
+        .group_starts
+        .partition_point(|&s| s <= req.start)
+        .saturating_sub(1);
+    let mut written = 0usize;
+
+    while g < idx.ngroups && idx.group_starts[g] < req_end {
+        let gs = idx.group_starts[g];
+        let ge = idx.group_starts[g + 1];
+        let ov_start = gs.max(req.start);
+        let ov_end = ge.min(req_end);
+        if ov_start < ov_end {
+            let gw = idx.group_widths[g] as usize;
+            let gref = idx.group_refs[g];
+            let cnt = ov_end - ov_start;
+            let mut val_bit_pos = idx.group_bit_offsets[g] + (ov_start - gs) * gw;
+            if gw > 64 {
+                return Err(DecodeError::InvalidData {
+                    msg: format!("bit width {gw} exceeds 64"),
+                });
+            }
+            if val_bit_pos + cnt * gw > buf_vals.len() * 8 {
+                return Err(DecodeError::Truncated {
+                    offset: val_bit_pos / 8,
+                    msg: "unexpected EOF in bit stream",
+                });
+            }
+            let rel_base = ov_start - req.start;
+            for k in 0..cnt {
+                let raw = if gw == 0 {
+                    0
+                } else {
+                    let v = read_bits_unchecked(buf_vals, val_bit_pos, gw);
+                    val_bit_pos += gw;
+                    v
+                };
+                let xv = decode_complex_raw_sample(raw, gref, idx.bpv, gw, idx.missing_mgmt);
+                on_sample(rel_base + k, xv);
+            }
+            written += cnt;
+        }
+        g += 1;
+    }
+
+    Ok(written)
+}
+
 /// Decode requested coded sample ranges (`0..n_vals`) from a GRIB2 `5.2` or `5.3` payload.
 ///
 /// - For `5.2` (`order_spd == 0`), uses [`ComplexGroupIndex`] to binary-search and skip
@@ -1183,7 +1244,6 @@ pub fn decode_complex_ranges(
             if req.len == 0 {
                 continue;
             }
-            let req_end = req.start + req.len;
             if req.start >= total_coded {
                 for slot_i in 0..req.len {
                     let v = scale_i64_sample(
@@ -1200,92 +1260,32 @@ pub fn decode_complex_ranges(
                 continue;
             }
 
-            let mut g = idx
-                .group_starts
-                .partition_point(|&s| s <= req.start)
-                .saturating_sub(1);
-            let mut written = 0usize;
-
-            while g < idx.ngroups && idx.group_starts[g] < req_end {
-                let gs = idx.group_starts[g];
-                let ge = idx.group_starts[g + 1];
-                let ov_start = gs.max(req.start);
-                let ov_end = ge.min(req_end);
-                if ov_start < ov_end {
-                    let gw = idx.group_widths[g] as usize;
-                    let gref = idx.group_refs[g];
-                    let cnt = ov_end - ov_start;
-                    let mut val_bit_pos = idx.group_bit_offsets[g] + (ov_start - gs) * gw;
-                    if gw > 64 {
-                        return Err(DecodeError::InvalidData {
-                            msg: format!("bit width {gw} exceeds 64"),
-                        });
-                    }
-                    if val_bit_pos + cnt * gw > buf_vals.len() * 8 {
-                        return Err(DecodeError::Truncated {
-                            offset: val_bit_pos / 8,
-                            msg: "unexpected EOF in bit stream",
-                        });
-                    }
-                    let base_out = out_off + (ov_start - req.start);
-                    match out {
-                        OutputSlice::F64(dst) => {
-                            for slot in dst[base_out..base_out + cnt].iter_mut() {
-                                let raw = if gw == 0 {
-                                    0
-                                } else {
-                                    let v = read_bits_unchecked(buf_vals, val_bit_pos, gw);
-                                    val_bit_pos += gw;
-                                    v
-                                };
-                                let xv = decode_complex_raw_sample(
-                                    raw,
-                                    gref,
-                                    idx.bpv,
-                                    gw,
-                                    idx.missing_mgmt,
-                                );
-                                *slot = scale_i64_sample(
-                                    xv,
-                                    check_sentinel,
-                                    idx.ref_val,
-                                    idx.bin_scale,
-                                    idx.dec_scale,
-                                    missing_value,
-                                );
-                            }
-                        }
-                        OutputSlice::F32(dst) => {
-                            for slot in dst[base_out..base_out + cnt].iter_mut() {
-                                let raw = if gw == 0 {
-                                    0
-                                } else {
-                                    let v = read_bits_unchecked(buf_vals, val_bit_pos, gw);
-                                    val_bit_pos += gw;
-                                    v
-                                };
-                                let xv = decode_complex_raw_sample(
-                                    raw,
-                                    gref,
-                                    idx.bpv,
-                                    gw,
-                                    idx.missing_mgmt,
-                                );
-                                *slot = scale_i64_sample(
-                                    xv,
-                                    check_sentinel,
-                                    idx.ref_val,
-                                    idx.bin_scale,
-                                    idx.dec_scale,
-                                    missing_value,
-                                ) as f32;
-                            }
-                        }
-                    }
-                    written += cnt;
+            let mut written = match &mut *out {
+                OutputSlice::F64(dst) => {
+                    for_each_complex_range_sample(idx, buf_vals, req, |rel, xv| {
+                        dst[out_off + rel] = scale_i64_sample(
+                            xv,
+                            check_sentinel,
+                            idx.ref_val,
+                            idx.bin_scale,
+                            idx.dec_scale,
+                            missing_value,
+                        );
+                    })?
                 }
-                g += 1;
-            }
+                OutputSlice::F32(dst) => {
+                    for_each_complex_range_sample(idx, buf_vals, req, |rel, xv| {
+                        dst[out_off + rel] = scale_i64_sample(
+                            xv,
+                            check_sentinel,
+                            idx.ref_val,
+                            idx.bin_scale,
+                            idx.dec_scale,
+                            missing_value,
+                        ) as f32;
+                    })?
+                }
+            };
 
             while written < req.len {
                 let v = scale_i64_sample(
@@ -2264,7 +2264,7 @@ pub(crate) fn apply_segment_reversals(segs: &[PhysSegment], out: &mut OutputSlic
     }
 }
 
-fn decode_via_full_fallback(
+pub(crate) fn decode_via_full_fallback(
     data: &[u8],
     sub: &SubmessageRef,
     grid: &GridInfo,
@@ -2272,34 +2272,260 @@ fn decode_via_full_fallback(
     ranges: &[RangeSpec],
     out: &mut OutputSlice<'_>,
 ) -> Result<(), DecodeError> {
-    let n_points = grid.number_of_points;
-    match out {
-        OutputSlice::F32(dst) => {
-            let mut full = vec![0.0_f32; n_points];
-            let mut full_os = OutputSlice::F32(&mut full);
-            decode_submessage(data, sub, grid, opts, &mut full_os)?;
-            let mut pos = 0usize;
-            for &r in ranges {
-                if r.len > 0 {
-                    dst[pos..pos + r.len].copy_from_slice(&full[r.start..r.start + r.len]);
-                    pos += r.len;
-                }
+    fn fallback_slice<T: OutputSliceElement>(
+        data: &[u8],
+        sub: &SubmessageRef,
+        grid: &GridInfo,
+        opts: DecodeOptions,
+        ranges: &[RangeSpec],
+        dst: &mut [T],
+    ) -> Result<(), DecodeError> {
+        let mut full = vec![T::default(); grid.number_of_points];
+        let mut full_os = T::into_output_slice(&mut full);
+        decode_submessage(data, sub, grid, opts, &mut full_os)?;
+        let mut pos = 0usize;
+        for &r in ranges {
+            if r.len > 0 {
+                dst[pos..pos + r.len].copy_from_slice(&full[r.start..r.start + r.len]);
+                pos += r.len;
             }
         }
-        OutputSlice::F64(dst) => {
-            let mut full = vec![0.0_f64; n_points];
-            let mut full_os = OutputSlice::F64(&mut full);
-            decode_submessage(data, sub, grid, opts, &mut full_os)?;
-            let mut pos = 0usize;
-            for &r in ranges {
-                if r.len > 0 {
-                    dst[pos..pos + r.len].copy_from_slice(&full[r.start..r.start + r.len]);
-                    pos += r.len;
-                }
+        Ok(())
+    }
+
+    match out {
+        OutputSlice::F32(dst) => fallback_slice(data, sub, grid, opts, ranges, dst),
+        OutputSlice::F64(dst) => fallback_slice(data, sub, grid, opts, ranges, dst),
+    }
+}
+
+/// Lazily build and cache a [`JumpPlan`] in `plans[index]` for submessage `index`.
+#[inline]
+pub fn get_or_build_jump_plan<'a>(
+    file: &GribFile,
+    metas: &[SubmessageMeta],
+    orig_indices: Option<&[usize]>,
+    plans: &'a [OnceLock<Arc<JumpPlan>>],
+    index: usize,
+) -> Result<&'a JumpPlan, DecodeError> {
+    let slot = plans.get(index).ok_or_else(|| DecodeError::InvalidData {
+        msg: format!("jump plan index {index} out of range (len={})", plans.len()),
+    })?;
+    if let Some(existing) = slot.get() {
+        return Ok(existing.as_ref());
+    }
+    let meta = metas.get(index).ok_or_else(|| DecodeError::InvalidData {
+        msg: format!(
+            "submessage index {index} out of range (len={})",
+            metas.len()
+        ),
+    })?;
+    let file_idx = match orig_indices {
+        Some(map) => *map.get(index).ok_or_else(|| DecodeError::InvalidData {
+            msg: format!(
+                "orig_indices index {index} out of range (len={})",
+                map.len()
+            ),
+        })?,
+        None => index,
+    };
+    let sub = file
+        .submessages()
+        .get(file_idx)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: format!("file submessage index {file_idx} out of range"),
+        })?;
+    let built = Arc::new(build_jump_plan(
+        file.submessage_bytes(file_idx),
+        sub,
+        &meta.grid,
+    )?);
+    let _ = slot.set(built);
+    Ok(slot.get().expect("OnceLock just populated").as_ref())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_ranges_batch_slice<T: OutputSliceElement>(
+    file: &GribFile,
+    metas: &[SubmessageMeta],
+    orig_indices: Option<&[usize]>,
+    plans: &[OnceLock<Arc<JumpPlan>>],
+    msg_indices: &[usize],
+    row_stride: usize,
+    opts: DecodeOptions,
+    ranges: &[RangeSpec],
+    gather_map: Option<&[usize]>,
+    total_pts: usize,
+    out_slice: &mut [T],
+) -> Result<(), DecodeError> {
+    let rows = msg_indices.len();
+    let is_identity = match gather_map {
+        None => true,
+        Some(map) => map.len() == total_pts && map.iter().enumerate().all(|(i, &g)| i == g),
+    };
+    let subs = file.submessages();
+    let decode_row = |chunk: &mut [T], idx: usize| -> Result<(), DecodeError> {
+        let file_idx = match orig_indices {
+            Some(map) => map[idx],
+            None => idx,
+        };
+        let data = file.submessage_bytes(file_idx);
+        let plan = get_or_build_jump_plan(file, metas, orig_indices, plans, idx)?;
+        if is_identity {
+            let mut os = T::into_output_slice(&mut chunk[..total_pts]);
+            decode_grib_ranges(
+                data,
+                &subs[file_idx],
+                &metas[idx].grid,
+                Some(plan),
+                opts,
+                ranges,
+                &mut os,
+            )
+        } else {
+            let map = gather_map.expect("non-identity implies gather_map");
+            let mut scratch = vec![T::default(); total_pts];
+            let mut os = T::into_output_slice(&mut scratch);
+            decode_grib_ranges(
+                data,
+                &subs[file_idx],
+                &metas[idx].grid,
+                Some(plan),
+                opts,
+                ranges,
+                &mut os,
+            )?;
+            for (dst, &u_idx) in chunk[..map.len()].iter_mut().zip(map.iter()) {
+                *dst = scratch[u_idx];
             }
+            Ok(())
+        }
+    };
+
+    if rows <= 1 {
+        decode_row(&mut out_slice[..row_stride], msg_indices[0])
+    } else {
+        crate::planner::run_with_scoped_threads(|| {
+            out_slice[..rows * row_stride]
+                .par_chunks_exact_mut(row_stride)
+                .zip(msg_indices.par_iter())
+                .try_for_each(|(chunk, &idx)| decode_row(chunk, idx))
+        })
+    }
+}
+
+/// Decode the same `ranges` across multiple messages in parallel using cached [`JumpPlan`]s,
+/// optionally scattering deduplicated range points via `gather_map` into each `row_stride` row.
+///
+/// Honors `crate::planner::run_with_scoped_threads` and avoids spawning Rayon tasks when `msg_indices.len() <= 1`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_ranges_batch(
+    file: &GribFile,
+    metas: &[SubmessageMeta],
+    orig_indices: Option<&[usize]>,
+    plans: &[OnceLock<Arc<JumpPlan>>],
+    msg_indices: &[usize],
+    row_stride: usize,
+    opts: DecodeOptions,
+    ranges: &[RangeSpec],
+    gather_map: Option<&[usize]>,
+    unique_len: usize,
+    out: &mut OutputSlice<'_>,
+) -> Result<(), DecodeError> {
+    if msg_indices.is_empty() {
+        return Ok(());
+    }
+    let total_pts = ranges
+        .iter()
+        .try_fold(0usize, |acc, r| acc.checked_add(r.len))
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "total requested point count overflow".to_string(),
+        })?;
+
+    if let Some(map) = gather_map {
+        if row_stride < map.len() {
+            return Err(DecodeError::BufferTooSmall {
+                expected: map.len(),
+                actual: row_stride,
+            });
+        }
+        if unique_len != total_pts {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "unique_len ({unique_len}) does not match total range points ({total_pts})"
+                ),
+            });
+        }
+        if let Some(&bad) = map.iter().find(|&&u| u >= total_pts) {
+            return Err(DecodeError::InvalidData {
+                msg: format!("gather_map index {bad} out of bounds for unique_len={total_pts}"),
+            });
+        }
+    } else if row_stride < total_pts {
+        return Err(DecodeError::BufferTooSmall {
+            expected: total_pts,
+            actual: row_stride,
+        });
+    }
+
+    let needed =
+        msg_indices
+            .len()
+            .checked_mul(row_stride)
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "batch range decode buffer size overflow".to_string(),
+            })?;
+    if out.len() < needed {
+        return Err(DecodeError::BufferTooSmall {
+            expected: needed,
+            actual: out.len(),
+        });
+    }
+
+    let is_empty_row = match gather_map {
+        None => total_pts == 0 || row_stride == 0,
+        Some(map) => map.is_empty() || row_stride == 0,
+    };
+    if is_empty_row {
+        return Ok(());
+    }
+
+    for &idx in msg_indices {
+        if idx >= metas.len() {
+            return Err(DecodeError::InvalidData {
+                msg: format!("submessage index {idx} out of range (len={})", metas.len()),
+            });
         }
     }
-    Ok(())
+
+    match out {
+        OutputSlice::F32(dst) => decode_ranges_batch_slice(
+            file,
+            metas,
+            orig_indices,
+            plans,
+            msg_indices,
+            row_stride,
+            opts,
+            ranges,
+            gather_map,
+            total_pts,
+            dst,
+        ),
+        OutputSlice::F64(dst) => decode_ranges_batch_slice(
+            file,
+            metas,
+            orig_indices,
+            plans,
+            msg_indices,
+            row_stride,
+            opts,
+            ranges,
+            gather_map,
+            total_pts,
+            dst,
+        ),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3162,8 +3388,6 @@ mod tests {
     };
     use crate::header::GribFile;
     use gribx_registry::Registry;
-    use std::io::Write;
-    use std::process::{Command, Stdio};
 
     fn assert_bit_exact_f64(actual: &[f64], expected_full: &[f64], ranges: &[RangeSpec]) {
         let mut pos = 0usize;
@@ -4230,36 +4454,7 @@ mod tests {
     }
 
     fn run_eccodes_python(script: &str, stdin_bytes: &[u8]) -> Option<Vec<u8>> {
-        let mut child = Command::new("python3")
-            .arg("-B")
-            .arg("-c")
-            .arg(script)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .ok()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(stdin_bytes).ok()?;
-        }
-        let output = child.wait_with_output().ok()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("No module named 'eccodes'")
-                || (stderr.contains("eccodes") && stderr.contains("ModuleNotFoundError"))
-                || stderr.contains("Unable to load ecCodes")
-                || stderr.contains("Cannot find the ecCodes library")
-            {
-                return None;
-            }
-            panic!(
-                "ecCodes Python cross-check failed:\nstdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&output.stdout),
-                stderr
-            );
-        }
-        Some(output.stdout)
+        crate::test_support::run_eccodes_python(script, stdin_bytes)
     }
 
     #[test]
@@ -4321,5 +4516,109 @@ for v in vals:
         )
         .unwrap();
         assert_bit_exact_f64(&part, &ec_vals, &ranges);
+    }
+
+    #[test]
+    fn decode_ranges_batch_and_gather_edge_cases() {
+        let ni = 4usize;
+        let nj = 3usize;
+        let vals0: Vec<f64> = (0..12).map(|i| 100.0 + i as f64).collect();
+        let vals1: Vec<f64> = (0..12).map(|i| 200.0 + i as f64).collect();
+        let make_msg = |vals: &[f64]| -> Vec<u8> {
+            let mut s = Vec::new();
+            crate::encode::append_grib2_sections_5_6_7(
+                &mut s,
+                InputValues::F64(vals),
+                PackingSpec::Simple {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                },
+                Some(ni as u32),
+                Some(nj as u32),
+            )
+            .unwrap();
+            wrap_grib2_with_sec567(ni as u32, nj as u32, &s, 0)
+        };
+        let mut blob = make_msg(&vals0);
+        blob.extend_from_slice(&make_msg(&vals1));
+        let gf = GribFile::from_bytes(blob);
+        let metas = gf.resolve_all_meta(Registry::global(), false, false);
+        let plans = vec![OnceLock::new(), OnceLock::new()];
+        let opts = DecodeOptions::default();
+
+        // Empty msg_indices and zero total_pts edge cases
+        let mut empty_buf = Vec::<f64>::new();
+        decode_ranges_batch(
+            &gf,
+            &metas,
+            None,
+            &plans,
+            &[],
+            0,
+            opts,
+            &[],
+            None,
+            0,
+            &mut OutputSlice::F64(&mut empty_buf),
+        )
+        .unwrap();
+        decode_ranges_batch(
+            &gf,
+            &metas,
+            None,
+            &plans,
+            &[0, 1],
+            0,
+            opts,
+            &[],
+            Some(&[]),
+            0,
+            &mut OutputSlice::F64(&mut empty_buf),
+        )
+        .unwrap();
+
+        // Single-row identity decode (no Rayon spawn)
+        let ranges = [
+            RangeSpec { start: 2, len: 2 },
+            RangeSpec { start: 7, len: 1 },
+        ];
+        let mut row1 = [0.0_f32; 3];
+        decode_ranges_batch(
+            &gf,
+            &metas,
+            None,
+            &plans,
+            &[1],
+            3,
+            opts,
+            &ranges,
+            None,
+            0,
+            &mut OutputSlice::F32(&mut row1),
+        )
+        .unwrap();
+        assert_eq!(row1, [202.0_f32, 203.0, 207.0]);
+
+        // Multi-row gather_map scatter with duplicate indices (f64)
+        let gather = [2usize, 0, 2, 1];
+        let mut out = [0.0_f64; 8];
+        decode_ranges_batch(
+            &gf,
+            &metas,
+            None,
+            &plans,
+            &[0, 1],
+            4,
+            opts,
+            &ranges,
+            Some(&gather),
+            3,
+            &mut OutputSlice::F64(&mut out),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            [107.0, 102.0, 107.0, 103.0, 207.0, 202.0, 207.0, 203.0]
+        );
     }
 }

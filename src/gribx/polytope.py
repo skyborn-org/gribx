@@ -18,12 +18,9 @@ from . import GribIndex, _open_lightweight_grib_index
 from ._defs import defs_list_or_none
 from .hypercube import (
     COORD_ATTRS,
-    GribFieldIndex,
     GribxOnDiskArray,
-    _build_source_spec,
-    _open_grib_index_with_status,
+    _resolve_grib_index_source,
     build_dataset_components,
-    compute_index_keys,
     from_grib_date_time,
     from_grib_step,
     source_display_label,
@@ -290,46 +287,19 @@ def _extract_polygon_single(
 ) -> tuple[Any, str | None]:
     import xarray as xr
 
-    fbk = dict(filter_by_keys or {})
-    is_partial_filtered = False
-    if isinstance(source, GribIndex):
-        grib_index = source
-        source_label = "<GribIndex>"
-    else:
-        source_label = source_display_label(source)
-        grib_index, is_partial_filtered = _open_grib_index_with_status(
-            source,
-            read_keys=read_keys_list,
-            errors=errors,
-            prefer_local=prefer_local,
-            definitions_path=defs_list_or_none(definitions_path),
-            cache_index=cache_index,
-            filter_by_keys=fbk or None,
-        )
-    source_spec = _build_source_spec(
+    grib_index, source_label, filtered = _resolve_grib_index_source(
         source,
-        read_keys=read_keys_list,
+        filter_by_keys=filter_by_keys,
+        read_keys_list=read_keys_list,
+        ignore_keys=ignore_keys,
+        time_dims_tuple=time_dims_tuple,
+        extra_coords=extra_coords,
         errors=errors,
         prefer_local=prefer_local,
         definitions_path=definitions_path,
-        filter_by_keys=fbk if is_partial_filtered else None,
+        cache_index=cache_index,
+        index_wrapper=_DeferredGeoIndexProxy,
     )
-
-    ignored = set(ignore_keys)
-    index_keys = [
-        k
-        for k in compute_index_keys(time_dims_tuple, extra_coords, fbk)
-        if k not in ignored
-    ]
-    filtered = GribFieldIndex.from_grib_index(
-        _DeferredGeoIndexProxy(grib_index),  # type: ignore[arg-type]
-        source_label,
-        index_keys,
-        filter_by_keys=fbk,
-        source_spec=source_spec,
-    )
-    if not filtered.field_ids_index:
-        raise ValueError(f"no GRIB messages matched filter_by_keys={fbk!r}")
 
     _, variables, attributes, encoding = build_dataset_components(
         filtered,
