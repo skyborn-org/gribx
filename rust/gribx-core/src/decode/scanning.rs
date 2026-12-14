@@ -1,7 +1,7 @@
 //! Bitmap parsing, fused simple unpacking, boustrophedonic un-reordering,
 //! and `cfgrib`-style `alternativeRowScanning` odd-row flip.
 
-use crate::bitstream::{read_bits_unchecked, BitReader, OutputSlice};
+use crate::bitstream::{read_bits_unchecked, OutputSlice};
 use crate::error::DecodeError;
 use crate::grid::GridInfo;
 
@@ -105,7 +105,30 @@ pub fn grib2_bitmap<'a>(
     }
 }
 
-trait FloatSlot: Copy {
+#[inline(always)]
+pub(crate) fn read_packed_bits(packed: &[u8], bit_pos: &mut usize, width: usize) -> u64 {
+    debug_assert!((1..=64).contains(&width));
+    let bp = *bit_pos;
+    *bit_pos = bp + width;
+    let byte_idx = bp >> 3;
+    let bit_off = bp & 7;
+    if width <= 57 && byte_idx + 8 <= packed.len() {
+        let word = u64::from_be_bytes([
+            packed[byte_idx],
+            packed[byte_idx + 1],
+            packed[byte_idx + 2],
+            packed[byte_idx + 3],
+            packed[byte_idx + 4],
+            packed[byte_idx + 5],
+            packed[byte_idx + 6],
+            packed[byte_idx + 7],
+        ]);
+        return (word << bit_off) >> (64 - width);
+    }
+    read_bits_unchecked(packed, bp, width)
+}
+
+pub(crate) trait FloatSlot: Copy {
     fn from_f64(v: f64) -> Self;
 }
 
@@ -124,7 +147,7 @@ impl FloatSlot for f64 {
 }
 
 #[inline(always)]
-fn scale_sample<T: FloatSlot, const UNIT_D: bool>(
+pub(crate) fn scale_sample<T: FloatSlot, const UNIT_D: bool>(
     raw: f64,
     ref_val: f64,
     bin_scale: f64,
@@ -134,112 +157,107 @@ fn scale_sample<T: FloatSlot, const UNIT_D: bool>(
     T::from_f64(if UNIT_D { base } else { base * dec_scale })
 }
 
-/// Unpack WMO simple-packed bits directly into `OutputSlice`, applying optional bitmap in-place.
+#[inline]
+fn fill_constant_with_bitmap<T: FloatSlot>(
+    dst: &mut [T],
+    bmp: &[u8],
+    n_points: usize,
+    val: T,
+    missing: T,
+) {
+    let full_bytes = n_points >> 3;
+    for (dst8, &bmp_byte) in dst[..full_bytes * 8]
+        .chunks_exact_mut(8)
+        .zip(&bmp[..full_bytes])
+    {
+        if bmp_byte == 0xff {
+            dst8.fill(val);
+        } else if bmp_byte == 0x00 {
+            dst8.fill(missing);
+        } else {
+            let mut mask = 0x80u8;
+            for slot in dst8.iter_mut() {
+                *slot = if (bmp_byte & mask) != 0 { val } else { missing };
+                mask >>= 1;
+            }
+        }
+    }
+    let rem = n_points & 7;
+    if rem > 0 {
+        let bmp_byte = bmp[full_bytes];
+        let mut mask = 0x80u8;
+        for slot in &mut dst[full_bytes * 8..n_points] {
+            *slot = if (bmp_byte & mask) != 0 { val } else { missing };
+            mask >>= 1;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn unpack_simple_into(
+fn unpack_simple_bitmap_typed<T: FloatSlot, const UNIT_D: bool>(
     packed: &[u8],
-    bpv: u8,
+    bmp: &[u8],
+    width: usize,
     n_points: usize,
     ref_val: f64,
     bin_scale: f64,
     dec_scale: f64,
-    bitmap: Option<BitmapRef<'_>>,
     missing_value: f64,
+    dst: &mut [T],
+) {
+    let missing = T::from_f64(missing_value);
+    let mut bit_pos = 0usize;
+    let full_bytes = n_points >> 3;
+    for (dst8, &bmp_byte) in dst[..full_bytes * 8]
+        .chunks_exact_mut(8)
+        .zip(&bmp[..full_bytes])
+    {
+        if bmp_byte == 0xff {
+            for slot in dst8.iter_mut() {
+                let raw = read_packed_bits(packed, &mut bit_pos, width) as f64;
+                *slot = scale_sample::<T, UNIT_D>(raw, ref_val, bin_scale, dec_scale);
+            }
+        } else if bmp_byte == 0x00 {
+            dst8.fill(missing);
+        } else {
+            let mut mask = 0x80u8;
+            for slot in dst8.iter_mut() {
+                if (bmp_byte & mask) != 0 {
+                    let raw = read_packed_bits(packed, &mut bit_pos, width) as f64;
+                    *slot = scale_sample::<T, UNIT_D>(raw, ref_val, bin_scale, dec_scale);
+                } else {
+                    *slot = missing;
+                }
+                mask >>= 1;
+            }
+        }
+    }
+    let rem = n_points & 7;
+    if rem > 0 {
+        let bmp_byte = bmp[full_bytes];
+        let mut mask = 0x80u8;
+        for slot in &mut dst[full_bytes * 8..n_points] {
+            if (bmp_byte & mask) != 0 {
+                let raw = read_packed_bits(packed, &mut bit_pos, width) as f64;
+                *slot = scale_sample::<T, UNIT_D>(raw, ref_val, bin_scale, dec_scale);
+            } else {
+                *slot = missing;
+            }
+            mask >>= 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_unpack_simple_typed(
+    packed: &[u8],
+    width: usize,
+    n_points: usize,
+    ref_val: f64,
+    bin_scale: f64,
+    dec_scale: f64,
     out: &mut OutputSlice<'_>,
-) -> Result<(), DecodeError> {
-    if out.len() < n_points {
-        return Err(DecodeError::BufferTooSmall {
-            expected: n_points,
-            actual: out.len(),
-        });
-    }
-
-    if let Some(bmp) = bitmap {
-        let need_bytes = n_points.div_ceil(8);
-        if bmp.bytes.len() < need_bytes {
-            return Err(DecodeError::Truncated {
-                offset: bmp.bytes.len(),
-                msg: "bitmap shorter than numberOfPoints",
-            });
-        }
-        if bpv == 0 {
-            let constant = ref_val;
-            match out {
-                OutputSlice::F32(dst) => {
-                    let c = constant as f32;
-                    let m = missing_value as f32;
-                    for (i, slot) in dst[..n_points].iter_mut().enumerate() {
-                        *slot = if bmp.is_valid(i) { c } else { m };
-                    }
-                }
-                OutputSlice::F64(dst) => {
-                    for (i, slot) in dst[..n_points].iter_mut().enumerate() {
-                        *slot = if bmp.is_valid(i) {
-                            constant
-                        } else {
-                            missing_value
-                        };
-                    }
-                }
-            }
-            return Ok(());
-        }
-        let mut reader = BitReader::new(packed);
-        let width = bpv as usize;
-        if bpv > 64 {
-            return Err(DecodeError::InvalidData {
-                msg: format!("simple packing bitsPerValue={bpv} exceeds max 64"),
-            });
-        }
-        match out {
-            OutputSlice::F32(dst) => {
-                let m = missing_value as f32;
-                for (i, slot) in dst[..n_points].iter_mut().enumerate() {
-                    if bmp.is_valid(i) {
-                        let raw = reader.read_u64(width)?;
-                        *slot = ((((raw as f64) * bin_scale) + ref_val) * dec_scale) as f32;
-                    } else {
-                        *slot = m;
-                    }
-                }
-            }
-            OutputSlice::F64(dst) => {
-                for (i, slot) in dst[..n_points].iter_mut().enumerate() {
-                    if bmp.is_valid(i) {
-                        let raw = reader.read_u64(width)?;
-                        *slot = (((raw as f64) * bin_scale) + ref_val) * dec_scale;
-                    } else {
-                        *slot = missing_value;
-                    }
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    if bpv > 64 {
-        return Err(DecodeError::InvalidData {
-            msg: format!("simple packing bitsPerValue={bpv} exceeds max 64"),
-        });
-    }
-    if bpv == 0 {
-        out.fill(ref_val);
-        return Ok(());
-    }
-
-    let width = bpv as usize;
-    let total_bits = width
-        .checked_mul(n_points)
-        .ok_or_else(|| DecodeError::InvalidData {
-            msg: "packed bit count overflow".to_string(),
-        })?;
-    if total_bits.div_ceil(8) > packed.len() {
-        return Err(DecodeError::Truncated {
-            offset: packed.len(),
-            msg: "packed data shorter than bitsPerValue * numberOfPoints",
-        });
-    }
-
+) {
     let unit_d = dec_scale == 1.0;
     match (out, unit_d) {
         (OutputSlice::F64(dst), true) => unpack_simple_typed::<f64, true>(
@@ -279,6 +297,155 @@ pub fn unpack_simple_into(
             &mut dst[..n_points],
         ),
     }
+}
+
+/// Unpack WMO simple-packed bits directly into `OutputSlice`, applying optional bitmap in-place.
+#[allow(clippy::too_many_arguments)]
+pub fn unpack_simple_into(
+    packed: &[u8],
+    bpv: u8,
+    n_points: usize,
+    ref_val: f64,
+    bin_scale: f64,
+    dec_scale: f64,
+    bitmap: Option<BitmapRef<'_>>,
+    missing_value: f64,
+    out: &mut OutputSlice<'_>,
+) -> Result<(), DecodeError> {
+    if out.len() < n_points {
+        return Err(DecodeError::BufferTooSmall {
+            expected: n_points,
+            actual: out.len(),
+        });
+    }
+    if bpv > 64 {
+        return Err(DecodeError::InvalidData {
+            msg: format!("simple packing bitsPerValue={bpv} exceeds max 64"),
+        });
+    }
+
+    if let Some(bmp) = bitmap {
+        let need_bytes = n_points.div_ceil(8);
+        if bmp.bytes.len() < need_bytes {
+            return Err(DecodeError::Truncated {
+                offset: bmp.bytes.len(),
+                msg: "bitmap shorter than numberOfPoints",
+            });
+        }
+        if bpv == 0 {
+            match out {
+                OutputSlice::F32(dst) => fill_constant_with_bitmap(
+                    &mut dst[..n_points],
+                    bmp.bytes,
+                    n_points,
+                    ref_val as f32,
+                    missing_value as f32,
+                ),
+                OutputSlice::F64(dst) => fill_constant_with_bitmap(
+                    &mut dst[..n_points],
+                    bmp.bytes,
+                    n_points,
+                    ref_val,
+                    missing_value,
+                ),
+            }
+            return Ok(());
+        }
+        let n_vals = bmp.count_valid(n_points)?;
+        if n_vals == 0 {
+            match out {
+                OutputSlice::F32(dst) => dst[..n_points].fill(missing_value as f32),
+                OutputSlice::F64(dst) => dst[..n_points].fill(missing_value),
+            }
+            return Ok(());
+        }
+        let width = bpv as usize;
+        let total_bits = width
+            .checked_mul(n_vals)
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "packed bit count overflow".to_string(),
+            })?;
+        if total_bits.div_ceil(8) > packed.len() {
+            return Err(DecodeError::Truncated {
+                offset: packed.len(),
+                msg: "packed data shorter than bitsPerValue * numberOfCodedValues",
+            });
+        }
+        if n_vals == n_points {
+            dispatch_unpack_simple_typed(
+                packed, width, n_points, ref_val, bin_scale, dec_scale, out,
+            );
+            return Ok(());
+        }
+        let unit_d = dec_scale == 1.0;
+        match (out, unit_d) {
+            (OutputSlice::F64(dst), true) => unpack_simple_bitmap_typed::<f64, true>(
+                packed,
+                bmp.bytes,
+                width,
+                n_points,
+                ref_val,
+                bin_scale,
+                dec_scale,
+                missing_value,
+                &mut dst[..n_points],
+            ),
+            (OutputSlice::F64(dst), false) => unpack_simple_bitmap_typed::<f64, false>(
+                packed,
+                bmp.bytes,
+                width,
+                n_points,
+                ref_val,
+                bin_scale,
+                dec_scale,
+                missing_value,
+                &mut dst[..n_points],
+            ),
+            (OutputSlice::F32(dst), true) => unpack_simple_bitmap_typed::<f32, true>(
+                packed,
+                bmp.bytes,
+                width,
+                n_points,
+                ref_val,
+                bin_scale,
+                dec_scale,
+                missing_value,
+                &mut dst[..n_points],
+            ),
+            (OutputSlice::F32(dst), false) => unpack_simple_bitmap_typed::<f32, false>(
+                packed,
+                bmp.bytes,
+                width,
+                n_points,
+                ref_val,
+                bin_scale,
+                dec_scale,
+                missing_value,
+                &mut dst[..n_points],
+            ),
+        }
+        return Ok(());
+    }
+
+    if bpv == 0 {
+        out.fill(ref_val);
+        return Ok(());
+    }
+
+    let width = bpv as usize;
+    let total_bits = width
+        .checked_mul(n_points)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "packed bit count overflow".to_string(),
+        })?;
+    if total_bits.div_ceil(8) > packed.len() {
+        return Err(DecodeError::Truncated {
+            offset: packed.len(),
+            msg: "packed data shorter than bitsPerValue * numberOfPoints",
+        });
+    }
+
+    dispatch_unpack_simple_typed(packed, width, n_points, ref_val, bin_scale, dec_scale, out);
     Ok(())
 }
 
@@ -364,7 +531,33 @@ fn unpack_simple_typed<T: FloatSlot, const UNIT_D: bool>(
         }
         _ => {
             let mut bit_pos = 0usize;
-            for slot in dst.iter_mut() {
+            let interior = if width <= 57 && packed.len() >= 8 {
+                let safe_bits = (packed.len() - 7) * 8;
+                safe_bits.div_ceil(width).min(n_points)
+            } else {
+                0
+            };
+            if interior > 0 {
+                let shift_r = 64 - width;
+                for slot in &mut dst[..interior] {
+                    let byte_idx = bit_pos >> 3;
+                    let bit_off = bit_pos & 7;
+                    let word = u64::from_be_bytes([
+                        packed[byte_idx],
+                        packed[byte_idx + 1],
+                        packed[byte_idx + 2],
+                        packed[byte_idx + 3],
+                        packed[byte_idx + 4],
+                        packed[byte_idx + 5],
+                        packed[byte_idx + 6],
+                        packed[byte_idx + 7],
+                    ]);
+                    let raw = ((word << bit_off) >> shift_r) as f64;
+                    *slot = scale_sample::<T, UNIT_D>(raw, ref_val, bin_scale, dec_scale);
+                    bit_pos += width;
+                }
+            }
+            for slot in &mut dst[interior..] {
                 let raw = read_bits_unchecked(packed, bit_pos, width) as f64;
                 *slot = scale_sample::<T, UNIT_D>(raw, ref_val, bin_scale, dec_scale);
                 bit_pos += width;
@@ -793,5 +986,162 @@ pub fn apply_alternative_row_scanning_in_place(out: &mut OutputSlice<'_>, grid: 
     for j in (1..rows).step_by(2) {
         let start = j * cols;
         out.reverse_range(start, start + cols);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitstream::BitReader;
+
+    #[test]
+    fn simple_generic_widths_interior_and_tail_bit_exact() {
+        let widths = [1u8, 3, 7, 9, 10, 11, 13, 15, 17, 20, 25, 31, 58, 63];
+        let lens = [0usize, 1, 7, 15, 64, 137];
+        for &bpv in &widths {
+            for &n_points in &lens {
+                let total_bytes = (n_points * bpv as usize).div_ceil(8) + 2;
+                let packed: Vec<u8> = (0..total_bytes)
+                    .map(|i| ((i * 131 + 17) & 0xff) as u8)
+                    .collect();
+                for &dec_scale in &[1.0_f64, 0.01] {
+                    let ref_val = -12.5_f64;
+                    let bin_scale = 0.25_f64;
+
+                    let mut expected_f64 = vec![0.0_f64; n_points];
+                    let mut expected_f32 = vec![0.0_f32; n_points];
+                    let mut reader = BitReader::new(&packed);
+                    for i in 0..n_points {
+                        let raw = reader.read_u64(bpv as usize).unwrap() as f64;
+                        let val = ((raw * bin_scale) + ref_val) * dec_scale;
+                        expected_f64[i] = val;
+                        expected_f32[i] = val as f32;
+                    }
+
+                    let mut got_f64 = vec![0.0_f64; n_points];
+                    let mut out64 = OutputSlice::F64(&mut got_f64);
+                    unpack_simple_into(
+                        &packed,
+                        bpv,
+                        n_points,
+                        ref_val,
+                        bin_scale,
+                        dec_scale,
+                        None,
+                        f64::NAN,
+                        &mut out64,
+                    )
+                    .unwrap();
+                    for i in 0..n_points {
+                        assert_eq!(
+                            got_f64[i].to_bits(),
+                            expected_f64[i].to_bits(),
+                            "f64 mismatch bpv={bpv} n={n_points} idx={i}"
+                        );
+                    }
+
+                    let mut got_f32 = vec![0.0_f32; n_points];
+                    let mut out32 = OutputSlice::F32(&mut got_f32);
+                    unpack_simple_into(
+                        &packed,
+                        bpv,
+                        n_points,
+                        ref_val,
+                        bin_scale,
+                        dec_scale,
+                        None,
+                        f64::NAN,
+                        &mut out32,
+                    )
+                    .unwrap();
+                    for i in 0..n_points {
+                        assert_eq!(
+                            got_f32[i].to_bits(),
+                            expected_f32[i].to_bits(),
+                            "f32 mismatch bpv={bpv} n={n_points} idx={i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simple_bitmap_fast_paths_bit_exact_against_per_bit_reference() {
+        // Cover 0xff dense bytes, 0x00 missing bytes, mixed bytes, and <8-bit tail.
+        let bmp_bytes = [0xffu8, 0x00u8, 0b1010_0101u8, 0xffu8, 0b1101_0000u8];
+        let packed: Vec<u8> = (0..128).map(|i| ((i * 97 + 41) & 0xff) as u8).collect();
+        let ref_val = 273.15_f64;
+        let bin_scale = 0.0625_f64;
+        let missing = -9999.0_f64;
+
+        for &n_points in &[0usize, 5, 8, 24, 35, 37] {
+            let bmp = BitmapRef { bytes: &bmp_bytes };
+            for &bpv in &[0u8, 5, 11, 16, 24] {
+                for &dec_scale in &[1.0_f64, 0.1] {
+                    let mut exp_f64 = vec![0.0_f64; n_points];
+                    let mut exp_f32 = vec![0.0_f32; n_points];
+                    let mut r = BitReader::new(&packed);
+                    for i in 0..n_points {
+                        let v = if bmp.is_valid(i) {
+                            if bpv == 0 {
+                                ref_val
+                            } else {
+                                let raw = r.read_u64(bpv as usize).unwrap() as f64;
+                                ((raw * bin_scale) + ref_val) * dec_scale
+                            }
+                        } else {
+                            missing
+                        };
+                        exp_f64[i] = v;
+                        exp_f32[i] = v as f32;
+                    }
+
+                    let mut got_f64 = vec![0.0_f64; n_points];
+                    let mut out64 = OutputSlice::F64(&mut got_f64);
+                    unpack_simple_into(
+                        &packed,
+                        bpv,
+                        n_points,
+                        ref_val,
+                        bin_scale,
+                        dec_scale,
+                        Some(bmp),
+                        missing,
+                        &mut out64,
+                    )
+                    .unwrap();
+                    for i in 0..n_points {
+                        assert_eq!(
+                            got_f64[i].to_bits(),
+                            exp_f64[i].to_bits(),
+                            "bitmap f64 mismatch n={n_points} bpv={bpv} idx={i}"
+                        );
+                    }
+
+                    let mut got_f32 = vec![0.0_f32; n_points];
+                    let mut out32 = OutputSlice::F32(&mut got_f32);
+                    unpack_simple_into(
+                        &packed,
+                        bpv,
+                        n_points,
+                        ref_val,
+                        bin_scale,
+                        dec_scale,
+                        Some(bmp),
+                        missing,
+                        &mut out32,
+                    )
+                    .unwrap();
+                    for i in 0..n_points {
+                        assert_eq!(
+                            got_f32[i].to_bits(),
+                            exp_f32[i].to_bits(),
+                            "bitmap f32 mismatch n={n_points} bpv={bpv} idx={i}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

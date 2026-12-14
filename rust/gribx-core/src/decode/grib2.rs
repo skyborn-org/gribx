@@ -5,7 +5,8 @@
 //! and `5.200` (Run Length).
 
 use crate::bitstream::{
-    codes_pow10, codes_pow2, f32_be, signed2, signed4, u16_be, u32_be, BitReader, OutputSlice,
+    codes_pow10, codes_pow2, f32_be, read_bits_unchecked, signed2, signed4, u16_be, u32_be,
+    BitReader, OutputSlice,
 };
 use crate::decode::bifourier::decode_grib2_bifourier_complex;
 use crate::decode::codecs::{decode_grib2_ccsds, decode_grib2_jpeg2000, decode_grib2_png};
@@ -15,8 +16,8 @@ use crate::decode::legacy_packing::{
     decode_grib2_matrix, decode_grib2_second_order, decode_grib2_spectral_ieee,
 };
 use crate::decode::scanning::{
-    apply_scaled_i128_with_bitmap, apply_scaled_i64_with_bitmap, grib2_bitmap, unpack_simple_into,
-    BitmapRef,
+    apply_scaled_i128_with_bitmap, apply_scaled_i64_with_bitmap, grib2_bitmap, scale_sample,
+    unpack_simple_into, BitmapRef, FloatSlot,
 };
 use crate::decode::spectral::{decode_spectral_complex, UnpackedFloatFormat};
 use crate::error::DecodeError;
@@ -524,15 +525,31 @@ pub(crate) struct ComplexUnpacked {
     pub missing_mgmt: u8,
 }
 
-/// Unpack GRIB2 Template `5.2` or `5.3` coded integers (with SPD post-processing) without
-/// scattering into a dense grid buffer.
-pub(crate) fn decode_grib2_complex_to_ints(
+struct ComplexHeader {
+    ref_val: f64,
+    binary_s: f64,
+    decimal_s: f64,
+    bpv: usize,
+    missing_mgmt: u8,
+    ngroups: usize,
+    ref_group_widths: usize,
+    nbits_group_widths: usize,
+    ref_group_lengths: usize,
+    len_inc: usize,
+    true_len_last: usize,
+    nbits_group_lengths: usize,
+    order_spd: usize,
+    octets_extra: usize,
+    n_vals: usize,
+    max_group_width_bound: usize,
+}
+
+fn parse_complex_header(
     tpl: &[u8],
     drt: u16,
-    payload: &[u8],
     n_points: usize,
     bitmap: Option<BitmapRef<'_>>,
-) -> Result<ComplexUnpacked, DecodeError> {
+) -> Result<ComplexHeader, DecodeError> {
     let min_tpl_len = if drt == 3 { 38 } else { 36 };
     if tpl.len() < min_tpl_len {
         return Err(DecodeError::Truncated {
@@ -572,128 +589,374 @@ pub(crate) fn decode_grib2_complex_to_ints(
 
     let binary_s = codes_pow2(bin_scale);
     let decimal_s = codes_pow10(-dec_scale as i64);
-
-    if ngroups == 0 {
-        // ECC-2095: Constant field with 0 groups
-        return Ok(ComplexUnpacked {
-            ints: ComplexInts::Const(ref_val),
-            bin_scale: binary_s,
-            dec_scale: decimal_s,
-            ref_val,
-            missing_mgmt,
-        });
-    }
-
-    let layout = compute_complex_header_layout(
-        ngroups,
-        bpv,
-        nbits_group_widths,
-        nbits_group_lengths,
-        order_spd,
-        octets_extra,
-    )?;
-    let (mut r_ref, mut r_width, mut r_len, mut r_vals) = layout.open_readers(payload)?;
-    let buf_ref = payload;
-
     let max_group_width_bound = if nbits_group_widths <= 6 {
         ref_group_widths + ((1usize << nbits_group_widths) - 1)
     } else {
         usize::MAX
     };
-    if bpv > 32 || octets_extra > 4 || max_group_width_bound > 32 {
-        let sec_val = decode_grib2_complex_wide_ints(
-            bpv,
-            missing_mgmt,
-            ngroups,
-            ref_group_widths,
-            nbits_group_widths,
-            ref_group_lengths,
-            len_inc,
-            true_len_last,
-            nbits_group_lengths,
-            order_spd,
-            octets_extra,
-            buf_ref,
+
+    Ok(ComplexHeader {
+        ref_val,
+        binary_s,
+        decimal_s,
+        bpv,
+        missing_mgmt,
+        ngroups,
+        ref_group_widths,
+        nbits_group_widths,
+        ref_group_lengths,
+        len_inc,
+        true_len_last,
+        nbits_group_lengths,
+        order_spd,
+        octets_extra,
+        n_vals,
+        max_group_width_bound,
+    })
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn read_next_group_meta(
+    group_idx: usize,
+    ngroups: usize,
+    bpv: usize,
+    nbits_group_widths: usize,
+    ref_group_widths: usize,
+    nbits_group_lengths: usize,
+    len_inc: usize,
+    ref_group_lengths: usize,
+    true_len_last: usize,
+    vcount: usize,
+    n_vals: usize,
+    r_ref: &mut BitReader<'_>,
+    r_width: &mut BitReader<'_>,
+    r_len: &mut BitReader<'_>,
+) -> Result<(u64, usize, usize), DecodeError> {
+    let group_ref = r_ref.read_u64(bpv)?;
+    let scaled_len = r_len.read_u64(nbits_group_lengths)?;
+    let raw_width = r_width.read_u64(nbits_group_widths)? as usize;
+
+    let nvals_per_group = compute_complex_group_len(
+        group_idx,
+        ngroups,
+        scaled_len,
+        len_inc,
+        ref_group_lengths,
+        true_len_last,
+    )?;
+    let nbits_group_val =
+        raw_width
+            .checked_add(ref_group_widths)
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "complex group bit width overflow".to_string(),
+            })?;
+    if nbits_group_val > 64 {
+        return Err(DecodeError::InvalidData {
+            msg: format!("complex group bit width {nbits_group_val} exceeds 64"),
+        });
+    }
+    let _ = advance_complex_vcount(vcount, nvals_per_group, n_vals)?;
+    Ok((group_ref, nvals_per_group, nbits_group_val))
+}
+
+#[inline(always)]
+fn check_group_bits(
+    buf_vals_bits: usize,
+    val_bit_pos: usize,
+    nbits: usize,
+    count: usize,
+) -> Result<usize, DecodeError> {
+    let need_bits = nbits
+        .checked_mul(count)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "complex group bit length overflow".to_string(),
+        })?;
+    let end_bit = val_bit_pos
+        .checked_add(need_bits)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "complex group bit offset overflow".to_string(),
+        })?;
+    if end_bit > buf_vals_bits {
+        return Err(DecodeError::Truncated {
+            offset: val_bit_pos / 8,
+            msg: "unexpected EOF in bit stream",
+        });
+    }
+    Ok(end_bit)
+}
+
+trait ComplexI64Sink {
+    fn fill_const(&mut self, start: usize, count: usize, val: i64);
+    fn write_val(&mut self, idx: usize, val: i64);
+}
+
+struct I64SliceSink<'a>(&'a mut [i64]);
+
+impl<'a> ComplexI64Sink for I64SliceSink<'a> {
+    #[inline(always)]
+    fn fill_const(&mut self, start: usize, count: usize, val: i64) {
+        self.0[start..start + count].fill(val);
+    }
+
+    #[inline(always)]
+    fn write_val(&mut self, idx: usize, val: i64) {
+        self.0[idx] = val;
+    }
+}
+
+struct ComplexScaledSink<'a, T: FloatSlot, const UNIT_D: bool> {
+    dst: &'a mut [T],
+    ref_val: f64,
+    bin_scale: f64,
+    dec_scale: f64,
+}
+
+impl<'a, T: FloatSlot, const UNIT_D: bool> ComplexI64Sink for ComplexScaledSink<'a, T, UNIT_D> {
+    #[inline(always)]
+    fn fill_const(&mut self, start: usize, count: usize, val: i64) {
+        let scaled =
+            scale_sample::<T, UNIT_D>(val as f64, self.ref_val, self.bin_scale, self.dec_scale);
+        self.dst[start..start + count].fill(scaled);
+    }
+
+    #[inline(always)]
+    fn write_val(&mut self, idx: usize, val: i64) {
+        self.dst[idx] =
+            scale_sample::<T, UNIT_D>(val as f64, self.ref_val, self.bin_scale, self.dec_scale);
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn unpack_group_no_missing<S: ComplexI64Sink>(
+    sink: &mut S,
+    start: usize,
+    count: usize,
+    group_ref: i64,
+    nbits: usize,
+    buf_vals: &[u8],
+    buf_vals_bits: usize,
+    val_bit_pos: &mut usize,
+) -> Result<(), DecodeError> {
+    if nbits == 0 {
+        sink.fill_const(start, count, group_ref);
+        return Ok(());
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    let end_bit = check_group_bits(buf_vals_bits, *val_bit_pos, nbits, count)?;
+    let mut bp = *val_bit_pos;
+    if nbits <= 57 && ((end_bit - nbits) >> 3) + 8 <= buf_vals.len() {
+        let shift_r = 64 - nbits;
+        for j in 0..count {
+            let byte_idx = bp >> 3;
+            let bit_off = bp & 7;
+            let word = u64::from_be_bytes([
+                buf_vals[byte_idx],
+                buf_vals[byte_idx + 1],
+                buf_vals[byte_idx + 2],
+                buf_vals[byte_idx + 3],
+                buf_vals[byte_idx + 4],
+                buf_vals[byte_idx + 5],
+                buf_vals[byte_idx + 6],
+                buf_vals[byte_idx + 7],
+            ]);
+            let delta = ((word << bit_off) >> shift_r) as i64;
+            sink.write_val(start + j, group_ref + delta);
+            bp += nbits;
+        }
+    } else {
+        for j in 0..count {
+            let delta = read_bits_unchecked(buf_vals, bp, nbits) as i64;
+            sink.write_val(start + j, group_ref + delta);
+            bp += nbits;
+        }
+    }
+    *val_bit_pos = end_bit;
+    Ok(())
+}
+
+fn decode_complex_no_missing_groups<S: ComplexI64Sink>(
+    hdr: &ComplexHeader,
+    layout: &ComplexHeaderLayout,
+    payload: &[u8],
+    sink: &mut S,
+) -> Result<(), DecodeError> {
+    let (mut r_ref, mut r_width, mut r_len, _) = layout.open_readers(payload)?;
+    let buf_vals = &payload[layout.hdr_bytes..];
+    let buf_vals_bits = buf_vals.len() * 8;
+    let mut val_bit_pos = 0usize;
+    let mut vcount = 0usize;
+    for i in 0..hdr.ngroups {
+        let (group_ref, nvals_per_group, nbits_group_val) = read_next_group_meta(
+            i,
+            hdr.ngroups,
+            hdr.bpv,
+            hdr.nbits_group_widths,
+            hdr.ref_group_widths,
+            hdr.nbits_group_lengths,
+            hdr.len_inc,
+            hdr.ref_group_lengths,
+            hdr.true_len_last,
+            vcount,
+            hdr.n_vals,
             &mut r_ref,
             &mut r_width,
             &mut r_len,
-            &mut r_vals,
-            n_vals,
         )?;
+        unpack_group_no_missing(
+            sink,
+            vcount,
+            nvals_per_group,
+            group_ref as i64,
+            nbits_group_val,
+            buf_vals,
+            buf_vals_bits,
+            &mut val_bit_pos,
+        )?;
+        vcount += nvals_per_group;
+    }
+    Ok(())
+}
+
+/// Unpack GRIB2 Template `5.2` or `5.3` coded integers (with SPD post-processing) without
+/// scattering into a dense grid buffer.
+pub(crate) fn decode_grib2_complex_to_ints(
+    tpl: &[u8],
+    drt: u16,
+    payload: &[u8],
+    n_points: usize,
+    bitmap: Option<BitmapRef<'_>>,
+) -> Result<ComplexUnpacked, DecodeError> {
+    let hdr = parse_complex_header(tpl, drt, n_points, bitmap)?;
+    decode_grib2_complex_to_ints_from_hdr(&hdr, payload)
+}
+
+fn decode_grib2_complex_to_ints_from_hdr(
+    hdr: &ComplexHeader,
+    payload: &[u8],
+) -> Result<ComplexUnpacked, DecodeError> {
+    if hdr.ngroups == 0 {
+        // ECC-2095: Constant field with 0 groups
         return Ok(ComplexUnpacked {
-            ints: ComplexInts::I128(sec_val),
-            bin_scale: binary_s,
-            dec_scale: decimal_s,
-            ref_val,
-            missing_mgmt,
+            ints: ComplexInts::Const(hdr.ref_val),
+            bin_scale: hdr.binary_s,
+            dec_scale: hdr.decimal_s,
+            ref_val: hdr.ref_val,
+            missing_mgmt: hdr.missing_mgmt,
         });
     }
 
-    let mut sec_val = vec![0i64; n_vals];
-    let mut vcount = 0usize;
+    let layout = compute_complex_header_layout(
+        hdr.ngroups,
+        hdr.bpv,
+        hdr.nbits_group_widths,
+        hdr.nbits_group_lengths,
+        hdr.order_spd,
+        hdr.octets_extra,
+    )?;
 
-    for i in 0..ngroups {
-        let group_ref = r_ref.read_u64(bpv)? as i64;
-        let scaled_len = r_len.read_u64(nbits_group_lengths)?;
-        let raw_width = r_width.read_u64(nbits_group_widths)? as usize;
-
-        let nvals_per_group = compute_complex_group_len(
-            i,
-            ngroups,
-            scaled_len,
-            len_inc,
-            ref_group_lengths,
-            true_len_last,
+    if hdr.bpv > 32 || hdr.octets_extra > 4 || hdr.max_group_width_bound > 32 {
+        let (mut r_ref, mut r_width, mut r_len, _) = layout.open_readers(payload)?;
+        let buf_vals = &payload[layout.hdr_bytes..];
+        let sec_val = decode_grib2_complex_wide_ints(
+            hdr.bpv,
+            hdr.missing_mgmt,
+            hdr.ngroups,
+            hdr.ref_group_widths,
+            hdr.nbits_group_widths,
+            hdr.ref_group_lengths,
+            hdr.len_inc,
+            hdr.true_len_last,
+            hdr.nbits_group_lengths,
+            hdr.order_spd,
+            hdr.octets_extra,
+            payload,
+            &mut r_ref,
+            &mut r_width,
+            &mut r_len,
+            buf_vals,
+            hdr.n_vals,
         )?;
-        let nbits_group_val =
-            raw_width
-                .checked_add(ref_group_widths)
-                .ok_or_else(|| DecodeError::InvalidData {
-                    msg: "complex group bit width overflow".to_string(),
-                })?;
-        let _ = advance_complex_vcount(vcount, nvals_per_group, n_vals)?;
+        return Ok(ComplexUnpacked {
+            ints: ComplexInts::I128(sec_val),
+            bin_scale: hdr.binary_s,
+            dec_scale: hdr.decimal_s,
+            ref_val: hdr.ref_val,
+            missing_mgmt: hdr.missing_mgmt,
+        });
+    }
 
-        match missing_mgmt {
-            0 => {
-                for j in 0..nvals_per_group {
-                    let delta = r_vals.read_u64(nbits_group_val)? as i64;
-                    sec_val[vcount + j] = group_ref + delta;
-                }
-            }
-            1 => {
-                let maxn_bpv = maxn_for_bits(bpv) as i64;
+    let mut sec_val = vec![0i64; hdr.n_vals];
+    if hdr.missing_mgmt == 0 {
+        decode_complex_no_missing_groups(hdr, &layout, payload, &mut I64SliceSink(&mut sec_val))?;
+    } else {
+        if hdr.missing_mgmt != 1 && hdr.missing_mgmt != 2 {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "unsupported missingValueManagementUsed={}",
+                    hdr.missing_mgmt
+                ),
+            });
+        }
+        let (mut r_ref, mut r_width, mut r_len, _) = layout.open_readers(payload)?;
+        let buf_vals = &payload[layout.hdr_bytes..];
+        let buf_vals_bits = buf_vals.len() * 8;
+        let mut val_bit_pos = 0usize;
+        let mut vcount = 0usize;
+        let maxn_bpv = maxn_for_bits(hdr.bpv) as i64;
+        let maxn2_bpv = maxn_bpv - 1;
+
+        for i in 0..hdr.ngroups {
+            let (group_ref_u, nvals_per_group, nbits_group_val) = read_next_group_meta(
+                i,
+                hdr.ngroups,
+                hdr.bpv,
+                hdr.nbits_group_widths,
+                hdr.ref_group_widths,
+                hdr.nbits_group_lengths,
+                hdr.len_inc,
+                hdr.ref_group_lengths,
+                hdr.true_len_last,
+                vcount,
+                hdr.n_vals,
+                &mut r_ref,
+                &mut r_width,
+                &mut r_len,
+            )?;
+            let group_ref = group_ref_u as i64;
+            if nbits_group_val == 0 {
+                let is_miss = if hdr.missing_mgmt == 1 {
+                    group_ref == maxn_bpv
+                } else {
+                    group_ref == maxn_bpv || group_ref == maxn2_bpv
+                };
+                sec_val[vcount..vcount + nvals_per_group].fill(if is_miss {
+                    i64::MAX
+                } else {
+                    group_ref
+                });
+            } else if nvals_per_group > 0 {
+                let end_bit =
+                    check_group_bits(buf_vals_bits, val_bit_pos, nbits_group_val, nvals_per_group)?;
                 let maxn_w = maxn_for_bits(nbits_group_val);
-                for j in 0..nvals_per_group {
-                    if nbits_group_val == 0 {
-                        sec_val[vcount + j] = if group_ref == maxn_bpv {
-                            i64::MAX
-                        } else {
-                            group_ref + r_vals.read_u64(0)? as i64
-                        };
-                    } else {
-                        let tmp = r_vals.read_u64(nbits_group_val)?;
+                if hdr.missing_mgmt == 1 {
+                    for j in 0..nvals_per_group {
+                        let tmp = read_bits_unchecked(buf_vals, val_bit_pos, nbits_group_val);
+                        val_bit_pos += nbits_group_val;
                         sec_val[vcount + j] = if tmp == maxn_w {
                             i64::MAX
                         } else {
                             group_ref + (tmp as i64)
                         };
                     }
-                }
-            }
-            2 => {
-                let maxn_bpv = maxn_for_bits(bpv) as i64;
-                let maxn2_bpv = maxn_bpv - 1;
-                let maxn_w = maxn_for_bits(nbits_group_val);
-                let maxn2_w = maxn_w.saturating_sub(1);
-                for j in 0..nvals_per_group {
-                    if nbits_group_val == 0 {
-                        sec_val[vcount + j] = if group_ref == maxn_bpv || group_ref == maxn2_bpv {
-                            i64::MAX
-                        } else {
-                            group_ref + r_vals.read_u64(0)? as i64
-                        };
-                    } else {
-                        let tmp = r_vals.read_u64(nbits_group_val)?;
+                } else {
+                    let maxn2_w = maxn_w.saturating_sub(1);
+                    for j in 0..nvals_per_group {
+                        let tmp = read_bits_unchecked(buf_vals, val_bit_pos, nbits_group_val);
+                        val_bit_pos += nbits_group_val;
                         sec_val[vcount + j] = if tmp == maxn_w || tmp == maxn2_w {
                             i64::MAX
                         } else {
@@ -701,33 +964,29 @@ pub(crate) fn decode_grib2_complex_to_ints(
                         };
                     }
                 }
+                debug_assert_eq!(val_bit_pos, end_bit);
             }
-            other => {
-                return Err(DecodeError::InvalidData {
-                    msg: format!("unsupported missingValueManagementUsed={other}"),
-                });
-            }
+            vcount += nvals_per_group;
         }
-        vcount += nvals_per_group;
     }
 
-    if order_spd > 0 {
-        let mut r_spd = BitReader::new(buf_ref);
-        let extra_bits = octets_extra * 8;
+    if hdr.order_spd > 0 {
+        let mut r_spd = BitReader::new(payload);
+        let extra_bits = hdr.octets_extra * 8;
         let mut extras = [0i64; 2];
-        for slot in extras[..order_spd].iter_mut() {
+        for slot in extras[..hdr.order_spd].iter_mut() {
             *slot = r_spd.read_u64(extra_bits)? as i64;
         }
         let bias = r_spd.read_signed_sm(extra_bits)?;
-        post_process_spd(&mut sec_val, order_spd, bias, extras);
+        post_process_spd(&mut sec_val, hdr.order_spd, bias, extras);
     }
 
     Ok(ComplexUnpacked {
         ints: ComplexInts::I64(sec_val),
-        bin_scale: binary_s,
-        dec_scale: decimal_s,
-        ref_val,
-        missing_mgmt,
+        bin_scale: hdr.binary_s,
+        dec_scale: hdr.decimal_s,
+        ref_val: hdr.ref_val,
+        missing_mgmt: hdr.missing_mgmt,
     })
 }
 
@@ -741,7 +1000,82 @@ fn decode_grib2_complex(
     missing_value: f64,
     out: &mut OutputSlice<'_>,
 ) -> Result<(), DecodeError> {
-    let unpacked = decode_grib2_complex_to_ints(tpl, drt, payload, n_points, bitmap)?;
+    let hdr = parse_complex_header(tpl, drt, n_points, bitmap)?;
+    if hdr.order_spd == 0
+        && bitmap.is_none()
+        && hdr.missing_mgmt == 0
+        && hdr.bpv <= 32
+        && hdr.max_group_width_bound <= 32
+    {
+        if out.len() < n_points {
+            return Err(DecodeError::BufferTooSmall {
+                expected: n_points,
+                actual: out.len(),
+            });
+        }
+        if hdr.ngroups == 0 {
+            out.fill(hdr.ref_val);
+            return Ok(());
+        }
+        let layout = compute_complex_header_layout(
+            hdr.ngroups,
+            hdr.bpv,
+            hdr.nbits_group_widths,
+            hdr.nbits_group_lengths,
+            0,
+            0,
+        )?;
+        let unit_d = hdr.decimal_s == 1.0;
+        match (out, unit_d) {
+            (OutputSlice::F32(dst), true) => decode_complex_no_missing_groups(
+                &hdr,
+                &layout,
+                payload,
+                &mut ComplexScaledSink::<f32, true> {
+                    dst: &mut dst[..n_points],
+                    ref_val: hdr.ref_val,
+                    bin_scale: hdr.binary_s,
+                    dec_scale: hdr.decimal_s,
+                },
+            )?,
+            (OutputSlice::F32(dst), false) => decode_complex_no_missing_groups(
+                &hdr,
+                &layout,
+                payload,
+                &mut ComplexScaledSink::<f32, false> {
+                    dst: &mut dst[..n_points],
+                    ref_val: hdr.ref_val,
+                    bin_scale: hdr.binary_s,
+                    dec_scale: hdr.decimal_s,
+                },
+            )?,
+            (OutputSlice::F64(dst), true) => decode_complex_no_missing_groups(
+                &hdr,
+                &layout,
+                payload,
+                &mut ComplexScaledSink::<f64, true> {
+                    dst: &mut dst[..n_points],
+                    ref_val: hdr.ref_val,
+                    bin_scale: hdr.binary_s,
+                    dec_scale: hdr.decimal_s,
+                },
+            )?,
+            (OutputSlice::F64(dst), false) => decode_complex_no_missing_groups(
+                &hdr,
+                &layout,
+                payload,
+                &mut ComplexScaledSink::<f64, false> {
+                    dst: &mut dst[..n_points],
+                    ref_val: hdr.ref_val,
+                    bin_scale: hdr.binary_s,
+                    dec_scale: hdr.decimal_s,
+                },
+            )?,
+        }
+        return Ok(());
+    }
+
+    let unpacked = decode_grib2_complex_to_ints_from_hdr(&hdr, payload)?;
     match unpacked.ints {
         ComplexInts::Const(ref_val) => {
             if let Some(bmp) = bitmap {
@@ -868,58 +1202,76 @@ fn decode_grib2_complex_wide_ints(
     r_ref: &mut BitReader<'_>,
     r_width: &mut BitReader<'_>,
     r_len: &mut BitReader<'_>,
-    r_vals: &mut BitReader<'_>,
+    buf_vals: &[u8],
     n_vals: usize,
 ) -> Result<Vec<i128>, DecodeError> {
     let mut sec_val = vec![0i128; n_vals];
+    let buf_vals_bits = buf_vals.len() * 8;
+    let mut val_bit_pos = 0usize;
     let mut vcount = 0usize;
+    let maxn_bpv = maxn_for_bits(bpv);
+    let maxn2_bpv = maxn_bpv.saturating_sub(1);
 
     for i in 0..ngroups {
-        let group_ref = r_ref.read_u64(bpv)?;
-        let scaled_len = r_len.read_u64(nbits_group_lengths)?;
-        let raw_width = r_width.read_u64(nbits_group_widths)? as usize;
-
-        let nvals_per_group = compute_complex_group_len(
+        let (group_ref, nvals_per_group, nbits_group_val) = read_next_group_meta(
             i,
             ngroups,
-            scaled_len,
+            bpv,
+            nbits_group_widths,
+            ref_group_widths,
+            nbits_group_lengths,
             len_inc,
             ref_group_lengths,
             true_len_last,
+            vcount,
+            n_vals,
+            r_ref,
+            r_width,
+            r_len,
         )?;
-        let nbits_group_val =
-            raw_width
-                .checked_add(ref_group_widths)
-                .ok_or_else(|| DecodeError::InvalidData {
-                    msg: "complex group bit width overflow".to_string(),
-                })?;
-        if nbits_group_val > 64 {
-            return Err(DecodeError::InvalidData {
-                msg: format!("complex group bit width {nbits_group_val} exceeds 64"),
-            });
-        }
-        let _ = advance_complex_vcount(vcount, nvals_per_group, n_vals)?;
 
         let gref_i128 = group_ref as i128;
-        match missing_mgmt {
-            0 => {
-                for j in 0..nvals_per_group {
-                    let delta = r_vals.read_u64(nbits_group_val)? as i128;
-                    sec_val[vcount + j] = gref_i128 + delta;
-                }
-            }
-            1 => {
-                let maxn_bpv = maxn_for_bits(bpv);
-                let maxn_w = maxn_for_bits(nbits_group_val);
-                for j in 0..nvals_per_group {
-                    if nbits_group_val == 0 {
-                        sec_val[vcount + j] = if group_ref == maxn_bpv {
-                            i128::MIN
-                        } else {
-                            gref_i128 + r_vals.read_u64(0)? as i128
-                        };
+        if nbits_group_val == 0 {
+            let fill_v = match missing_mgmt {
+                0 => gref_i128,
+                1 => {
+                    if group_ref == maxn_bpv {
+                        i128::MIN
                     } else {
-                        let tmp = r_vals.read_u64(nbits_group_val)?;
+                        gref_i128
+                    }
+                }
+                2 => {
+                    if group_ref == maxn_bpv || group_ref == maxn2_bpv {
+                        i128::MIN
+                    } else {
+                        gref_i128
+                    }
+                }
+                other => {
+                    return Err(DecodeError::InvalidData {
+                        msg: format!("unsupported missingValueManagementUsed={other}"),
+                    });
+                }
+            };
+            sec_val[vcount..vcount + nvals_per_group].fill(fill_v);
+        } else {
+            let end_bit =
+                check_group_bits(buf_vals_bits, val_bit_pos, nbits_group_val, nvals_per_group)?;
+            let maxn_w = maxn_for_bits(nbits_group_val);
+            match missing_mgmt {
+                0 => {
+                    for j in 0..nvals_per_group {
+                        let delta =
+                            read_bits_unchecked(buf_vals, val_bit_pos, nbits_group_val) as i128;
+                        val_bit_pos += nbits_group_val;
+                        sec_val[vcount + j] = gref_i128 + delta;
+                    }
+                }
+                1 => {
+                    for j in 0..nvals_per_group {
+                        let tmp = read_bits_unchecked(buf_vals, val_bit_pos, nbits_group_val);
+                        val_bit_pos += nbits_group_val;
                         sec_val[vcount + j] = if tmp == maxn_w {
                             i128::MIN
                         } else {
@@ -927,21 +1279,11 @@ fn decode_grib2_complex_wide_ints(
                         };
                     }
                 }
-            }
-            2 => {
-                let maxn_bpv = maxn_for_bits(bpv);
-                let maxn2_bpv = maxn_bpv.saturating_sub(1);
-                let maxn_w = maxn_for_bits(nbits_group_val);
-                let maxn2_w = maxn_w.saturating_sub(1);
-                for j in 0..nvals_per_group {
-                    if nbits_group_val == 0 {
-                        sec_val[vcount + j] = if group_ref == maxn_bpv || group_ref == maxn2_bpv {
-                            i128::MIN
-                        } else {
-                            gref_i128 + r_vals.read_u64(0)? as i128
-                        };
-                    } else {
-                        let tmp = r_vals.read_u64(nbits_group_val)?;
+                2 => {
+                    let maxn2_w = maxn_w.saturating_sub(1);
+                    for j in 0..nvals_per_group {
+                        let tmp = read_bits_unchecked(buf_vals, val_bit_pos, nbits_group_val);
+                        val_bit_pos += nbits_group_val;
                         sec_val[vcount + j] = if tmp == maxn_w || tmp == maxn2_w {
                             i128::MIN
                         } else {
@@ -949,12 +1291,13 @@ fn decode_grib2_complex_wide_ints(
                         };
                     }
                 }
+                other => {
+                    return Err(DecodeError::InvalidData {
+                        msg: format!("unsupported missingValueManagementUsed={other}"),
+                    });
+                }
             }
-            other => {
-                return Err(DecodeError::InvalidData {
-                    msg: format!("unsupported missingValueManagementUsed={other}"),
-                });
-            }
+            debug_assert_eq!(val_bit_pos, end_bit);
         }
         vcount += nvals_per_group;
     }
@@ -1352,5 +1695,96 @@ mod tests {
             count_grib2_complex_missing(&const_msg, &const_subs[0], 4).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn complex_52_fused_matches_to_ints_and_catches_truncation() {
+        let groups = vec![
+            (100u64, 0usize, vec![0u64; 17]),
+            (42u64, 7usize, (0..23).map(|i| (i * 5) % 128).collect()),
+            (511u64, 12usize, (0..19).map(|i| (i * 197) % 4096).collect()),
+            (7u64, 0usize, vec![0u64; 5]),
+            (88u64, 5usize, (0..9).map(|i| i % 32).collect()),
+        ];
+        for &dec_scale in &[0i16, 2, -1] {
+            let (mut msg, n_points) = build_complex_msg_raw(2, 0, 0, 0, 0, 12, &groups, 0, 0, None);
+            let subs = scan_bytes(&msg);
+            let sub = &subs[0];
+            let sec5 = sub.sections[5].unwrap().slice(&msg);
+            let sec7 = sub.sections[7].unwrap().slice(&msg);
+            let mut tpl = sec5[11..].to_vec();
+            // Patch decimal scale factor (bytes 6..8 of template 5.2 in WMO sign-magnitude)
+            let raw_dec: u16 = if dec_scale < 0 {
+                0x8000 | ((-dec_scale) as u16)
+            } else {
+                dec_scale as u16
+            };
+            tpl[6..8].copy_from_slice(&raw_dec.to_be_bytes());
+            let payload = &sec7[5..];
+
+            let unpacked = decode_grib2_complex_to_ints(&tpl, 2, payload, n_points, None).unwrap();
+            let ints = match unpacked.ints {
+                ComplexInts::I64(v) => v,
+                _ => unreachable!(),
+            };
+
+            let mut exp_f64 = vec![0.0_f64; n_points];
+            let mut os_exp64 = OutputSlice::F64(&mut exp_f64);
+            apply_scaled_i64_with_bitmap(
+                &ints,
+                unpacked.bin_scale,
+                unpacked.ref_val,
+                unpacked.dec_scale,
+                false,
+                None,
+                n_points,
+                f64::NAN,
+                &mut os_exp64,
+            )
+            .unwrap();
+
+            let mut fused_f64 = vec![0.0_f64; n_points];
+            let mut os_fused64 = OutputSlice::F64(&mut fused_f64);
+            decode_grib2_complex(&tpl, 2, payload, n_points, None, f64::NAN, &mut os_fused64)
+                .unwrap();
+
+            for i in 0..n_points {
+                assert_eq!(
+                    fused_f64[i].to_bits(),
+                    exp_f64[i].to_bits(),
+                    "5.2 fused f64 mismatch dec_scale={dec_scale} idx={i}"
+                );
+            }
+
+            let mut fused_f32 = vec![0.0_f32; n_points];
+            let mut os_fused32 = OutputSlice::F32(&mut fused_f32);
+            decode_grib2_complex(&tpl, 2, payload, n_points, None, f64::NAN, &mut os_fused32)
+                .unwrap();
+            for i in 0..n_points {
+                assert_eq!(
+                    fused_f32[i].to_bits(),
+                    (exp_f64[i] as f32).to_bits(),
+                    "5.2 fused f32 mismatch dec_scale={dec_scale} idx={i}"
+                );
+            }
+
+            // Truncated payload inside group values must return DecodeError::Truncated
+            let trunc_payload = &payload[..payload.len() - 1];
+            let mut trunc_out = vec![0.0_f64; n_points];
+            let mut os_trunc = OutputSlice::F64(&mut trunc_out);
+            let err = decode_grib2_complex(
+                &tpl,
+                2,
+                trunc_payload,
+                n_points,
+                None,
+                f64::NAN,
+                &mut os_trunc,
+            )
+            .unwrap_err();
+            assert!(matches!(err, DecodeError::Truncated { .. }));
+            // Also verify non-empty msg mutation keeps compiler happy on `mut msg`
+            msg.clear();
+        }
     }
 }
