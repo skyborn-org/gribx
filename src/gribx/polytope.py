@@ -6,9 +6,10 @@ from __future__ import annotations
 import bisect
 import datetime as _dt
 import glob as _glob
+import io as _io
 import os as _os
 import sys
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -16,6 +17,7 @@ import numpy as np
 
 from . import GribIndex, _open_lightweight_grib_index
 from ._defs import defs_list_or_none
+from .filter import _compile_mars_matcher
 from .hypercube import (
     COORD_ATTRS,
     GribxOnDiskArray,
@@ -120,6 +122,169 @@ def _is_multi_file_source(source: Any) -> bool:
             raise ValueError("source sequence must not be empty")
         return not isinstance(source[0], (bytes, bytearray, memoryview))
     return False
+
+
+def _normalize_fbk_for_rust(fbk: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in fbk.items():
+        if isinstance(v, (set, frozenset)):
+            out[str(k)] = list(v)
+        else:
+            out[str(k)] = v
+    return out
+
+
+_FBK_CAST_TYPES: dict[str, type | None] = {
+    "int": int,
+    "float": float,
+    "str": str,
+    "": None,
+}
+_FBK_KEY_ALIASES: dict[str, tuple[str, ...]] = {
+    "param": ("shortName", "paramId"),
+    "levtype": ("levtype", "typeOfLevel"),
+    "date": ("date", "dataDate"),
+    "levelist": ("levelist", "level"),
+}
+
+
+def _meta_values_for_fbk_key(meta: Mapping[str, Any], raw_key: str) -> list[Any]:
+    base_k, _, cast_name = raw_key.partition(":")
+    if cast_name not in _FBK_CAST_TYPES:
+        raise ValueError(f"unsupported filter key cast in {raw_key!r}")
+    cast_fn = _FBK_CAST_TYPES[cast_name]
+    alias_keys = _FBK_KEY_ALIASES.get(base_k, (base_k,))
+    candidates: list[Any] = []
+    if base_k == "step":
+        for sk in ("step", "endStep", "stepRange", "startStep"):
+            sv = meta.get(sk)
+            if sv is not None and sv not in candidates:
+                candidates.append(sv)
+    for ak in alias_keys:
+        if ak in meta and meta[ak] is not None:
+            v = meta[ak]
+            if v not in candidates:
+                candidates.append(v)
+    if cast_fn is None:
+        return candidates
+    casted: list[Any] = []
+    for v in candidates:
+        try:
+            casted.append(cast_fn(v))
+        except (TypeError, ValueError):
+            pass
+    return casted
+
+
+def _compile_fbk_predicate(fbk: Mapping[str, Any]) -> Callable[[Mapping[str, Any]], bool]:
+    compiled: list[tuple[str, Callable[[Any], bool]]] = []
+    for raw_k, raw_v in fbk.items():
+        k_str = str(raw_k)
+        norm_v = list(raw_v) if isinstance(raw_v, frozenset) else raw_v
+        compiled.append((k_str, _compile_mars_matcher(k_str, norm_v)))
+
+    def _pred(meta: Mapping[str, Any]) -> bool:
+        for key, fn in compiled:
+            cands = _meta_values_for_fbk_key(meta, key)
+            if not cands or not any(fn(c) for c in cands):
+                return False
+        return True
+
+    return _pred
+
+
+def _open_filtered_index(
+    src_item: Any,
+    *,
+    fbk: Mapping[str, Any],
+    prefer_local: bool,
+    definitions_path: list[str] | None,
+) -> tuple[GribIndex, bool]:
+    if isinstance(src_item, GribIndex):
+        return src_item, False
+    if fbk:
+        rust_fbk = _normalize_fbk_for_rust(fbk)
+        if isinstance(src_item, str):
+            return (
+                GribIndex.open(
+                    src_item,
+                    prefer_local=prefer_local,
+                    definitions_path=definitions_path,
+                    filter_by_keys=rust_fbk,
+                ),
+                True,
+            )
+        if isinstance(src_item, (bytes, memoryview)):
+            return (
+                GribIndex.from_bytes(
+                    src_item,
+                    prefer_local=prefer_local,
+                    definitions_path=definitions_path,
+                    read_pv=False,
+                    filter_by_keys=rust_fbk,
+                ),
+                True,
+            )
+        if isinstance(src_item, bytearray):
+            return (
+                GribIndex.from_bytes(
+                    bytes(src_item),
+                    prefer_local=prefer_local,
+                    definitions_path=definitions_path,
+                    read_pv=False,
+                    filter_by_keys=rust_fbk,
+                ),
+                True,
+            )
+        if isinstance(src_item, (list, tuple)):
+            return (
+                GribIndex.from_chunks(
+                    src_item,
+                    prefer_local=prefer_local,
+                    definitions_path=definitions_path,
+                    read_pv=False,
+                    filter_by_keys=rust_fbk,
+                ),
+                True,
+            )
+        if isinstance(src_item, _io.BytesIO):
+            if src_item.closed:
+                raise ValueError("I/O operation on closed file.")
+            raw = src_item.getvalue() if src_item.tell() == 0 else src_item.read()
+            return (
+                GribIndex.from_bytes(
+                    raw,
+                    prefer_local=prefer_local,
+                    definitions_path=definitions_path,
+                    read_pv=False,
+                    filter_by_keys=rust_fbk,
+                ),
+                True,
+            )
+        read_fn = getattr(src_item, "read", None)
+        if callable(read_fn):
+            raw = read_fn()
+            if isinstance(raw, (bytearray, memoryview)):
+                raw = bytes(raw)
+            return (
+                GribIndex.from_bytes(
+                    raw,
+                    prefer_local=prefer_local,
+                    definitions_path=definitions_path,
+                    read_pv=False,
+                    filter_by_keys=rust_fbk,
+                ),
+                True,
+            )
+    return (
+        _open_lightweight_grib_index(
+            src_item,
+            prefer_local=prefer_local,
+            definitions_path=definitions_path,
+            read_pv=False,
+        ),
+        False,
+    )
 
 
 def _resolve_sources(source: Any) -> list[tuple[str, Any]]:
@@ -606,14 +771,17 @@ def extract_trajectory(
             raise ValueError("lats and lons are required for point trajectory extraction")
         mode = "point"
 
-    q_epochs: list[int] | None = (
-        [_parse_query_epoch(t) if t is not None else -1 for t in q_times] if q_times is not None else None
+    q_epochs: list[int | None] | None = (
+        [_parse_query_epoch(t) if t is not None else None for t in q_times]
+        if q_times is not None
+        else None
     )
     q_levels_f: list[float | None] | None = (
         [float(lv) if lv is not None else None for lv in q_levels] if q_levels is not None else None
     )
 
     fbk = dict(filter_by_keys or {})
+    fbk_pred = _compile_fbk_predicate(fbk) if fbk else None
     defs_list = defs_list_or_none(definitions_path)
     sources = _resolve_sources(source)
 
@@ -626,35 +794,18 @@ def extract_trajectory(
     guard_hash = expected_grid_hash
 
     for file_idx, (src_label, src_item) in enumerate(sources):
-        if isinstance(src_item, GribIndex):
-            gidx = src_item
-        elif isinstance(src_item, str) and fbk:
-            gidx = GribIndex.open(
-                src_item,
-                prefer_local=prefer_local,
-                definitions_path=defs_list,
-                filter_by_keys=fbk,
-            )
-        else:
-            gidx = _open_lightweight_grib_index(
-                src_item,
-                prefer_local=prefer_local,
-                definitions_path=defs_list,
-                read_pv=False,
-            )
+        gidx, already_filtered = _open_filtered_index(
+            src_item,
+            fbk=fbk,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+        )
         metas = gidx.metadata()
         matched_entries: list[tuple[int, dict[str, Any], int | None, float | None]] = []
         matched_ids: list[int] = []
         for m_i, meta in enumerate(metas):
-            if fbk and not isinstance(src_item, str):
-                ok = True
-                for fk, fv in fbk.items():
-                    base_k = fk.split(":", 1)[0]
-                    if str(meta.get(base_k)) != str(fv):
-                        ok = False
-                        break
-                if not ok:
-                    continue
+            if fbk_pred is not None and not already_filtered and not fbk_pred(meta):
+                continue
             matched_ids.append(m_i)
             v_ep = _message_valid_time_epoch(meta)
             lv_raw = meta.get("level")
@@ -707,7 +858,7 @@ def extract_trajectory(
         for w in range(n_obs):
             t_req = q_epochs[w] if q_epochs is not None else None
             l_req = q_levels_f[w] if q_levels_f is not None else None
-            if t_req is not None and t_req >= 0:
+            if t_req is not None:
                 if tol_sec is None:
                     for _, f_idx, m_idx, lv_f in by_epoch.get(t_req, ()):
                         if l_req is None or (lv_f is not None and abs(lv_f - l_req) <= 1.0e-6):
@@ -919,14 +1070,21 @@ def extract_trajectory(
     if q_epochs is not None:
         if decode_times:
             t_arr = np.array(
-                [np.datetime64(ep, "s") if ep >= 0 else np.datetime64("NaT") for ep in q_epochs],
+                [np.datetime64(ep, "s") if ep is not None else np.datetime64("NaT") for ep in q_epochs],
                 dtype="datetime64[ns]",
             )
             xr_vars["time"] = xr.Variable(("obs",), t_arr)
         else:
+            if any(ep is None for ep in q_epochs):
+                t_raw: np.ndarray = np.array(
+                    [np.nan if ep is None else float(ep) for ep in q_epochs],
+                    dtype=np.float64,
+                )
+            else:
+                t_raw = np.asarray(q_epochs, dtype=np.int64)
             xr_vars["time"] = xr.Variable(
                 ("obs",),
-                np.asarray(q_epochs, dtype=np.int64),
+                t_raw,
                 COORD_ATTRS["valid_time"].copy(),
             )
     if q_levels_f is not None:
@@ -1126,37 +1284,22 @@ class ExtractionIterator:
         lock_first = self._lock_grid_hash
         plan_cache: dict[str, dict[str, Any]] = {}
 
+        fbk_pred = _compile_fbk_predicate(self._fbk) if self._fbk else None
+
         for file_idx, (src_label, src_item) in enumerate(self._sources):
-            if isinstance(src_item, GribIndex):
-                gidx = src_item
-            elif isinstance(src_item, str) and self._fbk:
-                gidx = GribIndex.open(
-                    src_item,
-                    prefer_local=self._prefer_local,
-                    definitions_path=self._defs_list,
-                    filter_by_keys=self._fbk,
-                )
-            else:
-                gidx = _open_lightweight_grib_index(
-                    src_item,
-                    prefer_local=self._prefer_local,
-                    definitions_path=self._defs_list,
-                    read_pv=False,
-                )
+            gidx, already_filtered = _open_filtered_index(
+                src_item,
+                fbk=self._fbk,
+                prefer_local=self._prefer_local,
+                definitions_path=self._defs_list,
+            )
 
             try:
                 metas = gidx.metadata()
                 matched: list[tuple[int, int, int, dict[str, Any]]] = []
                 for m_i, meta in enumerate(metas):
-                    if self._fbk and not isinstance(src_item, str):
-                        ok = True
-                        for fk, fv in self._fbk.items():
-                            base_k = fk.split(":", 1)[0]
-                            if str(meta.get(base_k)) != str(fv):
-                                ok = False
-                                break
-                        if not ok:
-                            continue
+                    if fbk_pred is not None and not already_filtered and not fbk_pred(meta):
+                        continue
                     matched.append(
                         (
                             int(meta.get("msgOffset", m_i)),
