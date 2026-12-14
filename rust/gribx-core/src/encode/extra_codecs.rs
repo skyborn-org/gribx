@@ -798,6 +798,10 @@ fn count_rle_tokens(run_len: usize, range: u64) -> usize {
     if run_len <= 1 {
         return 1;
     }
+    if range <= 1 {
+        // Radix 1 cannot represent run_len >= 2 with RLE digit tokens; emit raw length-1 tokens.
+        return run_len;
+    }
     let mut rem = (run_len - 1) as u64;
     let mut n = 1usize;
     while rem > 0 {
@@ -838,7 +842,7 @@ fn quantize_rle_sample(v: f64, d_factor: f64, dec_zero: bool) -> Result<i32, Enc
 ///
 /// Quantizes non-NaN values to `u16` categorical levels scaled by `10^decimal_scale_factor`,
 /// maps NaNs to level `0` (missing), and emits RLE packets compatible with `ecCodes`.
-/// Passing `bits_per_value = 0` automatically selects `8` (or `16` when `mvl >= 255`).
+/// Passing `bits_per_value = 0` automatically selects `8` (or `16` when `mvl >= 254`, `24` when `mvl >= 65534`).
 pub fn append_run_length_sections_5_6_7<'a>(
     out: &mut Vec<u8>,
     values: impl Into<InputValues<'a>>,
@@ -919,10 +923,12 @@ pub fn append_run_length_sections_5_6_7<'a>(
     let mv = table.len();
     let mvl = mv;
     let bpv = if bits_per_value == 0 {
-        if mvl < 255 {
+        if mvl < 254 {
             8u8
-        } else {
+        } else if mvl < 65534 {
             16u8
+        } else {
+            24u8
         }
     } else {
         bits_per_value
@@ -964,21 +970,19 @@ pub fn append_run_length_sections_5_6_7<'a>(
         }
     }
 
-    // Avoid odd-token trailing 0-nibble ambiguity in ecCodes when bpv == 4.
-    if bpv == 4 {
-        let total_toks: usize = runs.iter().map(|&(_, l)| count_rle_tokens(l, range)).sum();
-        if total_toks % 2 == 1 {
-            if let Some(pos) = runs.iter().position(|&(_, l)| {
-                l >= 3 && count_rle_tokens(l - 1, range) == count_rle_tokens(l, range)
-            }) {
-                let (lvl, l) = runs[pos];
-                runs[pos].1 = l - 1;
-                runs.insert(pos + 1, (lvl, 1));
-            }
+    // Avoid trailing zero-padding bits >= bpv on sub-byte bit widths (1..=7), which
+    // ecCodes decodes as spurious missing-value (0) tokens past number_of_values.
+    // Appending base-range digit-0 tokens (mvl + 1) to the last run leaves its length
+    // unchanged while advancing the bitstream past the extra zero-token boundary.
+    let base_tokens: usize = runs.iter().map(|&(_, l)| count_rle_tokens(l, range)).sum();
+    let mut pad_zero_tokens = 0usize;
+    if bpv < 8 && base_tokens > 0 {
+        while ((8 - (((base_tokens + pad_zero_tokens) * bpv as usize) % 8)) % 8) >= bpv as usize {
+            pad_zero_tokens += 1;
         }
     }
 
-    let total_tokens: usize = runs.iter().map(|&(_, l)| count_rle_tokens(l, range)).sum();
+    let total_tokens = base_tokens + pad_zero_tokens;
     let payload_len = (total_tokens * bpv as usize).div_ceil(8);
     let sec5_len = 17 + 2 * mv;
     out.reserve(sec5_len + 6 + 5 + payload_len);
@@ -1010,40 +1014,61 @@ pub fn append_run_length_sections_5_6_7<'a>(
     let mvl_u64 = mvl as u64;
     if bpv == 8 {
         for &(lvl, len) in &runs {
-            out.push(lvl as u8);
-            if len > 1 {
-                let mut rem = (len - 1) as u64;
-                while rem > 0 {
-                    let digit = rem % range;
-                    rem /= range;
-                    out.push((mvl_u64 + 1 + digit) as u8);
+            if range == 1 {
+                for _ in 0..len {
+                    out.push(lvl as u8);
+                }
+            } else {
+                out.push(lvl as u8);
+                if len > 1 {
+                    let mut rem = (len - 1) as u64;
+                    while rem > 0 {
+                        let digit = rem % range;
+                        rem /= range;
+                        out.push((mvl_u64 + 1 + digit) as u8);
+                    }
                 }
             }
         }
     } else if bpv == 16 {
         for &(lvl, len) in &runs {
-            out.extend_from_slice(&(lvl as u16).to_be_bytes());
-            if len > 1 {
-                let mut rem = (len - 1) as u64;
-                while rem > 0 {
-                    let digit = rem % range;
-                    rem /= range;
-                    out.extend_from_slice(&((mvl_u64 + 1 + digit) as u16).to_be_bytes());
+            if range == 1 {
+                for _ in 0..len {
+                    out.extend_from_slice(&(lvl as u16).to_be_bytes());
+                }
+            } else {
+                out.extend_from_slice(&(lvl as u16).to_be_bytes());
+                if len > 1 {
+                    let mut rem = (len - 1) as u64;
+                    while rem > 0 {
+                        let digit = rem % range;
+                        rem /= range;
+                        out.extend_from_slice(&((mvl_u64 + 1 + digit) as u16).to_be_bytes());
+                    }
                 }
             }
         }
     } else {
         let mut bw = DirectBitWriter::new(out);
         for &(lvl, len) in &runs {
-            bw.write_bits(lvl as u64, bpv);
-            if len > 1 {
-                let mut rem = (len - 1) as u64;
-                while rem > 0 {
-                    let digit = rem % range;
-                    rem /= range;
-                    bw.write_bits(mvl_u64 + 1 + digit, bpv);
+            if range == 1 {
+                for _ in 0..len {
+                    bw.write_bits(lvl as u64, bpv);
+                }
+            } else {
+                bw.write_bits(lvl as u64, bpv);
+                if len > 1 {
+                    let mut rem = (len - 1) as u64;
+                    while rem > 0 {
+                        let digit = rem % range;
+                        rem /= range;
+                        bw.write_bits(mvl_u64 + 1 + digit, bpv);
+                    }
                 }
             }
+        }
+        for _ in 0..pad_zero_tokens {
+            bw.write_bits(mvl_u64 + 1, bpv);
         }
         bw.align_to_byte();
     }
@@ -1740,6 +1765,60 @@ ec.codes_release(gid)
         .unwrap();
         for (&orig, &got) in vals64.iter().zip(dec2.iter()) {
             assert_eq!(got, orig);
+        }
+    }
+
+    #[test]
+    fn run_length_5_200_range_one_and_subbyte_padding_roundtrip() {
+        // 1) range == 1 with explicit bpv=2 (mvl=2 -> max_code=3 -> range=1) and repeated values
+        let vals_r1 = [1.0_f64, 1.0, 2.0, 2.0, 1.0, 1.0];
+        let mut out_r1 = Vec::new();
+        append_run_length_sections_5_6_7(&mut out_r1, vals_r1.as_slice(), 2, 0, None).unwrap();
+        assert_eq!(out_r1[11], 2);
+
+        // 2) auto bpv=0 with 254 distinct levels + repeats must select bpv=16 instead of bpv=8 (range=1)
+        let mut vals_254: Vec<f64> = (0..254).map(|i| i as f64).collect();
+        vals_254.extend_from_slice(&[0.0, 0.0, 1.0, 1.0]);
+        let mut out_254 = Vec::new();
+        append_run_length_sections_5_6_7(&mut out_254, vals_254.as_slice(), 0, 0, None).unwrap();
+        assert_eq!(out_254[11], 16);
+
+        // 3) Sub-byte bpv in 2..=7 across token-count residues must leave < bpv trailing pad bits
+        let mut spec = Grib2EncodeSpec::default();
+        for bpv in [2u8, 3, 4, 5, 6, 7] {
+            for n in 1usize..=16 {
+                let vals: Vec<f64> = (0..n).map(|i| ((i % 2) + 1) as f64).collect();
+                spec.grid = GridSpec::RegularLl {
+                    ni: n as u32,
+                    nj: 1,
+                    lat_first: 0.0,
+                    lat_last: 0.0,
+                    lon_first: 0.0,
+                    lon_last: (n.saturating_sub(1)) as f64,
+                    di: None,
+                    dj: None,
+                    i_scans_negatively: false,
+                    j_scans_positively: false,
+                    j_points_are_consecutive: false,
+                    alternative_row_scanning: false,
+                    uv_relative_to_grid: false,
+                };
+                if bpv == 2 && vals.iter().any(|&v| v == 2.0) {
+                    // mvl=2 at bpv=2 exercises range == 1 with repeats/alternations across lengths 1..=16
+                }
+                let msg = build_grib2_msg_with_5_6_7(&spec, |out| {
+                    append_run_length_sections_5_6_7(out, vals.as_slice(), bpv, 0, None)
+                });
+                let gf = GribFile::from_bytes(msg);
+                let sub = &gf.submessages()[0];
+                let sec5 = sub.sections[5].unwrap().slice(gf.as_bytes());
+                let sec7 = sub.sections[7].unwrap().slice(gf.as_bytes());
+                let mut dec = vec![0.0_f64; n];
+                let mut os = OutputSlice::F64(&mut dec);
+                decode_grib2_run_length(&sec5[11..], &sec7[5..], sub, n, None, -9999.0, &mut os)
+                    .unwrap();
+                assert_eq!(dec, vals, "5.200 roundtrip mismatch bpv={bpv} n={n}");
+            }
         }
     }
 }
