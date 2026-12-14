@@ -1,4 +1,4 @@
-name: Upstream ECMWF Watch
+name: Upstream ECMWF & Parity Stack Watch
 
 on:
   schedule:
@@ -35,7 +35,7 @@ jobs:
           sparse-checkout: .github
           sparse-checkout-cone-mode: true
 
-      - name: Run monthly ECMWF upstream watch
+      - name: Run monthly upstream ECMWF & parity stack watch
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

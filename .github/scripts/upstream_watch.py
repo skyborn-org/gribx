@@ -26,9 +26,10 @@ WATCH_LABEL_DESC = "Automated monthly upstream ECMWF watch notifications"
 MAX_DISPLAY_ITEMS = 20
 
 BUG_LABEL_TOKENS = ("bug", "defect", "regression", "crash", "fix")
-SEMVER_RE = re.compile(r"^v?(\d{1,3})\.(\d+)\.(\d+)(?:\.(\d+))?$")
+SEMVER_RE = re.compile(r"^v?(\d{1,3})\.(\d+)\.(\d+)(?:[.-](\d+))?$")
 OPENIFS_TAG_RE = re.compile(r"^openifs-(\d+)r(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:_(\d{8}))?$")
 SIMPLE_VER_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?$")
+DEFAULT_GOLDEN_EXTENSIONS = (".F90", ".f90", ".cc", ".cpp", ".c", ".h", ".hpp", ".py")
 
 
 class GitHubAPIError(RuntimeError):
@@ -113,6 +114,33 @@ class GitHubClient:
     def post_json(self, path: str, payload: dict) -> object:
         return self.request("POST", path, payload=payload)
 
+    def fetch_url_text(self, url: str) -> str:
+        """Fetch raw UTF-8 text from an external non-API URL with zero proxy env inheritance."""
+        headers = {"User-Agent": "gribx-upstream-watch"}
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        last_err: Exception | None = None
+        for attempt in range(3):
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            try:
+                with opener.open(req, timeout=20) as resp:
+                    return resp.read().decode("utf-8", errors="replace")
+            except urllib.error.HTTPError as exc:
+                if exc.code in (429, 500, 502, 503, 504) and attempt < 2:
+                    time.sleep(1.0 * (attempt + 1))
+                    last_err = exc
+                    continue
+                raise GitHubAPIError(
+                    f"HTTP {exc.code} on GET {url}",
+                    status_code=exc.code,
+                ) from exc
+            except (urllib.error.URLError, TimeoutError) as exc:
+                if attempt < 2:
+                    time.sleep(1.0 * (attempt + 1))
+                    last_err = exc
+                    continue
+                raise GitHubAPIError(f"Network error on GET {url}: {exc}") from exc
+        raise GitHubAPIError(f"Failed GET {url}: {last_err}")
+
 
 def parse_iso_utc(raw: str | None) -> datetime | None:
     if not raw:
@@ -137,15 +165,16 @@ def parse_version_key(tag: str | None) -> tuple[str, tuple[int, ...]] | None:
     m_sem = SEMVER_RE.match(t)
     if m_sem:
         nums = tuple(int(g) if g is not None else 0 for g in m_sem.groups())
-        return ("semver", nums)
+        return ("ver", nums)
     m_oifs = OPENIFS_TAG_RE.match(t)
     if m_oifs:
         nums = tuple(int(g) if g is not None else 0 for g in m_oifs.groups())
         return ("openifs", nums)
     m_simple = SIMPLE_VER_RE.match(t)
     if m_simple:
-        nums = tuple(int(g) if g is not None else 0 for g in m_simple.groups())
-        return ("simple", nums)
+        major = int(m_simple.group(1))
+        minor = int(m_simple.group(2)) if m_simple.group(2) is not None else 0
+        return ("ver", (major, minor, 0, 0))
     return None
 
 
@@ -298,7 +327,80 @@ def check_releases_and_tags(
                     }
                 )
 
+    branch_pattern = cfg.get("branch_pattern")
+    if branch_pattern:
+        branch_pat = re.compile(str(branch_pattern))
+        baseline_branches = {str(b) for b in (cfg.get("baseline_branches") or [])}
+        branches = client.get_json(f"/repos/{repo}/branches?per_page=100", allow_404=True)
+        if isinstance(branches, list):
+            new_branches = sorted(
+                {
+                    str(b.get("name") or "")
+                    for b in branches
+                    if isinstance(b, dict)
+                    and str(b.get("name") or "")
+                    and branch_pat.search(str(b.get("name") or ""))
+                    and str(b.get("name") or "") not in baseline_branches
+                }
+            )
+            for bname in new_branches:
+                signals.append(
+                    {
+                        "id": f"branch:{bname}",
+                        "kind": "branch",
+                        "value": bname,
+                        "baseline": ", ".join(sorted(baseline_branches)) if baseline_branches else None,
+                        "url": f"https://github.com/{repo}/tree/{urllib.parse.quote(bname, safe='/')}",
+                        "date": "",
+                    }
+                )
+
     return signals
+
+
+def check_html_tarball_releases(
+    client: GitHubClient,
+    cfg: dict,
+    ignore_tag_pats: list[re.Pattern[str]],
+) -> list[dict]:
+    release_url = str(cfg.get("release_url") or "")
+    tarball_pattern = str(cfg.get("tarball_pattern") or "")
+    if not release_url or not tarball_pattern:
+        return []
+    html = client.fetch_url_text(release_url)
+    pat = re.compile(tarball_pattern)
+    tag_pat = re.compile(cfg["tag_pattern"]) if cfg.get("tag_pattern") else None
+    baseline_rel = cfg.get("baseline_release")
+    baseline_tag = cfg.get("baseline_tag")
+
+    candidates: list[str] = []
+    for match in pat.finditer(html):
+        ver = (match.group(1) if match.lastindex else match.group(0)).strip()
+        if not ver or matches_any(ver, ignore_tag_pats):
+            continue
+        if tag_pat is not None and not tag_pat.match(ver):
+            continue
+        if is_newer_version(ver, baseline_rel) and is_newer_version(ver, baseline_tag):
+            candidates.append(ver)
+
+    if not candidates:
+        return []
+    unique_candidates = sorted(
+        set(candidates),
+        key=lambda t: (parse_version_key(t)[1] if parse_version_key(t) else (0,), t),
+        reverse=True,
+    )
+    best = unique_candidates[0]
+    return [
+        {
+            "id": f"release:{best}",
+            "kind": "release",
+            "value": best,
+            "baseline": baseline_rel or baseline_tag,
+            "url": release_url,
+            "date": "",
+        }
+    ]
 
 
 def check_key_path_commits(
@@ -306,83 +408,116 @@ def check_key_path_commits(
     cfg: dict,
     noise_pats: list[re.Pattern[str]],
     bot_authors: set[str],
-) -> list[dict]:
+) -> tuple[list[dict], dict]:
     repo = cfg["repo"]
-    branch = cfg["default_branch"]
-    baseline_sha = cfg.get("baseline_sha")
-    baseline_dt = parse_iso_utc(cfg.get("baseline_date"))
+    default_branch = cfg["default_branch"]
+    watch_branches: list[str] = list(cfg.get("watch_branches") or [default_branch])
+    branch_baselines: dict = dict(cfg.get("branch_baselines") or {})
     watch_paths: list[str] = list(cfg.get("watch_paths") or [])
+    golden_exts = tuple(cfg.get("golden_extensions") or DEFAULT_GOLDEN_EXTENSIONS)
     if not watch_paths:
-        return []
+        return [], {"branch_deltas": {}, "changed_source_files": [], "watch_paths_hit": []}
 
-    touched_paths: list[str] = watch_paths
-    if baseline_sha:
-        cmp_res = client.get_json(
-            f"/repos/{repo}/compare/{urllib.parse.quote(baseline_sha)}...{urllib.parse.quote(branch)}",
-            allow_404=True,
-        )
-        if isinstance(cmp_res, dict):
-            ahead_by = int(cmp_res.get("ahead_by") or 0)
-            status = str(cmp_res.get("status") or "")
-            files = cmp_res.get("files")
-            if status == "identical" or ahead_by == 0:
-                return []
-            if isinstance(files, list) and ahead_by <= 250 and len(files) < 300:
-                matched_wp: set[str] = set()
-                for fobj in files:
-                    fname = str(fobj.get("filename") or "")
-                    for wp in path_matches_watch(fname, watch_paths):
-                        matched_wp.add(wp)
-                if not matched_wp:
-                    return []
-                touched_paths = [wp for wp in watch_paths if wp in matched_wp]
+    commits_by_key: dict[tuple[str, str], dict] = {}
+    branch_deltas: dict[str, dict] = {}
+    changed_source_files: set[str] = set()
+    watch_paths_hit: set[str] = set()
 
-    since_iso = None
-    if baseline_dt is not None:
-        since_iso = format_iso_utc(baseline_dt + timedelta(seconds=1))
+    for branch in watch_branches:
+        br_meta = branch_baselines.get(branch) or {}
+        baseline_sha = br_meta.get("baseline_sha") if isinstance(br_meta, dict) else None
+        baseline_date = br_meta.get("baseline_date") if isinstance(br_meta, dict) else None
+        if not baseline_sha and branch == default_branch:
+            baseline_sha = cfg.get("baseline_sha")
+        if not baseline_date and branch == default_branch:
+            baseline_date = cfg.get("baseline_date")
+        baseline_dt = parse_iso_utc(baseline_date)
 
-    commits_by_sha: dict[str, dict] = {}
-    for wp in touched_paths:
-        query = {
-            "sha": branch,
-            "per_page": "30",
-        }
-        if not is_root_watch_path(wp):
-            query["path"] = wp
-        if since_iso:
-            query["since"] = since_iso
-        qs = urllib.parse.urlencode(query)
-        items = client.get_json(f"/repos/{repo}/commits?{qs}", allow_404=True)
-        if not isinstance(items, list):
-            continue
-        display_wp = "." if is_root_watch_path(wp) else wp
-        for item in items:
-            sha = str(item.get("sha") or "")
-            if not sha or sha == baseline_sha:
-                continue
-            commit_info = item.get("commit") or {}
-            msg_first = str(commit_info.get("message") or "").splitlines()[0].strip()
-            author_login = (item.get("author") or {}).get("login")
-            author_name = author_login or ((commit_info.get("author") or {}).get("name") or "")
-            if is_noise(msg_first, author_login, noise_pats, bot_authors):
-                continue
-            date_str = str((commit_info.get("committer") or commit_info.get("author") or {}).get("date") or "")[:10]
-            if sha not in commits_by_sha:
-                commits_by_sha[sha] = {
-                    "sha": sha,
-                    "short_sha": sha[:8],
-                    "title": msg_first,
-                    "author": author_name,
-                    "date": date_str,
-                    "url": item.get("html_url") or f"https://github.com/{repo}/commit/{sha}",
-                    "paths": [display_wp],
+        touched_paths: list[str] = watch_paths
+        branch_changed_files: set[str] = set()
+        if baseline_sha:
+            cmp_res = client.get_json(
+                f"/repos/{repo}/compare/{urllib.parse.quote(baseline_sha, safe='')}...{urllib.parse.quote(branch, safe='')}",
+                allow_404=True,
+            )
+            if isinstance(cmp_res, dict):
+                ahead_by = int(cmp_res.get("ahead_by") or 0)
+                status = str(cmp_res.get("status") or "")
+                files = cmp_res.get("files")
+                if status == "identical" or ahead_by == 0:
+                    continue
+                if isinstance(files, list) and ahead_by <= 250 and len(files) < 300:
+                    matched_wp: set[str] = set()
+                    for fobj in files:
+                        fname = str(fobj.get("filename") or "")
+                        hits = path_matches_watch(fname, watch_paths)
+                        if hits:
+                            matched_wp.update(hits)
+                            watch_paths_hit.update(hits)
+                            if fname.endswith(golden_exts):
+                                changed_source_files.add(fname)
+                                branch_changed_files.add(fname)
+                    if not matched_wp:
+                        continue
+                    touched_paths = [wp for wp in watch_paths if wp in matched_wp]
+                branch_deltas[branch] = {
+                    "ahead_by": ahead_by,
+                    "baseline_sha": str(baseline_sha)[:8],
+                    "matched_source_files": len(branch_changed_files),
                 }
-            elif display_wp not in commits_by_sha[sha]["paths"]:
-                commits_by_sha[sha]["paths"].append(display_wp)
 
-    commits = list(commits_by_sha.values())
-    commits.sort(key=lambda c: (c["date"], c["sha"]), reverse=True)
-    return commits
+        since_iso = None
+        if baseline_dt is not None:
+            since_iso = format_iso_utc(baseline_dt + timedelta(seconds=1))
+
+        for wp in touched_paths:
+            query = {
+                "sha": branch,
+                "per_page": "30",
+            }
+            if not is_root_watch_path(wp):
+                query["path"] = wp
+            if since_iso:
+                query["since"] = since_iso
+            qs = urllib.parse.urlencode(query)
+            items = client.get_json(f"/repos/{repo}/commits?{qs}", allow_404=True)
+            if not isinstance(items, list):
+                continue
+            display_wp = "." if is_root_watch_path(wp) else wp
+            for item in items:
+                sha = str(item.get("sha") or "")
+                if not sha or sha == baseline_sha:
+                    continue
+                commit_info = item.get("commit") or {}
+                msg_first = str(commit_info.get("message") or "").splitlines()[0].strip()
+                author_login = (item.get("author") or {}).get("login")
+                author_name = author_login or ((commit_info.get("author") or {}).get("name") or "")
+                if is_noise(msg_first, author_login, noise_pats, bot_authors):
+                    continue
+                date_str = str((commit_info.get("committer") or commit_info.get("author") or {}).get("date") or "")[:10]
+                key = (branch, sha)
+                if key not in commits_by_key:
+                    commits_by_key[key] = {
+                        "sha": sha,
+                        "short_sha": sha[:8],
+                        "branch": branch,
+                        "title": msg_first,
+                        "author": author_name,
+                        "date": date_str,
+                        "url": item.get("html_url") or f"https://github.com/{repo}/commit/{sha}",
+                        "paths": [display_wp],
+                    }
+                elif display_wp not in commits_by_key[key]["paths"]:
+                    commits_by_key[key]["paths"].append(display_wp)
+
+    commits = list(commits_by_key.values())
+    commits.sort(key=lambda c: (c["date"], c["sha"], c.get("branch", "")), reverse=True)
+    drift = {
+        "branch_deltas": branch_deltas,
+        "changed_source_files": sorted(changed_source_files),
+        "watch_paths_hit": sorted(watch_paths_hit),
+    }
+    return commits, drift
 
 
 def has_bug_label(labels: list[dict]) -> list[str]:
@@ -506,16 +641,26 @@ def inspect_repo(
     noise_pats = compile_patterns(default_noise + list(cfg.get("noise_patterns") or []))
     ignore_tag_pats = compile_patterns(default_ignore_tags + list(cfg.get("ignore_tag_patterns") or []))
     keyword_pats = compile_keyword_patterns(list(cfg.get("keywords") or []))
+    source_type = str(cfg.get("source_type") or "github")
 
-    releases = check_releases_and_tags(client, cfg, ignore_tag_pats)
-    commits = check_key_path_commits(client, cfg, noise_pats, bot_authors)
-    issues, prs = check_issues_and_prs(client, cfg, since_dt, noise_pats, keyword_pats, bot_authors)
+    if source_type == "html_tarball":
+        releases = check_html_tarball_releases(client, cfg, ignore_tag_pats)
+        commits: list[dict] = []
+        issues: list[dict] = []
+        prs: list[dict] = []
+        drift = {"branch_deltas": {}, "changed_source_files": [], "watch_paths_hit": []}
+    else:
+        releases = check_releases_and_tags(client, cfg, ignore_tag_pats)
+        commits, drift = check_key_path_commits(client, cfg, noise_pats, bot_authors)
+        issues, prs = check_issues_and_prs(client, cfg, since_dt, noise_pats, keyword_pats, bot_authors)
 
+    drift["tag_delta"] = [f"{s['kind']}:{s['value']}" for s in releases]
     has_updates = bool(releases or commits or issues or prs)
     return {
         "repo": cfg["repo"],
         "track": cfg.get("track", "gribx"),
-        "default_branch": cfg["default_branch"],
+        "source_type": source_type,
+        "default_branch": cfg.get("default_branch", ""),
         "baseline_release": cfg.get("baseline_release"),
         "baseline_tag": cfg.get("baseline_tag"),
         "baseline_sha": cfg.get("baseline_sha"),
@@ -524,6 +669,7 @@ def inspect_repo(
         "commits": commits,
         "issues": issues,
         "prs": prs,
+        "source_drift": drift,
         "has_updates": has_updates,
     }
 
@@ -533,18 +679,64 @@ def compute_digest(results: list[dict]) -> str:
     for res in sorted(results, key=lambda r: r["repo"]):
         if not res["has_updates"]:
             continue
+        drift = res.get("source_drift") or {}
         canonical.append(
             {
                 "repo": res["repo"],
                 "track": res["track"],
                 "releases": sorted(s["id"] for s in res["releases"]),
-                "commits": sorted(c["sha"] for c in res["commits"]),
+                "commits": sorted(f"{c.get('branch', '')}:{c['sha']}" for c in res["commits"]),
+                "changed_source_files": list(drift.get("changed_source_files") or []),
                 "issues": sorted(i["number"] for i in res["issues"]),
                 "prs": sorted(f"{p['number']}:{p['state']}" for p in res["prs"]),
             }
         )
     raw = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def render_source_drift_digest(track_active: list[dict]) -> list[str]:
+    rows: list[str] = []
+    for res in track_active:
+        drift = res.get("source_drift") or {}
+        releases = res.get("releases") or []
+        changed_files: list[str] = list(drift.get("changed_source_files") or [])
+        branch_deltas: dict = dict(drift.get("branch_deltas") or {})
+        if not releases and not changed_files and not branch_deltas:
+            continue
+
+        ref_parts = [f"{s['kind']} `{s['value']}`" for s in releases[:3]]
+        for bname, info in sorted(branch_deltas.items()):
+            ahead = info.get("ahead_by", 0)
+            ref_parts.append(f"`{bname}` (+{ahead} commits)")
+        ref_summary = "; ".join(ref_parts) if ref_parts else "—"
+
+        if changed_files:
+            preview = ", ".join(f"`{f}`" for f in changed_files[:4])
+            if len(changed_files) > 4:
+                preview += f" (+{len(changed_files) - 4} more)"
+        elif drift.get("watch_paths_hit"):
+            preview = ", ".join(f"`{p}`" for p in drift["watch_paths_hit"][:3])
+        else:
+            preview = "Upstream release/tag bump"
+
+        action = (
+            "Regenerate Golden Reference fixtures if constants or formulas changed"
+            if changed_files
+            else "Review release notes / changelog for downstream parity"
+        )
+        rows.append(f"| `{res['repo']}` | {ref_summary} | {preview} | {action} |")
+
+    if not rows:
+        return []
+    return [
+        "#### Source-Drift Digest (Downstream Golden Fixtures)",
+        "",
+        "| Repository | Ref / Tag Delta | Affected Watch Paths & Source Files | Golden Action |",
+        "|---|---|---|---|",
+        *rows,
+        "",
+    ]
 
 
 def render_repo_block(res: dict, track_badge: str) -> list[str]:
@@ -561,12 +753,15 @@ def render_repo_block(res: dict, track_badge: str) -> list[str]:
 
     if res["commits"]:
         total_c = len(res["commits"])
-        lines.append(f"- **Key-Path Commits (`{res['default_branch']}`, {total_c})**:")
+        branches = sorted({str(c.get("branch") or res["default_branch"]) for c in res["commits"]})
+        br_label = ", ".join(f"`{b}`" for b in branches)
+        lines.append(f"- **Key-Path Commits ({br_label}, {total_c})**:")
         for c in res["commits"][:MAX_DISPLAY_ITEMS]:
             paths = ", ".join(f"`{p}`" for p in c["paths"][:2])
             if len(c["paths"]) > 2:
                 paths += f" +{len(c['paths']) - 2}"
-            lines.append(f"  - [`{c['short_sha']}`]({c['url']}) {c['title']} ({c['date']}, {paths})")
+            br_prefix = f"[{c['branch']}] " if c.get("branch") and len(branches) > 1 else ""
+            lines.append(f"  - [`{c['short_sha']}`]({c['url']}) {br_prefix}{c['title']} ({c['date']}, {paths})")
         if total_c > MAX_DISPLAY_ITEMS:
             lines.append(f"  - *... and {total_c - MAX_DISPLAY_ITEMS} more key-path commits*")
 
@@ -633,6 +828,8 @@ def render_report(
         lines.append("")
         for res in track_active:
             lines.extend(render_repo_block(res, track_meta.get("badge", f"[{track_id}]")))
+        if track_id == "downstream-postproc":
+            lines.extend(render_source_drift_digest(track_active))
 
     if quiet:
         quiet_str = ", ".join(
