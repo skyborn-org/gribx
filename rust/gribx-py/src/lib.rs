@@ -11810,42 +11810,30 @@ fn repack_grib_file_py<'py>(
             }),
             PyProgressArg::Callback(_) => Some(ProgressTarget::Callback(&mut cb_fn)),
         };
-        if !sets.is_empty() {
-            let cfg = FilterConfig {
-                where_clauses: Vec::new(),
-                set_keys: sets,
-                output_template: Some(output_path.to_string_lossy().into_owned()),
-                packing,
-                bits_per_value,
-                decimal_scale_factor,
-                atomic,
-                workers,
-                append: false,
-                compression: compression_owned,
-                compression_level,
-            };
-            filter_grib_files_with_progress(
+        let cfg = RepackConfig {
+            packing: packing.unwrap_or_else(|| "grid_ccsds".to_string()),
+            bits_per_value,
+            decimal_scale_factor,
+            atomic,
+            workers,
+            wavefront_bytes: 0,
+            compression: compression_owned,
+            compression_level,
+        };
+        if sets.is_empty() {
+            repack_grib_files_with_progress(
                 std::slice::from_ref(&input_path),
-                None,
+                &output_path,
                 &cfg,
                 reg,
                 target,
             )
         } else {
-            let cfg = RepackConfig {
-                packing: packing.unwrap_or_else(|| "grid_ccsds".to_string()),
-                bits_per_value,
-                decimal_scale_factor,
-                atomic,
-                workers,
-                wavefront_bytes: 0,
-                compression: compression_owned,
-                compression_level,
-            };
-            repack_grib_files_with_progress(
+            gribx_core::filter::repack_grib_files_with_sets_and_progress(
                 std::slice::from_ref(&input_path),
                 &output_path,
                 &cfg,
+                &sets,
                 reg,
                 target,
             )

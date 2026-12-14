@@ -184,11 +184,42 @@ pub fn expand_levtype_abbrev(val: &str) -> Option<&'static str> {
     }
 }
 
+/// Returns `true` if `base_key` supports MARS `/`-delimited lists and `/to/`..`/by/` ranges.
+#[inline]
+pub fn is_mars_list_key(base_key: &str) -> bool {
+    is_mars_date_key(base_key)
+        || is_mars_numeric_key(base_key)
+        || matches!(
+            base_key,
+            "param"
+                | "shortName"
+                | "time"
+                | "stepRange"
+                | "levtype"
+                | "typeOfLevel"
+                | "class"
+                | "marsClass"
+                | "type"
+                | "marsType"
+                | "dataType"
+                | "stream"
+                | "marsStream"
+                | "domain"
+                | "marsDomain"
+                | "expver"
+                | "experimentVersionNumber"
+                | "centre"
+                | "gridType"
+                | "packingType"
+                | "stepType"
+        )
+}
+
 /// Parse one string query value (including MARS `/to/`..`/by/` ranges, `/`-lists,
 /// calendar-aware dates, and `param`/`levtype` coercion) into [`FilterScalarValue`] choices.
 pub fn parse_mars_value(raw_key: &str, raw_val: &str) -> Result<Vec<FilterScalarValue>, String> {
     let (base_key, cast) = split_key_cast(raw_key);
-    if raw_val.contains('/') {
+    if raw_val.contains('/') && is_mars_list_key(base_key) {
         let parts: Vec<&str> = raw_val.split('/').map(str::trim).collect();
         if parts.iter().any(|p| p.is_empty()) {
             return Err(format!(
@@ -378,19 +409,17 @@ fn eq_int_float(i: i64, f: f64) -> bool {
 
 #[inline]
 fn days_in_range(days: i64, start_days: i64, end_days: i64, step_days: i64) -> bool {
-    if step_days > 0 {
-        days >= start_days && days <= end_days && (days - start_days) % step_days == 0
-    } else {
-        days <= start_days && days >= end_days && (start_days - days) % (-step_days) == 0
-    }
+    int_in_range(days, start_days, end_days, step_days)
 }
 
 #[inline]
 fn int_in_range(v: i64, start: i64, end: i64, step: i64) -> bool {
     if step > 0 {
-        v >= start && v <= end && (v - start) % step == 0
+        v >= start && v <= end && v.abs_diff(start) % step.unsigned_abs() == 0
+    } else if step < 0 {
+        v <= start && v >= end && start.abs_diff(v) % step.unsigned_abs() == 0
     } else {
-        v <= start && v >= end && (start - v) % (-step) == 0
+        false
     }
 }
 
@@ -553,5 +582,44 @@ mod tests {
         assert!(prm
             .iter()
             .any(|c| match_scalar_parts(Some(131), None, None, c)));
+    }
+
+    #[test]
+    fn non_mars_keys_preserve_literal_slashes_and_extreme_ranges_do_not_overflow() {
+        assert_eq!(
+            parse_mars_value("gridDefinitionDescription", "Latitude/longitude").unwrap(),
+            vec![FilterScalarValue::Str("Latitude/longitude".to_string())]
+        );
+        assert_eq!(
+            parse_mars_value("units", "m/s").unwrap(),
+            vec![FilterScalarValue::Str("m/s".to_string())]
+        );
+        assert_eq!(
+            parse_mars_value("centreDescription", "/leading//trailing/").unwrap(),
+            vec![FilterScalarValue::Str("/leading//trailing/".to_string())]
+        );
+
+        let extreme_step = FilterScalarValue::IntRange {
+            start: i64::MAX,
+            end: i64::MIN,
+            step: i64::MIN,
+        };
+        assert!(match_scalar_parts(
+            Some(i64::MAX),
+            None,
+            None,
+            &extreme_step
+        ));
+        assert!(!match_scalar_parts(Some(0), None, None, &extreme_step));
+
+        let full_span = FilterScalarValue::IntRange {
+            start: i64::MIN,
+            end: i64::MAX,
+            step: i64::MAX,
+        };
+        assert!(match_scalar_parts(Some(i64::MIN), None, None, &full_span));
+        assert!(match_scalar_parts(Some(-1), None, None, &full_span));
+        assert!(!match_scalar_parts(Some(0), None, None, &full_span));
+        assert!(days_in_range(i64::MAX, i64::MAX, i64::MIN, i64::MIN));
     }
 }

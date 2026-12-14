@@ -16,12 +16,17 @@ use std::path::{Path, PathBuf};
 use gribx_registry::time::{
     add_seconds_to_datetime, compute_validity_datetime, grib2_unit_to_seconds,
 };
-use gribx_registry::{type_of_level_to_grib2_surface, Registry, StepValue};
+use gribx_registry::{
+    resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface, Grib1Fields, Grib2Fields,
+    Registry, StepValue,
+};
 use md5::{Digest, Md5};
 use rayon::prelude::*;
 use thiserror::Error;
 
-use crate::bitstream::{signed4, u16_be, u24_be, u32_be, u64_be, OutputSlice};
+use crate::bitstream::{
+    signed1_opt, signed4, u16_be, u24_be, u32_be, u32_opt, u64_be, OutputSlice,
+};
 use crate::decode::{decode_submessage, DecodeOptions};
 use crate::encode::{
     append_spectral_complex_sections_5_6_7, append_spectral_ieee_sections_5_6_7,
@@ -1017,6 +1022,50 @@ fn scan_one_grib2_seek(
 }
 
 #[inline]
+fn is_grib1_split_level(indicator_of_type_of_level: u8) -> bool {
+    matches!(
+        indicator_of_type_of_level,
+        101 | 104 | 106 | 108 | 110 | 112 | 114 | 116 | 120 | 121 | 128 | 141
+    )
+}
+
+#[inline]
+fn compute_grib2_surface_level(
+    surf_type: u8,
+    scale_factor: Option<i64>,
+    scaled_value: Option<i64>,
+    production_status: i64,
+) -> Option<f64> {
+    if surf_type == 255 {
+        return None;
+    }
+    let val = scaled_value?;
+    let mut v = val as f64;
+    let mut eff_sf = scale_factor;
+    if let Some(mut sf) = eff_sf {
+        if surf_type == 109 {
+            let is_tigge = production_status == 4 || production_status == 5;
+            sf -= if is_tigge { 6 } else { 9 };
+        }
+        while sf < 0 && v != 0.0 {
+            v *= 10.0;
+            sf += 1;
+        }
+        while sf > 0 && v != 0.0 {
+            v /= 10.0;
+            sf -= 1;
+        }
+        eff_sf = Some(sf);
+    }
+    if surf_type == 100 {
+        let x = (v / 100.0) as i64;
+        if !(eff_sf == Some(0) && x == 0) {
+            v = x as f64;
+        }
+    }
+    Some(v)
+}
+
 fn build_grib1_filter_keys(
     data: &[u8],
     sub: &SubmessageRef,
@@ -1031,11 +1080,7 @@ fn build_grib1_filter_keys(
     let param_cat = s1[3];
     let param_num = s1[8];
     let indicator_of_type_of_level = s1[9];
-    let is_split_level = matches!(
-        indicator_of_type_of_level,
-        101 | 104 | 106 | 108 | 110 | 112 | 114 | 116 | 120 | 121 | 128 | 141
-    );
-    let (top_level, bottom_level) = if is_split_level {
+    let (top_level, bottom_level) = if is_grib1_split_level(indicator_of_type_of_level) {
         (
             (s1[10] != 0xff).then_some(s1[10] as i64),
             (s1[11] != 0xff).then_some(s1[11] as i64),
@@ -1076,8 +1121,19 @@ fn build_grib2_filter_keys(
     } else {
         0
     };
+    let ps = if s1.len() >= 20 { s1[19] as i64 } else { 0 };
     let param_cat = if s4.len() >= 10 { s4[9] } else { 0 };
     let param_num = if s4.len() >= 11 { s4[10] } else { 0 };
+    let bottom_level = compute_grib2_pdt_layout(s4)
+        .ok()
+        .and_then(|layout| layout.surf_pos)
+        .filter(|&pos| pos + 12 <= s4.len())
+        .and_then(|pos| {
+            let t2 = s4[pos + 6];
+            let sf2 = signed1_opt(s4[pos + 7]);
+            let sv2 = u32_opt(&s4[pos + 8..pos + 12]);
+            compute_grib2_surface_level(t2, sf2, sv2, ps).map(|v| v.round() as i64)
+        });
 
     build_filter_keys(
         &meta,
@@ -1086,7 +1142,7 @@ fn build_grib2_filter_keys(
         param_num,
         centre_code,
         Some(meta.resolved.level.round() as i64),
-        None,
+        bottom_level,
         sub.md5_grid_section,
         interner,
     )
@@ -1115,13 +1171,10 @@ fn build_filter_keys(
         StepValue::Text(s) => StepKey::Text(interner.intern(s)),
         StepValue::Unavailable => StepKey::Unavailable,
     };
-    let step_str_id = match (&r.start_step, &r.end_step) {
-        (StepValue::Int(s), StepValue::Int(e)) if s == e => interner.intern(&s.to_string()),
-        (StepValue::Int(s), StepValue::Int(e)) => interner.intern(&format!("{s}-{e}")),
-        (_, StepValue::Int(e)) => interner.intern(&e.to_string()),
-        (_, StepValue::Text(t)) => interner.intern(t),
-        _ => interner.intern("0"),
-    };
+    let step_str_id = interner.intern(&crate::header::format_step_range(
+        &r.start_step,
+        &r.end_step,
+    ));
 
     FilterKeys {
         edition: r.edition,
@@ -2418,7 +2471,9 @@ fn lower_mars_cmp(
 ) -> Result<Expr, FilterError> {
     if matches!(op, CmpOp::Eq | CmpOp::Ne) {
         if let Literal::Str(ref s) = val {
-            if s.contains('/') || matches!(key.as_str(), "levtype" | "param" | "date" | "levelist")
+            let (base_key, _) = crate::mars::split_key_cast(&key);
+            if (s.contains('/') && crate::mars::is_mars_list_key(base_key))
+                || matches!(base_key, "levtype" | "param" | "date" | "levelist")
             {
                 let choices = crate::mars::parse_mars_value(&key, s)
                     .map_err(|msg| FilterError::RuleParse { line, col, msg })?;
@@ -2939,8 +2994,13 @@ fn literal_to_switch_val(
         SwitchColKind::CentreSym => match lit {
             Literal::Str(s) => Some(SwitchVal::Sym(interner.intern(s))),
             Literal::Int(code) => {
-                let (abbrev, _) = reg.centre(2, *code);
-                Some(SwitchVal::Sym(interner.intern(abbrev)))
+                let (abbrev2, _) = reg.centre(2, *code);
+                let (abbrev1, _) = reg.centre(1, *code);
+                if abbrev2 == "unknown" || abbrev1 == "unknown" || abbrev2 != abbrev1 {
+                    None
+                } else {
+                    Some(SwitchVal::Sym(interner.intern(abbrev2)))
+                }
             }
             _ => None,
         },
@@ -3617,9 +3677,17 @@ enum MutationOp {
     SetDiscipline(u8),
     SetParameterCategory(u8),
     SetParameterNumber(u8),
-    SetShortName(String),
-    SetParamId(i64),
+    SetShortName {
+        short_name: String,
+        type_of_level: Option<String>,
+    },
+    SetParamId {
+        param_id: i64,
+        type_of_level: Option<String>,
+    },
     SetLevel(f64),
+    SetTopLevel(f64),
+    SetBottomLevel(f64),
     SetTypeOfLevel(String),
     SetForecastTime(i64),
     SetNumber(u8),
@@ -3674,30 +3742,278 @@ struct EvalExecState<'a> {
     is_multifield: bool,
 }
 
+fn parse_step_key_for_validity(step: &StepKey, interner: &KeyInterner) -> Option<(i64, i64)> {
+    match step {
+        StepKey::Int(v) => Some((*v, 1)),
+        StepKey::Text(id) => {
+            let s = interner.resolve(*id).trim();
+            let split = s
+                .find(|c: char| !c.is_ascii_digit() && c != '-')
+                .unwrap_or(s.len());
+            let num: i64 = s[..split].parse().ok()?;
+            let unit = match &s[split..] {
+                "" | "h" => 1,
+                "m" => 0,
+                "s" => 13,
+                "D" => 2,
+                "M" => 3,
+                "Y" => 4,
+                "10Y" => 5,
+                "30Y" => 6,
+                "C" => 7,
+                "3h" => 10,
+                "6h" => 11,
+                "12h" => 12,
+                "15m" => 14,
+                "30m" => 15,
+                _ => return None,
+            };
+            Some((num, unit))
+        }
+        StepKey::Unavailable => None,
+    }
+}
+
+fn lookup_grib1_type_of_level(
+    reg: &Registry,
+    centre: i64,
+    sub_centre: i64,
+    tol: &str,
+) -> Option<u8> {
+    const COMMON_CODES: [u8; 25] = [
+        1, 100, 102, 105, 109, 111, 112, 200, 101, 103, 104, 106, 107, 108, 110, 113, 114, 115,
+        116, 117, 119, 120, 121, 125, 128,
+    ];
+    let mut f = Grib1Fields {
+        centre,
+        sub_centre,
+        table2_version: 128,
+        indicator_of_parameter: 130,
+        ..Default::default()
+    };
+    for &code in &COMMON_CODES {
+        f.indicator_of_type_of_level = code as i64;
+        if resolve_grib1(reg, &f).type_of_level == tol {
+            return Some(code);
+        }
+    }
+    for code in 0u8..=255 {
+        if COMMON_CODES.contains(&code) {
+            continue;
+        }
+        f.indicator_of_type_of_level = code as i64;
+        if resolve_grib1(reg, &f).type_of_level == tol {
+            return Some(code);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_grib1_param(
+    reg: &Registry,
+    centre: i64,
+    sub_centre: i64,
+    cur_tv: u8,
+    level_type: u8,
+    level: Option<i64>,
+    target_sn: Option<&str>,
+    target_pid: Option<i64>,
+) -> Option<(u8, u8, i64, String)> {
+    let mut candidate_tvs: Vec<u8> = Vec::with_capacity(6);
+    if cur_tv > 0 {
+        candidate_tvs.push(cur_tv);
+    }
+    let defaults: &[u8] = if centre == 98 || sub_centre == 98 {
+        &[128, 2, 3, 129, 140]
+    } else {
+        &[2, 3, 128]
+    };
+    for &tv in defaults {
+        if !candidate_tvs.contains(&tv) {
+            candidate_tvs.push(tv);
+        }
+    }
+    let mut f = Grib1Fields {
+        centre,
+        sub_centre,
+        indicator_of_type_of_level: level_type as i64,
+        level,
+        ..Default::default()
+    };
+    for tv in candidate_tvs {
+        f.table2_version = tv as i64;
+        for iop in 1u8..=254 {
+            f.indicator_of_parameter = iop as i64;
+            let r = resolve_grib1(reg, &f);
+            let sn_match =
+                target_sn.is_some_and(|s| r.short_name == s && r.short_name != "unknown");
+            let pid_match = target_pid.is_some_and(|p| r.param_id == p && r.param_id != 0);
+            if sn_match || pid_match {
+                return Some((tv, iop, r.param_id, r.short_name));
+            }
+        }
+    }
+    None
+}
+
 impl<'a> EvalExecState<'a> {
-    fn set_param_by_short_name(&mut self, sn: String) {
+    fn set_param_by_short_name(&mut self, sn: String) -> Result<(), FilterError> {
+        let edition = self.keys.edition;
+        let centre = self.keys.centre_code;
+        let sub_centre = self.keys.sub_centre;
+        let cur_tv = self.keys.parameter_category;
+        let level_round = self.keys.level.round() as i64;
+        let tol = self.interner.resolve(self.keys.type_of_level).to_string();
+        let tol_opt = (!tol.is_empty() && tol != "unknown").then_some(tol.clone());
+
+        if edition == 1 {
+            let level_type =
+                lookup_grib1_type_of_level(self.reg, centre, sub_centre, &tol).unwrap_or(100);
+            let (tv, iop, pid, _) = lookup_grib1_param(
+                self.reg,
+                centre,
+                sub_centre,
+                cur_tv,
+                level_type,
+                Some(level_round),
+                Some(&sn),
+                None,
+            )
+            .ok_or_else(|| FilterError::Unsupported {
+                msg: format!(
+                    "cannot map GRIB1 shortName '{sn}' for centre={centre} table2Version={cur_tv}"
+                ),
+            })?;
+            let k_mut = self.keys.to_mut();
+            k_mut.parameter_category = tv;
+            k_mut.parameter_number = iop;
+            if pid != 0 {
+                k_mut.param_id = pid;
+            }
+            k_mut.short_name = self.interner.intern(&sn);
+            k_mut.cf_var_name = k_mut.short_name;
+            self.mutations.push(MutationOp::SetShortName {
+                short_name: sn,
+                type_of_level: tol_opt,
+            });
+            return Ok(());
+        }
+
         let k_mut = self.keys.to_mut();
-        let tol = self.interner.resolve(k_mut.type_of_level).to_string();
-        if let Some(spec) = self.reg.lookup_grib2_param(Some(&sn), None, Some(&tol)) {
+        if let Some(spec) = self
+            .reg
+            .lookup_grib2_param(Some(&sn), None, tol_opt.as_deref())
+        {
             k_mut.discipline = spec.discipline;
             k_mut.parameter_category = spec.parameter_category;
             k_mut.parameter_number = spec.parameter_number;
+            let surf_opt = tol_opt.as_deref().and_then(type_of_level_to_grib2_surface);
+            let f = Grib2Fields {
+                discipline: spec.discipline as i64,
+                parameter_category: spec.parameter_category as i64,
+                parameter_number: spec.parameter_number as i64,
+                centre,
+                sub_centre,
+                type_of_first_fixed_surface: surf_opt.map(|(s, _)| s as i64),
+                scale_factor_of_first_fixed_surface: Some(0),
+                scaled_value_of_first_fixed_surface: surf_opt
+                    .map(|(_, mult)| (k_mut.level * mult).round() as i64),
+                type_of_second_fixed_surface: Some(255),
+                tables_version: 35,
+                ..Default::default()
+            };
+            let resolved = resolve_grib2(self.reg, &f);
+            if resolved.param_id != 0 {
+                k_mut.param_id = resolved.param_id;
+            }
         }
         k_mut.short_name = self.interner.intern(&sn);
         k_mut.cf_var_name = k_mut.short_name;
-        self.mutations.push(MutationOp::SetShortName(sn));
+        self.mutations.push(MutationOp::SetShortName {
+            short_name: sn,
+            type_of_level: tol_opt,
+        });
+        Ok(())
     }
 
-    fn set_param_by_id(&mut self, pid: i64) {
+    fn set_param_by_id(&mut self, pid: i64) -> Result<(), FilterError> {
+        let edition = self.keys.edition;
+        let centre = self.keys.centre_code;
+        let sub_centre = self.keys.sub_centre;
+        let cur_tv = self.keys.parameter_category;
+        let level_round = self.keys.level.round() as i64;
+        let tol = self.interner.resolve(self.keys.type_of_level).to_string();
+        let tol_opt = (!tol.is_empty() && tol != "unknown").then_some(tol.clone());
+
+        if edition == 1 {
+            let level_type =
+                lookup_grib1_type_of_level(self.reg, centre, sub_centre, &tol).unwrap_or(100);
+            let (tv, iop, _, resolved_sn) = lookup_grib1_param(
+                self.reg,
+                centre,
+                sub_centre,
+                cur_tv,
+                level_type,
+                Some(level_round),
+                None,
+                Some(pid),
+            )
+            .ok_or_else(|| FilterError::Unsupported {
+                msg: format!(
+                    "cannot map GRIB1 paramId {pid} for centre={centre} table2Version={cur_tv}"
+                ),
+            })?;
+            let k_mut = self.keys.to_mut();
+            k_mut.parameter_category = tv;
+            k_mut.parameter_number = iop;
+            k_mut.param_id = pid;
+            if resolved_sn != "unknown" {
+                k_mut.short_name = self.interner.intern(&resolved_sn);
+                k_mut.cf_var_name = k_mut.short_name;
+            }
+            self.mutations.push(MutationOp::SetParamId {
+                param_id: pid,
+                type_of_level: tol_opt,
+            });
+            return Ok(());
+        }
+
         let k_mut = self.keys.to_mut();
-        let tol = self.interner.resolve(k_mut.type_of_level).to_string();
-        if let Some(spec) = self.reg.lookup_grib2_param(None, Some(pid), Some(&tol)) {
+        if let Some(spec) = self
+            .reg
+            .lookup_grib2_param(None, Some(pid), tol_opt.as_deref())
+        {
             k_mut.discipline = spec.discipline;
             k_mut.parameter_category = spec.parameter_category;
             k_mut.parameter_number = spec.parameter_number;
+            let surf_opt = tol_opt.as_deref().and_then(type_of_level_to_grib2_surface);
+            let f = Grib2Fields {
+                discipline: spec.discipline as i64,
+                parameter_category: spec.parameter_category as i64,
+                parameter_number: spec.parameter_number as i64,
+                centre,
+                sub_centre,
+                type_of_first_fixed_surface: surf_opt.map(|(s, _)| s as i64),
+                scale_factor_of_first_fixed_surface: Some(0),
+                scaled_value_of_first_fixed_surface: surf_opt
+                    .map(|(_, mult)| (k_mut.level * mult).round() as i64),
+                type_of_second_fixed_surface: Some(255),
+                tables_version: 35,
+                ..Default::default()
+            };
+            let resolved = resolve_grib2(self.reg, &f);
+            if resolved.short_name != "unknown" {
+                k_mut.short_name = self.interner.intern(&resolved.short_name);
+                k_mut.cf_var_name = k_mut.short_name;
+            }
         }
         k_mut.param_id = pid;
-        self.mutations.push(MutationOp::SetParamId(pid));
+        self.mutations.push(MutationOp::SetParamId {
+            param_id: pid,
+            type_of_level: tol_opt,
+        });
+        Ok(())
     }
 
     fn apply_set(&mut self, key: &str, value: &SetValue) -> Result<(), FilterError> {
@@ -3761,8 +4077,10 @@ impl<'a> EvalExecState<'a> {
                     msg: format!("invalid dataDate value in set: {lit:?}"),
                 })?;
                 k_mut.data_date = d;
-                if let Some(step_h) = k_mut.end_step.as_i64() {
-                    let (vd, vt) = compute_validity_datetime(d, k_mut.data_time, step_h, 1);
+                if let Some((step_v, step_u)) =
+                    parse_step_key_for_validity(&k_mut.end_step, self.interner)
+                {
+                    let (vd, vt) = compute_validity_datetime(d, k_mut.data_time, step_v, step_u);
                     k_mut.validity_date = vd;
                     k_mut.validity_time = vt;
                 }
@@ -3773,8 +4091,10 @@ impl<'a> EvalExecState<'a> {
                     msg: format!("invalid dataTime value in set: {lit:?}"),
                 })?;
                 k_mut.data_time = t;
-                if let Some(step_h) = k_mut.end_step.as_i64() {
-                    let (vd, vt) = compute_validity_datetime(k_mut.data_date, t, step_h, 1);
+                if let Some((step_v, step_u)) =
+                    parse_step_key_for_validity(&k_mut.end_step, self.interner)
+                {
+                    let (vd, vt) = compute_validity_datetime(k_mut.data_date, t, step_v, step_u);
                     k_mut.validity_date = vd;
                     k_mut.validity_time = vt;
                 }
@@ -3804,6 +4124,11 @@ impl<'a> EvalExecState<'a> {
                 self.mutations.push(MutationOp::SetSubCentre(sc));
             }
             Some(ResolvedKeyId::Discipline) => {
+                if k_mut.edition == 1 {
+                    return Err(FilterError::Unsupported {
+                        msg: "GRIB1 does not support `set discipline`".to_string(),
+                    });
+                }
                 let d = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
                     msg: format!("invalid discipline value in set: {lit:?}"),
                 })?;
@@ -3811,6 +4136,11 @@ impl<'a> EvalExecState<'a> {
                 self.mutations.push(MutationOp::SetDiscipline(d as u8));
             }
             Some(ResolvedKeyId::ParameterCategory) => {
+                if k_mut.edition == 1 {
+                    return Err(FilterError::Unsupported {
+                        msg: "GRIB1 does not support `set parameterCategory`".to_string(),
+                    });
+                }
                 let c = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
                     msg: format!("invalid parameterCategory value in set: {lit:?}"),
                 })?;
@@ -3827,7 +4157,7 @@ impl<'a> EvalExecState<'a> {
             }
             Some(ResolvedKeyId::ShortName) => {
                 let sn = lit_to_str(&lit);
-                self.set_param_by_short_name(sn);
+                self.set_param_by_short_name(sn)?;
             }
             Some(ResolvedKeyId::Param) => {
                 let numeric_pid = match &lit {
@@ -3840,28 +4170,82 @@ impl<'a> EvalExecState<'a> {
                     _ => None,
                 };
                 if let Some(pid) = numeric_pid {
-                    self.set_param_by_id(pid);
+                    self.set_param_by_id(pid)?;
                 } else {
                     let sn = lit_to_str(&lit);
-                    self.set_param_by_short_name(sn);
+                    self.set_param_by_short_name(sn)?;
                 }
             }
             Some(ResolvedKeyId::ParamId) => {
                 let pid = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
                     msg: format!("invalid paramId value in set: {lit:?}"),
                 })?;
-                self.set_param_by_id(pid);
+                self.set_param_by_id(pid)?;
             }
             Some(ResolvedKeyId::Level) => {
                 let lvl = lit_to_f64(&lit).ok_or_else(|| FilterError::InvalidConfig {
                     msg: format!("invalid level value in set: {lit:?}"),
                 })?;
+                if k_mut.edition == 1
+                    && (!lvl.is_finite() || lvl.round() < 0.0 || lvl.round() > 65534.0)
+                {
+                    return Err(FilterError::InvalidConfig {
+                        msg: format!("GRIB1 level {lvl} out of range 0..=65534"),
+                    });
+                }
                 k_mut.level = lvl;
                 k_mut.top_level = Some(lvl.round() as i64);
                 self.mutations.push(MutationOp::SetLevel(lvl));
             }
+            Some(ResolvedKeyId::TopLevel) => {
+                let lvl = lit_to_f64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid topLevel value in set: {lit:?}"),
+                })?;
+                if k_mut.edition == 1
+                    && (!lvl.is_finite() || lvl.round() < 0.0 || lvl.round() > 65534.0)
+                {
+                    return Err(FilterError::InvalidConfig {
+                        msg: format!("GRIB1 topLevel {lvl} out of range 0..=65534"),
+                    });
+                }
+                k_mut.level = lvl;
+                k_mut.top_level = Some(lvl.round() as i64);
+                self.mutations.push(MutationOp::SetTopLevel(lvl));
+            }
+            Some(ResolvedKeyId::BottomLevel) => {
+                let lvl = lit_to_f64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid bottomLevel value in set: {lit:?}"),
+                })?;
+                if k_mut.edition == 2 && k_mut.bottom_level.is_none() {
+                    return Err(FilterError::Unsupported {
+                        msg: "GRIB2 message has no second fixed surface (typeOfSecondFixedSurface == 255)".to_string(),
+                    });
+                }
+                if k_mut.edition == 1
+                    && (!lvl.is_finite() || lvl.round() < 0.0 || lvl.round() > 65534.0)
+                {
+                    return Err(FilterError::InvalidConfig {
+                        msg: format!("GRIB1 bottomLevel {lvl} out of range 0..=65534"),
+                    });
+                }
+                k_mut.bottom_level = Some(lvl.round() as i64);
+                self.mutations.push(MutationOp::SetBottomLevel(lvl));
+            }
             Some(ResolvedKeyId::TypeOfLevel) => {
                 let tol = lit_to_str(&lit);
+                if k_mut.edition == 1
+                    && lookup_grib1_type_of_level(
+                        self.reg,
+                        k_mut.centre_code,
+                        k_mut.sub_centre,
+                        &tol,
+                    )
+                    .is_none()
+                {
+                    return Err(FilterError::Unsupported {
+                        msg: format!("unsupported GRIB1 typeOfLevel '{tol}'"),
+                    });
+                }
                 k_mut.type_of_level = self.interner.intern(&tol);
                 self.mutations.push(MutationOp::SetTypeOfLevel(tol));
             }
@@ -3869,6 +4253,11 @@ impl<'a> EvalExecState<'a> {
                 let st = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
                     msg: format!("invalid step value in set: {lit:?}"),
                 })?;
+                if k_mut.edition == 1 && !(0..=65535).contains(&st) {
+                    return Err(FilterError::InvalidConfig {
+                        msg: format!("GRIB1 step {st} out of u16 range 0..=65535"),
+                    });
+                }
                 k_mut.start_step = StepKey::Int(st);
                 k_mut.end_step = StepKey::Int(st);
                 k_mut.step_str = self.interner.intern(&st.to_string());
@@ -3878,6 +4267,12 @@ impl<'a> EvalExecState<'a> {
                 self.mutations.push(MutationOp::SetForecastTime(st));
             }
             Some(ResolvedKeyId::Number) => {
+                if k_mut.edition == 1 && k_mut.number.is_none() {
+                    return Err(FilterError::Unsupported {
+                        msg: "GRIB1 message has no ensemble perturbationNumber local definition field"
+                            .to_string(),
+                    });
+                }
                 let num = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
                     msg: format!("invalid number value in set: {lit:?}"),
                 })?;
@@ -3888,6 +4283,12 @@ impl<'a> EvalExecState<'a> {
                 self.mutations.push(MutationOp::SetNumber(num_u8));
             }
             Some(ResolvedKeyId::TotalNumber) => {
+                if k_mut.edition == 1 && k_mut.total_number.is_none() {
+                    return Err(FilterError::Unsupported {
+                        msg: "GRIB1 message has no ensemble totalNumber local definition field"
+                            .to_string(),
+                    });
+                }
                 let tot = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
                     msg: format!("invalid totalNumber value in set: {lit:?}"),
                 })?;
@@ -4459,6 +4860,18 @@ pub fn repack_grib_files_with_progress(
     reg: &Registry,
     progress: Option<ProgressTarget<'_>>,
 ) -> Result<FilterReport, FilterError> {
+    repack_grib_files_with_sets_and_progress(inputs, output, config, &[], reg, progress)
+}
+
+/// Repack one or more GRIB files into literal `output` while applying `set_keys` mutations.
+pub fn repack_grib_files_with_sets_and_progress(
+    inputs: &[PathBuf],
+    output: &Path,
+    config: &RepackConfig,
+    set_keys: &[(String, FilterValue)],
+    reg: &Registry,
+    progress: Option<ProgressTarget<'_>>,
+) -> Result<FilterReport, FilterError> {
     if inputs.is_empty() {
         return Err(FilterError::InvalidConfig {
             msg: "at least one input GRIB path is required".to_string(),
@@ -4484,25 +4897,80 @@ pub fn repack_grib_files_with_progress(
         });
     }
 
-    let scan = scan_files_filter_headers(inputs, reg, false, false, config.workers)?;
+    let mut scan = scan_files_filter_headers(inputs, reg, false, false, config.workers)?;
     let total_messages = scan.messages.len();
-    let jobs: Vec<MessageWriteJob> = scan
-        .messages
-        .iter()
-        .map(|m| MessageWriteJob {
-            src_file_idx: m.src_file_idx,
-            msg_offset: m.msg_offset,
-            msg_len: m.msg_len,
-            sub_index: m.sub_index,
-            is_multifield: m.is_multifield,
-            number_of_points: m.keys.number_of_points,
-            mutations: Vec::new(),
-            packing_override: Some(config.packing.clone()),
-            bpv_override: config.bits_per_value,
-            dec_scale_override: config.decimal_scale_factor,
+    let jobs: Vec<MessageWriteJob> = if set_keys.is_empty() {
+        scan.messages
+            .iter()
+            .map(|m| MessageWriteJob {
+                src_file_idx: m.src_file_idx,
+                msg_offset: m.msg_offset,
+                msg_len: m.msg_len,
+                sub_index: m.sub_index,
+                is_multifield: m.is_multifield,
+                number_of_points: m.keys.number_of_points,
+                mutations: Vec::new(),
+                packing_override: Some(config.packing.clone()),
+                bpv_override: config.bits_per_value,
+                dec_scale_override: config.decimal_scale_factor,
+                append: false,
+            })
+            .collect()
+    } else {
+        let f_cfg = FilterConfig {
+            where_clauses: Vec::new(),
+            set_keys: set_keys.to_vec(),
+            output_template: Some(String::new()),
+            packing: Some(config.packing.clone()),
+            bits_per_value: config.bits_per_value,
+            decimal_scale_factor: config.decimal_scale_factor,
+            atomic: config.atomic,
+            workers: config.workers,
             append: false,
-        })
-        .collect();
+            compression: config.compression.clone(),
+            compression_level: config.compression_level,
+        };
+        let compiled = compile_filter_config(&f_cfg, None, &mut scan.interner, reg)?;
+        let mut out_jobs = Vec::with_capacity(total_messages);
+        for msg in &scan.messages {
+            let mut st = EvalExecState {
+                keys: Cow::Borrowed(&msg.keys),
+                msg_index: msg.msg_index,
+                interner: &mut scan.interner,
+                reg,
+                transient: HashMap::new(),
+                mutations: Vec::new(),
+                packing_override: Some(config.packing.clone()),
+                bpv_override: config.bits_per_value,
+                dec_scale_override: config.decimal_scale_factor,
+                default_output_template: None,
+                default_append: false,
+                writes: Vec::new(),
+                printed: Vec::new(),
+                skipped: false,
+                src_file_idx: msg.src_file_idx,
+                msg_offset: msg.msg_offset,
+                msg_len: msg.msg_len,
+                sub_index: msg.sub_index,
+                is_multifield: msg.is_multifield,
+            };
+            st.exec_stmts(&compiled.stmts)?;
+            out_jobs.push(MessageWriteJob {
+                src_file_idx: msg.src_file_idx,
+                msg_offset: msg.msg_offset,
+                msg_len: msg.msg_len,
+                sub_index: msg.sub_index,
+                is_multifield: msg.is_multifield,
+                number_of_points: msg.keys.number_of_points,
+                mutations: st.mutations,
+                packing_override: st.packing_override,
+                bpv_override: st.bpv_override,
+                dec_scale_override: st.dec_scale_override,
+                append: false,
+            });
+        }
+        out_jobs
+    };
 
     let mut src_files = Vec::with_capacity(inputs.len());
     for p in inputs {
@@ -6017,6 +6485,42 @@ fn read_stat_tr_offset_sec(s4: &[u8], stat_pos: usize) -> i128 {
     grib2_unit_to_seconds(tr_unit).map_or(0, |tu| (tr_len as i128) * (tu as i128))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn encode_grib2_fixed_surface_slot(
+    ps: u8,
+    s4: &mut [u8],
+    surf_pos: usize,
+    surf_offset: usize,
+    lvl: f64,
+    active_isobaric_pa: &mut Option<bool>,
+    pdt: i64,
+) -> Result<(), FilterError> {
+    let off = surf_pos + surf_offset;
+    if off + 6 > s4.len() {
+        return Err(FilterError::InvalidConfig {
+            msg: format!("truncated Section 4 fixed surface in PDT 4.{pdt}"),
+        });
+    }
+    let is_pa = *active_isobaric_pa.get_or_insert_with(|| {
+        s4[surf_pos] == 100
+            && s4[surf_pos + 1] == 0
+            && u32_be(&s4[surf_pos + 2..surf_pos + 6]) < 100
+    });
+    let surf_type = s4[off];
+    let mult = if surf_type == 100 && !is_pa {
+        100.0
+    } else {
+        1.0
+    };
+    let (sf, sv) = encode_surface_level(lvl * mult, surf_type, ps)?;
+    s4[off + 1] = match sf {
+        Some(v) => encode_signed1(v as i64)?,
+        None => 0xff,
+    };
+    s4[off + 2..off + 6].copy_from_slice(&sv.unwrap_or(0xffff_ffff).to_be_bytes());
+    Ok(())
+}
+
 fn apply_grib2_mutations(
     msg: &mut [u8],
     sub: &SubmessageRef,
@@ -6108,8 +6612,11 @@ fn apply_grib2_mutations(
                     s4[10] = *num;
                 }
             }
-            MutationOp::SetShortName(sn) => {
-                if let Some(spec) = reg.lookup_grib2_param(Some(sn), None, None) {
+            MutationOp::SetShortName {
+                short_name: sn,
+                type_of_level: tol,
+            } => {
+                if let Some(spec) = reg.lookup_grib2_param(Some(sn), None, tol.as_deref()) {
                     msg[6] = spec.discipline;
                     let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
                     if s4.len() >= 11 {
@@ -6118,8 +6625,11 @@ fn apply_grib2_mutations(
                     }
                 }
             }
-            MutationOp::SetParamId(pid) => {
-                if let Some(spec) = reg.lookup_grib2_param(None, Some(*pid), None) {
+            MutationOp::SetParamId {
+                param_id: pid,
+                type_of_level: tol,
+            } => {
+                if let Some(spec) = reg.lookup_grib2_param(None, Some(*pid), tol.as_deref()) {
                     msg[6] = spec.discipline;
                     let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
                     if s4.len() >= 11 {
@@ -6162,7 +6672,7 @@ fn apply_grib2_mutations(
                 }
                 recompute_stat_end = true;
             }
-            MutationOp::SetLevel(lvl) => {
+            MutationOp::SetLevel(lvl) | MutationOp::SetTopLevel(lvl) => {
                 let layout = get_layout(&mut cached_layout, msg)?;
                 let surf_pos = layout.surf_pos.ok_or_else(|| FilterError::Unsupported {
                     msg: format!("PDT 4.{} has no fixed-surface level field", layout.pdt),
@@ -6173,29 +6683,46 @@ fn apply_grib2_mutations(
                     0
                 };
                 let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                if surf_pos + 6 > s4.len() {
+                encode_grib2_fixed_surface_slot(
+                    ps,
+                    s4,
+                    surf_pos,
+                    0,
+                    *lvl,
+                    &mut active_isobaric_pa,
+                    layout.pdt,
+                )?;
+            }
+            MutationOp::SetBottomLevel(lvl) => {
+                let layout = get_layout(&mut cached_layout, msg)?;
+                let surf_pos = layout.surf_pos.ok_or_else(|| FilterError::Unsupported {
+                    msg: format!("PDT 4.{} has no fixed-surface level field", layout.pdt),
+                })?;
+                let ps = if s1_span.len >= 20 {
+                    msg[s1_span.offset + 19]
+                } else {
+                    0
+                };
+                let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                if surf_pos + 12 > s4.len() {
                     return Err(FilterError::InvalidConfig {
                         msg: format!("truncated Section 4 fixed surface in PDT 4.{}", layout.pdt),
                     });
                 }
-                let is_pa = *active_isobaric_pa.get_or_insert_with(|| {
-                    s4[surf_pos] == 100
-                        && s4[surf_pos + 1] == 0
-                        && u32_be(&s4[surf_pos + 2..surf_pos + 6]) < 100
-                });
-                let surf_type = s4[surf_pos];
-                let mult = if surf_type == 100 && !is_pa {
-                    100.0
-                } else {
-                    1.0
-                };
-                let (sf, sv) = encode_surface_level(*lvl * mult, surf_type, ps)?;
-                s4[surf_pos + 1] = match sf {
-                    Some(v) => encode_signed1(v as i64)?,
-                    None => 0xff,
-                };
-                s4[surf_pos + 2..surf_pos + 6]
-                    .copy_from_slice(&sv.unwrap_or(0xffff_ffff).to_be_bytes());
+                if s4[surf_pos + 6] == 255 {
+                    return Err(FilterError::Unsupported {
+                        msg: "GRIB2 message has no second fixed surface (typeOfSecondFixedSurface == 255)".to_string(),
+                    });
+                }
+                encode_grib2_fixed_surface_slot(
+                    ps,
+                    s4,
+                    surf_pos,
+                    6,
+                    *lvl,
+                    &mut active_isobaric_pa,
+                    layout.pdt,
+                )?;
             }
             MutationOp::SetTypeOfLevel(tol) => {
                 let layout = get_layout(&mut cached_layout, msg)?;
@@ -6354,14 +6881,203 @@ fn apply_grib1_mutations(
             MutationOp::SetParameterNumber(n) => {
                 s1[8] = *n;
             }
-            MutationOp::SetLevel(lvl) => {
-                let v = lvl.round() as u16;
-                s1[10..12].copy_from_slice(&v.to_be_bytes());
+            MutationOp::SetDiscipline(_) | MutationOp::SetParameterCategory(_) => {
+                return Err(FilterError::Unsupported {
+                    msg: "GRIB1 does not support discipline or parameterCategory mutations"
+                        .to_string(),
+                });
+            }
+            MutationOp::SetShortName { short_name, .. } => {
+                let cur_lvl = if is_grib1_split_level(s1[9]) {
+                    (s1[10] != 0xff).then_some(s1[10] as i64)
+                } else {
+                    let raw = u16_be(&s1[10..12]);
+                    (raw != 0xffff).then_some(raw as i64)
+                };
+                let (tv, iop, _, _) = lookup_grib1_param(
+                    reg,
+                    s1[4] as i64,
+                    s1[25] as i64,
+                    s1[3],
+                    s1[9],
+                    cur_lvl,
+                    Some(short_name),
+                    None,
+                )
+                .ok_or_else(|| FilterError::Unsupported {
+                    msg: format!(
+                        "cannot map GRIB1 shortName '{short_name}' for centre={} table2Version={}",
+                        s1[4], s1[3]
+                    ),
+                })?;
+                s1[3] = tv;
+                s1[8] = iop;
+            }
+            MutationOp::SetParamId { param_id, .. } => {
+                let cur_lvl = if is_grib1_split_level(s1[9]) {
+                    (s1[10] != 0xff).then_some(s1[10] as i64)
+                } else {
+                    let raw = u16_be(&s1[10..12]);
+                    (raw != 0xffff).then_some(raw as i64)
+                };
+                let (tv, iop, _, _) = lookup_grib1_param(
+                    reg,
+                    s1[4] as i64,
+                    s1[25] as i64,
+                    s1[3],
+                    s1[9],
+                    cur_lvl,
+                    None,
+                    Some(*param_id),
+                )
+                .ok_or_else(|| FilterError::Unsupported {
+                    msg: format!(
+                        "cannot map GRIB1 paramId {param_id} for centre={} table2Version={}",
+                        s1[4], s1[3]
+                    ),
+                })?;
+                s1[3] = tv;
+                s1[8] = iop;
+            }
+            MutationOp::SetTypeOfLevel(tol) => {
+                let code = lookup_grib1_type_of_level(reg, s1[4] as i64, s1[25] as i64, tol)
+                    .ok_or_else(|| FilterError::Unsupported {
+                        msg: format!("unsupported GRIB1 typeOfLevel '{tol}'"),
+                    })?;
+                s1[9] = code;
+            }
+            MutationOp::SetLevel(lvl) | MutationOp::SetTopLevel(lvl) => {
+                if !lvl.is_finite() {
+                    return Err(FilterError::InvalidConfig {
+                        msg: format!("non-finite GRIB1 level {lvl}"),
+                    });
+                }
+                let v = lvl.round() as i64;
+                if is_grib1_split_level(s1[9]) {
+                    if !(0..=254).contains(&v) {
+                        return Err(FilterError::InvalidConfig {
+                            msg: format!("GRIB1 split-level topLevel {v} out of range 0..=254"),
+                        });
+                    }
+                    s1[10] = v as u8;
+                } else {
+                    if !(0..=65534).contains(&v) {
+                        return Err(FilterError::InvalidConfig {
+                            msg: format!("GRIB1 level {v} out of range 0..=65534"),
+                        });
+                    }
+                    s1[10..12].copy_from_slice(&(v as u16).to_be_bytes());
+                }
+            }
+            MutationOp::SetBottomLevel(lvl) => {
+                if !lvl.is_finite() {
+                    return Err(FilterError::InvalidConfig {
+                        msg: format!("non-finite GRIB1 bottomLevel {lvl}"),
+                    });
+                }
+                let v = lvl.round() as i64;
+                if is_grib1_split_level(s1[9]) {
+                    if !(0..=254).contains(&v) {
+                        return Err(FilterError::InvalidConfig {
+                            msg: format!("GRIB1 split-level bottomLevel {v} out of range 0..=254"),
+                        });
+                    }
+                    s1[11] = v as u8;
+                } else {
+                    if !(0..=65534).contains(&v) {
+                        return Err(FilterError::InvalidConfig {
+                            msg: format!("GRIB1 level {v} out of range 0..=65534"),
+                        });
+                    }
+                    s1[10..12].copy_from_slice(&(v as u16).to_be_bytes());
+                }
             }
             MutationOp::SetForecastTime(ft) => {
-                s1[18] = *ft as u8;
+                let ft_u16 = u16::try_from(*ft).map_err(|_| FilterError::InvalidConfig {
+                    msg: format!("GRIB1 step {ft} out of u16 range 0..=65535"),
+                })?;
+                if s1[20] == 10 {
+                    s1[17] = 1;
+                    s1[18..20].copy_from_slice(&ft_u16.to_be_bytes());
+                } else if *ft > 255 {
+                    if matches!(s1[20], 0 | 1) {
+                        s1[17] = 1;
+                        s1[20] = 10;
+                        s1[18..20].copy_from_slice(&ft_u16.to_be_bytes());
+                    } else {
+                        return Err(FilterError::Unsupported {
+                            msg: format!(
+                                "GRIB1 timeRangeIndicator={} cannot encode step {ft} > 255",
+                                s1[20]
+                            ),
+                        });
+                    }
+                } else if matches!(s1[20], 0 | 1) {
+                    s1[17] = 1;
+                    s1[18] = *ft as u8;
+                    s1[19] = 0;
+                } else if s1[17] == 1 {
+                    s1[19] = *ft as u8;
+                } else {
+                    return Err(FilterError::Unsupported {
+                        msg: format!(
+                            "cannot set step on GRIB1 timeRangeIndicator={} unitOfTimeRange={}",
+                            s1[20], s1[17]
+                        ),
+                    });
+                }
             }
-            _ => {}
+            MutationOp::SetNumber(num) => {
+                if s1.len() <= 40 || (s1[4] != 98 && s1[25] != 98) {
+                    return Err(FilterError::Unsupported {
+                        msg: "GRIB1 message has no ECMWF local ensemble perturbationNumber"
+                            .to_string(),
+                    });
+                }
+                match s1[40] {
+                    1 | 2 | 14 | 17 | 18 | 26 | 30 | 32 | 36 if s1.len() >= 50 => {
+                        s1[49] = *num;
+                    }
+                    12 | 15 | 16 | 23 if s1.len() >= 51 => {
+                        s1[49..51].copy_from_slice(&(*num as u16).to_be_bytes());
+                    }
+                    ldn => {
+                        return Err(FilterError::Unsupported {
+                            msg: format!(
+                                "GRIB1 localDefinitionNumber={ldn} does not support set number"
+                            ),
+                        });
+                    }
+                }
+            }
+            MutationOp::SetTotalNumber(tot) => {
+                if s1.len() <= 40 || (s1[4] != 98 && s1[25] != 98) {
+                    return Err(FilterError::Unsupported {
+                        msg: "GRIB1 message has no ECMWF local ensemble totalNumber".to_string(),
+                    });
+                }
+                match s1[40] {
+                    1 | 2 | 14 | 18 | 26 | 30 | 32 | 36 if s1.len() >= 51 => {
+                        s1[50] = *tot;
+                    }
+                    12 | 16 if s1.len() >= 64 => {
+                        s1[62..64].copy_from_slice(&(*tot as u16).to_be_bytes());
+                    }
+                    15 if s1.len() >= 57 => {
+                        s1[55..57].copy_from_slice(&(*tot as u16).to_be_bytes());
+                    }
+                    23 if s1.len() >= 82 => {
+                        s1[80..82].copy_from_slice(&(*tot as u16).to_be_bytes());
+                    }
+                    ldn => {
+                        return Err(FilterError::Unsupported {
+                            msg: format!(
+                                "GRIB1 localDefinitionNumber={ldn} does not support set totalNumber"
+                            ),
+                        });
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -6973,19 +7689,27 @@ fn compare_single_message(
                     nan_mask_mismatches += 1;
                 }
                 (false, false) => {
-                    let diff = (a - b).abs();
-                    let scale = a.abs().max(b.abs());
-                    let rel = if scale > 0.0 { diff / scale } else { 0.0 };
-                    if diff > max_abs {
-                        max_abs = diff;
-                    }
-                    if rel > max_rel {
-                        max_rel = rel;
-                    }
-                    sum_sq_err += diff * diff;
-                    finite_count += 1;
-                    if diff > config.atol + config.rtol * scale {
-                        value_mismatches += 1;
+                    if a.is_infinite() || b.is_infinite() {
+                        if a != b {
+                            value_mismatches += 1;
+                            max_abs = f64::INFINITY;
+                            max_rel = f64::INFINITY;
+                        }
+                    } else {
+                        let diff = (a - b).abs();
+                        let scale = a.abs().max(b.abs());
+                        let rel = if scale > 0.0 { diff / scale } else { 0.0 };
+                        if diff > max_abs {
+                            max_abs = diff;
+                        }
+                        if rel > max_rel {
+                            max_rel = rel;
+                        }
+                        sum_sq_err += diff * diff;
+                        finite_count += 1;
+                        if diff > config.atol + config.rtol * scale {
+                            value_mismatches += 1;
+                        }
                     }
                 }
             }
@@ -8699,5 +9423,272 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err}").contains("4.95"));
+    }
+
+    #[test]
+    fn compare_single_message_handles_infinities_without_false_match_or_nan_rmse() {
+        let dir = TempDir::new("cmp_inf");
+        let reg = Registry::global();
+        let mut spec = Grib2EncodeSpec::default();
+        spec.grid = GridSpec::RegularLl {
+            ni: 2,
+            nj: 2,
+            lat_first: 10.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 10.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        let m_pos_inf = encode_grib2_message(
+            InputValues::F64(&[f64::INFINITY, 1.0, 2.0, 3.0]),
+            &spec,
+            PackingSpec::Ieee { precision: 1 },
+        )
+        .unwrap();
+        let m_zero = encode_grib2_message(
+            InputValues::F64(&[0.0, 1.0, 2.0, 3.0]),
+            &spec,
+            PackingSpec::Ieee { precision: 1 },
+        )
+        .unwrap();
+        let m_neg_inf = encode_grib2_message(
+            InputValues::F64(&[f64::NEG_INFINITY, 1.0, 2.0, 3.0]),
+            &spec,
+            PackingSpec::Ieee { precision: 1 },
+        )
+        .unwrap();
+
+        let p_pos = dir.path.join("pos.grib2");
+        let p_zero = dir.path.join("zero.grib2");
+        let p_neg = dir.path.join("neg.grib2");
+        fs::write(&p_pos, &m_pos_inf).unwrap();
+        fs::write(&p_zero, &m_zero).unwrap();
+        fs::write(&p_neg, &m_neg_inf).unwrap();
+
+        for rtol in [0.0, 1e-5] {
+            let cfg = CompareConfig {
+                rtol,
+                ..Default::default()
+            };
+            let rep_zero = compare_grib_files(&p_pos, &p_zero, &cfg, reg).unwrap();
+            assert!(!rep_zero.is_equal);
+            assert_eq!(rep_zero.differing_messages[0].value_mismatches, 1);
+            assert!(!rep_zero.global_rmse.is_nan());
+
+            let rep_neg = compare_grib_files(&p_pos, &p_neg, &cfg, reg).unwrap();
+            assert!(!rep_neg.is_equal);
+            assert_eq!(rep_neg.differing_messages[0].value_mismatches, 1);
+            assert!(!rep_neg.global_rmse.is_nan());
+
+            let rep_self = compare_grib_files(&p_pos, &p_pos, &cfg, reg).unwrap();
+            assert!(rep_self.is_equal);
+            assert_eq!(rep_self.matched_count, 1);
+            assert_eq!(rep_self.global_rmse, 0.0);
+        }
+    }
+
+    #[test]
+    fn grib1_mutations_handle_step_tri10_split_levels_params_and_errors() {
+        let dir = TempDir::new("grib1_mut");
+        let reg = Registry::global();
+        let vals = vec![280.0_f64; 6];
+        let mut g1 = Grib1EncodeSpec::default();
+        g1.grid = GridSpec::RegularLl {
+            ni: 3,
+            nj: 2,
+            lat_first: 10.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 10.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        g1.centre = 98;
+        g1.table2_version = 128;
+        g1.indicator_of_parameter = 130; // t
+        g1.indicator_of_type_of_level = 112; // depthBelowLandLayer
+        g1.level = 0; // topLevel = 0
+        g1.level2 = Some(7);
+        g1.p1 = 6;
+        g1.time_range_indicator = 0;
+
+        let raw = encode_grib1_message(InputValues::F64(&vals), &g1, 16, 0).unwrap();
+        let src = dir.path.join("g1_in.grib1");
+        fs::write(&src, &raw).unwrap();
+
+        // 1. step > 255 promotes to TRI=10, then setting step = 12 updates both bytes
+        let out_264 = dir.path.join("g1_264.grib1");
+        filter_grib_file(
+            &src,
+            Some(&format!("set step = 264; write \"{}\";", out_264.display())),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap();
+        let insp_264 = inspect_grib_headers(&out_264, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_264.records[0].step, "264");
+
+        let out_12 = dir.path.join("g1_12.grib1");
+        filter_grib_file(
+            &out_264,
+            Some(&format!("set step = 12; write \"{}\";", out_12.display())),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap();
+        let insp_12 = inspect_grib_headers(&out_12, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_12.records[0].step, "12");
+
+        // 2. split-level preservation + topLevel/bottomLevel + shortName + typeOfLevel
+        let out_mut = dir.path.join("g1_mut_[shortName].grib1");
+        filter_grib_file(
+            &src,
+            Some(&format!(
+                "set level = 2;\nset bottomLevel = 28;\nset shortName = \"u\";\nwrite \"{}\";",
+                out_mut.display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap();
+        let expected_u = dir.path.join("g1_mut_u.grib1");
+        assert!(expected_u.exists());
+        let u_bytes = fs::read(&expected_u).unwrap();
+        let u_subs = scan_bytes(&u_bytes);
+        let u_s1 = u_subs[0].sections[1].unwrap().slice(&u_bytes);
+        assert_eq!(u_s1[8], 131);
+        assert_eq!(u_s1[10], 2);
+        assert_eq!(u_s1[11], 28);
+        let insp_u = inspect_grib_headers(&expected_u, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_u.records[0].short_name, "u");
+        assert_eq!(insp_u.records[0].param_id, 131);
+
+        // 3. Unsupported GRIB1 mutation fails before writing template file
+        let bad_tpl = dir.path.join("never_[shortName].grib1");
+        let err = filter_grib_file(
+            &src,
+            Some(&format!(
+                "set shortName = \"nonexistent_var\";\nwrite \"{}\";",
+                bad_tpl.display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap_err();
+        assert!(matches!(err, FilterError::Unsupported { .. }));
+        assert!(!dir.path.join("never_nonexistent_var.grib1").exists());
+    }
+
+    #[test]
+    fn filter_edge_cases_centre_switch_bottom_level_step_range_param_sync_and_slashes() {
+        let dir = TempDir::new("edge_cases");
+        let reg = Registry::global();
+        let vals = vec![280.0_f64; 6];
+        let mut s251 = Grib2EncodeSpec::default();
+        s251.grid = GridSpec::RegularLl {
+            ni: 3,
+            nj: 2,
+            lat_first: 10.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 10.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        s251.centre = 251;
+        s251.type_of_first_fixed_surface = 100;
+        s251.scale_factor_of_first_fixed_surface = Some(0);
+        s251.scaled_value_of_first_fixed_surface = Some(50000);
+        s251.type_of_second_fixed_surface = 100;
+        s251.scale_factor_of_second_fixed_surface = Some(0);
+        s251.scaled_value_of_second_fixed_surface = Some(100000);
+        s251.indicator_of_unit_of_time_range = 0; // minutes
+        s251.forecast_time = 30;
+        let m251 = encode_grib2_message(
+            InputValues::F64(&vals),
+            &s251,
+            PackingSpec::Ieee { precision: 1 },
+        )
+        .unwrap();
+
+        let src = dir.path.join("m251.grib2");
+        fs::write(&src, &m251).unwrap();
+
+        // 1. Mixed centre switch with unknown centre 250 must NOT false-match centre 251
+        let out_250 = dir.path.join("out_250.grib2");
+        let out_other = dir.path.join("out_other.grib2");
+        let rules_centre = format!(
+            "if (centre == \"ecmf\") {{ write \"{}\"; }}\nelse if (centre == 250) {{ write \"{}\"; }}\nelse {{ write \"{}\"; }}",
+            dir.path.join("out_ecmf.grib2").display(),
+            out_250.display(),
+            out_other.display(),
+        );
+        filter_grib_file(&src, Some(&rules_centre), &FilterConfig::default(), reg).unwrap();
+        assert!(!out_250.exists());
+        assert!(out_other.exists());
+
+        // 2. GRIB2 bottomLevel extraction & stepRange formatting ("30m")
+        let scan =
+            scan_files_filter_headers(std::slice::from_ref(&src), reg, false, false, None).unwrap();
+        assert_eq!(scan.messages[0].keys.bottom_level, Some(1000));
+        assert_eq!(scan.interner.resolve(scan.messages[0].keys.step_str), "30m");
+
+        // 3. set shortName -> paramId sync and set paramId -> shortName sync
+        let out_sync = dir.path.join("sync.grib2");
+        let rules_sync = format!(
+            "set shortName = \"u\";\nif (paramId == 131) {{ set paramId = 132; }}\nif (shortName == \"v\") {{ write \"{}\"; }}",
+            out_sync.display()
+        );
+        let rep_sync =
+            filter_grib_file(&src, Some(&rules_sync), &FilterConfig::default(), reg).unwrap();
+        assert_eq!(rep_sync.written_messages, 1);
+        let insp_sync = inspect_grib_headers(&out_sync, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_sync.records[0].short_name, "v");
+
+        // 4. Literal '/' on non-MARS key units != "m/s" must not invert into !(units in ["m", "s"])
+        let out_units = dir.path.join("units.grib2");
+        let rules_units = format!(
+            "if (units != \"m/s\") {{ write \"{}\"; }}",
+            out_units.display()
+        );
+        let rep_units =
+            filter_grib_file(&src, Some(&rules_units), &FilterConfig::default(), reg).unwrap();
+        assert_eq!(rep_units.written_messages, 1);
+
+        // 5. Literal bracket path in repack_grib_files_with_sets_and_progress
+        let bracket_dir = dir.path.join("run_[01]");
+        fs::create_dir_all(&bracket_dir).unwrap();
+        let literal_out = bracket_dir.join("out.grib2");
+        let r_cfg = RepackConfig::default();
+        let sets = vec![("centre".to_string(), FilterValue::Int(98))];
+        repack_grib_files_with_sets_and_progress(
+            std::slice::from_ref(&src),
+            &literal_out,
+            &r_cfg,
+            &sets,
+            reg,
+            None,
+        )
+        .unwrap();
+        assert!(literal_out.exists());
+        let insp_rep = inspect_grib_headers(&literal_out, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_rep.records[0].centre, "ecmf");
+        assert_eq!(insp_rep.records[0].packing_type, "grid_ccsds");
     }
 }
