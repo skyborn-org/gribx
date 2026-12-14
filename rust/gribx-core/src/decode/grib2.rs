@@ -818,6 +818,9 @@ fn decode_complex_no_missing_groups<S: ComplexI64Sink>(
         )?;
         vcount += nvals_per_group;
     }
+    if vcount < hdr.n_vals {
+        sink.fill_const(vcount, hdr.n_vals - vcount, 0);
+    }
     Ok(())
 }
 
@@ -1785,6 +1788,79 @@ mod tests {
             assert!(matches!(err, DecodeError::Truncated { .. }));
             // Also verify non-empty msg mutation keeps compiler happy on `mut msg`
             msg.clear();
+        }
+
+        // Trailing zero-padded values beyond declared groups (sum(group_lens) < n_points)
+        let short_groups = vec![(15u64, 4usize, vec![1u64, 2, 3])];
+        let (msg_short, _) = build_complex_msg_raw(2, 0, 0, 0, 0, 8, &short_groups, 0, 0, None);
+        let subs_short = scan_bytes(&msg_short);
+        let sec5_short = subs_short[0].sections[5].unwrap().slice(&msg_short);
+        let sec7_short = subs_short[0].sections[7].unwrap().slice(&msg_short);
+        let mut tpl_short = sec5_short[11..].to_vec();
+        tpl_short[0..4].copy_from_slice(&273.15f32.to_be_bytes());
+        tpl_short[6..8].copy_from_slice(&1i16.to_be_bytes()); // dec_scale != 1.0 (10^-1)
+        let payload_short = &sec7_short[5..];
+        let total_pts = 8usize;
+
+        let unpacked_short =
+            decode_grib2_complex_to_ints(&tpl_short, 2, payload_short, total_pts, None).unwrap();
+        let ints_short = match unpacked_short.ints {
+            ComplexInts::I64(v) => v,
+            _ => unreachable!(),
+        };
+        let mut exp_short64 = vec![f64::NAN; total_pts];
+        let mut os_exp_short64 = OutputSlice::F64(&mut exp_short64);
+        apply_scaled_i64_with_bitmap(
+            &ints_short,
+            unpacked_short.bin_scale,
+            unpacked_short.ref_val,
+            unpacked_short.dec_scale,
+            false,
+            None,
+            total_pts,
+            f64::NAN,
+            &mut os_exp_short64,
+        )
+        .unwrap();
+
+        let mut fused_short64 = vec![f64::NAN; total_pts];
+        let mut os_fused_short64 = OutputSlice::F64(&mut fused_short64);
+        decode_grib2_complex(
+            &tpl_short,
+            2,
+            payload_short,
+            total_pts,
+            None,
+            f64::NAN,
+            &mut os_fused_short64,
+        )
+        .unwrap();
+        for i in 0..total_pts {
+            assert_eq!(
+                fused_short64[i].to_bits(),
+                exp_short64[i].to_bits(),
+                "5.2 trailing-zero f64 mismatch idx={i}"
+            );
+        }
+
+        let mut fused_short32 = vec![f32::NAN; total_pts];
+        let mut os_fused_short32 = OutputSlice::F32(&mut fused_short32);
+        decode_grib2_complex(
+            &tpl_short,
+            2,
+            payload_short,
+            total_pts,
+            None,
+            f64::NAN,
+            &mut os_fused_short32,
+        )
+        .unwrap();
+        for i in 0..total_pts {
+            assert_eq!(
+                fused_short32[i].to_bits(),
+                (exp_short64[i] as f32).to_bits(),
+                "5.2 trailing-zero f32 mismatch idx={i}"
+            );
         }
     }
 }
