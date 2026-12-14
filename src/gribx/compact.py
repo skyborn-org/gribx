@@ -124,10 +124,11 @@ def decode_masked(
     n_total = int(meta["numberOfPoints"])
     shape: tuple[int, ...] | None = None
     if reshape and not meta.get("pl"):
-        ni = meta.get("Ni")
-        nj = meta.get("Nj")
-        if ni is not None and nj is not None and int(ni) * int(nj) == n_total:
-            shape = (int(nj), int(ni))
+        from .fieldlist import _infer_shape_from_meta
+
+        inferred = _infer_shape_from_meta(meta)
+        if len(inferred) == 2:
+            shape = inferred
     vals, bmp = idx.decode_one_compact(
         index,
         dtype=dtype,

@@ -177,30 +177,37 @@ def _infer_shape_from_meta(meta: Mapping[str, Any]) -> tuple[int, ...]:
     if grid_type in _NON_2D_GRID_TYPES or meta.get("PLPresent"):
         return (n_points,)
 
+    j_consec = int(meta.get("jPointsAreConsecutive", 0))
+
     if grid_type == "azimuth_range":
         nr = meta.get("Nr") or meta.get("numberOfRadials")
         nb = meta.get("Nb") or meta.get("numberOfDataBinsAlongRadials")
         if nr is not None and nb is not None and int(nr) * int(nb) == n_points:
-            return (int(nr), int(nb))
+            return (int(nb), int(nr)) if j_consec else (int(nr), int(nb))
         return (n_points,)
 
     if grid_type in ("cross_section", "hovmoller", "Hovmoller"):
         nh = meta.get("numberOfHorizontalPoints") or meta.get("Ni")
-        n2_key = "numberOfLevels" if grid_type == "cross_section" else "numberOfTimeSteps"
-        n2 = meta.get(n2_key) or meta.get("Nj")
+        if grid_type == "cross_section":
+            n2 = meta.get("numberOfVerticalPoints")
+        else:
+            n2 = meta.get("numberOfTimeSteps")
+            if n2 is None:
+                n2 = meta.get("NT")
+        if n2 is None:
+            n2 = meta.get("Nj")
         if nh is not None and n2 is not None and int(nh) * int(n2) == n_points:
-            j_consec = int(meta.get("jPointsAreConsecutive", 0))
-            return (int(n2), int(nh)) if j_consec else (int(nh), int(n2))
+            return (int(nh), int(n2)) if j_consec else (int(n2), int(nh))
         return (n_points,)
 
     ny = meta.get("Ny")
     nx = meta.get("Nx")
     if ny is not None and nx is not None and int(ny) * int(nx) == n_points:
-        return (int(ny), int(nx))
+        return (int(nx), int(ny)) if j_consec else (int(ny), int(nx))
     nj = meta.get("Nj")
     ni = meta.get("Ni")
     if nj is not None and ni is not None and int(nj) * int(ni) == n_points:
-        return (int(nj), int(ni))
+        return (int(ni), int(nj)) if j_consec else (int(nj), int(ni))
     return (n_points,)
 
 
@@ -464,6 +471,8 @@ class _SourceRef:
         "label",
         "path",
         "is_bytes_backed",
+        "is_filtered",
+        "filter_by_keys",
         "_meta_all",
         "_catalog_path",
         "_catalog_slots",
@@ -479,11 +488,15 @@ class _SourceRef:
         *,
         path: str | None = None,
         is_bytes_backed: bool = False,
+        is_filtered: bool = False,
+        filter_by_keys: Mapping[str, Any] | None = None,
     ) -> None:
         self.index = index
         self.label = label
         self.path = path
         self.is_bytes_backed = is_bytes_backed
+        self.is_filtered = bool(is_filtered)
+        self.filter_by_keys = dict(filter_by_keys) if filter_by_keys else None
         self._meta_all: list[dict[str, Any]] | None = None
         self._catalog_path: str | None = None
         self._catalog_slots: tuple[tuple[int, int, int], ...] | None = None
@@ -643,6 +656,9 @@ class Field:
         lons = np.asarray(gcoords["longitudes"], dtype=np.float64)
         shape = self.shape
         if kind == "regular_1d" and len(shape) == 2 and lats.ndim == 1 and lons.ndim == 1:
+            if int(self.get("jPointsAreConsecutive", 0)):
+                lon2d, lat2d = np.meshgrid(lons, lats, indexing="ij")
+                return lat2d, lon2d
             return np.meshgrid(lats, lons, indexing="ij")
         if len(shape) == 2 and lats.size == shape[0] * shape[1] and lons.size == shape[0] * shape[1]:
             return lats.reshape(shape), lons.reshape(shape)
@@ -825,7 +841,15 @@ def _build_source_from_path_list(
             filter_by_keys=filter_by_keys,
         )
         _check_corrupted(idx, p, errors, allow_empty=bool(filter_by_keys))
-        return [_SourceRef(idx, p, path=p)]
+        return [
+            _SourceRef(
+                idx,
+                p,
+                path=p,
+                is_filtered=bool(filter_by_keys),
+                filter_by_keys=filter_by_keys,
+            )
+        ]
 
     indices = GribIndex.open_parallel(
         paths,
@@ -978,7 +1002,17 @@ class FieldList(Sequence[Field]):
             label = "<chunks>"
 
         _check_corrupted(idx, label, errors, allow_empty=bool(pushdown_fbk))
-        fl = cls._from_source_refs((_SourceRef(idx, label, is_bytes_backed=True),))
+        fl = cls._from_source_refs(
+            (
+                _SourceRef(
+                    idx,
+                    label,
+                    is_bytes_backed=True,
+                    is_filtered=bool(pushdown_fbk),
+                    filter_by_keys=pushdown_fbk,
+                ),
+            )
+        )
         if fbk and pushdown_fbk is None:
             return fl.sel(fbk)
         return fl
@@ -1554,7 +1588,7 @@ class FieldList(Sequence[Field]):
         if len(self._sources) != 1:
             return None
         src = self._sources[0]
-        if src.path is None or src.index is None:
+        if src.path is None or src.index is None or src.is_filtered:
             return None
         n_total = len(src.index)
         if len(self._entries) != n_total:
@@ -1817,10 +1851,20 @@ class FieldList(Sequence[Field]):
                 errors=bk.get("errors", "warn"),
                 prefer_local=bk.get("prefer_local", False),
                 definitions_path=bk.get("definitions_path", None),
-                filter_by_keys=None,
+                filter_by_keys=(
+                    dict(src.filter_by_keys)
+                    if src.is_filtered and src.filter_by_keys
+                    else None
+                ),
             )
         else:
-            source_spec = ("memory", False, False, (), True)
+            source_spec = hypercube._build_source_spec(
+                None,
+                read_keys=list(bk.get("read_keys", ())),
+                errors=bk.get("errors", "warn"),
+                prefer_local=bk.get("prefer_local", False),
+                definitions_path=bk.get("definitions_path", None),
+            )
 
         field_index = hypercube.GribFieldIndex.from_grib_index(
             grib_index,
