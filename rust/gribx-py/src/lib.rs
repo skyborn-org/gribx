@@ -5589,6 +5589,7 @@ fn grid_spec_to_pydict<'py>(
             d.set_item("ordering", g.ordering_convention.as_deref())?;
             d.set_item("grid_point_position", g.grid_point_position)?;
             d.set_item("grid_name", grid_name)?;
+            d.set_item("lon_first", g.lon_first)?;
         }
         "projection" => {
             d.set_item("projection", &g.grid_type)?;

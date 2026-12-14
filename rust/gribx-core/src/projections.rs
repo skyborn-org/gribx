@@ -1264,8 +1264,18 @@ pub fn parse_transverse_mercator(sec3: &[u8]) -> Result<TransverseMercatorGrid, 
     let false_easting = signed4(&sec3[51..55]) as f64 * 1.0e-2;
     let false_northing = signed4(&sec3[55..59]) as f64 * 1.0e-2;
     let scanning = ScanningMode::from_bytes(res_flags, sec3[59]);
-    let di_metres = u32_be(&sec3[60..64]) as f64 * 1.0e-2;
-    let dj_metres = u32_be(&sec3[64..68]) as f64 * 1.0e-2;
+    let i_given = (res_flags & 0x20) != 0;
+    let j_given = (res_flags & 0x10) != 0;
+    let di_metres = if i_given {
+        u32_opt(&sec3[60..64]).map_or(0.0, |v| v as f64 * 1.0e-2)
+    } else {
+        0.0
+    };
+    let dj_metres = if j_given {
+        u32_opt(&sec3[64..68]).map_or(0.0, |v| v as f64 * 1.0e-2)
+    } else {
+        0.0
+    };
     let x1 = signed4(&sec3[68..72]) as f64 * 1.0e-2;
     let y1 = signed4(&sec3[72..76]) as f64 * 1.0e-2;
     let x2 = signed4(&sec3[76..80]) as f64 * 1.0e-2;
@@ -1749,6 +1759,74 @@ pub fn unrotate_point(
         .apply_sincos_rounded(sin_lat, cos_lat, sin_lon, cos_lon)
 }
 
+/// Precomputed Schmidt (1977) / Courtier–Geleyn (1988) conjugation `R o S_c o R^-1`.
+#[derive(Clone, Copy)]
+struct SchmidtTransform {
+    c: f64,
+    a: f64,
+    b: f64,
+    is_identity: bool,
+    is_polar: bool,
+    rot: RotMatrix,
+}
+
+impl SchmidtTransform {
+    #[inline]
+    fn new(stretching_factor: f64, lat_pole_deg: f64, lon_pole_deg: f64) -> Self {
+        let is_identity = !stretching_factor.is_finite()
+            || stretching_factor <= 0.0
+            || (stretching_factor - 1.0).abs() < 1.0e-12;
+        let is_polar = (lat_pole_deg - 90.0).abs() < EPS && lon_pole_deg.abs() < EPS;
+        let c2 = stretching_factor * stretching_factor;
+        Self {
+            c: stretching_factor,
+            a: c2 - 1.0,
+            b: c2 + 1.0,
+            is_identity,
+            is_polar,
+            // Maps computational North Pole (+90) to (lat_pole_deg, lon_pole_deg).
+            rot: RotMatrix::from_south_pole(-lat_pole_deg, lon_pole_deg + 180.0, 0.0),
+        }
+    }
+
+    #[inline(always)]
+    fn apply(&self, lat_deg: f64, lon_deg: f64) -> (f64, f64) {
+        if self.is_identity {
+            return (lat_deg, lon_deg);
+        }
+        if self.is_polar {
+            return (schmidt_stretch_lat(lat_deg, self.c), lon_deg);
+        }
+        let (sin_lat, cos_lat) = (lat_deg * DEG2RAD).sin_cos();
+        let (sin_lon, cos_lon) = (lon_deg * DEG2RAD).sin_cos();
+        let xd = cos_lon * cos_lat;
+        let yd = sin_lon * cos_lat;
+        let zd = sin_lat;
+
+        // R^-1 = M^T rotates (lat_pole_deg, lon_pole_deg) to +z (m21 == 0).
+        let xp = self.rot.m00 * xd + self.rot.m10 * yd + self.rot.m20 * zd;
+        let yp = self.rot.m01 * xd + self.rot.m11 * yd;
+        let zp = self.rot.m02 * xd + self.rot.m12 * yd + self.rot.m22 * zd;
+
+        // Stretch around computational North Pole +z while preserving azimuth.
+        let zs = ((self.a + self.b * zp) / (self.b + self.a * zp)).clamp(-1.0, 1.0);
+        let r_xy_s = (1.0 - zs * zs).max(0.0).sqrt();
+        let r_xy_p = (xp * xp + yp * yp).sqrt();
+        let (xs, ys) = if r_xy_p > 1.0e-15 {
+            let scale = r_xy_s / r_xy_p;
+            (xp * scale, yp * scale)
+        } else {
+            (0.0, 0.0)
+        };
+
+        // R = M rotates stretched sphere back to geographic coordinates.
+        let xo = self.rot.m00 * xs + self.rot.m01 * ys + self.rot.m02 * zs;
+        let yo = self.rot.m10 * xs + self.rot.m11 * ys + self.rot.m12 * zs;
+        let zo = (self.rot.m20 * xs + self.rot.m22 * zs).clamp(-1.0, 1.0);
+        (zo.asin() * RAD2DEG, yo.atan2(xo) * RAD2DEG)
+    }
+}
+
 /// Apply Schmidt stretching around `(lat_pole_deg, lon_pole_deg)` to `(lat_deg, lon_deg)`.
 #[inline]
 pub fn schmidt_stretch_point(
@@ -1758,24 +1836,7 @@ pub fn schmidt_stretch_point(
     lat_pole_deg: f64,
     lon_pole_deg: f64,
 ) -> (f64, f64) {
-    if !stretching_factor.is_finite()
-        || stretching_factor <= 0.0
-        || (stretching_factor - 1.0).abs() < 1.0e-12
-    {
-        return (lat_deg, lon_deg);
-    }
-    let stretched_lat = schmidt_stretch_lat(lat_deg, stretching_factor);
-    if (lat_pole_deg - 90.0).abs() < EPS && lon_pole_deg.abs() < EPS {
-        return (stretched_lat, lon_deg);
-    }
-    // Map North Pole (+90) of computational stretched sphere to (lat_pole_deg, lon_pole_deg)
-    unrotate_point_f64(
-        stretched_lat,
-        lon_deg,
-        0.0,
-        -lat_pole_deg,
-        lon_pole_deg + 180.0,
-    )
+    SchmidtTransform::new(stretching_factor, lat_pole_deg, lon_pole_deg).apply(lat_deg, lon_deg)
 }
 
 /// Parse GRIB2 Section 3 for GDT `3.2`, `3.3`, `3.41`, `3.42`, or `3.43`.
@@ -1863,7 +1924,7 @@ pub fn parse_stretched_rotated(sec3: &[u8]) -> Result<StretchedRotatedGrid, Deco
     let (lat_south_pole, lon_south_pole, angle_of_rotation, stretch_off) = if kind.has_rotation() {
         (
             signed4(&sec3[72..76]) as f64 * 1.0e-6,
-            signed4(&sec3[76..80]) as f64 * 1.0e-6,
+            u32_be(&sec3[76..80]) as f64 * 1.0e-6,
             f32_be(&sec3[80..84]) as f64,
             84usize,
         )
@@ -2060,10 +2121,8 @@ pub fn build_stretched_rotated_section3(
             spec.lat_south_pole,
             "lat_south_pole",
         )?)?);
-        s3[76..80].copy_from_slice(&encode_signed4_wmo(deg_micro_i64(
-            spec.lon_south_pole,
-            "lon_south_pole",
-        )?)?);
+        s3[76..80]
+            .copy_from_slice(&lon_micro_u32(spec.lon_south_pole, "lon_south_pole")?.to_be_bytes());
         s3[80..84].copy_from_slice(&(spec.angle_of_rotation as f32).to_be_bytes());
         84usize
     } else {
@@ -2212,26 +2271,15 @@ impl StretchedRotatedGrid {
             out
         };
 
-        let has_stretch = self.kind.has_stretching()
+        let stretch = if self.kind.has_stretching()
             && self.stretching_factor.is_finite()
             && self.stretching_factor > 0.0
-            && (self.stretching_factor - 1.0).abs() >= 1.0e-12;
-        let slat_1d: Vec<f64> = if has_stretch {
-            lats_1d
-                .iter()
-                .map(|&lat| schmidt_stretch_lat(lat, self.stretching_factor))
-                .collect()
-        } else {
-            lats_1d
-        };
-        let stretch_mat = if has_stretch
-            && ((self.lat_stretching_pole - 90.0).abs() >= EPS
-                || self.lon_stretching_pole.abs() >= EPS)
+            && (self.stretching_factor - 1.0).abs() >= 1.0e-12
         {
-            Some(RotMatrix::from_south_pole(
-                -self.lat_stretching_pole,
-                self.lon_stretching_pole + 180.0,
-                0.0,
+            Some(SchmidtTransform::new(
+                self.stretching_factor,
+                self.lat_stretching_pole,
+                self.lon_stretching_pole,
             ))
         } else {
             None
@@ -2250,34 +2298,32 @@ impl StretchedRotatedGrid {
             None
         };
 
+        // Note: ecCodes leaves GDT 3.2/3.42 unstretched; gribx first unrotates any rotated grid
+        // (3.3/3.41/3.43) to intermediate geographic coordinates (matching ecCodes when c == 1),
+        // then applies the conjugated Schmidt dilation R o S_c o R^-1 around the stretching pole.
+        // When south_pole is antipodal to stretching_pole (ARPEGE / Courtier-Geleyn 1988),
+        // (R_p o S_c o R_p^-1) o R_p automatically collapses to R_p o S_c without double rotation.
         if let Some(ref pl) = self.pl {
             let total: usize = pl.iter().map(|&v| v as usize).sum();
             let mut lats = Vec::with_capacity(total);
             let mut lons = Vec::with_capacity(total);
             for (j, &row_len) in pl.iter().enumerate() {
-                let slat_j = slat_1d.get(j).copied().unwrap_or(0.0);
-                let (sin_sj, cos_sj) = (slat_j * DEG2RAD).sin_cos();
+                let lat_j = lats_1d.get(j).copied().unwrap_or(0.0);
+                let (sin_lj, cos_lj) = (lat_j * DEG2RAD).sin_cos();
                 let rc = row_len as usize;
                 let dlon = 360.0 / (row_len as f64);
                 for i in 0..rc {
                     let lon_i = (i as f64) * dlon;
-                    let (tlat, tlon) = match (stretch_mat, rot_mat) {
-                        (None, None) => (slat_j, lon_i),
-                        (Some(sm), None) => {
+                    let (rlat, rlon) = match rot_mat {
+                        Some(rm) => {
                             let (s_lon, c_lon) = (lon_i * DEG2RAD).sin_cos();
-                            sm.apply_sincos(sin_sj, cos_sj, s_lon, c_lon)
+                            rm.apply_sincos_rounded(sin_lj, cos_lj, s_lon, c_lon)
                         }
-                        (None, Some(rm)) => {
-                            let (s_lon, c_lon) = (lon_i * DEG2RAD).sin_cos();
-                            rm.apply_sincos_rounded(sin_sj, cos_sj, s_lon, c_lon)
-                        }
-                        (Some(sm), Some(rm)) => {
-                            let (s_lon, c_lon) = (lon_i * DEG2RAD).sin_cos();
-                            let (il, ilo) = sm.apply_sincos(sin_sj, cos_sj, s_lon, c_lon);
-                            let (sil, cil) = (il * DEG2RAD).sin_cos();
-                            let (silo, cilo) = (ilo * DEG2RAD).sin_cos();
-                            rm.apply_sincos_rounded(sil, cil, silo, cilo)
-                        }
+                        None => (lat_j, lon_i),
+                    };
+                    let (tlat, tlon) = match stretch {
+                        Some(ref st) => st.apply(rlat, rlon),
+                        None => (rlat, rlon),
                     };
                     lats.push(tlat);
                     lons.push(tlon);
@@ -2297,12 +2343,16 @@ impl StretchedRotatedGrid {
             self.scanning.i_scans_negatively,
         );
 
-        match (stretch_mat, rot_mat) {
-            (None, None) => emit_2d_grid(nx, ny, self.scanning.j_points_are_consecutive, |i, j| {
-                Ok((slat_1d[j], lons_1d[i]))
+        match rot_mat {
+            None => emit_2d_grid(nx, ny, self.scanning.j_points_are_consecutive, |i, j| {
+                let pt = (lats_1d[j], lons_1d[i]);
+                Ok(match stretch {
+                    Some(ref st) => st.apply(pt.0, pt.1),
+                    None => pt,
+                })
             }),
-            (Some(sm), None) => {
-                let lat_sc: Vec<(f64, f64)> = slat_1d
+            Some(rm) => {
+                let lat_sc: Vec<(f64, f64)> = lats_1d
                     .iter()
                     .map(|&lat| (lat * DEG2RAD).sin_cos())
                     .collect();
@@ -2313,40 +2363,11 @@ impl StretchedRotatedGrid {
                 emit_2d_grid(nx, ny, self.scanning.j_points_are_consecutive, |i, j| {
                     let (s_lat, c_lat) = lat_sc[j];
                     let (s_lon, c_lon) = lon_sc[i];
-                    Ok(sm.apply_sincos(s_lat, c_lat, s_lon, c_lon))
-                })
-            }
-            (None, Some(rm)) => {
-                let lat_sc: Vec<(f64, f64)> = slat_1d
-                    .iter()
-                    .map(|&lat| (lat * DEG2RAD).sin_cos())
-                    .collect();
-                let lon_sc: Vec<(f64, f64)> = lons_1d
-                    .iter()
-                    .map(|&lon| (lon * DEG2RAD).sin_cos())
-                    .collect();
-                emit_2d_grid(nx, ny, self.scanning.j_points_are_consecutive, |i, j| {
-                    let (s_lat, c_lat) = lat_sc[j];
-                    let (s_lon, c_lon) = lon_sc[i];
-                    Ok(rm.apply_sincos_rounded(s_lat, c_lat, s_lon, c_lon))
-                })
-            }
-            (Some(sm), Some(rm)) => {
-                let lat_sc: Vec<(f64, f64)> = slat_1d
-                    .iter()
-                    .map(|&lat| (lat * DEG2RAD).sin_cos())
-                    .collect();
-                let lon_sc: Vec<(f64, f64)> = lons_1d
-                    .iter()
-                    .map(|&lon| (lon * DEG2RAD).sin_cos())
-                    .collect();
-                emit_2d_grid(nx, ny, self.scanning.j_points_are_consecutive, |i, j| {
-                    let (s_lat, c_lat) = lat_sc[j];
-                    let (s_lon, c_lon) = lon_sc[i];
-                    let (il, ilo) = sm.apply_sincos(s_lat, c_lat, s_lon, c_lon);
-                    let (sil, cil) = (il * DEG2RAD).sin_cos();
-                    let (silo, cilo) = (ilo * DEG2RAD).sin_cos();
-                    Ok(rm.apply_sincos_rounded(sil, cil, silo, cilo))
+                    let (rlat, rlon) = rm.apply_sincos_rounded(s_lat, c_lat, s_lon, c_lon);
+                    Ok(match stretch {
+                        Some(ref st) => st.apply(rlat, rlon),
+                        None => (rlat, rlon),
+                    })
                 })
             }
         }
@@ -3130,5 +3151,151 @@ mod tests {
         let gu = parse_projection_section3(&unstr_s3).unwrap();
         assert_eq!(build_projection_section3(&gu).unwrap(), unstr_s3);
         assert!(projection_latlons(&gu).is_err());
+    }
+
+    #[test]
+    fn stretched_rotated_negative_lon_south_pole_uses_unsigned_wmo_encoding() {
+        for (kind, gdt_expected) in [
+            (StretchedRotatedKind::StretchedRotatedLl, 3u16),
+            (StretchedRotatedKind::RotatedGg, 41u16),
+            (StretchedRotatedKind::StretchedRotatedGg, 43u16),
+        ] {
+            for (neg_lon, expected_deg) in [(-10.0_f64, 350.0_f64), (-175.25_f64, 184.75_f64)] {
+                let grid = StretchedRotatedGrid {
+                    kind,
+                    ni: Some(4),
+                    nj: 4,
+                    n: kind.is_gaussian().then_some(2),
+                    pl: None,
+                    lat_first: if kind.is_gaussian() { 59.444408 } else { 30.0 },
+                    lon_first: 0.0,
+                    lat_last: if kind.is_gaussian() { -59.444408 } else { 0.0 },
+                    lon_last: if kind.is_gaussian() { 270.0 } else { 30.0 },
+                    di: Some(if kind.is_gaussian() { 90.0 } else { 10.0 }),
+                    dj: (!kind.is_gaussian()).then_some(10.0),
+                    lat_south_pole: -35.0,
+                    lon_south_pole: neg_lon,
+                    angle_of_rotation: 0.0,
+                    lat_stretching_pole: 90.0,
+                    lon_stretching_pole: 0.0,
+                    stretching_factor: 1.0,
+                    earth: EarthShape::default(),
+                    scanning: ScanningMode::default(),
+                    res_flags: 0x30,
+                };
+                let s3 = build_stretched_rotated_section3(&grid).unwrap();
+                assert_eq!(u16_be(&s3[12..14]), gdt_expected);
+                assert_eq!(
+                    u32_be(&s3[76..80]),
+                    (expected_deg * 1_000_000.0).round() as u32
+                );
+                let parsed = parse_stretched_rotated(&s3).unwrap();
+                assert!((parsed.lon_south_pole - expected_deg).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn schmidt_stretch_non_polar_continuity_fixed_point_and_inversion() {
+        let lat_p = 45.0;
+        let lon_p = 10.0;
+
+        // 1. Fixed point and continuity at c -> 1+
+        let (fp_lat, fp_lon) = schmidt_stretch_point(lat_p, lon_p, 2.4, lat_p, lon_p);
+        assert!((fp_lat - lat_p).abs() < 1e-12);
+        assert!((fp_lon - lon_p).abs() < 1e-12);
+
+        let (c1_lat, c1_lon) = schmidt_stretch_point(0.0, 0.0, 1.0 + 1.0e-6, lat_p, lon_p);
+        assert!(c1_lat.abs() < 1e-4, "discontinuity at c->1+: {c1_lat}");
+        assert!(c1_lon.abs() < 1e-4, "discontinuity at c->1+: {c1_lon}");
+
+        // 2. Exact round-trip inversion T_{1/c}(T_c(x)) == x
+        for (lat, lon) in [(0.0, 0.0), (-25.0, 120.0), (65.0, -70.0), (lat_p, lon_p)] {
+            let (slat, slon) = schmidt_stretch_point(lat, lon, 2.4, lat_p, lon_p);
+            let (blat, blon) = schmidt_stretch_point(slat, slon, 1.0 / 2.4, lat_p, lon_p);
+            assert!((blat - lat).abs() < 1e-12);
+            let dlon = ((blon - lon + 540.0) % 360.0) - 180.0;
+            assert!(dlon.abs() < 1e-12);
+        }
+
+        // 3. Continuity, fixed-point / non-double-rotation, and inversion on 3.2, 3.3, 3.42, 3.43
+        for kind in [
+            StretchedRotatedKind::StretchedLl,
+            StretchedRotatedKind::StretchedRotatedLl,
+            StretchedRotatedKind::StretchedGg,
+            StretchedRotatedKind::StretchedRotatedGg,
+        ] {
+            let make_grid = |c: f64| StretchedRotatedGrid {
+                kind,
+                ni: Some(4),
+                nj: 4,
+                n: kind.is_gaussian().then_some(2),
+                pl: None,
+                lat_first: if kind.is_gaussian() { 59.444408 } else { 30.0 },
+                lon_first: 0.0,
+                lat_last: if kind.is_gaussian() {
+                    -59.444408
+                } else {
+                    -30.0
+                },
+                lon_last: if kind.is_gaussian() { 270.0 } else { 60.0 },
+                di: Some(if kind.is_gaussian() { 90.0 } else { 20.0 }),
+                dj: (!kind.is_gaussian()).then_some(20.0),
+                lat_south_pole: -35.0,
+                lon_south_pole: 15.0,
+                angle_of_rotation: 5.0,
+                lat_stretching_pole: 45.0,
+                lon_stretching_pole: 10.0,
+                stretching_factor: c,
+                earth: EarthShape::default(),
+                scanning: ScanningMode::default(),
+                res_flags: 0x30,
+            };
+            let (lats_1, lons_1) = make_grid(1.0).latlons().unwrap();
+            let (lats_eps, lons_eps) = make_grid(1.0 + 1.0e-6).latlons().unwrap();
+            for ((&la1, &lo1), (&lae, &loe)) in lats_1
+                .iter()
+                .zip(lons_1.iter())
+                .zip(lats_eps.iter().zip(lons_eps.iter()))
+            {
+                assert!((lae - la1).abs() < 1e-4);
+                let dlon = (loe - lo1).rem_euclid(360.0);
+                let dlon = if dlon > 180.0 { dlon - 360.0 } else { dlon };
+                let cos_lat = (la1 * DEG2RAD).cos();
+                assert!(
+                    (dlon * cos_lat).abs() < 1e-4,
+                    "discontinuity at lat={la1}, lon={lo1}: ({lae}, {loe}), dlon={dlon}"
+                );
+            }
+
+            let c = 2.4;
+            let (lats_c, lons_c) = make_grid(c).latlons().unwrap();
+            for (k, (&lac, &loc)) in lats_c.iter().zip(lons_c.iter()).enumerate() {
+                let (blat, blon) = schmidt_stretch_point(lac, loc, 1.0 / c, 45.0, 10.0);
+                assert!((blat - lats_1[k]).abs() < 1e-12);
+                let dlon = ((blon - lons_1[k] + 540.0) % 360.0) - 180.0;
+                assert!(dlon.abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn transverse_mercator_missing_di_dj_uses_endpoint_fallback() {
+        let mut s3 = hex_to_bytes(
+            "000000540300000000090000000c09ffffffffffffffffffffffffffffff\
+             000000030000000302ebae40801e8480303f7fe5de02625a008098968000\
+             0007a1200007a12001f501f90011c4a10204443900028261",
+        );
+        let ref_grid = parse_transverse_mercator(&s3).unwrap();
+        let (ref_lats, ref_lons) = ref_grid.latlons().unwrap();
+        // Clear res_flags increment-given bits (0x30) and set Di/Dj to 0xffff_ffff
+        s3[46] &= !0x30;
+        s3[60..68].copy_from_slice(&[0xff; 8]);
+        let parsed = parse_transverse_mercator(&s3).unwrap();
+        assert_eq!(parsed.di_metres, 0.0);
+        assert_eq!(parsed.dj_metres, 0.0);
+        let (lats, lons) = parsed.latlons().unwrap();
+        assert_close_slice(&lats, &ref_lats, 1e-6, "tm_missing_di_dj_lats");
+        assert_close_lons(&lons, &ref_lons, 1e-6, "tm_missing_di_dj_lons");
     }
 }
