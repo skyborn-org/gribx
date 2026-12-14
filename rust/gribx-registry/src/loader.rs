@@ -585,14 +585,18 @@ impl Registry {
             .base
             .code_tables
             .get(&(edition, CodeTableKind::Centre, 0, 0))?;
+        let mut matched: Option<i64> = None;
         for (&code, entry) in table {
             if let Some(a) = self.base.strings.get_str(entry.abbrev) {
                 if a.eq_ignore_ascii_case(abbrev) {
-                    return Some(code);
+                    matched = Some(match matched {
+                        Some(prev) => prev.min(code),
+                        None => code,
+                    });
                 }
             }
         }
-        None
+        matched
     }
 
     pub fn grib2_data_type_code(&self, abbrev: &str) -> Option<i64> {
@@ -600,14 +604,18 @@ impl Registry {
             self.base
                 .code_tables
                 .get(&(EDITION_GRIB2, CodeTableKind::Grib2DataType, 0, 0))?;
+        let mut matched: Option<i64> = None;
         for (&code, entry) in table {
             if let Some(a) = self.base.strings.get_str(entry.abbrev) {
                 if a.eq_ignore_ascii_case(abbrev) {
-                    return Some(code);
+                    matched = Some(match matched {
+                        Some(prev) => prev.min(code),
+                        None => code,
+                    });
                 }
             }
         }
-        None
+        matched
     }
 
     /// Reverse lookup GRIB2 `(discipline, parameterCategory, parameterNumber)` from
@@ -1471,5 +1479,15 @@ mod tests {
         assert_eq!(reg.mars_stream_code("enda"), Some(1030));
         assert_eq!(reg.mars_stream_code("1030"), Some(1030));
         assert_eq!(reg.mars_stream_code("__invalid__"), None);
+    }
+
+    #[test]
+    fn centre_code_deterministic_minimum_for_duplicate_abbrev() {
+        let reg = Registry::global();
+        for _ in 0..8 {
+            assert_eq!(reg.centre_code(1, "lfpw"), Some(84));
+            assert_eq!(reg.centre_code(2, "lfpw"), Some(84));
+            assert_eq!(reg.centre_code(2, "LFPW"), Some(84));
+        }
     }
 }

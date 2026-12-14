@@ -764,7 +764,7 @@ impl GribFile {
         indices: impl IntoIterator<Item = usize>,
         read_pv: bool,
     ) -> OwnedMetaCaches<'a> {
-        let mut grids: HashMap<(u8, [u8; 16], usize), GridInfo> = HashMap::new();
+        let mut grids: HashMap<(u8, [u8; 16], usize, Option<u16>), GridInfo> = HashMap::new();
         let mut md5_hex: HashMap<[u8; 16], String> = HashMap::new();
         let mut pvs: HashMap<&'a [u8], Arc<[f64]>> = HashMap::new();
 
@@ -772,16 +772,20 @@ impl GribFile {
             let sub = &self.submessages[i];
             let data = self.submessage_bytes(i);
             let nv = submessage_nv(data, sub);
+            let centre_key = if sub.edition == 1 {
+                sub.sections[1]
+                    .map(|s| s.slice(data))
+                    .filter(|s| s.len() >= 5)
+                    .map(|s| s[4] as u16)
+            } else {
+                None
+            };
             grids
-                .entry((sub.edition, sub.md5_grid_section, nv))
+                .entry((sub.edition, sub.md5_grid_section, nv, centre_key))
                 .or_insert_with(|| {
                     if sub.edition == 1 {
-                        let centre = sub.sections[1]
-                            .map(|s| s.slice(data))
-                            .filter(|s| s.len() >= 5)
-                            .map(|s| s[4] as u16);
                         sub.sections[2]
-                            .map(|s| parse_grib1_grid_with_centre(s.slice(data), centre))
+                            .map(|s| parse_grib1_grid_with_centre(s.slice(data), centre_key))
                             .unwrap_or_default()
                     } else {
                         let sec3 = sub.sections[3].map(|s| s.slice(data)).unwrap_or(&[]);
@@ -996,7 +1000,7 @@ impl GribFile {
 }
 
 struct OwnedMetaCaches<'a> {
-    grids: HashMap<(u8, [u8; 16], usize), GridInfo>,
+    grids: HashMap<(u8, [u8; 16], usize, Option<u16>), GridInfo>,
     md5_hex: HashMap<[u8; 16], String>,
     pvs: HashMap<&'a [u8], Arc<[f64]>>,
 }
@@ -1127,11 +1131,20 @@ pub fn probe_file(
     prefer_local_concepts: bool,
 ) -> Result<Vec<ResolvedMetadata>, HeaderError> {
     let gf = GribFile::open(path)?;
-    let data = gf.as_bytes();
     Ok(gf
         .submessages()
         .iter()
-        .map(|sub| extract_submessage_meta(data, sub, reg, prefer_local_concepts, false).resolved)
+        .enumerate()
+        .map(|(i, sub)| {
+            extract_submessage_meta(
+                gf.submessage_bytes(i),
+                sub,
+                reg,
+                prefer_local_concepts,
+                false,
+            )
+            .resolved
+        })
         .collect())
 }
 
@@ -1714,14 +1727,20 @@ fn scan_grib1_message(
     }
     let coded_sec4_len = u24_be(&data[cursor..cursor + 3]);
     let actual_total = if (raw_tlen & 0x80_0000) != 0 && coded_sec4_len < 120 {
-        (raw_tlen & 0x7f_ffff) * 120 - coded_sec4_len + 4
+        (raw_tlen & 0x7f_ffff)
+            .checked_mul(120)?
+            .checked_sub(coded_sec4_len)?
+            .checked_add(4)?
     } else {
         raw_tlen
     };
-    if actual_total < 40 || msg_start + actual_total > data.len() {
+    if actual_total < 40 {
         return None;
     }
-    let msg_end = msg_start + actual_total;
+    let msg_end = msg_start.checked_add(actual_total)?;
+    if msg_end > data.len() {
+        return None;
+    }
     if &data[msg_end - 4..msg_end] != b"7777" {
         return None;
     }
@@ -1779,6 +1798,7 @@ fn scan_grib2_message(
     let mut sec5_opt: Option<SectionSpan> = None;
     let mut sec6_opt: Option<SectionSpan> = None;
     let mut prev_sec6_opt: Option<SectionSpan> = None;
+    let mut last_sec_num: Option<u8> = None;
     let mut sub_index: u32 = 0;
 
     while cursor < body_end {
@@ -1790,6 +1810,24 @@ fn scan_grib2_message(
         if sec_len < 5 || cursor + sec_len > body_end {
             return false;
         }
+        match last_sec_num {
+            None => {
+                if sec_num != 1 {
+                    return false;
+                }
+            }
+            Some(7) => {
+                if !matches!(sec_num, 2 | 3 | 4) {
+                    return false;
+                }
+            }
+            Some(prev) => {
+                if sec_num <= prev {
+                    return false;
+                }
+            }
+        }
+        last_sec_num = Some(sec_num);
         let span = SectionSpan {
             offset: cursor,
             len: sec_len,
@@ -1808,9 +1846,11 @@ fn scan_grib2_message(
             }
             2 => {
                 sec2_opt = Some(span);
+                sec3_opt = None;
                 sec4_opt = None;
                 sec5_opt = None;
                 sec6_opt = None;
+                md5_gds = [0u8; 16];
             }
             3 => {
                 sec3_opt = Some(span);
@@ -1826,6 +1866,7 @@ fn scan_grib2_message(
             }
             5 => {
                 sec5_opt = Some(span);
+                sec6_opt = None;
             }
             6 => {
                 if sec_len >= 6 && data[span.offset + 5] == 254 {
@@ -1839,7 +1880,12 @@ fn scan_grib2_message(
                 }
             }
             7 => {
-                if sec1_opt.is_none() || sec3_opt.is_none() || sec4_opt.is_none() {
+                if sec1_opt.is_none()
+                    || sec3_opt.is_none()
+                    || sec4_opt.is_none()
+                    || sec5_opt.is_none()
+                    || sec6_opt.is_none()
+                {
                     return false;
                 }
                 out.push(SubmessageRef {
@@ -1865,11 +1911,11 @@ fn scan_grib2_message(
             _ => return false,
         }
     }
-    true
+    last_sec_num == Some(7)
 }
 
 struct MetaResolveCaches<'a> {
-    grids: &'a HashMap<(u8, [u8; 16], usize), GridInfo>,
+    grids: &'a HashMap<(u8, [u8; 16], usize, Option<u16>), GridInfo>,
     md5_hex: &'a HashMap<[u8; 16], String>,
     pvs: &'a HashMap<&'a [u8], Arc<[f64]>>,
 }
@@ -1877,7 +1923,7 @@ struct MetaResolveCaches<'a> {
 /// Reusable per-file cache for seek-only header scanners (`filter.rs`).
 #[derive(Default)]
 pub(crate) struct FilterMetaCache {
-    grids: HashMap<(u8, [u8; 16], usize), GridInfo>,
+    grids: HashMap<(u8, [u8; 16], usize, Option<u16>), GridInfo>,
     md5_hex: HashMap<[u8; 16], String>,
 }
 
@@ -1897,15 +1943,19 @@ impl FilterMetaCache {
         prefer_local_concepts: bool,
     ) -> SubmessageMeta {
         let nv = submessage_nv(data, sub);
-        let key = (sub.edition, sub.md5_grid_section, nv);
+        let centre_key = if sub.edition == 1 {
+            sub.sections[1]
+                .map(|s| s.slice(data))
+                .filter(|s| s.len() >= 5)
+                .map(|s| s[4] as u16)
+        } else {
+            None
+        };
+        let key = (sub.edition, sub.md5_grid_section, nv, centre_key);
         self.grids.entry(key).or_insert_with(|| {
             if sub.edition == 1 {
-                let centre = sub.sections[1]
-                    .map(|s| s.slice(data))
-                    .filter(|s| s.len() >= 5)
-                    .map(|s| s[4] as u16);
                 sub.sections[2]
-                    .map(|s| parse_grib1_grid_with_centre(s.slice(data), centre))
+                    .map(|s| parse_grib1_grid_with_centre(s.slice(data), centre_key))
                     .unwrap_or_default()
             } else {
                 let sec3 = sub.sections[3].map(|s| s.slice(data)).unwrap_or(&[]);
@@ -2235,7 +2285,11 @@ fn extract_grib1_meta<'a>(
         .map(|s| s[3] as usize)
         .unwrap_or(0);
     let grid = caches
-        .and_then(|c| c.grids.get(&(1, sub.md5_grid_section, nv)).cloned())
+        .and_then(|c| {
+            c.grids
+                .get(&(1, sub.md5_grid_section, nv, Some(centre as u16)))
+                .cloned()
+        })
         .unwrap_or_else(|| {
             sec2.map(|s| parse_grib1_grid_with_centre(s, Some(centre as u16)))
                 .unwrap_or_default()
@@ -2393,9 +2447,7 @@ fn extract_grib2_meta<'a>(
         f.destine_dataset = loc.destine_dataset;
         f.generation = loc.generation;
     }
-    if sec3.len() >= 14 {
-        f.grid_definition_template_number = u16_be(&sec3[12..14]) as i64;
-    }
+    extract_grib2_sec3_concept_fields(sec3, &mut f);
 
     let mut number = None;
     let mut total_number = None;
@@ -2420,7 +2472,7 @@ fn extract_grib2_meta<'a>(
         number_of_frequencies = parsed.number_of_frequencies;
         specialized_pdt = parsed.specialized;
 
-        if matches!(pdt, 32..=34) {
+        if matches!(pdt, 31..=35 | 40033 | 40034) {
             satellite = parse_grib2_satellite_pdt(pdt, &sec4[9..]);
             if let Some(ref sat) = satellite {
                 if let Some(p) = sat.perturbation_number {
@@ -2436,7 +2488,7 @@ fn extract_grib2_meta<'a>(
     let resolved = resolve_grib2(reg, &f);
     let nv = f.nv.max(0) as usize;
     let grid = caches
-        .and_then(|c| c.grids.get(&(2, sub.md5_grid_section, nv)).cloned())
+        .and_then(|c| c.grids.get(&(2, sub.md5_grid_section, nv, None)).cloned())
         .unwrap_or_else(|| parse_grib2_grid(sec3, nv));
     let pv = if read_pv && grid.nv > 0 {
         caches
@@ -2782,6 +2834,7 @@ pub(crate) enum EvalVal<'a> {
     Int(i64),
     Float(f64),
     Str(Cow<'a, str>),
+    NonScalar,
 }
 
 impl<'a> EvalVal<'a> {
@@ -2797,6 +2850,7 @@ pub(crate) fn matches_filter_scalar(val: &EvalVal<'_>, choice: &FilterScalarValu
         EvalVal::Int(a) => crate::mars::match_scalar_parts(Some(*a), None, None, choice),
         EvalVal::Float(a) => crate::mars::match_scalar_parts(None, Some(*a), None, choice),
         EvalVal::Str(a) => crate::mars::match_scalar_parts(None, None, Some(a.as_ref()), choice),
+        EvalVal::NonScalar => false,
     }
 }
 
@@ -3531,10 +3585,7 @@ fn eval_tier2(
 
     let resolved_opt: Option<ResolvedMetadata> = if needs_full_concept {
         if let Some(sec3_span) = sub.sections[3] {
-            let sec3 = sec3_span.slice(data);
-            if sec3.len() >= 14 {
-                f.grid_definition_template_number = u16_be(&sec3[12..14]) as i64;
-            }
+            extract_grib2_sec3_concept_fields(sec3_span.slice(data), &mut f);
         }
         if sec4.len() >= 9 {
             f.nv = u16_be(&sec4[5..7]) as i64;
@@ -3716,11 +3767,25 @@ fn from_grib_date_time_post(date: i64, time: i64) -> Option<i64> {
 }
 
 #[inline]
+fn extract_grib2_sec3_concept_fields(sec3: &[u8], f: &mut Grib2Fields) {
+    if sec3.len() >= 14 {
+        f.grid_definition_template_number = u16_be(&sec3[12..14]) as i64;
+        if f.grid_definition_template_number == 101 && sec3.len() >= 19 {
+            f.extra_ints
+                .push(("numberOfGridUsed".into(), u16_be(&sec3[16..18]) as i64));
+            f.extra_ints
+                .push(("numberOfGridInReference".into(), sec3[18] as i64));
+        }
+    }
+}
+
+#[inline]
 fn step_unit_to_seconds_post(step_unit: i64) -> Option<i64> {
     match step_unit {
         0 => Some(60),
         1 => Some(3600),
         2 => Some(86400),
+        3 => Some(2_592_000),
         10 => Some(10800),
         11 => Some(21600),
         12 => Some(43200),
@@ -3744,9 +3809,23 @@ fn from_grib_step_post(step: &StepValue, step_unit: i64) -> Option<f64> {
             }
             if let Some(first_ch) = text.chars().next() {
                 let rest = &text[first_ch.len_utf8()..];
-                if let Some(pos) = rest.rfind('-') {
+                if let Some(pos) = rest.find('-') {
                     text = &rest[pos + 1..];
                 }
+            }
+            if let Some((cnt_str, unit_str)) = text.split_once('x') {
+                let cnt: f64 = cnt_str.trim().parse().ok()?;
+                let unit_sec: f64 = match unit_str.trim() {
+                    "3h" => 10_800.0,
+                    "6h" => 21_600.0,
+                    "12h" => 43_200.0,
+                    "15m" => 900.0,
+                    "30m" => 1_800.0,
+                    "10Y" => 315_360_000.0,
+                    "30Y" => 946_080_000.0,
+                    _ => return None,
+                };
+                return cnt.is_finite().then_some(cnt * unit_sec / 3600.0);
             }
             let last = text.chars().last()?;
             let suffix_sec = match last {
@@ -3754,6 +3833,9 @@ fn from_grib_step_post(step: &StepValue, step_unit: i64) -> Option<f64> {
                 'm' => Some(60.0_f64),
                 'h' => Some(3600.0_f64),
                 'D' | 'd' => Some(86400.0_f64),
+                'M' => Some(2_592_000.0_f64),
+                'Y' => Some(31_536_000.0_f64),
+                'C' => Some(3_153_600_000.0_f64),
                 _ => None,
             };
             if let Some(unit_sec) = suffix_sec {
@@ -3815,6 +3897,17 @@ fn eval_meta_key<'a>(
 
     let v = match key {
         "edition" | "editionNumber" => cast_int(i64::from(m.edition), cast),
+        "discipline" => cast_opt_int(m.discipline, cast),
+        "parameterCategory" => cast_opt_int(m.parameter_category, cast),
+        "parameterNumber" => cast_opt_int(m.parameter_number, cast),
+        "indicatorOfParameter" => cast_opt_int(m.indicator_of_parameter, cast),
+        "productDefinitionTemplateNumber" => {
+            cast_opt_int(m.product_definition_template_number, cast)
+        }
+        "typeOfFirstFixedSurface" => cast_opt_int(m.type_of_first_fixed_surface, cast),
+        "typeOfSecondFixedSurface" => cast_opt_int(m.type_of_second_fixed_surface, cast),
+        "constituentType" => cast_opt_int(m.constituent_type, cast),
+        "aerosolType" => cast_opt_int(m.aerosol_type, cast),
         "centre" => cast_str(&m.centre, cast),
         "centreDescription" => cast_str(&m.centre_description, cast),
         "subCentre" => cast_int(m.sub_centre, cast),
@@ -4028,6 +4121,188 @@ fn eval_meta_key<'a>(
                 .and_then(|s| s.central_wavelength_um),
             cast,
         ),
+        "Xo" => cast_opt_int(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::SpaceView(sv)) => Some(i64::from(sv.xo)),
+                _ => None,
+            },
+            cast,
+        ),
+        "Yo" => cast_opt_int(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::SpaceView(sv)) => Some(i64::from(sv.yo)),
+                _ => None,
+            },
+            cast,
+        ),
+        "numberOfGridUsed" => cast_opt_int(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::Unstructured(u)) => {
+                    Some(i64::from(u.number_of_grid_used))
+                }
+                _ => None,
+            },
+            cast,
+        ),
+        "numberOfGridInReference" => cast_opt_int(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::Unstructured(u)) => {
+                    Some(i64::from(u.number_of_grid_in_reference))
+                }
+                _ => None,
+            },
+            cast,
+        ),
+        "uuidOfHGrid" => match g.projection.as_ref() {
+            Some(crate::projections::ProjectionGrid::Unstructured(u)) => {
+                cast_str_owned(u.uuid_hyphenated(), cast)
+            }
+            _ => EvalVal::undef(),
+        },
+        "stretchingFactor" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::StretchedRotated(sr))
+                    if sr.kind.has_stretching() =>
+                {
+                    Some(sr.stretching_factor)
+                }
+                _ => match g.ext.as_deref() {
+                    Some(crate::grids_ext::ExtendedGridInfo::StretchedRotatedSh(sh)) => {
+                        sh.stretching_factor
+                    }
+                    _ => None,
+                },
+            },
+            cast,
+        ),
+        "latitudeOfStretchingPoleInDegrees" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::StretchedRotated(sr))
+                    if sr.kind.has_stretching() =>
+                {
+                    Some(sr.lat_stretching_pole)
+                }
+                _ => match g.ext.as_deref() {
+                    Some(crate::grids_ext::ExtendedGridInfo::StretchedRotatedSh(sh)) => {
+                        sh.lat_stretching_pole
+                    }
+                    _ => None,
+                },
+            },
+            cast,
+        ),
+        "longitudeOfStretchingPoleInDegrees" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::StretchedRotated(sr))
+                    if sr.kind.has_stretching() =>
+                {
+                    Some(sr.lon_stretching_pole)
+                }
+                _ => match g.ext.as_deref() {
+                    Some(crate::grids_ext::ExtendedGridInfo::StretchedRotatedSh(sh)) => {
+                        sh.lon_stretching_pole
+                    }
+                    _ => None,
+                },
+            },
+            cast,
+        ),
+        "standardParallelInDegrees" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::Laea(l)) => Some(l.standard_parallel),
+                _ => None,
+            },
+            cast,
+        ),
+        "centralLongitudeInDegrees" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::Laea(l)) => Some(l.central_longitude),
+                _ => None,
+            },
+            cast,
+        ),
+        "LapInDegrees" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::SpaceView(sv)) => Some(sv.lap),
+                _ => None,
+            },
+            cast,
+        ),
+        "LopInDegrees" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::SpaceView(sv)) => Some(sv.lop),
+                _ => None,
+            },
+            cast,
+        ),
+        "XpInGridLengths" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::SpaceView(sv)) => Some(sv.xp),
+                _ => None,
+            },
+            cast,
+        ),
+        "YpInGridLengths" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::SpaceView(sv)) => Some(sv.yp),
+                _ => None,
+            },
+            cast,
+        ),
+        "NrInRadiusOfEarth" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::SpaceView(sv)) => Some(sv.nr),
+                _ => None,
+            },
+            cast,
+        ),
+        "scaleFactorAtReferencePoint" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::TransverseMercator(tm)) => {
+                    Some(tm.scale_factor)
+                }
+                _ => None,
+            },
+            cast,
+        ),
+        "XRInMetres" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::TransverseMercator(tm)) => {
+                    Some(tm.false_easting)
+                }
+                _ => None,
+            },
+            cast,
+        ),
+        "YRInMetres" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::TransverseMercator(tm)) => {
+                    Some(tm.false_northing)
+                }
+                _ => None,
+            },
+            cast,
+        ),
+        "pl" => {
+            if cast != FilterKeyCast::None {
+                return None;
+            }
+            if g.pl.is_some() {
+                EvalVal::NonScalar
+            } else {
+                EvalVal::undef()
+            }
+        }
+        "pv" => {
+            if cast != FilterKeyCast::None {
+                return None;
+            }
+            if g.nv > 0 || meta.pv.is_some() {
+                EvalVal::NonScalar
+            } else {
+                EvalVal::undef()
+            }
+        }
         _ => return None,
     };
     Some(v)
@@ -5464,5 +5739,385 @@ mod tests {
         gf_mmap.prefetch_submessage_indices(&[0, 1, 42]);
         drop(gf_mmap);
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn grib1_gribex_underflow_does_not_panic() {
+        for msg_start in [0usize, 4, 8] {
+            for coded_sec4_len in [0u8, 1, 5, 119] {
+                let mut buf = vec![0u8; msg_start + 8 + 28 + 4];
+                if msg_start >= 4 {
+                    buf[0..4].copy_from_slice(b"7777");
+                }
+                buf[msg_start..msg_start + 8].copy_from_slice(b"GRIB\x80\x00\x00\x01");
+                buf[msg_start + 8..msg_start + 11].copy_from_slice(&[0, 0, 28]);
+                let s4 = msg_start + 8 + 28;
+                buf[s4..s4 + 3].copy_from_slice(&[0, 0, coded_sec4_len]);
+                let (subs, _) = scan_bytes_with_mode(&buf, false);
+                assert!(subs.is_empty());
+                let (subs_skip, _) = scan_bytes_with_mode(&buf, true);
+                assert!(subs_skip.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn probe_file_handles_multi_member_zip_and_tar() {
+        let msg_a = make_grib1_msg(130, 500, [0x41, 0, 0, 0], None);
+        let msg_b = make_grib1_msg(129, 850, [0x42, 0, 0, 0], None);
+        let reg = Registry::global();
+        let entries: [(&str, &[u8]); 2] = [("a.grib", &msg_a), ("b.grib", &msg_b)];
+
+        // Minimal stored-ZIP builder (method 0)
+        let mut zip_bytes = Vec::new();
+        let mut cd = Vec::new();
+        for (name, payload) in entries {
+            let lfh_off = zip_bytes.len() as u32;
+            let crc = crc32fast::hash(payload);
+            let nb = name.as_bytes();
+            let sz = (payload.len() as u32).to_le_bytes();
+            let nl = (nb.len() as u16).to_le_bytes();
+            let lfh: [&[u8]; 9] = [
+                b"PK\x03\x04",
+                &[20, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                &crc.to_le_bytes(),
+                &sz,
+                &sz,
+                &nl,
+                &[0, 0],
+                nb,
+                payload,
+            ];
+            for part in lfh {
+                zip_bytes.extend_from_slice(part);
+            }
+            let cd_hdr: [&[u8]; 9] = [
+                b"PK\x01\x02",
+                &[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                &crc.to_le_bytes(),
+                &sz,
+                &sz,
+                &nl,
+                &[0u8; 12],
+                &lfh_off.to_le_bytes(),
+                nb,
+            ];
+            for part in cd_hdr {
+                cd.extend_from_slice(part);
+            }
+        }
+        let cd_off = zip_bytes.len() as u32;
+        let cd_len = cd.len() as u32;
+        zip_bytes.extend_from_slice(&cd);
+        let cnt = (entries.len() as u16).to_le_bytes();
+        let eocd: [&[u8]; 7] = [
+            b"PK\x05\x06",
+            &[0u8; 4],
+            &cnt,
+            &cnt,
+            &cd_len.to_le_bytes(),
+            &cd_off.to_le_bytes(),
+            &[0, 0],
+        ];
+        for part in eocd {
+            zip_bytes.extend_from_slice(part);
+        }
+
+        // Minimal ustar TAR builder
+        let mut tar_bytes = Vec::new();
+        for (name, payload) in entries {
+            let mut hdr = [0u8; 512];
+            hdr[..name.len()].copy_from_slice(name.as_bytes());
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            hdr[124..136].copy_from_slice(format!("{:011o}\0", payload.len()).as_bytes());
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].fill(b' ');
+            hdr[156] = b'0';
+            hdr[257..265].copy_from_slice(b"ustar\000");
+            let sum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
+            hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            tar_bytes.extend_from_slice(&hdr);
+            tar_bytes.extend_from_slice(payload);
+            let pad = (512 - (payload.len() % 512)) % 512;
+            tar_bytes.resize(tar_bytes.len() + pad, 0);
+        }
+        tar_bytes.resize(tar_bytes.len() + 1024, 0);
+
+        let dir = std::env::temp_dir().join(format!("gribx_probe_arch_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("multi.zip");
+        let tar_path = dir.join("multi.tar");
+        std::fs::write(&zip_path, &zip_bytes).unwrap();
+        std::fs::write(&tar_path, &tar_bytes).unwrap();
+
+        for path in [&zip_path, &tar_path] {
+            let res = probe_file(path, reg, false).unwrap();
+            assert_eq!(res.len(), 2);
+            assert_eq!(res[0].short_name, "t");
+            assert_eq!(res[1].short_name, "z");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_known_post_and_tier1_keys_covered_by_eval_meta_key() {
+        let reg = Registry::global();
+        let g2 = make_grib2_msg(&[(500, [1.0, 2.0, 3.0, 4.0], None)]);
+        let gf = GribFile::from_bytes(g2);
+        let meta = &gf.resolve_all_meta(reg, false, false)[0];
+
+        let post_keys = [
+            "time",
+            "step",
+            "stepUnits",
+            "valid_time",
+            "endStep",
+            "centreDescription",
+            "editionNumber",
+            "name",
+            "units",
+            "cfName",
+            "cfVarName",
+            "stepRange",
+            "startStep",
+            "validityDate",
+            "validityTime",
+            "tablesVersion",
+            "table2Version",
+            "gribTablesVersionNo",
+            "localTablesVersion",
+            "significanceOfReferenceTime",
+            "productionStatusOfProcessedData",
+            "typeOfProcessedData",
+            "generatingProcessIdentifier",
+            "backgroundProcess",
+            "typeOfGeneratingProcess",
+            "missingValueManagementUsed",
+            "gridDefinitionDescription",
+            "gridType",
+            "packingType",
+            "bitsPerValue",
+            "dataRepresentationTemplateNumber",
+            "numberOfPoints",
+            "bitmapPresent",
+            "numberOfMissing",
+            "numberOfCodedValues",
+            "PLPresent",
+            "PVPresent",
+            "projectionCentreFlag",
+            "NV",
+            "md5GridSection",
+            "uvRelativeToGrid",
+            "iScansNegatively",
+            "jScansPositively",
+            "jPointsAreConsecutive",
+            "alternativeRowScanning",
+            "Ni",
+            "Nx",
+            "Nj",
+            "Ny",
+            "N",
+            "Nside",
+            "orderingConvention",
+            "gridPointPosition",
+            "J",
+            "pentagonalResolutionParameterJ",
+            "K",
+            "pentagonalResolutionParameterK",
+            "M",
+            "pentagonalResolutionParameterM",
+            "Xo",
+            "Yo",
+            "numberOfGridUsed",
+            "numberOfGridInReference",
+            "uuidOfHGrid",
+            "missingValue",
+            "primaryMissingValueSubstitute",
+            "secondaryMissingValueSubstitute",
+            "latitudeOfFirstGridPointInDegrees",
+            "latitudeOfLastGridPointInDegrees",
+            "longitudeOfFirstGridPointInDegrees",
+            "longitudeOfLastGridPointInDegrees",
+            "iDirectionIncrementInDegrees",
+            "jDirectionIncrementInDegrees",
+            "angleOfRotationInDegrees",
+            "latitudeOfSouthernPoleInDegrees",
+            "longitudeOfSouthernPoleInDegrees",
+            "LaDInDegrees",
+            "LoVInDegrees",
+            "Latin1InDegrees",
+            "Latin2InDegrees",
+            "DxInMetres",
+            "DyInMetres",
+            "DiInMetres",
+            "DjInMetres",
+            "stretchingFactor",
+            "latitudeOfStretchingPoleInDegrees",
+            "longitudeOfStretchingPoleInDegrees",
+            "standardParallelInDegrees",
+            "centralLongitudeInDegrees",
+            "LapInDegrees",
+            "LopInDegrees",
+            "XpInGridLengths",
+            "YpInGridLengths",
+            "orientationOfTheGridInDegrees",
+            "NrInRadiusOfEarth",
+            "scaleFactorAtReferencePoint",
+            "XRInMetres",
+            "YRInMetres",
+            "centralWavelengthInMicrometres",
+            "pl",
+            "pv",
+        ];
+        for k in post_keys {
+            assert!(is_known_post_key(k, FilterKeyCast::None), "not post: {k}");
+            assert!(
+                eval_meta_key(meta, k, FilterKeyCast::None).is_some(),
+                "eval_meta_key missing post key: {k}"
+            );
+        }
+
+        let tier1_keys = [
+            "edition",
+            "editionNumber",
+            "subCentre",
+            "dataDate",
+            "date",
+            "dataTime",
+            "number",
+            "totalNumber",
+            "discipline",
+            "parameterCategory",
+            "parameterNumber",
+            "table2Version",
+            "gribTablesVersionNo",
+            "indicatorOfParameter",
+            "tablesVersion",
+            "localTablesVersion",
+            "significanceOfReferenceTime",
+            "productionStatusOfProcessedData",
+            "productDefinitionTemplateNumber",
+            "typeOfFirstFixedSurface",
+            "typeOfSecondFixedSurface",
+            "level",
+            "levelist",
+            "localDefinitionNumber",
+            "experimentVersionNumber",
+            "constituentType",
+            "aerosolType",
+            "directionNumber",
+            "frequencyNumber",
+            "numberOfDirections",
+            "numberOfFrequencies",
+            "satelliteSeries",
+            "satelliteNumber",
+            "instrumentType",
+            "NB",
+            "numberOfSpectralBands",
+            "msgOffset",
+            "msgLen",
+            "subIndex",
+        ];
+        for k in tier1_keys {
+            assert!(
+                eval_meta_key(meta, k, FilterKeyCast::None).is_some(),
+                "eval_meta_key missing tier1 key: {k}"
+            );
+        }
+
+        // Filtering on mismatched / absent values for the 20 post keys + 9 tier1 keys returns 0
+        let mismatch_filters = [
+            FilterClause::eq_int("Xo", 12345).unwrap(),
+            FilterClause::eq_int("Yo", 12345).unwrap(),
+            FilterClause::eq_int("numberOfGridUsed", 99999).unwrap(),
+            FilterClause::eq_int("numberOfGridInReference", 1).unwrap(),
+            FilterClause::eq_str("uuidOfHGrid", "00000000-0000-0000-0000-000000000000").unwrap(),
+            FilterClause::eq_float("stretchingFactor", 2.5).unwrap(),
+            FilterClause::eq_float("latitudeOfStretchingPoleInDegrees", 45.0).unwrap(),
+            FilterClause::eq_float("longitudeOfStretchingPoleInDegrees", 45.0).unwrap(),
+            FilterClause::eq_float("standardParallelInDegrees", 45.0).unwrap(),
+            FilterClause::eq_float("centralLongitudeInDegrees", 45.0).unwrap(),
+            FilterClause::eq_float("LapInDegrees", 0.0).unwrap(),
+            FilterClause::eq_float("LopInDegrees", 0.0).unwrap(),
+            FilterClause::eq_float("XpInGridLengths", 100.0).unwrap(),
+            FilterClause::eq_float("YpInGridLengths", 100.0).unwrap(),
+            FilterClause::eq_float("NrInRadiusOfEarth", 6.6).unwrap(),
+            FilterClause::eq_float("scaleFactorAtReferencePoint", 0.9996).unwrap(),
+            FilterClause::eq_float("XRInMetres", 500_000.0).unwrap(),
+            FilterClause::eq_float("YRInMetres", 0.0).unwrap(),
+            FilterClause::eq_int("pl", 4).unwrap(),
+            FilterClause::eq_int("pv", 4).unwrap(),
+            FilterClause::eq_int("discipline", 99).unwrap(),
+            FilterClause::eq_int("parameterCategory", 99).unwrap(),
+            FilterClause::eq_int("parameterNumber", 99).unwrap(),
+            FilterClause::eq_int("indicatorOfParameter", 130).unwrap(),
+            FilterClause::eq_int("productDefinitionTemplateNumber", 99).unwrap(),
+            FilterClause::eq_int("typeOfFirstFixedSurface", 1).unwrap(),
+            FilterClause::eq_int("typeOfSecondFixedSurface", 1).unwrap(),
+            FilterClause::eq_int("constituentType", 5).unwrap(),
+            FilterClause::eq_int("aerosolType", 5).unwrap(),
+        ];
+        for c in mismatch_filters {
+            let pred = FilterPredicate::new(vec![c.clone()]);
+            assert!(!pred.matches_meta(meta), "matches_meta leaked on {:?}", c);
+            assert!(
+                gf.resolve_metadata_filtered(reg, false, false, &pred)
+                    .is_empty(),
+                "resolve_metadata_filtered leaked on {:?}",
+                c
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_centre_grib1_grid_cache_and_step_post_edge_cases() {
+        // 1. Mixed-centre GRIB1 with identical GDS (DRT 192: centre 98 vs 78)
+        let mut g98 = make_grib1_msg(130, 500, [0x41, 0, 0, 0], None);
+        let gds_off = 8 + 28;
+        g98[gds_off + 5] = 192;
+        let mut g78 = g98.clone();
+        g78[8 + 4] = 78;
+        let mut combined = g98;
+        combined.extend_from_slice(&g78);
+        let gf = GribFile::from_bytes(combined);
+        let reg = Registry::global();
+        let metas = gf.resolve_all_meta(reg, false, false);
+        assert_ne!(metas[0].grid.grid_type, metas[1].grid.grid_type);
+
+        // FilterMetaCache must also isolate by centre
+        let mut fcache = FilterMetaCache::new();
+        let m0 = fcache.extract_meta(gf.as_bytes(), &gf.submessages()[0], reg, false);
+        let m1 = fcache.extract_meta(gf.as_bytes(), &gf.submessages()[1], reg, false);
+        assert_ne!(m0.grid.grid_type, m1.grid.grid_type);
+
+        // 2. from_grib_step_post negative ranges, month unit 3, and multi-char units
+        assert_eq!(step_unit_to_seconds_post(3), Some(2_592_000));
+        assert_eq!(
+            from_grib_step_post(&StepValue::Text("-60m--30m".into()), 0),
+            Some(-0.5)
+        );
+        assert_eq!(
+            from_grib_step_post(&StepValue::Text("0--30m".into()), 0),
+            Some(-0.5)
+        );
+        assert_eq!(
+            from_grib_step_post(&StepValue::Text("2x3h".into()), 10),
+            Some(6.0)
+        );
+        assert_eq!(
+            from_grib_step_post(&StepValue::Text("24x15m".into()), 14),
+            Some(6.0)
+        );
+        assert_eq!(
+            from_grib_step_post(&StepValue::Text("12x30m".into()), 15),
+            Some(6.0)
+        );
+        assert_eq!(
+            from_grib_step_post(&StepValue::Text("1M".into()), 3),
+            Some(720.0)
+        );
+        assert_eq!(from_grib_step_post(&StepValue::Int(1), 3), Some(720.0));
     }
 }

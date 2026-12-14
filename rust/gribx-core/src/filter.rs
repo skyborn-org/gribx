@@ -779,14 +779,26 @@ fn scan_one_grib1_seek(
 
     let coded_sec4_len = u24_be(&scratch[s4_off..s4_off + 3]);
     let actual_total = if (raw_tlen & 0x80_0000) != 0 && coded_sec4_len < 120 {
-        (raw_tlen & 0x7f_ffff) * 120 - coded_sec4_len + 4
+        let Some(t) = (raw_tlen & 0x7f_ffff)
+            .checked_mul(120)
+            .and_then(|v| v.checked_sub(coded_sec4_len))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return Ok(None);
+        };
+        t
     } else {
         raw_tlen
     };
-    if actual_total < 40 || msg_start + (actual_total as u64) > file_len {
+    let Some(msg_end) = (actual_total >= 40)
+        .then(|| msg_start.checked_add(actual_total as u64))
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    if msg_end > file_len {
         return Ok(None);
     }
-    let msg_end = msg_start + (actual_total as u64);
     let actual_sec4_len = (msg_end - 4).checked_sub(cursor);
     if actual_sec4_len.is_none_or(|l| l < 11) {
         return Ok(None);

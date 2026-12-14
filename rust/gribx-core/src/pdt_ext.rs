@@ -83,20 +83,29 @@ impl SatellitePdtInfo {
     }
 }
 
-/// Parse GRIB2 Section 4 template body (`&sec4[9..]`) for PDT `4.32`, `4.33`, or `4.34`.
+/// Parse GRIB2 Section 4 template body (`&sec4[9..]`) for satellite PDTs
+/// `4.31`..=`4.35`, `4.40033`, and `4.40034`.
 pub fn parse_grib2_satellite_pdt(pdt: i64, body: &[u8]) -> Option<SatellitePdtInfo> {
-    if !matches!(pdt, 32..=34) || body.len() < 14 {
+    let (nb_off, has_ft, has_eps) = match pdt {
+        31 => (4usize, false, false),
+        35 => (5usize, false, false),
+        32 => (13usize, true, false),
+        33 | 40033 | 34 | 40034 => (13usize, true, true),
+        _ => return None,
+    };
+    if body.len() < nb_off + 1 {
         return None;
     }
-    let nb = body[13];
-    let bands_end = 14usize.checked_add((nb as usize) * 11)?;
+    let nb = body[nb_off];
+    let bands_start = nb_off + 1;
+    let bands_end = bands_start.checked_add((nb as usize) * 11)?;
     if body.len() < bands_end {
         return None;
     }
 
     let mut bands = Vec::with_capacity(nb as usize);
     for idx in 0..(nb as usize) {
-        let off = 14 + idx * 11;
+        let off = bands_start + idx * 11;
         let b = &body[off..off + 11];
         let satellite_series = u16_be(&b[0..2]);
         let satellite_number = u16_be(&b[2..4]);
@@ -124,7 +133,7 @@ pub fn parse_grib2_satellite_pdt(pdt: i64, body: &[u8]) -> Option<SatellitePdtIn
     }
 
     let (type_of_ensemble_forecast, perturbation_number, number_of_forecasts_in_ensemble) =
-        if matches!(pdt, 33 | 34) && body.len() >= bands_end + 3 {
+        if has_eps && body.len() >= bands_end + 3 {
             (
                 Some(body[bands_end]),
                 Some(body[bands_end + 1]),
@@ -134,16 +143,22 @@ pub fn parse_grib2_satellite_pdt(pdt: i64, body: &[u8]) -> Option<SatellitePdtIn
             (None, None, None)
         };
 
+    let (bg_proc, gen_proc_id, unit_tr, forecast_time) = if has_ft {
+        (body[3], body[4], body[8], signed4(&body[9..13]) as i32)
+    } else {
+        (255, body[3], 1, 0)
+    };
+
     let first = bands.first();
     Some(SatellitePdtInfo {
         pdt: pdt as u16,
         parameter_category: body[0],
         parameter_number: body[1],
         type_of_generating_process: body[2],
-        background_process: body[3],
-        generating_process_identifier: body[4],
-        indicator_of_unit_of_time_range: body[8],
-        forecast_time: signed4(&body[9..13]) as i32,
+        background_process: bg_proc,
+        generating_process_identifier: gen_proc_id,
+        indicator_of_unit_of_time_range: unit_tr,
+        forecast_time,
         nb,
         satellite_series: first.map(|b| b.satellite_series),
         satellite_number: first.map(|b| b.satellite_number),
@@ -840,6 +855,7 @@ fn has_eps_3_after_horiz(pdt: i64) -> bool {
             | 43
             | 45
             | 47
+            | 49
             | 54
             | 58
             | 59
@@ -855,13 +871,35 @@ fn has_eps_3_after_horiz(pdt: i64) -> bool {
             | 83
             | 84
             | 85
+            | 92
+            | 94
+            | 96
+            | 98
             | 104
+            | 109
+            | 111
+    )
+}
+
+#[inline]
+fn is_known_pdt_layout(pdt: i64) -> bool {
+    matches!(
+        pdt,
+        0..=15
+            | 31..=35
+            | 40..=51
+            | 53..=63
+            | 67..=68
+            | 70..=73
+            | 76..=116
+            | 40033
+            | 40034
     )
 }
 
 #[inline]
 pub(crate) fn ft_len_for_pdt(pdt: i64, sec4_len: usize, nv: usize) -> usize {
-    if pdt == 88 {
+    if matches!(pdt, 88 | 92..=98) {
         3
     } else if pdt == 44 && sec4_len.saturating_sub(4 * nv) == 45 {
         9
@@ -886,7 +924,7 @@ pub(crate) struct Grib2PdtLayout {
 #[inline]
 fn pdt_prefix_len_from_body(pdt: i64, b: &[u8]) -> Option<usize> {
     match pdt {
-        0..=15 | 60 | 61 | 86..=88 | 91 | 105..=107 => Some(0),
+        0..=15 | 60 | 61 | 86..=88 | 91 | 105..=107 | 112 => Some(0),
         40..=43 => Some(2),
         57 | 58 | 67 | 68 => {
             if b.len() < 11 {
@@ -910,7 +948,14 @@ fn pdt_prefix_len_from_body(pdt: i64, b: &[u8]) -> Option<usize> {
         55 | 56 | 59 | 62 | 63 => Some(6),
         70..=73 | 89 | 90 => Some(5),
         99..=102 => Some(8),
-        103 | 104 => Some(11),
+        103 | 104 | 108..=111 => Some(11),
+        113..=116 => {
+            if b.len() < 8 {
+                return None;
+            }
+            let na = b[7] as usize;
+            Some(24 + na)
+        }
         _ => None,
     }
 }
@@ -928,20 +973,30 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
     let pdt = u16_be(&sec4[7..9]) as i64;
     let b = &sec4[9..];
 
-    if matches!(pdt, 32..=34) {
-        if b.len() < 14 {
+    if matches!(pdt, 31..=35 | 40033 | 40034) {
+        let nb_off = match pdt {
+            31 => 4usize,
+            35 => 5usize,
+            _ => 13usize,
+        };
+        if b.len() <= nb_off {
             return Err(format!(
                 "truncated GRIB2 Section 4 for PDT 4.{pdt} ({} bytes)",
                 sec4_len
             ));
         }
-        let nb = b[13] as usize;
-        let bands_end = 9 + 14 + nb * 11;
-        let (number_pos, total_number_pos) = if matches!(pdt, 33 | 34) && bands_end + 3 <= sec4_len
-        {
+        let nb = b[nb_off] as usize;
+        let bands_end = 9 + nb_off + 1 + nb * 11;
+        let has_eps = matches!(pdt, 33 | 34 | 40033 | 40034);
+        let (number_pos, total_number_pos) = if has_eps && bands_end + 3 <= sec4_len {
             (Some(bands_end + 1), Some(bands_end + 2))
         } else {
             (None, None)
+        };
+        let stat_pos = if matches!(pdt, 34 | 40034) && bands_end + 3 + 12 <= sec4_len {
+            Some(bands_end + 3)
+        } else {
+            None
         };
         return Ok(Grib2PdtLayout {
             pdt,
@@ -950,7 +1005,7 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
             surf_pos: None,
             number_pos,
             total_number_pos,
-            stat_pos: None,
+            stat_pos,
         });
     }
 
@@ -1076,6 +1131,13 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
                 total_number_pos = Some(stat_end + 1);
             }
         }
+    } else if matches!(pdt, 115 | 116) {
+        if pos + 9 <= sec4_len {
+            pos += 9;
+            if pdt == 116 && pos + 12 <= sec4_len {
+                stat_pos = Some(pos);
+            }
+        }
     } else if is_statistical_pdt(pdt) && pos + 12 <= sec4_len {
         stat_pos = Some(pos);
     }
@@ -1105,20 +1167,18 @@ pub(crate) fn extract_grib2_pdt_tier1(
     out.parameter_category = b[0] as i64;
     out.parameter_number = b[1] as i64;
 
-    if matches!(pdt, 32..=34) {
-        if b.len() >= 14 {
-            let nb = b[13] as usize;
-            out.nb = Some(nb as i64);
-            let bands_end = 14 + nb * 11;
-            if nb > 0 && b.len() >= 14 + 11 {
-                out.satellite_series = Some(u16_be(&b[14..16]) as i64);
-                out.satellite_number = Some(u16_be(&b[16..18]) as i64);
-                out.instrument_type = Some(u16_be(&b[18..20]) as i64);
-            }
-            if matches!(pdt, 33 | 34) && b.len() >= bands_end + 3 {
-                out.number = Some(b[bands_end + 1] as i64);
-                out.total_number = Some(b[bands_end + 2] as i64);
-            }
+    if !is_known_pdt_layout(pdt) {
+        return out;
+    }
+
+    if matches!(pdt, 31..=35 | 40033 | 40034) {
+        if let Some(sat) = parse_grib2_satellite_pdt(pdt, b) {
+            out.nb = Some(i64::from(sat.nb));
+            out.satellite_series = sat.satellite_series.map(i64::from);
+            out.satellite_number = sat.satellite_number.map(i64::from);
+            out.instrument_type = sat.instrument_type.map(i64::from);
+            out.number = sat.perturbation_number.map(i64::from);
+            out.total_number = sat.number_of_forecasts_in_ensemble.map(i64::from);
         }
         return out;
     }
@@ -1151,28 +1211,36 @@ pub(crate) fn extract_grib2_pdt_tier1(
             if pos + 13 > b.len() {
                 return out;
             }
-            out.aerosol_type = Some(u16_be(&b[pos..pos + 2]) as i64);
+            let at = u16_be(&b[pos..pos + 2]) as i64;
+            out.aerosol_type = Some(at);
+            out.constituent_type = Some(at);
             pos += 13;
         }
         48 | 49 => {
             if pos + 24 > b.len() {
                 return out;
             }
-            out.aerosol_type = Some(u16_be(&b[pos..pos + 2]) as i64);
+            let at = u16_be(&b[pos..pos + 2]) as i64;
+            out.aerosol_type = Some(at);
+            out.constituent_type = Some(at);
             pos += 24;
         }
         80 | 81 => {
             if pos + 25 > b.len() {
                 return out;
             }
-            out.aerosol_type = Some(u16_be(&b[pos..pos + 2]) as i64);
+            let at = u16_be(&b[pos..pos + 2]) as i64;
+            out.aerosol_type = Some(at);
+            out.constituent_type = Some(at);
             pos += 25;
         }
         82..=84 => {
             if pos + 14 > b.len() {
                 return out;
             }
-            out.aerosol_type = Some(u16_be(&b[pos..pos + 2]) as i64);
+            let at = u16_be(&b[pos..pos + 2]) as i64;
+            out.aerosol_type = Some(at);
+            out.constituent_type = Some(at);
             pos += 14;
         }
         53 | 54 => {
@@ -1185,7 +1253,7 @@ pub(crate) fn extract_grib2_pdt_tier1(
         55 | 56 | 59 | 62 | 63 => {
             pos += 6;
         }
-        70..=73 | 89 | 90 => {
+        70..=73 | 89 | 90 | 93 | 94 | 97 | 98 => {
             pos += 5;
         }
         99..=102 => {
@@ -1198,8 +1266,15 @@ pub(crate) fn extract_grib2_pdt_tier1(
             out.number_of_frequencies = Some(u16_be(&b[pos + 6..pos + 8]) as i64);
             pos += 8;
         }
-        103 | 104 => {
+        103 | 104 | 108..=111 => {
             pos += 11;
+        }
+        113..=116 => {
+            if pos + 6 > b.len() {
+                return out;
+            }
+            let na = b[pos + 5] as usize;
+            pos += 24 + na;
         }
         _ => {}
     }
@@ -1256,16 +1331,107 @@ pub(crate) fn extract_grib2_pdt_tier1(
         } else if pdt == 107 && stat_end + 2 <= b.len() {
             out.total_number = Some(b[stat_end + 1] as i64);
         }
+    } else if matches!(pdt, 115 | 116) && pos + 9 <= b.len() {
+        out.number = Some(u32_be(&b[pos + 1..pos + 5]) as i64);
+        out.total_number = Some(u32_be(&b[pos + 5..pos + 9]) as i64);
     }
 
     out
 }
 
 #[inline]
-fn push_opt_extra(extra: &mut Vec<(String, i64)>, name: &str, val: Option<i64>) {
-    if let Some(v) = val {
-        extra.push((name.to_string(), v));
+fn push_opt_or_missing(
+    extra_ints: &mut Vec<(String, i64)>,
+    extra_missing: &mut Vec<String>,
+    name: &str,
+    val: Option<i64>,
+) {
+    match val {
+        Some(v) => extra_ints.push((name.to_string(), v)),
+        None => extra_missing.push(name.to_string()),
     }
+}
+
+fn parse_optical_block(slice: &[u8], f: &mut Grib2Fields) -> (u8, Option<f64>, Option<f64>) {
+    let tow = slice[0];
+    let sf1_wl = signed1_opt(slice[1]);
+    let sv1_wl = signed4_opt(&slice[2..6]);
+    let sf2_wl = signed1_opt(slice[6]);
+    let sv2_wl = signed4_opt(&slice[7..11]);
+    f.extra_ints
+        .push(("typeOfWavelengthInterval".into(), tow as i64));
+    push_opt_or_missing(
+        &mut f.extra_ints,
+        &mut f.extra_missing,
+        "scaleFactorOfFirstWavelength",
+        sf1_wl,
+    );
+    push_opt_or_missing(
+        &mut f.extra_ints,
+        &mut f.extra_missing,
+        "scaledValueOfFirstWavelength",
+        sv1_wl,
+    );
+    push_opt_or_missing(
+        &mut f.extra_ints,
+        &mut f.extra_missing,
+        "scaleFactorOfSecondWavelength",
+        sf2_wl,
+    );
+    push_opt_or_missing(
+        &mut f.extra_ints,
+        &mut f.extra_missing,
+        "scaledValueOfSecondWavelength",
+        sv2_wl,
+    );
+    (
+        tow,
+        decode_scaled_u32_opt(sf1_wl, sv1_wl),
+        decode_scaled_u32_opt(sf2_wl, sv2_wl),
+    )
+}
+
+fn parse_local_time_block(
+    b: &[u8],
+    mut pos: usize,
+    pdt_u16: u16,
+    f: &mut Grib2Fields,
+) -> Option<SpecializedPdtInfo> {
+    if pos + 2 > b.len() {
+        return None;
+    }
+    let method = b[pos];
+    let n_fc = b[pos + 1];
+    pos += 2;
+    f.extra_ints.push(("localTimeMethod".into(), method as i64));
+    f.extra_ints
+        .push(("numberOfForecastsUsedInLocalTime".into(), n_fc as i64));
+    let mut entries = Vec::with_capacity(n_fc as usize);
+    for _ in 0..(n_fc as usize) {
+        if pos + 18 > b.len() {
+            break;
+        }
+        entries.push(LocalTimeForecastEntry {
+            year: u16_be(&b[pos..pos + 2]),
+            month: b[pos + 2],
+            day: b[pos + 3],
+            hour: b[pos + 4],
+            minute: b[pos + 5],
+            second: b[pos + 6],
+            indicator_of_unit_for_forecast_time: b[pos + 7],
+            forecast_time: u32_be(&b[pos + 8..pos + 12]),
+            number_of_time_increments: b[pos + 12],
+            indicator_of_unit_for_time_increment: b[pos + 13],
+            time_increment: u32_be(&b[pos + 14..pos + 18]),
+        });
+        pos += 18;
+    }
+    Some(SpecializedPdtInfo::LocalTime(LocalTimePdtInfo {
+        pdt: pdt_u16,
+        local_time_method: method,
+        number_of_forecasts_used_in_local_time: n_fc,
+        forecasts: entries,
+    }))
 }
 
 fn parse_stat_block(b: &[u8], mut pos: usize, f: &mut Grib2Fields) -> usize {
@@ -1332,6 +1498,50 @@ pub(crate) fn parse_grib2_pdt_full(
     }
     f.parameter_category = b[0] as i64;
     f.parameter_number = b[1] as i64;
+    if !is_known_pdt_layout(pdt) {
+        return out;
+    }
+
+    if matches!(pdt, 31..=35 | 40033 | 40034) {
+        if let Some(sat) = parse_grib2_satellite_pdt(pdt, b) {
+            f.type_of_generating_process = i64::from(sat.type_of_generating_process);
+            f.background_process = i64::from(sat.background_process);
+            f.generating_process_identifier = i64::from(sat.generating_process_identifier);
+            f.indicator_of_unit_of_time_range = i64::from(sat.indicator_of_unit_of_time_range);
+            f.forecast_time = i64::from(sat.forecast_time);
+            f.extra_ints.push(("NB".into(), i64::from(sat.nb)));
+            if let Some(band0) = sat.bands.first() {
+                f.extra_ints
+                    .push(("satelliteSeries".into(), i64::from(band0.satellite_series)));
+                f.extra_ints
+                    .push(("satelliteNumber".into(), i64::from(band0.satellite_number)));
+                f.extra_ints
+                    .push(("instrumentType".into(), i64::from(band0.instrument_type)));
+                push_opt_or_missing(
+                    &mut f.extra_ints,
+                    &mut f.extra_missing,
+                    "scaleFactorOfCentralWaveNumber",
+                    band0.scale_factor_of_central_wave_number.map(i64::from),
+                );
+                push_opt_or_missing(
+                    &mut f.extra_ints,
+                    &mut f.extra_missing,
+                    "scaledValueOfCentralWaveNumber",
+                    band0.scaled_value_of_central_wave_number.map(i64::from),
+                );
+            }
+            out.number = sat.perturbation_number.map(i64::from);
+            out.total_number = sat.number_of_forecasts_in_ensemble.map(i64::from);
+            if matches!(pdt, 34 | 40034) {
+                let bands_end = 14usize + (sat.nb as usize) * 11;
+                if bands_end + 3 + 12 <= b.len() {
+                    parse_stat_block(b, bands_end + 3, f);
+                }
+            }
+        }
+        return out;
+    }
+
     let mut pos = 2usize;
     let pdt_u16 = pdt as u16;
 
@@ -1410,6 +1620,7 @@ pub(crate) fn parse_grib2_pdt_full(
             }
             let aerosol_type = u16_be(&b[pos..pos + 2]);
             f.aerosol_type = Some(aerosol_type as i64);
+            f.constituent_type = Some(aerosol_type as i64);
             pos += 2;
 
             let source_sink = if has_source {
@@ -1429,30 +1640,36 @@ pub(crate) fn parse_grib2_pdt_full(
             let sv2_size = signed4_opt(&b[pos + 7..pos + 11]);
             f.extra_ints
                 .push(("typeOfSizeInterval".into(), type_of_size as i64));
-            push_opt_extra(&mut f.extra_ints, "scaleFactorOfFirstSize", sf1_size);
-            push_opt_extra(&mut f.extra_ints, "scaledValueOfFirstSize", sv1_size);
-            push_opt_extra(&mut f.extra_ints, "scaleFactorOfSecondSize", sf2_size);
-            push_opt_extra(&mut f.extra_ints, "scaledValueOfSecondSize", sv2_size);
+            push_opt_or_missing(
+                &mut f.extra_ints,
+                &mut f.extra_missing,
+                "scaleFactorOfFirstSize",
+                sf1_size,
+            );
+            push_opt_or_missing(
+                &mut f.extra_ints,
+                &mut f.extra_missing,
+                "scaledValueOfFirstSize",
+                sv1_size,
+            );
+            push_opt_or_missing(
+                &mut f.extra_ints,
+                &mut f.extra_missing,
+                "scaleFactorOfSecondSize",
+                sf2_size,
+            );
+            push_opt_or_missing(
+                &mut f.extra_ints,
+                &mut f.extra_missing,
+                "scaledValueOfSecondSize",
+                sv2_size,
+            );
             pos += 11;
 
             let (type_of_wl, first_wl, second_wl) = if has_optical {
-                let tow = b[pos];
-                let sf1_wl = signed1_opt(b[pos + 1]);
-                let sv1_wl = signed4_opt(&b[pos + 2..pos + 6]);
-                let sf2_wl = signed1_opt(b[pos + 6]);
-                let sv2_wl = signed4_opt(&b[pos + 7..pos + 11]);
-                f.extra_ints
-                    .push(("typeOfWavelengthInterval".into(), tow as i64));
-                push_opt_extra(&mut f.extra_ints, "scaleFactorOfFirstWavelength", sf1_wl);
-                push_opt_extra(&mut f.extra_ints, "scaledValueOfFirstWavelength", sv1_wl);
-                push_opt_extra(&mut f.extra_ints, "scaleFactorOfSecondWavelength", sf2_wl);
-                push_opt_extra(&mut f.extra_ints, "scaledValueOfSecondWavelength", sv2_wl);
+                let (tow, w1, w2) = parse_optical_block(&b[pos..pos + 11], f);
                 pos += 11;
-                (
-                    Some(tow),
-                    decode_scaled_u32_opt(sf1_wl, sv1_wl),
-                    decode_scaled_u32_opt(sf2_wl, sv2_wl),
-                )
+                (Some(tow), w1, w2)
             } else {
                 (None, None, None)
             };
@@ -1524,7 +1741,7 @@ pub(crate) fn parse_grib2_pdt_full(
                 attribute_of_tile: attr_of_tile,
             }));
         }
-        70..=73 | 89 | 90 => {
+        70..=73 | 89 | 90 | 93 | 94 | 97 | 98 => {
             if pos + 5 > b.len() {
                 return out;
             }
@@ -1582,23 +1799,27 @@ pub(crate) fn parse_grib2_pdt_full(
             let sv_high = u32_opt(&b[pos + 7..pos + 11]);
             f.extra_ints
                 .push(("typeOfWavePeriodInterval".into(), towp as i64));
-            push_opt_extra(
+            push_opt_or_missing(
                 &mut f.extra_ints,
+                &mut f.extra_missing,
                 "scaleFactorOfLowerWavePeriodLimit",
                 sf_low,
             );
-            push_opt_extra(
+            push_opt_or_missing(
                 &mut f.extra_ints,
+                &mut f.extra_missing,
                 "scaledValueOfLowerWavePeriodLimit",
                 sv_low,
             );
-            push_opt_extra(
+            push_opt_or_missing(
                 &mut f.extra_ints,
+                &mut f.extra_missing,
                 "scaleFactorOfUpperWavePeriodLimit",
                 sf_high,
             );
-            push_opt_extra(
+            push_opt_or_missing(
                 &mut f.extra_ints,
+                &mut f.extra_missing,
                 "scaledValueOfUpperWavePeriodLimit",
                 sv_high,
             );
@@ -1611,6 +1832,35 @@ pub(crate) fn parse_grib2_pdt_full(
                     upper_wave_period_limit: decode_scaled_u32_opt(sf_high, sv_high),
                 },
             ));
+        }
+        108..=111 => {
+            if pos + 11 > b.len() {
+                return out;
+            }
+            let _ = parse_optical_block(&b[pos..pos + 11], f);
+            pos += 11;
+        }
+        113..=116 => {
+            if pos + 6 > b.len() {
+                return out;
+            }
+            let tile_class = b[pos];
+            let type_of_tile = u16_be(&b[pos + 1..pos + 3]);
+            let na = b[pos + 5] as usize;
+            let need = 24 + na;
+            if pos + need > b.len() {
+                return out;
+            }
+            let attr_of_tile = if na > 0 { b[pos + 6] } else { 0 };
+            let tile_idx = b[pos + 7 + na];
+            f.extra_ints
+                .push(("tileClassification".into(), tile_class as i64));
+            f.extra_ints
+                .push(("typeOfTile".into(), type_of_tile as i64));
+            f.extra_ints.push(("tileIndex".into(), tile_idx as i64));
+            f.extra_ints
+                .push(("attributeOfTile".into(), attr_of_tile as i64));
+            pos += need;
         }
         _ => {}
     }
@@ -1692,6 +1942,17 @@ pub(crate) fn parse_grib2_pdt_full(
                 model_version_date: mdate,
                 model_version_time: mtime,
             }));
+        }
+        if matches!(pdt, 92 | 94 | 96 | 98) {
+            if matches!(pdt, 96 | 98) {
+                if pos + 7 <= b.len() {
+                    pos += 7;
+                } else {
+                    return out;
+                }
+            }
+            out.specialized = parse_local_time_block(b, pos, pdt_u16, f);
+            return out;
         }
     } else {
         match pdt {
@@ -1868,41 +2129,16 @@ pub(crate) fn parse_grib2_pdt_full(
                     }
                 }
             }
-            88 => {
-                if pos + 2 <= b.len() {
-                    let method = b[pos];
-                    let n_fc = b[pos + 1];
-                    pos += 2;
-                    f.extra_ints.push(("localTimeMethod".into(), method as i64));
-                    f.extra_ints
-                        .push(("numberOfForecastsUsedInLocalTime".into(), n_fc as i64));
-                    let mut entries = Vec::with_capacity(n_fc as usize);
-                    for _ in 0..(n_fc as usize) {
-                        if pos + 18 > b.len() {
-                            break;
-                        }
-                        entries.push(LocalTimeForecastEntry {
-                            year: u16_be(&b[pos..pos + 2]),
-                            month: b[pos + 2],
-                            day: b[pos + 3],
-                            hour: b[pos + 4],
-                            minute: b[pos + 5],
-                            second: b[pos + 6],
-                            indicator_of_unit_for_forecast_time: b[pos + 7],
-                            forecast_time: u32_be(&b[pos + 8..pos + 12]),
-                            number_of_time_increments: b[pos + 12],
-                            indicator_of_unit_for_time_increment: b[pos + 13],
-                            time_increment: u32_be(&b[pos + 14..pos + 18]),
-                        });
-                        pos += 18;
+            88 | 93 | 95 | 97 => {
+                if matches!(pdt, 95 | 97) {
+                    if pos + 7 <= b.len() {
+                        pos += 7;
+                    } else {
+                        return out;
                     }
-                    out.specialized = Some(SpecializedPdtInfo::LocalTime(LocalTimePdtInfo {
-                        pdt: pdt_u16,
-                        local_time_method: method,
-                        number_of_forecasts_used_in_local_time: n_fc,
-                        forecasts: entries,
-                    }));
                 }
+                out.specialized = parse_local_time_block(b, pos, pdt_u16, f);
+                return out;
             }
             105..=107 => {
                 pos = parse_stat_block(b, pos, f);
@@ -1914,6 +2150,24 @@ pub(crate) fn parse_grib2_pdt_full(
                     out.total_number = Some(b[pos + 1] as i64);
                 }
                 return out;
+            }
+            112 => {
+                pos = parse_stat_block(b, pos, f);
+                if pos + 13 <= b.len() {
+                    f.probability_type = Some(b[pos + 2] as i64);
+                    f.scale_factor_of_lower_limit = signed1_opt(b[pos + 3]);
+                    f.scaled_value_of_lower_limit = signed4_opt(&b[pos + 4..pos + 8]);
+                    f.scale_factor_of_upper_limit = signed1_opt(b[pos + 8]);
+                    f.scaled_value_of_upper_limit = signed4_opt(&b[pos + 9..pos + 13]);
+                }
+                return out;
+            }
+            115 | 116 => {
+                if pos + 9 <= b.len() {
+                    out.number = Some(u32_be(&b[pos + 1..pos + 5]) as i64);
+                    out.total_number = Some(u32_be(&b[pos + 5..pos + 9]) as i64);
+                    pos += 9;
+                }
             }
             _ => {}
         }
@@ -2999,9 +3253,91 @@ for pdt, kvs in cases:
         assert_eq!(l100.number_pos, Some(31));
         assert_eq!(l100.total_number_pos, Some(32));
 
-        // Unsupported PDT 4.95 must return Err
+        // Unsupported PDT 4.95 / 4.999 must return Err for Section 4 mutation
         let mut s4_95 = vec![0u8; 40];
         s4_95[7..9].copy_from_slice(&95u16.to_be_bytes());
         assert!(compute_grib2_pdt_layout(&s4_95).is_err());
+
+        let mut s4_999 = vec![0u8; 40];
+        s4_999[7..9].copy_from_slice(&999u16.to_be_bytes());
+        assert!(compute_grib2_pdt_layout(&s4_999).is_err());
+    }
+
+    #[test]
+    fn extended_pdts_and_unknown_pdt_guard() {
+        // 1. Unknown future PDT 4.250 must not read shifted bytes as level/forecastTime
+        let mut body_unknown = vec![0u8; 32];
+        body_unknown[0] = 0;
+        body_unknown[1] = 0;
+        // Put plausible-looking surface=100, val=50000 at standard offsets 13..19
+        body_unknown[13] = 100;
+        body_unknown[15..19].copy_from_slice(&50_000u32.to_be_bytes());
+        let mut f_unk = Grib2Fields::default();
+        f_unk.product_definition_template_number = 250;
+        let parsed_unk = parse_grib2_pdt_full(250, &body_unknown, 9 + 32, 0, &mut f_unk);
+        assert!(parsed_unk.number.is_none());
+        assert!(f_unk.type_of_first_fixed_surface.is_none());
+        assert_eq!(f_unk.forecast_time, 0);
+        let t1_unk = extract_grib2_pdt_tier1(250, &body_unknown, 9 + 32, 0);
+        assert!(t1_unk.type_of_first_fixed_surface.is_none());
+
+        // 2. PDT 4.115/4.116 4-byte LEPS ensemble numbers & generalised_tile
+        for pdt in [115i64, 116] {
+            let na = 1usize;
+            let body_len = 2 + (24 + na) + 11 + 12 + 9 + if pdt == 116 { 24 } else { 0 };
+            let mut b = vec![0u8; body_len];
+            b[7] = na as u8;
+            let ft_off = 2 + 24 + na;
+            b[ft_off + 6] = 1; // hours
+            b[ft_off + 7..ft_off + 11].copy_from_slice(&3i32.to_be_bytes());
+            let surf_off = ft_off + 11;
+            b[surf_off] = 100;
+            b[surf_off + 2..surf_off + 6].copy_from_slice(&50_000u32.to_be_bytes());
+            let leps_off = surf_off + 12;
+            b[leps_off + 1..leps_off + 5].copy_from_slice(&4u32.to_be_bytes());
+            b[leps_off + 5..leps_off + 9].copy_from_slice(&20u32.to_be_bytes());
+            if pdt == 116 {
+                let st_off = leps_off + 9;
+                b[st_off + 7] = 1; // nr = 1
+                b[st_off + 12] = 1; // accum
+                b[st_off + 13] = 2; // tti
+                b[st_off + 14] = 1; // hours
+                b[st_off + 15..st_off + 19].copy_from_slice(&6u32.to_be_bytes());
+            }
+            let mut f = Grib2Fields::default();
+            f.product_definition_template_number = pdt;
+            let parsed = parse_grib2_pdt_full(pdt, &b, 9 + b.len(), 0, &mut f);
+            assert_eq!(parsed.number, Some(4));
+            assert_eq!(parsed.total_number, Some(20));
+            assert_eq!(f.type_of_first_fixed_surface, Some(100));
+            assert_eq!(f.scaled_value_of_first_fixed_surface, Some(50_000));
+            if pdt == 116 {
+                assert_eq!(f.time_ranges.len(), 1);
+                assert_eq!(f.time_ranges[0].length_of_time_range, 6);
+            }
+            let t1 = extract_grib2_pdt_tier1(pdt, &b, 9 + b.len(), 0);
+            assert_eq!(t1.number, Some(4));
+            assert_eq!(t1.total_number, Some(20));
+        }
+
+        // 3. PDT 4.40034 satellite + ens + statistical
+        let mut b40034 = vec![0u8; 14 + 3 + 24];
+        b40034[8] = 1; // hours
+        b40034[9..13].copy_from_slice(&3i32.to_be_bytes());
+        b40034[13] = 0; // nb = 0
+        b40034[15] = 4; // pert
+        b40034[16] = 20; // tot
+        b40034[17 + 7] = 1; // nr = 1
+        b40034[17 + 12] = 1; // accum
+        b40034[17 + 13] = 2; // tti
+        b40034[17 + 14] = 1; // hours
+        b40034[17 + 15..17 + 19].copy_from_slice(&6u32.to_be_bytes());
+        let mut f40034 = Grib2Fields::default();
+        f40034.product_definition_template_number = 40034;
+        let p40034 = parse_grib2_pdt_full(40034, &b40034, 9 + b40034.len(), 0, &mut f40034);
+        assert_eq!(p40034.number, Some(4));
+        assert_eq!(p40034.total_number, Some(20));
+        assert_eq!(f40034.time_ranges.len(), 1);
+        assert_eq!(f40034.time_ranges[0].length_of_time_range, 6);
     }
 }

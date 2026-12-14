@@ -1,0 +1,604 @@
+"""Regression and ecCodes oracle parity tests for header scanning, PDTs, local sections, validation, and registry."""
+
+from __future__ import annotations
+
+import io
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+
+import pytest
+
+import gribx
+
+sys.dont_write_bytecode = True
+
+
+def _split_grib2_sections(raw: bytes) -> dict[int, bytes]:
+    pos = 16
+    spans: dict[int, bytes] = {}
+    while pos < len(raw) - 4:
+        slen = int.from_bytes(raw[pos : pos + 4], "big")
+        spans[raw[pos + 4]] = raw[pos : pos + slen]
+        pos += slen
+    return spans
+
+
+def test_grib1_gribex_underflow_no_panic() -> None:
+    """Malformed GRIB1 GRIBEX >16 MiB header with small Section 4 length must not panic."""
+    for msg_start in (0, 4, 8):
+        for sec4_len in (0, 1, 5, 119):
+            buf = bytearray(msg_start + 8 + 28 + 4)
+            if msg_start >= 4:
+                buf[0:4] = b"7777"
+            buf[msg_start : msg_start + 8] = b"GRIB\x80\x00\x00\x01"
+            buf[msg_start + 8 : msg_start + 11] = (28).to_bytes(3, "big")
+            s4_off = msg_start + 8 + 28
+            buf[s4_off : s4_off + 3] = sec4_len.to_bytes(3, "big")
+            idx = gribx.GribIndex.from_bytes(bytes(buf))
+            assert len(idx) == 0
+
+
+def test_probe_file_metadata_multimember_zip_and_tar(tmp_path: Path) -> None:
+    """probe_file_metadata must handle multi-member .zip and .tar archives without panicking."""
+    eccodes = pytest.importorskip("eccodes")
+
+    g = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+    try:
+        eccodes.codes_set(g, "shortName", "t")
+        msg_a = bytes(eccodes.codes_get_message(g))
+        eccodes.codes_set(g, "level", 850)
+        msg_b = bytes(eccodes.codes_get_message(g))
+    finally:
+        eccodes.codes_release(g)
+
+    zpath = tmp_path / "two_members.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("a.grib2", msg_a)
+        zf.writestr("b.grib2", msg_b)
+
+    tpath = tmp_path / "two_members.tar"
+    with tarfile.open(tpath, "w") as tf:
+        for name, payload in (("a.grib2", msg_a), ("b.grib2", msg_b)):
+            ti = tarfile.TarInfo(name=name)
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+
+    for arch in (zpath, tpath):
+        probed = gribx.probe_file_metadata(str(arch))
+        indexed = gribx.GribIndex.open(str(arch)).metadata()
+        assert len(probed) == 2
+        assert len(indexed) == 2
+        assert [m["level"] for m in probed] == [m["level"] for m in indexed]
+        assert [m["shortName"] for m in probed] == [m["shortName"] for m in indexed]
+
+
+def test_filter_by_keys_all_projection_and_unstructured_post_keys() -> None:
+    """Filtering on projection/unstructured/list post keys must not silently bypass mismatches."""
+    eccodes = pytest.importorskip("eccodes")
+
+    g = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+    try:
+        eccodes.codes_set(g, "gridDefinitionTemplateNumber", 101)
+        eccodes.codes_set(g, "numberOfGridUsed", 12)
+        eccodes.codes_set(g, "numberOfGridInReference", 1)
+        raw101 = bytes(eccodes.codes_get_message(g))
+    finally:
+        eccodes.codes_release(g)
+
+    assert len(gribx.GribIndex.from_bytes(raw101, filter_by_keys={"numberOfGridUsed": 12})) == 1
+    assert len(gribx.GribIndex.from_bytes(raw101, filter_by_keys={"numberOfGridUsed": 99999})) == 0
+    assert len(gribx.GribIndex.from_bytes(raw101, filter_by_keys={"numberOfGridInReference": 1})) == 1
+    assert len(gribx.GribIndex.from_bytes(raw101, filter_by_keys={"numberOfGridInReference": 9})) == 0
+
+    g2 = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+    try:
+        raw_ll = bytes(eccodes.codes_get_message(g2))
+    finally:
+        eccodes.codes_release(g2)
+
+    mismatches = [
+        ("standardParallelInDegrees", 45.0),
+        ("centralLongitudeInDegrees", 10.0),
+        ("uuidOfHGrid", "00000000-0000-0000-0000-000000000000"),
+        ("Xo", 12345),
+        ("Yo", 12345),
+        ("stretchingFactor", 2.5),
+        ("latitudeOfStretchingPoleInDegrees", 45.0),
+        ("longitudeOfStretchingPoleInDegrees", 45.0),
+        ("LapInDegrees", 0.0),
+        ("LopInDegrees", 0.0),
+        ("XpInGridLengths", 100.0),
+        ("YpInGridLengths", 100.0),
+        ("NrInRadiusOfEarth", 6.6),
+        ("scaleFactorAtReferencePoint", 0.9996),
+        ("XRInMetres", 500_000.0),
+        ("YRInMetres", 0.0),
+        ("pl", 4),
+        ("pv", 4),
+    ]
+    for key, val in mismatches:
+        assert len(gribx.GribIndex.from_bytes(raw_ll, filter_by_keys={key: val})) == 0, key
+
+
+def test_grib2_concept_missing_sentinels_aerosol_gdt101_and_satellite_parity() -> None:
+    """Missing FieldVal sentinels, aerosol constituentType alias, GDT 101, and satellite PDTs match ecCodes."""
+    eccodes = pytest.importorskip("eccodes")
+
+    def oracle(raw: bytes) -> tuple[tuple[str, int, str, str, str], tuple[str, int, str, str, str]]:
+        g = eccodes.codes_new_from_message(raw)
+        try:
+            ec = (
+                eccodes.codes_get_string(g, "shortName"),
+                int(eccodes.codes_get_long(g, "paramId")),
+                eccodes.codes_get_string(g, "name"),
+                eccodes.codes_get_string(g, "units"),
+                eccodes.codes_get_string(g, "cfVarName"),
+            )
+        finally:
+            eccodes.codes_release(g)
+        m = gribx.GribIndex.from_bytes(raw).metadata()[0]
+        gx = (m["shortName"], int(m["paramId"]), m["name"], m["units"], m["cfVarName"])
+        return ec, gx
+
+    # 1. CAMS PM2.5 (PDT 44, missing 2nd size)
+    g = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+    try:
+        eccodes.codes_set(g, "centre", 98)
+        eccodes.codes_set(g, "tablesVersion", 34)
+        eccodes.codes_set(g, "productDefinitionTemplateNumber", 44)
+        eccodes.codes_set(g, "discipline", 0)
+        eccodes.codes_set(g, "parameterCategory", 20)
+        eccodes.codes_set(g, "parameterNumber", 0)
+        eccodes.codes_set(g, "aerosolType", 62026)
+        eccodes.codes_set(g, "typeOfSizeInterval", 5)
+        eccodes.codes_set(g, "scaleFactorOfFirstSize", 7)
+        eccodes.codes_set(g, "scaledValueOfFirstSize", 25)
+        eccodes.codes_set_missing(g, "scaleFactorOfSecondSize")
+        eccodes.codes_set_missing(g, "scaledValueOfSecondSize")
+        raw_pm25 = bytes(eccodes.codes_get_message(g))
+    finally:
+        eccodes.codes_release(g)
+    ec, gx = oracle(raw_pm25)
+    assert gx == ec and gx[0] == "pm2p5"
+
+    # 2. CAMS AOD 550nm (PDT 48, missing 2nd wavelength)
+    g = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+    try:
+        eccodes.codes_set(g, "centre", 98)
+        eccodes.codes_set(g, "tablesVersion", 34)
+        eccodes.codes_set(g, "productDefinitionTemplateNumber", 48)
+        eccodes.codes_set(g, "discipline", 0)
+        eccodes.codes_set(g, "parameterCategory", 20)
+        eccodes.codes_set(g, "parameterNumber", 102)
+        eccodes.codes_set(g, "aerosolType", 62012)
+        eccodes.codes_set(g, "typeOfWavelengthInterval", 11)
+        eccodes.codes_set(g, "scaleFactorOfFirstWavelength", 9)
+        eccodes.codes_set(g, "scaledValueOfFirstWavelength", 550)
+        eccodes.codes_set_missing(g, "scaleFactorOfSecondWavelength")
+        eccodes.codes_set_missing(g, "scaledValueOfSecondWavelength")
+        eccodes.codes_set(g, "typeOfFirstFixedSurface", 1)
+        eccodes.codes_set(g, "typeOfSecondFixedSurface", 8)
+        raw_aod = bytes(eccodes.codes_get_message(g))
+    finally:
+        eccodes.codes_release(g)
+    ec, gx = oracle(raw_aod)
+    assert gx == ec and gx[0] == "soaod550"
+
+    # 3. Aerosol constituentType alias (PDT 44, vions)
+    g = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+    try:
+        eccodes.codes_set(g, "centre", 98)
+        eccodes.codes_set(g, "tablesVersion", 34)
+        eccodes.codes_set(g, "productDefinitionTemplateNumber", 44)
+        eccodes.codes_set(g, "discipline", 0)
+        eccodes.codes_set(g, "parameterCategory", 20)
+        eccodes.codes_set(g, "parameterNumber", 81)
+        eccodes.codes_set(g, "aerosolType", 0)
+        eccodes.codes_set(g, "typeOfFirstFixedSurface", 1)
+        eccodes.codes_set(g, "typeOfSecondFixedSurface", 8)
+        raw_vions = bytes(eccodes.codes_get_message(g))
+    finally:
+        eccodes.codes_release(g)
+    ec, gx = oracle(raw_vions)
+    assert gx == ec and gx[0] == "vions"
+
+    # Tier-2 pushdown must agree for shortName and constituentType
+    assert len(gribx.GribIndex.from_bytes(raw_vions, filter_by_keys={"shortName": "vions"})) == 1
+    assert len(gribx.GribIndex.from_bytes(raw_vions, filter_by_keys={"constituentType": 0})) == 1
+
+    # 4. GDT 3.101 numberOfGridInReference -> tlat (250003)
+    g = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+    try:
+        eccodes.codes_set(g, "centre", 98)
+        eccodes.codes_set(g, "tablesVersion", 34)
+        eccodes.codes_set(g, "gridDefinitionTemplateNumber", 101)
+        eccodes.codes_set(g, "numberOfGridUsed", 12)
+        eccodes.codes_set(g, "numberOfGridInReference", 1)
+        eccodes.codes_set(g, "discipline", 0)
+        eccodes.codes_set(g, "parameterCategory", 191)
+        eccodes.codes_set(g, "parameterNumber", 1)
+        raw_101 = bytes(eccodes.codes_get_message(g))
+    finally:
+        eccodes.codes_release(g)
+    ec, gx = oracle(raw_101)
+    assert gx == ec and gx[0] == "tlat"
+    assert len(gribx.GribIndex.from_bytes(raw_101, filter_by_keys={"shortName": "tlat"})) == 1
+
+    # 5. Simulated Satellite PDT 4.32 (centre=80)
+    g = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+    try:
+        eccodes.codes_set(g, "centre", 80)
+        eccodes.codes_set(g, "tablesVersion", 34)
+        eccodes.codes_set(g, "productDefinitionTemplateNumber", 32)
+        eccodes.codes_set(g, "NB", 1)
+        eccodes.codes_set(g, "satelliteSeries", 331)
+        eccodes.codes_set(g, "satelliteNumber", 52)
+        eccodes.codes_set(g, "instrumentType", 205)
+        eccodes.codes_set(g, "discipline", 3)
+        eccodes.codes_set(g, "parameterCategory", 1)
+        eccodes.codes_set(g, "parameterNumber", 14)
+        raw_sat = bytes(eccodes.codes_get_message(g))
+    finally:
+        eccodes.codes_release(g)
+    ec, gx = oracle(raw_sat)
+    assert gx == ec and gx[0] == "synme5_bt_cl"
+    assert len(gribx.GribIndex.from_bytes(raw_sat, filter_by_keys={"shortName": "synme5_bt_cl"})) == 1
+
+
+def test_extended_pdts_oracle_parity() -> None:
+    """PDTs 34, 49, 92..99, 104, 108..116, 40033, 40034 match ecCodes metadata."""
+    eccodes = pytest.importorskip("eccodes")
+
+    pdts = [
+        34,
+        49,
+        92,
+        93,
+        94,
+        95,
+        96,
+        97,
+        98,
+        99,
+        104,
+        108,
+        109,
+        110,
+        111,
+        112,
+        113,
+        114,
+        115,
+        116,
+        40033,
+        40034,
+    ]
+    for pdt in pdts:
+        g = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+        try:
+            eccodes.codes_set(g, "tablesVersion", 34)
+            eccodes.codes_set(g, "productDefinitionTemplateNumber", pdt)
+            for k, v in [
+                ("typeOfFirstFixedSurface", 100),
+                ("scaleFactorOfFirstFixedSurface", 0),
+                ("scaledValueOfFirstFixedSurface", 50000),
+                ("perturbationNumber", 4),
+                ("numberOfForecastsInEnsemble", 20),
+                ("forecastTime", 3),
+                ("lengthOfTimeRange", 6),
+                ("typeOfStatisticalProcessing", 1),
+            ]:
+                try:
+                    eccodes.codes_set(g, k, v)
+                except Exception:
+                    pass
+            raw = bytes(eccodes.codes_get_message(g))
+        finally:
+            eccodes.codes_release(g)
+
+        g2 = eccodes.codes_new_from_message(raw)
+        try:
+            ec_step_type = eccodes.codes_get_string(g2, "stepType")
+            ec_tol = (
+                eccodes.codes_get_string(g2, "typeOfLevel")
+                if eccodes.codes_is_defined(g2, "typeOfLevel")
+                else None
+            )
+            ec_lvl = (
+                float(eccodes.codes_get(g2, "level"))
+                if eccodes.codes_is_defined(g2, "level")
+                else None
+            )
+            ec_num = (
+                int(eccodes.codes_get_long(g2, "number"))
+                if eccodes.codes_is_defined(g2, "number")
+                else None
+            )
+            ec_tot = (
+                int(eccodes.codes_get_long(g2, "totalNumber"))
+                if eccodes.codes_is_defined(g2, "totalNumber")
+                else None
+            )
+            ec_start = (
+                eccodes.codes_get_string(g2, "startStep")
+                if eccodes.codes_is_defined(g2, "startStep")
+                else None
+            )
+            ec_end = (
+                eccodes.codes_get_string(g2, "endStep")
+                if eccodes.codes_is_defined(g2, "endStep")
+                else None
+            )
+            ec_vdate = (
+                int(eccodes.codes_get_long(g2, "validityDate"))
+                if eccodes.codes_is_defined(g2, "validityDate")
+                else None
+            )
+            ec_vtime = (
+                int(eccodes.codes_get_long(g2, "validityTime"))
+                if eccodes.codes_is_defined(g2, "validityTime")
+                else None
+            )
+        finally:
+            eccodes.codes_release(g2)
+
+        gx = gribx.GribIndex.from_bytes(raw).metadata()[0]
+        assert gx["stepType"] == ec_step_type, f"PDT {pdt} stepType"
+        if ec_tol is not None:
+            assert gx["typeOfLevel"] == ec_tol, f"PDT {pdt} typeOfLevel"
+        if ec_lvl is not None:
+            assert gx["level"] == ec_lvl, f"PDT {pdt} level"
+        assert gx.get("number") == ec_num, f"PDT {pdt} number"
+        assert gx.get("totalNumber") == ec_tot, f"PDT {pdt} totalNumber"
+        if ec_start is not None:
+            assert str(gx["startStep"]) == ec_start, f"PDT {pdt} startStep"
+        if ec_end is not None:
+            assert str(gx["endStep"]) == ec_end, f"PDT {pdt} endStep"
+        if ec_vdate is not None:
+            assert gx["validityDate"] == ec_vdate, f"PDT {pdt} validityDate"
+        if ec_vtime is not None:
+            assert gx["validityTime"] == ec_vtime, f"PDT {pdt} validityTime"
+
+
+def test_grib2_nr2_statistical_step_type_and_end_step_parity() -> None:
+    """numberOfTimeRange == 2 must match ecCodes on stepType and MTG2 endStep."""
+    eccodes = pytest.importorskip("eccodes")
+    ec_ver = tuple(int(p) for p in eccodes.__version__.split(".")[:2])
+
+    for tv in (20, 34):
+        for procs in ([0, 1], [1, 0], [0, 0]):
+            for ttis in ([2, 2], [1, 2], [2, 1], [1, 1]):
+                if (tv == 20 or ec_ver < (2, 50)) and ttis == [1, 1]:
+                    continue  # ecCodes < 2.50 or pre-MTG2 requires typeOfTimeIncrement == 2
+                for lens in ([6, 12], [12, 6]):
+                    g = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+                    try:
+                        eccodes.codes_set(g, "tablesVersion", tv)
+                        eccodes.codes_set(g, "productDefinitionTemplateNumber", 8)
+                        eccodes.codes_set(g, "forecastTime", 3)
+                        eccodes.codes_set(g, "numberOfTimeRange", 2)
+                        eccodes.codes_set_array(g, "typeOfStatisticalProcessing", procs)
+                        eccodes.codes_set_array(g, "typeOfTimeIncrement", ttis)
+                        eccodes.codes_set_array(g, "lengthOfTimeRange", lens)
+                        raw = bytes(eccodes.codes_get_message(g))
+                    finally:
+                        eccodes.codes_release(g)
+
+                    g2 = eccodes.codes_new_from_message(raw)
+                    try:
+                        ec = (
+                            eccodes.codes_get_string(g2, "stepType"),
+                            eccodes.codes_get_string(g2, "startStep"),
+                            eccodes.codes_get_string(g2, "endStep"),
+                        )
+                    finally:
+                        eccodes.codes_release(g2)
+
+                    m = gribx.GribIndex.from_bytes(raw).metadata()[0]
+                    if tv == 20 or ec_ver >= (2, 50):
+                        assert (m["stepType"], str(m["startStep"]), str(m["endStep"])) == ec, (
+                            f"tv={tv} procs={procs} ttis={ttis} lens={lens}"
+                        )
+                    else:
+                        exp_st = "avg" if procs[1] == 0 else "accum"
+                        assert (
+                            m["stepType"],
+                            str(m["startStep"]),
+                            str(m["endStep"]),
+                        ) == (exp_st, ec[1], str(3 + max(lens))), (
+                            f"tv={tv} procs={procs} ttis={ttis} lens={lens}"
+                        )
+
+    # Explicit MTG2 tablesVersion=34 with ttis=[1, 1] matches ecCodes 2.50+ spec
+    g_11 = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+    try:
+        eccodes.codes_set(g_11, "tablesVersion", 34)
+        eccodes.codes_set(g_11, "productDefinitionTemplateNumber", 8)
+        eccodes.codes_set(g_11, "forecastTime", 3)
+        eccodes.codes_set(g_11, "numberOfTimeRange", 2)
+        eccodes.codes_set_array(g_11, "typeOfStatisticalProcessing", [0, 1])
+        eccodes.codes_set_array(g_11, "typeOfTimeIncrement", [1, 1])
+        eccodes.codes_set_array(g_11, "lengthOfTimeRange", [6, 18])
+        raw_11 = bytes(eccodes.codes_get_message(g_11))
+    finally:
+        eccodes.codes_release(g_11)
+    m_11 = gribx.GribIndex.from_bytes(raw_11).metadata()[0]
+    assert (m_11["stepType"], m_11["startStep"], m_11["endStep"]) == ("accum", 3, 21)
+
+
+def test_local_sec2_sign_magnitude_grib1_ldn30_and_uerra_expver() -> None:
+    """FMULTM/FMULTE sign-magnitude, GRIB1 ldn=30 offsets, and UERRA Tier-1 expver."""
+    eccodes = pytest.importorskip("eccodes")
+
+    # 1. Meteo-France FMULTM/FMULTE
+    g = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+    try:
+        eccodes.codes_set(g, "centre", 85)
+        eccodes.codes_set(g, "setLocalDefinition", 1)
+        eccodes.codes_set(g, "grib2LocalSectionNumber", 1)
+        eccodes.codes_set(g, "FMULTM", -42)
+        eccodes.codes_set(g, "FMULTE", -3)
+        raw85 = bytes(eccodes.codes_get_message(g))
+    finally:
+        eccodes.codes_release(g)
+    f85 = gribx.open_fieldlist(raw85)[0]
+    assert f85.get("FMULTM") == -42
+    assert f85.get("FMULTE") == -3
+
+    # 2. GRIB1 ECMWF ldn=30
+    g1 = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib1")
+    try:
+        eccodes.codes_set(g1, "centre", 98)
+        eccodes.codes_set(g1, "setLocalDefinition", 1)
+        eccodes.codes_set(g1, "localDefinitionNumber", 30)
+        expected = {
+            "oceanAtmosphereCoupling": 1,
+            "legBaseDate": 20200101,
+            "legBaseTime": 1200,
+            "legNumber": 2,
+            "referenceDate": 20200101,
+            "climateDateFrom": 19900101,
+            "climateDateTo": 20101231,
+        }
+        for k, v in expected.items():
+            eccodes.codes_set(g1, k, v)
+        raw30 = bytes(eccodes.codes_get_message(g1))
+    finally:
+        eccodes.codes_release(g1)
+    f30 = gribx.open_fieldlist(raw30)[0]
+    for k, v in expected.items():
+        assert f30.get(k) == v, k
+
+    # 3. UERRA prefix expver must not be clobbered by trailing null ECMWF expver bytes
+    g_u = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+    try:
+        eccodes.codes_set(g_u, "centre", 98)
+        eccodes.codes_set(g_u, "productionStatusOfProcessedData", 8)
+        eccodes.codes_set(g_u, "setLocalDefinition", 1)
+        eccodes.codes_set(g_u, "grib2LocalSectionNumber", 1)
+        eccodes.codes_set(g_u, "experimentVersionNumber", "uera")
+        raw_u = bytearray(eccodes.codes_get_message(g_u))
+    finally:
+        eccodes.codes_release(g_u)
+    spans = _split_grib2_sections(bytes(raw_u))
+    if 2 in spans and len(spans[2]) >= 23:
+        # Locate Section 2 and zero trailing ECMWF expver while keeping UERRA prefix expver
+        s2_off = 16 + len(spans[1])
+        raw_u[s2_off + 7 : s2_off + 11] = b"uera"
+        raw_u[s2_off + 19 : s2_off + 23] = b"\x00\x00\x00\x00"
+        idx = gribx.GribIndex.from_bytes(
+            bytes(raw_u), filter_by_keys={"experimentVersionNumber": "uera"}
+        )
+        assert len(idx) == 1
+
+
+def test_validator_reg_92_1_3_and_padded_grib1() -> None:
+    """Validator & scanner reject Sec7->Sec5->Sec7 / Sec7->Sec6->Sec7 and accept padded GRIB1."""
+    eccodes = pytest.importorskip("eccodes")
+
+    g2 = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+    try:
+        raw_g2 = bytes(eccodes.codes_get_message(g2))
+    finally:
+        eccodes.codes_release(g2)
+    spans = _split_grib2_sections(raw_g2)
+
+    for mid in (5, 6):
+        bad_g2 = bytearray(raw_g2[:-4] + spans[mid] + spans[7] + b"7777")
+        bad_g2[8:16] = len(bad_g2).to_bytes(8, "big")
+        rep = gribx.validate_grib_bytes(bytes(bad_g2))
+        assert rep["valid"] is False
+        assert any(i["code"] == "INVALID_SECTION_SEQUENCE" for i in rep["issues"])
+        assert len(gribx.GribIndex.from_bytes(bytes(bad_g2))) == 0
+
+    g1 = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib1")
+    try:
+        raw_g1 = bytearray(eccodes.codes_get_message(g1))
+    finally:
+        eccodes.codes_release(g1)
+    old_len = int.from_bytes(raw_g1[4:7], "big")
+    padded = bytearray(raw_g1[:-4] + b"\x00\x00\x00\x00" + b"7777")
+    padded[4:7] = (old_len + 4).to_bytes(3, "big")
+    rep_p = gribx.validate_grib_bytes(bytes(padded))
+    assert rep_p["valid"] is True
+    assert len(gribx.GribIndex.from_bytes(bytes(padded))) == 1
+
+
+def test_grib1_mixed_centre_cache_and_grib1_unmatched_param_parity(tmp_path: Path) -> None:
+    """GRIB1 centre-aware GDS cache and unmatched parameter resolution match ecCodes."""
+    eccodes = pytest.importorskip("eccodes")
+
+    for c, t, p in ((98, 172, 48), (98, 128, 61), (7, 2, 58)):
+        g = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib1")
+        try:
+            eccodes.codes_set(g, "centre", c)
+            eccodes.codes_set(g, "table2Version", t)
+            eccodes.codes_set(g, "indicatorOfParameter", p)
+            raw = bytes(eccodes.codes_get_message(g))
+        finally:
+            eccodes.codes_release(g)
+
+        g2 = eccodes.codes_new_from_message(raw)
+        try:
+            ec = tuple(
+                eccodes.codes_get_string(g2, k)
+                for k in ("paramId", "shortName", "name", "units", "cfVarName")
+            )
+        finally:
+            eccodes.codes_release(g2)
+
+        m = gribx.GribIndex.from_bytes(raw).metadata()[0]
+        gx = (str(m["paramId"]), m["shortName"], m["name"], m["units"], m["cfVarName"])
+        assert gx == ec
+
+    # Negative sub-hourly stepRange filtering and mixed-centre GRIB1 GDS isolation
+    g_neg = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+    try:
+        eccodes.codes_set(g_neg, "productDefinitionTemplateNumber", 8)
+        eccodes.codes_set(g_neg, "indicatorOfUnitOfTimeRange", 0)
+        eccodes.codes_set(g_neg, "forecastTime", -60)
+        eccodes.codes_set(g_neg, "indicatorOfUnitForTimeRange", 0)
+        eccodes.codes_set(g_neg, "lengthOfTimeRange", 30)
+        raw_neg = bytes(eccodes.codes_get_message(g_neg))
+    finally:
+        eccodes.codes_release(g_neg)
+    m_neg = gribx.GribIndex.from_bytes(raw_neg).metadata()[0]
+    assert m_neg["stepRange"] == "-60m--30m"
+    assert len(gribx.GribIndex.from_bytes(raw_neg, filter_by_keys={"step": -0.5})) == 1
+    assert len(gribx.GribIndex.from_bytes(raw_neg, filter_by_keys={"step": 0.5})) == 0
+
+    # Mixed-centre GRIB1 with identical GDS (DRT 192: centre=98 vs centre=78)
+    g1_98 = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib1")
+    try:
+        eccodes.codes_set(g1_98, "centre", 98)
+        raw_192_98 = bytearray(eccodes.codes_get_message(g1_98))
+    finally:
+        eccodes.codes_release(g1_98)
+    sec1_len = int.from_bytes(raw_192_98[8:11], "big")
+    gds_off = 8 + sec1_len
+    raw_192_98[gds_off + 5] = 192
+    raw_192_78 = bytearray(raw_192_98)
+    raw_192_78[8 + 4] = 78
+    metas_mixed = gribx.GribIndex.from_bytes(bytes(raw_192_98 + raw_192_78)).metadata()
+    assert len(metas_mixed) == 2
+    assert metas_mixed[0]["gridType"] != metas_mixed[1]["gridType"]
+
+    # Deterministic centre="lfpw" -> 84 when mutating/filtering
+    g_lfpw = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+    try:
+        raw_lfpw_src = bytes(eccodes.codes_get_message(g_lfpw))
+    finally:
+        eccodes.codes_release(g_lfpw)
+    src_lfpw = tmp_path / "lfpw_src.grib2"
+    dst_lfpw = tmp_path / "lfpw_dst.grib2"
+    src_lfpw.write_bytes(raw_lfpw_src)
+    gribx.filter_grib(src_lfpw, set_keys={"centre": "lfpw"}, output=dst_lfpw)
+    mutated = dst_lfpw.read_bytes()
+    assert gribx.GribIndex.from_bytes(mutated).metadata()[0]["centre"] == "lfpw"
+    g_chk = eccodes.codes_new_from_message(mutated)
+    try:
+        assert int(eccodes.codes_get_long(g_chk, "centre")) == 84
+    finally:
+        eccodes.codes_release(g_chk)

@@ -42,6 +42,15 @@ pub struct ResolvedMetadata {
     pub grid_definition_description: String,
     pub mtg2_switch: i64,
     pub dataset_for_local: String,
+    pub discipline: Option<i64>,
+    pub parameter_category: Option<i64>,
+    pub parameter_number: Option<i64>,
+    pub indicator_of_parameter: Option<i64>,
+    pub product_definition_template_number: Option<i64>,
+    pub type_of_first_fixed_surface: Option<i64>,
+    pub type_of_second_fixed_surface: Option<i64>,
+    pub constituent_type: Option<i64>,
+    pub aerosol_type: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -135,6 +144,7 @@ pub struct Grib2Fields {
     pub step_units: Option<i64>,
     pub prefer_local_concepts: bool,
     pub extra_ints: Vec<(String, i64)>,
+    pub extra_missing: Vec<String>,
 }
 
 impl Default for Grib2Fields {
@@ -188,6 +198,7 @@ impl Default for Grib2Fields {
             step_units: None,
             prefer_local_concepts: false,
             extra_ints: Vec::new(),
+            extra_missing: Vec::new(),
         }
     }
 }
@@ -199,7 +210,11 @@ fn default_cf_var_name(short_name: &str, param_id: i64) -> String {
             .first()
             .is_some_and(u8::is_ascii_digit)
     {
-        format!("p{param_id}")
+        if param_id == 0 {
+            "unknown".to_string()
+        } else {
+            format!("p{param_id}")
+        }
     } else {
         short_name.to_string()
     }
@@ -313,12 +328,6 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
 
-    let table_fb = reg.grib1_param_fallback(
-        centre_for_table2,
-        f.table2_version,
-        f.indicator_of_parameter,
-    );
-
     let short_name = eval_g1_param_with_ecmf(
         reg,
         &scopes,
@@ -328,12 +337,8 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
         f.indicator_of_parameter,
         &ctx,
     )
-    .map(str::to_string)
-    .unwrap_or_else(|| {
-        table_fb
-            .map(|(s, _, _)| s.to_string())
-            .unwrap_or_else(|| "unknown".into())
-    });
+    .unwrap_or("unknown")
+    .to_string();
 
     let name = eval_g1_param_with_ecmf(
         reg,
@@ -344,12 +349,8 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
         f.indicator_of_parameter,
         &ctx,
     )
-    .map(str::to_string)
-    .unwrap_or_else(|| {
-        table_fb
-            .map(|(_, t, _)| t.to_string())
-            .unwrap_or_else(|| "unknown".into())
-    });
+    .unwrap_or("unknown")
+    .to_string();
 
     let units = eval_g1_param_with_ecmf(
         reg,
@@ -360,12 +361,8 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
         f.indicator_of_parameter,
         &ctx,
     )
-    .map(str::to_string)
-    .unwrap_or_else(|| {
-        table_fb
-            .and_then(|(_, _, u)| u.map(str::to_string))
-            .unwrap_or_else(|| "unknown".into())
-    });
+    .unwrap_or("unknown")
+    .to_string();
 
     let cf_name = eval_g1_param_with_ecmf(
         reg,
@@ -476,6 +473,15 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
         grid_definition_description,
         mtg2_switch: -1,
         dataset_for_local: "unknown".into(),
+        discipline: None,
+        parameter_category: None,
+        parameter_number: None,
+        indicator_of_parameter: Some(f.indicator_of_parameter),
+        product_definition_template_number: None,
+        type_of_first_fixed_surface: None,
+        type_of_second_fixed_surface: None,
+        constituent_type: None,
+        aerosol_type: None,
     }
 }
 
@@ -556,7 +562,7 @@ fn is_pdt_aerosol_optical(pdt: i64) -> i64 {
 }
 
 fn is_pdt_probability(pdt: i64) -> i64 {
-    i64::from(matches!(pdt, 5 | 9))
+    i64::from(matches!(pdt, 5 | 9 | 112))
 }
 
 /// Statistical PDTs (`template.4.statistical.def` included).
@@ -580,9 +586,11 @@ pub fn is_statistical_pdt(pdt: i64) -> bool {
             | 87
             | 90
             | 91
-            | 95
-            | 97..=99
             | 105..=107
+            | 110..=112
+            | 114
+            | 116
+            | 40034
     )
 }
 
@@ -668,6 +676,10 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
     ctx.insert_int("discipline", f.discipline);
     ctx.insert_int("parameterCategory", f.parameter_category);
     ctx.insert_int("parameterNumber", f.parameter_number);
+    ctx.insert_int(
+        "gridDefinitionTemplateNumber",
+        f.grid_definition_template_number,
+    );
     ctx.insert_int(
         "productDefinitionTemplateNumber",
         f.product_definition_template_number,
@@ -767,6 +779,9 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
     for (k, v) in &f.extra_ints {
         ctx.insert_int(k.clone(), *v);
     }
+    for k in &f.extra_missing {
+        ctx.insert_missing(k.clone());
+    }
 
     let pdt = f.product_definition_template_number;
     ctx.insert_int("is_chemical", is_pdt_chemical(pdt));
@@ -775,7 +790,7 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
     ctx.insert_int("is_aerosol", is_pdt_aerosol(pdt));
     ctx.insert_int("is_aerosol_optical", is_pdt_aerosol_optical(pdt));
     ctx.insert_int("is_probability_fcst", is_pdt_probability(pdt));
-    ctx.insert_int("is_wave_period_range", i64::from(pdt == 103));
+    ctx.insert_int("is_wave_period_range", i64::from(matches!(pdt, 103 | 104)));
 
     if f.time_ranges.len() == 1 {
         let tr = &f.time_ranges[0];
@@ -842,10 +857,22 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
     let data_time = f.hour * 100 + f.minute;
     let tr_for_opt = if is_statistical_pdt(pdt) && !f.time_ranges.is_empty() {
         let tr = if f.time_ranges.len() > 1 {
-            f.time_ranges
-                .iter()
-                .find(|r| r.type_of_time_increment == 2)
-                .unwrap_or(&f.time_ranges[0])
+            if mtg2_switch != 0 {
+                f.time_ranges
+                    .iter()
+                    .max_by_key(|r| {
+                        let unit_sec =
+                            crate::time::grib2_unit_to_seconds(r.indicator_of_unit_for_time_range)
+                                .unwrap_or(0);
+                        (r.length_of_time_range as i128).saturating_mul(unit_sec as i128)
+                    })
+                    .unwrap_or(&f.time_ranges[0])
+            } else {
+                f.time_ranges
+                    .iter()
+                    .find(|r| r.type_of_time_increment == 2)
+                    .unwrap_or(&f.time_ranges[0])
+            }
         } else {
             &f.time_ranges[0]
         };
@@ -868,7 +895,14 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
         match opt {
             None => StepValue::Unavailable,
             Some(v) if step_unit == 1 => StepValue::Int(v),
-            Some(v) => StepValue::Text(format!("{v}{}", step_unit_abbrev(step_unit))),
+            Some(v) => {
+                let abbr = step_unit_abbrev(step_unit);
+                if abbr.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    StepValue::Text(format!("{v}x{abbr}"))
+                } else {
+                    StepValue::Text(format!("{v}{abbr}"))
+                }
+            }
         }
     };
 
@@ -876,11 +910,11 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
     {
         let nr = f.time_ranges.len();
         if nr == 1 || nr == 2 {
-            let tr0 = &f.time_ranges[0];
+            let tr_last = &f.time_ranges[nr - 1];
             let st = stat_proc_to_step_type(
-                tr0.type_of_statistical_processing,
+                tr_last.type_of_statistical_processing,
                 mtg2_switch,
-                tr0.type_of_time_increment,
+                tr_last.type_of_time_increment,
             );
             let start = convert_step_units(
                 f.forecast_time,
@@ -890,18 +924,33 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
             let end = match start {
                 Some(s) => {
                     if nr == 1 {
-                        if tr0.type_of_time_increment == 1 && mtg2_switch == 0 {
+                        if tr_last.type_of_time_increment == 1 && mtg2_switch == 0 {
                             Some(s) // ECC-1734
                         } else {
                             convert_step_units(
-                                tr0.length_of_time_range,
-                                tr0.indicator_of_unit_for_time_range,
+                                tr_last.length_of_time_range,
+                                tr_last.indicator_of_unit_for_time_range,
                                 step_unit,
                             )
                             .and_then(|len_u| s.checked_add(len_u))
                         }
+                    } else if mtg2_switch != 0 {
+                        let mut max_len_u: Option<i64> = None;
+                        for r in &f.time_ranges {
+                            if let Some(len_u) = convert_step_units(
+                                r.length_of_time_range,
+                                r.indicator_of_unit_for_time_range,
+                                step_unit,
+                            ) {
+                                max_len_u = Some(match max_len_u {
+                                    Some(prev) => prev.max(len_u),
+                                    None => len_u,
+                                });
+                            }
+                        }
+                        max_len_u.and_then(|len_u| s.checked_add(len_u))
                     } else {
-                        // Multiple time ranges: first entry with typeOfTimeIncrement == 2 (`G2EndStep.cc:240-250`)
+                        // Multiple time ranges pre-MTG2: first entry with typeOfTimeIncrement == 2 (`G2EndStep.cc:240-250`)
                         match f.time_ranges.iter().find(|r| r.type_of_time_increment == 2) {
                             Some(r) => convert_step_units(
                                 r.length_of_time_range,
@@ -1073,6 +1122,15 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
         grid_definition_description,
         mtg2_switch,
         dataset_for_local: dataset_for_local.to_string(),
+        discipline: Some(f.discipline),
+        parameter_category: Some(f.parameter_category),
+        parameter_number: Some(f.parameter_number),
+        indicator_of_parameter: None,
+        product_definition_template_number: Some(f.product_definition_template_number),
+        type_of_first_fixed_surface: f.type_of_first_fixed_surface,
+        type_of_second_fixed_surface: f.type_of_second_fixed_surface,
+        constituent_type: f.constituent_type,
+        aerosol_type: f.aerosol_type,
     }
 }
 
@@ -1339,5 +1397,125 @@ mod tests {
         });
         let r = resolve_grib2(reg, &f);
         assert_eq!(r.end_step, crate::StepValue::Unavailable);
+    }
+
+    #[test]
+    fn grib1_unmatched_param_and_grib2_nr2_and_step_units_parity() {
+        let reg = Registry::global();
+
+        // 1. GRIB1 unmatched parameters must resolve to "unknown", never "~" or "p0"
+        for (centre, tv, iop) in [(98, 172, 48), (98, 128, 61), (7, 2, 58)] {
+            let mut g1 = Grib1Fields::default();
+            g1.centre = centre;
+            g1.table2_version = tv;
+            g1.indicator_of_parameter = iop;
+            g1.indicator_of_type_of_level = 1;
+            g1.level = Some(0);
+            g1.century = 21;
+            g1.year_of_century = 24;
+            g1.month = 1;
+            g1.day = 1;
+            let r = resolve_grib1(reg, &g1);
+            assert_eq!(r.param_id, 0);
+            assert_eq!(r.short_name, "unknown");
+            assert_eq!(r.name, "unknown");
+            assert_eq!(r.units, "unknown");
+            assert_eq!(r.cf_name, "unknown");
+            assert_eq!(r.cf_var_name, "unknown");
+        }
+
+        // 2. nr == 2 statistical stepType uses last time range and MTG2 endStep uses max length
+        let cases: &[(i64, [i64; 2], [i64; 2], i64, [i64; 2], &str, i64)] = &[
+            (20, [0, 1], [1, 2], 0, [6, 12], "accum", 12),
+            (20, [1, 0], [2, 1], 0, [6, 12], "avgd", 6),
+            (20, [0, 0], [1, 2], 0, [6, 12], "avg", 12),
+            (20, [0, 0], [2, 1], 0, [6, 12], "avgd", 6),
+            (34, [0, 1], [2, 2], 0, [6, 12], "accum", 12),
+            (34, [0, 1], [1, 2], 0, [12, 6], "accum", 12),
+            (34, [0, 1], [1, 1], 3, [6, 18], "accum", 21),
+        ];
+        for &(tv, procs, ttis, ft, lens, exp_st, exp_end) in cases {
+            let mut f = Grib2Fields::default();
+            f.centre = 98;
+            f.sub_centre = 98;
+            f.tables_version = tv;
+            f.product_definition_template_number = 8;
+            f.forecast_time = ft;
+            for i in 0..2 {
+                f.time_ranges.push(Grib2TimeRangeSpec {
+                    type_of_statistical_processing: procs[i],
+                    type_of_time_increment: ttis[i],
+                    indicator_of_unit_for_time_range: 1,
+                    length_of_time_range: lens[i],
+                    indicator_of_unit_for_time_increment: 255,
+                    time_increment: 0,
+                });
+            }
+            let r = resolve_grib2(reg, &f);
+            assert_eq!(
+                r.step_type, exp_st,
+                "tv={tv} procs={procs:?} ttis={ttis:?} lens={lens:?}"
+            );
+            assert_eq!(
+                r.end_step,
+                StepValue::Int(exp_end),
+                "tv={tv} procs={procs:?} ttis={ttis:?} lens={lens:?}"
+            );
+        }
+
+        // 3. Multi-character stepUnits (10=3h, 11=6h, 14=15m, 15=30m) use '{v}x{abbr}'
+        for (su, ft_s, exp) in [
+            (10, 21_600, "2x3h"),
+            (11, 21_600, "1x6h"),
+            (12, 21_600, "0x12h"),
+            (14, 21_600, "24x15m"),
+            (15, 21_600, "12x30m"),
+        ] {
+            let mut f = Grib2Fields::default();
+            f.indicator_of_unit_of_time_range = 13;
+            f.forecast_time = ft_s;
+            f.step_units = Some(su);
+            let r = resolve_grib2(reg, &f);
+            assert_eq!(r.start_step, StepValue::Text(exp.to_string()));
+            assert_eq!(r.end_step, StepValue::Text(exp.to_string()));
+        }
+
+        // 4. Concept fields: CAMS PM2.5 (missing 2nd size), AOD550 (missing 2nd wl), vions, GDT 101 tlat, sat 32
+        let mut pm25 = Grib2Fields::default();
+        pm25.centre = 98;
+        pm25.tables_version = 34;
+        pm25.product_definition_template_number = 44;
+        pm25.discipline = 0;
+        pm25.parameter_category = 20;
+        pm25.parameter_number = 0;
+        pm25.aerosol_type = Some(62026);
+        pm25.constituent_type = Some(62026);
+        pm25.type_of_first_fixed_surface = Some(1);
+        pm25.type_of_second_fixed_surface = Some(255);
+        pm25.extra_ints.push(("typeOfSizeInterval".into(), 5));
+        pm25.extra_ints.push(("scaleFactorOfFirstSize".into(), 7));
+        pm25.extra_ints.push(("scaledValueOfFirstSize".into(), 25));
+        pm25.extra_missing.push("scaleFactorOfSecondSize".into());
+        pm25.extra_missing.push("scaledValueOfSecondSize".into());
+        let r_pm25 = resolve_grib2(reg, &pm25);
+        assert_eq!(
+            (r_pm25.short_name.as_str(), r_pm25.param_id),
+            ("pm2p5", 210073)
+        );
+
+        let mut g101 = Grib2Fields::default();
+        g101.centre = 98;
+        g101.tables_version = 34;
+        g101.grid_definition_template_number = 101;
+        g101.discipline = 0;
+        g101.parameter_category = 191;
+        g101.parameter_number = 1;
+        g101.extra_ints.push(("numberOfGridUsed".into(), 12));
+        g101.extra_ints.push(("numberOfGridInReference".into(), 1));
+        let r_g101 = resolve_grib2(reg, &g101);
+        assert_eq!(
+            (r_g101.short_name.as_str(), r_g101.param_id),
+            ("tlat", 250003)
+        );
     }
 }
