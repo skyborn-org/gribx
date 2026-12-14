@@ -178,9 +178,13 @@ def _tokenize_where(expr: str) -> list[tuple[str, str]]:
                 i += 1
             tokens.append(("STR", "".join(buf)))
             continue
+        if ch in ("&", "|"):
+            raise ValueError(f"unexpected character {ch!r} at position {i}; use '&&' or '||'")
         j = i
-        while j < n and not expr[j].isspace() and expr[j] not in ("(", ")", ",", "!", "=", "<", ">", "&", "|"):
+        while j < n and not expr[j].isspace() and expr[j] not in ("(", ")", ",", "!", "=", "<", ">", "&", "|", "'", '"'):
             j += 1
+        if j <= i:
+            raise ValueError(f"unexpected character {ch!r} at position {i} in where expression")
         word = expr[i:j]
         upper = word.upper()
         if upper in ("AND", "OR", "NOT"):
@@ -292,7 +296,10 @@ class _WhereExprCompiler:
             if self.peek() != ("(", "("):
                 raise ValueError("expected '(' after defined")
             self.consume()
-            key_tok = self.consume()
+            key_tok = self.peek()
+            if key_tok is None or key_tok[0] != "WORD":
+                raise ValueError("expected key name after 'defined('")
+            self.consume()
             if self.peek() != (")", ")"):
                 raise ValueError("expected ')' after defined(key)")
             self.consume()

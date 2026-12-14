@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import importlib.util
 import json
 import os
@@ -329,13 +330,60 @@ def _cmd_copy(args: argparse.Namespace) -> int:
     return 0
 
 
+_NON_RULE_SUFFIXES = (
+    ".grib",
+    ".grib1",
+    ".grib2",
+    ".grb",
+    ".grb1",
+    ".grb2",
+    ".gz",
+    ".zst",
+    ".zstd",
+    ".zip",
+    ".tar",
+    ".bz2",
+    ".xz",
+    ".tgz",
+)
+
+
 def _looks_like_text_rule_file(path: str) -> bool:
+    if path.lower().endswith(_NON_RULE_SUFFIXES):
+        return False
     try:
         with open(path, "rb") as f:
-            head = f.read(4)
-        return head != b"GRIB"
+            head = f.read(4096)
     except OSError:
         return False
+    if not head:
+        return False
+    if head.startswith(
+        (
+            b"GRIB",
+            b"\x1f\x8b",
+            b"PK\x03\x04",
+            b"PK\x05\x06",
+            b"PK\x01\x02",
+            b"\x28\xb5\x2f\xfd",
+            b"BZh",
+            b"\xfd7zXZ\x00",
+        )
+    ):
+        return False
+    if len(head) >= 4 and (int.from_bytes(head[:4], "little") & 0xFFFF_FFF0) == 0x184D_2A50:
+        return False
+    if len(head) >= 263 and head[257:262] == b"ustar":
+        return False
+    if b"\x00" in head:
+        return False
+    if b"GRIB" in head[:512]:
+        return False
+    try:
+        head.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
 def _cmd_filter(args: argparse.Namespace) -> int:
@@ -860,19 +908,29 @@ def _pick_netcdf_engine(requested: str | None) -> str:
     )
 
 
+_SIMPLE_FBK_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SIMPLE_FBK_QUOTED_RE = re.compile(r"""^(?:"[^"\\]*"|'[^'\\]*')$""")
+_SIMPLE_FBK_BARE_RE = re.compile(r"^[A-Za-z0-9_.\-+/:]+$")
+_SIMPLE_FBK_KEYWORDS = frozenset({"and", "or", "not", "in", "is"})
+
+
 def _try_extract_simple_fbk(clauses: Sequence[str] | None) -> dict[str, Any] | None:
     if not clauses:
         return {}
     fbk: dict[str, Any] = {}
     for c in clauses:
-        if "||" in c or "&&" in c or "!=" in c or "<" in c or ">" in c or "defined(" in c:
-            return None
         if "==" not in c:
             return None
         left, right = c.split("==", 1)
         key = left.strip()
         val_raw = right.strip()
-        if not key or key in fbk:
+        if not key or key in fbk or not _SIMPLE_FBK_KEY_RE.match(key):
+            return None
+        if _SIMPLE_FBK_QUOTED_RE.match(val_raw):
+            pass
+        elif _SIMPLE_FBK_BARE_RE.match(val_raw) and val_raw.lower() not in _SIMPLE_FBK_KEYWORDS:
+            pass
+        else:
             return None
         fbk[key] = _parse_typed_value(val_raw)
     return fbk
@@ -910,7 +968,7 @@ def _cmd_to_netcdf(args: argparse.Namespace) -> int:
                 backend_kwargs={"filter_by_keys": simple_fbk} if simple_fbk else None,
             )
         else:
-            tmp_grib_dir = tempfile.TemporaryDirectory(prefix="gribx_nc_")
+            tmp_grib_dir = tempfile.TemporaryDirectory(prefix="gribx_nc_", ignore_cleanup_errors=True)
             filtered_grib = os.path.join(tmp_grib_dir.name, "filtered.grib2")
             rep = filter_grib(args.input_path, where=where_clauses, output=filtered_grib)
             if rep["written_messages"] == 0:
@@ -928,6 +986,9 @@ def _cmd_to_netcdf(args: argparse.Namespace) -> int:
             var_names = [str(v) for v in ds.data_vars]
         finally:
             ds.close()
+            del ds
+            if tmp_grib_dir is not None:
+                gc.collect()
 
         os.replace(tmp_name, target)
     except BaseException:

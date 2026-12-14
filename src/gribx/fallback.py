@@ -74,38 +74,65 @@ def decode_with_eccodes_fallback(
     gid = _load_grib_handle(eccodes, raw_msg, sub_index)
     try:
         vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float64)
-        mv = (
-            float(eccodes.codes_get(gid, "missingValue"))
-            if eccodes.codes_is_defined(gid, "missingValue")
-            else 9999.0
+        bitmap_present = bool(
+            eccodes.codes_is_defined(gid, "bitmapPresent")
+            and eccodes.codes_get(gid, "bitmapPresent")
         )
+        num_missing = (
+            int(eccodes.codes_get(gid, "numberOfMissing"))
+            if eccodes.codes_is_defined(gid, "numberOfMissing")
+            else 0
+        )
+        mvm_used = (
+            int(eccodes.codes_get(gid, "missingValueManagementUsed"))
+            if eccodes.codes_is_defined(gid, "missingValueManagementUsed")
+            else 0
+        )
+        missing_mask: np.ndarray | None = None
+        if bitmap_present and eccodes.codes_is_defined(gid, "bitmap"):
+            bmap = np.asarray(eccodes.codes_get_array(gid, "bitmap"), dtype=np.int64)
+            if bmap.size == vals.size:
+                missing_mask = bmap == 0
+        if missing_mask is None and (bitmap_present or num_missing > 0 or mvm_used != 0):
+            mv = (
+                float(eccodes.codes_get(gid, "missingValue"))
+                if eccodes.codes_is_defined(gid, "missingValue")
+                else 9999.0
+            )
+            if not np.isnan(mv):
+                missing_mask = vals == mv
 
         if apply_alternative_row_scan and eccodes.codes_is_defined(gid, "alternativeRowScanning"):
             if eccodes.codes_get(gid, "alternativeRowScanning"):
                 ny_nx = None
                 if shape is not None and len(shape) == 2:
                     ny_nx = shape
-                elif (
-                    eccodes.codes_is_defined(gid, "Ny")
-                    and eccodes.codes_is_defined(gid, "Nx")
-                    and not (
-                        eccodes.codes_is_defined(gid, "PLPresent")
-                        and eccodes.codes_get(gid, "PLPresent") == 1
-                    )
+                elif not (
+                    eccodes.codes_is_defined(gid, "PLPresent")
+                    and eccodes.codes_get(gid, "PLPresent") == 1
                 ):
-                    ny = int(eccodes.codes_get(gid, "Ny"))
-                    nx = int(eccodes.codes_get(gid, "Nx"))
-                    if ny * nx == vals.size:
+                    if eccodes.codes_is_defined(gid, "Nj") and eccodes.codes_is_defined(gid, "Ni"):
+                        ny = int(eccodes.codes_get(gid, "Nj"))
+                        nx = int(eccodes.codes_get(gid, "Ni"))
+                    elif eccodes.codes_is_defined(gid, "Ny") and eccodes.codes_is_defined(gid, "Nx"):
+                        ny = int(eccodes.codes_get(gid, "Ny"))
+                        nx = int(eccodes.codes_get(gid, "Nx"))
+                    else:
+                        ny, nx = 0, 0
+                    if ny > 0 and nx > 0 and ny * nx == vals.size:
                         ny_nx = (ny, nx)
                 if ny_nx is not None:
                     grid2d = vals.copy().reshape(ny_nx)
                     grid2d[1::2, :] = grid2d[1::2, ::-1]
                     vals = grid2d.reshape(-1)
+                    if missing_mask is not None:
+                        mask2d = missing_mask.copy().reshape(ny_nx)
+                        mask2d[1::2, :] = mask2d[1::2, ::-1]
+                        missing_mask = mask2d.reshape(-1)
 
         out = vals.astype(np_dtype, copy=True)
-        mask = vals == mv
-        if np.any(mask):
-            out[mask] = np_dtype.type(missing_value)
+        if missing_mask is not None and np.any(missing_mask):
+            out[missing_mask] = np_dtype.type(missing_value)
         return np.ascontiguousarray(out)
     finally:
         eccodes.codes_release(gid)
