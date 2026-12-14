@@ -696,3 +696,69 @@ def test_open_datasets_open_mfdataset_and_xr_engine_forwarding(tmp_path: Path) -
         assert ds_mf["t"].attrs["grid_mapping"] == "crs"
         assert ds_mf["u"].attrs["grid_mapping"] == "crs"
         assert ds_mf["t"].shape == (2, 3, 4)
+
+
+def test_rotated_ll_nonzero_rotation_and_healpix_lon_first_pyproj_parity() -> None:
+    """Verify CF CRS matches grid_coordinates/pyproj for non-zero rotation, HEALPix lon_first, and stretched_gg."""
+    pyproj = pytest.importorskip("pyproj")
+    import gribx
+    from gribx.cf_crs import cf_crs_from_grid_spec
+
+    # 1. rotated_ll with angle_of_rotation != 0
+    vals = np.arange(9, dtype=np.float64)
+    raw_rot = gribx.encode_grib2_message(
+        vals,
+        _base_meta(
+            gridType="rotated_ll",
+            Ni=3,
+            Nj=3,
+            latitudeOfFirstGridPointInDegrees=10.0,
+            latitudeOfLastGridPointInDegrees=-10.0,
+            longitudeOfFirstGridPointInDegrees=-10.0,
+            longitudeOfLastGridPointInDegrees=10.0,
+            iDirectionIncrementInDegrees=10.0,
+            jDirectionIncrementInDegrees=10.0,
+            latitudeOfSouthernPoleInDegrees=-35.0,
+            longitudeOfSouthernPoleInDegrees=15.0,
+            angleOfRotationInDegrees=25.0,
+        ),
+    )
+    idx_rot = gribx.GribIndex.from_bytes(raw_rot)
+    spec_rot = idx_rot.grid_spec(0)
+    coords_rot = idx_rot.grid_coordinates(0)
+    crs_rot = cf_crs_from_grid_spec(spec_rot)
+    assert crs_rot is not None
+    assert crs_rot["north_pole_grid_longitude"] == 0.0
+    tf_rot = pyproj.Transformer.from_crs(
+        pyproj.CRS.from_wkt(crs_rot["crs_wkt"]),
+        pyproj.CRS.from_proj4("+proj=longlat +R=6371229 +no_defs"),
+        always_xy=True,
+    )
+    rlon_2d, rlat_2d = np.meshgrid([-10.0, 0.0, 10.0], [10.0, 0.0, -10.0])
+    lon_crs, lat_crs = tf_rot.transform(rlon_2d, rlat_2d)
+    np.testing.assert_allclose(lat_crs, coords_rot["latitudes"], atol=1e-5)
+    dlon = ((lon_crs - coords_rot["longitudes"] + 540.0) % 360.0) - 180.0
+    np.testing.assert_allclose(dlon, 0.0, atol=1e-5)
+
+    # 2. HEALPix with lon_first = 90.0 -> grid_spec preserves lon_first and WKT2 emits lon_0 = 45.0
+    raw_hp = gribx.encode_grib2_message(
+        np.arange(12 * 4, dtype=np.float64),
+        _base_meta(
+            gridType="healpix",
+            Nside=2,
+            orderingConvention="ring",
+            longitudeOfFirstGridPointInDegrees=90.0,
+        ),
+    )
+    idx_hp = gribx.GribIndex.from_bytes(raw_hp)
+    spec_hp = idx_hp.grid_spec(0)
+    assert spec_hp["lon_first"] == pytest.approx(90.0)
+    crs_hp = cf_crs_from_grid_spec(spec_hp)
+    assert crs_hp is not None
+    assert 'PARAMETER["lon_0",45,' in crs_hp["crs_wkt"]
+
+    # 3. stretched_gg & reduced_stretched_gg emit geographic CF CRS
+    for gt in ("stretched_gg", "reduced_stretched_gg"):
+        crs_sg = cf_crs_from_grid_spec({"grid_type": gt, "earth_radius_m": 6371229.0})
+        assert crs_sg is not None
+        assert crs_sg["grid_mapping_name"] == "latitude_longitude"
