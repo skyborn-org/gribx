@@ -7,7 +7,7 @@ use hayro_jpeg2000::{DecodeSettings, DecoderContext, Image};
 use png::{BitDepth, ColorType, Decoder as PngDecoder};
 
 use crate::bitstream::{codes_pow10, codes_pow2, f32_be, signed2, u16_be, OutputSlice};
-use crate::decode::jump::decode_ccsds_aec_into;
+use crate::decode::jump::{decode_ccsds_aec_into, decode_ccsds_aec_to_output};
 use crate::decode::scanning::BitmapRef;
 use crate::error::DecodeError;
 use crate::header::SubmessageRef;
@@ -496,6 +496,24 @@ pub fn decode_grib2_ccsds(
         return fill_constant_or_missing(n_points, missing_value, None, missing_value, out);
     }
 
+    let s = codes_pow2(bin_scale);
+    let d = codes_pow10(-dec_scale as i64);
+
+    if bitmap.is_none() {
+        return decode_ccsds_aec_to_output(
+            payload,
+            bpv,
+            ccsds_block_size,
+            ccsds_rsi,
+            ccsds_flags,
+            n_points,
+            ref_val,
+            s,
+            d,
+            out,
+        );
+    }
+
     let nbytes = match bpv {
         1..=8 => 1usize,
         9..=16 => 2usize,
@@ -517,9 +535,6 @@ pub fn decode_grib2_ccsds(
         n_vals,
         &mut decoded,
     )?;
-
-    let s = codes_pow2(bin_scale);
-    let d = codes_pow10(-dec_scale as i64);
 
     match nbytes {
         1 => {
@@ -835,6 +850,80 @@ mod tests {
                         "9/7 ISO parity mismatch at ratio={ratio} bpv={bpv} idx={i}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn ccsds_decode_grib2_fused_and_bitmap_parity() {
+        let n = 195usize;
+        let vals: Vec<f64> = (0..n)
+            .map(|i| 250.0 + ((i * 73) % 1024) as f64 * 0.125)
+            .collect();
+        for &(bpv, dec_scale) in &[(8u8, 0i16), (16, 1), (24, -1)] {
+            let mut s567 = Vec::new();
+            crate::encode::append_grib2_sections_5_6_7(
+                &mut s567,
+                crate::encode::InputValues::F64(&vals),
+                crate::encode::PackingSpec::Ccsds {
+                    bits_per_value: bpv,
+                    decimal_scale_factor: dec_scale,
+                    block_size: 16,
+                    rsi: 4,
+                    flags: crate::encode::DEFAULT_CCSDS_FLAGS,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+            let s5_len = u32::from_be_bytes([s567[0], s567[1], s567[2], s567[3]]) as usize;
+            let s6_len = u32::from_be_bytes([
+                s567[s5_len],
+                s567[s5_len + 1],
+                s567[s5_len + 2],
+                s567[s5_len + 3],
+            ]) as usize;
+            let tpl = &s567[11..s5_len];
+            let payload = &s567[s5_len + s6_len + 5..];
+
+            let mut fused_f64 = vec![0.0_f64; n];
+            let mut out64 = OutputSlice::F64(&mut fused_f64);
+            decode_grib2_ccsds(tpl, payload, &dummy_sub(), n, None, f64::NAN, &mut out64).unwrap();
+
+            // Compare against all-ones bitmap path (which exercises buffered decode + write_scaled_samples).
+            let bmp_all_valid = vec![0xffu8; n.div_ceil(8)];
+            let mut bmp_f64 = vec![0.0_f64; n];
+            let mut out_bmp64 = OutputSlice::F64(&mut bmp_f64);
+            decode_grib2_ccsds(
+                tpl,
+                payload,
+                &dummy_sub(),
+                n,
+                Some(BitmapRef {
+                    bytes: &bmp_all_valid,
+                }),
+                f64::NAN,
+                &mut out_bmp64,
+            )
+            .unwrap();
+
+            for i in 0..n {
+                assert_eq!(
+                    fused_f64[i].to_bits(),
+                    bmp_f64[i].to_bits(),
+                    "fused vs bitmap decode_grib2_ccsds mismatch bpv={bpv} idx={i}"
+                );
+            }
+
+            let mut fused_f32 = vec![0.0_f32; n];
+            let mut out32 = OutputSlice::F32(&mut fused_f32);
+            decode_grib2_ccsds(tpl, payload, &dummy_sub(), n, None, f64::NAN, &mut out32).unwrap();
+            for i in 0..n {
+                assert_eq!(
+                    fused_f32[i].to_bits(),
+                    (bmp_f64[i] as f32).to_bits(),
+                    "fused f32 decode_grib2_ccsds mismatch bpv={bpv} idx={i}"
+                );
             }
         }
     }

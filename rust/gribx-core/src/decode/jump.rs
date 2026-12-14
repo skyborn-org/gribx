@@ -24,7 +24,9 @@ use crate::bitstream::{
 use crate::decode::grib2::{
     advance_complex_vcount, compute_complex_group_len, compute_complex_header_layout,
 };
-use crate::decode::scanning::{alt_row_scan_dims, grib1_bitmap, grib2_bitmap, BitmapRef};
+use crate::decode::scanning::{
+    alt_row_scan_dims, grib1_bitmap, grib2_bitmap, scale_sample, BitmapRef, FloatSlot,
+};
 use crate::decode::{decode_submessage, decoded_value_count, DecodeOptions};
 use crate::encode::{
     CCSDS_FLAG_DATA_PREPROCESS, CCSDS_FLAG_DATA_SIGNED, CCSDS_FLAG_PAD_RSI, CCSDS_FLAG_RESTRICTED,
@@ -742,144 +744,397 @@ fn sign_extend_u32(raw: u32, bits: u8) -> i64 {
     (((raw << shift) as i32) >> shift) as i64
 }
 
-#[inline]
-fn mask_bpv(v: i64, bits: u8) -> u32 {
-    if bits == 32 {
-        v as u32
+#[inline(always)]
+fn inverse_preprocess_signed_step(x_prev: i64, d: u32, signed_max: i64, signed_min: i64) -> i64 {
+    let d_u64 = d as u64;
+    let theta = if x_prev < 0 {
+        (x_prev - signed_min) as u64
     } else {
-        (v as u32) & ((1u32 << bits) - 1)
+        (signed_max - x_prev) as u64
+    };
+    if d_u64 <= (theta << 1) {
+        if (d_u64 & 1) == 0 {
+            x_prev + (d_u64 >> 1) as i64
+        } else {
+            x_prev - ((d_u64 + 1) >> 1) as i64
+        }
+    } else if x_prev < 0 {
+        signed_min + d_u64 as i64
+    } else {
+        signed_max - d_u64 as i64
     }
 }
 
-#[inline]
-fn inverse_preprocess_step(x_prev: i64, d: u32, bits_per_sample: u8, signed: bool) -> i64 {
+#[inline(always)]
+fn inverse_preprocess_unsigned_step(x_prev_u: u64, d: u32, unsigned_max: u64, med: u64) -> u64 {
     let d_u64 = d as u64;
-    if signed {
-        let signed_max: i64 = (1i64 << (bits_per_sample - 1)) - 1;
-        let signed_min: i64 = -signed_max - 1;
-        let theta = if x_prev < 0 {
-            (x_prev - signed_min) as u64
+    let mask: u64 = if (x_prev_u & med) != 0 {
+        unsigned_max
+    } else {
+        0
+    };
+    let theta = mask ^ x_prev_u;
+    if d_u64 <= (theta << 1) {
+        if (d_u64 & 1) == 0 {
+            x_prev_u + (d_u64 >> 1)
         } else {
-            (signed_max - x_prev) as u64
-        };
-        if d_u64 <= (theta << 1) {
-            if (d_u64 & 1) == 0 {
-                x_prev + (d_u64 >> 1) as i64
-            } else {
-                x_prev - ((d_u64 + 1) >> 1) as i64
-            }
-        } else if x_prev < 0 {
-            signed_min + d_u64 as i64
-        } else {
-            signed_max - d_u64 as i64
+            x_prev_u - ((d_u64 + 1) >> 1)
         }
     } else {
-        let unsigned_max: u64 = u64::MAX >> (64 - bits_per_sample as u32);
-        let x_prev_u = x_prev as u64;
-        let med: u64 = (unsigned_max >> 1) + 1;
-        let mask: u64 = if (x_prev_u & med) != 0 {
-            unsigned_max
-        } else {
-            0
-        };
-        let theta = mask ^ x_prev_u;
-        let x_curr_u = if d_u64 <= (theta << 1) {
-            if (d_u64 & 1) == 0 {
-                x_prev_u + (d_u64 >> 1)
-            } else {
-                x_prev_u - ((d_u64 + 1) >> 1)
-            }
-        } else {
-            mask ^ d_u64
-        };
-        x_curr_u as i64
+        mask ^ d_u64
     }
 }
 
-#[inline]
+const SE_PAIR_LUT: [(u8, u8); 91] = build_se_pair_lut();
+
+const fn build_se_pair_lut() -> [(u8, u8); 91] {
+    let mut lut = [(0u8, 0u8); 91];
+    let mut m = 0usize;
+    let mut s = 0usize;
+    while m < 91 {
+        while (s + 1) * (s + 2) / 2 <= m {
+            s += 1;
+        }
+        let b = m - s * (s + 1) / 2;
+        let a = s - b;
+        lut[m] = (a as u8, b as u8);
+        m += 1;
+    }
+    lut
+}
+
+#[inline(always)]
 fn decode_second_extension_pair(m: u32) -> (u32, u32) {
-    let m64 = m as u64;
-    let mut s = ((((8.0 * (m64 as f64) + 1.0).sqrt()) - 1.0) * 0.5) as u64;
-    while (s + 1) * (s + 2) / 2 <= m64 {
-        s += 1;
-    }
-    while s * (s + 1) / 2 > m64 {
-        s -= 1;
-    }
-    let b = m64 - s * (s + 1) / 2;
-    let a = s - b;
+    let (a, b) = SE_PAIR_LUT[m as usize];
     (a as u32, b as u32)
 }
 
-#[inline]
-fn write_be_sample(out: &mut [u8], idx: usize, val: u32, nbytes: usize) {
-    let pos = idx * nbytes;
-    match nbytes {
-        1 => out[pos] = val as u8,
-        2 => out[pos..pos + 2].copy_from_slice(&(val as u16).to_be_bytes()),
-        4 => out[pos..pos + 4].copy_from_slice(&val.to_be_bytes()),
-        _ => unreachable!(),
+/// 64-bit buffered MSB-first bit reader with bulk refill and `leading_zeros()` unary decode.
+struct CcsdsBitReader<'a> {
+    data: &'a [u8],
+    byte_pos: usize,
+    buf: u64,
+    valid: u32,
+}
+
+impl<'a> CcsdsBitReader<'a> {
+    #[inline]
+    fn new(data: &'a [u8]) -> Self {
+        let mut r = Self {
+            data,
+            byte_pos: 0,
+            buf: 0,
+            valid: 0,
+        };
+        r.refill();
+        r
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.valid <= 56 && self.byte_pos + 8 <= self.data.len() {
+            let word = u64::from_be_bytes([
+                self.data[self.byte_pos],
+                self.data[self.byte_pos + 1],
+                self.data[self.byte_pos + 2],
+                self.data[self.byte_pos + 3],
+                self.data[self.byte_pos + 4],
+                self.data[self.byte_pos + 5],
+                self.data[self.byte_pos + 6],
+                self.data[self.byte_pos + 7],
+            ]);
+            let take_bytes = ((64 - self.valid) >> 3) as usize;
+            if take_bytes == 8 {
+                self.buf = word;
+                self.valid = 64;
+            } else {
+                let shift_out = 64 - take_bytes * 8;
+                let bits = word >> shift_out;
+                let new_valid = self.valid + (take_bytes as u32) * 8;
+                self.buf |= bits << (64 - new_valid);
+                self.valid = new_valid;
+            }
+            self.byte_pos += take_bytes;
+            return;
+        }
+        self.refill_tail();
+    }
+
+    #[cold]
+    fn refill_tail(&mut self) {
+        while self.valid <= 56 && self.byte_pos < self.data.len() {
+            let b = self.data[self.byte_pos] as u64;
+            self.byte_pos += 1;
+            self.valid += 8;
+            self.buf |= b << (64 - self.valid);
+        }
+    }
+
+    #[inline(always)]
+    fn align_to_byte(&mut self) {
+        let rem = self.valid & 7;
+        if rem != 0 {
+            self.buf <<= rem;
+            self.valid -= rem;
+        }
+    }
+
+    #[inline(always)]
+    fn read_u32(&mut self, nbits: usize) -> Result<u32, DecodeError> {
+        if nbits == 0 {
+            return Ok(0);
+        }
+        let n = nbits as u32;
+        if self.valid < n {
+            self.refill();
+            if self.valid < n {
+                return Err(DecodeError::Truncated {
+                    offset: (self.byte_pos * 8).saturating_sub(self.valid as usize) / 8,
+                    msg: "unexpected EOF in CCSDS bit stream",
+                });
+            }
+        }
+        let val = (self.buf >> (64 - n)) as u32;
+        self.buf <<= n;
+        self.valid -= n;
+        Ok(val)
+    }
+
+    #[inline(always)]
+    fn consume_unary_hit(&mut self, lz: u32) {
+        let consume = lz + 1;
+        if consume == 64 {
+            self.buf = 0;
+            self.valid = 0;
+        } else {
+            self.buf <<= consume;
+            self.valid -= consume;
+        }
+    }
+
+    #[inline(always)]
+    fn read_unary(&mut self) -> Result<u32, DecodeError> {
+        if self.buf != 0 {
+            let lz = self.buf.leading_zeros();
+            self.consume_unary_hit(lz);
+            return Ok(lz);
+        }
+        self.read_unary_slow()
+    }
+
+    #[cold]
+    fn read_unary_slow(&mut self) -> Result<u32, DecodeError> {
+        let mut count = self.valid;
+        self.valid = 0;
+        loop {
+            if self.byte_pos >= self.data.len() {
+                return Err(DecodeError::Truncated {
+                    offset: self.data.len(),
+                    msg: "unexpected EOF reading CCSDS unary code",
+                });
+            }
+            self.refill();
+            if self.buf != 0 {
+                let lz = self.buf.leading_zeros();
+                count = count.saturating_add(lz);
+                if count > 1_000_000 {
+                    return Err(DecodeError::InvalidData {
+                        msg: "CCSDS unary run too long".to_string(),
+                    });
+                }
+                self.consume_unary_hit(lz);
+                return Ok(count);
+            }
+            count = count.saturating_add(self.valid);
+            self.valid = 0;
+            if count > 1_000_000 {
+                return Err(DecodeError::InvalidData {
+                    msg: "CCSDS unary run too long".to_string(),
+                });
+            }
+        }
     }
 }
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn write_decoded_ccsds_block(
-    out: &mut [u8],
-    samples_written: usize,
-    write_count: usize,
-    nbytes: usize,
-    bpv: u8,
+#[derive(Clone, Copy)]
+struct PreprocessParams {
     preprocess: bool,
     signed: bool,
+    bpv: u8,
+    bpv_mask: u32,
+    signed_max: i64,
+    signed_min: i64,
+    unsigned_max: u64,
+    med: u64,
+}
+
+impl PreprocessParams {
+    #[inline(always)]
+    fn new(bpv: u8, preprocess: bool, signed: bool) -> Self {
+        let bpv_mask = if bpv == 32 {
+            u32::MAX
+        } else {
+            (1u32 << bpv) - 1
+        };
+        let signed_max = (1i64 << (bpv - 1)) - 1;
+        let signed_min = -signed_max - 1;
+        let unsigned_max = u64::MAX >> (64 - bpv as u32);
+        let med = (unsigned_max >> 1) + 1;
+        Self {
+            preprocess,
+            signed,
+            bpv,
+            bpv_mask,
+            signed_max,
+            signed_min,
+            unsigned_max,
+            med,
+        }
+    }
+}
+
+trait CcsdsSampleSink {
+    fn write_sample(&mut self, idx: usize, val: u32);
+    fn fill_samples(&mut self, start: usize, count: usize, val: u32);
+    fn write_raw_slice(&mut self, start: usize, vals: &[u32], bpv_mask: u32);
+}
+
+struct BeBytesSink<'a, const NBYTES: usize> {
+    out: &'a mut [u8],
+}
+
+impl<'a, const NBYTES: usize> CcsdsSampleSink for BeBytesSink<'a, NBYTES> {
+    #[inline(always)]
+    fn write_sample(&mut self, idx: usize, val: u32) {
+        let pos = idx * NBYTES;
+        match NBYTES {
+            1 => self.out[pos] = val as u8,
+            2 => self.out[pos..pos + 2].copy_from_slice(&(val as u16).to_be_bytes()),
+            4 => self.out[pos..pos + 4].copy_from_slice(&val.to_be_bytes()),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn fill_samples(&mut self, start: usize, count: usize, val: u32) {
+        if NBYTES == 1 {
+            self.out[start..start + count].fill(val as u8);
+        } else if NBYTES == 2 {
+            let be = (val as u16).to_be_bytes();
+            for chunk in self.out[start * 2..(start + count) * 2].chunks_exact_mut(2) {
+                chunk.copy_from_slice(&be);
+            }
+        } else {
+            let be = val.to_be_bytes();
+            for chunk in self.out[start * 4..(start + count) * 4].chunks_exact_mut(4) {
+                chunk.copy_from_slice(&be);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn write_raw_slice(&mut self, start: usize, vals: &[u32], bpv_mask: u32) {
+        if NBYTES == 1 {
+            for (dst, &v) in self.out[start..start + vals.len()].iter_mut().zip(vals) {
+                *dst = (v & bpv_mask) as u8;
+            }
+        } else if NBYTES == 2 {
+            for (chunk, &v) in self.out[start * 2..(start + vals.len()) * 2]
+                .chunks_exact_mut(2)
+                .zip(vals)
+            {
+                chunk.copy_from_slice(&((v & bpv_mask) as u16).to_be_bytes());
+            }
+        } else {
+            for (chunk, &v) in self.out[start * 4..(start + vals.len()) * 4]
+                .chunks_exact_mut(4)
+                .zip(vals)
+            {
+                chunk.copy_from_slice(&(v & bpv_mask).to_be_bytes());
+            }
+        }
+    }
+}
+
+struct ScaledFloatSink<'a, T: FloatSlot, const UNIT_D: bool> {
+    dst: &'a mut [T],
+    ref_val: f64,
+    bin_scale: f64,
+    dec_scale: f64,
+}
+
+impl<'a, T: FloatSlot, const UNIT_D: bool> CcsdsSampleSink for ScaledFloatSink<'a, T, UNIT_D> {
+    #[inline(always)]
+    fn write_sample(&mut self, idx: usize, val: u32) {
+        self.dst[idx] =
+            scale_sample::<T, UNIT_D>(val as f64, self.ref_val, self.bin_scale, self.dec_scale);
+    }
+
+    #[inline(always)]
+    fn fill_samples(&mut self, start: usize, count: usize, val: u32) {
+        let scaled =
+            scale_sample::<T, UNIT_D>(val as f64, self.ref_val, self.bin_scale, self.dec_scale);
+        self.dst[start..start + count].fill(scaled);
+    }
+
+    #[inline(always)]
+    fn write_raw_slice(&mut self, start: usize, vals: &[u32], bpv_mask: u32) {
+        for (slot, &v) in self.dst[start..start + vals.len()].iter_mut().zip(vals) {
+            *slot = scale_sample::<T, UNIT_D>(
+                (v & bpv_mask) as f64,
+                self.ref_val,
+                self.bin_scale,
+                self.dec_scale,
+            );
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn write_decoded_ccsds_block<S: CcsdsSampleSink>(
+    sink: &mut S,
+    samples_written: usize,
+    write_count: usize,
+    pp: PreprocessParams,
     ref_raw: Option<u32>,
     coded_buf: &[u32],
     x_prev: &mut i64,
 ) {
-    if preprocess {
+    if pp.preprocess {
         let mut pos = 0usize;
         if let Some(rr) = ref_raw {
-            *x_prev = if signed {
-                sign_extend_u32(rr, bpv)
+            *x_prev = if pp.signed {
+                sign_extend_u32(rr, pp.bpv)
             } else {
                 rr as i64
             };
-            write_be_sample(out, samples_written, rr, nbytes);
+            sink.write_sample(samples_written, rr);
             pos = 1;
         }
         let rem_write = write_count.saturating_sub(pos);
-        for (i, &coded) in coded_buf[..rem_write].iter().enumerate() {
-            *x_prev = inverse_preprocess_step(*x_prev, coded, bpv, signed);
-            write_be_sample(
-                out,
-                samples_written + pos + i,
-                mask_bpv(*x_prev, bpv),
-                nbytes,
-            );
+        let dst_start = samples_written + pos;
+        if pp.signed {
+            let mut xp = *x_prev;
+            for (i, &coded) in coded_buf[..rem_write].iter().enumerate() {
+                xp = inverse_preprocess_signed_step(xp, coded, pp.signed_max, pp.signed_min);
+                sink.write_sample(dst_start + i, (xp as u32) & pp.bpv_mask);
+            }
+            *x_prev = xp;
+        } else {
+            let mut xp = *x_prev as u64;
+            for (i, &coded) in coded_buf[..rem_write].iter().enumerate() {
+                xp = inverse_preprocess_unsigned_step(xp, coded, pp.unsigned_max, pp.med);
+                sink.write_sample(dst_start + i, (xp as u32) & pp.bpv_mask);
+            }
+            *x_prev = xp as i64;
         }
     } else {
-        for (i, &coded) in coded_buf[..write_count].iter().enumerate() {
-            write_be_sample(
-                out,
-                samples_written + i,
-                mask_bpv(coded as i64, bpv),
-                nbytes,
-            );
-        }
+        sink.write_raw_slice(samples_written, &coded_buf[..write_count], pp.bpv_mask);
     }
 }
 
-/// Pure-Rust CCSDS 121.0-B-3 Adaptive Entropy Coding (AEC) decoder writing big-endian
-/// `1`/`2`/`4`-byte samples into `out`.
-pub(crate) fn decode_ccsds_aec_into(
-    payload: &[u8],
-    bpv: u8,
-    block_size: u8,
-    rsi: u16,
-    flags: u8,
-    n_vals: usize,
-    out: &mut [u8],
-) -> Result<(), DecodeError> {
+fn validate_ccsds_params(bpv: u8, block_size: u8, rsi: u16) -> Result<(), DecodeError> {
     if !(1..=32).contains(&bpv) {
         return Err(DecodeError::InvalidData {
             msg: format!("invalid CCSDS bitsPerValue {bpv}"),
@@ -895,6 +1150,21 @@ pub(crate) fn decode_ccsds_aec_into(
             msg: "invalid CCSDS rsi 0".to_string(),
         });
     }
+    Ok(())
+}
+
+/// Pure-Rust CCSDS 121.0-B-3 Adaptive Entropy Coding (AEC) decoder writing big-endian
+/// `1`/`2`/`4`-byte samples into `out`.
+pub(crate) fn decode_ccsds_aec_into(
+    payload: &[u8],
+    bpv: u8,
+    block_size: u8,
+    rsi: u16,
+    flags: u8,
+    n_vals: usize,
+    out: &mut [u8],
+) -> Result<(), DecodeError> {
+    validate_ccsds_params(bpv, block_size, rsi)?;
     let nbytes = match bpv {
         1..=8 => 1usize,
         9..=16 => 2usize,
@@ -911,11 +1181,137 @@ pub(crate) fn decode_ccsds_aec_into(
     if n_vals == 0 {
         return Ok(());
     }
+    match nbytes {
+        1 => decode_ccsds_aec_with_sink(
+            payload,
+            bpv,
+            block_size,
+            rsi,
+            flags,
+            n_vals,
+            &mut BeBytesSink::<1> { out },
+        ),
+        2 => decode_ccsds_aec_with_sink(
+            payload,
+            bpv,
+            block_size,
+            rsi,
+            flags,
+            n_vals,
+            &mut BeBytesSink::<2> { out },
+        ),
+        4 => decode_ccsds_aec_with_sink(
+            payload,
+            bpv,
+            block_size,
+            rsi,
+            flags,
+            n_vals,
+            &mut BeBytesSink::<4> { out },
+        ),
+        _ => unreachable!(),
+    }
+}
 
+/// Zero-allocation fused CCSDS 121.0-B-3 decoder streaming directly into `OutputSlice`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_ccsds_aec_to_output(
+    payload: &[u8],
+    bpv: u8,
+    block_size: u8,
+    rsi: u16,
+    flags: u8,
+    n_vals: usize,
+    ref_val: f64,
+    bin_scale: f64,
+    dec_scale: f64,
+    out: &mut OutputSlice<'_>,
+) -> Result<(), DecodeError> {
+    validate_ccsds_params(bpv, block_size, rsi)?;
+    if out.len() < n_vals {
+        return Err(DecodeError::BufferTooSmall {
+            expected: n_vals,
+            actual: out.len(),
+        });
+    }
+    if n_vals == 0 {
+        return Ok(());
+    }
+    let unit_d = dec_scale == 1.0;
+    match (out, unit_d) {
+        (OutputSlice::F32(dst), true) => decode_ccsds_aec_with_sink(
+            payload,
+            bpv,
+            block_size,
+            rsi,
+            flags,
+            n_vals,
+            &mut ScaledFloatSink::<f32, true> {
+                dst: &mut dst[..n_vals],
+                ref_val,
+                bin_scale,
+                dec_scale,
+            },
+        ),
+        (OutputSlice::F32(dst), false) => decode_ccsds_aec_with_sink(
+            payload,
+            bpv,
+            block_size,
+            rsi,
+            flags,
+            n_vals,
+            &mut ScaledFloatSink::<f32, false> {
+                dst: &mut dst[..n_vals],
+                ref_val,
+                bin_scale,
+                dec_scale,
+            },
+        ),
+        (OutputSlice::F64(dst), true) => decode_ccsds_aec_with_sink(
+            payload,
+            bpv,
+            block_size,
+            rsi,
+            flags,
+            n_vals,
+            &mut ScaledFloatSink::<f64, true> {
+                dst: &mut dst[..n_vals],
+                ref_val,
+                bin_scale,
+                dec_scale,
+            },
+        ),
+        (OutputSlice::F64(dst), false) => decode_ccsds_aec_with_sink(
+            payload,
+            bpv,
+            block_size,
+            rsi,
+            flags,
+            n_vals,
+            &mut ScaledFloatSink::<f64, false> {
+                dst: &mut dst[..n_vals],
+                ref_val,
+                bin_scale,
+                dec_scale,
+            },
+        ),
+    }
+}
+
+fn decode_ccsds_aec_with_sink<S: CcsdsSampleSink>(
+    payload: &[u8],
+    bpv: u8,
+    block_size: u8,
+    rsi: u16,
+    flags: u8,
+    n_vals: usize,
+    sink: &mut S,
+) -> Result<(), DecodeError> {
     let preprocess = (flags & CCSDS_FLAG_DATA_PREPROCESS) != 0;
     let signed = (flags & CCSDS_FLAG_DATA_SIGNED) != 0;
     let restricted = (flags & CCSDS_FLAG_RESTRICTED) != 0;
     let pad_rsi = (flags & CCSDS_FLAG_PAD_RSI) != 0;
+    let pp = PreprocessParams::new(bpv, preprocess, signed);
 
     let mut id_len = if bpv > 16 {
         5usize
@@ -931,7 +1327,7 @@ pub(crate) fn decode_ccsds_aec_into(
 
     let bs = block_size as usize;
     let rsi_u = rsi as usize;
-    let mut r = ScanBits::new(payload);
+    let mut r = CcsdsBitReader::new(payload);
     let mut x_prev = 0i64;
     let mut block_in_rsi = 0usize;
     let mut samples_written = 0usize;
@@ -976,13 +1372,11 @@ pub(crate) fn decode_ccsds_aec_into(
                     };
                     rr
                 } else {
-                    mask_bpv(x_prev, bpv)
+                    (x_prev as u32) & pp.bpv_mask
                 };
 
                 let write_count = z_blocks.saturating_mul(bs).min(n_vals - samples_written);
-                for i in 0..write_count {
-                    write_be_sample(out, samples_written + i, fill_val, nbytes);
-                }
+                sink.fill_samples(samples_written, write_count, fill_val);
                 samples_written += write_count;
                 block_in_rsi = block_in_rsi.saturating_add(z_blocks);
                 if block_in_rsi >= rsi_u {
@@ -1023,13 +1417,10 @@ pub(crate) fn decode_ccsds_aec_into(
 
             let write_count = bs.min(n_vals - samples_written);
             write_decoded_ccsds_block(
-                out,
+                sink,
                 samples_written,
                 write_count,
-                nbytes,
-                bpv,
-                preprocess,
-                signed,
+                pp,
                 ref_raw,
                 &coded_buf,
                 &mut x_prev,
@@ -1046,27 +1437,39 @@ pub(crate) fn decode_ccsds_aec_into(
                     } else {
                         rr as i64
                     };
-                    write_be_sample(out, samples_written, rr, nbytes);
+                    sink.write_sample(samples_written, rr);
                     pos = 1;
                 }
                 let n_coded = bs - pos;
-                for i in 0..n_coded {
-                    let d = r.read_u32(bpv as usize)?;
-                    if pos + i < write_count {
-                        x_prev = inverse_preprocess_step(x_prev, d, bpv, signed);
-                        write_be_sample(
-                            out,
-                            samples_written + pos + i,
-                            mask_bpv(x_prev, bpv),
-                            nbytes,
-                        );
+                let rem_write = write_count.saturating_sub(pos);
+                let dst_start = samples_written + pos;
+                if signed {
+                    let mut xp = x_prev;
+                    for i in 0..n_coded {
+                        let d = r.read_u32(bpv as usize)?;
+                        if i < rem_write {
+                            xp =
+                                inverse_preprocess_signed_step(xp, d, pp.signed_max, pp.signed_min);
+                            sink.write_sample(dst_start + i, (xp as u32) & pp.bpv_mask);
+                        }
                     }
+                    x_prev = xp;
+                } else {
+                    let mut xp = x_prev as u64;
+                    for i in 0..n_coded {
+                        let d = r.read_u32(bpv as usize)?;
+                        if i < rem_write {
+                            xp = inverse_preprocess_unsigned_step(xp, d, pp.unsigned_max, pp.med);
+                            sink.write_sample(dst_start + i, (xp as u32) & pp.bpv_mask);
+                        }
+                    }
+                    x_prev = xp as i64;
                 }
             } else {
                 for i in 0..bs {
                     let v = r.read_u32(bpv as usize)?;
                     if i < write_count {
-                        write_be_sample(out, samples_written + i, v, nbytes);
+                        sink.write_sample(samples_written + i, v);
                     }
                 }
             }
@@ -1091,13 +1494,10 @@ pub(crate) fn decode_ccsds_aec_into(
 
             let write_count = bs.min(n_vals - samples_written);
             write_decoded_ccsds_block(
-                out,
+                sink,
                 samples_written,
                 write_count,
-                nbytes,
-                bpv,
-                preprocess,
-                signed,
+                pp,
                 ref_raw,
                 &coded_buf,
                 &mut x_prev,
@@ -5249,5 +5649,173 @@ for v in vals:
             out,
             [107.0, 102.0, 107.0, 103.0, 207.0, 202.0, 207.0, 203.0]
         );
+    }
+
+    #[test]
+    fn ccsds_se_pair_lut_matches_triangular_math() {
+        for m in 0u32..=90 {
+            let m64 = m as u64;
+            let mut s = ((((8.0 * (m64 as f64) + 1.0).sqrt()) - 1.0) * 0.5) as u64;
+            while (s + 1) * (s + 2) / 2 <= m64 {
+                s += 1;
+            }
+            while s * (s + 1) / 2 > m64 {
+                s -= 1;
+            }
+            let b = (m64 - s * (s + 1) / 2) as u32;
+            let a = (s - b as u64) as u32;
+            assert_eq!(
+                decode_second_extension_pair(m),
+                (a, b),
+                "LUT mismatch m={m}"
+            );
+        }
+    }
+
+    #[test]
+    fn ccsds_bit_reader_matches_scan_bits_and_eof() {
+        let mut data = Vec::new();
+        // Mix of unary zeros across 64-bit boundaries, non-zero patterns, and trailing zeros.
+        data.extend_from_slice(&[0x00; 9]);
+        data.push(0x80); // 72 zeros + 1 bit -> unary = 72
+        data.extend_from_slice(&[
+            0xaa, 0x55, 0x0f, 0xf0, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf1,
+        ]);
+
+        let mut fast = CcsdsBitReader::new(&data);
+        let mut slow = ScanBits::new(&data);
+
+        assert_eq!(fast.read_unary().unwrap(), slow.read_unary().unwrap());
+        for w in [1usize, 3, 7, 13, 16, 29, 5] {
+            assert_eq!(fast.read_u32(w).unwrap(), slow.read_u32(w).unwrap());
+        }
+        fast.align_to_byte();
+        slow.align_to_byte();
+        assert_eq!(fast.read_unary().unwrap(), slow.read_unary().unwrap());
+        assert_eq!(fast.read_u32(12).unwrap(), slow.read_u32(12).unwrap());
+
+        // Truncated unary & u32 checks
+        let trunc = [0x00u8; 3];
+        let mut fr = CcsdsBitReader::new(&trunc);
+        assert!(matches!(
+            fr.read_unary(),
+            Err(DecodeError::Truncated { .. })
+        ));
+        let mut fr2 = CcsdsBitReader::new(&[0xffu8]);
+        assert!(matches!(
+            fr2.read_u32(9),
+            Err(DecodeError::Truncated { .. })
+        ));
+    }
+
+    #[test]
+    fn ccsds_fused_to_output_matches_buffered_decode() {
+        for &bpv in &[8u8, 12, 16, 24, 32] {
+            let n = 257usize;
+            let max_v = if bpv == 32 {
+                u32::MAX as u64
+            } else {
+                (1u64 << bpv) - 1
+            };
+            let vals: Vec<f64> = (0..n)
+                .map(|i| {
+                    if i < 64 {
+                        100.0 // constant zero-block region
+                    } else {
+                        let raw = ((i as u64 * 2654435761) ^ (i as u64 >> 2)) & max_v;
+                        100.0 + (raw as f64) * 0.25
+                    }
+                })
+                .collect();
+            let mut s567 = Vec::new();
+            crate::encode::append_grib2_sections_5_6_7(
+                &mut s567,
+                InputValues::F64(&vals),
+                PackingSpec::Ccsds {
+                    bits_per_value: bpv,
+                    decimal_scale_factor: 1,
+                    block_size: 16,
+                    rsi: 4,
+                    flags: crate::encode::DEFAULT_CCSDS_FLAGS,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+            let msg = wrap_grib2_with_sec567(n as u32, 1, &s567, 0);
+            let subs = crate::header::scan_bytes(&msg);
+            let sec5 = subs[0].sections[5].unwrap().slice(&msg);
+            let sec7 = subs[0].sections[7].unwrap().slice(&msg);
+            let tpl = &sec5[11..];
+            let payload = &sec7[5..];
+            let ref_val = f32_be(&tpl[0..4]) as f64;
+            let bin_scale = codes_pow2(signed2(&tpl[4..6]) as i32);
+            let dec_scale = codes_pow10(-(signed2(&tpl[6..8]) as i32) as i64);
+            let flags = tpl[10];
+            let block_size = tpl[11];
+            let rsi = u16_be(&tpl[12..14]);
+            let nbytes = match bpv {
+                1..=8 => 1usize,
+                9..=16 => 2usize,
+                _ => 4usize,
+            };
+
+            let mut raw = vec![0u8; n * nbytes];
+            decode_ccsds_aec_into(payload, bpv, block_size, rsi, flags, n, &mut raw).unwrap();
+
+            let mut exp_f64 = vec![0.0_f64; n];
+            let mut out_exp = OutputSlice::F64(&mut exp_f64);
+            write_scaled_ccsds_slice(&raw, nbytes, ref_val, bin_scale, dec_scale, 0, &mut out_exp);
+
+            let mut fused_f64 = vec![0.0_f64; n];
+            let mut out_fused = OutputSlice::F64(&mut fused_f64);
+            decode_ccsds_aec_to_output(
+                payload,
+                bpv,
+                block_size,
+                rsi,
+                flags,
+                n,
+                ref_val,
+                bin_scale,
+                dec_scale,
+                &mut out_fused,
+            )
+            .unwrap();
+
+            for i in 0..n {
+                assert_eq!(
+                    fused_f64[i].to_bits(),
+                    exp_f64[i].to_bits(),
+                    "CCSDS fused f64 mismatch bpv={bpv} idx={i}"
+                );
+            }
+
+            let mut exp_f32 = vec![0.0_f32; n];
+            let mut out_exp32 = OutputSlice::F32(&mut exp_f32);
+            write_scaled_ccsds_slice(&raw, nbytes, ref_val, bin_scale, 1.0, 0, &mut out_exp32);
+            let mut fused_f32 = vec![0.0_f32; n];
+            let mut out_fused32 = OutputSlice::F32(&mut fused_f32);
+            decode_ccsds_aec_to_output(
+                payload,
+                bpv,
+                block_size,
+                rsi,
+                flags,
+                n,
+                ref_val,
+                bin_scale,
+                1.0,
+                &mut out_fused32,
+            )
+            .unwrap();
+            for i in 0..n {
+                assert_eq!(
+                    fused_f32[i].to_bits(),
+                    exp_f32[i].to_bits(),
+                    "CCSDS fused f32 mismatch bpv={bpv} idx={i}"
+                );
+            }
+        }
     }
 }
