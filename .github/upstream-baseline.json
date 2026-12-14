@@ -44,10 +44,10 @@
       "description": "Direct upstream references for gribx GRIB1/GRIB2 decoding/encoding, packing templates, CCSDS/AEC, partial-message jumping, definitions, NOAA/NCEP GRIB2 compatibility, and xarray/cfgrib/earthkit-data engine integration."
     },
     "downstream-postproc": {
-      "title": "Track B — Atmospheric Post-Processing, Regridding & Spectral Stack (Downstream / Private)",
+      "title": "Track B — Atmospheric Post-Processing, Regridding & Ocean Diagnostics Stack (Downstream / Private)",
       "badge": "[downstream-postproc]",
       "scope": "private-anonymized",
-      "description": "Upstream ECMWF atmospheric post-processing, regridding, grid geometry, and spectral transform algorithms tracked for an internal private downstream engine (repository identity intentionally redacted)."
+      "description": "Upstream ECMWF atmospheric post-processing, regridding (ESMF/xESMF/CDO), grid geometry, ocean thermodynamics (TEOS-10 GSW/xgcm), and spectral transform algorithms tracked for an anonymized private downstream engine."
     }
   },
   "repositories": [
@@ -172,8 +172,27 @@
       "repo": "ecmwf-ifs/openifs",
       "track": "downstream-postproc",
       "default_branch": "main",
-      "baseline_sha": "60b955f06c73975bb7e60e8b82ead5be81c08d31",
-      "baseline_date": "2026-12-01T10:23:32Z",
+      "watch_branches": [
+        "main",
+        "openifs-unsupported/CY49R1"
+      ],
+      "branch_baselines": {
+        "main": {
+          "baseline_sha": "cd4484bf471c6fb55c4c58e22846e837df9e9190",
+          "baseline_date": "2026-12-09T15:28:08Z"
+        },
+        "openifs-unsupported/CY49R1": {
+          "baseline_sha": "cd4484bf471c6fb55c4c58e22846e837df9e9190",
+          "baseline_date": "2026-12-09T15:28:08Z"
+        }
+      },
+      "branch_pattern": "^openifs-.*/CY\\d+R\\d+",
+      "baseline_branches": [
+        "openifs-lts/CY48R1.1",
+        "openifs-unsupported/CY49R1"
+      ],
+      "baseline_sha": "cd4484bf471c6fb55c4c58e22846e837df9e9190",
+      "baseline_date": "2026-12-09T15:28:08Z",
       "baseline_release": null,
       "baseline_tag": "openifs-48r1.1_20261116",
       "version_file": null,
@@ -183,10 +202,31 @@
         "ifs-source/arpifs/fullpos",
         "ifs-source/arpifs/pp_obs",
         "ifs-source/arpifs/interpol",
-        "ifs-source/arpifs/adiab"
+        "ifs-source/arpifs/adiab",
+        "ifs-source/arpifs/phys_ec",
+        "ifs-source/arpifs/phys_dmn",
+        "ifs-source/arpifs/phys_radi",
+        "ifs-source/arpifs/setup"
       ],
       "keywords": [
         "fullpos",
+        "troplev",
+        "sppgust",
+        "callpar",
+        "diag_clouds",
+        "ppgeop",
+        "fpcincape",
+        "susta",
+        "fpachmt",
+        "fphor12",
+        "ppthpw",
+        "ppltw",
+        "pppmer",
+        "gppvo",
+        "sl3d",
+        "wind_gust",
+        "ptype",
+        "precipitation_type",
         "cape",
         "cin",
         "apache",
@@ -561,6 +601,173 @@
         "ccsds",
         "fast-track",
         "ft202",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    },
+    {
+      "repo": "esmf-org/esmf",
+      "track": "downstream-postproc",
+      "default_branch": "develop",
+      "baseline_sha": "2d4f0914a6cda94b9035c6754b970d4f01f3de30",
+      "baseline_date": "2026-11-22T16:28:16Z",
+      "baseline_release": "v8.9.1",
+      "baseline_tag": "v8.9.1",
+      "version_file": null,
+      "baseline_version_file": null,
+      "tag_pattern": "^v\\d+\\.\\d+\\.\\d+$",
+      "ignore_tag_patterns": [
+        "b\\d+$"
+      ],
+      "watch_paths": [
+        "src/Infrastructure/Mesh",
+        "src/Infrastructure/Grid",
+        "src/Infrastructure/Field",
+        "src/Infrastructure/LocStream"
+      ],
+      "keywords": [
+        "regrid",
+        "conservative",
+        "weight",
+        "mesh",
+        "grid",
+        "pole",
+        "frac",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    },
+    {
+      "repo": "pangeo-data/xESMF",
+      "track": "downstream-postproc",
+      "default_branch": "master",
+      "baseline_sha": "94bd7abb02dc1984b9bcae8f13ae19e5258d9fd0",
+      "baseline_date": "2026-12-01T01:59:16Z",
+      "baseline_release": "v0.9.2",
+      "baseline_tag": "v0.9.2",
+      "version_file": null,
+      "baseline_version_file": null,
+      "tag_pattern": "^v?\\d+\\.\\d+(?:\\.\\d+)?$",
+      "watch_paths": [
+        "xesmf"
+      ],
+      "keywords": [
+        "conservative",
+        "regrid",
+        "periodic",
+        "norm",
+        "weights",
+        "esmf",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    },
+    {
+      "repo": "mpimet/cdo",
+      "track": "downstream-postproc",
+      "source_type": "html_tarball",
+      "release_url": "https://code.mpimet.mpg.de/projects/cdo/files",
+      "tarball_pattern": "cdo-(\\d+\\.\\d+\\.\\d+)\\.tar\\.gz",
+      "default_branch": "",
+      "baseline_sha": null,
+      "baseline_date": null,
+      "baseline_release": "2.6.6",
+      "baseline_tag": "2.6.6",
+      "version_file": null,
+      "baseline_version_file": null,
+      "tag_pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "watch_paths": [],
+      "keywords": [
+        "conservative",
+        "fct",
+        "remap",
+        "spherical"
+      ],
+      "noise_patterns": [],
+      "note": "Official MPI-M CDO release tarball watch for conservative / FCT remapping and spherical geometry parity."
+    },
+    {
+      "repo": "TEOS-10/GSW-Python",
+      "track": "downstream-postproc",
+      "default_branch": "main",
+      "baseline_sha": "d2bdd2cdc1f8e9aedb694adc56134bce9df9759b",
+      "baseline_date": "2026-12-09T10:54:32Z",
+      "baseline_release": "v3.6.23",
+      "baseline_tag": "v3.6.23",
+      "version_file": null,
+      "baseline_version_file": null,
+      "tag_pattern": "^v?\\d+\\.\\d+\\.\\d+$",
+      "watch_paths": [
+        "src/c_gsw",
+        "src/_ufuncs.c",
+        "gsw"
+      ],
+      "keywords": [
+        "teos",
+        "rho",
+        "sigma",
+        "ct",
+        "sa",
+        "p_from_z",
+        "z_from_p",
+        "nsquared",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    },
+    {
+      "repo": "TEOS-10/GSW-C",
+      "track": "downstream-postproc",
+      "default_branch": "main",
+      "baseline_sha": "db75c391137173a0e121166e787fcc15fc3c3e7f",
+      "baseline_date": "2026-07-20T16:58:35Z",
+      "baseline_release": "v3.06.16-0",
+      "baseline_tag": "v3.06.16-0",
+      "version_file": null,
+      "baseline_version_file": null,
+      "tag_pattern": "^v?\\d+\\.\\d+\\.\\d+(?:-\\d+)?$",
+      "watch_paths": [
+        "."
+      ],
+      "keywords": [
+        "teos",
+        "gsw",
+        "rho",
+        "sigma",
+        "entropy",
+        "pressure",
+        "bug",
+        "fix"
+      ],
+      "noise_patterns": []
+    },
+    {
+      "repo": "xgcm/xgcm",
+      "track": "downstream-postproc",
+      "default_branch": "master",
+      "baseline_sha": "99bb8cb45ef88bae35247383fdcea22687c3e4a2",
+      "baseline_date": "2026-12-01T21:07:33Z",
+      "baseline_release": "v0.10.1",
+      "baseline_tag": "v0.10.1",
+      "version_file": null,
+      "baseline_version_file": null,
+      "tag_pattern": "^v?\\d+\\.\\d+\\.\\d+$",
+      "watch_paths": [
+        "xgcm"
+      ],
+      "keywords": [
+        "cgrid",
+        "grid",
+        "metrics",
+        "diff",
+        "interp",
+        "transform",
+        "boundary",
+        "periodic",
         "bug",
         "fix"
       ],
