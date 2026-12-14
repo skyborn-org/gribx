@@ -198,15 +198,7 @@ def test_extra_coords_non_squeezed_dim_preserves_data_and_sorted_order() -> None
     assert np.array_equal(ds_t["t"].values, ds_t_base["t"].values, equal_nan=True)
 
 
-def test_filtered_pickle_and_distributed_roundtrip_file_fieldlist_and_bundled_memory(
-    tmp_path: Path,
-) -> None:
-    """Issue #87: filtered open_datasets, open_fieldlist, and bundled in-memory GRIB2 must pickle cleanly."""
-    try:
-        distributed_protocol: Any = __import__("distributed.protocol", fromlist=["serialize"])
-    except ImportError:
-        distributed_protocol = None
-
+def _build_filtered_pickle_fixtures(tmp_path: Path) -> tuple[Path, bytes, bytes]:
     u500 = _mk_regular_ll_msg(
         short_name="u", param_id=131, level=500, values=np.full((2, 3), 10.0, dtype=np.float32)
     )
@@ -219,66 +211,96 @@ def test_filtered_pickle_and_distributed_roundtrip_file_fieldlist_and_bundled_me
     v850 = _mk_regular_ll_msg(
         short_name="v", param_id=132, level=850, values=np.full((2, 3), 40.0, dtype=np.float32)
     )
-
+    t500 = _mk_regular_ll_msg(
+        short_name="t", param_id=130, level=500, values=np.full((2, 3), 273.0, dtype=np.float32)
+    )
     path = tmp_path / "uv.grib2"
     path.write_bytes(u500 + v500 + u850 + v850)
+    b0 = gribx.bundle_grib2_messages([u500, v500])
+    b1 = gribx.bundle_grib2_messages([u850, v850])
+    b3 = gribx.bundle_grib2_messages([u500, v500, t500])
+    return path, b0 + b1, b3
 
-    # 1. open_datasets(..., filter_by_keys=..., chunks={})
+
+def _assert_filtered_pickle_roundtrip(
+    tmp_path: Path,
+    *,
+    chunks: Any,
+    distributed_protocol: Any = None,
+) -> None:
+    path, raw_bundled, b3 = _build_filtered_pickle_fixtures(tmp_path)
+
+    # 1. open_datasets(..., filter_by_keys=...)
     ds_list = gribx.open_datasets(
         path,
         backend_kwargs={"filter_by_keys": {"shortName": "v"}},
-        chunks={},
+        chunks=chunks,
     )
     assert len(ds_list) == 1
     ds_v = ds_list[0]
-    expected_v = ds_v["v"].compute().values
-    assert expected_v[:, 0, 0].tolist() == [40.0, 20.0]
-
     rt_pickle = pickle.loads(pickle.dumps(ds_v))
-    assert np.array_equal(rt_pickle["v"].compute().values, expected_v, equal_nan=True)
+    expected_v = ds_v["v"].compute().values if chunks is not None else ds_v["v"].values
+    assert expected_v[:, 0, 0].tolist() == [40.0, 20.0]
+    rt_v_vals = rt_pickle["v"].compute().values if chunks is not None else rt_pickle["v"].values
+    assert np.array_equal(rt_v_vals, expected_v, equal_nan=True)
 
     if distributed_protocol is not None:
         frames = distributed_protocol.serialize(ds_v)
         rt_dist = distributed_protocol.deserialize(*frames)
         assert np.array_equal(rt_dist["v"].compute().values, expected_v, equal_nan=True)
 
-    # 2. open_fieldlist(path, filter_by_keys=...).to_xarray(chunks={}) and .to_datasets(chunks={})
+    # 2. open_fieldlist(path, filter_by_keys=...).to_xarray(...) and .to_datasets(...)
     fl_v = gribx.open_fieldlist(path, filter_by_keys={"shortName": "v"})
-    ds_fl = fl_v.to_xarray(chunks={})
+    ds_fl = fl_v.to_xarray(chunks=chunks)
     rt_fl = pickle.loads(pickle.dumps(ds_fl))
-    assert np.array_equal(rt_fl["v"].compute().values, expected_v, equal_nan=True)
+    rt_fl_vals = rt_fl["v"].compute().values if chunks is not None else rt_fl["v"].values
+    assert np.array_equal(rt_fl_vals, expected_v, equal_nan=True)
     if distributed_protocol is not None:
         rt_fl_dist = distributed_protocol.deserialize(*distributed_protocol.serialize(ds_fl))
         assert np.array_equal(rt_fl_dist["v"].compute().values, expected_v, equal_nan=True)
 
-    ds_fl_list = fl_v.to_datasets(chunks={})
+    ds_fl_list = fl_v.to_datasets(chunks=chunks)
     assert len(ds_fl_list) == 1
     rt_fl_ds = pickle.loads(pickle.dumps(ds_fl_list[0]))
-    assert np.array_equal(rt_fl_ds["v"].compute().values, expected_v, equal_nan=True)
+    rt_fl_ds_vals = rt_fl_ds["v"].compute().values if chunks is not None else rt_fl_ds["v"].values
+    assert np.array_equal(rt_fl_ds_vals, expected_v, equal_nan=True)
 
     # 3. Bundled multi-field in-memory GRIB2 with filter_by_keys (Cases A, B, C)
-    b0 = gribx.bundle_grib2_messages([u500, v500])
-    b1 = gribx.bundle_grib2_messages([u850, v850])
-    raw_bundled = b0 + b1
-
     for sn, exp_vals in (("u", [30.0, 10.0]), ("v", [40.0, 20.0])):
-        ds_mem = gribx.open_dataset(raw_bundled, filter_by_keys={"shortName": sn}, chunks={})
-        ref = ds_mem[sn].compute().values
-        assert ref[:, 0, 0].tolist() == exp_vals
+        ds_mem = gribx.open_dataset(raw_bundled, filter_by_keys={"shortName": sn}, chunks=chunks)
         rt_mem = pickle.loads(pickle.dumps(ds_mem))
-        assert np.array_equal(rt_mem[sn].compute().values, ref, equal_nan=True)
+        ref = ds_mem[sn].compute().values if chunks is not None else ds_mem[sn].values
+        assert ref[:, 0, 0].tolist() == exp_vals
+        rt_mem_vals = rt_mem[sn].compute().values if chunks is not None else rt_mem[sn].values
+        assert np.array_equal(rt_mem_vals, ref, equal_nan=True)
         if distributed_protocol is not None:
             rt_mem_dist = distributed_protocol.deserialize(*distributed_protocol.serialize(ds_mem))
             assert np.array_equal(rt_mem_dist[sn].compute().values, ref, equal_nan=True)
 
-    t500 = _mk_regular_ll_msg(
-        short_name="t", param_id=130, level=500, values=np.full((2, 3), 273.0, dtype=np.float32)
-    )
-    b3 = gribx.bundle_grib2_messages([u500, v500, t500])
-    ds_t = gribx.open_dataset(b3, filter_by_keys={"shortName": "t"}, chunks={})
-    ref_t = ds_t["t"].compute().values
+    ds_t = gribx.open_dataset(b3, filter_by_keys={"shortName": "t"}, chunks=chunks)
     rt_t = pickle.loads(pickle.dumps(ds_t))
-    assert np.array_equal(rt_t["t"].compute().values, ref_t, equal_nan=True)
+    ref_t = ds_t["t"].compute().values if chunks is not None else ds_t["t"].values
+    rt_t_vals = rt_t["t"].compute().values if chunks is not None else rt_t["t"].values
+    assert np.array_equal(rt_t_vals, ref_t, equal_nan=True)
+
+
+def test_filtered_pickle_roundtrip_unchunked(tmp_path: Path) -> None:
+    """Issue #87: filtered open_datasets, open_fieldlist, and bundled memory GRIB2 pickle without dask."""
+    _assert_filtered_pickle_roundtrip(tmp_path, chunks=None)
+
+
+def test_filtered_pickle_and_distributed_roundtrip_file_fieldlist_and_bundled_memory(
+    tmp_path: Path,
+) -> None:
+    """Issue #87: filtered open_datasets, open_fieldlist, and bundled memory GRIB2 with dask chunks."""
+    pytest.importorskip("dask")
+    try:
+        distributed_protocol: Any = __import__("distributed.protocol", fromlist=["serialize"])
+    except ImportError:
+        distributed_protocol = None
+    _assert_filtered_pickle_roundtrip(
+        tmp_path, chunks={}, distributed_protocol=distributed_protocol
+    )
 
 
 @pytest.mark.parametrize("grid_type", ["regular_ll", "regular_gg", "rotated_ll"])
