@@ -8,7 +8,7 @@
 //!   `sigmaLayer`, `hybridLayer`
 
 use gribx_registry::dispatch::{is_statistical_pdt, Grib2Fields, Grib2TimeRangeSpec};
-use gribx_registry::time::compute_validity_datetime;
+use gribx_registry::time::{add_seconds_to_datetime, grib2_unit_to_seconds};
 
 use crate::bitstream::{codes_pow10, signed1_opt, signed4, signed4_opt, u16_be, u32_be, u32_opt};
 use crate::encode::packing::{encode_signed1, encode_signed4};
@@ -355,39 +355,42 @@ fn write_statistical_block(
     spec: &Grib2EncodeSpec,
     stat: StatisticalSpec,
 ) -> Result<(), EncodeError> {
-    let data_date = (spec.year as i64) * 10_000 + (spec.month as i64) * 100 + (spec.day as i64);
-    let data_time = (spec.hour as i64) * 100 + (spec.minute as i64);
-    let (eyyyymmdd, ehhmm) = compute_validity_datetime(
-        data_date,
-        data_time,
-        stat.end_step,
-        spec.indicator_of_unit_of_time_range as i64,
+    let u_sec = grib2_unit_to_seconds(spec.indicator_of_unit_of_time_range as i64).unwrap_or(3600);
+    let offset_sec = (stat.end_step as i128) * (u_sec as i128);
+    let (ey_i64, emonth, eday, ehour, eminute, esec) = add_seconds_to_datetime(
+        spec.year as i64,
+        spec.month as i64,
+        spec.day as i64,
+        spec.hour as i64,
+        spec.minute as i64,
+        spec.second as i64,
+        offset_sec,
     );
-    let eyear = (eyyyymmdd / 10_000) as u16;
-    let emonth = ((eyyyymmdd / 100) % 100) as u8;
-    let eday = (eyyyymmdd % 100) as u8;
-    let ehour = (ehhmm / 100) as u8;
-    let eminute = (ehhmm % 100) as u8;
+    let eyear = u16::try_from(ey_i64).map_err(|_| EncodeError::InvalidParameter {
+        msg: format!("endOfOverallTimeInterval year {ey_i64} out of u16 range"),
+    })?;
 
     dst[0..2].copy_from_slice(&eyear.to_be_bytes());
     dst[2] = emonth;
     dst[3] = eday;
     dst[4] = ehour;
     dst[5] = eminute;
-    dst[6] = spec.second;
+    dst[6] = esec;
     dst[7] = 1; // numberOfTimeRange
     dst[8..12].copy_from_slice(&0u32.to_be_bytes());
     dst[12] = stat.type_of_statistical_processing;
     dst[13] = stat.type_of_time_increment;
     dst[14] = spec.indicator_of_unit_of_time_range;
-    let range_len = u32::try_from(stat.end_step - spec.forecast_time).map_err(|_| {
-        EncodeError::InvalidParameter {
+    let range_len = stat
+        .end_step
+        .checked_sub(spec.forecast_time)
+        .and_then(|d| u32::try_from(d).ok())
+        .ok_or_else(|| EncodeError::InvalidParameter {
             msg: format!(
                 "statistical time range endStep ({}) < startStep ({})",
                 stat.end_step, spec.forecast_time
             ),
-        }
-    })?;
+        })?;
     dst[15..19].copy_from_slice(&range_len.to_be_bytes());
     dst[19] = 0xff;
     dst[20..24].copy_from_slice(&0u32.to_be_bytes());
@@ -857,7 +860,7 @@ fn has_eps_3_after_horiz(pdt: i64) -> bool {
 }
 
 #[inline]
-fn ft_len_for_pdt(pdt: i64, sec4_len: usize, nv: usize) -> usize {
+pub(crate) fn ft_len_for_pdt(pdt: i64, sec4_len: usize, nv: usize) -> usize {
     if pdt == 88 {
         3
     } else if pdt == 44 && sec4_len.saturating_sub(4 * nv) == 45 {
@@ -865,6 +868,227 @@ fn ft_len_for_pdt(pdt: i64, sec4_len: usize, nv: usize) -> usize {
     } else {
         11
     }
+}
+
+/// Shared Section 4 field layout derived directly from the WMO/ecCodes PDT table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Grib2PdtLayout {
+    pub pdt: i64,
+    pub ft_pos: Option<usize>,
+    pub ft_bytes: usize,
+    pub surf_pos: Option<usize>,
+    pub number_pos: Option<usize>,
+    pub total_number_pos: Option<usize>,
+    pub stat_pos: Option<usize>,
+}
+
+/// Prefix byte count inside `&sec4[11..]` before the generating-process/forecast-time block.
+#[inline]
+fn pdt_prefix_len_from_body(pdt: i64, b: &[u8]) -> Option<usize> {
+    match pdt {
+        0..=15 | 60 | 61 | 86..=88 | 91 | 105..=107 => Some(0),
+        40..=43 => Some(2),
+        57 | 58 | 67 | 68 => {
+            if b.len() < 11 {
+                return None;
+            }
+            let np = b[10] as usize;
+            Some(9 + 5 * np)
+        }
+        76..=79 => Some(3),
+        44..=47 | 50 | 85 => Some(13),
+        48 | 49 => Some(24),
+        80 | 81 => Some(25),
+        82..=84 => Some(14),
+        53 | 54 => {
+            if b.len() < 4 {
+                return None;
+            }
+            let np = b[3] as usize;
+            Some(4 + 2 * np)
+        }
+        55 | 56 | 59 | 62 | 63 => Some(6),
+        70..=73 | 89 | 90 => Some(5),
+        99..=102 => Some(8),
+        103 | 104 => Some(11),
+        _ => None,
+    }
+}
+
+/// Compute exact Section 4 byte offsets for mutation/inspection, rejecting unsupported PDTs.
+pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, String> {
+    if sec4.len() < 11 {
+        return Err(format!(
+            "GRIB2 Section 4 too short ({} bytes < 11)",
+            sec4.len()
+        ));
+    }
+    let sec4_len = sec4.len();
+    let nv = u16_be(&sec4[5..7]) as usize;
+    let pdt = u16_be(&sec4[7..9]) as i64;
+    let b = &sec4[9..];
+
+    if matches!(pdt, 32..=34) {
+        if b.len() < 14 {
+            return Err(format!(
+                "truncated GRIB2 Section 4 for PDT 4.{pdt} ({} bytes)",
+                sec4_len
+            ));
+        }
+        let nb = b[13] as usize;
+        let bands_end = 9 + 14 + nb * 11;
+        let (number_pos, total_number_pos) = if matches!(pdt, 33 | 34) && bands_end + 3 <= sec4_len
+        {
+            (Some(bands_end + 1), Some(bands_end + 2))
+        } else {
+            (None, None)
+        };
+        return Ok(Grib2PdtLayout {
+            pdt,
+            ft_pos: None,
+            ft_bytes: 0,
+            surf_pos: None,
+            number_pos,
+            total_number_pos,
+            stat_pos: None,
+        });
+    }
+
+    let prefix = pdt_prefix_len_from_body(pdt, b).ok_or_else(|| {
+        format!("unsupported GRIB2 Product Definition Template 4.{pdt} for Section 4 mutation")
+    })?;
+    let mut pos = 11usize + prefix;
+    let ft_bytes = ft_len_for_pdt(pdt, sec4_len, nv);
+    if pos + ft_bytes > sec4_len {
+        return Err(format!(
+            "truncated GRIB2 Section 4 for PDT 4.{pdt} at offset {pos}"
+        ));
+    }
+    let ft_pos = Some(pos);
+    pos += ft_bytes;
+
+    if matches!(pdt, 99..=102) {
+        let (number_pos, total_number_pos) = if matches!(pdt, 100 | 102) && pos + 3 <= sec4_len {
+            (Some(pos + 1), Some(pos + 2))
+        } else {
+            (None, None)
+        };
+        return Ok(Grib2PdtLayout {
+            pdt,
+            ft_pos,
+            ft_bytes,
+            surf_pos: None,
+            number_pos,
+            total_number_pos,
+            stat_pos: None,
+        });
+    }
+
+    if pos + 12 > sec4_len {
+        return Err(format!(
+            "truncated GRIB2 Section 4 fixed surfaces for PDT 4.{pdt} at offset {pos}"
+        ));
+    }
+    let surf_pos = Some(pos);
+    pos += 12;
+
+    let mut number_pos = None;
+    let mut total_number_pos = None;
+    let mut stat_pos = None;
+
+    if has_eps_3_after_horiz(pdt) {
+        if pos + 3 <= sec4_len {
+            number_pos = Some(pos + 1);
+            total_number_pos = Some(pos + 2);
+            pos += 3;
+        }
+        if matches!(pdt, 60 | 61) {
+            pos += 7;
+        }
+        if is_statistical_pdt(pdt) && pos + 12 <= sec4_len {
+            stat_pos = Some(pos);
+        }
+    } else if pdt == 56 {
+        if pos + 2 <= sec4_len {
+            number_pos = Some(pos);
+            total_number_pos = Some(pos + 1);
+        }
+    } else if matches!(pdt, 2 | 12) {
+        if pos + 2 <= sec4_len {
+            total_number_pos = Some(pos + 1);
+            pos += 2;
+        }
+        if pdt == 12 && pos + 12 <= sec4_len {
+            stat_pos = Some(pos);
+        }
+    } else if matches!(pdt, 3 | 13) {
+        if pos + 34 <= sec4_len {
+            pos += 34;
+            if pdt == 13 && pos + 12 <= sec4_len {
+                stat_pos = Some(pos);
+            }
+        }
+    } else if matches!(pdt, 4 | 14) {
+        if pos + 30 <= sec4_len {
+            pos += 30;
+            if pdt == 14 && pos + 12 <= sec4_len {
+                stat_pos = Some(pos);
+            }
+        }
+    } else if matches!(pdt, 5 | 9) {
+        if pos + 13 <= sec4_len {
+            pos += 13;
+            if pdt == 9 && pos + 12 <= sec4_len {
+                stat_pos = Some(pos);
+            }
+        }
+    } else if matches!(pdt, 6 | 10) {
+        if pos < sec4_len {
+            pos += 1;
+            if pdt == 10 && pos + 12 <= sec4_len {
+                stat_pos = Some(pos);
+            }
+        }
+    } else if matches!(pdt, 51 | 91) {
+        if pos < sec4_len {
+            let ncat = sec4[pos] as usize;
+            pos += 1 + ncat * 12;
+            if pdt == 91 && pos + 12 <= sec4_len {
+                stat_pos = Some(pos);
+            }
+        }
+    } else if matches!(pdt, 86 | 87 | 89 | 90) {
+        if pos + 4 <= sec4_len {
+            pos += 4;
+            if matches!(pdt, 87 | 90) && pos + 12 <= sec4_len {
+                stat_pos = Some(pos);
+            }
+        }
+    } else if matches!(pdt, 105..=107) {
+        if pos + 12 <= sec4_len {
+            stat_pos = Some(pos);
+            let nr = sec4[pos + 7] as usize;
+            let stat_end = pos + 12 + nr * 12;
+            if pdt == 106 && stat_end + 3 <= sec4_len {
+                number_pos = Some(stat_end + 1);
+                total_number_pos = Some(stat_end + 2);
+            } else if pdt == 107 && stat_end + 2 <= sec4_len {
+                total_number_pos = Some(stat_end + 1);
+            }
+        }
+    } else if is_statistical_pdt(pdt) && pos + 12 <= sec4_len {
+        stat_pos = Some(pos);
+    }
+
+    Ok(Grib2PdtLayout {
+        pdt,
+        ft_pos,
+        ft_bytes,
+        surf_pos,
+        number_pos,
+        total_number_pos,
+        stat_pos,
+    })
 }
 
 /// Zero-allocation Tier-1 byte extractor for Section 4 (`b = &sec4[9..]`).
@@ -2698,5 +2922,86 @@ for pdt, kvs in cases:
             count += 1;
         }
         assert_eq!(count, 47);
+    }
+
+    #[test]
+    fn test_write_statistical_block_year_decade_century_units() {
+        let mut spec = base_spec();
+        spec.year = 2024;
+        spec.month = 1;
+        spec.day = 1;
+        spec.hour = 0;
+        spec.minute = 0;
+        spec.second = 0;
+        spec.forecast_time = 0;
+        let expected = [
+            (4u8, 2024u16, 12u8, 31u8),
+            (5u8, 2033u16, 12u8, 29u8),
+            (6u8, 2053u16, 12u8, 24u8),
+            (7u8, 2123u16, 12u8, 8u8),
+        ];
+        for (unit, ey, em, ed) in expected {
+            spec.indicator_of_unit_of_time_range = unit;
+            let stat = StatisticalSpec {
+                end_step: 1,
+                type_of_statistical_processing: 1,
+                type_of_time_increment: 2,
+            };
+            let mut buf = [0u8; 24];
+            write_statistical_block(&mut buf, &spec, stat).unwrap();
+            assert_eq!(u16_be(&buf[0..2]), ey, "unit {unit}");
+            assert_eq!(buf[2], em, "unit {unit}");
+            assert_eq!(buf[3], ed, "unit {unit}");
+            assert_eq!(buf[4], 0, "unit {unit}");
+            assert_eq!(buf[5], 0, "unit {unit}");
+        }
+    }
+
+    #[test]
+    fn test_compute_grib2_pdt_layout_offsets_and_rejection() {
+        // PDT 4.71: prefix=5, ft=11, surf=12 -> surf_pos=27, number=40, total=41
+        let mut s4_71 = vec![0u8; 42];
+        s4_71[7..9].copy_from_slice(&71u16.to_be_bytes());
+        let l71 = compute_grib2_pdt_layout(&s4_71).unwrap();
+        assert_eq!(l71.ft_pos, Some(16));
+        assert_eq!(l71.surf_pos, Some(27));
+        assert_eq!(l71.number_pos, Some(40));
+        assert_eq!(l71.total_number_pos, Some(41));
+
+        // PDT 4.54 with np=1: prefix=6, ft=11, surf=12 -> surf_pos=28, number=41, total=42
+        let mut s4_54 = vec![0u8; 43];
+        s4_54[7..9].copy_from_slice(&54u16.to_be_bytes());
+        s4_54[12] = 1; // np=1
+        let l54 = compute_grib2_pdt_layout(&s4_54).unwrap();
+        assert_eq!(l54.ft_pos, Some(17));
+        assert_eq!(l54.surf_pos, Some(28));
+        assert_eq!(l54.number_pos, Some(41));
+        assert_eq!(l54.total_number_pos, Some(42));
+
+        // PDT 4.44: 2-byte (len=45) vs 4-byte (len=47)
+        let mut s4_44_short = vec![0u8; 45];
+        s4_44_short[7..9].copy_from_slice(&44u16.to_be_bytes());
+        let l44_s = compute_grib2_pdt_layout(&s4_44_short).unwrap();
+        assert_eq!(l44_s.ft_bytes, 9);
+        assert_eq!(l44_s.surf_pos, Some(33));
+
+        let mut s4_44_long = vec![0u8; 47];
+        s4_44_long[7..9].copy_from_slice(&44u16.to_be_bytes());
+        let l44_l = compute_grib2_pdt_layout(&s4_44_long).unwrap();
+        assert_eq!(l44_l.ft_bytes, 11);
+        assert_eq!(l44_l.surf_pos, Some(35));
+
+        // PDT 4.100: no fixed surfaces, ensemble immediately after forecast_time
+        let mut s4_100 = vec![0u8; 35];
+        s4_100[7..9].copy_from_slice(&100u16.to_be_bytes());
+        let l100 = compute_grib2_pdt_layout(&s4_100).unwrap();
+        assert_eq!(l100.surf_pos, None);
+        assert_eq!(l100.number_pos, Some(31));
+        assert_eq!(l100.total_number_pos, Some(32));
+
+        // Unsupported PDT 4.95 must return Err
+        let mut s4_95 = vec![0u8; 40];
+        s4_95[7..9].copy_from_slice(&95u16.to_be_bytes());
+        assert!(compute_grib2_pdt_layout(&s4_95).is_err());
     }
 }

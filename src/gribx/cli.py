@@ -17,6 +17,7 @@ from typing import Any, Literal, cast
 
 from . import GribIndex, encode_grib1_message, encode_grib2_message
 from ._query_utils import split_top_level_commas as _split_top_level_commas
+from .fieldlist import _extract_single_grib2_submessage
 from .filter import check_grib, compare_grib, filter_grib, inspect_grib, repack_grib
 
 sys.dont_write_bytecode = True
@@ -617,7 +618,10 @@ def _cmd_set(args: argparse.Namespace) -> int:
             if msg_idx not in matched_set:
                 if args.strict:
                     continue
-                raw_msg = idx.raw_message_bytes(msg_idx)
+                raw_msg = _extract_single_grib2_submessage(
+                    idx.raw_message_bytes(msg_idx),
+                    idx.sub_index(msg_idx),
+                )
                 writer.write_message(raw_msg)
                 bytes_written += len(raw_msg)
                 written_count += 1

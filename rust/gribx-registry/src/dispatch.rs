@@ -898,22 +898,19 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
                                 tr0.indicator_of_unit_for_time_range,
                                 step_unit,
                             )
-                            .map(|len_u| s + len_u)
+                            .and_then(|len_u| s.checked_add(len_u))
                         }
                     } else {
                         // Multiple time ranges: first entry with typeOfTimeIncrement == 2 (`G2EndStep.cc:240-250`)
-                        f.time_ranges
-                            .iter()
-                            .find(|r| r.type_of_time_increment == 2)
-                            .and_then(|r| {
-                                convert_step_units(
-                                    r.length_of_time_range,
-                                    r.indicator_of_unit_for_time_range,
-                                    step_unit,
-                                )
-                                .map(|len_u| s + len_u)
-                            })
-                            .or(Some(s))
+                        match f.time_ranges.iter().find(|r| r.type_of_time_increment == 2) {
+                            Some(r) => convert_step_units(
+                                r.length_of_time_range,
+                                r.indicator_of_unit_for_time_range,
+                                step_unit,
+                            )
+                            .and_then(|len_u| s.checked_add(len_u)),
+                            None => Some(s),
+                        }
                     }
                 }
                 None => None,
@@ -1322,5 +1319,25 @@ mod tests {
             );
             assert_eq!(r.short_name, sn, "roundtrip mismatch for {sn}");
         }
+    }
+
+    #[test]
+    fn test_statistical_end_step_overflow_does_not_panic() {
+        let reg = Registry::global();
+        let mut f = Grib2Fields::default();
+        f.product_definition_template_number = 8;
+        f.indicator_of_unit_of_time_range = 1;
+        f.forecast_time = i64::MAX - 10;
+        f.step_units = Some(1);
+        f.time_ranges.push(Grib2TimeRangeSpec {
+            type_of_statistical_processing: 1,
+            type_of_time_increment: 2,
+            indicator_of_unit_for_time_range: 1,
+            length_of_time_range: 100,
+            indicator_of_unit_for_time_increment: 255,
+            time_increment: 0,
+        });
+        let r = resolve_grib2(reg, &f);
+        assert_eq!(r.end_step, crate::StepValue::Unavailable);
     }
 }
