@@ -64,6 +64,16 @@ fn wrap_180(d: f64) -> f64 {
 }
 
 #[inline]
+fn unwrap_lon_step(raw_diff: f64) -> f64 {
+    // Preserve explicit ±180° edge sign; only wrap jumps strictly wider than 180°.
+    if raw_diff.abs() <= 180.0 {
+        raw_diff
+    } else {
+        wrap_180(raw_diff)
+    }
+}
+
+#[inline]
 fn wrap_lon_360_clean(lon: f64) -> f64 {
     let mut l = lon.rem_euclid(360.0);
     if l >= 360.0 - 1.0e-12 {
@@ -219,11 +229,11 @@ impl GeoPolygon {
         for k in 1..n {
             let prev_raw = ring[k - 1].1;
             let cur_raw = ring[k].1;
-            let d = wrap_180(cur_raw - prev_raw);
+            let d = unwrap_lon_step(cur_raw - prev_raw);
             ulons.push(ulons[k - 1] + d);
             lats.push(ring[k].0.clamp(-90.0, 90.0));
         }
-        let d_close = wrap_180(ring[0].1 - ring[n - 1].1);
+        let d_close = unwrap_lon_step(ring[0].1 - ring[n - 1].1);
         let mut lon_end = ulons[n - 1] + d_close;
         let total_dlon = lon_end - ulons[0];
         let winding = (total_dlon / 360.0).round() as i32;
@@ -1402,11 +1412,17 @@ fn bbox_lon_intervals(lon_min: f64, lon_max: f64) -> Result<Vec<(f64, f64)>, Dec
         // Explicit antimeridian / 0-seam wrap (e.g. lon_min=170, lon_max=-170 or lon_min=350, lon_max=10)
         let a = wrap_lon_360_clean(lon_min);
         let b = wrap_lon_360_clean(lon_max);
-        if a > b {
+        if (a - b).abs() <= 1.0e-12 {
+            if lon_min - lon_max >= 360.0 - 1.0e-12 {
+                out.push((0.0, 360.0));
+            } else {
+                out.push((a, a));
+            }
+        } else if a > b {
             out.push((a, 360.0));
             out.push((0.0, b));
         } else {
-            out.push((0.0, 360.0));
+            out.push((a, b));
         }
     }
     coalesce_lon_intervals(&mut out);
@@ -1988,6 +2004,185 @@ mod tests {
         assert!(sp.contains_point(-82.0, 210.0));
         assert!(!sp.contains_point(-70.0, 210.0));
         assert!(!sp.contains_point(85.0, 0.0));
+    }
+
+    #[test]
+    fn polygon_180_deg_hemisphere_boxes_are_non_polar() {
+        let grid = GridInfo {
+            grid_type: "regular_ll".to_string(),
+            number_of_points: 36 * 19,
+            ni: Some(36),
+            nj: Some(19),
+            lat_first: Some(90.0),
+            lat_last: Some(-90.0),
+            lon_first: Some(0.0),
+            lon_last: Some(350.0),
+            di: Some(10.0),
+            dj: Some(10.0),
+            ..GridInfo::default()
+        };
+        for (lon_w, lon_e) in [(0.0, 180.0), (-180.0, 0.0), (-90.0, 90.0), (90.0, 270.0)] {
+            let ccw =
+                GeoPolygon::new(&[(10.0, lon_w), (10.0, lon_e), (50.0, lon_e), (50.0, lon_w)])
+                    .unwrap();
+            let cw = GeoPolygon::new(&[(10.0, lon_w), (50.0, lon_w), (50.0, lon_e), (10.0, lon_e)])
+                .unwrap();
+            for poly in [&ccw, &cw] {
+                assert!(
+                    !poly.is_polar(),
+                    "box [{lon_w}, {lon_e}] misclassified polar"
+                );
+                assert_eq!(poly.lat_bounds(), (10.0, 50.0));
+                let plan = plan_polygon_ranges(&grid, poly, true).unwrap();
+                // 5 latitudes (10..50) * 19 longitudes (180/10 + 1) = 95 points
+                assert_eq!(plan.total_points, 95);
+                let (exp_idx, _, _) = brute_force_polygon_points(&grid, poly);
+                assert_eq!(expand_plan_indices(&plan), exp_idx);
+            }
+        }
+        // Genuine >=3-meridian polar-encircling rings still detect |winding| == 1
+        for polar_ring in [
+            vec![(75.0, 0.0), (75.0, 120.0), (75.0, 240.0)],
+            vec![(75.0, -180.0), (75.0, -90.0), (75.0, 0.0), (75.0, 90.0)],
+            vec![(75.0, 0.0), (75.0, 180.0), (75.0, 270.0)],
+        ] {
+            let p = GeoPolygon::new(&polar_ring).unwrap();
+            assert!(p.is_polar());
+        }
+    }
+
+    #[test]
+    fn bbox_antimeridian_intervals_and_grid_parity() {
+        assert_eq!(
+            bbox_lon_intervals(170.0, -170.0).unwrap(),
+            vec![(170.0, 190.0)]
+        );
+        assert_eq!(
+            bbox_lon_intervals(150.0, -120.0).unwrap(),
+            vec![(150.0, 240.0)]
+        );
+        assert_eq!(
+            bbox_lon_intervals(350.0, 10.0).unwrap(),
+            vec![(0.0, 10.0), (350.0, 360.0)]
+        );
+        assert_eq!(
+            bbox_lon_intervals(-10.0, 10.0).unwrap(),
+            vec![(0.0, 10.0), (350.0, 360.0)]
+        );
+        assert_eq!(bbox_lon_intervals(0.0, 360.0).unwrap(), vec![(0.0, 360.0)]);
+        assert_eq!(
+            bbox_lon_intervals(180.0, -180.0).unwrap(),
+            vec![(0.0, 360.0)]
+        );
+        assert_eq!(bbox_lon_intervals(360.0, 0.0).unwrap(), vec![(0.0, 360.0)]);
+        assert_eq!(
+            bbox_lon_intervals(10.0 + 1.0e-13, 10.0).unwrap(),
+            vec![(10.0 + 1.0e-13, 10.0 + 1.0e-13)]
+        );
+
+        let ll_grid = GridInfo {
+            grid_type: "regular_ll".to_string(),
+            number_of_points: 36 * 19,
+            ni: Some(36),
+            nj: Some(19),
+            lat_first: Some(90.0),
+            lat_last: Some(-90.0),
+            lon_first: Some(0.0),
+            lon_last: Some(350.0),
+            di: Some(10.0),
+            dj: Some(10.0),
+            ..GridInfo::default()
+        };
+        let p_ll = plan_bbox_ranges(&ll_grid, 0.0, 20.0, 170.0, -170.0, true).unwrap();
+        assert_eq!(p_ll.total_points, 9);
+
+        let n = 8usize;
+        let mut pl = Vec::with_capacity(2 * n);
+        for j in 0..n {
+            pl.push((20 + 4 * j) as u32);
+        }
+        for j in (0..n).rev() {
+            pl.push((20 + 4 * j) as u32);
+        }
+        let np: usize = pl.iter().map(|&v| v as usize).sum();
+        let full_lats = gaussian_latitudes(n).unwrap();
+        let max_pl = *pl.iter().max().unwrap();
+        let rgg_grid = GridInfo {
+            grid_type: "reduced_gg".to_string(),
+            number_of_points: np,
+            n: Some(n as u32),
+            pl: Some(Arc::from(pl)),
+            lat_first: Some(full_lats[0]),
+            lat_last: Some(*full_lats.last().unwrap()),
+            lon_first: Some(0.0),
+            lon_last: Some(360.0 - 360.0 / (max_pl as f64)),
+            ..GridInfo::default()
+        };
+
+        let hp_ring = GridInfo {
+            grid_type: "healpix".to_string(),
+            number_of_points: 12 * 8 * 8,
+            n: Some(8),
+            lon_first: Some(45.0),
+            ordering_convention: Some("ring".to_string()),
+            ..GridInfo::default()
+        };
+        let hp_nest = GridInfo {
+            ordering_convention: Some("nested".to_string()),
+            ..hp_ring.clone()
+        };
+
+        for grid in [&ll_grid, &rgg_grid, &hp_ring, &hp_nest] {
+            let coords = build_grid_coordinates(grid).unwrap();
+            let (all_lats, all_lons) = match coords {
+                GridCoordinates::Regular1D {
+                    latitudes,
+                    longitudes,
+                } => {
+                    let mut al = Vec::with_capacity(latitudes.len() * longitudes.len());
+                    let mut ao = Vec::with_capacity(latitudes.len() * longitudes.len());
+                    for &la in &latitudes {
+                        for &lo in &longitudes {
+                            al.push(la);
+                            ao.push(lo);
+                        }
+                    }
+                    (al, ao)
+                }
+                GridCoordinates::Reduced1D {
+                    latitudes,
+                    longitudes,
+                } => (latitudes, longitudes),
+                _ => unreachable!(),
+            };
+            for (lon_min, lon_max) in [
+                (170.0, -170.0),
+                (150.0, -120.0),
+                (350.0, 10.0),
+                (-10.0, 10.0),
+                (0.0, 360.0),
+            ] {
+                let ivs = bbox_lon_intervals(lon_min, lon_max).unwrap();
+                let plan = plan_bbox_ranges(grid, -25.0, 35.0, lon_min, lon_max, true).unwrap();
+                let exp_idx: Vec<usize> = all_lats
+                    .iter()
+                    .zip(all_lons.iter())
+                    .enumerate()
+                    .filter(|&(_, (&la, &lo))| {
+                        la >= -25.0 - COORD_EPS
+                            && la <= 35.0 + COORD_EPS
+                            && lon_in_intervals(lo, &ivs)
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                assert_eq!(
+                    expand_plan_indices(&plan),
+                    exp_idx,
+                    "bbox ({lon_min}, {lon_max}) mismatch on {}",
+                    grid.grid_type
+                );
+            }
+        }
     }
 
     #[test]

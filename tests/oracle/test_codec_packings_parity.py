@@ -242,6 +242,57 @@ def test_six_map_projections_parity():
         np.testing.assert_allclose(coords["latitudes"], ec_lats, rtol=0.0, atol=1e-5)
         np.testing.assert_allclose(coords["longitudes"], ec_lons, rtol=0.0, atol=1e-5)
 
+    def _assert_projected_eccodes_parity(raw_bytes: bytes) -> None:
+        gid_p = eccodes.codes_new_from_message(raw_bytes)
+        try:
+            ec_lats = np.asarray(eccodes.codes_get_array(gid_p, "latitudes"), dtype=np.float64)
+            ec_lons = np.asarray(eccodes.codes_get_array(gid_p, "longitudes"), dtype=np.float64)
+            nx_p = int(eccodes.codes_get(gid_p, "Nx"))
+            ny_p = int(eccodes.codes_get(gid_p, "Ny"))
+            i_neg = bool(eccodes.codes_get(gid_p, "iScansNegatively"))
+            j_pos = bool(eccodes.codes_get(gid_p, "jScansPositively"))
+            j_consec = bool(eccodes.codes_get(gid_p, "jPointsAreConsecutive"))
+            missing_val = float(eccodes.codes_get(gid_p, "missingValue"))
+            ec_triplets = {
+                (round(float(d["lat"]), 5), round(float(d["lon"]) % 360.0, 5)): float(d["value"])
+                for d in eccodes.codes_grib_get_data(gid_p)
+            }
+        finally:
+            eccodes.codes_release(gid_p)
+
+        exp_lats = ec_lats.reshape(ny_p, nx_p)
+        exp_lons = ec_lons.reshape(ny_p, nx_p)
+        if not j_pos:
+            exp_lats = exp_lats[::-1, :]
+            exp_lons = exp_lons[::-1, :]
+        if i_neg:
+            exp_lats = exp_lats[:, ::-1]
+            exp_lons = exp_lons[:, ::-1]
+        if j_consec:
+            exp_lats = exp_lats.T
+            exp_lons = exp_lons.T
+
+        idx_p = gribx.GribIndex.from_bytes(raw_bytes)
+        coords_p = idx_p.grid_coordinates(0)
+        assert coords_p["kind"] == "regular_2d"
+        if not j_consec:
+            assert coords_p["latitudes"].shape == (ny_p, nx_p)
+        np.testing.assert_allclose(coords_p["latitudes"].ravel(), exp_lats.ravel(), rtol=0.0, atol=1e-5)
+        np.testing.assert_allclose(coords_p["longitudes"].ravel(), exp_lons.ravel(), rtol=0.0, atol=1e-5)
+
+        gx_vals = idx_p.decode_one(0, apply_alternative_row_scan=True)
+        gx_triplets = {
+            (round(float(la), 5), round(float(lo) % 360.0, 5)): float(v)
+            for la, lo, v in zip(coords_p["latitudes"].ravel(), coords_p["longitudes"].ravel(), gx_vals)
+        }
+        assert set(gx_triplets.keys()) == set(ec_triplets.keys())
+        for pt, gx_v in gx_triplets.items():
+            ec_v = ec_triplets[pt]
+            if np.isnan(gx_v):
+                assert ec_v == missing_val
+            else:
+                assert np.isclose(gx_v, ec_v, rtol=0.0, atol=1e-5)
+
     # 4. polar_stereographic (GRIB1 + GRIB2 Northern & Southern hemisphere)
     for sample, lad in (
         ("polar_stereographic_sfc_grib1", 60.0),
@@ -258,36 +309,14 @@ def test_six_map_projections_parity():
                 eccodes.codes_set(gid, "longitudeOfFirstGridPointInDegrees", 350.0)
                 eccodes.codes_set(gid, "orientationOfTheGridInDegrees", -45.0)
             raw = bytes(eccodes.codes_get_message(gid))
-            ec_lats = eccodes.codes_get_array(gid, "latitudes")
-            ec_lons = eccodes.codes_get_array(gid, "longitudes")
-            nx = int(eccodes.codes_get(gid, "Nx"))
-            ny = int(eccodes.codes_get(gid, "Ny"))
         finally:
             eccodes.codes_release(gid)
-        coords = gribx.GribIndex.from_bytes(raw).grid_coordinates(0)
-        assert coords["kind"] == "regular_2d"
-        assert coords["latitudes"].shape == (ny, nx)
-        np.testing.assert_allclose(coords["latitudes"].ravel(), ec_lats, rtol=0.0, atol=1e-5)
-        np.testing.assert_allclose(coords["longitudes"].ravel(), ec_lons, rtol=0.0, atol=1e-5)
+        _assert_projected_eccodes_parity(raw)
 
     # 5. lambert (GRIB1 lambert_grid.grib + GRIB2 sphere & oblate)
     cfgrib_dir = _sample_dir("cfgrib")
     if cfgrib_dir is not None and (cfgrib_dir / "lambert_grid.grib").is_file():
-        fpath = cfgrib_dir / "lambert_grid.grib"
-        with open(fpath, "rb") as f:
-            gid = eccodes.codes_grib_new_from_file(f)
-        try:
-            ec_lats = eccodes.codes_get_array(gid, "latitudes")
-            ec_lons = eccodes.codes_get_array(gid, "longitudes")
-            nx = int(eccodes.codes_get(gid, "Nx"))
-            ny = int(eccodes.codes_get(gid, "Ny"))
-        finally:
-            eccodes.codes_release(gid)
-        coords = gribx.GribIndex.open(str(fpath)).grid_coordinates(0)
-        assert coords["kind"] == "regular_2d"
-        assert coords["latitudes"].shape == (ny, nx)
-        np.testing.assert_allclose(coords["latitudes"].ravel(), ec_lats, rtol=0.0, atol=1e-5)
-        np.testing.assert_allclose(coords["longitudes"].ravel(), ec_lons, rtol=0.0, atol=1e-5)
+        _assert_projected_eccodes_parity((cfgrib_dir / "lambert_grid.grib").read_bytes())
 
     for shape_of_earth, latin2 in ((6, 38.5), (5, 45.0)):
         gid = eccodes.codes_grib_new_from_samples("GRIB2")
@@ -304,41 +333,17 @@ def test_six_map_projections_parity():
             eccodes.codes_set(gid, "Latin2InDegrees", latin2)
             eccodes.codes_set(gid, "DxInMetres", 12000.0)
             eccodes.codes_set(gid, "DyInMetres", 12000.0)
-            eccodes.codes_set_values(gid, np.zeros(120, dtype=np.float64))
+            eccodes.codes_set_values(gid, np.arange(120, dtype=np.float64))
             raw = bytes(eccodes.codes_get_message(gid))
         finally:
             eccodes.codes_release(gid)
-        gid2 = eccodes.codes_new_from_message(raw)
-        try:
-            ec_lats = eccodes.codes_get_array(gid2, "latitudes")
-            ec_lons = eccodes.codes_get_array(gid2, "longitudes")
-        finally:
-            eccodes.codes_release(gid2)
-        coords = gribx.GribIndex.from_bytes(raw).grid_coordinates(0)
-        assert coords["kind"] == "regular_2d"
-        assert coords["latitudes"].shape == (10, 12)
-        np.testing.assert_allclose(coords["latitudes"].ravel(), ec_lats, rtol=0.0, atol=1e-5)
-        np.testing.assert_allclose(coords["longitudes"].ravel(), ec_lons, rtol=0.0, atol=1e-5)
+        _assert_projected_eccodes_parity(raw)
 
     # 6. mercator (cfgrib ds.waveh.5.grib + GRIB2 oblate)
     if cfgrib_dir is not None and (cfgrib_dir / "ds.waveh.5.grib").is_file():
-        fpath = cfgrib_dir / "ds.waveh.5.grib"
-        with open(fpath, "rb") as f:
-            gid = eccodes.codes_grib_new_from_file(f)
-        try:
-            ec_lats = eccodes.codes_get_array(gid, "latitudes")
-            ec_lons = eccodes.codes_get_array(gid, "longitudes")
-            nx = int(eccodes.codes_get(gid, "Nx"))
-            ny = int(eccodes.codes_get(gid, "Ny"))
-        finally:
-            eccodes.codes_release(gid)
-        coords = gribx.GribIndex.open(str(fpath)).grid_coordinates(0)
-        assert coords["kind"] == "regular_2d"
-        assert coords["latitudes"].shape == (ny, nx)
-        np.testing.assert_allclose(coords["latitudes"].ravel(), ec_lats, rtol=0.0, atol=1e-5)
-        np.testing.assert_allclose(coords["longitudes"].ravel(), ec_lons, rtol=0.0, atol=1e-5)
+        _assert_projected_eccodes_parity((cfgrib_dir / "ds.waveh.5.grib").read_bytes())
 
-    for sample, shape_earth in (("GRIB1", None), ("GRIB2", 5)):
+    for sample, shape_earth, alt_row in (("GRIB1", None, 0), ("GRIB2", 5, 0), ("GRIB2", 5, 1)):
         gid = eccodes.codes_grib_new_from_samples(sample)
         try:
             eccodes.codes_set(gid, "gridType", "mercator")
@@ -351,21 +356,20 @@ def test_six_map_projections_parity():
             eccodes.codes_set(gid, "LaDInDegrees", 20.0)
             eccodes.codes_set(gid, "DiInMetres", 50000.0)
             eccodes.codes_set(gid, "DjInMetres", 50000.0)
-            eccodes.codes_set_values(gid, np.zeros(48, dtype=np.float64))
+            if alt_row:
+                eccodes.codes_set(gid, "jScansPositively", 1)
+                eccodes.codes_set(gid, "alternativeRowScanning", 1)
+                eccodes.codes_set(gid, "bitmapPresent", 1)
+                eccodes.codes_set(gid, "missingValue", 9999.0)
+                vals_m = np.arange(48, dtype=np.float64)
+                vals_m[9:13] = 9999.0
+                eccodes.codes_set_values(gid, vals_m)
+            else:
+                eccodes.codes_set_values(gid, np.arange(48, dtype=np.float64))
             raw = bytes(eccodes.codes_get_message(gid))
         finally:
             eccodes.codes_release(gid)
-        gid2 = eccodes.codes_new_from_message(raw)
-        try:
-            ec_lats = eccodes.codes_get_array(gid2, "latitudes")
-            ec_lons = eccodes.codes_get_array(gid2, "longitudes")
-        finally:
-            eccodes.codes_release(gid2)
-        coords = gribx.GribIndex.from_bytes(raw).grid_coordinates(0)
-        assert coords["kind"] == "regular_2d"
-        assert coords["latitudes"].shape == (6, 8)
-        np.testing.assert_allclose(coords["latitudes"].ravel(), ec_lats, rtol=0.0, atol=1e-5)
-        np.testing.assert_allclose(coords["longitudes"].ravel(), ec_lons, rtol=0.0, atol=1e-5)
+        _assert_projected_eccodes_parity(raw)
 
 
 def test_eccodes_fallback_bifourier_multifield_and_lazy_import():
