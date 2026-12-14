@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use rust_aec::{decode_into as aec_decode_into, flags_from_grib2_ccsds_flags, AecFlags, AecParams};
+use crate::decode::jump::decode_ccsds_aec_into;
 
 use crate::bitstream::{read_bits_unchecked, u16_be, u24_be, u32_be, u64_be, OutputSlice};
 use crate::decode::jump::{
@@ -953,11 +953,6 @@ impl JumpInfo {
                     is_disjoint_sorted = req_intervals.windows(2).all(|w| w[0].1 <= w[1].0);
                 }
 
-                let mut aec_flags = flags_from_grib2_ccsds_flags(*flags);
-                aec_flags.remove(AecFlags::DATA_3BYTE);
-                aec_flags.insert(AecFlags::MSB);
-                let aec_params = AecParams::new(*bpv, *block_size as u32, *rsi as u32, aec_flags);
-
                 let mut shift_buf = Vec::new();
                 let mut decoded_bytes = Vec::new();
 
@@ -1006,10 +1001,17 @@ impl JumpInfo {
                         decoded_bytes.resize(dec_len, 0);
                     }
                     let dec_buf = &mut decoded_bytes[..dec_len];
-                    aec_decode_into(rsi_slice, aec_params, count, dec_buf).map_err(|e| {
-                        DecodeError::InvalidData {
-                            msg: format!("CCSDS/AEC RSI {anchor_rsi} sliced decode error: {e}"),
-                        }
+                    decode_ccsds_aec_into(
+                        rsi_slice,
+                        *bpv,
+                        *block_size as u8,
+                        *rsi,
+                        *flags,
+                        count,
+                        dec_buf,
+                    )
+                    .map_err(|e| DecodeError::InvalidData {
+                        msg: format!("CCSDS/AEC RSI {anchor_rsi} sliced decode error: {e}"),
                     })?;
 
                     let start_pos = if is_disjoint_sorted {

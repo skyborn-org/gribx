@@ -168,7 +168,6 @@ dependencies = [
  "memmap2",
  "png",
  "rayon",
- "rust-aec",
  "thiserror",
  "zstd",
 ]
@@ -491,15 +490,6 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
-]
-
-[[package]]
-name = "rust-aec"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9053fe9dc492823823e21aa267e48dbbe3e6cbc7b1557f95979c04af11aad0f"
-dependencies = [
- "bitflags",
 ]
 
 [[package]]

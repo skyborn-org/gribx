@@ -589,13 +589,13 @@ impl<'a> StreamingAecEncoder<'a> {
 
         self.blocks_emitted += 1;
         self.block_in_rsi += 1;
-        if self.preprocess && self.block_in_rsi >= self.rsi_usize {
+        if self.block_in_rsi >= self.rsi_usize {
             self.block_in_rsi = 0;
             if self.pad_rsi {
                 self.writer.align_to_byte();
             }
         }
-        let restartable = self.block_in_rsi == 0 || (!self.preprocess && !self.pad_rsi);
+        let restartable = self.block_in_rsi == 0 || !self.pad_rsi;
         self.record_captured_rsi(restartable);
     }
 
@@ -995,9 +995,9 @@ mod tests {
     use super::*;
     use crate::bitstream::OutputSlice;
     use crate::decode::codecs::decode_grib2_ccsds;
+    use crate::decode::jump::decode_ccsds_aec_into;
     use crate::decode::scanning::BitmapRef;
     use crate::header::SubmessageRef;
-    use rust_aec::{decode as aec_decode, flags_from_grib2_ccsds_flags, AecFlags, AecParams};
 
     fn decode_aec_to_u32(
         payload: &[u8],
@@ -1007,18 +1007,15 @@ mod tests {
         rsi: u16,
         flags: u8,
     ) -> Vec<u32> {
-        let mut aec_flags = flags_from_grib2_ccsds_flags(flags);
-        aec_flags.remove(AecFlags::DATA_3BYTE);
-        aec_flags.insert(AecFlags::MSB);
-        let params = AecParams::new(bps, block_size as u32, rsi as u32, aec_flags);
-        let raw = aec_decode(payload, params, n_samples).expect("rust_aec::decode failed");
         let nbytes = match bps {
             1..=8 => 1usize,
             9..=16 => 2usize,
             17..=32 => 4usize,
             _ => unreachable!(),
         };
-        assert_eq!(raw.len(), n_samples * nbytes);
+        let mut raw = vec![0u8; n_samples * nbytes];
+        decode_ccsds_aec_into(payload, bps, block_size, rsi, flags, n_samples, &mut raw)
+            .expect("decode_ccsds_aec_into failed");
         match nbytes {
             1 => raw.into_iter().map(|b| b as u32).collect(),
             2 => raw
@@ -1480,6 +1477,68 @@ mod tests {
                 }
                 _ => panic!("expected JumpInfoKind::Ccsds"),
             }
+        }
+    }
+
+    #[test]
+    fn aec_unpreprocessed_rsi_boundaries_pad_rsi_and_midstream_ros() {
+        use crate::decode::jump::{CcsdsRsiIndex, RangeSpec};
+
+        // 40 blocks * 8 = 320 samples, rsi = 10 -> 4 RSIs.
+        // Non-zero blocks in RSI 0 and RSI 1 block 0, then 9 zero blocks in RSI 1 (ROS token),
+        // then non-zero in RSI 2, trailing zero blocks in RSI 3.
+        let mut vals = vec![0u32; 320];
+        for (i, slot) in vals[..88].iter_mut().enumerate() {
+            *slot = ((i * 17 + 3) % 251 + 1) as u32;
+        }
+        for (i, slot) in vals[160..240].iter_mut().enumerate() {
+            *slot = ((i * 29 + 5) % 251 + 1) as u32;
+        }
+
+        for flags in [
+            CCSDS_FLAG_MSB,
+            CCSDS_FLAG_MSB | CCSDS_FLAG_PAD_RSI,
+            CCSDS_FLAG_MSB | CCSDS_FLAG_DATA_SIGNED,
+            CCSDS_FLAG_MSB | CCSDS_FLAG_DATA_SIGNED | CCSDS_FLAG_PAD_RSI,
+            DEFAULT_CCSDS_FLAGS,
+            DEFAULT_CCSDS_FLAGS | CCSDS_FLAG_PAD_RSI,
+        ] {
+            for &rsi in &[1u16, 2, 10, 66] {
+                let enc = encode_ccsds_aec(&vals, 12, 8, rsi, flags).unwrap();
+                let dec = decode_aec_to_u32(&enc, vals.len(), 12, 8, rsi, flags);
+                assert_eq!(dec, vals, "flags=0x{flags:02x} rsi={rsi}");
+            }
+        }
+
+        // Verify CcsdsRsiIndex::build + decode_ranges for DATA_PREPROCESS=0 with PAD_RSI and midstream ROS
+        for flags in [
+            CCSDS_FLAG_MSB,
+            CCSDS_FLAG_MSB | CCSDS_FLAG_PAD_RSI,
+            CCSDS_FLAG_MSB | CCSDS_FLAG_DATA_PREPROCESS | CCSDS_FLAG_PAD_RSI,
+        ] {
+            let fvals: Vec<f64> = vals.iter().map(|&v| v as f64).collect();
+            let mut buf = Vec::new();
+            append_ccsds_sections_5_6_7(&mut buf, InputValues::F64(&fvals), 12, 0, 8, 10, flags)
+                .unwrap();
+            let (sec5, _, sec7) = split_sections_5_6_7(&buf);
+            let idx = CcsdsRsiIndex::build(&sec5[11..], &sec7[5..], fvals.len()).unwrap();
+            let mut out = vec![0.0_f64; 120];
+            let mut os = OutputSlice::F64(&mut out);
+            idx.decode_ranges(
+                &sec7[5..],
+                fvals.len(),
+                &[
+                    RangeSpec { start: 80, len: 60 },
+                    RangeSpec {
+                        start: 180,
+                        len: 60,
+                    },
+                ],
+                &mut os,
+            )
+            .unwrap();
+            assert_eq!(&out[..60], &fvals[80..140], "flags=0x{flags:02x}");
+            assert_eq!(&out[60..120], &fvals[180..240], "flags=0x{flags:02x}");
         }
     }
 }

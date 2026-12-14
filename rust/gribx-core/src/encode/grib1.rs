@@ -1997,6 +1997,7 @@ fn assemble_grib1_message(
                 let hdr = &mut out[s4_start..s4_start + 18];
                 write_u24_be(&mut hdr[0..3], coded_sec4_len);
                 hdr[3] = 0xC0;
+                hdr[10] = bits_per_value;
                 hdr[11..13].copy_from_slice(&n_octet.to_be_bytes());
                 hdr[13..15].copy_from_slice(&p_bytes);
                 hdr[15] = sub_u8;
@@ -2005,14 +2006,15 @@ fn assemble_grib1_message(
 
                 for &v in &vals {
                     let scaled = v * d_factor;
-                    if !scaled.is_finite() || scaled.abs() > IBM_MAX_F64 {
+                    let scaled_f32 = scaled as f32;
+                    if !scaled_f32.is_finite() {
                         return Err(EncodeError::InvalidParameter {
                             msg: format!(
-                                "GRIB1 spectral_complex unpacked value {scaled} overflows IBM f32"
+                                "GRIB1 spectral_complex unpacked value {scaled} overflows IEEE f32"
                             ),
                         });
                     }
-                    out.extend_from_slice(&encode_ibm_f32(scaled));
+                    out.extend_from_slice(&scaled_f32.to_be_bytes());
                 }
                 out.extend_from_slice(b"7777");
                 debug_assert_eq!(out.len(), total_len);

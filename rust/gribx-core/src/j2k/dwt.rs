@@ -90,8 +90,11 @@ pub fn ceil_div_pow2(x: usize, shift: u8) -> usize {
     if shift == 0 {
         return x;
     }
-    let add = (1usize << shift) - 1;
-    (x + add) >> shift
+    if shift >= 64 {
+        return usize::from(x > 0);
+    }
+    let add = (1u64 << shift) - 1;
+    (((x as u64).saturating_add(add)) >> shift) as usize
 }
 
 /// Compute resolution `r` (`0..=nl`) bounds `[trx0, trx1) x [try0, try1)` per ISO Eq. B-14.

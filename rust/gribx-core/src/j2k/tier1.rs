@@ -460,10 +460,12 @@ pub struct CodeblockSegment {
     pub data: Vec<u8>,
 }
 
-/// Decoded codeblock coefficients (`u64` magnitude + `bool` sign) and lowest bit-plane reached.
+/// Decoded codeblock coefficients (`u64` magnitude + `bool` sign) and per-sample
+/// lowest coded/refined bit-plane index.
 pub struct DecodedCodeblock {
     pub mags: Vec<u64>,
     pub signs: Vec<bool>,
+    pub last_bps: Vec<u8>,
     pub last_bp: u8,
 }
 
@@ -487,10 +489,12 @@ pub fn decode_codeblock(
     let n = w * h;
     let mut mags = vec![0u64; n];
     let mut signs = vec![false; n];
+    let mut last_bps = vec![0u8; n];
     if n == 0 || total_passes == 0 || zero_bitplanes >= m_b || segments.is_empty() {
         return DecodedCodeblock {
             mags,
             signs,
+            last_bps,
             last_bp: 0,
         };
     }
@@ -564,6 +568,7 @@ pub fn decode_codeblock(
                                     let pidx = y * w + x;
                                     mags[pidx] |= bit_mask;
                                     signs[pidx] = sbit != 0;
+                                    last_bps[pidx] = bp_u;
                                     state[sidx] |= SIG | if sbit != 0 { SIGN } else { 0 };
                                 }
                             }
@@ -599,9 +604,11 @@ pub fn decode_codeblock(
                                     }
                                     PassReader::Raw(raw) => raw.read_bit(),
                                 };
+                                let pidx = y * w + x;
                                 if bit != 0 {
-                                    mags[y * w + x] |= bit_mask;
+                                    mags[pidx] |= bit_mask;
                                 }
+                                last_bps[pidx] = bp_u;
                                 state[sidx] |= REFINE;
                             }
                         }
@@ -616,6 +623,7 @@ pub fn decode_codeblock(
                             // Defensive fallback if malformed header marks CUP raw
                             pass_in_bp = 0;
                             bp -= 1;
+                            passes_left -= 1;
                             continue;
                         }
                     };
@@ -671,6 +679,7 @@ pub fn decode_codeblock(
                                 let pidx = y * w + x;
                                 mags[pidx] |= bit_mask;
                                 signs[pidx] = sbit != 0;
+                                last_bps[pidx] = bp_u;
                                 state[sidx] |= SIG | if sbit != 0 { SIGN } else { 0 };
                             }
                         }
@@ -703,6 +712,7 @@ pub fn decode_codeblock(
     DecodedCodeblock {
         mags,
         signs,
+        last_bps,
         last_bp,
     }
 }

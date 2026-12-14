@@ -164,6 +164,11 @@ pub fn decode_grib1(
         }) as usize;
         let pen_k = grid.k_param.unwrap_or(pen_j as u32) as usize;
         let pen_m = grid.m_param.unwrap_or(pen_j as u32) as usize;
+        let unpacked_format = if pen_j == sub_j {
+            UnpackedFloatFormat::Ieee32
+        } else {
+            UnpackedFloatFormat::Ibm32
+        };
         return decode_spectral_complex(
             &sec4[18..],
             bpv,
@@ -177,7 +182,7 @@ pub fn decode_grib1(
             pen_j,
             pen_k,
             pen_m,
-            UnpackedFloatFormat::Ibm32,
+            unpacked_format,
             true,
             out,
         );
