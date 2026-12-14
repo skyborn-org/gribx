@@ -38,6 +38,132 @@ _DEFAULT_MAX_PROBE_MESSAGES = 256
 _DEFAULT_MAX_RETRIES = 3
 _DEFAULT_RETRY_BACKOFF = 0.5
 _RETRY_AFTER_CAP_SECONDS = 10.0
+_MAX_PREFIX_PROBE_PASSES = 16
+
+
+def _entry_sub_index(entry: Mapping[str, Any]) -> int:
+    raw_sub = entry.get("sub_index")
+    if raw_sub is not None:
+        try:
+            return max(0, int(raw_sub))
+        except (TypeError, ValueError):
+            pass
+    attrs = entry.get("attrs")
+    if isinstance(attrs, Mapping):
+        attr_sub = attrs.get("sub_index")
+        if attr_sub is not None:
+            try:
+                return max(0, int(attr_sub))
+            except (TypeError, ValueError):
+                pass
+        wgrib_msg = attrs.get("wgrib_msg")
+        if isinstance(wgrib_msg, str) and "." in wgrib_msg:
+            _, _, sub_part = wgrib_msg.partition(".")
+            if sub_part.strip().isdigit():
+                return max(0, int(sub_part.strip()) - 1)
+    return 0
+
+
+def _rs_probe_prefix_needed_bytes(
+    prefix_bytes: bytes | bytearray | memoryview, sub_index: int = 0
+) -> int | None:
+    fn: Any = _gribx_rs.probe_prefix_needed_bytes
+    if sub_index > 0:
+        return fn(prefix_bytes, sub_index=sub_index)
+    return fn(prefix_bytes)
+
+
+def _rs_inspect_grib_prefix(
+    prefix_bytes: bytes | bytearray | memoryview,
+    *,
+    prefer_local: bool = False,
+    definitions_path: list[str] | None = None,
+    include_coords: bool = True,
+    has_jump_info: bool = False,
+    sub_index: int = 0,
+) -> dict[str, Any]:
+    fn: Any = _gribx_rs.inspect_grib_prefix
+    if sub_index > 0:
+        return fn(
+            prefix_bytes,
+            prefer_local=prefer_local,
+            definitions_path=definitions_path,
+            include_coords=include_coords,
+            has_jump_info=has_jump_info,
+            sub_index=sub_index,
+        )
+    return fn(
+        prefix_bytes,
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
+        include_coords=include_coords,
+        has_jump_info=has_jump_info,
+    )
+
+
+def _rs_plan_prefix_byte_ranges(
+    prefix_bytes: bytes | bytearray | memoryview,
+    ranges: Any,
+    *,
+    apply_alternative_row_scan: bool = False,
+    jump_info: Any = None,
+    max_gap_bytes: int = _DEFAULT_MAX_GAP_BYTES,
+    max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
+    sub_index: int = 0,
+) -> list[dict[str, Any]] | None:
+    fn: Any = _gribx_rs.plan_prefix_byte_ranges
+    if sub_index > 0:
+        return fn(
+            prefix_bytes,
+            ranges,
+            apply_alternative_row_scan=apply_alternative_row_scan,
+            jump_info=jump_info,
+            max_gap_bytes=max_gap_bytes,
+            max_chunk_bytes=max_chunk_bytes,
+            sub_index=sub_index,
+        )
+    return fn(
+        prefix_bytes,
+        ranges,
+        apply_alternative_row_scan=apply_alternative_row_scan,
+        jump_info=jump_info,
+        max_gap_bytes=max_gap_bytes,
+        max_chunk_bytes=max_chunk_bytes,
+    )
+
+
+def _rs_decode_sliced_payload(
+    prefix_bytes: bytes | bytearray | memoryview,
+    slices: Any,
+    ranges: Any,
+    *,
+    dtype: str = "float64",
+    missing_value: float = float("nan"),
+    apply_alternative_row_scan: bool = False,
+    jump_info: Any = None,
+    sub_index: int = 0,
+) -> Any:
+    fn: Any = _gribx_rs.decode_sliced_payload
+    if sub_index > 0:
+        return fn(
+            prefix_bytes,
+            slices,
+            ranges,
+            dtype=dtype,
+            missing_value=missing_value,
+            apply_alternative_row_scan=apply_alternative_row_scan,
+            jump_info=jump_info,
+            sub_index=sub_index,
+        )
+    return fn(
+        prefix_bytes,
+        slices,
+        ranges,
+        dtype=dtype,
+        missing_value=missing_value,
+        apply_alternative_row_scan=apply_alternative_row_scan,
+        jump_info=jump_info,
+    )
 
 
 def _resolve_remote_window(
@@ -163,7 +289,11 @@ def _candidate_index_urls(url: str) -> list[str]:
 
 def parse_index(text: str, total_file_bytes: int | None = None) -> list[dict[str, Any]]:
     """Auto-detect and parse ECMWF NDJSON ``.index`` or NOAA/NCEP wgrib2 ``.idx`` text."""
-    return _gribx_rs.parse_remote_index(text, total_file_bytes)
+    entries = _gribx_rs.parse_remote_index(text, total_file_bytes)
+    for entry in entries:
+        if "sub_index" not in entry:
+            entry["sub_index"] = _entry_sub_index(entry)
+    return entries
 
 
 def coalesce_ranges(
@@ -742,7 +872,7 @@ async def _invoke_async_fetcher(
 ) -> bytes:
     if inspect.iscoroutinefunction(fetcher):
         resolved = resolve_remote_url(url)
-        has_headers, has_timeout, has_byte_range, _, pos_count = _analyze_fetcher(fetcher)
+        has_headers, has_timeout, has_byte_range, has_range_header, pos_count = _analyze_fetcher(fetcher)
         headers = (
             {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"}
             if byte_range is not None
@@ -755,6 +885,10 @@ async def _invoke_async_fetcher(
             kwargs["timeout"] = _effective_timeout(connect_timeout, read_timeout)
         if has_byte_range:
             kwargs["byte_range"] = byte_range
+            res = await fetcher(resolved, **kwargs)
+            return bytes(res)
+        if has_range_header:
+            kwargs["range_header"] = headers["Range"] if headers else None
             res = await fetcher(resolved, **kwargs)
             return bytes(res)
         if has_headers:
@@ -1220,6 +1354,77 @@ def _slice_bounds(sel: Any) -> tuple[float, float]:
     raise TypeError(f"unsupported coordinate slice {sel!r}")
 
 
+def _lon_slice_bounds(lon_slice: Any) -> tuple[float, float]:
+    if isinstance(lon_slice, tuple):
+        if len(lon_slice) != 2:
+            raise ValueError(f"coordinate bounds tuple must have length 2, got {lon_slice!r}")
+        return (float(lon_slice[0]), float(lon_slice[1]))
+    if isinstance(lon_slice, slice):
+        return (
+            0.0 if lon_slice.start is None else float(lon_slice.start),
+            360.0 if lon_slice.stop is None else float(lon_slice.stop),
+        )
+    raise TypeError(f"unsupported longitude slice {lon_slice!r}")
+
+
+def _axis_mask_1d(sel: Any, size: int) -> np.ndarray:
+    import numpy as np
+
+    mask = np.zeros(size, dtype=bool)
+    if isinstance(sel, slice):
+        mask[sel] = True
+    else:
+        mask[[int(idx) for idx in sel]] = True
+    return mask
+
+
+def _resolve_2d_indices(
+    lats2d: np.ndarray,
+    lons2d: np.ndarray,
+    lat_slice: Any,
+    lon_slice: Any,
+) -> tuple[list[int], list[int]]:
+    import numpy as np
+
+    ny, nx = lats2d.shape
+    lat_is_coord = _is_coord_selector(lat_slice, ny)
+    lon_is_coord = _is_coord_selector(lon_slice, nx)
+    if lat_is_coord or lon_is_coord:
+        mask = np.ones((ny, nx), dtype=bool)
+        if lat_slice is not None:
+            if lat_is_coord:
+                lo, hi = _slice_bounds(lat_slice)
+                mask &= (lats2d >= lo - 1e-9) & (lats2d <= hi + 1e-9)
+            else:
+                mask &= _axis_mask_1d(lat_slice, ny)[:, None]
+        if lon_slice is not None:
+            if lon_is_coord:
+                lo, hi = _lon_slice_bounds(lon_slice)
+                mask &= _normalize_lon_range(lons2d, lo, hi)
+            else:
+                mask &= _axis_mask_1d(lon_slice, nx)[None, :]
+        j_idx = np.flatnonzero(mask.any(axis=1)).tolist()
+        i_idx = np.flatnonzero(mask.any(axis=0)).tolist()
+    else:
+        if lat_slice is None:
+            j_idx = list(range(ny))
+        elif isinstance(lat_slice, slice):
+            j_idx = list(range(*lat_slice.indices(ny)))
+        else:
+            j_idx = [int(j) for j in lat_slice]
+
+        if lon_slice is None:
+            i_idx = list(range(nx))
+        elif isinstance(lon_slice, slice):
+            i_idx = list(range(*lon_slice.indices(nx)))
+        else:
+            i_idx = [int(i) for i in lon_slice]
+
+    if not j_idx or not i_idx:
+        raise ValueError("regional lat_slice/lon_slice selected zero grid points")
+    return j_idx, i_idx
+
+
 def _resolve_regional_ranges(
     grid_coords: Mapping[str, Any],
     meta: Mapping[str, Any],
@@ -1251,14 +1456,7 @@ def _resolve_regional_ranges(
         if lon_slice is None:
             i_idx = list(range(nx))
         elif _is_coord_selector(lon_slice, nx):
-            lo, hi = (
-                (float(lon_slice[0]), float(lon_slice[1]))
-                if isinstance(lon_slice, tuple)
-                else (
-                    0.0 if lon_slice.start is None else float(lon_slice.start),
-                    360.0 if lon_slice.stop is None else float(lon_slice.stop),
-                )
-            )
+            lo, hi = _lon_slice_bounds(lon_slice)
             mask = _normalize_lon_range(lons, lo, hi)
             i_idx = np.flatnonzero(mask).tolist()
         elif isinstance(lon_slice, slice):
@@ -1318,14 +1516,7 @@ def _resolve_regional_ranges(
                 idx_mask[lat_slice] = True
                 mask &= idx_mask
         if lon_slice is not None:
-            lo, hi = (
-                (float(lon_slice[0]), float(lon_slice[1]))
-                if isinstance(lon_slice, tuple)
-                else (
-                    0.0 if lon_slice.start is None else float(lon_slice.start),
-                    360.0 if lon_slice.stop is None else float(lon_slice.stop),
-                )
-            )
+            lo, hi = _lon_slice_bounds(lon_slice)
             mask &= _normalize_lon_range(lons, lo, hi)
         pts = np.flatnonzero(mask).tolist()
         if not pts:
@@ -1343,12 +1534,10 @@ def _resolve_regional_ranges(
     if kind == "regular_2d":
         lats2d = np.asarray(grid_coords["latitudes"], dtype=np.float64)
         lons2d = np.asarray(grid_coords["longitudes"], dtype=np.float64)
-        ny, nx = lats2d.shape
-        j_idx = list(range(*(lat_slice.indices(ny) if isinstance(lat_slice, slice) else (0, ny, 1))))
-        i_idx = list(range(*(lon_slice.indices(nx) if isinstance(lon_slice, slice) else (0, nx, 1))))
+        _, nx = lats2d.shape
+        j_idx, i_idx = _resolve_2d_indices(lats2d, lons2d, lat_slice, lon_slice)
         ranges = hypercube._build_contiguous_ranges_2d(j_idx, i_idx, nx)
-        assert ranges is not None
-        return ranges, {
+        out_geo: dict[str, Any] = {
             "kind": "regular_2d",
             "dims": ("y", "x"),
             "shape": (len(j_idx), len(i_idx)),
@@ -1356,8 +1545,32 @@ def _resolve_regional_ranges(
             "longitudes": lons2d[np.ix_(j_idx, i_idx)],
             "alt_scan": True,
         }
+        if ranges is None:
+            j_strict = all(j_idx[k] > j_idx[k - 1] for k in range(1, len(j_idx)))
+            i_strict = all(i_idx[k] > i_idx[k - 1] for k in range(1, len(i_idx)))
+            if j_strict and i_strict:
+                pts = [j * nx + i for j in j_idx for i in i_idx]
+            else:
+                j_sorted = sorted(set(j_idx))
+                i_sorted = sorted(set(i_idx))
+                j_pos = {v: k for k, v in enumerate(j_sorted)}
+                i_pos = {v: k for k, v in enumerate(i_sorted)}
+                out_geo["decode_shape"] = (len(j_sorted), len(i_sorted))
+                out_geo["post_ix"] = ([j_pos[v] for v in j_idx], [i_pos[v] for v in i_idx])
+                pts = [j * nx + i for j in j_sorted for i in i_sorted]
+            ranges = hypercube._build_contiguous_ranges_1d(pts) or []
+        return ranges, out_geo
 
     raise ValueError(f"sub-message regional slicing is not supported for grid kind {kind!r}")
+
+
+def _msg_number(meta: Mapping[str, Any]) -> int | None:
+    raw = meta.get("number")
+    if raw is None:
+        raw = meta.get("perturbationNumber")
+    if raw is None or raw == "undef":
+        return None
+    return int(raw)
 
 
 def _build_dataset_from_sliced_messages(
@@ -1386,6 +1599,8 @@ def _build_dataset_from_sliced_messages(
 
     geo_dims: tuple[str, ...] = geo_info["dims"]
     geo_shape: tuple[int, ...] = geo_info["shape"]
+    decode_shape: tuple[int, ...] = geo_info.get("decode_shape", geo_shape)
+    post_ix: tuple[list[int], list[int]] | None = geo_info.get("post_ix")
     xr_vars: dict[str, xr.Variable] = {}
 
     if geo_info["kind"] == "regular_1d":
@@ -1410,69 +1625,116 @@ def _build_dataset_from_sliced_messages(
             ("values",), geo_info["longitudes"], hypercube.COORD_ATTRS["longitude"].copy()
         )
 
+    # Compute unified coordinate unions across all variables so multi-variable datasets
+    # never collide on differing coordinate lengths or silently mislabel shifted axes.
+    all_numbers = sorted(
+        {num for items in by_var.values() for m, _ in items if (num := _msg_number(m)) is not None}
+    )
+    all_times = sorted(
+        {hypercube.from_grib_date_time(m) for items in by_var.values() for m, _ in items}
+    )
+    all_steps = sorted(
+        {hypercube.from_grib_step(m) for items in by_var.values() for m, _ in items}
+    )
+
+    var_tol: dict[str, str] = {}
+    tol_level_sets: dict[str, set[float]] = {}
+    for vname, items in by_var.items():
+        tols = {str(m.get("typeOfLevel", "surface")) for m, _ in items}
+        tol = next(iter(tols)) if len(tols) == 1 else "level"
+        var_tol[vname] = tol
+        lvl_set = tol_level_sets.setdefault(tol, set())
+        for m, _ in items:
+            lvl_set.add(float(m.get("level", 0.0)))
+
+    all_levels_by_tol: dict[str, list[float]] = {}
+    for tol, lvl_set in tol_level_sets.items():
+        tol_attrs = hypercube.COORD_ATTRS.get(tol, {})
+        descending = tol_attrs.get("stored_direction") == "decreasing"
+        all_levels_by_tol[tol] = sorted(lvl_set, reverse=descending)
+
+    if all_numbers:
+        n_arr = np.array(all_numbers, dtype="int64")
+        xr_vars["number"] = xr.Variable(
+            ("number",) if len(all_numbers) > 1 else (),
+            n_arr if len(all_numbers) > 1 else n_arr[0],
+            hypercube.COORD_ATTRS["number"].copy(),
+        )
+    t_arr = np.array(all_times, dtype="int64")
+    xr_vars["time"] = xr.Variable(
+        ("time",) if len(all_times) > 1 else (),
+        t_arr if len(all_times) > 1 else t_arr[0],
+        hypercube.COORD_ATTRS["time"].copy(),
+    )
+    s_arr = np.array(all_steps, dtype="float64")
+    xr_vars["step"] = xr.Variable(
+        ("step",) if len(all_steps) > 1 else (),
+        s_arr if len(all_steps) > 1 else s_arr[0],
+        hypercube.COORD_ATTRS["step"].copy(),
+    )
+    valid_dims, valid_data = hypercube.build_valid_time(xr_vars["time"].data, xr_vars["step"].data)
+    xr_vars["valid_time"] = xr.Variable(
+        valid_dims,
+        valid_data,
+        hypercube.COORD_ATTRS["valid_time"].copy(),
+    )
+    for tol, levels in all_levels_by_tol.items():
+        lv_arr = np.array(levels, dtype="float64")
+        xr_vars[tol] = xr.Variable(
+            (tol,) if len(levels) > 1 else (),
+            lv_arr if len(levels) > 1 else lv_arr[0],
+            hypercube.COORD_ATTRS.get(tol, {"long_name": tol, "units": "1"}).copy(),
+        )
+
+    number_map = {n: i for i, n in enumerate(all_numbers)}
+    time_map = {t: i for i, t in enumerate(all_times)}
+    step_map = {s: i for i, s in enumerate(all_steps)}
+    level_maps = {tol: {lv: i for i, lv in enumerate(lvs)} for tol, lvs in all_levels_by_tol.items()}
+
     first_meta = inspected[0]["meta"]
     for vname, items in by_var.items():
-        # Group by (time, step, level) if multiple messages exist
-        times = sorted({hypercube.from_grib_date_time(m) for m, _ in items})
-        steps = sorted({hypercube.from_grib_step(m) for m, _ in items})
-        tols = {m.get("typeOfLevel", "surface") for m, _ in items}
-        tol = next(iter(tols)) if len(tols) == 1 else "level"
-        levels = sorted({float(m.get("level", 0.0)) for m, _ in items})
+        tol = var_tol[vname]
+        levels = all_levels_by_tol[tol]
+        var_has_number = len(all_numbers) > 1 and any(
+            _msg_number(m) is not None for m, _ in items
+        )
 
         lead_dims: list[str] = []
         lead_shape: list[int] = []
-        slot_maps: list[dict[Any, int]] = []
-
-        if len(times) > 1:
+        if var_has_number:
+            lead_dims.append("number")
+            lead_shape.append(len(all_numbers))
+        if len(all_times) > 1:
             lead_dims.append("time")
-            lead_shape.append(len(times))
-            slot_maps.append({t: i for i, t in enumerate(times)})
-        if len(steps) > 1:
+            lead_shape.append(len(all_times))
+        if len(all_steps) > 1:
             lead_dims.append("step")
-            lead_shape.append(len(steps))
-            slot_maps.append({s: i for i, s in enumerate(steps)})
+            lead_shape.append(len(all_steps))
         if len(levels) > 1:
             lead_dims.append(tol)
             lead_shape.append(len(levels))
-            slot_maps.append({lv: i for i, lv in enumerate(levels)})
 
         full_shape = tuple(lead_shape) + geo_shape
         out_arr = np.full(full_shape, np.nan, dtype=values_dtype)
+        lv_map = level_maps[tol]
         for m, arr in items:
-            reshaped = arr.astype(values_dtype, copy=False).reshape(geo_shape)
+            reshaped = arr.astype(values_dtype, copy=False).reshape(decode_shape)
+            if post_ix is not None:
+                reshaped = reshaped[np.ix_(post_ix[0], post_ix[1])]
             idx_parts: list[int] = []
-            if len(times) > 1:
-                idx_parts.append(slot_maps[len(idx_parts)][hypercube.from_grib_date_time(m)])
-            if len(steps) > 1:
-                idx_parts.append(slot_maps[len(idx_parts)][hypercube.from_grib_step(m)])
+            if var_has_number:
+                m_num = _msg_number(m)
+                idx_parts.append(number_map[m_num] if m_num is not None else 0)
+            if len(all_times) > 1:
+                idx_parts.append(time_map[hypercube.from_grib_date_time(m)])
+            if len(all_steps) > 1:
+                idx_parts.append(step_map[hypercube.from_grib_step(m)])
             if len(levels) > 1:
-                idx_parts.append(slot_maps[len(idx_parts)][float(m.get("level", 0.0))])
+                idx_parts.append(lv_map[float(m.get("level", 0.0))])
             if idx_parts:
                 out_arr[tuple(idx_parts)] = reshaped
             else:
                 out_arr[...] = reshaped
-
-        if "time" not in xr_vars:
-            t_arr = np.array(times, dtype="int64")
-            xr_vars["time"] = xr.Variable(
-                ("time",) if len(times) > 1 else (),
-                t_arr if len(times) > 1 else t_arr[0],
-                hypercube.COORD_ATTRS["time"].copy(),
-            )
-        if "step" not in xr_vars:
-            s_arr = np.array(steps, dtype="float64")
-            xr_vars["step"] = xr.Variable(
-                ("step",) if len(steps) > 1 else (),
-                s_arr if len(steps) > 1 else s_arr[0],
-                hypercube.COORD_ATTRS["step"].copy(),
-            )
-        if tol not in xr_vars:
-            lv_arr = np.array(levels, dtype="float64")
-            xr_vars[tol] = xr.Variable(
-                (tol,) if len(levels) > 1 else (),
-                lv_arr if len(levels) > 1 else lv_arr[0],
-                hypercube.COORD_ATTRS.get(tol, {"long_name": tol, "units": "1"}).copy(),
-            )
 
         attrs = {
             f"GRIB_{k}": items[0][0][k]
@@ -1483,6 +1745,16 @@ def _build_dataset_from_sliced_messages(
         attrs["units"] = items[0][0].get("units", "1")
         if "cfName" in items[0][0] and items[0][0]["cfName"] not in ("unknown", "undef"):
             attrs["standard_name"] = items[0][0]["cfName"]
+        coord_keys = [
+            *(("number",) if all_numbers and any(_msg_number(m) is not None for m, _ in items) else ()),
+            "time",
+            "step",
+            "valid_time",
+            tol,
+            "latitude",
+            "longitude",
+        ]
+        attrs["coordinates"] = " ".join(coord_keys)
         xr_vars[vname] = xr.Variable(tuple(lead_dims) + geo_dims, out_arr, attrs)
 
     global_attrs = {
@@ -1528,34 +1800,30 @@ def _apply_region_isel(
                 sel["latitude"] = lat_slice
         if lon_slice is not None:
             if _is_coord_selector(lon_slice, int(lons.size)):
-                lo, hi = (
-                    (float(lon_slice[0]), float(lon_slice[1]))
-                    if isinstance(lon_slice, tuple)
-                    else (
-                        0.0 if lon_slice.start is None else float(lon_slice.start),
-                        360.0 if lon_slice.stop is None else float(lon_slice.stop),
-                    )
-                )
+                lo, hi = _lon_slice_bounds(lon_slice)
                 sel["longitude"] = np.flatnonzero(_normalize_lon_range(lons, lo, hi))
             else:
                 sel["longitude"] = lon_slice
         return ds.isel(sel).load()
+    if kind == "regular_2d":
+        lats2d = np.asarray(grid_coords["latitudes"], dtype=np.float64)
+        lons2d = np.asarray(grid_coords["longitudes"], dtype=np.float64)
+        j_idx, i_idx = _resolve_2d_indices(lats2d, lons2d, lat_slice, lon_slice)
+        return ds.isel(y=j_idx, x=i_idx).load()
     if kind == "reduced_1d":
         lats = np.asarray(grid_coords["latitudes"], dtype=np.float64)
         lons = np.asarray(grid_coords["longitudes"], dtype=np.float64)
         mask = np.ones(lats.shape, dtype=bool)
-        if lat_slice is not None and _is_coord_selector(lat_slice, None):
-            lo, hi = _slice_bounds(lat_slice)
-            mask &= (lats >= lo - 1e-9) & (lats <= hi + 1e-9)
+        if lat_slice is not None:
+            if _is_coord_selector(lat_slice, None):
+                lo, hi = _slice_bounds(lat_slice)
+                mask &= (lats >= lo - 1e-9) & (lats <= hi + 1e-9)
+            elif isinstance(lat_slice, slice):
+                idx_mask = np.zeros(lats.shape, dtype=bool)
+                idx_mask[lat_slice] = True
+                mask &= idx_mask
         if lon_slice is not None:
-            lo, hi = (
-                (float(lon_slice[0]), float(lon_slice[1]))
-                if isinstance(lon_slice, tuple)
-                else (
-                    0.0 if lon_slice.start is None else float(lon_slice.start),
-                    360.0 if lon_slice.stop is None else float(lon_slice.stop),
-                )
-            )
+            lo, hi = _lon_slice_bounds(lon_slice)
             mask &= _normalize_lon_range(lons, lo, hi)
         return ds.isel(values=np.flatnonzero(mask)).load()
     return ds.load()
@@ -1592,12 +1860,22 @@ def _finalize_entries(
     return matched
 
 
+def _validate_coalesced_buffer_len(cr: Mapping[str, Any], buf: bytes) -> None:
+    expected_len = int(cr["end_inclusive"]) - int(cr["start"]) + 1
+    if len(buf) < expected_len:
+        raise OSError(
+            f"short HTTP Range response for bytes={cr['start']}-{cr['end_inclusive']}: "
+            f"expected {expected_len}, got {len(buf)}"
+        )
+
+
 def _extract_coalesced_items(
     coalesced: Sequence[Mapping[str, Any]],
     buffers: Sequence[bytes],
 ) -> dict[int, bytes]:
     out: dict[int, bytes] = {}
     for cr, buf in zip(coalesced, buffers):
+        _validate_coalesced_buffer_len(cr, buf)
         for it in cr["items"]:
             rel = int(it["rel_offset"])
             ln = int(it["length"])
@@ -1611,6 +1889,7 @@ def _extract_coalesced_views(
 ) -> dict[int, memoryview]:
     out: dict[int, memoryview] = {}
     for cr, buf in zip(coalesced, buffers):
+        _validate_coalesced_buffer_len(cr, buf)
         mv = memoryview(buf)
         for it in cr["items"]:
             rel = int(it["rel_offset"])
@@ -1674,7 +1953,7 @@ def _resolve_jump_info_map(
 
     by_key: dict[str, Any] = {}
     by_msg_idx: dict[int, Any] = {}
-    by_offset: dict[int, Any] = {}
+    by_offset_list: dict[int, list[Any]] = {}
     for key, ji in parsed_pairs:
         if key is not None:
             by_key[key] = ji
@@ -1682,21 +1961,39 @@ def _resolve_jump_info_map(
                 by_msg_idx[int(key)] = ji
         if hasattr(ji, "msg_index"):
             by_msg_idx.setdefault(int(ji.msg_index), ji)
-        if hasattr(ji, "msg_offset") and int(ji.msg_offset) > 0:
-            by_offset.setdefault(int(ji.msg_offset), ji)
+        if hasattr(ji, "msg_offset") and int(ji.msg_offset) >= 0:
+            by_offset_list.setdefault(int(ji.msg_offset), []).append(ji)
+
+    by_offset_sub: dict[tuple[int, int], Any] = {}
+    by_offset: dict[int, Any] = {}
+    for off_val, ji_list in by_offset_list.items():
+        ji_list.sort(key=lambda obj: int(getattr(obj, "msg_index", 0)))
+        if len(ji_list) == 1:
+            by_offset[off_val] = ji_list[0]
+        for sub_pos, ji_obj in enumerate(ji_list):
+            sub_val = int(getattr(ji_obj, "sub_index", sub_pos))
+            by_offset_sub.setdefault((off_val, sub_val), ji_obj)
 
     resolved: dict[int, Any] = {}
     for i, entry in enumerate(matched):
         idx = int(entry.get("msg_index", i))
         off = int(entry.get("offset", 0))
+        sub_idx = _entry_sub_index(entry)
         short_name = entry.get("short_name") or entry.get("shortName") or "var"
-        chunk_key = entry.get("chunk_key") or f"{short_name}/{idx}.0.0"
+        chunk_key = entry.get("chunk_key") or f"{short_name}/{idx}.{sub_idx}.0"
+        alt_chunk_key = f"{short_name}/{idx}.0.0"
         if chunk_key in by_key:
             resolved[i] = by_key[chunk_key]
-        elif idx in by_msg_idx:
+        elif alt_chunk_key in by_key and sub_idx == 0:
+            resolved[i] = by_key[alt_chunk_key]
+        elif idx in by_msg_idx and int(getattr(by_msg_idx[idx], "msg_offset", off)) == off:
             resolved[i] = by_msg_idx[idx]
-        elif off in by_offset:
+        elif (off, sub_idx) in by_offset_sub:
+            resolved[i] = by_offset_sub[(off, sub_idx)]
+        elif sub_idx == 0 and off in by_offset:
             resolved[i] = by_offset[off]
+        elif idx in by_msg_idx and not by_offset_list:
+            resolved[i] = by_msg_idx[idx]
         elif len(matched) == 1 and len(parsed_pairs) == 1:
             resolved[i] = parsed_pairs[0][1]
     return resolved
@@ -1708,7 +2005,7 @@ def _collect_bitmap_tail_spans(
 ) -> list[tuple[int, int, int]]:
     tail_spans: list[tuple[int, int, int]] = []
     for i, entry in enumerate(matched):
-        needed = _gribx_rs.probe_prefix_needed_bytes(prefixes[i])
+        needed = _rs_probe_prefix_needed_bytes(prefixes[i], _entry_sub_index(entry))
         if needed is None:
             continue
         msg_len = int(entry["length"])
@@ -1728,6 +2025,8 @@ def _plan_sliced_pull(
     max_gap_bytes: int,
     max_chunk_bytes: int,
     resolved_ji: Mapping[int, Any] | None = None,
+    prefer_local: bool = False,
+    definitions_path: list[str] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[tuple[int, int]],
@@ -1742,11 +2041,15 @@ def _plan_sliced_pull(
     ji_map = resolved_ji or {}
     inspected: list[dict[str, Any]] = []
     for i in range(len(matched)):
+        sub_idx = _entry_sub_index(matched[i])
         try:
-            info = _gribx_rs.inspect_grib_prefix(
+            info = _rs_inspect_grib_prefix(
                 prefixes[i],
+                prefer_local=prefer_local,
+                definitions_path=definitions_path,
                 include_coords=(i == 0),
                 has_jump_info=(i in ji_map),
+                sub_index=sub_idx,
             )
         except Exception:
             return None
@@ -1775,13 +2078,15 @@ def _plan_sliced_pull(
 
     for msg_i in range(len(matched)):
         ji = ji_map.get(msg_i)
-        planned = _gribx_rs.plan_prefix_byte_ranges(
+        sub_idx = _entry_sub_index(matched[msg_i])
+        planned = _rs_plan_prefix_byte_ranges(
             prefixes[msg_i],
             ranges,
             apply_alternative_row_scan=alt_scan,
             jump_info=ji,
             max_gap_bytes=max_gap_bytes,
             max_chunk_bytes=max_chunk_bytes,
+            sub_index=sub_idx,
         )
         if planned is None:
             return None
@@ -1841,7 +2146,7 @@ def _plan_sliced_pull(
 
 
 def _decode_sliced_pull(
-    matched_len: int,
+    matched: Sequence[Mapping[str, Any]],
     inspected: list[dict[str, Any]],
     prefixes: Mapping[int, bytes],
     ranges: list[tuple[int, int]],
@@ -1859,10 +2164,12 @@ def _decode_sliced_pull(
 ) -> xr.Dataset:
     alt_scan = bool(geo_info.get("alt_scan", False))
     ji_map = resolved_ji or {}
+    matched_len = len(matched)
     fetched_slices: list[list[tuple[dict[str, Any], bytes]]] = [[] for _ in range(matched_len)]
     for (msg_i, slice_j), buf in cached_slices.items():
         fetched_slices[msg_i].append((per_msg_plans[msg_i][slice_j], buf))
     for cr, buf in zip(coalesced_data, data_buffers):
+        _validate_coalesced_buffer_len(cr, buf)
         for it in cr["items"]:
             sid = int(it["id"])
             msg_i, slice_j = span_id_map[sid]
@@ -1871,7 +2178,7 @@ def _decode_sliced_pull(
             fetched_slices[msg_i].append((per_msg_plans[msg_i][slice_j], buf[rel : rel + ln]))
 
     decoded_arrays = [
-        _gribx_rs.decode_sliced_payload(
+        _rs_decode_sliced_payload(
             prefixes[msg_i],
             fetched_slices[msg_i],
             ranges,
@@ -1879,6 +2186,7 @@ def _decode_sliced_pull(
             missing_value=float("nan"),
             apply_alternative_row_scan=alt_scan,
             jump_info=ji_map.get(msg_i),
+            sub_index=_entry_sub_index(matched[msg_i]),
         )
         for msg_i in range(matched_len)
     ]
@@ -1926,7 +2234,7 @@ _DECODE_PARAM_NAMES = frozenset(
 
 
 def _finalize_sliced_pull(
-    matched_len: int,
+    matched: Sequence[Mapping[str, Any]],
     plan: tuple[
         list[dict[str, Any]],
         list[tuple[int, int]],
@@ -1962,7 +2270,7 @@ def _finalize_sliced_pull(
     ) = plan
     total_read = bytes_read + sum(len(b) for b in data_buffers)
     ds = _decode_sliced_pull(
-        matched_len,
+        matched,
         inspected,
         prefixes,
         ranges,
@@ -1995,11 +2303,15 @@ def _coalesce_tail_spans(
     max_gap_bytes: int,
     max_chunk_bytes: int,
 ) -> list[dict[str, Any]]:
-    tail_spans = [
-        (i, int(e["offset"]) + len(prefixes[i]), int(e["length"]) - len(prefixes[i]))
-        for i, e in enumerate(matched)
-        if int(e["length"]) > len(prefixes[i])
-    ]
+    seen: set[tuple[int, int]] = set()
+    tail_spans: list[tuple[int, int, int]] = []
+    for i, e in enumerate(matched):
+        key = (int(e["offset"]), int(e["length"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        if int(e["length"]) > len(prefixes[i]):
+            tail_spans.append((i, int(e["offset"]) + len(prefixes[i]), int(e["length"]) - len(prefixes[i])))
     if not tail_spans:
         return []
     return coalesce_ranges(
@@ -2024,11 +2336,19 @@ def _finalize_tail_fallback(
 ) -> xr.Dataset:
     total_read = bytes_read + sum(len(b) for b in tail_buffers)
     tails = _extract_coalesced_items(tail_coalesced, tail_buffers) if tail_coalesced else {}
-    msg0 = prefixes.pop(0) + tails.pop(0, b"")
-    msg_chunks = [
-        msg0 if i == 0 else (prefixes.pop(i) + tails.pop(i, b""))
-        for i in range(len(matched))
-    ]
+    seen_spans: set[tuple[int, int]] = set()
+    chunk_spans: list[tuple[int, int]] = []
+    msg_chunks: list[bytes | memoryview] = []
+    for i, e in enumerate(matched):
+        span_key = (int(e["offset"]), int(e["length"]))
+        pref_i = prefixes.pop(i)
+        tail_i = tails.pop(i, b"")
+        if span_key in seen_spans:
+            continue
+        seen_spans.add(span_key)
+        chunk_spans.append(span_key)
+        msg_chunks.append(pref_i + tail_i)
+    msg0 = bytes(msg_chunks[0])
     ds = _open_from_chunks_and_slice(
         msg_chunks,
         filter_by_keys,
@@ -2036,6 +2356,9 @@ def _finalize_tail_fallback(
         prefix0=msg0,
         lat_slice=lat_slice,
         lon_slice=lon_slice,
+        matched_entries=matched,
+        chunk_spans=chunk_spans,
+        sub_index0=_entry_sub_index(matched[0]),
     )
     _record_jump_stats(
         stats_out,
@@ -2122,6 +2445,9 @@ def _open_from_chunks_and_slice(
     prefix0: bytes | None = None,
     lat_slice: Any = None,
     lon_slice: Any = None,
+    matched_entries: Sequence[Mapping[str, Any]] | None = None,
+    chunk_spans: Sequence[tuple[int, int]] | None = None,
+    sub_index0: int = 0,
 ) -> xr.Dataset:
     from . import hypercube
     from .xarray_plugin import GribxDataStore, _decode_store_to_dataset, apply_preferred_chunks
@@ -2138,11 +2464,37 @@ def _open_from_chunks_and_slice(
         else:
             raise TypeError(f"unexpected dataset keyword argument {key!r}")
 
+    fbk_map: dict[str, Any] = dict(backend_kwargs.get("filter_by_keys") or {})
+    if isinstance(filter_by_keys, Mapping):
+        fbk_map.update(filter_by_keys)
+    if fbk_map:
+        backend_kwargs["filter_by_keys"] = fbk_map
+
     read_keys = backend_kwargs.get("read_keys", ())
     errors = str(backend_kwargs.get("errors", "warn"))
     prefer_local = bool(backend_kwargs.get("prefer_local", False))
     definitions_path = backend_kwargs.get("definitions_path", None)
+    time_dims = tuple(backend_kwargs.get("time_dims", ("time", "step")))
+    extra_coords = backend_kwargs.get("extra_coords", None)
+    ignore_keys = set(backend_kwargs.get("ignore_keys", ()))
     chunk_list = list(chunks)
+
+    has_explicit_sub_info = bool(
+        matched_entries
+        and any(
+            e.get("sub_index") is not None
+            or (
+                isinstance(e.get("attrs"), Mapping)
+                and (
+                    e["attrs"].get("sub_index") is not None
+                    or isinstance(e["attrs"].get("wgrib_msg"), str)
+                )
+            )
+            for e in matched_entries
+        )
+    )
+    use_binary_fbk = bool(fbk_map) and not has_explicit_sub_info and not callable(filter_by_keys)
+
     grib_index = hypercube.open_grib_index(
         chunk_list,
         read_keys=read_keys,
@@ -2150,15 +2502,103 @@ def _open_from_chunks_and_slice(
         prefer_local=prefer_local,
         definitions_path=definitions_path,
         cache_index=False,
+        filter_by_keys=fbk_map if use_binary_fbk else None,
     )
-    store = GribxDataStore(chunk_list, grib_index=grib_index, **backend_kwargs)
+
+    field_index: hypercube.GribFieldIndex | None = None
+    allowed_set: set[int] | None = None
+    if matched_entries and chunk_spans and len(chunk_spans) == len(chunk_list) and has_explicit_sub_info:
+        span_to_chunk = {span: k for k, span in enumerate(chunk_spans)}
+        allowed_subs_by_chunk: dict[int, set[int]] = {}
+        for entry in matched_entries:
+            ck = span_to_chunk.get((int(entry["offset"]), int(entry["length"])))
+            if ck is not None:
+                allowed_subs_by_chunk.setdefault(ck, set()).add(_entry_sub_index(entry))
+        cur_chunk = -1
+        allowed_indices: list[int] = []
+        for m_idx in range(len(grib_index)):
+            sub_i = int(grib_index.sub_index(m_idx))
+            if m_idx == 0 or sub_i == 0:
+                cur_chunk += 1
+            if sub_i in allowed_subs_by_chunk.get(cur_chunk, ()):
+                allowed_indices.append(m_idx)
+        if len(allowed_indices) < len(grib_index):
+            allowed_set = set(allowed_indices)
+    elif callable(filter_by_keys):
+        matcher = _compile_entry_matcher(filter_by_keys)
+        allowed_set = {
+            m_idx for m_idx, meta in enumerate(grib_index.metadata()) if matcher(meta)
+        }
+
+    if allowed_set is not None or (fbk_map and has_explicit_sub_info):
+        index_keys = [
+            k
+            for k in hypercube.compute_index_keys(time_dims, extra_coords, fbk_map or None)
+            if k not in ignore_keys
+        ]
+        source_spec = hypercube._build_source_spec(
+            chunk_list,
+            read_keys=list(read_keys),
+            errors=errors,
+            prefer_local=prefer_local,
+            definitions_path=definitions_path,
+        )
+        base_fi = None
+        if fbk_map:
+            cand_fi = hypercube.GribFieldIndex.from_grib_index(
+                grib_index,
+                "<chunks>",
+                index_keys,
+                filter_by_keys=fbk_map,
+                source_spec=source_spec,
+            )
+            if cand_fi.field_ids_index:
+                base_fi = cand_fi
+        if base_fi is None:
+            base_fi = hypercube.GribFieldIndex.from_grib_index(
+                grib_index,
+                "<chunks>",
+                index_keys,
+                filter_by_keys=None,
+                source_spec=source_spec,
+            )
+        if allowed_set is not None:
+            filtered_rows = [
+                (hdr, kept)
+                for hdr, mids in base_fi.field_ids_index
+                if (kept := [m for m in mids if m in allowed_set])
+            ]
+            field_index = hypercube.GribFieldIndex(
+                grib_index,
+                base_fi.metas,
+                "<chunks>",
+                index_keys,
+                filtered_rows,
+                filter_by_keys=fbk_map or None,
+                source_spec=source_spec,
+                _key_to_col=base_fi._key_to_col,
+            )
+        else:
+            field_index = base_fi
+
+    store = GribxDataStore(
+        chunk_list,
+        field_index=field_index,
+        grib_index=grib_index,
+        **backend_kwargs,
+    )
     ds = _decode_store_to_dataset(store, **decode_kwargs)
     if chunks_arg is not None:
         ds = apply_preferred_chunks(ds, chunks_arg)
     if lat_slice is None and lon_slice is None:
         return ds
     assert prefix0 is not None
-    first_info = _gribx_rs.inspect_grib_prefix(prefix0)
+    first_info = _rs_inspect_grib_prefix(
+        prefix0,
+        prefer_local=prefer_local,
+        definitions_path=defs_list_or_none(definitions_path),
+        sub_index=sub_index0,
+    )
     return _apply_region_isel(ds, lat_slice, lon_slice, first_info["grid_coords"], first_info["meta"])
 
 
@@ -2330,6 +2770,7 @@ def _normalize_entries(
             "step": step_str,
             "number": number,
             "attrs": attrs,
+            "sub_index": _entry_sub_index({"sub_index": raw.get("sub_index"), "attrs": attrs}),
         }
         if raw.get("_inferred"):
             item["_inferred"] = True
@@ -3384,6 +3825,18 @@ async def _resolve_remote_entries_async(
     return raw_entries, matched, index_source
 
 
+def _resolve_values_dtype(dataset_kwargs: Mapping[str, Any]) -> np.dtype[Any]:
+    import numpy as np
+
+    backend_kw = dataset_kwargs.get("backend_kwargs") or {}
+    raw = dataset_kwargs.get("values_dtype")
+    if raw is None and isinstance(backend_kw, Mapping):
+        raw = backend_kw.get("values_dtype")
+    if raw is None:
+        raw = np.float32
+    return np.dtype(raw)
+
+
 def open_remote(
     url: str,
     index_url: str | None = None,
@@ -3480,7 +3933,11 @@ def open_remote(
             fetch_obj_range=lambda rng: fetch(url, rng),
             observed_total=observed_total,
         )
-        matched = [dict(e) for e in _deduplicate_matched_spans(matched_raw)]
+        is_sliced = lat_slice is not None or lon_slice is not None
+        matched = [
+            dict(e)
+            for e in _deduplicate_matched_spans(matched_raw, include_sub_index=is_sliced)
+        ]
         msg_total_bytes = sum(int(e["length"]) for e in matched)
         eff_chunk_bytes = _resolve_effective_chunk_bytes(max_chunk_bytes)
         avg_msg_bytes = msg_total_bytes // max(1, len(matched))
@@ -3497,18 +3954,25 @@ def open_remote(
         resolved_ji = _resolve_jump_info_map(eff_ji_input, matched)
 
         decode_times = bool(dataset_kwargs.get("decode_times", True))
-        values_dtype = np.dtype(dataset_kwargs.get("values_dtype", np.float32))
+        values_dtype = _resolve_values_dtype(dataset_kwargs)
         dtype_str = "float64" if values_dtype == np.dtype("float64") else "float32"
 
-        if lat_slice is None and lon_slice is None:
+        if not is_sliced:
             spans = [(i, int(e["offset"]), int(e["length"])) for i, e in enumerate(matched)]
+            chunk_spans = [(int(e["offset"]), int(e["length"])) for e in matched]
             coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes)
             buffers = [fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in coalesced]
             bytes_read = sum(len(b) for b in buffers)
             msg_views = _extract_coalesced_views(coalesced, buffers)
             msg_chunks: list[bytes | memoryview] = [msg_views[i] for i in range(len(matched))]
             del msg_views, buffers
-            ds = _open_from_chunks_and_slice(msg_chunks, filter_by_keys, dataset_kwargs)
+            ds = _open_from_chunks_and_slice(
+                msg_chunks,
+                filter_by_keys,
+                dataset_kwargs,
+                matched_entries=matched_raw,
+                chunk_spans=chunk_spans,
+            )
             _record_jump_stats(
                 stats_out,
                 bytes_read,
@@ -3532,8 +3996,10 @@ def open_remote(
         bytes_read = sum(len(b) for b in pref_buffers)
         prefixes = _extract_coalesced_items(prefix_coalesced, pref_buffers)
 
-        bmp_tail_spans = _collect_bitmap_tail_spans(matched, prefixes)
-        if bmp_tail_spans:
+        for _ in range(_MAX_PREFIX_PROBE_PASSES):
+            bmp_tail_spans = _collect_bitmap_tail_spans(matched, prefixes)
+            if not bmp_tail_spans:
+                break
             bmp_coalesced = coalesce_ranges(
                 bmp_tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes
             )
@@ -3542,6 +4008,8 @@ def open_remote(
             ]
             bytes_read += sum(len(b) for b in bmp_buffers)
             bmp_tails = _extract_coalesced_items(bmp_coalesced, bmp_buffers)
+            if not bmp_tails:
+                break
             for idx, tail_bytes in bmp_tails.items():
                 prefixes[idx] = prefixes[idx] + tail_bytes
 
@@ -3553,13 +4021,15 @@ def open_remote(
             max_gap_bytes=max_gap_bytes,
             max_chunk_bytes=eff_chunk_bytes,
             resolved_ji=resolved_ji,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
         )
         if plan is not None:
             data_buffers = [
                 fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in plan[5]
             ]
             return _finalize_sliced_pull(
-                len(matched),
+                matched,
                 plan,
                 prefixes,
                 data_buffers,
@@ -3705,7 +4175,11 @@ async def open_remote_async(
         fetch_obj_range=lambda rng: fetch_range(url, rng),
         observed_total=observed_total,
     )
-    matched = [dict(e) for e in _deduplicate_matched_spans(matched_raw)]
+    is_sliced = lat_slice is not None or lon_slice is not None
+    matched = [
+        dict(e)
+        for e in _deduplicate_matched_spans(matched_raw, include_sub_index=is_sliced)
+    ]
     msg_total_bytes = sum(int(e["length"]) for e in matched)
     avg_msg_bytes = msg_total_bytes // max(1, len(matched))
     window = _resolve_remote_window(
@@ -3721,18 +4195,25 @@ async def open_remote_async(
     resolved_ji = _resolve_jump_info_map(eff_ji_input, matched)
 
     decode_times = bool(dataset_kwargs.get("decode_times", True))
-    values_dtype = np.dtype(dataset_kwargs.get("values_dtype", np.float32))
+    values_dtype = _resolve_values_dtype(dataset_kwargs)
     dtype_str = "float64" if values_dtype == np.dtype("float64") else "float32"
 
-    if lat_slice is None and lon_slice is None:
+    if not is_sliced:
         spans = [(i, int(e["offset"]), int(e["length"])) for i, e in enumerate(matched)]
+        chunk_spans = [(int(e["offset"]), int(e["length"])) for e in matched]
         coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes)
         buffers = await gather_coalesced(coalesced)
         bytes_read = sum(len(b) for b in buffers)
         msg_views = _extract_coalesced_views(coalesced, buffers)
         msg_chunks: list[bytes | memoryview] = [msg_views[i] for i in range(len(matched))]
         del msg_views, buffers
-        ds = _open_from_chunks_and_slice(msg_chunks, filter_by_keys, dataset_kwargs)
+        ds = _open_from_chunks_and_slice(
+            msg_chunks,
+            filter_by_keys,
+            dataset_kwargs,
+            matched_entries=matched_raw,
+            chunk_spans=chunk_spans,
+        )
         _record_jump_stats(
             stats_out,
             bytes_read,
@@ -3754,14 +4235,18 @@ async def open_remote_async(
     bytes_read = sum(len(b) for b in pref_buffers)
     prefixes = _extract_coalesced_items(prefix_coalesced, pref_buffers)
 
-    bmp_tail_spans = _collect_bitmap_tail_spans(matched, prefixes)
-    if bmp_tail_spans:
+    for _ in range(_MAX_PREFIX_PROBE_PASSES):
+        bmp_tail_spans = _collect_bitmap_tail_spans(matched, prefixes)
+        if not bmp_tail_spans:
+            break
         bmp_coalesced = coalesce_ranges(
             bmp_tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes
         )
         bmp_buffers = await gather_coalesced(bmp_coalesced)
         bytes_read += sum(len(b) for b in bmp_buffers)
         bmp_tails = _extract_coalesced_items(bmp_coalesced, bmp_buffers)
+        if not bmp_tails:
+            break
         for idx, tail_bytes in bmp_tails.items():
             prefixes[idx] = prefixes[idx] + tail_bytes
 
@@ -3773,11 +4258,13 @@ async def open_remote_async(
         max_gap_bytes=max_gap_bytes,
         max_chunk_bytes=eff_chunk_bytes,
         resolved_ji=resolved_ji,
+        prefer_local=prefer_local,
+        definitions_path=defs_list,
     )
     if plan is not None:
         data_buffers = await gather_coalesced(plan[5])
         return _finalize_sliced_pull(
-            len(matched),
+            matched,
             plan,
             prefixes,
             data_buffers,
@@ -3823,11 +4310,17 @@ async def open_remote_async_with_stats(*args: Any, **kwargs: Any) -> tuple[xr.Da
 
 def _deduplicate_matched_spans(
     matched: Sequence[Mapping[str, Any]],
+    *,
+    include_sub_index: bool = False,
 ) -> list[Mapping[str, Any]]:
-    seen: set[tuple[int, int]] = set()
+    seen: set[tuple[int, ...]] = set()
     unique: list[Mapping[str, Any]] = []
     for entry in matched:
-        key = (int(entry["offset"]), int(entry["length"]))
+        key: tuple[int, ...] = (
+            (int(entry["offset"]), int(entry["length"]), _entry_sub_index(entry))
+            if include_sub_index
+            else (int(entry["offset"]), int(entry["length"]))
+        )
         if key not in seen:
             seen.add(key)
             unique.append(entry)
@@ -3860,23 +4353,31 @@ def _validate_downloaded_message(
     if entry.get("_inferred"):
         pref_len = min(ln, max(probe_bytes, 4096))
         pref = bytes(mv[:pref_len])
-        needed = _gribx_rs.probe_prefix_needed_bytes(pref)
-        if needed is not None and int(needed) > pref_len:
-            pref = bytes(mv[: min(ln, int(needed))])
+        sub_idx = _entry_sub_index(entry)
+        for _ in range(_MAX_PREFIX_PROBE_PASSES):
+            needed = _rs_probe_prefix_needed_bytes(pref, sub_idx)
+            if needed is None or int(needed) <= len(pref):
+                break
+            next_len = min(ln, int(needed))
+            if next_len <= len(pref):
+                break
+            pref = bytes(mv[:next_len])
         try:
-            info = _gribx_rs.inspect_grib_prefix(
+            info = _rs_inspect_grib_prefix(
                 pref,
                 prefer_local=prefer_local,
                 definitions_path=defs_list,
                 include_coords=False,
+                sub_index=sub_idx,
             )
         except ValueError:
             if len(pref) < ln:
-                info = _gribx_rs.inspect_grib_prefix(
+                info = _rs_inspect_grib_prefix(
                     bytes(mv),
                     prefer_local=prefer_local,
                     definitions_path=defs_list,
                     include_coords=False,
+                    sub_index=sub_idx,
                 )
             else:
                 raise
@@ -3905,12 +4406,7 @@ def _write_coalesced_chunk_items(
     defs_list: list[str] | None,
     probe_bytes: int,
 ) -> int:
-    expected_len = int(cr["end_inclusive"]) - int(cr["start"]) + 1
-    if len(buf) < expected_len:
-        raise OSError(
-            f"short HTTP Range response for bytes={cr['start']}-{cr['end_inclusive']}: "
-            f"expected {expected_len}, got {len(buf)}"
-        )
+    _validate_coalesced_buffer_len(cr, buf)
     written = 0
     mv_buf = memoryview(buf)
     try:

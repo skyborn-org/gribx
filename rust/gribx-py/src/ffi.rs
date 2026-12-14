@@ -1,10 +1,100 @@
 //! Shared PyO3 FFI helpers: GIL detachment with scoped Rayon thread caps,
 //! dtype parsing, and zero-copy NumPy output array allocation.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use gribx_core::planner::{current_scoped_budget, ActiveResourceBudget, ScopedBudgetGuard};
 use gribx_core::{CompactDtype, OutputSlice};
 use numpy::{PyArray1, PyArray2, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
+use pyo3::intern;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
+
+static PY_CONTEXT_BUDGET_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static PY_BUDGET_VAR_CACHE: Mutex<Option<Py<PyAny>>> = Mutex::new(None);
+
+pub(crate) fn inc_py_budget_depth() {
+    PY_CONTEXT_BUDGET_DEPTH.fetch_add(1, Ordering::Release);
+}
+
+pub(crate) fn dec_py_budget_depth() {
+    let mut cur = PY_CONTEXT_BUDGET_DEPTH.load(Ordering::Acquire);
+    while cur > 0 {
+        match PY_CONTEXT_BUDGET_DEPTH.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+fn dict_opt_extract<'py, T>(d: &Bound<'py, PyDict>, key: &str) -> Option<T>
+where
+    for<'a> T: FromPyObject<'a, 'py>,
+{
+    let val = d.get_item(key).ok()??;
+    if val.is_none() {
+        return None;
+    }
+    val.extract::<T>().ok()
+}
+
+/// Read the active Python `contextvars` resource budget if any Python budget scope is live.
+///
+/// Zero-overhead (`1` atomic load) when no `resource_budget` context is active.
+#[inline]
+pub(crate) fn read_py_context_budget(py: Python<'_>) -> Option<ActiveResourceBudget> {
+    if PY_CONTEXT_BUDGET_DEPTH.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    read_py_context_budget_slow(py)
+}
+
+#[cold]
+#[inline(never)]
+fn read_py_context_budget_slow(py: Python<'_>) -> Option<ActiveResourceBudget> {
+    let var_obj = {
+        let guard = PY_BUDGET_VAR_CACHE.lock().ok()?;
+        guard.as_ref().map(|obj| obj.clone_ref(py))
+    };
+    let var_obj = match var_obj {
+        Some(obj) => obj,
+        None => {
+            let fetched = PyModule::import(py, "gribx.planner")
+                .ok()?
+                .getattr("_PY_BUDGET_VAR")
+                .ok()?
+                .unbind();
+            if let Ok(mut guard) = PY_BUDGET_VAR_CACHE.lock() {
+                if guard.is_none() {
+                    *guard = Some(fetched.clone_ref(py));
+                }
+            }
+            fetched
+        }
+    };
+    let val = var_obj.bind(py).call_method0(intern!(py, "get")).ok()?;
+    if val.is_none() {
+        return None;
+    }
+    let d = val.cast::<PyDict>().ok()?;
+    Some(ActiveResourceBudget {
+        max_mem_bytes: dict_opt_extract(d, "max_mem_bytes"),
+        num_workers: dict_opt_extract(d, "num_workers"),
+        max_threads: dict_opt_extract(d, "max_threads"),
+        wavefront_bytes: dict_opt_extract(d, "wavefront_bytes"),
+        shared_mmap_bytes: dict_opt_extract(d, "shared_mmap_bytes").unwrap_or(0),
+        extra_private_bytes: dict_opt_extract(d, "extra_private_bytes").unwrap_or(0),
+        low_ram_ceiling_bytes: dict_opt_extract(d, "low_ram_ceiling_bytes"),
+        max_wavefront_bytes: dict_opt_extract(d, "max_wavefront_bytes"),
+    })
+}
 
 pub(crate) struct SendMutPtr<T>(pub(crate) *mut T);
 
@@ -26,6 +116,13 @@ fn detach_dyn(py: Python<'_>, scoped: bool, f: &mut (dyn FnMut() + Send)) {
 
 #[inline]
 fn detach_impl<R: Send>(py: Python<'_>, scoped: bool, f: impl FnOnce() -> R + Send) -> R {
+    let _py_budget_guard = read_py_context_budget(py).and_then(|b| {
+        if current_scoped_budget().as_ref() == Some(&b) {
+            None
+        } else {
+            Some(ScopedBudgetGuard::push(b))
+        }
+    });
     let mut f = Some(f);
     let mut out: Option<R> = None;
     let mut run = || {

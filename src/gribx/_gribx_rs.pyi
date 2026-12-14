@@ -704,13 +704,17 @@ def write_grib_from_template_file(
     compression_level: int | None = None,
     progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
 ) -> int | tuple[int, list[JumpInfo]]: ...
-def probe_prefix_needed_bytes(prefix_bytes: bytes | bytearray | memoryview) -> int | None: ...
+def probe_prefix_needed_bytes(
+    prefix_bytes: bytes | bytearray | memoryview,
+    sub_index: int = 0,
+) -> int | None: ...
 def inspect_grib_prefix(
     prefix_bytes: bytes | bytearray | memoryview,
     prefer_local: bool = False,
     definitions_path: list[str] | None = None,
     include_coords: bool = True,
     has_jump_info: bool = False,
+    sub_index: int = 0,
 ) -> dict[str, Any]: ...
 def plan_prefix_byte_ranges(
     prefix_bytes: bytes | bytearray | memoryview,
@@ -719,6 +723,7 @@ def plan_prefix_byte_ranges(
     jump_info: JumpInfo | str | dict[str, Any] | None = None,
     max_gap_bytes: int = 65536,
     max_chunk_bytes: int = 8388608,
+    sub_index: int = 0,
 ) -> list[dict[str, Any]] | None: ...
 def decode_sliced_payload(
     prefix_bytes: bytes | bytearray | memoryview,
@@ -728,6 +733,7 @@ def decode_sliced_payload(
     missing_value: float = float("nan"),
     apply_alternative_row_scan: bool = False,
     jump_info: JumpInfo | str | dict[str, Any] | None = None,
+    sub_index: int = 0,
 ) -> NDArray[np.float32] | NDArray[np.float64]: ...
 def jump_decode_file(
     path: str,
@@ -914,6 +920,8 @@ def _push_resource_budget(
     max_wavefront_bytes: int | None = None,
 ) -> int: ...
 def _pop_resource_budget(token: int | None = None) -> None: ...
+def _inc_py_budget_depth() -> None: ...
+def _dec_py_budget_depth() -> None: ...
 def _current_resource_budget() -> dict[str, Any] | None: ...
 def acquire_host_lease(
     bytes_reserved: int,
