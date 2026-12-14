@@ -639,12 +639,12 @@ def open_datasets(
         bk["filter_by_keys"] = base_fbk
     cache_index = bk.get("cache_index", True)
 
-    grib_index = hypercube.open_grib_index(
+    grib_index, is_partial_filtered = hypercube._open_grib_index_with_status(
         path,
         read_keys=read_keys,
         errors=errors,
         prefer_local=prefer_local,
-        definitions_path=definitions_path,
+        definitions_path=hypercube.defs_list_or_none(definitions_path),
         cache_index=cache_index,
         filter_by_keys=base_fbk or None,
     )
@@ -654,6 +654,7 @@ def open_datasets(
         errors=errors,
         prefer_local=prefer_local,
         definitions_path=definitions_path,
+        filter_by_keys=base_fbk if is_partial_filtered else None,
     )
     index_keys = [
         k

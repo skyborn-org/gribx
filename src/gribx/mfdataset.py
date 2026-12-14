@@ -29,6 +29,19 @@ sys.dont_write_bytecode = True
 _GEO_DIMS = frozenset({"latitude", "longitude", "y", "x", "values", "points"})
 
 
+def _is_identity_lazily_indexed(arr: xr.core.indexing.LazilyIndexedArray) -> bool:
+    key = getattr(arr, "key", None)
+    if not isinstance(key, xr.core.indexing.BasicIndexer):
+        return False
+    inner = arr.array
+    if len(key.tuple) != len(inner.shape):
+        return False
+    return all(
+        isinstance(k, slice) and k.indices(size) == (0, size, 1)
+        for k, size in zip(key.tuple, inner.shape)
+    )
+
+
 def _unwrap_gribx_ondisk_array(data: Any) -> GribxOnDiskArray | None:
     cur = data
     for _ in range(6):
@@ -36,45 +49,72 @@ def _unwrap_gribx_ondisk_array(data: Any) -> GribxOnDiskArray | None:
             return cur
         if isinstance(cur, GribxBackendArray):
             return cur.array
-        nxt = getattr(cur, "array", None)
-        if nxt is None or nxt is cur:
-            break
-        cur = nxt
+        if isinstance(cur, xr.core.indexing.LazilyIndexedArray):
+            if not _is_identity_lazily_indexed(cur):
+                return None
+            cur = cur.array
+            continue
+        return None
     return None
 
 
 class GribxMultiFileArray(BackendArray):
     """Lazy multi-file array delegating slices across per-file ``GribxOnDiskArray``s (preserving GribJump)."""
 
-    def __init__(self, arrays: Sequence[GribxOnDiskArray], concat_axis: int) -> None:
+    def __init__(
+        self,
+        arrays: Sequence[GribxOnDiskArray],
+        concat_axis: int,
+        *,
+        new_axis: bool = False,
+    ) -> None:
         self.arrays = list(arrays)
         self.concat_axis = concat_axis
+        self.new_axis = bool(new_axis)
         self.dtype = self.arrays[0].dtype
-        offsets: list[int] = []
-        total = 0
-        for arr in self.arrays:
-            offsets.append(total)
-            total += arr.shape[concat_axis]
-        self._offsets = offsets
-        base_shape = list(self.arrays[0].shape)
-        base_shape[concat_axis] = total
-        self.shape = tuple(base_shape)
+        if self.new_axis:
+            if concat_axis != 0:
+                raise ValueError("new_axis=True only supports concat_axis=0")
+            self._offsets = list(range(len(self.arrays)))
+            self.shape = (len(self.arrays),) + self.arrays[0].shape
+        else:
+            offsets: list[int] = []
+            total = 0
+            for arr in self.arrays:
+                offsets.append(total)
+                total += arr.shape[concat_axis]
+            self._offsets = offsets
+            base_shape = list(self.arrays[0].shape)
+            base_shape[concat_axis] = total
+            self.shape = tuple(base_shape)
 
     def __getstate__(
         self,
-    ) -> tuple[list[GribxOnDiskArray], int, str, list[int], tuple[int, ...]]:
-        return (self.arrays, self.concat_axis, self.dtype.str, self._offsets, self.shape)
+    ) -> tuple[list[GribxOnDiskArray], int, str, list[int], tuple[int, ...], bool]:
+        return (
+            self.arrays,
+            self.concat_axis,
+            self.dtype.str,
+            self._offsets,
+            self.shape,
+            self.new_axis,
+        )
 
     def __setstate__(
         self,
-        state: tuple[list[GribxOnDiskArray], int, str, list[int], tuple[int, ...]],
+        state: tuple[Any, ...],
     ) -> None:
-        arrays, concat_axis, dtype_str, offsets, shape = state
+        if len(state) == 5:
+            arrays, concat_axis, dtype_str, offsets, shape = state
+            new_axis = False
+        else:
+            arrays, concat_axis, dtype_str, offsets, shape, new_axis = state
         self.arrays = arrays
         self.concat_axis = concat_axis
         self.dtype = np.dtype(dtype_str)
         self._offsets = offsets
         self.shape = shape
+        self.new_axis = bool(new_axis)
 
     def __getitem__(self, key: xr.core.indexing.ExplicitIndexer) -> np.ndarray:
         return xr.core.indexing.explicit_indexing_adapter(
@@ -85,6 +125,24 @@ class GribxMultiFileArray(BackendArray):
         )
 
     def _getitem(self, key: tuple[Any, ...]) -> np.ndarray:
+        if self.new_axis:
+            ckey = key[0]
+            rest = key[1:]
+            total_n = len(self.arrays)
+            if isinstance(ckey, (int, np.integer)):
+                idx = int(ckey)
+                if idx < 0:
+                    idx += total_n
+                if idx < 0 or idx >= total_n:
+                    raise IndexError(f"index {ckey} is out of bounds for axis with size {total_n}")
+                return self.arrays[idx][rest]
+            assert isinstance(ckey, slice)
+            indices = range(*ckey.indices(total_n))
+            if len(indices) == 0:
+                probe = self.arrays[0][rest]
+                return np.empty((0,) + probe.shape, dtype=self.dtype)
+            return np.stack([self.arrays[i][rest] for i in indices], axis=0)
+
         ax = self.concat_axis
         ckey = key[ax]
         prefix = key[:ax]
@@ -324,35 +382,30 @@ def _combine_lazy_mfdataset(
 
     for vname in var_names:
         ref_var = ordered[0]._variables[vname]
-        if cdim not in ref_var.dims:
-            enc = dict(ref_var.encoding)
-            ondisk = _unwrap_gribx_ondisk_array(ref_var._data)
-            if ondisk is not None:
-                enc["preferred_chunks"] = compute_preferred_chunks(
-                    ref_var.dims, ref_var.shape, ondisk.geo_ndim
-                )
-            combined[vname] = xr.Variable(
-                ref_var.dims,
-                ref_var._data,
-                dict(ref_var.attrs),
-                enc,
-            )
-            continue
-        concat_axis = ref_var.dims.index(cdim)
         sub_arrays: list[GribxOnDiskArray] = []
         for ds in ordered:
             arr = _unwrap_gribx_ondisk_array(ds._variables[vname]._data)
             assert arr is not None
             sub_arrays.append(arr)
-        mf_arr = GribxMultiFileArray(sub_arrays, concat_axis)
+        if cdim not in ref_var.dims:
+            if int(combined.sizes.get(cdim, -1)) != len(ordered) or any(
+                cdim in ds._variables[vname].dims for ds in ordered
+            ):
+                return None
+            mf_arr = GribxMultiFileArray(sub_arrays, 0, new_axis=True)
+            out_dims: tuple[Hashable, ...] = (cdim,) + ref_var.dims
+        else:
+            concat_axis = ref_var.dims.index(cdim)
+            mf_arr = GribxMultiFileArray(sub_arrays, concat_axis)
+            out_dims = ref_var.dims
         lazy_data = xr.core.indexing.LazilyIndexedArray(mf_arr)
         enc = dict(ref_var.encoding)
         enc["original_shape"] = mf_arr.shape
         enc["preferred_chunks"] = compute_preferred_chunks(
-            ref_var.dims, mf_arr.shape, sub_arrays[0].geo_ndim
+            out_dims, mf_arr.shape, sub_arrays[0].geo_ndim
         )
         combined[vname] = xr.Variable(
-            ref_var.dims,
+            out_dims,
             lazy_data,
             dict(ref_var.attrs),
             enc,
