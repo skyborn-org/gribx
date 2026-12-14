@@ -369,7 +369,7 @@ impl ByteRangeSource for ChunkedRangeSource {
     }
 }
 
-/// Callback-backed remote byte-range adapter with automatic [`coalesce_byte_ranges`] merging.
+/// Callback-backed remote byte-range adapter with automatic [`try_coalesce_byte_ranges`] merging.
 pub struct RemoteRangeSource<F> {
     fetcher: F,
     total_len: Option<u64>,
