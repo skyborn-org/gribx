@@ -3,7 +3,8 @@
 use crate::bitstream::{codes_pow10, codes_pow2};
 use crate::decode::{build_ccsds_jump_info_from_capture, JumpInfo};
 use crate::encode::common::{
-    compute_scale_params, quantize_nonneg_u32, scan_slice, InputFloat, ScaleParams,
+    align_bits_acc, compute_scale_params, quantize_nonneg_u32, scan_slice, write_bits_acc,
+    InputFloat, ScaleParams,
 };
 use crate::encode::packing::{encode_signed2, InputValues};
 use crate::error::EncodeError;
@@ -51,46 +52,22 @@ impl<'a> AecBitWriter<'a> {
 
     #[inline]
     fn write_bits(&mut self, value: u64, nbits: u8) {
-        if nbits == 0 {
-            return;
-        }
-        if nbits > 56 {
-            let hi = nbits - 32;
-            self.write_bits(value >> 32, hi);
-            self.write_bits(value, 32);
-            return;
-        }
-        while self.bits_in_acc >= 8 {
-            self.bits_in_acc -= 8;
-            self.buf.push((self.acc >> self.bits_in_acc) as u8);
-        }
-        let mask = (1u64 << nbits) - 1;
-        self.acc = (self.acc << nbits) | (value & mask);
-        self.bits_in_acc += nbits;
+        write_bits_acc(self.buf, &mut self.acc, &mut self.bits_in_acc, value, nbits);
     }
 
     /// Write `zeros` zero bits followed by a single `1` terminating bit.
     #[inline]
     fn write_unary(&mut self, mut zeros: u32) {
-        while zeros >= 56 {
-            self.write_bits(0, 56);
-            zeros -= 56;
+        while zeros >= 32 {
+            self.write_bits(0, 32);
+            zeros -= 32;
         }
         self.write_bits(1, (zeros + 1) as u8);
     }
 
     #[inline]
     fn align_to_byte(&mut self) {
-        while self.bits_in_acc >= 8 {
-            self.bits_in_acc -= 8;
-            self.buf.push((self.acc >> self.bits_in_acc) as u8);
-        }
-        if self.bits_in_acc > 0 {
-            let pad = 8 - self.bits_in_acc;
-            self.buf.push(((self.acc << pad) & 0xff) as u8);
-            self.acc = 0;
-            self.bits_in_acc = 0;
-        }
+        align_bits_acc(self.buf, &mut self.acc, &mut self.bits_in_acc);
     }
 }
 
@@ -103,52 +80,50 @@ fn sign_extend(raw: u32, bits: u8) -> i64 {
     (((raw << shift) as i32) >> shift) as i64
 }
 
-/// Forward CCSDS 121.0-B-3 first-order prediction + Rice mapping (exact inverse of
-/// `rust-aec`'s `inverse_preprocess_step`).
-#[inline]
-fn preprocess_step(x_prev: i64, x_curr: i64, bits_per_sample: u8, signed: bool) -> u32 {
+/// Forward CCSDS 121.0-B-3 first-order prediction + Rice mapping (signed variant).
+#[inline(always)]
+fn preprocess_signed_step(x_prev: i64, x_curr: i64, signed_min: i64, signed_max: i64) -> u32 {
     let delta = x_curr - x_prev;
     let abs_delta = delta.unsigned_abs();
+    let theta = if x_prev < 0 {
+        (x_prev - signed_min) as u64
+    } else {
+        (signed_max - x_prev) as u64
+    };
+    if abs_delta <= theta {
+        if delta >= 0 {
+            (abs_delta << 1) as u32
+        } else {
+            ((abs_delta << 1) - 1) as u32
+        }
+    } else if x_prev < 0 {
+        (x_curr - signed_min) as u32
+    } else {
+        (signed_max - x_curr) as u32
+    }
+}
 
-    if signed {
-        let signed_max: i64 = (1i64 << (bits_per_sample - 1)) - 1;
-        let signed_min: i64 = -signed_max - 1;
-        let theta = if x_prev < 0 {
-            (x_prev - signed_min) as u64
+/// Forward CCSDS 121.0-B-3 first-order prediction + Rice mapping (unsigned variant).
+#[inline(always)]
+fn preprocess_unsigned_step(x_prev: i64, x_curr: i64, unsigned_max: u64, med: u64) -> u32 {
+    let delta = x_curr - x_prev;
+    let abs_delta = delta.unsigned_abs();
+    let x_prev_u = x_prev as u64;
+    let x_curr_u = x_curr as u64;
+    let mask: u64 = if (x_prev_u & med) != 0 {
+        unsigned_max
+    } else {
+        0
+    };
+    let theta = mask ^ x_prev_u;
+    if abs_delta <= theta {
+        if delta >= 0 {
+            (abs_delta << 1) as u32
         } else {
-            (signed_max - x_prev) as u64
-        };
-        if abs_delta <= theta {
-            if delta >= 0 {
-                (abs_delta << 1) as u32
-            } else {
-                ((abs_delta << 1) - 1) as u32
-            }
-        } else if x_prev < 0 {
-            (x_curr - signed_min) as u32
-        } else {
-            (signed_max - x_curr) as u32
+            ((abs_delta << 1) - 1) as u32
         }
     } else {
-        let unsigned_max: u64 = (1u64 << bits_per_sample) - 1;
-        let x_prev_u = x_prev as u64;
-        let x_curr_u = x_curr as u64;
-        let med: u64 = (unsigned_max >> 1) + 1;
-        let mask: u64 = if (x_prev_u & med) != 0 {
-            unsigned_max
-        } else {
-            0
-        };
-        let theta = mask ^ x_prev_u;
-        if abs_delta <= theta {
-            if delta >= 0 {
-                (abs_delta << 1) as u32
-            } else {
-                ((abs_delta << 1) - 1) as u32
-            }
-        } else {
-            (mask ^ x_curr_u) as u32
-        }
+        (mask ^ x_curr_u) as u32
     }
 }
 
@@ -196,11 +171,38 @@ fn second_extension_bit_cost(
     Some(bits)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockChoice {
     SecondExtension,
     RiceSplit { k: u8 },
     Uncompressed,
+}
+
+#[inline]
+fn rice_cost(coded: &[u32], base_bits: u64, k: u8) -> u64 {
+    let k_u32 = k as u32;
+    let mut q_sum = 0u64;
+    for &d in coded {
+        q_sum += (d >> k_u32) as u64;
+    }
+    base_bits + (coded.len() as u64) * ((k as u64) + 1) + q_sum
+}
+
+#[inline]
+fn rice_cost_pair(coded: &[u32], base_bits: u64, k: u8) -> (u64, u64) {
+    let k0 = k as u32;
+    let k1 = k0 + 1;
+    let mut q0 = 0u64;
+    let mut q1 = 0u64;
+    for &d in coded {
+        q0 += (d >> k0) as u64;
+        q1 += (d >> k1) as u64;
+    }
+    let n = coded.len() as u64;
+    (
+        base_bits + n * ((k as u64) + 1) + q0,
+        base_bits + n * ((k as u64) + 2) + q1,
+    )
 }
 
 fn select_block_choice(
@@ -210,39 +212,114 @@ fn select_block_choice(
     max_id: u32,
     bps: u8,
 ) -> BlockChoice {
-    let ref_bits = if at_rsi_start { bps as usize } else { 0 };
+    let ref_bits = if at_rsi_start { bps as u64 } else { 0 };
     let n = coded.len();
+    let base_bits = (id_len as u64) + ref_bits;
 
     let mut best_choice = BlockChoice::Uncompressed;
-    let mut best_bits = (id_len as usize) + ref_bits + n * (bps as usize);
+    let mut best_bits = base_bits + (n as u64) * (bps as u64);
 
     // Second Extension (id = 0, selector = 1)
-    let se_prefix = (id_len as usize) + 1 + ref_bits;
+    let se_prefix = (base_bits as usize) + 1;
     if let Some(se_bits) = second_extension_bit_cost(coded, at_rsi_start, se_prefix) {
-        if se_bits < best_bits {
-            best_bits = se_bits;
+        let se_bits_u64 = se_bits as u64;
+        if se_bits_u64 < best_bits {
+            best_bits = se_bits_u64;
             best_choice = BlockChoice::SecondExtension;
         }
     }
 
     // Rice split k in 0..min(max_id - 1, bps)
     let max_k = (max_id - 1).min(bps as u32) as u8;
-    for k in 0..max_k {
-        let mut q_sum: usize = 0;
-        let k_u32 = k as u32;
-        for &d in coded {
-            q_sum = q_sum.saturating_add((d >> k_u32) as usize);
-            if (id_len as usize) + ref_bits + n * (k as usize + 1) + q_sum >= best_bits {
-                break;
-            }
+    if max_k == 0 || coded.is_empty() {
+        return best_choice;
+    }
+
+    let mut sum_d = 0u64;
+    let mut or_d = 0u32;
+    for &d in coded {
+        sum_d += d as u64;
+        or_d |= d;
+    }
+
+    let cost0 = base_bits + (n as u64) + sum_d;
+    if or_d == 0 {
+        if cost0 < best_bits {
+            best_choice = BlockChoice::RiceSplit { k: 0 };
         }
-        let cost = (id_len as usize) + ref_bits + n * (k as usize + 1) + q_sum;
-        if cost < best_bits {
-            best_bits = cost;
-            best_choice = BlockChoice::RiceSplit { k };
+        return best_choice;
+    }
+
+    let k_bound = (32 - or_d.leading_zeros()) as u8;
+    let mut hi = max_k.min(k_bound.max(1)) - 1;
+    if hi == 0 {
+        if cost0 < best_bits {
+            best_choice = BlockChoice::RiceSplit { k: 0 };
+        }
+        return best_choice;
+    }
+
+    // Discrete convexity search on [0..=hi], breaking ties in favor of the smallest k.
+    let avg_scaled = ((sum_d as f64) * std::f64::consts::LN_2) / (n as f64);
+    let k_est = if avg_scaled <= 1.0 {
+        0u8
+    } else {
+        (avg_scaled.log2().round() as usize).min(hi as usize) as u8
+    };
+
+    let mut lo = 0u8;
+    if k_est == 0 {
+        let c1 = rice_cost(coded, base_bits, 1);
+        if cost0 <= c1 {
+            if cost0 < best_bits {
+                best_choice = BlockChoice::RiceSplit { k: 0 };
+            }
+            return best_choice;
+        }
+        lo = 1;
+    } else if k_est == hi {
+        let (c_prev, c_hi) = rice_cost_pair(coded, base_bits, hi - 1);
+        if c_hi < c_prev {
+            if c_hi < best_bits {
+                best_choice = BlockChoice::RiceSplit { k: hi };
+            }
+            return best_choice;
+        }
+        hi -= 1;
+    } else {
+        let (c_k, c_next) = rice_cost_pair(coded, base_bits, k_est);
+        if c_k > c_next {
+            lo = k_est + 1;
+        } else {
+            let c_prev = rice_cost(coded, base_bits, k_est - 1);
+            if c_k < c_prev {
+                if c_k < best_bits {
+                    best_choice = BlockChoice::RiceSplit { k: k_est };
+                }
+                return best_choice;
+            }
+            hi = k_est - 1;
         }
     }
 
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (cm, cm1) = rice_cost_pair(coded, base_bits, mid);
+        if cm > cm1 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    let best_k_cost = if lo == 0 {
+        cost0
+    } else {
+        rice_cost(coded, base_bits, lo)
+    };
+    if best_k_cost < best_bits {
+        best_choice = BlockChoice::RiceSplit { k: lo };
+    }
     best_choice
 }
 
@@ -354,6 +431,10 @@ struct StreamingAecEncoder<'a> {
     pad_rsi: bool,
     id_len: u8,
     max_id: u32,
+    signed_max: i64,
+    signed_min: i64,
+    unsigned_max: u64,
+    med: u64,
     x_prev: i64,
     block_in_rsi: usize,
     zero_run: Option<ZeroRunState>,
@@ -396,6 +477,10 @@ impl<'a> StreamingAecEncoder<'a> {
         let pad_rsi = (flags & CCSDS_FLAG_PAD_RSI) != 0;
         let id_len = aec_id_len(bits_per_sample, flags);
         let max_id = (1u32 << id_len) - 1;
+        let signed_max: i64 = (1i64 << (bits_per_sample - 1)) - 1;
+        let signed_min: i64 = -signed_max - 1;
+        let unsigned_max: u64 = (1u64 << bits_per_sample) - 1;
+        let med: u64 = (unsigned_max >> 1) + 1;
         Self {
             writer: AecBitWriter::new(out),
             bps: bits_per_sample,
@@ -406,6 +491,10 @@ impl<'a> StreamingAecEncoder<'a> {
             pad_rsi,
             id_len,
             max_id,
+            signed_max,
+            signed_min,
+            unsigned_max,
+            med,
             x_prev: 0,
             block_in_rsi: 0,
             zero_run: None,
@@ -458,6 +547,34 @@ impl<'a> StreamingAecEncoder<'a> {
         }
     }
 
+    #[inline(always)]
+    fn preprocess_slice(&mut self, src: &[u32], mut xp: i64) -> (i64, bool) {
+        let mut acc_or = 0u32;
+        if self.signed {
+            let signed_min = self.signed_min;
+            let signed_max = self.signed_max;
+            let bps = self.bps;
+            for (dst, &s) in self.coded_buf[..src.len()].iter_mut().zip(src) {
+                let xc = sign_extend(s, bps);
+                let d = preprocess_signed_step(xp, xc, signed_min, signed_max);
+                *dst = d;
+                acc_or |= d;
+                xp = xc;
+            }
+        } else {
+            let unsigned_max = self.unsigned_max;
+            let med = self.med;
+            for (dst, &s) in self.coded_buf[..src.len()].iter_mut().zip(src) {
+                let xc = s as i64;
+                let d = preprocess_unsigned_step(xp, xc, unsigned_max, med);
+                *dst = d;
+                acc_or |= d;
+                xp = xc;
+            }
+        }
+        (xp, acc_or == 0)
+    }
+
     /// Encode one block of `chunk.len()` (`1..=bs`) quantized samples on the stack.
     #[inline]
     fn push_block(&mut self, chunk: &[u32]) {
@@ -471,50 +588,28 @@ impl<'a> StreamingAecEncoder<'a> {
         let at_rsi_start = self.preprocess && (cur_block_in_rsi % self.rsi_usize) == 0;
         let target_coded = if at_rsi_start { self.bs - 1 } else { self.bs };
 
-        let mut all_zero = true;
-        let ref_sample = if at_rsi_start {
+        let (all_zero, ref_sample) = if at_rsi_start {
             let raw = chunk[0];
-            let mut xp = if self.signed {
+            let xp0 = if self.signed {
                 sign_extend(raw, self.bps)
             } else {
                 raw as i64
             };
             let n_tail = chunk.len() - 1;
-            for (dst, &s) in self.coded_buf[..n_tail].iter_mut().zip(&chunk[1..]) {
-                let xc = if self.signed {
-                    sign_extend(s, self.bps)
-                } else {
-                    s as i64
-                };
-                let d = preprocess_step(xp, xc, self.bps, self.signed);
-                *dst = d;
-                all_zero &= d == 0;
-                xp = xc;
-            }
+            let (xp, zero_ok) = self.preprocess_slice(&chunk[1..], xp0);
             self.x_prev = xp;
             if n_tail < target_coded {
                 self.coded_buf[n_tail..target_coded].fill(0);
             }
-            Some(raw)
+            (zero_ok, Some(raw))
         } else if self.preprocess {
-            let mut xp = self.x_prev;
             let n = chunk.len();
-            for (dst, &s) in self.coded_buf[..n].iter_mut().zip(chunk) {
-                let xc = if self.signed {
-                    sign_extend(s, self.bps)
-                } else {
-                    s as i64
-                };
-                let d = preprocess_step(xp, xc, self.bps, self.signed);
-                *dst = d;
-                all_zero &= d == 0;
-                xp = xc;
-            }
+            let (xp, zero_ok) = self.preprocess_slice(chunk, self.x_prev);
             self.x_prev = xp;
             if n < target_coded {
                 self.coded_buf[n..target_coded].fill(0);
             }
-            None
+            (zero_ok, None)
         } else {
             let n = chunk.len();
             let mut acc_or = 0u32;
@@ -522,11 +617,10 @@ impl<'a> StreamingAecEncoder<'a> {
                 *dst = s;
                 acc_or |= s;
             }
-            all_zero = acc_or == 0;
             if n < target_coded {
                 self.coded_buf[n..target_coded].fill(0);
             }
-            None
+            (acc_or == 0, None)
         };
 
         if all_zero {
@@ -1539,6 +1633,139 @@ mod tests {
             .unwrap();
             assert_eq!(&out[..60], &fvals[80..140], "flags=0x{flags:02x}");
             assert_eq!(&out[60..120], &fvals[180..240], "flags=0x{flags:02x}");
+        }
+    }
+
+    fn select_block_choice_bruteforce(
+        coded: &[u32],
+        at_rsi_start: bool,
+        id_len: u8,
+        max_id: u32,
+        bps: u8,
+    ) -> BlockChoice {
+        let ref_bits = if at_rsi_start { bps as usize } else { 0 };
+        let n = coded.len();
+
+        let mut best_choice = BlockChoice::Uncompressed;
+        let mut best_bits = (id_len as usize) + ref_bits + n * (bps as usize);
+
+        let se_prefix = (id_len as usize) + 1 + ref_bits;
+        if let Some(se_bits) = second_extension_bit_cost(coded, at_rsi_start, se_prefix) {
+            if se_bits < best_bits {
+                best_bits = se_bits;
+                best_choice = BlockChoice::SecondExtension;
+            }
+        }
+
+        let max_k = (max_id - 1).min(bps as u32) as u8;
+        for k in 0..max_k {
+            let mut q_sum: usize = 0;
+            let k_u32 = k as u32;
+            for &d in coded {
+                q_sum = q_sum.saturating_add((d >> k_u32) as usize);
+                if (id_len as usize) + ref_bits + n * (k as usize + 1) + q_sum >= best_bits {
+                    break;
+                }
+            }
+            let cost = (id_len as usize) + ref_bits + n * (k as usize + 1) + q_sum;
+            if cost < best_bits {
+                best_bits = cost;
+                best_choice = BlockChoice::RiceSplit { k };
+            }
+        }
+        best_choice
+    }
+
+    #[test]
+    fn select_block_choice_matches_bruteforce_across_6000_blocks() {
+        let mut state = 0xdead_beef_cafe_babe_u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let edge_cases: &[(u8, u8, bool, &[u32])] = &[
+            (1, 8, false, &[0, 0, 0, 0, 0, 0, 0, 0]),
+            (1, 8, false, &[1, 1, 1, 1, 1, 1, 1, 1]),
+            (8, 8, false, &[1, 1, 1, 1, 1, 1, 1, 1]),
+            (8, 8, false, &[3, 3, 3, 3, 3, 3, 3, 3]),
+            (
+                16,
+                16,
+                false,
+                &[0, 0, 0, 0, 0, 0, 0, 65535, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            (24, 16, true, &[1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0]),
+            (32, 8, false, &[u32::MAX; 8]),
+            (32, 8, false, &[1 << 31, 0, 1 << 31, 0, 0, 0, 0, 0]),
+        ];
+        for &(bps, bs, at_rsi, vals) in edge_cases {
+            for flags in [
+                DEFAULT_CCSDS_FLAGS,
+                DEFAULT_CCSDS_FLAGS | CCSDS_FLAG_RESTRICTED,
+            ] {
+                let id_len = aec_id_len(bps, flags);
+                let max_id = (1u32 << id_len) - 1;
+                let expected = select_block_choice_bruteforce(vals, at_rsi, id_len, max_id, bps);
+                let actual = select_block_choice(vals, at_rsi, id_len, max_id, bps);
+                assert_eq!(actual, expected, "edge bps={bps} bs={bs} at_rsi={at_rsi}");
+            }
+        }
+
+        let bps_list = [1u8, 2, 3, 4, 5, 8, 12, 16, 20, 24, 32];
+        let bs_list = [8usize, 16, 32, 64];
+        let mut buf = [0u32; 64];
+        for case_idx in 0..6000usize {
+            let bps = bps_list[case_idx % bps_list.len()];
+            let bs = bs_list[(case_idx / bps_list.len()) % bs_list.len()];
+            let at_rsi = (case_idx & 1) == 1;
+            let len = if at_rsi { bs - 1 } else { bs };
+            let flags = if case_idx % 5 == 0 {
+                DEFAULT_CCSDS_FLAGS | CCSDS_FLAG_RESTRICTED
+            } else {
+                DEFAULT_CCSDS_FLAGS
+            };
+            let id_len = aec_id_len(bps, flags);
+            let max_id = (1u32 << id_len) - 1;
+            let max_mask = if bps == 32 {
+                u32::MAX
+            } else {
+                (1u32 << bps) - 1
+            };
+
+            let mode = case_idx % 6;
+            let shift = (next_u64() as u32) % (bps as u32 + 1);
+            let sub_mask = if shift == 32 {
+                u32::MAX
+            } else {
+                ((1u32 << shift) - 1) & max_mask
+            };
+            for slot in &mut buf[..len] {
+                *slot = match mode {
+                    0 => (next_u64() as u32) & sub_mask,
+                    1 => ((next_u64() as u32) % 4) & max_mask, // triggers second extension & ties
+                    2 => max_mask,                             // all max
+                    3 => {
+                        if (next_u64() & 7) == 0 {
+                            max_mask
+                        } else {
+                            (next_u64() as u32) & 3 & max_mask
+                        }
+                    } // skewed outlier
+                    4 => ((next_u64() as u32) & 1) << (bps.saturating_sub(1)), // powers of 2
+                    _ => (next_u64() as u32) & max_mask,
+                };
+            }
+
+            let coded = &buf[..len];
+            let expected = select_block_choice_bruteforce(coded, at_rsi, id_len, max_id, bps);
+            let actual = select_block_choice(coded, at_rsi, id_len, max_id, bps);
+            assert_eq!(
+                actual, expected,
+                "case={case_idx} bps={bps} bs={bs} at_rsi={at_rsi} mode={mode}"
+            );
         }
     }
 }
