@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-14
+
+### Changed
+- **Cross-module Python & Rust deduplication (#79, #83)**: extracted shared GRIB query/index/source utilities (`src/gribx/_query_utils.py`, consolidated `remote.py` & `hypercube.py` helpers), unified pure-Rust encoder scanning/scaling/bitmap/grid helpers (`rust/gribx-core/src/encode/common.rs`) and RLE/reconstruct/fallback decode helpers, centralized PyO3 GIL-release/buffer shims in `rust/gribx-py/src/ffi.rs` (`OutputBuf` + `detach_dyn`), removed dead `#[allow(dead_code)]` code in `projections.rs`, and trimmed built-in CPD duplication across all 86 source files from `1.20%` (43 clones) to `0.00%` (`0` clones).
+- **Thread-budget enforcement & lean PyO3 boundary (#79, #83)**: removed redundant `rayon` from `rust/gribx-py/Cargo.toml`, moved multi-file/batch parallelism into `rust/gribx-core` (`open_and_resolve_files_parallel`, `open_catalog_sources_parallel`, `get_or_build_jump_plan`, `decode_ranges_batch`) guarded by `run_with_scoped_threads` and `#[cold] install_in_capped_pool`, and forbade unguarded `Python::detach` calls via `clippy.toml` (`-D clippy::disallowed_methods`).
+- **Architectural CI guardrails & faster verification (#79, #83)**: added `tools/check_ci_guardrails.py`, `tools/fast_verify.py`, and `tests/test_ci_guardrails.py`; enabled Ruff `TID251` banned-imports checks outside exempted lazy-load modules; and wired `cargo-nextest`, Python 3.10+3.12 `mypy`, wheel `py.typed`/`.pyi` verification, and `security.yml` lockfile checks into CI.
+- **Expanded downstream `upstream-watch` Track B monitoring (#80, #81)**: added multi-branch tracking (`watch_branches`, `branch_baselines`), cycle branch discovery (`branch_pattern`), `html_tarball` release checks (MPI-M CDO), dash-revision SemVer comparisons, and `Source-Drift Digest` reporting across `ecmwf-ifs/openifs` (`CY49R1`), `esmf-org/esmf`, `pangeo-data/xESMF`, `mpimet/cdo`, `TEOS-10/GSW-Python`, `TEOS-10/GSW-C`, and `xgcm/xgcm`, backed by `tests/test_upstream_watch.py`.
+
+### Performance
+- **Targeted size/speed tuning & zero core I/O regression (#79, #83)**: scoped `opt-level = "s"` to cold binding/table crates (`pyo3`, `numpy`, `gribx-defc`, `gribx-registry`) while keeping core encode/decode crates at `opt-level = 3` and full `strip = "symbols"`, preserving `<3 MiB` self-contained wheels (`2.98 MiB` Linux `cp312`) with zero `.symtab`/`.strtab` bloat and no core read/write throughput regression.
+
 ## [0.6.2] - 2026-12-08
 
 ### Added
@@ -165,7 +176,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - Initial pure-Rust GRIB1/GRIB2 decoder, compiled embedded ecCodes 2.50.0 registry, GRIB2 encoder (`to_grib`), `xarray` backend, and cross-platform wheels.
 
-[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/skyborn-org/gribx/compare/v0.6.2...v0.6.3
+[0.6.2]: https://github.com/skyborn-org/gribx/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/skyborn-org/gribx/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/skyborn-org/gribx/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/skyborn-org/gribx/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/skyborn-org/gribx/compare/v0.3.2...v0.4.0
