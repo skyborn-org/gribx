@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Hashable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ContextDecorator
 import contextvars
@@ -589,9 +590,54 @@ class _ResourceBudgetContext(AbstractContextManager[dict[str, Any]], ContextDeco
         self._lease_bytes = _opt_int(lease_bytes, name="lease_bytes", min_value=0)
         self._lease_label = lease_label
         self._lease_dir = lease_dir
-        self._stack: list[tuple[HostLease | None, contextvars.Token[dict[str, Any] | None], int | None, int | None]] = []
+        self._tls = threading.local()
+        self._async_lock = threading.Lock()
+        self._async_stacks: dict[
+            int, list[tuple[HostLease | None, contextvars.Token[dict[str, Any] | None], bool]]
+        ] = {}
 
-    def __enter__(self) -> dict[str, Any]:
+    def _recreate_cm(self) -> _ResourceBudgetContext:
+        return _ResourceBudgetContext(
+            budget=self._budget,
+            max_mem_bytes=self._max_mem_bytes,
+            num_workers=self._num_workers,
+            max_threads=self._max_threads,
+            wavefront_bytes=self._wavefront_bytes,
+            shared_mmap_bytes=self._shared_mmap_bytes,
+            extra_private_bytes=self._extra_private_bytes,
+            low_ram_ceiling_bytes=self._low_ram_ceiling_bytes,
+            max_wavefront_bytes=self._max_wavefront_bytes,
+            lease_bytes=self._lease_bytes,
+            lease_label=self._lease_label,
+            lease_dir=self._lease_dir,
+        )
+
+    def _get_sync_stack(
+        self,
+    ) -> list[
+        tuple[
+            HostLease | None,
+            contextvars.Token[dict[str, Any] | None],
+            int | None,
+            int | None,
+            bool,
+        ]
+    ]:
+        stack = getattr(self._tls, "stack", None)
+        if stack is None:
+            stack = []
+            self._tls.stack = stack
+        return stack
+
+    @staticmethod
+    def _async_task_key() -> int:
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        return id(task) if task is not None else threading.get_ident()
+
+    def _resolve_and_lease(self) -> tuple[dict[str, Any], HostLease | None]:
         resolved = _resolve_budget_fields(
             self._budget,
             max_mem_bytes=self._max_mem_bytes,
@@ -610,11 +656,19 @@ class _ResourceBudgetContext(AbstractContextManager[dict[str, Any]], ContextDeco
                 label=self._lease_label,
                 lease_dir=self._lease_dir,
             )
+        return resolved, lease
 
+    def __enter__(self) -> dict[str, Any]:
+        resolved, lease = self._resolve_and_lease()
         py_token = _PY_BUDGET_VAR.set(resolved)
         rs_token: int | None = None
         enter_tid: int | None = None
+        py_depth_inc = False
         try:
+            rs_inc = _get_rs_attr("_inc_py_budget_depth")
+            if rs_inc is not None:
+                rs_inc()
+                py_depth_inc = True
             rs_push = _get_rs_attr("_push_resource_budget")
             if rs_push is not None:
                 push_kwargs: dict[str, Any] = {
@@ -633,12 +687,16 @@ class _ResourceBudgetContext(AbstractContextManager[dict[str, Any]], ContextDeco
                 enter_tid = threading.get_ident()
                 _inc_thread_owned_depth()
         except BaseException:
+            if py_depth_inc:
+                rs_dec = _get_rs_attr("_dec_py_budget_depth")
+                if rs_dec is not None:
+                    rs_dec()
             _PY_BUDGET_VAR.reset(py_token)
             if lease is not None:
                 lease.release()
             raise
 
-        self._stack.append((lease, py_token, rs_token, enter_tid))
+        self._get_sync_stack().append((lease, py_token, rs_token, enter_tid, py_depth_inc))
         return dict(resolved)
 
     def __exit__(
@@ -648,9 +706,10 @@ class _ResourceBudgetContext(AbstractContextManager[dict[str, Any]], ContextDeco
         exc_tb: Any = None,
     ) -> Literal[False]:
         _ = (exc_type, exc_val, exc_tb)
-        if not self._stack:
+        stack = self._get_sync_stack()
+        if not stack:
             return False
-        lease, py_token, rs_token, enter_tid = self._stack.pop()
+        lease, py_token, rs_token, enter_tid, py_depth_inc = stack.pop()
         try:
             if rs_token is not None:
                 if enter_tid == threading.get_ident():
@@ -660,6 +719,10 @@ class _ResourceBudgetContext(AbstractContextManager[dict[str, Any]], ContextDeco
                     rs_pop(rs_token)
         finally:
             try:
+                if py_depth_inc:
+                    rs_dec = _get_rs_attr("_dec_py_budget_depth")
+                    if rs_dec is not None:
+                        rs_dec()
                 _PY_BUDGET_VAR.reset(py_token)
             finally:
                 if lease is not None:
@@ -667,7 +730,26 @@ class _ResourceBudgetContext(AbstractContextManager[dict[str, Any]], ContextDeco
         return False
 
     async def __aenter__(self) -> dict[str, Any]:
-        return self.__enter__()
+        # AsyncIO tasks share one OS thread across awaits: store only in contextvars,
+        # never pin Rust's thread-local SCOPED_BUDGET_STACK across await boundaries.
+        resolved, lease = self._resolve_and_lease()
+        py_token = _PY_BUDGET_VAR.set(resolved)
+        py_depth_inc = False
+        try:
+            rs_inc = _get_rs_attr("_inc_py_budget_depth")
+            if rs_inc is not None:
+                rs_inc()
+                py_depth_inc = True
+        except BaseException:
+            _PY_BUDGET_VAR.reset(py_token)
+            if lease is not None:
+                lease.release()
+            raise
+
+        key = self._async_task_key()
+        with self._async_lock:
+            self._async_stacks.setdefault(key, []).append((lease, py_token, py_depth_inc))
+        return dict(resolved)
 
     async def __aexit__(
         self,
@@ -675,7 +757,28 @@ class _ResourceBudgetContext(AbstractContextManager[dict[str, Any]], ContextDeco
         exc_val: Any = None,
         exc_tb: Any = None,
     ) -> Literal[False]:
-        return self.__exit__(exc_type, exc_val, exc_tb)
+        _ = (exc_type, exc_val, exc_tb)
+        key = self._async_task_key()
+        entry: tuple[HostLease | None, contextvars.Token[dict[str, Any] | None], bool] | None = None
+        with self._async_lock:
+            stack = self._async_stacks.get(key)
+            if stack:
+                entry = stack.pop()
+                if not stack:
+                    del self._async_stacks[key]
+        if entry is None:
+            return False
+        lease, py_token, py_depth_inc = entry
+        try:
+            if py_depth_inc:
+                rs_dec = _get_rs_attr("_dec_py_budget_depth")
+                if rs_dec is not None:
+                    rs_dec()
+            _PY_BUDGET_VAR.reset(py_token)
+        finally:
+            if lease is not None:
+                lease.release()
+        return False
 
 
 def resource_budget(
@@ -823,7 +926,7 @@ def _resolve_per_worker_chunk_budget(
     if explicit_total is not None:
         workers = eff_workers if eff_workers is not None else 1
         cap = max(1, explicit_total // workers)
-        if budget is not None and wavefront_cap is not None:
+        if wavefront_cap is not None:
             cap = min(cap, wavefront_cap)
         return max(1, cap), ultra_clamped
 

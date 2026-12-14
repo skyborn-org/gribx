@@ -400,8 +400,19 @@ fn _pop_resource_budget(token: Option<u64>) {
 }
 
 #[pyfunction]
+fn _inc_py_budget_depth() {
+    crate::ffi::inc_py_budget_depth();
+}
+
+#[pyfunction]
+fn _dec_py_budget_depth() {
+    crate::ffi::dec_py_budget_depth();
+}
+
+#[pyfunction]
 fn _current_resource_budget(py: Python<'_>) -> PyResult<Option<Bound<'_, PyDict>>> {
-    let Some(b) = rs_current_scoped_budget() else {
+    let budget = crate::ffi::read_py_context_budget(py).or_else(rs_current_scoped_budget);
+    let Some(b) = budget else {
         return Ok(None);
     };
     let d = PyDict::new(py);
@@ -521,6 +532,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(adjust_io_wavefront, m)?)?;
     m.add_function(wrap_pyfunction!(_push_resource_budget, m)?)?;
     m.add_function(wrap_pyfunction!(_pop_resource_budget, m)?)?;
+    m.add_function(wrap_pyfunction!(_inc_py_budget_depth, m)?)?;
+    m.add_function(wrap_pyfunction!(_dec_py_budget_depth, m)?)?;
     m.add_function(wrap_pyfunction!(_current_resource_budget, m)?)?;
     m.add_function(wrap_pyfunction!(acquire_host_lease, m)?)?;
     m.add_function(wrap_pyfunction!(active_host_leased_bytes, m)?)?;
