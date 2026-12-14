@@ -27,10 +27,12 @@ if TYPE_CHECKING:
 try:
     from ._gribx_rs import (
         _RustGribWriter,
+        probe_file_metadata as _probe_file_metadata,
         write_grib_from_template_file as _write_grib_from_template_file,
     )
 except ImportError:  # pragma: no cover
     _RustGribWriter = None  # type: ignore[assignment,misc]
+    _probe_file_metadata = None  # type: ignore[assignment]
     _write_grib_from_template_file = None  # type: ignore[assignment]
 
 
@@ -1009,6 +1011,30 @@ def _extract_time_coord(da: xr.DataArray) -> str | None:
         if name in da.dims or name in da.coords:
             return name
     return None
+
+
+def _match_entries_from_metas(
+    entries: Sequence[Mapping[str, Any]],
+    short_name: str | None,
+    cf_var_name: str | None,
+    param_id: int | None,
+) -> list[int]:
+    valid_pid = param_id if (param_id is not None and param_id > 0) else None
+    if short_name is None and cf_var_name is None and valid_pid is None:
+        return list(range(len(entries)))
+    out: list[int] = []
+    for i, e in enumerate(entries):
+        e_pid = e.get("paramId")
+        e_sn = str(e.get("shortName") or "")
+        e_cf = str(e.get("cfVarName") or "")
+        pid_match = valid_pid is not None and e_pid == valid_pid
+        sn_match = short_name is not None and (
+            e_sn == short_name or (bool(e_cf) and e_cf == short_name)
+        )
+        cf_match = cf_var_name is not None and (e_cf == cf_var_name or e_sn == cf_var_name)
+        if pid_match or sn_match or cf_match:
+            out.append(i)
+    return out
 
 
 def _resolve_template_match_keys(
@@ -2476,7 +2502,8 @@ class GribWriter:
 
         tpl_entry_indices: list[int] | None = None
         sub_indices: list[int] | None = None
-        match_spec: tuple[str, str | None, str | None, int | None, str | None, int | None, bool] | None = None
+        if n_fields == 0:
+            return 0
         if uses_tpl_file:
             if sub_index is not None:
                 if call_tpl_path is None and self._template_path is not None:
@@ -2487,15 +2514,49 @@ class GribWriter:
                 match_sn, match_cf, match_pid, fb_sn, fb_pid = _resolve_template_match_keys(
                     var_name, da, eff_gk
                 )
-                match_spec = (
-                    var_name,
-                    match_sn,
-                    match_cf,
-                    match_pid,
-                    fb_sn,
-                    fb_pid,
-                    bool(strict),
-                )
+                if call_tpl_path is None:
+                    matched = self._rs.match_template_entries(
+                        short_name=match_sn,
+                        cf_var_name=match_cf,
+                        param_id=match_pid,
+                    )
+                    if not matched and (fb_sn is not None or fb_pid is not None):
+                        matched = self._rs.match_template_entries(
+                            short_name=fb_sn,
+                            cf_var_name=None,
+                            param_id=fb_pid,
+                        )
+                else:
+                    if _probe_file_metadata is None:
+                        raise RuntimeError("gribx._gribx_rs extension is not built")
+                    tpl_entries = _probe_file_metadata(
+                        os.fspath(call_tpl_path),
+                        prefer_local=False,
+                        definitions_path=self._definitions_path,
+                    )
+                    if not tpl_entries:
+                        raise ValueError(
+                            f"template file {os.fspath(call_tpl_path)!r} contains no valid GRIB messages"
+                        )
+                    matched = _match_entries_from_metas(tpl_entries, match_sn, match_cf, match_pid)
+                    if not matched and (fb_sn is not None or fb_pid is not None):
+                        matched = _match_entries_from_metas(tpl_entries, fb_sn, None, fb_pid)
+                if not matched:
+                    raise ValueError(
+                        f"no template messages matched variable '{var_name}' "
+                        f"(shortName={match_sn!r}, paramId={match_pid!r})"
+                    )
+                if strict and len(matched) != n_fields:
+                    raise ValueError(
+                        f"strict=True: variable '{var_name}' has {n_fields} field(s), "
+                        f"but template has {len(matched)} matching message(s)"
+                    )
+                if not strict and n_fields > len(matched):
+                    raise ValueError(
+                        f"variable '{var_name}' has {n_fields} field(s), "
+                        f"exceeding the {len(matched)} matching message(s) in template"
+                    )
+                tpl_entry_indices = matched[:n_fields]
         elif call_tpl_bytes is not None or (template is None and self._template_bytes is not None):
             si = self._sub_index if sub_index is None else int(sub_index)
             sub_indices = [si] * n_fields
@@ -2526,7 +2587,7 @@ class GribWriter:
                     template_path=call_tpl_path,
                     sub_indices=(sub_indices[w_start:w_end] if sub_indices is not None else None),
                     tpl_entry_indices=(tpl_entry_indices[w_start:w_end] if tpl_entry_indices is not None else None),
-                    match_spec=match_spec,
+                    match_spec=None,
                     key_overrides=eff_ko,
                     bundle_submessages=bundle_submessages,
                 )

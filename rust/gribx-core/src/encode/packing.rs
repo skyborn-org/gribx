@@ -1711,53 +1711,93 @@ fn append_complex_wide_sections_5_6_7(
     let mut extras = [0i128; 2];
     let mut bias = 0i128;
     let mut octets_extra = 0u8;
+    let mut effective_order = effective_order;
+    let mut drt = drt;
     if effective_order == 1 {
-        extras[0] = sec_val[0];
+        let ex0 = sec_val[0];
         let mut min_diff = i128::MAX;
-        let mut prev = sec_val[0];
-        for v in sec_val.iter_mut().skip(1) {
-            let cur = *v;
+        let mut max_diff = i128::MIN;
+        let mut prev = ex0;
+        for &cur in sec_val.iter().skip(1) {
             let d = cur - prev;
-            *v = d;
             if d < min_diff {
                 min_diff = d;
             }
+            if d > max_diff {
+                max_diff = d;
+            }
             prev = cur;
         }
-        bias = min_diff;
-        for v in sec_val.iter_mut().skip(1) {
-            *v -= bias;
+        let max_extra = ex0.unsigned_abs();
+        let extra_bits = bits_needed_u128(max_extra).max(1);
+        let bias_bits = bits_needed_u128(min_diff.unsigned_abs()) + 1;
+        let needed_octets = extra_bits.max(bias_bits).div_ceil(8).max(1);
+        let max_shifted = max_diff - min_diff;
+        if needed_octets <= 8
+            && max_extra <= (u64::MAX as u128)
+            && max_shifted <= (u64::MAX as i128)
+        {
+            extras[0] = ex0;
+            bias = min_diff;
+            let mut prev = sec_val[0];
+            for v in sec_val.iter_mut().skip(1) {
+                let cur = *v;
+                *v = (cur - prev) - bias;
+                prev = cur;
+            }
+            sec_val[0] = sec_val[1];
+            octets_extra = needed_octets;
+        } else {
+            // Fall back to Template 5.2 when order-1 SPD bias or residuals exceed 64-bit GRIB2 bounds.
+            effective_order = 0;
+            drt = 2;
         }
-        sec_val[0] = sec_val[1];
-        let extra_bits = bits_needed_u128(extras[0].unsigned_abs()).max(1);
-        let bias_bits = bits_needed_u128(bias.unsigned_abs().saturating_add(1)) + 1;
-        octets_extra = extra_bits.max(bias_bits).div_ceil(8).clamp(1, 8);
     } else if effective_order == 2 {
-        extras[0] = sec_val[0];
-        extras[1] = sec_val[1];
+        let ex0 = sec_val[0];
+        let ex1 = sec_val[1];
         let mut min_diff = i128::MAX;
-        let mut pen = sec_val[0];
-        let mut last = sec_val[1];
-        for v in sec_val.iter_mut().skip(2) {
-            let cur = *v;
+        let mut max_diff = i128::MIN;
+        let mut pen = ex0;
+        let mut last = ex1;
+        for &cur in sec_val.iter().skip(2) {
             let d = cur - 2 * last + pen;
-            *v = d;
             if d < min_diff {
                 min_diff = d;
+            }
+            if d > max_diff {
+                max_diff = d;
             }
             pen = last;
             last = cur;
         }
-        bias = min_diff;
-        for v in sec_val.iter_mut().skip(2) {
-            *v -= bias;
-        }
-        sec_val[0] = sec_val[2];
-        sec_val[1] = sec_val[2];
-        let max_extra = extras[0].unsigned_abs().max(extras[1].unsigned_abs());
+        let max_extra = ex0.unsigned_abs().max(ex1.unsigned_abs());
         let extra_bits = bits_needed_u128(max_extra).max(1);
-        let bias_bits = bits_needed_u128(bias.unsigned_abs().saturating_add(1)) + 1;
-        octets_extra = extra_bits.max(bias_bits).div_ceil(8).clamp(1, 8);
+        let bias_bits = bits_needed_u128(min_diff.unsigned_abs()) + 1;
+        let needed_octets = extra_bits.max(bias_bits).div_ceil(8).max(1);
+        let max_shifted = max_diff - min_diff;
+        if needed_octets <= 8
+            && max_extra <= (u64::MAX as u128)
+            && max_shifted <= (u64::MAX as i128)
+        {
+            extras[0] = ex0;
+            extras[1] = ex1;
+            bias = min_diff;
+            let mut pen = sec_val[0];
+            let mut last = sec_val[1];
+            for v in sec_val.iter_mut().skip(2) {
+                let cur = *v;
+                *v = (cur - 2 * last + pen) - bias;
+                pen = last;
+                last = cur;
+            }
+            sec_val[0] = sec_val[2];
+            sec_val[1] = sec_val[2];
+            octets_extra = needed_octets;
+        } else {
+            // Fall back to Template 5.2 when order-2 SPD bias or residuals exceed 64-bit GRIB2 bounds.
+            effective_order = 0;
+            drt = 2;
+        }
     }
 
     // Group splitting with 64-bit dynamic range
@@ -2724,6 +2764,72 @@ sys.stdout.buffer.write(struct.pack(f'<{len(vals)}d', *vals))
                     assert!(out[i].is_nan());
                 } else {
                     assert!((out[i] - vals[i]).abs() < 1e-3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn complex_61_to_64_bit_oscillating_extrema_roundtrip() {
+        use crate::decode::{decode_submessage, DecodeOptions};
+        use crate::encode::{encode_grib2_message, Grib2EncodeSpec, GridSpec};
+        use crate::header::{extract_submessage_grid, scan_bytes};
+
+        let mut spec = Grib2EncodeSpec::default();
+        spec.grid = GridSpec::RegularLl {
+            ni: 4,
+            nj: 2,
+            lat_first: 20.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 30.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+
+        let osc_100 = vec![0.0, 100.0, 0.0, 100.0, 0.0, 100.0, 0.0, 100.0];
+        let osc_1 = vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+
+        for vals in [&osc_100, &osc_1] {
+            for bpv in [61u8, 62, 63, 64] {
+                for order in [0u8, 1, 2] {
+                    let msg = encode_grib2_message(
+                        InputValues::F64(vals),
+                        &spec,
+                        PackingSpec::Complex {
+                            bits_per_value: bpv,
+                            decimal_scale_factor: 0,
+                            spatial_diff_order: order,
+                        },
+                    )
+                    .unwrap();
+                    let subs = scan_bytes(&msg);
+                    assert_eq!(subs.len(), 1);
+                    let grid = extract_submessage_grid(&msg, &subs[0]);
+                    let mut out = vec![0.0_f64; vals.len()];
+                    let mut os = OutputSlice::F64(&mut out);
+                    decode_submessage(
+                        &msg,
+                        &subs[0],
+                        &grid,
+                        DecodeOptions {
+                            missing_value: f64::NAN,
+                            apply_alternative_row_scan: false,
+                        },
+                        &mut os,
+                    )
+                    .unwrap();
+                    for (i, (&orig, &got)) in vals.iter().zip(out.iter()).enumerate() {
+                        assert!(
+                            (got - orig).abs() <= 1e-12,
+                            "bpv={bpv} order={order} idx={i}: got={got} expected={orig}"
+                        );
+                    }
                 }
             }
         }
