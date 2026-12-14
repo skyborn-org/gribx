@@ -27,7 +27,7 @@ from . import (
     __version__,
 )
 from ._defs import defs_list_or_none
-from .filter import _compile_mars_matcher
+from .filter import _MARS_DATE_KEYS, _MARS_NUMERIC_KEYS, _compile_mars_matcher
 
 sys.dont_write_bytecode = True
 
@@ -1174,23 +1174,57 @@ class GribFieldIndex:
                 return True
             return isinstance(x, str) and "/" not in x
 
+        def _is_fast_compatible(col_idx: int, raw_key: str, target_vals: Sequence[Any]) -> bool:
+            base, _, cast = raw_key.partition(":")
+            if base in ("param", "levtype", "date", "levelist"):
+                return False
+            has_str = any(isinstance(x, str) for x in target_vals)
+            if has_str and (
+                base in _MARS_DATE_KEYS
+                or base in _MARS_NUMERIC_KEYS
+                or cast in ("int", "float")
+            ):
+                return False
+            if self.field_ids_index:
+                sample = next(
+                    (row[0][col_idx] for row in self.field_ids_index if row[0][col_idx] != "undef"),
+                    None,
+                )
+                if sample is not None:
+                    sample_is_num = isinstance(sample, (int, float)) and not isinstance(sample, bool)
+                    sample_is_str = isinstance(sample, str)
+                    if has_str and sample_is_num:
+                        return False
+                    if sample_is_str and any(
+                        isinstance(x, (int, float)) and not isinstance(x, bool)
+                        for x in target_vals
+                    ):
+                        return False
+            return True
+
         fast_single: list[tuple[int, Any]] = []
         fast_multi: list[tuple[int, frozenset[Any]]] = []
         can_fast = bool(merged_query)
         if can_fast:
             for k, v in merged_query.items():
-                base = k.partition(":")[0]
                 col = key_to_col.get(k)
-                if col is None or base in ("param", "levtype", "date", "levelist"):
+                if col is None:
                     can_fast = False
                     break
                 if _is_plain_scalar(v):
+                    if not _is_fast_compatible(col, k, (v,)):
+                        can_fast = False
+                        break
                     fast_single.append((col, v))
                 elif isinstance(v, (list, tuple, set)) and all(_is_plain_scalar(item) for item in v):
-                    if len(v) == 1:
-                        fast_single.append((col, next(iter(v))))
+                    items = list(v)
+                    if not items or not _is_fast_compatible(col, k, items):
+                        can_fast = False
+                        break
+                    if len(items) == 1:
+                        fast_single.append((col, items[0]))
                     else:
-                        fast_multi.append((col, frozenset(v)))
+                        fast_multi.append((col, frozenset(items)))
                 else:
                     can_fast = False
                     break
@@ -1950,15 +1984,23 @@ class GribxOnDiskArray:
                     if mids is not None:
                         matched_targets.append((out_idx, mids[0]))
         else:
-            header_item = [{ix: pos for pos, ix in enumerate(it)} for it in header_item_list]
+            header_pos_maps: list[dict[int, list[int]]] = []
+            for idx_seq in header_item_list:
+                pos_map: dict[int, list[int]] = {}
+                for pos, ix in enumerate(idx_seq):
+                    pos_map.setdefault(ix, []).append(pos)
+                header_pos_maps.append(pos_map)
             for header_indexes, message_ids in fidx.items():
-                try:
-                    array_field_indexes = tuple(
-                        it[ix] for it, ix in zip(header_item, header_indexes)
-                    )
-                except KeyError:
-                    continue
-                matched_targets.append((array_field_indexes, message_ids[0]))
+                pos_lists: list[list[int]] = []
+                for pos_map, ix in zip(header_pos_maps, header_indexes):
+                    positions = pos_map.get(ix)
+                    if positions is None:
+                        break
+                    pos_lists.append(positions)
+                else:
+                    msg_id = message_ids[0]
+                    for array_field_indexes in itertools.product(*pos_lists):
+                        matched_targets.append((array_field_indexes, msg_id))
 
         # Fast regional GribJump path when a strict subset of geographic points is requested.
         if matched_targets and len(matched_targets) == expected_fields:
@@ -2545,6 +2587,23 @@ def build_variable_components(
         if not values or (len(values) == 1 and values[0] == "undef"):
             log.debug("missing from GRIB stream: %r", coord_key)
             continue
+        if "undef" in values and len(values) > 1:
+            defined_vals = [v for v in values if v != "undef"]
+            split_fbks: list[dict[str, Any]] = [{coord_key: "undef", **fbk}]
+            if defined_vals:
+                split_fbks.append(
+                    {
+                        coord_key: (
+                            defined_vals[0] if len(defined_vals) == 1 else defined_vals
+                        ),
+                        **fbk,
+                    }
+                )
+            raise DatasetBuildError(
+                f"mixed defined and undefined values for coordinate key {coord_key!r}",
+                coord_key,
+                split_fbks,
+            )
         orig_name = coord_key.partition(":")[0]
         coord_name = orig_name
         if (
@@ -2745,7 +2804,7 @@ def build_dataset_attributes(
         attributes["institution"] = attributes["GRIB_centreDescription"]
     timestamp = datetime.datetime.now().isoformat().partition(".")[0][:16]
     attributes["history"] = (
-        f"{timestamp} GRIB to CDM+CF via gribx-{__version__} with {json.dumps(encoding)}"
+        f"{timestamp} GRIB to CDM+CF via gribx-{__version__} with {json.dumps(encoding, default=repr)}"
     )
     return attributes
 
@@ -2797,8 +2856,18 @@ def build_dataset_components(
         except DatasetBuildError as ex:
             key = ex.args[1]
             error_message = "multiple values for unique key, try re-open the file with one of:"
+            values = index[key]
+            if len(ex.args) >= 3 and "undef" in values and len(values) > 1:
+                defined_vals = [v for v in values if v != "undef"]
+                grouped_vals: list[Any] = ["undef"]
+                if defined_vals:
+                    grouped_vals.append(
+                        defined_vals[0] if len(defined_vals) == 1 else defined_vals
+                    )
+            else:
+                grouped_vals = list(values)
             fbks = []
-            for value in index[key]:
+            for value in grouped_vals:
                 fbk = {key: value}
                 fbk.update(filter_by_keys)
                 fbks.append(fbk)
@@ -2969,6 +3038,24 @@ def source_display_label(source: Any) -> str:
     return os.fspath(source)
 
 
+def _is_rust_open_filter_value(val: Any) -> bool:
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, (str, int, float)):
+        return True
+    if isinstance(val, (list, tuple)) and val:
+        return all(isinstance(item, (str, int, float)) and not isinstance(item, bool) for item in val)
+    return False
+
+
+def _rust_pushdown_filter_or_none(fbk: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not fbk:
+        return None
+    if all(_is_rust_open_filter_value(v) for v in fbk.values()):
+        return dict(fbk)
+    return None
+
+
 def _open_grib_index_with_status(
     path: Any,
     *,
@@ -2983,7 +3070,7 @@ def _open_grib_index_with_status(
     read_pv = "pv" in set(read_keys)
     defs_list = list(definitions_path) if definitions_path is not None else None
     skip_corrupted = errors != "raise"
-    fbk = dict(filter_by_keys) if filter_by_keys else None
+    fbk = _rust_pushdown_filter_or_none(filter_by_keys)
 
     if isinstance(path, (list, tuple)):
         path_str: str | None = None

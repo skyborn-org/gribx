@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::bitstream::{u16_be, u24_be, u32_be, u64_be};
 use crate::error::{DecodeError, HeaderError};
 use crate::header::{SectionSpan, SharedBytes, SubmessageRef};
-use crate::remote_index::{coalesce_byte_ranges, ByteSpan};
+use crate::remote_index::{try_coalesce_byte_ranges, ByteSpan};
 
 /// Default gap threshold (64 KiB) for coalescing remote/chunked byte-range reads.
 pub const DEFAULT_SOURCE_MAX_GAP_BYTES: u64 = 64 * 1024;
@@ -369,7 +369,7 @@ impl ByteRangeSource for ChunkedRangeSource {
     }
 }
 
-/// Callback-backed remote byte-range adapter with automatic [`coalesce_byte_ranges`] merging.
+/// Callback-backed remote byte-range adapter with automatic [`try_coalesce_byte_ranges`] merging.
 pub struct RemoteRangeSource<F> {
     fetcher: F,
     total_len: Option<u64>,
@@ -436,7 +436,8 @@ where
                 length: len as u64,
             })
             .collect();
-        let coalesced = coalesce_byte_ranges(&spans, self.max_gap_bytes, self.max_chunk_bytes);
+        let coalesced = try_coalesce_byte_ranges(&spans, self.max_gap_bytes, self.max_chunk_bytes)
+            .map_err(|e| DecodeError::InvalidData { msg: e.to_string() })?;
         let mut out = vec![Vec::new(); ranges.len()];
         for cr in coalesced {
             let need = usize::try_from(cr.byte_len()).map_err(|_| DecodeError::InvalidData {
@@ -450,7 +451,19 @@ where
                 });
             }
             for item in cr.items {
-                out[item.id] = chunk[item.rel_offset..item.rel_offset + item.length].to_vec();
+                let end = item.rel_offset.checked_add(item.length).ok_or_else(|| {
+                    DecodeError::InvalidData {
+                        msg: "coalesced slice bounds overflow".to_string(),
+                    }
+                })?;
+                let slice =
+                    chunk
+                        .get(item.rel_offset..end)
+                        .ok_or_else(|| DecodeError::Truncated {
+                            offset: chunk.len(),
+                            msg: "coalesced slice exceeds fetched range buffer",
+                        })?;
+                out[item.id] = slice.to_vec();
             }
         }
         Ok(out)
@@ -710,14 +723,29 @@ pub fn scan_headers_from_source<S: ByteRangeSource + ?Sized>(
                 } else {
                     raw_tlen
                 };
-                if actual_total < 40 || msg_start + actual_total > total_len {
+                if actual_total < 40
+                    || msg_start
+                        .checked_add(actual_total)
+                        .is_none_or(|end| end > total_len)
+                {
                     if skip_corrupted {
                         pos = msg_start + 4;
                         continue;
                     }
                     break;
                 }
-                let sec4_len = (msg_start + actual_total - 4).saturating_sub(cursor) as usize;
+                let msg_body_end = msg_start + actual_total - 4;
+                let Some(sec4_len) = msg_body_end
+                    .checked_sub(cursor)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .filter(|&v| v >= 4)
+                else {
+                    if skip_corrupted {
+                        pos = msg_start + 4;
+                        continue;
+                    }
+                    break;
+                };
                 let mut trail = [0u8; 4];
                 if source
                     .read_exact_at(msg_start + actual_total - 4, &mut trail)
@@ -766,7 +794,11 @@ pub fn scan_headers_from_source<S: ByteRangeSource + ?Sized>(
                 }
                 let discipline = s0_head[6];
                 let msg_len = u64_be(&s0_tail);
-                if msg_len < 20 || msg_start + msg_len > total_len {
+                if msg_len < 20
+                    || msg_start
+                        .checked_add(msg_len)
+                        .is_none_or(|end| end > total_len)
+                {
                     if skip_corrupted {
                         pos = msg_start + 4;
                         continue;
@@ -811,7 +843,7 @@ pub fn scan_headers_from_source<S: ByteRangeSource + ?Sized>(
                     }
                     let sec_len = u32_be(&sh[..4]) as u64;
                     let sec_num = sh[4];
-                    if sec_len < 5 || cursor + sec_len > msg_end {
+                    if sec_len < 5 || cursor.checked_add(sec_len).is_none_or(|end| end > msg_end) {
                         valid = false;
                         break;
                     }
@@ -1024,5 +1056,28 @@ mod tests {
         assert_eq!(subs[1].msg_len, m2.len());
         // Header-only scan reads far less than total message bytes
         assert!(counting.bytes_read() < (combined.len() / 3) as u64);
+    }
+
+    #[test]
+    fn untrusted_remote_ranges_and_overflow_headers_rejected_cleanly() {
+        let remote_src = RemoteRangeSource::new(|_, _| Ok(Vec::new()), Some(64));
+        assert!(remote_src.read_ranges(&[(u64::MAX, 10)]).is_err());
+
+        // GRIB2 with msg_start = 4 and msg_len = u64::MAX - 2 (wraps u64::MAX + 2 if unchecked).
+        let mut bad_g2 = vec![0u8; 64];
+        bad_g2[4..8].copy_from_slice(b"GRIB");
+        bad_g2[11] = 2;
+        bad_g2[12..20].copy_from_slice(&(u64::MAX - 2).to_be_bytes());
+        assert!(scan_headers_from_source(&bad_g2, false).unwrap().is_empty());
+
+        // GRIB1 where sec1_len reaches past actual_total - 4 so cursor > msg_body_end.
+        let mut bad_g1 = vec![0u8; 50];
+        bad_g1[0..4].copy_from_slice(b"GRIB");
+        bad_g1[4..7].copy_from_slice(&[0, 0, 44]); // total_len = 44
+        bad_g1[7] = 1;
+        bad_g1[8..11].copy_from_slice(&[0, 0, 34]); // sec1_len = 34 -> cursor = 42 > 44 - 4 = 40
+        bad_g1[15] = 0; // no sec2/sec3
+        bad_g1[40..44].copy_from_slice(b"7777");
+        assert!(scan_headers_from_source(&bad_g1, false).unwrap().is_empty());
     }
 }
