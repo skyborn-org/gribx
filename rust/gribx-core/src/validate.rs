@@ -461,7 +461,7 @@ fn validate_grib1_message<S: ByteSource>(
         );
         return Ok((Some(msg_end), meta));
     }
-    if !is_gribex_large && coded_sec4_len != actual_sec4_len {
+    if !is_gribex_large && coded_sec4_len > actual_sec4_len {
         push_issue(
             issues,
             Some(msg_index),
@@ -469,7 +469,7 @@ fn validate_grib1_message<S: ByteSource>(
             Some(4),
             "INCONSISTENT_SECTION_LENGTH",
             format!(
-                "GRIB1 Section 4 header length {coded_sec4_len} does not match remaining payload length {actual_sec4_len}"
+                "GRIB1 Section 4 header length {coded_sec4_len} exceeds remaining payload length {actual_sec4_len}"
             ),
         );
         return Ok((Some(msg_end), meta));
@@ -572,6 +572,7 @@ fn validate_grib2_message<S: ByteSource>(
     let mut has_any_sec7 = false;
     let mut unclosed_sections = false;
     let mut sub_index: u32 = 0;
+    let mut sec_len_ok_map = [true; 8];
 
     while cursor < body_end {
         if cursor + 5 > body_end {
@@ -684,7 +685,7 @@ fn validate_grib2_message<S: ByteSource>(
                 }
             }
             Some(7) => {
-                if sec_num == 1 || sec_num == 7 {
+                if !matches!(sec_num, 2 | 3 | 4) {
                     push_issue(
                         issues,
                         Some(msg_index),
@@ -724,13 +725,20 @@ fn validate_grib2_message<S: ByteSource>(
                 sec6_opt = None;
                 n_points = None;
                 nv = 0;
+                sec_len_ok_map[1] = sec_len_ok;
+                sec_len_ok_map[2..=7].fill(true);
                 unclosed_sections = true;
             }
             2 => {
                 sec2_opt = Some(span);
+                sec3_opt = None;
                 sec4_opt = None;
                 sec5_opt = None;
                 sec6_opt = None;
+                n_points = None;
+                nv = 0;
+                sec_len_ok_map[2] = sec_len_ok;
+                sec_len_ok_map[3..=7].fill(true);
                 unclosed_sections = true;
             }
             3 => {
@@ -738,6 +746,8 @@ fn validate_grib2_message<S: ByteSource>(
                 sec4_opt = None;
                 sec5_opt = None;
                 sec6_opt = None;
+                sec_len_ok_map[3] = sec_len_ok;
+                sec_len_ok_map[4..=7].fill(true);
                 unclosed_sections = true;
                 if sec_len_ok {
                     scratch.resize(sec_len as usize, 0);
@@ -751,6 +761,8 @@ fn validate_grib2_message<S: ByteSource>(
                 sec4_opt = Some(span);
                 sec5_opt = None;
                 sec6_opt = None;
+                sec_len_ok_map[4] = sec_len_ok;
+                sec_len_ok_map[5..=7].fill(true);
                 unclosed_sections = true;
                 if sec_len_ok {
                     let mut hdr7 = [0u8; 7];
@@ -760,9 +772,14 @@ fn validate_grib2_message<S: ByteSource>(
             }
             5 => {
                 sec5_opt = Some(span);
+                sec6_opt = None;
+                sec_len_ok_map[5] = sec_len_ok;
+                sec_len_ok_map[6..=7].fill(true);
                 unclosed_sections = true;
             }
             6 => {
+                sec_len_ok_map[6] = sec_len_ok;
+                sec_len_ok_map[7] = true;
                 unclosed_sections = true;
                 if sec_len_ok {
                     let mut hdr6 = [0u8; 6];
@@ -858,6 +875,8 @@ fn validate_grib2_message<S: ByteSource>(
                 }
             }
             7 => {
+                sec_len_ok_map[7] = sec_len_ok;
+                let all_sections_len_ok = sec_len_ok_map[1..=7].iter().all(|&ok| ok);
                 has_any_sec7 = true;
                 unclosed_sections = false;
                 if sec1_opt.is_none()
@@ -913,7 +932,7 @@ fn validate_grib2_message<S: ByteSource>(
                         ],
                         nv,
                         n_points: n_points.unwrap_or(0),
-                        can_decode: sec_len_ok,
+                        can_decode: all_sections_len_ok,
                     });
                 }
                 sub_index += 1;
@@ -1585,5 +1604,117 @@ mod tests {
         let err_msgs: Vec<Option<usize>> =
             rep_multi.issues.iter().map(|i| i.message_index).collect();
         assert_eq!(err_msgs, vec![Some(1), Some(3)]);
+    }
+
+    #[test]
+    fn reg_92_1_3_invalid_repetition_can_decode_and_grib1_padding() {
+        // 1. Sec7 -> Sec5 -> Sec7 and Sec7 -> Sec6 -> Sec7 must fail Reg 92.1.3
+        let ok = make_valid_grib2(2, 2, &[1, 2, 3, 4]);
+        let mut spans = [None::<&[u8]>; 8];
+        let mut pos = 16usize;
+        while pos < ok.len() - 4 {
+            let slen = u32_be(&ok[pos..pos + 4]) as usize;
+            let snum = ok[pos + 4] as usize;
+            spans[snum] = Some(&ok[pos..pos + slen]);
+            pos += slen;
+        }
+        for mid in [5usize, 6usize] {
+            let mut bad = Vec::new();
+            bad.extend_from_slice(&ok[..ok.len() - 4]);
+            bad.extend_from_slice(spans[mid].unwrap());
+            bad.extend_from_slice(spans[7].unwrap());
+            bad.extend_from_slice(b"7777");
+            let tot = bad.len() as u64;
+            bad[8..16].copy_from_slice(&tot.to_be_bytes());
+            let rep = validate_grib_bytes(&bad, "<mem>", false);
+            assert!(!rep.valid, "Sec7->Sec{mid}->Sec7 must be invalid");
+            assert!(
+                rep.issues
+                    .iter()
+                    .any(|i| i.code == "INVALID_SECTION_SEQUENCE"),
+                "expected INVALID_SECTION_SEQUENCE for Sec{mid}, got {:?}",
+                rep.issues
+            );
+        }
+
+        // 2. Truncated Section 4 in strict mode must not set can_decode=true (no panic / dispatch)
+        let mut bad_s4 = vec![0u8; 7];
+        bad_s4[0..4].copy_from_slice(&7u32.to_be_bytes());
+        bad_s4[4] = 4;
+        let mut msg_bad_s4 = Vec::new();
+        msg_bad_s4.extend_from_slice(b"GRIB\0\0\0\x02");
+        let tot_bad = (16
+            + spans[1].unwrap().len()
+            + spans[3].unwrap().len()
+            + bad_s4.len()
+            + spans[5].unwrap().len()
+            + spans[6].unwrap().len()
+            + spans[7].unwrap().len()
+            + 4) as u64;
+        msg_bad_s4.extend_from_slice(&tot_bad.to_be_bytes());
+        msg_bad_s4.extend_from_slice(spans[1].unwrap());
+        msg_bad_s4.extend_from_slice(spans[3].unwrap());
+        msg_bad_s4.extend_from_slice(&bad_s4);
+        msg_bad_s4.extend_from_slice(spans[5].unwrap());
+        msg_bad_s4.extend_from_slice(spans[6].unwrap());
+        msg_bad_s4.extend_from_slice(spans[7].unwrap());
+        msg_bad_s4.extend_from_slice(b"7777");
+        let rep_s4 = validate_grib_bytes(&msg_bad_s4, "<mem>", true);
+        assert!(!rep_s4.valid);
+        assert!(rep_s4
+            .issues
+            .iter()
+            .any(|i| i.code == "INVALID_SECTION_LENGTH" && i.section == Some(4)));
+        assert!(!rep_s4
+            .issues
+            .iter()
+            .any(|i| i.code == "PAYLOAD_DECODE_ERROR"));
+
+        // 3. Valid GRIB1 with trailing padding before 7777 passes, while coded > actual fails
+        let mut sec1 = vec![0u8; 28];
+        sec1[0..3].copy_from_slice(&28u32.to_be_bytes()[1..4]);
+        sec1[3] = 128;
+        sec1[4] = 98;
+        sec1[7] = 0x80; // GDS present, no BMS
+        sec1[8] = 130;
+        sec1[9] = 100;
+        sec1[12] = 24;
+        sec1[13] = 1;
+        sec1[14] = 1;
+        sec1[17] = 1;
+        sec1[24] = 21;
+        let mut sec2 = vec![0u8; 32];
+        sec2[0..3].copy_from_slice(&32u32.to_be_bytes()[1..4]);
+        sec2[4] = 255;
+        sec2[6..10].copy_from_slice(&[0, 2, 0, 2]);
+        let mut sec4 = vec![0u8; 15];
+        sec4[0..3].copy_from_slice(&15u32.to_be_bytes()[1..4]);
+        sec4[10] = 8;
+
+        let mut g1_padded = Vec::new();
+        let tot_p = (8 + sec1.len() + sec2.len() + sec4.len() + 4 + 4) as u32;
+        g1_padded.extend_from_slice(b"GRIB");
+        g1_padded.extend_from_slice(&tot_p.to_be_bytes()[1..4]);
+        g1_padded.push(1);
+        g1_padded.extend_from_slice(&sec1);
+        g1_padded.extend_from_slice(&sec2);
+        g1_padded.extend_from_slice(&sec4);
+        g1_padded.extend_from_slice(&[0u8; 4]);
+        g1_padded.extend_from_slice(b"7777");
+        let rep_g1_ok = validate_grib_bytes(&g1_padded, "<mem>", false);
+        assert!(
+            rep_g1_ok.valid,
+            "padded GRIB1 should validate: {:?}",
+            rep_g1_ok.issues
+        );
+
+        let sec4_off = 8 + sec1.len() + sec2.len();
+        g1_padded[sec4_off..sec4_off + 3].copy_from_slice(&999u32.to_be_bytes()[1..4]);
+        let rep_g1_bad = validate_grib_bytes(&g1_padded, "<mem>", false);
+        assert!(!rep_g1_bad.valid);
+        assert!(rep_g1_bad
+            .issues
+            .iter()
+            .any(|i| i.code == "INCONSISTENT_SECTION_LENGTH" && i.section == Some(4)));
     }
 }

@@ -246,13 +246,19 @@ pub(crate) fn scan_grib2_sec2_header(
         out.mars_type_code = Some(u16_be(&sec2[pos + 2..pos + 4]) as i64);
         out.mars_stream_code = Some(u16_be(&sec2[pos + 4..pos + 6]) as i64);
         if pos + 10 <= sec2.len() {
-            out.expver_bytes = Some([sec2[pos + 6], sec2[pos + 7], sec2[pos + 8], sec2[pos + 9]]);
+            let ev = [sec2[pos + 6], sec2[pos + 7], sec2[pos + 8], sec2[pos + 9]];
+            if parse_expver_bytes(&ev).is_some() {
+                out.expver_bytes = Some(ev);
+            }
         }
     } else if centre_for_local == 82 && pos + 8 <= sec2.len() {
         out.mars_class_code = Some(sec2[pos] as i64);
         out.mars_type_code = Some(sec2[pos + 1] as i64);
         out.mars_stream_code = Some(u16_be(&sec2[pos + 2..pos + 4]) as i64);
-        out.expver_bytes = Some([sec2[pos + 4], sec2[pos + 5], sec2[pos + 6], sec2[pos + 7]]);
+        let ev = [sec2[pos + 4], sec2[pos + 5], sec2[pos + 6], sec2[pos + 7]];
+        if parse_expver_bytes(&ev).is_some() {
+            out.expver_bytes = Some(ev);
+        }
     }
     out
 }
@@ -488,7 +494,9 @@ pub fn parse_grib2_section2(
                 info.mars_class = reg.mars_class(mc).map(str::to_string);
                 info.mars_type = reg.mars_type(mt).map(str::to_string);
                 info.mars_stream = reg.mars_stream(ms).map(str::to_string);
-                info.experiment_version_number = parse_expver_bytes(&sec2[pos + 4..pos + 8]);
+                if let Some(ev) = parse_expver_bytes(&sec2[pos + 4..pos + 8]) {
+                    info.experiment_version_number = Some(ev);
+                }
                 info.extensions
                     .push(("marsModel".into(), sec2[pos + 10] as i64));
                 pos += 11;
@@ -521,13 +529,21 @@ pub fn parse_grib2_section2(
                     .push(("LLCOSP".into(), u64_be(&sec2[pos + 24..pos + 32]) as i64));
                 info.extensions
                     .push(("INBITS".into(), u64_be(&sec2[pos + 32..pos + 40]) as i64));
+                let decode_signed8_wmo = |bytes: &[u8]| -> i64 {
+                    let raw = u64_be(bytes);
+                    if (raw & (1u64 << 63)) != 0 {
+                        -((raw & !(1u64 << 63)) as i64)
+                    } else {
+                        raw as i64
+                    }
+                };
                 info.extensions.push((
                     "FMULTM".into(),
-                    i64::from_be_bytes(sec2[pos + 40..pos + 48].try_into().unwrap()),
+                    decode_signed8_wmo(&sec2[pos + 40..pos + 48]),
                 ));
                 info.extensions.push((
                     "FMULTE".into(),
-                    i64::from_be_bytes(sec2[pos + 48..pos + 56].try_into().unwrap()),
+                    decode_signed8_wmo(&sec2[pos + 48..pos + 56]),
                 ));
                 if ldn == 2 && pos + 64 <= sec2.len() {
                     info.extensions
@@ -766,20 +782,20 @@ pub fn parse_grib1_local(sec1: &[u8], reg: &Registry) -> Option<LocalSectionInfo
             info.extensions
                 .push(("climateDateTo".into(), u32_be(&sec1[59..63]) as i64));
         }
-        30 if sec1.len() >= 71 => {
+        30 if sec1.len() >= 74 => {
             info.extensions
                 .push(("oceanAtmosphereCoupling".into(), sec1[51] as i64));
             info.extensions
-                .push(("legBaseDate".into(), u32_be(&sec1[52..56]) as i64));
+                .push(("legBaseDate".into(), u32_be(&sec1[55..59]) as i64));
             info.extensions
-                .push(("legBaseTime".into(), u16_be(&sec1[56..58]) as i64));
-            info.extensions.push(("legNumber".into(), sec1[58] as i64));
+                .push(("legBaseTime".into(), u16_be(&sec1[59..61]) as i64));
+            info.extensions.push(("legNumber".into(), sec1[61] as i64));
             info.extensions
-                .push(("referenceDate".into(), u32_be(&sec1[59..63]) as i64));
+                .push(("referenceDate".into(), u32_be(&sec1[62..66]) as i64));
             info.extensions
-                .push(("climateDateFrom".into(), u32_be(&sec1[63..67]) as i64));
+                .push(("climateDateFrom".into(), u32_be(&sec1[66..70]) as i64));
             info.extensions
-                .push(("climateDateTo".into(), u32_be(&sec1[67..71]) as i64));
+                .push(("climateDateTo".into(), u32_be(&sec1[70..74]) as i64));
         }
         36 if sec1.len() >= 55 => {
             info.extensions.push((
@@ -1109,5 +1125,64 @@ print(f'g1_15:{msg.hex()}')
         assert_eq!(p85.extension_str("CLNOMA"), Some("SURFTEMPERATURE"));
         assert_eq!(p85.extension_int("INBITS"), Some(16));
         assert_eq!(p85.extension_int("ICPLSIZE"), Some(4096));
+    }
+
+    #[test]
+    fn mf_sign_magnitude_grib1_ldn30_and_uerra_expver_guard() {
+        let reg = Registry::global();
+
+        // 1. Meteo-France (centre=85, ldn=1) FMULTM=-42, FMULTE=-3 in sign-magnitude
+        let mut s2_85 = vec![0u8; 5 + 2 + 56];
+        let l85 = s2_85.len() as u32;
+        s2_85[0..4].copy_from_slice(&l85.to_be_bytes());
+        s2_85[4] = 2;
+        s2_85[5..7].copy_from_slice(&1u16.to_be_bytes());
+        s2_85[47..55].copy_from_slice(&(0x8000_0000_0000_0000u64 | 42).to_be_bytes());
+        s2_85[55..63].copy_from_slice(&(0x8000_0000_0000_0000u64 | 3).to_be_bytes());
+        let p85 = parse_grib2_section2(&s2_85, 85, 0, 0, reg).unwrap();
+        assert_eq!(p85.extension_int("FMULTM"), Some(-42));
+        assert_eq!(p85.extension_int("FMULTE"), Some(-3));
+
+        // Zero and positive values
+        s2_85[47..55].copy_from_slice(&0x8000_0000_0000_0000u64.to_be_bytes());
+        s2_85[55..63].copy_from_slice(&42u64.to_be_bytes());
+        let p85_pos = parse_grib2_section2(&s2_85, 85, 0, 0, reg).unwrap();
+        assert_eq!(p85_pos.extension_int("FMULTM"), Some(0));
+        assert_eq!(p85_pos.extension_int("FMULTE"), Some(42));
+
+        // 2. GRIB1 ECMWF ldn=30 offsets (sec1[55..74])
+        let mut sec1 = vec![0u8; 74];
+        sec1[4] = 98;
+        sec1[40] = 30;
+        sec1[45..49].copy_from_slice(b"0001");
+        sec1[49] = 1; // number
+        sec1[50] = 5; // totalNumber
+        sec1[51] = 1; // oceanAtmosphereCoupling
+        sec1[55..59].copy_from_slice(&20200101u32.to_be_bytes());
+        sec1[59..61].copy_from_slice(&1200u16.to_be_bytes());
+        sec1[61] = 2;
+        sec1[62..66].copy_from_slice(&20200101u32.to_be_bytes());
+        sec1[66..70].copy_from_slice(&19900101u32.to_be_bytes());
+        sec1[70..74].copy_from_slice(&20101231u32.to_be_bytes());
+        let l30 = parse_grib1_local(&sec1, reg).unwrap();
+        assert_eq!(l30.extension_int("oceanAtmosphereCoupling"), Some(1));
+        assert_eq!(l30.extension_int("legBaseDate"), Some(20200101));
+        assert_eq!(l30.extension_int("legBaseTime"), Some(1200));
+        assert_eq!(l30.extension_int("legNumber"), Some(2));
+        assert_eq!(l30.extension_int("referenceDate"), Some(20200101));
+        assert_eq!(l30.extension_int("climateDateFrom"), Some(19900101));
+        assert_eq!(l30.extension_int("climateDateTo"), Some(20101231));
+
+        // 3. UERRA prefix expver must not be clobbered by trailing null ECMWF expver bytes
+        let mut s2_uerra = vec![0u8; 5 + 6 + 2 + 10];
+        let lu = s2_uerra.len() as u32;
+        s2_uerra[0..4].copy_from_slice(&lu.to_be_bytes());
+        s2_uerra[4] = 2;
+        s2_uerra[5..7].copy_from_slice(&1u16.to_be_bytes()); // uerraLocalVersion
+        s2_uerra[7..11].copy_from_slice(b"uera"); // prefix expver
+        s2_uerra[11..13].copy_from_slice(&1u16.to_be_bytes()); // ldn = 1
+                                                               // trailing ECMWF expver bytes [19..23] remain all-zero
+        let hdr = scan_grib2_sec2_header(&s2_uerra, 98, 0, 8);
+        assert_eq!(hdr.expver_bytes, Some(*b"uera"));
     }
 }
