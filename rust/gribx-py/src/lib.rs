@@ -3935,6 +3935,7 @@ fn polygon_plan_to_pydict<'py>(
 fn grid_coords_to_pydict<'py>(
     py: Python<'py>,
     coords: GridCoordinates,
+    j_points_are_consecutive: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     match coords {
@@ -3953,8 +3954,13 @@ fn grid_coords_to_pydict<'py>(
             longitudes,
         } => {
             d.set_item("kind", "regular_2d")?;
-            let lat_arr = PyArray2::<f64>::zeros(py, [ny, nx], false);
-            let lon_arr = PyArray2::<f64>::zeros(py, [ny, nx], false);
+            let (rows, cols) = if j_points_are_consecutive {
+                (nx, ny)
+            } else {
+                (ny, nx)
+            };
+            let lat_arr = PyArray2::<f64>::zeros(py, [rows, cols], false);
+            let lon_arr = PyArray2::<f64>::zeros(py, [rows, cols], false);
             unsafe {
                 lat_arr.as_slice_mut()?.copy_from_slice(&latitudes);
                 lon_arr.as_slice_mut()?.copy_from_slice(&longitudes);
@@ -5117,7 +5123,7 @@ impl GribIndex {
         }
         let grid = &self.metas[index].grid;
         let coords = build_grid_coordinates(grid).map_err(|e| decode_err_to_py(py, e))?;
-        let d = grid_coords_to_pydict(py, coords)?;
+        let d = grid_coords_to_pydict(py, coords, grid.j_points_are_consecutive)?;
         enrich_grid_coords_pydict(py, &d, grid)?;
         Ok(d)
     }
@@ -10706,7 +10712,7 @@ fn inspect_grib_prefix<'py>(
     out.set_item("meta", submessage_meta_to_pydict(py, &meta, None)?)?;
     if include_coords {
         let coords = build_grid_coordinates(&meta.grid).map_err(|e| decode_err_to_py(py, e))?;
-        let coords_dict = grid_coords_to_pydict(py, coords)?;
+        let coords_dict = grid_coords_to_pydict(py, coords, meta.grid.j_points_are_consecutive)?;
         enrich_grid_coords_pydict(py, &coords_dict, &meta.grid)?;
         out.set_item("grid_coords", coords_dict)?;
     } else {

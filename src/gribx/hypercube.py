@@ -726,7 +726,7 @@ COORD_ATTRS: dict[str, dict[str, Any]] = {
 }
 
 GEOCACHE: dict[
-    tuple[str, tuple[str, ...]],
+    tuple[str, tuple[str, ...], int],
     tuple[tuple[str, ...], tuple[int, ...], dict[str, Variable]],
 ] = {}
 
@@ -1429,26 +1429,21 @@ def _pack_memory_messages(
     idx: GribIndex,
     referenced: Iterable[int],
 ) -> tuple[list[bytes], dict[int, int]]:
-    """Pack only referenced GRIB messages in compact ``0..k-1`` order, preserving GRIB2 subIndex."""
+    """Pack only referenced GRIB messages in compact ``0..k-1`` order."""
+    from .fieldlist import _extract_single_grib2_submessage
+
     unique_refs = sorted(set(referenced))
     if not unique_refs:
         return [], {}
-    n_total = len(idx)
-    seen_bases: dict[int, int] = {}
     msgs: list[bytes] = []
     remap: dict[int, int] = {}
-    new_cursor = 0
-    for old_idx in unique_refs:
+    for new_idx, old_idx in enumerate(unique_refs):
+        raw = idx.raw_message_bytes(old_idx)
         sub_idx = int(idx.sub_index(old_idx))
-        base_idx = old_idx - sub_idx
-        if base_idx not in seen_bases:
-            n_subs = 1
-            while base_idx + n_subs < n_total and int(idx.sub_index(base_idx + n_subs)) > 0:
-                n_subs += 1
-            msgs.append(idx.raw_message_bytes(old_idx))
-            seen_bases[base_idx] = new_cursor
-            new_cursor += n_subs
-        remap[old_idx] = seen_bases[base_idx] + sub_idx
+        if sub_idx > 0 or (len(raw) >= 20 and raw[:4] == b"GRIB" and raw[7] == 2):
+            raw = _extract_single_grib2_submessage(raw, sub_idx)
+        msgs.append(raw)
+        remap[old_idx] = new_idx
     return msgs, remap
 
 
@@ -2228,12 +2223,13 @@ def build_geography_coordinates(
 
     if grid_type == "azimuth_range" or kind in ("azimuth_range", "radar"):
         n_points = int(first["numberOfPoints"])
+        j_consec = int(first.get("jPointsAreConsecutive", 0))
         nr_raw = gcoords.get("nr", first.get("Nr", first.get("numberOfRadials")))
         nb_raw = gcoords.get("nb", first.get("Nb", first.get("numberOfDataBinsAlongRadials")))
         if (nr_raw is None or nb_raw is None) and "latitudes" in gcoords:
             lat_arr = np.asarray(gcoords["latitudes"], dtype=np.float64)
             if lat_arr.ndim == 2:
-                nr_raw, nb_raw = lat_arr.shape
+                nr_raw, nb_raw = (lat_arr.shape[1], lat_arr.shape[0]) if j_consec else lat_arr.shape
         if (
             "geography" in encode_cf
             and nr_raw is not None
@@ -2241,8 +2237,12 @@ def build_geography_coordinates(
             and int(nr_raw) * int(nb_raw) == n_points
         ):
             nr, nb = int(nr_raw), int(nb_raw)
-            geo_dims: tuple[str, ...] = ("radial", "bin")
-            geo_shape: tuple[int, ...] = (nr, nb)
+            if j_consec:
+                geo_dims: tuple[str, ...] = ("bin", "radial")
+                geo_shape: tuple[int, ...] = (nb, nr)
+            else:
+                geo_dims = ("radial", "bin")
+                geo_shape = (nr, nb)
             geo_coord_vars["azimuth"] = Variable(
                 dimensions=("radial",),
                 data=_extract_azimuth_array(gcoords, first, nr),
@@ -2255,12 +2255,12 @@ def build_geography_coordinates(
             )
             if "latitudes" in gcoords and "longitudes" in gcoords:
                 geo_coord_vars["latitude"] = Variable(
-                    dimensions=("radial", "bin"),
+                    dimensions=geo_dims,
                     data=np.asarray(gcoords["latitudes"], dtype=np.float64).reshape(geo_shape),
                     attributes=COORD_ATTRS["latitude"].copy(),
                 )
                 geo_coord_vars["longitude"] = Variable(
-                    dimensions=("radial", "bin"),
+                    dimensions=geo_dims,
                     data=np.asarray(gcoords["longitudes"], dtype=np.float64).reshape(geo_shape),
                     attributes=COORD_ATTRS["longitude"].copy(),
                 )
@@ -2305,8 +2305,12 @@ def build_geography_coordinates(
         longitudes = np.atleast_1d(np.asarray(gcoords["longitudes"], dtype=np.float64))
         ny = int(first.get("Ny", latitudes.size))
         nx = int(first.get("Nx", longitudes.size))
-        geo_dims = ("latitude", "longitude")
-        geo_shape = (ny, nx)
+        if int(first.get("jPointsAreConsecutive", 0)):
+            geo_dims = ("longitude", "latitude")
+            geo_shape = (nx, ny)
+        else:
+            geo_dims = ("latitude", "longitude")
+            geo_shape = (ny, nx)
         lat_attrs = COORD_ATTRS["latitude"].copy()
         if latitudes.size > 0 and latitudes[0] > latitudes[-1]:
             lat_attrs["stored_direction"] = "decreasing"
@@ -2323,17 +2327,22 @@ def build_geography_coordinates(
     elif "geography" in encode_cf and kind == "regular_2d":
         latitudes = np.asarray(gcoords["latitudes"], dtype=np.float64)
         longitudes = np.asarray(gcoords["longitudes"], dtype=np.float64)
-        ny = int(first.get("Ny", latitudes.shape[0]))
-        nx = int(first.get("Nx", latitudes.shape[1]))
-        geo_dims = ("y", "x")
-        geo_shape = (ny, nx)
+        j_consec = int(first.get("jPointsAreConsecutive", 0))
+        ny = int(first.get("Ny", latitudes.shape[1] if j_consec else latitudes.shape[0]))
+        nx = int(first.get("Nx", latitudes.shape[0] if j_consec else latitudes.shape[1]))
+        if j_consec:
+            geo_dims = ("x", "y")
+            geo_shape = (nx, ny)
+        else:
+            geo_dims = ("y", "x")
+            geo_shape = (ny, nx)
         geo_coord_vars["latitude"] = Variable(
-            dimensions=("y", "x"),
+            dimensions=geo_dims,
             data=latitudes.reshape(geo_shape),
             attributes=COORD_ATTRS["latitude"].copy(),
         )
         geo_coord_vars["longitude"] = Variable(
-            dimensions=("y", "x"),
+            dimensions=geo_dims,
             data=longitudes.reshape(geo_shape),
             attributes=COORD_ATTRS["longitude"].copy(),
         )
@@ -2361,7 +2370,10 @@ def build_geography_coordinates(
             lats = np.asarray(gcoords["latitudes"], dtype=np.float64)
             lons = np.asarray(gcoords["longitudes"], dtype=np.float64)
             if kind == "regular_1d":
-                lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
+                if int(first.get("jPointsAreConsecutive", 0)):
+                    lon2d, lat2d = np.meshgrid(lons, lats, indexing="ij")
+                else:
+                    lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
                 lats, lons = lat2d.ravel(), lon2d.ravel()
             else:
                 lats, lons = lats.ravel(), lons.ravel()
@@ -2562,7 +2574,11 @@ def build_variable_components(
 
     gds_md5sum = index.get("md5GridSection")
     if cache_geo_coords and gds_md5sum and len(gds_md5sum) == 1 and gds_md5sum[0] != "undef":
-        cache_key = (str(gds_md5sum[0]), tuple(encode_cf))
+        cache_key = (
+            str(gds_md5sum[0]),
+            tuple(encode_cf),
+            int(first.get("jPointsAreConsecutive", 0)),
+        )
         cached = GEOCACHE.get(cache_key)
         if cached is not None:
             geo_coords = _clone_geo_coords(cached)
@@ -2581,14 +2597,14 @@ def build_variable_components(
     header_value_index: dict[str, dict[Any, int]] = {}
     extra_coords_data: dict[str, dict[Any, Any]] = {name: {} for name in extra_coords_map}
     extra_dims = tuple(extra_coords_map.values())
+    all_dims = tuple(dict.fromkeys(header_dimensions + extra_dims))
 
-    for dim in header_dimensions + extra_dims:
+    for dim in all_dims:
         if np.isscalar(coord_vars[dim].data):
             header_value_index[dim] = {coord_vars[dim].data.item(): 0}
         else:
             header_value_index[dim] = {v: i for i, v in enumerate(coord_vars[dim].data.tolist())}
 
-    all_dims = header_dimensions + extra_dims
     key_to_col = index._key_to_col
     dim_col_indices = [
         col if (col := key_to_col.get(k := coord_name_key_map.get(dim, dim))) is not None
@@ -2679,12 +2695,19 @@ def build_variable_components(
         )
 
     for coord_name, target_dim in extra_coords_map.items():
-        coord_data = np.array(list(extra_coords_data[coord_name].values()))
+        dim_data = coord_vars[target_dim].data
+        coord_map = extra_coords_data[coord_name]
         if target_dim not in header_dimensions:
+            ordered_vals = (
+                [coord_map[np.asarray(dim_data).item()]]
+                if np.isscalar(dim_data)
+                else [coord_map[v] for v in dim_data.tolist()]
+            )
             coord_dims: tuple[str, ...] = ()
-            coord_data = coord_data.reshape(())
+            coord_data = np.array(ordered_vals).reshape(())
         else:
             coord_dims = (target_dim,)
+            coord_data = np.array([coord_map[v] for v in dim_data.tolist()])
         coord_vars[coord_name] = Variable(
             dimensions=coord_dims,
             data=coord_data,
@@ -3245,6 +3268,8 @@ def _nearest_grid_point_indices(
     gcoords: Mapping[str, Any],
     q_lats: np.ndarray,
     q_lons: np.ndarray,
+    *,
+    j_points_are_consecutive: bool | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Map query ``(lat, lon)`` coordinates to nearest flat grid-point indices."""
     kind = gcoords.get("kind")
@@ -3270,7 +3295,13 @@ def _nearest_grid_point_indices(
     if kind == "regular_1d":
         grid_lats = np.asarray(gcoords["latitudes"], dtype=np.float64)
         grid_lons = np.asarray(gcoords["longitudes"], dtype=np.float64)
+        ny = int(grid_lats.size)
         nx = int(grid_lons.size)
+        j_consec = (
+            bool(int(gcoords.get("jPointsAreConsecutive", 0)))
+            if j_points_are_consecutive is None
+            else bool(j_points_are_consecutive)
+        )
         dlon = ((grid_lons[None, :] - q_lons[:, None] + 180.0) % 360.0) - 180.0
         i_best = np.argmin(np.abs(dlon), axis=1)
 
@@ -3283,7 +3314,10 @@ def _nearest_grid_point_indices(
             + np.cos(glat_rad) * np.cos(qlat_rad) * np.cos(blon_rad - qlon_rad)
         )
         j_best = np.argmax(cos_dist, axis=1)
-        flat_indices = (j_best * nx + i_best).astype(np.int64)
+        if j_consec:
+            flat_indices = (i_best * ny + j_best).astype(np.int64)
+        else:
+            flat_indices = (j_best * nx + i_best).astype(np.int64)
         return flat_indices, grid_lats[j_best], grid_lons[i_best]
 
     grid_lats = np.asarray(gcoords["latitudes"], dtype=np.float64).ravel()
@@ -3456,7 +3490,10 @@ def extract_points(
 
     first_idx = filtered.first_index()
     gcoords = grib_index.grid_coordinates(first_idx)
-    flat_indices, nearest_lats, nearest_lons = _nearest_grid_point_indices(gcoords, q_lats, q_lons)
+    j_consec = bool(int(filtered.first().get("jPointsAreConsecutive", 0)))
+    flat_indices, nearest_lats, nearest_lons = _nearest_grid_point_indices(
+        gcoords, q_lats, q_lons, j_points_are_consecutive=j_consec
+    )
 
     xr_vars: dict[str, xr.Variable] = {}
     for vname, var in variables.items():
