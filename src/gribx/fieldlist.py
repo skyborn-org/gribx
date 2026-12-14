@@ -312,6 +312,208 @@ def _is_rust_filter_scalar(val: Any) -> bool:
     return isinstance(val, (str, int, float)) and not isinstance(val, bool)
 
 
+_RUST_COMPILED_FILTER_KEYS: frozenset[str] = frozenset(
+    {
+        "time",
+        "step",
+        "endStep",
+        "stepUnits",
+        "valid_time",
+        "edition",
+        "editionNumber",
+        "stepRange",
+        "tablesVersion",
+        "table2Version",
+        "gribTablesVersionNo",
+        "localTablesVersion",
+        "significanceOfReferenceTime",
+        "productionStatusOfProcessedData",
+        "typeOfProcessedData",
+        "generatingProcessIdentifier",
+        "backgroundProcess",
+        "typeOfGeneratingProcess",
+        "missingValueManagementUsed",
+        "primaryMissingValueSubstitute",
+        "secondaryMissingValueSubstitute",
+        "numberOfCodedValues",
+        "PLPresent",
+        "PVPresent",
+        "centre",
+        "centreDescription",
+        "subCentre",
+        "paramId",
+        "shortName",
+        "param",
+        "name",
+        "units",
+        "cfName",
+        "cfVarName",
+        "typeOfLevel",
+        "levtype",
+        "level",
+        "levelist",
+        "stepType",
+        "dataDate",
+        "date",
+        "dataTime",
+        "startStep",
+        "validityDate",
+        "validityTime",
+        "dataType",
+        "gridDefinitionDescription",
+        "MTG2Switch",
+        "datasetForLocal",
+        "gridType",
+        "packingType",
+        "bitsPerValue",
+        "dataRepresentationTemplateNumber",
+        "numberOfPoints",
+        "missingValue",
+        "bitmapPresent",
+        "numberOfMissing",
+        "NV",
+        "md5GridSection",
+        "uvRelativeToGrid",
+        "iScansNegatively",
+        "jScansPositively",
+        "jPointsAreConsecutive",
+        "alternativeRowScanning",
+        "msgOffset",
+        "msgLen",
+        "subIndex",
+        "Ni",
+        "Nx",
+        "Nj",
+        "Ny",
+        "N",
+        "Nside",
+        "orderingConvention",
+        "gridPointPosition",
+        "pl",
+        "pv",
+        "J",
+        "pentagonalResolutionParameterJ",
+        "K",
+        "pentagonalResolutionParameterK",
+        "M",
+        "pentagonalResolutionParameterM",
+        "latitudeOfFirstGridPointInDegrees",
+        "latitudeOfLastGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+        "longitudeOfLastGridPointInDegrees",
+        "iDirectionIncrementInDegrees",
+        "jDirectionIncrementInDegrees",
+        "angleOfRotationInDegrees",
+        "latitudeOfSouthernPoleInDegrees",
+        "longitudeOfSouthernPoleInDegrees",
+        "LaDInDegrees",
+        "LoVInDegrees",
+        "Latin1InDegrees",
+        "Latin2InDegrees",
+        "DxInMetres",
+        "DyInMetres",
+        "DiInMetres",
+        "DjInMetres",
+        "projectionCentreFlag",
+        "number",
+        "totalNumber",
+        "directionNumber",
+        "frequencyNumber",
+        "numberOfDirections",
+        "numberOfFrequencies",
+        "uuidOfHGrid",
+        "numberOfGridUsed",
+        "numberOfGridInReference",
+        "stretchingFactor",
+        "latitudeOfStretchingPoleInDegrees",
+        "longitudeOfStretchingPoleInDegrees",
+        "standardParallelInDegrees",
+        "centralLongitudeInDegrees",
+        "LapInDegrees",
+        "LopInDegrees",
+        "XpInGridLengths",
+        "YpInGridLengths",
+        "orientationOfTheGridInDegrees",
+        "NrInRadiusOfEarth",
+        "Xo",
+        "Yo",
+        "scaleFactorAtReferencePoint",
+        "XRInMetres",
+        "YRInMetres",
+        "satelliteSeries",
+        "satelliteNumber",
+        "instrumentType",
+        "NB",
+        "numberOfSpectralBands",
+        "centralWavelengthInMicrometres",
+        "localDefinitionNumber",
+        "marsClass",
+        "marsType",
+        "marsStream",
+        "experimentVersionNumber",
+        "suiteName",
+        "generation",
+        "systemNumber",
+        "methodNumber",
+        "channelNumber",
+        "verifyingMonth",
+        "forecastMonth",
+        "partitionTable",
+        "partitionNumber",
+        "numberOfPartitions",
+        "tileClassification",
+        "tileIndex",
+        "attributeOfTile",
+        "constituentType",
+        "aerosolType",
+        "YearOfModelVersion",
+        "MonthOfModelVersion",
+        "DayOfModelVersion",
+        "inputProcessIdentifier",
+        "inputOriginatingCentre",
+        "typeOfPostProcessing",
+        "totalNumberOfQuantiles",
+        "quantileValue",
+        "numberOfCategories",
+        "clusterIdentifier",
+        "derivedForecast",
+        "localTimeMethod",
+        "Nb",
+        "numberOfDataBinsAlongRadials",
+        "Nr",
+        "numberOfRadials",
+        "latitudeOfCentrePointInDegrees",
+        "longitudeOfCentrePointInDegrees",
+        "Dx",
+        "spacingOfBinsAlongRadials",
+        "Dstart",
+        "offsetFromOriginToInnerBound",
+        "Nux",
+        "Ncx",
+        "Nuy",
+        "Ncy",
+        "biFourierResolutionParameterN",
+        "biFourierResolutionParameterM",
+        "biFourierTruncationType",
+        "n2",
+        "n3",
+        "nd",
+        "numberOfHorizontalPoints",
+        "numberOfVerticalPoints",
+        "numberOfTimeSteps",
+    }
+)
+
+
+def _is_rust_compiled_key(raw_key: str) -> bool:
+    base, _, cast = raw_key.partition(":")
+    if cast not in ("", "int", "float", "str"):
+        return False
+    if cast and base in ("time", "step", "endStep", "stepUnits", "valid_time"):
+        return False
+    return base in _RUST_COMPILED_FILTER_KEYS
+
+
 def _split_filters_for_rust(
     filters: Mapping[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -319,6 +521,9 @@ def _split_filters_for_rust(
     rust_filters: dict[str, Any] = {}
     py_filters: dict[str, Any] = {}
     for key, val in filters.items():
+        if not _is_rust_compiled_key(key):
+            py_filters[key] = val
+            continue
         if _is_rust_filter_scalar(val):
             rust_filters[key] = val
         elif isinstance(val, (list, tuple, set, frozenset, range)):
@@ -353,6 +558,37 @@ def _matches_predicate(actual: Any, expected: Any) -> bool:
             return False
         return actual == expected
     return actual == expected
+
+
+def _resolve_meta_key_aliased(meta: Mapping[str, Any], key: str) -> Any:
+    val = _resolve_meta_key(meta, key, default=_MISSING)
+    if val is not _MISSING:
+        return val
+    base, _, cast = key.partition(":")
+    alias = {"date": "dataDate", "levelist": "level", "levtype": "typeOfLevel"}.get(base)
+    if alias is not None:
+        mapped = f"{alias}:{cast}" if cast else alias
+        return _resolve_meta_key(meta, mapped, default=None)
+    return None
+
+
+def _matches_meta_filter(meta: Mapping[str, Any], key: str, expected: Any) -> bool:
+    from .filter import _compile_mars_matcher
+
+    base, _, cast = key.partition(":")
+    if base == "param":
+        sn_key = f"shortName:{cast}" if cast else "shortName"
+        pid_key = f"paramId:{cast}" if cast else "paramId"
+        sn = _resolve_meta_key(meta, sn_key, default=None)
+        pid = _resolve_meta_key(meta, pid_key, default=None)
+        if expected is None:
+            return sn is None and pid is None
+        matcher = _compile_mars_matcher(key, expected)
+        return (sn is not None and matcher(sn)) or (pid is not None and matcher(pid))
+    actual = _resolve_meta_key_aliased(meta, key)
+    if actual is None:
+        return _matches_predicate(None, expected)
+    return _compile_mars_matcher(key, expected)(actual)
 
 
 def _write_chunks_atomic(dest_path: str, chunks: Iterable[bytes], *, append: bool, atomic: bool) -> None:
@@ -1234,7 +1470,7 @@ class FieldList(Sequence[Field]):
                         if all(_matches_catalog_key(meta, k, v) for k, v in merged_items):
                             filtered.append(entry)
                     elif all(
-                        _matches_predicate(_resolve_meta_key(meta, k, default=None), v)
+                        _matches_meta_filter(meta, k, v)
                         for k, v in merged_items
                     ):
                         filtered.append(entry)
@@ -1891,51 +2127,29 @@ class FieldList(Sequence[Field]):
             raise EOFError("No valid GRIB message found in empty FieldList")
         self._materialize_catalog_sources()
         from .xarray_plugin import (
-            GribxBackendEntrypoint,
             GribxDataStore,
             _decode_store_to_dataset,
+            _merge_open_kwargs,
             apply_preferred_chunks,
             open_dataset,
         )
 
-        call_kwargs = dict(kwargs)
-        if "engine" in call_kwargs and call_kwargs["engine"] not in ("gribx", GribxBackendEntrypoint):
-            raise ValueError("only engine=='gribx' is supported")
-
-        bk = dict(call_kwargs.get("backend_kwargs") or {})
-        top_fbk = call_kwargs.get("filter_by_keys")
-        if top_fbk is not None:
-            existing_fbk = bk.get("filter_by_keys")
-            merged_fbk = dict(existing_fbk) if isinstance(existing_fbk, Mapping) else {}
-            merged_fbk.update(top_fbk)
-            bk["filter_by_keys"] = merged_fbk
-
-        advanced_chunk_keys = (
-            "chunked_array_type",
-            "overwrite_encoded_chunks",
-            "inline_array",
-            "from_array_kwargs",
+        advanced_chunk_keys = frozenset(
+            {
+                "chunked_array_type",
+                "overwrite_encoded_chunks",
+                "inline_array",
+                "from_array_kwargs",
+            }
         )
-        decode_param_names = {
-            "mask_and_scale",
-            "decode_times",
-            "concat_characters",
-            "decode_coords",
-            "drop_variables",
-            "use_cftime",
-            "decode_timedelta",
-        }
-        allowed_top_keys = decode_param_names | {
-            "engine",
-            "filter_by_keys",
-            "backend_kwargs",
-            "chunks",
-        }
-        has_extra_xr_kwargs = any(k not in allowed_top_keys for k in call_kwargs) or any(
-            k in call_kwargs for k in advanced_chunk_keys
+        bk, decode_kwargs, forward_kwargs = _merge_open_kwargs(
+            kwargs,
+            caller="to_xarray",
+            extra_allowed_keys=advanced_chunk_keys,
         )
+        has_advanced_chunks = any(k in forward_kwargs for k in advanced_chunk_keys)
 
-        if self._can_reuse_single_index(bk) and not has_extra_xr_kwargs:
+        if self._can_reuse_single_index(bk) and not has_advanced_chunks:
             field_index = self._build_single_source_field_index(bk)
             if not field_index.field_ids_index:
                 raise ValueError(f"no GRIB messages matched filter_by_keys={bk.get('filter_by_keys')!r}")
@@ -1946,16 +2160,18 @@ class FieldList(Sequence[Field]):
                 filter_by_keys=bk.get("filter_by_keys"),
                 **store_bk,
             )
-            decode_kwargs = {k: v for k, v in call_kwargs.items() if k in decode_param_names}
             ds = _decode_store_to_dataset(store, **decode_kwargs)
-            chunks = call_kwargs.get("chunks")
+            chunks = forward_kwargs.get("chunks")
             if chunks is not None:
                 ds = apply_preferred_chunks(ds, chunks)
             return ds
 
         intact_path = self._is_intact_single_file()
         source: Any = intact_path if intact_path is not None else [f.raw_message_bytes() for f in self]
-        return open_dataset(source, **call_kwargs)
+        open_kwargs: dict[str, Any] = {**decode_kwargs, **forward_kwargs}
+        if bk:
+            open_kwargs["backend_kwargs"] = bk
+        return open_dataset(source, **open_kwargs)
 
     def to_datasets(self, **kwargs: Any) -> list[Any]:
         """Convert a possibly heterogeneous ``FieldList`` into ``list[xr.Dataset]`` via :func:`gribx.open_datasets`."""
@@ -1963,6 +2179,7 @@ class FieldList(Sequence[Field]):
             return []
         self._materialize_catalog_sources()
         from .xarray_plugin import (
+            _merge_open_kwargs,
             _prune_preferred_chunks,
             _raw_open_datasets_from_index,
             apply_preferred_chunks,
@@ -1970,31 +2187,15 @@ class FieldList(Sequence[Field]):
             open_datasets,
         )
 
-        call_kwargs = dict(kwargs)
-        if "engine" in call_kwargs and call_kwargs["engine"] != "gribx":
-            raise ValueError("only engine=='gribx' is supported")
-        bk = dict(call_kwargs.get("backend_kwargs") or {})
-        top_fbk = call_kwargs.get("filter_by_keys")
-        if top_fbk is not None:
-            existing_fbk = bk.get("filter_by_keys")
-            merged_fbk = dict(existing_fbk) if isinstance(existing_fbk, Mapping) else {}
-            merged_fbk.update(top_fbk)
-            bk["filter_by_keys"] = merged_fbk
+        bk, decode_kwargs, forward_kwargs = _merge_open_kwargs(
+            kwargs,
+            caller="to_datasets",
+        )
 
         if self._can_reuse_single_index(bk):
             squeeze = bk.get("squeeze", True)
             bk["squeeze"] = False
-            chunks = call_kwargs.get("chunks")
-            decode_param_names = {
-                "mask_and_scale",
-                "decode_times",
-                "concat_characters",
-                "decode_coords",
-                "drop_variables",
-                "use_cftime",
-                "decode_timedelta",
-            }
-            decode_kwargs = {k: v for k, v in call_kwargs.items() if k in decode_param_names}
+            chunks = forward_kwargs.get("chunks")
             root_index = self._build_single_source_field_index(bk)
             base_fbk = dict(bk.get("filter_by_keys") or {})
             source_label = self._sources[0].label
@@ -2038,7 +2239,10 @@ class FieldList(Sequence[Field]):
 
         intact_path = self._is_intact_single_file()
         source: Any = intact_path if intact_path is not None else [f.raw_message_bytes() for f in self]
-        return open_datasets(source, **call_kwargs)
+        open_kwargs: dict[str, Any] = {**decode_kwargs, **forward_kwargs}
+        if bk:
+            open_kwargs["backend_kwargs"] = bk
+        return open_datasets(source, **open_kwargs)
 
     def __repr__(self) -> str:
         return f"FieldList(len={len(self._entries)}, sources={len(self._sources)})"

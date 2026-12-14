@@ -542,7 +542,9 @@ def merge_datasets(datasets: Sequence[xr.Dataset], **kwargs: Any) -> list[xr.Dat
     for ds in datasets:
         ds.attrs.pop("history", None)
         for i, existing in enumerate(merged):
-            if all(existing.attrs[k] == ds.attrs[k] for k in existing.attrs):
+            if existing.attrs.keys() == ds.attrs.keys() and all(
+                existing.attrs[k] == ds.attrs[k] for k in existing.attrs
+            ):
                 try:
                     combined = xr.merge([existing, ds], **merge_kwargs)
                     combined.attrs.update(ds.attrs)
@@ -591,6 +593,86 @@ def _raw_open_datasets_from_index(
     return datasets
 
 
+_DECODE_PARAM_NAMES = frozenset(
+    {
+        "mask_and_scale",
+        "decode_times",
+        "concat_characters",
+        "decode_coords",
+        "drop_variables",
+        "use_cftime",
+        "decode_timedelta",
+    }
+)
+_BACKEND_KWARG_NAMES = frozenset(
+    {
+        "values_dtype",
+        "squeeze",
+        "time_dims",
+        "read_keys",
+        "encode_cf",
+        "errors",
+        "extra_coords",
+        "ignore_keys",
+        "cache_geo_coords",
+        "coords_as_attributes",
+        "prefer_local",
+        "definitions_path",
+        "fallback",
+        "cache_index",
+        "cf_grid_mapping",
+        "lock",
+        "indexpath",
+    }
+)
+
+
+def _merge_open_kwargs(
+    kwargs: Mapping[str, Any],
+    *,
+    backend_kwargs: Mapping[str, Any] | None = None,
+    cf_grid_mapping: bool = False,
+    caller: str = "open_datasets",
+    extra_allowed_keys: frozenset[str] = frozenset(),
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Split and validate top-level kwargs into ``(backend_kwargs, decode_kwargs, forward_kwargs)``."""
+    work = dict(kwargs)
+    if "engine" in work and work.pop("engine") not in ("gribx", GribxBackendEntrypoint):
+        raise ValueError("only engine=='gribx' is supported")
+    raw_bk = work.pop("backend_kwargs", None)
+    bk = dict(backend_kwargs if backend_kwargs is not None else (raw_bk or {}))
+    if cf_grid_mapping:
+        bk["cf_grid_mapping"] = True
+
+    top_fbk = work.pop("filter_by_keys", None)
+    if top_fbk is not None:
+        existing_fbk = bk.get("filter_by_keys")
+        merged_fbk = dict(existing_fbk) if isinstance(existing_fbk, Mapping) else {}
+        merged_fbk.update(top_fbk)
+        bk["filter_by_keys"] = merged_fbk
+
+    for k in tuple(work):
+        if k in _BACKEND_KWARG_NAMES:
+            bk[k] = work.pop(k)
+
+    decode_kwargs: dict[str, Any] = {}
+    for k in tuple(work):
+        if k in _DECODE_PARAM_NAMES:
+            decode_kwargs[k] = work.pop(k)
+
+    forward_kwargs: dict[str, Any] = {}
+    allowed_extra = frozenset({"chunks"}) | extra_allowed_keys
+    for k in tuple(work):
+        if k in allowed_extra:
+            forward_kwargs[k] = work.pop(k)
+
+    if work:
+        unexpected = next(iter(work))
+        raise TypeError(f"{caller}() got an unexpected keyword argument {unexpected!r}")
+
+    return bk, decode_kwargs, forward_kwargs
+
+
 def open_datasets(
     path: Any,
     backend_kwargs: dict[str, Any] | None = None,
@@ -604,26 +686,15 @@ def open_datasets(
     recursive ``DatasetBuildError`` splits, matching ``cfgrib.open_datasets``.
     """
     source_label = hypercube.source_display_label(path)
-    if "engine" in kwargs and kwargs.pop("engine") != "gribx":
-        raise ValueError("only engine=='gribx' is supported")
-    bk = dict(backend_kwargs or {})
-    if cf_grid_mapping:
-        bk["cf_grid_mapping"] = True
+    bk, decode_kwargs, forward_kwargs = _merge_open_kwargs(
+        kwargs,
+        backend_kwargs=backend_kwargs,
+        cf_grid_mapping=cf_grid_mapping,
+        caller="open_datasets",
+    )
     squeeze = bk.get("squeeze", True)
     bk["squeeze"] = False
-
-    chunks = kwargs.pop("chunks", None)
-    top_fbk = kwargs.pop("filter_by_keys", None)
-    decode_param_names = {
-        "mask_and_scale",
-        "decode_times",
-        "concat_characters",
-        "decode_coords",
-        "drop_variables",
-        "use_cftime",
-        "decode_timedelta",
-    }
-    decode_kwargs = {k: v for k, v in kwargs.items() if k in decode_param_names}
+    chunks = forward_kwargs.get("chunks")
 
     read_keys = list(bk.get("read_keys", ()))
     errors = bk.get("errors", "warn")
@@ -633,10 +704,6 @@ def open_datasets(
     extra_coords = bk.get("extra_coords", None)
     ignore_keys = set(bk.get("ignore_keys", ()))
     base_fbk = dict(bk.get("filter_by_keys", {}))
-    if top_fbk is not None:
-        base_fbk.update(top_fbk)
-    if base_fbk:
-        bk["filter_by_keys"] = base_fbk
     cache_index = bk.get("cache_index", True)
 
     grib_index, is_partial_filtered = hypercube._open_grib_index_with_status(

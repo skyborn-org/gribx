@@ -6,6 +6,7 @@ import asyncio
 import datetime
 import glob
 import os
+import re
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Literal, overload
@@ -348,7 +349,55 @@ _MARS_NUMERIC_KEYS: frozenset[str] = frozenset(
         "number",
         "totalNumber",
         "subCentre",
+        "discipline",
+        "parameterCategory",
+        "parameterNumber",
+        "table2Version",
+        "gribTablesVersionNo",
+        "tablesVersion",
+        "localTablesVersion",
+        "significanceOfReferenceTime",
+        "productionStatusOfProcessedData",
+        "productDefinitionTemplateNumber",
+        "typeOfFirstFixedSurface",
+        "typeOfSecondFixedSurface",
+        "bitsPerValue",
+        "stepUnits",
+        "numberOfPoints",
+        "numberOfMissing",
+        "numberOfCodedValues",
+        "localDefinitionNumber",
     }
+)
+_MARS_SLASH_KEYS: frozenset[str] = (
+    _MARS_DATE_KEYS
+    | _MARS_NUMERIC_KEYS
+    | frozenset(
+        {
+            "stepRange",
+            "time",
+            "valid_time",
+            "param",
+            "shortName",
+            "levtype",
+            "typeOfLevel",
+            "centre",
+            "marsClass",
+            "marsType",
+            "marsStream",
+            "class",
+            "type",
+            "stream",
+            "expver",
+            "experimentVersionNumber",
+            "dataType",
+            "stepType",
+            "gridType",
+            "packingType",
+            "msg_index",
+            "count",
+        }
+    )
 )
 
 
@@ -406,7 +455,11 @@ def _compile_mars_single_matcher(base_key: str, cast: str, raw: Any) -> Callable
                         or (isinstance(v, str) and v.strip() == trimmed)
                     )
                 )
-        if cast != "str" and (base_key in _MARS_DATE_KEYS or base_key in _MARS_NUMERIC_KEYS):
+        if cast != "str" and (
+            base_key in _MARS_DATE_KEYS
+            or base_key in _MARS_NUMERIC_KEYS
+            or cast in ("int", "float")
+        ):
             try:
                 num_i = int(trimmed)
                 return lambda v: (
@@ -426,6 +479,25 @@ def _compile_mars_single_matcher(base_key: str, cast: str, raw: Any) -> Callable
                     pass
         return lambda v: v == raw
 
+    if callable(raw):
+        return lambda v: bool(raw(v))
+    if isinstance(raw, slice):
+
+        def _match_slice(v: Any) -> bool:
+            if v is None or v == "undef" or isinstance(v, bool):
+                return False
+            try:
+                if raw.start is not None and v < raw.start:
+                    return False
+                if raw.stop is not None and v > raw.stop:
+                    return False
+            except TypeError:
+                return False
+            return True
+
+        return _match_slice
+    if isinstance(raw, re.Pattern):
+        return lambda v: v is not None and bool(raw.search(str(v)))
     if isinstance(raw, bool):
         b_int = int(raw)
         return lambda v: (
@@ -440,11 +512,18 @@ def _compile_mars_single_matcher(base_key: str, cast: str, raw: Any) -> Callable
 def _compile_mars_matcher(raw_key: str, raw_val: Any) -> Callable[[Any], bool]:
     """Compile a MARS-aware predicate (ranges, `/`-lists, aliases) for one key."""
     base_key, _, cast = raw_key.partition(":")
-    if isinstance(raw_val, (list, tuple, set)):
+    if isinstance(raw_val, range):
+        return lambda v: (
+            not isinstance(v, bool)
+            and isinstance(v, (int, float))
+            and (isinstance(v, int) or v.is_integer())
+            and int(v) in raw_val
+        )
+    if isinstance(raw_val, (list, tuple, set, frozenset)):
         preds = [_compile_mars_matcher(raw_key, item) for item in raw_val]
         return lambda v: any(p(v) for p in preds)
 
-    if isinstance(raw_val, str) and "/" in raw_val:
+    if isinstance(raw_val, str) and "/" in raw_val and base_key in _MARS_SLASH_KEYS:
         parts = [p.strip() for p in raw_val.split("/")]
         if any(not p for p in parts):
             raise ValueError(f"invalid empty segment in MARS list/range {raw_val!r}")

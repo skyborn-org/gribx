@@ -57,7 +57,9 @@ impl CoalescedRange {
     /// Total byte length of this inclusive HTTP Range (`end_inclusive - start + 1`).
     #[inline]
     pub fn byte_len(&self) -> u64 {
-        self.end_inclusive - self.start + 1
+        self.end_inclusive
+            .checked_sub(self.start)
+            .map_or(0, |d| d.saturating_add(1))
     }
 
     /// Format standard HTTP `Range` header value (`bytes=start-end_inclusive`).
@@ -538,48 +540,70 @@ pub fn parse_noaa_idx(
 /// Adjacent or gapped spans within `max_gap_bytes` are merged as long as the merged
 /// range length does not exceed `max_chunk_bytes` (an individual span larger than
 /// `max_chunk_bytes` is still emitted intact as its own `CoalescedRange`).
-pub fn coalesce_byte_ranges(
+///
+/// Returns `Err` if any non-empty span overflows `u64` (`offset + length > u64::MAX`)
+/// or exceeds `usize::MAX` bytes.
+pub fn try_coalesce_byte_ranges(
     spans: &[ByteSpan],
     max_gap_bytes: u64,
     max_chunk_bytes: u64,
-) -> Vec<CoalescedRange> {
-    let mut sorted: Vec<ByteSpan> = spans.iter().copied().filter(|s| s.length > 0).collect();
+) -> Result<Vec<CoalescedRange>, HeaderError> {
+    let mut sorted: Vec<(ByteSpan, u64, usize)> = Vec::with_capacity(spans.len());
+    for &span in spans {
+        if span.length == 0 {
+            continue;
+        }
+        let end_excl = span
+            .offset
+            .checked_add(span.length)
+            .ok_or(HeaderError::Truncated {
+                offset: 0,
+                msg: "byte span offset + length overflows u64",
+            })?;
+        let len_usize = usize::try_from(span.length).map_err(|_| HeaderError::Truncated {
+            offset: 0,
+            msg: "byte span length exceeds platform usize",
+        })?;
+        sorted.push((span, end_excl, len_usize));
+    }
     if sorted.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
-    sorted.sort_unstable_by_key(|s| (s.offset, s.length, s.id));
+    sorted.sort_unstable_by_key(|&(s, _, _)| (s.offset, s.length, s.id));
 
     let mut out = Vec::new();
-    let first = sorted[0];
+    let (first, mut cur_end_excl, first_len) = sorted[0];
     let mut cur_start = first.offset;
-    let mut cur_end_excl = first.offset.saturating_add(first.length);
     let mut cur_items = vec![CoalescedSlice {
         id: first.id,
         rel_offset: 0,
-        length: first.length as usize,
+        length: first_len,
     }];
 
-    for span in sorted.into_iter().skip(1) {
-        let span_end_excl = span.offset.saturating_add(span.length);
+    for (span, span_end_excl, span_len) in sorted.into_iter().skip(1) {
         let new_end_excl = cur_end_excl.max(span_end_excl);
         let new_chunk_len = new_end_excl - cur_start;
+        let rel_u64 = span.offset - cur_start;
+        let rel_usize = usize::try_from(rel_u64).ok();
 
-        let can_merge = if span.offset <= cur_end_excl {
-            // Overlapping or directly contiguous: always merge if it adds 0 extra bytes,
-            // or if the expanded range remains within max_chunk_bytes.
-            new_end_excl == cur_end_excl || new_chunk_len <= max_chunk_bytes
-        } else {
-            let gap = span.offset - cur_end_excl;
-            gap <= max_gap_bytes && new_chunk_len <= max_chunk_bytes
-        };
+        let can_merge = rel_usize.is_some()
+            && usize::try_from(new_chunk_len).is_ok()
+            && if span.offset <= cur_end_excl {
+                // Overlapping or directly contiguous: always merge if it adds 0 extra bytes,
+                // or if the expanded range remains within max_chunk_bytes.
+                new_end_excl == cur_end_excl || new_chunk_len <= max_chunk_bytes
+            } else {
+                let gap = span.offset - cur_end_excl;
+                gap <= max_gap_bytes && new_chunk_len <= max_chunk_bytes
+            };
 
         if can_merge {
             cur_end_excl = new_end_excl;
             cur_items.push(CoalescedSlice {
                 id: span.id,
-                rel_offset: (span.offset - cur_start) as usize,
-                length: span.length as usize,
+                rel_offset: rel_usize.unwrap_or(0),
+                length: span_len,
             });
         } else {
             out.push(CoalescedRange {
@@ -592,7 +616,7 @@ pub fn coalesce_byte_ranges(
             cur_items = vec![CoalescedSlice {
                 id: span.id,
                 rel_offset: 0,
-                length: span.length as usize,
+                length: span_len,
             }];
         }
     }
@@ -603,7 +627,28 @@ pub fn coalesce_byte_ranges(
         items: cur_items,
     });
 
-    out
+    Ok(out)
+}
+
+/// Coalesce sorted/unsorted byte spans into merged HTTP Range requests (see [`try_coalesce_byte_ranges`]).
+pub fn coalesce_byte_ranges(
+    spans: &[ByteSpan],
+    max_gap_bytes: u64,
+    max_chunk_bytes: u64,
+) -> Vec<CoalescedRange> {
+    if let Ok(v) = try_coalesce_byte_ranges(spans, max_gap_bytes, max_chunk_bytes) {
+        return v;
+    }
+    let safe_spans: Vec<ByteSpan> = spans
+        .iter()
+        .copied()
+        .filter(|s| {
+            s.length > 0
+                && s.offset.checked_add(s.length).is_some()
+                && usize::try_from(s.length).is_ok()
+        })
+        .collect();
+    try_coalesce_byte_ranges(&safe_spans, max_gap_bytes, max_chunk_bytes).unwrap_or_default()
 }
 
 /// Emit a Kerchunk v1 / VirtualiZarr reference JSON document from chunk references.
@@ -1037,10 +1082,15 @@ impl<'a> JsonScanner<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16, HeaderError> {
-        if self.pos + 4 > self.bytes.len() {
+        if self.bytes.len().saturating_sub(self.pos) < 4 {
             return Err(self.err("truncated \\uXXXX escape in JSON string"));
         }
-        let hex = &self.src[self.pos..self.pos + 4];
+        let raw = &self.bytes[self.pos..self.pos + 4];
+        if !raw.iter().all(u8::is_ascii_hexdigit) {
+            return Err(self.err("invalid hex digit in \\uXXXX escape"));
+        }
+        let hex = std::str::from_utf8(raw)
+            .map_err(|_| self.err("invalid hex digit in \\uXXXX escape"))?;
         let val = u16::from_str_radix(hex, 16)
             .map_err(|_| self.err("invalid hex digit in \\uXXXX escape"))?;
         self.pos += 4;
@@ -1617,5 +1667,25 @@ mod tests {
         assert_eq!(coalesced[0].items.len(), 2);
         assert_eq!(coalesced[1].start, 1050);
         assert_eq!(coalesced[1].end_inclusive, 1059);
+    }
+
+    #[test]
+    fn test_untrusted_hex_escape_and_span_overflow_rejected() {
+        let non_ascii_escape = "{\"_offset\":0,\"a\":\"\\u00中\"}";
+        assert!(parse_remote_index(non_ascii_escape, None).is_err());
+
+        let overflow_spans = [ByteSpan {
+            id: 0,
+            offset: u64::MAX,
+            length: 10,
+        }];
+        assert!(try_coalesce_byte_ranges(&overflow_spans, 65536, 8 * 1024 * 1024).is_err());
+
+        let inverted = CoalescedRange {
+            start: 100,
+            end_inclusive: 50,
+            items: Vec::new(),
+        };
+        assert_eq!(inverted.byte_len(), 0);
     }
 }

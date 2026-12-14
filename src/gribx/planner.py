@@ -56,7 +56,6 @@ class IoBudgetPlan(TypedDict):
     leased_host_bytes: int
     oversubscribed: bool
     low_ram_clamped: bool
-    ultra_low_ram_clamped: bool
     env_recommendations: dict[str, str]
     warnings: list[str]
 
@@ -82,7 +81,6 @@ class WorkerPoolPlan(TypedDict):
     waves: int | None
     oversubscribed: bool
     low_ram_clamped: bool
-    ultra_low_ram_clamped: bool
     env_recommendations: dict[str, str]
     warnings: list[str]
 
@@ -225,8 +223,6 @@ def _apply_active_budget_to_io_args(
         extra_private_bytes = int(active["extra_private_bytes"])
     if low_ram_ceiling_bytes is None and active.get("low_ram_ceiling_bytes") is not None:
         low_ram_ceiling_bytes = int(active["low_ram_ceiling_bytes"])
-    if ultra_low_ram_ceiling_bytes is None and active.get("ultra_low_ram_ceiling_bytes") is not None:
-        ultra_low_ram_ceiling_bytes = int(active["ultra_low_ram_ceiling_bytes"])
     if max_wavefront_bytes is None and active.get("max_wavefront_bytes") is not None:
         max_wavefront_bytes = int(active["max_wavefront_bytes"])
     return (
@@ -444,7 +440,6 @@ _PLAN_ATTRS = (
     "shared_mmap_bytes",
     "extra_private_bytes",
     "low_ram_ceiling_bytes",
-    "ultra_low_ram_ceiling_bytes",
     "max_wavefront_bytes",
     "ultra_low_ram_clamped",
     "total_bytes",
@@ -813,35 +808,58 @@ def resource_budget(
     )
 
 
+_U64_MAX = (1 << 64) - 1
+_MEMORY_UNIT_FACTORS: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "k": 1024,
+    "kb": 1024,
+    "kib": 1024,
+    "m": 1024**2,
+    "mb": 1024**2,
+    "mib": 1024**2,
+    "g": 1024**3,
+    "gb": 1024**3,
+    "gib": 1024**3,
+    "t": 1024**4,
+    "tb": 1024**4,
+    "tib": 1024**4,
+}
+
+
 def _parse_env_size_bytes(raw: str | None) -> int | None:
     if raw is None:
         return None
     s = raw.strip()
     if not s:
         return None
-    upper = s.upper()
-    mult = 1
-    for suffix, factor in (
-        ("GIB", 1024**3),
-        ("MIB", 1024**2),
-        ("KIB", 1024),
-        ("GB", 1000**3),
-        ("MB", 1000**2),
-        ("KB", 1000),
-        ("G", 1024**3),
-        ("M", 1024**2),
-        ("K", 1024),
-        ("B", 1),
-    ):
-        if upper.endswith(suffix):
-            s = upper[: -len(suffix)].strip()
-            mult = factor
+    split_idx = len(s)
+    for idx, ch in enumerate(s):
+        if not (ch.isascii() and ch.isdigit()) and ch != ".":
+            split_idx = idx
             break
+    num_str = s[:split_idx]
+    unit = s[split_idx:].strip().lower()
+    if not num_str:
+        return None
+    mult = _MEMORY_UNIT_FACTORS.get(unit)
+    if mult is None:
+        return None
+    if "." not in num_str and num_str.isascii() and num_str.isdigit():
+        int_val = int(num_str)
+        if int_val == 0:
+            return None
+        return min(_U64_MAX, int_val * mult)
     try:
-        val = int(s)
+        float_val = float(num_str)
     except ValueError:
         return None
-    return max(0, val * mult)
+    if not math.isfinite(float_val) or float_val <= 0.0:
+        return None
+    bytes_f = math.floor(float_val * float(mult))
+    if not math.isfinite(bytes_f) or bytes_f < 1.0:
+        return None
+    return min(_U64_MAX, int(bytes_f))
 
 
 def _resolve_ultra_low_ram_ceiling_bytes(explicit: int | None) -> int:
@@ -852,7 +870,10 @@ def _resolve_ultra_low_ram_ceiling_bytes(explicit: int | None) -> int:
         "SKYBORN_ULTRA_LOW_RAM_CEILING_BYTES",
         "FULLPOS_ULTRA_LOW_RAM_CEILING_BYTES",
     ):
-        parsed = _parse_env_size_bytes(os.environ.get(env_key))
+        raw_env = os.environ.get(env_key)
+        if raw_env is not None and raw_env.strip() == "0":
+            return 0
+        parsed = _parse_env_size_bytes(raw_env)
         if parsed is not None:
             return parsed
     return _DEFAULT_ULTRA_LOW_RAM_CEILING_BYTES

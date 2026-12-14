@@ -510,7 +510,8 @@ fn parse_zip_chunks(
                         "Zip64 EOCD offset overflows platform usize",
                     )
                 })?;
-            if z64_eocd_off + 56 > loc_off || data[z64_eocd_off..z64_eocd_off + 4] != ZIP64_EOCD_SIG
+            if z64_eocd_off.checked_add(56).is_none_or(|end| end > loc_off)
+                || data[z64_eocd_off..z64_eocd_off + 4] != ZIP64_EOCD_SIG
             {
                 return Err(archive_err(
                     path,
@@ -661,7 +662,9 @@ fn parse_zip_chunks(
             ));
         }
 
-        if lfh_offset + 30 > cd_offset || data[lfh_offset..lfh_offset + 4] != ZIP_LFH_SIG {
+        if lfh_offset.checked_add(30).is_none_or(|end| end > cd_offset)
+            || data[lfh_offset..lfh_offset + 4] != ZIP_LFH_SIG
+        {
             return Err(archive_err(
                 path,
                 io::ErrorKind::InvalidData,
@@ -864,10 +867,12 @@ fn parse_pax_size_override(payload: &[u8]) -> Option<usize> {
         let rel_space = payload[pos..].iter().position(|&b| b == b' ')?;
         let len_str = std::str::from_utf8(&payload[pos..pos + rel_space]).ok()?;
         let rec_len: usize = len_str.parse().ok()?;
-        if rec_len == 0 || pos + rec_len > payload.len() {
+        let rec_end = pos.checked_add(rec_len)?;
+        let val_start = pos.checked_add(rel_space)?.checked_add(1)?;
+        if rec_len == 0 || rec_end > payload.len() || val_start > rec_end {
             break;
         }
-        let rec = &payload[pos + rel_space + 1..pos + rec_len];
+        let rec = &payload[val_start..rec_end];
         let trimmed = rec.strip_suffix(b"\n").unwrap_or(rec);
         if let Some(val_bytes) = trimmed.strip_prefix(b"size=") {
             if let Ok(s) = std::str::from_utf8(val_bytes) {
@@ -876,7 +881,7 @@ fn parse_pax_size_override(payload: &[u8]) -> Option<usize> {
                 }
             }
         }
-        pos += rec_len;
+        pos = rec_end;
     }
     None
 }
@@ -1382,5 +1387,74 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].as_slice(), g1.as_slice());
+    }
+
+    #[test]
+    fn test_untrusted_pax_and_zip64_offset_overflow_rejected() {
+        assert_eq!(parse_pax_size_override(b"1 a\n"), None);
+        assert_eq!(parse_pax_size_override(b"12 size=128\n"), Some(128));
+
+        // Zip64 EOCD locator pointing to usize::MAX - 10 must return Err without wrapping.
+        let mut z64_bad_eocd = Vec::new();
+        z64_bad_eocd.extend_from_slice(&ZIP64_LOCATOR_SIG);
+        z64_bad_eocd.extend_from_slice(&0u32.to_le_bytes());
+        z64_bad_eocd.extend_from_slice(&((usize::MAX - 10) as u64).to_le_bytes());
+        z64_bad_eocd.extend_from_slice(&1u32.to_le_bytes());
+        z64_bad_eocd.extend_from_slice(&ZIP_EOCD_SIG);
+        z64_bad_eocd.extend_from_slice(&0u16.to_le_bytes());
+        z64_bad_eocd.extend_from_slice(&0u16.to_le_bytes());
+        z64_bad_eocd.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        z64_bad_eocd.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        z64_bad_eocd.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        z64_bad_eocd.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        z64_bad_eocd.extend_from_slice(&0u16.to_le_bytes());
+        let p_eocd = tmp_file("zip64_bad_eocd.zip");
+        std::fs::write(&p_eocd, &z64_bad_eocd).unwrap();
+        let f_eocd = File::open(&p_eocd).unwrap();
+        let m_eocd = Arc::new(unsafe { Mmap::map(&f_eocd).unwrap() });
+        assert!(open_container_chunks(m_eocd, &p_eocd, ContainerKind::Zip).is_err());
+        let _ = std::fs::remove_file(&p_eocd);
+
+        // Zip64 CD entry with LFH offset = usize::MAX - 5 must return Err without wrapping.
+        let mut z64_extra = Vec::new();
+        z64_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        z64_extra.extend_from_slice(&8u16.to_le_bytes());
+        z64_extra.extend_from_slice(&((usize::MAX - 5) as u64).to_le_bytes());
+        let name = b"a.grib2";
+        let mut bad_lfh = Vec::new();
+        bad_lfh.extend_from_slice(&ZIP_CD_SIG);
+        bad_lfh.extend_from_slice(&45u16.to_le_bytes());
+        bad_lfh.extend_from_slice(&45u16.to_le_bytes());
+        bad_lfh.extend_from_slice(&0u16.to_le_bytes());
+        bad_lfh.extend_from_slice(&0u16.to_le_bytes());
+        bad_lfh.extend_from_slice(&0u16.to_le_bytes());
+        bad_lfh.extend_from_slice(&0u16.to_le_bytes());
+        bad_lfh.extend_from_slice(&0u32.to_le_bytes());
+        bad_lfh.extend_from_slice(&10u32.to_le_bytes());
+        bad_lfh.extend_from_slice(&10u32.to_le_bytes());
+        bad_lfh.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        bad_lfh.extend_from_slice(&(z64_extra.len() as u16).to_le_bytes());
+        bad_lfh.extend_from_slice(&0u16.to_le_bytes());
+        bad_lfh.extend_from_slice(&0u16.to_le_bytes());
+        bad_lfh.extend_from_slice(&0u16.to_le_bytes());
+        bad_lfh.extend_from_slice(&0u32.to_le_bytes());
+        bad_lfh.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        bad_lfh.extend_from_slice(name);
+        bad_lfh.extend_from_slice(&z64_extra);
+        let cd_len = bad_lfh.len() as u32;
+        bad_lfh.extend_from_slice(&ZIP_EOCD_SIG);
+        bad_lfh.extend_from_slice(&0u16.to_le_bytes());
+        bad_lfh.extend_from_slice(&0u16.to_le_bytes());
+        bad_lfh.extend_from_slice(&1u16.to_le_bytes());
+        bad_lfh.extend_from_slice(&1u16.to_le_bytes());
+        bad_lfh.extend_from_slice(&cd_len.to_le_bytes());
+        bad_lfh.extend_from_slice(&0u32.to_le_bytes());
+        bad_lfh.extend_from_slice(&0u16.to_le_bytes());
+        let p_lfh = tmp_file("zip64_bad_lfh.zip");
+        std::fs::write(&p_lfh, &bad_lfh).unwrap();
+        let f_lfh = File::open(&p_lfh).unwrap();
+        let m_lfh = Arc::new(unsafe { Mmap::map(&f_lfh).unwrap() });
+        assert!(open_container_chunks(m_lfh, &p_lfh, ContainerKind::Zip).is_err());
+        let _ = std::fs::remove_file(&p_lfh);
     }
 }

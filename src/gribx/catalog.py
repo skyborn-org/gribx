@@ -260,8 +260,15 @@ _XR_OPEN_DATASET_KWARGS = frozenset(
         "errors",
         "prefer_local",
         "definitions_path",
+        "cf_grid_mapping",
+        "fallback",
+        "cache_index",
+        "lock",
+        "indexpath",
     }
 )
+
+_LITERAL_SLASH_COLS = frozenset({"f.file_path", "m.units", "m.name", "m.cf_var_name"})
 
 _TOKEN_RE = re.compile(
     r"""
@@ -337,6 +344,15 @@ def _coerce_scalar(val: Any, kind: str, cast: str) -> Any:
         return int(val)
     if kind == "float":
         return float(val)
+    if kind == "param":
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+        if isinstance(val, float) and val.is_integer():
+            return int(val)
+        s = str(val).strip()
+        if s.isdigit():
+            return int(s)
+        return s
     if kind == "step":
         if isinstance(val, (int, float)) and not isinstance(val, bool):
             return float(val)
@@ -385,8 +401,7 @@ def _expand_numeric_range(
     span = abs(e_val - s_val)
     est_count = int(span / abs(step_val)) + 1
     if est_count > _MAX_SQL_IN_EXPAND:
-        lo, hi = (s_val, e_val) if s_val <= e_val else (e_val, s_val)
-        return None, lo, hi, step_val
+        return None, s_val, e_val, step_val
 
     vals: list[int | float] = []
     cur = s_val
@@ -457,13 +472,17 @@ def _compile_key_value_sql(
 
     if isinstance(raw_val, slice):
         parts: list[str] = []
-        target_col = "m.step_num" if kind == "step" else col
-        if raw_val.start is not None:
-            parts.append(f"{target_col} >= ?")
-            params.append(_coerce_scalar(raw_val.start, kind, cast))
-        if raw_val.stop is not None:
-            parts.append(f"{target_col} <= ?")
-            params.append(_coerce_scalar(raw_val.stop, kind, cast))
+        for op_sql, bound in ((">=", raw_val.start), ("<=", raw_val.stop)):
+            if bound is not None:
+                coerced = _coerce_scalar(bound, kind, cast)
+                if kind == "param":
+                    target_col = "m.param_id" if isinstance(coerced, int) else "m.short_name"
+                elif kind == "step":
+                    target_col = "m.step_num" if isinstance(coerced, (int, float)) else "m.end_step"
+                else:
+                    target_col = col
+                parts.append(f"{target_col} {op_sql} ?")
+                params.append(coerced)
         return "(" + " AND ".join(parts) + ")" if parts else "1 = 1"
 
     if isinstance(raw_val, (list, tuple, set, frozenset, range)):
@@ -472,7 +491,7 @@ def _compile_key_value_sql(
             return "0 = 1"
         return _compile_choices_sql(raw_key, col, kind, cast, items, params, residuals)
 
-    if col != "f.file_path" and isinstance(raw_val, str) and "/" in raw_val:
+    if col not in _LITERAL_SLASH_COLS and isinstance(raw_val, str) and "/" in raw_val:
         segs = [s.strip() for s in raw_val.split("/")]
         if any(not s for s in segs):
             raise ValueError(f"invalid empty segment in MARS list/range {raw_val!r} for {raw_key!r}")
@@ -490,13 +509,20 @@ def _compile_key_value_sql(
                     placeholders = ", ".join("?" for _ in expanded)
                     params.extend(expanded)
                     return f"{col} IN ({placeholders})"
-                params.extend((lo, hi))
-                if abs(step_days) != 1:
-                    residuals.append((raw_key, raw_val))
-                return f"({col} >= ? AND {col} <= ?)"
+                if abs(step_days) == 1:
+                    params.extend((lo, hi))
+                    return f"({col} >= ? AND {col} <= ?)"
+                d0 = _parse_yyyymmdd(start_s)
+                params.extend((lo, hi, d0.strftime("%Y-%m-%d"), abs(step_days)))
+                return (
+                    f"({col} >= ? AND {col} <= ? AND "
+                    f"(CAST(round(julianday(printf('%04d-%02d-%02d', {col} / 10000, "
+                    f"({col} / 100) % 100, {col} % 100)) - julianday(?)) AS INTEGER) % ?) = 0)"
+                )
 
-            as_int = kind in ("int", "time")
-            expanded_num, lo_num, hi_num, step_val = _expand_numeric_range(
+            range_col = "m.param_id" if kind == "param" else col
+            as_int = kind in ("int", "time", "param")
+            expanded_num, s_val, e_val, step_val = _expand_numeric_range(
                 start_s, end_s, by_s, as_int=as_int
             )
             if expanded_num is not None:
@@ -504,10 +530,42 @@ def _compile_key_value_sql(
                     return "0 = 1"
                 placeholders = ", ".join("?" for _ in expanded_num)
                 params.extend(expanded_num)
-                return f"{col} IN ({placeholders})"
-            params.extend((lo_num, hi_num))
-            residuals.append((raw_key, raw_val))
-            return f"({col} >= ? AND {col} <= ?)"
+                return f"{range_col} IN ({placeholders})"
+            lo_num, hi_num = (s_val, e_val) if s_val <= e_val else (e_val, s_val)
+            if isinstance(s_val, int) and isinstance(step_val, int):
+                if abs(step_val) == 1 and as_int:
+                    params.extend((lo_num, hi_num))
+                    return f"({range_col} >= ? AND {range_col} <= ?)"
+                if as_int:
+                    params.extend((lo_num, hi_num, s_val, abs(step_val)))
+                    return (
+                        f"({range_col} >= ? AND {range_col} <= ? AND "
+                        f"(({range_col} - ?) % ?) = 0)"
+                    )
+                params.extend((lo_num, hi_num, s_val, abs(step_val)))
+                return (
+                    f"({range_col} >= ? AND {range_col} <= ? AND "
+                    f"{range_col} = CAST({range_col} AS INTEGER) AND "
+                    f"((CAST({range_col} AS INTEGER) - ?) % ?) = 0)"
+                )
+            max_abs = max(abs(float(s_val)), abs(float(e_val)))
+            tol_bound = 1e-9 * (1.0 + max_abs)
+            params.extend(
+                (
+                    float(lo_num) - tol_bound,
+                    float(hi_num) + tol_bound,
+                    float(s_val),
+                    float(s_val),
+                    float(step_val),
+                    float(step_val),
+                    max_abs,
+                )
+            )
+            return (
+                f"({range_col} >= ? AND {range_col} <= ? AND "
+                f"abs(({range_col} - ?) - round(({range_col} - ?) / ?) * ?) "
+                f"<= (1e-9 * (1.0 + max(abs({range_col}), ?))))"
+            )
 
         return _compile_choices_sql(raw_key, col, kind, cast, segs, params, residuals)
 
@@ -586,19 +644,12 @@ def _compile_choices_sql(
             return "0 = 1"
         return clauses[0] if len(clauses) == 1 else "(" + " OR ".join(clauses) + ")"
 
-    expanded_items: list[Any] = []
-    for item in items:
-        if col != "f.file_path" and isinstance(item, str) and "/" in item:
-            # Nested MARS string inside a list, e.g. ["20240101/to/20240103", "20240110"]
-            sub_sql = _compile_key_value_sql(raw_key, item, params, residuals)
-            if len(items) == 1:
-                return sub_sql
-            # Fallback: evaluate item-by-item as OR
-            sub_parts = [sub_sql]
-            for other in items[1:]:
-                sub_parts.append(_compile_key_value_sql(raw_key, other, params, residuals))
-            return "(" + " OR ".join(sub_parts) + ")"
-        expanded_items.append(_coerce_scalar(item, kind, cast))
+    if col not in _LITERAL_SLASH_COLS and any(
+        isinstance(item, str) and "/" in item for item in items
+    ):
+        sub_parts = [_compile_key_value_sql(raw_key, item, params, residuals) for item in items]
+        return sub_parts[0] if len(sub_parts) == 1 else "(" + " OR ".join(sub_parts) + ")"
+    expanded_items = [_coerce_scalar(item, kind, cast) for item in items]
 
     if len(expanded_items) == 1:
         params.append(expanded_items[0])
@@ -820,9 +871,33 @@ def _compile_where_clause(
     raise TypeError(f"unsupported where clause type {type(clause).__name__}")
 
 
+_SQL_COL_TO_ROW_KEY: dict[str, str] = {
+    "m.data_date": "dataDate",
+    "m.validity_date": "validityDate",
+    "m.data_time": "dataTime",
+    "m.validity_time": "validityTime",
+    "m.step_num": "step",
+    "m.level": "level",
+    "m.param_id": "paramId",
+    "m.edition": "edition",
+    "m.number": "number",
+    "m.total_number": "totalNumber",
+    "m.bits_per_value": "bitsPerValue",
+    "m.number_of_points": "numberOfPoints",
+    "m.ni": "Ni",
+    "m.nj": "Nj",
+    "m.step_units": "stepUnits",
+    "m.msg_index": "msg_index",
+    "m.sub_index": "sub_index",
+    "m.msg_offset": "msg_offset",
+    "m.msg_len": "msg_len",
+}
+
+
 def _matches_residual(row: Mapping[str, Any], raw_key: str, raw_val: str) -> bool:
     """Evaluate residual strided range filters when range cardinality exceeded SQL IN limit."""
-    _, kind, _ = _resolve_column(raw_key)
+    col, kind, _ = _resolve_column(raw_key)
+    row_key = "paramId" if kind == "param" else _SQL_COL_TO_ROW_KEY.get(col, "level")
     segs = [s.strip() for s in raw_val.split("/")]
     start_s, end_s = segs[0], segs[2]
     by_s = segs[4] if len(segs) == 5 else None
@@ -830,7 +905,10 @@ def _matches_residual(row: Mapping[str, Any], raw_key: str, raw_val: str) -> boo
         d0 = _parse_yyyymmdd(start_s)
         d1 = _parse_yyyymmdd(end_s)
         step_days = int(by_s) if by_s is not None else (1 if d1 >= d0 else -1)
-        actual = _parse_yyyymmdd(row["dataDate"])
+        actual_raw = row.get(row_key)
+        if actual_raw is None:
+            return False
+        actual = _parse_yyyymmdd(actual_raw)
         delta = (actual - d0).days
         return delta % abs(step_days) == 0 and (
             (step_days > 0 and d0 <= actual <= d1) or (step_days < 0 and d1 <= actual <= d0)
@@ -838,13 +916,20 @@ def _matches_residual(row: Mapping[str, Any], raw_key: str, raw_val: str) -> boo
     s_val = float(start_s)
     e_val = float(end_s)
     step_val = float(by_s) if by_s is not None else (1.0 if e_val >= s_val else -1.0)
-    col_key = "step" if kind == "step" else "level"
-    actual_v = row.get(col_key)
+    actual_v = row.get(row_key)
     if actual_v is None:
         return False
     actual_f = float(actual_v)
+    tol = 1e-9 * (1.0 + max(abs(actual_f), abs(s_val), abs(e_val)))
+    in_bounds = (
+        (s_val - tol <= actual_f <= e_val + tol)
+        if step_val > 0.0
+        else (e_val - tol <= actual_f <= s_val + tol)
+    )
+    if not in_bounds:
+        return False
     k_est = round((actual_f - s_val) / step_val)
-    return k_est >= 0 and math.isclose(s_val + k_est * step_val, actual_f, rel_tol=1e-9, abs_tol=1e-9)
+    return abs(actual_f - (s_val + k_est * step_val)) <= tol
 
 
 def _normalize_order_by(order_by: str | Sequence[str | tuple[str, str]] | None) -> str:
