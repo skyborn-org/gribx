@@ -155,16 +155,72 @@ pub fn build_subbands(tile: Rect, nl: u8) -> Vec<SubbandGeom> {
     out
 }
 
-/// Symmetric boundary extension index for `n >= 2`.
 #[inline(always)]
-fn sym_ext(idx: isize, n: usize) -> usize {
+fn lift_53_step<const ADD: bool, const ROUND: i64, const SHIFT: u8>(buf: &mut [i64], start: usize) {
+    let n = buf.len();
     debug_assert!(n >= 2);
-    let period = 2 * (n as isize - 1);
-    let mut k = idx.rem_euclid(period);
-    if k >= n as isize {
-        k = period - k;
+    let mut k = if start == 0 {
+        let delta = (buf[1] + buf[1] + ROUND) >> SHIFT;
+        if ADD {
+            buf[0] += delta;
+        } else {
+            buf[0] -= delta;
+        }
+        2
+    } else {
+        1
+    };
+    while k >= 1 && k + 1 < n {
+        let delta = (buf[k - 1] + buf[k + 1] + ROUND) >> SHIFT;
+        if ADD {
+            buf[k] += delta;
+        } else {
+            buf[k] -= delta;
+        }
+        k += 2;
     }
-    k as usize
+    if k == n - 1 {
+        let delta = (buf[n - 2] + buf[n - 2] + ROUND) >> SHIFT;
+        if ADD {
+            buf[n - 1] += delta;
+        } else {
+            buf[n - 1] -= delta;
+        }
+    }
+}
+
+#[inline(always)]
+fn lift_97_step<const SUB: bool>(buf: &mut [f64], start: usize, coeff: f64) {
+    let n = buf.len();
+    debug_assert!(n >= 2);
+    let mut k = if start == 0 {
+        let delta = coeff * (buf[1] + buf[1]);
+        if SUB {
+            buf[0] -= delta;
+        } else {
+            buf[0] += delta;
+        }
+        2
+    } else {
+        1
+    };
+    while k >= 1 && k + 1 < n {
+        let delta = coeff * (buf[k - 1] + buf[k + 1]);
+        if SUB {
+            buf[k] -= delta;
+        } else {
+            buf[k] += delta;
+        }
+        k += 2;
+    }
+    if k == n - 1 {
+        let delta = coeff * (buf[n - 2] + buf[n - 2]);
+        if SUB {
+            buf[n - 1] -= delta;
+        } else {
+            buf[n - 1] += delta;
+        }
+    }
 }
 
 /// 1D forward 5/3 reversible DWT in `i64` on `[i0, i1)` (`buf.len() == i1 - i0`).
@@ -187,22 +243,9 @@ pub fn dwt_53_forward_1d(buf: &mut [i64], i0: usize, low: &mut [i64], high: &mut
     let first_even = i0 & 1;
 
     // Step 1: High-pass prediction at global odd positions.
-    let mut k = first_odd;
-    while k < n {
-        let l = buf[sym_ext(k as isize - 1, n)];
-        let r = buf[sym_ext(k as isize + 1, n)];
-        buf[k] -= (l + r) >> 1;
-        k += 2;
-    }
-
+    lift_53_step::<false, 0, 1>(buf, first_odd);
     // Step 2: Low-pass update at global even positions.
-    let mut k = first_even;
-    while k < n {
-        let l = buf[sym_ext(k as isize - 1, n)];
-        let r = buf[sym_ext(k as isize + 1, n)];
-        buf[k] += (l + r + 2) >> 2;
-        k += 2;
-    }
+    lift_53_step::<true, 2, 2>(buf, first_even);
 
     // De-interleave into low & high.
     let mut li = 0usize;
@@ -249,22 +292,9 @@ pub fn dwt_53_inverse_1d(low: &[i64], high: &[i64], i0: usize, out: &mut [i64]) 
     let first_odd = (i0 & 1) ^ 1;
 
     // Step 1: Undo low-pass update.
-    let mut k = first_even;
-    while k < n {
-        let l = out[sym_ext(k as isize - 1, n)];
-        let r = out[sym_ext(k as isize + 1, n)];
-        out[k] -= (l + r + 2) >> 2;
-        k += 2;
-    }
-
+    lift_53_step::<false, 2, 2>(out, first_even);
     // Step 2: Undo high-pass prediction.
-    let mut k = first_odd;
-    while k < n {
-        let l = out[sym_ext(k as isize - 1, n)];
-        let r = out[sym_ext(k as isize + 1, n)];
-        out[k] += (l + r) >> 1;
-        k += 2;
-    }
+    lift_53_step::<true, 0, 1>(out, first_odd);
 }
 
 // Exact ISO/IEC 15444-1 Table F.4 9/7 lifting constants.
@@ -293,26 +323,10 @@ pub fn dwt_97_forward_1d(buf: &mut [f64], i0: usize, low: &mut [f64], high: &mut
     let first_odd = (i0 & 1) ^ 1;
     let first_even = i0 & 1;
 
-    let mut k = first_odd;
-    while k < n {
-        buf[k] += ALPHA * (buf[sym_ext(k as isize - 1, n)] + buf[sym_ext(k as isize + 1, n)]);
-        k += 2;
-    }
-    let mut k = first_even;
-    while k < n {
-        buf[k] += BETA * (buf[sym_ext(k as isize - 1, n)] + buf[sym_ext(k as isize + 1, n)]);
-        k += 2;
-    }
-    let mut k = first_odd;
-    while k < n {
-        buf[k] += GAMMA * (buf[sym_ext(k as isize - 1, n)] + buf[sym_ext(k as isize + 1, n)]);
-        k += 2;
-    }
-    let mut k = first_even;
-    while k < n {
-        buf[k] += DELTA * (buf[sym_ext(k as isize - 1, n)] + buf[sym_ext(k as isize + 1, n)]);
-        k += 2;
-    }
+    lift_97_step::<false>(buf, first_odd, ALPHA);
+    lift_97_step::<false>(buf, first_even, BETA);
+    lift_97_step::<false>(buf, first_odd, GAMMA);
+    lift_97_step::<false>(buf, first_even, DELTA);
 
     let mut li = 0usize;
     let mut hi = 0usize;
@@ -357,26 +371,10 @@ pub fn dwt_97_inverse_1d(low: &[f64], high: &[f64], i0: usize, out: &mut [f64]) 
     let first_even = i0 & 1;
     let first_odd = (i0 & 1) ^ 1;
 
-    let mut k = first_even;
-    while k < n {
-        out[k] -= DELTA * (out[sym_ext(k as isize - 1, n)] + out[sym_ext(k as isize + 1, n)]);
-        k += 2;
-    }
-    let mut k = first_odd;
-    while k < n {
-        out[k] -= GAMMA * (out[sym_ext(k as isize - 1, n)] + out[sym_ext(k as isize + 1, n)]);
-        k += 2;
-    }
-    let mut k = first_even;
-    while k < n {
-        out[k] -= BETA * (out[sym_ext(k as isize - 1, n)] + out[sym_ext(k as isize + 1, n)]);
-        k += 2;
-    }
-    let mut k = first_odd;
-    while k < n {
-        out[k] -= ALPHA * (out[sym_ext(k as isize - 1, n)] + out[sym_ext(k as isize + 1, n)]);
-        k += 2;
-    }
+    lift_97_step::<true>(out, first_even, DELTA);
+    lift_97_step::<true>(out, first_odd, GAMMA);
+    lift_97_step::<true>(out, first_even, BETA);
+    lift_97_step::<true>(out, first_odd, ALPHA);
 }
 
 /// 2D forward 5/3 reversible DWT across `nl` decomposition levels (ISO `2D_SD`: vertical then horizontal).
@@ -751,6 +749,245 @@ mod tests {
             let recon = dwt_97_inverse_2d(&subs, tile, nl);
             for (a, b) in input.iter().zip(recon.iter()) {
                 assert!((a - b).abs() < 1e-9, "9/7 error too large: {a} vs {b}");
+            }
+        }
+    }
+
+    fn sym_ext_ref(idx: isize, n: usize) -> usize {
+        let period = 2 * (n as isize - 1);
+        let mut k = idx.rem_euclid(period);
+        if k >= n as isize {
+            k = period - k;
+        }
+        k as usize
+    }
+
+    fn dwt_53_forward_1d_ref(buf: &mut [i64], i0: usize, low: &mut [i64], high: &mut [i64]) {
+        let n = buf.len();
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            if i0 & 1 == 0 {
+                low[0] = buf[0];
+            } else {
+                high[0] = buf[0] << 1;
+            }
+            return;
+        }
+        let first_odd = (i0 & 1) ^ 1;
+        let first_even = i0 & 1;
+        let mut k = first_odd;
+        while k < n {
+            buf[k] -=
+                (buf[sym_ext_ref(k as isize - 1, n)] + buf[sym_ext_ref(k as isize + 1, n)]) >> 1;
+            k += 2;
+        }
+        let mut k = first_even;
+        while k < n {
+            buf[k] +=
+                (buf[sym_ext_ref(k as isize - 1, n)] + buf[sym_ext_ref(k as isize + 1, n)] + 2)
+                    >> 2;
+            k += 2;
+        }
+        let mut li = 0usize;
+        let mut hi = 0usize;
+        for (idx, &v) in buf.iter().enumerate() {
+            if (i0 + idx) & 1 == 0 {
+                low[li] = v;
+                li += 1;
+            } else {
+                high[hi] = v;
+                hi += 1;
+            }
+        }
+    }
+
+    fn dwt_53_inverse_1d_ref(low: &[i64], high: &[i64], i0: usize, out: &mut [i64]) {
+        let n = out.len();
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            if i0 & 1 == 0 {
+                out[0] = low[0];
+            } else {
+                out[0] = high[0] >> 1;
+            }
+            return;
+        }
+        let mut li = 0usize;
+        let mut hi = 0usize;
+        for (idx, slot) in out.iter_mut().enumerate() {
+            if (i0 + idx) & 1 == 0 {
+                *slot = low[li];
+                li += 1;
+            } else {
+                *slot = high[hi];
+                hi += 1;
+            }
+        }
+        let first_even = i0 & 1;
+        let first_odd = (i0 & 1) ^ 1;
+        let mut k = first_even;
+        while k < n {
+            out[k] -=
+                (out[sym_ext_ref(k as isize - 1, n)] + out[sym_ext_ref(k as isize + 1, n)] + 2)
+                    >> 2;
+            k += 2;
+        }
+        let mut k = first_odd;
+        while k < n {
+            out[k] +=
+                (out[sym_ext_ref(k as isize - 1, n)] + out[sym_ext_ref(k as isize + 1, n)]) >> 1;
+            k += 2;
+        }
+    }
+
+    fn dwt_97_forward_1d_ref(buf: &mut [f64], i0: usize, low: &mut [f64], high: &mut [f64]) {
+        let n = buf.len();
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            if i0 & 1 == 0 {
+                low[0] = buf[0];
+            } else {
+                high[0] = buf[0] * 2.0;
+            }
+            return;
+        }
+        let first_odd = (i0 & 1) ^ 1;
+        let first_even = i0 & 1;
+        for (start, coeff) in [
+            (first_odd, ALPHA),
+            (first_even, BETA),
+            (first_odd, GAMMA),
+            (first_even, DELTA),
+        ] {
+            let mut k = start;
+            while k < n {
+                buf[k] += coeff
+                    * (buf[sym_ext_ref(k as isize - 1, n)] + buf[sym_ext_ref(k as isize + 1, n)]);
+                k += 2;
+            }
+        }
+        let mut li = 0usize;
+        let mut hi = 0usize;
+        for (idx, &v) in buf.iter().enumerate() {
+            if (i0 + idx) & 1 == 0 {
+                low[li] = v * INV_K_97;
+                li += 1;
+            } else {
+                high[hi] = v * K_97;
+                hi += 1;
+            }
+        }
+    }
+
+    fn dwt_97_inverse_1d_ref(low: &[f64], high: &[f64], i0: usize, out: &mut [f64]) {
+        let n = out.len();
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            if i0 & 1 == 0 {
+                out[0] = low[0];
+            } else {
+                out[0] = high[0] * 0.5;
+            }
+            return;
+        }
+        let mut li = 0usize;
+        let mut hi = 0usize;
+        for (idx, slot) in out.iter_mut().enumerate() {
+            if (i0 + idx) & 1 == 0 {
+                *slot = low[li] * K_97;
+                li += 1;
+            } else {
+                *slot = high[hi] * INV_K_97;
+                hi += 1;
+            }
+        }
+        let first_even = i0 & 1;
+        let first_odd = (i0 & 1) ^ 1;
+        for (start, coeff) in [
+            (first_even, DELTA),
+            (first_odd, GAMMA),
+            (first_even, BETA),
+            (first_odd, ALPHA),
+        ] {
+            let mut k = start;
+            while k < n {
+                out[k] -= coeff
+                    * (out[sym_ext_ref(k as isize - 1, n)] + out[sym_ext_ref(k as isize + 1, n)]);
+                k += 2;
+            }
+        }
+    }
+
+    #[test]
+    fn dwt_1d_peeled_boundaries_match_sym_ext_reference_bit_for_bit() {
+        for n in 1..=33usize {
+            for i0 in 0..=1usize {
+                let i1 = i0 + n;
+                let low_len = ceil_div2(i1) - ceil_div2(i0);
+                let high_len = floor_div2(i1) - floor_div2(i0);
+
+                // 5/3 reversible DWT
+                let orig_i64: Vec<i64> = (0..n)
+                    .map(|k| ((k as i64) * 131 - 500) ^ ((k as i64 & 1) * 77))
+                    .collect();
+                let mut buf_fast = orig_i64.clone();
+                let mut buf_ref = orig_i64.clone();
+                let mut low_fast = vec![0i64; low_len];
+                let mut high_fast = vec![0i64; high_len];
+                let mut low_ref = vec![0i64; low_len];
+                let mut high_ref = vec![0i64; high_len];
+                dwt_53_forward_1d(&mut buf_fast, i0, &mut low_fast, &mut high_fast);
+                dwt_53_forward_1d_ref(&mut buf_ref, i0, &mut low_ref, &mut high_ref);
+                assert_eq!(low_fast, low_ref, "5/3 fwd low n={n} i0={i0}");
+                assert_eq!(high_fast, high_ref, "5/3 fwd high n={n} i0={i0}");
+
+                let mut rec_fast = vec![0i64; n];
+                let mut rec_ref = vec![0i64; n];
+                dwt_53_inverse_1d(&low_fast, &high_fast, i0, &mut rec_fast);
+                dwt_53_inverse_1d_ref(&low_ref, &high_ref, i0, &mut rec_ref);
+                assert_eq!(rec_fast, rec_ref, "5/3 inv n={n} i0={i0}");
+                assert_eq!(rec_fast, orig_i64, "5/3 roundtrip n={n} i0={i0}");
+
+                // 9/7 irreversible DWT (exact IEEE-754 bit parity)
+                let orig_f64: Vec<f64> = (0..n)
+                    .map(|k| ((k as f64) * 1.375 - 17.25) + ((k % 5) as f64) * 0.5)
+                    .collect();
+                let mut buf_f_fast = orig_f64.clone();
+                let mut buf_f_ref = orig_f64.clone();
+                let mut low_f_fast = vec![0.0_f64; low_len];
+                let mut high_f_fast = vec![0.0_f64; high_len];
+                let mut low_f_ref = vec![0.0_f64; low_len];
+                let mut high_f_ref = vec![0.0_f64; high_len];
+                dwt_97_forward_1d(&mut buf_f_fast, i0, &mut low_f_fast, &mut high_f_fast);
+                dwt_97_forward_1d_ref(&mut buf_f_ref, i0, &mut low_f_ref, &mut high_f_ref);
+                assert_eq!(
+                    low_f_fast.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    low_f_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "9/7 fwd low bit mismatch n={n} i0={i0}"
+                );
+                assert_eq!(
+                    high_f_fast.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    high_f_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "9/7 fwd high bit mismatch n={n} i0={i0}"
+                );
+
+                let mut rec_f_fast = vec![0.0_f64; n];
+                let mut rec_f_ref = vec![0.0_f64; n];
+                dwt_97_inverse_1d(&low_f_fast, &high_f_fast, i0, &mut rec_f_fast);
+                dwt_97_inverse_1d_ref(&low_f_ref, &high_f_ref, i0, &mut rec_f_ref);
+                assert_eq!(
+                    rec_f_fast.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    rec_f_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "9/7 inv bit mismatch n={n} i0={i0}"
+                );
             }
         }
     }
