@@ -303,6 +303,80 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// Fast zero-`unsafe` 64-bit MSB register bit-stream reader over a byte slice.
+///
+/// Callers must ensure sufficient remaining bits before calling [`Self::read_u32_fast`]
+/// or [`Self::read_u64_fast`].
+#[derive(Debug, Clone)]
+pub(crate) struct FastBitReader<'a> {
+    rest: &'a [u8],
+    acc: u64,
+    avail: u32,
+}
+
+impl<'a> FastBitReader<'a> {
+    #[inline(always)]
+    pub(crate) fn new(data: &'a [u8]) -> Self {
+        Self {
+            rest: data,
+            acc: 0,
+            avail: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn refill(&mut self) {
+        while self.avail <= 32 {
+            if let Some((chunk, tail)) = self.rest.split_first_chunk::<4>() {
+                self.acc |= (u32::from_be_bytes(*chunk) as u64) << (32 - self.avail);
+                self.avail += 32;
+                self.rest = tail;
+            } else {
+                while self.avail <= 56 {
+                    if let Some((&byte, tail)) = self.rest.split_first() {
+                        self.acc |= (byte as u64) << (56 - self.avail);
+                        self.avail += 8;
+                        self.rest = tail;
+                    } else {
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    /// Read `nbits` (`0..=32`) big-endian bits as an unsigned `u64`.
+    #[inline(always)]
+    pub(crate) fn read_u32_fast(&mut self, nbits: u32) -> u64 {
+        debug_assert!(nbits <= 32);
+        if nbits == 0 {
+            return 0;
+        }
+        if self.avail < nbits {
+            self.refill();
+        }
+        let val = self.acc >> (64 - nbits);
+        self.acc <<= nbits;
+        self.avail -= nbits;
+        val
+    }
+
+    /// Read `nbits` (`0..=64`) big-endian bits as an unsigned `u64`.
+    #[inline(always)]
+    pub(crate) fn read_u64_fast(&mut self, nbits: u32) -> u64 {
+        debug_assert!(nbits <= 64);
+        if nbits <= 32 {
+            self.read_u32_fast(nbits)
+        } else {
+            let hi_bits = nbits - 32;
+            let hi = self.read_u32_fast(hi_bits);
+            let lo = self.read_u32_fast(32);
+            (hi << 32) | lo
+        }
+    }
+}
+
 /// Read `1..=64` bits from `data` starting at `bit_pos`. Caller must verify `bit_pos + nbits <= data.len() * 8`.
 #[inline]
 pub fn read_bits_unchecked(data: &[u8], bit_pos: usize, nbits: usize) -> u64 {
@@ -457,5 +531,77 @@ mod tests {
         assert_eq!(codes_pow10(2), 100.0);
         assert_eq!(codes_pow10(-2), 0.01);
         assert_eq!(codes_pow2(-4), 0.0625);
+    }
+
+    #[test]
+    fn fast_bit_reader_matches_bit_reader_all_widths_and_lengths() {
+        for len in 0..=65usize {
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(131) ^ (i >> 2)) + 17) as u8)
+                .collect();
+            let total_bits = len * 8;
+            for width in 0..=64usize {
+                let mut slow = BitReader::new(&data);
+                let mut fast_u64 = FastBitReader::new(&data);
+                let mut fast_u32 = FastBitReader::new(&data);
+                if width == 0 {
+                    for _ in 0..4 {
+                        assert_eq!(fast_u64.read_u64_fast(0), slow.read_u64(0).unwrap());
+                        assert_eq!(fast_u32.read_u32_fast(0), 0);
+                    }
+                    continue;
+                }
+                let count = total_bits / width;
+                for idx in 0..count {
+                    let expected = slow.read_u64(width).unwrap();
+                    let actual_u64 = fast_u64.read_u64_fast(width as u32);
+                    assert_eq!(
+                        actual_u64, expected,
+                        "u64 mismatch len={len} width={width} idx={idx}"
+                    );
+                    if width <= 32 {
+                        let actual_u32 = fast_u32.read_u32_fast(width as u32);
+                        assert_eq!(
+                            actual_u32, expected,
+                            "u32 mismatch len={len} width={width} idx={idx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_bit_reader_mixed_widths_and_refill_boundaries() {
+        let widths = [
+            0usize, 1, 7, 8, 9, 12, 14, 16, 24, 31, 32, 33, 48, 57, 63, 64, 3, 5, 19, 32, 32, 1,
+        ];
+        for len in 0..=65usize {
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(73) ^ 0xa5) + i) as u8)
+                .collect();
+            for start in 0..widths.len() {
+                let mut slow = BitReader::new(&data);
+                let mut fast = FastBitReader::new(&data);
+                let mut rem = len * 8;
+                for offset in 0..widths.len() * 2 {
+                    let w = widths[(start + offset) % widths.len()];
+                    if w > rem {
+                        break;
+                    }
+                    let expected = slow.read_u64(w).unwrap();
+                    let actual = if w <= 32 && (offset & 1) == 0 {
+                        fast.read_u32_fast(w as u32)
+                    } else {
+                        fast.read_u64_fast(w as u32)
+                    };
+                    assert_eq!(
+                        actual, expected,
+                        "mixed mismatch len={len} start={start} offset={offset} w={w}"
+                    );
+                    rem -= w;
+                }
+            }
+        }
     }
 }

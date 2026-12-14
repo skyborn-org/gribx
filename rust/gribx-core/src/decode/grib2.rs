@@ -5,8 +5,8 @@
 //! and `5.200` (Run Length).
 
 use crate::bitstream::{
-    codes_pow10, codes_pow2, f32_be, read_bits_unchecked, signed2, signed4, u16_be, u32_be,
-    BitReader, OutputSlice,
+    codes_pow10, codes_pow2, f32_be, signed2, signed4, u16_be, u32_be, BitReader, FastBitReader,
+    OutputSlice,
 };
 use crate::decode::bifourier::decode_grib2_bifourier_complex;
 use crate::decode::codecs::{decode_grib2_ccsds, decode_grib2_jpeg2000, decode_grib2_png};
@@ -246,6 +246,101 @@ impl ComplexHeaderLayout {
             BitReader::new(buf_vals),
         ))
     }
+
+    pub(crate) fn open_fast_readers<'a>(
+        &self,
+        payload: &'a [u8],
+        ngroups: usize,
+        bpv: usize,
+        nbits_group_widths: usize,
+        nbits_group_lengths: usize,
+    ) -> Result<
+        (
+            FastBitReader<'a>,
+            FastBitReader<'a>,
+            FastBitReader<'a>,
+            FastBitReader<'a>,
+            usize,
+        ),
+        DecodeError,
+    > {
+        if bpv > 64 || nbits_group_widths > 64 || nbits_group_lengths > 64 {
+            return Err(err_group_width_exceeds_64(
+                bpv.max(nbits_group_widths).max(nbits_group_lengths),
+            ));
+        }
+        if payload.len() < self.hdr_bytes {
+            return Err(err_descriptor_truncated(payload.len()));
+        }
+        let buf_ref = &payload[self.spd_bits / 8..];
+        let buf_width = &payload[self.ref_byte_len..];
+        let buf_length = &payload[self.ref_byte_len + self.width_byte_len..];
+        let buf_vals = &payload[self.hdr_bytes..];
+        let need_ref_bits = ngroups
+            .checked_mul(bpv)
+            .ok_or_else(|| err_invalid_data("GRIB2 complex ref bit count overflow"))?;
+        let need_width_bits = ngroups
+            .checked_mul(nbits_group_widths)
+            .ok_or_else(|| err_invalid_data("GRIB2 complex width bit count overflow"))?;
+        let need_len_bits = ngroups
+            .checked_mul(nbits_group_lengths)
+            .ok_or_else(|| err_invalid_data("GRIB2 complex length bit count overflow"))?;
+        if need_ref_bits > buf_ref.len().saturating_mul(8)
+            || need_width_bits > buf_width.len().saturating_mul(8)
+            || need_len_bits > buf_length.len().saturating_mul(8)
+        {
+            return Err(err_descriptor_truncated(payload.len()));
+        }
+        Ok((
+            FastBitReader::new(buf_ref),
+            FastBitReader::new(buf_width),
+            FastBitReader::new(buf_length),
+            FastBitReader::new(buf_vals),
+            buf_vals.len().saturating_mul(8),
+        ))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_data(msg: &'static str) -> DecodeError {
+    DecodeError::InvalidData {
+        msg: msg.to_string(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_group_width_exceeds_64(nbits: usize) -> DecodeError {
+    DecodeError::InvalidData {
+        msg: format!("complex group bit width {nbits} exceeds 64"),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_group_sum_exceeds_nvals(next: usize, n_vals: usize) -> DecodeError {
+    DecodeError::InvalidData {
+        msg: format!("complex group sum {next} exceeds coded value count {n_vals}"),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_bitstream_truncated(offset: usize) -> DecodeError {
+    DecodeError::Truncated {
+        offset,
+        msg: "unexpected EOF in bit stream",
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_descriptor_truncated(offset: usize) -> DecodeError {
+    DecodeError::Truncated {
+        offset,
+        msg: "GRIB2 complex group descriptor arrays truncated",
+    }
 }
 
 pub(crate) fn compute_complex_header_layout(
@@ -318,14 +413,11 @@ pub(crate) fn compute_complex_group_len(
     if group_idx + 1 == ngroups {
         Ok(true_len_last)
     } else {
-        let sl = usize::try_from(scaled_len).map_err(|_| DecodeError::InvalidData {
-            msg: "GRIB2 complex group length exceeds usize".to_string(),
-        })?;
+        let sl = usize::try_from(scaled_len)
+            .map_err(|_| err_invalid_data("GRIB2 complex group length exceeds usize"))?;
         sl.checked_mul(len_inc)
             .and_then(|v| v.checked_add(ref_group_lengths))
-            .ok_or_else(|| DecodeError::InvalidData {
-                msg: "GRIB2 complex group length overflow".to_string(),
-            })
+            .ok_or_else(|| err_invalid_data("GRIB2 complex group length overflow"))
     }
 }
 
@@ -337,13 +429,9 @@ pub(crate) fn advance_complex_vcount(
 ) -> Result<usize, DecodeError> {
     let next = vcount
         .checked_add(nvals_per_group)
-        .ok_or_else(|| DecodeError::InvalidData {
-            msg: "GRIB2 complex group sum overflow".to_string(),
-        })?;
+        .ok_or_else(|| err_invalid_data("GRIB2 complex group sum overflow"))?;
     if next > n_vals {
-        return Err(DecodeError::InvalidData {
-            msg: format!("complex group sum {next} exceeds coded value count {n_vals}"),
-        });
+        return Err(err_group_sum_exceeds_nvals(next, n_vals));
     }
     Ok(next)
 }
@@ -629,13 +717,13 @@ fn read_next_group_meta(
     true_len_last: usize,
     vcount: usize,
     n_vals: usize,
-    r_ref: &mut BitReader<'_>,
-    r_width: &mut BitReader<'_>,
-    r_len: &mut BitReader<'_>,
+    r_ref: &mut FastBitReader<'_>,
+    r_width: &mut FastBitReader<'_>,
+    r_len: &mut FastBitReader<'_>,
 ) -> Result<(u64, usize, usize), DecodeError> {
-    let group_ref = r_ref.read_u64(bpv)?;
-    let scaled_len = r_len.read_u64(nbits_group_lengths)?;
-    let raw_width = r_width.read_u64(nbits_group_widths)? as usize;
+    let group_ref = r_ref.read_u64_fast(bpv as u32);
+    let scaled_len = r_len.read_u64_fast(nbits_group_lengths as u32);
+    let raw_width = r_width.read_u64_fast(nbits_group_widths as u32) as usize;
 
     let nvals_per_group = compute_complex_group_len(
         group_idx,
@@ -645,16 +733,11 @@ fn read_next_group_meta(
         ref_group_lengths,
         true_len_last,
     )?;
-    let nbits_group_val =
-        raw_width
-            .checked_add(ref_group_widths)
-            .ok_or_else(|| DecodeError::InvalidData {
-                msg: "complex group bit width overflow".to_string(),
-            })?;
+    let nbits_group_val = raw_width
+        .checked_add(ref_group_widths)
+        .ok_or_else(|| err_invalid_data("complex group bit width overflow"))?;
     if nbits_group_val > 64 {
-        return Err(DecodeError::InvalidData {
-            msg: format!("complex group bit width {nbits_group_val} exceeds 64"),
-        });
+        return Err(err_group_width_exceeds_64(nbits_group_val));
     }
     let _ = advance_complex_vcount(vcount, nvals_per_group, n_vals)?;
     Ok((group_ref, nvals_per_group, nbits_group_val))
@@ -669,26 +752,26 @@ fn check_group_bits(
 ) -> Result<usize, DecodeError> {
     let need_bits = nbits
         .checked_mul(count)
-        .ok_or_else(|| DecodeError::InvalidData {
-            msg: "complex group bit length overflow".to_string(),
-        })?;
+        .ok_or_else(|| err_invalid_data("complex group bit length overflow"))?;
     let end_bit = val_bit_pos
         .checked_add(need_bits)
-        .ok_or_else(|| DecodeError::InvalidData {
-            msg: "complex group bit offset overflow".to_string(),
-        })?;
+        .ok_or_else(|| err_invalid_data("complex group bit offset overflow"))?;
     if end_bit > buf_vals_bits {
-        return Err(DecodeError::Truncated {
-            offset: val_bit_pos / 8,
-            msg: "unexpected EOF in bit stream",
-        });
+        return Err(err_bitstream_truncated(val_bit_pos / 8));
     }
     Ok(end_bit)
 }
 
 trait ComplexI64Sink {
     fn fill_const(&mut self, start: usize, count: usize, val: i64);
-    fn write_val(&mut self, idx: usize, val: i64);
+    fn unpack_slice(
+        &mut self,
+        start: usize,
+        count: usize,
+        group_ref: i64,
+        nbits: u32,
+        r_vals: &mut FastBitReader<'_>,
+    );
 }
 
 struct I64SliceSink<'a>(&'a mut [i64]);
@@ -700,8 +783,28 @@ impl<'a> ComplexI64Sink for I64SliceSink<'a> {
     }
 
     #[inline(always)]
-    fn write_val(&mut self, idx: usize, val: i64) {
-        self.0[idx] = val;
+    fn unpack_slice(
+        &mut self,
+        start: usize,
+        count: usize,
+        group_ref: i64,
+        nbits: u32,
+        r_vals: &mut FastBitReader<'_>,
+    ) {
+        let dst = &mut self.0[start..start + count];
+        if nbits == 0 {
+            dst.fill(group_ref);
+        } else if nbits <= 32 {
+            for slot in dst {
+                let delta = r_vals.read_u32_fast(nbits) as i64;
+                *slot = group_ref + delta;
+            }
+        } else {
+            for slot in dst {
+                let delta = r_vals.read_u64_fast(nbits) as i64;
+                *slot = group_ref + delta;
+            }
+        }
     }
 }
 
@@ -721,61 +824,239 @@ impl<'a, T: FloatSlot, const UNIT_D: bool> ComplexI64Sink for ComplexScaledSink<
     }
 
     #[inline(always)]
-    fn write_val(&mut self, idx: usize, val: i64) {
-        self.dst[idx] =
-            scale_sample::<T, UNIT_D>(val as f64, self.ref_val, self.bin_scale, self.dec_scale);
+    fn unpack_slice(
+        &mut self,
+        start: usize,
+        count: usize,
+        group_ref: i64,
+        nbits: u32,
+        r_vals: &mut FastBitReader<'_>,
+    ) {
+        let ref_val = self.ref_val;
+        let bin_scale = self.bin_scale;
+        let dec_scale = self.dec_scale;
+        let dst = &mut self.dst[start..start + count];
+        if nbits == 0 {
+            let scaled = scale_sample::<T, UNIT_D>(group_ref as f64, ref_val, bin_scale, dec_scale);
+            dst.fill(scaled);
+        } else if nbits <= 32 {
+            for slot in dst {
+                let delta = r_vals.read_u32_fast(nbits) as i64;
+                *slot = scale_sample::<T, UNIT_D>(
+                    (group_ref + delta) as f64,
+                    ref_val,
+                    bin_scale,
+                    dec_scale,
+                );
+            }
+        } else {
+            for slot in dst {
+                let delta = r_vals.read_u64_fast(nbits) as i64;
+                *slot = scale_sample::<T, UNIT_D>(
+                    (group_ref + delta) as f64,
+                    ref_val,
+                    bin_scale,
+                    dec_scale,
+                );
+            }
+        }
     }
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn unpack_group_no_missing<S: ComplexI64Sink>(
-    sink: &mut S,
-    start: usize,
-    count: usize,
-    group_ref: i64,
-    nbits: usize,
-    buf_vals: &[u8],
-    buf_vals_bits: usize,
-    val_bit_pos: &mut usize,
+struct ComplexSpdScaledSink<'a, T: FloatSlot, const UNIT_D: bool, const ORDER: usize> {
+    dst: &'a mut [T],
+    ref_val: f64,
+    bin_scale: f64,
+    dec_scale: f64,
+    bias: i64,
+    extras: [i64; 2],
+    penultimate: i64,
+    last: i64,
+    pos: usize,
+}
+
+impl<'a, T: FloatSlot, const UNIT_D: bool, const ORDER: usize>
+    ComplexSpdScaledSink<'a, T, UNIT_D, ORDER>
+{
+    #[inline(always)]
+    fn new(
+        dst: &'a mut [T],
+        ref_val: f64,
+        bin_scale: f64,
+        dec_scale: f64,
+        bias: i64,
+        extras: [i64; 2],
+    ) -> Self {
+        Self {
+            dst,
+            ref_val,
+            bin_scale,
+            dec_scale,
+            bias,
+            extras,
+            penultimate: 0,
+            last: 0,
+            pos: 0,
+        }
+    }
+}
+
+impl<'a, T: FloatSlot, const UNIT_D: bool, const ORDER: usize> ComplexI64Sink
+    for ComplexSpdScaledSink<'a, T, UNIT_D, ORDER>
+{
+    #[inline(always)]
+    fn fill_const(&mut self, start: usize, count: usize, val: i64) {
+        let mut empty = FastBitReader::new(&[]);
+        self.unpack_slice(start, count, val, 0, &mut empty);
+    }
+
+    #[inline(always)]
+    fn unpack_slice(
+        &mut self,
+        start: usize,
+        count: usize,
+        group_ref: i64,
+        nbits: u32,
+        r_vals: &mut FastBitReader<'_>,
+    ) {
+        let ref_val = self.ref_val;
+        let bin_scale = self.bin_scale;
+        let dec_scale = self.dec_scale;
+        let bias = self.bias;
+        let dst = &mut self.dst[start..start + count];
+        let mut idx = 0usize;
+        while self.pos < ORDER && idx < dst.len() {
+            if nbits > 0 {
+                if nbits <= 32 {
+                    let _ = r_vals.read_u32_fast(nbits);
+                } else {
+                    let _ = r_vals.read_u64_fast(nbits);
+                }
+            }
+            let v = self.extras[self.pos];
+            self.penultimate = self.last;
+            self.last = v;
+            dst[idx] = scale_sample::<T, UNIT_D>(v as f64, ref_val, bin_scale, dec_scale);
+            self.pos += 1;
+            idx += 1;
+        }
+        let rest = &mut dst[idx..];
+        let rest_len = rest.len();
+        if rest_len == 0 {
+            return;
+        }
+        let mut penultimate = self.penultimate;
+        let mut last = self.last;
+        if nbits == 0 {
+            for slot in rest {
+                let v = if ORDER == 1 {
+                    group_ref.wrapping_add(last).wrapping_add(bias)
+                } else {
+                    group_ref
+                        .wrapping_add(bias)
+                        .wrapping_add(last)
+                        .wrapping_add(last)
+                        .wrapping_sub(penultimate)
+                };
+                penultimate = last;
+                last = v;
+                *slot = scale_sample::<T, UNIT_D>(v as f64, ref_val, bin_scale, dec_scale);
+            }
+        } else if nbits <= 32 {
+            for slot in rest {
+                let raw = group_ref + (r_vals.read_u32_fast(nbits) as i64);
+                let v = if ORDER == 1 {
+                    raw.wrapping_add(last).wrapping_add(bias)
+                } else {
+                    raw.wrapping_add(bias)
+                        .wrapping_add(last)
+                        .wrapping_add(last)
+                        .wrapping_sub(penultimate)
+                };
+                penultimate = last;
+                last = v;
+                *slot = scale_sample::<T, UNIT_D>(v as f64, ref_val, bin_scale, dec_scale);
+            }
+        } else {
+            for slot in rest {
+                let raw = group_ref + (r_vals.read_u64_fast(nbits) as i64);
+                let v = if ORDER == 1 {
+                    raw.wrapping_add(last).wrapping_add(bias)
+                } else {
+                    raw.wrapping_add(bias)
+                        .wrapping_add(last)
+                        .wrapping_add(last)
+                        .wrapping_sub(penultimate)
+                };
+                penultimate = last;
+                last = v;
+                *slot = scale_sample::<T, UNIT_D>(v as f64, ref_val, bin_scale, dec_scale);
+            }
+        }
+        self.penultimate = penultimate;
+        self.last = last;
+        self.pos += rest_len;
+    }
+}
+
+fn dispatch_complex_fused<T: FloatSlot, const UNIT_D: bool>(
+    hdr: &ComplexHeader,
+    layout: &ComplexHeaderLayout,
+    payload: &[u8],
+    dst: &mut [T],
 ) -> Result<(), DecodeError> {
-    if nbits == 0 {
-        sink.fill_const(start, count, group_ref);
-        return Ok(());
+    if hdr.order_spd == 0 {
+        return decode_complex_no_missing_groups(
+            hdr,
+            layout,
+            payload,
+            &mut ComplexScaledSink::<T, UNIT_D> {
+                dst,
+                ref_val: hdr.ref_val,
+                bin_scale: hdr.binary_s,
+                dec_scale: hdr.decimal_s,
+            },
+        );
     }
-    if count == 0 {
-        return Ok(());
+    if payload.len() < layout.hdr_bytes {
+        return Err(err_descriptor_truncated(payload.len()));
     }
-    let end_bit = check_group_bits(buf_vals_bits, *val_bit_pos, nbits, count)?;
-    let mut bp = *val_bit_pos;
-    if nbits <= 57 && ((end_bit - nbits) >> 3) + 8 <= buf_vals.len() {
-        let shift_r = 64 - nbits;
-        for j in 0..count {
-            let byte_idx = bp >> 3;
-            let bit_off = bp & 7;
-            let word = u64::from_be_bytes([
-                buf_vals[byte_idx],
-                buf_vals[byte_idx + 1],
-                buf_vals[byte_idx + 2],
-                buf_vals[byte_idx + 3],
-                buf_vals[byte_idx + 4],
-                buf_vals[byte_idx + 5],
-                buf_vals[byte_idx + 6],
-                buf_vals[byte_idx + 7],
-            ]);
-            let delta = ((word << bit_off) >> shift_r) as i64;
-            sink.write_val(start + j, group_ref + delta);
-            bp += nbits;
-        }
+    let mut r_spd = BitReader::new(payload);
+    let extra_bits = hdr.octets_extra * 8;
+    let mut extras = [0i64; 2];
+    for slot in extras[..hdr.order_spd].iter_mut() {
+        *slot = r_spd.read_u64(extra_bits)? as i64;
+    }
+    let bias = r_spd.read_signed_sm(extra_bits)?;
+    if hdr.order_spd == 1 {
+        decode_complex_no_missing_groups(
+            hdr,
+            layout,
+            payload,
+            &mut ComplexSpdScaledSink::<T, UNIT_D, 1>::new(
+                dst,
+                hdr.ref_val,
+                hdr.binary_s,
+                hdr.decimal_s,
+                bias,
+                extras,
+            ),
+        )
     } else {
-        for j in 0..count {
-            let delta = read_bits_unchecked(buf_vals, bp, nbits) as i64;
-            sink.write_val(start + j, group_ref + delta);
-            bp += nbits;
-        }
+        decode_complex_no_missing_groups(
+            hdr,
+            layout,
+            payload,
+            &mut ComplexSpdScaledSink::<T, UNIT_D, 2>::new(
+                dst,
+                hdr.ref_val,
+                hdr.binary_s,
+                hdr.decimal_s,
+                bias,
+                extras,
+            ),
+        )
     }
-    *val_bit_pos = end_bit;
-    Ok(())
 }
 
 fn decode_complex_no_missing_groups<S: ComplexI64Sink>(
@@ -784,9 +1065,13 @@ fn decode_complex_no_missing_groups<S: ComplexI64Sink>(
     payload: &[u8],
     sink: &mut S,
 ) -> Result<(), DecodeError> {
-    let (mut r_ref, mut r_width, mut r_len, _) = layout.open_readers(payload)?;
-    let buf_vals = &payload[layout.hdr_bytes..];
-    let buf_vals_bits = buf_vals.len() * 8;
+    let (mut r_ref, mut r_width, mut r_len, mut r_vals, buf_vals_bits) = layout.open_fast_readers(
+        payload,
+        hdr.ngroups,
+        hdr.bpv,
+        hdr.nbits_group_widths,
+        hdr.nbits_group_lengths,
+    )?;
     let mut val_bit_pos = 0usize;
     let mut vcount = 0usize;
     for i in 0..hdr.ngroups {
@@ -806,17 +1091,20 @@ fn decode_complex_no_missing_groups<S: ComplexI64Sink>(
             &mut r_width,
             &mut r_len,
         )?;
-        unpack_group_no_missing(
-            sink,
-            vcount,
-            nvals_per_group,
-            group_ref as i64,
-            nbits_group_val,
-            buf_vals,
-            buf_vals_bits,
-            &mut val_bit_pos,
-        )?;
-        vcount += nvals_per_group;
+        if nvals_per_group > 0 {
+            if nbits_group_val > 0 {
+                val_bit_pos =
+                    check_group_bits(buf_vals_bits, val_bit_pos, nbits_group_val, nvals_per_group)?;
+            }
+            sink.unpack_slice(
+                vcount,
+                nvals_per_group,
+                group_ref as i64,
+                nbits_group_val as u32,
+                &mut r_vals,
+            );
+            vcount += nvals_per_group;
+        }
     }
     if vcount < hdr.n_vals {
         sink.fill_const(vcount, hdr.n_vals - vcount, 0);
@@ -862,27 +1150,7 @@ fn decode_grib2_complex_to_ints_from_hdr(
     )?;
 
     if hdr.bpv > 32 || hdr.octets_extra > 4 || hdr.max_group_width_bound > 32 {
-        let (mut r_ref, mut r_width, mut r_len, _) = layout.open_readers(payload)?;
-        let buf_vals = &payload[layout.hdr_bytes..];
-        let sec_val = decode_grib2_complex_wide_ints(
-            hdr.bpv,
-            hdr.missing_mgmt,
-            hdr.ngroups,
-            hdr.ref_group_widths,
-            hdr.nbits_group_widths,
-            hdr.ref_group_lengths,
-            hdr.len_inc,
-            hdr.true_len_last,
-            hdr.nbits_group_lengths,
-            hdr.order_spd,
-            hdr.octets_extra,
-            payload,
-            &mut r_ref,
-            &mut r_width,
-            &mut r_len,
-            buf_vals,
-            hdr.n_vals,
-        )?;
+        let sec_val = decode_grib2_complex_wide_ints(hdr, &layout, payload)?;
         return Ok(ComplexUnpacked {
             ints: ComplexInts::I128(sec_val),
             bin_scale: hdr.binary_s,
@@ -904,9 +1172,14 @@ fn decode_grib2_complex_to_ints_from_hdr(
                 ),
             });
         }
-        let (mut r_ref, mut r_width, mut r_len, _) = layout.open_readers(payload)?;
-        let buf_vals = &payload[layout.hdr_bytes..];
-        let buf_vals_bits = buf_vals.len() * 8;
+        let (mut r_ref, mut r_width, mut r_len, mut r_vals, buf_vals_bits) = layout
+            .open_fast_readers(
+                payload,
+                hdr.ngroups,
+                hdr.bpv,
+                hdr.nbits_group_widths,
+                hdr.nbits_group_lengths,
+            )?;
         let mut val_bit_pos = 0usize;
         let mut vcount = 0usize;
         let maxn_bpv = maxn_for_bits(hdr.bpv) as i64;
@@ -942,14 +1215,15 @@ fn decode_grib2_complex_to_ints_from_hdr(
                     group_ref
                 });
             } else if nvals_per_group > 0 {
-                let end_bit =
+                val_bit_pos =
                     check_group_bits(buf_vals_bits, val_bit_pos, nbits_group_val, nvals_per_group)?;
                 let maxn_w = maxn_for_bits(nbits_group_val);
+                let nbits = nbits_group_val as u32;
+                let dst = &mut sec_val[vcount..vcount + nvals_per_group];
                 if hdr.missing_mgmt == 1 {
-                    for j in 0..nvals_per_group {
-                        let tmp = read_bits_unchecked(buf_vals, val_bit_pos, nbits_group_val);
-                        val_bit_pos += nbits_group_val;
-                        sec_val[vcount + j] = if tmp == maxn_w {
+                    for slot in dst {
+                        let tmp = r_vals.read_u32_fast(nbits);
+                        *slot = if tmp == maxn_w {
                             i64::MAX
                         } else {
                             group_ref + (tmp as i64)
@@ -957,17 +1231,15 @@ fn decode_grib2_complex_to_ints_from_hdr(
                     }
                 } else {
                     let maxn2_w = maxn_w.saturating_sub(1);
-                    for j in 0..nvals_per_group {
-                        let tmp = read_bits_unchecked(buf_vals, val_bit_pos, nbits_group_val);
-                        val_bit_pos += nbits_group_val;
-                        sec_val[vcount + j] = if tmp == maxn_w || tmp == maxn2_w {
+                    for slot in dst {
+                        let tmp = r_vals.read_u32_fast(nbits);
+                        *slot = if tmp == maxn_w || tmp == maxn2_w {
                             i64::MAX
                         } else {
                             group_ref + (tmp as i64)
                         };
                     }
                 }
-                debug_assert_eq!(val_bit_pos, end_bit);
             }
             vcount += nvals_per_group;
         }
@@ -981,7 +1253,13 @@ fn decode_grib2_complex_to_ints_from_hdr(
             *slot = r_spd.read_u64(extra_bits)? as i64;
         }
         let bias = r_spd.read_signed_sm(extra_bits)?;
-        post_process_spd(&mut sec_val, hdr.order_spd, bias, extras);
+        post_process_spd(
+            &mut sec_val,
+            hdr.order_spd,
+            bias,
+            extras,
+            hdr.missing_mgmt != 0,
+        );
     }
 
     Ok(ComplexUnpacked {
@@ -1004,10 +1282,10 @@ fn decode_grib2_complex(
     out: &mut OutputSlice<'_>,
 ) -> Result<(), DecodeError> {
     let hdr = parse_complex_header(tpl, drt, n_points, bitmap)?;
-    if hdr.order_spd == 0
-        && bitmap.is_none()
+    if bitmap.is_none()
         && hdr.missing_mgmt == 0
         && hdr.bpv <= 32
+        && hdr.octets_extra <= 4
         && hdr.max_group_width_bound <= 32
     {
         if out.len() < n_points {
@@ -1025,55 +1303,23 @@ fn decode_grib2_complex(
             hdr.bpv,
             hdr.nbits_group_widths,
             hdr.nbits_group_lengths,
-            0,
-            0,
+            hdr.order_spd,
+            hdr.octets_extra,
         )?;
         let unit_d = hdr.decimal_s == 1.0;
         match (out, unit_d) {
-            (OutputSlice::F32(dst), true) => decode_complex_no_missing_groups(
-                &hdr,
-                &layout,
-                payload,
-                &mut ComplexScaledSink::<f32, true> {
-                    dst: &mut dst[..n_points],
-                    ref_val: hdr.ref_val,
-                    bin_scale: hdr.binary_s,
-                    dec_scale: hdr.decimal_s,
-                },
-            )?,
-            (OutputSlice::F32(dst), false) => decode_complex_no_missing_groups(
-                &hdr,
-                &layout,
-                payload,
-                &mut ComplexScaledSink::<f32, false> {
-                    dst: &mut dst[..n_points],
-                    ref_val: hdr.ref_val,
-                    bin_scale: hdr.binary_s,
-                    dec_scale: hdr.decimal_s,
-                },
-            )?,
-            (OutputSlice::F64(dst), true) => decode_complex_no_missing_groups(
-                &hdr,
-                &layout,
-                payload,
-                &mut ComplexScaledSink::<f64, true> {
-                    dst: &mut dst[..n_points],
-                    ref_val: hdr.ref_val,
-                    bin_scale: hdr.binary_s,
-                    dec_scale: hdr.decimal_s,
-                },
-            )?,
-            (OutputSlice::F64(dst), false) => decode_complex_no_missing_groups(
-                &hdr,
-                &layout,
-                payload,
-                &mut ComplexScaledSink::<f64, false> {
-                    dst: &mut dst[..n_points],
-                    ref_val: hdr.ref_val,
-                    bin_scale: hdr.binary_s,
-                    dec_scale: hdr.decimal_s,
-                },
-            )?,
+            (OutputSlice::F32(dst), true) => {
+                dispatch_complex_fused::<f32, true>(&hdr, &layout, payload, &mut dst[..n_points])?
+            }
+            (OutputSlice::F32(dst), false) => {
+                dispatch_complex_fused::<f32, false>(&hdr, &layout, payload, &mut dst[..n_points])?
+            }
+            (OutputSlice::F64(dst), true) => {
+                dispatch_complex_fused::<f64, true>(&hdr, &layout, payload, &mut dst[..n_points])?
+            }
+            (OutputSlice::F64(dst), false) => {
+                dispatch_complex_fused::<f64, false>(&hdr, &layout, payload, &mut dst[..n_points])?
+            }
         }
         return Ok(());
     }
@@ -1129,7 +1375,47 @@ fn decode_grib2_complex(
 }
 
 /// Port of `DataG22OrderPacking.cc:298-357`.
-fn post_process_spd(vals: &mut [i64], order: usize, bias: i64, extras: [i64; 2]) {
+fn post_process_spd(
+    vals: &mut [i64],
+    order: usize,
+    bias: i64,
+    extras: [i64; 2],
+    check_missing: bool,
+) {
+    if !check_missing {
+        if order == 1 {
+            if let Some((first, tail)) = vals.split_first_mut() {
+                let mut last = extras[0];
+                *first = last;
+                for slot in tail {
+                    let v = slot.wrapping_add(last).wrapping_add(bias);
+                    *slot = v;
+                    last = v;
+                }
+            }
+        } else if order == 2 {
+            if vals.len() >= 2 {
+                let mut penultimate = extras[0];
+                let mut last = extras[1];
+                vals[0] = penultimate;
+                vals[1] = last;
+                for slot in &mut vals[2..] {
+                    let v = slot
+                        .wrapping_add(bias)
+                        .wrapping_add(last)
+                        .wrapping_add(last)
+                        .wrapping_sub(penultimate);
+                    *slot = v;
+                    penultimate = last;
+                    last = v;
+                }
+            } else if let Some(first) = vals.first_mut() {
+                *first = extras[0];
+            }
+        }
+        return;
+    }
+
     let mut j = 0usize;
     let len = vals.len();
     if order == 1 {
@@ -1188,54 +1474,45 @@ fn post_process_spd(vals: &mut [i64], order: usize, bias: i64, extras: [i64; 2])
 
 /// Wide (`33..=64`-bit) GRIB2 complex / spatial differencing decoder using `i128` arithmetic
 /// (`i128::MIN` missing sentinel) so `<=32-bit` hot paths stay branch-free and zero-overhead.
-#[allow(clippy::too_many_arguments)]
 fn decode_grib2_complex_wide_ints(
-    bpv: usize,
-    missing_mgmt: u8,
-    ngroups: usize,
-    ref_group_widths: usize,
-    nbits_group_widths: usize,
-    ref_group_lengths: usize,
-    len_inc: usize,
-    true_len_last: usize,
-    nbits_group_lengths: usize,
-    order_spd: usize,
-    octets_extra: usize,
-    buf_ref: &[u8],
-    r_ref: &mut BitReader<'_>,
-    r_width: &mut BitReader<'_>,
-    r_len: &mut BitReader<'_>,
-    buf_vals: &[u8],
-    n_vals: usize,
+    hdr: &ComplexHeader,
+    layout: &ComplexHeaderLayout,
+    payload: &[u8],
 ) -> Result<Vec<i128>, DecodeError> {
-    let mut sec_val = vec![0i128; n_vals];
-    let buf_vals_bits = buf_vals.len() * 8;
+    let (mut r_ref, mut r_width, mut r_len, mut r_vals, buf_vals_bits) = layout.open_fast_readers(
+        payload,
+        hdr.ngroups,
+        hdr.bpv,
+        hdr.nbits_group_widths,
+        hdr.nbits_group_lengths,
+    )?;
+    let mut sec_val = vec![0i128; hdr.n_vals];
     let mut val_bit_pos = 0usize;
     let mut vcount = 0usize;
-    let maxn_bpv = maxn_for_bits(bpv);
+    let maxn_bpv = maxn_for_bits(hdr.bpv);
     let maxn2_bpv = maxn_bpv.saturating_sub(1);
 
-    for i in 0..ngroups {
+    for i in 0..hdr.ngroups {
         let (group_ref, nvals_per_group, nbits_group_val) = read_next_group_meta(
             i,
-            ngroups,
-            bpv,
-            nbits_group_widths,
-            ref_group_widths,
-            nbits_group_lengths,
-            len_inc,
-            ref_group_lengths,
-            true_len_last,
+            hdr.ngroups,
+            hdr.bpv,
+            hdr.nbits_group_widths,
+            hdr.ref_group_widths,
+            hdr.nbits_group_lengths,
+            hdr.len_inc,
+            hdr.ref_group_lengths,
+            hdr.true_len_last,
             vcount,
-            n_vals,
-            r_ref,
-            r_width,
-            r_len,
+            hdr.n_vals,
+            &mut r_ref,
+            &mut r_width,
+            &mut r_len,
         )?;
 
         let gref_i128 = group_ref as i128;
         if nbits_group_val == 0 {
-            let fill_v = match missing_mgmt {
+            let fill_v = match hdr.missing_mgmt {
                 0 => gref_i128,
                 1 => {
                     if group_ref == maxn_bpv {
@@ -1259,23 +1536,22 @@ fn decode_grib2_complex_wide_ints(
             };
             sec_val[vcount..vcount + nvals_per_group].fill(fill_v);
         } else {
-            let end_bit =
+            val_bit_pos =
                 check_group_bits(buf_vals_bits, val_bit_pos, nbits_group_val, nvals_per_group)?;
             let maxn_w = maxn_for_bits(nbits_group_val);
-            match missing_mgmt {
+            let nbits = nbits_group_val as u32;
+            let dst = &mut sec_val[vcount..vcount + nvals_per_group];
+            match hdr.missing_mgmt {
                 0 => {
-                    for j in 0..nvals_per_group {
-                        let delta =
-                            read_bits_unchecked(buf_vals, val_bit_pos, nbits_group_val) as i128;
-                        val_bit_pos += nbits_group_val;
-                        sec_val[vcount + j] = gref_i128 + delta;
+                    for slot in dst {
+                        let delta = r_vals.read_u64_fast(nbits) as i128;
+                        *slot = gref_i128 + delta;
                     }
                 }
                 1 => {
-                    for j in 0..nvals_per_group {
-                        let tmp = read_bits_unchecked(buf_vals, val_bit_pos, nbits_group_val);
-                        val_bit_pos += nbits_group_val;
-                        sec_val[vcount + j] = if tmp == maxn_w {
+                    for slot in dst {
+                        let tmp = r_vals.read_u64_fast(nbits);
+                        *slot = if tmp == maxn_w {
                             i128::MIN
                         } else {
                             gref_i128 + (tmp as i128)
@@ -1284,10 +1560,9 @@ fn decode_grib2_complex_wide_ints(
                 }
                 2 => {
                     let maxn2_w = maxn_w.saturating_sub(1);
-                    for j in 0..nvals_per_group {
-                        let tmp = read_bits_unchecked(buf_vals, val_bit_pos, nbits_group_val);
-                        val_bit_pos += nbits_group_val;
-                        sec_val[vcount + j] = if tmp == maxn_w || tmp == maxn2_w {
+                    for slot in dst {
+                        let tmp = r_vals.read_u64_fast(nbits);
+                        *slot = if tmp == maxn_w || tmp == maxn2_w {
                             i128::MIN
                         } else {
                             gref_i128 + (tmp as i128)
@@ -1300,20 +1575,19 @@ fn decode_grib2_complex_wide_ints(
                     });
                 }
             }
-            debug_assert_eq!(val_bit_pos, end_bit);
         }
         vcount += nvals_per_group;
     }
 
-    if order_spd > 0 {
-        let mut r_spd = BitReader::new(buf_ref);
-        let extra_bits = octets_extra * 8;
+    if hdr.order_spd > 0 {
+        let mut r_spd = BitReader::new(payload);
+        let extra_bits = hdr.octets_extra * 8;
         let mut extras = [0i128; 2];
-        for slot in extras[..order_spd].iter_mut() {
+        for slot in extras[..hdr.order_spd].iter_mut() {
             *slot = r_spd.read_u64(extra_bits)? as i128;
         }
         let bias = r_spd.read_signed_sm(extra_bits)? as i128;
-        post_process_spd_i128(&mut sec_val, order_spd, bias, extras);
+        post_process_spd_i128(&mut sec_val, hdr.order_spd, bias, extras);
     }
 
     Ok(sec_val)
