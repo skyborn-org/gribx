@@ -316,15 +316,37 @@ def test_gdt_3_13_23_33_lam_and_3_61_62_63_bifourier_and_3_53_parity():
     try:
         ec_lats = eccodes.codes_get_array(gid, "latitudes").reshape(2, 2)
         ec_lons = eccodes.codes_get_array(gid, "longitudes").reshape(2, 2)
+        i_neg = bool(eccodes.codes_get(gid, "iScansNegatively"))
+        j_pos = bool(eccodes.codes_get(gid, "jScansPositively"))
+        j_consec = bool(eccodes.codes_get(gid, "jPointsAreConsecutive"))
+        ec_triplets = {
+            (round(float(d["lat"]), 5), round(float(d["lon"]) % 360.0, 5)): float(d["value"])
+            for d in eccodes.codes_grib_get_data(gid)
+        }
     finally:
         eccodes.codes_release(gid)
+
+    exp_lats = ec_lats if j_pos else ec_lats[::-1, :]
+    exp_lons = ec_lons if j_pos else ec_lons[::-1, :]
+    if i_neg:
+        exp_lats = exp_lats[:, ::-1]
+        exp_lons = exp_lons[:, ::-1]
+    if j_consec:
+        exp_lats = exp_lats.T
+        exp_lons = exp_lons.T
 
     idx_33 = gribx.GribIndex.from_bytes(raw_33)
     assert idx_33.metadata()[0]["gridType"] == "lambert_lam"
     c33 = idx_33.grid_coordinates(0)
     assert c33["kind"] == "regular_2d"
-    np.testing.assert_allclose(c33["latitudes"], ec_lats, atol=1e-5)
-    np.testing.assert_allclose(c33["longitudes"], ec_lons, atol=1e-5)
+    np.testing.assert_allclose(c33["latitudes"].ravel(), exp_lats.ravel(), atol=1e-5)
+    np.testing.assert_allclose(c33["longitudes"].ravel(), exp_lons.ravel(), atol=1e-5)
+    gx_vals33 = idx_33.decode_one(0)
+    gx_triplets = {
+        (round(float(la), 5), round(float(lo) % 360.0, 5)): float(v)
+        for la, lo, v in zip(c33["latitudes"].ravel(), c33["longitudes"].ravel(), gx_vals33)
+    }
+    assert gx_triplets == ec_triplets
 
     for gdt, expected_gt, extra_ints in [
         (13, "mercator_lam", {"Ni": 2, "Nj": 2, "Nux": 2, "Ncx": 1, "Nuy": 2, "Ncy": 1}),

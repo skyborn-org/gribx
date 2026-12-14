@@ -63,10 +63,40 @@ def _check_eccodes_grid(
             ec_lons = np.asarray(eccodes.codes_get_array(gid, "longitudes"), dtype=np.float64).reshape(
                 expected_lons.shape
             )
+            i_neg = bool(eccodes.codes_get(gid, "iScansNegatively"))
+            j_pos = bool(eccodes.codes_get(gid, "jScansPositively"))
+            j_consec = bool(eccodes.codes_get(gid, "jPointsAreConsecutive"))
+            if expected_grid_type in ("lambert", "mercator", "polar_stereographic"):
+                if not j_pos:
+                    ec_lats = ec_lats[::-1, :]
+                    ec_lons = ec_lons[::-1, :]
+                if i_neg:
+                    ec_lats = ec_lats[:, ::-1]
+                    ec_lons = ec_lons[:, ::-1]
+                if j_consec:
+                    ec_lats = ec_lats.T
+                    ec_lons = ec_lons.T
             np.testing.assert_allclose(ec_vals, expected_values, atol=1e-2)
             np.testing.assert_allclose(ec_lats, expected_lats, atol=lat_tol)
             lon_diff = ((ec_lons - expected_lons + 180.0) % 360.0) - 180.0
             np.testing.assert_allclose(lon_diff, 0.0, atol=lat_tol)
+
+            if expected_grid_type in ("lambert", "mercator", "polar_stereographic"):
+                ec_triplets = {
+                    (round(float(d["lat"]), 4), round(float(d["lon"]) % 360.0, 4)): float(
+                        d["value"]
+                    )
+                    for d in eccodes.codes_grib_get_data(gid)
+                }
+                gx_triplets = {
+                    (round(float(la), 4), round(float(lo) % 360.0, 4)): float(v)
+                    for la, lo, v in zip(
+                        expected_lats.ravel(), expected_lons.ravel(), expected_values.ravel()
+                    )
+                }
+                assert set(gx_triplets.keys()) == set(ec_triplets.keys())
+                for pt, exp_v in gx_triplets.items():
+                    assert abs(ec_triplets[pt] - exp_v) <= 1e-2
         finally:
             eccodes.codes_release(gid)
 
@@ -88,6 +118,7 @@ def test_lambert_derives_first_corner_and_normalizes_negative_lon(tmp_path: Path
             "Latin2InDegrees": 45.0,
             "DxInMetres": 10_000.0,
             "DyInMetres": 10_000.0,
+            "jScansPositively": 1,
         },
     )
     # Express 255..255.4 as negative western-hemisphere longitudes (-105..-104.6)
@@ -107,6 +138,7 @@ def test_lambert_derives_first_corner_and_normalizes_negative_lon(tmp_path: Path
             "GRIB_Latin2InDegrees": 45.0,
             "GRIB_DxInMetres": 10_000.0,
             "GRIB_DyInMetres": 10_000.0,
+            "GRIB_jScansPositively": 1,
         },
     )
 
@@ -151,6 +183,7 @@ def test_mercator_derives_first_and_last_corners(tmp_path: Path) -> None:
             "orientationOfTheGridInDegrees": 0.0,
             "DxInMetres": 10_000.0,
             "DyInMetres": 10_000.0,
+            "jScansPositively": 1,
         },
     )
     lons_west = np.where(lons > 180.0, lons - 360.0, lons)
@@ -167,6 +200,7 @@ def test_mercator_derives_first_and_last_corners(tmp_path: Path) -> None:
             "GRIB_orientationOfTheGridInDegrees": 0.0,
             "GRIB_DxInMetres": 10_000.0,
             "GRIB_DyInMetres": 10_000.0,
+            "GRIB_jScansPositively": 1,
         },
     )
 
@@ -211,6 +245,7 @@ def test_polar_stereographic_derives_first_corner(tmp_path: Path) -> None:
             "LoVInDegrees": 260.0,
             "DxInMetres": 10_000.0,
             "DyInMetres": 10_000.0,
+            "jScansPositively": 1,
         },
     )
     lons_west = np.where(lons > 180.0, lons - 360.0, lons)
@@ -227,6 +262,7 @@ def test_polar_stereographic_derives_first_corner(tmp_path: Path) -> None:
             "GRIB_LoVInDegrees": 260.0,
             "GRIB_DxInMetres": 10_000.0,
             "GRIB_DyInMetres": 10_000.0,
+            "GRIB_jScansPositively": 1,
         },
     )
 
@@ -365,6 +401,7 @@ def test_transposed_xy_coord_dim_order_and_aliases(
             "Latin2InDegrees": 45.0,
             "DxInMetres": 10_000.0,
             "DyInMetres": 10_000.0,
+            "jScansPositively": 1,
         },
     )
     data = 265.0 + np.arange(ny * nx, dtype=np.float64).reshape(ny, nx)
@@ -387,6 +424,7 @@ def test_transposed_xy_coord_dim_order_and_aliases(
             "GRIB_Latin2InDegrees": 45.0,
             "GRIB_DxInMetres": 10_000.0,
             "GRIB_DyInMetres": 10_000.0,
+            "GRIB_jScansPositively": 1,
         },
     )
 

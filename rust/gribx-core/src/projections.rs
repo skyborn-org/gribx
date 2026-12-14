@@ -1063,6 +1063,24 @@ pub fn build_space_view_section3(spec: &SpaceViewGrid) -> Result<Vec<u8>, Encode
 }
 
 impl SpaceViewGrid {
+    #[inline]
+    fn axis_x(&self, i: usize, nx: usize, xo_f: f64, rx: f64) -> f64 {
+        if self.scanning.i_scans_negatively {
+            (self.xp - xo_f - ((nx - 1 - i) as f64)) * rx
+        } else {
+            ((i as f64) + xo_f - self.xp) * rx
+        }
+    }
+
+    #[inline]
+    fn axis_y(&self, j: usize, ny: usize, yo_f: f64, ry: f64) -> f64 {
+        if self.scanning.j_scans_positively {
+            (((ny - 1 - j) as f64) + yo_f - self.yp) * ry
+        } else {
+            (self.yp - ((j as f64) + yo_f)) * ry
+        }
+    }
+
     /// Compute `(latitudes, longitudes)` in degrees for every grid point.
     ///
     /// Pixels falling outside the Earth disk yield `(f64::NAN, f64::NAN)`.
@@ -1087,6 +1105,7 @@ impl SpaceViewGrid {
         }
 
         let (major, minor, _) = self.earth.radii();
+        let aspect = minor / major;
         let a2_b2 = (major / minor) * (major / minor);
         let lop = self.lop * DEG2RAD;
         let lap = self.lap * DEG2RAD;
@@ -1102,10 +1121,10 @@ impl SpaceViewGrid {
         let yo_f = self.yo as f64;
         let is_ortho = self.nr.is_infinite();
         let (rx, ry) = if is_ortho {
-            (2.0 / dx_f, 2.0 / dy_f)
+            (2.0 / dx_f, 2.0 * aspect / dy_f)
         } else {
             let half_angle = (1.0 / self.nr).asin();
-            (2.0 * half_angle / dx_f, 2.0 * half_angle / dy_f)
+            (2.0 * half_angle / dx_f, 2.0 * half_angle * aspect / dy_f)
         };
 
         let nr = self.nr;
@@ -1116,11 +1135,7 @@ impl SpaceViewGrid {
             let mut cos_x_arr = Vec::with_capacity(nx);
             let mut sin_x_arr = Vec::with_capacity(nx);
             for i in 0..nx {
-                let x = if self.scanning.i_scans_negatively {
-                    (self.xp - xo_f - ((nx - 1 - i) as f64)) * rx
-                } else {
-                    ((i as f64) + xo_f - self.xp) * rx
-                };
+                let x = self.axis_x(i, nx, xo_f, rx);
                 let (sx, cx) = x.sin_cos();
                 sin_x_arr.push(sx);
                 cos_x_arr.push(cx);
@@ -1130,18 +1145,14 @@ impl SpaceViewGrid {
             let mut sin_y_arr = Vec::with_capacity(ny);
             let mut a_q_arr = Vec::with_capacity(ny);
             for j in 0..ny {
-                let y = if self.scanning.j_scans_positively {
-                    (((ny - 1 - j) as f64) + yo_f - self.yp) * ry
-                } else {
-                    (self.yp - ((j as f64) + yo_f)) * ry
-                };
+                let y = self.axis_y(j, ny, yo_f, ry);
                 let (sy, cy) = y.sin_cos();
                 sin_y_arr.push(sy);
                 cos_y_arr.push(cy);
                 a_q_arr.push(cy * cy + a2_b2 * sy * sy);
             }
 
-            return emit_2d_grid(nx, ny, self.scanning.j_points_are_consecutive, |i, j| {
+            return emit_2d_grid(nx, ny, false, |i, j| {
                 let cos_x = cos_x_arr[i];
                 let sin_x = sin_x_arr[i];
                 let cos_y = cos_y_arr[j];
@@ -1170,17 +1181,9 @@ impl SpaceViewGrid {
             });
         }
 
-        emit_2d_grid(nx, ny, self.scanning.j_points_are_consecutive, |i, j| {
-            let x_raw = if self.scanning.i_scans_negatively {
-                (self.xp - xo_f - ((nx - 1 - i) as f64)) * rx
-            } else {
-                ((i as f64) + xo_f - self.xp) * rx
-            };
-            let y_raw = if self.scanning.j_scans_positively {
-                (((ny - 1 - j) as f64) + yo_f - self.yp) * ry
-            } else {
-                (self.yp - ((j as f64) + yo_f)) * ry
-            };
+        emit_2d_grid(nx, ny, false, |i, j| {
+            let x_raw = self.axis_x(i, nx, xo_f, rx);
+            let y_raw = self.axis_y(j, ny, yo_f, ry);
             let (x, y) = if self.orientation == 0.0 {
                 (x_raw, y_raw)
             } else {
@@ -1192,10 +1195,10 @@ impl SpaceViewGrid {
 
             let (s1, s2, s3) = if is_ortho {
                 let r2 = x * x + a2_b2 * y * y;
-                if r2 > 1.0 {
+                if r2 > 1.0 + 1.0e-12 {
                     return Ok((f64::NAN, f64::NAN));
                 }
-                ((1.0 - r2).sqrt(), x, y)
+                ((1.0 - r2).max(0.0).sqrt(), x, y)
             } else {
                 let (sin_x, cos_x) = x.sin_cos();
                 let (sin_y, cos_y) = y.sin_cos();
@@ -2738,6 +2741,154 @@ mod tests {
         // Center pixel (1,1) is index 4 -> sub-satellite point (0, 0)
         assert!(lats[4].abs() < 1e-12);
         assert!(lons[4].abs() < 1e-12);
+    }
+
+    #[test]
+    fn space_view_oblate_aspect_ratio_and_orthographic_poles() {
+        // Finite-nr oblate geostationary (shapeOfTheEarth=4, Nx=Ny=5, dx=dy=3, Xp=Yp=2)
+        let oblate = EarthShape::Oblate {
+            shape_code: 4,
+            major_m: 6_378_137.0,
+            minor_m: 6_356_752.314,
+        };
+        let g = SpaceViewGrid {
+            nx: 5,
+            ny: 5,
+            lap: 0.0,
+            lop: 9.5,
+            dx: 3,
+            dy: 3,
+            xp: 2.0,
+            yp: 2.0,
+            orientation: 0.0,
+            nr: 6.6107,
+            xo: 0,
+            yo: 0,
+            earth: oblate,
+            scanning: ScanningMode::default(),
+            res_flags: 0x30,
+        };
+        let (lats, lons) = g.latlons().unwrap();
+        // Pixel (i=2, j=1) -> flat index 7: matches oblate SpaceView with ry *= minor/major
+        assert!(
+            (lats[7] - 36.210349656731).abs() < 1e-11,
+            "got lat[7] = {}",
+            lats[7]
+        );
+        assert!((lons[7] - 9.5).abs() < 1e-11, "got lon[7] = {}", lons[7]);
+        // Pixel (i=1, j=1) -> flat index 6
+        assert!(
+            (lats[6] - 38.956381).abs() < 1e-5,
+            "got lat[6] = {}",
+            lats[6]
+        );
+        assert!(
+            (lons[6] - 316.206659).abs() < 1e-5,
+            "got lon[6] = {}",
+            lons[6]
+        );
+
+        // Oblate orthographic polar limb pixels (xp, yp +/- dy/2) -> finite +/-90 deg
+        let ortho = SpaceViewGrid {
+            nx: 5,
+            ny: 5,
+            lap: 0.0,
+            lop: 9.5,
+            dx: 4,
+            dy: 4,
+            xp: 2.0,
+            yp: 2.0,
+            orientation: 0.0,
+            nr: f64::INFINITY,
+            xo: 0,
+            yo: 0,
+            earth: oblate,
+            scanning: ScanningMode::default(),
+            res_flags: 0x30,
+        };
+        let (o_lats, o_lons) = ortho.latlons().unwrap();
+        assert!(
+            (o_lats[2] - 90.0).abs() < 1e-11,
+            "north pole limb lat = {}",
+            o_lats[2]
+        );
+        assert!(o_lons[2].is_finite());
+        assert!(
+            (o_lats[22] - (-90.0)).abs() < 1e-11,
+            "south pole limb lat = {}",
+            o_lats[22]
+        );
+        assert!(o_lons[22].is_finite());
+    }
+
+    #[test]
+    fn space_view_scan_order_matches_raw_grid_indices() {
+        let base = SpaceViewGrid {
+            nx: 5,
+            ny: 3,
+            lap: 0.0,
+            lop: 9.5,
+            dx: 4,
+            dy: 4,
+            xp: 1.0,
+            yp: 0.5,
+            orientation: 0.0,
+            nr: 6.6107,
+            xo: 0,
+            yo: 0,
+            earth: EarthShape::Oblate {
+                shape_code: 4,
+                major_m: 6_378_137.0,
+                minor_m: 6_356_752.314,
+            },
+            scanning: ScanningMode::default(),
+            res_flags: 0x30,
+        };
+        for i_neg in [false, true] {
+            for j_pos in [false, true] {
+                let mut ref_pair: Option<(Vec<f64>, Vec<f64>)> = None;
+                for j_consec in [false, true] {
+                    let mut g = base.clone();
+                    g.scanning.i_scans_negatively = i_neg;
+                    g.scanning.j_scans_positively = j_pos;
+                    g.scanning.j_points_are_consecutive = j_consec;
+                    let (lats, lons) = g.latlons().unwrap();
+                    assert_eq!(lats.len(), 15);
+                    if let Some((ref r_lats, ref r_lons)) = ref_pair {
+                        for (a, b) in lats.iter().zip(r_lats.iter()) {
+                            assert_eq!(a.to_bits(), b.to_bits());
+                        }
+                        for (a, b) in lons.iter().zip(r_lons.iter()) {
+                            assert_eq!(a.to_bits(), b.to_bits());
+                        }
+                    } else {
+                        ref_pair = Some((lats.clone(), lons.clone()));
+                    }
+                    // Row-major [j * nx + i] layout with (nx - 1 - i) and (ny - 1 - j) indexing
+                    // when i_scans_negatively / j_scans_positively are enabled.
+                    let i_sub = if i_neg { 5 - 1 - 1 } else { 1 };
+                    let j_zero_y = if j_pos { 3 - 1 } else { 0 };
+                    let k_sub = j_zero_y * 5 + i_sub;
+                    assert!(
+                        (lons[k_sub] - 9.5).abs() < 1e-11,
+                        "scan ({i_neg},{j_pos},{j_consec}) k={k_sub} lon={}",
+                        lons[k_sub]
+                    );
+                    if j_pos {
+                        assert!(lats[i_sub] > lats[2 * 5 + i_sub]);
+                        assert!(lats[2 * 5 + i_sub] < 0.0);
+                    } else {
+                        assert!(lats[i_sub] > 0.0);
+                        assert!(lats[2 * 5 + i_sub] < 0.0);
+                    }
+                    let (i_west, i_east) = if i_neg { (2, 4) } else { (0, 2) };
+                    assert!(lons[j_zero_y * 5 + i_west] > 300.0);
+                    assert!(
+                        lons[j_zero_y * 5 + i_east] > 9.5 && lons[j_zero_y * 5 + i_east] < 90.0
+                    );
+                }
+            }
+        }
     }
 
     #[test]

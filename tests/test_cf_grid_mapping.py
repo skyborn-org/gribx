@@ -260,14 +260,31 @@ def _grid_specs_for_all_projections() -> list[tuple[str, str, tuple[int, ...], d
             ),
         ),
         (
-            "space_view",
-            "vertical_perspective",
+            "space_view_geostationary",
+            "geostationary",
             (4, 4),
             _base_meta(
                 gridType="space_view",
                 Nx=4,
                 Ny=4,
                 LapInDegrees=0.0,
+                LopInDegrees=0.0,
+                dx=3600,
+                dy=3600,
+                XpInGridLengths=1.5,
+                YpInGridLengths=1.5,
+                NrInRadiusOfEarth=6.610839,
+            ),
+        ),
+        (
+            "space_view_tilted_vertical_perspective",
+            "vertical_perspective",
+            (4, 4),
+            _base_meta(
+                gridType="space_view",
+                Nx=4,
+                Ny=4,
+                LapInDegrees=15.0,
                 LopInDegrees=0.0,
                 dx=3600,
                 dy=3600,
@@ -422,6 +439,13 @@ def test_all_ten_projections_cf_attrs_and_wkt2(tmp_path: Path) -> None:
                     assert crs_da.attrs["scale_factor_at_central_meridian"] == pytest.approx(0.9996, rel=1e-6)
                     assert crs_da.attrs["false_easting"] == pytest.approx(500000.0)
                     assert crs_da.attrs["false_northing"] == pytest.approx(0.0)
+                elif expected_name == "geostationary":
+                    assert crs_da.attrs["latitude_of_projection_origin"] == 0.0
+                    assert crs_da.attrs["longitude_of_projection_origin"] == meta["LopInDegrees"]
+                    assert crs_da.attrs["sweep_angle_axis"] == "y"
+                    assert crs_da.attrs["false_easting"] == 0.0
+                    assert crs_da.attrs["false_northing"] == 0.0
+                    assert "Geostationary Satellite (Sweep Y)" in wkt_crs.coordinate_operation.method_name
 
 
 def test_oblate_earth_and_grib1_south_polar_stereographic(tmp_path: Path) -> None:

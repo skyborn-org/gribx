@@ -116,7 +116,9 @@ def _deg_param(label: str, val: float, epsg: int | None = None, *, epsg_unit: bo
     return f'PARAMETER["{label}",{_fmt(val)},{unit},ID["EPSG",{epsg}]]'
 
 
-def _len_param(label: str, val: float, epsg: int) -> str:
+def _len_param(label: str, val: float, epsg: int | None = None) -> str:
+    if epsg is None:
+        return f'PARAMETER["{label}",{_fmt(val)},{_METRE_UNIT}]'
     return f'PARAMETER["{label}",{_fmt(val)},{_METRE_UNIT},ID["EPSG",{epsg}]]'
 
 
@@ -341,25 +343,48 @@ def _build_cf_attrs_and_wkt(
         nr = float(nr_raw) if nr_raw is not None else float("inf")
         if math.isfinite(nr) and nr > 1.0:
             height_m = (nr - 1.0) * r_eq
-            cf_attrs = {
-                "grid_mapping_name": "vertical_perspective",
-                "latitude_of_projection_origin": lap,
-                "longitude_of_projection_origin": lop,
-                "perspective_point_height": height_m,
-                "false_easting": 0.0,
-                "false_northing": 0.0,
-                **earth_attrs,
-            }
-            wkt = _proj_crs(
-                base_geog,
-                '"Vertical Perspective",ID["EPSG",9838]',
-                [
-                    _deg_param("Latitude of topocentric origin", lap, 8834),
-                    _deg_param("Longitude of topocentric origin", lop, 8835),
-                    _len_param("Ellipsoidal height of topocentric origin", 0.0, 8836),
-                    _len_param("Viewpoint height", height_m, 8840),
-                ],
-            )
+            if abs(lap) < 1e-12:
+                cf_attrs = {
+                    "grid_mapping_name": "geostationary",
+                    "latitude_of_projection_origin": 0.0,
+                    "longitude_of_projection_origin": lop,
+                    "perspective_point_height": height_m,
+                    "sweep_angle_axis": "y",
+                    "false_easting": 0.0,
+                    "false_northing": 0.0,
+                    **earth_attrs,
+                }
+                wkt = _proj_crs(
+                    base_geog,
+                    '"Geostationary Satellite (Sweep Y)"',
+                    [
+                        _len_param("Satellite height", height_m),
+                        _deg_param("Latitude of natural origin", 0.0, 8801),
+                        _deg_param("Longitude of natural origin", lop, 8802),
+                        _len_param("False easting", 0.0, 8806),
+                        _len_param("False northing", 0.0, 8807),
+                    ],
+                )
+            else:
+                cf_attrs = {
+                    "grid_mapping_name": "vertical_perspective",
+                    "latitude_of_projection_origin": lap,
+                    "longitude_of_projection_origin": lop,
+                    "perspective_point_height": height_m,
+                    "false_easting": 0.0,
+                    "false_northing": 0.0,
+                    **earth_attrs,
+                }
+                wkt = _proj_crs(
+                    base_geog,
+                    '"Vertical Perspective",ID["EPSG",9838]',
+                    [
+                        _deg_param("Latitude of topocentric origin", lap, 8834),
+                        _deg_param("Longitude of topocentric origin", lop, 8835),
+                        _len_param("Ellipsoidal height of topocentric origin", 0.0, 8836),
+                        _len_param("Viewpoint height", height_m, 8840),
+                    ],
+                )
         else:
             cf_attrs = {
                 "grid_mapping_name": "orthographic",

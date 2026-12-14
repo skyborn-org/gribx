@@ -451,10 +451,10 @@ def test_open_remote_regular_2d_slicing_and_fallback() -> None:
     ds_full = gribx.open_remote("https://example.invalid/lam.grib2", entries=entries, fetcher=fetcher)
     lats2d = ds_full["latitude"].values
     lons2d = ds_full["longitude"].values
-    lat_lo = float(lats2d[1, 2]) - 0.05
-    lat_hi = float(lats2d[3, 4]) + 0.05
-    lon_lo = float(lons2d[1, 1]) - 0.05
-    lon_hi = float(lons2d[3, 4]) + 0.05
+    lat_lo = min(float(lats2d[1, 2]), float(lats2d[3, 4])) - 0.05
+    lat_hi = max(float(lats2d[1, 2]), float(lats2d[3, 4])) + 0.05
+    lon_lo = min(float(lons2d[1, 1]), float(lons2d[3, 4])) - 0.05
+    lon_hi = max(float(lons2d[1, 1]), float(lons2d[3, 4])) + 0.05
 
     for lat_sel, lon_sel in (
         ((lat_lo, lat_hi), (lon_lo, lon_hi)),
