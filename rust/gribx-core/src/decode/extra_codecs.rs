@@ -164,40 +164,53 @@ pub fn decode_grib2_run_length(
         Ok(())
     }
 
-    let range = max_code - (mvl as u64);
-    let mut coded_written: usize = 0;
-    let mut out_idx: usize = 0;
-    let mut cur_lvl: Option<usize> = None;
-    let mut run_len: usize = 0;
-    let mut factor: u64 = 1;
+    struct RleDecoderState {
+        coded_written: usize,
+        out_idx: usize,
+        cur_lvl: Option<usize>,
+        run_len: usize,
+        factor: u64,
+    }
 
-    if bpv == 8 {
-        for &b in payload {
-            let tok = b as usize;
+    impl RleDecoderState {
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        fn step_token(
+            &mut self,
+            tok: usize,
+            mvl: usize,
+            mv: usize,
+            range: u64,
+            n_coded: usize,
+            levels: &[f64],
+            bitmap: Option<BitmapRef<'_>>,
+            missing_value: f64,
+            out: &mut OutputSlice<'_>,
+        ) -> Result<bool, DecodeError> {
             if tok <= mvl {
-                if let Some(prev) = cur_lvl {
+                if let Some(prev) = self.cur_lvl {
                     flush_rle_run(
                         prev,
-                        run_len,
+                        self.run_len,
                         mv,
                         n_coded,
-                        &levels,
+                        levels,
                         bitmap,
                         missing_value,
-                        &mut coded_written,
-                        &mut out_idx,
+                        &mut self.coded_written,
+                        &mut self.out_idx,
                         out,
                     )?;
-                    if coded_written == n_coded {
-                        cur_lvl = None;
-                        break;
+                    if self.coded_written == n_coded {
+                        self.cur_lvl = None;
+                        return Ok(true);
                     }
                 }
-                cur_lvl = Some(tok);
-                run_len = 1;
-                factor = 1;
+                self.cur_lvl = Some(tok);
+                self.run_len = 1;
+                self.factor = 1;
             } else {
-                if cur_lvl.is_none() {
+                if self.cur_lvl.is_none() {
                     return Err(DecodeError::InvalidData {
                         msg: format!(
                             "GRIB2 Template 5.200 run-length token {tok} appeared before any level token"
@@ -212,108 +225,101 @@ pub fn decode_grib2_run_length(
                 }
                 let digit = (tok - mvl - 1) as u64;
                 let add = digit
-                    .checked_mul(factor)
+                    .checked_mul(self.factor)
                     .and_then(|v| usize::try_from(v).ok())
                     .ok_or_else(|| DecodeError::InvalidData {
                         msg: "GRIB2 Template 5.200 run length overflow".to_string(),
                     })?;
-                run_len = run_len
-                    .checked_add(add)
-                    .ok_or_else(|| DecodeError::InvalidData {
-                        msg: "GRIB2 Template 5.200 run length overflow".to_string(),
-                    })?;
-                factor = factor.saturating_mul(range);
+                self.run_len =
+                    self.run_len
+                        .checked_add(add)
+                        .ok_or_else(|| DecodeError::InvalidData {
+                            msg: "GRIB2 Template 5.200 run length overflow".to_string(),
+                        })?;
+                self.factor = self.factor.saturating_mul(range);
+            }
+            Ok(false)
+        }
+    }
+
+    let range = max_code - (mvl as u64);
+    let mut state = RleDecoderState {
+        coded_written: 0,
+        out_idx: 0,
+        cur_lvl: None,
+        run_len: 0,
+        factor: 1,
+    };
+
+    if bpv == 8 {
+        for &b in payload {
+            if state.step_token(
+                b as usize,
+                mvl,
+                mv,
+                range,
+                n_coded,
+                &levels,
+                bitmap,
+                missing_value,
+                out,
+            )? {
+                break;
             }
         }
     } else {
         let mut reader = BitReader::new(payload);
         while reader.remaining_bits() >= bpv {
             let tok = reader.read_u64(bpv)? as usize;
-            if tok <= mvl {
-                if let Some(prev) = cur_lvl {
-                    flush_rle_run(
-                        prev,
-                        run_len,
-                        mv,
-                        n_coded,
-                        &levels,
-                        bitmap,
-                        missing_value,
-                        &mut coded_written,
-                        &mut out_idx,
-                        out,
-                    )?;
-                    if coded_written == n_coded {
-                        cur_lvl = None;
-                        break;
-                    }
-                }
-                cur_lvl = Some(tok);
-                run_len = 1;
-                factor = 1;
-            } else {
-                if cur_lvl.is_none() {
-                    return Err(DecodeError::InvalidData {
-                        msg: format!(
-                            "GRIB2 Template 5.200 run-length token {tok} appeared before any level token"
-                        ),
-                    });
-                }
-                if range == 0 {
-                    return Err(DecodeError::InvalidData {
-                        msg: "GRIB2 Template 5.200 run-length token encountered with zero range"
-                            .to_string(),
-                    });
-                }
-                let digit = (tok - mvl - 1) as u64;
-                let add = digit
-                    .checked_mul(factor)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| DecodeError::InvalidData {
-                        msg: "GRIB2 Template 5.200 run length overflow".to_string(),
-                    })?;
-                run_len = run_len
-                    .checked_add(add)
-                    .ok_or_else(|| DecodeError::InvalidData {
-                        msg: "GRIB2 Template 5.200 run length overflow".to_string(),
-                    })?;
-                factor = factor.saturating_mul(range);
+            if state.step_token(
+                tok,
+                mvl,
+                mv,
+                range,
+                n_coded,
+                &levels,
+                bitmap,
+                missing_value,
+                out,
+            )? {
+                break;
             }
         }
     }
 
-    if let Some(prev) = cur_lvl {
-        if coded_written < n_coded {
+    if let Some(prev) = state.cur_lvl {
+        if state.coded_written < n_coded {
             flush_rle_run(
                 prev,
-                run_len,
+                state.run_len,
                 mv,
                 n_coded,
                 &levels,
                 bitmap,
                 missing_value,
-                &mut coded_written,
-                &mut out_idx,
+                &mut state.coded_written,
+                &mut state.out_idx,
                 out,
             )?;
         }
     }
 
-    if coded_written != n_coded {
+    if state.coded_written != n_coded {
         return Err(DecodeError::InvalidData {
             msg: format!(
-                "GRIB2 Template 5.200 decoded {coded_written} coded values, expected {n_coded}",
+                "GRIB2 Template 5.200 decoded {} coded values, expected {n_coded}",
+                state.coded_written
             ),
         });
     }
 
     // Fill any trailing bitmap-masked points after the last coded value.
     if let Some(bmp) = bitmap {
-        while out_idx < n_points {
-            debug_assert!(!bmp.is_valid(out_idx));
+        while state.out_idx < n_points {
+            debug_assert!(!bmp.is_valid(state.out_idx));
             let _ = bmp;
-            out.set(out_idx, missing_value);
-            out_idx += 1;
+            out.set(state.out_idx, missing_value);
+            state.out_idx += 1;
         }
     }
     Ok(())

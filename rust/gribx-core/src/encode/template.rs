@@ -9,6 +9,7 @@ use gribx_registry::time::{
 };
 
 use crate::bitstream::{signed2, signed4, u16_be, u32_be, u64_be};
+use crate::encode::common::values_are_constant;
 use crate::encode::packing::{
     encode_signed1, encode_signed4, estimate_sections_5_6_7_len, InputValues, PackingSpec,
 };
@@ -447,39 +448,6 @@ pub fn inspect_template_hints(
         type_of_first_fixed_surface,
         step_type,
     })
-}
-
-fn values_are_constant(values: InputValues<'_>) -> bool {
-    match values {
-        InputValues::F32(slice) => {
-            let mut first: Option<f32> = None;
-            for &v in slice {
-                if v.is_nan() {
-                    continue;
-                }
-                match first {
-                    None => first = Some(v),
-                    Some(f) if v != f => return false,
-                    _ => {}
-                }
-            }
-            true
-        }
-        InputValues::F64(slice) => {
-            let mut first: Option<f64> = None;
-            for &v in slice {
-                if v.is_nan() {
-                    continue;
-                }
-                match first {
-                    None => first = Some(v),
-                    Some(f) if v != f => return false,
-                    _ => {}
-                }
-            }
-            true
-        }
-    }
 }
 
 fn resolve_template_packing(

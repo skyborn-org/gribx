@@ -393,6 +393,25 @@ impl<'a> OutputSlice<'a> {
     }
 }
 
+/// Sealed element trait for monomorphic `f32`/`f64` dispatch into [`OutputSlice`].
+pub(crate) trait OutputSliceElement: Copy + Default + Send + Sync {
+    fn into_output_slice(slice: &mut [Self]) -> OutputSlice<'_>;
+}
+
+impl OutputSliceElement for f32 {
+    #[inline(always)]
+    fn into_output_slice(slice: &mut [Self]) -> OutputSlice<'_> {
+        OutputSlice::F32(slice)
+    }
+}
+
+impl OutputSliceElement for f64 {
+    #[inline(always)]
+    fn into_output_slice(slice: &mut [Self]) -> OutputSlice<'_> {
+        OutputSlice::F64(slice)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -7,35 +7,12 @@
 
 use crate::bitstream::{codes_pow10, codes_pow2};
 use crate::decode::{build_complex_jump_info_from_capture, JumpInfo};
+use crate::encode::common::{
+    append_nan_section6 as append_section6_direct, bits_needed_u64 as bits_needed,
+    compute_scale_params, quantize_nonneg, scan_values, split_groups_dynamic, Group, ScaleParams,
+};
 use crate::encode::packing::{encode_signed2, DirectBitWriter, InputValues};
 use crate::error::EncodeError;
-
-#[derive(Debug, Clone, Copy)]
-struct Group {
-    len: u32,
-    min_val: i32,
-    max_val: i32,
-}
-
-impl Group {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.len as usize
-    }
-
-    #[inline(always)]
-    fn width(&self) -> u8 {
-        bits_needed_u32((self.max_val - self.min_val) as u32)
-    }
-}
-
-#[inline(always)]
-fn push_group(groups: &mut Vec<Group>, g: Group) {
-    if groups.len() == groups.capacity() && groups.capacity() >= 65536 {
-        groups.reserve_exact((groups.len() / 2).max(65536));
-    }
-    groups.push(g);
-}
 
 #[inline(always)]
 fn bits_needed_u32(val: u32) -> u8 {
@@ -46,216 +23,11 @@ fn bits_needed_u32(val: u32) -> u8 {
     }
 }
 
-#[inline(always)]
-fn bits_needed(val: u64) -> u8 {
-    if val == 0 {
-        0
-    } else {
-        (64 - val.leading_zeros()) as u8
-    }
-}
-
-#[inline]
-fn f32_step_down(x: f32) -> f32 {
-    if x.is_nan() || x == f32::NEG_INFINITY {
-        return x;
-    }
-    if x == 0.0 {
-        return -f32::from_bits(1);
-    }
-    let bits = x.to_bits();
-    if x > 0.0 {
-        f32::from_bits(bits - 1)
-    } else {
-        f32::from_bits(bits + 1)
-    }
-}
-
-#[inline(always)]
-fn quantize_nonneg(c: f64, max_int_f: f64, max_int: u64) -> u64 {
-    if c <= 0.0 {
-        0
-    } else if c >= max_int_f {
-        max_int
-    } else {
-        (c + 0.5) as u64
-    }
-}
-
-struct ComplexScan {
-    n_coded: usize,
-    has_nan: bool,
-    min_raw: f64,
-    max_raw: f64,
-}
-
-fn scan_complex_values(values: InputValues<'_>) -> Result<ComplexScan, EncodeError> {
-    let mut n_coded = 0usize;
-    let mut has_nan = false;
-    let mut min_raw = f64::INFINITY;
-    let mut max_raw = f64::NEG_INFINITY;
-
-    match values {
-        InputValues::F32(slice) => {
-            for &v in slice {
-                if v.is_nan() {
-                    has_nan = true;
-                    continue;
-                }
-                if !v.is_finite() {
-                    return Err(EncodeError::InvalidParameter {
-                        msg: format!("non-finite non-NaN value {v} cannot be packed in GRIB2"),
-                    });
-                }
-                let vf = v as f64;
-                n_coded += 1;
-                if vf < min_raw {
-                    min_raw = vf;
-                }
-                if vf > max_raw {
-                    max_raw = vf;
-                }
-            }
-        }
-        InputValues::F64(slice) => {
-            for &v in slice {
-                if v.is_nan() {
-                    has_nan = true;
-                    continue;
-                }
-                if !v.is_finite() {
-                    return Err(EncodeError::InvalidParameter {
-                        msg: format!("non-finite non-NaN value {v} cannot be packed in GRIB2"),
-                    });
-                }
-                n_coded += 1;
-                if v < min_raw {
-                    min_raw = v;
-                }
-                if v > max_raw {
-                    max_raw = v;
-                }
-            }
-        }
-    }
-
-    Ok(ComplexScan {
-        n_coded,
-        has_nan,
-        min_raw,
-        max_raw,
-    })
-}
-
-struct ComplexScale {
-    ref_f32: f32,
-    bin_scale: i16,
-    dec_scale: i16,
-    is_constant: bool,
-}
-
-fn compute_complex_scale(
-    scan: &ComplexScan,
-    requested_bpv: u8,
-    requested_dec_scale: i16,
-) -> Result<ComplexScale, EncodeError> {
-    if scan.n_coded == 0 {
-        return Ok(ComplexScale {
-            ref_f32: 0.0,
-            bin_scale: 0,
-            dec_scale: 0,
-            is_constant: true,
-        });
-    }
-
-    if requested_bpv == 0 || scan.min_raw == scan.max_raw {
-        let mut ref_f32 = scan.min_raw as f32;
-        if !ref_f32.is_finite() {
-            return Err(EncodeError::InvalidParameter {
-                msg: format!(
-                    "constant value {} overflows IEEE f32 referenceValue",
-                    scan.min_raw
-                ),
-            });
-        }
-        if ref_f32 == 0.0 && ref_f32.is_sign_negative() {
-            ref_f32 = 0.0;
-        }
-        return Ok(ComplexScale {
-            ref_f32,
-            bin_scale: 0,
-            dec_scale: 0,
-            is_constant: true,
-        });
-    }
-
-    let d_factor = 10.0_f64.powi(requested_dec_scale as i32);
-    let min_scaled = scan.min_raw * d_factor;
-    let max_scaled = scan.max_raw * d_factor;
-    if !min_scaled.is_finite() || !max_scaled.is_finite() {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!(
-                "scaled value range [{min_scaled}, {max_scaled}] overflows with decimal_scale_factor={requested_dec_scale}"
-            ),
-        });
-    }
-
-    let mut ref_f32 = min_scaled as f32;
-    if !ref_f32.is_finite() {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("scaled minimum {min_scaled} overflows IEEE f32 referenceValue"),
-        });
-    }
-    if (ref_f32 as f64) > min_scaled {
-        ref_f32 = f32_step_down(ref_f32);
-    }
-    if ref_f32 == 0.0 && min_scaled >= 0.0 {
-        ref_f32 = 0.0;
-    }
-
-    let ref_f64 = ref_f32 as f64;
-    let range = max_scaled - ref_f64;
-    if range <= 0.0 {
-        let mut const_ref = scan.min_raw as f32;
-        if const_ref == 0.0 && const_ref.is_sign_negative() {
-            const_ref = 0.0;
-        }
-        return Ok(ComplexScale {
-            ref_f32: const_ref,
-            bin_scale: 0,
-            dec_scale: 0,
-            is_constant: true,
-        });
-    }
-
-    let max_int = ((1u64 << requested_bpv) - 1) as f64;
-    let ratio = range / max_int;
-    let mut e = ratio.log2().ceil() as i32;
-    while e > -32767 && (range * 2.0_f64.powi(-(e - 1))).round() <= max_int {
-        e -= 1;
-    }
-    while e < 32767 && (range * 2.0_f64.powi(-e)).round() > max_int {
-        e += 1;
-    }
-    if !(-32767..=32767).contains(&e) {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("computed binary scale factor {e} out of WMO signed2 range"),
-        });
-    }
-
-    Ok(ComplexScale {
-        ref_f32,
-        bin_scale: e as i16,
-        dec_scale: requested_dec_scale,
-        is_constant: false,
-    })
-}
-
 fn quantize_coded_values(
     values: InputValues<'_>,
     n_coded: usize,
     requested_bpv: u8,
-    scale: &ComplexScale,
+    scale: &ScaleParams,
 ) -> Vec<i32> {
     let d_factor = if scale.dec_scale == 0 {
         1.0
@@ -375,157 +147,12 @@ fn apply_spatial_differencing(vals: &mut [i32], order: u8) -> ([i32; 2], i32, u8
     (extras, bias, octets)
 }
 
-/// Dynamic variance-aware group splitting with an exact-cost in-place adjacent merge pass.
-fn split_groups_dynamic(sec_val: &[i32]) -> Vec<Group> {
-    let n = sec_val.len();
-    if n == 0 {
-        return Vec::new();
-    }
-
-    let global_max = sec_val.iter().copied().max().unwrap_or(0).max(0) as u32;
-    let global_bits = bits_needed_u32(global_max) as usize;
-    let est_group_hdr = global_bits + 12;
-    let split_threshold = (est_group_hdr / 2).max(8);
-
-    // Stage 1: bidirectional variance-aware splitting (splits both on width jumps
-    // and when entering a sustained calmer run after a wide region).
-    let mut groups = Vec::with_capacity((n / 32).clamp(64, 65536));
-    let mut start = 0usize;
-    let mut g_min = sec_val[0];
-    let mut g_max = sec_val[0];
-    let mut g_width = 0u8;
-
-    let mut calm_start = 0usize;
-    let mut c_min = sec_val[0];
-    let mut c_max = sec_val[0];
-
-    for (i, &v) in sec_val.iter().enumerate().skip(1) {
-        let cand_min = g_min.min(v);
-        let cand_max = g_max.max(v);
-        let cand_width = bits_needed_u32((cand_max - cand_min) as u32);
-        if cand_width > g_width {
-            let delta_w = (cand_width - g_width) as usize;
-            let cur_len = i - start;
-            if cur_len * delta_w >= split_threshold || (cur_len <= 2 && delta_w >= 2) {
-                push_group(
-                    &mut groups,
-                    Group {
-                        len: cur_len as u32,
-                        min_val: g_min,
-                        max_val: g_max,
-                    },
-                );
-                start = i;
-                g_min = v;
-                g_max = v;
-                g_width = 0;
-                calm_start = i;
-                c_min = v;
-                c_max = v;
-                continue;
-            }
-        }
-
-        g_min = cand_min;
-        g_max = cand_max;
-        g_width = cand_width;
-
-        // Track whether [calm_start..=i] is significantly narrower than [start..=i].
-        let next_c_min = c_min.min(v);
-        let next_c_max = c_max.max(v);
-        let next_c_width = bits_needed_u32((next_c_max - next_c_min) as u32);
-        if next_c_width + 1 >= g_width {
-            calm_start = i;
-            c_min = v;
-            c_max = v;
-        } else {
-            c_min = next_c_min;
-            c_max = next_c_max;
-            let calm_len = i + 1 - calm_start;
-            let saved = calm_len * ((g_width - next_c_width) as usize);
-            if calm_start > start && saved >= est_group_hdr {
-                let mut p_min = sec_val[start];
-                let mut p_max = sec_val[start];
-                for &pv in &sec_val[start + 1..calm_start] {
-                    p_min = p_min.min(pv);
-                    p_max = p_max.max(pv);
-                }
-                push_group(
-                    &mut groups,
-                    Group {
-                        len: (calm_start - start) as u32,
-                        min_val: p_min,
-                        max_val: p_max,
-                    },
-                );
-                start = calm_start;
-                g_min = c_min;
-                g_max = c_max;
-                g_width = next_c_width;
-            }
-        }
-    }
-    push_group(
-        &mut groups,
-        Group {
-            len: (n - start) as u32,
-            min_val: g_min,
-            max_val: g_max,
-        },
-    );
-
-    // Stage 2: cost-based adjacent merge passes in-place (zero heap allocations).
-    for _ in 0..4 {
-        if groups.len() <= 1 {
-            break;
-        }
-        let max_ref = groups.iter().map(|g| g.min_val as u32).max().unwrap_or(0);
-        let bpv_est = bits_needed_u32(max_ref) as usize;
-        let hdr_cost = bpv_est + 10;
-
-        let mut write_idx = 0usize;
-        let mut cur = groups[0];
-        let mut changed = false;
-
-        for idx in 1..groups.len() {
-            let next = groups[idx];
-            let m_min = cur.min_val.min(next.min_val);
-            let m_max = cur.max_val.max(next.max_val);
-            let m_width = bits_needed_u32((m_max - m_min) as u32);
-            let cur_w = cur.width();
-            let next_w = next.width();
-            let before_bits = cur.len() * (cur_w as usize) + next.len() * (next_w as usize);
-            let after_bits = (cur.len() + next.len()) * (m_width as usize);
-            if after_bits <= before_bits + hdr_cost {
-                cur = Group {
-                    len: cur.len + next.len,
-                    min_val: m_min,
-                    max_val: m_max,
-                };
-                changed = true;
-            } else {
-                groups[write_idx] = cur;
-                write_idx += 1;
-                cur = next;
-            }
-        }
-        groups[write_idx] = cur;
-        write_idx += 1;
-        groups.truncate(write_idx);
-        if !changed {
-            break;
-        }
-    }
-
-    groups
-}
-
 #[allow(clippy::too_many_arguments)]
 fn append_section5_complex(
     out: &mut Vec<u8>,
     n_coded: usize,
     drt: u16,
-    scale: &ComplexScale,
+    scale: &ScaleParams,
     bpv: u8,
     ngroups: usize,
     ref_group_widths: u8,
@@ -567,37 +194,6 @@ fn append_section5_complex(
         sec5[48] = octets_extra;
     }
     Ok(())
-}
-
-fn append_section6_direct(out: &mut Vec<u8>, values: InputValues<'_>, has_nan: bool) {
-    if !has_nan {
-        out.extend_from_slice(&[0, 0, 0, 6, 6, 255]);
-        return;
-    }
-    let bmp_bytes = values.len().div_ceil(8);
-    let sec_len = 6 + bmp_bytes;
-    let start = out.len();
-    out.resize(start + sec_len, 0);
-    let sec6 = &mut out[start..start + sec_len];
-    sec6[0..4].copy_from_slice(&(sec_len as u32).to_be_bytes());
-    sec6[4] = 6;
-    sec6[5] = 0;
-    match values {
-        InputValues::F32(sl) => {
-            for (i, &v) in sl.iter().enumerate() {
-                if !v.is_nan() {
-                    sec6[6 + (i >> 3)] |= 1u8 << (7 - (i & 7));
-                }
-            }
-        }
-        InputValues::F64(sl) => {
-            for (i, &v) in sl.iter().enumerate() {
-                if !v.is_nan() {
-                    sec6[6 + (i >> 3)] |= 1u8 << (7 - (i & 7));
-                }
-            }
-        }
-    }
 }
 
 /// Append GRIB2 Sections 5, 6, and 7 using Template `5.2` (`spatial_diff_order == 0`)
@@ -642,7 +238,7 @@ pub fn append_complex_sections_5_6_7_with_jump_info(
         });
     }
 
-    let scan = scan_complex_values(values)?;
+    let scan = scan_values(values)?;
     let effective_order = if spatial_diff_order == 0 || scan.n_coded <= spatial_diff_order as usize
     {
         0u8
@@ -650,7 +246,7 @@ pub fn append_complex_sections_5_6_7_with_jump_info(
         spatial_diff_order
     };
     let drt: u16 = if effective_order == 0 { 2 } else { 3 };
-    let scale = compute_complex_scale(&scan, bits_per_value, decimal_scale_factor)?;
+    let scale = compute_scale_params(&scan, bits_per_value, decimal_scale_factor, None)?;
 
     if scale.is_constant || scan.n_coded == 0 {
         append_section5_complex(
@@ -884,7 +480,7 @@ pub fn append_complex_sections_5_6_7_with_jump_info(
             let gl = g.len();
             let w = g.width();
             if w > 0 {
-                let min_v = g.min_val;
+                let min_v = g.min_val as i32;
                 for &v in &sec_val[pos..pos + gl] {
                     bw.write_bits((v - min_v) as u64, w);
                 }
@@ -900,14 +496,15 @@ pub fn append_complex_sections_5_6_7_with_jump_info(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bitstream::OutputSlice;
-    use crate::decode::{decode_submessage, DecodeOptions};
+    use crate::encode::common::{
+        assert_close_with_nans_for_test as assert_close_with_nans,
+        decode_single_f64_for_test as decode_single_f64, max_quant_tol_for_test as max_quant_tol,
+    };
     use crate::encode::packing::{append_grib2_sections_5_6_7, PackingSpec};
     use crate::encode::sections::{
         build_section0, build_section1, build_section3, build_section4, Grib2EncodeSpec, GridSpec,
     };
-    use crate::header::{extract_submessage_meta, scan_bytes};
-    use gribx_registry::Registry;
+    use crate::header::scan_bytes;
 
     fn make_spec(ni: u32, nj: u32) -> Grib2EncodeSpec {
         let mut spec = Grib2EncodeSpec::default();
@@ -958,51 +555,6 @@ mod tests {
         let total_len = out.len() as u64;
         out[0..16].copy_from_slice(&build_section0(spec.discipline, total_len));
         Ok(out)
-    }
-
-    fn decode_single_f64(msg: &[u8]) -> (crate::header::SubmessageMeta, Vec<f64>) {
-        let subs = scan_bytes(msg);
-        assert_eq!(subs.len(), 1);
-        let sub = &subs[0];
-        let meta = extract_submessage_meta(msg, sub, Registry::global(), false, true);
-        let mut out = vec![0.0_f64; meta.grid.number_of_points];
-        let mut os = OutputSlice::F64(&mut out);
-        decode_submessage(msg, sub, &meta.grid, DecodeOptions::default(), &mut os)
-            .expect("decode_submessage failed");
-        (meta, out)
-    }
-
-    fn assert_close_with_nans(actual: &[f64], expected: &[f64], tol: f64, ctx: &str) {
-        assert_eq!(actual.len(), expected.len(), "{ctx}: length mismatch");
-        for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
-            if e.is_nan() {
-                assert!(a.is_nan(), "{ctx}: index {i} expected NaN, got {a}");
-            } else {
-                let err = (a - e).abs();
-                assert!(
-                    err <= tol,
-                    "{ctx}: index {i} err {err} > tol {tol} (actual={a}, expected={e})"
-                );
-            }
-        }
-    }
-
-    fn max_quant_tol(values: &[f64], bpv: u8, dec_scale: i16) -> f64 {
-        let mut min_v = f64::INFINITY;
-        let mut max_v = f64::NEG_INFINITY;
-        for &v in values {
-            if !v.is_nan() {
-                min_v = min_v.min(v);
-                max_v = max_v.max(v);
-            }
-        }
-        if !min_v.is_finite() || bpv == 0 || min_v == max_v {
-            return 1e-4;
-        }
-        let d = 10.0_f64.powi(dec_scale as i32);
-        let range = (max_v - min_v) * d;
-        let step = range / (((1u64 << bpv) - 1) as f64);
-        (step / d) * 2.0 + 1e-5 * max_v.abs().max(1.0)
     }
 
     #[test]

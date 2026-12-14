@@ -105,7 +105,7 @@ fn mem_info_from_dict(d: &Bound<'_, PyDict>) -> PyResult<SystemMemoryInfo> {
 /// Probe OS, cgroup v1/v2, HPC scheduler memory limits, CPU/NUMA topology, and live RSS.
 #[pyfunction]
 fn probe_system_memory(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
-    let info = py.detach(rs_probe_system_memory);
+    let info = crate::ffi::detach_serial(py, rs_probe_system_memory);
     mem_info_to_dict(py, &info)
 }
 
@@ -151,28 +151,27 @@ fn plan_io_budget<'py>(
     mem_info_override: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let parsed_override = mem_info_override.map(mem_info_from_dict).transpose()?;
-    let plan = py
-        .detach(|| {
-            rs_plan_io_budget(
-                message_count,
-                points_per_message,
-                itemsize,
-                compressed_bytes_per_message,
-                num_workers,
-                max_threads,
-                shared_mmap_bytes,
-                extra_private_bytes,
-                explicit_max_mem_bytes,
-                max_chunk_bytes,
-                prefer_physical_cores,
-                use_cooperative_leases,
-                low_ram_ceiling_bytes,
-                ultra_low_ram_ceiling_bytes,
-                max_wavefront_bytes,
-                parsed_override.as_ref(),
-            )
-        })
-        .map_err(planner_err_to_py)?;
+    let plan = crate::ffi::detach_serial(py, || {
+        rs_plan_io_budget(
+            message_count,
+            points_per_message,
+            itemsize,
+            compressed_bytes_per_message,
+            num_workers,
+            max_threads,
+            shared_mmap_bytes,
+            extra_private_bytes,
+            explicit_max_mem_bytes,
+            max_chunk_bytes,
+            prefer_physical_cores,
+            use_cooperative_leases,
+            low_ram_ceiling_bytes,
+            ultra_low_ram_ceiling_bytes,
+            max_wavefront_bytes,
+            parsed_override.as_ref(),
+        )
+    })
+    .map_err(planner_err_to_py)?;
 
     let env_dict = PyDict::new(py);
     for (k, v) in &plan.env_recommendations {
@@ -242,25 +241,24 @@ fn plan_worker_pool<'py>(
     low_ram_ceiling_bytes: Option<u64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let parsed_override = mem_info_override.map(mem_info_from_dict).transpose()?;
-    let plan = py
-        .detach(|| {
-            rs_plan_worker_pool(
-                task_count,
-                per_worker_base_bytes,
-                extra_private_bytes,
-                per_task_bytes,
-                min_worker_budget_bytes,
-                max_workers,
-                threads_per_worker,
-                shared_mmap_bytes,
-                explicit_max_mem_bytes,
-                prefer_physical_cores,
-                use_cooperative_leases,
-                low_ram_ceiling_bytes,
-                parsed_override.as_ref(),
-            )
-        })
-        .map_err(planner_err_to_py)?;
+    let plan = crate::ffi::detach_serial(py, || {
+        rs_plan_worker_pool(
+            task_count,
+            per_worker_base_bytes,
+            extra_private_bytes,
+            per_task_bytes,
+            min_worker_budget_bytes,
+            max_workers,
+            threads_per_worker,
+            shared_mmap_bytes,
+            explicit_max_mem_bytes,
+            prefer_physical_cores,
+            use_cooperative_leases,
+            low_ram_ceiling_bytes,
+            parsed_override.as_ref(),
+        )
+    })
+    .map_err(planner_err_to_py)?;
 
     let env_dict = PyDict::new(py);
     for (k, v) in &plan.env_recommendations {
@@ -492,9 +490,10 @@ fn acquire_host_lease(
     lease_dir: Option<PathBuf>,
 ) -> PyResult<HostLease> {
     let label_owned = label.to_string();
-    let lease = py
-        .detach(move || rs_acquire_host_lease(bytes_reserved, &label_owned, lease_dir.as_deref()))
-        .map_err(planner_err_to_py)?;
+    let lease = crate::ffi::detach_serial(py, move || {
+        rs_acquire_host_lease(bytes_reserved, &label_owned, lease_dir.as_deref())
+    })
+    .map_err(planner_err_to_py)?;
     let bytes_val = lease.bytes();
     let path_str = lease.path().to_string_lossy().into_owned();
     Ok(HostLease {
@@ -508,8 +507,10 @@ fn acquire_host_lease(
 #[pyfunction]
 #[pyo3(signature = (lease_dir=None))]
 fn active_host_leased_bytes(py: Python<'_>, lease_dir: Option<PathBuf>) -> PyResult<u64> {
-    py.detach(move || rs_active_host_leased_bytes(lease_dir.as_deref()))
-        .map_err(planner_err_to_py)
+    crate::ffi::detach_serial(py, move || {
+        rs_active_host_leased_bytes(lease_dir.as_deref())
+    })
+    .map_err(planner_err_to_py)
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

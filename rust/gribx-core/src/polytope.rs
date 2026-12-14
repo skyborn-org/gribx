@@ -6,8 +6,10 @@ use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
 
-use crate::bitstream::OutputSlice;
-use crate::decode::{build_jump_plan, decode_grib_ranges, DecodeOptions, JumpPlan, RangeSpec};
+use crate::bitstream::OutputSliceElement;
+use crate::decode::{
+    decode_grib_ranges, get_or_build_jump_plan, DecodeOptions, JumpPlan, RangeSpec,
+};
 use crate::error::DecodeError;
 use crate::grid::{
     binary_search_descending_floor, build_grid_coordinates, build_regular_gg_1d,
@@ -1754,33 +1756,80 @@ pub fn validate_grid_hash(
     Ok(())
 }
 
-#[inline]
-fn map_orig(orig_indices: Option<&[usize]>, idx: usize) -> usize {
-    match orig_indices {
-        Some(map) => map[idx],
-        None => idx,
-    }
-}
-
-#[inline]
-fn get_or_build_plan<'a>(
+#[allow(clippy::too_many_arguments)]
+fn decode_grouped_ranges_slice<T: OutputSliceElement>(
     file: &GribFile,
     metas: &[SubmessageMeta],
     orig_indices: Option<&[usize]>,
-    plans: &'a [OnceLock<Arc<JumpPlan>>],
-    idx: usize,
-) -> Result<&'a JumpPlan, DecodeError> {
-    if let Some(existing) = plans[idx].get() {
-        return Ok(existing.as_ref());
+    plans: &[OnceLock<Arc<JumpPlan>>],
+    msg_indices: &[usize],
+    per_msg_ranges: &[Vec<RangeSpec>],
+    opts: DecodeOptions,
+    expected_grid_hash: Option<&str>,
+    out_flat: &mut [T],
+    row_offsets: &[usize],
+) -> Result<(), DecodeError> {
+    if let Some(expected) = expected_grid_hash {
+        validate_grid_hash(metas, msg_indices, expected)?;
     }
-    let file_idx = map_orig(orig_indices, idx);
-    let built = Arc::new(build_jump_plan(
-        file.submessage_bytes(file_idx),
-        &file.submessages()[file_idx],
-        &metas[idx].grid,
-    )?);
-    let _ = plans[idx].set(built);
-    Ok(plans[idx].get().expect("OnceLock populated").as_ref())
+    if msg_indices.is_empty() {
+        return Ok(());
+    }
+    let subs = file.submessages();
+    if msg_indices.len() == 1 {
+        let idx = msg_indices[0];
+        let file_idx = match orig_indices {
+            Some(map) => map[idx],
+            None => idx,
+        };
+        let plan = get_or_build_jump_plan(file, metas, orig_indices, plans, idx)?;
+        let mut os = T::into_output_slice(out_flat);
+        return decode_grib_ranges(
+            file.submessage_bytes(file_idx),
+            &subs[file_idx],
+            &metas[idx].grid,
+            Some(plan),
+            opts,
+            &per_msg_ranges[0],
+            &mut os,
+        );
+    }
+
+    let base_addr = out_flat.as_mut_ptr() as usize;
+    let total_len = out_flat.len();
+    crate::planner::run_with_scoped_threads(|| {
+        msg_indices
+            .par_iter()
+            .enumerate()
+            .try_for_each(|(row_i, &idx)| {
+                let start = row_offsets[row_i];
+                let end = row_offsets[row_i + 1];
+                debug_assert!(end <= total_len);
+                let row_len = end - start;
+                if row_len == 0 {
+                    return Ok(());
+                }
+                let file_idx = match orig_indices {
+                    Some(map) => map[idx],
+                    None => idx,
+                };
+                let plan = get_or_build_jump_plan(file, metas, orig_indices, plans, idx)?;
+                // SAFETY: `row_offsets` strictly partitions `0..total_len` into disjoint slices.
+                let slice = unsafe {
+                    std::slice::from_raw_parts_mut((base_addr as *mut T).add(start), row_len)
+                };
+                let mut os = T::into_output_slice(slice);
+                decode_grib_ranges(
+                    file.submessage_bytes(file_idx),
+                    &subs[file_idx],
+                    &metas[idx].grid,
+                    Some(plan),
+                    opts,
+                    &per_msg_ranges[row_i],
+                    &mut os,
+                )
+            })
+    })
 }
 
 /// Execute grouped per-message moving-window partial decodes in one parallel Rust pass,
@@ -1798,59 +1847,18 @@ pub fn decode_grouped_ranges_f64(
     out_flat: &mut [f64],
     row_offsets: &[usize],
 ) -> Result<(), DecodeError> {
-    if let Some(expected) = expected_grid_hash {
-        validate_grid_hash(metas, msg_indices, expected)?;
-    }
-    if msg_indices.is_empty() {
-        return Ok(());
-    }
-    let subs = file.submessages();
-    if msg_indices.len() == 1 {
-        let idx = msg_indices[0];
-        let file_idx = map_orig(orig_indices, idx);
-        let plan = get_or_build_plan(file, metas, orig_indices, plans, idx)?;
-        let mut os = OutputSlice::F64(out_flat);
-        return decode_grib_ranges(
-            file.submessage_bytes(file_idx),
-            &subs[file_idx],
-            &metas[idx].grid,
-            Some(plan),
-            opts,
-            &per_msg_ranges[0],
-            &mut os,
-        );
-    }
-
-    let base_addr = out_flat.as_mut_ptr() as usize;
-    let total_len = out_flat.len();
-    msg_indices
-        .par_iter()
-        .enumerate()
-        .try_for_each(|(row_i, &idx)| {
-            let start = row_offsets[row_i];
-            let end = row_offsets[row_i + 1];
-            debug_assert!(end <= total_len);
-            let row_len = end - start;
-            if row_len == 0 {
-                return Ok(());
-            }
-            let file_idx = map_orig(orig_indices, idx);
-            let plan = get_or_build_plan(file, metas, orig_indices, plans, idx)?;
-            // SAFETY: `row_offsets` strictly partitions `0..total_len` into disjoint slices.
-            let slice = unsafe {
-                std::slice::from_raw_parts_mut((base_addr as *mut f64).add(start), row_len)
-            };
-            let mut os = OutputSlice::F64(slice);
-            decode_grib_ranges(
-                file.submessage_bytes(file_idx),
-                &subs[file_idx],
-                &metas[idx].grid,
-                Some(plan),
-                opts,
-                &per_msg_ranges[row_i],
-                &mut os,
-            )
-        })
+    decode_grouped_ranges_slice(
+        file,
+        metas,
+        orig_indices,
+        plans,
+        msg_indices,
+        per_msg_ranges,
+        opts,
+        expected_grid_hash,
+        out_flat,
+        row_offsets,
+    )
 }
 
 /// Execute grouped per-message moving-window partial decodes in one parallel Rust pass (`f32`).
@@ -1867,59 +1875,18 @@ pub fn decode_grouped_ranges_f32(
     out_flat: &mut [f32],
     row_offsets: &[usize],
 ) -> Result<(), DecodeError> {
-    if let Some(expected) = expected_grid_hash {
-        validate_grid_hash(metas, msg_indices, expected)?;
-    }
-    if msg_indices.is_empty() {
-        return Ok(());
-    }
-    let subs = file.submessages();
-    if msg_indices.len() == 1 {
-        let idx = msg_indices[0];
-        let file_idx = map_orig(orig_indices, idx);
-        let plan = get_or_build_plan(file, metas, orig_indices, plans, idx)?;
-        let mut os = OutputSlice::F32(out_flat);
-        return decode_grib_ranges(
-            file.submessage_bytes(file_idx),
-            &subs[file_idx],
-            &metas[idx].grid,
-            Some(plan),
-            opts,
-            &per_msg_ranges[0],
-            &mut os,
-        );
-    }
-
-    let base_addr = out_flat.as_mut_ptr() as usize;
-    let total_len = out_flat.len();
-    msg_indices
-        .par_iter()
-        .enumerate()
-        .try_for_each(|(row_i, &idx)| {
-            let start = row_offsets[row_i];
-            let end = row_offsets[row_i + 1];
-            debug_assert!(end <= total_len);
-            let row_len = end - start;
-            if row_len == 0 {
-                return Ok(());
-            }
-            let file_idx = map_orig(orig_indices, idx);
-            let plan = get_or_build_plan(file, metas, orig_indices, plans, idx)?;
-            // SAFETY: `row_offsets` strictly partitions `0..total_len` into disjoint slices.
-            let slice = unsafe {
-                std::slice::from_raw_parts_mut((base_addr as *mut f32).add(start), row_len)
-            };
-            let mut os = OutputSlice::F32(slice);
-            decode_grib_ranges(
-                file.submessage_bytes(file_idx),
-                &subs[file_idx],
-                &metas[idx].grid,
-                Some(plan),
-                opts,
-                &per_msg_ranges[row_i],
-                &mut os,
-            )
-        })
+    decode_grouped_ranges_slice(
+        file,
+        metas,
+        orig_indices,
+        plans,
+        msg_indices,
+        per_msg_ranges,
+        opts,
+        expected_grid_hash,
+        out_flat,
+        row_offsets,
+    )
 }
 
 #[cfg(test)]

@@ -509,16 +509,6 @@ fn inverse_authalic_phi_fast(
     })
 }
 
-/// Iterative inverse authalic latitude `q -> phi` (Snyder eq. 3-16).
-#[inline]
-#[allow(dead_code)]
-fn inverse_authalic_phi(e: f64, e2: f64, q: f64, qp: f64) -> Result<f64, DecodeError> {
-    if e < EPS {
-        return Ok((0.5 * q).clamp(-1.0, 1.0).asin());
-    }
-    inverse_authalic_phi_fast(e, 1.0 / (1.0 - e2), 0.5 / e, q, qp)
-}
-
 // ============================================================================
 // 1. GDT 3.140: Lambert Azimuthal Equal Area (LAEA)
 // ============================================================================

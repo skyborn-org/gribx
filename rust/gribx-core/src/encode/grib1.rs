@@ -1,11 +1,16 @@
 //! Pure-Rust GRIB Edition 1 writer and multi-submessage GRIB2 message bundler.
 
 use crate::bitstream::{ibm_to_f64, signed2, u24_be, u32_be, u64_be};
+use crate::encode::common::{
+    bits_needed_u64, compute_binary_scale, compute_latlon_increments,
+    compute_second_order_bit_widths, estimate_laplacian_operator, quantize_nonneg,
+    scan_values_grib1 as scan_values, split_groups_dynamic, values_are_constant,
+    InputFloat as Grib1InputFloat, ValueScan,
+};
 use crate::encode::packing::{encode_signed2, DirectBitWriter, InputValues};
 use crate::encode::second_order::{
-    apply_spatial_differencing_ext, bits_needed_u64, build_bitmap_in_coding_order,
-    quantize_and_build_bitmap_with_params, resolve_row_layout, split_groups_dynamic,
-    write_second_order_payload,
+    apply_spatial_differencing_ext, build_bitmap_in_coding_order,
+    quantize_and_build_bitmap_with_params, resolve_row_layout, write_second_order_payload,
 };
 use crate::encode::sections::{build_section0, GridSpec};
 use crate::error::EncodeError;
@@ -362,47 +367,6 @@ fn pack_grib1_scan(
         });
     }
     Ok((u8::from(i_neg) << 7) | (u8::from(j_pos) << 6) | (u8::from(j_consec) << 5))
-}
-
-fn compute_latlon_increments(
-    ni: u32,
-    nj: u32,
-    lat1: f64,
-    lat2: f64,
-    lon1: f64,
-    lon2: f64,
-    di: Option<f64>,
-    dj: Option<f64>,
-    i_neg: bool,
-) -> (f64, f64) {
-    let di_val = if let Some(v) = di {
-        v.abs()
-    } else if ni > 1 {
-        let l1 = lon1.rem_euclid(360.0);
-        let l2 = lon2.rem_euclid(360.0);
-        let span = if i_neg {
-            if l1 > l2 {
-                l1 - l2
-            } else {
-                l1 + 360.0 - l2
-            }
-        } else if l2 > l1 {
-            l2 - l1
-        } else {
-            l2 + 360.0 - l1
-        };
-        span / ((ni - 1) as f64)
-    } else {
-        0.0
-    };
-    let dj_val = if let Some(v) = dj {
-        v.abs()
-    } else if nj > 1 {
-        (lat2 - lat1).abs() / ((nj - 1) as f64)
-    } else {
-        0.0
-    };
-    (di_val, dj_val)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -912,60 +876,6 @@ fn build_grib1_section2(spec: &Grib1EncodeSpec) -> Result<Vec<u8>, EncodeError> 
     Ok(s2)
 }
 
-struct ValueScan {
-    n_coded: usize,
-    has_nan: bool,
-    min_raw: f64,
-    max_raw: f64,
-}
-
-fn scan_values(values: InputValues<'_>) -> Result<ValueScan, EncodeError> {
-    let mut n_coded = 0usize;
-    let mut has_nan = false;
-    let mut min_raw = f64::INFINITY;
-    let mut max_raw = f64::NEG_INFINITY;
-
-    let mut visit = |vf: f64| -> Result<(), EncodeError> {
-        if vf.is_nan() {
-            has_nan = true;
-            return Ok(());
-        }
-        if !vf.is_finite() {
-            return Err(EncodeError::InvalidParameter {
-                msg: format!("non-finite non-NaN value {vf} cannot be packed in GRIB1"),
-            });
-        }
-        n_coded += 1;
-        if vf < min_raw {
-            min_raw = vf;
-        }
-        if vf > max_raw {
-            max_raw = vf;
-        }
-        Ok(())
-    };
-
-    match values {
-        InputValues::F32(s) => {
-            for &v in s {
-                visit(v as f64)?;
-            }
-        }
-        InputValues::F64(s) => {
-            for &v in s {
-                visit(v)?;
-            }
-        }
-    }
-
-    Ok(ValueScan {
-        n_coded,
-        has_nan,
-        min_raw,
-        max_raw,
-    })
-}
-
 struct Grib1ScaleParams {
     ref_bytes: [u8; 4],
     ref_f64: f64,
@@ -1044,25 +954,12 @@ fn compute_grib1_scale(
         });
     }
 
-    let max_int = ((1u64 << requested_bpv) - 1) as f64;
-    let ratio = range / max_int;
-    let mut e = ratio.log2().ceil() as i32;
-    while e > -32767 && (range * 2.0_f64.powi(-(e - 1))).round() <= max_int {
-        e -= 1;
-    }
-    while e < 32767 && (range * 2.0_f64.powi(-e)).round() > max_int {
-        e += 1;
-    }
-    if !(-32767..=32767).contains(&e) {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("computed binary scale factor {e} out of WMO signed2 range"),
-        });
-    }
+    let bin_scale = compute_binary_scale(range, requested_bpv)?;
 
     Ok(Grib1ScaleParams {
         ref_bytes,
         ref_f64,
-        bin_scale: e as i16,
+        bin_scale,
         dec_scale: requested_dec_scale,
         bpv: requested_bpv,
         is_constant: false,
@@ -1113,44 +1010,6 @@ fn append_grib1_section3(
                 }
             }
         }
-    }
-}
-
-#[inline(always)]
-fn quantize_nonneg(c: f64, max_int_f: f64, max_int: u64) -> u64 {
-    if c <= 0.0 {
-        0
-    } else if c >= max_int_f {
-        max_int
-    } else {
-        (c + 0.5) as u64
-    }
-}
-
-trait Grib1InputFloat: Copy {
-    fn is_nan_val(self) -> bool;
-    fn as_f64(self) -> f64;
-}
-
-impl Grib1InputFloat for f32 {
-    #[inline(always)]
-    fn is_nan_val(self) -> bool {
-        self.is_nan()
-    }
-    #[inline(always)]
-    fn as_f64(self) -> f64 {
-        self as f64
-    }
-}
-
-impl Grib1InputFloat for f64 {
-    #[inline(always)]
-    fn is_nan_val(self) -> bool {
-        self.is_nan()
-    }
-    #[inline(always)]
-    fn as_f64(self) -> f64 {
-        self
     }
 }
 
@@ -1438,39 +1297,6 @@ impl Default for Grib1TemplatePacking {
     }
 }
 
-fn values_are_constant(values: InputValues<'_>) -> bool {
-    match values {
-        InputValues::F32(slice) => {
-            let mut first: Option<f32> = None;
-            for &v in slice {
-                if v.is_nan() {
-                    continue;
-                }
-                match first {
-                    None => first = Some(v),
-                    Some(f) if v != f => return false,
-                    _ => {}
-                }
-            }
-            true
-        }
-        InputValues::F64(slice) => {
-            let mut first: Option<f64> = None;
-            for &v in slice {
-                if v.is_nan() {
-                    continue;
-                }
-                match first {
-                    None => first = Some(v),
-                    Some(f) if v != f => return false,
-                    _ => {}
-                }
-            }
-            true
-        }
-    }
-}
-
 fn check_no_nan_nonfinite(values: InputValues<'_>, context: &str) -> Result<Vec<f64>, EncodeError> {
     let mut out = Vec::with_capacity(values.len());
     match values {
@@ -1496,57 +1322,6 @@ fn check_no_nan_nonfinite(values: InputValues<'_>, context: &str) -> Result<Vec<
         }
     }
     Ok(out)
-}
-
-fn estimate_grib1_laplacian_operator(vals: &[f64], pen_j: usize, sub_k: usize) -> f64 {
-    let mut sum_x = 0.0_f64;
-    let mut sum_y = 0.0_f64;
-    let mut sum_xx = 0.0_f64;
-    let mut sum_xy = 0.0_f64;
-    let mut count = 0usize;
-
-    let mut maxv = pen_j + 1;
-    let mut mmax = 0usize;
-    let mut sub_k_rem = sub_k as isize;
-    let mut idx = 0usize;
-
-    while maxv > 0 {
-        let mut hcount = 0usize;
-        if sub_k_rem >= 0 {
-            let hc = (sub_k_rem as usize) + 1;
-            idx += 2 * hc;
-            hcount = hc;
-            sub_k_rem -= 1;
-        }
-        for n in (mmax + hcount)..=pen_j {
-            let re = vals[idx];
-            let im = if mmax == 0 { 0.0 } else { vals[idx + 1] };
-            idx += 2;
-            let amp = re.abs().max(im.abs());
-            if amp > 0.0 && n > 0 {
-                let x = ((n * (n + 1)) as f64).ln();
-                let y = amp.ln();
-                sum_x += x;
-                sum_y += y;
-                sum_xx += x * x;
-                sum_xy += x * y;
-                count += 1;
-            }
-        }
-        maxv -= 1;
-        mmax += 1;
-    }
-
-    if count < 2 {
-        return 0.0;
-    }
-    let nf = count as f64;
-    let denom = nf * sum_xx - sum_x * sum_x;
-    if denom.abs() < 1e-12 {
-        return 0.0;
-    }
-    let slope = (nf * sum_xy - sum_x * sum_y) / denom;
-    (-slope).clamp(-5.0, 5.0)
 }
 
 fn build_grib1_section0(total_len: usize) -> Result<([u8; 8], Option<usize>), EncodeError> {
@@ -1842,36 +1617,14 @@ fn assemble_grib1_second_order(
     let num_second_order = residuals.len();
     let groups = split_groups_dynamic(residuals);
     let ngroups = groups.len();
-
-    let max_fov = groups.iter().map(|g| g.min_val as u64).max().unwrap_or(0);
-    let width_of_fov = bits_needed_u64(max_fov);
-
-    let mut max_gw = 0u8;
-    let mut max_gl = 0u32;
-    let mut total_val_bits = 0usize;
-    for g in &groups {
-        let w = g.width();
-        if w > max_gw {
-            max_gw = w;
-        }
-        if g.len > max_gl {
-            max_gl = g.len;
-        }
-        total_val_bits += g.len() * (w as usize);
-    }
-    let width_of_widths = bits_needed_u64(max_gw as u64);
-    let width_of_lengths = bits_needed_u64(max_gl as u64);
-
-    if width_of_fov > 64
-        || max_gw > 64
-        || width_of_widths > 64
-        || width_of_lengths > 64
-        || width_of_spd > 64
-    {
-        return Err(EncodeError::InvalidParameter {
-            msg: "GRIB1 second-order descriptor bit width exceeds 64".to_string(),
-        });
-    }
+    let bw = compute_second_order_bit_widths(
+        &groups,
+        width_of_spd,
+        "GRIB1 second-order descriptor bit width",
+    )?;
+    let width_of_fov = bw.width_of_fov;
+    let width_of_widths = bw.width_of_widths;
+    let width_of_lengths = bw.width_of_lengths;
 
     let extra_values = u8::try_from(ngroups >> 16).map_err(|_| EncodeError::InvalidParameter {
         msg: format!("GRIB1 second-order numberOfGroups {ngroups} exceeds 24-bit limit"),
@@ -1883,10 +1636,10 @@ fn assemble_grib1_second_order(
     } else {
         0
     };
-    let gw_bytes = (ngroups * (width_of_widths as usize)).div_ceil(8);
-    let gl_bytes = (ngroups * (width_of_lengths as usize)).div_ceil(8);
-    let fov_bytes = (ngroups * (width_of_fov as usize)).div_ceil(8);
-    let val_bytes = total_val_bits.div_ceil(8);
+    let gw_bytes = bw.gw_bytes;
+    let gl_bytes = bw.gl_bytes;
+    let fov_bytes = bw.fov_bytes;
+    let val_bytes = bw.val_bytes;
 
     let header_end = 25 + spd_bytes;
     let nl = (1 + header_end + gw_bytes).min(u16::MAX as usize) as u16;
@@ -2208,7 +1961,7 @@ fn assemble_grib1_message(
                     }
                     p
                 }
-                None => estimate_grib1_laplacian_operator(&vals, pen_j, sub_k),
+                None => estimate_laplacian_operator(&vals, pen_j, sub_k),
             };
             let p_scaled = (p_raw * 1000.0).round() as i64;
             let p_bytes = encode_signed2(p_scaled)?;

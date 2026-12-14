@@ -7,13 +7,12 @@ use std::fmt::Write as _;
 use rust_aec::{decode_into as aec_decode_into, flags_from_grib2_ccsds_flags, AecFlags, AecParams};
 
 use crate::bitstream::{read_bits_unchecked, u16_be, u24_be, u32_be, u64_be, OutputSlice};
-use crate::decode::decode_submessage;
 use crate::decode::jump::{
     apply_segment_reversals, decode_complex_raw_sample, decode_segs_with_bitmap,
-    decode_submessage_sliced_payload_with_bitmap, expand_logical_ranges, fill_prefix,
-    inspect_fixed_width_packing, plan_fixed_width_byte_ranges_from_kind, scale_i64_sample,
-    submessage_bitmap, validate_ranges, write_scaled_ccsds_slice, BitmapJumpIndex, CcsdsRsiIndex,
-    ComplexGroupIndex, RangeSpec, SubmessageByteRange,
+    decode_submessage_sliced_payload_with_bitmap, decode_via_full_fallback, expand_logical_ranges,
+    fill_prefix, inspect_fixed_width_packing, plan_fixed_width_byte_ranges_from_kind,
+    scale_i64_sample, submessage_bitmap, validate_ranges, write_scaled_ccsds_slice,
+    BitmapJumpIndex, CcsdsRsiIndex, ComplexGroupIndex, RangeSpec, SubmessageByteRange,
 };
 use crate::decode::scanning::{grib1_bitmap, grib2_bitmap, BitmapRef};
 use crate::decode::DecodeOptions;
@@ -1581,7 +1580,7 @@ fn jump_decode_grib1_from_source<S: ByteRangeSource + ?Sized>(
     let sub = subs.first().ok_or_else(|| DecodeError::InvalidData {
         msg: "failed to scan fallback GRIB1 message".to_string(),
     })?;
-    decode_fallback_full(&full, sub, &grid, opts, ranges, out)?;
+    decode_via_full_fallback(&full, sub, &grid, opts, ranges, out)?;
     Ok(JumpStats {
         bytes_read: counter.bytes_read(),
         message_bytes: msg_bytes,
@@ -1895,7 +1894,7 @@ fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
         sections: [None, s1, None, s3, s4, s5, s6, s7],
         md5_grid_section: [0u8; 16],
     };
-    decode_fallback_full(&assembled, &sub, &grid, opts, ranges, out)?;
+    decode_via_full_fallback(&assembled, &sub, &grid, opts, ranges, out)?;
     Ok(JumpStats {
         bytes_read: counter.bytes_read(),
         message_bytes: msg_len,
@@ -1903,44 +1902,6 @@ fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
         ranges_after: 1,
         strategy: "full_fallback",
     })
-}
-
-fn decode_fallback_full(
-    data: &[u8],
-    sub: &SubmessageRef,
-    grid: &GridInfo,
-    opts: DecodeOptions,
-    ranges: &[RangeSpec],
-    out: &mut OutputSlice<'_>,
-) -> Result<(), DecodeError> {
-    let n_points = grid.number_of_points;
-    match out {
-        OutputSlice::F32(dst) => {
-            let mut full = vec![0.0_f32; n_points];
-            let mut full_os = OutputSlice::F32(&mut full);
-            decode_submessage(data, sub, grid, opts, &mut full_os)?;
-            let mut pos = 0usize;
-            for &r in ranges {
-                if r.len > 0 {
-                    dst[pos..pos + r.len].copy_from_slice(&full[r.start..r.start + r.len]);
-                    pos += r.len;
-                }
-            }
-        }
-        OutputSlice::F64(dst) => {
-            let mut full = vec![0.0_f64; n_points];
-            let mut full_os = OutputSlice::F64(&mut full);
-            decode_submessage(data, sub, grid, opts, &mut full_os)?;
-            let mut pos = 0usize;
-            for &r in ranges {
-                if r.len > 0 {
-                    dst[pos..pos + r.len].copy_from_slice(&full[r.start..r.start + r.len]);
-                    pos += r.len;
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Match a list of `(optional_chunk_key, JumpInfo)` parsed from a sidecar or Kerchunk JSON
@@ -2070,6 +2031,7 @@ pub(crate) fn build_complex_jump_info_from_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::decode_submessage;
     use crate::encode::{
         encode_grib2_message, Grib2EncodeSpec, GridSpec, InputValues, PackingSpec,
         DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,

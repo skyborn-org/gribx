@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from . import _gribx_rs
@@ -1925,6 +1925,195 @@ _DECODE_PARAM_NAMES = frozenset(
 )
 
 
+def _finalize_sliced_pull(
+    matched_len: int,
+    plan: tuple[
+        list[dict[str, Any]],
+        list[tuple[int, int]],
+        dict[str, Any],
+        list[list[dict[str, Any]]],
+        list[tuple[int, int]],
+        list[dict[str, Any]],
+        dict[tuple[int, int], bytes],
+        int,
+        str,
+    ],
+    prefixes: Mapping[int, bytes],
+    data_buffers: Sequence[bytes],
+    *,
+    bytes_read: int,
+    msg_total_bytes: int,
+    stats_out: list[Any] | None,
+    dtype_str: str,
+    decode_times: bool,
+    values_dtype: np.dtype[Any],
+    resolved_ji: Mapping[int, Any] | None,
+) -> xr.Dataset:
+    (
+        inspected,
+        ranges,
+        geo_info,
+        per_msg_plans,
+        span_id_map,
+        coalesced_data,
+        cached_slices,
+        ranges_before,
+        strategy,
+    ) = plan
+    total_read = bytes_read + sum(len(b) for b in data_buffers)
+    ds = _decode_sliced_pull(
+        matched_len,
+        inspected,
+        prefixes,
+        ranges,
+        geo_info,
+        per_msg_plans,
+        span_id_map,
+        coalesced_data,
+        data_buffers,
+        cached_slices,
+        dtype_str=dtype_str,
+        decode_times=decode_times,
+        values_dtype=values_dtype,
+        resolved_ji=resolved_ji,
+    )
+    _record_jump_stats(
+        stats_out,
+        total_read,
+        msg_total_bytes,
+        ranges_before,
+        len(coalesced_data),
+        strategy,
+    )
+    return ds
+
+
+def _coalesce_tail_spans(
+    matched: Sequence[Mapping[str, Any]],
+    prefixes: Mapping[int, bytes],
+    *,
+    max_gap_bytes: int,
+    max_chunk_bytes: int,
+) -> list[dict[str, Any]]:
+    tail_spans = [
+        (i, int(e["offset"]) + len(prefixes[i]), int(e["length"]) - len(prefixes[i]))
+        for i, e in enumerate(matched)
+        if int(e["length"]) > len(prefixes[i])
+    ]
+    if not tail_spans:
+        return []
+    return coalesce_ranges(
+        tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
+    )
+
+
+def _finalize_tail_fallback(
+    matched: Sequence[Mapping[str, Any]],
+    prefixes: dict[int, bytes],
+    tail_coalesced: Sequence[Mapping[str, Any]],
+    tail_buffers: Sequence[bytes],
+    *,
+    bytes_read: int,
+    msg_total_bytes: int,
+    prefix_coalesced_len: int,
+    filter_by_keys: Mapping[str, Any] | Callable[[Mapping[str, Any]], bool] | None,
+    dataset_kwargs: Mapping[str, Any],
+    lat_slice: Any,
+    lon_slice: Any,
+    stats_out: list[Any] | None,
+) -> xr.Dataset:
+    total_read = bytes_read + sum(len(b) for b in tail_buffers)
+    tails = _extract_coalesced_items(tail_coalesced, tail_buffers) if tail_coalesced else {}
+    msg0 = prefixes.pop(0) + tails.pop(0, b"")
+    msg_chunks = [
+        msg0 if i == 0 else (prefixes.pop(i) + tails.pop(i, b""))
+        for i in range(len(matched))
+    ]
+    ds = _open_from_chunks_and_slice(
+        msg_chunks,
+        filter_by_keys,
+        dataset_kwargs,
+        prefix0=msg0,
+        lat_slice=lat_slice,
+        lon_slice=lon_slice,
+    )
+    _record_jump_stats(
+        stats_out,
+        total_read,
+        msg_total_bytes,
+        len(matched),
+        prefix_coalesced_len + len(tail_coalesced),
+        "full_fallback",
+    )
+    return ds
+
+
+def _make_async_range_fetcher(
+    url: str,
+    *,
+    sem: asyncio.Semaphore,
+    fetcher: Callable[..., Any] | None,
+    session: Any,
+    connect_timeout: float,
+    read_timeout: float,
+    req_timeout: float,
+    max_retries: int,
+    retry_backoff: float,
+    allow_env_proxy: bool,
+    redirect_cache: dict[str, str],
+    observed_total: list[int | None],
+) -> Callable[[str, tuple[int, int] | None], Coroutine[Any, Any, bytes]]:
+    async def fetch_range(target_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
+        async with sem:
+            if fetcher is not None:
+                return await _invoke_async_fetcher_with_retry(
+                    fetcher,
+                    target_url,
+                    byte_range,
+                    connect_timeout=connect_timeout,
+                    read_timeout=read_timeout,
+                    req_timeout=req_timeout,
+                    max_retries=max_retries,
+                    retry_backoff=retry_backoff,
+                )
+            if session is not None:
+                data, status, hdrs = await _fetch_session_async_with_meta(
+                    session,
+                    target_url,
+                    byte_range,
+                    req_timeout=req_timeout,
+                    max_retries=max_retries,
+                    retry_backoff=retry_backoff,
+                    redirect_cache=redirect_cache,
+                )
+                if target_url == url:
+                    tot = _extract_total_bytes_from_headers(status, hdrs, len(data))
+                    if tot is not None:
+                        observed_total[0] = tot
+                return data
+
+            def _sync_call() -> tuple[bytes, int, dict[str, str]]:
+                return _fetch_http_sync_with_meta(
+                    target_url,
+                    byte_range,
+                    connect_timeout=connect_timeout,
+                    read_timeout=read_timeout,
+                    allow_env_proxy=allow_env_proxy,
+                    max_retries=max_retries,
+                    retry_backoff=retry_backoff,
+                    redirect_cache=redirect_cache,
+                )
+
+            data, status, hdrs = await asyncio.wait_for(asyncio.to_thread(_sync_call), timeout=req_timeout)
+            if target_url == url:
+                tot = _extract_total_bytes_from_headers(status, hdrs, len(data))
+                if tot is not None:
+                    observed_total[0] = tot
+            return data
+
+    return fetch_range
+
+
 def _open_from_chunks_and_slice(
     chunks: Sequence[bytes | bytearray | memoryview],
     filter_by_keys: Mapping[str, Any] | Callable[[Mapping[str, Any]], bool] | None,
@@ -3366,87 +3555,46 @@ def open_remote(
             resolved_ji=resolved_ji,
         )
         if plan is not None:
-            (
-                inspected,
-                ranges,
-                geo_info,
-                per_msg_plans,
-                span_id_map,
-                coalesced_data,
-                cached_slices,
-                ranges_before,
-                strategy,
-            ) = plan
             data_buffers = [
-                fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in coalesced_data
+                fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in plan[5]
             ]
-            bytes_read += sum(len(b) for b in data_buffers)
-            ds = _decode_sliced_pull(
+            return _finalize_sliced_pull(
                 len(matched),
-                inspected,
+                plan,
                 prefixes,
-                ranges,
-                geo_info,
-                per_msg_plans,
-                span_id_map,
-                coalesced_data,
                 data_buffers,
-                cached_slices,
+                bytes_read=bytes_read,
+                msg_total_bytes=msg_total_bytes,
+                stats_out=stats_out,
                 dtype_str=dtype_str,
                 decode_times=decode_times,
                 values_dtype=values_dtype,
                 resolved_ji=resolved_ji,
             )
-            _record_jump_stats(
-                stats_out,
-                bytes_read,
-                msg_total_bytes,
-                ranges_before,
-                len(coalesced_data),
-                strategy,
-            )
-            return ds
 
-        tail_spans = [
-            (i, int(e["offset"]) + len(prefixes[i]), int(e["length"]) - len(prefixes[i]))
-            for i, e in enumerate(matched)
-            if int(e["length"]) > len(prefixes[i])
+        tail_coalesced = _coalesce_tail_spans(
+            matched,
+            prefixes,
+            max_gap_bytes=max_gap_bytes,
+            max_chunk_bytes=eff_chunk_bytes,
+        )
+        tail_buffers = [
+            fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in tail_coalesced
         ]
-        tails: dict[int, bytes] = {}
-        tail_coalesced_len = 0
-        if tail_spans:
-            tail_coalesced = coalesce_ranges(
-                tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes
-            )
-            tail_coalesced_len = len(tail_coalesced)
-            tail_buffers = [
-                fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in tail_coalesced
-            ]
-            bytes_read += sum(len(b) for b in tail_buffers)
-            tails = _extract_coalesced_items(tail_coalesced, tail_buffers)
-
-        msg0 = prefixes.pop(0) + tails.pop(0, b"")
-        msg_chunks = [
-            msg0 if i == 0 else (prefixes.pop(i) + tails.pop(i, b""))
-            for i in range(len(matched))
-        ]
-        ds = _open_from_chunks_and_slice(
-            msg_chunks,
-            filter_by_keys,
-            dataset_kwargs,
-            prefix0=msg0,
+        return _finalize_tail_fallback(
+            matched,
+            prefixes,
+            tail_coalesced,
+            tail_buffers,
+            bytes_read=bytes_read,
+            msg_total_bytes=msg_total_bytes,
+            prefix_coalesced_len=len(prefix_coalesced),
+            filter_by_keys=filter_by_keys,
+            dataset_kwargs=dataset_kwargs,
             lat_slice=lat_slice,
             lon_slice=lon_slice,
+            stats_out=stats_out,
         )
-        _record_jump_stats(
-            stats_out,
-            bytes_read,
-            msg_total_bytes,
-            len(matched),
-            len(prefix_coalesced) + tail_coalesced_len,
-            "full_fallback",
-        )
-        return ds
     finally:
         if http_client is not None:
             http_client.close()
@@ -3504,53 +3652,20 @@ async def open_remote_async(
         dataset_kwargs.get("definitions_path", backend_kw.get("definitions_path", None))
     )
 
-    async def fetch_range(target_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
-        async with sem:
-            if fetcher is not None:
-                return await _invoke_async_fetcher_with_retry(
-                    fetcher,
-                    target_url,
-                    byte_range,
-                    connect_timeout=connect_timeout,
-                    read_timeout=read_timeout,
-                    req_timeout=req_timeout,
-                    max_retries=max_retries,
-                    retry_backoff=retry_backoff,
-                )
-            if session is not None:
-                data, status, hdrs = await _fetch_session_async_with_meta(
-                    session,
-                    target_url,
-                    byte_range,
-                    req_timeout=req_timeout,
-                    max_retries=max_retries,
-                    retry_backoff=retry_backoff,
-                    redirect_cache=redirect_cache,
-                )
-                if target_url == url:
-                    tot = _extract_total_bytes_from_headers(status, hdrs, len(data))
-                    if tot is not None:
-                        observed_total[0] = tot
-                return data
-
-            def _sync_call() -> tuple[bytes, int, dict[str, str]]:
-                return _fetch_http_sync_with_meta(
-                    target_url,
-                    byte_range,
-                    connect_timeout=connect_timeout,
-                    read_timeout=read_timeout,
-                    allow_env_proxy=allow_env_proxy,
-                    max_retries=max_retries,
-                    retry_backoff=retry_backoff,
-                    redirect_cache=redirect_cache,
-                )
-
-            data, status, hdrs = await asyncio.wait_for(asyncio.to_thread(_sync_call), timeout=req_timeout)
-            if target_url == url:
-                tot = _extract_total_bytes_from_headers(status, hdrs, len(data))
-                if tot is not None:
-                    observed_total[0] = tot
-            return data
+    fetch_range = _make_async_range_fetcher(
+        url,
+        sem=sem,
+        fetcher=fetcher,
+        session=session,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+        req_timeout=req_timeout,
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
+        allow_env_proxy=allow_env_proxy,
+        redirect_cache=redirect_cache,
+        observed_total=observed_total,
+    )
 
     async def gather_coalesced(coalesced: Sequence[Mapping[str, Any]]) -> list[bytes]:
         if not coalesced:
@@ -3660,83 +3775,42 @@ async def open_remote_async(
         resolved_ji=resolved_ji,
     )
     if plan is not None:
-        (
-            inspected,
-            ranges,
-            geo_info,
-            per_msg_plans,
-            span_id_map,
-            coalesced_data,
-            cached_slices,
-            ranges_before,
-            strategy,
-        ) = plan
-        data_buffers = await gather_coalesced(coalesced_data)
-        bytes_read += sum(len(b) for b in data_buffers)
-        ds = _decode_sliced_pull(
+        data_buffers = await gather_coalesced(plan[5])
+        return _finalize_sliced_pull(
             len(matched),
-            inspected,
+            plan,
             prefixes,
-            ranges,
-            geo_info,
-            per_msg_plans,
-            span_id_map,
-            coalesced_data,
             data_buffers,
-            cached_slices,
+            bytes_read=bytes_read,
+            msg_total_bytes=msg_total_bytes,
+            stats_out=stats_out,
             dtype_str=dtype_str,
             decode_times=decode_times,
             values_dtype=values_dtype,
             resolved_ji=resolved_ji,
         )
-        _record_jump_stats(
-            stats_out,
-            bytes_read,
-            msg_total_bytes,
-            ranges_before,
-            len(coalesced_data),
-            strategy,
-        )
-        return ds
 
-    tail_spans = [
-        (i, int(e["offset"]) + len(prefixes[i]), int(e["length"]) - len(prefixes[i]))
-        for i, e in enumerate(matched)
-        if int(e["length"]) > len(prefixes[i])
-    ]
-    tails: dict[int, bytes] = {}
-    tail_coalesced_len = 0
-    if tail_spans:
-        tail_coalesced = coalesce_ranges(
-            tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
-        )
-        tail_coalesced_len = len(tail_coalesced)
-        tail_buffers = await gather_coalesced(tail_coalesced)
-        bytes_read += sum(len(b) for b in tail_buffers)
-        tails = _extract_coalesced_items(tail_coalesced, tail_buffers)
-
-    msg0 = prefixes.pop(0) + tails.pop(0, b"")
-    msg_chunks = [
-        msg0 if i == 0 else (prefixes.pop(i) + tails.pop(i, b""))
-        for i in range(len(matched))
-    ]
-    ds = _open_from_chunks_and_slice(
-        msg_chunks,
-        filter_by_keys,
-        dataset_kwargs,
-        prefix0=msg0,
+    tail_coalesced = _coalesce_tail_spans(
+        matched,
+        prefixes,
+        max_gap_bytes=max_gap_bytes,
+        max_chunk_bytes=eff_chunk_bytes,
+    )
+    tail_buffers = await gather_coalesced(tail_coalesced) if tail_coalesced else []
+    return _finalize_tail_fallback(
+        matched,
+        prefixes,
+        tail_coalesced,
+        tail_buffers,
+        bytes_read=bytes_read,
+        msg_total_bytes=msg_total_bytes,
+        prefix_coalesced_len=len(prefix_coalesced),
+        filter_by_keys=filter_by_keys,
+        dataset_kwargs=dataset_kwargs,
         lat_slice=lat_slice,
         lon_slice=lon_slice,
+        stats_out=stats_out,
     )
-    _record_jump_stats(
-        stats_out,
-        bytes_read,
-        msg_total_bytes,
-        len(matched),
-        len(prefix_coalesced) + tail_coalesced_len,
-        "full_fallback",
-    )
-    return ds
 
 
 async def open_remote_async_with_stats(*args: Any, **kwargs: Any) -> tuple[xr.Dataset, Any]:
@@ -4095,53 +4169,20 @@ async def download_remote_grib_async(
     redirect_cache: dict[str, str] = {}
     defs_list = defs_list_or_none(definitions_path)
 
-    async def fetch_range(target_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
-        async with sem:
-            if fetcher is not None:
-                return await _invoke_async_fetcher_with_retry(
-                    fetcher,
-                    target_url,
-                    byte_range,
-                    connect_timeout=connect_timeout,
-                    read_timeout=read_timeout,
-                    req_timeout=req_timeout,
-                    max_retries=max_retries,
-                    retry_backoff=retry_backoff,
-                )
-            if session is not None:
-                data, status, hdrs = await _fetch_session_async_with_meta(
-                    session,
-                    target_url,
-                    byte_range,
-                    req_timeout=req_timeout,
-                    max_retries=max_retries,
-                    retry_backoff=retry_backoff,
-                    redirect_cache=redirect_cache,
-                )
-                if target_url == url:
-                    tot = _extract_total_bytes_from_headers(status, hdrs, len(data))
-                    if tot is not None:
-                        observed_total[0] = tot
-                return data
-
-            def _sync_call() -> tuple[bytes, int, dict[str, str]]:
-                return _fetch_http_sync_with_meta(
-                    target_url,
-                    byte_range,
-                    connect_timeout=connect_timeout,
-                    read_timeout=read_timeout,
-                    allow_env_proxy=allow_env_proxy,
-                    max_retries=max_retries,
-                    retry_backoff=retry_backoff,
-                    redirect_cache=redirect_cache,
-                )
-
-            data, status, hdrs = await asyncio.wait_for(asyncio.to_thread(_sync_call), timeout=req_timeout)
-            if target_url == url:
-                tot = _extract_total_bytes_from_headers(status, hdrs, len(data))
-                if tot is not None:
-                    observed_total[0] = tot
-            return data
+    fetch_range = _make_async_range_fetcher(
+        url,
+        sem=sem,
+        fetcher=fetcher,
+        session=session,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+        req_timeout=req_timeout,
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
+        allow_env_proxy=allow_env_proxy,
+        redirect_cache=redirect_cache,
+        observed_total=observed_total,
+    )
 
     all_entries, matched, index_source = await _resolve_remote_entries_async(
         url,

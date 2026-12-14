@@ -564,20 +564,34 @@ pub fn scoped_thread_cap() -> Option<usize> {
     })
 }
 
+#[cold]
+#[inline(never)]
+fn install_in_capped_pool(limit: usize, f: &mut (dyn FnMut() + Send)) {
+    if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(limit).build() {
+        pool.install(f);
+    } else {
+        f();
+    }
+}
+
 /// Execute `f` inside a thread-capped Rayon pool when `cap` constrains threads
 /// below the global Rayon pool; otherwise run `f` directly with zero overhead.
 #[inline]
 pub fn run_with_thread_cap<R: Send>(cap: Option<usize>, f: impl FnOnce() -> R + Send) -> R {
+    let mut f = Some(f);
+    let mut out: Option<R> = None;
+    let mut run = || {
+        out = Some(f.take().expect("run_with_thread_cap closure invoked once")());
+    };
     if let Some(limit) = cap {
         let limit = limit.max(1);
-        let cur = rayon::current_num_threads();
-        if limit < cur {
-            if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(limit).build() {
-                return pool.install(f);
-            }
+        if limit < rayon::current_num_threads() {
+            install_in_capped_pool(limit, &mut run);
+            return out.expect("run_with_thread_cap output populated");
         }
     }
-    f()
+    run();
+    out.expect("run_with_thread_cap output populated")
 }
 
 /// Execute `f` inside a thread-capped Rayon pool when an active scoped `resource_budget`

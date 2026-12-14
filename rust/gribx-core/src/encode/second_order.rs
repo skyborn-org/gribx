@@ -7,263 +7,13 @@
 //! compatible with both [`crate::decode::legacy_packing::decode_grib2_second_order`]
 //! and `ecCodes`.
 
+use crate::encode::common::{
+    append_nan_section6 as append_section6_direct, bits_needed_u64, compute_scale_params,
+    compute_second_order_bit_widths, quantize_nonneg, scan_values, split_groups_dynamic, Group,
+    InputFloat, ScaleParams,
+};
 use crate::encode::packing::{encode_signed2, DirectBitWriter, InputValues};
 use crate::error::EncodeError;
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Group {
-    pub(crate) len: u32,
-    pub(crate) min_val: i64,
-    pub(crate) max_val: i64,
-}
-
-impl Group {
-    #[inline(always)]
-    pub(crate) fn len(&self) -> usize {
-        self.len as usize
-    }
-
-    #[inline(always)]
-    pub(crate) fn width(&self) -> u8 {
-        bits_needed_u64((self.max_val - self.min_val) as u64)
-    }
-}
-
-#[inline(always)]
-fn push_group(groups: &mut Vec<Group>, g: Group) {
-    if groups.len() == groups.capacity() && groups.capacity() >= 65536 {
-        groups.reserve_exact((groups.len() / 2).max(65536));
-    }
-    groups.push(g);
-}
-
-#[inline(always)]
-pub(crate) fn bits_needed_u64(val: u64) -> u8 {
-    if val == 0 {
-        0
-    } else {
-        (64 - val.leading_zeros()) as u8
-    }
-}
-
-#[inline]
-fn f32_step_down(x: f32) -> f32 {
-    if x.is_nan() || x == f32::NEG_INFINITY {
-        return x;
-    }
-    if x == 0.0 {
-        return -f32::from_bits(1);
-    }
-    let bits = x.to_bits();
-    if x > 0.0 {
-        f32::from_bits(bits - 1)
-    } else {
-        f32::from_bits(bits + 1)
-    }
-}
-
-#[inline(always)]
-fn quantize_nonneg(c: f64, max_int_f: f64, max_int: u64) -> u64 {
-    if c <= 0.0 {
-        0
-    } else if c >= max_int_f {
-        max_int
-    } else {
-        (c + 0.5) as u64
-    }
-}
-
-trait InputFloat: Copy + std::fmt::Display {
-    fn is_nan_val(self) -> bool;
-    fn is_finite_val(self) -> bool;
-    fn as_f64(self) -> f64;
-}
-
-impl InputFloat for f32 {
-    #[inline(always)]
-    fn is_nan_val(self) -> bool {
-        self.is_nan()
-    }
-
-    #[inline(always)]
-    fn is_finite_val(self) -> bool {
-        self.is_finite()
-    }
-
-    #[inline(always)]
-    fn as_f64(self) -> f64 {
-        self as f64
-    }
-}
-
-impl InputFloat for f64 {
-    #[inline(always)]
-    fn is_nan_val(self) -> bool {
-        self.is_nan()
-    }
-
-    #[inline(always)]
-    fn is_finite_val(self) -> bool {
-        self.is_finite()
-    }
-
-    #[inline(always)]
-    fn as_f64(self) -> f64 {
-        self
-    }
-}
-
-struct SecondOrderScan {
-    n_coded: usize,
-    has_nan: bool,
-    min_raw: f64,
-    max_raw: f64,
-}
-
-fn scan_slice<T: InputFloat>(slice: &[T]) -> Result<SecondOrderScan, EncodeError> {
-    let mut n_coded = 0usize;
-    let mut has_nan = false;
-    let mut min_raw = f64::INFINITY;
-    let mut max_raw = f64::NEG_INFINITY;
-
-    for &v in slice {
-        if v.is_nan_val() {
-            has_nan = true;
-            continue;
-        }
-        if !v.is_finite_val() {
-            return Err(EncodeError::InvalidParameter {
-                msg: format!("non-finite non-NaN value {v} cannot be packed in GRIB2"),
-            });
-        }
-        let vf = v.as_f64();
-        n_coded += 1;
-        if vf < min_raw {
-            min_raw = vf;
-        }
-        if vf > max_raw {
-            max_raw = vf;
-        }
-    }
-
-    Ok(SecondOrderScan {
-        n_coded,
-        has_nan,
-        min_raw,
-        max_raw,
-    })
-}
-
-fn scan_values(values: InputValues<'_>) -> Result<SecondOrderScan, EncodeError> {
-    match values {
-        InputValues::F32(s) => scan_slice(s),
-        InputValues::F64(s) => scan_slice(s),
-    }
-}
-
-struct SecondOrderScale {
-    ref_f32: f32,
-    bin_scale: i16,
-    dec_scale: i16,
-    is_constant: bool,
-}
-
-fn compute_scale(
-    scan: &SecondOrderScan,
-    requested_bpv: u8,
-    requested_dec_scale: i16,
-) -> Result<SecondOrderScale, EncodeError> {
-    if scan.n_coded == 0 {
-        return Ok(SecondOrderScale {
-            ref_f32: 0.0,
-            bin_scale: 0,
-            dec_scale: 0,
-            is_constant: true,
-        });
-    }
-
-    if requested_bpv == 0 || scan.min_raw == scan.max_raw {
-        let mut ref_f32 = scan.min_raw as f32;
-        if !ref_f32.is_finite() {
-            return Err(EncodeError::InvalidParameter {
-                msg: format!(
-                    "constant value {} overflows IEEE f32 referenceValue",
-                    scan.min_raw
-                ),
-            });
-        }
-        if ref_f32 == 0.0 && ref_f32.is_sign_negative() {
-            ref_f32 = 0.0;
-        }
-        return Ok(SecondOrderScale {
-            ref_f32,
-            bin_scale: 0,
-            dec_scale: 0,
-            is_constant: true,
-        });
-    }
-
-    let d_factor = 10.0_f64.powi(requested_dec_scale as i32);
-    let min_scaled = scan.min_raw * d_factor;
-    let max_scaled = scan.max_raw * d_factor;
-    if !min_scaled.is_finite() || !max_scaled.is_finite() {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!(
-                "scaled value range [{min_scaled}, {max_scaled}] overflows with decimal_scale_factor={requested_dec_scale}"
-            ),
-        });
-    }
-
-    let mut ref_f32 = min_scaled as f32;
-    if !ref_f32.is_finite() {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("scaled minimum {min_scaled} overflows IEEE f32 referenceValue"),
-        });
-    }
-    if (ref_f32 as f64) > min_scaled {
-        ref_f32 = f32_step_down(ref_f32);
-    }
-    if ref_f32 == 0.0 && min_scaled >= 0.0 {
-        ref_f32 = 0.0;
-    }
-
-    let ref_f64 = ref_f32 as f64;
-    let range = max_scaled - ref_f64;
-    if range <= 0.0 {
-        let mut const_ref = scan.min_raw as f32;
-        if const_ref == 0.0 && const_ref.is_sign_negative() {
-            const_ref = 0.0;
-        }
-        return Ok(SecondOrderScale {
-            ref_f32: const_ref,
-            bin_scale: 0,
-            dec_scale: 0,
-            is_constant: true,
-        });
-    }
-
-    let max_int = ((1u64 << requested_bpv) - 1) as f64;
-    let ratio = range / max_int;
-    let mut e = ratio.log2().ceil() as i32;
-    while e > -32767 && (range * 2.0_f64.powi(-(e - 1))).round() <= max_int {
-        e -= 1;
-    }
-    while e < 32767 && (range * 2.0_f64.powi(-e)).round() > max_int {
-        e += 1;
-    }
-    if !(-32767..=32767).contains(&e) {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("computed binary scale factor {e} out of WMO signed2 range"),
-        });
-    }
-
-    Ok(SecondOrderScale {
-        ref_f32,
-        bin_scale: e as i16,
-        dec_scale: requested_dec_scale,
-        is_constant: false,
-    })
-}
 
 pub(crate) enum RowLayout<'a> {
     Linear,
@@ -665,158 +415,12 @@ pub(crate) fn apply_spatial_differencing_ext(vals: &mut [i64], order: u8) -> ([i
     (extras, bias, width_of_spd)
 }
 
-/// Single-pass O(N) greedy variance-aware group splitting with an in-place
-/// cost-based adjacent merge pass (mirrors `encode/complex.rs`).
-pub(crate) fn split_groups_dynamic(residuals: &[i64]) -> Vec<Group> {
-    let n = residuals.len();
-    if n == 0 {
-        return Vec::new();
-    }
-
-    let global_max = residuals.iter().copied().max().unwrap_or(0).max(0) as u64;
-    let global_bits = bits_needed_u64(global_max) as usize;
-    let est_group_hdr = global_bits + 12;
-    let split_threshold = (est_group_hdr / 2).max(8);
-
-    // Stage 1: bidirectional variance-aware splitting (splits both on width jumps
-    // and when entering a sustained calmer run after a wide region).
-    let mut groups = Vec::with_capacity((n / 32).clamp(64, 65536));
-    let mut start = 0usize;
-    let mut g_min = residuals[0];
-    let mut g_max = residuals[0];
-    let mut g_width = 0u8;
-
-    let mut calm_start = 0usize;
-    let mut c_min = residuals[0];
-    let mut c_max = residuals[0];
-
-    for (i, &v) in residuals.iter().enumerate().skip(1) {
-        let cand_min = g_min.min(v);
-        let cand_max = g_max.max(v);
-        let cand_width = bits_needed_u64((cand_max - cand_min) as u64);
-        if cand_width > g_width {
-            let delta_w = (cand_width - g_width) as usize;
-            let cur_len = i - start;
-            if cur_len * delta_w >= split_threshold || (cur_len <= 2 && delta_w >= 2) {
-                push_group(
-                    &mut groups,
-                    Group {
-                        len: cur_len as u32,
-                        min_val: g_min,
-                        max_val: g_max,
-                    },
-                );
-                start = i;
-                g_min = v;
-                g_max = v;
-                g_width = 0;
-                calm_start = i;
-                c_min = v;
-                c_max = v;
-                continue;
-            }
-        }
-
-        g_min = cand_min;
-        g_max = cand_max;
-        g_width = cand_width;
-
-        // Track whether [calm_start..=i] is significantly narrower than [start..=i].
-        let next_c_min = c_min.min(v);
-        let next_c_max = c_max.max(v);
-        let next_c_width = bits_needed_u64((next_c_max - next_c_min) as u64);
-        if next_c_width + 1 >= g_width {
-            calm_start = i;
-            c_min = v;
-            c_max = v;
-        } else {
-            c_min = next_c_min;
-            c_max = next_c_max;
-            let calm_len = i + 1 - calm_start;
-            let saved = calm_len * ((g_width - next_c_width) as usize);
-            if calm_start > start && saved >= est_group_hdr {
-                let mut p_min = residuals[start];
-                let mut p_max = residuals[start];
-                for &pv in &residuals[start + 1..calm_start] {
-                    p_min = p_min.min(pv);
-                    p_max = p_max.max(pv);
-                }
-                push_group(
-                    &mut groups,
-                    Group {
-                        len: (calm_start - start) as u32,
-                        min_val: p_min,
-                        max_val: p_max,
-                    },
-                );
-                start = calm_start;
-                g_min = c_min;
-                g_max = c_max;
-                g_width = next_c_width;
-            }
-        }
-    }
-    push_group(
-        &mut groups,
-        Group {
-            len: (n - start) as u32,
-            min_val: g_min,
-            max_val: g_max,
-        },
-    );
-
-    // Stage 2: cost-based adjacent merge passes in-place (zero heap allocations).
-    for _ in 0..4 {
-        if groups.len() <= 1 {
-            break;
-        }
-        let max_ref = groups.iter().map(|g| g.min_val as u64).max().unwrap_or(0);
-        let fov_est = bits_needed_u64(max_ref) as usize;
-        let hdr_cost = fov_est + 10;
-
-        let mut write_idx = 0usize;
-        let mut cur = groups[0];
-        let mut changed = false;
-
-        for idx in 1..groups.len() {
-            let next = groups[idx];
-            let m_min = cur.min_val.min(next.min_val);
-            let m_max = cur.max_val.max(next.max_val);
-            let m_width = bits_needed_u64((m_max - m_min) as u64);
-            let cur_w = cur.width();
-            let next_w = next.width();
-            let before_bits = cur.len() * (cur_w as usize) + next.len() * (next_w as usize);
-            let after_bits = (cur.len() + next.len()) * (m_width as usize);
-            if after_bits <= before_bits + hdr_cost {
-                cur = Group {
-                    len: cur.len + next.len,
-                    min_val: m_min,
-                    max_val: m_max,
-                };
-                changed = true;
-            } else {
-                groups[write_idx] = cur;
-                write_idx += 1;
-                cur = next;
-            }
-        }
-        groups[write_idx] = cur;
-        write_idx += 1;
-        groups.truncate(write_idx);
-        if !changed {
-            break;
-        }
-    }
-
-    groups
-}
-
 #[allow(clippy::too_many_arguments)]
 fn append_section5_second_order(
     out: &mut Vec<u8>,
     n_coded: usize,
     drt: u16,
-    scale: &SecondOrderScale,
+    scale: &ScaleParams,
     bpv: u8,
     width_of_fov: u8,
     ngroups: usize,
@@ -876,37 +480,6 @@ fn append_section5_second_order(
     }
 
     Ok(())
-}
-
-fn append_section6_direct(out: &mut Vec<u8>, values: InputValues<'_>, has_nan: bool) {
-    if !has_nan {
-        out.extend_from_slice(&[0, 0, 0, 6, 6, 255]);
-        return;
-    }
-    let bmp_bytes = values.len().div_ceil(8);
-    let sec_len = 6 + bmp_bytes;
-    let start = out.len();
-    out.resize(start + sec_len, 0);
-    let sec6 = &mut out[start..start + sec_len];
-    sec6[0..4].copy_from_slice(&(sec_len as u32).to_be_bytes());
-    sec6[4] = 6;
-    sec6[5] = 0;
-    match values {
-        InputValues::F32(sl) => {
-            for (i, &v) in sl.iter().enumerate() {
-                if !v.is_nan() {
-                    sec6[6 + (i >> 3)] |= 1u8 << (7 - (i & 7));
-                }
-            }
-        }
-        InputValues::F64(sl) => {
-            for (i, &v) in sl.iter().enumerate() {
-                if !v.is_nan() {
-                    sec6[6 + (i >> 3)] |= 1u8 << (7 - (i & 7));
-                }
-            }
-        }
-    }
 }
 
 fn append_section6_from_bitmap_bytes(out: &mut Vec<u8>, has_nan: bool, bmp: &[u8]) {
@@ -980,7 +553,7 @@ pub fn append_second_order_sections_5_6_7<'a>(
     )?;
 
     let scan = scan_values(values)?;
-    let scale = compute_scale(&scan, bits_per_value, decimal_scale_factor)?;
+    let scale = compute_scale_params(&scan, bits_per_value, decimal_scale_factor, None)?;
 
     if scale.is_constant || scan.n_coded == 0 {
         let base_sec5 = if drt == 50002 { 33 } else { 32 };
@@ -1040,41 +613,18 @@ pub fn append_second_order_sections_5_6_7<'a>(
     let num_second_order = residuals.len();
     let groups = split_groups_dynamic(residuals);
     let ngroups = groups.len();
-
-    let max_fov = groups.iter().map(|g| g.min_val as u64).max().unwrap_or(0);
-    let width_of_fov = bits_needed_u64(max_fov);
-
-    let mut max_gw = 0u8;
-    let mut max_gl = 0u32;
-    let mut total_val_bits = 0usize;
-    for g in &groups {
-        let w = g.width();
-        if w > max_gw {
-            max_gw = w;
-        }
-        if g.len > max_gl {
-            max_gl = g.len;
-        }
-        total_val_bits += g.len() * (w as usize);
-    }
-    let width_of_widths = bits_needed_u64(max_gw as u64);
-    let width_of_lengths = bits_needed_u64(max_gl as u64);
-
-    if width_of_fov > 64
-        || max_gw > 64
-        || width_of_widths > 64
-        || width_of_lengths > 64
-        || width_of_spd > 64
-    {
-        return Err(EncodeError::InvalidParameter {
-            msg: "second-order descriptor bit width exceeds 64".to_string(),
-        });
-    }
-
-    let gw_bytes = (ngroups * (width_of_widths as usize)).div_ceil(8);
-    let gl_bytes = (ngroups * (width_of_lengths as usize)).div_ceil(8);
-    let fov_bytes = (ngroups * (width_of_fov as usize)).div_ceil(8);
-    let val_bytes = total_val_bits.div_ceil(8);
+    let bw = compute_second_order_bit_widths(
+        &groups,
+        width_of_spd,
+        "second-order descriptor bit width",
+    )?;
+    let width_of_fov = bw.width_of_fov;
+    let width_of_widths = bw.width_of_widths;
+    let width_of_lengths = bw.width_of_lengths;
+    let gw_bytes = bw.gw_bytes;
+    let gl_bytes = bw.gl_bytes;
+    let fov_bytes = bw.fov_bytes;
+    let val_bytes = bw.val_bytes;
 
     let sec5_base = if drt == 50002 { 33 } else { 32 };
     let sec5_spd = if effective_order > 0 {
@@ -1171,13 +721,14 @@ pub(crate) fn write_second_order_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bitstream::OutputSlice;
-    use crate::decode::{decode_submessage, DecodeOptions};
+    use crate::encode::common::{
+        assert_close_with_nans_for_test as assert_close_with_nans,
+        decode_single_f64_for_test as decode_single_f64, max_quant_tol_for_test as max_quant_tol,
+    };
     use crate::encode::encode_grib2_message;
     use crate::encode::packing::{append_grib2_sections_5_6_7, PackingSpec};
     use crate::encode::sections::{Grib2EncodeSpec, GridSpec};
-    use crate::header::{extract_submessage_meta, scan_bytes};
-    use gribx_registry::Registry;
+    use crate::header::scan_bytes;
 
     fn make_reg_ll_spec(ni: u32, nj: u32, j_consec: bool) -> Grib2EncodeSpec {
         let mut spec = Grib2EncodeSpec::default();
@@ -1197,51 +748,6 @@ mod tests {
             uv_relative_to_grid: false,
         };
         spec
-    }
-
-    fn decode_single_f64(msg: &[u8]) -> (crate::header::SubmessageMeta, Vec<f64>) {
-        let subs = scan_bytes(msg);
-        assert_eq!(subs.len(), 1);
-        let sub = &subs[0];
-        let meta = extract_submessage_meta(msg, sub, Registry::global(), false, true);
-        let mut out = vec![0.0_f64; meta.grid.number_of_points];
-        let mut os = OutputSlice::F64(&mut out);
-        decode_submessage(msg, sub, &meta.grid, DecodeOptions::default(), &mut os)
-            .expect("decode_submessage failed");
-        (meta, out)
-    }
-
-    fn assert_close_with_nans(actual: &[f64], expected: &[f64], tol: f64, ctx: &str) {
-        assert_eq!(actual.len(), expected.len(), "{ctx}: length mismatch");
-        for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
-            if e.is_nan() {
-                assert!(a.is_nan(), "{ctx}: index {i} expected NaN, got {a}");
-            } else {
-                let err = (a - e).abs();
-                assert!(
-                    err <= tol,
-                    "{ctx}: index {i} err {err} > tol {tol} (actual={a}, expected={e})"
-                );
-            }
-        }
-    }
-
-    fn max_quant_tol(values: &[f64], bpv: u8, dec_scale: i16) -> f64 {
-        let mut min_v = f64::INFINITY;
-        let mut max_v = f64::NEG_INFINITY;
-        for &v in values {
-            if !v.is_nan() {
-                min_v = min_v.min(v);
-                max_v = max_v.max(v);
-            }
-        }
-        if !min_v.is_finite() || bpv == 0 || min_v == max_v {
-            return 1e-4;
-        }
-        let d = 10.0_f64.powi(dec_scale as i32);
-        let range = (max_v - min_v) * d;
-        let step = range / (((1u64 << bpv) - 1) as f64);
-        (step / d) * 2.0 + 1e-5 * max_v.abs().max(1.0)
     }
 
     #[test]
