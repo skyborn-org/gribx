@@ -35,6 +35,8 @@ _GEOGRAPHIC_GRID_TYPES = frozenset(
         "reduced_ll",
         "varres_ll",
         "stretched_ll",
+        "stretched_gg",
+        "reduced_stretched_gg",
     }
 )
 
@@ -73,6 +75,8 @@ def _earth_params(spec: Mapping[str, Any]) -> tuple[tuple[Any, ...], dict[str, A
         earth = {}
     is_oblate = bool(earth.get("is_oblate", False))
     radius_m = earth.get("radius_m")
+    if radius_m is None:
+        radius_m = spec.get("earth_radius_m")
     major_m = earth.get("major_axis_m")
     minor_m = earth.get("minor_axis_m")
     earth_tuple = (is_oblate, radius_m, major_m, minor_m)
@@ -150,8 +154,10 @@ def _build_cf_attrs_and_wkt(
         sp_lon = float(spec["lon_south_pole"]) if spec.get("lon_south_pole") is not None else 0.0
         rot_angle = float(spec["angle_of_rotation"]) if spec.get("angle_of_rotation") is not None else 0.0
         np_lat = _clean_zero(-sp_lat)
-        np_lon = _wrap_lon_180(sp_lon + 180.0)
-        np_grid_lon = _clean_zero(-rot_angle)
+        # ecCodes `unrotate` / grid.rs subtract angle_of_rotation from output geographic longitude,
+        # which in CF Pole rotation (o_lon_p=0) shifts grid_north_pole_longitude by -rot_angle.
+        np_lon = _wrap_lon_180(sp_lon - rot_angle + 180.0)
+        np_grid_lon = 0.0
         cf_attrs = {
             "grid_mapping_name": "rotated_latitude_longitude",
             "grid_north_pole_latitude": np_lat,

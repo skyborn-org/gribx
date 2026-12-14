@@ -248,10 +248,35 @@ fn interpolate_horizontal_line(
         let dot = (v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2]).clamp(-1.0, 1.0);
         let omega = dot.acos();
         let sin_omega = omega.sin();
+        let is_antipodal = dot <= -1.0 + 1e-12;
+        let perp_u = if is_antipodal {
+            let trial = if v1[2].abs() < 0.9 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            let proj = trial[0] * v1[0] + trial[1] * v1[1] + trial[2] * v1[2];
+            let raw_u = [
+                trial[0] - proj * v1[0],
+                trial[1] - proj * v1[1],
+                trial[2] - proj * v1[2],
+            ];
+            let unorm = (raw_u[0] * raw_u[0] + raw_u[1] * raw_u[1] + raw_u[2] * raw_u[2]).sqrt();
+            [raw_u[0] / unorm, raw_u[1] / unorm, raw_u[2] / unorm]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
 
         for idx in 0..n {
             let f = (idx as f64) / ((n - 1) as f64);
-            let v = if sin_omega.abs() < 1e-12 {
+            let v = if is_antipodal {
+                let (sa, ca) = (f * std::f64::consts::PI).sin_cos();
+                [
+                    v1[0] * ca + perp_u[0] * sa,
+                    v1[1] * ca + perp_u[1] * sa,
+                    v1[2] * ca + perp_u[2] * sa,
+                ]
+            } else if sin_omega.abs() < 1e-12 {
                 let raw = [
                     v1[0] * (1.0 - f) + v2[0] * f,
                     v1[1] * (1.0 - f) + v2[1] * f,
@@ -272,7 +297,7 @@ fn interpolate_horizontal_line(
             lons.push(normalise_lon_deg(v[1].atan2(v[0]) * RAD2DEG));
         }
     } else {
-        // Rhumb / linear interpolation in (lat, lon), shortest longitudinal span
+        // Rhumb / loxodrome interpolation in Mercator isometric latitude, shortest longitudinal span
         let mut dlon = lon2 - lon1;
         while dlon > 180.0 {
             dlon -= 360.0;
@@ -281,10 +306,36 @@ fn interpolate_horizontal_line(
             dlon += 360.0;
         }
         let dlat = lat2 - lat1;
-        for idx in 0..n {
-            let f = (idx as f64) / ((n - 1) as f64);
-            lats.push(lat1 + f * dlat);
-            lons.push(normalise_lon_deg(lon1 + f * dlon));
+        let use_mercator_loxodrome =
+            dlat.abs() > 1e-12 && lat1.abs() < 90.0 - 1e-12 && lat2.abs() < 90.0 - 1e-12;
+        if use_mercator_loxodrome {
+            let iso_lat = |lat_deg: f64| -> f64 {
+                (std::f64::consts::FRAC_PI_4 + 0.5 * lat_deg * DEG2RAD)
+                    .tan()
+                    .ln()
+            };
+            let psi1 = iso_lat(lat1);
+            let dpsi = iso_lat(lat2) - psi1;
+            for idx in 0..n {
+                let f = (idx as f64) / ((n - 1) as f64);
+                let lat = lat1 + f * dlat;
+                let lon = if idx == 0 {
+                    lon1
+                } else if idx == n - 1 {
+                    lon1 + dlon
+                } else {
+                    let psi = iso_lat(lat);
+                    lon1 + dlon * ((psi - psi1) / dpsi)
+                };
+                lats.push(lat);
+                lons.push(normalise_lon_deg(lon));
+            }
+        } else {
+            for idx in 0..n {
+                let f = (idx as f64) / ((n - 1) as f64);
+                lats.push(lat1 + f * dlat);
+                lons.push(normalise_lon_deg(lon1 + f * dlon));
+            }
         }
     }
     Ok((lats, lons))
@@ -576,13 +627,61 @@ pub struct TriangularGrid {
 }
 
 impl TriangularGrid {
-    /// Expected number of grid points (`nd * (Ni + 1)^2` for vertex grids when `nt == 0`).
+    /// Checked point count (`nd * (Ni + 1)^2` for vertices, `2 * nd * Ni^2` for centres).
+    pub fn checked_expected_points(&self) -> Result<usize, DecodeError> {
+        let ni = self.ni as usize;
+        let nd = self.nd as usize;
+        if ni == 0 || nd == 0 {
+            return Err(DecodeError::InvalidData {
+                msg: "triangular_grid requires Ni > 0 and nd > 0".to_string(),
+            });
+        }
+        match self.grid_point_position {
+            0 => {
+                let side = ni.checked_add(1).ok_or_else(|| DecodeError::InvalidData {
+                    msg: "triangular_grid Ni overflows usize".to_string(),
+                })?;
+                nd.checked_mul(side)
+                    .and_then(|v| v.checked_mul(side))
+                    .ok_or_else(|| DecodeError::InvalidData {
+                        msg: "triangular_grid vertex count overflows usize".to_string(),
+                    })
+            }
+            1 => nd
+                .checked_mul(2)
+                .and_then(|v| v.checked_mul(ni))
+                .and_then(|v| v.checked_mul(ni))
+                .ok_or_else(|| DecodeError::InvalidData {
+                    msg: "triangular_grid centre count overflows usize".to_string(),
+                }),
+            other => Err(DecodeError::InvalidData {
+                msg: format!(
+                    "triangular_grid gridPointPosition={other} coordinate generation unsupported"
+                ),
+            }),
+        }
+    }
+
+    /// Expected number of grid points (`nd * (Ni + 1)^2` for vertex grids or `2 * nd * Ni^2` for cell centres when `nt == 0`).
     pub fn effective_point_count(&self) -> usize {
         if self.nt > 0 {
             self.nt as usize
+        } else if self.grid_point_position == 1 {
+            let ni = self.ni as usize;
+            (self.nd as usize)
+                .checked_mul(2)
+                .and_then(|v| v.checked_mul(ni))
+                .and_then(|v| v.checked_mul(ni))
+                .unwrap_or(usize::MAX)
         } else {
-            let side = (self.ni as usize).saturating_add(1);
-            (self.nd as usize).saturating_mul(side).saturating_mul(side)
+            (self.ni as usize)
+                .checked_add(1)
+                .and_then(|side| {
+                    (self.nd as usize)
+                        .checked_mul(side)
+                        .and_then(|v| v.checked_mul(side))
+                })
+                .unwrap_or(usize::MAX)
         }
     }
 
@@ -591,35 +690,25 @@ impl TriangularGrid {
     pub fn latlons(&self) -> Result<(Vec<f64>, Vec<f64>), DecodeError> {
         let ni = self.ni as usize;
         let nd = self.nd as usize;
-        if ni == 0 || nd == 0 {
-            return Err(DecodeError::InvalidData {
-                msg: "triangular_grid requires Ni > 0 and nd > 0".to_string(),
-            });
-        }
+        let expected_total = self.checked_expected_points()?;
         let side = ni + 1;
-        let vertex_total = nd * side * side;
-        let centre_total = nd * 2 * ni * ni;
-        let target_total = self.effective_point_count();
+        let target_total = if self.nt > 0 {
+            self.nt as usize
+        } else {
+            expected_total
+        };
 
-        if self.grid_point_position == 0 && target_total != vertex_total {
+        if self.grid_point_position == 0 && target_total != expected_total {
             return Err(DecodeError::InvalidData {
                 msg: format!(
-                    "triangular_grid vertex count mismatch (nt={target_total}, expected {vertex_total})"
+                    "triangular_grid vertex count mismatch (nt={target_total}, expected {expected_total})"
                 ),
             });
         }
-        if self.grid_point_position == 1 && target_total != centre_total {
+        if self.grid_point_position == 1 && target_total != expected_total {
             return Err(DecodeError::InvalidData {
                 msg: format!(
-                    "triangular_grid centre count mismatch (nt={target_total}, expected {centre_total})"
-                ),
-            });
-        }
-        if self.grid_point_position > 1 {
-            return Err(DecodeError::InvalidData {
-                msg: format!(
-                    "triangular_grid gridPointPosition={} coordinate generation unsupported",
-                    self.grid_point_position
+                    "triangular_grid centre count mismatch (nt={target_total}, expected {expected_total})"
                 ),
             });
         }
@@ -645,10 +734,10 @@ impl TriangularGrid {
         let _ = sph_vec;
 
         // Rotation bringing +z pole to (lat_pole, lon_pole) and first diamond centre line (36 deg)
-        // to lon_first_diamond
+        // to lon_first_diamond (subtracting lon_pole so step 3 does not double-rotate azimuth).
         let theta_pole = (90.0 - self.lat_pole) * DEG2RAD;
         let phi_pole = self.lon_pole * DEG2RAD;
-        let d_az = (self.lon_first_diamond - 36.0) * DEG2RAD;
+        let d_az = (self.lon_first_diamond - self.lon_pole - 36.0) * DEG2RAD;
         let (st, ct) = theta_pole.sin_cos();
         let (sp, cp) = phi_pole.sin_cos();
         let (sa, ca) = d_az.sin_cos();
@@ -698,10 +787,11 @@ impl TriangularGrid {
         let mut lons = Vec::with_capacity(target_total);
 
         for d_idx in 0..nd {
+            // WMO Code Table 3.9 bit 1 (0x80): 0 = Clockwise, 1 = Anti-clockwise.
             let sector = if anticlockwise {
-                (5 - (d_idx % 5)) % 5
-            } else {
                 d_idx % 5
+            } else {
+                (5 - (d_idx % 5)) % 5
             };
             let next_sector = (sector + 1) % 5;
             // Diamond corners: (0,0)=top, (Ni,0)=left, (0,Ni)=right, (Ni,Ni)=bottom
@@ -772,20 +862,32 @@ impl TriangularGrid {
                     }
                 }
             } else {
-                // Cell centres: 2 * Ni * Ni triangles per diamond
-                for j in 0..ni {
+                // Cell centres: 2 * Ni * Ni triangles per diamond, honoring scanning flags
+                let du = 1.0 / (ni as f64);
+                let push_cell = |i: usize, j: usize, lats: &mut Vec<f64>, lons: &mut Vec<f64>| {
+                    let ii = if i_neg { ni - 1 - i } else { i };
+                    let jj = if j_neg { ni - 1 - j } else { j };
+                    let u0 = (ii as f64) / (ni as f64);
+                    let v0 = (jj as f64) / (ni as f64);
+                    // Lower-left sub-triangle centroid & upper-right sub-triangle centroid
+                    let (lat_a, lon_a) = eval_diamond_uv(u0 + du / 3.0, v0 + du / 3.0);
+                    let (lat_b, lon_b) = eval_diamond_uv(u0 + 2.0 * du / 3.0, v0 + 2.0 * du / 3.0);
+                    lats.push(lat_a);
+                    lons.push(lon_a);
+                    lats.push(lat_b);
+                    lons.push(lon_b);
+                };
+                if j_consec {
                     for i in 0..ni {
-                        let u0 = (i as f64) / (ni as f64);
-                        let v0 = (j as f64) / (ni as f64);
-                        let du = 1.0 / (ni as f64);
-                        // Lower-left sub-triangle centroid & upper-right sub-triangle centroid
-                        let (lat_a, lon_a) = eval_diamond_uv(u0 + du / 3.0, v0 + du / 3.0);
-                        let (lat_b, lon_b) =
-                            eval_diamond_uv(u0 + 2.0 * du / 3.0, v0 + 2.0 * du / 3.0);
-                        lats.push(lat_a);
-                        lons.push(lon_a);
-                        lats.push(lat_b);
-                        lons.push(lon_b);
+                        for j in 0..ni {
+                            push_cell(i, j, &mut lats, &mut lons);
+                        }
+                    }
+                } else {
+                    for j in 0..ni {
+                        for i in 0..ni {
+                            push_cell(i, j, &mut lats, &mut lons);
+                        }
                     }
                 }
             }
@@ -835,7 +937,12 @@ pub fn build_triangular_grid_section3(grid: &TriangularGrid) -> Result<Vec<u8>, 
     let nt = if grid.nt > 0 {
         grid.nt
     } else {
-        u32::try_from(grid.effective_point_count()).map_err(|_| EncodeError::InvalidParameter {
+        let count = grid
+            .checked_expected_points()
+            .map_err(|e| EncodeError::InvalidParameter {
+                msg: format!("GDT 3.100 invalid point count: {e}"),
+            })?;
+        u32::try_from(count).map_err(|_| EncodeError::InvalidParameter {
             msg: "GDT 3.100 total points overflow u32".to_string(),
         })?
     };
@@ -874,7 +981,10 @@ pub fn parse_grib1_dwd_192_78(sec2: &[u8]) -> Result<TriangularGrid, DecodeError
     let lon_pole = u32_be(&sec2[21..25]) as f64 * 1.0e-6;
     let lon_first_diamond = u32_be(&sec2[25..29]) as f64 * 1.0e-6;
     let scanning_mode = sec2[30];
-    let nt = nd.saturating_mul(ni + 1).saturating_mul(ni + 1);
+    let nt = ni
+        .checked_add(1)
+        .and_then(|s| nd.checked_mul(s)?.checked_mul(s))
+        .unwrap_or(0);
     Ok(TriangularGrid {
         n2,
         n3,
@@ -3250,5 +3360,87 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn triangular_grid_azimuth_polarity_centres_scanning_and_overflow() {
+        // 1. Non-zero lon_pole must not double-rotate diamond 0 centre line
+        let g_rot = TriangularGrid {
+            n2: 1,
+            n3: 1,
+            ni: 2,
+            nd: 10,
+            lat_pole: 90.0,
+            lon_pole: 20.0,
+            lon_first_diamond: 36.0,
+            grid_point_position: 0,
+            numbering_order_of_diamonds: 0x80,
+            scanning_mode_for_one_diamond: 0,
+            nt: 0,
+        };
+        let (_, lons) = g_rot.latlons().unwrap();
+        // Diamond 0 centre-line point (i=1, j=1) at index 4 should sit at lon_first_diamond=36.0
+        assert!((lons[4] - 36.0).abs() < 1e-11, "got lon={}", lons[4]);
+
+        // 2. Diamond numbering polarity: 0x00=clockwise (0,4,3,2,1), 0x80=anti-clockwise (0,1,2,3,4)
+        let g_cw = TriangularGrid {
+            numbering_order_of_diamonds: 0x00,
+            ..g_rot.clone()
+        };
+        let (_, lons_cw) = g_cw.latlons().unwrap();
+        // Diamond 1 midpoint (index 9 + 4 = 13) is at sector 4 (324 deg) for CW vs sector 1 (108 deg) for CCW
+        assert!((lons_cw[13] - 324.0).abs() < 1e-11);
+        assert!((lons[13] - 108.0).abs() < 1e-11);
+
+        // 3. grid_point_position == 1 with nt == 0 computes 2 * nd * ni * ni and builds valid Section 3
+        let g_centres = TriangularGrid {
+            grid_point_position: 1,
+            nt: 0,
+            ..g_rot.clone()
+        };
+        assert_eq!(g_centres.effective_point_count(), 80);
+        let (clats, clons) = g_centres.latlons().unwrap();
+        assert_eq!(clats.len(), 80);
+        assert_eq!(clons.len(), 80);
+        let s3 = build_triangular_grid_section3(&g_centres).unwrap();
+        assert_eq!(parse_triangular_grid(&s3).unwrap().nt, 80);
+
+        // 4. Cell-centre scanning flags i_neg, j_neg, j_consec reorder points vs default 0x00
+        let g_scan = TriangularGrid {
+            scanning_mode_for_one_diamond: 0xe0, // i_neg | j_neg | j_consec
+            ..g_centres.clone()
+        };
+        let (slats, slons) = g_scan.latlons().unwrap();
+        assert_eq!(slats.len(), 80);
+        assert!((slats[0] - clats[0]).abs() > 1.0 || (slons[0] - clons[0]).abs() > 1.0);
+
+        // 5. Overflow rejection on huge GRIB1 192.78 nd/ni
+        let mut s2_big = vec![0u8; 31];
+        s2_big[5] = 192;
+        s2_big[10..13].copy_from_slice(&[0xff, 0xff, 0xff]); // nd = 16_777_215
+        s2_big[13..16].copy_from_slice(&[0xff, 0xff, 0xff]); // ni = 16_777_215
+        let big = parse_grib1_dwd_192_78(&s2_big).unwrap();
+        assert!(big.latlons().is_err());
+    }
+
+    #[test]
+    fn interpolate_horizontal_line_antipodal_and_rhumb_loxodrome() {
+        // Antipodal great circle (0, 0) -> (0, 180), n=3 must have zero NaNs
+        let (glats, glons) = interpolate_horizontal_line(0.0, 0.0, 0.0, 180.0, 3, 1).unwrap();
+        assert_eq!(glats.len(), 3);
+        assert!(glats.iter().all(|v| v.is_finite()));
+        assert!(glons.iter().all(|v| v.is_finite()));
+        assert!((glats[1].abs() - 90.0).abs() < 1e-12 || (glons[1] - 90.0).abs() < 1e-12);
+
+        // Rhumb line (0, 0) -> (60, 90), n=3: midpoint latitude 30 deg, true loxodrome lon = 37.539249...
+        let (rlats, rlons) = interpolate_horizontal_line(0.0, 0.0, 60.0, 90.0, 3, 0).unwrap();
+        assert!((rlats[1] - 30.0).abs() < 1e-12);
+        let psi = |phi_deg: f64| {
+            (std::f64::consts::FRAC_PI_4 + 0.5 * phi_deg.to_radians())
+                .tan()
+                .ln()
+        };
+        let expected_lon = 90.0 * (psi(30.0) / psi(60.0));
+        assert!((rlons[1] - expected_lon).abs() < 1e-10);
     }
 }

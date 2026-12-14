@@ -18,7 +18,7 @@ use crate::grids_ext::{
 };
 use crate::projections::{
     parse_projection_section3, parse_stretched_rotated, projection_latlons, EarthShape,
-    ProjectionGrid,
+    ProjectionGrid, ScanningMode, StretchedRotatedGrid, StretchedRotatedKind,
 };
 
 #[derive(Debug, Clone)]
@@ -171,7 +171,9 @@ pub fn parse_grib1_grid_with_centre(sec2: &[u8], centre: Option<u16>) -> GridInf
         5 => 20,
         10 => 1,
         14 => 41,
+        20 => 2,
         24 => 42,
+        30 => 3,
         34 => 43,
         50 => 50,
         60 => 51,
@@ -263,6 +265,11 @@ pub fn parse_grib1_grid_with_centre(sec2: &[u8], centre: Option<u16>) -> GridInf
         let res_flags = sec2[16];
         let ij_given = (res_flags & 0x80) != 0;
         g.uv_relative_to_grid = ((res_flags >> 3) & 1) as i64;
+        if (res_flags & 0x40) != 0 {
+            g.earth_is_oblate = true;
+            g.earth_major_axis_metres = Some(6_378_160.0);
+            g.earth_minor_axis_metres = Some(6_356_775.0);
+        }
         let lat2 = signed3(&sec2[17..20]) as f64 / 1000.0;
         let lon2 = signed3(&sec2[20..23]) as f64 / 1000.0;
         g.lat_first = Some(lat1);
@@ -359,6 +366,11 @@ pub fn parse_grib1_grid_with_centre(sec2: &[u8], centre: Option<u16>) -> GridInf
         let res_flags = sec2[16];
         let ij_given = (res_flags & 0x80) != 0;
         g.uv_relative_to_grid = ((res_flags >> 3) & 1) as i64;
+        if (res_flags & 0x40) != 0 {
+            g.earth_is_oblate = true;
+            g.earth_major_axis_metres = Some(6_378_160.0);
+            g.earth_minor_axis_metres = Some(6_356_775.0);
+        }
 
         let lat2 = signed3(&sec2[17..20]) as f64 / 1000.0;
         let lon2 = signed3(&sec2[20..23]) as f64 / 1000.0;
@@ -418,15 +430,19 @@ pub fn parse_grib1_grid_with_centre(sec2: &[u8], centre: Option<u16>) -> GridInf
             }
         }
 
-        // Rotated south pole metadata for 10 / 14 (octets 33..42 -> sec2[32..42])
-        if matches!(drt, 10 | 14) && sec2.len() >= 42 {
+        // Rotated south pole metadata for 10 / 14 / 30 / 34 (octets 33..42 -> sec2[32..42])
+        if matches!(drt, 10 | 14 | 30 | 34) && sec2.len() >= 42 {
             g.lat_south_pole = Some(signed3(&sec2[32..35]) as f64 / 1000.0);
             g.lon_south_pole = Some(signed3(&sec2[35..38]) as f64 / 1000.0);
             g.angle_of_rotation = Some(ibm_to_f64(u32_be(&sec2[38..42])));
         }
 
         // PV & PL (`grib1/section.2.def:25-44`)
-        let default_pv_off = if matches!(drt, 10 | 14) { 42 } else { 32 };
+        let default_pv_off = match drt {
+            10 | 14 | 20 | 24 => 42,
+            30 | 34 => 52,
+            _ => 32,
+        };
         let pv_off = if pv_loc != 255 && pv_loc >= 1 {
             pv_loc - 1
         } else {
@@ -466,6 +482,76 @@ pub fn parse_grib1_grid_with_centre(sec2: &[u8], centre: Option<u16>) -> GridInf
             _ => "unknown",
         }
         .to_string();
+
+        if matches!(drt, 20 | 24 | 30 | 34) {
+            let sr_kind = match drt {
+                20 => StretchedRotatedKind::StretchedLl,
+                24 => StretchedRotatedKind::StretchedGg,
+                30 => StretchedRotatedKind::StretchedRotatedLl,
+                _ => StretchedRotatedKind::StretchedRotatedGg,
+            };
+            let (lat_stretching_pole, lon_stretching_pole, stretching_factor) =
+                if matches!(drt, 20 | 24) && sec2.len() >= 42 {
+                    (
+                        signed3(&sec2[32..35]) as f64 / 1000.0,
+                        signed3(&sec2[35..38]) as f64 / 1000.0,
+                        ibm_to_f64(u32_be(&sec2[38..42])),
+                    )
+                } else if matches!(drt, 30 | 34) && sec2.len() >= 52 {
+                    (
+                        signed3(&sec2[42..45]) as f64 / 1000.0,
+                        signed3(&sec2[45..48]) as f64 / 1000.0,
+                        ibm_to_f64(u32_be(&sec2[48..52])),
+                    )
+                } else {
+                    (90.0, 0.0, 1.0)
+                };
+            let earth = if g.earth_is_oblate {
+                EarthShape::Oblate {
+                    shape_code: 2,
+                    major_m: 6_378_160.0,
+                    minor_m: 6_356_775.0,
+                }
+            } else {
+                EarthShape::Sphere {
+                    shape_code: 0,
+                    radius_m: 6_367_470.0,
+                }
+            };
+            g.projection = Some(ProjectionGrid::StretchedRotated(StretchedRotatedGrid {
+                kind: sr_kind,
+                ni: g.ni,
+                nj: g.nj.unwrap_or(0),
+                n: g.n,
+                pl: g.pl.as_ref().map(|p| p.to_vec()),
+                lat_first: lat1,
+                lon_first: lon1,
+                lat_last: lat2,
+                lon_last: lon2,
+                di: g.di,
+                dj: g.dj,
+                lat_south_pole: g.lat_south_pole.unwrap_or(-90.0),
+                lon_south_pole: g.lon_south_pole.unwrap_or(0.0),
+                angle_of_rotation: g.angle_of_rotation.unwrap_or(0.0),
+                lat_stretching_pole,
+                lon_stretching_pole,
+                stretching_factor,
+                earth,
+                scanning: ScanningMode {
+                    i_scans_negatively: g.i_scans_negatively,
+                    j_scans_positively: g.j_scans_positively,
+                    j_points_are_consecutive: g.j_points_are_consecutive,
+                    alternative_row_scanning: g.alternative_row_scanning,
+                    uv_relative_to_grid: g.uv_relative_to_grid != 0,
+                },
+                res_flags: (if ij_given { 0x30 } else { 0x00 })
+                    | (if g.uv_relative_to_grid != 0 {
+                        0x08
+                    } else {
+                        0x00
+                    }),
+            }));
+        }
         return g;
     }
 
@@ -602,7 +688,11 @@ pub fn read_grib1_pv(sec2: &[u8]) -> Vec<f64> {
     let pv_off = if pv_loc != 255 && pv_loc >= 1 {
         pv_loc - 1
     } else {
-        32
+        match sec2[5] {
+            10 | 14 | 20 | 24 | 60 | 70 => 42,
+            30 | 34 | 80 => 52,
+            _ => 32,
+        }
     };
     if pv_off + 4 * nv > sec2.len() {
         return Vec::new();
@@ -1347,6 +1437,9 @@ fn compute_increment(
         return raw_inc.unwrap_or(0.0);
     }
     let denom = (n_points - 1) as f64;
+    if !is_longitude {
+        return (first - last).abs() / denom;
+    }
     if !scans_positively {
         if first > last {
             (first - last) / denom
@@ -1690,6 +1783,40 @@ fn compute_ellipsoid_t(eccent: f64, phi: f64, sinphi: f64) -> f64 {
     let com = 0.5 * eccent;
     let factor = ((1.0 - con) / (1.0 + con)).powf(com);
     (0.5 * (std::f64::consts::FRAC_PI_2 - phi)).tan() / factor
+}
+
+fn build_miller_1d(grid: &GridInfo) -> Result<(Vec<f64>, Vec<f64>), DecodeError> {
+    let ni = grid.ni.ok_or_else(|| DecodeError::InvalidData {
+        msg: format!("{} missing Ni", grid.grid_type),
+    })? as usize;
+    let nj = grid.nj.ok_or_else(|| DecodeError::InvalidData {
+        msg: format!("{} missing Nj", grid.grid_type),
+    })? as usize;
+    let lat1 = grid.lat_first.unwrap_or(0.0);
+    let lat2 = grid.lat_last.unwrap_or(0.0);
+    let lon1 = grid.lon_first.unwrap_or(0.0);
+    let lon2 = grid.lon_last.unwrap_or(0.0);
+    let mut lats = Vec::with_capacity(nj);
+    if nj == 1 {
+        lats.push(lat1);
+    } else if nj > 1 {
+        let y1 = 1.25 * (0.8 * lat1.to_radians()).tan().asinh();
+        let y2 = 1.25 * (0.8 * lat2.to_radians()).tan().asinh();
+        let denom = (nj - 1) as f64;
+        for j in 0..nj {
+            if j == 0 {
+                lats.push(lat1);
+            } else if j == nj - 1 {
+                lats.push(lat2);
+            } else {
+                let f = (j as f64) / denom;
+                let y = y1 + f * (y2 - y1);
+                lats.push((1.25 * (0.8 * y).sinh().atan()).to_degrees());
+            }
+        }
+    }
+    let lons = generate_regular_longitudes(lon1, lon2, ni, grid.i_scans_negatively);
+    Ok((lats, lons))
 }
 
 pub(crate) fn build_regular_ll_1d(grid: &GridInfo) -> Result<(Vec<f64>, Vec<f64>), DecodeError> {
@@ -2449,7 +2576,7 @@ pub fn build_grid_coordinates(grid: &GridInfo) -> Result<GridCoordinates, Decode
         },
         "miller" => {
             if grid.ni.is_some() && grid.nj.is_some() {
-                let (latitudes, longitudes) = build_regular_ll_1d(grid)?;
+                let (latitudes, longitudes) = build_miller_1d(grid)?;
                 Ok(GridCoordinates::Regular1D {
                     latitudes,
                     longitudes,
@@ -3028,6 +3155,101 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn grib1_drt_20_24_30_34_oblate_pv_and_miller_regressions() {
+        // 1. compute_increment never adds 360.0 to latitudes
+        assert!((compute_increment(false, None, false, 10.0, 30.0, 3, false) - 10.0).abs() < 1e-12);
+        assert!((compute_increment(false, None, false, 10.0, 10.0, 2, false) - 0.0).abs() < 1e-12);
+
+        // 2. Oblate Earth flag (0x40) on GRIB1 regular_ll
+        let mut s2_ob = vec![0u8; 32];
+        s2_ob[2] = 32;
+        s2_ob[4] = 255;
+        s2_ob[5] = 0;
+        s2_ob[6..8].copy_from_slice(&3u16.to_be_bytes());
+        s2_ob[8..10].copy_from_slice(&3u16.to_be_bytes());
+        s2_ob[16] = 0xc0; // ij_given (0x80) | oblate (0x40)
+        let g_ob = parse_grib1_grid(&s2_ob);
+        assert!(g_ob.earth_is_oblate);
+        assert_eq!(g_ob.earth_major_axis_metres, Some(6_378_160.0));
+        assert_eq!(g_ob.earth_minor_axis_metres, Some(6_356_775.0));
+
+        // 3. DRT 20, 24, 30, 34 with nj=4 and pv_loc=255 must not misparse pole bytes as pl
+        for (drt, expected_type, sec_len) in [
+            (20u8, "stretched_ll", 42usize),
+            (24u8, "stretched_gg", 42usize),
+            (30u8, "stretched_rotated_ll", 52usize),
+            (34u8, "stretched_rotated_gg", 52usize),
+        ] {
+            let mut s2 = vec![0u8; sec_len];
+            s2[2] = sec_len as u8;
+            s2[4] = 255;
+            s2[5] = drt;
+            s2[6..8].copy_from_slice(&4u16.to_be_bytes());
+            s2[8..10].copy_from_slice(&4u16.to_be_bytes());
+            // lat1=30.0, lon1=0.0, lat2=0.0, lon2=30.0
+            s2[10..13].copy_from_slice(&[0x00, 0x75, 0x30]);
+            s2[20..23].copy_from_slice(&[0x00, 0x75, 0x30]);
+            if matches!(drt, 24 | 34) {
+                s2[10..13].copy_from_slice(&[0x00, 0xe8, 0x34]); // ~59.444
+                s2[17..20].copy_from_slice(&[0x80, 0xe8, 0x34]); // ~-59.444
+                s2[25..27].copy_from_slice(&2u16.to_be_bytes()); // N=2
+            }
+            if matches!(drt, 30 | 34) {
+                // South pole (-35.0, 15.0)
+                s2[32..35].copy_from_slice(&[0x80, 0x88, 0xb8]);
+                s2[35..38].copy_from_slice(&[0x00, 0x3a, 0x98]);
+                // Stretching pole (45.0, 10.0), IBM 2.0 (0x41200000)
+                s2[42..45].copy_from_slice(&[0x00, 0xaf, 0xc8]);
+                s2[45..48].copy_from_slice(&[0x00, 0x27, 0x10]);
+                s2[48..52].copy_from_slice(&0x4120_0000u32.to_be_bytes());
+            } else {
+                // Stretching pole (45.0, 10.0), IBM 2.0
+                s2[32..35].copy_from_slice(&[0x00, 0xaf, 0xc8]);
+                s2[35..38].copy_from_slice(&[0x00, 0x27, 0x10]);
+                s2[38..42].copy_from_slice(&0x4120_0000u32.to_be_bytes());
+            }
+            let g = parse_grib1_grid(&s2);
+            assert_eq!(g.grid_type, expected_type);
+            assert_eq!(g.number_of_points, 16);
+            assert!(g.pl.is_none());
+            if matches!(drt, 30 | 34) {
+                assert_eq!(g.lat_south_pole, Some(-35.0));
+                assert_eq!(g.lon_south_pole, Some(15.0));
+            }
+            // read_grib1_pv with pv_loc=255 and nv=1 reads after base GDS length
+            let mut s2_pv = s2.clone();
+            s2_pv[2] = (sec_len + 4) as u8;
+            s2_pv[3] = 1;
+            s2_pv.extend_from_slice(&0x4110_0000u32.to_be_bytes()); // IBM 1.0
+            let pv = read_grib1_pv(&s2_pv);
+            assert_eq!(pv.len(), 1);
+            assert!((pv[0] - 1.0).abs() < 1e-12);
+        }
+
+        // 4. GRIB1 Miller Cylindrical latitude spacing (0..60 deg, nj=3 -> midpoint ~33.0475 deg)
+        let mut s2_mil = vec![0u8; 32];
+        s2_mil[2] = 32;
+        s2_mil[4] = 255;
+        s2_mil[5] = 9;
+        s2_mil[6..8].copy_from_slice(&3u16.to_be_bytes());
+        s2_mil[8..10].copy_from_slice(&3u16.to_be_bytes());
+        s2_mil[17..20].copy_from_slice(&[0x00, 0xea, 0x60]); // 60.0 deg
+        s2_mil[20..23].copy_from_slice(&[0x00, 0xea, 0x60]); // 60.0 deg
+        let g_mil = parse_grib1_grid(&s2_mil);
+        if let GridCoordinates::Regular1D { latitudes, .. } =
+            build_grid_coordinates(&g_mil).unwrap()
+        {
+            assert_eq!(latitudes.len(), 3);
+            let y60 = 1.25 * (0.8 * 60.0_f64.to_radians()).tan().asinh();
+            let expected_mid = (1.25 * (0.8 * (0.5 * y60)).sinh().atan()).to_degrees();
+            assert!((latitudes[1] - expected_mid).abs() < 1e-12);
+            assert!((latitudes[1] - 33.0475).abs() < 1e-3);
+        } else {
+            panic!("expected Regular1D for miller");
         }
     }
 }
