@@ -304,11 +304,7 @@ pub fn convert_step_units(value: i64, from_g2_unit: i64, to_step_unit: i64) -> O
     }
     let total = (value as i128) * (from_sec as i128);
     let to_sec128 = to_sec as i128;
-    if total % to_sec128 == 0 {
-        i64::try_from(total / to_sec128).ok()
-    } else {
-        None
-    }
+    i64::try_from(total / to_sec128).ok()
 }
 
 /// Add an arbitrary `offset_seconds` (in `i128`) to a proleptic Gregorian `(year, month, day, hour, minute, second)` in O(1).
