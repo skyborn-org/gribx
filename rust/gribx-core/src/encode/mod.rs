@@ -270,153 +270,401 @@ fn estimate_grib1_job_output_bytes(job: &Grib1EncodeJob<'_>) -> usize {
     256 + (job.values.len() * job.bits_per_value as usize).div_ceil(8)
 }
 
-fn plan_wavefront_ranges_by<T, F>(
-    jobs: &[T],
-    wavefront_bytes: usize,
-    est_fn: F,
-) -> Vec<Range<usize>>
-where
-    F: Fn(&T) -> usize,
-{
-    if jobs.is_empty() {
-        return Vec::new();
+#[inline]
+fn map_io_err(path_for_err: &str, source: std::io::Error) -> EncodeError {
+    EncodeError::Io {
+        path: path_for_err.to_string(),
+        source,
     }
-    let limit = crate::planner::effective_write_wavefront_bytes(wavefront_bytes);
-    let mut ranges = Vec::new();
-    let mut start = 0usize;
-    let mut acc = 0usize;
-    for (i, job) in jobs.iter().enumerate() {
-        let est = est_fn(job);
-        if i > start && acc.saturating_add(est) > limit {
-            ranges.push(start..i);
-            start = i;
-            acc = est;
-        } else {
-            acc = acc.saturating_add(est);
-        }
-    }
-    ranges.push(start..jobs.len());
-    ranges
 }
 
-fn write_wavefronts_tracked<T: Sync, W: Write + Send, F>(
+#[inline]
+fn flush_writer<W: Write + ?Sized>(writer: &mut W, path_for_err: &str) -> Result<(), EncodeError> {
+    writer
+        .flush()
+        .map_err(|source| map_io_err(path_for_err, source))
+}
+
+fn write_encoded_messages_tracked<W: Write + ?Sized>(
+    writer: &mut W,
+    msgs: &[Vec<u8>],
+    path_for_err: &str,
+    written: &mut usize,
+    msgs_done: &mut usize,
+) -> Result<(), EncodeError> {
+    for msg in msgs {
+        writer
+            .write_all(msg)
+            .map_err(|source| map_io_err(path_for_err, source))?;
+        *written += msg.len();
+        *msgs_done += 1;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct DynamicWriteBudget {
+    baseline_rss: u64,
+    available_bytes: u64,
+    budget_bytes: u128,
+    num_workers: usize,
+    shared_mmap_bytes: u64,
+    extra_private_bytes: u64,
+    max_wavefront_bytes: Option<usize>,
+    target_wave_rows: Option<usize>,
+    ratio_num: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WriteWaveCursor {
+    cur_wavefront_bytes: usize,
+    dynamic: Option<DynamicWriteBudget>,
+}
+
+impl WriteWaveCursor {
+    pub(crate) fn new<T, F>(wavefront_bytes: usize, jobs: &[T], est_fn: F) -> Self
+    where
+        F: Fn(&T) -> usize,
+    {
+        if wavefront_bytes > 0 {
+            return Self {
+                cur_wavefront_bytes: wavefront_bytes,
+                dynamic: None,
+            };
+        }
+        let sample_n = jobs.len().min(8);
+        let avg_est = if sample_n > 0 {
+            jobs[..sample_n].iter().map(est_fn).sum::<usize>() / sample_n
+        } else {
+            1
+        };
+        let scoped = crate::planner::current_scoped_budget();
+        let (
+            num_workers,
+            max_threads,
+            shared_mmap_bytes,
+            extra_private_bytes,
+            explicit_max_mem_bytes,
+            scoped_wf,
+            scoped_max_wf,
+        ) = match &scoped {
+            Some(b) => (
+                b.num_workers,
+                b.max_threads,
+                b.shared_mmap_bytes,
+                b.extra_private_bytes,
+                b.max_mem_bytes,
+                b.wavefront_bytes,
+                b.max_wavefront_bytes,
+            ),
+            None => (None, None, 0, 0, None, None, None),
+        };
+        let max_wf_opt = scoped_wf.filter(|&w| w > 0).or(scoped_max_wf);
+        let (initial_wf, baseline_rss, available_bytes, budget_bytes, eff_workers) =
+            match crate::planner::plan_io_budget(
+                jobs.len().max(1),
+                avg_est.max(1),
+                1,
+                0,
+                num_workers,
+                max_threads,
+                shared_mmap_bytes,
+                extra_private_bytes,
+                explicit_max_mem_bytes,
+                8 * 1024 * 1024,
+                false,
+                None,
+                None,
+                None,
+                max_wf_opt,
+                None,
+            ) {
+                Ok(plan) => {
+                    let wf = scoped_wf
+                        .filter(|&w| w > 0)
+                        .unwrap_or(plan.wavefront_bytes)
+                        .max(1);
+                    (
+                        wf,
+                        plan.process_rss_bytes,
+                        plan.available_bytes,
+                        plan.budget_bytes,
+                        plan.num_workers,
+                    )
+                }
+                Err(_) => (
+                    DEFAULT_WRITE_WAVEFRONT_BYTES,
+                    crate::planner::probe_process_rss_bytes(),
+                    512 * 1024 * 1024,
+                    256 * 1024 * 1024,
+                    1,
+                ),
+            };
+
+        Self {
+            cur_wavefront_bytes: initial_wf,
+            dynamic: Some(DynamicWriteBudget {
+                baseline_rss,
+                available_bytes,
+                budget_bytes,
+                num_workers: eff_workers,
+                shared_mmap_bytes,
+                extra_private_bytes,
+                max_wavefront_bytes: max_wf_opt,
+                target_wave_rows: None,
+                ratio_num: 1024,
+            }),
+        }
+    }
+
+    pub(crate) fn new_for_encode_jobs(wavefront_bytes: usize, jobs: &[EncodeJob<'_>]) -> Self {
+        Self::new(wavefront_bytes, jobs, estimate_job_output_bytes)
+    }
+
+    pub(crate) fn next_grib2_range(
+        &self,
+        jobs: &[EncodeJob<'_>],
+        pos: usize,
+    ) -> (Range<usize>, usize) {
+        self.next_range_with_est(jobs, pos, estimate_job_output_bytes)
+    }
+
+    pub(crate) fn next_range_with_est<T, F>(
+        &self,
+        jobs: &[T],
+        pos: usize,
+        est_fn: F,
+    ) -> (Range<usize>, usize)
+    where
+        F: Fn(&T) -> usize,
+    {
+        if pos >= jobs.len() {
+            return (pos..pos, 0);
+        }
+        let (ratio_num, row_cap) = match &self.dynamic {
+            Some(dyn_b) => (dyn_b.ratio_num, dyn_b.target_wave_rows),
+            None => (1024, None),
+        };
+        let mut acc_scaled = 0usize;
+        let mut acc_raw = 0usize;
+        let mut end = pos;
+        while end < jobs.len() {
+            if let Some(max_rows) = row_cap {
+                if end > pos && (end - pos) >= max_rows {
+                    break;
+                }
+            }
+            let raw_est = est_fn(&jobs[end]);
+            let scaled_est = if ratio_num == 1024 {
+                raw_est
+            } else {
+                ((raw_est as u128 * ratio_num as u128) / 1024)
+                    .max(1)
+                    .min(usize::MAX as u128) as usize
+            };
+            if end > pos && acc_scaled.saturating_add(scaled_est) > self.cur_wavefront_bytes {
+                break;
+            }
+            acc_scaled = acc_scaled.saturating_add(scaled_est);
+            acc_raw = acc_raw.saturating_add(raw_est);
+            end += 1;
+        }
+        (pos..end, acc_raw)
+    }
+
+    fn advance_with_rss(
+        &mut self,
+        wave_msgs: usize,
+        est_wave_bytes: usize,
+        actual_wave_bytes: usize,
+        cur_rss_bytes: u64,
+        remaining: usize,
+    ) -> Option<String> {
+        let dyn_b = self.dynamic.as_mut()?;
+        let msgs = wave_msgs.max(1);
+        let actual = actual_wave_bytes.max(1);
+        let per_msg_bytes = (actual / msgs).max(1) as u64;
+        if est_wave_bytes > 0 {
+            let observed_ratio =
+                ((actual as u128) * 1024 / (est_wave_bytes as u128)).clamp(64, 2048) as u64;
+            dyn_b.ratio_num = (dyn_b.ratio_num + observed_ratio) / 2;
+        }
+        let adj = crate::planner::adjust_io_wavefront(
+            msgs,
+            self.cur_wavefront_bytes.max(1),
+            per_msg_bytes,
+            dyn_b.baseline_rss,
+            cur_rss_bytes,
+            dyn_b.available_bytes,
+            dyn_b.budget_bytes,
+            actual as u128,
+            true,
+            Some(remaining.max(1)),
+            Some(dyn_b.num_workers),
+            dyn_b.shared_mmap_bytes,
+            dyn_b.extra_private_bytes,
+            dyn_b.max_wavefront_bytes,
+        )
+        .ok()?;
+        self.cur_wavefront_bytes = adj.next_wavefront_bytes.max(1);
+        dyn_b.target_wave_rows = Some(adj.next_wave_rows.clamp(1, remaining.max(1)));
+        Some(adj.action)
+    }
+
+    #[inline]
+    pub(crate) fn advance(
+        &mut self,
+        wave_msgs: usize,
+        est_wave_bytes: usize,
+        actual_wave_bytes: usize,
+        remaining: usize,
+    ) {
+        if self.dynamic.is_some() {
+            let cur_rss = crate::planner::probe_process_rss_bytes();
+            let _ = self.advance_with_rss(
+                wave_msgs,
+                est_wave_bytes,
+                actual_wave_bytes,
+                cur_rss,
+                remaining,
+            );
+        }
+    }
+}
+
+fn write_wavefronts_tracked<T: Sync, W: Write + Send, F, FEst>(
     jobs: &[T],
-    waves: Vec<Range<usize>>,
+    wavefront_bytes: usize,
+    est_fn: FEst,
     writer: &mut W,
     path_for_err: &str,
     encode_batch: F,
 ) -> (usize, usize, Result<(), EncodeError>)
 where
-    F: Fn(&[T]) -> Result<Vec<Vec<u8>>, EncodeError>,
+    F: Fn(&[T]) -> Result<Vec<Vec<u8>>, EncodeError> + Sync,
+    FEst: Fn(&T) -> usize + Sync,
 {
-    if waves.is_empty() {
-        let res = writer.flush().map_err(|source| EncodeError::Io {
-            path: path_for_err.to_string(),
-            source,
-        });
+    if jobs.is_empty() {
+        let res = flush_writer(writer, path_for_err);
         return (0, 0, res);
     }
 
-    if waves.len() == 1 {
-        let encoded = match encode_batch(jobs) {
+    let mut cursor = WriteWaveCursor::new(wavefront_bytes, jobs, &est_fn);
+    let (first_range, first_est) = cursor.next_range_with_est(jobs, 0, &est_fn);
+    let thread_cap = crate::planner::scoped_thread_cap();
+
+    if first_range.end == jobs.len() {
+        let encoded = match crate::planner::run_with_thread_cap(thread_cap, || encode_batch(jobs)) {
             Ok(v) => v,
             Err(e) => return (0, 0, Err(e)),
         };
         let mut written = 0usize;
         let mut msgs_done = 0usize;
-        for msg in &encoded {
-            if let Err(source) = writer.write_all(msg) {
-                return (
-                    written,
-                    msgs_done,
-                    Err(EncodeError::Io {
-                        path: path_for_err.to_string(),
-                        source,
-                    }),
-                );
-            }
-            written += msg.len();
-            msgs_done += 1;
+        if let Err(err) = write_encoded_messages_tracked(
+            writer,
+            &encoded,
+            path_for_err,
+            &mut written,
+            &mut msgs_done,
+        ) {
+            return (written, msgs_done, Err(err));
         }
-        let res = writer.flush().map_err(|source| EncodeError::Io {
-            path: path_for_err.to_string(),
-            source,
-        });
+        let res = flush_writer(writer, path_for_err);
         return (written, msgs_done, res);
     }
 
-    std::thread::scope(|scope| {
-        let (tx, rx) = mpsc::sync_channel::<Vec<Vec<u8>>>(1);
-        let writer_handle = scope.spawn(move || -> (usize, usize, Result<(), EncodeError>) {
-            let mut written = 0usize;
-            let mut msgs_done = 0usize;
-            while let Ok(msgs) = rx.recv() {
-                for msg in &msgs {
-                    if let Err(source) = writer.write_all(msg) {
-                        return (
-                            written,
-                            msgs_done,
-                            Err(EncodeError::Io {
-                                path: path_for_err.to_string(),
-                                source,
-                            }),
-                        );
+    crate::planner::run_with_thread_cap(thread_cap, || {
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::sync_channel::<Vec<Vec<u8>>>(1);
+            let writer_handle = scope.spawn(move || -> (usize, usize, Result<(), EncodeError>) {
+                let mut written = 0usize;
+                let mut msgs_done = 0usize;
+                while let Ok(msgs) = rx.recv() {
+                    if let Err(err) = write_encoded_messages_tracked(
+                        writer,
+                        &msgs,
+                        path_for_err,
+                        &mut written,
+                        &mut msgs_done,
+                    ) {
+                        return (written, msgs_done, Err(err));
                     }
-                    written += msg.len();
-                    msgs_done += 1;
                 }
-            }
-            let res = writer.flush().map_err(|source| EncodeError::Io {
-                path: path_for_err.to_string(),
-                source,
+                let res = flush_writer(writer, path_for_err);
+                (written, msgs_done, res)
             });
-            (written, msgs_done, res)
-        });
 
-        let mut encode_res: Result<(), EncodeError> = Ok(());
-        for range in waves {
-            match encode_batch(&jobs[range]) {
-                Ok(msgs) => {
-                    if tx.send(msgs).is_err() {
+            let mut encode_res: Result<(), EncodeError> = Ok(());
+            let mut pos = 0usize;
+            while pos < jobs.len() {
+                let (range, est_wave_bytes) = if pos == 0 {
+                    (first_range.clone(), first_est)
+                } else {
+                    cursor.next_range_with_est(jobs, pos, &est_fn)
+                };
+                let wave_len = range.len();
+                let end = range.end;
+                match encode_batch(&jobs[range]) {
+                    Ok(msgs) => {
+                        let actual_bytes: usize = msgs.iter().map(Vec::len).sum();
+                        if tx.send(msgs).is_err() {
+                            break;
+                        }
+                        pos = end;
+                        if pos < jobs.len() {
+                            cursor.advance(
+                                wave_len,
+                                est_wave_bytes,
+                                actual_bytes,
+                                jobs.len() - pos,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        encode_res = Err(e);
                         break;
                     }
                 }
-                Err(e) => {
-                    encode_res = Err(e);
-                    break;
-                }
             }
-        }
-        drop(tx);
+            drop(tx);
 
-        match writer_handle.join() {
-            Ok((written, msgs_done, write_res)) => {
-                let res = encode_res.and(write_res);
-                (written, msgs_done, res)
+            match writer_handle.join() {
+                Ok((written, msgs_done, write_res)) => {
+                    let res = encode_res.and(write_res);
+                    (written, msgs_done, res)
+                }
+                Err(_) => (
+                    0,
+                    0,
+                    Err(EncodeError::EncodingFailed {
+                        msg: "wavefront writer thread panicked".to_string(),
+                    }),
+                ),
             }
-            Err(_) => (
-                0,
-                0,
-                Err(EncodeError::EncodingFailed {
-                    msg: "wavefront writer thread panicked".to_string(),
-                }),
-            ),
-        }
+        })
     })
 }
 
-fn write_wavefronts<T: Sync, W: Write + Send, F>(
+fn write_wavefronts<T: Sync, W: Write + Send, F, FEst>(
     jobs: &[T],
-    waves: Vec<Range<usize>>,
+    wavefront_bytes: usize,
+    est_fn: FEst,
     writer: &mut W,
     path_for_err: &str,
     encode_batch: F,
 ) -> Result<usize, EncodeError>
 where
-    F: Fn(&[T]) -> Result<Vec<Vec<u8>>, EncodeError>,
+    F: Fn(&[T]) -> Result<Vec<Vec<u8>>, EncodeError> + Sync,
+    FEst: Fn(&T) -> usize + Sync,
 {
-    let (written, _, res) =
-        write_wavefronts_tracked(jobs, waves, writer, path_for_err, encode_batch);
+    let (written, _, res) = write_wavefronts_tracked(
+        jobs,
+        wavefront_bytes,
+        est_fn,
+        writer,
+        path_for_err,
+        encode_batch,
+    );
     res?;
     Ok(written)
 }
@@ -427,8 +675,14 @@ pub(crate) fn encode_and_write_grib2_wavefront_tracked<W: Write + Send>(
     wavefront_bytes: usize,
     path_for_err: &str,
 ) -> (usize, usize, Result<(), EncodeError>) {
-    let waves = plan_wavefront_ranges_by(jobs, wavefront_bytes, estimate_job_output_bytes);
-    write_wavefronts_tracked(jobs, waves, writer, path_for_err, encode_grib2_batch)
+    write_wavefronts_tracked(
+        jobs,
+        wavefront_bytes,
+        estimate_job_output_bytes,
+        writer,
+        path_for_err,
+        encode_grib2_batch,
+    )
 }
 
 /// Encode `jobs` in bounded parallel wavefronts and stream directly into `writer`.
@@ -443,13 +697,6 @@ pub fn encode_and_write_grib2_wavefront<W: Write + Send>(
         encode_and_write_grib2_wavefront_tracked(jobs, writer, wavefront_bytes, path_for_err);
     res?;
     Ok(written)
-}
-
-pub(crate) fn plan_grib2_wavefronts(
-    jobs: &[EncodeJob<'_>],
-    wavefront_bytes: usize,
-) -> Vec<Range<usize>> {
-    plan_wavefront_ranges_by(jobs, wavefront_bytes, estimate_job_output_bytes)
 }
 
 pub(crate) fn encode_grib2_wave_with_jump_info(
@@ -498,23 +745,33 @@ pub fn encode_and_write_grib2_wavefront_with_progress<W: Write>(
     path_for_err: &str,
     on_wave: &mut dyn FnMut(usize, &W) -> Result<(), EncodeError>,
 ) -> Result<usize, EncodeError> {
-    let waves = plan_wavefront_ranges_by(jobs, wavefront_bytes, estimate_job_output_bytes);
+    let thread_cap = crate::planner::scoped_thread_cap();
+    let mut cursor = WriteWaveCursor::new_for_encode_jobs(wavefront_bytes, jobs);
     let mut written = 0usize;
-    for wave in waves {
-        let slice = &jobs[wave];
-        let encoded = encode_grib2_batch(slice)?;
-        for msg in &encoded {
-            writer.write_all(msg).map_err(|source| EncodeError::Io {
-                path: path_for_err.to_string(),
-                source,
-            })?;
-            written += msg.len();
+    let mut pos = 0usize;
+    while pos < jobs.len() {
+        let (range, est_wave_bytes) = cursor.next_grib2_range(jobs, pos);
+        let wave_len = range.len();
+        let end = range.end;
+        let slice = &jobs[range];
+        let encoded =
+            crate::planner::run_with_thread_cap(thread_cap, || encode_grib2_batch(slice))?;
+        let mut wave_written = 0usize;
+        let mut _wave_msgs = 0usize;
+        write_encoded_messages_tracked(
+            writer,
+            &encoded,
+            path_for_err,
+            &mut wave_written,
+            &mut _wave_msgs,
+        )?;
+        written += wave_written;
+        flush_writer(writer, path_for_err)?;
+        on_wave(wave_len, writer)?;
+        pos = end;
+        if pos < jobs.len() {
+            cursor.advance(wave_len, est_wave_bytes, wave_written, jobs.len() - pos);
         }
-        writer.flush().map_err(|source| EncodeError::Io {
-            path: path_for_err.to_string(),
-            source,
-        })?;
-        on_wave(slice.len(), writer)?;
     }
     Ok(written)
 }
@@ -528,35 +785,44 @@ pub fn encode_and_write_grib2_wavefront_with_jump_info<W: Write + Send>(
     base_offset: u64,
     path_for_err: &str,
 ) -> Result<(usize, Vec<crate::decode::JumpInfo>), EncodeError> {
-    let waves = plan_wavefront_ranges_by(jobs, wavefront_bytes, estimate_job_output_bytes);
-    let mut jump_infos = Vec::new();
-    let mut msg_idx = 0usize;
-    let mut cur_offset = base_offset;
-    let mut total_written = 0usize;
+    crate::planner::run_with_thread_cap(crate::planner::scoped_thread_cap(), || {
+        let mut cursor = WriteWaveCursor::new_for_encode_jobs(wavefront_bytes, jobs);
+        let mut jump_infos = Vec::new();
+        let mut msg_idx = 0usize;
+        let mut cur_offset = base_offset;
+        let mut total_written = 0usize;
+        let mut pos = 0usize;
 
-    for wave in waves {
-        let encoded = encode_grib2_wave_with_jump_info(&jobs[wave])?;
-        for (msg, ji_opt) in encoded {
-            writer.write_all(&msg).map_err(|source| EncodeError::Io {
-                path: path_for_err.to_string(),
-                source,
-            })?;
-            if let Some(mut ji) = ji_opt {
-                ji.msg_index = msg_idx;
-                ji.msg_offset = cur_offset;
-                ji.msg_len = msg.len() as u64;
-                jump_infos.push(ji);
+        while pos < jobs.len() {
+            let (range, est_wave_bytes) = cursor.next_grib2_range(jobs, pos);
+            let wave_len = range.len();
+            let end = range.end;
+            let encoded = encode_grib2_wave_with_jump_info(&jobs[range])?;
+            let mut wave_written = 0usize;
+            for (msg, ji_opt) in encoded {
+                writer
+                    .write_all(&msg)
+                    .map_err(|source| map_io_err(path_for_err, source))?;
+                if let Some(mut ji) = ji_opt {
+                    ji.msg_index = msg_idx;
+                    ji.msg_offset = cur_offset;
+                    ji.msg_len = msg.len() as u64;
+                    jump_infos.push(ji);
+                }
+                let len = msg.len();
+                cur_offset += len as u64;
+                wave_written += len;
+                total_written += len;
+                msg_idx += 1;
             }
-            cur_offset += msg.len() as u64;
-            total_written += msg.len();
-            msg_idx += 1;
+            pos = end;
+            if pos < jobs.len() {
+                cursor.advance(wave_len, est_wave_bytes, wave_written, jobs.len() - pos);
+            }
         }
-    }
-    writer.flush().map_err(|source| EncodeError::Io {
-        path: path_for_err.to_string(),
-        source,
-    })?;
-    Ok((total_written, jump_infos))
+        flush_writer(writer, path_for_err)?;
+        Ok((total_written, jump_infos))
+    })
 }
 
 /// Encode GRIB1 `jobs` in bounded parallel wavefronts and stream directly into `writer`.
@@ -566,17 +832,23 @@ pub fn encode_and_write_grib1_wavefront<W: Write + Send>(
     wavefront_bytes: usize,
     path_for_err: &str,
 ) -> Result<usize, EncodeError> {
-    let waves = plan_wavefront_ranges_by(jobs, wavefront_bytes, estimate_grib1_job_output_bytes);
-    write_wavefronts(jobs, waves, writer, path_for_err, |slice| {
-        let run_one = |j: &Grib1EncodeJob<'_>| {
-            encode_grib1_message(j.values, j.spec, j.bits_per_value, j.decimal_scale_factor)
-        };
-        if slice.len() <= 1 {
-            slice.iter().map(run_one).collect()
-        } else {
-            crate::planner::run_with_scoped_threads(|| slice.par_iter().map(run_one).collect())
-        }
-    })
+    write_wavefronts(
+        jobs,
+        wavefront_bytes,
+        estimate_grib1_job_output_bytes,
+        writer,
+        path_for_err,
+        |slice| {
+            let run_one = |j: &Grib1EncodeJob<'_>| {
+                encode_grib1_message(j.values, j.spec, j.bits_per_value, j.decimal_scale_factor)
+            };
+            if slice.len() <= 1 {
+                slice.iter().map(run_one).collect()
+            } else {
+                crate::planner::run_with_scoped_threads(|| slice.par_iter().map(run_one).collect())
+            }
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1153,5 +1425,196 @@ mod tests {
         let written = encode_and_write_grib2_wavefront(&jobs, &mut streamed, 128, "mem").unwrap();
         assert_eq!(written, expected.len());
         assert_eq!(streamed, expected);
+    }
+
+    #[test]
+    fn dynamic_write_wave_cursor_coalesce_shrink_and_explicit_preservation() {
+        let mut spec = Grib2EncodeSpec::default();
+        spec.grid = GridSpec::RegularLl {
+            ni: 8,
+            nj: 4,
+            lat_first: 45.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 35.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        let vals: Vec<f64> = (0..32).map(|i| 250.0 + i as f64 * 0.25).collect();
+        let jobs: Vec<EncodeJob<'_>> = (0..8)
+            .map(|_| EncodeJob::FromSpec {
+                values: (&vals).into(),
+                spec: &spec,
+                packing: PackingSpec::Ccsds {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                    block_size: DEFAULT_CCSDS_BLOCK_SIZE,
+                    rsi: DEFAULT_CCSDS_RSI,
+                    flags: DEFAULT_CCSDS_FLAGS,
+                },
+            })
+            .collect();
+
+        // Explicit wavefront_bytes > 0 preserves exact deterministic ranges (no dynamic adjustment)
+        let mut explicit_cursor = WriteWaveCursor::new_for_encode_jobs(64, &jobs);
+        let (r0, est0) = explicit_cursor.next_grib2_range(&jobs, 0);
+        assert_eq!(r0, 0..1);
+        assert!(explicit_cursor
+            .advance_with_rss(r0.len(), est0, 16, 1024, 7)
+            .is_none());
+        let (r1, _) = explicit_cursor.next_grib2_range(&jobs, 1);
+        assert_eq!(r1, 1..2);
+
+        // Auto-planned cursor (wavefront_bytes == 0) dynamically coalesces under low RSS and shrinks under pressure
+        let mut dyn_cursor = WriteWaveCursor {
+            cur_wavefront_bytes: 512,
+            dynamic: Some(DynamicWriteBudget {
+                baseline_rss: 64 * 1024 * 1024,
+                available_bytes: 512 * 1024 * 1024,
+                budget_bytes: 16 * 1024 * 1024,
+                num_workers: 1,
+                shared_mmap_bytes: 0,
+                extra_private_bytes: 0,
+                max_wavefront_bytes: Some(8 * 1024 * 1024),
+                target_wave_rows: None,
+                ratio_num: 1024,
+            }),
+        };
+        let act_coalesce = dyn_cursor
+            .advance_with_rss(2, 1024, 256, 64 * 1024 * 1024, 6)
+            .unwrap();
+        assert_eq!(act_coalesce, "coalesce");
+        assert_eq!(dyn_cursor.cur_wavefront_bytes, 1024);
+        assert_eq!(
+            dyn_cursor.dynamic.as_ref().unwrap().target_wave_rows,
+            Some(4)
+        );
+
+        let act_shrink = dyn_cursor
+            .advance_with_rss(4, 1024, 1024, 64 * 1024 * 1024 + 16 * 1024 * 1024, 4)
+            .unwrap();
+        assert_eq!(act_shrink, "shrink");
+        assert_eq!(dyn_cursor.cur_wavefront_bytes, 512);
+        assert_eq!(
+            dyn_cursor.dynamic.as_ref().unwrap().target_wave_rows,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn write_wavefronts_auto_and_explicit_parity_with_scoped_thread_cap() {
+        let mut spec = Grib2EncodeSpec::default();
+        spec.grid = GridSpec::RegularLl {
+            ni: 8,
+            nj: 4,
+            lat_first: 45.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 35.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        let vals: Vec<f64> = (0..32).map(|i| 250.0 + i as f64 * 0.25).collect();
+        let jobs: Vec<EncodeJob<'_>> = (0..6)
+            .map(|_| EncodeJob::FromSpec {
+                values: (&vals).into(),
+                spec: &spec,
+                packing: PackingSpec::Ccsds {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                    block_size: DEFAULT_CCSDS_BLOCK_SIZE,
+                    rsi: DEFAULT_CCSDS_RSI,
+                    flags: DEFAULT_CCSDS_FLAGS,
+                },
+            })
+            .collect();
+
+        let expected: Vec<u8> = encode_grib2_batch(&jobs)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .collect();
+
+        // Explicit wf=64 forces deterministic 6 waves under thread cap
+        let _guard =
+            crate::planner::ScopedBudgetGuard::push(crate::planner::ActiveResourceBudget {
+                max_mem_bytes: Some(256 * 1024),
+                num_workers: Some(1),
+                max_threads: Some(1),
+                wavefront_bytes: Some(128),
+                shared_mmap_bytes: 0,
+                extra_private_bytes: 0,
+                low_ram_ceiling_bytes: None,
+                max_wavefront_bytes: Some(512),
+            });
+
+        let mut explicit_waves = 0usize;
+        let mut buf_exp = Vec::new();
+        let written_exp = encode_and_write_grib2_wavefront_with_progress(
+            &jobs,
+            &mut buf_exp,
+            64,
+            "mem",
+            &mut |_, _| {
+                explicit_waves += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(explicit_waves, 6);
+        assert_eq!(written_exp, expected.len());
+        assert_eq!(buf_exp, expected);
+
+        // Auto-planned wf=0 uses dynamic cursor + scoped thread cap
+        let mut buf_auto = Vec::new();
+        let written_auto =
+            encode_and_write_grib2_wavefront(&jobs, &mut buf_auto, 0, "mem").unwrap();
+        assert_eq!(written_auto, expected.len());
+        assert_eq!(buf_auto, expected);
+
+        let mut buf_ji = Vec::new();
+        let (written_ji, jis) =
+            encode_and_write_grib2_wavefront_with_jump_info(&jobs, &mut buf_ji, 0, 0, "mem")
+                .unwrap();
+        assert_eq!(written_ji, expected.len());
+        assert_eq!(buf_ji, expected);
+        assert_eq!(jis.len(), 6);
+        assert_eq!(jis[0].msg_offset, 0);
+        assert_eq!(jis[1].msg_offset, jis[0].msg_len);
+
+        // GRIB1 multi-wave parity under wf=0 and explicit wf=64
+        let mut g1_spec = Grib1EncodeSpec::default();
+        g1_spec.indicator_of_parameter = 11;
+        g1_spec.grid = spec.grid.clone();
+        let g1_jobs: Vec<Grib1EncodeJob<'_>> = (0..4)
+            .map(|_| Grib1EncodeJob {
+                values: (&vals).into(),
+                spec: &g1_spec,
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            })
+            .collect();
+        let g1_single = encode_grib1_message((&vals).into(), &g1_spec, 16, 0).unwrap();
+        let g1_expected: Vec<u8> = std::iter::repeat_n(g1_single, 4).flatten().collect();
+
+        let mut g1_auto = Vec::new();
+        let g1_w0 = encode_and_write_grib1_wavefront(&g1_jobs, &mut g1_auto, 0, "mem").unwrap();
+        assert_eq!(g1_w0, g1_expected.len());
+        assert_eq!(g1_auto, g1_expected);
+
+        let mut g1_exp = Vec::new();
+        let g1_w64 = encode_and_write_grib1_wavefront(&g1_jobs, &mut g1_exp, 64, "mem").unwrap();
+        assert_eq!(g1_w64, g1_expected.len());
+        assert_eq!(g1_exp, g1_expected);
     }
 }

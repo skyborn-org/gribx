@@ -348,6 +348,82 @@ fn adjust_next_decode_wave(plan: &mut DecodeWavePlan, baseline_rss: u64, remaini
     }
 }
 
+fn release_wave_pages<'a, F>(
+    file: &crate::header::GribFile,
+    start: usize,
+    end: usize,
+    sub_at: &F,
+    buf: &mut Vec<&'a SubmessageRef>,
+) where
+    F: Fn(usize) -> &'a SubmessageRef,
+{
+    buf.clear();
+    buf.reserve(end.saturating_sub(start));
+    for i in start..end {
+        buf.push(sub_at(i));
+    }
+    file.release_submessage_pages(buf);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_decode_wavefronts<'a, T: Send, FWave, FPrefetch, FSubAt>(
+    file: &crate::header::GribFile,
+    total: usize,
+    stride: usize,
+    total_msg_bytes: usize,
+    slice: &mut [T],
+    prefetch_range: FPrefetch,
+    sub_at: FSubAt,
+    decode_wave: FWave,
+) -> Result<(), DecodeError>
+where
+    FWave: Fn(usize, usize, &mut [T]) -> Result<(), DecodeError> + Sync,
+    FPrefetch: Fn(usize, usize) + Sync,
+    FSubAt: Fn(usize) -> &'a SubmessageRef + Sync,
+{
+    let Some(mut plan) =
+        plan_decode_waves(total, total_msg_bytes, stride * std::mem::size_of::<T>())
+    else {
+        prefetch_range(0, total);
+        decode_wave(0, total, slice)?;
+        if total_msg_bytes > 8 * 1024 * 1024 {
+            let mut wave_subs = Vec::new();
+            release_wave_pages(file, 0, total, &sub_at, &mut wave_subs);
+        }
+        return Ok(());
+    };
+
+    let thread_cap = plan.thread_cap;
+    crate::planner::run_with_thread_cap(thread_cap, || {
+        let mut wave_subs: Vec<&'a SubmessageRef> = Vec::new();
+        if plan.wave_rows >= total {
+            prefetch_range(0, total);
+            decode_wave(0, total, slice)?;
+            if total_msg_bytes > 8 * 1024 * 1024 || plan.has_scoped {
+                release_wave_pages(file, 0, total, &sub_at, &mut wave_subs);
+            }
+            return Ok(());
+        }
+
+        let baseline_rss = crate::planner::probe_process_rss_bytes();
+        wave_subs.reserve(plan.wave_rows);
+        let mut pos = 0usize;
+        while pos < total {
+            let take = plan.wave_rows.min(total - pos);
+            let out_start = pos * stride;
+            let out_end = out_start + take * stride;
+            prefetch_range(pos, pos + take);
+            decode_wave(pos, pos + take, &mut slice[out_start..out_end])?;
+            release_wave_pages(file, pos, pos + take, &sub_at, &mut wave_subs);
+            pos += take;
+            if pos < total {
+                adjust_next_decode_wave(&mut plan, baseline_rss, total - pos);
+            }
+        }
+        Ok(())
+    })
+}
+
 fn decode_batch_managed_inner<T: Send, F>(
     file: &crate::header::GribFile,
     targets: &[(&SubmessageRef, &GridInfo)],
@@ -371,53 +447,16 @@ where
     }
 
     let total_msg_bytes: usize = targets.iter().map(|&(sub, _)| sub.msg_len).sum();
-    let Some(mut plan) = plan_decode_waves(
+    run_decode_wavefronts(
+        file,
         targets.len(),
+        stride,
         total_msg_bytes,
-        stride * std::mem::size_of::<T>(),
-    ) else {
-        decode_wave(file.as_bytes(), targets, slice)?;
-        if total_msg_bytes > 8 * 1024 * 1024 {
-            let subs: Vec<&SubmessageRef> = targets.iter().map(|&(s, _)| s).collect();
-            file.release_submessage_pages(&subs);
-        }
-        return Ok(());
-    };
-
-    let thread_cap = plan.thread_cap;
-    crate::planner::run_with_thread_cap(thread_cap, || {
-        if plan.wave_rows >= targets.len() {
-            decode_wave(file.as_bytes(), targets, slice)?;
-            if total_msg_bytes > 8 * 1024 * 1024 || plan.has_scoped {
-                let subs: Vec<&SubmessageRef> = targets.iter().map(|&(s, _)| s).collect();
-                file.release_submessage_pages(&subs);
-            }
-            return Ok(());
-        }
-
-        let baseline_rss = crate::planner::probe_process_rss_bytes();
-        let mut wave_subs: Vec<&SubmessageRef> = Vec::with_capacity(plan.wave_rows);
-        let mut pos = 0usize;
-        while pos < targets.len() {
-            let take = plan.wave_rows.min(targets.len() - pos);
-            let out_start = pos * stride;
-            let out_end = out_start + take * stride;
-            let target_chunk = &targets[pos..pos + take];
-            decode_wave(
-                file.as_bytes(),
-                target_chunk,
-                &mut slice[out_start..out_end],
-            )?;
-            wave_subs.clear();
-            wave_subs.extend(target_chunk.iter().map(|&(s, _)| s));
-            file.release_submessage_pages(&wave_subs);
-            pos += take;
-            if pos < targets.len() {
-                adjust_next_decode_wave(&mut plan, baseline_rss, targets.len() - pos);
-            }
-        }
-        Ok(())
-    })
+        slice,
+        |_, _| {},
+        |i| targets[i].0,
+        |start, end, wave_out| decode_wave(file.as_bytes(), &targets[start..end], wave_out),
+    )
 }
 
 /// Decode a batch of uniform-grid submessages in wavefronts and release consumed mmap pages.
@@ -518,54 +557,16 @@ where
     }
 
     let total_msg_bytes: usize = indices.iter().map(|&idx| subs[idx].msg_len).sum();
-    let Some(mut plan) = plan_decode_waves(
+    run_decode_wavefronts(
+        file,
         indices.len(),
+        stride,
         total_msg_bytes,
-        stride * std::mem::size_of::<T>(),
-    ) else {
-        file.prefetch_submessage_indices(indices);
-        decode_wave(indices, grids, slice)?;
-        if total_msg_bytes > 8 * 1024 * 1024 {
-            let wave_subs: Vec<&SubmessageRef> = indices.iter().map(|&idx| &subs[idx]).collect();
-            file.release_submessage_pages(&wave_subs);
-        }
-        return Ok(());
-    };
-
-    let thread_cap = plan.thread_cap;
-    crate::planner::run_with_thread_cap(thread_cap, || {
-        if plan.wave_rows >= indices.len() {
-            file.prefetch_submessage_indices(indices);
-            decode_wave(indices, grids, slice)?;
-            if total_msg_bytes > 8 * 1024 * 1024 || plan.has_scoped {
-                let wave_subs: Vec<&SubmessageRef> =
-                    indices.iter().map(|&idx| &subs[idx]).collect();
-                file.release_submessage_pages(&wave_subs);
-            }
-            return Ok(());
-        }
-
-        let baseline_rss = crate::planner::probe_process_rss_bytes();
-        let mut wave_subs: Vec<&SubmessageRef> = Vec::with_capacity(plan.wave_rows);
-        let mut pos = 0usize;
-        while pos < indices.len() {
-            let take = plan.wave_rows.min(indices.len() - pos);
-            let out_start = pos * stride;
-            let out_end = out_start + take * stride;
-            let idx_chunk = &indices[pos..pos + take];
-            let grid_chunk = &grids[pos..pos + take];
-            file.prefetch_submessage_indices(idx_chunk);
-            decode_wave(idx_chunk, grid_chunk, &mut slice[out_start..out_end])?;
-            wave_subs.clear();
-            wave_subs.extend(idx_chunk.iter().map(|&idx| &subs[idx]));
-            file.release_submessage_pages(&wave_subs);
-            pos += take;
-            if pos < indices.len() {
-                adjust_next_decode_wave(&mut plan, baseline_rss, indices.len() - pos);
-            }
-        }
-        Ok(())
-    })
+        slice,
+        |start, end| file.prefetch_submessage_indices(&indices[start..end]),
+        |i| &subs[indices[i]],
+        |start, end, wave_out| decode_wave(&indices[start..end], &grids[start..end], wave_out),
+    )
 }
 
 /// Decode a batch of uniform-grid submessages from a [`crate::header::GribFile`] (including
@@ -846,6 +847,55 @@ mod tests {
         assert_eq!(out, vec![1.25, -3.5, 1e12, 0.0]);
     }
 
+    fn make_ieee_f64_msg(vals: [f64; 4]) -> Vec<u8> {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(b"GRIB\0\0\0\x02");
+        let len_pos = msg.len();
+        msg.extend_from_slice(&0u64.to_be_bytes());
+        let mut s1 = vec![0u8; 21];
+        s1[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s1[4] = 1;
+        s1[5..7].copy_from_slice(&98u16.to_be_bytes());
+        s1[9] = 35;
+        s1[12..14].copy_from_slice(&2024u16.to_be_bytes());
+        s1[14] = 1;
+        s1[15] = 1;
+        msg.extend_from_slice(&s1);
+        let mut s3 = vec![0u8; 72];
+        s3[0..4].copy_from_slice(&72u32.to_be_bytes());
+        s3[4] = 3;
+        s3[6..10].copy_from_slice(&4u32.to_be_bytes());
+        s3[30..34].copy_from_slice(&2u32.to_be_bytes());
+        s3[34..38].copy_from_slice(&2u32.to_be_bytes());
+        s3[54] = 0x30;
+        msg.extend_from_slice(&s3);
+        let mut s4 = vec![0u8; 34];
+        s4[0..4].copy_from_slice(&34u32.to_be_bytes());
+        s4[4] = 4;
+        s4[11] = 1;
+        s4[18] = 1;
+        s4[22] = 100;
+        s4[28] = 255;
+        msg.extend_from_slice(&s4);
+        let mut s5 = vec![0u8; 12];
+        s5[0..4].copy_from_slice(&12u32.to_be_bytes());
+        s5[4] = 5;
+        s5[5..9].copy_from_slice(&4u32.to_be_bytes());
+        s5[9..11].copy_from_slice(&4u16.to_be_bytes());
+        s5[11] = 2;
+        msg.extend_from_slice(&s5);
+        msg.extend_from_slice(&[0, 0, 0, 6, 6, 255]);
+        msg.extend_from_slice(&37u32.to_be_bytes());
+        msg.push(7);
+        for v in vals {
+            msg.extend_from_slice(&v.to_be_bytes());
+        }
+        msg.extend_from_slice(b"7777");
+        let total = msg.len() as u64;
+        msg[len_pos..len_pos + 8].copy_from_slice(&total.to_be_bytes());
+        msg
+    }
+
     #[test]
     fn decode_batch_file_validation_and_parallel_chunks() {
         use std::sync::Arc;
@@ -857,57 +907,8 @@ mod tests {
             }
         }
 
-        let make_msg = |vals: [f64; 4]| {
-            let mut msg = Vec::new();
-            msg.extend_from_slice(b"GRIB\0\0\0\x02");
-            let len_pos = msg.len();
-            msg.extend_from_slice(&0u64.to_be_bytes());
-            let mut s1 = vec![0u8; 21];
-            s1[0..4].copy_from_slice(&21u32.to_be_bytes());
-            s1[4] = 1;
-            s1[5..7].copy_from_slice(&98u16.to_be_bytes());
-            s1[9] = 35;
-            s1[12..14].copy_from_slice(&2024u16.to_be_bytes());
-            s1[14] = 1;
-            s1[15] = 1;
-            msg.extend_from_slice(&s1);
-            let mut s3 = vec![0u8; 72];
-            s3[0..4].copy_from_slice(&72u32.to_be_bytes());
-            s3[4] = 3;
-            s3[6..10].copy_from_slice(&4u32.to_be_bytes());
-            s3[30..34].copy_from_slice(&2u32.to_be_bytes());
-            s3[34..38].copy_from_slice(&2u32.to_be_bytes());
-            s3[54] = 0x30;
-            msg.extend_from_slice(&s3);
-            let mut s4 = vec![0u8; 34];
-            s4[0..4].copy_from_slice(&34u32.to_be_bytes());
-            s4[4] = 4;
-            s4[11] = 1;
-            s4[18] = 1;
-            s4[22] = 100;
-            s4[28] = 255;
-            msg.extend_from_slice(&s4);
-            let mut s5 = vec![0u8; 12];
-            s5[0..4].copy_from_slice(&12u32.to_be_bytes());
-            s5[4] = 5;
-            s5[5..9].copy_from_slice(&4u32.to_be_bytes());
-            s5[9..11].copy_from_slice(&4u16.to_be_bytes());
-            s5[11] = 2;
-            msg.extend_from_slice(&s5);
-            msg.extend_from_slice(&[0, 0, 0, 6, 6, 255]);
-            msg.extend_from_slice(&37u32.to_be_bytes());
-            msg.push(7);
-            for v in vals {
-                msg.extend_from_slice(&v.to_be_bytes());
-            }
-            msg.extend_from_slice(b"7777");
-            let total = msg.len() as u64;
-            msg[len_pos..len_pos + 8].copy_from_slice(&total.to_be_bytes());
-            msg
-        };
-
-        let m1 = make_msg([1.0, 2.0, 3.0, 4.0]);
-        let m2 = make_msg([5.0, 6.0, 7.0, 8.0]);
+        let m1 = make_ieee_f64_msg([1.0, 2.0, 3.0, 4.0]);
+        let m2 = make_ieee_f64_msg([5.0, 6.0, 7.0, 8.0]);
         let gf = GribFile::from_chunks_with_options(
             vec![Arc::new(VecShared(m1)), Arc::new(VecShared(m2))],
             false,
@@ -966,5 +967,61 @@ mod tests {
             &mut small
         )
         .is_err());
+    }
+
+    #[test]
+    fn unified_decode_wavefronts_managed_and_file_multiwave_scoped_parity() {
+        let mut bundle = Vec::new();
+        for i in 0..6 {
+            let b = (i * 10) as f64;
+            bundle.extend_from_slice(&make_ieee_f64_msg([b, b + 1.0, b + 2.0, b + 3.0]));
+        }
+        let gf = GribFile::from_bytes(bundle);
+        let meta = gf.resolve_all_meta(Registry::global(), false, false);
+        let targets: Vec<(&SubmessageRef, &GridInfo)> = gf
+            .submessages()
+            .iter()
+            .zip(meta.iter())
+            .map(|(s, m)| (s, &m.grid))
+            .collect();
+        let indices: Vec<usize> = (0..6).collect();
+        let grids: Vec<&GridInfo> = meta.iter().map(|m| &m.grid).collect();
+
+        let _guard =
+            crate::planner::ScopedBudgetGuard::push(crate::planner::ActiveResourceBudget {
+                max_mem_bytes: Some(128 * 1024),
+                num_workers: Some(1),
+                max_threads: Some(1),
+                wavefront_bytes: Some(128),
+                shared_mmap_bytes: 0,
+                extra_private_bytes: 0,
+                low_ram_ceiling_bytes: None,
+                max_wavefront_bytes: Some(256),
+            });
+        let total_msg_bytes: usize = targets.iter().map(|&(s, _)| s.msg_len).sum();
+        let plan = plan_decode_waves(6, total_msg_bytes, 32).unwrap();
+        assert!(plan.wave_rows < 6);
+        assert_eq!(plan.thread_cap, Some(1));
+
+        let mut out_managed = vec![0.0_f64; 24];
+        decode_batch_f64_managed(&gf, &targets, 4, DecodeOptions::default(), &mut out_managed)
+            .unwrap();
+
+        let mut out_file = vec![0.0_f64; 24];
+        decode_batch_f64_file(
+            &gf,
+            &indices,
+            &grids,
+            4,
+            DecodeOptions::default(),
+            &mut out_file,
+        )
+        .unwrap();
+
+        let expected: Vec<f64> = (0..6)
+            .flat_map(|i| (0..4).map(move |k| (i * 10 + k) as f64))
+            .collect();
+        assert_eq!(out_managed, expected);
+        assert_eq!(out_file, expected);
     }
 }
