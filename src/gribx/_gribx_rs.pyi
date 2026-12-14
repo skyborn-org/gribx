@@ -367,7 +367,7 @@ class _RustGribWriter:
         precision: int = 1,
         template: bytes | bytearray | memoryview | None = None,
         definitions_path: list[str] | None = None,
-        edition: int = 2,
+        edition: int | None = None,
         sub_index: int | None = None,
         key_overrides: dict[str, Any] | None = None,
     ) -> int: ...
@@ -375,7 +375,7 @@ class _RustGribWriter:
         self,
         items: Iterable[Any],
         definitions_path: list[str] | None = None,
-        edition: int = 2,
+        edition: int | None = None,
         key_overrides: dict[str, Any] | None = None,
         bundle_submessages: bool = False,
         template_path: str | os.PathLike[str] | None = None,

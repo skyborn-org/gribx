@@ -299,59 +299,78 @@ where
     ranges
 }
 
-fn write_wavefronts<T: Sync, W: Write + Send, F>(
+fn write_wavefronts_tracked<T: Sync, W: Write + Send, F>(
     jobs: &[T],
     waves: Vec<Range<usize>>,
     writer: &mut W,
     path_for_err: &str,
     encode_batch: F,
-) -> Result<usize, EncodeError>
+) -> (usize, usize, Result<(), EncodeError>)
 where
     F: Fn(&[T]) -> Result<Vec<Vec<u8>>, EncodeError>,
 {
     if waves.is_empty() {
-        writer.flush().map_err(|source| EncodeError::Io {
+        let res = writer.flush().map_err(|source| EncodeError::Io {
             path: path_for_err.to_string(),
             source,
-        })?;
-        return Ok(0);
+        });
+        return (0, 0, res);
     }
 
     if waves.len() == 1 {
-        let encoded = encode_batch(jobs)?;
+        let encoded = match encode_batch(jobs) {
+            Ok(v) => v,
+            Err(e) => return (0, 0, Err(e)),
+        };
         let mut written = 0usize;
+        let mut msgs_done = 0usize;
         for msg in &encoded {
-            writer.write_all(msg).map_err(|source| EncodeError::Io {
-                path: path_for_err.to_string(),
-                source,
-            })?;
+            if let Err(source) = writer.write_all(msg) {
+                return (
+                    written,
+                    msgs_done,
+                    Err(EncodeError::Io {
+                        path: path_for_err.to_string(),
+                        source,
+                    }),
+                );
+            }
             written += msg.len();
+            msgs_done += 1;
         }
-        writer.flush().map_err(|source| EncodeError::Io {
+        let res = writer.flush().map_err(|source| EncodeError::Io {
             path: path_for_err.to_string(),
             source,
-        })?;
-        return Ok(written);
+        });
+        return (written, msgs_done, res);
     }
 
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::sync_channel::<Vec<Vec<u8>>>(1);
-        let writer_handle = scope.spawn(move || -> Result<usize, EncodeError> {
+        let writer_handle = scope.spawn(move || -> (usize, usize, Result<(), EncodeError>) {
             let mut written = 0usize;
+            let mut msgs_done = 0usize;
             while let Ok(msgs) = rx.recv() {
                 for msg in &msgs {
-                    writer.write_all(msg).map_err(|source| EncodeError::Io {
-                        path: path_for_err.to_string(),
-                        source,
-                    })?;
+                    if let Err(source) = writer.write_all(msg) {
+                        return (
+                            written,
+                            msgs_done,
+                            Err(EncodeError::Io {
+                                path: path_for_err.to_string(),
+                                source,
+                            }),
+                        );
+                    }
                     written += msg.len();
+                    msgs_done += 1;
                 }
             }
-            writer.flush().map_err(|source| EncodeError::Io {
+            let res = writer.flush().map_err(|source| EncodeError::Io {
                 path: path_for_err.to_string(),
                 source,
-            })?;
-            Ok(written)
+            });
+            (written, msgs_done, res)
         });
 
         let mut encode_res: Result<(), EncodeError> = Ok(());
@@ -370,15 +389,46 @@ where
         }
         drop(tx);
 
-        let write_res = match writer_handle.join() {
-            Ok(res) => res,
-            Err(_) => Err(EncodeError::EncodingFailed {
-                msg: "wavefront writer thread panicked".to_string(),
-            }),
-        };
-        encode_res?;
-        write_res
+        match writer_handle.join() {
+            Ok((written, msgs_done, write_res)) => {
+                let res = encode_res.and(write_res);
+                (written, msgs_done, res)
+            }
+            Err(_) => (
+                0,
+                0,
+                Err(EncodeError::EncodingFailed {
+                    msg: "wavefront writer thread panicked".to_string(),
+                }),
+            ),
+        }
     })
+}
+
+fn write_wavefronts<T: Sync, W: Write + Send, F>(
+    jobs: &[T],
+    waves: Vec<Range<usize>>,
+    writer: &mut W,
+    path_for_err: &str,
+    encode_batch: F,
+) -> Result<usize, EncodeError>
+where
+    F: Fn(&[T]) -> Result<Vec<Vec<u8>>, EncodeError>,
+{
+    let (written, _, res) =
+        write_wavefronts_tracked(jobs, waves, writer, path_for_err, encode_batch);
+    res?;
+    Ok(written)
+}
+
+pub(crate) fn encode_and_write_grib2_wavefront_tracked<W: Write + Send>(
+    jobs: &[EncodeJob<'_>],
+    writer: &mut W,
+    wavefront_bytes: usize,
+    path_for_err: &str,
+) -> (usize, usize, Result<(), EncodeError>) {
+    let waves = plan_wavefront_ranges_by(jobs, wavefront_bytes, estimate_job_output_bytes);
+    write_wavefronts_tracked(jobs, waves, writer, path_for_err, encode_grib2_batch)
 }
 
 /// Encode `jobs` in bounded parallel wavefronts and stream directly into `writer`.
@@ -389,8 +439,54 @@ pub fn encode_and_write_grib2_wavefront<W: Write + Send>(
     wavefront_bytes: usize,
     path_for_err: &str,
 ) -> Result<usize, EncodeError> {
-    let waves = plan_wavefront_ranges_by(jobs, wavefront_bytes, estimate_job_output_bytes);
-    write_wavefronts(jobs, waves, writer, path_for_err, encode_grib2_batch)
+    let (written, _, res) =
+        encode_and_write_grib2_wavefront_tracked(jobs, writer, wavefront_bytes, path_for_err);
+    res?;
+    Ok(written)
+}
+
+pub(crate) fn plan_grib2_wavefronts(
+    jobs: &[EncodeJob<'_>],
+    wavefront_bytes: usize,
+) -> Vec<Range<usize>> {
+    plan_wavefront_ranges_by(jobs, wavefront_bytes, estimate_job_output_bytes)
+}
+
+pub(crate) fn encode_grib2_wave_with_jump_info(
+    slice: &[EncodeJob<'_>],
+) -> Result<Vec<(Vec<u8>, Option<crate::decode::JumpInfo>)>, EncodeError> {
+    let run_one =
+        |job: &EncodeJob<'_>| -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
+            match job {
+                EncodeJob::FromSpec {
+                    values,
+                    spec,
+                    packing,
+                } => encode_grib2_message_with_jump_info(*values, spec, *packing, true),
+                EncodeJob::FromTemplate {
+                    template,
+                    values,
+                    packing,
+                } => {
+                    let b = encode_from_template(template, *values, *packing)?;
+                    Ok((b, None))
+                }
+                EncodeJob::FromTemplateWithOptions {
+                    template,
+                    values,
+                    overrides,
+                    packing,
+                    sub_index,
+                } => encode_from_template_with_options_and_jump_info(
+                    template, *values, overrides, *packing, *sub_index, true,
+                ),
+            }
+        };
+    if slice.len() <= 1 {
+        slice.iter().map(run_one).collect()
+    } else {
+        crate::planner::run_with_scoped_threads(|| slice.par_iter().map(run_one).collect())
+    }
 }
 
 /// Encode `jobs` in bounded parallel wavefronts, stream directly into `writer`, and invoke
@@ -439,40 +535,7 @@ pub fn encode_and_write_grib2_wavefront_with_jump_info<W: Write + Send>(
     let mut total_written = 0usize;
 
     for wave in waves {
-        let slice = &jobs[wave];
-        let run_one = |job: &EncodeJob<'_>| -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
-            match job {
-                EncodeJob::FromSpec {
-                    values,
-                    spec,
-                    packing,
-                } => encode_grib2_message_with_jump_info(*values, spec, *packing, true),
-                EncodeJob::FromTemplate {
-                    template,
-                    values,
-                    packing,
-                } => {
-                    let b = encode_from_template(template, *values, *packing)?;
-                    Ok((b, None))
-                }
-                EncodeJob::FromTemplateWithOptions {
-                    template,
-                    values,
-                    overrides,
-                    packing,
-                    sub_index,
-                } => encode_from_template_with_options_and_jump_info(
-                    template, *values, overrides, *packing, *sub_index, true,
-                ),
-            }
-        };
-        let encoded: Vec<(Vec<u8>, Option<crate::decode::JumpInfo>)> = if slice.len() <= 1 {
-            slice.iter().map(run_one).collect::<Result<Vec<_>, _>>()?
-        } else {
-            crate::planner::run_with_scoped_threads(|| {
-                slice.par_iter().map(run_one).collect::<Result<Vec<_>, _>>()
-            })?
-        };
+        let encoded = encode_grib2_wave_with_jump_info(&jobs[wave])?;
         for (msg, ji_opt) in encoded {
             writer.write_all(&msg).map_err(|source| EncodeError::Io {
                 path: path_for_err.to_string(),

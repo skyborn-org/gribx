@@ -10171,7 +10171,7 @@ fn write_grib2_messages<'py>(
             }
         };
 
-        let merged_ko = merge_pydicts(py, row_ko.as_ref(), key_overrides.as_ref())?;
+        let merged_ko = merge_pydicts(py, key_overrides.as_ref(), row_ko.as_ref())?;
 
         if let Some(re) = row_edition {
             if re != edition {

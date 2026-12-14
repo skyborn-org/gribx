@@ -117,7 +117,20 @@ _IGNORED_GRIB_ATTRS = frozenset(
 )
 
 _UNSET = object()
-_STAT_STEP_TYPES = ("accum", "avg", "max", "min", "diff", "rms", "sd", "cov", "ratio")
+_STAT_STEP_TYPES = (
+    "accum",
+    "avg",
+    "max",
+    "min",
+    "diff",
+    "rms",
+    "sd",
+    "cov",
+    "ratio",
+    "sdiff",
+    "stdanom",
+    "sum",
+)
 _PACKING_META_KEYS = ("packingType", "bitsPerValue", "decimalScaleFactor", "precision")
 
 
@@ -1267,7 +1280,7 @@ def _prepare_var_fields(
             else np.arange(da.sizes[time_coord], dtype=np.int64)
         )
         time_pairs = [
-            (dt.year * 10000 + dt.month * 100 + dt.day, dt.hour * 100 + dt.minute)
+            (dt.year * 10000 + dt.month * 100 + dt.day, dt.hour * 100 + dt.minute, dt.second)
             for dt in (_to_datetime(v) for v in raw_t)
         ]
     else:
@@ -1275,6 +1288,8 @@ def _prepare_var_fields(
         if scalar_time is not None:
             meta_base["dataDate"] = scalar_time.year * 10000 + scalar_time.month * 100 + scalar_time.day
             meta_base["dataTime"] = scalar_time.hour * 100 + scalar_time.minute
+            if scalar_time.second != 0 or not has_template:
+                meta_base["second"] = scalar_time.second
 
     if step_ax is not None:
         raw_s = (
@@ -1359,9 +1374,11 @@ def _prepare_var_fields(
         msg_meta = dict(meta_base)
 
         if time_ax is not None:
-            d_date, d_time = time_pairs[idx_tuple[time_ax]]
+            d_date, d_time, d_sec = time_pairs[idx_tuple[time_ax]]
             msg_meta["dataDate"] = d_date
             msg_meta["dataTime"] = d_time
+            if d_sec != 0 or not has_template:
+                msg_meta["second"] = d_sec
 
         if step_ax is not None:
             su, sv = step_pairs[idx_tuple[step_ax]]
@@ -1456,6 +1473,7 @@ def _resolve_writer_controls(
     gk_precision = clean_grib_keys.pop("precision", None)
     gk_edition = clean_grib_keys.pop("edition", None)
 
+    packing_explicit = (packing is not _UNSET and packing is not None) or (gk_packing is not None)
     if packing is _UNSET:
         resolved_packing: str | None = (
             str(gk_packing) if gk_packing is not None else (None if has_template else "simple")
@@ -1465,6 +1483,7 @@ def _resolve_writer_controls(
     else:
         resolved_packing = str(packing)
 
+    bpv_explicit = (bits_per_value is not _UNSET and bits_per_value is not None) or (gk_bpv is not None)
     if bits_per_value is _UNSET:
         resolved_bpv: int | None = (
             int(gk_bpv) if gk_bpv is not None else (None if has_template else 16)
@@ -1477,6 +1496,9 @@ def _resolve_writer_controls(
     if resolved_bpv is not None and not (0 <= resolved_bpv <= 64):
         raise ValueError(f"bits_per_value={resolved_bpv} must be in 0..=64")
 
+    dec_scale_explicit = (decimal_scale_factor is not _UNSET and decimal_scale_factor is not None) or (
+        gk_dec_scale is not None
+    )
     if decimal_scale_factor is _UNSET:
         resolved_dec_scale: int | None = (
             int(gk_dec_scale) if gk_dec_scale is not None else (None if has_template else 0)
@@ -1486,6 +1508,7 @@ def _resolve_writer_controls(
     else:
         resolved_dec_scale = int(decimal_scale_factor)
 
+    precision_explicit = (precision is not _UNSET) or (gk_precision is not None)
     resolved_precision = int(
         (gk_precision if gk_precision is not None else 1)
         if precision is _UNSET
@@ -1517,9 +1540,13 @@ def _resolve_writer_controls(
     return {
         "grib_keys": clean_grib_keys,
         "packing": resolved_packing,
+        "packing_explicit": packing_explicit,
         "bits_per_value": resolved_bpv,
+        "bpv_explicit": bpv_explicit,
         "decimal_scale_factor": resolved_dec_scale,
+        "dec_scale_explicit": dec_scale_explicit,
         "precision": resolved_precision,
+        "precision_explicit": precision_explicit,
         "edition": resolved_edition,
         "edition_explicit": edition_explicit,
         "definitions_path": defs_list,
@@ -1870,9 +1897,13 @@ class GribWriter:
         self._template_path = template_path
         self._grib_keys: dict[str, Any] = ctrl["grib_keys"]
         self._packing: str | None = ctrl["packing"]
+        self._packing_explicit: bool = ctrl["packing_explicit"]
         self._bits_per_value: int | None = ctrl["bits_per_value"]
+        self._bpv_explicit: bool = ctrl["bpv_explicit"]
         self._decimal_scale_factor: int | None = ctrl["decimal_scale_factor"]
+        self._dec_scale_explicit: bool = ctrl["dec_scale_explicit"]
         self._precision: int = ctrl["precision"]
+        self._precision_explicit: bool = ctrl["precision_explicit"]
         self._edition: int = ctrl["edition"]
         self._edition_explicit: bool = ctrl["edition_explicit"]
         self._sub_index: int = int(sub_index)
@@ -2049,22 +2080,33 @@ class GribWriter:
         if self._rs.closed:
             raise ValueError("I/O operation on closed GribWriter")
 
+    @staticmethod
+    def _merge_override_dicts(
+        base: dict[str, Any] | None,
+        overlay: Mapping[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        if overlay is None:
+            return base
+        if not isinstance(overlay, Mapping):
+            raise TypeError(f"key_overrides must be a mapping, got {type(overlay).__name__}")
+        clean = {str(k): _normalize_value(v) for k, v in overlay.items()}
+        if base is None:
+            return clean
+        merged = dict(base)
+        merged.update(clean)
+        return merged
+
     def _merge_key_overrides(
         self,
         call_ko: Mapping[str, Any] | None,
     ) -> dict[str, Any] | None:
-        if call_ko is None:
-            return self._key_overrides
-        if not isinstance(call_ko, Mapping):
-            raise TypeError(
-                f"key_overrides must be a mapping, got {type(call_ko).__name__}"
-            )
-        clean_call = {str(k): _normalize_value(v) for k, v in call_ko.items()}
-        if self._key_overrides is None:
-            return clean_call
-        merged = dict(self._key_overrides)
-        merged.update(clean_call)
-        return merged
+        return self._merge_override_dicts(self._key_overrides, call_ko)
+
+    def _default_call_controls(self, has_tpl: bool) -> tuple[str | None, int | None, int | None]:
+        default_pack = self._packing if (self._packing_explicit or not has_tpl) else None
+        default_bpv = self._bits_per_value if (self._bpv_explicit or not has_tpl) else None
+        default_dec = self._decimal_scale_factor if (self._dec_scale_explicit or not has_tpl) else None
+        return default_pack, default_bpv, default_dec
 
     def write(self, values: Any, **meta: Any) -> int:
         """Encode and stream a single GRIB1/GRIB2 message."""
@@ -2080,37 +2122,35 @@ class GribWriter:
             or self._template_bytes is not None
             or self._template_path is not None
         )
+        default_pack, default_bpv, default_dec = self._default_call_controls(has_tpl)
 
         sub_idx_explicit = "sub_index" in call_meta
         clean_meta, enc = _encode_kwargs_from_meta(call_meta)
 
-        if raw_tmpl is None and not has_tpl:
-            packing = enc["packing"] if ("packing" in call_meta or "packingType" in call_meta) else self._packing
-            bpv = (
-                enc["bits_per_value"]
-                if ("bits_per_value" in call_meta or "bitsPerValue" in call_meta)
-                else self._bits_per_value
-            )
-            dec_scale = (
-                enc["decimal_scale_factor"]
-                if ("decimal_scale_factor" in call_meta or "decimalScaleFactor" in call_meta)
-                else self._decimal_scale_factor
-            )
+        if "packing" in call_meta or "packingType" in call_meta:
+            raw_p = call_meta.get("packing") if "packing" in call_meta else call_meta.get("packingType")
+            packing: str | None = (None if has_tpl else "simple") if raw_p is None else enc["packing"]
         else:
-            if "packing" in call_meta or "packingType" in call_meta:
-                packing = enc["packing"]
-            else:
-                packing = self._packing
-            if "bits_per_value" in call_meta or "bitsPerValue" in call_meta:
-                bpv = enc["bits_per_value"]
-            else:
-                bpv = self._bits_per_value
-            if "decimal_scale_factor" in call_meta or "decimalScaleFactor" in call_meta:
-                dec_scale = enc["decimal_scale_factor"]
-            else:
-                dec_scale = self._decimal_scale_factor
+            packing = default_pack
+
+        if "bits_per_value" in call_meta or "bitsPerValue" in call_meta:
+            raw_bpv = call_meta.get("bits_per_value") if "bits_per_value" in call_meta else call_meta.get("bitsPerValue")
+            bpv: int | None = (None if has_tpl else 16) if raw_bpv is None else enc["bits_per_value"]
+        else:
+            bpv = default_bpv
+
+        if "decimal_scale_factor" in call_meta or "decimalScaleFactor" in call_meta:
+            raw_dec = (
+                call_meta.get("decimal_scale_factor")
+                if "decimal_scale_factor" in call_meta
+                else call_meta.get("decimalScaleFactor")
+            )
+            dec_scale: int | None = (None if has_tpl else 0) if raw_dec is None else enc["decimal_scale_factor"]
+        else:
+            dec_scale = default_dec
 
         precision = enc["precision"] if "precision" in call_meta else self._precision
+        ed_explicit = ("edition" in call_meta) or self._edition_explicit
         edition = enc["edition"] if "edition" in call_meta else self._edition
         if edition not in (1, 2):
             raise ValueError(f"unsupported GRIB edition {edition!r}, expected 1 or 2")
@@ -2131,7 +2171,7 @@ class GribWriter:
                     decimal_scale_factor=dec_scale,
                     precision=precision,
                     definitions_path=defs_list,
-                    edition=(edition if ("edition" in call_meta or self._edition_explicit) else None),
+                    edition=(edition if ed_explicit else None),
                     template_path=call_tpl_path,
                     sub_indices=([enc["sub_index"]] if sub_idx_explicit else None),
                     key_overrides=ko,
@@ -2145,6 +2185,9 @@ class GribWriter:
         else:
             sub_idx_arg = None
 
+        uses_tpl_file = (call_tpl_bytes is None) and (self._template_path is not None)
+        eff_ed_arg = edition if (ed_explicit or not uses_tpl_file) else None
+
         return int(
             self._rs.write_one(
                 arr,
@@ -2155,11 +2198,99 @@ class GribWriter:
                 precision=precision,
                 template=call_tpl_bytes,
                 definitions_path=defs_list,
-                edition=edition,
+                edition=eff_ed_arg,
                 sub_index=sub_idx_arg,
                 key_overrides=ko,
             )
         )
+
+    def _prepare_batch_rows(
+        self,
+        metas_seq: Sequence[Mapping[str, Any] | None],
+        si_list: Sequence[int | None],
+        batch_gk: dict[str, Any],
+        *,
+        eff_packing: str | None,
+        eff_bpv: int | None,
+        eff_dec: int | None,
+        eff_prec: int,
+        eff_edition: int,
+        ed_explicit: bool,
+        has_tpl: bool,
+        bundle_submessages: bool,
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for idx, m_in in enumerate(metas_seq):
+            row_meta = dict(batch_gk)
+            if m_in is not None:
+                row_meta.update(m_in)
+            clean_row, row_enc = _encode_kwargs_from_meta(row_meta)
+            row_has_tpl = (row_enc["template"] is not None) or has_tpl
+
+            if m_in is not None and ("packing" in m_in or "packingType" in m_in):
+                raw_p = m_in.get("packing") if "packing" in m_in else m_in.get("packingType")
+                row_pack: str | None = (
+                    (None if row_has_tpl else "simple") if raw_p is None else row_enc["packing"]
+                )
+            else:
+                row_pack = eff_packing
+
+            if m_in is not None and ("bits_per_value" in m_in or "bitsPerValue" in m_in):
+                raw_bpv = (
+                    m_in.get("bits_per_value")
+                    if "bits_per_value" in m_in
+                    else m_in.get("bitsPerValue")
+                )
+                row_bpv: int | None = (
+                    (None if row_has_tpl else 16) if raw_bpv is None else row_enc["bits_per_value"]
+                )
+            else:
+                row_bpv = eff_bpv
+
+            if m_in is not None and ("decimal_scale_factor" in m_in or "decimalScaleFactor" in m_in):
+                raw_dec = (
+                    m_in.get("decimal_scale_factor")
+                    if "decimal_scale_factor" in m_in
+                    else m_in.get("decimalScaleFactor")
+                )
+                row_dec: int | None = (
+                    (None if row_has_tpl else 0)
+                    if raw_dec is None
+                    else row_enc["decimal_scale_factor"]
+                )
+            else:
+                row_dec = eff_dec
+
+            row_prec = row_enc["precision"] if (m_in is not None and "precision" in m_in) else eff_prec
+            row_ed_exp = (m_in is not None and "edition" in m_in) or ed_explicit
+            row_ed = row_enc["edition"] if (m_in is not None and "edition" in m_in) else eff_edition
+            if row_ed not in (1, 2):
+                raise ValueError(f"unsupported GRIB edition {row_ed!r}, expected 1 or 2")
+            if row_ed == 1 and bundle_submessages:
+                raise ValueError("bundle_submessages=True is only supported for GRIB edition 2")
+
+            row_si = row_enc["sub_index"] if (m_in is not None and "sub_index" in m_in) else si_list[idx]
+            row_defs = (
+                row_enc["definitions_path"]
+                if (m_in is not None and "definitions_path" in m_in)
+                else self._definitions_path
+            )
+            rows.append(
+                {
+                    "meta": clean_row,
+                    "packing": row_pack,
+                    "bpv": row_bpv,
+                    "dec": row_dec,
+                    "precision": row_prec,
+                    "edition": row_ed,
+                    "edition_explicit": row_ed_exp,
+                    "template": row_enc["template"],
+                    "sub_index": row_si,
+                    "key_overrides": row_enc["key_overrides"],
+                    "definitions_path": row_defs,
+                }
+            )
+        return rows
 
     def write_batch(
         self,
@@ -2186,114 +2317,93 @@ class GribWriter:
             or self._template_bytes is not None
             or self._template_path is not None
         )
+        default_pack, default_bpv, default_dec = self._default_call_controls(has_tpl)
 
-        eff_packing = self._packing if packing is _UNSET else (None if packing is None and has_tpl else (str(packing) if packing is not None else "simple"))
-        eff_bpv = self._bits_per_value if bits_per_value is _UNSET else (None if bits_per_value is None and has_tpl else (int(bits_per_value) if bits_per_value is not None else 16))
+        batch_gk = dict(self._grib_keys)
+        if grib_keys:
+            batch_gk.update({k: _normalize_value(v) for k, v in grib_keys.items() if v is not None})
+        gk_clean, gk_enc = _encode_kwargs_from_meta(batch_gk)
+        gk_pack = gk_enc["packing"] if ("packing" in batch_gk or "packingType" in batch_gk) else None
+        gk_bpv = (
+            gk_enc["bits_per_value"]
+            if ("bits_per_value" in batch_gk or "bitsPerValue" in batch_gk)
+            else None
+        )
+        gk_dec = (
+            gk_enc["decimal_scale_factor"]
+            if ("decimal_scale_factor" in batch_gk or "decimalScaleFactor" in batch_gk)
+            else None
+        )
+        gk_prec = gk_enc["precision"] if "precision" in batch_gk else None
+        gk_ed = gk_enc["edition"] if "edition" in batch_gk else None
+
+        if packing is _UNSET:
+            eff_packing = gk_pack if gk_pack is not None else default_pack
+        elif packing is None:
+            eff_packing = None if has_tpl else "simple"
+        else:
+            eff_packing = str(packing)
+
+        if bits_per_value is _UNSET:
+            eff_bpv = gk_bpv if gk_bpv is not None else default_bpv
+        elif bits_per_value is None:
+            eff_bpv = None if has_tpl else 16
+        else:
+            eff_bpv = int(bits_per_value)
+
         if eff_bpv is not None and not (0 <= eff_bpv <= 64):
             raise ValueError(f"bits_per_value={eff_bpv} must be in 0..=64")
-        eff_dec = self._decimal_scale_factor if decimal_scale_factor is _UNSET else (None if decimal_scale_factor is None and has_tpl else (int(decimal_scale_factor) if decimal_scale_factor is not None else 0))
-        eff_prec = self._precision if precision is _UNSET else int(precision)
-        eff_edition = self._edition if edition is _UNSET else int(edition)
+
+        if decimal_scale_factor is _UNSET:
+            eff_dec = gk_dec if gk_dec is not None else default_dec
+        elif decimal_scale_factor is None:
+            eff_dec = None if has_tpl else 0
+        else:
+            eff_dec = int(decimal_scale_factor)
+
+        eff_prec = gk_prec if (precision is _UNSET and gk_prec is not None) else (self._precision if precision is _UNSET else int(precision))
+        ed_explicit = (edition is not _UNSET) or (gk_ed is not None) or self._edition_explicit
+        eff_edition = gk_ed if (edition is _UNSET and gk_ed is not None) else (self._edition if edition is _UNSET else int(edition))
         if eff_edition not in (1, 2):
             raise ValueError(f"unsupported GRIB edition {eff_edition!r}, expected 1 or 2")
         if eff_edition == 1 and bundle_submessages:
             raise ValueError("bundle_submessages=True is only supported for GRIB edition 2")
-        eff_ko = self._merge_key_overrides(key_overrides)
-        batch_gk = dict(self._grib_keys)
-        if grib_keys:
-            batch_gk.update({k: _normalize_value(v) for k, v in grib_keys.items() if v is not None})
 
-        # Fast path: single contiguous ndarray with batch axis 0
-        if isinstance(values_batch, np.ndarray) and values_batch.ndim >= 2:
-            n_fields = int(values_batch.shape[0])
-            if metas is not None and len(metas) != n_fields:
+        eff_ko = self._merge_key_overrides(gk_enc["key_overrides"])
+        eff_ko = self._merge_override_dicts(eff_ko, key_overrides)
+        uses_tpl_file = (call_tpl_path is not None) or (
+            call_tpl_bytes is None and template is None and self._template_path is not None
+        )
+
+        is_ndarray_batch = isinstance(values_batch, np.ndarray) and values_batch.ndim >= 2
+        if is_ndarray_batch:
+            n_items = int(values_batch.shape[0])
+            if metas is not None and len(metas) != n_items:
                 raise ValueError(
-                    f"values_batch length ({n_fields}) != metas length ({len(metas)})"
+                    f"values_batch length ({n_items}) != metas length ({len(metas)})"
                 )
-            if n_fields == 0:
-                return 0
-            arr = _contiguous_float_array(values_batch, bits_per_value=eff_bpv)
-            spatial_shape = values_batch.shape[1:]
-            arr_2d = arr.reshape(n_fields, -1)
-            metas_list: list[dict[str, Any]] = []
-            for i in range(n_fields):
-                m = dict(batch_gk)
-                if metas is not None:
-                    m_in = metas[i]
-                    if m_in is not None:
-                        m.update({k: _normalize_value(v) for k, v in m_in.items() if v is not None})
-                if not has_tpl and len(spatial_shape) == 2:
-                    dummy = np.empty((0,), dtype=arr.dtype)
-                    _ = dummy
-                    grid_type = m.get("gridType", "regular_ll")
-                    if (
-                        "Nx" not in m
-                        and "Ni" not in m
-                        and "Ny" not in m
-                        and "Nj" not in m
-                        and grid_type not in ("reduced_gg", "azimuth_range", "cross_section", "Hovmoller", "hovmoller")
-                    ):
-                        m["Ny"], m["Nx"] = int(spatial_shape[0]), int(spatial_shape[1])
-                metas_list.append(m)
-
-            if sub_index is None:
-                sub_indices = None if (self._sub_index == 0 and (self._template_path or call_tpl_path)) else [self._sub_index] * n_fields
-            elif isinstance(sub_index, int):
-                sub_indices = [sub_index] * n_fields
-            else:
-                sub_indices = [int(s) for s in sub_index]
-
-            step = self._wavefront_batch_size(
-                n_messages=n_fields,
-                points_per_message=int(arr_2d.shape[1]),
-                bits_per_value=eff_bpv,
-                itemsize=int(arr_2d.dtype.itemsize),
-                wavefront_bytes=wavefront_bytes,
-                bundle_submessages=bundle_submessages,
+            metas_seq: list[Mapping[str, Any] | None] = (
+                list(metas) if metas is not None else [None] * n_items
             )
-            eff_ed_arg = (
-                eff_edition
-                if (edition is not _UNSET or self._edition_explicit or not (self._template_path or call_tpl_path))
-                else None
-            )
-            total_written = 0
-            for w_start in range(0, n_fields, step):
-                w_end = min(n_fields, w_start + step)
-                total_written += int(
-                    self._rs.write_batch_contiguous(
-                        arr_2d[w_start:w_end],
-                        metas_list[w_start:w_end],
-                        packing=eff_packing,
-                        bits_per_value=eff_bpv,
-                        decimal_scale_factor=eff_dec,
-                        precision=eff_prec,
-                        definitions_path=self._definitions_path,
-                        edition=eff_ed_arg,
-                        template_bytes=call_tpl_bytes,
-                        template_path=call_tpl_path,
-                        sub_indices=(sub_indices[w_start:w_end] if sub_indices is not None else None),
-                        key_overrides=eff_ko,
-                        bundle_submessages=bundle_submessages,
-                    )
-                )
-            return total_written
-
-        vals_seq = list(values_batch)
-        n_items = len(vals_seq)
-        if metas is None:
-            metas_seq: list[Mapping[str, Any] | None] = [None] * n_items
         else:
-            metas_seq = list(metas)
-            if len(metas_seq) != n_items:
-                raise ValueError(
-                    f"values_batch length ({n_items}) != metas length ({len(metas_seq)})"
-                )
+            vals_seq = list(values_batch)
+            n_items = len(vals_seq)
+            if metas is None:
+                metas_seq = [None] * n_items
+            else:
+                metas_seq = list(metas)
+                if len(metas_seq) != n_items:
+                    raise ValueError(
+                        f"values_batch length ({n_items}) != metas length ({len(metas_seq)})"
+                    )
         if n_items == 0:
             return 0
 
         if sub_index is None:
             si_list: list[int | None] = [
-                None if (self._sub_index == 0 and self._template_path is not None) else self._sub_index
+                None
+                if (self._sub_index == 0 and (self._template_path is not None or call_tpl_path is not None))
+                else self._sub_index
             ] * n_items
         elif isinstance(sub_index, int):
             si_list = [sub_index] * n_items
@@ -2302,86 +2412,130 @@ class GribWriter:
             if len(si_list) != n_items:
                 raise ValueError(f"sub_index length ({len(si_list)}) != values_batch length ({n_items})")
 
-        if call_tpl_path is not None:
-            # All items share call_tpl_path; if same point count, stack once into contiguous 2D array
-            arrays = [_contiguous_float_array(np.asarray(v), bits_per_value=eff_bpv) for v in vals_seq]
-            sizes = {a.size for a in arrays}
-            if len(sizes) == 1:
-                arr_2d = np.ascontiguousarray(np.stack([a.ravel() for a in arrays], axis=0))
-                metas_list = []
-                for m_in in metas_seq:
-                    m = dict(batch_gk)
-                    if m_in is not None:
-                        m.update({k: _normalize_value(v) for k, v in m_in.items() if v is not None})
-                    metas_list.append(m)
-                sub_idx_list = (
-                    [s for s in si_list if s is not None]
-                    if all(s is not None for s in si_list)
-                    else None
-                )
-                step = self._wavefront_batch_size(
-                    n_messages=n_items,
-                    points_per_message=int(arr_2d.shape[1]),
-                    bits_per_value=eff_bpv,
-                    itemsize=int(arr_2d.dtype.itemsize),
-                    wavefront_bytes=wavefront_bytes,
-                    bundle_submessages=bundle_submessages,
-                )
-                eff_ed_arg = eff_edition if (edition is not _UNSET or self._edition_explicit) else None
-                total_written = 0
-                for w_start in range(0, n_items, step):
-                    w_end = min(n_items, w_start + step)
-                    total_written += int(
-                        self._rs.write_batch_contiguous(
-                            arr_2d[w_start:w_end],
-                            metas_list[w_start:w_end],
-                            packing=eff_packing,
-                            bits_per_value=eff_bpv,
-                            decimal_scale_factor=eff_dec,
-                            precision=eff_prec,
-                            definitions_path=self._definitions_path,
-                            edition=eff_ed_arg,
-                            template_path=call_tpl_path,
-                            sub_indices=(sub_idx_list[w_start:w_end] if sub_idx_list is not None else None),
-                            key_overrides=eff_ko,
-                            bundle_submessages=bundle_submessages,
-                        )
-                    )
-                return total_written
+        rows = self._prepare_batch_rows(
+            metas_seq,
+            si_list,
+            gk_clean,
+            eff_packing=eff_packing,
+            eff_bpv=eff_bpv,
+            eff_dec=eff_dec,
+            eff_prec=eff_prec,
+            eff_edition=eff_edition,
+            ed_explicit=ed_explicit,
+            has_tpl=has_tpl,
+            bundle_submessages=bundle_submessages,
+        )
 
-        batch_tuples = []
-        for idx, (v_raw, m_in) in enumerate(zip(vals_seq, metas_seq)):
-            row_meta = dict(batch_gk)
-            if m_in is not None:
-                row_meta.update(m_in)
-            clean_row, row_enc = _encode_kwargs_from_meta(row_meta)
-            row_bpv = row_enc["bits_per_value"] if (m_in is not None and ("bits_per_value" in m_in or "bitsPerValue" in m_in)) else eff_bpv
-            row_pack = row_enc["packing"] if (m_in is not None and ("packing" in m_in or "packingType" in m_in)) else eff_packing
-            row_dec = row_enc["decimal_scale_factor"] if (m_in is not None and ("decimal_scale_factor" in m_in or "decimalScaleFactor" in m_in)) else eff_dec
-            row_prec = row_enc["precision"] if (m_in is not None and "precision" in m_in) else eff_prec
-            row_tmpl = row_enc["template"] if row_enc["template"] is not None else call_tpl_bytes
-            row_si = row_enc["sub_index"] if (m_in is not None and "sub_index" in m_in) else si_list[idx]
-            arr = _contiguous_float_array(np.asarray(v_raw), bits_per_value=row_bpv)
-            if row_tmpl is None and self._template_bytes is None and self._template_path is None:
-                _infer_array_grid_meta(arr, clean_row)
-            batch_tuples.append(
-                (
-                    arr,
-                    clean_row,
-                    row_pack,
-                    row_bpv,
-                    row_dec,
-                    row_prec,
-                    row_tmpl,
-                    row_si,
-                    row_enc["key_overrides"],
-                )
+        first = rows[0]
+        is_homogeneous = all(
+            r["template"] is None
+            and r["definitions_path"] == self._definitions_path
+            and r["packing"] == first["packing"]
+            and r["bpv"] == first["bpv"]
+            and r["dec"] == first["dec"]
+            and r["precision"] == first["precision"]
+            and r["edition"] == first["edition"]
+            and r["edition_explicit"] == first["edition_explicit"]
+            and r["key_overrides"] == first["key_overrides"]
+            for r in rows
+        )
+
+        # Contiguous fast path for 2D+ ndarray or equal-size per-call template_path
+        can_use_contiguous = False
+        arr_2d: np.ndarray | None = None
+        if is_homogeneous:
+            common_bpv = first["bpv"]
+            if is_ndarray_batch:
+                can_use_contiguous = True
+                arr = _contiguous_float_array(values_batch, bits_per_value=common_bpv)
+                spatial_shape = values_batch.shape[1:]
+                arr_2d = arr.reshape(n_items, -1)
+                if not has_tpl and len(spatial_shape) == 2:
+                    for r in rows:
+                        m = r["meta"]
+                        grid_type = m.get("gridType", "regular_ll")
+                        if (
+                            "Nx" not in m
+                            and "Ni" not in m
+                            and "Ny" not in m
+                            and "Nj" not in m
+                            and grid_type
+                            not in ("reduced_gg", "azimuth_range", "cross_section", "Hovmoller", "hovmoller")
+                        ):
+                            m["Ny"], m["Nx"] = int(spatial_shape[0]), int(spatial_shape[1])
+            elif call_tpl_path is not None:
+                arrays = [_contiguous_float_array(np.asarray(v), bits_per_value=common_bpv) for v in vals_seq]
+                if len({a.size for a in arrays}) == 1:
+                    can_use_contiguous = True
+                    arr_2d = np.ascontiguousarray(np.stack([a.ravel() for a in arrays], axis=0))
+
+        if can_use_contiguous and arr_2d is not None:
+            common_ko = self._merge_override_dicts(eff_ko, first["key_overrides"])
+            sub_idx_list = (
+                [int(r["sub_index"]) for r in rows]
+                if all(r["sub_index"] is not None for r in rows)
+                else None
             )
+            step = self._wavefront_batch_size(
+                n_messages=n_items,
+                points_per_message=int(arr_2d.shape[1]),
+                bits_per_value=first["bpv"],
+                itemsize=int(arr_2d.dtype.itemsize),
+                wavefront_bytes=wavefront_bytes,
+                bundle_submessages=bundle_submessages,
+            )
+            eff_ed_arg = (
+                first["edition"] if (first["edition_explicit"] or not uses_tpl_file) else None
+            )
+            metas_list = [r["meta"] for r in rows]
+            total_written = 0
+            for w_start in range(0, n_items, step):
+                w_end = min(n_items, w_start + step)
+                total_written += int(
+                    self._rs.write_batch_contiguous(
+                        arr_2d[w_start:w_end],
+                        metas_list[w_start:w_end],
+                        packing=first["packing"],
+                        bits_per_value=first["bpv"],
+                        decimal_scale_factor=first["dec"],
+                        precision=first["precision"],
+                        definitions_path=self._definitions_path,
+                        edition=eff_ed_arg,
+                        template_bytes=call_tpl_bytes,
+                        template_path=call_tpl_path,
+                        sub_indices=(sub_idx_list[w_start:w_end] if sub_idx_list is not None else None),
+                        key_overrides=common_ko,
+                        bundle_submessages=bundle_submessages,
+                    )
+                )
+            return total_written
 
-        max_pts = max((int(t[0].size) for t in batch_tuples), default=0)
-        max_isz = max((int(t[0].dtype.itemsize) for t in batch_tuples), default=4)
+        src_vals = values_batch if is_ndarray_batch else vals_seq
+        batch_items: list[tuple[tuple[Any, ...], int | None, list[str] | None]] = []
+        for v_raw, r in zip(src_vals, rows):
+            row_tmpl = r["template"] if r["template"] is not None else call_tpl_bytes
+            arr = _contiguous_float_array(np.asarray(v_raw), bits_per_value=r["bpv"])
+            if row_tmpl is None and self._template_bytes is None and self._template_path is None and call_tpl_path is None:
+                _infer_array_grid_meta(arr, r["meta"])
+            row_uses_tpl_file = (row_tmpl is None) and uses_tpl_file
+            row_ed_arg = r["edition"] if (r["edition_explicit"] or not row_uses_tpl_file) else None
+            tup = (
+                arr,
+                r["meta"],
+                r["packing"],
+                r["bpv"],
+                r["dec"],
+                r["precision"],
+                row_tmpl,
+                r["sub_index"],
+                r["key_overrides"],
+            )
+            batch_items.append((tup, row_ed_arg, r["definitions_path"]))
+
+        max_pts = max((int(t[0][0].size) for t in batch_items), default=0)
+        max_isz = max((int(t[0][0].dtype.itemsize) for t in batch_items), default=4)
         step = self._wavefront_batch_size(
-            n_messages=len(batch_tuples),
+            n_messages=len(batch_items),
             points_per_message=max_pts,
             bits_per_value=eff_bpv,
             itemsize=max_isz,
@@ -2389,18 +2543,27 @@ class GribWriter:
             bundle_submessages=bundle_submessages,
         )
         total_written = 0
-        for w_start in range(0, len(batch_tuples), step):
-            w_end = min(len(batch_tuples), w_start + step)
-            total_written += int(
-                self._rs.write_batch(
-                    batch_tuples[w_start:w_end],
-                    definitions_path=self._definitions_path,
-                    edition=eff_edition,
-                    key_overrides=eff_ko,
-                    bundle_submessages=bundle_submessages,
-                    template_path=call_tpl_path,
+        idx = 0
+        while idx < len(batch_items):
+            cur_ed = batch_items[idx][1]
+            cur_defs = batch_items[idx][2]
+            end = idx + 1
+            while end < len(batch_items) and batch_items[end][1] == cur_ed and batch_items[end][2] == cur_defs:
+                end += 1
+            group_tuples = [item[0] for item in batch_items[idx:end]]
+            for w_start in range(0, len(group_tuples), step):
+                w_end = min(len(group_tuples), w_start + step)
+                total_written += int(
+                    self._rs.write_batch(
+                        group_tuples[w_start:w_end],
+                        definitions_path=cur_defs,
+                        edition=cur_ed,
+                        key_overrides=eff_ko,
+                        bundle_submessages=bundle_submessages,
+                        template_path=call_tpl_path,
+                    )
                 )
-            )
+            idx = end
         return total_written
 
     def write_array(
@@ -2447,15 +2610,16 @@ class GribWriter:
         gk_prec = eff_gk.pop("precision", None)
         gk_ed = eff_gk.pop("edition", None)
 
+        default_pack, default_bpv, default_dec = self._default_call_controls(has_tpl)
         if packing is _UNSET:
-            eff_packing = str(gk_pack) if gk_pack is not None else self._packing
+            eff_packing = str(gk_pack) if gk_pack is not None else default_pack
         elif packing is None:
             eff_packing = None if has_tpl else "simple"
         else:
             eff_packing = str(packing)
 
         if bits_per_value is _UNSET:
-            eff_bpv = int(gk_bpv) if gk_bpv is not None else self._bits_per_value
+            eff_bpv = int(gk_bpv) if gk_bpv is not None else default_bpv
         elif bits_per_value is None:
             eff_bpv = None if has_tpl else 16
         else:
@@ -2465,7 +2629,7 @@ class GribWriter:
             raise ValueError(f"bits_per_value={eff_bpv} must be in 0..=64")
 
         if decimal_scale_factor is _UNSET:
-            eff_dec = int(gk_dec) if gk_dec is not None else self._decimal_scale_factor
+            eff_dec = int(gk_dec) if gk_dec is not None else default_dec
         elif decimal_scale_factor is None:
             eff_dec = None if has_tpl else 0
         else:
