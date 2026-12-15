@@ -20,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - **Upgraded `hayro-jpeg2000` to `0.6.0` (#82)**: adapted `DecodeSettings` via a shared `hayro_decode_settings` helper in `rust/gribx-core/src/decode/codecs.rs`.
 - **Repository engineering guardrails (#179)**: added `AGENTS.md` codifying zero-clone reuse, dynamic planner invariants, and `--release` A/B benchmark gates.
+- **Version-free launch promo video & demo GIF**: refreshed `docs/assets/gribx-promo.mp4` and `docs/assets/gribx-demo.gif` to a version-free evergreen cut reflecting the dynamic resource planner and 15 pure-Rust CLI subcommands.
 
 ## [0.6.3] - 2026-12-14
 

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>gribx v0.5.0 — Promo Film Canvas</title>
+  <title>gribx — Promo Film Canvas</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Geist+Mono:wght@400..700&display=swap" rel="stylesheet" />
@@ -396,7 +396,7 @@
 
       // Bar 1 DROP (1.875s): Giant GRIBX typographic reveal
       if (t >= BAR - 0.03) {
-        drawEyebrow(ctx, 'GRIBX ENGINE', 'PURE RUST · GRIB1 & GRIB2 · V0.5.0', true);
+        drawEyebrow(ctx, 'GRIBX ENGINE', 'PURE RUST · GRIB1 & GRIB2', true);
         const slam = outExpo(mapRange(t, BAR, BAR + 0.30));
         const sc = lerp(1.16, 1.0, slam) + beatPulse * 0.014;
         ctx.save();
@@ -1251,8 +1251,8 @@
       const cards = [
         ['STREAM & ARCHIVES', 'GRIBWRITER & ARCHIVE I/O', 'STREAMING WRITE_BATCH · MULTI-MSG TEMPLATE CLONE', 'TRANSPARENT .ZIP · .TAR · .GRIB.GZ · .GRIB.ZST'],
         ['CATALOG & CF-1.8 CRS', 'GRIBCATALOG & GRID_MAPPING', 'OPT-IN SQLITE DIRECTORY INDEX · SQL PUSHDOWN', 'CF-1.8 CRS + WKT2 · POLYTOPE · FIELDLIST · ARROW'],
-        ['VALIDATE & JUMP', 'CHECK_GRIB · MARS · GRIBJUMP', 'STRICT SEC 7 DECODE · DATE=.../TO/.../BY/... · LEVELIST', 'BYTERANGESOURCE · BITMAP JUMP · JUMPINFO / JUMPSTATS'],
-        ['ZERO-SUBPROCESS CLI', '14 PURE-RUST CLI SUBCOMMANDS', 'CATALOG · NEAREST · COUNT · SET · GET-DATA · STATS', 'TO-NETCDF · VALIDATE · FILTER · REPACK · COMPARE · LS'],
+        ['PLANNER & GRIBJUMP', 'RESOURCE PLANNER · GRIBJUMP', 'OS/CGROUP/HPC BUDGETS · WAVEFRONT MADV_DONTNEED', 'BYTERANGESOURCE · MARS SYNTAX · CHECK_GRIB'],
+        ['ZERO-SUBPROCESS CLI', '15 PURE-RUST CLI SUBCOMMANDS', 'INFO · CATALOG · NEAREST · COUNT · SET · GET-DATA', 'STATS · TO-NETCDF · VALIDATE · FILTER · REPACK · LS'],
       ];
       const [eyebrow, headline, sub1, sub2] = cards[beatIdx];
       const dark = beatIdx % 2 === 0;
@@ -1354,7 +1354,7 @@
 
         ctx.font = `600 20px ${MONO_FONT}`;
         ctx.fillStyle = PAL.ash;
-        ctx.fillText('github.com/skyborn-org/gribx  ·  v0.5.0', W / 2, 766);
+        ctx.fillText('github.com/skyborn-org/gribx  ·  APACHE-2.0', W / 2, 766);
         ctx.restore();
       }
 
