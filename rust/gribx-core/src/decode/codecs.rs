@@ -157,6 +157,17 @@ impl<'a> Iterator for SubBytePngIter<'a> {
     }
 }
 
+/// Build shared `hayro-jpeg2000` decode settings without palette resolution or cancellation.
+#[inline]
+fn hayro_decode_settings(strict: bool) -> DecodeSettings {
+    DecodeSettings {
+        resolve_palette_indices: false,
+        strict,
+        target_resolution: None,
+        cancel: None,
+    }
+}
+
 /// Decode GRIB2 Template `5.40` (JPEG2000 Code Stream Format) via `hayro-jpeg2000`
 /// for `<= 19`-bit codestreams and pure-Rust `crate::j2k` for `20..=32`-bit precision.
 pub fn decode_grib2_jpeg2000(
@@ -213,11 +224,7 @@ pub fn decode_grib2_jpeg2000(
     let d = codes_pow10(-dec_scale as i64);
 
     if bpv < 20 {
-        let settings = DecodeSettings {
-            resolve_palette_indices: false,
-            strict: false,
-            target_resolution: None,
-        };
+        let settings = hayro_decode_settings(false);
         let image = Image::new(payload, &settings).map_err(|e| DecodeError::InvalidData {
             msg: format!("JPEG2000 header parse error: {e:?}"),
         })?;
@@ -627,11 +634,7 @@ mod tests {
 
             // Cross-decode via hayro-jpeg2000 for bpv <= 24.
             if bpv < 20 {
-                let settings = DecodeSettings {
-                    resolve_palette_indices: false,
-                    strict: true,
-                    target_resolution: None,
-                };
+                let settings = hayro_decode_settings(true);
                 let image = Image::new(&j2k, &settings).unwrap();
                 let mut ctx = DecoderContext::default();
                 let hayro_dec = image.decode(&mut ctx).unwrap();
@@ -822,11 +825,7 @@ mod tests {
         let min_v = field.iter().copied().fold(f64::INFINITY, f64::min);
         let max_v = field.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let ref_val = (min_v as f32) as f64;
-        let settings = DecodeSettings {
-            resolve_palette_indices: false,
-            strict: false,
-            target_resolution: None,
-        };
+        let settings = hayro_decode_settings(false);
         for &ratio in &[10u8, 20] {
             for &bpv in &[20u8, 23, 24] {
                 let span = max_v - ref_val;
