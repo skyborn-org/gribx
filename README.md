@@ -39,7 +39,7 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-demo.gif" alt="gribx v0.6.3 overview — pure-Rust GRIB1/GRIB2 decoder and writer" width="100%" />
+  <img src="https://raw.githubusercontent.com/skyborn-org/gribx/main/docs/assets/gribx-demo.gif" alt="gribx v0.7.0 overview — pure-Rust GRIB1/GRIB2 decoder and writer" width="100%" />
 </p>
 <p align="center">
   <sub><i>26.25 s launch film showcase — <a href="https://github.com/skyborn-org/gribx/blob/main/docs/assets/gribx-promo.mp4">watch 1080p60 MP4 with soundtrack</a></i></sub>

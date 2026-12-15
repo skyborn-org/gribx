@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-15
+
+### Fixed
+- **Decoders, codecs & encoders (#85–#163 across #165, #166, #172, #174)**: fixed CCSDS `DATA_PREPROCESS=0`, JPEG2000 bounds/midpoint & `20–24`-bit routing to pure-Rust `j2k`, GRIB1 `spectral_complex`, Template `5.3` `63–64`-bit SPD, Template `5.200` RLE, second-order/complex/matrix/`JumpInfo`/PCRD budget edge cases, scaling bounds, PDT `4.8`/`4.11` templates, and streaming writer wavefront handling.
+- **Grids, projections, CF CRS & spatial extraction (#85–#163 across #169, #170, #171)**: fixed rotated/stretched grids, GRIB1 grids, triangular/Miller/Transverse Mercator projections, CF CRS attributes, SpaceView aspect/CRS, Polytope longitude wrapping & projected scan order, polar-cap boundary probes, pre-1970 epochs, NaN/filter parity, pole-row `SelfValues`, and spherical-cap/HEALPix bounds.
+- **Headers, PDTs, local Section 2, registry & time math (#85–#163 across #167, #173)**: fixed GRIB1/GRIB2 header scanning, PDT layouts, Section 4 PDT mutations, local Section 2 parsing, validation & concept parity, O(1) time math, and switch lowering.
+- **xarray, catalog, remote, planner, filter & CLI (#85–#163 across #164, #168, #175, #176)**: fixed `extra_coords`, filtered pickle/`FieldList`, `jPointsAreConsecutive`, `open_mfdataset`, scoped resource budget propagation, HPC CPU/lease/wavefront planning, multi-field/2D remote slicing, SQL compilation, CLI multi-field `set`, and filter/MARS/GRIB1/compare/info/fallback edge cases.
+
+### Performance
+- **Zero-unsafe decode, encode & planner acceleration (#177–#180)**: added `FastBitReader`, slice-iterated `ComplexI64Sink`, and fused `ComplexSpdScaledSink` for Complex `5.2`/`5.3` & unaligned Simple `5.0`, fused CCSDS `5.42` unpacking, batched bit writers, vectorizable scan, CCSDS convexity, peeled J2K DWT, cached OS/cgroup topology in `planner.rs` (~7x–8x faster `probe_system_memory`/`plan_io_budget`), and unified decode/encode dynamic wavefront scheduling (`1.3x–3.0x` faster on ERA5 `721x1440` Complex/CCSDS/Simple-12 encode & decode with bit-exact parity and `0` CPD clones).
+
+### Changed
+- **Upgraded `hayro-jpeg2000` to `0.6.0` (#82)**: adapted `DecodeSettings` via a shared `hayro_decode_settings` helper in `rust/gribx-core/src/decode/codecs.rs`.
+- **Repository engineering guardrails (#179)**: added `AGENTS.md` codifying zero-clone reuse, dynamic planner invariants, and `--release` A/B benchmark gates.
+
 ## [0.6.3] - 2026-12-14
 
 ### Changed
@@ -176,7 +191,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - Initial pure-Rust GRIB1/GRIB2 decoder, compiled embedded ecCodes 2.50.0 registry, GRIB2 encoder (`to_grib`), `xarray` backend, and cross-platform wheels.
 
-[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/skyborn-org/gribx/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/skyborn-org/gribx/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/skyborn-org/gribx/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/skyborn-org/gribx/compare/v0.6.0...v0.6.1
