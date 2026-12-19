@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-19
+
+### Fixed
+- **UTF-8 multi-byte escape char-boundary panics (#184, #186)**: fixed `rust/gribx-core/src/filter.rs` (`tokenize`) and sibling `rust/gribx-defc/src/parser.rs` (`Cursor::parse_quoted`) to decode full UTF-8 scalars via `.chars().next()` and advance by `len_utf8()` after `\` inside quoted strings (including escaped newlines and trailing backslashes), eliminating char-boundary panics and reporting accurate Unicode scalars on unexpected characters.
+- **Untrusted codec dimensions & group-count OOM guards (#185, #186)**: validated channel/alpha count, image dimensions (`n_vals..=n_points`, capped by shared `MAX_J2K_SAMPLES`), and bit depth before calling `hayro-jpeg2000` decode in `decode_grib2_jpeg2000`; tightened `png::Limits` and validated IHDR dimensions and output buffer size before allocating in `decode_grib2_png`; and bounded `ngroups <= n_vals` (`num_groups <= expected_coded` in GRIB1) with checked descriptor byte-size arithmetic before allocating in `decode/grib2.rs`, `decode/jump.rs`, `decode/legacy_packing.rs`, and `decode/grib1.rs`.
+
+### Security
+- **Production Rust safety guardrails, property testing & fuzzing harness (#182, #183)**: added two-tier Clippy safety gates (`--all-targets` plus panic-free production `--lib --bins` checks), module-level `#![cfg_attr(not(test), deny(...))]` bounds/overflow/cast lints on `bitstream.rs`, `archive.rs`, `validate.rs`, and `j2k/`, a 10-property `proptest` invariant suite (`rust/gribx-core/tests/property_invariants.rs`, dev-dependency only with zero wheel impact), a standalone `fuzz/` crate with 5 `cargo-fuzz` targets, and CI diff guards banning newly added bare `#[allow(clippy::<safety_lint>)]` under `rust/`.
+
 ## [0.7.0] - 2026-12-15
 
 ### Fixed
@@ -192,7 +201,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - Initial pure-Rust GRIB1/GRIB2 decoder, compiled embedded ecCodes 2.50.0 registry, GRIB2 encoder (`to_grib`), `xarray` backend, and cross-platform wheels.
 
-[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/skyborn-org/gribx/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/skyborn-org/gribx/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/skyborn-org/gribx/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/skyborn-org/gribx/compare/v0.6.1...v0.6.2
