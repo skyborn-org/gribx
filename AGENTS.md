@@ -113,7 +113,9 @@ All PRs must pass `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrail
   - **Zero C library linkage**: Never link `libeccodes`, `libopenjp2`, `libaec`, or `libpng` (verified on Linux via `ldd` and macOS via `otool -L`).
   - **Zero unused crates & minimal binary size**: Release wheel size must stay `<= 3,670,016` bytes (`3.5 MiB`).
   - **Zero `unsafe` in pure-Rust codecs**: Keep `decode/` and `encode/` 100% safe Rust; `unsafe` is strictly isolated to PyO3/NumPy zero-copy buffer handoff (`rust/gribx-py/src/ffi.rs`), `memmap2` (`header.rs`), and OS FFI probes/locks (`planner.rs`).
-  - **Guardrail hygiene**: Never add `#[allow(dead_code)]`, milestone test names (`test_phase*`, `test_audit*`), issue-numbered test filenames (`test_*_<num>.py`), roadmap stage filenames, or library-branded internal Python helpers (`_np_*`, `_xr_*`).
+  - **Guardrail hygiene**: Never add `#[allow(dead_code)]`, bare `#[allow(clippy::<safety_lint>)]` (fix the site or use `#[expect(clippy::..., reason = "...")]` so stale suppressions fail CI), milestone test names (`test_phase*`, `test_audit*`), issue-numbered test filenames (`test_*_<num>.py`), roadmap stage filenames, or library-branded internal Python helpers (`_np_*`, `_xr_*`).
+  - **Module-level safety boundary lints**: `bitstream.rs`, `archive.rs`, and `validate.rs` enforce `#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects, clippy::indexing_slicing, clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap))]`; `j2k/mod.rs` enforces `#![cfg_attr(not(test), deny(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap))]`.
+  - **Property testing & fuzzing**: `rust/gribx-core/tests/property_invariants.rs` runs deterministic-free `proptest` suites (`failure_persistence: None`, scaled by `PROPTEST_CASES`: `32` in PR CI, `256` on `main`/weekly); standalone `fuzz/` (`cargo-fuzz`, excluded from workspace) exercises untrusted GRIB, GribJump, J2K, container, and filter/index parsers with bounded memory caps.
 
 ---
 
@@ -145,10 +147,11 @@ For any hot-path PR or release candidate:
 Run static checks locally with bytecode disabled and no on-disk caches; run heavy Rust/wheel/pytest suites in a clean temporary workspace or RAM disk (on macOS use `tools/with_ramdisk.sh`, then `--clean` / `--eject`):
 
 ```bash
-# 1. Rust formatting, rustdoc (-D warnings), and Clippy correctness + disallowed-methods
+# 1. Rust formatting, rustdoc (-D warnings), and two-tier Clippy safety lints
 cargo fmt --all -- --check
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude gribx-py --no-deps
-cargo clippy --workspace --all-targets --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::disallowed_methods
+cargo clippy --workspace --all-targets --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::suspicious -D clippy::disallowed_methods -D clippy::todo -D clippy::unimplemented
+cargo clippy --workspace --lib --bins --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::suspicious -D clippy::disallowed_methods -D clippy::panic -D clippy::panic_in_result_fn -D clippy::unwrap_used -D clippy::expect_used -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks -D clippy::todo -D clippy::unimplemented
 
 # 2. Python lint & strict static typing
 ruff check --no-cache
@@ -157,8 +160,8 @@ mypy --cache-dir=/dev/null src/gribx
 # 3. Architectural, lazy-import, privacy, PR-diff & CPD clone guardrails (0 clones required)
 PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --base-ref main --cpd
 
-# 4. Rust workspace tests & Python pytest (zero bytecode, no cacheprovider)
-RUSTFLAGS="-D warnings" cargo test --profile fast-test --workspace --offline
+# 4. Rust workspace tests (incl. proptest) & Python pytest (zero bytecode, no cacheprovider)
+RUSTFLAGS="-D warnings" PROPTEST_CASES=128 cargo test --profile fast-test --workspace --exclude gribx-py --offline
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider
 
 # 5. macOS RAM-disk wrapper for zero-SSD-write local Rust checks

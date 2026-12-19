@@ -249,6 +249,10 @@ impl Registry {
     /// Global singleton inflated once from the embedded `ecCodes 2.50.0` zstd asset.
     pub fn global() -> &'static Self {
         GLOBAL_REGISTRY.get_or_init(|| {
+            #[expect(
+                clippy::expect_used,
+                reason = "compile-time embedded GXRG asset validated by workspace build and tests"
+            )]
             Self::from_zstd(EMBEDDED_ZST).expect("embedded ecCodes registry must decode cleanly")
         })
     }

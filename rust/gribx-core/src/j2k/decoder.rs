@@ -59,7 +59,8 @@ impl QuantParams {
                         .ok_or_else(|| DecodeError::InvalidData {
                             msg: "QCD scalar-derived missing base entry".to_string(),
                         })?;
-                let eb = (e0 as i32 - nl as i32 + sb.decomp_level as i32).max(0) as u8;
+                let eb_i32 = (i32::from(e0) - i32::from(nl) + i32::from(sb.decomp_level)).max(0);
+                let eb = u8::try_from(eb_i32).unwrap_or(u8::MAX);
                 Ok((eb, m0))
             }
             other => Err(DecodeError::InvalidData {
@@ -638,9 +639,9 @@ pub fn decode_j2k_u32_with_expected(
     let mut out = vec![0u32; total_samples];
     let dc_shift = 1i64 << (bit_depth - 1);
     let max_sample = if bit_depth == 32 {
-        u32::MAX as i64
+        i64::from(u32::MAX)
     } else {
-        ((1u64 << bit_depth) - 1) as i64
+        i64::try_from((1u64 << bit_depth) - 1).unwrap_or(i64::MAX)
     };
 
     for ty in 0..num_tiles_y {
@@ -707,7 +708,7 @@ pub fn decode_j2k_u32_with_expected(
                         } else {
                             0
                         };
-                        let mag = (raw_mag + mid) as i64;
+                        let mag = i64::try_from(raw_mag + mid).unwrap_or(i64::MAX);
                         if sign {
                             -mag
                         } else {
@@ -725,7 +726,8 @@ pub fn decode_j2k_u32_with_expected(
                     let dst_row = dst_y * width + dst_x0;
                     let src_row = y * tw;
                     for x in 0..tw {
-                        let v = (recon[src_row + x] + dc_shift).clamp(0, max_sample) as u32;
+                        let clamped = (recon[src_row + x] + dc_shift).clamp(0, max_sample);
+                        let v = u32::try_from(clamped).unwrap_or(u32::MAX);
                         out[dst_row + x] = v;
                     }
                 }
@@ -760,8 +762,13 @@ pub fn decode_j2k_u32_with_expected(
                     let dst_row = dst_y * width + dst_x0;
                     let src_row = y * tw;
                     for x in 0..tw {
-                        let v = (recon[src_row + x].round() as i64 + dc_shift).clamp(0, max_sample)
-                            as u32;
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "lossy 9-7 float reconstruction is clamped to 0..=max_sample"
+                        )]
+                        let rounded = recon[src_row + x].round() as i64;
+                        let v = u32::try_from((rounded + dc_shift).clamp(0, max_sample))
+                            .unwrap_or(u32::MAX);
                         out[dst_row + x] = v;
                     }
                 }

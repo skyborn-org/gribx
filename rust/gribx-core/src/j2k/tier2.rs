@@ -1,7 +1,7 @@
 //! ISO/IEC 15444-1 Annex B Tier-2 tag trees, packet header bitstream
 //! (`0xFF` bit-stuffing), progression orders, and packet encoder/decoder.
 
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError};
 
 use super::dwt::{ceil_div2, resolution_bounds, Rect, SubbandGeom};
 use super::tier1::CodeblockSegment;
@@ -318,24 +318,29 @@ impl<'a> PacketBitReader<'a> {
 }
 
 #[inline]
-pub fn write_num_passes(bw: &mut PacketBitWriter, n: usize) {
+pub fn write_num_passes(bw: &mut PacketBitWriter, n: usize) -> Result<(), EncodeError> {
     match n {
         1 => bw.write_bit(0),
         2 => bw.write_bits(0b10, 2),
         3..=5 => {
             bw.write_bits(0b11, 2);
-            bw.write_bits((n - 3) as u32, 2);
+            bw.write_bits(u32::try_from(n - 3).unwrap_or(0), 2);
         }
         6..=36 => {
             bw.write_bits(0b1111, 4);
-            bw.write_bits((n - 6) as u32, 5);
+            bw.write_bits(u32::try_from(n - 6).unwrap_or(0), 5);
         }
         37..=164 => {
             bw.write_bits(0b1_1111_1111, 9);
-            bw.write_bits((n - 37) as u32, 7);
+            bw.write_bits(u32::try_from(n - 37).unwrap_or(0), 7);
         }
-        _ => panic!("invalid J2K coding pass count {n}"),
+        _ => {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!("invalid J2K coding pass count {n}"),
+            });
+        }
     }
+    Ok(())
 }
 
 #[inline]
@@ -447,7 +452,7 @@ pub fn encode_single_layer_lrcp_packets(
     subbands: &[SubbandGeom],
     cb_grid_dims: &[(usize, usize)],
     codeblocks: &[Vec<EncPacketCodeblock<'_>>],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, EncodeError> {
     let prec_sizes = vec![(15u8, 15u8); nl as usize + 1];
     let cb_sizes: Vec<(usize, usize)> = subbands
         .iter()
@@ -554,7 +559,7 @@ pub fn encode_single_layer_lrcp_packets(
                                 continue;
                             }
                             zbp_tree.encode(lx, ly, u32::MAX, &mut bw);
-                            write_num_passes(&mut bw, cb.num_passes);
+                            write_num_passes(&mut bw, cb.num_passes)?;
 
                             let lblock = 3u32;
                             let len = cb.data.len();
@@ -567,7 +572,16 @@ pub fn encode_single_layer_lrcp_packets(
                                 bw.write_bit(1);
                             }
                             bw.write_bit(0);
-                            bw.write_bits(len as u32, (min_bits + k) as u8);
+                            let len_u32 =
+                                u32::try_from(len).map_err(|_| EncodeError::InvalidParameter {
+                                    msg: "J2K codeblock segment length overflows u32".to_string(),
+                                })?;
+                            let nbits = u8::try_from(min_bits + k).map_err(|_| {
+                                EncodeError::InvalidParameter {
+                                    msg: "J2K codeblock length bit width overflows u8".to_string(),
+                                }
+                            })?;
+                            bw.write_bits(len_u32, nbits);
                             body.extend_from_slice(cb.data);
                         }
                     }
@@ -578,7 +592,7 @@ pub fn encode_single_layer_lrcp_packets(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Decoded per-codeblock accumulated segments from Tier-2 packet parsing.
@@ -820,12 +834,20 @@ pub fn decode_tile_packets(
                 let sy = (ph as u64) << shift;
                 let mut x = ((tile.x0 as u64 / sx) + 1).saturating_mul(sx);
                 while x < tile.x1 as u64 {
-                    xs.push(x as usize);
+                    if let Ok(xv) = usize::try_from(x) {
+                        xs.push(xv);
+                    } else {
+                        break;
+                    }
                     x = x.saturating_add(sx);
                 }
                 let mut y = ((tile.y0 as u64 / sy) + 1).saturating_mul(sy);
                 while y < tile.y1 as u64 {
-                    ys.push(y as usize);
+                    if let Ok(yv) = usize::try_from(y) {
+                        ys.push(yv);
+                    } else {
+                        break;
+                    }
                     y = y.saturating_add(sy);
                 }
             }
@@ -845,8 +867,8 @@ pub fn decode_tile_packets(
                         let sx = (pw as u64) << shift;
                         let sy = (ph as u64) << shift;
                         let r_bounds = resolution_bounds(tile, nl, r);
-                        let rx = ((x as u64) >> shift) as usize;
-                        let ry = ((y as u64) >> shift) as usize;
+                        let rx = usize::try_from((x as u64) >> shift).unwrap_or(usize::MAX);
+                        let ry = usize::try_from((y as u64) >> shift).unwrap_or(usize::MAX);
                         let match_x = (x == tile.x0 && (r_bounds.x0 / pw) == (rx / pw))
                             || ((x as u64) % sx == 0);
                         let match_y = (y == tile.y0 && (r_bounds.y0 / ph) == (ry / ph))
@@ -927,8 +949,12 @@ pub fn decode_tile_packets(
                         let res = psb.inc_tree.decode(lx, ly, layer as u32 + 1, &mut br)?;
                         if res.is_some() {
                             cb.included = true;
+                            let zbp_raw =
+                                psb.zbp_tree.decode(lx, ly, u32::MAX, &mut br)?.unwrap_or(0);
                             cb.zero_bitplanes =
-                                psb.zbp_tree.decode(lx, ly, u32::MAX, &mut br)?.unwrap_or(0) as u8;
+                                u8::try_from(zbp_raw).map_err(|_| DecodeError::InvalidData {
+                                    msg: format!("J2K zero bitplanes {zbp_raw} exceeds u8"),
+                                })?;
                             true
                         } else {
                             false
@@ -989,17 +1015,18 @@ pub fn decode_tile_packets(
             let slice = &data[pos..end];
             pos = end;
             let cb = &mut cb_states[p.sb_idx][p.cb_idx];
-            if p.new_seg || cb.segments.is_empty() {
-                cb.segments.push(CodeblockSegment {
-                    is_raw: p.is_raw,
-                    num_passes: p.num_passes,
-                    data: slice.to_vec(),
-                });
-            } else {
-                let last = cb.segments.last_mut().unwrap();
-                last.num_passes += p.num_passes;
-                last.data.extend_from_slice(slice);
+            if !p.new_seg {
+                if let Some(last) = cb.segments.last_mut() {
+                    last.num_passes += p.num_passes;
+                    last.data.extend_from_slice(slice);
+                    continue;
+                }
             }
+            cb.segments.push(CodeblockSegment {
+                is_raw: p.is_raw,
+                num_passes: p.num_passes,
+                data: slice.to_vec(),
+            });
         }
     }
 

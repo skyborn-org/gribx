@@ -1087,20 +1087,22 @@ fn build_grib1_filter_keys(
     meta_cache: &mut FilterMetaCache,
 ) -> FilterKeys {
     let meta = meta_cache.extract_meta(data, sub, reg, prefer_local_concepts);
-    let s1 = sub.sections[1].unwrap().slice(data);
-    let centre_code = s1[4] as i64;
-    let param_cat = s1[3];
-    let param_num = s1[8];
-    let indicator_of_type_of_level = s1[9];
-    let (top_level, bottom_level) = if is_grib1_split_level(indicator_of_type_of_level) {
-        (
-            (s1[10] != 0xff).then_some(s1[10] as i64),
-            (s1[11] != 0xff).then_some(s1[11] as i64),
-        )
+    let s1 = sub.sections[1].map(|s| s.slice(data)).unwrap_or(&[]);
+    let (centre_code, param_cat, param_num, top_level, bottom_level) = if s1.len() >= 12 {
+        let indicator_of_type_of_level = s1[9];
+        let (top, bottom) = if is_grib1_split_level(indicator_of_type_of_level) {
+            (
+                (s1[10] != 0xff).then_some(s1[10] as i64),
+                (s1[11] != 0xff).then_some(s1[11] as i64),
+            )
+        } else {
+            let lvl = u16_be(&s1[10..12]);
+            let l = (lvl != 0xffff).then_some(lvl as i64);
+            (l, l)
+        };
+        (s1[4] as i64, s1[3], s1[8], top, bottom)
     } else {
-        let lvl = u16_be(&s1[10..12]);
-        let l = (lvl != 0xffff).then_some(lvl as i64);
-        (l, l)
+        (0, 0, 0, None, None)
     };
 
     build_filter_keys(
@@ -1126,8 +1128,8 @@ fn build_grib2_filter_keys(
     meta_cache: &mut FilterMetaCache,
 ) -> FilterKeys {
     let meta = meta_cache.extract_meta(data, sub, reg, prefer_local_concepts);
-    let s1 = sub.sections[1].unwrap().slice(data);
-    let s4 = sub.sections[4].unwrap().slice(data);
+    let s1 = sub.sections[1].map(|s| s.slice(data)).unwrap_or(&[]);
+    let s4 = sub.sections[4].map(|s| s.slice(data)).unwrap_or(&[]);
     let centre_code = if s1.len() >= 7 {
         u16_be(&s1[5..7]) as i64
     } else {
@@ -1753,7 +1755,9 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         continue;
                     }
                     let s = &src[i..];
-                    let ch_char = s.chars().next().unwrap();
+                    let Some(ch_char) = s.chars().next() else {
+                        break;
+                    };
                     if ch_char == '\n' {
                         line += 1;
                         col = 1;
@@ -3061,7 +3065,9 @@ fn try_compile_if_chain(
         parsed_rows.push(pairs);
     }
 
-    let keys = expected_keys.unwrap();
+    let Some(keys) = expected_keys else {
+        return Ok(None);
+    };
     let Some(col_kinds) = resolve_switch_col_kinds(&keys, &parsed_rows) else {
         return Ok(None);
     };
@@ -3176,14 +3182,16 @@ fn try_compile_consecutive_ifs(
         let Some((keys, pairs)) = normalize_branch_tuple(cond) else {
             break;
         };
-        if let Some(ref ek) = expected_keys {
-            if ek != &keys {
-                break;
+        let ek = match expected_keys {
+            Some(ref ek) => {
+                if ek != &keys {
+                    break;
+                }
+                ek
             }
-        } else {
-            expected_keys = Some(keys);
-        }
-        if stmt_mutates_any(body, expected_keys.as_ref().unwrap()) {
+            None => expected_keys.insert(keys),
+        };
+        if stmt_mutates_any(body, ek) {
             break;
         }
         parsed_rows.push(pairs);
@@ -3194,7 +3202,9 @@ fn try_compile_consecutive_ifs(
         return Ok(None);
     }
 
-    let keys = expected_keys.unwrap();
+    let Some(keys) = expected_keys else {
+        return Ok(None);
+    };
     let Some(col_kinds) = resolve_switch_col_kinds(&keys, &parsed_rows) else {
         return Ok(None);
     };
@@ -5537,13 +5547,16 @@ impl StreamingWriterCache {
         }
 
         if self.open.len() >= MAX_OPEN_WRITERS {
-            let evict_pos = self
+            let Some((evict_pos, _)) = self
                 .open
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, slot)| slot.last_used)
-                .map(|(i, _)| i)
-                .expect("non-empty open writer cache");
+            else {
+                return Err(FilterError::InvalidConfig {
+                    msg: "open writer cache unexpectedly empty during eviction".to_string(),
+                });
+            };
             let victim = self.open.swap_remove(evict_pos);
             let err_path = self.dests[victim.dest_idx].active_path();
             let (_, raw_b, comp_b) = victim.writer.finish().map_err(|e| io_err(err_path, e))?;
@@ -6256,10 +6269,17 @@ fn encode_grib2_spectral_from_template(
     values: &[f64],
     packing: PackingSpec,
 ) -> Result<Vec<u8>, FilterError> {
-    let s1 = sub.sections[1].unwrap().slice(template);
+    let (Some(s1_span), Some(s3_span), Some(s4_span)) =
+        (sub.sections[1], sub.sections[3], sub.sections[4])
+    else {
+        return Err(FilterError::InvalidConfig {
+            msg: "GRIB2 spectral template missing required section 1/3/4".to_string(),
+        });
+    };
+    let s1 = s1_span.slice(template);
     let s2 = sub.sections[2].map(|s| s.slice(template));
-    let s3 = sub.sections[3].unwrap().slice(template);
-    let s4 = sub.sections[4].unwrap().slice(template);
+    let s3 = s3_span.slice(template);
+    let s4 = s4_span.slice(template);
     let (Some(j), Some(k), Some(m)) = (grid.j_param, grid.k_param, grid.m_param) else {
         return Err(FilterError::InvalidConfig {
             msg: "spectral packing requires J/K/M parameters in Section 3".to_string(),

@@ -849,8 +849,16 @@ fn decode_grib1_compact(
     if let Some(res) = done {
         return Ok(res);
     }
-    let bmp = bitmap.expect("partial implies Some(bmp)");
-    let (mut lsb_bmp, n_valid) = partial.expect("partial implies Some");
+    let Some(bmp) = bitmap else {
+        return Err(DecodeError::InvalidData {
+            msg: "missing bitmap after partial compact precheck".to_string(),
+        });
+    };
+    let Some((mut lsb_bmp, n_valid)) = partial else {
+        return Err(DecodeError::InvalidData {
+            msg: "missing partial bitmap state after precheck".to_string(),
+        });
+    };
 
     let mut values = CompactValues::with_len_zeroed(dtype, n_valid);
     if !sh && !complex {
@@ -1157,7 +1165,11 @@ fn decode_grib2_compact(
     if let Some(res) = done {
         return Ok(res);
     }
-    let (mut lsb_bmp, n_valid) = partial.expect("partial implies Some");
+    let Some((mut lsb_bmp, n_valid)) = partial else {
+        return Err(DecodeError::InvalidData {
+            msg: "missing partial bitmap state after precheck".to_string(),
+        });
+    };
 
     let mut values = CompactValues::with_len_zeroed(dtype, n_valid);
     let mut boustro = false;

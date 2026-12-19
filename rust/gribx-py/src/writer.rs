@@ -35,6 +35,7 @@ use crate::ffi::{detach_scoped, detach_serial};
 
 #[inline]
 unsafe fn slice_send_values<'a>(sv: &'a SendValues, offset: usize, len: usize) -> InputValues<'a> {
+    // SAFETY: Caller ensures `sv` outlives `'a`, remains immutable while GIL is detached, and `offset..offset+len` is in bounds.
     match unsafe { sv.as_input_values() } {
         InputValues::F32(s) => InputValues::F32(&s[offset..offset + len]),
         InputValues::F64(s) => InputValues::F64(&s[offset..offset + len]),
@@ -589,11 +590,15 @@ fn write_grib_from_template_file<'py>(
                         packing,
                     } = j
                     {
-                        let (tpl_slice, tpl_sub_idx, _) = tpl_file
-                            .submessage_slice(*entry_idx)
-                            .expect("validated entry_idx");
+                        let (tpl_slice, tpl_sub_idx, _) =
+                            tpl_file.submessage_slice(*entry_idx).ok_or_else(|| {
+                                PyValueError::new_err(format!(
+                                    "template submessage index {entry_idx} out of range"
+                                ))
+                            })?;
                         batch.push(EncodeJob::FromTemplateWithOptions {
                             template: tpl_slice,
+                            // SAFETY: `var_values` is pinned by Python owners held across the detached block.
                             values: unsafe {
                                 slice_send_values(&var_values[*var_idx], *offset, *len)
                             },
@@ -621,11 +626,15 @@ fn write_grib_from_template_file<'py>(
                         packing,
                     } = j
                     {
-                        let (tpl_slice, _, _) = tpl_file
-                            .submessage_slice(*entry_idx)
-                            .expect("validated entry_idx");
+                        let (tpl_slice, _, _) =
+                            tpl_file.submessage_slice(*entry_idx).ok_or_else(|| {
+                                PyValueError::new_err(format!(
+                                    "template submessage index {entry_idx} out of range"
+                                ))
+                            })?;
                         batch.push(Grib1StreamJob::FromTemplate {
                             template: tpl_slice,
+                            // SAFETY: `var_values` is pinned by Python owners held across the detached block.
                             values: unsafe {
                                 slice_send_values(&var_values[*var_idx], *offset, *len)
                             },
@@ -822,7 +831,7 @@ fn build_detached_batches<'a>(
     val_store: &'a [SendValues],
     tpl_store: &'a [SendBytes],
     tpl_file: Option<&'a TemplateFile>,
-) -> Vec<DetachedBatch<'a>> {
+) -> PyResult<Vec<DetachedBatch<'a>>> {
     let mut batches: Vec<DetachedBatch<'a>> = Vec::new();
     let mut idx = 0usize;
     while idx < jobs.len() {
@@ -834,6 +843,7 @@ fn build_detached_batches<'a>(
         if is_g2 {
             let mut g2_jobs = Vec::with_capacity(idx - start);
             for j in &jobs[start..idx] {
+                // SAFETY: `val_store` entries are backed by pinned Python buffers alive for this detached block.
                 let values = unsafe { slice_send_values(&val_store[j.val_idx], j.offset, j.len) };
                 match &j.kind {
                     PreparedBatchKind::Grib2Spec { spec, packing } => {
@@ -850,6 +860,7 @@ fn build_detached_batches<'a>(
                         sub_index,
                     } => {
                         g2_jobs.push(EncodeJob::FromTemplateWithOptions {
+                            // SAFETY: `tpl_store` entries are backed by pinned read-only Python bytes alive for this call.
                             template: unsafe { tpl_store[*tpl_idx].as_slice() },
                             values,
                             overrides,
@@ -862,9 +873,15 @@ fn build_detached_batches<'a>(
                         overrides,
                         packing,
                     } => {
-                        let tf = tpl_file.expect("template_file present");
+                        let tf = tpl_file.ok_or_else(|| {
+                            PyValueError::new_err("template_file required for template job")
+                        })?;
                         let (tpl_slice, sub_idx, _) =
-                            tf.submessage_slice(*entry_idx).expect("valid entry");
+                            tf.submessage_slice(*entry_idx).ok_or_else(|| {
+                                PyValueError::new_err(format!(
+                                    "template submessage index {entry_idx} out of range"
+                                ))
+                            })?;
                         g2_jobs.push(EncodeJob::FromTemplateWithOptions {
                             template: tpl_slice,
                             values,
@@ -880,6 +897,7 @@ fn build_detached_batches<'a>(
         } else {
             let mut g1_jobs = Vec::with_capacity(idx - start);
             for j in &jobs[start..idx] {
+                // SAFETY: `val_store` entries are backed by pinned Python buffers alive for this detached block.
                 let values = unsafe { slice_send_values(&val_store[j.val_idx], j.offset, j.len) };
                 match &j.kind {
                     PreparedBatchKind::Grib1Spec {
@@ -902,6 +920,7 @@ fn build_detached_batches<'a>(
                         packing,
                     } => {
                         g1_jobs.push(Grib1StreamJob::FromTemplate {
+                            // SAFETY: `tpl_store` entries are backed by pinned read-only Python bytes alive for this call.
                             template: unsafe { tpl_store[*tpl_idx].as_slice() },
                             values,
                             overrides,
@@ -913,9 +932,15 @@ fn build_detached_batches<'a>(
                         overrides,
                         packing,
                     } => {
-                        let tf = tpl_file.expect("template_file present");
+                        let tf = tpl_file.ok_or_else(|| {
+                            PyValueError::new_err("template_file required for template job")
+                        })?;
                         let (tpl_slice, _, _) =
-                            tf.submessage_slice(*entry_idx).expect("valid entry");
+                            tf.submessage_slice(*entry_idx).ok_or_else(|| {
+                                PyValueError::new_err(format!(
+                                    "template submessage index {entry_idx} out of range"
+                                ))
+                            })?;
                         g1_jobs.push(Grib1StreamJob::FromTemplate {
                             template: tpl_slice,
                             values,
@@ -929,7 +954,7 @@ fn build_detached_batches<'a>(
             batches.push(DetachedBatch::Grib1(g1_jobs));
         }
     }
-    batches
+    Ok(batches)
 }
 
 /// Rust-backed streaming GRIB writer wrapping a single persistent `BufWriter<File>`.
@@ -1369,6 +1394,7 @@ impl PyGribWriter {
                 let overrides = parse_template_overrides(
                     meta.as_ref(),
                     key_overrides.as_ref(),
+                    // SAFETY: `send_tmpl` is backed by a pinned read-only Python bytes buffer alive for this call.
                     unsafe { send_tmpl.as_slice() },
                     si,
                     reg,
@@ -1532,6 +1558,7 @@ impl PyGribWriter {
                 });
             }
             let collect_ji = sw.collects_jump_info();
+            // SAFETY: `send_vals` is backed by a pinned read-only Python array alive across the detached closure.
             let vals = unsafe { send_vals.as_input_values() };
             let (bytes, ji_opt) = match job {
                 OneJob::Grib2Spec { spec, packing } => {
@@ -1543,6 +1570,7 @@ impl PyGribWriter {
                     packing,
                     sub_index,
                 } => encode_from_template_with_options_and_jump_info(
+                    // SAFETY: `tpl` is backed by a pinned read-only Python bytes buffer alive across the detached closure.
                     unsafe { tpl.as_slice() },
                     vals,
                     &overrides,
@@ -1570,7 +1598,11 @@ impl PyGribWriter {
                     packing,
                 } => {
                     let (tpl_slice, sub_idx, _) =
-                        tf.submessage_slice(entry_idx).expect("validated entry_idx");
+                        tf.submessage_slice(entry_idx).ok_or_else(|| {
+                            EncodeError::InvalidParameter {
+                                msg: format!("template submessage index {entry_idx} out of range"),
+                            }
+                        })?;
                     encode_from_template_with_options_and_jump_info(
                         tpl_slice, vals, &overrides, packing, sub_idx, collect_ji,
                     )?
@@ -1590,6 +1622,7 @@ impl PyGribWriter {
                     packing,
                 } => (
                     encode_grib1_from_template(
+                        // SAFETY: `tpl` is backed by a pinned read-only Python bytes buffer alive across the detached closure.
                         unsafe { tpl.as_slice() },
                         vals,
                         &overrides,
@@ -1611,8 +1644,11 @@ impl PyGribWriter {
                     overrides,
                     packing,
                 } => {
-                    let (tpl_slice, _, _) =
-                        tf.submessage_slice(entry_idx).expect("validated entry_idx");
+                    let (tpl_slice, _, _) = tf.submessage_slice(entry_idx).ok_or_else(|| {
+                        EncodeError::InvalidParameter {
+                            msg: format!("template submessage index {entry_idx} out of range"),
+                        }
+                    })?;
                     (
                         encode_grib1_from_template(tpl_slice, vals, &overrides, packing)?,
                         None,
@@ -1738,6 +1774,7 @@ impl PyGribWriter {
 
             let kind = if let Some(tpl) = row_tmpl {
                 let tpl_idx = tpl_store.len();
+                // SAFETY: `tpl` is backed by a pinned read-only Python bytes buffer alive on the caller frame.
                 let tpl_slice = unsafe { tpl.as_slice() };
                 let kind = prepare_template_bytes_batch_kind(
                     tpl_idx,
@@ -1777,6 +1814,7 @@ impl PyGribWriter {
                     reg,
                 )?
             } else if let Some(tpl_idx) = self_tpl_idx {
+                // SAFETY: `tpl_store[tpl_idx]` is backed by a pinned read-only Python bytes buffer alive on the caller frame.
                 let tpl_slice = unsafe { tpl_store[tpl_idx].as_slice() };
                 prepare_template_bytes_batch_kind(
                     tpl_idx,
@@ -1834,7 +1872,7 @@ impl PyGribWriter {
 
         let tpl_file_opt = eff_tpl_file;
         let batches =
-            build_detached_batches(&jobs, &val_store, &tpl_store, tpl_file_opt.as_deref());
+            build_detached_batches(&jobs, &val_store, &tpl_store, tpl_file_opt.as_deref())?;
         let written = run_detached_batches(self, py, bundle_submessages, batches)?;
 
         drop(owners);
@@ -2002,6 +2040,7 @@ impl PyGribWriter {
             {
                 let si = sub_indices.as_ref().map_or(0, |v| v[field_i]);
                 let ed = edition.unwrap_or(2);
+                // SAFETY: `tpl_store[tpl_idx]` is backed by a pinned read-only Python bytes buffer alive on the caller frame.
                 let tpl_slice = unsafe { tpl_store[tpl_idx].as_slice() };
                 prepare_template_bytes_batch_kind(
                     tpl_idx,
@@ -2085,7 +2124,7 @@ impl PyGribWriter {
         }
 
         let batches =
-            build_detached_batches(&jobs, &val_store, &tpl_store, eff_tpl_file.as_deref());
+            build_detached_batches(&jobs, &val_store, &tpl_store, eff_tpl_file.as_deref())?;
         let written = run_detached_batches(self, py, bundle_submessages, batches)?;
 
         drop(owners);
@@ -2101,6 +2140,7 @@ impl PyGribWriter {
         let send_bytes = extract_bytes_like(py, raw_bytes, &mut owners)?;
         let prog_arc = Arc::clone(&self.progress_stderr);
         let written = self.with_open_writer(py, |sw| {
+            // SAFETY: `send_bytes` is backed by a pinned read-only Python bytes buffer alive across the detached closure.
             let w = sw.write_raw_bytes(unsafe { send_bytes.as_slice() })?;
             if let Ok(mut pg) = prog_arc.lock() {
                 if let Some(ref mut rep) = *pg {

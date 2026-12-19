@@ -128,8 +128,11 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --exclude gribx-py --no-deps
 
-      - name: Check Clippy correctness & disallowed-methods lints
-        run: cargo clippy --workspace --all-targets --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::disallowed_methods
+      - name: Check Clippy correctness, suspicious & disallowed-methods lints
+        run: cargo clippy --workspace --all-targets --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::suspicious -D clippy::disallowed_methods -D clippy::todo -D clippy::unimplemented
+
+      - name: Check Clippy production safety lints (--lib --bins)
+        run: cargo clippy --workspace --lib --bins --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::suspicious -D clippy::disallowed_methods -D clippy::panic -D clippy::panic_in_result_fn -D clippy::unwrap_used -D clippy::expect_used -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks -D clippy::todo -D clippy::unimplemented
 
   rust-test:
     needs: changes
@@ -161,6 +164,7 @@ jobs:
         shell: bash
         env:
           RUSTFLAGS: "-D warnings"
+          PROPTEST_CASES: ${{ needs.changes.outputs.full_ci == 'true' && '256' || '32' }}
           RUST_TEST_ARGS: ${{ needs.changes.outputs.rust_test_args }}
           FULL_CI: ${{ needs.changes.outputs.full_ci }}
         run: |

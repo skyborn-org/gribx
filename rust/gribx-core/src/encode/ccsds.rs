@@ -364,11 +364,19 @@ fn write_second_extension(
 
     let mut idx = 0usize;
     if at_rsi_start {
+        #[expect(
+            clippy::expect_used,
+            reason = "choose_block_mode only selects SecondExtension when every pair maps to a valid symbol"
+        )]
         let m = second_extension_symbol(0, coded[0]).expect("validated second extension symbol");
         writer.write_unary(m);
         idx = 1;
     }
     while idx < coded.len() {
+        #[expect(
+            clippy::expect_used,
+            reason = "choose_block_mode only selects SecondExtension when every pair maps to a valid symbol"
+        )]
         let m = second_extension_symbol(coded[idx], coded[idx + 1])
             .expect("validated second extension symbol");
         writer.write_unary(m);

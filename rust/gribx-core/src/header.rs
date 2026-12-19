@@ -436,8 +436,9 @@ impl GribFile {
 
         if let Some(kind) = crate::archive::detect_container_kind_from_prefix(&mmap[..prefix_len]) {
             let chunks = crate::archive::open_container_chunks(Arc::new(mmap), path, kind)?;
-            return Ok(match chunks.len() {
-                0 => Self {
+            let mut iter = chunks.into_iter();
+            return Ok(match (iter.next(), iter.next()) {
+                (None, _) => Self {
                     backing: Backing::Empty,
                     submessages: Vec::new(),
                     skipped_offsets: Vec::new(),
@@ -445,11 +446,14 @@ impl GribFile {
                     submessage_logical_offsets: Vec::new(),
                     stream_chunk_count: 0,
                 },
-                1 => Self::from_shared_with_options(
-                    chunks.into_iter().next().unwrap(),
-                    skip_corrupted,
-                ),
-                _ => Self::from_chunks_with_options(chunks, skip_corrupted),
+                (Some(single), None) => Self::from_shared_with_options(single, skip_corrupted),
+                (Some(first), Some(second)) => {
+                    let mut all = Vec::with_capacity(iter.len() + 2);
+                    all.push(first);
+                    all.push(second);
+                    all.extend(iter);
+                    Self::from_chunks_with_options(all, skip_corrupted)
+                }
             });
         }
 
@@ -916,6 +920,8 @@ impl GribFile {
                     cur_e = e;
                 }
             }
+            // SAFETY: Consumed immutable file-backed pages have no active wave borrows
+            // and any subsequent access re-faults identical immutable bytes from disk.
             unsafe {
                 let _ =
                     mmap.unchecked_advise_range(UncheckedAdvice::DontNeed, cur_s, cur_e - cur_s);
@@ -1115,10 +1121,16 @@ fn backing_bytes(backing: &Backing) -> &[u8] {
             } else if chunks.len() == 1 {
                 chunks[0].as_slice()
             } else {
-                panic!(
-                    "GribFile::as_bytes() is unsupported on multi-chunk Backing::Chunks ({} chunks); use submessage_bytes(index)",
-                    chunks.len()
-                )
+                #[expect(
+                    clippy::panic,
+                    reason = "legacy single-buffer GribFile::as_bytes API; multi-chunk callers must use submessage_bytes()"
+                )]
+                {
+                    panic!(
+                        "GribFile::as_bytes() is unsupported on multi-chunk Backing::Chunks ({} chunks); use submessage_bytes(index)",
+                        chunks.len()
+                    )
+                }
             }
         }
     }
@@ -1461,7 +1473,9 @@ fn scan_chunks_with_mode(stream: &ChunkStream<'_>, skip_corrupted: bool) -> Chun
                     }
                     break;
                 };
-                let (start_chunk, local_start) = stream.locate(msg_start).unwrap();
+                let Some((start_chunk, local_start)) = stream.locate(msg_start) else {
+                    break;
+                };
                 let chunk_slice = stream.chunks[start_chunk].as_slice();
                 if local_start + total_len <= chunk_slice.len() {
                     if last_chunk_idx != Some(start_chunk) {
@@ -1528,7 +1542,9 @@ fn scan_chunks_with_mode(stream: &ChunkStream<'_>, skip_corrupted: bool) -> Chun
                     }
                     break;
                 };
-                let (start_chunk, local_start) = stream.locate(msg_start).unwrap();
+                let Some((start_chunk, local_start)) = stream.locate(msg_start) else {
+                    break;
+                };
                 let chunk_slice = stream.chunks[start_chunk].as_slice();
                 let saved_len = out.len();
                 if local_start + total_len <= chunk_slice.len() {
@@ -3420,6 +3436,32 @@ fn eval_tier2(
         )
     });
 
+    let match_resolved_clause = |key: &Tier2Key,
+                                 cast: FilterKeyCast,
+                                 choices: &[FilterScalarValue],
+                                 resolved_opt: &Option<ResolvedMetadata>|
+     -> bool {
+        let Some(r) = resolved_opt.as_ref() else {
+            return false;
+        };
+        if matches!(key, Tier2Key::Param) {
+            let sn_val = cast_str(&r.short_name, cast);
+            let pid_val = cast_int(r.param_id, cast);
+            return choices
+                .iter()
+                .any(|c| matches_filter_scalar(&sn_val, c) || matches_filter_scalar(&pid_val, c));
+        }
+        let val = match key {
+            Tier2Key::StepType => cast_str(&r.step_type, cast),
+            Tier2Key::TypeOfLevel => cast_str(&r.type_of_level, cast),
+            Tier2Key::ParamId => cast_int(r.param_id, cast),
+            Tier2Key::ShortName => cast_str(&r.short_name, cast),
+            Tier2Key::Mtg2Switch => cast_int(r.mtg2_switch, cast),
+            _ => EvalVal::undef(),
+        };
+        choices.iter().any(|c| matches_filter_scalar(&val, c))
+    };
+
     if sub.edition == 1 {
         let centre = sec1.get(4).map(|&b| b as i64).unwrap_or(0);
         let sub_centre = sec1.get(25).map(|&b| b as i64).unwrap_or(0);
@@ -3531,19 +3573,12 @@ fn eval_tier2(
                     let has_pv = sec2.is_some_and(|s2| s2.len() >= 4 && s2[3] > 0);
                     cast_int(i64::from(has_pv), *cast)
                 }
-                Tier2Key::StepType => cast_str(&resolved_opt.as_ref().unwrap().step_type, *cast),
-                Tier2Key::TypeOfLevel => {
-                    cast_str(&resolved_opt.as_ref().unwrap().type_of_level, *cast)
-                }
-                Tier2Key::ParamId => cast_int(resolved_opt.as_ref().unwrap().param_id, *cast),
-                Tier2Key::ShortName => cast_str(&resolved_opt.as_ref().unwrap().short_name, *cast),
-                Tier2Key::Param => {
-                    let resolved = resolved_opt.as_ref().unwrap();
-                    let sn_val = cast_str(&resolved.short_name, *cast);
-                    let pid_val = cast_int(resolved.param_id, *cast);
-                    if !choices.iter().any(|c| {
-                        matches_filter_scalar(&sn_val, c) || matches_filter_scalar(&pid_val, c)
-                    }) {
+                Tier2Key::StepType
+                | Tier2Key::TypeOfLevel
+                | Tier2Key::ParamId
+                | Tier2Key::ShortName
+                | Tier2Key::Param => {
+                    if !match_resolved_clause(key, *cast, choices, &resolved_opt) {
                         return false;
                     }
                     continue;
@@ -3628,7 +3663,6 @@ fn eval_tier2(
                 *cast,
             ),
             Tier2Key::DatasetForLocal => cast_str(compute_dataset_for_local_tier2(&f), *cast),
-            Tier2Key::Mtg2Switch => cast_int(resolved_opt.as_ref().unwrap().mtg2_switch, *cast),
             Tier2Key::BitmapPresent => cast_int(i64::from(grib2_bitmap_present(sec6)), *cast),
             Tier2Key::NumberOfMissing => {
                 let g2_n_pts = || {
@@ -3683,17 +3717,13 @@ fn eval_tier2(
                 let has_pv = sec4.len() >= 7 && u16_be(&sec4[5..7]) > 0;
                 cast_int(i64::from(has_pv), *cast)
             }
-            Tier2Key::StepType => cast_str(&resolved_opt.as_ref().unwrap().step_type, *cast),
-            Tier2Key::TypeOfLevel => cast_str(&resolved_opt.as_ref().unwrap().type_of_level, *cast),
-            Tier2Key::ParamId => cast_int(resolved_opt.as_ref().unwrap().param_id, *cast),
-            Tier2Key::ShortName => cast_str(&resolved_opt.as_ref().unwrap().short_name, *cast),
-            Tier2Key::Param => {
-                let resolved = resolved_opt.as_ref().unwrap();
-                let sn_val = cast_str(&resolved.short_name, *cast);
-                let pid_val = cast_int(resolved.param_id, *cast);
-                if !choices.iter().any(|c| {
-                    matches_filter_scalar(&sn_val, c) || matches_filter_scalar(&pid_val, c)
-                }) {
+            Tier2Key::Mtg2Switch
+            | Tier2Key::StepType
+            | Tier2Key::TypeOfLevel
+            | Tier2Key::ParamId
+            | Tier2Key::ShortName
+            | Tier2Key::Param => {
+                if !match_resolved_clause(key, *cast, choices, &resolved_opt) {
                     return false;
                 }
                 continue;
@@ -5835,7 +5865,7 @@ mod tests {
             hdr[136..148].copy_from_slice(b"00000000000\0");
             hdr[148..156].fill(b' ');
             hdr[156] = b'0';
-            hdr[257..265].copy_from_slice(b"ustar\000");
+            hdr[257..265].copy_from_slice(b"ustar\x0000");
             let sum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
             hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
             tar_bytes.extend_from_slice(&hdr);

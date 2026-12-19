@@ -88,7 +88,14 @@ const fn build_zc_lut(kind: u8) -> [u8; 256] {
                 0
             }
         };
-        lut[m] = ctx as u8;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "MQ significance context labels are strictly in 0..=8"
+        )]
+        {
+            lut[m] = ctx as u8;
+        }
         m += 1;
     }
     lut
@@ -237,7 +244,7 @@ pub fn encode_codeblock(
         };
     }
 
-    let active_bp = (64 - max_mag.leading_zeros()) as u8;
+    let active_bp = u8::try_from(64 - max_mag.leading_zeros()).unwrap_or(64);
     let zero_bitplanes = m_b.saturating_sub(active_bp);
     let p_start = m_b.saturating_sub(1).saturating_sub(zero_bitplanes);
 
@@ -510,7 +517,7 @@ pub fn decode_codeblock(
 
     let mut bp = (m_b as i32) - 1 - (zero_bitplanes as i32);
     let mut pass_in_bp = 2u8; // Pass 0 of codeblock is Cleanup Pass
-    let mut last_bp = bp.max(0) as u8;
+    let mut last_bp = u8::try_from(bp.max(0)).unwrap_or(0);
     let mut passes_left = total_passes;
 
     for seg in segments {
@@ -528,7 +535,7 @@ pub fn decode_codeblock(
             if bp < 0 {
                 break;
             }
-            let bp_u = bp as u8;
+            let bp_u = u8::try_from(bp).unwrap_or(0);
             last_bp = bp_u;
             let bit_mask = 1u64 << bp_u;
 

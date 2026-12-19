@@ -167,9 +167,10 @@ impl TopKCollector {
             return;
         }
         if self.items.len() == self.limit {
-            let last = self.items.last().expect("non-empty");
-            if cand.cmp_key(last) != Ordering::Less {
-                return;
+            if let Some(last) = self.items.last() {
+                if cand.cmp_key(last) != Ordering::Less {
+                    return;
+                }
             }
         }
         let pos = self
@@ -656,7 +657,11 @@ fn decode_candidate_values(
                 gather_map[orig_pos] = n_unique - 1;
             }
             Some(pp) if pp + 1 == p => {
-                ranges.last_mut().expect("non-empty").len += 1;
+                if let Some(last) = ranges.last_mut() {
+                    last.len += 1;
+                } else {
+                    ranges.push(RangeSpec { start: p, len: 1 });
+                }
                 gather_map[orig_pos] = n_unique;
                 n_unique += 1;
                 prev_p = Some(p);

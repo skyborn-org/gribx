@@ -1,6 +1,17 @@
 //! Bitstream reader, big-endian integer helpers, WMO sign-magnitude decoding,
 //! and bit-exact IBM System/360 floating-point conversion.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+    )
+)]
+
 use crate::error::DecodeError;
 
 /// Exact lookup table for IBM System/360 base-16 exponents (`16^(c - 64 - 6)` = `2^(4*(c-70))`).
@@ -10,17 +21,51 @@ const fn build_ibm_exp_table() -> [f64; 128] {
     let mut table = [0.0_f64; 128];
     let mut i = 0usize;
     while i < 128 {
-        let exp = 4 * (i as i32 - 64) - 24;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            reason = "loop bounds ensure i < 128"
+        )]
+        let i_i32 = i as i32;
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "i_i32 in 0..128 so exp is in -280..=228 and biased is in 743..=1251"
+        )]
+        let exp = 4 * (i_i32 - 64) - 24;
         // Construct exact power of 2 in f64: 2^exp = from_bits(((exp + 1023) as u64) << 52)
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "exp is in -280..=228 so biased is in 743..=1251"
+        )]
         let biased = exp + 1023;
         if biased > 0 && biased < 2047 {
-            table[i] = f64::from_bits((biased as u64) << 52);
+            #[expect(clippy::cast_sign_loss, reason = "guarded by biased > 0")]
+            let bits = (biased as u64) << 52;
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "loop bounds ensure i < 128 == table.len()"
+            )]
+            {
+                table[i] = f64::from_bits(bits);
+            }
         } else if exp < 0 {
-            table[i] = 0.0;
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "loop bounds ensure i < 128 == table.len()"
+            )]
+            {
+                table[i] = 0.0;
+            }
         } else {
-            table[i] = f64::INFINITY;
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "loop bounds ensure i < 128 == table.len()"
+            )]
+            {
+                table[i] = f64::INFINITY;
+            }
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
     table
 }
@@ -35,7 +80,12 @@ pub fn ibm_to_f64(raw: u32) -> f64 {
     if c == 0 && m <= 1 {
         return 0.0;
     }
-    let val = (m as f64) * IBM_EXP_TABLE[c];
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "c is masked with 0x7f so c < 128 == IBM_EXP_TABLE.len()"
+    )]
+    let scale = IBM_EXP_TABLE[c];
+    let val = (m as f64) * scale;
     if s != 0 {
         -val
     } else {
@@ -61,11 +111,11 @@ pub fn codes_power(mut exp: i64, base: f64) -> f64 {
     let mut divisor = 1.0_f64;
     while exp < 0 {
         divisor /= base;
-        exp += 1;
+        exp = exp.saturating_add(1);
     }
     while exp > 0 {
         divisor *= base;
-        exp -= 1;
+        exp = exp.saturating_sub(1);
     }
     divisor
 }
@@ -77,31 +127,55 @@ pub fn codes_pow10(exp: i64) -> f64 {
 }
 
 #[inline]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "caller-validated big-endian helper requiring b.len() >= 2"
+)]
 pub fn u16_be(b: &[u8]) -> u16 {
     u16::from_be_bytes([b[0], b[1]])
 }
 
 #[inline]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "caller-validated big-endian helper requiring b.len() >= 3"
+)]
 pub fn u24_be(b: &[u8]) -> usize {
     ((b[0] as usize) << 16) | ((b[1] as usize) << 8) | (b[2] as usize)
 }
 
 #[inline]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "caller-validated big-endian helper requiring b.len() >= 4"
+)]
 pub fn u32_be(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
 
 #[inline]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "caller-validated big-endian helper requiring b.len() >= 8"
+)]
 pub fn u64_be(b: &[u8]) -> u64 {
     u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 #[inline]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "caller-validated big-endian helper requiring b.len() >= 4"
+)]
 pub fn f32_be(b: &[u8]) -> f32 {
     f32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
 
 #[inline]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "caller-validated big-endian helper requiring b.len() >= 8"
+)]
 pub fn f64_be(b: &[u8]) -> f64 {
     f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
@@ -112,17 +186,21 @@ pub fn signed1_opt(byte: u8) -> Option<i64> {
     if byte == 0xff {
         return None;
     }
-    let mag = (byte & 0x7f) as i64;
-    Some(if (byte & 0x80) != 0 { -mag } else { mag })
+    let mag = i64::from(byte & 0x7f);
+    Some(if (byte & 0x80) != 0 {
+        mag.wrapping_neg()
+    } else {
+        mag
+    })
 }
 
 /// WMO sign-magnitude 2-byte signed integer (`Signed.cc`).
 #[inline]
 pub fn signed2(b: &[u8]) -> i64 {
     let raw = u16_be(b);
-    let mag = (raw & 0x7fff) as i64;
+    let mag = i64::from(raw & 0x7fff);
     if (raw & 0x8000) != 0 {
-        -mag
+        mag.wrapping_neg()
     } else {
         mag
     }
@@ -135,17 +213,25 @@ pub fn signed2_opt(b: &[u8]) -> Option<i64> {
     if raw == 0xffff {
         return None;
     }
-    let mag = (raw & 0x7fff) as i64;
-    Some(if (raw & 0x8000) != 0 { -mag } else { mag })
+    let mag = i64::from(raw & 0x7fff);
+    Some(if (raw & 0x8000) != 0 {
+        mag.wrapping_neg()
+    } else {
+        mag
+    })
 }
 
 /// WMO sign-magnitude 3-byte signed integer (GRIB1 lat/lon coordinates).
 #[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "u24_be always returns a value in 0..=0x00ff_ffff"
+)]
 pub fn signed3(b: &[u8]) -> i64 {
     let raw = u24_be(b) as u32;
-    let mag = (raw & 0x7f_ffff) as i64;
+    let mag = i64::from(raw & 0x7f_ffff);
     if (raw & 0x80_0000) != 0 {
-        -mag
+        mag.wrapping_neg()
     } else {
         mag
     }
@@ -153,13 +239,21 @@ pub fn signed3(b: &[u8]) -> i64 {
 
 /// WMO sign-magnitude 3-byte signed integer: `0xff_ffff` -> `None`.
 #[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "u24_be always returns a value in 0..=0x00ff_ffff"
+)]
 pub fn signed3_opt(b: &[u8]) -> Option<i64> {
     let raw = u24_be(b) as u32;
     if raw == 0xff_ffff {
         return None;
     }
-    let mag = (raw & 0x7f_ffff) as i64;
-    Some(if (raw & 0x80_0000) != 0 { -mag } else { mag })
+    let mag = i64::from(raw & 0x7f_ffff);
+    Some(if (raw & 0x80_0000) != 0 {
+        mag.wrapping_neg()
+    } else {
+        mag
+    })
 }
 
 /// WMO sign-magnitude 4-byte signed integer: `0xffff_ffff` -> `None`.
@@ -169,17 +263,21 @@ pub fn signed4_opt(b: &[u8]) -> Option<i64> {
     if raw == 0xffff_ffff {
         return None;
     }
-    let mag = (raw & 0x7fff_ffff) as i64;
-    Some(if (raw & 0x8000_0000) != 0 { -mag } else { mag })
+    let mag = i64::from(raw & 0x7fff_ffff);
+    Some(if (raw & 0x8000_0000) != 0 {
+        mag.wrapping_neg()
+    } else {
+        mag
+    })
 }
 
 /// WMO sign-magnitude 4-byte signed integer (non-missing context).
 #[inline]
 pub fn signed4(b: &[u8]) -> i64 {
     let raw = u32_be(b);
-    let mag = (raw & 0x7fff_ffff) as i64;
+    let mag = i64::from(raw & 0x7fff_ffff);
     if (raw & 0x8000_0000) != 0 {
-        -mag
+        mag.wrapping_neg()
     } else {
         mag
     }
@@ -191,7 +289,7 @@ pub fn u32_opt(b: &[u8]) -> Option<i64> {
     if raw == 0xffff_ffff {
         None
     } else {
-        Some(raw as i64)
+        Some(i64::from(raw))
     }
 }
 
@@ -228,7 +326,7 @@ impl<'a> BitReader<'a> {
 
     #[inline]
     pub fn align_to_byte(&mut self) {
-        self.bit_pos = (self.bit_pos + 7) & !7;
+        self.bit_pos = self.bit_pos.saturating_add(7) & !7;
     }
 
     /// Read `nbits` (`0..=64`) big-endian bits as an unsigned `u64`.
@@ -242,8 +340,14 @@ impl<'a> BitReader<'a> {
                 msg: format!("bit width {nbits} exceeds 64"),
             });
         }
-        let end_bit = self.bit_pos + nbits;
-        if end_bit > self.data.len() * 8 {
+        let total_bits = self.data.len().saturating_mul(8);
+        let Some(end_bit) = self.bit_pos.checked_add(nbits) else {
+            return Err(DecodeError::Truncated {
+                offset: self.bit_pos / 8,
+                msg: "unexpected EOF in bit stream",
+            });
+        };
+        if end_bit > total_bits {
             return Err(DecodeError::Truncated {
                 offset: self.bit_pos / 8,
                 msg: "unexpected EOF in bit stream",
@@ -268,10 +372,15 @@ impl<'a> BitReader<'a> {
             return Ok(0);
         }
         let raw = self.read_u64(nbits)?;
-        let sign_mask = 1u64 << (nbits - 1);
-        let mag = (raw & (sign_mask - 1)) as i64;
+        let sign_mask = 1u64 << nbits.saturating_sub(1);
+        let mag_u64 = raw & sign_mask.saturating_sub(1);
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "nbits <= 64 so mag_u64 <= i64::MAX as u64"
+        )]
+        let mag = mag_u64 as i64;
         if (raw & sign_mask) != 0 {
-            Ok(-mag)
+            Ok(mag.wrapping_neg())
         } else {
             Ok(mag)
         }
@@ -288,8 +397,17 @@ impl<'a> BitReader<'a> {
                 msg: format!("bit width {nbits} exceeds 64"),
             });
         }
-        let needed_bits = self.bit_pos + nbits.saturating_mul(dst.len());
-        if needed_bits > self.data.len() * 8 {
+        let total_bits = self.data.len().saturating_mul(8);
+        let Some(needed_bits) = nbits
+            .checked_mul(dst.len())
+            .and_then(|n| self.bit_pos.checked_add(n))
+        else {
+            return Err(DecodeError::Truncated {
+                offset: self.bit_pos / 8,
+                msg: "unexpected EOF reading packed integer slice",
+            });
+        };
+        if needed_bits > total_bits {
             return Err(DecodeError::Truncated {
                 offset: self.bit_pos / 8,
                 msg: "unexpected EOF reading packed integer slice",
@@ -297,7 +415,7 @@ impl<'a> BitReader<'a> {
         }
         for slot in dst.iter_mut() {
             *slot = read_bits_unchecked(self.data, self.bit_pos, nbits);
-            self.bit_pos += nbits;
+            self.bit_pos = self.bit_pos.saturating_add(nbits);
         }
         Ok(())
     }
@@ -328,14 +446,36 @@ impl<'a> FastBitReader<'a> {
     pub(crate) fn refill(&mut self) {
         while self.avail <= 32 {
             if let Some((chunk, tail)) = self.rest.split_first_chunk::<4>() {
-                self.acc |= (u32::from_be_bytes(*chunk) as u64) << (32 - self.avail);
-                self.avail += 32;
+                #[expect(
+                    clippy::arithmetic_side_effects,
+                    reason = "while guard guarantees self.avail <= 32"
+                )]
+                let shift = 32 - self.avail;
+                self.acc |= u64::from(u32::from_be_bytes(*chunk)) << shift;
+                #[expect(
+                    clippy::arithmetic_side_effects,
+                    reason = "while guard guarantees self.avail <= 32 so avail + 32 <= 64"
+                )]
+                {
+                    self.avail += 32;
+                }
                 self.rest = tail;
             } else {
                 while self.avail <= 56 {
                     if let Some((&byte, tail)) = self.rest.split_first() {
-                        self.acc |= (byte as u64) << (56 - self.avail);
-                        self.avail += 8;
+                        #[expect(
+                            clippy::arithmetic_side_effects,
+                            reason = "while guard guarantees self.avail <= 56"
+                        )]
+                        let shift = 56 - self.avail;
+                        self.acc |= u64::from(byte) << shift;
+                        #[expect(
+                            clippy::arithmetic_side_effects,
+                            reason = "while guard guarantees self.avail <= 56 so avail + 8 <= 64"
+                        )]
+                        {
+                            self.avail += 8;
+                        }
                         self.rest = tail;
                     } else {
                         break;
@@ -356,9 +496,13 @@ impl<'a> FastBitReader<'a> {
         if self.avail < nbits {
             self.refill();
         }
-        let val = self.acc >> (64 - nbits);
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "nbits in 1..=32 and caller guarantees remaining bits >= nbits after refill"
+        )]
+        let (val, next_avail) = (self.acc >> (64 - nbits), self.avail - nbits);
         self.acc <<= nbits;
-        self.avail -= nbits;
+        self.avail = next_avail;
         val
     }
 
@@ -369,6 +513,10 @@ impl<'a> FastBitReader<'a> {
         if nbits <= 32 {
             self.read_u32_fast(nbits)
         } else {
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "else branch guarantees nbits > 32"
+            )]
             let hi_bits = nbits - 32;
             let hi = self.read_u32_fast(hi_bits);
             let lo = self.read_u32_fast(32);
@@ -380,21 +528,21 @@ impl<'a> FastBitReader<'a> {
 /// Read `1..=64` bits from `data` starting at `bit_pos`. Caller must verify `bit_pos + nbits <= data.len() * 8`.
 #[inline]
 pub fn read_bits_unchecked(data: &[u8], bit_pos: usize, nbits: usize) -> u64 {
+    if nbits == 0 || nbits > 64 {
+        return 0;
+    }
     let byte_idx = bit_pos >> 3;
     let bit_off = bit_pos & 7;
-    if bit_off + nbits <= 64 && byte_idx + 8 <= data.len() {
-        let word = u64::from_be_bytes([
-            data[byte_idx],
-            data[byte_idx + 1],
-            data[byte_idx + 2],
-            data[byte_idx + 3],
-            data[byte_idx + 4],
-            data[byte_idx + 5],
-            data[byte_idx + 6],
-            data[byte_idx + 7],
-        ]);
-        let shifted = word << bit_off;
-        return shifted >> (64 - nbits);
+    if bit_off.saturating_add(nbits) <= 64 {
+        if let Some(end_idx) = byte_idx.checked_add(8) {
+            if let Some(chunk) = data.get(byte_idx..end_idx) {
+                if let Ok(arr) = <[u8; 8]>::try_from(chunk) {
+                    let word = u64::from_be_bytes(arr);
+                    let shifted = word << bit_off;
+                    return shifted >> 64usize.saturating_sub(nbits);
+                }
+            }
+        }
     }
     // Tail fallback (near end of slice or bit_off + nbits > 64)
     let mut acc = 0u64;
@@ -402,13 +550,22 @@ pub fn read_bits_unchecked(data: &[u8], bit_pos: usize, nbits: usize) -> u64 {
     let mut b_idx = byte_idx;
     let mut b_off = bit_off;
     while rem > 0 {
-        let take = (8 - b_off).min(rem);
-        let byte = data[b_idx];
-        let mask = ((1u16 << take) - 1) as u8;
-        let bits = (byte >> (8 - b_off - take)) & mask;
-        acc = (acc << take) | (bits as u64);
-        rem -= take;
-        b_idx += 1;
+        let take = 8usize.saturating_sub(b_off).min(rem);
+        let Some(&byte) = data.get(b_idx) else {
+            break;
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "take is bounded to 1..=8 so (1u16 << take) - 1 fits in u8"
+        )]
+        let mask = 1u16
+            .wrapping_shl(u32::try_from(take).unwrap_or(8))
+            .saturating_sub(1) as u8;
+        let shift = 8usize.saturating_sub(b_off).saturating_sub(take);
+        let bits = (byte >> shift) & mask;
+        acc = (acc << take) | u64::from(bits);
+        rem = rem.saturating_sub(take);
+        b_idx = b_idx.saturating_add(1);
         b_off = 0;
     }
     acc
@@ -435,6 +592,14 @@ impl<'a> OutputSlice<'a> {
     }
 
     #[inline]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "caller-validated hot-path indexed store into destination slice"
+    )]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "OutputSlice::F32 intentionally narrows f64 decoded values to f32"
+    )]
     pub fn set(&mut self, idx: usize, val: f64) {
         match self {
             Self::F32(s) => s[idx] = val as f32,
@@ -443,6 +608,10 @@ impl<'a> OutputSlice<'a> {
     }
 
     #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "OutputSlice::F32 intentionally narrows f64 fill values to f32"
+    )]
     pub fn fill(&mut self, val: f64) {
         match self {
             Self::F32(s) => s.fill(val as f32),
@@ -459,6 +628,10 @@ impl<'a> OutputSlice<'a> {
     }
 
     #[inline]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "caller-validated hot-path range reversal within destination slice"
+    )]
     pub fn reverse_range(&mut self, start: usize, end: usize) {
         match self {
             Self::F32(s) => s[start..end].reverse(),
@@ -601,6 +774,49 @@ mod tests {
                     );
                     rem -= w;
                 }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: std::env::var("PROPTEST_CASES")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(32),
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_fast_bit_reader_matches_bit_reader_and_unchecked(
+            data in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=256),
+            widths in proptest::collection::vec(0u32..=64, 1..=64),
+        ) {
+            let mut slow = BitReader::new(&data);
+            let mut fast = FastBitReader::new(&data);
+            let mut rem = data.len().saturating_mul(8);
+            let mut bit_pos = 0usize;
+            for (i, w) in widths.into_iter().enumerate() {
+                if (w as usize) > rem {
+                    break;
+                }
+                let expected = slow.read_u64(w as usize).expect("bounded read");
+                let actual = if w <= 32 && (i & 1) == 0 {
+                    fast.read_u32_fast(w)
+                } else {
+                    fast.read_u64_fast(w)
+                };
+                proptest::prop_assert_eq!(actual, expected);
+                if w > 0 {
+                    proptest::prop_assert_eq!(
+                        read_bits_unchecked(&data, bit_pos, w as usize),
+                        expected
+                    );
+                }
+                rem -= w as usize;
+                bit_pos += w as usize;
             }
         }
     }

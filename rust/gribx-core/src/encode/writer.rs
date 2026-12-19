@@ -653,13 +653,17 @@ impl GribStreamWriter {
     }
 
     fn ensure_open_parts(&mut self) -> Result<(&mut CompressedWriter, String), EncodeError> {
-        if self.closed || self.writer.is_none() {
+        let path_str = self.err_path();
+        if self.closed {
             return Err(EncodeError::InvalidParameter {
                 msg: "I/O operation on closed GribWriter".to_string(),
             });
         }
-        let path_str = self.err_path();
-        let w = self.writer.as_mut().expect("checked is_some");
+        let Some(w) = self.writer.as_mut() else {
+            return Err(EncodeError::InvalidParameter {
+                msg: "I/O operation on closed GribWriter".to_string(),
+            });
+        };
         Ok((w, path_str))
     }
 
@@ -803,7 +807,12 @@ impl GribStreamWriter {
                 let mut w = 0usize;
                 let mut emitted = 0usize;
                 let (res, comp_b) = {
-                    let writer = self.writer.as_mut().expect("checked open");
+                    let writer =
+                        self.writer
+                            .as_mut()
+                            .ok_or_else(|| EncodeError::InvalidParameter {
+                                msg: "I/O operation on closed GribWriter".to_string(),
+                            })?;
                     let r = bundle_grib2_messages_to_writer_tracked(
                         &encoded,
                         writer,
@@ -822,7 +831,12 @@ impl GribStreamWriter {
             };
             if let Some(cb) = on_progress.as_mut() {
                 let comp_b = {
-                    let writer = self.writer.as_mut().expect("checked open");
+                    let writer =
+                        self.writer
+                            .as_mut()
+                            .ok_or_else(|| EncodeError::InvalidParameter {
+                                msg: "I/O operation on closed GribWriter".to_string(),
+                            })?;
                     writer.flush().map_err(|source| EncodeError::Io {
                         path: path_str.clone(),
                         source,
@@ -856,7 +870,12 @@ impl GribStreamWriter {
                 let mut wave_written = 0usize;
                 for (msg, ji_opt) in encoded {
                     let comp_b = {
-                        let writer = self.writer.as_mut().expect("checked open");
+                        let writer =
+                            self.writer
+                                .as_mut()
+                                .ok_or_else(|| EncodeError::InvalidParameter {
+                                    msg: "I/O operation on closed GribWriter".to_string(),
+                                })?;
                         writer.write_all(&msg).map_err(|source| EncodeError::Io {
                             path: path_str.clone(),
                             source,
@@ -878,7 +897,12 @@ impl GribStreamWriter {
                     total_written += msg_len;
                 }
                 let comp_b = {
-                    let writer = self.writer.as_mut().expect("checked open");
+                    let writer =
+                        self.writer
+                            .as_mut()
+                            .ok_or_else(|| EncodeError::InvalidParameter {
+                                msg: "I/O operation on closed GribWriter".to_string(),
+                            })?;
                     writer.flush().map_err(|source| EncodeError::Io {
                         path: path_str.clone(),
                         source,
@@ -898,7 +922,12 @@ impl GribStreamWriter {
         }
 
         let ((written, msgs_done, res), comp_b) = {
-            let writer = self.writer.as_mut().expect("checked open");
+            let writer = self
+                .writer
+                .as_mut()
+                .ok_or_else(|| EncodeError::InvalidParameter {
+                    msg: "I/O operation on closed GribWriter".to_string(),
+                })?;
             let r =
                 encode_and_write_grib2_wavefront_tracked(jobs, writer, wavefront_bytes, &path_str);
             (r, writer.compressed_bytes_written())
@@ -971,7 +1000,12 @@ impl GribStreamWriter {
             };
             for msg in &encoded {
                 let comp_b = {
-                    let writer = self.writer.as_mut().expect("checked open");
+                    let writer =
+                        self.writer
+                            .as_mut()
+                            .ok_or_else(|| EncodeError::InvalidParameter {
+                                msg: "I/O operation on closed GribWriter".to_string(),
+                            })?;
                     writer.write_all(msg).map_err(|source| EncodeError::Io {
                         path: path_str.clone(),
                         source,
@@ -987,7 +1021,12 @@ impl GribStreamWriter {
             }
             if let Some(cb) = on_progress.as_mut() {
                 let comp_b = {
-                    let writer = self.writer.as_mut().expect("checked open");
+                    let writer =
+                        self.writer
+                            .as_mut()
+                            .ok_or_else(|| EncodeError::InvalidParameter {
+                                msg: "I/O operation on closed GribWriter".to_string(),
+                            })?;
                     writer.flush().map_err(|source| EncodeError::Io {
                         path: path_str.clone(),
                         source,

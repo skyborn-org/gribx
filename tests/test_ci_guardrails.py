@@ -120,6 +120,20 @@ def test_filename_and_pr_diff_guards() -> None:
         "rust/gribx-core/src/lib.rs", "10", "#[allow(dead_code)]"
     )
     assert guardrails.check_diff_added_line(
+        "rust/gribx-core/src/bitstream.rs", "10", "#[allow(clippy::unwrap_used)]"
+    )
+    assert guardrails.check_diff_added_line(
+        "rust/gribx-core/src/archive.rs", "10", "#[allow(clippy::arithmetic_side_effects)]"
+    )
+    assert (
+        guardrails.check_diff_added_line(
+            "rust/gribx-core/src/bitstream.rs",
+            "10",
+            '#[expect(clippy::arithmetic_side_effects, reason = "bounded by while guard")]',
+        )
+        is None
+    )
+    assert guardrails.check_diff_added_line(
         "rust/gribx-py/src/lib.rs", "20", "py.detach(|| work())"
     )
     assert (

@@ -616,16 +616,26 @@ pub fn run_with_thread_cap<R: Send>(cap: Option<usize>, f: impl FnOnce() -> R + 
     let mut f = Some(f);
     let mut out: Option<R> = None;
     let mut run = || {
-        out = Some(f.take().expect("run_with_thread_cap closure invoked once")());
+        if let Some(cb) = f.take() {
+            out = Some(cb());
+        }
     };
     if let Some(limit) = cap {
         let limit = limit.max(1);
         if limit < rayon::current_num_threads() {
             install_in_capped_pool(limit, &mut run);
+            #[expect(
+                clippy::expect_used,
+                reason = "install_in_capped_pool always invokes run synchronously"
+            )]
             return out.expect("run_with_thread_cap output populated");
         }
     }
     run();
+    #[expect(
+        clippy::expect_used,
+        reason = "run() always populates out on the current thread"
+    )]
     out.expect("run_with_thread_cap output populated")
 }
 
@@ -1563,6 +1573,7 @@ mod macos_probe {
     fn sysctl_u32(name: &[u8]) -> Option<u32> {
         let mut val: u32 = 0;
         let mut size = core::mem::size_of::<u32>();
+        // SAFETY: `name` is a NUL-terminated static sysctl key and `val`/`size` are valid stack pointers.
         let ok = unsafe {
             sysctlbyname(
                 name.as_ptr().cast::<c_char>(),
@@ -1583,6 +1594,7 @@ mod macos_probe {
         let mut tinfo = MachTaskBasicInfo::default();
         let mut tcount =
             (core::mem::size_of::<MachTaskBasicInfo>() / core::mem::size_of::<i32>()) as u32;
+        // SAFETY: `tinfo` is a valid repr(C) buffer and `tcount` matches its size in i32 units.
         let task_ok = unsafe {
             task_info(
                 mach_task_self(),
@@ -1606,6 +1618,7 @@ mod macos_probe {
 
         let mut total_bytes: u64 = 0;
         let mut size = core::mem::size_of::<u64>();
+        // SAFETY: `hw.memsize` is a NUL-terminated literal and `total_bytes`/`size` are valid stack pointers.
         let sysctl_ok = unsafe {
             sysctlbyname(
                 b"hw.memsize\0".as_ptr().cast::<c_char>(),
@@ -1619,8 +1632,10 @@ mod macos_probe {
             return fallback_memory_info(logical_cpus, allocation_cpus);
         }
 
+        // SAFETY: `mach_host_self()` returns a send right for the host port and `page_size` is a valid stack pointer.
         let host = unsafe { mach_host_self() };
         let mut page_size: usize = 0;
+        // SAFETY: `host` is a valid host port and `page_size` is initialized writable memory.
         let page_ok = unsafe { host_page_size(host, &mut page_size) == 0 };
         if !page_ok || page_size == 0 {
             page_size = 4096;
@@ -1629,6 +1644,7 @@ mod macos_probe {
         let mut vm_stat = VmStatistics64Rev1::default();
         let mut vm_count =
             (core::mem::size_of::<VmStatistics64Rev1>() / core::mem::size_of::<i32>()) as u32;
+        // SAFETY: `vm_stat` is a valid repr(C) buffer and `vm_count` matches its size in i32 units.
         let vm_ok = unsafe {
             host_statistics64(
                 host,
@@ -1793,6 +1809,7 @@ mod windows_probe {
             cb: core::mem::size_of::<ProcessMemoryCounters>() as u32,
             ..Default::default()
         };
+        // SAFETY: `pmc` is initialized with `cb = size_of::<ProcessMemoryCounters>()` for the current process handle.
         let proc_ok =
             unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 };
         if proc_ok {
@@ -1816,6 +1833,7 @@ mod windows_probe {
             ull_avail_virtual: 0,
             ull_avail_extended_virtual: 0,
         };
+        // SAFETY: `status` is initialized with `dw_length = size_of::<MemoryStatusEx>()`.
         let ok = unsafe { GlobalMemoryStatusEx(&mut status) != 0 };
         if !ok || status.ull_total_phys == 0 {
             return fallback_memory_info(logical_cpus, allocation_cpus);
@@ -1828,6 +1846,7 @@ mod windows_probe {
 
         let mut job_info = JobObjectExtendedLimitInformation::default();
         let mut ret_len: u32 = 0;
+        // SAFETY: `job_info` and `ret_len` are valid writable stack buffers matching the declared byte size.
         let job_ok = unsafe {
             QueryInformationJobObject(
                 core::ptr::null_mut(),
@@ -1860,6 +1879,7 @@ mod windows_probe {
         available_bytes = available_bytes.min(total_bytes);
 
         let mut highest_node: u32 = 0;
+        // SAFETY: `highest_node` is a valid writable `u32` stack variable.
         let numa_nodes = if unsafe { GetNumaHighestNodeNumber(&mut highest_node) != 0 } {
             (highest_node as usize).saturating_add(1).max(1)
         } else {
@@ -1978,6 +1998,7 @@ mod lock_impl {
     }
 
     pub fn try_lock_exclusive(file: &File) -> io::Result<bool> {
+        // SAFETY: `file` is live for the duration of the call, so `as_raw_fd()` is a valid open descriptor.
         let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
         if rc == 0 {
             return Ok(true);
@@ -1990,6 +2011,7 @@ mod lock_impl {
     }
 
     pub fn unlock(file: &File) {
+        // SAFETY: `file` is live for the duration of the call, so `as_raw_fd()` is a valid open descriptor.
         unsafe {
             let _ = flock(file.as_raw_fd(), LOCK_UN);
         }
@@ -2042,6 +2064,7 @@ mod lock_impl {
             offset: WIN_LOCK_OFFSET,
             ..Default::default()
         };
+        // SAFETY: `file.as_raw_handle()` is live for the call and `ov` is a valid zeroed `OVERLAPPED` struct.
         let ok = unsafe {
             LockFileEx(
                 file.as_raw_handle(),
@@ -2067,6 +2090,7 @@ mod lock_impl {
             offset: WIN_LOCK_OFFSET,
             ..Default::default()
         };
+        // SAFETY: `file.as_raw_handle()` is live for the call and `ov` is a valid zeroed `OVERLAPPED` struct.
         unsafe {
             let _ = UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut ov);
         }

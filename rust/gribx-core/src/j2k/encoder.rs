@@ -59,7 +59,7 @@ pub fn encode_j2k_u32(
     let max_levels = if max_dim <= 1 {
         0u8
     } else {
-        max_dim.ilog2() as u8
+        u8::try_from(max_dim.ilog2()).unwrap_or(u8::MAX)
     };
     let nl = if bpv >= 30 { 0 } else { max_levels.min(5) };
 
@@ -106,6 +106,10 @@ pub fn encode_j2k_u32(
             let mut max_q = 0u64;
             let mut qvec = Vec::with_capacity(sb_f[si].len());
             for &v in &sb_f[si] {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "quantized wavelet coefficients are bounded by the encoded sample dynamic range"
+                )]
                 let q = (v * inv_delta).trunc() as i64;
                 max_q = max_q.max(q.unsigned_abs());
                 qvec.push(q);
@@ -113,7 +117,7 @@ pub fn encode_j2k_u32(
             let req = if max_q == 0 {
                 0
             } else {
-                (64 - max_q.leading_zeros()) as u8
+                u8::try_from(64 - max_q.leading_zeros()).unwrap_or(u8::MAX)
             };
             req_bps.push(req);
             sb_i64.push(qvec);
@@ -148,7 +152,7 @@ pub fn encode_j2k_u32(
                 let req = if max_mag == 0 {
                     0
                 } else {
-                    (64 - max_mag.leading_zeros()) as u8
+                    u8::try_from(64 - max_mag.leading_zeros()).unwrap_or(u8::MAX)
                 };
                 max_req = max_req.max(req);
                 req_bps.push(req);
@@ -199,16 +203,22 @@ pub fn encode_j2k_u32(
     // QCD (0xFF5C)
     header.extend_from_slice(&[0xFF, 0x5C]);
     if use_97 {
-        let lqcd = 3 + 2 * subbands.len();
-        header.extend_from_slice(&(lqcd as u16).to_be_bytes());
+        let lqcd =
+            u16::try_from(3 + 2 * subbands.len()).map_err(|_| EncodeError::InvalidParameter {
+                msg: "JPEG2000 QCD segment length overflows u16".to_string(),
+            })?;
+        header.extend_from_slice(&lqcd.to_be_bytes());
         header.push((guard_bits << 5) | 2); // scalar expounded
         for &e in &epsilons {
             let val = ((e as u16) & 0x1F) << 11;
             header.extend_from_slice(&val.to_be_bytes());
         }
     } else {
-        let lqcd = 3 + subbands.len();
-        header.extend_from_slice(&(lqcd as u16).to_be_bytes());
+        let lqcd =
+            u16::try_from(3 + subbands.len()).map_err(|_| EncodeError::InvalidParameter {
+                msg: "JPEG2000 QCD segment length overflows u16".to_string(),
+            })?;
+        header.extend_from_slice(&lqcd.to_be_bytes());
         header.push(guard_bits << 5); // reversible (style = 0)
         for &e in &epsilons {
             header.push((e & 0x1F) << 3);
@@ -397,9 +407,12 @@ pub fn encode_j2k_u32(
         .collect();
 
     let packets =
-        encode_single_layer_lrcp_packets(tile, nl, xcb, ycb, &subbands, &cb_grid_dims, &pkt_refs);
+        encode_single_layer_lrcp_packets(tile, nl, xcb, ycb, &subbands, &cb_grid_dims, &pkt_refs)?;
 
-    let psot = (12 + 2 + packets.len()) as u32;
+    let psot =
+        u32::try_from(12 + 2 + packets.len()).map_err(|_| EncodeError::InvalidParameter {
+            msg: "JPEG2000 tile-part length overflows u32".to_string(),
+        })?;
     let mut codestream = Vec::with_capacity(header.len() + psot as usize + 2);
     codestream.extend_from_slice(&header);
     // SOT (0xFF90)

@@ -1,5 +1,16 @@
 //! Pure-Rust transparent reader for compressed and archived GRIB containers
 //! (`.zip`, `.tar`, `.grib.gz`, `.grib.zst`, `.tar.gz`, `.tar.zst`).
+
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+    )
+)]
 //!
 //! Design invariants:
 //! - Callers perform an O(1) `b"GRIB"` check before calling into this module so
@@ -64,7 +75,9 @@ struct MmapSlice {
 impl SharedBytes for MmapSlice {
     #[inline]
     fn as_slice(&self) -> &[u8] {
-        &self.mmap[self.offset..self.offset + self.len]
+        self.mmap
+            .get(self.offset..self.offset.saturating_add(self.len))
+            .unwrap_or(&[])
     }
 }
 
@@ -77,7 +90,10 @@ struct SharedSlice {
 impl SharedBytes for SharedSlice {
     #[inline]
     fn as_slice(&self) -> &[u8] {
-        &self.owner.as_slice()[self.offset..self.offset + self.len]
+        self.owner
+            .as_slice()
+            .get(self.offset..self.offset.saturating_add(self.len))
+            .unwrap_or(&[])
     }
 }
 
@@ -100,13 +116,16 @@ fn archive_err(path: &Path, kind: io::ErrorKind, msg: impl Into<String>) -> Head
 
 #[inline]
 fn is_zstd_magic(head: &[u8]) -> bool {
-    if head.len() < 4 {
+    let Some(magic) = head.get(..4) else {
         return false;
-    }
-    if head[..4] == ZSTD_MAGIC {
+    };
+    if magic == ZSTD_MAGIC {
         return true;
     }
-    let le = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+    let Ok(arr) = <[u8; 4]>::try_from(magic) else {
+        return false;
+    };
+    let le = u32::from_le_bytes(arr);
     (le & ZSTD_SKIPPABLE_MASK) == ZSTD_SKIPPABLE_BASE
 }
 
@@ -115,7 +134,7 @@ fn contains_grib_magic(data: &[u8]) -> bool {
     if data.len() < 8 {
         return false;
     }
-    if &data[..4] == b"GRIB" {
+    if data.get(..4) == Some(b"GRIB".as_slice()) {
         return true;
     }
     data.windows(4).any(|w| w == b"GRIB")
@@ -127,20 +146,24 @@ fn contains_grib_magic(data: &[u8]) -> bool {
 /// ZIP, GZIP, ZSTD (standard or skippable/seekable frame), or POSIX USTAR/PAX TAR.
 #[inline]
 pub fn detect_container_kind_from_prefix(head: &[u8]) -> Option<ContainerKind> {
-    if head.len() >= 4 && &head[..4] == b"GRIB" {
+    if head.get(..4) == Some(b"GRIB".as_slice()) {
         return None;
     }
-    if head.len() >= 4 && (head[..4] == ZIP_LFH_SIG || head[..4] == ZIP_EOCD_SIG) {
-        return Some(ContainerKind::Zip);
+    if let Some(p) = head.get(..4) {
+        if p == ZIP_LFH_SIG || p == ZIP_EOCD_SIG {
+            return Some(ContainerKind::Zip);
+        }
     }
-    if head.len() >= 2 && head[0] == 0x1F && head[1] == 0x8B {
+    if head.first() == Some(&0x1F) && head.get(1) == Some(&0x8B) {
         return Some(ContainerKind::Gzip);
     }
     if head.len() >= 4 && is_zstd_magic(head) {
         return Some(ContainerKind::Zstd);
     }
-    if head.len() >= TAR_BLOCK_SIZE && is_tar_header_block(&head[..TAR_BLOCK_SIZE]) {
-        return Some(ContainerKind::Tar);
+    if let Some(block) = head.get(..TAR_BLOCK_SIZE) {
+        if is_tar_header_block(block) {
+            return Some(ContainerKind::Tar);
+        }
     }
     None
 }
@@ -153,18 +176,23 @@ pub fn is_container_path(path: &Path) -> bool {
     let mut head = [0u8; TAR_BLOCK_SIZE];
     let mut total = 0usize;
     while total < head.len() {
-        match f.read(&mut head[total..]) {
+        let Some(dst) = head.get_mut(total..) else {
+            break;
+        };
+        match f.read(dst) {
             Ok(0) => break,
             Ok(n) => {
-                total += n;
-                if total >= 4 && &head[..4] == b"GRIB" {
+                total = total.saturating_add(n);
+                if total >= 4 && head.get(..4) == Some(b"GRIB".as_slice()) {
                     return false;
                 }
             }
             Err(_) => return false,
         }
     }
-    detect_container_kind_from_prefix(&head[..total]).is_some()
+    head.get(..total)
+        .and_then(detect_container_kind_from_prefix)
+        .is_some()
 }
 
 /// Resolve the decompressed-byte limit from `GRIBX_MAX_ARCHIVE_BYTES` or [`DEFAULT_MAX_ARCHIVE_BYTES`].
@@ -225,6 +253,56 @@ pub fn open_container_chunks(
     open_container_chunks_with_limits(mmap, path, kind, DEFAULT_MAX_ARCHIVE_MEMBERS, max_bytes)
 }
 
+/// Extract ordered GRIB byte chunks from an in-memory archive or compressed buffer with explicit limits.
+pub fn open_container_bytes_with_limits(
+    bytes: Vec<u8>,
+    path: &Path,
+    kind: ContainerKind,
+    max_members: usize,
+    max_bytes: usize,
+) -> Result<Vec<Arc<dyn SharedBytes>>, HeaderError> {
+    let owner: Arc<dyn SharedBytes> = Arc::new(OwnedVecBytes(bytes));
+    open_container_shared_with_limits(owner, path, kind, max_members, max_bytes)
+}
+
+fn open_container_shared_with_limits(
+    owner: Arc<dyn SharedBytes>,
+    path: &Path,
+    kind: ContainerKind,
+    max_members: usize,
+    max_bytes: usize,
+) -> Result<Vec<Arc<dyn SharedBytes>>, HeaderError> {
+    let data = owner.as_slice();
+    match kind {
+        ContainerKind::Zip => parse_zip_chunks(owner.clone(), path, max_members, max_bytes),
+        ContainerKind::Tar => {
+            let data_len = data.len();
+            parse_tar_slice(data, data_len, path, max_members, &|offset, len| {
+                Arc::new(SharedSlice {
+                    owner: Arc::clone(&owner),
+                    offset,
+                    len,
+                })
+            })
+        }
+        ContainerKind::Gzip => {
+            let decompressed = read_bounded(
+                MultiGzDecoder::new(Cursor::new(data)),
+                max_bytes,
+                path,
+                "gzip",
+            )?;
+            finalize_decompressed_stream(decompressed, path, max_members)
+        }
+        ContainerKind::Zstd => {
+            let decoder = zstd::stream::read::Decoder::with_buffer(Cursor::new(data))
+                .map_err(|e| archive_err(path, e.kind(), format!("invalid zstd stream: {e}")))?;
+            let decompressed = read_bounded(decoder, max_bytes, path, "zstd")?;
+            finalize_decompressed_stream(decompressed, path, max_members)
+        }
+    }
+}
+
 pub(crate) fn open_container_chunks_with_limits(
     mmap: Arc<Mmap>,
     path: &Path,
@@ -232,13 +310,18 @@ pub(crate) fn open_container_chunks_with_limits(
     max_members: usize,
     max_bytes: usize,
 ) -> Result<Vec<Arc<dyn SharedBytes>>, HeaderError> {
+    let data_len = mmap.len();
     match kind {
-        ContainerKind::Zip => parse_zip_chunks(mmap, path, max_members, max_bytes),
+        ContainerKind::Zip => {
+            let owner: Arc<dyn SharedBytes> = Arc::new(MmapSlice {
+                mmap,
+                offset: 0,
+                len: data_len,
+            });
+            parse_zip_chunks(owner, path, max_members, max_bytes)
+        }
         ContainerKind::Tar => {
-            let data_len = mmap.len();
             let data_ref: &[u8] = &mmap[..];
-            // SAFETY: `data_ref` borrows `mmap`, which is cloned into each `MmapSlice` chunk.
-            // We only pass `data_ref` to `parse_tar_slice` within this scope.
             parse_tar_slice(data_ref, data_len, path, max_members, &|offset, len| {
                 Arc::new(MmapSlice {
                     mmap: Arc::clone(&mmap),
@@ -273,7 +356,9 @@ fn finalize_decompressed_stream(
     if decompressed.is_empty() {
         return Ok(Vec::new());
     }
-    if decompressed.len() >= TAR_BLOCK_SIZE && is_tar_header_block(&decompressed[..TAR_BLOCK_SIZE])
+    if decompressed
+        .get(..TAR_BLOCK_SIZE)
+        .is_some_and(is_tar_header_block)
     {
         let total_len = decompressed.len();
         let owner: Arc<dyn SharedBytes> = Arc::new(OwnedVecBytes(decompressed));
@@ -334,7 +419,9 @@ fn read_bounded<R: Read>(
                 ),
             ));
         }
-        out.extend_from_slice(&buf[..n]);
+        if let Some(slice) = buf.get(..n) {
+            out.extend_from_slice(slice);
+        }
     }
     Ok(out)
 }
@@ -344,34 +431,44 @@ fn read_bounded<R: Read>(
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn u16_le(b: &[u8]) -> u16 {
-    u16::from_le_bytes([b[0], b[1]])
+fn slice_at(b: &[u8], off: usize, len: usize) -> Option<&[u8]> {
+    let end = off.checked_add(len)?;
+    b.get(off..end)
 }
 
 #[inline]
-fn u32_le(b: &[u8]) -> u32 {
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+fn u16_le_at(b: &[u8], off: usize) -> Option<u16> {
+    let arr: [u8; 2] = slice_at(b, off, 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(arr))
 }
 
 #[inline]
-fn u64_le(b: &[u8]) -> u64 {
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+fn u32_le_at(b: &[u8], off: usize) -> Option<u32> {
+    let arr: [u8; 4] = slice_at(b, off, 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+#[inline]
+fn u64_le_at(b: &[u8], off: usize) -> Option<u64> {
+    let arr: [u8; 8] = slice_at(b, off, 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
 }
 
 fn find_zip_eocd(data: &[u8], path: &Path) -> Result<usize, HeaderError> {
-    if data.len() < 22 {
+    let Some(max_off) = data.len().checked_sub(22) else {
         return Err(archive_err(
             path,
             io::ErrorKind::InvalidData,
             "truncated ZIP archive (shorter than 22-byte EOCD)",
         ));
-    }
-    let min_off = data.len().saturating_sub(22 + 65535);
-    let max_off = data.len() - 22;
+    };
+    let min_off = data.len().saturating_sub(22usize.saturating_add(65535));
     for pos in (min_off..=max_off).rev() {
-        if data[pos..pos + 4] == ZIP_EOCD_SIG {
-            let comment_len = u16_le(&data[pos + 20..pos + 22]) as usize;
-            if pos + 22 + comment_len == data.len() {
+        if slice_at(data, pos, 4) == Some(ZIP_EOCD_SIG.as_slice()) {
+            let Some(comment_len) = u16_le_at(data, pos.saturating_add(20)).map(usize::from) else {
+                continue;
+            };
+            if pos.checked_add(22).and_then(|v| v.checked_add(comment_len)) == Some(data.len()) {
                 return Ok(pos);
             }
         }
@@ -397,57 +494,54 @@ fn parse_zip64_extra(
     path: &Path,
 ) -> Result<Zip64Fields, HeaderError> {
     let mut pos = 0usize;
-    while pos + 4 <= extra.len() {
-        let header_id = u16_le(&extra[pos..pos + 2]);
-        let data_size = u16_le(&extra[pos + 2..pos + 4]) as usize;
-        pos += 4;
-        if pos + data_size > extra.len() {
+    while let (Some(header_id), Some(data_size)) = (
+        u16_le_at(extra, pos),
+        u16_le_at(extra, pos.saturating_add(2)).map(usize::from),
+    ) {
+        pos = pos.saturating_add(4);
+        let Some(block) = slice_at(extra, pos, data_size) else {
             return Err(archive_err(
                 path,
                 io::ErrorKind::InvalidData,
                 "truncated ZIP extra field",
             ));
-        }
+        };
         if header_id == 0x0001 {
-            let block = &extra[pos..pos + data_size];
             let mut cur = 0usize;
             let uncomp = if need_uncomp {
-                if cur + 8 > block.len() {
+                let Some(v) = u64_le_at(block, cur) else {
                     return Err(archive_err(
                         path,
                         io::ErrorKind::InvalidData,
                         "truncated Zip64 uncompressed size in extra field",
                     ));
-                }
-                let v = u64_le(&block[cur..cur + 8]);
-                cur += 8;
+                };
+                cur = cur.saturating_add(8);
                 Some(v)
             } else {
                 None
             };
             let comp = if need_comp {
-                if cur + 8 > block.len() {
+                let Some(v) = u64_le_at(block, cur) else {
                     return Err(archive_err(
                         path,
                         io::ErrorKind::InvalidData,
                         "truncated Zip64 compressed size in extra field",
                     ));
-                }
-                let v = u64_le(&block[cur..cur + 8]);
-                cur += 8;
+                };
+                cur = cur.saturating_add(8);
                 Some(v)
             } else {
                 None
             };
             let offset = if need_offset {
-                if cur + 8 > block.len() {
+                let Some(v) = u64_le_at(block, cur) else {
                     return Err(archive_err(
                         path,
                         io::ErrorKind::InvalidData,
                         "truncated Zip64 local header offset in extra field",
                     ));
-                }
-                let v = u64_le(&block[cur..cur + 8]);
+                };
                 Some(v)
             } else {
                 None
@@ -458,7 +552,7 @@ fn parse_zip64_extra(
                 offset,
             });
         }
-        pos += data_size;
+        pos = pos.saturating_add(data_size);
     }
     Err(archive_err(
         path,
@@ -468,33 +562,41 @@ fn parse_zip64_extra(
 }
 
 fn parse_zip_chunks(
-    mmap: Arc<Mmap>,
+    owner: Arc<dyn SharedBytes>,
     path: &Path,
     max_members: usize,
     max_bytes: usize,
 ) -> Result<Vec<Arc<dyn SharedBytes>>, HeaderError> {
-    let data = &mmap[..];
+    let data = owner.as_slice();
     let eocd_off = find_zip_eocd(data, path)?;
+    let corrupt_eocd = || archive_err(path, io::ErrorKind::InvalidData, "truncated ZIP EOCD");
 
-    let disk_num = u16_le(&data[eocd_off + 4..eocd_off + 6]);
-    let cd_disk = u16_le(&data[eocd_off + 6..eocd_off + 8]);
-    let disk_entries = u16_le(&data[eocd_off + 8..eocd_off + 10]);
-    let total_entries_16 = u16_le(&data[eocd_off + 10..eocd_off + 12]);
-    let cd_size_32 = u32_le(&data[eocd_off + 12..eocd_off + 16]);
-    let cd_offset_32 = u32_le(&data[eocd_off + 16..eocd_off + 20]);
+    let disk_num = u16_le_at(data, eocd_off.saturating_add(4)).ok_or_else(corrupt_eocd)?;
+    let cd_disk = u16_le_at(data, eocd_off.saturating_add(6)).ok_or_else(corrupt_eocd)?;
+    let disk_entries = u16_le_at(data, eocd_off.saturating_add(8)).ok_or_else(corrupt_eocd)?;
+    let total_entries_16 = u16_le_at(data, eocd_off.saturating_add(10)).ok_or_else(corrupt_eocd)?;
+    let cd_size_32 = u32_le_at(data, eocd_off.saturating_add(12)).ok_or_else(corrupt_eocd)?;
+    let cd_offset_32 = u32_le_at(data, eocd_off.saturating_add(16)).ok_or_else(corrupt_eocd)?;
 
     let (total_entries, cd_size, cd_offset) =
         if total_entries_16 == 0xFFFF || cd_size_32 == 0xFFFF_FFFF || cd_offset_32 == 0xFFFF_FFFF {
-            if eocd_off < 20 || data[eocd_off - 20..eocd_off - 16] != ZIP64_LOCATOR_SIG {
+            let Some(loc_off) = eocd_off.checked_sub(20) else {
+                return Err(archive_err(
+                    path,
+                    io::ErrorKind::InvalidData,
+                    "invalid Zip64 archive: Zip64 EOCD locator not found",
+                ));
+            };
+            if slice_at(data, loc_off, 4) != Some(ZIP64_LOCATOR_SIG.as_slice()) {
                 return Err(archive_err(
                     path,
                     io::ErrorKind::InvalidData,
                     "invalid Zip64 archive: Zip64 EOCD locator not found",
                 ));
             }
-            let loc_off = eocd_off - 20;
-            let z64_disk = u32_le(&data[loc_off + 4..loc_off + 8]);
-            let z64_total_disks = u32_le(&data[loc_off + 16..loc_off + 20]);
+            let z64_disk = u32_le_at(data, loc_off.saturating_add(4)).ok_or_else(corrupt_eocd)?;
+            let z64_total_disks =
+                u32_le_at(data, loc_off.saturating_add(16)).ok_or_else(corrupt_eocd)?;
             if z64_disk != 0 || z64_total_disks != 1 {
                 return Err(archive_err(
                     path,
@@ -502,16 +604,17 @@ fn parse_zip_chunks(
                     "multi-disk Zip64 archives are not supported",
                 ));
             }
-            let z64_eocd_off =
-                usize::try_from(u64_le(&data[loc_off + 8..loc_off + 16])).map_err(|_| {
-                    archive_err(
-                        path,
-                        io::ErrorKind::InvalidData,
-                        "Zip64 EOCD offset overflows platform usize",
-                    )
-                })?;
+            let z64_eocd_raw =
+                u64_le_at(data, loc_off.saturating_add(8)).ok_or_else(corrupt_eocd)?;
+            let z64_eocd_off = usize::try_from(z64_eocd_raw).map_err(|_| {
+                archive_err(
+                    path,
+                    io::ErrorKind::InvalidData,
+                    "Zip64 EOCD offset overflows platform usize",
+                )
+            })?;
             if z64_eocd_off.checked_add(56).is_none_or(|end| end > loc_off)
-                || data[z64_eocd_off..z64_eocd_off + 4] != ZIP64_EOCD_SIG
+                || slice_at(data, z64_eocd_off, 4) != Some(ZIP64_EOCD_SIG.as_slice())
             {
                 return Err(archive_err(
                     path,
@@ -519,9 +622,12 @@ fn parse_zip_chunks(
                     "invalid Zip64 End of Central Directory record",
                 ));
             }
-            let entries_64 = u64_le(&data[z64_eocd_off + 32..z64_eocd_off + 40]);
-            let cd_size_64 = u64_le(&data[z64_eocd_off + 40..z64_eocd_off + 48]);
-            let cd_off_64 = u64_le(&data[z64_eocd_off + 48..z64_eocd_off + 56]);
+            let entries_64 =
+                u64_le_at(data, z64_eocd_off.saturating_add(32)).ok_or_else(corrupt_eocd)?;
+            let cd_size_64 =
+                u64_le_at(data, z64_eocd_off.saturating_add(40)).ok_or_else(corrupt_eocd)?;
+            let cd_off_64 =
+                u64_le_at(data, z64_eocd_off.saturating_add(48)).ok_or_else(corrupt_eocd)?;
             (
                 usize::try_from(entries_64).map_err(|_| {
                     archive_err(
@@ -554,9 +660,9 @@ fn parse_zip_chunks(
                 ));
             }
             (
-                total_entries_16 as usize,
-                cd_size_32 as usize,
-                cd_offset_32 as usize,
+                usize::from(total_entries_16),
+                usize::try_from(cd_size_32).unwrap_or(usize::MAX),
+                usize::try_from(cd_offset_32).unwrap_or(usize::MAX),
             )
         };
 
@@ -588,26 +694,47 @@ fn parse_zip_chunks(
     let mut total_decompressed = 0usize;
 
     for entry_idx in 0..total_entries {
-        if cd_pos + 46 > cd_end || data[cd_pos..cd_pos + 4] != ZIP_CD_SIG {
+        if cd_pos.checked_add(46).is_none_or(|e| e > cd_end)
+            || slice_at(data, cd_pos, 4) != Some(ZIP_CD_SIG.as_slice())
+        {
             return Err(archive_err(
                 path,
                 io::ErrorKind::InvalidData,
                 format!("corrupted ZIP central directory entry #{entry_idx}"),
             ));
         }
+        let corrupt_cd = || {
+            archive_err(
+                path,
+                io::ErrorKind::InvalidData,
+                format!("truncated ZIP central directory entry #{entry_idx}"),
+            )
+        };
 
-        let flags = u16_le(&data[cd_pos + 8..cd_pos + 10]);
-        let method = u16_le(&data[cd_pos + 10..cd_pos + 12]);
-        let expected_crc = u32_le(&data[cd_pos + 16..cd_pos + 20]);
-        let comp_size_32 = u32_le(&data[cd_pos + 20..cd_pos + 24]);
-        let uncomp_size_32 = u32_le(&data[cd_pos + 24..cd_pos + 28]);
-        let name_len = u16_le(&data[cd_pos + 28..cd_pos + 30]) as usize;
-        let extra_len = u16_le(&data[cd_pos + 30..cd_pos + 32]) as usize;
-        let comment_len = u16_le(&data[cd_pos + 32..cd_pos + 34]) as usize;
-        let lfh_offset_32 = u32_le(&data[cd_pos + 42..cd_pos + 46]);
+        let flags = u16_le_at(data, cd_pos.saturating_add(8)).ok_or_else(corrupt_cd)?;
+        let method = u16_le_at(data, cd_pos.saturating_add(10)).ok_or_else(corrupt_cd)?;
+        let expected_crc = u32_le_at(data, cd_pos.saturating_add(16)).ok_or_else(corrupt_cd)?;
+        let comp_size_32 = u32_le_at(data, cd_pos.saturating_add(20)).ok_or_else(corrupt_cd)?;
+        let uncomp_size_32 = u32_le_at(data, cd_pos.saturating_add(24)).ok_or_else(corrupt_cd)?;
+        let name_len = u16_le_at(data, cd_pos.saturating_add(28))
+            .map(usize::from)
+            .ok_or_else(corrupt_cd)?;
+        let extra_len = u16_le_at(data, cd_pos.saturating_add(30))
+            .map(usize::from)
+            .ok_or_else(corrupt_cd)?;
+        let comment_len = u16_le_at(data, cd_pos.saturating_add(32))
+            .map(usize::from)
+            .ok_or_else(corrupt_cd)?;
+        let lfh_offset_32 = u32_le_at(data, cd_pos.saturating_add(42)).ok_or_else(corrupt_cd)?;
 
-        let name_start = cd_pos + 46;
-        let extra_start = name_start + name_len;
+        let name_start = cd_pos.saturating_add(46);
+        let extra_start = name_start.checked_add(name_len).ok_or_else(|| {
+            archive_err(
+                path,
+                io::ErrorKind::InvalidData,
+                "ZIP CD record size overflow",
+            )
+        })?;
         let next_cd_pos = extra_start
             .checked_add(extra_len)
             .and_then(|v| v.checked_add(comment_len))
@@ -626,8 +753,8 @@ fn parse_zip_chunks(
             ));
         }
 
-        let name_bytes = &data[name_start..extra_start];
-        let extra_bytes = &data[extra_start..extra_start + extra_len];
+        let name_bytes = slice_at(data, name_start, name_len).ok_or_else(corrupt_cd)?;
+        let extra_bytes = slice_at(data, extra_start, extra_len).ok_or_else(corrupt_cd)?;
         cd_pos = next_cd_pos;
 
         let need_uncomp = uncomp_size_32 == 0xFFFF_FFFF;
@@ -663,7 +790,7 @@ fn parse_zip_chunks(
         }
 
         if lfh_offset.checked_add(30).is_none_or(|end| end > cd_offset)
-            || data[lfh_offset..lfh_offset + 4] != ZIP_LFH_SIG
+            || slice_at(data, lfh_offset, 4) != Some(ZIP_LFH_SIG.as_slice())
         {
             return Err(archive_err(
                 path,
@@ -671,8 +798,12 @@ fn parse_zip_chunks(
                 format!("corrupted ZIP local file header at offset {lfh_offset}"),
             ));
         }
-        let lfh_name_len = u16_le(&data[lfh_offset + 26..lfh_offset + 28]) as usize;
-        let lfh_extra_len = u16_le(&data[lfh_offset + 28..lfh_offset + 30]) as usize;
+        let lfh_name_len = u16_le_at(data, lfh_offset.saturating_add(26))
+            .map(usize::from)
+            .ok_or_else(corrupt_cd)?;
+        let lfh_extra_len = u16_le_at(data, lfh_offset.saturating_add(28))
+            .map(usize::from)
+            .ok_or_else(corrupt_cd)?;
         let data_start = lfh_offset
             .checked_add(30)
             .and_then(|v| v.checked_add(lfh_name_len))
@@ -695,10 +826,16 @@ fn parse_zip_chunks(
             ));
         }
 
-        let payload = &data[data_start..data_end];
+        let Some(payload) = slice_at(data, data_start, comp_size) else {
+            return Err(archive_err(
+                path,
+                io::ErrorKind::InvalidData,
+                "ZIP member payload out of bounds",
+            ));
+        };
         match method {
             0 => {
-                // STORE: zero-copy sub-slice on Arc<Mmap>.
+                // STORE: zero-copy sub-slice on shared backing owner.
                 if comp_size != uncomp_size {
                     let name_disp = String::from_utf8_lossy(name_bytes);
                     return Err(archive_err(
@@ -710,8 +847,8 @@ fn parse_zip_chunks(
                     ));
                 }
                 if contains_grib_magic(payload) {
-                    chunks.push(Arc::new(MmapSlice {
-                        mmap: Arc::clone(&mmap),
+                    chunks.push(Arc::new(SharedSlice {
+                        owner: Arc::clone(&owner),
                         offset: data_start,
                         len: comp_size,
                     }));
@@ -757,7 +894,7 @@ fn parse_zip_chunks(
                         ),
                     ));
                 }
-                total_decompressed += decompressed.len();
+                total_decompressed = total_decompressed.saturating_add(decompressed.len());
                 if contains_grib_magic(&decompressed) {
                     chunks.push(Arc::new(OwnedVecBytes(decompressed)));
                 }
@@ -782,27 +919,28 @@ fn parse_zip_chunks(
 
 #[inline]
 fn is_tar_header_block(block: &[u8]) -> bool {
-    if block.len() < TAR_BLOCK_SIZE {
-        return false;
-    }
     // POSIX USTAR (`ustar\0`) or GNU/PAX (`ustar `).
-    if &block[257..262] != b"ustar" {
+    if block.len() < TAR_BLOCK_SIZE || block.get(257..262) != Some(b"ustar".as_slice()) {
         return false;
     }
     verify_tar_checksum(block)
 }
 
 fn verify_tar_checksum(block: &[u8]) -> bool {
-    let Some(stored) = parse_tar_octal(&block[148..156]) else {
+    let Some(stored) = block.get(148..156).and_then(parse_tar_octal) else {
+        return false;
+    };
+    let Some(hdr) = block.get(..TAR_BLOCK_SIZE) else {
         return false;
     };
     let mut sum: u64 = 0;
-    for (idx, &b) in block[..TAR_BLOCK_SIZE].iter().enumerate() {
-        if (148..156).contains(&idx) {
-            sum += u64::from(b' ');
+    for (idx, &b) in hdr.iter().enumerate() {
+        let term = if (148..156).contains(&idx) {
+            u64::from(b' ')
         } else {
-            sum += u64::from(b);
-        }
+            u64::from(b)
+        };
+        sum = sum.saturating_add(term);
     }
     sum == stored
 }
@@ -821,23 +959,25 @@ fn parse_tar_octal(field: &[u8]) -> Option<u64> {
             return None;
         }
         saw_digit = true;
-        val = val.checked_mul(8)?.checked_add(u64::from(b - b'0'))?;
+        val = val
+            .checked_mul(8)?
+            .checked_add(u64::from(b.saturating_sub(b'0')))?;
     }
     saw_digit.then_some(val)
 }
 
 fn parse_tar_size(field: &[u8], path: &Path) -> Result<usize, HeaderError> {
-    if field.is_empty() {
+    let Some((&first, rest)) = field.split_first() else {
         return Err(archive_err(
             path,
             io::ErrorKind::InvalidData,
             "empty TAR size field",
         ));
-    }
-    let val_u64 = if (field[0] & 0x80) != 0 {
+    };
+    let val_u64 = if (first & 0x80) != 0 {
         // GNU base-256 unsigned big-endian encoding.
-        let mut acc: u64 = u64::from(field[0] & 0x7F);
-        for &b in &field[1..] {
+        let mut acc: u64 = u64::from(first & 0x7F);
+        for &b in rest {
             acc = acc
                 .checked_shl(8)
                 .and_then(|v| v.checked_add(u64::from(b)))
@@ -863,16 +1003,19 @@ fn parse_tar_size(field: &[u8], path: &Path) -> Result<usize, HeaderError> {
 
 fn parse_pax_size_override(payload: &[u8]) -> Option<usize> {
     let mut pos = 0usize;
-    while pos < payload.len() {
-        let rel_space = payload[pos..].iter().position(|&b| b == b' ')?;
-        let len_str = std::str::from_utf8(&payload[pos..pos + rel_space]).ok()?;
+    while let Some(tail) = payload.get(pos..) {
+        if tail.is_empty() {
+            break;
+        }
+        let rel_space = tail.iter().position(|&b| b == b' ')?;
+        let len_str = std::str::from_utf8(tail.get(..rel_space)?).ok()?;
         let rec_len: usize = len_str.parse().ok()?;
         let rec_end = pos.checked_add(rec_len)?;
         let val_start = pos.checked_add(rel_space)?.checked_add(1)?;
         if rec_len == 0 || rec_end > payload.len() || val_start > rec_end {
             break;
         }
-        let rec = &payload[val_start..rec_end];
+        let rec = payload.get(val_start..rec_end)?;
         let trimmed = rec.strip_suffix(b"\n").unwrap_or(rec);
         if let Some(val_bytes) = trimmed.strip_prefix(b"size=") {
             if let Ok(s) = std::str::from_utf8(val_bytes) {
@@ -901,8 +1044,13 @@ where
     let mut member_count = 0usize;
     let mut pax_size_override: Option<usize> = None;
 
-    while pos + TAR_BLOCK_SIZE <= total_len {
-        let hdr = &data[pos..pos + TAR_BLOCK_SIZE];
+    while pos
+        .checked_add(TAR_BLOCK_SIZE)
+        .is_some_and(|e| e <= total_len)
+    {
+        let Some(hdr) = slice_at(data, pos, TAR_BLOCK_SIZE) else {
+            break;
+        };
         if hdr.iter().all(|&b| b == 0) {
             break;
         }
@@ -914,11 +1062,12 @@ where
             ));
         }
 
-        let raw_size = parse_tar_size(&hdr[124..136], path)?;
+        let size_field = hdr.get(124..136).unwrap_or(&[]);
+        let raw_size = parse_tar_size(size_field, path)?;
         let size = pax_size_override.take().unwrap_or(raw_size);
-        let typeflag = hdr[156];
+        let typeflag = hdr.get(156).copied().unwrap_or(0);
 
-        let payload_start = pos + TAR_BLOCK_SIZE;
+        let payload_start = pos.saturating_add(TAR_BLOCK_SIZE);
         let payload_end = payload_start.checked_add(size).ok_or_else(|| {
             archive_err(
                 path,
@@ -933,9 +1082,16 @@ where
                 format!("truncated TAR entry at byte offset {pos}"),
             ));
         }
+        let Some(payload_slice) = data.get(payload_start..payload_end) else {
+            return Err(archive_err(
+                path,
+                io::ErrorKind::UnexpectedEof,
+                format!("truncated TAR entry at byte offset {pos}"),
+            ));
+        };
         let padded_size = size
-            .checked_add(TAR_BLOCK_SIZE - 1)
-            .map(|v| v & !(TAR_BLOCK_SIZE - 1))
+            .checked_add(TAR_BLOCK_SIZE.saturating_sub(1))
+            .map(|v| v & !TAR_BLOCK_SIZE.saturating_sub(1))
             .ok_or_else(|| {
                 archive_err(path, io::ErrorKind::InvalidData, "TAR padded size overflow")
             })?;
@@ -946,13 +1102,13 @@ where
         match typeflag {
             b'x' => {
                 // PAX per-file extended header: extract `size=` override for the next file.
-                pax_size_override = parse_pax_size_override(&data[payload_start..payload_end]);
+                pax_size_override = parse_pax_size_override(payload_slice);
             }
             b'g' | b'L' | b'K' => {
                 // Global PAX header or GNU longname/longlink metadata: skip payload.
             }
             b'0' | 0 => {
-                member_count += 1;
+                member_count = member_count.saturating_add(1);
                 if member_count > max_members {
                     return Err(archive_err(
                         path,
@@ -960,7 +1116,7 @@ where
                         format!("TAR archive exceeds maximum member limit of {max_members}"),
                     ));
                 }
-                if contains_grib_magic(&data[payload_start..payload_end]) {
+                if contains_grib_magic(payload_slice) {
                     chunks.push(make_slice(payload_start, size));
                 }
             }

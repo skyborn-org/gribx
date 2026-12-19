@@ -3370,7 +3370,11 @@ pub fn get_or_build_jump_plan<'a>(
         &meta.grid,
     )?);
     let _ = slot.set(built);
-    Ok(slot.get().expect("OnceLock just populated").as_ref())
+    slot.get()
+        .map(Arc::as_ref)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "failed to populate jump plan slot".to_string(),
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3400,19 +3404,7 @@ fn decode_ranges_batch_slice<T: OutputSliceElement>(
         };
         let data = file.submessage_bytes(file_idx);
         let plan = get_or_build_jump_plan(file, metas, orig_indices, plans, idx)?;
-        if is_identity {
-            let mut os = T::into_output_slice(&mut chunk[..total_pts]);
-            decode_grib_ranges(
-                data,
-                &subs[file_idx],
-                &metas[idx].grid,
-                Some(plan),
-                opts,
-                ranges,
-                &mut os,
-            )
-        } else {
-            let map = gather_map.expect("non-identity implies gather_map");
+        if let Some(map) = gather_map.filter(|_| !is_identity) {
             let mut scratch = vec![T::default(); total_pts];
             let mut os = T::into_output_slice(&mut scratch);
             decode_grib_ranges(
@@ -3428,6 +3420,17 @@ fn decode_ranges_batch_slice<T: OutputSliceElement>(
                 *dst = scratch[u_idx];
             }
             Ok(())
+        } else {
+            let mut os = T::into_output_slice(&mut chunk[..total_pts]);
+            decode_grib_ranges(
+                data,
+                &subs[file_idx],
+                &metas[idx].grid,
+                Some(plan),
+                opts,
+                ranges,
+                &mut os,
+            )
         }
     };
 

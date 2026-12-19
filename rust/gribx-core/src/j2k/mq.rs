@@ -153,22 +153,42 @@ impl MqEncoder {
     fn byteout(&mut self) {
         let bp = self.buf.len() - 1;
         if self.buf[bp] == 0xFF {
-            self.buf.push((self.c >> 20) as u8);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "MQ byte-stuffing emits the low 8 bits after 0xFF"
+            )]
+            let out_byte = (self.c >> 20) as u8;
+            self.buf.push(out_byte);
             self.c &= 0xF_FFFF;
             self.ct = 7;
         } else if (self.c & 0x800_0000) == 0 {
-            self.buf.push((self.c >> 19) as u8);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "MQ carry-free emission writes the low 8 bits of c >> 19"
+            )]
+            let out_byte = (self.c >> 19) as u8;
+            self.buf.push(out_byte);
             self.c &= 0x7_FFFF;
             self.ct = 8;
         } else {
             self.buf[bp] = self.buf[bp].wrapping_add(1);
             if self.buf[bp] == 0xFF {
                 self.c &= 0x7FF_FFFF;
-                self.buf.push((self.c >> 20) as u8);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "MQ carry-to-0xFF byte-stuffing emits the low 8 bits of c >> 20"
+                )]
+                let out_byte = (self.c >> 20) as u8;
+                self.buf.push(out_byte);
                 self.c &= 0xF_FFFF;
                 self.ct = 7;
             } else {
-                self.buf.push((self.c >> 19) as u8);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "MQ carry-propagated emission writes the low 8 bits of c >> 19"
+                )]
+                let out_byte = (self.c >> 19) as u8;
+                self.buf.push(out_byte);
                 self.c &= 0x7_FFFF;
                 self.ct = 8;
             }
@@ -257,7 +277,7 @@ impl MqEncoder {
             total_len: replace_from + copy_len,
             replace_from,
             tail,
-            tail_len: copy_len as u8,
+            tail_len: u8::try_from(copy_len).unwrap_or(0),
         }
     }
 
@@ -271,7 +291,7 @@ impl MqEncoder {
         self.byteout();
         self.c <<= self.ct;
         self.byteout();
-        if self.buf.len() > 1 && *self.buf.last().unwrap() == 0xFF {
+        if self.buf.len() > 1 && self.buf.last() == Some(&0xFF) {
             self.buf.pop();
         }
     }
