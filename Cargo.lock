@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "gribx-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "gribx-defc"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "thiserror",
  "zstd",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "gribx-py"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "gribx-core",
  "gribx-registry",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "gribx-registry"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "gribx-defc",
  "thiserror",
