@@ -40,6 +40,13 @@ NO_NUMPY_TOP_MODULES = frozenset(
 )
 
 DEAD_CODE_RE = re.compile(r"allow\([^)]*dead_code")
+ALLOW_SAFETY_CLIPPY_RE = re.compile(
+    r"allow\([^)]*clippy::(?:"
+    r"panic|panic_in_result_fn|unwrap_used|expect_used|undocumented_unsafe_blocks|"
+    r"arithmetic_side_effects|indexing_slicing|cast_possible_truncation|"
+    r"cast_sign_loss|cast_possible_wrap"
+    r")\b"
+)
 RUST_MILESTONE_TEST_RE = re.compile(r"\bfn\s+test_(?:phase|audit)")
 PY_MILESTONE_TEST_RE = re.compile(r"\bdef\s+test_(?:phase|audit)")
 INTERNAL_LIB_NAME_RE = re.compile(
@@ -112,7 +119,7 @@ def scan_privacy_and_local_paths(root: pathlib.Path) -> list[str]:
     """Fail if tracked source, test, tool, workflow, or doc files leak local/private strings."""
     errors: list[str] = []
     candidates = list(
-        _iter_tracked_files(root, ("rust", "src", "tests", "tools", ".github", "docs"))
+        _iter_tracked_files(root, ("rust", "src", "tests", "tools", "fuzz", ".github", "docs"))
     )
     candidates.extend(sorted(p for p in root.glob("*.md") if p.is_file()))
     seen: set[pathlib.Path] = set()
@@ -263,6 +270,12 @@ def check_diff_added_line(path_str: str, lineno: str, line: str) -> str | None:
     if path_str.startswith("rust/") and path_str.endswith(".rs"):
         if DEAD_CODE_RE.search(line):
             return f"new #[allow(dead_code)] in PR diff: {path_str}:{lineno}: {line.strip()}"
+        if ALLOW_SAFETY_CLIPPY_RE.search(line):
+            return (
+                f"new bare #[allow(clippy::...)] safety suppression in PR diff "
+                f"(fix the site or use #[expect(clippy::..., reason = \"...\")]): "
+                f"{path_str}:{lineno}: {line.strip()}"
+            )
         if RUST_MILESTONE_TEST_RE.search(line):
             return f"milestone test name in PR diff: {path_str}:{lineno}: {line.strip()}"
         if path_str.startswith("rust/gribx-py/src/") and pathlib.Path(path_str).name != "ffi.rs":

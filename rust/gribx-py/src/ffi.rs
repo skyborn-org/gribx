@@ -126,9 +126,15 @@ fn detach_impl<R: Send>(py: Python<'_>, scoped: bool, f: impl FnOnce() -> R + Se
     let mut f = Some(f);
     let mut out: Option<R> = None;
     let mut run = || {
-        out = Some(f.take().expect("detach closure invoked once")());
+        if let Some(cb) = f.take() {
+            out = Some(cb());
+        }
     };
     detach_dyn(py, scoped, &mut run);
+    #[expect(
+        clippy::expect_used,
+        reason = "detach_dyn always invokes run synchronously"
+    )]
     out.expect("detach closure output populated")
 }
 
@@ -165,9 +171,11 @@ impl OutputBuf {
     unsafe fn as_output_slice(&mut self) -> OutputSlice<'_> {
         match *self {
             Self::F32(ref ptr, len) => {
+                // SAFETY: Caller guarantees exclusive access to the live unaliased NumPy buffer of `len` f32 elements.
                 OutputSlice::F32(unsafe { std::slice::from_raw_parts_mut(ptr.0, len) })
             }
             Self::F64(ref ptr, len) => {
+                // SAFETY: Caller guarantees exclusive access to the live unaliased NumPy buffer of `len` f64 elements.
                 OutputSlice::F64(unsafe { std::slice::from_raw_parts_mut(ptr.0, len) })
             }
         }
@@ -200,11 +208,13 @@ fn alloc_uninit_array1<'py>(
 ) -> (Bound<'py, PyAny>, OutputBuf) {
     match dtype {
         CompactDtype::F32 => {
+            // SAFETY: Every element is overwritten by the decoder closure before returning to Python.
             let arr = unsafe { PyArray1::<f32>::new(py, len, false) };
             let ptr = SendMutPtr(arr.data());
             (arr.into_any(), OutputBuf::F32(ptr, len))
         }
         CompactDtype::F64 => {
+            // SAFETY: Every element is overwritten by the decoder closure before returning to Python.
             let arr = unsafe { PyArray1::<f64>::new(py, len, false) };
             let ptr = SendMutPtr(arr.data());
             (arr.into_any(), OutputBuf::F64(ptr, len))
@@ -223,11 +233,13 @@ fn alloc_uninit_array2<'py>(
         .ok_or_else(|| PyValueError::new_err("array buffer size overflow"))?;
     let pair = match dtype {
         CompactDtype::F32 => {
+            // SAFETY: `rows * cols` is overflow-checked above and every element is written before returning to Python.
             let arr = unsafe { PyArray2::<f32>::new(py, [rows, cols], false) };
             let ptr = SendMutPtr(arr.data());
             (arr.into_any(), OutputBuf::F32(ptr, len))
         }
         CompactDtype::F64 => {
+            // SAFETY: `rows * cols` is overflow-checked above and every element is written before returning to Python.
             let arr = unsafe { PyArray2::<f64>::new(py, [rows, cols], false) };
             let ptr = SendMutPtr(arr.data());
             (arr.into_any(), OutputBuf::F64(ptr, len))
@@ -244,6 +256,7 @@ fn run_fill_output_buf<'py, R: Send, E: Send>(
     map_err: impl FnOnce(Python<'py>, E) -> PyErr,
 ) -> PyResult<R> {
     let run = move || {
+        // SAFETY: The Python array object stays alive on this thread while the GIL is released and no other reference mutates it.
         let mut os = unsafe { buf.as_output_slice() };
         f(&mut os)
     };

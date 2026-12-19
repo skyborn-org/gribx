@@ -46,6 +46,7 @@ DOCS_ONLY_GLOBS: tuple[str, ...] = (
     ".github/ISSUE_TEMPLATE/*",
     ".github/ISSUE_TEMPLATE/**",
     ".github/PULL_REQUEST_TEMPLATE.md",
+    "fuzz/README.md",
 )
 
 GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
@@ -465,7 +466,50 @@ def build_local_commands(
                 "-D",
                 "clippy::correctness",
                 "-D",
+                "clippy::suspicious",
+                "-D",
                 "clippy::disallowed_methods",
+                "-D",
+                "clippy::todo",
+                "-D",
+                "clippy::unimplemented",
+            ]
+        )
+        commands.append(
+            prefix
+            + [
+                "cargo",
+                "clippy",
+                *clippy_flags,
+                "--lib",
+                "--bins",
+                "--profile",
+                "fast-test",
+                "--",
+                "-A",
+                "clippy::all",
+                "-D",
+                "clippy::correctness",
+                "-D",
+                "clippy::suspicious",
+                "-D",
+                "clippy::disallowed_methods",
+                "-D",
+                "clippy::panic",
+                "-D",
+                "clippy::panic_in_result_fn",
+                "-D",
+                "clippy::unwrap_used",
+                "-D",
+                "clippy::expect_used",
+                "-D",
+                "clippy::checked_conversions",
+                "-D",
+                "clippy::undocumented_unsafe_blocks",
+                "-D",
+                "clippy::todo",
+                "-D",
+                "clippy::unimplemented",
             ]
         )
         if plan.rust_crates:

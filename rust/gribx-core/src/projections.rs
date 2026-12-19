@@ -2020,7 +2020,7 @@ pub fn build_stretched_rotated_section3(
             msg: format!("pl sum {sum} overflows u32"),
         })?;
         let max_v = pl.iter().copied().max().unwrap_or(0);
-        let oct = if max_v <= u16::MAX as u32 {
+        let oct = if u16::try_from(max_v).is_ok() {
             2usize
         } else {
             4usize

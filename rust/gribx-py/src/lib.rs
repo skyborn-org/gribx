@@ -3506,6 +3506,7 @@ impl SharedBytes for PyBytesBacking {
         if self.len == 0 {
             &[]
         } else {
+            // SAFETY: Caller ensures `self.ptr` stays valid and immutable for `self.len` bytes.
             unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
         }
     }
@@ -3555,6 +3556,7 @@ impl SharedBytes for PyBufBacking {
         if self.len == 0 {
             &[]
         } else {
+            // SAFETY: Caller ensures `self.ptr` stays valid and immutable for `self.len` bytes.
             unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
         }
     }
@@ -4101,10 +4103,12 @@ fn get_or_build_jump_plan<'a>(
         &metas[index].grid,
     )?);
     let _ = plans[index].set(built);
-    Ok(plans[index]
+    plans[index]
         .get()
-        .expect("OnceLock just populated")
-        .as_ref())
+        .map(Arc::as_ref)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "failed to populate jump plan slot".to_string(),
+        })
 }
 
 fn extract_nonneg_usize(obj: &Bound<'_, PyAny>, label: &str) -> PyResult<usize> {
@@ -4400,6 +4404,7 @@ fn grid_coords_to_pydict<'py>(
             };
             let lat_arr = PyArray2::<f64>::zeros(py, [rows, cols], false);
             let lon_arr = PyArray2::<f64>::zeros(py, [rows, cols], false);
+            // SAFETY: `lat_arr` and `lon_arr` are freshly allocated contiguous arrays with no aliases.
             unsafe {
                 lat_arr.as_slice_mut()?.copy_from_slice(&latitudes);
                 lon_arr.as_slice_mut()?.copy_from_slice(&longitudes);
@@ -4758,29 +4763,34 @@ impl GribIndex {
         for (atoms, msg_ids) in groups {
             py_atoms.clear();
             for atom in atoms {
-                let obj = match atom {
-                    GroupAtom::Int(i) => i.into_pyobject(py)?.into_any(),
-                    GroupAtom::FloatBits(b) => f64::from_bits(b).into_pyobject(py)?.into_any(),
-                    GroupAtom::Str(id) => {
-                        let s = py_strs[id]
-                            .get_or_insert_with(|| PyString::new(py, &pools.str_pool[id]));
-                        s.clone().into_any()
-                    }
-                    GroupAtom::U32List(id) => {
-                        if py_u32s[id].is_none() {
-                            py_u32s[id] =
-                                Some(PyTuple::new(py, pools.u32_pool[id].iter().copied())?);
+                let obj =
+                    match atom {
+                        GroupAtom::Int(i) => i.into_pyobject(py)?.into_any(),
+                        GroupAtom::FloatBits(b) => f64::from_bits(b).into_pyobject(py)?.into_any(),
+                        GroupAtom::Str(id) => {
+                            let s = py_strs[id]
+                                .get_or_insert_with(|| PyString::new(py, &pools.str_pool[id]));
+                            s.clone().into_any()
                         }
-                        py_u32s[id].as_ref().unwrap().clone().into_any()
-                    }
-                    GroupAtom::F64List(id) => {
-                        if py_f64s[id].is_none() {
-                            py_f64s[id] =
-                                Some(PyTuple::new(py, pools.f64_pool[id].iter().copied())?);
+                        GroupAtom::U32List(id) => {
+                            let slot = &mut py_u32s[id];
+                            let tup = match slot {
+                                Some(t) => t,
+                                None => slot
+                                    .insert(PyTuple::new(py, pools.u32_pool[id].iter().copied())?),
+                            };
+                            tup.clone().into_any()
                         }
-                        py_f64s[id].as_ref().unwrap().clone().into_any()
-                    }
-                };
+                        GroupAtom::F64List(id) => {
+                            let slot = &mut py_f64s[id];
+                            let tup = match slot {
+                                Some(t) => t,
+                                None => slot
+                                    .insert(PyTuple::new(py, pools.f64_pool[id].iter().copied())?),
+                            };
+                            tup.clone().into_any()
+                        }
+                    };
                 py_atoms.push(obj);
             }
             let header_tuple = PyTuple::new(py, &py_atoms)?;
@@ -5212,7 +5222,11 @@ impl GribIndex {
                     gather_map[orig_pos] = n_unique - 1;
                 }
                 Some(pp) if pp + 1 == p => {
-                    ranges.last_mut().expect("non-empty").len += 1;
+                    if let Some(last) = ranges.last_mut() {
+                        last.len += 1;
+                    } else {
+                        ranges.push(RangeSpec { start: p, len: 1 });
+                    }
                     gather_map[orig_pos] = n_unique;
                     n_unique += 1;
                     prev_p = Some(p);
@@ -6334,7 +6348,11 @@ fn vertical_coords_to_pydict<'py>(
         group.levels.sort_by(f64::total_cmp);
     }
 
-    let primary_key = primary_tol.expect("non-empty matched_indices");
+    let Some(primary_key) = primary_tol else {
+        return Err(PyValueError::new_err(
+            "no matched messages for vertical coords",
+        ));
+    };
     let primary = &groups[primary_key];
     let out = PyDict::new(py);
     populate_vertical_entry(
@@ -7633,10 +7651,10 @@ fn parse_template_overrides(
         .map(|d| Ok::<bool, PyErr>(dict_opt_item(d, &["shortName", "paramId"])?.is_some()))
         .transpose()?
         .unwrap_or(false);
-    let (short_name, param_id) = if ko_has_param {
+    let (short_name, param_id) = if let Some(d) = ko.filter(|_| ko_has_param) {
         (
-            dict_opt_str(ko.unwrap(), &["shortName"])?,
-            dict_opt_i64(ko.unwrap(), &["paramId"])?,
+            dict_opt_str(d, &["shortName"])?,
+            dict_opt_i64(d, &["paramId"])?,
         )
     } else {
         let ko_has_raw = ko
@@ -10173,6 +10191,7 @@ impl SendValues {
                 if *len == 0 {
                     InputValues::F32(&[])
                 } else {
+                    // SAFETY: Caller keeps the backing Python f32 buffer alive and immutable for this slice lifetime.
                     InputValues::F32(unsafe { std::slice::from_raw_parts(*ptr, *len) })
                 }
             }
@@ -10180,6 +10199,7 @@ impl SendValues {
                 if *len == 0 {
                     InputValues::F64(&[])
                 } else {
+                    // SAFETY: Caller keeps the backing Python f64 buffer alive and immutable for this slice lifetime.
                     InputValues::F64(unsafe { std::slice::from_raw_parts(*ptr, *len) })
                 }
             }
@@ -10207,6 +10227,7 @@ impl SendBytes {
                 if *len == 0 {
                     &[]
                 } else {
+                    // SAFETY: Caller keeps the backing Python bytes buffer alive and immutable for this slice lifetime.
                     unsafe { std::slice::from_raw_parts(*ptr, *len) }
                 }
             }
@@ -10292,6 +10313,7 @@ fn encode_grib1_bytes_helper<'py>(
             },
         };
         let overrides = parse_grib1_template_overrides(meta, key_overrides, reg)?;
+        // SAFETY: Pinned Python input/template owners outlive this detached closure and are read-only.
         detach_scoped(py, move || unsafe {
             encode_grib1_from_template(
                 send_tmpl.as_slice(),
@@ -10315,6 +10337,7 @@ fn encode_grib1_bytes_helper<'py>(
         };
         let bpv = bits_per_value.unwrap_or(16);
         let dec = decimal_scale_factor.unwrap_or(0);
+        // SAFETY: Pinned Python input owner outlives this detached closure and is read-only.
         detach_scoped(py, move || unsafe {
             encode_grib1_message_with_packing(
                 send_vals.as_input_values(),
@@ -10400,10 +10423,12 @@ fn encode_grib2_message_py<'py>(
         let overrides = parse_template_overrides(
             meta.as_ref(),
             key_overrides.as_ref(),
+            // SAFETY: `send_tmpl` is backed by a pinned read-only Python buffer alive on the caller frame.
             unsafe { send_tmpl.as_slice() },
             sub_index,
             reg,
         )?;
+        // SAFETY: Pinned Python input/template owners outlive this detached closure and are read-only.
         detach_scoped(py, move || unsafe {
             encode_from_template_with_options_and_jump_info(
                 send_tmpl.as_slice(),
@@ -10426,6 +10451,7 @@ fn encode_grib2_message_py<'py>(
             eff_meta.as_ref(),
         )?;
         let spec = parse_grib2_encode_spec(eff_meta.as_ref(), send_vals.len(), reg)?;
+        // SAFETY: Pinned Python input owner outlives this detached closure and is read-only.
         detach_scoped(py, move || unsafe {
             encode_grib2_message_with_jump_info(
                 send_vals.as_input_values(),
@@ -10501,6 +10527,7 @@ fn bundle_grib2_messages_py<'py>(
         raw_msgs.push(extract_bytes_slice(&item, &mut owners)?);
     }
     let bundled = detach_serial(py, move || {
+        // SAFETY: All `raw_msgs` buffers are pinned read-only Python owners alive for this detached closure.
         let slices: Vec<&[u8]> = raw_msgs.iter().map(|m| unsafe { m.as_slice() }).collect();
         bundle_grib2_messages_slices(&slices)
     })
@@ -10748,6 +10775,7 @@ fn write_grib2_messages<'py>(
             let overrides = parse_template_overrides(
                 meta_dict.as_ref(),
                 merged_ko.as_ref(),
+                // SAFETY: `tmpl` is backed by a pinned read-only Python buffer alive on the caller frame.
                 unsafe { tmpl.as_slice() },
                 sub_index,
                 reg,
@@ -10796,6 +10824,7 @@ fn write_grib2_messages<'py>(
                     bits_per_value,
                     decimal_scale_factor,
                 } => Grib1StreamJob::FromSpec {
+                    // SAFETY: `values` is backed by a pinned read-only Python buffer alive across the detached closure.
                     values: unsafe { values.as_input_values() },
                     spec,
                     packing: *packing,
@@ -10808,7 +10837,9 @@ fn write_grib2_messages<'py>(
                     overrides,
                     packing,
                 } => Grib1StreamJob::FromTemplate {
+                    // SAFETY: `template` is backed by a pinned read-only Python buffer alive across the detached closure.
                     template: unsafe { template.as_slice() },
+                    // SAFETY: `values` is backed by a pinned read-only Python buffer alive across the detached closure.
                     values: unsafe { values.as_input_values() },
                     overrides,
                     packing: *packing,
@@ -10825,6 +10856,7 @@ fn write_grib2_messages<'py>(
                     spec,
                     packing,
                 } => EncodeJob::FromSpec {
+                    // SAFETY: `values` is backed by a pinned read-only Python buffer alive across the detached closure.
                     values: unsafe { values.as_input_values() },
                     spec,
                     packing: *packing,
@@ -10836,7 +10868,9 @@ fn write_grib2_messages<'py>(
                     packing,
                     sub_index,
                 } => EncodeJob::FromTemplateWithOptions {
+                    // SAFETY: `template` is backed by a pinned read-only Python buffer alive across the detached closure.
                     template: unsafe { template.as_slice() },
+                    // SAFETY: `values` is backed by a pinned read-only Python buffer alive across the detached closure.
                     values: unsafe { values.as_input_values() },
                     overrides,
                     packing: *packing,
@@ -11112,6 +11146,7 @@ fn probe_prefix_needed_bytes(
 ) -> PyResult<Option<usize>> {
     let mut owners = Vec::with_capacity(1);
     let send_prefix = extract_bytes_slice(prefix_bytes, &mut owners)?;
+    // SAFETY: `send_prefix` is backed by a pinned read-only Python buffer alive on the caller frame.
     let prefix = unsafe { send_prefix.as_slice() };
     if prefix.len() < 8 || &prefix[0..4] != b"GRIB" {
         return Ok(None);
@@ -11241,6 +11276,7 @@ fn inspect_grib_prefix<'py>(
     let mut owners = Vec::with_capacity(1);
     let send_prefix = extract_bytes_slice(prefix_bytes, &mut owners)?;
     let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
+    // SAFETY: `send_prefix` is backed by a pinned read-only Python buffer alive on the caller frame.
     let prefix_slice = unsafe { send_prefix.as_slice() };
     let (sub, data_sec_offset, msg_len) = scan_prefix_submessage(prefix_slice, sub_index)?;
     let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
@@ -11294,6 +11330,7 @@ fn plan_prefix_byte_ranges<'py>(
     let send_prefix = extract_bytes_slice(prefix_bytes, &mut owners)?;
     let range_specs = extract_ranges(ranges)?;
     let parsed_ji = jump_info.map(extract_jump_info).transpose()?;
+    // SAFETY: `send_prefix` is backed by a pinned read-only Python buffer alive on the caller frame.
     let prefix_slice = unsafe { send_prefix.as_slice() };
     let (sub, data_sec_offset, _) = scan_prefix_submessage(prefix_slice, sub_index)?;
     let grid = extract_submessage_grid(prefix_slice, &sub);
@@ -11425,6 +11462,7 @@ fn decode_sliced_payload<'py>(
         owned_slices.push((br, payload));
     }
 
+    // SAFETY: `send_prefix` is backed by a pinned read-only Python buffer alive on the caller frame.
     let prefix_slice = unsafe { send_prefix.as_slice() };
     let (sub, _, _) = scan_prefix_submessage(prefix_slice, sub_index)?;
     let grid = extract_submessage_grid(prefix_slice, &sub);
@@ -11460,6 +11498,7 @@ fn decode_sliced_payload<'py>(
         total_pts,
         c_dtype,
         move |os| {
+            // SAFETY: `send_prefix` is backed by a pinned read-only Python buffer alive across the detached closure.
             let p_bytes = unsafe { send_prefix.as_slice() };
             let sec1 = sec1_span.map(|s| s.slice(p_bytes));
             let data_hdr = data_span.map(|s| s.slice(p_bytes)).unwrap_or(&[]);
@@ -11480,6 +11519,7 @@ fn decode_sliced_payload<'py>(
             };
             let slice_refs: Vec<(SubmessageByteRange, &[u8])> = owned_slices
                 .iter()
+                // SAFETY: `owned_slices` owners stay alive and read-only across the detached closure.
                 .map(|(br, sb)| (*br, unsafe { sb.as_slice() }))
                 .collect();
             if let Some(ref ji) = parsed_ji {

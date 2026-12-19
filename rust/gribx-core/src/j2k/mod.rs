@@ -1,5 +1,14 @@
 //! Pure-Rust ISO/IEC 15444-1 JPEG2000 codestream encoder and decoder (`1..=32`-bit).
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+    )
+)]
+
 pub mod decoder;
 pub mod dwt;
 pub mod encoder;
