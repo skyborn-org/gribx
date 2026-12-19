@@ -1,0 +1,47 @@
+[package]
+name = "gribx-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+gribx-core = { path = "../rust/gribx-core" }
+
+[[bin]]
+name = "fuzz_scan_and_decode"
+path = "fuzz_targets/fuzz_scan_and_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_jump_decode"
+path = "fuzz_targets/fuzz_jump_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_j2k_decode"
+path = "fuzz_targets/fuzz_j2k_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_archive_open"
+path = "fuzz_targets/fuzz_archive_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_filter_and_index"
+path = "fuzz_targets/fuzz_filter_and_index.rs"
+test = false
+doc = false
+bench = false

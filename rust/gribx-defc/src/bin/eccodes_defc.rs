@@ -77,12 +77,17 @@ fn main() {
 
     // Atomic write via sibling temp file.
     let tmp_path = out_path.with_extension("bin.zst.tmp");
-    {
-        let mut f = fs::File::create(&tmp_path).expect("create temp output");
-        f.write_all(&zstd_bytes).expect("write temp output");
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(&zstd_bytes)?;
         f.sync_all().ok();
+        fs::rename(&tmp_path, &out_path)
+    })();
+    if let Err(e) = write_res {
+        eprintln!("Failed to write {}: {e}", out_path.display());
+        let _ = fs::remove_file(&tmp_path);
+        process::exit(1);
     }
-    fs::rename(&tmp_path, &out_path).expect("atomic rename output");
 
     if show_stats {
         println!(

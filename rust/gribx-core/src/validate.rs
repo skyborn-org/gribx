@@ -1,6 +1,17 @@
 //! Pure-Rust structural GRIB1/GRIB2 validator with zero-decode default pass
 //! and optional `strict` Section 7 payload decode verification.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+    )
+)]
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
@@ -67,18 +78,18 @@ impl ByteSource for FileByteSource {
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
         let mut total = 0usize;
         while total < dst.len() {
+            let Some(dst_tail) = dst.get_mut(total..) else {
+                break;
+            };
+            let pos = offset.saturating_add(total as u64);
             #[cfg(unix)]
-            let n = self
-                .file
-                .read_at(&mut dst[total..], offset + total as u64)?;
+            let n = self.file.read_at(dst_tail, pos)?;
             #[cfg(windows)]
-            let n = self
-                .file
-                .seek_read(&mut dst[total..], offset + total as u64)?;
+            let n = self.file.seek_read(dst_tail, pos)?;
             if n == 0 {
                 break;
             }
-            total += n;
+            total = total.saturating_add(n);
         }
         Ok(total)
     }
@@ -99,10 +110,17 @@ impl<'a> ByteSource for SliceByteSource<'a> {
         if off >= self.0.len() {
             return Ok(0);
         }
-        let avail = self.0.len() - off;
+        let avail = self.0.len().saturating_sub(off);
         let take = avail.min(dst.len());
-        dst[..take].copy_from_slice(&self.0[off..off + take]);
-        Ok(take)
+        if let (Some(dst_s), Some(src_s)) = (
+            dst.get_mut(..take),
+            self.0.get(off..off.saturating_add(take)),
+        ) {
+            dst_s.copy_from_slice(src_s);
+            Ok(take)
+        } else {
+            Ok(0)
+        }
     }
 }
 
@@ -117,27 +135,36 @@ fn find_next_grib_magic_source<S: ByteSource>(
     buf: &mut Vec<u8>,
 ) -> io::Result<Option<u64>> {
     let total = src.len();
-    if start + 4 > total {
+    if start.saturating_add(4) > total {
         return Ok(None);
     }
     const CHUNK: usize = 64 * 1024;
-    if buf.len() < CHUNK + 3 {
-        buf.resize(CHUNK + 3, 0);
+    if buf.len() < CHUNK.saturating_add(3) {
+        buf.resize(CHUNK.saturating_add(3), 0);
     }
     let mut pos = start;
-    while pos + 4 <= total {
-        let want = ((total - pos) as usize).min(CHUNK + 3);
-        let got = src.read_at(pos, &mut buf[..want])?;
+    while pos.saturating_add(4) <= total {
+        let rem = total.saturating_sub(pos);
+        let want = usize::try_from(rem)
+            .unwrap_or(CHUNK.saturating_add(3))
+            .min(CHUNK.saturating_add(3));
+        let Some(slice) = buf.get_mut(..want) else {
+            return Ok(None);
+        };
+        let got = src.read_at(pos, slice)?;
         if got < 4 {
             return Ok(None);
         }
-        if let Some(rel) = buf[..got].windows(4).position(|w| w == b"GRIB") {
-            return Ok(Some(pos + rel as u64));
+        if let Some(rel) = buf
+            .get(..got)
+            .and_then(|s| s.windows(4).position(|w| w == b"GRIB"))
+        {
+            return Ok(Some(pos.saturating_add(rel as u64)));
         }
-        if pos + got as u64 >= total {
+        if pos.saturating_add(got as u64) >= total {
             return Ok(None);
         }
-        pos += (got - 3) as u64;
+        pos = pos.saturating_add(got.saturating_sub(3) as u64);
     }
     Ok(None)
 }
@@ -191,12 +218,12 @@ fn validate_grib1_message<S: ByteSource>(
     scratch: &mut Vec<u8>,
 ) -> io::Result<(Option<u64>, Grib1StructMeta)> {
     let file_len = src.len();
-    let mut cursor = msg_start + 8;
+    let mut cursor = msg_start.saturating_add(8);
     let mut meta = Grib1StructMeta::default();
 
     // Section 1 (PDS)
     let mut hdr3 = [0u8; 3];
-    if cursor + 3 > file_len || !read_exact_at(src, cursor, &mut hdr3)? {
+    if cursor.saturating_add(3) > file_len || !read_exact_at(src, cursor, &mut hdr3)? {
         push_issue(
             issues,
             Some(msg_index),
@@ -219,7 +246,7 @@ fn validate_grib1_message<S: ByteSource>(
         );
         return Ok((None, meta));
     }
-    if cursor + sec1_len > file_len {
+    if cursor.saturating_add(sec1_len) > file_len {
         push_issue(
             issues,
             Some(msg_index),
@@ -232,20 +259,22 @@ fn validate_grib1_message<S: ByteSource>(
     }
     let mut sec1_head = [0u8; 8];
     read_exact_at(src, cursor, &mut sec1_head)?;
-    let centre = sec1_head[4] as u16;
+    let centre = u16::from(sec1_head[4]);
     let flags = sec1_head[7];
     let has_sec2 = (flags & 0x80) != 0;
     let has_sec3 = (flags & 0x40) != 0;
-    meta.sec1 = Some(SectionSpan {
-        offset: cursor as usize,
-        len: sec1_len as usize,
-    });
-    cursor += sec1_len;
+    if let (Ok(off), Ok(ln)) = (usize::try_from(cursor), usize::try_from(sec1_len)) {
+        meta.sec1 = Some(SectionSpan {
+            offset: off,
+            len: ln,
+        });
+    }
+    cursor = cursor.saturating_add(sec1_len);
 
     // Section 2 (GDS)
     let mut gds_n_points: Option<usize> = None;
     if has_sec2 {
-        if cursor + 3 > file_len || !read_exact_at(src, cursor, &mut hdr3)? {
+        if cursor.saturating_add(3) > file_len || !read_exact_at(src, cursor, &mut hdr3)? {
             push_issue(
                 issues,
                 Some(msg_index),
@@ -268,7 +297,7 @@ fn validate_grib1_message<S: ByteSource>(
             );
             return Ok((None, meta));
         }
-        if cursor + sec2_len > file_len {
+        if cursor.saturating_add(sec2_len) > file_len {
             push_issue(
                 issues,
                 Some(msg_index),
@@ -279,21 +308,25 @@ fn validate_grib1_message<S: ByteSource>(
             );
             return Ok((None, meta));
         }
-        scratch.resize(sec2_len as usize, 0);
-        read_exact_at(src, cursor, scratch)?;
-        let grid = parse_grib1_grid_with_centre(scratch, Some(centre));
-        gds_n_points = Some(grid.number_of_points);
-        meta.n_points = grid.number_of_points;
-        meta.sec2 = Some(SectionSpan {
-            offset: cursor as usize,
-            len: sec2_len as usize,
-        });
-        cursor += sec2_len;
+        if let Ok(sec2_sz) = usize::try_from(sec2_len) {
+            scratch.resize(sec2_sz, 0);
+            read_exact_at(src, cursor, scratch)?;
+            let grid = parse_grib1_grid_with_centre(scratch, Some(centre));
+            gds_n_points = Some(grid.number_of_points);
+            meta.n_points = grid.number_of_points;
+            if let Ok(off) = usize::try_from(cursor) {
+                meta.sec2 = Some(SectionSpan {
+                    offset: off,
+                    len: sec2_sz,
+                });
+            }
+        }
+        cursor = cursor.saturating_add(sec2_len);
     }
 
     // Section 3 (BMS)
     if has_sec3 {
-        if cursor + 3 > file_len || !read_exact_at(src, cursor, &mut hdr3)? {
+        if cursor.saturating_add(3) > file_len || !read_exact_at(src, cursor, &mut hdr3)? {
             push_issue(
                 issues,
                 Some(msg_index),
@@ -316,7 +349,7 @@ fn validate_grib1_message<S: ByteSource>(
             );
             return Ok((None, meta));
         }
-        if cursor + sec3_len > file_len {
+        if cursor.saturating_add(sec3_len) > file_len {
             push_issue(
                 issues,
                 Some(msg_index),
@@ -329,14 +362,17 @@ fn validate_grib1_message<S: ByteSource>(
         }
         let mut sec3_hdr = [0u8; 6];
         read_exact_at(src, cursor, &mut sec3_hdr)?;
-        let unused_bits = sec3_hdr[3] as usize;
+        let unused_bits = usize::from(sec3_hdr[3]);
         let table_ref = u16_be(&sec3_hdr[4..6]);
         if table_ref == 0 {
             if let Some(np) = gds_n_points {
                 let need_bytes = np.div_ceil(8);
-                let avail_bytes = (sec3_len as usize).saturating_sub(6);
+                let avail_bytes = usize::try_from(sec3_len).unwrap_or(0).saturating_sub(6);
                 let avail_bits = avail_bytes.saturating_mul(8).saturating_sub(unused_bits);
-                if avail_bytes < need_bytes || avail_bytes > need_bytes + 1 || avail_bits < np {
+                if avail_bytes < need_bytes
+                    || avail_bytes > need_bytes.saturating_add(1)
+                    || avail_bits < np
+                {
                     push_issue(
                         issues,
                         Some(msg_index),
@@ -350,15 +386,17 @@ fn validate_grib1_message<S: ByteSource>(
                 }
             }
         }
-        meta.sec3 = Some(SectionSpan {
-            offset: cursor as usize,
-            len: sec3_len as usize,
-        });
-        cursor += sec3_len;
+        if let (Ok(off), Ok(ln)) = (usize::try_from(cursor), usize::try_from(sec3_len)) {
+            meta.sec3 = Some(SectionSpan {
+                offset: off,
+                len: ln,
+            });
+        }
+        cursor = cursor.saturating_add(sec3_len);
     }
 
     // Section 4 (BDS)
-    if cursor + 3 > file_len || !read_exact_at(src, cursor, &mut hdr3)? {
+    if cursor.saturating_add(3) > file_len || !read_exact_at(src, cursor, &mut hdr3)? {
         push_issue(
             issues,
             Some(msg_index),
@@ -372,7 +410,7 @@ fn validate_grib1_message<S: ByteSource>(
     let coded_sec4_len = u24_be(&hdr3) as u64;
     let is_gribex_large = (raw_tlen & 0x80_0000) != 0 && coded_sec4_len < 120;
     let actual_total = if is_gribex_large {
-        let base = (raw_tlen & 0x7f_ffff) * 120;
+        let base = (raw_tlen & 0x7f_ffff).saturating_mul(120);
         let Some(sub) = base.checked_sub(coded_sec4_len) else {
             push_issue(
                 issues,
@@ -384,7 +422,7 @@ fn validate_grib1_message<S: ByteSource>(
             );
             return Ok((None, meta));
         };
-        sub + 4
+        sub.saturating_add(4)
     } else {
         raw_tlen
     };
@@ -425,21 +463,22 @@ fn validate_grib1_message<S: ByteSource>(
         return Ok((None, meta));
     }
 
+    let body_end_g1 = msg_end.saturating_sub(4);
     let mut tail = [0u8; 4];
-    read_exact_at(src, msg_end - 4, &mut tail)?;
+    read_exact_at(src, body_end_g1, &mut tail)?;
     let has_7777 = &tail == b"7777";
     if !has_7777 {
         push_issue(
             issues,
             Some(msg_index),
-            msg_end - 4,
+            body_end_g1,
             Some(5),
             "MISSING_END_MARKER",
             "missing trailing '7777' end-of-message marker",
         );
     }
 
-    let Some(actual_sec4_len) = (msg_end - 4).checked_sub(cursor) else {
+    let Some(actual_sec4_len) = body_end_g1.checked_sub(cursor) else {
         push_issue(
             issues,
             Some(msg_index),
@@ -475,10 +514,12 @@ fn validate_grib1_message<S: ByteSource>(
         return Ok((Some(msg_end), meta));
     }
 
-    meta.sec4 = Some(SectionSpan {
-        offset: cursor as usize,
-        len: actual_sec4_len as usize,
-    });
+    if let (Ok(off), Ok(ln)) = (usize::try_from(cursor), usize::try_from(actual_sec4_len)) {
+        meta.sec4 = Some(SectionSpan {
+            offset: off,
+            len: ln,
+        });
+    }
     meta.struct_ok = has_7777 && has_sec2;
     Ok((Some(msg_end), meta))
 }
@@ -531,21 +572,21 @@ fn validate_grib2_message<S: ByteSource>(
         return Ok((None, subs));
     }
 
+    let body_end = msg_end.saturating_sub(4);
     let mut tail = [0u8; 4];
-    read_exact_at(src, msg_end - 4, &mut tail)?;
+    read_exact_at(src, body_end, &mut tail)?;
     if &tail != b"7777" {
         push_issue(
             issues,
             Some(msg_index),
-            msg_end - 4,
+            body_end,
             Some(8),
             "MISSING_END_MARKER",
             "missing trailing '7777' end-of-message marker",
         );
     }
 
-    let body_end = msg_end - 4;
-    let mut cursor = msg_start + 16;
+    let mut cursor = msg_start.saturating_add(16);
     if cursor >= body_end {
         push_issue(
             issues,
@@ -575,7 +616,7 @@ fn validate_grib2_message<S: ByteSource>(
     let mut sec_len_ok_map = [true; 8];
 
     while cursor < body_end {
-        if cursor + 5 > body_end {
+        if cursor.saturating_add(5) > body_end {
             push_issue(
                 issues,
                 Some(msg_index),
@@ -712,8 +753,8 @@ fn validate_grib2_message<S: ByteSource>(
         last_sec_num = Some(sec_num);
 
         let span = SectionSpan {
-            offset: cursor as usize,
-            len: sec_len as usize,
+            offset: usize::try_from(cursor).unwrap_or(usize::MAX),
+            len: usize::try_from(sec_len).unwrap_or(0),
         };
         match sec_num {
             1 => {
@@ -750,11 +791,13 @@ fn validate_grib2_message<S: ByteSource>(
                 sec_len_ok_map[4..=7].fill(true);
                 unclosed_sections = true;
                 if sec_len_ok {
-                    scratch.resize(sec_len as usize, 0);
-                    read_exact_at(src, cursor, scratch)?;
-                    let raw_np = u32_be(&scratch[6..10]) as usize;
-                    let parsed_np = parse_grib2_grid(scratch, 0).number_of_points;
-                    n_points = Some(if parsed_np > 0 { parsed_np } else { raw_np });
+                    if let Ok(sec_sz) = usize::try_from(sec_len) {
+                        scratch.resize(sec_sz, 0);
+                        read_exact_at(src, cursor, scratch)?;
+                        let raw_np = scratch.get(6..10).map(|b| u32_be(b) as usize).unwrap_or(0);
+                        let parsed_np = parse_grib2_grid(scratch, 0).number_of_points;
+                        n_points = Some(if parsed_np > 0 { parsed_np } else { raw_np });
+                    }
                 }
             }
             4 => {
@@ -789,7 +832,7 @@ fn validate_grib2_message<S: ByteSource>(
                         0 => {
                             sec6_opt = Some(span);
                             prev_sec6_opt = Some(span);
-                            let bmp_bytes = (sec_len as usize) - 6;
+                            let bmp_bytes = usize::try_from(sec_len).unwrap_or(0).saturating_sub(6);
                             prev_bitmap_bytes = Some(bmp_bytes);
                             if let Some(np) = n_points {
                                 let expected = np.div_ceil(8);
@@ -935,7 +978,7 @@ fn validate_grib2_message<S: ByteSource>(
                         can_decode: all_sections_len_ok,
                     });
                 }
-                sub_index += 1;
+                sub_index = sub_index.saturating_add(1);
             }
             _ => {}
         }
@@ -1007,8 +1050,10 @@ fn validate_source<S: ByteSource>(
         let mut hdr4 = [0u8; 4];
         let got4 = src.read_at(pos, &mut hdr4)?;
         if got4 < 4 || &hdr4 != b"GRIB" {
-            let is_partial_grib = got4 > 0 && b"GRIB".starts_with(&hdr4[..got4]);
-            let next = find_next_grib_magic_source(src, pos + 1, &mut search_buf)?;
+            let is_partial_grib = hdr4
+                .get(..got4)
+                .is_some_and(|h| !h.is_empty() && b"GRIB".starts_with(h));
+            let next = find_next_grib_magic_source(src, pos.saturating_add(1), &mut search_buf)?;
             if pos == 0 && next.is_none() {
                 let code = if is_partial_grib {
                     "TRUNCATED_HEADER"
@@ -1049,7 +1094,7 @@ fn validate_source<S: ByteSource>(
 
         let msg_start = pos;
         let msg_idx = message_count;
-        message_count += 1;
+        message_count = message_count.saturating_add(1);
 
         let mut s0_min = [0u8; 8];
         if !read_exact_at(src, msg_start, &mut s0_min)? {
@@ -1077,30 +1122,36 @@ fn validate_source<S: ByteSource>(
                 )?;
                 if strict && meta.struct_ok {
                     if let (Some(s1), Some(s4)) = (meta.sec1, meta.sec4) {
-                        strict_items.push(StrictDecodeItem::Grib1 {
-                            msg_index: msg_idx,
-                            msg_offset: msg_start as usize,
-                            msg_len: next_pos.unwrap_or(file_len).saturating_sub(msg_start)
-                                as usize,
-                            sections: [
-                                None,
-                                Some(s1),
-                                meta.sec2,
-                                meta.sec3,
-                                Some(s4),
-                                None,
-                                None,
-                                None,
-                            ],
-                        });
+                        if let (Ok(mo), Ok(ml)) = (
+                            usize::try_from(msg_start),
+                            usize::try_from(next_pos.unwrap_or(file_len).saturating_sub(msg_start)),
+                        ) {
+                            strict_items.push(StrictDecodeItem::Grib1 {
+                                msg_index: msg_idx,
+                                msg_offset: mo,
+                                msg_len: ml,
+                                sections: [
+                                    None,
+                                    Some(s1),
+                                    meta.sec2,
+                                    meta.sec3,
+                                    Some(s4),
+                                    None,
+                                    None,
+                                    None,
+                                ],
+                            });
+                        }
                     }
                 }
                 if let Some(np) = next_pos {
                     pos = np;
                 } else {
-                    if let Some(found) =
-                        find_next_grib_magic_source(src, msg_start + 4, &mut search_buf)?
-                    {
+                    if let Some(found) = find_next_grib_magic_source(
+                        src,
+                        msg_start.saturating_add(4),
+                        &mut search_buf,
+                    )? {
                         pos = found;
                         continue;
                     }
@@ -1144,9 +1195,11 @@ fn validate_source<S: ByteSource>(
                 if let Some(np) = next_pos {
                     pos = np;
                 } else {
-                    if let Some(found) =
-                        find_next_grib_magic_source(src, msg_start + 4, &mut search_buf)?
-                    {
+                    if let Some(found) = find_next_grib_magic_source(
+                        src,
+                        msg_start.saturating_add(4),
+                        &mut search_buf,
+                    )? {
                         pos = found;
                         continue;
                     }
@@ -1163,7 +1216,7 @@ fn validate_source<S: ByteSource>(
                     format!("unsupported GRIB edition {other} at offset {msg_start}"),
                 );
                 if let Some(found) =
-                    find_next_grib_magic_source(src, msg_start + 4, &mut search_buf)?
+                    find_next_grib_magic_source(src, msg_start.saturating_add(4), &mut search_buf)?
                 {
                     pos = found;
                     continue;
@@ -1209,7 +1262,8 @@ fn validate_source<S: ByteSource>(
                     let centre = sections[1]
                         .map(|s| s.slice(data_slice))
                         .filter(|s| s.len() >= 5)
-                        .map(|s| s[4] as u16);
+                        .and_then(|s| s.get(4).copied())
+                        .map(u16::from);
                     let nv = usize::from(centre.unwrap_or(0));
                     if let Some(&existing) = grid_cache.get(&(1u8, key_bytes, nv)) {
                         existing
@@ -1245,7 +1299,9 @@ fn validate_source<S: ByteSource>(
         let decode_one_item = |decode_buf: &mut Vec<f32>,
                                (item, &g_idx): (&StrictDecodeItem, &usize)|
          -> Option<ValidationIssue> {
-            let grid = &grids[g_idx];
+            let Some(grid) = grids.get(g_idx) else {
+                return None;
+            };
             match item {
                 StrictDecodeItem::Grib1 {
                     msg_index,
@@ -1338,13 +1394,18 @@ fn run_strict_decode(
 ) -> Result<(), String> {
     let n_pts = grid.number_of_points;
     if buf.len() < n_pts {
-        let extra = n_pts - buf.len();
+        let extra = n_pts.saturating_sub(buf.len());
         buf.try_reserve_exact(extra).map_err(|_| {
             format!("grid point count {n_pts} exceeds available memory for payload decode")
         })?;
         buf.resize(n_pts, 0.0);
     }
-    let mut os = OutputSlice::F32(&mut buf[..n_pts]);
+    let Some(dst) = buf.get_mut(..n_pts) else {
+        return Err(format!(
+            "grid point count {n_pts} out of decode buffer bounds"
+        ));
+    };
+    let mut os = OutputSlice::F32(dst);
     decode_submessage(data, sub, grid, DecodeOptions::default(), &mut os).map_err(|e| e.to_string())
 }
 
@@ -1363,22 +1424,28 @@ pub fn validate_grib_file(path: &Path, strict: bool) -> Result<ValidateFileRepor
         })?;
         let mut total = 0usize;
         while total < head.len() {
-            let n = f.read(&mut head[total..]).map_err(|e| FilterError::Io {
+            let Some(dst) = head.get_mut(total..) else {
+                break;
+            };
+            let n = f.read(dst).map_err(|e| FilterError::Io {
                 path: label.clone(),
                 source: e,
             })?;
             if n == 0 {
                 break;
             }
-            total += n;
-            if total >= 4 && &head[..4] == b"GRIB" {
+            total = total.saturating_add(n);
+            if total >= 4 && head.get(..4) == Some(b"GRIB".as_slice()) {
                 break;
             }
         }
         total
     };
 
-    if let Some(kind) = crate::archive::detect_container_kind_from_prefix(&head[..head_len]) {
+    if let Some(kind) = head
+        .get(..head_len)
+        .and_then(crate::archive::detect_container_kind_from_prefix)
+    {
         return validate_archive_file(path, &label, kind, strict);
     }
 
@@ -1445,12 +1512,12 @@ fn validate_archive_file(
         })?;
         for mut issue in rep.issues {
             if let Some(ref mut idx) = issue.message_index {
-                *idx += total_messages;
+                *idx = idx.saturating_add(total_messages);
             }
             issue.offset = byte_base.saturating_add(issue.offset);
             all_issues.push(issue);
         }
-        total_messages += rep.message_count;
+        total_messages = total_messages.saturating_add(rep.message_count);
         byte_base = byte_base.saturating_add(data.len() as u64);
     }
 
@@ -1488,8 +1555,8 @@ pub fn validate_grib_files(
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    if paths.len() == 1 {
-        return Ok(vec![validate_grib_file(&paths[0], strict)?]);
+    if let [single] = paths {
+        return Ok(vec![validate_grib_file(single, strict)?]);
     }
     if let Some(w) = workers {
         let pool = rayon::ThreadPoolBuilder::new()
