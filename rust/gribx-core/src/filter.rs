@@ -1737,19 +1737,45 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                         break;
                     }
                     if ch == b'\\' && i + 1 < bytes.len() {
-                        let esc = bytes[i + 1];
-                        i += 2;
-                        col += 2;
-                        match esc {
-                            b'n' => out.push('\n'),
-                            b't' => out.push('\t'),
-                            b'r' => out.push('\r'),
-                            b'\\' => out.push('\\'),
-                            b'"' => out.push('"'),
-                            b'\'' => out.push('\''),
-                            other => {
+                        let Some(esc_char) = src[i + 1..].chars().next() else {
+                            break;
+                        };
+                        i += 1 + esc_char.len_utf8();
+                        match esc_char {
+                            'n' => {
+                                col += 2;
+                                out.push('\n');
+                            }
+                            't' => {
+                                col += 2;
+                                out.push('\t');
+                            }
+                            'r' => {
+                                col += 2;
+                                out.push('\r');
+                            }
+                            '\\' => {
+                                col += 2;
                                 out.push('\\');
-                                out.push(other as char);
+                            }
+                            '"' => {
+                                col += 2;
+                                out.push('"');
+                            }
+                            '\'' => {
+                                col += 2;
+                                out.push('\'');
+                            }
+                            '\n' => {
+                                line += 1;
+                                col = 1;
+                                out.push('\\');
+                                out.push('\n');
+                            }
+                            other => {
+                                col += 2;
+                                out.push('\\');
+                                out.push(other);
                             }
                         }
                         continue;
@@ -1868,10 +1894,11 @@ fn tokenize_filter(src: &str) -> Result<Vec<Tok>, FilterError> {
                 });
             }
             other => {
+                let bad_ch = src[i..].chars().next().unwrap_or(other as char);
                 return Err(FilterError::RuleParse {
                     line,
                     col: start_col,
-                    msg: format!("unexpected character '{}'", other as char),
+                    msg: format!("unexpected character '{bad_ch}'"),
                 });
             }
         }
@@ -9722,5 +9749,38 @@ mod tests {
         let insp_rep = inspect_grib_headers(&literal_out, &InspectOptions::default(), reg).unwrap();
         assert_eq!(insp_rep.records[0].centre, "ecmf");
         assert_eq!(insp_rep.records[0].packing_type, "grid_ccsds");
+    }
+
+    #[test]
+    fn tokenize_escaped_multibyte_utf8_and_trailing_backslash_never_panic() {
+        for raw in ["\"\\é\"", "\"\\中\"", "\"\\\u{FFFD}\"", "\"\\", "'\\é'"] {
+            let _ = parse_filter_rules(raw);
+            let _ = parse_filter_expr(raw);
+        }
+
+        let expr = parse_filter_expr("shortName == \"\\é\\中\\\u{FFFD}\"").unwrap();
+        let Expr::Cmp {
+            val: Literal::Str(s),
+            ..
+        } = expr
+        else {
+            panic!("expected string comparison expression");
+        };
+        assert_eq!(s, "\\é\\中\\\u{FFFD}");
+
+        // Escaped newline advances line counter without panicking.
+        let nl = parse_filter_expr("shortName == \"\\\n\"").unwrap();
+        let Expr::Cmp {
+            val: Literal::Str(nl_s),
+            ..
+        } = nl
+        else {
+            panic!("expected string comparison expression");
+        };
+        assert_eq!(nl_s, "\\\n");
+
+        // Unexpected multi-byte character reports the full Unicode scalar.
+        let err = parse_filter_expr("é").unwrap_err();
+        assert!(err.to_string().contains("unexpected character 'é'"));
     }
 }

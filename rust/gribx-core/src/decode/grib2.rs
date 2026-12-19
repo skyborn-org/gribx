@@ -675,6 +675,12 @@ fn parse_complex_header(
         None => n_points,
     };
 
+    if ngroups > n_vals {
+        return Err(DecodeError::InvalidData {
+            msg: format!("GRIB2 complex ngroups {ngroups} exceeds coded value count {n_vals}"),
+        });
+    }
+
     let binary_s = codes_pow2(bin_scale);
     let decimal_s = codes_pow10(-dec_scale as i64);
     let max_group_width_bound = if nbits_group_widths <= 6 {
@@ -2135,6 +2141,19 @@ mod tests {
                 (exp_short64[i] as f32).to_bits(),
                 "5.2 trailing-zero f32 mismatch idx={i}"
             );
+        }
+    }
+
+    #[test]
+    fn complex_rejects_ngroups_exceeding_n_vals() {
+        let mut tpl = vec![0u8; 38];
+        tpl[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
+        let mut out = vec![0.0_f64; 16];
+        let mut os = OutputSlice::F64(&mut out);
+        for drt in [2u16, 3u16] {
+            let err =
+                decode_grib2_complex(&tpl, drt, &[], 16, None, f64::NAN, &mut os).unwrap_err();
+            assert!(matches!(err, DecodeError::InvalidData { .. }));
         }
     }
 }

@@ -16,5 +16,6 @@ pub mod mq;
 pub mod tier1;
 pub mod tier2;
 
+pub(crate) use decoder::MAX_J2K_SAMPLES;
 pub use decoder::{decode_j2k_u32, decode_j2k_u32_with_expected, DecodedJ2k};
 pub use encoder::encode_j2k_u32;

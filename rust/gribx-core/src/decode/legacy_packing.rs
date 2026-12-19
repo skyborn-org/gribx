@@ -410,9 +410,34 @@ pub(crate) fn decode_grib2_second_order_inner(
         bias = r_spd.read_signed_sm(width_of_spd)? as i128;
     }
 
-    let gw_bytes = (width_of_widths * ngroups).div_ceil(8);
-    let gl_bytes = (width_of_lengths * ngroups).div_ceil(8);
-    let fov_bytes = (width_of_fov * ngroups).div_ceil(8);
+    let n_vals = match bitmap {
+        Some(bmp) => bmp.count_valid(n_points)?,
+        None => n_points,
+    };
+    if ngroups > n_vals {
+        return Err(DecodeError::InvalidData {
+            msg: format!("GRIB2 second-order ngroups {ngroups} exceeds coded value count {n_vals}"),
+        });
+    }
+
+    let gw_bytes = width_of_widths
+        .checked_mul(ngroups)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "GRIB2 second-order group widths size overflow".to_string(),
+        })?
+        .div_ceil(8);
+    let gl_bytes = width_of_lengths
+        .checked_mul(ngroups)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "GRIB2 second-order group lengths size overflow".to_string(),
+        })?
+        .div_ceil(8);
+    let fov_bytes = width_of_fov
+        .checked_mul(ngroups)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "GRIB2 second-order first-order values size overflow".to_string(),
+        })?
+        .div_ceil(8);
     let hdr_bytes = gw_bytes
         .checked_add(gl_bytes)
         .and_then(|v| v.checked_add(fov_bytes))
@@ -960,6 +985,32 @@ for pt, raw, dec in msgs:
             for (i, (&g, &e)) in gx_vals.iter().zip(ec_vals.iter()).enumerate() {
                 assert_eq!(g, e, "{expected_pt} mismatch at {i}: {g} vs {e}");
             }
+        }
+    }
+
+    #[test]
+    fn grib2_second_order_rejects_ngroups_exceeding_n_vals() {
+        let mut tpl = vec![0u8; 22];
+        tpl[10..14].copy_from_slice(&u32::MAX.to_be_bytes());
+        let mut out = vec![0.0_f64; 16];
+        let mut os = OutputSlice::F64(&mut out);
+        let grid = GridInfo::default();
+        let sub = make_sub_with_sec5_6_7(0, 33, None, 33, 5, 38);
+        for drt in [50001u16, 50002u16] {
+            let err = decode_grib2_second_order_inner(
+                &tpl,
+                drt,
+                &[],
+                &sub,
+                &grid,
+                16,
+                None,
+                f64::NAN,
+                false,
+                &mut os,
+            )
+            .unwrap_err();
+            assert!(matches!(err, DecodeError::InvalidData { .. }));
         }
     }
 }

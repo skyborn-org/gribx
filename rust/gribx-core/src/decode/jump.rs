@@ -1724,6 +1724,12 @@ impl ComplexGroupIndex {
             });
         }
 
+        if ngroups > n_vals {
+            return Err(DecodeError::InvalidData {
+                msg: format!("GRIB2 complex ngroups {ngroups} exceeds coded value count {n_vals}"),
+            });
+        }
+
         let layout = compute_complex_header_layout(
             ngroups,
             bpv,
@@ -5819,6 +5825,16 @@ for v in vals:
                     "CCSDS fused f32 mismatch bpv={bpv} idx={i}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn complex_group_index_rejects_ngroups_exceeding_n_vals() {
+        let mut tpl = vec![0u8; 38];
+        tpl[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
+        for drt in [2u16, 3u16] {
+            let err = ComplexGroupIndex::build_with_groups(&tpl, drt, &[], 16).unwrap_err();
+            assert!(matches!(err, DecodeError::InvalidData { .. }));
         }
     }
 }
