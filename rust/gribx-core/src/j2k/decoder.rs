@@ -9,7 +9,7 @@ use super::dwt::{build_subbands, dwt_53_inverse_2d, dwt_97_inverse_2d, Rect, Sub
 use super::tier1::decode_codeblock;
 use super::tier2::{decode_tile_packets, subband_cb_grid, ProgressionOrder};
 
-const MAX_J2K_SAMPLES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_J2K_SAMPLES: usize = 256 * 1024 * 1024;
 const MAX_J2K_TILES: usize = 65_536;
 
 /// Result of decoding a 1-component JPEG2000 codestream at full `u32` precision.

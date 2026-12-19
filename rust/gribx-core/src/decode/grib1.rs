@@ -300,6 +300,13 @@ pub(crate) fn decode_grib1_second_order_to_ints(
         Some(bmp) => bmp.count_valid(n_points)?,
         None => n_points,
     };
+    if num_groups > expected_coded {
+        return Err(DecodeError::InvalidData {
+            msg: format!(
+                "GRIB1 second-order num_groups {num_groups} exceeds coded value count {expected_coded}"
+            ),
+        });
+    }
 
     let s = codes_pow2(bin_scale);
     let d = codes_pow10(-dec_scale as i64);
@@ -782,5 +789,24 @@ mod tests {
             let err = decode_grib1_second_order_to_ints(&s4, &grid, 0, 0, 0.0, None).unwrap_err();
             assert!(matches!(err, DecodeError::InvalidData { .. }));
         }
+    }
+
+    #[test]
+    fn grib1_second_order_rejects_num_groups_exceeding_coded_count() {
+        let mut grid = GridInfo::default();
+        grid.number_of_points = 8;
+        let mut s4 = vec![0u8; 25];
+        let s4_len = (s4.len() as u32).to_be_bytes();
+        s4[0..3].copy_from_slice(&s4_len[1..4]);
+        s4[3] = 0x50;
+        s4[10] = 0; // width_of_first_order = 0
+        s4[13] = 0x08; // general_ext
+        s4[16..18].copy_from_slice(&u16::MAX.to_be_bytes());
+        s4[18..20].copy_from_slice(&8u16.to_be_bytes());
+        s4[20] = 0xFF; // extra_values = 255 -> num_groups = 16_777_215
+        s4[21] = 0; // width_of_widths = 0
+        s4[22] = 0; // width_of_lengths = 0
+        let err = decode_grib1_second_order_to_ints(&s4, &grid, 0, 0, 0.0, None).unwrap_err();
+        assert!(matches!(err, DecodeError::InvalidData { .. }));
     }
 }

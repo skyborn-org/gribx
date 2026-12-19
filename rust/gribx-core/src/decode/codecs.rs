@@ -228,63 +228,106 @@ pub fn decode_grib2_jpeg2000(
         let image = Image::new(payload, &settings).map_err(|e| DecodeError::InvalidData {
             msg: format!("JPEG2000 header parse error: {e:?}"),
         })?;
-        let mut ctx = DecoderContext::default();
-        let decoded = image
-            .decode(&mut ctx)
-            .map_err(|e| DecodeError::InvalidData {
-                msg: format!("JPEG2000 codestream decode error: {e:?}"),
-            })?;
-        let components = decoded.components();
-        if components.len() != 1 {
+        if image.has_alpha() || image.color_space().num_channels() != 1 {
             return Err(DecodeError::InvalidData {
                 msg: format!(
-                    "GRIB2 JPEG2000 expected 1 component, got {}",
-                    components.len()
+                    "GRIB2 JPEG2000 expected 1 component without alpha, got {} channels (alpha={})",
+                    image.color_space().num_channels(),
+                    image.has_alpha()
                 ),
             });
         }
-        let comp = &components[0];
-        let comp_depth = comp.bit_depth();
-        if comp_depth > 32 {
+        let img_w = usize::try_from(image.width()).map_err(|_| DecodeError::InvalidData {
+            msg: "JPEG2000 image width overflows usize".to_string(),
+        })?;
+        let img_h = usize::try_from(image.height()).map_err(|_| DecodeError::InvalidData {
+            msg: "JPEG2000 image height overflows usize".to_string(),
+        })?;
+        let total_samples = img_w
+            .checked_mul(img_h)
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "JPEG2000 image dimensions overflow".to_string(),
+            })?;
+        if total_samples < n_vals
+            || total_samples > n_points
+            || total_samples > crate::j2k::MAX_J2K_SAMPLES
+        {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "JPEG2000 dimensions {img_w}x{img_h}={total_samples} outside valid range {n_vals}..={n_points} (cap {})",
+                    crate::j2k::MAX_J2K_SAMPLES
+                ),
+            });
+        }
+        let orig_depth = image.original_bit_depth();
+        if orig_depth > 32 {
             return Err(DecodeError::PrecisionLimitExceeded {
-                bits_per_value: comp_depth,
+                bits_per_value: orig_depth,
                 max_supported: 32,
                 msg_offset: sub.msg_offset,
                 msg_len: sub.msg_len,
                 sub_index: sub.sub_index,
             });
         }
-        if comp_depth < 20 {
-            let samples = comp.samples();
-            if samples.len() < n_vals {
+        if orig_depth < 20 {
+            let mut ctx = DecoderContext::default();
+            let decoded = image
+                .decode(&mut ctx)
+                .map_err(|e| DecodeError::InvalidData {
+                    msg: format!("JPEG2000 codestream decode error: {e:?}"),
+                })?;
+            let components = decoded.components();
+            if components.len() != 1 {
                 return Err(DecodeError::InvalidData {
                     msg: format!(
-                        "JPEG2000 decoded {} samples, expected at least {n_vals}",
-                        samples.len()
+                        "GRIB2 JPEG2000 expected 1 component, got {}",
+                        components.len()
                     ),
                 });
             }
+            let comp = &components[0];
+            let comp_depth = comp.bit_depth();
+            if comp_depth > 32 {
+                return Err(DecodeError::PrecisionLimitExceeded {
+                    bits_per_value: comp_depth,
+                    max_supported: 32,
+                    msg_offset: sub.msg_offset,
+                    msg_len: sub.msg_len,
+                    sub_index: sub.sub_index,
+                });
+            }
+            if comp_depth < 20 {
+                let samples = comp.samples();
+                if samples.len() < n_vals {
+                    return Err(DecodeError::InvalidData {
+                        msg: format!(
+                            "JPEG2000 decoded {} samples, expected at least {n_vals}",
+                            samples.len()
+                        ),
+                    });
+                }
 
-            let max_val = if comp_depth == 0 {
-                0i64
-            } else {
-                ((1u64 << comp_depth) - 1) as i64
-            };
+                let max_val = if comp_depth == 0 {
+                    0i64
+                } else {
+                    ((1u64 << comp_depth) - 1) as i64
+                };
 
-            let raw_iter = samples[..n_vals]
-                .iter()
-                .map(|&v| (v.round() as i64).clamp(0, max_val) as f64);
+                let raw_iter = samples[..n_vals]
+                    .iter()
+                    .map(|&v| (v.round() as i64).clamp(0, max_val) as f64);
 
-            return write_scaled_samples(
-                raw_iter,
-                n_points,
-                ref_val,
-                s,
-                d,
-                bitmap,
-                missing_value,
-                out,
-            );
+                return write_scaled_samples(
+                    raw_iter,
+                    n_points,
+                    ref_val,
+                    s,
+                    d,
+                    bitmap,
+                    missing_value,
+                    out,
+                );
+            }
         }
     }
 
@@ -361,15 +404,45 @@ pub fn decode_grib2_png(
         return fill_constant_or_missing(n_points, missing_value, None, missing_value, out);
     }
 
-    let decoder = PngDecoder::new(Cursor::new(payload));
+    let max_png_bytes = n_points
+        .saturating_mul(8)
+        .saturating_add(1024 * 1024)
+        .min(crate::j2k::MAX_J2K_SAMPLES.saturating_mul(2));
+    let decoder = PngDecoder::new_with_limits(
+        Cursor::new(payload),
+        png::Limits {
+            bytes: max_png_bytes,
+        },
+    );
     let mut reader = decoder.read_info().map_err(|e| DecodeError::InvalidData {
         msg: format!("PNG header parse error: {e}"),
     })?;
+    let hdr_info = reader.info();
+    let hdr_w = hdr_info.width as usize;
+    let hdr_h = hdr_info.height as usize;
+    let hdr_pixels = hdr_w
+        .checked_mul(hdr_h)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "PNG dimensions overflow".to_string(),
+        })?;
+    if hdr_pixels < n_vals || hdr_pixels > n_points || hdr_pixels > crate::j2k::MAX_J2K_SAMPLES {
+        return Err(DecodeError::InvalidData {
+            msg: format!(
+                "PNG dimensions {hdr_w}x{hdr_h}={hdr_pixels} outside valid range {n_vals}..={n_points} (cap {})",
+                crate::j2k::MAX_J2K_SAMPLES
+            ),
+        });
+    }
     let buf_size = reader
         .output_buffer_size()
         .ok_or_else(|| DecodeError::InvalidData {
             msg: "PNG output buffer size overflow".to_string(),
         })?;
+    if buf_size > max_png_bytes {
+        return Err(DecodeError::InvalidData {
+            msg: format!("PNG output buffer size {buf_size} exceeds cap {max_png_bytes}"),
+        });
+    }
     let mut buf = vec![0u8; buf_size];
     let info = reader
         .next_frame(&mut buf)
@@ -925,5 +998,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn jpeg2000_and_png_reject_oversized_header_dimensions_before_alloc() {
+        // 1) J2K SIZ height mutated to 0x72000001 on a 24-point codestream.
+        let samples: Vec<u32> = (0..24).collect();
+        let mut j2k = crate::j2k::encode_j2k_u32(&samples, 24, 1, 16, false, 255).unwrap();
+        // SOC (2) + SIZ marker (2) + Lsiz (2) + Rsiz (2) + Xsiz (4) = offset 12 for Ysiz.
+        assert_eq!(&j2k[0..4], &[0xFF, 0x4F, 0xFF, 0x51]);
+        j2k[12..16].copy_from_slice(&0x7200_0001u32.to_be_bytes());
+        let mut tpl_j2k = vec![0u8; 12];
+        tpl_j2k[8] = 16;
+        let mut out = vec![0.0_f64; 24];
+        let mut os = OutputSlice::F64(&mut out);
+        let err = decode_grib2_jpeg2000(&tpl_j2k, &j2k, &dummy_sub(), 24, None, f64::NAN, &mut os)
+            .unwrap_err();
+        assert!(matches!(err, DecodeError::InvalidData { .. }));
+
+        // 2) Minimal valid-CRC PNG IHDR claiming 100_000 x 100_000 grayscale 8-bit.
+        let mut png_bytes = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in &ihdr {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+            }
+        }
+        crc = !crc;
+        png_bytes.extend_from_slice(&13u32.to_be_bytes());
+        png_bytes.extend_from_slice(&ihdr);
+        png_bytes.extend_from_slice(&crc.to_be_bytes());
+        let mut tpl_png = vec![0u8; 12];
+        tpl_png[8] = 8;
+        let mut os_png = OutputSlice::F64(&mut out);
+        let err_png = decode_grib2_png(
+            &tpl_png,
+            &png_bytes,
+            &dummy_sub(),
+            24,
+            None,
+            f64::NAN,
+            &mut os_png,
+        )
+        .unwrap_err();
+        assert!(matches!(err_png, DecodeError::InvalidData { .. }));
     }
 }

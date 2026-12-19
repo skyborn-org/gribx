@@ -115,19 +115,23 @@ impl<'a> Cursor<'a> {
             }
             if b == b'\\' {
                 self.advance_byte();
-                let esc = self
-                    .advance_byte()
+                let esc = self.src[self.pos..]
+                    .chars()
+                    .next()
                     .ok_or_else(|| self.err("unterminated escape in string"))?;
+                for _ in 0..esc.len_utf8() {
+                    self.advance_byte();
+                }
                 match esc {
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'\\' => out.push('\\'),
-                    b'\'' => out.push('\''),
-                    b'"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '\\' => out.push('\\'),
+                    '\'' => out.push('\''),
+                    '"' => out.push('"'),
                     other => {
                         out.push('\\');
-                        out.push(other as char);
+                        out.push(other);
                     }
                 }
                 continue;
@@ -495,5 +499,16 @@ mod tests {
         assert_eq!(entries[2].units.as_deref(), Some("m**2 s**-1"));
         assert_eq!(entries[3].title, "Soil sand fraction");
         assert_eq!(entries[3].units.as_deref(), Some("(0 - 1)"));
+    }
+
+    #[test]
+    fn test_parse_quoted_escaped_multibyte_utf8() {
+        let src = "a = { k = \"\\é\\中\\\u{FFFD}\"; }";
+        let rules = parse_concept_def(src).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            rules[0].conditions[0],
+            ("k".into(), CondValue::Str("\\é\\中\\\u{FFFD}".into()))
+        );
     }
 }
