@@ -46,8 +46,7 @@ opt-level = 2
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 16
-incremental = true
+codegen-units = 4
 strip = "symbols"
 
 [profile.release.package.pyo3]
@@ -64,7 +63,7 @@ opt-level = "s"
 
 [profile.dist]
 inherits = "release"
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 incremental = false
 strip = "symbols"

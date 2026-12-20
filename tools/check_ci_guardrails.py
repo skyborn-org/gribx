@@ -682,7 +682,7 @@ def run_cpd(
     *,
     min_lines: int = 30,
     min_tokens: int = 120,
-    threshold: float = 2.0,
+    threshold: float = 0.3,
     workers: int | None = None,
     summary_path: str | None = None,
 ) -> tuple[bool, list[str]]:
@@ -817,7 +817,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run multiprocess rolling-hash copy-paste duplication check on src/ and rust/.",
     )
-    parser.add_argument("--cpd-threshold", type=float, default=2.0, help="Max allowed duplication %%.")
+    parser.add_argument("--cpd-threshold", type=float, default=0.3, help="Max allowed duplication %%.")
     parser.add_argument("--cpd-min-lines", type=int, default=30, help="Minimum lines per clone.")
     parser.add_argument("--cpd-min-tokens", type=int, default=120, help="Minimum tokens per clone.")
     parser.add_argument("--cpd-workers", type=int, default=0, help="Worker processes (0 = auto).")

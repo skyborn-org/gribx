@@ -209,7 +209,7 @@ jobs:
         run: |
           set -euo pipefail
           python -B -m pip install --upgrade pip "maturin>=1.0,<2.0" numpy xarray pytest
-          maturin build --release --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
+          maturin build --release --strip --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'gribx-*.whl' | head -n 1)
           test -n "$WHL"
           SIZE=$(python -B -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
@@ -277,7 +277,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          maturin build --release --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
+          maturin build --release --strip --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'gribx-*.whl' | head -n 1)
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           SAMPLES=$(python -B -c "import eccodes; print(eccodes.codes_samples_path())")
@@ -334,7 +334,7 @@ jobs:
             python3 -B tools/check_ci_guardrails.py
           fi
 
-      - name: Copy-paste duplication guard (multiprocess CPD <= 2%)
+      - name: Copy-paste duplication guard (multiprocess CPD <= 0.3%)
         run: |
           set -euo pipefail
-          python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 2.0 --cpd-summary "$GITHUB_STEP_SUMMARY"
+          python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 0.3 --cpd-summary "$GITHUB_STEP_SUMMARY"

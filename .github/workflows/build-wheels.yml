@@ -127,7 +127,7 @@ jobs:
                   exit 1
                 fi
               done
-              /opt/python/cp312-cp312/bin/maturin build --profile dist --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
+              /opt/python/cp312-cp312/bin/maturin build --profile dist --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
               chmod -R a+rX dist
             '
 
@@ -247,7 +247,7 @@ jobs:
             INTERPS+=("$(uv python find --managed-python "$v")")
           done
           uv tool install "maturin>=1.0,<2.0"
-          maturin build --profile dist --out dist --target "${{ matrix.target }}" -i "${INTERPS[@]}"
+          maturin build --profile dist --strip --out dist --target "${{ matrix.target }}" -i "${INTERPS[@]}"
       - name: Smoke test macOS wheel
         shell: bash
         env:
@@ -352,7 +352,7 @@ jobs:
             INTERPS+=("$(uv python find --managed-python "$v")")
           done
           uv tool install "maturin>=1.0,<2.0"
-          maturin build --profile dist --out dist -i "${INTERPS[@]}"
+          maturin build --profile dist --strip --out dist -i "${INTERPS[@]}"
       - name: Smoke test Windows wheel
         shell: bash
         run: |
