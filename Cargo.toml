@@ -63,7 +63,7 @@ opt-level = "s"
 
 [profile.dist]
 inherits = "release"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 incremental = false
 strip = "symbols"
