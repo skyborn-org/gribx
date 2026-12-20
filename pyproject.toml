@@ -72,6 +72,7 @@ gribx = "gribx.cli:main"
 module-name = "gribx._gribx_rs"
 manifest-path = "rust/gribx-py/Cargo.toml"
 python-source = "src"
+strip = true
 exclude = [
     "docs/**",
     "tools/**",
