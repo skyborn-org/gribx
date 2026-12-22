@@ -137,8 +137,10 @@ def _repack_sample_in_memory(
 
 def test_decode_data_and_metadata_parity_across_corpus():
     eccodes = pytest.importorskip("eccodes")
-    if not eccodes.__version__.startswith("2.50"):
-        pytest.skip(f"ecCodes 2.50.x required for oracle corpus parity (installed {eccodes.__version__})")
+    if not eccodes.__version__.startswith(("2.50", "2.51")):
+        pytest.skip(
+            f"ecCodes 2.50.x/2.51.x required for oracle corpus parity (installed {eccodes.__version__})"
+        )
 
     import gribx
 

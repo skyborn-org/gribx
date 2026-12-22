@@ -1004,10 +1004,15 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
         } else {
             None
         };
+        let (ft_pos, ft_bytes) = if matches!(pdt, 32..=34 | 40033 | 40034) && sec4_len >= 22 {
+            (Some(11), 11)
+        } else {
+            (None, 0)
+        };
         return Ok(Grib2PdtLayout {
             pdt,
-            ft_pos: None,
-            ft_bytes: 0,
+            ft_pos,
+            ft_bytes,
             surf_pos: None,
             number_pos,
             total_number_pos,

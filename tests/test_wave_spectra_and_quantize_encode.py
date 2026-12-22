@@ -582,3 +582,80 @@ def test_float_pdt_4101_key_overrides_and_to_grib_formula_wave_spectra(tmp_path:
     assert len(metas_4d) == 12
     assert all(m["productDefinitionTemplateNumber"] == 101 for m in metas_4d)
     assert np.allclose(np.stack(arrays_4d).reshape(4, 3, 3, 4), spec_4d, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("pdt", [99, 102])
+def test_wave_spectra_template_cloning_preserves_bins_and_rejects_surface_override(
+    tmp_path: Path, pdt: int
+) -> None:
+    """Cloning PDT 4.99/4.102 preserves wave bins/headers across step/process overrides."""
+    tpl_path = tmp_path / f"wave_tpl_{pdt}.grib2"
+    arr = np.linspace(0.1, 2.4, 12, dtype=np.float64).reshape(3, 4)
+    extra: dict[str, Any] = {
+        **_ll_keys(4, 3, discipline=10, parameterCategory=0, parameterNumber=3, startStep=0),
+        **_sample_wave_spectra_cfg(pdt),
+    }
+    if pdt == 102:
+        extra.update(
+            {
+                "typeOfEnsembleForecast": 3,
+                "perturbationNumber": 2,
+                "numberOfForecastsInEnsemble": 10,
+            }
+        )
+    with GribWriter(tpl_path, pdt=pdt, bits_per_value=24, grib_keys=extra) as w:
+        w.write(arr)
+
+    tpl_bytes = tpl_path.read_bytes()
+    cloned = encode_grib2(
+        arr * 2.0,
+        template=tpl_bytes,
+        startStep=6,
+        generatingProcessIdentifier=42,
+    )
+    meta_after = GribIndex.from_bytes(cloned).meta_one(0)
+    assert _section4_pdt(cloned) == pdt
+    assert meta_after["numberOfDirections"] == 4
+    assert meta_after["numberOfFrequencies"] == 3
+    assert meta_after["directionNumber"] == 1
+    assert meta_after["frequencyNumber"] == 1
+    assert meta_after["startStep"] == 6
+    assert meta_after["generatingProcessIdentifier"] == 42
+    if pdt == 102:
+        assert meta_after["number"] == 2
+        assert meta_after["totalNumber"] == 10
+    np.testing.assert_allclose(
+        GribIndex.from_bytes(cloned).decode_one(0, dtype="float64").reshape(3, 4),
+        arr * 2.0,
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    with pytest.raises(ValueError, match="no fixed surfaces"):
+        encode_grib2(arr, template=tpl_bytes, typeOfLevel="isobaricInhPa", level=500)
+
+    # xarray to_grib(..., template=...) on surface-less PDT 4.99/4.102 must also succeed cleanly.
+    ds = open_dataset(str(tpl_path))
+    try:
+        vname = next(iter(ds.data_vars))
+        out_xr = tmp_path / f"wave_xr_cloned_{pdt}.grib2"
+        to_grib(ds[vname], out_xr, template=tpl_path, grib_keys={"startStep": 9}, no_warn=True)
+        m_xr = GribIndex.open(str(out_xr)).meta_one(0)
+        assert _section4_pdt(out_xr.read_bytes()) == pdt
+        assert m_xr["numberOfDirections"] == 4
+        assert m_xr["numberOfFrequencies"] == 3
+        assert m_xr["startStep"] == 9
+        out_xr_scaled = tmp_path / f"wave_xr_scaled_{pdt}.grib2"
+        to_grib(ds[vname] * 1.5, out_xr_scaled, template=tpl_path, grib_keys={"startStep": 12}, no_warn=True)
+        assert _section4_pdt(out_xr_scaled.read_bytes()) == pdt
+        assert GribIndex.open(str(out_xr_scaled)).meta_one(0)["startStep"] == 12
+        with pytest.raises(ValueError, match="no fixed surfaces"):
+            to_grib(
+                ds[vname],
+                tmp_path / f"wave_xr_bad_{pdt}.grib2",
+                template=tpl_path,
+                grib_keys={"typeOfLevel": "surface"},
+                no_warn=True,
+            )
+    finally:
+        ds.close()

@@ -583,3 +583,85 @@ def test_grib1_second_order_reduced_gg_constant_all_nan_template_to_grib_and_rep
     gribx.repack_grib(str(rep_so), str(rep_ieee), packing="grid_ieee", bits_per_value=64)
     dec_ieee = gribx.GribIndex.open(str(rep_ieee)).decode_one(0, dtype="float64")
     _assert_exact_with_nans(dec_ieee, dec_so, atol=0.0)
+
+
+def test_ieee_64bit_auto_values_dtype_and_metadata_precision(tmp_path) -> None:
+    # 1. GRIB1 64-bit grid_ieee preserves float64 via open_dataset(..., values_dtype="auto")
+    vals64 = (260.0 + np.arange(12, dtype=np.float64) * 1e-11).reshape(3, 4)
+    g1_path = tmp_path / "g1_ieee64_auto.grib1"
+    g1_path.write_bytes(
+        gribx.encode_grib1_message(
+            vals64,
+            {
+                "centre": "ecmf",
+                "shortName": "t",
+                "typeOfLevel": "surface",
+                "level": 0,
+                "dataDate": 20240601,
+                "dataTime": 0,
+                **_regular_ll_meta(4, 3),
+            },
+            packing="grid_ieee",
+            bits_per_value=64,
+        )
+    )
+    assert gribx.GribIndex.open(str(g1_path)).meta_one(0)["precision"] == 2
+    ds_g1 = gribx.open_dataset(g1_path, values_dtype="auto")
+    try:
+        assert ds_g1["t"].dtype == np.float64
+        np.testing.assert_array_equal(ds_g1["t"].values, vals64)
+    finally:
+        ds_g1.close()
+
+    # 2. GRIB2 64-bit spectral_ieee (DRT 50000) reports precision=2 and preserves float64
+    j = 4
+    n_vals = (j + 1) * (j + 2)
+    sh64 = np.linspace(1.0 + 1e-12, 2.0 + 2e-12, n_vals, dtype=np.float64)
+    sh64_path = tmp_path / "sh_ieee64.grib2"
+    sh64_path.write_bytes(
+        gribx.encode_grib2(
+            sh64,
+            packing="spectral_ieee",
+            bits_per_value=64,
+            centre="ecmf",
+            shortName="t",
+            typeOfLevel="isobaricInhPa",
+            level=500,
+            dataDate=20240601,
+            dataTime=0,
+            gridType="sh",
+            J=j,
+            K=j,
+            M=j,
+        )
+    )
+    sh32_path = tmp_path / "sh_ieee32.grib2"
+    sh32_path.write_bytes(
+        gribx.encode_grib2(
+            sh64,
+            packing="spectral_ieee",
+            bits_per_value=32,
+            centre="ecmf",
+            shortName="t",
+            typeOfLevel="isobaricInhPa",
+            level=500,
+            dataDate=20240601,
+            dataTime=0,
+            gridType="sh",
+            J=j,
+            K=j,
+            M=j,
+        )
+    )
+    assert gribx.GribIndex.open(str(sh64_path)).meta_one(0)["precision"] == 2
+    assert gribx.GribIndex.open(str(sh32_path)).meta_one(0)["precision"] == 1
+
+    ds_sh64 = gribx.open_dataset(sh64_path, values_dtype="auto")
+    ds_sh32 = gribx.open_dataset(sh32_path, values_dtype="auto")
+    try:
+        assert ds_sh64["t"].dtype == np.float64
+        np.testing.assert_array_equal(ds_sh64["t"].values, sh64)
+        assert ds_sh32["t"].dtype == np.float32
+    finally:
+        ds_sh64.close()
+        ds_sh32.close()

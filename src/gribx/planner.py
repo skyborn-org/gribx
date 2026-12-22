@@ -283,6 +283,7 @@ def plan_io_budget(
     low_ram_ceiling_bytes: int | None = None,
     ultra_low_ram_ceiling_bytes: int | None = None,
     max_wavefront_bytes: int | None = None,
+    path: str | os.PathLike[str] | None = None,
 ) -> IoBudgetPlan:
     """Compute a cooperative memory, thread, wavefront, and batch-size plan for GRIB I/O."""
     fn = _require_rs_attr("plan_io_budget")
@@ -313,6 +314,8 @@ def plan_io_budget(
         extra_kwargs["ultra_low_ram_ceiling_bytes"] = int(eff_ultra_low_ram)
     if eff_max_wf is not None:
         extra_kwargs["max_wavefront_bytes"] = int(eff_max_wf)
+    if path is not None:
+        extra_kwargs["path"] = os.fspath(path)
     return fn(
         message_count,
         points_per_message,
