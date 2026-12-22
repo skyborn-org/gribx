@@ -1,5 +1,5 @@
 //! PyO3 extension module (`gribx._gribx_rs`) exposing single-source versioning,
-//! compiled `ecCodes 2.50.0` registry info, lock-free `Mmap` `GribIndex`, and
+//! compiled `ecCodes 2.51.0` registry info, lock-free `Mmap` `GribIndex`, and
 //! zero-copy direct-into-NumPy Rayon decoders.
 
 use std::borrow::Cow;
@@ -1059,6 +1059,48 @@ fn diff_submessage_meta_dict<'a, 'py>(
     Ok(d)
 }
 
+#[inline]
+fn laea_res_flags(g: &gribx_core::GridInfo) -> Option<u8> {
+    match g.projection.as_ref() {
+        Some(ProjectionGrid::Laea(l)) => Some(l.res_flags),
+        _ => None,
+    }
+}
+
+#[inline]
+fn as_reforecast_info(sp: &SpecializedPdtInfo) -> Option<&gribx_core::pdt_ext::ReforecastPdtInfo> {
+    match sp {
+        SpecializedPdtInfo::Reforecast(rf) => Some(rf),
+        SpecializedPdtInfo::PostProcessed(pp) => pp.reforecast.as_ref(),
+        _ => None,
+    }
+}
+
+fn set_reforecast_dict_items<'py>(
+    d: &Bound<'py, PyDict>,
+    py: Python<'py>,
+    rf: &gribx_core::pdt_ext::ReforecastPdtInfo,
+) -> PyResult<()> {
+    d.set_item(intern!(py, "YearOfModelVersion"), rf.year_of_model_version)?;
+    d.set_item(
+        intern!(py, "MonthOfModelVersion"),
+        rf.month_of_model_version,
+    )?;
+    d.set_item(intern!(py, "DayOfModelVersion"), rf.day_of_model_version)?;
+    d.set_item(intern!(py, "HourOfModelVersion"), rf.hour_of_model_version)?;
+    d.set_item(
+        intern!(py, "MinuteOfModelVersion"),
+        rf.minute_of_model_version,
+    )?;
+    d.set_item(
+        intern!(py, "SecondOfModelVersion"),
+        rf.second_of_model_version,
+    )?;
+    d.set_item(intern!(py, "modelVersionDate"), rf.model_version_date)?;
+    d.set_item(intern!(py, "modelVersionTime"), rf.model_version_time)?;
+    Ok(())
+}
+
 fn submessage_meta_to_pydict<'a, 'py>(
     py: Python<'py>,
     meta: &'a SubmessageMeta,
@@ -1168,6 +1210,20 @@ fn submessage_meta_to_pydict<'a, 'py>(
         &meta.md5_grid_section,
         &mut cache,
     )?;
+    if let Some(ProjectionGrid::Laea(l)) = g.projection.as_ref() {
+        d.set_item(
+            intern!(py, "resolutionAndComponentFlags"),
+            i64::from(l.res_flags),
+        )?;
+        d.set_item(
+            intern!(py, "iDirectionIncrementGiven"),
+            i64::from((l.res_flags & 0x20) != 0),
+        )?;
+        d.set_item(
+            intern!(py, "jDirectionIncrementGiven"),
+            i64::from((l.res_flags & 0x10) != 0),
+        )?;
+    }
     d.set_item(intern!(py, "uvRelativeToGrid"), g.uv_relative_to_grid)?;
     d.set_item(
         intern!(py, "iScansNegatively"),
@@ -1619,23 +1675,7 @@ fn submessage_meta_to_pydict<'a, 'py>(
                 )?;
             }
             SpecializedPdtInfo::Reforecast(rf) => {
-                d.set_item(intern!(py, "YearOfModelVersion"), rf.year_of_model_version)?;
-                d.set_item(
-                    intern!(py, "MonthOfModelVersion"),
-                    rf.month_of_model_version,
-                )?;
-                d.set_item(intern!(py, "DayOfModelVersion"), rf.day_of_model_version)?;
-                d.set_item(intern!(py, "HourOfModelVersion"), rf.hour_of_model_version)?;
-                d.set_item(
-                    intern!(py, "MinuteOfModelVersion"),
-                    rf.minute_of_model_version,
-                )?;
-                d.set_item(
-                    intern!(py, "SecondOfModelVersion"),
-                    rf.second_of_model_version,
-                )?;
-                d.set_item(intern!(py, "modelVersionDate"), rf.model_version_date)?;
-                d.set_item(intern!(py, "modelVersionTime"), rf.model_version_time)?;
+                set_reforecast_dict_items(&d, py, rf)?;
             }
             SpecializedPdtInfo::PostProcessed(pp) => {
                 d.set_item(
@@ -1655,6 +1695,12 @@ fn submessage_meta_to_pydict<'a, 'py>(
                 }
                 if let Some(qv) = pp.quantile_value {
                     d.set_item(intern!(py, "quantileValue"), qv)?;
+                }
+                if let Some(ct) = pp.constituent_type {
+                    d.set_item(intern!(py, "constituentType"), ct)?;
+                }
+                if let Some(ref rf) = pp.reforecast {
+                    set_reforecast_dict_items(&d, py, rf)?;
                 }
             }
             SpecializedPdtInfo::ChemicalSourceSink(cs) => {
@@ -1835,6 +1881,9 @@ enum NativeKey {
     NumberOfMissing,
     Nv,
     Md5GridSection,
+    ResolutionAndComponentFlags,
+    IDirectionIncrementGiven,
+    JDirectionIncrementGiven,
     UvRelativeToGrid,
     IScansNegatively,
     JScansPositively,
@@ -2067,6 +2116,9 @@ fn compile_key_spec(item: &str) -> Option<KeySpec> {
         "numberOfMissing" => (NativeKey::NumberOfMissing, false, false),
         "NV" => (NativeKey::Nv, false, false),
         "md5GridSection" => (NativeKey::Md5GridSection, false, false),
+        "resolutionAndComponentFlags" => (NativeKey::ResolutionAndComponentFlags, false, false),
+        "iDirectionIncrementGiven" => (NativeKey::IDirectionIncrementGiven, false, false),
+        "jDirectionIncrementGiven" => (NativeKey::JDirectionIncrementGiven, false, false),
         "uvRelativeToGrid" => (NativeKey::UvRelativeToGrid, false, false),
         "iScansNegatively" => (NativeKey::IScansNegatively, false, false),
         "jScansPositively" => (NativeKey::JScansPositively, false, false),
@@ -2561,6 +2613,17 @@ fn eval_key<'a>(
         }
         NativeKey::Nv => apply_cast_int(i64::try_from(g.nv).unwrap_or(0), spec.cast),
         NativeKey::Md5GridSection => apply_cast_str(&meta.md5_grid_section, spec.cast),
+        NativeKey::ResolutionAndComponentFlags => {
+            apply_cast_opt_int(laea_res_flags(&meta.grid).map(i64::from), spec.cast)
+        }
+        NativeKey::IDirectionIncrementGiven => apply_cast_opt_int(
+            laea_res_flags(&meta.grid).map(|f| i64::from((f & 0x20) != 0)),
+            spec.cast,
+        ),
+        NativeKey::JDirectionIncrementGiven => apply_cast_opt_int(
+            laea_res_flags(&meta.grid).map(|f| i64::from((f & 0x10) != 0)),
+            spec.cast,
+        ),
         NativeKey::UvRelativeToGrid => apply_cast_int(g.uv_relative_to_grid, spec.cast),
         NativeKey::IScansNegatively => apply_cast_int(i64::from(g.i_scans_negatively), spec.cast),
         NativeKey::JScansPositively => apply_cast_int(i64::from(g.j_scans_positively), spec.cast),
@@ -2948,7 +3011,11 @@ fn eval_key<'a>(
                 Some(SpecializedPdtInfo::ChemicalSourceSink(cs)) => {
                     Some(i64::from(cs.constituent_type))
                 }
-                _ => None,
+                Some(SpecializedPdtInfo::PostProcessed(pp)) => pp
+                    .constituent_type
+                    .map(i64::from)
+                    .or(meta.resolved.constituent_type),
+                _ => meta.resolved.constituent_type,
             },
             spec.cast,
         ),
@@ -2960,30 +3027,24 @@ fn eval_key<'a>(
             spec.cast,
         ),
         NativeKey::YearOfModelVersion => apply_cast_opt_int(
-            match meta.specialized_pdt.as_ref() {
-                Some(SpecializedPdtInfo::Reforecast(rf)) => {
-                    Some(i64::from(rf.year_of_model_version))
-                }
-                _ => None,
-            },
+            meta.specialized_pdt
+                .as_ref()
+                .and_then(as_reforecast_info)
+                .map(|rf| i64::from(rf.year_of_model_version)),
             spec.cast,
         ),
         NativeKey::MonthOfModelVersion => apply_cast_opt_int(
-            match meta.specialized_pdt.as_ref() {
-                Some(SpecializedPdtInfo::Reforecast(rf)) => {
-                    Some(i64::from(rf.month_of_model_version))
-                }
-                _ => None,
-            },
+            meta.specialized_pdt
+                .as_ref()
+                .and_then(as_reforecast_info)
+                .map(|rf| i64::from(rf.month_of_model_version)),
             spec.cast,
         ),
         NativeKey::DayOfModelVersion => apply_cast_opt_int(
-            match meta.specialized_pdt.as_ref() {
-                Some(SpecializedPdtInfo::Reforecast(rf)) => {
-                    Some(i64::from(rf.day_of_model_version))
-                }
-                _ => None,
-            },
+            meta.specialized_pdt
+                .as_ref()
+                .and_then(as_reforecast_info)
+                .map(|rf| i64::from(rf.day_of_model_version)),
             spec.cast,
         ),
         NativeKey::InputProcessIdentifier => apply_cast_opt_int(
@@ -3829,6 +3890,26 @@ fn eval_dynamic_meta_key<'a>(
         }
     }
     if let Some(ref sp) = meta.specialized_pdt {
+        if let Some(rf) = as_reforecast_info(sp) {
+            match base_key {
+                "HourOfModelVersion" => {
+                    return Some(apply_cast_int(i64::from(rf.hour_of_model_version), cast));
+                }
+                "MinuteOfModelVersion" => {
+                    return Some(apply_cast_int(i64::from(rf.minute_of_model_version), cast));
+                }
+                "SecondOfModelVersion" => {
+                    return Some(apply_cast_int(i64::from(rf.second_of_model_version), cast));
+                }
+                "modelVersionDate" => {
+                    return Some(apply_cast_int(rf.model_version_date, cast));
+                }
+                "modelVersionTime" => {
+                    return Some(apply_cast_int(rf.model_version_time, cast));
+                }
+                _ => {}
+            }
+        }
         match sp {
             SpecializedPdtInfo::Categorical(c) => {
                 if let Some(first) = c.categories.first() {
@@ -3885,24 +3966,6 @@ fn eval_dynamic_meta_key<'a>(
                         i64::from(cd.number_of_distribution_function_parameters),
                         cast,
                     ));
-                }
-                _ => {}
-            },
-            SpecializedPdtInfo::Reforecast(rf) => match base_key {
-                "HourOfModelVersion" => {
-                    return Some(apply_cast_int(i64::from(rf.hour_of_model_version), cast));
-                }
-                "MinuteOfModelVersion" => {
-                    return Some(apply_cast_int(i64::from(rf.minute_of_model_version), cast));
-                }
-                "SecondOfModelVersion" => {
-                    return Some(apply_cast_int(i64::from(rf.second_of_model_version), cast));
-                }
-                "modelVersionDate" => {
-                    return Some(apply_cast_int(rf.model_version_date, cast));
-                }
-                "modelVersionTime" => {
-                    return Some(apply_cast_int(rf.model_version_time, cast));
                 }
                 _ => {}
             },
