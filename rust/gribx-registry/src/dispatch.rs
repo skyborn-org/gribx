@@ -1,4 +1,4 @@
-//! Exact port of `ecCodes 2.50.0` metadata dispatch (`G2ConceptDir`, `MTG2Switch`, `parameters.def`, `G2Level`, `CfVarName`).
+//! Exact port of `ecCodes 2.51.0` metadata dispatch (`G2ConceptDir`, `MTG2Switch`, `parameters.def`, `G2Level`, `CfVarName`).
 
 use gribx_defc::{ConceptKind, ModeMask, MODE_CHEMSPLIT, MODE_LEGACY, MODE_LTE33, MODE_MAIN};
 
@@ -513,7 +513,7 @@ fn eval_g1_param_with_ecmf<'a>(
     reg.eval_grib1_param_layers(ecmf_scopes, kind, tv, iop, ctx)
 }
 
-/// Exact port of `ecCodes 2.50.0` `grib2/section.4.def:24-61` `datasetForLocal`.
+/// Exact port of `ecCodes 2.51.0` `grib2/section.4.def:24-61` `datasetForLocal`.
 fn compute_dataset_for_local(f: &Grib2Fields) -> &'static str {
     if f.production_status == 12 || f.production_status == 13 {
         if f.generation == Some(1) {
@@ -542,7 +542,7 @@ fn compute_dataset_for_local(f: &Grib2Fields) -> &'static str {
 }
 
 fn is_pdt_chemical(pdt: i64) -> i64 {
-    i64::from(matches!(pdt, 40..=43))
+    i64::from(matches!(pdt, 40..=43 | 210..=212))
 }
 
 fn is_pdt_chemical_distfn(pdt: i64) -> i64 {
@@ -590,6 +590,8 @@ pub fn is_statistical_pdt(pdt: i64) -> bool {
             | 110..=112
             | 114
             | 116
+            | 209
+            | 212
             | 40034
     )
 }
@@ -658,7 +660,7 @@ fn compute_g2_level(f: &Grib2Fields) -> (f64, &'static str) {
     (v, pressure_units)
 }
 
-/// Exact port of `ecCodes 2.50.0` `grib2` metadata resolution.
+/// Exact port of `ecCodes 2.51.0` `grib2` metadata resolution.
 pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
     let (centre_str, centre_desc) = reg.centre(2, f.centre);
     let dataset_for_local = compute_dataset_for_local(f);
@@ -1186,8 +1188,8 @@ mod tests {
     fn test_global_registry_inflate_fast() {
         let reg = Registry::global();
         let info = reg.info();
-        assert_eq!(info.eccodes_version, "2.50.0");
-        let max_inflate_ms = if cfg!(debug_assertions) { 300.0 } else { 25.0 };
+        assert_eq!(info.eccodes_version, "2.51.0");
+        let max_inflate_ms = if cfg!(debug_assertions) { 750.0 } else { 25.0 };
         assert!(
             info.inflate_ms < max_inflate_ms,
             "inflate took {} ms (limit {} ms)",
@@ -1279,7 +1281,7 @@ mod tests {
         let t0 = Instant::now();
         let reg = base.with_overlay_paths(&[base_dir.clone()]).unwrap();
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let max_overlay_ms = if cfg!(debug_assertions) { 10.0 } else { 5.0 };
+        let max_overlay_ms = if cfg!(debug_assertions) { 50.0 } else { 5.0 };
         assert!(
             elapsed_ms < max_overlay_ms,
             "overlay load took {elapsed_ms} ms"

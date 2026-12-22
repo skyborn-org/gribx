@@ -1,4 +1,4 @@
-"""Differential metadata parity tests comparing gribx against ecCodes 2.50.0."""
+"""Differential metadata parity tests comparing gribx against ecCodes 2.51.0."""
 
 from __future__ import annotations
 
@@ -87,14 +87,26 @@ def _read_eccodes_oracle(path: pathlib.Path) -> list[dict]:
     return rows
 
 
+def _eccodes_c_api_version(eccodes_mod: object) -> str:
+    raw = eccodes_mod.codes_get_api_version()
+    if isinstance(raw, int):
+        major = raw // 10000
+        minor = (raw // 100) % 100
+        patch = raw % 100
+        return f"{major}.{minor}.{patch}"
+    return str(raw).strip()
+
+
 def test_registry_parity_against_eccodes_corpus():
     eccodes = pytest.importorskip("eccodes")
     import gribx
 
     embedded_ver = gribx.registry_info()["eccodes_version"]
-    if eccodes.__version__.split(".")[:2] != embedded_ver.split(".")[:2]:
+    c_api_ver = _eccodes_c_api_version(eccodes)
+    if c_api_ver.split(".")[:2] != embedded_ver.split(".")[:2]:
         pytest.skip(
-            f"installed eccodes {eccodes.__version__} does not match embedded registry {embedded_ver}"
+            f"installed ecCodes C library {c_api_ver} (python {eccodes.__version__}) "
+            f"does not match embedded registry {embedded_ver}"
         )
 
     corpora = _resolve_corpus_dirs()
