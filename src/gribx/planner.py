@@ -56,8 +56,26 @@ class IoBudgetPlan(TypedDict):
     leased_host_bytes: int
     oversubscribed: bool
     low_ram_clamped: bool
+    ultra_low_ram_clamped: bool
+    storage_filesystem_kind: str
+    storage_medium: str
+    storage_read_strategy: str
+    storage_io_cap: int | None
     env_recommendations: dict[str, str]
     warnings: list[str]
+
+
+class StorageMediumInfo(TypedDict):
+    """Schema returned by :func:`probe_storage_medium`."""
+
+    path: str
+    filesystem_kind: str
+    medium: str
+    policy: str
+    read_strategy: str
+    mmap_allowed: bool
+    sequential_read_buffer_bytes: int
+    probe_source: str
 
 
 class WorkerPoolPlan(TypedDict):
@@ -170,6 +188,16 @@ def probe_system_memory() -> SystemMemoryInfo:
     """Probe physical/cgroup/scheduler memory limits, RSS, and CPU/NUMA topology."""
     fn = _require_rs_attr("probe_system_memory")
     return fn()
+
+
+def probe_storage_medium(
+    path: str | os.PathLike[str] | None = None,
+    policy: str | None = None,
+) -> StorageMediumInfo:
+    """Probe filesystem kind, storage medium (SSD/HDD/network/tape), and read strategy for ``path``."""
+    fn = _require_rs_attr("probe_storage_medium")
+    path_arg = os.fspath(path) if path is not None else None
+    return fn(path=path_arg, policy=policy)
 
 
 def current_resource_budget() -> dict[str, Any] | None:
@@ -1056,6 +1084,7 @@ def _iter_active_budget_check() -> Iterator[dict[str, Any] | None]:
 __all__ = [
     "HostLease",
     "IoBudgetPlan",
+    "StorageMediumInfo",
     "SystemMemoryInfo",
     "WorkerPoolPlan",
     "acquire_host_lease",
@@ -1065,6 +1094,7 @@ __all__ = [
     "plan_dataset_chunks",
     "plan_io_budget",
     "plan_worker_pool",
+    "probe_storage_medium",
     "probe_system_memory",
     "resource_budget",
 ]

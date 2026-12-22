@@ -22,6 +22,7 @@ pub mod progress;
 pub mod projections;
 pub mod range_source;
 pub mod remote_index;
+pub mod storage_medium;
 pub mod validate;
 
 pub mod catalog;
@@ -126,6 +127,12 @@ pub use remote_index::{
     build_virtual_references_json, coalesce_byte_ranges, parse_ecmwf_index, parse_noaa_idx,
     parse_remote_index, scan_files_metadata_parallel, scan_files_metadata_parallel_with_options,
     ByteSpan, CoalescedRange, CoalescedSlice, RemoteIndexEntry, VirtualChunkRef, VirtualVarSpec,
+};
+pub use storage_medium::{
+    advise_file_sequential, probe_open_file_storage, probe_storage_medium,
+    probe_storage_medium_with_config, recommend_io_concurrency_for_medium, resolve_read_strategy,
+    FilesystemKind, ReadStrategy, StorageIoPolicy, StorageMedium, StorageMediumConfig,
+    StoragePolicyError, StorageProbeResult,
 };
 pub use validate::{
     validate_grib_bytes, validate_grib_file, validate_grib_files, ValidateFileReport,

@@ -99,6 +99,10 @@ pub struct IoBudgetPlan {
     pub oversubscribed: bool,
     pub low_ram_clamped: bool,
     pub ultra_low_ram_clamped: bool,
+    pub storage_filesystem_kind: String,
+    pub storage_medium: String,
+    pub storage_read_strategy: String,
+    pub storage_io_cap: Option<usize>,
     pub env_recommendations: BTreeMap<String, String>,
     pub warnings: Vec<String>,
 }
@@ -2665,6 +2669,28 @@ pub fn plan_io_budget_with_env(
         }
     }
 
+    let storage_cfg = crate::storage_medium::StorageMediumConfig::from_env();
+    let storage_probe = crate::storage_medium::probe_storage_medium_with_config(
+        None,
+        Some(storage_cfg.default_policy),
+        &storage_cfg,
+    );
+    let storage_io_cap = crate::storage_medium::recommend_io_concurrency_for_medium(
+        storage_probe.filesystem_kind,
+        storage_probe.medium,
+        rayon_threads_per_worker,
+        &storage_cfg,
+    );
+    if let Some(cap) = storage_io_cap {
+        warnings.push(format!(
+            "Storage medium '{}' (fs='{}') routes reads via '{}'; cap concurrent file opens at <= {} to prevent seek thrashing or remote stalls.",
+            storage_probe.medium.as_str(),
+            storage_probe.filesystem_kind.as_str(),
+            storage_probe.read_strategy.as_str(),
+            cap,
+        ));
+    }
+
     let env_recommendations = build_env_recommendations(eff_workers, rayon_threads_per_worker);
 
     Ok(IoBudgetPlan {
@@ -2690,6 +2716,10 @@ pub fn plan_io_budget_with_env(
         oversubscribed,
         low_ram_clamped,
         ultra_low_ram_clamped,
+        storage_filesystem_kind: storage_probe.filesystem_kind.as_str().to_string(),
+        storage_medium: storage_probe.medium.as_str().to_string(),
+        storage_read_strategy: storage_probe.read_strategy.as_str().to_string(),
+        storage_io_cap,
         env_recommendations,
         warnings,
     })
