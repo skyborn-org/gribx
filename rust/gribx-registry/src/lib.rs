@@ -8,8 +8,8 @@ pub mod loader;
 pub mod time;
 
 pub use dispatch::{
-    resolve_grib1, resolve_grib2, Grib1Fields, Grib2Fields, Grib2TimeRangeSpec, ResolvedMetadata,
-    StepValue,
+    compute_g2_surface_level, resolve_grib1, resolve_grib2, Grib1Fields, Grib2Fields,
+    Grib2TimeRangeSpec, ResolvedMetadata, StepValue,
 };
 pub use eval::{FieldLookup, FieldMap, FieldVal};
 pub use loader::{

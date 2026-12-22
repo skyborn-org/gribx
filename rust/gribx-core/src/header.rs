@@ -15,7 +15,8 @@ use rayon::prelude::*;
 
 use gribx_registry::time::grib1_date;
 use gribx_registry::{
-    resolve_grib1, resolve_grib2, Grib1Fields, Grib2Fields, Registry, ResolvedMetadata, StepValue,
+    compute_g2_surface_level, resolve_grib1, resolve_grib2, Grib1Fields, Grib2Fields, Registry,
+    ResolvedMetadata, StepValue,
 };
 
 use crate::bitstream::{f32_be, signed4, u16_be, u24_be, u32_be, u64_be};
@@ -3095,48 +3096,6 @@ fn cast_str_owned<'a>(s: String, cast: FilterKeyCast) -> EvalVal<'a> {
     }
 }
 
-#[inline]
-fn compute_g2_level_and_punits(
-    type_first: Option<i64>,
-    scale_first: Option<i64>,
-    val_first: Option<i64>,
-    production_status: i64,
-) -> (f64, &'static str) {
-    let Some(type_first) = type_first else {
-        return (0.0, "hPa");
-    };
-    let Some(val_first) = val_first else {
-        return (0.0, "hPa");
-    };
-    let mut scale_first = scale_first;
-    let mut v = val_first as f64;
-    if let Some(mut sf) = scale_first {
-        if type_first == 109 {
-            let is_tigge = production_status == 4 || production_status == 5;
-            sf -= if is_tigge { 6 } else { 9 };
-        }
-        while sf < 0 && v != 0.0 {
-            v *= 10.0;
-            sf += 1;
-        }
-        while sf > 0 && v != 0.0 {
-            v /= 10.0;
-            sf -= 1;
-        }
-        scale_first = Some(sf);
-    }
-    let mut pressure_units = "hPa";
-    if type_first == 100 {
-        let x = (v / 100.0) as i64;
-        if scale_first == Some(0) && x == 0 {
-            pressure_units = "Pa";
-        } else {
-            v = x as f64;
-        }
-    }
-    (v, pressure_units)
-}
-
 fn eval_tier1(
     data: &[u8],
     sub: &SubmessageRef,
@@ -3290,7 +3249,7 @@ fn eval_tier1(
                 } else {
                     let t1 = *pdt_cache.get_or_insert_with(|| tier1_pdt_view(sec4));
                     let ps = if sec1.len() >= 21 { sec1[19] as i64 } else { 0 };
-                    compute_g2_level_and_punits(
+                    compute_g2_surface_level(
                         t1.type_of_first_fixed_surface,
                         t1.scale_factor_of_first_fixed_surface,
                         t1.scaled_value_of_first_fixed_surface,

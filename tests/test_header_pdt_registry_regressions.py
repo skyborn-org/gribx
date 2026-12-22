@@ -602,3 +602,77 @@ def test_grib1_mixed_centre_cache_and_grib1_unmatched_param_parity(tmp_path: Pat
         assert int(eccodes.codes_get_long(g_chk, "centre")) == 84
     finally:
         eccodes.codes_release(g_chk)
+
+
+def test_g2_isobaric_fractional_hpa_roundtrip_filter_and_xarray(tmp_path: Path) -> None:
+    """Issue #221: sub-100-Pa stays Pa, >=100-Pa fractional hPa preserves decimals without collision."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("xarray")
+
+    kw: dict[str, object] = {
+        "gridType": "regular_ll",
+        "Ni": 2,
+        "Nj": 2,
+        "latitudeOfFirstGridPointInDegrees": 10.0,
+        "latitudeOfLastGridPointInDegrees": 0.0,
+        "longitudeOfFirstGridPointInDegrees": 0.0,
+        "longitudeOfLastGridPointInDegrees": 10.0,
+        "iDirectionIncrementInDegrees": 10.0,
+        "jDirectionIncrementInDegrees": 10.0,
+        "dataDate": 20240601,
+        "dataTime": 0,
+    }
+    m_200 = gribx.encode_grib2(
+        np.ones((2, 2), np.float32),
+        typeOfFirstFixedSurface=100,
+        scaleFactorOfFirstFixedSurface=0,
+        scaledValueOfFirstFixedSurface=200,
+        **kw,
+    )
+    m_250 = gribx.encode_grib2(
+        np.full((2, 2), 2.0, np.float32),
+        typeOfFirstFixedSurface=100,
+        scaleFactorOfFirstFixedSurface=0,
+        scaledValueOfFirstFixedSurface=250,
+        **kw,
+    )
+    m_50 = gribx.encode_grib2(
+        np.full((2, 2), 3.0, np.float32),
+        typeOfFirstFixedSurface=100,
+        scaleFactorOfFirstFixedSurface=0,
+        scaledValueOfFirstFixedSurface=50,
+        **kw,
+    )
+
+    metas = gribx.GribIndex.from_bytes(m_200 + m_250).metadata()
+    assert [m["level"] for m in metas] == [2.0, 2.5]
+    assert [m["typeOfLevel"] for m in metas] == ["isobaricInhPa", "isobaricInhPa"]
+
+    m50_meta = gribx.GribIndex.from_bytes(m_50).meta_one(0)
+    assert m50_meta["level"] == 50.0
+    assert m50_meta["typeOfLevel"] == "isobaricInPa"
+
+    idx_250 = gribx.GribIndex.from_bytes(m_200 + m_250, filter_by_keys={"level": 2.5})
+    assert len(idx_250) == 1
+    assert idx_250.meta_one(0)["level"] == 2.5
+    np.testing.assert_allclose(idx_250.decode_one(0), 2.0)
+
+    grib_path = tmp_path / "fractional_hpa.grib2"
+    grib_path.write_bytes(m_200 + m_250)
+    ds = gribx.open_dataset(grib_path).load()
+    assert "isobaricInhPa" in ds.coords
+    # isobaricInhPa uses stored_direction="decreasing" (high pressure to low pressure).
+    np.testing.assert_allclose(ds["isobaricInhPa"].values, [2.5, 2.0])
+    var_name = next(iter(ds.data_vars))
+    np.testing.assert_allclose(ds[var_name].sel(isobaricInhPa=2.0).values, 1.0)
+    np.testing.assert_allclose(ds[var_name].sel(isobaricInhPa=2.5).values, 2.0)
+
+    m_rt = gribx.encode_grib2(
+        np.full((2, 2), 4.0, np.float32),
+        typeOfLevel="isobaricInhPa",
+        level=2.5,
+        **kw,
+    )
+    rt_meta = gribx.GribIndex.from_bytes(m_rt).meta_one(0)
+    assert rt_meta["typeOfLevel"] == "isobaricInhPa"
+    assert rt_meta["level"] == 2.5
