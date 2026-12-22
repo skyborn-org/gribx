@@ -17,8 +17,8 @@ use crate::encode::grib1::{
 };
 use crate::encode::packing::InputValues;
 use crate::encode::{
-    encode_and_write_grib2_wavefront_tracked, encode_grib2_batch, encode_grib2_wave_with_jump_info,
-    EncodeJob, WriteWaveCursor,
+    encode_and_write_grib2_wavefront_tracked, encode_grib2_wave_with_jump_info, EncodeJob,
+    EncodePoolConfig, WriteWaveCursor,
 };
 use crate::error::{EncodeError, HeaderError};
 use crate::grid::parse_grib2_grid;
@@ -758,18 +758,40 @@ impl GribStreamWriter {
         jobs: &[EncodeJob<'_>],
         wavefront_bytes: usize,
         bundle_submessages: bool,
+        on_progress: Option<&mut dyn FnMut(usize, u64, u64) -> Result<(), EncodeError>>,
+    ) -> Result<usize, EncodeError> {
+        let pool = EncodePoolConfig {
+            num_threads: None,
+            wavefront_bytes,
+            default_options: Default::default(),
+        };
+        self.write_jobs_grib2_with_pool(jobs, &pool, bundle_submessages, on_progress)
+    }
+
+    /// Encode GRIB2 `jobs` using an explicit [`EncodePoolConfig`] (`num_threads`, `wavefront_bytes`,
+    /// and fallback [`crate::encode::EncodeOptions`]) with optional progress callback.
+    pub fn write_jobs_grib2_with_pool(
+        &mut self,
+        jobs: &[EncodeJob<'_>],
+        pool: &EncodePoolConfig,
+        bundle_submessages: bool,
         mut on_progress: Option<&mut dyn FnMut(usize, u64, u64) -> Result<(), EncodeError>>,
     ) -> Result<usize, EncodeError> {
+        pool.validate()?;
         if jobs.is_empty() {
             let _ = self.ensure_open_parts()?;
             return Ok(0);
         }
+        let wavefront_bytes = pool.wavefront_bytes;
         let collect_ji = self.collect_jump_info;
         let path_str = self.err_path();
         let _ = self.ensure_open_parts()?;
+        let thread_cap = pool.effective_thread_cap();
 
         if bundle_submessages {
-            let encoded = encode_grib2_batch(jobs)?;
+            let encoded = crate::planner::run_with_thread_cap(thread_cap, || {
+                crate::encode::EncodePool::new(*pool)?.encode_batch(jobs)
+            })?;
             let written = if collect_ji {
                 let slices: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
                 let bundled = bundle_grib2_messages_slices(&slices)?;
@@ -849,11 +871,15 @@ impl GribStreamWriter {
             return Ok(written);
         }
 
-        if collect_ji || on_progress.is_some() {
-            let thread_cap = crate::planner::scoped_thread_cap();
+        if collect_ji
+            || on_progress.is_some()
+            || pool.num_threads.is_some()
+            || pool.default_options.quantize.quantize_bits.is_some()
+        {
             let mut cursor = WriteWaveCursor::new_for_encode_jobs(wavefront_bytes, jobs);
             let mut total_written = 0usize;
             let mut pos = 0usize;
+            let pool_enc = crate::encode::EncodePool::new(*pool)?;
             while pos < jobs.len() {
                 let (wave, est_wave_bytes) = cursor.next_grib2_range(jobs, pos);
                 let wave_len = wave.len();
@@ -863,7 +889,8 @@ impl GribStreamWriter {
                         if collect_ji {
                             encode_grib2_wave_with_jump_info(&jobs[wave])
                         } else {
-                            encode_grib2_batch(&jobs[wave])
+                            pool_enc
+                                .encode_batch(&jobs[wave])
                                 .map(|v| v.into_iter().map(|m| (m, None)).collect())
                         }
                     })?;

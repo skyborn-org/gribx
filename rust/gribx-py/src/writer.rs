@@ -10,17 +10,22 @@ use pyo3::exceptions::{PyIOError, PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyBytesMethods, PyDict, PyList, PyTuple};
 
-use gribx_core::encode::template::encode_from_template_with_options_and_jump_info;
-use gribx_core::encode::template::{TemplateOverrides, TemplatePacking};
+use gribx_core::encode::template::{
+    encode_from_template_with_full_options, TemplateOverrides, TemplatePacking,
+};
 use gribx_core::encode::{
     encode_grib1_from_template, encode_grib1_message_with_packing,
-    encode_grib2_message_with_jump_info, Grib1EncodeSpec, Grib1Packing, Grib1StreamJob,
-    Grib1TemplateOverrides, Grib1TemplatePacking, GribStreamWriter, OutputCompression,
-    TemplateFile, DEFAULT_WRITE_WAVEFRONT_BYTES,
+    encode_grib2_message_with_options, reject_reserved_pdt, EncodeOptions, EncodePoolConfig,
+    Grib1EncodeSpec, Grib1Packing, Grib1StreamJob, Grib1TemplateOverrides, Grib1TemplatePacking,
+    GribStreamWriter, OutputCompression, QuantizeConfig, QuantizeMode, TemplateFile,
+    WaveBinEncodingConfig, WavePeriodRangeSpec, WaveSpectraLimits, WaveSpectraMode,
+    WaveSpectraSpec, DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
+use gribx_core::grids_ext::ExtendedGridSpec;
 use gribx_core::progress::{ProgressReporter, WriteProgress};
 use gribx_core::{
-    EncodeError, EncodeJob, Grib2EncodeSpec, GridSpec, InputValues, JumpInfo, PackingSpec,
+    EncodeError, EncodeJob, EnsembleSpec, Grib2EncodeSpec, GridSpec, InputValues, JumpInfo,
+    PackingSpec,
 };
 use gribx_registry::Registry;
 
@@ -44,6 +49,10 @@ unsafe fn slice_send_values<'a>(sv: &'a SendValues, offset: usize, len: usize) -
 
 pub(crate) enum DetachedBatch<'a> {
     Grib2(Vec<EncodeJob<'a>>),
+    Grib2WithPool {
+        jobs: Vec<EncodeJob<'a>>,
+        pool: EncodePoolConfig,
+    },
     Grib1(Vec<Grib1StreamJob<'a>>),
 }
 
@@ -110,6 +119,14 @@ pub(crate) fn stream_batches_to_file_py<'py>(
                     sw.write_jobs_grib2_with_progress(
                         g2_jobs,
                         DEFAULT_WRITE_WAVEFRONT_BYTES,
+                        bundle_submessages,
+                        use_cb.then_some(&mut on_wave),
+                    )?;
+                }
+                DetachedBatch::Grib2WithPool { jobs, pool } => {
+                    sw.write_jobs_grib2_with_pool(
+                        jobs,
+                        pool,
                         bundle_submessages,
                         use_cb.then_some(&mut on_wave),
                     )?;
@@ -208,6 +225,14 @@ fn run_detached_batches(
                     total += sw.write_jobs_grib2_with_progress(
                         g2_jobs,
                         DEFAULT_WRITE_WAVEFRONT_BYTES,
+                        bundle_submessages,
+                        has_prog.then_some(&mut on_wave),
+                    )?;
+                }
+                DetachedBatch::Grib2WithPool { jobs, pool } => {
+                    total += sw.write_jobs_grib2_with_pool(
+                        jobs,
+                        pool,
                         bundle_submessages,
                         has_prog.then_some(&mut on_wave),
                     )?;
@@ -663,21 +688,710 @@ fn write_grib_from_template_file<'py>(
     Ok(out)
 }
 
+fn dict_opt_item_local<'py>(
+    d: &Bound<'py, PyDict>,
+    keys: &[&str],
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    for &k in keys {
+        if let Some(v) = d.get_item(k)? {
+            if !v.is_none() {
+                return Ok(Some(v));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn dict_opt_val<'py, T>(d: &Bound<'py, PyDict>, keys: &[&str]) -> PyResult<Option<T>>
+where
+    T: for<'a> pyo3::FromPyObject<'a, 'py>,
+    for<'a> <T as pyo3::FromPyObject<'a, 'py>>::Error: Into<PyErr>,
+{
+    match dict_opt_item_local(d, keys)? {
+        Some(v) => v.extract::<T>().map(Some).map_err(Into::into),
+        None => Ok(None),
+    }
+}
+
+fn dict_opt_int_checked(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<i64>> {
+    let Some(v) = dict_opt_item_local(d, keys)? else {
+        return Ok(None);
+    };
+    if v.is_instance_of::<pyo3::types::PyBool>() {
+        return Err(PyValueError::new_err(format!(
+            "boolean value is not valid for integer key {}",
+            keys[0]
+        )));
+    }
+    v.extract::<i64>().map(Some)
+}
+
+fn dict_opt_pos_usize(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<usize>> {
+    let Some(raw) = dict_opt_int_checked(d, keys)? else {
+        return Ok(None);
+    };
+    if raw <= 0 {
+        return Err(PyValueError::new_err(format!(
+            "{} must be >= 1, got {raw}",
+            keys[0]
+        )));
+    }
+    usize::try_from(raw)
+        .map(Some)
+        .map_err(|_| PyValueError::new_err(format!("{} value {raw} out of usize range", keys[0])))
+}
+
+fn ws_opt_item<'py>(
+    primary: Option<&Bound<'py, PyDict>>,
+    fallback: &Bound<'py, PyDict>,
+    keys: &[&str],
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if let Some(p) = primary {
+        if let Some(v) = dict_opt_item_local(p, keys)? {
+            return Ok(Some(v));
+        }
+    }
+    dict_opt_item_local(fallback, keys)
+}
+
+fn ws_opt_val<'py, T>(
+    primary: Option<&Bound<'py, PyDict>>,
+    fallback: &Bound<'py, PyDict>,
+    keys: &[&str],
+) -> PyResult<Option<T>>
+where
+    T: for<'a> pyo3::FromPyObject<'a, 'py>,
+    for<'a> <T as pyo3::FromPyObject<'a, 'py>>::Error: Into<PyErr>,
+{
+    match ws_opt_item(primary, fallback, keys)? {
+        Some(v) => v.extract::<T>().map(Some).map_err(Into::into),
+        None => Ok(None),
+    }
+}
+
+fn parse_quantize_mode(raw: &str) -> PyResult<QuantizeMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "round" | "round_nearest_even" | "round-nearest-even" | "nearest" => {
+            Ok(QuantizeMode::RoundNearestEven)
+        }
+        "truncate" | "trunc" => Ok(QuantizeMode::Truncate),
+        _ => Err(PyValueError::new_err(format!(
+            "unsupported quantizeMode '{raw}'; expected 'round' or 'truncate'"
+        ))),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ParsedPoolArgs {
+    num_threads: Option<usize>,
+    wavefront_bytes: Option<usize>,
+}
+
+impl ParsedPoolArgs {
+    fn is_custom(self) -> bool {
+        self.num_threads.is_some() || self.wavefront_bytes.is_some()
+    }
+
+    fn to_pool_config(self) -> EncodePoolConfig {
+        EncodePoolConfig {
+            num_threads: self.num_threads,
+            wavefront_bytes: self
+                .wavefront_bytes
+                .unwrap_or(DEFAULT_WRITE_WAVEFRONT_BYTES),
+            default_options: EncodeOptions::default(),
+        }
+    }
+}
+
+fn parse_quantize_and_pool_options(
+    eff_meta: Option<&Bound<'_, PyDict>>,
+) -> PyResult<(EncodeOptions, ParsedPoolArgs)> {
+    let Some(d) = eff_meta else {
+        return Ok((EncodeOptions::default(), ParsedPoolArgs::default()));
+    };
+    let quantize_bits = match dict_opt_int_checked(d, &["quantizeBits", "quantize_bits"])? {
+        Some(raw) => {
+            if raw <= 0 {
+                return Err(PyValueError::new_err(format!(
+                    "quantizeBits must be >= 1 when enabled (got {raw}; use None for lossless bypass)"
+                )));
+            }
+            let bits = u8::try_from(raw).map_err(|_| {
+                PyValueError::new_err(format!(
+                    "quantizeBits {raw} exceeds maximum representable precision (1..=23 for float32, 1..=52 for float64)"
+                ))
+            })?;
+            Some(bits)
+        }
+        None => None,
+    };
+    let mode = match dict_opt_val::<String>(d, &["quantizeMode", "quantize_mode"])? {
+        Some(s) => parse_quantize_mode(&s)?,
+        None => QuantizeMode::RoundNearestEven,
+    };
+    let num_threads = dict_opt_pos_usize(d, &["numThreads", "num_threads"])?;
+    let wavefront_bytes = dict_opt_pos_usize(d, &["wavefrontBytes", "wavefront_bytes"])?;
+    Ok((
+        EncodeOptions {
+            quantize: QuantizeConfig {
+                quantize_bits,
+                mode,
+                ..QuantizeConfig::default()
+            },
+        },
+        ParsedPoolArgs {
+            num_threads,
+            wavefront_bytes,
+        },
+    ))
+}
+
+fn merge_pool_config(acc: &mut ParsedPoolArgs, next: ParsedPoolArgs) -> PyResult<()> {
+    if let Some(nt) = next.num_threads {
+        if let Some(prev) = acc.num_threads {
+            if prev != nt {
+                return Err(PyValueError::new_err(format!(
+                    "conflicting numThreads in batch: {prev} vs {nt}"
+                )));
+            }
+        }
+        acc.num_threads = Some(nt);
+    }
+    if let Some(wb) = next.wavefront_bytes {
+        if let Some(prev) = acc.wavefront_bytes {
+            if prev != wb {
+                return Err(PyValueError::new_err(format!(
+                    "conflicting wavefrontBytes in batch: {prev} vs {wb}"
+                )));
+            }
+        }
+        acc.wavefront_bytes = Some(wb);
+    }
+    Ok(())
+}
+
+fn parse_pdt_num_checked(d: &Bound<'_, PyDict>) -> PyResult<Option<u16>> {
+    let Some(v) = dict_opt_item_local(d, &["productDefinitionTemplateNumber", "pdt"])? else {
+        return Ok(None);
+    };
+    let pdt_u16 = if v.is_instance_of::<pyo3::types::PyBool>() {
+        return Err(PyValueError::new_err(
+            "boolean value is not valid for productDefinitionTemplateNumber",
+        ));
+    } else if let Ok(raw_int) = v.extract::<i64>() {
+        u16::try_from(raw_int).map_err(|_| {
+            PyValueError::new_err(format!(
+                "productDefinitionTemplateNumber {raw_int} out of u16 range"
+            ))
+        })?
+    } else if let Ok(raw_str) = v.extract::<String>() {
+        let trimmed = raw_str.trim();
+        let norm = trimmed.strip_prefix("4.").unwrap_or(trimmed);
+        norm.parse::<u16>().map_err(|_| {
+            PyValueError::new_err(format!(
+                "invalid productDefinitionTemplateNumber '{raw_str}'"
+            ))
+        })?
+    } else if let Ok(raw_f) = v.extract::<f64>() {
+        const KNOWN_FLOAT_PDTS: &[(f64, u16)] = &[
+            (4.52, 52),
+            (4.99, 99),
+            (4.101, 101),
+            (4.102, 102),
+            (4.103, 103),
+            (4.104, 104),
+        ];
+        KNOWN_FLOAT_PDTS
+            .iter()
+            .find_map(|&(known_f, pdt_val)| {
+                (raw_f.is_finite() && (raw_f - known_f).abs() < 1e-9).then_some(pdt_val)
+            })
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "ambiguous or unsupported float pdt={raw_f}; pass an integer (e.g. 99, 100) or string (e.g. '4.99', '4.100')"
+                ))
+            })?
+    } else {
+        return Err(PyValueError::new_err(
+            "productDefinitionTemplateNumber must be an integer or string",
+        ));
+    };
+    reject_reserved_pdt(pdt_u16).map_err(encode_err_to_py)?;
+    Ok(Some(pdt_u16))
+}
+
+fn parse_seq_params(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(i8, i32)>> {
+    if let Ok(pairs) = obj.extract::<Vec<(i8, i32)>>() {
+        return Ok(pairs);
+    }
+    let items: Vec<Bound<'_, PyAny>> = obj.extract()?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Ok((sf, sv)) = item.extract::<(i8, i32)>() {
+            out.push((sf, sv));
+        } else if let Ok([sf_raw, sv_raw]) = item.extract::<[i64; 2]>() {
+            let sf = i8::try_from(sf_raw).map_err(|_| {
+                PyValueError::new_err(format!("sequence scaleFactor {sf_raw} out of i8 range"))
+            })?;
+            let sv = i32::try_from(sv_raw).map_err(|_| {
+                PyValueError::new_err(format!("sequence scaledValue {sv_raw} out of i32 range"))
+            })?;
+            out.push((sf, sv));
+        } else if let Ok(d) = item.cast::<PyDict>() {
+            let sf = dict_opt_val::<i8>(d, &["scaleFactor", "scale_factor"])?.ok_or_else(|| {
+                PyValueError::new_err("sequence parameter dict requires scaleFactor")
+            })?;
+            let sv =
+                dict_opt_val::<i32>(d, &["scaledValue", "scaled_value"])?.ok_or_else(|| {
+                    PyValueError::new_err("sequence parameter dict requires scaledValue")
+                })?;
+            out.push((sf, sv));
+        } else {
+            return Err(PyValueError::new_err(
+                "sequence parameters must be (scaleFactor, scaledValue) pairs or dicts",
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_wave_ensemble(
+    primary: Option<&Bound<'_, PyDict>>,
+    fallback: &Bound<'_, PyDict>,
+    existing: Option<EnsembleSpec>,
+) -> PyResult<Option<EnsembleSpec>> {
+    if let Some(ens) = existing {
+        return Ok(Some(ens));
+    }
+    let pert = ws_opt_val::<u8>(primary, fallback, &["perturbationNumber", "number"])?;
+    let total = ws_opt_val::<u8>(
+        primary,
+        fallback,
+        &["numberOfForecastsInEnsemble", "totalNumber"],
+    )?;
+    let ens_type = ws_opt_val::<u8>(primary, fallback, &["typeOfEnsembleForecast"])?;
+    match (pert, total, ens_type) {
+        (None, None, None) => Ok(None),
+        (Some(p), total_opt, type_opt) => Ok(Some(EnsembleSpec {
+            type_of_ensemble_forecast: type_opt.unwrap_or(if p == 0 { 0 } else { 3 }),
+            perturbation_number: p,
+            number_of_forecasts_in_ensemble: total_opt.unwrap_or(0),
+        })),
+        (None, Some(t), type_opt) => Ok(Some(EnsembleSpec {
+            type_of_ensemble_forecast: type_opt.unwrap_or(3),
+            perturbation_number: 0,
+            number_of_forecasts_in_ensemble: t,
+        })),
+        (None, None, Some(_)) => Err(PyValueError::new_err(
+            "typeOfEnsembleForecast requires perturbationNumber (or number)",
+        )),
+    }
+}
+
+fn build_wave_spectra_spec_from_dicts(
+    ws_dict: Option<&Bound<'_, PyDict>>,
+    eff_meta: &Bound<'_, PyDict>,
+    pdt: Option<u16>,
+) -> PyResult<Option<WaveSpectraSpec>> {
+    let has_formula_keys = ws_opt_item(
+        ws_dict,
+        eff_meta,
+        &[
+            "typeOfWaveDirectionSequence",
+            "typeOfWaveFrequencySequence",
+            "directionSequenceParameters",
+            "frequencySequenceParameters",
+        ],
+    )?
+    .is_some();
+    let has_list_keys = ws_opt_item(
+        ws_dict,
+        eff_meta,
+        &[
+            "waveDirections",
+            "directions",
+            "waveFrequencies",
+            "frequencies",
+            "scaledValuesOfWaveDirections",
+            "scaledDirections",
+            "scaledValuesOfWaveFrequencies",
+            "scaledFrequencies",
+        ],
+    )?
+    .is_some();
+
+    if ws_dict.is_none() && !matches!(pdt, Some(99..=102)) && !has_formula_keys && !has_list_keys {
+        return Ok(None);
+    }
+    if matches!(pdt, Some(103 | 104)) {
+        return Ok(None);
+    }
+
+    let wave_direction_number = ws_opt_val::<u16>(
+        ws_dict,
+        eff_meta,
+        &["waveDirectionNumber", "directionNumber"],
+    )?
+    .unwrap_or(1);
+    let wave_frequency_number = ws_opt_val::<u16>(
+        ws_dict,
+        eff_meta,
+        &["waveFrequencyNumber", "frequencyNumber"],
+    )?
+    .unwrap_or(1);
+
+    let wants_formula = matches!(pdt, Some(101 | 102)) || has_formula_keys;
+    if matches!(pdt, Some(99 | 100)) && has_formula_keys {
+        return Err(PyValueError::new_err(
+            "PDT 4.99/4.100 require explicit direction/frequency bin lists, not formula sequence parameters (use 4.101/4.102)",
+        ));
+    }
+    if matches!(pdt, Some(101 | 102)) && has_list_keys {
+        return Err(PyValueError::new_err(
+            "PDT 4.101/4.102 use formula sequence parameters, not explicit bin lists (use 4.99/4.100)",
+        ));
+    }
+
+    let spec = if wants_formula {
+        let type_dir = ws_opt_val::<u8>(
+            ws_dict,
+            eff_meta,
+            &[
+                "typeOfWaveDirectionSequence",
+                "type_of_wave_direction_sequence",
+            ],
+        )?
+        .ok_or_else(|| {
+            PyValueError::new_err(
+                "wave spectra formula PDT 4.101/4.102 requires typeOfWaveDirectionSequence",
+            )
+        })?;
+        let type_freq = ws_opt_val::<u8>(
+            ws_dict,
+            eff_meta,
+            &[
+                "typeOfWaveFrequencySequence",
+                "type_of_wave_frequency_sequence",
+            ],
+        )?
+        .ok_or_else(|| {
+            PyValueError::new_err(
+                "wave spectra formula PDT 4.101/4.102 requires typeOfWaveFrequencySequence",
+            )
+        })?;
+        let dir_params = match ws_opt_item(
+            ws_dict,
+            eff_meta,
+            &[
+                "directionSequenceParameters",
+                "direction_sequence_parameters",
+            ],
+        )? {
+            Some(obj) => parse_seq_params(&obj)?,
+            None => Vec::new(),
+        };
+        let freq_params = match ws_opt_item(
+            ws_dict,
+            eff_meta,
+            &[
+                "frequencySequenceParameters",
+                "frequency_sequence_parameters",
+            ],
+        )? {
+            Some(obj) => parse_seq_params(&obj)?,
+            None => Vec::new(),
+        };
+        let nd = ws_opt_val::<u16>(
+            ws_dict,
+            eff_meta,
+            &["numberOfWaveDirections", "number_of_wave_directions"],
+        )?
+        .ok_or_else(|| {
+            PyValueError::new_err(
+                "wave spectra formula PDT 4.101/4.102 requires numberOfWaveDirections",
+            )
+        })?;
+        let nf = ws_opt_val::<u16>(
+            ws_dict,
+            eff_meta,
+            &["numberOfWaveFrequencies", "number_of_wave_frequencies"],
+        )?
+        .ok_or_else(|| {
+            PyValueError::new_err(
+                "wave spectra formula PDT 4.101/4.102 requires numberOfWaveFrequencies",
+            )
+        })?;
+        WaveSpectraSpec {
+            direction_number: wave_direction_number,
+            number_of_directions: nd,
+            frequency_number: wave_frequency_number,
+            number_of_frequencies: nf,
+            mode: WaveSpectraMode::Formula {
+                type_of_direction_sequence: type_dir,
+                direction_sequence_params: dir_params,
+                type_of_frequency_sequence: type_freq,
+                frequency_sequence_params: freq_params,
+            },
+            ensemble: None,
+        }
+    } else if let (Some(dirs_sv), Some(freqs_sv)) = (
+        ws_opt_val::<Vec<u32>>(
+            ws_dict,
+            eff_meta,
+            &["scaledValuesOfWaveDirections", "scaledDirections"],
+        )?,
+        ws_opt_val::<Vec<u32>>(
+            ws_dict,
+            eff_meta,
+            &["scaledValuesOfWaveFrequencies", "scaledFrequencies"],
+        )?,
+    ) {
+        let sf_dir = ws_opt_val::<i8>(
+            ws_dict,
+            eff_meta,
+            &["scaleFactorOfWaveDirections", "directionScaleFactor"],
+        )?
+        .unwrap_or(0);
+        let sf_freq = ws_opt_val::<i8>(
+            ws_dict,
+            eff_meta,
+            &["scaleFactorOfWaveFrequencies", "frequencyScaleFactor"],
+        )?
+        .unwrap_or(0);
+        let nd_default = u16::try_from(dirs_sv.len()).map_err(|_| {
+            PyValueError::new_err("scaledValuesOfWaveDirections length exceeds u16::MAX")
+        })?;
+        let nf_default = u16::try_from(freqs_sv.len()).map_err(|_| {
+            PyValueError::new_err("scaledValuesOfWaveFrequencies length exceeds u16::MAX")
+        })?;
+        let nd = ws_opt_val::<u16>(ws_dict, eff_meta, &["numberOfWaveDirections"])?
+            .unwrap_or(nd_default);
+        let nf = ws_opt_val::<u16>(ws_dict, eff_meta, &["numberOfWaveFrequencies"])?
+            .unwrap_or(nf_default);
+        WaveSpectraSpec {
+            direction_number: wave_direction_number,
+            number_of_directions: nd,
+            frequency_number: wave_frequency_number,
+            number_of_frequencies: nf,
+            mode: WaveSpectraMode::ExplicitList {
+                scale_factor_of_directions: sf_dir,
+                scaled_directions: dirs_sv,
+                scale_factor_of_frequencies: sf_freq,
+                scaled_frequencies: freqs_sv,
+            },
+            ensemble: None,
+        }
+    } else {
+        let dirs = ws_opt_val::<Vec<f64>>(ws_dict, eff_meta, &["waveDirections", "directions"])?
+            .ok_or_else(|| {
+                PyValueError::new_err(
+                    "wave spectra PDT 4.99/4.100 requires waveDirections (or scaledValuesOfWaveDirections)",
+                )
+            })?;
+        let freqs =
+            ws_opt_val::<Vec<f64>>(ws_dict, eff_meta, &["waveFrequencies", "frequencies"])?
+                .ok_or_else(|| {
+                    PyValueError::new_err(
+                        "wave spectra PDT 4.99/4.100 requires waveFrequencies (or scaledValuesOfWaveFrequencies)",
+                    )
+                })?;
+        let mut cfg = WaveBinEncodingConfig {
+            direction_scale_factor: ws_opt_val::<i8>(
+                ws_dict,
+                eff_meta,
+                &["scaleFactorOfWaveDirections", "directionScaleFactor"],
+            )?,
+            frequency_scale_factor: ws_opt_val::<i8>(
+                ws_dict,
+                eff_meta,
+                &["scaleFactorOfWaveFrequencies", "frequencyScaleFactor"],
+            )?,
+            ..WaveBinEncodingConfig::default()
+        };
+        if let Some(max_sf) = ws_opt_val::<i8>(
+            ws_dict,
+            eff_meta,
+            &["maxAutoScaleFactor", "max_auto_scale_factor"],
+        )? {
+            cfg.max_auto_scale_factor = max_sf;
+        }
+        if let Some(tol) = ws_opt_val::<f64>(ws_dict, eff_meta, &["precisionTol", "precision_tol"])?
+        {
+            cfg.precision_tol = tol;
+        }
+        let mut ws = WaveSpectraSpec::from_float_bins(
+            wave_direction_number,
+            &dirs,
+            wave_frequency_number,
+            &freqs,
+            None,
+            cfg,
+            &WaveSpectraLimits::default(),
+        )
+        .map_err(encode_err_to_py)?;
+        if let Some(nd) = ws_opt_val::<u16>(ws_dict, eff_meta, &["numberOfWaveDirections"])? {
+            ws.number_of_directions = nd;
+        }
+        if let Some(nf) = ws_opt_val::<u16>(ws_dict, eff_meta, &["numberOfWaveFrequencies"])? {
+            ws.number_of_frequencies = nf;
+        }
+        ws
+    };
+
+    spec.validate(&WaveSpectraLimits::default())
+        .map_err(encode_err_to_py)?;
+    Ok(Some(spec))
+}
+
+fn build_wave_period_range_from_dicts(
+    wpr_dict: Option<&Bound<'_, PyDict>>,
+    eff_meta: &Bound<'_, PyDict>,
+    pdt: Option<u16>,
+) -> PyResult<Option<WavePeriodRangeSpec>> {
+    let has_keys = ws_opt_item(
+        wpr_dict,
+        eff_meta,
+        &[
+            "typeOfWavePeriodInterval",
+            "lowerWavePeriodLimit",
+            "upperWavePeriodLimit",
+        ],
+    )?
+    .is_some();
+    if wpr_dict.is_none() && !matches!(pdt, Some(103 | 104)) && !has_keys {
+        return Ok(None);
+    }
+    let mut spec = WavePeriodRangeSpec::default();
+    if let Some(t) = ws_opt_val::<u8>(wpr_dict, eff_meta, &["typeOfWavePeriodInterval"])? {
+        spec.type_of_wave_period_interval = t;
+    }
+    spec.lower_wave_period_limit =
+        ws_opt_val::<f64>(wpr_dict, eff_meta, &["lowerWavePeriodLimit"])?;
+    spec.upper_wave_period_limit =
+        ws_opt_val::<f64>(wpr_dict, eff_meta, &["upperWavePeriodLimit"])?;
+    if let Some(max_sf) = ws_opt_val::<i8>(
+        wpr_dict,
+        eff_meta,
+        &["maxAutoScaleFactor", "max_auto_scale_factor"],
+    )? {
+        spec.max_auto_scale_factor = max_sf;
+    }
+    if let Some(tol) = ws_opt_val::<f64>(wpr_dict, eff_meta, &["precisionTol", "precision_tol"])? {
+        spec.precision_tol = tol;
+    }
+    Ok(Some(spec))
+}
+
+fn sync_extended_grid_time(spec: &mut Grib2EncodeSpec, d: &Bound<'_, PyDict>) -> PyResult<()> {
+    let has_explicit_year = dict_opt_item_local(d, &["year"])?.is_some();
+    if has_explicit_year {
+        return Ok(());
+    }
+    if let Some(ref mut ext_grid) = spec.extended_grid {
+        match ext_grid {
+            ExtendedGridSpec::Hovmoller(ref mut g) => {
+                g.year = spec.year;
+                g.month = spec.month;
+                g.day = spec.day;
+                g.hour = spec.hour;
+                g.minute = spec.minute;
+                g.second = spec.second;
+            }
+            ExtendedGridSpec::TimeSection(ref mut g) => {
+                g.year = spec.year;
+                g.month = spec.month;
+                g.day = spec.day;
+                g.hour = spec.hour;
+                g.minute = spec.minute;
+                g.second = spec.second;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_grib2_spec_with_wave_extensions(
+    eff_meta: Option<&Bound<'_, PyDict>>,
+    n_values: usize,
+    reg: &Registry,
+) -> PyResult<Grib2EncodeSpec> {
+    let Some(d) = eff_meta else {
+        return parse_grib2_encode_spec(None, n_values, reg);
+    };
+    let pdt = parse_pdt_num_checked(d)?;
+    let ws_obj = dict_opt_item_local(d, &["waveSpectra", "wave_spectra"])?;
+    let ws_dict = match ws_obj.as_ref() {
+        Some(obj) => Some(obj.cast::<PyDict>().map_err(|_| {
+            PyValueError::new_err("waveSpectra must be a dict mapping wave bin specification keys")
+        })?),
+        None => None,
+    };
+    let wpr_obj = dict_opt_item_local(d, &["wavePeriodRange", "wave_period_range"])?;
+    let wpr_dict = match wpr_obj.as_ref() {
+        Some(obj) => Some(obj.cast::<PyDict>().map_err(|_| {
+            PyValueError::new_err("wavePeriodRange must be a dict mapping period interval keys")
+        })?),
+        None => None,
+    };
+
+    let ws_spec = build_wave_spectra_spec_from_dicts(ws_dict, d, pdt)?;
+    let wpr_spec = build_wave_period_range_from_dicts(wpr_dict, d, pdt)?;
+
+    let mut spec = if matches!(pdt, Some(99..=104)) || ws_spec.is_some() || wpr_spec.is_some() {
+        let d_clean = d.copy()?;
+        if d_clean.contains("productDefinitionTemplateNumber")? {
+            d_clean.del_item("productDefinitionTemplateNumber")?;
+        }
+        parse_grib2_encode_spec(Some(&d_clean), n_values, reg)?
+    } else {
+        parse_grib2_encode_spec(Some(d), n_values, reg)?
+    };
+
+    if ws_spec.is_some() && wpr_spec.is_some() {
+        return Err(PyValueError::new_err(
+            "waveSpectra and wavePeriodRange cannot be specified on the same message",
+        ));
+    }
+    if ws_spec.is_some() || wpr_spec.is_some() {
+        let primary_dict = ws_dict.or(wpr_dict);
+        spec.ensemble = parse_wave_ensemble(primary_dict, d, spec.ensemble)?;
+        if matches!(pdt, Some(100 | 102 | 104)) && spec.ensemble.is_none() {
+            return Err(PyValueError::new_err(
+                "ensemble wave PDT (4.100/4.102/4.104) requires perturbationNumber/number and numberOfForecastsInEnsemble/totalNumber",
+            ));
+        }
+        if matches!(pdt, Some(99 | 101 | 103)) && spec.ensemble.is_some() {
+            return Err(PyValueError::new_err(
+                "deterministic wave PDT (4.99/4.101/4.103) cannot be combined with ensemble keys (use 4.100/4.102/4.104)",
+            ));
+        }
+        spec.wave_spectra = ws_spec;
+        spec.wave_period_range = wpr_spec;
+    }
+
+    sync_extended_grid_time(&mut spec, d)?;
+    Ok(spec)
+}
+
 enum PreparedBatchKind {
     Grib2Spec {
         spec: Box<Grib2EncodeSpec>,
         packing: PackingSpec,
+        options: EncodeOptions,
     },
     Grib2TemplateBytes {
         tpl_idx: usize,
         overrides: TemplateOverrides,
         packing: TemplatePacking,
         sub_index: usize,
+        options: EncodeOptions,
     },
     Grib2TemplateFile {
         entry_idx: usize,
         overrides: TemplateOverrides,
         packing: TemplatePacking,
+        options: EncodeOptions,
     },
     Grib1Spec {
         spec: Grib1EncodeSpec,
@@ -702,6 +1416,7 @@ struct PreparedBatchJob {
     offset: usize,
     len: usize,
     kind: PreparedBatchKind,
+    pool: ParsedPoolArgs,
 }
 
 impl PreparedBatchKind {
@@ -729,6 +1444,7 @@ fn prepare_template_bytes_batch_kind(
     meta_ref: Option<&Bound<'_, PyDict>>,
     key_overrides: Option<&Bound<'_, PyDict>>,
     eff_meta: Option<&Bound<'_, PyDict>>,
+    options: EncodeOptions,
     reg: &Registry,
 ) -> PyResult<PreparedBatchKind> {
     if edition == 1 {
@@ -760,6 +1476,7 @@ fn prepare_template_bytes_batch_kind(
             overrides,
             packing: pack,
             sub_index: si,
+            options,
         })
     }
 }
@@ -777,6 +1494,7 @@ fn prepare_template_file_batch_kind(
     meta_ref: Option<&Bound<'_, PyDict>>,
     key_overrides: Option<&Bound<'_, PyDict>>,
     eff_meta: Option<&Bound<'_, PyDict>>,
+    options: EncodeOptions,
     reg: &Registry,
 ) -> PyResult<PreparedBatchKind> {
     let (tpl_slice, tpl_sub_idx, tpl_ed) = tf
@@ -822,6 +1540,7 @@ fn prepare_template_file_batch_kind(
             entry_idx,
             overrides,
             packing: pack,
+            options,
         })
     }
 }
@@ -842,15 +1561,22 @@ fn build_detached_batches<'a>(
         }
         if is_g2 {
             let mut g2_jobs = Vec::with_capacity(idx - start);
+            let mut pool = ParsedPoolArgs::default();
             for j in &jobs[start..idx] {
+                merge_pool_config(&mut pool, j.pool)?;
                 // SAFETY: `val_store` entries are backed by pinned Python buffers alive for this detached block.
                 let values = unsafe { slice_send_values(&val_store[j.val_idx], j.offset, j.len) };
                 match &j.kind {
-                    PreparedBatchKind::Grib2Spec { spec, packing } => {
-                        g2_jobs.push(EncodeJob::FromSpec {
+                    PreparedBatchKind::Grib2Spec {
+                        spec,
+                        packing,
+                        options,
+                    } => {
+                        g2_jobs.push(EncodeJob::FromSpecWithOptions {
                             values,
                             spec: spec.as_ref(),
                             packing: *packing,
+                            options: *options,
                         });
                     }
                     PreparedBatchKind::Grib2TemplateBytes {
@@ -858,20 +1584,23 @@ fn build_detached_batches<'a>(
                         overrides,
                         packing,
                         sub_index,
+                        options,
                     } => {
-                        g2_jobs.push(EncodeJob::FromTemplateWithOptions {
+                        g2_jobs.push(EncodeJob::FromTemplateWithEncodeOptions {
                             // SAFETY: `tpl_store` entries are backed by pinned read-only Python bytes alive for this call.
                             template: unsafe { tpl_store[*tpl_idx].as_slice() },
                             values,
                             overrides,
                             packing: *packing,
                             sub_index: *sub_index,
+                            options: *options,
                         });
                     }
                     PreparedBatchKind::Grib2TemplateFile {
                         entry_idx,
                         overrides,
                         packing,
+                        options,
                     } => {
                         let tf = tpl_file.ok_or_else(|| {
                             PyValueError::new_err("template_file required for template job")
@@ -882,18 +1611,26 @@ fn build_detached_batches<'a>(
                                     "template submessage index {entry_idx} out of range"
                                 ))
                             })?;
-                        g2_jobs.push(EncodeJob::FromTemplateWithOptions {
+                        g2_jobs.push(EncodeJob::FromTemplateWithEncodeOptions {
                             template: tpl_slice,
                             values,
                             overrides,
                             packing: *packing,
                             sub_index: sub_idx,
+                            options: *options,
                         });
                     }
                     _ => unreachable!(),
                 }
             }
-            batches.push(DetachedBatch::Grib2(g2_jobs));
+            if pool.is_custom() {
+                batches.push(DetachedBatch::Grib2WithPool {
+                    jobs: g2_jobs,
+                    pool: pool.to_pool_config(),
+                });
+            } else {
+                batches.push(DetachedBatch::Grib2(g2_jobs));
+            }
         } else {
             let mut g1_jobs = Vec::with_capacity(idx - start);
             for j in &jobs[start..idx] {
@@ -1321,24 +2058,28 @@ impl PyGribWriter {
             Grib2Spec {
                 spec: Box<Grib2EncodeSpec>,
                 packing: PackingSpec,
+                options: EncodeOptions,
             },
             Grib2TplBytes {
                 tpl: SendBytes,
                 overrides: TemplateOverrides,
                 packing: TemplatePacking,
                 sub_index: usize,
+                options: EncodeOptions,
             },
             Grib2TplOwned {
                 tpl: Arc<Vec<u8>>,
                 overrides: TemplateOverrides,
                 packing: TemplatePacking,
                 sub_index: usize,
+                options: EncodeOptions,
             },
             Grib2TplFile {
                 tf: Arc<TemplateFile>,
                 entry_idx: usize,
                 overrides: TemplateOverrides,
                 packing: TemplatePacking,
+                options: EncodeOptions,
             },
             Grib1Spec {
                 spec: Grib1EncodeSpec,
@@ -1384,6 +2125,7 @@ impl PyGribWriter {
                 }
             } else {
                 let si = sub_index.unwrap_or(0);
+                let (encode_opts, _) = parse_quantize_and_pool_options(eff_meta.as_ref())?;
                 let tpl_packing = build_tpl_grib2_packing(
                     packing,
                     bits_per_value,
@@ -1404,6 +2146,7 @@ impl PyGribWriter {
                     overrides,
                     packing: tpl_packing,
                     sub_index: si,
+                    options: encode_opts,
                 }
             }
         } else if let Some(ref tf) = self.template_file {
@@ -1441,6 +2184,7 @@ impl PyGribWriter {
                     packing: tpl_packing,
                 }
             } else {
+                let (encode_opts, _) = parse_quantize_and_pool_options(eff_meta.as_ref())?;
                 let tpl_packing = build_tpl_grib2_packing(
                     packing,
                     bits_per_value,
@@ -1460,6 +2204,7 @@ impl PyGribWriter {
                     entry_idx,
                     overrides,
                     packing: tpl_packing,
+                    options: encode_opts,
                 }
             }
         } else if let Some(ref tb) = self.template_bytes {
@@ -1481,6 +2226,7 @@ impl PyGribWriter {
                 }
             } else {
                 let si = sub_index.unwrap_or(0);
+                let (encode_opts, _) = parse_quantize_and_pool_options(eff_meta.as_ref())?;
                 let tpl_packing = build_tpl_grib2_packing(
                     packing,
                     bits_per_value,
@@ -1500,6 +2246,7 @@ impl PyGribWriter {
                     overrides,
                     packing: tpl_packing,
                     sub_index: si,
+                    options: encode_opts,
                 }
             }
         } else {
@@ -1525,6 +2272,7 @@ impl PyGribWriter {
                     dec: decimal_scale_factor.unwrap_or(0),
                 }
             } else {
+                let (encode_opts, _) = parse_quantize_and_pool_options(eff_meta.as_ref())?;
                 let pack_name = packing.unwrap_or("simple");
                 let pack_spec = parse_packing_spec(
                     pack_name,
@@ -1533,10 +2281,12 @@ impl PyGribWriter {
                     precision,
                     eff_meta.as_ref(),
                 )?;
-                let spec = parse_grib2_encode_spec(eff_meta.as_ref(), send_vals.len(), reg)?;
+                let spec =
+                    parse_grib2_spec_with_wave_extensions(eff_meta.as_ref(), send_vals.len(), reg)?;
                 OneJob::Grib2Spec {
                     spec: Box::new(spec),
                     packing: pack_spec,
+                    options: encode_opts,
                 }
             }
         };
@@ -1561,21 +2311,25 @@ impl PyGribWriter {
             // SAFETY: `send_vals` is backed by a pinned read-only Python array alive across the detached closure.
             let vals = unsafe { send_vals.as_input_values() };
             let (bytes, ji_opt) = match job {
-                OneJob::Grib2Spec { spec, packing } => {
-                    encode_grib2_message_with_jump_info(vals, &spec, packing, collect_ji)?
-                }
+                OneJob::Grib2Spec {
+                    spec,
+                    packing,
+                    options,
+                } => encode_grib2_message_with_options(vals, &spec, packing, options, collect_ji)?,
                 OneJob::Grib2TplBytes {
                     tpl,
                     overrides,
                     packing,
                     sub_index,
-                } => encode_from_template_with_options_and_jump_info(
+                    options,
+                } => encode_from_template_with_full_options(
                     // SAFETY: `tpl` is backed by a pinned read-only Python bytes buffer alive across the detached closure.
                     unsafe { tpl.as_slice() },
                     vals,
                     &overrides,
                     packing,
                     sub_index,
+                    options,
                     collect_ji,
                 )?,
                 OneJob::Grib2TplOwned {
@@ -1583,12 +2337,14 @@ impl PyGribWriter {
                     overrides,
                     packing,
                     sub_index,
-                } => encode_from_template_with_options_and_jump_info(
+                    options,
+                } => encode_from_template_with_full_options(
                     tpl.as_slice(),
                     vals,
                     &overrides,
                     packing,
                     sub_index,
+                    options,
                     collect_ji,
                 )?,
                 OneJob::Grib2TplFile {
@@ -1596,6 +2352,7 @@ impl PyGribWriter {
                     entry_idx,
                     overrides,
                     packing,
+                    options,
                 } => {
                     let (tpl_slice, sub_idx, _) =
                         tf.submessage_slice(entry_idx).ok_or_else(|| {
@@ -1603,8 +2360,8 @@ impl PyGribWriter {
                                 msg: format!("template submessage index {entry_idx} out of range"),
                             }
                         })?;
-                    encode_from_template_with_options_and_jump_info(
-                        tpl_slice, vals, &overrides, packing, sub_idx, collect_ji,
+                    encode_from_template_with_full_options(
+                        tpl_slice, vals, &overrides, packing, sub_idx, options, collect_ji,
                     )?
                 }
                 OneJob::Grib1Spec {
@@ -1771,6 +2528,7 @@ impl PyGribWriter {
             };
             let merged_ko = merge_pydicts(py, key_overrides.as_ref(), row_ko.as_ref())?;
             let eff_meta = merge_pydicts(py, meta_dict.as_ref(), merged_ko.as_ref())?;
+            let (encode_opts, pool_cfg) = parse_quantize_and_pool_options(eff_meta.as_ref())?;
 
             let kind = if let Some(tpl) = row_tmpl {
                 let tpl_idx = tpl_store.len();
@@ -1788,6 +2546,7 @@ impl PyGribWriter {
                     meta_dict.as_ref(),
                     merged_ko.as_ref(),
                     eff_meta.as_ref(),
+                    encode_opts,
                     reg,
                 )?;
                 tpl_store.push(tpl);
@@ -1811,6 +2570,7 @@ impl PyGribWriter {
                     meta_dict.as_ref(),
                     merged_ko.as_ref(),
                     eff_meta.as_ref(),
+                    encode_opts,
                     reg,
                 )?
             } else if let Some(tpl_idx) = self_tpl_idx {
@@ -1828,6 +2588,7 @@ impl PyGribWriter {
                     meta_dict.as_ref(),
                     merged_ko.as_ref(),
                     eff_meta.as_ref(),
+                    encode_opts,
                     reg,
                 )?
             } else if default_ed == 1 {
@@ -1856,10 +2617,11 @@ impl PyGribWriter {
                     precision,
                     eff_meta.as_ref(),
                 )?;
-                let spec = parse_grib2_encode_spec(eff_meta.as_ref(), val_len, reg)?;
+                let spec = parse_grib2_spec_with_wave_extensions(eff_meta.as_ref(), val_len, reg)?;
                 PreparedBatchKind::Grib2Spec {
                     spec: Box::new(spec),
                     packing: pack_spec,
+                    options: encode_opts,
                 }
             };
             jobs.push(PreparedBatchJob {
@@ -1867,6 +2629,7 @@ impl PyGribWriter {
                 offset: 0,
                 len: val_len,
                 kind,
+                pool: pool_cfg,
             });
         }
 
@@ -2033,6 +2796,7 @@ impl PyGribWriter {
         for field_i in 0..n_fields {
             let meta_ref = metas[field_i].as_ref();
             let eff_meta = merge_pydicts(py, meta_ref, key_overrides.as_ref())?;
+            let (encode_opts, pool_cfg) = parse_quantize_and_pool_options(eff_meta.as_ref())?;
             let offset = field_i * n_pts;
 
             let kind = if let Some(tpl_idx) =
@@ -2054,6 +2818,7 @@ impl PyGribWriter {
                     meta_ref,
                     key_overrides.as_ref(),
                     eff_meta.as_ref(),
+                    encode_opts,
                     reg,
                 )?
             } else if let Some(ref tf) = eff_tpl_file {
@@ -2075,6 +2840,7 @@ impl PyGribWriter {
                     meta_ref,
                     key_overrides.as_ref(),
                     eff_meta.as_ref(),
+                    encode_opts,
                     reg,
                 )?
             } else {
@@ -2108,10 +2874,12 @@ impl PyGribWriter {
                         precision,
                         eff_meta.as_ref(),
                     )?;
-                    let spec = parse_grib2_encode_spec(eff_meta.as_ref(), n_pts, reg)?;
+                    let spec =
+                        parse_grib2_spec_with_wave_extensions(eff_meta.as_ref(), n_pts, reg)?;
                     PreparedBatchKind::Grib2Spec {
                         spec: Box::new(spec),
                         packing: pack_spec,
+                        options: encode_opts,
                     }
                 }
             };
@@ -2120,6 +2888,7 @@ impl PyGribWriter {
                 offset,
                 len: n_pts,
                 kind,
+                pool: pool_cfg,
             });
         }
 
