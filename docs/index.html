@@ -84,7 +84,7 @@
           </h1>
 
           <p class="hero-sub" data-i18n="hero.sub">
-            Read GRIB1, GRIB2, and .zip/.tar/.gz/.zst archives directly into NumPy, xarray (+ optional CF-1.8 CRS), and Arrow, stream datasets back with GribWriter and gribx.to_grib, and size jobs safely with a dynamic OS/cgroup/HPC resource planner and FullPos budget interoperability—with zero C library installs and zero .idx files.
+            Read GRIB1, GRIB2, and .zip/.tar/.gz/.zst archives directly into NumPy, xarray (+ open_datatree &amp; CF-1.8 CRS), Arrow, DLPack v1.0, and Zarr v3 / Icechunk, stream datasets back with GribWriter, wave spectra, and quantize_bits, and route I/O safely with dynamic StorageMedium &amp; OS/cgroup/HPC planning—with zero C library installs and zero .idx files.
           </p>
 
           <div class="hero-actions">
@@ -105,7 +105,7 @@
               <source src="assets/gribx-promo.mp4?v=0.7.1" type="video/mp4" />
             </video>
             <figcaption class="promo-stage__cap" data-i18n="hero.reelCap">
-              Zero C libraries, dynamic OS/cgroup/HPC resource planner &amp; FullPos budget interoperability, streaming GribWriter &amp; multi-message template cloning, opt-in SQLite GribCatalog, transparent .zip/.tar/.gz/.zst archives, CF-1.8 CRS injection, Linux MADV_WILLNEED prefetch, and 38.3× faster decoding.
+              Zero C libraries (embedded ecCodes 2.51.0), dynamic StorageMedium &amp; OS/cgroup/HPC planner, streaming GribWriter (wave spectra, quantize_bits &amp; EncodePool), SQLite GribCatalog + STAC v1.0, Zarr v3 ManifestStore &amp; Icechunk, DLPack v1.0 &amp; open_datatree, CF-1.8 CRS injection, and 38.3× faster decoding.
             </figcaption>
           </figure>
         </div>
@@ -134,12 +134,12 @@
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">01</span>
               <h3 class="cell-title" data-i18n="hl.c1Title">Zero C Dependencies</h3>
-              <p class="cell-desc" data-i18n="hl.c1Desc">Ships an embedded WMO parameter registry inside a self-contained (&lt;3 MiB) wheel requiring only numpy and xarray.</p>
+              <p class="cell-desc" data-i18n="hl.c1Desc">Ships an embedded ecCodes 2.51.0 WMO &amp; MARS registry (MT 37/38, PDT 4.208–4.212, GDT 3.140 flags) inside a self-contained (&lt;3 MiB) wheel requiring only numpy and xarray.</p>
             </article>
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">02</span>
-              <h3 class="cell-title" data-i18n="hl.c2Title">Zero .idx Sidecars &amp; Prefetch</h3>
-              <p class="cell-desc" data-i18n="hl.c2Desc">Scans GRIB1/GRIB2 headers and .zip/.tar/.gz/.zst containers in memory with lock-free Rayon decoding and Linux MADV_WILLNEED cold-read prefetch.</p>
+              <h3 class="cell-title" data-i18n="hl.c2Title">Zero .idx Sidecars &amp; Storage Routing</h3>
+              <p class="cell-desc" data-i18n="hl.c2Desc">Scans GRIB1/GRIB2 headers and .zip/.tar/.gz/.zst containers in memory with dynamic StorageMedium SSD/HDD/Network-or-Tape routing, lock-free Rayon decoding, and Linux MADV_WILLNEED cold-read prefetch.</p>
             </article>
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">03</span>
@@ -148,18 +148,18 @@
             </article>
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">04</span>
-              <h3 class="cell-title" data-i18n="hl.c4Title">Dynamic Resource Planner &amp; Catalog</h3>
-              <p class="cell-desc" data-i18n="hl.c4Desc">Probes OS/cgroup/HPC limits (probe_system_memory), plans u128 I/O &amp; worker budgets (resource_budget with duck-typed FullPos plans, chunks=&quot;plan&quot;, configurable RAM ceilings, opt-in HostLease), streams low-RSS wavefronts into NumPy/Arrow, and pushes SQL predicates to SQLite GribCatalog.</p>
+              <h3 class="cell-title" data-i18n="hl.c4Title">Planner, Catalog &amp; Lakehouse</h3>
+              <p class="cell-desc" data-i18n="hl.c4Desc">Probes OS/cgroup/HPC &amp; StorageMedium limits (probe_system_memory, probe_storage_medium), plans u128 budgets (resource_budget + FullPos, chunks=&quot;plan&quot;, HostLease), exports Zarr v3 ManifestStore, Icechunk commits &amp; STAC v1.0 GribCatalog.</p>
             </article>
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">05</span>
               <h3 class="cell-title" data-i18n="hl.c5Title">Streaming GribWriter &amp; GRIB1/2</h3>
-              <p class="cell-desc" data-i18n="hl.c5Desc">Stream atomic/append writes with GribWriter (write, write_batch, write_array) and multi-message file-path template cloning across GRIB1 and GRIB2 codecs (5.40 J2K, CCSDS, SPD, 5.50000 spectral_ieee, bundling).</p>
+              <p class="cell-desc" data-i18n="hl.c5Desc">Stream atomic/append writes with GribWriter &amp; parallel EncodePool (num_threads, wavefront_bytes), multi-message template cloning, mantissa quantize_bits, wave spectra PDTs 4.99–4.104 &amp; Section 3.1000–3.1200 across GRIB1 and GRIB2 codecs.</p>
             </article>
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">06</span>
-              <h3 class="cell-title" data-i18n="hl.c6Title">FieldList, CF CRS, Polytope &amp; CLI</h3>
-              <p class="cell-desc" data-i18n="hl.c6Desc">Opt-in cf_grid_mapping CF-1.8 CRS + WKT2, lazy FieldList/open_fieldset, Polytope polygon/4D trajectory (HEALPix/RGG), JumpPlan nearest_points (+ LSM), ByteRangeSource GribJump, Arrow FFI, check_grib/MARS syntax, and 15 CLI subcommands.</p>
+              <h3 class="cell-title" data-i18n="hl.c6Title">DataTree, DLPack, Polytope &amp; CLI</h3>
+              <p class="cell-desc" data-i18n="hl.c6Desc">open_datatree, values_dtype=&quot;auto&quot;, disambiguate_unknown, CF-1.8 CRS + WKT2, zero-copy DLPack v1.0 (decode_dlpack) &amp; Arrow FFI, Polytope, JumpPlan nearest_points (+ LSM), check_grib/MARS, TTY guards, and 17 CLI subcommands (incl. doctor &amp; probe-remote).</p>
             </article>
           </div>
         </div>
@@ -320,11 +320,11 @@
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">GRIB2 Write &amp; PDTs</span>
-                  <span class="spec-row__val">simple, complex/SPD, ieee, jpeg (5.40), png, ccsds, spectral (5.50/5.51/5.50000), 5.50001/50002, log, rle, bundling; GribWriter streaming &amp; multi-msg template cloning; PDTs 4.0–4.91</span>
+                  <span class="spec-row__val">simple, complex/SPD, ieee, jpeg (5.40), png, ccsds, spectral (5.50/5.51/5.50000), 5.50001/50002, log, rle, quantize_bits, EncodePool, bundling; GribWriter streaming; PDTs 4.0–4.91, 4.99–4.104 (wave spectra read &amp; write), 4.208–4.212 (ecCodes 2.51.0)</span>
                 </div>
                 <div class="spec-row">
-                  <span class="spec-row__key">Containers &amp; CF-1.8</span>
-                  <span class="spec-row__val">Transparent .zip (Store/Deflate/ZIP64), .tar, .grib.gz, .grib.zst, .tar.gz/.tar.zst; SQLite GribCatalog; opt-in cf_grid_mapping + WKT2</span>
+                  <span class="spec-row__key">Lakehouse, DLPack &amp; CF</span>
+                  <span class="spec-row__val">Transparent .zip/.tar/.grib.gz/.grib.zst; SQLite GribCatalog + STAC v1.0; Zarr v3 ManifestStore &amp; Icechunk; DLPack v1.0 &amp; Arrow; cf_grid_mapping + WKT2</span>
                 </div>
               </div>
             </div>
@@ -342,7 +342,7 @@
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">Conic &amp; Azimuthal</span>
-                  <span class="spec-row__val">Lambert (3.30/3.33), Albers (3.31), LAEA (3.140), Equatorial Azimuthal (3.110)</span>
+                  <span class="spec-row__val">Lambert (3.30/3.33), Albers (3.31), LAEA (3.140 + flags), Equatorial Azimuthal (3.110)</span>
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">Cylindrical &amp; Satellite</span>
@@ -354,7 +354,7 @@
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">LAM, Cross-Sec &amp; GRIB1</span>
-                  <span class="spec-row__val">Bi-Fourier LAM (3.61–3.63), Cross-Section/Hovmöller (3.1000–3.1200), SH (3.50/3.53), GRIB1 13/80/192/193</span>
+                  <span class="spec-row__val">Bi-Fourier LAM (3.61–3.63), Cross-Section/Hovmöller/Time-Section (3.1000–3.1200 read &amp; write), SH (3.50/3.53), GRIB1 13/80/192/193</span>
                 </div>
               </div>
             </div>
@@ -363,7 +363,7 @@
           <div class="atlas-banner" data-reveal>
             <div>
               <span class="hud-label" data-i18n="atlas.eyebrow">INTERACTIVE ARCHITECTURE &amp; FEATURE ATLAS</span>
-              <h3 class="cell-title" style="margin: 6px 0 4px;" data-i18n="atlas.title">Explore all 4 Rust crates, WMO templates, GribJump, GribWriter &amp; 15 CLI commands</h3>
+              <h3 class="cell-title" style="margin: 6px 0 4px;" data-i18n="atlas.title">Explore all 4 Rust crates, WMO templates, GribJump, GribWriter &amp; 17 CLI commands</h3>
               <p class="cell-desc" data-i18n="atlas.desc">Inspect crate dependencies, GRIB1/GRIB2 codecs, GribCatalog, resource planner budgets, and Polytope/Arrow bridges on a zoomable blueprint canvas.</p>
             </div>
             <div style="display: flex; flex-wrap: wrap; gap: 10px; flex-shrink: 0;">
@@ -400,7 +400,7 @@
                 <button type="button" id="copy-install-btn" class="invert-block hud-label" data-i18n="btn.copy">COPY</button>
               </div>
               <p class="cell-desc" data-i18n="get.extraDesc">
-                Self-contained Rust wheel (&lt;3 MiB) with embedded WMO &amp; MARS tables — zero C libraries or external binaries required.
+                Self-contained Rust wheel (&lt;3 MiB) with embedded ecCodes 2.51.0 WMO &amp; MARS tables — zero C libraries or external binaries required.
               </p>
             </div>
 
