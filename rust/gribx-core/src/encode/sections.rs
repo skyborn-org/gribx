@@ -12,7 +12,7 @@ pub use crate::grids_ext::{
     TimeSectionGrid,
 };
 use crate::pdt_ext::{ExtendedPdtSpec, WavePeriodRangePdtInfo, WaveSpectraPdtInfo};
-use crate::projections::{build_projection_section3, ProjectionGrid};
+use crate::projections::{build_projection_section3, EarthShape, ProjectionGrid};
 
 #[derive(Debug, Clone)]
 pub enum GridSpec {
@@ -692,6 +692,8 @@ pub struct Grib2EncodeSpec {
     pub type_of_processed_data: u8,
     pub shape_of_the_earth: u8,
     pub earth_radius_metres: Option<f64>,
+    pub earth_major_axis_metres: Option<f64>,
+    pub earth_minor_axis_metres: Option<f64>,
     pub grid: GridSpec,
     pub parameter_category: u8,
     pub parameter_number: u8,
@@ -734,6 +736,8 @@ impl Default for Grib2EncodeSpec {
             type_of_processed_data: 1,
             shape_of_the_earth: 6,
             earth_radius_metres: None,
+            earth_major_axis_metres: None,
+            earth_minor_axis_metres: None,
             grid: GridSpec::RegularLl {
                 ni: 1,
                 nj: 1,
@@ -884,20 +888,14 @@ fn metres_to_mm_u32(m: f64) -> Result<u32, EncodeError> {
     Ok(mm as u32)
 }
 
-fn write_earth_shape(sec3: &mut [u8], shape: u8, radius_m: Option<f64>) -> Result<(), EncodeError> {
-    sec3[14] = shape;
-    sec3[15..30].fill(0xff);
-    if shape == 1 {
-        if let Some(r) = radius_m {
-            let (sf, sv) = encode_surface_level(r, 1, 0)?;
-            sec3[15] = encode_signed1(sf.unwrap_or(0) as i64)?;
-            sec3[16..20].copy_from_slice(&sv.unwrap_or(6_367_470).to_be_bytes());
-        } else {
-            sec3[15] = 0;
-            sec3[16..20].copy_from_slice(&6_367_470u32.to_be_bytes());
-        }
-    }
-    Ok(())
+fn write_earth_shape(sec3: &mut [u8], spec: &Grib2EncodeSpec) -> Result<(), EncodeError> {
+    let earth = EarthShape::from_parts(
+        spec.shape_of_the_earth,
+        spec.earth_radius_metres,
+        spec.earth_major_axis_metres,
+        spec.earth_minor_axis_metres,
+    )?;
+    crate::projections::write_earth_shape(sec3, &earth)
 }
 
 pub fn build_section0(discipline: u8, total_len: u64) -> [u8; 16] {
@@ -954,7 +952,7 @@ fn build_latlon_section3_base(
     s3[4] = 3;
     s3[6..10].copy_from_slice(&n_pts_u32.to_be_bytes());
     s3[12..14].copy_from_slice(&gdt.to_be_bytes());
-    write_earth_shape(&mut s3, spec.shape_of_the_earth, spec.earth_radius_metres)?;
+    write_earth_shape(&mut s3, spec)?;
     let (di_v, dj_v) = compute_latlon_increments(
         ni,
         nj,
@@ -1301,7 +1299,7 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
             s3[4] = 3;
             s3[6..10].copy_from_slice(&n_pts_u32.to_be_bytes());
             s3[12..14].copy_from_slice(&40u16.to_be_bytes());
-            write_earth_shape(&mut s3, spec.shape_of_the_earth, spec.earth_radius_metres)?;
+            write_earth_shape(&mut s3, spec)?;
             let res_flags = 0x20 | (u8::from(*uv_relative_to_grid) << 3);
             let scan = pack_scan_flags(
                 *i_scans_negatively,
@@ -1369,7 +1367,7 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
             s3[10] = 2; // 2 octets (u16) per pl entry
             s3[11] = 1; // interpretation: full coordinate circles
             s3[12..14].copy_from_slice(&40u16.to_be_bytes());
-            write_earth_shape(&mut s3, spec.shape_of_the_earth, spec.earth_radius_metres)?;
+            write_earth_shape(&mut s3, spec)?;
             let res_flags = u8::from(*uv_relative_to_grid) << 3;
             let scan = pack_scan_flags(
                 *i_scans_negatively,
@@ -1418,7 +1416,7 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
             s3[4] = 3;
             s3[6..10].copy_from_slice(&n_pts_u32.to_be_bytes());
             s3[12..14].copy_from_slice(&10u16.to_be_bytes());
-            write_earth_shape(&mut s3, spec.shape_of_the_earth, spec.earth_radius_metres)?;
+            write_earth_shape(&mut s3, spec)?;
             s3[30..34].copy_from_slice(&ni.to_be_bytes());
             s3[34..38].copy_from_slice(&nj.to_be_bytes());
             s3[38..42].copy_from_slice(&encode_signed4(lat_micro_i64(*lat_first)?)?);
@@ -1459,7 +1457,7 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
             s3[4] = 3;
             s3[6..10].copy_from_slice(&n_pts_u32.to_be_bytes());
             s3[12..14].copy_from_slice(&20u16.to_be_bytes());
-            write_earth_shape(&mut s3, spec.shape_of_the_earth, spec.earth_radius_metres)?;
+            write_earth_shape(&mut s3, spec)?;
             s3[30..34].copy_from_slice(&nx.to_be_bytes());
             s3[34..38].copy_from_slice(&ny.to_be_bytes());
             s3[38..42].copy_from_slice(&encode_signed4(lat_micro_i64(*lat_first)?)?);
@@ -1503,7 +1501,7 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
             s3[4] = 3;
             s3[6..10].copy_from_slice(&n_pts_u32.to_be_bytes());
             s3[12..14].copy_from_slice(&30u16.to_be_bytes());
-            write_earth_shape(&mut s3, spec.shape_of_the_earth, spec.earth_radius_metres)?;
+            write_earth_shape(&mut s3, spec)?;
             s3[30..34].copy_from_slice(&nx.to_be_bytes());
             s3[34..38].copy_from_slice(&ny.to_be_bytes());
             s3[38..42].copy_from_slice(&encode_signed4(lat_micro_i64(*lat_first)?)?);

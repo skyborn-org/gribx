@@ -17,8 +17,8 @@ use crate::grids_ext::{
     LamSubdomainInfo,
 };
 use crate::projections::{
-    parse_projection_section3, parse_stretched_rotated, projection_latlons, EarthShape,
-    ProjectionGrid, ScanningMode, StretchedRotatedGrid, StretchedRotatedKind,
+    decode_scaled_value, parse_projection_section3, parse_stretched_rotated, projection_latlons,
+    EarthShape, ProjectionGrid, ScanningMode, StretchedRotatedGrid, StretchedRotatedKind,
 };
 
 #[derive(Debug, Clone)]
@@ -720,20 +720,7 @@ pub fn read_grib2_pv(sec4: &[u8]) -> Vec<f64> {
 /// Apply GRIB2 `scaleFactor` and `scaledValue` (`FromScaleFactorScaledValue.cc:121-133`).
 #[inline]
 fn from_scale_factor_scaled_value(scale_factor: u8, scaled_value: u32) -> Option<f64> {
-    if scaled_value == 0xffff_ffff {
-        return None;
-    }
-    let mut val = scaled_value as f64;
-    let mut sf = if scale_factor == 0xff {
-        0i32
-    } else {
-        scale_factor as i32
-    };
-    while sf > 0 {
-        val /= 10.0;
-        sf -= 1;
-    }
-    Some(val)
+    decode_scaled_value(scale_factor, scaled_value)
 }
 
 /// Parse GRIB2 `template.3.shape_of_the_earth.def` (`sec3[14..30]`).
@@ -3251,5 +3238,97 @@ mod tests {
         } else {
             panic!("expected Regular1D for miller");
         }
+    }
+
+    #[test]
+    fn grib2_earth_shape_negative_scale_factors_and_polar_stereographic_parity() {
+        use crate::projections::parse_earth_shape_slice;
+
+        let make_polar_sec3 =
+            |shape: u8, sf_r: u8, sv_r: u32, sf_maj: u8, sv_maj: u32, sf_min: u8, sv_min: u32| {
+                let mut s3 = vec![0u8; 65];
+                s3[0..4].copy_from_slice(&65u32.to_be_bytes());
+                s3[4] = 3;
+                s3[6..10].copy_from_slice(&4u32.to_be_bytes());
+                s3[12..14].copy_from_slice(&20u16.to_be_bytes()); // GDT 3.20 polar_stereographic
+                s3[14] = shape;
+                s3[15] = sf_r;
+                s3[16..20].copy_from_slice(&sv_r.to_be_bytes());
+                s3[20] = sf_maj;
+                s3[21..25].copy_from_slice(&sv_maj.to_be_bytes());
+                s3[25] = sf_min;
+                s3[26..30].copy_from_slice(&sv_min.to_be_bytes());
+                s3[30..34].copy_from_slice(&2u32.to_be_bytes()); // Nx=2
+                s3[34..38].copy_from_slice(&2u32.to_be_bytes()); // Ny=2
+                s3[38..42].copy_from_slice(&60_000_000i32.to_be_bytes()); // lat_first=60
+                s3[42..46].copy_from_slice(&0u32.to_be_bytes()); // lon_first=0
+                s3[46] = 0x30;
+                s3[47..51].copy_from_slice(&60_000_000i32.to_be_bytes()); // LaD=60
+                s3[51..55].copy_from_slice(&0u32.to_be_bytes()); // LoV=0
+                s3[55..59].copy_from_slice(&10_000_000u32.to_be_bytes()); // Dx=10km
+                s3[59..63].copy_from_slice(&10_000_000u32.to_be_bytes()); // Dy=10km
+                s3
+            };
+
+        // Code 1: negative scaleFactor -3 (0x83), sv=6371 -> 6_371_000.0 m
+        let s3_neg1 = make_polar_sec3(1, 0x83, 6371, 0xff, u32::MAX, 0xff, u32::MAX);
+        let s3_pos1 = make_polar_sec3(1, 0, 6_371_000, 0xff, u32::MAX, 0xff, u32::MAX);
+        let g_neg1 = parse_grib2_grid(&s3_neg1, 0);
+        let g_pos1 = parse_grib2_grid(&s3_pos1, 0);
+        let e_neg1 = parse_earth_shape_slice(&s3_neg1[14..30]).unwrap();
+        let _ = e_neg1.radii();
+        match e_neg1 {
+            EarthShape::Sphere { radius_m, .. } => {
+                assert!((g_neg1.earth_radius_metres.unwrap() - radius_m).abs() < 1e-12);
+                assert!((radius_m - 6_371_000.0).abs() < 1e-12);
+            }
+            _ => panic!("expected Sphere for code 1"),
+        }
+        let (
+            GridCoordinates::Regular2D {
+                latitudes: lats_neg,
+                longitudes: lons_neg,
+                ..
+            },
+            GridCoordinates::Regular2D {
+                latitudes: lats_pos,
+                longitudes: lons_pos,
+                ..
+            },
+        ) = (
+            build_grid_coordinates(&g_neg1).unwrap(),
+            build_grid_coordinates(&g_pos1).unwrap(),
+        )
+        else {
+            panic!("expected Regular2D for polar_stereographic");
+        };
+        for (a, b) in lats_neg.iter().zip(&lats_pos) {
+            assert!((a - b).abs() < 1e-12);
+        }
+        for (a, b) in lons_neg.iter().zip(&lons_pos) {
+            assert!((a - b).abs() < 1e-12);
+        }
+
+        // Code 3 (km): sf=-1 (0x81), sv=637 -> 6370 km = 6_370_000 m; sf=-3 (0x83), sv=6 -> 6000 km = 6_000_000 m
+        let s3_3 = make_polar_sec3(3, 0xff, u32::MAX, 0x81, 637, 0x83, 6);
+        let g_3 = parse_grib2_grid(&s3_3, 0);
+        let e_3 = parse_earth_shape_slice(&s3_3[14..30]).unwrap();
+        let (maj3, min3, ob3) = e_3.radii();
+        assert!(ob3 && g_3.earth_is_oblate);
+        assert!((g_3.earth_major_axis_metres.unwrap() - maj3).abs() < 1e-12);
+        assert!((g_3.earth_minor_axis_metres.unwrap() - min3).abs() < 1e-12);
+        assert!((maj3 - 6_370_000.0).abs() < 1e-12);
+        assert!((min3 - 6_000_000.0).abs() < 1e-12);
+
+        // Code 7 (m): sf=-3 (0x83), sv=6378 -> 6_378_000 m; sf=-1 (0x81), sv=635675 -> 6_356_750 m
+        let s3_7 = make_polar_sec3(7, 0xff, u32::MAX, 0x83, 6378, 0x81, 635_675);
+        let g_7 = parse_grib2_grid(&s3_7, 0);
+        let e_7 = parse_earth_shape_slice(&s3_7[14..30]).unwrap();
+        let (maj7, min7, ob7) = e_7.radii();
+        assert!(ob7 && g_7.earth_is_oblate);
+        assert!((g_7.earth_major_axis_metres.unwrap() - maj7).abs() < 1e-12);
+        assert!((g_7.earth_minor_axis_metres.unwrap() - min7).abs() < 1e-12);
+        assert!((maj7 - 6_378_000.0).abs() < 1e-12);
+        assert!((min7 - 6_356_750.0).abs() < 1e-12);
     }
 }
