@@ -17,8 +17,8 @@ use gribx_registry::time::{
     add_seconds_to_datetime, compute_validity_datetime, grib2_unit_to_seconds,
 };
 use gribx_registry::{
-    resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface, Grib1Fields, Grib2Fields,
-    Registry, StepValue,
+    compute_g2_surface_level, resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface,
+    Grib1Fields, Grib2Fields, Registry, StepValue,
 };
 use md5::{Digest, Md5};
 use rayon::prelude::*;
@@ -1048,34 +1048,18 @@ fn compute_grib2_surface_level(
     scaled_value: Option<i64>,
     production_status: i64,
 ) -> Option<f64> {
-    if surf_type == 255 {
+    if surf_type == 255 || scaled_value.is_none() {
         return None;
     }
-    let val = scaled_value?;
-    let mut v = val as f64;
-    let mut eff_sf = scale_factor;
-    if let Some(mut sf) = eff_sf {
-        if surf_type == 109 {
-            let is_tigge = production_status == 4 || production_status == 5;
-            sf -= if is_tigge { 6 } else { 9 };
-        }
-        while sf < 0 && v != 0.0 {
-            v *= 10.0;
-            sf += 1;
-        }
-        while sf > 0 && v != 0.0 {
-            v /= 10.0;
-            sf -= 1;
-        }
-        eff_sf = Some(sf);
-    }
-    if surf_type == 100 {
-        let x = (v / 100.0) as i64;
-        if !(eff_sf == Some(0) && x == 0) {
-            v = x as f64;
-        }
-    }
-    Some(v)
+    Some(
+        compute_g2_surface_level(
+            Some(i64::from(surf_type)),
+            scale_factor,
+            scaled_value,
+            production_status,
+        )
+        .0,
+    )
 }
 
 fn build_grib1_filter_keys(

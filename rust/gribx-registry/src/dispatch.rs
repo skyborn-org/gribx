@@ -621,20 +621,26 @@ fn stat_proc_to_step_type(code: i64, mtg2_switch: i64, type_of_time_increment: i
     }
 }
 
-/// Exact port of `G2Level.cc:41-117`.
-fn compute_g2_level(f: &Grib2Fields) -> (f64, &'static str) {
-    let Some(type_first) = f.type_of_first_fixed_surface else {
+/// Exact port of `G2Level.cc:41-117` with fractional hPa precision preserved.
+#[inline]
+pub fn compute_g2_surface_level(
+    type_first: Option<i64>,
+    scale_first: Option<i64>,
+    val_first: Option<i64>,
+    production_status: i64,
+) -> (f64, &'static str) {
+    let Some(type_first) = type_first else {
         return (0.0, "hPa");
     };
-    let Some(val_first) = f.scaled_value_of_first_fixed_surface else {
+    let Some(val_first) = val_first else {
         return (0.0, "hPa");
     };
-    let mut scale_first = f.scale_factor_of_first_fixed_surface;
+    let mut scale_first = scale_first;
     let mut v = val_first as f64;
 
     if let Some(mut sf) = scale_first {
         if type_first == 109 {
-            let is_tigge = f.production_status == 4 || f.production_status == 5;
+            let is_tigge = production_status == 4 || production_status == 5;
             sf -= if is_tigge { 6 } else { 9 };
         }
         while sf < 0 && v != 0.0 {
@@ -650,14 +656,23 @@ fn compute_g2_level(f: &Grib2Fields) -> (f64, &'static str) {
 
     let mut pressure_units = "hPa";
     if type_first == 100 {
-        let x = (v / 100.0) as i64;
-        if scale_first == Some(0) && x == 0 {
+        if scale_first == Some(0) && v.abs() < 100.0 {
             pressure_units = "Pa";
         } else {
-            v = x as f64;
+            v /= 100.0;
         }
     }
     (v, pressure_units)
+}
+
+/// Thin wrapper resolving the first fixed surface level for [`Grib2Fields`].
+fn compute_g2_level(f: &Grib2Fields) -> (f64, &'static str) {
+    compute_g2_surface_level(
+        f.type_of_first_fixed_surface,
+        f.scale_factor_of_first_fixed_surface,
+        f.scaled_value_of_first_fixed_surface,
+        f.production_status,
+    )
 }
 
 /// Exact port of `ecCodes 2.51.0` `grib2` metadata resolution.
@@ -1523,5 +1538,68 @@ mod tests {
             (r_g101.short_name.as_str(), r_g101.param_id),
             ("tlat", 250003)
         );
+    }
+
+    #[test]
+    fn g2_isobaric_fractional_hpa_and_pa_boundary() {
+        assert_eq!(
+            compute_g2_surface_level(Some(100), Some(0), Some(200), 0),
+            (2.0, "hPa")
+        );
+        assert_eq!(
+            compute_g2_surface_level(Some(100), Some(0), Some(250), 0),
+            (2.5, "hPa")
+        );
+        assert_eq!(
+            compute_g2_surface_level(Some(100), Some(0), Some(125), 0),
+            (1.25, "hPa")
+        );
+        assert_eq!(
+            compute_g2_surface_level(Some(100), Some(1), Some(2505), 0),
+            (2.505, "hPa")
+        );
+        assert_eq!(
+            compute_g2_surface_level(Some(100), Some(0), Some(50), 0),
+            (50.0, "Pa")
+        );
+        assert_eq!(
+            compute_g2_surface_level(Some(100), Some(0), Some(0), 0),
+            (0.0, "Pa")
+        );
+        assert_eq!(
+            compute_g2_surface_level(Some(100), Some(0), Some(100), 0),
+            (1.0, "hPa")
+        );
+        assert_eq!(
+            compute_g2_surface_level(Some(100), Some(0), Some(50000), 0),
+            (500.0, "hPa")
+        );
+
+        let reg = Registry::global();
+        let make_isobaric = |val: i64| {
+            let mut f = Grib2Fields::default();
+            f.centre = 98;
+            f.tables_version = 31;
+            f.discipline = 0;
+            f.parameter_category = 0;
+            f.parameter_number = 0;
+            f.type_of_first_fixed_surface = Some(100);
+            f.scale_factor_of_first_fixed_surface = Some(0);
+            f.scaled_value_of_first_fixed_surface = Some(val);
+            f.type_of_second_fixed_surface = Some(255);
+            resolve_grib2(reg, &f)
+        };
+
+        let r200 = make_isobaric(200);
+        assert_eq!(r200.type_of_level, "isobaricInhPa");
+        assert_eq!(r200.level, 2.0);
+
+        let r250 = make_isobaric(250);
+        assert_eq!(r250.type_of_level, "isobaricInhPa");
+        assert_eq!(r250.level, 2.5);
+
+        let r50 = make_isobaric(50);
+        assert_eq!(r50.type_of_level, "isobaricInPa");
+        assert_eq!(r50.level, 50.0);
     }
 }
