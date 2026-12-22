@@ -60,6 +60,76 @@ impl EarthShape {
             Self::Sphere { shape_code, .. } | Self::Oblate { shape_code, .. } => shape_code,
         }
     }
+
+    /// Construct and validate an [`EarthShape`] from WMO `shapeOfTheEarth` code and optional dimensions.
+    pub fn from_parts(
+        shape_of_earth: u8,
+        radius_m: Option<f64>,
+        major_axis_m: Option<f64>,
+        minor_axis_m: Option<f64>,
+    ) -> Result<Self, EncodeError> {
+        match shape_of_earth {
+            0 => Ok(Self::Sphere {
+                shape_code: 0,
+                radius_m: radius_m.unwrap_or(6_367_470.0),
+            }),
+            1 => Ok(Self::Sphere {
+                shape_code: 1,
+                radius_m: radius_m.unwrap_or(6_367_470.0),
+            }),
+            2 => Ok(Self::Oblate {
+                shape_code: 2,
+                major_m: 6_378_160.0,
+                minor_m: 6_356_775.0,
+            }),
+            3 | 7 => {
+                let major_m = major_axis_m.ok_or_else(|| EncodeError::InvalidParameter {
+                    msg: format!(
+                        "shapeOfTheEarth={shape_of_earth} requires 'earthMajorAxisInMetres' (or 'majorAxisInMetres' / 'earthMajorAxisInKm')"
+                    ),
+                })?;
+                let minor_m = minor_axis_m.ok_or_else(|| EncodeError::InvalidParameter {
+                    msg: format!(
+                        "shapeOfTheEarth={shape_of_earth} requires 'earthMinorAxisInMetres' (or 'minorAxisInMetres' / 'earthMinorAxisInKm')"
+                    ),
+                })?;
+                if !major_m.is_finite() || major_m <= 0.0 || !minor_m.is_finite() || minor_m <= 0.0
+                {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!(
+                            "shapeOfTheEarth={shape_of_earth} requires positive finite major/minor axes, got major={major_m}, minor={minor_m}"
+                        ),
+                    });
+                }
+                Ok(Self::Oblate {
+                    shape_code: shape_of_earth,
+                    major_m,
+                    minor_m,
+                })
+            }
+            4 | 5 => Ok(Self::Oblate {
+                shape_code: shape_of_earth,
+                major_m: 6_378_137.0,
+                minor_m: 6_356_752.314,
+            }),
+            6 => Ok(Self::Sphere {
+                shape_code: 6,
+                radius_m: 6_371_229.0,
+            }),
+            8 => Ok(Self::Sphere {
+                shape_code: 8,
+                radius_m: 6_371_200.0,
+            }),
+            9 => Ok(Self::Oblate {
+                shape_code: 9,
+                major_m: 6_377_563.396,
+                minor_m: 6_356_256.909,
+            }),
+            other => Err(EncodeError::InvalidParameter {
+                msg: format!("unsupported shapeOfTheEarth code {other}"),
+            }),
+        }
+    }
 }
 
 /// GRIB2 resolution/component and scanning mode flags.

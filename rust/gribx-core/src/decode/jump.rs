@@ -13,6 +13,7 @@
 //!   coalesced Section 7 / BDS byte-range planning and sliced decoding for
 //!   fixed-width Simple (`5.0` / GRIB1) and IEEE (`5.4` / GRIB1) fields without bitmaps.
 
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
@@ -4038,13 +4039,22 @@ pub fn plan_submessage_byte_ranges_with_options(
         }
     }
 
-    let phys_ranges = logical_to_physical_ranges(ranges, grid, opts.apply_alternative_row_scan);
+    let phys_ranges: Cow<'_, [RangeSpec]> =
+        if opts.apply_alternative_row_scan && alt_row_scan_dims(grid).is_some() {
+            Cow::Owned(logical_to_physical_ranges(
+                ranges,
+                grid,
+                opts.apply_alternative_row_scan,
+            ))
+        } else {
+            Cow::Borrowed(ranges)
+        };
     let bmp_opt = submessage_bitmap(data, sub)?;
     plan_fixed_width_byte_ranges_from_kind(
         &kind,
         bmp_opt.as_ref(),
         grid.number_of_points,
-        &phys_ranges,
+        phys_ranges.as_ref(),
     )
     .map(Some)
 }

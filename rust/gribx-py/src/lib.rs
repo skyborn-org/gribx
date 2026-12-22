@@ -8168,8 +8168,16 @@ fn parse_grib2_encode_spec(
         spec.shape_of_the_earth = shape;
     }
     spec.earth_radius_metres = dict_opt_f64(d, &["earthRadiusInMetres"])?;
-    let major_axis_m = parse_earth_axis_metres(d, spec.shape_of_the_earth, EarthAxisKind::Major)?;
-    let minor_axis_m = parse_earth_axis_metres(d, spec.shape_of_the_earth, EarthAxisKind::Minor)?;
+    let (major_axis_m, minor_axis_m) = if matches!(spec.shape_of_the_earth, 3 | 7) {
+        (
+            parse_earth_axis_metres(d, spec.shape_of_the_earth, EarthAxisKind::Major)?,
+            parse_earth_axis_metres(d, spec.shape_of_the_earth, EarthAxisKind::Minor)?,
+        )
+    } else {
+        (None, None)
+    };
+    spec.earth_major_axis_metres = major_axis_m;
+    spec.earth_minor_axis_metres = minor_axis_m;
 
     let grid_type = dict_opt_str(d, &["gridType"])?.unwrap_or_else(|| "regular_ll".to_string());
     if let Some(ext_grid) = parse_extended_grid_spec(
@@ -8258,64 +8266,13 @@ fn build_earth_shape(
     major_axis_m: Option<f64>,
     minor_axis_m: Option<f64>,
 ) -> PyResult<EarthShape> {
-    match shape_of_earth {
-        0 => Ok(EarthShape::Sphere {
-            shape_code: 0,
-            radius_m: earth_radius_metres.unwrap_or(6_367_470.0),
-        }),
-        1 => Ok(EarthShape::Sphere {
-            shape_code: 1,
-            radius_m: earth_radius_metres.unwrap_or(6_367_470.0),
-        }),
-        2 => Ok(EarthShape::Oblate {
-            shape_code: 2,
-            major_m: 6_378_160.0,
-            minor_m: 6_356_775.0,
-        }),
-        3 | 7 => {
-            let major_m = major_axis_m.ok_or_else(|| {
-                PyValueError::new_err(format!(
-                    "shapeOfTheEarth={shape_of_earth} requires 'earthMajorAxisInMetres' (or 'majorAxisInMetres' / 'earthMajorAxisInKm')"
-                ))
-            })?;
-            let minor_m = minor_axis_m.ok_or_else(|| {
-                PyValueError::new_err(format!(
-                    "shapeOfTheEarth={shape_of_earth} requires 'earthMinorAxisInMetres' (or 'minorAxisInMetres' / 'earthMinorAxisInKm')"
-                ))
-            })?;
-            if !major_m.is_finite() || major_m <= 0.0 || !minor_m.is_finite() || minor_m <= 0.0 {
-                return Err(PyValueError::new_err(format!(
-                    "shapeOfTheEarth={shape_of_earth} requires positive finite major/minor axes, got major={major_m}, minor={minor_m}"
-                )));
-            }
-            Ok(EarthShape::Oblate {
-                shape_code: shape_of_earth,
-                major_m,
-                minor_m,
-            })
-        }
-        4 | 5 => Ok(EarthShape::Oblate {
-            shape_code: shape_of_earth,
-            major_m: 6_378_137.0,
-            minor_m: 6_356_752.314,
-        }),
-        6 => Ok(EarthShape::Sphere {
-            shape_code: 6,
-            radius_m: 6_371_229.0,
-        }),
-        8 => Ok(EarthShape::Sphere {
-            shape_code: 8,
-            radius_m: 6_371_200.0,
-        }),
-        9 => Ok(EarthShape::Oblate {
-            shape_code: 9,
-            major_m: 6_377_563.396,
-            minor_m: 6_356_256.909,
-        }),
-        other => Err(PyValueError::new_err(format!(
-            "unsupported shapeOfTheEarth code {other}"
-        ))),
-    }
+    EarthShape::from_parts(
+        shape_of_earth,
+        earth_radius_metres,
+        major_axis_m,
+        minor_axis_m,
+    )
+    .map_err(encode_err_to_py)
 }
 
 fn dict_opt_scaled_f64(
