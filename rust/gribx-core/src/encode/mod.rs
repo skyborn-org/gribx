@@ -39,23 +39,29 @@ pub use grib1::{
     encode_ibm_f32, Grib1EncodeSpec, Grib1Packing, Grib1TemplateOverrides, Grib1TemplatePacking,
 };
 
-use packing::append_grib2_sections_5_6_7_full_with_jump_info;
+use packing::append_grib2_sections_5_6_7_full_with_options;
 pub use packing::{
     append_bifourier_complex_sections_5_6_7, append_grib2_sections_5_6_7,
-    append_grib2_sections_5_6_7_with_grid, build_section6, encode_signed1, encode_signed2,
-    encode_signed4, estimate_sections_5_6_7_len, pack_grib2_sections_5_6_7, BitWriter, InputValues,
-    PackingSpec,
+    append_grib2_sections_5_6_7_with_grid, append_grib2_sections_5_6_7_with_options,
+    build_section6, encode_signed1, encode_signed2, encode_signed4, estimate_sections_5_6_7_len,
+    pack_grib2_sections_5_6_7, quantize_mantissa_values, BitWriter, EncodeOptions, InputValues,
+    PackingSpec, QuantizeConfig, QuantizeMode, QuantizedValues,
 };
 pub use second_order::append_second_order_sections_5_6_7;
 pub use sections::{
-    build_section0, build_section1, build_section3, build_section4, encode_surface_level,
-    step_type_to_stat_proc, EnsembleSpec, Grib2EncodeSpec, GridSpec, StatisticalSpec,
+    build_cross_section_section3, build_hovmoller_section3, build_section0, build_section1,
+    build_section3, build_section4, build_time_section_section3, build_wave_period_range_section4,
+    build_wave_spectra_section4, encode_surface_level, reject_reserved_pdt, step_type_to_stat_proc,
+    validate_extended_grid_for_encode, CrossSectionGrid, EnsembleSpec, Grib2EncodeSpec, GridSpec,
+    HovmollerGrid, SectionGridValidationConfig, StatisticalSpec, TimeSectionGrid,
+    WaveBinEncodingConfig, WavePeriodRangeSpec, WaveSpectraLimits, WaveSpectraMode,
+    WaveSpectraSpec,
 };
 pub use template::{
-    encode_from_template, encode_from_template_with_options,
-    encode_from_template_with_options_and_jump_info, inspect_template_hints,
-    is_supported_template_override_key, TemplateHints, TemplateOverrides, TemplatePacking,
-    SUPPORTED_TEMPLATE_OVERRIDE_KEYS,
+    encode_from_template, encode_from_template_with_full_options,
+    encode_from_template_with_options, encode_from_template_with_options_and_jump_info,
+    inspect_template_hints, is_supported_template_override_key, TemplateHints, TemplateOverrides,
+    TemplatePacking, SUPPORTED_TEMPLATE_OVERRIDE_KEYS,
 };
 pub use writer::{
     CompressedWriter, CountingWriter, Grib1StreamJob, GribStreamWriter, OutputCompression,
@@ -86,13 +92,39 @@ pub fn encode_grib2_message_with_jump_info<'a>(
     packing: PackingSpec,
     capture_jump_info: bool,
 ) -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
-    encode_grib2_message_with_jump_info_inner(values.into(), spec, packing, capture_jump_info)
+    encode_grib2_message_with_info_and_options_inner(
+        values.into(),
+        spec,
+        packing,
+        EncodeOptions::default(),
+        capture_jump_info,
+    )
 }
 
-fn encode_grib2_message_with_jump_info_inner(
+/// Encode a single GRIB2 message with explicit [`EncodeOptions`] (such as pre-packing
+/// `quantize_bits`) and optional [`crate::decode::JumpInfo`] capture.
+#[inline]
+pub fn encode_grib2_message_with_options<'a>(
+    values: impl Into<InputValues<'a>>,
+    spec: &Grib2EncodeSpec,
+    packing: PackingSpec,
+    options: EncodeOptions,
+    capture_jump_info: bool,
+) -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
+    encode_grib2_message_with_info_and_options_inner(
+        values.into(),
+        spec,
+        packing,
+        options,
+        capture_jump_info,
+    )
+}
+
+fn encode_grib2_message_with_info_and_options_inner(
     values: InputValues<'_>,
     spec: &Grib2EncodeSpec,
     packing: PackingSpec,
+    options: EncodeOptions,
     capture_jump_info: bool,
 ) -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
     let (expected_points, ni, nj) = if let Some(ref ext) = spec.extended_grid {
@@ -151,10 +183,11 @@ fn encode_grib2_message_with_jump_info_inner(
         (None, false)
     };
     let mut jump_info = None;
-    append_grib2_sections_5_6_7_full_with_jump_info(
+    append_grib2_sections_5_6_7_full_with_options(
         &mut out,
         values,
         packing,
+        options,
         ni,
         nj,
         pl.as_deref(),
@@ -180,6 +213,12 @@ pub enum EncodeJob<'a> {
         spec: &'a Grib2EncodeSpec,
         packing: PackingSpec,
     },
+    FromSpecWithOptions {
+        values: InputValues<'a>,
+        spec: &'a Grib2EncodeSpec,
+        packing: PackingSpec,
+        options: EncodeOptions,
+    },
     FromTemplate {
         template: &'a [u8],
         values: InputValues<'a>,
@@ -192,6 +231,202 @@ pub enum EncodeJob<'a> {
         packing: TemplatePacking,
         sub_index: usize,
     },
+    FromTemplateWithEncodeOptions {
+        template: &'a [u8],
+        values: InputValues<'a>,
+        overrides: &'a TemplateOverrides,
+        packing: TemplatePacking,
+        sub_index: usize,
+        options: EncodeOptions,
+    },
+}
+
+/// Explicit configuration for [`EncodePool`] multi-message parallel batch encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodePoolConfig {
+    /// Optional explicit worker thread count (`None` uses scoped planner budget / global pool).
+    pub num_threads: Option<usize>,
+    /// Bounded wavefront byte budget for streaming writes (`0` = unbounded single wavefront).
+    pub wavefront_bytes: usize,
+    /// Pool-wide fallback [`EncodeOptions`] applied to jobs that do not specify explicit options.
+    pub default_options: EncodeOptions,
+}
+
+impl Default for EncodePoolConfig {
+    fn default() -> Self {
+        Self {
+            num_threads: None,
+            wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+            default_options: EncodeOptions::default(),
+        }
+    }
+}
+
+impl EncodePoolConfig {
+    /// Validate pool configuration explicitly (rejects `num_threads == Some(0)` without silent clamping).
+    pub fn validate(&self) -> Result<(), EncodeError> {
+        if let Some(0) = self.num_threads {
+            return Err(EncodeError::InvalidParameter {
+                msg: "EncodePoolConfig num_threads must be >= 1 when specified; refusing to silently clamp 0".to_string(),
+            });
+        }
+        self.default_options.quantize.validate_bounds()
+    }
+
+    /// Resolve effective thread cap combining explicit `num_threads` with any active planner budget.
+    pub fn effective_thread_cap(&self) -> Option<usize> {
+        match (self.num_threads, crate::planner::scoped_thread_cap()) {
+            (Some(n), Some(cap)) => Some(n.min(cap).max(1)),
+            (Some(n), None) => Some(n.max(1)),
+            (None, Some(cap)) => Some(cap.max(1)),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Parallel multi-message GRIB2 batch encode pool backed by Rayon and bounded wavefront streaming.
+#[derive(Debug, Clone, Copy)]
+pub struct EncodePool {
+    config: EncodePoolConfig,
+}
+
+impl EncodePool {
+    /// Create a validated [`EncodePool`].
+    pub fn new(config: EncodePoolConfig) -> Result<Self, EncodeError> {
+        config.validate()?;
+        Ok(Self { config })
+    }
+
+    /// Pool configuration.
+    #[inline]
+    pub fn config(&self) -> EncodePoolConfig {
+        self.config
+    }
+
+    /// Encode `jobs` in parallel into in-memory GRIB2 messages using the pool thread cap and
+    /// fallback quantization options.
+    pub fn encode_batch(&self, jobs: &[EncodeJob<'_>]) -> Result<Vec<Vec<u8>>, EncodeError> {
+        let fallback = self.config.default_options;
+        let run_one = |job: &EncodeJob<'_>| -> Result<Vec<u8>, EncodeError> {
+            run_encode_job(job, fallback, false).map(|(b, _)| b)
+        };
+        if jobs.len() <= 1 {
+            jobs.iter().map(run_one).collect()
+        } else {
+            crate::planner::run_with_thread_cap(self.config.effective_thread_cap(), || {
+                jobs.par_iter().map(run_one).collect()
+            })
+        }
+    }
+
+    /// Encode `jobs` in bounded parallel wavefronts and stream directly into `writer`.
+    pub fn write_wavefront<W: Write + Send>(
+        &self,
+        jobs: &[EncodeJob<'_>],
+        writer: &mut W,
+        path_for_err: &str,
+    ) -> Result<usize, EncodeError> {
+        let fallback = self.config.default_options;
+        crate::planner::run_with_thread_cap(self.config.effective_thread_cap(), || {
+            write_wavefronts(
+                jobs,
+                self.config.wavefront_bytes,
+                estimate_job_output_bytes,
+                writer,
+                path_for_err,
+                |slice| {
+                    let run_one = |job: &EncodeJob<'_>| -> Result<Vec<u8>, EncodeError> {
+                        run_encode_job(job, fallback, false).map(|(b, _)| b)
+                    };
+                    if slice.len() <= 1 {
+                        slice.iter().map(run_one).collect()
+                    } else {
+                        slice.par_iter().map(run_one).collect()
+                    }
+                },
+            )
+        })
+    }
+}
+
+#[inline]
+fn run_encode_job(
+    job: &EncodeJob<'_>,
+    fallback_options: EncodeOptions,
+    capture_jump_info: bool,
+) -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
+    match job {
+        EncodeJob::FromSpec {
+            values,
+            spec,
+            packing,
+        } => encode_grib2_message_with_options(
+            *values,
+            spec,
+            *packing,
+            fallback_options,
+            capture_jump_info,
+        ),
+        EncodeJob::FromSpecWithOptions {
+            values,
+            spec,
+            packing,
+            options,
+        } => {
+            encode_grib2_message_with_options(*values, spec, *packing, *options, capture_jump_info)
+        }
+        EncodeJob::FromTemplate {
+            template,
+            values,
+            packing,
+        } => {
+            if fallback_options.quantize.quantize_bits.is_none() && !capture_jump_info {
+                let b = encode_from_template(template, *values, *packing)?;
+                Ok((b, None))
+            } else {
+                encode_from_template_with_full_options(
+                    template,
+                    *values,
+                    &TemplateOverrides::default(),
+                    TemplatePacking::Explicit(*packing),
+                    0,
+                    fallback_options,
+                    capture_jump_info,
+                )
+            }
+        }
+        EncodeJob::FromTemplateWithOptions {
+            template,
+            values,
+            overrides,
+            packing,
+            sub_index,
+        } => encode_from_template_with_full_options(
+            template,
+            *values,
+            overrides,
+            *packing,
+            *sub_index,
+            fallback_options,
+            capture_jump_info,
+        ),
+        EncodeJob::FromTemplateWithEncodeOptions {
+            template,
+            values,
+            overrides,
+            packing,
+            sub_index,
+            options,
+        } => encode_from_template_with_full_options(
+            template,
+            *values,
+            overrides,
+            *packing,
+            *sub_index,
+            *options,
+            capture_jump_info,
+        ),
+    }
 }
 
 #[inline]
@@ -201,6 +436,12 @@ fn estimate_job_output_bytes(job: &EncodeJob<'_>) -> usize {
             values,
             spec,
             packing,
+        }
+        | EncodeJob::FromSpecWithOptions {
+            values,
+            spec,
+            packing,
+            ..
         } => 256 + spec.pv.len() * 4 + estimate_sections_5_6_7_len(values.len(), *packing),
         EncodeJob::FromTemplate {
             template,
@@ -208,6 +449,12 @@ fn estimate_job_output_bytes(job: &EncodeJob<'_>) -> usize {
             packing,
         } => template.len().min(4096) + 256 + estimate_sections_5_6_7_len(values.len(), *packing),
         EncodeJob::FromTemplateWithOptions {
+            template,
+            values,
+            packing,
+            ..
+        }
+        | EncodeJob::FromTemplateWithEncodeOptions {
             template,
             values,
             packing,
@@ -227,27 +474,7 @@ fn estimate_job_output_bytes(job: &EncodeJob<'_>) -> usize {
 /// Encode multiple GRIB2 messages in parallel using Rayon.
 pub fn encode_grib2_batch(jobs: &[EncodeJob<'_>]) -> Result<Vec<Vec<u8>>, EncodeError> {
     let run_one = |job: &EncodeJob<'_>| -> Result<Vec<u8>, EncodeError> {
-        match job {
-            EncodeJob::FromSpec {
-                values,
-                spec,
-                packing,
-            } => encode_grib2_message(*values, spec, *packing),
-            EncodeJob::FromTemplate {
-                template,
-                values,
-                packing,
-            } => encode_from_template(template, *values, *packing),
-            EncodeJob::FromTemplateWithOptions {
-                template,
-                values,
-                overrides,
-                packing,
-                sub_index,
-            } => encode_from_template_with_options(
-                template, *values, overrides, *packing, *sub_index,
-            ),
-        }
+        run_encode_job(job, EncodeOptions::default(), false).map(|(b, _)| b)
     };
 
     if jobs.len() <= 1 {
@@ -704,30 +931,7 @@ pub(crate) fn encode_grib2_wave_with_jump_info(
 ) -> Result<Vec<(Vec<u8>, Option<crate::decode::JumpInfo>)>, EncodeError> {
     let run_one =
         |job: &EncodeJob<'_>| -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
-            match job {
-                EncodeJob::FromSpec {
-                    values,
-                    spec,
-                    packing,
-                } => encode_grib2_message_with_jump_info(*values, spec, *packing, true),
-                EncodeJob::FromTemplate {
-                    template,
-                    values,
-                    packing,
-                } => {
-                    let b = encode_from_template(template, *values, *packing)?;
-                    Ok((b, None))
-                }
-                EncodeJob::FromTemplateWithOptions {
-                    template,
-                    values,
-                    overrides,
-                    packing,
-                    sub_index,
-                } => encode_from_template_with_options_and_jump_info(
-                    template, *values, overrides, *packing, *sub_index, true,
-                ),
-            }
+            run_encode_job(job, EncodeOptions::default(), true)
         };
     if slice.len() <= 1 {
         slice.iter().map(run_one).collect()
@@ -1616,5 +1820,146 @@ mod tests {
         let g1_w64 = encode_and_write_grib1_wavefront(&g1_jobs, &mut g1_exp, 64, "mem").unwrap();
         assert_eq!(g1_w64, g1_expected.len());
         assert_eq!(g1_exp, g1_expected);
+    }
+
+    #[test]
+    fn quantize_and_encode_pool_roundtrip_and_lossless_bypass() {
+        let spec = Grib2EncodeSpec {
+            parameter_category: 10,
+            parameter_number: 0,
+            wave_spectra: Some(
+                WaveSpectraSpec::from_float_bins(
+                    1,
+                    &[0.0, 90.0],
+                    1,
+                    &[0.05, 0.10],
+                    None,
+                    WaveBinEncodingConfig::default(),
+                    &WaveSpectraLimits::default(),
+                )
+                .unwrap(),
+            ),
+            grid: GridSpec::RegularLl {
+                ni: 4,
+                nj: 4,
+                lat_first: 0.0,
+                lat_last: 3.0,
+                lon_first: 0.0,
+                lon_last: 3.0,
+                di: Some(1.0),
+                dj: Some(1.0),
+                i_scans_negatively: false,
+                j_scans_positively: true,
+                j_points_are_consecutive: false,
+                alternative_row_scanning: false,
+                uv_relative_to_grid: false,
+            },
+            ..Default::default()
+        };
+        let vals_f32: Vec<f32> = (0..16).map(|i| 1.25_f32 + (i as f32) * 0.137_f32).collect();
+        let mut raw_bytes_with_nan = vals_f32.clone();
+        raw_bytes_with_nan[5] = f32::NAN;
+
+        // Lossless bypass (quantize_bits = None) matches legacy encoder byte-for-byte
+        let (legacy, _) = encode_grib2_message_with_jump_info(
+            InputValues::F32(&raw_bytes_with_nan),
+            &spec,
+            PackingSpec::Simple {
+                bits_per_value: 24,
+                decimal_scale_factor: 0,
+            },
+            false,
+        )
+        .unwrap();
+        let (bypass, _) = encode_grib2_message_with_options(
+            InputValues::F32(&raw_bytes_with_nan),
+            &spec,
+            PackingSpec::Simple {
+                bits_per_value: 24,
+                decimal_scale_factor: 0,
+            },
+            EncodeOptions::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(legacy, bypass);
+
+        // Quantize enabled preserves NaN, reference value, and bounded error
+        let q_opts = EncodeOptions {
+            quantize: QuantizeConfig {
+                quantize_bits: Some(12),
+                mode: QuantizeMode::RoundNearestEven,
+                ..QuantizeConfig::default()
+            },
+        };
+        let (q_bytes, _) = encode_grib2_message_with_options(
+            InputValues::F32(&raw_bytes_with_nan),
+            &spec,
+            PackingSpec::Simple {
+                bits_per_value: 24,
+                decimal_scale_factor: 0,
+            },
+            q_opts,
+            false,
+        )
+        .unwrap();
+        let (_, out, _) = decode_single_f64(q_bytes);
+        assert!(
+            out[5].is_nan(),
+            "NaN bitmap must be preserved across quantization"
+        );
+        for (i, (&orig, &got)) in raw_bytes_with_nan.iter().zip(out.iter()).enumerate() {
+            if i == 5 {
+                continue;
+            }
+            assert!(
+                (f64::from(orig) - got).abs() <= f64::from(orig.abs()) * (2.0_f64.powi(-12)) + 1e-4
+            );
+        }
+
+        // EncodePool with num_threads=2 matches sequential encode byte-for-byte
+        let pool_bad = EncodePool::new(EncodePoolConfig {
+            num_threads: Some(0),
+            wavefront_bytes: DEFAULT_WRITE_WAVEFRONT_BYTES,
+            default_options: EncodeOptions::default(),
+        });
+        assert!(pool_bad.is_err());
+
+        let specs: Vec<Grib2EncodeSpec> = (0..4)
+            .map(|k| Grib2EncodeSpec {
+                forecast_time: k * 6,
+                ..spec.clone()
+            })
+            .collect();
+        let jobs: Vec<EncodeJob<'_>> = specs
+            .iter()
+            .map(|s| EncodeJob::FromSpecWithOptions {
+                values: InputValues::F32(&vals_f32),
+                spec: s,
+                packing: PackingSpec::Simple {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                },
+                options: q_opts,
+            })
+            .collect();
+        let pool = EncodePool::new(EncodePoolConfig {
+            num_threads: Some(2),
+            wavefront_bytes: 128,
+            default_options: EncodeOptions::default(),
+        })
+        .unwrap();
+        let par_msgs = pool.encode_batch(&jobs).unwrap();
+        let pool_ser = EncodePool::new(EncodePoolConfig {
+            num_threads: Some(1),
+            wavefront_bytes: 128,
+            default_options: EncodeOptions::default(),
+        })
+        .unwrap();
+        let ser_msgs = pool_ser.encode_batch(&jobs).unwrap();
+        assert_eq!(par_msgs.len(), 4);
+        for (a, b) in par_msgs.iter().zip(ser_msgs.iter()) {
+            assert_eq!(a, b);
+        }
     }
 }

@@ -9,7 +9,7 @@ import math
 import os
 import sys
 import warnings
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
@@ -134,8 +134,35 @@ _STAT_STEP_TYPES = (
 _PACKING_META_KEYS = ("packingType", "bitsPerValue", "decimalScaleFactor", "precision")
 
 
+_WAVE_EXTENDED_PDTS = frozenset({99, 100, 101, 102, 103, 104})
+_FLOAT_PDT_TO_NUM = {
+    4.52: 52,
+    4.99: 99,
+    4.101: 101,
+    4.102: 102,
+    4.103: 103,
+    4.104: 104,
+}
+_EXTENDED_ROUTE_KEYS = frozenset(
+    {
+        "quantizeBits",
+        "quantize_bits",
+        "quantizeMode",
+        "quantize_mode",
+        "numThreads",
+        "num_threads",
+        "wavefrontBytes",
+        "wavefront_bytes",
+        "waveSpectra",
+        "wave_spectra",
+        "wavePeriodRange",
+        "wave_period_range",
+    }
+)
+
+
 def _normalize_value(value: Any) -> Any:
-    """Convert NumPy scalars/arrays into plain Python types for PyO3 dict extraction."""
+    """Convert NumPy scalars/arrays/mappings into plain Python types for PyO3 dict extraction."""
     if isinstance(value, np.bool_):
         return bool(value)
     if isinstance(value, np.integer):
@@ -146,7 +173,180 @@ def _normalize_value(value: Any) -> Any:
         return [_normalize_value(item) for item in value.tolist()]
     if isinstance(value, (list, tuple)):
         return [_normalize_value(item) for item in value]
+    if isinstance(value, Mapping):
+        return {str(k): _normalize_value(v) for k, v in value.items() if v is not None}
     return value
+
+
+def _validate_positive_int(value: Any, name: str) -> int:
+    """Validate an explicit integer >= 1 (rejecting bools and <= 0)."""
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a positive integer, got bool ({value!r})")
+    iv = int(value)
+    if iv < 1:
+        raise ValueError(f"{name} must be >= 1, got {value!r}")
+    return iv
+
+
+def _normalize_pdt_arg(raw_pdt: Any) -> int:
+    """Normalize a GRIB2 PDT specification and reject reserved WMO PDT 4.52."""
+    if isinstance(raw_pdt, (bool, np.bool_)):
+        raise ValueError(f"pdt cannot be a boolean ({raw_pdt!r})")
+    if isinstance(raw_pdt, (int, np.integer)):
+        pdt_num = int(raw_pdt)
+    elif isinstance(raw_pdt, str):
+        text = raw_pdt.strip()
+        if text.startswith("4."):
+            text = text[2:]
+        pdt_num = int(text)
+    elif isinstance(raw_pdt, (float, np.floating)):
+        fv = float(raw_pdt)
+        matched = None
+        for known_f, known_i in _FLOAT_PDT_TO_NUM.items():
+            if abs(fv - known_f) < 1e-9:
+                matched = known_i
+                break
+        if matched is None:
+            raise ValueError(
+                f"ambiguous or unsupported float pdt={raw_pdt!r}; pass an integer (e.g. 99, 100) "
+                "or string (e.g. '4.99', '4.100')"
+            )
+        pdt_num = matched
+    else:
+        raise ValueError(f"unsupported pdt type {type(raw_pdt).__name__}: {raw_pdt!r}")
+
+    if pdt_num == 52:
+        raise ValueError(
+            "GRIB2 Product Definition Template 4.52 is reserved/undefined in WMO GRIB2 Table 4.0 "
+            "and ecCodes; use PDT 4.99 (explicit bins, deterministic), 4.100 (explicit bins, "
+            "ensemble), 4.101 (formula, deterministic), 4.102 (formula, ensemble), or "
+            "4.103/4.104 (wave period range)"
+        )
+    if pdt_num < 0 or pdt_num > 65535:
+        raise ValueError(f"productDefinitionTemplateNumber {pdt_num} out of u16 range")
+    return pdt_num
+
+
+def _normalize_quantize_args(
+    quantize_bits: Any = None,
+    quantize_mode: Any = None,
+) -> dict[str, Any]:
+    """Validate and normalize mantissa quantization options."""
+    out: dict[str, Any] = {}
+    if quantize_bits is not None:
+        qb = _validate_positive_int(quantize_bits, "quantize_bits")
+        if qb > 52:
+            raise ValueError(
+                f"quantize_bits={qb} exceeds IEEE-754 mantissa width (1..=23 for float32, 1..=52 for float64)"
+            )
+        out["quantizeBits"] = qb
+    if quantize_mode is not None:
+        mode_str = str(quantize_mode).strip()
+        if mode_str.lower() not in {"round", "round_nearest_even", "round-nearest-even", "nearest", "truncate", "trunc"}:
+            raise ValueError(
+                f"unsupported quantize_mode={quantize_mode!r}; expected 'round' or 'truncate'"
+            )
+        out["quantizeMode"] = mode_str
+    return out
+
+
+def _apply_extra_grib_controls(
+    target: dict[str, Any],
+    *,
+    pdt: Any = None,
+    grid_type: str | None = None,
+    wave_spectra: Mapping[str, Any] | None = None,
+    quantize_bits: int | None = None,
+    quantize_mode: str | None = None,
+    num_threads: int | None = None,
+    wavefront_bytes: int | None = None,
+) -> None:
+    """Validate and normalize #195/#196 controls on ``target`` in place."""
+    if pdt is not None:
+        target.pop("pdt", None)
+        target["productDefinitionTemplateNumber"] = _normalize_pdt_arg(pdt)
+    elif "pdt" in target:
+        target["productDefinitionTemplateNumber"] = _normalize_pdt_arg(target.pop("pdt"))
+    elif "productDefinitionTemplateNumber" in target:
+        target["productDefinitionTemplateNumber"] = _normalize_pdt_arg(
+            target["productDefinitionTemplateNumber"]
+        )
+
+    if grid_type is not None:
+        target["gridType"] = str(grid_type)
+
+    if wave_spectra is not None:
+        if not isinstance(wave_spectra, Mapping):
+            raise TypeError(
+                f"wave_spectra must be a mapping, got {type(wave_spectra).__name__}"
+            )
+        target.pop("wave_spectra", None)
+        target["waveSpectra"] = _normalize_value(wave_spectra)
+    elif "wave_spectra" in target:
+        ws_raw = target.pop("wave_spectra")
+        if not isinstance(ws_raw, Mapping):
+            raise TypeError(f"wave_spectra must be a mapping, got {type(ws_raw).__name__}")
+        target["waveSpectra"] = _normalize_value(ws_raw)
+
+    qb_eff = (
+        quantize_bits
+        if quantize_bits is not None
+        else target.pop("quantize_bits", target.get("quantizeBits"))
+    )
+    qm_eff = (
+        quantize_mode
+        if quantize_mode is not None
+        else target.pop("quantize_mode", target.get("quantizeMode"))
+    )
+    target.update(_normalize_quantize_args(qb_eff, qm_eff))
+
+    if num_threads is not None:
+        target.pop("num_threads", None)
+        target["numThreads"] = _validate_positive_int(num_threads, "num_threads")
+    elif "num_threads" in target:
+        target["numThreads"] = _validate_positive_int(target.pop("num_threads"), "num_threads")
+    elif "numThreads" in target:
+        target["numThreads"] = _validate_positive_int(target["numThreads"], "numThreads")
+
+    if wavefront_bytes is not None:
+        target.pop("wavefront_bytes", None)
+        target["wavefrontBytes"] = _validate_positive_int(wavefront_bytes, "wavefront_bytes")
+    elif "wavefront_bytes" in target:
+        target["wavefrontBytes"] = _validate_positive_int(
+            target.pop("wavefront_bytes"), "wavefront_bytes"
+        )
+    elif "wavefrontBytes" in target:
+        target["wavefrontBytes"] = _validate_positive_int(
+            target["wavefrontBytes"], "wavefrontBytes"
+        )
+
+
+def _needs_grib_writer_route(
+    grib_keys: Mapping[str, Any],
+    key_overrides: Mapping[str, Any] | None,
+    *,
+    pdt: Any = None,
+    wave_spectra: Any = None,
+    quantize_bits: Any = None,
+    quantize_mode: Any = None,
+    num_threads: Any = None,
+    wavefront_bytes: Any = None,
+) -> bool:
+    """Return True when ``to_grib`` must route through ``GribWriter`` (#195/#196 controls)."""
+    if any(
+        x is not None
+        for x in (pdt, wave_spectra, quantize_bits, quantize_mode, num_threads, wavefront_bytes)
+    ):
+        return True
+    for src in (grib_keys, key_overrides):
+        if not src:
+            continue
+        if any(k in src for k in _EXTENDED_ROUTE_KEYS):
+            return True
+        raw_pdt = src.get("productDefinitionTemplateNumber", src.get("pdt"))
+        if raw_pdt is not None and _normalize_pdt_arg(raw_pdt) in _WAVE_EXTENDED_PDTS:
+            return True
+    return False
 
 
 def _extract_grib_attrs(attrs: Mapping[str, Any]) -> dict[str, Any]:
@@ -225,6 +425,8 @@ def _detect_spatial_dims(da: xr.DataArray) -> tuple[tuple[str, ...], str]:
         return ("vertical", "horizontal"), "cross_section"
     if {"time_step", "horizontal"}.issubset(dims):
         return ("time_step", "horizontal"), "hovmoller"
+    if {"time_step", "vertical"}.issubset(dims):
+        return ("time_step", "vertical"), "time_section"
     if "values" in dims:
         return ("values",), "values"
     raise ValueError(
@@ -613,6 +815,12 @@ def _populate_spatial_meta(
         meta.setdefault("numberOfVerticalPoints", nv)
         meta.setdefault("numberOfPoints", nv * nh)
         meta.setdefault("gridType", "cross_section")
+        if "vertical" in da.coords and da.coords["vertical"].size == nv and np.issubdtype(da.coords["vertical"].dtype, np.number):
+            meta.setdefault("verticalCoordinate", 0)
+            meta.setdefault(
+                "verticalCoords",
+                np.asarray(da.coords["vertical"].values, dtype=np.float64).tolist(),
+            )
 
     elif layout_kind == "hovmoller":
         nt = int(da.sizes["time_step"])
@@ -621,6 +829,20 @@ def _populate_spatial_meta(
         meta.setdefault("numberOfTimeSteps", nt)
         meta.setdefault("numberOfPoints", nt * nh)
         meta.setdefault("gridType", "Hovmoller")
+
+    elif layout_kind == "time_section":
+        nt = int(da.sizes["time_step"])
+        nv = int(da.sizes["vertical"])
+        meta.setdefault("numberOfTimeSteps", nt)
+        meta.setdefault("numberOfVerticalPoints", nv)
+        meta.setdefault("numberOfPoints", nt * nv)
+        meta.setdefault("gridType", "time_section")
+        if "vertical" in da.coords and da.coords["vertical"].size == nv and np.issubdtype(da.coords["vertical"].dtype, np.number):
+            meta.setdefault("verticalCoordinate", 0)
+            meta.setdefault(
+                "verticalCoords",
+                np.asarray(da.coords["vertical"].values, dtype=np.float64).tolist(),
+            )
 
     elif layout_kind == "yx":
         y_dim, x_dim = spatial_dims
@@ -893,6 +1115,24 @@ def _encode_kwargs_from_meta(meta: dict[str, Any]) -> tuple[dict[str, Any], dict
         key_overrides = None
 
     clean_meta = {k: _normalize_value(v) for k, v in raw_meta.items() if v is not None}
+    raw_pdt = clean_meta.pop("pdt", None)
+    raw_grid_type = clean_meta.pop("grid_type", None)
+    raw_wave_spectra = clean_meta.pop("wave_spectra", None)
+    raw_quantize_bits = clean_meta.pop("quantize_bits", None)
+    raw_quantize_mode = clean_meta.pop("quantize_mode", None)
+    raw_num_threads = clean_meta.pop("num_threads", None)
+    raw_wavefront_bytes = clean_meta.pop("wavefront_bytes", None)
+    _apply_extra_grib_controls(
+        clean_meta,
+        pdt=raw_pdt,
+        grid_type=raw_grid_type,
+        wave_spectra=raw_wave_spectra,
+        quantize_bits=raw_quantize_bits,
+        quantize_mode=raw_quantize_mode,
+        num_threads=raw_num_threads,
+        wavefront_bytes=raw_wavefront_bytes,
+    )
+
     template = clean_meta.pop("template", None)
     if template is not None:
         template = bytes(template)
@@ -955,6 +1195,17 @@ def encode_grib2(values: Any, **meta: Any) -> bytes:
     """Encode a NumPy array and metadata keyword arguments into one raw GRIB1/GRIB2 message."""
     raw = np.asarray(values)
     clean_meta, enc = _encode_kwargs_from_meta(meta)
+    pdt_num = clean_meta.get("productDefinitionTemplateNumber")
+    if (
+        "quantizeBits" in clean_meta
+        or "waveSpectra" in clean_meta
+        or "wavePeriodRange" in clean_meta
+        or (isinstance(pdt_num, int) and pdt_num in _WAVE_EXTENDED_PDTS)
+    ):
+        raise ValueError(
+            "single-message encode_grib2() does not support quantize_bits or wave spectra PDTs "
+            "4.99-4.104; use GribWriter or to_grib()"
+        )
     bpv = enc["bits_per_value"]
     arr = _contiguous_float_array(raw, bits_per_value=bpv)
     edition = enc["edition"]
@@ -1081,6 +1332,48 @@ def _resolve_template_match_keys(
     if match_sn is None and match_cf is None and match_pid is None:
         return gk_sn, None, gk_pid, None, None
     return match_sn, match_cf, match_pid, gk_sn, gk_pid
+
+
+def _resolve_wave_bin_dim(
+    da: xr.DataArray,
+    candidates: tuple[str, ...],
+    header_dims: tuple[Hashable, ...],
+    meta_base: dict[str, Any],
+    *,
+    num_key: str,
+    bins_key: str,
+    has_template: bool,
+    populate_bins: bool = True,
+) -> tuple[int | None, list[int], int | None]:
+    """Resolve direction/frequency bin dimension or scalar coord onto GRIB2 wave spectra keys."""
+    coord_name = next((c for c in candidates if c in da.dims or c in da.coords), None)
+    if coord_name is None:
+        return None, [], None
+
+    in_header = coord_name in header_dims
+    if coord_name in da.coords:
+        raw = np.asarray(da.coords[coord_name].values)
+        is_float_coord = np.issubdtype(raw.dtype, np.floating) or coord_name in ("direction", "frequency")
+        flat = raw.reshape(-1)
+        if is_float_coord:
+            if not has_template:
+                if populate_bins:
+                    meta_base.setdefault(bins_key, [float(v) for v in flat])
+                meta_base.setdefault(num_key, int(flat.size))
+            indices = list(range(1, int(flat.size) + 1))
+        else:
+            indices = [int(v) for v in flat]
+            if in_header and not has_template:
+                meta_base.setdefault(num_key, max(int(flat.size), max(indices, default=0)))
+    else:
+        n = int(da.sizes[coord_name])
+        indices = list(range(1, n + 1))
+        if in_header and not has_template:
+            meta_base.setdefault(num_key, n)
+
+    if in_header:
+        return header_dims.index(coord_name), indices, None
+    return None, [], (indices[0] if indices else None)
 
 
 def _prepare_var_fields(
@@ -1346,6 +1639,65 @@ def _prepare_var_fields(
         elif not has_template:
             meta_base.setdefault("level", 0)
 
+    _formula_keys = (
+        "typeOfWaveDirectionSequence",
+        "directionSequenceParameters",
+        "typeOfWaveFrequencySequence",
+        "frequencySequenceParameters",
+    )
+    _ws_maps = [
+        m
+        for m in (
+            meta_base,
+            grib_keys,
+            meta_base.get("waveSpectra"),
+            meta_base.get("wave_spectra"),
+            grib_keys.get("waveSpectra"),
+            grib_keys.get("wave_spectra"),
+        )
+        if isinstance(m, Mapping)
+    ]
+    _has_formula_ws = any(k in m for m in _ws_maps for k in _formula_keys)
+    _raw_target_pdt = meta_base.get(
+        "productDefinitionTemplateNumber",
+        meta_base.get("pdt", grib_keys.get("productDefinitionTemplateNumber", grib_keys.get("pdt"))),
+    )
+    _target_pdt = _normalize_pdt_arg(_raw_target_pdt) if _raw_target_pdt is not None else None
+    _populate_wave_bins = not has_template and not _has_formula_ws and _target_pdt not in (101, 102)
+
+    dir_ax, dir_vals, scalar_dir = _resolve_wave_bin_dim(
+        da,
+        ("directionNumber", "waveDirectionNumber", "direction"),
+        header_dims,
+        meta_base,
+        num_key="numberOfWaveDirections",
+        bins_key="waveDirections",
+        has_template=has_template,
+        populate_bins=_populate_wave_bins,
+    )
+    freq_ax, freq_vals, scalar_freq = _resolve_wave_bin_dim(
+        da,
+        ("frequencyNumber", "waveFrequencyNumber", "frequency"),
+        header_dims,
+        meta_base,
+        num_key="numberOfWaveFrequencies",
+        bins_key="waveFrequencies",
+        has_template=has_template,
+        populate_bins=_populate_wave_bins,
+    )
+    if scalar_dir is not None:
+        meta_base.setdefault("directionNumber", scalar_dir)
+    if scalar_freq is not None:
+        meta_base.setdefault("frequencyNumber", scalar_freq)
+    if (
+        not has_template
+        and "productDefinitionTemplateNumber" not in meta_base
+        and "pdt" not in meta_base
+        and (dir_ax is not None or freq_ax is not None or scalar_dir is not None or scalar_freq is not None)
+    ):
+        has_ens = number_ax is not None or scalar_number is not None or "number" in meta_base
+        meta_base["productDefinitionTemplateNumber"] = 100 if has_ens else 99
+
     pop_start_step = False
     pop_end_step = False
     post_overrides: dict[str, Any] = {}
@@ -1359,7 +1711,14 @@ def _prepare_var_fields(
                 meta_base.pop("endStep", None)
                 pop_end_step = True
         meta_base.update(grib_keys)
-        if time_ax is not None or step_ax is not None or number_ax is not None or level_ax is not None:
+        if (
+            time_ax is not None
+            or step_ax is not None
+            or number_ax is not None
+            or level_ax is not None
+            or dir_ax is not None
+            or freq_ax is not None
+        ):
             post_overrides = {k: v for k, v in grib_keys.items() if k not in _PACKING_META_KEYS}
     for key in _PACKING_META_KEYS:
         meta_base.pop(key, None)
@@ -1397,6 +1756,12 @@ def _prepare_var_fields(
 
         if level_ax is not None:
             msg_meta["level"] = level_vals[idx_tuple[level_ax]]
+
+        if dir_ax is not None:
+            msg_meta["directionNumber"] = dir_vals[idx_tuple[dir_ax]]
+
+        if freq_ax is not None:
+            msg_meta["frequencyNumber"] = freq_vals[idx_tuple[freq_ax]]
 
         if post_overrides:
             msg_meta.update(post_overrides)
@@ -1531,11 +1896,14 @@ def _resolve_writer_controls(
             raise TypeError(
                 f"key_overrides must be a mapping, got {type(key_overrides).__name__}"
             )
-        clean_key_overrides: dict[str, Any] | None = {
+        ko_dict: dict[str, Any] = {
             str(k): _normalize_value(v) for k, v in key_overrides.items()
         }
+        _apply_extra_grib_controls(ko_dict)
+        clean_key_overrides: dict[str, Any] | None = ko_dict
     else:
         clean_key_overrides = None
+    _apply_extra_grib_controls(clean_grib_keys)
 
     return {
         "grib_keys": clean_grib_keys,
@@ -1568,19 +1936,19 @@ def to_grib(
     precision: int | Any = _UNSET,
     template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
     definitions_path: Sequence[str | os.PathLike[str]] | None = None,
-    fallback: str = "none",
-    edition: int | Any = _UNSET,
-    bundle_submessages: bool = False,
-    sub_index: int = 0,
+    fallback: str = "none", edition: int | Any = _UNSET,
+    bundle_submessages: bool = False, sub_index: int = 0,
     key_overrides: Mapping[str, Any] | None = None,
     jump_info_path: str | os.PathLike[str] | None = None,
     return_jump_info: Literal[False] = False,
-    strict: bool = True,
-    append: bool = False,
-    variables: Sequence[str] | None = None,
+    strict: bool = True, append: bool = False,
+    variables: Sequence[str] | None = None, compression_level: int | None = None,
     compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
-    compression_level: int | None = None,
     progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
+    pdt: int | float | str | None = None, grid_type: str | None = None,
+    wave_spectra: Mapping[str, Any] | None = None, quantize_bits: int | None = None,
+    quantize_mode: str | None = None, num_threads: int | None = None,
+    wavefront_bytes: int | None = None,
 ) -> None: ...
 
 
@@ -1598,19 +1966,19 @@ def to_grib(
     precision: int | Any = _UNSET,
     template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
     definitions_path: Sequence[str | os.PathLike[str]] | None = None,
-    fallback: str = "none",
-    edition: int | Any = _UNSET,
-    bundle_submessages: bool = False,
-    sub_index: int = 0,
+    fallback: str = "none", edition: int | Any = _UNSET,
+    bundle_submessages: bool = False, sub_index: int = 0,
     key_overrides: Mapping[str, Any] | None = None,
     jump_info_path: str | os.PathLike[str] | None = None,
     return_jump_info: Literal[True],
-    strict: bool = True,
-    append: bool = False,
-    variables: Sequence[str] | None = None,
+    strict: bool = True, append: bool = False,
+    variables: Sequence[str] | None = None, compression_level: int | None = None,
     compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
-    compression_level: int | None = None,
     progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
+    pdt: int | float | str | None = None, grid_type: str | None = None,
+    wave_spectra: Mapping[str, Any] | None = None, quantize_bits: int | None = None,
+    quantize_mode: str | None = None, num_threads: int | None = None,
+    wavefront_bytes: int | None = None,
 ) -> list[JumpInfo]: ...
 
 
@@ -1628,19 +1996,19 @@ def to_grib(
     precision: int | Any = _UNSET,
     template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
     definitions_path: Sequence[str | os.PathLike[str]] | None = None,
-    fallback: str = "none",
-    edition: int | Any = _UNSET,
-    bundle_submessages: bool = False,
-    sub_index: int = 0,
+    fallback: str = "none", edition: int | Any = _UNSET,
+    bundle_submessages: bool = False, sub_index: int = 0,
     key_overrides: Mapping[str, Any] | None = None,
     jump_info_path: str | os.PathLike[str] | None = None,
     return_jump_info: bool = False,
-    strict: bool = True,
-    append: bool = False,
-    variables: Sequence[str] | None = None,
+    strict: bool = True, append: bool = False,
+    variables: Sequence[str] | None = None, compression_level: int | None = None,
     compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
-    compression_level: int | None = None,
     progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
+    pdt: int | float | str | None = None, grid_type: str | None = None,
+    wave_spectra: Mapping[str, Any] | None = None, quantize_bits: int | None = None,
+    quantize_mode: str | None = None, num_threads: int | None = None,
+    wavefront_bytes: int | None = None,
 ) -> list[JumpInfo] | None: ...
 
 
@@ -1657,19 +2025,19 @@ def to_grib(
     precision: int | Any = _UNSET,
     template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
     definitions_path: Sequence[str | os.PathLike[str]] | None = None,
-    fallback: str = "none",
-    edition: int | Any = _UNSET,
-    bundle_submessages: bool = False,
-    sub_index: int = 0,
+    fallback: str = "none", edition: int | Any = _UNSET,
+    bundle_submessages: bool = False, sub_index: int = 0,
     key_overrides: Mapping[str, Any] | None = None,
     jump_info_path: str | os.PathLike[str] | None = None,
     return_jump_info: bool = False,
-    strict: bool = True,
-    append: bool = False,
-    variables: Sequence[str] | None = None,
+    strict: bool = True, append: bool = False,
+    variables: Sequence[str] | None = None, compression_level: int | None = None,
     compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
-    compression_level: int | None = None,
     progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
+    pdt: int | float | str | None = None, grid_type: str | None = None,
+    wave_spectra: Mapping[str, Any] | None = None, quantize_bits: int | None = None,
+    quantize_mode: str | None = None, num_threads: int | None = None,
+    wavefront_bytes: int | None = None,
 ) -> list[JumpInfo] | None:
     """Write an ``xarray.Dataset`` or ``xarray.DataArray`` to a GRIB1 or GRIB2 file."""
     ds = _as_dataset(dataset)
@@ -1715,6 +2083,16 @@ def to_grib(
 
     global_meta = _extract_grib_attrs(ds.attrs)
     clean_grib_keys = ctrl["grib_keys"]
+    _apply_extra_grib_controls(
+        clean_grib_keys,
+        pdt=pdt,
+        grid_type=grid_type,
+        wave_spectra=wave_spectra,
+        quantize_bits=quantize_bits,
+        quantize_mode=quantize_mode,
+        num_threads=num_threads,
+        wavefront_bytes=wavefront_bytes,
+    )
     resolved_packing = ctrl["packing"]
     resolved_bpv = ctrl["bits_per_value"]
     resolved_dec_scale = ctrl["decimal_scale_factor"]
@@ -1722,6 +2100,49 @@ def to_grib(
     defs_list = ctrl["definitions_path"]
     clean_key_overrides = ctrl["key_overrides"]
     want_jump_info = jump_info_path is not None or bool(return_jump_info)
+
+    if _needs_grib_writer_route(
+        clean_grib_keys,
+        clean_key_overrides,
+        pdt=pdt,
+        wave_spectra=wave_spectra,
+        quantize_bits=quantize_bits,
+        quantize_mode=quantize_mode,
+        num_threads=num_threads,
+        wavefront_bytes=wavefront_bytes,
+    ):
+        with GribWriter(
+            path,
+            mode=norm_mode,
+            append=(norm_mode == "ab"),
+            atomic=(norm_mode == "wb"),
+            template=template,
+            packing=packing,
+            bits_per_value=bits_per_value,
+            decimal_scale_factor=decimal_scale_factor,
+            precision=precision,
+            edition=edition,
+            sub_index=sub_index,
+            definitions_path=defs_list,
+            key_overrides=clean_key_overrides,
+            grib_keys={**global_meta, **clean_grib_keys},
+            collect_jump_info=want_jump_info,
+            jump_info_path=jump_info_path,
+            no_warn=no_warn,
+            compression=compression,
+            compression_level=compression_level,
+            progress=progress,
+            wavefront_bytes=wavefront_bytes,
+        ) as writer:
+            for _, da in selected_items:
+                writer.write_array(
+                    da,
+                    strict=strict,
+                    bundle_submessages=bundle_submessages,
+                    no_warn=no_warn,
+                    wavefront_bytes=wavefront_bytes,
+                )
+        return writer.jump_infos if return_jump_info else None
 
     if template_path is not None:
         if _write_grib_from_template_file is None:
@@ -1864,13 +2285,19 @@ class GribWriter:
         compression_level: int | None = None,
         progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
         wavefront_bytes: int | None = None,
+        pdt: int | float | str | None = None,
+        grid_type: str | None = None,
+        wave_spectra: Mapping[str, Any] | None = None,
+        quantize_bits: int | None = None,
+        quantize_mode: str | None = None,
+        num_threads: int | None = None,
     ) -> None:
         if _RustGribWriter is None:
             raise RuntimeError("gribx._gribx_rs extension is not built")
         if sub_index < 0:
             raise ValueError(f"sub_index={sub_index} must be >= 0")
-        if wavefront_bytes is not None and (isinstance(wavefront_bytes, bool) or int(wavefront_bytes) < 1):
-            raise ValueError(f"wavefront_bytes must be >= 1, got {wavefront_bytes!r}")
+        if wavefront_bytes is not None:
+            _validate_positive_int(wavefront_bytes, "wavefront_bytes")
 
         norm_mode = _normalize_mode(mode)
         eff_append = bool(append) or (norm_mode == "ab")
@@ -1887,6 +2314,16 @@ class GribWriter:
             has_template=has_template,
             key_overrides=key_overrides,
             definitions_path=definitions_path,
+        )
+        _apply_extra_grib_controls(
+            ctrl["grib_keys"],
+            pdt=pdt,
+            grid_type=grid_type,
+            wave_spectra=wave_spectra,
+            quantize_bits=quantize_bits,
+            quantize_mode=quantize_mode,
+            num_threads=num_threads,
+            wavefront_bytes=wavefront_bytes,
         )
 
         self._path = os.fspath(path)
@@ -2090,6 +2527,7 @@ class GribWriter:
         if not isinstance(overlay, Mapping):
             raise TypeError(f"key_overrides must be a mapping, got {type(overlay).__name__}")
         clean = {str(k): _normalize_value(v) for k, v in overlay.items()}
+        _apply_extra_grib_controls(clean)
         if base is None:
             return clean
         merged = dict(base)
@@ -2308,6 +2746,12 @@ class GribWriter:
         grib_keys: Mapping[str, Any] | None = None,
         bundle_submessages: bool = False,
         wavefront_bytes: int | None = None,
+        pdt: int | float | str | None = None,
+        grid_type: str | None = None,
+        wave_spectra: Mapping[str, Any] | None = None,
+        quantize_bits: int | None = None,
+        quantize_mode: str | None = None,
+        num_threads: int | None = None,
     ) -> int:
         """Encode and stream a batch of fields in parallel via Rayon inside ``py.detach``."""
         self._ensure_open()
@@ -2322,6 +2766,16 @@ class GribWriter:
         batch_gk = dict(self._grib_keys)
         if grib_keys:
             batch_gk.update({k: _normalize_value(v) for k, v in grib_keys.items() if v is not None})
+        _apply_extra_grib_controls(
+            batch_gk,
+            pdt=pdt,
+            grid_type=grid_type,
+            wave_spectra=wave_spectra,
+            quantize_bits=quantize_bits,
+            quantize_mode=quantize_mode,
+            num_threads=num_threads,
+            wavefront_bytes=wavefront_bytes,
+        )
         gk_clean, gk_enc = _encode_kwargs_from_meta(batch_gk)
         gk_pack = gk_enc["packing"] if ("packing" in batch_gk or "packingType" in batch_gk) else None
         gk_bpv = (
@@ -2460,7 +2914,14 @@ class GribWriter:
                             and "Ny" not in m
                             and "Nj" not in m
                             and grid_type
-                            not in ("reduced_gg", "azimuth_range", "cross_section", "Hovmoller", "hovmoller")
+                            not in (
+                                "reduced_gg",
+                                "azimuth_range",
+                                "cross_section",
+                                "Hovmoller",
+                                "hovmoller",
+                                "time_section",
+                            )
                         ):
                             m["Ny"], m["Nx"] = int(spatial_shape[0]), int(spatial_shape[1])
             elif call_tpl_path is not None:
@@ -2583,6 +3044,12 @@ class GribWriter:
         bundle_submessages: bool = False,
         no_warn: bool | None = None,
         wavefront_bytes: int | None = None,
+        pdt: int | float | str | None = None,
+        grid_type: str | None = None,
+        wave_spectra: Mapping[str, Any] | None = None,
+        quantize_bits: int | None = None,
+        quantize_mode: str | None = None,
+        num_threads: int | None = None,
     ) -> int:
         """Encode and stream an ``xarray.DataArray`` using zero-copy ``PyReadonlyArray`` borrowing."""
         self._ensure_open()
@@ -2604,6 +3071,16 @@ class GribWriter:
         eff_gk = dict(self._grib_keys)
         if grib_keys:
             eff_gk.update({k: _normalize_value(v) for k, v in grib_keys.items() if v is not None})
+        _apply_extra_grib_controls(
+            eff_gk,
+            pdt=pdt,
+            grid_type=grid_type,
+            wave_spectra=wave_spectra,
+            quantize_bits=quantize_bits,
+            quantize_mode=quantize_mode,
+            num_threads=num_threads,
+            wavefront_bytes=wavefront_bytes,
+        )
         gk_pack = eff_gk.pop("packingType", None)
         gk_bpv = eff_gk.pop("bitsPerValue", None)
         gk_dec = eff_gk.pop("decimalScaleFactor", None)

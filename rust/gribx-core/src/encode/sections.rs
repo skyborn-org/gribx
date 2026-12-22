@@ -6,8 +6,12 @@ use crate::encode::common::{compute_latlon_increments, default_gaussian_lon_last
 use crate::encode::packing::{encode_signed1, encode_signed4};
 use crate::error::EncodeError;
 use crate::grid::gaussian_latitudes;
-use crate::grids_ext::{build_extended_section3, ExtendedGridSpec};
-use crate::pdt_ext::ExtendedPdtSpec;
+pub use crate::grids_ext::{
+    build_cross_section_section3, build_extended_section3, build_hovmoller_section3,
+    build_time_section_section3, CrossSectionGrid, ExtendedGridSpec, HovmollerGrid,
+    TimeSectionGrid,
+};
+use crate::pdt_ext::{ExtendedPdtSpec, WavePeriodRangePdtInfo, WaveSpectraPdtInfo};
 use crate::projections::{build_projection_section3, ProjectionGrid};
 
 #[derive(Debug, Clone)]
@@ -219,7 +223,7 @@ fn spectral_point_count(j: u32, k: u32, m: u32) -> usize {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnsembleSpec {
     pub type_of_ensemble_forecast: u8,
     pub perturbation_number: u8,
@@ -231,6 +235,443 @@ pub struct StatisticalSpec {
     pub type_of_statistical_processing: u8,
     pub end_step: i64,
     pub type_of_time_increment: u8,
+}
+
+/// Explicit validation bounds for 2D ocean wave spectra templates (`4.99`..=`4.102`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaveSpectraLimits {
+    pub min_direction_count: u16,
+    pub max_direction_count: u16,
+    pub min_frequency_count: u16,
+    pub max_frequency_count: u16,
+    pub min_scale_factor: i8,
+    pub max_scale_factor: i8,
+    pub max_sequence_params: u8,
+    pub require_one_based_indices: bool,
+}
+
+impl Default for WaveSpectraLimits {
+    fn default() -> Self {
+        Self {
+            min_direction_count: 1,
+            max_direction_count: u16::MAX,
+            min_frequency_count: 1,
+            max_frequency_count: u16::MAX,
+            min_scale_factor: -126,
+            max_scale_factor: 127,
+            max_sequence_params: u8::MAX,
+            require_one_based_indices: true,
+        }
+    }
+}
+
+/// Explicit scaling parameters for encoding floating-point wave direction/frequency bins
+/// into GRIB2 `(scaleFactor, scaledValues)` lists (`4.99` / `4.100`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WaveBinEncodingConfig {
+    pub direction_scale_factor: Option<i8>,
+    pub frequency_scale_factor: Option<i8>,
+    pub max_auto_scale_factor: i8,
+    pub precision_tol: f64,
+}
+
+impl Default for WaveBinEncodingConfig {
+    fn default() -> Self {
+        Self {
+            direction_scale_factor: None,
+            frequency_scale_factor: None,
+            max_auto_scale_factor: 6,
+            precision_tol: 1e-6,
+        }
+    }
+}
+
+/// Definition of direction & frequency bins in 2D wave spectra PDTs (`4.99`..=`4.102`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaveSpectraMode {
+    /// PDT `4.99` (deterministic) / `4.100` (ensemble): explicit scaled direction/frequency arrays.
+    ExplicitList {
+        scale_factor_of_directions: i8,
+        scaled_directions: Vec<u32>,
+        scale_factor_of_frequencies: i8,
+        scaled_frequencies: Vec<u32>,
+    },
+    /// PDT `4.101` (deterministic) / `4.102` (ensemble): formula-defined direction/frequency sequences.
+    Formula {
+        type_of_direction_sequence: u8,
+        direction_sequence_params: Vec<(i8, i32)>,
+        type_of_frequency_sequence: u8,
+        frequency_sequence_params: Vec<(i8, i32)>,
+    },
+}
+
+/// Typed Section 4 specification for 2D ocean wave spectra PDTs (`4.99`..=`4.102`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaveSpectraSpec {
+    pub direction_number: u16,
+    pub number_of_directions: u16,
+    pub frequency_number: u16,
+    pub number_of_frequencies: u16,
+    pub mode: WaveSpectraMode,
+    pub ensemble: Option<EnsembleSpec>,
+}
+
+/// Reject WMO-reserved PDT `4.52` cleanly with an actionable diagnostic pointing to `4.99`..=`4.104`.
+pub fn reject_reserved_pdt(pdt: u16) -> Result<(), EncodeError> {
+    if pdt == 52 {
+        return Err(EncodeError::InvalidParameter {
+            msg: "GRIB2 PDT 4.52 is Reserved in WMO Code Table 4.0 and has no ecCodes template; use PDT 4.99 (explicit list), 4.100 (explicit list + ensemble), 4.101 (formula), 4.102 (formula + ensemble), or 4.103/4.104 (wave period range)".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn encode_u32_bin_slice(
+    values: &[f64],
+    explicit_sf: Option<i8>,
+    max_auto_sf: i8,
+    precision_tol: f64,
+    label: &str,
+) -> Result<(i8, Vec<u32>), EncodeError> {
+    for (idx, &v) in values.iter().enumerate() {
+        if !v.is_finite() || v < 0.0 {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!(
+                    "{label}[{idx}]={v} must be finite and non-negative for unsigned GRIB2 scaling"
+                ),
+            });
+        }
+    }
+    if values.is_empty() {
+        let sf = explicit_sf.unwrap_or(0);
+        let _ = encode_signed1(sf as i64)?;
+        return Ok((sf, Vec::new()));
+    }
+    if let Some(sf) = explicit_sf {
+        let _ = encode_signed1(sf as i64)?;
+        let factor = 10.0_f64.powi(sf as i32);
+        let mut out = Vec::with_capacity(values.len());
+        for (idx, &v) in values.iter().enumerate() {
+            let scaled = (v * factor).round();
+            if !scaled.is_finite() || scaled < 0.0 || scaled > (u32::MAX as f64) {
+                return Err(EncodeError::InvalidParameter {
+                    msg: format!(
+                        "{label}[{idx}]={v} with scaleFactor={sf} overflows unsigned 32-bit GRIB2 integer"
+                    ),
+                });
+            }
+            out.push(scaled as u32);
+        }
+        return Ok((sf, out));
+    }
+
+    let max_sf = max_auto_sf.max(0);
+    let mut best_sf: Option<i8> = None;
+    for sf in 0..=max_sf {
+        let factor = 10.0_f64.powi(sf as i32);
+        let mut all_fit = true;
+        let mut all_exact = true;
+        for &v in values {
+            let s = v * factor;
+            if !s.is_finite() || s > (u32::MAX as f64) {
+                all_fit = false;
+                break;
+            }
+            if (s - s.round()).abs() > precision_tol * s.abs().max(1.0) {
+                all_exact = false;
+            }
+        }
+        if !all_fit {
+            break;
+        }
+        best_sf = Some(sf);
+        if all_exact {
+            break;
+        }
+    }
+    let sf = best_sf.ok_or_else(|| EncodeError::InvalidParameter {
+        msg: format!("{label} values overflow unsigned 32-bit GRIB2 scaling"),
+    })?;
+    encode_u32_bin_slice(values, Some(sf), max_auto_sf, precision_tol, label)
+}
+
+impl WaveSpectraSpec {
+    /// Construct an explicit-list wave spectra spec (`4.99`/`4.100`) from floating-point
+    /// direction (degrees) and frequency (Hz) bin definitions.
+    pub fn from_float_bins(
+        direction_number: u16,
+        directions_deg: &[f64],
+        frequency_number: u16,
+        frequencies_hz: &[f64],
+        ensemble: Option<EnsembleSpec>,
+        bin_cfg: WaveBinEncodingConfig,
+        limits: &WaveSpectraLimits,
+    ) -> Result<Self, EncodeError> {
+        let number_of_directions =
+            u16::try_from(directions_deg.len()).map_err(|_| EncodeError::InvalidParameter {
+                msg: format!(
+                    "directions length {} exceeds u16::MAX",
+                    directions_deg.len()
+                ),
+            })?;
+        let number_of_frequencies =
+            u16::try_from(frequencies_hz.len()).map_err(|_| EncodeError::InvalidParameter {
+                msg: format!(
+                    "frequencies length {} exceeds u16::MAX",
+                    frequencies_hz.len()
+                ),
+            })?;
+        let (sf_dir, scaled_directions) = encode_u32_bin_slice(
+            directions_deg,
+            bin_cfg.direction_scale_factor,
+            bin_cfg.max_auto_scale_factor,
+            bin_cfg.precision_tol,
+            "waveDirections",
+        )?;
+        let (sf_freq, scaled_frequencies) = encode_u32_bin_slice(
+            frequencies_hz,
+            bin_cfg.frequency_scale_factor,
+            bin_cfg.max_auto_scale_factor,
+            bin_cfg.precision_tol,
+            "waveFrequencies",
+        )?;
+        let spec = Self {
+            direction_number,
+            number_of_directions,
+            frequency_number,
+            number_of_frequencies,
+            mode: WaveSpectraMode::ExplicitList {
+                scale_factor_of_directions: sf_dir,
+                scaled_directions,
+                scale_factor_of_frequencies: sf_freq,
+                scaled_frequencies,
+            },
+            ensemble,
+        };
+        spec.validate(limits)?;
+        Ok(spec)
+    }
+
+    /// Project this spec into the symmetric parser struct [`WaveSpectraPdtInfo`].
+    pub fn to_pdt_info(&self, has_spec_ensemble: bool) -> WaveSpectraPdtInfo {
+        let is_ens = self.ensemble.is_some() || has_spec_ensemble;
+        let pdt = match (&self.mode, is_ens) {
+            (WaveSpectraMode::ExplicitList { .. }, false) => 99,
+            (WaveSpectraMode::ExplicitList { .. }, true) => 100,
+            (WaveSpectraMode::Formula { .. }, false) => 101,
+            (WaveSpectraMode::Formula { .. }, true) => 102,
+        };
+        WaveSpectraPdtInfo {
+            pdt,
+            direction_number: self.direction_number,
+            number_of_directions: self.number_of_directions,
+            frequency_number: self.frequency_number,
+            number_of_frequencies: self.number_of_frequencies,
+        }
+    }
+
+    /// Validate direction/frequency counts, 1-based bin indices, scale factors, and list bounds.
+    pub fn validate(&self, limits: &WaveSpectraLimits) -> Result<(), EncodeError> {
+        if self.number_of_directions < limits.min_direction_count
+            || self.number_of_directions > limits.max_direction_count
+        {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!(
+                    "numberOfWaveDirections={} out of bounds {}..={}",
+                    self.number_of_directions,
+                    limits.min_direction_count,
+                    limits.max_direction_count
+                ),
+            });
+        }
+        if self.number_of_frequencies < limits.min_frequency_count
+            || self.number_of_frequencies > limits.max_frequency_count
+        {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!(
+                    "numberOfWaveFrequencies={} out of bounds {}..={}",
+                    self.number_of_frequencies,
+                    limits.min_frequency_count,
+                    limits.max_frequency_count
+                ),
+            });
+        }
+        if limits.require_one_based_indices {
+            if self.number_of_directions > 0
+                && (self.direction_number == 0 || self.direction_number > self.number_of_directions)
+            {
+                return Err(EncodeError::InvalidParameter {
+                    msg: format!(
+                        "waveDirectionNumber={} out of 1..={} range",
+                        self.direction_number, self.number_of_directions
+                    ),
+                });
+            }
+            if self.number_of_frequencies > 0
+                && (self.frequency_number == 0
+                    || self.frequency_number > self.number_of_frequencies)
+            {
+                return Err(EncodeError::InvalidParameter {
+                    msg: format!(
+                        "waveFrequencyNumber={} out of 1..={} range",
+                        self.frequency_number, self.number_of_frequencies
+                    ),
+                });
+            }
+        }
+        match &self.mode {
+            WaveSpectraMode::ExplicitList {
+                scale_factor_of_directions,
+                scaled_directions,
+                scale_factor_of_frequencies,
+                scaled_frequencies,
+            } => {
+                if *scale_factor_of_directions < limits.min_scale_factor
+                    || *scale_factor_of_directions > limits.max_scale_factor
+                {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!(
+                            "scaleFactorOfWaveDirections={} out of {}..={}",
+                            scale_factor_of_directions,
+                            limits.min_scale_factor,
+                            limits.max_scale_factor
+                        ),
+                    });
+                }
+                if *scale_factor_of_frequencies < limits.min_scale_factor
+                    || *scale_factor_of_frequencies > limits.max_scale_factor
+                {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!(
+                            "scaleFactorOfWaveFrequencies={} out of {}..={}",
+                            scale_factor_of_frequencies,
+                            limits.min_scale_factor,
+                            limits.max_scale_factor
+                        ),
+                    });
+                }
+                let _ = encode_signed1(*scale_factor_of_directions as i64)?;
+                let _ = encode_signed1(*scale_factor_of_frequencies as i64)?;
+                if scaled_directions.len() != self.number_of_directions as usize {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!(
+                            "scaledValuesOfWaveDirections length {} != numberOfWaveDirections {}; refusing to silently truncate or pad",
+                            scaled_directions.len(),
+                            self.number_of_directions
+                        ),
+                    });
+                }
+                if scaled_frequencies.len() != self.number_of_frequencies as usize {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!(
+                            "scaledValuesOfWaveFrequencies length {} != numberOfWaveFrequencies {}; refusing to silently truncate or pad",
+                            scaled_frequencies.len(),
+                            self.number_of_frequencies
+                        ),
+                    });
+                }
+            }
+            WaveSpectraMode::Formula {
+                direction_sequence_params,
+                frequency_sequence_params,
+                ..
+            } => {
+                if direction_sequence_params.len() > limits.max_sequence_params as usize {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!(
+                            "direction sequence parameters length {} exceeds max {}",
+                            direction_sequence_params.len(),
+                            limits.max_sequence_params
+                        ),
+                    });
+                }
+                if frequency_sequence_params.len() > limits.max_sequence_params as usize {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!(
+                            "frequency sequence parameters length {} exceeds max {}",
+                            frequency_sequence_params.len(),
+                            limits.max_sequence_params
+                        ),
+                    });
+                }
+                for &(sf, sv) in direction_sequence_params
+                    .iter()
+                    .chain(frequency_sequence_params.iter())
+                {
+                    if sf < limits.min_scale_factor || sf > limits.max_scale_factor {
+                        return Err(EncodeError::InvalidParameter {
+                            msg: format!(
+                                "wave sequence scale factor {} out of {}..={}",
+                                sf, limits.min_scale_factor, limits.max_scale_factor
+                            ),
+                        });
+                    }
+                    let _ = encode_signed1(sf as i64)?;
+                    let _ = encode_signed4(sv as i64)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Typed Section 4 specification for wave period-range PDTs (`4.103`, `4.104`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WavePeriodRangeSpec {
+    pub type_of_wave_period_interval: u8,
+    pub lower_wave_period_limit: Option<f64>,
+    pub upper_wave_period_limit: Option<f64>,
+    pub max_auto_scale_factor: i8,
+    pub precision_tol: f64,
+    pub ensemble: Option<EnsembleSpec>,
+}
+
+impl Default for WavePeriodRangeSpec {
+    fn default() -> Self {
+        Self {
+            type_of_wave_period_interval: 2,
+            lower_wave_period_limit: None,
+            upper_wave_period_limit: None,
+            max_auto_scale_factor: 6,
+            precision_tol: 1e-6,
+            ensemble: None,
+        }
+    }
+}
+
+impl WavePeriodRangeSpec {
+    /// Project this spec into the symmetric parser struct [`WavePeriodRangePdtInfo`].
+    pub fn to_pdt_info(&self, has_spec_ensemble: bool) -> WavePeriodRangePdtInfo {
+        let pdt = if self.ensemble.is_some() || has_spec_ensemble {
+            104
+        } else {
+            103
+        };
+        WavePeriodRangePdtInfo {
+            pdt,
+            type_of_wave_period_interval: self.type_of_wave_period_interval,
+            lower_wave_period_limit: self.lower_wave_period_limit,
+            upper_wave_period_limit: self.upper_wave_period_limit,
+        }
+    }
+}
+
+/// Explicit validation policy for Section `3.1000`..`3.1200` cross-section / Hovmoller / time-section grids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectionGridValidationConfig {
+    pub require_nonzero_dims: bool,
+    pub validate_lat_bounds: bool,
+    pub validate_calendar: bool,
+}
+
+impl Default for SectionGridValidationConfig {
+    fn default() -> Self {
+        Self {
+            require_nonzero_dims: true,
+            validate_lat_bounds: true,
+            validate_calendar: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -269,6 +710,8 @@ pub struct Grib2EncodeSpec {
     pub statistical: Option<StatisticalSpec>,
     pub extended_pdt: Option<ExtendedPdtSpec>,
     pub extended_grid: Option<ExtendedGridSpec>,
+    pub wave_spectra: Option<WaveSpectraSpec>,
+    pub wave_period_range: Option<WavePeriodRangeSpec>,
     pub pv: Vec<f32>,
 }
 
@@ -323,6 +766,8 @@ impl Default for Grib2EncodeSpec {
             statistical: None,
             extended_pdt: None,
             extended_grid: None,
+            wave_spectra: None,
+            wave_period_range: None,
             pv: Vec::new(),
         }
     }
@@ -573,8 +1018,159 @@ fn write_latlon_common(
     Ok(())
 }
 
+fn validate_section_calendar(
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    label: &str,
+) -> Result<(), EncodeError> {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!(
+                "{label} invalid calendar timestamp month={month} day={day} {hour:02}:{minute:02}:{second:02}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_vertical_coefficients(
+    nv: u16,
+    vertical_coordinate_mode: u8,
+    coefficients: &[f32],
+    label: &str,
+) -> Result<(), EncodeError> {
+    if !coefficients.is_empty()
+        && vertical_coordinate_mode == 0
+        && coefficients.len() != nv as usize
+    {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!(
+                "{label} vertical_coordinate_mode=0 requires {nv} coefficients, got {}",
+                coefficients.len()
+            ),
+        });
+    }
+    if matches!(vertical_coordinate_mode, 1 | 11) && coefficients.len() < 2 {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!(
+                "{label} vertical_coordinate_mode={vertical_coordinate_mode} requires at least 2 coefficients, got {}",
+                coefficients.len()
+            ),
+        });
+    }
+    for (idx, &c) in coefficients.iter().enumerate() {
+        if !c.is_finite() {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!("{label} vertical coefficient[{idx}]={c} must be finite"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validate bounds of Section `3.1000` (`cross_section`), `3.1100` (`Hovmoller`), and
+/// `3.1200` (`time_section`) grids explicitly prior to serialization.
+pub fn validate_extended_grid_for_encode(
+    ext: &ExtendedGridSpec,
+    cfg: &SectionGridValidationConfig,
+) -> Result<(), EncodeError> {
+    match ext {
+        ExtendedGridSpec::CrossSection(g) => {
+            if cfg.require_nonzero_dims && (g.nh == 0 || g.nv == 0) {
+                return Err(EncodeError::InvalidParameter {
+                    msg: format!(
+                        "GDT 3.1000 cross_section requires nh > 0 and nv > 0 (got nh={}, nv={})",
+                        g.nh, g.nv
+                    ),
+                });
+            }
+            if cfg.validate_lat_bounds {
+                let _ = lat_micro_i64(g.lat_first)?;
+                let _ = lat_micro_i64(g.lat_last)?;
+                if !g.lon_first.is_finite() || !g.lon_last.is_finite() {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: "GDT 3.1000 cross_section longitudes must be finite".to_string(),
+                    });
+                }
+            }
+            validate_vertical_coefficients(
+                g.nv,
+                g.vertical_coordinate_mode,
+                &g.coefficients,
+                "GDT 3.1000 cross_section",
+            )?;
+        }
+        ExtendedGridSpec::Hovmoller(g) => {
+            if cfg.require_nonzero_dims && (g.nh == 0 || g.nt == 0) {
+                return Err(EncodeError::InvalidParameter {
+                    msg: format!(
+                        "GDT 3.1100 Hovmoller requires nh > 0 and nt > 0 (got nh={}, nt={})",
+                        g.nh, g.nt
+                    ),
+                });
+            }
+            if cfg.validate_lat_bounds {
+                let _ = lat_micro_i64(g.lat_first)?;
+                let _ = lat_micro_i64(g.lat_last)?;
+                if !g.lon_first.is_finite() || !g.lon_last.is_finite() {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: "GDT 3.1100 Hovmoller longitudes must be finite".to_string(),
+                    });
+                }
+            }
+            if cfg.validate_calendar {
+                validate_section_calendar(
+                    g.month,
+                    g.day,
+                    g.hour,
+                    g.minute,
+                    g.second,
+                    "GDT 3.1100 Hovmoller",
+                )?;
+            }
+        }
+        ExtendedGridSpec::TimeSection(g) => {
+            if cfg.require_nonzero_dims && (g.nt == 0 || g.nv == 0) {
+                return Err(EncodeError::InvalidParameter {
+                    msg: format!(
+                        "GDT 3.1200 time_section requires nt > 0 and nv > 0 (got nt={}, nv={})",
+                        g.nt, g.nv
+                    ),
+                });
+            }
+            if cfg.validate_calendar {
+                validate_section_calendar(
+                    g.month,
+                    g.day,
+                    g.hour,
+                    g.minute,
+                    g.second,
+                    "GDT 3.1200 time_section",
+                )?;
+            }
+            validate_vertical_coefficients(
+                g.nv,
+                g.vertical_coordinate_mode,
+                &g.coefficients,
+                "GDT 3.1200 time_section",
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
     if let Some(ref ext) = spec.extended_grid {
+        validate_extended_grid_for_encode(ext, &SectionGridValidationConfig::default())?;
         return build_extended_section3(spec, ext);
     }
     let (n_points, _, _) = spec.grid.expected_points()?;
@@ -962,7 +1558,256 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
     }
 }
 
+fn write_sec4_header_and_gen_time(
+    s4: &mut [u8],
+    sec_len: usize,
+    nv: u16,
+    pdt: u16,
+    spec: &Grib2EncodeSpec,
+    gen_proc_offset: usize,
+) -> Result<(), EncodeError> {
+    s4[0..4].copy_from_slice(&(sec_len as u32).to_be_bytes());
+    s4[4] = 4;
+    s4[5..7].copy_from_slice(&nv.to_be_bytes());
+    s4[7..9].copy_from_slice(&pdt.to_be_bytes());
+    s4[9] = spec.parameter_category;
+    s4[10] = spec.parameter_number;
+    s4[gen_proc_offset] = spec.type_of_generating_process;
+    s4[gen_proc_offset + 1] = spec.background_process;
+    s4[gen_proc_offset + 2] = spec.generating_process_identifier;
+    s4[gen_proc_offset + 3..gen_proc_offset + 5].copy_from_slice(&0xffffu16.to_be_bytes());
+    s4[gen_proc_offset + 5] = 0xff;
+    s4[gen_proc_offset + 6] = spec.indicator_of_unit_of_time_range;
+    s4[gen_proc_offset + 7..gen_proc_offset + 11]
+        .copy_from_slice(&encode_signed4(spec.forecast_time)?);
+    Ok(())
+}
+
+/// Build GRIB2 Section 4 bytes for 2D ocean wave spectra PDTs (`4.99`..=`4.102`).
+pub fn build_wave_spectra_section4(
+    spec: &Grib2EncodeSpec,
+    ws: &WaveSpectraSpec,
+    limits: &WaveSpectraLimits,
+) -> Result<Vec<u8>, EncodeError> {
+    if spec.statistical.is_some() {
+        return Err(EncodeError::InvalidParameter {
+            msg: "GRIB2 wave spectra PDTs 4.99..=4.102 are point-in-time templates and do not support statistical time intervals".to_string(),
+        });
+    }
+    ws.validate(limits)?;
+    let ens = ws.ensemble.or(spec.ensemble);
+    let pdt = ws.to_pdt_info(ens.is_some()).pdt;
+    let nv = u16::try_from(spec.pv.len()).map_err(|_| EncodeError::InvalidParameter {
+        msg: format!("pv length {} exceeds u16::MAX", spec.pv.len()),
+    })?;
+    let ens_len = if ens.is_some() { 3usize } else { 0usize };
+    let tail_len = match &ws.mode {
+        WaveSpectraMode::ExplicitList {
+            scaled_directions,
+            scaled_frequencies,
+            ..
+        } => 2 + (scaled_directions.len() + scaled_frequencies.len()) * 4,
+        WaveSpectraMode::Formula {
+            direction_sequence_params,
+            frequency_sequence_params,
+            ..
+        } => 4 + (direction_sequence_params.len() + frequency_sequence_params.len()) * 5,
+    };
+    let base_len = 30 + ens_len + tail_len;
+    let sec_len = base_len + spec.pv.len() * 4;
+    let mut s4 = vec![0u8; sec_len];
+    write_sec4_header_and_gen_time(&mut s4, sec_len, nv, pdt, spec, 19)?;
+
+    s4[11..13].copy_from_slice(&ws.direction_number.to_be_bytes());
+    s4[13..15].copy_from_slice(&ws.number_of_directions.to_be_bytes());
+    s4[15..17].copy_from_slice(&ws.frequency_number.to_be_bytes());
+    s4[17..19].copy_from_slice(&ws.number_of_frequencies.to_be_bytes());
+
+    let mut pos = 30usize;
+    if let Some(e) = ens {
+        s4[pos] = e.type_of_ensemble_forecast;
+        s4[pos + 1] = e.perturbation_number;
+        s4[pos + 2] = e.number_of_forecasts_in_ensemble;
+        pos += 3;
+    }
+
+    match &ws.mode {
+        WaveSpectraMode::ExplicitList {
+            scale_factor_of_directions,
+            scaled_directions,
+            scale_factor_of_frequencies,
+            scaled_frequencies,
+        } => {
+            s4[pos] = encode_signed1(*scale_factor_of_directions as i64)?;
+            pos += 1;
+            for &d in scaled_directions {
+                s4[pos..pos + 4].copy_from_slice(&d.to_be_bytes());
+                pos += 4;
+            }
+            s4[pos] = encode_signed1(*scale_factor_of_frequencies as i64)?;
+            pos += 1;
+            for &f in scaled_frequencies {
+                s4[pos..pos + 4].copy_from_slice(&f.to_be_bytes());
+                pos += 4;
+            }
+        }
+        WaveSpectraMode::Formula {
+            type_of_direction_sequence,
+            direction_sequence_params,
+            type_of_frequency_sequence,
+            frequency_sequence_params,
+        } => {
+            s4[pos] = *type_of_direction_sequence;
+            s4[pos + 1] = u8::try_from(direction_sequence_params.len()).map_err(|_| {
+                EncodeError::InvalidParameter {
+                    msg: "direction sequence parameters overflow u8".to_string(),
+                }
+            })?;
+            pos += 2;
+            for &(sf, sv) in direction_sequence_params {
+                s4[pos] = encode_signed1(sf as i64)?;
+                s4[pos + 1..pos + 5].copy_from_slice(&encode_signed4(sv as i64)?);
+                pos += 5;
+            }
+            s4[pos] = *type_of_frequency_sequence;
+            s4[pos + 1] = u8::try_from(frequency_sequence_params.len()).map_err(|_| {
+                EncodeError::InvalidParameter {
+                    msg: "frequency sequence parameters overflow u8".to_string(),
+                }
+            })?;
+            pos += 2;
+            for &(sf, sv) in frequency_sequence_params {
+                s4[pos] = encode_signed1(sf as i64)?;
+                s4[pos + 1..pos + 5].copy_from_slice(&encode_signed4(sv as i64)?);
+                pos += 5;
+            }
+        }
+    }
+
+    for &pv_val in &spec.pv {
+        s4[pos..pos + 4].copy_from_slice(&pv_val.to_be_bytes());
+        pos += 4;
+    }
+    Ok(s4)
+}
+
+/// Build GRIB2 Section 4 bytes for wave period-range PDTs (`4.103` and `4.104`).
+pub fn build_wave_period_range_section4(
+    spec: &Grib2EncodeSpec,
+    wpr: &WavePeriodRangeSpec,
+) -> Result<Vec<u8>, EncodeError> {
+    if spec.statistical.is_some() {
+        return Err(EncodeError::InvalidParameter {
+            msg: "GRIB2 wave period-range PDTs 4.103/4.104 are point-in-time templates and do not support statistical time intervals".to_string(),
+        });
+    }
+    if let (Some(lo), Some(hi)) = (wpr.lower_wave_period_limit, wpr.upper_wave_period_limit) {
+        if lo > hi {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!("lowerWavePeriodLimit ({lo}) must be <= upperWavePeriodLimit ({hi})"),
+            });
+        }
+    }
+    let ens = wpr.ensemble.or(spec.ensemble);
+    let pdt = wpr.to_pdt_info(ens.is_some()).pdt;
+    let nv = u16::try_from(spec.pv.len()).map_err(|_| EncodeError::InvalidParameter {
+        msg: format!("pv length {} exceeds u16::MAX", spec.pv.len()),
+    })?;
+    let base_len = if ens.is_some() { 48usize } else { 45usize };
+    let sec_len = base_len + spec.pv.len() * 4;
+    let mut s4 = vec![0u8; sec_len];
+    write_sec4_header_and_gen_time(&mut s4, sec_len, nv, pdt, spec, 22)?;
+
+    s4[11] = wpr.type_of_wave_period_interval;
+    let write_opt_u32 =
+        |dst: &mut [u8], opt: Option<f64>, label: &str| -> Result<(), EncodeError> {
+            match opt {
+                None => {
+                    dst[0] = 0xff;
+                    dst[1..5].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
+                }
+                Some(v) => {
+                    let (sf, sv) = encode_u32_bin_slice(
+                        &[v],
+                        None,
+                        wpr.max_auto_scale_factor,
+                        wpr.precision_tol,
+                        label,
+                    )?;
+                    dst[0] = encode_signed1(sf as i64)?;
+                    dst[1..5].copy_from_slice(&sv[0].to_be_bytes());
+                }
+            }
+            Ok(())
+        };
+    write_opt_u32(
+        &mut s4[12..17],
+        wpr.lower_wave_period_limit,
+        "lowerWavePeriodLimit",
+    )?;
+    write_opt_u32(
+        &mut s4[17..22],
+        wpr.upper_wave_period_limit,
+        "upperWavePeriodLimit",
+    )?;
+
+    s4[33] = spec.type_of_first_fixed_surface;
+    s4[34] = match spec.scale_factor_of_first_fixed_surface {
+        Some(sf) => encode_signed1(sf as i64)?,
+        None => 0xff,
+    };
+    s4[35..39].copy_from_slice(
+        &spec
+            .scaled_value_of_first_fixed_surface
+            .unwrap_or(0xffff_ffff)
+            .to_be_bytes(),
+    );
+    s4[39] = spec.type_of_second_fixed_surface;
+    s4[40] = match spec.scale_factor_of_second_fixed_surface {
+        Some(sf) => encode_signed1(sf as i64)?,
+        None => 0xff,
+    };
+    s4[41..45].copy_from_slice(
+        &spec
+            .scaled_value_of_second_fixed_surface
+            .unwrap_or(0xffff_ffff)
+            .to_be_bytes(),
+    );
+
+    let mut pos = 45usize;
+    if let Some(e) = ens {
+        s4[pos] = e.type_of_ensemble_forecast;
+        s4[pos + 1] = e.perturbation_number;
+        s4[pos + 2] = e.number_of_forecasts_in_ensemble;
+        pos += 3;
+    }
+    for &pv_val in &spec.pv {
+        s4[pos..pos + 4].copy_from_slice(&pv_val.to_be_bytes());
+        pos += 4;
+    }
+    Ok(s4)
+}
+
 pub fn build_section4(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
+    if spec.extended_pdt.is_some()
+        && (spec.wave_spectra.is_some() || spec.wave_period_range.is_some())
+    {
+        return Err(EncodeError::InvalidParameter {
+            msg: "extended_pdt cannot be combined with wave_spectra or wave_period_range"
+                .to_string(),
+        });
+    }
+    if spec.wave_spectra.is_some() && spec.wave_period_range.is_some() {
+        return Err(EncodeError::InvalidParameter {
+            msg: "wave_spectra and wave_period_range are mutually exclusive".to_string(),
+        });
+    }
+    if let Some(ref ws) = spec.wave_spectra {
+        return build_wave_spectra_section4(spec, ws, &WaveSpectraLimits::default());
+    }
+    if let Some(ref wpr) = spec.wave_period_range {
+        return build_wave_period_range_section4(spec, wpr);
+    }
     if let Some(ref ext) = spec.extended_pdt {
         return crate::pdt_ext::build_extended_section4(spec, ext);
     }
@@ -1083,4 +1928,332 @@ pub fn build_section4(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
     }
 
     Ok(s4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::parse_grib2_grid;
+    use crate::pdt_ext::{parse_grib2_pdt_full, SpecializedPdtInfo};
+    use gribx_registry::dispatch::Grib2Fields;
+
+    #[test]
+    fn reject_reserved_pdt_52_gives_actionable_error() {
+        let err = reject_reserved_pdt(52).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("4.52"), "got: {msg}");
+        assert!(msg.contains("4.99"), "got: {msg}");
+        assert!(reject_reserved_pdt(99).is_ok());
+    }
+
+    #[test]
+    fn wave_spectra_explicit_and_formula_pdt_99_to_102_roundtrip() {
+        let dirs = [0.0, 90.0, 180.0, 270.0];
+        let freqs = [0.05, 0.10, 0.25];
+        let ws_99 = WaveSpectraSpec::from_float_bins(
+            2,
+            &dirs,
+            1,
+            &freqs,
+            None,
+            WaveBinEncodingConfig {
+                direction_scale_factor: Some(1),
+                frequency_scale_factor: Some(3),
+                ..WaveBinEncodingConfig::default()
+            },
+            &WaveSpectraLimits::default(),
+        )
+        .unwrap();
+        let spec_99 = Grib2EncodeSpec {
+            parameter_category: 10,
+            parameter_number: 0,
+            forecast_time: 6,
+            wave_spectra: Some(ws_99),
+            ..Default::default()
+        };
+        let sec4_99 = build_section4(&spec_99).unwrap();
+        let pdt_99 = i64::from(u16::from_be_bytes([sec4_99[7], sec4_99[8]]));
+        assert_eq!(pdt_99, 99);
+        let mut fields = Grib2Fields::default();
+        let parsed = parse_grib2_pdt_full(pdt_99, &sec4_99[9..], sec4_99.len(), 0, &mut fields);
+        assert_eq!(parsed.direction_number, Some(2));
+        assert_eq!(parsed.number_of_directions, Some(4));
+        assert_eq!(parsed.frequency_number, Some(1));
+        assert_eq!(parsed.number_of_frequencies, Some(3));
+        match parsed.specialized {
+            Some(SpecializedPdtInfo::WaveSpectra(info)) => {
+                assert_eq!(info.pdt, 99);
+                assert_eq!(info.direction_number, 2);
+                assert_eq!(info.number_of_directions, 4);
+                assert_eq!(info.frequency_number, 1);
+                assert_eq!(info.number_of_frequencies, 3);
+            }
+            other => panic!("expected WaveSpectra, got {other:?}"),
+        }
+        assert_eq!(sec4_99[30], 1);
+        assert_eq!(
+            u32::from_be_bytes([sec4_99[31], sec4_99[32], sec4_99[33], sec4_99[34]]),
+            0
+        );
+        assert_eq!(
+            u32::from_be_bytes([sec4_99[35], sec4_99[36], sec4_99[37], sec4_99[38]]),
+            900
+        );
+        assert_eq!(sec4_99[47], 3);
+        assert_eq!(
+            u32::from_be_bytes([sec4_99[48], sec4_99[49], sec4_99[50], sec4_99[51]]),
+            50
+        );
+
+        let mut spec_100 = spec_99.clone();
+        spec_100.ensemble = Some(EnsembleSpec {
+            type_of_ensemble_forecast: 3,
+            perturbation_number: 5,
+            number_of_forecasts_in_ensemble: 50,
+        });
+        let sec4_100 = build_section4(&spec_100).unwrap();
+        assert_eq!(u16::from_be_bytes([sec4_100[7], sec4_100[8]]), 100);
+        let mut f100 = Grib2Fields::default();
+        let p100 = parse_grib2_pdt_full(100, &sec4_100[9..], sec4_100.len(), 0, &mut f100);
+        assert_eq!(p100.number, Some(5));
+        assert_eq!(p100.total_number, Some(50));
+
+        let ws_formula = WaveSpectraSpec {
+            direction_number: 1,
+            number_of_directions: 24,
+            frequency_number: 3,
+            number_of_frequencies: 30,
+            mode: WaveSpectraMode::Formula {
+                type_of_direction_sequence: 1,
+                direction_sequence_params: vec![(0, 15)],
+                type_of_frequency_sequence: 2,
+                frequency_sequence_params: vec![(3, 40), (1, 11)],
+            },
+            ensemble: None,
+        };
+        let spec_101 = Grib2EncodeSpec {
+            parameter_category: 10,
+            parameter_number: 0,
+            wave_spectra: Some(ws_formula.clone()),
+            ..Default::default()
+        };
+        let sec4_101 = build_section4(&spec_101).unwrap();
+        assert_eq!(u16::from_be_bytes([sec4_101[7], sec4_101[8]]), 101);
+        let mut f101 = Grib2Fields::default();
+        let p101 = parse_grib2_pdt_full(101, &sec4_101[9..], sec4_101.len(), 0, &mut f101);
+        match p101.specialized {
+            Some(SpecializedPdtInfo::WaveSpectra(info)) => {
+                assert_eq!(info.pdt, 101);
+                assert_eq!(info.number_of_directions, 24);
+                assert_eq!(info.frequency_number, 3);
+                assert_eq!(info.number_of_frequencies, 30);
+            }
+            other => panic!("expected WaveSpectra 101, got {other:?}"),
+        }
+
+        let spec_102 = Grib2EncodeSpec {
+            ensemble: spec_100.ensemble,
+            wave_spectra: Some(ws_formula),
+            ..Default::default()
+        };
+        let sec4_102 = build_section4(&spec_102).unwrap();
+        assert_eq!(u16::from_be_bytes([sec4_102[7], sec4_102[8]]), 102);
+    }
+
+    #[test]
+    fn wave_spectra_rejects_mismatched_bins_and_negative_frequencies() {
+        let err = WaveSpectraSpec::from_float_bins(
+            1,
+            &[0.0, 90.0],
+            1,
+            &[-0.1],
+            None,
+            WaveBinEncodingConfig::default(),
+            &WaveSpectraLimits::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("non-negative"), "got: {err}");
+
+        let ws_bad = WaveSpectraSpec {
+            direction_number: 2,
+            number_of_directions: 1,
+            frequency_number: 1,
+            number_of_frequencies: 1,
+            mode: WaveSpectraMode::ExplicitList {
+                scale_factor_of_directions: 0,
+                scaled_directions: vec![0],
+                scale_factor_of_frequencies: 2,
+                scaled_frequencies: vec![10],
+            },
+            ensemble: None,
+        };
+        assert!(ws_bad.validate(&WaveSpectraLimits::default()).is_err());
+
+        let ws_len_mismatch = WaveSpectraSpec {
+            direction_number: 1,
+            number_of_directions: 4,
+            frequency_number: 1,
+            number_of_frequencies: 1,
+            mode: WaveSpectraMode::ExplicitList {
+                scale_factor_of_directions: 0,
+                scaled_directions: vec![0, 90],
+                scale_factor_of_frequencies: 2,
+                scaled_frequencies: vec![10],
+            },
+            ensemble: None,
+        };
+        let msg = ws_len_mismatch
+            .validate(&WaveSpectraLimits::default())
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("numberOfWaveDirections"), "got: {msg}");
+    }
+
+    #[test]
+    fn wave_period_range_4_103_and_4_104_roundtrip() {
+        let spec_103 = Grib2EncodeSpec {
+            parameter_category: 10,
+            parameter_number: 3,
+            type_of_first_fixed_surface: 1,
+            wave_period_range: Some(WavePeriodRangeSpec {
+                type_of_wave_period_interval: 2,
+                lower_wave_period_limit: Some(8.0),
+                upper_wave_period_limit: Some(12.5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let sec4_103 = build_section4(&spec_103).unwrap();
+        assert_eq!(u16::from_be_bytes([sec4_103[7], sec4_103[8]]), 103);
+        let mut f103 = Grib2Fields::default();
+        let p103 = parse_grib2_pdt_full(103, &sec4_103[9..], sec4_103.len(), 0, &mut f103);
+        match p103.specialized {
+            Some(SpecializedPdtInfo::WavePeriodRange(info)) => {
+                assert_eq!(info.type_of_wave_period_interval, 2);
+                assert!((info.lower_wave_period_limit.unwrap() - 8.0).abs() < 1e-9);
+                assert!((info.upper_wave_period_limit.unwrap() - 12.5).abs() < 1e-9);
+            }
+            other => panic!("expected WavePeriodRange, got {other:?}"),
+        }
+
+        let mut spec_104 = spec_103;
+        spec_104.ensemble = Some(EnsembleSpec {
+            type_of_ensemble_forecast: 3,
+            perturbation_number: 2,
+            number_of_forecasts_in_ensemble: 20,
+        });
+        let sec4_104 = build_section4(&spec_104).unwrap();
+        assert_eq!(u16::from_be_bytes([sec4_104[7], sec4_104[8]]), 104);
+    }
+
+    #[test]
+    fn extended_section3_cross_section_hovmoller_time_section_validate_and_roundtrip() {
+        use crate::projections::{EarthShape, ScanningMode};
+
+        let earth = EarthShape::Sphere {
+            shape_code: 6,
+            radius_m: 6_371_229.0,
+        };
+        let scanning = ScanningMode::from_bytes(0, 0);
+        let cs = CrossSectionGrid {
+            nh: 5,
+            nv: 4,
+            lat_first: 10.0,
+            lon_first: 100.0,
+            lat_last: 30.0,
+            lon_last: 140.0,
+            type_of_horizontal_line: 0,
+            meaning_of_vertical_coordinate: 100,
+            vertical_coordinate_mode: 0,
+            coefficients: vec![1000.0, 850.0, 500.0, 200.0],
+            earth,
+            scanning,
+        };
+        let cs_spec = Grib2EncodeSpec {
+            extended_grid: Some(ExtendedGridSpec::CrossSection(cs)),
+            ..Default::default()
+        };
+        let sec3 = build_section3(&cs_spec).unwrap();
+        let parsed = parse_grib2_grid(&sec3, 0);
+        assert_eq!(parsed.grid_type, "cross_section");
+        assert_eq!(parsed.ni, Some(5));
+        assert_eq!(parsed.nj, Some(4));
+
+        let cs_bad = CrossSectionGrid {
+            nh: 5,
+            nv: 3,
+            lat_first: 10.0,
+            lon_first: 100.0,
+            lat_last: 30.0,
+            lon_last: 140.0,
+            type_of_horizontal_line: 0,
+            meaning_of_vertical_coordinate: 100,
+            vertical_coordinate_mode: 0,
+            coefficients: vec![1000.0, 500.0],
+            earth,
+            scanning,
+        };
+        let err = validate_extended_grid_for_encode(
+            &ExtendedGridSpec::CrossSection(cs_bad),
+            &SectionGridValidationConfig::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("coefficients"), "got: {err}");
+
+        let hm = HovmollerGrid {
+            nh: 4,
+            lat_first: 0.0,
+            lon_first: 100.0,
+            lat_last: 0.0,
+            lon_last: 130.0,
+            type_of_horizontal_line: 0,
+            nt: 3,
+            unit_of_offset_from_ref_time: 1,
+            offset_from_ref_first_time: 0,
+            type_of_time_increment: 2,
+            unit_of_time_increment: 1,
+            time_increment: 6,
+            year: 2026,
+            month: 3,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            earth,
+            scanning,
+        };
+        let hm_spec = Grib2EncodeSpec {
+            extended_grid: Some(ExtendedGridSpec::Hovmoller(hm)),
+            ..Default::default()
+        };
+        let sec3_hm = build_section3(&hm_spec).unwrap();
+        assert_eq!(parse_grib2_grid(&sec3_hm, 0).grid_type, "Hovmoller");
+
+        let ts = TimeSectionGrid {
+            nt: 3,
+            unit_of_offset_from_ref_time: 1,
+            offset_from_ref_first_time: 0,
+            type_of_time_increment: 2,
+            unit_of_time_increment: 1,
+            time_increment: 6,
+            year: 2026,
+            month: 3,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            nv: 2,
+            physical_meaning_of_vertical_coordinate: 100,
+            vertical_coordinate_mode: 1,
+            coefficients: vec![1000.0, -150.0],
+        };
+        let ts_spec = Grib2EncodeSpec {
+            extended_grid: Some(ExtendedGridSpec::TimeSection(ts)),
+            ..Default::default()
+        };
+        let sec3_ts = build_section3(&ts_spec).unwrap();
+        assert_eq!(parse_grib2_grid(&sec3_ts, 0).grid_type, "time_section");
+    }
 }
