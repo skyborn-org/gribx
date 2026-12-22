@@ -11,6 +11,15 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 gribx-core = { path = "../rust/gribx-core" }
 
+# Standalone crate: not a member of the root workspace (see `exclude` there).
+[workspace]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [[bin]]
 name = "fuzz_scan_and_decode"
 path = "fuzz_targets/fuzz_scan_and_decode.rs"

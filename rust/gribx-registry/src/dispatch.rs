@@ -1315,7 +1315,11 @@ mod tests {
             .expect("embedded fallback lookup should succeed");
         assert_eq!((std_spec.discipline, std_spec.parameter_category), (0, 1));
 
-        fs::remove_dir_all(&base_dir).ok();
+        let _ = fs::remove_file(g2_local.join("shortName.def"));
+        let _ = fs::remove_dir(&g2_local);
+        let _ = fs::remove_dir(base_dir.join("grib2/localConcepts"));
+        let _ = fs::remove_dir(base_dir.join("grib2"));
+        let _ = fs::remove_dir(&base_dir);
     }
 
     #[test]

@@ -135,7 +135,23 @@ pub use validate::{
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::io::Write;
+    use std::path::Path;
     use std::process::{Command, Stdio};
+
+    pub(crate) fn remove_dir_recursive(path: &Path) {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            if entry_path.is_dir() {
+                remove_dir_recursive(&entry_path);
+            } else {
+                let _ = std::fs::remove_file(&entry_path);
+            }
+        }
+        let _ = std::fs::remove_dir(path);
+    }
 
     pub(crate) fn run_eccodes_python(script: &str, stdin_bytes: &[u8]) -> Option<Vec<u8>> {
         let mut child = Command::new("python3")

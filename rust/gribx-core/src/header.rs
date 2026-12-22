@@ -901,31 +901,26 @@ impl GribFile {
                 return;
             }
             ranges.sort_unstable_by_key(|&(s, _)| s);
+            let advise_dontneed = |start: usize, end: usize| {
+                // SAFETY: Consumed immutable file-backed pages have no active wave borrows
+                // and any subsequent access re-faults identical immutable bytes from disk.
+                unsafe {
+                    let _ =
+                        mmap.unchecked_advise_range(UncheckedAdvice::DontNeed, start, end - start);
+                }
+            };
             let mut cur_s = ranges[0].0;
             let mut cur_e = ranges[0].1;
             for &(s, e) in &ranges[1..] {
                 if s <= cur_e {
                     cur_e = cur_e.max(e);
                 } else {
-                    // SAFETY: Consumed immutable file-backed pages have no active wave borrows
-                    // and any subsequent access re-faults identical immutable bytes from disk.
-                    unsafe {
-                        let _ = mmap.unchecked_advise_range(
-                            UncheckedAdvice::DontNeed,
-                            cur_s,
-                            cur_e - cur_s,
-                        );
-                    }
+                    advise_dontneed(cur_s, cur_e);
                     cur_s = s;
                     cur_e = e;
                 }
             }
-            // SAFETY: Consumed immutable file-backed pages have no active wave borrows
-            // and any subsequent access re-faults identical immutable bytes from disk.
-            unsafe {
-                let _ =
-                    mmap.unchecked_advise_range(UncheckedAdvice::DontNeed, cur_s, cur_e - cur_s);
-            }
+            advise_dontneed(cur_s, cur_e);
         }
         #[cfg(not(unix))]
         {
@@ -5021,7 +5016,7 @@ mod tests {
         let ov_res = gf.resolve_metadata_filtered(&overlay_reg, false, false, &p_ov);
         assert_eq!(ov_res.len(), 1);
         assert_eq!(ov_res[0].index, 3);
-        std::fs::remove_dir_all(&overlay_dir).ok();
+        crate::test_support::remove_dir_recursive(&overlay_dir);
 
         // 10. Chunked GribFile filtered parity
         let split = m0.len() + 10;
@@ -5888,7 +5883,7 @@ mod tests {
             assert_eq!(res[0].short_name, "t");
             assert_eq!(res[1].short_name, "z");
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::test_support::remove_dir_recursive(&dir);
     }
 
     #[test]

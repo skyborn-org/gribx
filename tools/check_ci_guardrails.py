@@ -121,6 +121,9 @@ def scan_privacy_and_local_paths(root: pathlib.Path) -> list[str]:
     candidates = list(
         _iter_tracked_files(root, ("rust", "src", "tests", "tools", "fuzz", ".github", "docs"))
     )
+    candidates.extend(
+        p for p in _iter_tracked_files(root, (".",)) if p.parent == root
+    )
     candidates.extend(sorted(p for p in root.glob("*.md") if p.is_file()))
     seen: set[pathlib.Path] = set()
     for path in candidates:
