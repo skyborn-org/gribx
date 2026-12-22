@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-23
+
 ### Added
 - **Zero-copy DLPack v1.0 tensor export (#203)**: added pure-Rust `rust/gribx-py/src/dlpack.rs` (`GribDlpackBuffer`, `dlpack_abi_version`, `dlpack_live_buffer_count`), `GribIndex.decode_dlpack(...)`, and `gribx.decode_dlpack(...)` exporting `DLManagedTensorVersioned` (`"dltensor_versioned"`) and legacy (`"dltensor"`) capsules alongside `__dlpack__`, `__dlpack_device__`, and PEP 3118 buffer protocol support for zero-copy ingestion by PyTorch, JAX, and NumPy with zero external C dependencies.
 - **`xarray.DataTree`, `values_dtype="auto"` & unknown-parameter disambiguation (#204)**: added `gribx.open_datatree(...)` and `GribxBackendEntrypoint.open_datatree(...)` for hierarchical multi-group GRIB opening; added `values_dtype="auto"` (`resolve_values_dtype` and `GribIndex.needs_float64`) to auto-promote `>24`-bit or 64-bit IEEE fields to `float64`; and added `disambiguate_unknown=True` (`_partition_variable_groups` / `_unknown_param_identity`) to split colliding unmapped `paramId=0` / `"unknown"` parameters by `(discipline, parameterCategory, parameterNumber)` or `(table2Version, indicatorOfParameter)`.
@@ -18,6 +20,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - **Workspace Rust safety, disallowed-methods & cross-OS/fuzz CI gates (#194)**: enabled workspace `[workspace.lints.rust] unsafe_op_in_unsafe_fn = "deny"` and `[workspace.lints.clippy] undocumented_unsafe_blocks = "deny"`, expanded `clippy.toml` `disallowed-methods` (`std::fs::remove_dir_all`, `std::process::exit`, `std::str::from_utf8_unchecked`, `std::mem::transmute`, `std::env::set_var`), added cross-OS (`macos-latest`, `windows-latest`) and `--all-features`/`--no-default-features`/`fuzz` Clippy Tier 2 + `cargo doc -D warnings` gates, and extended Ruff/mypy coverage to `tools/` and `.github/scripts/`.
 - **Build & dependency maintenance (#189, #191)**: split CI `release` (`cgu=4`, no incremental) and `dist` (fat LTO, `cgu=1`, symbol stripping) Cargo profiles, tightened CPD clone gate to `0.3%`, and bumped `proptest` from `1.10.0` to `1.12.0`.
+
+### Fixed
+- **Template Section 4 PDT, wave spectra manifest, `doctor --path`, `GribStreamWriter` & IEEE precision + `ecCodes 2.51.0` parity (#212–#216, #222)**: unified Section 4 PDT layout patching onto `compute_grib2_pdt_layout` (rejecting explicit surface overrides on surface-less templates and preventing implicit `0.0` level overrides), added `directionNumber`/`frequencyNumber` dimensions in wave spectra Zarr manifests, plumbed `--path` through `gribx doctor` and `plan_io_budget`, routed `GribStreamWriter` `collect_jump_info=True` through `EncodePool::encode_batch_with_jump_info` (preserving `quantize` options), set `ieee_precision` for `drt == 4`/`50000` (`SubmessageMeta::needs_float64` in DLPack), and updated test parity for `ecCodes 2.51.0` and shared-filesystem execution.
+- **WMO `scaleFactor`, GRIB1 row-by-row second-order, custom earth shapes & alternative-row slicing (#217–#220, #223)**: unified WMO GRIB2 sign-magnitude `scaleFactor` (`0x80` sign bit) decoding across `grid.rs` and `projections.rs`; hardened GRIB1 `grid_second_order_row_by_row` (`decode_grib1_second_order_to_ints`) against all-masked rows and mismatched group counts; added `shapeOfTheEarth` `9` and `3`/`7` custom major/minor axes across non-projection and `*_lam` grids (raising `ValueError` instead of coercing to spherical `6`); and wired `plan_submessage_byte_ranges_with_options` through `logical_to_physical_ranges` for alternative-row slicing.
+- **Fractional hPa precision for GRIB2 isobaric levels (#221, #224)**: consolidated duplicate `G2Level` fixed-surface logic into single-source `gribx_registry::compute_g2_surface_level`, preserving fractional hPa precision (`v / 100.0`) for `typeOfFirstFixedSurface == 100` (`isobaricInhPa`) while retaining `scale_first == Some(0) && v.abs() < 100.0` `isobaricInPa` compatibility.
 
 ## [0.7.1] - 2026-12-19
 
@@ -214,7 +221,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - Initial pure-Rust GRIB1/GRIB2 decoder, compiled embedded ecCodes 2.50.0 registry, GRIB2 encoder (`to_grib`), `xarray` backend, and cross-platform wheels.
 
-[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/skyborn-org/gribx/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/skyborn-org/gribx/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/skyborn-org/gribx/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/skyborn-org/gribx/compare/v0.6.2...v0.6.3
