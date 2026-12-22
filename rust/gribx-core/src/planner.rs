@@ -3244,7 +3244,7 @@ mod tests {
             std::process::id(),
             NEXT_LEASE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = fs::remove_dir_all(&dir);
+        crate::test_support::remove_dir_recursive(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -3955,7 +3955,7 @@ VmRSS:\t  262144 kB
 
         drop(l2);
         assert_eq!(active_host_leased_bytes(Some(&dir)).unwrap(), 0);
-        let _ = fs::remove_dir_all(&dir);
+        crate::test_support::remove_dir_recursive(&dir);
     }
 
     #[test]
@@ -4512,7 +4512,7 @@ VmRSS:\t  262144 kB
             }
         });
         assert_eq!(active_host_leased_bytes(Some(dir_ref)).unwrap(), 0);
-        let _ = fs::remove_dir_all(&dir);
+        crate::test_support::remove_dir_recursive(&dir);
     }
 
     #[test]

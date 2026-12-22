@@ -1247,7 +1247,7 @@ mod tests {
             name,
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::test_support::remove_dir_recursive(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
     }
@@ -1631,7 +1631,7 @@ mod tests {
 
         assert!(matches!(results[2], Err(HeaderError::Io { .. })));
 
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::test_support::remove_dir_recursive(&dir);
     }
 
     #[test]

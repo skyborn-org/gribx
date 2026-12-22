@@ -1952,29 +1952,46 @@ fn decode_grouped_ranges_slice<T: OutputSliceElement>(
         );
     }
 
-    let base_addr = out_flat.as_mut_ptr() as usize;
     let total_len = out_flat.len();
+    if row_offsets.len() <= msg_indices.len() {
+        return Err(DecodeError::InvalidData {
+            msg: "row_offsets length smaller than msg_indices + 1".to_string(),
+        });
+    }
+    let mut row_slices: Vec<&mut [T]> = Vec::with_capacity(msg_indices.len());
+    let mut rest = out_flat;
+    let mut cursor = 0usize;
+    for row_i in 0..msg_indices.len() {
+        let start = row_offsets[row_i];
+        let end = row_offsets[row_i + 1];
+        if start < cursor || end < start || end > total_len {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "invalid row_offsets partition at row {row_i}: start={start}, end={end}, cursor={cursor}, total_len={total_len}"
+                ),
+            });
+        }
+        let (_, after_skip) = rest.split_at_mut(start - cursor);
+        let (row_slice, tail) = after_skip.split_at_mut(end - start);
+        row_slices.push(row_slice);
+        rest = tail;
+        cursor = end;
+    }
+
     crate::planner::run_with_scoped_threads(|| {
-        msg_indices
-            .par_iter()
+        row_slices
+            .into_par_iter()
             .enumerate()
-            .try_for_each(|(row_i, &idx)| {
-                let start = row_offsets[row_i];
-                let end = row_offsets[row_i + 1];
-                debug_assert!(end <= total_len);
-                let row_len = end - start;
-                if row_len == 0 {
+            .try_for_each(|(row_i, slice)| {
+                if slice.is_empty() {
                     return Ok(());
                 }
+                let idx = msg_indices[row_i];
                 let file_idx = match orig_indices {
                     Some(map) => map[idx],
                     None => idx,
                 };
                 let plan = get_or_build_jump_plan(file, metas, orig_indices, plans, idx)?;
-                // SAFETY: `row_offsets` strictly partitions `0..total_len` into disjoint slices.
-                let slice = unsafe {
-                    std::slice::from_raw_parts_mut((base_addr as *mut T).add(start), row_len)
-                };
                 let mut os = T::into_output_slice(slice);
                 decode_grib_ranges(
                     file.submessage_bytes(file_idx),

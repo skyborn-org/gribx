@@ -1238,7 +1238,7 @@ mod tests {
         assert!(out_path.exists());
         let gf = GribFile::open(&out_path).unwrap();
         assert_eq!(gf.submessages().len(), 2);
-        let _ = fs::remove_dir_all(&tmp_dir);
+        crate::test_support::remove_dir_recursive(&tmp_dir);
     }
 
     #[test]
@@ -1378,6 +1378,6 @@ mod tests {
             gf.submessages()[1].msg_offset as u64,
             sw.jump_infos()[1].msg_offset
         );
-        let _ = fs::remove_dir_all(&tmp_dir);
+        crate::test_support::remove_dir_recursive(&tmp_dir);
     }
 }

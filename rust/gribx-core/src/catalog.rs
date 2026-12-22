@@ -279,8 +279,8 @@ fn open_one_sliced_source(
                 ),
             })?;
             let key = (off, len_usize);
-            if !span_seen.contains_key(&key) {
-                span_seen.insert(key, unique_spans.len());
+            if let std::collections::hash_map::Entry::Vacant(entry) = span_seen.entry(key) {
+                entry.insert(unique_spans.len());
                 unique_spans.push(key);
             }
         }
@@ -539,6 +539,6 @@ mod tests {
         assert_eq!(resolved_files[0].1[0].resolved.short_name, "t");
         assert_eq!(resolved_files[1].1[0].resolved.short_name, "u");
 
-        let _ = fs::remove_dir_all(&dir);
+        crate::test_support::remove_dir_recursive(&dir);
     }
 }

@@ -1,7 +1,9 @@
 #![no_main]
 
 use gribx_core::bitstream::OutputSlice;
-use gribx_core::decode::{decode_submessage, decode_submessage_compact, CompactDtype, DecodeOptions};
+use gribx_core::decode::{
+    decode_submessage, decode_submessage_compact, CompactDtype, DecodeOptions,
+};
 use gribx_core::header::{extract_submessage_grid, scan_bytes};
 use gribx_core::validate::validate_grib_bytes;
 use libfuzzer_sys::fuzz_target;

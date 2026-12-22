@@ -665,7 +665,7 @@ fn write_grib_from_template_file<'py>(
 
 enum PreparedBatchKind {
     Grib2Spec {
-        spec: Grib2EncodeSpec,
+        spec: Box<Grib2EncodeSpec>,
         packing: PackingSpec,
     },
     Grib2TemplateBytes {
@@ -849,7 +849,7 @@ fn build_detached_batches<'a>(
                     PreparedBatchKind::Grib2Spec { spec, packing } => {
                         g2_jobs.push(EncodeJob::FromSpec {
                             values,
-                            spec,
+                            spec: spec.as_ref(),
                             packing: *packing,
                         });
                     }
@@ -1319,7 +1319,7 @@ impl PyGribWriter {
 
         enum OneJob {
             Grib2Spec {
-                spec: Grib2EncodeSpec,
+                spec: Box<Grib2EncodeSpec>,
                 packing: PackingSpec,
             },
             Grib2TplBytes {
@@ -1535,7 +1535,7 @@ impl PyGribWriter {
                 )?;
                 let spec = parse_grib2_encode_spec(eff_meta.as_ref(), send_vals.len(), reg)?;
                 OneJob::Grib2Spec {
-                    spec,
+                    spec: Box::new(spec),
                     packing: pack_spec,
                 }
             }
@@ -1858,7 +1858,7 @@ impl PyGribWriter {
                 )?;
                 let spec = parse_grib2_encode_spec(eff_meta.as_ref(), val_len, reg)?;
                 PreparedBatchKind::Grib2Spec {
-                    spec,
+                    spec: Box::new(spec),
                     packing: pack_spec,
                 }
             };
@@ -2110,7 +2110,7 @@ impl PyGribWriter {
                     )?;
                     let spec = parse_grib2_encode_spec(eff_meta.as_ref(), n_pts, reg)?;
                     PreparedBatchKind::Grib2Spec {
-                        spec,
+                        spec: Box::new(spec),
                         packing: pack_spec,
                     }
                 }
