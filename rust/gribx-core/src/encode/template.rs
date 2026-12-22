@@ -1721,6 +1721,28 @@ pub fn encode_from_template_with_options_and_jump_info<'a>(
     sub_index: usize,
     capture_jump_info: bool,
 ) -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
+    encode_from_template_with_full_options(
+        template,
+        values,
+        overrides,
+        packing,
+        sub_index,
+        crate::encode::packing::EncodeOptions::default(),
+        capture_jump_info,
+    )
+}
+
+/// Clone `template` with overrides, explicit [`crate::encode::packing::EncodeOptions`]
+/// (including optional `quantize_bits` pre-filtering), and optional [`crate::decode::JumpInfo`] capture.
+pub fn encode_from_template_with_full_options<'a>(
+    template: &[u8],
+    values: impl Into<InputValues<'a>>,
+    overrides: &TemplateOverrides,
+    packing: TemplatePacking,
+    sub_index: usize,
+    options: crate::encode::packing::EncodeOptions,
+    capture_jump_info: bool,
+) -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
     let values = values.into();
     let tpl = extract_template_submessage(template, sub_index)?;
 
@@ -1809,10 +1831,11 @@ pub fn encode_from_template_with_options_and_jump_info<'a>(
     out.extend_from_slice(tpl.sec3);
     out.extend_from_slice(s4_ref);
     let mut jump_info = None;
-    crate::encode::packing::append_grib2_sections_5_6_7_full_with_jump_info(
+    crate::encode::packing::append_grib2_sections_5_6_7_full_with_options(
         &mut out,
         values,
         resolved_packing,
+        options,
         grid.ni,
         grid.nj,
         grid.pl.as_deref(),

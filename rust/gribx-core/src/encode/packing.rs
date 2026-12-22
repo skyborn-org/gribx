@@ -162,6 +162,260 @@ impl Default for PackingSpec {
     }
 }
 
+/// Rounding rule applied to discarded IEEE-754 mantissa bits during pre-packing quantization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuantizeMode {
+    /// Round-to-nearest, ties to even on the retained IEEE-754 mantissa bits.
+    #[default]
+    RoundNearestEven,
+    /// Truncate (round toward zero) trailing IEEE-754 mantissa bits.
+    Truncate,
+}
+
+/// Explicit, typed configuration for pre-packing IEEE-754 mantissa quantization.
+///
+/// Strictly opt-in (`quantize_bits: None` by default), guaranteeing an exact lossless
+/// zero-copy bypass when disabled. All bit-depth bounds are exposed as typed fields
+/// with no hidden tunable constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuantizeConfig {
+    /// Number of explicit IEEE-754 mantissa bits to retain (`None` = exact lossless bypass).
+    pub quantize_bits: Option<u8>,
+    /// Rounding rule applied to discarded mantissa bits.
+    pub mode: QuantizeMode,
+    /// Minimum permitted retained mantissa bit count (default `1`).
+    pub min_mantissa_bits: u8,
+    /// Maximum permitted retained mantissa bit count for `f32` inputs (default `23`).
+    pub max_f32_mantissa_bits: u8,
+    /// Maximum permitted retained mantissa bit count for `f64` inputs (default `52`).
+    pub max_f64_mantissa_bits: u8,
+    /// Preserve constant (and constant+NaN) fields bit-for-bit without mantissa distortion.
+    pub preserve_constant_fields: bool,
+}
+
+impl Default for QuantizeConfig {
+    fn default() -> Self {
+        Self {
+            quantize_bits: None,
+            mode: QuantizeMode::RoundNearestEven,
+            min_mantissa_bits: 1,
+            max_f32_mantissa_bits: 23,
+            max_f64_mantissa_bits: 52,
+            preserve_constant_fields: true,
+        }
+    }
+}
+
+impl QuantizeConfig {
+    /// Construct a `QuantizeConfig` with `quantize_bits` and standard IEEE-754 bounds.
+    #[inline]
+    pub fn with_bits(quantize_bits: Option<u8>) -> Self {
+        Self {
+            quantize_bits,
+            ..Self::default()
+        }
+    }
+
+    /// Validate configuration bounds independently of input slice dtype.
+    pub fn validate_bounds(&self) -> Result<(), EncodeError> {
+        if self.min_mantissa_bits == 0 {
+            return Err(EncodeError::InvalidParameter {
+                msg: "min_mantissa_bits must be >= 1".to_string(),
+            });
+        }
+        if self.max_f32_mantissa_bits > 23 {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!(
+                    "max_f32_mantissa_bits={} exceeds IEEE-754 f32 mantissa width 23",
+                    self.max_f32_mantissa_bits
+                ),
+            });
+        }
+        if self.max_f64_mantissa_bits > 52 {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!(
+                    "max_f64_mantissa_bits={} exceeds IEEE-754 f64 mantissa width 52",
+                    self.max_f64_mantissa_bits
+                ),
+            });
+        }
+        if self.min_mantissa_bits > self.max_f32_mantissa_bits
+            || self.min_mantissa_bits > self.max_f64_mantissa_bits
+        {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!(
+                    "min_mantissa_bits={} exceeds max_f32_mantissa_bits={} or max_f64_mantissa_bits={}",
+                    self.min_mantissa_bits, self.max_f32_mantissa_bits, self.max_f64_mantissa_bits
+                ),
+            });
+        }
+        if let Some(bits) = self.quantize_bits {
+            if bits < self.min_mantissa_bits || bits > self.max_f64_mantissa_bits {
+                return Err(EncodeError::InvalidParameter {
+                    msg: format!(
+                        "quantize_bits={bits} out of valid range {}..={}; refusing to silently clamp",
+                        self.min_mantissa_bits, self.max_f64_mantissa_bits
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate `quantize_bits` against the concrete `InputValues` dtype without silent clamping.
+    pub fn validate_for_values(&self, values: InputValues<'_>) -> Result<Option<u8>, EncodeError> {
+        self.validate_bounds()?;
+        let Some(bits) = self.quantize_bits else {
+            return Ok(None);
+        };
+        let (max_bits, dtype_name) = match values {
+            InputValues::F32(_) => (self.max_f32_mantissa_bits, "f32"),
+            InputValues::F64(_) => (self.max_f64_mantissa_bits, "f64"),
+        };
+        if bits < self.min_mantissa_bits || bits > max_bits {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!(
+                    "quantize_bits={bits} out of valid range {}..={max_bits} for {dtype_name} input; refusing to silently clamp",
+                    self.min_mantissa_bits
+                ),
+            });
+        }
+        Ok(Some(bits))
+    }
+}
+
+/// Result of optional pre-packing mantissa quantization (zero-copy borrow on bypass).
+#[derive(Debug, Clone)]
+pub enum QuantizedValues<'a> {
+    Borrowed(InputValues<'a>),
+    OwnedF32(Vec<f32>),
+    OwnedF64(Vec<f64>),
+}
+
+impl<'a> QuantizedValues<'a> {
+    /// Borrow as [`InputValues`] for Section 5/6/7 packing.
+    #[inline]
+    pub fn as_input_values(&self) -> InputValues<'_> {
+        match self {
+            Self::Borrowed(v) => *v,
+            Self::OwnedF32(v) => InputValues::F32(v.as_slice()),
+            Self::OwnedF64(v) => InputValues::F64(v.as_slice()),
+        }
+    }
+}
+
+#[inline(always)]
+fn quantize_f32_sample(v: f32, keep_bits: u8, mode: QuantizeMode) -> f32 {
+    if !v.is_finite() || v == 0.0 || keep_bits >= 23 {
+        return v;
+    }
+    let shift = (23 - keep_bits) as u32;
+    let bits = v.to_bits();
+    let mask = !((1u32 << shift) - 1);
+    match mode {
+        QuantizeMode::Truncate => f32::from_bits(bits & mask),
+        QuantizeMode::RoundNearestEven => {
+            let half_bit = 1u32 << (shift - 1);
+            let tie_bias = (half_bit - 1) + ((bits >> shift) & 1);
+            let rounded = bits.wrapping_add(tie_bias) & mask;
+            if (rounded & 0x7f80_0000) == 0x7f80_0000 {
+                f32::from_bits(bits & mask)
+            } else {
+                f32::from_bits(rounded)
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn quantize_f64_sample(v: f64, keep_bits: u8, mode: QuantizeMode) -> f64 {
+    if !v.is_finite() || v == 0.0 || keep_bits >= 52 {
+        return v;
+    }
+    let shift = (52 - keep_bits) as u32;
+    let bits = v.to_bits();
+    let mask = !((1u64 << shift) - 1);
+    match mode {
+        QuantizeMode::Truncate => f64::from_bits(bits & mask),
+        QuantizeMode::RoundNearestEven => {
+            let half_bit = 1u64 << (shift - 1);
+            let tie_bias = (half_bit - 1) + ((bits >> shift) & 1);
+            let rounded = bits.wrapping_add(tie_bias) & mask;
+            if (rounded & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000 {
+                f64::from_bits(bits & mask)
+            } else {
+                f64::from_bits(rounded)
+            }
+        }
+    }
+}
+
+fn slice_is_constant_or_all_nan<T: InputFloat + PartialEq>(slice: &[T]) -> bool {
+    let mut first: Option<T> = None;
+    for &v in slice {
+        if v.is_nan_val() {
+            continue;
+        }
+        if !v.is_finite_val() {
+            return false;
+        }
+        match first {
+            None => first = Some(v),
+            Some(ref f) if v != *f => return false,
+            Some(_) => {}
+        }
+    }
+    true
+}
+
+/// Apply pre-packing IEEE-754 mantissa quantization according to `config`.
+///
+/// When `config.quantize_bits` is `None`, returns [`QuantizedValues::Borrowed`] with zero copy
+/// and zero precision loss. NaNs, ±Inf, and (when `preserve_constant_fields` is enabled)
+/// constant fields are preserved without distortion.
+pub fn quantize_mantissa_values<'a>(
+    values: InputValues<'a>,
+    config: QuantizeConfig,
+) -> Result<QuantizedValues<'a>, EncodeError> {
+    let Some(keep_bits) = config.validate_for_values(values)? else {
+        return Ok(QuantizedValues::Borrowed(values));
+    };
+
+    match values {
+        InputValues::F32(s) => {
+            if (config.preserve_constant_fields && slice_is_constant_or_all_nan(s))
+                || keep_bits >= 23
+            {
+                return Ok(QuantizedValues::Borrowed(values));
+            }
+            let out = s
+                .iter()
+                .map(|&v| quantize_f32_sample(v, keep_bits, config.mode))
+                .collect();
+            Ok(QuantizedValues::OwnedF32(out))
+        }
+        InputValues::F64(s) => {
+            if (config.preserve_constant_fields && slice_is_constant_or_all_nan(s))
+                || keep_bits >= 52
+            {
+                return Ok(QuantizedValues::Borrowed(values));
+            }
+            let out = s
+                .iter()
+                .map(|&v| quantize_f64_sample(v, keep_bits, config.mode))
+                .collect();
+            Ok(QuantizedValues::OwnedF64(out))
+        }
+    }
+}
+
+/// Encoding pre-processing options for GRIB2 data sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EncodeOptions {
+    /// Optional pre-packing IEEE-754 mantissa quantization filter.
+    pub quantize: QuantizeConfig,
+}
+
 /// Encode a 1-byte WMO sign-magnitude signed integer (`-126..=127`; `0xff` is reserved for missing).
 #[inline]
 pub fn encode_signed1(val: i64) -> Result<u8, EncodeError> {
@@ -817,6 +1071,53 @@ fn infer_triangular_truncation(n_vals: usize) -> Result<(u32, u32, u32), EncodeE
     }
     let ju = j as u32;
     Ok((ju, ju, ju))
+}
+
+/// Encode GRIB2 Sections 5, 6, and 7 directly into `out` with explicit [`EncodeOptions`].
+///
+/// When `options.quantize.quantize_bits` is `None`, delegates directly with zero allocation
+/// and zero behavioral difference.
+pub fn append_grib2_sections_5_6_7_with_options<'a>(
+    out: &mut Vec<u8>,
+    values: impl Into<InputValues<'a>>,
+    packing: PackingSpec,
+    options: EncodeOptions,
+    ni: Option<u32>,
+    nj: Option<u32>,
+) -> Result<(), EncodeError> {
+    append_grib2_sections_5_6_7_full_with_options(
+        out, values, packing, options, ni, nj, None, false, None, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_grib2_sections_5_6_7_full_with_options<'a>(
+    out: &mut Vec<u8>,
+    values: impl Into<InputValues<'a>>,
+    packing: PackingSpec,
+    options: EncodeOptions,
+    ni: Option<u32>,
+    nj: Option<u32>,
+    pl: Option<&[u32]>,
+    j_points_are_consecutive: bool,
+    spectral_trunc: Option<(u32, u32, u32)>,
+    bifourier_trunc: Option<(u32, u32, u8)>,
+    jump_out: Option<&mut Option<crate::decode::JumpInfo>>,
+) -> Result<(), EncodeError> {
+    let raw_values = values.into();
+    let quantized = quantize_mantissa_values(raw_values, options.quantize)?;
+    append_grib2_sections_5_6_7_full_with_jump_info(
+        out,
+        quantized.as_input_values(),
+        packing,
+        ni,
+        nj,
+        pl,
+        j_points_are_consecutive,
+        spectral_trunc,
+        bifourier_trunc,
+        jump_out,
+    )
 }
 
 /// Encode GRIB2 Sections 5, 6, and 7 directly into `out`.
@@ -2930,6 +3231,77 @@ sys.stdout.buffer.write(struct.pack(f'<{len(vals)}d', *vals))
                         (a - b).abs() <= tol,
                         "bpv={bpv} D={dec_scale} idx={i} got={a} expected={b} tol={tol}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quantize_mantissa_bypass_bounds_constant_and_error_contract() {
+        let vals_f64: Vec<f64> = (0..64)
+            .map(|i| {
+                if i == 17 || i == 43 {
+                    f64::NAN
+                } else {
+                    270.0 + 15.0 * ((i as f64) * 0.13).sin()
+                }
+            })
+            .collect();
+        let vals_f32: Vec<f32> = vals_f64.iter().map(|&v| v as f32).collect();
+
+        // 1. None -> zero-copy borrow bypass
+        let bypass =
+            quantize_mantissa_values(InputValues::F64(&vals_f64), QuantizeConfig::with_bits(None))
+                .unwrap();
+        assert!(matches!(bypass, QuantizedValues::Borrowed(_)));
+
+        // 2. Out-of-range bit depths must error (never silently clamp)
+        assert!(quantize_mantissa_values(
+            InputValues::F32(&vals_f32),
+            QuantizeConfig::with_bits(Some(0)),
+        )
+        .is_err());
+        assert!(quantize_mantissa_values(
+            InputValues::F32(&vals_f32),
+            QuantizeConfig::with_bits(Some(24)),
+        )
+        .is_err());
+        assert!(quantize_mantissa_values(
+            InputValues::F64(&vals_f64),
+            QuantizeConfig::with_bits(Some(53)),
+        )
+        .is_err());
+
+        // 3. Constant fields (with NaN) are preserved bit-for-bit
+        let const_vals = vec![288.123456_f64, 288.123456_f64, f64::NAN, 288.123456_f64];
+        let q_const = quantize_mantissa_values(
+            InputValues::F64(&const_vals),
+            QuantizeConfig::with_bits(Some(8)),
+        )
+        .unwrap();
+        assert!(matches!(q_const, QuantizedValues::Borrowed(_)));
+
+        // 4. Bounded error tolerance & NaN preservation
+        for mode in [QuantizeMode::RoundNearestEven, QuantizeMode::Truncate] {
+            let cfg = QuantizeConfig {
+                quantize_bits: Some(10),
+                mode,
+                ..QuantizeConfig::default()
+            };
+            let qv = quantize_mantissa_values(InputValues::F64(&vals_f64), cfg).unwrap();
+            let InputValues::F64(q_slice) = qv.as_input_values() else {
+                panic!("expected f64 quantized slice");
+            };
+            let rel_bound = if mode == QuantizeMode::RoundNearestEven {
+                2.0_f64.powi(-10)
+            } else {
+                2.0_f64.powi(-9)
+            };
+            for (&orig, &q) in vals_f64.iter().zip(q_slice.iter()) {
+                if orig.is_nan() {
+                    assert!(q.is_nan());
+                } else {
+                    assert!((q - orig).abs() <= orig.abs() * rel_bound + 1e-12);
                 }
             }
         }
