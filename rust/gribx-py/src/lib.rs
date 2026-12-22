@@ -571,6 +571,18 @@ fn populate_resolved_dict<'a, 'py>(
         &m.dataset_for_local,
         &mut cache,
     )?;
+    if let Some(v) = m.discipline {
+        d.set_item(intern!(py, "discipline"), v)?;
+    }
+    if let Some(v) = m.parameter_category {
+        d.set_item(intern!(py, "parameterCategory"), v)?;
+    }
+    if let Some(v) = m.parameter_number {
+        d.set_item(intern!(py, "parameterNumber"), v)?;
+    }
+    if let Some(v) = m.indicator_of_parameter {
+        d.set_item(intern!(py, "indicatorOfParameter"), v)?;
+    }
     Ok(())
 }
 
@@ -863,6 +875,25 @@ fn diff_submessage_meta_dict<'a, 'py>(
             &mut cache,
         )?;
     }
+    sync_opt_val(&d, intern!(py, "discipline"), m.discipline, pm.discipline)?;
+    sync_opt_val(
+        &d,
+        intern!(py, "parameterCategory"),
+        m.parameter_category,
+        pm.parameter_category,
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "parameterNumber"),
+        m.parameter_number,
+        pm.parameter_number,
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "indicatorOfParameter"),
+        m.indicator_of_parameter,
+        pm.indicator_of_parameter,
+    )?;
 
     sync_opt_val(
         &d,
@@ -966,6 +997,12 @@ fn diff_submessage_meta_dict<'a, 'py>(
         intern!(py, "dataRepresentationTemplateNumber"),
         meta.drt_number,
         prev.drt_number,
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "precision"),
+        meta.ieee_precision,
+        prev.ieee_precision,
     )?;
     if meta.missing_value.to_bits() != prev.missing_value.to_bits() {
         d.set_item(intern!(py, "missingValue"), meta.missing_value)?;
@@ -1114,6 +1151,9 @@ fn submessage_meta_to_pydict<'a, 'py>(
     d.set_item(intern!(py, "bitsPerValue"), meta.bits_per_value)?;
     if let Some(drt) = meta.drt_number {
         d.set_item(intern!(py, "dataRepresentationTemplateNumber"), drt)?;
+    }
+    if let Some(p) = meta.ieee_precision {
+        d.set_item(intern!(py, "precision"), p)?;
     }
     d.set_item(intern!(py, "numberOfPoints"), g.number_of_points)?;
     d.set_item(intern!(py, "missingValue"), meta.missing_value)?;
@@ -1759,6 +1799,10 @@ enum NativeKey {
     CentreDescription,
     SubCentre,
     ParamId,
+    Discipline,
+    ParameterCategory,
+    ParameterNumber,
+    IndicatorOfParameter,
     ShortName,
     Param,
     Name,
@@ -1783,6 +1827,7 @@ enum NativeKey {
     PackingType,
     BitsPerValue,
     DataRepresentationTemplateNumber,
+    Precision,
     NumberOfPoints,
     MissingValue,
     BitmapPresent,
@@ -1984,6 +2029,10 @@ fn compile_key_spec(item: &str) -> Option<KeySpec> {
         "centreDescription" => (NativeKey::CentreDescription, false, false),
         "subCentre" => (NativeKey::SubCentre, false, false),
         "paramId" => (NativeKey::ParamId, false, false),
+        "discipline" => (NativeKey::Discipline, false, false),
+        "parameterCategory" => (NativeKey::ParameterCategory, false, false),
+        "parameterNumber" => (NativeKey::ParameterNumber, false, false),
+        "indicatorOfParameter" => (NativeKey::IndicatorOfParameter, false, false),
         "shortName" => (NativeKey::ShortName, false, false),
         "param" => (NativeKey::Param, false, false),
         "name" => (NativeKey::Name, false, false),
@@ -2010,6 +2059,7 @@ fn compile_key_spec(item: &str) -> Option<KeySpec> {
         "dataRepresentationTemplateNumber" => {
             (NativeKey::DataRepresentationTemplateNumber, false, false)
         }
+        "precision" => (NativeKey::Precision, false, false),
         "numberOfPoints" => (NativeKey::NumberOfPoints, false, false),
         "missingValue" => (NativeKey::MissingValue, true, false),
         "bitmapPresent" => (NativeKey::BitmapPresent, false, false),
@@ -2455,6 +2505,10 @@ fn eval_key<'a>(
         NativeKey::CentreDescription => apply_cast_str(&m.centre_description, spec.cast),
         NativeKey::SubCentre => apply_cast_int(m.sub_centre, spec.cast),
         NativeKey::ParamId => apply_cast_int(m.param_id, spec.cast),
+        NativeKey::Discipline => apply_cast_opt_int(m.discipline, spec.cast),
+        NativeKey::ParameterCategory => apply_cast_opt_int(m.parameter_category, spec.cast),
+        NativeKey::ParameterNumber => apply_cast_opt_int(m.parameter_number, spec.cast),
+        NativeKey::IndicatorOfParameter => apply_cast_opt_int(m.indicator_of_parameter, spec.cast),
         NativeKey::ShortName | NativeKey::Param => apply_cast_str(&m.short_name, spec.cast),
         NativeKey::Name => apply_cast_str(&m.name, spec.cast),
         NativeKey::Units => apply_cast_str(&m.units, spec.cast),
@@ -2482,6 +2536,7 @@ fn eval_key<'a>(
         NativeKey::DataRepresentationTemplateNumber => {
             apply_cast_opt_int(meta.drt_number.map(i64::from), spec.cast)
         }
+        NativeKey::Precision => apply_cast_opt_int(meta.ieee_precision.map(i64::from), spec.cast),
         NativeKey::NumberOfPoints => {
             apply_cast_int(i64::try_from(g.number_of_points).unwrap_or(0), spec.cast)
         }
@@ -4675,6 +4730,21 @@ impl GribIndex {
             )));
         }
         Ok(self.metas[index].sub_index)
+    }
+
+    fn needs_float64(&self, indices: Vec<usize>) -> PyResult<bool> {
+        for idx in indices {
+            let meta = self.metas.get(idx).ok_or_else(|| {
+                PyIndexError::new_err(format!(
+                    "submessage index {idx} out of range (len={})",
+                    self.metas.len()
+                ))
+            })?;
+            if meta.needs_float64() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     #[pyo3(signature = (index_keys, filter_by_keys=None))]

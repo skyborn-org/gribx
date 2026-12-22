@@ -275,6 +275,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "GribxBackendEntrypoint": (".xarray_plugin", "GribxBackendEntrypoint"),
     "open_dataset": (".xarray_plugin", "open_dataset"),
     "open_datasets": (".xarray_plugin", "open_datasets"),
+    "open_datatree": (".xarray_plugin", "open_datatree"),
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
@@ -375,6 +376,7 @@ if TYPE_CHECKING:
         GribxBackendEntrypoint as GribxBackendEntrypoint,
         open_dataset as open_dataset,
         open_datasets as open_datasets,
+        open_datatree as open_datatree,
     )
 
 
@@ -454,6 +456,7 @@ __all__ = [
     "nearest_points",
     "open_dataset",
     "open_datasets",
+    "open_datatree",
     "open_fieldlist",
     "open_fieldset",
     "open_file",

@@ -37,9 +37,122 @@ _MARKER = object()
 DEFAULT_EPOCH = datetime.datetime(1970, 1, 1)
 DEFAULT_VALUES_DTYPE = np.dtype("float32")
 MISSING_VALUE_INDICATOR = float(np.finfo(np.float32).max)
+VALID_MISSING_VALUE_ATTRS: tuple[str, ...] = ("cfgrib", "nan", "grib")
 _DATE_TIME_CACHE: dict[tuple[int, int], int] = {}
 _GET0 = itemgetter(0)
 _COL_GETTERS: dict[int, Any] = {}
+
+
+def _validate_missing_value_attr(missing_value_attr: str) -> str:
+    if missing_value_attr not in VALID_MISSING_VALUE_ATTRS:
+        raise ValueError(
+            f"unsupported missing_value_attr {missing_value_attr!r}, expected one of {VALID_MISSING_VALUE_ATTRS!r}"
+        )
+    return missing_value_attr
+
+
+def _is_auto_values_dtype(values_dtype: Any) -> bool:
+    return isinstance(values_dtype, str) and values_dtype.strip().lower() == "auto"
+
+
+def resolve_values_dtype(
+    values_dtype: Any,
+    index: GribFieldIndex | None = None,
+) -> np.dtype[Any]:
+    """Resolve ``values_dtype`` (``float32``, ``float64``, or ``'auto'``) for ``index``."""
+    if _is_auto_values_dtype(values_dtype):
+        if index is not None:
+            msg_ids = [mid for _, mids in index.iter_index() for mid in mids]
+            if msg_ids:
+                probe_fn = getattr(index.grib_index, "needs_float64", None)
+                if callable(probe_fn):
+                    if probe_fn(msg_ids):
+                        return np.dtype("float64")
+                    return DEFAULT_VALUES_DTYPE
+                for mid in msg_ids:
+                    meta = index.meta_for(mid)
+                    bpv = int(meta.get("bitsPerValue") or 0)
+                    prec = int(meta.get("precision") or 0)
+                    if bpv > 24 or (meta.get("packingType") == "grid_ieee" and prec >= 2):
+                        return np.dtype("float64")
+        return DEFAULT_VALUES_DTYPE
+    np_dtype = np.dtype(values_dtype)
+    if np_dtype not in (np.dtype("float32"), np.dtype("float64")):
+        raise ValueError(
+            f"unsupported values_dtype {values_dtype!r}, expected float32, float64, or 'auto'"
+        )
+    return np_dtype
+
+
+def _unknown_param_identity(meta: Mapping[str, Any], param_id: Any) -> tuple[tuple[Any, ...], str]:
+    disc = meta.get("discipline")
+    cat = meta.get("parameterCategory")
+    num = meta.get("parameterNumber")
+    if disc is not None and cat is not None and num is not None:
+        d, c, n = int(disc), int(cat), int(num)
+        return ("g2", d, c, n), f"unknown_d{d}_c{c}_n{n}"
+    iop = meta.get("indicatorOfParameter")
+    if iop is not None:
+        t2_raw = meta.get("table2Version")
+        t2 = int(t2_raw) if t2_raw is not None else 0
+        p = int(iop)
+        return ("g1", t2, p), f"unknown_t{t2}_p{p}"
+    pid_key: int | str = int(param_id) if isinstance(param_id, (int, np.integer)) else str(param_id)
+    return ("pid", pid_key), f"unknown_p{pid_key}"
+
+
+def _partition_variable_groups(
+    index: GribFieldIndex,
+    *,
+    disambiguate_unknown: bool = False,
+) -> list[tuple[Any, GribFieldIndex, str | None]]:
+    """Partition ``index`` by ``paramId``, optionally splitting colliding unmapped parameters."""
+    raw_groups = index.partition_by("paramId")
+    if not disambiguate_unknown:
+        return [(param_id, var_index, None) for param_id, var_index in raw_groups]
+
+    out: list[tuple[Any, GribFieldIndex, str | None]] = []
+    for param_id, var_index in raw_groups:
+        first = var_index.first()
+        short = first.get("shortName")
+        cf_var = first.get("cfVarName")
+        needs_split = (
+            param_id == 0
+            or short in ("unknown", "undef", None)
+            or cf_var in ("unknown", "undef", None)
+        )
+        if not needs_split:
+            out.append((param_id, var_index, None))
+            continue
+
+        grouped_rows: dict[tuple[Any, ...], tuple[str, dict[tuple[Any, ...], list[int]]]] = {}
+        for row_key, msg_ids in var_index.field_ids_index:
+            for mid in msg_ids:
+                ident, fallback_name = _unknown_param_identity(var_index.meta_for(mid), param_id)
+                entry = grouped_rows.get(ident)
+                if entry is None:
+                    grouped_rows[ident] = (fallback_name, {row_key: [mid]})
+                else:
+                    entry[1].setdefault(row_key, []).append(mid)
+
+        if len(grouped_rows) <= 1:
+            only_name = next(iter(grouped_rows.values()))[0] if grouped_rows else None
+            out.append((param_id, var_index, only_name))
+            continue
+
+        for _, (fallback_name, row_dict) in grouped_rows.items():
+            sub = GribFieldIndex(
+                grib_index=var_index.grib_index,
+                metas=var_index.metas,
+                source_path=var_index.source_path,
+                index_keys=var_index.index_keys,
+                field_ids_index=list(row_dict.items()),
+                filter_by_keys=dict(var_index.filter_by_keys),
+                source_spec=var_index._source_spec,
+                _key_to_col=var_index._key_to_col,
+            )
+            out.append((param_id, sub, fallback_name))
+    return out
 
 
 def _col_getter(col: int) -> Any:
@@ -2469,15 +2582,23 @@ def read_data_var_attrs(
     required_keys: Iterable[str] = (),
     errors: str = "ignore",
     log: logging.Logger = LOG,
+    missing_value_attr: str = "cfgrib",
 ) -> dict[str, Any]:
     """Read variable-level ``GRIB_*`` attributes from the first submessage."""
+    attr_mode = _validate_missing_value_attr(missing_value_attr)
     required_set = set(required_keys)
     attributes: dict[str, Any] = {}
     for key in extra_keys:
         if key == "missingValue":
-            # cfgrib overrides ecCodes' missingValue (9999.0) with float32 max on DataArray attrs
-            # while low-level GribIndex metadata keeps 9999.0 for ecCodes parity.
-            attributes["GRIB_missingValue"] = MISSING_VALUE_INDICATOR
+            if attr_mode == "cfgrib":
+                # cfgrib overrides ecCodes' missingValue (9999.0) with float32 max on DataArray attrs
+                # while low-level GribIndex metadata keeps 9999.0 for ecCodes parity.
+                attributes["GRIB_missingValue"] = MISSING_VALUE_INDICATOR
+            elif attr_mode == "nan":
+                attributes["GRIB_missingValue"] = float("nan")
+            else:
+                raw_mv = first.get("missingValue")
+                attributes["GRIB_missingValue"] = 9999.0 if raw_mv is None else float(raw_mv)
             continue
         try:
             value = first[key]
@@ -2546,8 +2667,10 @@ def build_variable_components(
     cache_geo_coords: bool = True,
     values_dtype: Any = DEFAULT_VALUES_DTYPE,
     fallback: str = "none",
+    missing_value_attr: str = "cfgrib",
 ) -> tuple[dict[str, int], Variable, dict[str, Variable]]:
     """Build hypercube dimensions, lazy data Variable, and coordinate Variables for one paramId."""
+    effective_dtype = resolve_values_dtype(values_dtype, index)
     fbk = filter_by_keys or {}
     extra_coords_map = extra_coords or {}
     coords_as_attrs = coords_as_attributes or {}
@@ -2575,6 +2698,7 @@ def build_variable_components(
         required_keys=read_keys_tuple,
         errors=errors,
         log=log,
+        missing_value_attr=missing_value_attr,
     )
     data_var_attrs.update(extra_attrs)
 
@@ -2740,7 +2864,7 @@ def build_variable_components(
         shape=shape,
         field_id_index=offsets,
         geo_ndim=len(geo_dims),
-        dtype=values_dtype,
+        dtype=effective_dtype,
         fallback=fallback,
         source_spec=index._source_spec,
     )
@@ -2822,8 +2946,15 @@ def build_dataset_components(
     cache_geo_coords: bool = True,
     values_dtype: Any = DEFAULT_VALUES_DTYPE,
     fallback: str = "none",
+    disambiguate_unknown: bool = False,
+    missing_value_attr: str = "cfgrib",
 ) -> tuple[dict[str, int], dict[str, Variable], dict[str, Any], dict[str, Any]]:
     """Build full hypercube components across all ``paramId`` values in ``index``."""
+    _validate_missing_value_attr(missing_value_attr)
+    if _is_auto_values_dtype(values_dtype):
+        pass
+    else:
+        resolve_values_dtype(values_dtype)
     dimensions: dict[str, int] = {}
     variables: dict[str, Variable] = {}
     filter_by_keys = index.filter_by_keys
@@ -2836,7 +2967,9 @@ def build_dataset_components(
             ALL_REF_TIME_KEYS,
         )
 
-    for param_id, var_index in index.partition_by("paramId"):
+    for param_id, var_index, disambig_name in _partition_variable_groups(
+        index, disambiguate_unknown=disambiguate_unknown
+    ):
         try:
             dims, data_var, coord_vars = build_variable_components(
                 var_index,
@@ -2852,6 +2985,7 @@ def build_dataset_components(
                 cache_geo_coords=cache_geo_coords,
                 values_dtype=values_dtype,
                 fallback=fallback,
+                missing_value_attr=missing_value_attr,
             )
         except DatasetBuildError as ex:
             key = ex.args[1]
@@ -2878,6 +3012,16 @@ def build_dataset_components(
         var_name = data_var.attributes.get("GRIB_cfVarName", "unknown")
         if "parameter" in encode_cf and var_name not in ("undef", "unknown"):
             short_name = var_name
+        elif disambiguate_unknown and disambig_name and short_name in ("unknown", "undef"):
+            short_name = disambig_name
+        if disambiguate_unknown and short_name in variables:
+            base_candidate = f"{short_name}_p{param_id}"
+            candidate = base_candidate
+            suffix_idx = 2
+            while candidate in variables:
+                candidate = f"{base_candidate}_{suffix_idx}"
+                suffix_idx += 1
+            short_name = candidate
         try:
             dict_merge(variables, coord_vars)
             dict_merge(variables, {short_name: data_var})
