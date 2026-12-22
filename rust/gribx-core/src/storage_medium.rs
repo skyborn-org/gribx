@@ -408,6 +408,7 @@ pub fn classify_linux_fs_type(f_type: u64) -> FilesystemKind {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[inline]
 fn is_linux_memory_fs_magic(f_type: u64) -> bool {
     matches!(f_type & 0xFFFF_FFFF, LINUX_TMPFS_MAGIC | LINUX_RAMFS_MAGIC)
