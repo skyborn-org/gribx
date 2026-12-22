@@ -446,7 +446,7 @@ finally:
 
 def test_dask_distributed_client_open_dataset_and_mfdataset(tmp_path: Path) -> None:
     pytest.importorskip("dask")
-    pytest.importorskip("dask.distributed")
+    pytest.importorskip("distributed")
 
     ni, nj = 48, 25
     combined_path, files = _write_regular_ll_files(

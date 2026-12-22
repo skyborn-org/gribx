@@ -750,38 +750,15 @@ fn infer_2d_dims(grid: &GridInfo, n_values: usize) -> Option<(usize, usize)> {
     None
 }
 
-fn message_needs_float64(file: &GribFile, file_idx: usize, meta: &SubmessageMeta) -> bool {
-    if meta.bits_per_value > 24 {
-        return true;
-    }
-    if meta.packing_type == "grid_ieee" || meta.packing_type == "spectral_ieee" {
-        let sub = &file.submessages()[file_idx];
-        if sub.edition == 2 {
-            if let Some(sec5_span) = sub.sections[5] {
-                let sec5 = sec5_span.slice(file.submessage_bytes(file_idx));
-                if sec5.len() > 11 && sec5[11] >= 2 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 fn resolve_dlpack_dtype(
     dtype: Option<&str>,
-    file: &GribFile,
     metas: &[SubmessageMeta],
-    orig_indices: Option<&[usize]>,
     indices: &[usize],
 ) -> PyResult<CompactDtype> {
     match dtype {
         Some(raw) if !raw.eq_ignore_ascii_case("auto") => parse_compact_dtype(raw),
         _ => {
-            let needs_f64 = indices.iter().any(|&idx| {
-                let fi = orig_indices.map_or(idx, |m| m[idx]);
-                message_needs_float64(file, fi, &metas[idx])
-            });
+            let needs_f64 = indices.iter().any(|&idx| metas[idx].needs_float64());
             Ok(if needs_f64 {
                 CompactDtype::F64
             } else {
@@ -1078,8 +1055,7 @@ pub(crate) fn decode_index_dlpack<'py>(
     };
     let (storage, shape) = match sel {
         MsgSelection::One(idx) => {
-            let c_dtype =
-                resolve_dlpack_dtype(dtype, file, metas, orig_indices.map(|a| a.as_ref()), &[idx])?;
+            let c_dtype = resolve_dlpack_dtype(dtype, metas, &[idx])?;
             decode_single_storage(
                 py,
                 file,
@@ -1092,13 +1068,7 @@ pub(crate) fn decode_index_dlpack<'py>(
             )?
         }
         MsgSelection::Batch(indices) => {
-            let c_dtype = resolve_dlpack_dtype(
-                dtype,
-                file,
-                metas,
-                orig_indices.map(|a| a.as_ref()),
-                &indices,
-            )?;
+            let c_dtype = resolve_dlpack_dtype(dtype, metas, &indices)?;
             decode_batch_storage(
                 py,
                 file,

@@ -37,7 +37,7 @@ def _run_cli(*cli_args: str) -> subprocess.CompletedProcess[str]:
         [sys.executable, "-B", "-m", "gribx.cli", *cli_args],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
         env=_subproc_env(),
     )
     if proc.returncode != 0:

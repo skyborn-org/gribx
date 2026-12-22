@@ -1570,13 +1570,24 @@ def _resolve_regional_ranges(
     raise ValueError(f"sub-message regional slicing is not supported for grid kind {kind!r}")
 
 
+def _msg_int_meta(meta: Mapping[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        raw = meta.get(key)
+        if raw is not None and raw != "undef":
+            return int(raw)
+    return None
+
+
 def _msg_number(meta: Mapping[str, Any]) -> int | None:
-    raw = meta.get("number")
-    if raw is None:
-        raw = meta.get("perturbationNumber")
-    if raw is None or raw == "undef":
-        return None
-    return int(raw)
+    return _msg_int_meta(meta, "number", "perturbationNumber")
+
+
+def _msg_direction(meta: Mapping[str, Any]) -> int | None:
+    return _msg_int_meta(meta, "directionNumber", "waveDirectionNumber")
+
+
+def _msg_frequency(meta: Mapping[str, Any]) -> int | None:
+    return _msg_int_meta(meta, "frequencyNumber", "waveFrequencyNumber")
 
 
 def _build_dataset_from_sliced_messages(
@@ -5557,6 +5568,12 @@ def _build_manifest_from_local_files(
     all_numbers = sorted(
         {num for rec in records if (num := _msg_number(rec["meta"])) is not None}
     )
+    all_directions = sorted(
+        {dn for rec in records if (dn := _msg_direction(rec["meta"])) is not None}
+    )
+    all_frequencies = sorted(
+        {fn for rec in records if (fn := _msg_frequency(rec["meta"])) is not None}
+    )
     all_times = sorted({hypercube.from_grib_date_time(rec["meta"]) for rec in records})
     all_steps = sorted({hypercube.from_grib_step(rec["meta"]) for rec in records})
 
@@ -5582,6 +5599,8 @@ def _build_manifest_from_local_files(
         all_levels_by_tol[tol] = sorted(lvl_set, reverse=descending)
 
     number_map = {n: i for i, n in enumerate(all_numbers)}
+    direction_map = {d: i for i, d in enumerate(all_directions)}
+    frequency_map = {f: i for i, f in enumerate(all_frequencies)}
     time_map = {t: i for i, t in enumerate(all_times)}
     step_map = {s: i for i, s in enumerate(all_steps)}
     level_maps = {tol: {lv: i for i, lv in enumerate(lvs)} for tol, lvs in all_levels_by_tol.items()}
@@ -5749,10 +5768,34 @@ def _build_manifest_from_local_files(
             fill_val="NaN",
         )
 
+    for cname, cvals in (("directionNumber", all_directions), ("frequencyNumber", all_frequencies)):
+        if cvals:
+            _add_inline_coord(
+                cname,
+                cvals if len(cvals) > 1 else cvals[0],
+                dtype_code="<i8",
+                v3_dtype="int64",
+                dims=(cname,) if len(cvals) > 1 else (),
+                attrs=hypercube.COORD_ATTRS.get(
+                    cname,
+                    {
+                        "long_name": f"original GRIB coordinate for key: {cname}({cname})",
+                        "units": "1",
+                    },
+                ),
+                fill_val=0,
+            )
+
     for vname, recs in by_var.items():
         tol = var_tol[vname]
         levels = all_levels_by_tol[tol]
         var_has_number = len(all_numbers) > 1 and any(_msg_number(r["meta"]) is not None for r in recs)
+        var_has_dir = len(all_directions) > 1 and any(
+            _msg_direction(r["meta"]) is not None for r in recs
+        )
+        var_has_freq = len(all_frequencies) > 1 and any(
+            _msg_frequency(r["meta"]) is not None for r in recs
+        )
 
         lead_dims: list[str] = []
         lead_shape: list[int] = []
@@ -5768,6 +5811,12 @@ def _build_manifest_from_local_files(
         if len(levels) > 1:
             lead_dims.append(tol)
             lead_shape.append(len(levels))
+        if var_has_dir:
+            lead_dims.append("directionNumber")
+            lead_shape.append(len(all_directions))
+        if var_has_freq:
+            lead_dims.append("frequencyNumber")
+            lead_shape.append(len(all_frequencies))
 
         geo_dims = recs[0]["geo_dims"]
         geo_shape = recs[0]["geo_shape"]
@@ -5790,6 +5839,12 @@ def _build_manifest_from_local_files(
                 lead_idx_parts.append(step_map[hypercube.from_grib_step(m)])
             if len(levels) > 1:
                 lead_idx_parts.append(lv_map[float(m.get("level", 0.0))])
+            if var_has_dir:
+                dn = _msg_direction(m)
+                lead_idx_parts.append(direction_map[dn] if dn is not None else 0)
+            if var_has_freq:
+                fn = _msg_frequency(m)
+                lead_idx_parts.append(frequency_map[fn] if fn is not None else 0)
             lead_idx = tuple(lead_idx_parts)
 
             if lead_idx in by_lead:
@@ -5878,6 +5933,16 @@ def _build_manifest_from_local_files(
             "step",
             "valid_time",
             tol,
+            *(
+                ("directionNumber",)
+                if all_directions and any(_msg_direction(r["meta"]) is not None for r in recs)
+                else ()
+            ),
+            *(
+                ("frequencyNumber",)
+                if all_frequencies and any(_msg_frequency(r["meta"]) is not None for r in recs)
+                else ()
+            ),
             *(("latitude", "longitude") if "latitude" in arrays_v3 else ()),
         ]
         attrs["coordinates"] = " ".join(coord_keys)

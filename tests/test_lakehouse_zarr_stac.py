@@ -683,3 +683,68 @@ def test_catalog_stac_antimeridian_prime_meridian_global_and_empty(tmp_path: Pat
         partial_col = partial_cat.to_stac_collection()
         assert partial_col["summaries"]["grib:message_count"] == 1
         assert partial_col["summaries"]["grib:spatial_extent_inferred"] is False
+
+
+def test_to_zarr_manifest_store_wave_spectra_multi_bin(tmp_path: Path) -> None:
+    wp = tmp_path / "wave_multi.grib2"
+    expected: dict[tuple[int, int], np.ndarray] = {}
+    with gribx.GribWriter(wp, pdt=99, bits_per_value=24) as w:
+        for dn in (1, 2):
+            for fn in (1, 2):
+                arr = np.full((3, 4), float(dn * 10 + fn), dtype=np.float64)
+                expected[(dn, fn)] = arr
+                w.write(
+                    arr,
+                    discipline=10,
+                    parameterCategory=0,
+                    parameterNumber=3,
+                    dataDate=20260315,
+                    dataTime=600,
+                    startStep=0,
+                    gridType="regular_ll",
+                    Ni=4,
+                    Nj=3,
+                    latitudeOfFirstGridPointInDegrees=2.0,
+                    longitudeOfFirstGridPointInDegrees=0.0,
+                    latitudeOfLastGridPointInDegrees=0.0,
+                    longitudeOfLastGridPointInDegrees=3.0,
+                    iDirectionIncrementInDegrees=1.0,
+                    jDirectionIncrementInDegrees=1.0,
+                    waveDirectionNumber=dn,
+                    waveFrequencyNumber=fn,
+                    waveDirections=[0.0, 90.0],
+                    waveFrequencies=[0.1, 0.2],
+                )
+
+    store = gribx.to_zarr_manifest_store(wp)
+    vname = next(k for k in store.arrays if k not in ("latitude", "longitude", "time", "step", "valid_time", "surface", "unknown", "directionNumber", "frequencyNumber"))
+    vmeta = store.arrays[vname]
+    assert vmeta["dimension_names"] == ["directionNumber", "frequencyNumber", "latitude", "longitude"]
+    assert vmeta["shape"] == [2, 2, 3, 4]
+    assert vmeta["chunk_grid"]["configuration"]["chunk_shape"] == [1, 1, 3, 4]
+
+    for di, dn in enumerate((1, 2)):
+        for fi, fn in enumerate((1, 2)):
+            chunk = store.decode_chunk(vname, f"{di}.{fi}.0.0")
+            assert chunk.shape == (1, 1, 3, 4)
+            np.testing.assert_allclose(chunk[0, 0], expected[(dn, fn)], rtol=1e-5, atol=1e-5)
+
+    zarr = pytest.importorskip("zarr")
+    if int(zarr.__version__.split(".", 1)[0]) >= 3:
+        pytest.importorskip("xarray")
+        ds = store.to_xarray()
+        try:
+            assert ds[vname].dims == ("directionNumber", "frequencyNumber", "latitude", "longitude")
+            assert ds[vname].shape == (2, 2, 3, 4)
+            assert list(ds.coords["directionNumber"].values) == [1, 2]
+            assert list(ds.coords["frequencyNumber"].values) == [1, 2]
+            for di, dn in enumerate((1, 2)):
+                for fi, fn in enumerate((1, 2)):
+                    np.testing.assert_allclose(
+                        ds[vname].isel(directionNumber=di, frequencyNumber=fi).values,
+                        expected[(dn, fn)],
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+        finally:
+            ds.close()

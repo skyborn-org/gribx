@@ -2753,10 +2753,10 @@ fn parse_grib2_packing(sec5: &[u8]) -> (String, u8, Option<u16>, Option<u8>) {
     } else {
         0
     };
-    let ieee_precision = if drt == 4 {
-        sec5.get(11).copied()
-    } else {
-        None
+    let ieee_precision = match drt {
+        4 => sec5.get(11).copied(),
+        50000 => sec5.get(28).copied(),
+        _ => None,
     };
     let name = match drt {
         0 => "grid_simple",

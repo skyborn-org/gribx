@@ -367,28 +367,6 @@ fn extract_template_submessage(
 }
 
 #[inline]
-fn grib2_pdt_offsets(sec4: &[u8]) -> Option<(u16, usize, usize)> {
-    if sec4.len() < 11 {
-        return None;
-    }
-    let pdt = u16_be(&sec4[7..9]);
-    let mut pos = 11usize;
-    match pdt {
-        40..=43 => pos += 2,
-        57 | 58 | 67 | 68 => pos += 4,
-        76..=79 => pos += 3,
-        44..=47 | 50 | 85 => pos += 13,
-        48 | 49 => pos += 24,
-        70..=73 => pos += 4,
-        _ => {}
-    }
-    let ft_bytes = if pdt == 44 { 9usize } else { 11usize };
-    let ft_pos = pos;
-    let surf_pos = ft_pos + ft_bytes;
-    Some((pdt, ft_pos, surf_pos))
-}
-
-#[inline]
 fn stat_proc_to_step_type(code: u8) -> Option<&'static str> {
     match code {
         0 => Some("avg"),
@@ -423,9 +401,9 @@ pub fn inspect_template_hints(
     } else {
         0
     };
-    let type_of_first_fixed_surface = grib2_pdt_offsets(tpl.sec4).and_then(|(p, _, surf_pos)| {
-        (!matches!(p, 32..=34) && surf_pos < tpl.sec4.len()).then(|| tpl.sec4[surf_pos])
-    });
+    let type_of_first_fixed_surface = crate::pdt_ext::compute_grib2_pdt_layout(tpl.sec4)
+        .ok()
+        .and_then(|layout| layout.surf_pos.and_then(|p| tpl.sec4.get(p).copied()));
     let step_type = match pdt {
         0 | 1 => Some("instant"),
         8 | 11 => {
@@ -1180,53 +1158,74 @@ fn patch_section4(
         s4[10] = num;
     }
 
-    let Some((mut pdt, ft_pos, surf_pos)) = grib2_pdt_offsets(s4) else {
-        return Err(EncodeError::InvalidTemplate {
-            msg: "GRIB2 template Section 4 missing PDT header".to_string(),
-        });
-    };
+    let layout = crate::pdt_ext::compute_grib2_pdt_layout(s4)
+        .map_err(|msg| EncodeError::InvalidTemplate { msg })?;
+    let mut pdt = u16::try_from(layout.pdt).unwrap_or(u16::MAX);
 
-    if let Some(tgp) = overrides.type_of_generating_process {
-        if ft_pos + 1 > s4.len() {
-            return Err(EncodeError::InvalidTemplate {
-                msg: format!("template Section 4.{pdt} truncated before typeOfGeneratingProcess"),
-            });
-        }
-        s4[ft_pos] = tgp;
-    }
-    if let Some(bp) = overrides.background_process {
-        if ft_pos + 2 > s4.len() {
-            return Err(EncodeError::InvalidTemplate {
-                msg: format!("template Section 4.{pdt} truncated before backgroundProcess"),
-            });
-        }
-        s4[ft_pos + 1] = bp;
-    }
-    if let Some(gpi) = overrides.generating_process_identifier {
-        if ft_pos + 3 > s4.len() {
-            return Err(EncodeError::InvalidTemplate {
+    let has_gen_proc = overrides.type_of_generating_process.is_some()
+        || overrides.background_process.is_some()
+        || overrides.generating_process_identifier.is_some();
+    let has_cutoff = overrides.hours_after_data_cutoff.is_some()
+        || overrides.minutes_after_data_cutoff.is_some();
+    if has_gen_proc || has_cutoff {
+        let ft_pos = layout.ft_pos.ok_or_else(|| EncodeError::InvalidParameter {
+            msg: format!(
+                "cannot override generating process or cutoff on template Section 4.{pdt} (no generating-process block)"
+            ),
+        })?;
+        if has_cutoff && layout.ft_bytes < 6 {
+            return Err(EncodeError::InvalidParameter {
                 msg: format!(
-                    "template Section 4.{pdt} truncated before generatingProcessIdentifier"
+                    "cannot override data cutoff on template Section 4.{pdt} (short generating-process block)"
                 ),
             });
         }
-        s4[ft_pos + 2] = gpi;
-    }
-    if let Some(hours) = overrides.hours_after_data_cutoff {
-        if ft_pos + 5 > s4.len() {
-            return Err(EncodeError::InvalidTemplate {
-                msg: format!("template Section 4.{pdt} truncated before hoursAfterDataCutoff"),
-            });
+        if let Some(tgp) = overrides.type_of_generating_process {
+            if ft_pos + 1 > s4.len() {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: format!(
+                        "template Section 4.{pdt} truncated before typeOfGeneratingProcess"
+                    ),
+                });
+            }
+            s4[ft_pos] = tgp;
         }
-        s4[ft_pos + 3..ft_pos + 5].copy_from_slice(&hours.to_be_bytes());
-    }
-    if let Some(mins) = overrides.minutes_after_data_cutoff {
-        if ft_pos + 6 > s4.len() {
-            return Err(EncodeError::InvalidTemplate {
-                msg: format!("template Section 4.{pdt} truncated before minutesAfterDataCutoff"),
-            });
+        if let Some(bp) = overrides.background_process {
+            if ft_pos + 2 > s4.len() {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: format!("template Section 4.{pdt} truncated before backgroundProcess"),
+                });
+            }
+            s4[ft_pos + 1] = bp;
         }
-        s4[ft_pos + 5] = mins;
+        if let Some(gpi) = overrides.generating_process_identifier {
+            if ft_pos + 3 > s4.len() {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: format!(
+                        "template Section 4.{pdt} truncated before generatingProcessIdentifier"
+                    ),
+                });
+            }
+            s4[ft_pos + 2] = gpi;
+        }
+        if let Some(hours) = overrides.hours_after_data_cutoff {
+            if ft_pos + 5 > s4.len() {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: format!("template Section 4.{pdt} truncated before hoursAfterDataCutoff"),
+                });
+            }
+            s4[ft_pos + 3..ft_pos + 5].copy_from_slice(&hours.to_be_bytes());
+        }
+        if let Some(mins) = overrides.minutes_after_data_cutoff {
+            if ft_pos + 6 > s4.len() {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: format!(
+                        "template Section 4.{pdt} truncated before minutesAfterDataCutoff"
+                    ),
+                });
+            }
+            s4[ft_pos + 5] = mins;
+        }
     }
 
     let production_status = if s1.len() > 19 { s1[19] } else { 0 };
@@ -1237,13 +1236,11 @@ fn patch_section4(
         || overrides.second_level.is_some();
 
     if has_first_surface || has_second_surface {
-        if matches!(pdt, 32..=34) {
-            return Err(EncodeError::InvalidParameter {
-                msg: format!(
-                    "cannot override fixed surface level on satellite template Section 4.{pdt}"
-                ),
-            });
-        }
+        let surf_pos = layout.surf_pos.ok_or_else(|| EncodeError::InvalidParameter {
+            msg: format!(
+                "cannot override fixed surface level on template Section 4.{pdt} (template has no fixed surfaces)"
+            ),
+        })?;
         if surf_pos + 12 > s4.len() {
             return Err(EncodeError::InvalidTemplate {
                 msg: format!("template Section 4.{pdt} truncated before fixed surfaces"),
@@ -1390,44 +1387,75 @@ fn patch_section4(
                 s4[0..4].copy_from_slice(&new_len);
                 pdt = new_pdt;
             }
-            1 | 11 => {
-                if s4.len() < 37 {
-                    return Err(EncodeError::InvalidTemplate {
-                        msg: format!("template Section 4.{pdt} shorter than 37 bytes"),
+            _ => {
+                if let (Some(num_pos), Some(tot_pos)) = (layout.number_pos, layout.total_number_pos)
+                {
+                    let need = tot_pos + 1;
+                    if s4.len() < need {
+                        return Err(EncodeError::InvalidTemplate {
+                            msg: format!("template Section 4.{pdt} shorter than {need} bytes"),
+                        });
+                    }
+                    if let Some(t) = overrides.type_of_ensemble_forecast {
+                        if pdt == 56 || num_pos == 0 {
+                            return Err(EncodeError::InvalidParameter {
+                                msg: format!(
+                                    "typeOfEnsembleForecast is not supported on PDT 4.{pdt}"
+                                ),
+                            });
+                        }
+                        s4[num_pos - 1] = t;
+                    }
+                    if let Some(p) = overrides.perturbation_number {
+                        s4[num_pos] = p;
+                    }
+                    if let Some(n) = overrides.number_of_forecasts_in_ensemble {
+                        s4[tot_pos] = n;
+                    }
+                } else {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!(
+                            "ensemble overrides are only supported for ensemble-capable PDTs (or 4.0/4.8 promotion), got PDT 4.{pdt}"
+                        ),
                     });
                 }
-                if let Some(t) = overrides.type_of_ensemble_forecast {
-                    s4[34] = t;
-                }
-                if let Some(p) = overrides.perturbation_number {
-                    s4[35] = p;
-                }
-                if let Some(n) = overrides.number_of_forecasts_in_ensemble {
-                    s4[36] = n;
-                }
-            }
-            _ => {
-                return Err(EncodeError::InvalidParameter {
-                    msg: format!(
-                        "ensemble overrides are only supported for PDT 4.0/4.1/4.8/4.11, got PDT 4.{pdt}"
-                    ),
-                });
             }
         }
     }
 
-    let step_or_time_changed = overrides.step_units.is_some()
+    let step_changed = overrides.step_units.is_some()
         || overrides.start_step.is_some()
         || overrides.end_step.is_some()
-        || overrides.step_type.is_some()
-        || overrides.data_date.is_some()
-        || overrides.data_time.is_some();
+        || overrides.step_type.is_some();
+    let time_changed = overrides.data_date.is_some() || overrides.data_time.is_some();
 
-    if !step_or_time_changed {
+    if !step_changed && !time_changed {
         return Ok(());
     }
 
-    let ft_end = ft_pos + if pdt == 44 { 9 } else { 11 };
+    let Some(ft_pos) = layout.ft_pos else {
+        if step_changed {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!(
+                    "cannot override forecast step on template Section 4.{pdt} (no forecast-time block)"
+                ),
+            });
+        }
+        return Ok(());
+    };
+    if layout.ft_bytes < 9 {
+        if step_changed {
+            return Err(EncodeError::InvalidParameter {
+                msg: format!(
+                    "cannot override forecast step on template Section 4.{pdt} (short generating-process block without forecastTime)"
+                ),
+            });
+        }
+        return Ok(());
+    }
+
+    let is_short_ft = layout.ft_bytes == 9;
+    let ft_end = ft_pos + layout.ft_bytes;
     if ft_end > s4.len() {
         return Err(EncodeError::InvalidTemplate {
             msg: format!("template Section 4.{pdt} truncated before forecast time"),
@@ -1435,7 +1463,7 @@ fn patch_section4(
     }
 
     let old_unit = s4[ft_pos + 6];
-    let old_start: i32 = if pdt == 44 {
+    let old_start: i32 = if is_short_ft {
         u16_be(&s4[ft_pos + 7..ft_pos + 9]) as i32
     } else {
         signed4(&s4[ft_pos + 7..ft_pos + 11]) as i32
@@ -1447,9 +1475,9 @@ fn patch_section4(
     let eff_unit = s4[ft_pos + 6];
 
     let write_start_step = |buf: &mut Vec<u8>, st: i32| -> Result<(), EncodeError> {
-        if pdt == 44 {
+        if is_short_ft {
             let st_u16 = u16::try_from(st).map_err(|_| EncodeError::InvalidParameter {
-                msg: format!("startStep {st} out of u16 range for PDT 4.44"),
+                msg: format!("startStep {st} out of u16 range for PDT 4.{pdt}"),
             })?;
             buf[ft_pos + 7..ft_pos + 9].copy_from_slice(&st_u16.to_be_bytes());
         } else {
@@ -1665,7 +1693,7 @@ fn patch_section4(
             }
         }
         _ => {
-            if requested_stat_proc.is_some() || is_instant_req {
+            if requested_stat_proc.is_some() || (is_instant_req && layout.stat_pos.is_some()) {
                 return Err(EncodeError::InvalidParameter {
                     msg: format!(
                         "stepType promotion/demotion is only supported for PDT 4.0/4.1 <-> 4.8/4.11, got PDT 4.{pdt}"

@@ -394,3 +394,64 @@ def test_cli_broken_pipe_safety_zero_tracebacks(tmp_path: Path, monkeypatch: pyt
     assert proc.returncode == 0
     assert "Traceback" not in stderr
     assert "BrokenPipeError" not in stderr
+
+
+def test_cli_doctor_path_plumbs_target_path_to_planner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other_dir = tmp_path / "target_mount"
+    other_dir.mkdir()
+    cwd_dir = tmp_path / "cwd_mount"
+    cwd_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+
+    seen_probe_paths: list[str | None] = []
+    seen_plan_paths: list[str | None] = []
+    orig_probe = gribx.planner.probe_storage_medium
+    orig_plan = gribx.planner.plan_io_budget
+
+    def _spy_probe(path=None, policy=None):
+        seen_probe_paths.append(os.fspath(path) if path is not None else None)
+        res = orig_probe(path=path, policy=policy)
+        if path is not None and Path(path) == other_dir:
+            res = dict(res)
+            res["filesystem_kind"] = "network"
+            res["medium"] = "network_or_tape"
+            res["read_strategy"] = "sequential_read"
+        return res
+
+    def _spy_plan(*args, **kwargs):
+        p = kwargs.get("path")
+        seen_plan_paths.append(os.fspath(p) if p is not None else None)
+        res = orig_plan(*args, **kwargs)
+        if p is not None and Path(p) == other_dir:
+            res = dict(res)
+            res["storage_filesystem_kind"] = "network"
+            res["storage_medium"] = "network_or_tape"
+            res["storage_read_strategy"] = "sequential_read"
+            res["storage_io_cap"] = 2
+        return res
+
+    monkeypatch.setattr(gribx.planner, "probe_storage_medium", _spy_probe)
+    monkeypatch.setattr(gribx.planner, "plan_io_budget", _spy_plan)
+
+    rep = gribx_cli._collect_doctor_report(str(other_dir))
+    assert seen_probe_paths == [str(other_dir)]
+    assert seen_plan_paths == [str(other_dir)]
+    assert rep["storage_medium"]["medium"] == "network_or_tape"
+    assert rep["planner"]["storage_medium"] == "network_or_tape"
+    assert rep["planner"]["storage_filesystem_kind"] == "network"
+    assert rep["planner"]["storage_read_strategy"] == "sequential_read"
+
+    # Also verify real Rust plan_io_budget(path=...) agrees with probe_storage_medium(path).
+    monkeypatch.undo()
+    real_storage = gribx.planner.probe_storage_medium(other_dir)
+    real_plan = gribx.plan_io_budget(path=other_dir)
+    assert real_plan["storage_medium"] == real_storage["medium"]
+    assert real_plan["storage_filesystem_kind"] == real_storage["filesystem_kind"]
+    assert real_plan["storage_read_strategy"] == real_storage["read_strategy"]
+    if Path("/dev/shm").is_dir():
+        shm_storage = gribx.planner.probe_storage_medium("/dev/shm")
+        shm_plan = gribx.plan_io_budget(path="/dev/shm")
+        assert shm_plan["storage_medium"] == shm_storage["medium"]
+        assert shm_plan["storage_filesystem_kind"] == shm_storage["filesystem_kind"]

@@ -1352,7 +1352,7 @@ def _collect_doctor_report(target_path: str | None = None) -> dict[str, Any]:
     probe_target = target_path if target_path is not None else os.getcwd()
     mem = probe_system_memory()
     storage = probe_storage_medium(probe_target)
-    plan = plan_io_budget(mem_info_override=mem)
+    plan = plan_io_budget(mem_info_override=mem, path=probe_target)
     reg = registry_info()
     budget = current_resource_budget()
     eccodes_spec = importlib.util.find_spec("eccodes")

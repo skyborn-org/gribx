@@ -58,6 +58,7 @@ def _repack_grib2(
             new_vals[7:21] = 9999.0
             new_vals[-19:-4] = 9999.0
             eccodes.codes_set(gid, "bitmapPresent", 1)
+            eccodes.codes_set_values(gid, new_vals)
 
         eccodes.codes_set(gid, "packingType", packing_type)
         if bpv is not None:
