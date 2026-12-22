@@ -1,0 +1,685 @@
+"""Tests for Zarr v3 ManifestStore, Icechunk commits (#197), and STAC v1.0 catalog exports (#198)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+import gribx
+
+sys.dont_write_bytecode = True
+
+_REPO_SRC = Path(__file__).resolve().parents[1] / "src"
+
+
+def _subproc_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if _REPO_SRC.is_dir():
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{_REPO_SRC}{os.pathsep}{existing}" if existing else str(_REPO_SRC)
+    return env
+
+
+def _grid_meta(
+    *,
+    ni: int = 8,
+    nj: int = 5,
+    lat_first: float = 20.0,
+    lat_last: float = 0.0,
+    lon_first: float = 0.0,
+    lon_last: float = 35.0,
+    di: float = 5.0,
+    dj: float = 5.0,
+) -> dict[str, Any]:
+    return {
+        "gridType": "regular_ll",
+        "Ni": ni,
+        "Nj": nj,
+        "latitudeOfFirstGridPointInDegrees": lat_first,
+        "latitudeOfLastGridPointInDegrees": lat_last,
+        "longitudeOfFirstGridPointInDegrees": lon_first,
+        "longitudeOfLastGridPointInDegrees": lon_last,
+        "iDirectionIncrementInDegrees": di,
+        "jDirectionIncrementInDegrees": dj,
+        "iScansNegatively": 0,
+        "jScansPositively": 0 if lat_first >= lat_last else 1,
+        "jPointsAreConsecutive": 0,
+        "alternativeRowScanning": 0,
+    }
+
+
+def _make_field_f64(
+    seed: float,
+    *,
+    ni: int = 8,
+    nj: int = 5,
+    with_nan: bool = False,
+) -> np.ndarray:
+    jj, ii = np.meshgrid(np.arange(nj, dtype=np.float64), np.arange(ni, dtype=np.float64), indexing="ij")
+    arr = seed + 0.37 * jj + 0.19 * ii
+    if with_nan:
+        arr[0, 0] = np.nan
+        arr[-1, -1] = np.nan
+    return arr
+
+
+def _encode_msg(
+    vals: np.ndarray,
+    *,
+    short_name: str,
+    date: int,
+    time: int = 0,
+    step: int = 0,
+    type_of_level: str = "isobaricInhPa",
+    level: float = 500.0,
+    packing: str = "simple",
+    bits_per_value: int = 24,
+    grid_meta: dict[str, Any] | None = None,
+) -> bytes:
+    gm = grid_meta or _grid_meta(ni=vals.shape[1], nj=vals.shape[0])
+    return gribx.encode_grib2_message(
+        vals.ravel(),
+        {
+            **gm,
+            "shortName": short_name,
+            "typeOfLevel": type_of_level,
+            "level": level,
+            "dataDate": date,
+            "dataTime": time,
+            "forecastTime": step,
+        },
+        packing=packing,
+        bits_per_value=bits_per_value,
+    )
+
+
+class _MockIcechunkStore:
+    def __init__(self, snapshot_data: dict[str, Any] | None = None) -> None:
+        state = snapshot_data or {"bytes": {}, "vrefs": {}}
+        self.bytes_map: dict[str, bytes] = dict(state["bytes"])
+        self.vrefs: dict[str, tuple[str, int, int]] = dict(state["vrefs"])
+
+    def exists(self, key: str) -> bool:
+        return key in self.bytes_map or key in self.vrefs
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and self.exists(key)
+
+    def __setitem__(self, key: str, value: bytes) -> None:
+        self.bytes_map[key] = bytes(value)
+
+    def set_virtual_ref(self, key: str, location: str, *, offset: int, length: int) -> None:
+        self.vrefs[key] = (location, int(offset), int(length))
+
+
+class _MockIcechunkSession:
+    def __init__(self, repo: _MockIcechunkRepository, branch: str) -> None:
+        self._repo = repo
+        self._branch = branch
+        head = repo.branches.get(branch)
+        snap = repo.snapshots[head] if head is not None else None
+        self.store = _MockIcechunkStore(snap)
+        self.committed = False
+
+    def commit(self, message: str, *, author: str | None = None) -> str:
+        snap_id = f"snap_{len(self._repo.snapshots) + 1}"
+        self._repo.snapshots[snap_id] = {
+            "bytes": dict(self.store.bytes_map),
+            "vrefs": dict(self.store.vrefs),
+            "message": message,
+            "author": author,
+        }
+        self._repo.branches[self._branch] = snap_id
+        self.committed = True
+        return snap_id
+
+
+class _MockIcechunkRepository:
+    def __init__(self) -> None:
+        self.branches: dict[str, str] = {}
+        self.snapshots: dict[str, dict[str, Any]] = {}
+        self.sessions: list[_MockIcechunkSession] = []
+
+    def writable_session(self, branch: str = "main") -> _MockIcechunkSession:
+        sess = _MockIcechunkSession(self, branch)
+        self.sessions.append(sess)
+        return sess
+
+
+def test_lazy_exports_and_zero_optional_deps_at_import(tmp_path: Path) -> None:
+    assert "to_zarr_manifest_store" in gribx.__all__
+    assert "commit_to_icechunk" in gribx.__all__
+    assert gribx.to_zarr_manifest_store is gribx.remote.to_zarr_manifest_store
+    assert gribx.commit_to_icechunk is gribx.remote.commit_to_icechunk
+
+    f = tmp_path / "tiny.grib2"
+    f.write_bytes(_encode_msg(_make_field_f64(270.0), short_name="t", date=20240501))
+    cat_db = tmp_path / "cat.sqlite"
+    with gribx.GribCatalog.build(f, cat_db) as cat:
+        stac = cat.to_stac_collection()
+        assert stac["stac_version"] == "1.0.0"
+
+    code = f"""
+import sys
+import gribx
+import gribx.catalog
+import gribx.remote
+
+cat = gribx.GribCatalog.open({str(cat_db)!r}, readonly=True)
+try:
+    col = cat.to_stac_collection()
+    assert col["type"] == "Collection"
+finally:
+    cat.close()
+
+forbidden = {{"zarr", "virtualizarr", "icechunk", "pystac", "xarray", "dask", "pandas", "eccodes", "cfgrib", "numpy"}}
+loaded = sorted(forbidden & set(sys.modules))
+assert not loaded, f"unexpected heavyweight imports: {{loaded}}"
+"""
+    subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        env=_subproc_env(),
+        check=True,
+    )
+
+
+def test_missing_optional_dependencies_raise_actionable_import_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    grib_file = tmp_path / "sample.grib2"
+    grib_file.write_bytes(_encode_msg(_make_field_f64(280.0), short_name="t", date=20240501))
+    store = gribx.to_zarr_manifest_store(grib_file)
+
+    monkeypatch.setitem(sys.modules, "zarr", None)
+    with pytest.raises(ImportError, match="zarr"):
+        gribx.to_zarr_manifest_store(grib_file, backend="zarr")
+    with pytest.raises(ImportError, match="pip install zarr"):
+        store.open_zarr()
+
+    monkeypatch.setitem(sys.modules, "virtualizarr", None)
+    with pytest.raises(ImportError, match="virtualizarr"):
+        gribx.to_zarr_manifest_store(grib_file, backend="virtualizarr")
+    with pytest.raises(ImportError, match="pip install virtualizarr"):
+        store.to_virtualizarr()
+
+    monkeypatch.setitem(sys.modules, "icechunk", None)
+    with pytest.raises(ImportError, match="icechunk"):
+        gribx.commit_to_icechunk(store, tmp_path / "icechunk_repo")
+
+    monkeypatch.setitem(sys.modules, "xarray", None)
+    with pytest.raises(ImportError, match="xarray"):
+        store.to_xarray()
+
+
+def test_manifest_store_multifile_f64_roundtrip_and_missing_chunks(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    f1 = runs / "day1.grib2"
+    f2 = runs / "day2.grib2"
+
+    t_d1_s0 = _make_field_f64(260.0, with_nan=True)
+    t_d1_s6 = _make_field_f64(265.0, with_nan=True)
+    t_d2_s0 = _make_field_f64(270.0, with_nan=True)
+    # Day 2 step 6 intentionally omitted for 't' to verify sparse missing-chunk semantics.
+    u_d1_s0 = _make_field_f64(5.0, with_nan=False)
+    u_d2_s0 = _make_field_f64(10.0, with_nan=False)
+
+    m_t10 = _encode_msg(t_d1_s0, short_name="t", date=20240601, step=0, packing="ccsds", bits_per_value=24)
+    m_t16 = _encode_msg(t_d1_s6, short_name="t", date=20240601, step=6, packing="complex", bits_per_value=24)
+    m_u10 = _encode_msg(u_d1_s0, short_name="u", date=20240601, step=0, packing="simple", bits_per_value=24)
+    f1.write_bytes(m_t10 + m_t16 + m_u10)
+
+    m_t20 = _encode_msg(t_d2_s0, short_name="t", date=20240602, step=0, packing="ccsds", bits_per_value=24)
+    m_u20 = _encode_msg(u_d2_s0, short_name="u", date=20240602, step=0, packing="simple", bits_per_value=24)
+    f2.write_bytes(m_t20 + m_u20)
+
+    store = gribx.to_zarr_manifest_store(str(runs / "*.grib2"), dtype="float64")
+    v3_manifest = store.to_zarr_v3_manifest()
+    assert v3_manifest["zarr_format"] == 3
+    assert v3_manifest["node_type"] == "group"
+    assert v3_manifest["arrays"]["t"]["data_type"] == "float64"
+    assert v3_manifest["arrays"]["t"]["shape"] == [2, 2, 5, 8]
+    assert v3_manifest["arrays"]["t"]["chunk_grid"]["configuration"]["chunk_shape"] == [1, 1, 5, 8]
+    assert store.codec_descriptors["t"]["codec_id"] == "gribx.grib2"
+    assert store.codec_descriptors["t"]["chunks"]["0.0.0.0"]["has_jump_info"] is True
+
+    # Exact byte-range offsets preserved without duplicating GRIB2 bytes.
+    ref_t16 = store.get_chunk_ref("t", "0.1.0.0")
+    assert ref_t16 is not None
+    assert ref_t16["offset"] == len(m_t10)
+    assert ref_t16["length"] == len(m_t16)
+    assert store.read_chunk_bytes("t", "0.1.0.0") == m_t16
+
+    # Missing chunks explicitly tracked & never fabricated.
+    assert "1.1.0.0" in store.missing_chunks["t"]
+    assert store.get_chunk_ref("t", "1.1.0.0") is None
+    missing_arr = store.decode_chunk("t", "1.1.0.0")
+    assert missing_arr.shape == (1, 1, 5, 8)
+    assert np.isnan(missing_arr).all()
+
+    with pytest.raises(ValueError, match="missing virtual chunks"):
+        gribx.to_zarr_manifest_store(str(runs / "*.grib2"), strict_missing=True)
+
+    # Direct f64 round-trip parity against GribIndex.decode_one.
+    idx1 = gribx.GribIndex.open(str(f1))
+    idx2 = gribx.GribIndex.open(str(f2))
+    ref_00 = idx1.decode_one(0, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8)
+    ref_01 = idx1.decode_one(1, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8)
+    ref_10 = idx2.decode_one(0, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8)
+    np.testing.assert_allclose(store.decode_chunk("t", "0.0.0.0")[0, 0], ref_00, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(store.decode_chunk("t", "0.1.0.0")[0, 0], ref_01, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(store.decode_chunk("t", "1.0.0.0")[0, 0], ref_10, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    # Virtual references JSON preserves JumpInfo and matches Kerchunk v1 schema.
+    vdoc = json.loads(store.to_virtual_references_json())
+    assert vdoc["version"] == 1
+    assert "t/0.0.0.0" in vdoc["refs"]
+    assert "t/1.1.0.0" not in vdoc["refs"]
+    assert "t/0.0.0.0" in vdoc["jump_info"]
+
+    # Optional real Zarr & xarray round-trip when installed.
+    zarr_mod = pytest.importorskip("zarr")
+    grp = zarr_mod.open_group(store.as_zarr_store(), mode="r")
+    t_zarr = grp["t"][:]
+    assert t_zarr.dtype == np.float64
+    np.testing.assert_allclose(t_zarr[0, 0], ref_00, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(t_zarr[0, 1], ref_01, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(t_zarr[1, 0], ref_10, rtol=1e-11, atol=1e-12, equal_nan=True)
+    assert np.isnan(t_zarr[1, 1]).all()
+
+    pytest.importorskip("xarray")
+    ds = store.to_xarray()
+    np.testing.assert_allclose(ds["t"].values[0, 0], ref_00, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(ds["t"].values[1, 0], ref_10, rtol=1e-11, atol=1e-12, equal_nan=True)
+    assert np.isnan(ds["t"].values[1, 1]).all()
+
+
+def test_manifest_store_bundled_submessages_and_pitfall_guards(tmp_path: Path) -> None:
+    bundled_path = tmp_path / "bundled.grib2"
+    vals_t = _make_field_f64(275.0)
+    vals_u = _make_field_f64(12.5)
+    m_t = _encode_msg(vals_t, short_name="t", date=20240701)
+    m_u = _encode_msg(vals_u, short_name="u", date=20240701)
+    bundled_path.write_bytes(gribx.bundle_grib2_messages([m_t, m_u]))
+
+    store = gribx.to_zarr_manifest_store(bundled_path)
+    assert store.codec_descriptors["t"]["chunks"]["0.0"]["sub_index"] == 0
+    assert store.codec_descriptors["u"]["chunks"]["0.0"]["sub_index"] == 1
+    assert store.get_chunk_ref("t", "0.0")["offset"] == store.get_chunk_ref("u", "0.0")["offset"]
+    idx = gribx.GribIndex.open(str(bundled_path))
+    np.testing.assert_allclose(
+        store.decode_chunk("t", "0.0"),
+        idx.decode_one(0, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8),
+        rtol=1e-11,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        store.decode_chunk("u", "0.0"),
+        idx.decode_one(1, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8),
+        rtol=1e-11,
+        atol=1e-12,
+    )
+
+    # Duplicate chunk guard (no silent overwrite unless duplicate_chunks!='error').
+    dup_a = tmp_path / "dup_a.grib2"
+    dup_b = tmp_path / "dup_b.grib2"
+    dup_a.write_bytes(m_t)
+    dup_b.write_bytes(_encode_msg(_make_field_f64(299.0), short_name="t", date=20240701))
+    with pytest.raises(ValueError, match="duplicate virtual chunk"):
+        gribx.to_zarr_manifest_store([dup_a, dup_b])
+    store_last = gribx.to_zarr_manifest_store([dup_a, dup_b], duplicate_chunks="last")
+    assert Path(dup_b).resolve().as_uri() == store_last.get_chunk_ref("t", "0.0")["path"]
+
+    # Grid mismatch guard (no silent index corruption across incompatible grids, same OR different vars).
+    diff_grid = tmp_path / "diff_grid.grib2"
+    diff_grid.write_bytes(
+        _encode_msg(
+            _make_field_f64(250.0, ni=4, nj=3),
+            short_name="t",
+            date=20240702,
+            grid_meta=_grid_meta(ni=4, nj=3, lat_first=10.0, lat_last=0.0, lon_first=0.0, lon_last=15.0),
+        )
+    )
+    with pytest.raises(ValueError, match="mixed grid geometries"):
+        gribx.to_zarr_manifest_store([dup_a, diff_grid])
+
+    mixed_var_grid = tmp_path / "mixed_var_grid.grib2"
+    mixed_var_grid.write_bytes(
+        m_t
+        + _encode_msg(
+            _make_field_f64(15.0, ni=4, nj=3),
+            short_name="u",
+            date=20240701,
+            grid_meta=_grid_meta(ni=4, nj=3, lat_first=10.0, lat_last=0.0, lon_first=0.0, lon_last=15.0),
+        )
+    )
+    with pytest.raises(ValueError, match="mixed grid geometries"):
+        gribx.to_zarr_manifest_store(mixed_var_grid)
+    filtered_u = gribx.to_zarr_manifest_store(mixed_var_grid, filter_by_keys={"shortName": "u"})
+    assert filtered_u.arrays["u"]["shape"] == [3, 4]
+
+
+def test_manifest_store_from_remote_entries_without_specs_and_v3_dtypes(tmp_path: Path) -> None:
+    raw = _encode_msg(_make_field_f64(281.25), short_name="t", date=20240805, bits_per_value=24)
+    entries = [
+        {"msg_index": 0, "short_name": "t", "offset": 0, "length": len(raw)},
+        {"msg_index": 2, "short_name": "t", "offset": 0, "length": len(raw)},
+    ]
+
+    def mock_fetcher(_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
+        assert byte_range == (0, len(raw) - 1)
+        return raw
+
+    store = gribx.to_zarr_manifest_store(
+        entries,
+        url="https://example.invalid/no_specs.grib2",
+        fetcher=mock_fetcher,
+    )
+    assert "0.0.0" in store.manifest["t"]
+    assert "2.0.0" in store.manifest["t"]
+    assert store.missing_chunks["t"] == ("1.0.0",)
+    assert store.arrays["t"]["shape"] == [3, 1, 1]
+    expected = gribx.GribIndex.from_bytes(raw).decode_one(0, dtype="float64", apply_alternative_row_scan=True)
+    np.testing.assert_allclose(store.decode_chunk("t", "0.0.0"), expected, rtol=1e-11, atol=1e-12)
+
+    # Verify Zarr v2->v3 dtype mapping does not misclassify <i8 as float64.
+    int_vjson = json.dumps(
+        {
+            "version": 1,
+            "refs": {
+                ".zgroup": '{"zarr_format":2}',
+                "idx_arr/.zarray": json.dumps(
+                    {"shape": [2], "chunks": [1], "dtype": "<i8", "compressor": None, "filters": None, "fill_value": 0, "order": "C", "zarr_format": 2}
+                ),
+                "idx_arr/.zattrs": '{"_ARRAY_DIMENSIONS": ["x"]}',
+                "idx_arr/0": ["https://example.invalid/a.bin", 0, 8],
+                "idx_arr/1": ["https://example.invalid/a.bin", 8, 8],
+            },
+        }
+    )
+    int_store = gribx.to_zarr_manifest_store(int_vjson)
+    assert int_store.arrays["idx_arr"]["data_type"] == "int64"
+
+
+def test_manifest_store_from_remote_virtual_refs_and_fetcher(tmp_path: Path) -> None:
+    vals = _make_field_f64(288.5, with_nan=True)
+    raw = _encode_msg(vals, short_name="t", date=20240801, packing="ccsds", bits_per_value=24)
+    idx = gribx.GribIndex.open(str(tmp_path / "ref.grib2")) if False else gribx.GribIndex.from_bytes(raw)
+    ji = idx.jump_info(0)
+    url = "https://example.invalid/forecast.grib2"
+    vjson = gribx.to_virtual_references(
+        [{"var_name": "t", "chunk_key": "0.0", "url": url, "offset": 0, "length": len(raw)}],
+        specs=[{"name": "t", "shape": [5, 8], "chunks": [5, 8], "dtype": "<f8", "dims": ["latitude", "longitude"], "codec_id": "gribx.grib2"}],
+        jump_info={"t/0.0": ji},
+    )
+
+    calls: list[tuple[str, tuple[int, int] | None]] = []
+
+    def mock_fetcher(req_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
+        calls.append((req_url, byte_range))
+        assert req_url == url
+        assert byte_range == (0, len(raw) - 1)
+        return raw
+
+    store = gribx.to_zarr_manifest_store(vjson, fetcher=mock_fetcher)
+    decoded = store.decode_chunk("t", "0.0")
+    assert calls == [(url, (0, len(raw) - 1))]
+    expected = idx.decode_one(0, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8)
+    np.testing.assert_allclose(decoded, expected, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    # Corrupted length <= 0 rejected cleanly.
+    bad_vjson = json.dumps({"version": 1, "refs": {"t/0.0": [url, 0, 0]}})
+    with pytest.raises(ValueError, match="invalid virtual chunk reference"):
+        gribx.to_zarr_manifest_store(bad_vjson)
+
+
+def test_commit_to_icechunk_transactional_and_overwrite_guards(tmp_path: Path) -> None:
+    f1 = tmp_path / "f1.grib2"
+    f2 = tmp_path / "f2.grib2"
+    m1 = _encode_msg(_make_field_f64(260.0, with_nan=True), short_name="t", date=20240901, bits_per_value=24)
+    m2 = _encode_msg(_make_field_f64(270.0, with_nan=True), short_name="t", date=20240902, bits_per_value=24)
+    f1.write_bytes(m1)
+    f2.write_bytes(m2)
+
+    repo = _MockIcechunkRepository()
+    receipt = gribx.commit_to_icechunk(
+        [f1, f2],
+        repo,
+        branch="main",
+        message="Initial GRIB2 virtual commit",
+        author="test-bot",
+    )
+    assert receipt["snapshot_id"] == "snap_1"
+    assert receipt["virtual_chunks_committed"] == 2
+    assert "t" in receipt["arrays"]
+
+    snap = repo.snapshots["snap_1"]
+    assert "t/c/0/0/0" in snap["vrefs"]
+    assert "t/c/1/0/0" in snap["vrefs"]
+    assert "t/zarr.json" in snap["bytes"]
+    # Verify NO Zarr v2 keys or v2 inline coordinate chunk keys leaked into Icechunk Zarr v3 store.
+    for stored_key in snap["bytes"]:
+        assert not stored_key.endswith((".zgroup", ".zmetadata", ".zarray", ".zattrs"))
+        assert stored_key == "zarr.json" or stored_key.endswith("/zarr.json") or "/c/" in stored_key or stored_key.endswith("/c")
+    assert "latitude/c/0" in snap["bytes"]
+    assert "latitude/0" not in snap["bytes"]
+
+    # Read back committed virtual byte ranges & validate f64 parity.
+    for key, orig_path in (("t/c/0/0/0", f1), ("t/c/1/0/0", f2)):
+        loc, off, ln = snap["vrefs"][key]
+        assert loc == orig_path.resolve().as_uri()
+        with open(orig_path, "rb") as fh:
+            fh.seek(off)
+            chunk_bytes = fh.read(ln)
+        c_idx = gribx.GribIndex.from_bytes(chunk_bytes)
+        d_idx = gribx.GribIndex.open(str(orig_path))
+        np.testing.assert_allclose(
+            c_idx.decode_one(0, dtype="float64", apply_alternative_row_scan=True),
+            d_idx.decode_one(0, dtype="float64", apply_alternative_row_scan=True),
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
+        )
+
+    # Default mode="error" refuses silent overwrite and does NOT commit.
+    with pytest.raises(FileExistsError, match="already exists"):
+        gribx.commit_to_icechunk([f1, f2], repo, branch="main")
+    assert len(repo.snapshots) == 1
+    assert repo.sessions[-1].committed is False
+
+    # Explicit mode="overwrite" creates a new transactional snapshot.
+    receipt2 = gribx.commit_to_icechunk([f1, f2], repo, branch="main", mode="overwrite")
+    assert receipt2["snapshot_id"] == "snap_2"
+    assert len(repo.snapshots) == 2
+
+    # Explicit mode="append" adds a new variable without overwriting existing 't' (also on mapping-only store).
+    f3 = tmp_path / "f3.grib2"
+    f3.write_bytes(_encode_msg(_make_field_f64(15.0), short_name="u", date=20240901))
+    receipt3 = gribx.commit_to_icechunk(f3, repo, branch="main", mode="append")
+    assert receipt3["snapshot_id"] == "snap_3"
+    snap3 = repo.snapshots["snap_3"]
+    assert "t/c/0/0/0" in snap3["vrefs"]
+    assert "u/c/0/0" in snap3["vrefs"]
+
+    # Verify mapping-only store (__contains__ without .exists()) respects mode="append" without overwriting.
+    class _MappingOnlyStore:
+        def __init__(self) -> None:
+            self.data: dict[str, bytes] = {"t/zarr.json": b"KEEP_META", "t/c/0/0/0": b"KEEP_CHUNK"}
+            self.vrefs: dict[str, tuple[str, int, int]] = {"t/c/0/0/0": ("file:///orig", 0, 10)}
+
+        def __contains__(self, key: object) -> bool:
+            return key in self.data or key in self.vrefs
+
+        def __setitem__(self, key: str, val: bytes) -> None:
+            self.data[key] = bytes(val)
+
+        def set_virtual_ref(self, key: str, loc: str, *, offset: int, length: int) -> None:
+            self.vrefs[key] = (loc, offset, length)
+
+    class _MappingSession:
+        def __init__(self) -> None:
+            self.store = _MappingOnlyStore()
+
+        def commit(self, msg: str) -> str:
+            return "snap_map"
+
+    class _MappingRepo:
+        def __init__(self) -> None:
+            self.session = _MappingSession()
+
+        def writable_session(self, branch: str = "main") -> _MappingSession:
+            return self.session
+
+    map_repo = _MappingRepo()
+    gribx.commit_to_icechunk([f1, f2], map_repo, mode="append")
+    assert map_repo.session.store.data["t/zarr.json"] == b"KEEP_META"
+    assert map_repo.session.store.vrefs["t/c/0/0/0"] == ("file:///orig", 0, 10)
+    assert "t/c/1/0/0" in map_repo.session.store.vrefs
+
+
+def test_catalog_stac_v1_collection_and_items(tmp_path: Path) -> None:
+    data_dir = tmp_path / "stac_data"
+    data_dir.mkdir()
+    f1 = data_dir / "fc_20240301.grib2"
+    f2 = data_dir / "fc_20240302.grib2"
+    gm = _grid_meta(ni=8, nj=5, lat_first=40.0, lat_last=20.0, lon_first=10.0, lon_last=45.0, di=5.0, dj=5.0)
+    f1.write_bytes(
+        _encode_msg(_make_field_f64(260.0), short_name="t", date=20240301, time=0, step=6, grid_meta=gm)
+        + _encode_msg(_make_field_f64(10.0), short_name="u", date=20240301, time=0, step=12, grid_meta=gm)
+    )
+    f2.write_bytes(
+        _encode_msg(_make_field_f64(265.0), short_name="t", date=20240302, time=1200, step=6, grid_meta=gm)
+    )
+
+    db_path = tmp_path / "stac.sqlite"
+    with gribx.GribCatalog.build(data_dir, db_path) as cat:
+        col = cat.to_stac_collection(collection_id="ecmwf-sample", include_items=True)
+        # Ensure strict JSON serializability.
+        col = json.loads(json.dumps(col))
+        assert col["stac_version"] == "1.0.0"
+        assert col["type"] == "Collection"
+        assert col["id"] == "ecmwf-sample"
+        assert col["extent"]["spatial"]["bbox"] == [[10.0, 20.0, 45.0, 40.0]]
+        assert col["extent"]["temporal"]["interval"] == [["2024-03-01T06:00:00Z", "2024-03-02T18:00:00Z"]]
+        assert col["summaries"]["grib:message_count"] == 3
+        assert col["summaries"]["grib:file_count"] == 2
+        assert col["summaries"]["grib:shortName"] == ["t", "u"]
+        assert col["summaries"]["forecast:reference_time"] == [
+            "2024-03-01T00:00:00Z",
+            "2024-03-02T12:00:00Z",
+        ]
+        assert col["summaries"]["forecast:horizon"] == ["PT12H", "PT6H"]
+        assert len(col["links"]) == 2
+        assert all(lk["rel"] == "item" for lk in col["links"])
+        assert len(col["assets"]) == 2
+        for asset in col["assets"].values():
+            assert asset["href"].startswith("file://")
+            assert asset["roles"] == ["data"]
+            assert asset["type"] == "application/wmo-GRIB2"
+
+        items = cat.to_stac_items(collection_id="ecmwf-sample", group_by="file")
+        assert len(items) == 2
+        it0 = items[0]
+        assert it0["stac_version"] == "1.0.0"
+        assert it0["type"] == "Feature"
+        assert it0["collection"] == "ecmwf-sample"
+        assert it0["bbox"] == [10.0, 20.0, 45.0, 40.0]
+        assert it0["geometry"]["type"] == "Polygon"
+        assert it0["properties"]["datetime"] is None
+        assert it0["properties"]["start_datetime"] == "2024-03-01T06:00:00Z"
+        assert it0["properties"]["end_datetime"] == "2024-03-01T12:00:00Z"
+        assert it0["properties"]["forecast:reference_time"] == "2024-03-01T00:00:00Z"
+
+        single_item = cat.to_stac_item(date=20240302)
+        assert single_item["properties"]["datetime"] == "2024-03-02T18:00:00Z"
+        assert single_item["properties"]["forecast:horizon"] == "PT6H"
+
+
+def test_catalog_stac_antimeridian_prime_meridian_global_and_empty(tmp_path: Path) -> None:
+    # 1. Prime-meridian crossing in [0, 360]: lon 350..10 must become [-10, 10], NOT [-180, 180] or [0, 355].
+    pm_file = tmp_path / "pm.grib2"
+    pm_gm = _grid_meta(ni=5, nj=3, lat_first=10.0, lat_last=0.0, lon_first=350.0, lon_last=10.0, di=5.0, dj=5.0)
+    pm_file.write_bytes(_encode_msg(_make_field_f64(270.0, ni=5, nj=3), short_name="t", date=20240401, grid_meta=pm_gm))
+    with gribx.GribCatalog.build(pm_file, tmp_path / "pm.sqlite") as cat:
+        col_pm = cat.to_stac_collection()
+        assert col_pm["extent"]["spatial"]["bbox"] == [[-10.0, 0.0, 10.0, 10.0]]
+
+    # 2. Antimeridian crossing in [0, 360]: lon 170..190 -> RFC 7946 [170, -170] & split MultiPolygon.
+    am_file = tmp_path / "am.grib2"
+    am_gm = _grid_meta(ni=5, nj=3, lat_first=15.0, lat_last=-5.0, lon_first=170.0, lon_last=190.0, di=5.0, dj=10.0)
+    am_file.write_bytes(_encode_msg(_make_field_f64(270.0, ni=5, nj=3), short_name="t", date=20240401, grid_meta=am_gm))
+    with gribx.GribCatalog.build(am_file, tmp_path / "am.sqlite") as cat:
+        col_am = cat.to_stac_collection()
+        assert col_am["extent"]["spatial"]["bbox"] == [[170.0, -5.0, -170.0, 15.0]]
+        col_split = cat.to_stac_collection(split_antimeridian=True)
+        assert col_split["extent"]["spatial"]["bbox"] == [
+            [170.0, -5.0, 180.0, 15.0],
+            [-180.0, -5.0, -170.0, 15.0],
+        ]
+        item_am = cat.to_stac_item()
+        assert item_am["bbox"] == [170.0, -5.0, -170.0, 15.0]
+        assert item_am["geometry"]["type"] == "MultiPolygon"
+        assert len(item_am["geometry"]["coordinates"]) == 2
+
+    # 3. Two separate files flanking the antimeridian ([170, 180] and [-180, -170]) merge cleanly.
+    flank_dir = tmp_path / "flank"
+    flank_dir.mkdir()
+    (flank_dir / "w.grib2").write_bytes(
+        _encode_msg(
+            _make_field_f64(270.0, ni=3, nj=2),
+            short_name="t",
+            date=20240401,
+            grid_meta=_grid_meta(ni=3, nj=2, lat_first=10.0, lat_last=0.0, lon_first=170.0, lon_last=180.0, di=5.0, dj=10.0),
+        )
+    )
+    (flank_dir / "e.grib2").write_bytes(
+        _encode_msg(
+            _make_field_f64(272.0, ni=3, nj=2),
+            short_name="t",
+            date=20240401,
+            grid_meta=_grid_meta(ni=3, nj=2, lat_first=10.0, lat_last=0.0, lon_first=-180.0, lon_last=-170.0, di=5.0, dj=10.0),
+        )
+    )
+    with gribx.GribCatalog.build(flank_dir, tmp_path / "flank.sqlite") as cat:
+        col_flank = cat.to_stac_collection()
+        assert col_flank["extent"]["spatial"]["bbox"] == [[170.0, 0.0, -170.0, 10.0]]
+
+    # 4. Global [0, 360) grid -> [-180, 180].
+    glob_file = tmp_path / "global.grib2"
+    glob_gm = _grid_meta(ni=36, nj=19, lat_first=90.0, lat_last=-90.0, lon_first=0.0, lon_last=350.0, di=10.0, dj=10.0)
+    glob_file.write_bytes(
+        _encode_msg(_make_field_f64(270.0, ni=36, nj=19), short_name="t", date=20240401, grid_meta=glob_gm)
+    )
+    with gribx.GribCatalog.build(glob_file, tmp_path / "glob.sqlite") as cat:
+        col_glob = cat.to_stac_collection()
+        assert col_glob["extent"]["spatial"]["bbox"] == [[-180.0, -90.0, 180.0, 90.0]]
+
+    # 5. Empty & partial catalogs handle missing rows/files cleanly.
+    with gribx.GribCatalog(":memory:") as empty_cat:
+        empty_col = empty_cat.to_stac_collection()
+        assert empty_col["stac_version"] == "1.0.0"
+        assert empty_col["extent"]["temporal"]["interval"] == [[None, None]]
+        assert empty_col["summaries"]["grib:message_count"] == 0
+        assert empty_col["summaries"]["grib:spatial_extent_inferred"] is False
+        empty_item = empty_cat.to_stac_item()
+        assert empty_item["geometry"] is None
+        assert "bbox" not in empty_item
+
+    # Partial catalog: delete indexed file from disk and verify STAC export succeeds gracefully.
+    pm_file.unlink()
+    with gribx.GribCatalog.open(tmp_path / "pm.sqlite", readonly=True) as partial_cat:
+        partial_col = partial_cat.to_stac_collection()
+        assert partial_col["summaries"]["grib:message_count"] == 1
+        assert partial_col["summaries"]["grib:spatial_extent_inferred"] is False
