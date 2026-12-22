@@ -1,0 +1,4168 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>gribx — Interactive Architecture &amp; Feature Atlas</title>
+  <meta name="description" content="Interactive Architecture &amp; Feature Atlas for gribx: gribx-defc, gribx-registry, gribx-core, gribx-py, GRIB1/GRIB2 templates &amp; tables, pure-Rust codecs, GribJump, GribWriter, GribCatalog, dynamic resource planner, Polytope/Arrow bridges, and 15 CLI commands." />
+  <link rel="icon" type="image/svg+xml" href="assets/gribx-logo.svg?v=0.7.1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" /></noscript>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('gribx-atlas-theme') || localStorage.getItem('gribx-theme');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+      } catch (e) {}
+    })();
+  </script>
+  <style>
+    /* ==========================================================================
+       gribx Architecture Atlas — Architectural Grid & Liquid Glass
+       ========================================================================== */
+    :root,
+    [data-theme="light"] {
+      --bg: #f2f1ee;
+      --bg-raised: #faf9f7;
+      --bg-sunken: #e9e8e4;
+      --ink: #101014;
+      --ink-strong: #000000;
+      --muted: rgba(16, 16, 20, 0.62);
+      --faint: rgba(16, 16, 20, 0.42);
+      --line: rgba(16, 16, 20, 0.16);
+      --line-strong: rgba(16, 16, 20, 0.40);
+      --accent: #2d81ff;
+      --accent-ink: #1659c4;
+      --app: #0d4f8b;
+      --app-ink: #0d4f8b;
+      --teal: #0d9488;
+      --emerald: #059669;
+      --invert-bg: #101014;
+      --invert-fg: #f2f1ee;
+      --specular: rgba(255, 255, 255, 0.65);
+      --grid-dot: rgba(16, 16, 20, 0.13);
+      --wing-bg: rgba(250, 249, 247, 0.84);
+      --card-shadow: 0 2px 8px rgba(16, 16, 20, 0.05);
+      --card-shadow-hover: 0 8px 24px rgba(16, 16, 20, 0.12);
+      --drawer-backdrop: rgba(16, 16, 20, 0.28);
+
+      --st-implemented: #059669;
+      --st-implemented-bg: rgba(5, 150, 105, 0.10);
+      --st-companion: #0d4f8b;
+      --st-companion-bg: rgba(13, 79, 139, 0.10);
+      --st-candidate: #7c3aed;
+      --st-candidate-bg: rgba(124, 58, 237, 0.10);
+
+      --syn-kw: #0d4f8b;
+      --syn-fn: #1659c4;
+      --syn-str: #0d9488;
+      --syn-cmt: rgba(16, 16, 20, 0.45);
+      color-scheme: light;
+    }
+
+    [data-theme="dark"] {
+      --bg: #121316;
+      --bg-raised: #101014;
+      --bg-sunken: #060607;
+      --ink: #f2f1ee;
+      --ink-strong: #ffffff;
+      --muted: rgba(242, 241, 238, 0.60);
+      --faint: rgba(242, 241, 238, 0.38);
+      --line: rgba(242, 241, 238, 0.15);
+      --line-strong: rgba(242, 241, 238, 0.40);
+      --accent: #2d81ff;
+      --accent-ink: #74aaff;
+      --app: #38bdf8;
+      --app-ink: #38bdf8;
+      --teal: #2dd4bf;
+      --emerald: #34d399;
+      --invert-bg: #ffffff;
+      --invert-fg: #0b0b0c;
+      --specular: rgba(255, 255, 255, 0.08);
+      --grid-dot: rgba(242, 241, 238, 0.11);
+      --wing-bg: rgba(16, 16, 20, 0.86);
+      --card-shadow: 0 2px 10px rgba(0, 0, 0, 0.34);
+      --card-shadow-hover: 0 10px 28px rgba(0, 0, 0, 0.56);
+      --drawer-backdrop: rgba(6, 6, 7, 0.60);
+
+      --st-implemented: #34d399;
+      --st-implemented-bg: rgba(52, 211, 153, 0.13);
+      --st-companion: #38bdf8;
+      --st-companion-bg: rgba(56, 189, 248, 0.13);
+      --st-candidate: #a78bfa;
+      --st-candidate-bg: rgba(167, 139, 250, 0.14);
+
+      --syn-kw: #38bdf8;
+      --syn-fn: #74aaff;
+      --syn-str: #2dd4bf;
+      --syn-cmt: rgba(242, 241, 238, 0.42);
+      color-scheme: dark;
+    }
+
+    :root {
+      --font-display: 'Archivo', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif;
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif;
+      --font-mono: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --topbar-h: 48px;
+      --ctrl-h: 44px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      border-radius: 0;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background-color: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      transition: background-color 180ms ease, color 180ms ease;
+    }
+
+    body.mode-map {
+      overflow: hidden;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    body.mode-matrix {
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+    }
+
+    a { color: inherit; text-decoration: none; }
+    button { font: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer; }
+    code, pre { font-family: var(--font-mono); }
+
+    .hud-label {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      line-height: 1;
+    }
+
+    /* ==========================================================================
+       Sticky 48px Liquid-Glass Topbar
+       ========================================================================== */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 80;
+      height: var(--topbar-h);
+      flex-shrink: 0;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg) 78%, transparent);
+      backdrop-filter: blur(16px) saturate(180%);
+      -webkit-backdrop-filter: blur(16px) saturate(180%);
+      box-shadow: inset 0 1px 0 var(--specular);
+      display: flex;
+      align-items: stretch;
+      justify-content: space-between;
+    }
+
+    .topbar-left, .topbar-right {
+      display: flex;
+      align-items: stretch;
+      min-width: 0;
+    }
+
+    .brand-cell {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 14px;
+      border-right: 1px solid var(--line);
+      flex-shrink: 0;
+      cursor: pointer;
+      transition: background-color 140ms ease;
+    }
+
+    .brand-cell:hover { background: var(--bg-raised); }
+
+    .brand-logo {
+      width: 26px;
+      height: 26px;
+      flex-shrink: 0;
+      object-fit: contain;
+      display: block;
+    }
+
+    .brand-title {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+      color: var(--ink-strong);
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      white-space: nowrap;
+    }
+
+    .brand-title .accent { color: var(--accent-ink); }
+    .brand-tag {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.14em;
+      color: var(--faint);
+      border: 1px solid var(--line);
+      padding: 2px 5px;
+    }
+
+    .view-switch {
+      display: inline-flex;
+      align-items: stretch;
+      border-right: 1px solid var(--line);
+      flex-shrink: 0;
+    }
+
+    .view-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0 14px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      border-right: 1px solid var(--line);
+      white-space: nowrap;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .view-btn:last-child { border-right: none; }
+    .view-btn:hover { color: var(--ink-strong); background: var(--bg-raised); }
+    .view-btn.is-active { background: var(--invert-bg); color: var(--invert-fg); }
+
+    .hud-stats {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 0 16px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .hud-stats::-webkit-scrollbar { display: none; }
+
+    .hud-stat {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .hud-stat strong {
+      color: var(--ink-strong);
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .stat-dot {
+      width: 7px;
+      height: 7px;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    .wishlist-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 14px;
+      border-left: 1px solid var(--line);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      color: var(--ink);
+      white-space: nowrap;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .wishlist-btn:hover { background: var(--bg-raised); }
+    .wishlist-btn.has-items {
+      background: var(--st-candidate-bg);
+      color: var(--st-candidate);
+    }
+
+    .wishlist-count {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 19px;
+      height: 19px;
+      padding: 0 5px;
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      font-size: 10px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .wishlist-btn.has-items .wishlist-count {
+      background: var(--st-candidate);
+      color: #ffffff;
+    }
+
+    .seg-group {
+      display: inline-flex;
+      align-items: stretch;
+      border-left: 1px solid var(--line);
+    }
+
+    .seg-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 10px;
+      color: var(--muted);
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .seg-btn:hover { color: var(--ink-strong); background: var(--bg-raised); }
+    .seg-btn.is-active { background: var(--bg-sunken); color: var(--ink-strong); font-weight: 700; }
+
+    .tool-btn {
+      width: var(--topbar-h);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-left: 1px solid var(--line);
+      color: var(--ink);
+      font-size: 15px;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .tool-btn:hover { background: var(--bg-raised); }
+
+    .github-cta {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 0 14px;
+      border-left: 1px solid var(--line);
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      transition: background-color 140ms ease, color 140ms ease;
+      white-space: nowrap;
+    }
+
+    .github-cta--muted {
+      background: var(--bg-raised);
+      color: var(--ink);
+    }
+
+    .github-cta:hover { background: var(--app); color: #ffffff; }
+
+    /* ==========================================================================
+       Filter & Search Control Bar
+       ========================================================================== */
+    .control-bar {
+      position: sticky;
+      top: var(--topbar-h);
+      z-index: 70;
+      flex-shrink: 0;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg-raised) 82%, transparent);
+      backdrop-filter: blur(14px) saturate(160%);
+      -webkit-backdrop-filter: blur(14px) saturate(160%);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px 14px;
+      padding: 7px 14px;
+    }
+
+    .filter-group {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 9px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+
+    .pill-btn:hover {
+      color: var(--ink-strong);
+      border-color: var(--line-strong);
+      background: var(--bg-raised);
+    }
+
+    .pill-btn.is-active {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .pill-btn .pill-cnt {
+      font-size: 10px;
+      opacity: 0.72;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ctrl-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .origin-select {
+      height: 28px;
+      padding: 0 8px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .origin-select:focus { outline: none; border-color: var(--accent); }
+
+    .search-box {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .search-input {
+      width: 260px;
+      height: 28px;
+      padding: 0 26px 0 9px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--ink-strong);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      transition: border-color 120ms ease, width 150ms ease;
+    }
+
+    .search-input:focus {
+      outline: none;
+      border-color: var(--accent);
+      background: var(--bg-raised);
+    }
+
+    .search-input::placeholder { color: var(--faint); }
+
+    .search-clear {
+      position: absolute;
+      right: 4px;
+      width: 20px;
+      height: 20px;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      color: var(--faint);
+      font-size: 12px;
+    }
+
+    .search-clear.is-visible { display: inline-flex; }
+    .search-clear:hover { color: var(--ink-strong); }
+
+    .match-indicator {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 9px;
+      border: 1px solid var(--accent);
+      background: var(--st-companion-bg);
+      color: var(--accent-ink);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .match-indicator.is-visible { display: inline-flex; }
+
+    /* ==========================================================================
+       MAP VIEW: Interactive Zoomable/Pannable Blueprint Maze Stage
+       ========================================================================== */
+    .map-shell {
+      position: relative;
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      background-color: var(--bg);
+      background-image:
+        radial-gradient(var(--grid-dot) 1px, transparent 1px),
+        linear-gradient(to right, color-mix(in srgb, var(--line) 32%, transparent) 1px, transparent 1px),
+        linear-gradient(to bottom, color-mix(in srgb, var(--line) 32%, transparent) 1px, transparent 1px);
+      background-size: 20px 20px, 100px 100px, 100px 100px;
+    }
+
+    body.mode-matrix .map-shell { display: none; }
+
+    .wing-ribbon {
+      position: relative;
+      z-index: 30;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 14px;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg) 82%, transparent);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+    }
+
+    .wing-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .wing-tabs::-webkit-scrollbar { display: none; }
+
+    .wing-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 8px;
+      border: 1px solid var(--line);
+      background: var(--bg-raised);
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      white-space: nowrap;
+      transition: all 120ms ease;
+    }
+
+    .wing-tab:hover {
+      color: var(--ink-strong);
+      border-color: var(--line-strong);
+    }
+
+    .wing-tab.is-active {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .wing-tab__code {
+      font-weight: 700;
+      color: var(--app-ink);
+    }
+
+    .wing-tab.is-active .wing-tab__code {
+      color: var(--teal);
+    }
+
+    .canvas-controls {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .zoom-btn {
+      height: 24px;
+      min-width: 26px;
+      padding: 0 7px;
+      border: 1px solid var(--line);
+      background: var(--bg-raised);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: all 120ms ease;
+    }
+
+    .zoom-btn:hover {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .zoom-readout {
+      min-width: 46px;
+      text-align: center;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .viewport {
+      position: relative;
+      flex: 1 1 auto;
+      overflow: hidden;
+      cursor: grab;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+
+    .viewport.is-panning { cursor: grabbing; }
+
+    .world {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 2212px;
+      height: 1136px;
+      transform-origin: 0 0;
+      will-change: transform;
+    }
+
+    .world.is-animating {
+      transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .conduit-svg {
+      position: absolute;
+      inset: 0;
+      width: 2212px;
+      height: 1136px;
+      pointer-events: none;
+      overflow: visible;
+      z-index: 4;
+    }
+
+    .edge-path {
+      fill: none;
+      stroke: var(--line-strong);
+      stroke-width: 1.5;
+      opacity: 0.28;
+      transition: opacity 160ms ease, stroke 160ms ease, stroke-width 160ms ease;
+    }
+
+    .edge-path--planned {
+      stroke-dasharray: 5 4;
+    }
+
+    .world.has-focus .edge-path {
+      opacity: 0.08;
+    }
+
+    .edge-path.is-upstream {
+      stroke: var(--accent);
+      stroke-width: 2.6;
+      opacity: 0.95 !important;
+      stroke-dasharray: 8 5;
+      animation: flowForward 1.1s linear infinite;
+    }
+
+    .edge-path.is-downstream {
+      stroke: var(--teal);
+      stroke-width: 2.6;
+      opacity: 0.95 !important;
+      stroke-dasharray: 8 5;
+      animation: flowForward 1.1s linear infinite;
+    }
+
+    @keyframes flowForward {
+      from { stroke-dashoffset: 26; }
+      to { stroke-dashoffset: 0; }
+    }
+
+    .wing-box {
+      position: absolute;
+      border: 1px solid var(--line-strong);
+      background: var(--wing-bg);
+      z-index: 2;
+      transition: border-color 160ms ease;
+    }
+
+    .wing-box::before,
+    .wing-box::after {
+      content: "";
+      position: absolute;
+      width: 9px;
+      height: 9px;
+      border-color: var(--ink-strong);
+      border-style: solid;
+      pointer-events: none;
+    }
+
+    .wing-box::before {
+      top: -1px;
+      left: -1px;
+      border-width: 2px 0 0 2px;
+    }
+
+    .wing-box::after {
+      bottom: -1px;
+      right: -1px;
+      border-width: 0 2px 2px 0;
+    }
+
+    .wing-head {
+      height: 44px;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg) 78%, transparent);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .wing-head__left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .wing-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      padding: 3px 6px;
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      flex-shrink: 0;
+    }
+
+    .wing-title {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 13.5px;
+      letter-spacing: -0.01em;
+      color: var(--ink-strong);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .wing-meter {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .wing-meter__bar {
+      width: 52px;
+      height: 6px;
+      background: var(--bg-sunken);
+      border: 1px solid var(--line);
+      display: flex;
+      overflow: hidden;
+    }
+
+    .wing-meter__seg { height: 100%; }
+
+    .wing-meter__txt {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .node-card {
+      position: absolute;
+      z-index: 6;
+      border: 1px solid var(--line);
+      border-left-width: 3px;
+      background: var(--bg-raised);
+      padding: 8px 10px 7px 10px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      cursor: pointer;
+      box-shadow: var(--card-shadow);
+      transition: transform 140ms ease, box-shadow 140ms ease, border-color 140ms ease, opacity 160ms ease, background-color 140ms ease;
+    }
+
+    .node-card:hover {
+      z-index: 12;
+      transform: translateY(-2px);
+      box-shadow: var(--card-shadow-hover);
+      border-color: var(--line-strong);
+    }
+
+    .node-card[data-status="implemented"] { border-left-color: var(--st-implemented); }
+    .node-card[data-status="companion"] { border-left-color: var(--st-companion); }
+    .node-card[data-status="candidate"] { border-left-color: var(--st-candidate); }
+
+    .node-card.is-dimmed { opacity: 0.24; }
+
+    .node-card.is-search-hit {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    .node-card.is-selected {
+      z-index: 16;
+      outline: 2px solid var(--ink-strong);
+      outline-offset: 1px;
+      box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 26%, transparent), var(--card-shadow-hover);
+    }
+
+    .node-card.is-rel-up {
+      z-index: 11;
+      outline: 1.5px solid var(--accent);
+      background: color-mix(in srgb, var(--bg-raised) 90%, var(--accent) 10%);
+    }
+
+    .node-card.is-rel-down {
+      z-index: 11;
+      outline: 1.5px solid var(--teal);
+      background: color-mix(in srgb, var(--bg-raised) 90%, var(--teal) 10%);
+    }
+
+    .node-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .node-badge-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .st-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1.5px 5px;
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+    }
+
+    .st-chip[data-status="implemented"] { color: var(--st-implemented); background: var(--st-implemented-bg); }
+    .st-chip[data-status="companion"] { color: var(--st-companion); background: var(--st-companion-bg); }
+    .st-chip[data-status="candidate"] { color: var(--st-candidate); background: var(--st-candidate-bg); }
+
+    .issue-tag {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1.5px 4.5px;
+      border: 1px solid var(--line);
+      color: var(--ink);
+      background: var(--bg);
+      white-space: nowrap;
+    }
+
+    .wish-star {
+      width: 20px;
+      height: 18px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--st-candidate);
+      border: 1px solid color-mix(in srgb, var(--st-candidate) 45%, transparent);
+      background: var(--st-candidate-bg);
+      flex-shrink: 0;
+      transition: all 120ms ease;
+    }
+
+    .wish-star:hover, .wish-star.is-added {
+      background: var(--st-candidate);
+      color: #ffffff;
+      border-color: var(--st-candidate);
+    }
+
+    .node-title {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 12.5px;
+      line-height: 1.24;
+      color: var(--ink-strong);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      margin-top: 3px;
+    }
+
+    .node-sub {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      line-height: 1.28;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .blueprint-plate {
+      position: absolute;
+      z-index: 2;
+      border: 1px solid var(--line-strong);
+      background: color-mix(in srgb, var(--bg-raised) 90%, transparent);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .plate-title {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--faint);
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 6px;
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .legend-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 4px 8px;
+    }
+
+    .legend-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: var(--ink);
+    }
+
+    .conduit-key {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 6px;
+      padding-top: 6px;
+      border-top: 1px dashed var(--line);
+      font-family: var(--font-mono);
+      font-size: 9px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .conduit-swatch {
+      width: 14px;
+      height: 2px;
+      display: inline-block;
+      vertical-align: middle;
+      margin-right: 4px;
+    }
+
+    .seal-metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--line);
+      border: 1px solid var(--line);
+    }
+
+    .seal-cell {
+      background: var(--bg);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .seal-val {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.02em;
+      color: var(--ink-strong);
+      line-height: 1.1;
+    }
+
+    .seal-val--teal { color: var(--teal); }
+    .seal-val--accent { color: var(--app-ink); }
+
+    .seal-lbl {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: var(--muted);
+      line-height: 1.25;
+    }
+
+    .minimap {
+      position: absolute;
+      right: 14px;
+      bottom: 14px;
+      z-index: 35;
+      width: 222px;
+      height: 126px;
+      border: 1px solid var(--line-strong);
+      background: color-mix(in srgb, var(--bg-raised) 88%, transparent);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      box-shadow: var(--card-shadow-hover);
+      overflow: hidden;
+      cursor: crosshair;
+    }
+
+    .minimap-head {
+      height: 18px;
+      padding: 0 7px;
+      border-bottom: 1px solid var(--line);
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 9px;
+      letter-spacing: 0.12em;
+      color: var(--faint);
+    }
+
+    .minimap-body {
+      position: relative;
+      width: 220px;
+      height: 106px;
+    }
+
+    .minimap-svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .minimap-vp {
+      position: absolute;
+      border: 1.5px solid var(--accent);
+      background: color-mix(in srgb, var(--accent) 16%, transparent);
+      pointer-events: none;
+    }
+
+    .map-hint {
+      position: absolute;
+      left: 14px;
+      bottom: 14px;
+      z-index: 35;
+      padding: 6px 10px;
+      border: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg-raised) 86%, transparent);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      pointer-events: none;
+    }
+
+    /* ==========================================================================
+       MATRIX VIEW: Architectural Hairline Directory
+       ========================================================================== */
+    .matrix-shell {
+      display: none;
+      width: 100%;
+      max-width: 1320px;
+      margin: 0 auto;
+      border-left: 1px solid var(--line);
+      border-right: 1px solid var(--line);
+      flex: 1 0 auto;
+      padding-bottom: 64px;
+    }
+
+    body.mode-matrix .matrix-shell { display: block; }
+
+    .matrix-zone { border-bottom: 1px solid var(--line); }
+
+    .matrix-eyebrow {
+      position: sticky;
+      top: calc(var(--topbar-h) + 43px);
+      z-index: 25;
+      height: 36px;
+      padding: 0 22px;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg) 78%, transparent);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .matrix-eyebrow__left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 14px;
+      color: var(--ink-strong);
+    }
+
+    .matrix-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--line);
+    }
+
+    @media (max-width: 1040px) {
+      .matrix-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    @media (max-width: 680px) {
+      .matrix-grid { grid-template-columns: 1fr; }
+    }
+
+    .m-card {
+      background: var(--bg-raised);
+      padding: 16px 18px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      border-top: 3px solid transparent;
+      cursor: pointer;
+      transition: background-color 140ms ease;
+    }
+
+    .m-card:hover { background: var(--bg); }
+    .m-card[data-status="implemented"] { border-top-color: var(--st-implemented); }
+    .m-card[data-status="companion"] { border-top-color: var(--st-companion); }
+    .m-card[data-status="candidate"] { border-top-color: var(--st-candidate); }
+
+    .m-card__head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .m-card__title {
+      margin: 0;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 15.5px;
+      line-height: 1.25;
+      color: var(--ink-strong);
+    }
+
+    .m-card__en {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--faint);
+      margin-top: -4px;
+    }
+
+    .m-card__desc {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.52;
+      color: var(--muted);
+      flex: 1 1 auto;
+    }
+
+    .m-card__foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--line);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--faint);
+    }
+
+    .matrix-empty {
+      padding: 72px 24px;
+      text-align: center;
+      color: var(--muted);
+    }
+
+    /* ==========================================================================
+       SLIDE-OVER INSPECTOR DRAWER & WISHLIST TRAY
+       ========================================================================== */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 95;
+      background: var(--drawer-backdrop);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 180ms ease;
+    }
+
+    .drawer-backdrop.is-open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .drawer {
+      position: fixed;
+      top: var(--topbar-h);
+      right: 0;
+      bottom: 0;
+      z-index: 100;
+      width: min(490px, 100vw);
+      background: var(--bg-raised);
+      border-left: 1px solid var(--line-strong);
+      display: flex;
+      flex-direction: column;
+      transform: translateX(100%);
+      transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+      box-shadow: -12px 0 36px rgba(0, 0, 0, 0.18);
+    }
+
+    .drawer.is-open { transform: translateX(0); }
+
+    .drawer-head {
+      flex-shrink: 0;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--line);
+      background: var(--bg);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .drawer-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--faint);
+      margin-bottom: 4px;
+    }
+
+    .drawer-title {
+      margin: 0;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 18px;
+      line-height: 1.25;
+      color: var(--ink-strong);
+    }
+
+    .drawer-subtitle {
+      margin: 3px 0 0;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .drawer-close {
+      width: 30px;
+      height: 30px;
+      flex-shrink: 0;
+      border: 1px solid var(--line);
+      background: var(--bg-raised);
+      color: var(--ink);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 16px;
+      transition: all 120ms ease;
+    }
+
+    .drawer-close:hover {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .drawer-body {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 16px 18px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .badge-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .origin-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--ink);
+    }
+
+    .insp-sec {
+      border-top: 1px solid var(--line);
+      padding-top: 12px;
+    }
+
+    .insp-sec__title {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--faint);
+      margin: 0 0 7px;
+    }
+
+    .insp-text {
+      margin: 0;
+      font-size: 13.5px;
+      line-height: 1.62;
+      color: var(--ink);
+    }
+
+    .kv-list {
+      display: flex;
+      flex-direction: column;
+      border: 1px solid var(--line);
+      background: var(--bg);
+    }
+
+    .kv-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--line);
+      font-size: 12px;
+    }
+
+    .kv-row:last-child { border-bottom: none; }
+    .kv-key {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--faint);
+      flex-shrink: 0;
+    }
+
+    .kv-val {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-strong);
+      text-align: right;
+      word-break: break-word;
+    }
+
+    .code-box {
+      border: 1px solid var(--line);
+      background: var(--bg);
+    }
+
+    .code-box__bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 5px 10px;
+      border-bottom: 1px solid var(--line);
+      background: var(--bg-sunken);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    .code-copy {
+      padding: 2px 7px;
+      border: 1px solid var(--line);
+      background: var(--bg-raised);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+    }
+
+    .code-copy:hover { background: var(--invert-bg); color: var(--invert-fg); }
+
+    .code-box pre {
+      margin: 0;
+      padding: 10px 12px;
+      overflow-x: auto;
+      font-size: 11.5px;
+      line-height: 1.55;
+      color: var(--ink);
+    }
+
+    .syn-kw { color: var(--syn-kw); font-weight: 600; }
+    .syn-fn { color: var(--syn-fn); }
+    .syn-str { color: var(--syn-str); }
+    .syn-cmt { color: var(--syn-cmt); }
+
+    .rel-group {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .rel-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .rel-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 8px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink);
+      transition: all 120ms ease;
+    }
+
+    .rel-chip:hover {
+      border-color: var(--accent);
+      background: var(--st-companion-bg);
+      color: var(--accent-ink);
+    }
+
+    .rel-chip--down:hover {
+      border-color: var(--teal);
+      background: var(--st-implemented-bg);
+      color: var(--teal);
+    }
+
+    .drawer-foot {
+      flex-shrink: 0;
+      padding: 12px 18px;
+      border-top: 1px solid var(--line);
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn-block {
+      flex: 1 1 auto;
+      height: 38px;
+      padding: 0 14px;
+      border: 1px solid var(--line-strong);
+      background: var(--bg-raised);
+      color: var(--ink-strong);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      transition: all 130ms ease;
+    }
+
+    .btn-block:hover {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .btn-block--primary {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .btn-block--primary:hover {
+      background: var(--app);
+      border-color: var(--app);
+      color: #ffffff;
+    }
+
+    .btn-block--candidate {
+      background: var(--st-candidate);
+      color: #ffffff;
+      border-color: var(--st-candidate);
+    }
+
+    .btn-block--candidate:hover { filter: brightness(1.1); }
+
+    .btn-block--added {
+      background: var(--st-implemented-bg);
+      color: var(--st-implemented);
+      border-color: var(--st-implemented);
+    }
+
+    .wish-item {
+      border: 1px solid var(--line);
+      background: var(--bg);
+      padding: 10px 12px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .wish-item__main { min-width: 0; cursor: pointer; }
+    .wish-item__title {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 13.5px;
+      color: var(--ink-strong);
+    }
+    .wish-item__meta {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .wish-rm {
+      padding: 3px 7px;
+      border: 1px solid var(--line);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .wish-rm:hover { border-color: #ef4444; color: #ef4444; }
+
+    .wish-preview {
+      border: 1px solid var(--line);
+      background: var(--bg);
+      padding: 10px 12px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.55;
+      color: var(--muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 210px;
+      overflow-y: auto;
+    }
+
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 24px;
+      z-index: 150;
+      transform: translate(-50%, 16px);
+      opacity: 0;
+      pointer-events: none;
+      padding: 9px 16px;
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border: 1px solid var(--line-strong);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      transition: opacity 160ms ease, transform 160ms ease;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.25);
+    }
+
+    .toast.is-show {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+
+    @media (max-width: 960px) {
+      .hud-stats { display: none; }
+      .minimap { display: none; }
+      .map-hint { display: none; }
+      .search-input { width: 180px; }
+    }
+  </style>
+</head>
+<body class="mode-map">
+
+  <!-- Sticky 48px Liquid-Glass Topbar -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand-cell" id="brand-reset" title="Reset View">
+        <img class="brand-logo" src="assets/gribx-logo.svg?v=0.7.1" alt="GribX logo" width="26" height="26" />
+        <div class="brand-title">
+          <span>Grib<span class="accent">X</span></span>
+          <span class="brand-tag" data-i18n="brand.tag">ATLAS</span>
+        </div>
+      </div>
+
+      <div class="view-switch" role="tablist" aria-label="View Switcher">
+        <button type="button" id="btn-view-map" class="view-btn is-active" data-view="map" data-i18n="view.map">Maze Map</button>
+        <button type="button" id="btn-view-matrix" class="view-btn" data-view="matrix" data-i18n="view.matrix">Matrix View</button>
+      </div>
+
+      <div class="hud-stats" id="hud-stats" aria-label="Live coverage statistics"></div>
+    </div>
+
+    <div class="topbar-right">
+      <button type="button" id="btn-wishlist" class="wishlist-btn" title="Issue Wishlist">
+        <span data-i18n="btn.wishlist">Issue Wishlist</span>
+        <span class="wishlist-count" id="wishlist-count">0</span>
+      </button>
+
+      <div class="seg-group" role="group" aria-label="Language switcher">
+        <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+        <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+      </div>
+
+      <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle Theme">
+        <span id="theme-icon" aria-hidden="true">◐</span>
+      </button>
+
+      <a class="github-cta github-cta--muted hud-label" href="index.html">
+        <span data-i18n="nav.home">← DOCS</span>
+      </a>
+
+      <a class="github-cta hud-label" href="https://github.com/skyborn-org/gribx" target="_blank" rel="noopener noreferrer">
+        <span>GITHUB</span>
+        <span aria-hidden="true">↗</span>
+      </a>
+    </div>
+  </header>
+
+  <!-- Sticky Filter & Search Control Bar -->
+  <section class="control-bar" aria-label="Filters and search">
+    <div class="filter-group" id="status-filters"></div>
+    <div class="ctrl-right">
+      <select id="origin-filter" class="origin-select" aria-label="Domain filter"></select>
+      <div class="search-box">
+        <input type="text" id="search-input" class="search-input" autocomplete="off" spellcheck="false" />
+        <button type="button" id="search-clear" class="search-clear" aria-label="Clear search">×</button>
+      </div>
+      <button type="button" id="match-jump" class="match-indicator" title="Jump to next matching module"></button>
+    </div>
+  </section>
+
+  <!-- VIEW 1: Interactive God's-Eye Architectural Maze Map -->
+  <main class="map-shell" id="map-shell">
+    <div class="wing-ribbon">
+      <div class="wing-tabs" id="wing-tabs"></div>
+      <div class="canvas-controls">
+        <button type="button" id="zoom-out" class="zoom-btn" title="Zoom out (-)">−</button>
+        <span id="zoom-readout" class="zoom-readout">60%</span>
+        <button type="button" id="zoom-in" class="zoom-btn" title="Zoom in (+)">+</button>
+        <button type="button" id="zoom-100" class="zoom-btn" title="100% scale">1:1</button>
+        <button type="button" id="zoom-fit" class="zoom-btn" data-i18n="btn.fit">Fit All</button>
+      </div>
+    </div>
+
+    <div class="viewport" id="viewport">
+      <div class="world" id="world">
+        <svg class="conduit-svg" id="conduit-svg" viewBox="0 0 2212 1136"></svg>
+        <div id="wings-layer"></div>
+        <div id="nodes-layer"></div>
+        <div id="plates-layer"></div>
+      </div>
+
+      <div class="map-hint" id="map-hint" data-i18n="map.hint">
+        Wheel to zoom · Drag to pan · Click any chamber to trace conduits &amp; inspect · Double-click to fit
+      </div>
+
+      <div class="minimap" id="minimap" aria-label="Architecture minimap">
+        <div class="minimap-head">
+          <span data-i18n="minimap.title">OVERVIEW MAP</span>
+          <span id="minimap-coords">2212×1136</span>
+        </div>
+        <div class="minimap-body" id="minimap-body">
+          <svg class="minimap-svg" id="minimap-svg" viewBox="0 0 2212 1136"></svg>
+          <div class="minimap-vp" id="minimap-vp"></div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- VIEW 2: Architectural Matrix Directory -->
+  <main class="matrix-shell" id="matrix-shell" aria-label="Architecture matrix view"></main>
+
+  <!-- Backdrop -->
+  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+
+  <!-- Slide-Over Module Inspector Drawer -->
+  <aside class="drawer" id="inspector-drawer" aria-label="Module detail inspector">
+    <div class="drawer-head">
+      <div style="min-width:0;">
+        <div class="drawer-eyebrow" id="insp-eyebrow"></div>
+        <h2 class="drawer-title" id="insp-title"></h2>
+        <div class="drawer-subtitle" id="insp-subtitle"></div>
+      </div>
+      <button type="button" class="drawer-close" id="insp-close" aria-label="Close inspector">×</button>
+    </div>
+    <div class="drawer-body" id="insp-body"></div>
+    <div class="drawer-foot" id="insp-foot"></div>
+  </aside>
+
+  <!-- Slide-Over Wishlist Tray -->
+  <aside class="drawer" id="wishlist-drawer" aria-label="Issue wishlist tray">
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-eyebrow" data-i18n="wish.eyebrow">SKYBORN-ORG/GRIBX · ISSUE BUILDER</div>
+        <h2 class="drawer-title" data-i18n="wish.title">Issue Wishlist Tray</h2>
+        <div class="drawer-subtitle" id="wish-sub"></div>
+      </div>
+      <button type="button" class="drawer-close" id="wish-close" aria-label="Close wishlist">×</button>
+    </div>
+    <div class="drawer-body" id="wish-body"></div>
+    <div class="drawer-foot" id="wish-foot"></div>
+  </aside>
+
+  <!-- Toast -->
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+  (function () {
+    'use strict';
+
+    var REPO_URL = 'https://github.com/skyborn-org/gribx';
+
+    var I18N = {
+      zh: {
+        'brand.tag': '架构图谱',
+        'view.map': '迷宫地图 Map',
+        'view.matrix': '架构矩阵 Matrix',
+        'btn.wishlist': '待建 Issue 清单',
+        'btn.fit': '全局 Fit',
+        'nav.home': '← 返回主页',
+        'map.hint': '滚轮缩放 · 拖拽平移 · 点击模块查看原理与上下游通路 · 双击画布自适应全局',
+        'minimap.title': '全局缩略图',
+        'wish.eyebrow': 'SKYBORN-ORG/GRIBX · ISSUE 清单生成器',
+        'wish.title': '待建 Issue 选购清单',
+        'search.placeholder': '搜索 Crate / GribJump / GribWriter / GribCatalog / 5.40 / CLI...',
+        'filter.all': '全部',
+        'origin.all': '全部域',
+        'insp.what': '职责与解决的核心痛点',
+        'insp.math': '底层机制与工程实现',
+        'insp.placement': 'Crate 落位与接口契约',
+        'insp.code': '调用示例 / CLI 用法',
+        'insp.links': '关联上下游模块（点击跳转定位）',
+        'insp.upstreamDir': '上游依赖',
+        'insp.downstreamDir': '下游驱动',
+        'insp.noLinks': '独立底座模块',
+        'insp.rustCrate': 'Rust Crate / 模块',
+        'insp.pythonApi': 'Python / CLI 接口',
+        'insp.upstreamSrc': '规范与源码锚点',
+        'insp.copy': '复制代码',
+        'insp.copied': '已复制',
+        'insp.addWish': '＋ 加入待建 Issue 清单',
+        'insp.removeWish': '✓ 已在清单中（点击移出）',
+        'insp.viewRepo': '查看仓库源码 ↗',
+        'insp.locateMap': '在地图上定位',
+        'wish.empty': '尚未选择任何待探索模块。浏览迷宫地图或架构矩阵时，点击紫色「可探索」模块上的「＋」按钮即可加入清单，随后一键生成提示词提交 GitHub Issue。',
+        'wish.copyPrompt': '复制给 AI 开 Issue',
+        'wish.clear': '清空清单',
+        'wish.preview': '即将复制的 AI 提示词预览',
+        'wish.subZero': '已选 0 项 · 挑选可探索扩展模块',
+        'wish.subCount': '已选 {n} 项 · 一键复制即可发给 AI 提 Issue',
+        'toast.added': '已加入「待建 Issue 清单」',
+        'toast.removed': '已从清单移除',
+        'toast.copiedPrompt': '已复制 AI 开 Issue 提示词到剪贴板！',
+        'toast.copiedCode': '代码片段已复制到剪贴板',
+        'toast.cleared': '已清空待建 Issue 清单',
+        'match.found': '匹配 {n} 项 · 定位 ↵',
+        'match.zero': '0 项匹配',
+        'matrix.empty': '当前筛选条件下暂无匹配模块。',
+        'matrix.reset': '重置筛选条件',
+        'plate.legendTitle': '架构图例与数据流导轨',
+        'plate.legendSub': '8 WINGS · 57 CHAMBERS',
+        'plate.upFlow': '上游流',
+        'plate.downFlow': '下游流',
+        'plate.plannedEdge': '规划通路',
+        'plate.sealTitle': '零 C 依赖 WMO 验真底座',
+        'plate.sealSub': '4 CRATES · 15 CLI',
+        'seal.parity': 'WMO 比特级验真',
+        'seal.speedup': '多网格实测加速比',
+        'seal.cli': '零子进程 CLI 命令',
+        'seal.wheel': '自包含纯 Rust Wheel'
+      },
+      en: {
+        'brand.tag': 'ATLAS',
+        'view.map': 'Maze Map',
+        'view.matrix': 'Matrix View',
+        'btn.wishlist': 'Issue Wishlist',
+        'btn.fit': 'Fit All',
+        'nav.home': '← DOCS',
+        'map.hint': 'Wheel to zoom · Drag to pan · Click any chamber to trace conduits & inspect · Double-click to fit',
+        'minimap.title': 'OVERVIEW MAP',
+        'wish.eyebrow': 'SKYBORN-ORG/GRIBX · ISSUE BUILDER',
+        'wish.title': 'Issue Wishlist Tray',
+        'search.placeholder': 'Search Crate / GribJump / GribWriter / GribCatalog / 5.40 / CLI...',
+        'filter.all': 'All',
+        'origin.all': 'All Domains',
+        'insp.what': 'Responsibility & Engineering Pain Points Solved',
+        'insp.math': 'Under-the-Hood Mechanism & Guarantees',
+        'insp.placement': 'Crate Placement & Interface Contract',
+        'insp.code': 'Usage Example / CLI Invocation',
+        'insp.links': 'Connected Upstream & Downstream Chambers',
+        'insp.upstreamDir': 'Upstream',
+        'insp.downstreamDir': 'Downstream',
+        'insp.noLinks': 'Standalone foundation module',
+        'insp.rustCrate': 'Rust Crate / Module',
+        'insp.pythonApi': 'Python / CLI API',
+        'insp.upstreamSrc': 'Spec & Source Anchor',
+        'insp.copy': 'COPY',
+        'insp.copied': 'COPIED',
+        'insp.addWish': '+ Add to Issue Wishlist',
+        'insp.removeWish': '✓ In Wishlist (Click to Remove)',
+        'insp.viewRepo': 'Browse Repository ↗',
+        'insp.locateMap': 'Locate on Map',
+        'wish.empty': 'No explorable modules selected yet. Click the "+" button on any purple Explorable chamber to collect modules, then copy a ready-to-send prompt to file GitHub Issues.',
+        'wish.copyPrompt': 'Copy Prompt for AI Issue Creation',
+        'wish.clear': 'Clear List',
+        'wish.preview': 'Prompt Preview',
+        'wish.subZero': '0 selected · Pick explorable modules from the maze',
+        'wish.subCount': '{n} selected · One-click copy to file GitHub Issues',
+        'toast.added': 'Added to Issue Wishlist',
+        'toast.removed': 'Removed from Issue Wishlist',
+        'toast.copiedPrompt': 'AI Issue prompt copied to clipboard!',
+        'toast.copiedCode': 'Code snippet copied to clipboard',
+        'toast.cleared': 'Issue Wishlist cleared',
+        'match.found': '{n} matches · Jump ↵',
+        'match.zero': '0 matches',
+        'matrix.empty': 'No modules match the active filters.',
+        'matrix.reset': 'Reset Filters',
+        'plate.legendTitle': 'LEGEND & CONDUITS',
+        'plate.legendSub': '8 WINGS · 57 CHAMBERS',
+        'plate.upFlow': 'Upstream',
+        'plate.downFlow': 'Downstream',
+        'plate.plannedEdge': 'Planned',
+        'plate.sealTitle': 'ZERO-C WMO VERIFIED FOUNDATION',
+        'plate.sealSub': '4 CRATES · 15 CLI',
+        'seal.parity': 'WMO Parity vs ecCodes',
+        'seal.speedup': 'Multi-Grid Speedup',
+        'seal.cli': 'Pure-Rust CLI Commands',
+        'seal.wheel': 'Standalone Wheel'
+      }
+    };
+
+    var STATUS_ORDER = ['implemented', 'companion', 'candidate'];
+
+    var STATUS_META = {
+      implemented: { zh: '已内置 · 纯 Rust', en: 'Implemented · Rust', shortZh: '纯 Rust', shortEn: 'Rust', cssVar: '--st-implemented' },
+      companion: { zh: '生态桥接 / 可选', en: 'Bridge / Opt-In', shortZh: '桥接/可选', shortEn: 'Bridge', cssVar: '--st-companion' },
+      candidate: { zh: '可探索扩展', en: 'Explorable', shortZh: '可探索', shortEn: 'Explore', cssVar: '--st-candidate' }
+    };
+
+    var ORIGIN_META = {
+      rust_crates: { zh: '4 大 Rust Crate 与资源规划', en: '4 Rust Crates & Planner' },
+      templates_tables: { zh: 'GRIB1/2 模板、表与网格投影', en: 'Templates, Tables & Grids' },
+      codecs_io: { zh: '编解码器与流式读写/目录', en: 'Codecs, Streaming & Catalog' },
+      spatial_bridges: { zh: '空间提取、CF CRS 与 Arrow', en: 'Spatial, CF CRS & Arrow' },
+      python_cli: { zh: 'Python / xarray 与 15-CLI', en: 'Python / xarray & 15-CLI' }
+    };
+
+    var ZONES = [
+      { id: 'z0', code: 'Z0', titleZh: 'Workspace Crates 与资源规划器', titleEn: 'Workspace Crates & Resource Planner', x: 40, y: 40, w: 296, h: 544, cols: 1, cardW: 256, cardH: 84 },
+      { id: 'z1', code: 'Z1', titleZh: 'GRIB1/GRIB2 表、模板与网格投影', titleEn: 'GRIB1/GRIB2 Tables, PDTs & Projections', x: 396, y: 40, w: 552, h: 448, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z2', code: 'Z2', titleZh: '纯 Rust GRIB1 & GRIB2 数据编解码器', titleEn: 'Pure-Rust GRIB1 & GRIB2 Data Codecs', x: 396, y: 548, w: 552, h: 544, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z3', code: 'Z3', titleZh: 'GribJump、GribWriter、GribCatalog 与容器', titleEn: 'GribJump, GribWriter, GribCatalog & Containers', x: 1008, y: 40, w: 552, h: 640, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z4', code: 'Z4', titleZh: 'Polytope、Nearest、CF-1.8 CRS 与 Arrow', titleEn: 'Polytope, Nearest, CF-1.8 CRS & Arrow', x: 1008, y: 740, w: 552, h: 352, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z5', code: 'Z5', titleZh: 'Python API、FieldList 与 xarray 后端', titleEn: 'Python API, FieldList & xarray Backend', x: 1620, y: 40, w: 552, h: 352, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z6', code: 'Z6', titleZh: '15 条零子进程纯 Rust CLI 命令', titleEn: '15 Pure-Rust CLI Subcommands', x: 1620, y: 452, w: 552, h: 448, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z7', code: 'Z7', titleZh: '比特级对拍验真与严格校验', titleEn: 'Bit-Exact Parity & Strict Validation', x: 40, y: 644, w: 296, h: 256, cols: 1, cardW: 256, cardH: 84 }
+    ];
+
+    var MODULES = [
+      // ===================== Z0: Workspace Crates & Resource Planner =====================
+      {
+        id: 'crate_gribx_defc', zone: 'z0', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'rust_crates',
+        titleZh: 'gribx-defc 离线定义编译 Crate',
+        titleEn: 'gribx-defc Definition Compiler Crate',
+        shortTag: 'rust/gribx-defc · .def/.table -> EncodedRegistry',
+        whatZh: '纯 Rust 离线解析与编译 WMO / ecCodes `.def` 概念规则和 `.table` 代码表为紧凑二进制格式（EncodedRegistry），构建期一次编译即可嵌入轮子，运行时零磁盘定义文件扫描。',
+        whatEn: 'Pure-Rust parser and offline binary compiler converting ecCodes .def concept rules and .table code tables into a compact EncodedRegistry binary.',
+        mathZh: '将 EDITION_GRIB1 / EDITION_GRIB2 概念树、条件谓词（PredicateDef）及代码表压缩序列化为 zstd 二进制流，支持自定义 definitions_path 热覆盖。',
+        mathEn: 'Serializes concept rules, predicates, and WMO code tables into compact bitpacked scopes (MODE_MAIN / MODE_LEGACY / MODE_LTE33 / MODE_CHEMSPLIT).',
+        upstream: 'Workspace crate #1 (rust/gribx-defc)',
+        rust: 'rust/gribx-defc/src/{lib,compiler,format,parser}.rs',
+        api: 'compile_definitions_dir, parse_concept_def, parse_code_table',
+        code: '# Compiles WMO/ecCodes .def & .table assets into compact binary registry\nimport gribx\nprint(gribx.registry_info())',
+        keywords: 'gribx-defc crate compiler format parser EncodedRegistry def table'
+      },
+      {
+        id: 'crate_gribx_registry', zone: 'z0', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'rust_crates',
+        titleZh: 'gribx-registry 内置 WMO 注册表 Crate',
+        titleEn: 'gribx-registry Runtime Registry Crate',
+        shortTag: 'rust/gribx-registry · eccodes-defs.bin.zst · Dispatch',
+        whatZh: '内置 `eccodes-defs.bin.zst` 嵌入式注册表与概念求值引擎，在内存中直接解析 GRIB1/GRIB2 要素 shortName、单位、层次类型（typeOfLevel）与 WMO 时间语义，彻底摆脱外部 share/eccodes/definitions 目录。',
+        whatEn: 'Embeds eccodes-defs.bin.zst directly inside the wheel and evaluates concept rules, GRIB1/GRIB2 metadata dispatch, and WMO time semantics in pure Rust.',
+        mathZh: '通过 FieldLookup/FieldMap 对 GRIB Section 字段执行惰性求值与短名分发（resolve_grib1 / resolve_grib2），并支持运行期传入自定义 definitions_path。',
+        mathEn: 'Evaluates FieldMap predicates via resolve_grib1 / resolve_grib2 with optional user definitions_path overlay.',
+        upstream: 'Workspace crate #2 (rust/gribx-registry)',
+        rust: 'rust/gribx-registry/src/{lib,dispatch,eval,loader,time}.rs',
+        api: 'Registry, resolve_grib1, resolve_grib2, lookup_grib2_param, registry_info',
+        code: 'import gribx\nmeta = gribx.lookup_grib2_param(discipline=0, category=0, number=0)\nprint(meta)',
+        keywords: 'gribx-registry crate eccodes-defs.bin.zst WMO dispatch eval loader time'
+      },
+      {
+        id: 'crate_gribx_core', zone: 'z0', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'rust_crates',
+        titleZh: 'gribx-core 核心解码与引擎 Crate',
+        titleEn: 'gribx-core Zero-Copy Core Engine Crate',
+        shortTag: 'rust/gribx-core · 26 Modules · Decode/Encode/Catalog',
+        whatZh: 'gribx 的核心算力底座：集成零拷贝报文扫描、73 键提取、全系列 GRIB1/GRIB2 编解码、GribJump、GribWriter、GribCatalog、资源规划器、Polytope、Nearest、压缩容器与校验过滤引擎。',
+        whatEn: 'Zero-copy GRIB1/GRIB2 scanner, 73-key metadata extractor, grid generators, all data codecs, GribJump, GribWriter, GribCatalog, planner, Polytope, and validation engine.',
+        mathZh: '以 `OutputSlice` 直接写回目标内存视图，借助 Rayon 多线程与 `memmap2` 实现无锁并行解码与零中间缓冲拷贝。',
+        mathEn: 'Uses OutputSlice direct-to-buffer scattering, Rayon thread pools, and lock-free mmap/positioned reads across 26 core submodules.',
+        upstream: 'Workspace crate #3 (rust/gribx-core)',
+        rust: 'rust/gribx-core/src/{lib,header,decode,encode,grid,catalog,planner,...}.rs',
+        api: 'GribFile, JumpPlan, EncodeJob, GribCatalog, IoBudgetPlan',
+        code: 'import gribx\nidx = gribx.GribIndex.open("forecast_levels.grib")\nprint(len(idx))',
+        keywords: 'gribx-core crate scanner decode encode grid catalog planner polytope'
+      },
+      {
+        id: 'crate_gribx_py', zone: 'z0', r: 3, c: 0, span: 1,
+        status: 'implemented', origin: 'rust_crates',
+        titleZh: 'gribx-py PyO3 扩展 Crate (_gribx_rs)',
+        titleEn: 'gribx-py PyO3 Extension Crate (_gribx_rs)',
+        shortTag: 'rust/gribx-py · <3 MiB Wheel · GIL-Free FFI',
+        whatZh: '通过 PyO3 与 rust-numpy 暴露 `_gribx_rs` 原生扩展，在重型扫描、解码、写入、目录与规划热路径释放 Python GIL，打包为不足 3 MiB 的自包含跨平台 Wheel。',
+        whatEn: 'PyO3 extension (_gribx_rs) releasing the Python GIL across decode, writer, catalog, planner, and Arrow C Data Interface hot paths in a <3 MiB wheel.',
+        mathZh: '统一经由 `ffi.rs` 受控释放 GIL 并分配目标 NumPy 数组，杜绝分散的裸 `detach` 导致线程预算失控。',
+        mathEn: 'Routes GIL release through scoped/serial helpers in ffi.rs paired with [profile.dist] fat LTO and opt-level="s" on glue crates.',
+        upstream: 'Workspace crate #4 (rust/gribx-py)',
+        rust: 'rust/gribx-py/src/{lib,ffi,arrow_ffi,catalog,planner,writer}.rs',
+        api: 'gribx._gribx_rs (GribIndex, _RustGribWriter, GribArrowArray)',
+        code: 'import gribx\nprint(gribx.__version__)',
+        keywords: 'gribx-py crate PyO3 _gribx_rs GIL ffi arrow_ffi wheel <3 MiB'
+      },
+      {
+        id: 'feat_resource_planner', zone: 'z0', r: 4, c: 0, span: 1,
+        status: 'implemented', origin: 'rust_crates',
+        titleZh: '动态资源规划器与预算策略 (FullPos 互通)',
+        titleEn: 'Dynamic Resource Planner & Budget Policy',
+        shortTag: 'probe_system_memory · resource_budget · FullPos Interop',
+        whatZh: '零子进程探测 OS、cgroup v1/v2、Slurm/PBS/LSF/SGE 限额与 NUMA 拓扑，基于防溢出 u128 规划 I/O 波前与进程池预算，并通过 `resource_budget()` 零耦合兼容 FullPos 鸭子类型计划。',
+        whatEn: 'Zero-subprocess OS/cgroup/HPC memory & NUMA probe, overflow-safe u128 IoBudgetPlan / WorkerPoolPlan, scoped resource_budget(), and duck-typed FullPos plan interoperability.',
+        mathZh: '依据 `GRIBX_*` -> `SKYBORN_*` -> `FULLPOS_*` 环境变量优先级与低内存安全上限（`low_ram_ceiling_bytes` / `ultra_low_ram_ceiling_bytes`）实时收敛波前字节。',
+        mathEn: 'Resolves GRIBX_* -> SKYBORN_* -> FULLPOS_* precedence without double-dividing per_worker_budget_bytes on external FullPos plans.',
+        upstream: 'rust/gribx-core/src/planner.rs · src/gribx/planner.py',
+        rust: 'rust/gribx-core/src/planner.rs (SystemMemoryInfo, IoBudgetPlan, ActiveResourceBudget)',
+        api: 'probe_system_memory, plan_io_budget, plan_worker_pool, resource_budget',
+        code: 'import gribx\nmem = gribx.probe_system_memory()\nplan = gribx.plan_io_budget(message_count=200, points_per_message=1_038_240)\nwith gribx.resource_budget(plan, low_ram_ceiling_bytes=32 * 1024**3):\n    mf = gribx.open_mfdataset("runs/*.grib2", parallel=True, chunks="plan")',
+        keywords: 'planner PlannerPolicy resource_budget probe_system_memory IoBudgetPlan WorkerPoolPlan FullPos cgroup Slurm NUMA u128'
+      },
+
+      // ===================== Z7: Bit-Exact Parity & Strict Validation =====================
+      {
+        id: 'feat_parity_suite', zone: 'z7', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'python_cli',
+        titleZh: 'WMO 比特级验真 (max_abs = 0.0)',
+        titleEn: 'Bit-Exact WMO Parity (max_abs = 0.0)',
+        shortTag: 'vs ecCodes 2.50 · 38.3× Speedup · Zero .idx',
+        whatZh: '在全系列 GRIB1/GRIB2 打包模板与投影上对照 ecCodes 2.50 验证实现 `max_abs = 0.0` 比特级一致，同时在 3.63 GiB 多网格归档上实现 2.61 s vs 99.85 s（38.3×）加速。',
+        whatEn: 'Verified max_abs = 0.0 parity against ecCodes 2.50 across GRIB1/GRIB2 codecs and projections, achieving 38.3× speedup (2.61 s vs 99.85 s on 3.63 GiB multi-grid GRIB).',
+        mathZh: '覆盖 5.53 Bi-Fourier、5.1、5.40000/5.40010、5.50000–5.50002、<=64-bit Simple/Complex、5.40 JPEG2000、雷达 3.120、二十面体 3.100 与 GRIB1 二阶打包（含 ldn 17/23）。',
+        mathEn: 'Covers 5.53 Bi-Fourier, 5.1, 5.40000/5.40010, 5.50000–5.50002, <=64-bit Simple/Complex, 5.40 J2K, 3.120 radar, 3.100 icosahedral, and GRIB1 second-order + ldn 17/23.',
+        upstream: 'README.md Benchmarks · rust/gribx-core/tests/',
+        rust: 'tests/ · benchmarks/',
+        api: 'compare_grib("in.grib2", "out.grib2", atol=0.0)',
+        code: 'rep = gribx.compare_grib("ref.grib2", "out.grib2", atol=0.0)\nassert rep["is_equal"] and rep["global_max_abs"] == 0.0',
+        keywords: 'parity max_abs 0.0 ecCodes 38.3x speedup benchmark'
+      },
+      {
+        id: 'feat_check_validate', zone: 'z7', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: '纯 Rust 结构与 Section 7 严格校验',
+        titleEn: 'Structural & Strict Section 7 Validation',
+        shortTag: 'check_grib · compare_grib · validate_grib_bytes',
+        whatZh: '纯 Rust 实现结构头校验（Section 0–8 边界、7777 终结符、长度一致性）与 `--strict` 模式全报文 Section 7 真实解码检查，即时识别截断或损坏报文。',
+        whatEn: 'Pure-Rust structural integrity checks (Section 0–8 bounds, 7777 marker) and strict=True Section 7 payload decoding validation.',
+        mathZh: '支持批量文件并行扫描以及内存字节流即时校验（validate_grib_bytes），返回逐报文错误定位报告。',
+        mathEn: 'Supports parallel file validation and in-memory validate_grib_bytes without spawning external tools.',
+        upstream: 'rust/gribx-core/src/validate.rs · src/gribx/filter.py',
+        rust: 'rust/gribx-core/src/validate.rs',
+        api: 'check_grib(path, strict=True), validate_grib_files, validate_grib_bytes',
+        code: 'val = gribx.check_grib("era5_24h.grib2", strict=True)\nprint(val["ok"], val["message_count"])',
+        keywords: 'check_grib validate_grib_files validate_grib_bytes strict 7777'
+      },
+
+      // ===================== Z1: GRIB1/GRIB2 Tables, PDTs & Projections =====================
+      {
+        id: 'feat_header_scanner', zone: 'z1', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'templates_tables',
+        titleZh: '零 .idx 内存扫描与 Linux MADV_WILLNEED',
+        titleEn: 'Zero-.idx Scanner & Linux MADV_WILLNEED',
+        shortTag: 'header.rs · 73-Key Meta · Coalesced Prefetch',
+        whatZh: '在内存中直接并行扫描 GRIB1/GRIB2 Section 0–8 与子报文边界，一次提取 73 个核心元数据键并淘汰 `.idx` 伴生索引文件；在 Linux 下通过合并 `MADV_WILLNEED` 预取消除冷读卡顿。',
+        whatEn: 'Parallel in-memory GRIB1/GRIB2 Section 0–8 and multi-field submessage scanner extracting 73 metadata keys with zero .idx files and Linux MADV_WILLNEED prefetch.',
+        mathZh: '先将零散物理页请求合并为连续预取窗口，再交由 Rayon 线程池并行解码或索引，大幅压低 NFS / 本地冷盘系统调用延迟。',
+        mathEn: 'Coalesces adjacent page ranges before issuing madvise(MADV_WILLNEED) on Linux mmap handles.',
+        upstream: 'rust/gribx-core/src/header.rs',
+        rust: 'rust/gribx-core/src/header.rs',
+        api: 'GribIndex.open(path), probe_file, scan_bytes, open_and_resolve_files_parallel',
+        code: 'idx = gribx.GribIndex.open("forecast_levels.grib")\nprint(idx.metadata(0))',
+        keywords: 'header scanner zero idx MADV_WILLNEED mmap 73-key metadata submessage'
+      },
+      {
+        id: 'feat_mars_sec2', zone: 'z1', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'templates_tables',
+        titleZh: 'WMO / MARS 参数表与 Section 2 本地段',
+        titleEn: 'WMO / MARS Tables & Section 2 Local-Use',
+        shortTag: 'mars.rs · local_sec2.rs · definitions_path',
+        whatZh: '完整解析 GRIB1 与 GRIB2 MARS Section 2 本地扩展段（expver、class、stream、type 等）及 ECMWF/WMO 代码表，并支持通过 `definitions_path` 叠加自定义机构本地定义表。',
+        whatEn: 'Parses GRIB1/GRIB2 MARS Section 2 local-use headers (class, stream, expver) and WMO tables, with runtime custom definitions_path overlay support.',
+        mathZh: '支持原生 MARS 语法展开（如 `date=20240101/to/20240103/by/1`、`levelist=500/850`、`param=t`），用于筛选与目录查询。',
+        mathEn: 'Expands MARS date/step/levelist ranges directly in Rust (mars.rs) for filter_grib, FieldList.sel(), and CLI queries.',
+        upstream: 'rust/gribx-core/src/{mars,local_sec2}.rs',
+        rust: 'rust/gribx-core/src/{mars,local_sec2}.rs · src/gribx/_defs.py',
+        api: 'expand_mars_date_range, parse_grib2_section2, definitions_path=...',
+        code: 'fl = gribx.open_fieldlist("forecast.grib").sel(param="t", levtype="pl", levelist=[500, 850])',
+        keywords: 'MARS Section 2 local_sec2 definitions_path WMO tables expver stream'
+      },
+      {
+        id: 'feat_pdts', zone: 'z1', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'templates_tables',
+        titleZh: 'Section 4 产品定义模板 (PDT 4.0–4.91)',
+        titleEn: 'Section 4 Product Definition Templates (4.0–4.91)',
+        shortTag: 'pdt_ext.rs · Ensemble · Satellite · Chemical',
+        whatZh: '全面覆盖 WMO Section 4 PDT `4.0`–`4.91`：确定性与集合预报、百分位/分位数、气候统计、卫星通道辐射（4.31/4.32）、气溶胶光学（4.48/4.49）以及化学/后处理模板（4.51–4.91）。',
+        whatEn: 'Parses and encodes Section 4 PDTs 4.0–4.91 covering deterministic, ensemble, quantile, satellite radiance, aerosol optical, and chemical/post-processed fields.',
+        mathZh: '将时间步长统计区间（stepType / stat_proc）、双层表面（dual surface layer）与缩放整数编码统一映射为标准 CF 时间与垂直坐标。',
+        mathEn: 'Maps statistical intervals, dual surface layers, and scaled i32 values into CF time and vertical metadata.',
+        upstream: 'rust/gribx-core/src/pdt_ext.rs',
+        rust: 'rust/gribx-core/src/pdt_ext.rs',
+        api: 'parse_specialized_pdt, build_extended_section4, ExtendedPdtSpec',
+        code: '# Automatically decodes PDT 4.0..4.91 metadata (ensemble number, quantile, wavelength, etc.)\nds = gribx.open_dataset("ensemble_pdt.grib2")',
+        keywords: 'PDT 4.0 4.51 4.91 Section 4 ensemble satellite aerosol chemical quantile'
+      },
+      {
+        id: 'feat_grid_ll_gg', zone: 'z1', r: 1, c: 1, span: 1,
+        status: 'implemented', origin: 'templates_tables',
+        titleZh: '经纬度、高斯网格与旋转/拉伸网格',
+        titleEn: 'Lat/Lon, Gaussian (pl) & Rotated/Stretched Grids',
+        shortTag: 'regular_ll · reduced_gg · 3.1–3.5 · 3.41–3.43',
+        whatZh: '纯 Rust 生成正则/简化经纬度（`regular_ll` / `reduced_ll`）、正则/简化八面体高斯网格（`regular_gg` / `reduced_gg` 含 `pl` 数组）以及旋转与 Schmidt 拉伸球面网格坐标。',
+        whatEn: 'Generates coordinates for regular/reduced Lat/Lon, regular/reduced Gaussian (octahedral pl), and rotated/Schmidt-stretched grids (3.1–3.5, 3.41–3.43).',
+        mathZh: '通过高精度 Legendre 多项式牛顿迭代求解高斯纬度节点，与 WMO/ecCodes 坐标实现双精度一致。',
+        mathEn: 'Computes Gaussian latitudes via high-precision Legendre polynomial roots with scanning-mode normalization.',
+        upstream: 'rust/gribx-core/src/{grid,projections}.rs',
+        rust: 'rust/gribx-core/src/{grid,projections}.rs',
+        api: 'gaussian_latitudes, is_octahedral_pl, build_grid_coordinates',
+        code: 'gs = gribx.grid_spec("era5_reduced_gg.grib2")\nprint(gs["gridType"], gs.get("pl") is not None)',
+        keywords: 'regular_ll reduced_ll regular_gg reduced_gg octahedral pl rotated stretched 3.1 3.41'
+      },
+      {
+        id: 'feat_grid_proj', zone: 'z1', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'templates_tables',
+        titleZh: '圆锥、圆柱与卫星视角投影 (3.10–3.140)',
+        titleEn: 'Conic, Cylindrical & Space View Projections',
+        shortTag: 'Lambert · Albers · LAEA · Mercator · Polar · 3.90',
+        whatZh: '原生解析并解算球/椭球参考面下的墨卡托（3.10/3.13）、横轴墨卡托（3.12）、极射赤面（3.20/3.23）、兰伯特等角（3.30/3.33）、阿尔伯斯（3.31）、卫星视角（3.90）、赤道方位（3.110）与 LAEA（3.140）。',
+        whatEn: 'Parses and computes lat/lon coordinates for Mercator (3.10/3.13), Transverse Mercator (3.12), Polar Stereographic (3.20/3.23), Lambert (3.30/3.33), Albers (3.31), Space View (3.90), and LAEA (3.140).',
+        mathZh: '支持扁率椭球与球体地球形状（EarthShape），可直接衔接 `cf_grid_mapping=True` 生成对应 CF-1.8 投影参数与 WKT2。',
+        mathEn: 'Supports spherical and oblate spheroid EarthShape definitions and feeds directly into CF-1.8 grid_mapping generation.',
+        upstream: 'rust/gribx-core/src/projections.rs',
+        rust: 'rust/gribx-core/src/projections.rs',
+        api: 'parse_projection_section3, projection_latlons, EarthShape',
+        code: 'ds = gribx.open_dataset("lambert_nwp.grib2", cf_grid_mapping=True)\nprint(ds["crs"].attrs["grid_mapping_name"])',
+        keywords: 'Lambert 3.30 Albers 3.31 LAEA 3.140 Mercator 3.10 Transverse 3.12 Polar 3.20 Space View 3.90'
+      },
+      {
+        id: 'feat_grid_unstruct', zone: 'z1', r: 2, c: 1, span: 1,
+        status: 'implemented', origin: 'templates_tables',
+        titleZh: 'HEALPix · 二十面体 · 雷达 · Bi-Fourier LAM',
+        titleEn: 'HEALPix, Icosahedral, Radar & Bi-Fourier LAM',
+        shortTag: '3.150 HEALPix · 3.100/101 · 3.120 Radar · 3.61–3.63',
+        whatZh: '支持新一代天气/气候非结构化与区域网格：HEALPix（3.150，RING/NESTED）、二十面体（3.100）、ICON 非结构化 UUID（3.101）、雷达方位距离（3.120）、非规则（3.130）、Bi-Fourier LAM（3.61–3.63）与剖面 Hovmöller（3.1000–3.1200）。',
+        whatEn: 'Supports HEALPix (3.150), icosahedral (3.100), unstructured ICON UUID (3.101), radar azimuth-range (3.120), irregular lat/lon (3.130), Bi-Fourier LAM (3.61–3.63), and cross-section/Hovmöller (3.1000–3.1200).',
+        mathZh: '内置纯 Rust HEALPix RING/NESTED 像素球面反演及 UUID 十六进制解析，并与 Polytope 稀疏多边形/轨迹提取直连。',
+        mathEn: 'Implements native HEALPix RING/NESTED lat/lon mapping and UUID resolution directly feeding Polytope polygon/trajectory extraction.',
+        upstream: 'rust/gribx-core/src/{healpix,grids_ext,projections}.rs',
+        rust: 'rust/gribx-core/src/{healpix,grids_ext}.rs',
+        api: 'healpix_latlons, BiFourierGridInfo, RadarRadial, UnstructuredGrid',
+        code: 'gs = gribx.grid_spec("healpix_icon.grib2")\nprint(gs["gridType"], gs.get("Nside"))',
+        keywords: 'HEALPix 3.150 icosahedral 3.100 ICON 3.101 radar 3.120 Bi-Fourier 3.61 Hovmoller 3.1000 SH 3.50'
+      },
+      {
+        id: 'feat_vertical_spec', zone: 'z1', r: 3, c: 0, span: 1,
+        status: 'implemented', origin: 'templates_tables',
+        titleZh: '轻量网格与垂直坐标探测 (零 NumPy 导入)',
+        titleEn: 'Lightweight grid_spec() & vertical_coords()',
+        shortTag: 'grid_spec · vertical_coords · Zero NumPy/xarray',
+        whatZh: '纯 Python/Rust 元数据快速通道：在不导入 NumPy 或 xarray 的前提下返回完整结构化网格几何与垂直层次坐标（含混合气压层 `pv` 系数），启动耗时极低。',
+        whatEn: 'Zero-NumPy/xarray metadata fast path returning structured grid geometry (grid_spec) and vertical coordinate arrays including hybrid pv coefficients (vertical_coords).',
+        mathZh: '直接读取 `GribIndex` 缓存头与 Section 3/4 系数，适用于作业调度器、目录预处理与前置网格校验。',
+        mathEn: 'Inspects GribIndex Section 3/4 metadata directly without allocating grid coordinate arrays or loading NumPy.',
+        upstream: 'src/gribx/__init__.py · tools/check_ci_guardrails.py',
+        rust: 'rust/gribx-core/src/grid.rs · rust/gribx-py/src/lib.rs',
+        api: 'gribx.grid_spec(source, index=0), gribx.vertical_coords(source, ...)',
+        code: 'import gribx  # Zero NumPy/xarray imported\ngs = gribx.grid_spec("forecast_levels.grib")\nvc = gribx.vertical_coords("forecast_levels.grib")',
+        keywords: 'grid_spec vertical_coords zero numpy lazy pv hybrid'
+      },
+      {
+        id: 'cand_wave_spectra', zone: 'z1', r: 3, c: 1, span: 1,
+        status: 'candidate', origin: 'templates_tables',
+        titleZh: '海洋波谱与断面模板写出扩展探索',
+        titleEn: 'Extended Wave Spectra & Cross-Section Writer',
+        shortTag: 'Explorable · PDT 4.52/4.99 · Section 3.1000 Encode',
+        whatZh: '探索为 `GribWriter` 补充海洋二维波谱（方向/频率分箱）与交叉断面（3.1000–3.1200）的原生 Section 3/4 编码模板构建器，实现海洋波浪模式端到端读写闭环。',
+        whatEn: 'Explorable builder APIs in GribWriter for encoding 2D ocean wave spectra PDTs and cross-section/Hovmöller (3.1000–3.1200) Section 3 templates.',
+        mathZh: '复用现有 `pdt_ext.rs` 解析结构与 `sections.rs` 字节序列化管线。',
+        mathEn: 'Extends existing pdt_ext.rs parsers into symmetric Section 3/4 encoders in encode/sections.rs.',
+        upstream: 'Explorable candidate · builds on pdt_ext.rs & grids_ext.rs',
+        rust: 'Candidate encoder in rust/gribx-core/src/encode/sections.rs',
+        api: 'Proposed: GribWriter(..., grid_type="cross_section" | wave_spectra=...)',
+        code: '# Proposed future extension:\n# gribx.to_grib(wave_ds, "wave_spectra.grib2", pdt=4.52)',
+        keywords: 'wave spectra cross section Hovmoller candidate explorable'
+      },
+
+      // ===================== Z2: Pure-Rust GRIB1 & GRIB2 Data Codecs =====================
+      {
+        id: 'codec_simple_ieee', zone: 'z2', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: 'Simple (5.0) · Matrix (5.1) · IEEE (5.4)',
+        titleEn: 'Simple (5.0), Matrix (5.1) & IEEE (5.4) Codecs',
+        shortTag: '<=64-bit Simple · Matrix · IEEE f32/f64 R/W',
+        whatZh: '纯 Rust 双向支持 GRIB2 简单打包（5.0，解包最高 64-bit、写出最高 32-bit）、矩阵扩展简单打包（5.1）与 IEEE 32/64-bit 浮点直存（5.4），无损还原原始比特精度。',
+        whatEn: 'Pure-Rust read & write for GRIB2 Simple (5.0, decode up to 64-bit), Matrix (5.1), and IEEE float32/float64 (5.4) packing templates.',
+        mathZh: '采用位流零拷贝解包器（bitstream.rs）与参考值/十进制-二进制尺度因子精确逆推（2^E * 10^-D）。',
+        mathEn: 'Unpacks arbitrary bit widths (<=64b) via bitstream.rs and applies exact reference + binary/decimal scale factors.',
+        upstream: 'WMO Data Representation 5.0 / 5.1 / 5.4',
+        rust: 'rust/gribx-core/src/{decode/grib2,encode/packing}.rs',
+        api: 'packing="simple" | "ieee", bits_per_value=16',
+        code: 'gribx.to_grib(ds, "simple16.grib2", packing="simple", bits_per_value=16)',
+        keywords: '5.0 Simple 5.1 Matrix 5.4 IEEE 64-bit packing'
+      },
+      {
+        id: 'codec_complex_spd', zone: 'z2', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: 'Complex & 空间差分打包 (5.2 / 5.3)',
+        titleEn: 'Complex & Spatial Differencing (5.2 / 5.3)',
+        shortTag: '<=64-bit SPD · 1st/2nd Order · Read & Write',
+        whatZh: '纯 Rust 实现 GRIB2 分组复杂打包（5.2）与一阶/二阶空间差分复杂打包（5.3，支持最高 64-bit 解码与高效分组压缩写出），显著压缩平滑气象场体积。',
+        whatEn: 'Pure-Rust GRIB2 Complex (5.2) and 1st/2nd-order Spatial Differencing (5.3) codecs supporting <=64-bit decode and grouped encoding.',
+        mathZh: '在编码阶段自适应切分等宽/变长组（NG groups）并计算二阶差分极小值与组尺度，完美对拍 ecCodes `grid_complex_spatial_differencing`。',
+        mathEn: 'Splits smooth fields into optimal variable-width groups with 1st/2nd-order spatial differencing matching ecCodes bit-for-bit.',
+        upstream: 'WMO Data Representation 5.2 / 5.3',
+        rust: 'rust/gribx-core/src/{decode/grib2,encode/complex}.rs',
+        api: 'packing="complex" | "complex_spatial" | "grid_complex_spatial_differencing"',
+        code: 'gribx.to_grib(ds, "spd.grib2", packing="complex_spatial", bits_per_value=16)',
+        keywords: '5.2 5.3 complex spatial differencing SPD grid_complex_spatial_differencing'
+      },
+      {
+        id: 'codec_j2k_png', zone: 'z2', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: 'JPEG2000 (5.40 / 40000) & PNG (5.41)',
+        titleEn: 'JPEG2000 (5.40 / 40000) & PNG (5.41)',
+        shortTag: 'hayro-jpeg2000 SIMD · <=32b J2K R/W · PNG R/W',
+        whatZh: '零 OpenJPEG / libjasper C 依赖：基于纯 Rust SIMD `hayro-jpeg2000` 实现最高 32-bit 模板 `5.40` / `5.40000` JPEG2000 双向读写（支持无损 5/3 与有损 9/7）及 `5.41` PNG 编解码。',
+        whatEn: 'Zero OpenJPEG/libjasper C deps: pure-Rust SIMD JPEG2000 (5.40 / 5.40000 <=32-bit lossless & lossy read/write) and PNG (5.41 / 5.40010).',
+        mathZh: '结合 5/3 可逆整数小波变换与 EBCOT Tier-1/Tier-2 编码实现高压缩比与 `max_abs = 0.0` 无损对齐。',
+        mathEn: 'Combines reversible 5/3 (i64) & irreversible 9/7 (f64) DWT + EBCOT coding with zero external C libraries.',
+        upstream: 'WMO 5.40 / 5.41 · hayro-jpeg2000 + png crates',
+        rust: 'rust/gribx-core/src/{j2k,decode/codecs,encode/packing}.rs',
+        api: 'packing="jpeg" | "grid_jpeg" | "png" | "grid_png"',
+        code: 'gribx.to_grib(ds, "era5_j2k.grib2", packing="jpeg", bits_per_value=16)',
+        keywords: '5.40 5.41 40000 40010 JPEG2000 PNG hayro-jpeg2000 OpenJPEG lossless lossy'
+      },
+      {
+        id: 'codec_ccsds', zone: 'z2', r: 1, c: 1, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: 'CCSDS / AEC 自适应熵编码 (5.42)',
+        titleEn: 'CCSDS / AEC Adaptive Entropy (5.42)',
+        shortTag: 'Pure Rust CCSDS 121.0-B · Zero libaec · R/W',
+        whatZh: '纯 Rust 原生实现 ECMWF/WMO 主流高吞吐无损编码 `5.42` CCSDS/AEC（兼容 `libaec` 位流格式，零 `libaec` 动态库依赖），支持流式写盘及 RSI 随机重同步索引跳转解码。',
+        whatEn: 'Pure-Rust CCSDS 121.0-B / AEC (5.42) read & write wire-compatible with libaec (zero libaec dependency), including RSI jump-index partial decoding.',
+        mathZh: '支持标准 1/2/4 字节样本、预处理（PREPROCESS）、RSI 重同步间隔索引（CcsdsRsiIndex）与受控位流打包。',
+        mathEn: 'Supports CcsdsRsiIndex random-access block resynchronization so regional GribJump slices skip unrelated CCSDS blocks.',
+        upstream: 'WMO 5.42 · CCSDS 121.0-B · encode/ccsds.rs',
+        rust: 'rust/gribx-core/src/{decode/codecs,encode/ccsds}.rs',
+        api: 'packing="ccsds" | "grid_ccsds", bits_per_value=16',
+        code: 'gribx.repack_grib("in.grib2", "out_ccsds.grib2", packing="grid_ccsds", bits_per_value=16)',
+        keywords: '5.42 CCSDS AEC libaec grid_ccsds CcsdsRsiIndex RSI'
+      },
+      {
+        id: 'codec_spectral', zone: 'z2', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: '球谐谱 (5.50/5.51/5.50000) & Bi-Fourier (5.53)',
+        titleEn: 'Spectral (5.50/5.51/5.50000) & Bi-Fourier (5.53)',
+        shortTag: 'SH Simple/Complex · spectral_ieee · ALADIN/AROME',
+        whatZh: '纯 Rust 支持全球谱模式球谐系数打包（5.50 Simple、5.51 Complex、5.50000 `spectral_ieee` 双向读写）及区域模式 ALADIN/AROME `5.53` Bi-Fourier 复杂打包解码，对拍 `max_abs = 0.0`。',
+        whatEn: 'Pure-Rust Spherical Harmonics (5.50/5.51/5.50000 spectral_ieee read & write) and ALADIN/AROME 5.53 Bi-Fourier complex decode with max_abs = 0.0 parity.',
+        mathZh: '精确处理球谐三角截断（J, K, M）未打包子集（unpacked subset）与双傅里叶椭圆截断频谱重排。',
+        mathEn: 'Handles triangular truncation (J, K, M) unpacked sub-triangles and Bi-Fourier elliptic spectral indexing.',
+        upstream: 'WMO 5.50 / 5.51 / 5.53 / 5.50000',
+        rust: 'rust/gribx-core/src/{decode/spectral,decode/bifourier,encode/extra_codecs}.rs',
+        api: 'packing="spectral_simple" | "spectral_complex" | "spectral_ieee"',
+        code: 'gribx.to_grib(sh_ds, "sh.grib2", packing="spectral_ieee")',
+        keywords: '5.50 5.51 5.53 5.50000 spectral_ieee Bi-Fourier ALADIN AROME spherical harmonics'
+      },
+      {
+        id: 'codec_log_rle', zone: 'z2', r: 2, c: 1, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: '对数 (5.61) · 游程 RLE (5.200) · 遗留二阶模板',
+        titleEn: 'Log (5.61), RLE (5.200) & Legacy Templates',
+        shortTag: '5.61 log_simple · 5.200 run_length · 5.50001–5.50002',
+        whatZh: '覆盖数值预报与雷达降水常见扩展模板：`5.61` 对数预处理简单打包、`5.200` 游程编码（RLE，常用于离散分类/雷达回波）以及遗留 ECMWF 二阶打包 `5.50001`/`5.50002` 双向读写。',
+        whatEn: 'Supports logarithmic simple (5.61), Run-Length Encoding RLE (5.200, radar/categorical), and legacy ECMWF second-order 5.50001/5.50002 read & write.',
+        mathZh: 'RLE 支持多比特级数值游程游标解码；`5.61` 在还原对数域前严格校验缺失位图与正值偏置。',
+        mathEn: 'Decodes multi-bit RLE level codes and logarithmic pre-processed fields cleanly alongside legacy second-order packing.',
+        upstream: 'WMO 5.61 / 5.200 · ECMWF 5.50001 / 5.50002',
+        rust: 'rust/gribx-core/src/{decode/extra_codecs,decode/legacy_packing,encode/extra_codecs}.rs',
+        api: 'packing="log_simple" | "run_length" | "grid_second_order_50001"',
+        code: 'gribx.to_grib(radar_ds, "radar_rle.grib2", packing="run_length", bits_per_value=8)',
+        keywords: '5.61 log_simple 5.200 RLE run_length 5.50001 5.50002 legacy'
+      },
+      {
+        id: 'codec_grib1', zone: 'z2', r: 3, c: 0, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: 'GRIB1 完整双向编解码器',
+        titleEn: 'GRIB1 Full Read & Write Codecs',
+        shortTag: 'simple · matrix · ieee · 4× second-order · spectral',
+        whatZh: '全面读取历史再分析与业务归档中的 GRIB1 格式：`grid_simple`、`grid_simple_matrix`、`grid_ieee`、4 种 `grid_second_order*` 变体及球谐谱；并支持 `edition=1` 原生写出。',
+        whatEn: 'Reads GRIB1 simple, matrix, ieee, 4× second-order variants, and spectral_simple/complex; writes GRIB1 (edition=1) with grid_simple, grid_ieee, grid_second_order, and spectral.',
+        mathZh: '完整实现 IBM 370 浮点编码（`encode_ibm_f32`）及 `ldn 17/23` 等历史二阶比特打包细节，实现 0 误差对齐。',
+        mathEn: 'Implements exact IBM 370 float encoding (encode_ibm_f32) and legacy ldn 17/23 second-order bitpacking parity.',
+        upstream: 'WMO FM-92 GRIB1 · decode/grib1.rs · encode/grib1.rs',
+        rust: 'rust/gribx-core/src/{decode/grib1,encode/grib1,encode/second_order}.rs',
+        api: 'edition=1, packing="grid_simple" | "grid_ieee" | "grid_second_order"',
+        code: 'gribx.to_grib(ds, "legacy.grib1", edition=1, packing="grid_second_order", bits_per_value=16)',
+        keywords: 'GRIB1 edition=1 grid_ieee grid_second_order IBM float ldn 17 23'
+      },
+      {
+        id: 'codec_compact_bitmap', zone: 'z2', r: 3, c: 1, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: '紧凑位图解码 (decode_compact / MaskedArray)',
+        titleEn: 'Compact Bitmap & MaskedArray Decode',
+        shortTag: 'decode_compact · decode_masked · Section 6 Bitmap',
+        whatZh: '针对陆海掩码、雷达缺测等高稀疏掩码场：`decode_compact` 仅输出有效网格点向量及位图，`decode_masked` 直接构造紧凑 `numpy.ma.MaskedArray`，消除无效点内存膨胀。',
+        whatEn: 'Decodes Section 6 bitmapped fields into compact valid-only vectors (decode_compact) or numpy.ma.MaskedArray (decode_masked) without inflating masked grid points.',
+        mathZh: '支持 MSB 到 LSB 位图向量化转换（`msb_bitmap_to_lsb`）与稀疏偏移下标重建。',
+        mathEn: 'Vectorizes MSB-to-LSB bitmap expansion (msb_bitmap_to_lsb) for zero-waste masked array delivery.',
+        upstream: 'rust/gribx-core/src/decode/compact.rs · src/gribx/compact.py',
+        rust: 'rust/gribx-core/src/decode/{compact,scanning}.rs · src/gribx/compact.py',
+        api: 'decode_compact, decode_masked, compact_to_masked_array',
+        code: 'masked = gribx.decode_masked("ocean_sst.grib2", 0)\nvals, bmp = gribx.decode_compact("ocean_sst.grib2", 0)',
+        keywords: 'decode_compact decode_masked MaskedArray bitmap Section 6'
+      },
+      {
+        id: 'feat_submessage_bundle', zone: 'z2', r: 4, c: 0, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: 'GRIB2 多子报文打包 (bundle_submessages)',
+        titleEn: 'GRIB2 Submessage Bundling',
+        shortTag: 'bundle_submessages=True · Shared Section 0/1/3',
+        whatZh: '将具有相同网格定义（Section 3）与标识段（Section 0/1）的多个要素场合并打包为单个多子报文 GRIB2 报文，显著节省文件头冗余并匹配 NCEP/GFS 常见打包结构。',
+        whatEn: 'Bundles compatible fields sharing Section 0/1/3 headers into compact multi-submessage GRIB2 records matching NCEP/operational layouts.',
+        mathZh: '对连续相同网格消息共享 Section 3 并仅重复 Section 4–7，解码器自动按子报文索引透明拆解。',
+        mathEn: 'Shares Section 0/1/3 across compatible fields while emitting sequential Section 4–7 submessage blocks.',
+        upstream: 'rust/gribx-core/src/encode/mod.rs · bundle_grib2_messages',
+        rust: 'rust/gribx-core/src/encode/mod.rs',
+        api: 'to_grib(..., bundle_submessages=True), bundle_grib2_messages',
+        code: 'gribx.to_grib(ds, "bundled.grib2", packing="complex_spatial", bundle_submessages=True)',
+        keywords: 'bundle_submessages submessage GRIB2 Section 3 sharing'
+      },
+      {
+        id: 'cand_gpu_j2k', zone: 'z2', r: 4, c: 1, span: 1,
+        status: 'candidate', origin: 'codecs_io',
+        titleZh: '并行量化预处理与高吞吐编码池探索',
+        titleEn: 'Parallel Quantization & Multi-Message Encode Pool',
+        shortTag: 'Explorable · Pre-Pack Mantissa Rounding',
+        whatZh: '探索在 `GribWriter` 批量编码前提供可选科学量化预处理钩子，进一步压缩 5.42 CCSDS 与 5.40 J2K 无损体积。',
+        whatEn: 'Explorable pre-packing precision-rounding hook in GribWriter to improve 5.42 CCSDS and 5.40 J2K compression ratios on smooth fields.',
+        mathZh: '在保留参考值与有效位深契约的前提下对齐尾数低位。',
+        mathEn: 'Applies bounded mantissa rounding prior to Section 5 integer scaling.',
+        upstream: 'Explorable candidate · builds on encode/packing.rs',
+        rust: 'Candidate hook in rust/gribx-core/src/encode/',
+        api: 'Proposed: GribWriter(..., quantize_bits=...)',
+        code: '# Proposed future extension:\n# gribx.to_grib(ds, "compact.grib2", packing="ccsds", quantize_bits=12)',
+        keywords: 'quantize compression pre-filter candidate explorable'
+      },
+
+      // ===================== Z3: GribJump, GribWriter, GribCatalog & Containers =====================
+      {
+        id: 'feat_gribjump', zone: 'z3', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: 'GribJump & JumpPlan 局部区域跳转解码',
+        titleEn: 'GribJump & JumpPlan Partial-Range Slicing',
+        shortTag: 'decode/jump.rs · jump_info.rs · Byte-Range Decode',
+        whatZh: '跳过全球报文其余部分，仅读取并解码经纬度切片、多边形或离散点所需的精确物理字节范围（`JumpPlan`），支持 `5.0` Simple、`5.2`/`5.3` Complex、`5.4` IEEE 与带 RSI 索引的 `5.42` CCSDS。',
+        whatEn: 'Decodes only the physical byte ranges intersecting a lat/lon slice, polygon, or point query via JumpPlan across Simple, Complex/SPD, IEEE, and RSI-indexed CCSDS.',
+        mathZh: '由 `logical_to_physical_ranges` 经由 `BitmapJumpIndex`、`ComplexGroupIndex` 与 `CcsdsRsiIndex` 精确映射为最小化字节跨度。',
+        mathEn: 'Maps logical grid indices through BitmapJumpIndex, ComplexGroupIndex, and CcsdsRsiIndex into coalesced physical byte ranges.',
+        upstream: 'rust/gribx-core/src/decode/{jump,jump_info}.rs',
+        rust: 'rust/gribx-core/src/decode/{jump,jump_info}.rs',
+        api: 'build_jump_plan, jump_decode_from_source, JumpInfo, JumpStats',
+        code: '# Automatically engaged by xarray .isel() / open_remote_with_stats()\nsub = ds["t"].isel(latitude=slice(10, 30), longitude=slice(20, 50)).load()',
+        keywords: 'GribJump JumpPlan JumpInfo JumpStats partial decode range slicing'
+      },
+      {
+        id: 'feat_remote_range', zone: 'z3', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: 'ByteRangeSource 与云端选择性拉取',
+        titleEn: 'ByteRangeSource & Selective Cloud Downloads',
+        shortTag: 'range_source.rs · remote_index.rs · open_remote_with_stats',
+        whatZh: '基于 `ByteRangeSource` 合并小范围 HTTP Range 请求（`coalesce_byte_ranges`），配合 `.index`/`.idx` 或无索引固定步长/前缀探测（`probe_remote_index`），实现零全文件下载的子集切片与原始字节截取。',
+        whatEn: 'Coalesces remote HTTP Range requests via ByteRangeSource, pairing .index/.idx parsing or sidecar-free stride/prefix probing for selective slicing and zero-decode downloads.',
+        mathZh: '统计请求次数与字节放大比（`JumpStats`），支持同步与 `async` 接口（`open_remote_async_with_stats` / `download_remote_grib_async`）。',
+        mathEn: 'Coalesces ranges via try_coalesce_byte_ranges and reports request/byte telemetry through JumpStats.',
+        upstream: 'rust/gribx-core/src/{range_source,remote_index}.rs · src/gribx/remote.py',
+        rust: 'rust/gribx-core/src/{range_source,remote_index}.rs',
+        api: 'open_remote, open_remote_with_stats, download_remote_grib, probe_remote_index',
+        code: 'rem, stats = gribx.open_remote_with_stats(\n    "https://example.org/forecast.grib2",\n    filter_by_keys={"shortName": "t", "level": 500},\n    lat_slice=(20.0, 45.0), lon_slice=(100.0, 130.0),\n)',
+        keywords: 'ByteRangeSource open_remote_with_stats download_remote_grib probe_remote_index HTTP Range'
+      },
+      {
+        id: 'feat_gribwriter', zone: 'z3', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: '流式 GribWriter (原子写出与追加)',
+        titleEn: 'Streaming GribWriter (Atomic & Append)',
+        shortTag: 'encode/writer.rs · write / write_batch / write_array',
+        whatZh: '提供持久化流式 GRIB 写入句柄 `GribWriter`：支持原子覆盖模式（`wb`）与增量追加模式（`ab`），通过 `write`、`write_batch`、`write_array` 按波前内存上限流式刷盘。',
+        whatEn: 'Streaming Rust GribWriter supporting atomic (wb) and append (ab) modes via write, write_batch, and write_array with wavefront-bounded buffer estimation.',
+        mathZh: '结合 `DEFAULT_WRITE_WAVEFRONT_BYTES` 与 `estimate_buffer_bytes()` 将大规模数据流分批编码直写磁盘并支持透明 `.grib.gz` / `.grib.zst` 压缩输出。',
+        mathEn: 'Flushes wavefront batches through encode_and_write_grib2_wavefront with optional gzip/zstd compression and atomic rename.',
+        upstream: 'rust/gribx-core/src/encode/writer.rs · src/gribx/writer.py',
+        rust: 'rust/gribx-core/src/encode/writer.rs · rust/gribx-py/src/writer.rs',
+        api: 'GribWriter(path, mode="wb"|"ab", ...), write_array, write_batch, estimate_buffer_bytes',
+        code: 'with gribx.GribWriter("streamed.grib2", template="ref.grib2", packing="ccsds") as w:\n    w.write_array(ds["t"])\n    w.write_batch([(vals_500, {"shortName": "t", "level": 500})])',
+        keywords: 'GribWriter write write_batch write_array streaming atomic append estimate_buffer_bytes'
+      },
+      {
+        id: 'feat_template_clone', zone: 'z3', r: 1, c: 1, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: '多报文模板克隆与 to_grib',
+        titleEn: 'Multi-Message Template Cloning & to_grib',
+        shortTag: 'encode/template.rs · grib_keys · GRIB1/GRIB2',
+        whatZh: '支持将参考 GRIB1/GRIB2 文件路径或内存样本作为 `template`，自动按变量/层次匹配多报文模板并应用 `key_overrides` 或 `grib_keys`（如 `packingType`、`centre`）克隆生成规范输出。',
+        whatEn: 'Clones single- or multi-message GRIB1/GRIB2 templates from file paths or bytes while applying key_overrides and cfgrib-style grib_keys.',
+        mathZh: '在 Rust 层执行模板段提取（`inspect_template_hints`）与 Section 1/3/4 覆盖校验，确保生成文件与业务中心模板 100% 兼容。',
+        mathEn: 'Inspects template hints in Rust and preserves operational Section 1/2/3/4 fields across multi-message cloning.',
+        upstream: 'rust/gribx-core/src/encode/template.rs · src/gribx/writer.py',
+        rust: 'rust/gribx-core/src/encode/template.rs',
+        api: 'gribx.to_grib(ds, path, template="ref.grib2", grib_keys=...)',
+        code: 'gribx.to_grib(ds, "templated.grib2", template="ref.grib2", packing="ccsds")',
+        keywords: 'template cloning to_grib grib_keys key_overrides multi-message'
+      },
+      {
+        id: 'feat_gribcatalog', zone: 'z3', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: 'GribCatalog SQLite 持久化索引目录',
+        titleEn: 'GribCatalog SQLite Persistent Directory',
+        shortTag: 'catalog.rs · Rayon Scan · Lazy SQL Pushdown',
+        whatZh: '可选持久化 SQLite 目录索引 `GribCatalog`：保持只读气象归档目录零 `.idx` 污染，支持 Rayon 并行建库（`build`）、增量更新（`update`）、归档内部条目索引与零 `pread` SQL 谓词下推查询。',
+        whatEn: 'Opt-in persistent SQLite catalog (GribCatalog) keeping data directories free of .idx files with Rayon directory/archive scanning and zero-pread SQL predicate pushdown.',
+        mathZh: '把 `where` / `shortName` / `level` 等过滤条件直接编译为 SQLite 索引查询，命中后直接返回精确文件偏移并构造 `FieldList` / `xarray.Dataset`。',
+        mathEn: 'Translates query predicates directly into indexed SQLite lookups and opens matching submessages with zero full-directory re-scan.',
+        upstream: 'rust/gribx-core/src/catalog.rs · src/gribx/catalog.py',
+        rust: 'rust/gribx-core/src/catalog.rs · rust/gribx-py/src/catalog.rs',
+        api: 'GribCatalog.build(dir, db), cat.update(), cat.query(...), cat.open_dataset(...)',
+        code: 'cat = gribx.GribCatalog.build("runs/", "catalog.sqlite")\nds = cat.open_dataset(where={"shortName": "t", "level": 500})',
+        keywords: 'GribCatalog SQLite build update query open_dataset SQL pushdown'
+      },
+      {
+        id: 'feat_archives', zone: 'z3', r: 2, c: 1, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: '对称压缩容器 (.zip / .tar / .gz / .zst)',
+        titleEn: 'Symmetric Containers (.zip / .tar / .gz / .zst)',
+        shortTag: 'archive.rs · Magic-Byte Detect · Gzip/Zstd R/W',
+        whatZh: '无需提前手工解压：纯 Rust 魔数识别并透明读取 `.zip`（Store/Deflate/ZIP64）、`.tar`（USTAR/PAX/GNU）、`.grib.gz`、`.grib.zst` 及 `.tar.gz`/`.tar.zst` 容器内的多报文 GRIB 文件，并对称支持 `.grib.gz`/`.grib.zst` 写出。',
+        whatEn: 'Transparently reads .zip (Store/Deflate/ZIP64), .tar (USTAR/PAX/GNU), .grib.gz, .grib.zst, and .tar.gz/.tar.zst archives, and writes .grib.gz/.grib.zst natively.',
+        mathZh: '自动识别流魔数并通过 `OutputCompression` 统一支持 `to_grib`、`GribWriter`、`repack_grib`、`filter_grib` 与 CLI `compression="auto"`。',
+        mathEn: 'Auto-detects container magic bytes on read and engages gzip/zstd OutputCompression symmetrically on write.',
+        upstream: 'rust/gribx-core/src/archive.rs · OutputCompression',
+        rust: 'rust/gribx-core/src/archive.rs',
+        api: 'open_dataset("run.grib.zst"), to_grib(ds, "out.grib.zst")',
+        code: 'ds = gribx.open_dataset("forecast_levels.grib.zst")\ngribx.to_grib(ds, "repacked.grib.zst", packing="ccsds")',
+        keywords: 'archive zip tar gz zst gzip zstd ZIP64 USTAR PAX compression auto'
+      },
+      {
+        id: 'feat_filter_repack', zone: 'z3', r: 3, c: 0, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: 'filter_grib · repack_grib · MARS 规则过滤',
+        titleEn: 'filter_grib, repack_grib & MARS Rules',
+        shortTag: 'filter.rs · rule_file · Parallel Repack',
+        whatZh: '在纯 Rust 中执行 ecCodes 风格 `grib_filter` 规则文件（`switch`/`if`/`write`）或 MARS `where` 过滤，以及多线程并行转码重打包（`repack_grib`，如 Simple -> CCSDS/J2K）。',
+        whatEn: 'Pure-Rust ecCodes-style grib_filter rule compiler/executor, MARS where-clause filtering, and Rayon-parallel repacking across codecs and bit depths.',
+        mathZh: '通过关键字驻留（`KeyInterner`）与模板路径渲染（`render_key_template`）实现零解码元数据直拷贝分流。',
+        mathEn: 'Uses KeyInterner and compiled AST rules to copy matching raw message slices without unnecessary decompression.',
+        upstream: 'rust/gribx-core/src/filter.rs · src/gribx/filter.py',
+        rust: 'rust/gribx-core/src/filter.rs',
+        api: 'filter_grib, filter_grib_async, repack_grib, inspect_grib',
+        code: 'gribx.filter_grib("era5_24h.grib2", rule_file="split.rules")\ngribx.repack_grib("in.grib2", "out_ccsds.grib2", packing="grid_ccsds", bits_per_value=16)',
+        keywords: 'filter_grib repack_grib inspect_grib rule_file KeyInterner MARS'
+      },
+      {
+        id: 'feat_host_lease', zone: 'z3', r: 3, c: 1, span: 1,
+        status: 'implemented', origin: 'rust_crates',
+        titleZh: 'HostLease 协同租约 · 自适应波前 · chunks="plan"',
+        titleEn: 'HostLease, Wavefront Governor & chunks="plan"',
+        shortTag: 'acquire_host_lease · adjust_io_wavefront · plan_dataset_chunks',
+        whatZh: '支持多进程单机协同内存账本（可选 OS 文件锁 `HostLease`）、闭环 RSS 自适应波前调速（`adjust_io_wavefront`）以及依据活跃预算自动计算的 `plan_dataset_chunks` / `chunks="plan"`。',
+        whatEn: 'Opt-in OS-file-locked HostLease ledger across concurrent workers, closed-loop RSS wavefront governor (adjust_io_wavefront), and budget-aware chunks="plan".',
+        mathZh: '在多进程共享节点下自动扣除 `active_host_leased_bytes()` 剩余可用内存，防止并行作业相互踩踏触发节点 OOM。',
+        mathEn: 'Subtracts active_host_leased_bytes() from host available memory during planning so concurrent processes avoid OOM.',
+        upstream: 'rust/gribx-core/src/planner.rs · src/gribx/planner.py',
+        rust: 'rust/gribx-core/src/planner.rs (HostLease, AdjustedWavefront)',
+        api: 'acquire_host_lease, active_host_leased_bytes, adjust_io_wavefront, plan_dataset_chunks',
+        code: 'with gribx.acquire_host_lease(2 * 1024**3, label="worker-0"):\n    chunks = gribx.plan_dataset_chunks(("time", "latitude", "longitude"), (120, 721, 1440))',
+        keywords: 'HostLease acquire_host_lease adjust_io_wavefront plan_dataset_chunks chunks plan'
+      },
+      {
+        id: 'feat_progress_bar', zone: 'z3', r: 4, c: 0, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: '多进程安全纯 Rust 进度条 (GRIBX_PROGRESS)',
+        titleEn: 'Multi-Process-Safe Pure-Rust Progress',
+        shortTag: 'progress.rs · auto/line/off/callable · Throttle',
+        whatZh: '贯穿 `to_grib`、`GribWriter`、`repack_grib`、`filter_grib` 与 CLI 的纯 Rust 进度反馈器，自动适配 TTY 终端、非交互式日志行与自定义 Python 回调函数，并内置多进程输出防交错节流。',
+        whatEn: 'Pure-Rust progress reporter (progress=True|"auto"|"line"|"off"|callable, GRIBX_PROGRESS) across writer, filter, repack, and CLI with TTY/log awareness.',
+        mathZh: '由原子计数器与最小时间刷新间隔控制 stderr 输出频率，兼顾千报文批处理可视化与零性能损耗。',
+        mathEn: 'Uses atomic counters and time-throttled emission to avoid I/O overhead on high-message-count loops.',
+        upstream: 'rust/gribx-core/src/progress.rs',
+        rust: 'rust/gribx-core/src/progress.rs',
+        api: 'progress=True | "auto" | "line" | "off" | callable, GRIBX_PROGRESS',
+        code: 'gribx.repack_grib("in.grib2", "out.grib2.zst", packing="grid_ccsds", progress=True)',
+        keywords: 'progress GRIBX_PROGRESS ProgressReporter auto line off'
+      },
+      {
+        id: 'feat_virtual_refs', zone: 'z3', r: 5, c: 0, span: 1,
+        status: 'implemented', origin: 'codecs_io',
+        titleZh: '虚拟块引用生成 (Kerchunk / Virtual References)',
+        titleEn: 'Virtual Chunk References (Kerchunk JSON)',
+        shortTag: 'to_virtual_references · build_virtual_references_json',
+        whatZh: '无需读取或解压气象格点数据载荷，仅扫描 GRIB 报文偏移与长度即可生成 Kerchunk 兼容的虚拟数据集引用 JSON，使 Zarr/xarray 直接按字节范围延迟懒读原始 GRIB 归档。',
+        whatEn: 'Scans GRIB message byte offsets without decoding payloads to generate Kerchunk-compatible virtual dataset reference JSON (to_virtual_references).',
+        mathZh: '将每个消息的 Section 7 偏移与编码器元信息映射为 Zarr/Kerchunk `[url, offset, length]` 虚拟块条目。',
+        mathEn: 'Emits VirtualChunkRef entries mapping GRIB submessage offsets into Kerchunk/VirtualiZarr JSON manifests.',
+        upstream: 'rust/gribx-core/src/header.rs · src/gribx/remote.py',
+        rust: 'rust/gribx-core/src/header.rs · src/gribx/remote.py',
+        api: 'to_virtual_references, build_virtual_references_json',
+        code: 'refs_json = gribx.to_virtual_references("runs/day1.grib2")',
+        keywords: 'virtual references kerchunk to_virtual_references build_virtual_references_json'
+      },
+      {
+        id: 'cand_virtual_zarr', zone: 'z3', r: 4, c: 1, span: 1,
+        status: 'candidate', origin: 'codecs_io',
+        titleZh: 'Zarr v3 ManifestStore 与 Icechunk 提交探索',
+        titleEn: 'Zarr v3 ManifestStore & Icechunk Commit',
+        shortTag: 'Explorable · Zero-Copy Virtual Lakehouse',
+        whatZh: '探索在 `to_virtual_references` 基础上直接输出 Zarr v3 ManifestStore 与事务性 Icechunk 提交接口，实现 GRIB2 归档与虚拟云原生湖仓的无缝联动。',
+        whatEn: 'Explorable extension emitting Zarr v3 ManifestStores and transactional Icechunk commits directly from gribx virtual reference scans.',
+        mathZh: '复用 `build_virtual_references_json` 与 `GribJump` 编码器描述符。',
+        mathEn: 'Builds directly atop VirtualChunkRef descriptors and GribJump codec metadata.',
+        upstream: 'Explorable candidate · builds on to_virtual_references',
+        rust: 'Candidate adapter in src/gribx/remote.py',
+        api: 'Proposed: to_zarr_manifest_store(...) / commit_to_icechunk(...)',
+        code: '# Proposed future extension:\n# store = gribx.to_zarr_manifest_store("runs/*.grib2")',
+        keywords: 'Zarr v3 ManifestStore Icechunk virtualizarr candidate explorable'
+      },
+      {
+        id: 'cand_catalog_stac', zone: 'z3', r: 5, c: 1, span: 1,
+        status: 'candidate', origin: 'codecs_io',
+        titleZh: 'GribCatalog 导出 STAC 时空目录探索',
+        titleEn: 'GribCatalog to STAC Collection Export',
+        shortTag: 'Explorable · Spatio-Temporal Catalog Federation',
+        whatZh: '探索将 `GribCatalog` SQLite 索引的网格空间范围与预报起报/有效时间一键导出为标准 STAC Item/Collection JSON，对接现代地球科学数据门户。',
+        whatEn: 'Explorable GribCatalog exporter projecting indexed spatial bounding boxes and validTime ranges into STAC Item/Collection JSON.',
+        mathZh: '直接查询 SQLite `GribCatalog` 空间/时间聚合表生成 STAC v1.0 元数据。',
+        mathEn: 'Aggregates indexed GribCatalog spatial and forecast-time bounds into STAC v1.0 items.',
+        upstream: 'Explorable candidate · builds on GribCatalog',
+        rust: 'Candidate method on src/gribx/catalog.py',
+        api: 'Proposed: cat.to_stac_collection(...)',
+        code: '# Proposed future extension:\n# stac = cat.to_stac_collection()',
+        keywords: 'STAC GribCatalog export candidate explorable'
+      },
+
+      // ===================== Z4: Polytope, Nearest, CF-1.8 CRS & Arrow =====================
+      {
+        id: 'feat_polytope', zone: 'z4', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'spatial_bridges',
+        titleZh: 'Polytope 多边形与 4D 轨迹提取',
+        titleEn: 'Polytope Polygon & 4D Trajectory Extraction',
+        shortTag: 'polytope.rs · HEALPix & reduced_gg · Iterator',
+        whatZh: '纯 Rust 实现 Polytope 风格空间子集提取：支持任意闭合经纬度多边形（`extract_polygon`）、随时间/气压层演变的 4D 飞机/台风轨迹提取（`extract_trajectory`）及流式 `ExtractionIterator`，高效处理稀疏 HEALPix 与 `reduced_gg` 网格。',
+        whatEn: 'Polytope-style extract_polygon, 4D extract_trajectory, and streaming ExtractionIterator supporting sparse HEALPix and reduced_gg grids with grid-hash verification.',
+        mathZh: '利用射线交叉（Ray Casting）+ `JumpPlan` 仅解码落入多边形包围盒或轨迹邻域的物理点跨度，并校验 `GridHashMismatchError`。',
+        mathEn: 'Plans minimal byte-range spans via plan_polygon_ranges / plan_bbox_ranges and enforces GridHashMismatchError safety.',
+        upstream: 'rust/gribx-core/src/polytope.rs · src/gribx/polytope.py',
+        rust: 'rust/gribx-core/src/polytope.rs',
+        api: 'extract_polygon, extract_trajectory, ExtractionIterator, PoleMode',
+        code: 'poly = gribx.extract_polygon("forecast_levels.grib", [(20.0, 100.0), (45.0, 100.0), (45.0, 130.0), (20.0, 130.0)])\ntraj = gribx.extract_trajectory("forecast_levels.grib", [(39.9, 116.4, "2024-01-01T00:00:00", 500)])',
+        keywords: 'Polytope extract_polygon extract_trajectory ExtractionIterator HEALPix reduced_gg 4D'
+      },
+      {
+        id: 'feat_nearest', zone: 'z4', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'spatial_bridges',
+        titleZh: 'JumpPlan 加速 K-近邻站点提取 (含 LSM)',
+        titleEn: 'JumpPlan-Accelerated nearest_points (+ LSM)',
+        shortTag: 'nearest.rs · Haversine · Land-Sea Mask Filter',
+        whatZh: '纯 Rust 球面大圆距离（Haversine）K-近邻格点检索（`nearest_points`），支持可选陆海掩码文件（`lsm`）约束仅匹配陆地/海洋格点，并依托 `JumpPlan` 只解码命中的稀疏站点字节。',
+        whatEn: 'JumpPlan-accelerated k-nearest grid point lookup (Haversine distance & bearing) with optional land-sea mask (lsm) constraint.',
+        mathZh: '先按空间索引定位候选索引再通过 `JumpPlan` 解码少量点值，避免为提取单点气象站要素而解码整张全球网格。',
+        mathEn: 'Finds nearest candidates using grid geometry and decodes only candidate indices via GribJump.',
+        upstream: 'rust/gribx-core/src/nearest.rs · src/gribx/nearest.py',
+        rust: 'rust/gribx-core/src/nearest.rs',
+        api: 'nearest_points(source, lat, lon, k=4, lsm=..., ...)',
+        code: 'pts = gribx.nearest_points("forecast_levels.grib", 39.9, 116.4, k=4, lsm="lsm.grib")',
+        keywords: 'nearest_points nearest Haversine LSM land-sea mask JumpPlan'
+      },
+      {
+        id: 'feat_cf_crs', zone: 'z4', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'spatial_bridges',
+        titleZh: '可选 CF-1.8 grid_mapping 与 WKT2 CRS',
+        titleEn: 'Opt-In CF-1.8 grid_mapping & ISO 19162 WKT2',
+        shortTag: 'cf_crs.py · cf_grid_mapping=True · crs_wkt',
+        whatZh: '为 GIS / rioxarray / MetPy 互操作提供可选 `cf_grid_mapping=True`：自动综合标准 CF-1.8 标量坐标变量 `crs` 及其 `grid_mapping_name`、地球椭球参数与完整 ISO 19162 WKT2 (`crs_wkt`) 字符串。',
+        whatEn: 'Opt-in cf_grid_mapping=True synthesizing CF-1.8 scalar crs coordinate variables, grid_mapping_name attributes, and ISO 19162 WKT2 crs_wkt.',
+        mathZh: '将 GRIB Section 3 投影参数及地球形状（半径/长短半轴）零误差映射为 CF-1.8 属性与 WKT2 PROJCRS/GEOGCRS 描述。',
+        mathEn: 'Maps GRIB Section 3 EarthShape and projection parameters cleanly to CF-1.8 grid_mapping + WKT2 strings.',
+        upstream: 'src/gribx/cf_crs.py · src/gribx/xarray_plugin.py',
+        rust: 'src/gribx/cf_crs.py',
+        api: 'open_dataset(..., cf_grid_mapping=True)',
+        code: 'ds = gribx.open_dataset("lambert.grib2", cf_grid_mapping=True)\nprint(ds["crs"].attrs["crs_wkt"])',
+        keywords: 'CF-1.8 cf_grid_mapping CRS WKT2 crs_wkt rioxarray projection'
+      },
+      {
+        id: 'feat_arrow_ffi', zone: 'z4', r: 1, c: 1, span: 1,
+        status: 'implemented', origin: 'spatial_bridges',
+        titleZh: '零拷贝 Arrow C Data Interface',
+        titleEn: 'Zero-Copy Arrow C Data Interface',
+        shortTag: 'arrow_ffi.rs · __arrow_c_array__ · GribArrowArray',
+        whatZh: '直接将解码后的 GRIB 格点导出为符合 Apache Arrow C Data Interface 规范（`__arrow_c_array__`）的只读 `GribArrowArray` 胶囊，零拷贝移交 PyArrow、Polars 或 DuckDB。',
+        whatEn: 'Exports decoded GRIB values directly via the Apache Arrow C Data Interface (GribArrowArray.__arrow_c_array__) for zero-copy ingestion by PyArrow, Polars, or DuckDB.',
+        mathZh: '由 Rust 分配器持有对齐内存与空值位图，并通过标准 `FFI_ArrowSchema` / `FFI_ArrowArray` 释放回调保证生命周期安全。',
+        mathEn: 'Exposes Rust-owned aligned buffers and validity bitmaps through standard FFI_ArrowSchema / FFI_ArrowArray capsules.',
+        upstream: 'rust/gribx-py/src/arrow_ffi.rs · src/gribx/compact.py',
+        rust: 'rust/gribx-py/src/arrow_ffi.rs',
+        api: 'decode_arrow(source, index), GribArrowArray.__arrow_c_array__',
+        code: 'arr = gribx.decode_arrow("forecast_levels.grib", 0)\nschema_cap, array_cap = arr.__arrow_c_array__()',
+        keywords: 'Arrow FFI GribArrowArray __arrow_c_array__ decode_arrow zero-copy'
+      },
+      {
+        id: 'feat_gribindex', zone: 'z4', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'spatial_bridges',
+        titleZh: 'GribIndex.from_chunks 与内存工作集估算',
+        titleEn: 'GribIndex.from_chunks & Working-Set Estimator',
+        shortTag: 'from_bytes · from_chunks · estimate_working_set_bytes',
+        whatZh: '支持从单块内存字节（`from_bytes`）、零拷贝多缓冲块列表（`from_chunks`）或流对象打开索引，并在解码前预估精确工作集内存（`estimate_working_set_bytes`）以联动资源规划器。',
+        whatEn: 'Opens GRIB indices from files, single bytes (from_bytes), or multi-buffer lists (from_chunks) and estimates pre-flight working-set RAM.',
+        mathZh: '零复制拼接多块逻辑切片视图供 Rust `ChunkedRangeSource` 并行扫描。',
+        mathEn: 'Indexes multi-buffer chunk sequences without coalescing copies via ChunkedRangeSource.',
+        upstream: 'src/gribx/__init__.py · rust/gribx-py/src/lib.rs',
+        rust: 'rust/gribx-py/src/lib.rs · rust/gribx-core/src/range_source.rs',
+        api: 'GribIndex.from_chunks, GribIndex.from_bytes, estimate_working_set_bytes',
+        code: 'idx = gribx.GribIndex.from_chunks([chunk_a, chunk_b])\nest = idx.estimate_working_set_bytes()',
+        keywords: 'GribIndex from_chunks from_bytes estimate_working_set_bytes'
+      },
+      {
+        id: 'cand_dlpack', zone: 'z4', r: 2, c: 1, span: 1,
+        status: 'candidate', origin: 'spatial_bridges',
+        titleZh: 'DLPack v1.0 零拷贝 AI 张量直出探索',
+        titleEn: 'Zero-Copy DLPack v1.0 Tensor Export',
+        shortTag: 'Explorable · PyTorch / JAX Weather AI',
+        whatZh: '探索为 `GribIndex.decode_batch` 增加标准 DLPack v1.0 胶囊导出，使解码后的气象场直接零拷贝进入 PyTorch / JAX 天气大模型推理与训练管道。',
+        whatEn: 'Explorable DLPack v1.0 capsule export from GribIndex batch decoders for zero-copy ingestion into PyTorch and JAX weather models.',
+        mathZh: '对齐 `arrow_ffi.rs` 所有权释放模型构建 `DLManagedTensorVersioned`。',
+        mathEn: 'Reuses Rust buffer ownership patterns from arrow_ffi.rs for DLManagedTensorVersioned capsules.',
+        upstream: 'Explorable candidate · bridges arrow_ffi.rs',
+        rust: 'Candidate module in rust/gribx-py/src/',
+        api: 'Proposed: gribx.decode_dlpack(source, ...)',
+        code: '# Proposed future extension:\n# tensor = torch.from_dlpack(gribx.decode_dlpack("era5.grib2", 0))',
+        keywords: 'DLPack PyTorch JAX tensor AI weather candidate explorable'
+      },
+
+      // ===================== Z5: Python API, FieldList & xarray Backend =====================
+      {
+        id: 'py_lazy_init', zone: 'z5', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'python_cli',
+        titleZh: 'PEP 562 严格惰性导入与 PEP 561 存根',
+        titleEn: 'PEP 562 Lazy Python API & PEP 561 Stubs',
+        shortTag: '__init__.py · _gribx_rs.pyi · py.typed',
+        whatZh: '通过 PEP 562 `__getattr__` 延迟加载 `xarray`、`dask`、`numpy` 等重型子模块，保证 `import gribx` 与轻量接口（`grid_spec` / `vertical_coords` / CLI）极速启动，并附带 1:1 `.pyi` 类型存根。',
+        whatEn: 'PEP 562 __getattr__ lazy module loading verified by CI guardrails (no eager xarray/dask/numpy on light APIs), shipped with py.typed and 1:1 _gribx_rs.pyi stubs.',
+        mathZh: '受 `tools/check_ci_guardrails.py` 静态 AST 门禁持续守护，杜绝顶层误导入重型科学计算栈。',
+        mathEn: 'Enforced by tools/check_ci_guardrails.py AST lazy-import checks and ruff TID251 rules.',
+        upstream: 'src/gribx/{__init__.py,_gribx_rs.pyi,py.typed}',
+        rust: 'src/gribx/__init__.py',
+        api: 'import gribx (PEP 561 + PEP 562)',
+        code: 'import gribx  # Fast import without eager xarray/dask load\nprint(gribx.__all__[:5])',
+        keywords: 'PEP 562 lazy import PEP 561 py.typed pyi stubs guardrails'
+      },
+      {
+        id: 'py_xarray_backend', zone: 'z5', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'python_cli',
+        titleZh: 'xarray 原生后端与多网格自动拆分',
+        titleEn: 'xarray Backend (open_dataset / open_datasets)',
+        shortTag: 'xarray_plugin.py · engine="gribx" · 7.5× Selective',
+        whatZh: '自动注册 `xarray.backends` 入口 `engine="gribx"`；提供零插件扫描直开通道 `gribx.open_dataset`（选择性读取提速 7.5×）以及按混合网格/垂直轴自动拆分超立方体的 `gribx.open_datasets`。',
+        whatEn: 'Registered xarray BackendEntrypoint (engine="gribx"), zero-plugin-scan open_dataset (7.5× faster selective open), and multi-grid open_datasets splitting.',
+        mathZh: '底层 `GribxOnDiskArray` 保持惰性只读并透传局部切片至 `GribJump` 或 `decode_batch`，按需物化数据。',
+        mathEn: 'Backend arrays lazily dispatch full slabs to decode_batch and strict geographic subsets to GribJump.',
+        upstream: 'src/gribx/xarray_plugin.py · pyproject.toml entry-points',
+        rust: 'src/gribx/{xarray_plugin,hypercube}.py',
+        api: 'xr.open_dataset(..., engine="gribx"), gribx.open_dataset, gribx.open_datasets',
+        code: 'ds = gribx.open_dataset("forecast.grib2", filter_by_keys={"typeOfLevel": "isobaricInhPa"})\ndatasets = gribx.open_datasets("multi_grid.grib")',
+        keywords: 'xarray BackendEntrypoint open_dataset open_datasets engine gribx multi-grid'
+      },
+      {
+        id: 'py_open_mfdataset', zone: 'z5', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'python_cli',
+        titleZh: '并行 open_mfdataset 与 Dask 对齐分块',
+        titleEn: 'Parallel open_mfdataset & Dask preferred_chunks',
+        shortTag: 'mfdataset.py · preferred_chunks · Distributed Safe',
+        whatZh: '多线程并行扫描并打开多文件 GRIB 集合（`open_mfdataset`），保留每个底层文件的 `GribJump` 区域切片能力，生成严格对齐 GRIB 报文边界的 `preferred_chunks` 并支持 Dask Distributed 进程安全序列化。',
+        whatEn: 'Parallel multi-file dataset opener preserving per-file GribJump slicing, GRIB-message-aligned preferred_chunks, and process-safe Dask Distributed pickling.',
+        mathZh: '支持 `chunks="auto"` 与 `chunks="plan"`（联动 `resource_budget()` 自动计算防 OOM 分块尺寸）。',
+        mathEn: 'Integrates with plan_dataset_chunks (chunks="plan") to size Dask chunks within active worker budgets.',
+        upstream: 'src/gribx/mfdataset.py',
+        rust: 'src/gribx/mfdataset.py',
+        api: 'gribx.open_mfdataset(paths, parallel=True, chunks="auto"|"plan")',
+        code: 'mf = gribx.open_mfdataset("runs/*.grib2", parallel=True, chunks="plan")',
+        keywords: 'open_mfdataset mfdataset Dask preferred_chunks pickle Distributed parallel'
+      },
+      {
+        id: 'py_fieldlist', zone: 'z5', r: 1, c: 1, span: 1,
+        status: 'implemented', origin: 'python_cli',
+        titleZh: '惰性 FieldList 与 MARS sel() 谓词下推',
+        titleEn: 'Lazy FieldList & MARS sel() Pushdown',
+        shortTag: 'fieldlist.py · open_fieldlist · concat_fieldlists',
+        whatZh: '提供 earthkit-data 风格惰性场集合 `FieldList` / `open_fieldlist` / `concat_fieldlists`，支持链式 `.sel(param=..., levtype=..., levelist=...)` Rust 下推筛选并无缝 `.to_xarray()`。',
+        whatEn: 'Lazy message collection (FieldList / open_fieldlist / concat_fieldlists) with Rust-pushed .sel() MARS filtering and .to_xarray() conversion.',
+        mathZh: '在调用 `.to_xarray()` 或索引取值前保持零数据解码，仅过滤轻量元数据切片视图。',
+        mathEn: 'Defers value decoding across chained .sel() calls until array materialization or .to_xarray().',
+        upstream: 'src/gribx/fieldlist.py',
+        rust: 'src/gribx/fieldlist.py',
+        api: 'open_fieldlist, FieldList, Field, concat_fieldlists, sel()',
+        code: 'fl = gribx.open_fieldlist("forecast_levels.grib").sel(param="t", levtype="pl", levelist=[500, 850])\nds = fl.to_xarray()',
+        keywords: 'FieldList Field open_fieldlist concat_fieldlists sel to_xarray'
+      },
+      {
+        id: 'py_hypercube', zone: 'z5', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'python_cli',
+        titleZh: 'Hypercube · open_file · open_fieldset',
+        titleEn: 'Hypercube (open_file) & open_fieldset',
+        shortTag: 'hypercube.py · extract_points · clear_index_cache',
+        whatZh: '兼容 cfgrib 的超立方体构建引擎：`open_file` 直接暴露变量字典与维度坐标，`open_fieldset` 从内存原始报文列表即时组装 xarray 数据集，`extract_points` 批量提取离散站址。',
+        whatEn: 'Hypercube builder exposing cfgrib-compatible open_file, in-memory message list open_fieldset, extract_points, and index cache controls.',
+        mathZh: '依据 GRIB 键（typeOfLevel、stepType、edition、gridType）自动聚类对齐多维时间-层次-空间张量。',
+        mathEn: 'Clusters submessages by vertical, temporal, and grid keys into orthogonal hypercubes.',
+        upstream: 'src/gribx/hypercube.py',
+        rust: 'src/gribx/hypercube.py',
+        api: 'open_file, open_fieldset, extract_points, clear_index_cache',
+        code: 'hc = gribx.open_file("forecast_levels.grib")\nds_fs = gribx.open_fieldset([raw_msg_a, raw_msg_b])',
+        keywords: 'hypercube open_file open_fieldset extract_points clear_index_cache'
+      },
+      {
+        id: 'py_cfgrib_compat', zone: 'z5', r: 2, c: 1, span: 1,
+        status: 'implemented', origin: 'python_cli',
+        titleZh: 'filter_by_keys & grib_keys 兼容透传',
+        titleEn: 'filter_by_keys & grib_keys Compatibility',
+        shortTag: 'cfgrib Drop-In · info_grib · fallback.py',
+        whatZh: '1:1 兼容 `cfgrib` 常用的 `filter_by_keys` 筛选字典与写出侧 `grib_keys`（如 `packingType`、`bitsPerValue`），同时保留显式 `gribx` 参数最高优先级及结构摘要 `info_grib()`。',
+        whatEn: 'Drop-in filter_by_keys on read and cfgrib-style grib_keys passthrough on write (explicit kwargs take precedence), plus info_grib() diagnostics.',
+        mathZh: '在写出前将 `grib_keys` 规范化合并为 Rust 模板覆盖键与打包参数。',
+        mathEn: 'Normalizes grib_keys into Rust TemplateOverrides and PackingSpec before encoding.',
+        upstream: 'src/gribx/{writer,info,fallback}.py',
+        rust: 'src/gribx/{writer,info,fallback}.py',
+        api: 'filter_by_keys={...}, grib_keys={...}, info_grib',
+        code: 'gribx.to_grib(ds, "out_spd.grib2", grib_keys={"packingType": "grid_complex_spatial_differencing", "bitsPerValue": 16})',
+        keywords: 'filter_by_keys grib_keys cfgrib info_grib compatibility'
+      },
+
+      // ===================== Z6: 15 Pure-Rust CLI Subcommands =====================
+      {
+        id: 'cli_inspect', zone: 'z6', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'python_cli',
+        titleZh: '检视与计数 CLI (info / ls / dump / count)',
+        titleEn: 'Inspect CLI (info / ls / dump / count)',
+        shortTag: '4 Commands · grib_ls / grib_dump / grib_count Parity',
+        whatZh: '纯 Rust 零子进程替代 ecCodes `grib_ls` / `grib_dump` / `grib_count`：`info` 概览文件结构与投影、`ls` 列出报文头、`dump` 输出详细段信息、`count` 快速统计匹配报文数。',
+        whatEn: 'Four inspection CLI subcommands replacing grib_ls/grib_dump/grib_count with zero C tools: info, ls, dump, and count.',
+        mathZh: '支持 `-w` MARS 过滤与 `--json` 结构化输出，免去加载 NumPy/xarray 启动耗时。',
+        mathEn: 'Supports -w MARS predicates and JSON output without importing heavy Python scientific libraries.',
+        upstream: '15-command CLI (group 1/5) · src/gribx/cli.py',
+        rust: 'src/gribx/cli.py · rust/gribx-core/src/filter.rs',
+        api: 'gribx info | ls | dump | count',
+        code: 'gribx info forecast.grib.zst\ngribx ls forecast.grib2 -w "levtype=pl,levelist=500/850,param=t"',
+        keywords: 'CLI info ls dump count grib_ls grib_dump grib_count'
+      },
+      {
+        id: 'cli_data_stats', zone: 'z6', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'python_cli',
+        titleZh: '取值、统计与近邻 CLI (get-data / stats / nearest)',
+        titleEn: 'Data & Nearest CLI (get-data / stats / nearest)',
+        shortTag: '3 Commands · --skip-missing · --json · --lsm',
+        whatZh: '`get-data` 导出 `(lat, lon, value)` 格点列表、`stats` 计算逐报文最小/最大/均值/缺失统计（`--json`）、`nearest` 结合可选 `--lsm` 掩码查询 K 个最近气象站点格点。',
+        whatEn: 'Three data & spatial CLI commands: get-data (lat, lon, val), stats (--json per-message summary), and nearest (--lat/--lon/-k/--lsm).',
+        mathZh: '`nearest` 内部直连 Rust `JumpPlan` 与 Haversine 检索，秒级返回大归档单点数值。',
+        mathEn: 'nearest uses JumpPlan partial decoding so global files do not require full-grid decompression.',
+        upstream: '15-command CLI (group 2/5) · src/gribx/cli.py',
+        rust: 'src/gribx/cli.py · rust/gribx-core/src/nearest.rs',
+        api: 'gribx get-data | stats | nearest',
+        code: 'gribx nearest forecast.grib2 --lat 39.9 --lon 116.4 -k 4 --lsm lsm.grib\ngribx stats forecast.grib2 --json',
+        keywords: 'CLI get-data stats nearest lsm skip-missing'
+      },
+      {
+        id: 'cli_transform', zone: 'z6', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'python_cli',
+        titleZh: '拷贝、过滤、改写与重打包 CLI (copy/filter/set/repack)',
+        titleEn: 'Transform CLI (copy / filter / set / repack)',
+        shortTag: '4 Commands · grib_copy / grib_filter / grib_set Parity',
+        whatZh: '`copy` 子集拷贝、`filter` 执行规则文件或 MARS 条件、`set` 批量修补报文头键（如 `centre=ecmf`）、`repack` 多线程重压缩转码并支持 `--progress` 与 `.grib.zst` 输出。',
+        whatEn: 'Four manipulation commands replacing grib_copy/grib_filter/grib_set: copy, filter, set (-s key=val), and parallel repack (--packing / --progress).',
+        mathZh: '全部由 `gribx-core` Rust 线程池原生驱动，兼顾多进程进度显示与原子写盘保护。',
+        mathEn: 'Backed by gribx-core parallel engines with optional gzip/zstd compression and progress reporting.',
+        upstream: '15-command CLI (group 3/5) · src/gribx/cli.py',
+        rust: 'src/gribx/cli.py · rust/gribx-core/src/filter.rs',
+        api: 'gribx copy | filter | set | repack',
+        code: 'gribx set forecast.grib2 -o patched.grib2 -s centre=ecmf -w "level=500"\ngribx repack forecast.grib2 compact.grib2.zst --packing grid_ccsds --bits-per-value 16 --progress',
+        keywords: 'CLI copy filter set repack grib_copy grib_filter grib_set'
+      },
+      {
+        id: 'cli_verify', zone: 'z6', r: 1, c: 1, span: 1,
+        status: 'implemented', origin: 'python_cli',
+        titleZh: '校验、对比与转 NetCDF CLI (validate/compare/to-netcdf)',
+        titleEn: 'Verify & Export CLI (validate / compare / to-netcdf)',
+        shortTag: '3 Commands · --strict · --atol · NetCDF Export',
+        whatZh: '`validate` 检查报文结构与严格 Section 7 解码、`compare` 逐报文比对两份 GRIB 文件头键与数值误差（`--atol`）、`to-netcdf` 将 GRIB1/GRIB2 转换为 NetCDF 归档。',
+        whatEn: 'Three verification and export commands: validate (--strict), compare (--atol header & value diff), and to-netcdf conversion.',
+        mathZh: '`compare` 支持跨编码格式（如 Simple vs CCSDS）数值容差统计与全局 `max_abs` 报告。',
+        mathEn: 'compare reports both header diffs and per-message / global max_abs differences across codecs.',
+        upstream: '15-command CLI (group 4/5) · src/gribx/cli.py',
+        rust: 'src/gribx/cli.py · rust/gribx-core/src/{validate,filter}.rs',
+        api: 'gribx validate | compare | to-netcdf',
+        code: 'gribx validate forecast.grib2 --strict\ngribx compare forecast.grib2 compact.grib2.zst --atol 1e-4',
+        keywords: 'CLI validate compare to-netcdf strict atol'
+      },
+      {
+        id: 'cli_catalog', zone: 'z6', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'python_cli',
+        titleZh: '目录管理 CLI (catalog build/update/ls/query)',
+        titleEn: 'Catalog CLI (catalog build / update / ls / query)',
+        shortTag: '1 Command (4 Sub-Actions) · SQLite WAL Index',
+        whatZh: '通过命令行直接构建（`build`）、增量刷新（`update`）、浏览（`ls`）与按 MARS/SQL 谓词秒级检索（`query`）本地 SQLite `GribCatalog` 目录。',
+        whatEn: 'CLI interface to GribCatalog with build, update, ls, and indexed SQL predicate query sub-actions.',
+        mathZh: '直接复用 Rust 目录并行扫描器，无需写 Python 脚本即可索引数千个 GRIB 文件及压缩包。',
+        mathEn: 'Runs Rust Rayon file/archive scanners straight from the terminal into standalone SQLite catalogs.',
+        upstream: '15-command CLI (group 5/5) · src/gribx/cli.py',
+        rust: 'src/gribx/cli.py · rust/gribx-core/src/catalog.rs',
+        api: 'gribx catalog {build,update,ls,query}',
+        code: 'gribx catalog build runs/ -d catalog.sqlite\ngribx catalog query catalog.sqlite -w "shortName=t,level=500"',
+        keywords: 'CLI catalog build update ls query SQLite'
+      },
+      {
+        id: 'cli_mars_rules', zone: 'z6', r: 2, c: 1, span: 1,
+        status: 'implemented', origin: 'python_cli',
+        titleZh: 'CLI 原生 MARS -w 语法与规则引擎',
+        titleEn: 'Native CLI MARS -w Predicates & Rules',
+        shortTag: 'date=A/to/B/by/C · levelist · param · levtype',
+        whatZh: '在 `ls`、`dump`、`copy`、`filter`、`count`、`set`、`get-data`、`stats`、`compare` 等命令中统一支持原生 MARS `-w` 语法与逗号分隔多条件匹配。',
+        whatEn: 'Unified MARS -w filtering across ls, dump, copy, filter, count, set, get-data, stats, and compare.',
+        mathZh: '由 `mars.rs` 与 `filter.rs` 在 Rust 端解析求值，确保 CLI 与 Python `FieldList.sel()` 行为完全一致。',
+        mathEn: 'Evaluated by mars.rs & filter.rs in Rust for identical semantics between CLI -w and Python sel().',
+        upstream: 'rust/gribx-core/src/{mars,filter}.rs · src/gribx/cli.py',
+        rust: 'rust/gribx-core/src/{mars,filter}.rs',
+        api: '-w "date=20240101/to/20240103/by/1,levtype=pl,levelist=500/850"',
+        code: 'gribx count forecast.grib2 -w "date=20240101/to/20240103/by/1,shortName=t"',
+        keywords: 'MARS -w where date to by levelist param levtype'
+      },
+      {
+        id: 'cli_zero_subproc', zone: 'z6', r: 3, c: 0, span: 1,
+        status: 'implemented', origin: 'python_cli',
+        titleZh: '零子进程 <3 MiB Wheel 原生入口',
+        titleEn: 'Zero-Subprocess <3 MiB Wheel Entrypoint',
+        shortTag: 'pyproject.toml [project.scripts] · No C Binaries',
+        whatZh: '安装 `pip install gribx` 后即注册 `gribx` 控制台脚本，所有 15 个子命令均在进程内直接调度至 `_gribx_rs` 纯 Rust 内核，不派生任何 `eccodes` 或外部 C 工具子进程。',
+        whatEn: 'Registered via [project.scripts]; all 15 CLI commands execute directly in-process via _gribx_rs without spawning external C binaries.',
+        mathZh: '遵循惰性导入约束，`cli.py` 顶层零 NumPy / xarray 导入，保证短命令毫秒级返回。',
+        mathEn: 'Enforced by NO_NUMPY_TOP_MODULES guardrail so CLI commands stay lightweight and fast.',
+        upstream: 'pyproject.toml · src/gribx/cli.py',
+        rust: 'src/gribx/cli.py',
+        api: 'gribx <subcommand> --help',
+        code: 'gribx --help',
+        keywords: 'CLI entrypoint pyproject.toml zero-subprocess <3 MiB wheel'
+      },
+      {
+        id: 'cand_cli_watch', zone: 'z6', r: 3, c: 1, span: 1,
+        status: 'candidate', origin: 'python_cli',
+        titleZh: '远程索引探查与结构诊断 CLI 扩展探索',
+        titleEn: 'Remote Index & Doctor CLI Subcommands',
+        shortTag: 'Explorable · gribx probe-remote / gribx doctor',
+        whatZh: '探索将 `probe_remote_index` 与运行时系统内存/NUMA/零C依赖自检（`probe_system_memory` + `registry_info`）封装为独立 `gribx doctor` 与 `gribx probe-remote` CLI 子命令。',
+        whatEn: 'Explorable CLI subcommands exposing probe_remote_index and zero-C runtime / system memory diagnostics (gribx doctor).',
+        mathZh: '直接复用 `planner.rs` 与 `remote_index.rs` JSON 输出。',
+        mathEn: 'Wraps planner.rs system telemetry and remote_index.rs probes for terminal diagnostics.',
+        upstream: 'Explorable candidate · builds on planner.rs & remote_index.rs',
+        rust: 'Candidate subcommands in src/gribx/cli.py',
+        api: 'Proposed: gribx doctor --json · gribx probe-remote <url>',
+        code: '# Proposed future CLI subcommands:\n# gribx doctor --json',
+        keywords: 'doctor probe-remote CLI candidate explorable'
+      }
+    ];
+
+    var EDGES = [
+      // Z0 Foundations -> Registry, Core, Py, Planner, Parity
+      { from: 'crate_gribx_defc', to: 'crate_gribx_registry', kind: 'core' },
+      { from: 'crate_gribx_registry', to: 'crate_gribx_core', kind: 'core' },
+      { from: 'crate_gribx_core', to: 'crate_gribx_py', kind: 'core' },
+      { from: 'feat_resource_planner', to: 'crate_gribx_core', kind: 'core' },
+      { from: 'feat_resource_planner', to: 'feat_host_lease', kind: 'core' },
+      { from: 'feat_resource_planner', to: 'py_open_mfdataset', kind: 'core' },
+
+      // Z1 Templates, Tables & Grids
+      { from: 'crate_gribx_registry', to: 'feat_mars_sec2', kind: 'core' },
+      { from: 'crate_gribx_core', to: 'feat_header_scanner', kind: 'core' },
+      { from: 'feat_header_scanner', to: 'feat_pdts', kind: 'core' },
+      { from: 'feat_header_scanner', to: 'feat_grid_ll_gg', kind: 'core' },
+      { from: 'feat_header_scanner', to: 'feat_grid_proj', kind: 'core' },
+      { from: 'feat_header_scanner', to: 'feat_grid_unstruct', kind: 'core' },
+      { from: 'feat_header_scanner', to: 'feat_vertical_spec', kind: 'core' },
+      { from: 'feat_pdts', to: 'cand_wave_spectra', kind: 'planned' },
+
+      // Z2 Codecs
+      { from: 'crate_gribx_core', to: 'codec_simple_ieee', kind: 'core' },
+      { from: 'crate_gribx_core', to: 'codec_complex_spd', kind: 'core' },
+      { from: 'crate_gribx_core', to: 'codec_j2k_png', kind: 'core' },
+      { from: 'crate_gribx_core', to: 'codec_ccsds', kind: 'core' },
+      { from: 'crate_gribx_core', to: 'codec_spectral', kind: 'core' },
+      { from: 'crate_gribx_core', to: 'codec_log_rle', kind: 'core' },
+      { from: 'crate_gribx_core', to: 'codec_grib1', kind: 'core' },
+      { from: 'codec_simple_ieee', to: 'codec_compact_bitmap', kind: 'core' },
+      { from: 'codec_complex_spd', to: 'feat_submessage_bundle', kind: 'core' },
+      { from: 'codec_ccsds', to: 'cand_gpu_j2k', kind: 'planned' },
+
+      // Z7 Parity & Validation
+      { from: 'codec_j2k_png', to: 'feat_parity_suite', kind: 'core' },
+      { from: 'codec_grib1', to: 'feat_parity_suite', kind: 'core' },
+      { from: 'feat_header_scanner', to: 'feat_check_validate', kind: 'core' },
+
+      // Z3 GribJump, GribWriter, GribCatalog & Containers
+      { from: 'feat_header_scanner', to: 'feat_gribjump', kind: 'core' },
+      { from: 'codec_ccsds', to: 'feat_gribjump', kind: 'core' },
+      { from: 'feat_gribjump', to: 'feat_remote_range', kind: 'core' },
+      { from: 'codec_complex_spd', to: 'feat_gribwriter', kind: 'core' },
+      { from: 'codec_ccsds', to: 'feat_gribwriter', kind: 'core' },
+      { from: 'feat_gribwriter', to: 'feat_template_clone', kind: 'core' },
+      { from: 'feat_submessage_bundle', to: 'feat_template_clone', kind: 'core' },
+      { from: 'feat_header_scanner', to: 'feat_gribcatalog', kind: 'core' },
+      { from: 'feat_archives', to: 'feat_gribcatalog', kind: 'core' },
+      { from: 'feat_archives', to: 'feat_gribwriter', kind: 'core' },
+      { from: 'feat_mars_sec2', to: 'feat_filter_repack', kind: 'core' },
+      { from: 'feat_gribwriter', to: 'feat_progress_bar', kind: 'core' },
+      { from: 'feat_filter_repack', to: 'feat_progress_bar', kind: 'core' },
+      { from: 'feat_header_scanner', to: 'feat_virtual_refs', kind: 'core' },
+      { from: 'feat_virtual_refs', to: 'cand_virtual_zarr', kind: 'planned' },
+      { from: 'feat_gribcatalog', to: 'cand_catalog_stac', kind: 'planned' },
+
+      // Z4 Spatial, CF CRS & Arrow
+      { from: 'feat_gribjump', to: 'feat_polytope', kind: 'core' },
+      { from: 'feat_grid_unstruct', to: 'feat_polytope', kind: 'core' },
+      { from: 'feat_gribjump', to: 'feat_nearest', kind: 'core' },
+      { from: 'feat_grid_proj', to: 'feat_cf_crs', kind: 'core' },
+      { from: 'crate_gribx_py', to: 'feat_arrow_ffi', kind: 'core' },
+      { from: 'codec_compact_bitmap', to: 'feat_arrow_ffi', kind: 'core' },
+      { from: 'feat_header_scanner', to: 'feat_gribindex', kind: 'core' },
+      { from: 'feat_arrow_ffi', to: 'cand_dlpack', kind: 'planned' },
+
+      // Z5 Python Ecosystem
+      { from: 'crate_gribx_py', to: 'py_lazy_init', kind: 'core' },
+      { from: 'py_lazy_init', to: 'py_xarray_backend', kind: 'core' },
+      { from: 'feat_cf_crs', to: 'py_xarray_backend', kind: 'core' },
+      { from: 'py_xarray_backend', to: 'py_open_mfdataset', kind: 'core' },
+      { from: 'feat_gribjump', to: 'py_open_mfdataset', kind: 'core' },
+      { from: 'py_lazy_init', to: 'py_fieldlist', kind: 'core' },
+      { from: 'feat_mars_sec2', to: 'py_fieldlist', kind: 'core' },
+      { from: 'py_lazy_init', to: 'py_hypercube', kind: 'core' },
+      { from: 'feat_template_clone', to: 'py_cfgrib_compat', kind: 'core' },
+
+      // Z6 15-Command CLI
+      { from: 'py_lazy_init', to: 'cli_zero_subproc', kind: 'core' },
+      { from: 'cli_zero_subproc', to: 'cli_inspect', kind: 'core' },
+      { from: 'feat_nearest', to: 'cli_data_stats', kind: 'core' },
+      { from: 'feat_filter_repack', to: 'cli_transform', kind: 'core' },
+      { from: 'feat_check_validate', to: 'cli_verify', kind: 'core' },
+      { from: 'feat_gribcatalog', to: 'cli_catalog', kind: 'core' },
+      { from: 'feat_mars_sec2', to: 'cli_mars_rules', kind: 'core' },
+      { from: 'feat_remote_range', to: 'cand_cli_watch', kind: 'planned' }
+    ];
+
+    /* ========================================================================
+       State, Indexes & Layout Geometry
+       ======================================================================== */
+    var WORLD_W = 2212;
+    var WORLD_H = 1136;
+
+    function getSavedLang() {
+      try {
+        var stored = localStorage.getItem('gribx-atlas-lang') || localStorage.getItem('gribx-lang');
+        return stored === 'zh' ? 'zh' : 'en';
+      } catch (e) {
+        return 'en';
+      }
+    }
+
+    var state = {
+      lang: getSavedLang(),
+      theme: document.documentElement.getAttribute('data-theme') || 'light',
+      view: 'map',
+      statusFilter: 'all',
+      originFilter: 'all',
+      query: '',
+      selectedId: null,
+      hoveredId: null,
+      activeWingId: null,
+      matchIds: [],
+      matchCursor: 0,
+      wishlist: [],
+      tx: 24,
+      ty: 24,
+      scale: 0.62
+    };
+
+    try {
+      var savedWish = JSON.parse(localStorage.getItem('gribx-atlas-wishlist') || '[]');
+      if (Array.isArray(savedWish)) {
+        state.wishlist = savedWish;
+      }
+    } catch (e) {}
+
+    var zoneMap = {};
+    ZONES.forEach(function (z) { zoneMap[z.id] = z; });
+
+    var modMap = {};
+    var upstreamMap = {};
+    var downstreamMap = {};
+    MODULES.forEach(function (m) {
+      modMap[m.id] = m;
+      upstreamMap[m.id] = [];
+      downstreamMap[m.id] = [];
+    });
+
+    EDGES.forEach(function (e, idx) {
+      e.idx = idx;
+      if (downstreamMap[e.from]) downstreamMap[e.from].push(e.to);
+      if (upstreamMap[e.to]) upstreamMap[e.to].push(e.from);
+    });
+
+    state.wishlist = state.wishlist.filter(function (id) { return !!modMap[id]; });
+
+    var CARD_GAP_X = 16;
+    var CARD_GAP_Y = 12;
+    var WING_PAD_X = 20;
+    var WING_PAD_TOP = 56;
+
+    var nodeGeom = {};
+    MODULES.forEach(function (m) {
+      var z = zoneMap[m.zone];
+      var w = m.span === 2 ? (z.cardW * 2 + CARD_GAP_X) : z.cardW;
+      var h = z.cardH;
+      var x = z.x + WING_PAD_X + m.c * (z.cardW + CARD_GAP_X);
+      var y = z.y + WING_PAD_TOP + m.r * (z.cardH + CARD_GAP_Y);
+      nodeGeom[m.id] = { x: x, y: y, w: w, h: h, cx: x + w / 2, cy: y + h / 2 };
+    });
+
+    function t(key) {
+      var dict = I18N[state.lang] || I18N.en;
+      return dict[key] !== undefined ? dict[key] : key;
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function modTitle(m) { return state.lang === 'zh' ? m.titleZh : m.titleEn; }
+    function modAltTitle(m) { return state.lang === 'zh' ? m.titleEn : m.titleZh; }
+    function zoneTitle(z) { return state.lang === 'zh' ? z.titleZh : z.titleEn; }
+
+    function statusLabel(st, compact) {
+      var meta = STATUS_META[st];
+      if (!meta) return st;
+      if (compact) return state.lang === 'zh' ? meta.shortZh : meta.shortEn;
+      return state.lang === 'zh' ? meta.zh : meta.en;
+    }
+
+    function originLabel(orig) {
+      var meta = ORIGIN_META[orig];
+      if (!meta) return orig;
+      return state.lang === 'zh' ? meta.zh : meta.en;
+    }
+
+    function isWishlisted(id) { return state.wishlist.indexOf(id) !== -1; }
+
+    function saveWishlist() {
+      try { localStorage.setItem('gribx-atlas-wishlist', JSON.stringify(state.wishlist)); } catch (e) {}
+    }
+
+    var toastTimer = 0;
+    function showToast(msg) {
+      var el = document.getElementById('toast');
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.add('is-show');
+      window.clearTimeout(toastTimer);
+      toastTimer = window.setTimeout(function () { el.classList.remove('is-show'); }, 2200);
+    }
+
+    function copyText(text, onDone) {
+      function fallbackCopy() {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (e) {}
+        document.body.removeChild(ta);
+        if (onDone) onDone();
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () {
+          if (onDone) onDone();
+        }, fallbackCopy);
+      } else {
+        fallbackCopy();
+      }
+    }
+
+    function highlightPython(src) {
+      return src.split('\n').map(function (line) {
+        var commentIdx = -1;
+        var inQuote = false;
+        var quoteChar = '';
+        for (var i = 0; i < line.length; i++) {
+          var ch = line[i];
+          if (inQuote) {
+            if (ch === quoteChar && line[i - 1] !== '\\') inQuote = false;
+          } else {
+            if (ch === '"' || ch === "'") {
+              inQuote = true;
+              quoteChar = ch;
+            } else if (ch === '#') {
+              commentIdx = i;
+              break;
+            }
+          }
+        }
+        var codePart = commentIdx >= 0 ? line.slice(0, commentIdx) : line;
+        var cmtPart = commentIdx >= 0 ? line.slice(commentIdx) : '';
+        var html = escapeHtml(codePart)
+          .replace(/(&quot;[^&]*?&quot;|'[^']*?')/g, '<span class="syn-str">$1</span>')
+          .replace(/\b(import|from|as|with|def|return|assert|pass|print|True|False|None)\b/g, '<span class="syn-kw">$1</span>')
+          .replace(/\b(open|open_dataset|open_datasets|open_mfdataset|open_fieldlist|open_fieldset|open_file|open_remote_with_stats|download_remote_grib|to_grib|to_xarray|to_virtual_references|decode_arrow|decode_compact|decode_masked|extract_polygon|extract_trajectory|nearest_points|check_grib|compare_grib|filter_grib|repack_grib|grid_spec|vertical_coords|registry_info|lookup_grib2_param|probe_system_memory|plan_io_budget|plan_worker_pool|resource_budget|plan_dataset_chunks|acquire_host_lease|GribIndex|GribWriter|GribCatalog|FieldList|sel|build|query|write_batch|write_array|from_chunks|estimate_working_set_bytes|isel|load)\b/g, '<span class="syn-fn">$1</span>');
+        if (cmtPart) {
+          html += '<span class="syn-cmt">' + escapeHtml(cmtPart) + '</span>';
+        }
+        return html;
+      }).join('\n');
+    }
+
+    /* ========================================================================
+       Filtering & Search Matching
+       ======================================================================== */
+    function matchesModule(m) {
+      if (state.statusFilter !== 'all' && m.status !== state.statusFilter) return false;
+      if (state.originFilter !== 'all' && m.origin !== state.originFilter) return false;
+      if (state.query) {
+        var q = state.query.toLowerCase();
+        var hay = [
+          m.id, m.titleZh, m.titleEn, m.shortTag, m.whatZh, m.whatEn,
+          m.mathZh, m.mathEn, m.upstream, m.rust, m.api, m.keywords
+        ].join(' ').toLowerCase();
+        var terms = q.split(/\s+/).filter(Boolean);
+        for (var i = 0; i < terms.length; i++) {
+          if (hay.indexOf(terms[i]) === -1) return false;
+        }
+      }
+      return true;
+    }
+
+    function hasActiveFilter() {
+      return state.statusFilter !== 'all' || state.originFilter !== 'all' || state.query.length > 0;
+    }
+
+    /* ========================================================================
+       HUD Stats, Filters & Wing Tabs
+       ======================================================================== */
+    function renderHudStats() {
+      var counts = {};
+      STATUS_ORDER.forEach(function (st) { counts[st] = 0; });
+      MODULES.forEach(function (m) { counts[m.status] = (counts[m.status] || 0) + 1; });
+
+      var hud = document.getElementById('hud-stats');
+      if (hud) {
+        hud.innerHTML = STATUS_ORDER.map(function (st) {
+          var meta = STATUS_META[st];
+          return '<span class="hud-stat"><span class="stat-dot" style="background:var(' + meta.cssVar + ')"></span><strong>' + counts[st] + '</strong> ' + escapeHtml(statusLabel(st, true)) + '</span>';
+        }).join('');
+      }
+
+      var sf = document.getElementById('status-filters');
+      if (sf) {
+        var pills = [{ id: 'all', label: t('filter.all'), cnt: MODULES.length, dot: null }];
+        STATUS_ORDER.forEach(function (st) {
+          pills.push({ id: st, label: statusLabel(st, false), cnt: counts[st], dot: STATUS_META[st].cssVar });
+        });
+        sf.innerHTML = pills.map(function (p) {
+          var active = state.statusFilter === p.id ? ' is-active' : '';
+          var dotHtml = p.dot ? '<span class="stat-dot" style="background:var(' + p.dot + ')"></span>' : '';
+          return '<button type="button" class="pill-btn' + active + '" data-st="' + p.id + '">' + dotHtml + '<span>' + escapeHtml(p.label) + '</span><span class="pill-cnt">' + p.cnt + '</span></button>';
+        }).join('');
+
+        var btns = sf.querySelectorAll('.pill-btn');
+        for (var i = 0; i < btns.length; i++) {
+          btns[i].addEventListener('click', function () {
+            state.statusFilter = this.getAttribute('data-st');
+            applyFiltersAndRender();
+          });
+        }
+      }
+
+      var sel = document.getElementById('origin-filter');
+      if (sel) {
+        var opts = '<option value="all">' + escapeHtml(t('origin.all')) + '</option>';
+        Object.keys(ORIGIN_META).forEach(function (k) {
+          opts += '<option value="' + k + '"' + (state.originFilter === k ? ' selected' : '') + '>' + escapeHtml(originLabel(k)) + '</option>';
+        });
+        sel.innerHTML = opts;
+        sel.value = state.originFilter;
+      }
+
+      var wc = document.getElementById('wishlist-count');
+      var wb = document.getElementById('btn-wishlist');
+      if (wc) wc.textContent = String(state.wishlist.length);
+      if (wb) wb.classList.toggle('has-items', state.wishlist.length > 0);
+    }
+
+    function renderWingTabs() {
+      var wrap = document.getElementById('wing-tabs');
+      if (!wrap) return;
+      wrap.innerHTML = ZONES.map(function (z) {
+        var active = state.activeWingId === z.id ? ' is-active' : '';
+        var shortName = zoneTitle(z).split('(')[0].trim();
+        return '<button type="button" class="wing-tab' + active + '" data-wing="' + z.id + '"><span class="wing-tab__code">' + z.code + '</span><span>' + escapeHtml(shortName) + '</span></button>';
+      }).join('');
+
+      var tabs = wrap.querySelectorAll('.wing-tab');
+      for (var i = 0; i < tabs.length; i++) {
+        tabs[i].addEventListener('click', function () {
+          var zid = this.getAttribute('data-wing');
+          state.activeWingId = zid;
+          focusWing(zid);
+          renderWingTabs();
+        });
+      }
+    }
+
+    /* ========================================================================
+       Blueprint Canvas Rendering (Wings, Plates, Nodes, Clean Conduit Arrows)
+       ======================================================================== */
+    function renderWingsAndPlates() {
+      var wingsLayer = document.getElementById('wings-layer');
+      var platesLayer = document.getElementById('plates-layer');
+      if (!wingsLayer || !platesLayer) return;
+
+      wingsLayer.innerHTML = ZONES.map(function (z) {
+        var zMods = MODULES.filter(function (m) { return m.zone === z.id; });
+        var impl = zMods.filter(function (m) { return m.status === 'implemented' || m.status === 'companion'; }).length;
+        var tot = Math.max(1, zMods.length);
+        var pImpl = (impl / tot * 100).toFixed(1);
+
+        return '<div class="wing-box" data-zone="' + z.id + '" style="left:' + z.x + 'px;top:' + z.y + 'px;width:' + z.w + 'px;height:' + z.h + 'px;">'
+          + '<div class="wing-head">'
+          + '  <div class="wing-head__left">'
+          + '    <span class="wing-badge">' + z.code + '</span>'
+          + '    <span class="wing-title">' + escapeHtml(zoneTitle(z)) + '</span>'
+          + '  </div>'
+          + '  <div class="wing-meter">'
+          + '    <div class="wing-meter__bar">'
+          + '      <span class="wing-meter__seg" style="width:' + pImpl + '%;background:var(--st-implemented)"></span>'
+          + '    </div>'
+          + '    <span class="wing-meter__txt">' + impl + '/' + zMods.length + '</span>'
+          + '  </div>'
+          + '</div>'
+          + '</div>';
+      }).join('');
+
+      var legendItems = STATUS_ORDER.map(function (st) {
+        var meta = STATUS_META[st];
+        return '<div class="legend-item"><span class="stat-dot" style="background:var(' + meta.cssVar + ')"></span><span>' + escapeHtml(statusLabel(st, false)) + '</span></div>';
+      }).join('');
+
+      platesLayer.innerHTML = ''
+        + '<div class="blueprint-plate" style="left:40px;top:940px;width:296px;height:152px;">'
+        + '  <div class="plate-title"><span>' + escapeHtml(t('plate.legendTitle')) + '</span><span>' + t('plate.legendSub') + '</span></div>'
+        + '  <div class="legend-grid">' + legendItems + '</div>'
+        + '  <div class="conduit-key">'
+        + '    <span><i class="conduit-swatch" style="background:var(--accent)"></i>' + escapeHtml(t('plate.upFlow')) + '</span>'
+        + '    <span><i class="conduit-swatch" style="background:var(--teal)"></i>' + escapeHtml(t('plate.downFlow')) + '</span>'
+        + '    <span><i class="conduit-swatch" style="border-top:1.5px dashed var(--line-strong)"></i>' + escapeHtml(t('plate.plannedEdge')) + '</span>'
+        + '  </div>'
+        + '</div>'
+        + '<div class="blueprint-plate" style="left:1620px;top:940px;width:552px;height:152px;">'
+        + '  <div class="plate-title"><span>' + escapeHtml(t('plate.sealTitle')) + '</span><span>' + t('plate.sealSub') + '</span></div>'
+        + '  <div class="seal-metrics">'
+        + '    <div class="seal-cell"><span class="seal-val seal-val--teal">max_abs=0</span><span class="seal-lbl">' + escapeHtml(t('seal.parity')) + '</span></div>'
+        + '    <div class="seal-cell"><span class="seal-val seal-val--accent">38.3×</span><span class="seal-lbl">' + escapeHtml(t('seal.speedup')) + '</span></div>'
+        + '    <div class="seal-cell"><span class="seal-val seal-val--teal">15</span><span class="seal-lbl">' + escapeHtml(t('seal.cli')) + '</span></div>'
+        + '    <div class="seal-cell"><span class="seal-val">&lt;3 MiB</span><span class="seal-lbl">' + escapeHtml(t('seal.wheel')) + '</span></div>'
+        + '  </div>'
+        + '</div>';
+    }
+
+    function renderConduits() {
+      var svg = document.getElementById('conduit-svg');
+      if (!svg) return;
+      var html = '<defs>'
+        + '<marker id="arr-up" viewBox="0 0 10 10" refX="1.8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 1.5 L 8.5 5 L 0 8.5 L 1.8 5 z" fill="var(--accent)"/></marker>'
+        + '<marker id="arr-down" viewBox="0 0 10 10" refX="1.8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 1.5 L 8.5 5 L 0 8.5 L 1.8 5 z" fill="var(--teal)"/></marker>'
+        + '</defs>';
+
+      EDGES.forEach(function (e) {
+        var a = nodeGeom[e.from];
+        var b = nodeGeom[e.to];
+        if (!a || !b) return;
+
+        var x1, y1, x2, y2, c1x, c1y, c2x, c2y, d;
+        var dx = b.cx - a.cx;
+        var dy = b.cy - a.cy;
+
+        if (Math.abs(dx) >= Math.abs(dy) * 0.75) {
+          var dir = dx >= 0 ? 1 : -1;
+          x1 = dir > 0 ? a.x + a.w : a.x;
+          y1 = a.cy;
+          var targetX = dir > 0 ? b.x : b.x + b.w;
+          y2 = b.cy;
+          var spanX = Math.abs(targetX - x1);
+          var gap = Math.min(7, Math.max(2, spanX * 0.25));
+          x2 = targetX - dir * gap;
+          var stub = Math.min(12, Math.max(0, (spanX - gap) * 0.22));
+          var endX = x2 - dir * stub;
+          var curveX = Math.max(36, Math.min(180, Math.abs(endX - x1) * 0.48));
+          c1x = x1 + dir * curveX;
+          c1y = y1;
+          c2x = endX - dir * curveX;
+          c2y = y2;
+          d = 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1)
+            + ' C ' + c1x.toFixed(1) + ' ' + c1y.toFixed(1)
+            + ', ' + c2x.toFixed(1) + ' ' + c2y.toFixed(1)
+            + ', ' + endX.toFixed(1) + ' ' + y2.toFixed(1)
+            + (stub > 0.5 ? (' L ' + x2.toFixed(1) + ' ' + y2.toFixed(1)) : '');
+        } else {
+          var dir = dy >= 0 ? 1 : -1;
+          y1 = dir > 0 ? a.y + a.h : a.y;
+          x1 = a.cx;
+          var targetY = dir > 0 ? b.y : b.y + b.h;
+          x2 = b.cx;
+          var spanY = Math.abs(targetY - y1);
+          var gap = Math.min(7, Math.max(2, spanY * 0.25));
+          y2 = targetY - dir * gap;
+          var stub = Math.min(12, Math.max(0, (spanY - gap) * 0.22));
+          var endY = y2 - dir * stub;
+          var curveY = Math.max(28, Math.min(140, Math.abs(endY - y1) * 0.48));
+          c1x = x1;
+          c1y = y1 + dir * curveY;
+          c2x = x2;
+          c2y = endY - dir * curveY;
+          d = 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1)
+            + ' C ' + c1x.toFixed(1) + ' ' + c1y.toFixed(1)
+            + ', ' + c2x.toFixed(1) + ' ' + c2y.toFixed(1)
+            + ', ' + x2.toFixed(1) + ' ' + endY.toFixed(1)
+            + (stub > 0.5 ? (' L ' + x2.toFixed(1) + ' ' + y2.toFixed(1)) : '');
+        }
+
+        var cls = 'edge-path' + (e.kind === 'planned' ? ' edge-path--planned' : '');
+        html += '<path id="edge-' + e.idx + '" class="' + cls + '" data-from="' + e.from + '" data-to="' + e.to + '" d="' + d + '"/>';
+      });
+      svg.innerHTML = html;
+    }
+
+    function renderCanvasNodes() {
+      var layer = document.getElementById('nodes-layer');
+      if (!layer) return;
+
+      layer.innerHTML = MODULES.map(function (m) {
+        var g = nodeGeom[m.id];
+        var wishBtn = '';
+        if (m.status === 'candidate') {
+          var added = isWishlisted(m.id);
+          wishBtn = '<button type="button" class="wish-star' + (added ? ' is-added' : '') + '" data-wish="' + m.id + '" title="' + escapeHtml(added ? t('insp.removeWish') : t('insp.addWish')) + '">' + (added ? '✓' : '+') + '</button>';
+        }
+
+        return '<article class="node-card" id="node-' + m.id + '" data-id="' + m.id + '" data-status="' + m.status + '" style="left:' + g.x + 'px;top:' + g.y + 'px;width:' + g.w + 'px;height:' + g.h + 'px;">'
+          + '<div class="node-top">'
+          + '  <div class="node-badge-row">'
+          + '    <span class="st-chip" data-status="' + m.status + '">' + escapeHtml(statusLabel(m.status, true)) + '</span>'
+          + '    <span class="issue-tag">' + escapeHtml(m.id.indexOf('crate_') === 0 ? m.id.replace('crate_', '').replace(/_/g, '-') : m.shortTag.split('·')[0].trim()) + '</span>'
+          + '  </div>'
+          +    wishBtn
+          + '</div>'
+          + '<div class="node-title" title="' + escapeHtml(modTitle(m)) + '">' + escapeHtml(modTitle(m)) + '</div>'
+          + '<div class="node-sub" title="' + escapeHtml(m.shortTag) + '">' + escapeHtml(m.shortTag) + '</div>'
+          + '</article>';
+      }).join('');
+
+      var cards = layer.querySelectorAll('.node-card');
+      for (var i = 0; i < cards.length; i++) {
+        (function (card) {
+          var id = card.getAttribute('data-id');
+          card.addEventListener('click', function (ev) {
+            var wishEl = ev.target.closest ? ev.target.closest('[data-wish]') : null;
+            if (wishEl) {
+              ev.stopPropagation();
+              toggleWishlist(id);
+              return;
+            }
+            ev.stopPropagation();
+            selectModule(id, true);
+          });
+          card.addEventListener('mouseenter', function () {
+            if (!state.selectedId) {
+              state.hoveredId = id;
+              updateFocusHighlight();
+            }
+          });
+          card.addEventListener('mouseleave', function () {
+            if (state.hoveredId === id) {
+              state.hoveredId = null;
+              updateFocusHighlight();
+            }
+          });
+        })(cards[i]);
+      }
+
+      renderMinimapSvg();
+      updateFocusHighlight();
+    }
+
+    function renderMinimapSvg() {
+      var svg = document.getElementById('minimap-svg');
+      if (!svg) return;
+      var parts = [];
+      ZONES.forEach(function (z) {
+        parts.push('<rect x="' + z.x + '" y="' + z.y + '" width="' + z.w + '" height="' + z.h + '" fill="var(--bg)" stroke="var(--line-strong)" stroke-width="8"/>');
+      });
+      MODULES.forEach(function (m) {
+        var g = nodeGeom[m.id];
+        var cssVar = STATUS_META[m.status].cssVar;
+        parts.push('<rect x="' + g.x + '" y="' + g.y + '" width="' + g.w + '" height="' + g.h + '" fill="var(' + cssVar + ')" opacity="0.82"/>');
+      });
+      svg.innerHTML = parts.join('');
+    }
+
+    function updateFocusHighlight() {
+      var world = document.getElementById('world');
+      var activeId = state.selectedId || state.hoveredId;
+      var filtering = hasActiveFilter();
+
+      var matchedSet = {};
+      state.matchIds.forEach(function (id) { matchedSet[id] = true; });
+
+      var upSet = {};
+      var downSet = {};
+      if (activeId) {
+        (upstreamMap[activeId] || []).forEach(function (u) { upSet[u] = true; });
+        (downstreamMap[activeId] || []).forEach(function (d) { downSet[d] = true; });
+      }
+
+      if (world) world.classList.toggle('has-focus', !!activeId);
+
+      MODULES.forEach(function (m) {
+        var el = document.getElementById('node-' + m.id);
+        if (!el) return;
+        var isSel = state.selectedId === m.id;
+        var isUp = !!upSet[m.id];
+        var isDown = !!downSet[m.id];
+        var isMatch = !filtering || !!matchedSet[m.id];
+
+        el.classList.toggle('is-selected', isSel);
+        el.classList.toggle('is-rel-up', !isSel && isUp);
+        el.classList.toggle('is-rel-down', !isSel && isDown);
+        el.classList.toggle('is-search-hit', filtering && isMatch && state.query.length > 0);
+
+        var shouldDim = false;
+        if (activeId) {
+          shouldDim = !(m.id === activeId || isUp || isDown);
+        } else if (filtering) {
+          shouldDim = !isMatch;
+        }
+        el.classList.toggle('is-dimmed', shouldDim);
+      });
+
+      EDGES.forEach(function (e) {
+        var path = document.getElementById('edge-' + e.idx);
+        if (!path) return;
+        var isUpEdge = activeId && e.to === activeId;
+        var isDownEdge = activeId && e.from === activeId;
+        path.classList.toggle('is-upstream', !!isUpEdge);
+        path.classList.toggle('is-downstream', !!isDownEdge);
+        if (isUpEdge) {
+          path.setAttribute('marker-end', 'url(#arr-up)');
+        } else if (isDownEdge) {
+          path.setAttribute('marker-end', 'url(#arr-down)');
+        } else {
+          path.removeAttribute('marker-end');
+        }
+      });
+    }
+
+    function renderMatrixView() {
+      var shell = document.getElementById('matrix-shell');
+      if (!shell) return;
+
+      var matchedSet = {};
+      state.matchIds.forEach(function (id) { matchedSet[id] = true; });
+
+      var html = '';
+      var totalShown = 0;
+
+      ZONES.forEach(function (z) {
+        var zMods = MODULES.filter(function (m) { return m.zone === z.id && matchedSet[m.id]; });
+        if (zMods.length === 0) return;
+        totalShown += zMods.length;
+
+        html += '<section class="matrix-zone">'
+          + '<div class="matrix-eyebrow">'
+          + '  <div class="matrix-eyebrow__left">'
+          + '    <span class="wing-badge">' + z.code + '</span>'
+          + '    <span>' + escapeHtml(zoneTitle(z)) + '</span>'
+          + '  </div>'
+          + '  <span class="hud-label" style="color:var(--faint);">' + zMods.length + ' MODULES</span>'
+          + '</div>'
+          + '<div class="matrix-grid">';
+
+        zMods.forEach(function (m) {
+          var badgeHtml = '<span class="st-chip" data-status="' + m.status + '">' + escapeHtml(statusLabel(m.status, false)) + '</span>';
+          var wishHtml = '';
+          if (m.status === 'candidate') {
+            var added = isWishlisted(m.id);
+            wishHtml = '<button type="button" class="wish-star' + (added ? ' is-added' : '') + '" data-wish="' + m.id + '">' + (added ? '✓' : '+') + '</button>';
+          }
+
+          html += '<article class="m-card" data-id="' + m.id + '" data-status="' + m.status + '">'
+            + '<div class="m-card__head">'
+            + '  <div class="node-badge-row">' + badgeHtml + '</div>'
+            +    wishHtml
+            + '</div>'
+            + '<h3 class="m-card__title">' + escapeHtml(modTitle(m)) + '</h3>'
+            + '<div class="m-card__en">' + escapeHtml(modAltTitle(m)) + '</div>'
+            + '<p class="m-card__desc">' + escapeHtml(state.lang === 'zh' ? m.whatZh : m.whatEn) + '</p>'
+            + '<div class="m-card__foot">'
+            + '  <span>' + escapeHtml(originLabel(m.origin)) + '</span>'
+            + '  <span>' + escapeHtml(m.shortTag.split('·')[0].trim()) + '</span>'
+            + '</div>'
+            + '</article>';
+        });
+
+        html += '</div></section>';
+      });
+
+      if (totalShown === 0) {
+        html = '<div class="matrix-empty">'
+          + '<p>' + escapeHtml(t('matrix.empty')) + '</p>'
+          + '<button type="button" id="matrix-reset-btn" class="btn-block" style="width:auto;display:inline-flex;padding:0 20px;">' + escapeHtml(t('matrix.reset')) + '</button>'
+          + '</div>';
+      }
+
+      shell.innerHTML = html;
+
+      var resetBtn = document.getElementById('matrix-reset-btn');
+      if (resetBtn) resetBtn.addEventListener('click', resetFilters);
+
+      var mCards = shell.querySelectorAll('.m-card');
+      for (var i = 0; i < mCards.length; i++) {
+        (function (card) {
+          var id = card.getAttribute('data-id');
+          card.addEventListener('click', function (ev) {
+            var wishEl = ev.target.closest ? ev.target.closest('[data-wish]') : null;
+            if (wishEl) {
+              ev.stopPropagation();
+              toggleWishlist(id);
+              return;
+            }
+            selectModule(id, true);
+          });
+        })(mCards[i]);
+      }
+    }
+
+    function applyFiltersAndRender() {
+      state.matchIds = MODULES.filter(matchesModule).map(function (m) { return m.id; });
+      state.matchCursor = 0;
+
+      var ind = document.getElementById('match-jump');
+      var clr = document.getElementById('search-clear');
+      if (clr) clr.classList.toggle('is-visible', state.query.length > 0);
+      if (ind) {
+        var active = hasActiveFilter();
+        ind.classList.toggle('is-visible', active);
+        ind.textContent = state.matchIds.length > 0
+          ? t('match.found').replace('{n}', String(state.matchIds.length))
+          : t('match.zero');
+      }
+
+      renderHudStats();
+      updateFocusHighlight();
+      if (state.view === 'matrix') renderMatrixView();
+    }
+
+    function resetFilters() {
+      state.statusFilter = 'all';
+      state.originFilter = 'all';
+      state.query = '';
+      var inp = document.getElementById('search-input');
+      if (inp) inp.value = '';
+      applyFiltersAndRender();
+    }
+
+    function applyTransform(animate) {
+      var world = document.getElementById('world');
+      if (!world) return;
+      world.classList.toggle('is-animating', !!animate);
+      world.style.transform = 'translate(' + state.tx.toFixed(1) + 'px,' + state.ty.toFixed(1) + 'px) scale(' + state.scale.toFixed(4) + ')';
+
+      var readout = document.getElementById('zoom-readout');
+      if (readout) readout.textContent = Math.round(state.scale * 100) + '%';
+
+      updateMinimapViewport();
+    }
+
+    function fitToViewport(animate) {
+      var vp = document.getElementById('viewport');
+      if (!vp) return;
+      var vw = vp.clientWidth || 1200;
+      var vh = vp.clientHeight || 700;
+      var pad = 28;
+      var s = Math.min((vw - pad * 2) / WORLD_W, (vh - pad * 2) / WORLD_H);
+      s = Math.max(0.28, Math.min(1.15, s));
+      state.scale = s;
+      state.tx = (vw - WORLD_W * s) / 2;
+      state.ty = (vh - WORLD_H * s) / 2;
+      state.activeWingId = null;
+      renderWingTabs();
+      applyTransform(animate);
+    }
+
+    function zoomAt(factor, clientX, clientY, animate) {
+      var vp = document.getElementById('viewport');
+      if (!vp) return;
+      var rect = vp.getBoundingClientRect();
+      var cx = clientX !== undefined ? (clientX - rect.left) : rect.width / 2;
+      var cy = clientY !== undefined ? (clientY - rect.top) : rect.height / 2;
+      var prev = state.scale;
+      var next = Math.max(0.25, Math.min(2.1, prev * factor));
+      var wx = (cx - state.tx) / prev;
+      var wy = (cy - state.ty) / prev;
+      state.scale = next;
+      state.tx = cx - wx * next;
+      state.ty = cy - wy * next;
+      applyTransform(animate);
+    }
+
+    function focusRect(x, y, w, h, maxScale) {
+      var vp = document.getElementById('viewport');
+      if (!vp) return;
+      var vw = vp.clientWidth || 1200;
+      var vh = vp.clientHeight || 700;
+      var insp = document.getElementById('inspector-drawer');
+      var rightOffset = (insp && insp.classList.contains('is-open') && window.innerWidth > 960) ? 490 : 0;
+      var availW = Math.max(320, vw - rightOffset);
+      var pad = 42;
+      var s = Math.min((availW - pad * 2) / w, (vh - pad * 2) / h, maxScale || 1.15);
+      s = Math.max(0.45, s);
+      state.scale = s;
+      state.tx = (availW - w * s) / 2 - x * s;
+      state.ty = (vh - h * s) / 2 - y * s;
+      applyTransform(true);
+    }
+
+    function focusWing(zid) {
+      var z = zoneMap[zid];
+      if (!z) return;
+      focusRect(z.x, z.y, z.w, z.h, 1.12);
+    }
+
+    function focusNode(id) {
+      var g = nodeGeom[id];
+      if (!g) return;
+      focusRect(g.x - 140, g.y - 100, g.w + 280, g.h + 200, 1.12);
+    }
+
+    function updateMinimapViewport() {
+      var vp = document.getElementById('viewport');
+      var body = document.getElementById('minimap-body');
+      var box = document.getElementById('minimap-vp');
+      if (!vp || !body || !box) return;
+      var vw = vp.clientWidth || 1200;
+      var vh = vp.clientHeight || 700;
+      var mw = body.clientWidth || 220;
+      var mh = body.clientHeight || 106;
+
+      var visX = -state.tx / state.scale;
+      var visY = -state.ty / state.scale;
+      var visW = vw / state.scale;
+      var visH = vh / state.scale;
+
+      var rx = Math.max(0, Math.min(mw, (visX / WORLD_W) * mw));
+      var ry = Math.max(0, Math.min(mh, (visY / WORLD_H) * mh));
+      var rw = Math.max(10, Math.min(mw - rx, (visW / WORLD_W) * mw));
+      var rh = Math.max(8, Math.min(mh - ry, (visH / WORLD_H) * mh));
+
+      box.style.left = rx.toFixed(1) + 'px';
+      box.style.top = ry.toFixed(1) + 'px';
+      box.style.width = rw.toFixed(1) + 'px';
+      box.style.height = rh.toFixed(1) + 'px';
+    }
+
+    function bindCanvasEvents() {
+      var vp = document.getElementById('viewport');
+      if (!vp) return;
+
+      var dragging = false;
+      var moved = false;
+      var sx = 0, sy = 0, stx = 0, sty = 0;
+
+      vp.addEventListener('pointerdown', function (e) {
+        if (e.button !== 0) return;
+        if (e.target.closest && (e.target.closest('.node-card') || e.target.closest('.minimap'))) return;
+        dragging = true;
+        moved = false;
+        sx = e.clientX;
+        sy = e.clientY;
+        stx = state.tx;
+        sty = state.ty;
+        vp.classList.add('is-panning');
+        try { vp.setPointerCapture(e.pointerId); } catch (err) {}
+      });
+
+      vp.addEventListener('pointermove', function (e) {
+        if (!dragging) return;
+        var dx = e.clientX - sx;
+        var dy = e.clientY - sy;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
+        state.tx = stx + dx;
+        state.ty = sty + dy;
+        applyTransform(false);
+      });
+
+      function endDrag(e) {
+        if (!dragging) return;
+        dragging = false;
+        vp.classList.remove('is-panning');
+        if (e && e.pointerId !== undefined) {
+          try { vp.releasePointerCapture(e.pointerId); } catch (err) {}
+        }
+        if (!moved) closeDrawers();
+      }
+
+      vp.addEventListener('pointerup', endDrag);
+      vp.addEventListener('pointercancel', endDrag);
+
+      vp.addEventListener('wheel', function (e) {
+        e.preventDefault();
+        var factor = e.deltaY < 0 ? 1.13 : 1 / 1.13;
+        zoomAt(factor, e.clientX, e.clientY, false);
+      }, { passive: false });
+
+      vp.addEventListener('dblclick', function (e) {
+        if (e.target.closest && e.target.closest('.node-card')) return;
+        fitToViewport(true);
+      });
+
+      var mm = document.getElementById('minimap-body');
+      var mmDrag = false;
+      function jumpMinimap(e) {
+        var rect = mm.getBoundingClientRect();
+        var relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        var relY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+        var vw = vp.clientWidth || 1200;
+        var vh = vp.clientHeight || 700;
+        state.tx = vw / 2 - (relX * WORLD_W) * state.scale;
+        state.ty = vh / 2 - (relY * WORLD_H) * state.scale;
+        applyTransform(false);
+      }
+      if (mm) {
+        mm.addEventListener('pointerdown', function (e) {
+          e.stopPropagation();
+          mmDrag = true;
+          jumpMinimap(e);
+        });
+        window.addEventListener('pointermove', function (e) {
+          if (mmDrag) jumpMinimap(e);
+        });
+        window.addEventListener('pointerup', function () { mmDrag = false; });
+      }
+    }
+
+    function selectModule(id, openDrawer) {
+      var m = modMap[id];
+      if (!m) return;
+      state.selectedId = id;
+      state.hoveredId = null;
+      updateFocusHighlight();
+      if (openDrawer) {
+        openInspector(m);
+        if (state.view === 'map' && window.innerWidth > 960) {
+          var vp = document.getElementById('viewport');
+          var g = nodeGeom[id];
+          if (vp && g) {
+            var vw = vp.clientWidth || 1200;
+            var safeRight = vw - 510;
+            var nodeRight = state.tx + (g.x + g.w) * state.scale;
+            if (nodeRight > safeRight) {
+              state.tx -= (nodeRight - safeRight);
+              applyTransform(true);
+            }
+          }
+        }
+      }
+    }
+
+    function openInspector(m) {
+      var drawer = document.getElementById('inspector-drawer');
+      var wishDrawer = document.getElementById('wishlist-drawer');
+      var backdrop = document.getElementById('drawer-backdrop');
+      if (wishDrawer) wishDrawer.classList.remove('is-open');
+
+      var z = zoneMap[m.zone];
+      document.getElementById('insp-eyebrow').textContent = z.code + ' / ' + zoneTitle(z);
+      document.getElementById('insp-title').textContent = modTitle(m);
+      document.getElementById('insp-subtitle').textContent = modAltTitle(m);
+
+      var badges = '<span class="st-chip" data-status="' + m.status + '">' + escapeHtml(statusLabel(m.status, false)) + '</span>'
+        + '<span class="origin-chip">' + escapeHtml(originLabel(m.origin)) + '</span>';
+
+      var ups = upstreamMap[m.id] || [];
+      var downs = downstreamMap[m.id] || [];
+      var relHtml = '';
+      if (ups.length === 0 && downs.length === 0) {
+        relHtml = '<p class="insp-text" style="color:var(--faint);">' + escapeHtml(t('insp.noLinks')) + '</p>';
+      } else {
+        relHtml = '<div class="rel-group">';
+        if (ups.length) {
+          relHtml += '<div><div class="hud-label" style="color:var(--accent-ink);margin-bottom:5px;">← ' + escapeHtml(t('insp.upstreamDir')) + ' (' + ups.length + ')</div><div class="rel-chips">'
+            + ups.map(function (uid) {
+              var um = modMap[uid];
+              return '<button type="button" class="rel-chip" data-jump="' + uid + '">' + escapeHtml(modTitle(um)) + '</button>';
+            }).join('') + '</div></div>';
+        }
+        if (downs.length) {
+          relHtml += '<div><div class="hud-label" style="color:var(--teal);margin-bottom:5px;">→ ' + escapeHtml(t('insp.downstreamDir')) + ' (' + downs.length + ')</div><div class="rel-chips">'
+            + downs.map(function (did) {
+              var dm = modMap[did];
+              return '<button type="button" class="rel-chip rel-chip--down" data-jump="' + did + '">' + escapeHtml(modTitle(dm)) + '</button>';
+            }).join('') + '</div></div>';
+        }
+        relHtml += '</div>';
+      }
+
+      var body = document.getElementById('insp-body');
+      body.innerHTML = ''
+        + '<div class="badge-strip">' + badges + '</div>'
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.what')) + '</h3>'
+        + '  <p class="insp-text">' + escapeHtml(state.lang === 'zh' ? m.whatZh : m.whatEn) + '</p>'
+        + '</div>'
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.math')) + '</h3>'
+        + '  <p class="insp-text">' + escapeHtml(state.lang === 'zh' ? m.mathZh : m.mathEn) + '</p>'
+        + '</div>'
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.placement')) + '</h3>'
+        + '  <div class="kv-list">'
+        + '    <div class="kv-row"><span class="kv-key">' + escapeHtml(t('insp.upstreamSrc')) + '</span><span class="kv-val">' + escapeHtml(m.upstream) + '</span></div>'
+        + '    <div class="kv-row"><span class="kv-key">' + escapeHtml(t('insp.rustCrate')) + '</span><span class="kv-val">' + escapeHtml(m.rust) + '</span></div>'
+        + '    <div class="kv-row"><span class="kv-key">' + escapeHtml(t('insp.pythonApi')) + '</span><span class="kv-val">' + escapeHtml(m.api) + '</span></div>'
+        + '  </div>'
+        + '</div>'
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.code')) + '</h3>'
+        + '  <div class="code-box">'
+        + '    <div class="code-box__bar"><span>PYTHON / CLI</span><button type="button" class="code-copy" id="insp-copy-code">' + escapeHtml(t('insp.copy')) + '</button></div>'
+        + '    <pre><code>' + highlightPython(m.code) + '</code></pre>'
+        + '  </div>'
+        + '</div>'
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.links')) + '</h3>'
+        +    relHtml
+        + '</div>';
+
+      var copyBtn = document.getElementById('insp-copy-code');
+      if (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          copyText(m.code, function () {
+            copyBtn.textContent = t('insp.copied');
+            showToast(t('toast.copiedCode'));
+            window.setTimeout(function () { copyBtn.textContent = t('insp.copy'); }, 1400);
+          });
+        });
+      }
+
+      var jumps = body.querySelectorAll('[data-jump]');
+      for (var i = 0; i < jumps.length; i++) {
+        jumps[i].addEventListener('click', function () {
+          var targetId = this.getAttribute('data-jump');
+          if (state.view === 'map') focusNode(targetId);
+          selectModule(targetId, true);
+        });
+      }
+
+      var foot = document.getElementById('insp-foot');
+      var footHtml = '';
+      if (m.status === 'candidate') {
+        var added = isWishlisted(m.id);
+        footHtml += '<button type="button" id="insp-wish-toggle" class="btn-block ' + (added ? 'btn-block--added' : 'btn-block--candidate') + '">' + escapeHtml(added ? t('insp.removeWish') : t('insp.addWish')) + '</button>';
+      } else {
+        footHtml += '<a class="btn-block btn-block--primary" href="' + REPO_URL + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(t('insp.viewRepo')) + '</a>';
+      }
+
+      if (state.view === 'matrix') {
+        footHtml += '<button type="button" id="insp-locate-map" class="btn-block" style="flex:0 0 auto;">' + escapeHtml(t('insp.locateMap')) + '</button>';
+      }
+
+      foot.innerHTML = footHtml;
+
+      var wt = document.getElementById('insp-wish-toggle');
+      if (wt) wt.addEventListener('click', function () { toggleWishlist(m.id); });
+
+      var loc = document.getElementById('insp-locate-map');
+      if (loc) {
+        loc.addEventListener('click', function () {
+          switchView('map');
+          window.setTimeout(function () { focusNode(m.id); }, 40);
+        });
+      }
+
+      if (drawer) drawer.classList.add('is-open');
+      if (backdrop) backdrop.classList.add('is-open');
+    }
+
+    function closeDrawers() {
+      var insp = document.getElementById('inspector-drawer');
+      var wish = document.getElementById('wishlist-drawer');
+      var bd = document.getElementById('drawer-backdrop');
+      if (insp) insp.classList.remove('is-open');
+      if (wish) wish.classList.remove('is-open');
+      if (bd) bd.classList.remove('is-open');
+      state.selectedId = null;
+      updateFocusHighlight();
+    }
+
+    function toggleWishlist(id) {
+      var idx = state.wishlist.indexOf(id);
+      if (idx === -1) {
+        state.wishlist.push(id);
+        showToast(t('toast.added'));
+      } else {
+        state.wishlist.splice(idx, 1);
+        showToast(t('toast.removed'));
+      }
+      saveWishlist();
+      renderHudStats();
+      renderCanvasNodes();
+      if (state.view === 'matrix') renderMatrixView();
+      if (state.selectedId === id) {
+        var insp = document.getElementById('inspector-drawer');
+        if (insp && insp.classList.contains('is-open')) openInspector(modMap[id]);
+      }
+      var wd = document.getElementById('wishlist-drawer');
+      if (wd && wd.classList.contains('is-open')) renderWishlistDrawer();
+    }
+
+    function buildAiIssuePrompt() {
+      if (state.wishlist.length === 0) return '';
+      if (state.lang === 'zh') {
+        var lines = [
+          '请帮我把以下从 gribx 交互式架构图谱中挑选的扩展模块提交为 skyborn-org/gribx 的 GitHub Issue：',
+          ''
+        ];
+        state.wishlist.forEach(function (id, i) {
+          var m = modMap[id];
+          var z = zoneMap[m.zone];
+          lines.push((i + 1) + '. [' + z.code + ' · ' + z.titleZh.split('(')[0].trim() + '] ' + m.titleZh + ' (' + m.titleEn + ')');
+          lines.push('   - 需求与价值：' + m.whatZh);
+          lines.push('   - 拟定落位 / API：' + m.rust + ' | ' + m.api);
+        });
+        return lines.join('\n');
+      }
+      var enLines = [
+        'Please file the following selected modules from the gribx Architecture Atlas as GitHub Issues on skyborn-org/gribx:',
+        ''
+      ];
+      state.wishlist.forEach(function (id, i) {
+        var m = modMap[id];
+        var z = zoneMap[m.zone];
+        enLines.push((i + 1) + '. [' + z.code + ' · ' + z.titleEn + '] ' + m.titleEn);
+        enLines.push('   - Motivation: ' + m.whatEn);
+        enLines.push('   - Target / Proposed API: ' + m.rust + ' | ' + m.api);
+      });
+      return enLines.join('\n');
+    }
+
+    function renderWishlistDrawer() {
+      var sub = document.getElementById('wish-sub');
+      var body = document.getElementById('wish-body');
+      var foot = document.getElementById('wish-foot');
+      if (!body || !foot) return;
+
+      var n = state.wishlist.length;
+      if (sub) sub.textContent = n === 0 ? t('wish.subZero') : t('wish.subCount').replace('{n}', String(n));
+
+      if (n === 0) {
+        body.innerHTML = '<p class="insp-text" style="color:var(--muted);">' + escapeHtml(t('wish.empty')) + '</p>';
+        foot.innerHTML = '';
+        return;
+      }
+
+      var itemsHtml = state.wishlist.map(function (id) {
+        var m = modMap[id];
+        var z = zoneMap[m.zone];
+        return '<div class="wish-item">'
+          + '<div class="wish-item__main" data-open="' + id + '">'
+          + '  <div class="wish-item__title">' + escapeHtml(modTitle(m)) + '</div>'
+          + '  <div class="wish-item__meta">' + z.code + ' · ' + escapeHtml(m.shortTag) + '</div>'
+          + '</div>'
+          + '<button type="button" class="wish-rm" data-rm="' + id + '">×</button>'
+          + '</div>';
+      }).join('');
+
+      var promptTxt = buildAiIssuePrompt();
+      body.innerHTML = itemsHtml
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('wish.preview')) + '</h3>'
+        + '  <div class="wish-preview">' + escapeHtml(promptTxt) + '</div>'
+        + '</div>';
+
+      foot.innerHTML = ''
+        + '<button type="button" id="wish-copy-btn" class="btn-block btn-block--candidate">' + escapeHtml(t('wish.copyPrompt')) + '</button>'
+        + '<button type="button" id="wish-clear-btn" class="btn-block" style="flex:0 0 auto;">' + escapeHtml(t('wish.clear')) + '</button>';
+
+      var rms = body.querySelectorAll('[data-rm]');
+      for (var i = 0; i < rms.length; i++) {
+        rms[i].addEventListener('click', function () { toggleWishlist(this.getAttribute('data-rm')); });
+      }
+
+      var opens = body.querySelectorAll('[data-open]');
+      for (var j = 0; j < opens.length; j++) {
+        opens[j].addEventListener('click', function () {
+          var id = this.getAttribute('data-open');
+          if (state.view === 'map') focusNode(id);
+          selectModule(id, true);
+        });
+      }
+
+      document.getElementById('wish-copy-btn').addEventListener('click', function () {
+        copyText(buildAiIssuePrompt(), function () { showToast(t('toast.copiedPrompt')); });
+      });
+
+      document.getElementById('wish-clear-btn').addEventListener('click', function () {
+        state.wishlist = [];
+        saveWishlist();
+        renderHudStats();
+        renderCanvasNodes();
+        if (state.view === 'matrix') renderMatrixView();
+        renderWishlistDrawer();
+        showToast(t('toast.cleared'));
+      });
+    }
+
+    function openWishlistDrawer() {
+      var insp = document.getElementById('inspector-drawer');
+      var wish = document.getElementById('wishlist-drawer');
+      var bd = document.getElementById('drawer-backdrop');
+      if (insp) insp.classList.remove('is-open');
+      renderWishlistDrawer();
+      if (wish) wish.classList.add('is-open');
+      if (bd) bd.classList.add('is-open');
+    }
+
+    function switchView(view) {
+      state.view = view === 'matrix' ? 'matrix' : 'map';
+      document.body.classList.toggle('mode-map', state.view === 'map');
+      document.body.classList.toggle('mode-matrix', state.view === 'matrix');
+      document.getElementById('btn-view-map').classList.toggle('is-active', state.view === 'map');
+      document.getElementById('btn-view-matrix').classList.toggle('is-active', state.view === 'matrix');
+      if (state.view === 'matrix') {
+        renderMatrixView();
+      } else {
+        window.requestAnimationFrame(function () { updateMinimapViewport(); });
+      }
+    }
+
+    function applyTheme(theme) {
+      state.theme = theme === 'dark' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', state.theme);
+      try { localStorage.setItem('gribx-atlas-theme', state.theme); } catch (e) {}
+      var icon = document.getElementById('theme-icon');
+      if (icon) icon.textContent = state.theme === 'dark' ? '☀' : '◐';
+    }
+
+    function applyLanguage(lang) {
+      state.lang = lang === 'zh' ? 'zh' : 'en';
+      document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
+      try { localStorage.setItem('gribx-atlas-lang', state.lang); } catch (e) {}
+
+      var nodes = document.querySelectorAll('[data-i18n]');
+      for (var i = 0; i < nodes.length; i++) {
+        var key = nodes[i].getAttribute('data-i18n');
+        var val = t(key);
+        if (val !== undefined) nodes[i].textContent = val;
+      }
+
+      var searchInp = document.getElementById('search-input');
+      if (searchInp) searchInp.placeholder = t('search.placeholder');
+
+      document.getElementById('lang-zh').classList.toggle('is-active', state.lang === 'zh');
+      document.getElementById('lang-en').classList.toggle('is-active', state.lang === 'en');
+
+      renderWingsAndPlates();
+      renderWingTabs();
+      renderCanvasNodes();
+      applyFiltersAndRender();
+      if (state.selectedId) {
+        var insp = document.getElementById('inspector-drawer');
+        if (insp && insp.classList.contains('is-open')) openInspector(modMap[state.selectedId]);
+      }
+      var wd = document.getElementById('wishlist-drawer');
+      if (wd && wd.classList.contains('is-open')) renderWishlistDrawer();
+    }
+
+    function init() {
+      applyTheme(state.theme);
+      renderConduits();
+      applyLanguage(state.lang);
+      bindCanvasEvents();
+      fitToViewport(false);
+
+      document.getElementById('btn-view-map').addEventListener('click', function () { switchView('map'); });
+      document.getElementById('btn-view-matrix').addEventListener('click', function () { switchView('matrix'); });
+      document.getElementById('brand-reset').addEventListener('click', function () {
+        resetFilters();
+        closeDrawers();
+        switchView('map');
+        fitToViewport(true);
+      });
+
+      document.getElementById('lang-zh').addEventListener('click', function () { applyLanguage('zh'); });
+      document.getElementById('lang-en').addEventListener('click', function () { applyLanguage('en'); });
+      document.getElementById('theme-toggle').addEventListener('click', function () {
+        applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+      });
+
+      document.getElementById('btn-wishlist').addEventListener('click', openWishlistDrawer);
+      document.getElementById('insp-close').addEventListener('click', closeDrawers);
+      document.getElementById('wish-close').addEventListener('click', closeDrawers);
+      document.getElementById('drawer-backdrop').addEventListener('click', closeDrawers);
+
+      document.getElementById('zoom-in').addEventListener('click', function () { zoomAt(1.22, undefined, undefined, true); });
+      document.getElementById('zoom-out').addEventListener('click', function () { zoomAt(1 / 1.22, undefined, undefined, true); });
+      document.getElementById('zoom-100').addEventListener('click', function () {
+        var factor = 1.0 / state.scale;
+        zoomAt(factor, undefined, undefined, true);
+      });
+      document.getElementById('zoom-fit').addEventListener('click', function () { fitToViewport(true); });
+
+      var originSel = document.getElementById('origin-filter');
+      originSel.addEventListener('change', function () {
+        state.originFilter = this.value;
+        applyFiltersAndRender();
+      });
+
+      var searchInp = document.getElementById('search-input');
+      searchInp.addEventListener('input', function () {
+        state.query = this.value.trim();
+        applyFiltersAndRender();
+      });
+      searchInp.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' && state.matchIds.length > 0) jumpToNextMatch();
+      });
+
+      document.getElementById('search-clear').addEventListener('click', function () {
+        state.query = '';
+        searchInp.value = '';
+        applyFiltersAndRender();
+        searchInp.focus();
+      });
+
+      function jumpToNextMatch() {
+        if (state.matchIds.length === 0) return;
+        var id = state.matchIds[state.matchCursor % state.matchIds.length];
+        state.matchCursor = (state.matchCursor + 1) % state.matchIds.length;
+        if (state.view === 'map') focusNode(id);
+        selectModule(id, true);
+      }
+
+      document.getElementById('match-jump').addEventListener('click', jumpToNextMatch);
+
+      window.addEventListener('resize', function () {
+        if (state.view === 'map') updateMinimapViewport();
+      });
+
+      window.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') {
+          closeDrawers();
+          return;
+        }
+        if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT')) {
+          return;
+        }
+        if (e.key === '/' || (e.key === 'k' && (e.metaKey || e.ctrlKey))) {
+          e.preventDefault();
+          searchInp.focus();
+          searchInp.select();
+        } else if (state.view === 'map' && (e.key === '+' || e.key === '=')) {
+          zoomAt(1.2, undefined, undefined, true);
+        } else if (state.view === 'map' && e.key === '-') {
+          zoomAt(1 / 1.2, undefined, undefined, true);
+        } else if (state.view === 'map' && e.key === '0') {
+          fitToViewport(true);
+        }
+      });
+    }
+
+    init();
+  })();
+  </script>
+</body>
+</html>

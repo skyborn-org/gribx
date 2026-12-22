@@ -7,14 +7,20 @@
 (function () {
   'use strict';
 
-  var SECTIONS = [
-    { id: 'gribx', en: 'GRIBX', zh: 'GRIBX' },
-    { id: 'highlights', en: 'HIGHLIGHTS', zh: '核心特性' },
-    { id: 'benchmarks', en: 'BENCHMARKS', zh: '性能基准' },
-    { id: 'code', en: 'CODE', zh: '代码示例' },
-    { id: 'formats', en: 'FORMATS', zh: '格式支持' },
-    { id: 'get-it', en: 'GET IT', zh: '快速安装' }
-  ];
+  var SECTIONS = [];
+
+  function collectSections() {
+    SECTIONS = [];
+    var els = document.querySelectorAll('main section[id][data-anchor-label]');
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      SECTIONS.push({
+        id: el.id,
+        en: el.getAttribute('data-anchor-label') || el.id.toUpperCase(),
+        zh: el.getAttribute('data-anchor-label-zh') || el.getAttribute('data-anchor-label') || el.id.toUpperCase()
+      });
+    }
+  }
 
   var I18N = {
     en: {
@@ -24,11 +30,13 @@
       'nav.code': 'CODE',
       'nav.formats': 'FORMATS',
       'nav.getit': 'GET IT',
+      'nav.atlas': 'ATLAS',
       'eye.gribx': '01 / GRIBX',
       'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.7.1',
       'hero.title': 'Weather data, <span class="accent">decoded &amp; written</span> in pure Rust.',
       'hero.sub': 'Read GRIB1, GRIB2, and .zip/.tar/.gz/.zst archives directly into NumPy, xarray (+ optional CF-1.8 CRS), and Arrow, stream datasets back with GribWriter and gribx.to_grib, and size jobs safely with a dynamic OS/cgroup/HPC resource planner and FullPos budget interoperability—with zero C library installs and zero .idx files.',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
+      'hero.ctaAtlas': 'ARCHITECTURE ATLAS ↗',
       'hero.ctaDocs': 'DOCUMENTATION ↗',
       'hero.ctaGithub': 'VIEW ON GITHUB ↗',
       'hero.meta': 'APACHE-2.0 · MACOS · LINUX · WINDOWS',
@@ -77,6 +85,10 @@
       'fmt.lead': 'Pure-Rust codecs for standard WMO grids, spectral harmonics, and compressed data sections.',
       'fmt.packHead': 'PACKING TEMPLATES',
       'fmt.gridHead': 'GRID PROJECTIONS',
+      'atlas.eyebrow': 'INTERACTIVE ARCHITECTURE &amp; FEATURE ATLAS',
+      'atlas.title': 'Explore all 4 Rust crates, WMO templates, GribJump, GribWriter &amp; 15 CLI commands',
+      'atlas.desc': 'Inspect crate dependencies, GRIB1/GRIB2 codecs, GribCatalog, resource planner budgets, and Polytope/Arrow bridges on a zoomable blueprint canvas.',
+      'atlas.btn': 'OPEN ARCHITECTURE ATLAS ↗',
       'eye.getit': '06 / GET GRIBX',
       'eye.getitMeta': 'PYPI · DOCS · APACHE-2.0',
       'get.title': 'Install <span class="accent">in seconds.</span>',
@@ -85,9 +97,11 @@
       'get.extraDesc': 'Self-contained Rust wheel (&lt;3 MiB) with embedded WMO &amp; MARS tables — zero C libraries or external binaries required.',
       'get.resHead': 'RESOURCES',
       'get.resDesc': 'Explore API references, guides, and release wheels on Read the Docs and GitHub.',
+      'get.atlasBtn': 'ARCHITECTURE ATLAS ↗',
       'get.docsBtn': 'READ THE DOCS ↗',
       'get.repoBtn': 'GITHUB REPO ↗',
       'foot.copy': 'GRIBX · APACHE-2.0 · SKYBORN-ORG',
+      'foot.atlas': 'ATLAS',
       'foot.docs': 'DOCS',
       'foot.issues': 'ISSUES'
     },
@@ -98,11 +112,13 @@
       'nav.code': '代码示例',
       'nav.formats': '格式支持',
       'nav.getit': '快速安装',
+      'nav.atlas': '架构图谱',
       'eye.gribx': '01 / GRIBX',
       'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.7.1',
       'hero.title': '气象栅格数据，<span class="accent">纯 Rust 原生读写</span>。',
       'hero.sub': '无需安装 C 库与 .idx 文件，纯 Rust 原生透明读取 GRIB1/GRIB2 及 .zip/.tar/.gz/.zst 归档至 NumPy、xarray（支持可选 CF-1.8 CRS）与 Arrow，通过 GribWriter 与 gribx.to_grib 流式写出，并借助动态 OS/cgroup/HPC 资源规划器与零耦合 FullPos 预算互通实现防 OOM 安全并发。',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
+      'hero.ctaAtlas': '交互架构图谱 ↗',
       'hero.ctaDocs': '在线文档 ↗',
       'hero.ctaGithub': '访问 GITHUB ↗',
       'hero.meta': 'APACHE-2.0 · MACOS · LINUX · WINDOWS',
@@ -151,6 +167,10 @@
       'fmt.lead': '纯 Rust 原生覆盖主流 WMO 网格投影、球谐系数与压缩编码模板。',
       'fmt.packHead': '数据打包模板',
       'fmt.gridHead': '网格投影几何',
+      'atlas.eyebrow': '交互式架构全景图谱',
+      'atlas.title': '在交互式蓝图中探索 4 大 Rust Crate、WMO 模板、GribJump、GribWriter 与 15 条 CLI',
+      'atlas.desc': '在可缩放迷宫蓝图中检视 Crate 依赖通路、GRIB1/GRIB2 编解码器、GribCatalog、资源规划器预算及 Polytope/Arrow 桥接。',
+      'atlas.btn': '打开交互架构图谱 ↗',
       'eye.getit': '06 / 快速安装',
       'eye.getitMeta': 'PYPI · 在线文档 · APACHE-2.0',
       'get.title': '几秒即可 <span class="accent">安装就绪。</span>',
@@ -159,9 +179,11 @@
       'get.extraDesc': '&lt;3 MiB 自包含纯 Rust 轮子，内置完整 WMO 与 MARS 参数表，无需安装任何 C 库或外部二进制依赖。',
       'get.resHead': '文档与源码',
       'get.resDesc': '在 Read the Docs 查阅完整 API 文档，或在 GitHub 获取发布版本。',
+      'get.atlasBtn': '交互架构图谱 ↗',
       'get.docsBtn': '阅读文档 ↗',
       'get.repoBtn': 'GITHUB 仓库 ↗',
       'foot.copy': 'GRIBX · APACHE-2.0 · SKYBORN-ORG',
+      'foot.atlas': '架构图谱',
       'foot.docs': '在线文档',
       'foot.issues': '问题反馈'
     }
@@ -272,8 +294,17 @@
     }
   };
 
+  function getSavedLang() {
+    try {
+      var saved = localStorage.getItem('gribx-lang');
+      return saved === 'zh' ? 'zh' : 'en';
+    } catch (e) {
+      return 'en';
+    }
+  }
+
   var state = {
-    lang: 'en',
+    lang: getSavedLang(),
     theme: document.documentElement.getAttribute('data-theme') || 'light',
     tab: 'read',
     activeSectionIdx: 0
@@ -351,6 +382,9 @@
   function applyLanguage(lang) {
     state.lang = lang === 'zh' ? 'zh' : 'en';
     document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
+    try {
+      localStorage.setItem('gribx-lang', state.lang);
+    } catch (e) {}
 
     var nodes = document.querySelectorAll('[data-i18n]');
     var dict = I18N[state.lang];
@@ -370,6 +404,8 @@
 
     renderCodeTab(state.tab);
     updateRulerLabelsLanguage();
+    updateSectionMarks();
+    updateRuler();
   }
 
   function renderCodeTab(tabName) {
@@ -426,6 +462,10 @@
     pad: 14,
     topbarH: 48,
     zoomRaf: 0,
+    dragLerpRaf: 0,
+    dragTargetScrollY: 0,
+    dragCurrentScrollY: 0,
+    dragPointerY: null,
     scrollIdleTimer: 0,
     isScrubbing: false,
     activePointerId: null,
@@ -618,6 +658,9 @@
   }
 
   function updateActiveSection() {
+    if (SECTIONS.length === 0) {
+      return;
+    }
     var probe = window.scrollY + 140;
     var activeIdx = 0;
     for (var i = 0; i < SECTIONS.length; i++) {
@@ -632,7 +675,7 @@
     }
     state.activeSectionIdx = activeIdx;
 
-    var navLinks = document.querySelectorAll('.nav-link');
+    var navLinks = document.querySelectorAll('.nav-link[data-section]');
     for (var n = 0; n < navLinks.length; n++) {
       var isMatch = navLinks[n].getAttribute('data-section') === SECTIONS[activeIdx].id;
       navLinks[n].classList.toggle('is-active', isMatch);
@@ -648,114 +691,154 @@
   function getOverviewPxPerPct() {
     var track = document.getElementById('ruler-track');
     var H = (track && track.clientHeight) || Math.max(240, window.innerHeight - rulerState.topbarH);
-    return Math.max(2, (H - 2 * rulerState.pad) / 100);
-  }
-
-  function stepRulerZoom() {
-    rulerState.zoomRaf = 0;
-    rulerState.targetPxPerPct = rulerState.isScrubbing
-      ? getOverviewPxPerPct()
-      : rulerState.normalPxPerPct;
-    var diff = rulerState.targetPxPerPct - rulerState.currentPxPerPct;
-    if (Math.abs(diff) < 0.08) {
-      rulerState.currentPxPerPct = rulerState.targetPxPerPct;
-    } else {
-      rulerState.currentPxPerPct += diff * 0.42;
-      rulerState.zoomRaf = window.requestAnimationFrame(stepRulerZoom);
-    }
-    updateRuler();
-  }
-
-  function enterScrubMode(pointerId, captureTarget) {
-    if (!rulerState.isScrubbing) {
-      rulerState.isScrubbing = true;
-      isDraggingRuler = true;
-      document.documentElement.setAttribute('data-ruler-scrub', 'on');
-      updateSectionMarks();
-    }
-    if (pointerId !== undefined && captureTarget && captureTarget.setPointerCapture) {
-      rulerState.activePointerId = pointerId;
-      try {
-        captureTarget.setPointerCapture(pointerId);
-      } catch (err) {}
-    }
-    if (!rulerState.zoomRaf) {
-      rulerState.zoomRaf = window.requestAnimationFrame(stepRulerZoom);
-    }
-  }
-
-  function exitScrubMode(captureTarget) {
-    if (!rulerState.isScrubbing && !isDraggingRuler) {
-      return;
-    }
-    rulerState.isScrubbing = false;
-    isDraggingRuler = false;
-    document.documentElement.removeAttribute('data-ruler-scrub');
-    window.clearTimeout(rulerState.scrollIdleTimer);
-    document.documentElement.removeAttribute('data-ruler-scrolling');
-    if (rulerState.activePointerId !== null && captureTarget && captureTarget.releasePointerCapture) {
-      try {
-        captureTarget.releasePointerCapture(rulerState.activePointerId);
-      } catch (err) {}
-    }
-    rulerState.activePointerId = null;
-    if (!rulerState.zoomRaf) {
-      rulerState.zoomRaf = window.requestAnimationFrame(stepRulerZoom);
-    }
+    return Math.max(2.0, (H - 2 * rulerState.pad) / 100);
   }
 
   function updateRuler() {
     var isDesktop = desktopMQ ? desktopMQ.matches : window.innerWidth >= 1024;
     document.documentElement.setAttribute('data-ruler', isDesktop ? 'on' : 'off');
     if (!isDesktop) {
+      updateActiveSection();
       return;
     }
 
     var track = document.getElementById('ruler-track');
-    var tape = document.getElementById('ruler-tape');
     var needle = document.getElementById('ruler-needle');
     var scrubBar = document.getElementById('ruler-scrub-bar');
+    var tape = document.getElementById('ruler-tape');
     var band = document.getElementById('ruler-viewport-band');
     var rulerEl = document.getElementById('scroll-ruler');
-    if (!track || !tape || !needle || !band || !rulerEl) {
+    if (!track || !needle || !tape || !band || !rulerEl) {
+      updateActiveSection();
       return;
     }
 
-    var H = track.clientHeight || 600;
-    var pad = rulerState.pad;
-    var usable = Math.max(1, H - 2 * pad);
     var maxScroll = getMaxScroll();
-    var progress = Math.max(0, Math.min(1, window.scrollY / maxScroll));
-    var pxPerPct = rulerState.currentPxPerPct;
-    var needleY = pad + progress * usable;
-    var tapeY = needleY - progress * 100 * pxPerPct;
+    var p = Math.max(0, Math.min(1, window.scrollY / maxScroll));
+    var trackH = track.clientHeight || Math.max(240, window.innerHeight - rulerState.topbarH);
+    var usable = Math.max(1, trackH - 2 * rulerState.pad);
 
-    tape.style.setProperty('--ruler-step', pxPerPct.toFixed(3) + 'px');
-    tape.style.height = (100 * pxPerPct + 40).toFixed(1) + 'px';
-    tape.style.transform = 'translateY(' + tapeY.toFixed(2) + 'px)';
+    var y = rulerState.pad + p * usable;
+    needle.style.top = y.toFixed(1) + 'px';
 
-    if (scrubBar) {
-      scrubBar.style.top = needleY.toFixed(2) + 'px';
-    }
-    needle.style.top = (needleY + (rulerState.isScrubbing ? 2 : 0)).toFixed(2) + 'px';
+    var step = rulerState.currentPxPerPct;
+    tape.style.setProperty('--ruler-step', step.toFixed(3) + 'px');
+    tape.style.height = (100 * step + 40) + 'px';
+    tape.style.transform = 'translateY(' + (y - 100 * p * step).toFixed(2) + 'px)';
 
-    var docH = Math.max(window.innerHeight, document.documentElement.scrollHeight);
-    var bandH = Math.max(22, Math.min(H * 0.45, (window.innerHeight / docH) * (100 * pxPerPct)));
-    var bandTop;
-    if (rulerState.isScrubbing) {
-      bandTop = pad + (window.scrollY / docH) * (100 * pxPerPct);
-    } else {
-      bandTop = Math.max(0, Math.min(H - bandH, needleY - bandH * 0.5));
-    }
-    bandTop = Math.max(0, Math.min(H - bandH, bandTop));
+    var viewFrac = Math.min(1, window.innerHeight / Math.max(window.innerHeight, document.documentElement.scrollHeight));
+    var bandH = Math.max(32, Math.min(usable * 0.42, viewFrac * usable));
+    var bandTop = Math.max(0, Math.min(trackH - bandH, y - bandH * p));
     band.style.top = bandTop.toFixed(1) + 'px';
     band.style.height = bandH.toFixed(1) + 'px';
 
-    var pctInt = Math.round(progress * 100);
+    var scrubY = null;
+    if (scrubBar) {
+      var barY = rulerState.isScrubbing && rulerState.dragPointerY !== null
+        ? rulerState.dragPointerY
+        : Math.min(trackH - 2, bandTop + bandH);
+      scrubY = Math.max(2, Math.min(trackH - 2, barY));
+      scrubBar.style.top = scrubY.toFixed(1) + 'px';
+    }
+
+    var odo = document.getElementById('ruler-odometer');
+    if (odo) {
+      var collidesScrub = scrubY !== null && scrubY >= y - 2 && scrubY <= y + 22;
+      var nearBottom = y > trackH - 26;
+      odo.classList.toggle('is-flipped', (collidesScrub || nearBottom) && y >= 22);
+    }
+
+    var pctInt = Math.round(p * 100);
     setOdometer(pctInt);
     rulerEl.setAttribute('aria-valuenow', String(pctInt));
-
     updateActiveSection();
+  }
+
+  function stepZoom() {
+    var diff = rulerState.targetPxPerPct - rulerState.currentPxPerPct;
+    if (Math.abs(diff) < 0.08) {
+      rulerState.currentPxPerPct = rulerState.targetPxPerPct;
+      rulerState.zoomRaf = 0;
+      updateRuler();
+      return;
+    }
+    rulerState.currentPxPerPct += diff * 0.28;
+    updateRuler();
+    rulerState.zoomRaf = window.requestAnimationFrame(stepZoom);
+  }
+
+  function animateZoomTo(target) {
+    rulerState.targetPxPerPct = target;
+    if (!rulerState.zoomRaf) {
+      rulerState.zoomRaf = window.requestAnimationFrame(stepZoom);
+    }
+  }
+
+  function enterScrubMode(pointerId, captureEl) {
+    if (rulerState.isScrubbing) {
+      return;
+    }
+    rulerState.isScrubbing = true;
+    isDraggingRuler = true;
+    rulerState.dragTargetScrollY = window.scrollY;
+    rulerState.dragCurrentScrollY = window.scrollY;
+    rulerState.dragPointerY = null;
+    rulerState.activePointerId = pointerId;
+    if (captureEl && captureEl.setPointerCapture && pointerId != null) {
+      try { captureEl.setPointerCapture(pointerId); } catch (e) {}
+    }
+    document.documentElement.setAttribute('data-ruler-scrub', 'on');
+    document.documentElement.classList.add('is-ruler-scrubbing');
+    var rulerEl = document.getElementById('scroll-ruler');
+    if (rulerEl) {
+      rulerEl.classList.add('is-dragging');
+    }
+    updateSectionMarks();
+    animateZoomTo(getOverviewPxPerPct());
+  }
+
+  function exitScrubMode(captureEl) {
+    if (!rulerState.isScrubbing) {
+      return;
+    }
+    rulerState.isScrubbing = false;
+    isDraggingRuler = false;
+    rulerState.dragPointerY = null;
+    if (rulerState.dragLerpRaf) {
+      window.cancelAnimationFrame(rulerState.dragLerpRaf);
+      rulerState.dragLerpRaf = 0;
+    }
+    if (captureEl && captureEl.releasePointerCapture && rulerState.activePointerId != null) {
+      try { captureEl.releasePointerCapture(rulerState.activePointerId); } catch (e) {}
+    }
+    rulerState.activePointerId = null;
+    document.documentElement.removeAttribute('data-ruler-scrub');
+    document.documentElement.classList.remove('is-ruler-scrubbing');
+    var rulerEl = document.getElementById('scroll-ruler');
+    if (rulerEl) {
+      rulerEl.classList.remove('is-dragging');
+    }
+    animateZoomTo(rulerState.normalPxPerPct);
+  }
+
+  function stepDragLerp() {
+    rulerState.dragLerpRaf = 0;
+    if (!rulerState.isScrubbing) {
+      return;
+    }
+    var target = rulerState.dragTargetScrollY;
+    var diff = target - rulerState.dragCurrentScrollY;
+    if (Math.abs(diff) < 0.75) {
+      rulerState.dragCurrentScrollY = target;
+    } else {
+      rulerState.dragCurrentScrollY += diff * 0.24;
+      rulerState.dragLerpRaf = window.requestAnimationFrame(stepDragLerp);
+    }
+    window.scrollTo({
+      top: rulerState.dragCurrentScrollY,
+      behavior: 'auto'
+    });
+    updateRuler();
   }
 
   function scrollFromPointer(clientY) {
@@ -767,10 +850,11 @@
     var pad = rulerState.pad;
     var usable = Math.max(1, rect.height - 2 * pad);
     var rel = Math.max(0, Math.min(1, (clientY - rect.top - pad) / usable));
-    window.scrollTo({
-      top: rel * getMaxScroll(),
-      behavior: 'auto'
-    });
+    rulerState.dragPointerY = clientY - rect.top;
+    rulerState.dragTargetScrollY = rel * getMaxScroll();
+    if (!rulerState.dragLerpRaf) {
+      rulerState.dragLerpRaf = window.requestAnimationFrame(stepDragLerp);
+    }
     updateRuler();
   }
 
@@ -779,6 +863,15 @@
     if (!rulerEl) {
       return;
     }
+
+    rulerEl.addEventListener('pointerenter', function () {
+      document.documentElement.setAttribute('data-ruler-hover', 'on');
+    });
+    rulerEl.addEventListener('pointerleave', function () {
+      if (!rulerState.isScrubbing) {
+        document.documentElement.removeAttribute('data-ruler-hover');
+      }
+    });
 
     rulerEl.addEventListener('pointerdown', function (e) {
       if (e.button !== 0) {
@@ -830,7 +923,88 @@
     });
   }
 
+  function revealAllElements() {
+    var all = document.querySelectorAll('[data-reveal]:not(.is-revealed)');
+    for (var i = 0; i < all.length; i++) {
+      all[i].classList.add('is-revealed');
+    }
+    var allLines = document.querySelectorAll('.section-band[data-reveal-line]:not(.is-line-revealed)');
+    for (var l = 0; l < allLines.length; l++) {
+      allLines[l].classList.add('is-line-revealed');
+    }
+  }
+
+  function revealVisibleElements() {
+    var vh = window.innerHeight || 900;
+    var items = document.querySelectorAll('[data-reveal]:not(.is-revealed)');
+    for (var i = 0; i < items.length; i++) {
+      var rect = items[i].getBoundingClientRect();
+      if (rect.top < vh * 0.98) {
+        items[i].classList.add('is-revealed');
+      }
+    }
+    var lines = document.querySelectorAll('.section-band[data-reveal-line]:not(.is-line-revealed)');
+    for (var l = 0; l < lines.length; l++) {
+      var lRect = lines[l].getBoundingClientRect();
+      if (lRect.top < vh * 0.98) {
+        lines[l].classList.add('is-line-revealed');
+      }
+    }
+  }
+
+  function initReveal() {
+    var cells = document.querySelectorAll('.hairline-grid [data-reveal], .split-grid [data-reveal]');
+    for (var c = 0; c < cells.length; c++) {
+      cells[c].style.setProperty('--reveal-delay', ((c % 3) * 70) + 'ms');
+    }
+
+    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduced || !('IntersectionObserver' in window)) {
+      revealAllElements();
+      return;
+    }
+
+    document.documentElement.classList.add('js-reveal');
+
+    var io = new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i].isIntersecting) {
+          var t = entries[i].target;
+          if (t.hasAttribute('data-reveal')) {
+            t.classList.add('is-revealed');
+          }
+          if (t.hasAttribute('data-reveal-line')) {
+            t.classList.add('is-line-revealed');
+          }
+          io.unobserve(t);
+        }
+      }
+    }, { threshold: 0.06, rootMargin: '0px 0px -32px 0px' });
+
+    var items = document.querySelectorAll('[data-reveal], .section-band[data-reveal-line]');
+    for (var j = 0; j < items.length; j++) {
+      io.observe(items[j]);
+    }
+    revealVisibleElements();
+    window.setTimeout(revealVisibleElements, 250);
+    window.setTimeout(revealAllElements, 1800);
+  }
+
+  function ensureRulerFrost() {
+    if (!document.querySelector('.ruler-frost')) {
+      var labels = document.getElementById('ruler-labels');
+      if (labels && labels.parentNode) {
+        var frost = document.createElement('div');
+        frost.className = 'ruler-frost';
+        frost.setAttribute('aria-hidden', 'true');
+        labels.parentNode.insertBefore(frost, labels);
+      }
+    }
+  }
+
   function init() {
+    collectSections();
+    ensureRulerFrost();
     applyTheme(state.theme);
     buildOdometer();
     buildRulerTape();
@@ -858,6 +1032,8 @@
       (function (btn) {
         btn.addEventListener('click', function () {
           renderCodeTab(btn.getAttribute('data-tab'));
+          updateSectionMarks();
+          updateRuler();
         });
       })(codeTabs[i]);
     }
@@ -881,6 +1057,7 @@
     bindRulerEvents();
     updateSectionMarks();
     updateRuler();
+    initReveal();
 
     var rafPending = false;
     function scheduleUpdate() {
@@ -890,6 +1067,7 @@
       rafPending = true;
       window.requestAnimationFrame(function () {
         rafPending = false;
+        revealVisibleElements();
         updateRuler();
       });
     }
@@ -905,6 +1083,10 @@
       scheduleUpdate();
     }, { passive: true });
     window.addEventListener('resize', function () {
+      updateSectionMarks();
+      scheduleUpdate();
+    }, { passive: true });
+    window.addEventListener('load', function () {
       updateSectionMarks();
       scheduleUpdate();
     }, { passive: true });
