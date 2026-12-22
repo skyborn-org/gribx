@@ -3967,6 +3967,21 @@ pub fn plan_submessage_byte_ranges(
     grid: &GridInfo,
     ranges: &[RangeSpec],
 ) -> Result<Option<Vec<SubmessageByteRange>>, DecodeError> {
+    plan_submessage_byte_ranges_with_options(data, sub, grid, ranges, DecodeOptions::default())
+}
+
+/// Plan byte ranges using explicit [`DecodeOptions`] (e.g. `apply_alternative_row_scan`).
+///
+/// Maps logical `ranges` through [`logical_to_physical_ranges`] when
+/// `opts.apply_alternative_row_scan` is enabled so planned byte slices match
+/// [`decode_submessage_sliced_payload`] and [`decode_submessage_sliced_payload_with_bitmap`].
+pub fn plan_submessage_byte_ranges_with_options(
+    data: &[u8],
+    sub: &SubmessageRef,
+    grid: &GridInfo,
+    ranges: &[RangeSpec],
+    opts: DecodeOptions,
+) -> Result<Option<Vec<SubmessageByteRange>>, DecodeError> {
     if grid.grid_type.ends_with("sh") || grid.grid_type.contains("spectral") {
         return Ok(None);
     }
@@ -4007,9 +4022,31 @@ pub fn plan_submessage_byte_ranges(
         return Ok(None);
     };
 
+    for &r in ranges {
+        if r.start
+            .checked_add(r.len)
+            .is_none_or(|end| end > grid.number_of_points)
+        {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "range [{}..{}) exceeds grid numberOfPoints {}",
+                    r.start,
+                    r.start.saturating_add(r.len),
+                    grid.number_of_points
+                ),
+            });
+        }
+    }
+
+    let phys_ranges = logical_to_physical_ranges(ranges, grid, opts.apply_alternative_row_scan);
     let bmp_opt = submessage_bitmap(data, sub)?;
-    plan_fixed_width_byte_ranges_from_kind(&kind, bmp_opt.as_ref(), grid.number_of_points, ranges)
-        .map(Some)
+    plan_fixed_width_byte_ranges_from_kind(
+        &kind,
+        bmp_opt.as_ref(),
+        grid.number_of_points,
+        &phys_ranges,
+    )
+    .map(Some)
 }
 
 pub(crate) fn plan_fixed_width_byte_ranges_from_kind(
@@ -5835,6 +5872,129 @@ for v in vals:
         for drt in [2u16, 3u16] {
             let err = ComplexGroupIndex::build_with_groups(&tpl, drt, &[], 16).unwrap_err();
             assert!(matches!(err, DecodeError::InvalidData { .. }));
+        }
+    }
+
+    #[test]
+    fn plan_and_decode_sliced_payload_alternative_row_scanning_with_and_without_bitmap() {
+        use crate::decode::{
+            decode_submessage_sliced_payload, decode_submessage_sliced_payload_with_bitmap,
+        };
+
+        for with_bitmap in [false, true] {
+            let ni = 6u32;
+            let nj = 4u32;
+            let n_pts = (ni * nj) as usize;
+            let mut raw_vals: Vec<f64> = (0..n_pts).map(|i| (i as f64) * 1.5 + 2.0).collect();
+            if with_bitmap {
+                // Mask a couple points on odd row 1 (physical indices 6..12) and row 3 (18..24)
+                raw_vals[7] = f64::NAN;
+                raw_vals[20] = f64::NAN;
+            }
+            let spec = Grib2EncodeSpec {
+                grid: GridSpec::RegularLl {
+                    ni,
+                    nj,
+                    lat_first: 30.0,
+                    lat_last: 0.0,
+                    lon_first: 0.0,
+                    lon_last: 50.0,
+                    di: None,
+                    dj: None,
+                    i_scans_negatively: false,
+                    j_scans_positively: false,
+                    j_points_are_consecutive: false,
+                    alternative_row_scanning: true,
+                    uv_relative_to_grid: false,
+                },
+                ..Grib2EncodeSpec::default()
+            };
+            let msg = encode_grib2_message(
+                &raw_vals,
+                &spec,
+                PackingSpec::Simple {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                },
+            )
+            .unwrap();
+            let gf = GribFile::from_bytes(msg);
+            let meta = gf.resolve_all_meta(Registry::global(), false, false);
+            let sub = &gf.submessages()[0];
+            let grid = &meta[0].grid;
+            let opts = DecodeOptions {
+                missing_value: f64::NAN,
+                apply_alternative_row_scan: true,
+            };
+
+            // Full reference decode
+            let mut full = vec![0.0_f64; n_pts];
+            let mut out_full = OutputSlice::F64(&mut full);
+            decode_submessage(gf.as_bytes(), sub, grid, opts, &mut out_full).unwrap();
+
+            // Partial odd-row logical slices (row 1 cols 0..3 -> logical 6..9, row 3 cols 2..5 -> logical 20..23)
+            let ranges = [
+                RangeSpec { start: 6, len: 3 },
+                RangeSpec { start: 20, len: 3 },
+            ];
+            let byte_ranges =
+                plan_submessage_byte_ranges_with_options(gf.as_bytes(), sub, grid, &ranges, opts)
+                    .unwrap()
+                    .expect("simple packing supports byte range planning");
+
+            let sec7 = sub.sections[7].unwrap().slice(gf.as_bytes());
+            let sec5 = sub.sections[5].unwrap().slice(gf.as_bytes());
+            let slices: Vec<(SubmessageByteRange, &[u8])> = byte_ranges
+                .iter()
+                .map(|&br| {
+                    (
+                        br,
+                        &sec7[br.section7_rel_offset..br.section7_rel_offset + br.byte_len],
+                    )
+                })
+                .collect();
+
+            let mut sliced_out = vec![0.0_f64; 6];
+            let mut out_sliced = OutputSlice::F64(&mut sliced_out);
+            if with_bitmap {
+                let bmp = submessage_bitmap(gf.as_bytes(), sub).unwrap();
+                decode_submessage_sliced_payload_with_bitmap(
+                    2,
+                    None,
+                    sec5,
+                    bmp,
+                    grid,
+                    opts,
+                    &slices,
+                    &ranges,
+                    &mut out_sliced,
+                )
+                .unwrap();
+            } else {
+                decode_submessage_sliced_payload(
+                    2,
+                    None,
+                    sec5,
+                    grid,
+                    opts,
+                    &slices,
+                    &ranges,
+                    &mut out_sliced,
+                )
+                .unwrap();
+            }
+
+            let expected = [&full[6..9], &full[20..23]].concat();
+            for (i, (got, exp)) in sliced_out.iter().zip(&expected).enumerate() {
+                if exp.is_nan() {
+                    assert!(
+                        got.is_nan(),
+                        "with_bitmap={with_bitmap} idx {i}: expected NaN, got {got}"
+                    );
+                } else {
+                    assert_eq!(*got, *exp, "with_bitmap={with_bitmap} idx {i}");
+                }
+            }
         }
     }
 }

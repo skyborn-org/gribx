@@ -224,7 +224,7 @@ fn encode_scaled_value(val: f64, name: &str) -> Result<(u8, u32), EncodeError> {
 }
 
 #[inline]
-fn decode_scaled_value(scale_factor: u8, scaled_value: u32) -> Option<f64> {
+pub(crate) fn decode_scaled_value(scale_factor: u8, scaled_value: u32) -> Option<f64> {
     if scaled_value == 0xffff_ffff {
         return None;
     }

@@ -35,10 +35,10 @@ pub use decode::{
     decode_submessage, decode_submessage_arrow, decode_submessage_compact,
     decode_submessage_sliced_payload, decode_submessage_sliced_payload_with_bitmap,
     get_or_build_jump_plan, index_jump_info_entries, jump_decode_from_source,
-    logical_to_physical_ranges, msb_bitmap_to_lsb, plan_submessage_byte_ranges, ArrowDecodeResult,
-    BitmapJumpIndex, CcsdsRsiIndex, CompactDecodeResult, CompactDtype, CompactValues,
-    ComplexGroupIndex, DecodeOptions, JumpInfo, JumpInfoKind, JumpPlan, RangeSpec,
-    SubmessageByteRange,
+    logical_to_physical_ranges, msb_bitmap_to_lsb, plan_submessage_byte_ranges,
+    plan_submessage_byte_ranges_with_options, ArrowDecodeResult, BitmapJumpIndex, CcsdsRsiIndex,
+    CompactDecodeResult, CompactDtype, CompactValues, ComplexGroupIndex, DecodeOptions, JumpInfo,
+    JumpInfoKind, JumpPlan, RangeSpec, SubmessageByteRange,
 };
 pub use encode::{
     append_ccsds_sections_5_6_7, append_ccsds_sections_5_6_7_with_jump_info,

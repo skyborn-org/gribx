@@ -675,17 +675,39 @@ pub(crate) fn decode_grib1_second_order_to_ints(
         }
         reader.align_to_byte();
 
-        let total_coded: usize = group_widths
-            .iter()
-            .enumerate()
-            .map(|(i, _)| numbers_per_row.get(i).copied().unwrap_or(0))
-            .sum();
+        let total_coded: usize = numbers_per_row.iter().copied().sum();
+        if total_coded != expected_coded {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "GRIB1 row-by-row second-order total_coded {total_coded} != expected coded count {expected_coded}"
+                ),
+            });
+        }
         let mut ints = vec![0i64; total_coded];
         let mut n = 0usize;
         let mut k = 0usize;
         for (i, &gw_u8) in group_widths.iter().enumerate() {
+            while k < numbers_per_row.len() && numbers_per_row[k] == 0 {
+                k += 1;
+            }
+            if k >= numbers_per_row.len() {
+                return Err(DecodeError::InvalidData {
+                    msg: format!(
+                        "GRIB1 row-by-row second-order group {i} exceeds non-empty row count"
+                    ),
+                });
+            }
+            let row_cnt = numbers_per_row[k];
+            if n + row_cnt > ints.len() {
+                return Err(DecodeError::InvalidData {
+                    msg: format!(
+                        "GRIB1 row-by-row second-order coded count {} exceeds total_coded {}",
+                        n + row_cnt,
+                        ints.len()
+                    ),
+                });
+            }
             let gw = gw_u8 as usize;
-            let row_cnt = numbers_per_row.get(k).copied().unwrap_or(0);
             let fov = first_order[i];
             if gw > 0 {
                 for _ in 0..row_cnt {
@@ -698,12 +720,18 @@ pub(crate) fn decode_grib1_second_order_to_ints(
                     n += 1;
                 }
             }
-            if row_cnt > 0 {
-                k += 1;
-            } else {
-                // Skip empty bitmap-masked rows as in `DataG1SecondOrderRowByRowPacking.cc`
-                k += 1;
-            }
+            k += 1;
+        }
+        while k < numbers_per_row.len() && numbers_per_row[k] == 0 {
+            k += 1;
+        }
+        if n != total_coded || k != numbers_per_row.len() {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "GRIB1 row-by-row second-order decoded {n}/{total_coded} coded values across {k}/{} rows",
+                    numbers_per_row.len()
+                ),
+            });
         }
         ints
     };
@@ -807,6 +835,196 @@ mod tests {
         s4[21] = 0; // width_of_widths = 0
         s4[22] = 0; // width_of_lengths = 0
         let err = decode_grib1_second_order_to_ints(&s4, &grid, 0, 0, 0.0, None).unwrap_err();
+        assert!(matches!(err, DecodeError::InvalidData { .. }));
+    }
+
+    #[test]
+    fn grib1_second_order_row_by_row_skips_empty_bitmap_masked_rows() {
+        use crate::bitstream::OutputSlice;
+
+        // Build a synthetic GRIB1 row-by-row second-order Section 4 from rows of integer values.
+        fn build_row_by_row_sec4(
+            first_order_vals: &[u64],
+            group_widths: &[u8],
+            row_deltas: &[&[u64]],
+            width_fov: u8,
+        ) -> Vec<u8> {
+            let num_groups = group_widths.len();
+            let mut s4 = vec![0u8; 21 + num_groups];
+            s4[3] = 0x50; // grid_second_order (0x40) + extended/flag (0x10) -> wait: row_by_row uses sec4[13]
+            s4[10] = width_fov;
+            // sec4[13]: ext flags = 0x10 (diff_width) -> secondary_bitmap=0, diff_width=1, general_ext=0
+            s4[13] = 0x10;
+            s4[16..18].copy_from_slice(&(num_groups as u16).to_be_bytes());
+
+            // Pack group widths
+            s4[21..21 + num_groups].copy_from_slice(group_widths);
+
+            // Pack first-order values (MSB-first, byte-aligned after all first_order_vals)
+            let mut bit_buf = 0u64;
+            let mut bit_len = 0usize;
+            let push_bits =
+                |dst: &mut Vec<u8>, buf: &mut u64, len: &mut usize, val: u64, nbits: usize| {
+                    if nbits == 0 {
+                        return;
+                    }
+                    *buf = (*buf << nbits) | (val & ((1u64 << nbits).wrapping_sub(1)));
+                    *len += nbits;
+                    while *len >= 8 {
+                        let shift = *len - 8;
+                        dst.push((*buf >> shift) as u8);
+                        *len -= 8;
+                        *buf &= (1u64 << *len) - 1;
+                    }
+                };
+            let flush_bits = |dst: &mut Vec<u8>, buf: &mut u64, len: &mut usize| {
+                if *len > 0 {
+                    dst.push((*buf << (8 - *len)) as u8);
+                    *buf = 0;
+                    *len = 0;
+                }
+            };
+
+            let mut payload = Vec::new();
+            for &fov in first_order_vals {
+                push_bits(
+                    &mut payload,
+                    &mut bit_buf,
+                    &mut bit_len,
+                    fov,
+                    width_fov as usize,
+                );
+            }
+            flush_bits(&mut payload, &mut bit_buf, &mut bit_len);
+
+            for (gi, deltas) in row_deltas.iter().enumerate() {
+                let gw = group_widths[gi] as usize;
+                for &d in *deltas {
+                    push_bits(&mut payload, &mut bit_buf, &mut bit_len, d, gw);
+                }
+            }
+            flush_bits(&mut payload, &mut bit_buf, &mut bit_len);
+            s4.extend_from_slice(&payload);
+            let total_len = s4.len() as u32;
+            s4[0..3].copy_from_slice(&total_len.to_be_bytes()[1..4]);
+            s4
+        }
+
+        // Case 1: leading, middle, and trailing empty rows on a 5x3 grid (rows 0, 2, 4 all masked)
+        // Row 1 valid mask: [1, 0, 1] -> 2 coded vals: 10 + [1, 3] = [11, 13]
+        // Row 3 valid mask: [1, 1, 1] -> 3 coded vals: 20 + [0, 2, 1] = [20, 22, 21]
+        let mut grid = GridInfo::default();
+        grid.ni = Some(3);
+        grid.nj = Some(5);
+        grid.number_of_points = 15;
+
+        // 15 bits MSB-first:
+        // bits 0..3: 0,0,0
+        // bits 3..6: 1,0,1
+        // bits 6..9: 0,0,0
+        // bits 9..12: 1,1,1
+        // bits 12..15: 0,0,0
+        // byte0 = 0b000_101_00 = 0x14, byte1 = 0b0_111_000_0 = 0x70
+        let bmp_bytes = [0x14u8, 0x70u8];
+        let bmp = BitmapRef { bytes: &bmp_bytes };
+        let s4 = build_row_by_row_sec4(&[10, 20], &[2, 2], &[&[1, 3], &[0, 2, 1]], 6);
+
+        let mut out_vals = vec![0.0_f64; 15];
+        let mut out = OutputSlice::F64(&mut out_vals);
+        decode_grib1_second_order(&s4, &grid, 0, 0, 0.0, Some(bmp), f64::NAN, &mut out).unwrap();
+        let expected = [
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            11.0,
+            f64::NAN,
+            13.0,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            20.0,
+            22.0,
+            21.0,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+        ];
+        for (idx, (got, exp)) in out_vals.iter().zip(&expected).enumerate() {
+            if exp.is_nan() {
+                assert!(got.is_nan(), "idx {idx}: expected NaN, got {got}");
+            } else {
+                assert_eq!(*got, *exp, "idx {idx}");
+            }
+        }
+
+        // Case 2: leading-only [0, 2, 2], middle-only [2, 0, 2], trailing-only [2, 2, 0] on 3x2 grid
+        let mut grid3x2 = GridInfo::default();
+        grid3x2.ni = Some(2);
+        grid3x2.nj = Some(3);
+        grid3x2.number_of_points = 6;
+        for (bmp_byte, exp) in [
+            (0b00_11_11_00u8, [f64::NAN, f64::NAN, 5.0, 6.0, 9.0, 10.0]), // leading empty
+            (0b11_00_11_00u8, [5.0, 6.0, f64::NAN, f64::NAN, 9.0, 10.0]), // middle empty
+            (0b11_11_00_00u8, [5.0, 6.0, 9.0, 10.0, f64::NAN, f64::NAN]), // trailing empty
+        ] {
+            let bmp_sub = BitmapRef {
+                bytes: std::slice::from_ref(&bmp_byte),
+            };
+            let s4_sub = build_row_by_row_sec4(&[5, 9], &[1, 1], &[&[0, 1], &[0, 1]], 5);
+            let mut vals = vec![0.0_f64; 6];
+            let mut out_sub = OutputSlice::F64(&mut vals);
+            decode_grib1_second_order(
+                &s4_sub,
+                &grid3x2,
+                0,
+                0,
+                0.0,
+                Some(bmp_sub),
+                f64::NAN,
+                &mut out_sub,
+            )
+            .unwrap();
+            for (idx, (got, e)) in vals.iter().zip(&exp).enumerate() {
+                if e.is_nan() {
+                    assert!(got.is_nan(), "idx {idx}: expected NaN, got {got}");
+                } else {
+                    assert_eq!(*got, *e, "idx {idx}");
+                }
+            }
+        }
+
+        // Case 3: all-masked grid (0 non-empty rows, num_groups = 0)
+        let bmp_zero = [0x00u8];
+        let s4_zero = build_row_by_row_sec4(&[], &[], &[], 0);
+        let mut vals_zero = vec![0.0_f64; 6];
+        let mut out_zero = OutputSlice::F64(&mut vals_zero);
+        decode_grib1_second_order(
+            &s4_zero,
+            &grid3x2,
+            0,
+            0,
+            0.0,
+            Some(BitmapRef { bytes: &bmp_zero }),
+            f64::NAN,
+            &mut out_zero,
+        )
+        .unwrap();
+        assert!(vals_zero.iter().all(|v| v.is_nan()));
+
+        // Case 4: group count mismatch against non-empty rows -> InvalidData
+        let bmp_two_rows = [0b11_11_00_00u8];
+        let s4_one_group = build_row_by_row_sec4(&[5], &[1], &[&[0, 1]], 5);
+        let err = decode_grib1_second_order_to_ints(
+            &s4_one_group,
+            &grid3x2,
+            0,
+            0,
+            0.0,
+            Some(BitmapRef {
+                bytes: &bmp_two_rows,
+            }),
+        )
+        .unwrap_err();
         assert!(matches!(err, DecodeError::InvalidData { .. }));
     }
 }
