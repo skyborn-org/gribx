@@ -9,7 +9,8 @@ use gribx_core::planner::{
     acquire_host_lease as rs_acquire_host_lease,
     active_host_leased_bytes as rs_active_host_leased_bytes,
     adjust_io_wavefront as rs_adjust_io_wavefront,
-    current_scoped_budget as rs_current_scoped_budget, plan_io_budget as rs_plan_io_budget,
+    current_scoped_budget as rs_current_scoped_budget,
+    plan_io_budget_with_path as rs_plan_io_budget_with_path,
     plan_worker_pool as rs_plan_worker_pool, pop_scoped_budget as rs_pop_scoped_budget,
     probe_system_memory as rs_probe_system_memory, push_scoped_budget as rs_push_scoped_budget,
     ActiveResourceBudget, HostLease as CoreHostLease, PlannerError, SystemMemoryInfo,
@@ -133,6 +134,7 @@ fn probe_system_memory(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     ultra_low_ram_ceiling_bytes=None,
     max_wavefront_bytes=None,
     mem_info_override=None,
+    path=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn plan_io_budget<'py>(
@@ -153,10 +155,11 @@ fn plan_io_budget<'py>(
     ultra_low_ram_ceiling_bytes: Option<u64>,
     max_wavefront_bytes: Option<usize>,
     mem_info_override: Option<&Bound<'py, PyDict>>,
+    path: Option<PathBuf>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let parsed_override = mem_info_override.map(mem_info_from_dict).transpose()?;
     let plan = crate::ffi::detach_serial(py, || {
-        rs_plan_io_budget(
+        rs_plan_io_budget_with_path(
             message_count,
             points_per_message,
             itemsize,
@@ -173,6 +176,7 @@ fn plan_io_budget<'py>(
             ultra_low_ram_ceiling_bytes,
             max_wavefront_bytes,
             parsed_override.as_ref(),
+            path.as_deref(),
         )
     })
     .map_err(planner_err_to_py)?;

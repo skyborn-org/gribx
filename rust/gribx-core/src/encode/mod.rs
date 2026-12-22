@@ -306,10 +306,29 @@ impl EncodePool {
     /// Encode `jobs` in parallel into in-memory GRIB2 messages using the pool thread cap and
     /// fallback quantization options.
     pub fn encode_batch(&self, jobs: &[EncodeJob<'_>]) -> Result<Vec<Vec<u8>>, EncodeError> {
+        self.encode_batch_inner(jobs, false)
+            .map(|v| v.into_iter().map(|(b, _)| b).collect())
+    }
+
+    /// Encode `jobs` in parallel and capture [`crate::decode::JumpInfo`] per message using the
+    /// pool thread cap and fallback quantization options.
+    pub fn encode_batch_with_jump_info(
+        &self,
+        jobs: &[EncodeJob<'_>],
+    ) -> Result<Vec<(Vec<u8>, Option<crate::decode::JumpInfo>)>, EncodeError> {
+        self.encode_batch_inner(jobs, true)
+    }
+
+    fn encode_batch_inner(
+        &self,
+        jobs: &[EncodeJob<'_>],
+        capture_jump_info: bool,
+    ) -> Result<Vec<(Vec<u8>, Option<crate::decode::JumpInfo>)>, EncodeError> {
         let fallback = self.config.default_options;
-        let run_one = |job: &EncodeJob<'_>| -> Result<Vec<u8>, EncodeError> {
-            run_encode_job(job, fallback, false).map(|(b, _)| b)
-        };
+        let run_one =
+            |job: &EncodeJob<'_>| -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
+                run_encode_job(job, fallback, capture_jump_info)
+            };
         if jobs.len() <= 1 {
             jobs.iter().map(run_one).collect()
         } else {

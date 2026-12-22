@@ -590,7 +590,7 @@ def test_zero_meta_one_in_sel_slice_zero_copy_xarray_and_streaming_to_grib(
     import tracemalloc
     import gribx
 
-    # Build a ~6 MiB GRIB2 archive (30 messages * ~200 KB each)
+    # Build a ~6 MiB GRIB2 archive (60 messages * ~102 KB each)
     ni, nj = 256, 200
     grid = _make_grid(ni, nj)
     vals = _make_values(nj, ni, 270.0).ravel()
@@ -610,7 +610,7 @@ def test_zero_meta_one_in_sel_slice_zero_copy_xarray_and_streaming_to_grib(
             packing="simple",
             bits_per_value=16,
         )
-        for i in range(30)
+        for i in range(60)
     ]
     src = tmp_path / "streaming.grib2"
     src.write_bytes(b"".join(msgs))

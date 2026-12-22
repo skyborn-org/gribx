@@ -1418,6 +1418,25 @@ def _prepare_var_fields(
     step_coord = "step" if ("step" in da.dims or "step" in da.coords) else None
     number_coord = "number" if ("number" in da.dims or "number" in da.coords) else None
     level_coord, resolved_tol = _find_vertical_coord(da, meta_base)
+    implicit_surface_coord = (
+        has_template
+        and (
+            level_coord == "surface"
+            or (
+                level_coord == "level"
+                and meta_base.get("typeOfLevel") in (None, "surface")
+            )
+        )
+        and level_coord not in da.dims
+        and "typeOfLevel" not in grib_keys
+        and "level" not in grib_keys
+        and level_coord in da.coords
+        and da.coords[level_coord].ndim == 0
+        and float(np.asarray(da.coords[level_coord].values).item()) == 0.0
+    )
+    if has_template and attr_meta.get("typeOfLevel") == "surface" and "typeOfLevel" not in grib_keys and "level" not in grib_keys and (level_coord is None or implicit_surface_coord):
+        meta_base.pop("typeOfLevel", None)
+
     if not has_template:
         if (
             level_coord is None
@@ -1440,7 +1459,11 @@ def _prepare_var_fields(
         meta_base.setdefault("dataDate", 20240101)
         meta_base.setdefault("dataTime", 0)
         meta_base.setdefault("centre", "ecmf")
-    elif level_coord is not None or "typeOfLevel" in meta_base or "typeOfLevel" in grib_keys:
+    elif (
+        (level_coord is not None and not implicit_surface_coord)
+        or "typeOfLevel" in meta_base
+        or "typeOfLevel" in grib_keys
+    ):
         meta_base["typeOfLevel"] = grib_keys.get("typeOfLevel", resolved_tol)
 
     if not (has_template and strip_attr_param):
@@ -1634,7 +1657,7 @@ def _prepare_var_fields(
         level_vals = [_normalize_value(v) for v in raw_l]
     else:
         level_vals = []
-        if scalar_level is not None:
+        if scalar_level is not None and not implicit_surface_coord:
             meta_base["level"] = scalar_level
         elif not has_template:
             meta_base.setdefault("level", 0)

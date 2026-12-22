@@ -429,3 +429,71 @@ def test_dlpack_torch_interop_if_available() -> None:
     del tensor, batch_tensor, buf, batch_buf
     gc.collect()
     assert gribx.dlpack_live_buffer_count() == baseline
+
+
+def test_dlpack_auto_dtype_preserves_64bit_ieee_grib1_and_spectral() -> None:
+    # 1. GRIB1 grid_ieee: 64-bit (precision=2) -> float64, 32-bit (precision=1) -> float32
+    vals64 = np.array([1.0 + 1e-12, 2.0 + 2e-12, 3.0 + 3e-12, 4.0 + 4e-12], dtype=np.float64)
+    g1_meta = {
+        "centre": "ecmf",
+        "shortName": "t",
+        "typeOfLevel": "surface",
+        "level": 0,
+        "dataDate": 20240601,
+        "dataTime": 1200,
+        "gridType": "regular_ll",
+        "Ni": 2,
+        "Nj": 2,
+        "latitudeOfFirstGridPointInDegrees": 10.0,
+        "latitudeOfLastGridPointInDegrees": 0.0,
+        "longitudeOfFirstGridPointInDegrees": 0.0,
+        "longitudeOfLastGridPointInDegrees": 10.0,
+        "iDirectionIncrementInDegrees": 10.0,
+        "jDirectionIncrementInDegrees": 10.0,
+    }
+    msg_g1_64 = gribx.encode_grib1_message(vals64, g1_meta, packing="grid_ieee", bits_per_value=64)
+    msg_g1_32 = gribx.encode_grib1_message(vals64, g1_meta, packing="grid_ieee", bits_per_value=32)
+
+    arr_g1_64 = np.from_dlpack(gribx.decode_dlpack(msg_g1_64, 0))
+    assert arr_g1_64.dtype == np.float64
+    np.testing.assert_array_equal(arr_g1_64.ravel(), vals64)
+    assert np.from_dlpack(gribx.decode_dlpack(msg_g1_32, 0)).dtype == np.float32
+
+    # 2. GRIB2 spectral_ieee (DRT 50000): 64-bit -> float64, 32-bit -> float32
+    j = 4
+    n_vals = (j + 1) * (j + 2)
+    sh_vals = np.linspace(1.0 + 1e-12, 2.0 + 2e-12, n_vals, dtype=np.float64)
+    msg_sh_64 = gribx.encode_grib2(
+        sh_vals,
+        packing="spectral_ieee",
+        bits_per_value=64,
+        centre="ecmf",
+        shortName="t",
+        typeOfLevel="isobaricInhPa",
+        level=500,
+        dataDate=20240601,
+        dataTime=0,
+        gridType="sh",
+        J=j,
+        K=j,
+        M=j,
+    )
+    msg_sh_32 = gribx.encode_grib2(
+        sh_vals,
+        packing="spectral_ieee",
+        bits_per_value=32,
+        centre="ecmf",
+        shortName="t",
+        typeOfLevel="isobaricInhPa",
+        level=500,
+        dataDate=20240601,
+        dataTime=0,
+        gridType="sh",
+        J=j,
+        K=j,
+        M=j,
+    )
+    arr_sh_64 = np.from_dlpack(gribx.decode_dlpack(msg_sh_64, 0))
+    assert arr_sh_64.dtype == np.float64
+    np.testing.assert_array_equal(arr_sh_64.ravel(), sh_vals)
+    assert np.from_dlpack(gribx.decode_dlpack(msg_sh_32, 0)).dtype == np.float32

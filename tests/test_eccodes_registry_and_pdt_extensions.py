@@ -302,3 +302,45 @@ def test_gdt_3_140_resolution_flags_and_gdt_3_30_parity() -> None:
             ]
         )
         assert fi == [((expected_flags, 1, 1, int(uv_rel)), [0])]
+
+
+def test_pdt_208_and_211_template_cloning_preserves_offsets() -> None:
+    import gribx
+
+    vals = np.linspace(1.0, 6.0, 6, dtype=np.float64).reshape(2, 3)
+    base = gribx.encode_grib2(
+        vals,
+        gridType="regular_ll",
+        Ni=3,
+        Nj=2,
+        latitudeOfFirstGridPointInDegrees=10.0,
+        latitudeOfLastGridPointInDegrees=0.0,
+        longitudeOfFirstGridPointInDegrees=0.0,
+        longitudeOfLastGridPointInDegrees=10.0,
+        shortName="t",
+        dataDate=20240601,
+        dataTime=0,
+    )
+    sections = _split_grib2_sections(base)
+
+    for pdt in (208, 211):
+        sec4 = _build_pdt_208_to_212_section4(pdt)
+        tpl = _reassemble_grib2([sections[0], sections[1], sections[2], sec4, *sections[4:]], discipline=0)
+        cloned = gribx.encode_grib2(
+            vals + 2.0,
+            template=tpl,
+            startStep=12,
+            generatingProcessIdentifier=77,
+        )
+        meta = gribx.GribIndex.from_bytes(cloned).meta_one(0)
+        cloned_sec4 = _split_grib2_sections(cloned)[3]
+        assert struct.unpack(">H", cloned_sec4[7:9])[0] == pdt
+        assert meta["startStep"] == 12
+        assert meta["generatingProcessIdentifier"] == 77
+        assert meta["inputProcessIdentifier"] == 140
+        assert meta["inputOriginatingCentre"] == 98
+        assert meta["typeOfPostProcessing"] == 7
+        assert meta["typeOfLevel"] == "isobaricInhPa"
+        assert meta["level"] == 500.0
+        assert meta["number"] == (301 if pdt == 211 else 300)
+        assert meta["totalNumber"] == 500

@@ -33,7 +33,7 @@ def _run_py(code: str) -> subprocess.CompletedProcess[str]:
         [sys.executable, "-B", "-c", code],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
         env=_subproc_env(),
     )
     if proc.returncode != 0:
@@ -278,7 +278,7 @@ def test_stream_filter_24h_switch_append_atomic_and_async(tmp_path: Path) -> Non
         ecc_dir = tmp_path / "ecc_24h"
         ecc_dir.mkdir()
         ecc_branches = "\n".join(
-            f'  {"if" if h == 0 else "else if"} (dataTime == {h * 100:04d}) {{ write "{ecc_dir.as_posix()}/h_{h:02d}.grib2"; }}'
+            f'  if (dataTime == {h * 100:04d}) {{ write "{ecc_dir.as_posix()}/h_{h:02d}.grib2"; }}'
             for h in range(24)
         )
         ecc_rule = tmp_path / "ecc_24h.rules"

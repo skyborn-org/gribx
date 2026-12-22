@@ -2384,6 +2384,48 @@ pub fn plan_io_budget(
     max_wavefront_bytes: Option<usize>,
     mem_info_override: Option<&SystemMemoryInfo>,
 ) -> Result<IoBudgetPlan> {
+    plan_io_budget_with_path(
+        message_count,
+        points_per_message,
+        itemsize,
+        compressed_bytes_per_message,
+        num_workers,
+        max_threads,
+        shared_mmap_bytes,
+        extra_private_bytes,
+        explicit_max_mem_bytes,
+        max_chunk_bytes,
+        prefer_physical_cores,
+        use_cooperative_leases,
+        low_ram_ceiling_bytes,
+        ultra_low_ram_ceiling_bytes,
+        max_wavefront_bytes,
+        mem_info_override,
+        None,
+    )
+}
+
+/// Plan safe per-worker I/O budget with an explicit filesystem `target_path` for storage probing.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_io_budget_with_path(
+    message_count: usize,
+    points_per_message: usize,
+    itemsize: u64,
+    compressed_bytes_per_message: u64,
+    num_workers: Option<usize>,
+    max_threads: Option<usize>,
+    shared_mmap_bytes: u64,
+    extra_private_bytes: u64,
+    explicit_max_mem_bytes: Option<u128>,
+    max_chunk_bytes: u64,
+    prefer_physical_cores: bool,
+    use_cooperative_leases: Option<bool>,
+    low_ram_ceiling_bytes: Option<u64>,
+    ultra_low_ram_ceiling_bytes: Option<u64>,
+    max_wavefront_bytes: Option<usize>,
+    mem_info_override: Option<&SystemMemoryInfo>,
+    target_path: Option<&Path>,
+) -> Result<IoBudgetPlan> {
     let gribx_w = std::env::var("GRIBX_NUM_WORKERS").ok();
     let skyborn_w = std::env::var("SKYBORN_NUM_WORKERS").ok();
     let fullpos_w = std::env::var("FULLPOS_NUM_WORKERS").ok();
@@ -2443,6 +2485,7 @@ pub fn plan_io_budget(
         fullpos_ultra_env.as_deref(),
         gribx_wf_env.as_deref(),
         skyborn_wf_env.as_deref(),
+        target_path,
     )
 }
 
@@ -2478,6 +2521,7 @@ pub fn plan_io_budget_with_env(
     fullpos_ultra_env: Option<&str>,
     gribx_wf_env: Option<&str>,
     skyborn_wf_env: Option<&str>,
+    target_path: Option<&Path>,
 ) -> Result<IoBudgetPlan> {
     if itemsize == 0 {
         return Err(PlannerError::InvalidArgument(
@@ -2671,7 +2715,7 @@ pub fn plan_io_budget_with_env(
 
     let storage_cfg = crate::storage_medium::StorageMediumConfig::from_env();
     let storage_probe = crate::storage_medium::probe_storage_medium_with_config(
-        None,
+        target_path,
         Some(storage_cfg.default_policy),
         &storage_cfg,
     );
@@ -3544,6 +3588,7 @@ VmRSS:\t  262144 kB
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(plan.num_workers, 4);
@@ -3722,6 +3767,7 @@ VmRSS:\t  262144 kB
             None,
             Some(128 * 1024 * 1024),
             Some(&small_node),
+            None,
             None,
             None,
             None,
@@ -4034,6 +4080,7 @@ VmRSS:\t  262144 kB
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(clamped_4g.ultra_low_ram_clamped);
@@ -4066,6 +4113,7 @@ VmRSS:\t  262144 kB
             None,
             None,
             Some(&low_avail),
+            None,
             None,
             None,
             None,
@@ -4116,6 +4164,7 @@ VmRSS:\t  262144 kB
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(!disabled_explicit.ultra_low_ram_clamped);
@@ -4152,6 +4201,7 @@ VmRSS:\t  262144 kB
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(!disabled_env.ultra_low_ram_clamped);
@@ -4180,6 +4230,7 @@ VmRSS:\t  262144 kB
             None,
             None,
             Some(&normal_8g),
+            None,
             None,
             None,
             None,
@@ -4234,6 +4285,7 @@ VmRSS:\t  262144 kB
             None,
             None,
             Some(&server_64g),
+            None,
             None,
             None,
             None,
@@ -4396,6 +4448,7 @@ VmRSS:\t  262144 kB
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(io_plan.oversubscribed);
@@ -4465,6 +4518,7 @@ VmRSS:\t  262144 kB
             None,
             Some("64M"),
             None,
+            None,
         )
         .unwrap();
         assert!(wf_env_plan.ultra_low_ram_clamped);
@@ -4499,6 +4553,7 @@ VmRSS:\t  262144 kB
             None,
             None,
             Some("0"),
+            None,
             None,
         )
         .unwrap();

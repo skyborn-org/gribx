@@ -17,8 +17,7 @@ use crate::encode::grib1::{
 };
 use crate::encode::packing::InputValues;
 use crate::encode::{
-    encode_and_write_grib2_wavefront_tracked, encode_grib2_wave_with_jump_info, EncodeJob,
-    EncodePoolConfig, WriteWaveCursor,
+    encode_and_write_grib2_wavefront_tracked, EncodeJob, EncodePoolConfig, WriteWaveCursor,
 };
 use crate::error::{EncodeError, HeaderError};
 use crate::grid::parse_grib2_grid;
@@ -887,7 +886,7 @@ impl GribStreamWriter {
                 let encoded: Vec<(Vec<u8>, Option<JumpInfo>)> =
                     crate::planner::run_with_thread_cap(thread_cap, || {
                         if collect_ji {
-                            encode_grib2_wave_with_jump_info(&jobs[wave])
+                            pool_enc.encode_batch_with_jump_info(&jobs[wave])
                         } else {
                             pool_enc
                                 .encode_batch(&jobs[wave])
@@ -1404,6 +1403,96 @@ mod tests {
         assert_eq!(
             gf.submessages()[1].msg_offset as u64,
             sw.jump_infos()[1].msg_offset
+        );
+        crate::test_support::remove_dir_recursive(&tmp_dir);
+    }
+
+    #[test]
+    fn stream_writer_collect_jump_info_preserves_pool_quantize() {
+        use crate::encode::packing::{EncodeOptions, QuantizeConfig, QuantizeMode};
+        use crate::encode::EncodePoolConfig;
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("gribx_sw_ji_quantize_{}", std::process::id()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let path_no_ji = tmp_dir.join("no_ji.grib2");
+        let path_with_ji = tmp_dir.join("with_ji.grib2");
+
+        let mut spec = Grib2EncodeSpec::default();
+        spec.discipline = 0;
+        spec.parameter_category = 0;
+        spec.parameter_number = 0;
+        spec.year = 2024;
+        spec.month = 6;
+        spec.day = 1;
+        spec.grid = GridSpec::RegularLl {
+            ni: 4,
+            nj: 3,
+            lat_first: 20.0,
+            lat_last: 10.0,
+            lon_first: 0.0,
+            lon_last: 30.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        let vals: Vec<f64> = (0..12)
+            .map(|i| 273.123456 + (i as f64) * 1.111111)
+            .collect();
+        let pack = PackingSpec::Ccsds {
+            bits_per_value: 24,
+            decimal_scale_factor: 0,
+            block_size: 32,
+            rsi: 128,
+            flags: crate::encode::DEFAULT_CCSDS_FLAGS,
+        };
+        let pool = EncodePoolConfig {
+            num_threads: Some(1),
+            wavefront_bytes: 1024 * 1024,
+            default_options: EncodeOptions {
+                quantize: QuantizeConfig {
+                    quantize_bits: Some(8),
+                    mode: QuantizeMode::RoundNearestEven,
+                    ..QuantizeConfig::default()
+                },
+            },
+        };
+
+        let jobs = [
+            EncodeJob::FromSpec {
+                values: InputValues::F64(&vals),
+                spec: &spec,
+                packing: pack,
+            },
+            EncodeJob::FromSpec {
+                values: InputValues::F64(&vals),
+                spec: &spec,
+                packing: pack,
+            },
+        ];
+
+        let mut sw_no_ji = GribStreamWriter::open(&path_no_ji, false, false, true).unwrap();
+        sw_no_ji
+            .write_jobs_grib2_with_pool(&jobs, &pool, false, None)
+            .unwrap();
+        sw_no_ji.close().unwrap();
+
+        let mut sw_with_ji = GribStreamWriter::open(&path_with_ji, false, true, true).unwrap();
+        sw_with_ji
+            .write_jobs_grib2_with_pool(&jobs, &pool, false, None)
+            .unwrap();
+        assert_eq!(sw_with_ji.jump_infos().len(), 2);
+        assert_eq!(sw_with_ji.jump_infos()[0].msg_offset, 0);
+        assert!(sw_with_ji.jump_infos()[1].msg_offset > 0);
+        sw_with_ji.close().unwrap();
+
+        assert_eq!(
+            fs::read(&path_no_ji).unwrap(),
+            fs::read(&path_with_ji).unwrap()
         );
         crate::test_support::remove_dir_recursive(&tmp_dir);
     }
