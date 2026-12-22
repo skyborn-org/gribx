@@ -1,4 +1,4 @@
-# gribx Architecture (`v0.7.1`)
+# gribx Architecture (`v0.8.0`)
 
 ## Overview
 
@@ -54,7 +54,7 @@
 - **`writer.py`, `filter.py` & `cli.py`**: High-level `to_grib` / `encode_grib2` writer, streaming `GribWriter` (with `estimate_buffer_bytes`, `pdt` / `grid_type` / `wave_spectra` `4.99`–`4.104` / `3.1000`–`3.1200` encoding, `quantize_bits` / `quantize_mode`, and `num_threads` / `wavefront_bytes` `EncodePool` tuning), `filter_grib` / `filter_grib_async` / `repack_grib` / `compare_grib` / `inspect_grib`, and the 17-subcommand zero-subprocess `gribx` CLI (`info`, `ls`, `dump`, `copy`, `filter`, `compare`, `repack`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `validate`, `catalog`, `doctor`, `probe-remote`) guarded by `TtyGuardConfig` interactive preview limits (`--all` to override).
 - **`fallback.py`**: Optional runtime escape hatch (`fallback="eccodes"`) triggered only when explicitly requested and a field raises `UnsupportedPackingError` or `PrecisionLimitError`. Requires `pip install "gribx[eccodes]"`; never imported or linked in default pure-Rust execution.
 
-## Safety, Bounds & Verification Architecture (`v0.7.1`)
+## Safety, Bounds & Verification Architecture (`v0.8.0`)
 
 - **Workspace Rust safety & cross-OS Clippy gates**: Root `Cargo.toml` enforces `[workspace.lints.rust] unsafe_op_in_unsafe_fn = "deny"` and `[workspace.lints.clippy] undocumented_unsafe_blocks = "deny"`; `clippy.toml` bans `std::fs::remove_dir_all`, `std::process::exit`, `std::str::from_utf8_unchecked`, `std::mem::transmute`, `std::env::set_var`, and `pyo3::marker::Python::detach`; and `ci.yml` runs Tier 1 + Tier 2 production safety gates (`-D clippy::panic -D clippy::panic_in_result_fn -D clippy::unwrap_used -D clippy::expect_used -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks -D clippy::todo -D clippy::unimplemented`) across Linux, macOS, Windows, `--all-features`, `--no-default-features`, `fuzz/`, and `cargo doc` (`-D warnings`). `tools/check_ci_guardrails.py` rejects newly added bare `#[allow(clippy::<safety_lint>)]` under `rust/`.
 - **Core boundary `#![deny]` modules**: `bitstream.rs`, `archive.rs`, `validate.rs`, and `j2k/` enforce module-level `#![cfg_attr(not(test), deny(...))]` arithmetic, slicing, and cast-safety lints on untrusted binary parsing paths.
