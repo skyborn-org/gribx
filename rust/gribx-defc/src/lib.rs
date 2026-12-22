@@ -1,5 +1,7 @@
 //! Pure-Rust parser and offline binary compiler for ECMWF `ecCodes` `.def` and `.table` files.
 
+#![forbid(unsafe_code)]
+
 pub mod compiler;
 pub mod format;
 pub mod parser;

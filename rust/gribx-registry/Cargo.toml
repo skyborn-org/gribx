@@ -10,3 +10,6 @@ description = "Embedded ecCodes binary registry, concept evaluation engine, and 
 [dependencies]
 gribx-defc = { workspace = true }
 thiserror = { workspace = true }
+
+[lints]
+workspace = true

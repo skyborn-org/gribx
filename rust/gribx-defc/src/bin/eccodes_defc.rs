@@ -1,14 +1,16 @@
 //! Offline compiler CLI: `eccodes-defc --defs <definitions/> --out <registry.bin.zst>`.
 
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use std::process;
+use std::process::ExitCode;
 
 use gribx_defc::compile_definitions_dir;
 
-fn main() {
+fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let mut defs: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
@@ -37,7 +39,7 @@ fn main() {
             }
             other => {
                 eprintln!("Unknown argument: {other}");
-                process::exit(2);
+                return ExitCode::from(2);
             }
         }
         i += 1;
@@ -45,18 +47,18 @@ fn main() {
 
     let Some(defs_dir) = defs else {
         eprintln!("Usage: eccodes-defc --defs <dir> --out <file.bin.zst> [--eccodes-version 2.50.0] [--stats]");
-        process::exit(2);
+        return ExitCode::from(2);
     };
     let Some(out_path) = out else {
         eprintln!("Missing --out");
-        process::exit(2);
+        return ExitCode::from(2);
     };
 
     let (reg, stats) = match compile_definitions_dir(&defs_dir, &eccodes_version) {
         Ok(res) => res,
         Err(e) => {
             eprintln!("eccodes-defc failed: {e}");
-            process::exit(1);
+            return ExitCode::from(1);
         }
     };
 
@@ -64,14 +66,14 @@ fn main() {
         Ok(b) => b,
         Err(e) => {
             eprintln!("zstd compression failed: {e}");
-            process::exit(1);
+            return ExitCode::from(1);
         }
     };
 
     if let Some(parent) = out_path.parent() {
         if let Err(e) = fs::create_dir_all(parent) {
             eprintln!("Failed to create parent dir: {e}");
-            process::exit(1);
+            return ExitCode::from(1);
         }
     }
 
@@ -86,7 +88,7 @@ fn main() {
     if let Err(e) = write_res {
         eprintln!("Failed to write {}: {e}", out_path.display());
         let _ = fs::remove_file(&tmp_path);
-        process::exit(1);
+        return ExitCode::from(1);
     }
 
     if show_stats {
@@ -126,6 +128,7 @@ fn main() {
             "ERROR: compiled registry {} bytes exceeds 500 KiB budget!",
             stats.compressed_bytes
         );
-        process::exit(3);
+        return ExitCode::from(3);
     }
+    ExitCode::SUCCESS
 }

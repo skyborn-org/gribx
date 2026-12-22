@@ -32,6 +32,12 @@ png = "0.18"
 pyo3 = { version = "0.30", features = ["extension-module"] }
 numpy = "0.30"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [profile.fast-test]
 inherits = "dev"
 opt-level = 0

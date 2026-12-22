@@ -14,3 +14,6 @@ path = "src/bin/eccodes_defc.rs"
 [dependencies]
 thiserror = { workspace = true }
 zstd = { workspace = true }
+
+[lints]
+workspace = true

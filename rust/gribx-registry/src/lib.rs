@@ -1,5 +1,7 @@
 //! Runtime `ecCodes` binary registry, concept evaluation engine, metadata dispatch, and WMO time semantics.
 
+#![forbid(unsafe_code)]
+
 pub mod dispatch;
 pub mod eval;
 pub mod loader;

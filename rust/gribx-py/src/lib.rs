@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn};
+use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn};
 use pyo3::buffer::PyBuffer;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyIOError, PyIndexError, PyNotImplementedError, PyTypeError, PyValueError};
@@ -4402,13 +4402,8 @@ fn grid_coords_to_pydict<'py>(
             } else {
                 (ny, nx)
             };
-            let lat_arr = PyArray2::<f64>::zeros(py, [rows, cols], false);
-            let lon_arr = PyArray2::<f64>::zeros(py, [rows, cols], false);
-            // SAFETY: `lat_arr` and `lon_arr` are freshly allocated contiguous arrays with no aliases.
-            unsafe {
-                lat_arr.as_slice_mut()?.copy_from_slice(&latitudes);
-                lon_arr.as_slice_mut()?.copy_from_slice(&longitudes);
-            }
+            let lat_arr = PyArray1::from_vec(py, latitudes).reshape([rows, cols])?;
+            let lon_arr = PyArray1::from_vec(py, longitudes).reshape([rows, cols])?;
             d.set_item("latitudes", lat_arr)?;
             d.set_item("longitudes", lon_arr)?;
         }
@@ -10313,14 +10308,10 @@ fn encode_grib1_bytes_helper<'py>(
             },
         };
         let overrides = parse_grib1_template_overrides(meta, key_overrides, reg)?;
-        // SAFETY: Pinned Python input/template owners outlive this detached closure and are read-only.
-        detach_scoped(py, move || unsafe {
-            encode_grib1_from_template(
-                send_tmpl.as_slice(),
-                send_vals.as_input_values(),
-                &overrides,
-                tpl_packing,
-            )
+        detach_scoped(py, move || {
+            // SAFETY: Pinned Python input/template owners outlive this detached closure and are read-only.
+            let (tmpl_slice, vals) = unsafe { (send_tmpl.as_slice(), send_vals.as_input_values()) };
+            encode_grib1_from_template(tmpl_slice, vals, &overrides, tpl_packing)
         })
         .map_err(encode_err_to_py)
     } else {
@@ -10337,15 +10328,10 @@ fn encode_grib1_bytes_helper<'py>(
         };
         let bpv = bits_per_value.unwrap_or(16);
         let dec = decimal_scale_factor.unwrap_or(0);
-        // SAFETY: Pinned Python input owner outlives this detached closure and is read-only.
-        detach_scoped(py, move || unsafe {
-            encode_grib1_message_with_packing(
-                send_vals.as_input_values(),
-                &spec,
-                g1_packing,
-                bpv,
-                dec,
-            )
+        detach_scoped(py, move || {
+            // SAFETY: Pinned Python input owner outlives this detached closure and is read-only.
+            let vals = unsafe { send_vals.as_input_values() };
+            encode_grib1_message_with_packing(vals, &spec, g1_packing, bpv, dec)
         })
         .map_err(encode_err_to_py)
     }
@@ -10428,11 +10414,12 @@ fn encode_grib2_message_py<'py>(
             sub_index,
             reg,
         )?;
-        // SAFETY: Pinned Python input/template owners outlive this detached closure and are read-only.
-        detach_scoped(py, move || unsafe {
+        detach_scoped(py, move || {
+            // SAFETY: Pinned Python input/template owners outlive this detached closure and are read-only.
+            let (tmpl_slice, vals) = unsafe { (send_tmpl.as_slice(), send_vals.as_input_values()) };
             encode_from_template_with_options_and_jump_info(
-                send_tmpl.as_slice(),
-                send_vals.as_input_values(),
+                tmpl_slice,
+                vals,
                 &overrides,
                 tpl_packing,
                 sub_index,
@@ -10451,14 +10438,10 @@ fn encode_grib2_message_py<'py>(
             eff_meta.as_ref(),
         )?;
         let spec = parse_grib2_encode_spec(eff_meta.as_ref(), send_vals.len(), reg)?;
-        // SAFETY: Pinned Python input owner outlives this detached closure and is read-only.
-        detach_scoped(py, move || unsafe {
-            encode_grib2_message_with_jump_info(
-                send_vals.as_input_values(),
-                &spec,
-                pack_spec,
-                capture_jump_info,
-            )
+        detach_scoped(py, move || {
+            // SAFETY: Pinned Python input owner outlives this detached closure and is read-only.
+            let vals = unsafe { send_vals.as_input_values() };
+            encode_grib2_message_with_jump_info(vals, &spec, pack_spec, capture_jump_info)
         })
         .map_err(encode_err_to_py)?
     };
@@ -10539,13 +10522,13 @@ fn bundle_grib2_messages_py<'py>(
 enum OwnedEncodeJob {
     FromSpec {
         values: SendValues,
-        spec: Grib2EncodeSpec,
+        spec: Box<Grib2EncodeSpec>,
         packing: PackingSpec,
     },
     FromTemplate {
         template: SendBytes,
         values: SendValues,
-        overrides: TemplateOverrides,
+        overrides: Box<TemplateOverrides>,
         packing: TemplatePacking,
         sub_index: usize,
     },
@@ -10783,7 +10766,7 @@ fn write_grib2_messages<'py>(
             owned_jobs.push(OwnedEncodeJob::FromTemplate {
                 template: tmpl,
                 values,
-                overrides,
+                overrides: Box::new(overrides),
                 packing: tpl_packing,
                 sub_index,
             });
@@ -10800,7 +10783,7 @@ fn write_grib2_messages<'py>(
             let spec = parse_grib2_encode_spec(eff_meta.as_ref(), values.len(), reg)?;
             owned_jobs.push(OwnedEncodeJob::FromSpec {
                 values,
-                spec,
+                spec: Box::new(spec),
                 packing: pack_spec,
             });
         }
@@ -10858,7 +10841,7 @@ fn write_grib2_messages<'py>(
                 } => EncodeJob::FromSpec {
                     // SAFETY: `values` is backed by a pinned read-only Python buffer alive across the detached closure.
                     values: unsafe { values.as_input_values() },
-                    spec,
+                    spec: spec.as_ref(),
                     packing: *packing,
                 },
                 OwnedEncodeJob::FromTemplate {
@@ -10872,7 +10855,7 @@ fn write_grib2_messages<'py>(
                     template: unsafe { template.as_slice() },
                     // SAFETY: `values` is backed by a pinned read-only Python buffer alive across the detached closure.
                     values: unsafe { values.as_input_values() },
-                    overrides,
+                    overrides: overrides.as_ref(),
                     packing: *packing,
                     sub_index: *sub_index,
                 },

@@ -1152,6 +1152,12 @@ mod tests {
         ))
     }
 
+    fn mmap_test_file(path: &Path) -> Arc<Mmap> {
+        let f = File::open(path).unwrap();
+        // SAFETY: Read-only mapping of an immutable test fixture file created in this test.
+        Arc::new(unsafe { Mmap::map(&f).unwrap() })
+    }
+
     fn minimal_grib2_message(byte_marker: u8) -> Vec<u8> {
         let mut msg = Vec::new();
         msg.extend_from_slice(b"GRIB");
@@ -1304,8 +1310,7 @@ mod tests {
         ]);
         let path = tmp_file("mixed.zip");
         std::fs::write(&path, &zip_bytes).unwrap();
-        let f = File::open(&path).unwrap();
-        let mmap = Arc::new(unsafe { Mmap::map(&f).unwrap() });
+        let mmap = mmap_test_file(&path);
         let base_ptr = mmap.as_ptr() as usize;
         let end_ptr = base_ptr + mmap.len();
 
@@ -1348,8 +1353,7 @@ mod tests {
 
         let path = tmp_file("pax.tar");
         std::fs::write(&path, &tar).unwrap();
-        let f = File::open(&path).unwrap();
-        let mmap = Arc::new(unsafe { Mmap::map(&f).unwrap() });
+        let mmap = mmap_test_file(&path);
         let base_ptr = mmap.as_ptr() as usize;
         let end_ptr = base_ptr + mmap.len();
 
@@ -1379,8 +1383,7 @@ mod tests {
         }
         let gz_path = tmp_file("multi.grib.gz");
         std::fs::write(&gz_path, &gz_bytes).unwrap();
-        let f = File::open(&gz_path).unwrap();
-        let mmap = Arc::new(unsafe { Mmap::map(&f).unwrap() });
+        let mmap = mmap_test_file(&gz_path);
         let gz_chunks = open_container_chunks(mmap, &gz_path, ContainerKind::Gzip).unwrap();
         let _ = std::fs::remove_file(&gz_path);
         assert_eq!(gz_chunks.len(), 1);
@@ -1401,8 +1404,7 @@ mod tests {
 
         let zst_path = tmp_file("seekable.grib.zst");
         std::fs::write(&zst_path, &zst_bytes).unwrap();
-        let fz = File::open(&zst_path).unwrap();
-        let mmap_z = Arc::new(unsafe { Mmap::map(&fz).unwrap() });
+        let mmap_z = mmap_test_file(&zst_path);
         let zst_chunks = open_container_chunks(mmap_z, &zst_path, ContainerKind::Zstd).unwrap();
         let _ = std::fs::remove_file(&zst_path);
         assert_eq!(zst_chunks.len(), 1);
@@ -1420,8 +1422,7 @@ mod tests {
 
         let bad_crc_path = tmp_file("bad_crc.zip");
         std::fs::write(&bad_crc_path, &zip_bytes).unwrap();
-        let f = File::open(&bad_crc_path).unwrap();
-        let mmap = Arc::new(unsafe { Mmap::map(&f).unwrap() });
+        let mmap = mmap_test_file(&bad_crc_path);
         let err = open_container_chunks_with_limits(
             mmap,
             &bad_crc_path,
@@ -1438,8 +1439,7 @@ mod tests {
         let valid_zip = build_zip(&[("a.grib2", &g1, true)]);
         let lim_path = tmp_file("limit.zip");
         std::fs::write(&lim_path, &valid_zip).unwrap();
-        let f2 = File::open(&lim_path).unwrap();
-        let mmap2 = Arc::new(unsafe { Mmap::map(&f2).unwrap() });
+        let mmap2 = mmap_test_file(&lim_path);
         let err2 = open_container_chunks_with_limits(
             mmap2,
             &lim_path,
@@ -1537,8 +1537,7 @@ mod tests {
 
         let path = tmp_file("zip64.zip");
         std::fs::write(&path, &out).unwrap();
-        let f = File::open(&path).unwrap();
-        let mmap = Arc::new(unsafe { Mmap::map(&f).unwrap() });
+        let mmap = mmap_test_file(&path);
         let chunks = open_container_chunks(mmap, &path, ContainerKind::Zip).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(chunks.len(), 1);
@@ -1566,8 +1565,7 @@ mod tests {
         z64_bad_eocd.extend_from_slice(&0u16.to_le_bytes());
         let p_eocd = tmp_file("zip64_bad_eocd.zip");
         std::fs::write(&p_eocd, &z64_bad_eocd).unwrap();
-        let f_eocd = File::open(&p_eocd).unwrap();
-        let m_eocd = Arc::new(unsafe { Mmap::map(&f_eocd).unwrap() });
+        let m_eocd = mmap_test_file(&p_eocd);
         assert!(open_container_chunks(m_eocd, &p_eocd, ContainerKind::Zip).is_err());
         let _ = std::fs::remove_file(&p_eocd);
 
@@ -1608,8 +1606,7 @@ mod tests {
         bad_lfh.extend_from_slice(&0u16.to_le_bytes());
         let p_lfh = tmp_file("zip64_bad_lfh.zip");
         std::fs::write(&p_lfh, &bad_lfh).unwrap();
-        let f_lfh = File::open(&p_lfh).unwrap();
-        let m_lfh = Arc::new(unsafe { Mmap::map(&f_lfh).unwrap() });
+        let m_lfh = mmap_test_file(&p_lfh);
         assert!(open_container_chunks(m_lfh, &p_lfh, ContainerKind::Zip).is_err());
         let _ = std::fs::remove_file(&p_lfh);
     }

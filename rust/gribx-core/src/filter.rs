@@ -3105,9 +3105,9 @@ fn try_compile_if_chain(
     let mut table: HashMap<SwitchKey, Vec<CompiledStmt>> = HashMap::with_capacity(branches.len());
     for (sk, (_, body)) in switch_keys.into_iter().zip(branches.iter()) {
         // In an `if / else if` chain, the first matching branch wins.
-        if !table.contains_key(&sk) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = table.entry(sk) {
             let comp_body = compile_stmt_list(body, interner, reg, stats)?;
-            table.insert(sk, comp_body);
+            entry.insert(comp_body);
         }
     }
 
@@ -7846,7 +7846,7 @@ mod tests {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
+            crate::test_support::remove_dir_recursive(&self.path);
         }
     }
 
