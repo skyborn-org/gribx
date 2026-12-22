@@ -22,6 +22,7 @@ use pyo3::types::{
 
 mod arrow_ffi;
 mod catalog;
+mod dlpack;
 mod ffi;
 mod planner;
 mod writer;
@@ -4917,6 +4918,58 @@ impl GribIndex {
             decode_err_to_py,
         )?;
         Ok(arr)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors decode_dlpack and Python Array API __dlpack__ options"
+    )]
+    #[pyo3(signature = (
+        msg_or_indices=None,
+        *,
+        dtype=None,
+        missing_value=f64::NAN,
+        apply_alternative_row_scan=false,
+        reshape=true,
+        read_only=false,
+        max_version=None,
+        stream=None,
+        dl_device=None,
+        copy=None,
+        as_capsule=false
+    ))]
+    fn decode_dlpack<'py>(
+        &self,
+        py: Python<'py>,
+        msg_or_indices: Option<&Bound<'py, PyAny>>,
+        dtype: Option<&str>,
+        missing_value: f64,
+        apply_alternative_row_scan: bool,
+        reshape: bool,
+        read_only: bool,
+        max_version: Option<(i32, i32)>,
+        stream: Option<Bound<'py, PyAny>>,
+        dl_device: Option<(i32, i32)>,
+        copy: Option<bool>,
+        as_capsule: bool,
+    ) -> PyResult<Py<PyAny>> {
+        dlpack::decode_index_dlpack(
+            py,
+            &self.file,
+            &self.metas,
+            self.orig_indices.as_ref(),
+            msg_or_indices,
+            dtype,
+            missing_value,
+            apply_alternative_row_scan,
+            reshape,
+            read_only,
+            max_version,
+            stream,
+            dl_device,
+            copy,
+            as_capsule,
+        )
     }
 
     #[pyo3(signature = (msg_idx, ranges, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=false))]
@@ -12688,6 +12741,7 @@ fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(validate_grib_files_py, m)?)?;
     m.add_function(wrap_pyfunction!(validate_grib_bytes_py, m)?)?;
     catalog::register(m)?;
+    dlpack::register(m)?;
     planner::register(m)?;
     writer::register(m)?;
     Ok(())

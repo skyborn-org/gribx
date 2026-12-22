@@ -109,6 +109,35 @@ class GribArrowArray:
     def to_numpy(self, missing_value: float = float("nan")) -> NDArray[np.float32] | NDArray[np.float64]: ...
     def to_masked(self, fill_value: float = float("nan")) -> np.ma.MaskedArray: ...
 
+class GribDlpackBuffer:
+    @property
+    def shape(self) -> list[int]: ...
+    @property
+    def strides(self) -> list[int]: ...
+    @property
+    def byte_strides(self) -> list[int]: ...
+    @property
+    def ndim(self) -> int: ...
+    @property
+    def size(self) -> int: ...
+    @property
+    def itemsize(self) -> int: ...
+    @property
+    def dtype(self) -> str: ...
+    @property
+    def read_only(self) -> bool: ...
+    @property
+    def data_ptr(self) -> int: ...
+    def to_capsule(
+        self,
+        *,
+        stream: Any = None,
+        max_version: tuple[int, int] | None = None,
+        dl_device: tuple[int, int] | None = None,
+        copy: bool | None = None,
+    ) -> Any: ...
+    def __repr__(self) -> str: ...
+
 class GribIndex:
     @staticmethod
     def open(
@@ -196,6 +225,21 @@ class GribIndex:
         missing_value: float = float("nan"),
         apply_alternative_row_scan: bool = False,
     ) -> NDArray[np.float32] | NDArray[np.float64]: ...
+    def decode_dlpack(
+        self,
+        msg_or_indices: int | Sequence[int] | None = None,
+        *,
+        dtype: str | None = None,
+        missing_value: float = float("nan"),
+        apply_alternative_row_scan: bool = False,
+        reshape: bool = True,
+        read_only: bool = False,
+        max_version: tuple[int, int] | None = None,
+        stream: Any = None,
+        dl_device: tuple[int, int] | None = None,
+        copy: bool | None = None,
+        as_capsule: bool = False,
+    ) -> GribDlpackBuffer | Any: ...
     def decode_ranges(
         self,
         msg_idx: int,
@@ -931,3 +975,5 @@ def acquire_host_lease(
 def active_host_leased_bytes(
     lease_dir: str | os.PathLike[str] | None = None,
 ) -> int: ...
+def dlpack_abi_version() -> tuple[int, int]: ...
+def dlpack_live_buffer_count() -> int: ...

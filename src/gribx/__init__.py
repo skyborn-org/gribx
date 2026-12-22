@@ -16,6 +16,7 @@ __path__ = extend_path(__path__, __name__)
 try:
     from ._gribx_rs import (
         GribArrowArray,
+        GribDlpackBuffer,
         GribIndex,
         JumpInfo,
         JumpStats,
@@ -27,6 +28,8 @@ try:
         coalesce_byte_ranges,
         compare_grib_files,
         decode_sliced_payload,
+        dlpack_abi_version,
+        dlpack_live_buffer_count,
         encode_grib1_message,
         encode_grib2_message,
         filter_grib_files,
@@ -62,6 +65,9 @@ except ImportError:  # pragma: no cover
         @staticmethod
         def from_compact(*args, **kwargs):
             raise RuntimeError("gribx._gribx_rs extension is not built")
+
+    class GribDlpackBuffer:  # type: ignore[no-redef]
+        pass
 
     class GribIndex:  # type: ignore[no-redef]
         @staticmethod
@@ -107,6 +113,8 @@ except ImportError:  # pragma: no cover
     inspect_grib_prefix = _not_built
     plan_prefix_byte_ranges = _not_built
     decode_sliced_payload = _not_built
+    dlpack_abi_version = _not_built
+    dlpack_live_buffer_count = _not_built
     jump_decode_file = _not_built
     parse_remote_index = _not_built
     coalesce_byte_ranges = _not_built
@@ -227,6 +235,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "compact_to_masked_array": (".compact", "compact_to_masked_array"),
     "decode_arrow": (".compact", "decode_arrow"),
     "decode_compact": (".compact", "decode_compact"),
+    "decode_dlpack": (".compact", "decode_dlpack"),
     "decode_masked": (".compact", "decode_masked"),
     "DatasetBuildError": (".hypercube", "DatasetBuildError"),
     "ExtractedRecord": (".polytope", "ExtractedRecord"),
@@ -314,6 +323,7 @@ if TYPE_CHECKING:
         compact_to_masked_array as compact_to_masked_array,
         decode_arrow as decode_arrow,
         decode_compact as decode_compact,
+        decode_dlpack as decode_dlpack,
         decode_masked as decode_masked,
     )
     from .fieldlist import (
@@ -404,6 +414,7 @@ __all__ = [
     "FieldList",
     "GribArrowArray",
     "GribCatalog",
+    "GribDlpackBuffer",
     "GridHashMismatchError",
     "GribIndex",
     "GribWriter",
@@ -431,8 +442,11 @@ __all__ = [
     "current_resource_budget",
     "decode_arrow",
     "decode_compact",
+    "decode_dlpack",
     "decode_masked",
     "decode_sliced_payload",
+    "dlpack_abi_version",
+    "dlpack_live_buffer_count",
     "download_remote_grib",
     "download_remote_grib_async",
     "encode_grib1_message",

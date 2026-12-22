@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 
-from . import GribArrowArray, _open_lightweight_grib_index
+from . import GribArrowArray, GribDlpackBuffer, _open_lightweight_grib_index
 
 sys.dont_write_bytecode = True
 
@@ -157,4 +158,64 @@ def decode_arrow(
         index,
         dtype=dtype,
         apply_alternative_row_scan=apply_alternative_row_scan,
+    )
+
+
+def _normalize_dlpack_dtype(dtype: Any) -> str | None:
+    if dtype is None:
+        return None
+    if isinstance(dtype, str):
+        return dtype
+    np_dt = np.dtype(dtype)
+    if np_dt == np.dtype("float32"):
+        return "float32"
+    if np_dt == np.dtype("float64"):
+        return "float64"
+    raise ValueError(f"unsupported dtype {dtype!r}, expected 'float32', 'float64', or None")
+
+
+def decode_dlpack(
+    source: Any,
+    msg_or_indices: int | Sequence[int] | slice | None = 0,
+    *,
+    dtype: Any = None,
+    missing_value: float = float("nan"),
+    apply_alternative_row_scan: bool = False,
+    reshape: bool = True,
+    read_only: bool = False,
+    max_version: tuple[int, int] | None = None,
+    stream: Any = None,
+    dl_device: tuple[int, int] | None = None,
+    copy: bool | None = None,
+    as_capsule: bool = False,
+    **kwargs: Any,
+) -> GribDlpackBuffer | Any:
+    """Decode one GRIB submessage or batch into a zero-copy DLPack v1.0 buffer or capsule.
+
+    By default returns a :class:`GribDlpackBuffer` implementing the Python Array API
+    ``__dlpack__`` / ``__dlpack_device__`` and PEP 3118 buffer protocols, compatible with
+    ``torch.from_dlpack``, ``jax.dlpack.from_dlpack``, and ``numpy.from_dlpack``.
+    Pass ``as_capsule=True`` to obtain the raw ``PyCapsule`` directly.
+    """
+    idx = _open_lightweight_grib_index(source, **kwargs)
+    if isinstance(msg_or_indices, slice):
+        sel: Any = list(range(*msg_or_indices.indices(len(idx))))
+    elif isinstance(msg_or_indices, np.ndarray):
+        if msg_or_indices.ndim != 1:
+            raise ValueError(f"msg_or_indices array must be 1D, got shape {msg_or_indices.shape}")
+        sel = [int(v) for v in msg_or_indices.tolist()]
+    else:
+        sel = msg_or_indices
+    return idx.decode_dlpack(
+        sel,
+        dtype=_normalize_dlpack_dtype(dtype),
+        missing_value=missing_value,
+        apply_alternative_row_scan=apply_alternative_row_scan,
+        reshape=reshape,
+        read_only=read_only,
+        max_version=max_version,
+        stream=stream,
+        dl_device=dl_device,
+        copy=copy,
+        as_capsule=as_capsule,
     )
