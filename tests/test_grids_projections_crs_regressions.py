@@ -337,3 +337,156 @@ def test_transverse_mercator_missing_increment_and_horizontal_line_oracles() -> 
     expected_rhumb_lon = 90.0 * (psi_30 / psi_60)
     assert float(rhumb_coords["latitudes"][0, 1]) == pytest.approx(30.0, abs=1e-9)
     assert float(rhumb_coords["longitudes"][0, 1]) == pytest.approx(expected_rhumb_lon, abs=1e-9)
+
+
+def test_build_earth_shape_preserves_codes_3_7_9_and_rejects_missing_axes() -> None:
+    """Issue #219: shapeOfTheEarth 9 (Airy 1830) and 3/7 (custom oblate) roundtrip cleanly."""
+    import gribx
+
+    def _sec3_shape_byte(raw: bytes) -> int:
+        s1_len = int.from_bytes(raw[16:20], "big")
+        off = 16 + s1_len
+        if raw[off + 4] == 2:
+            off += int.from_bytes(raw[off : off + 4], "big")
+        assert raw[off + 4] == 3
+        return raw[off + 14]
+
+    # 1. shapeOfTheEarth=9 (Airy 1830) on varres_ll & transverse_mercator
+    raw_vr = gribx.encode_grib2(
+        np.zeros((2, 2), dtype=np.float32),
+        gridType="varres_ll",
+        longitudes=[0.0, 1.0],
+        latitudes=[50.0, 51.0],
+        shapeOfTheEarth=9,
+    )
+    assert _sec3_shape_byte(raw_vr) == 9
+    earth_vr = gribx.GribIndex.from_bytes(raw_vr).grid_spec(0)["earth"]
+    assert earth_vr["is_oblate"] is True
+    assert earth_vr["major_axis_m"] == pytest.approx(6_377_563.396, abs=1e-6)
+    assert earth_vr["minor_axis_m"] == pytest.approx(6_356_256.909, abs=1e-6)
+
+    tm_kwargs: dict[str, Any] = {
+        "gridType": "transverse_mercator",
+        "Ni": 2,
+        "Nj": 2,
+        "latitudeOfReferencePointInDegrees": 49.0,
+        "longitudeOfReferencePointInDegrees": -2.0,
+        "DiInMetres": 1000.0,
+        "DjInMetres": 1000.0,
+    }
+    raw_tm9 = gribx.encode_grib2(np.zeros((2, 2), dtype=np.float32), shapeOfTheEarth=9, **tm_kwargs)
+    assert _sec3_shape_byte(raw_tm9) == 9
+    earth_tm9 = gribx.GribIndex.from_bytes(raw_tm9).grid_spec(0)["earth"]
+    assert earth_tm9["is_oblate"] is True
+    assert earth_tm9["major_axis_m"] == pytest.approx(6_377_563.396, abs=1e-6)
+    assert earth_tm9["minor_axis_m"] == pytest.approx(6_356_256.909, abs=1e-6)
+
+    # 2. shapeOfTheEarth=3 (km) and 7 (m) with explicit custom axes
+    raw_vr3 = gribx.encode_grib2(
+        np.zeros((2, 2), dtype=np.float32),
+        gridType="varres_ll",
+        longitudes=[0.0, 1.0],
+        latitudes=[50.0, 51.0],
+        shapeOfTheEarth=3,
+        earthMajorAxisInKm=6378.0,
+        earthMinorAxisInKm=6356.0,
+    )
+    assert _sec3_shape_byte(raw_vr3) == 3
+    earth_vr3 = gribx.GribIndex.from_bytes(raw_vr3).grid_spec(0)["earth"]
+    assert earth_vr3["is_oblate"] is True
+    assert earth_vr3["major_axis_m"] == pytest.approx(6_378_000.0, abs=1e-6)
+    assert earth_vr3["minor_axis_m"] == pytest.approx(6_356_000.0, abs=1e-6)
+
+    raw_tm7 = gribx.encode_grib2(
+        np.zeros((2, 2), dtype=np.float32),
+        shapeOfTheEarth=7,
+        earthMajorAxisInMetres=6_378_137.0,
+        earthMinorAxisInMetres=6_356_752.0,
+        **tm_kwargs,
+    )
+    assert _sec3_shape_byte(raw_tm7) == 7
+    earth_tm7 = gribx.GribIndex.from_bytes(raw_tm7).grid_spec(0)["earth"]
+    assert earth_tm7["is_oblate"] is True
+    assert earth_tm7["major_axis_m"] == pytest.approx(6_378_137.0, abs=1e-3)
+    assert earth_tm7["minor_axis_m"] == pytest.approx(6_356_752.0, abs=1e-3)
+
+    # 3. shapeOfTheEarth=3 (km) and 7 (m) across GridSpec & *_lam templates
+    grid_cases: list[dict[str, Any]] = [
+        {
+            "gridType": "regular_ll",
+            "Ni": 2,
+            "Nj": 2,
+            "latitudeOfFirstGridPointInDegrees": 1.0,
+            "latitudeOfLastGridPointInDegrees": 0.0,
+            "longitudeOfFirstGridPointInDegrees": 0.0,
+            "longitudeOfLastGridPointInDegrees": 1.0,
+        },
+        {
+            "gridType": "lambert",
+            "Nx": 2,
+            "Ny": 2,
+            "latitudeOfFirstGridPointInDegrees": 45.0,
+            "longitudeOfFirstGridPointInDegrees": 10.0,
+            "LaDInDegrees": 45.0,
+            "LoVInDegrees": 0.0,
+            "DxInMetres": 10_000.0,
+            "DyInMetres": 10_000.0,
+            "Latin1InDegrees": 45.0,
+            "Latin2InDegrees": 45.0,
+        },
+        {
+            "gridType": "mercator_lam",
+            "Ni": 2,
+            "Nj": 2,
+            "latitudeOfFirstGridPointInDegrees": 10.0,
+            "longitudeOfFirstGridPointInDegrees": 20.0,
+            "latitudeOfLastGridPointInDegrees": 11.0,
+            "longitudeOfLastGridPointInDegrees": 21.0,
+            "DxInMetres": 10_000.0,
+            "DyInMetres": 10_000.0,
+        },
+    ]
+    for gkw in grid_cases:
+        raw_3 = gribx.encode_grib2(
+            np.zeros((2, 2), dtype=np.float32),
+            shapeOfTheEarth=3,
+            earthMajorAxisInKm=6378.0,
+            earthMinorAxisInKm=6356.0,
+            **gkw,
+        )
+        assert _sec3_shape_byte(raw_3) == 3
+        e_3 = gribx.GribIndex.from_bytes(raw_3).grid_spec(0)["earth"]
+        assert e_3["is_oblate"] is True
+        assert e_3["major_axis_m"] == pytest.approx(6_378_000.0, abs=1e-6)
+        assert e_3["minor_axis_m"] == pytest.approx(6_356_000.0, abs=1e-6)
+
+        raw_7 = gribx.encode_grib2(
+            np.zeros((2, 2), dtype=np.float32),
+            shapeOfTheEarth=7,
+            earthMajorAxisInMetres=6_378_137.0,
+            earthMinorAxisInMetres=6_356_752.0,
+            **gkw,
+        )
+        assert _sec3_shape_byte(raw_7) == 7
+        e_7 = gribx.GribIndex.from_bytes(raw_7).grid_spec(0)["earth"]
+        assert e_7["is_oblate"] is True
+        assert e_7["major_axis_m"] == pytest.approx(6_378_137.0, abs=1e-3)
+        assert e_7["minor_axis_m"] == pytest.approx(6_356_752.0, abs=1e-3)
+
+    # 4. Missing axes on 3/7 or unknown shapeOfTheEarth raises ValueError cleanly
+    with pytest.raises(ValueError, match="earthMajorAxisInMetres"):
+        gribx.encode_grib2(
+            np.zeros((2, 2), dtype=np.float32),
+            gridType="varres_ll",
+            longitudes=[0.0, 1.0],
+            latitudes=[50.0, 51.0],
+            shapeOfTheEarth=3,
+        )
+    with pytest.raises(ValueError, match="unsupported shapeOfTheEarth"):
+        gribx.encode_grib2(
+            np.zeros((2, 2), dtype=np.float32),
+            gridType="varres_ll",
+            longitudes=[0.0, 1.0],
+            latitudes=[50.0, 51.0],
+            shapeOfTheEarth=250,
+        )

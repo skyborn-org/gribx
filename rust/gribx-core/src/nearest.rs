@@ -11,8 +11,9 @@ use std::f64::consts::PI;
 use crate::bitstream::OutputSlice;
 use crate::decode::jump::submessage_bitmap;
 use crate::decode::{
-    decode_grib_ranges, decode_submessage_sliced_payload_with_bitmap, logical_to_physical_ranges,
-    plan_submessage_byte_ranges, DecodeOptions, JumpPlan, RangeSpec, SubmessageByteRange,
+    decode_grib_ranges, decode_submessage_sliced_payload_with_bitmap,
+    plan_submessage_byte_ranges_with_options, DecodeOptions, JumpPlan, RangeSpec,
+    SubmessageByteRange,
 };
 use crate::error::DecodeError;
 use crate::grid::{
@@ -676,11 +677,12 @@ fn decode_candidate_values(
     }
 
     let mut decoded_unique = vec![0.0_f64; n_unique];
-    let phys_ranges = logical_to_physical_ranges(&ranges, grid, opts.apply_alternative_row_scan);
     let mut used_sliced_payload = false;
     let mut sliced_bytes = 0usize;
 
-    if let Some(byte_ranges) = plan_submessage_byte_ranges(data, sub, grid, &phys_ranges)? {
+    if let Some(byte_ranges) =
+        plan_submessage_byte_ranges_with_options(data, sub, grid, &ranges, opts)?
+    {
         let data_span = if sub.edition == 1 {
             sub.sections[4]
         } else {

@@ -144,44 +144,8 @@ fn init_sec3(len: usize, num_points: u32, gdt: u16) -> Vec<u8> {
     s3
 }
 
-#[inline]
-fn earth_shape_from_spec(spec: &Grib2EncodeSpec) -> EarthShape {
-    match spec.shape_of_the_earth {
-        1 => EarthShape::Sphere {
-            shape_code: 1,
-            radius_m: spec.earth_radius_metres.unwrap_or(6_367_470.0),
-        },
-        2 => EarthShape::Oblate {
-            shape_code: 2,
-            major_m: 6_378_160.0,
-            minor_m: 6_356_775.0,
-        },
-        4 | 5 => EarthShape::Oblate {
-            shape_code: spec.shape_of_the_earth,
-            major_m: 6_378_137.0,
-            minor_m: 6_356_752.314,
-        },
-        6 => EarthShape::Sphere {
-            shape_code: 6,
-            radius_m: 6_371_229.0,
-        },
-        8 => EarthShape::Sphere {
-            shape_code: 8,
-            radius_m: 6_371_200.0,
-        },
-        9 => EarthShape::Oblate {
-            shape_code: 9,
-            major_m: 6_377_563.396,
-            minor_m: 6_356_256.909,
-        },
-        _ => EarthShape::Sphere {
-            shape_code: spec.shape_of_the_earth,
-            radius_m: spec.earth_radius_metres.unwrap_or(6_367_470.0),
-        },
-    }
-}
-
-/// Port of ecCodes `unrotate` (`grib_geography.cc:279-330`) for rotated lat/lon.
+// ============================================================================
+// Port of ecCodes `unrotate` (`grib_geography.cc:279-330`) for rotated lat/lon.
 #[inline]
 pub(crate) fn unrotate_latlon_point(
     inlat: f64,
@@ -2264,7 +2228,12 @@ pub fn build_extended_section3(
     spec: &Grib2EncodeSpec,
     ext: &ExtendedGridSpec,
 ) -> Result<Vec<u8>, EncodeError> {
-    let earth_default = earth_shape_from_spec(spec);
+    let earth_default = EarthShape::from_parts(
+        spec.shape_of_the_earth,
+        spec.earth_radius_metres,
+        spec.earth_major_axis_metres,
+        spec.earth_minor_axis_metres,
+    )?;
     match ext {
         ExtendedGridSpec::AzimuthRange(g) => build_azimuth_range_section3(g),
         ExtendedGridSpec::Triangular(g) => build_triangular_grid_section3(g),

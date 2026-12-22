@@ -67,21 +67,21 @@ use gribx_core::{
     jump_decode_from_source, logical_to_physical_ranges, match_scalar_parts, nearest_point_index,
     nearest_points_with_stats, open_and_resolve_files_parallel, parse_mars_value,
     parse_remote_index, parse_uuid_hex, plan_bbox_ranges, plan_polygon_ranges,
-    plan_submessage_byte_ranges, probe_file, scan_files_metadata_parallel_with_options,
-    scan_headers_from_source, step_type_to_stat_proc, validate_grib_bytes, validate_grib_files,
-    validate_grid_hash, vertical_coordinate_system_and_units, AlbersGrid, ByteRangeSource,
-    ByteSpan, CmpOp, CompactDecodeResult, CompactDtype, CompactValues, CompareConfig, DecodeError,
-    DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause,
-    FilterConfig, FilterError, FilterPredicate, FilterReport, FilterScalarValue, FilterValue,
-    GeoPolygon, Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec,
-    InputValues, InspectOptions, JumpInfo, JumpInfoKind, JumpPlan, JumpStats,
-    LambertAzimuthalEqualAreaGrid, LsmConstraint, NearestDecodeStats, NearestPoint, OutputSlice,
-    PackingSpec, PolygonPlan, PositionedFileSource, ProjectionGrid, RangeSpec, RepackConfig,
-    ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid,
-    StretchedRotatedKind, SubmessageByteRange, SubmessageMeta, SubmessageRef,
-    TransverseMercatorGrid, UnstructuredGrid, ValidateFileReport, VirtualChunkRef, VirtualVarSpec,
-    WavelengthIntervalSpec, WhereClause, DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS,
-    DEFAULT_CCSDS_RSI,
+    plan_submessage_byte_ranges, plan_submessage_byte_ranges_with_options, probe_file,
+    scan_files_metadata_parallel_with_options, scan_headers_from_source, step_type_to_stat_proc,
+    validate_grib_bytes, validate_grib_files, validate_grid_hash,
+    vertical_coordinate_system_and_units, AlbersGrid, ByteRangeSource, ByteSpan, CmpOp,
+    CompactDecodeResult, CompactDtype, CompactValues, CompareConfig, DecodeError, DecodeOptions,
+    EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause, FilterConfig,
+    FilterError, FilterPredicate, FilterReport, FilterScalarValue, FilterValue, GeoPolygon,
+    Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec, InputValues,
+    InspectOptions, JumpInfo, JumpInfoKind, JumpPlan, JumpStats, LambertAzimuthalEqualAreaGrid,
+    LsmConstraint, NearestDecodeStats, NearestPoint, OutputSlice, PackingSpec, PolygonPlan,
+    PositionedFileSource, ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan,
+    SharedBytes, SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind,
+    SubmessageByteRange, SubmessageMeta, SubmessageRef, TransverseMercatorGrid, UnstructuredGrid,
+    ValidateFileReport, VirtualChunkRef, VirtualVarSpec, WavelengthIntervalSpec, WhereClause,
+    DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
 };
 use gribx_registry::{
     resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface, Grib1Fields, Grib2Fields,
@@ -5451,13 +5451,16 @@ impl GribIndex {
         let file_idx = self.resolve_file_idx(msg_idx);
         let sub = &self.file.submessages()[file_idx];
         let grid = &self.metas[msg_idx].grid;
-        let phys_ranges =
-            logical_to_physical_ranges(&range_specs, grid, apply_alternative_row_scan);
-        let planned = plan_submessage_byte_ranges(
+        let opts = DecodeOptions {
+            apply_alternative_row_scan,
+            ..DecodeOptions::default()
+        };
+        let planned = plan_submessage_byte_ranges_with_options(
             self.file.submessage_bytes(file_idx),
             sub,
             grid,
-            &phys_ranges,
+            &range_specs,
+            opts,
         )
         .map_err(|e| decode_err_to_py(py, e))?;
         let Some(byte_ranges) = planned else {
@@ -8165,6 +8168,16 @@ fn parse_grib2_encode_spec(
         spec.shape_of_the_earth = shape;
     }
     spec.earth_radius_metres = dict_opt_f64(d, &["earthRadiusInMetres"])?;
+    let (major_axis_m, minor_axis_m) = if matches!(spec.shape_of_the_earth, 3 | 7) {
+        (
+            parse_earth_axis_metres(d, spec.shape_of_the_earth, EarthAxisKind::Major)?,
+            parse_earth_axis_metres(d, spec.shape_of_the_earth, EarthAxisKind::Minor)?,
+        )
+    } else {
+        (None, None)
+    };
+    spec.earth_major_axis_metres = major_axis_m;
+    spec.earth_minor_axis_metres = minor_axis_m;
 
     let grid_type = dict_opt_str(d, &["gridType"])?.unwrap_or_else(|| "regular_ll".to_string());
     if let Some(ext_grid) = parse_extended_grid_spec(
@@ -8172,6 +8185,8 @@ fn parse_grib2_encode_spec(
         &grid_type,
         spec.shape_of_the_earth,
         spec.earth_radius_metres,
+        major_axis_m,
+        minor_axis_m,
         n_values,
     )? {
         let (expected, _, _) = ext_grid.expected_points().map_err(encode_err_to_py)?;
@@ -8187,6 +8202,8 @@ fn parse_grib2_encode_spec(
             &grid_type,
             spec.shape_of_the_earth,
             spec.earth_radius_metres,
+            major_axis_m,
+            minor_axis_m,
             n_values,
         )?;
 
@@ -8200,39 +8217,62 @@ fn parse_grib2_encode_spec(
     Ok(spec)
 }
 
-fn build_earth_shape(shape_of_earth: u8, earth_radius_metres: Option<f64>) -> EarthShape {
-    match shape_of_earth {
-        0 => EarthShape::Sphere {
-            shape_code: 0,
-            radius_m: earth_radius_metres.unwrap_or(6_367_470.0),
-        },
-        1 => EarthShape::Sphere {
-            shape_code: 1,
-            radius_m: earth_radius_metres.unwrap_or(6_367_470.0),
-        },
-        2 => EarthShape::Oblate {
-            shape_code: 2,
-            major_m: 6_378_160.0,
-            minor_m: 6_356_775.0,
-        },
-        4 | 5 => EarthShape::Oblate {
-            shape_code: shape_of_earth,
-            major_m: 6_378_137.0,
-            minor_m: 6_356_752.314,
-        },
-        6 => EarthShape::Sphere {
-            shape_code: 6,
-            radius_m: 6_371_229.0,
-        },
-        8 => EarthShape::Sphere {
-            shape_code: 8,
-            radius_m: 6_371_200.0,
-        },
-        _ => EarthShape::Sphere {
-            shape_code: 6,
-            radius_m: earth_radius_metres.unwrap_or(6_371_229.0),
-        },
+#[derive(Clone, Copy)]
+enum EarthAxisKind {
+    Major,
+    Minor,
+}
+
+fn parse_earth_axis_metres(
+    d: &Bound<'_, PyDict>,
+    shape_of_earth: u8,
+    axis: EarthAxisKind,
+) -> PyResult<Option<f64>> {
+    let (m_keys, km_keys, sf_keys, sv_keys) = match axis {
+        EarthAxisKind::Major => (
+            &[
+                "earthMajorAxisInMetres",
+                "majorAxisInMetres",
+                "major_axis_m",
+            ][..],
+            &["earthMajorAxisInKm", "majorAxisInKm"][..],
+            &["scaleFactorOfEarthMajorAxis"][..],
+            &["scaledValueOfEarthMajorAxis"][..],
+        ),
+        EarthAxisKind::Minor => (
+            &[
+                "earthMinorAxisInMetres",
+                "minorAxisInMetres",
+                "minor_axis_m",
+            ][..],
+            &["earthMinorAxisInKm", "minorAxisInKm"][..],
+            &["scaleFactorOfEarthMinorAxis"][..],
+            &["scaledValueOfEarthMinorAxis"][..],
+        ),
+    };
+    if let Some(v) = dict_opt_f64(d, m_keys)? {
+        return Ok(Some(v));
     }
+    if let Some(v_km) = dict_opt_f64(d, km_keys)? {
+        return Ok(Some(v_km * 1000.0));
+    }
+    let scaled = dict_opt_scaled_f64(d, &[], sf_keys, sv_keys)?;
+    Ok(scaled.map(|v| if shape_of_earth == 3 { v * 1000.0 } else { v }))
+}
+
+fn build_earth_shape(
+    shape_of_earth: u8,
+    earth_radius_metres: Option<f64>,
+    major_axis_m: Option<f64>,
+    minor_axis_m: Option<f64>,
+) -> PyResult<EarthShape> {
+    EarthShape::from_parts(
+        shape_of_earth,
+        earth_radius_metres,
+        major_axis_m,
+        minor_axis_m,
+    )
+    .map_err(encode_err_to_py)
 }
 
 fn dict_opt_scaled_f64(
@@ -8400,6 +8440,8 @@ fn parse_extended_grid_spec(
     grid_type: &str,
     shape_of_the_earth: u8,
     earth_radius_metres: Option<f64>,
+    major_axis_m: Option<f64>,
+    minor_axis_m: Option<f64>,
     n_values: usize,
 ) -> PyResult<Option<ExtendedGridSpec>> {
     let i_neg = dict_opt_bool(d, &["iScansNegatively"])?.unwrap_or(false);
@@ -8414,7 +8456,12 @@ fn parse_extended_grid_spec(
         alternative_row_scanning: alt_row,
         uv_relative_to_grid: uv_rel,
     };
-    let earth = build_earth_shape(shape_of_the_earth, earth_radius_metres);
+    let earth = build_earth_shape(
+        shape_of_the_earth,
+        earth_radius_metres,
+        major_axis_m,
+        minor_axis_m,
+    )?;
 
     let ext = match grid_type {
         "azimuth_range" => {
@@ -9043,6 +9090,8 @@ fn parse_grid_spec(
     grid_type: &str,
     shape_of_the_earth: u8,
     earth_radius_metres: Option<f64>,
+    major_axis_m: Option<f64>,
+    minor_axis_m: Option<f64>,
     n_values: usize,
 ) -> PyResult<GridSpec> {
     let i_neg = dict_opt_bool(d, &["iScansNegatively"])?.unwrap_or(false);
@@ -9057,7 +9106,12 @@ fn parse_grid_spec(
         alternative_row_scanning: alt_row,
         uv_relative_to_grid: uv_rel,
     };
-    let earth = build_earth_shape(shape_of_the_earth, earth_radius_metres);
+    let earth = build_earth_shape(
+        shape_of_the_earth,
+        earth_radius_metres,
+        major_axis_m,
+        minor_axis_m,
+    )?;
 
     let grid = match grid_type {
         "regular_ll" => {
@@ -10311,7 +10365,7 @@ fn parse_grib1_encode_spec(
         }
         None => "regular_ll".to_string(),
     };
-    spec.grid = parse_grid_spec(d, &grid_type, 6, None, n_values)?;
+    spec.grid = parse_grid_spec(d, &grid_type, 6, None, None, None, n_values)?;
     let (expected, _, _) = spec.grid.expected_points().map_err(encode_err_to_py)?;
     if expected != n_values {
         return Err(PyValueError::new_err(format!(
