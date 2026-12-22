@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import gc
 import importlib.util
 import json
+import math
 import os
+import platform
 import re
 import signal
 import sys
 import tempfile
+from urllib.parse import urlsplit
 from contextlib import contextmanager
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -38,6 +42,61 @@ _DEFAULT_LS_KEYS = [
 
 _INT_RE = re.compile(r"^[+-]?\d+$")
 _FLOAT_RE = re.compile(r"^[+-]?(?:(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)$")
+
+_MAX_REMOTE_CONNECT_TIMEOUT_S = 300.0
+_MAX_REMOTE_READ_TIMEOUT_S = 600.0
+_MAX_REMOTE_RETRIES = 10
+
+
+@dataclass(frozen=True)
+class TtyGuardConfig:
+    """Explicit interactive TTY preview limits to prevent terminal flooding."""
+
+    ls_max_messages: int = 50
+    dump_max_messages: int = 5
+    get_data_max_messages: int = 1
+    get_data_max_points: int = 40
+    probe_remote_max_messages: int = 50
+
+
+DEFAULT_TTY_GUARD_CONFIG = TtyGuardConfig()
+
+
+def _is_interactive_stdout(output_path: str | None = None) -> bool:
+    if output_path is not None:
+        return False
+    isatty = getattr(sys.stdout, "isatty", None)
+    if not callable(isatty):
+        return False
+    try:
+        return bool(isatty())
+    except Exception:
+        return False
+
+
+def _resolve_tty_message_limit(
+    explicit_limit: int | None,
+    *,
+    show_all: bool,
+    output_path: str | None,
+    max_preview: int,
+) -> tuple[int | None, int | None]:
+    if show_all or explicit_limit is not None or not _is_interactive_stdout(output_path):
+        return explicit_limit, None
+    return max_preview + 1, max_preview
+
+
+def _apply_tty_record_cap(
+    records: list[dict[str, Any]],
+    tty_cap: int | None,
+) -> tuple[list[dict[str, Any]], bool]:
+    if tty_cap is not None and len(records) > tty_cap:
+        return records[:tty_cap], True
+    return records, False
+
+
+def _emit_tty_hint(message: str) -> None:
+    sys.stderr.write(message if message.endswith("\n") else message + "\n")
 
 
 def _install_sigpipe_handler() -> None:
@@ -225,15 +284,27 @@ def _format_cell(val: Any) -> str:
 
 def _cmd_ls(args: argparse.Namespace) -> int:
     keys = [k.strip() for k in args.keys.split(",") if k.strip()] if args.keys else _DEFAULT_LS_KEYS
+    query_limit, tty_cap = _resolve_tty_message_limit(
+        args.limit,
+        show_all=args.all,
+        output_path=None,
+        max_preview=DEFAULT_TTY_GUARD_CONFIG.ls_max_messages,
+    )
     records = inspect_grib(
         args.path,
         where=_normalize_where_clauses(args.where),
-        limit=args.limit,
+        limit=query_limit,
         include_keys=keys if args.keys else None,
         skip_corrupted=args.skip_corrupted,
     )
+    records, truncated = _apply_tty_record_cap(records, tty_cap)
     if args.json:
         _write_line(json.dumps(records, indent=2 if args.pretty else None))
+        if truncated:
+            _emit_tty_hint(
+                f"gribx: interactive TTY preview capped at {tty_cap} messages; "
+                "pass -n/--limit <N> or --all (or pipe output) to view all."
+            )
         return 0
 
     if not records:
@@ -253,18 +324,30 @@ def _cmd_ls(args: argparse.Namespace) -> int:
     _write_line("-" * len(header))
     for row in rows:
         _write_line("  ".join(cell.ljust(widths[k]) for k, cell in zip(keys, row)))
+    if truncated:
+        _emit_tty_hint(
+            f"gribx: interactive TTY preview capped at {tty_cap} messages; "
+            "pass -n/--limit <N> or --all (or pipe output) to view all."
+        )
     return 0
 
 
 def _cmd_dump(args: argparse.Namespace) -> int:
     keys = [k.strip() for k in args.keys.split(",") if k.strip()] if args.keys else None
+    query_limit, tty_cap = _resolve_tty_message_limit(
+        args.limit,
+        show_all=args.all,
+        output_path=None,
+        max_preview=DEFAULT_TTY_GUARD_CONFIG.dump_max_messages,
+    )
     records = inspect_grib(
         args.path,
         where=_normalize_where_clauses(args.where),
-        limit=args.limit,
+        limit=query_limit,
         include_keys=keys,
         skip_corrupted=args.skip_corrupted,
     )
+    records, truncated = _apply_tty_record_cap(records, tty_cap)
     if args.values:
         import numpy as np
 
@@ -284,6 +367,11 @@ def _cmd_dump(args: argparse.Namespace) -> int:
 
     if args.json:
         _write_line(json.dumps(records, indent=2))
+        if truncated:
+            _emit_tty_hint(
+                f"gribx: interactive TTY preview capped at {tty_cap} messages; "
+                "pass -n/--limit <N> or --all (or pipe output) to view all."
+            )
         return 0
 
     for i, rec in enumerate(records):
@@ -292,6 +380,11 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         _write_line(f"=== Message {rec.get('msg_index', i)} ===")
         for k, v in rec.items():
             _write_line(f"  {k}: {v}")
+    if truncated:
+        _emit_tty_hint(
+            f"gribx: interactive TTY preview capped at {tty_cap} messages; "
+            "pass -n/--limit <N> or --all (or pipe output) to view all."
+        )
     return 0
 
 
@@ -746,21 +839,32 @@ def _flatten_grid_coords(gcoords: dict[str, Any], j_consec: bool = False) -> tup
 
 
 def _cmd_get_data(args: argparse.Namespace) -> int:
-    import math
-
     where_clauses = _normalize_where_clauses(args.where)
+    query_limit, tty_msg_cap = _resolve_tty_message_limit(
+        args.limit,
+        show_all=args.all,
+        output_path=args.output,
+        max_preview=DEFAULT_TTY_GUARD_CONFIG.get_data_max_messages,
+    )
+    tty_pt_cap = (
+        None
+        if (args.all or args.point_limit is not None or not _is_interactive_stdout(args.output))
+        else DEFAULT_TTY_GUARD_CONFIG.get_data_max_points
+    )
     records = inspect_grib(
         args.path,
         where=where_clauses,
-        limit=args.limit,
+        limit=query_limit,
         include_keys=["msg_index", "shortName", "typeOfLevel", "level", "dataDate", "dataTime", "step"],
         skip_corrupted=args.skip_corrupted,
     )
+    records, msg_truncated = _apply_tty_record_cap(records, tty_msg_cap)
     idx = GribIndex.open(args.path, skip_corrupted=args.skip_corrupted)
 
     json_msgs: list[dict[str, Any]] = []
     text_lines: list[str] = []
     fmt_spec = f".{args.precision}g"
+    pts_truncated = False
 
     for rec in records:
         msg_idx = int(rec["msg_index"])
@@ -770,9 +874,14 @@ def _cmd_get_data(args: argparse.Namespace) -> int:
         lats, lons = _flatten_grid_coords(gcoords, j_consec=j_consec)
         vals = idx.decode_one(msg_idx, dtype="float64", apply_alternative_row_scan=True).ravel()
 
-        n_pts = min(int(lats.size), int(lons.size), int(vals.size))
+        raw_n_pts = min(int(lats.size), int(lons.size), int(vals.size))
         if args.point_limit is not None:
-            n_pts = min(n_pts, max(0, int(args.point_limit)))
+            n_pts = min(raw_n_pts, max(0, int(args.point_limit)))
+        elif tty_pt_cap is not None and raw_n_pts > tty_pt_cap:
+            n_pts = tty_pt_cap
+            pts_truncated = True
+        else:
+            n_pts = raw_n_pts
 
         lats_list = lats[:n_pts].tolist()
         lons_list = lons[:n_pts].tolist()
@@ -820,6 +929,13 @@ def _cmd_get_data(args: argparse.Namespace) -> int:
         _emit_output(json.dumps(json_msgs, indent=2), args.output)
     else:
         _emit_output("\n".join(text_lines), args.output)
+    if msg_truncated or pts_truncated:
+        _emit_tty_hint(
+            "gribx: interactive TTY preview capped "
+            f"(max_messages={DEFAULT_TTY_GUARD_CONFIG.get_data_max_messages}, "
+            f"max_points={DEFAULT_TTY_GUARD_CONFIG.get_data_max_points}); "
+            "pass -n/--limit <N>, --point-limit <N>, or --all (or pipe/redirect output) to view all."
+        )
     return 0
 
 
@@ -1218,6 +1334,196 @@ def _cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_mib(num_bytes: int | None) -> str:
+    if num_bytes is None:
+        return "none"
+    return f"{num_bytes / (1024 * 1024):.1f} MiB ({num_bytes} B)"
+
+
+def _collect_doctor_report(target_path: str | None = None) -> dict[str, Any]:
+    from . import __version__, _gribx_rs, registry_info
+    from .planner import (
+        current_resource_budget,
+        plan_io_budget,
+        probe_storage_medium,
+        probe_system_memory,
+    )
+
+    probe_target = target_path if target_path is not None else os.getcwd()
+    mem = probe_system_memory()
+    storage = probe_storage_medium(probe_target)
+    plan = plan_io_budget(mem_info_override=mem)
+    reg = registry_info()
+    budget = current_resource_budget()
+    eccodes_spec = importlib.util.find_spec("eccodes")
+
+    return {
+        "gribx_version": __version__,
+        "extension_version": getattr(_gribx_rs, "__version__", __version__),
+        "python_version": platform.python_version(),
+        "platform": {
+            "system": platform.system(),
+            "release": platform.release(),
+            "machine": platform.machine(),
+            "sys_platform": sys.platform,
+        },
+        "zero_c_guarantee": {
+            "pure_rust": True,
+            "c_library_dependencies": [],
+            "eccodes_runtime_required": False,
+            "optional_eccodes_python_detected": eccodes_spec is not None,
+        },
+        "registry": reg,
+        "memory": mem,
+        "storage_medium": storage,
+        "planner": {
+            "num_workers": plan["num_workers"],
+            "rayon_threads_per_worker": plan["rayon_threads_per_worker"],
+            "per_worker_budget_bytes": plan["per_worker_budget_bytes"],
+            "budget_bytes": plan["budget_bytes"],
+            "wavefront_bytes": plan["wavefront_bytes"],
+            "decode_wave_rows": plan["decode_wave_rows"],
+            "remote_window": plan["remote_window"],
+            "extraction_batch_size": plan["extraction_batch_size"],
+            "low_ram_clamped": plan["low_ram_clamped"],
+            "ultra_low_ram_clamped": plan["ultra_low_ram_clamped"],
+            "oversubscribed": plan["oversubscribed"],
+            "storage_filesystem_kind": plan["storage_filesystem_kind"],
+            "storage_medium": plan["storage_medium"],
+            "storage_read_strategy": plan["storage_read_strategy"],
+            "storage_io_cap": plan["storage_io_cap"],
+            "env_recommendations": plan["env_recommendations"],
+            "warnings": plan["warnings"],
+        },
+        "active_resource_budget": budget,
+    }
+
+
+def _format_doctor_report(rep: dict[str, Any]) -> str:
+    mem = rep["memory"]
+    storage = rep["storage_medium"]
+    reg = rep["registry"]
+    plan = rep["planner"]
+    plat = rep["platform"]
+    zero_c = rep["zero_c_guarantee"]
+    lines = [
+        f"gribx doctor v{rep['gribx_version']} (ext={rep['extension_version']}, python={rep['python_version']})",
+        f"  Platform        : {plat['system']} {plat['release']} ({plat['machine']}, {plat['sys_platform']})",
+        "  Zero-C Guarantee: pure_rust=true, c_library_dependencies=[], eccodes_runtime_required=false "
+        f"(optional eccodes-python={'found' if zero_c['optional_eccodes_python_detected'] else 'not installed'})",
+        f"  Registry        : ecCodes v{reg['eccodes_version']}, inflate={reg['inflate_ms']:.2f} ms, "
+        f"keys={reg['key_count']}, predicates={reg['unique_predicates']}, tables={reg['code_table_count']}",
+        f"  Memory ({mem['probe_source']}): total={_format_mib(mem['total_bytes'])}, "
+        f"available={_format_mib(mem['available_bytes'])}, rss={_format_mib(mem['process_rss_bytes'])}",
+        f"  CPU Topology    : logical={mem['logical_cpus']}, alloc={mem['allocation_cpus']}, "
+        f"physical={mem['physical_cpus']}, numa_nodes={mem['numa_nodes']}",
+        f"  Storage Medium  : path={storage['path']}",
+        f"    fs={storage['filesystem_kind']}, medium={storage['medium']}, policy={storage['policy']}, "
+        f"read_strategy={storage['read_strategy']}, mmap_allowed={storage['mmap_allowed']}, "
+        f"seq_buf={_format_mib(storage['sequential_read_buffer_bytes'])} ({storage['probe_source']})",
+        f"  Planner Budget  : workers={plan['num_workers']}, rayon_threads={plan['rayon_threads_per_worker']}, "
+        f"per_worker={_format_mib(plan['per_worker_budget_bytes'])}, wavefront={_format_mib(plan['wavefront_bytes'])}, "
+        f"storage_io_cap={plan['storage_io_cap']}",
+    ]
+    if plan["warnings"]:
+        lines.append("  Warnings:")
+        for w in plan["warnings"]:
+            lines.append(f"    - {w}")
+    return "\n".join(lines)
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    report = _collect_doctor_report(args.path)
+    if args.json:
+        _emit_output(json.dumps(report, indent=2, sort_keys=True), args.output)
+    else:
+        _emit_output(_format_doctor_report(report), args.output)
+    return 0
+
+
+def _parse_stride_arg(raw: str | None) -> int | Literal["auto"] | None:
+    if raw is None:
+        return None
+    s = raw.strip()
+    if s.lower() == "auto":
+        return "auto"
+    val = int(s)
+    if val <= 0:
+        raise ValueError(f"--stride must be a positive integer or 'auto', got {raw!r}")
+    return val
+
+
+def _validate_positive_timeout(value: float, *, name: str, max_value: float) -> float:
+    if not math.isfinite(value) or value <= 0.0 or value > max_value:
+        raise ValueError(f"{name} must be finite in (0, {max_value}], got {value!r}")
+    return float(value)
+
+
+def _cmd_probe_remote(args: argparse.Namespace) -> int:
+    from .remote import probe_remote_index
+
+    parsed = urlsplit(args.url.strip())
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"probe-remote requires a valid http:// or https:// URL, got {args.url!r}")
+    connect_timeout = _validate_positive_timeout(
+        args.connect_timeout,
+        name="--connect-timeout",
+        max_value=_MAX_REMOTE_CONNECT_TIMEOUT_S,
+    )
+    read_timeout = _validate_positive_timeout(
+        args.read_timeout,
+        name="--read-timeout",
+        max_value=_MAX_REMOTE_READ_TIMEOUT_S,
+    )
+    if args.max_retries < 0 or args.max_retries > _MAX_REMOTE_RETRIES:
+        raise ValueError(f"--max-retries must be in [0, {_MAX_REMOTE_RETRIES}], got {args.max_retries}")
+    if args.probe_bytes < 64:
+        raise ValueError(f"--probe-bytes must be >= 64, got {args.probe_bytes}")
+    if args.max_messages < 1:
+        raise ValueError(f"--max-messages must be >= 1, got {args.max_messages}")
+
+    stride = _parse_stride_arg(args.stride)
+    entries = probe_remote_index(
+        args.url.strip(),
+        stride_bytes=stride,
+        probe_bytes=args.probe_bytes,
+        max_probe_messages=args.max_messages,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+        max_retries=args.max_retries,
+        allow_env_proxy=args.allow_env_proxy,
+        prefer_local=args.prefer_local,
+        definitions_path=args.definitions_path,
+    )
+
+    if args.json:
+        payload = {
+            "url": args.url.strip(),
+            "count": len(entries),
+            "entries": entries,
+        }
+        _emit_output(json.dumps(payload, indent=2 if args.pretty else None, sort_keys=True), args.output)
+        return 0
+
+    tty_cap = (
+        None
+        if (args.all or not _is_interactive_stdout(args.output))
+        else DEFAULT_TTY_GUARD_CONFIG.probe_remote_max_messages
+    )
+    shown, truncated = _apply_tty_record_cap(entries, tty_cap)
+    keys = ["msg_index", "offset", "length", "short_name", "type_of_level", "level", "date", "time", "step"]
+    table = _format_table(shown, keys)
+    header = f"Remote GRIB probe: {args.url.strip()} ({len(entries)} message(s))"
+    text = f"{header}\n{table}" if table else header
+    _emit_output(text, args.output)
+    if truncated:
+        _emit_tty_hint(
+            f"gribx: interactive TTY preview capped at {tty_cap} messages; "
+            "pass -n/--max-messages <N> or --all (or pipe output) to view all."
+        )
+    return 0
+
+
 def _add_compression_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument(
         "--compression",
@@ -1278,6 +1584,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("-w", "--where", action="append", default=[], help="Filter expression.")
     p_ls.add_argument("-p", "--keys", default=None, help="Comma-separated header keys.")
     p_ls.add_argument("-n", "--limit", type=int, default=None, help="Maximum messages to list.")
+    p_ls.add_argument("--all", action="store_true", help="Disable interactive TTY preview truncation.")
     p_ls.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
     p_ls.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_ls.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
@@ -1289,6 +1596,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dump.add_argument("-w", "--where", action="append", default=[], help="Filter expression.")
     p_dump.add_argument("-p", "--keys", default=None, help="Comma-separated header keys.")
     p_dump.add_argument("-n", "--limit", type=int, default=None, help="Maximum messages to dump.")
+    p_dump.add_argument("--all", action="store_true", help="Disable interactive TTY preview truncation.")
     p_dump.add_argument("--values", action="store_true", help="Include decoded value summary stats.")
     p_dump.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
     p_dump.add_argument("--json", action="store_true", help="Emit JSON output.")
@@ -1409,6 +1717,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_data.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
     p_data.add_argument("-n", "--limit", type=int, default=None, help="Maximum messages to output.")
     p_data.add_argument("--point-limit", type=int, default=None, help="Maximum points per message.")
+    p_data.add_argument("--all", action="store_true", help="Disable interactive TTY preview truncation.")
     p_data.add_argument("--skip-missing", action="store_true", help="Omit missing/NaN grid points.")
     p_data.add_argument("--precision", type=int, default=6, help="Significant digits for value formatting.")
     p_data.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
@@ -1533,6 +1842,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_info.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
     p_info.add_argument("--json", action="store_true", help="Emit JSON summary.")
     p_info.set_defaults(func=_cmd_info)
+
+    # doctor
+    p_doc = sub.add_parser(
+        "doctor",
+        help="Report runtime memory, storage medium, planner, registry, and zero-C diagnostics.",
+    )
+    p_doc.add_argument("--path", default=None, help="Target path/directory for storage-medium probing (default: cwd).")
+    p_doc.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
+    p_doc.add_argument("--json", action="store_true", help="Emit deterministic JSON diagnostics.")
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    # probe-remote
+    p_prem = sub.add_parser(
+        "probe-remote",
+        help="Probe GRIB message offsets and metadata from an HTTP(S) Range-capable URL.",
+    )
+    p_prem.add_argument("url", help="Remote HTTP/HTTPS GRIB URL.")
+    p_prem.add_argument("--stride", default=None, help="Fixed byte stride or 'auto'.")
+    p_prem.add_argument("--probe-bytes", type=int, default=65536, help="Header probe window in bytes (default: 65536).")
+    p_prem.add_argument(
+        "-n",
+        "--limit",
+        "--max-messages",
+        dest="max_messages",
+        type=int,
+        default=64,
+        help="Maximum messages to probe (default: 64).",
+    )
+    p_prem.add_argument("--connect-timeout", type=float, default=10.0, help="HTTP connect timeout in seconds (default: 10).")
+    p_prem.add_argument("--read-timeout", type=float, default=30.0, help="HTTP read timeout in seconds (default: 30).")
+    p_prem.add_argument("--max-retries", type=int, default=2, help="Bounded retry count on transient HTTP failures (default: 2).")
+    p_prem.add_argument("--allow-env-proxy", action="store_true", help="Allow HTTP(S)_PROXY environment variables (default: off).")
+    p_prem.add_argument("--prefer-local", action="store_true", help="Prefer local ecCodes concepts.")
+    p_prem.add_argument(
+        "--definitions-path",
+        action="append",
+        default=None,
+        help="Optional ecCodes definitions overlay directory (repeatable).",
+    )
+    p_prem.add_argument("--all", action="store_true", help="Disable interactive TTY preview truncation.")
+    p_prem.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
+    p_prem.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_prem.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    p_prem.set_defaults(func=_cmd_probe_remote)
 
     return parser
 
