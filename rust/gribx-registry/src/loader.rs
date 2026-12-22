@@ -246,7 +246,7 @@ fn is_param_kind(kind: ConceptKind) -> bool {
 }
 
 impl Registry {
-    /// Global singleton inflated once from the embedded `ecCodes 2.50.0` zstd asset.
+    /// Global singleton inflated once from the embedded `ecCodes 2.51.0` zstd asset.
     pub fn global() -> &'static Self {
         GLOBAL_REGISTRY.get_or_init(|| {
             #[expect(

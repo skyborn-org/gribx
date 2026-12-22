@@ -23,7 +23,7 @@ def test_registry_info():
     import gribx
 
     info = gribx.registry_info()
-    assert info["eccodes_version"] == "2.50.0"
+    assert info["eccodes_version"] == "2.51.0"
     assert info["inflate_ms"] < 50.0
     assert info["unique_predicates"] > 3000
 

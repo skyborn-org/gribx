@@ -18,7 +18,7 @@ sys.dont_write_bytecode = True
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="2.50.0", help="ecmwf/eccodes git tag (default: 2.50.0)")
+    parser.add_argument("--tag", default="2.51.0", help="ecmwf/eccodes git tag (default: 2.51.0)")
     parser.add_argument("--out", default=None, help="Output .bin.zst path")
     parser.add_argument("--tarball", default=None, help="Optional local eccodes tarball")
     args = parser.parse_args()

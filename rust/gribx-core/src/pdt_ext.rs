@@ -687,7 +687,7 @@ pub struct ReforecastPdtInfo {
     pub model_version_time: i64,
 }
 
-/// Parsed metadata for post-processed forecast PDTs (`4.70`..=`4.73`, `4.89`, `4.90`).
+/// Parsed metadata for post-processed forecast PDTs (`4.70`..=`4.73`, `4.89`, `4.90`, `4.208`..=`4.212`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostProcessedPdtInfo {
     pub pdt: u16,
@@ -698,6 +698,10 @@ pub struct PostProcessedPdtInfo {
     pub total_number_of_quantiles: Option<u16>,
     /// Present for post-processed quantile templates `4.89` and `4.90`.
     pub quantile_value: Option<u16>,
+    /// Present for post-processed atmospheric chemical templates `4.210`..=`4.212`.
+    pub constituent_type: Option<u16>,
+    /// Present for post-processed ensemble re-forecast templates `4.208` and `4.209`.
+    pub reforecast: Option<ReforecastPdtInfo>,
 }
 
 /// Parsed metadata for chemical constituent with source/sink PDTs (`4.76`..=`4.79`).
@@ -892,6 +896,7 @@ fn is_known_pdt_layout(pdt: i64) -> bool {
             | 67..=68
             | 70..=73
             | 76..=116
+            | 208..=212
             | 40033
             | 40034
     )
@@ -946,7 +951,8 @@ fn pdt_prefix_len_from_body(pdt: i64, b: &[u8]) -> Option<usize> {
             Some(4 + 2 * np)
         }
         55 | 56 | 59 | 62 | 63 => Some(6),
-        70..=73 | 89 | 90 => Some(5),
+        70..=73 | 89 | 90 | 208 | 209 => Some(5),
+        210..=212 => Some(7),
         99..=102 => Some(8),
         103 | 104 | 108..=111 => Some(11),
         113..=116 => {
@@ -1131,10 +1137,13 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
                 total_number_pos = Some(stat_end + 1);
             }
         }
-    } else if matches!(pdt, 115 | 116) {
+    } else if matches!(pdt, 115 | 116 | 208 | 209 | 211) {
         if pos + 9 <= sec4_len {
             pos += 9;
-            if pdt == 116 && pos + 12 <= sec4_len {
+            if matches!(pdt, 208 | 209) {
+                pos += 7;
+            }
+            if matches!(pdt, 116 | 209) && pos + 12 <= sec4_len {
                 stat_pos = Some(pos);
             }
         }
@@ -1253,8 +1262,15 @@ pub(crate) fn extract_grib2_pdt_tier1(
         55 | 56 | 59 | 62 | 63 => {
             pos += 6;
         }
-        70..=73 | 89 | 90 | 93 | 94 | 97 | 98 => {
+        70..=73 | 89 | 90 | 93 | 94 | 97 | 98 | 208 | 209 => {
             pos += 5;
+        }
+        210..=212 => {
+            if pos + 7 > b.len() {
+                return out;
+            }
+            out.constituent_type = Some(u16_be(&b[pos..pos + 2]) as i64);
+            pos += 7;
         }
         99..=102 => {
             if pos + 8 > b.len() {
@@ -1331,7 +1347,7 @@ pub(crate) fn extract_grib2_pdt_tier1(
         } else if pdt == 107 && stat_end + 2 <= b.len() {
             out.total_number = Some(b[stat_end + 1] as i64);
         }
-    } else if matches!(pdt, 115 | 116) && pos + 9 <= b.len() {
+    } else if matches!(pdt, 115 | 116 | 208 | 209 | 211) && pos + 9 <= b.len() {
         out.number = Some(u32_be(&b[pos + 1..pos + 5]) as i64);
         out.total_number = Some(u32_be(&b[pos + 5..pos + 9]) as i64);
     }
@@ -1462,6 +1478,45 @@ fn parse_stat_block(b: &[u8], mut pos: usize, f: &mut Grib2Fields) -> usize {
         pos += 12;
     }
     pos
+}
+
+fn parse_postproc_prefix(slice: &[u8], f: &mut Grib2Fields) -> (u16, u16, u8) {
+    let iproc = u16_be(&slice[0..2]);
+    let icentre = u16_be(&slice[2..4]);
+    let topp = slice[4];
+    f.extra_ints
+        .push(("inputProcessIdentifier".into(), iproc as i64));
+    f.extra_ints
+        .push(("inputOriginatingCentre".into(), icentre as i64));
+    f.extra_ints
+        .push(("typeOfPostProcessing".into(), topp as i64));
+    (iproc, icentre, topp)
+}
+
+fn parse_reforecast_block(slice: &[u8], pdt_u16: u16, f: &mut Grib2Fields) -> ReforecastPdtInfo {
+    let ym = u16_be(&slice[0..2]);
+    let mm = slice[2];
+    let dm = slice[3];
+    let hm = slice[4];
+    let minm = slice[5];
+    let sm = slice[6];
+    let mdate = (ym as i64) * 10_000 + (mm as i64) * 100 + (dm as i64);
+    let mtime = (hm as i64) * 100 + (minm as i64);
+    f.extra_ints.push(("YearOfModelVersion".into(), ym as i64));
+    f.extra_ints.push(("MonthOfModelVersion".into(), mm as i64));
+    f.extra_ints.push(("DayOfModelVersion".into(), dm as i64));
+    f.extra_ints.push(("modelVersionDate".into(), mdate));
+    ReforecastPdtInfo {
+        pdt: pdt_u16,
+        year_of_model_version: ym,
+        month_of_model_version: mm,
+        day_of_model_version: dm,
+        hour_of_model_version: hm,
+        minute_of_model_version: minm,
+        second_of_model_version: sm,
+        model_version_date: mdate,
+        model_version_time: mtime,
+    }
 }
 
 /// Output of full Section 4 PDT parsing used by `header.rs`.
@@ -1741,22 +1796,14 @@ pub(crate) fn parse_grib2_pdt_full(
                 attribute_of_tile: attr_of_tile,
             }));
         }
-        70..=73 | 89 | 90 | 93 | 94 | 97 | 98 => {
+        70..=73 | 89 | 90 | 93 | 94 | 97 | 98 | 208 | 209 => {
             if pos + 5 > b.len() {
                 return out;
             }
-            let iproc = u16_be(&b[pos..pos + 2]);
-            let icentre = u16_be(&b[pos + 2..pos + 4]);
-            let topp = b[pos + 4];
-            f.extra_ints
-                .push(("inputProcessIdentifier".into(), iproc as i64));
-            f.extra_ints
-                .push(("inputOriginatingCentre".into(), icentre as i64));
-            f.extra_ints
-                .push(("typeOfPostProcessing".into(), topp as i64));
+            let (iproc, icentre, topp) = parse_postproc_prefix(&b[pos..pos + 5], f);
             pos += 5;
             postproc_pending = Some((iproc, icentre, topp));
-            if matches!(pdt, 70..=73) {
+            if matches!(pdt, 70..=73 | 208 | 209) {
                 out.specialized = Some(SpecializedPdtInfo::PostProcessed(PostProcessedPdtInfo {
                     pdt: pdt_u16,
                     input_process_identifier: iproc,
@@ -1764,8 +1811,29 @@ pub(crate) fn parse_grib2_pdt_full(
                     type_of_post_processing: topp,
                     total_number_of_quantiles: None,
                     quantile_value: None,
+                    constituent_type: None,
+                    reforecast: None,
                 }));
             }
+        }
+        210..=212 => {
+            if pos + 7 > b.len() {
+                return out;
+            }
+            let ct = u16_be(&b[pos..pos + 2]);
+            f.constituent_type = Some(ct as i64);
+            let (iproc, icentre, topp) = parse_postproc_prefix(&b[pos + 2..pos + 7], f);
+            pos += 7;
+            out.specialized = Some(SpecializedPdtInfo::PostProcessed(PostProcessedPdtInfo {
+                pdt: pdt_u16,
+                input_process_identifier: iproc,
+                input_originating_centre: icentre,
+                type_of_post_processing: topp,
+                total_number_of_quantiles: None,
+                quantile_value: None,
+                constituent_type: Some(ct),
+                reforecast: None,
+            }));
         }
         99..=102 => {
             if pos + 8 > b.len() {
@@ -1918,30 +1986,9 @@ pub(crate) fn parse_grib2_pdt_full(
             pos += 3;
         }
         if matches!(pdt, 60 | 61) && pos + 7 <= b.len() {
-            let ym = u16_be(&b[pos..pos + 2]);
-            let mm = b[pos + 2];
-            let dm = b[pos + 3];
-            let hm = b[pos + 4];
-            let minm = b[pos + 5];
-            let sm = b[pos + 6];
-            let mdate = (ym as i64) * 10_000 + (mm as i64) * 100 + (dm as i64);
-            let mtime = (hm as i64) * 100 + (minm as i64);
-            f.extra_ints.push(("YearOfModelVersion".into(), ym as i64));
-            f.extra_ints.push(("MonthOfModelVersion".into(), mm as i64));
-            f.extra_ints.push(("DayOfModelVersion".into(), dm as i64));
-            f.extra_ints.push(("modelVersionDate".into(), mdate));
+            let rf = parse_reforecast_block(&b[pos..pos + 7], pdt_u16, f);
             pos += 7;
-            out.specialized = Some(SpecializedPdtInfo::Reforecast(ReforecastPdtInfo {
-                pdt: pdt_u16,
-                year_of_model_version: ym,
-                month_of_model_version: mm,
-                day_of_model_version: dm,
-                hour_of_model_version: hm,
-                minute_of_model_version: minm,
-                second_of_model_version: sm,
-                model_version_date: mdate,
-                model_version_time: mtime,
-            }));
+            out.specialized = Some(SpecializedPdtInfo::Reforecast(rf));
         }
         if matches!(pdt, 92 | 94 | 96 | 98) {
             if matches!(pdt, 96 | 98) {
@@ -2119,6 +2166,8 @@ pub(crate) fn parse_grib2_pdt_full(
                                 type_of_post_processing: topp,
                                 total_number_of_quantiles: Some(total_q),
                                 quantile_value: Some(q_val),
+                                constituent_type: None,
+                                reforecast: None,
                             }));
                     } else {
                         out.specialized = Some(SpecializedPdtInfo::Quantile(QuantilePdtInfo {
@@ -2162,11 +2211,18 @@ pub(crate) fn parse_grib2_pdt_full(
                 }
                 return out;
             }
-            115 | 116 => {
+            115 | 116 | 208 | 209 | 211 => {
                 if pos + 9 <= b.len() {
                     out.number = Some(u32_be(&b[pos + 1..pos + 5]) as i64);
                     out.total_number = Some(u32_be(&b[pos + 5..pos + 9]) as i64);
                     pos += 9;
+                }
+                if matches!(pdt, 208 | 209) && pos + 7 <= b.len() {
+                    let rf = parse_reforecast_block(&b[pos..pos + 7], pdt_u16, f);
+                    pos += 7;
+                    if let Some(SpecializedPdtInfo::PostProcessed(ref mut pp)) = out.specialized {
+                        pp.reforecast = Some(rf);
+                    }
                 }
             }
             _ => {}
@@ -3339,5 +3395,110 @@ for pdt, kvs in cases:
         assert_eq!(p40034.total_number, Some(20));
         assert_eq!(f40034.time_ranges.len(), 1);
         assert_eq!(f40034.time_ranges[0].length_of_time_range, 6);
+
+        // 4. ecCodes 2.51.0 PDT 4.208..=4.212 layouts, offsets, leps, reforecast, chemical, statistical
+        for pdt in [208i64, 209, 210, 211, 212] {
+            let is_chem = matches!(pdt, 210..=212);
+            let is_leps = matches!(pdt, 208 | 209 | 211);
+            let is_refc = matches!(pdt, 208 | 209);
+            let is_stat = matches!(pdt, 209 | 212);
+            let prefix = if is_chem { 7usize } else { 5usize };
+            let body_len = 2
+                + prefix
+                + 11
+                + 12
+                + if is_leps { 9 } else { 0 }
+                + if is_refc { 7 } else { 0 }
+                + if is_stat { 24 } else { 0 };
+            let mut s4 = vec![0u8; 9 + body_len];
+            let s4_len = s4.len() as u32;
+            s4[0..4].copy_from_slice(&s4_len.to_be_bytes());
+            s4[4] = 4;
+            s4[7..9].copy_from_slice(&(pdt as u16).to_be_bytes());
+            let b = &mut s4[9..];
+            b[0] = if is_chem { 20 } else { 0 };
+            b[1] = if is_chem { 2 } else { 0 };
+            let mut p = 2usize;
+            if is_chem {
+                b[p..p + 2].copy_from_slice(&5u16.to_be_bytes()); // constituentType = 5 (NO2)
+                p += 2;
+            }
+            b[p..p + 2].copy_from_slice(&140u16.to_be_bytes()); // inputProcessIdentifier
+            b[p + 2..p + 4].copy_from_slice(&98u16.to_be_bytes()); // inputOriginatingCentre
+            b[p + 4] = 7; // typeOfPostProcessing
+            p += 5;
+            b[p + 6] = 1; // hours
+            b[p + 7..p + 11].copy_from_slice(&6i32.to_be_bytes());
+            p += 11;
+            b[p] = 100; // isobaricInhPa
+            b[p + 2..p + 6].copy_from_slice(&50_000u32.to_be_bytes());
+            p += 12;
+            if is_leps {
+                b[p] = 3;
+                b[p + 1..p + 5].copy_from_slice(&12u32.to_be_bytes());
+                b[p + 5..p + 9].copy_from_slice(&51u32.to_be_bytes());
+                p += 9;
+            }
+            if is_refc {
+                b[p..p + 2].copy_from_slice(&2025u16.to_be_bytes());
+                b[p + 2] = 11;
+                b[p + 3] = 15;
+                b[p + 4] = 12;
+                b[p + 5] = 30;
+                b[p + 6] = 0;
+                p += 7;
+            }
+            if is_stat {
+                b[p + 7] = 1;
+                b[p + 12] = 1; // accum
+                b[p + 13] = 2;
+                b[p + 14] = 1;
+                b[p + 15..p + 19].copy_from_slice(&6u32.to_be_bytes());
+            }
+
+            let layout = compute_grib2_pdt_layout(&s4).unwrap();
+            assert_eq!(layout.ft_pos, Some(11 + prefix));
+            assert_eq!(layout.surf_pos, Some(11 + prefix + 11));
+            assert_eq!(layout.stat_pos.is_some(), is_stat);
+
+            let mut f = Grib2Fields::default();
+            f.product_definition_template_number = pdt;
+            let parsed = parse_grib2_pdt_full(pdt, &s4[9..], s4.len(), 0, &mut f);
+            let t1 = extract_grib2_pdt_tier1(pdt, &s4[9..], s4.len(), 0);
+            assert_eq!(f.type_of_first_fixed_surface, Some(100));
+            assert_eq!(t1.type_of_first_fixed_surface, Some(100));
+            assert_eq!(f.forecast_time, 6);
+            if is_leps {
+                assert_eq!(parsed.number, Some(12));
+                assert_eq!(parsed.total_number, Some(51));
+                assert_eq!(t1.number, Some(12));
+                assert_eq!(t1.total_number, Some(51));
+            } else {
+                assert_eq!(parsed.number, None);
+                assert_eq!(parsed.total_number, None);
+            }
+            let Some(SpecializedPdtInfo::PostProcessed(ref pp)) = parsed.specialized else {
+                panic!("PDT 4.{pdt} expected PostProcessed");
+            };
+            assert_eq!(pp.input_process_identifier, 140);
+            assert_eq!(pp.input_originating_centre, 98);
+            assert_eq!(pp.type_of_post_processing, 7);
+            if is_chem {
+                assert_eq!(pp.constituent_type, Some(5));
+                assert_eq!(f.constituent_type, Some(5));
+                assert_eq!(t1.constituent_type, Some(5));
+            }
+            if is_refc {
+                let rf = pp.reforecast.as_ref().expect("expected reforecast");
+                assert_eq!(rf.model_version_date, 20251115);
+                assert_eq!(rf.model_version_time, 1230);
+            } else {
+                assert!(pp.reforecast.is_none());
+            }
+            if is_stat {
+                assert_eq!(f.time_ranges.len(), 1);
+                assert_eq!(f.time_ranges[0].length_of_time_range, 6);
+            }
+        }
     }
 }

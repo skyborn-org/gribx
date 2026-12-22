@@ -175,7 +175,7 @@ def test_cli_doctor_json_schema_human_panel_and_lazy_imports(tmp_path: Path) -> 
     assert rep1["zero_c_guarantee"]["pure_rust"] is True
     assert rep1["zero_c_guarantee"]["c_library_dependencies"] == []
     assert rep1["zero_c_guarantee"]["eccodes_runtime_required"] is False
-    assert rep1["registry"]["eccodes_version"] == "2.50.0"
+    assert rep1["registry"]["eccodes_version"] == "2.51.0"
     assert int(rep1["memory"]["total_bytes"]) > 0
     assert Path(rep1["storage_medium"]["path"]) == tmp_path
 
