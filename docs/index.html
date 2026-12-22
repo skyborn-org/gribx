@@ -9,7 +9,8 @@
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" /></noscript>
 
   <link rel="stylesheet" href="styles.css?v=0.7.1" />
   <script>
@@ -38,6 +39,7 @@
           <a href="#code" class="nav-link hud-label" data-section="code" data-i18n="nav.code">CODE</a>
           <a href="#formats" class="nav-link hud-label" data-section="formats" data-i18n="nav.formats">FORMATS</a>
           <a href="#get-it" class="nav-link hud-label" data-section="get-it" data-i18n="nav.getit">GET IT</a>
+          <a href="atlas.html" class="nav-link hud-label" data-i18n="nav.atlas">ATLAS</a>
         </nav>
       </div>
 
@@ -49,6 +51,10 @@
         <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
           <span id="theme-icon" aria-hidden="true">◐</span>
         </button>
+        <a class="github-cta hud-label" href="atlas.html">
+          <span data-i18n="nav.atlas">ATLAS</span>
+          <span aria-hidden="true">↗</span>
+        </a>
         <a class="github-cta hud-label" href="https://github.com/skyborn-org/gribx" target="_blank" rel="noopener noreferrer">
           <span>GITHUB</span>
           <span aria-hidden="true">↗</span>
@@ -59,7 +65,7 @@
 
   <main>
     <!-- 01 / GRIBX -->
-    <section id="gribx" class="section-band section-band--hero" data-anchor-label="GRIBX">
+    <section id="gribx" class="section-band section-band--hero" data-anchor-label="GRIBX" data-anchor-label-zh="GRIBX">
       <div class="rail">
         <div class="eyebrow-bar">
           <span class="eyebrow-bar__left hud-label" data-i18n="eye.gribx">01 / GRIBX</span>
@@ -83,18 +89,19 @@
 
           <div class="hero-actions">
             <a href="#get-it" class="invert-block invert-block--primary hud-label" data-i18n="hero.ctaInstall">PIP INSTALL GRIBX</a>
+            <a href="atlas.html" class="invert-block hud-label" data-i18n="hero.ctaAtlas">ARCHITECTURE ATLAS ↗</a>
             <a href="https://gribx.readthedocs.io/en/latest/" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaDocs">DOCUMENTATION ↗</a>
             <a href="https://github.com/skyborn-org/gribx" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaGithub">VIEW ON GITHUB ↗</a>
           </div>
 
           <p class="hero-meta hud-label" data-i18n="hero.meta">APACHE-2.0 · MACOS · LINUX · WINDOWS</p>
 
-          <figure class="promo-stage">
+          <figure class="promo-stage" data-reveal>
             <div class="promo-stage__bar">
               <span class="hud-label" data-i18n="hero.reelLabel">LAUNCH REEL · 1080P60</span>
               <span class="hud-label promo-stage__meta" data-i18n="hero.reelMeta">26.25 S · SOUND ON VIA CONTROLS</span>
             </div>
-            <video class="promo-video" controls autoplay muted loop playsinline preload="metadata">
+            <video class="promo-video" controls playsinline preload="none" poster="assets/gribx-promo-poster.jpg">
               <source src="assets/gribx-promo.mp4?v=0.7.1" type="video/mp4" />
             </video>
             <figcaption class="promo-stage__cap" data-i18n="hero.reelCap">
@@ -106,7 +113,7 @@
     </section>
 
     <!-- 02 / HIGHLIGHTS -->
-    <section id="highlights" class="section-band" data-anchor-label="HIGHLIGHTS">
+    <section id="highlights" class="section-band" data-anchor-label="HIGHLIGHTS" data-anchor-label-zh="核心特性" data-reveal-line>
       <div class="rail">
         <div class="rail-ticks" aria-hidden="true">
           <span class="tick tick--left"></span>
@@ -118,38 +125,38 @@
         </div>
 
         <div class="section-body">
-          <div class="section-head">
+          <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="hl.title">Fast by <span class="accent">design.</span></h2>
             <p class="section-lead" data-i18n="hl.lead">Built to replace C library setup and sidecar index locks with self-contained Rust wheels.</p>
           </div>
 
           <div class="hairline-grid">
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">01</span>
               <h3 class="cell-title" data-i18n="hl.c1Title">Zero C Dependencies</h3>
               <p class="cell-desc" data-i18n="hl.c1Desc">Ships an embedded WMO parameter registry inside a self-contained (&lt;3 MiB) wheel requiring only numpy and xarray.</p>
             </article>
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">02</span>
               <h3 class="cell-title" data-i18n="hl.c2Title">Zero .idx Sidecars &amp; Prefetch</h3>
               <p class="cell-desc" data-i18n="hl.c2Desc">Scans GRIB1/GRIB2 headers and .zip/.tar/.gz/.zst containers in memory with lock-free Rayon decoding and Linux MADV_WILLNEED cold-read prefetch.</p>
             </article>
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">03</span>
               <h3 class="cell-title" data-i18n="hl.c3Title">Bit-Exact Parity</h3>
               <p class="cell-desc" data-i18n="hl.c3Desc">Verified max_abs = 0.0 across 5.53 Bi-Fourier, 5.1, 5.40000/5.40010, 5.50000–5.50002, &le;64-bit Simple/Complex, 5.40 JPEG2000, radar 3.120, icosahedral 3.100, and GRIB1 grid_ieee/second-order + ldn 17/23 parity.</p>
             </article>
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">04</span>
               <h3 class="cell-title" data-i18n="hl.c4Title">Dynamic Resource Planner &amp; Catalog</h3>
               <p class="cell-desc" data-i18n="hl.c4Desc">Probes OS/cgroup/HPC limits (probe_system_memory), plans u128 I/O &amp; worker budgets (resource_budget with duck-typed FullPos plans, chunks=&quot;plan&quot;, configurable RAM ceilings, opt-in HostLease), streams low-RSS wavefronts into NumPy/Arrow, and pushes SQL predicates to SQLite GribCatalog.</p>
             </article>
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">05</span>
               <h3 class="cell-title" data-i18n="hl.c5Title">Streaming GribWriter &amp; GRIB1/2</h3>
               <p class="cell-desc" data-i18n="hl.c5Desc">Stream atomic/append writes with GribWriter (write, write_batch, write_array) and multi-message file-path template cloning across GRIB1 and GRIB2 codecs (5.40 J2K, CCSDS, SPD, 5.50000 spectral_ieee, bundling).</p>
             </article>
-            <article class="hairline-cell">
+            <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">06</span>
               <h3 class="cell-title" data-i18n="hl.c6Title">FieldList, CF CRS, Polytope &amp; CLI</h3>
               <p class="cell-desc" data-i18n="hl.c6Desc">Opt-in cf_grid_mapping CF-1.8 CRS + WKT2, lazy FieldList/open_fieldset, Polytope polygon/4D trajectory (HEALPix/RGG), JumpPlan nearest_points (+ LSM), ByteRangeSource GribJump, Arrow FFI, check_grib/MARS syntax, and 15 CLI subcommands.</p>
@@ -160,7 +167,7 @@
     </section>
 
     <!-- 03 / BENCHMARKS -->
-    <section id="benchmarks" class="section-band" data-anchor-label="BENCHMARKS">
+    <section id="benchmarks" class="section-band" data-anchor-label="BENCHMARKS" data-anchor-label-zh="性能基准" data-reveal-line>
       <div class="rail">
         <div class="rail-ticks" aria-hidden="true">
           <span class="tick tick--left"></span>
@@ -172,16 +179,16 @@
         </div>
 
         <div class="section-body">
-          <div class="section-head">
+          <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="bench.title">38× faster. <span class="accent">Lower RSS.</span></h2>
             <p class="section-lead" data-i18n="bench.lead">Multi-grid GRIB archives (465 MiB to 3.63 GiB) on 26-core Intel Xeon Gold 5320 (Linux x86_64) with zero .idx files.</p>
           </div>
 
-          <figure class="plate-frame">
+          <figure class="plate-frame" data-reveal>
             <img id="bench-plate" src="assets/benchmarks.svg" alt="GRIB benchmarks: gribx vs cfgrib wall-clock time and peak memory" />
           </figure>
 
-          <div class="table-wrap">
+          <div class="table-wrap" data-reveal>
             <table class="data-table">
               <thead>
                 <tr>
@@ -234,7 +241,7 @@
     </section>
 
     <!-- 04 / CODE -->
-    <section id="code" class="section-band" data-anchor-label="CODE">
+    <section id="code" class="section-band" data-anchor-label="CODE" data-anchor-label-zh="代码示例" data-reveal-line>
       <div class="rail">
         <div class="rail-ticks" aria-hidden="true">
           <span class="tick tick--left"></span>
@@ -246,12 +253,12 @@
         </div>
 
         <div class="section-body">
-          <div class="section-head">
+          <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="code.title">Read &amp; write <span class="accent">in Python.</span></h2>
             <p class="section-lead" data-i18n="code.lead">Drop-in xarray reading, multi-grid hypercube splitting, and native GRIB2 encoding.</p>
           </div>
 
-          <div class="code-shell">
+          <div class="code-shell" data-reveal>
             <div class="code-tabs-bar">
               <div class="code-tabs" role="tablist" aria-label="Code examples">
                 <button type="button" class="code-tab hud-label is-active" role="tab" aria-selected="true" data-tab="read" data-i18n="tab.read">xarray Read</button>
@@ -270,7 +277,7 @@
     </section>
 
     <!-- 05 / FORMATS -->
-    <section id="formats" class="section-band" data-anchor-label="FORMATS">
+    <section id="formats" class="section-band" data-anchor-label="FORMATS" data-anchor-label-zh="格式支持" data-reveal-line>
       <div class="rail">
         <div class="rail-ticks" aria-hidden="true">
           <span class="tick tick--left"></span>
@@ -282,13 +289,13 @@
         </div>
 
         <div class="section-body">
-          <div class="section-head">
+          <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="fmt.title">Templates &amp; <span class="accent">projections.</span></h2>
             <p class="section-lead" data-i18n="fmt.lead">Pure-Rust codecs for standard WMO grids, spectral harmonics, and compressed data sections.</p>
           </div>
 
           <div class="split-grid">
-            <div class="split-panel">
+            <div class="split-panel" data-reveal>
               <h3 class="split-panel__head hud-label" data-i18n="fmt.packHead">PACKING TEMPLATES</h3>
               <div class="spec-list">
                 <div class="spec-row">
@@ -322,7 +329,7 @@
               </div>
             </div>
 
-            <div class="split-panel">
+            <div class="split-panel" data-reveal>
               <h3 class="split-panel__head hud-label" data-i18n="fmt.gridHead">GRID PROJECTIONS</h3>
               <div class="spec-list">
                 <div class="spec-row">
@@ -352,12 +359,23 @@
               </div>
             </div>
           </div>
+
+          <div class="atlas-banner" data-reveal>
+            <div>
+              <span class="hud-label" data-i18n="atlas.eyebrow">INTERACTIVE ARCHITECTURE &amp; FEATURE ATLAS</span>
+              <h3 class="cell-title" style="margin: 6px 0 4px;" data-i18n="atlas.title">Explore all 4 Rust crates, WMO templates, GribJump, GribWriter &amp; 15 CLI commands</h3>
+              <p class="cell-desc" data-i18n="atlas.desc">Inspect crate dependencies, GRIB1/GRIB2 codecs, GribCatalog, resource planner budgets, and Polytope/Arrow bridges on a zoomable blueprint canvas.</p>
+            </div>
+            <div style="display: flex; flex-wrap: wrap; gap: 10px; flex-shrink: 0;">
+              <a href="atlas.html" class="invert-block invert-block--primary hud-label" data-i18n="atlas.btn">OPEN ARCHITECTURE ATLAS ↗</a>
+            </div>
+          </div>
         </div>
       </div>
     </section>
 
     <!-- 06 / GET GRIBX -->
-    <section id="get-it" class="section-band" data-anchor-label="GET IT">
+    <section id="get-it" class="section-band" data-anchor-label="GET IT" data-anchor-label-zh="快速安装" data-reveal-line>
       <div class="rail">
         <div class="rail-ticks" aria-hidden="true">
           <span class="tick tick--left"></span>
@@ -369,13 +387,13 @@
         </div>
 
         <div class="section-body">
-          <div class="section-head">
+          <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="get.title">Install <span class="accent">in seconds.</span></h2>
             <p class="section-lead" data-i18n="get.lead">Prebuilt wheels for macOS, Linux, and Windows. Only numpy and xarray required.</p>
           </div>
 
           <div class="split-grid">
-            <div class="split-panel">
+            <div class="split-panel" data-reveal>
               <h3 class="split-panel__head hud-label" data-i18n="get.pkgHead">PYTHON PACKAGE</h3>
               <div class="install-box">
                 <code id="install-cmd" class="install-cmd">pip install gribx</code>
@@ -386,13 +404,14 @@
               </p>
             </div>
 
-            <div class="split-panel">
+            <div class="split-panel" data-reveal>
               <h3 class="split-panel__head hud-label" data-i18n="get.resHead">RESOURCES</h3>
               <p class="cell-desc" data-i18n="get.resDesc">
                 Explore API references, guides, and release wheels on Read the Docs and GitHub.
               </p>
               <div class="get-links">
-                <a href="https://gribx.readthedocs.io/en/latest/" class="invert-block invert-block--primary hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.docsBtn">READ THE DOCS ↗</a>
+                <a href="atlas.html" class="invert-block invert-block--primary hud-label" data-i18n="get.atlasBtn">ARCHITECTURE ATLAS ↗</a>
+                <a href="https://gribx.readthedocs.io/en/latest/" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.docsBtn">READ THE DOCS ↗</a>
                 <a href="https://github.com/skyborn-org/gribx" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.repoBtn">GITHUB REPO ↗</a>
                 <a href="https://github.com/skyborn-org/gribx/blob/main/LICENSE" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">APACHE-2.0 ↗</a>
               </div>
@@ -413,6 +432,7 @@
       <div class="footer-inner">
         <span class="hud-label" data-i18n="foot.copy">GRIBX · APACHE-2.0 · SKYBORN-ORG</span>
         <div class="footer-links hud-label">
+          <a href="atlas.html" data-i18n="foot.atlas">ATLAS</a>
           <a href="https://gribx.readthedocs.io/en/latest/" target="_blank" rel="noopener noreferrer" data-i18n="foot.docs">DOCS</a>
           <a href="https://github.com/skyborn-org/gribx" target="_blank" rel="noopener noreferrer">GITHUB</a>
           <a href="https://github.com/skyborn-org/gribx/issues" target="_blank" rel="noopener noreferrer" data-i18n="foot.issues">ISSUES</a>
@@ -422,6 +442,7 @@
   </footer>
 
   <!-- Interactive Right-Hand Vertical Scroll Ruler (Desktop >= 1024px) -->
+  <div class="ruler-frost" aria-hidden="true"></div>
   <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
   <div
     id="scroll-ruler"
