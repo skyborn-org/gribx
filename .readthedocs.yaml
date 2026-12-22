@@ -10,4 +10,8 @@ build:
     - mkdir -p "$READTHEDOCS_OUTPUT/html"
     - cp -r docs/. "$READTHEDOCS_OUTPUT/html/"
     - test -f "$READTHEDOCS_OUTPUT/html/index.html"
+    - test -f "$READTHEDOCS_OUTPUT/html/atlas.html"
     - test -f "$READTHEDOCS_OUTPUT/html/assets/gribx-logo.svg"
+    - test -f "$READTHEDOCS_OUTPUT/html/assets/gribx-wordmark.svg"
+    - test -f "$READTHEDOCS_OUTPUT/html/assets/gribx-promo.mp4"
+    - test -f "$READTHEDOCS_OUTPUT/html/assets/gribx-promo-poster.jpg"
