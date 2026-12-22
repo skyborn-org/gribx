@@ -1186,6 +1186,7 @@ class GribCatalog:
         self._is_memory = raw_path == ":memory:"
         self.db_path = ":memory:" if self._is_memory else os.path.abspath(raw_path)
         self.readonly = bool(readonly)
+        self._grid_bbox_cache: dict[str, tuple[float, float, float, float] | None] = {}
 
         if self.readonly:
             if self._is_memory:
@@ -1817,6 +1818,519 @@ class GribCatalog:
             apply_alternative_row_scan=apply_alternative_row_scan,
         )
 
+    def _resolve_rows_bbox(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        prefer_local: bool = False,
+        definitions_path: Sequence[str] | None = None,
+    ) -> tuple[float, float, float, float] | None:
+        """Resolve merged spatial ``(west, south, east, north)`` across unique ``md5GridSection``."""
+        if not rows:
+            return None
+
+        rep_by_md5: dict[str, list[Mapping[str, Any]]] = {}
+        for row in rows:
+            md5 = str(row.get("md5GridSection") or f"{row.get('gridType')}:{row.get('numberOfPoints')}")
+            rep_by_md5.setdefault(md5, []).append(row)
+
+        bboxes: list[tuple[float, float, float, float]] = []
+        to_probe: list[tuple[str, Mapping[str, Any]]] = []
+        for md5, group in rep_by_md5.items():
+            if md5 in self._grid_bbox_cache:
+                cached = self._grid_bbox_cache[md5]
+                if cached is not None:
+                    bboxes.append(cached)
+                continue
+            chosen = next((r for r in group if os.path.isfile(str(r["file_path"]))), None)
+            if chosen is not None:
+                to_probe.append((md5, chosen))
+
+        if to_probe:
+            from . import _gribx_rs
+            from ._defs import defs_list_or_none
+
+            defs_list = defs_list_or_none(definitions_path)
+            for md5, row in to_probe:
+                bbox_val: tuple[float, float, float, float] | None = None
+                try:
+                    fp = os.fspath(row["file_path"])
+                    req = [(fp, [(int(row["msgOffset"]), int(row["msgLen"]), int(row.get("subIndex", 0)))])]
+                    opened = _gribx_rs.open_catalog_sources(
+                        req,
+                        prefer_local=prefer_local,
+                        definitions_path=defs_list,
+                        skip_corrupted=True,
+                    )
+                    if opened:
+                        idx, _ = opened[0]
+                        if len(idx) > 0:
+                            spec = idx.grid_spec(0)
+                            bbox_val = _stac_grid_bounds_from_spec(
+                                spec,
+                                coords_getter=lambda _idx=idx: _idx.grid_coordinates(0),
+                            )
+                except Exception:
+                    bbox_val = None
+                self._grid_bbox_cache[md5] = bbox_val
+                if bbox_val is not None:
+                    bboxes.append(bbox_val)
+
+        return _stac_merge_bboxes(bboxes)
+
+    @staticmethod
+    def _collect_stac_metadata(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        """Aggregate temporal, forecast, parameter, and file asset metadata from catalog rows."""
+        ref_times: set[str] = set()
+        valid_times: set[str] = set()
+        horizons: set[str] = set()
+        short_names: set[str] = set()
+        param_ids: set[int] = set()
+        levtypes: set[str] = set()
+        levels: set[float | int] = set()
+        grid_types: set[str] = set()
+        centres: set[str] = set()
+        editions: set[int] = set()
+        file_editions: dict[str, set[int]] = {}
+        file_msg_counts: dict[str, int] = {}
+
+        for row in rows:
+            sn = row.get("shortName")
+            if sn:
+                short_names.add(str(sn))
+            pid = row.get("paramId")
+            if pid is not None:
+                param_ids.add(int(pid))
+            tol = row.get("typeOfLevel")
+            if tol:
+                levtypes.add(str(tol))
+            lvl = row.get("level")
+            if lvl is not None:
+                levels.add(lvl)
+            gt = row.get("gridType")
+            if gt:
+                grid_types.add(str(gt))
+            ct = row.get("centre")
+            if ct:
+                centres.add(str(ct))
+            ed = row.get("edition")
+            if ed is not None:
+                ed_i = int(ed)
+                editions.add(ed_i)
+                fp = str(row["file_path"])
+                file_editions.setdefault(fp, set()).add(ed_i)
+            fp = str(row["file_path"])
+            file_msg_counts[fp] = file_msg_counts.get(fp, 0) + 1
+
+            ref_iso = _stac_format_iso_utc(int(row.get("dataDate") or 0), int(row.get("dataTime") or 0))
+            if ref_iso is not None:
+                ref_times.add(ref_iso)
+            val_iso = _stac_format_iso_utc(
+                int(row.get("validityDate") or 0), int(row.get("validityTime") or 0)
+            )
+            if val_iso is not None:
+                valid_times.add(val_iso)
+            elif ref_iso is not None:
+                valid_times.add(ref_iso)
+
+            horizon = _stac_format_horizon(row.get("step"), row.get("stepUnits"))
+            if horizon is not None:
+                horizons.add(horizon)
+
+        sorted_refs = sorted(ref_times)
+        sorted_valids = sorted(valid_times)
+        sorted_horizons = sorted(horizons)
+        return {
+            "ref_times": sorted_refs,
+            "valid_times": sorted_valids,
+            "horizons": sorted_horizons,
+            "short_names": sorted(short_names),
+            "param_ids": sorted(param_ids),
+            "levtypes": sorted(levtypes),
+            "levels": sorted(levels),
+            "grid_types": sorted(grid_types),
+            "centres": sorted(centres),
+            "editions": editions,
+            "file_editions": file_editions,
+            "file_msg_counts": file_msg_counts,
+        }
+
+    def _rows_to_stac_item(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        item_id: str,
+        collection_id: str | None = None,
+        asset_href: str | None = None,
+        asset_key: str = "data",
+        bbox: tuple[float, float, float, float] | Sequence[float] | None = None,
+        include_spatial: bool = True,
+        properties: Mapping[str, Any] | None = None,
+        prefer_local: bool = False,
+        definitions_path: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        meta = self._collect_stac_metadata(rows)
+        resolved_bbox: tuple[float, float, float, float] | None = None
+        if bbox is not None:
+            if len(bbox) != 4:
+                raise ValueError(f"bbox must have 4 elements [west, south, east, north], got {bbox!r}")
+            resolved_bbox = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+        elif include_spatial and rows:
+            resolved_bbox = self._resolve_rows_bbox(
+                rows,
+                prefer_local=prefer_local,
+                definitions_path=definitions_path,
+            )
+
+        valids = meta["valid_times"]
+        refs = meta["ref_times"]
+        horizons = meta["horizons"]
+
+        item_props: dict[str, Any] = {}
+        if len(valids) == 1:
+            item_props["datetime"] = valids[0]
+        elif len(valids) > 1:
+            item_props["datetime"] = None
+            item_props["start_datetime"] = valids[0]
+            item_props["end_datetime"] = valids[-1]
+        else:
+            item_props["datetime"] = None
+
+        extensions: list[str] = []
+        if refs or horizons:
+            extensions.append("https://stac-extensions.github.io/forecast/v0.2.0/schema.json")
+            if refs:
+                item_props["forecast:reference_time"] = refs[0]
+                if len(refs) > 1:
+                    item_props["grib:reference_times"] = refs
+            if len(horizons) == 1:
+                item_props["forecast:horizon"] = horizons[0]
+            elif horizons:
+                item_props["forecast:horizon"] = horizons[0]
+                item_props["grib:horizons"] = horizons
+
+        item_props["grib:message_count"] = len(rows)
+        if meta["short_names"]:
+            item_props["grib:shortName"] = meta["short_names"]
+        if meta["param_ids"]:
+            item_props["grib:paramId"] = meta["param_ids"]
+        if meta["levtypes"]:
+            item_props["grib:typeOfLevel"] = meta["levtypes"]
+        if meta["levels"]:
+            item_props["grib:level"] = meta["levels"]
+        if meta["grid_types"]:
+            item_props["grib:gridType"] = meta["grid_types"]
+        if meta["centres"]:
+            item_props["grib:centre"] = meta["centres"]
+        if properties:
+            item_props.update(properties)
+
+        assets: dict[str, dict[str, Any]] = {}
+        file_counts = meta["file_msg_counts"]
+        file_eds = meta["file_editions"]
+        if asset_href is not None:
+            assets[asset_key] = {
+                "href": str(asset_href),
+                "type": _stac_media_type(meta["editions"]),
+                "roles": ["data"],
+                "grib:message_count": len(rows),
+            }
+        elif len(file_counts) == 1:
+            fp = next(iter(file_counts))
+            assets[asset_key] = {
+                "href": Path(fp).resolve().as_uri() if os.path.isabs(fp) else fp,
+                "type": _stac_media_type(file_eds.get(fp, meta["editions"])),
+                "title": os.path.basename(fp),
+                "roles": ["data"],
+                "grib:message_count": file_counts[fp],
+            }
+        else:
+            for idx, (fp, cnt) in enumerate(sorted(file_counts.items())):
+                stem = _stac_sanitize_id(os.path.basename(fp))
+                key = stem if stem not in assets else f"{stem}_{idx}"
+                assets[key] = {
+                    "href": Path(fp).resolve().as_uri() if os.path.isabs(fp) else fp,
+                    "type": _stac_media_type(file_eds.get(fp, meta["editions"])),
+                    "title": os.path.basename(fp),
+                    "roles": ["data"],
+                    "grib:message_count": cnt,
+                }
+
+        item: dict[str, Any] = {
+            "stac_version": "1.0.0",
+            "stac_extensions": extensions,
+            "type": "Feature",
+            "id": str(item_id),
+            "geometry": _stac_bbox_to_geometry(resolved_bbox) if resolved_bbox is not None else None,
+            "properties": item_props,
+            "links": [],
+            "assets": assets,
+        }
+        if resolved_bbox is not None:
+            item["bbox"] = list(resolved_bbox)
+        if collection_id is not None:
+            item["collection"] = str(collection_id)
+        return item
+
+    def to_stac_item(
+        self,
+        where: Any = None,
+        *,
+        filter_by_keys: Mapping[str, Any] | None = None,
+        order_by: str | Sequence[str | tuple[str, str]] | None = None,
+        limit: int | None = None,
+        item_id: str | None = None,
+        collection_id: str | None = None,
+        asset_href: str | None = None,
+        asset_key: str = "data",
+        bbox: tuple[float, float, float, float] | Sequence[float] | None = None,
+        include_spatial: bool = True,
+        properties: Mapping[str, Any] | None = None,
+        prefer_local: bool = False,
+        definitions_path: Sequence[str] | None = None,
+        **filters: Any,
+    ) -> dict[str, Any]:
+        """Project matching catalog rows into a STAC v1.0 Item JSON dictionary."""
+        rows = self.query_rows(
+            where=where,
+            filter_by_keys=filter_by_keys,
+            order_by=order_by,
+            limit=limit,
+            **filters,
+        )
+        if item_id is None:
+            if len({r["file_path"] for r in rows}) == 1 and rows:
+                resolved_id = _stac_sanitize_id(Path(rows[0]["file_path"]).stem)
+            elif not self._is_memory:
+                resolved_id = _stac_sanitize_id(f"{Path(self.db_path).stem}-item")
+            else:
+                resolved_id = "gribx-item"
+        else:
+            resolved_id = str(item_id)
+        return self._rows_to_stac_item(
+            rows,
+            item_id=resolved_id,
+            collection_id=collection_id,
+            asset_href=asset_href,
+            asset_key=asset_key,
+            bbox=bbox,
+            include_spatial=include_spatial,
+            properties=properties,
+            prefer_local=prefer_local,
+            definitions_path=definitions_path,
+        )
+
+    def to_stac_items(
+        self,
+        where: Any = None,
+        *,
+        filter_by_keys: Mapping[str, Any] | None = None,
+        order_by: str | Sequence[str | tuple[str, str]] | None = None,
+        limit: int | None = None,
+        group_by: str = "file",
+        collection_id: str | None = None,
+        include_spatial: bool = True,
+        prefer_local: bool = False,
+        definitions_path: Sequence[str] | None = None,
+        **filters: Any,
+    ) -> list[dict[str, Any]]:
+        """Project matching catalog rows into a list of STAC v1.0 Item dicts grouped by ``group_by``."""
+        if group_by not in ("file", "reference_time", "message"):
+            raise ValueError(f"unsupported group_by {group_by!r}; expected 'file', 'reference_time', or 'message'")
+        rows = self.query_rows(
+            where=where,
+            filter_by_keys=filter_by_keys,
+            order_by=order_by,
+            limit=limit,
+            **filters,
+        )
+        if not rows:
+            return []
+        grouped: dict[str, list[Mapping[str, Any]]] = {}
+        for idx, row in enumerate(rows):
+            if group_by == "file":
+                key = str(row["file_path"])
+            elif group_by == "reference_time":
+                key = f"{row['dataDate']:08d}_{row['dataTime']:04d}"
+            else:
+                key = f"{Path(row['file_path']).stem}_{row['msg_index']}_{row['subIndex']}_{idx}"
+            grouped.setdefault(key, []).append(row)
+
+        items: list[dict[str, Any]] = []
+        used_ids: set[str] = set()
+        for key, grp_rows in grouped.items():
+            base_id = _stac_sanitize_id(Path(key).stem if group_by == "file" else key)
+            cand = base_id
+            suffix = 1
+            while cand in used_ids:
+                cand = f"{base_id}-{suffix}"
+                suffix += 1
+            used_ids.add(cand)
+            items.append(
+                self._rows_to_stac_item(
+                    grp_rows,
+                    item_id=cand,
+                    collection_id=collection_id,
+                    include_spatial=include_spatial,
+                    prefer_local=prefer_local,
+                    definitions_path=definitions_path,
+                )
+            )
+        return items
+
+    def to_stac_collection(
+        self,
+        where: Any = None,
+        *,
+        filter_by_keys: Mapping[str, Any] | None = None,
+        order_by: str | Sequence[str | tuple[str, str]] | None = None,
+        limit: int | None = None,
+        collection_id: str | None = None,
+        title: str | None = None,
+        description: str | None = None,
+        license: str = "other",
+        bbox: tuple[float, float, float, float] | Sequence[float] | None = None,
+        include_spatial: bool = True,
+        split_antimeridian: bool = False,
+        include_items: bool = False,
+        prefer_local: bool = False,
+        definitions_path: Sequence[str] | None = None,
+        **filters: Any,
+    ) -> dict[str, Any]:
+        """Project indexed catalog spatial/temporal bounds and metadata into STAC v1.0 Collection JSON."""
+        rows = self.query_rows(
+            where=where,
+            filter_by_keys=filter_by_keys,
+            order_by=order_by,
+            limit=limit,
+            **filters,
+        )
+        col_id = (
+            str(collection_id)
+            if collection_id is not None
+            else (
+                _stac_sanitize_id(Path(self.db_path).stem)
+                if not self._is_memory
+                else "gribx-catalog"
+            )
+        )
+        meta = self._collect_stac_metadata(rows)
+
+        resolved_bbox: tuple[float, float, float, float] | None = None
+        if bbox is not None:
+            if len(bbox) != 4:
+                raise ValueError(f"bbox must have 4 elements [west, south, east, north], got {bbox!r}")
+            resolved_bbox = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+        elif include_spatial and rows:
+            resolved_bbox = self._resolve_rows_bbox(
+                rows,
+                prefer_local=prefer_local,
+                definitions_path=definitions_path,
+            )
+
+        spatial_bboxes = (
+            _stac_split_bbox(resolved_bbox, split_antimeridian=split_antimeridian)
+            if resolved_bbox is not None
+            else [[-180.0, -90.0, 180.0, 90.0]]
+        )
+
+        valids = meta["valid_times"]
+        temporal_interval: list[str | None] = (
+            [valids[0], valids[-1]] if valids else [None, None]
+        )
+
+        extensions: list[str] = []
+        if meta["ref_times"] or meta["horizons"]:
+            extensions.append("https://stac-extensions.github.io/forecast/v0.2.0/schema.json")
+
+        summaries: dict[str, Any] = {
+            "grib:message_count": len(rows),
+            "grib:file_count": len(meta["file_msg_counts"]),
+        }
+        if meta["short_names"]:
+            summaries["grib:shortName"] = meta["short_names"]
+        if meta["param_ids"]:
+            summaries["grib:paramId"] = meta["param_ids"]
+        if meta["levtypes"]:
+            summaries["grib:typeOfLevel"] = meta["levtypes"]
+        if meta["levels"]:
+            summaries["grib:level"] = meta["levels"]
+        if meta["grid_types"]:
+            summaries["grib:gridType"] = meta["grid_types"]
+        if meta["centres"]:
+            summaries["grib:centre"] = meta["centres"]
+        if meta["ref_times"]:
+            summaries["forecast:reference_time"] = meta["ref_times"]
+        if meta["horizons"]:
+            summaries["forecast:horizon"] = meta["horizons"]
+        if not rows or resolved_bbox is None:
+            summaries["grib:spatial_extent_inferred"] = False
+        else:
+            summaries["grib:spatial_extent_inferred"] = True
+
+        file_sizes = {f["file_path"]: f["file_size"] for f in self.files()}
+        assets: dict[str, dict[str, Any]] = {}
+        for idx, (fp, cnt) in enumerate(sorted(meta["file_msg_counts"].items())):
+            stem = _stac_sanitize_id(os.path.basename(fp))
+            key = stem if stem not in assets else f"{stem}_{idx}"
+            asset_obj: dict[str, Any] = {
+                "href": Path(fp).resolve().as_uri() if os.path.isabs(fp) else fp,
+                "type": _stac_media_type(meta["file_editions"].get(fp, meta["editions"])),
+                "title": os.path.basename(fp),
+                "roles": ["data"],
+                "grib:message_count": cnt,
+            }
+            if fp in file_sizes:
+                asset_obj["file:size"] = int(file_sizes[fp])
+            assets[key] = asset_obj
+
+        links: list[dict[str, Any]] = []
+        if include_items and rows:
+            for item in self._build_collection_items_links(rows, col_id):
+                links.append(item)
+
+        collection: dict[str, Any] = {
+            "stac_version": "1.0.0",
+            "stac_extensions": extensions,
+            "type": "Collection",
+            "id": col_id,
+            "title": title or f"GRIB Catalog ({col_id})",
+            "description": description
+            or f"STAC v1.0 collection exported from gribx GribCatalog ({len(rows)} messages across {len(meta['file_msg_counts'])} files).",
+            "license": str(license),
+            "extent": {
+                "spatial": {"bbox": spatial_bboxes},
+                "temporal": {"interval": [temporal_interval]},
+            },
+            "summaries": summaries,
+            "links": links,
+            "assets": assets,
+        }
+        return collection
+
+    @staticmethod
+    def _build_collection_items_links(
+        rows: Sequence[Mapping[str, Any]],
+        collection_id: str,
+    ) -> list[dict[str, Any]]:
+        links: list[dict[str, Any]] = []
+        seen_files: set[str] = set()
+        for row in rows:
+            fp = str(row["file_path"])
+            if fp in seen_files:
+                continue
+            seen_files.add(fp)
+            href = Path(fp).resolve().as_uri() if os.path.isabs(fp) else fp
+            links.append(
+                {
+                    "rel": "item",
+                    "href": href,
+                    "type": "application/geo+json",
+                    "title": f"{collection_id}/{Path(fp).stem}",
+                }
+            )
+        return links
+
     def __len__(self) -> int:
         row = self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()
         return int(row[0]) if row is not None else 0
@@ -1827,6 +2341,258 @@ class GribCatalog:
             f"GribCatalog(db_path={self.db_path!r}, files={st['total_files']}, "
             f"messages={st['total_messages']})"
         )
+
+
+def _stac_clean_zero(val: float) -> float:
+    return 0.0 if val == 0.0 else float(val)
+
+
+def _stac_wrap_lon_180(lon: float) -> float:
+    """Wrap longitude in degrees into [-180, 180], preserving +180 for positive inputs."""
+    wrapped = ((float(lon) + 180.0) % 360.0) - 180.0
+    if wrapped == -180.0 and lon > 0.0:
+        return 180.0
+    return _stac_clean_zero(wrapped)
+
+
+def _stac_format_iso_utc(date_int: int, time_int: int) -> str | None:
+    """Format GRIB YYYYMMDD date and HHMM time integers into RFC 3339 UTC timestamp."""
+    if date_int <= 0:
+        return None
+    year = int(date_int) // 10000
+    month = (int(date_int) // 100) % 100
+    day = int(date_int) % 100
+    hour = int(time_int) // 100
+    minute = int(time_int) % 100
+    try:
+        dt = datetime.datetime(year, month, day, hour, minute, tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _stac_format_horizon(step_num: Any, step_units: Any) -> str | None:
+    """Convert numeric GRIB forecast step and stepUnits to an ISO 8601 duration string."""
+    if step_num is None:
+        return None
+    try:
+        val = float(step_num)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    unit = int(step_units) if step_units is not None else 1
+    unit_seconds = {
+        0: 60.0,
+        1: 3600.0,
+        2: 86400.0,
+        10: 10800.0,
+        11: 21600.0,
+        12: 43200.0,
+        13: 1.0,
+    }.get(unit)
+    if unit_seconds is None:
+        return None
+    total_sec = int(round(val * unit_seconds))
+    sign = "-" if total_sec < 0 else ""
+    rem = abs(total_sec)
+    days, rem = divmod(rem, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, seconds = divmod(rem, 60)
+    time_parts: list[str] = []
+    if hours:
+        time_parts.append(f"{hours}H")
+    if minutes:
+        time_parts.append(f"{minutes}M")
+    if seconds or (not days and not time_parts):
+        time_parts.append(f"{seconds}S")
+    date_part = f"{days}D" if days else ""
+    time_part = ("T" + "".join(time_parts)) if time_parts else ""
+    return f"{sign}P{date_part}{time_part}"
+
+
+def _stac_lon_bounds_from_points(
+    lons: Sequence[float],
+    *,
+    expected_global: bool = False,
+    step_hint: float | None = None,
+) -> tuple[float, float]:
+    """Compute minimal covering longitude arc ``(west, east)`` in ``[-180, 180]``.
+
+    Handles ``[0, 360]`` vs ``[-180, 180]``, prime-meridian crossing (e.g. ``[350, 10]``
+    -> ``(-10, 10)``), antimeridian crossing (e.g. ``[170, 190]`` -> ``(170, -170)``),
+    and true global grids (``(-180, 180)``) without naive min/max collapse.
+    """
+    if expected_global:
+        return (-180.0, 180.0)
+    if not lons:
+        return (-180.0, 180.0)
+
+    # Deduplicate on [0, 360) with micro-degree rounding to avoid floating-point seam jitter.
+    norm = sorted({round(float(x) % 360.0, 9) % 360.0 for x in lons})
+    if len(norm) == 1:
+        pt = _stac_wrap_lon_180(norm[0])
+        return (pt, pt)
+
+    gaps = [norm[i + 1] - norm[i] for i in range(len(norm) - 1)]
+    gaps.append((norm[0] + 360.0) - norm[-1])
+    max_idx = max(range(len(gaps)), key=gaps.__getitem__)
+    max_gap = gaps[max_idx]
+
+    if step_hint is not None and step_hint > 0.0:
+        if max_gap <= abs(step_hint) * 1.5 + 1e-6 and (360.0 - max_gap) >= 360.0 - abs(step_hint) * 2.0:
+            return (-180.0, 180.0)
+    elif len(norm) >= 24 and max_gap <= 15.0 + 1e-6 and (360.0 - max_gap) >= 340.0:
+        return (-180.0, 180.0)
+
+    arc_start = norm[(max_idx + 1) % len(norm)]
+    arc_end = norm[max_idx]
+    west = _stac_wrap_lon_180(arc_start)
+    east = _stac_wrap_lon_180(arc_end)
+    if west == 180.0 and east != 180.0:
+        west = -180.0
+    if east == -180.0 and west != -180.0:
+        east = 180.0
+    return (west, east)
+
+
+def _stac_grid_bounds_from_spec(
+    spec: Mapping[str, Any],
+    coords_getter: Any = None,
+) -> tuple[float, float, float, float] | None:
+    """Extract ``(west, south, east, north)`` in ``[-180, 180] x [-90, 90]`` from ``grid_spec``."""
+    family = str(spec.get("family") or spec.get("grid_type") or "")
+    if family in ("regular_ll", "regular_gg"):
+        lat_first = spec.get("lat_first")
+        lat_last = spec.get("lat_last")
+        lon_first = spec.get("lon_first")
+        lon_last = spec.get("lon_last")
+        if lat_first is None or lat_last is None or lon_first is None or lon_last is None:
+            return None
+        south = max(-90.0, min(float(lat_first), float(lat_last)))
+        north = min(90.0, max(float(lat_first), float(lat_last)))
+        ni = spec.get("ni")
+        di = spec.get("di")
+        scanning = spec.get("scanning") or {}
+        i_neg = bool(scanning.get("i_scans_negatively", False))
+        if ni is not None and di is not None and int(ni) > 1 and float(di) > 0.0:
+            ni_i = int(ni)
+            di_f = abs(float(di))
+            is_global = abs(ni_i * di_f - 360.0) <= max(1e-4, di_f * 1e-3)
+            if is_global:
+                return (-180.0, south, 180.0, north)
+            step = -di_f if i_neg else di_f
+            # Include endpoints and midpoint/sample points to disambiguate arc direction cleanly.
+            sample_count = min(ni_i, 720)
+            if sample_count == ni_i:
+                lons = [float(lon_first) + k * step for k in range(ni_i)]
+            else:
+                lons = [float(lon_first) + round(k * (ni_i - 1) / (sample_count - 1)) * step for k in range(sample_count)]
+            west, east = _stac_lon_bounds_from_points(lons, expected_global=False, step_hint=di_f)
+            return (west, south, east, north)
+        west, east = _stac_lon_bounds_from_points([float(lon_first), float(lon_last)])
+        return (west, south, east, north)
+
+    if family in ("reduced_gg", "healpix", "spherical_harmonics"):
+        lat_first = spec.get("lat_first")
+        lat_last = spec.get("lat_last")
+        south = max(-90.0, min(float(lat_first), float(lat_last))) if (lat_first is not None and lat_last is not None) else -90.0
+        north = min(90.0, max(float(lat_first), float(lat_last))) if (lat_first is not None and lat_last is not None) else 90.0
+        return (-180.0, south, 180.0, north)
+
+    if coords_getter is not None:
+        try:
+            gcoords = coords_getter()
+            raw_lats = gcoords.get("latitudes")
+            raw_lons = gcoords.get("longitudes")
+            if raw_lats is not None and raw_lons is not None:
+                lats_flat = [float(v) for v in (raw_lats.ravel().tolist() if hasattr(raw_lats, "ravel") else raw_lats)]
+                lons_flat = [float(v) for v in (raw_lons.ravel().tolist() if hasattr(raw_lons, "ravel") else raw_lons)]
+                if lats_flat and lons_flat:
+                    south = max(-90.0, min(lats_flat))
+                    north = min(90.0, max(lats_flat))
+                    west, east = _stac_lon_bounds_from_points(lons_flat)
+                    return (west, south, east, north)
+        except Exception:
+            pass
+
+    lat_first = spec.get("lat_first")
+    lat_last = spec.get("lat_last")
+    lon_first = spec.get("lon_first")
+    lon_last = spec.get("lon_last")
+    if lat_first is not None and lat_last is not None and lon_first is not None and lon_last is not None:
+        south = max(-90.0, min(float(lat_first), float(lat_last)))
+        north = min(90.0, max(float(lat_first), float(lat_last)))
+        west, east = _stac_lon_bounds_from_points([float(lon_first), float(lon_last)])
+        return (west, south, east, north)
+    return None
+
+
+def _stac_merge_bboxes(
+    bboxes: Sequence[tuple[float, float, float, float]],
+) -> tuple[float, float, float, float] | None:
+    """Merge multiple ``(west, south, east, north)`` boxes preserving antimeridian arcs."""
+    if not bboxes:
+        return None
+    if len(bboxes) == 1:
+        return bboxes[0]
+    south = min(b[1] for b in bboxes)
+    north = max(b[3] for b in bboxes)
+
+    sample_lons: list[float] = []
+    for w, _, e, _ in bboxes:
+        if w <= -180.0 + 1e-9 and e >= 180.0 - 1e-9:
+            return (-180.0, south, 180.0, north)
+        w360 = float(w) % 360.0
+        e360 = float(e) % 360.0
+        span = (e360 - w360) % 360.0
+        if span == 0.0 and abs(e - w) > 1e-9:
+            return (-180.0, south, 180.0, north)
+        steps = max(2, min(16, int(math.ceil(span / 15.0)) + 1)) if span > 0.0 else 1
+        if steps == 1:
+            sample_lons.append(w360)
+        else:
+            for k in range(steps):
+                sample_lons.append((w360 + span * k / (steps - 1)) % 360.0)
+    west, east = _stac_lon_bounds_from_points(sample_lons)
+    return (west, south, east, north)
+
+
+def _stac_bbox_to_geometry(bbox: tuple[float, float, float, float]) -> dict[str, Any]:
+    """Convert ``(west, south, east, north)`` into RFC 7946 GeoJSON Polygon or split MultiPolygon."""
+    w, s, e, n = bbox
+    if w > e:
+        poly_east = [[[w, s], [180.0, s], [180.0, n], [w, n], [w, s]]]
+        poly_west = [[[-180.0, s], [e, s], [e, n], [-180.0, n], [-180.0, s]]]
+        return {"type": "MultiPolygon", "coordinates": [poly_east, poly_west]}
+    return {
+        "type": "Polygon",
+        "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]],
+    }
+
+
+def _stac_split_bbox(
+    bbox: tuple[float, float, float, float],
+    *,
+    split_antimeridian: bool = False,
+) -> list[list[float]]:
+    w, s, e, n = bbox
+    if split_antimeridian and w > e:
+        return [[w, s, 180.0, n], [-180.0, s, e, n]]
+    return [[w, s, e, n]]
+
+
+def _stac_media_type(editions: set[int]) -> str:
+    if editions == {1}:
+        return "application/wmo-GRIB1"
+    if editions == {2}:
+        return "application/wmo-GRIB2"
+    return "application/x-grib"
+
+
+def _stac_sanitize_id(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw).strip("-")
+    return cleaned or "gribx-item"
 
 
 __all__ = ["GribCatalog"]

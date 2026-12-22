@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import glob
 import http.client
+import importlib
 import inspect
+import itertools
+import json
+import math
 import os
 import random
 import socket
@@ -16,7 +21,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping, MutableMapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from . import _gribx_rs
@@ -4771,8 +4777,1715 @@ async def download_remote_grib_async(
     )
 
 
+def _import_optional_package(
+    module_name: str,
+    *,
+    feature: str,
+    package_name: str | None = None,
+) -> Any:
+    """Lazily import an optional ecosystem package with an actionable ``ImportError``."""
+    pkg = package_name or module_name.split(".", 1)[0]
+    try:
+        mod = importlib.import_module(module_name)
+    except ImportError as exc:
+        raise ImportError(
+            f"Optional dependency {pkg!r} is required for {feature}. "
+            f"Install it with: pip install {pkg}"
+        ) from exc
+    if mod is None:
+        raise ImportError(
+            f"Optional dependency {pkg!r} is required for {feature}. "
+            f"Install it with: pip install {pkg}"
+        )
+    return mod
+
+
+def _normalize_manifest_dtype(dtype: str) -> tuple[str, str, str]:
+    """Return ``(rust_dtype, zarr_v2_dtype, zarr_v3_dtype)`` without silent precision loss."""
+    raw = str(dtype).strip().lower()
+    if raw in ("float64", "f64", "<f8", "f8"):
+        return "float64", "<f8", "float64"
+    if raw in ("float32", "f32", "<f4", "f4"):
+        return "float32", "<f4", "float32"
+    raise ValueError(f"unsupported manifest dtype {dtype!r}; expected 'float64' or 'float32'")
+
+
+def _resolve_local_grib_paths(
+    source: str | os.PathLike[str] | Iterable[str | os.PathLike[str]],
+) -> list[str]:
+    """Expand file paths, globs, or directories into sorted absolute GRIB file paths."""
+    if isinstance(source, (str, os.PathLike)):
+        raw_items = [os.fspath(source)]
+    else:
+        raw_items = [os.fspath(p) for p in source]
+    if not raw_items:
+        raise ValueError("source path list cannot be empty")
+
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        if glob.has_magic(raw):
+            matched = sorted(p for p in glob.glob(raw, recursive=True) if os.path.isfile(p))
+            if not matched:
+                raise FileNotFoundError(f"no GRIB files matched pattern {raw!r}")
+            for p in matched:
+                ap = os.path.abspath(p)
+                if ap not in seen:
+                    seen.add(ap)
+                    found.append(ap)
+        elif os.path.isdir(raw):
+            dir_matches: list[str] = []
+            for root, dirs, files in os.walk(raw):
+                dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                for fname in sorted(files):
+                    if not fname.startswith(".") and fname.lower().endswith(_GRIB_SUFFIXES):
+                        dir_matches.append(os.path.abspath(os.path.join(root, fname)))
+            if not dir_matches:
+                raise FileNotFoundError(f"no GRIB files found in directory {raw!r}")
+            for ap in dir_matches:
+                if ap not in seen:
+                    seen.add(ap)
+                    found.append(ap)
+        elif os.path.isfile(raw):
+            ap = os.path.abspath(raw)
+            if ap not in seen:
+                seen.add(ap)
+                found.append(ap)
+        else:
+            raise FileNotFoundError(f"GRIB source path not found: {raw!r}")
+    return found
+
+
+def _is_remote_uri(text: str) -> bool:
+    low = text.strip().lower()
+    return low.startswith(("http://", "https://", "s3://", "gs://"))
+
+
+def _local_path_from_uri(location: str) -> str | None:
+    if location.startswith("file://"):
+        parsed = urllib.parse.urlsplit(location)
+        return urllib.request.url2pathname(parsed.path)
+    if "://" not in location:
+        return location
+    return None
+
+
+def _encode_inline_array_bytes(values: Any, dtype_code: str) -> tuple[bytes, list[int]]:
+    """Serialize coordinate values to C-order little-endian bytes without importing NumPy unless needed."""
+    import numpy as np
+
+    arr = np.asarray(values, dtype=np.dtype(dtype_code))
+    return arr.tobytes(order="C"), [int(d) for d in arr.shape]
+
+
+def _make_zarr_v3_array_meta(
+    *,
+    shape: Sequence[int],
+    chunks: Sequence[int],
+    data_type: str,
+    fill_value: Any,
+    dimension_names: Sequence[str],
+    attributes: Mapping[str, Any],
+    codecs: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [int(s) for s in shape],
+        "data_type": str(data_type),
+        "chunk_grid": {
+            "name": "regular",
+            "configuration": {"chunk_shape": [int(c) for c in chunks]},
+        },
+        "chunk_key_encoding": {
+            "name": "default",
+            "configuration": {"separator": "/"},
+        },
+        "fill_value": fill_value,
+        "codecs": [dict(c) for c in codecs],
+        "dimension_names": list(dimension_names),
+        "attributes": dict(attributes),
+    }
+
+
+def _make_zarr_v2_array_meta(
+    *,
+    shape: Sequence[int],
+    chunks: Sequence[int],
+    dtype_v2: str,
+    fill_value: Any,
+    filters: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "zarr_format": 2,
+        "shape": [int(s) for s in shape],
+        "chunks": [int(c) for c in chunks],
+        "dtype": str(dtype_v2),
+        "compressor": None,
+        "filters": filters,
+        "fill_value": fill_value,
+        "order": "C",
+    }
+
+
+def _parse_zarr_chunk_key(
+    key: str,
+    known_vars: Mapping[str, Sequence[int]],
+) -> tuple[str, tuple[int, ...]] | None:
+    """Parse either Zarr v2 (``var/0.0.0`` / ``var/0``) or Zarr v3 (``var/c/0/0/0`` / ``var/c``) chunk keys."""
+    if "/" not in key:
+        return None
+    var_name, _, rest = key.partition("/")
+    grid_shape = known_vars.get(var_name)
+    if grid_shape is None or not rest:
+        return None
+    if rest.startswith(".") or rest in ("zarr.json", ".zarray", ".zattrs"):
+        return None
+
+    ndim = len(grid_shape)
+    if rest == "c" and ndim == 0:
+        return var_name, ()
+    if rest.startswith("c/"):
+        parts = rest[2:].split("/")
+        if len(parts) != ndim or not all(p.isdigit() for p in parts):
+            return None
+        coords = tuple(int(p) for p in parts)
+    else:
+        if ndim == 0 and rest == "0":
+            return var_name, ()
+        parts = rest.split(".")
+        if len(parts) != ndim or not all(p.isdigit() for p in parts):
+            return None
+        coords = tuple(int(p) for p in parts)
+
+    if any(c < 0 or c >= bound for c, bound in zip(coords, grid_shape)):
+        return None
+    return var_name, coords
+
+
+def _chunk_dot_key(coords: tuple[int, ...]) -> str:
+    return ".".join(str(c) for c in coords) if coords else "0"
+
+
+def _chunk_v3_key(var_name: str, coords: tuple[int, ...]) -> str:
+    if not coords:
+        return f"{var_name}/c"
+    return f"{var_name}/c/" + "/".join(str(c) for c in coords)
+
+
+def _chunk_v2_key(var_name: str, coords: tuple[int, ...]) -> str:
+    return f"{var_name}/{_chunk_dot_key(coords)}"
+
+
+class GribManifestStore(MutableMapping[str, bytes]):
+    """Zarr v3 ManifestStore & Zarr v2/v3 read-only virtual store backed by GRIB byte ranges.
+
+    Preserves exact ``(path, offset, length)`` references, ``GribJump`` / packing codec
+    descriptors, and explicit missing-chunk tracking without duplicating GRIB2 payloads.
+    """
+
+    def __init__(
+        self,
+        *,
+        arrays: Mapping[str, Mapping[str, Any]],
+        array_v2_meta: Mapping[str, Mapping[str, Any]],
+        array_v2_attrs: Mapping[str, Mapping[str, Any]],
+        manifest: Mapping[str, Mapping[str, Mapping[str, Any]]],
+        missing_chunks: Mapping[str, Sequence[str]],
+        codec_descriptors: Mapping[str, Mapping[str, Any]],
+        inline_chunks: Mapping[str, bytes],
+        virtual_references_json: str,
+        dtype: str = "float64",
+        zarr_format: int = 3,
+        decode_chunks: bool = True,
+        fetcher: Callable[..., Any] | None = None,
+        connect_timeout: float = 10.0,
+        read_timeout: float = 30.0,
+        allow_env_proxy: bool = False,
+        prefer_local: bool = False,
+        definitions_path: list[str] | None = None,
+    ) -> None:
+        self.zarr_format = int(zarr_format)
+        self.version = self.zarr_format
+        self.dtype = str(dtype)
+        self._decode_chunks = bool(decode_chunks)
+        self._fetcher = fetcher
+        self._connect_timeout = float(connect_timeout)
+        self._read_timeout = float(read_timeout)
+        self._allow_env_proxy = bool(allow_env_proxy)
+        self._prefer_local = bool(prefer_local)
+        self._definitions_path = definitions_path
+
+        self.arrays: dict[str, dict[str, Any]] = {k: dict(v) for k, v in arrays.items()}
+        self._array_v2_meta: dict[str, dict[str, Any]] = {k: dict(v) for k, v in array_v2_meta.items()}
+        self._array_v2_attrs: dict[str, dict[str, Any]] = {k: dict(v) for k, v in array_v2_attrs.items()}
+        self.manifest: dict[str, dict[str, dict[str, Any]]] = {
+            var: {ck: dict(ref) for ck, ref in cmap.items()} for var, cmap in manifest.items()
+        }
+        self.missing_chunks: dict[str, tuple[str, ...]] = {
+            var: tuple(keys) for var, keys in missing_chunks.items() if keys
+        }
+        self.codec_descriptors: dict[str, dict[str, Any]] = {
+            var: dict(desc) for var, desc in codec_descriptors.items()
+        }
+        self.virtual_references_json = str(virtual_references_json)
+        self._refs_doc = json.loads(self.virtual_references_json)
+        self.refs: dict[str, Any] = dict(self._refs_doc.get("refs", {}))
+
+        self._data_grid_shapes: dict[str, tuple[int, ...]] = {}
+        self._coord_grid_shapes: dict[str, tuple[int, ...]] = {}
+        for name, meta in self.arrays.items():
+            shape = tuple(int(s) for s in meta["shape"])
+            chunk_shape = tuple(int(c) for c in meta["chunk_grid"]["configuration"]["chunk_shape"])
+            grid = tuple(max(1, math.ceil(s / c)) for s, c in zip(shape, chunk_shape)) if shape else ()
+            if name in self.manifest or name in self.codec_descriptors:
+                self._data_grid_shapes[name] = grid
+            else:
+                self._coord_grid_shapes[name] = grid
+
+        self._meta_bytes: dict[str, bytes] = dict(inline_chunks)
+        root_v3 = {
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {
+                "Conventions": "CF-1.7",
+                "gribx:virtual_manifest": True,
+            },
+        }
+        self._meta_bytes["zarr.json"] = json.dumps(root_v3, separators=(",", ":")).encode("utf-8")
+        self._meta_bytes[".zgroup"] = b'{"zarr_format":2}'
+
+        consolidated: dict[str, Any] = {".zgroup": {"zarr_format": 2}}
+        for name, meta in self.arrays.items():
+            v3_served = dict(meta)
+            if self._decode_chunks and name in self._data_grid_shapes:
+                v3_served["codecs"] = [{"name": "bytes", "configuration": {"endian": "little"}}]
+            self._meta_bytes[f"{name}/zarr.json"] = json.dumps(v3_served, separators=(",", ":")).encode("utf-8")
+            v2_arr = self._array_v2_meta[name]
+            v2_att = self._array_v2_attrs[name]
+            self._meta_bytes[f"{name}/.zarray"] = json.dumps(v2_arr, separators=(",", ":")).encode("utf-8")
+            self._meta_bytes[f"{name}/.zattrs"] = json.dumps(v2_att, separators=(",", ":")).encode("utf-8")
+            consolidated[f"{name}/.zarray"] = v2_arr
+            consolidated[f"{name}/.zattrs"] = v2_att
+        self._meta_bytes[".zmetadata"] = json.dumps(
+            {"zarr_consolidated_format": 1, "metadata": consolidated},
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+        self._all_known_grids: dict[str, tuple[int, ...]] = {
+            **self._data_grid_shapes,
+            **self._coord_grid_shapes,
+        }
+
+    def to_virtual_references_json(self) -> str:
+        """Return the underlying Kerchunk v1 / VirtualiZarr JSON document."""
+        return self.virtual_references_json
+
+    def to_zarr_v3_manifest(self) -> dict[str, Any]:
+        """Return a pure-Python Zarr v3 ManifestStore dictionary with codec descriptors."""
+        return {
+            "zarr_format": 3,
+            "node_type": "group",
+            "arrays": {k: dict(v) for k, v in self.arrays.items()},
+            "manifest": {
+                var: {ck: dict(ref) for ck, ref in cmap.items()}
+                for var, cmap in self.manifest.items()
+            },
+            "missing_chunks": {k: list(v) for k, v in self.missing_chunks.items()},
+            "codec_descriptors": {k: dict(v) for k, v in self.codec_descriptors.items()},
+        }
+
+    def get_chunk_ref(self, var_name: str, chunk_key: str | Sequence[int]) -> dict[str, Any] | None:
+        """Return the virtual byte-range reference dict for ``(var_name, chunk_key)``, or ``None`` if missing."""
+        key = chunk_key if isinstance(chunk_key, str) else _chunk_dot_key(tuple(int(c) for c in chunk_key))
+        return self.manifest.get(var_name, {}).get(key)
+
+    def read_chunk_bytes(self, var_name: str, chunk_key: str | Sequence[int]) -> bytes:
+        """Read exact compressed GRIB message bytes ``[offset : offset + length]`` for a virtual chunk."""
+        ref = self.get_chunk_ref(var_name, chunk_key)
+        if ref is None:
+            raise KeyError(f"missing virtual chunk {var_name}/{chunk_key}")
+        location = str(ref["path"])
+        offset = int(ref["offset"])
+        length = int(ref["length"])
+        if offset < 0 or length <= 0:
+            raise ValueError(f"invalid chunk byte range offset={offset}, length={length} for {var_name}/{chunk_key}")
+
+        local_path = _local_path_from_uri(location)
+        if local_path is not None:
+            with open(local_path, "rb") as fh:
+                fh.seek(offset)
+                raw = fh.read(length)
+            if len(raw) != length:
+                raise EOFError(
+                    f"short read on {local_path!r} at offset={offset}: expected {length} bytes, got {len(raw)}"
+                )
+            return raw
+
+        byte_range = (offset, offset + length - 1)
+        if self._fetcher is not None:
+            raw = _invoke_sync_fetcher_with_retry(
+                self._fetcher,
+                location,
+                byte_range,
+                connect_timeout=self._connect_timeout,
+                read_timeout=self._read_timeout,
+            )
+        else:
+            raw, _ = _fetch_http_sync(
+                location,
+                byte_range,
+                connect_timeout=self._connect_timeout,
+                read_timeout=self._read_timeout,
+                allow_env_proxy=self._allow_env_proxy,
+            )
+        if len(raw) != length:
+            raise EOFError(
+                f"short remote read on {location!r} at range={byte_range}: expected {length} bytes, got {len(raw)}"
+            )
+        return raw
+
+    def decode_chunk(
+        self,
+        var_name: str,
+        chunk_key: str | Sequence[int],
+        *,
+        dtype: str | None = None,
+    ) -> Any:
+        """Decode a single virtual GRIB chunk into a NumPy array (returning NaN-fill for missing chunks)."""
+        import numpy as np
+
+        arr_meta = self.arrays.get(var_name)
+        if arr_meta is None:
+            raise KeyError(f"unknown array {var_name!r} in manifest store")
+        chunk_shape = tuple(int(c) for c in arr_meta["chunk_grid"]["configuration"]["chunk_shape"])
+        rust_dt, v2_dt, _ = _normalize_manifest_dtype(dtype or str(arr_meta.get("data_type") or self.dtype))
+        np_dt = np.dtype(v2_dt)
+
+        ref = self.get_chunk_ref(var_name, chunk_key)
+        if ref is None:
+            dot = chunk_key if isinstance(chunk_key, str) else _chunk_dot_key(tuple(int(c) for c in chunk_key))
+            if dot in self.missing_chunks.get(var_name, ()):
+                return np.full(chunk_shape, np.nan, dtype=np_dt)
+            raise KeyError(f"unknown chunk {var_name}/{dot}")
+
+        raw = self.read_chunk_bytes(var_name, chunk_key)
+        if len(raw) < 12 or raw[:4] != b"GRIB":
+            raise ValueError(f"virtual chunk {var_name}/{chunk_key} does not start with 'GRIB' magic bytes")
+
+        sub_index = int(ref.get("sub_index", 0))
+        codec_desc = self.codec_descriptors.get(var_name, {})
+        alt_scan = bool(ref.get("apply_alternative_row_scan", codec_desc.get("apply_alternative_row_scan", False)))
+        idx = _gribx_rs.GribIndex.from_bytes(
+            raw,
+            prefer_local=self._prefer_local,
+            definitions_path=self._definitions_path,
+        )
+        if sub_index < 0 or sub_index >= len(idx):
+            raise ValueError(
+                f"virtual chunk {var_name}/{chunk_key} sub_index={sub_index} out of range (len={len(idx)})"
+            )
+        decoded = idx.decode_one(
+            sub_index,
+            dtype=rust_dt,
+            missing_value=float("nan"),
+            apply_alternative_row_scan=alt_scan,
+        )
+        arr_out = np.asarray(decoded, dtype=np_dt)
+        if arr_out.size == math.prod(chunk_shape):
+            return arr_out.reshape(chunk_shape)
+        if math.prod(chunk_shape) == 1:
+            return arr_out
+        return arr_out.reshape(chunk_shape)
+
+    def as_zarr_store(self) -> Any:
+        """Return a Zarr v2/v3 compatible Store object backed by this manifest."""
+        zarr = _import_optional_package("zarr", feature="Zarr store adapter")
+        major = int(str(getattr(zarr, "__version__", "2")).split(".", 1)[0])
+        if major < 3:
+            return self
+        return _wrap_zarr_v3_store(self)
+
+    def open_zarr(self, mode: str = "r") -> Any:
+        """Open this virtual manifest store as a ``zarr.Group`` (requires optional ``zarr``)."""
+        if mode != "r":
+            raise PermissionError("GribManifestStore is read-only; use mode='r'")
+        zarr = _import_optional_package("zarr", feature="GribManifestStore.open_zarr")
+        return zarr.open_group(self.as_zarr_store(), mode="r")
+
+    def to_xarray(self, **kwargs: Any) -> Any:
+        """Open this virtual manifest store as an ``xarray.Dataset`` (requires ``xarray`` and ``zarr``)."""
+        xr = _import_optional_package("xarray", feature="GribManifestStore.to_xarray")
+        _import_optional_package("zarr", feature="GribManifestStore.to_xarray")
+        open_kwargs = {"engine": "zarr", "consolidated": False, "decode_timedelta": True, **kwargs}
+        return xr.open_dataset(self.as_zarr_store(), **open_kwargs)
+
+    def to_virtualizarr(self) -> Any:
+        """Convert into a ``virtualizarr.manifests.ManifestStore`` (requires optional ``virtualizarr``)."""
+        _import_optional_package("virtualizarr", feature="GribManifestStore.to_virtualizarr")
+        manifests_mod = _import_optional_package(
+            "virtualizarr.manifests",
+            feature="GribManifestStore.to_virtualizarr",
+            package_name="virtualizarr",
+        )
+        chunk_manifest_cls = getattr(manifests_mod, "ChunkManifest")
+        manifest_store_cls = getattr(manifests_mod, "ManifestStore")
+        manifest_group_cls = getattr(manifests_mod, "ManifestGroup", None)
+        manifest_array_cls = getattr(manifests_mod, "ManifestArray", None)
+        if manifest_group_cls is None or manifest_array_cls is None:
+            return manifest_store_cls(self._refs_doc)
+
+        zarrays: dict[str, Any] = {}
+        for var_name, v3_meta in self.arrays.items():
+            if var_name not in self.manifest:
+                continue
+            entries: dict[str, dict[str, Any]] = {}
+            for ck, ref in self.manifest[var_name].items():
+                entries[ck] = {
+                    "path": ref["path"],
+                    "offset": int(ref["offset"]),
+                    "length": int(ref["length"]),
+                }
+            cm = chunk_manifest_cls(entries=entries, shape=self._data_grid_shapes[var_name])
+            zarrays[var_name] = manifest_array_cls(metadata=v3_meta, chunkmanifest=cm)
+        group = manifest_group_cls(arrays=zarrays, attributes={"Conventions": "CF-1.7"})
+        return manifest_store_cls(group=group)
+
+    def _resolve_chunk_bytes_for_key(self, key: str) -> bytes | None:
+        parsed = _parse_zarr_chunk_key(key, self._all_known_grids)
+        if parsed is None:
+            return None
+        var_name, coords = parsed
+        dot_key = _chunk_dot_key(coords)
+        if var_name in self._coord_grid_shapes:
+            return self._meta_bytes.get(_chunk_v2_key(var_name, coords))
+        if not self._decode_chunks:
+            if self.get_chunk_ref(var_name, dot_key) is None:
+                return None
+            return self.read_chunk_bytes(var_name, dot_key)
+        if self.get_chunk_ref(var_name, dot_key) is None and dot_key not in self.missing_chunks.get(var_name, ()):
+            return None
+        arr = self.decode_chunk(var_name, dot_key)
+        return bytes(arr.tobytes(order="C"))
+
+    def __getitem__(self, key: str) -> bytes:
+        if key in self._meta_bytes:
+            return self._meta_bytes[key]
+        raw = self._resolve_chunk_bytes_for_key(key)
+        if raw is None:
+            raise KeyError(key)
+        return raw
+
+    def __setitem__(self, key: str, value: bytes) -> None:
+        raise PermissionError("GribManifestStore is read-only")
+
+    def __delitem__(self, key: str) -> None:
+        raise PermissionError("GribManifestStore is read-only")
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        if key in self._meta_bytes:
+            return True
+        parsed = _parse_zarr_chunk_key(key, self._all_known_grids)
+        if parsed is None:
+            return False
+        var_name, coords = parsed
+        if var_name in self._coord_grid_shapes:
+            return _chunk_v2_key(var_name, coords) in self._meta_bytes
+        dot_key = _chunk_dot_key(coords)
+        return self.get_chunk_ref(var_name, dot_key) is not None
+
+    def _iter_all_keys(self) -> list[str]:
+        keys: list[str] = [
+            ".zgroup",
+            ".zmetadata",
+            "zarr.json",
+        ]
+        for name in self.arrays:
+            keys.append(f"{name}/.zarray")
+            keys.append(f"{name}/.zattrs")
+            keys.append(f"{name}/zarr.json")
+        for k in self._meta_bytes:
+            if k not in keys:
+                keys.append(k)
+        for var_name, cmap in self.manifest.items():
+            for dot_key in cmap:
+                coords = tuple(int(p) for p in dot_key.split(".")) if dot_key != "0" or self._data_grid_shapes.get(var_name) else ()
+                keys.append(_chunk_v2_key(var_name, coords))
+        return keys
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._iter_all_keys())
+
+    def __len__(self) -> int:
+        return len(self._iter_all_keys())
+
+
+def _wrap_zarr_v3_store(manifest_store: GribManifestStore) -> Any:
+    """Wrap ``GribManifestStore`` into a ``zarr.abc.store.Store`` when Zarr v3 is installed."""
+    abc_store_mod = _import_optional_package("zarr.abc.store", feature="Zarr v3 Store", package_name="zarr")
+    store_cls = getattr(abc_store_mod, "Store")
+
+    class _ZarrV3ManifestAdapter(store_cls):  # type: ignore[misc, valid-type]
+        supports_writes = False
+        supports_deletes = False
+        supports_listing = True
+        supports_partial_writes = False
+
+        def __init__(self, inner: GribManifestStore) -> None:
+            try:
+                super().__init__(read_only=True)
+            except TypeError:
+                super().__init__()
+            self._inner = inner
+            self._is_open = True
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _ZarrV3ManifestAdapter) and other._inner is self._inner
+
+        @staticmethod
+        def _slice_byte_range(raw: bytes, byte_range: Any) -> bytes:
+            if byte_range is None:
+                return raw
+            if isinstance(byte_range, tuple):
+                start, end = byte_range
+                return raw[start:end]
+            if hasattr(byte_range, "start") and hasattr(byte_range, "end"):
+                return raw[byte_range.start : byte_range.end]
+            if hasattr(byte_range, "offset"):
+                return raw[byte_range.offset :]
+            if hasattr(byte_range, "suffix"):
+                return raw[-byte_range.suffix :] if byte_range.suffix > 0 else b""
+            return raw
+
+        @staticmethod
+        def _is_v2_meta_key(key: str) -> bool:
+            return key in (".zgroup", ".zmetadata") or key.endswith(("/.zarray", "/.zattrs"))
+
+        async def get(self, key: str, prototype: Any = None, byte_range: Any = None) -> Any:
+            if self._is_v2_meta_key(key):
+                return None
+            if prototype is None:
+                buf_mod = _import_optional_package("zarr.core.buffer", feature="Zarr v3 Store", package_name="zarr")
+                prototype = buf_mod.default_buffer_prototype()
+            try:
+                raw = self._inner[key]
+            except KeyError:
+                return None
+            raw = self._slice_byte_range(raw, byte_range)
+            buf_cls = getattr(prototype, "buffer", prototype)
+            if hasattr(buf_cls, "from_bytes"):
+                return buf_cls.from_bytes(raw)
+            return buf_cls.from_buffer(raw)
+
+        async def get_partial_values(self, prototype: Any, key_ranges: Any) -> list[Any]:
+            out: list[Any] = []
+            for key, byte_range in key_ranges:
+                out.append(await self.get(key, prototype, byte_range=byte_range))
+            return out
+
+        async def exists(self, key: str) -> bool:
+            if self._is_v2_meta_key(key):
+                return False
+            return key in self._inner
+
+        async def set(self, key: str, value: Any) -> None:
+            raise PermissionError("GribManifestStore is read-only")
+
+        async def delete(self, key: str) -> None:
+            raise PermissionError("GribManifestStore is read-only")
+
+        def _v3_keys(self) -> list[str]:
+            keys: list[str] = ["zarr.json"]
+            for name in self._inner.arrays:
+                keys.append(f"{name}/zarr.json")
+            for k in self._inner._meta_bytes:
+                if "/c/" in k or k.endswith("/c"):
+                    keys.append(k)
+            for var_name, cmap in self._inner.manifest.items():
+                grid = self._inner._data_grid_shapes.get(var_name, ())
+                for dot_key in cmap:
+                    coords = tuple(int(p) for p in dot_key.split(".")) if (dot_key != "0" or grid) else ()
+                    keys.append(_chunk_v3_key(var_name, coords))
+            return keys
+
+        async def list(self) -> Any:
+            for k in self._v3_keys():
+                yield k
+
+        async def list_prefix(self, prefix: str) -> Any:
+            for k in self._v3_keys():
+                if k.startswith(prefix):
+                    yield k
+
+        async def list_dir(self, prefix: str) -> Any:
+            norm = prefix.rstrip("/")
+            seen: set[str] = set()
+            pfx = f"{norm}/" if norm else ""
+            for k in self._v3_keys():
+                if not k.startswith(pfx):
+                    continue
+                tail = k[len(pfx) :]
+                head = tail.split("/", 1)[0]
+                if head and head not in seen:
+                    seen.add(head)
+                    yield head
+
+    return _ZarrV3ManifestAdapter(manifest_store)
+
+
+def _var_name_from_meta(meta: Mapping[str, Any]) -> str:
+    vname = meta.get("cfVarName") or meta.get("shortName") or f"paramId_{meta.get('paramId', 0)}"
+    if vname in ("unknown", "undef"):
+        vname = meta.get("shortName") or f"paramId_{meta.get('paramId', 0)}"
+    return str(vname)
+
+
+def _build_manifest_from_local_files(
+    paths: list[str],
+    *,
+    filter_by_keys: Mapping[str, Any] | Callable[[Mapping[str, Any]], bool] | None,
+    dtype: str,
+    zarr_format: int,
+    include_jump_info: bool,
+    duplicate_chunks: Literal["error", "first", "last"],
+    strict_missing: bool,
+    decode_chunks: bool,
+    prefer_local: bool,
+    definitions_path: list[str] | None,
+) -> GribManifestStore:
+    from . import hypercube
+
+    rust_dt, v2_dt, v3_dt = _normalize_manifest_dtype(dtype)
+    matcher = _compile_entry_matcher(filter_by_keys) if filter_by_keys else None
+
+    records: list[dict[str, Any]] = []
+    grid_cache: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+
+    for fpath in paths:
+        file_uri = Path(fpath).resolve().as_uri()
+        idx = _gribx_rs.GribIndex.open(
+            fpath,
+            prefer_local=prefer_local,
+            definitions_path=definitions_path,
+        )
+        metas = idx.metadata()
+        for msg_i, meta in enumerate(metas):
+            if matcher is not None:
+                match_probe = {
+                    "shortName": meta.get("shortName"),
+                    "short_name": meta.get("shortName"),
+                    "paramId": meta.get("paramId"),
+                    "typeOfLevel": meta.get("typeOfLevel"),
+                    "level": meta.get("level"),
+                    "dataDate": meta.get("dataDate"),
+                    "dataTime": meta.get("dataTime"),
+                    "step": meta.get("endStep", meta.get("step")),
+                    "number": meta.get("number"),
+                    "attrs": meta,
+                }
+                if not matcher(match_probe):
+                    continue
+
+            md5 = str(meta.get("md5GridSection") or "")
+            if md5 not in grid_cache:
+                grid_cache[md5] = (idx.grid_spec(msg_i), idx.grid_coordinates(msg_i))
+            gspec, gcoords = grid_cache[md5]
+
+            ji_obj: Any = None
+            if include_jump_info:
+                try:
+                    ji_obj = idx.jump_info(msg_i)
+                except Exception:
+                    ji_obj = None
+
+            records.append(
+                {
+                    "file_path": fpath,
+                    "file_uri": file_uri,
+                    "msg_index": msg_i,
+                    "sub_index": int(meta.get("subIndex", 0)),
+                    "offset": int(meta["msgOffset"]),
+                    "length": int(meta["msgLen"]),
+                    "meta": meta,
+                    "grid_spec": gspec,
+                    "grid_coords": gcoords,
+                    "jump_info": ji_obj,
+                }
+            )
+
+    if not records:
+        raise ValueError("no matching GRIB messages found for virtual manifest")
+
+    # Group by variable and validate one shared grid across all variables.
+    by_var: dict[str, list[dict[str, Any]]] = {}
+    shared_grid_sig: tuple[str, tuple[int, ...], tuple[str, ...]] | None = None
+    for rec in records:
+        meta = rec["meta"]
+        vname = _var_name_from_meta(meta)
+        gcoords = rec["grid_coords"]
+        kind = str(gcoords.get("kind") or "")
+        if kind == "regular_1d":
+            j_consec = int(meta.get("jPointsAreConsecutive", 0))
+            ny = int(meta.get("Nj", len(gcoords["latitudes"])))
+            nx = int(meta.get("Ni", len(gcoords["longitudes"])))
+            geo_dims: tuple[str, ...] = ("longitude", "latitude") if j_consec else ("latitude", "longitude")
+            geo_shape: tuple[int, ...] = (nx, ny) if j_consec else (ny, nx)
+        elif kind == "regular_2d":
+            j_consec = int(meta.get("jPointsAreConsecutive", 0))
+            ny = int(meta.get("Nj", gcoords["latitudes"].shape[1 if j_consec else 0]))
+            nx = int(meta.get("Nx", meta.get("Ni", gcoords["latitudes"].shape[0 if j_consec else 1])))
+            geo_dims = ("x", "y") if j_consec else ("y", "x")
+            geo_shape = (nx, ny) if j_consec else (ny, nx)
+        else:
+            n_pts = int(meta.get("numberOfPoints", 0))
+            geo_dims = ("values",)
+            geo_shape = (n_pts,)
+
+        sig = (str(meta.get("md5GridSection") or ""), geo_shape, geo_dims)
+        if shared_grid_sig is not None and shared_grid_sig != sig:
+            raise ValueError(
+                f"mixed grid geometries in source ({shared_grid_sig!r} vs {sig!r} for variable {vname!r}); "
+                "filter to a single grid via filter_by_keys"
+            )
+        shared_grid_sig = sig
+        rec["geo_dims"] = geo_dims
+        rec["geo_shape"] = geo_shape
+        by_var.setdefault(vname, []).append(rec)
+
+    all_numbers = sorted(
+        {num for rec in records if (num := _msg_number(rec["meta"])) is not None}
+    )
+    all_times = sorted({hypercube.from_grib_date_time(rec["meta"]) for rec in records})
+    all_steps = sorted({hypercube.from_grib_step(rec["meta"]) for rec in records})
+
+    var_tol: dict[str, str] = {}
+    tol_level_sets: dict[str, set[float]] = {}
+    for vname, recs in by_var.items():
+        tols = {str(r["meta"].get("typeOfLevel", "surface")) for r in recs}
+        if len(tols) > 1:
+            raise ValueError(
+                f"variable {vname!r} mixes multiple typeOfLevel values {sorted(tols)!r}; "
+                "filter by typeOfLevel first"
+            )
+        tol = next(iter(tols))
+        var_tol[vname] = tol
+        lvl_set = tol_level_sets.setdefault(tol, set())
+        for r in recs:
+            lvl_set.add(float(r["meta"].get("level", 0.0)))
+
+    all_levels_by_tol: dict[str, list[float]] = {}
+    for tol, lvl_set in tol_level_sets.items():
+        tol_attrs = hypercube.COORD_ATTRS.get(tol, {})
+        descending = tol_attrs.get("stored_direction") == "decreasing"
+        all_levels_by_tol[tol] = sorted(lvl_set, reverse=descending)
+
+    number_map = {n: i for i, n in enumerate(all_numbers)}
+    time_map = {t: i for i, t in enumerate(all_times)}
+    step_map = {s: i for i, s in enumerate(all_steps)}
+    level_maps = {tol: {lv: i for i, lv in enumerate(lvs)} for tol, lvs in all_levels_by_tol.items()}
+
+    arrays_v3: dict[str, dict[str, Any]] = {}
+    arrays_v2: dict[str, dict[str, Any]] = {}
+    attrs_v2: dict[str, dict[str, Any]] = {}
+    inline_chunks: dict[str, bytes] = {}
+    manifest: dict[str, dict[str, dict[str, Any]]] = {}
+    missing_chunks: dict[str, list[str]] = {}
+    codec_descriptors: dict[str, dict[str, Any]] = {}
+
+    vref_entries: list[dict[str, Any]] = []
+    vref_specs: list[dict[str, Any]] = []
+    jump_map: dict[str, Any] = {}
+
+    def _add_inline_coord(
+        cname: str,
+        vals: Any,
+        *,
+        dtype_code: str,
+        v3_dtype: str,
+        dims: Sequence[str],
+        attrs: Mapping[str, Any],
+        fill_val: Any,
+    ) -> None:
+        raw_bytes, shape = _encode_inline_array_bytes(vals, dtype_code)
+        chunks = list(shape)
+        c_attrs = dict(attrs)
+        c_attrs["_ARRAY_DIMENSIONS"] = list(dims)
+        arrays_v3[cname] = _make_zarr_v3_array_meta(
+            shape=shape,
+            chunks=chunks,
+            data_type=v3_dtype,
+            fill_value=fill_val,
+            dimension_names=dims,
+            attributes=c_attrs,
+            codecs=[{"name": "bytes", "configuration": {"endian": "little"}}],
+        )
+        arrays_v2[cname] = _make_zarr_v2_array_meta(
+            shape=shape,
+            chunks=chunks,
+            dtype_v2=dtype_code,
+            fill_value=fill_val,
+        )
+        attrs_v2[cname] = c_attrs
+        zero_coords = tuple(0 for _ in shape)
+        inline_chunks[_chunk_v2_key(cname, zero_coords)] = raw_bytes
+        inline_chunks[_chunk_v3_key(cname, zero_coords)] = raw_bytes
+
+    first_rec = records[0]
+    first_gcoords = first_rec["grid_coords"]
+    geo_dims0 = first_rec["geo_dims"]
+    if str(first_gcoords.get("kind")) == "regular_1d":
+        _add_inline_coord(
+            "latitude",
+            first_gcoords["latitudes"],
+            dtype_code="<f8",
+            v3_dtype="float64",
+            dims=("latitude",),
+            attrs=hypercube.COORD_ATTRS["latitude"],
+            fill_val="NaN",
+        )
+        _add_inline_coord(
+            "longitude",
+            first_gcoords["longitudes"],
+            dtype_code="<f8",
+            v3_dtype="float64",
+            dims=("longitude",),
+            attrs=hypercube.COORD_ATTRS["longitude"],
+            fill_val="NaN",
+        )
+    elif str(first_gcoords.get("kind")) == "regular_2d":
+        _add_inline_coord(
+            "latitude",
+            first_gcoords["latitudes"],
+            dtype_code="<f8",
+            v3_dtype="float64",
+            dims=geo_dims0,
+            attrs=hypercube.COORD_ATTRS["latitude"],
+            fill_val="NaN",
+        )
+        _add_inline_coord(
+            "longitude",
+            first_gcoords["longitudes"],
+            dtype_code="<f8",
+            v3_dtype="float64",
+            dims=geo_dims0,
+            attrs=hypercube.COORD_ATTRS["longitude"],
+            fill_val="NaN",
+        )
+    elif "latitudes" in first_gcoords and "longitudes" in first_gcoords:
+        _add_inline_coord(
+            "latitude",
+            first_gcoords["latitudes"],
+            dtype_code="<f8",
+            v3_dtype="float64",
+            dims=("values",),
+            attrs=hypercube.COORD_ATTRS["latitude"],
+            fill_val="NaN",
+        )
+        _add_inline_coord(
+            "longitude",
+            first_gcoords["longitudes"],
+            dtype_code="<f8",
+            v3_dtype="float64",
+            dims=("values",),
+            attrs=hypercube.COORD_ATTRS["longitude"],
+            fill_val="NaN",
+        )
+
+    if all_numbers:
+        _add_inline_coord(
+            "number",
+            all_numbers if len(all_numbers) > 1 else all_numbers[0],
+            dtype_code="<i8",
+            v3_dtype="int64",
+            dims=("number",) if len(all_numbers) > 1 else (),
+            attrs=hypercube.COORD_ATTRS["number"],
+            fill_val=0,
+        )
+
+    _add_inline_coord(
+        "time",
+        all_times if len(all_times) > 1 else all_times[0],
+        dtype_code="<i8",
+        v3_dtype="int64",
+        dims=("time",) if len(all_times) > 1 else (),
+        attrs=hypercube.COORD_ATTRS["time"],
+        fill_val=0,
+    )
+    _add_inline_coord(
+        "step",
+        all_steps if len(all_steps) > 1 else all_steps[0],
+        dtype_code="<f8",
+        v3_dtype="float64",
+        dims=("step",) if len(all_steps) > 1 else (),
+        attrs=hypercube.COORD_ATTRS["step"],
+        fill_val="NaN",
+    )
+
+    import numpy as np
+
+    t_arr = np.array(all_times if len(all_times) > 1 else all_times[0], dtype="int64")
+    s_arr = np.array(all_steps if len(all_steps) > 1 else all_steps[0], dtype="float64")
+    valid_dims, valid_data = hypercube.build_valid_time(t_arr, s_arr)
+    _add_inline_coord(
+        "valid_time",
+        valid_data,
+        dtype_code="<i8",
+        v3_dtype="int64",
+        dims=valid_dims,
+        attrs=hypercube.COORD_ATTRS["valid_time"],
+        fill_val=0,
+    )
+
+    for tol, levels in all_levels_by_tol.items():
+        _add_inline_coord(
+            tol,
+            levels if len(levels) > 1 else levels[0],
+            dtype_code="<f8",
+            v3_dtype="float64",
+            dims=(tol,) if len(levels) > 1 else (),
+            attrs=hypercube.COORD_ATTRS.get(tol, {"long_name": tol, "units": "1"}),
+            fill_val="NaN",
+        )
+
+    for vname, recs in by_var.items():
+        tol = var_tol[vname]
+        levels = all_levels_by_tol[tol]
+        var_has_number = len(all_numbers) > 1 and any(_msg_number(r["meta"]) is not None for r in recs)
+
+        lead_dims: list[str] = []
+        lead_shape: list[int] = []
+        if var_has_number:
+            lead_dims.append("number")
+            lead_shape.append(len(all_numbers))
+        if len(all_times) > 1:
+            lead_dims.append("time")
+            lead_shape.append(len(all_times))
+        if len(all_steps) > 1:
+            lead_dims.append("step")
+            lead_shape.append(len(all_steps))
+        if len(levels) > 1:
+            lead_dims.append(tol)
+            lead_shape.append(len(levels))
+
+        geo_dims = recs[0]["geo_dims"]
+        geo_shape = recs[0]["geo_shape"]
+        full_dims = tuple(lead_dims) + tuple(geo_dims)
+        full_shape = tuple(lead_shape) + tuple(geo_shape)
+        chunk_shape = tuple([1] * len(lead_shape)) + tuple(geo_shape)
+        alt_scan = len(geo_shape) == 2
+
+        lv_map = level_maps[tol]
+        by_lead: dict[tuple[int, ...], dict[str, Any]] = {}
+        for rec in recs:
+            m = rec["meta"]
+            lead_idx_parts: list[int] = []
+            if var_has_number:
+                num = _msg_number(m)
+                lead_idx_parts.append(number_map[num] if num is not None else 0)
+            if len(all_times) > 1:
+                lead_idx_parts.append(time_map[hypercube.from_grib_date_time(m)])
+            if len(all_steps) > 1:
+                lead_idx_parts.append(step_map[hypercube.from_grib_step(m)])
+            if len(levels) > 1:
+                lead_idx_parts.append(lv_map[float(m.get("level", 0.0))])
+            lead_idx = tuple(lead_idx_parts)
+
+            if lead_idx in by_lead:
+                if duplicate_chunks == "error":
+                    existing_ref = by_lead[lead_idx]
+                    raise ValueError(
+                        f"duplicate virtual chunk coordinate {lead_idx} for variable {vname!r}: "
+                        f"{existing_ref['file_uri']}@{existing_ref['offset']} vs {rec['file_uri']}@{rec['offset']}"
+                    )
+                if duplicate_chunks == "first":
+                    continue
+            by_lead[lead_idx] = rec
+
+        first_meta = recs[0]["meta"]
+        edition = int(first_meta.get("edition", first_meta.get("editionNumber", 2)))
+        codec_id = "gribx.grib1" if edition == 1 else "gribx.grib2"
+        packing_type = str(first_meta.get("packingType", "grid_simple"))
+        bits_per_value = int(first_meta.get("bitsPerValue", 16))
+        codec_desc: dict[str, Any] = {
+            "codec_id": codec_id,
+            "edition": edition,
+            "packing_type": packing_type,
+            "bits_per_value": bits_per_value,
+            "apply_alternative_row_scan": alt_scan,
+            "rust_dtype": rust_dt,
+            "chunks": {},
+        }
+
+        var_manifest: dict[str, dict[str, Any]] = {}
+        var_missing: list[str] = []
+        geo_zeros = tuple(0 for _ in geo_shape)
+        lead_ranges = [range(n) for n in lead_shape] if lead_shape else [range(1)]
+        grid_iter = itertools.product(*lead_ranges) if lead_shape else [()]
+        for lead_idx in grid_iter:
+            full_chunk_coords = tuple(lead_idx) + geo_zeros
+            dot_key = _chunk_dot_key(full_chunk_coords)
+            rec_opt = by_lead.get(lead_idx)
+            if rec_opt is None:
+                var_missing.append(dot_key)
+                continue
+
+            ref_dict: dict[str, Any] = {
+                "path": rec_opt["file_uri"],
+                "offset": int(rec_opt["offset"]),
+                "length": int(rec_opt["length"]),
+                "sub_index": int(rec_opt["sub_index"]),
+                "apply_alternative_row_scan": alt_scan,
+            }
+            ji_obj = rec_opt.get("jump_info")
+            if ji_obj is not None:
+                ref_dict["jump_info"] = json.loads(ji_obj.to_json())
+                jump_map[f"{vname}/{dot_key}"] = ji_obj
+            var_manifest[dot_key] = ref_dict
+            codec_desc["chunks"][dot_key] = {
+                "sub_index": int(rec_opt["sub_index"]),
+                "packing_type": str(rec_opt["meta"].get("packingType", packing_type)),
+                "has_jump_info": ji_obj is not None,
+            }
+            vref_entries.append(
+                {
+                    "var_name": vname,
+                    "chunk_key": dot_key,
+                    "url": rec_opt["file_uri"],
+                    "offset": int(rec_opt["offset"]),
+                    "length": int(rec_opt["length"]),
+                }
+            )
+
+        if var_missing:
+            missing_chunks[vname] = var_missing
+        manifest[vname] = var_manifest
+        codec_descriptors[vname] = codec_desc
+
+        attrs: dict[str, Any] = {
+            f"GRIB_{k}": first_meta[k]
+            for k in (hypercube.DATA_ATTRIBUTES_KEYS + hypercube.EXTRA_DATA_ATTRIBUTES_KEYS)
+            if k in first_meta
+        }
+        attrs["long_name"] = first_meta.get("name", vname)
+        attrs["units"] = first_meta.get("units", "1")
+        if "cfName" in first_meta and first_meta["cfName"] not in ("unknown", "undef"):
+            attrs["standard_name"] = first_meta["cfName"]
+        coord_keys = [
+            *(("number",) if all_numbers and any(_msg_number(r["meta"]) is not None for r in recs) else ()),
+            "time",
+            "step",
+            "valid_time",
+            tol,
+            *(("latitude", "longitude") if "latitude" in arrays_v3 else ()),
+        ]
+        attrs["coordinates"] = " ".join(coord_keys)
+        attrs["_ARRAY_DIMENSIONS"] = list(full_dims)
+        attrs["gribx:codec"] = codec_id
+        attrs["gribx:packing_type"] = packing_type
+
+        v3_codecs: list[dict[str, Any]] = [
+            {
+                "name": codec_id,
+                "configuration": {
+                    "packing_type": packing_type,
+                    "bits_per_value": bits_per_value,
+                    "apply_alternative_row_scan": alt_scan,
+                },
+            },
+            {"name": "bytes", "configuration": {"endian": "little"}},
+        ]
+        arrays_v3[vname] = _make_zarr_v3_array_meta(
+            shape=full_shape,
+            chunks=chunk_shape,
+            data_type=v3_dt,
+            fill_value="NaN",
+            dimension_names=full_dims,
+            attributes=attrs,
+            codecs=v3_codecs,
+        )
+        arrays_v2[vname] = _make_zarr_v2_array_meta(
+            shape=full_shape,
+            chunks=chunk_shape,
+            dtype_v2=v2_dt,
+            fill_value="NaN",
+            filters=None if decode_chunks else [{"id": codec_id}],
+        )
+        attrs_v2[vname] = attrs
+        vref_specs.append(
+            {
+                "name": vname,
+                "shape": list(full_shape),
+                "chunks": list(chunk_shape),
+                "dtype": v2_dt,
+                "dims": list(full_dims),
+                "attrs": {k: str(v) for k, v in attrs.items() if k != "_ARRAY_DIMENSIONS"},
+                "codec_id": codec_id,
+            }
+        )
+
+    if strict_missing and missing_chunks:
+        raise ValueError(f"missing virtual chunks detected: {missing_chunks!r}")
+
+    vrefs_json = to_virtual_references(
+        vref_entries,
+        specs=vref_specs,
+        jump_info=jump_map or None,
+    )
+    return GribManifestStore(
+        arrays=arrays_v3,
+        array_v2_meta=arrays_v2,
+        array_v2_attrs=attrs_v2,
+        manifest=manifest,
+        missing_chunks=missing_chunks,
+        codec_descriptors=codec_descriptors,
+        inline_chunks=inline_chunks,
+        virtual_references_json=vrefs_json,
+        dtype=rust_dt,
+        zarr_format=zarr_format,
+        decode_chunks=decode_chunks,
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
+    )
+
+
+_ZARR_V2_TO_V3_DTYPE: dict[str, str] = {
+    "<f8": "float64",
+    ">f8": "float64",
+    "f8": "float64",
+    "float64": "float64",
+    "<f4": "float32",
+    ">f4": "float32",
+    "f4": "float32",
+    "float32": "float32",
+    "<i8": "int64",
+    ">i8": "int64",
+    "i8": "int64",
+    "int64": "int64",
+    "<i4": "int32",
+    ">i4": "int32",
+    "i4": "int32",
+    "int32": "int32",
+    "<i2": "int16",
+    ">i2": "int16",
+    "i2": "int16",
+    "int16": "int16",
+    "|i1": "int8",
+    "i1": "int8",
+    "int8": "int8",
+    "<u8": "uint64",
+    ">u8": "uint64",
+    "u8": "uint64",
+    "uint64": "uint64",
+    "<u4": "uint32",
+    ">u4": "uint32",
+    "u4": "uint32",
+    "uint32": "uint32",
+    "<u2": "uint16",
+    ">u2": "uint16",
+    "u2": "uint16",
+    "uint16": "uint16",
+    "|u1": "uint8",
+    "u1": "uint8",
+    "uint8": "uint8",
+    "|b1": "bool",
+    "b1": "bool",
+    "bool": "bool",
+}
+
+
+def _zarr_v3_dtype_from_v2(v2_dt: str, default_v3_dt: str) -> str:
+    return _ZARR_V2_TO_V3_DTYPE.get(v2_dt.strip().lower(), default_v3_dt)
+
+
+def _infer_shape_from_chunk_keys(chunks_map: Mapping[str, Any]) -> tuple[list[int], list[int]]:
+    """Infer ``(shape, chunks)`` when Kerchunk/virtual refs omit ``.zarray`` specs."""
+    if not chunks_map:
+        return [0], [1]
+    parsed: list[tuple[int, ...]] = []
+    for k in chunks_map:
+        parts = k.split(".")
+        if not all(p.isdigit() for p in parts):
+            return [], []
+        parsed.append(tuple(int(p) for p in parts))
+    ndims = {len(p) for p in parsed}
+    if len(ndims) != 1:
+        return [], []
+    ndim = next(iter(ndims))
+    shape = [max(c[d] for c in parsed) + 1 for d in range(ndim)]
+    return shape, [1] * ndim
+
+
+def _build_manifest_from_virtual_refs(
+    vrefs_json: str,
+    *,
+    dtype: str,
+    zarr_format: int,
+    duplicate_chunks: Literal["error", "first", "last"],
+    strict_missing: bool,
+    decode_chunks: bool,
+    fetcher: Callable[..., Any] | None,
+    connect_timeout: float,
+    read_timeout: float,
+    allow_env_proxy: bool,
+    prefer_local: bool,
+    definitions_path: list[str] | None,
+) -> GribManifestStore:
+    doc = json.loads(vrefs_json)
+    if not isinstance(doc, Mapping) or "refs" not in doc or not isinstance(doc["refs"], Mapping):
+        raise ValueError("virtual references JSON must be a mapping containing 'refs'")
+
+    refs = doc["refs"]
+    raw_jump = doc.get("jump_info")
+    jump_by_key: dict[str, Any] = dict(raw_jump) if isinstance(raw_jump, Mapping) else {}
+
+    rust_dt, default_v2_dt, default_v3_dt = _normalize_manifest_dtype(dtype)
+    var_zarray: dict[str, dict[str, Any]] = {}
+    var_zattrs: dict[str, dict[str, Any]] = {}
+    raw_chunks_by_var: dict[str, dict[str, tuple[str, int, int]]] = {}
+
+    for key, val in refs.items():
+        if key == ".zgroup":
+            continue
+        if key.endswith("/.zarray"):
+            var_name = key[: -len("/.zarray")]
+            var_zarray[var_name] = json.loads(val) if isinstance(val, str) else dict(val)
+        elif key.endswith("/.zattrs"):
+            var_name = key[: -len("/.zattrs")]
+            var_zattrs[var_name] = json.loads(val) if isinstance(val, str) else dict(val)
+        elif isinstance(val, (list, tuple)) and len(val) == 3:
+            var_name, _, chunk_key = key.partition("/")
+            if not chunk_key:
+                var_name, chunk_key = "var", key
+            url_val, off_val, len_val = str(val[0]), int(val[1]), int(val[2])
+            if not url_val or off_val < 0 or len_val <= 0:
+                raise ValueError(f"invalid virtual chunk reference at {key!r}: {val!r}")
+            cmap = raw_chunks_by_var.setdefault(var_name, {})
+            if chunk_key in cmap and duplicate_chunks == "error":
+                raise ValueError(f"duplicate chunk key {key!r}")
+            if chunk_key not in cmap or duplicate_chunks == "last":
+                cmap[chunk_key] = (url_val, off_val, len_val)
+
+    all_vars = sorted(set(var_zarray) | set(raw_chunks_by_var))
+    if not all_vars:
+        raise ValueError("virtual references contain no arrays or chunk entries")
+
+    arrays_v3: dict[str, dict[str, Any]] = {}
+    arrays_v2: dict[str, dict[str, Any]] = {}
+    attrs_v2: dict[str, dict[str, Any]] = {}
+    manifest: dict[str, dict[str, dict[str, Any]]] = {}
+    missing_chunks: dict[str, list[str]] = {}
+    codec_descriptors: dict[str, dict[str, Any]] = {}
+
+    for vname in all_vars:
+        zarr_meta = var_zarray.get(vname)
+        zatt = dict(var_zattrs.get(vname, {}))
+        chunks_map = raw_chunks_by_var.get(vname, {})
+        if zarr_meta is not None:
+            shape = [int(s) for s in zarr_meta["shape"]]
+            chunks = [int(c) for c in zarr_meta["chunks"]]
+            v2_dt = str(zarr_meta.get("dtype") or default_v2_dt)
+            v3_dt = _zarr_v3_dtype_from_v2(v2_dt, default_v3_dt)
+            filters = zarr_meta.get("filters")
+            codec_id = str(filters[0]["id"]) if isinstance(filters, list) and filters and isinstance(filters[0], Mapping) else "gribx.grib2"
+        else:
+            shape, chunks = _infer_shape_from_chunk_keys(chunks_map)
+            v2_dt = default_v2_dt
+            v3_dt = default_v3_dt
+            codec_id = "gribx.grib2"
+
+        dims = list(zatt.get("_ARRAY_DIMENSIONS") or [f"dim_{i}" for i in range(len(shape))])
+        zatt["_ARRAY_DIMENSIONS"] = dims
+        grid_bounds = [max(1, math.ceil(s / c)) for s, c in zip(shape, chunks)] if (shape and chunks) else []
+
+        var_manifest: dict[str, dict[str, Any]] = {}
+        var_missing: list[str] = []
+        chunk_codecs: dict[str, Any] = {}
+
+        def _make_ref(dot_k: str, u: str, o: int, ln: int, ndim: int = len(shape)) -> dict[str, Any]:
+            ref_entry: dict[str, Any] = {
+                "path": u,
+                "offset": o,
+                "length": ln,
+                "sub_index": 0,
+                "apply_alternative_row_scan": ndim >= 2,
+            }
+            full_k = f"{vname}/{dot_k}"
+            if full_k in jump_by_key:
+                ref_entry["jump_info"] = jump_by_key[full_k]
+            chunk_codecs[dot_k] = {"sub_index": 0, "has_jump_info": full_k in jump_by_key}
+            return ref_entry
+
+        if grid_bounds:
+            for coords in itertools.product(*(range(b) for b in grid_bounds)):
+                dot_key = _chunk_dot_key(coords)
+                if dot_key not in chunks_map:
+                    var_missing.append(dot_key)
+                    continue
+                u, o, ln = chunks_map[dot_key]
+                var_manifest[dot_key] = _make_ref(dot_key, u, o, ln)
+        else:
+            for dot_key, (u, o, ln) in chunks_map.items():
+                var_manifest[dot_key] = _make_ref(dot_key, u, o, ln)
+
+        if var_missing:
+            missing_chunks[vname] = var_missing
+        manifest[vname] = var_manifest
+        codec_descriptors[vname] = {
+            "codec_id": codec_id,
+            "apply_alternative_row_scan": len(shape) >= 2,
+            "rust_dtype": rust_dt,
+            "chunks": chunk_codecs,
+        }
+        fill_val: Any = 0 if v3_dt.startswith(("int", "uint")) else (False if v3_dt == "bool" else "NaN")
+        arrays_v3[vname] = _make_zarr_v3_array_meta(
+            shape=shape,
+            chunks=chunks,
+            data_type=v3_dt,
+            fill_value=fill_val,
+            dimension_names=dims,
+            attributes=zatt,
+            codecs=[
+                {"name": codec_id, "configuration": {"apply_alternative_row_scan": len(shape) >= 2}},
+                {"name": "bytes", "configuration": {"endian": "little"}},
+            ],
+        )
+        arrays_v2[vname] = _make_zarr_v2_array_meta(
+            shape=shape,
+            chunks=chunks,
+            dtype_v2=v2_dt,
+            fill_value=fill_val,
+            filters=None if decode_chunks else [{"id": codec_id}],
+        )
+        attrs_v2[vname] = zatt
+
+    if strict_missing and missing_chunks:
+        raise ValueError(f"missing virtual chunks detected: {missing_chunks!r}")
+
+    return GribManifestStore(
+        arrays=arrays_v3,
+        array_v2_meta=arrays_v2,
+        array_v2_attrs=attrs_v2,
+        manifest=manifest,
+        missing_chunks=missing_chunks,
+        codec_descriptors=codec_descriptors,
+        inline_chunks={},
+        virtual_references_json=vrefs_json,
+        dtype=rust_dt,
+        zarr_format=zarr_format,
+        decode_chunks=decode_chunks,
+        fetcher=fetcher,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+        allow_env_proxy=allow_env_proxy,
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
+    )
+
+
+def to_zarr_manifest_store(
+    source: str | os.PathLike[str] | Mapping[str, Any] | Iterable[Any],
+    *,
+    specs: Iterable[Mapping[str, Any]] | None = None,
+    url: str | None = None,
+    jump_info: Any = None,
+    filter_by_keys: Mapping[str, Any] | Callable[[Mapping[str, Any]], bool] | None = None,
+    dtype: str = "float64",
+    zarr_format: int = 3,
+    include_jump_info: bool = True,
+    duplicate_chunks: Literal["error", "first", "last"] = "error",
+    strict_missing: bool = False,
+    backend: Literal["auto", "gribx", "virtualizarr", "zarr"] = "auto",
+    fetcher: Callable[..., Any] | None = None,
+    connect_timeout: float = 10.0,
+    read_timeout: float = 30.0,
+    allow_env_proxy: bool = False,
+    prefer_local: bool = False,
+    definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+    decode_chunks: bool = True,
+) -> Any:
+    """Build a Zarr v3 ``GribManifestStore`` (or optional ``virtualizarr``/``zarr`` store) from GRIB sources.
+
+    Supports local files, glob patterns, multi-file archives, remote GRIB URLs, pre-parsed
+    index entries, and Kerchunk/VirtualiZarr JSON documents while keeping ``zarr``,
+    ``virtualizarr``, ``icechunk``, and ``xarray`` strictly optional.
+    """
+    if duplicate_chunks not in ("error", "first", "last"):
+        raise ValueError(
+            f"unsupported duplicate_chunks {duplicate_chunks!r}; expected 'error', 'first', or 'last'"
+        )
+    if backend not in ("auto", "gribx", "virtualizarr", "zarr"):
+        raise ValueError(
+            f"unsupported backend {backend!r}; expected 'auto', 'gribx', 'virtualizarr', or 'zarr'"
+        )
+
+    defs_list = defs_list_or_none(definitions_path)
+    specs_dicts: list[dict[str, Any]] | None = (
+        [dict(s) for s in specs] if specs is not None else None
+    )
+
+    store: GribManifestStore
+    vrefs_json: str | None = None
+    local_paths: list[str] | None = None
+
+    if isinstance(source, GribManifestStore):
+        store = source
+    elif isinstance(source, Mapping):
+        vrefs_json = (
+            json.dumps(source)
+            if "refs" in source
+            else to_virtual_references([source], specs=specs_dicts, url=url, jump_info=jump_info)
+        )
+    elif isinstance(source, str) and source.lstrip().startswith("{"):
+        vrefs_json = source
+    elif isinstance(source, str) and _is_remote_uri(source):
+        entries_list = probe_remote_index(
+            source,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            fetcher=fetcher,
+            allow_env_proxy=allow_env_proxy,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+        )
+        if filter_by_keys:
+            matcher = _compile_entry_matcher(filter_by_keys)
+            entries_list = [e for e in entries_list if matcher(e)]
+        vrefs_json = to_virtual_references(entries_list, specs=specs_dicts, url=source, jump_info=jump_info)
+    elif isinstance(source, (str, os.PathLike)):
+        local_paths = _resolve_local_grib_paths(source)
+    else:
+        items = list(source)
+        if not items:
+            raise ValueError("source iterable cannot be empty")
+        if all(isinstance(item, Mapping) for item in items):
+            vrefs_json = to_virtual_references(items, specs=specs_dicts, url=url, jump_info=jump_info)
+        else:
+            local_paths = _resolve_local_grib_paths(items)
+
+    if vrefs_json is not None:
+        store = _build_manifest_from_virtual_refs(
+            vrefs_json,
+            dtype=dtype,
+            zarr_format=zarr_format,
+            duplicate_chunks=duplicate_chunks,
+            strict_missing=strict_missing,
+            decode_chunks=decode_chunks,
+            fetcher=fetcher,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            allow_env_proxy=allow_env_proxy,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+        )
+    elif local_paths is not None:
+        store = _build_manifest_from_local_files(
+            local_paths,
+            filter_by_keys=filter_by_keys,
+            dtype=dtype,
+            zarr_format=zarr_format,
+            include_jump_info=include_jump_info,
+            duplicate_chunks=duplicate_chunks,
+            strict_missing=strict_missing,
+            decode_chunks=decode_chunks,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+        )
+
+    if backend == "virtualizarr":
+        return store.to_virtualizarr()
+    if backend == "zarr":
+        return store.as_zarr_store()
+    return store
+
+
+def _resolve_icechunk_repository(
+    repository: Any,
+    manifest_store: GribManifestStore,
+    *,
+    authorize_virtual_chunk_access: bool,
+) -> tuple[Any, Any]:
+    """Return ``(repo_obj, optional_icechunk_module)`` from an existing repo or path."""
+    if hasattr(repository, "writable_session"):
+        return repository, None
+
+    icechunk = _import_optional_package("icechunk", feature="commit_to_icechunk")
+    if isinstance(repository, (str, os.PathLike)):
+        repo_path = os.fspath(repository)
+        storage = icechunk.local_filesystem_storage(repo_path)
+    else:
+        storage = repository
+
+    config = None
+    if authorize_virtual_chunk_access and hasattr(icechunk, "RepositoryConfig"):
+        try:
+            config = icechunk.RepositoryConfig.default()
+            prefixes = sorted(
+                {
+                    os.path.dirname(ref["path"]) + "/"
+                    if ref["path"].startswith("file://")
+                    else ref["path"].rsplit("/", 1)[0] + "/"
+                    for cmap in manifest_store.manifest.values()
+                    for ref in cmap.values()
+                    if "/" in str(ref["path"])
+                }
+            )
+            if prefixes and hasattr(icechunk, "VirtualChunkContainer") and hasattr(config, "set_virtual_chunk_container"):
+                for pfx in prefixes:
+                    if pfx.startswith("file://"):
+                        cont_store = icechunk.local_filesystem_store(pfx[len("file://") :])
+                    else:
+                        cont_store = icechunk.http_store(pfx) if hasattr(icechunk, "http_store") else None
+                    if cont_store is not None:
+                        config.set_virtual_chunk_container(icechunk.VirtualChunkContainer(pfx, cont_store))
+        except Exception:
+            config = None
+
+    repo = (
+        icechunk.Repository.open_or_create(storage=storage, config=config)
+        if config is not None
+        else icechunk.Repository.open_or_create(storage=storage)
+    )
+    return repo, icechunk
+
+
+def commit_to_icechunk(
+    source: Any,
+    repository: Any,
+    *,
+    branch: str = "main",
+    message: str = "Commit GRIB virtual references from gribx",
+    mode: Literal["error", "overwrite", "append"] = "error",
+    author: str | None = None,
+    authorize_virtual_chunk_access: bool = True,
+    validate_refs: bool = True,
+    strict_missing: bool = False,
+    **store_kwargs: Any,
+) -> dict[str, Any]:
+    """Transactionally commit GRIB virtual chunk references and Zarr v3 metadata to Icechunk.
+
+    Accepts either a real Icechunk repository/path (lazily importing ``icechunk`` with a clear
+    ``ImportError`` when absent) or any duck-typed repository implementing
+    ``writable_session(branch)`` with ``session.store.set_virtual_ref(...)`` and ``session.commit(...)``.
+    Refuses to silently overwrite existing chunks unless ``mode='overwrite'`` or ``mode='append'``.
+    """
+    if mode not in ("error", "overwrite", "append"):
+        raise ValueError(f"unsupported commit mode {mode!r}; expected 'error', 'overwrite', or 'append'")
+
+    manifest_store = (
+        source
+        if isinstance(source, GribManifestStore)
+        else to_zarr_manifest_store(source, strict_missing=strict_missing, **store_kwargs)
+    )
+    if strict_missing and manifest_store.missing_chunks:
+        raise ValueError(f"cannot commit with missing virtual chunks: {manifest_store.missing_chunks!r}")
+
+    if validate_refs:
+        for var_name, cmap in manifest_store.manifest.items():
+            for dot_key, ref in cmap.items():
+                loc = str(ref.get("path") or "")
+                off = int(ref.get("offset", -1))
+                ln = int(ref.get("length", 0))
+                if not loc or off < 0 or ln <= 0:
+                    raise ValueError(
+                        f"invalid virtual reference for {var_name}/{dot_key}: path={loc!r}, offset={off}, length={ln}"
+                    )
+
+    repo, _ = _resolve_icechunk_repository(
+        repository,
+        manifest_store,
+        authorize_virtual_chunk_access=authorize_virtual_chunk_access,
+    )
+    session = repo.writable_session(branch)
+    store = session.store
+
+    # Guard against accidental silent overwrite of existing arrays or chunks.
+    def _icechunk_key_exists(target_store: Any, key: str) -> bool:
+        checker = getattr(target_store, "exists", None)
+        if callable(checker):
+            return bool(checker(key))
+        return hasattr(target_store, "__contains__") and key in target_store
+
+    if mode == "error":
+        for var_name in manifest_store.manifest:
+            v3_key = f"{var_name}/zarr.json"
+            if _icechunk_key_exists(store, v3_key):
+                raise FileExistsError(
+                    f"target array {var_name!r} already exists on branch {branch!r}; "
+                    "pass mode='overwrite' or mode='append' explicitly"
+                )
+
+    set_bytes_fn = getattr(store, "set_sync", None) or getattr(store, "__setitem__", None)
+    # Persist only Zarr v3 metadata (zarr.json) and Zarr v3 inline coordinate chunks (*/c/*).
+    if callable(set_bytes_fn):
+        for meta_key, raw_bytes in manifest_store._meta_bytes.items():
+            is_v3_meta = meta_key == "zarr.json" or meta_key.endswith("/zarr.json")
+            is_v3_coord_chunk = "/c/" in meta_key or meta_key.endswith("/c")
+            if not (is_v3_meta or is_v3_coord_chunk):
+                continue
+            if mode == "append" and _icechunk_key_exists(store, meta_key):
+                continue
+            if getattr(store, "set_sync", None) is not None:
+                store.set_sync(meta_key, raw_bytes)
+            else:
+                store[meta_key] = raw_bytes
+
+    set_vref_fn = getattr(store, "set_virtual_ref", None)
+    if not callable(set_vref_fn):
+        raise TypeError("Icechunk session store does not expose 'set_virtual_ref'")
+
+    committed_chunks = 0
+    for var_name, cmap in manifest_store.manifest.items():
+        for dot_key, ref in cmap.items():
+            coords = (
+                tuple(int(p) for p in dot_key.split("."))
+                if (dot_key != "0" or manifest_store._data_grid_shapes.get(var_name))
+                else ()
+            )
+            chunk_path = _chunk_v3_key(var_name, coords)
+            if _icechunk_key_exists(store, chunk_path):
+                if mode == "error":
+                    raise FileExistsError(
+                        f"virtual chunk {chunk_path!r} already exists; pass mode='overwrite' explicitly"
+                    )
+                if mode == "append":
+                    continue
+            set_vref_fn(
+                chunk_path,
+                str(ref["path"]),
+                offset=int(ref["offset"]),
+                length=int(ref["length"]),
+            )
+            committed_chunks += 1
+
+    commit_kwargs: dict[str, Any] = {}
+    if author is not None:
+        try:
+            sig = inspect.signature(session.commit)
+            if "author" in sig.parameters:
+                commit_kwargs["author"] = author
+        except (ValueError, TypeError):
+            pass
+    snapshot_id = session.commit(message, **commit_kwargs)
+
+    return {
+        "snapshot_id": snapshot_id,
+        "branch": branch,
+        "message": message,
+        "mode": mode,
+        "arrays": list(manifest_store.arrays.keys()),
+        "virtual_chunks_committed": committed_chunks,
+        "missing_chunks": {k: list(v) for k, v in manifest_store.missing_chunks.items()},
+        "codec_descriptors": manifest_store.codec_descriptors,
+        "virtual_references_json": manifest_store.virtual_references_json,
+    }
+
+
 __all__ = [
+    "GribManifestStore",
     "coalesce_ranges",
+    "commit_to_icechunk",
     "download_remote_grib",
     "download_remote_grib_async",
     "open_remote",
@@ -4784,4 +6497,5 @@ __all__ = [
     "probe_remote_index_async",
     "resolve_remote_url",
     "to_virtual_references",
+    "to_zarr_manifest_store",
 ]

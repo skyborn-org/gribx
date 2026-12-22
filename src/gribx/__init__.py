@@ -255,6 +255,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "open_file": (".hypercube", "open_file"),
     "open_mfdataset": (".mfdataset", "open_mfdataset"),
     "coalesce_ranges": (".remote", "coalesce_ranges"),
+    "commit_to_icechunk": (".remote", "commit_to_icechunk"),
     "download_remote_grib": (".remote", "download_remote_grib"),
     "download_remote_grib_async": (".remote", "download_remote_grib_async"),
     "open_remote": (".remote", "open_remote"),
@@ -266,6 +267,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "probe_remote_index_async": (".remote", "probe_remote_index_async"),
     "resolve_remote_url": (".remote", "resolve_remote_url"),
     "to_virtual_references": (".remote", "to_virtual_references"),
+    "to_zarr_manifest_store": (".remote", "to_zarr_manifest_store"),
     "GribWriter": (".writer", "GribWriter"),
     "HostLease": (".planner", "HostLease"),
     "acquire_host_lease": (".planner", "acquire_host_lease"),
@@ -364,6 +366,7 @@ if TYPE_CHECKING:
     )
     from .remote import (
         coalesce_ranges as coalesce_ranges,
+        commit_to_icechunk as commit_to_icechunk,
         download_remote_grib as download_remote_grib,
         download_remote_grib_async as download_remote_grib_async,
         open_remote as open_remote,
@@ -375,6 +378,7 @@ if TYPE_CHECKING:
         probe_remote_index_async as probe_remote_index_async,
         resolve_remote_url as resolve_remote_url,
         to_virtual_references as to_virtual_references,
+        to_zarr_manifest_store as to_zarr_manifest_store,
     )
     from .writer import (
         GribWriter as GribWriter,
@@ -437,6 +441,7 @@ __all__ = [
     "clear_index_cache",
     "coalesce_byte_ranges",
     "coalesce_ranges",
+    "commit_to_icechunk",
     "compact_to_masked_array",
     "compare_grib",
     "compare_grib_files",
@@ -499,6 +504,7 @@ __all__ = [
     "scan_files_parallel",
     "to_grib",
     "to_virtual_references",
+    "to_zarr_manifest_store",
     "validate_grib_bytes",
     "validate_grib_files",
     "vertical_coords",
