@@ -14,6 +14,10 @@ use gribx_core::planner::{
     probe_system_memory as rs_probe_system_memory, push_scoped_budget as rs_push_scoped_budget,
     ActiveResourceBudget, HostLease as CoreHostLease, PlannerError, SystemMemoryInfo,
 };
+use gribx_core::storage_medium::{
+    probe_storage_medium_with_config as rs_probe_storage_medium_with_config, StorageIoPolicy,
+    StorageMediumConfig, StorageProbeResult,
+};
 use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -201,6 +205,10 @@ fn plan_io_budget<'py>(
     d.set_item("oversubscribed", plan.oversubscribed)?;
     d.set_item("low_ram_clamped", plan.low_ram_clamped)?;
     d.set_item("ultra_low_ram_clamped", plan.ultra_low_ram_clamped)?;
+    d.set_item("storage_filesystem_kind", &plan.storage_filesystem_kind)?;
+    d.set_item("storage_medium", &plan.storage_medium)?;
+    d.set_item("storage_read_strategy", &plan.storage_read_strategy)?;
+    d.set_item("storage_io_cap", plan.storage_io_cap)?;
     d.set_item("env_recommendations", env_dict)?;
     d.set_item("warnings", plan.warnings)?;
     Ok(d)
@@ -524,9 +532,48 @@ fn active_host_leased_bytes(py: Python<'_>, lease_dir: Option<PathBuf>) -> PyRes
     .map_err(planner_err_to_py)
 }
 
+fn storage_probe_to_dict<'py>(
+    py: Python<'py>,
+    res: &StorageProbeResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("path", &res.path)?;
+    d.set_item("filesystem_kind", res.filesystem_kind.as_str())?;
+    d.set_item("medium", res.medium.as_str())?;
+    d.set_item("policy", res.policy.as_str())?;
+    d.set_item("read_strategy", res.read_strategy.as_str())?;
+    d.set_item("mmap_allowed", res.mmap_allowed)?;
+    d.set_item(
+        "sequential_read_buffer_bytes",
+        res.sequential_read_buffer_bytes,
+    )?;
+    d.set_item("probe_source", &res.probe_source)?;
+    Ok(d)
+}
+
+/// Probe OS storage medium (SSD vs HDD vs network/FUSE/tape) and resolved read strategy.
+#[pyfunction]
+#[pyo3(signature = (path=None, policy=None))]
+fn probe_storage_medium<'py>(
+    py: Python<'py>,
+    path: Option<PathBuf>,
+    policy: Option<&str>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let parsed_policy = policy
+        .map(StorageIoPolicy::parse)
+        .transpose()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let res = crate::ffi::detach_serial(py, move || {
+        let cfg = StorageMediumConfig::from_env();
+        rs_probe_storage_medium_with_config(path.as_deref(), parsed_policy, &cfg)
+    });
+    storage_probe_to_dict(py, &res)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<HostLease>()?;
     m.add_function(wrap_pyfunction!(probe_system_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(probe_storage_medium, m)?)?;
     m.add_function(wrap_pyfunction!(plan_io_budget, m)?)?;
     m.add_function(wrap_pyfunction!(plan_worker_pool, m)?)?;
     m.add_function(wrap_pyfunction!(adjust_io_wavefront, m)?)?;

@@ -399,8 +399,21 @@ impl GribFile {
         Self::open_with_options(path, false)
     }
 
-    /// Open a GRIB file (or `.zip`/`.tar`/`.grib.gz`/`.grib.zst` container) with explicit `skip_corrupted` recovery mode.
+    /// Open a GRIB file (or `.zip`/`.tar`/`.grib.gz`/`.grib.zst` container) with explicit `skip_corrupted` recovery mode,
+    /// dynamically routing SSD/RAM files through zero-copy `mmap` and rotational HDD or network/FUSE/tape mounts
+    /// through sequential buffered reads.
     pub fn open_with_options(path: &Path, skip_corrupted: bool) -> Result<Self, HeaderError> {
+        let config = crate::storage_medium::StorageMediumConfig::from_env();
+        Self::open_with_storage_policy(path, skip_corrupted, config.default_policy, &config)
+    }
+
+    /// Open a GRIB file with an explicit [`crate::storage_medium::StorageIoPolicy`] and [`crate::storage_medium::StorageMediumConfig`].
+    pub fn open_with_storage_policy(
+        path: &Path,
+        skip_corrupted: bool,
+        policy: crate::storage_medium::StorageIoPolicy,
+        config: &crate::storage_medium::StorageMediumConfig,
+    ) -> Result<Self, HeaderError> {
         let file = File::open(path).map_err(|source| HeaderError::Io {
             path: path.display().to_string(),
             source,
@@ -420,66 +433,182 @@ impl GribFile {
             });
         }
 
-        // SAFETY: Read-only mapping of an immutable scientific data file.
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|source| HeaderError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-
-        // O(1) fast path: plain GRIB files start with `b"GRIB"` and incur zero container inspection.
-        let prefix_len = mmap.len().min(512);
-        if prefix_len >= 4 && &mmap[..4] == b"GRIB" {
-            #[cfg(unix)]
-            {
-                let _ = mmap.advise(Advice::Random);
-            }
-            let (submessages, skipped_offsets) = scan_bytes_with_mode(&mmap[..], skip_corrupted);
-            return Ok(Self {
-                backing: Backing::Mmap(mmap),
-                submessages,
-                skipped_offsets,
-                submessage_chunks: Vec::new(),
-                submessage_logical_offsets: Vec::new(),
-                stream_chunk_count: 0,
-            });
-        }
-
-        if let Some(kind) = crate::archive::detect_container_kind_from_prefix(&mmap[..prefix_len]) {
-            let chunks = crate::archive::open_container_chunks(Arc::new(mmap), path, kind)?;
-            let mut iter = chunks.into_iter();
-            return Ok(match (iter.next(), iter.next()) {
-                (None, _) => Self {
-                    backing: Backing::Empty,
-                    submessages: Vec::new(),
-                    skipped_offsets: Vec::new(),
+        let probe =
+            crate::storage_medium::probe_open_file_storage(&file, Some(path), policy, config);
+        match probe.read_strategy {
+            crate::storage_medium::ReadStrategy::SequentialRead => {
+                crate::storage_medium::advise_file_sequential(&file);
+                let bytes = Self::read_file_sequentially(
+                    &file,
+                    meta.len(),
+                    config.sequential_read_buffer_bytes,
+                )
+                .map_err(|source| HeaderError::Io {
+                    path: path.display().to_string(),
+                    source,
+                })?;
+                if bytes.is_empty() {
+                    return Ok(Self {
+                        backing: Backing::Empty,
+                        submessages: Vec::new(),
+                        skipped_offsets: Vec::new(),
+                        submessage_chunks: Vec::new(),
+                        submessage_logical_offsets: Vec::new(),
+                        stream_chunk_count: 0,
+                    });
+                }
+                let prefix_len = bytes.len().min(512);
+                if prefix_len >= 4 && bytes.get(..4) == Some(b"GRIB".as_slice()) {
+                    let (submessages, skipped_offsets) =
+                        scan_bytes_with_mode(&bytes, skip_corrupted);
+                    return Ok(Self {
+                        backing: Backing::Owned(bytes),
+                        submessages,
+                        skipped_offsets,
+                        submessage_chunks: Vec::new(),
+                        submessage_logical_offsets: Vec::new(),
+                        stream_chunk_count: 0,
+                    });
+                }
+                if let Some(kind) =
+                    crate::archive::detect_container_kind_from_prefix(&bytes[..prefix_len])
+                {
+                    let chunks = crate::archive::open_container_bytes_with_limits(
+                        bytes,
+                        path,
+                        kind,
+                        crate::archive::DEFAULT_MAX_ARCHIVE_MEMBERS,
+                        crate::archive::resolve_max_archive_bytes()?,
+                    )?;
+                    return Ok(Self::from_container_chunks(chunks, skip_corrupted));
+                }
+                let (submessages, skipped_offsets) = scan_bytes_with_mode(&bytes, skip_corrupted);
+                Ok(Self {
+                    backing: Backing::Owned(bytes),
+                    submessages,
+                    skipped_offsets,
                     submessage_chunks: Vec::new(),
                     submessage_logical_offsets: Vec::new(),
                     stream_chunk_count: 0,
-                },
-                (Some(single), None) => Self::from_shared_with_options(single, skip_corrupted),
-                (Some(first), Some(second)) => {
-                    let mut all = Vec::with_capacity(iter.len() + 2);
-                    all.push(first);
-                    all.push(second);
-                    all.extend(iter);
-                    Self::from_chunks_with_options(all, skip_corrupted)
-                }
-            });
-        }
+                })
+            }
+            crate::storage_medium::ReadStrategy::MmapRandom
+            | crate::storage_medium::ReadStrategy::MmapSequential => {
+                // SAFETY: Read-only mapping of a verified local immutable scientific data file.
+                let mmap = unsafe { Mmap::map(&file) }.map_err(|source| HeaderError::Io {
+                    path: path.display().to_string(),
+                    source,
+                })?;
 
-        #[cfg(unix)]
-        {
-            let _ = mmap.advise(Advice::Random);
+                // O(1) fast path: plain GRIB files start with `b"GRIB"` and incur zero container inspection.
+                let prefix_len = mmap.len().min(512);
+                if prefix_len >= 4 && &mmap[..4] == b"GRIB" {
+                    #[cfg(unix)]
+                    {
+                        let advice = match probe.read_strategy {
+                            crate::storage_medium::ReadStrategy::MmapSequential => {
+                                Advice::Sequential
+                            }
+                            _ => Advice::Random,
+                        };
+                        let _ = mmap.advise(advice);
+                    }
+                    let (submessages, skipped_offsets) =
+                        scan_bytes_with_mode(&mmap[..], skip_corrupted);
+                    return Ok(Self {
+                        backing: Backing::Mmap(mmap),
+                        submessages,
+                        skipped_offsets,
+                        submessage_chunks: Vec::new(),
+                        submessage_logical_offsets: Vec::new(),
+                        stream_chunk_count: 0,
+                    });
+                }
+
+                if let Some(kind) =
+                    crate::archive::detect_container_kind_from_prefix(&mmap[..prefix_len])
+                {
+                    let chunks = crate::archive::open_container_chunks(Arc::new(mmap), path, kind)?;
+                    return Ok(Self::from_container_chunks(chunks, skip_corrupted));
+                }
+
+                #[cfg(unix)]
+                {
+                    let advice = match probe.read_strategy {
+                        crate::storage_medium::ReadStrategy::MmapSequential => Advice::Sequential,
+                        _ => Advice::Random,
+                    };
+                    let _ = mmap.advise(advice);
+                }
+                let (submessages, skipped_offsets) =
+                    scan_bytes_with_mode(&mmap[..], skip_corrupted);
+                Ok(Self {
+                    backing: Backing::Mmap(mmap),
+                    submessages,
+                    skipped_offsets,
+                    submessage_chunks: Vec::new(),
+                    submessage_logical_offsets: Vec::new(),
+                    stream_chunk_count: 0,
+                })
+            }
         }
-        let (submessages, skipped_offsets) = scan_bytes_with_mode(&mmap[..], skip_corrupted);
-        Ok(Self {
-            backing: Backing::Mmap(mmap),
-            submessages,
-            skipped_offsets,
-            submessage_chunks: Vec::new(),
-            submessage_logical_offsets: Vec::new(),
-            stream_chunk_count: 0,
-        })
+    }
+
+    /// Return `true` when this [`GribFile`] is backed by an OS memory map.
+    #[inline]
+    pub fn is_mmap_backed(&self) -> bool {
+        matches!(self.backing, Backing::Mmap(_))
+    }
+
+    fn from_container_chunks(chunks: Vec<Arc<dyn SharedBytes>>, skip_corrupted: bool) -> Self {
+        let mut iter = chunks.into_iter();
+        match (iter.next(), iter.next()) {
+            (None, _) => Self {
+                backing: Backing::Empty,
+                submessages: Vec::new(),
+                skipped_offsets: Vec::new(),
+                submessage_chunks: Vec::new(),
+                submessage_logical_offsets: Vec::new(),
+                stream_chunk_count: 0,
+            },
+            (Some(single), None) => Self::from_shared_with_options(single, skip_corrupted),
+            (Some(first), Some(second)) => {
+                let mut all = Vec::with_capacity(iter.len() + 2);
+                all.push(first);
+                all.push(second);
+                all.extend(iter);
+                Self::from_chunks_with_options(all, skip_corrupted)
+            }
+        }
+    }
+
+    fn read_file_sequentially(
+        mut file: &File,
+        expected_len: u64,
+        chunk_bytes: usize,
+    ) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+
+        let cap = usize::try_from(expected_len).unwrap_or(0);
+        let mut out = Vec::with_capacity(cap);
+        let buf_size = chunk_bytes.clamp(
+            crate::storage_medium::MIN_SEQUENTIAL_READ_BUFFER_BYTES,
+            crate::storage_medium::MAX_SEQUENTIAL_READ_BUFFER_BYTES,
+        );
+        let mut buf = vec![0u8; buf_size];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Some(slice) = buf.get(..n) {
+                        out.extend_from_slice(slice);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
     }
 
     /// Wrap an owned byte vector and index all submessages (used for in-memory tests).
