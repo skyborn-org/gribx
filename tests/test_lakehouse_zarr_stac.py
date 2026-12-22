@@ -342,7 +342,7 @@ def test_manifest_store_bundled_submessages_and_pitfall_guards(tmp_path: Path) -
     store_last = gribx.to_zarr_manifest_store([dup_a, dup_b], duplicate_chunks="last")
     assert Path(dup_b).resolve().as_uri() == store_last.get_chunk_ref("t", "0.0")["path"]
 
-    # Grid mismatch guard (no silent index corruption across incompatible grids).
+    # Grid mismatch guard (no silent index corruption across incompatible grids, same OR different vars).
     diff_grid = tmp_path / "diff_grid.grib2"
     diff_grid.write_bytes(
         _encode_msg(
@@ -352,8 +352,65 @@ def test_manifest_store_bundled_submessages_and_pitfall_guards(tmp_path: Path) -
             grid_meta=_grid_meta(ni=4, nj=3, lat_first=10.0, lat_last=0.0, lon_first=0.0, lon_last=15.0),
         )
     )
-    with pytest.raises(ValueError, match="inconsistent grid geometry"):
+    with pytest.raises(ValueError, match="mixed grid geometries"):
         gribx.to_zarr_manifest_store([dup_a, diff_grid])
+
+    mixed_var_grid = tmp_path / "mixed_var_grid.grib2"
+    mixed_var_grid.write_bytes(
+        m_t
+        + _encode_msg(
+            _make_field_f64(15.0, ni=4, nj=3),
+            short_name="u",
+            date=20240701,
+            grid_meta=_grid_meta(ni=4, nj=3, lat_first=10.0, lat_last=0.0, lon_first=0.0, lon_last=15.0),
+        )
+    )
+    with pytest.raises(ValueError, match="mixed grid geometries"):
+        gribx.to_zarr_manifest_store(mixed_var_grid)
+    filtered_u = gribx.to_zarr_manifest_store(mixed_var_grid, filter_by_keys={"shortName": "u"})
+    assert filtered_u.arrays["u"]["shape"] == [3, 4]
+
+
+def test_manifest_store_from_remote_entries_without_specs_and_v3_dtypes(tmp_path: Path) -> None:
+    raw = _encode_msg(_make_field_f64(281.25), short_name="t", date=20240805, bits_per_value=24)
+    entries = [
+        {"msg_index": 0, "short_name": "t", "offset": 0, "length": len(raw)},
+        {"msg_index": 2, "short_name": "t", "offset": 0, "length": len(raw)},
+    ]
+
+    def mock_fetcher(_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
+        assert byte_range == (0, len(raw) - 1)
+        return raw
+
+    store = gribx.to_zarr_manifest_store(
+        entries,
+        url="https://example.invalid/no_specs.grib2",
+        fetcher=mock_fetcher,
+    )
+    assert "0.0.0" in store.manifest["t"]
+    assert "2.0.0" in store.manifest["t"]
+    assert store.missing_chunks["t"] == ("1.0.0",)
+    assert store.arrays["t"]["shape"] == [3, 1, 1]
+    expected = gribx.GribIndex.from_bytes(raw).decode_one(0, dtype="float64", apply_alternative_row_scan=True)
+    np.testing.assert_allclose(store.decode_chunk("t", "0.0.0"), expected, rtol=1e-11, atol=1e-12)
+
+    # Verify Zarr v2->v3 dtype mapping does not misclassify <i8 as float64.
+    int_vjson = json.dumps(
+        {
+            "version": 1,
+            "refs": {
+                ".zgroup": '{"zarr_format":2}',
+                "idx_arr/.zarray": json.dumps(
+                    {"shape": [2], "chunks": [1], "dtype": "<i8", "compressor": None, "filters": None, "fill_value": 0, "order": "C", "zarr_format": 2}
+                ),
+                "idx_arr/.zattrs": '{"_ARRAY_DIMENSIONS": ["x"]}',
+                "idx_arr/0": ["https://example.invalid/a.bin", 0, 8],
+                "idx_arr/1": ["https://example.invalid/a.bin", 8, 8],
+            },
+        }
+    )
+    int_store = gribx.to_zarr_manifest_store(int_vjson)
+    assert int_store.arrays["idx_arr"]["data_type"] == "int64"
 
 
 def test_manifest_store_from_remote_virtual_refs_and_fetcher(tmp_path: Path) -> None:
@@ -412,6 +469,12 @@ def test_commit_to_icechunk_transactional_and_overwrite_guards(tmp_path: Path) -
     assert "t/c/0/0/0" in snap["vrefs"]
     assert "t/c/1/0/0" in snap["vrefs"]
     assert "t/zarr.json" in snap["bytes"]
+    # Verify NO Zarr v2 keys or v2 inline coordinate chunk keys leaked into Icechunk Zarr v3 store.
+    for stored_key in snap["bytes"]:
+        assert not stored_key.endswith((".zgroup", ".zmetadata", ".zarray", ".zattrs"))
+        assert stored_key == "zarr.json" or stored_key.endswith("/zarr.json") or "/c/" in stored_key or stored_key.endswith("/c")
+    assert "latitude/c/0" in snap["bytes"]
+    assert "latitude/0" not in snap["bytes"]
 
     # Read back committed virtual byte ranges & validate f64 parity.
     for key, orig_path in (("t/c/0/0/0", f1), ("t/c/1/0/0", f2)):
@@ -441,7 +504,7 @@ def test_commit_to_icechunk_transactional_and_overwrite_guards(tmp_path: Path) -
     assert receipt2["snapshot_id"] == "snap_2"
     assert len(repo.snapshots) == 2
 
-    # Explicit mode="append" adds a new variable without overwriting existing 't'.
+    # Explicit mode="append" adds a new variable without overwriting existing 't' (also on mapping-only store).
     f3 = tmp_path / "f3.grib2"
     f3.write_bytes(_encode_msg(_make_field_f64(15.0), short_name="u", date=20240901))
     receipt3 = gribx.commit_to_icechunk(f3, repo, branch="main", mode="append")
@@ -449,6 +512,41 @@ def test_commit_to_icechunk_transactional_and_overwrite_guards(tmp_path: Path) -
     snap3 = repo.snapshots["snap_3"]
     assert "t/c/0/0/0" in snap3["vrefs"]
     assert "u/c/0/0" in snap3["vrefs"]
+
+    # Verify mapping-only store (__contains__ without .exists()) respects mode="append" without overwriting.
+    class _MappingOnlyStore:
+        def __init__(self) -> None:
+            self.data: dict[str, bytes] = {"t/zarr.json": b"KEEP_META", "t/c/0/0/0": b"KEEP_CHUNK"}
+            self.vrefs: dict[str, tuple[str, int, int]] = {"t/c/0/0/0": ("file:///orig", 0, 10)}
+
+        def __contains__(self, key: object) -> bool:
+            return key in self.data or key in self.vrefs
+
+        def __setitem__(self, key: str, val: bytes) -> None:
+            self.data[key] = bytes(val)
+
+        def set_virtual_ref(self, key: str, loc: str, *, offset: int, length: int) -> None:
+            self.vrefs[key] = (loc, offset, length)
+
+    class _MappingSession:
+        def __init__(self) -> None:
+            self.store = _MappingOnlyStore()
+
+        def commit(self, msg: str) -> str:
+            return "snap_map"
+
+    class _MappingRepo:
+        def __init__(self) -> None:
+            self.session = _MappingSession()
+
+        def writable_session(self, branch: str = "main") -> _MappingSession:
+            return self.session
+
+    map_repo = _MappingRepo()
+    gribx.commit_to_icechunk([f1, f2], map_repo, mode="append")
+    assert map_repo.session.store.data["t/zarr.json"] == b"KEEP_META"
+    assert map_repo.session.store.vrefs["t/c/0/0/0"] == ("file:///orig", 0, 10)
+    assert "t/c/1/0/0" in map_repo.session.store.vrefs
 
 
 def test_catalog_stac_v1_collection_and_items(tmp_path: Path) -> None:

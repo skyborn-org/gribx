@@ -5191,7 +5191,12 @@ class GribManifestStore(MutableMapping[str, bytes]):
             missing_value=float("nan"),
             apply_alternative_row_scan=alt_scan,
         )
-        return np.asarray(decoded, dtype=np_dt).reshape(chunk_shape)
+        arr_out = np.asarray(decoded, dtype=np_dt)
+        if arr_out.size == math.prod(chunk_shape):
+            return arr_out.reshape(chunk_shape)
+        if math.prod(chunk_shape) == 1:
+            return arr_out
+        return arr_out.reshape(chunk_shape)
 
     def as_zarr_store(self) -> Any:
         """Return a Zarr v2/v3 compatible Store object backed by this manifest."""
@@ -5513,9 +5518,9 @@ def _build_manifest_from_local_files(
     if not records:
         raise ValueError("no matching GRIB messages found for virtual manifest")
 
-    # Group by variable and validate grid homogeneity per variable.
+    # Group by variable and validate one shared grid across all variables.
     by_var: dict[str, list[dict[str, Any]]] = {}
-    var_grid_sig: dict[str, tuple[str, tuple[int, ...], tuple[str, ...]]] = {}
+    shared_grid_sig: tuple[str, tuple[int, ...], tuple[str, ...]] | None = None
     for rec in records:
         meta = rec["meta"]
         vname = _var_name_from_meta(meta)
@@ -5539,12 +5544,12 @@ def _build_manifest_from_local_files(
             geo_shape = (n_pts,)
 
         sig = (str(meta.get("md5GridSection") or ""), geo_shape, geo_dims)
-        prev_sig = var_grid_sig.get(vname)
-        if prev_sig is not None and prev_sig != sig:
+        if shared_grid_sig is not None and shared_grid_sig != sig:
             raise ValueError(
-                f"inconsistent grid geometry for variable {vname!r}: {prev_sig!r} vs {sig!r}"
+                f"mixed grid geometries in source ({shared_grid_sig!r} vs {sig!r} for variable {vname!r}); "
+                "filter to a single grid via filter_by_keys"
             )
-        var_grid_sig[vname] = sig
+        shared_grid_sig = sig
         rec["geo_dims"] = geo_dims
         rec["geo_shape"] = geo_shape
         by_var.setdefault(vname, []).append(rec)
@@ -5945,6 +5950,73 @@ def _build_manifest_from_local_files(
     )
 
 
+_ZARR_V2_TO_V3_DTYPE: dict[str, str] = {
+    "<f8": "float64",
+    ">f8": "float64",
+    "f8": "float64",
+    "float64": "float64",
+    "<f4": "float32",
+    ">f4": "float32",
+    "f4": "float32",
+    "float32": "float32",
+    "<i8": "int64",
+    ">i8": "int64",
+    "i8": "int64",
+    "int64": "int64",
+    "<i4": "int32",
+    ">i4": "int32",
+    "i4": "int32",
+    "int32": "int32",
+    "<i2": "int16",
+    ">i2": "int16",
+    "i2": "int16",
+    "int16": "int16",
+    "|i1": "int8",
+    "i1": "int8",
+    "int8": "int8",
+    "<u8": "uint64",
+    ">u8": "uint64",
+    "u8": "uint64",
+    "uint64": "uint64",
+    "<u4": "uint32",
+    ">u4": "uint32",
+    "u4": "uint32",
+    "uint32": "uint32",
+    "<u2": "uint16",
+    ">u2": "uint16",
+    "u2": "uint16",
+    "uint16": "uint16",
+    "|u1": "uint8",
+    "u1": "uint8",
+    "uint8": "uint8",
+    "|b1": "bool",
+    "b1": "bool",
+    "bool": "bool",
+}
+
+
+def _zarr_v3_dtype_from_v2(v2_dt: str, default_v3_dt: str) -> str:
+    return _ZARR_V2_TO_V3_DTYPE.get(v2_dt.strip().lower(), default_v3_dt)
+
+
+def _infer_shape_from_chunk_keys(chunks_map: Mapping[str, Any]) -> tuple[list[int], list[int]]:
+    """Infer ``(shape, chunks)`` when Kerchunk/virtual refs omit ``.zarray`` specs."""
+    if not chunks_map:
+        return [0], [1]
+    parsed: list[tuple[int, ...]] = []
+    for k in chunks_map:
+        parts = k.split(".")
+        if not all(p.isdigit() for p in parts):
+            return [], []
+        parsed.append(tuple(int(p) for p in parts))
+    ndims = {len(p) for p in parsed}
+    if len(ndims) != 1:
+        return [], []
+    ndim = next(iter(ndims))
+    shape = [max(c[d] for c in parsed) + 1 for d in range(ndim)]
+    return shape, [1] * ndim
+
+
 def _build_manifest_from_virtual_refs(
     vrefs_json: str,
     *,
@@ -6014,23 +6086,37 @@ def _build_manifest_from_virtual_refs(
             shape = [int(s) for s in zarr_meta["shape"]]
             chunks = [int(c) for c in zarr_meta["chunks"]]
             v2_dt = str(zarr_meta.get("dtype") or default_v2_dt)
-            v3_dt = "float64" if "8" in v2_dt else "float32"
+            v3_dt = _zarr_v3_dtype_from_v2(v2_dt, default_v3_dt)
             filters = zarr_meta.get("filters")
             codec_id = str(filters[0]["id"]) if isinstance(filters, list) and filters and isinstance(filters[0], Mapping) else "gribx.grib2"
         else:
-            shape = [max(1, len(chunks_map)), 1]
-            chunks = [1, 1]
+            shape, chunks = _infer_shape_from_chunk_keys(chunks_map)
             v2_dt = default_v2_dt
             v3_dt = default_v3_dt
             codec_id = "gribx.grib2"
 
         dims = list(zatt.get("_ARRAY_DIMENSIONS") or [f"dim_{i}" for i in range(len(shape))])
         zatt["_ARRAY_DIMENSIONS"] = dims
-        grid_bounds = [max(1, math.ceil(s / c)) for s, c in zip(shape, chunks)] if shape else []
+        grid_bounds = [max(1, math.ceil(s / c)) for s, c in zip(shape, chunks)] if (shape and chunks) else []
 
         var_manifest: dict[str, dict[str, Any]] = {}
         var_missing: list[str] = []
         chunk_codecs: dict[str, Any] = {}
+
+        def _make_ref(dot_k: str, u: str, o: int, ln: int, ndim: int = len(shape)) -> dict[str, Any]:
+            ref_entry: dict[str, Any] = {
+                "path": u,
+                "offset": o,
+                "length": ln,
+                "sub_index": 0,
+                "apply_alternative_row_scan": ndim >= 2,
+            }
+            full_k = f"{vname}/{dot_k}"
+            if full_k in jump_by_key:
+                ref_entry["jump_info"] = jump_by_key[full_k]
+            chunk_codecs[dot_k] = {"sub_index": 0, "has_jump_info": full_k in jump_by_key}
+            return ref_entry
+
         if grid_bounds:
             for coords in itertools.product(*(range(b) for b in grid_bounds)):
                 dot_key = _chunk_dot_key(coords)
@@ -6038,27 +6124,10 @@ def _build_manifest_from_virtual_refs(
                     var_missing.append(dot_key)
                     continue
                 u, o, ln = chunks_map[dot_key]
-                ref_entry: dict[str, Any] = {
-                    "path": u,
-                    "offset": o,
-                    "length": ln,
-                    "sub_index": 0,
-                    "apply_alternative_row_scan": len(shape) >= 2,
-                }
-                full_k = f"{vname}/{dot_key}"
-                if full_k in jump_by_key:
-                    ref_entry["jump_info"] = jump_by_key[full_k]
-                var_manifest[dot_key] = ref_entry
-                chunk_codecs[dot_key] = {"sub_index": 0, "has_jump_info": full_k in jump_by_key}
+                var_manifest[dot_key] = _make_ref(dot_key, u, o, ln)
         else:
             for dot_key, (u, o, ln) in chunks_map.items():
-                var_manifest[dot_key] = {
-                    "path": u,
-                    "offset": o,
-                    "length": ln,
-                    "sub_index": 0,
-                    "apply_alternative_row_scan": len(shape) >= 2,
-                }
+                var_manifest[dot_key] = _make_ref(dot_key, u, o, ln)
 
         if var_missing:
             missing_chunks[vname] = var_missing
@@ -6069,11 +6138,12 @@ def _build_manifest_from_virtual_refs(
             "rust_dtype": rust_dt,
             "chunks": chunk_codecs,
         }
+        fill_val: Any = 0 if v3_dt.startswith(("int", "uint")) else (False if v3_dt == "bool" else "NaN")
         arrays_v3[vname] = _make_zarr_v3_array_meta(
             shape=shape,
             chunks=chunks,
             data_type=v3_dt,
-            fill_value="NaN",
+            fill_value=fill_val,
             dimension_names=dims,
             attributes=zatt,
             codecs=[
@@ -6085,7 +6155,7 @@ def _build_manifest_from_virtual_refs(
             shape=shape,
             chunks=chunks,
             dtype_v2=v2_dt,
-            fill_value="NaN",
+            fill_value=fill_val,
             filters=None if decode_chunks else [{"id": codec_id}],
         )
         attrs_v2[vname] = zatt
@@ -6155,55 +6225,20 @@ def to_zarr_manifest_store(
         [dict(s) for s in specs] if specs is not None else None
     )
 
+    store: GribManifestStore
+    vrefs_json: str | None = None
+    local_paths: list[str] | None = None
+
     if isinstance(source, GribManifestStore):
         store = source
     elif isinstance(source, Mapping):
-        if "refs" in source:
-            store = _build_manifest_from_virtual_refs(
-                json.dumps(source),
-                dtype=dtype,
-                zarr_format=zarr_format,
-                duplicate_chunks=duplicate_chunks,
-                strict_missing=strict_missing,
-                decode_chunks=decode_chunks,
-                fetcher=fetcher,
-                connect_timeout=connect_timeout,
-                read_timeout=read_timeout,
-                allow_env_proxy=allow_env_proxy,
-                prefer_local=prefer_local,
-                definitions_path=defs_list,
-            )
-        else:
-            vrefs_json = to_virtual_references([source], specs=specs_dicts, url=url, jump_info=jump_info)
-            store = _build_manifest_from_virtual_refs(
-                vrefs_json,
-                dtype=dtype,
-                zarr_format=zarr_format,
-                duplicate_chunks=duplicate_chunks,
-                strict_missing=strict_missing,
-                decode_chunks=decode_chunks,
-                fetcher=fetcher,
-                connect_timeout=connect_timeout,
-                read_timeout=read_timeout,
-                allow_env_proxy=allow_env_proxy,
-                prefer_local=prefer_local,
-                definitions_path=defs_list,
-            )
-    elif isinstance(source, str) and source.lstrip().startswith("{"):
-        store = _build_manifest_from_virtual_refs(
-            source,
-            dtype=dtype,
-            zarr_format=zarr_format,
-            duplicate_chunks=duplicate_chunks,
-            strict_missing=strict_missing,
-            decode_chunks=decode_chunks,
-            fetcher=fetcher,
-            connect_timeout=connect_timeout,
-            read_timeout=read_timeout,
-            allow_env_proxy=allow_env_proxy,
-            prefer_local=prefer_local,
-            definitions_path=defs_list,
+        vrefs_json = (
+            json.dumps(source)
+            if "refs" in source
+            else to_virtual_references([source], specs=specs_dicts, url=url, jump_info=jump_info)
         )
+    elif isinstance(source, str) and source.lstrip().startswith("{"):
+        vrefs_json = source
     elif isinstance(source, str) and _is_remote_uri(source):
         entries_list = probe_remote_index(
             source,
@@ -6218,6 +6253,18 @@ def to_zarr_manifest_store(
             matcher = _compile_entry_matcher(filter_by_keys)
             entries_list = [e for e in entries_list if matcher(e)]
         vrefs_json = to_virtual_references(entries_list, specs=specs_dicts, url=source, jump_info=jump_info)
+    elif isinstance(source, (str, os.PathLike)):
+        local_paths = _resolve_local_grib_paths(source)
+    else:
+        items = list(source)
+        if not items:
+            raise ValueError("source iterable cannot be empty")
+        if all(isinstance(item, Mapping) for item in items):
+            vrefs_json = to_virtual_references(items, specs=specs_dicts, url=url, jump_info=jump_info)
+        else:
+            local_paths = _resolve_local_grib_paths(items)
+
+    if vrefs_json is not None:
         store = _build_manifest_from_virtual_refs(
             vrefs_json,
             dtype=dtype,
@@ -6232,10 +6279,9 @@ def to_zarr_manifest_store(
             prefer_local=prefer_local,
             definitions_path=defs_list,
         )
-    elif isinstance(source, (str, os.PathLike)):
-        paths = _resolve_local_grib_paths(source)
+    elif local_paths is not None:
         store = _build_manifest_from_local_files(
-            paths,
+            local_paths,
             filter_by_keys=filter_by_keys,
             dtype=dtype,
             zarr_format=zarr_format,
@@ -6246,40 +6292,6 @@ def to_zarr_manifest_store(
             prefer_local=prefer_local,
             definitions_path=defs_list,
         )
-    else:
-        items = list(source)
-        if not items:
-            raise ValueError("source iterable cannot be empty")
-        if all(isinstance(item, Mapping) for item in items):
-            vrefs_json = to_virtual_references(items, specs=specs_dicts, url=url, jump_info=jump_info)
-            store = _build_manifest_from_virtual_refs(
-                vrefs_json,
-                dtype=dtype,
-                zarr_format=zarr_format,
-                duplicate_chunks=duplicate_chunks,
-                strict_missing=strict_missing,
-                decode_chunks=decode_chunks,
-                fetcher=fetcher,
-                connect_timeout=connect_timeout,
-                read_timeout=read_timeout,
-                allow_env_proxy=allow_env_proxy,
-                prefer_local=prefer_local,
-                definitions_path=defs_list,
-            )
-        else:
-            paths = _resolve_local_grib_paths(items)
-            store = _build_manifest_from_local_files(
-                paths,
-                filter_by_keys=filter_by_keys,
-                dtype=dtype,
-                zarr_format=zarr_format,
-                include_jump_info=include_jump_info,
-                duplicate_chunks=duplicate_chunks,
-                strict_missing=strict_missing,
-                decode_chunks=decode_chunks,
-                prefer_local=prefer_local,
-                definitions_path=defs_list,
-            )
 
     if backend == "virtualizarr":
         return store.to_virtualizarr()
@@ -6389,28 +6401,30 @@ def commit_to_icechunk(
     store = session.store
 
     # Guard against accidental silent overwrite of existing arrays or chunks.
-    existing_checker = getattr(store, "exists", None)
+    def _icechunk_key_exists(target_store: Any, key: str) -> bool:
+        checker = getattr(target_store, "exists", None)
+        if callable(checker):
+            return bool(checker(key))
+        return hasattr(target_store, "__contains__") and key in target_store
+
     if mode == "error":
         for var_name in manifest_store.manifest:
             v3_key = f"{var_name}/zarr.json"
-            already = (
-                bool(existing_checker(v3_key))
-                if callable(existing_checker)
-                else (hasattr(store, "__contains__") and v3_key in store)
-            )
-            if already:
+            if _icechunk_key_exists(store, v3_key):
                 raise FileExistsError(
                     f"target array {var_name!r} already exists on branch {branch!r}; "
                     "pass mode='overwrite' or mode='append' explicitly"
                 )
 
     set_bytes_fn = getattr(store, "set_sync", None) or getattr(store, "__setitem__", None)
-    # Persist root & array Zarr v3 metadata + inline coordinate bytes.
+    # Persist only Zarr v3 metadata (zarr.json) and Zarr v3 inline coordinate chunks (*/c/*).
     if callable(set_bytes_fn):
         for meta_key, raw_bytes in manifest_store._meta_bytes.items():
-            if meta_key.endswith((".zgroup", ".zmetadata", ".zarray", ".zattrs")):
+            is_v3_meta = meta_key == "zarr.json" or meta_key.endswith("/zarr.json")
+            is_v3_coord_chunk = "/c/" in meta_key or meta_key.endswith("/c")
+            if not (is_v3_meta or is_v3_coord_chunk):
                 continue
-            if mode == "append" and callable(existing_checker) and existing_checker(meta_key):
+            if mode == "append" and _icechunk_key_exists(store, meta_key):
                 continue
             if getattr(store, "set_sync", None) is not None:
                 store.set_sync(meta_key, raw_bytes)
@@ -6430,7 +6444,7 @@ def commit_to_icechunk(
                 else ()
             )
             chunk_path = _chunk_v3_key(var_name, coords)
-            if callable(existing_checker) and existing_checker(chunk_path):
+            if _icechunk_key_exists(store, chunk_path):
                 if mode == "error":
                     raise FileExistsError(
                         f"virtual chunk {chunk_path!r} already exists; pass mode='overwrite' explicitly"
