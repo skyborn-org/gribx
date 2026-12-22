@@ -67,6 +67,7 @@ pub struct SubmessageMeta {
     pub packing_type: String,
     pub bits_per_value: u8,
     pub drt_number: Option<u16>,
+    pub ieee_precision: Option<u8>,
     pub missing_value: f64,
     pub bitmap_present: bool,
     pub number_of_missing: usize,
@@ -97,6 +98,15 @@ pub struct SubmessageMeta {
     pub msg_offset: usize,
     pub msg_len: usize,
     pub sub_index: u32,
+}
+
+impl SubmessageMeta {
+    /// Return `true` when preserving exact decoded precision requires `float64`
+    /// (`bitsPerValue > 24` or IEEE 64/128-bit float packing).
+    #[inline]
+    pub fn needs_float64(&self) -> bool {
+        self.bits_per_value > 24 || self.ieee_precision.is_some_and(|p| p >= 2)
+    }
 }
 
 /// Scalar or MARS range value used in [`FilterClause`] choices.
@@ -2316,7 +2326,7 @@ fn extract_grib1_meta<'a>(
         .and_then(|c| c.md5_hex.get(&sub.md5_grid_section).cloned())
         .unwrap_or_else(|| hex_lower_16(&sub.md5_grid_section));
 
-    let (packing_type, bits_per_value) = parse_grib1_packing(sec4);
+    let (packing_type, bits_per_value, ieee_precision) = parse_grib1_packing(sec4);
     let bitmap_present = grib1_bitmap_present(sec3);
     let number_of_missing = if bitmap_present {
         grib1_number_of_missing(sec3, grid.number_of_points)
@@ -2331,6 +2341,7 @@ fn extract_grib1_meta<'a>(
         packing_type,
         bits_per_value,
         drt_number: None,
+        ieee_precision,
         missing_value: 9999.0,
         bitmap_present,
         number_of_missing,
@@ -2364,9 +2375,9 @@ fn extract_grib1_meta<'a>(
     }
 }
 
-fn parse_grib1_packing(sec4: &[u8]) -> (String, u8) {
+fn parse_grib1_packing(sec4: &[u8]) -> (String, u8, Option<u8>) {
     if sec4.len() < 11 {
-        return ("unknown".to_string(), 0);
+        return ("unknown".to_string(), 0, None);
     }
     let data_flag = sec4[3];
     let sh = (data_flag & 0x80) != 0;
@@ -2412,7 +2423,13 @@ fn parse_grib1_packing(sec4: &[u8]) -> (String, u8) {
         "unknown"
     };
 
-    (packing.to_string(), bpv)
+    let ieee_precision = if packing == "grid_ieee" {
+        sec4.get(11).copied()
+    } else {
+        None
+    };
+
+    (packing.to_string(), bpv, ieee_precision)
 }
 
 fn extract_grib2_meta<'a>(
@@ -2512,7 +2529,7 @@ fn extract_grib2_meta<'a>(
         .and_then(|c| c.md5_hex.get(&sub.md5_grid_section).cloned())
         .unwrap_or_else(|| hex_lower_16(&sub.md5_grid_section));
 
-    let (packing_type, bits_per_value, drt_number) = parse_grib2_packing(sec5);
+    let (packing_type, bits_per_value, drt_number, ieee_precision) = parse_grib2_packing(sec5);
     let bitmap_present = grib2_bitmap_present(sec6);
     let number_of_missing = if bitmap_present {
         grib2_number_of_missing(sec5, sec6, grid.number_of_points)
@@ -2561,6 +2578,7 @@ fn extract_grib2_meta<'a>(
         packing_type,
         bits_per_value,
         drt_number,
+        ieee_precision,
         missing_value: 9999.0,
         bitmap_present,
         number_of_missing,
@@ -2594,9 +2612,9 @@ fn extract_grib2_meta<'a>(
     }
 }
 
-fn parse_grib2_packing(sec5: &[u8]) -> (String, u8, Option<u16>) {
+fn parse_grib2_packing(sec5: &[u8]) -> (String, u8, Option<u16>, Option<u8>) {
     if sec5.len() < 11 {
-        return ("unknown".to_string(), 0, None);
+        return ("unknown".to_string(), 0, None, None);
     }
     let drt = u16_be(&sec5[9..11]);
     let bpv = if drt == 4 {
@@ -2605,6 +2623,11 @@ fn parse_grib2_packing(sec5: &[u8]) -> (String, u8, Option<u16>) {
         sec5[19]
     } else {
         0
+    };
+    let ieee_precision = if drt == 4 {
+        sec5.get(11).copied()
+    } else {
+        None
     };
     let name = match drt {
         0 => "grid_simple",
@@ -2624,7 +2647,7 @@ fn parse_grib2_packing(sec5: &[u8]) -> (String, u8, Option<u16>) {
         50001 | 50002 => "grid_second_order",
         _ => "unknown",
     };
-    (name.to_string(), bpv, Some(drt))
+    (name.to_string(), bpv, Some(drt), ieee_precision)
 }
 
 // ============================================================================

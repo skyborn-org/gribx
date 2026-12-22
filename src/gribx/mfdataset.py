@@ -71,7 +71,7 @@ class GribxMultiFileArray(BackendArray):
         self.arrays = list(arrays)
         self.concat_axis = concat_axis
         self.new_axis = bool(new_axis)
-        self.dtype = self.arrays[0].dtype
+        self.dtype = np.result_type(*(arr.dtype for arr in self.arrays))
         if self.new_axis:
             if concat_axis != 0:
                 raise ValueError("new_axis=True only supports concat_axis=0")
@@ -125,6 +125,10 @@ class GribxMultiFileArray(BackendArray):
         )
 
     def _getitem(self, key: tuple[Any, ...]) -> np.ndarray:
+        out = self._getitem_impl(key)
+        return out if out.dtype == self.dtype else out.astype(self.dtype, copy=False)
+
+    def _getitem_impl(self, key: tuple[Any, ...]) -> np.ndarray:
         if self.new_axis:
             ckey = key[0]
             rest = key[1:]
@@ -400,6 +404,8 @@ def _combine_lazy_mfdataset(
             out_dims = ref_var.dims
         lazy_data = xr.core.indexing.LazilyIndexedArray(mf_arr)
         enc = dict(ref_var.encoding)
+        if "dtype" in enc:
+            enc["dtype"] = mf_arr.dtype
         enc["original_shape"] = mf_arr.shape
         enc["preferred_chunks"] = compute_preferred_chunks(
             out_dims, mf_arr.shape, sub_arrays[0].geo_ndim

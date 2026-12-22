@@ -224,6 +224,8 @@ class GribxDataStore(AbstractDataStore):
         definitions_path: Sequence[str] | None = None,
         grib_index: Any = None,
         cf_grid_mapping: bool = False,
+        disambiguate_unknown: bool = False,
+        missing_value_attr: str = "cfgrib",
     ) -> None:
         _ = (lock, indexpath)  # Accepted for cfgrib API parity; gribx is lock-free and indexless.
         self.cf_grid_mapping = bool(cf_grid_mapping)
@@ -242,6 +244,8 @@ class GribxDataStore(AbstractDataStore):
                 cache_geo_coords=cache_geo_coords,
                 values_dtype=values_dtype,
                 fallback=fallback,
+                disambiguate_unknown=disambiguate_unknown,
+                missing_value_attr=missing_value_attr,
             )
         else:
             self.ds = hypercube.open_file(
@@ -263,6 +267,8 @@ class GribxDataStore(AbstractDataStore):
                 cache_geo_coords=cache_geo_coords,
                 values_dtype=values_dtype,
                 fallback=fallback,
+                disambiguate_unknown=disambiguate_unknown,
+                missing_value_attr=missing_value_attr,
             )
 
     def open_store_variable(self, var: hypercube.Variable) -> xr.Variable:
@@ -393,6 +399,8 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         "prefer_local",
         "definitions_path",
         "cf_grid_mapping",
+        "disambiguate_unknown",
+        "missing_value_attr",
     )
 
     def guess_can_open(self, filename_or_obj: Any) -> bool:
@@ -460,6 +468,8 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         prefer_local: bool = False,
         definitions_path: Sequence[str] | None = None,
         cf_grid_mapping: bool = False,
+        disambiguate_unknown: bool = False,
+        missing_value_attr: str = "cfgrib",
     ) -> xr.Dataset:
         store = GribxDataStore(
             filename_or_obj,
@@ -481,6 +491,8 @@ class GribxBackendEntrypoint(BackendEntrypoint):
             prefer_local=prefer_local,
             definitions_path=definitions_path,
             cf_grid_mapping=cf_grid_mapping,
+            disambiguate_unknown=disambiguate_unknown,
+            missing_value_attr=missing_value_attr,
         )
         return _decode_store_to_dataset(
             store,
@@ -492,6 +504,39 @@ class GribxBackendEntrypoint(BackendEntrypoint):
             use_cftime=use_cftime,
             decode_timedelta=decode_timedelta,
         )
+
+    def open_groups_as_dict(
+        self,
+        filename_or_obj: Any,
+        *,
+        group: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, xr.Dataset]:
+        bk, decode_kwargs, forward_kwargs = _merge_open_kwargs(
+            kwargs,
+            caller="open_groups_as_dict",
+        )
+        datasets = _open_datasets_from_config(
+            filename_or_obj,
+            bk,
+            decode_kwargs,
+            chunks=forward_kwargs.get("chunks"),
+        )
+        return _build_datatree_groups_dict(datasets, group=group)
+
+    def open_datatree(
+        self,
+        filename_or_obj: Any,
+        *,
+        group: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        groups_dict = self.open_groups_as_dict(
+            filename_or_obj,
+            group=group,
+            **kwargs,
+        )
+        return _datatree_from_groups_dict(groups_dict)
 
 
 def open_dataset(
@@ -621,6 +666,8 @@ _BACKEND_KWARG_NAMES = frozenset(
         "fallback",
         "cache_index",
         "cf_grid_mapping",
+        "disambiguate_unknown",
+        "missing_value_attr",
         "lock",
         "indexpath",
     }
@@ -673,38 +720,30 @@ def _merge_open_kwargs(
     return bk, decode_kwargs, forward_kwargs
 
 
-def open_datasets(
+def _open_datasets_from_config(
     path: Any,
-    backend_kwargs: dict[str, Any] | None = None,
+    bk: dict[str, Any],
+    decode_kwargs: Mapping[str, Any],
     *,
-    cf_grid_mapping: bool = False,
-    **kwargs: Any,
+    chunks: Any = None,
 ) -> list[xr.Dataset]:
-    """Open a GRIB file, ``bytes`` buffer, or stream grouping incompatible hypercubes into Datasets.
-
-    Reuses a single opened ``GribIndex`` across all ``paramId`` variables and
-    recursive ``DatasetBuildError`` splits, matching ``cfgrib.open_datasets``.
-    """
+    """Build merged per-hypercube ``xr.Dataset`` instances from parsed backend/decode options."""
     source_label = hypercube.source_display_label(path)
-    bk, decode_kwargs, forward_kwargs = _merge_open_kwargs(
-        kwargs,
-        backend_kwargs=backend_kwargs,
-        cf_grid_mapping=cf_grid_mapping,
-        caller="open_datasets",
-    )
-    squeeze = bk.get("squeeze", True)
-    bk["squeeze"] = False
-    chunks = forward_kwargs.get("chunks")
+    bk_work = dict(bk)
+    squeeze = bk_work.get("squeeze", True)
+    bk_work["squeeze"] = False
 
-    read_keys = list(bk.get("read_keys", ()))
-    errors = bk.get("errors", "warn")
-    prefer_local = bk.get("prefer_local", False)
-    definitions_path = bk.get("definitions_path", None)
-    time_dims = tuple(bk.get("time_dims", ("time", "step")))
-    extra_coords = bk.get("extra_coords", None)
-    ignore_keys = set(bk.get("ignore_keys", ()))
-    base_fbk = dict(bk.get("filter_by_keys", {}))
-    cache_index = bk.get("cache_index", True)
+    read_keys = list(bk_work.get("read_keys", ()))
+    errors = bk_work.get("errors", "warn")
+    prefer_local = bk_work.get("prefer_local", False)
+    definitions_path = bk_work.get("definitions_path", None)
+    time_dims = tuple(bk_work.get("time_dims", ("time", "step")))
+    extra_coords = bk_work.get("extra_coords", None)
+    ignore_keys = set(bk_work.get("ignore_keys", ()))
+    base_fbk = dict(bk_work.get("filter_by_keys", {}))
+    cache_index = bk_work.get("cache_index", True)
+    disambiguate_unknown = bool(bk_work.get("disambiguate_unknown", False))
+    hypercube._validate_missing_value_attr(str(bk_work.get("missing_value_attr", "cfgrib")))
 
     grib_index, is_partial_filtered = hypercube._open_grib_index_with_status(
         path,
@@ -737,15 +776,19 @@ def open_datasets(
     )
 
     raw_datasets: list[xr.Dataset] = []
-    for param_id, param_index in sorted(
-        root_index.partition_by("paramId"), key=lambda item: item[0]
+    for param_id, param_index, _ in sorted(
+        hypercube._partition_variable_groups(
+            root_index,
+            disambiguate_unknown=disambiguate_unknown,
+        ),
+        key=lambda item: (item[0], item[2] or ""),
     ):
-        param_bk = bk.copy()
+        param_bk = bk_work.copy()
         param_fbk = dict(base_fbk)
         param_fbk["paramId"] = param_id
         param_bk["filter_by_keys"] = param_fbk
         raw_datasets.extend(
-            _raw_open_datasets_from_index(param_index, source_label, param_bk, decode_kwargs)
+            _raw_open_datasets_from_index(param_index, source_label, param_bk, dict(decode_kwargs))
         )
 
     type_of_level_datasets: dict[str, list[xr.Dataset]] = {}
@@ -772,3 +815,169 @@ def open_datasets(
                 out = apply_preferred_chunks(out, chunks)
             merged.append(out)
     return merged
+
+
+def _sanitize_group_token(value: Any) -> str:
+    if isinstance(value, (float, np.floating)) and float(value).is_integer():
+        text = str(int(float(value)))
+    else:
+        text = str(value)
+    cleaned = "".join(ch if (ch.isalnum() or ch in ("_", "-", ".")) else "_" for ch in text)
+    return cleaned.strip("_") or "unknown"
+
+
+def _dataset_group_token(ds: xr.Dataset, key: str, base_type: str) -> str | None:
+    first_da = next(iter(ds.data_vars.values()), None)
+    if key == "level":
+        if base_type in ds.coords and ds.coords[base_type].ndim == 0:
+            val = ds.coords[base_type].to_numpy().item()
+            return _sanitize_group_token(val)
+        if first_da is not None and "GRIB_level" in first_da.attrs:
+            return _sanitize_group_token(first_da.attrs["GRIB_level"])
+        return None
+    if first_da is not None and f"GRIB_{key}" in first_da.attrs:
+        return _sanitize_group_token(first_da.attrs[f"GRIB_{key}"])
+    if key == "edition" and "GRIB_edition" in ds.attrs:
+        return _sanitize_group_token(ds.attrs["GRIB_edition"])
+    return None
+
+
+def _build_datatree_groups_dict(
+    datasets: list[xr.Dataset],
+    *,
+    group: str | None = None,
+) -> dict[str, xr.Dataset]:
+    """Arrange merged per-hypercube datasets into a coordinate-free root DataTree mapping."""
+    shared_attrs: dict[str, Any] = {}
+    if datasets:
+        candidate_attrs = {k: v for k, v in datasets[0].attrs.items() if k != "history"}
+        for k, v in candidate_attrs.items():
+            if all(k in ds.attrs and ds.attrs[k] == v for ds in datasets[1:]):
+                shared_attrs[k] = v
+
+    groups: dict[str, xr.Dataset] = {"/": xr.Dataset(attrs=shared_attrs)}
+    by_base: dict[str, list[xr.Dataset]] = {}
+    for ds in datasets:
+        first_da = next(iter(ds.data_vars.values()), None)
+        raw_base = (
+            first_da.attrs.get("GRIB_typeOfLevel", "unknown")
+            if first_da is not None
+            else "unknown"
+        )
+        base = _sanitize_group_token(raw_base)
+        by_base.setdefault(base, []).append(ds)
+
+    discriminating_keys = ("stepType", "level", "gridType", "dataType", "edition", "shortName")
+    for base, bucket in by_base.items():
+        if len(bucket) == 1:
+            names = [base]
+        else:
+            names = [base] * len(bucket)
+            for key in discriminating_keys:
+                tokens = [_dataset_group_token(ds, key, base) for ds in bucket]
+                non_null = [t for t in tokens if t is not None]
+                if len(non_null) >= 2 and len(set(non_null)) > 1:
+                    names = [
+                        f"{cur}_{tok}" if tok is not None else cur
+                        for cur, tok in zip(names, tokens)
+                    ]
+                    if len(set(names)) == len(bucket):
+                        break
+
+        for name, ds in zip(names, bucket):
+            path = f"/{name}"
+            if path in groups:
+                idx = 2
+                while f"/{name}_{idx}" in groups:
+                    idx += 1
+                path = f"/{name}_{idx}"
+            groups[path] = ds
+
+    if group is None or group in ("", "/"):
+        return groups
+
+    norm = "/" + group.strip("/")
+    if norm not in groups:
+        available = sorted(k for k in groups if k != "/")
+        for ds in datasets:
+            ds.close()
+        raise KeyError(f"group {group!r} not found; available groups: {available!r}")
+
+    selected = groups[norm]
+    for ds in datasets:
+        if ds is not selected:
+            ds.close()
+    return {"/": selected}
+
+
+def _datatree_from_groups_dict(groups_dict: dict[str, xr.Dataset]) -> Any:
+    try:
+        from xarray.backends.common import datatree_from_dict_with_io_cleanup
+
+        return datatree_from_dict_with_io_cleanup(groups_dict)
+    except ImportError:
+        dt_cls = getattr(xr, "DataTree", None)
+        if dt_cls is None:
+            for ds in groups_dict.values():
+                ds.close()
+            raise ImportError("xarray>=2024.10 with DataTree is required for open_datatree()")
+        return dt_cls.from_dict(groups_dict)
+
+
+def open_datasets(
+    path: Any,
+    backend_kwargs: dict[str, Any] | None = None,
+    *,
+    cf_grid_mapping: bool = False,
+    **kwargs: Any,
+) -> list[xr.Dataset]:
+    """Open a GRIB file, ``bytes`` buffer, or stream grouping incompatible hypercubes into Datasets.
+
+    Reuses a single opened ``GribIndex`` across all ``paramId`` variables and
+    recursive ``DatasetBuildError`` splits, matching ``cfgrib.open_datasets``.
+    """
+    bk, decode_kwargs, forward_kwargs = _merge_open_kwargs(
+        kwargs,
+        backend_kwargs=backend_kwargs,
+        cf_grid_mapping=cf_grid_mapping,
+        caller="open_datasets",
+    )
+    return _open_datasets_from_config(
+        path,
+        bk,
+        decode_kwargs,
+        chunks=forward_kwargs.get("chunks"),
+    )
+
+
+def open_datatree(
+    path: Any,
+    *,
+    group: str | None = None,
+    filter_by_keys: Mapping[str, Any] | None = None,
+    backend_kwargs: Mapping[str, Any] | None = None,
+    cf_grid_mapping: bool = False,
+    **kwargs: Any,
+) -> Any:
+    """Open a GRIB file, ``bytes`` buffer, or stream directly as an ``xarray.DataTree``."""
+    merged_kwargs = dict(kwargs)
+    if filter_by_keys is not None:
+        existing_fbk = merged_kwargs.get("filter_by_keys")
+        combined_fbk = dict(existing_fbk) if isinstance(existing_fbk, Mapping) else {}
+        combined_fbk.update(filter_by_keys)
+        merged_kwargs["filter_by_keys"] = combined_fbk
+
+    bk, decode_kwargs, forward_kwargs = _merge_open_kwargs(
+        merged_kwargs,
+        backend_kwargs=backend_kwargs,
+        cf_grid_mapping=cf_grid_mapping,
+        caller="open_datatree",
+    )
+    datasets = _open_datasets_from_config(
+        path,
+        bk,
+        decode_kwargs,
+        chunks=forward_kwargs.get("chunks"),
+    )
+    groups_dict = _build_datatree_groups_dict(datasets, group=group)
+    return _datatree_from_groups_dict(groups_dict)

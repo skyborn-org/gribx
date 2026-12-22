@@ -2439,6 +2439,7 @@ mod tests {
             packing_type: "grid_simple".to_string(),
             bits_per_value: 16,
             drt_number: Some(0),
+            ieee_precision: None,
             missing_value: 9999.0,
             bitmap_present: false,
             number_of_missing: 0,
