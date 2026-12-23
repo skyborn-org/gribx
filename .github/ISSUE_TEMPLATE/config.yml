@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation & User Guide
+    url: https://gribx.readthedocs.io/en/latest/
+    about: Browse installation, xarray backend, CLI, and API documentation.
+  - name: Security Vulnerabilities (Private Reporting)
+    url: https://github.com/skyborn-org/gribx/security/policy
+    about: Please report security issues privately via GitHub Security Advisories instead of public issues.
