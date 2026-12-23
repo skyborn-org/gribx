@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use gribx in academic research or scientific workflows, please cite it using the metadata below."
+title: "gribx: Pure-Rust GRIB1/GRIB2 Engine and Zero-Lock xarray Backend"
+type: software
+authors:
+  - family-names: "Su"
+    given-names: "Qianye"
+    email: "suqianye2000@gmail.com"
+repository-code: "https://github.com/skyborn-org/gribx"
+url: "https://gribx.readthedocs.io/en/latest/"
+license: "Apache-2.0"
+version: "0.8.0"
+keywords:
+  - grib
+  - grib2
+  - eccodes
+  - rust
+  - python
+  - xarray
+  - meteorology
+  - climate
+  - atmospheric-science

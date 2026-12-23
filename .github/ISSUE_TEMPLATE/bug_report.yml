@@ -1,0 +1,94 @@
+name: Bug report
+description: Report incorrect GRIB decoding/encoding, panic, registry mismatch, or xarray/CLI failure
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **gribx**.
+        If this is a security vulnerability, please report it privately via [GitHub Security Advisories](https://github.com/skyborn-org/gribx/security/policy).
+
+  - type: input
+    id: version
+    attributes:
+      label: gribx & Python version
+      description: Output of `python -c "import gribx; print(gribx.__version__)"` and your Python / xarray versions.
+      placeholder: "gribx 0.8.0, Python 3.12.8, xarray 2025.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component / path
+      description: Which subsystem is affected?
+      options:
+        - GRIB2 decoding
+        - GRIB1 decoding
+        - GRIB2 encoder / repacking / writer
+        - xarray backend / hypercube
+        - CLI (gribx ls / dump / copy / info / doctor)
+        - Geo / interpolation / windspharm / spatial
+        - Remote HTTP Range / Polytope
+        - Build / wheel / packaging
+        - Unknown / Multiple
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux (x86_64)
+        - Linux (aarch64)
+        - macOS (arm64 / Apple Silicon)
+        - macOS (x86_64)
+        - Windows (win_amd64)
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug, including any discrepancy against ecCodes / cfgrib if applicable.
+    validations:
+      required: true
+
+  - type: textarea
+    id: mre
+    attributes:
+      label: Minimal reproducible example (MRE)
+      description: Please provide a minimal Python snippet or CLI command that reproduces the issue.
+      placeholder: |
+        ```python
+        import gribx
+
+        with gribx.open_dataset("sample.grib2") as ds:
+            print(ds)
+        ```
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics & traceback
+      description: Please paste the output of `gribx doctor` and (if relevant) `gribx info <file.grib2>`, plus the full traceback.
+      render: shell
+
+  - type: textarea
+    id: sample
+    attributes:
+      label: GRIB metadata or sample provenance
+      description: Data center/product (e.g. ERA5, IFS, GFS, CMIP), `gridType`, `packingType`, file size, or link to a minimal non-restricted test file.
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
