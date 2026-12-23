@@ -1,0 +1,46 @@
+name: Feature request
+description: Suggest a new GRIB template/packing/grid support, API enhancement, or performance improvement
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve **gribx**!
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem statement / use case
+      description: Describe the meteorological/climate workflow, dataset, or GRIB feature that is currently missing or slow.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API or CLI behavior
+      description: Describe the desired Python API, xarray integration, CLI flags, or GRIB specification behavior.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: compatibility
+    attributes:
+      label: Reference / ecosystem alignment
+      description: Select any ecosystems or compatibility targets this relates to.
+      multiple: true
+      options:
+        - ecCodes parity
+        - cfgrib / xarray parity
+        - Pure-Rust extension beyond ecCodes/cfgrib
+        - CLI compatibility (grib_ls / grib_dump / grib_copy / grib_set)
+        - Performance / streaming / low memory
+        - N/A
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives & additional context
+      description: Add any sample headers, WMO/ecCodes table references, or workarounds you have considered.
