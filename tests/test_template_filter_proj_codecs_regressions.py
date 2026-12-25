@@ -280,11 +280,12 @@ def test_issue_241_space_view_j_points_are_consecutive(tmp_path: Path) -> None:
         eccodes.codes_release(gid0)
 
     c0 = gribx.GribIndex.from_bytes(raw_j0).grid_coordinates(0)
-    np.testing.assert_allclose(gx_lats, np.asarray(c0["latitudes"]).T, equal_nan=True)
-    np.testing.assert_allclose(gx_lons, np.asarray(c0["longitudes"]).T, equal_nan=True)
+    # ecCodes space_view keeps row-major [j * nx + i] coordinate order regardless of jPointsAreConsecutive
+    np.testing.assert_allclose(gx_lats.ravel(), np.asarray(c0["latitudes"]).ravel(), equal_nan=True)
+    np.testing.assert_allclose(gx_lons.ravel(), np.asarray(c0["longitudes"]).ravel(), equal_nan=True)
     # In-disk coordinates match ecCodes (ecCodes emits 0.0 for off-disk pixels, gribx emits NaN)
-    in_disk = np.isfinite(gx_lats.T)
-    np.testing.assert_allclose(gx_lats.T[in_disk], ec_lats.reshape(ny, nx)[in_disk], atol=1e-3)
+    in_disk = np.isfinite(gx_lats.ravel())
+    np.testing.assert_allclose(gx_lats.ravel()[in_disk], ec_lats[in_disk], atol=1e-3)
     del ec_lons
 
 

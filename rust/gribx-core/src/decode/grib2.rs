@@ -600,10 +600,58 @@ pub fn count_grib2_complex_missing(
     Ok(bmp_missing + embedded_missing)
 }
 
+#[derive(Debug)]
 pub(crate) enum ComplexInts {
     Const(f64),
     I64(Vec<i64>),
     I128(Vec<i128>),
+}
+
+impl ComplexInts {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_scaled_with_bitmap(
+        &self,
+        bin_scale: f64,
+        ref_val: f64,
+        dec_scale: f64,
+        missing_mgmt: bool,
+        bitmap: Option<BitmapRef<'_>>,
+        n_points: usize,
+        missing_value: f64,
+        out: &mut OutputSlice<'_>,
+    ) -> Result<(), DecodeError> {
+        match self {
+            Self::Const(c) => crate::decode::legacy_packing::fill_constant_with_bitmap(
+                n_points,
+                *c,
+                bitmap,
+                missing_value,
+                out,
+            ),
+            Self::I64(vals) => apply_scaled_i64_with_bitmap(
+                vals,
+                bin_scale,
+                ref_val,
+                dec_scale,
+                missing_mgmt,
+                bitmap,
+                n_points,
+                missing_value,
+                out,
+            ),
+            Self::I128(vals) => apply_scaled_i128_with_bitmap(
+                vals,
+                bin_scale,
+                ref_val,
+                dec_scale,
+                missing_mgmt,
+                bitmap,
+                n_points,
+                missing_value,
+                out,
+            ),
+        }
+    }
 }
 
 pub(crate) struct ComplexUnpacked {
@@ -1332,47 +1380,16 @@ fn decode_grib2_complex(
     }
 
     let unpacked = decode_grib2_complex_to_ints_from_hdr(&hdr, payload)?;
-    match unpacked.ints {
-        ComplexInts::Const(ref_val) => {
-            if let Some(bmp) = bitmap {
-                for i in 0..n_points {
-                    out.set(
-                        i,
-                        if bmp.is_valid(i) {
-                            ref_val
-                        } else {
-                            missing_value
-                        },
-                    );
-                }
-            } else {
-                out.fill(ref_val);
-            }
-            Ok(())
-        }
-        ComplexInts::I64(sec_val) => apply_scaled_i64_with_bitmap(
-            &sec_val,
-            unpacked.bin_scale,
-            unpacked.ref_val,
-            unpacked.dec_scale,
-            unpacked.missing_mgmt != 0,
-            bitmap,
-            n_points,
-            missing_value,
-            out,
-        ),
-        ComplexInts::I128(sec_val) => apply_scaled_i128_with_bitmap(
-            &sec_val,
-            unpacked.bin_scale,
-            unpacked.ref_val,
-            unpacked.dec_scale,
-            unpacked.missing_mgmt != 0,
-            bitmap,
-            n_points,
-            missing_value,
-            out,
-        ),
-    }
+    unpacked.ints.apply_scaled_with_bitmap(
+        unpacked.bin_scale,
+        unpacked.ref_val,
+        unpacked.dec_scale,
+        unpacked.missing_mgmt != 0,
+        bitmap,
+        n_points,
+        missing_value,
+        out,
+    )
 }
 
 /// Port of `DataG22OrderPacking.cc:298-357`.

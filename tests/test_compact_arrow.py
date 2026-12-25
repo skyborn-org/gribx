@@ -879,3 +879,123 @@ def test_arrow_stream_requested_schema_child_validation_and_strided_coords() -> 
     del s_strided, s_contig
     gc.collect()
     assert gribx.arrow_live_stream_count() == baseline
+
+
+def _collect_arrow_stream_cols(stream: Any) -> dict[str, np.ndarray]:
+    """Read msg_index, point_index, latitude, longitude, value columns via Arrow C Stream ABI."""
+    names = list(stream.schema_names)
+    cap = stream.__arrow_c_stream__()
+    cs = CArrowArrayStream.from_address(_PyCapsule_GetPointer(cap, b"arrow_array_stream"))
+    chunks: dict[str, list[np.ndarray]] = {n: [] for n in names}
+    try:
+        while True:
+            batch = CArrowArray()
+            assert cs.get_next(ctypes.byref(cs), ctypes.byref(batch)) == 0
+            if not bool(batch.release):
+                break
+            try:
+                n_rows = int(batch.length)
+                for ci, col_name in enumerate(names):
+                    ch = batch.children[ci].contents
+                    if col_name in ("msg_index", "point_index"):
+                        arr = np.ctypeslib.as_array(
+                            (ctypes.c_int64 * n_rows).from_address(ch.buffers[1])
+                        ).copy()
+                    elif col_name in ("latitude", "longitude"):
+                        arr = np.ctypeslib.as_array(
+                            (ctypes.c_double * n_rows).from_address(ch.buffers[1])
+                        ).copy()
+                    elif col_name == "value":
+                        ctype = ctypes.c_float if stream.dtype == "float32" else ctypes.c_double
+                        arr = np.ctypeslib.as_array(
+                            (ctype * n_rows).from_address(ch.buffers[1])
+                        ).copy()
+                    else:
+                        continue
+                    chunks[col_name].append(arr)
+            finally:
+                batch.release(ctypes.byref(batch))
+    finally:
+        cs.release(ctypes.byref(cs))
+        del cap
+    return {
+        k: np.concatenate(v) if v else np.empty(0)
+        for k, v in chunks.items()
+        if k in ("msg_index", "point_index", "latitude", "longitude", "value")
+    }
+
+
+@pytest.mark.parametrize("j_consec", [0, 1])
+def test_arrow_stream_alternative_row_scanning_odd_row_alignment(j_consec: int) -> None:
+    ni, nj = 5, 4
+    n = ni * nj
+    raw_vals = np.arange(n, dtype=np.float64)
+    meta = {
+        "gridType": "regular_ll",
+        "Ni": ni,
+        "Nj": nj,
+        "latitudeOfFirstGridPointInDegrees": 30.0,
+        "latitudeOfLastGridPointInDegrees": 0.0,
+        "longitudeOfFirstGridPointInDegrees": 0.0,
+        "longitudeOfLastGridPointInDegrees": 40.0,
+        "iDirectionIncrementInDegrees": 10.0,
+        "jDirectionIncrementInDegrees": 10.0,
+        "jPointsAreConsecutive": j_consec,
+        "alternativeRowScanning": 1,
+        "shortName": "t",
+        "dataDate": 20240601,
+        "dataTime": 0,
+    }
+    raw_msg = gribx.encode_grib2_message(raw_vals, meta, packing="simple", bits_per_value=16)
+    two_msgs = raw_msg + raw_msg
+
+    with gribx.open_dataset(raw_msg) as ds:
+        ds_lats = np.asarray(ds["latitude"].values, dtype=np.float64)
+        ds_lons = np.asarray(ds["longitude"].values, dtype=np.float64)
+        ds_vals = np.asarray(ds["t"].values, dtype=np.float64)
+        # Map every (lat, lon) coordinate pair to its ground-truth open_dataset value
+        ref_map: dict[tuple[float, float], float] = {}
+        if j_consec:
+            for i, lon in enumerate(ds_lons):
+                for j, lat in enumerate(ds_lats):
+                    ref_map[(round(float(lat), 6), round(float(lon), 6))] = float(ds_vals[i, j])
+        else:
+            for j, lat in enumerate(ds_lats):
+                for i, lon in enumerate(ds_lons):
+                    ref_map[(round(float(lat), 6), round(float(lon), 6))] = float(ds_vals[j, i])
+
+    # 1. extract_points_arrow_stream on even & odd rows/cols (both default True and explicit False)
+    q_lats = [float(ds_lats[0]), float(ds_lats[1]), float(ds_lats[1]), float(ds_lats[3])]
+    q_lons = [float(ds_lons[0]), float(ds_lons[0]), float(ds_lons[4]), float(ds_lons[1])]
+    for alt_flag in (True, False):
+        pt_stream = gribx.extract_points_arrow_stream(
+            raw_msg,
+            q_lats,
+            q_lons,
+            dtype="float64",
+            apply_alternative_row_scan=alt_flag,
+            include_coords=True,
+        )
+        cols = _collect_arrow_stream_cols(pt_stream)
+        for la, lo, val in zip(cols["latitude"], cols["longitude"], cols["value"]):
+            expected = ref_map[(round(float(la), 6), round(float(lo), 6))]
+            assert float(val) == pytest.approx(expected, abs=1e-4)
+
+    # 2. decode_arrow_stream(..., include_coords=True) aligns (lat, lon) with value on odd rows
+    for alt_flag in (False, True):
+        for bsz in (1, 2):
+            stream = gribx.decode_arrow_stream(
+                two_msgs,
+                dtype="float64",
+                apply_alternative_row_scan=alt_flag,
+                include_coords=True,
+                batch_size=bsz,
+            )
+            cols = _collect_arrow_stream_cols(stream)
+            assert len(cols["value"]) == 2 * n
+            for la, lo, val in zip(cols["latitude"], cols["longitude"], cols["value"]):
+                expected = ref_map[(round(float(la), 6), round(float(lo), 6))]
+                assert float(val) == pytest.approx(expected, abs=1e-4)
+            if alt_flag:
+                np.testing.assert_allclose(cols["value"][:n], ds_vals.ravel(), atol=1e-4)
+

@@ -209,7 +209,7 @@ def extract_points_arrow_stream(
     *,
     indices: int | Sequence[int] | slice | None = None,
     dtype: str = "float64",
-    apply_alternative_row_scan: bool = False,
+    apply_alternative_row_scan: bool = True,
     include_coords: bool = True,
     metadata_keys: Sequence[str] | None = None,
     batch_size: int = 64,

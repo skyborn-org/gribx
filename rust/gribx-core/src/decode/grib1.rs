@@ -6,9 +6,9 @@ use crate::bitstream::{
     codes_pow10, codes_pow2, f32_be, f64_be, ibm_to_f64, signed2, u16_be, u32_be, OutputSlice,
 };
 use crate::decode::extra_codecs::decode_grib1_matrix;
+use crate::decode::grib2::ComplexInts;
 use crate::decode::scanning::{
-    apply_boustrophedonic_in_place, apply_scaled_i64_with_bitmap, grib1_bitmap, unpack_simple_into,
-    BitmapRef,
+    apply_boustrophedonic_in_place, grib1_bitmap, unpack_simple_into, BitmapRef,
 };
 use crate::decode::spectral::{decode_spectral_complex, UnpackedFloatFormat};
 use crate::error::DecodeError;
@@ -269,7 +269,7 @@ pub(crate) fn decode_grib1_second_order_to_ints(
     dec_scale: i32,
     ref_val: f64,
     bitmap: Option<BitmapRef<'_>>,
-) -> Result<(Vec<i64>, f64, f64, f64, bool), DecodeError> {
+) -> Result<(ComplexInts, f64, f64, f64, bool), DecodeError> {
     let n_points = grid.number_of_points;
     let expected_coded = match bitmap {
         Some(bmp) => bmp.count_valid(n_points)?,
@@ -308,17 +308,7 @@ fn decode_grib1_second_order(
     let n_points = grid.number_of_points;
     let (ints, s, ref_val, d, boustrophedonic) =
         decode_grib1_second_order_to_ints(sec4, grid, bin_scale, dec_scale, ref_val, bitmap)?;
-    apply_scaled_i64_with_bitmap(
-        &ints,
-        s,
-        ref_val,
-        d,
-        false,
-        bitmap,
-        n_points,
-        missing_value,
-        out,
-    )?;
+    ints.apply_scaled_with_bitmap(s, ref_val, d, false, bitmap, n_points, missing_value, out)?;
     if boustrophedonic {
         apply_boustrophedonic_in_place(out, grid);
     }

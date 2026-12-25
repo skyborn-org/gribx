@@ -911,3 +911,251 @@ def test_unstructured_coords_strict_validation_empty_multigrid_and_cli_progress(
         assert res_prog.returncode == 0, res_prog.stderr
         assert grib_prog_out.exists()
 
+
+def test_unstructured_dataset_radian_coords_convert_to_degrees() -> None:
+    import gribx
+
+    clat_deg = np.array([10.0, 20.0, 30.0, -15.0], dtype=np.float64)
+    clon_deg = np.array([100.0, 110.0, 120.0, 130.0], dtype=np.float64)
+    vals = np.array([280.0, 285.0, 290.0, 275.0], dtype=np.float64)
+    raw = _synthetic_icon_message(vals, short_name="t")
+
+    for unit_str in ("radian", "rad"):
+        ds_grid = xr.Dataset(
+            {
+                "clat": ("cell", np.deg2rad(clat_deg), {"units": unit_str}),
+                "clon": ("cell", np.deg2rad(clon_deg), {"units": unit_str}),
+            }
+        )
+        with gribx.open_dataset(raw, coords=ds_grid) as ds:
+            np.testing.assert_allclose(ds["latitude"].values, clat_deg, atol=1e-10)
+            np.testing.assert_allclose(ds["longitude"].values, clon_deg, atol=1e-10)
+            np.testing.assert_allclose(ds["t"].values, vals, atol=1e-2)
+
+        pts = gribx.nearest_points(raw, 20.05, 110.05, k=1, coords=ds_grid)
+        assert pts[0]["index"] == 1
+        assert pts[0]["lat"] == pytest.approx(20.0, abs=1e-6)
+        assert pts[0]["lon"] == pytest.approx(110.0, abs=1e-6)
+        assert pts[0]["value"] == pytest.approx(285.0, abs=1e-2)
+
+        ds_poly = gribx.extract_polygon(
+            raw,
+            [(15.0, 105.0), (15.0, 125.0), (35.0, 125.0), (35.0, 105.0)],
+            coords=ds_grid,
+        )
+        try:
+            np.testing.assert_allclose(ds_poly["latitude"].values, [20.0, 30.0], atol=1e-10)
+            np.testing.assert_allclose(ds_poly["t"].values, [285.0, 290.0], atol=1e-2)
+        finally:
+            ds_poly.close()
+
+
+def test_mercator_cf_crs_uses_orientation_of_grid() -> None:
+    import gribx
+    from gribx.cf_crs import cf_crs_from_grid_spec
+
+    vals = np.linspace(260.0, 290.0, 12, dtype=np.float64).reshape(3, 4)
+    cases: list[tuple[str, bytes]] = [
+        (
+            "mercator",
+            gribx.encode_grib2_message(
+                vals.ravel(),
+                {
+                    "gridType": "mercator",
+                    "Ni": 4,
+                    "Nj": 3,
+                    "latitudeOfFirstGridPointInDegrees": 10.0,
+                    "longitudeOfFirstGridPointInDegrees": 5.0,
+                    "latitudeOfLastGridPointInDegrees": 20.0,
+                    "longitudeOfLastGridPointInDegrees": 25.0,
+                    "LaDInDegrees": 20.0,
+                    "orientationOfTheGridInDegrees": 15.0,
+                    "DiInMetres": 50000.0,
+                    "DjInMetres": 50000.0,
+                    "shortName": "t",
+                    "dataDate": 20240601,
+                    "dataTime": 0,
+                },
+                packing="simple",
+                bits_per_value=16,
+            ),
+        ),
+        (
+            "mercator_lam",
+            gribx.encode_grib2_message(
+                vals.ravel(),
+                {
+                    "gridType": "mercator_lam",
+                    "Ni": 4,
+                    "Nj": 3,
+                    "latitudeOfFirstGridPointInDegrees": 10.0,
+                    "longitudeOfFirstGridPointInDegrees": 5.0,
+                    "latitudeOfLastGridPointInDegrees": 20.0,
+                    "longitudeOfLastGridPointInDegrees": 25.0,
+                    "LaDInDegrees": 20.0,
+                    "orientationOfTheGridInDegrees": 15.0,
+                    "DiInMetres": 50000.0,
+                    "DjInMetres": 50000.0,
+                    "shortName": "t",
+                    "dataDate": 20240601,
+                    "dataTime": 0,
+                },
+                packing="simple",
+                bits_per_value=16,
+            ),
+        ),
+        (
+            "mercator_bf",
+            gribx.encode_grib2(
+                np.zeros(68, dtype=np.float64),
+                gridType="mercator_bf",
+                biFourierResolutionParameterN=4,
+                biFourierResolutionParameterM=4,
+                biFourierTruncationType=88,
+                LxInMetres=10000,
+                LuxInMetres=8000,
+                LcxInMetres=1000,
+                LyInMetres=10000,
+                LuyInMetres=8000,
+                LcyInMetres=1000,
+                LaDInDegrees=20.0,
+                orientationOfTheGridInDegrees=15.0,
+                latitudeOfFirstGridPointInDegrees=10.0,
+                longitudeOfFirstGridPointInDegrees=5.0,
+                latitudeOfLastGridPointInDegrees=20.0,
+                longitudeOfLastGridPointInDegrees=25.0,
+                discipline=0,
+                parameterCategory=0,
+                parameterNumber=0,
+                packing="bifourier_complex",
+                bits_per_value=16,
+            ),
+        ),
+        (
+            "grib1_mercator",
+            gribx.encode_grib2(
+                vals,
+                edition=1,
+                gridType="mercator",
+                Ni=4,
+                Nj=3,
+                latitudeOfFirstGridPointInDegrees=10.0,
+                longitudeOfFirstGridPointInDegrees=5.0,
+                latitudeOfLastGridPointInDegrees=20.0,
+                longitudeOfLastGridPointInDegrees=25.0,
+                LaDInDegrees=20.0,
+                orientationOfTheGridInDegrees=15.0,
+                DiInMetres=50000.0,
+                DjInMetres=50000.0,
+                shortName="t",
+                dataDate=20240601,
+                dataTime=0,
+            ),
+        ),
+    ]
+
+    for label, raw in cases:
+        idx = gribx.GribIndex.from_bytes(raw)
+        spec = idx.grid_spec(0)
+        expected_lon0 = 0.0 if label == "grib1_mercator" else 15.0
+        assert spec["orientation_of_grid"] == pytest.approx(expected_lon0, abs=1e-3), label
+        crs_info = cf_crs_from_grid_spec(spec)
+        assert crs_info is not None, label
+        assert crs_info["grid_mapping_name"] == "mercator", label
+        assert crs_info["longitude_of_projection_origin"] == pytest.approx(
+            expected_lon0, abs=1e-3
+        ), label
+        expected_param = (
+            'PARAMETER["Longitude of natural origin",0'
+            if label == "grib1_mercator"
+            else 'PARAMETER["Longitude of natural origin",15'
+        )
+        assert expected_param in crs_info["crs_wkt"], label
+
+
+def test_from_netcdf_and_to_grib_cf_scalar_grid_mapping_data_var(tmp_path: Path) -> None:
+    import importlib.util
+
+    import gribx
+
+    nc_engine = next(
+        (
+            eng
+            for mod, eng in (("netCDF4", "netcdf4"), ("h5netcdf", "h5netcdf"), ("scipy", "scipy"))
+            if importlib.util.find_spec(mod) is not None
+        ),
+        None,
+    )
+    if nc_engine is None:
+        pytest.skip("no NetCDF writer engine available")
+
+    ny, nx = 3, 4
+    vals = np.linspace(270.0, 290.0, ny * nx, dtype=np.float64).reshape(ny, nx)
+    lats_2d = np.linspace(35.0, 45.0, ny)[:, None] + np.zeros((1, nx))
+    lons_2d = np.zeros((ny, 1)) + np.linspace(250.0, 265.0, nx)[None, :]
+    x_m = np.arange(nx, dtype=np.float64) * 50_000.0
+    y_m = np.arange(ny, dtype=np.float64) * 50_000.0
+
+    # Standard CF-1.8 NetCDF layout: scalar `crs` stored as a data_var (not in `coordinates`)
+    ds_cf = xr.Dataset(
+        data_vars={
+            "t": (
+                ("y", "x"),
+                vals,
+                {"units": "K", "standard_name": "air_temperature", "grid_mapping": "crs"},
+            ),
+            "crs": (
+                (),
+                np.int32(0),
+                {
+                    "grid_mapping_name": "lambert_conformal_conic",
+                    "standard_parallel": [30.0, 60.0],
+                    "latitude_of_projection_origin": 40.0,
+                    "longitude_of_central_meridian": 260.0,
+                },
+            ),
+        },
+        coords={
+            "x": ("x", x_m, {"units": "m"}),
+            "y": ("y", y_m, {"units": "m"}),
+            "latitude": (("y", "x"), lats_2d),
+            "longitude": (("y", "x"), lons_2d),
+        },
+    )
+    nc_path = tmp_path / "cf_scalar_crs.nc"
+    ds_cf.to_netcdf(nc_path, engine=nc_engine)
+
+    # 1. Direct to_grib on default xr.open_dataset (decode_coords=True leaves `crs` in data_vars)
+    out_all = tmp_path / "out_all.grib2"
+    out_sel = tmp_path / "out_sel.grib2"
+    with xr.open_dataset(nc_path, engine=nc_engine) as ds_default:
+        assert "crs" in ds_default.data_vars
+        gribx.to_grib(ds_default, out_all, no_warn=True)
+        gribx.to_grib(ds_default, out_sel, variables=["t"], no_warn=True)
+
+    for grib_out in (out_all, out_sel):
+        idx = gribx.GribIndex.open(str(grib_out))
+        assert len(idx) == 1
+        meta = idx.meta_one(0)
+        assert meta["gridType"] == "lambert"
+        assert meta["shortName"] == "t"
+        np.testing.assert_allclose(idx.decode_one(0).reshape(ny, nx), vals, atol=1e-2)
+
+    # 2. CLI `gribx from-netcdf` with decode_coords="all"
+    out_cli = tmp_path / "out_cli.grib2"
+    proc = _run_cli(
+        "from-netcdf",
+        str(nc_path),
+        "-o",
+        str(out_cli),
+        "--engine",
+        nc_engine,
+        "--json",
+    )
+    assert proc.returncode == 0, proc.stderr
+    idx_cli = gribx.GribIndex.open(str(out_cli))
+    assert len(idx_cli) == 1
+    assert idx_cli.meta_one(0)["gridType"] == "lambert"
+    np.testing.assert_allclose(idx_cli.decode_one(0).reshape(ny, nx), vals, atol=1e-2)
+
+
