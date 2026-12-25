@@ -179,6 +179,29 @@ pub fn decode_grib2_jpeg2000(
     missing_value: f64,
     out: &mut OutputSlice<'_>,
 ) -> Result<(), DecodeError> {
+    decode_grib2_jpeg2000_inner(
+        tpl,
+        payload,
+        sub,
+        n_points,
+        n_points,
+        bitmap,
+        missing_value,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_grib2_jpeg2000_inner(
+    tpl: &[u8],
+    payload: &[u8],
+    sub: &SubmessageRef,
+    n_points: usize,
+    max_image_samples: usize,
+    bitmap: Option<BitmapRef<'_>>,
+    missing_value: f64,
+    out: &mut OutputSlice<'_>,
+) -> Result<(), DecodeError> {
     if tpl.len() < 10 {
         return Err(DecodeError::Truncated {
             offset: sub.msg_offset,
@@ -249,12 +272,12 @@ pub fn decode_grib2_jpeg2000(
                 msg: "JPEG2000 image dimensions overflow".to_string(),
             })?;
         if total_samples < n_vals
-            || total_samples > n_points
+            || total_samples > max_image_samples
             || total_samples > crate::j2k::MAX_J2K_SAMPLES
         {
             return Err(DecodeError::InvalidData {
                 msg: format!(
-                    "JPEG2000 dimensions {img_w}x{img_h}={total_samples} outside valid range {n_vals}..={n_points} (cap {})",
+                    "JPEG2000 dimensions {img_w}x{img_h}={total_samples} outside valid range {n_vals}..={max_image_samples} (cap {})",
                     crate::j2k::MAX_J2K_SAMPLES
                 ),
             });
@@ -332,7 +355,8 @@ pub fn decode_grib2_jpeg2000(
     }
 
     // High-precision pure-Rust J2K path (`20..=32`-bit, exact i64 5/3 and f64 9/7 DWT).
-    let decoded = crate::j2k::decode_j2k_u32_with_expected(payload, Some(n_vals))?;
+    let decoded =
+        crate::j2k::decoder::decode_j2k_u32_with_bounds(payload, n_vals, max_image_samples)?;
     if decoded.bit_depth > 32 {
         return Err(DecodeError::PrecisionLimitExceeded {
             bits_per_value: decoded.bit_depth,
@@ -373,6 +397,29 @@ pub fn decode_grib2_png(
     missing_value: f64,
     out: &mut OutputSlice<'_>,
 ) -> Result<(), DecodeError> {
+    decode_grib2_png_inner(
+        tpl,
+        payload,
+        sub,
+        n_points,
+        n_points,
+        bitmap,
+        missing_value,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_grib2_png_inner(
+    tpl: &[u8],
+    payload: &[u8],
+    sub: &SubmessageRef,
+    n_points: usize,
+    max_image_samples: usize,
+    bitmap: Option<BitmapRef<'_>>,
+    missing_value: f64,
+    out: &mut OutputSlice<'_>,
+) -> Result<(), DecodeError> {
     if tpl.len() < 10 {
         return Err(DecodeError::Truncated {
             offset: sub.msg_offset,
@@ -404,7 +451,7 @@ pub fn decode_grib2_png(
         return fill_constant_or_missing(n_points, missing_value, None, missing_value, out);
     }
 
-    let max_png_bytes = n_points
+    let max_png_bytes = max_image_samples
         .saturating_mul(8)
         .saturating_add(1024 * 1024)
         .min(crate::j2k::MAX_J2K_SAMPLES.saturating_mul(2));
@@ -425,10 +472,13 @@ pub fn decode_grib2_png(
         .ok_or_else(|| DecodeError::InvalidData {
             msg: "PNG dimensions overflow".to_string(),
         })?;
-    if hdr_pixels < n_vals || hdr_pixels > n_points || hdr_pixels > crate::j2k::MAX_J2K_SAMPLES {
+    if hdr_pixels < n_vals
+        || hdr_pixels > max_image_samples
+        || hdr_pixels > crate::j2k::MAX_J2K_SAMPLES
+    {
         return Err(DecodeError::InvalidData {
             msg: format!(
-                "PNG dimensions {hdr_w}x{hdr_h}={hdr_pixels} outside valid range {n_vals}..={n_points} (cap {})",
+                "PNG dimensions {hdr_w}x{hdr_h}={hdr_pixels} outside valid range {n_vals}..={max_image_samples} (cap {})",
                 crate::j2k::MAX_J2K_SAMPLES
             ),
         });
@@ -1049,5 +1099,86 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err_png, DecodeError::InvalidData { .. }));
+    }
+
+    #[test]
+    fn padded_bitmap_png_and_20bit_j2k_decode_in_full_and_compact_modes() {
+        let bmp_bytes = [0b1110_0000u8];
+        let bmp = BitmapRef { bytes: &bmp_bytes };
+
+        // 1) Padded 2x2 PNG (4 pixels for 3 valid samples, 4 grid points)
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+            enc.set_color(ColorType::Grayscale);
+            enc.set_depth(BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[10, 20, 30, 0]).unwrap();
+        }
+        let mut tpl_png = vec![0u8; 10];
+        tpl_png[8] = 8;
+
+        let mut dense_png = vec![0.0_f64; 4];
+        decode_grib2_png_inner(
+            &tpl_png,
+            &png_bytes,
+            &dummy_sub(),
+            4,
+            4,
+            Some(bmp),
+            f64::NAN,
+            &mut OutputSlice::F64(&mut dense_png),
+        )
+        .unwrap();
+        assert_eq!(&dense_png[..3], &[10.0, 20.0, 30.0]);
+        assert!(dense_png[3].is_nan());
+
+        let mut compact_png = vec![0.0_f64; 3];
+        decode_grib2_png_inner(
+            &tpl_png,
+            &png_bytes,
+            &dummy_sub(),
+            3,
+            4,
+            None,
+            f64::NAN,
+            &mut OutputSlice::F64(&mut compact_png),
+        )
+        .unwrap();
+        assert_eq!(compact_png, vec![10.0, 20.0, 30.0]);
+
+        // 2) Padded 2x2 20-bit J2K (4 samples for 3 valid samples, 4 grid points)
+        let j2k = crate::j2k::encode_j2k_u32(&[100, 200, 300, 0], 2, 2, 20, false, 255).unwrap();
+        let mut tpl_j2k = vec![0u8; 12];
+        tpl_j2k[8] = 20;
+
+        let mut dense_j2k = vec![0.0_f64; 4];
+        decode_grib2_jpeg2000_inner(
+            &tpl_j2k,
+            &j2k,
+            &dummy_sub(),
+            4,
+            4,
+            Some(bmp),
+            f64::NAN,
+            &mut OutputSlice::F64(&mut dense_j2k),
+        )
+        .unwrap();
+        assert_eq!(&dense_j2k[..3], &[100.0, 200.0, 300.0]);
+        assert!(dense_j2k[3].is_nan());
+
+        let mut compact_j2k = vec![0.0_f64; 3];
+        decode_grib2_jpeg2000_inner(
+            &tpl_j2k,
+            &j2k,
+            &dummy_sub(),
+            3,
+            4,
+            None,
+            f64::NAN,
+            &mut OutputSlice::F64(&mut compact_j2k),
+        )
+        .unwrap();
+        assert_eq!(compact_j2k, vec![100.0, 200.0, 300.0]);
     }
 }

@@ -1222,7 +1222,7 @@ impl SpaceViewGrid {
                 a_q_arr.push(cy * cy + a2_b2 * sy * sy);
             }
 
-            return emit_2d_grid(nx, ny, false, |i, j| {
+            return emit_2d_grid(nx, ny, self.scanning.j_points_are_consecutive, |i, j| {
                 let cos_x = cos_x_arr[i];
                 let sin_x = sin_x_arr[i];
                 let cos_y = cos_y_arr[j];
@@ -1251,7 +1251,7 @@ impl SpaceViewGrid {
             });
         }
 
-        emit_2d_grid(nx, ny, false, |i, j| {
+        emit_2d_grid(nx, ny, self.scanning.j_points_are_consecutive, |i, j| {
             let x_raw = self.axis_x(i, nx, xo_f, rx);
             let y_raw = self.axis_y(j, ny, yo_f, ry);
             let (x, y) = if self.orientation == 0.0 {
@@ -2946,36 +2946,47 @@ mod tests {
                     let (lats, lons) = g.latlons().unwrap();
                     assert_eq!(lats.len(), 15);
                     if let Some((ref r_lats, ref r_lons)) = ref_pair {
-                        for (a, b) in lats.iter().zip(r_lats.iter()) {
-                            assert_eq!(a.to_bits(), b.to_bits());
-                        }
-                        for (a, b) in lons.iter().zip(r_lons.iter()) {
-                            assert_eq!(a.to_bits(), b.to_bits());
+                        for j in 0..3 {
+                            for i in 0..5 {
+                                let rm_idx = j * 5 + i;
+                                let cm_idx = i * 3 + j;
+                                assert_eq!(lats[cm_idx].to_bits(), r_lats[rm_idx].to_bits());
+                                assert_eq!(lons[cm_idx].to_bits(), r_lons[rm_idx].to_bits());
+                            }
                         }
                     } else {
                         ref_pair = Some((lats.clone(), lons.clone()));
                     }
-                    // Row-major [j * nx + i] layout with (nx - 1 - i) and (ny - 1 - j) indexing
-                    // when i_scans_negatively / j_scans_positively are enabled.
+                    let idx_of = |i: usize, j: usize| -> usize {
+                        if j_consec {
+                            i * 3 + j
+                        } else {
+                            j * 5 + i
+                        }
+                    };
+                    // Row-major [j * nx + i] or column-major [i * ny + j] layout with
+                    // (nx - 1 - i) and (ny - 1 - j) indexing when i_scans_negatively /
+                    // j_scans_positively are enabled.
                     let i_sub = if i_neg { 5 - 1 - 1 } else { 1 };
                     let j_zero_y = if j_pos { 3 - 1 } else { 0 };
-                    let k_sub = j_zero_y * 5 + i_sub;
+                    let k_sub = idx_of(i_sub, j_zero_y);
                     assert!(
                         (lons[k_sub] - 9.5).abs() < 1e-11,
                         "scan ({i_neg},{j_pos},{j_consec}) k={k_sub} lon={}",
                         lons[k_sub]
                     );
                     if j_pos {
-                        assert!(lats[i_sub] > lats[2 * 5 + i_sub]);
-                        assert!(lats[2 * 5 + i_sub] < 0.0);
+                        assert!(lats[idx_of(i_sub, 0)] > lats[idx_of(i_sub, 2)]);
+                        assert!(lats[idx_of(i_sub, 2)] < 0.0);
                     } else {
-                        assert!(lats[i_sub] > 0.0);
-                        assert!(lats[2 * 5 + i_sub] < 0.0);
+                        assert!(lats[idx_of(i_sub, 0)] > 0.0);
+                        assert!(lats[idx_of(i_sub, 2)] < 0.0);
                     }
                     let (i_west, i_east) = if i_neg { (2, 4) } else { (0, 2) };
-                    assert!(lons[j_zero_y * 5 + i_west] > 300.0);
+                    assert!(lons[idx_of(i_west, j_zero_y)] > 300.0);
                     assert!(
-                        lons[j_zero_y * 5 + i_east] > 9.5 && lons[j_zero_y * 5 + i_east] < 90.0
+                        lons[idx_of(i_east, j_zero_y)] > 9.5
+                            && lons[idx_of(i_east, j_zero_y)] < 90.0
                     );
                 }
             }
@@ -3367,5 +3378,41 @@ mod tests {
         let (lats, lons) = parsed.latlons().unwrap();
         assert_close_slice(&lats, &ref_lats, 1e-6, "tm_missing_di_dj_lats");
         assert_close_lons(&lons, &ref_lons, 1e-6, "tm_missing_di_dj_lons");
+    }
+
+    #[test]
+    fn space_view_latlons_respects_j_points_are_consecutive() {
+        for orientation in [0.0_f64, 15.0_f64] {
+            let mut row_major = SpaceViewGrid {
+                nx: 4,
+                ny: 3,
+                lap: 0.0,
+                lop: 0.0,
+                dx: 4,
+                dy: 4,
+                xp: 1.5,
+                yp: 1.0,
+                orientation,
+                nr: 6.6107,
+                xo: 0,
+                yo: 0,
+                earth: EarthShape::default(),
+                scanning: ScanningMode::from_bytes(0, 0x00),
+                res_flags: 0x30,
+            };
+            let (rm_lats, rm_lons) = row_major.latlons().unwrap();
+            row_major.scanning.j_points_are_consecutive = true;
+            let (cm_lats, cm_lons) = row_major.latlons().unwrap();
+            let nx = row_major.nx as usize;
+            let ny = row_major.ny as usize;
+            for j in 0..ny {
+                for i in 0..nx {
+                    let rm_idx = j * nx + i;
+                    let cm_idx = i * ny + j;
+                    assert_eq!(cm_lats[cm_idx].to_bits(), rm_lats[rm_idx].to_bits());
+                    assert_eq!(cm_lons[cm_idx].to_bits(), rm_lons[rm_idx].to_bits());
+                }
+            }
+        }
     }
 }
