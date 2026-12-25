@@ -12,7 +12,10 @@ pub use crate::grids_ext::{
     TimeSectionGrid,
 };
 use crate::pdt_ext::{ExtendedPdtSpec, WavePeriodRangePdtInfo, WaveSpectraPdtInfo};
-use crate::projections::{build_projection_section3, EarthShape, ProjectionGrid};
+pub use crate::projections::{
+    build_projection_section3, AlbersGrid, EarthShape, LambertAzimuthalEqualAreaGrid,
+    ProjectionGrid, ScanningMode, SpaceViewGrid, TransverseMercatorGrid,
+};
 
 #[derive(Debug, Clone)]
 pub enum GridSpec {
@@ -147,6 +150,26 @@ pub enum GridSpec {
 }
 
 impl GridSpec {
+    /// Construct a template-free GDT `3.140` (`lambert_azimuthal_equal_area`) [`GridSpec`].
+    pub fn laea(grid: LambertAzimuthalEqualAreaGrid) -> Self {
+        Self::Projection(Box::new(ProjectionGrid::Laea(grid)))
+    }
+
+    /// Construct a template-free GDT `3.31` (`albers`) [`GridSpec`].
+    pub fn albers(grid: AlbersGrid) -> Self {
+        Self::Projection(Box::new(ProjectionGrid::Albers(grid)))
+    }
+
+    /// Construct a template-free GDT `3.90` (`space_view`) [`GridSpec`].
+    pub fn space_view(grid: SpaceViewGrid) -> Self {
+        Self::Projection(Box::new(ProjectionGrid::SpaceView(grid)))
+    }
+
+    /// Construct a template-free GDT `3.12` (`transverse_mercator`) [`GridSpec`].
+    pub fn transverse_mercator(grid: TransverseMercatorGrid) -> Self {
+        Self::Projection(Box::new(ProjectionGrid::TransverseMercator(grid)))
+    }
+
     pub fn expected_points(&self) -> Result<(usize, Option<u32>, Option<u32>), EncodeError> {
         let checked_mul = |a: u32, b: u32| -> Result<usize, EncodeError> {
             (a as usize)
@@ -2286,5 +2309,142 @@ mod tests {
         assert_eq!(parsed.grid_type, "healpix");
         assert!(!parsed.earth_is_oblate);
         assert_eq!(parsed.earth_radius_metres, Some(6_371_000.0));
+    }
+
+    #[test]
+    fn template_free_projection_gridspec_roundtrip() {
+        use crate::decode::decode_submessage;
+        use crate::encode::{encode_grib2_message, InputValues, PackingSpec};
+        use crate::grid::{build_grid_coordinates, GridCoordinates};
+        use crate::header::{extract_submessage_grid, scan_bytes};
+
+        let earth = EarthShape::Sphere {
+            shape_code: 6,
+            radius_m: 6_371_229.0,
+        };
+        let scanning = ScanningMode::from_bytes(0x30, 0x00);
+
+        let cases: Vec<(&str, GridSpec)> = vec![
+            (
+                "lambert_azimuthal_equal_area",
+                GridSpec::laea(LambertAzimuthalEqualAreaGrid {
+                    nx: 3,
+                    ny: 2,
+                    lat_first: 45.0,
+                    lon_first: 5.0,
+                    standard_parallel: 52.0,
+                    central_longitude: 10.0,
+                    dx_metres: 25_000.0,
+                    dy_metres: 25_000.0,
+                    earth,
+                    scanning,
+                    res_flags: 0x30,
+                }),
+            ),
+            (
+                "albers",
+                GridSpec::albers(AlbersGrid {
+                    nx: 3,
+                    ny: 2,
+                    lat_first: 30.0,
+                    lon_first: 250.0,
+                    lad: 35.0,
+                    lov: 265.0,
+                    dx_metres: 30_000.0,
+                    dy_metres: 30_000.0,
+                    projection_centre_flag: 0,
+                    latin1: 29.5,
+                    latin2: 45.5,
+                    lat_south_pole: -90.0,
+                    lon_south_pole: 0.0,
+                    earth,
+                    scanning,
+                    res_flags: 0x30,
+                }),
+            ),
+            (
+                "space_view",
+                GridSpec::space_view(SpaceViewGrid {
+                    nx: 3,
+                    ny: 2,
+                    lap: 0.0,
+                    lop: 0.0,
+                    dx: 3600,
+                    dy: 3600,
+                    xp: 1.0,
+                    yp: 0.5,
+                    orientation: 0.0,
+                    nr: 6.610839,
+                    xo: 0,
+                    yo: 0,
+                    earth,
+                    scanning,
+                    res_flags: 0x30,
+                }),
+            ),
+            (
+                "transverse_mercator",
+                GridSpec::transverse_mercator(TransverseMercatorGrid {
+                    ni: 3,
+                    nj: 2,
+                    lat0: 0.0,
+                    lon0: 9.0,
+                    scale_factor: 0.9996,
+                    false_easting: 500_000.0,
+                    false_northing: 0.0,
+                    di_metres: 10_000.0,
+                    dj_metres: 10_000.0,
+                    x1: 480_000.0,
+                    y1: 5_200_000.0,
+                    x2: 500_000.0,
+                    y2: 5_210_000.0,
+                    earth,
+                    scanning,
+                    res_flags: 0x30,
+                }),
+            ),
+        ];
+
+        let vals = [270.0_f64, 272.0, 274.0, 276.0, 278.0, 280.0];
+        for (expected_type, grid_spec) in cases {
+            let enc = Grib2EncodeSpec {
+                grid: grid_spec,
+                ..Default::default()
+            };
+            let msg = encode_grib2_message(
+                InputValues::F64(&vals),
+                &enc,
+                PackingSpec::Simple {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                },
+            )
+            .unwrap();
+            let subs = scan_bytes(&msg);
+            assert_eq!(subs.len(), 1);
+            let parsed = extract_submessage_grid(&msg, &subs[0]);
+            assert_eq!(parsed.grid_type, expected_type);
+            let coords = build_grid_coordinates(&parsed).unwrap();
+            assert!(matches!(
+                coords,
+                GridCoordinates::Regular2D { ny: 2, nx: 3, .. }
+            ));
+            let mut decoded = [0.0_f64; 6];
+            let mut out_slice = crate::bitstream::OutputSlice::F64(&mut decoded);
+            decode_submessage(
+                &msg,
+                &subs[0],
+                &parsed,
+                crate::decode::DecodeOptions::default(),
+                &mut out_slice,
+            )
+            .unwrap();
+            for (got, want) in decoded.iter().zip(vals.iter()) {
+                assert!(
+                    (got - want).abs() < 1e-2,
+                    "{expected_type}: {got} vs {want}"
+                );
+            }
+        }
     }
 }

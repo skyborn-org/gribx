@@ -18,6 +18,7 @@ import numpy as np
 from . import GribIndex, _open_lightweight_grib_index
 from ._defs import defs_list_or_none
 from .filter import _compile_mars_matcher
+from .nearest import _resolve_unstructured_coords
 from .hypercube import (
     COORD_ATTRS,
     GribxOnDiskArray,
@@ -449,9 +450,13 @@ def _extract_polygon_single(
     definitions_path: Sequence[str] | None,
     cache_index: bool,
     decode_times: bool,
+    clat: Any = None,
+    clon: Any = None,
+    coords: Any = None,
 ) -> tuple[Any, str | None]:
     import xarray as xr
 
+    has_explicit_coords = clat is not None or clon is not None or coords is not None
     grib_index, source_label, filtered = _resolve_grib_index_source(
         source,
         filter_by_keys=filter_by_keys,
@@ -462,8 +467,17 @@ def _extract_polygon_single(
         errors=errors,
         prefer_local=prefer_local,
         definitions_path=definitions_path,
-        cache_index=cache_index,
+        cache_index=(False if has_explicit_coords else cache_index),
         index_wrapper=_DeferredGeoIndexProxy,
+    )
+    _resolve_unstructured_coords(
+        grib_index,
+        clat=clat,
+        clon=clon,
+        coords=coords,
+        fallback_source=(source if filter_by_keys else None),
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
     )
 
     _, variables, attributes, encoding = build_dataset_components(
@@ -583,6 +597,9 @@ def extract_polygon(
     definitions_path: Sequence[str] | None = None,
     cache_index: bool = True,
     decode_times: bool = True,
+    clat: Any = None,
+    clon: Any = None,
+    coords: Any = None,
 ) -> Any:
     """Extract grid values inside a geographic polygon using pure-Rust ``RangeSpec`` planning and ``JumpPlan``.
 
@@ -617,6 +634,9 @@ def extract_polygon(
             definitions_path=definitions_path,
             cache_index=cache_index,
             decode_times=decode_times,
+            clat=clat,
+            clon=clon,
+            coords=coords,
         )
         return ds
 
@@ -643,6 +663,9 @@ def extract_polygon(
             definitions_path=definitions_path,
             cache_index=cache_index,
             decode_times=decode_times,
+            clat=clat,
+            clon=clon,
+            coords=coords,
         )
         if guard_hash is None:
             guard_hash = part_hash
@@ -715,6 +738,9 @@ def extract_trajectory(
     definitions_path: Sequence[str] | None = None,
     cache_index: bool = True,
     decode_times: bool = True,
+    clat: Any = None,
+    clon: Any = None,
+    coords: Any = None,
 ) -> Any:
     """4D moving-window trajectory extractor across GRIB messages and multi-file archives.
 
@@ -797,6 +823,15 @@ def extract_trajectory(
         gidx, already_filtered = _open_filtered_index(
             src_item,
             fbk=fbk,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+        )
+        _resolve_unstructured_coords(
+            gidx,
+            clat=clat,
+            clon=clon,
+            coords=coords,
+            fallback_source=(src_item if already_filtered else None),
             prefer_local=prefer_local,
             definitions_path=defs_list,
         )
@@ -1124,6 +1159,9 @@ class ExtractionIterator:
         missing_value: float = float("nan"),
         prefer_local: bool = False,
         definitions_path: Sequence[str] | None = None,
+        clat: Any = None,
+        clon: Any = None,
+        coords: Any = None,
     ) -> None:
         if batch_size == "auto":
             self._batch_size_auto = True
@@ -1159,6 +1197,9 @@ class ExtractionIterator:
         self._missing_value = float(missing_value)
         self._prefer_local = prefer_local
         self._defs_list = defs_list_or_none(definitions_path)
+        self._clat = clat
+        self._clon = clon
+        self._coords = coords
 
     def _plan_for_grid(
         self, gidx: GribIndex, msg_idx: int, plan_cache: dict[str, dict[str, Any]]
@@ -1290,6 +1331,15 @@ class ExtractionIterator:
             gidx, already_filtered = _open_filtered_index(
                 src_item,
                 fbk=self._fbk,
+                prefer_local=self._prefer_local,
+                definitions_path=self._defs_list,
+            )
+            _resolve_unstructured_coords(
+                gidx,
+                clat=self._clat,
+                clon=self._clon,
+                coords=self._coords,
+                fallback_source=(src_item if already_filtered else None),
                 prefer_local=self._prefer_local,
                 definitions_path=self._defs_list,
             )

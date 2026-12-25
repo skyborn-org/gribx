@@ -174,7 +174,7 @@ def _build_cf_attrs_and_wkt(
             f'{_deg_param("North pole grid longitude (netCDF CF convention)", np_grid_lon, epsg_unit=True)}],'
             f"{_ELLIPSOIDAL_CS}]"
         )
-    elif grid_type in ("lambert", "lambert_lam", "oblique_lambert"):
+    elif grid_type in ("lambert", "lambert_lam", "oblique_lambert", "lambert_bf"):
         latin1 = float(spec["latin1"]) if spec.get("latin1") is not None else float(spec.get("lad") or 0.0)
         latin2_raw = spec.get("latin2")
         latin2 = float(latin2_raw) if latin2_raw is not None else latin1
@@ -216,7 +216,7 @@ def _build_cf_attrs_and_wkt(
                     _len_param("Northing at false origin", 0.0, 8827),
                 ],
             )
-    elif grid_type in ("polar_stereographic", "polar_stereographic_lam"):
+    elif grid_type in ("polar_stereographic", "polar_stereographic_lam", "polar_stereographic_bf"):
         south_pole = bool(spec.get("south_pole_on_plane", False))
         lat0 = -90.0 if south_pole else 90.0
         lov = _clean_zero(float(spec["lov"]) if spec.get("lov") is not None else 0.0)
@@ -242,7 +242,7 @@ def _build_cf_attrs_and_wkt(
                 _len_param("False northing", 0.0, 8807),
             ],
         )
-    elif grid_type in ("mercator", "mercator_lam"):
+    elif grid_type in ("mercator", "mercator_lam", "mercator_bf"):
         std_par_m = _clean_zero(float(spec["lad"]) if spec.get("lad") is not None else 0.0)
         lon0 = _clean_zero(float(spec["lov"]) if spec.get("lov") is not None else 0.0)
         cf_attrs = {
@@ -410,6 +410,33 @@ def _build_cf_attrs_and_wkt(
                     _len_param("False northing", 0.0, 8807),
                 ],
             )
+    elif grid_type == "equatorial_azimuthal_equidistant":
+        lat0_val = spec.get("lat_tangency")
+        if lat0_val is None:
+            lat0_val = spec.get("lat_first")
+        lon0_val = spec.get("lon_tangency")
+        if lon0_val is None:
+            lon0_val = spec.get("lon_first")
+        lat0 = _clean_zero(float(lat0_val) if lat0_val is not None else 0.0)
+        lon0 = _clean_zero(float(lon0_val) if lon0_val is not None else 0.0)
+        cf_attrs = {
+            "grid_mapping_name": "azimuthal_equidistant",
+            "latitude_of_projection_origin": lat0,
+            "longitude_of_projection_origin": lon0,
+            "false_easting": 0.0,
+            "false_northing": 0.0,
+            **earth_attrs,
+        }
+        wkt = _proj_crs(
+            base_geog,
+            '"Modified Azimuthal Equidistant",ID["EPSG",9832]',
+            [
+                _deg_param("Latitude of natural origin", lat0, 8801),
+                _deg_param("Longitude of natural origin", lon0, 8802),
+                _len_param("False easting", 0.0, 8806),
+                _len_param("False northing", 0.0, 8807),
+            ],
+        )
     elif grid_type == "healpix":
         nside = int(spec["nside"]) if spec.get("nside") is not None else 1
         ordering = str(spec.get("ordering") or "ring")

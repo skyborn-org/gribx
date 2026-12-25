@@ -1,4 +1,4 @@
-"""Pure-Rust-backed ``gribx`` CLI (ls, dump, copy, filter, compare, repack, nearest, count, set, get-data, stats, to-netcdf)."""
+"""Pure-Rust-backed ``gribx`` CLI (ls, dump, copy, filter, compare, repack, nearest, count, set, get-data, stats, to-netcdf, from-netcdf)."""
 
 from __future__ import annotations
 
@@ -1134,6 +1134,104 @@ def _cmd_to_netcdf(args: argparse.Namespace) -> int:
     return 0
 
 
+def _collect_nc_var_names(nc_obj: Any, variables: Sequence[str] | None) -> list[str]:
+    if variables is not None:
+        return list(variables)
+    if hasattr(nc_obj, "subtree"):
+        names: list[str] = []
+        seen: set[str] = set()
+        for node in nc_obj.subtree:
+            local_ds = node.to_dataset(inherit=False)
+            for v in local_ds.data_vars:
+                sv = str(v)
+                if sv not in seen:
+                    seen.add(sv)
+                    names.append(sv)
+        return names
+    return [str(v) for v in nc_obj.data_vars]
+
+
+def _cmd_from_netcdf(args: argparse.Namespace) -> int:
+    if args.output is not None:
+        output_path = args.output
+    elif args.output_path is not None:
+        output_path = args.output_path
+    else:
+        raise ValueError("from-netcdf requires <output> or -o/--output")
+
+    try:
+        import xarray as xr
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("from-netcdf requires xarray to be installed") from exc
+
+    from .writer import to_grib
+
+    engine = _pick_netcdf_engine(args.engine)
+    target = Path(output_path)
+    parent = target.parent if str(target.parent) else Path(".")
+    parent.mkdir(parents=True, exist_ok=True)
+
+    variables: list[str] | None = None
+    if args.var:
+        variables = []
+        for raw_v in args.var:
+            for item in _split_top_level_commas(raw_v):
+                tok = item.strip()
+                if tok:
+                    variables.append(tok)
+
+    grib_keys = _parse_set_key_overrides(args.set) if args.set else None
+
+    dt_cls = getattr(xr, "DataTree", None)
+    nc_obj: Any
+    if dt_cls is not None and engine != "scipy":
+        try:
+            nc_obj = xr.open_datatree(args.input_path, engine=cast(Any, engine))
+        except Exception:
+            nc_obj = xr.open_dataset(args.input_path, engine=cast(Any, engine))
+    else:
+        nc_obj = xr.open_dataset(args.input_path, engine=cast(Any, engine))
+
+    try:
+        var_names = _collect_nc_var_names(nc_obj, variables)
+        write_kwargs: dict[str, Any] = {
+            "no_warn": bool(args.no_warn or args.quiet or args.json),
+            "grib_keys": grib_keys,
+            "template": args.template,
+            "variables": variables,
+            "compression": args.compression,
+            "compression_level": args.compression_level,
+            "progress": _resolve_cli_progress(args),
+        }
+        if args.packing is not None:
+            write_kwargs["packing"] = args.packing
+        if args.bits_per_value is not None:
+            write_kwargs["bits_per_value"] = args.bits_per_value
+        if args.decimal_scale is not None:
+            write_kwargs["decimal_scale_factor"] = args.decimal_scale
+        if args.edition is not None:
+            write_kwargs["edition"] = args.edition
+        to_grib(nc_obj, target, **write_kwargs)
+    finally:
+        nc_obj.close()
+
+    bytes_written = target.stat().st_size
+    report = {
+        "input_path": str(args.input_path),
+        "output_path": str(target),
+        "engine": engine,
+        "variables": var_names,
+        "bytes_written": bytes_written,
+    }
+    if args.json:
+        _write_line(json.dumps(report, indent=2))
+    elif not args.quiet:
+        _write_line(
+            f"Converted {args.input_path} -> {target} ({bytes_written} bytes, engine={engine}, vars={len(var_names)})"
+        )
+    return 0
+
+
 def _cmd_validate(args: argparse.Namespace) -> int:
     target = args.paths[0] if len(args.paths) == 1 else args.paths
     result = check_grib(target, strict=args.strict, workers=args.workers)
@@ -1746,6 +1844,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_nc.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
     p_nc.add_argument("--json", action="store_true", help="Emit JSON report.")
     p_nc.set_defaults(func=_cmd_to_netcdf)
+
+    # from-netcdf
+    p_fnc = sub.add_parser("from-netcdf", help="Convert a NetCDF file (Dataset or DataTree) to GRIB1/GRIB2.")
+    p_fnc.add_argument("input_path", help="Input NetCDF file path.")
+    p_fnc.add_argument("output_path", nargs="?", default=None, help="Output GRIB file path.")
+    p_fnc.add_argument("-o", "--output", default=None, help="Explicit output GRIB path (written atomically).")
+    p_fnc.add_argument("--engine", default=None, choices=["netcdf4", "h5netcdf", "scipy"], help="NetCDF backend.")
+    p_fnc.add_argument("-v", "--var", action="append", default=[], help="Variable name(s) to encode (repeatable).")
+    p_fnc.add_argument("--packing", default=None, help="GRIB packing type (e.g. simple, ccsds, complex, ieee).")
+    p_fnc.add_argument("--bits-per-value", type=int, default=None, help="Bits per coded value.")
+    p_fnc.add_argument("--decimal-scale", type=int, default=None, help="Decimal scale factor.")
+    p_fnc.add_argument("--edition", type=int, default=None, choices=[1, 2], help="Target GRIB edition (1 or 2).")
+    p_fnc.add_argument("--template", default=None, help="Optional GRIB template file path.")
+    p_fnc.add_argument("-s", "--set", action="append", default=[], help="GRIB key=value metadata override.")
+    _add_compression_args(p_fnc)
+    p_fnc.add_argument("--no-warn", action="store_true", help="Suppress writer fallback warnings.")
+    p_fnc.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
+    p_fnc.add_argument("--json", action="store_true", help="Emit JSON report.")
+    p_fnc.set_defaults(func=_cmd_from_netcdf)
 
     # validate
     p_val = sub.add_parser(
