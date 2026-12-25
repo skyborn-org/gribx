@@ -2268,7 +2268,8 @@ pub fn append_bifourier_complex_sections_5_6_7<'a>(
     laplacian: Option<f64>,
 ) -> Result<(), EncodeError> {
     use crate::decode::bifourier::{
-        bifourier_sub_count, compute_truncations, is_in_subtruncation, BiFourierTruncationType,
+        bifourier_coeff_bounds, bifourier_sub_count, checked_bifourier_coeff_count,
+        compute_truncations_bounded, is_in_subtruncation, BiFourierTruncationType,
     };
 
     if bits_per_value > 64 {
@@ -2301,21 +2302,29 @@ pub fn append_bifourier_complex_sections_5_6_7<'a>(
     let sj = sub_j as usize;
     let keep_axes = packing_mode_for_axes != 0 && packing_mode_for_axes != 255;
 
-    let (itrunc_bif, _) = compute_truncations(bif_trunc, bi, bj);
-    let (itrunc_sub, jtrunc_sub) = compute_truncations(sub_trunc, si, sj);
-
-    let mut n_vals_bif = 0usize;
-    for &lim in &itrunc_bif {
-        if lim >= 0 {
-            n_vals_bif += 4 * (lim as usize + 1);
-        }
+    let (min_vals, max_vals) = bifourier_coeff_bounds(bif_trunc, bi, bj)
+        .map_err(|e| EncodeError::InvalidParameter { msg: e.to_string() })?;
+    if values.len() < min_vals || values.len() > max_vals {
+        return Err(EncodeError::GridSizeMismatch {
+            expected: if values.len() < min_vals {
+                min_vals
+            } else {
+                max_vals
+            },
+            actual: values.len(),
+        });
     }
+    let n_vals_bif = checked_bifourier_coeff_count(bif_trunc, bi, bj)
+        .map_err(|e| EncodeError::InvalidParameter { msg: e.to_string() })?;
     if values.len() != n_vals_bif {
         return Err(EncodeError::GridSizeMismatch {
             expected: n_vals_bif,
             actual: values.len(),
         });
     }
+
+    let (itrunc_bif, _) = compute_truncations_bounded(bif_trunc, bi, bj, 0, bj);
+    let (itrunc_sub, jtrunc_sub) = compute_truncations_bounded(sub_trunc, si, sj, bi, bj);
 
     let mut vals = Vec::with_capacity(n_vals_bif);
     match values {
@@ -2350,33 +2359,60 @@ pub fn append_bifourier_complex_sections_5_6_7<'a>(
         l
     } else {
         // Compute optimal Laplacian exponent matching DataG2BifourierPacking.cc::laplam
-        let kmax = 1 + bi * bi + bj * bj;
-        let mut itab1 = vec![0isize; kmax];
-        let mut itab2 = Vec::new();
-        for (j, &lim) in itrunc_bif.iter().enumerate().take(bj + 1) {
-            if lim < 0 {
-                continue;
-            }
-            for i in 0..=(lim as usize) {
-                if !is_in_subtruncation(i, j, si, sj, &itrunc_sub, &jtrunc_sub, keep_axes) {
-                    let kk = i * i + j * j;
-                    if kk > 0 {
-                        itab1[kk] = 1;
+        let kmax_opt = bi
+            .checked_mul(bi)
+            .and_then(|b2| bj.checked_mul(bj).and_then(|j2| b2.checked_add(j2)))
+            .and_then(|s| s.checked_add(1))
+            .filter(|&kmax| kmax <= values.len());
+
+        let (itab2, znorm) = if let Some(kmax) = kmax_opt {
+            let mut itab1 = vec![0isize; kmax];
+            let mut itab2 = Vec::new();
+            for (j, &lim) in itrunc_bif.iter().enumerate().take(bj + 1) {
+                if lim < 0 {
+                    continue;
+                }
+                for i in 0..=(lim as usize) {
+                    if !is_in_subtruncation(i, j, si, sj, &itrunc_sub, &jtrunc_sub, keep_axes) {
+                        let kk = i * i + j * j;
+                        if kk > 0 {
+                            itab1[kk] = 1;
+                        }
                     }
                 }
             }
-        }
-        for (k, slot) in itab1.iter_mut().enumerate() {
-            if *slot != 0 {
-                *slot = itab2.len() as isize;
-                itab2.push(k);
+            for (k, slot) in itab1.iter_mut().enumerate() {
+                if *slot != 0 {
+                    *slot = itab2.len() as isize;
+                    itab2.push(k);
+                }
             }
-        }
-        let lmax = itab2.len();
-        if lmax <= 1 {
-            0.0
-        } else {
+            let lmax = itab2.len();
             let mut znorm = vec![0.0_f64; lmax];
+            if lmax > 1 {
+                let mut isp = 0usize;
+                for (j, &lim) in itrunc_bif.iter().enumerate().take(bj + 1) {
+                    if lim < 0 {
+                        continue;
+                    }
+                    for i in 0..=(lim as usize) {
+                        if !is_in_subtruncation(i, j, si, sj, &itrunc_sub, &jtrunc_sub, keep_axes) {
+                            let kk = i * i + j * j;
+                            if kk > 0 {
+                                let ll = itab1[kk] as usize;
+                                for m in 0..4 {
+                                    znorm[ll] = znorm[ll].max(vals[isp + m].abs());
+                                }
+                            }
+                        }
+                        isp += 4;
+                    }
+                }
+            }
+            (itab2, znorm)
+        } else {
+            let mut kk_norm: std::collections::BTreeMap<usize, f64> =
+                std::collections::BTreeMap::new();
             let mut isp = 0usize;
             for (j, &lim) in itrunc_bif.iter().enumerate().take(bj + 1) {
                 if lim < 0 {
@@ -2386,15 +2422,24 @@ pub fn append_bifourier_complex_sections_5_6_7<'a>(
                     if !is_in_subtruncation(i, j, si, sj, &itrunc_sub, &jtrunc_sub, keep_axes) {
                         let kk = i * i + j * j;
                         if kk > 0 {
-                            let ll = itab1[kk] as usize;
+                            let entry = kk_norm.entry(kk).or_insert(0.0);
                             for m in 0..4 {
-                                znorm[ll] = znorm[ll].max(vals[isp + m].abs());
+                                *entry = entry.max(vals[isp + m].abs());
                             }
                         }
                     }
                     isp += 4;
                 }
             }
+            let itab2: Vec<usize> = kk_norm.keys().copied().collect();
+            let znorm: Vec<f64> = kk_norm.values().copied().collect();
+            (itab2, znorm)
+        };
+        let lmax = itab2.len();
+        if lmax <= 1 {
+            0.0
+        } else {
+            let mut znorm = znorm;
             const ZEPS: f64 = 1.0e-15;
             let mut zw = vec![0.0_f64; lmax];
             for l in 0..lmax {
@@ -2487,14 +2532,39 @@ pub fn append_bifourier_complex_sections_5_6_7<'a>(
     } else {
         8usize
     };
-    let hsize = n_vals_sub * elem_bytes;
+    let n_vals_bif_u32 = u32::try_from(n_vals_bif).map_err(|_| EncodeError::InvalidParameter {
+        msg: format!("Template 5.53 coefficient count {n_vals_bif} exceeds u32::MAX"),
+    })?;
+    let n_vals_sub_u32 = u32::try_from(n_vals_sub).map_err(|_| EncodeError::InvalidParameter {
+        msg: format!("Template 5.53 subset count {n_vals_sub} exceeds u32::MAX"),
+    })?;
+    let hsize =
+        n_vals_sub
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| EncodeError::InvalidParameter {
+                msg: "Template 5.53 unpacked subset byte size overflow".to_string(),
+            })?;
     let lsize = if sp.is_constant || sp.bpv == 0 || packed_count == 0 {
         0
     } else {
-        (packed_count * sp.bpv as usize).div_ceil(8)
+        packed_count
+            .checked_mul(sp.bpv as usize)
+            .ok_or_else(|| EncodeError::InvalidParameter {
+                msg: "Template 5.53 packed bit count overflow".to_string(),
+            })?
+            .div_ceil(8)
     };
+    let sec7_len = 5usize
+        .checked_add(hsize)
+        .and_then(|v| v.checked_add(lsize))
+        .ok_or_else(|| EncodeError::InvalidParameter {
+            msg: "Template 5.53 Section 7 byte size overflow".to_string(),
+        })?;
+    let sec7_len_u32 = u32::try_from(sec7_len).map_err(|_| EncodeError::InvalidParameter {
+        msg: format!("Template 5.53 Section 7 byte size {sec7_len} exceeds u32::MAX"),
+    })?;
 
-    out.reserve(35 + 6 + 5 + hsize + lsize);
+    out.reserve(35 + 6 + sec7_len);
 
     let s5_start = out.len();
     out.resize(s5_start + 35, 0);
@@ -2502,7 +2572,7 @@ pub fn append_bifourier_complex_sections_5_6_7<'a>(
         let sec5 = &mut out[s5_start..s5_start + 35];
         sec5[0..4].copy_from_slice(&35u32.to_be_bytes());
         sec5[4] = 5;
-        sec5[5..9].copy_from_slice(&(n_vals_bif as u32).to_be_bytes());
+        sec5[5..9].copy_from_slice(&n_vals_bif_u32.to_be_bytes());
         sec5[9..11].copy_from_slice(&53u16.to_be_bytes());
         sec5[11..15].copy_from_slice(&sp.ref_f32.to_be_bytes());
         sec5[15..17].copy_from_slice(&encode_signed2(sp.bin_scale as i64)?);
@@ -2513,7 +2583,7 @@ pub fn append_bifourier_complex_sections_5_6_7<'a>(
         sec5[22..26].copy_from_slice(&encode_signed4(lap_scaled)?);
         sec5[26..28].copy_from_slice(&sub_i.to_be_bytes());
         sec5[28..30].copy_from_slice(&sub_j.to_be_bytes());
-        sec5[30..34].copy_from_slice(&(n_vals_sub as u32).to_be_bytes());
+        sec5[30..34].copy_from_slice(&n_vals_sub_u32.to_be_bytes());
         sec5[34] = unpacked_precision;
     }
 
@@ -2521,8 +2591,7 @@ pub fn append_bifourier_complex_sections_5_6_7<'a>(
     out.extend_from_slice(&[0, 0, 0, 6, 6, 255]);
 
     // Section 7
-    let sec7_len = 5 + hsize + lsize;
-    out.extend_from_slice(&(sec7_len as u32).to_be_bytes());
+    out.extend_from_slice(&sec7_len_u32.to_be_bytes());
     out.push(7);
 
     // High-resolution unpacked IEEE subset first
@@ -3305,5 +3374,54 @@ sys.stdout.buffer.write(struct.pack(f'<{len(vals)}d', *vals))
                 }
             }
         }
+    }
+
+    #[test]
+    fn bifourier_encode_rejects_huge_truncation_without_allocation_and_handles_sparse_laplam() {
+        let vals = vec![1.0_f64; 4];
+        for trunc in [77u8, 88, 99] {
+            let mut out = Vec::new();
+            let err = append_bifourier_complex_sections_5_6_7(
+                &mut out,
+                InputValues::F64(&vals),
+                2_000_000,
+                2_000_000,
+                trunc,
+                1,
+                1,
+                77,
+                1,
+                16,
+                0,
+                1,
+                None,
+            )
+            .unwrap_err();
+            assert!(matches!(err, EncodeError::GridSizeMismatch { .. }));
+        }
+
+        // Elongated strip where 1 + bi^2 + bj^2 > values.len() triggers sparse BTreeMap laplam path
+        let bi = 300u32;
+        let strip_vals: Vec<f64> = (0..((bi as usize + 1) * 4))
+            .map(|k| ((k + 1) as f64).recip())
+            .collect();
+        let mut out = Vec::new();
+        append_bifourier_complex_sections_5_6_7(
+            &mut out,
+            InputValues::F64(&strip_vals),
+            bi,
+            0,
+            77,
+            1,
+            0,
+            77,
+            1,
+            16,
+            0,
+            2,
+            None,
+        )
+        .unwrap();
+        assert!(!out.is_empty());
     }
 }

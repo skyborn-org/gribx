@@ -115,17 +115,22 @@ pub fn decode_submessage(
     Ok(())
 }
 
-/// Decode a batch of uniform-grid submessages directly into a preallocated contiguous `f32` buffer.
-///
-/// Uses lock-free Rayon parallelism when `targets.len() > 1`.
-pub fn decode_batch_f32(
+fn decode_batch_inner<T: Send, F>(
     data: &[u8],
     targets: &[(&SubmessageRef, &GridInfo)],
     stride: usize,
-    opts: DecodeOptions,
-    out: &mut [f32],
-) -> Result<(), DecodeError> {
-    let expected = targets.len() * stride;
+    out: &mut [T],
+    decode_one: F,
+) -> Result<(), DecodeError>
+where
+    F: Fn(&[u8], &SubmessageRef, &GridInfo, &mut [T]) -> Result<(), DecodeError> + Sync,
+{
+    let expected = targets
+        .len()
+        .checked_mul(stride)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "batch decode output size overflow".to_string(),
+        })?;
     if out.len() < expected {
         return Err(DecodeError::BufferTooSmall {
             expected,
@@ -142,23 +147,36 @@ pub fn decode_batch_f32(
             });
         }
     }
+    if targets.is_empty() || stride == 0 {
+        return Ok(());
+    }
 
     let slice = &mut out[..expected];
-    if targets.len() <= 1 {
-        for (chunk, &(sub, grid)) in slice.chunks_exact_mut(stride).zip(targets.iter()) {
-            let mut os = OutputSlice::F32(chunk);
-            decode_submessage(data, sub, grid, opts, &mut os)?;
-        }
-        return Ok(());
+    if targets.len() == 1 {
+        let (sub, grid) = targets[0];
+        return decode_one(data, sub, grid, slice);
     }
 
     slice
         .par_chunks_exact_mut(stride)
         .zip(targets.par_iter())
-        .try_for_each(|(chunk, &(sub, grid))| {
-            let mut os = OutputSlice::F32(chunk);
-            decode_submessage(data, sub, grid, opts, &mut os)
-        })
+        .try_for_each(|(chunk, &(sub, grid))| decode_one(data, sub, grid, chunk))
+}
+
+/// Decode a batch of uniform-grid submessages directly into a preallocated contiguous `f32` buffer.
+///
+/// Uses lock-free Rayon parallelism when `targets.len() > 1`.
+pub fn decode_batch_f32(
+    data: &[u8],
+    targets: &[(&SubmessageRef, &GridInfo)],
+    stride: usize,
+    opts: DecodeOptions,
+    out: &mut [f32],
+) -> Result<(), DecodeError> {
+    decode_batch_inner(data, targets, stride, out, |d, sub, grid, chunk| {
+        let mut os = OutputSlice::F32(chunk);
+        decode_submessage(d, sub, grid, opts, &mut os)
+    })
 }
 
 /// Decode a batch of uniform-grid submessages directly into a preallocated contiguous `f64` buffer.
@@ -171,40 +189,10 @@ pub fn decode_batch_f64(
     opts: DecodeOptions,
     out: &mut [f64],
 ) -> Result<(), DecodeError> {
-    let expected = targets.len() * stride;
-    if out.len() < expected {
-        return Err(DecodeError::BufferTooSmall {
-            expected,
-            actual: out.len(),
-        });
-    }
-    for &(sub, g) in targets {
-        let count = decoded_value_count(data, sub, g);
-        if count != stride {
-            return Err(DecodeError::InvalidData {
-                msg: format!(
-                    "batch decode requires uniform grid point count: expected {stride}, got {count}"
-                ),
-            });
-        }
-    }
-
-    let slice = &mut out[..expected];
-    if targets.len() <= 1 {
-        for (chunk, &(sub, grid)) in slice.chunks_exact_mut(stride).zip(targets.iter()) {
-            let mut os = OutputSlice::F64(chunk);
-            decode_submessage(data, sub, grid, opts, &mut os)?;
-        }
-        return Ok(());
-    }
-
-    slice
-        .par_chunks_exact_mut(stride)
-        .zip(targets.par_iter())
-        .try_for_each(|(chunk, &(sub, grid))| {
-            let mut os = OutputSlice::F64(chunk);
-            decode_submessage(data, sub, grid, opts, &mut os)
-        })
+    decode_batch_inner(data, targets, stride, out, |d, sub, grid, chunk| {
+        let mut os = OutputSlice::F64(chunk);
+        decode_submessage(d, sub, grid, opts, &mut os)
+    })
 }
 
 struct DecodeWavePlan {
@@ -435,7 +423,12 @@ fn decode_batch_managed_inner<T: Send, F>(
 where
     F: Fn(&[u8], &[(&SubmessageRef, &GridInfo)], &mut [T]) -> Result<(), DecodeError> + Sync,
 {
-    let expected = targets.len() * stride;
+    let expected = targets
+        .len()
+        .checked_mul(stride)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "batch decode output size overflow".to_string(),
+        })?;
     if out.len() < expected {
         return Err(DecodeError::BufferTooSmall {
             expected,
@@ -1024,5 +1017,104 @@ mod tests {
             .collect();
         assert_eq!(out_managed, expected);
         assert_eq!(out_file, expected);
+    }
+
+    #[test]
+    fn decode_batch_stride_zero_and_checked_mul_guards() {
+        let msg = make_ieee_f64_msg([1.0, 2.0, 3.0, 4.0]);
+        let gf = GribFile::from_bytes(msg);
+        let sub = &gf.submessages()[0];
+        let mut zero_grid = GridInfo::default();
+        zero_grid.number_of_points = 0;
+        let targets_zero = vec![(sub, &zero_grid)];
+        let targets_two_zero = vec![(sub, &zero_grid), (sub, &zero_grid)];
+
+        let mut out32 = Vec::<f32>::new();
+        let mut out64 = Vec::<f64>::new();
+
+        // Empty targets & stride == 0 on all 4 entrypoints
+        decode_batch_f32(gf.as_bytes(), &[], 0, DecodeOptions::default(), &mut out32).unwrap();
+        decode_batch_f64(gf.as_bytes(), &[], 0, DecodeOptions::default(), &mut out64).unwrap();
+        decode_batch_f32_managed(&gf, &[], 0, DecodeOptions::default(), &mut out32).unwrap();
+        decode_batch_f64_managed(&gf, &[], 0, DecodeOptions::default(), &mut out64).unwrap();
+
+        // Single and multi target with stride == 0 & 0-point grid
+        decode_batch_f32(
+            gf.as_bytes(),
+            &targets_zero,
+            0,
+            DecodeOptions::default(),
+            &mut out32,
+        )
+        .unwrap();
+        decode_batch_f64(
+            gf.as_bytes(),
+            &targets_zero,
+            0,
+            DecodeOptions::default(),
+            &mut out64,
+        )
+        .unwrap();
+        decode_batch_f32_managed(&gf, &targets_zero, 0, DecodeOptions::default(), &mut out32)
+            .unwrap();
+        decode_batch_f64_managed(&gf, &targets_zero, 0, DecodeOptions::default(), &mut out64)
+            .unwrap();
+        decode_batch_f32_managed(
+            &gf,
+            &targets_two_zero,
+            0,
+            DecodeOptions::default(),
+            &mut out32,
+        )
+        .unwrap();
+        decode_batch_f64_managed(
+            &gf,
+            &targets_two_zero,
+            0,
+            DecodeOptions::default(),
+            &mut out64,
+        )
+        .unwrap();
+
+        // Non-zero grid point count with stride == 0 returns InvalidData cleanly
+        let mut four_grid = GridInfo::default();
+        four_grid.number_of_points = 4;
+        let targets_four = vec![(sub, &four_grid)];
+        assert!(matches!(
+            decode_batch_f32(
+                gf.as_bytes(),
+                &targets_four,
+                0,
+                DecodeOptions::default(),
+                &mut out32
+            ),
+            Err(DecodeError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            decode_batch_f64_managed(&gf, &targets_four, 0, DecodeOptions::default(), &mut out64),
+            Err(DecodeError::InvalidData { .. })
+        ));
+
+        // Checked overflow on targets.len() * stride
+        assert!(matches!(
+            decode_batch_f32(
+                gf.as_bytes(),
+                &targets_two_zero,
+                usize::MAX,
+                DecodeOptions::default(),
+                &mut out32
+            ),
+            Err(DecodeError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            decode_batch_f64_managed(
+                &gf,
+                &targets_two_zero,
+                usize::MAX,
+                DecodeOptions::default(),
+                &mut out64
+            ),
+            Err(DecodeError::InvalidData { .. })
+        ));
     }
 }

@@ -72,8 +72,20 @@ def resolve_values_dtype(
                 for mid in msg_ids:
                     meta = index.meta_for(mid)
                     bpv = int(meta.get("bitsPerValue") or 0)
-                    prec = int(meta.get("precision") or 0)
-                    if bpv > 24 or (meta.get("packingType") == "grid_ieee" and prec >= 2):
+                    prec = int(
+                        meta.get("precision") or meta.get("unpackedSubsetPrecision") or 0
+                    )
+                    packing = meta.get("packingType")
+                    if bpv > 24 or (
+                        packing
+                        in (
+                            "grid_ieee",
+                            "spectral_ieee",
+                            "spectral_complex",
+                            "bifourier_complex",
+                        )
+                        and prec >= 2
+                    ):
                         return np.dtype("float64")
         return DEFAULT_VALUES_DTYPE
     np_dtype = np.dtype(values_dtype)

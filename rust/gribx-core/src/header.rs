@@ -2747,15 +2747,14 @@ fn parse_grib2_packing(sec5: &[u8]) -> (String, u8, Option<u16>, Option<u8>) {
         return ("unknown".to_string(), 0, None, None);
     }
     let drt = u16_be(&sec5[9..11]);
-    let bpv = if drt == 4 {
-        0
-    } else if sec5.len() > 19 {
-        sec5[19]
-    } else {
-        0
+    let bpv = match drt {
+        4 => 0,
+        200 => sec5.get(11).copied().unwrap_or(0),
+        _ => sec5.get(19).copied().unwrap_or(0),
     };
     let ieee_precision = match drt {
         4 => sec5.get(11).copied(),
+        51 | 53 => sec5.get(34).copied(),
         50000 => sec5.get(28).copied(),
         _ => None,
     };
@@ -6255,5 +6254,74 @@ mod tests {
             Some(720.0)
         );
         assert_eq!(from_grib_step_post(&StepValue::Int(1), 3), Some(720.0));
+    }
+
+    #[test]
+    fn drt_200_bpv_and_drt_51_53_precision_metadata() {
+        // DRT 5.200: sec5[11] is bitsPerValue (8), sec5[19] is high byte of levelValues[1] (>24)
+        let mut s5_200 = vec![0u8; 21];
+        s5_200[9..11].copy_from_slice(&200u16.to_be_bytes());
+        s5_200[11] = 8;
+        s5_200[19] = 28;
+        let (pt, bpv, drt, prec) = parse_grib2_packing(&s5_200);
+        assert_eq!(pt, "grid_run_length");
+        assert_eq!(bpv, 8);
+        assert_eq!(drt, Some(200));
+        assert_eq!(prec, None);
+
+        // DRT 5.51 and 5.53: sec5[34] is unpackedSubsetPrecision
+        for (drt_num, expected_pt) in [(51u16, "spectral_complex"), (53u16, "bifourier_complex")] {
+            let mut s5 = vec![0u8; 35];
+            s5[9..11].copy_from_slice(&drt_num.to_be_bytes());
+            s5[19] = 16;
+            s5[34] = 2;
+            let (pt2, bpv2, d2, prec2) = parse_grib2_packing(&s5);
+            assert_eq!(pt2, expected_pt);
+            assert_eq!(bpv2, 16);
+            assert_eq!(d2, Some(drt_num));
+            assert_eq!(prec2, Some(2));
+
+            let mut meta = SubmessageMeta {
+                resolved: resolve_grib2(Registry::global(), &Grib2Fields::default()),
+                grid: GridInfo::default(),
+                packing_type: pt2,
+                bits_per_value: bpv2,
+                drt_number: d2,
+                ieee_precision: prec2,
+                missing_value: 9999.0,
+                bitmap_present: false,
+                number_of_missing: 0,
+                number_of_coded_values: 0,
+                tables_version: None,
+                table2_version: None,
+                local_tables_version: None,
+                significance_of_reference_time: None,
+                production_status: None,
+                type_of_processed_data: None,
+                type_of_generating_process: None,
+                background_process: None,
+                generating_process_identifier: None,
+                missing_value_management_used: None,
+                primary_missing_value_substitute: None,
+                secondary_missing_value_substitute: None,
+                md5_grid_section: String::new(),
+                number: None,
+                total_number: None,
+                direction_number: None,
+                frequency_number: None,
+                number_of_directions: None,
+                number_of_frequencies: None,
+                pv: None,
+                satellite: None,
+                local: None,
+                specialized_pdt: None,
+                msg_offset: 0,
+                msg_len: 0,
+                sub_index: 0,
+            };
+            assert!(meta.needs_float64());
+            meta.ieee_precision = Some(1);
+            assert!(!meta.needs_float64());
+        }
     }
 }

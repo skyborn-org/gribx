@@ -11,7 +11,9 @@ use crate::decode::scanning::{
     apply_boustrophedonic_in_place, apply_scaled_i128_with_bitmap, apply_scaled_i64_with_bitmap,
     expand_matrix_bitmap, unpack_simple_into, BitmapRef,
 };
-use crate::decode::spectral::{decode_spectral_complex, UnpackedFloatFormat};
+use crate::decode::spectral::{
+    decode_spectral_complex, spectral_triangular_count, UnpackedFloatFormat,
+};
 use crate::error::DecodeError;
 use crate::grid::GridInfo;
 use crate::header::SubmessageRef;
@@ -213,20 +215,24 @@ pub fn decode_grib2_spectral_ieee(
         }
     };
 
-    let pen_j = grid.j_param.unwrap_or(0) as usize;
-    let pen_k = grid.k_param.unwrap_or(pen_j as u32) as usize;
-    let pen_m = grid.m_param.unwrap_or(pen_j as u32) as usize;
-    let n_vals = (pen_j + 1) * (pen_j + 2);
+    let pen_j_u32 = grid.j_param.unwrap_or(0);
+    let pen_j = pen_j_u32 as usize;
+    let pen_k = grid.k_param.unwrap_or(pen_j_u32) as usize;
+    let pen_m = grid.m_param.unwrap_or(pen_j_u32) as usize;
+    let n_vals = spectral_triangular_count(pen_j)?;
 
     // Real GRIB2 Template 5.50000 (`spectral_ieee`) stores all `(J+1)*(J+2)` coefficients
     // uncompressed at `unpackedSubsetPrecision` (ecCodes `template.7.50000.def` passes
     // `(J, J, J)` regardless of legacy `TS` in Section 5). Only fall back to `TS`-derived
     // `sub_j` when payload contains a synthetic hybrid packed subset.
-    let (sub_j, sub_k, sub_m) = if payload.len() >= n_vals * fmt.byte_size() {
+    let (sub_j, sub_k, sub_m) = if n_vals
+        .checked_mul(fmt.byte_size())
+        .is_some_and(|need| payload.len() >= need)
+    {
         (pen_j, pen_j, pen_j)
     } else if ts >= 2 {
         let s = (((1.0 + 4.0 * (ts as f64)).sqrt() - 3.0) / 2.0).round() as usize;
-        if (s + 1) * (s + 2) != ts {
+        if spectral_triangular_count(s).ok() != Some(ts) {
             return Err(DecodeError::InvalidData {
                 msg: format!("Template 5.50000 TS={ts} is not a valid triangular truncation count"),
             });
@@ -1012,5 +1018,21 @@ for pt, raw, dec in msgs:
             .unwrap_err();
             assert!(matches!(err, DecodeError::InvalidData { .. }));
         }
+    }
+
+    #[test]
+    fn grib2_spectral_ieee_huge_j_param_returns_error_without_overflow() {
+        let mut tpl = vec![0u8; 18];
+        tpl[13..17].copy_from_slice(&2u32.to_be_bytes()); // TS = 2
+        tpl[17] = 1; // IEEE32
+        let mut grid = GridInfo::default();
+        grid.j_param = Some(u32::MAX);
+        grid.k_param = Some(u32::MAX);
+        grid.m_param = Some(u32::MAX);
+        let sub = make_sub_with_sec5_6_7(0, 29, None, 29, 5, 34);
+        let mut out = vec![0.0_f64; 8];
+        let mut os = OutputSlice::F64(&mut out);
+        let err = decode_grib2_spectral_ieee(&tpl, &[0u8; 16], &sub, &grid, &mut os).unwrap_err();
+        assert!(matches!(err, DecodeError::InvalidData { .. }));
     }
 }
