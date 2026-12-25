@@ -694,6 +694,183 @@ def _populate_yx_projected_corners(
         meta.setdefault("longitudeOfLastGridPointInDegrees", _normalize_grib2_lon(lon_last))
 
 
+def _populate_yx_projected_spacing(
+    da: xr.DataArray,
+    y_dim: str,
+    x_dim: str,
+    nx: int,
+    ny: int,
+    meta: dict[str, Any],
+) -> None:
+    """Populate projected grid spacing / bounds from 1D ``x``/``y`` metric coords when omitted."""
+    grid_type = str(meta.get("gridType", "")).strip()
+    if grid_type not in _PROJECTED_FIRST_CORNER_GRIDS or grid_type == "rotated_ll":
+        return
+    if x_dim not in da.coords or y_dim not in da.coords:
+        return
+    xc = da.coords[x_dim]
+    yc = da.coords[y_dim]
+    if xc.ndim != 1 or yc.ndim != 1:
+        return
+    if not (np.issubdtype(xc.dtype, np.number) and np.issubdtype(yc.dtype, np.number)):
+        return
+    x_units = str(xc.attrs.get("units", "")).strip().lower()
+    y_units = str(yc.attrs.get("units", "")).strip().lower()
+    if any(u.startswith("deg") for u in (x_units, y_units)):
+        return
+    x_scale = 1000.0 if x_units in ("km", "kilometre", "kilometer", "kilometres", "kilometers") else 1.0
+    y_scale = 1000.0 if y_units in ("km", "kilometre", "kilometer", "kilometres", "kilometers") else 1.0
+    xv = np.asarray(xc.values, dtype=np.float64) * x_scale
+    yv = np.asarray(yc.values, dtype=np.float64) * y_scale
+    if xv.size >= 2 and np.all(np.isfinite(xv)):
+        dx = float(np.mean(np.abs(np.diff(xv))))
+        if grid_type == "transverse_mercator":
+            meta.setdefault("DiInMetres", dx)
+            meta.setdefault("X1InMetres", float(xv[0]))
+            meta.setdefault("X2InMetres", float(xv[-1]))
+        elif grid_type in ("mercator", "mercator_lam"):
+            meta.setdefault("DiInMetres", dx)
+            meta.setdefault("DxInMetres", dx)
+        else:
+            meta.setdefault("DxInMetres", dx)
+    if yv.size >= 2 and np.all(np.isfinite(yv)):
+        dy = float(np.mean(np.abs(np.diff(yv))))
+        if grid_type == "transverse_mercator":
+            meta.setdefault("DjInMetres", dy)
+            meta.setdefault("Y1InMetres", float(yv[0]))
+            meta.setdefault("Y2InMetres", float(yv[-1]))
+        elif grid_type in ("mercator", "mercator_lam"):
+            meta.setdefault("DjInMetres", dy)
+            meta.setdefault("DyInMetres", dy)
+        else:
+            meta.setdefault("DyInMetres", dy)
+
+
+def _infer_grib_meta_from_cf_grid_mapping(da: xr.DataArray, meta: dict[str, Any]) -> None:
+    """Populate missing GRIB2 Section 3 metadata from a CF ``grid_mapping`` coordinate."""
+    if "gridType" in meta:
+        return
+    gm_name = da.attrs.get("grid_mapping")
+    crs_var = da.coords.get(gm_name) if isinstance(gm_name, str) and gm_name in da.coords else da.coords.get("crs")
+    if crs_var is None or not isinstance(crs_var.attrs, Mapping):
+        return
+    gm = crs_var.attrs
+    gname = str(gm.get("grid_mapping_name") or "").strip()
+    if not gname:
+        return
+
+    if gname == "latitude_longitude":
+        meta.setdefault("gridType", "regular_ll")
+    elif gname == "rotated_latitude_longitude":
+        meta.setdefault("gridType", "rotated_ll")
+        if gm.get("grid_north_pole_latitude") is not None:
+            meta.setdefault("latitudeOfSouthernPoleInDegrees", -float(gm["grid_north_pole_latitude"]))
+        if gm.get("grid_north_pole_longitude") is not None:
+            sp_lon = ((float(gm["grid_north_pole_longitude"]) - 180.0) % 360.0)
+            meta.setdefault("longitudeOfSouthernPoleInDegrees", sp_lon)
+        meta.setdefault("angleOfRotationInDegrees", float(gm.get("north_pole_grid_longitude") or 0.0))
+    elif gname == "lambert_conformal_conic":
+        meta.setdefault("gridType", "lambert")
+        sp = gm.get("standard_parallel")
+        if isinstance(sp, (list, tuple, np.ndarray)) and len(sp) >= 2:
+            meta.setdefault("Latin1InDegrees", float(sp[0]))
+            meta.setdefault("Latin2InDegrees", float(sp[1]))
+        elif sp is not None:
+            meta.setdefault("Latin1InDegrees", float(sp))
+            meta.setdefault("Latin2InDegrees", float(sp))
+        if gm.get("latitude_of_projection_origin") is not None:
+            meta.setdefault("LaDInDegrees", float(gm["latitude_of_projection_origin"]))
+        if gm.get("longitude_of_central_meridian") is not None:
+            meta.setdefault("LoVInDegrees", _normalize_grib2_lon(float(gm["longitude_of_central_meridian"])))
+    elif gname == "polar_stereographic":
+        meta.setdefault("gridType", "polar_stereographic")
+        if gm.get("standard_parallel") is not None:
+            meta.setdefault("LaDInDegrees", float(gm["standard_parallel"]))
+        if gm.get("straight_vertical_longitude_from_pole") is not None:
+            meta.setdefault("LoVInDegrees", _normalize_grib2_lon(float(gm["straight_vertical_longitude_from_pole"])))
+        lat0 = gm.get("latitude_of_projection_origin")
+        if lat0 is not None and float(lat0) < 0.0:
+            meta.setdefault("projectionCentreFlag", 128)
+    elif gname == "mercator":
+        meta.setdefault("gridType", "mercator")
+        if gm.get("standard_parallel") is not None:
+            meta.setdefault("LaDInDegrees", float(gm["standard_parallel"]))
+        if gm.get("longitude_of_projection_origin") is not None:
+            meta.setdefault("orientationOfTheGridInDegrees", _normalize_grib2_lon(float(gm["longitude_of_projection_origin"])))
+    elif gname == "lambert_azimuthal_equal_area":
+        meta.setdefault("gridType", "lambert_azimuthal_equal_area")
+        if gm.get("latitude_of_projection_origin") is not None:
+            meta.setdefault("standardParallelInDegrees", float(gm["latitude_of_projection_origin"]))
+        if gm.get("longitude_of_projection_origin") is not None:
+            meta.setdefault("centralLongitudeInDegrees", float(gm["longitude_of_projection_origin"]))
+    elif gname == "albers_conical_equal_area":
+        meta.setdefault("gridType", "albers")
+        sp = gm.get("standard_parallel")
+        if isinstance(sp, (list, tuple, np.ndarray)) and len(sp) >= 2:
+            meta.setdefault("Latin1InDegrees", float(sp[0]))
+            meta.setdefault("Latin2InDegrees", float(sp[1]))
+        if gm.get("latitude_of_projection_origin") is not None:
+            meta.setdefault("LaDInDegrees", float(gm["latitude_of_projection_origin"]))
+        if gm.get("longitude_of_central_meridian") is not None:
+            meta.setdefault("LoVInDegrees", _normalize_grib2_lon(float(gm["longitude_of_central_meridian"])))
+    elif gname == "transverse_mercator":
+        meta.setdefault("gridType", "transverse_mercator")
+        if gm.get("latitude_of_projection_origin") is not None:
+            meta.setdefault("latitudeOfReferencePointInDegrees", float(gm["latitude_of_projection_origin"]))
+        if gm.get("longitude_of_central_meridian") is not None:
+            meta.setdefault("longitudeOfReferencePointInDegrees", float(gm["longitude_of_central_meridian"]))
+        if gm.get("scale_factor_at_central_meridian") is not None:
+            meta.setdefault("scaleFactorAtReferencePoint", float(gm["scale_factor_at_central_meridian"]))
+        if gm.get("false_easting") is not None:
+            meta.setdefault("XRInMetres", float(gm["false_easting"]))
+        if gm.get("false_northing") is not None:
+            meta.setdefault("YRInMetres", float(gm["false_northing"]))
+    elif gname == "azimuthal_equidistant":
+        meta.setdefault("gridType", "equatorial_azimuthal_equidistant")
+        if gm.get("latitude_of_projection_origin") is not None:
+            meta.setdefault("latitudeOfFirstGridPointInDegrees", float(gm["latitude_of_projection_origin"]))
+        if gm.get("longitude_of_projection_origin") is not None:
+            meta.setdefault("longitudeOfFirstGridPointInDegrees", _normalize_grib2_lon(float(gm["longitude_of_projection_origin"])))
+    elif gname in ("geostationary", "vertical_perspective", "orthographic"):
+        meta.setdefault("gridType", "space_view")
+        if gm.get("latitude_of_projection_origin") is not None:
+            meta.setdefault("LapInDegrees", float(gm["latitude_of_projection_origin"]))
+        if gm.get("longitude_of_projection_origin") is not None:
+            meta.setdefault("LopInDegrees", float(gm["longitude_of_projection_origin"]))
+        if gname == "orthographic":
+            meta.setdefault("NrInRadiusOfEarth", float("inf"))
+        elif gm.get("perspective_point_height") is not None:
+            r_eq = float(gm.get("earth_radius") or gm.get("semi_major_axis") or 6_371_229.0)
+            if r_eq > 0.0:
+                meta.setdefault("NrInRadiusOfEarth", 1.0 + float(gm["perspective_point_height"]) / r_eq)
+    elif gname == "healpix":
+        meta.setdefault("gridType", "healpix")
+        if gm.get("healpix_nside") is not None:
+            meta.setdefault("Nside", int(gm["healpix_nside"]))
+        if gm.get("indexing_scheme") is not None:
+            meta.setdefault("orderingConvention", str(gm["indexing_scheme"]))
+
+    if "shapeOfTheEarth" not in meta:
+        if gm.get("semi_major_axis") is not None and gm.get("semi_minor_axis") is not None:
+            a = float(gm["semi_major_axis"])
+            b = float(gm["semi_minor_axis"])
+            if abs(a - 6_378_137.0) < 1.0 and abs(b - 6_356_752.314) < 1.0:
+                meta["shapeOfTheEarth"] = 4
+            else:
+                meta["shapeOfTheEarth"] = 7
+                meta.setdefault("earthMajorAxisInMetres", a)
+                meta.setdefault("earthMinorAxisInMetres", b)
+        elif gm.get("earth_radius") is not None:
+            r = float(gm["earth_radius"])
+            if abs(r - 6_371_229.0) < 1.0:
+                meta["shapeOfTheEarth"] = 6
+            elif abs(r - 6_367_470.0) < 1.0:
+                meta["shapeOfTheEarth"] = 0
+            else:
+                meta["shapeOfTheEarth"] = 1
+                meta.setdefault("earthRadiusInMetres", r)
+
+
 def _populate_spatial_meta(
     da: xr.DataArray,
     spatial_dims: tuple[str, ...],
@@ -874,6 +1051,7 @@ def _populate_spatial_meta(
                 f"2D ('y', 'x') variable {da.name!r} requires 'GRIB_gridType' or grib_keys['gridType']"
             )
         _populate_yx_projected_corners(da, y_dim, x_dim, ny, nx, meta)
+        _populate_yx_projected_spacing(da, y_dim, x_dim, nx, ny, meta)
 
     # Arrays coming from xarray are already un-alternated and row-major.
     meta["jPointsAreConsecutive"] = 0
@@ -1026,6 +1204,69 @@ def _as_dataset(dataset: xr.Dataset | xr.DataArray) -> xr.Dataset:
                 name = "unknown"
         return dataset.to_dataset(name=name, promote_attrs=False)
     raise TypeError(f"expected xarray.Dataset or xarray.DataArray, got {type(dataset).__name__}")
+
+
+def _extract_write_groups(
+    dataset: Any,
+    variables: Sequence[str] | None,
+) -> list[tuple[dict[str, Any], list[tuple[str, xr.DataArray]]]]:
+    """Normalize a ``Dataset``, ``DataArray``, or ``DataTree`` into ``(global_meta, items)`` groups."""
+    xr_mod = _import_xarray()
+    var_list = [str(v) for v in variables] if variables is not None else None
+    if var_list is not None and not var_list:
+        raise ValueError("cannot write empty variable selection to GRIB2")
+
+    dt_cls = getattr(xr_mod, "DataTree", None)
+    if dt_cls is not None and isinstance(dataset, dt_cls):
+        var_filter = set(var_list) if var_list is not None else None
+        path_attrs: dict[str, dict[str, Any]] = {}
+        groups: list[tuple[dict[str, Any], list[tuple[str, xr.DataArray]]]] = []
+        found_vars: set[str] = set()
+        available_vars: list[str] = []
+
+        for node in dataset.subtree:
+            parent_meta = path_attrs.get(node.parent.path, {}) if node.parent is not None else {}
+            node_meta = dict(parent_meta)
+            node_meta.update(_extract_grib_attrs(node.attrs))
+            path_attrs[node.path] = node_meta
+
+            local_ds = node.to_dataset(inherit=False)
+            if not local_ds.data_vars:
+                continue
+            ds_group = node.to_dataset(inherit=True)
+            local_names = [str(k) for k in local_ds.data_vars]
+            available_vars.extend(local_names)
+            if var_filter is not None:
+                selected = [(k, ds_group[k]) for k in var_list if k in local_ds.data_vars]  # type: ignore[union-attr]
+                found_vars.update(k for k, _ in selected)
+            else:
+                selected = [(k, ds_group[k]) for k in local_names]
+            if selected:
+                groups.append((node_meta, selected))
+
+        if not available_vars:
+            raise ValueError("cannot write empty DataTree with no data variables to GRIB2")
+        if var_list is not None:
+            missing_vars = [v for v in var_list if v not in found_vars]
+            if missing_vars:
+                raise ValueError(
+                    f"variable(s) {missing_vars!r} not found in DataTree; available: {available_vars}"
+                )
+        return groups
+
+    ds = _as_dataset(dataset)
+    if not ds.data_vars:
+        raise ValueError("cannot write empty Dataset with no data variables to GRIB2")
+    if var_list is not None:
+        missing_vars = [v for v in var_list if v not in ds.data_vars]
+        if missing_vars:
+            raise ValueError(
+                f"variable(s) {missing_vars!r} not found in Dataset; available: {list(ds.data_vars)}"
+            )
+        selected_items = [(v, ds[v]) for v in var_list]
+    else:
+        selected_items = [(str(k), v) for k, v in ds.data_vars.items()]
+    return [(_extract_grib_attrs(ds.attrs), selected_items)]
 
 
 def _contiguous_float_array(raw: np.ndarray, *, bits_per_value: int | None) -> np.ndarray:
@@ -1429,6 +1670,7 @@ def _prepare_var_fields(
     meta_base.update(grib_keys)
 
     if not has_template:
+        _infer_grib_meta_from_cf_grid_mapping(da, meta_base)
         _populate_spatial_meta(da, spatial_dims, layout_kind, meta_base)
 
     time_coord = _extract_time_coord(da)
@@ -1964,7 +2206,7 @@ def _resolve_writer_controls(
 
 @overload
 def to_grib(
-    dataset: xr.Dataset | xr.DataArray,
+    dataset: Any,
     path: str | os.PathLike[str],
     mode: str = "wb",
     no_warn: bool = False,
@@ -1994,7 +2236,7 @@ def to_grib(
 
 @overload
 def to_grib(
-    dataset: xr.Dataset | xr.DataArray,
+    dataset: Any,
     path: str | os.PathLike[str],
     mode: str = "wb",
     no_warn: bool = False,
@@ -2024,7 +2266,7 @@ def to_grib(
 
 @overload
 def to_grib(
-    dataset: xr.Dataset | xr.DataArray,
+    dataset: Any,
     path: str | os.PathLike[str],
     mode: str = "wb",
     no_warn: bool = False,
@@ -2053,7 +2295,7 @@ def to_grib(
 
 
 def to_grib(
-    dataset: xr.Dataset | xr.DataArray,
+    dataset: Any,
     path: str | os.PathLike[str],
     mode: str = "wb",
     no_warn: bool = False,
@@ -2079,25 +2321,10 @@ def to_grib(
     quantize_mode: str | None = None, num_threads: int | None = None,
     wavefront_bytes: int | None = None,
 ) -> list[JumpInfo] | None:
-    """Write an ``xarray.Dataset`` or ``xarray.DataArray`` to a GRIB1 or GRIB2 file."""
-    ds = _as_dataset(dataset)
-    if not ds.data_vars:
-        raise ValueError("cannot write empty Dataset with no data variables to GRIB2")
+    """Write an ``xarray.Dataset``, ``xarray.DataArray``, or ``xarray.DataTree`` to a GRIB1 or GRIB2 file."""
     if sub_index < 0:
         raise ValueError(f"sub_index={sub_index} must be >= 0")
-
-    if variables is not None:
-        var_list = [str(v) for v in variables]
-        if not var_list:
-            raise ValueError("cannot write empty variable selection to GRIB2")
-        missing_vars = [v for v in var_list if v not in ds.data_vars]
-        if missing_vars:
-            raise ValueError(
-                f"variable(s) {missing_vars!r} not found in Dataset; available: {list(ds.data_vars)}"
-            )
-        selected_items = [(v, ds[v]) for v in var_list]
-    else:
-        selected_items = [(str(k), v) for k, v in ds.data_vars.items()]
+    write_groups = _extract_write_groups(dataset, variables)
 
     norm_mode = _normalize_mode(mode)
     if append:
@@ -2121,7 +2348,6 @@ def to_grib(
     if resolved_edition == 1 and bundle_submessages:
         raise ValueError("bundle_submessages=True is only supported for GRIB edition 2")
 
-    global_meta = _extract_grib_attrs(ds.attrs)
     clean_grib_keys = ctrl["grib_keys"]
     _apply_extra_grib_controls(
         clean_grib_keys,
@@ -2141,17 +2367,20 @@ def to_grib(
     clean_key_overrides = ctrl["key_overrides"]
     want_jump_info = jump_info_path is not None or bool(return_jump_info)
 
-    if _needs_grib_writer_route(
-        clean_grib_keys,
-        clean_key_overrides,
-        pdt=pdt,
-        wave_spectra=wave_spectra,
-        quantize_bits=quantize_bits,
-        quantize_mode=quantize_mode,
-        num_threads=num_threads,
-        wavefront_bytes=wavefront_bytes,
-        global_meta=global_meta,
-        selected_items=selected_items,
+    if any(
+        _needs_grib_writer_route(
+            clean_grib_keys,
+            clean_key_overrides,
+            pdt=pdt,
+            wave_spectra=wave_spectra,
+            quantize_bits=quantize_bits,
+            quantize_mode=quantize_mode,
+            num_threads=num_threads,
+            wavefront_bytes=wavefront_bytes,
+            global_meta=group_meta,
+            selected_items=group_items,
+        )
+        for group_meta, group_items in write_groups
     ):
         with GribWriter(
             path,
@@ -2178,64 +2407,66 @@ def to_grib(
             progress=progress,
             wavefront_bytes=wavefront_bytes,
         ) as writer:
-            if bundle_submessages and len(selected_items) > 1:
-                writer._write_arrays(
-                    [da for _, da in selected_items],
-                    strict=strict,
-                    bundle_submessages=True,
-                    no_warn=no_warn,
-                    wavefront_bytes=wavefront_bytes,
-                    global_meta=global_meta,
-                )
-            else:
-                for _, da in selected_items:
-                    writer.write_array(
-                        da,
+            for group_meta, group_items in write_groups:
+                if bundle_submessages and len(group_items) > 1:
+                    writer._write_arrays(
+                        [da for _, da in group_items],
                         strict=strict,
-                        bundle_submessages=bundle_submessages,
+                        bundle_submessages=True,
                         no_warn=no_warn,
                         wavefront_bytes=wavefront_bytes,
-                        _global_meta=global_meta,
+                        global_meta=group_meta,
                     )
+                else:
+                    for _, da in group_items:
+                        writer.write_array(
+                            da,
+                            strict=strict,
+                            bundle_submessages=bundle_submessages,
+                            no_warn=no_warn,
+                            wavefront_bytes=wavefront_bytes,
+                            _global_meta=group_meta,
+                        )
         return writer.jump_infos if return_jump_info else None
 
     if template_path is not None:
         if _write_grib_from_template_file is None:
             raise RuntimeError("gribx._gribx_rs extension is not built")
         var_entries = []
-        for var_name, da in selected_items:
-            match_sn, match_cf, match_pid, fb_sn, fb_pid = _resolve_template_match_keys(
-                var_name, da, clean_grib_keys
-            )
-            arr_2d, field_metas = _prepare_var_fields(
-                var_name,
-                da,
-                global_meta,
-                clean_grib_keys,
-                no_warn=no_warn,
-                bits_per_value=resolved_bpv,
-                has_template=True,
-                strip_attr_param=True,
-                definitions_path=defs_list,
-                edition=resolved_edition,
-            )
-            var_entries.append(
-                (
-                    var_name,
-                    match_sn,
-                    match_cf,
-                    match_pid,
-                    fb_sn,
-                    fb_pid,
-                    arr_2d,
-                    field_metas,
-                    resolved_packing,
-                    resolved_bpv,
-                    resolved_dec_scale,
-                    resolved_precision,
-                    None,
+        for group_meta, group_items in write_groups:
+            for var_name, da in group_items:
+                match_sn, match_cf, match_pid, fb_sn, fb_pid = _resolve_template_match_keys(
+                    var_name, da, clean_grib_keys
                 )
-            )
+                arr_2d, field_metas = _prepare_var_fields(
+                    var_name,
+                    da,
+                    group_meta,
+                    clean_grib_keys,
+                    no_warn=no_warn,
+                    bits_per_value=resolved_bpv,
+                    has_template=True,
+                    strip_attr_param=True,
+                    definitions_path=defs_list,
+                    edition=resolved_edition,
+                )
+                var_entries.append(
+                    (
+                        var_name,
+                        match_sn,
+                        match_cf,
+                        match_pid,
+                        fb_sn,
+                        fb_pid,
+                        arr_2d,
+                        field_metas,
+                        resolved_packing,
+                        resolved_bpv,
+                        resolved_dec_scale,
+                        resolved_precision,
+                        None,
+                    )
+                )
 
         res = _write_grib_from_template_file(
             os.fspath(path),
@@ -2263,24 +2494,25 @@ def to_grib(
     all_messages: list[
         tuple[np.ndarray, dict[str, Any], str | None, int | None, int | None, int, bytes | None, int]
     ] = []
-    for var_name, da in selected_items:
-        all_messages.extend(
-            _build_messages_for_var(
-                var_name,
-                da,
-                global_meta,
-                clean_grib_keys,
-                no_warn=no_warn,
-                packing=resolved_packing,
-                bits_per_value=resolved_bpv,
-                decimal_scale_factor=resolved_dec_scale,
-                precision=resolved_precision,
-                template_bytes=template_bytes,
-                definitions_path=defs_list,
-                sub_index=sub_index,
-                edition=resolved_edition,
+    for group_meta, group_items in write_groups:
+        for var_name, da in group_items:
+            all_messages.extend(
+                _build_messages_for_var(
+                    var_name,
+                    da,
+                    group_meta,
+                    clean_grib_keys,
+                    no_warn=no_warn,
+                    packing=resolved_packing,
+                    bits_per_value=resolved_bpv,
+                    decimal_scale_factor=resolved_dec_scale,
+                    precision=resolved_precision,
+                    template_bytes=template_bytes,
+                    definitions_path=defs_list,
+                    sub_index=sub_index,
+                    edition=resolved_edition,
+                )
             )
-        )
 
     write_kwargs: dict[str, Any] = {
         "mode": norm_mode,

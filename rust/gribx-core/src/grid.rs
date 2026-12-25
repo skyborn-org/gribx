@@ -67,6 +67,8 @@ pub struct GridInfo {
     pub projection: Option<ProjectionGrid>,
     pub nv: usize,
     pub ext: Option<Arc<ExtendedGridInfo>>,
+    pub injected_latitudes: Option<Arc<[f64]>>,
+    pub injected_longitudes: Option<Arc<[f64]>>,
 }
 
 impl Default for GridInfo {
@@ -115,7 +117,42 @@ impl Default for GridInfo {
             projection: None,
             nv: 0,
             ext: None,
+            injected_latitudes: None,
+            injected_longitudes: None,
         }
+    }
+}
+
+impl GridInfo {
+    /// Return a cloned [`GridInfo`] with injected 1D coordinates (`clat`/`clon`) for
+    /// unstructured or triangular grids (`3.100`/`3.101`).
+    pub fn with_injected_latlons(
+        &self,
+        latitudes: Arc<[f64]>,
+        longitudes: Arc<[f64]>,
+    ) -> Result<Self, DecodeError> {
+        if latitudes.len() != longitudes.len() {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "injected clat length {} does not match clon length {}",
+                    latitudes.len(),
+                    longitudes.len()
+                ),
+            });
+        }
+        if latitudes.len() != self.number_of_points {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "injected clat/clon length {} does not match grid numberOfPoints {}",
+                    latitudes.len(),
+                    self.number_of_points
+                ),
+            });
+        }
+        let mut cloned = self.clone();
+        cloned.injected_latitudes = Some(latitudes);
+        cloned.injected_longitudes = Some(longitudes);
+        Ok(cloned)
     }
 }
 
@@ -2300,6 +2337,42 @@ fn build_mercator(grid: &GridInfo) -> Result<GridCoordinates, DecodeError> {
     emit_scan_ordered_2d(nx, ny, grid, |i, j| Ok((lat_by_j[j], lon_by_i[i])))
 }
 
+fn injected_unstructured_coords(grid: &GridInfo) -> Result<Option<GridCoordinates>, DecodeError> {
+    match (
+        grid.injected_latitudes.as_deref(),
+        grid.injected_longitudes.as_deref(),
+    ) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(DecodeError::InvalidData {
+            msg: "both injected clat and clon coordinates must be provided together".to_string(),
+        }),
+        (Some(lats), Some(lons)) => {
+            if lats.len() != lons.len() {
+                return Err(DecodeError::InvalidData {
+                    msg: format!(
+                        "injected clat length {} does not match clon length {}",
+                        lats.len(),
+                        lons.len()
+                    ),
+                });
+            }
+            if lats.len() != grid.number_of_points {
+                return Err(DecodeError::InvalidData {
+                    msg: format!(
+                        "injected clat/clon length {} does not match grid numberOfPoints {}",
+                        lats.len(),
+                        grid.number_of_points
+                    ),
+                });
+            }
+            Ok(Some(GridCoordinates::Reduced1D {
+                latitudes: lats.to_vec(),
+                longitudes: lons.to_vec(),
+            }))
+        }
+    }
+}
+
 /// Generate coordinate arrays for `grid`.
 pub fn build_grid_coordinates(grid: &GridInfo) -> Result<GridCoordinates, DecodeError> {
     if let Some(ref proj) = grid.projection {
@@ -2309,9 +2382,15 @@ pub fn build_grid_coordinates(grid: &GridInfo) -> Result<GridCoordinates, Decode
                 if sr.kind == crate::projections::StretchedRotatedKind::RotatedGg && sr.pl.is_none()
         ) {
             return match proj {
-                ProjectionGrid::Unstructured(_) => Ok(GridCoordinates::UnsupportedProjection {
-                    grid_type: "unstructured_grid".to_string(),
-                }),
+                ProjectionGrid::Unstructured(_) => {
+                    if let Some(coords) = injected_unstructured_coords(grid)? {
+                        Ok(coords)
+                    } else {
+                        Ok(GridCoordinates::UnsupportedProjection {
+                            grid_type: "unstructured_grid".to_string(),
+                        })
+                    }
+                }
                 ProjectionGrid::StretchedRotated(sr) => {
                     let (latitudes, longitudes) = projection_latlons(proj)?;
                     if sr.pl.is_some() {
@@ -2484,20 +2563,35 @@ pub fn build_grid_coordinates(grid: &GridInfo) -> Result<GridCoordinates, Decode
                 grid_type: "azimuth_range".to_string(),
             }),
         },
-        "triangular_grid" => match grid.ext.as_deref() {
-            Some(ExtendedGridInfo::Triangular(t)) => match t.latlons() {
-                Ok((latitudes, longitudes)) => Ok(GridCoordinates::Reduced1D {
-                    latitudes,
-                    longitudes,
-                }),
-                Err(_) => Ok(GridCoordinates::UnsupportedProjection {
-                    grid_type: "triangular_grid".to_string(),
-                }),
-            },
-            _ => Ok(GridCoordinates::UnsupportedProjection {
-                grid_type: "triangular_grid".to_string(),
-            }),
-        },
+        "unstructured_grid" => {
+            if let Some(coords) = injected_unstructured_coords(grid)? {
+                Ok(coords)
+            } else {
+                Ok(GridCoordinates::UnsupportedProjection {
+                    grid_type: "unstructured_grid".to_string(),
+                })
+            }
+        }
+        "triangular_grid" => {
+            if let Some(coords) = injected_unstructured_coords(grid)? {
+                Ok(coords)
+            } else {
+                match grid.ext.as_deref() {
+                    Some(ExtendedGridInfo::Triangular(t)) => match t.latlons() {
+                        Ok((latitudes, longitudes)) => Ok(GridCoordinates::Reduced1D {
+                            latitudes,
+                            longitudes,
+                        }),
+                        Err(_) => Ok(GridCoordinates::UnsupportedProjection {
+                            grid_type: "triangular_grid".to_string(),
+                        }),
+                    },
+                    _ => Ok(GridCoordinates::UnsupportedProjection {
+                        grid_type: "triangular_grid".to_string(),
+                    }),
+                }
+            }
+        }
         "cross_section" => match grid.ext.as_deref() {
             Some(ExtendedGridInfo::CrossSection(cs)) if cs.nh > 0 && cs.nv > 0 => {
                 let (latitudes, longitudes) = cs.latlons()?;

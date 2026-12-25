@@ -4150,6 +4150,13 @@ fn map_orig_idx(orig_indices: Option<&[usize]>, index: usize) -> usize {
     }
 }
 
+#[derive(Default)]
+struct UnstructuredCoordsStore {
+    by_hash: HashMap<String, (Arc<[f64]>, Arc<[f64]>)>,
+    by_uuid: HashMap<String, (Arc<[f64]>, Arc<[f64]>)>,
+    default: Option<(Arc<[f64]>, Arc<[f64]>)>,
+}
+
 /// Thread-safe, lock-free handle to a memory-mapped or in-memory GRIB file and its submessages.
 #[pyclass(frozen)]
 struct GribIndex {
@@ -4157,6 +4164,7 @@ struct GribIndex {
     metas: Arc<Vec<SubmessageMeta>>,
     orig_indices: Option<Arc<[usize]>>,
     jump_plans: Arc<Vec<OnceLock<Arc<JumpPlan>>>>,
+    unstructured_coords: Arc<std::sync::RwLock<UnstructuredCoordsStore>>,
 }
 
 static MMAP_FILE_PTRS: OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
@@ -4190,10 +4198,223 @@ impl Drop for GribIndex {
     }
 }
 
+fn unstructured_uuid_opt(grid: &GridInfo) -> Option<String> {
+    if let Some(ProjectionGrid::Unstructured(u)) = grid.projection.as_ref() {
+        if u.uuid != [0u8; 16] {
+            return Some(u.uuid_hyphenated());
+        }
+    }
+    None
+}
+
+fn units_to_deg_scale(units: &str) -> f64 {
+    let trimmed = units.trim().to_ascii_lowercase();
+    if matches!(trimmed.as_str(), "rad" | "radian" | "radians") {
+        180.0 / std::f64::consts::PI
+    } else {
+        1.0
+    }
+}
+
+fn decode_coord_pair_f64(
+    file: &GribFile,
+    lat_file_idx: usize,
+    lat_grid: &GridInfo,
+    lat_units: &str,
+    lon_file_idx: usize,
+    lon_grid: &GridInfo,
+    lon_units: &str,
+    n_points: usize,
+) -> Result<(Arc<[f64]>, Arc<[f64]>), DecodeError> {
+    let mut lats = vec![0.0_f64; n_points];
+    let mut lons = vec![0.0_f64; n_points];
+    let opts = DecodeOptions::default();
+    let subs = file.submessages();
+    let mut lat_slice = OutputSlice::F64(&mut lats);
+    decode_submessage(
+        file.submessage_bytes(lat_file_idx),
+        &subs[lat_file_idx],
+        lat_grid,
+        opts,
+        &mut lat_slice,
+    )?;
+    let mut lon_slice = OutputSlice::F64(&mut lons);
+    decode_submessage(
+        file.submessage_bytes(lon_file_idx),
+        &subs[lon_file_idx],
+        lon_grid,
+        opts,
+        &mut lon_slice,
+    )?;
+    let lat_scale = units_to_deg_scale(lat_units);
+    if (lat_scale - 1.0).abs() > 1e-12 {
+        for v in &mut lats {
+            *v *= lat_scale;
+        }
+    }
+    let lon_scale = units_to_deg_scale(lon_units);
+    if (lon_scale - 1.0).abs() > 1e-12 {
+        for v in &mut lons {
+            *v *= lon_scale;
+        }
+    }
+    Ok((Arc::from(lats), Arc::from(lons)))
+}
+
 impl GribIndex {
     #[inline]
     fn resolve_file_idx(&self, index: usize) -> usize {
         map_orig_idx(self.orig_indices.as_deref(), index)
+    }
+
+    fn find_paired_unstructured_coords(
+        &self,
+        py: Python<'_>,
+        target_meta: &SubmessageMeta,
+    ) -> PyResult<Option<(Arc<[f64]>, Arc<[f64]>)>> {
+        let n_points = target_meta.grid.number_of_points;
+        if n_points == 0 {
+            return Ok(None);
+        }
+        let target_uuid = unstructured_uuid_opt(&target_meta.grid);
+
+        for (lat_name, lon_name) in [("clat", "clon"), ("tlat", "tlon")] {
+            let mut lat_match: Option<(usize, GridInfo, String)> = None;
+            let mut lon_match: Option<(usize, GridInfo, String)> = None;
+
+            for (idx, m) in self.metas.iter().enumerate() {
+                if m.grid.number_of_points != n_points {
+                    continue;
+                }
+                if let (Some(t_u), Some(m_u)) =
+                    (target_uuid.as_deref(), unstructured_uuid_opt(&m.grid))
+                {
+                    if t_u != m_u {
+                        continue;
+                    }
+                }
+                let sn = m.resolved.short_name.as_str();
+                if sn == lat_name && lat_match.is_none() {
+                    lat_match = Some((
+                        self.resolve_file_idx(idx),
+                        m.grid.clone(),
+                        m.resolved.units.clone(),
+                    ));
+                } else if sn == lon_name && lon_match.is_none() {
+                    lon_match = Some((
+                        self.resolve_file_idx(idx),
+                        m.grid.clone(),
+                        m.resolved.units.clone(),
+                    ));
+                }
+                if lat_match.is_some() && lon_match.is_some() {
+                    break;
+                }
+            }
+
+            if (lat_match.is_none() || lon_match.is_none()) && self.orig_indices.is_some() {
+                let subs = self.file.submessages();
+                for (fi, sub) in subs.iter().enumerate() {
+                    let meta = extract_submessage_meta(
+                        self.file.submessage_bytes(fi),
+                        sub,
+                        Registry::global(),
+                        false,
+                        false,
+                    );
+                    if meta.grid.number_of_points != n_points {
+                        continue;
+                    }
+                    if let (Some(t_u), Some(m_u)) =
+                        (target_uuid.as_deref(), unstructured_uuid_opt(&meta.grid))
+                    {
+                        if t_u != m_u {
+                            continue;
+                        }
+                    }
+                    let sn = meta.resolved.short_name.as_str();
+                    if sn == lat_name && lat_match.is_none() {
+                        lat_match = Some((fi, meta.grid, meta.resolved.units));
+                    } else if sn == lon_name && lon_match.is_none() {
+                        lon_match = Some((fi, meta.grid, meta.resolved.units));
+                    }
+                    if lat_match.is_some() && lon_match.is_some() {
+                        break;
+                    }
+                }
+            }
+
+            if let (Some((lat_fi, lat_grid, lat_units)), Some((lon_fi, lon_grid, lon_units))) =
+                (lat_match, lon_match)
+            {
+                let file = Arc::clone(&self.file);
+                let pair = detach_serial(py, move || {
+                    decode_coord_pair_f64(
+                        &file, lat_fi, &lat_grid, &lat_units, lon_fi, &lon_grid, &lon_units,
+                        n_points,
+                    )
+                })
+                .map_err(|e| decode_err_to_py(py, e))?;
+                return Ok(Some(pair));
+            }
+        }
+        Ok(None)
+    }
+
+    fn effective_grid_for_msg(
+        &self,
+        py: Python<'_>,
+        msg_idx: usize,
+        clat: Option<&Bound<'_, PyAny>>,
+        clon: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<GridInfo> {
+        let meta = &self.metas[msg_idx];
+        let base_grid = &meta.grid;
+        if clat.is_some() != clon.is_some() {
+            return Err(PyValueError::new_err(
+                "both clat and clon must be provided together",
+            ));
+        }
+        if let (Some(lat_obj), Some(lon_obj)) = (clat, clon) {
+            let lats: Arc<[f64]> = Arc::from(extract_f64_values(lat_obj)?);
+            let lons: Arc<[f64]> = Arc::from(extract_f64_values(lon_obj)?);
+            return base_grid
+                .with_injected_latlons(lats, lons)
+                .map_err(|e| decode_err_to_py(py, e));
+        }
+        if !matches!(
+            base_grid.grid_type.as_str(),
+            "unstructured_grid" | "triangular_grid"
+        ) {
+            return Ok(base_grid.clone());
+        }
+
+        let uuid_opt = unstructured_uuid_opt(base_grid);
+        if let Ok(guard) = self.unstructured_coords.read() {
+            let hit = guard
+                .by_hash
+                .get(&meta.md5_grid_section)
+                .or_else(|| uuid_opt.as_deref().and_then(|u| guard.by_uuid.get(u)))
+                .or(guard.default.as_ref());
+            if let Some((lats, lons)) = hit {
+                return base_grid
+                    .with_injected_latlons(Arc::clone(lats), Arc::clone(lons))
+                    .map_err(|e| decode_err_to_py(py, e));
+            }
+        }
+
+        if let Some((lats, lons)) = self.find_paired_unstructured_coords(py, meta)? {
+            if let Ok(mut guard) = self.unstructured_coords.write() {
+                guard.by_hash.insert(
+                    meta.md5_grid_section.clone(),
+                    (Arc::clone(&lats), Arc::clone(&lons)),
+                );
+            }
+            return base_grid
+                .with_injected_latlons(lats, lons)
+                .map_err(|e| decode_err_to_py(py, e));
+        }
+        Ok(base_grid.clone())
     }
 }
 
@@ -4614,6 +4835,9 @@ impl GribIndex {
             metas,
             orig_indices,
             jump_plans,
+            unstructured_coords: Arc::new(std::sync::RwLock::new(
+                UnstructuredCoordsStore::default(),
+            )),
         })
     }
 
@@ -4643,6 +4867,9 @@ impl GribIndex {
                     metas: Arc::new(metas),
                     orig_indices: None,
                     jump_plans,
+                    unstructured_coords: Arc::new(std::sync::RwLock::new(
+                        UnstructuredCoordsStore::default(),
+                    )),
                 }
             })
             .collect();
@@ -4710,6 +4937,9 @@ impl GribIndex {
             metas,
             orig_indices,
             jump_plans,
+            unstructured_coords: Arc::new(std::sync::RwLock::new(
+                UnstructuredCoordsStore::default(),
+            )),
         })
     }
 
@@ -4744,6 +4974,9 @@ impl GribIndex {
             metas,
             orig_indices,
             jump_plans,
+            unstructured_coords: Arc::new(std::sync::RwLock::new(
+                UnstructuredCoordsStore::default(),
+            )),
         })
     }
 
@@ -5509,13 +5742,50 @@ impl GribIndex {
         Ok(self.metas[index].msg_offset)
     }
 
-    #[pyo3(signature = (msg_idx, polygon, include_coords=true))]
+    #[pyo3(signature = (clat, clon, uuid=None, grid_hash=None))]
+    fn set_unstructured_coords(
+        &self,
+        clat: &Bound<'_, PyAny>,
+        clon: &Bound<'_, PyAny>,
+        uuid: Option<&str>,
+        grid_hash: Option<&str>,
+    ) -> PyResult<()> {
+        let lats: Arc<[f64]> = Arc::from(extract_f64_values(clat)?);
+        let lons: Arc<[f64]> = Arc::from(extract_f64_values(clon)?);
+        if lats.len() != lons.len() {
+            return Err(PyValueError::new_err(format!(
+                "clat length {} does not match clon length {}",
+                lats.len(),
+                lons.len()
+            )));
+        }
+        let mut guard = self
+            .unstructured_coords
+            .write()
+            .map_err(|_| PyValueError::new_err("unstructured_coords lock poisoned"))?;
+        if let Some(gh) = grid_hash {
+            guard
+                .by_hash
+                .insert(gh.trim().to_ascii_lowercase(), (lats, lons));
+        } else if let Some(u) = uuid {
+            guard
+                .by_uuid
+                .insert(u.trim().to_ascii_lowercase(), (lats, lons));
+        } else {
+            guard.default = Some((lats, lons));
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (msg_idx, polygon, include_coords=true, clat=None, clon=None))]
     fn plan_polygon_ranges<'py>(
         &self,
         py: Python<'py>,
         msg_idx: usize,
         polygon: Vec<(f64, f64)>,
         include_coords: bool,
+        clat: Option<&Bound<'py, PyAny>>,
+        clon: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if msg_idx >= self.metas.len() {
             return Err(PyIndexError::new_err(format!(
@@ -5524,7 +5794,7 @@ impl GribIndex {
             )));
         }
         let meta = &self.metas[msg_idx];
-        let grid = meta.grid.clone();
+        let grid = self.effective_grid_for_msg(py, msg_idx, clat, clon)?;
         let plan = detach_scoped(py, move || {
             let poly = GeoPolygon::new(&polygon)?;
             plan_polygon_ranges(&grid, &poly, include_coords)
@@ -5533,7 +5803,11 @@ impl GribIndex {
         polygon_plan_to_pydict(py, meta, plan, include_coords)
     }
 
-    #[pyo3(signature = (msg_idx, lat_min, lat_max, lon_min, lon_max, include_coords=true))]
+    #[pyo3(signature = (msg_idx, lat_min, lat_max, lon_min, lon_max, include_coords=true, clat=None, clon=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "accepts optional unstructured clat/clon coordinates alongside bbox bounds"
+    )]
     fn plan_bbox_ranges<'py>(
         &self,
         py: Python<'py>,
@@ -5543,6 +5817,8 @@ impl GribIndex {
         lon_min: f64,
         lon_max: f64,
         include_coords: bool,
+        clat: Option<&Bound<'py, PyAny>>,
+        clon: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if msg_idx >= self.metas.len() {
             return Err(PyIndexError::new_err(format!(
@@ -5551,7 +5827,7 @@ impl GribIndex {
             )));
         }
         let meta = &self.metas[msg_idx];
-        let grid = meta.grid.clone();
+        let grid = self.effective_grid_for_msg(py, msg_idx, clat, clon)?;
         let plan = detach_scoped(py, move || {
             plan_bbox_ranges(&grid, lat_min, lat_max, lon_min, lon_max, include_coords)
         })
@@ -5559,12 +5835,15 @@ impl GribIndex {
         polygon_plan_to_pydict(py, meta, plan, include_coords)
     }
 
+    #[pyo3(signature = (msg_idx, lat, lon, clat=None, clon=None))]
     fn nearest_point<'py>(
         &self,
         py: Python<'py>,
         msg_idx: usize,
         lat: f64,
         lon: f64,
+        clat: Option<&Bound<'py, PyAny>>,
+        clon: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(usize, f64, f64)> {
         if msg_idx >= self.metas.len() {
             return Err(PyIndexError::new_err(format!(
@@ -5572,7 +5851,7 @@ impl GribIndex {
                 self.metas.len()
             )));
         }
-        let grid = self.metas[msg_idx].grid.clone();
+        let grid = self.effective_grid_for_msg(py, msg_idx, clat, clon)?;
         detach_serial(py, move || nearest_point_index(&grid, lat, lon))
             .map_err(|e| decode_err_to_py(py, e))
     }
@@ -5702,7 +5981,11 @@ impl GribIndex {
         Ok((arr, len_arr))
     }
 
-    #[pyo3(signature = (msg_indices, polygon, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=None, expected_grid_hash=None))]
+    #[pyo3(signature = (msg_indices, polygon, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=None, expected_grid_hash=None, clat=None, clon=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "accepts optional unstructured clat/clon coordinates alongside polygon extraction options"
+    )]
     fn extract_polygon_values<'py>(
         &self,
         py: Python<'py>,
@@ -5712,6 +5995,8 @@ impl GribIndex {
         missing_value: f64,
         apply_alternative_row_scan: Option<bool>,
         expected_grid_hash: Option<&str>,
+        clat: Option<&Bound<'py, PyAny>>,
+        clon: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let c_dtype = parse_compact_dtype(dtype)?;
         if msg_indices.is_empty() {
@@ -5732,7 +6017,7 @@ impl GribIndex {
         validate_grid_hash(&self.metas, &msg_indices, guard_hash)
             .map_err(|e| decode_err_to_py(py, e))?;
 
-        let first_grid = self.metas[msg_indices[0]].grid.clone();
+        let first_grid = self.effective_grid_for_msg(py, msg_indices[0], clat, clon)?;
         let alt_scan = apply_alternative_row_scan.unwrap_or_else(|| {
             first_grid.pl.is_none()
                 && first_grid.ni.is_some()
@@ -5792,21 +6077,32 @@ impl GribIndex {
         Ok(PyBytes::new(py, raw))
     }
 
-    fn grid_coordinates<'py>(&self, py: Python<'py>, index: usize) -> PyResult<Bound<'py, PyDict>> {
+    #[pyo3(signature = (index, clat=None, clon=None))]
+    fn grid_coordinates<'py>(
+        &self,
+        py: Python<'py>,
+        index: usize,
+        clat: Option<&Bound<'py, PyAny>>,
+        clon: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
         if index >= self.metas.len() {
             return Err(PyIndexError::new_err(format!(
                 "submessage index {index} out of range (len={})",
                 self.metas.len()
             )));
         }
-        let grid = &self.metas[index].grid;
-        let coords = build_grid_coordinates(grid).map_err(|e| decode_err_to_py(py, e))?;
+        let grid = self.effective_grid_for_msg(py, index, clat, clon)?;
+        let coords = build_grid_coordinates(&grid).map_err(|e| decode_err_to_py(py, e))?;
         let d = grid_coords_to_pydict(py, coords, grid.j_points_are_consecutive)?;
-        enrich_grid_coords_pydict(py, &d, grid)?;
+        enrich_grid_coords_pydict(py, &d, &grid)?;
         Ok(d)
     }
 
-    #[pyo3(signature = (lat, lon, k=1, index=0, lsm=None))]
+    #[pyo3(signature = (lat, lon, k=1, index=0, lsm=None, clat=None, clon=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "accepts optional unstructured clat/clon coordinates alongside nearest_points args"
+    )]
     fn nearest_points<'py>(
         &self,
         py: Python<'py>,
@@ -5815,12 +6111,18 @@ impl GribIndex {
         k: usize,
         index: usize,
         lsm: Option<&Bound<'py, PyAny>>,
+        clat: Option<&Bound<'py, PyAny>>,
+        clon: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let (pts, _) = self.nearest_points_inner(py, lat, lon, k, index, lsm)?;
+        let (pts, _) = self.nearest_points_inner(py, lat, lon, k, index, lsm, clat, clon)?;
         nearest_points_to_pylist(py, &pts)
     }
 
-    #[pyo3(signature = (lat, lon, k=1, index=0, lsm=None))]
+    #[pyo3(signature = (lat, lon, k=1, index=0, lsm=None, clat=None, clon=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "accepts optional unstructured clat/clon coordinates alongside nearest_points_with_stats args"
+    )]
     fn nearest_points_with_stats<'py>(
         &self,
         py: Python<'py>,
@@ -5829,8 +6131,10 @@ impl GribIndex {
         k: usize,
         index: usize,
         lsm: Option<&Bound<'py, PyAny>>,
+        clat: Option<&Bound<'py, PyAny>>,
+        clon: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyDict>)> {
-        let (pts, stats) = self.nearest_points_inner(py, lat, lon, k, index, lsm)?;
+        let (pts, stats) = self.nearest_points_inner(py, lat, lon, k, index, lsm, clat, clon)?;
         Ok((
             nearest_points_to_pylist(py, &pts)?,
             nearest_stats_to_pydict(py, stats)?,
@@ -6185,6 +6489,10 @@ impl GribIndex {
         Ok(arr)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards optional unstructured clat/clon coordinates to nearest_points_with_stats"
+    )]
     fn nearest_points_inner(
         &self,
         py: Python<'_>,
@@ -6193,6 +6501,8 @@ impl GribIndex {
         k: usize,
         index: usize,
         lsm: Option<&Bound<'_, PyAny>>,
+        clat: Option<&Bound<'_, PyAny>>,
+        clon: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<(Vec<NearestPoint>, NearestDecodeStats)> {
         if index >= self.metas.len() {
             return Err(PyIndexError::new_err(format!(
@@ -6200,6 +6510,7 @@ impl GribIndex {
                 self.metas.len()
             )));
         }
+        let grid = self.effective_grid_for_msg(py, index, clat, clon)?;
         let extracted_lsm = extract_lsm_constraint(lsm)?;
         let file = Arc::clone(&self.file);
         let metas = Arc::clone(&self.metas);
@@ -6209,7 +6520,6 @@ impl GribIndex {
             let file_idx = map_orig_idx(orig_indices.as_deref(), index);
             let data = file.submessage_bytes(file_idx);
             let sub = &file.submessages()[file_idx];
-            let grid = &metas[index].grid;
             let plan =
                 get_or_build_jump_plan(&file, &metas, orig_indices.as_deref(), &jump_plans, index)?;
             let lsm_c = match &extracted_lsm {
@@ -6217,7 +6527,7 @@ impl GribIndex {
                 ExtractedLsm::SelfValues => LsmConstraint::SelfValues { threshold: 0.5 },
                 ExtractedLsm::Mask(mask) => LsmConstraint::Mask(mask.as_slice()),
             };
-            nearest_points_with_stats(data, sub, grid, Some(plan), lat, lon, k, lsm_c)
+            nearest_points_with_stats(data, sub, &grid, Some(plan), lat, lon, k, lsm_c)
         })
         .map_err(|e| decode_err_to_py(py, e))
     }
@@ -6287,7 +6597,7 @@ fn grid_spec_to_pydict<'py>(
             d.set_item("grid_name", grid_name)?;
             d.set_item("lon_first", g.lon_first)?;
         }
-        "projection" => {
+        "projection" | "bifourier" => {
             d.set_item("projection", &g.grid_type)?;
             d.set_item("ni", g.ni)?;
             d.set_item("nj", g.nj)?;
@@ -7222,6 +7532,15 @@ fn dict_opt_u16(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<u16>> {
 
 fn dict_opt_u32(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<u32>> {
     let Some(val) = dict_opt_i64(d, keys)? else {
+        return Ok(None);
+    };
+    u32::try_from(val).map(Some).map_err(|_| {
+        PyValueError::new_err(format!("metadata key '{}'={val} out of u32 range", keys[0]))
+    })
+}
+
+fn dict_opt_intlike_u32(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<u32>> {
+    let Some(val) = dict_opt_intlike_i64(d, keys)? else {
         return Ok(None);
     };
     u32::try_from(val).map(Some).map_err(|_| {
@@ -9616,6 +9935,8 @@ fn parse_grid_spec(
                 dict_opt_f64(d, &["longitudeOfSouthernPoleInDegrees"])?.unwrap_or(0.0);
             let south_pole_on_plane =
                 dict_opt_bool(d, &["southPoleOnPlane", "projectionCentreFlag"])?.unwrap_or(false);
+            let projection_centre_flag = dict_opt_u8(d, &["projectionCentreFlag"])?
+                .unwrap_or(if south_pole_on_plane { 0x80 } else { 0 });
             GridSpec::Projection(Box::new(ProjectionGrid::Albers(AlbersGrid {
                 nx,
                 ny,
@@ -9625,7 +9946,7 @@ fn parse_grid_spec(
                 lov,
                 dx_metres,
                 dy_metres,
-                projection_centre_flag: if south_pole_on_plane { 0x80 } else { 0 },
+                projection_centre_flag,
                 latin1,
                 latin2,
                 lat_south_pole,
@@ -9647,16 +9968,16 @@ fn parse_grid_spec(
                 &["LopInDegrees", "longitudeOfSubSatellitePointInDegrees"],
             )?
             .unwrap_or(0.0);
-            let dx = dict_opt_u32(d, &["dx", "DxInMetres"])?
+            let dx = dict_opt_intlike_u32(d, &["dx", "DxInGridLengths", "DxInMetres"])?
                 .ok_or_else(|| PyValueError::new_err("space_view requires 'dx'"))?;
-            let dy = dict_opt_u32(d, &["dy", "DyInMetres"])?
+            let dy = dict_opt_intlike_u32(d, &["dy", "DyInGridLengths", "DyInMetres"])?
                 .ok_or_else(|| PyValueError::new_err("space_view requires 'dy'"))?;
             let xp = dict_opt_f64(d, &["XpInGridLengths"])?.unwrap_or((nx as f64) * 0.5);
             let yp = dict_opt_f64(d, &["YpInGridLengths"])?.unwrap_or((ny as f64) * 0.5);
             let orientation = dict_opt_f64(d, &["orientationOfTheGridInDegrees"])?.unwrap_or(0.0);
             let nr = dict_opt_f64(d, &["NrInRadiusOfEarth"])?.unwrap_or(6.610839);
-            let xo = dict_opt_u32(d, &["Xo"])?.unwrap_or(0);
-            let yo = dict_opt_u32(d, &["Yo"])?.unwrap_or(0);
+            let xo = dict_opt_intlike_u32(d, &["Xo"])?.unwrap_or(0);
+            let yo = dict_opt_intlike_u32(d, &["Yo"])?.unwrap_or(0);
             GridSpec::Projection(Box::new(ProjectionGrid::SpaceView(SpaceViewGrid {
                 nx,
                 ny,
