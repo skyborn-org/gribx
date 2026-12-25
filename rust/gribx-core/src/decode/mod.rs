@@ -339,15 +339,13 @@ fn adjust_next_decode_wave(plan: &mut DecodeWavePlan, baseline_rss: u64, remaini
     }
 }
 
-fn release_wave_pages<'a, F>(
+fn release_wave_pages<'a>(
     file: &crate::header::GribFile,
     start: usize,
     end: usize,
-    sub_at: &F,
+    sub_at: &(dyn Fn(usize) -> &'a SubmessageRef + Sync),
     buf: &mut Vec<&'a SubmessageRef>,
-) where
-    F: Fn(usize) -> &'a SubmessageRef,
-{
+) {
     buf.clear();
     buf.reserve(end.saturating_sub(start));
     for i in start..end {
@@ -356,30 +354,26 @@ fn release_wave_pages<'a, F>(
     file.release_submessage_pages(buf);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_decode_wavefronts<'a, T: Send, FWave, FPrefetch, FSubAt>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "non-generic wavefront orchestrator collapsing 5 generic instantiations to 1"
+)]
+fn run_decode_wavefronts<'a>(
     file: &crate::header::GribFile,
     total: usize,
     stride: usize,
+    elem_bytes: usize,
     total_msg_bytes: usize,
-    slice: &mut [T],
-    prefetch_range: FPrefetch,
-    sub_at: FSubAt,
-    decode_wave: FWave,
-) -> Result<(), DecodeError>
-where
-    FWave: Fn(usize, usize, &mut [T]) -> Result<(), DecodeError> + Sync,
-    FPrefetch: Fn(usize, usize) + Sync,
-    FSubAt: Fn(usize) -> &'a SubmessageRef + Sync,
-{
-    let Some(mut plan) =
-        plan_decode_waves(total, total_msg_bytes, stride * std::mem::size_of::<T>())
-    else {
+    prefetch_range: &(dyn Fn(usize, usize) + Sync),
+    sub_at: &(dyn Fn(usize) -> &'a SubmessageRef + Sync),
+    decode_wave: &mut (dyn FnMut(usize, usize) -> Result<(), DecodeError> + Send),
+) -> Result<(), DecodeError> {
+    let Some(mut plan) = plan_decode_waves(total, total_msg_bytes, stride * elem_bytes) else {
         prefetch_range(0, total);
-        decode_wave(0, total, slice)?;
+        decode_wave(0, total)?;
         if total_msg_bytes > 8 * 1024 * 1024 {
             let mut wave_subs = Vec::new();
-            release_wave_pages(file, 0, total, &sub_at, &mut wave_subs);
+            release_wave_pages(file, 0, total, sub_at, &mut wave_subs);
         }
         return Ok(());
     };
@@ -389,9 +383,9 @@ where
         let mut wave_subs: Vec<&'a SubmessageRef> = Vec::new();
         if plan.wave_rows >= total {
             prefetch_range(0, total);
-            decode_wave(0, total, slice)?;
+            decode_wave(0, total)?;
             if total_msg_bytes > 8 * 1024 * 1024 || plan.has_scoped {
-                release_wave_pages(file, 0, total, &sub_at, &mut wave_subs);
+                release_wave_pages(file, 0, total, sub_at, &mut wave_subs);
             }
             return Ok(());
         }
@@ -401,11 +395,9 @@ where
         let mut pos = 0usize;
         while pos < total {
             let take = plan.wave_rows.min(total - pos);
-            let out_start = pos * stride;
-            let out_end = out_start + take * stride;
             prefetch_range(pos, pos + take);
-            decode_wave(pos, pos + take, &mut slice[out_start..out_end])?;
-            release_wave_pages(file, pos, pos + take, &sub_at, &mut wave_subs);
+            decode_wave(pos, pos + take)?;
+            release_wave_pages(file, pos, pos + take, sub_at, &mut wave_subs);
             pos += take;
             if pos < total {
                 adjust_next_decode_wave(&mut plan, baseline_rss, total - pos);
@@ -415,44 +407,23 @@ where
     })
 }
 
-fn decode_batch_managed_inner<T: Send, F>(
-    file: &crate::header::GribFile,
-    targets: &[(&SubmessageRef, &GridInfo)],
+fn validate_managed_batch_len(
+    n_targets: usize,
     stride: usize,
-    out: &mut [T],
-    decode_wave: F,
-) -> Result<(), DecodeError>
-where
-    F: Fn(&[u8], &[(&SubmessageRef, &GridInfo)], &mut [T]) -> Result<(), DecodeError> + Sync,
-{
-    let expected = targets
-        .len()
+    out_len: usize,
+) -> Result<usize, DecodeError> {
+    let expected = n_targets
         .checked_mul(stride)
         .ok_or_else(|| DecodeError::InvalidData {
             msg: "batch decode output size overflow".to_string(),
         })?;
-    if out.len() < expected {
+    if out_len < expected {
         return Err(DecodeError::BufferTooSmall {
             expected,
-            actual: out.len(),
+            actual: out_len,
         });
     }
-    let slice = &mut out[..expected];
-    if targets.len() <= 1 || stride == 0 {
-        return decode_wave(file.as_bytes(), targets, slice);
-    }
-
-    let total_msg_bytes: usize = targets.iter().map(|&(sub, _)| sub.msg_len).sum();
-    run_decode_wavefronts(
-        file,
-        targets.len(),
-        stride,
-        total_msg_bytes,
-        slice,
-        |_, _| {},
-        |i| targets[i].0,
-        |start, end, wave_out| decode_wave(file.as_bytes(), &targets[start..end], wave_out),
-    )
+    Ok(expected)
 }
 
 /// Decode a batch of uniform-grid submessages in wavefronts and release consumed mmap pages.
@@ -463,12 +434,31 @@ pub fn decode_batch_f32_managed(
     opts: DecodeOptions,
     out: &mut [f32],
 ) -> Result<(), DecodeError> {
-    decode_batch_managed_inner(
+    let expected = validate_managed_batch_len(targets.len(), stride, out.len())?;
+    let slice = &mut out[..expected];
+    if targets.len() <= 1 || stride == 0 {
+        return decode_batch_f32(file.as_bytes(), targets, stride, opts, slice);
+    }
+    let total_msg_bytes: usize = targets.iter().map(|&(sub, _)| sub.msg_len).sum();
+    let data = file.as_bytes();
+    let mut wave_fn = |start: usize, end: usize| {
+        decode_batch_f32(
+            data,
+            &targets[start..end],
+            stride,
+            opts,
+            &mut slice[start * stride..end * stride],
+        )
+    };
+    run_decode_wavefronts(
         file,
-        targets,
+        targets.len(),
         stride,
-        out,
-        |data, wave_targets, wave_out| decode_batch_f32(data, wave_targets, stride, opts, wave_out),
+        std::mem::size_of::<f32>(),
+        total_msg_bytes,
+        &|_, _| {},
+        &|i| targets[i].0,
+        &mut wave_fn,
     )
 }
 
@@ -480,26 +470,43 @@ pub fn decode_batch_f64_managed(
     opts: DecodeOptions,
     out: &mut [f64],
 ) -> Result<(), DecodeError> {
-    decode_batch_managed_inner(
+    let expected = validate_managed_batch_len(targets.len(), stride, out.len())?;
+    let slice = &mut out[..expected];
+    if targets.len() <= 1 || stride == 0 {
+        return decode_batch_f64(file.as_bytes(), targets, stride, opts, slice);
+    }
+    let total_msg_bytes: usize = targets.iter().map(|&(sub, _)| sub.msg_len).sum();
+    let data = file.as_bytes();
+    let mut wave_fn = |start: usize, end: usize| {
+        decode_batch_f64(
+            data,
+            &targets[start..end],
+            stride,
+            opts,
+            &mut slice[start * stride..end * stride],
+        )
+    };
+    run_decode_wavefronts(
         file,
-        targets,
+        targets.len(),
         stride,
-        out,
-        |data, wave_targets, wave_out| decode_batch_f64(data, wave_targets, stride, opts, wave_out),
+        std::mem::size_of::<f64>(),
+        total_msg_bytes,
+        &|_, _| {},
+        &|i| targets[i].0,
+        &mut wave_fn,
     )
 }
 
-fn decode_batch_file_inner<T: Send, F>(
+fn run_batch_file_wavefronts(
     file: &crate::header::GribFile,
     indices: &[usize],
     grids: &[&GridInfo],
     stride: usize,
-    out: &mut [T],
-    decode_wave: F,
-) -> Result<(), DecodeError>
-where
-    F: Fn(&[usize], &[&GridInfo], &mut [T]) -> Result<(), DecodeError> + Sync,
-{
+    elem_bytes: usize,
+    out_len: usize,
+    decode_wave: &mut (dyn FnMut(usize, usize) -> Result<(), DecodeError> + Send),
+) -> Result<(), DecodeError> {
     if indices.len() != grids.len() {
         return Err(DecodeError::InvalidData {
             msg: format!(
@@ -509,18 +516,7 @@ where
             ),
         });
     }
-    let expected = indices
-        .len()
-        .checked_mul(stride)
-        .ok_or_else(|| DecodeError::InvalidData {
-            msg: "batch decode output size overflow".to_string(),
-        })?;
-    if out.len() < expected {
-        return Err(DecodeError::BufferTooSmall {
-            expected,
-            actual: out.len(),
-        });
-    }
+    let _expected = validate_managed_batch_len(indices.len(), stride, out_len)?;
 
     let subs = file.submessages();
     for (&msg_idx, &g) in indices.iter().zip(grids.iter()) {
@@ -545,11 +541,9 @@ where
     if indices.is_empty() || stride == 0 {
         return Ok(());
     }
-
-    let slice = &mut out[..expected];
     if indices.len() == 1 {
         file.prefetch_submessage_indices(indices);
-        return decode_wave(indices, grids, slice);
+        return decode_wave(0, 1);
     }
 
     let total_msg_bytes: usize = indices.iter().map(|&idx| subs[idx].msg_len).sum();
@@ -557,11 +551,11 @@ where
         file,
         indices.len(),
         stride,
+        elem_bytes,
         total_msg_bytes,
-        slice,
-        |start, end| file.prefetch_submessage_indices(&indices[start..end]),
-        |i| &subs[indices[i]],
-        |start, end, wave_out| decode_wave(&indices[start..end], &grids[start..end], wave_out),
+        &|start, end| file.prefetch_submessage_indices(&indices[start..end]),
+        &|i| &subs[indices[i]],
+        decode_wave,
     )
 }
 
@@ -576,43 +570,49 @@ pub fn decode_batch_f32_file(
     out: &mut [f32],
 ) -> Result<(), DecodeError> {
     let subs = file.submessages();
-    decode_batch_file_inner(
+    let out_len = out.len();
+    let mut wave_fn = |start: usize, end: usize| {
+        let w_idx = &indices[start..end];
+        let w_grids = &grids[start..end];
+        let w_out = &mut out[start * stride..end * stride];
+        if w_idx.len() <= 1 {
+            for (chunk, (&msg_idx, &grid)) in w_out
+                .chunks_exact_mut(stride)
+                .zip(w_idx.iter().zip(w_grids.iter()))
+            {
+                let mut os = OutputSlice::F32(chunk);
+                decode_submessage(
+                    file.submessage_bytes(msg_idx),
+                    &subs[msg_idx],
+                    grid,
+                    opts,
+                    &mut os,
+                )?;
+            }
+            return Ok(());
+        }
+        w_out
+            .par_chunks_exact_mut(stride)
+            .zip(w_idx.par_iter().zip(w_grids.par_iter()))
+            .try_for_each(|(chunk, (&msg_idx, &grid))| {
+                let mut os = OutputSlice::F32(chunk);
+                decode_submessage(
+                    file.submessage_bytes(msg_idx),
+                    &subs[msg_idx],
+                    grid,
+                    opts,
+                    &mut os,
+                )
+            })
+    };
+    run_batch_file_wavefronts(
         file,
         indices,
         grids,
         stride,
-        out,
-        |w_idx, w_grids, w_out| {
-            if w_idx.len() <= 1 {
-                for (chunk, (&msg_idx, &grid)) in w_out
-                    .chunks_exact_mut(stride)
-                    .zip(w_idx.iter().zip(w_grids.iter()))
-                {
-                    let mut os = OutputSlice::F32(chunk);
-                    decode_submessage(
-                        file.submessage_bytes(msg_idx),
-                        &subs[msg_idx],
-                        grid,
-                        opts,
-                        &mut os,
-                    )?;
-                }
-                return Ok(());
-            }
-            w_out
-                .par_chunks_exact_mut(stride)
-                .zip(w_idx.par_iter().zip(w_grids.par_iter()))
-                .try_for_each(|(chunk, (&msg_idx, &grid))| {
-                    let mut os = OutputSlice::F32(chunk);
-                    decode_submessage(
-                        file.submessage_bytes(msg_idx),
-                        &subs[msg_idx],
-                        grid,
-                        opts,
-                        &mut os,
-                    )
-                })
-        },
+        std::mem::size_of::<f32>(),
+        out_len,
+        &mut wave_fn,
     )
 }
 
@@ -627,43 +627,351 @@ pub fn decode_batch_f64_file(
     out: &mut [f64],
 ) -> Result<(), DecodeError> {
     let subs = file.submessages();
-    decode_batch_file_inner(
+    let out_len = out.len();
+    let mut wave_fn = |start: usize, end: usize| {
+        let w_idx = &indices[start..end];
+        let w_grids = &grids[start..end];
+        let w_out = &mut out[start * stride..end * stride];
+        if w_idx.len() <= 1 {
+            for (chunk, (&msg_idx, &grid)) in w_out
+                .chunks_exact_mut(stride)
+                .zip(w_idx.iter().zip(w_grids.iter()))
+            {
+                let mut os = OutputSlice::F64(chunk);
+                decode_submessage(
+                    file.submessage_bytes(msg_idx),
+                    &subs[msg_idx],
+                    grid,
+                    opts,
+                    &mut os,
+                )?;
+            }
+            return Ok(());
+        }
+        w_out
+            .par_chunks_exact_mut(stride)
+            .zip(w_idx.par_iter().zip(w_grids.par_iter()))
+            .try_for_each(|(chunk, (&msg_idx, &grid))| {
+                let mut os = OutputSlice::F64(chunk);
+                decode_submessage(
+                    file.submessage_bytes(msg_idx),
+                    &subs[msg_idx],
+                    grid,
+                    opts,
+                    &mut os,
+                )
+            })
+    };
+    run_batch_file_wavefronts(
         file,
         indices,
         grids,
         stride,
-        out,
-        |w_idx, w_grids, w_out| {
-            if w_idx.len() <= 1 {
-                for (chunk, (&msg_idx, &grid)) in w_out
-                    .chunks_exact_mut(stride)
-                    .zip(w_idx.iter().zip(w_grids.iter()))
-                {
-                    let mut os = OutputSlice::F64(chunk);
-                    decode_submessage(
-                        file.submessage_bytes(msg_idx),
-                        &subs[msg_idx],
-                        grid,
-                        opts,
-                        &mut os,
-                    )?;
-                }
-                return Ok(());
+        std::mem::size_of::<f64>(),
+        out_len,
+        &mut wave_fn,
+    )
+}
+
+/// Narrow 16-bit floating-point target format for direct DLPack tensor export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarrowFloatKind {
+    /// IEEE-754 binary16 (`float16`).
+    F16,
+    /// Brain floating point 16 (`bfloat16`).
+    Bf16,
+}
+
+/// Convert an IEEE-754 binary32 (`f32`) to IEEE-754 binary16 (`u16`) using
+/// round-to-nearest-even (matching NumPy `float16` / PyTorch `torch.float16`),
+/// including subnormals, overflow to signed infinity, underflow to signed zero,
+/// and NaN quietening.
+#[inline]
+pub fn f32_to_f16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 0xFF {
+        if mant == 0 {
+            return sign | 0x7C00;
+        }
+        return sign | 0x7E00 | ((mant >> 13) as u16);
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased >= -14 {
+        let h_exp = (unbiased + 15) as u32;
+        let half_mant = mant >> 13;
+        let rem = mant & 0x1FFF;
+        let carry = u32::from(rem > 0x1000 || (rem == 0x1000 && (half_mant & 1) != 0));
+        let h_bits = ((h_exp << 10) | half_mant) + carry;
+        return sign | (h_bits as u16);
+    }
+    if unbiased >= -25 {
+        let sig = mant | 0x0080_0000;
+        let shift = (126 - exp) as u32;
+        let sub = sig >> shift;
+        let half = 1u32 << (shift - 1);
+        let rem = sig & ((1u32 << shift) - 1);
+        let carry = u32::from(rem > half || (rem == half && (sub & 1) != 0));
+        return sign | ((sub + carry) as u16);
+    }
+    sign
+}
+
+#[inline]
+fn f64_to_narrow_ieee_bits(
+    value: f64,
+    mant_bits: u32,
+    exp_bias: i32,
+    inf_bits: u16,
+    qnan_bits: u16,
+) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 48) & 0x8000) as u16;
+    let exp = ((bits >> 52) & 0x7FF) as i32;
+    let mant = bits & 0x000F_FFFF_FFFF_FFFFu64;
+    let mant_shift = 52 - mant_bits;
+
+    if exp == 0x7FF {
+        if mant == 0 {
+            return sign | inf_bits;
+        }
+        return sign | qnan_bits | ((mant >> mant_shift) as u16);
+    }
+
+    let unbiased = exp - 1023;
+    if unbiased > exp_bias {
+        return sign | inf_bits;
+    }
+    let min_normal = 1 - exp_bias;
+    if unbiased >= min_normal {
+        let out_exp = (unbiased + exp_bias) as u64;
+        let out_mant = mant >> mant_shift;
+        let rem = mant & ((1u64 << mant_shift) - 1);
+        let half = 1u64 << (mant_shift - 1);
+        let carry = u64::from(rem > half || (rem == half && (out_mant & 1) != 0));
+        return sign | ((((out_exp << mant_bits) | out_mant) + carry) as u16);
+    }
+    let min_round_exp = min_normal - (mant_bits as i32) - 1;
+    if unbiased >= min_round_exp {
+        let sig = mant | (1u64 << 52);
+        let shift = (1023 + min_normal + (mant_shift as i32) - exp) as u32;
+        let sub = sig >> shift;
+        let half = 1u64 << (shift - 1);
+        let rem = sig & ((1u64 << shift) - 1);
+        let carry = u64::from(rem > half || (rem == half && (sub & 1) != 0));
+        return sign | ((sub + carry) as u16);
+    }
+    sign
+}
+
+/// Convert an IEEE-754 binary64 (`f64`) directly to IEEE-754 binary16 (`u16`)
+/// using round-to-nearest-even without intermediate `f32` double-rounding.
+#[inline]
+pub fn f64_to_f16_bits(value: f64) -> u16 {
+    f64_to_narrow_ieee_bits(value, 10, 15, 0x7C00, 0x7E00)
+}
+
+/// Convert an IEEE-754 binary32 (`f32`) to Brain Floating Point 16 (`bfloat16`, `u16`)
+/// using round-to-nearest-even with NaN quietening (matching PyTorch `torch.bfloat16`).
+#[inline]
+pub fn f32_to_bf16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let rounding_bias = ((bits >> 16) & 1) + 0x7FFF;
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+/// Convert an IEEE-754 binary64 (`f64`) directly to Brain Floating Point 16 (`bfloat16`, `u16`)
+/// using round-to-nearest-even with NaN quietening and zero intermediate double-rounding.
+#[inline]
+pub fn f64_to_bf16_bits(value: f64) -> u16 {
+    f64_to_narrow_ieee_bits(value, 7, 127, 0x7F80, 0x7FC0)
+}
+
+fn convert_f32_slice_to_narrow(src: &[f32], dst: &mut [u16], kind: NarrowFloatKind) {
+    match kind {
+        NarrowFloatKind::F16 => {
+            for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                *d = f32_to_f16_bits(v);
             }
-            w_out
-                .par_chunks_exact_mut(stride)
-                .zip(w_idx.par_iter().zip(w_grids.par_iter()))
-                .try_for_each(|(chunk, (&msg_idx, &grid))| {
-                    let mut os = OutputSlice::F64(chunk);
-                    decode_submessage(
+        }
+        NarrowFloatKind::Bf16 => {
+            for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                *d = f32_to_bf16_bits(v);
+            }
+        }
+    }
+}
+
+fn convert_f64_slice_to_narrow(src: &[f64], dst: &mut [u16], kind: NarrowFloatKind) {
+    match kind {
+        NarrowFloatKind::F16 => {
+            for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                *d = f64_to_f16_bits(v);
+            }
+        }
+        NarrowFloatKind::Bf16 => {
+            for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                *d = f64_to_bf16_bits(v);
+            }
+        }
+    }
+}
+
+fn decode_one_narrow_bytes(
+    data: &[u8],
+    sub: &SubmessageRef,
+    grid: &GridInfo,
+    is_f64: bool,
+    n_elems: usize,
+    opts: DecodeOptions,
+    kind: NarrowFloatKind,
+    scratch_f32: &mut Vec<f32>,
+    scratch_f64: &mut Vec<f64>,
+    dst: &mut [u16],
+) -> Result<(), DecodeError> {
+    if is_f64 {
+        if scratch_f64.len() != n_elems {
+            scratch_f64.resize(n_elems, 0.0);
+        }
+        let mut os = OutputSlice::F64(scratch_f64);
+        decode_submessage(data, sub, grid, opts, &mut os)?;
+        convert_f64_slice_to_narrow(scratch_f64, dst, kind);
+    } else {
+        if scratch_f32.len() != n_elems {
+            scratch_f32.resize(n_elems, 0.0);
+        }
+        let mut os = OutputSlice::F32(scratch_f32);
+        decode_submessage(data, sub, grid, opts, &mut os)?;
+        convert_f32_slice_to_narrow(scratch_f32, dst, kind);
+    }
+    Ok(())
+}
+
+/// Decode one submessage directly into `out` as `float16` or `bfloat16` raw `u16` bits.
+pub fn decode_submessage_narrow_u16(
+    data: &[u8],
+    sub: &SubmessageRef,
+    grid: &GridInfo,
+    opts: DecodeOptions,
+    kind: NarrowFloatKind,
+    use_f64: bool,
+    out: &mut [u16],
+) -> Result<(), DecodeError> {
+    let expected = decoded_value_count(data, sub, grid);
+    if out.len() < expected {
+        return Err(DecodeError::BufferTooSmall {
+            expected,
+            actual: out.len(),
+        });
+    }
+    let mut scratch_f32 = Vec::new();
+    let mut scratch_f64 = Vec::new();
+    decode_one_narrow_bytes(
+        data,
+        sub,
+        grid,
+        use_f64,
+        expected,
+        opts,
+        kind,
+        &mut scratch_f32,
+        &mut scratch_f64,
+        &mut out[..expected],
+    )
+}
+
+/// Decode a batch of uniform-grid submessages from a [`crate::header::GribFile`] into
+/// narrow 16-bit (`float16` or `bfloat16`) raw `u16` bits using per-worker reusable scratch
+/// buffers to avoid materializing a full-batch `f32`/`f64` array.
+pub fn decode_batch_narrow_u16_file(
+    file: &crate::header::GribFile,
+    indices: &[usize],
+    grids: &[&GridInfo],
+    use_f64_flags: &[bool],
+    stride: usize,
+    opts: DecodeOptions,
+    kind: NarrowFloatKind,
+    out: &mut [u16],
+) -> Result<(), DecodeError> {
+    if use_f64_flags.len() != indices.len() {
+        return Err(DecodeError::InvalidData {
+            msg: format!(
+                "batch decode use_f64_flags length ({}) must match indices length ({})",
+                use_f64_flags.len(),
+                indices.len()
+            ),
+        });
+    }
+    let subs = file.submessages();
+    let out_len = out.len();
+    let mut wave_fn = |start: usize, end: usize| {
+        let w_idx = &indices[start..end];
+        let w_grids = &grids[start..end];
+        let w_f64 = &use_f64_flags[start..end];
+        let w_out = &mut out[start * stride..end * stride];
+        if w_idx.len() <= 1 {
+            let mut scratch_f32 = Vec::new();
+            let mut scratch_f64 = Vec::new();
+            for ((chunk, (&msg_idx, &grid)), &is_f64) in w_out
+                .chunks_exact_mut(stride)
+                .zip(w_idx.iter().zip(w_grids.iter()))
+                .zip(w_f64.iter())
+            {
+                decode_one_narrow_bytes(
+                    file.submessage_bytes(msg_idx),
+                    &subs[msg_idx],
+                    grid,
+                    is_f64,
+                    stride,
+                    opts,
+                    kind,
+                    &mut scratch_f32,
+                    &mut scratch_f64,
+                    chunk,
+                )?;
+            }
+            return Ok(());
+        }
+        w_out
+            .par_chunks_exact_mut(stride)
+            .zip(w_idx.par_iter().zip(w_grids.par_iter()))
+            .zip(w_f64.par_iter())
+            .try_for_each_init(
+                || (Vec::<f32>::new(), Vec::<f64>::new()),
+                |(scratch_f32, scratch_f64), ((chunk, (&msg_idx, &grid)), &is_f64)| {
+                    decode_one_narrow_bytes(
                         file.submessage_bytes(msg_idx),
                         &subs[msg_idx],
                         grid,
+                        is_f64,
+                        stride,
                         opts,
-                        &mut os,
+                        kind,
+                        scratch_f32,
+                        scratch_f64,
+                        chunk,
                     )
-                })
-        },
+                },
+            )
+    };
+    run_batch_file_wavefronts(
+        file,
+        indices,
+        grids,
+        stride,
+        std::mem::size_of::<u16>(),
+        out_len,
+        &mut wave_fn,
     )
 }
 
@@ -1118,5 +1426,89 @@ mod tests {
             ),
             Err(DecodeError::InvalidData { .. })
         ));
+    }
+
+    #[test]
+    fn narrow_f16_and_bf16_bit_exact_rounding_and_specials() {
+        // Signed zeros, +/-Inf, +/-1.0, max finite f16 (65504.0), overflow (65520.0 -> Inf).
+        assert_eq!(f32_to_f16_bits(0.0f32), 0x0000);
+        assert_eq!(f32_to_f16_bits(-0.0f32), 0x8000);
+        assert_eq!(f32_to_f16_bits(1.0f32), 0x3C00);
+        assert_eq!(f32_to_f16_bits(-2.0f32), 0xC000);
+        assert_eq!(f32_to_f16_bits(65504.0f32), 0x7BFF);
+        assert_eq!(f32_to_f16_bits(65519.996f32), 0x7BFF); // rounds down to 65504
+        assert_eq!(f32_to_f16_bits(65520.0f32), 0x7C00); // tie-to-even -> +Inf
+        assert_eq!(f32_to_f16_bits(-65520.0f32), 0xFC00); // tie-to-even -> -Inf
+        assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7C00);
+        assert_eq!(f32_to_f16_bits(f32::NEG_INFINITY), 0xFC00);
+        assert_eq!(f32_to_f16_bits(f32::NAN), 0x7E00);
+        // Signaling NaN (0x7F80_0001) must quieten to a NaN, never Inf.
+        assert_eq!(f32_to_f16_bits(f32::from_bits(0x7F80_0001)), 0x7E00);
+
+        // Subnormals and underflow boundary: smallest subnormal is 2^-24 (0x0001).
+        let min_sub = 2.0f32.powi(-24);
+        assert_eq!(f32_to_f16_bits(min_sub), 0x0001);
+        assert_eq!(f32_to_f16_bits(-min_sub), 0x8001);
+        assert_eq!(f32_to_f16_bits(2.0f32.powi(-25)), 0x0000); // tie to even 0
+        assert_eq!(
+            f32_to_f16_bits(f32::from_bits(2.0f32.powi(-25).to_bits() + 1)),
+            0x0001
+        );
+        // Largest subnormal -> smallest normal carry (2^-14 - 2^-25 ties to even -> 0x0400).
+        let max_sub_tie = (1023.5f32) * 2.0f32.powi(-24);
+        assert_eq!(f32_to_f16_bits(max_sub_tie), 0x0400);
+        // Normal tie-to-even: 1.0 + 2^-11 ties to even (0x3C00), 1.0 + 3*2^-11 ties to even (0x3C02).
+        assert_eq!(f32_to_f16_bits(1.0f32 + 2.0f32.powi(-11)), 0x3C00);
+        assert_eq!(f32_to_f16_bits(1.0f32 + 3.0 * 2.0f32.powi(-11)), 0x3C02);
+
+        // f64 -> f16 agrees with f32 -> f16 on all f32-representable values and avoids double-rounding.
+        for v in [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.5,
+            65504.0,
+            65520.0,
+            min_sub,
+            2.0f32.powi(-25),
+            max_sub_tie,
+            1.0 + 2.0f32.powi(-11),
+            1.0 + 3.0 * 2.0f32.powi(-11),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            assert_eq!(f64_to_f16_bits(f64::from(v)), f32_to_f16_bits(v));
+        }
+
+        // bfloat16 round-to-nearest-even + NaN quietening.
+        assert_eq!(f32_to_bf16_bits(0.0f32), 0x0000);
+        assert_eq!(f32_to_bf16_bits(-0.0f32), 0x8000);
+        assert_eq!(f32_to_bf16_bits(1.0f32), 0x3F80);
+        assert_eq!(f32_to_bf16_bits(-2.0f32), 0xC000);
+        assert_eq!(f32_to_bf16_bits(f32::INFINITY), 0x7F80);
+        assert_eq!(f32_to_bf16_bits(f32::NEG_INFINITY), 0xFF80);
+        assert_eq!(f32_to_bf16_bits(f32::NAN), 0x7FC0);
+        assert_eq!(f32_to_bf16_bits(f32::from_bits(0x7F80_0001)), 0x7FC0);
+        assert_eq!(f32_to_bf16_bits(f32::from_bits(0x3F80_8000)), 0x3F80); // tie to even
+        assert_eq!(f32_to_bf16_bits(f32::from_bits(0x3F81_8000)), 0x3F82); // tie to even
+        assert_eq!(f32_to_bf16_bits(f32::from_bits(0x3F80_8001)), 0x3F81); // strictly above half
+        assert_eq!(f32_to_bf16_bits(f32::from_bits(0x7F7F_FFFF)), 0x7F80); // overflow -> +Inf
+        assert_eq!(f32_to_bf16_bits(f32::from_bits(0x0000_8000)), 0x0000); // subnormal tie -> 0
+        assert_eq!(f32_to_bf16_bits(f32::from_bits(0x0000_8001)), 0x0001); // subnormal round up
+        for v in [
+            0.0f32,
+            -0.0,
+            1.0,
+            -3.25,
+            f32::from_bits(0x3F80_8000),
+            f32::from_bits(0x3F81_8000),
+            f32::from_bits(0x0000_8001),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            assert_eq!(f64_to_bf16_bits(f64::from(v)), f32_to_bf16_bits(v));
+        }
     }
 }

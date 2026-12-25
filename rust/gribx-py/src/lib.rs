@@ -17,7 +17,8 @@ use pyo3::exceptions::{PyIOError, PyIndexError, PyNotImplementedError, PyTypeErr
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyBytes, PyBytesMethods, PyDict, PyInt, PyList, PyMemoryView, PyString, PyTuple,
+    PyBool, PyBytes, PyBytesMethods, PyDict, PyInt, PyList, PyMapping, PyMemoryView, PyString,
+    PyTuple,
 };
 
 mod arrow_ffi;
@@ -27,10 +28,14 @@ mod ffi;
 mod planner;
 mod writer;
 
-use arrow_ffi::GribArrowArray;
+use arrow_ffi::{GribArrowArray, GribArrowStream, MetaColumnKind, StreamPlan};
 use ffi::{
     alloc_empty_array1, alloc_empty_array2, detach_scoped, detach_serial, fill_array1_scoped,
     fill_array1_serial, fill_array2_scoped, fill_array2_with_scope, parse_compact_dtype,
+};
+use gribx_core::archive::{
+    resolve_max_archive_bytes, DEFAULT_MAX_ARCHIVE_MEMBERS, DEFAULT_MAX_ZIP_CD_BYTES,
+    DEFAULT_ZIP_INITIAL_TAIL_BYTES,
 };
 use gribx_core::decode::scanning::{grib1_bitmap, grib2_bitmap};
 use gribx_core::encode::template::{
@@ -68,19 +73,21 @@ use gribx_core::{
     nearest_points_with_stats, open_and_resolve_files_parallel, parse_mars_value,
     parse_remote_index, parse_uuid_hex, plan_bbox_ranges, plan_polygon_ranges,
     plan_submessage_byte_ranges, plan_submessage_byte_ranges_with_options, probe_file,
-    scan_files_metadata_parallel_with_options, scan_headers_from_source, step_type_to_stat_proc,
-    validate_grib_bytes, validate_grib_files, validate_grid_hash,
-    vertical_coordinate_system_and_units, AlbersGrid, ByteRangeSource, ByteSpan, CmpOp,
-    CompactDecodeResult, CompactDtype, CompactValues, CompareConfig, DecodeError, DecodeOptions,
-    EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause, FilterConfig,
-    FilterError, FilterPredicate, FilterReport, FilterScalarValue, FilterValue, GeoPolygon,
-    Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec, InputValues,
-    InspectOptions, JumpInfo, JumpInfoKind, JumpPlan, JumpStats, LambertAzimuthalEqualAreaGrid,
-    LsmConstraint, NearestDecodeStats, NearestPoint, OutputSlice, PackingSpec, PolygonPlan,
-    PositionedFileSource, ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan,
-    SharedBytes, SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind,
-    SubmessageByteRange, SubmessageMeta, SubmessageRef, TransverseMercatorGrid, UnstructuredGrid,
-    ValidateFileReport, VirtualChunkRef, VirtualVarSpec, WavelengthIntervalSpec, WhereClause,
+    probe_zip_central_directory_from_source_with_options, read_zip_entry_from_source,
+    resolve_zip_entry_data_offset, scan_files_metadata_parallel_with_options,
+    scan_headers_from_source, step_type_to_stat_proc, validate_grib_bytes, validate_grib_files,
+    validate_grid_hash, vertical_coordinate_system_and_units, AlbersGrid, ByteRangeSource,
+    ByteSpan, CmpOp, CompactDecodeResult, CompactDtype, CompactValues, CompareConfig, DecodeError,
+    DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause,
+    FilterConfig, FilterError, FilterPredicate, FilterReport, FilterScalarValue, FilterValue,
+    GeoPolygon, Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec,
+    InputValues, InspectOptions, JumpInfo, JumpInfoKind, JumpPlan, JumpStats,
+    LambertAzimuthalEqualAreaGrid, LsmConstraint, NearestDecodeStats, NearestPoint, OutputSlice,
+    PackingSpec, PolygonPlan, PositionedFileSource, ProjectionGrid, RangeSpec, RepackConfig,
+    ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid,
+    StretchedRotatedKind, SubmessageByteRange, SubmessageMeta, SubmessageRef,
+    TransverseMercatorGrid, UnstructuredGrid, ValidateFileReport, VirtualChunkRef, VirtualVarSpec,
+    WavelengthIntervalSpec, WhereClause, ZipCentralDirEntry, ZipProbeOptions,
     DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
 };
 use gribx_registry::{
@@ -5523,6 +5530,126 @@ impl GribIndex {
         Ok(GribArrowArray::from_arrow_result(res))
     }
 
+    #[pyo3(signature = (
+        indices=None,
+        *,
+        dtype="float32",
+        apply_alternative_row_scan=false,
+        include_coords=false,
+        metadata_keys=None,
+        batch_size=1
+    ))]
+    fn decode_arrow_stream(
+        &self,
+        indices: Option<Vec<usize>>,
+        dtype: &str,
+        apply_alternative_row_scan: bool,
+        include_coords: bool,
+        metadata_keys: Option<Vec<String>>,
+        batch_size: usize,
+    ) -> PyResult<GribArrowStream> {
+        let c_dtype = parse_compact_dtype(dtype)?;
+        let msg_indices = match indices {
+            Some(v) => {
+                self.validate_msg_point_bounds(&v, None)?;
+                v
+            }
+            None => (0..self.metas.len()).collect(),
+        };
+        let meta_cols = parse_metadata_keys(metadata_keys)?;
+        GribArrowStream::new(
+            Arc::clone(&self.file),
+            Arc::clone(&self.metas),
+            self.orig_indices.as_ref().map(Arc::clone),
+            Arc::clone(&self.jump_plans),
+            msg_indices,
+            meta_cols,
+            c_dtype,
+            apply_alternative_row_scan,
+            batch_size,
+            StreamPlan::MultiMessage { include_coords },
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "exports point-extraction Arrow RecordBatch C Stream with optional coordinates and metadata columns"
+    )]
+    #[pyo3(signature = (
+        msg_indices,
+        flat_indices,
+        *,
+        dtype="float64",
+        apply_alternative_row_scan=false,
+        latitudes=None,
+        longitudes=None,
+        metadata_keys=None,
+        batch_size=64
+    ))]
+    fn extract_points_arrow_stream(
+        &self,
+        msg_indices: Option<Vec<usize>>,
+        flat_indices: &Bound<'_, PyAny>,
+        dtype: &str,
+        apply_alternative_row_scan: bool,
+        latitudes: Option<&Bound<'_, PyAny>>,
+        longitudes: Option<&Bound<'_, PyAny>>,
+        metadata_keys: Option<Vec<String>>,
+        batch_size: usize,
+    ) -> PyResult<GribArrowStream> {
+        let c_dtype = parse_compact_dtype(dtype)?;
+        let pts = extract_flat_indices(flat_indices)?;
+        let selected_msgs = match msg_indices {
+            Some(v) => v,
+            None => (0..self.metas.len()).collect(),
+        };
+        self.validate_msg_point_bounds(&selected_msgs, pts.iter().copied().max())?;
+
+        let (lats_opt, lons_opt) = match (latitudes, longitudes) {
+            (Some(la), Some(lo)) => {
+                let la_v = extract_f64_values(la)?;
+                let lo_v = extract_f64_values(lo)?;
+                if la_v.len() != pts.len() || lo_v.len() != pts.len() {
+                    return Err(PyValueError::new_err(format!(
+                        "latitudes ({}) and longitudes ({}) must match flat_indices length ({})",
+                        la_v.len(),
+                        lo_v.len(),
+                        pts.len()
+                    )));
+                }
+                (Some(Arc::new(la_v)), Some(Arc::new(lo_v)))
+            }
+            (None, None) => (None, None),
+            _ => {
+                return Err(PyValueError::new_err(
+                    "latitudes and longitudes must either both be provided or both be None",
+                ));
+            }
+        };
+
+        let meta_cols = parse_metadata_keys(metadata_keys)?;
+        let (ranges, gather_map, _) = coalesce_point_indices(&pts);
+
+        GribArrowStream::new(
+            Arc::clone(&self.file),
+            Arc::clone(&self.metas),
+            self.orig_indices.as_ref().map(Arc::clone),
+            Arc::clone(&self.jump_plans),
+            selected_msgs,
+            meta_cols,
+            c_dtype,
+            apply_alternative_row_scan,
+            batch_size,
+            StreamPlan::PointExtraction {
+                flat_indices: Arc::new(pts),
+                ranges: Arc::new(ranges),
+                gather_map: Arc::new(gather_map),
+                latitudes: lats_opt,
+                longitudes: lons_opt,
+            },
+        )
+    }
+
     #[pyo3(signature = (msg_indices, ranges, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=false))]
     fn decode_ranges_batch<'py>(
         &self,
@@ -5591,28 +5718,7 @@ impl GribIndex {
         let c_dtype = parse_compact_dtype(dtype)?;
         let pts = extract_flat_indices(flat_indices)?;
         let n_out_pts = pts.len();
-        let max_pt = pts.iter().copied().max();
-        for &idx in &msg_indices {
-            if idx >= self.metas.len() {
-                return Err(PyIndexError::new_err(format!(
-                    "submessage index {idx} out of range (len={})",
-                    self.metas.len()
-                )));
-            }
-            if let Some(m) = max_pt {
-                let fi = self.resolve_file_idx(idx);
-                let n_points = gribx_core::decode::decoded_value_count(
-                    self.file.submessage_bytes(fi),
-                    &self.file.submessages()[fi],
-                    &self.metas[idx].grid,
-                );
-                if m >= n_points {
-                    return Err(PyIndexError::new_err(format!(
-                        "flat point index {m} out of range for numberOfPoints={n_points} at submessage {idx}"
-                    )));
-                }
-            }
-        }
+        self.validate_msg_point_bounds(&msg_indices, pts.iter().copied().max())?;
 
         if msg_indices.is_empty() || n_out_pts == 0 {
             return Ok(alloc_empty_array2(
@@ -5623,36 +5729,7 @@ impl GribIndex {
             ));
         }
 
-        // Coalesce unique sorted point indices into contiguous RangeSpec runs while recording gather map.
-        let mut indexed: Vec<(usize, usize)> = pts.iter().copied().enumerate().collect();
-        indexed.sort_unstable_by_key(|&(_, p)| p);
-        let mut gather_map = vec![0usize; n_out_pts];
-        let mut ranges: Vec<RangeSpec> = Vec::new();
-        let mut n_unique = 0usize;
-        let mut prev_p: Option<usize> = None;
-        for (orig_pos, p) in indexed {
-            match prev_p {
-                Some(pp) if pp == p => {
-                    gather_map[orig_pos] = n_unique - 1;
-                }
-                Some(pp) if pp + 1 == p => {
-                    if let Some(last) = ranges.last_mut() {
-                        last.len += 1;
-                    } else {
-                        ranges.push(RangeSpec { start: p, len: 1 });
-                    }
-                    gather_map[orig_pos] = n_unique;
-                    n_unique += 1;
-                    prev_p = Some(p);
-                }
-                _ => {
-                    ranges.push(RangeSpec { start: p, len: 1 });
-                    gather_map[orig_pos] = n_unique;
-                    n_unique += 1;
-                    prev_p = Some(p);
-                }
-            }
-        }
+        let (ranges, gather_map, n_unique) = coalesce_point_indices(&pts);
         self.decode_ranges_batch_to_py(
             py,
             msg_indices,
@@ -13261,13 +13338,280 @@ fn validate_grib_bytes_py<'py>(
     validate_report_to_pydict(py, rep)
 }
 
+fn coalesce_point_indices(pts: &[usize]) -> (Vec<RangeSpec>, Vec<usize>, usize) {
+    let mut indexed: Vec<(usize, usize)> = pts.iter().copied().enumerate().collect();
+    indexed.sort_unstable_by_key(|&(_, p)| p);
+    let mut gather_map = vec![0usize; pts.len()];
+    let mut ranges: Vec<RangeSpec> = Vec::new();
+    let mut n_unique = 0usize;
+    let mut prev_p: Option<usize> = None;
+    for (orig_pos, p) in indexed {
+        match prev_p {
+            Some(pp) if pp == p => {
+                gather_map[orig_pos] = n_unique - 1;
+            }
+            Some(pp) if pp + 1 == p => {
+                if let Some(last) = ranges.last_mut() {
+                    last.len += 1;
+                } else {
+                    ranges.push(RangeSpec { start: p, len: 1 });
+                }
+                gather_map[orig_pos] = n_unique;
+                n_unique += 1;
+                prev_p = Some(p);
+            }
+            _ => {
+                ranges.push(RangeSpec { start: p, len: 1 });
+                gather_map[orig_pos] = n_unique;
+                n_unique += 1;
+                prev_p = Some(p);
+            }
+        }
+    }
+    (ranges, gather_map, n_unique)
+}
+
+impl GribIndex {
+    fn validate_msg_point_bounds(
+        &self,
+        msg_indices: &[usize],
+        max_pt: Option<usize>,
+    ) -> PyResult<()> {
+        for &idx in msg_indices {
+            if idx >= self.metas.len() {
+                return Err(PyIndexError::new_err(format!(
+                    "submessage index {idx} out of range (len={})",
+                    self.metas.len()
+                )));
+            }
+            if let Some(m) = max_pt {
+                let fi = self.resolve_file_idx(idx);
+                let n_points = gribx_core::decode::decoded_value_count(
+                    self.file.submessage_bytes(fi),
+                    &self.file.submessages()[fi],
+                    &self.metas[idx].grid,
+                );
+                if m >= n_points {
+                    return Err(PyIndexError::new_err(format!(
+                        "flat point index {m} out of range for numberOfPoints={n_points} at submessage {idx}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_metadata_keys(metadata_keys: Option<Vec<String>>) -> PyResult<Vec<MetaColumnKind>> {
+    match metadata_keys {
+        Some(keys) => keys
+            .iter()
+            .map(|k| MetaColumnKind::parse(k))
+            .collect::<PyResult<Vec<_>>>(),
+        None => Ok(MetaColumnKind::default_columns()),
+    }
+}
+
+struct PyCallbackRangeSource {
+    total_len: Option<u64>,
+    read_range_cb: Py<PyAny>,
+    py_err: std::sync::Mutex<Option<PyErr>>,
+}
+
+impl PyCallbackRangeSource {
+    fn new(total_len: Option<u64>, read_range_cb: Py<PyAny>) -> Self {
+        Self {
+            total_len,
+            read_range_cb,
+            py_err: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn finish_header<T>(&self, res: Result<T, gribx_core::HeaderError>) -> PyResult<T> {
+        match res {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                if let Some(py_err) = self.py_err.lock().ok().and_then(|mut g| g.take()) {
+                    return Err(py_err);
+                }
+                Err(PyValueError::new_err(e.to_string()))
+            }
+        }
+    }
+
+    fn record_err(&self, err: PyErr) -> DecodeError {
+        let msg = err.to_string();
+        if let Ok(mut g) = self.py_err.lock() {
+            if g.is_none() {
+                *g = Some(err);
+            }
+        }
+        DecodeError::Io {
+            offset: 0,
+            source: std::io::Error::other(msg),
+        }
+    }
+}
+
+impl ByteRangeSource for PyCallbackRangeSource {
+    fn total_len(&self) -> Option<u64> {
+        self.total_len
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), DecodeError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        Python::attach(|py| {
+            let res = match self.read_range_cb.bind(py).call1((offset, buf.len())) {
+                Ok(v) => v,
+                Err(e) => return Err(self.record_err(e)),
+            };
+            if let Ok(b) = res.cast::<PyBytes>() {
+                let slice = b.as_bytes();
+                if slice.len() < buf.len() {
+                    return Err(DecodeError::Truncated {
+                        offset: slice.len(),
+                        msg: "remote read_range callback returned fewer bytes than requested",
+                    });
+                }
+                buf.copy_from_slice(&slice[..buf.len()]);
+                return Ok(());
+            }
+            let py_buf = match PyBuffer::<u8>::get(&res) {
+                Ok(b) => b,
+                Err(e) => return Err(self.record_err(e)),
+            };
+            let copied = match py_buf.to_vec(py) {
+                Ok(v) => v,
+                Err(e) => return Err(self.record_err(e)),
+            };
+            if copied.len() < buf.len() {
+                return Err(DecodeError::Truncated {
+                    offset: copied.len(),
+                    msg: "remote read_range callback returned fewer bytes than requested",
+                });
+            }
+            buf.copy_from_slice(&copied[..buf.len()]);
+            Ok(())
+        })
+    }
+}
+
+fn zip_entry_to_pydict<'py>(
+    py: Python<'py>,
+    e: &ZipCentralDirEntry,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("name", &e.name)?;
+    d.set_item("method", e.method)?;
+    d.set_item("flags", e.flags)?;
+    d.set_item("crc32", e.crc32)?;
+    d.set_item("compressed_size", e.compressed_size)?;
+    d.set_item("uncompressed_size", e.uncompressed_size)?;
+    d.set_item("local_header_offset", e.local_header_offset)?;
+    Ok(d)
+}
+
+fn zip_entry_from_py_mapping(entry: &Bound<'_, PyAny>) -> PyResult<ZipCentralDirEntry> {
+    let m = entry
+        .cast::<PyMapping>()
+        .map_err(|_| PyTypeError::new_err("ZIP entry must be a mapping"))?;
+    let req = |k: &str| -> PyResult<Bound<'_, PyAny>> {
+        m.get_item(k)
+            .map_err(|_| PyValueError::new_err(format!("ZIP entry mapping missing key '{k}'")))
+    };
+    let flags = match m.get_item("flags") {
+        Ok(v) => v.extract::<u16>()?,
+        Err(_) => 0,
+    };
+    Ok(ZipCentralDirEntry {
+        name: req("name")?.extract()?,
+        method: req("method")?.extract()?,
+        flags,
+        crc32: req("crc32")?.extract()?,
+        compressed_size: req("compressed_size")?.extract()?,
+        uncompressed_size: req("uncompressed_size")?.extract()?,
+        local_header_offset: req("local_header_offset")?.extract()?,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    total_len,
+    read_range,
+    label="<remote.zip>",
+    max_members=DEFAULT_MAX_ARCHIVE_MEMBERS,
+    max_cd_bytes=DEFAULT_MAX_ZIP_CD_BYTES,
+    initial_tail_bytes=DEFAULT_ZIP_INITIAL_TAIL_BYTES
+))]
+fn probe_zip_entries_from_source<'py>(
+    py: Python<'py>,
+    total_len: u64,
+    read_range: Py<PyAny>,
+    label: &str,
+    max_members: usize,
+    max_cd_bytes: usize,
+    initial_tail_bytes: usize,
+) -> PyResult<Bound<'py, PyList>> {
+    let src = PyCallbackRangeSource::new(Some(total_len), read_range);
+    let opts = ZipProbeOptions {
+        max_members,
+        max_cd_bytes,
+        initial_tail_bytes,
+    };
+    let entries = src.finish_header(probe_zip_central_directory_from_source_with_options(
+        &src, label, opts,
+    ))?;
+    let out = PyList::empty(py);
+    for entry in &entries {
+        out.append(zip_entry_to_pydict(py, entry)?)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (total_len, read_range, entry, label="<remote.zip>"))]
+fn resolve_zip_entry_offset_from_source(
+    total_len: u64,
+    read_range: Py<PyAny>,
+    entry: &Bound<'_, PyAny>,
+    label: &str,
+) -> PyResult<u64> {
+    let parsed = zip_entry_from_py_mapping(entry)?;
+    let src = PyCallbackRangeSource::new(Some(total_len), read_range);
+    src.finish_header(resolve_zip_entry_data_offset(&src, label, &parsed))
+}
+
+#[pyfunction]
+#[pyo3(
+    name = "read_zip_entry_from_source",
+    signature = (total_len, read_range, entry, label="<remote.zip>", max_bytes=None)
+)]
+fn read_zip_entry_from_source_py<'py>(
+    py: Python<'py>,
+    total_len: u64,
+    read_range: Py<PyAny>,
+    entry: &Bound<'py, PyAny>,
+    label: &str,
+    max_bytes: Option<usize>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let parsed = zip_entry_from_py_mapping(entry)?;
+    let limit = match max_bytes {
+        Some(v) => v,
+        None => resolve_max_archive_bytes().map_err(|e| PyValueError::new_err(e.to_string()))?,
+    };
+    let src = PyCallbackRangeSource::new(Some(total_len), read_range);
+    let data = src.finish_header(read_zip_entry_from_source(&src, label, &parsed, limit))?;
+    Ok(PyBytes::new(py, &data))
+}
+
 #[pymodule]
 fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<GribIndex>()?;
     m.add_class::<PyJumpInfo>()?;
     m.add_class::<PyJumpStats>()?;
-    m.add_class::<GribArrowArray>()?;
     m.add(
         "UnsupportedPackingError",
         m.py().get_type::<UnsupportedPackingError>(),
@@ -13299,6 +13643,10 @@ fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(inspect_grib_headers_py, m)?)?;
     m.add_function(wrap_pyfunction!(validate_grib_files_py, m)?)?;
     m.add_function(wrap_pyfunction!(validate_grib_bytes_py, m)?)?;
+    m.add_function(wrap_pyfunction!(probe_zip_entries_from_source, m)?)?;
+    m.add_function(wrap_pyfunction!(resolve_zip_entry_offset_from_source, m)?)?;
+    m.add_function(wrap_pyfunction!(read_zip_entry_from_source_py, m)?)?;
+    arrow_ffi::register(m)?;
     catalog::register(m)?;
     dlpack::register(m)?;
     planner::register(m)?;

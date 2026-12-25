@@ -57,6 +57,32 @@ CArrowArray._fields_ = [
     ("private_data", ctypes.c_void_p),
 ]
 
+
+class CArrowArrayStream(ctypes.Structure):
+    pass
+
+
+CArrowArrayStream._fields_ = [
+    (
+        "get_schema",
+        ctypes.CFUNCTYPE(
+            ctypes.c_int, ctypes.POINTER(CArrowArrayStream), ctypes.POINTER(CArrowSchema)
+        ),
+    ),
+    (
+        "get_next",
+        ctypes.CFUNCTYPE(
+            ctypes.c_int, ctypes.POINTER(CArrowArrayStream), ctypes.POINTER(CArrowArray)
+        ),
+    ),
+    (
+        "get_last_error",
+        ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.POINTER(CArrowArrayStream)),
+    ),
+    ("release", ctypes.CFUNCTYPE(None, ctypes.POINTER(CArrowArrayStream))),
+    ("private_data", ctypes.c_void_p),
+]
+
 _PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
 _PyCapsule_GetPointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
 _PyCapsule_GetPointer.restype = ctypes.c_void_p
@@ -497,11 +523,15 @@ def test_import_gribx_stays_lazy_with_compact_exports() -> None:
         "import sys; import gribx; "
         "assert 'numpy' not in sys.modules; "
         "assert 'pyarrow' not in sys.modules; "
+        "assert 'polars' not in sys.modules; "
         "assert 'gribx.compact' not in sys.modules; "
         "assert hasattr(gribx, 'GribArrowArray'); "
+        "assert hasattr(gribx, 'GribArrowStream'); "
         "assert 'decode_masked' in gribx.__all__; "
         "assert 'decode_compact' in gribx.__all__; "
         "assert 'decode_arrow' in gribx.__all__; "
+        "assert 'decode_arrow_stream' in gribx.__all__; "
+        "assert 'extract_points_arrow_stream' in gribx.__all__; "
         "assert 'compact_to_masked_array' in gribx.__all__"
     )
     proc = subprocess.run(
@@ -511,3 +541,341 @@ def test_import_gribx_stays_lazy_with_compact_exports() -> None:
         timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def _make_multi_message_stream_bytes() -> tuple[bytes, list[np.ndarray]]:
+    ni, nj = 5, 4
+    n = ni * nj
+    specs = [
+        ("t", "isobaricInhPa", 500, 0, [1, 7, 19]),
+        ("u", "isobaricInhPa", 850, 6, []),
+        ("v", "surface", 0, 12, [0, 10]),
+    ]
+    raw_msgs: list[bytes] = []
+    expected: list[np.ndarray] = []
+    for k, (sn, tol, lvl, step, nan_pos) in enumerate(specs):
+        vals = np.linspace(250.0 + k * 10.0, 290.0 + k * 10.0, n, dtype=np.float64)
+        for p in nan_pos:
+            vals[p] = np.nan
+        meta = {
+            **_grid(ni, nj),
+            "shortName": sn,
+            "typeOfLevel": tol,
+            "level": lvl,
+            "dataDate": 20240601,
+            "dataTime": 0,
+            "step": step,
+        }
+        raw = gribx.encode_grib2_message(vals, meta, packing="simple", bits_per_value=16)
+        raw_msgs.append(raw)
+        expected.append(vals)
+    return b"".join(raw_msgs), expected
+
+
+def _read_utf8_child(child: CArrowArray) -> list[str]:
+    n = child.length
+    offsets = (ctypes.c_int32 * (n + 1)).from_address(child.buffers[1])
+    total_bytes = int(offsets[n])
+    raw = ctypes.string_at(child.buffers[2], total_bytes) if total_bytes > 0 else b""
+    return [raw[offsets[i] : offsets[i + 1]].decode("utf-8") for i in range(n)]
+
+
+def test_arrow_stream_multi_message_ctypes_abi_and_leak_safety() -> None:
+    raw, _ = _make_multi_message_stream_bytes()
+    idx = GribIndex.from_bytes(raw)
+    baseline = gribx.arrow_live_stream_count()
+
+    stream = gribx.decode_arrow_stream(
+        idx,
+        dtype="float32",
+        include_coords=True,
+        metadata_keys=["shortName", "typeOfLevel", "level", "dataDate", "dataTime", "step"],
+        batch_size=1,
+    )
+    assert isinstance(stream, gribx.GribArrowStream)
+    assert stream.num_batches == 3
+    assert stream.dtype == "float32"
+    assert stream.schema_names == [
+        "msg_index",
+        "point_index",
+        "latitude",
+        "longitude",
+        "shortName",
+        "typeOfLevel",
+        "level",
+        "dataDate",
+        "dataTime",
+        "step",
+        "value",
+    ]
+    assert stream.column_formats == ["l", "l", "g", "g", "u", "u", "g", "l", "l", "l", "f"]
+
+    # Consume stream via raw C ArrowArrayStream ABI.
+    cap = stream.__arrow_c_stream__()
+    c_stream = CArrowArrayStream.from_address(_PyCapsule_GetPointer(cap, b"arrow_array_stream"))
+    c_schema = CArrowSchema()
+    assert c_stream.get_schema(ctypes.byref(c_stream), ctypes.byref(c_schema)) == 0
+    assert c_schema.format == b"+s"
+    assert c_schema.n_children == len(stream.schema_names)
+    for col_idx, (exp_name, exp_fmt) in enumerate(zip(stream.schema_names, stream.column_formats)):
+        ch = c_schema.children[col_idx].contents
+        assert ch.name.decode("utf-8") == exp_name
+        assert ch.format.decode("utf-8") == exp_fmt
+    c_schema.release(ctypes.byref(c_schema))
+
+    seen_batches = 0
+    expected_names = ["t", "u", "v"]
+    expected_nulls = [3, 0, 2]
+    while True:
+        batch = CArrowArray()
+        assert c_stream.get_next(ctypes.byref(c_stream), ctypes.byref(batch)) == 0
+        if not bool(batch.release):
+            break
+        assert batch.length == 20
+        assert batch.n_buffers == 1
+        assert batch.buffers[0] is None
+        assert batch.n_children == len(stream.schema_names)
+        short_names = _read_utf8_child(batch.children[4].contents)
+        assert short_names == [expected_names[seen_batches]] * 20
+        val_child = batch.children[10].contents
+        assert val_child.null_count == expected_nulls[seen_batches]
+        dense_ref = idx.decode_one(seen_batches, dtype="float32")
+        valid_mask = ~np.isnan(dense_ref)
+        if expected_nulls[seen_batches] > 0:
+            bmp = np.frombuffer(ctypes.string_at(val_child.buffers[0], 3), dtype=np.uint8)
+            unpacked = np.unpackbits(bmp, bitorder="little", count=20).astype(bool)
+            assert np.array_equal(unpacked, valid_mask)
+        else:
+            assert val_child.buffers[0] is None
+        vals_np = np.ctypeslib.as_array((ctypes.c_float * 20).from_address(val_child.buffers[1]))
+        assert float(np.max(np.abs(vals_np[valid_mask] - dense_ref[valid_mask]))) == 0.0
+        batch.release(ctypes.byref(batch))
+        seen_batches += 1
+
+    assert seen_batches == 3
+    c_stream.release(ctypes.byref(c_stream))
+    del cap
+
+    # Concatenated batch_size=2 and unconsumed stream capsule GC must not leak.
+    for _ in range(50):
+        s_multi = idx.decode_arrow_stream(dtype="float64", batch_size=2)
+        c_unconsumed = s_multi.__arrow_c_stream__()
+        del c_unconsumed, s_multi
+
+    # Empty selection yields 0 batches cleanly.
+    empty_s = idx.decode_arrow_stream([], dtype="float32")
+    assert empty_s.num_batches == 0
+    ecap = empty_s.__arrow_c_stream__()
+    ec = CArrowArrayStream.from_address(_PyCapsule_GetPointer(ecap, b"arrow_array_stream"))
+    ebatch = CArrowArray()
+    assert ec.get_next(ctypes.byref(ec), ctypes.byref(ebatch)) == 0
+    assert not bool(ebatch.release)
+    ec.release(ctypes.byref(ec))
+    del ecap, empty_s
+
+    # Incompatible requested_schema raises NotImplementedError.
+    bad_req = idx.decode_arrow(0, dtype="float32").__arrow_c_schema__()
+    with pytest.raises(NotImplementedError):
+        stream.__arrow_c_stream__(requested_schema=bad_req)
+    del bad_req, stream
+
+    gc.collect()
+    assert gribx.arrow_live_stream_count() == baseline
+
+
+def test_arrow_stream_point_extraction_and_pyarrow_polars_interop() -> None:
+    raw, _ = _make_multi_message_stream_bytes()
+    idx = GribIndex.from_bytes(raw)
+    baseline = gribx.arrow_live_stream_count()
+
+    # Query 3 coordinates (including a point that is NaN in msg 0, valid in msg 1, NaN in msg 2).
+    gcoords = idx.grid_coordinates(0)
+    q_lats = [float(gcoords["latitudes"][0]), float(gcoords["latitudes"][1]), float(gcoords["latitudes"][2])]
+    q_lons = [float(gcoords["longitudes"][0]), float(gcoords["longitudes"][2]), float(gcoords["longitudes"][0])]
+
+    pt_stream = gribx.extract_points_arrow_stream(
+        idx,
+        q_lats,
+        q_lons,
+        dtype="float64",
+        include_coords=True,
+        batch_size=2,
+    )
+    assert pt_stream.num_batches == 2
+    assert pt_stream.schema_names == [
+        "msg_index",
+        "point_index",
+        "latitude",
+        "longitude",
+        "shortName",
+        "typeOfLevel",
+        "level",
+        "dataDate",
+        "dataTime",
+        "step",
+        "value",
+    ]
+
+    # Verify via ctypes first so this always runs even without pyarrow/polars.
+    cap = pt_stream.__arrow_c_stream__()
+    cs = CArrowArrayStream.from_address(_PyCapsule_GetPointer(cap, b"arrow_array_stream"))
+    total_rows = 0
+    while True:
+        batch = CArrowArray()
+        assert cs.get_next(ctypes.byref(cs), ctypes.byref(batch)) == 0
+        if not bool(batch.release):
+            break
+        total_rows += int(batch.length)
+        batch.release(ctypes.byref(batch))
+    assert total_rows == 3 * 3  # 3 messages x 3 points
+    cs.release(ctypes.byref(cs))
+    del cap
+
+    if pa is not None:
+        # Multi-message RecordBatchReader.from_stream roundtrip.
+        msg_stream = gribx.decode_arrow_stream(idx, dtype="float32", include_coords=True, batch_size=2)
+        reader = pa.RecordBatchReader.from_stream(msg_stream)
+        tbl = reader.read_all()
+        assert tbl.num_rows == 60
+        assert tbl.column_names == msg_stream.schema_names
+        assert tbl.schema.field("shortName").type == pa.string()
+        assert tbl.schema.field("value").type == pa.float32()
+        assert tbl["value"].null_count == 5  # 3 nulls in msg 0 + 0 in msg 1 + 2 in msg 2
+        assert tbl["shortName"].to_pylist()[:20] == ["t"] * 20
+        assert tbl["shortName"].to_pylist()[20:40] == ["u"] * 20
+        assert tbl["shortName"].to_pylist()[40:60] == ["v"] * 20
+        del reader, tbl, msg_stream
+
+        # Point-extraction RecordBatchReader.from_stream roundtrip.
+        pt_reader = pa.RecordBatchReader.from_stream(pt_stream)
+        pt_tbl = pt_reader.read_all()
+        assert pt_tbl.num_rows == 9
+        assert pt_tbl["shortName"].to_pylist() == ["t", "t", "t", "u", "u", "u", "v", "v", "v"]
+        pt_indices = pt_tbl["point_index"].to_pylist()[:3]
+        ref_pts = idx.extract_points([0, 1, 2], pt_indices, dtype="float64").ravel()
+        got_vals = pt_tbl["value"].to_pylist()
+        for got_v, ref_v in zip(got_vals, ref_pts):
+            if np.isnan(ref_v):
+                assert got_v is None
+            else:
+                assert got_v is not None
+                assert abs(float(got_v) - float(ref_v)) == 0.0
+        del pt_reader, pt_tbl
+
+    try:
+        import polars as pl  # type: ignore[import-not-found]
+    except ImportError:
+        pl = None
+    if pl is not None:
+        df = pl.from_arrow(pt_stream)
+        assert df.height == 9
+        assert df["shortName"].to_list() == ["t", "t", "t", "u", "u", "u", "v", "v", "v"]
+        del df
+
+    del pt_stream
+    gc.collect()
+    assert gribx.arrow_live_stream_count() == baseline
+
+
+def test_arrow_stream_requested_schema_child_validation_and_strided_coords() -> None:
+    raw, _ = _make_multi_message_stream_bytes()
+    idx = GribIndex.from_bytes(raw)
+    baseline = gribx.arrow_live_stream_count()
+
+    # Non-contiguous strided 1D NumPy coordinate arrays must be accepted accurately.
+    gcoords = idx.grid_coordinates(0)
+    full_lats = np.array(
+        [
+            float(gcoords["latitudes"][0]),
+            999.0,
+            float(gcoords["latitudes"][1]),
+            999.0,
+            float(gcoords["latitudes"][2]),
+        ],
+        dtype=np.float64,
+    )
+    full_lons = np.array(
+        [
+            float(gcoords["longitudes"][0]),
+            999.0,
+            float(gcoords["longitudes"][2]),
+            999.0,
+            float(gcoords["longitudes"][0]),
+        ],
+        dtype=np.float64,
+    )
+    strided_lats = full_lats[::2]
+    strided_lons = full_lons[::2]
+    assert not strided_lats.flags["C_CONTIGUOUS"]
+    s_strided = gribx.extract_points_arrow_stream(
+        idx, strided_lats, strided_lons, dtype="float64", include_coords=True
+    )
+    s_contig = gribx.extract_points_arrow_stream(
+        idx,
+        np.ascontiguousarray(strided_lats),
+        np.ascontiguousarray(strided_lons),
+        dtype="float64",
+        include_coords=True,
+    )
+    assert s_strided.schema_names == s_contig.schema_names
+
+    # Matching requested_schema is accepted cleanly.
+    matching_schema = s_strided.__arrow_c_schema__()
+    ok_cap = s_strided.__arrow_c_stream__(requested_schema=matching_schema)
+    del ok_cap, matching_schema
+
+    # Validate malformed child schemas in requested_schema.
+    def _check_mutated_child(
+        target_stream: Any, mutator: Any, exc_type: type[BaseException]
+    ) -> None:
+        req_cap = target_stream.__arrow_c_schema__()
+        req_ptr = _PyCapsule_GetPointer(req_cap, b"arrow_schema")
+        c_schema = CArrowSchema.from_address(req_ptr)
+        ch = c_schema.children[0].contents
+        saved = mutator(ch)
+        try:
+            with pytest.raises(exc_type):
+                target_stream.__arrow_c_stream__(requested_schema=req_cap)
+        finally:
+            saved(ch)
+            del req_cap
+
+    # 1. Child with released callback (release=None) -> ValueError.
+    def _clear_release(ch: CArrowSchema):
+        orig = ch.release
+        ch.release = ctypes.CFUNCTYPE(None, ctypes.POINTER(CArrowSchema))()
+        return lambda c: setattr(c, "release", orig)
+
+    _check_mutated_child(s_strided, _clear_release, ValueError)
+
+    # 2. Child with n_children != 0 -> NotImplementedError.
+    def _set_nested(ch: CArrowSchema):
+        orig = ch.n_children
+        ch.n_children = 1
+        return lambda c: setattr(c, "n_children", orig)
+
+    _check_mutated_child(s_strided, _set_nested, NotImplementedError)
+
+    # 3. Child with non-null dictionary -> NotImplementedError.
+    dummy_dict = CArrowSchema()
+
+    def _set_dict(ch: CArrowSchema):
+        orig = ch.dictionary
+        ch.dictionary = ctypes.pointer(dummy_dict)
+        return lambda c: setattr(c, "dictionary", orig)
+
+    _check_mutated_child(s_strided, _set_dict, NotImplementedError)
+
+    # 4. Child with invalid UTF-8 name -> ValueError.
+    bad_utf8 = b"\xff\xfe"
+
+    def _set_bad_utf8(ch: CArrowSchema):
+        orig = ch.name
+        ch.name = bad_utf8
+        return lambda c: setattr(c, "name", orig)
+
+    _check_mutated_child(s_strided, _set_bad_utf8, ValueError)
+
+    del s_strided, s_contig
+    gc.collect()
+    assert gribx.arrow_live_stream_count() == baseline

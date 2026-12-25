@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use gribx_core::grids_ext::ExtendedGridInfo;
 use gribx_core::{
-    decode_batch_f32_file, decode_batch_f64_file, decode_submessage, CompactDtype, DecodeOptions,
-    GribFile, GridInfo, OutputSlice, SubmessageMeta,
+    decode_batch_f32_file, decode_batch_f64_file, decode_batch_narrow_u16_file, decode_submessage,
+    decode_submessage_narrow_u16, DecodeOptions, GribFile, GridInfo, NarrowFloatKind, OutputSlice,
+    SubmessageMeta,
 };
 use pyo3::exceptions::{PyBufferError, PyIndexError, PyTypeError, PyValueError};
 use pyo3::ffi;
@@ -20,7 +21,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyString};
 
 use crate::decode_err_to_py;
-use crate::ffi::{detach_scoped, detach_serial, parse_compact_dtype};
+use crate::ffi::{detach_scoped, detach_serial};
 
 /// DLPack ABI major version emitted for versioned capsules.
 pub(crate) const DLPACK_MAJOR_VERSION: i32 = 1;
@@ -31,6 +32,8 @@ pub(crate) const DLPACK_MINOR_VERSION: i32 = 0;
 const K_DL_CPU: i32 = 1;
 /// DLPack dtype code for IEEE floating-point (`kDLFloat`).
 const K_DL_FLOAT: u8 = 2;
+/// DLPack dtype code for Brain Floating Point (`kDLBfloat`).
+const K_DL_BFLOAT: u8 = 4;
 
 /// DLPack v1.0 tensor flag indicating read-only backing storage.
 const DLPACK_FLAG_BITMASK_READ_ONLY: u64 = 1 << 0;
@@ -107,24 +110,51 @@ const _: () = {
     assert!(std::mem::size_of::<DLManagedTensorVersioned>() == 80);
 };
 
+/// Supported DLPack element dtypes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DlpackDtype {
+    F16,
+    Bf16,
+    F32,
+    F64,
+}
+
+fn parse_dlpack_dtype(raw: &str) -> PyResult<DlpackDtype> {
+    match raw.to_ascii_lowercase().as_str() {
+        "float16" | "f16" | "half" => Ok(DlpackDtype::F16),
+        "bfloat16" | "bf16" => Ok(DlpackDtype::Bf16),
+        "float32" | "f32" => Ok(DlpackDtype::F32),
+        "float64" | "f64" => Ok(DlpackDtype::F64),
+        _ => Err(PyValueError::new_err(format!(
+            "unsupported dtype '{raw}', expected 'float16', 'bfloat16', 'float32', or 'float64'"
+        ))),
+    }
+}
+
 /// Typed contiguous backing storage for decoded GRIB float tensors.
 enum TensorStorage {
+    F16(Box<[u16]>),
+    Bf16(Box<[u16]>),
     F32(Box<[f32]>),
     F64(Box<[f64]>),
 }
 
 impl TensorStorage {
     #[inline]
-    fn empty(dtype: CompactDtype) -> Self {
+    fn empty(dtype: DlpackDtype) -> Self {
         match dtype {
-            CompactDtype::F32 => Self::F32(Box::new([])),
-            CompactDtype::F64 => Self::F64(Box::new([])),
+            DlpackDtype::F16 => Self::F16(Box::new([])),
+            DlpackDtype::Bf16 => Self::Bf16(Box::new([])),
+            DlpackDtype::F32 => Self::F32(Box::new([])),
+            DlpackDtype::F64 => Self::F64(Box::new([])),
         }
     }
 
     #[inline]
     fn clone_box(&self) -> Self {
         match self {
+            Self::F16(s) => Self::F16(s.to_vec().into_boxed_slice()),
+            Self::Bf16(s) => Self::Bf16(s.to_vec().into_boxed_slice()),
             Self::F32(s) => Self::F32(s.to_vec().into_boxed_slice()),
             Self::F64(s) => Self::F64(s.to_vec().into_boxed_slice()),
         }
@@ -132,36 +162,54 @@ impl TensorStorage {
 
     #[inline]
     fn dl_dtype(&self) -> DLDataType {
-        let bits = match self {
-            Self::F32(_) => 32,
-            Self::F64(_) => 64,
-        };
-        DLDataType {
-            code: K_DL_FLOAT,
-            bits,
-            lanes: 1,
+        match self {
+            Self::F16(_) => DLDataType {
+                code: K_DL_FLOAT,
+                bits: 16,
+                lanes: 1,
+            },
+            Self::Bf16(_) => DLDataType {
+                code: K_DL_BFLOAT,
+                bits: 16,
+                lanes: 1,
+            },
+            Self::F32(_) => DLDataType {
+                code: K_DL_FLOAT,
+                bits: 32,
+                lanes: 1,
+            },
+            Self::F64(_) => DLDataType {
+                code: K_DL_FLOAT,
+                bits: 64,
+                lanes: 1,
+            },
         }
     }
 
     #[inline]
     fn dtype_name(&self) -> &'static str {
         match self {
+            Self::F16(_) => "float16",
+            Self::Bf16(_) => "bfloat16",
             Self::F32(_) => "float32",
             Self::F64(_) => "float64",
         }
     }
 
     #[inline]
-    fn pep3118_format(&self) -> &'static CStr {
+    fn pep3118_format(&self) -> Option<&'static CStr> {
         match self {
-            Self::F32(_) => c"f",
-            Self::F64(_) => c"d",
+            Self::F16(_) => Some(c"e"),
+            Self::Bf16(_) => None,
+            Self::F32(_) => Some(c"f"),
+            Self::F64(_) => Some(c"d"),
         }
     }
 
     #[inline]
     fn itemsize(&self) -> usize {
         match self {
+            Self::F16(_) | Self::Bf16(_) => 2,
             Self::F32(_) => 4,
             Self::F64(_) => 8,
         }
@@ -170,6 +218,7 @@ impl TensorStorage {
     #[inline]
     fn base_ptr(&self) -> *const c_void {
         match self {
+            Self::F16(s) | Self::Bf16(s) => s.as_ptr().cast::<c_void>(),
             Self::F32(s) => s.as_ptr().cast::<c_void>(),
             Self::F64(s) => s.as_ptr().cast::<c_void>(),
         }
@@ -621,6 +670,11 @@ impl GribDlpackBuffer {
         if (flags & ffi::PyBUF_WRITABLE) != 0 {
             return Err(PyBufferError::new_err("GribDlpackBuffer view is read-only"));
         }
+        let Some(pep3118_fmt) = slf.storage.pep3118_format() else {
+            return Err(PyBufferError::new_err(
+                "bfloat16 has no standard PEP 3118 buffer format; consume via __dlpack__",
+            ));
+        };
         let itemsize = slf.storage.itemsize();
         let total_bytes = slf
             .size()
@@ -641,7 +695,7 @@ impl GribDlpackBuffer {
             (*view).readonly = 1;
             (*view).itemsize = ffi::Py_ssize_t::try_from(itemsize).unwrap_or(1);
             (*view).format = if (flags & ffi::PyBUF_FORMAT) != 0 {
-                slf.storage.pep3118_format().as_ptr().cast_mut() as *mut c_char
+                pep3118_fmt.as_ptr().cast_mut() as *mut c_char
             } else {
                 ptr::null_mut()
             };
@@ -754,15 +808,15 @@ fn resolve_dlpack_dtype(
     dtype: Option<&str>,
     metas: &[SubmessageMeta],
     indices: &[usize],
-) -> PyResult<CompactDtype> {
+) -> PyResult<DlpackDtype> {
     match dtype {
-        Some(raw) if !raw.eq_ignore_ascii_case("auto") => parse_compact_dtype(raw),
+        Some(raw) if !raw.eq_ignore_ascii_case("auto") => parse_dlpack_dtype(raw),
         _ => {
             let needs_f64 = indices.iter().any(|&idx| metas[idx].needs_float64());
             Ok(if needs_f64 {
-                CompactDtype::F64
+                DlpackDtype::F64
             } else {
-                CompactDtype::F32
+                DlpackDtype::F32
             })
         }
     }
@@ -868,7 +922,7 @@ fn decode_single_storage(
     metas: &Arc<Vec<SubmessageMeta>>,
     orig_indices: Option<&[usize]>,
     index: usize,
-    c_dtype: CompactDtype,
+    dl_dtype: DlpackDtype,
     opts: DecodeOptions,
     reshape: bool,
 ) -> PyResult<(TensorStorage, Vec<i64>)> {
@@ -891,39 +945,48 @@ fn decode_single_storage(
         vec![i64::try_from(n_points).map_err(|_| PyValueError::new_err("n_points exceeds i64"))?]
     };
     if n_points == 0 {
-        return Ok((TensorStorage::empty(c_dtype), shape));
+        return Ok((TensorStorage::empty(dl_dtype), shape));
     }
 
     let file_c = Arc::clone(file);
     let metas_c = Arc::clone(metas);
-    let storage = match c_dtype {
-        CompactDtype::F32 => {
-            let mut buf = vec![0.0f32; n_points];
-            detach_serial(py, move || {
-                file_c.prefetch_submessage_index(file_idx);
-                let sub = &file_c.submessages()[file_idx];
-                let grid = &metas_c[index].grid;
+    let use_f64 = metas[index].needs_float64();
+    let storage = detach_serial(py, move || {
+        file_c.prefetch_submessage_index(file_idx);
+        let bytes = file_c.submessage_bytes(file_idx);
+        let sub = &file_c.submessages()[file_idx];
+        let grid = &metas_c[index].grid;
+        match dl_dtype {
+            DlpackDtype::F16 | DlpackDtype::Bf16 => {
+                let kind = if dl_dtype == DlpackDtype::F16 {
+                    NarrowFloatKind::F16
+                } else {
+                    NarrowFloatKind::Bf16
+                };
+                let mut buf = vec![0u16; n_points];
+                decode_submessage_narrow_u16(bytes, sub, grid, opts, kind, use_f64, &mut buf)?;
+                let boxed = buf.into_boxed_slice();
+                Ok(if dl_dtype == DlpackDtype::F16 {
+                    TensorStorage::F16(boxed)
+                } else {
+                    TensorStorage::Bf16(boxed)
+                })
+            }
+            DlpackDtype::F32 => {
+                let mut buf = vec![0.0f32; n_points];
                 let mut os = OutputSlice::F32(&mut buf);
-                decode_submessage(file_c.submessage_bytes(file_idx), sub, grid, opts, &mut os)?;
-                Ok::<_, gribx_core::DecodeError>(buf)
-            })
-            .map_err(|e| decode_err_to_py(py, e))
-            .map(|v| TensorStorage::F32(v.into_boxed_slice()))?
-        }
-        CompactDtype::F64 => {
-            let mut buf = vec![0.0f64; n_points];
-            detach_serial(py, move || {
-                file_c.prefetch_submessage_index(file_idx);
-                let sub = &file_c.submessages()[file_idx];
-                let grid = &metas_c[index].grid;
+                decode_submessage(bytes, sub, grid, opts, &mut os)?;
+                Ok(TensorStorage::F32(buf.into_boxed_slice()))
+            }
+            DlpackDtype::F64 => {
+                let mut buf = vec![0.0f64; n_points];
                 let mut os = OutputSlice::F64(&mut buf);
-                decode_submessage(file_c.submessage_bytes(file_idx), sub, grid, opts, &mut os)?;
-                Ok::<_, gribx_core::DecodeError>(buf)
-            })
-            .map_err(|e| decode_err_to_py(py, e))
-            .map(|v| TensorStorage::F64(v.into_boxed_slice()))?
+                decode_submessage(bytes, sub, grid, opts, &mut os)?;
+                Ok(TensorStorage::F64(buf.into_boxed_slice()))
+            }
         }
-    };
+    })
+    .map_err(|e| decode_err_to_py(py, e))?;
     Ok((storage, shape))
 }
 
@@ -933,12 +996,12 @@ fn decode_batch_storage(
     metas: &Arc<Vec<SubmessageMeta>>,
     orig_indices: Option<&Arc<[usize]>>,
     indices: Vec<usize>,
-    c_dtype: CompactDtype,
+    dl_dtype: DlpackDtype,
     opts: DecodeOptions,
     reshape: bool,
 ) -> PyResult<(TensorStorage, Vec<i64>)> {
     if indices.is_empty() {
-        return Ok((TensorStorage::empty(c_dtype), vec![0, 0]));
+        return Ok((TensorStorage::empty(dl_dtype), vec![0, 0]));
     }
     let subs = file.submessages();
     let val_count = |idx: usize| -> usize {
@@ -983,7 +1046,7 @@ fn decode_batch_storage(
     };
 
     if stride == 0 {
-        return Ok((TensorStorage::empty(c_dtype), shape));
+        return Ok((TensorStorage::empty(dl_dtype), shape));
     }
 
     let total_elems = rows
@@ -993,36 +1056,54 @@ fn decode_batch_storage(
     let metas_c = Arc::clone(metas);
     let orig_c = orig_indices.map(Arc::clone);
 
-    let storage = match c_dtype {
-        CompactDtype::F32 => {
-            let mut buf = vec![0.0f32; total_elems];
-            detach_scoped(py, move || {
-                let grids: Vec<&GridInfo> = indices.iter().map(|&idx| &metas_c[idx].grid).collect();
-                let file_indices: Cow<'_, [usize]> = match orig_c.as_deref() {
-                    Some(map) => Cow::Owned(indices.iter().map(|&idx| map[idx]).collect()),
-                    None => Cow::Borrowed(&indices),
+    let storage = detach_scoped(py, move || {
+        let grids: Vec<&GridInfo> = indices.iter().map(|&idx| &metas_c[idx].grid).collect();
+        let file_indices: Cow<'_, [usize]> = match orig_c.as_deref() {
+            Some(map) => Cow::Owned(indices.iter().map(|&idx| map[idx]).collect()),
+            None => Cow::Borrowed(&indices),
+        };
+        match dl_dtype {
+            DlpackDtype::F16 | DlpackDtype::Bf16 => {
+                let kind = if dl_dtype == DlpackDtype::F16 {
+                    NarrowFloatKind::F16
+                } else {
+                    NarrowFloatKind::Bf16
                 };
+                let use_f64: Vec<bool> = indices
+                    .iter()
+                    .map(|&idx| metas_c[idx].needs_float64())
+                    .collect();
+                let mut buf = vec![0u16; total_elems];
+                decode_batch_narrow_u16_file(
+                    &file_c,
+                    &file_indices,
+                    &grids,
+                    &use_f64,
+                    stride,
+                    opts,
+                    kind,
+                    &mut buf,
+                )?;
+                let boxed = buf.into_boxed_slice();
+                Ok(if dl_dtype == DlpackDtype::F16 {
+                    TensorStorage::F16(boxed)
+                } else {
+                    TensorStorage::Bf16(boxed)
+                })
+            }
+            DlpackDtype::F32 => {
+                let mut buf = vec![0.0f32; total_elems];
                 decode_batch_f32_file(&file_c, &file_indices, &grids, stride, opts, &mut buf)?;
-                Ok::<_, gribx_core::DecodeError>(buf)
-            })
-            .map_err(|e| decode_err_to_py(py, e))
-            .map(|v| TensorStorage::F32(v.into_boxed_slice()))?
-        }
-        CompactDtype::F64 => {
-            let mut buf = vec![0.0f64; total_elems];
-            detach_scoped(py, move || {
-                let grids: Vec<&GridInfo> = indices.iter().map(|&idx| &metas_c[idx].grid).collect();
-                let file_indices: Cow<'_, [usize]> = match orig_c.as_deref() {
-                    Some(map) => Cow::Owned(indices.iter().map(|&idx| map[idx]).collect()),
-                    None => Cow::Borrowed(&indices),
-                };
+                Ok(TensorStorage::F32(buf.into_boxed_slice()))
+            }
+            DlpackDtype::F64 => {
+                let mut buf = vec![0.0f64; total_elems];
                 decode_batch_f64_file(&file_c, &file_indices, &grids, stride, opts, &mut buf)?;
-                Ok::<_, gribx_core::DecodeError>(buf)
-            })
-            .map_err(|e| decode_err_to_py(py, e))
-            .map(|v| TensorStorage::F64(v.into_boxed_slice()))?
+                Ok(TensorStorage::F64(buf.into_boxed_slice()))
+            }
         }
-    };
+    })
+    .map_err(|e| decode_err_to_py(py, e))?;
     Ok((storage, shape))
 }
 

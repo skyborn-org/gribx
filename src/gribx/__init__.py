@@ -16,6 +16,7 @@ __path__ = extend_path(__path__, __name__)
 try:
     from ._gribx_rs import (
         GribArrowArray,
+        GribArrowStream,
         GribDlpackBuffer,
         GribIndex,
         JumpInfo,
@@ -23,6 +24,7 @@ try:
         PrecisionLimitError,
         UnsupportedPackingError,
         __version__,
+        arrow_live_stream_count,
         build_virtual_references_json,
         bundle_grib2_messages,
         coalesce_byte_ranges,
@@ -65,6 +67,9 @@ except ImportError:  # pragma: no cover
         @staticmethod
         def from_compact(*args, **kwargs):
             raise RuntimeError("gribx._gribx_rs extension is not built")
+
+    class GribArrowStream:  # type: ignore[no-redef]
+        pass
 
     class GribDlpackBuffer:  # type: ignore[no-redef]
         pass
@@ -115,6 +120,7 @@ except ImportError:  # pragma: no cover
     decode_sliced_payload = _not_built
     dlpack_abi_version = _not_built
     dlpack_live_buffer_count = _not_built
+    arrow_live_stream_count = _not_built
     jump_decode_file = _not_built
     parse_remote_index = _not_built
     coalesce_byte_ranges = _not_built
@@ -234,9 +240,11 @@ def vertical_coords(
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "compact_to_masked_array": (".compact", "compact_to_masked_array"),
     "decode_arrow": (".compact", "decode_arrow"),
+    "decode_arrow_stream": (".compact", "decode_arrow_stream"),
     "decode_compact": (".compact", "decode_compact"),
     "decode_dlpack": (".compact", "decode_dlpack"),
     "decode_masked": (".compact", "decode_masked"),
+    "extract_points_arrow_stream": (".compact", "extract_points_arrow_stream"),
     "DatasetBuildError": (".hypercube", "DatasetBuildError"),
     "ExtractedRecord": (".polytope", "ExtractedRecord"),
     "ExtractionIterator": (".polytope", "ExtractionIterator"),
@@ -256,10 +264,15 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "open_fieldset": (".hypercube", "open_fieldset"),
     "open_file": (".hypercube", "open_file"),
     "open_mfdataset": (".mfdataset", "open_mfdataset"),
+    "ByteRangeSource": (".remote", "ByteRangeSource"),
+    "FsspecRangeSource": (".remote", "FsspecRangeSource"),
+    "HttpRangeSource": (".remote", "HttpRangeSource"),
+    "ObstoreRangeSource": (".remote", "ObstoreRangeSource"),
     "coalesce_ranges": (".remote", "coalesce_ranges"),
     "commit_to_icechunk": (".remote", "commit_to_icechunk"),
     "download_remote_grib": (".remote", "download_remote_grib"),
     "download_remote_grib_async": (".remote", "download_remote_grib_async"),
+    "make_sigv4_fetcher": (".remote", "make_sigv4_fetcher"),
     "open_remote": (".remote", "open_remote"),
     "open_remote_async": (".remote", "open_remote_async"),
     "open_remote_async_with_stats": (".remote", "open_remote_async_with_stats"),
@@ -267,7 +280,11 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "parse_index": (".remote", "parse_index"),
     "probe_remote_index": (".remote", "probe_remote_index"),
     "probe_remote_index_async": (".remote", "probe_remote_index_async"),
+    "probe_remote_zip": (".remote", "probe_remote_zip"),
+    "read_remote_zip_entry": (".remote", "read_remote_zip_entry"),
     "resolve_remote_url": (".remote", "resolve_remote_url"),
+    "resolve_remote_zip_entry_offset": (".remote", "resolve_remote_zip_entry_offset"),
+    "sign_aws_sigv4": (".remote", "sign_aws_sigv4"),
     "to_virtual_references": (".remote", "to_virtual_references"),
     "to_zarr_manifest_store": (".remote", "to_zarr_manifest_store"),
     "GribWriter": (".writer", "GribWriter"),
@@ -329,9 +346,11 @@ if TYPE_CHECKING:
     from .compact import (
         compact_to_masked_array as compact_to_masked_array,
         decode_arrow as decode_arrow,
+        decode_arrow_stream as decode_arrow_stream,
         decode_compact as decode_compact,
         decode_dlpack as decode_dlpack,
         decode_masked as decode_masked,
+        extract_points_arrow_stream as extract_points_arrow_stream,
     )
     from .fieldlist import (
         Field as Field,
@@ -369,10 +388,15 @@ if TYPE_CHECKING:
         extract_trajectory as extract_trajectory,
     )
     from .remote import (
+        ByteRangeSource as ByteRangeSource,
+        FsspecRangeSource as FsspecRangeSource,
+        HttpRangeSource as HttpRangeSource,
+        ObstoreRangeSource as ObstoreRangeSource,
         coalesce_ranges as coalesce_ranges,
         commit_to_icechunk as commit_to_icechunk,
         download_remote_grib as download_remote_grib,
         download_remote_grib_async as download_remote_grib_async,
+        make_sigv4_fetcher as make_sigv4_fetcher,
         open_remote as open_remote,
         open_remote_async as open_remote_async,
         open_remote_async_with_stats as open_remote_async_with_stats,
@@ -380,7 +404,11 @@ if TYPE_CHECKING:
         parse_index as parse_index,
         probe_remote_index as probe_remote_index,
         probe_remote_index_async as probe_remote_index_async,
+        probe_remote_zip as probe_remote_zip,
+        read_remote_zip_entry as read_remote_zip_entry,
         resolve_remote_url as resolve_remote_url,
+        resolve_remote_zip_entry_offset as resolve_remote_zip_entry_offset,
+        sign_aws_sigv4 as sign_aws_sigv4,
         to_virtual_references as to_virtual_references,
         to_zarr_manifest_store as to_zarr_manifest_store,
     )
@@ -421,14 +449,17 @@ def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__))
 
 __all__ = [
+    "ByteRangeSource",
     "DatasetBuildError",
     "ExtractedRecord",
     "ExtractionIterator",
     "Field",
     "FieldList",
+    "FsspecRangeSource",
     "Grib1Codec",
     "Grib2Codec",
     "GribArrowArray",
+    "GribArrowStream",
     "GribCatalog",
     "GribDlpackBuffer",
     "GridHashMismatchError",
@@ -436,14 +467,17 @@ __all__ = [
     "GribWriter",
     "GribxBackendEntrypoint",
     "HostLease",
+    "HttpRangeSource",
     "JumpInfo",
     "JumpStats",
+    "ObstoreRangeSource",
     "PrecisionLimitError",
     "UnsupportedPackingError",
     "__version__",
     "acquire_host_lease",
     "active_host_leased_bytes",
     "adjust_io_wavefront",
+    "arrow_live_stream_count",
     "build_virtual_references_json",
     "bundle_grib2_messages",
     "canonical_dataset_to_grib",
@@ -458,6 +492,7 @@ __all__ = [
     "concat_fieldlists",
     "current_resource_budget",
     "decode_arrow",
+    "decode_arrow_stream",
     "decode_compact",
     "decode_dlpack",
     "decode_masked",
@@ -470,6 +505,7 @@ __all__ = [
     "encode_grib2",
     "encode_grib2_message",
     "extract_points",
+    "extract_points_arrow_stream",
     "extract_polygon",
     "extract_trajectory",
     "filter_grib",
@@ -482,6 +518,7 @@ __all__ = [
     "inspect_grib_prefix",
     "jump_decode_file",
     "lookup_grib2_param",
+    "make_sigv4_fetcher",
     "nearest_points",
     "open_dataset",
     "open_datasets",
@@ -504,14 +541,18 @@ __all__ = [
     "probe_prefix_needed_bytes",
     "probe_remote_index",
     "probe_remote_index_async",
+    "probe_remote_zip",
     "probe_system_memory",
+    "read_remote_zip_entry",
     "registry_info",
     "repack_grib",
     "repack_grib_file",
     "resolve_metadata",
     "resolve_remote_url",
+    "resolve_remote_zip_entry_offset",
     "resource_budget",
     "scan_files_parallel",
+    "sign_aws_sigv4",
     "to_grib",
     "to_virtual_references",
     "to_zarr_manifest_store",

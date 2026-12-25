@@ -91,6 +91,7 @@ def test_rust_stub_1to1_export_and_signature_parity() -> None:
         "__len__",
         "__arrow_c_schema__",
         "__arrow_c_array__",
+        "__arrow_c_stream__",
         "__dlpack__",
         "__dlpack_device__",
     }

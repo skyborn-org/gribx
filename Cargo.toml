@@ -67,6 +67,9 @@ opt-level = "s"
 [profile.release.package.gribx-registry]
 opt-level = "s"
 
+[profile.release.package.gribx-py]
+opt-level = "s"
+
 [profile.dist]
 inherits = "release"
 lto = "fat"
@@ -84,4 +87,7 @@ opt-level = "s"
 opt-level = "s"
 
 [profile.dist.package.gribx-registry]
+opt-level = "s"
+
+[profile.dist.package.gribx-py]
 opt-level = "s"

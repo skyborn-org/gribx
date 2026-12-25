@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import glob
+import hashlib
+import hmac
 import http.client
 import importlib
 import inspect
@@ -18,13 +21,14 @@ import socket
 import ssl
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from . import _gribx_rs
 from ._defs import defs_list_or_none
@@ -433,9 +437,15 @@ def _extract_http_error_info(exc: BaseException) -> tuple[int | None, dict[str, 
 class _HttpKeepAliveClient:
     """Lightweight persistent HTTP/HTTPS connection pool for direct zero-proxy Range pulls."""
 
-    def __init__(self, timeout: float, allow_env_proxy: bool) -> None:
+    def __init__(
+        self,
+        timeout: float,
+        allow_env_proxy: bool,
+        header_provider: Callable[[str, str, dict[str, str]], Mapping[str, str]] | None = None,
+    ) -> None:
         self.timeout = timeout
         self.allow_env_proxy = allow_env_proxy
+        self._header_provider = header_provider
         self._conns: dict[tuple[str, str], http.client.HTTPConnection] = {}
         self._opener: urllib.request.OpenerDirector | None = None
         self._redirect_hosts: dict[str, str] = {}
@@ -497,6 +507,9 @@ class _HttpKeepAliveClient:
                     headers: dict[str, str] = {"Connection": "keep-alive"}
                     if byte_range is not None:
                         headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+                    if self._header_provider is not None:
+                        signed = self._header_provider(method, current_url, headers)
+                        headers.update({str(k): str(v) for k, v in signed.items()})
                     key = (scheme, parsed.netloc)
                     for sock_try in range(2):
                         conn = self._conns.get(key)
@@ -586,6 +599,9 @@ class _HttpKeepAliveClient:
             headers_fb: dict[str, str] = {}
             if byte_range is not None:
                 headers_fb["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+            if self._header_provider is not None:
+                signed_fb = self._header_provider(method, current_url, headers_fb)
+                headers_fb.update({str(k): str(v) for k, v in signed_fb.items()})
             req = urllib.request.Request(current_url, headers=headers_fb, method=method)
             try:
                 with self._opener.open(req, timeout=self.timeout) as resp:
@@ -6826,12 +6842,880 @@ def commit_to_icechunk(
     }
 
 
+# ---------------------------------------------------------------------------
+# Pure-Stdlib AWS SigV4, Duck-Typed ByteRangeSource Adapters, and Remote ZIP
+# ---------------------------------------------------------------------------
+
+_DEFAULT_ZIP_MAX_MEMBERS = 4096
+_DEFAULT_ZIP_MAX_CD_BYTES = 64 * 1024 * 1024
+_DEFAULT_ZIP_INITIAL_TAIL_BYTES = 4096
+
+
+def _extract_s3_region_from_host(host: str) -> str | None:
+    lower = host.lower().rstrip(".")
+    for suffix in (".amazonaws.com", ".amazonaws.com.cn"):
+        if not lower.endswith(suffix):
+            continue
+        prefix = lower[: -len(suffix)]
+        parts = prefix.split(".")
+        for idx, part in enumerate(parts):
+            if part == "s3" and idx + 1 < len(parts):
+                cand = parts[idx + 1]
+                if cand and cand != "dualstack":
+                    return cand
+                if cand == "dualstack" and idx + 2 < len(parts):
+                    return parts[idx + 2]
+            if part.startswith("s3-") and len(part) > 3:
+                return part[3:]
+    return None
+
+
+def _format_sigv4_timestamp(
+    timestamp: datetime.datetime | str | None,
+) -> tuple[str, str]:
+    if timestamp is None:
+        dt = datetime.datetime.now(datetime.timezone.utc)
+        amz_date = dt.strftime("%Y%m%dT%H%M%SZ")
+        return amz_date, amz_date[:8]
+    if isinstance(timestamp, str):
+        ts = timestamp.strip()
+        if len(ts) != 16 or ts[8] != "T" or not ts.endswith("Z"):
+            raise ValueError(
+                f"timestamp string must match YYYYMMDDTHHMMSSZ, got {timestamp!r}"
+            )
+        return ts, ts[:8]
+    dt = (
+        timestamp.replace(tzinfo=datetime.timezone.utc)
+        if timestamp.tzinfo is None
+        else timestamp.astimezone(datetime.timezone.utc)
+    )
+    amz_date = dt.strftime("%Y%m%dT%H%M%SZ")
+    return amz_date, amz_date[:8]
+
+
+def _canonical_uri(path: str, *, service: str) -> str:
+    if not path:
+        return "/"
+    if service == "s3":
+        # S3 preserves path segments without dot/slash collapsing; encode each
+        # segment individually so '%2F' inside an object key stays '%2F'.
+        raw = path if path.startswith("/") else f"/{path}"
+        return "/".join(
+            urllib.parse.quote(urllib.parse.unquote(seg), safe="-_.~")
+            for seg in raw.split("/")
+        )
+    # Non-S3 SigV4: collapse leading '//' (posixpath.normpath keeps leading '//'
+    # per POSIX), normalize segments, and URI-encode each segment twice.
+    norm_in = "/" + path.lstrip("/") if path.startswith("/") else path
+    norm = posixpath.normpath(norm_in)
+    if path.endswith("/") and not norm.endswith("/"):
+        norm = f"{norm}/"
+    if not norm.startswith("/"):
+        norm = f"/{norm}"
+    return "/".join(
+        urllib.parse.quote(
+            urllib.parse.quote(urllib.parse.unquote(seg), safe="-_.~"),
+            safe="-_.~",
+        )
+        for seg in norm.split("/")
+    ) or "/"
+
+
+def _canonical_query(query: str) -> str:
+    if not query:
+        return ""
+    encoded_pairs: list[tuple[str, str]] = []
+    for part in query.split("&"):
+        if not part:
+            continue
+        if "=" in part:
+            raw_k, raw_v = part.split("=", 1)
+        else:
+            raw_k, raw_v = part, ""
+        # Use unquote (not parse_qsl/unquote_plus) so literal '+' encodes as '%2B'.
+        dec_k = urllib.parse.unquote(raw_k)
+        dec_v = urllib.parse.unquote(raw_v)
+        encoded_pairs.append(
+            (
+                urllib.parse.quote(dec_k, safe="-_.~"),
+                urllib.parse.quote(dec_v, safe="-_.~"),
+            )
+        )
+    encoded_pairs.sort()
+    return "&".join(f"{k}={v}" for k, v in encoded_pairs)
+
+
+def _sigv4_host_header(parsed: urllib.parse.SplitResult) -> str:
+    host = (parsed.hostname or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = parsed.port
+    scheme = parsed.scheme.lower()
+    if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        return f"{host}:{port}"
+    return host
+
+
+def _hmac_sha256(key: bytes, msg: bytes) -> bytes:
+    return hmac.new(key, msg, hashlib.sha256).digest()
+
+
+def sign_aws_sigv4(
+    method: str,
+    url: str,
+    *,
+    access_key_id: str | None = None,
+    secret_access_key: str | None = None,
+    session_token: str | None = None,
+    region: str | None = None,
+    service: str = "s3",
+    headers: Mapping[str, str] | None = None,
+    payload: bytes | None = None,
+    unsigned_payload: bool = False,
+    timestamp: datetime.datetime | str | None = None,
+    include_content_sha256: bool | None = None,
+) -> dict[str, str]:
+    """Sign an HTTP request with AWS Signature Version 4 using Python stdlib only.
+
+    Returns a header dictionary containing ``Host``, ``X-Amz-Date``,
+    ``Authorization`` (plus ``X-Amz-Content-Sha256`` for S3 and
+    ``X-Amz-Security-Token`` when ``session_token`` is set), preserving any
+    caller-supplied headers such as ``Range``.
+    """
+    ak = access_key_id if access_key_id is not None else os.environ.get("AWS_ACCESS_KEY_ID")
+    sk = secret_access_key if secret_access_key is not None else os.environ.get("AWS_SECRET_ACCESS_KEY")
+    st = session_token if session_token is not None else os.environ.get("AWS_SESSION_TOKEN")
+    if not ak or not sk:
+        raise ValueError(
+            "AWS SigV4 signing requires access_key_id and secret_access_key "
+            "(or AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY environment variables)"
+        )
+
+    resolved_url = resolve_remote_url(url)
+    parsed = urllib.parse.urlsplit(resolved_url)
+    host_val = _sigv4_host_header(parsed)
+    if not host_val:
+        raise ValueError(f"cannot sign URL without host: {url!r}")
+
+    eff_region = (
+        region
+        or _extract_s3_region_from_host(parsed.hostname or "")
+        or os.environ.get("AWS_REGION")
+        or os.environ.get("AWS_DEFAULT_REGION")
+        or "us-east-1"
+    )
+    amz_date, date_stamp = _format_sigv4_timestamp(timestamp)
+    payload_hash = (
+        "UNSIGNED-PAYLOAD"
+        if unsigned_payload
+        else hashlib.sha256(b"" if payload is None else payload).hexdigest()
+    )
+    emit_sha256 = (service == "s3") if include_content_sha256 is None else bool(include_content_sha256)
+
+    # Normalize headers (case-insensitive merge without duplicate keys).
+    lower_map: dict[str, str] = {}
+    out_headers: dict[str, str] = {}
+    key_by_lower: dict[str, str] = {}
+
+    def _set_header(name: str, value: str) -> None:
+        lk = name.lower()
+        prev_key = key_by_lower.pop(lk, None)
+        if prev_key is not None and prev_key != name:
+            out_headers.pop(prev_key, None)
+        key_by_lower[lk] = name
+        out_headers[name] = value
+        lower_map[lk] = " ".join(value.split())
+
+    if headers:
+        for raw_k, raw_v in headers.items():
+            clean_k = str(raw_k).strip()
+            if clean_k.lower() == "authorization":
+                continue
+            _set_header(clean_k, str(raw_v).strip())
+
+    if "host" not in lower_map:
+        _set_header("Host", host_val)
+
+    _set_header("X-Amz-Date", amz_date)
+
+    if emit_sha256:
+        _set_header("X-Amz-Content-Sha256", payload_hash)
+
+    if st:
+        _set_header("X-Amz-Security-Token", st)
+
+    sorted_keys = sorted(lower_map.keys())
+    canonical_headers = "".join(f"{k}:{lower_map[k]}\n" for k in sorted_keys)
+    signed_headers = ";".join(sorted_keys)
+
+    canonical_request = "\n".join(
+        [
+            method.upper(),
+            _canonical_uri(parsed.path, service=service),
+            _canonical_query(parsed.query),
+            canonical_headers,
+            signed_headers,
+            payload_hash,
+        ]
+    )
+    credential_scope = f"{date_stamp}/{eff_region}/{service}/aws4_request"
+    string_to_sign = "\n".join(
+        [
+            "AWS4-HMAC-SHA256",
+            amz_date,
+            credential_scope,
+            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+        ]
+    )
+
+    k_date = _hmac_sha256(f"AWS4{sk}".encode(), date_stamp.encode("utf-8"))
+    k_region = _hmac_sha256(k_date, eff_region.encode("utf-8"))
+    k_service = _hmac_sha256(k_region, service.encode("utf-8"))
+    k_signing = _hmac_sha256(k_service, b"aws4_request")
+    signature = hmac.new(
+        k_signing, string_to_sign.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+    out_headers["Authorization"] = (
+        f"AWS4-HMAC-SHA256 Credential={ak}/{credential_scope}, "
+        f"SignedHeaders={signed_headers}, Signature={signature}"
+    )
+    return out_headers
+
+
+def _make_sigv4_header_provider(
+    sigv4_cfg: bool | Mapping[str, Any],
+) -> Callable[[str, str, dict[str, str]], Mapping[str, str]]:
+    cfg = dict(sigv4_cfg) if isinstance(sigv4_cfg, Mapping) else {}
+
+    def _sign(method: str, target_url: str, base_headers: dict[str, str]) -> Mapping[str, str]:
+        sign_hdrs = {
+            k: v for k, v in base_headers.items() if k.lower() != "connection"
+        }
+        return sign_aws_sigv4(method, target_url, headers=sign_hdrs, **cfg)
+
+    return _sign
+
+
+def make_sigv4_fetcher(
+    *,
+    access_key_id: str | None = None,
+    secret_access_key: str | None = None,
+    session_token: str | None = None,
+    region: str | None = None,
+    service: str = "s3",
+    unsigned_payload: bool = False,
+    connect_timeout: float = 10.0,
+    read_timeout: float = 30.0,
+    allow_env_proxy: bool = False,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+) -> Callable[..., bytes]:
+    """Return a reusable AWS SigV4-authenticated Range fetcher callable for ``open_remote``."""
+    sig_cfg: dict[str, Any] = {
+        "access_key_id": access_key_id,
+        "secret_access_key": secret_access_key,
+        "session_token": session_token,
+        "region": region,
+        "service": service,
+        "unsigned_payload": unsigned_payload,
+    }
+    provider = _make_sigv4_header_provider(sig_cfg)
+    timeout_eff = _effective_timeout(connect_timeout, read_timeout)
+
+    def _fetcher(
+        url: str,
+        byte_range: tuple[int, int] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> bytes:
+        client = _HttpKeepAliveClient(
+            timeout if timeout is not None else timeout_eff,
+            allow_env_proxy,
+            header_provider=provider,
+        )
+        try:
+            body, _, _ = client.fetch_with_meta(
+                url,
+                byte_range,
+                max_retries=max_retries,
+                retry_backoff=retry_backoff,
+            )
+            return body
+        finally:
+            client.close()
+
+    return _fetcher
+
+
+def _validate_byte_ranges(ranges: Sequence[tuple[int, int]]) -> list[tuple[int, int, int]]:
+    non_empty: list[tuple[int, int, int]] = []
+    for idx, (off, ln) in enumerate(ranges):
+        o = int(off)
+        n = int(ln)
+        if o < 0 or n < 0:
+            raise ValueError(f"offset ({o}) and length ({n}) must be non-negative")
+        if n > 0:
+            non_empty.append((idx, o, n))
+    return non_empty
+
+
+@runtime_checkable
+class ByteRangeSource(Protocol):
+    """Duck-typed protocol for positioned byte-range readers (HTTP, obstore, fsspec, local)."""
+
+    def total_len(self) -> int | None: ...
+
+    def read_range(self, offset: int, length: int) -> bytes: ...
+
+    def read_ranges(self, ranges: Sequence[tuple[int, int]]) -> list[bytes]: ...
+
+
+class HttpRangeSource:
+    """Zero-dependency HTTP/HTTPS/S3/GCS ``ByteRangeSource`` with optional AWS SigV4 signing."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        connect_timeout: float = 10.0,
+        read_timeout: float = 30.0,
+        allow_env_proxy: bool = False,
+        max_retries: int = _DEFAULT_MAX_RETRIES,
+        retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+        aws_sigv4: bool | Mapping[str, Any] | None = None,
+        header_provider: Callable[[str, str, dict[str, str]], Mapping[str, str]] | None = None,
+        total_length: int | None = None,
+    ) -> None:
+        self.url = resolve_remote_url(url)
+        self._max_retries = max_retries
+        self._retry_backoff = retry_backoff
+        self._total_len: int | None = total_length
+        provider = header_provider
+        if provider is None and aws_sigv4:
+            provider = _make_sigv4_header_provider(aws_sigv4)
+        self._client = _HttpKeepAliveClient(
+            _effective_timeout(connect_timeout, read_timeout),
+            allow_env_proxy,
+            header_provider=provider,
+        )
+
+    def total_len(self) -> int | None:
+        if self._total_len is not None:
+            return self._total_len
+        for method, rng in (("HEAD", None), ("GET", (0, 0))):
+            try:
+                body, status, hdrs = self._client.fetch_with_meta(
+                    self.url,
+                    rng,
+                    method=method,
+                    max_retries=self._max_retries,
+                    retry_backoff=self._retry_backoff,
+                )
+                tot = _extract_total_bytes_from_headers(
+                    status, hdrs, None if method == "HEAD" else len(body)
+                )
+                if tot is not None:
+                    self._total_len = tot
+                    return tot
+            except Exception:
+                continue
+        return None
+
+    def read_range(self, offset: int, length: int) -> bytes:
+        if offset < 0 or length < 0:
+            raise ValueError(f"offset ({offset}) and length ({length}) must be non-negative")
+        if length == 0:
+            return b""
+        end_incl = offset + length - 1
+        body, status, hdrs = self._client.fetch_with_meta(
+            self.url,
+            (offset, end_incl),
+            max_retries=self._max_retries,
+            retry_backoff=self._retry_backoff,
+        )
+        tot = _extract_total_bytes_from_headers(status, hdrs, len(body))
+        if tot is not None:
+            self._total_len = tot
+        return body
+
+    def read_ranges(
+        self,
+        ranges: Sequence[tuple[int, int]],
+        *,
+        max_gap_bytes: int = _DEFAULT_MAX_GAP_BYTES,
+        max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
+    ) -> list[bytes]:
+        if not ranges:
+            return []
+        results = [b""] * len(ranges)
+        non_empty = _validate_byte_ranges(ranges)
+        if not non_empty:
+            return results
+        coalesced = coalesce_ranges(
+            non_empty, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
+        )
+        buffers = [
+            self.read_range(
+                int(cr["start"]), int(cr["end_inclusive"]) - int(cr["start"]) + 1
+            )
+            for cr in coalesced
+        ]
+        extracted = _extract_coalesced_items(coalesced, buffers)
+        for idx, _, _ in non_empty:
+            results[idx] = extracted[idx]
+        return results
+
+    def __call__(
+        self,
+        url: str,
+        byte_range: tuple[int, int] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> bytes:
+        target = resolve_remote_url(url)
+        prev_timeout = self._client.timeout
+        if timeout is not None:
+            self._client.timeout = timeout
+        try:
+            body, status, hdrs = self._client.fetch_with_meta(
+                target,
+                byte_range,
+                max_retries=self._max_retries,
+                retry_backoff=self._retry_backoff,
+            )
+            if target == self.url:
+                tot = _extract_total_bytes_from_headers(status, hdrs, len(body))
+                if tot is not None:
+                    self._total_len = tot
+            return body
+        finally:
+            self._client.timeout = prev_timeout
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self) -> HttpRangeSource:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+
+class ObstoreRangeSource:
+    """Duck-typed ``ByteRangeSource`` adapter for ``obstore`` object-store clients (zero hard dep)."""
+
+    def __init__(
+        self,
+        store: Any,
+        path: str,
+        *,
+        total_length: int | None = None,
+    ) -> None:
+        self.store = store
+        self.path = path
+        self._total_len: int | None = total_length
+        self._range_mode: str | None = None
+        self._ranges_mode: str | None = None
+
+    def _detect_range_mode(self, fn: Any) -> str:
+        if self._range_mode is not None:
+            return self._range_mode
+        try:
+            params = inspect.signature(fn).parameters
+            if "end" in params:
+                self._range_mode = "end"
+            elif "length" in params:
+                self._range_mode = "length"
+            else:
+                self._range_mode = "end"
+        except (ValueError, TypeError):
+            self._range_mode = "end"
+        return self._range_mode
+
+    def _detect_ranges_mode(self, fn: Any) -> str:
+        if self._ranges_mode is not None:
+            return self._ranges_mode
+        try:
+            params = inspect.signature(fn).parameters
+            if "ends" in params:
+                self._ranges_mode = "ends"
+            elif "lengths" in params:
+                self._ranges_mode = "lengths"
+            else:
+                self._ranges_mode = "ends"
+        except (ValueError, TypeError):
+            self._ranges_mode = "ends"
+        return self._ranges_mode
+
+    def total_len(self) -> int | None:
+        if self._total_len is not None:
+            return self._total_len
+        head_fn = getattr(self.store, "head", None)
+        if callable(head_fn):
+            meta = head_fn(self.path)
+            size = meta.get("size") if isinstance(meta, Mapping) else getattr(meta, "size", None)
+            if size is not None:
+                self._total_len = int(size)
+                return self._total_len
+        return None
+
+    def read_range(self, offset: int, length: int) -> bytes:
+        if offset < 0 or length < 0:
+            raise ValueError(f"offset ({offset}) and length ({length}) must be non-negative")
+        if length == 0:
+            return b""
+        get_range_fn = getattr(self.store, "get_range", None)
+        if callable(get_range_fn):
+            mode = self._detect_range_mode(get_range_fn)
+            if mode == "length":
+                res = get_range_fn(self.path, start=offset, length=length)
+            else:
+                res = get_range_fn(self.path, start=offset, end=offset + length)
+            return bytes(res)
+        get_fn = getattr(self.store, "get", None)
+        if callable(get_fn):
+            res = get_fn(self.path, options={"range": (offset, offset + length)})
+            raw = res.bytes() if callable(getattr(res, "bytes", None)) else res
+            return bytes(raw)
+        raise TypeError("obstore store object must implement get_range() or get()")
+
+    def read_ranges(self, ranges: Sequence[tuple[int, int]]) -> list[bytes]:
+        if not ranges:
+            return []
+        results = [b""] * len(ranges)
+        non_empty = _validate_byte_ranges(ranges)
+        if not non_empty:
+            return results
+        get_ranges_fn = getattr(self.store, "get_ranges", None)
+        if callable(get_ranges_fn):
+            starts = [o for _, o, _ in non_empty]
+            mode = self._detect_ranges_mode(get_ranges_fn)
+            if mode == "lengths":
+                lengths = [n for _, _, n in non_empty]
+                res = get_ranges_fn(self.path, starts=starts, lengths=lengths)
+            else:
+                ends = [o + n for _, o, n in non_empty]
+                res = get_ranges_fn(self.path, starts=starts, ends=ends)
+            for (idx, _, _), chunk in zip(non_empty, res):
+                results[idx] = bytes(chunk)
+            return results
+        for idx, o, n in non_empty:
+            results[idx] = self.read_range(o, n)
+        return results
+
+    def __call__(
+        self,
+        url: str,
+        byte_range: tuple[int, int] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> bytes:
+        _ = (url, timeout)
+        if byte_range is not None:
+            start, end_incl = byte_range
+            return self.read_range(start, end_incl - start + 1)
+        get_fn = getattr(self.store, "get", None)
+        if callable(get_fn):
+            res = get_fn(self.path)
+            raw = res.bytes() if callable(getattr(res, "bytes", None)) else res
+            return bytes(raw)
+        tot = self.total_len()
+        if tot is None:
+            raise RuntimeError("cannot read full object from obstore source without get() or total_len()")
+        return self.read_range(0, tot)
+
+
+class FsspecRangeSource:
+    """Duck-typed ``ByteRangeSource`` adapter for ``fsspec`` filesystems or seekable binary files."""
+
+    def __init__(
+        self,
+        fs_or_file: Any,
+        path: str | None = None,
+        *,
+        total_length: int | None = None,
+    ) -> None:
+        self._target = fs_or_file
+        self.path = path
+        self._total_len: int | None = total_length
+        self._lock = threading.Lock()
+        self._is_file_like = callable(getattr(fs_or_file, "seek", None)) and callable(
+            getattr(fs_or_file, "read", None)
+        )
+        if not self._is_file_like and path is None:
+            raise ValueError("path is required when wrapping an fsspec filesystem object")
+
+    def total_len(self) -> int | None:
+        if self._total_len is not None:
+            return self._total_len
+        if self._is_file_like:
+            size_attr = getattr(self._target, "size", None)
+            if isinstance(size_attr, int):
+                self._total_len = size_attr
+                return self._total_len
+            with self._lock:
+                cur = self._target.tell()
+                self._target.seek(0, os.SEEK_END)
+                end_pos = int(self._target.tell())
+                self._target.seek(cur, os.SEEK_SET)
+            self._total_len = end_pos
+            return self._total_len
+
+        assert self.path is not None
+        size_fn = getattr(self._target, "size", None)
+        if callable(size_fn):
+            val = size_fn(self.path)
+            if val is not None:
+                self._total_len = int(val)
+                return self._total_len
+        info_fn = getattr(self._target, "info", None)
+        if callable(info_fn):
+            meta = info_fn(self.path)
+            if isinstance(meta, Mapping) and meta.get("size") is not None:
+                self._total_len = int(meta["size"])
+                return self._total_len
+        return None
+
+    def read_range(self, offset: int, length: int) -> bytes:
+        if offset < 0 or length < 0:
+            raise ValueError(f"offset ({offset}) and length ({length}) must be non-negative")
+        if length == 0:
+            return b""
+        if self._is_file_like:
+            with self._lock:
+                self._target.seek(offset, os.SEEK_SET)
+                data = self._target.read(length)
+            return bytes(data)
+
+        assert self.path is not None
+        cat_file_fn = getattr(self._target, "cat_file", None)
+        if callable(cat_file_fn):
+            return bytes(cat_file_fn(self.path, start=offset, end=offset + length))
+        open_fn = getattr(self._target, "open", None)
+        if callable(open_fn):
+            with open_fn(self.path, "rb") as fh:
+                fh.seek(offset, os.SEEK_SET)
+                return bytes(fh.read(length))
+        raise TypeError("fsspec object must provide cat_file(), open(), or seek()/read()")
+
+    def read_ranges(self, ranges: Sequence[tuple[int, int]]) -> list[bytes]:
+        if not ranges:
+            return []
+        results = [b""] * len(ranges)
+        non_empty = _validate_byte_ranges(ranges)
+        if not non_empty:
+            return results
+        if not self._is_file_like and self.path is not None:
+            cat_ranges_fn = getattr(self._target, "cat_ranges", None)
+            if callable(cat_ranges_fn):
+                paths = [self.path] * len(non_empty)
+                starts = [o for _, o, _ in non_empty]
+                ends = [o + n for _, o, n in non_empty]
+                res = cat_ranges_fn(paths, starts, ends)
+                chunks = res.values() if isinstance(res, Mapping) else res
+                for (idx, _, _), chunk in zip(non_empty, chunks):
+                    results[idx] = bytes(chunk)
+                return results
+        for idx, o, n in non_empty:
+            results[idx] = self.read_range(o, n)
+        return results
+
+    def __call__(
+        self,
+        url: str,
+        byte_range: tuple[int, int] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> bytes:
+        _ = (url, timeout)
+        if byte_range is not None:
+            start, end_incl = byte_range
+            return self.read_range(start, end_incl - start + 1)
+        if not self._is_file_like and self.path is not None:
+            cat_file_fn = getattr(self._target, "cat_file", None)
+            if callable(cat_file_fn):
+                return bytes(cat_file_fn(self.path))
+        tot = self.total_len()
+        if tot is None:
+            raise RuntimeError("cannot determine full object length from fsspec source")
+        return self.read_range(0, tot)
+
+
+@contextlib.contextmanager
+def _open_zip_range_source(
+    source_or_url: str | ByteRangeSource,
+    *,
+    connect_timeout: float,
+    read_timeout: float,
+    allow_env_proxy: bool,
+    max_retries: int,
+    retry_backoff: float,
+    aws_sigv4: bool | Mapping[str, Any] | None,
+    header_provider: Callable[[str, str, dict[str, str]], Mapping[str, str]] | None,
+    total_length: int | None,
+) -> Iterator[tuple[ByteRangeSource, str, int]]:
+    should_close = isinstance(source_or_url, str)
+    if isinstance(source_or_url, str):
+        src: ByteRangeSource = HttpRangeSource(
+            source_or_url,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            allow_env_proxy=allow_env_proxy,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
+            aws_sigv4=aws_sigv4,
+            header_provider=header_provider,
+            total_length=total_length,
+        )
+        label = source_or_url
+    else:
+        src = source_or_url
+        label = str(
+            getattr(source_or_url, "url", None)
+            or getattr(source_or_url, "path", None)
+            or "<remote.zip>"
+        )
+    try:
+        tot = total_length if total_length is not None else src.total_len()
+        if tot is None:
+            raise ValueError(f"cannot determine total byte length for remote ZIP {label!r}")
+        yield src, label, int(tot)
+    finally:
+        if should_close and isinstance(src, HttpRangeSource):
+            src.close()
+
+
+def probe_remote_zip(
+    source_or_url: str | ByteRangeSource,
+    *,
+    max_members: int = _DEFAULT_ZIP_MAX_MEMBERS,
+    max_cd_bytes: int = _DEFAULT_ZIP_MAX_CD_BYTES,
+    initial_tail_bytes: int = _DEFAULT_ZIP_INITIAL_TAIL_BYTES,
+    connect_timeout: float = 10.0,
+    read_timeout: float = 30.0,
+    allow_env_proxy: bool = False,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+    aws_sigv4: bool | Mapping[str, Any] | None = None,
+    header_provider: Callable[[str, str, dict[str, str]], Mapping[str, str]] | None = None,
+    total_length: int | None = None,
+) -> list[dict[str, Any]]:
+    """Probe the Central Directory of a remote ``.zip`` archive via Range requests without downloading payloads."""
+    with _open_zip_range_source(
+        source_or_url,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+        allow_env_proxy=allow_env_proxy,
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
+        aws_sigv4=aws_sigv4,
+        header_provider=header_provider,
+        total_length=total_length,
+    ) as (src, label, tot):
+        return _gribx_rs.probe_zip_entries_from_source(
+            tot,
+            src.read_range,
+            label=label,
+            max_members=max_members,
+            max_cd_bytes=max_cd_bytes,
+            initial_tail_bytes=initial_tail_bytes,
+        )
+
+
+def _lookup_zip_entry(
+    src: ByteRangeSource,
+    tot: int,
+    entry: Mapping[str, Any] | str,
+    label: str,
+) -> Mapping[str, Any]:
+    if isinstance(entry, Mapping):
+        return entry
+    entries = _gribx_rs.probe_zip_entries_from_source(int(tot), src.read_range, label=label)
+    for item in entries:
+        if item.get("name") == entry:
+            return item
+    raise KeyError(f"ZIP entry {entry!r} not found in {label!r}")
+
+
+def resolve_remote_zip_entry_offset(
+    source_or_url: str | ByteRangeSource,
+    entry: Mapping[str, Any] | str,
+    *,
+    connect_timeout: float = 10.0,
+    read_timeout: float = 30.0,
+    allow_env_proxy: bool = False,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+    aws_sigv4: bool | Mapping[str, Any] | None = None,
+    header_provider: Callable[[str, str, dict[str, str]], Mapping[str, str]] | None = None,
+    total_length: int | None = None,
+) -> int:
+    """Resolve the exact payload byte offset of one entry inside a remote ``.zip`` archive."""
+    with _open_zip_range_source(
+        source_or_url,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+        allow_env_proxy=allow_env_proxy,
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
+        aws_sigv4=aws_sigv4,
+        header_provider=header_provider,
+        total_length=total_length,
+    ) as (src, label, tot):
+        resolved = _lookup_zip_entry(src, tot, entry, label)
+        return int(
+            _gribx_rs.resolve_zip_entry_offset_from_source(
+                tot, src.read_range, resolved, label=label
+            )
+        )
+
+
+def read_remote_zip_entry(
+    source_or_url: str | ByteRangeSource,
+    entry: Mapping[str, Any] | str,
+    *,
+    max_bytes: int | None = None,
+    connect_timeout: float = 10.0,
+    read_timeout: float = 30.0,
+    allow_env_proxy: bool = False,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+    aws_sigv4: bool | Mapping[str, Any] | None = None,
+    header_provider: Callable[[str, str, dict[str, str]], Mapping[str, str]] | None = None,
+    total_length: int | None = None,
+) -> bytes:
+    """Read (and decompress/CRC32-verify) one entry from a remote ``.zip`` without fetching other members."""
+    with _open_zip_range_source(
+        source_or_url,
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+        allow_env_proxy=allow_env_proxy,
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
+        aws_sigv4=aws_sigv4,
+        header_provider=header_provider,
+        total_length=total_length,
+    ) as (src, label, tot):
+        resolved = _lookup_zip_entry(src, tot, entry, label)
+        return bytes(
+            _gribx_rs.read_zip_entry_from_source(
+                tot, src.read_range, resolved, label=label, max_bytes=max_bytes
+            )
+        )
+
+
 __all__ = [
+    "ByteRangeSource",
+    "FsspecRangeSource",
     "GribManifestStore",
+    "HttpRangeSource",
+    "ObstoreRangeSource",
     "coalesce_ranges",
     "commit_to_icechunk",
     "download_remote_grib",
     "download_remote_grib_async",
+    "make_sigv4_fetcher",
     "open_remote",
     "open_remote_async",
     "open_remote_async_with_stats",
@@ -6839,7 +7723,11 @@ __all__ = [
     "parse_index",
     "probe_remote_index",
     "probe_remote_index_async",
+    "probe_remote_zip",
+    "read_remote_zip_entry",
     "resolve_remote_url",
+    "resolve_remote_zip_entry_offset",
+    "sign_aws_sigv4",
     "to_virtual_references",
     "to_zarr_manifest_store",
 ]

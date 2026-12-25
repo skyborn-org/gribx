@@ -109,6 +109,19 @@ class GribArrowArray:
     def to_numpy(self, missing_value: float = float("nan")) -> NDArray[np.float32] | NDArray[np.float64]: ...
     def to_masked(self, fill_value: float = float("nan")) -> np.ma.MaskedArray: ...
 
+class GribArrowStream:
+    @property
+    def schema_names(self) -> list[str]: ...
+    @property
+    def column_formats(self) -> list[str]: ...
+    @property
+    def num_batches(self) -> int: ...
+    @property
+    def dtype(self) -> str: ...
+    def __arrow_c_schema__(self) -> Any: ...
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any: ...
+    def __repr__(self) -> str: ...
+
 class GribDlpackBuffer:
     @property
     def shape(self) -> list[int]: ...
@@ -228,6 +241,28 @@ class GribIndex:
         dtype: str = "float64",
         apply_alternative_row_scan: bool = False,
     ) -> GribArrowArray: ...
+    def decode_arrow_stream(
+        self,
+        indices: Sequence[int] | None = None,
+        *,
+        dtype: str = "float32",
+        apply_alternative_row_scan: bool = False,
+        include_coords: bool = False,
+        metadata_keys: Sequence[str] | None = None,
+        batch_size: int = 1,
+    ) -> GribArrowStream: ...
+    def extract_points_arrow_stream(
+        self,
+        msg_indices: Sequence[int] | None,
+        flat_indices: Any,
+        *,
+        dtype: str = "float64",
+        apply_alternative_row_scan: bool = False,
+        latitudes: Any = None,
+        longitudes: Any = None,
+        metadata_keys: Sequence[str] | None = None,
+        batch_size: int = 64,
+    ) -> GribArrowStream: ...
     def decode_batch(
         self,
         indices: list[int],
@@ -1015,8 +1050,30 @@ def acquire_host_lease(
 def active_host_leased_bytes(
     lease_dir: str | os.PathLike[str] | None = None,
 ) -> int: ...
+def arrow_live_stream_count() -> int: ...
 def dlpack_abi_version() -> tuple[int, int]: ...
 def dlpack_live_buffer_count() -> int: ...
+def probe_zip_entries_from_source(
+    total_len: int,
+    read_range: Callable[[int, int], bytes | bytearray | memoryview],
+    label: str = "<remote.zip>",
+    max_members: int = 4096,
+    max_cd_bytes: int = 67108864,
+    initial_tail_bytes: int = 4096,
+) -> list[dict[str, Any]]: ...
+def resolve_zip_entry_offset_from_source(
+    total_len: int,
+    read_range: Callable[[int, int], bytes | bytearray | memoryview],
+    entry: Mapping[str, Any],
+    label: str = "<remote.zip>",
+) -> int: ...
+def read_zip_entry_from_source(
+    total_len: int,
+    read_range: Callable[[int, int], bytes | bytearray | memoryview],
+    entry: Mapping[str, Any],
+    label: str = "<remote.zip>",
+    max_bytes: int | None = None,
+) -> bytes: ...
 def probe_storage_medium(
     path: str | os.PathLike[str] | None = None,
     policy: str | None = None,
