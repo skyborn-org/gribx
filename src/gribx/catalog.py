@@ -14,7 +14,7 @@ import sys
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ._query_utils import split_top_level_commas as _split_top_level_commas
 
@@ -1784,6 +1784,121 @@ class GribCatalog:
         )
         return fl.to_datasets(**xr_kwargs)
 
+    def to_zarr_manifest_store(
+        self,
+        where: Any = None,
+        *,
+        filter_by_keys: Mapping[str, Any] | None = None,
+        order_by: str | Sequence[str | tuple[str, str]] | None = None,
+        limit: int | None = None,
+        dtype: str = "float64",
+        zarr_format: int = 3,
+        include_jump_info: bool = True,
+        duplicate_chunks: Literal["error", "first", "last"] = "error",
+        strict_missing: bool = False,
+        backend: Literal["auto", "gribx", "virtualizarr", "zarr"] = "auto",
+        decode_chunks: bool = True,
+        prefer_local: bool = False,
+        definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+        **filters: Any,
+    ) -> Any:
+        """Build a virtual Zarr v3 ``GribManifestStore`` directly from SQLite metadata with zero GRIB file I/O."""
+        if duplicate_chunks not in ("error", "first", "last"):
+            raise ValueError(
+                f"unsupported duplicate_chunks {duplicate_chunks!r}; expected 'error', 'first', or 'last'"
+            )
+        if backend not in ("auto", "gribx", "virtualizarr", "zarr"):
+            raise ValueError(
+                f"unsupported backend {backend!r}; expected 'auto', 'gribx', 'virtualizarr', or 'zarr'"
+            )
+
+        rows = self.query_rows(
+            where=where,
+            filter_by_keys=filter_by_keys,
+            order_by=order_by,
+            limit=limit,
+            **filters,
+        )
+        if not rows:
+            raise ValueError("no matching GRIB messages found for virtual manifest")
+
+        from ._defs import defs_list_or_none
+        from .remote import _assemble_manifest_from_records
+        import urllib.parse as _urlparse
+
+        defs_list = defs_list_or_none(definitions_path)
+        uri_cache: dict[str, str] = {}
+        records: list[dict[str, Any]] = []
+        for row in rows:
+            fp = str(row.get("file_path") or "").strip()
+            if not fp:
+                raise ValueError("catalog row has empty 'file_path'")
+            parsed_uri = _urlparse.urlsplit(fp)
+            scheme = parsed_uri.scheme.lower()
+            is_uri = scheme in ("file", "http", "https", "s3", "gs")
+            check_path = (parsed_uri.path if is_uri else fp).lower()
+            if any(check_path.endswith(ext) for ext in _DEFAULT_ARCHIVE_EXTENSIONS):
+                raise ValueError(
+                    f"virtual Zarr manifest export requires uncompressed GRIB files, got archive {fp!r}"
+                )
+            file_uri = uri_cache.get(fp)
+            if file_uri is None:
+                file_uri = fp if is_uri else Path(fp).resolve().as_uri()
+                uri_cache[fp] = file_uri
+
+            offset = int(row["msgOffset"])
+            length = int(row["msgLen"])
+            sub_index = int(row.get("subIndex") or 0)
+            n_pts_raw = row.get("numberOfPoints")
+            n_pts = int(n_pts_raw) if n_pts_raw is not None else 0
+            if offset < 0:
+                raise ValueError(f"invalid negative msgOffset {offset} for {fp!r}")
+            if length <= 0:
+                raise ValueError(f"invalid non-positive msgLen {length} for {fp!r}")
+            if sub_index < 0:
+                raise ValueError(f"invalid negative subIndex {sub_index} for {fp!r}")
+            if n_pts <= 0:
+                raise ValueError(f"invalid non-positive numberOfPoints {n_pts} for {fp!r}")
+
+            geo_dims, geo_shape = _infer_catalog_geo_layout(
+                str(row.get("gridType") or ""),
+                row.get("Ni"),
+                row.get("Nj"),
+                n_pts,
+            )
+            ji_json = row.get("jump_info_json") if include_jump_info else None
+            records.append(
+                {
+                    "file_path": fp,
+                    "file_uri": file_uri,
+                    "msg_index": int(row["msg_index"]),
+                    "sub_index": sub_index,
+                    "offset": offset,
+                    "length": length,
+                    "meta": _catalog_row_to_field_meta(row),
+                    "geo_dims": geo_dims,
+                    "geo_shape": geo_shape,
+                    "grid_coords": None,
+                    "jump_info": ji_json,
+                }
+            )
+
+        store = _assemble_manifest_from_records(
+            records,
+            dtype=dtype,
+            zarr_format=zarr_format,
+            duplicate_chunks=duplicate_chunks,
+            strict_missing=strict_missing,
+            decode_chunks=decode_chunks,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+        )
+        if backend == "virtualizarr":
+            return store.to_virtualizarr()
+        if backend == "zarr":
+            return store.as_zarr_store()
+        return store
+
     def decode_ranges(
         self,
         entry: Mapping[str, Any] | tuple[str | os.PathLike[str], int, int],
@@ -2342,6 +2457,25 @@ class GribCatalog:
             f"GribCatalog(db_path={self.db_path!r}, files={st['total_files']}, "
             f"messages={st['total_messages']})"
         )
+
+
+def _infer_catalog_geo_layout(
+    grid_type: str,
+    ni: Any,
+    nj: Any,
+    number_of_points: int,
+) -> tuple[tuple[str, ...], tuple[int, ...]]:
+    """Infer spatial dimension names and chunk shape purely from catalog SQLite columns."""
+    if number_of_points <= 0:
+        raise ValueError(f"invalid non-positive numberOfPoints {number_of_points}")
+    if ni is not None and nj is not None:
+        ni_i = int(ni)
+        nj_i = int(nj)
+        if ni_i > 0 and nj_i > 0 and ni_i * nj_i == number_of_points:
+            if grid_type in ("regular_ll", "regular_gg", "var_res_lat_lon", "miller"):
+                return ("latitude", "longitude"), (nj_i, ni_i)
+            return ("y", "x"), (nj_i, ni_i)
+    return ("values",), (number_of_points,)
 
 
 def _stac_clean_zero(val: float) -> float:

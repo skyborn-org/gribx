@@ -198,8 +198,8 @@ def test_commit_to_icechunk_async_store_codecs_and_missing_writer(tmp_path: Path
     # Zarr v3 metadata must preserve the full GRIB codec pipeline rather than stripped bytes-only codecs.
     t_meta = json.loads(snap["bytes"]["t/zarr.json"].decode("utf-8"))
     codec_names = [c["name"] for c in t_meta["codecs"]]
-    assert codec_names == ["gribx.grib2", "bytes"]
-    assert t_meta["codecs"][0]["configuration"]["bits_per_value"] == 24
+    assert codec_names == ["bytes", "gribx.grib2"]
+    assert t_meta["codecs"][1]["configuration"]["bits_per_value"] == 24
 
     # mode="error" checks async exists cleanly without spurious FileExistsError on initial commit,
     # and raises FileExistsError on duplicate commit without unawaited-coroutine warnings.
