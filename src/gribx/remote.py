@@ -6689,10 +6689,7 @@ def commit_to_icechunk(
             except TypeError:
                 if use_zarr_buffer[0]:
                     raise
-                try:
-                    zbuf = _to_zarr_buffer(raw_bytes)
-                except ImportError:
-                    raise
+                zbuf = _to_zarr_buffer(raw_bytes)
                 use_zarr_buffer[0] = True
                 res = set_async_fn(key, zbuf)
                 if inspect.isawaitable(res):
