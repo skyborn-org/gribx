@@ -4,9 +4,10 @@ use std::borrow::Cow;
 
 use hayro_jpeg2000::{DecodeSettings, DecoderContext, Image};
 
-use crate::bitstream::{u16_be, OutputSlice};
+use crate::bitstream::{codes_pow10, codes_pow2, f32_be, signed2, u16_be, OutputSlice};
 use crate::decode::jump::{
-    apply_segment_reversals, decode_segs_with_bitmap, validate_ranges, BitmapJumpIndex, RangeSpec,
+    apply_segment_reversals, decode_segs_with_bitmap, fill_prefix, validate_ranges,
+    BitmapJumpIndex, PhysSegment, RangeSpec,
 };
 use crate::decode::scanning::BitmapRef;
 use crate::decode::DecodeOptions;
@@ -16,14 +17,13 @@ use crate::range_source::{ByteRangeSource, DEFAULT_SOURCE_MAX_CHUNK_BYTES};
 use crate::remote_index::{coalesce_byte_ranges, ByteSpan};
 
 use super::decoder::{
-    build_j2k_codestream_index, compute_needed_codeblocks, decode_j2k_tile_roi,
-    parse_j2k_main_header, parse_tile_part_header, reconstruct_tile_roi, CodingParams,
-    J2kCodestreamIndex, J2kMainHeader, J2kTileEntry, QuantParams,
+    build_j2k_codestream_index, compute_needed_codeblocks, decode_j2k_tile_roi, init_tile_entries,
+    parse_j2k_main_header, parse_tile_part_header, reconstruct_tile_roi,
+    tiles_are_single_tile_single_precinct, CodingParams, J2kCodestreamIndex, J2kMainHeader,
+    J2kTileEntry, QuantParams,
 };
 use super::dwt::{build_subbands, DwtRoiPlan, Rect};
-use super::tier2::{
-    build_tile_packet_order, compute_needed_precincts, count_tile_precincts, TileTier2Layout,
-};
+use super::tier2::{build_tile_packet_order, TileTier2Layout};
 
 /// Cached tile/precinct jump index for multi-tile or multi-precinct GRIB2 Template `5.40`.
 #[derive(Debug, Clone)]
@@ -411,15 +411,6 @@ fn try_decode_single_tile_precinct_hayro(
     let roi_plan = DwtRoiPlan::build(tile.tile_rect, tile.cod.nl, req_rect, tile.cod.wavelet);
     let sb_needs = roi_plan.subband_needs();
     let needed_cbs = compute_needed_codeblocks(&subbands, &sb_needs, &tile.cod);
-    let needed_precs = compute_needed_precincts(
-        tile.tile_rect,
-        tile.cod.nl,
-        tile.cod.xcb,
-        tile.cod.ycb,
-        &tile.cod.prec_sizes,
-        &subbands,
-        &needed_cbs,
-    )?;
 
     let mut layout = TileTier2Layout::new(
         tile.tile_rect,
@@ -429,6 +420,7 @@ fn try_decode_single_tile_precinct_hayro(
         &tile.cod.prec_sizes,
         &subbands,
     )?;
+    let needed_precs = layout.needed_precincts(&needed_cbs);
     let order = build_tile_packet_order(
         tile.tile_rect,
         tile.cod.nl,
@@ -455,6 +447,7 @@ fn try_decode_single_tile_precinct_hayro(
             false,
             termall,
             bypass,
+            false,
         )?;
         let pkt_end = (pos + hdr_len + body_len).min(stream.len());
         if needed_precs[res as usize][pidx] {
@@ -515,6 +508,81 @@ fn write_j2k_ranges_from_tiles(
     }
 }
 
+/// Non-generic GRIB2 Template `5.40` / `5.40000` Section 5 + Section 7 `ByteRangeSource`
+/// dispatcher (handles constant `bpv == 0`, empty Section 7, and `n_vals == 0` all-masked
+/// bitmaps before delegating to [`jump_decode_j2k_from_source`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn jump_decode_j2k_section_from_source(
+    counter: &dyn ByteRangeSource,
+    msg_offset: u64,
+    sec5_bytes: &[u8],
+    sec7_off: u64,
+    sec7_len: usize,
+    bmp: Option<&BitmapRef<'_>>,
+    grid: &GridInfo,
+    opts: DecodeOptions,
+    segs: &[PhysSegment],
+    total_req: usize,
+    out: &mut OutputSlice<'_>,
+) -> Result<Option<(usize, &'static str)>, DecodeError> {
+    let tpl = &sec5_bytes[11..];
+    if tpl.len() < 10 {
+        return Err(DecodeError::Truncated {
+            offset: usize::try_from(msg_offset).unwrap_or(usize::MAX),
+            msg: "GRIB2 Template 5.40 shorter than 10 bytes",
+        });
+    }
+    let bpv = tpl[8];
+    let ref_val = f32_be(&tpl[0..4]) as f64;
+    let bin_scale = i32::try_from(signed2(&tpl[4..6])).map_err(|_| DecodeError::InvalidData {
+        msg: "GRIB2 Template 5.40 binary scale overflow".to_string(),
+    })?;
+    let dec_scale = signed2(&tpl[6..8]);
+    let n_points = grid.number_of_points;
+    let bmp_idx = match bmp {
+        Some(b) => Some(BitmapJumpIndex::from_bitmap(b, n_points)?),
+        None => None,
+    };
+    let n_vals = bmp_idx.as_ref().map_or(n_points, |bi| bi.total_valid());
+
+    if n_vals == 0 {
+        fill_prefix(out, total_req, opts.missing_value);
+        return Ok(Some((0, "constant_fill")));
+    }
+
+    if bpv == 0 || sec7_len <= 5 {
+        if let (Some(b), Some(bi)) = (bmp, bmp_idx.as_ref()) {
+            decode_segs_with_bitmap(segs, b, bi, opts.missing_value, out, |cr, coded_out| {
+                let cnt: usize = cr.iter().map(|r| r.len).sum();
+                fill_prefix(coded_out, cnt, ref_val);
+                Ok(())
+            })?;
+        } else {
+            fill_prefix(out, total_req, ref_val);
+        }
+        return Ok(Some((0, "constant_fill")));
+    }
+
+    if bpv <= 32 {
+        return jump_decode_j2k_from_source(
+            counter,
+            sec7_off + 5,
+            sec7_len - 5,
+            ref_val,
+            codes_pow2(bin_scale),
+            codes_pow10(-dec_scale),
+            bpv,
+            bmp,
+            bmp_idx.as_ref(),
+            grid,
+            opts,
+            segs,
+            out,
+        );
+    }
+    Ok(None)
+}
+
 /// Partial J2K decoding over a [`ByteRangeSource`] (skips unneeded tiles via SOT `Psot` seeks
 /// and skips unneeded precinct packet bodies via `PLT` or compact packet-header hopping).
 /// Returns `Ok(Some(strategy))` when partial J2K succeeded, or `Ok(None)` for single-tile
@@ -529,17 +597,14 @@ pub(crate) fn jump_decode_j2k_from_source(
     dec_scale: f64,
     bpv: u8,
     bmp: Option<&BitmapRef<'_>>,
+    bmp_idx: Option<&BitmapJumpIndex>,
     grid: &GridInfo,
     opts: DecodeOptions,
-    ranges: &[RangeSpec],
+    segs: &[PhysSegment],
     out: &mut OutputSlice<'_>,
 ) -> Result<Option<(usize, &'static str)>, DecodeError> {
     let n_points = grid.number_of_points;
-    let bmp_idx = match bmp {
-        Some(b) => Some(BitmapJumpIndex::from_bitmap(b, n_points)?),
-        None => None,
-    };
-    let n_vals = bmp_idx.as_ref().map_or(n_points, |bi| bi.total_valid());
+    let n_vals = bmp_idx.map_or(n_points, |bi| bi.total_valid());
 
     // Read J2K main header (expanding probe if main header exceeds 128 bytes).
     let mut probe_len = sec7_payload_len.min(128);
@@ -555,19 +620,7 @@ pub(crate) fn jump_decode_j2k_from_source(
     };
 
     // Walk tile-part headers via SOT .. SOD without reading tile-part packet payloads.
-    let mut tiles: Vec<J2kTileEntry> = Vec::with_capacity(header.num_tiles);
-    for ty in 0..header.num_tiles_y {
-        for tx in 0..header.num_tiles_x {
-            let tidx = ty * header.num_tiles_x + tx;
-            tiles.push(J2kTileEntry {
-                tile_idx: tidx,
-                tile_rect: header.tile_rect(tx, ty),
-                cod: header.main_cod.clone(),
-                qcd: header.main_qcd.clone(),
-                parts: Vec::new(),
-            });
-        }
-    }
+    let mut tiles = init_tile_entries(&header);
 
     let tail_check_off = sec7_payload_off + sec7_payload_len.saturating_sub(2) as u64;
     let has_eoc = if sec7_payload_len >= 2 {
@@ -593,7 +646,7 @@ pub(crate) fn jump_decode_j2k_from_source(
         }
         let mut tp_buf = first2;
         let (part, cod_ov, qcd_ov) = loop {
-            match parse_tile_part_header(&tp_buf, pos, sec7_payload_len, has_eoc, &header, None) {
+            match parse_tile_part_header(&tp_buf, pos, sec7_payload_len, has_eoc, &header, &tiles) {
                 Ok(res) => break res,
                 Err(DecodeError::Truncated { .. }) if marker_probe < sec7_payload_len - pos => {
                     marker_probe = (marker_probe * 2).min(sec7_payload_len - pos);
@@ -617,37 +670,11 @@ pub(crate) fn jump_decode_j2k_from_source(
         t.parts.sort_by_key(|p| p.tpsot);
     }
 
-    let is_single_tile_single_prec = if tiles.len() == 1 {
-        let t = &tiles[0];
-        count_tile_precincts(t.tile_rect, t.cod.nl, &t.cod.prec_sizes) <= (t.cod.nl as usize + 1)
-    } else {
-        false
-    };
-    if is_single_tile_single_prec {
+    if tiles_are_single_tile_single_precinct(&tiles) {
         return Ok(None);
     }
 
-    let segs =
-        crate::decode::jump::expand_logical_ranges(ranges, grid, opts.apply_alternative_row_scan);
-    let mut coded_ranges = Vec::with_capacity(segs.len());
-    if let (Some(b), Some(bi)) = (bmp, bmp_idx.as_ref()) {
-        for s in &segs {
-            let c_start = bi.rank(b, s.phys_start);
-            let c_end = bi.rank(b, s.phys_start + s.len);
-            let c_len = c_end - c_start;
-            coded_ranges.push(RangeSpec {
-                start: c_start,
-                len: c_len,
-            });
-        }
-    } else {
-        for s in &segs {
-            coded_ranges.push(RangeSpec {
-                start: s.phys_start,
-                len: s.len,
-            });
-        }
-    }
+    let coded_ranges = map_segs_to_coded_ranges(segs, bmp, bmp_idx);
 
     let tile_reqs = compute_tile_roi_requests(&header, &tiles, &coded_ranges);
     let mut decoded_tiles: Vec<(usize, Rect, Vec<u32>)> = Vec::with_capacity(tile_reqs.len());
@@ -689,13 +716,16 @@ pub(crate) fn jump_decode_j2k_from_source(
         } else {
             counter.read_ranges(&reqs)?
         };
-        let mut per_tile_bytes: Vec<Vec<u8>> = vec![Vec::new(); tiles.len()];
+        let mut span_slices: Vec<&[u8]> = vec![&[][..]; raw_spans.len()];
         for (cr, buf) in coalesced.iter().zip(fetched.iter()) {
             for item in &cr.items {
-                let tidx = raw_spans[item.id].0;
-                per_tile_bytes[tidx]
-                    .extend_from_slice(&buf[item.rel_offset..item.rel_offset + item.length]);
+                span_slices[item.id] = &buf[item.rel_offset..item.rel_offset + item.length];
             }
+        }
+        // Assemble each tile's bytes in `raw_spans` (`tpsot`) order rather than file-offset order.
+        let mut per_tile_bytes: Vec<Vec<u8>> = vec![Vec::new(); tiles.len()];
+        for (idx, &(tidx, _, _)) in raw_spans.iter().enumerate() {
+            per_tile_bytes[tidx].extend_from_slice(span_slices[idx]);
         }
         for (tidx, req_rect) in tile_reqs {
             let samples = decode_tile_roi_dispatch(
@@ -714,15 +744,6 @@ pub(crate) fn jump_decode_j2k_from_source(
         let roi_plan = DwtRoiPlan::build(tile.tile_rect, tile.cod.nl, req_rect, tile.cod.wavelet);
         let sb_needs = roi_plan.subband_needs();
         let needed_cbs = compute_needed_codeblocks(&subbands, &sb_needs, &tile.cod);
-        let needed_precs = compute_needed_precincts(
-            tile.tile_rect,
-            tile.cod.nl,
-            tile.cod.xcb,
-            tile.cod.ycb,
-            &tile.cod.prec_sizes,
-            &subbands,
-            &needed_cbs,
-        )?;
 
         let all_plt: Vec<usize> = tile
             .parts
@@ -736,7 +757,17 @@ pub(crate) fn jump_decode_j2k_from_source(
             .sum();
 
         if !all_plt.is_empty() && tile.parts.len() == 1 && (bpv >= 20 || tile.cod.wavelet == 1) {
+            let mut layout = TileTier2Layout::new(
+                tile.tile_rect,
+                tile.cod.nl,
+                tile.cod.xcb,
+                tile.cod.ycb,
+                &tile.cod.prec_sizes,
+                &subbands,
+            )?;
+            let needed_precs = layout.needed_precincts(&needed_cbs);
             let base_off = tile.parts[0].data_start;
+            let part_end = tile.parts[0].data_end;
             let order = build_tile_packet_order(
                 tile.tile_rect,
                 tile.cod.nl,
@@ -749,15 +780,38 @@ pub(crate) fn jump_decode_j2k_from_source(
             let mut needed_pkts: Vec<(usize, u16, u8, usize, usize, usize)> = Vec::new();
             let mut spans = Vec::new();
             for (k, (&plen, &(layer, res, pidx))) in all_plt.iter().zip(order.iter()).enumerate() {
+                let abs_off =
+                    base_off
+                        .checked_add(pkt_off)
+                        .ok_or_else(|| DecodeError::InvalidData {
+                            msg: "J2K PLT packet offset overflow".to_string(),
+                        })?;
+                let pkt_end =
+                    abs_off
+                        .checked_add(plen)
+                        .ok_or_else(|| DecodeError::InvalidData {
+                            msg: "J2K PLT packet length overflow".to_string(),
+                        })?;
+                if pkt_end > part_end {
+                    return Err(DecodeError::InvalidData {
+                        msg: format!(
+                            "J2K PLT packet end {pkt_end} exceeds tile-part end {part_end}"
+                        ),
+                    });
+                }
                 if needed_precs[res as usize][pidx] && plen > 0 {
                     spans.push(ByteSpan {
                         id: needed_pkts.len(),
-                        offset: sec7_payload_off + (base_off + pkt_off) as u64,
+                        offset: sec7_payload_off + abs_off as u64,
                         length: plen as u64,
                     });
                     needed_pkts.push((k, layer, res, pidx, pkt_off, plen));
                 }
-                pkt_off += plen;
+                pkt_off = pkt_off
+                    .checked_add(plen)
+                    .ok_or_else(|| DecodeError::InvalidData {
+                        msg: "J2K PLT cumulative offset overflow".to_string(),
+                    })?;
             }
             let coalesced = coalesce_byte_ranges(&spans, 0, DEFAULT_SOURCE_MAX_CHUNK_BYTES);
             spans_fetched = coalesced.len();
@@ -786,18 +840,10 @@ pub(crate) fn jump_decode_j2k_from_source(
             let has_eph = (tile.cod.csty & 0x04) != 0;
             let termall = (tile.cod.cbstyle & 0x04) != 0;
             let bypass = (tile.cod.cbstyle & 0x01) != 0;
-            let mut layout = TileTier2Layout::new(
-                tile.tile_rect,
-                tile.cod.nl,
-                tile.cod.xcb,
-                tile.cod.ycb,
-                &tile.cod.prec_sizes,
-                &subbands,
-            )?;
             for (idx_p, &(_, layer, res, pidx, _, _)) in needed_pkts.iter().enumerate() {
                 let pdata = pkt_slices[idx_p];
                 let (hdr_len, body_len, pending) = layout.parse_packet_header(
-                    pdata, layer, res, pidx, has_sop, has_eph, termall, bypass,
+                    pdata, layer, res, pidx, has_sop, has_eph, termall, bypass, false,
                 )?;
                 let body_end = (hdr_len + body_len).min(pdata.len());
                 layout.push_packet_body(&pdata[hdr_len..body_end], pending, Some(&needed_cbs));
@@ -805,7 +851,6 @@ pub(crate) fn jump_decode_j2k_from_source(
             let pkt_cbs = layout.into_decoded();
             let samples = reconstruct_tile_roi(
                 header.bit_depth,
-                tile.tile_rect,
                 &tile.cod,
                 &tile.qcd,
                 &pkt_cbs,
@@ -830,6 +875,7 @@ pub(crate) fn jump_decode_j2k_from_source(
                 &tile.cod.prec_sizes,
                 &subbands,
             )?;
+            let needed_precs = layout.needed_precincts(&needed_cbs);
             let order = build_tile_packet_order(
                 tile.tile_rect,
                 tile.cod.nl,
@@ -853,11 +899,12 @@ pub(crate) fn jump_decode_j2k_from_source(
                 let mut hdr_buf = counter.read_range(sec7_payload_off + pos as u64, hdr_probe)?;
                 spans_fetched += 1;
                 let (hdr_len, body_len, pending) = loop {
+                    let is_partial = hdr_probe < stream_end - pos;
                     match layout.parse_packet_header(
-                        &hdr_buf, layer, res, pidx, has_sop, has_eph, termall, bypass,
+                        &hdr_buf, layer, res, pidx, has_sop, has_eph, termall, bypass, is_partial,
                     ) {
                         Ok(res) => break res,
-                        Err(DecodeError::Truncated { .. }) if hdr_probe < stream_end - pos => {
+                        Err(DecodeError::Truncated { .. }) if is_partial => {
                             hdr_probe = (hdr_probe * 2).min(stream_end - pos);
                             hdr_buf =
                                 counter.read_range(sec7_payload_off + pos as u64, hdr_probe)?;
@@ -924,7 +971,6 @@ pub(crate) fn jump_decode_j2k_from_source(
                 let pkt_cbs = layout.into_decoded();
                 reconstruct_tile_roi(
                     header.bit_depth,
-                    tile.tile_rect,
                     &tile.cod,
                     &tile.qcd,
                     &pkt_cbs,
@@ -951,8 +997,8 @@ pub(crate) fn jump_decode_j2k_from_source(
         }
     }
 
-    if let (Some(b), Some(bi)) = (bmp, bmp_idx.as_ref()) {
-        decode_segs_with_bitmap(&segs, b, bi, opts.missing_value, out, |cr, coded_out| {
+    if let (Some(b), Some(bi)) = (bmp, bmp_idx) {
+        decode_segs_with_bitmap(segs, b, bi, opts.missing_value, out, |cr, coded_out| {
             write_j2k_ranges_from_tiles(
                 &header,
                 &decoded_tiles,
@@ -974,7 +1020,7 @@ pub(crate) fn jump_decode_j2k_from_source(
             dec_scale,
             out,
         );
-        apply_segment_reversals(&segs, out);
+        apply_segment_reversals(segs, out);
     }
 
     let strategy = match (tiles.len() > 1, bmp.is_some()) {
@@ -984,6 +1030,32 @@ pub(crate) fn jump_decode_j2k_from_source(
         (false, false) => "j2k_precinct_jump",
     };
     Ok(Some((spans_fetched, strategy)))
+}
+
+pub(crate) fn map_segs_to_coded_ranges(
+    segs: &[PhysSegment],
+    bmp: Option<&BitmapRef<'_>>,
+    bmp_idx: Option<&BitmapJumpIndex>,
+) -> Vec<RangeSpec> {
+    let mut coded_ranges = Vec::with_capacity(segs.len());
+    if let (Some(b), Some(bi)) = (bmp, bmp_idx) {
+        for s in segs {
+            let c_start = bi.rank(b, s.phys_start);
+            let c_end = bi.rank(b, s.phys_start + s.len);
+            coded_ranges.push(RangeSpec {
+                start: c_start,
+                len: c_end - c_start,
+            });
+        }
+    } else {
+        for s in segs {
+            coded_ranges.push(RangeSpec {
+                start: s.phys_start,
+                len: s.len,
+            });
+        }
+    }
+    coded_ranges
 }
 
 #[cfg(test)]
@@ -1066,7 +1138,7 @@ mod tests {
                 codestream.len(),
                 has_eoc,
                 &hdr,
-                None,
+                &[],
             )
             .unwrap();
             let cod = cod_ov.as_ref().unwrap_or(&hdr.main_cod);
@@ -1105,6 +1177,7 @@ mod tests {
                         has_eph,
                         termall,
                         bypass,
+                        false,
                     )
                     .unwrap();
                 let mut len = hdr_len + body_len;
@@ -1676,6 +1749,388 @@ mod tests {
             )
             .unwrap();
             assert_eq!(got, vec![12.0; 32]);
+        }
+    }
+
+    #[test]
+    fn j2k_probe_boundary_out_of_order_parts_plt_bounds_and_all_masked() {
+        let nx = 256usize;
+        let ny = 128usize;
+        let n_pts = nx * ny;
+        let spec = Grib2EncodeSpec {
+            grid: GridSpec::RegularLl {
+                ni: nx as u32,
+                nj: ny as u32,
+                lat_first: 40.0,
+                lat_last: -40.0,
+                lon_first: 0.0,
+                lon_last: 120.0,
+                di: None,
+                dj: None,
+                i_scans_negatively: false,
+                j_scans_positively: false,
+                j_points_are_consecutive: false,
+                alternative_row_scanning: false,
+                uv_relative_to_grid: false,
+            },
+            ..Grib2EncodeSpec::default()
+        };
+        let vals: Vec<f64> = (0..n_pts)
+            .map(|i| (((i * 29) ^ (i >> 2)) % 4096) as f64)
+            .collect();
+        let base_msg = encode_grib2_message(
+            InputValues::F64(&vals),
+            &spec,
+            PackingSpec::Jpeg2000 {
+                bits_per_value: 12,
+                decimal_scale_factor: 0,
+                compression_type: 0,
+                compression_ratio: 255,
+            },
+        )
+        .unwrap();
+        let q_samples: Vec<u32> = vals.iter().map(|&v| v as u32).collect();
+
+        // 1) Main header truncated at exact 128-byte marker boundary before COM + SOT must
+        //    return Truncated on parse_j2k_main_header and expand probe cleanly on ByteRangeSource.
+        let mt_cs =
+            encode_j2k_u32_with_options(&q_samples, nx, ny, 12, false, 255, Some((64, 64)), None)
+                .unwrap();
+        let first_sot = parse_j2k_main_header(&mt_cs, None).unwrap().1;
+        let pad_target = 128usize;
+        let mut padded_cs = Vec::with_capacity(mt_cs.len() + 64);
+        padded_cs.extend_from_slice(&mt_cs[..first_sot]);
+        if first_sot + 4 <= pad_target {
+            let com_body = pad_target - first_sot - 4;
+            padded_cs.extend_from_slice(&[0xFF, 0x64]);
+            padded_cs.extend_from_slice(&((com_body + 2) as u16).to_be_bytes());
+            padded_cs.extend(std::iter::repeat_n(0u8, com_body));
+        }
+        // Second COM right at byte 128 before SOT
+        padded_cs.extend_from_slice(&[0xFF, 0x64, 0x00, 0x06, 0x00, 0x01, 0x02, 0x03]);
+        padded_cs.extend_from_slice(&mt_cs[first_sot..]);
+        assert!(matches!(
+            parse_j2k_main_header(&padded_cs[..pad_target], None),
+            Err(DecodeError::Truncated { .. })
+        ));
+        let padded_msg = splice_j2k_sec7(&base_msg, &padded_cs);
+        let gf_pad = GribFile::from_bytes(padded_msg);
+        let meta_pad = gf_pad.resolve_all_meta(Registry::global(), false, false);
+        let mut full_pad = vec![0.0_f64; n_pts];
+        decode_submessage(
+            gf_pad.as_bytes(),
+            &gf_pad.submessages()[0],
+            &meta_pad[0].grid,
+            DecodeOptions::default(),
+            &mut OutputSlice::F64(&mut full_pad),
+        )
+        .unwrap();
+        let ranges = [RangeSpec {
+            start: 68 * nx + 70,
+            len: 32,
+        }];
+        let mut got_pad = vec![0.0_f64; 32];
+        jump_decode_from_source(
+            &NonContiguousSlice(gf_pad.as_bytes()),
+            0,
+            0,
+            DecodeOptions::default(),
+            None,
+            &ranges,
+            &mut OutputSlice::F64(&mut got_pad),
+        )
+        .unwrap();
+        assert_f64_ranges_exact(&got_pad, &full_pad, &ranges);
+
+        // 2) Multi-tile codestream with tile split into two OUT-OF-ORDER tile-parts (tpsot=1 before tpsot=0)
+        {
+            let idx_mt = build_j2k_codestream_index(&mt_cs, None).unwrap();
+            let mut ooo_cs = Vec::with_capacity(mt_cs.len() + 32);
+            ooo_cs.extend_from_slice(&mt_cs[..first_sot]);
+            for (tidx, t) in idx_mt.tiles.iter().enumerate() {
+                let p = &t.parts[0];
+                let body = &mt_cs[p.data_start..p.data_end];
+                if tidx == 5 && body.len() > 20 {
+                    let mid = body.len() / 2;
+                    // Emit tpsot=1 BEFORE tpsot=0 to exercise non-monotonic file order
+                    for (tpsot, chunk) in [(1u8, &body[mid..]), (0u8, &body[..mid])] {
+                        let psot = (12 + 2 + chunk.len()) as u32;
+                        ooo_cs.extend_from_slice(&[0xFF, 0x90]);
+                        ooo_cs.extend_from_slice(&10u16.to_be_bytes());
+                        ooo_cs.extend_from_slice(&(tidx as u16).to_be_bytes());
+                        ooo_cs.extend_from_slice(&psot.to_be_bytes());
+                        ooo_cs.push(tpsot);
+                        ooo_cs.push(2);
+                        ooo_cs.extend_from_slice(&[0xFF, 0x93]);
+                        ooo_cs.extend_from_slice(chunk);
+                    }
+                } else {
+                    let psot = (12 + 2 + body.len()) as u32;
+                    ooo_cs.extend_from_slice(&[0xFF, 0x90]);
+                    ooo_cs.extend_from_slice(&10u16.to_be_bytes());
+                    ooo_cs.extend_from_slice(&(tidx as u16).to_be_bytes());
+                    ooo_cs.extend_from_slice(&psot.to_be_bytes());
+                    ooo_cs.push(0);
+                    ooo_cs.push(1);
+                    ooo_cs.extend_from_slice(&[0xFF, 0x93]);
+                    ooo_cs.extend_from_slice(body);
+                }
+            }
+            ooo_cs.extend_from_slice(&[0xFF, 0xD9]);
+            let ooo_msg = splice_j2k_sec7(&base_msg, &ooo_cs);
+            let mut got_ooo = vec![0.0_f64; 32];
+            jump_decode_from_source(
+                &NonContiguousSlice(&ooo_msg),
+                0,
+                0,
+                DecodeOptions::default(),
+                None,
+                &ranges,
+                &mut OutputSlice::F64(&mut got_ooo),
+            )
+            .unwrap();
+            assert_f64_ranges_exact(&got_ooo, &full_pad, &ranges);
+        }
+
+        // 3) Packet header retry on Truncated (>32B packet header + SOP/EPH markers at probe boundary)
+        {
+            // Small codeblocks (xcb=4 -> 16x16) inside 128x128 precincts produce >32B packet headers!
+            let mp_cs =
+                encode_j2k_u32_with_options(&q_samples, nx, ny, 12, false, 255, None, Some((7, 7)))
+                    .unwrap();
+            // Inject SOP (0xFF91) and EPH (0xFF92) markers into every packet + set Scod |= 0x06
+            let (hdr_mp, sot_pos) = parse_j2k_main_header(&mp_cs, None).unwrap();
+            let (part_mp, _, _) =
+                parse_tile_part_header(&mp_cs[sot_pos..], sot_pos, mp_cs.len(), true, &hdr_mp, &[])
+                    .unwrap();
+            let t_rect = hdr_mp.tile_rect(0, 0);
+            let subbands = build_subbands(t_rect, hdr_mp.main_cod.nl);
+            let mut layout = TileTier2Layout::new(
+                t_rect,
+                hdr_mp.main_cod.nl,
+                hdr_mp.main_cod.xcb,
+                hdr_mp.main_cod.ycb,
+                &hdr_mp.main_cod.prec_sizes,
+                &subbands,
+            )
+            .unwrap();
+            let order = build_tile_packet_order(
+                t_rect,
+                hdr_mp.main_cod.nl,
+                hdr_mp.main_cod.num_layers,
+                hdr_mp.main_cod.prog,
+                &hdr_mp.main_cod.prec_sizes,
+                usize::MAX,
+            )
+            .unwrap();
+            let raw_pkts = &mp_cs[part_mp.data_start..part_mp.data_end];
+            let mut sop_eph_pkts = Vec::with_capacity(raw_pkts.len() + 256);
+            let mut ppos = 0usize;
+            for (pkt_idx, (layer, res, pidx)) in order.into_iter().enumerate() {
+                if ppos >= raw_pkts.len() {
+                    break;
+                }
+                let (hl, bl, _) = layout
+                    .parse_packet_header(
+                        &raw_pkts[ppos..],
+                        layer,
+                        res,
+                        pidx,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                    )
+                    .unwrap();
+                // Emit SOP + header + EPH + body
+                let pkt_start = sop_eph_pkts.len();
+                sop_eph_pkts.extend_from_slice(&[0xFF, 0x91, 0x00, 0x04]);
+                sop_eph_pkts.extend_from_slice(&(pkt_idx as u16).to_be_bytes());
+                sop_eph_pkts.extend_from_slice(&raw_pkts[ppos..ppos + hl]);
+                sop_eph_pkts.extend_from_slice(&[0xFF, 0x92]);
+                let expected_full_hl = sop_eph_pkts.len() - pkt_start;
+                sop_eph_pkts.extend_from_slice(&raw_pkts[ppos + hl..ppos + hl + bl]);
+                // Verify transactional rollback on EVERY truncated prefix (SOP, tag-trees, EPH)
+                // using a single TileTier2Layout instance retried repeatedly before succeeding!
+                if pkt_idx == 1 {
+                    let mut retry_layout = TileTier2Layout::new(
+                        t_rect,
+                        hdr_mp.main_cod.nl,
+                        hdr_mp.main_cod.xcb,
+                        hdr_mp.main_cod.ycb,
+                        &hdr_mp.main_cod.prec_sizes,
+                        &subbands,
+                    )
+                    .unwrap();
+                    let full_pkt = &sop_eph_pkts[pkt_start..];
+                    for cut in 1..expected_full_hl {
+                        let err = retry_layout.parse_packet_header(
+                            &full_pkt[..cut],
+                            layer,
+                            res,
+                            pidx,
+                            true,
+                            true,
+                            false,
+                            false,
+                            true,
+                        );
+                        assert!(
+                            matches!(err, Err(DecodeError::Truncated { .. })),
+                            "expected Truncated at cut={cut}/{expected_full_hl}"
+                        );
+                    }
+                    let (got_hl, got_bl, _) = retry_layout
+                        .parse_packet_header(
+                            full_pkt, layer, res, pidx, true, true, false, false, false,
+                        )
+                        .unwrap();
+                    assert_eq!(got_hl, expected_full_hl);
+                    assert_eq!(got_bl, bl);
+                }
+                ppos += hl + bl;
+            }
+            let mut sop_cs = mp_cs[..sot_pos].to_vec();
+            // Locate COD (0xFF52) in main header and set Scod |= 0x06 (SOP + EPH)
+            let cod_pos = sop_cs.windows(2).position(|w| w == [0xFF, 0x52]).unwrap();
+            sop_cs[cod_pos + 4] |= 0x06;
+            let psot = (12 + 2 + sop_eph_pkts.len()) as u32;
+            sop_cs.extend_from_slice(&[0xFF, 0x90]);
+            sop_cs.extend_from_slice(&10u16.to_be_bytes());
+            sop_cs.extend_from_slice(&0u16.to_be_bytes());
+            sop_cs.extend_from_slice(&psot.to_be_bytes());
+            sop_cs.push(0);
+            sop_cs.push(1);
+            sop_cs.extend_from_slice(&[0xFF, 0x93]);
+            sop_cs.extend_from_slice(&sop_eph_pkts);
+            sop_cs.extend_from_slice(&[0xFF, 0xD9]);
+
+            let sop_msg = splice_j2k_sec7(&base_msg, &sop_cs);
+            let gf_sop = GribFile::from_bytes(sop_msg);
+            let meta_sop = gf_sop.resolve_all_meta(Registry::global(), false, false);
+            let mut full_sop = vec![0.0_f64; n_pts];
+            decode_submessage(
+                gf_sop.as_bytes(),
+                &gf_sop.submessages()[0],
+                &meta_sop[0].grid,
+                DecodeOptions::default(),
+                &mut OutputSlice::F64(&mut full_sop),
+            )
+            .unwrap();
+            let mut got_sop = vec![0.0_f64; 32];
+            let st_sop = jump_decode_from_source(
+                &NonContiguousSlice(gf_sop.as_bytes()),
+                0,
+                0,
+                DecodeOptions::default(),
+                None,
+                &ranges,
+                &mut OutputSlice::F64(&mut got_sop),
+            )
+            .unwrap();
+            assert_eq!(st_sop.strategy, "j2k_precinct_jump");
+            assert_f64_ranges_exact(&got_sop, &full_sop, &ranges);
+        }
+
+        // 4) Crafted PLT varint overflow and out-of-bounds PLT packet length rejected cleanly
+        {
+            let mp_cs =
+                encode_j2k_u32_with_options(&q_samples, nx, ny, 12, false, 255, None, Some((6, 6)))
+                    .unwrap();
+            let (hdr_mp, sot_pos) = parse_j2k_main_header(&mp_cs, None).unwrap();
+            let (part_mp, _, _) =
+                parse_tile_part_header(&mp_cs[sot_pos..], sot_pos, mp_cs.len(), true, &hdr_mp, &[])
+                    .unwrap();
+            // 4a) Overlong 12-byte varint in PLT -> InvalidData
+            let mut bad_varint = mp_cs[..sot_pos].to_vec();
+            let mut plt_ov = vec![0u8]; // Zplt
+            plt_ov.extend(std::iter::repeat_n(0xFFu8, 11));
+            plt_ov.push(0x01);
+            let body = &mp_cs[part_mp.data_start..part_mp.data_end];
+            let psot = (12 + 4 + plt_ov.len() + 2 + body.len()) as u32;
+            bad_varint.extend_from_slice(&[0xFF, 0x90]);
+            bad_varint.extend_from_slice(&10u16.to_be_bytes());
+            bad_varint.extend_from_slice(&0u16.to_be_bytes());
+            bad_varint.extend_from_slice(&psot.to_be_bytes());
+            bad_varint.push(0);
+            bad_varint.push(1);
+            bad_varint.extend_from_slice(&[0xFF, 0x58]);
+            bad_varint.extend_from_slice(&((2 + plt_ov.len()) as u16).to_be_bytes());
+            bad_varint.extend_from_slice(&plt_ov);
+            bad_varint.extend_from_slice(&[0xFF, 0x93]);
+            bad_varint.extend_from_slice(body);
+            bad_varint.extend_from_slice(&[0xFF, 0xD9]);
+            assert!(matches!(
+                build_j2k_codestream_index(&bad_varint, None),
+                Err(DecodeError::InvalidData { .. })
+            ));
+
+            // 4b) PLT entry larger than tile-part data_end -> InvalidData (no OOB read/OOM)
+            let mut bad_len = mp_cs[..sot_pos].to_vec();
+            // Encode 1_000_000 (0x3D 0x84 0x40 -> 0xBD 0x84 0x40)
+            let plt_oob = [0u8, 0xBD, 0x84, 0x40];
+            let psot2 = (12 + 4 + plt_oob.len() + 2 + body.len()) as u32;
+            bad_len.extend_from_slice(&[0xFF, 0x90]);
+            bad_len.extend_from_slice(&10u16.to_be_bytes());
+            bad_len.extend_from_slice(&0u16.to_be_bytes());
+            bad_len.extend_from_slice(&psot2.to_be_bytes());
+            bad_len.push(0);
+            bad_len.push(1);
+            bad_len.extend_from_slice(&[0xFF, 0x58]);
+            bad_len.extend_from_slice(&((2 + plt_oob.len()) as u16).to_be_bytes());
+            bad_len.extend_from_slice(&plt_oob);
+            bad_len.extend_from_slice(&[0xFF, 0x93]);
+            bad_len.extend_from_slice(body);
+            bad_len.extend_from_slice(&[0xFF, 0xD9]);
+            let bad_len_msg = splice_j2k_sec7(&base_msg, &bad_len);
+            let mut out_err = vec![0.0_f64; 32];
+            assert!(matches!(
+                jump_decode_from_source(
+                    &NonContiguousSlice(&bad_len_msg),
+                    0,
+                    0,
+                    DecodeOptions::default(),
+                    None,
+                    &ranges,
+                    &mut OutputSlice::F64(&mut out_err),
+                ),
+                Err(DecodeError::InvalidData { .. })
+            ));
+        }
+
+        // 5) All-masked (n_vals == 0) GRIB2 5.40 with bpv > 0 and non-empty placeholder Sec 7
+        {
+            let all_nan = vec![f64::NAN; n_pts];
+            let mut masked_msg = encode_grib2_message(
+                InputValues::F64(&all_nan),
+                &spec,
+                PackingSpec::Jpeg2000 {
+                    bits_per_value: 12,
+                    decimal_scale_factor: 0,
+                    compression_type: 0,
+                    compression_ratio: 255,
+                },
+            )
+            .unwrap();
+            // Force bpv=12 and non-empty 4-byte placeholder Sec 7 payload
+            let gf_m0 = GribFile::from_bytes(masked_msg.clone());
+            let s5_off = gf_m0.submessages()[0].sections[5].unwrap().offset;
+            masked_msg[s5_off + 19] = 12;
+            masked_msg = splice_j2k_sec7(&masked_msg, &[0, 0, 0, 0]);
+            let mut got_nan = vec![0.0_f64; 16];
+            let st_nan = jump_decode_from_source(
+                &NonContiguousSlice(&masked_msg),
+                0,
+                0,
+                DecodeOptions::default(),
+                None,
+                &[RangeSpec { start: 10, len: 16 }],
+                &mut OutputSlice::F64(&mut got_nan),
+            )
+            .unwrap();
+            assert_eq!(st_nan.strategy, "constant_fill");
+            assert!(got_nan.iter().all(|v| v.is_nan()));
         }
     }
 }

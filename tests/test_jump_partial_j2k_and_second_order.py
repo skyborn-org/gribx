@@ -51,13 +51,44 @@ def _splice_j2k_sec7(base_msg: bytes, new_codestream: bytes) -> bytes:
     return bytes(rebuilt)
 
 
+def _assemble_multi_tile_codestream(
+    tile_cs_list: list[bytes],
+    width: int,
+    height: int,
+    tile_w: int,
+    tile_h: int,
+) -> bytes:
+    """Stitch single-tile J2K codestreams with identical coding/quant headers into one multi-tile stream."""
+    cs0 = tile_cs_list[0]
+    first_sot = cs0.index(b"\xff\x90")
+    main_hdr = bytearray(cs0[:first_sot])
+    assert main_hdr[2:4] == b"\xff\x51"
+    # SIZ layout after FF51 + Lsiz(2) + Rsiz(2): Xsiz, Ysiz, XOsiz, YOsiz, XTsiz, YTsiz
+    struct.pack_into(">II", main_hdr, 8, width, height)
+    struct.pack_into(">II", main_hdr, 24, tile_w, tile_h)
+
+    assembled = bytearray(main_hdr)
+    for tidx, t_cs in enumerate(tile_cs_list):
+        sot_idx = t_cs.index(b"\xff\x90")
+        sod_idx = t_cs.index(b"\xff\x93", sot_idx)
+        eoc_idx = len(t_cs) - 2
+        assert t_cs[eoc_idx:] == b"\xff\xd9"
+        tp_body = t_cs[sod_idx + 2 : eoc_idx]
+        psot = 12 + 2 + len(tp_body)
+        assembled += b"\xff\x90"
+        assembled += struct.pack(">HHIBB", 10, tidx, psot, 0, 1)
+        assembled += b"\xff\x93"
+        assembled += tp_body
+    assembled += b"\xff\xd9"
+    return bytes(assembled)
+
+
 def _build_multi_tile_j2k_grib2(
     nx: int,
     ny: int,
     tile_w: int,
     tile_h: int,
     bpv: int = 12,
-    with_bitmap: bool = False,
 ) -> bytes:
     """Construct a valid multi-tile ISO 15444-1 codestream inside a GRIB2 5.40 message."""
     assert nx % tile_w == 0 and ny % tile_h == 0
@@ -79,7 +110,14 @@ def _build_multi_tile_j2k_grib2(
             grid[ty : ty + tile_h, tx : tx + tile_w] = sub.reshape(tile_h, tile_w)
             t_msg = gribx.encode_grib2_message(
                 sub,
-                meta={"Ni": tile_w, "Nj": tile_h, "latitudeOfFirstGridPointInDegrees": 10.0, "latitudeOfLastGridPointInDegrees": -10.0, "longitudeOfFirstGridPointInDegrees": 0.0, "longitudeOfLastGridPointInDegrees": 20.0},
+                meta={
+                    "Ni": tile_w,
+                    "Nj": tile_h,
+                    "latitudeOfFirstGridPointInDegrees": 10.0,
+                    "latitudeOfLastGridPointInDegrees": -10.0,
+                    "longitudeOfFirstGridPointInDegrees": 0.0,
+                    "longitudeOfLastGridPointInDegrees": 20.0,
+                },
                 packing="grid_jpeg",
                 bits_per_value=bpv,
                 decimal_scale_factor=0,
@@ -87,38 +125,9 @@ def _build_multi_tile_j2k_grib2(
             _, _, t_cs = _extract_j2k_sec7_payload(t_msg)
             tile_cs_list.append(t_cs)
 
-    # Extract main header up to first SOT from tile 0 codestream and update SIZ dimensions.
-    cs0 = tile_cs_list[0]
-    first_sot = cs0.index(b"\xff\x90")
-    main_hdr = bytearray(cs0[:first_sot])
-    assert main_hdr[2:4] == b"\xff\x51"
-    # SIZ layout after FF51 + Lsiz(2) + Rsiz(2): Xsiz(u32), Ysiz(u32), XOsiz(u32), YOsiz(u32), XTsiz(u32), YTsiz(u32)
-    struct.pack_into(">II", main_hdr, 8, nx, ny)
-    struct.pack_into(">II", main_hdr, 24, tile_w, tile_h)
-
-    assembled = bytearray(main_hdr)
-    for tidx, t_cs in enumerate(tile_cs_list):
-        sot_idx = t_cs.index(b"\xff\x90")
-        sod_idx = t_cs.index(b"\xff\x93", sot_idx)
-        eoc_idx = len(t_cs) - 2
-        assert t_cs[eoc_idx:] == b"\xff\xd9"
-        tp_body = t_cs[sod_idx + 2 : eoc_idx]
-        psot = 12 + 2 + len(tp_body)
-        assembled += b"\xff\x90"
-        assembled += struct.pack(">HHIBB", 10, tidx, psot, 0, 1)
-        assembled += b"\xff\x93"
-        assembled += tp_body
-    assembled += b"\xff\xd9"
-
-    base_vals = grid.ravel()
-    if with_bitmap:
-        base_vals = base_vals.copy()
-        # Keep coded count identical by appending the multi-tile stream onto an explicit 1D strip?
-        # Instead reuse the same number of points or omit NaNs here (bitmapped multi-tile tested via 1D strip).
-        raise ValueError("Use _build_bitmapped_multi_tile_j2k_grib2 for bitmapped 2D multi-tile")
-
+    assembled = _assemble_multi_tile_codestream(tile_cs_list, nx, ny, tile_w, tile_h)
     base_msg = gribx.encode_grib2_message(
-        base_vals,
+        grid.ravel(),
         meta={
             "Ni": nx,
             "Nj": ny,
@@ -131,7 +140,7 @@ def _build_multi_tile_j2k_grib2(
         bits_per_value=bpv,
         decimal_scale_factor=0,
     )
-    return _splice_j2k_sec7(base_msg, bytes(assembled))
+    return _splice_j2k_sec7(base_msg, assembled)
 
 
 def _build_bitmapped_multi_tile_j2k_grib2(
@@ -176,25 +185,7 @@ def _build_bitmapped_multi_tile_j2k_grib2(
         _, _, t_cs = _extract_j2k_sec7_payload(t_msg)
         tile_cs_list.append(t_cs)
 
-    cs0 = tile_cs_list[0]
-    first_sot = cs0.index(b"\xff\x90")
-    main_hdr = bytearray(cs0[:first_sot])
-    struct.pack_into(">II", main_hdr, 8, n_coded, 1)
-    struct.pack_into(">II", main_hdr, 24, tile_w, 1)
-
-    assembled = bytearray(main_hdr)
-    for tidx, t_cs in enumerate(tile_cs_list):
-        sot_idx = t_cs.index(b"\xff\x90")
-        sod_idx = t_cs.index(b"\xff\x93", sot_idx)
-        eoc_idx = len(t_cs) - 2
-        tp_body = t_cs[sod_idx + 2 : eoc_idx]
-        psot = 12 + 2 + len(tp_body)
-        assembled += b"\xff\x90"
-        assembled += struct.pack(">HHIBB", 10, tidx, psot, 0, 1)
-        assembled += b"\xff\x93"
-        assembled += tp_body
-    assembled += b"\xff\xd9"
-
+    assembled = _assemble_multi_tile_codestream(tile_cs_list, n_coded, 1, tile_w, 1)
     vals[~np.isnan(vals)] = coded_vals
     base_msg = gribx.encode_grib2_message(
         vals,
@@ -210,7 +201,7 @@ def _build_bitmapped_multi_tile_j2k_grib2(
         bits_per_value=bpv,
         decimal_scale_factor=0,
     )
-    return _splice_j2k_sec7(base_msg, bytes(assembled))
+    return _splice_j2k_sec7(base_msg, assembled)
 
 
 @pytest.mark.parametrize(
@@ -386,6 +377,8 @@ def test_grib1_eccodes_second_order_variants_parity(tmp_path: Path) -> None:
         bits_per_value=12,
         decimal_scale_factor=1,
     )
+    eccodes_err = getattr(eccodes, "CodesInternalError", eccodes.GribInternalError)
+    tested_variants: list[str] = []
     for variant in (
         "grid_second_order",
         "grid_second_order_SPD3",
@@ -397,7 +390,7 @@ def test_grib1_eccodes_second_order_variants_parity(tmp_path: Path) -> None:
         try:
             try:
                 eccodes.codes_set(gid, "packingType", variant)
-            except eccodes.FunctionNotImplementedError:
+            except eccodes_err:
                 continue
             variant_raw = eccodes.codes_get_message(gid)
         finally:
@@ -414,6 +407,9 @@ def test_grib1_eccodes_second_order_variants_parity(tmp_path: Path) -> None:
         file_out, stats = gribx.jump_decode_file(str(p), ranges, msg_index=0, dtype="float64")
         _assert_ranges_bit_exact(file_out, full, ranges)
         assert stats.strategy == "second_order_jump"
+        tested_variants.append(variant)
+
+    assert "grid_second_order" in tested_variants
 
 
 def test_j2k_single_tile_falls_back_gracefully(tmp_path: Path) -> None:

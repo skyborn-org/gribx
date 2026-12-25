@@ -67,7 +67,6 @@ pub struct J2kMainHeader {
     pub num_tiles: usize,
     pub main_cod: CodingParams,
     pub main_qcd: QuantParams,
-    pub main_header_end: usize,
 }
 
 impl J2kMainHeader {
@@ -91,7 +90,6 @@ impl J2kMainHeader {
 pub struct J2kTilePartSpan {
     pub isot: usize,
     pub tpsot: u8,
-    pub sot_offset: usize,
     pub data_start: usize,
     pub data_end: usize,
     pub plt_lengths: Vec<usize>,
@@ -100,11 +98,35 @@ pub struct J2kTilePartSpan {
 /// Metadata and tile-part spans for one JPEG2000 tile.
 #[derive(Clone, Debug)]
 pub struct J2kTileEntry {
-    pub tile_idx: usize,
     pub tile_rect: Rect,
     pub cod: CodingParams,
     pub qcd: QuantParams,
     pub parts: Vec<J2kTilePartSpan>,
+}
+
+/// Initialize default [`J2kTileEntry`] slots from a parsed [`J2kMainHeader`].
+pub(crate) fn init_tile_entries(header: &J2kMainHeader) -> Vec<J2kTileEntry> {
+    let mut tiles = Vec::with_capacity(header.num_tiles);
+    for ty in 0..header.num_tiles_y {
+        for tx in 0..header.num_tiles_x {
+            tiles.push(J2kTileEntry {
+                tile_rect: header.tile_rect(tx, ty),
+                cod: header.main_cod.clone(),
+                qcd: header.main_qcd.clone(),
+                parts: Vec::new(),
+            });
+        }
+    }
+    tiles
+}
+
+/// Returns `true` when `tiles` has only 1 tile and at most 1 precinct per resolution.
+pub(crate) fn tiles_are_single_tile_single_precinct(tiles: &[J2kTileEntry]) -> bool {
+    if tiles.len() != 1 {
+        return false;
+    }
+    let t = &tiles[0];
+    count_tile_precincts(t.tile_rect, t.cod.nl, &t.cod.prec_sizes) <= (t.cod.nl as usize + 1)
 }
 
 /// Full structural index of a JPEG2000 codestream (main header + tile-part spans).
@@ -117,12 +139,7 @@ pub struct J2kCodestreamIndex {
 impl J2kCodestreamIndex {
     /// Returns `true` when the codestream has only 1 tile and at most 1 precinct per resolution.
     pub fn is_single_tile_single_precinct(&self) -> bool {
-        if self.tiles.len() != 1 {
-            return false;
-        }
-        let t = &self.tiles[0];
-        let total_precs = count_tile_precincts(t.tile_rect, t.cod.nl, &t.cod.prec_sizes);
-        total_precs <= (t.cod.nl as usize + 1)
+        tiles_are_single_tile_single_precinct(&self.tiles)
     }
 }
 
@@ -504,34 +521,30 @@ pub fn compute_needed_codeblocks(
     out
 }
 
-/// Reconstruct cropped ROI samples `req_rect` (inside `tile_rect`) from decoded Tier-2 packets.
+/// Shared subband Tier-1 decode, dequantization, inverse DWT (full or ROI), and DC-shift/clamp.
 #[allow(clippy::too_many_arguments)]
-pub fn reconstruct_tile_roi(
+fn reconstruct_subbands_to_u32(
     bit_depth: u8,
-    tile_rect: Rect,
     t_cod: &CodingParams,
     t_qcd: &QuantParams,
     pkt_cbs: &[Vec<DecodedCbPackets>],
     subbands: &[SubbandGeom],
-    roi_plan: &DwtRoiPlan,
+    sb_needs: &[Rect],
     needed_cbs: Option<&[Vec<bool>]>,
+    tile_rect: Rect,
+    roi_plan: Option<&DwtRoiPlan>,
 ) -> Result<Vec<u32>, DecodeError> {
-    let sb_needs = roi_plan.subband_needs();
     let dc_shift = 1i64 << (bit_depth - 1);
     let max_sample = if bit_depth == 32 {
         i64::from(u32::MAX)
     } else {
         i64::try_from((1u64 << bit_depth) - 1).unwrap_or(i64::MAX)
     };
-    let req_rect = roi_plan.levels.last().map_or(roi_plan.ll_need, |l| l.need);
-    if req_rect.is_empty() {
-        return Ok(Vec::new());
-    }
 
     if t_cod.wavelet == 1 {
         let sb_data = decode_subbands_roi(
             subbands,
-            &sb_needs,
+            sb_needs,
             needed_cbs,
             pkt_cbs,
             t_cod,
@@ -551,7 +564,10 @@ pub fn reconstruct_tile_roi(
                 }
             },
         )?;
-        let recon = dwt_53_inverse_2d_roi(&sb_data, roi_plan);
+        let recon = match roi_plan {
+            Some(plan) => dwt_53_inverse_2d_roi(&sb_data, plan),
+            None => dwt_53_inverse_2d(&sb_data, tile_rect, t_cod.nl),
+        };
         Ok(recon
             .into_iter()
             .map(|v| u32::try_from((v + dc_shift).clamp(0, max_sample)).unwrap_or(u32::MAX))
@@ -559,7 +575,7 @@ pub fn reconstruct_tile_roi(
     } else {
         let sb_data = decode_subbands_roi(
             subbands,
-            &sb_needs,
+            sb_needs,
             needed_cbs,
             pkt_cbs,
             t_cod,
@@ -578,8 +594,10 @@ pub fn reconstruct_tile_roi(
                 }
             },
         )?;
-        let _ = tile_rect;
-        let recon = dwt_97_inverse_2d_roi(&sb_data, roi_plan);
+        let recon = match roi_plan {
+            Some(plan) => dwt_97_inverse_2d_roi(&sb_data, plan),
+            None => dwt_97_inverse_2d(&sb_data, tile_rect, t_cod.nl),
+        };
         Ok(recon
             .into_iter()
             .map(|v| {
@@ -592,6 +610,35 @@ pub fn reconstruct_tile_roi(
             })
             .collect())
     }
+}
+
+/// Reconstruct cropped ROI samples `req_rect` from decoded Tier-2 packets.
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_tile_roi(
+    bit_depth: u8,
+    t_cod: &CodingParams,
+    t_qcd: &QuantParams,
+    pkt_cbs: &[Vec<DecodedCbPackets>],
+    subbands: &[SubbandGeom],
+    roi_plan: &DwtRoiPlan,
+    needed_cbs: Option<&[Vec<bool>]>,
+) -> Result<Vec<u32>, DecodeError> {
+    let req_rect = roi_plan.levels.last().map_or(roi_plan.ll_need, |l| l.need);
+    if req_rect.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sb_needs = roi_plan.subband_needs();
+    reconstruct_subbands_to_u32(
+        bit_depth,
+        t_cod,
+        t_qcd,
+        pkt_cbs,
+        subbands,
+        &sb_needs,
+        needed_cbs,
+        req_rect,
+        Some(roi_plan),
+    )
 }
 
 /// Decode a cropped `req_rect` from one tile's packet stream (`stream`).
@@ -623,7 +670,6 @@ pub fn decode_j2k_tile_roi(
     )?;
     reconstruct_tile_roi(
         bit_depth,
-        tile_rect,
         t_cod,
         t_qcd,
         &pkt_cbs,
@@ -667,6 +713,11 @@ fn parse_plt_body(body: &[u8]) -> Result<Vec<usize>, DecodeError> {
     let mut has_bits = false;
     for &b in &body[1..] {
         has_bits = true;
+        if val > (usize::MAX >> 7) {
+            return Err(DecodeError::InvalidData {
+                msg: "J2K PLT packet length varint overflow".to_string(),
+            });
+        }
         val = (val << 7) | usize::from(b & 0x7F);
         if (b & 0x80) == 0 {
             out.push(val);
@@ -708,6 +759,7 @@ pub fn parse_j2k_main_header(
     let mut got_siz = false;
     let mut main_cod: Option<CodingParams> = None;
     let mut main_qcd: Option<QuantParams> = None;
+    let mut saw_sot_or_eoc = false;
 
     while pos < payload.len() {
         if pos + 2 > payload.len() {
@@ -718,6 +770,7 @@ pub fn parse_j2k_main_header(
         }
         let peek = u16_be(&payload[pos..pos + 2]);
         if peek == 0xFF90 || peek == 0xFFD9 {
+            saw_sot_or_eoc = true;
             break;
         }
         let (marker, bs, be) = read_marker_segment(payload, &mut pos)?;
@@ -831,6 +884,12 @@ pub fn parse_j2k_main_header(
             });
         }
     }
+    if !saw_sot_or_eoc {
+        return Err(DecodeError::Truncated {
+            offset: pos,
+            msg: "truncated J2K main header before SOT/EOC",
+        });
+    }
     let cod = main_cod.ok_or_else(|| DecodeError::InvalidData {
         msg: "JPEG2000 codestream missing COD marker".to_string(),
     })?;
@@ -870,21 +929,21 @@ pub fn parse_j2k_main_header(
         num_tiles,
         main_cod: cod,
         main_qcd: qcd,
-        main_header_end: pos,
     };
     Ok((hdr, pos))
 }
 
 /// Parse one tile-part header (`SOT .. SOD`) starting at `slice[0..]` (whose codestream offset
 /// is `sot_offset`). `total_codestream_len` is used when `psot == 0` and `has_trailing_eoc` indicates
-/// whether the codestream ends with `0xFFD9`.
+/// whether the codestream ends with `0xFFD9`. `existing_tiles` supplies any prior tile `COD`
+/// override when a subsequent tile-part contains a `COC` marker.
 pub fn parse_tile_part_header(
     slice: &[u8],
     sot_offset: usize,
     total_codestream_len: usize,
     has_trailing_eoc: bool,
     main_hdr: &J2kMainHeader,
-    existing_cod: Option<&CodingParams>,
+    existing_tiles: &[J2kTileEntry],
 ) -> Result<(J2kTilePartSpan, Option<CodingParams>, Option<QuantParams>), DecodeError> {
     let mut pos = 0usize;
     if slice.len() < 2 {
@@ -932,7 +991,7 @@ pub fn parse_tile_part_header(
             0xFF53 => {
                 let base = cod_ov
                     .as_ref()
-                    .or(existing_cod)
+                    .or_else(|| existing_tiles.get(isot).map(|t| &t.cod))
                     .unwrap_or(&main_hdr.main_cod);
                 if let Some(ov) = parse_coc_override(tbody, main_hdr.csiz, base)? {
                     cod_ov = Some(ov);
@@ -982,7 +1041,6 @@ pub fn parse_tile_part_header(
         J2kTilePartSpan {
             isot,
             tpsot,
-            sot_offset,
             data_start,
             data_end,
             plt_lengths,
@@ -999,20 +1057,7 @@ pub fn build_j2k_codestream_index(
 ) -> Result<J2kCodestreamIndex, DecodeError> {
     let (header, mut pos) = parse_j2k_main_header(payload, sample_bounds)?;
     let has_eoc = payload.ends_with(&[0xFF, 0xD9]);
-
-    let mut tiles: Vec<J2kTileEntry> = Vec::with_capacity(header.num_tiles);
-    for ty in 0..header.num_tiles_y {
-        for tx in 0..header.num_tiles_x {
-            let tidx = ty * header.num_tiles_x + tx;
-            tiles.push(J2kTileEntry {
-                tile_idx: tidx,
-                tile_rect: header.tile_rect(tx, ty),
-                cod: header.main_cod.clone(),
-                qcd: header.main_qcd.clone(),
-                parts: Vec::new(),
-            });
-        }
-    }
+    let mut tiles = init_tile_entries(&header);
 
     while pos + 2 <= payload.len() {
         let marker = u16_be(&payload[pos..pos + 2]);
@@ -1024,8 +1069,14 @@ pub fn build_j2k_codestream_index(
                 msg: format!("expected J2K SOT (0xFF90) or EOC (0xFFD9), got 0x{marker:04X}"),
             });
         }
-        let (part, cod_ov, qcd_ov) =
-            parse_tile_part_header(&payload[pos..], pos, payload.len(), has_eoc, &header, None)?;
+        let (part, cod_ov, qcd_ov) = parse_tile_part_header(
+            &payload[pos..],
+            pos,
+            payload.len(),
+            has_eoc,
+            &header,
+            &tiles,
+        )?;
         let isot = part.isot;
         if let Some(c) = cod_ov {
             tiles[isot].cod = c;
@@ -1089,74 +1140,9 @@ fn decode_j2k_u32_inner(
         )?;
 
         let sb_needs: Vec<Rect> = subbands.iter().map(|s| s.bounds).collect();
-        let dc_shift = 1i64 << (bit_depth - 1);
-        let max_sample = if bit_depth == 32 {
-            i64::from(u32::MAX)
-        } else {
-            i64::try_from((1u64 << bit_depth) - 1).unwrap_or(i64::MAX)
-        };
-
-        let recon: Vec<u32> = if tile.cod.wavelet == 1 {
-            let sb_data = decode_subbands_roi(
-                &subbands,
-                &sb_needs,
-                None,
-                &pkt_cbs,
-                &tile.cod,
-                &tile.qcd,
-                |_, _, _| 1.0,
-                |raw_mag, bp_last, sign, _| {
-                    let mid = if bp_last > 0 {
-                        1u64 << (bp_last - 1)
-                    } else {
-                        0
-                    };
-                    let mag = i64::try_from(raw_mag + mid).unwrap_or(i64::MAX);
-                    if sign {
-                        -mag
-                    } else {
-                        mag
-                    }
-                },
-            )?;
-            dwt_53_inverse_2d(&sb_data, tile_rect, tile.cod.nl)
-                .into_iter()
-                .map(|v| u32::try_from((v + dc_shift).clamp(0, max_sample)).unwrap_or(u32::MAX))
-                .collect()
-        } else {
-            let sb_data = decode_subbands_roi(
-                &subbands,
-                &sb_needs,
-                None,
-                &pkt_cbs,
-                &tile.cod,
-                &tile.qcd,
-                |eps, mu, sb| {
-                    let r_b = bit_depth as i32 + sb.orientation.gain() as i32;
-                    2.0_f64.powi(r_b - eps as i32) * (1.0 + (mu as f64) / 2048.0)
-                },
-                |raw_mag, bp_last, sign, delta_b| {
-                    let mid_offset = 0.5 * ((1u64 << bp_last) as f64);
-                    let val = ((raw_mag as f64) + mid_offset) * delta_b;
-                    if sign {
-                        -val
-                    } else {
-                        val
-                    }
-                },
-            )?;
-            dwt_97_inverse_2d(&sb_data, tile_rect, tile.cod.nl)
-                .into_iter()
-                .map(|v| {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "lossy 9-7 float reconstruction is clamped to 0..=max_sample"
-                    )]
-                    let rounded = v.round() as i64;
-                    u32::try_from((rounded + dc_shift).clamp(0, max_sample)).unwrap_or(u32::MAX)
-                })
-                .collect()
-        };
+        let recon = reconstruct_subbands_to_u32(
+            bit_depth, &tile.cod, &tile.qcd, &pkt_cbs, &subbands, &sb_needs, None, tile_rect, None,
+        )?;
 
         let tw = tile_rect.width();
         let th = tile_rect.height();

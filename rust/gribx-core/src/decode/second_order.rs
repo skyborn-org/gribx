@@ -5,15 +5,19 @@
 //!   `constant_width`, `row_by_row`).
 
 use crate::bitstream::{
-    codes_pow10, codes_pow2, f32_be, read_bits_unchecked, signed2, u16_be, u32_be, BitReader,
-    OutputSlice,
+    codes_pow10, codes_pow2, f32_be, ibm_to_f64, read_bits_unchecked, signed2, u16_be, u32_be,
+    BitReader, OutputSlice,
 };
 use crate::decode::jump::{
     decode_segs_with_bitmap, fill_prefix, scale_i128_sample, scale_i64_sample, validate_ranges,
     BitmapJumpIndex, PhysSegment, RangeSpec, SubmessageByteRange,
 };
-use crate::decode::legacy_packing::SpdInt;
-use crate::decode::scanning::{alt_row_scan_dims, BitmapRef};
+use crate::decode::jump_info::find_covering_sec7_bytes;
+use crate::decode::legacy_packing::{fill_constant_with_bitmap, reconstruct_spd, SpdInt};
+use crate::decode::scanning::{
+    alt_row_scan_dims, apply_boustrophedonic_in_place, apply_scaled_i128_with_bitmap,
+    apply_scaled_i64_with_bitmap, BitmapRef,
+};
 use crate::decode::DecodeOptions;
 use crate::error::DecodeError;
 use crate::grid::GridInfo;
@@ -46,8 +50,12 @@ pub struct SecondOrderGroupIndex {
 }
 
 /// Return the descriptor-table byte length inside GRIB2 Section 7 payload (after the 5-byte
-/// section header) for Templates `5.50001` / `5.50002`.
-pub(crate) fn grib2_second_order_header_bytes(tpl: &[u8], drt: u16) -> Result<usize, DecodeError> {
+/// section header) for Templates `5.50001` / `5.50002`, validating `ngroups <= n_vals`.
+pub(crate) fn grib2_second_order_header_bytes(
+    tpl: &[u8],
+    drt: u16,
+    n_vals: usize,
+) -> Result<usize, DecodeError> {
     let min_len = if drt == 50002 { 22 } else { 21 };
     if tpl.len() < min_len {
         return Err(DecodeError::Truncated {
@@ -66,6 +74,11 @@ pub(crate) fn grib2_second_order_header_bytes(tpl: &[u8], drt: u16) -> Result<us
     }
     if ngroups == 0 {
         return Ok(0);
+    }
+    if ngroups > n_vals {
+        return Err(DecodeError::InvalidData {
+            msg: format!("GRIB2 second-order ngroups {ngroups} exceeds coded value count {n_vals}"),
+        });
     }
     let gw_bytes = width_of_widths
         .checked_mul(ngroups)
@@ -97,6 +110,7 @@ pub(crate) fn grib2_second_order_header_bytes(tpl: &[u8], drt: u16) -> Result<us
 /// `grid_second_order`, or `Ok(None)` if `sec4_prefix` is too short to read the SPD width.
 pub(crate) fn grib1_second_order_header_bytes(
     sec4_prefix: &[u8],
+    n_vals: usize,
 ) -> Result<Option<usize>, DecodeError> {
     if sec4_prefix.len() < 21 {
         return Ok(None);
@@ -117,6 +131,13 @@ pub(crate) fn grib1_second_order_header_bytes(
     let num_second_order = u16_be(&sec4_prefix[18..20]) as usize;
     let extra_values = sec4_prefix[20] as usize;
     let num_groups = coded_num_groups + 65536 * extra_values;
+    if num_groups > n_vals {
+        return Err(DecodeError::InvalidData {
+            msg: format!(
+                "GRIB1 second-order num_groups {num_groups} exceeds coded value count {n_vals}"
+            ),
+        });
+    }
 
     if general_ext {
         if sec4_prefix.len() < 25 {
@@ -344,7 +365,7 @@ impl SecondOrderGroupIndex {
                 bin_scale,
                 dec_scale,
                 boustrophedonic,
-                order_of_spd,
+                order_of_spd: 0,
                 spd_vals: [0; 3],
                 bias: 0,
                 wide: false,
@@ -389,15 +410,7 @@ impl SecondOrderGroupIndex {
             bias = r_spd.read_signed_sm(width_of_spd)? as i128;
         }
 
-        if ngroups > n_vals {
-            return Err(DecodeError::InvalidData {
-                msg: format!(
-                    "GRIB2 second-order ngroups {ngroups} exceeds coded value count {n_vals}"
-                ),
-            });
-        }
-
-        let hdr_bytes = grib2_second_order_header_bytes(tpl, drt)?;
+        let hdr_bytes = grib2_second_order_header_bytes(tpl, drt, n_vals)?;
         if sec7_payload.len() < hdr_bytes {
             return Err(DecodeError::Truncated {
                 offset: sec7_payload.len(),
@@ -548,6 +561,13 @@ impl SecondOrderGroupIndex {
             }
 
             if num_groups == 0 {
+                if order_of_spd < n_vals {
+                    return Err(DecodeError::InvalidData {
+                        msg: format!(
+                            "GRIB1 second-order coded count {order_of_spd} mismatches expected {n_vals}"
+                        ),
+                    });
+                }
                 return Ok(Self {
                     ref_val,
                     bin_scale: s,
@@ -557,10 +577,10 @@ impl SecondOrderGroupIndex {
                     spd_vals,
                     bias,
                     wide: false,
-                    n_vals,
+                    n_vals: order_of_spd,
                     val_data_offset: cur,
                     ngroups: 0,
-                    group_starts: Vec::new(),
+                    group_starts: vec![order_of_spd],
                     group_bit_offsets: Vec::new(),
                     group_fovs: Vec::new(),
                     group_widths: Vec::new(),
@@ -621,6 +641,13 @@ impl SecondOrderGroupIndex {
 
         if secondary_bitmap_present && diff_width {
             // `grid_second_order_general_grib1`
+            if num_second_order < n_vals {
+                return Err(DecodeError::InvalidData {
+                    msg: format!(
+                        "GRIB1 second-order num_second_order {num_second_order} < expected coded count {n_vals}"
+                    ),
+                });
+            }
             let cur = 21usize;
             if cur + num_groups > sec4_hdr.len() {
                 return Err(DecodeError::Truncated {
@@ -702,7 +729,7 @@ impl SecondOrderGroupIndex {
                 spd_vals: [0; 3],
                 bias: 0,
                 wide: false,
-                n_vals: num_second_order.max(n_vals),
+                n_vals: num_second_order,
                 val_data_offset,
                 ngroups: actual_groups,
                 group_starts,
@@ -715,6 +742,13 @@ impl SecondOrderGroupIndex {
 
         if secondary_bitmap_present && !diff_width {
             // `grid_second_order_constant_width`
+            if num_second_order < n_vals {
+                return Err(DecodeError::InvalidData {
+                    msg: format!(
+                        "GRIB1 constant-width second-order num_second_order {num_second_order} < expected coded count {n_vals}"
+                    ),
+                });
+            }
             if sec4_hdr.len() < 22 {
                 return Err(DecodeError::Truncated {
                     offset: sec4_hdr.len(),
@@ -799,7 +833,7 @@ impl SecondOrderGroupIndex {
                 spd_vals: [0; 3],
                 bias: 0,
                 wide: false,
-                n_vals: num_second_order.max(n_vals),
+                n_vals: num_second_order,
                 val_data_offset,
                 ngroups: actual_groups,
                 group_starts,
@@ -950,13 +984,157 @@ impl SecondOrderGroupIndex {
     }
 
     #[inline]
-    pub fn ngroups(&self) -> usize {
-        self.ngroups
-    }
-
-    #[inline]
     pub fn boustrophedonic(&self) -> bool {
         self.boustrophedonic
+    }
+
+    /// Decode all coded integer samples of a GRIB1 `grid_second_order` Section 4 into `Vec<i64>`
+    /// (shared with `grib1::decode_grib1_second_order_to_ints`).
+    pub(crate) fn decode_all_grib1_to_ints(&self, sec4: &[u8]) -> Result<Vec<i64>, DecodeError> {
+        let total_coded = *self.group_starts.last().unwrap_or(&self.order_of_spd);
+        let mut ints = vec![0i64; total_coded];
+        let mut n = self.order_of_spd;
+        let delta_slice = sec4.get(self.val_data_offset..).unwrap_or(&[]);
+        let mut val_reader = BitReader::new(delta_slice);
+        for g in 0..self.ngroups {
+            let gw = self.group_widths[g] as usize;
+            let gl = self.group_starts[g + 1] - self.group_starts[g];
+            let fov = self.group_fovs[g] as i64;
+            if gw > 0 {
+                for _ in 0..gl {
+                    ints[n] = fov + val_reader.read_u64(gw)? as i64;
+                    n += 1;
+                }
+            } else {
+                ints[n..n + gl].fill(fov);
+                n += gl;
+            }
+        }
+        if self.order_of_spd > 0 {
+            let spd64 = [
+                self.spd_vals[0] as i64,
+                self.spd_vals[1] as i64,
+                self.spd_vals[2] as i64,
+            ];
+            reconstruct_spd(&mut ints, &spd64, self.order_of_spd, self.bias as i64);
+        }
+        Ok(ints)
+    }
+
+    /// Decode all coded samples of a GRIB2 `5.50001`/`5.50002` Section 7 payload (`&sec7[5..]`)
+    /// directly into `out` (shared with `legacy_packing::decode_grib2_second_order_inner`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_all_grib2_into(
+        &self,
+        sec7_payload: &[u8],
+        n_points: usize,
+        bitmap: Option<BitmapRef<'_>>,
+        missing_value: f64,
+        grid: &GridInfo,
+        apply_boustro: bool,
+        out: &mut OutputSlice<'_>,
+    ) -> Result<bool, DecodeError> {
+        if self.ngroups == 0 {
+            fill_constant_with_bitmap(n_points, self.ref_val, bitmap, missing_value, out)?;
+            if self.boustrophedonic && apply_boustro {
+                apply_boustrophedonic_in_place(out, grid);
+            }
+            return Ok(self.boustrophedonic);
+        }
+        let payload_off = self.val_data_offset.saturating_sub(5);
+        let delta_slice = sec7_payload.get(payload_off..).unwrap_or(&[]);
+        let mut val_reader = BitReader::new(delta_slice);
+        let n_coded = *self.group_starts.last().unwrap_or(&self.order_of_spd);
+        if !self.wide {
+            let mut ints = vec![0i64; n_coded];
+            let mut n = self.order_of_spd;
+            for g in 0..self.ngroups {
+                let gw = self.group_widths[g] as usize;
+                let gl = self.group_starts[g + 1] - self.group_starts[g];
+                let fov = self.group_fovs[g] as i64;
+                if gw > 0 {
+                    for _ in 0..gl {
+                        ints[n] = fov + val_reader.read_u64(gw)? as i64;
+                        n += 1;
+                    }
+                } else {
+                    ints[n..n + gl].fill(fov);
+                    n += gl;
+                }
+            }
+            let spd64 = [
+                self.spd_vals[0] as i64,
+                self.spd_vals[1] as i64,
+                self.spd_vals[2] as i64,
+            ];
+            reconstruct_spd(&mut ints, &spd64, self.order_of_spd, self.bias as i64);
+            apply_scaled_i64_with_bitmap(
+                &ints,
+                self.bin_scale,
+                self.ref_val,
+                self.dec_scale,
+                false,
+                bitmap,
+                n_points,
+                missing_value,
+                out,
+            )?;
+        } else {
+            let mut ints = vec![0i128; n_coded];
+            let mut n = self.order_of_spd;
+            for g in 0..self.ngroups {
+                let gw = self.group_widths[g] as usize;
+                let gl = self.group_starts[g + 1] - self.group_starts[g];
+                let fov = self.group_fovs[g];
+                if gw > 0 {
+                    for _ in 0..gl {
+                        ints[n] = fov + val_reader.read_u64(gw)? as i128;
+                        n += 1;
+                    }
+                } else {
+                    ints[n..n + gl].fill(fov);
+                    n += gl;
+                }
+            }
+            reconstruct_spd(&mut ints, &self.spd_vals, self.order_of_spd, self.bias);
+            apply_scaled_i128_with_bitmap(
+                &ints,
+                self.bin_scale,
+                self.ref_val,
+                self.dec_scale,
+                false,
+                bitmap,
+                n_points,
+                missing_value,
+                out,
+            )?;
+        }
+        if self.boustrophedonic && apply_boustro {
+            apply_boustrophedonic_in_place(out, grid);
+        }
+        Ok(self.boustrophedonic)
+    }
+
+    /// Compute the delta-bitstream byte count required to decode SPD prefix `0..coded_end`.
+    fn spd_prefix_need_bytes(&self, coded_end: usize) -> Result<usize, DecodeError> {
+        if coded_end <= self.order_of_spd || self.ngroups == 0 {
+            return Ok(0);
+        }
+        let g_last = self
+            .group_starts
+            .partition_point(|&s| s < coded_end)
+            .saturating_sub(1)
+            .min(self.ngroups - 1);
+        let take = coded_end - self.group_starts[g_last];
+        let end_bit = (take as u64)
+            .checked_mul(self.group_widths[g_last] as u64)
+            .and_then(|b| self.group_bit_offsets[g_last].checked_add(b))
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "second-order bit offset overflow".to_string(),
+            })?;
+        usize::try_from(end_bit.div_ceil(8)).map_err(|_| DecodeError::InvalidData {
+            msg: "second-order byte end exceeds usize".to_string(),
+        })
     }
 
     /// Plan coalesced byte spans (relative to Section 7 for GRIB2 or Section 4 for GRIB1)
@@ -980,26 +1158,9 @@ impl SecondOrderGroupIndex {
                 .min(self.n_vals);
             let total_coded = *self.group_starts.last().unwrap_or(&0);
             let coded_end = max_end.min(total_coded);
-            if coded_end > self.order_of_spd {
-                let g_last = self
-                    .group_starts
-                    .partition_point(|&s| s < coded_end)
-                    .saturating_sub(1)
-                    .min(self.ngroups - 1);
-                let take = coded_end - self.group_starts[g_last];
-                let end_bit = (take as u64)
-                    .checked_mul(self.group_widths[g_last] as u64)
-                    .and_then(|b| self.group_bit_offsets[g_last].checked_add(b))
-                    .ok_or_else(|| DecodeError::InvalidData {
-                        msg: "second-order bit offset overflow".to_string(),
-                    })?;
-                let end_bytes =
-                    usize::try_from(end_bit.div_ceil(8)).map_err(|_| DecodeError::InvalidData {
-                        msg: "second-order byte end exceeds usize".to_string(),
-                    })?;
-                if end_bytes > 0 {
-                    raw_spans.push((self.val_data_offset, end_bytes, 0, coded_end));
-                }
+            let end_bytes = self.spd_prefix_need_bytes(coded_end)?;
+            if end_bytes > 0 {
+                raw_spans.push((self.val_data_offset, end_bytes, 0, coded_end));
             }
         } else {
             for &r in coded_ranges {
@@ -1131,7 +1292,7 @@ impl SecondOrderGroupIndex {
         if total_req == 0 {
             return Ok(());
         }
-        if self.ngroups == 0 {
+        if self.ngroups == 0 && self.order_of_spd == 0 {
             fill_prefix(out, total_req, self.ref_val);
             return Ok(());
         }
@@ -1216,7 +1377,7 @@ impl SecondOrderGroupIndex {
                                 msg: "second-order byte end overflow".to_string(),
                             })?;
                         let raw_span =
-                            find_covering_bytes(slices, byte_start, byte_end - byte_start)?;
+                            find_covering_sec7_bytes(slices, byte_start, byte_end - byte_start)?;
                         let mut local_bit = (bit_start & 7) as usize;
                         if local_bit + cnt * gw > raw_span.len().saturating_mul(8) {
                             return Err(DecodeError::Truncated {
@@ -1272,30 +1433,11 @@ impl SecondOrderGroupIndex {
 
         let total_coded = *self.group_starts.last().unwrap_or(&0);
         let coded_end = max_end.min(total_coded);
-        let delta_buf = if coded_end <= self.order_of_spd {
+        let need_bytes = self.spd_prefix_need_bytes(coded_end)?;
+        let delta_buf = if need_bytes == 0 {
             &[][..]
         } else {
-            let g_last = self
-                .group_starts
-                .partition_point(|&s| s < coded_end)
-                .saturating_sub(1)
-                .min(self.ngroups - 1);
-            let take = coded_end - self.group_starts[g_last];
-            let end_bit = (take as u64)
-                .checked_mul(self.group_widths[g_last] as u64)
-                .and_then(|b| self.group_bit_offsets[g_last].checked_add(b))
-                .ok_or_else(|| DecodeError::InvalidData {
-                    msg: "second-order bit end overflow".to_string(),
-                })?;
-            let need_bytes =
-                usize::try_from(end_bit.div_ceil(8)).map_err(|_| DecodeError::InvalidData {
-                    msg: "second-order byte end exceeds usize".to_string(),
-                })?;
-            if need_bytes == 0 {
-                &[][..]
-            } else {
-                find_covering_bytes(slices, self.val_data_offset, need_bytes)?
-            }
+            find_covering_sec7_bytes(slices, self.val_data_offset, need_bytes)?
         };
         let delta_bits = delta_buf.len().saturating_mul(8);
 
@@ -1596,7 +1738,29 @@ where
         opts.apply_alternative_row_scan,
         idx.boustrophedonic,
     );
+    decode_segs_or_phys(
+        &segs,
+        bmp_opt,
+        bmp_idx_cached,
+        n_points,
+        opts,
+        out,
+        decode_coded,
+    )
+}
 
+pub(crate) fn decode_segs_or_phys<F>(
+    segs: &[PhysSegment],
+    bmp_opt: Option<&BitmapRef<'_>>,
+    bmp_idx_cached: Option<&BitmapJumpIndex>,
+    n_points: usize,
+    opts: DecodeOptions,
+    out: &mut OutputSlice<'_>,
+    decode_coded: F,
+) -> Result<(), DecodeError>
+where
+    F: FnOnce(&[RangeSpec], &mut OutputSlice<'_>) -> Result<(), DecodeError>,
+{
     if let Some(bmp) = bmp_opt {
         let owned_bmp;
         let bmp_idx = match bmp_idx_cached {
@@ -1606,7 +1770,7 @@ where
                 &owned_bmp
             }
         };
-        return decode_segs_with_bitmap(&segs, bmp, bmp_idx, opts.missing_value, out, decode_coded);
+        return decode_segs_with_bitmap(segs, bmp, bmp_idx, opts.missing_value, out, decode_coded);
     }
 
     let phys_ranges: Vec<RangeSpec> = segs
@@ -1617,8 +1781,120 @@ where
         })
         .collect();
     decode_coded(&phys_ranges, out)?;
-    crate::decode::jump::apply_segment_reversals(&segs, out);
+    crate::decode::jump::apply_segment_reversals(segs, out);
     Ok(())
+}
+
+/// Non-generic GRIB1 `grid_second_order` `ByteRangeSource` dispatcher (avoids monomorphizing
+/// setup per `ByteRangeSource` and bounds-checks header/delta spans before issuing reads).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn jump_decode_grib1_second_order_from_source(
+    counter: &dyn ByteRangeSource,
+    sec1: &[u8],
+    sec4_off: u64,
+    sec4_actual_len: usize,
+    bmp: Option<BitmapRef<'_>>,
+    grid: &GridInfo,
+    opts: DecodeOptions,
+    ranges: &[RangeSpec],
+    out: &mut OutputSlice<'_>,
+) -> Result<Option<(usize, usize, &'static str)>, DecodeError> {
+    let n_points = grid.number_of_points;
+    let bmp_idx = match bmp.as_ref() {
+        Some(b) => Some(BitmapJumpIndex::from_bitmap(b, n_points)?),
+        None => None,
+    };
+    let n_vals = bmp_idx.as_ref().map_or(n_points, |bi| bi.total_valid());
+    let prefix_take = sec4_actual_len.min(26);
+    let s4_prefix = counter.read_range(sec4_off, prefix_take)?;
+    let Some(hdr_len) = grib1_second_order_header_bytes(&s4_prefix, n_vals)? else {
+        return Ok(None);
+    };
+    if hdr_len > sec4_actual_len {
+        return Err(DecodeError::Truncated {
+            offset: sec4_actual_len,
+            msg: "GRIB1 second-order descriptor header exceeds Section 4 length",
+        });
+    }
+    let s4_hdr_full = if hdr_len <= s4_prefix.len() {
+        s4_prefix
+    } else {
+        counter.read_range(sec4_off, hdr_len)?
+    };
+    let dec_scale = signed2(&sec1[26..28]) as i32;
+    let bin_scale = signed2(&s4_hdr_full[4..6]) as i32;
+    let ref_val = ibm_to_f64(u32_be(&s4_hdr_full[6..10]));
+    let so_idx = SecondOrderGroupIndex::from_grib1(
+        &s4_hdr_full,
+        grid,
+        bin_scale,
+        dec_scale,
+        ref_val,
+        bmp,
+        n_vals,
+    )?;
+    let res = decode_second_order_from_source(
+        counter,
+        sec4_off,
+        sec4_actual_len,
+        &so_idx,
+        bmp.as_ref(),
+        bmp_idx.as_ref(),
+        grid,
+        opts,
+        ranges,
+        out,
+    )?;
+    Ok(Some(res))
+}
+
+/// Non-generic GRIB2 Templates `5.50001` / `5.50002` `ByteRangeSource` dispatcher (bounds-checks
+/// `ngroups <= n_vals` and `hdr_bytes <= sec7_len - 5` before issuing any payload read).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn jump_decode_grib2_second_order_from_source(
+    counter: &dyn ByteRangeSource,
+    tpl: &[u8],
+    drt: u16,
+    sec7_off: u64,
+    sec7_len: usize,
+    bmp: Option<&BitmapRef<'_>>,
+    grid: &GridInfo,
+    opts: DecodeOptions,
+    ranges: &[RangeSpec],
+    out: &mut OutputSlice<'_>,
+) -> Result<(usize, usize, &'static str), DecodeError> {
+    let n_points = grid.number_of_points;
+    let bmp_idx = match bmp {
+        Some(b) => Some(BitmapJumpIndex::from_bitmap(b, n_points)?),
+        None => None,
+    };
+    let n_vals = bmp_idx.as_ref().map_or(n_points, |bi| bi.total_valid());
+    let hdr_bytes = grib2_second_order_header_bytes(tpl, drt, n_vals)?;
+    let sec7_payload_len = sec7_len.saturating_sub(5);
+    if hdr_bytes > sec7_payload_len {
+        return Err(DecodeError::Truncated {
+            offset: sec7_payload_len,
+            msg: "GRIB2 second-order descriptor tables exceed Section 7 length",
+        });
+    }
+    let sec7_hdr = if hdr_bytes == 0 {
+        Vec::new()
+    } else {
+        counter.read_range(sec7_off + 5, hdr_bytes)?
+    };
+    let so_idx = SecondOrderGroupIndex::from_grib2(tpl, drt, &sec7_hdr, n_vals)?;
+    decode_second_order_from_source(
+        counter,
+        sec7_off,
+        sec7_len,
+        &so_idx,
+        bmp,
+        bmp_idx.as_ref(),
+        grid,
+        opts,
+        ranges,
+        out,
+    )
 }
 
 /// Shared [`ByteRangeSource`] partial-decode pipeline for GRIB1 `grid_second_order`
@@ -1627,6 +1903,7 @@ where
 pub(crate) fn decode_second_order_from_source(
     counter: &dyn ByteRangeSource,
     section_base_off: u64,
+    section_len: usize,
     so_idx: &SecondOrderGroupIndex,
     bmp: Option<&BitmapRef<'_>>,
     bmp_idx: Option<&BitmapJumpIndex>,
@@ -1635,53 +1912,53 @@ pub(crate) fn decode_second_order_from_source(
     ranges: &[RangeSpec],
     out: &mut OutputSlice<'_>,
 ) -> Result<(usize, usize, &'static str), DecodeError> {
+    let n_points = grid.number_of_points;
+    let total_req = validate_ranges(ranges, n_points, out.len())?;
     let so_segs = expand_logical_ranges_with_boustro(
         ranges,
         grid,
         opts.apply_alternative_row_scan,
         so_idx.boustrophedonic(),
     );
-    let so_phys: Vec<RangeSpec> = so_segs
-        .iter()
-        .map(|s| RangeSpec {
-            start: s.phys_start,
-            len: s.len,
-        })
-        .collect();
-    let coded_ranges = if let (Some(b), Some(bi)) = (bmp, bmp_idx) {
-        let mut out_cr = Vec::with_capacity(so_phys.len());
-        for &r in &so_phys {
-            if r.len == 0 {
-                continue;
-            }
-            let c_start = bi.rank(b, r.start);
-            let c_end = bi.rank(b, r.start + r.len);
-            if c_end > c_start {
-                out_cr.push(RangeSpec {
-                    start: c_start,
-                    len: c_end - c_start,
-                });
-            }
-        }
-        out_cr
+    let strategy = if bmp.is_some() {
+        "bitmap_second_order_jump"
     } else {
-        so_phys.iter().copied().filter(|r| r.len > 0).collect()
+        "second_order_jump"
     };
+    if total_req == 0 {
+        return Ok((so_segs.len(), 0, strategy));
+    }
+
+    let coded_ranges: Vec<RangeSpec> =
+        crate::j2k::jump::map_segs_to_coded_ranges(&so_segs, bmp, bmp_idx)
+            .into_iter()
+            .filter(|r| r.len > 0)
+            .collect();
 
     let planned = so_idx.plan_byte_ranges(
         &coded_ranges,
         0,
         crate::range_source::DEFAULT_SOURCE_MAX_CHUNK_BYTES,
     )?;
-    let span_reqs: Vec<(u64, usize)> = planned
-        .iter()
-        .map(|br| {
-            (
-                section_base_off + br.section7_rel_offset as u64,
-                br.byte_len,
-            )
-        })
-        .collect();
+    let mut span_reqs = Vec::with_capacity(planned.len());
+    for br in &planned {
+        let end = br
+            .section7_rel_offset
+            .checked_add(br.byte_len)
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "second-order planned byte range overflow".to_string(),
+            })?;
+        if end > section_len {
+            return Err(DecodeError::Truncated {
+                offset: section_len,
+                msg: "second-order delta byte range exceeds section length",
+            });
+        }
+        span_reqs.push((
+            section_base_off + br.section7_rel_offset as u64,
+            br.byte_len,
+        ));
+    }
     let fetched = if span_reqs.is_empty() {
         Vec::new()
     } else {
@@ -1693,50 +1970,16 @@ pub(crate) fn decode_second_order_from_source(
         .zip(fetched.iter().map(Vec::as_slice))
         .collect();
     let n_vals = so_idx.n_vals;
-    decode_second_order_with_bitmap(
-        so_idx,
+    decode_segs_or_phys(
+        &so_segs,
         bmp,
         bmp_idx,
-        grid,
+        n_points,
         opts,
-        ranges,
         out,
         |cr, coded_out| so_idx.decode_coded_slices(&slices, n_vals, cr, coded_out),
     )?;
-    let strategy = if bmp.is_some() {
-        "bitmap_second_order_jump"
-    } else {
-        "second_order_jump"
-    };
-    Ok((so_phys.len(), planned.len(), strategy))
-}
-
-fn find_covering_bytes<'a>(
-    slices: &'a [(SubmessageByteRange, &'a [u8])],
-    rel_offset: usize,
-    need_len: usize,
-) -> Result<&'a [u8], DecodeError> {
-    if need_len == 0 {
-        return Ok(&[]);
-    }
-    let need_end = rel_offset + need_len;
-    for &(br, chunk) in slices {
-        let br_end = br.section7_rel_offset + br.byte_len;
-        if br.section7_rel_offset <= rel_offset && need_end <= br_end {
-            let local_start = rel_offset - br.section7_rel_offset;
-            let local_end = local_start + need_len;
-            if chunk.len() < local_end {
-                return Err(DecodeError::Truncated {
-                    offset: chunk.len(),
-                    msg: "fetched second-order slice shorter than SubmessageByteRange.byte_len",
-                });
-            }
-            return Ok(&chunk[local_start..local_end]);
-        }
-    }
-    Err(DecodeError::InvalidData {
-        msg: format!("no fetched second-order slice covers byte span [{rel_offset}..{need_end})"),
-    })
+    Ok((so_segs.len(), planned.len(), strategy))
 }
 
 #[cfg(test)]
@@ -2126,25 +2369,30 @@ mod tests {
 
     fn build_synthetic_grib1_variant_sec4(
         base_grib1: &[u8],
+        width_fov: u8,
         variant_flag_byte13: u8,
-        sec4_tail: &[u8],
+        num_groups: u16,
+        num_second_order: u16,
+        sec4_after_21: &[u8],
     ) -> Vec<u8> {
         let gf = GribFile::from_bytes(base_grib1.to_vec());
         let sub = &gf.submessages()[0];
         let s4 = sub.sections[4].unwrap();
         let mut out = Vec::new();
         out.extend_from_slice(&base_grib1[..s4.offset]);
-        let mut new_s4 = Vec::with_capacity(21 + sec4_tail.len());
+        let mut new_s4 = Vec::with_capacity(21 + sec4_after_21.len() + 1);
         new_s4.extend_from_slice(&[0u8; 3]); // len placeholder
-        new_s4.push(0x80); // grid-point + complex/second-order (flag bits 1=1, 2=0, 4=0 -> 0x80; unused bits=0)
+        new_s4.push(0x50); // grid-point (0x00) | complex/second-order (0x40) | extra flags (0x10)
         new_s4.extend_from_slice(&0i16.to_be_bytes()); // bin scale = 0
         new_s4.extend_from_slice(&encode_ibm_f32(0.0)); // ref = 0.0
-        new_s4.push(0); // unused
-                        // Octet 12..14 = header[11..14]
-        new_s4.push(8); // N1 = octet 12 (placeholder, overridden below)
-        new_s4.push(0);
-        new_s4.push(variant_flag_byte13);
-        new_s4.extend_from_slice(sec4_tail);
+        new_s4.push(width_fov); // octet 11 (sec4[10]) = widthOfFirstOrderValues
+        new_s4.extend_from_slice(&21u16.to_be_bytes()); // N1 (octets 12..13)
+        new_s4.push(variant_flag_byte13); // octet 14 (sec4[13]) = extendedFlags
+        new_s4.extend_from_slice(&21u16.to_be_bytes()); // N2 (octets 15..16)
+        new_s4.extend_from_slice(&num_groups.to_be_bytes()); // P1 (octets 17..18) = num_groups
+        new_s4.extend_from_slice(&num_second_order.to_be_bytes()); // P2 (octets 19..20) = num_second_order
+        new_s4.push(0); // octet 21 (sec4[20]) = extra_values
+        new_s4.extend_from_slice(sec4_after_21);
         if new_s4.len() % 2 == 1 {
             new_s4.push(0);
         }
@@ -2159,6 +2407,62 @@ mod tests {
         out[5] = ((total >> 8) & 0xff) as u8;
         out[6] = (total & 0xff) as u8;
         out
+    }
+
+    fn verify_grib1_second_order_msg(
+        msg: Vec<u8>,
+        n_pts: usize,
+        ranges: &[RangeSpec],
+        total_req: usize,
+        opts: DecodeOptions,
+        label: &str,
+    ) {
+        let gf = GribFile::from_bytes(msg);
+        let meta = gf.resolve_all_meta(Registry::global(), false, false);
+        let sub = &gf.submessages()[0];
+        let grid = &meta[0].grid;
+        let mut full = vec![0.0_f64; n_pts];
+        decode_submessage(
+            gf.as_bytes(),
+            sub,
+            grid,
+            opts,
+            &mut OutputSlice::F64(&mut full),
+        )
+        .unwrap();
+
+        let plan = build_jump_plan(gf.as_bytes(), sub, grid).unwrap();
+        assert!(
+            matches!(plan, JumpPlan::SecondOrder(_)),
+            "{label}: expected JumpPlan::SecondOrder"
+        );
+        let mut got = vec![0.0_f64; total_req];
+        decode_grib_ranges(
+            gf.as_bytes(),
+            sub,
+            grid,
+            Some(&plan),
+            opts,
+            ranges,
+            &mut OutputSlice::F64(&mut got),
+        )
+        .unwrap();
+        assert_f64_ranges_exact(&got, &full, ranges);
+
+        let src = NonContiguousSlice(gf.as_bytes());
+        let mut src_out = vec![0.0_f64; total_req];
+        let stats = jump_decode_from_source(
+            &src,
+            sub.msg_offset as u64,
+            sub.sub_index,
+            opts,
+            None,
+            ranges,
+            &mut OutputSlice::F64(&mut src_out),
+        )
+        .unwrap();
+        assert_f64_ranges_exact(&src_out, &full, ranges);
+        assert_eq!(stats.strategy, "second_order_jump", "{label}");
     }
 
     #[test]
@@ -2213,49 +2517,7 @@ mod tests {
                 1,
             )
             .unwrap();
-            let gf = GribFile::from_bytes(msg);
-            let meta = gf.resolve_all_meta(Registry::global(), false, false);
-            let sub = &gf.submessages()[0];
-            let grid = &meta[0].grid;
-            let mut full = vec![0.0_f64; n_pts];
-            decode_submessage(
-                gf.as_bytes(),
-                sub,
-                grid,
-                opts,
-                &mut OutputSlice::F64(&mut full),
-            )
-            .unwrap();
-
-            let plan = build_jump_plan(gf.as_bytes(), sub, grid).unwrap();
-            assert!(matches!(plan, JumpPlan::SecondOrder(_)));
-            let mut got = vec![0.0_f64; total_req];
-            decode_grib_ranges(
-                gf.as_bytes(),
-                sub,
-                grid,
-                Some(&plan),
-                opts,
-                &ranges,
-                &mut OutputSlice::F64(&mut got),
-            )
-            .unwrap();
-            assert_f64_ranges_exact(&got, &full, &ranges);
-
-            let src = NonContiguousSlice(gf.as_bytes());
-            let mut src_out = vec![0.0_f64; total_req];
-            let stats = jump_decode_from_source(
-                &src,
-                sub.msg_offset as u64,
-                sub.sub_index,
-                opts,
-                None,
-                &ranges,
-                &mut OutputSlice::F64(&mut src_out),
-            )
-            .unwrap();
-            assert_f64_ranges_exact(&src_out, &full, &ranges);
-            assert_eq!(stats.strategy, "second_order_jump");
+            verify_grib1_second_order_msg(msg, n_pts, &ranges, total_req, opts, "general_ext");
         }
 
         // Baseline GRIB1 message for synthesizing the 3 legacy GRIB1 second-order variants
@@ -2268,7 +2530,6 @@ mod tests {
         )
         .unwrap();
 
-        // Group layout: 6 groups covering n_pts = 192 values (lengths: 16, 48, 32, 32, 16, 48)
         let grp_lens = [16usize, 48, 32, 32, 16, 48];
         let fovs = [10u64, 50, 20, 100, 30, 80];
         let gws = [4u8, 6, 5, 3, 7, 4];
@@ -2281,67 +2542,35 @@ mod tests {
                 sec_bmp[pos] = 1;
                 pos += gl;
             }
+            let width_fov = 8u8;
+            let mut body = Vec::new();
+            body.extend_from_slice(&gws);
             let mut acc = 0u64;
             let mut nb = 0u8;
-            let width_fov = 8u8;
-            // sec4[11..13]=N1(u16), sec4[13]=flags, sec4[14..16]=N2(u16),
-            // sec4[16..18]=P1(u16)=n_pts, sec4[18..20]=P2(u16)=num_groups, sec4[20]=width_fov
-            let mut tail = Vec::new();
-            let mut meta_bytes = Vec::new();
-            meta_bytes.extend_from_slice(&0u16.to_be_bytes()); // N2 placeholder (octets 15..16)
-            meta_bytes.extend_from_slice(&(n_pts as u16).to_be_bytes()); // P1 = num_second_order
-            meta_bytes.extend_from_slice(&(grp_lens.len() as u16).to_be_bytes()); // P2 = num_groups
-            meta_bytes.push(width_fov); // octet 21 (index 20)
-            meta_bytes.extend_from_slice(&gws);
             for &b in &sec_bmp {
-                write_bits_msb(&mut meta_bytes, &mut acc, &mut nb, b as u64, 1);
+                write_bits_msb(&mut body, &mut acc, &mut nb, b as u64, 1);
             }
-            flush_bits_msb(&mut meta_bytes, &mut acc, &mut nb);
+            flush_bits_msb(&mut body, &mut acc, &mut nb);
             for &f in &fovs {
-                write_bits_msb(&mut meta_bytes, &mut acc, &mut nb, f, width_fov as usize);
+                write_bits_msb(&mut body, &mut acc, &mut nb, f, width_fov as usize);
             }
-            flush_bits_msb(&mut meta_bytes, &mut acc, &mut nb);
-            let n2_offset = 14 + meta_bytes.len();
-            meta_bytes[0..2].copy_from_slice(&(n2_offset as u16).to_be_bytes());
-            tail.extend_from_slice(&meta_bytes);
+            flush_bits_msb(&mut body, &mut acc, &mut nb);
             for (gi, &gl) in grp_lens.iter().enumerate() {
                 for k in 0..gl {
                     let v = (k as u64) & ((1u64 << gws[gi]) - 1);
-                    write_bits_msb(&mut tail, &mut acc, &mut nb, v, gws[gi] as usize);
+                    write_bits_msb(&mut body, &mut acc, &mut nb, v, gws[gi] as usize);
                 }
             }
-            flush_bits_msb(&mut tail, &mut acc, &mut nb);
-            let mut msg = build_synthetic_grib1_variant_sec4(&base, 0x30, &tail);
-            // Fix N1 (octets 12..13 -> indices 11..13 of sec4)
-            let gf0 = GribFile::from_bytes(msg.clone());
-            let s4_off = gf0.submessages()[0].sections[4].unwrap().offset;
-            msg[s4_off + 11..s4_off + 13].copy_from_slice(&(n2_offset as u16).to_be_bytes());
-
-            let gf = GribFile::from_bytes(msg);
-            let meta = gf.resolve_all_meta(Registry::global(), false, false);
-            let sub = &gf.submessages()[0];
-            let grid = &meta[0].grid;
-            let mut full = vec![0.0_f64; n_pts];
-            decode_submessage(
-                gf.as_bytes(),
-                sub,
-                grid,
-                opts,
-                &mut OutputSlice::F64(&mut full),
-            )
-            .unwrap();
-            let mut got = vec![0.0_f64; total_req];
-            decode_grib_ranges(
-                gf.as_bytes(),
-                sub,
-                grid,
-                None,
-                opts,
-                &ranges,
-                &mut OutputSlice::F64(&mut got),
-            )
-            .unwrap();
-            assert_f64_ranges_exact(&got, &full, &ranges);
+            flush_bits_msb(&mut body, &mut acc, &mut nb);
+            let msg = build_synthetic_grib1_variant_sec4(
+                &base,
+                width_fov,
+                0x30,
+                grp_lens.len() as u16,
+                n_pts as u16,
+                &body,
+            );
+            verify_grib1_second_order_msg(msg, n_pts, &ranges, total_req, opts, "general_grib1");
         }
 
         // 3. constant_width (sec_bmp = 0x20, diff_width = 0x00 -> byte13 = 0x20)
@@ -2354,61 +2583,36 @@ mod tests {
             }
             let width_fov = 8u8;
             let const_gw = 5u8;
-            let mut meta_bytes = Vec::new();
-            meta_bytes.extend_from_slice(&0u16.to_be_bytes()); // N2
-            meta_bytes.extend_from_slice(&(n_pts as u16).to_be_bytes()); // P1
-            meta_bytes.extend_from_slice(&(grp_lens.len() as u16).to_be_bytes()); // P2
-            meta_bytes.push(width_fov); // octet 21 (index 20)
-            meta_bytes.push(const_gw); // octet 22 (index 21)
+            let mut body = vec![const_gw];
             let mut acc = 0u64;
             let mut nb = 0u8;
             for &b in &sec_bmp {
-                write_bits_msb(&mut meta_bytes, &mut acc, &mut nb, b as u64, 1);
+                write_bits_msb(&mut body, &mut acc, &mut nb, b as u64, 1);
             }
-            flush_bits_msb(&mut meta_bytes, &mut acc, &mut nb);
+            flush_bits_msb(&mut body, &mut acc, &mut nb);
             for &f in &fovs {
-                write_bits_msb(&mut meta_bytes, &mut acc, &mut nb, f, width_fov as usize);
+                write_bits_msb(&mut body, &mut acc, &mut nb, f, width_fov as usize);
             }
-            flush_bits_msb(&mut meta_bytes, &mut acc, &mut nb);
-            let n2_offset = 14 + meta_bytes.len();
-            meta_bytes[0..2].copy_from_slice(&(n2_offset as u16).to_be_bytes());
-            let mut tail = meta_bytes;
+            flush_bits_msb(&mut body, &mut acc, &mut nb);
             for k in 0..n_pts {
                 write_bits_msb(
-                    &mut tail,
+                    &mut body,
                     &mut acc,
                     &mut nb,
                     (k as u64) & 31,
                     const_gw as usize,
                 );
             }
-            flush_bits_msb(&mut tail, &mut acc, &mut nb);
-            let msg = build_synthetic_grib1_variant_sec4(&base, 0x20, &tail);
-            let gf = GribFile::from_bytes(msg);
-            let meta = gf.resolve_all_meta(Registry::global(), false, false);
-            let sub = &gf.submessages()[0];
-            let grid = &meta[0].grid;
-            let mut full = vec![0.0_f64; n_pts];
-            decode_submessage(
-                gf.as_bytes(),
-                sub,
-                grid,
-                opts,
-                &mut OutputSlice::F64(&mut full),
-            )
-            .unwrap();
-            let mut got = vec![0.0_f64; total_req];
-            decode_grib_ranges(
-                gf.as_bytes(),
-                sub,
-                grid,
-                None,
-                opts,
-                &ranges,
-                &mut OutputSlice::F64(&mut got),
-            )
-            .unwrap();
-            assert_f64_ranges_exact(&got, &full, &ranges);
+            flush_bits_msb(&mut body, &mut acc, &mut nb);
+            let msg = build_synthetic_grib1_variant_sec4(
+                &base,
+                width_fov,
+                0x20,
+                grp_lens.len() as u16,
+                n_pts as u16,
+                &body,
+            );
+            verify_grib1_second_order_msg(msg, n_pts, &ranges, total_req, opts, "constant_width");
         }
 
         // 4. row_by_row (sec_bmp = 0x00, diff_width = 0x10 -> byte13 = 0x10)
@@ -2416,54 +2620,186 @@ mod tests {
             let row_gws: Vec<u8> = (0..ny).map(|r| 3 + ((r % 5) as u8)).collect();
             let row_fovs: Vec<u64> = (0..ny).map(|r| 10 + (r as u64) * 7).collect();
             let width_fov = 8u8;
-            let mut meta_bytes = Vec::new();
-            meta_bytes.extend_from_slice(&0u16.to_be_bytes()); // N2
-            meta_bytes.extend_from_slice(&(n_pts as u16).to_be_bytes()); // P1
-            meta_bytes.extend_from_slice(&(ny as u16).to_be_bytes()); // P2 = num_rows
-            meta_bytes.push(width_fov);
-            meta_bytes.extend_from_slice(&row_gws);
+            let mut body = Vec::new();
+            body.extend_from_slice(&row_gws);
             let mut acc = 0u64;
             let mut nb = 0u8;
             for &f in &row_fovs {
-                write_bits_msb(&mut meta_bytes, &mut acc, &mut nb, f, width_fov as usize);
+                write_bits_msb(&mut body, &mut acc, &mut nb, f, width_fov as usize);
             }
-            flush_bits_msb(&mut meta_bytes, &mut acc, &mut nb);
-            let n2_offset = 14 + meta_bytes.len();
-            meta_bytes[0..2].copy_from_slice(&(n2_offset as u16).to_be_bytes());
-            let mut tail = meta_bytes;
+            flush_bits_msb(&mut body, &mut acc, &mut nb);
             for (r, &gw) in row_gws.iter().enumerate() {
                 for c in 0..nx {
                     let v = ((r * 3 + c) as u64) & ((1u64 << gw) - 1);
-                    write_bits_msb(&mut tail, &mut acc, &mut nb, v, gw as usize);
+                    write_bits_msb(&mut body, &mut acc, &mut nb, v, gw as usize);
                 }
             }
-            flush_bits_msb(&mut tail, &mut acc, &mut nb);
-            let msg = build_synthetic_grib1_variant_sec4(&base, 0x10, &tail);
-            let gf = GribFile::from_bytes(msg);
-            let meta = gf.resolve_all_meta(Registry::global(), false, false);
-            let sub = &gf.submessages()[0];
-            let grid = &meta[0].grid;
-            let mut full = vec![0.0_f64; n_pts];
-            decode_submessage(
-                gf.as_bytes(),
-                sub,
-                grid,
-                opts,
-                &mut OutputSlice::F64(&mut full),
-            )
-            .unwrap();
-            let mut got = vec![0.0_f64; total_req];
-            decode_grib_ranges(
-                gf.as_bytes(),
-                sub,
-                grid,
-                None,
-                opts,
-                &ranges,
-                &mut OutputSlice::F64(&mut got),
-            )
-            .unwrap();
-            assert_f64_ranges_exact(&got, &full, &ranges);
+            flush_bits_msb(&mut body, &mut acc, &mut nb);
+            let msg = build_synthetic_grib1_variant_sec4(
+                &base,
+                width_fov,
+                0x10,
+                ny as u16,
+                n_pts as u16,
+                &body,
+            );
+            verify_grib1_second_order_msg(msg, n_pts, &ranges, total_req, opts, "row_by_row");
+        }
+    }
+
+    #[test]
+    fn second_order_bounds_and_grib1_edge_parity() {
+        let nx = 8usize;
+        let ny = 4usize;
+        let spec2 = Grib2EncodeSpec {
+            grid: GridSpec::RegularLl {
+                ni: nx as u32,
+                nj: ny as u32,
+                lat_first: 10.0,
+                lat_last: -10.0,
+                lon_first: 0.0,
+                lon_last: 14.0,
+                di: None,
+                dj: None,
+                i_scans_negatively: false,
+                j_scans_positively: false,
+                j_points_are_consecutive: false,
+                alternative_row_scanning: false,
+                uv_relative_to_grid: false,
+            },
+            ..Grib2EncodeSpec::default()
+        };
+        let vals = make_smooth_grid(nx, ny, false);
+        let good_msg = encode_grib2_message(
+            InputValues::F64(&vals),
+            &spec2,
+            PackingSpec::SecondOrder {
+                bits_per_value: 12,
+                decimal_scale_factor: 1,
+                spatial_diff_order: 0,
+                boustrophedonic: false,
+                drt: 50001,
+            },
+        )
+        .unwrap();
+        let gf0 = GribFile::from_bytes(good_msg.clone());
+        let s5_off = gf0.submessages()[0].sections[5].unwrap().offset;
+        let s7_off = gf0.submessages()[0].sections[7].unwrap().offset;
+
+        // 1) Crafted GRIB2 5.50001 with ngroups > n_vals is rejected before allocating/reading.
+        let mut bad_ng = good_msg.clone();
+        bad_ng[s5_off + 21..s5_off + 25].copy_from_slice(&1_000_000u32.to_be_bytes());
+        let mut out = vec![0.0_f64; 4];
+        let err = jump_decode_from_source(
+            &NonContiguousSlice(&bad_ng),
+            0,
+            0,
+            DecodeOptions::default(),
+            None,
+            &[RangeSpec { start: 0, len: 4 }],
+            &mut OutputSlice::F64(&mut out),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DecodeError::InvalidData { .. }));
+
+        // 2) Truncated Section 7 payload followed by an adjacent message must return Truncated
+        //    instead of reading past Section 7 into the trailing message.
+        let mut trunc_s7 = Vec::new();
+        trunc_s7.extend_from_slice(&good_msg[..s7_off]);
+        trunc_s7.extend_from_slice(&6u32.to_be_bytes()); // Section 7 len = 6 (only 1 byte payload)
+        trunc_s7.push(7);
+        trunc_s7.push(0);
+        trunc_s7.extend_from_slice(b"7777");
+        let trunc_len = trunc_s7.len() as u64;
+        trunc_s7[8..16].copy_from_slice(&trunc_len.to_be_bytes());
+        let mut two_msgs = trunc_s7;
+        two_msgs.extend_from_slice(&good_msg);
+        let err2 = jump_decode_from_source(
+            &NonContiguousSlice(&two_msgs),
+            0,
+            0,
+            DecodeOptions::default(),
+            None,
+            &[RangeSpec { start: 0, len: 4 }],
+            &mut OutputSlice::F64(&mut out),
+        )
+        .unwrap_err();
+        assert!(matches!(err2, DecodeError::Truncated { .. }));
+
+        // 3) GRIB1 general_ext num_groups==0 with order_of_spd==n_vals matches decode_submessage,
+        //    and order_of_spd < n_vals returns Err(InvalidData).
+        let spec1_small = Grib1EncodeSpec {
+            grid: GridSpec::RegularLl {
+                ni: 2,
+                nj: 1,
+                lat_first: 0.0,
+                lat_last: 0.0,
+                lon_first: 0.0,
+                lon_last: 1.0,
+                di: None,
+                dj: None,
+                i_scans_negatively: false,
+                j_scans_positively: false,
+                j_points_are_consecutive: false,
+                alternative_row_scanning: false,
+                uv_relative_to_grid: false,
+            },
+            ..Grib1EncodeSpec::default()
+        };
+        let base_small = encode_grib1_message_with_packing(
+            InputValues::F64(&[10.0, 20.0]),
+            &spec1_small,
+            Grib1Packing::Simple,
+            8,
+            0,
+        )
+        .unwrap();
+        // general_ext (0x08) | SPD2 (0x02) -> byte13 = 0x0A, num_groups=0, width_of_spd=8, spd=[10, 20], bias=0
+        let mut ge_body = vec![0u8, 0, 0, 0, 8, 10, 20, 0];
+        let msg_ge_spd2 = build_synthetic_grib1_variant_sec4(&base_small, 0, 0x0A, 0, 2, &ge_body);
+        verify_grib1_second_order_msg(
+            msg_ge_spd2,
+            2,
+            &[RangeSpec { start: 0, len: 2 }],
+            2,
+            DecodeOptions::default(),
+            "general_ext_ng0_spd2",
+        );
+
+        // Same with SPD1 (order=1 < n_vals=2) must fail identically to decode_submessage.
+        ge_body.clear();
+        ge_body.extend_from_slice(&[0u8, 0, 0, 0, 8, 10, 0]);
+        let msg_ge_spd1 = build_synthetic_grib1_variant_sec4(&base_small, 0, 0x09, 0, 2, &ge_body);
+        let gf_bad = GribFile::from_bytes(msg_ge_spd1);
+        let meta_bad = gf_bad.resolve_all_meta(Registry::global(), false, false);
+        let mut full_bad = vec![0.0_f64; 2];
+        assert!(decode_submessage(
+            gf_bad.as_bytes(),
+            &gf_bad.submessages()[0],
+            &meta_bad[0].grid,
+            DecodeOptions::default(),
+            &mut OutputSlice::F64(&mut full_bad),
+        )
+        .is_err());
+        assert!(matches!(
+            build_jump_plan(
+                gf_bad.as_bytes(),
+                &gf_bad.submessages()[0],
+                &meta_bad[0].grid
+            ),
+            Err(DecodeError::InvalidData { .. })
+        ));
+
+        // 4) GRIB1 general_grib1 & constant_width with num_second_order < n_vals return Err(InvalidData).
+        for flag in [0x30u8, 0x20u8] {
+            let msg_short =
+                build_synthetic_grib1_variant_sec4(&base_small, 8, flag, 1, 1, &[4, 0x80, 10, 0]);
+            let gf_s = GribFile::from_bytes(msg_short);
+            let meta_s = gf_s.resolve_all_meta(Registry::global(), false, false);
+            assert!(matches!(
+                build_jump_plan(gf_s.as_bytes(), &gf_s.submessages()[0], &meta_s[0].grid),
+                Err(DecodeError::InvalidData { .. })
+            ));
         }
     }
 }

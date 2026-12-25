@@ -647,6 +647,7 @@ impl CbDecodeState {
     }
 }
 
+#[derive(Clone)]
 struct PrecinctSubbandTree {
     sb_idx: usize,
     cb_x0: usize,
@@ -657,6 +658,7 @@ struct PrecinctSubbandTree {
     zbp_tree: TagTree,
 }
 
+#[derive(Clone)]
 struct PrecinctDecodeState {
     subbands: Vec<PrecinctSubbandTree>,
 }
@@ -690,81 +692,13 @@ pub fn subband_cb_grid(
     (cb_x1 - cb_x0, cb_y1 - cb_y0, cbw, cbh)
 }
 
-/// Packet byte span within a tile-component's packet stream (`hdr_offset..hdr_offset+total_len`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TilePacketSpan {
-    pub layer: u16,
-    pub res: u8,
-    pub prec_idx: usize,
-    pub pkt_offset: usize,
-    pub hdr_len: usize,
-    pub body_len: usize,
-}
-
-/// Count total spatial precincts across resolutions `0..=nl` for `tile`.
-pub fn count_tile_precincts(tile: Rect, nl: u8, prec_sizes: &[(u8, u8)]) -> usize {
-    let mut total = 0usize;
-    for r in 0..=nl {
-        let r_bounds = resolution_bounds(tile, nl, r);
-        if r_bounds.is_empty() {
-            continue;
-        }
-        let (ppx, ppy) = prec_sizes[r as usize];
-        let pw = 1usize << ppx;
-        let ph = 1usize << ppy;
-        let pnx = r_bounds.x1.div_ceil(pw) - r_bounds.x0 / pw;
-        let pny = r_bounds.y1.div_ceil(ph) - r_bounds.y0 / ph;
-        total = total.saturating_add(pnx.saturating_mul(pny));
-    }
-    total
-}
-
-/// Compute per-resolution precinct needed mask from `needed_cbs[si][cb_idx]`.
-pub fn compute_needed_precincts(
+/// Per-resolution precinct grid geometry: `(px0, py0, pnx, pny, pw, ph)`.
+fn resolution_precinct_dims(
     tile: Rect,
     nl: u8,
-    xcb: u8,
-    ycb: u8,
     prec_sizes: &[(u8, u8)],
-    subbands: &[SubbandGeom],
-    needed_cbs: &[Vec<bool>],
-) -> Result<Vec<Vec<bool>>, DecodeError> {
-    let layout = TileTier2Layout::new(tile, nl, xcb, ycb, prec_sizes, subbands)?;
-    let mut out = Vec::with_capacity(layout.precincts.len());
-    for plist in &layout.precincts {
-        let mut mask = Vec::with_capacity(plist.len());
-        for prec in plist {
-            let mut any = false;
-            'outer: for psb in &prec.subbands {
-                let si = psb.sb_idx;
-                let (full_nx, _, _, _) = layout.cb_grids[si];
-                for ly in 0..psb.cb_ny {
-                    for lx in 0..psb.cb_nx {
-                        let cb_idx = (psb.cb_y0 + ly) * full_nx + (psb.cb_x0 + lx);
-                        if needed_cbs[si][cb_idx] {
-                            any = true;
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-            mask.push(any);
-        }
-        out.push(mask);
-    }
-    Ok(out)
-}
-
-/// Build the packet progression sequence `(layer, res, prec_idx)` for a tile.
-pub fn build_tile_packet_order(
-    tile: Rect,
-    nl: u8,
-    num_layers: u16,
-    prog: ProgressionOrder,
-    prec_sizes: &[(u8, u8)],
-    max_packets: usize,
-) -> Result<Vec<(u16, u8, usize)>, DecodeError> {
-    let mut res_prec_dims = Vec::with_capacity(nl as usize + 1);
+) -> Result<Vec<(usize, usize, usize, usize, usize, usize)>, DecodeError> {
+    let mut out = Vec::with_capacity(nl as usize + 1);
     let mut total_precincts = 0usize;
     for r in 0..=nl {
         let r_bounds = resolution_bounds(tile, nl, r);
@@ -799,8 +733,39 @@ pub fn build_tile_packet_order(
                 msg: format!("J2K precinct count {total_precincts} exceeds limit"),
             });
         }
-        res_prec_dims.push((px0, py0, pnx, pny, pw, ph));
+        out.push((px0, py0, pnx, pny, pw, ph));
     }
+    Ok(out)
+}
+
+/// Count total spatial precincts across resolutions `0..=nl` for `tile`.
+pub fn count_tile_precincts(tile: Rect, nl: u8, prec_sizes: &[(u8, u8)]) -> usize {
+    let mut total = 0usize;
+    for r in 0..=nl {
+        let r_bounds = resolution_bounds(tile, nl, r);
+        if r_bounds.is_empty() {
+            continue;
+        }
+        let (ppx, ppy) = prec_sizes[r as usize];
+        let pw = 1usize << ppx;
+        let ph = 1usize << ppy;
+        let pnx = r_bounds.x1.div_ceil(pw) - r_bounds.x0 / pw;
+        let pny = r_bounds.y1.div_ceil(ph) - r_bounds.y0 / ph;
+        total = total.saturating_add(pnx.saturating_mul(pny));
+    }
+    total
+}
+
+/// Build the packet progression sequence `(layer, res, prec_idx)` for a tile.
+pub fn build_tile_packet_order(
+    tile: Rect,
+    nl: u8,
+    num_layers: u16,
+    prog: ProgressionOrder,
+    prec_sizes: &[(u8, u8)],
+    max_packets: usize,
+) -> Result<Vec<(u16, u8, usize)>, DecodeError> {
+    let res_prec_dims = resolution_precinct_dims(tile, nl, prec_sizes)?;
 
     let mut order: Vec<(u16, u8, usize)> = Vec::new();
     match prog {
@@ -965,51 +930,20 @@ impl TileTier2Layout {
             cb_states.push(vec);
         }
 
+        let res_prec_dims = resolution_precinct_dims(tile, nl, prec_sizes)?;
         let mut precincts: Vec<Vec<PrecinctDecodeState>> = Vec::with_capacity(nl as usize + 1);
-        let mut total_precincts = 0usize;
-        for r in 0..=nl {
-            let r_bounds = resolution_bounds(tile, nl, r);
-            let (ppx, ppy) = prec_sizes[r as usize];
-            let pw = 1usize << ppx;
-            let ph = 1usize << ppy;
-            let (px0, px1, py0, py1) = if r_bounds.is_empty() {
-                (0, 0, 0, 0)
-            } else {
-                (
-                    r_bounds.x0 / pw,
-                    r_bounds.x1.div_ceil(pw),
-                    r_bounds.y0 / ph,
-                    r_bounds.y1.div_ceil(ph),
-                )
-            };
-            let pnx = px1 - px0;
-            let pny = py1 - py0;
-            let prec_count = pnx
-                .checked_mul(pny)
-                .ok_or_else(|| DecodeError::InvalidData {
-                    msg: "J2K precinct count overflow".to_string(),
-                })?;
-            total_precincts = total_precincts.checked_add(prec_count).ok_or_else(|| {
-                DecodeError::InvalidData {
-                    msg: "J2K total precinct count overflow".to_string(),
-                }
-            })?;
-            if total_precincts > 1_048_576 {
-                return Err(DecodeError::InvalidData {
-                    msg: format!("J2K precinct count {total_precincts} exceeds limit"),
-                });
-            }
-
+        for (r_idx, &(px0, py0, pnx, pny, pw, ph)) in res_prec_dims.iter().enumerate() {
+            let r = u8::try_from(r_idx).unwrap_or(u8::MAX);
             let sb_range: Vec<usize> = if r == 0 {
                 vec![0]
             } else {
-                let base = 1 + 3 * (r as usize - 1);
+                let base = 1 + 3 * (r_idx - 1);
                 vec![base, base + 1, base + 2]
             };
 
-            let mut plist = Vec::with_capacity(prec_count);
-            for py in py0..py1 {
-                for px in px0..px1 {
+            let mut plist = Vec::with_capacity(pnx * pny);
+            for py in py0..(py0 + pny) {
+                for px in px0..(px0 + pnx) {
                     let pr_x0 = px * pw;
                     let pr_x1 = pr_x0 + pw;
                     let pr_y0 = py * ph;
@@ -1043,8 +977,41 @@ impl TileTier2Layout {
         })
     }
 
+    /// Compute per-resolution precinct needed mask from `needed_cbs[si][cb_idx]` without re-building layout.
+    pub fn needed_precincts(&self, needed_cbs: &[Vec<bool>]) -> Vec<Vec<bool>> {
+        let mut out = Vec::with_capacity(self.precincts.len());
+        for plist in &self.precincts {
+            let mut mask = Vec::with_capacity(plist.len());
+            for prec in plist {
+                let mut any = false;
+                'outer: for psb in &prec.subbands {
+                    let si = psb.sb_idx;
+                    let (full_nx, _, _, _) = self.cb_grids[si];
+                    for ly in 0..psb.cb_ny {
+                        for lx in 0..psb.cb_nx {
+                            let cb_idx = (psb.cb_y0 + ly) * full_nx + (psb.cb_x0 + lx);
+                            if needed_cbs[si][cb_idx] {
+                                any = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                mask.push(any);
+            }
+            out.push(mask);
+        }
+        out
+    }
+
     /// Parse ONE packet header starting at `pkt_data[0..]` for `(layer, res, pidx)`,
     /// returning `(hdr_bytes_including_sop_eph, total_body_bytes, pending_reads)`.
+    ///
+    /// Transactional: tag-tree and codeblock state mutations are staged and committed ONLY
+    /// when header parsing (including `EPH` boundary checks when `is_partial_probe` is true)
+    /// succeeds, so retrying with a larger probe buffer on `Err(DecodeError::Truncated)` is
+    /// always safe.
+    #[allow(clippy::too_many_arguments)]
     pub fn parse_packet_header(
         &mut self,
         pkt_data: &[u8],
@@ -1055,30 +1022,35 @@ impl TileTier2Layout {
         has_eph: bool,
         termall: bool,
         bypass: bool,
+        is_partial_probe: bool,
     ) -> Result<(usize, usize, Vec<PendingPacketRead>), DecodeError> {
         let mut pos = 0usize;
-        if has_sop && pkt_data.len() >= 6 && pkt_data[0] == 0xFF && pkt_data[1] == 0x91 {
-            pos += 6;
+        if has_sop {
+            if pkt_data.len() < 6 {
+                if is_partial_probe {
+                    return Err(DecodeError::Truncated {
+                        offset: 0,
+                        msg: "truncated J2K SOP marker probe",
+                    });
+                }
+            } else if pkt_data[0] == 0xFF && pkt_data[1] == 0x91 {
+                pos += 6;
+            }
         }
         let mut br = PacketBitReader::new(&pkt_data[pos..]);
         let non_empty = br.read_bit()?;
         if non_empty == 0 {
             let hdr_bytes = br.finish_header()?;
             pos += hdr_bytes;
-            if has_eph
-                && pos + 2 <= pkt_data.len()
-                && pkt_data[pos] == 0xFF
-                && pkt_data[pos + 1] == 0x92
-            {
-                pos += 2;
-            }
+            pos = consume_eph_marker(pkt_data, pos, has_eph, is_partial_probe)?;
             return Ok((pos, 0, Vec::new()));
         }
 
         let mut pending = Vec::new();
         let mut body_len = 0usize;
-        let prec = &mut self.precincts[res as usize][pidx];
-        for psb in &mut prec.subbands {
+        let mut prec_tmp = self.precincts[res as usize][pidx].clone();
+        let mut staged_cbs: Vec<(usize, usize, bool, u8, u32, usize)> = Vec::new();
+        for psb in &mut prec_tmp.subbands {
             if psb.cb_nx == 0 || psb.cb_ny == 0 {
                 continue;
             }
@@ -1087,15 +1059,19 @@ impl TileTier2Layout {
             for ly in 0..psb.cb_ny {
                 for lx in 0..psb.cb_nx {
                     let cb_idx = (psb.cb_y0 + ly) * full_nx + (psb.cb_x0 + lx);
-                    let cb = &mut self.cb_states[si][cb_idx];
+                    let cb = &self.cb_states[si][cb_idx];
+                    let mut included = cb.included;
+                    let mut zero_bitplanes = cb.zero_bitplanes;
+                    let mut lblock = cb.lblock;
+                    let mut total_passes = cb.total_passes;
 
-                    let inc = if !cb.included {
+                    let inc = if !included {
                         let res_inc = psb.inc_tree.decode(lx, ly, layer as u32 + 1, &mut br)?;
                         if res_inc.is_some() {
-                            cb.included = true;
+                            included = true;
                             let zbp_raw =
                                 psb.zbp_tree.decode(lx, ly, u32::MAX, &mut br)?.unwrap_or(0);
-                            cb.zero_bitplanes =
+                            zero_bitplanes =
                                 u8::try_from(zbp_raw).map_err(|_| DecodeError::InvalidData {
                                     msg: format!("J2K zero bitplanes {zbp_raw} exceeds u8"),
                                 })?;
@@ -1121,12 +1097,12 @@ impl TileTier2Layout {
                             });
                         }
                     }
-                    cb.lblock = cb.lblock.saturating_add(k);
+                    lblock = lblock.saturating_add(k);
 
                     let seg_plan =
-                        partition_passes_into_segments(cb.total_passes, n_passes, termall, bypass);
+                        partition_passes_into_segments(total_passes, n_passes, termall, bypass);
                     for (seg_passes, is_raw, new_seg) in seg_plan {
-                        let len_bits = cb.lblock as usize + floor_log2(seg_passes) as usize;
+                        let len_bits = lblock as usize + floor_log2(seg_passes) as usize;
                         if len_bits > 32 {
                             return Err(DecodeError::InvalidData {
                                 msg: format!("J2K packet length bit count {len_bits} exceeds 32"),
@@ -1143,19 +1119,24 @@ impl TileTier2Layout {
                             new_seg,
                         });
                     }
-                    cb.total_passes += n_passes;
+                    total_passes += n_passes;
+                    staged_cbs.push((si, cb_idx, included, zero_bitplanes, lblock, total_passes));
                 }
             }
         }
 
         let hdr_bytes = br.finish_header()?;
         pos += hdr_bytes;
-        if has_eph
-            && pos + 2 <= pkt_data.len()
-            && pkt_data[pos] == 0xFF
-            && pkt_data[pos + 1] == 0x92
-        {
-            pos += 2;
+        pos = consume_eph_marker(pkt_data, pos, has_eph, is_partial_probe)?;
+
+        // Commit staged state only after full packet header + EPH succeeded.
+        self.precincts[res as usize][pidx] = prec_tmp;
+        for (si, cb_idx, included, zero_bitplanes, lblock, total_passes) in staged_cbs {
+            let cb = &mut self.cb_states[si][cb_idx];
+            cb.included = included;
+            cb.zero_bitplanes = zero_bitplanes;
+            cb.lblock = lblock;
+            cb.total_passes = total_passes;
         }
         Ok((pos, body_len, pending))
     }
@@ -1267,6 +1248,7 @@ pub fn decode_tile_packets_filtered(
             has_eph,
             termall,
             bypass,
+            false,
         )?;
         pos += hdr_len;
         let body_end = pos.saturating_add(body_len).min(data.len());
@@ -1275,6 +1257,30 @@ pub fn decode_tile_packets_filtered(
     }
 
     Ok(layout.into_decoded())
+}
+
+fn consume_eph_marker(
+    pkt_data: &[u8],
+    pos: usize,
+    has_eph: bool,
+    is_partial_probe: bool,
+) -> Result<usize, DecodeError> {
+    if !has_eph {
+        return Ok(pos);
+    }
+    if pos + 2 > pkt_data.len() {
+        if is_partial_probe {
+            return Err(DecodeError::Truncated {
+                offset: pos,
+                msg: "truncated J2K EPH marker probe",
+            });
+        }
+        return Ok(pos);
+    }
+    if pkt_data[pos] == 0xFF && pkt_data[pos + 1] == 0x92 {
+        return Ok(pos + 2);
+    }
+    Ok(pos)
 }
 
 /// Partition `n_passes` starting at `start_pass` into `(seg_passes, is_raw, starts_new_segment)`.

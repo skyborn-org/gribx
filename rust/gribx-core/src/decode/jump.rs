@@ -3349,37 +3349,17 @@ pub fn decode_grib_ranges(
                 })?
                 .slice(data);
             let payload = &sec7[5..];
-            if let Some(bmp) = bmp_opt {
-                let owned_bmp;
-                let bmp_idx = match j2k_idx.bitmap.as_ref() {
-                    Some(bi) => bi,
-                    None => {
-                        owned_bmp = BitmapJumpIndex::from_bitmap(&bmp, n_points)?;
-                        &owned_bmp
-                    }
-                };
-                decode_segs_with_bitmap(
-                    &segs,
-                    &bmp,
-                    bmp_idx,
-                    opts.missing_value,
-                    out,
-                    |coded_ranges, coded_out| {
-                        j2k_idx.decode_coded_ranges(payload, coded_ranges, coded_out)
-                    },
-                )?;
-            } else {
-                let phys_ranges: Vec<RangeSpec> = segs
-                    .iter()
-                    .map(|s| RangeSpec {
-                        start: s.phys_start,
-                        len: s.len,
-                    })
-                    .collect();
-                j2k_idx.decode_coded_ranges(payload, &phys_ranges, out)?;
-                apply_segment_reversals(&segs, out);
-            }
-            Ok(())
+            crate::decode::second_order::decode_segs_or_phys(
+                &segs,
+                bmp_opt.as_ref(),
+                j2k_idx.bitmap.as_ref(),
+                n_points,
+                opts,
+                out,
+                |coded_ranges, coded_out| {
+                    j2k_idx.decode_coded_ranges(payload, coded_ranges, coded_out)
+                },
+            )
         }
         JumpPlan::SecondOrder(_) | JumpPlan::FullFallback => unreachable!(),
     }

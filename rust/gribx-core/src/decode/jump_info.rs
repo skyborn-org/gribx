@@ -6,9 +6,7 @@ use std::fmt::Write as _;
 
 use crate::decode::jump::decode_ccsds_aec_into;
 
-use crate::bitstream::{
-    ibm_to_f64, read_bits_unchecked, signed2, u16_be, u24_be, u32_be, u64_be, OutputSlice,
-};
+use crate::bitstream::{read_bits_unchecked, u16_be, u24_be, u32_be, u64_be, OutputSlice};
 use crate::decode::jump::{
     apply_segment_reversals, decode_complex_raw_sample, decode_complex_raw_sample_i128,
     decode_segs_with_bitmap, decode_submessage_sliced_payload_with_bitmap,
@@ -19,14 +17,13 @@ use crate::decode::jump::{
 };
 use crate::decode::scanning::{grib1_bitmap, grib2_bitmap, BitmapRef};
 use crate::decode::second_order::{
-    decode_second_order_from_source, grib1_second_order_header_bytes,
-    grib2_second_order_header_bytes, SecondOrderGroupIndex,
+    jump_decode_grib1_second_order_from_source, jump_decode_grib2_second_order_from_source,
 };
 use crate::decode::DecodeOptions;
 use crate::error::DecodeError;
 use crate::grid::{parse_grib1_grid_with_centre, parse_grib2_grid, GridInfo};
 use crate::header::{SectionSpan, SubmessageRef};
-use crate::j2k::jump::jump_decode_j2k_from_source;
+use crate::j2k::jump::jump_decode_j2k_section_from_source;
 use crate::range_source::{
     ByteRangeSource, CountingRangeSource, JumpStats, DEFAULT_SOURCE_MAX_CHUNK_BYTES,
     DEFAULT_SOURCE_MAX_GAP_BYTES,
@@ -1703,7 +1700,7 @@ impl JumpInfo {
     }
 }
 
-fn find_covering_sec7_bytes<'a>(
+pub(crate) fn find_covering_sec7_bytes<'a>(
     slices: &'a [(SubmessageByteRange, &'a [u8])],
     sec7_rel_offset: usize,
     need_len: usize,
@@ -1948,43 +1945,19 @@ fn jump_decode_grib1_from_source<S: ByteRangeSource + ?Sized>(
         let sec4_actual_len = (msg_offset + msg_bytes)
             .saturating_sub(4)
             .saturating_sub(cursor) as usize;
-        let prefix_take = sec4_actual_len.min(26);
-        let s4_prefix = counter.read_range(cursor, prefix_take)?;
-        if let Some(hdr_len) = grib1_second_order_header_bytes(&s4_prefix)? {
-            let hdr_take = hdr_len.min(sec4_actual_len);
-            let s4_hdr_full = if hdr_take <= s4_prefix.len() {
-                s4_prefix
-            } else {
-                counter.read_range(cursor, hdr_take)?
-            };
-            let dec_scale = signed2(&sec1[26..28]) as i32;
-            let bin_scale = signed2(&s4_hdr_full[4..6]) as i32;
-            let ref_val = ibm_to_f64(u32_be(&s4_hdr_full[6..10]));
-            let bmp_idx = match bmp.as_ref() {
-                Some(b) => Some(BitmapJumpIndex::from_bitmap(b, n_points)?),
-                None => None,
-            };
-            let n_vals = bmp_idx.as_ref().map_or(n_points, |bi| bi.total_valid());
-            let so_idx = SecondOrderGroupIndex::from_grib1(
-                &s4_hdr_full,
-                &grid,
-                bin_scale,
-                dec_scale,
-                ref_val,
-                bmp,
-                n_vals,
-            )?;
-            let (ranges_before, ranges_after, strategy) = decode_second_order_from_source(
+        if let Some((ranges_before, ranges_after, strategy)) =
+            jump_decode_grib1_second_order_from_source(
                 counter,
+                &sec1,
                 cursor,
-                &so_idx,
-                bmp.as_ref(),
-                bmp_idx.as_ref(),
+                sec4_actual_len,
+                bmp,
                 &grid,
                 opts,
                 ranges,
                 out,
-            )?;
+            )?
+        {
             return Ok(JumpStats {
                 bytes_read: counter.bytes_read(),
                 message_bytes: msg_bytes,
@@ -2229,30 +2202,19 @@ fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
         }
 
         if can_jump_second_order {
-            let tpl = &sec5_bytes[11..];
-            let hdr_bytes = grib2_second_order_header_bytes(tpl, drt)?;
-            let sec7_hdr = if hdr_bytes == 0 {
-                Vec::new()
-            } else {
-                counter.read_range(sec7_off + 5, hdr_bytes)?
-            };
-            let bmp_idx = match bmp.as_ref() {
-                Some(b) => Some(BitmapJumpIndex::from_bitmap(b, n_points)?),
-                None => None,
-            };
-            let n_vals = bmp_idx.as_ref().map_or(n_points, |bi| bi.total_valid());
-            let so_idx = SecondOrderGroupIndex::from_grib2(tpl, drt, &sec7_hdr, n_vals)?;
-            let (ranges_before, ranges_after, strategy) = decode_second_order_from_source(
-                counter,
-                sec7_off,
-                &so_idx,
-                bmp.as_ref(),
-                bmp_idx.as_ref(),
-                &grid,
-                opts,
-                ranges,
-                out,
-            )?;
+            let (ranges_before, ranges_after, strategy) =
+                jump_decode_grib2_second_order_from_source(
+                    counter,
+                    &sec5_bytes[11..],
+                    drt,
+                    sec7_off,
+                    sec7_len,
+                    bmp.as_ref(),
+                    &grid,
+                    opts,
+                    ranges,
+                    out,
+                )?;
             return Ok(JumpStats {
                 bytes_read: counter.bytes_read(),
                 message_bytes: msg_len,
@@ -2263,67 +2225,26 @@ fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
         }
 
         if can_jump_j2k {
-            let tpl = &sec5_bytes[11..];
-            if tpl.len() < 10 {
-                return Err(DecodeError::Truncated {
-                    offset: msg_offset as usize,
-                    msg: "GRIB2 Template 5.40 shorter than 10 bytes",
-                });
-            }
-            let bpv = tpl[8];
-            let ref_val = crate::bitstream::f32_be(&tpl[0..4]) as f64;
-            let bin_scale = crate::bitstream::signed2(&tpl[4..6]) as i32;
-            let dec_scale = crate::bitstream::signed2(&tpl[6..8]) as i32;
-            if bpv == 0 || sec7_len <= 5 {
-                let const_val = ref_val;
-                if let Some(ref b) = bmp {
-                    let bmp_idx = BitmapJumpIndex::from_bitmap(b, n_points)?;
-                    decode_segs_with_bitmap(
-                        &segs,
-                        b,
-                        &bmp_idx,
-                        opts.missing_value,
-                        out,
-                        |cr, coded_out| {
-                            let cnt: usize = cr.iter().map(|r| r.len).sum();
-                            fill_prefix(coded_out, cnt, const_val);
-                            Ok(())
-                        },
-                    )?;
-                } else {
-                    fill_prefix(out, total_req, const_val);
-                }
+            if let Some((ranges_after, strategy)) = jump_decode_j2k_section_from_source(
+                counter,
+                msg_offset,
+                &sec5_bytes,
+                sec7_off,
+                sec7_len,
+                bmp.as_ref(),
+                &grid,
+                opts,
+                &segs,
+                total_req,
+                out,
+            )? {
                 return Ok(JumpStats {
                     bytes_read: counter.bytes_read(),
                     message_bytes: msg_len,
                     ranges_before: phys_ranges.len(),
-                    ranges_after: 0,
-                    strategy: "constant_fill",
+                    ranges_after,
+                    strategy,
                 });
-            }
-            if bpv <= 32 {
-                if let Some((ranges_after, strategy)) = jump_decode_j2k_from_source(
-                    counter,
-                    sec7_off + 5,
-                    sec7_len - 5,
-                    ref_val,
-                    crate::bitstream::codes_pow2(bin_scale),
-                    crate::bitstream::codes_pow10(-dec_scale as i64),
-                    bpv,
-                    bmp.as_ref(),
-                    &grid,
-                    opts,
-                    ranges,
-                    out,
-                )? {
-                    return Ok(JumpStats {
-                        bytes_read: counter.bytes_read(),
-                        message_bytes: msg_len,
-                        ranges_before: phys_ranges.len(),
-                        ranges_after,
-                        strategy,
-                    });
-                }
             }
             cached_sec6_bytes = sec6_bytes.clone();
         }
