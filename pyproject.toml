@@ -65,6 +65,10 @@ dev = [
 [project.entry-points."xarray.backends"]
 gribx = "gribx.xarray_plugin:GribxBackendEntrypoint"
 
+[project.entry-points."zarr.codecs"]
+"gribx.grib1" = "gribx.zarr_codec:Grib1Codec"
+"gribx.grib2" = "gribx.zarr_codec:Grib2Codec"
+
 [project.scripts]
 gribx = "gribx.cli:main"
 
@@ -137,5 +141,7 @@ module = [
     "cfgrib.*",
     "dask",
     "dask.*",
+    "zarr",
+    "zarr.*",
 ]
 ignore_missing_imports = true
