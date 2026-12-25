@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>gribx — Interactive Architecture &amp; Feature Atlas</title>
-  <meta name="description" content="Interactive Architecture &amp; Feature Atlas for gribx: gribx-defc, gribx-registry, gribx-core, gribx-py, GRIB1/GRIB2 templates &amp; tables, pure-Rust codecs, GribJump, GribWriter, GribCatalog, dynamic resource planner, Polytope/Arrow bridges, and 17 CLI commands." />
-  <link rel="icon" type="image/svg+xml" href="assets/gribx-logo.svg?v=0.8.0" />
+  <meta name="description" content="Interactive Architecture &amp; Feature Atlas for gribx: gribx-defc, gribx-registry, gribx-core, gribx-py, GRIB1/GRIB2 templates &amp; tables, pure-Rust codecs, GribJump, GribWriter, GribCatalog, dynamic resource planner, Polytope/Arrow bridges, and 18 CLI commands." />
+  <link rel="icon" type="image/svg+xml" href="assets/gribx-logo.svg?v=0.8.1" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
@@ -1626,7 +1626,7 @@
   <header class="topbar">
     <div class="topbar-left">
       <div class="brand-cell" id="brand-reset" title="Reset View">
-        <img class="brand-logo" src="assets/gribx-logo.svg?v=0.8.0" alt="GribX logo" width="26" height="26" />
+        <img class="brand-logo" src="assets/gribx-logo.svg?v=0.8.1" alt="GribX logo" width="26" height="26" />
         <div class="brand-title">
           <span>Grib<span class="accent">X</span></span>
           <span class="brand-tag" data-i18n="brand.tag">ATLAS</span>
@@ -1814,7 +1814,7 @@
         'plate.downFlow': '下游流',
         'plate.plannedEdge': '规划通路',
         'plate.sealTitle': '零 C 依赖 WMO 验真底座',
-        'plate.sealSub': '4 CRATES · 17 CLI',
+        'plate.sealSub': '4 CRATES · 18 CLI',
         'seal.parity': 'WMO 比特级验真',
         'seal.speedup': '多网格实测加速比',
         'seal.cli': '零子进程 CLI 命令',
@@ -1872,7 +1872,7 @@
         'plate.downFlow': 'Downstream',
         'plate.plannedEdge': 'Planned',
         'plate.sealTitle': 'ZERO-C WMO VERIFIED FOUNDATION',
-        'plate.sealSub': '4 CRATES · 17 CLI',
+        'plate.sealSub': '4 CRATES · 18 CLI',
         'seal.parity': 'WMO Parity vs ecCodes',
         'seal.speedup': 'Multi-Grid Speedup',
         'seal.cli': 'Pure-Rust CLI Commands',
@@ -1893,7 +1893,7 @@
       templates_tables: { zh: 'GRIB1/2 模板、表与网格投影', en: 'Templates, Tables & Grids' },
       codecs_io: { zh: '编解码器与流式读写/目录', en: 'Codecs, Streaming & Catalog' },
       spatial_bridges: { zh: '空间提取、CF CRS 与 Arrow', en: 'Spatial, CF CRS & Arrow' },
-      python_cli: { zh: 'Python / xarray 与 17-CLI', en: 'Python / xarray & 17-CLI' }
+      python_cli: { zh: 'Python / xarray 与 18-CLI', en: 'Python / xarray & 18-CLI' }
     };
 
     var ZONES = [
@@ -1903,7 +1903,7 @@
       { id: 'z3', code: 'Z3', titleZh: 'GribJump、GribWriter、GribCatalog 与容器', titleEn: 'GribJump, GribWriter, GribCatalog & Containers', x: 1008, y: 40, w: 552, h: 640, cols: 2, cardW: 248, cardH: 84 },
       { id: 'z4', code: 'Z4', titleZh: 'Polytope、Nearest、CF-1.8 CRS 与 Arrow', titleEn: 'Polytope, Nearest, CF-1.8 CRS & Arrow', x: 1008, y: 740, w: 552, h: 352, cols: 2, cardW: 248, cardH: 84 },
       { id: 'z5', code: 'Z5', titleZh: 'Python API、FieldList 与 xarray 后端', titleEn: 'Python API, FieldList & xarray Backend', x: 1620, y: 40, w: 552, h: 352, cols: 2, cardW: 248, cardH: 84 },
-      { id: 'z6', code: 'Z6', titleZh: '17 条零子进程纯 Rust CLI 命令', titleEn: '17 Pure-Rust CLI Subcommands', x: 1620, y: 452, w: 552, h: 448, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z6', code: 'Z6', titleZh: '18 条零子进程纯 Rust CLI 命令', titleEn: '18 Pure-Rust CLI Subcommands', x: 1620, y: 452, w: 552, h: 448, cols: 2, cardW: 248, cardH: 84 },
       { id: 'z7', code: 'Z7', titleZh: '比特级对拍验真与严格校验', titleEn: 'Bit-Exact Parity & Strict Validation', x: 40, y: 644, w: 296, h: 256, cols: 1, cardW: 256, cardH: 84 }
     ];
 
@@ -1962,16 +1962,16 @@
         status: 'implemented', origin: 'rust_crates',
         titleZh: 'gribx-py PyO3 扩展 Crate (_gribx_rs)',
         titleEn: 'gribx-py PyO3 Extension Crate (_gribx_rs)',
-        shortTag: 'rust/gribx-py · <3 MiB Wheel · GIL-Free FFI',
-        whatZh: '通过 PyO3 与 rust-numpy 暴露 `_gribx_rs` 原生扩展，在重型扫描、解码、写入、目录与规划热路径释放 Python GIL，打包为不足 3 MiB 的自包含跨平台 Wheel。',
-        whatEn: 'PyO3 extension (_gribx_rs) releasing the Python GIL across decode, writer, catalog, planner, and Arrow C Data Interface hot paths in a <3 MiB wheel.',
+        shortTag: 'rust/gribx-py · <=3.5 MiB Wheel · GIL-Free FFI',
+        whatZh: '通过 PyO3 与 rust-numpy 暴露 `_gribx_rs` 原生扩展，在重型扫描、解码、写入、目录与规划热路径释放 Python GIL，打包为 <=3.5 MiB 的自包含跨平台 Wheel。',
+        whatEn: 'PyO3 extension (_gribx_rs) releasing the Python GIL across decode, writer, catalog, planner, and Arrow C Data Interface/Stream hot paths in a <=3.5 MiB wheel.',
         mathZh: '统一经由 `ffi.rs` 受控释放 GIL 并分配目标 NumPy 数组，杜绝分散的裸 `detach` 导致线程预算失控。',
         mathEn: 'Routes GIL release through scoped/serial helpers in ffi.rs paired with [profile.dist] fat LTO and opt-level="s" on glue crates.',
         upstream: 'Workspace crate #4 (rust/gribx-py)',
-        rust: 'rust/gribx-py/src/{lib,ffi,arrow_ffi,catalog,planner,writer}.rs',
-        api: 'gribx._gribx_rs (GribIndex, _RustGribWriter, GribArrowArray)',
+        rust: 'rust/gribx-py/src/{lib,ffi,arrow_ffi,dlpack,catalog,planner,writer}.rs',
+        api: 'gribx._gribx_rs (GribIndex, _RustGribWriter, GribArrowArray, GribArrowStream, GribDlpackBuffer)',
         code: 'import gribx\nprint(gribx.__version__)',
-        keywords: 'gribx-py crate PyO3 _gribx_rs GIL ffi arrow_ffi wheel <3 MiB'
+        keywords: 'gribx-py crate PyO3 _gribx_rs GIL ffi arrow_ffi dlpack wheel <=3.5 MiB'
       },
       {
         id: 'feat_resource_planner', zone: 'z0', r: 4, c: 0, span: 1,
@@ -2323,12 +2323,12 @@
         titleZh: 'GribJump & JumpPlan 局部区域跳转解码',
         titleEn: 'GribJump & JumpPlan Partial-Range Slicing',
         shortTag: 'decode/jump.rs · jump_info.rs · Byte-Range Decode',
-        whatZh: '跳过全球报文其余部分，仅读取并解码经纬度切片、多边形或离散点所需的精确物理字节范围（`JumpPlan`），支持 `5.0` Simple、`5.2`/`5.3` Complex、`5.4` IEEE 与带 RSI 索引的 `5.42` CCSDS。',
-        whatEn: 'Decodes only the physical byte ranges intersecting a lat/lon slice, polygon, or point query via JumpPlan across Simple, Complex/SPD, IEEE, and RSI-indexed CCSDS.',
-        mathZh: '由 `logical_to_physical_ranges` 经由 `BitmapJumpIndex`、`ComplexGroupIndex` 与 `CcsdsRsiIndex` 精确映射为最小化字节跨度。',
-        mathEn: 'Maps logical grid indices through BitmapJumpIndex, ComplexGroupIndex, and CcsdsRsiIndex into coalesced physical byte ranges.',
-        upstream: 'rust/gribx-core/src/decode/{jump,jump_info}.rs',
-        rust: 'rust/gribx-core/src/decode/{jump,jump_info}.rs',
+        whatZh: '跳过全球报文其余部分，仅读取并解码经纬度切片、多边形或离散点所需的精确物理字节范围（`JumpPlan`），支持 `5.0` Simple、`5.2`/`5.3` Complex、`5.4` IEEE、GRIB1/GRIB2 二阶打包、多块 `5.40` JPEG2000 与带 RSI 索引的 `5.42` CCSDS。',
+        whatEn: 'Decodes only the physical byte ranges intersecting a lat/lon slice, polygon, or point query via JumpPlan across Simple, Complex/SPD, IEEE, GRIB1/GRIB2 second-order, multi-tile 5.40 JPEG2000, and RSI-indexed CCSDS.',
+        mathZh: '由 `logical_to_physical_ranges` 经由 `BitmapJumpIndex`、`ComplexGroupIndex`、`SecondOrderGroupIndex`、`J2kJumpIndex` 与 `CcsdsRsiIndex` 精确映射为最小化字节跨度。',
+        mathEn: 'Maps logical grid indices through BitmapJumpIndex, ComplexGroupIndex, SecondOrderGroupIndex, J2kJumpIndex, and CcsdsRsiIndex into coalesced physical byte ranges.',
+        upstream: 'rust/gribx-core/src/decode/{jump,jump_info,second_order}.rs · j2k/jump.rs',
+        rust: 'rust/gribx-core/src/{decode/jump,decode/jump_info,decode/second_order,j2k/jump}.rs',
         api: 'build_jump_plan, jump_decode_from_source, JumpInfo, JumpStats',
         code: '# Automatically engaged by xarray .isel() / open_remote_with_stats()\nsub = ds["t"].isel(latitude=slice(10, 30), longitude=slice(20, 50)).load()',
         keywords: 'GribJump JumpPlan JumpInfo JumpStats partial decode range slicing'
@@ -2339,8 +2339,8 @@
         titleZh: 'ByteRangeSource 与云端选择性拉取',
         titleEn: 'ByteRangeSource & Selective Cloud Downloads',
         shortTag: 'range_source.rs · remote_index.rs · open_remote_with_stats',
-        whatZh: '基于 `ByteRangeSource` 合并小范围 HTTP Range 请求（`coalesce_byte_ranges`），配合 `.index`/`.idx` 或无索引固定步长/前缀探测（`probe_remote_index`），实现零全文件下载的子集切片与原始字节截取。',
-        whatEn: 'Coalesces remote HTTP Range requests via ByteRangeSource, pairing .index/.idx parsing or sidecar-free stride/prefix probing for selective slicing and zero-decode downloads.',
+        whatZh: '基于 `ByteRangeSource`（含 `HttpRangeSource`/`ObstoreRangeSource`/`FsspecRangeSource` 与纯标准库 AWS SigV4 签名）合并 HTTP Range 请求，支持云端 ZIP 中央目录探查（`probe_remote_zip`）与零全文件下载子集切片。',
+        whatEn: 'Coalesces remote HTTP Range requests via ByteRangeSource (HttpRangeSource, ObstoreRangeSource, FsspecRangeSource, pure-stdlib sign_aws_sigv4), supporting cloud ZIP probing (probe_remote_zip), .index/.idx parsing, and zero-decode downloads.',
         mathZh: '统计请求次数与字节放大比（`JumpStats`），支持同步与 `async` 接口（`open_remote_async_with_stats` / `download_remote_grib_async`）。',
         mathEn: 'Coalesces ranges via try_coalesce_byte_ranges and reports request/byte telemetry through JumpStats.',
         upstream: 'rust/gribx-core/src/{range_source,remote_index}.rs · src/gribx/remote.py',
@@ -2480,16 +2480,16 @@
       {
         id: 'cand_virtual_zarr', zone: 'z3', r: 4, c: 1, span: 1,
         status: 'implemented', origin: 'codecs_io',
-        titleZh: 'Zarr v3 ManifestStore 与 Icechunk 提交',
-        titleEn: 'Zarr v3 ManifestStore & Icechunk Commit',
-        shortTag: 'to_zarr_manifest_store · commit_to_icechunk · Zero-Copy',
-        whatZh: '在 `to_virtual_references` 基础上直接构建轻量只读 Zarr v3 `ManifestStore`（兼容 Zarr/xarray 原生打开）并提供事务性 `commit_to_icechunk` 虚拟提交接口，直连云原生湖仓。',
-        whatEn: 'Emits Zarr v3 ManifestStores (to_zarr_manifest_store) and transactional Icechunk virtual commits (commit_to_icechunk) directly from gribx reference scans.',
-        mathZh: '复用 `build_virtual_references_json` 与字节偏移切片描述符，零拷贝直读原始 GRIB2 归档。',
-        mathEn: 'Projects VirtualChunkRef descriptors and byte-range metadata into Zarr v3 / Icechunk virtual stores.',
-        upstream: 'src/gribx/remote.py',
-        rust: 'src/gribx/remote.py',
-        api: 'to_zarr_manifest_store(...), commit_to_icechunk(...)',
+        titleZh: 'Zarr v3 编解码插件、ManifestStore 与 Icechunk',
+        titleEn: 'Zarr v3 Codecs, ManifestStore & Icechunk',
+        shortTag: 'Grib1Codec / Grib2Codec · to_zarr_manifest_store · Icechunk',
+        whatZh: '注册 Zarr v3 `BytesBytesCodec` 入口（`Grib1Codec` `"gribx.grib1"`、`Grib2Codec` `"gribx.grib2"`），支持从字节扫描或 `GribCatalog` 零文件 I/O 生成只读 `GribManifestStore` 及 `commit_to_icechunk` 事务提交。',
+        whatEn: 'Registers Zarr v3 BytesBytesCodec entry points (Grib1Codec "gribx.grib1", Grib2Codec "gribx.grib2"), emits zero-I/O GribManifestStores from scans or GribCatalog, and runs transactional commit_to_icechunk.',
+        mathZh: '复用 `build_virtual_references_json`、SQLite 目录元数据与字节偏移切片描述符，零拷贝直读原始 GRIB1/GRIB2 归档。',
+        mathEn: 'Projects VirtualChunkRef descriptors and SQLite catalog rows into Zarr v3 / Icechunk virtual stores with zero GRIB payload copies.',
+        upstream: 'src/gribx/{zarr_codec,remote,catalog}.py',
+        rust: 'src/gribx/{zarr_codec,remote,catalog}.py',
+        api: 'Grib1Codec, Grib2Codec, to_zarr_manifest_store(...), commit_to_icechunk(...)',
         code: 'store = gribx.to_zarr_manifest_store("runs/day1.grib2")\nsnap = gribx.commit_to_icechunk("runs/day1.grib2", repo="icechunk_repo")',
         keywords: 'Zarr v3 ManifestStore Icechunk virtualizarr to_zarr_manifest_store commit_to_icechunk'
       },
@@ -2565,13 +2565,13 @@
         titleZh: '零拷贝 Arrow C Data Interface',
         titleEn: 'Zero-Copy Arrow C Data Interface',
         shortTag: 'arrow_ffi.rs · __arrow_c_array__ · GribArrowArray',
-        whatZh: '直接将解码后的 GRIB 格点导出为符合 Apache Arrow C Data Interface 规范（`__arrow_c_array__`）的只读 `GribArrowArray` 胶囊，零拷贝移交 PyArrow、Polars 或 DuckDB。',
-        whatEn: 'Exports decoded GRIB values directly via the Apache Arrow C Data Interface (GribArrowArray.__arrow_c_array__) for zero-copy ingestion by PyArrow, Polars, or DuckDB.',
-        mathZh: '由 Rust 分配器持有对齐内存与空值位图，并通过标准 `FFI_ArrowSchema` / `FFI_ArrowArray` 释放回调保证生命周期安全。',
-        mathEn: 'Exposes Rust-owned aligned buffers and validity bitmaps through standard FFI_ArrowSchema / FFI_ArrowArray capsules.',
+        whatZh: '直接将解码后的 GRIB 格点导出为符合 Apache Arrow C Data Interface（`__arrow_c_array__`）与 Arrow C Stream（`__arrow_c_stream__`）的只读 `GribArrowArray` / `GribArrowStream` 胶囊，零拷贝移交 PyArrow、Polars 或 DuckDB。',
+        whatEn: 'Exports decoded GRIB fields and point queries via Apache Arrow C Data Interface (GribArrowArray.__arrow_c_array__) and Arrow C Stream (GribArrowStream.__arrow_c_stream__) with zero arrow-rs dependency.',
+        mathZh: '由 Rust 分配器持有对齐内存与空值位图，并通过标准 `FFI_ArrowSchema` / `FFI_ArrowArray` / `FFI_ArrowArrayStream` 释放回调保证生命周期安全。',
+        mathEn: 'Exposes Rust-owned aligned buffers and validity bitmaps through standard FFI_ArrowSchema / FFI_ArrowArray / FFI_ArrowArrayStream capsules.',
         upstream: 'rust/gribx-py/src/arrow_ffi.rs · src/gribx/compact.py',
         rust: 'rust/gribx-py/src/arrow_ffi.rs',
-        api: 'decode_arrow(source, index), GribArrowArray.__arrow_c_array__',
+        api: 'decode_arrow, decode_arrow_stream, extract_points_arrow_stream, GribArrowArray, GribArrowStream',
         code: 'arr = gribx.decode_arrow("forecast_levels.grib", 0)\nschema_cap, array_cap = arr.__arrow_c_array__()',
         keywords: 'Arrow FFI GribArrowArray __arrow_c_array__ decode_arrow zero-copy'
       },
@@ -2597,8 +2597,8 @@
         titleZh: 'DLPack v1.0 零拷贝 AI 张量直出',
         titleEn: 'Zero-Copy DLPack v1.0 Tensor Export',
         shortTag: 'DLManagedTensorVersioned · PyTorch / JAX Weather AI',
-        whatZh: '直接将 Rust 解码张量封装为标准 DLPack v1.0（`DLManagedTensorVersioned`）PyCapsule，使气象场零拷贝进入 PyTorch / JAX 天气大模型推理与训练管道，无中间 NumPy 内存复制。',
-        whatEn: 'Exports decoded fields as standard DLPack v1.0 (DLManagedTensorVersioned) capsules for zero-copy ingestion into PyTorch and JAX weather AI workflows.',
+        whatZh: '直接将 Rust 解码张量封装为标准 DLPack v1.0（`DLManagedTensorVersioned`）PyCapsule，原生支持 `float32`、`float64`、`float16` 与 `bfloat16`（`kDLBfloat=4`），零拷贝进入 PyTorch / JAX 天气大模型管线。',
+        whatEn: 'Exports decoded fields as standard DLPack v1.0 (DLManagedTensorVersioned) capsules across float32, float64, float16, and bfloat16 (kDLBfloat=4) for zero-copy ingestion into PyTorch and JAX.',
         mathZh: '纯 Rust `dlpack.rs` 精密管理释放回调与原子活体缓冲计数（`dlpack_live_buffer_count()`），确保跨 FFI 生命周期安全。',
         mathEn: 'Manages Rust heap buffer ownership and deterministic deleter callbacks via DLManagedTensorVersioned capsules.',
         upstream: 'rust/gribx-py/src/dlpack.rs · src/gribx/compact.py',
@@ -2706,7 +2706,7 @@
         keywords: 'filter_by_keys grib_keys cfgrib info_grib compatibility'
       },
 
-      // ===================== Z6: 17 Pure-Rust CLI Subcommands =====================
+      // ===================== Z6: 18 Pure-Rust CLI Subcommands =====================
       {
         id: 'cli_inspect', zone: 'z6', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'python_cli',
@@ -2717,7 +2717,7 @@
         whatEn: 'Four inspection CLI subcommands replacing grib_ls/grib_dump/grib_count with zero C tools: info, ls, dump, and count.',
         mathZh: '支持 `-w` MARS 过滤与 `--json` 结构化输出，免去加载 NumPy/xarray 启动耗时。',
         mathEn: 'Supports -w MARS predicates and JSON output without importing heavy Python scientific libraries.',
-        upstream: '17-command CLI (group 1/6) · src/gribx/cli.py',
+        upstream: '18-command CLI (group 1/6) · src/gribx/cli.py',
         rust: 'src/gribx/cli.py · rust/gribx-core/src/filter.rs',
         api: 'gribx info | ls | dump | count',
         code: 'gribx info forecast.grib.zst\ngribx ls forecast.grib2 -w "levtype=pl,levelist=500/850,param=t"',
@@ -2733,7 +2733,7 @@
         whatEn: 'Three data & spatial CLI commands: get-data (lat, lon, val), stats (--json per-message summary), and nearest (--lat/--lon/-k/--lsm).',
         mathZh: '`nearest` 内部直连 Rust `JumpPlan` 与 Haversine 检索，秒级返回大归档单点数值。',
         mathEn: 'nearest uses JumpPlan partial decoding so global files do not require full-grid decompression.',
-        upstream: '17-command CLI (group 2/6) · src/gribx/cli.py',
+        upstream: '18-command CLI (group 2/6) · src/gribx/cli.py',
         rust: 'src/gribx/cli.py · rust/gribx-core/src/nearest.rs',
         api: 'gribx get-data | stats | nearest',
         code: 'gribx nearest forecast.grib2 --lat 39.9 --lon 116.4 -k 4 --lsm lsm.grib\ngribx stats forecast.grib2 --json',
@@ -2749,7 +2749,7 @@
         whatEn: 'Four manipulation commands replacing grib_copy/grib_filter/grib_set: copy, filter, set (-s key=val), and parallel repack (--packing / --progress).',
         mathZh: '全部由 `gribx-core` Rust 线程池原生驱动，兼顾多进程进度显示与原子写盘保护。',
         mathEn: 'Backed by gribx-core parallel engines with optional gzip/zstd compression and progress reporting.',
-        upstream: '17-command CLI (group 3/6) · src/gribx/cli.py',
+        upstream: '18-command CLI (group 3/6) · src/gribx/cli.py',
         rust: 'src/gribx/cli.py · rust/gribx-core/src/filter.rs',
         api: 'gribx copy | filter | set | repack',
         code: 'gribx set forecast.grib2 -o patched.grib2 -s centre=ecmf -w "level=500"\ngribx repack forecast.grib2 compact.grib2.zst --packing grid_ccsds --bits-per-value 16 --progress',
@@ -2758,18 +2758,18 @@
       {
         id: 'cli_verify', zone: 'z6', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'python_cli',
-        titleZh: '校验、对比与转 NetCDF CLI (validate/compare/to-netcdf)',
-        titleEn: 'Verify & Export CLI (validate / compare / to-netcdf)',
-        shortTag: '3 Commands · --strict · --atol · NetCDF Export',
-        whatZh: '`validate` 检查报文结构与严格 Section 7 解码、`compare` 逐报文比对两份 GRIB 文件头键与数值误差（`--atol`）、`to-netcdf` 将 GRIB1/GRIB2 转换为 NetCDF 归档。',
-        whatEn: 'Three verification and export commands: validate (--strict), compare (--atol header & value diff), and to-netcdf conversion.',
-        mathZh: '`compare` 支持跨编码格式（如 Simple vs CCSDS）数值容差统计与全局 `max_abs` 报告。',
-        mathEn: 'compare reports both header diffs and per-message / global max_abs differences across codecs.',
-        upstream: '17-command CLI (group 4/6) · src/gribx/cli.py',
+        titleZh: '校验、对比与 NetCDF 双向 CLI (validate/compare/to-netcdf/from-netcdf)',
+        titleEn: 'Verify & NetCDF CLI (validate / compare / to-netcdf / from-netcdf)',
+        shortTag: '4 Commands · --strict · --atol · NetCDF R/W',
+        whatZh: '`validate` 检查报文结构与严格 Section 7 解码、`compare` 逐报文比对两份 GRIB 文件头键与数值误差（`--atol`）、`to-netcdf` 与 `from-netcdf` 实现 GRIB1/GRIB2 与 NetCDF（Dataset/DataTree）双向转换。',
+        whatEn: 'Four verification and NetCDF commands: validate (--strict), compare (--atol header & value diff), to-netcdf export, and from-netcdf (Dataset/DataTree) encoding.',
+        mathZh: '`compare` 支持跨编码格式数值容差统计，`from-netcdf` 支持变量筛选、压缩输出与进度报告。',
+        mathEn: 'compare reports header and max_abs diffs across codecs; from-netcdf supports -v filtering, compression, and progress flags.',
+        upstream: '18-command CLI (group 4/6) · src/gribx/cli.py',
         rust: 'src/gribx/cli.py · rust/gribx-core/src/{validate,filter}.rs',
-        api: 'gribx validate | compare | to-netcdf',
-        code: 'gribx validate forecast.grib2 --strict\ngribx compare forecast.grib2 compact.grib2.zst --atol 1e-4',
-        keywords: 'CLI validate compare to-netcdf strict atol'
+        api: 'gribx validate | compare | to-netcdf | from-netcdf',
+        code: 'gribx validate forecast.grib2 --strict\ngribx from-netcdf forecast.nc -o roundtrip.grib2 --packing ccsds',
+        keywords: 'CLI validate compare to-netcdf from-netcdf strict atol'
       },
       {
         id: 'cli_catalog', zone: 'z6', r: 2, c: 0, span: 1,
@@ -2781,7 +2781,7 @@
         whatEn: 'CLI interface to GribCatalog with build, update, ls, and indexed SQL predicate query sub-actions.',
         mathZh: '直接复用 Rust 目录并行扫描器，无需写 Python 脚本即可索引数千个 GRIB 文件及压缩包。',
         mathEn: 'Runs Rust Rayon file/archive scanners straight from the terminal into standalone SQLite catalogs.',
-        upstream: '17-command CLI (group 5/6) · src/gribx/cli.py',
+        upstream: '18-command CLI (group 5/6) · src/gribx/cli.py',
         rust: 'src/gribx/cli.py · rust/gribx-core/src/catalog.rs',
         api: 'gribx catalog {build,update,ls,query}',
         code: 'gribx catalog build runs/ -d catalog.sqlite\ngribx catalog query catalog.sqlite -w "shortName=t,level=500"',
@@ -2806,18 +2806,18 @@
       {
         id: 'cli_zero_subproc', zone: 'z6', r: 3, c: 0, span: 1,
         status: 'implemented', origin: 'python_cli',
-        titleZh: '零子进程 <3 MiB Wheel 原生入口',
-        titleEn: 'Zero-Subprocess <3 MiB Wheel Entrypoint',
+        titleZh: '零子进程 <=3.5 MiB Wheel 原生入口',
+        titleEn: 'Zero-Subprocess <=3.5 MiB Wheel Entrypoint',
         shortTag: 'pyproject.toml [project.scripts] · No C Binaries',
-        whatZh: '安装 `pip install gribx` 后即注册 `gribx` 控制台脚本，所有 17 个子命令均在进程内直接调度至 `_gribx_rs` 纯 Rust 内核，不派生任何 `eccodes` 或外部 C 工具子进程。',
-        whatEn: 'Registered via [project.scripts]; all 17 CLI commands execute directly in-process via _gribx_rs without spawning external C binaries.',
+        whatZh: '安装 `pip install gribx` 后即注册 `gribx` 控制台脚本，所有 18 个子命令均在进程内直接调度至 `_gribx_rs` 纯 Rust 内核，不派生任何 `eccodes` 或外部 C 工具子进程。',
+        whatEn: 'Registered via [project.scripts]; all 18 CLI commands execute directly in-process via _gribx_rs without spawning external C binaries.',
         mathZh: '遵循惰性导入约束，`cli.py` 顶层零 NumPy / xarray 导入，保证短命令毫秒级返回。',
         mathEn: 'Enforced by NO_NUMPY_TOP_MODULES guardrail so CLI commands stay lightweight and fast.',
         upstream: 'pyproject.toml · src/gribx/cli.py',
         rust: 'src/gribx/cli.py',
         api: 'gribx <subcommand> --help',
         code: 'gribx --help',
-        keywords: 'CLI entrypoint pyproject.toml zero-subprocess <3 MiB wheel'
+        keywords: 'CLI entrypoint pyproject.toml zero-subprocess <=3.5 MiB wheel'
       },
       {
         id: 'cand_cli_watch', zone: 'z6', r: 3, c: 1, span: 1,
@@ -2829,7 +2829,7 @@
         whatEn: 'CLI group 6/6: gribx doctor (dynamic StorageMedium, memory/NUMA & registry checks) and gribx probe-remote, backed by interactive TTY large-output guards.',
         mathZh: '直接复用 `planner.rs` 存储介质探针与 `remote_index.rs` 状态输出，支持 `--json` 与零 NumPy 冷启动。',
         mathEn: 'Wraps planner.rs storage medium telemetry and remote_index.rs probes with optional JSON output.',
-        upstream: '17-command CLI (group 6/6) · src/gribx/cli.py · rust/gribx-core/src/planner.rs',
+        upstream: '18-command CLI (group 6/6) · src/gribx/cli.py · rust/gribx-core/src/planner.rs',
         rust: 'src/gribx/cli.py · rust/gribx-core/src/planner.rs',
         api: 'gribx doctor [path] [--json] | gribx probe-remote <url>',
         code: 'gribx doctor . --json\ngribx probe-remote https://example.org/forecast.grib2',
@@ -2912,7 +2912,7 @@
       { from: 'py_lazy_init', to: 'py_hypercube', kind: 'core' },
       { from: 'feat_template_clone', to: 'py_cfgrib_compat', kind: 'core' },
 
-      // Z6 17-Command CLI
+      // Z6 18-Command CLI
       { from: 'py_lazy_init', to: 'cli_zero_subproc', kind: 'core' },
       { from: 'cli_zero_subproc', to: 'cli_inspect', kind: 'core' },
       { from: 'feat_nearest', to: 'cli_data_stats', kind: 'core' },
@@ -3245,8 +3245,8 @@
         + '  <div class="seal-metrics">'
         + '    <div class="seal-cell"><span class="seal-val seal-val--teal">max_abs=0</span><span class="seal-lbl">' + escapeHtml(t('seal.parity')) + '</span></div>'
         + '    <div class="seal-cell"><span class="seal-val seal-val--accent">38.3×</span><span class="seal-lbl">' + escapeHtml(t('seal.speedup')) + '</span></div>'
-        + '    <div class="seal-cell"><span class="seal-val seal-val--teal">17</span><span class="seal-lbl">' + escapeHtml(t('seal.cli')) + '</span></div>'
-        + '    <div class="seal-cell"><span class="seal-val">&lt;3 MiB</span><span class="seal-lbl">' + escapeHtml(t('seal.wheel')) + '</span></div>'
+        + '    <div class="seal-cell"><span class="seal-val seal-val--teal">18</span><span class="seal-lbl">' + escapeHtml(t('seal.cli')) + '</span></div>'
+        + '    <div class="seal-cell"><span class="seal-val">&lt;=3.5 MiB</span><span class="seal-lbl">' + escapeHtml(t('seal.wheel')) + '</span></div>'
         + '  </div>'
         + '</div>';
     }

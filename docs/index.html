@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>gribx — Pure-Rust GRIB1/GRIB2 Reader &amp; GRIB2 Writer</title>
   <meta name="description" content="Pure-Rust GRIB1 and GRIB2 reader and GRIB2 writer for NumPy and xarray. Zero C library installs, zero .idx files, bit-exact parity." />
-  <link rel="icon" type="image/svg+xml" href="assets/gribx-logo.svg?v=0.8.0" />
+  <link rel="icon" type="image/svg+xml" href="assets/gribx-logo.svg?v=0.8.1" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" /></noscript>
 
-  <link rel="stylesheet" href="styles.css?v=0.8.0" />
+  <link rel="stylesheet" href="styles.css?v=0.8.1" />
   <script>
     (function () {
       try {
@@ -30,7 +30,7 @@
     <div class="rail topbar-inner">
       <div class="topbar-left">
         <a href="#gribx" class="brand-cell" aria-label="gribx home">
-          <img src="assets/gribx-logo.svg?v=0.8.0" alt="GribX" width="26" height="26" />
+          <img src="assets/gribx-logo.svg?v=0.8.1" alt="GribX" width="26" height="26" />
         </a>
         <nav class="topbar-nav" aria-label="Primary navigation">
           <a href="#gribx" class="nav-link hud-label is-active" data-section="gribx" data-i18n="nav.gribx">GRIBX</a>
@@ -69,11 +69,11 @@
       <div class="rail">
         <div class="eyebrow-bar">
           <span class="eyebrow-bar__left hud-label" data-i18n="eye.gribx">01 / GRIBX</span>
-          <span class="eyebrow-bar__right hud-label" data-i18n="eye.gribxMeta">PURE RUST · GRIB1 &amp; GRIB2 · V0.8.0</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.gribxMeta">PURE RUST · GRIB1 &amp; GRIB2 · V0.8.1</span>
         </div>
 
         <div class="section-body section-body--hero">
-          <img class="hero-emblem" src="assets/gribx-logo.svg?v=0.8.0" alt="GribX emblem" width="128" height="128" />
+          <img class="hero-emblem" src="assets/gribx-logo.svg?v=0.8.1" alt="GribX emblem" width="128" height="128" />
 
           <div class="hero-tag">
             <span class="hero-tag__name">Grib<span class="hero-tag__accent">X</span></span>
@@ -102,10 +102,10 @@
               <span class="hud-label promo-stage__meta" data-i18n="hero.reelMeta">26.25 S · SOUND ON VIA CONTROLS</span>
             </div>
             <video class="promo-video" controls playsinline preload="none" poster="assets/gribx-promo-poster.jpg">
-              <source src="assets/gribx-promo.mp4?v=0.8.0" type="video/mp4" />
+              <source src="assets/gribx-promo.mp4?v=0.8.1" type="video/mp4" />
             </video>
             <figcaption class="promo-stage__cap" data-i18n="hero.reelCap">
-              Zero C libraries (embedded ecCodes 2.51.0), dynamic StorageMedium &amp; OS/cgroup/HPC planner, streaming GribWriter (wave spectra, quantize_bits &amp; EncodePool), SQLite GribCatalog + STAC v1.0, Zarr v3 ManifestStore &amp; Icechunk, DLPack v1.0 &amp; open_datatree, CF-1.8 CRS injection, and 38.3× faster decoding.
+              Zero C libraries (embedded ecCodes 2.51.0), dynamic StorageMedium &amp; OS/cgroup/HPC planner, streaming GribWriter (DataTree, wave spectra, quantize_bits &amp; EncodePool), SQLite GribCatalog + STAC v1.0, Zarr v3 Grib1Codec/Grib2Codec &amp; Icechunk, DLPack v1.0 (f32/f64/f16/bf16) &amp; Arrow C Stream, CF-1.8 CRS injection, and 38.3× faster decoding.
             </figcaption>
           </figure>
         </div>
@@ -134,7 +134,7 @@
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">01</span>
               <h3 class="cell-title" data-i18n="hl.c1Title">Zero C Dependencies</h3>
-              <p class="cell-desc" data-i18n="hl.c1Desc">Ships an embedded ecCodes 2.51.0 WMO &amp; MARS registry (MT 37/38, PDT 4.208–4.212, GDT 3.140 flags) inside a self-contained (&lt;3 MiB) wheel requiring only numpy and xarray.</p>
+              <p class="cell-desc" data-i18n="hl.c1Desc">Ships an embedded ecCodes 2.51.0 WMO &amp; MARS registry (MT 37/38, PDT 4.208–4.212, GDT 3.140 flags) inside a self-contained (&lt;=3.5 MiB) wheel requiring only numpy and xarray.</p>
             </article>
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">02</span>
@@ -149,17 +149,17 @@
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">04</span>
               <h3 class="cell-title" data-i18n="hl.c4Title">Planner, Catalog &amp; Lakehouse</h3>
-              <p class="cell-desc" data-i18n="hl.c4Desc">Probes OS/cgroup/HPC &amp; StorageMedium limits (probe_system_memory, probe_storage_medium), plans u128 budgets (resource_budget + FullPos, chunks=&quot;plan&quot;, HostLease), exports Zarr v3 ManifestStore, Icechunk commits &amp; STAC v1.0 GribCatalog.</p>
+              <p class="cell-desc" data-i18n="hl.c4Desc">Probes OS/cgroup/HPC &amp; StorageMedium limits (probe_system_memory, probe_storage_medium), plans u128 budgets (resource_budget + FullPos, chunks=&quot;plan&quot;, HostLease), exports Zarr v3 Grib1Codec/Grib2Codec, zero-I/O ManifestStore, Icechunk commits &amp; STAC v1.0 GribCatalog, and reads cloud ZIPs via SigV4/obstore/fsspec.</p>
             </article>
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">05</span>
               <h3 class="cell-title" data-i18n="hl.c5Title">Streaming GribWriter &amp; GRIB1/2</h3>
-              <p class="cell-desc" data-i18n="hl.c5Desc">Stream atomic/append writes with GribWriter &amp; parallel EncodePool (num_threads, wavefront_bytes), multi-message template cloning, mantissa quantize_bits, wave spectra PDTs 4.99–4.104 &amp; Section 3.1000–3.1200 across GRIB1 and GRIB2 codecs.</p>
+              <p class="cell-desc" data-i18n="hl.c5Desc">Stream atomic/append writes with GribWriter (Dataset/DataTree) &amp; parallel EncodePool, template-free GridSpec builders, multi-message template cloning, mantissa quantize_bits, wave spectra PDTs 4.99–4.104 &amp; Section 3.1000–3.1200 across GRIB1 and GRIB2.</p>
             </article>
             <article class="hairline-cell" data-reveal>
               <span class="cell-num hud-label">06</span>
               <h3 class="cell-title" data-i18n="hl.c6Title">DataTree, DLPack, Polytope &amp; CLI</h3>
-              <p class="cell-desc" data-i18n="hl.c6Desc">open_datatree, values_dtype=&quot;auto&quot;, disambiguate_unknown, CF-1.8 CRS + WKT2, zero-copy DLPack v1.0 (decode_dlpack) &amp; Arrow FFI, Polytope, JumpPlan nearest_points (+ LSM), check_grib/MARS, TTY guards, and 17 CLI subcommands (incl. doctor &amp; probe-remote).</p>
+              <p class="cell-desc" data-i18n="hl.c6Desc">open_datatree, values_dtype=&quot;auto&quot;, disambiguate_unknown, unstructured clat/clon coords, CF-1.8 CRS + WKT2, zero-copy DLPack v1.0 (f32/f64/f16/bf16) &amp; Arrow C Stream, GribJump (incl. 2nd-order &amp; J2K), check_grib/MARS, TTY guards, and 18 CLI subcommands (incl. from-netcdf, doctor &amp; probe-remote).</p>
             </article>
           </div>
         </div>
@@ -324,7 +324,7 @@
                 </div>
                 <div class="spec-row">
                   <span class="spec-row__key">Lakehouse, DLPack &amp; CF</span>
-                  <span class="spec-row__val">Transparent .zip/.tar/.grib.gz/.grib.zst; SQLite GribCatalog + STAC v1.0; Zarr v3 ManifestStore &amp; Icechunk; DLPack v1.0 &amp; Arrow; cf_grid_mapping + WKT2</span>
+                  <span class="spec-row__val">Transparent .zip/.tar/.grib.gz/.grib.zst; SQLite GribCatalog + STAC v1.0 + zero-I/O manifest; Zarr v3 Grib1Codec/Grib2Codec, ManifestStore &amp; Icechunk; cloud ByteRangeSource + SigV4/ZIP; DLPack v1.0 (f32/f64/f16/bf16) &amp; Arrow C Data/Stream; cf_grid_mapping + WKT2</span>
                 </div>
               </div>
             </div>
@@ -363,7 +363,7 @@
           <div class="atlas-banner" data-reveal>
             <div>
               <span class="hud-label" data-i18n="atlas.eyebrow">INTERACTIVE ARCHITECTURE &amp; FEATURE ATLAS</span>
-              <h3 class="cell-title" style="margin: 6px 0 4px;" data-i18n="atlas.title">Explore all 4 Rust crates, WMO templates, GribJump, GribWriter &amp; 17 CLI commands</h3>
+              <h3 class="cell-title" style="margin: 6px 0 4px;" data-i18n="atlas.title">Explore all 4 Rust crates, WMO templates, GribJump, GribWriter &amp; 18 CLI commands</h3>
               <p class="cell-desc" data-i18n="atlas.desc">Inspect crate dependencies, GRIB1/GRIB2 codecs, GribCatalog, resource planner budgets, and Polytope/Arrow bridges on a zoomable blueprint canvas.</p>
             </div>
             <div style="display: flex; flex-wrap: wrap; gap: 10px; flex-shrink: 0;">
@@ -400,7 +400,7 @@
                 <button type="button" id="copy-install-btn" class="invert-block hud-label" data-i18n="btn.copy">COPY</button>
               </div>
               <p class="cell-desc" data-i18n="get.extraDesc">
-                Self-contained Rust wheel (&lt;3 MiB) with embedded ecCodes 2.51.0 WMO &amp; MARS tables — zero C libraries or external binaries required.
+                Self-contained Rust wheel (&lt;=3.5 MiB) with embedded ecCodes 2.51.0 WMO &amp; MARS tables — zero C libraries or external binaries required.
               </p>
             </div>
 
@@ -465,6 +465,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=0.8.0"></script>
+  <script src="app.js?v=0.8.1"></script>
 </body>
 </html>
