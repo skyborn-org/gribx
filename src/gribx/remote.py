@@ -5607,9 +5607,6 @@ def _build_manifest_from_local_files(
     prefer_local: bool,
     definitions_path: list[str] | None,
 ) -> GribManifestStore:
-    from . import hypercube
-
-    rust_dt, v2_dt, v3_dt = _normalize_manifest_dtype(dtype)
     matcher = _compile_entry_matcher(filter_by_keys) if filter_by_keys else None
 
     records: list[dict[str, Any]] = []
@@ -5667,6 +5664,35 @@ def _build_manifest_from_local_files(
                 }
             )
 
+    return _assemble_manifest_from_records(
+        records,
+        dtype=dtype,
+        zarr_format=zarr_format,
+        duplicate_chunks=duplicate_chunks,
+        strict_missing=strict_missing,
+        decode_chunks=decode_chunks,
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
+    )
+
+
+
+
+def _assemble_manifest_from_records(
+    records: list[dict[str, Any]],
+    *,
+    dtype: str,
+    zarr_format: int,
+    duplicate_chunks: Literal["error", "first", "last"],
+    strict_missing: bool,
+    decode_chunks: bool,
+    prefer_local: bool,
+    definitions_path: list[str] | None,
+) -> GribManifestStore:
+    """Assemble a ``GribManifestStore`` from pre-resolved message records without file I/O."""
+    from . import hypercube
+
+    rust_dt, v2_dt, v3_dt = _normalize_manifest_dtype(dtype)
     if not records:
         raise ValueError("no matching GRIB messages found for virtual manifest")
 
@@ -5676,24 +5702,27 @@ def _build_manifest_from_local_files(
     for rec in records:
         meta = rec["meta"]
         vname = _var_name_from_meta(meta)
-        gcoords = rec["grid_coords"]
-        kind = str(gcoords.get("kind") or "")
-        if kind == "regular_1d":
-            j_consec = int(meta.get("jPointsAreConsecutive", 0))
-            ny = int(meta.get("Nj", len(gcoords["latitudes"])))
-            nx = int(meta.get("Ni", len(gcoords["longitudes"])))
-            geo_dims: tuple[str, ...] = ("longitude", "latitude") if j_consec else ("latitude", "longitude")
-            geo_shape: tuple[int, ...] = (nx, ny) if j_consec else (ny, nx)
-        elif kind == "regular_2d":
-            j_consec = int(meta.get("jPointsAreConsecutive", 0))
-            ny = int(meta.get("Nj", gcoords["latitudes"].shape[1 if j_consec else 0]))
-            nx = int(meta.get("Nx", meta.get("Ni", gcoords["latitudes"].shape[0 if j_consec else 1])))
-            geo_dims = ("x", "y") if j_consec else ("y", "x")
-            geo_shape = (nx, ny) if j_consec else (ny, nx)
-        else:
-            n_pts = int(meta.get("numberOfPoints", 0))
-            geo_dims = ("values",)
-            geo_shape = (n_pts,)
+        geo_dims = rec.get("geo_dims")
+        geo_shape = rec.get("geo_shape")
+        if geo_dims is None or geo_shape is None:
+            gcoords = rec.get("grid_coords") or {}
+            kind = str(gcoords.get("kind") or "")
+            if kind == "regular_1d":
+                j_consec = int(meta.get("jPointsAreConsecutive", 0))
+                ny = int(meta.get("Nj", len(gcoords["latitudes"])))
+                nx = int(meta.get("Ni", len(gcoords["longitudes"])))
+                geo_dims = ("longitude", "latitude") if j_consec else ("latitude", "longitude")
+                geo_shape = (nx, ny) if j_consec else (ny, nx)
+            elif kind == "regular_2d":
+                j_consec = int(meta.get("jPointsAreConsecutive", 0))
+                ny = int(meta.get("Nj", gcoords["latitudes"].shape[1 if j_consec else 0]))
+                nx = int(meta.get("Nx", meta.get("Ni", gcoords["latitudes"].shape[0 if j_consec else 1])))
+                geo_dims = ("x", "y") if j_consec else ("y", "x")
+                geo_shape = (nx, ny) if j_consec else (ny, nx)
+            else:
+                n_pts = int(meta.get("numberOfPoints", 0))
+                geo_dims = ("values",)
+                geo_shape = (n_pts,)
 
         sig = (str(meta.get("md5GridSection") or ""), geo_shape, geo_dims)
         if shared_grid_sig is not None and shared_grid_sig != sig:
@@ -5789,7 +5818,7 @@ def _build_manifest_from_local_files(
         inline_chunks[_chunk_v3_key(cname, zero_coords)] = raw_bytes
 
     first_rec = records[0]
-    first_gcoords = first_rec["grid_coords"]
+    first_gcoords = first_rec.get("grid_coords") or {}
     geo_dims0 = first_rec["geo_dims"]
     if str(first_gcoords.get("kind")) == "regular_1d":
         _add_inline_coord(
@@ -6030,7 +6059,10 @@ def _build_manifest_from_local_files(
                 "apply_alternative_row_scan": alt_scan,
             }
             ji_obj = rec_opt.get("jump_info")
-            if ji_obj is not None:
+            if isinstance(ji_obj, str):
+                ref_dict["jump_info"] = json.loads(ji_obj)
+                jump_map[f"{vname}/{dot_key}"] = ji_obj
+            elif ji_obj is not None:
                 ref_dict["jump_info"] = json.loads(ji_obj.to_json())
                 jump_map[f"{vname}/{dot_key}"] = ji_obj
             var_manifest[dot_key] = ref_dict
@@ -6086,16 +6118,19 @@ def _build_manifest_from_local_files(
         attrs["gribx:codec"] = codec_id
         attrs["gribx:packing_type"] = packing_type
 
+        sub_indices = {int(c["sub_index"]) for c in codec_desc["chunks"].values()}
+        codec_cfg: dict[str, Any] = {
+            "packing_type": packing_type,
+            "bits_per_value": bits_per_value,
+            "apply_alternative_row_scan": alt_scan,
+        }
+        if len(sub_indices) == 1:
+            only_sub = next(iter(sub_indices))
+            if only_sub != 0:
+                codec_cfg["sub_index"] = only_sub
         v3_codecs: list[dict[str, Any]] = [
-            {
-                "name": codec_id,
-                "configuration": {
-                    "packing_type": packing_type,
-                    "bits_per_value": bits_per_value,
-                    "apply_alternative_row_scan": alt_scan,
-                },
-            },
             {"name": "bytes", "configuration": {"endian": "little"}},
+            {"name": codec_id, "configuration": codec_cfg},
         ]
         arrays_v3[vname] = _make_zarr_v3_array_meta(
             shape=full_shape,
@@ -6348,8 +6383,8 @@ def _build_manifest_from_virtual_refs(
             dimension_names=dims,
             attributes=zatt,
             codecs=[
-                {"name": codec_id, "configuration": {"apply_alternative_row_scan": len(shape) >= 2}},
                 {"name": "bytes", "configuration": {"endian": "little"}},
+                {"name": codec_id, "configuration": {"apply_alternative_row_scan": len(shape) >= 2}},
             ],
         )
         arrays_v2[vname] = _make_zarr_v2_array_meta(

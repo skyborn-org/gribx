@@ -242,6 +242,8 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "ExtractionIterator": (".polytope", "ExtractionIterator"),
     "Field": (".fieldlist", "Field"),
     "FieldList": (".fieldlist", "FieldList"),
+    "Grib1Codec": (".zarr_codec", "Grib1Codec"),
+    "Grib2Codec": (".zarr_codec", "Grib2Codec"),
     "GribCatalog": (".catalog", "GribCatalog"),
     "GridHashMismatchError": (".polytope", "GridHashMismatchError"),
     "clear_index_cache": (".hypercube", "clear_index_cache"),
@@ -303,6 +305,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "remote",
         "writer",
         "xarray_plugin",
+        "zarr_codec",
     }
 )
 
@@ -320,6 +323,7 @@ if TYPE_CHECKING:
         remote as remote,
         writer as writer,
         xarray_plugin as xarray_plugin,
+        zarr_codec as zarr_codec,
     )
     from .catalog import GribCatalog as GribCatalog
     from .compact import (
@@ -392,6 +396,10 @@ if TYPE_CHECKING:
         open_datasets as open_datasets,
         open_datatree as open_datatree,
     )
+    from .zarr_codec import (
+        Grib1Codec as Grib1Codec,
+        Grib2Codec as Grib2Codec,
+    )
 
 
 def __getattr__(name: str) -> Any:
@@ -418,6 +426,8 @@ __all__ = [
     "ExtractionIterator",
     "Field",
     "FieldList",
+    "Grib1Codec",
+    "Grib2Codec",
     "GribArrowArray",
     "GribCatalog",
     "GribDlpackBuffer",
