@@ -8219,9 +8219,6 @@ fn parse_grib2_encode_spec(
 }
 
 fn sync_extended_grid_time(spec: &mut Grib2EncodeSpec, d: &Bound<'_, PyDict>) -> PyResult<()> {
-    if dict_opt_item(d, &["year"])?.is_some() {
-        return Ok(());
-    }
     if let Some(ref mut ext_grid) = spec.extended_grid {
         let (y, m, day, h, min, s) = match ext_grid {
             ExtendedGridSpec::Hovmoller(ref mut g) => (
@@ -8242,12 +8239,24 @@ fn sync_extended_grid_time(spec: &mut Grib2EncodeSpec, d: &Bound<'_, PyDict>) ->
             ),
             _ => return Ok(()),
         };
-        *y = spec.year;
-        *m = spec.month;
-        *day = spec.day;
-        *h = spec.hour;
-        *min = spec.minute;
-        *s = spec.second;
+        if dict_opt_item(d, &["year"])?.is_none() {
+            *y = spec.year;
+        }
+        if dict_opt_item(d, &["month"])?.is_none() {
+            *m = spec.month;
+        }
+        if dict_opt_item(d, &["day"])?.is_none() {
+            *day = spec.day;
+        }
+        if dict_opt_item(d, &["hour"])?.is_none() {
+            *h = spec.hour;
+        }
+        if dict_opt_item(d, &["minute"])?.is_none() {
+            *min = spec.minute;
+        }
+        if dict_opt_item(d, &["second"])?.is_none() {
+            *s = spec.second;
+        }
     }
     Ok(())
 }

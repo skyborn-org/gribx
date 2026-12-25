@@ -2159,11 +2159,13 @@ def to_grib(
             append=(norm_mode == "ab"),
             atomic=(norm_mode == "wb"),
             template=template,
-            packing=packing,
-            bits_per_value=bits_per_value,
-            decimal_scale_factor=decimal_scale_factor,
-            precision=precision,
-            edition=edition,
+            packing=(ctrl["packing"] if ctrl["packing_explicit"] else _UNSET),
+            bits_per_value=(ctrl["bits_per_value"] if ctrl["bpv_explicit"] else _UNSET),
+            decimal_scale_factor=(
+                ctrl["decimal_scale_factor"] if ctrl["dec_scale_explicit"] else _UNSET
+            ),
+            precision=(ctrl["precision"] if ctrl["precision_explicit"] else _UNSET),
+            edition=(ctrl["edition"] if ctrl["edition_explicit"] else _UNSET),
             sub_index=sub_index,
             definitions_path=defs_list,
             key_overrides=clean_key_overrides,

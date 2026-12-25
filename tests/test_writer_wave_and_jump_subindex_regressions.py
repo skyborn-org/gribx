@@ -276,10 +276,58 @@ def test_hovmoller_time_sync_and_time_section_physical_meaning_of_vertical_coord
         numberOfHorizontalPoints=4,
         numberOfTimeSteps=2,
         dataDate=20250615,
+        dataTime=1215,
         year=2023,
     )
     s3_hm_ov = _extract_section(raw_hm_override, 3)
     assert int.from_bytes(s3_hm_ov[76:78], "big") == 2023
+    assert (s3_hm_ov[78], s3_hm_ov[79], s3_hm_ov[80], s3_hm_ov[81], s3_hm_ov[82]) == (6, 15, 12, 15, 0)
+
+    # Explicit partial overrides (month + hour) alongside dataDate/dataTime without year
+    raw_hm_partial = encode_grib2(
+        np.linspace(1.0, 8.0, 8, dtype=np.float32).reshape(2, 4),
+        shortName="2t",
+        gridType="Hovmoller",
+        numberOfHorizontalPoints=4,
+        numberOfTimeSteps=2,
+        dataDate=20250615,
+        dataTime=1215,
+        month=9,
+        hour=18,
+    )
+    s3_hm_partial = _extract_section(raw_hm_partial, 3)
+    assert int.from_bytes(s3_hm_partial[76:78], "big") == 2025
+    assert (
+        s3_hm_partial[78],
+        s3_hm_partial[79],
+        s3_hm_partial[80],
+        s3_hm_partial[81],
+        s3_hm_partial[82],
+    ) == (9, 15, 18, 15, 0)
+
+    # GDT 3.1200 time_section: partial year override alongside dataDate/dataTime
+    raw_ts_partial = encode_grib2(
+        np.linspace(10.0, 60.0, 6, dtype=np.float32).reshape(3, 2),
+        shortName="u",
+        gridType="time_section",
+        numberOfTimeSteps=3,
+        numberOfVerticalPoints=2,
+        dataDate=20250615,
+        dataTime=630,
+        year=2022,
+        second=12,
+        physicalMeaningOfVerticalCoordinate=105,
+    )
+    s3_ts_partial = _extract_section(raw_ts_partial, 3)
+    assert int.from_bytes(s3_ts_partial[29:31], "big") == 2022
+    assert (
+        s3_ts_partial[31],
+        s3_ts_partial[32],
+        s3_ts_partial[33],
+        s3_ts_partial[34],
+        s3_ts_partial[35],
+    ) == (6, 15, 6, 30, 12)
+    assert s3_ts_partial[38] == 105
 
     # GDT 3.1200 time_section: physicalMeaningOfVerticalCoordinate & time sync
     raw_ts = encode_grib2(
@@ -392,3 +440,84 @@ def test_jump_decode_filtered_index_submessage_resolution(tmp_path: Path, packin
     assert ji_m1_u.msg_offset > 0
     sliced_m1_u, _ = gribx.jump_decode_file(str(multi_path), [(0, 4)], jump_info=ji_m1_u, dtype="float64")
     np.testing.assert_allclose(sliced_m1_u, [110.0, 111.0, 112.0, 113.0], rtol=1e-6, atol=1e-6)
+
+
+def test_to_grib_writer_route_forwards_popped_grib_keys_encoding_controls(tmp_path: Path) -> None:
+    """to_grib() on GribWriter route must honor packingType/bitsPerValue/decimalScaleFactor/precision in grib_keys."""
+    dirs = np.array([0.0, 90.0], dtype=np.float64)
+    freqs = np.array([0.05, 0.10], dtype=np.float64)
+    lats = np.array([10.0, 20.0, 30.0], dtype=np.float64)
+    lons = np.array([110.0, 115.0, 120.0, 125.0], dtype=np.float64)
+    wave_vals = np.linspace(0.1, 4.8, 2 * 2 * 3 * 4, dtype=np.float32).reshape(2, 2, 3, 4)
+    wave_da = xr.DataArray(
+        wave_vals,
+        dims=("direction", "frequency", "latitude", "longitude"),
+        coords={"direction": dirs, "frequency": freqs, "latitude": lats, "longitude": lons},
+        name="d2fd",
+    )
+
+    out_wave = tmp_path / "wave_gk_controls.grib2"
+    to_grib(
+        wave_da,
+        out_wave,
+        grib_keys={
+            "discipline": 10,
+            "parameterCategory": 0,
+            "parameterNumber": 0,
+            "packingType": "grid_ccsds",
+            "bitsPerValue": 24,
+            "decimalScaleFactor": 1,
+        },
+        no_warn=True,
+    )
+    m_wave = GribIndex.open(str(out_wave)).meta_one(0)
+    assert m_wave["packingType"] == "grid_ccsds"
+    assert m_wave["bitsPerValue"] == 24
+    s5_wave = _extract_section(out_wave.read_bytes(), 5)
+    assert int.from_bytes(s5_wave[17:19], "big") == 1
+
+    # Also test edition=1 via grib_keys on GribWriter route (triggered by num_threads=2)
+    t_da = xr.DataArray(
+        np.linspace(250.0, 300.0, 12, dtype=np.float64).reshape(3, 4),
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats, "longitude": lons},
+        name="t",
+    )
+    out_ed1 = tmp_path / "gk_edition1.grib1"
+    to_grib(
+        t_da,
+        out_ed1,
+        num_threads=2,
+        grib_keys={"edition": 1, "bitsPerValue": 12},
+        no_warn=True,
+    )
+    raw_ed1 = out_ed1.read_bytes()
+    assert raw_ed1[:4] == b"GRIB" and raw_ed1[7] == 1
+    assert GribIndex.open(str(out_ed1)).meta_one(0)["bitsPerValue"] == 12
+
+    # Also test quantize_bits + grib_keys encoding controls together (both single and bundled)
+    u_da = xr.DataArray(
+        np.linspace(-10.0, 20.0, 12, dtype=np.float64).reshape(3, 4),
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats, "longitude": lons},
+        name="u",
+    )
+    out_q_ieee = tmp_path / "q_gk_ieee.grib2"
+    to_grib(
+        xr.Dataset({"t": t_da, "u": u_da}),
+        out_q_ieee,
+        quantize_bits=12,
+        bundle_submessages=True,
+        grib_keys={
+            "packingType": "grid_ieee",
+            "precision": 2,
+        },
+        no_warn=True,
+    )
+    raw_ieee = out_q_ieee.read_bytes()
+    assert raw_ieee.count(b"GRIB") == 1
+    metas_ieee = GribIndex.open(str(out_q_ieee)).metadata()
+    assert len(metas_ieee) == 2
+    assert all(m["packingType"] == "grid_ieee" for m in metas_ieee)
+    assert all(m["precision"] == 2 for m in metas_ieee)
+
