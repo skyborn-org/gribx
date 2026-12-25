@@ -1222,7 +1222,9 @@ impl SpaceViewGrid {
                 a_q_arr.push(cy * cy + a2_b2 * sy * sy);
             }
 
-            return emit_2d_grid(nx, ny, self.scanning.j_points_are_consecutive, |i, j| {
+            // ecCodes SpaceView iterates row-major `[j * nx + i]` regardless of
+            // `jPointsAreConsecutive`, aligning with raw section-7 value order.
+            return emit_2d_grid(nx, ny, false, |i, j| {
                 let cos_x = cos_x_arr[i];
                 let sin_x = sin_x_arr[i];
                 let cos_y = cos_y_arr[j];
@@ -1251,7 +1253,7 @@ impl SpaceViewGrid {
             });
         }
 
-        emit_2d_grid(nx, ny, self.scanning.j_points_are_consecutive, |i, j| {
+        emit_2d_grid(nx, ny, false, |i, j| {
             let x_raw = self.axis_x(i, nx, xo_f, rx);
             let y_raw = self.axis_y(j, ny, yo_f, ry);
             let (x, y) = if self.orientation == 0.0 {
@@ -2946,47 +2948,37 @@ mod tests {
                     let (lats, lons) = g.latlons().unwrap();
                     assert_eq!(lats.len(), 15);
                     if let Some((ref r_lats, ref r_lons)) = ref_pair {
-                        for j in 0..3 {
-                            for i in 0..5 {
-                                let rm_idx = j * 5 + i;
-                                let cm_idx = i * 3 + j;
-                                assert_eq!(lats[cm_idx].to_bits(), r_lats[rm_idx].to_bits());
-                                assert_eq!(lons[cm_idx].to_bits(), r_lons[rm_idx].to_bits());
-                            }
+                        for (a, b) in lats.iter().zip(r_lats.iter()) {
+                            assert_eq!(a.to_bits(), b.to_bits());
+                        }
+                        for (a, b) in lons.iter().zip(r_lons.iter()) {
+                            assert_eq!(a.to_bits(), b.to_bits());
                         }
                     } else {
                         ref_pair = Some((lats.clone(), lons.clone()));
                     }
-                    let idx_of = |i: usize, j: usize| -> usize {
-                        if j_consec {
-                            i * 3 + j
-                        } else {
-                            j * 5 + i
-                        }
-                    };
-                    // Row-major [j * nx + i] or column-major [i * ny + j] layout with
-                    // (nx - 1 - i) and (ny - 1 - j) indexing when i_scans_negatively /
-                    // j_scans_positively are enabled.
+                    // Row-major [j * nx + i] layout regardless of jPointsAreConsecutive,
+                    // with (nx - 1 - i) and (ny - 1 - j) indexing when i_scans_negatively /
+                    // j_scans_positively are enabled (matching ecCodes space_view).
                     let i_sub = if i_neg { 5 - 1 - 1 } else { 1 };
                     let j_zero_y = if j_pos { 3 - 1 } else { 0 };
-                    let k_sub = idx_of(i_sub, j_zero_y);
+                    let k_sub = j_zero_y * 5 + i_sub;
                     assert!(
                         (lons[k_sub] - 9.5).abs() < 1e-11,
                         "scan ({i_neg},{j_pos},{j_consec}) k={k_sub} lon={}",
                         lons[k_sub]
                     );
                     if j_pos {
-                        assert!(lats[idx_of(i_sub, 0)] > lats[idx_of(i_sub, 2)]);
-                        assert!(lats[idx_of(i_sub, 2)] < 0.0);
+                        assert!(lats[i_sub] > lats[2 * 5 + i_sub]);
+                        assert!(lats[2 * 5 + i_sub] < 0.0);
                     } else {
-                        assert!(lats[idx_of(i_sub, 0)] > 0.0);
-                        assert!(lats[idx_of(i_sub, 2)] < 0.0);
+                        assert!(lats[i_sub] > 0.0);
+                        assert!(lats[2 * 5 + i_sub] < 0.0);
                     }
                     let (i_west, i_east) = if i_neg { (2, 4) } else { (0, 2) };
-                    assert!(lons[idx_of(i_west, j_zero_y)] > 300.0);
+                    assert!(lons[j_zero_y * 5 + i_west] > 300.0);
                     assert!(
-                        lons[idx_of(i_east, j_zero_y)] > 9.5
-                            && lons[idx_of(i_east, j_zero_y)] < 90.0
+                        lons[j_zero_y * 5 + i_east] > 9.5 && lons[j_zero_y * 5 + i_east] < 90.0
                     );
                 }
             }
@@ -3381,9 +3373,9 @@ mod tests {
     }
 
     #[test]
-    fn space_view_latlons_respects_j_points_are_consecutive() {
+    fn space_view_latlons_keeps_row_major_with_j_consecutive() {
         for orientation in [0.0_f64, 15.0_f64] {
-            let mut row_major = SpaceViewGrid {
+            let mut grid = SpaceViewGrid {
                 nx: 4,
                 ny: 3,
                 lap: 0.0,
@@ -3400,19 +3392,174 @@ mod tests {
                 scanning: ScanningMode::from_bytes(0, 0x00),
                 res_flags: 0x30,
             };
-            let (rm_lats, rm_lons) = row_major.latlons().unwrap();
-            row_major.scanning.j_points_are_consecutive = true;
-            let (cm_lats, cm_lons) = row_major.latlons().unwrap();
-            let nx = row_major.nx as usize;
-            let ny = row_major.ny as usize;
+            let (rm_lats, rm_lons) = grid.latlons().unwrap();
+            grid.scanning.j_points_are_consecutive = true;
+            let (jc_lats, jc_lons) = grid.latlons().unwrap();
+            assert_eq!(jc_lats.len(), rm_lats.len());
+            for k in 0..rm_lats.len() {
+                assert_eq!(jc_lats[k].to_bits(), rm_lats[k].to_bits());
+                assert_eq!(jc_lons[k].to_bits(), rm_lons[k].to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn non_space_view_projections_respect_j_points_are_consecutive() {
+        fn assert_transposed(
+            nx: usize,
+            ny: usize,
+            rm: &(Vec<f64>, Vec<f64>),
+            cm: &(Vec<f64>, Vec<f64>),
+            tag: &str,
+        ) {
+            assert_eq!(rm.0.len(), nx * ny, "{tag} rm len");
+            assert_eq!(cm.0.len(), nx * ny, "{tag} cm len");
             for j in 0..ny {
                 for i in 0..nx {
                     let rm_idx = j * nx + i;
                     let cm_idx = i * ny + j;
-                    assert_eq!(cm_lats[cm_idx].to_bits(), rm_lats[rm_idx].to_bits());
-                    assert_eq!(cm_lons[cm_idx].to_bits(), rm_lons[rm_idx].to_bits());
+                    assert_eq!(
+                        cm.0[cm_idx].to_bits(),
+                        rm.0[rm_idx].to_bits(),
+                        "{tag} lat ({i},{j})"
+                    );
+                    assert_eq!(
+                        cm.1[cm_idx].to_bits(),
+                        rm.1[rm_idx].to_bits(),
+                        "{tag} lon ({i},{j})"
+                    );
                 }
             }
+        }
+
+        // 1. LAEA spherical & oblate
+        for earth in [
+            EarthShape::Sphere {
+                shape_code: 6,
+                radius_m: 6_371_229.0,
+            },
+            EarthShape::Oblate {
+                shape_code: 4,
+                major_m: 6_378_137.0,
+                minor_m: 6_356_752.314,
+            },
+        ] {
+            let mut g = LambertAzimuthalEqualAreaGrid {
+                nx: 4,
+                ny: 3,
+                lat_first: 45.0,
+                lon_first: 5.0,
+                standard_parallel: 52.0,
+                central_longitude: 10.0,
+                dx_metres: 50_000.0,
+                dy_metres: 50_000.0,
+                earth,
+                scanning: ScanningMode::from_bytes(0, 0x00),
+                res_flags: 0x30,
+            };
+            let rm = g.latlons().unwrap();
+            g.scanning.j_points_are_consecutive = true;
+            let cm = g.latlons().unwrap();
+            assert_transposed(4, 3, &rm, &cm, "laea");
+        }
+
+        // 2. Albers
+        {
+            let mut g = AlbersGrid {
+                nx: 4,
+                ny: 3,
+                lat_first: 35.0,
+                lon_first: 250.0,
+                lad: 40.0,
+                lov: 260.0,
+                latin1: 30.0,
+                latin2: 60.0,
+                dx_metres: 50_000.0,
+                dy_metres: 50_000.0,
+                projection_centre_flag: 0,
+                lat_south_pole: 0.0,
+                lon_south_pole: 0.0,
+                earth: EarthShape::Oblate {
+                    shape_code: 4,
+                    major_m: 6_378_137.0,
+                    minor_m: 6_356_752.314,
+                },
+                scanning: ScanningMode::from_bytes(0, 0x00),
+                res_flags: 0x30,
+            };
+            let rm = g.latlons().unwrap();
+            g.scanning.j_points_are_consecutive = true;
+            let cm = g.latlons().unwrap();
+            assert_transposed(4, 3, &rm, &cm, "albers");
+        }
+
+        // 3. Transverse Mercator spherical & oblate
+        for earth in [
+            EarthShape::Sphere {
+                shape_code: 6,
+                radius_m: 6_371_229.0,
+            },
+            EarthShape::Oblate {
+                shape_code: 4,
+                major_m: 6_378_137.0,
+                minor_m: 6_356_752.314,
+            },
+        ] {
+            let mut g = TransverseMercatorGrid {
+                ni: 4,
+                nj: 3,
+                lat0: 49.0,
+                lon0: -2.0,
+                scale_factor: 0.9996012717,
+                false_easting: 400_000.0,
+                false_northing: -100_000.0,
+                di_metres: 5000.0,
+                dj_metres: 5000.0,
+                x1: 200_000.0,
+                y1: 10_000.0,
+                x2: 215_000.0,
+                y2: 20_000.0,
+                earth,
+                scanning: ScanningMode::from_bytes(0, 0x00),
+                res_flags: 0x30,
+            };
+            let rm = g.latlons().unwrap();
+            g.scanning.j_points_are_consecutive = true;
+            let cm = g.latlons().unwrap();
+            assert_transposed(4, 3, &rm, &cm, "tmerc");
+        }
+
+        // 4. StretchedRotated (both rotated and unrotated branches)
+        for (kind, lat_sp, lon_sp, angle) in [
+            (StretchedRotatedKind::StretchedLl, -90.0, 0.0, 0.0),
+            (StretchedRotatedKind::StretchedRotatedLl, -35.0, 10.0, 15.0),
+        ] {
+            let mut g = StretchedRotatedGrid {
+                kind,
+                ni: Some(4),
+                nj: 3,
+                n: None,
+                pl: None,
+                lat_first: -10.0,
+                lon_first: 0.0,
+                lat_last: 10.0,
+                lon_last: 30.0,
+                di: Some(10.0),
+                dj: Some(10.0),
+                lat_south_pole: lat_sp,
+                lon_south_pole: lon_sp,
+                angle_of_rotation: angle,
+                lat_stretching_pole: 90.0,
+                lon_stretching_pole: 0.0,
+                stretching_factor: 1.5,
+                earth: EarthShape::default(),
+                scanning: ScanningMode::from_bytes(0, 0x00),
+                res_flags: 0x30,
+            };
+            let rm = g.latlons().unwrap();
+            g.scanning.j_points_are_consecutive = true;
+            let cm = g.latlons().unwrap();
+            assert_transposed(4, 3, &rm, &cm, "stretched_rotated");
         }
     }
 }

@@ -13,6 +13,7 @@ use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict};
 
+use gribx_core::decode::scanning::alt_row_scan_dims;
 use gribx_core::header::format_step_range;
 use gribx_core::{
     build_grid_coordinates, build_jump_plan, decode_grib_ranges_arrow, decode_submessage_arrow,
@@ -1336,6 +1337,7 @@ struct ArrowStreamPrivateData {
 fn expand_grid_coords<'a>(
     coord_cache: &'a mut Option<(String, Vec<f64>, Vec<f64>)>,
     meta: &SubmessageMeta,
+    apply_alternative_row_scan: bool,
 ) -> Result<(&'a [f64], &'a [f64]), String> {
     let key = meta.md5_grid_section.as_str();
     let needs_build = match coord_cache.as_ref() {
@@ -1344,7 +1346,7 @@ fn expand_grid_coords<'a>(
     };
     if needs_build {
         let coords = build_grid_coordinates(&meta.grid).map_err(|e| e.to_string())?;
-        let (lats, lons) = match coords {
+        let (mut lats, mut lons) = match coords {
             GridCoordinates::Regular1D {
                 latitudes,
                 longitudes,
@@ -1391,6 +1393,17 @@ fn expand_grid_coords<'a>(
                 ));
             }
         };
+        if !apply_alternative_row_scan {
+            if let Some((rows, cols)) = alt_row_scan_dims(&meta.grid) {
+                if rows * cols <= lats.len() && rows * cols <= lons.len() {
+                    for j in (1..rows).step_by(2) {
+                        let start = j * cols;
+                        lats[start..start + cols].reverse();
+                        lons[start..start + cols].reverse();
+                    }
+                }
+            }
+        }
         *coord_cache = Some((key.to_string(), lats, lons));
     }
     let (_, lats, lons) = coord_cache
@@ -1559,8 +1572,11 @@ impl ArrowStreamPrivateData {
                     .map_err(|e| e.to_string())?;
                     let n_rows = res.n_total;
                     let coords = if include_coords {
-                        let (lats, lons) =
-                            expand_grid_coords(&mut self.coord_cache, &self.metas[msg_idx])?;
+                        let (lats, lons) = expand_grid_coords(
+                            &mut self.coord_cache,
+                            &self.metas[msg_idx],
+                            self.apply_alternative_row_scan,
+                        )?;
                         if lats.len() != n_rows || lons.len() != n_rows {
                             return Err(format!(
                                 "coordinate length ({}) does not match decoded value count ({n_rows})",
@@ -1627,8 +1643,11 @@ impl ArrowStreamPrivateData {
                     pt_col.extend((0..n).map(|i| i as i64));
                     meta_runs.push((msg_idx, n));
                     if let Some((lat_col, lon_col)) = coords.as_mut() {
-                        let (lats, lons) =
-                            expand_grid_coords(&mut self.coord_cache, &self.metas[msg_idx])?;
+                        let (lats, lons) = expand_grid_coords(
+                            &mut self.coord_cache,
+                            &self.metas[msg_idx],
+                            self.apply_alternative_row_scan,
+                        )?;
                         if lats.len() != n || lons.len() != n {
                             return Err(format!(
                                 "coordinate length ({}) does not match decoded value count ({n})",

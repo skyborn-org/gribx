@@ -1186,11 +1186,17 @@ def _cmd_from_netcdf(args: argparse.Namespace) -> int:
     nc_obj: Any
     if dt_cls is not None and engine != "scipy":
         try:
-            nc_obj = xr.open_datatree(args.input_path, engine=cast(Any, engine))
+            nc_obj = xr.open_datatree(
+                args.input_path, engine=cast(Any, engine), decode_coords="all"
+            )
         except Exception:
-            nc_obj = xr.open_dataset(args.input_path, engine=cast(Any, engine))
+            nc_obj = xr.open_dataset(
+                args.input_path, engine=cast(Any, engine), decode_coords="all"
+            )
     else:
-        nc_obj = xr.open_dataset(args.input_path, engine=cast(Any, engine))
+        nc_obj = xr.open_dataset(
+            args.input_path, engine=cast(Any, engine), decode_coords="all"
+        )
 
     try:
         var_names = _collect_nc_var_names(nc_obj, variables)

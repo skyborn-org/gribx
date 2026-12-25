@@ -490,8 +490,7 @@ pub(crate) fn encode_single_layer_lrcp_packets_with_precincts(
     for res in 0..=nl {
         let r_bounds = resolution_bounds(tile, nl, res);
         if r_bounds.is_empty() {
-            // Empty resolution -> empty packet (1 bit '0' -> 0x00)
-            out.push(0x00);
+            // ISO/IEC 15444-1 Annex B.6 Eq. B-16: empty resolution has 0 precincts -> 0 packets.
             continue;
         }
         let (ppx, ppy) = prec_sizes[res as usize];
@@ -1390,5 +1389,34 @@ mod tests {
         assert_eq!(br.read_bit().unwrap(), 1);
         let consumed = br.finish_header().unwrap();
         assert_eq!(consumed, bytes.len());
+    }
+
+    #[test]
+    fn multi_tile_empty_resolution_edge_tile_roundtrips_bit_exact() {
+        let samples: Vec<u32> = (0..100).map(|i| ((i * 17 + 13) % 4096) as u32).collect();
+        let cs = crate::j2k::encoder::encode_j2k_u32_with_options(
+            &samples,
+            10,
+            10,
+            12,
+            false,
+            0,
+            Some((9, 9)),
+            None,
+        )
+        .unwrap();
+        let decoded = crate::j2k::decode_j2k_u32(&cs).unwrap();
+        assert_eq!(decoded.samples.len(), samples.len());
+        let max_abs = samples
+            .iter()
+            .zip(decoded.samples.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_abs, 0,
+            "edge tile roundtrip mismatch: {:?}",
+            decoded.samples
+        );
     }
 }
