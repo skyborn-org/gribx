@@ -746,12 +746,52 @@ def _populate_yx_projected_spacing(
             meta.setdefault("DyInMetres", dy)
 
 
+def _parse_cf_grid_mapping_names(raw: Any) -> list[str]:
+    """Extract CF-1.8 ``grid_mapping`` variable name(s) from a variable's attribute."""
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    text = raw.strip()
+    if ":" not in text:
+        return [text]
+    names: list[str] = []
+    tokens = text.split()
+    for tok in tokens:
+        if tok.endswith(":"):
+            cand = tok[:-1].strip()
+            if cand:
+                names.append(cand)
+        elif ":" in tok:
+            cand = tok.split(":", 1)[0].strip()
+            if cand:
+                names.append(cand)
+    return names
+
+
+def _find_cf_grid_mapping_var(
+    da: xr.DataArray,
+    ds: xr.Dataset | None = None,
+) -> tuple[str, xr.DataArray, bool] | None:
+    """Locate a CF ``grid_mapping`` variable in ``da.coords`` or ``ds``, returning ``(name, var, is_explicit)``."""
+    explicit = _parse_cf_grid_mapping_names(da.attrs.get("grid_mapping"))
+    explicit_set = set(explicit)
+    candidates = explicit if "crs" in explicit_set else [*explicit, "crs"]
+    for name in candidates:
+        if name in da.coords:
+            return name, da.coords[name], name in explicit_set
+        if ds is not None:
+            if name in ds.coords:
+                return name, ds.coords[name], name in explicit_set
+            if name in ds.data_vars:
+                return name, ds.data_vars[name], name in explicit_set
+    return None
+
+
 def _infer_grib_meta_from_cf_grid_mapping(da: xr.DataArray, meta: dict[str, Any]) -> None:
-    """Populate missing GRIB2 Section 3 metadata from a CF ``grid_mapping`` coordinate."""
+    """Populate missing GRIB2 Section 3 metadata from a CF ``grid_mapping`` variable."""
     if "gridType" in meta:
         return
-    gm_name = da.attrs.get("grid_mapping")
-    crs_var = da.coords.get(gm_name) if isinstance(gm_name, str) and gm_name in da.coords else da.coords.get("crs")
+    found = _find_cf_grid_mapping_var(da)
+    crs_var = found[1] if found is not None else None
     if crs_var is None or not isinstance(crs_var.attrs, Mapping):
         return
     gm = crs_var.attrs
@@ -1206,6 +1246,36 @@ def _as_dataset(dataset: xr.Dataset | xr.DataArray) -> xr.Dataset:
     raise TypeError(f"expected xarray.Dataset or xarray.DataArray, got {type(dataset).__name__}")
 
 
+def _grid_mapping_scalar_data_vars(
+    ds: xr.Dataset,
+    extra_refs: set[str] | None = None,
+) -> set[str]:
+    """Return names of 0D scalar data variables referenced by any variable's ``grid_mapping`` attr."""
+    refs: set[str] = set(extra_refs) if extra_refs else set()
+    for v in ds.data_vars.values():
+        refs.update(_parse_cf_grid_mapping_names(v.attrs.get("grid_mapping")))
+    return {
+        str(k)
+        for k, v in ds.data_vars.items()
+        if str(k) in refs and v.ndim == 0
+    }
+
+
+def _attach_cf_grid_mapping_coord(da: xr.DataArray, ds: xr.Dataset) -> xr.DataArray:
+    """Shallow-attach a scalar ``grid_mapping`` variable from ``ds`` onto ``da.coords``."""
+    found = _find_cf_grid_mapping_var(da, ds)
+    if found is None:
+        return da
+    name, gm_var, is_explicit = found
+    if name in da.coords or gm_var.ndim != 0:
+        return da
+    if isinstance(gm_var.attrs, Mapping) and (
+        is_explicit or "grid_mapping_name" in gm_var.attrs
+    ):
+        return da.assign_coords({name: gm_var})
+    return da
+
+
 def _extract_write_groups(
     dataset: Any,
     variables: Sequence[str] | None,
@@ -1224,6 +1294,12 @@ def _extract_write_groups(
         found_vars: set[str] = set()
         available_vars: list[str] = []
 
+        dt_gm_refs: set[str] = set()
+        for node in dataset.subtree:
+            nds = node.to_dataset(inherit=False)
+            for v in nds.data_vars.values():
+                dt_gm_refs.update(_parse_cf_grid_mapping_names(v.attrs.get("grid_mapping")))
+
         for node in dataset.subtree:
             parent_meta = path_attrs.get(node.parent.path, {}) if node.parent is not None else {}
             node_meta = dict(parent_meta)
@@ -1234,13 +1310,21 @@ def _extract_write_groups(
             if not local_ds.data_vars:
                 continue
             ds_group = node.to_dataset(inherit=True)
-            local_names = [str(k) for k in local_ds.data_vars]
+            local_gm_skip = _grid_mapping_scalar_data_vars(local_ds, dt_gm_refs)
+            local_names = [str(k) for k in local_ds.data_vars if str(k) not in local_gm_skip]
             available_vars.extend(local_names)
             if var_filter is not None:
-                selected = [(k, ds_group[k]) for k in var_list if k in local_ds.data_vars]  # type: ignore[union-attr]
+                selected = [
+                    (k, _attach_cf_grid_mapping_coord(ds_group[k], ds_group))
+                    for k in var_list  # type: ignore[union-attr]
+                    if k in local_ds.data_vars
+                ]
                 found_vars.update(k for k, _ in selected)
             else:
-                selected = [(k, ds_group[k]) for k in local_names]
+                selected = [
+                    (k, _attach_cf_grid_mapping_coord(ds_group[k], ds_group))
+                    for k in local_names
+                ]
             if selected:
                 groups.append((node_meta, selected))
 
@@ -1257,15 +1341,22 @@ def _extract_write_groups(
     ds = _as_dataset(dataset)
     if not ds.data_vars:
         raise ValueError("cannot write empty Dataset with no data variables to GRIB2")
+    gm_skip = _grid_mapping_scalar_data_vars(ds)
     if var_list is not None:
         missing_vars = [v for v in var_list if v not in ds.data_vars]
         if missing_vars:
             raise ValueError(
                 f"variable(s) {missing_vars!r} not found in Dataset; available: {list(ds.data_vars)}"
             )
-        selected_items = [(v, ds[v]) for v in var_list]
+        selected_items = [(v, _attach_cf_grid_mapping_coord(ds[v], ds)) for v in var_list]
     else:
-        selected_items = [(str(k), v) for k, v in ds.data_vars.items()]
+        selected_items = [
+            (str(k), _attach_cf_grid_mapping_coord(v, ds))
+            for k, v in ds.data_vars.items()
+            if str(k) not in gm_skip
+        ]
+        if not selected_items:
+            raise ValueError("cannot write empty Dataset with no data variables to GRIB2")
     return [(_extract_grib_attrs(ds.attrs), selected_items)]
 
 

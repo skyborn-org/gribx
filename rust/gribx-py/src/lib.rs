@@ -5598,12 +5598,27 @@ impl GribIndex {
         batch_size: usize,
     ) -> PyResult<GribArrowStream> {
         let c_dtype = parse_compact_dtype(dtype)?;
-        let pts = extract_flat_indices(flat_indices)?;
+        let mut pts = extract_flat_indices(flat_indices)?;
         let selected_msgs = match msg_indices {
             Some(v) => v,
             None => (0..self.metas.len()).collect(),
         };
         self.validate_msg_point_bounds(&selected_msgs, pts.iter().copied().max())?;
+        if !apply_alternative_row_scan {
+            if let Some(&ref_msg) = selected_msgs.first() {
+                if let Some((rows, cols)) =
+                    gribx_core::decode::scanning::alt_row_scan_dims(&self.metas[ref_msg].grid)
+                {
+                    for p in &mut pts {
+                        let r_idx = *p / cols;
+                        let c_idx = *p % cols;
+                        if r_idx < rows && (r_idx & 1) == 1 {
+                            *p = r_idx * cols + (cols - 1 - c_idx);
+                        }
+                    }
+                }
+            }
+        }
 
         let (lats_opt, lons_opt) = match (latitudes, longitudes) {
             (Some(la), Some(lo)) => {

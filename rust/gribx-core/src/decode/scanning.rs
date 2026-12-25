@@ -940,7 +940,7 @@ pub(crate) fn expand_matrix_bitmap(
 
 /// Return `(rows, cols)` for `alternativeRowScanning` on a regular 2D grid when active and valid.
 #[inline]
-pub(crate) fn alt_row_scan_dims(grid: &GridInfo) -> Option<(usize, usize)> {
+pub fn alt_row_scan_dims(grid: &GridInfo) -> Option<(usize, usize)> {
     if !grid.alternative_row_scanning || grid.pl.is_some() {
         return None;
     }

@@ -27,6 +27,16 @@ def _units_deg_scale(units: Any) -> float:
     return 1.0
 
 
+def _coord_values_in_degrees(obj: Any) -> Any:
+    vals = getattr(obj, "values", obj)
+    attrs = getattr(obj, "attrs", None)
+    if isinstance(attrs, Mapping):
+        scale = _units_deg_scale(attrs.get("units"))
+        if scale != 1.0:
+            return vals * scale
+    return vals
+
+
 def _extract_pair_from_dataset(ds: Any) -> tuple[Any, Any] | None:
     for lat_k, lon_k in _PAIRED_COORD_NAMES:
         lat_v = ds.coords.get(lat_k) if hasattr(ds, "coords") else None
@@ -36,9 +46,7 @@ def _extract_pair_from_dataset(ds: Any) -> tuple[Any, Any] | None:
         if lon_v is None and hasattr(ds, "data_vars"):
             lon_v = ds.data_vars.get(lon_k)
         if lat_v is not None and lon_v is not None:
-            lat_vals = lat_v.values * _units_deg_scale(lat_v.attrs.get("units"))
-            lon_vals = lon_v.values * _units_deg_scale(lon_v.attrs.get("units"))
-            return lat_vals, lon_vals
+            return _coord_values_in_degrees(lat_v), _coord_values_in_degrees(lon_v)
     return None
 
 
@@ -98,8 +106,8 @@ def _resolve_unstructured_coords(
         raise ValueError("both clat and clon must be provided together")
 
     if clat is not None and clon is not None:
-        lat_data = getattr(clat, "values", clat)
-        lon_data = getattr(clon, "values", clon)
+        lat_data = _coord_values_in_degrees(clat)
+        lon_data = _coord_values_in_degrees(clon)
         grib_index.set_unstructured_coords(lat_data, lon_data)
         return True
 
@@ -107,12 +115,16 @@ def _resolve_unstructured_coords(
         pair: tuple[Any, Any] | None = None
         if isinstance(coords, GribIndex):
             pair = _extract_pair_from_grib_index(coords)
+        elif hasattr(coords, "coords") and hasattr(coords, "data_vars"):
+            pair = _extract_pair_from_dataset(coords)
+            if pair is None:
+                raise ValueError("coords Dataset does not contain clat/clon or latitude/longitude")
         elif isinstance(coords, Mapping):
             for lat_k, lon_k in _PAIRED_COORD_NAMES:
                 if lat_k in coords and lon_k in coords:
                     pair = (
-                        getattr(coords[lat_k], "values", coords[lat_k]),
-                        getattr(coords[lon_k], "values", coords[lon_k]),
+                        _coord_values_in_degrees(coords[lat_k]),
+                        _coord_values_in_degrees(coords[lon_k]),
                     )
                     break
             if pair is None:
@@ -121,13 +133,9 @@ def _resolve_unstructured_coords(
                 )
         elif isinstance(coords, (tuple, list)) and len(coords) == 2:
             pair = (
-                getattr(coords[0], "values", coords[0]),
-                getattr(coords[1], "values", coords[1]),
+                _coord_values_in_degrees(coords[0]),
+                _coord_values_in_degrees(coords[1]),
             )
-        elif hasattr(coords, "coords") and hasattr(coords, "data_vars"):
-            pair = _extract_pair_from_dataset(coords)
-            if pair is None:
-                raise ValueError("coords Dataset does not contain clat/clon or latitude/longitude")
         elif isinstance(coords, (str, os.PathLike, bytes, bytearray, memoryview)) or callable(
             getattr(coords, "read", None)
         ):

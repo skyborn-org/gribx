@@ -244,7 +244,10 @@ def _build_cf_attrs_and_wkt(
         )
     elif grid_type in ("mercator", "mercator_lam", "mercator_bf"):
         std_par_m = _clean_zero(float(spec["lad"]) if spec.get("lad") is not None else 0.0)
-        lon0 = _clean_zero(float(spec["lov"]) if spec.get("lov") is not None else 0.0)
+        lon0_val = spec.get("orientation_of_grid")
+        if lon0_val is None:
+            lon0_val = spec.get("lov")
+        lon0 = _clean_zero(float(lon0_val) if lon0_val is not None else 0.0)
         cf_attrs = {
             "grid_mapping_name": "mercator",
             "longitude_of_projection_origin": lon0,

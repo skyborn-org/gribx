@@ -756,7 +756,12 @@ pub(crate) fn jump_decode_j2k_from_source(
             .map(|p| p.data_end.saturating_sub(p.data_start))
             .sum();
 
-        if !all_plt.is_empty() && tile.parts.len() == 1 && (bpv >= 20 || tile.cod.wavelet == 1) {
+        let use_filtered_hayro = bpv < 20
+            && header.bit_depth < 20
+            && tile.cod.wavelet == 0
+            && (tile.cod.csty & 0x06) == 0;
+
+        if !all_plt.is_empty() && tile.parts.len() == 1 && !use_filtered_hayro {
             let mut layout = TileTier2Layout::new(
                 tile.tile_rect,
                 tile.cod.nl,
@@ -885,7 +890,7 @@ pub(crate) fn jump_decode_j2k_from_source(
                 total_stream_len,
             )?;
 
-            let mut filtered_hayro = if bpv < 20 && tile.cod.wavelet == 0 {
+            let mut filtered_hayro = if use_filtered_hayro {
                 Some(Vec::with_capacity(total_stream_len / 2 + 64))
             } else {
                 None
@@ -951,19 +956,15 @@ pub(crate) fn jump_decode_j2k_from_source(
             }
 
             let samples = if let Some(fh) = filtered_hayro {
-                if (tile.cod.csty & 0x06) == 0 {
-                    let cs = encode_single_tile_codestream(
-                        header.bit_depth,
-                        tile.tile_rect,
-                        &tile.cod,
-                        &tile.qcd,
-                        &fh,
-                    );
-                    if let Some(h_samples) = decode_hayro_and_crop(&cs, tile.tile_rect, req_rect)? {
-                        h_samples
-                    } else {
-                        return Ok(None);
-                    }
+                let cs = encode_single_tile_codestream(
+                    header.bit_depth,
+                    tile.tile_rect,
+                    &tile.cod,
+                    &tile.qcd,
+                    &fh,
+                );
+                if let Some(h_samples) = decode_hayro_and_crop(&cs, tile.tile_rect, req_rect)? {
+                    h_samples
                 } else {
                     return Ok(None);
                 }
@@ -2131,6 +2132,169 @@ mod tests {
             .unwrap();
             assert_eq!(st_nan.strategy, "constant_fill");
             assert!(got_nan.iter().all(|v| v.is_nan()));
+        }
+    }
+
+    #[test]
+    fn lossy_precinct_sop_eph_avoids_full_fallback() {
+        let nx = 256usize;
+        let ny = 256usize;
+        let n_pts = nx * ny;
+        let values: Vec<f64> = (0..n_pts)
+            .map(|i| {
+                let x = (i % nx) as f64;
+                let y = (i / nx) as f64;
+                250.0 + 18.0 * (x * 0.03).sin() + 12.0 * (y * 0.04).cos()
+            })
+            .collect();
+        let spec = Grib2EncodeSpec {
+            grid: GridSpec::RegularLl {
+                ni: nx as u32,
+                nj: ny as u32,
+                lat_first: 60.0,
+                lat_last: 0.0,
+                lon_first: 0.0,
+                lon_last: 60.0,
+                di: None,
+                dj: None,
+                i_scans_negatively: false,
+                j_scans_positively: false,
+                j_points_are_consecutive: false,
+                alternative_row_scanning: false,
+                uv_relative_to_grid: false,
+            },
+            ..Grib2EncodeSpec::default()
+        };
+        let base_msg = encode_grib2_message(
+            InputValues::F64(&values),
+            &spec,
+            PackingSpec::Jpeg2000 {
+                bits_per_value: 12,
+                decimal_scale_factor: 0,
+                compression_type: 1,
+                compression_ratio: 4,
+            },
+        )
+        .unwrap();
+        let q_samples: Vec<u32> = values
+            .iter()
+            .map(|&v| ((v - 220.0) * 60.0).clamp(0.0, 4095.0) as u32)
+            .collect();
+        let mp_cs =
+            encode_j2k_u32_with_options(&q_samples, nx, ny, 12, true, 4, None, Some((6, 6)))
+                .unwrap();
+
+        let (hdr_mp, sot_pos) = parse_j2k_main_header(&mp_cs, None).unwrap();
+        assert_eq!(hdr_mp.main_cod.wavelet, 0);
+        let (part_mp, _, _) =
+            parse_tile_part_header(&mp_cs[sot_pos..], sot_pos, mp_cs.len(), true, &hdr_mp, &[])
+                .unwrap();
+        let t_rect = hdr_mp.tile_rect(0, 0);
+        let subbands = build_subbands(t_rect, hdr_mp.main_cod.nl);
+        let order = build_tile_packet_order(
+            t_rect,
+            hdr_mp.main_cod.nl,
+            hdr_mp.main_cod.num_layers,
+            hdr_mp.main_cod.prog,
+            &hdr_mp.main_cod.prec_sizes,
+            usize::MAX,
+        )
+        .unwrap();
+        let raw_pkts = &mp_cs[part_mp.data_start..part_mp.data_end];
+
+        for (flag_bit, add_sop, add_eph) in [(0x02u8, true, false), (0x04u8, false, true)] {
+            let mut l_iter = TileTier2Layout::new(
+                t_rect,
+                hdr_mp.main_cod.nl,
+                hdr_mp.main_cod.xcb,
+                hdr_mp.main_cod.ycb,
+                &hdr_mp.main_cod.prec_sizes,
+                &subbands,
+            )
+            .unwrap();
+            let mut marked_pkts = Vec::with_capacity(raw_pkts.len() + 256);
+            let mut ppos = 0usize;
+            for (pkt_idx, &(layer, res, pidx)) in order.iter().enumerate() {
+                if ppos >= raw_pkts.len() {
+                    break;
+                }
+                let (hl, bl, _) = l_iter
+                    .parse_packet_header(
+                        &raw_pkts[ppos..],
+                        layer,
+                        res,
+                        pidx,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                    )
+                    .unwrap();
+                if add_sop {
+                    marked_pkts.extend_from_slice(&[0xFF, 0x91, 0x00, 0x04]);
+                    marked_pkts.extend_from_slice(&(pkt_idx as u16).to_be_bytes());
+                }
+                marked_pkts.extend_from_slice(&raw_pkts[ppos..ppos + hl]);
+                if add_eph {
+                    marked_pkts.extend_from_slice(&[0xFF, 0x92]);
+                }
+                marked_pkts.extend_from_slice(&raw_pkts[ppos + hl..ppos + hl + bl]);
+                ppos += hl + bl;
+            }
+            let mut marked_cs = mp_cs[..sot_pos].to_vec();
+            let cod_pos = marked_cs
+                .windows(2)
+                .position(|w| w == [0xFF, 0x52])
+                .unwrap();
+            marked_cs[cod_pos + 4] |= flag_bit;
+            let psot = (12 + 2 + marked_pkts.len()) as u32;
+            marked_cs.extend_from_slice(&[0xFF, 0x90]);
+            marked_cs.extend_from_slice(&10u16.to_be_bytes());
+            marked_cs.extend_from_slice(&0u16.to_be_bytes());
+            marked_cs.extend_from_slice(&psot.to_be_bytes());
+            marked_cs.push(0);
+            marked_cs.push(1);
+            marked_cs.extend_from_slice(&[0xFF, 0x93]);
+            marked_cs.extend_from_slice(&marked_pkts);
+            marked_cs.extend_from_slice(&[0xFF, 0xD9]);
+
+            let msg = splice_j2k_sec7(&base_msg, &marked_cs);
+            let gf = GribFile::from_bytes(msg.clone());
+            let meta = gf.resolve_all_meta(Registry::global(), false, false);
+            let mut full = vec![0.0_f64; n_pts];
+            decode_submessage(
+                gf.as_bytes(),
+                &gf.submessages()[0],
+                &meta[0].grid,
+                DecodeOptions::default(),
+                &mut OutputSlice::F64(&mut full),
+            )
+            .unwrap();
+
+            let ranges = [RangeSpec {
+                start: 16 * nx + 16,
+                len: 16,
+            }];
+            let mut got = vec![0.0_f64; 16];
+            let stats = jump_decode_from_source(
+                &NonContiguousSlice(&msg),
+                0,
+                0,
+                DecodeOptions::default(),
+                None,
+                &ranges,
+                &mut OutputSlice::F64(&mut got),
+            )
+            .unwrap();
+            assert_eq!(stats.strategy, "j2k_precinct_jump");
+            assert!(
+                stats.bytes_read < msg.len() as u64,
+                "expected partial read for flag 0x{flag_bit:02x}, got {} >= {}",
+                stats.bytes_read,
+                msg.len()
+            );
+            assert_f64_ranges_exact(&got, &full, &ranges);
         }
     }
 }

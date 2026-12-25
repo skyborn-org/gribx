@@ -668,3 +668,32 @@ def test_catalog_manifest_record_validation_and_uri_preservation() -> None:
             assert ref["path"] == uri
             assert ref["offset"] == 64
             assert ref["length"] == 256
+
+
+def test_zarr_codec_accepts_plain_dtype_without_to_native_dtype() -> None:
+    _require_zarr_v3()
+    from zarr.core.buffer import default_buffer_prototype
+
+    from gribx.zarr_codec import Grib1Codec, Grib2Codec
+
+    for codec_cls in (Grib1Codec, Grib2Codec):
+        codec = codec_cls()
+        codec.validate(shape=(5, 8), dtype=np.dtype("float64"), chunk_grid=None)
+        codec.validate(shape=(5, 8), dtype=np.dtype("float32"), chunk_grid=None)
+        with pytest.raises(ValueError, match="float32 and float64"):
+            codec.validate(shape=(5, 8), dtype=np.dtype("int32"), chunk_grid=None)
+
+    raw_g2 = _encode_grib2(_make_field_f64(270.0), short_name="t", date=20240601)
+    proto = default_buffer_prototype()
+    chunk_buf = proto.buffer.from_bytes(raw_g2)
+
+    class _PlainDtypeChunkSpec:
+        shape = (5, 8)
+        dtype = np.dtype("float64")
+        prototype = proto
+
+    decoded_buf = Grib2Codec()._decode_sync(chunk_buf, _PlainDtypeChunkSpec())
+    got = np.frombuffer(decoded_buf.to_bytes(), dtype="<f8").reshape(5, 8)
+    ref = gribx.GribIndex.from_bytes(raw_g2).decode_one(0, dtype="float64").reshape(5, 8)
+    np.testing.assert_allclose(got, ref, rtol=1e-11, atol=1e-12)
+

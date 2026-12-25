@@ -8,6 +8,7 @@ use crate::bitstream::{
     codes_pow10, codes_pow2, f32_be, ibm_to_f64, read_bits_unchecked, signed2, u16_be, u32_be,
     BitReader, OutputSlice,
 };
+use crate::decode::grib2::ComplexInts;
 use crate::decode::jump::{
     decode_segs_with_bitmap, fill_prefix, scale_i128_sample, scale_i64_sample, validate_ranges,
     BitmapJumpIndex, PhysSegment, RangeSpec, SubmessageByteRange,
@@ -521,6 +522,7 @@ impl SecondOrderGroupIndex {
             let mut cur = 25usize;
             let mut spd_vals = [0i128; 3];
             let mut bias = 0i128;
+            let mut width_of_spd = 0usize;
             if order_of_spd > 0 {
                 if cur >= sec4_hdr.len() {
                     return Err(DecodeError::Truncated {
@@ -528,7 +530,7 @@ impl SecondOrderGroupIndex {
                         msg: "GRIB1 SPD width truncated",
                     });
                 }
-                let width_of_spd = sec4_hdr[cur] as usize;
+                width_of_spd = sec4_hdr[cur] as usize;
                 if width_of_spd > 64 {
                     return Err(DecodeError::InvalidData {
                         msg: format!("GRIB1 second-order widthOfSPD={width_of_spd} exceeds 64"),
@@ -576,7 +578,7 @@ impl SecondOrderGroupIndex {
                     order_of_spd,
                     spd_vals,
                     bias,
-                    wide: false,
+                    wide: width_of_first_order > 32 || width_of_spd > 32,
                     n_vals: order_of_spd,
                     val_data_offset: cur,
                     ngroups: 0,
@@ -605,7 +607,7 @@ impl SecondOrderGroupIndex {
                 });
             }
 
-            let (group_starts, group_bit_offsets, group_fovs, group_widths, _) =
+            let (group_starts, group_bit_offsets, group_fovs, group_widths, max_gw) =
                 build_group_tables_from_readers(
                     num_groups,
                     order_of_spd,
@@ -619,6 +621,7 @@ impl SecondOrderGroupIndex {
                     n_vals,
                 )?;
 
+            let wide = width_of_first_order > 32 || max_gw > 32 || width_of_spd > 32;
             return Ok(Self {
                 ref_val,
                 bin_scale: s,
@@ -627,7 +630,7 @@ impl SecondOrderGroupIndex {
                 order_of_spd,
                 spd_vals,
                 bias,
-                wide: false,
+                wide,
                 n_vals,
                 val_data_offset: hdr_end,
                 ngroups: num_groups,
@@ -720,6 +723,7 @@ impl SecondOrderGroupIndex {
                 group_starts.push(n);
             }
             let actual_groups = group_widths.len();
+            let max_gw = group_widths.iter().copied().max().unwrap_or(0) as usize;
             return Ok(Self {
                 ref_val,
                 bin_scale: s,
@@ -728,7 +732,7 @@ impl SecondOrderGroupIndex {
                 order_of_spd: 0,
                 spd_vals: [0; 3],
                 bias: 0,
-                wide: false,
+                wide: width_of_first_order > 32 || max_gw > 32,
                 n_vals: num_second_order,
                 val_data_offset,
                 ngroups: actual_groups,
@@ -832,7 +836,7 @@ impl SecondOrderGroupIndex {
                 order_of_spd: 0,
                 spd_vals: [0; 3],
                 bias: 0,
-                wide: false,
+                wide: width_of_first_order > 32 || gw > 32,
                 n_vals: num_second_order,
                 val_data_offset,
                 ngroups: actual_groups,
@@ -963,6 +967,7 @@ impl SecondOrderGroupIndex {
             });
         }
 
+        let max_gw = raw_gws.iter().copied().max().unwrap_or(0) as usize;
         Ok(Self {
             ref_val,
             bin_scale: s,
@@ -971,7 +976,7 @@ impl SecondOrderGroupIndex {
             order_of_spd: 0,
             spd_vals: [0; 3],
             bias: 0,
-            wide: false,
+            wide: width_of_first_order > 32 || max_gw > 32,
             n_vals,
             val_data_offset,
             ngroups: num_groups,
@@ -988,21 +993,22 @@ impl SecondOrderGroupIndex {
         self.boustrophedonic
     }
 
-    /// Decode all coded integer samples of a GRIB1 `grid_second_order` Section 4 into `Vec<i64>`
-    /// (shared with `grib1::decode_grib1_second_order_to_ints`).
-    pub(crate) fn decode_all_grib1_to_ints(&self, sec4: &[u8]) -> Result<Vec<i64>, DecodeError> {
-        let total_coded = *self.group_starts.last().unwrap_or(&self.order_of_spd);
-        let mut ints = vec![0i64; total_coded];
+    fn decode_grib1_groups<T: SecondOrderSpdInt + Default>(
+        &self,
+        delta_slice: &[u8],
+        total_coded: usize,
+    ) -> Result<Vec<T>, DecodeError> {
+        let mut ints = vec![T::default(); total_coded];
         let mut n = self.order_of_spd;
-        let delta_slice = sec4.get(self.val_data_offset..).unwrap_or(&[]);
         let mut val_reader = BitReader::new(delta_slice);
         for g in 0..self.ngroups {
             let gw = self.group_widths[g] as usize;
             let gl = self.group_starts[g + 1] - self.group_starts[g];
-            let fov = self.group_fovs[g] as i64;
+            let fov = T::from_i128(self.group_fovs[g]);
             if gw > 0 {
                 for _ in 0..gl {
-                    ints[n] = fov + val_reader.read_u64(gw)? as i64;
+                    let delta = T::from_i128(val_reader.read_u64(gw)? as i128);
+                    ints[n] = fov.wrapping_add(delta);
                     n += 1;
                 }
             } else {
@@ -1011,14 +1017,31 @@ impl SecondOrderGroupIndex {
             }
         }
         if self.order_of_spd > 0 {
-            let spd64 = [
-                self.spd_vals[0] as i64,
-                self.spd_vals[1] as i64,
-                self.spd_vals[2] as i64,
+            let spd = [
+                T::from_i128(self.spd_vals[0]),
+                T::from_i128(self.spd_vals[1]),
+                T::from_i128(self.spd_vals[2]),
             ];
-            reconstruct_spd(&mut ints, &spd64, self.order_of_spd, self.bias as i64);
+            reconstruct_spd(&mut ints, &spd, self.order_of_spd, T::from_i128(self.bias));
         }
         Ok(ints)
+    }
+
+    /// Decode all coded integer samples of a GRIB1 `grid_second_order` Section 4 into
+    /// `ComplexInts` (`I64` for narrow widths, `I128` for `wide` >32-bit widths;
+    /// shared with `grib1::decode_grib1_second_order_to_ints`).
+    pub(crate) fn decode_all_grib1_to_ints(&self, sec4: &[u8]) -> Result<ComplexInts, DecodeError> {
+        let total_coded = *self.group_starts.last().unwrap_or(&self.order_of_spd);
+        let delta_slice = sec4.get(self.val_data_offset..).unwrap_or(&[]);
+        if self.wide {
+            Ok(ComplexInts::I128(
+                self.decode_grib1_groups(delta_slice, total_coded)?,
+            ))
+        } else {
+            Ok(ComplexInts::I64(
+                self.decode_grib1_groups(delta_slice, total_coded)?,
+            ))
+        }
     }
 
     /// Decode all coded samples of a GRIB2 `5.50001`/`5.50002` Section 7 payload (`&sec7[5..]`)
@@ -2801,5 +2824,92 @@ mod tests {
                 Err(DecodeError::InvalidData { .. })
             ));
         }
+    }
+
+    #[test]
+    fn grib1_second_order_wide_63bit_full_and_partial_parity() {
+        let spec1 = Grib1EncodeSpec {
+            grid: GridSpec::RegularLl {
+                ni: 4,
+                nj: 1,
+                lat_first: 0.0,
+                lat_last: 0.0,
+                lon_first: 0.0,
+                lon_last: 3.0,
+                di: None,
+                dj: None,
+                i_scans_negatively: false,
+                j_scans_positively: false,
+                j_points_are_consecutive: false,
+                alternative_row_scanning: false,
+                uv_relative_to_grid: false,
+            },
+            ..Grib1EncodeSpec::default()
+        };
+        let base = encode_grib1_message_with_packing(
+            InputValues::F64(&[0.0, 1.0, 2.0, 3.0]),
+            &spec1,
+            Grib1Packing::Simple,
+            8,
+            0,
+        )
+        .unwrap();
+
+        // Craft GRIB1 general_ext (flag 0x08) with 63-bit first-order value and 63-bit group width:
+        // fov = 1 << 62, deltas = [0, 1 << 62, (1 << 62) + 7, (1 << 63) - 1]
+        // fov + delta exceeds i64::MAX on elements 1..4 -> requires i128 wide path.
+        let fov_u64: u64 = 1u64 << 62;
+        let deltas: [u64; 4] = [0, 1u64 << 62, (1u64 << 62) + 7, (1u64 << 63) - 1];
+        let mut body = Vec::new();
+        body.push(8); // width_of_widths = 8
+        body.push(8); // width_of_lengths = 8
+        body.push(0); // reserved
+        body.push(0); // reserved
+        body.push(63); // gw[0] = 63
+        body.push(4); // gl[0] = 4
+
+        let mut fov_bw = crate::encode::BitWriter::new();
+        fov_bw.write_bits(fov_u64, 63);
+        body.extend_from_slice(&fov_bw.finish());
+
+        let mut val_bw = crate::encode::BitWriter::new();
+        for &d in &deltas {
+            val_bw.write_bits(d, 63);
+        }
+        body.extend_from_slice(&val_bw.finish());
+
+        let msg = build_synthetic_grib1_variant_sec4(&base, 63, 0x08, 1, 4, &body);
+        let gf = GribFile::from_bytes(msg.clone());
+        let meta = gf.resolve_all_meta(Registry::global(), false, false);
+        let sub = &gf.submessages()[0];
+        let grid = &meta[0].grid;
+
+        let mut full = vec![0.0_f64; 4];
+        decode_submessage(
+            gf.as_bytes(),
+            sub,
+            grid,
+            DecodeOptions::default(),
+            &mut OutputSlice::F64(&mut full),
+        )
+        .unwrap();
+
+        for (i, &d) in deltas.iter().enumerate() {
+            let expected = (fov_u64 as i128 + d as i128) as f64;
+            assert!(
+                full[i] > 0.0 && (full[i] - expected).abs() <= 1.0,
+                "idx={i}: got {} expected {expected}",
+                full[i]
+            );
+        }
+
+        verify_grib1_second_order_msg(
+            msg,
+            4,
+            &[RangeSpec { start: 1, len: 3 }],
+            3,
+            DecodeOptions::default(),
+            "grib1_wide_63bit",
+        );
     }
 }

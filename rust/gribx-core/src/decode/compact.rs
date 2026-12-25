@@ -23,8 +23,7 @@ use crate::decode::jump::{
 };
 use crate::decode::legacy_packing::{decode_grib2_matrix, decode_grib2_second_order_inner};
 use crate::decode::scanning::{
-    alt_row_scan_dims, apply_scaled_i128_with_bitmap, apply_scaled_i64_with_bitmap, grib1_bitmap,
-    grib2_bitmap, unpack_simple_into, BitmapRef,
+    alt_row_scan_dims, grib1_bitmap, grib2_bitmap, unpack_simple_into, BitmapRef,
 };
 use crate::decode::{decode_submessage, decoded_value_count, DecodeOptions};
 use crate::error::DecodeError;
@@ -912,7 +911,7 @@ fn decode_grib1_compact(
         )?;
         {
             let mut os = values.as_output_slice();
-            apply_scaled_i64_with_bitmap(&ints, s, rv, d, false, None, n_valid, f64::NAN, &mut os)?;
+            ints.apply_scaled_with_bitmap(s, rv, d, false, None, n_valid, f64::NAN, &mut os)?;
         }
         if boustro {
             reverse_compact_boustrophedonic(&mut values, &mut lsb_bmp, grid);
@@ -984,31 +983,16 @@ fn decode_grib2_compact(
                     let mut values = CompactValues::with_len_zeroed(dtype, n_points);
                     {
                         let mut os = values.as_output_slice();
-                        match unpacked.ints {
-                            ComplexInts::Const(rv) => os.fill(rv),
-                            ComplexInts::I64(sec_val) => apply_scaled_i64_with_bitmap(
-                                &sec_val,
-                                unpacked.bin_scale,
-                                unpacked.ref_val,
-                                unpacked.dec_scale,
-                                false,
-                                None,
-                                n_points,
-                                f64::NAN,
-                                &mut os,
-                            )?,
-                            ComplexInts::I128(sec_val) => apply_scaled_i128_with_bitmap(
-                                &sec_val,
-                                unpacked.bin_scale,
-                                unpacked.ref_val,
-                                unpacked.dec_scale,
-                                false,
-                                None,
-                                n_points,
-                                f64::NAN,
-                                &mut os,
-                            )?,
-                        }
+                        unpacked.ints.apply_scaled_with_bitmap(
+                            unpacked.bin_scale,
+                            unpacked.ref_val,
+                            unpacked.dec_scale,
+                            false,
+                            None,
+                            n_points,
+                            f64::NAN,
+                            &mut os,
+                        )?;
                     }
                     if opts.apply_alternative_row_scan {
                         let mut os = values.as_output_slice();
@@ -1037,31 +1021,16 @@ fn decode_grib2_compact(
                     let mut values = CompactValues::with_len_zeroed(dtype, n_valid);
                     {
                         let mut os = values.as_output_slice();
-                        match unpacked.ints {
-                            ComplexInts::Const(rv) => os.fill(rv),
-                            ComplexInts::I64(sec_val) => apply_scaled_i64_with_bitmap(
-                                &sec_val,
-                                unpacked.bin_scale,
-                                unpacked.ref_val,
-                                unpacked.dec_scale,
-                                false,
-                                None,
-                                n_valid,
-                                f64::NAN,
-                                &mut os,
-                            )?,
-                            ComplexInts::I128(sec_val) => apply_scaled_i128_with_bitmap(
-                                &sec_val,
-                                unpacked.bin_scale,
-                                unpacked.ref_val,
-                                unpacked.dec_scale,
-                                false,
-                                None,
-                                n_valid,
-                                f64::NAN,
-                                &mut os,
-                            )?,
-                        }
+                        unpacked.ints.apply_scaled_with_bitmap(
+                            unpacked.bin_scale,
+                            unpacked.ref_val,
+                            unpacked.dec_scale,
+                            false,
+                            None,
+                            n_valid,
+                            f64::NAN,
+                            &mut os,
+                        )?;
                     }
                     if n_valid == n_points {
                         if opts.apply_alternative_row_scan {

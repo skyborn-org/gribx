@@ -40,6 +40,12 @@ except ImportError:
     _ZarrBytesBytesCodec = _FallbackBytesBytesCodec
 
 
+def _to_native_dtype(dtype: Any) -> Any:
+    import numpy as np
+
+    return dtype.to_native_dtype() if hasattr(dtype, "to_native_dtype") else np.dtype(dtype)
+
+
 def _require_zarr_v3() -> None:
     if not _HAS_ZARR_V3:
         raise ImportError(_ZARR_INSTALL_HINT)
@@ -157,7 +163,7 @@ class _BaseGribCodec(_ZarrBytesBytesCodec):
         chunk_grid: Any,
     ) -> None:
         del shape, chunk_grid
-        np_dt = dtype.to_native_dtype()
+        np_dt = _to_native_dtype(dtype)
         if np_dt.kind != "f" or np_dt.itemsize not in (4, 8):
             raise ValueError(
                 f"{self._codec_name} codec only supports float32 and float64 dtypes, got {np_dt!r}"
@@ -183,7 +189,7 @@ class _BaseGribCodec(_ZarrBytesBytesCodec):
                 f"got edition {raw[7]}"
             )
 
-        np_dt = chunk_spec.dtype.to_native_dtype()
+        np_dt = _to_native_dtype(chunk_spec.dtype)
         if np_dt == np.dtype("float32"):
             rust_dt = "float32"
         elif np_dt == np.dtype("float64"):
