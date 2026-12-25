@@ -5,12 +5,9 @@
 //! - Template `5.50002` (`grid_second_order`, with `secondOrderFlags` / `boustrophedonicOrdering`)
 
 use crate::bitstream::{
-    codes_pow10, codes_pow2, f32_be, signed2, signed4, u16_be, u32_be, BitReader, OutputSlice,
+    codes_pow10, codes_pow2, f32_be, signed2, signed4, u16_be, u32_be, OutputSlice,
 };
-use crate::decode::scanning::{
-    apply_boustrophedonic_in_place, apply_scaled_i128_with_bitmap, apply_scaled_i64_with_bitmap,
-    expand_matrix_bitmap, unpack_simple_into, BitmapRef,
-};
+use crate::decode::scanning::{expand_matrix_bitmap, unpack_simple_into, BitmapRef};
 use crate::decode::spectral::{
     decode_spectral_complex, spectral_triangular_count, UnpackedFloatFormat,
 };
@@ -251,7 +248,7 @@ pub fn decode_grib2_spectral_ieee(
 }
 
 #[inline]
-fn fill_constant_with_bitmap(
+pub(crate) fn fill_constant_with_bitmap(
     n_points: usize,
     ref_val: f64,
     bitmap: Option<BitmapRef<'_>>,
@@ -342,248 +339,21 @@ pub(crate) fn decode_grib2_second_order_inner(
             actual: out.len(),
         });
     }
-
-    let ref_val = f32_be(&tpl[0..4]) as f64;
-    let bin_scale = signed2(&tpl[4..6]) as i32;
-    let dec_scale = signed2(&tpl[6..8]) as i32;
-    let bpv = tpl[8] as usize;
-
-    let min_len = if drt == 50002 { 22 } else { 21 };
-    if tpl.len() < min_len {
-        return Err(DecodeError::Truncated {
-            offset: sub.msg_offset,
-            msg: "GRIB2 second-order template header truncated",
-        });
-    }
-
-    let width_of_fov = tpl[9] as usize;
-    let ngroups = u32_be(&tpl[10..14]) as usize;
-    let _num_second_order = u32_be(&tpl[14..18]) as usize;
-    let width_of_widths = tpl[18] as usize;
-    let width_of_lengths = tpl[19] as usize;
-    let (boustrophedonic, order_of_spd, spd_off) = if drt == 50002 {
-        ((tpl[20] & 0x80) != 0, tpl[21] as usize, 22usize)
-    } else {
-        (false, tpl[20] as usize, 21usize)
-    };
-
-    if order_of_spd > 3 {
-        return Err(DecodeError::InvalidData {
-            msg: format!("unsupported GRIB2 second-order orderOfSPD={order_of_spd}"),
-        });
-    }
-    if width_of_widths > 64 || width_of_lengths > 64 || width_of_fov > 64 {
-        return Err(DecodeError::InvalidData {
-            msg: "GRIB2 second-order descriptor bit width exceeds 64".to_string(),
-        });
-    }
-
-    if ngroups == 0 {
-        fill_constant_with_bitmap(n_points, ref_val, bitmap, missing_value, out)?;
-        if boustrophedonic && apply_boustro {
-            apply_boustrophedonic_in_place(out, grid);
-        }
-        return Ok(boustrophedonic);
-    }
-
-    let mut spd_vals = [0i128; 3];
-    let mut bias = 0i128;
-    let mut width_of_spd = 0usize;
-    if order_of_spd > 0 {
-        if tpl.len() <= spd_off {
-            return Err(DecodeError::Truncated {
-                offset: sub.msg_offset,
-                msg: "GRIB2 second-order template missing widthOfSPD",
-            });
-        }
-        width_of_spd = tpl[spd_off] as usize;
-        if width_of_spd > 64 {
-            return Err(DecodeError::InvalidData {
-                msg: format!("GRIB2 second-order widthOfSPD={width_of_spd} exceeds 64"),
-            });
-        }
-        let spd_bytes = (width_of_spd * (order_of_spd + 1)).div_ceil(8);
-        if tpl.len() < spd_off + 1 + spd_bytes {
-            return Err(DecodeError::Truncated {
-                offset: sub.msg_offset,
-                msg: "GRIB2 second-order SPD descriptors truncated",
-            });
-        }
-        let mut r_spd = BitReader::new(&tpl[spd_off + 1..spd_off + 1 + spd_bytes]);
-        for slot in spd_vals[..order_of_spd].iter_mut() {
-            *slot = r_spd.read_u64(width_of_spd)? as i128;
-        }
-        bias = r_spd.read_signed_sm(width_of_spd)? as i128;
-    }
-
     let n_vals = match bitmap {
         Some(bmp) => bmp.count_valid(n_points)?,
         None => n_points,
     };
-    if ngroups > n_vals {
-        return Err(DecodeError::InvalidData {
-            msg: format!("GRIB2 second-order ngroups {ngroups} exceeds coded value count {n_vals}"),
-        });
-    }
-
-    let gw_bytes = width_of_widths
-        .checked_mul(ngroups)
-        .ok_or_else(|| DecodeError::InvalidData {
-            msg: "GRIB2 second-order group widths size overflow".to_string(),
-        })?
-        .div_ceil(8);
-    let gl_bytes = width_of_lengths
-        .checked_mul(ngroups)
-        .ok_or_else(|| DecodeError::InvalidData {
-            msg: "GRIB2 second-order group lengths size overflow".to_string(),
-        })?
-        .div_ceil(8);
-    let fov_bytes = width_of_fov
-        .checked_mul(ngroups)
-        .ok_or_else(|| DecodeError::InvalidData {
-            msg: "GRIB2 second-order first-order values size overflow".to_string(),
-        })?
-        .div_ceil(8);
-    let hdr_bytes = gw_bytes
-        .checked_add(gl_bytes)
-        .and_then(|v| v.checked_add(fov_bytes))
-        .ok_or_else(|| DecodeError::InvalidData {
-            msg: "GRIB2 second-order Section 7 table size overflow".to_string(),
-        })?;
-    if payload.len() < hdr_bytes {
-        return Err(DecodeError::Truncated {
-            offset: sub.msg_offset,
-            msg: "GRIB2 second-order Section 7 descriptor tables truncated",
-        });
-    }
-
-    let mut cur = 0usize;
-    let mut gw_reader = BitReader::new(&payload[cur..cur + gw_bytes]);
-    let mut group_widths = Vec::with_capacity(ngroups);
-    let mut max_gw = 0usize;
-    for _ in 0..ngroups {
-        let gw = gw_reader.read_u64(width_of_widths)? as usize;
-        if gw > 64 {
-            return Err(DecodeError::InvalidData {
-                msg: format!("GRIB2 second-order group width {gw} exceeds 64"),
-            });
-        }
-        if gw > max_gw {
-            max_gw = gw;
-        }
-        group_widths.push(gw);
-    }
-    cur += gw_bytes;
-
-    let mut gl_reader = BitReader::new(&payload[cur..cur + gl_bytes]);
-    let mut group_lengths = Vec::with_capacity(ngroups);
-    let mut sum_lengths = 0usize;
-    for _ in 0..ngroups {
-        let gl = gl_reader.read_u64(width_of_lengths)? as usize;
-        sum_lengths = sum_lengths
-            .checked_add(gl)
-            .ok_or_else(|| DecodeError::InvalidData {
-                msg: "GRIB2 second-order group length sum overflow".to_string(),
-            })?;
-        group_lengths.push(gl);
-    }
-    cur += gl_bytes;
-
-    let mut fov_reader = BitReader::new(&payload[cur..cur + fov_bytes]);
-    let mut first_order = Vec::with_capacity(ngroups);
-    for _ in 0..ngroups {
-        first_order.push(fov_reader.read_u64(width_of_fov)?);
-    }
-    cur += fov_bytes;
-
-    let n_coded =
-        sum_lengths
-            .checked_add(order_of_spd)
-            .ok_or_else(|| DecodeError::InvalidData {
-                msg: "GRIB2 second-order coded count overflow".to_string(),
-            })?;
-    let expected_coded = match bitmap {
-        Some(bmp) => bmp.count_valid(n_points)?,
-        None => n_points,
-    };
-    if n_coded < expected_coded || n_coded > expected_coded.max(order_of_spd) {
-        return Err(DecodeError::InvalidData {
-            msg: format!(
-                "GRIB2 second-order decoded {n_coded} coded values, expected {expected_coded}"
-            ),
-        });
-    }
-
-    let s = codes_pow2(bin_scale);
-    let d = codes_pow10(-dec_scale as i64);
-    let mut val_reader = BitReader::new(&payload[cur..]);
-
-    let use_i64 = width_of_fov <= 32 && max_gw <= 32 && width_of_spd <= 32 && bpv <= 32;
-    if use_i64 {
-        let mut ints = vec![0i64; n_coded];
-        let mut n = order_of_spd;
-        for i in 0..ngroups {
-            let gw = group_widths[i];
-            let gl = group_lengths[i];
-            let fov = first_order[i] as i64;
-            if gw > 0 {
-                for _ in 0..gl {
-                    ints[n] = fov + val_reader.read_u64(gw)? as i64;
-                    n += 1;
-                }
-            } else {
-                ints[n..n + gl].fill(fov);
-                n += gl;
-            }
-        }
-        let spd64 = [spd_vals[0] as i64, spd_vals[1] as i64, spd_vals[2] as i64];
-        reconstruct_spd(&mut ints, &spd64, order_of_spd, bias as i64);
-        apply_scaled_i64_with_bitmap(
-            &ints,
-            s,
-            ref_val,
-            d,
-            false,
-            bitmap,
-            n_points,
-            missing_value,
-            out,
-        )?;
-    } else {
-        let mut ints = vec![0i128; n_coded];
-        let mut n = order_of_spd;
-        for i in 0..ngroups {
-            let gw = group_widths[i];
-            let gl = group_lengths[i];
-            let fov = first_order[i] as i128;
-            if gw > 0 {
-                for _ in 0..gl {
-                    ints[n] = fov + val_reader.read_u64(gw)? as i128;
-                    n += 1;
-                }
-            } else {
-                ints[n..n + gl].fill(fov);
-                n += gl;
-            }
-        }
-        reconstruct_spd(&mut ints, &spd_vals, order_of_spd, bias);
-        apply_scaled_i128_with_bitmap(
-            &ints,
-            s,
-            ref_val,
-            d,
-            false,
-            bitmap,
-            n_points,
-            missing_value,
-            out,
-        )?;
-    }
-
-    if boustrophedonic && apply_boustro {
-        apply_boustrophedonic_in_place(out, grid);
-    }
-    Ok(boustrophedonic)
+    let idx =
+        crate::decode::second_order::SecondOrderGroupIndex::from_grib2(tpl, drt, payload, n_vals)?;
+    idx.decode_all_grib2_into(
+        payload,
+        n_points,
+        bitmap,
+        missing_value,
+        grid,
+        apply_boustro,
+        out,
+    )
 }
 
 pub(crate) trait SpdInt: Copy {

@@ -1615,7 +1615,17 @@ pub fn decode_grib_ranges_compact(
         });
     }
 
-    let segs = expand_logical_ranges(ranges, grid, opts.apply_alternative_row_scan);
+    let segs = match active_plan {
+        crate::decode::jump::JumpPlan::SecondOrder(so) => {
+            crate::decode::second_order::expand_logical_ranges_with_boustro(
+                ranges,
+                grid,
+                opts.apply_alternative_row_scan,
+                so.boustrophedonic(),
+            )
+        }
+        _ => expand_logical_ranges(ranges, grid, opts.apply_alternative_row_scan),
+    };
     let Some(bmp) = bmp_opt else {
         // No bitmap, only `needs_alt_scan` is active.
         if let JumpPlan::Complex(complex_idx) = active_plan {
@@ -1699,6 +1709,20 @@ pub fn decode_grib_ranges_compact(
             }
         },
         JumpPlan::Complex(c) => match c.bitmap.as_ref() {
+            Some(bi) => bi,
+            None => {
+                owned_bmp_idx = BitmapJumpIndex::from_bitmap(&bmp, n_points)?;
+                &owned_bmp_idx
+            }
+        },
+        JumpPlan::SecondOrder(so) => match so.bitmap.as_ref() {
+            Some(bi) => bi,
+            None => {
+                owned_bmp_idx = BitmapJumpIndex::from_bitmap(&bmp, n_points)?;
+                &owned_bmp_idx
+            }
+        },
+        JumpPlan::J2k(j2k) => match j2k.bitmap.as_ref() {
             Some(bi) => bi,
             None => {
                 owned_bmp_idx = BitmapJumpIndex::from_bitmap(&bmp, n_points)?;
@@ -1795,6 +1819,39 @@ pub fn decode_grib_ranges_compact(
                 dtype,
             )?;
             (compact_coded.values, compact_coded.validity_bitmap)
+        }
+        JumpPlan::SecondOrder(so_idx) => {
+            let sec_slice = if sub.edition == 1 {
+                sub.sections[4]
+                    .ok_or(DecodeError::Truncated {
+                        offset: sub.msg_offset,
+                        msg: "GRIB1 missing Section 4",
+                    })?
+                    .slice(data)
+            } else {
+                sub.sections[7]
+                    .ok_or(DecodeError::Truncated {
+                        offset: sub.msg_offset,
+                        msg: "GRIB2 missing Section 7",
+                    })?
+                    .slice(data)
+            };
+            let mut v = CompactValues::with_len_zeroed(dtype, total_coded);
+            let mut os = v.as_output_slice();
+            so_idx.decode_coded_ranges(sec_slice, n_vals, &coded_ranges, &mut os)?;
+            (v, None)
+        }
+        JumpPlan::J2k(j2k_idx) => {
+            let sec7 = sub.sections[7]
+                .ok_or(DecodeError::Truncated {
+                    offset: sub.msg_offset,
+                    msg: "GRIB2 missing Section 7",
+                })?
+                .slice(data);
+            let mut v = CompactValues::with_len_zeroed(dtype, total_coded);
+            let mut os = v.as_output_slice();
+            j2k_idx.decode_coded_ranges(&sec7[5..], &coded_ranges, &mut os)?;
+            (v, None)
         }
         JumpPlan::FullFallback => unreachable!(),
     };
