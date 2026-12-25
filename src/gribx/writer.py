@@ -135,6 +135,14 @@ _PACKING_META_KEYS = ("packingType", "bitsPerValue", "decimalScaleFactor", "prec
 
 
 _WAVE_EXTENDED_PDTS = frozenset({99, 100, 101, 102, 103, 104})
+_WAVE_DIM_CANDIDATES = (
+    "directionNumber",
+    "waveDirectionNumber",
+    "direction",
+    "frequencyNumber",
+    "waveFrequencyNumber",
+    "frequency",
+)
 _FLOAT_PDT_TO_NUM = {
     4.52: 52,
     4.99: 99,
@@ -331,6 +339,8 @@ def _needs_grib_writer_route(
     quantize_mode: Any = None,
     num_threads: Any = None,
     wavefront_bytes: Any = None,
+    global_meta: Mapping[str, Any] | None = None,
+    selected_items: Sequence[tuple[str, xr.DataArray]] = (),
 ) -> bool:
     """Return True when ``to_grib`` must route through ``GribWriter`` (#195/#196 controls)."""
     if any(
@@ -338,9 +348,16 @@ def _needs_grib_writer_route(
         for x in (pdt, wave_spectra, quantize_bits, quantize_mode, num_threads, wavefront_bytes)
     ):
         return True
-    for src in (grib_keys, key_overrides):
-        if not src:
-            continue
+    meta_sources: list[Mapping[str, Any]] = [
+        src for src in (global_meta, grib_keys, key_overrides) if src
+    ]
+    for _, da in selected_items:
+        if any(c in da.dims or c in da.coords for c in _WAVE_DIM_CANDIDATES):
+            return True
+        da_meta = _extract_grib_attrs(da.attrs)
+        if da_meta:
+            meta_sources.append(da_meta)
+    for src in meta_sources:
         if any(k in src for k in _EXTENDED_ROUTE_KEYS):
             return True
         raw_pdt = src.get("productDefinitionTemplateNumber", src.get("pdt"))
@@ -2133,6 +2150,8 @@ def to_grib(
         quantize_mode=quantize_mode,
         num_threads=num_threads,
         wavefront_bytes=wavefront_bytes,
+        global_meta=global_meta,
+        selected_items=selected_items,
     ):
         with GribWriter(
             path,
@@ -2140,15 +2159,17 @@ def to_grib(
             append=(norm_mode == "ab"),
             atomic=(norm_mode == "wb"),
             template=template,
-            packing=packing,
-            bits_per_value=bits_per_value,
-            decimal_scale_factor=decimal_scale_factor,
-            precision=precision,
-            edition=edition,
+            packing=(ctrl["packing"] if ctrl["packing_explicit"] else _UNSET),
+            bits_per_value=(ctrl["bits_per_value"] if ctrl["bpv_explicit"] else _UNSET),
+            decimal_scale_factor=(
+                ctrl["decimal_scale_factor"] if ctrl["dec_scale_explicit"] else _UNSET
+            ),
+            precision=(ctrl["precision"] if ctrl["precision_explicit"] else _UNSET),
+            edition=(ctrl["edition"] if ctrl["edition_explicit"] else _UNSET),
             sub_index=sub_index,
             definitions_path=defs_list,
             key_overrides=clean_key_overrides,
-            grib_keys={**global_meta, **clean_grib_keys},
+            grib_keys=clean_grib_keys,
             collect_jump_info=want_jump_info,
             jump_info_path=jump_info_path,
             no_warn=no_warn,
@@ -2157,14 +2178,25 @@ def to_grib(
             progress=progress,
             wavefront_bytes=wavefront_bytes,
         ) as writer:
-            for _, da in selected_items:
-                writer.write_array(
-                    da,
+            if bundle_submessages and len(selected_items) > 1:
+                writer._write_arrays(
+                    [da for _, da in selected_items],
                     strict=strict,
-                    bundle_submessages=bundle_submessages,
+                    bundle_submessages=True,
                     no_warn=no_warn,
                     wavefront_bytes=wavefront_bytes,
+                    global_meta=global_meta,
                 )
+            else:
+                for _, da in selected_items:
+                    writer.write_array(
+                        da,
+                        strict=strict,
+                        bundle_submessages=bundle_submessages,
+                        no_warn=no_warn,
+                        wavefront_bytes=wavefront_bytes,
+                        _global_meta=global_meta,
+                    )
         return writer.jump_infos if return_jump_info else None
 
     if template_path is not None:
@@ -3050,7 +3082,7 @@ class GribWriter:
             idx = end
         return total_written
 
-    def write_array(
+    def _prepare_array_fields(
         self,
         da: xr.DataArray,
         *,
@@ -3073,8 +3105,9 @@ class GribWriter:
         quantize_bits: int | None = None,
         quantize_mode: str | None = None,
         num_threads: int | None = None,
-    ) -> int:
-        """Encode and stream an ``xarray.DataArray`` using zero-copy ``PyReadonlyArray`` borrowing."""
+        global_meta: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve per-array encoding controls, fields, and template indices."""
         self._ensure_open()
         xr = _import_xarray()
         if not isinstance(da, xr.DataArray):
@@ -3153,7 +3186,7 @@ class GribWriter:
         arr_2d, field_metas = _prepare_var_fields(
             var_name,
             da,
-            {},
+            dict(global_meta) if global_meta else {},
             eff_gk,
             no_warn=(self._no_warn if no_warn is None else bool(no_warn)),
             bits_per_value=eff_bpv,
@@ -3166,65 +3199,187 @@ class GribWriter:
 
         tpl_entry_indices: list[int] | None = None
         sub_indices: list[int] | None = None
+        if n_fields > 0:
+            if uses_tpl_file:
+                if sub_index is not None:
+                    if call_tpl_path is None and self._template_path is not None:
+                        tpl_entry_indices = [int(sub_index)] * n_fields
+                    else:
+                        sub_indices = [int(sub_index)] * n_fields
+                else:
+                    match_sn, match_cf, match_pid, fb_sn, fb_pid = _resolve_template_match_keys(
+                        var_name, da, eff_gk
+                    )
+                    if call_tpl_path is None:
+                        matched = self._rs.match_template_entries(
+                            short_name=match_sn,
+                            cf_var_name=match_cf,
+                            param_id=match_pid,
+                        )
+                        if not matched and (fb_sn is not None or fb_pid is not None):
+                            matched = self._rs.match_template_entries(
+                                short_name=fb_sn,
+                                cf_var_name=None,
+                                param_id=fb_pid,
+                            )
+                    else:
+                        if _probe_file_metadata is None:
+                            raise RuntimeError("gribx._gribx_rs extension is not built")
+                        tpl_entries = _probe_file_metadata(
+                            os.fspath(call_tpl_path),
+                            prefer_local=False,
+                            definitions_path=self._definitions_path,
+                        )
+                        if not tpl_entries:
+                            raise ValueError(
+                                f"template file {os.fspath(call_tpl_path)!r} contains no valid GRIB messages"
+                            )
+                        matched = _match_entries_from_metas(tpl_entries, match_sn, match_cf, match_pid)
+                        if not matched and (fb_sn is not None or fb_pid is not None):
+                            matched = _match_entries_from_metas(tpl_entries, fb_sn, None, fb_pid)
+                    if not matched:
+                        raise ValueError(
+                            f"no template messages matched variable '{var_name}' "
+                            f"(shortName={match_sn!r}, paramId={match_pid!r})"
+                        )
+                    if strict and len(matched) != n_fields:
+                        raise ValueError(
+                            f"strict=True: variable '{var_name}' has {n_fields} field(s), "
+                            f"but template has {len(matched)} matching message(s)"
+                        )
+                    if not strict and n_fields > len(matched):
+                        raise ValueError(
+                            f"variable '{var_name}' has {n_fields} field(s), "
+                            f"exceeding the {len(matched)} matching message(s) in template"
+                        )
+                    tpl_entry_indices = matched[:n_fields]
+            elif call_tpl_bytes is not None or (template is None and self._template_bytes is not None):
+                si = self._sub_index if sub_index is None else int(sub_index)
+                sub_indices = [si] * n_fields
+
+        return {
+            "arr_2d": arr_2d,
+            "field_metas": field_metas,
+            "packing": eff_packing,
+            "bpv": eff_bpv,
+            "dec": eff_dec,
+            "precision": eff_prec,
+            "edition": eff_ed,
+            "edition_explicit": ed_explicit,
+            "key_overrides": eff_ko,
+            "call_tpl_bytes": call_tpl_bytes,
+            "call_tpl_path": call_tpl_path,
+            "uses_tpl_file": uses_tpl_file,
+            "sub_indices": sub_indices,
+            "tpl_entry_indices": tpl_entry_indices,
+        }
+
+    def _write_arrays(
+        self,
+        arrays: Sequence[xr.DataArray],
+        *,
+        strict: bool = True,
+        bundle_submessages: bool = False,
+        no_warn: bool | None = None,
+        wavefront_bytes: int | None = None,
+        global_meta: Mapping[str, Any] | None = None,
+    ) -> int:
+        """Encode multiple ``xarray.DataArray`` objects together, bundling across variables."""
+        all_vals: list[np.ndarray] = []
+        all_metas: list[dict[str, Any]] = []
+        all_si: list[int] = []
+        use_si = False
+        for da in arrays:
+            prep = self._prepare_array_fields(
+                da,
+                strict=strict,
+                bundle_submessages=bundle_submessages,
+                no_warn=no_warn,
+                wavefront_bytes=wavefront_bytes,
+                global_meta=global_meta,
+            )
+            arr_2d = prep["arr_2d"]
+            field_metas = prep["field_metas"]
+            if not field_metas:
+                continue
+            si_list = (
+                prep["tpl_entry_indices"]
+                if prep["tpl_entry_indices"] is not None
+                else prep["sub_indices"]
+            )
+            if si_list is not None:
+                use_si = True
+                all_si.extend(si_list)
+            for i, m in enumerate(field_metas):
+                all_vals.append(arr_2d[i])
+                all_metas.append(m)
+        if not all_vals:
+            return 0
+        return self.write_batch(
+            all_vals,
+            all_metas,
+            sub_index=(all_si if use_si else None),
+            bundle_submessages=bundle_submessages,
+            wavefront_bytes=wavefront_bytes,
+        )
+
+    def write_array(
+        self,
+        da: xr.DataArray,
+        *,
+        grib_keys: Mapping[str, Any] | None = None,
+        packing: str | None | Any = _UNSET,
+        bits_per_value: int | None | Any = _UNSET,
+        decimal_scale_factor: int | None | Any = _UNSET,
+        precision: int | Any = _UNSET,
+        edition: int | Any = _UNSET,
+        template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
+        sub_index: int | None = None,
+        key_overrides: Mapping[str, Any] | None = None,
+        strict: bool = True,
+        bundle_submessages: bool = False,
+        no_warn: bool | None = None,
+        wavefront_bytes: int | None = None,
+        pdt: int | float | str | None = None,
+        grid_type: str | None = None,
+        wave_spectra: Mapping[str, Any] | None = None,
+        quantize_bits: int | None = None,
+        quantize_mode: str | None = None,
+        num_threads: int | None = None,
+        _global_meta: Mapping[str, Any] | None = None,
+    ) -> int:
+        """Encode and stream an ``xarray.DataArray`` using zero-copy ``PyReadonlyArray`` borrowing."""
+        prep = self._prepare_array_fields(
+            da,
+            grib_keys=grib_keys,
+            packing=packing,
+            bits_per_value=bits_per_value,
+            decimal_scale_factor=decimal_scale_factor,
+            precision=precision,
+            edition=edition,
+            template=template,
+            sub_index=sub_index,
+            key_overrides=key_overrides,
+            strict=strict,
+            bundle_submessages=bundle_submessages,
+            no_warn=no_warn,
+            wavefront_bytes=wavefront_bytes,
+            pdt=pdt,
+            grid_type=grid_type,
+            wave_spectra=wave_spectra,
+            quantize_bits=quantize_bits,
+            quantize_mode=quantize_mode,
+            num_threads=num_threads,
+            global_meta=_global_meta,
+        )
+        arr_2d = prep["arr_2d"]
+        field_metas = prep["field_metas"]
+        n_fields = len(field_metas)
         if n_fields == 0:
             return 0
-        if uses_tpl_file:
-            if sub_index is not None:
-                if call_tpl_path is None and self._template_path is not None:
-                    tpl_entry_indices = [int(sub_index)] * n_fields
-                else:
-                    sub_indices = [int(sub_index)] * n_fields
-            else:
-                match_sn, match_cf, match_pid, fb_sn, fb_pid = _resolve_template_match_keys(
-                    var_name, da, eff_gk
-                )
-                if call_tpl_path is None:
-                    matched = self._rs.match_template_entries(
-                        short_name=match_sn,
-                        cf_var_name=match_cf,
-                        param_id=match_pid,
-                    )
-                    if not matched and (fb_sn is not None or fb_pid is not None):
-                        matched = self._rs.match_template_entries(
-                            short_name=fb_sn,
-                            cf_var_name=None,
-                            param_id=fb_pid,
-                        )
-                else:
-                    if _probe_file_metadata is None:
-                        raise RuntimeError("gribx._gribx_rs extension is not built")
-                    tpl_entries = _probe_file_metadata(
-                        os.fspath(call_tpl_path),
-                        prefer_local=False,
-                        definitions_path=self._definitions_path,
-                    )
-                    if not tpl_entries:
-                        raise ValueError(
-                            f"template file {os.fspath(call_tpl_path)!r} contains no valid GRIB messages"
-                        )
-                    matched = _match_entries_from_metas(tpl_entries, match_sn, match_cf, match_pid)
-                    if not matched and (fb_sn is not None or fb_pid is not None):
-                        matched = _match_entries_from_metas(tpl_entries, fb_sn, None, fb_pid)
-                if not matched:
-                    raise ValueError(
-                        f"no template messages matched variable '{var_name}' "
-                        f"(shortName={match_sn!r}, paramId={match_pid!r})"
-                    )
-                if strict and len(matched) != n_fields:
-                    raise ValueError(
-                        f"strict=True: variable '{var_name}' has {n_fields} field(s), "
-                        f"but template has {len(matched)} matching message(s)"
-                    )
-                if not strict and n_fields > len(matched):
-                    raise ValueError(
-                        f"variable '{var_name}' has {n_fields} field(s), "
-                        f"exceeding the {len(matched)} matching message(s) in template"
-                    )
-                tpl_entry_indices = matched[:n_fields]
-        elif call_tpl_bytes is not None or (template is None and self._template_bytes is not None):
-            si = self._sub_index if sub_index is None else int(sub_index)
-            sub_indices = [si] * n_fields
-
+        eff_bpv = prep["bpv"]
+        sub_indices = prep["sub_indices"]
+        tpl_entry_indices = prep["tpl_entry_indices"]
         step = self._wavefront_batch_size(
             n_messages=n_fields,
             points_per_message=(int(arr_2d.shape[1]) if arr_2d.ndim >= 2 else int(arr_2d.size)),
@@ -3233,7 +3388,7 @@ class GribWriter:
             wavefront_bytes=wavefront_bytes,
             bundle_submessages=bundle_submessages,
         )
-        eff_ed_arg = eff_ed if (ed_explicit or not uses_tpl_file) else None
+        eff_ed_arg = prep["edition"] if (prep["edition_explicit"] or not prep["uses_tpl_file"]) else None
         total_written = 0
         for w_start in range(0, n_fields, step):
             w_end = min(n_fields, w_start + step)
@@ -3241,18 +3396,18 @@ class GribWriter:
                 self._rs.write_batch_contiguous(
                     arr_2d[w_start:w_end],
                     field_metas[w_start:w_end],
-                    packing=eff_packing,
+                    packing=prep["packing"],
                     bits_per_value=eff_bpv,
-                    decimal_scale_factor=eff_dec,
-                    precision=eff_prec,
+                    decimal_scale_factor=prep["dec"],
+                    precision=prep["precision"],
                     definitions_path=self._definitions_path,
                     edition=eff_ed_arg,
-                    template_bytes=call_tpl_bytes,
-                    template_path=call_tpl_path,
+                    template_bytes=prep["call_tpl_bytes"],
+                    template_path=prep["call_tpl_path"],
                     sub_indices=(sub_indices[w_start:w_end] if sub_indices is not None else None),
                     tpl_entry_indices=(tpl_entry_indices[w_start:w_end] if tpl_entry_indices is not None else None),
                     match_spec=None,
-                    key_overrides=eff_ko,
+                    key_overrides=prep["key_overrides"],
                     bundle_submessages=bundle_submessages,
                 )
             )

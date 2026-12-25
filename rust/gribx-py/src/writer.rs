@@ -21,7 +21,6 @@ use gribx_core::encode::{
     WaveBinEncodingConfig, WavePeriodRangeSpec, WaveSpectraLimits, WaveSpectraMode,
     WaveSpectraSpec, DEFAULT_WRITE_WAVEFRONT_BYTES,
 };
-use gribx_core::grids_ext::ExtendedGridSpec;
 use gribx_core::progress::{ProgressReporter, WriteProgress};
 use gribx_core::{
     EncodeError, EncodeJob, EnsembleSpec, Grib2EncodeSpec, GridSpec, InputValues, JumpInfo,
@@ -30,11 +29,12 @@ use gribx_core::{
 use gribx_registry::Registry;
 
 use super::{
-    call_py_progress_detached, detect_py_child_worker, encode_err_to_py, extract_bytes_slice,
-    extract_input_values, ko_then_meta_item, load_registry_with_opt_overlay, make_stderr_reporter,
-    merge_pydicts, parse_grib1_encode_spec, parse_grib1_packing, parse_grib1_template_overrides,
-    parse_grib2_encode_spec, parse_packing_spec, parse_progress_arg, parse_template_overrides,
-    path_target_name, write_progress_to_pydict, PyJumpInfo, PyProgressArg, SendBytes, SendValues,
+    call_py_progress_detached, detect_py_child_worker, dict_opt_item, encode_err_to_py,
+    extract_bytes_slice, extract_input_values, ko_then_meta_item, load_registry_with_opt_overlay,
+    make_stderr_reporter, merge_pydicts, parse_grib1_encode_spec, parse_grib1_packing,
+    parse_grib1_template_overrides, parse_grib2_encode_spec, parse_packing_spec,
+    parse_progress_arg, parse_template_overrides, path_target_name, write_progress_to_pydict,
+    PyJumpInfo, PyProgressArg, SendBytes, SendValues,
 };
 use crate::ffi::{detach_scoped, detach_serial};
 
@@ -688,33 +688,19 @@ fn write_grib_from_template_file<'py>(
     Ok(out)
 }
 
-fn dict_opt_item_local<'py>(
-    d: &Bound<'py, PyDict>,
-    keys: &[&str],
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    for &k in keys {
-        if let Some(v) = d.get_item(k)? {
-            if !v.is_none() {
-                return Ok(Some(v));
-            }
-        }
-    }
-    Ok(None)
-}
-
 fn dict_opt_val<'py, T>(d: &Bound<'py, PyDict>, keys: &[&str]) -> PyResult<Option<T>>
 where
     T: for<'a> pyo3::FromPyObject<'a, 'py>,
     for<'a> <T as pyo3::FromPyObject<'a, 'py>>::Error: Into<PyErr>,
 {
-    match dict_opt_item_local(d, keys)? {
+    match dict_opt_item(d, keys)? {
         Some(v) => v.extract::<T>().map(Some).map_err(Into::into),
         None => Ok(None),
     }
 }
 
 fn dict_opt_int_checked(d: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<Option<i64>> {
-    let Some(v) = dict_opt_item_local(d, keys)? else {
+    let Some(v) = dict_opt_item(d, keys)? else {
         return Ok(None);
     };
     if v.is_instance_of::<pyo3::types::PyBool>() {
@@ -747,11 +733,11 @@ fn ws_opt_item<'py>(
     keys: &[&str],
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     if let Some(p) = primary {
-        if let Some(v) = dict_opt_item_local(p, keys)? {
+        if let Some(v) = dict_opt_item(p, keys)? {
             return Ok(Some(v));
         }
     }
-    dict_opt_item_local(fallback, keys)
+    dict_opt_item(fallback, keys)
 }
 
 fn ws_opt_val<'py, T>(
@@ -871,7 +857,7 @@ fn merge_pool_config(acc: &mut ParsedPoolArgs, next: ParsedPoolArgs) -> PyResult
 }
 
 fn parse_pdt_num_checked(d: &Bound<'_, PyDict>) -> PyResult<Option<u16>> {
-    let Some(v) = dict_opt_item_local(d, &["productDefinitionTemplateNumber", "pdt"])? else {
+    let Some(v) = dict_opt_item(d, &["productDefinitionTemplateNumber", "pdt"])? else {
         return Ok(None);
     };
     let pdt_u16 = if v.is_instance_of::<pyo3::types::PyBool>() {
@@ -1282,36 +1268,7 @@ fn build_wave_period_range_from_dicts(
     Ok(Some(spec))
 }
 
-fn sync_extended_grid_time(spec: &mut Grib2EncodeSpec, d: &Bound<'_, PyDict>) -> PyResult<()> {
-    let has_explicit_year = dict_opt_item_local(d, &["year"])?.is_some();
-    if has_explicit_year {
-        return Ok(());
-    }
-    if let Some(ref mut ext_grid) = spec.extended_grid {
-        match ext_grid {
-            ExtendedGridSpec::Hovmoller(ref mut g) => {
-                g.year = spec.year;
-                g.month = spec.month;
-                g.day = spec.day;
-                g.hour = spec.hour;
-                g.minute = spec.minute;
-                g.second = spec.second;
-            }
-            ExtendedGridSpec::TimeSection(ref mut g) => {
-                g.year = spec.year;
-                g.month = spec.month;
-                g.day = spec.day;
-                g.hour = spec.hour;
-                g.minute = spec.minute;
-                g.second = spec.second;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn parse_grib2_spec_with_wave_extensions(
+pub(crate) fn parse_grib2_spec_with_wave_extensions(
     eff_meta: Option<&Bound<'_, PyDict>>,
     n_values: usize,
     reg: &Registry,
@@ -1320,14 +1277,14 @@ fn parse_grib2_spec_with_wave_extensions(
         return parse_grib2_encode_spec(None, n_values, reg);
     };
     let pdt = parse_pdt_num_checked(d)?;
-    let ws_obj = dict_opt_item_local(d, &["waveSpectra", "wave_spectra"])?;
+    let ws_obj = dict_opt_item(d, &["waveSpectra", "wave_spectra"])?;
     let ws_dict = match ws_obj.as_ref() {
         Some(obj) => Some(obj.cast::<PyDict>().map_err(|_| {
             PyValueError::new_err("waveSpectra must be a dict mapping wave bin specification keys")
         })?),
         None => None,
     };
-    let wpr_obj = dict_opt_item_local(d, &["wavePeriodRange", "wave_period_range"])?;
+    let wpr_obj = dict_opt_item(d, &["wavePeriodRange", "wave_period_range"])?;
     let wpr_dict = match wpr_obj.as_ref() {
         Some(obj) => Some(obj.cast::<PyDict>().map_err(|_| {
             PyValueError::new_err("wavePeriodRange must be a dict mapping period interval keys")
@@ -1370,7 +1327,6 @@ fn parse_grib2_spec_with_wave_extensions(
         spec.wave_period_range = wpr_spec;
     }
 
-    sync_extended_grid_time(&mut spec, d)?;
     Ok(spec)
 }
 
