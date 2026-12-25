@@ -1384,22 +1384,33 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
 
 #[inline]
 fn spectral_truncation_count(j: u32, k: u32, m: u32) -> usize {
-    if j == k && j == m {
-        ((j as usize) + 1) * ((j as usize) + 2)
+    let total: u128 = if j == k && j == m {
+        let j1 = u128::from(j) + 1;
+        j1 * (j1 + 1)
     } else {
-        let m_u = m as usize;
-        let k_u = k as usize;
-        let j_u = j as usize;
-        // General pentagonal truncation complex coefficient pair count * 2
-        let mut pairs = 0usize;
-        for mm in 0..=m_u {
-            let n_max = k_u.min(j_u + mm);
-            if n_max >= mm {
-                pairs += n_max - mm + 1;
-            }
+        // Closed-form arithmetic series for pentagonal truncation coefficient count:
+        // sum_{mm=0..=m} max(0, min(k, j + mm) - mm + 1) * 2
+        let j_u = u128::from(j);
+        let k_u = u128::from(k);
+        let m_u = u128::from(m);
+        let mut pairs = 0u128;
+        let a = if k_u >= j_u {
+            let m1 = m_u.min(k_u - j_u);
+            pairs += (m1 + 1) * (j_u + 1);
+            k_u - j_u + 1
+        } else {
+            0
+        };
+        let b = m_u.min(k_u);
+        if a <= b {
+            let count = b - a + 1;
+            let first = k_u - a + 1;
+            let last = k_u - b + 1;
+            pairs += count * (first + last) / 2;
         }
         pairs * 2
-    }
+    };
+    usize::try_from(total).unwrap_or(usize::MAX)
 }
 
 /// Match `ecCodes` `LatlonIncrement.cc:76-114`.
@@ -3330,5 +3341,54 @@ mod tests {
         assert!((g_7.earth_minor_axis_metres.unwrap() - min7).abs() < 1e-12);
         assert!((maj7 - 6_378_000.0).abs() < 1e-12);
         assert!((min7 - 6_356_750.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn spectral_truncation_count_o1_parity_and_overflow_safety() {
+        fn naive_spectral_count(j: u32, k: u32, m: u32) -> usize {
+            let mut pairs = 0usize;
+            for mm in 0..=m as usize {
+                let n_max = (k as usize).min((j as usize) + mm);
+                if n_max >= mm {
+                    pairs += n_max - mm + 1;
+                }
+            }
+            pairs * 2
+        }
+
+        for j in [0u32, 1, 3, 5, 11, 21] {
+            for k in [0u32, 1, 3, 6, 10, 21] {
+                for m in [0u32, 1, 3, 5, 10, 25] {
+                    assert_eq!(
+                        spectral_truncation_count(j, k, m),
+                        naive_spectral_count(j, k, m),
+                        "mismatch at ({j}, {k}, {m})"
+                    );
+                }
+            }
+        }
+
+        // Issue #236 MRE: O(1) without hang or overflow panic
+        assert_eq!(spectral_truncation_count(0, 1, u32::MAX), 4);
+        assert_eq!(
+            spectral_truncation_count(u32::MAX, u32::MAX, u32::MAX),
+            usize::MAX
+        );
+
+        let mut sec3 = vec![0u8; 28];
+        sec3[0..4].copy_from_slice(&28u32.to_be_bytes());
+        sec3[4] = 3;
+        sec3[12..14].copy_from_slice(&50u16.to_be_bytes()); // GDT 3.50
+        sec3[14..18].copy_from_slice(&u32::MAX.to_be_bytes());
+        sec3[18..22].copy_from_slice(&u32::MAX.to_be_bytes());
+        sec3[22..26].copy_from_slice(&u32::MAX.to_be_bytes());
+        let g_max = parse_grib2_grid(&sec3, 0);
+        assert_eq!(g_max.number_of_points, usize::MAX);
+
+        sec3[14..18].copy_from_slice(&0u32.to_be_bytes());
+        sec3[18..22].copy_from_slice(&1u32.to_be_bytes());
+        sec3[22..26].copy_from_slice(&u32::MAX.to_be_bytes());
+        let g_m = parse_grib2_grid(&sec3, 0);
+        assert_eq!(g_m.number_of_points, 4);
     }
 }

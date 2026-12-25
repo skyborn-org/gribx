@@ -82,8 +82,22 @@ pub fn compute_truncations(
     ni: usize,
     nj: usize,
 ) -> (Vec<isize>, Vec<isize>) {
-    let mut itrunc = vec![0isize; nj + 1];
-    let mut jtrunc = vec![0isize; ni + 1];
+    compute_truncations_bounded(trunc_type, ni, nj, ni, nj)
+}
+
+/// Compute limit wavenumber tables truncated to `0..=min(nj, max_j)` and `0..=min(ni, max_i)`
+/// using the full `(ni, nj)` truncation geometry.
+pub(crate) fn compute_truncations_bounded(
+    trunc_type: BiFourierTruncationType,
+    ni: usize,
+    nj: usize,
+    max_i: usize,
+    max_j: usize,
+) -> (Vec<isize>, Vec<isize>) {
+    let len_j = nj.min(max_j).saturating_add(1);
+    let len_i = ni.min(max_i).saturating_add(1);
+    let mut itrunc = vec![0isize; len_j];
+    let mut jtrunc = vec![0isize; len_i];
 
     match trunc_type {
         BiFourierTruncationType::Elliptic => {
@@ -92,11 +106,13 @@ pub fn compute_truncations(
                 itrunc[0] = ni as isize;
             } else {
                 itrunc[0] = ni as isize;
-                itrunc[nj] = 0;
+                if nj < len_j {
+                    itrunc[nj] = 0;
+                }
                 let nj_f = nj as f64;
                 let ni_f = ni as f64;
                 let nj2 = nj_f * nj_f;
-                for (j, slot) in itrunc.iter_mut().enumerate().take(nj).skip(1) {
+                for (j, slot) in itrunc.iter_mut().enumerate().take(nj.min(len_j)).skip(1) {
                     let jf = j as f64;
                     let zi = (ni_f / nj_f) * (nj2 - jf * jf).max(0.0).sqrt();
                     *slot = (zi + ZEPS) as isize;
@@ -106,11 +122,13 @@ pub fn compute_truncations(
                 jtrunc[0] = nj as isize;
             } else {
                 jtrunc[0] = nj as isize;
-                jtrunc[ni] = 0;
+                if ni < len_i {
+                    jtrunc[ni] = 0;
+                }
                 let ni_f = ni as f64;
                 let nj_f = nj as f64;
                 let ni2 = ni_f * ni_f;
-                for (i, slot) in jtrunc.iter_mut().enumerate().take(ni).skip(1) {
+                for (i, slot) in jtrunc.iter_mut().enumerate().take(ni.min(len_i)).skip(1) {
                     let if_ = i as f64;
                     let zj = (nj_f / ni_f) * (ni2 - if_ * if_).max(0.0).sqrt();
                     *slot = (zj + ZEPS) as isize;
@@ -125,21 +143,171 @@ pub fn compute_truncations(
             if nj == 0 {
                 itrunc[0] = -1;
             } else {
+                let ni_u = ni as u128;
+                let nj_u = nj as u128;
                 for (j, slot) in itrunc.iter_mut().enumerate() {
-                    *slot = (ni as isize) - ((j * ni) / nj) as isize;
+                    *slot = (ni as isize) - (((j as u128) * ni_u) / nj_u) as isize;
                 }
             }
             if ni == 0 {
                 jtrunc[0] = -1;
             } else {
+                let ni_u = ni as u128;
+                let nj_u = nj as u128;
                 for (i, slot) in jtrunc.iter_mut().enumerate() {
-                    *slot = (nj as isize) - ((i * nj) / ni) as isize;
+                    *slot = (nj as isize) - (((i as u128) * nj_u) / ni_u) as isize;
                 }
             }
         }
     }
 
     (itrunc, jtrunc)
+}
+
+#[inline]
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+#[inline]
+fn rectangle_coeff_count_u128(ni: u128, nj: u128) -> Option<u128> {
+    ni.checked_add(1)?
+        .checked_mul(nj.checked_add(1)?)?
+        .checked_mul(4)
+}
+
+#[inline]
+fn diamond_coeff_count_u128(ni: u128, nj: u128) -> Option<u128> {
+    if nj == 0 {
+        return Some(0);
+    }
+    let g = gcd_u128(ni, nj);
+    let inner = ni
+        .checked_mul(nj)?
+        .checked_add(ni)?
+        .checked_add(nj.checked_mul(3)?)?
+        .checked_add(2)?
+        .checked_sub(g)?;
+    inner.checked_mul(2)
+}
+
+/// O(1) allocation-free lower and upper bounds on Bi-Fourier spectral coefficient count.
+pub(crate) fn bifourier_coeff_bounds(
+    trunc_type: BiFourierTruncationType,
+    bif_i: usize,
+    bif_j: usize,
+) -> Result<(usize, usize), DecodeError> {
+    let ni = bif_i as u128;
+    let nj = bif_j as u128;
+    let overflow = || DecodeError::InvalidData {
+        msg: "Bi-Fourier coefficient count overflow".to_string(),
+    };
+    let (min_u, max_u) = match trunc_type {
+        BiFourierTruncationType::Rectangle => {
+            let c = rectangle_coeff_count_u128(ni, nj).ok_or_else(overflow)?;
+            (c, c)
+        }
+        BiFourierTruncationType::Diamond => {
+            let c = diamond_coeff_count_u128(ni, nj).ok_or_else(overflow)?;
+            (c, c)
+        }
+        BiFourierTruncationType::Elliptic => {
+            if nj == 0 {
+                let c = ni
+                    .checked_add(1)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(overflow)?;
+                (c, c)
+            } else if ni == 0 {
+                let c = nj
+                    .checked_add(1)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(overflow)?;
+                (c, c)
+            } else {
+                // Since sqrt(nj^2 - j^2) >= nj - j for all 0 <= j <= nj,
+                // itrunc_elliptic[j] >= floor(ni * (nj - j) / nj), yielding a tight
+                // closed-form lower bound >= 2 * (ni * nj + ni + nj + 2).
+                let tri = ni
+                    .checked_mul(nj)
+                    .and_then(|v| v.checked_add(ni))
+                    .and_then(|v| v.checked_add(nj))
+                    .and_then(|v| v.checked_add(2))
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or_else(overflow)?;
+                let axes = ni
+                    .max(nj)
+                    .checked_add(1)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(overflow)?;
+                let min_u = tri.max(axes);
+                let max_u = rectangle_coeff_count_u128(ni, nj).unwrap_or(u128::MAX);
+                (min_u, max_u)
+            }
+        }
+    };
+    let min_vals = usize::try_from(min_u).map_err(|_| overflow())?;
+    let max_vals = usize::try_from(max_u).unwrap_or(usize::MAX);
+    Ok((min_vals, max_vals))
+}
+
+/// Allocation-free exact Bi-Fourier spectral coefficient count with overflow checking.
+pub(crate) fn checked_bifourier_coeff_count(
+    trunc_type: BiFourierTruncationType,
+    bif_i: usize,
+    bif_j: usize,
+) -> Result<usize, DecodeError> {
+    let ni = bif_i as u128;
+    let nj = bif_j as u128;
+    let overflow = || DecodeError::InvalidData {
+        msg: "Bi-Fourier coefficient count overflow".to_string(),
+    };
+    let total = match trunc_type {
+        BiFourierTruncationType::Rectangle => {
+            rectangle_coeff_count_u128(ni, nj).ok_or_else(overflow)?
+        }
+        BiFourierTruncationType::Diamond => {
+            diamond_coeff_count_u128(ni, nj).ok_or_else(overflow)?
+        }
+        BiFourierTruncationType::Elliptic => {
+            if nj == 0 {
+                ni.checked_add(1)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(overflow)?
+            } else if ni == 0 {
+                nj.checked_add(1)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(overflow)?
+            } else {
+                const ZEPS: f64 = 1.0e-10;
+                let mut sum = ni
+                    .checked_add(1)
+                    .and_then(|v| v.checked_mul(4))
+                    .and_then(|v| v.checked_add(4))
+                    .ok_or_else(overflow)?;
+                let nj_f = bif_j as f64;
+                let ni_f = bif_i as f64;
+                let nj2 = nj_f * nj_f;
+                for j in 1..bif_j {
+                    let jf = j as f64;
+                    let zi = (ni_f / nj_f) * (nj2 - jf * jf).max(0.0).sqrt();
+                    let lim = (zi + ZEPS) as u128;
+                    let row = lim
+                        .checked_add(1)
+                        .and_then(|v| v.checked_mul(4))
+                        .ok_or_else(overflow)?;
+                    sum = sum.checked_add(row).ok_or_else(overflow)?;
+                }
+                sum
+            }
+        }
+    };
+    usize::try_from(total).map_err(|_| overflow())
 }
 
 #[inline]
@@ -168,14 +336,7 @@ pub fn bifourier_coeff_count(
     bif_i: usize,
     bif_j: usize,
 ) -> usize {
-    let (itrunc, _) = compute_truncations(trunc_type, bif_i, bif_j);
-    let mut n_vals = 0usize;
-    for &lim in &itrunc {
-        if lim >= 0 {
-            n_vals += 4 * (lim as usize + 1);
-        }
-    }
-    n_vals
+    checked_bifourier_coeff_count(trunc_type, bif_i, bif_j).unwrap_or(usize::MAX)
 }
 
 /// Number of unpacked subset coefficients for the given Bi-Fourier truncation and sub-truncation.
@@ -381,15 +542,33 @@ pub fn decode_grib2_bifourier_complex(
     let sub_j = u16_be(&tpl[17..19]) as usize;
     let fmt = BifFloatFormat::from_code(tpl[23])?;
 
-    let (itrunc_bif, _) = compute_truncations(bif_trunc_type, bif_i, bif_j);
-    let (itrunc_sub, jtrunc_sub) = compute_truncations(sub_trunc_type, sub_i, sub_j);
-
-    let mut n_vals_bif = 0usize;
-    for &lim in &itrunc_bif {
-        if lim >= 0 {
-            n_vals_bif += 4 * (lim as usize + 1);
-        }
+    let (min_vals, max_vals) = bifourier_coeff_bounds(bif_trunc_type, bif_i, bif_j)?;
+    if n_points != 0 && (n_points < min_vals || n_points > max_vals) {
+        return Err(DecodeError::InvalidData {
+            msg: if min_vals == max_vals {
+                format!(
+                    "Template 5.53 computed coefficient count {min_vals} != Section 3 numberOfDataPoints {n_points}"
+                )
+            } else {
+                format!(
+                    "Template 5.53 Section 3 numberOfDataPoints {n_points} outside coefficient bounds {min_vals}..={max_vals}"
+                )
+            },
+        });
     }
+    let required_out = if n_points != 0 {
+        n_points.max(min_vals)
+    } else {
+        min_vals
+    };
+    if out.len() < required_out {
+        return Err(DecodeError::BufferTooSmall {
+            expected: required_out,
+            actual: out.len(),
+        });
+    }
+
+    let n_vals_bif = checked_bifourier_coeff_count(bif_trunc_type, bif_i, bif_j)?;
     if n_points != 0 && n_vals_bif != n_points {
         return Err(DecodeError::InvalidData {
             msg: format!(
@@ -403,6 +582,10 @@ pub fn decode_grib2_bifourier_complex(
             actual: out.len(),
         });
     }
+
+    let (itrunc_bif, _) = compute_truncations_bounded(bif_trunc_type, bif_i, bif_j, 0, bif_j);
+    let (itrunc_sub, jtrunc_sub) =
+        compute_truncations_bounded(sub_trunc_type, sub_i, sub_j, bif_i, bif_j);
 
     let n_vals_sub = bifourier_sub_count(
         &itrunc_bif,
@@ -819,6 +1002,88 @@ sys.stdout.buffer.write(struct.pack(f'<{len(vals)}d', *vals))
         .unwrap();
         for (i, (&g, &e)) in gx_from_ours.iter().zip(ec_from_ours.iter()).enumerate() {
             assert_eq!(g, e, "encoder->ecCodes 5.53 mismatch at {i}: {g} vs {e}");
+        }
+    }
+
+    #[test]
+    fn bifourier_coeff_count_and_bounds_match_compute_truncations() {
+        fn brute_count(trunc_type: BiFourierTruncationType, ni: usize, nj: usize) -> usize {
+            let (itrunc, _) = compute_truncations(trunc_type, ni, nj);
+            itrunc
+                .iter()
+                .filter(|&&lim| lim >= 0)
+                .map(|&lim| 4 * (lim as usize + 1))
+                .sum()
+        }
+
+        for trunc in [
+            BiFourierTruncationType::Rectangle,
+            BiFourierTruncationType::Diamond,
+            BiFourierTruncationType::Elliptic,
+        ] {
+            for ni in [0usize, 1, 2, 3, 4, 7, 15, 31] {
+                for nj in [0usize, 1, 2, 3, 4, 7, 15, 31] {
+                    let expected = brute_count(trunc, ni, nj);
+                    let got = checked_bifourier_coeff_count(trunc, ni, nj).unwrap();
+                    assert_eq!(got, expected, "count mismatch for {trunc:?} ({ni}, {nj})");
+                    let (lo, hi) = bifourier_coeff_bounds(trunc, ni, nj).unwrap();
+                    assert!(
+                        lo <= expected && expected <= hi,
+                        "bounds ({lo}, {hi}) failed to bracket {expected} for {trunc:?} ({ni}, {nj})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bifourier_decode_rejects_huge_truncation_without_allocation() {
+        let mut tpl = vec![0u8; 24];
+        tpl[8] = 16; // bpv
+        tpl[9] = 77; // sub_trunc Rectangle
+        tpl[15..17].copy_from_slice(&1u16.to_be_bytes());
+        tpl[17..19].copy_from_slice(&1u16.to_be_bytes());
+        tpl[23] = 1; // IEEE32
+
+        let sub = SubmessageRef {
+            msg_offset: 0,
+            msg_len: 128,
+            sub_index: 0,
+            edition: 2,
+            discipline: 0,
+            sections: [None; 8],
+            md5_grid_section: [0; 16],
+        };
+
+        for trunc_code in [77u32, 88, 99] {
+            let mut grid = GridInfo::default();
+            grid.grid_definition_template_number = 63;
+            grid.grid_type = "lambert_bf".to_string();
+            grid.j_param = Some(2_000_000);
+            grid.k_param = Some(2_000_000);
+            grid.m_param = Some(trunc_code);
+
+            let mut out = vec![0.0_f64; 4];
+            let mut os = OutputSlice::F64(&mut out);
+            let err =
+                decode_grib2_bifourier_complex(&[], &tpl, &[0u8; 32], &sub, &grid, 4, &mut os)
+                    .unwrap_err();
+            assert!(matches!(err, DecodeError::InvalidData { .. }));
+
+            let mut os2 = OutputSlice::F64(&mut out);
+            let err2 =
+                decode_grib2_bifourier_complex(&[], &tpl, &[0u8; 32], &sub, &grid, 0, &mut os2)
+                    .unwrap_err();
+            assert!(matches!(err2, DecodeError::BufferTooSmall { .. }));
+
+            // u32::MAX overflow guard
+            grid.j_param = Some(u32::MAX);
+            grid.k_param = Some(u32::MAX);
+            let mut os3 = OutputSlice::F64(&mut out);
+            let err3 =
+                decode_grib2_bifourier_complex(&[], &tpl, &[0u8; 32], &sub, &grid, 4, &mut os3)
+                    .unwrap_err();
+            assert!(matches!(err3, DecodeError::InvalidData { .. }));
         }
     }
 }
