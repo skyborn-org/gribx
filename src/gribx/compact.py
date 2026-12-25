@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from . import GribArrowArray, GribDlpackBuffer, _open_lightweight_grib_index
+from . import GribArrowArray, GribArrowStream, GribDlpackBuffer, _open_lightweight_grib_index
 
 sys.dont_write_bytecode = True
 
@@ -161,17 +161,131 @@ def decode_arrow(
     )
 
 
+def _normalize_indices_arg(indices: int | Sequence[int] | slice | None, total: int) -> list[int] | None:
+    if indices is None:
+        return None
+    if isinstance(indices, bool):
+        raise TypeError("indices must be an int, sequence of ints, slice, or None, not bool")
+    if isinstance(indices, slice):
+        return list(range(*indices.indices(total)))
+    if isinstance(indices, int):
+        return [indices]
+    if isinstance(indices, np.ndarray):
+        if indices.ndim != 1:
+            raise ValueError(f"indices array must be 1D, got shape {indices.shape}")
+        return [int(v) for v in indices.tolist()]
+    return [int(v) for v in indices]
+
+
+def decode_arrow_stream(
+    source: Any,
+    indices: int | Sequence[int] | slice | None = None,
+    *,
+    dtype: str = "float32",
+    apply_alternative_row_scan: bool = False,
+    include_coords: bool = False,
+    metadata_keys: Sequence[str] | None = None,
+    batch_size: int = 1,
+    **kwargs: Any,
+) -> GribArrowStream:
+    """Export one or more GRIB submessages as an Arrow RecordBatch C Stream (``__arrow_c_stream__``)."""
+    idx = _open_lightweight_grib_index(source, **kwargs)
+    sel = _normalize_indices_arg(indices, len(idx))
+    keys = list(metadata_keys) if metadata_keys is not None else None
+    return idx.decode_arrow_stream(
+        sel,
+        dtype=dtype,
+        apply_alternative_row_scan=apply_alternative_row_scan,
+        include_coords=include_coords,
+        metadata_keys=keys,
+        batch_size=batch_size,
+    )
+
+
+def extract_points_arrow_stream(
+    source: Any,
+    lats: Any,
+    lons: Any,
+    *,
+    indices: int | Sequence[int] | slice | None = None,
+    dtype: str = "float64",
+    apply_alternative_row_scan: bool = False,
+    include_coords: bool = True,
+    metadata_keys: Sequence[str] | None = None,
+    batch_size: int = 64,
+    **kwargs: Any,
+) -> GribArrowStream:
+    """Extract nearest grid points across GRIB messages as an Arrow RecordBatch C Stream."""
+    idx = _open_lightweight_grib_index(source, **kwargs)
+    sel = _normalize_indices_arg(indices, len(idx))
+    lats_arr = np.atleast_1d(np.asarray(lats, dtype=np.float64)).ravel()
+    lons_arr = np.atleast_1d(np.asarray(lons, dtype=np.float64)).ravel()
+    if lats_arr.shape != lons_arr.shape:
+        raise ValueError(f"lats shape {lats_arr.shape} must match lons shape {lons_arr.shape}")
+
+    keys = list(metadata_keys) if metadata_keys is not None else None
+    if len(idx) == 0 or lats_arr.size == 0 or (sel is not None and len(sel) == 0):
+        empty_f64 = np.empty(0, dtype=np.float64)
+        return idx.extract_points_arrow_stream(
+            sel if sel is not None else [],
+            np.empty(0, dtype=np.int64),
+            dtype=dtype,
+            apply_alternative_row_scan=apply_alternative_row_scan,
+            latitudes=empty_f64 if include_coords else None,
+            longitudes=empty_f64 if include_coords else None,
+            metadata_keys=keys,
+            batch_size=batch_size,
+        )
+
+    ref_msg = sel[0] if sel is not None else 0
+    flat_indices: list[int] = []
+    near_lats: list[float] = []
+    near_lons: list[float] = []
+    for lat_q, lon_q in zip(lats_arr.tolist(), lons_arr.tolist()):
+        pt_idx, pt_lat, pt_lon = idx.nearest_point(ref_msg, float(lat_q), float(lon_q))
+        flat_indices.append(int(pt_idx))
+        near_lats.append(float(pt_lat))
+        near_lons.append(float(pt_lon))
+
+    return idx.extract_points_arrow_stream(
+        sel,
+        np.asarray(flat_indices, dtype=np.int64),
+        dtype=dtype,
+        apply_alternative_row_scan=apply_alternative_row_scan,
+        latitudes=np.asarray(near_lats, dtype=np.float64) if include_coords else None,
+        longitudes=np.asarray(near_lons, dtype=np.float64) if include_coords else None,
+        metadata_keys=keys,
+        batch_size=batch_size,
+    )
+
+
 def _normalize_dlpack_dtype(dtype: Any) -> str | None:
     if dtype is None:
         return None
     if isinstance(dtype, str):
         return dtype
+    name_attr = getattr(dtype, "name", None) or getattr(dtype, "__name__", None)
+    text = str(dtype)
+    if name_attr == "bfloat16" or text in ("torch.bfloat16", "bfloat16"):
+        return "bfloat16"
+    if text in ("torch.float16", "float16"):
+        return "float16"
+    if text in ("torch.float32", "float32"):
+        return "float32"
+    if text in ("torch.float64", "float64"):
+        return "float64"
     np_dt = np.dtype(dtype)
+    if np_dt == np.dtype("float16"):
+        return "float16"
     if np_dt == np.dtype("float32"):
         return "float32"
     if np_dt == np.dtype("float64"):
         return "float64"
-    raise ValueError(f"unsupported dtype {dtype!r}, expected 'float32', 'float64', or None")
+    if getattr(np_dt, "name", None) == "bfloat16":
+        return "bfloat16"
+    raise ValueError(
+        f"unsupported dtype {dtype!r}, expected 'float16', 'bfloat16', 'float32', 'float64', or None"
+    )
 
 
 def decode_dlpack(

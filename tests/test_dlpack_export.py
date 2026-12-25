@@ -17,6 +17,7 @@ DLPACK_FLAG_READ_ONLY = 1 << 0
 DLPACK_FLAG_IS_COPIED = 1 << 1
 K_DL_CPU = 1
 K_DL_FLOAT = 2
+K_DL_BFLOAT = 4
 
 
 class _DLPackVersion(ctypes.Structure):
@@ -497,3 +498,209 @@ def test_dlpack_auto_dtype_preserves_64bit_ieee_grib1_and_spectral() -> None:
     assert arr_sh_64.dtype == np.float64
     np.testing.assert_array_equal(arr_sh_64.ravel(), sh_vals)
     assert np.from_dlpack(gribx.decode_dlpack(msg_sh_32, 0)).dtype == np.float32
+
+
+def _ref_f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    """Reference IEEE-754 f32 -> bfloat16 round-to-nearest-even + NaN quietening."""
+    bits = np.asarray(arr, dtype=np.float32).view(np.uint32)
+    is_nan = (bits & np.uint32(0x7FFF_FFFF)) > np.uint32(0x7F80_0000)
+    nan_out = ((bits >> np.uint32(16)) | np.uint32(0x0040)).astype(np.uint16)
+    bias = ((bits >> np.uint32(16)) & np.uint32(1)) + np.uint32(0x7FFF)
+    norm_out = ((bits.astype(np.uint64) + bias.astype(np.uint64)) >> np.uint64(16)).astype(np.uint16)
+    return np.where(is_nan, nan_out, norm_out)
+
+
+def test_dlpack_float16_bit_exact_and_pep3118() -> None:
+    baseline = gribx.dlpack_live_buffer_count()
+    # Cover normals, ties-to-even, subnormals, underflow, max finite f16, overflow, +/-0, +/-Inf, NaN.
+    edge_vals = np.array(
+        [
+            0.0,
+            -0.0,
+            1.0,
+            -2.5,
+            1.0 + 2.0**-11,  # tie -> even (0x3C00)
+            1.0 + 3.0 * 2.0**-11,  # tie -> even (0x3C02)
+            2.0**-24,  # smallest f16 subnormal
+            -(2.0**-24),
+            2.0**-25,  # exact half of smallest subnormal -> 0.0
+            np.nextafter(np.float32(2.0**-25), np.float32(1.0)),  # -> smallest subnormal
+            1023.5 * (2.0**-24),  # subnormal -> smallest normal carry (0x0400)
+            65504.0,  # max finite f16
+            65520.0,  # tie -> +Inf
+            -65520.0,  # tie -> -Inf
+            np.inf,
+            -np.inf,
+            np.nan,
+            273.15,
+        ],
+        dtype=np.float32,
+    )
+    msg_ieee = gribx.encode_grib2_message(
+        edge_vals, _grid_meta(6, 3), packing="ieee", precision=1
+    )
+
+    buf16 = gribx.decode_dlpack(msg_ieee, 0, dtype="float16")
+    assert buf16.dtype == "float16"
+    assert buf16.itemsize == 2
+    assert buf16.shape == [3, 6]
+    assert buf16.strides == [6, 1]
+    assert buf16.byte_strides == [12, 2]
+
+    arr16 = np.from_dlpack(buf16)
+    assert arr16.dtype == np.float16
+    assert arr16.shape == (3, 6)
+    assert arr16.ctypes.data == buf16.data_ptr
+    expected16 = edge_vals.astype(np.float16).reshape(3, 6)
+    np.testing.assert_array_equal(arr16.view(np.uint16), expected16.view(np.uint16))
+
+    # PEP 3118 memoryview exposes format 'e' (IEEE binary16) zero-copy.
+    mv = memoryview(buf16)
+    assert mv.format == "e"
+    assert mv.itemsize == 2
+    assert mv.shape == (3, 6)
+    assert np.asarray(buf16).ctypes.data == buf16.data_ptr
+    mv.release()
+
+    # DLPack v1.0 capsule reports kDLFloat=2, bits=16, lanes=1.
+    cap = buf16.__dlpack__(max_version=(1, 0), copy=True)
+    raw = _PY.PyCapsule_GetPointer(cap, b"dltensor_versioned")
+    managed = ctypes.cast(raw, ctypes.POINTER(_DLManagedTensorVersioned))
+    assert (
+        managed.contents.dl_tensor.dtype.code,
+        managed.contents.dl_tensor.dtype.bits,
+        managed.contents.dl_tensor.dtype.lanes,
+    ) == (K_DL_FLOAT, 16, 1)
+    assert _PY.PyCapsule_SetName(cap, b"used_dltensor_versioned") == 0
+    managed.contents.deleter(managed)
+    del cap
+
+    # Batch export with numpy.float16 dtype and aliases ('f16', 'half') + missing_value.
+    stream, _ = _make_sample_grib_stream()
+    idx = gribx.GribIndex.from_bytes(stream)
+    ref_f32 = idx.decode_batch([0, 1, 2], dtype="float32").reshape(3, 3, 4)
+    for dt_arg in ("float16", "f16", "half", np.float16):
+        batch16 = gribx.decode_dlpack(idx, [0, 1, 2], dtype=dt_arg)
+        assert batch16.dtype == "float16"
+        assert batch16.shape == [3, 3, 4]
+        got = np.from_dlpack(batch16)
+        np.testing.assert_array_equal(got.view(np.uint16), ref_f32.astype(np.float16).view(np.uint16))
+        del got, batch16
+
+    # 64-bit IEEE GRIB direct f64 -> f16 avoids double rounding at tie boundary.
+    val_tie_above = np.array(
+        [1.0 + 2.0**-11 + 2.0**-40, 1.0 + 2.0**-11, 2.0**-25 + 2.0**-50, 2.0**-25],
+        dtype=np.float64,
+    )
+    msg_f64 = gribx.encode_grib2_message(
+        val_tie_above, _grid_meta(2, 2), packing="ieee", precision=2
+    )
+    got_f64_to_f16 = np.from_dlpack(gribx.decode_dlpack(msg_f64, 0, dtype="float16"))
+    exp_f64_to_f16 = val_tie_above.astype(np.float16).reshape(2, 2)
+    np.testing.assert_array_equal(got_f64_to_f16.view(np.uint16), exp_f64_to_f16.view(np.uint16))
+
+    del arr16, buf16, got_f64_to_f16
+    gc.collect()
+    assert gribx.dlpack_live_buffer_count() == baseline
+
+
+def test_dlpack_bfloat16_bit_exact_and_abi() -> None:
+    baseline = gribx.dlpack_live_buffer_count()
+    edge_u32 = np.array(
+        [
+            0x0000_0000,  # +0.0
+            0x8000_0000,  # -0.0
+            0x3F80_0000,  # 1.0
+            0xC000_0000,  # -2.0
+            0x3F80_8000,  # exact tie -> even (0x3F80)
+            0x3F81_8000,  # exact tie -> even (0x3F82)
+            0x3F80_8001,  # above half -> round up (0x3F81)
+            0x7F7F_FFFF,  # max f32 -> overflow +Inf (0x7F80)
+            0x7F80_0000,  # +Inf
+            0xFF80_0000,  # -Inf
+            0x7FC0_0000,  # qNaN
+            0x0000_8001,  # subnormal round up -> 0x0001
+        ],
+        dtype=np.uint32,
+    )
+    edge_f32 = edge_u32.view(np.float32)
+    msg_ieee = gribx.encode_grib2_message(
+        edge_f32, _grid_meta(4, 3), packing="ieee", precision=1
+    )
+
+    class _FakeBf16Dtype:
+        name = "bfloat16"
+
+    for dt_arg in ("bfloat16", "bf16", _FakeBf16Dtype()):
+        buf_bf = gribx.decode_dlpack(msg_ieee, 0, dtype=dt_arg)
+        assert buf_bf.dtype == "bfloat16"
+        assert buf_bf.itemsize == 2
+        assert buf_bf.shape == [3, 4]
+        assert buf_bf.strides == [4, 1]
+        assert buf_bf.byte_strides == [8, 2]
+
+        # PEP 3118 memoryview must reject bfloat16 rather than silently exposing uint16.
+        with pytest.raises(BufferError, match="bfloat16"):
+            memoryview(buf_bf)
+
+        # Inspect versioned DLPack capsule ABI: kDLBfloat=4, bits=16, lanes=1.
+        cap = buf_bf.__dlpack__(max_version=(1, 0))
+        assert _PY.PyCapsule_GetName(cap) == b"dltensor_versioned"
+        raw = _PY.PyCapsule_GetPointer(cap, b"dltensor_versioned")
+        managed = ctypes.cast(raw, ctypes.POINTER(_DLManagedTensorVersioned))
+        assert (
+            managed.contents.dl_tensor.dtype.code,
+            managed.contents.dl_tensor.dtype.bits,
+            managed.contents.dl_tensor.dtype.lanes,
+        ) == (K_DL_BFLOAT, 16, 1)
+        raw_bytes = ctypes.string_at(managed.contents.dl_tensor.data, 12 * 2)
+        got_u16 = np.frombuffer(raw_bytes, dtype=np.uint16)
+        exp_u16 = _ref_f32_to_bf16_u16(edge_f32)
+        np.testing.assert_array_equal(got_u16, exp_u16)
+        assert _PY.PyCapsule_SetName(cap, b"used_dltensor_versioned") == 0
+        managed.contents.deleter(managed)
+        del cap, buf_bf
+
+    # Batch bfloat16 export across multiple messages with missing values.
+    stream, _ = _make_sample_grib_stream()
+    idx = gribx.GribIndex.from_bytes(stream)
+    ref_f32 = idx.decode_batch([0, 1, 2], dtype="float32")
+    batch_bf = gribx.decode_dlpack(idx, [0, 1, 2], dtype="bfloat16")
+    assert batch_bf.shape == [3, 3, 4]
+    raw_batch = ctypes.string_at(batch_bf.data_ptr, 36 * 2)
+    got_batch_u16 = np.frombuffer(raw_batch, dtype=np.uint16)
+    np.testing.assert_array_equal(got_batch_u16, _ref_f32_to_bf16_u16(ref_f32.ravel()))
+
+    # Optional PyTorch bit-for-bit verification when torch is installed.
+    try:
+        import torch  # type: ignore[import-not-found]
+    except ImportError:
+        torch = None
+    if torch is not None:
+        t_edge = torch.from_dlpack(gribx.decode_dlpack(msg_ieee, 0, dtype=torch.bfloat16))
+        assert t_edge.dtype == torch.bfloat16
+        ref_edge = torch.from_numpy(edge_f32.reshape(3, 4)).to(torch.bfloat16)
+        np.testing.assert_array_equal(
+            t_edge.view(torch.int16).numpy(),
+            ref_edge.view(torch.int16).numpy(),
+        )
+        t_bf = torch.from_dlpack(batch_bf)
+        assert t_bf.dtype == torch.bfloat16
+        assert t_bf.data_ptr() == batch_bf.data_ptr
+        ref_t = torch.from_numpy(ref_f32.reshape(3, 3, 4)).to(torch.bfloat16)
+        np.testing.assert_array_equal(
+            t_bf.view(torch.int16).numpy(),
+            ref_t.view(torch.int16).numpy(),
+        )
+        t_f16 = torch.from_dlpack(gribx.decode_dlpack(idx, [0, 1, 2], dtype=torch.float16))
+        assert t_f16.dtype == torch.float16
+        ref_f16_t = torch.from_numpy(ref_f32.reshape(3, 3, 4)).to(torch.float16)
+        np.testing.assert_array_equal(
+            t_f16.view(torch.int16).numpy(),
+            ref_f16_t.view(torch.int16).numpy(),
+        )
+        del t_edge, t_bf, t_f16
+
+    del batch_bf
+    gc.collect()
+    assert gribx.dlpack_live_buffer_count() == baseline

@@ -30,14 +30,21 @@ use std::sync::Arc;
 use flate2::read::{DeflateDecoder, MultiGzDecoder};
 use memmap2::Mmap;
 
-use crate::error::HeaderError;
+use crate::error::{DecodeError, HeaderError};
 use crate::header::SharedBytes;
+use crate::range_source::ByteRangeSource;
 
 /// Maximum number of archive entries permitted in a single `.zip` or `.tar` container.
 pub const DEFAULT_MAX_ARCHIVE_MEMBERS: usize = 4096;
 
 /// Default maximum total decompressed bytes (`2 GiB`) across an archive or compressed stream.
 pub const DEFAULT_MAX_ARCHIVE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Default maximum Central Directory byte size (`64 MiB`) permitted when probing a remote ZIP.
+pub const DEFAULT_MAX_ZIP_CD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default initial tail probe window (`4 KiB`) when probing a remote ZIP EOCD over Range requests.
+pub const DEFAULT_ZIP_INITIAL_TAIL_BYTES: usize = 4096;
 
 /// Environment variable overriding [`DEFAULT_MAX_ARCHIVE_BYTES`].
 pub const MAX_ARCHIVE_BYTES_ENV: &str = "GRIBX_MAX_ARCHIVE_BYTES";
@@ -53,6 +60,42 @@ const ZIP_CD_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
 const ZIP_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
 const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x06];
 const ZIP64_LOCATOR_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
+const ZIP_EOCD_MIN_BYTES: usize = 22;
+const ZIP_MAX_COMMENT_BYTES: usize = 65535;
+const ZIP64_LOCATOR_BYTES: usize = 20;
+const ZIP64_EOCD_MIN_BYTES: usize = 56;
+const ZIP_LFH_FIXED_BYTES: usize = 30;
+const ZIP_CD_FIXED_BYTES: usize = 46;
+
+/// Metadata for one entry parsed from a ZIP Central Directory without reading entry payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZipCentralDirEntry {
+    pub name: String,
+    pub method: u16,
+    pub flags: u16,
+    pub crc32: u32,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub local_header_offset: u64,
+}
+
+/// Configurable bounds for probing a ZIP Central Directory over a [`ByteRangeSource`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZipProbeOptions {
+    pub max_members: usize,
+    pub max_cd_bytes: usize,
+    pub initial_tail_bytes: usize,
+}
+
+impl Default for ZipProbeOptions {
+    fn default() -> Self {
+        Self {
+            max_members: DEFAULT_MAX_ARCHIVE_MEMBERS,
+            max_cd_bytes: DEFAULT_MAX_ZIP_CD_BYTES,
+            initial_tail_bytes: DEFAULT_ZIP_INITIAL_TAIL_BYTES,
+        }
+    }
+}
 
 const TAR_BLOCK_SIZE: usize = 512;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -561,42 +604,259 @@ fn parse_zip64_extra(
     ))
 }
 
-fn parse_zip_chunks(
-    owner: Arc<dyn SharedBytes>,
+struct ParsedCdRecord {
+    entry: ZipCentralDirEntry,
+    next_pos: usize,
+}
+
+fn parse_zip_cd_record_at(
+    cd_data: &[u8],
+    cd_pos: usize,
+    cd_end: usize,
+    entry_idx: usize,
     path: &Path,
-    max_members: usize,
-    max_bytes: usize,
-) -> Result<Vec<Arc<dyn SharedBytes>>, HeaderError> {
-    let data = owner.as_slice();
-    let eocd_off = find_zip_eocd(data, path)?;
+) -> Result<ParsedCdRecord, HeaderError> {
+    if cd_pos
+        .checked_add(ZIP_CD_FIXED_BYTES)
+        .is_none_or(|e| e > cd_end)
+        || slice_at(cd_data, cd_pos, 4) != Some(ZIP_CD_SIG.as_slice())
+    {
+        return Err(archive_err(
+            path,
+            io::ErrorKind::InvalidData,
+            format!("corrupted ZIP central directory entry #{entry_idx}"),
+        ));
+    }
+    let corrupt_cd = || {
+        archive_err(
+            path,
+            io::ErrorKind::InvalidData,
+            format!("truncated ZIP central directory entry #{entry_idx}"),
+        )
+    };
+
+    let flags = u16_le_at(cd_data, cd_pos.saturating_add(8)).ok_or_else(corrupt_cd)?;
+    let method = u16_le_at(cd_data, cd_pos.saturating_add(10)).ok_or_else(corrupt_cd)?;
+    let crc32 = u32_le_at(cd_data, cd_pos.saturating_add(16)).ok_or_else(corrupt_cd)?;
+    let comp_size_32 = u32_le_at(cd_data, cd_pos.saturating_add(20)).ok_or_else(corrupt_cd)?;
+    let uncomp_size_32 = u32_le_at(cd_data, cd_pos.saturating_add(24)).ok_or_else(corrupt_cd)?;
+    let name_len = u16_le_at(cd_data, cd_pos.saturating_add(28))
+        .map(usize::from)
+        .ok_or_else(corrupt_cd)?;
+    let extra_len = u16_le_at(cd_data, cd_pos.saturating_add(30))
+        .map(usize::from)
+        .ok_or_else(corrupt_cd)?;
+    let comment_len = u16_le_at(cd_data, cd_pos.saturating_add(32))
+        .map(usize::from)
+        .ok_or_else(corrupt_cd)?;
+    let lfh_offset_32 = u32_le_at(cd_data, cd_pos.saturating_add(42)).ok_or_else(corrupt_cd)?;
+
+    let name_start = cd_pos.saturating_add(ZIP_CD_FIXED_BYTES);
+    let extra_start = name_start.checked_add(name_len).ok_or_else(|| {
+        archive_err(
+            path,
+            io::ErrorKind::InvalidData,
+            "ZIP CD record size overflow",
+        )
+    })?;
+    let next_pos = extra_start
+        .checked_add(extra_len)
+        .and_then(|v| v.checked_add(comment_len))
+        .ok_or_else(|| {
+            archive_err(
+                path,
+                io::ErrorKind::InvalidData,
+                "ZIP CD record size overflow",
+            )
+        })?;
+    if next_pos > cd_end {
+        return Err(archive_err(
+            path,
+            io::ErrorKind::InvalidData,
+            "truncated ZIP central directory record",
+        ));
+    }
+
+    let name_bytes = slice_at(cd_data, name_start, name_len).ok_or_else(corrupt_cd)?;
+    let extra_bytes = slice_at(cd_data, extra_start, extra_len).ok_or_else(corrupt_cd)?;
+
+    let need_uncomp = uncomp_size_32 == 0xFFFF_FFFF;
+    let need_comp = comp_size_32 == 0xFFFF_FFFF;
+    let need_off = lfh_offset_32 == 0xFFFF_FFFF;
+    let z64 = if need_uncomp || need_comp || need_off {
+        parse_zip64_extra(extra_bytes, need_uncomp, need_comp, need_off, path)?
+    } else {
+        Zip64Fields {
+            uncomp: None,
+            comp: None,
+            offset: None,
+        }
+    };
+
+    Ok(ParsedCdRecord {
+        entry: ZipCentralDirEntry {
+            name: String::from_utf8_lossy(name_bytes).into_owned(),
+            method,
+            flags,
+            crc32,
+            compressed_size: z64.comp.unwrap_or(u64::from(comp_size_32)),
+            uncompressed_size: z64.uncomp.unwrap_or(u64::from(uncomp_size_32)),
+            local_header_offset: z64.offset.unwrap_or(u64::from(lfh_offset_32)),
+        },
+        next_pos,
+    })
+}
+
+#[inline]
+fn decode_err_to_archive_err(path: &Path, err: DecodeError) -> HeaderError {
+    match err {
+        DecodeError::Io { source, .. } => HeaderError::Io {
+            path: path.display().to_string(),
+            source,
+        },
+        other => archive_err(path, io::ErrorKind::InvalidData, other.to_string()),
+    }
+}
+
+fn read_source_slice(
+    source: &dyn ByteRangeSource,
+    tail_start: u64,
+    tail: &[u8],
+    offset: u64,
+    len: usize,
+    path: &Path,
+) -> Result<Vec<u8>, HeaderError> {
+    let tail_end = tail_start.saturating_add(u64::try_from(tail.len()).unwrap_or(u64::MAX));
+    let req_end = offset
+        .checked_add(u64::try_from(len).unwrap_or(u64::MAX))
+        .ok_or_else(|| {
+            archive_err(
+                path,
+                io::ErrorKind::InvalidData,
+                "ZIP range offset overflow",
+            )
+        })?;
+    if offset >= tail_start && req_end <= tail_end {
+        let rel = usize::try_from(offset.saturating_sub(tail_start)).map_err(|_| {
+            archive_err(path, io::ErrorKind::InvalidData, "ZIP tail offset overflow")
+        })?;
+        if let Some(sub) = slice_at(tail, rel, len) {
+            return Ok(sub.to_vec());
+        }
+    }
+    source
+        .read_range(offset, len)
+        .map_err(|e| decode_err_to_archive_err(path, e))
+}
+
+/// Probe the Central Directory of a ZIP archive over any [`ByteRangeSource`] (HTTP Range,
+/// cloud object store, or positioned file) without downloading member payloads.
+pub fn probe_zip_central_directory_from_source(
+    source: &dyn ByteRangeSource,
+    label: &str,
+) -> Result<Vec<ZipCentralDirEntry>, HeaderError> {
+    probe_zip_central_directory_from_source_with_options(source, label, ZipProbeOptions::default())
+}
+
+/// Probe the Central Directory of a ZIP archive over any [`ByteRangeSource`] with explicit limits.
+pub fn probe_zip_central_directory_from_source_with_options(
+    source: &dyn ByteRangeSource,
+    label: &str,
+    opts: ZipProbeOptions,
+) -> Result<Vec<ZipCentralDirEntry>, HeaderError> {
+    let (_, entries) = parse_zip_eocd_and_cd_from_source(source, Path::new(label), opts)?;
+    Ok(entries)
+}
+
+fn parse_zip_eocd_and_cd_from_source(
+    source: &dyn ByteRangeSource,
+    path: &Path,
+    opts: ZipProbeOptions,
+) -> Result<(u64, Vec<ZipCentralDirEntry>), HeaderError> {
+    let total_len = source.total_len().ok_or_else(|| {
+        archive_err(
+            path,
+            io::ErrorKind::InvalidInput,
+            "ByteRangeSource::total_len() must be known for ZIP central-directory probing",
+        )
+    })?;
+    let min_eocd_u64 = u64::try_from(ZIP_EOCD_MIN_BYTES).unwrap_or(22);
+    if total_len < min_eocd_u64 {
+        return Err(archive_err(
+            path,
+            io::ErrorKind::InvalidData,
+            "truncated ZIP archive (shorter than 22-byte EOCD)",
+        ));
+    }
+
+    let max_tail = ZIP_EOCD_MIN_BYTES.saturating_add(ZIP_MAX_COMMENT_BYTES);
+    let first_window_cap = opts.initial_tail_bytes.clamp(ZIP_EOCD_MIN_BYTES, max_tail);
+    let first_len =
+        usize::try_from(total_len.min(u64::try_from(first_window_cap).unwrap_or(u64::MAX)))
+            .unwrap_or(first_window_cap);
+    let mut tail_start = total_len.saturating_sub(u64::try_from(first_len).unwrap_or(0));
+    let mut tail = source
+        .read_range(tail_start, first_len)
+        .map_err(|e| decode_err_to_archive_err(path, e))?;
+
+    let eocd_rel = match find_zip_eocd(&tail, path) {
+        Ok(rel) => rel,
+        Err(first_err) => {
+            let full_len =
+                usize::try_from(total_len.min(u64::try_from(max_tail).unwrap_or(u64::MAX)))
+                    .unwrap_or(max_tail);
+            if full_len <= first_len {
+                return Err(first_err);
+            }
+            tail_start = total_len.saturating_sub(u64::try_from(full_len).unwrap_or(0));
+            tail = source
+                .read_range(tail_start, full_len)
+                .map_err(|e| decode_err_to_archive_err(path, e))?;
+            find_zip_eocd(&tail, path)?
+        }
+    };
+
+    let eocd_abs = tail_start
+        .checked_add(u64::try_from(eocd_rel).unwrap_or(u64::MAX))
+        .ok_or_else(|| archive_err(path, io::ErrorKind::InvalidData, "ZIP EOCD offset overflow"))?;
     let corrupt_eocd = || archive_err(path, io::ErrorKind::InvalidData, "truncated ZIP EOCD");
 
-    let disk_num = u16_le_at(data, eocd_off.saturating_add(4)).ok_or_else(corrupt_eocd)?;
-    let cd_disk = u16_le_at(data, eocd_off.saturating_add(6)).ok_or_else(corrupt_eocd)?;
-    let disk_entries = u16_le_at(data, eocd_off.saturating_add(8)).ok_or_else(corrupt_eocd)?;
-    let total_entries_16 = u16_le_at(data, eocd_off.saturating_add(10)).ok_or_else(corrupt_eocd)?;
-    let cd_size_32 = u32_le_at(data, eocd_off.saturating_add(12)).ok_or_else(corrupt_eocd)?;
-    let cd_offset_32 = u32_le_at(data, eocd_off.saturating_add(16)).ok_or_else(corrupt_eocd)?;
+    let disk_num = u16_le_at(&tail, eocd_rel.saturating_add(4)).ok_or_else(corrupt_eocd)?;
+    let cd_disk = u16_le_at(&tail, eocd_rel.saturating_add(6)).ok_or_else(corrupt_eocd)?;
+    let disk_entries = u16_le_at(&tail, eocd_rel.saturating_add(8)).ok_or_else(corrupt_eocd)?;
+    let total_entries_16 =
+        u16_le_at(&tail, eocd_rel.saturating_add(10)).ok_or_else(corrupt_eocd)?;
+    let cd_size_32 = u32_le_at(&tail, eocd_rel.saturating_add(12)).ok_or_else(corrupt_eocd)?;
+    let cd_offset_32 = u32_le_at(&tail, eocd_rel.saturating_add(16)).ok_or_else(corrupt_eocd)?;
 
-    let (total_entries, cd_size, cd_offset) =
+    let (total_entries, cd_size, cd_offset, cd_end_limit): (usize, usize, u64, u64) =
         if total_entries_16 == 0xFFFF || cd_size_32 == 0xFFFF_FFFF || cd_offset_32 == 0xFFFF_FFFF {
-            let Some(loc_off) = eocd_off.checked_sub(20) else {
-                return Err(archive_err(
-                    path,
-                    io::ErrorKind::InvalidData,
-                    "invalid Zip64 archive: Zip64 EOCD locator not found",
-                ));
-            };
-            if slice_at(data, loc_off, 4) != Some(ZIP64_LOCATOR_SIG.as_slice()) {
+            let loc_abs = eocd_abs
+                .checked_sub(u64::try_from(ZIP64_LOCATOR_BYTES).unwrap_or(20))
+                .ok_or_else(|| {
+                    archive_err(
+                        path,
+                        io::ErrorKind::InvalidData,
+                        "invalid Zip64 archive: Zip64 EOCD locator not found",
+                    )
+                })?;
+            let loc = read_source_slice(
+                source,
+                tail_start,
+                &tail,
+                loc_abs,
+                ZIP64_LOCATOR_BYTES,
+                path,
+            )?;
+            if slice_at(&loc, 0, 4) != Some(ZIP64_LOCATOR_SIG.as_slice()) {
                 return Err(archive_err(
                     path,
                     io::ErrorKind::InvalidData,
                     "invalid Zip64 archive: Zip64 EOCD locator not found",
                 ));
             }
-            let z64_disk = u32_le_at(data, loc_off.saturating_add(4)).ok_or_else(corrupt_eocd)?;
-            let z64_total_disks =
-                u32_le_at(data, loc_off.saturating_add(16)).ok_or_else(corrupt_eocd)?;
+            let z64_disk = u32_le_at(&loc, 4).ok_or_else(corrupt_eocd)?;
+            let z64_total_disks = u32_le_at(&loc, 16).ok_or_else(corrupt_eocd)?;
             if z64_disk != 0 || z64_total_disks != 1 {
                 return Err(archive_err(
                     path,
@@ -604,17 +864,10 @@ fn parse_zip_chunks(
                     "multi-disk Zip64 archives are not supported",
                 ));
             }
-            let z64_eocd_raw =
-                u64_le_at(data, loc_off.saturating_add(8)).ok_or_else(corrupt_eocd)?;
-            let z64_eocd_off = usize::try_from(z64_eocd_raw).map_err(|_| {
-                archive_err(
-                    path,
-                    io::ErrorKind::InvalidData,
-                    "Zip64 EOCD offset overflows platform usize",
-                )
-            })?;
-            if z64_eocd_off.checked_add(56).is_none_or(|end| end > loc_off)
-                || slice_at(data, z64_eocd_off, 4) != Some(ZIP64_EOCD_SIG.as_slice())
+            let z64_eocd_off = u64_le_at(&loc, 8).ok_or_else(corrupt_eocd)?;
+            if z64_eocd_off
+                .checked_add(u64::try_from(ZIP64_EOCD_MIN_BYTES).unwrap_or(56))
+                .is_none_or(|end| end > loc_abs)
             {
                 return Err(archive_err(
                     path,
@@ -622,12 +875,24 @@ fn parse_zip_chunks(
                     "invalid Zip64 End of Central Directory record",
                 ));
             }
-            let entries_64 =
-                u64_le_at(data, z64_eocd_off.saturating_add(32)).ok_or_else(corrupt_eocd)?;
-            let cd_size_64 =
-                u64_le_at(data, z64_eocd_off.saturating_add(40)).ok_or_else(corrupt_eocd)?;
-            let cd_off_64 =
-                u64_le_at(data, z64_eocd_off.saturating_add(48)).ok_or_else(corrupt_eocd)?;
+            let z64 = read_source_slice(
+                source,
+                tail_start,
+                &tail,
+                z64_eocd_off,
+                ZIP64_EOCD_MIN_BYTES,
+                path,
+            )?;
+            if slice_at(&z64, 0, 4) != Some(ZIP64_EOCD_SIG.as_slice()) {
+                return Err(archive_err(
+                    path,
+                    io::ErrorKind::InvalidData,
+                    "invalid Zip64 End of Central Directory record",
+                ));
+            }
+            let entries_64 = u64_le_at(&z64, 32).ok_or_else(corrupt_eocd)?;
+            let cd_size_64 = u64_le_at(&z64, 40).ok_or_else(corrupt_eocd)?;
+            let cd_off_64 = u64_le_at(&z64, 48).ok_or_else(corrupt_eocd)?;
             (
                 usize::try_from(entries_64).map_err(|_| {
                     archive_err(
@@ -643,13 +908,8 @@ fn parse_zip_chunks(
                         "Zip64 central dir size overflow",
                     )
                 })?,
-                usize::try_from(cd_off_64).map_err(|_| {
-                    archive_err(
-                        path,
-                        io::ErrorKind::InvalidData,
-                        "Zip64 central dir offset overflow",
-                    )
-                })?,
+                cd_off_64,
+                z64_eocd_off,
             )
         } else {
             if disk_num != 0 || cd_disk != 0 || disk_entries != total_entries_16 {
@@ -661,27 +921,48 @@ fn parse_zip_chunks(
             }
             (
                 usize::from(total_entries_16),
-                usize::try_from(cd_size_32).unwrap_or(usize::MAX),
-                usize::try_from(cd_offset_32).unwrap_or(usize::MAX),
+                usize::try_from(cd_size_32).map_err(|_| {
+                    archive_err(
+                        path,
+                        io::ErrorKind::InvalidData,
+                        "ZIP central dir size overflow",
+                    )
+                })?,
+                u64::from(cd_offset_32),
+                eocd_abs,
             )
         };
 
-    if total_entries > max_members {
+    if total_entries > opts.max_members {
         return Err(archive_err(
             path,
             io::ErrorKind::InvalidData,
-            format!("ZIP archive has {total_entries} entries, exceeding limit of {max_members}"),
+            format!(
+                "ZIP archive has {total_entries} entries, exceeding limit of {}",
+                opts.max_members
+            ),
         ));
     }
-
-    let cd_end = cd_offset.checked_add(cd_size).ok_or_else(|| {
-        archive_err(
+    if cd_size > opts.max_cd_bytes {
+        return Err(archive_err(
             path,
             io::ErrorKind::InvalidData,
-            "ZIP central directory bounds overflow",
-        )
-    })?;
-    if cd_end > eocd_off {
+            format!(
+                "ZIP central directory size {cd_size} exceeds limit of {} bytes",
+                opts.max_cd_bytes
+            ),
+        ));
+    }
+    let cd_end_abs = cd_offset
+        .checked_add(u64::try_from(cd_size).unwrap_or(u64::MAX))
+        .ok_or_else(|| {
+            archive_err(
+                path,
+                io::ErrorKind::InvalidData,
+                "ZIP central directory bounds overflow",
+            )
+        })?;
+    if cd_end_abs > cd_end_limit {
         return Err(archive_err(
             path,
             io::ErrorKind::InvalidData,
@@ -689,108 +970,251 @@ fn parse_zip_chunks(
         ));
     }
 
-    let mut chunks: Vec<Arc<dyn SharedBytes>> = Vec::new();
-    let mut cd_pos = cd_offset;
-    let mut total_decompressed = 0usize;
-
+    let cd_bytes = read_source_slice(source, tail_start, &tail, cd_offset, cd_size, path)?;
+    let mut entries = Vec::with_capacity(total_entries);
+    let mut cd_pos = 0usize;
     for entry_idx in 0..total_entries {
-        if cd_pos.checked_add(46).is_none_or(|e| e > cd_end)
-            || slice_at(data, cd_pos, 4) != Some(ZIP_CD_SIG.as_slice())
-        {
+        let rec = parse_zip_cd_record_at(&cd_bytes, cd_pos, cd_bytes.len(), entry_idx, path)?;
+        cd_pos = rec.next_pos;
+        entries.push(rec.entry);
+    }
+    Ok((cd_offset, entries))
+}
+
+fn parse_zip_lfh_data_offset(lfh: &[u8], lfh_offset: u64, path: &Path) -> Result<u64, HeaderError> {
+    if slice_at(lfh, 0, 4) != Some(ZIP_LFH_SIG.as_slice()) {
+        return Err(archive_err(
+            path,
+            io::ErrorKind::InvalidData,
+            format!("corrupted ZIP local file header at offset {lfh_offset}"),
+        ));
+    }
+    let lfh_name_len = u16_le_at(lfh, 26).map(u64::from).ok_or_else(|| {
+        archive_err(
+            path,
+            io::ErrorKind::InvalidData,
+            "truncated ZIP local file header",
+        )
+    })?;
+    let lfh_extra_len = u16_le_at(lfh, 28).map(u64::from).ok_or_else(|| {
+        archive_err(
+            path,
+            io::ErrorKind::InvalidData,
+            "truncated ZIP local file header",
+        )
+    })?;
+    lfh_offset
+        .checked_add(u64::try_from(ZIP_LFH_FIXED_BYTES).unwrap_or(30))
+        .and_then(|v| v.checked_add(lfh_name_len))
+        .and_then(|v| v.checked_add(lfh_extra_len))
+        .ok_or_else(|| {
+            archive_err(
+                path,
+                io::ErrorKind::InvalidData,
+                "ZIP payload offset overflow",
+            )
+        })
+}
+
+fn verify_zip_entry_crc(
+    payload: &[u8],
+    entry: &ZipCentralDirEntry,
+    path: &Path,
+) -> Result<(), HeaderError> {
+    let actual_crc = crc32fast::hash(payload);
+    if actual_crc != entry.crc32 {
+        return Err(archive_err(
+            path,
+            io::ErrorKind::InvalidData,
+            format!(
+                "ZIP entry '{}' CRC32 mismatch: expected {:#010x}, got {actual_crc:#010x}",
+                entry.name, entry.crc32
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn decompress_and_verify_zip_deflate(
+    compressed: &[u8],
+    entry: &ZipCentralDirEntry,
+    uncomp_size: usize,
+    max_bytes: usize,
+    path: &Path,
+) -> Result<Vec<u8>, HeaderError> {
+    let decompressed = read_bounded(
+        DeflateDecoder::new(Cursor::new(compressed)),
+        max_bytes,
+        path,
+        "ZIP deflate",
+    )?;
+    if decompressed.len() != uncomp_size {
+        return Err(archive_err(
+            path,
+            io::ErrorKind::InvalidData,
+            format!(
+                "ZIP entry '{}' size mismatch: expected {uncomp_size}, got {}",
+                entry.name,
+                decompressed.len()
+            ),
+        ));
+    }
+    verify_zip_entry_crc(&decompressed, entry, path)?;
+    Ok(decompressed)
+}
+
+/// Resolve the exact byte offset where a ZIP entry's payload begins by reading its 30-byte
+/// Local File Header over `source`, validating bounds against `source.total_len()`.
+pub fn resolve_zip_entry_data_offset(
+    source: &dyn ByteRangeSource,
+    label: &str,
+    entry: &ZipCentralDirEntry,
+) -> Result<u64, HeaderError> {
+    let path = Path::new(label);
+    let lfh = source
+        .read_range(entry.local_header_offset, ZIP_LFH_FIXED_BYTES)
+        .map_err(|e| decode_err_to_archive_err(path, e))?;
+    let data_start = parse_zip_lfh_data_offset(&lfh, entry.local_header_offset, path)?;
+    if let Some(total_len) = source.total_len() {
+        let data_end = data_start
+            .checked_add(entry.compressed_size)
+            .ok_or_else(|| {
+                archive_err(path, io::ErrorKind::InvalidData, "ZIP payload end overflow")
+            })?;
+        if data_start > total_len || data_end > total_len {
             return Err(archive_err(
                 path,
                 io::ErrorKind::InvalidData,
-                format!("corrupted ZIP central directory entry #{entry_idx}"),
+                "ZIP member payload extends past end of archive",
             ));
         }
-        let corrupt_cd = || {
-            archive_err(
-                path,
-                io::ErrorKind::InvalidData,
-                format!("truncated ZIP central directory entry #{entry_idx}"),
-            )
-        };
+    }
+    Ok(data_start)
+}
 
-        let flags = u16_le_at(data, cd_pos.saturating_add(8)).ok_or_else(corrupt_cd)?;
-        let method = u16_le_at(data, cd_pos.saturating_add(10)).ok_or_else(corrupt_cd)?;
-        let expected_crc = u32_le_at(data, cd_pos.saturating_add(16)).ok_or_else(corrupt_cd)?;
-        let comp_size_32 = u32_le_at(data, cd_pos.saturating_add(20)).ok_or_else(corrupt_cd)?;
-        let uncomp_size_32 = u32_le_at(data, cd_pos.saturating_add(24)).ok_or_else(corrupt_cd)?;
-        let name_len = u16_le_at(data, cd_pos.saturating_add(28))
-            .map(usize::from)
-            .ok_or_else(corrupt_cd)?;
-        let extra_len = u16_le_at(data, cd_pos.saturating_add(30))
-            .map(usize::from)
-            .ok_or_else(corrupt_cd)?;
-        let comment_len = u16_le_at(data, cd_pos.saturating_add(32))
-            .map(usize::from)
-            .ok_or_else(corrupt_cd)?;
-        let lfh_offset_32 = u32_le_at(data, cd_pos.saturating_add(42)).ok_or_else(corrupt_cd)?;
+/// Read and (if DEFLATE-compressed) decompress a single ZIP entry from `source` using
+/// bounded byte-range reads, verifying uncompressed length and CRC32 without fetching
+/// any other archive members.
+pub fn read_zip_entry_from_source(
+    source: &dyn ByteRangeSource,
+    label: &str,
+    entry: &ZipCentralDirEntry,
+    max_bytes: usize,
+) -> Result<Vec<u8>, HeaderError> {
+    let path = Path::new(label);
+    if (entry.flags & 0x0001) != 0 {
+        return Err(archive_err(
+            path,
+            io::ErrorKind::InvalidData,
+            format!("encrypted ZIP entry '{}' is not supported", entry.name),
+        ));
+    }
+    let comp_size = usize::try_from(entry.compressed_size)
+        .map_err(|_| archive_err(path, io::ErrorKind::InvalidData, "ZIP comp size overflow"))?;
+    let uncomp_size = usize::try_from(entry.uncompressed_size)
+        .map_err(|_| archive_err(path, io::ErrorKind::InvalidData, "ZIP size overflow"))?;
+    if uncomp_size > max_bytes {
+        return Err(archive_err(
+            path,
+            io::ErrorKind::InvalidData,
+            format!(
+                "ZIP entry '{}' size {uncomp_size} exceeds limit of {max_bytes} bytes (override with {MAX_ARCHIVE_BYTES_ENV})",
+                entry.name
+            ),
+        ));
+    }
+    // Bound compressed fetch size before allocating/reading to prevent crafted DEFLATE bloat.
+    let max_comp = max_bytes
+        .saturating_add(max_bytes.checked_div(16384).unwrap_or(0).saturating_mul(5))
+        .saturating_add(64);
+    if comp_size > max_comp {
+        return Err(archive_err(
+            path,
+            io::ErrorKind::InvalidData,
+            format!(
+                "ZIP entry '{}' compressed size {comp_size} exceeds limit {max_comp} bytes",
+                entry.name
+            ),
+        ));
+    }
+    let data_start = resolve_zip_entry_data_offset(source, label, entry)?;
 
-        let name_start = cd_pos.saturating_add(46);
-        let extra_start = name_start.checked_add(name_len).ok_or_else(|| {
-            archive_err(
-                path,
-                io::ErrorKind::InvalidData,
-                "ZIP CD record size overflow",
-            )
-        })?;
-        let next_cd_pos = extra_start
-            .checked_add(extra_len)
-            .and_then(|v| v.checked_add(comment_len))
-            .ok_or_else(|| {
-                archive_err(
+    match entry.method {
+        0 => {
+            if comp_size != uncomp_size {
+                return Err(archive_err(
                     path,
                     io::ErrorKind::InvalidData,
-                    "ZIP CD record size overflow",
-                )
-            })?;
-        if next_cd_pos > cd_end {
-            return Err(archive_err(
-                path,
-                io::ErrorKind::InvalidData,
-                "truncated ZIP central directory record",
-            ));
-        }
-
-        let name_bytes = slice_at(data, name_start, name_len).ok_or_else(corrupt_cd)?;
-        let extra_bytes = slice_at(data, extra_start, extra_len).ok_or_else(corrupt_cd)?;
-        cd_pos = next_cd_pos;
-
-        let need_uncomp = uncomp_size_32 == 0xFFFF_FFFF;
-        let need_comp = comp_size_32 == 0xFFFF_FFFF;
-        let need_off = lfh_offset_32 == 0xFFFF_FFFF;
-        let z64 = if need_uncomp || need_comp || need_off {
-            parse_zip64_extra(extra_bytes, need_uncomp, need_comp, need_off, path)?
-        } else {
-            Zip64Fields {
-                uncomp: None,
-                comp: None,
-                offset: None,
+                    format!(
+                        "corrupted STORE ZIP entry '{}': compressed size {comp_size} != uncompressed size {uncomp_size}",
+                        entry.name
+                    ),
+                ));
             }
-        };
+            let payload = source
+                .read_range(data_start, comp_size)
+                .map_err(|e| decode_err_to_archive_err(path, e))?;
+            verify_zip_entry_crc(&payload, entry, path)?;
+            Ok(payload)
+        }
+        8 => {
+            let compressed = source
+                .read_range(data_start, comp_size)
+                .map_err(|e| decode_err_to_archive_err(path, e))?;
+            decompress_and_verify_zip_deflate(&compressed, entry, uncomp_size, max_bytes, path)
+        }
+        other => Err(archive_err(
+            path,
+            io::ErrorKind::Unsupported,
+            format!(
+                "unsupported ZIP compression method {other} for entry '{}'",
+                entry.name
+            ),
+        )),
+    }
+}
 
-        let uncomp_size = usize::try_from(z64.uncomp.unwrap_or(u64::from(uncomp_size_32)))
+fn parse_zip_chunks(
+    owner: Arc<dyn SharedBytes>,
+    path: &Path,
+    max_members: usize,
+    max_bytes: usize,
+) -> Result<Vec<Arc<dyn SharedBytes>>, HeaderError> {
+    let data = owner.as_slice();
+    let opts = ZipProbeOptions {
+        max_members,
+        max_cd_bytes: usize::MAX,
+        initial_tail_bytes: data.len(),
+    };
+    let (cd_offset_u64, entries) = parse_zip_eocd_and_cd_from_source(&data, path, opts)?;
+    let cd_offset = usize::try_from(cd_offset_u64)
+        .map_err(|_| archive_err(path, io::ErrorKind::InvalidData, "ZIP CD offset overflow"))?;
+
+    let mut chunks: Vec<Arc<dyn SharedBytes>> = Vec::new();
+    let mut total_decompressed = 0usize;
+
+    for entry in &entries {
+        let uncomp_size = usize::try_from(entry.uncompressed_size)
             .map_err(|_| archive_err(path, io::ErrorKind::InvalidData, "ZIP size overflow"))?;
-        let comp_size = usize::try_from(z64.comp.unwrap_or(u64::from(comp_size_32)))
+        let comp_size = usize::try_from(entry.compressed_size)
             .map_err(|_| archive_err(path, io::ErrorKind::InvalidData, "ZIP comp size overflow"))?;
-        let lfh_offset = usize::try_from(z64.offset.unwrap_or(u64::from(lfh_offset_32)))
+        let lfh_offset = usize::try_from(entry.local_header_offset)
             .map_err(|_| archive_err(path, io::ErrorKind::InvalidData, "ZIP offset overflow"))?;
 
-        if name_bytes.ends_with(b"/") || (comp_size == 0 && uncomp_size == 0) {
+        if entry.name.ends_with('/') || (comp_size == 0 && uncomp_size == 0) {
             continue;
         }
-        if (flags & 0x0001) != 0 {
-            let name_disp = String::from_utf8_lossy(name_bytes);
+        if (entry.flags & 0x0001) != 0 {
             return Err(archive_err(
                 path,
                 io::ErrorKind::InvalidData,
-                format!("encrypted ZIP entry '{name_disp}' is not supported"),
+                format!("encrypted ZIP entry '{}' is not supported", entry.name),
             ));
         }
 
-        if lfh_offset.checked_add(30).is_none_or(|end| end > cd_offset)
-            || slice_at(data, lfh_offset, 4) != Some(ZIP_LFH_SIG.as_slice())
+        if lfh_offset
+            .checked_add(ZIP_LFH_FIXED_BYTES)
+            .is_none_or(|end| end > cd_offset)
         {
             return Err(archive_err(
                 path,
@@ -798,23 +1222,21 @@ fn parse_zip_chunks(
                 format!("corrupted ZIP local file header at offset {lfh_offset}"),
             ));
         }
-        let lfh_name_len = u16_le_at(data, lfh_offset.saturating_add(26))
-            .map(usize::from)
-            .ok_or_else(corrupt_cd)?;
-        let lfh_extra_len = u16_le_at(data, lfh_offset.saturating_add(28))
-            .map(usize::from)
-            .ok_or_else(corrupt_cd)?;
-        let data_start = lfh_offset
-            .checked_add(30)
-            .and_then(|v| v.checked_add(lfh_name_len))
-            .and_then(|v| v.checked_add(lfh_extra_len))
-            .ok_or_else(|| {
-                archive_err(
-                    path,
-                    io::ErrorKind::InvalidData,
-                    "ZIP payload offset overflow",
-                )
-            })?;
+        let Some(lfh) = slice_at(data, lfh_offset, ZIP_LFH_FIXED_BYTES) else {
+            return Err(archive_err(
+                path,
+                io::ErrorKind::InvalidData,
+                format!("corrupted ZIP local file header at offset {lfh_offset}"),
+            ));
+        };
+        let data_start_u64 = parse_zip_lfh_data_offset(lfh, entry.local_header_offset, path)?;
+        let data_start = usize::try_from(data_start_u64).map_err(|_| {
+            archive_err(
+                path,
+                io::ErrorKind::InvalidData,
+                "ZIP payload offset overflow",
+            )
+        })?;
         let data_end = data_start.checked_add(comp_size).ok_or_else(|| {
             archive_err(path, io::ErrorKind::InvalidData, "ZIP payload end overflow")
         })?;
@@ -833,16 +1255,15 @@ fn parse_zip_chunks(
                 "ZIP member payload out of bounds",
             ));
         };
-        match method {
+        match entry.method {
             0 => {
-                // STORE: zero-copy sub-slice on shared backing owner.
                 if comp_size != uncomp_size {
-                    let name_disp = String::from_utf8_lossy(name_bytes);
                     return Err(archive_err(
                         path,
                         io::ErrorKind::InvalidData,
                         format!(
-                            "corrupted STORE ZIP entry '{name_disp}': compressed size {comp_size} != uncompressed size {uncomp_size}"
+                            "corrupted STORE ZIP entry '{}': compressed size {comp_size} != uncompressed size {uncomp_size}",
+                            entry.name
                         ),
                     ));
                 }
@@ -855,7 +1276,6 @@ fn parse_zip_chunks(
                 }
             }
             8 => {
-                // DEFLATE: bounded streaming decompression in Rust + CRC32 verification.
                 let remaining = max_bytes.saturating_sub(total_decompressed);
                 if uncomp_size > remaining {
                     return Err(archive_err(
@@ -866,45 +1286,26 @@ fn parse_zip_chunks(
                         ),
                     ));
                 }
-                let decompressed = read_bounded(
-                    DeflateDecoder::new(Cursor::new(payload)),
+                let decompressed = decompress_and_verify_zip_deflate(
+                    payload,
+                    entry,
+                    uncomp_size,
                     remaining,
                     path,
-                    "ZIP deflate",
                 )?;
-                if decompressed.len() != uncomp_size {
-                    let name_disp = String::from_utf8_lossy(name_bytes);
-                    return Err(archive_err(
-                        path,
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "ZIP entry '{name_disp}' size mismatch: expected {uncomp_size}, got {}",
-                            decompressed.len()
-                        ),
-                    ));
-                }
-                let actual_crc = crc32fast::hash(&decompressed);
-                if actual_crc != expected_crc {
-                    let name_disp = String::from_utf8_lossy(name_bytes);
-                    return Err(archive_err(
-                        path,
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "ZIP entry '{name_disp}' CRC32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
-                        ),
-                    ));
-                }
                 total_decompressed = total_decompressed.saturating_add(decompressed.len());
                 if contains_grib_magic(&decompressed) {
                     chunks.push(Arc::new(OwnedVecBytes(decompressed)));
                 }
             }
             other => {
-                let name_disp = String::from_utf8_lossy(name_bytes);
                 return Err(archive_err(
                     path,
                     io::ErrorKind::Unsupported,
-                    format!("unsupported ZIP compression method {other} for entry '{name_disp}'"),
+                    format!(
+                        "unsupported ZIP compression method {other} for entry '{}'",
+                        entry.name
+                    ),
                 ));
             }
         }
@@ -1609,5 +2010,127 @@ mod tests {
         let m_lfh = mmap_test_file(&p_lfh);
         assert!(open_container_chunks(m_lfh, &p_lfh, ContainerKind::Zip).is_err());
         let _ = std::fs::remove_file(&p_lfh);
+    }
+
+    #[test]
+    fn zip_central_directory_range_probe_skips_unrelated_members() {
+        use crate::range_source::CountingRangeSource;
+
+        let g1 = minimal_grib2_message(15);
+        let big_pad = vec![b'X'; 64 * 1024];
+        let g2 = minimal_grib2_message(29);
+        let zip_bytes = build_zip(&[
+            ("large_unused.bin", &big_pad, false),
+            ("first.grib2", &g1, false),
+            ("second.grib2", &g2, true),
+        ]);
+
+        let counting = CountingRangeSource::new(zip_bytes.as_slice());
+        let entries =
+            probe_zip_central_directory_from_source(&counting, "remote://bucket/bundle.zip")
+                .unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].name, "large_unused.bin");
+        assert_eq!(entries[1].name, "first.grib2");
+        assert_eq!(entries[1].method, 0);
+        assert_eq!(entries[2].name, "second.grib2");
+        assert_eq!(entries[2].method, 8);
+        // Probing CD must read far less than the 64 KiB archive body.
+        assert!(counting.bytes_read() <= 4096);
+
+        let before = counting.bytes_read();
+        let data_off =
+            resolve_zip_entry_data_offset(&counting, "remote://bucket/bundle.zip", &entries[1])
+                .unwrap();
+        assert_eq!(
+            &zip_bytes[data_off as usize..data_off as usize + g1.len()],
+            g1.as_slice()
+        );
+        let out1 = read_zip_entry_from_source(
+            &counting,
+            "remote://bucket/bundle.zip",
+            &entries[1],
+            1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(out1, g1);
+
+        let out2 = read_zip_entry_from_source(
+            &counting,
+            "remote://bucket/bundle.zip",
+            &entries[2],
+            1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(out2, g2);
+        // Total bytes read across probe + both small GRIB entries must stay far below the 64 KiB padding.
+        assert!(counting.bytes_read() - before < 2048);
+        assert!(counting.bytes_read() < 8192);
+    }
+
+    #[test]
+    fn zip_range_source_rejects_oversized_deflate_and_oob_lfh_and_z64_overlap() {
+        use crate::range_source::CountingRangeSource;
+
+        let g1 = minimal_grib2_message(19);
+        let zip_bytes = build_zip(&[("a.grib2", &g1, true)]);
+
+        // 1. Out-of-bounds LFH extra_len must fail in resolve_zip_entry_data_offset.
+        let mut oob_lfh = zip_bytes.clone();
+        oob_lfh[28..30].copy_from_slice(&u16::MAX.to_le_bytes());
+        let entries =
+            probe_zip_central_directory_from_source(&oob_lfh.as_slice(), "remote://oob.zip")
+                .unwrap();
+        assert!(resolve_zip_entry_data_offset(
+            &oob_lfh.as_slice(),
+            "remote://oob.zip",
+            &entries[0]
+        )
+        .is_err());
+
+        // 2. Crafted DEFLATE entry with compressed_size far exceeding max_bytes must fail before
+        // reading payload bytes from the range source.
+        let counting = CountingRangeSource::new(zip_bytes.as_slice());
+        let mut crafted = probe_zip_central_directory_from_source(&counting, "remote://cap.zip")
+            .unwrap()
+            .remove(0);
+        let bytes_after_probe = counting.bytes_read();
+        crafted.compressed_size = 10_000_000;
+        crafted.uncompressed_size = 32;
+        assert!(read_zip_entry_from_source(&counting, "remote://cap.zip", &crafted, 256).is_err());
+        assert_eq!(counting.bytes_read(), bytes_after_probe);
+
+        // 3. Zip64 central directory extending past z64_eocd_off (overlapping Zip64 EOCD) fails.
+        let mut z64_overlap = Vec::new();
+        z64_overlap.extend_from_slice(&[0u8; 32]);
+        let z64_eocd_off = z64_overlap.len() as u64;
+        z64_overlap.extend_from_slice(&ZIP64_EOCD_SIG);
+        z64_overlap.extend_from_slice(&44u64.to_le_bytes());
+        z64_overlap.extend_from_slice(&45u16.to_le_bytes());
+        z64_overlap.extend_from_slice(&45u16.to_le_bytes());
+        z64_overlap.extend_from_slice(&0u32.to_le_bytes());
+        z64_overlap.extend_from_slice(&0u32.to_le_bytes());
+        z64_overlap.extend_from_slice(&1u64.to_le_bytes());
+        z64_overlap.extend_from_slice(&1u64.to_le_bytes());
+        // cd_offset=0, cd_size=z64_eocd_off + 16 -> extends past z64_eocd_off into Zip64 EOCD!
+        z64_overlap.extend_from_slice(&(z64_eocd_off + 16).to_le_bytes());
+        z64_overlap.extend_from_slice(&0u64.to_le_bytes());
+        z64_overlap.extend_from_slice(&ZIP64_LOCATOR_SIG);
+        z64_overlap.extend_from_slice(&0u32.to_le_bytes());
+        z64_overlap.extend_from_slice(&z64_eocd_off.to_le_bytes());
+        z64_overlap.extend_from_slice(&1u32.to_le_bytes());
+        z64_overlap.extend_from_slice(&ZIP_EOCD_SIG);
+        z64_overlap.extend_from_slice(&0u16.to_le_bytes());
+        z64_overlap.extend_from_slice(&0u16.to_le_bytes());
+        z64_overlap.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        z64_overlap.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        z64_overlap.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        z64_overlap.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        z64_overlap.extend_from_slice(&0u16.to_le_bytes());
+        assert!(probe_zip_central_directory_from_source(
+            &z64_overlap.as_slice(),
+            "remote://z64_overlap.zip"
+        )
+        .is_err());
     }
 }

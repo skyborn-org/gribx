@@ -27,18 +27,24 @@ pub mod validate;
 
 pub mod catalog;
 
+pub use archive::{
+    probe_zip_central_directory_from_source, probe_zip_central_directory_from_source_with_options,
+    read_zip_entry_from_source, resolve_zip_entry_data_offset, ZipCentralDirEntry, ZipProbeOptions,
+};
 pub use bitstream::OutputSlice;
 pub use decode::{
     build_jump_plan, decode_batch_f32, decode_batch_f32_file, decode_batch_f32_managed,
-    decode_batch_f64, decode_batch_f64_file, decode_batch_f64_managed, decode_complex_ranges,
-    decode_grib_ranges, decode_grib_ranges_arrow, decode_grib_ranges_compact, decode_ranges_batch,
-    decode_submessage, decode_submessage_arrow, decode_submessage_compact,
+    decode_batch_f64, decode_batch_f64_file, decode_batch_f64_managed,
+    decode_batch_narrow_u16_file, decode_complex_ranges, decode_grib_ranges,
+    decode_grib_ranges_arrow, decode_grib_ranges_compact, decode_ranges_batch, decode_submessage,
+    decode_submessage_arrow, decode_submessage_compact, decode_submessage_narrow_u16,
     decode_submessage_sliced_payload, decode_submessage_sliced_payload_with_bitmap,
-    get_or_build_jump_plan, index_jump_info_entries, jump_decode_from_source,
-    logical_to_physical_ranges, msb_bitmap_to_lsb, plan_submessage_byte_ranges,
-    plan_submessage_byte_ranges_with_options, ArrowDecodeResult, BitmapJumpIndex, CcsdsRsiIndex,
-    CompactDecodeResult, CompactDtype, CompactValues, ComplexGroupIndex, DecodeOptions, JumpInfo,
-    JumpInfoKind, JumpPlan, RangeSpec, SubmessageByteRange,
+    f32_to_bf16_bits, f32_to_f16_bits, f64_to_bf16_bits, f64_to_f16_bits, get_or_build_jump_plan,
+    index_jump_info_entries, jump_decode_from_source, logical_to_physical_ranges,
+    msb_bitmap_to_lsb, plan_submessage_byte_ranges, plan_submessage_byte_ranges_with_options,
+    ArrowDecodeResult, BitmapJumpIndex, CcsdsRsiIndex, CompactDecodeResult, CompactDtype,
+    CompactValues, ComplexGroupIndex, DecodeOptions, JumpInfo, JumpInfoKind, JumpPlan,
+    NarrowFloatKind, RangeSpec, SubmessageByteRange,
 };
 pub use encode::{
     append_ccsds_sections_5_6_7, append_ccsds_sections_5_6_7_with_jump_info,
