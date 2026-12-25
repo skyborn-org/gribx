@@ -172,9 +172,10 @@ pub fn decode_grib2(
                     });
                 }
             };
-            let pen_j = grid.j_param.unwrap_or(0) as usize;
-            let pen_k = grid.k_param.unwrap_or(pen_j as u32) as usize;
-            let pen_m = grid.m_param.unwrap_or(pen_j as u32) as usize;
+            let pen_j_u32 = grid.j_param.unwrap_or(0);
+            let pen_j = pen_j_u32 as usize;
+            let pen_k = grid.k_param.unwrap_or(pen_j_u32) as usize;
+            let pen_m = grid.m_param.unwrap_or(pen_j_u32) as usize;
             decode_spectral_complex(
                 payload, bpv, ref_val, bin_scale, dec_scale, laplacian, sub_j, sub_k, sub_m, pen_j,
                 pen_k, pen_m, fmt, false, out,
@@ -1288,18 +1289,18 @@ fn decode_grib2_complex(
     out: &mut OutputSlice<'_>,
 ) -> Result<(), DecodeError> {
     let hdr = parse_complex_header(tpl, drt, n_points, bitmap)?;
+    if out.len() < n_points {
+        return Err(DecodeError::BufferTooSmall {
+            expected: n_points,
+            actual: out.len(),
+        });
+    }
     if bitmap.is_none()
         && hdr.missing_mgmt == 0
         && hdr.bpv <= 32
         && hdr.octets_extra <= 4
         && hdr.max_group_width_bound <= 32
     {
-        if out.len() < n_points {
-            return Err(DecodeError::BufferTooSmall {
-                expected: n_points,
-                actual: out.len(),
-            });
-        }
         if hdr.ngroups == 0 {
             out.fill(hdr.ref_val);
             return Ok(());
@@ -1345,12 +1346,6 @@ fn decode_grib2_complex(
                     );
                 }
             } else {
-                if out.len() < n_points {
-                    return Err(DecodeError::BufferTooSmall {
-                        expected: n_points,
-                        actual: out.len(),
-                    });
-                }
                 out.fill(ref_val);
             }
             Ok(())
@@ -2155,5 +2150,24 @@ mod tests {
                 decode_grib2_complex(&tpl, drt, &[], 16, None, f64::NAN, &mut os).unwrap_err();
             assert!(matches!(err, DecodeError::InvalidData { .. }));
         }
+    }
+
+    #[test]
+    fn complex_zero_groups_with_bitmap_rejects_short_output_buffer() {
+        let mut tpl = vec![0u8; 36];
+        tpl[0..4].copy_from_slice(&273.15f32.to_be_bytes());
+        // ngroups = 0 at tpl[20..24]
+        let bmp_bytes = [0b1010_0000u8];
+        let bmp = BitmapRef { bytes: &bmp_bytes };
+        let mut short_out = vec![0.0_f64; 2];
+        let mut os = OutputSlice::F64(&mut short_out);
+        let err = decode_grib2_complex(&tpl, 2, &[], 4, Some(bmp), f64::NAN, &mut os).unwrap_err();
+        assert!(matches!(
+            err,
+            DecodeError::BufferTooSmall {
+                expected: 4,
+                actual: 2
+            }
+        ));
     }
 }

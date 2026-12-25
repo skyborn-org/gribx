@@ -49,6 +49,20 @@ impl UnpackedFloatFormat {
     }
 }
 
+/// Compute checked triangular spectral coefficient count `(j + 1) * (j + 2)`.
+#[inline]
+pub(crate) fn spectral_triangular_count(j: usize) -> Result<usize, DecodeError> {
+    let j1 = j.checked_add(1).ok_or_else(|| DecodeError::InvalidData {
+        msg: "spectral truncation parameter overflow".to_string(),
+    })?;
+    let j2 = j.checked_add(2).ok_or_else(|| DecodeError::InvalidData {
+        msg: "spectral truncation parameter overflow".to_string(),
+    })?;
+    j1.checked_mul(j2).ok_or_else(|| DecodeError::InvalidData {
+        msg: "spectral coefficient count overflow".to_string(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn decode_spectral_complex(
     payload: &[u8],
@@ -80,7 +94,7 @@ pub fn decode_spectral_complex(
         });
     }
 
-    let n_vals = (pen_j + 1) * (pen_j + 2);
+    let n_vals = spectral_triangular_count(pen_j)?;
     if out.len() < n_vals {
         return Err(DecodeError::BufferTooSmall {
             expected: n_vals,
@@ -92,7 +106,11 @@ pub fn decode_spectral_complex(
     let d = codes_pow10(-dec_scale_factor as i64);
 
     if pen_j == sub_j {
-        let need = n_vals * bytes;
+        let need = n_vals
+            .checked_mul(bytes)
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "spectral unpacked payload byte size overflow".to_string(),
+            })?;
         if payload.len() < need {
             return Err(DecodeError::Truncated {
                 offset: payload.len(),
@@ -114,7 +132,12 @@ pub fn decode_spectral_complex(
         return Ok(());
     }
 
-    let hsize = bytes * (sub_k + 1) * (sub_k + 2);
+    let h_vals = spectral_triangular_count(sub_k)?;
+    let hsize = h_vals
+        .checked_mul(bytes)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: "spectral unpacked subset byte size overflow".to_string(),
+        })?;
     if payload.len() < hsize {
         return Err(DecodeError::Truncated {
             offset: payload.len(),
@@ -130,7 +153,7 @@ pub fn decode_spectral_complex(
     }
     let packed_bytes = &payload[hsize..];
     let total_pairs = n_vals / 2;
-    let h_pairs = (sub_k + 1) * (sub_k + 2) / 2;
+    let h_pairs = h_vals / 2;
     let packed_pairs = total_pairs - h_pairs;
     let needed_bits = packed_pairs
         .checked_mul(2)
@@ -567,6 +590,33 @@ mod tests {
                 actual, expected,
                 "mismatch for bpv={bpv} dec_scale={dec_scale}"
             );
+        }
+    }
+
+    #[test]
+    fn spectral_complex_huge_truncation_returns_error_without_overflow() {
+        let mut out = vec![0.0_f64; 16];
+        let mut os = OutputSlice::F64(&mut out);
+        for huge in [u32::MAX as usize, usize::MAX] {
+            let err = decode_spectral_complex(
+                &[0u8; 64],
+                16,
+                0.0,
+                0,
+                0,
+                0.5,
+                0,
+                0,
+                0,
+                huge,
+                huge,
+                huge,
+                UnpackedFloatFormat::Ieee32,
+                false,
+                &mut os,
+            )
+            .unwrap_err();
+            assert!(matches!(err, DecodeError::InvalidData { .. }));
         }
     }
 }
