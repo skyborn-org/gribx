@@ -128,6 +128,15 @@ class GribDlpackBuffer:
     def read_only(self) -> bool: ...
     @property
     def data_ptr(self) -> int: ...
+    def __dlpack_device__(self) -> tuple[int, int]: ...
+    def __dlpack__(
+        self,
+        *,
+        stream: Any = None,
+        max_version: tuple[int, int] | None = None,
+        dl_device: tuple[int, int] | None = None,
+        copy: bool | None = None,
+    ) -> Any: ...
     def to_capsule(
         self,
         *,
@@ -884,7 +893,7 @@ def scan_catalog_files(
     prefer_local: bool = False,
     skip_corrupted: bool = False,
     definitions_path: list[str] | None = None,
-) -> list[tuple[str, int, int, list[int], list[tuple[Any, ...]]]]: ...
+) -> list[tuple[str, int, int, tuple[int, ...], list[tuple[Any, ...]]]]: ...
 def open_catalog_sources(
     file_requests: Sequence[tuple[str | os.PathLike[str], Sequence[tuple[int, int, int]]]],
     prefer_local: bool = False,
@@ -921,7 +930,7 @@ def plan_io_budget(
     ultra_low_ram_ceiling_bytes: int | None = None,
     max_wavefront_bytes: int | None = None,
     mem_info_override: Mapping[str, Any] | None = None,
-    path: str | None = None,
+    path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]: ...
 def plan_worker_pool(
     task_count: int | None = None,

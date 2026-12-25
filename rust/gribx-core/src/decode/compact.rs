@@ -10,7 +10,9 @@
 use crate::bitstream::{
     codes_pow10, codes_pow2, f32_be, ibm_to_f64, signed2, u16_be, u32_be, OutputSlice,
 };
-use crate::decode::codecs::{decode_grib2_ccsds, decode_grib2_jpeg2000, decode_grib2_png};
+use crate::decode::codecs::{
+    decode_grib2_ccsds, decode_grib2_jpeg2000_inner, decode_grib2_png_inner,
+};
 use crate::decode::extra_codecs::{decode_grib1_matrix, decode_grib2_log_simple};
 use crate::decode::grib1::{decode_grib1_second_order_to_ints, decode_ieee_slice};
 use crate::decode::grib2::{decode_grib2_complex_to_ints, ComplexInts};
@@ -1214,10 +1216,28 @@ fn decode_grib2_compact(
                 decode_ieee_slice(payload, tpl[0], n_valid, None, f64::NAN, &mut os)?;
             }
             40 | 40000 => {
-                decode_grib2_jpeg2000(tpl, payload, sub, n_valid, None, f64::NAN, &mut os)?;
+                decode_grib2_jpeg2000_inner(
+                    tpl,
+                    payload,
+                    sub,
+                    n_valid,
+                    n_points,
+                    None,
+                    f64::NAN,
+                    &mut os,
+                )?;
             }
             41 | 40010 => {
-                decode_grib2_png(tpl, payload, sub, n_valid, None, f64::NAN, &mut os)?;
+                decode_grib2_png_inner(
+                    tpl,
+                    payload,
+                    sub,
+                    n_valid,
+                    n_points,
+                    None,
+                    f64::NAN,
+                    &mut os,
+                )?;
             }
             42 => {
                 decode_grib2_ccsds(tpl, payload, sub, n_valid, None, f64::NAN, &mut os)?;
@@ -2159,6 +2179,115 @@ mod tests {
                 assert!(get_bit_lsb(bmp, i));
                 assert_eq!(arrow_vals[i], dense[i]);
             }
+        }
+    }
+
+    #[test]
+    fn compact_bitmapped_padded_png_and_j2k_match_dense() {
+        use crate::encode::sections::{
+            build_section0, build_section1, build_section3, build_section4, Grib2EncodeSpec,
+            GridSpec,
+        };
+
+        let spec = Grib2EncodeSpec {
+            grid: GridSpec::RegularLl {
+                ni: 2,
+                nj: 2,
+                lat_first: 10.0,
+                lat_last: 0.0,
+                lon_first: 0.0,
+                lon_last: 10.0,
+                di: Some(10.0),
+                dj: Some(10.0),
+                i_scans_negatively: false,
+                j_scans_positively: false,
+                j_points_are_consecutive: false,
+                alternative_row_scanning: false,
+                uv_relative_to_grid: false,
+            },
+            ..Default::default()
+        };
+        let s1 = build_section1(&spec);
+        let s3 = build_section3(&spec).unwrap();
+        let s4 = build_section4(&spec).unwrap();
+
+        // Build padded 2x2 PNG message (n_valid=3, n_points=4)
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[10, 20, 30, 0]).unwrap();
+        }
+        // Build padded 2x2 20-bit J2K message (n_valid=3, n_points=4)
+        let j2k_bytes =
+            crate::j2k::encode_j2k_u32(&[100, 200, 300, 0], 2, 2, 20, false, 255).unwrap();
+
+        for (drt, bpv, payload, expected) in [
+            (41u16, 8u8, png_bytes, vec![10.0_f64, 20.0, 30.0]),
+            (40u16, 20u8, j2k_bytes, vec![100.0_f64, 200.0, 300.0]),
+        ] {
+            let mut msg = vec![0u8; 16];
+            msg.extend_from_slice(&s1);
+            msg.extend_from_slice(&s3);
+            msg.extend_from_slice(&s4);
+
+            let mut s5 = vec![0u8; if drt == 41 { 21 } else { 23 }];
+            let s5_len = s5.len() as u32;
+            s5[0..4].copy_from_slice(&s5_len.to_be_bytes());
+            s5[4] = 5;
+            s5[5..9].copy_from_slice(&3u32.to_be_bytes());
+            s5[9..11].copy_from_slice(&drt.to_be_bytes());
+            s5[19] = bpv;
+            if drt == 40 {
+                s5[20] = 0; // lossless
+                s5[21] = 255;
+            }
+            msg.extend_from_slice(&s5);
+
+            // Section 6: bitmap 0b1110_0000 (first 3 valid, 4th missing)
+            msg.extend_from_slice(&[0, 0, 0, 7, 6, 0, 0b1110_0000]);
+
+            let s7_len = (5 + payload.len()) as u32;
+            msg.extend_from_slice(&s7_len.to_be_bytes());
+            msg.push(7);
+            msg.extend_from_slice(&payload);
+            msg.extend_from_slice(b"7777");
+            let total_len = msg.len() as u64;
+            msg[0..16].copy_from_slice(&build_section0(0, total_len));
+
+            let gf = GribFile::from_bytes(msg);
+            let sub = &gf.submessages()[0];
+            let grid = extract_submessage_grid(gf.as_bytes(), sub);
+            let opts = DecodeOptions::default();
+
+            let mut dense = vec![0.0_f64; 4];
+            decode_submessage(
+                gf.submessage_bytes(0),
+                sub,
+                &grid,
+                opts,
+                &mut OutputSlice::F64(&mut dense),
+            )
+            .unwrap();
+            assert_eq!(&dense[..3], expected.as_slice());
+            assert!(dense[3].is_nan());
+
+            let compact = decode_submessage_compact(
+                gf.submessage_bytes(0),
+                sub,
+                &grid,
+                opts,
+                CompactDtype::F64,
+            )
+            .unwrap();
+            assert_eq!(compact.n_total, 4);
+            assert_eq!(compact.n_valid, 3);
+            let CompactValues::F64(cvals) = compact.values else {
+                unreachable!();
+            };
+            assert_eq!(cvals, expected);
         }
     }
 }

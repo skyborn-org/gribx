@@ -374,6 +374,24 @@ pub fn decode_j2k_u32_with_expected(
     payload: &[u8],
     expected_samples: Option<usize>,
 ) -> Result<DecodedJ2k, DecodeError> {
+    decode_j2k_u32_inner(payload, expected_samples.map(|n| (n, n)))
+}
+
+/// Decode a raw ISO/IEC 15444-1 JPEG2000 codestream (`1..=32`-bit single component),
+/// validating image dimensions against inclusive `min_samples..=max_samples` bounds
+/// (supporting padded bitmapped codestreams).
+pub fn decode_j2k_u32_with_bounds(
+    payload: &[u8],
+    min_samples: usize,
+    max_samples: usize,
+) -> Result<DecodedJ2k, DecodeError> {
+    decode_j2k_u32_inner(payload, Some((min_samples, max_samples)))
+}
+
+fn decode_j2k_u32_inner(
+    payload: &[u8],
+    sample_bounds: Option<(usize, usize)>,
+) -> Result<DecodedJ2k, DecodeError> {
     if payload.len() < 4 || payload[0] != 0xFF || payload[1] != 0x4F {
         return Err(DecodeError::InvalidData {
             msg: "missing JPEG2000 SOC marker".to_string(),
@@ -505,12 +523,18 @@ pub fn decode_j2k_u32_with_expected(
             msg: format!("JPEG2000 sample count {total_samples} exceeds cap {MAX_J2K_SAMPLES}"),
         });
     }
-    if let Some(expected) = expected_samples {
-        if total_samples != expected {
+    if let Some((min_samples, max_samples)) = sample_bounds {
+        if total_samples < min_samples || total_samples > max_samples {
             return Err(DecodeError::InvalidData {
-                msg: format!(
-                    "JPEG2000 SIZ dimensions {width}x{height}={total_samples} do not match expected {expected}"
-                ),
+                msg: if min_samples == max_samples {
+                    format!(
+                        "JPEG2000 SIZ dimensions {width}x{height}={total_samples} do not match expected {min_samples}"
+                    )
+                } else {
+                    format!(
+                        "JPEG2000 SIZ dimensions {width}x{height}={total_samples} outside valid range {min_samples}..={max_samples}"
+                    )
+                },
             });
         }
     }
@@ -845,9 +869,14 @@ mod tests {
             Err(DecodeError::InvalidData { .. })
         ));
 
-        // 3. expected_samples mismatch
+        // 3. expected_samples mismatch & bounded range acceptance
         assert!(matches!(
             decode_j2k_u32_with_expected(&valid, Some(8)),
+            Err(DecodeError::InvalidData { .. })
+        ));
+        assert!(decode_j2k_u32_with_bounds(&valid, 3, 4).is_ok());
+        assert!(matches!(
+            decode_j2k_u32_with_bounds(&valid, 1, 3),
             Err(DecodeError::InvalidData { .. })
         ));
 
