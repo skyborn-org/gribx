@@ -853,38 +853,61 @@ def test_unstructured_coords_strict_validation_empty_multigrid_and_cli_progress(
     assert len(ok_empty["latitudes"]) == 0
 
     # 4. from-netcdf CLI inherits _add_compression_args (--progress / --progress-mode)
+    import importlib.util
+
     res_help = _run_cli("from-netcdf", "--help")
     assert res_help.returncode == 0
     assert "--progress" in res_help.stdout
     assert "--progress-mode" in res_help.stdout
-    nc_in = tmp_path / "prog_in.nc"
-    grib_prog_src = gribx.encode_grib2(
-        np.arange(6, dtype=np.float64).reshape(2, 3),
-        gridType="regular_ll",
-        Ni=3,
-        Nj=2,
-        latitudeOfFirstGridPointInDegrees=10.0,
-        latitudeOfLastGridPointInDegrees=0.0,
-        longitudeOfFirstGridPointInDegrees=0.0,
-        longitudeOfLastGridPointInDegrees=20.0,
-        iDirectionIncrementInDegrees=10.0,
-        jDirectionIncrementInDegrees=10.0,
-        shortName="t",
-        dataDate=20240601,
-        dataTime=0,
+    nc_engine = next(
+        (
+            eng
+            for mod, eng in (("netCDF4", "netcdf4"), ("h5netcdf", "h5netcdf"), ("scipy", "scipy"))
+            if importlib.util.find_spec(mod) is not None
+        ),
+        None,
     )
-    with gribx.open_dataset(grib_prog_src) as ds_prog:
-        ds_prog.to_netcdf(nc_in, engine="netcdf4")
-    grib_prog_out = tmp_path / "prog_out.grib2"
-    res_prog = _run_cli(
-        "from-netcdf",
-        str(nc_in),
-        "-o",
-        str(grib_prog_out),
-        "--progress-mode",
-        "line",
-        "-q",
-    )
-    assert res_prog.returncode == 0, res_prog.stderr
-    assert grib_prog_out.exists()
+    if nc_engine is not None:
+        nc_in = tmp_path / "prog_in.nc"
+        grib_prog_src = gribx.encode_grib2(
+            np.arange(6, dtype=np.float64).reshape(2, 3),
+            gridType="regular_ll",
+            Ni=3,
+            Nj=2,
+            latitudeOfFirstGridPointInDegrees=10.0,
+            latitudeOfLastGridPointInDegrees=0.0,
+            longitudeOfFirstGridPointInDegrees=0.0,
+            longitudeOfLastGridPointInDegrees=20.0,
+            iDirectionIncrementInDegrees=10.0,
+            jDirectionIncrementInDegrees=10.0,
+            shortName="t",
+            dataDate=20240601,
+            dataTime=0,
+        )
+        grib_prog_in = tmp_path / "prog_src.grib2"
+        grib_prog_in.write_bytes(grib_prog_src)
+        res_to_prog = _run_cli(
+            "to-netcdf",
+            str(grib_prog_in),
+            "-o",
+            str(nc_in),
+            "--engine",
+            nc_engine,
+            "-q",
+        )
+        assert res_to_prog.returncode == 0, res_to_prog.stderr
+        grib_prog_out = tmp_path / "prog_out.grib2"
+        res_prog = _run_cli(
+            "from-netcdf",
+            str(nc_in),
+            "-o",
+            str(grib_prog_out),
+            "--engine",
+            nc_engine,
+            "--progress-mode",
+            "line",
+            "-q",
+        )
+        assert res_prog.returncode == 0, res_prog.stderr
+        assert grib_prog_out.exists()
 
