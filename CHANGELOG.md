@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-26
+
+### Added
+- **Zarr v3 `BytesBytesCodec` plugins & zero-I/O catalog manifest export (#249, closes #228)**: added `src/gribx/zarr_codec.py` (`Grib1Codec` `"gribx.grib1"`, `Grib2Codec` `"gribx.grib2"`) registered under `[project.entry-points."zarr.codecs"]`, and `GribCatalog.to_zarr_manifest_store(...)` constructing virtual Zarr v3 `GribManifestStore` objects directly from SQLite catalog metadata with zero GRIB file I/O (rejecting compressed archives, validating byte spans/editions/`sub_index`, and supporting `duplicate_chunks` and `backend="auto"|"gribx"|"virtualizarr"|"zarr"`).
+- **Unstructured coordinates, extended `cf_crs`, `GridSpec` builders, `DataTree` write & `from-netcdf` CLI (#250, closes #231)**: added `GribIndex.set_unstructured_coords(...)`, `nearest_point(...)`, `grid_coordinates(...)`, and `with_injected_latlons` for user-supplied or paired `clat`/`clon` unstructured coordinates (`3.100`/`3.101`, with strict validation and radian-to-degree conversion); extended `src/gribx/cf_crs.py` for `equatorial_azimuthal_equidistant`, variable-resolution lat/lon, and Bi-Fourier grids alongside template-free `GridSpec` builders (`laea`, `albers`, `space_view`, `transverse_mercator`); added `xarray.DataTree` multi-group writing to `to_grib(...)` and `GribWriter`; and added `gribx from-netcdf`, expanding the pure-Rust CLI to 18 subcommands.
+- **Partial decode plans for second-order & JPEG2000 (#251, closes #230)**: added `SecondOrderGroupIndex` (`rust/gribx-core/src/decode/second_order.rs`) and `J2kJumpIndex` / `DwtRoiPlan` (`rust/gribx-core/src/j2k/jump.rs`, `dwt.rs`, `tier2.rs`) wired into `JumpPlan` (`JumpPlan::SecondOrder`, `JumpPlan::J2k`) for byte-range partial decoding of GRIB1/GRIB2 second-order fields and multi-tile JPEG2000 (`5.40`) regions of interest, with graceful `FullFallback` on single-tile codestreams.
+- **`f16`/`bf16` DLPack export, Arrow C Stream & cloud ZIP range adapters (#252, closes #232)**: added direct IEEE-754 `float16` and `bfloat16` (`kDLBfloat=4`) DLPack paths (`NarrowFloatKind`, `decode_submessage_narrow_u16`, `decode_batch_narrow_u16_file`, `dlpack.rs`); added zero-dependency pure-Rust Arrow C Stream (`GribArrowStream`, `__arrow_c_stream__`, `decode_arrow_stream`, `extract_points_arrow_stream`, `arrow_live_stream_count`) for multi-message and point-extraction queries; and added pure-stdlib AWS SigV4 signing (`sign_aws_sigv4`, `make_sigv4_fetcher`), `ByteRangeSource` adapters (`HttpRangeSource`, `ObstoreRangeSource`, `FsspecRangeSource`), and remote ZIP central-directory probing/entry reads (`probe_remote_zip`, `resolve_remote_zip_entry_offset`, `read_remote_zip_entry`).
+- **GitHub issue forms & citation metadata (#227)**: added `.github/ISSUE_TEMPLATE/{bug_report.yml,feature_request.yml,config.yml}` and `CITATION.cff`.
+
+### Changed
+- **Release wheel size optimization (#252)**: enabled `opt-level = "s"` on `gribx-py` in `[profile.release]` and `[profile.dist]` (while keeping `gribx-core` at `opt-level = 3`) so combined wheels remain within the `3.5 MiB` budget.
+
+### Fixed
+- **Remote Icechunk, slicing/coords, catalog & `FieldList` parity (#244)**: fixed `commit_to_icechunk` async store handling, codec specs, and `file://` URI prefix parsing; fixed `open_remote` 2D regular/Lambert slicing (`jPointsAreConsecutive`), `values_dtype="auto"` resolution, and `None` `number` separation; fixed `GribCatalog.query` SQL slash/MARS expansion and readonly `file:` URI handling; and unified/hoisted `FieldList.sel()` filter compilation.
+- **Spectral/Bi-Fourier bounds, complex zero-groups & DRT `5.200`/`5.51`/`5.53` precision (#245)**: bounded spectral/Bi-Fourier truncation parameters against OOM and integer overflow (`decode/bifourier.rs`, `decode/spectral.rs`), fixed `5.2`/`5.3` complex zero-width group bitmap round-trips (`encode/packing.rs`, `decode/grib2.rs`), and aligned `DRT 5.200`/`5.51`/`5.53` `bits_per_value` / `needs_float64` metadata (`hypercube.py`, `grid.rs`, `header.rs`).
+- **Template intervals, `filter` time/step, `space_view` scan, padded codecs, HEALPix earth & stubs (#246)**: resolved template statistical interval metadata beyond PDT `4.8`/`4.11` (`encode/template.rs`), fixed `filter.rs` `dataTime` `HHMMSS` handling and decoupled `endStep`/`startStep`, fixed `space_view` `jPointsAreConsecutive` scanning (`projections.rs`), handled bitmapped padded PNG/J2K compact decode (`decode/codecs.rs`, `decode/compact.rs`, `j2k/decoder.rs`), supported custom HEALPix earth shapes (`encode/sections.rs`), and synced `_gribx_rs.pyi` stubs.
+- **Writer wave-spectra routing, `ds.attrs` precedence, bundling, Sec3 sync & filtered `JumpPlan` (#247)**: fixed `to_grib` auto-routing for wave spectra without explicit `pdt`, preserved `ds`/`da`/`coord` `grib_keys` precedence, enabled cross-variable `bundle_submessages`, synced Section 3 `3.1100`/`3.1200` time fields individually, forwarded popped `grib_keys` encoding controls, and resolved filtered `GribIndex` `sub_index` in `jump_decode` (`rust/gribx-py/src/lib.rs`, `writer.rs`).
+- **Projection scan, J2K/GRIB1 second-order, Arrow, CRS, unstructured & Zarr codec fixes (#256, #253–#255)**: restored row-major `[j * nx + i]` ordering in `SpaceViewGrid::latlons()` (`projections.rs`, regardless of `jPointsAreConsecutive`, #253); fixed `alternativeRowScanning=1` odd-row mirroring and alignment in `decode_arrow_stream` (`arrow_ffi.rs::expand_grid_coords`), `extract_points_arrow_stream` (`compact.py`, `rust/gribx-py/src/lib.rs`), and `decode/scanning.rs::alt_row_scan_dims` (#255); fixed wide 63-bit GRIB1 second-order and multi-tile/SOP-EPH JPEG2000 partial decode edge cases (`decode/second_order.rs`, `decode/grib1.rs`, `decode/grib2.rs::ComplexInts::apply_scaled_with_bitmap`, `j2k/jump.rs`, `j2k/tier2.rs`); updated `cf_crs.py` Mercator origin to prefer `orientation_of_grid`, attached CF `grid_mapping` coordinates and skipped scalar `grid_mapping` data variables in `writer.py`, and passed `decode_coords="all"` in `_cmd_from_netcdf` (`src/gribx/cli.py`) to preserve CF `grid_mapping` variables (#255); converted radian unstructured coordinates across all `coords` inputs in `nearest.py`; and replaced `to_native_dtype` calls in `zarr_codec.py` with `_to_native_dtype` for plain NumPy dtype compatibility.
+
 ## [0.8.0] - 2026-12-23
 
 ### Added
@@ -221,7 +240,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - Initial pure-Rust GRIB1/GRIB2 decoder, compiled embedded ecCodes 2.50.0 registry, GRIB2 encoder (`to_grib`), `xarray` backend, and cross-platform wheels.
 
-[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/skyborn-org/gribx/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/skyborn-org/gribx/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/skyborn-org/gribx/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/skyborn-org/gribx/compare/v0.6.3...v0.7.0

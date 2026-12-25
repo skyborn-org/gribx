@@ -32,7 +32,7 @@
       'nav.getit': 'GET IT',
       'nav.atlas': 'ATLAS',
       'eye.gribx': '01 / GRIBX',
-      'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.8.0',
+      'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.8.1',
       'hero.title': 'Weather data, <span class="accent">decoded &amp; written</span> in pure Rust.',
       'hero.sub': 'Read GRIB1, GRIB2, and .zip/.tar/.gz/.zst archives directly into NumPy, xarray (+ open_datatree &amp; CF-1.8 CRS), Arrow, DLPack v1.0, and Zarr v3 / Icechunk, stream datasets back with GribWriter, wave spectra, and quantize_bits, and route I/O safely with dynamic StorageMedium &amp; OS/cgroup/HPC planning—with zero C library installs and zero .idx files.',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
@@ -42,23 +42,23 @@
       'hero.meta': 'APACHE-2.0 · MACOS · LINUX · WINDOWS',
       'hero.reelLabel': 'LAUNCH REEL · 1080P60',
       'hero.reelMeta': '26.25 S · SOUND ON VIA CONTROLS',
-      'hero.reelCap': 'Zero C libraries (embedded ecCodes 2.51.0), dynamic StorageMedium &amp; OS/cgroup/HPC planner, streaming GribWriter (wave spectra, quantize_bits &amp; EncodePool), SQLite GribCatalog + STAC v1.0, Zarr v3 ManifestStore &amp; Icechunk, DLPack v1.0 &amp; open_datatree, CF-1.8 CRS injection, and 38.3× faster decoding.',
+      'hero.reelCap': 'Zero C libraries (embedded ecCodes 2.51.0), dynamic StorageMedium &amp; OS/cgroup/HPC planner, streaming GribWriter (DataTree, wave spectra, quantize_bits &amp; EncodePool), SQLite GribCatalog + STAC v1.0, Zarr v3 Grib1Codec/Grib2Codec &amp; Icechunk, DLPack v1.0 (f32/f64/f16/bf16) &amp; Arrow C Stream, CF-1.8 CRS injection, and 38.3× faster decoding.',
       'eye.highlights': '02 / HIGHLIGHTS',
       'eye.highlightsMeta': 'ZERO C LIBS · ZERO .IDX',
       'hl.title': 'Fast by <span class="accent">design.</span>',
       'hl.lead': 'Built to replace C library setup and sidecar index locks with self-contained Rust wheels.',
       'hl.c1Title': 'Zero C Dependencies',
-      'hl.c1Desc': 'Ships an embedded ecCodes 2.51.0 WMO &amp; MARS registry (MT 37/38, PDT 4.208–4.212, GDT 3.140 flags) inside a self-contained (&lt;3 MiB) wheel requiring only numpy and xarray.',
+      'hl.c1Desc': 'Ships an embedded ecCodes 2.51.0 WMO &amp; MARS registry (MT 37/38, PDT 4.208–4.212, GDT 3.140 flags) inside a self-contained (&lt;=3.5 MiB) wheel requiring only numpy and xarray.',
       'hl.c2Title': 'Zero .idx Sidecars &amp; Storage Routing',
       'hl.c2Desc': 'Scans GRIB1/GRIB2 headers and .zip/.tar/.gz/.zst containers in memory with dynamic StorageMedium SSD/HDD/Network-or-Tape routing, lock-free Rayon decoding, and Linux MADV_WILLNEED cold-read prefetch.',
       'hl.c3Title': 'Bit-Exact Parity',
       'hl.c3Desc': 'Verified max_abs = 0.0 across 5.53 Bi-Fourier, 5.1, 5.40000/5.40010, 5.50000–5.50002, &le;64-bit Simple/Complex, 5.40 JPEG2000, radar 3.120, icosahedral 3.100, and GRIB1 grid_ieee/second-order + ldn 17/23 parity.',
       'hl.c4Title': 'Planner, Catalog &amp; Lakehouse',
-      'hl.c4Desc': 'Probes OS/cgroup/HPC &amp; StorageMedium limits (probe_system_memory, probe_storage_medium), plans u128 budgets (resource_budget + FullPos, chunks=&quot;plan&quot;, HostLease), exports Zarr v3 ManifestStore, Icechunk commits &amp; STAC v1.0 GribCatalog.',
+      'hl.c4Desc': 'Probes OS/cgroup/HPC &amp; StorageMedium limits (probe_system_memory, probe_storage_medium), plans u128 budgets (resource_budget + FullPos, chunks=&quot;plan&quot;, HostLease), exports Zarr v3 Grib1Codec/Grib2Codec, zero-I/O ManifestStore, Icechunk commits &amp; STAC v1.0 GribCatalog, and reads cloud ZIPs via SigV4/obstore/fsspec.',
       'hl.c5Title': 'Streaming GribWriter &amp; GRIB1/2',
-      'hl.c5Desc': 'Stream atomic/append writes with GribWriter &amp; parallel EncodePool (num_threads, wavefront_bytes), multi-message template cloning, mantissa quantize_bits, wave spectra PDTs 4.99–4.104 &amp; Section 3.1000–3.1200 across GRIB1 and GRIB2 codecs.',
+      'hl.c5Desc': 'Stream atomic/append writes with GribWriter (Dataset/DataTree) &amp; parallel EncodePool, template-free GridSpec builders, multi-message template cloning, mantissa quantize_bits, wave spectra PDTs 4.99–4.104 &amp; Section 3.1000–3.1200 across GRIB1 and GRIB2.',
       'hl.c6Title': 'DataTree, DLPack, Polytope &amp; CLI',
-      'hl.c6Desc': 'open_datatree, values_dtype=&quot;auto&quot;, disambiguate_unknown, CF-1.8 CRS + WKT2, zero-copy DLPack v1.0 (decode_dlpack) &amp; Arrow FFI, Polytope, JumpPlan nearest_points (+ LSM), check_grib/MARS, TTY guards, and 17 CLI subcommands (incl. doctor &amp; probe-remote).',
+      'hl.c6Desc': 'open_datatree, values_dtype=&quot;auto&quot;, disambiguate_unknown, unstructured clat/clon coords, CF-1.8 CRS + WKT2, zero-copy DLPack v1.0 (f32/f64/f16/bf16) &amp; Arrow C Stream, GribJump (incl. 2nd-order &amp; J2K), check_grib/MARS, TTY guards, and 18 CLI subcommands (incl. from-netcdf, doctor &amp; probe-remote).',
       'eye.benchmarks': '03 / BENCHMARKS',
       'eye.benchmarksMeta': 'BIT-EXACT · MAX_ABS = 0.0 · 26 THREADS',
       'bench.title': '38× faster. <span class="accent">Lower RSS.</span>',
@@ -86,7 +86,7 @@
       'fmt.packHead': 'PACKING TEMPLATES',
       'fmt.gridHead': 'GRID PROJECTIONS',
       'atlas.eyebrow': 'INTERACTIVE ARCHITECTURE &amp; FEATURE ATLAS',
-      'atlas.title': 'Explore all 4 Rust crates, WMO templates, GribJump, GribWriter &amp; 17 CLI commands',
+      'atlas.title': 'Explore all 4 Rust crates, WMO templates, GribJump, GribWriter &amp; 18 CLI commands',
       'atlas.desc': 'Inspect crate dependencies, GRIB1/GRIB2 codecs, GribCatalog, resource planner budgets, and Polytope/Arrow bridges on a zoomable blueprint canvas.',
       'atlas.btn': 'OPEN ARCHITECTURE ATLAS ↗',
       'eye.getit': '06 / GET GRIBX',
@@ -94,7 +94,7 @@
       'get.title': 'Install <span class="accent">in seconds.</span>',
       'get.lead': 'Prebuilt wheels for macOS, Linux, and Windows. Only numpy and xarray required.',
       'get.pkgHead': 'PYTHON PACKAGE',
-      'get.extraDesc': 'Self-contained Rust wheel (&lt;3 MiB) with embedded ecCodes 2.51.0 WMO &amp; MARS tables — zero C libraries or external binaries required.',
+      'get.extraDesc': 'Self-contained Rust wheel (&lt;=3.5 MiB) with embedded ecCodes 2.51.0 WMO &amp; MARS tables — zero C libraries or external binaries required.',
       'get.resHead': 'RESOURCES',
       'get.resDesc': 'Explore API references, guides, and release wheels on Read the Docs and GitHub.',
       'get.atlasBtn': 'ARCHITECTURE ATLAS ↗',
@@ -114,7 +114,7 @@
       'nav.getit': '快速安装',
       'nav.atlas': '架构图谱',
       'eye.gribx': '01 / GRIBX',
-      'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.8.0',
+      'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.8.1',
       'hero.title': '气象栅格数据，<span class="accent">纯 Rust 原生读写</span>。',
       'hero.sub': '无需安装 C 库与 .idx 文件，纯 Rust 原生透明读取 GRIB1/GRIB2 及 .zip/.tar/.gz/.zst 归档至 NumPy、xarray（支持 open_datatree 与 CF-1.8 CRS）、Arrow、DLPack v1.0 与 Zarr v3 / Icechunk，通过 GribWriter、二维波谱与 quantize_bits 流式写出，并借助动态 StorageMedium 与 OS/cgroup/HPC 规划实现安全并发。',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
@@ -124,23 +124,23 @@
       'hero.meta': 'APACHE-2.0 · MACOS · LINUX · WINDOWS',
       'hero.reelLabel': '发布宣传片 · 1080P60',
       'hero.reelMeta': '26.25 秒 · 点击控制器开启音轨',
-      'hero.reelCap': '零 C 依赖（内置 ecCodes 2.51.0）、动态 StorageMedium 与 OS/cgroup/HPC 资源规划、流式 GribWriter（波谱/quantize_bits/EncodePool）、SQLite GribCatalog + STAC v1.0、Zarr v3 ManifestStore 与 Icechunk、DLPack v1.0 与 open_datatree、CF-1.8 CRS 注入及 38.3× 加速。',
+      'hero.reelCap': '零 C 依赖（内置 ecCodes 2.51.0）、动态 StorageMedium 与 OS/cgroup/HPC 资源规划、流式 GribWriter（DataTree/波谱/quantize_bits/EncodePool）、SQLite GribCatalog + STAC v1.0、Zarr v3 Grib1Codec/Grib2Codec 与 Icechunk、DLPack v1.0（f32/f64/f16/bf16）与 Arrow C Stream、CF-1.8 CRS 注入及 38.3× 加速。',
       'eye.highlights': '02 / 核心特性',
       'eye.highlightsMeta': '零 C 依赖 · 零 .IDX 文件',
       'hl.title': '生而<span class="accent">极速。</span>',
       'hl.lead': '用独立 Rust 轮子取代繁琐的 C 库环境与磁盘索引锁竞争。',
       'hl.c1Title': '零 C 运行时依赖',
-      'hl.c1Desc': '内置完整 ecCodes 2.51.0 WMO 与 MARS 参数表（MT 37/38、PDT 4.208–4.212、GDT 3.140 标志），&lt;3 MiB 自包含轮子仅依赖 numpy 与 xarray。',
+      'hl.c1Desc': '内置完整 ecCodes 2.51.0 WMO 与 MARS 参数表（MT 37/38、PDT 4.208–4.212、GDT 3.140 标志），&lt;=3.5 MiB 自包含轮子仅依赖 numpy 与 xarray。',
       'hl.c2Title': '无 .idx 索引与介质路由',
       'hl.c2Desc': '纯内存并行扫描 GRIB1/GRIB2 与 .zip/.tar/.gz/.zst 容器，动态识别 StorageMedium（SSD/HDD/网络/磁带）智能切换 mmap 与顺序读取，Linux 下启用 MADV_WILLNEED 预取。',
       'hl.c3Title': '比特级精度对齐',
       'hl.c3Desc': '在 5.53 双傅里叶、5.1、5.40000/5.40010、5.50000–5.50002、&le;64 位简单/复杂打包、5.40 JPEG2000、雷达 3.120、二十面体 3.100 与 GRIB1 grid_ieee/二阶打包（含 ldn 17/23）上验证 max_abs = 0.0。',
       'hl.c4Title': '资源规划、目录与数据湖',
-      'hl.c4Desc': '零子进程探测 OS/cgroup/HPC 与 StorageMedium（probe_system_memory、probe_storage_medium），u128 预算规划（resource_budget + FullPos、chunks=&quot;plan&quot;、HostLease），导出 Zarr v3 ManifestStore、Icechunk 事务提交与 STAC v1.0 GribCatalog。',
+      'hl.c4Desc': '零子进程探测 OS/cgroup/HPC 与 StorageMedium（probe_system_memory、probe_storage_medium），u128 预算规划（resource_budget + FullPos、chunks=&quot;plan&quot;、HostLease），导出 Zarr v3 Grib1Codec/Grib2Codec、零 I/O ManifestStore、Icechunk 提交与 STAC v1.0，并支持 SigV4/obstore/fsspec 云端 ZIP 范围读取。',
       'hl.c5Title': '流式 GribWriter 与波谱写出',
-      'hl.c5Desc': '通过 GribWriter 与并行 EncodePool（num_threads、wavefront_bytes）实现原子/追加流式写出，支持多报文模板克隆、尾数 quantize_bits 量化、海洋波谱 PDT 4.99–4.104 与 Section 3.1000–3.1200 及全系列 GRIB1/GRIB2 编码。',
-      'hl.c6Title': 'DataTree、DLPack 与 17 条 CLI',
-      'hl.c6Desc': '支持 open_datatree、values_dtype=&quot;auto&quot;、disambiguate_unknown、CF-1.8 CRS + WKT2、零拷贝 DLPack v1.0（decode_dlpack）与 Arrow C 接口、Polytope、JumpPlan nearest_points、TTY 预览保护与 17 个零子进程 CLI 命令（含 doctor 与 probe-remote）。',
+      'hl.c5Desc': '通过 GribWriter（支持 Dataset/DataTree）与并行 EncodePool 实现原子/追加流式写出，支持无模板 GridSpec 投影构造、多报文模板克隆、尾数 quantize_bits 量化、波谱 PDT 4.99–4.104 与 Section 3.1000–3.1200 及全系列 GRIB1/GRIB2 编码。',
+      'hl.c6Title': 'DataTree、DLPack 与 18 条 CLI',
+      'hl.c6Desc': '支持 open_datatree、values_dtype=&quot;auto&quot;、disambiguate_unknown、非结构化 clat/clon 坐标、CF-1.8 CRS + WKT2、零拷贝 DLPack v1.0（f32/f64/f16/bf16）与 Arrow C Stream、二阶/J2K 局部跳转解码、TTY 预览保护与 18 个零子进程 CLI 命令（含 from-netcdf、doctor 与 probe-remote）。',
       'eye.benchmarks': '03 / 性能基准',
       'eye.benchmarksMeta': '比特对齐 · MAX_ABS = 0.0 · 26 线程',
       'bench.title': '提速 38 倍，<span class="accent">内存更低。</span>',
@@ -168,7 +168,7 @@
       'fmt.packHead': '数据打包模板',
       'fmt.gridHead': '网格投影几何',
       'atlas.eyebrow': '交互式架构全景图谱',
-      'atlas.title': '在交互式蓝图中探索 4 大 Rust Crate、WMO 模板、GribJump、GribWriter 与 17 条 CLI',
+      'atlas.title': '在交互式蓝图中探索 4 大 Rust Crate、WMO 模板、GribJump、GribWriter 与 18 条 CLI',
       'atlas.desc': '在可缩放迷宫蓝图中检视 Crate 依赖通路、GRIB1/GRIB2 编解码器、GribCatalog、资源规划器预算及 Polytope/Arrow 桥接。',
       'atlas.btn': '打开交互架构图谱 ↗',
       'eye.getit': '06 / 快速安装',
@@ -176,7 +176,7 @@
       'get.title': '几秒即可 <span class="accent">安装就绪。</span>',
       'get.lead': '提供 macOS、Linux 与 Windows 预编译轮子，仅需 numpy 与 xarray。',
       'get.pkgHead': 'PYTHON 安装包',
-      'get.extraDesc': '&lt;3 MiB 自包含纯 Rust 轮子，内置完整 ecCodes 2.51.0 WMO 与 MARS 参数表，无需安装任何 C 库或外部二进制依赖。',
+      'get.extraDesc': '&lt;=3.5 MiB 自包含纯 Rust 轮子，内置完整 ecCodes 2.51.0 WMO 与 MARS 参数表，无需安装任何 C 库或外部二进制依赖。',
       'get.resHead': '文档与源码',
       'get.resDesc': '在 Read the Docs 查阅完整 API 文档，或在 GitHub 获取发布版本。',
       'get.atlasBtn': '交互架构图谱 ↗',
@@ -205,14 +205,15 @@
         'traj = gribx.extract_trajectory("forecast_levels.grib", [(39.9, 116.4, "2024-01-01T00:00:00", 500)])',
         'pts = gribx.nearest_points("forecast_levels.grib", 39.9, 116.4, k=4, lsm="lsm.grib")',
         '',
-        '# Zero-copy DLPack v1.0, Arrow C Data Interface & compact MaskedArray decode',
+        '# Zero-copy DLPack v1.0 (f32/f64/f16/bf16), Arrow C Data/Stream & compact MaskedArray decode',
         'dl_buf = gribx.decode_dlpack("forecast_levels.grib", 0)',
         'arrow_arr = gribx.decode_arrow("forecast_levels.grib", 0)',
         'schema_cap, array_cap = arrow_arr.__arrow_c_array__()',
+        'arrow_stream = gribx.decode_arrow_stream("forecast_levels.grib")',
         'masked = gribx.decode_masked("forecast_levels.grib", 0)'
       ].join('\n'),
-      footEn: 'Transparently decodes .zip/.tar/.grib.gz/.grib.zst containers, opens xarray.DataTree with values_dtype="auto", injects CF-1.8 grid_mapping/WKT2 CRS, and exports zero-copy DLPack v1.0 & Arrow tensors.',
-      footZh: '透明读取 .zip/.tar/.grib.gz/.grib.zst 归档容器，支持 open_datatree 与 values_dtype="auto"、CF-1.8 CRS 坐标注入、JumpPlan 几何提取及零拷贝 DLPack v1.0 / Arrow 张量输出。'
+      footEn: 'Transparently decodes .zip/.tar/.grib.gz/.grib.zst containers, opens xarray.DataTree with values_dtype="auto", injects CF-1.8 grid_mapping/WKT2 CRS, and exports zero-copy DLPack v1.0 (f32/f64/f16/bf16) & Arrow C Data/Stream tensors.',
+      footZh: '透明读取 .zip/.tar/.grib.gz/.grib.zst 归档容器，支持 open_datatree 与 values_dtype="auto"、CF-1.8 CRS 坐标注入、JumpPlan 几何提取及零拷贝 DLPack v1.0（f32/f64/f16/bf16）/ Arrow C Stream 张量输出。'
     },
     multigrid: {
       code: [
@@ -292,8 +293,8 @@
         'rep = gribx.compare_grib("in.grib2", "out_ccsds.grib2", atol=1e-4)',
         'print("Valid:", val["ok"], "Equal:", rep["is_equal"], "max_abs:", rep["global_max_abs"])'
       ].join('\n'),
-      footEn: 'Scopes memory/thread/wavefront & StorageMedium budgets across Rust & Python (including FullPos plans & GRIBX_*/SKYBORN_*/FULLPOS_* env vars), plus the 17-command `gribx` CLI (`info`, `doctor`, `probe-remote`, `catalog`, `ls`, `dump`, `copy`, `filter`, `compare`, `repack`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `validate`) with TTY preview guards.',
-      footZh: '支持跨 Rust 与 Python 的线程/波前及 StorageMedium 介质预算作用域（兼容 FullPos 计划与环境变量），并同步提供带 TTY 预览保护的 17 个零子进程 `gribx` CLI 命令（含 `doctor` 与 `probe-remote`）。'
+      footEn: 'Scopes memory/thread/wavefront & StorageMedium budgets across Rust & Python (including FullPos plans & GRIBX_*/SKYBORN_*/FULLPOS_* env vars), plus the 18-command `gribx` CLI (`info`, `doctor`, `probe-remote`, `catalog`, `ls`, `dump`, `copy`, `filter`, `compare`, `repack`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `from-netcdf`, `validate`) with TTY preview guards.',
+      footZh: '支持跨 Rust 与 Python 的线程/波前及 StorageMedium 介质预算作用域（兼容 FullPos 计划与环境变量），并同步提供带 TTY 预览保护的 18 个零子进程 `gribx` CLI 命令（含 `from-netcdf`、`doctor` 与 `probe-remote`）。'
     }
   };
 
@@ -354,7 +355,7 @@
             return '<span class="syn-str">' + m + '</span>';
           })
           .replace(/\b(import|from|as|for|in|if|with|True|False|None)\b/g, '<span class="syn-kw">$1</span>')
-          .replace(/\b(open_dataset|open_datasets|open_datatree|open_file|open_fieldlist|open_fieldset|open_mfdataset|open_remote|open_remote_async|open_remote_with_stats|download_remote_grib|download_remote_grib_async|probe_remote_index|probe_remote_index_async|to_zarr_manifest_store|commit_to_icechunk|to_stac_collection|extract_points|extract_polygon|extract_trajectory|nearest_points|decode_arrow|decode_compact|decode_dlpack|decode_masked|check_grib|filter_grib|repack_grib|compare_grib|to_grib|to_xarray|sel|build|query|write_batch|write_array|probe_system_memory|probe_storage_medium|plan_io_budget|plan_worker_pool|resource_budget|plan_dataset_chunks|acquire_host_lease|GribIndex|FieldList|GribWriter|GribCatalog|open|metadata|decode_batch|load|print|enumerate)\b/g, '<span class="syn-fn">$1</span>');
+          .replace(/\b(open_dataset|open_datasets|open_datatree|open_file|open_fieldlist|open_fieldset|open_mfdataset|open_remote|open_remote_async|open_remote_with_stats|download_remote_grib|download_remote_grib_async|probe_remote_index|probe_remote_index_async|to_zarr_manifest_store|commit_to_icechunk|to_stac_collection|extract_points|extract_polygon|extract_trajectory|nearest_points|decode_arrow|decode_arrow_stream|extract_points_arrow_stream|decode_compact|decode_dlpack|decode_masked|check_grib|filter_grib|repack_grib|compare_grib|to_grib|to_xarray|sel|build|query|write_batch|write_array|probe_system_memory|probe_storage_medium|plan_io_budget|plan_worker_pool|resource_budget|plan_dataset_chunks|acquire_host_lease|GribIndex|FieldList|GribWriter|GribCatalog|open|metadata|decode_batch|load|print|enumerate)\b/g, '<span class="syn-fn">$1</span>');
 
         if (cmtPart) {
           html += '<span class="syn-cmt">' + escapeHtml(cmtPart) + '</span>';

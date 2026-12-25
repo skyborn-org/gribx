@@ -9,7 +9,7 @@ authors:
 repository-code: "https://github.com/skyborn-org/gribx"
 url: "https://gribx.readthedocs.io/en/latest/"
 license: "Apache-2.0"
-version: "0.8.0"
+version: "0.8.1"
 keywords:
   - grib
   - grib2
