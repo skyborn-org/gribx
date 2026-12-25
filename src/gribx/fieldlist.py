@@ -644,20 +644,18 @@ def _resolve_catalog_meta_key(
 def _matches_catalog_key(meta: Mapping[str, Any], key: str, expected: Any) -> bool:
     """Evaluate a ``FieldList.sel()`` predicate against a SQLite catalog metadata row."""
     base, _, cast = key.partition(":")
-    if not cast:
-        if base == "param":
-            return _matches_predicate(meta.get("shortName"), expected) or _matches_predicate(
-                meta.get("paramId"), expected
-            )
-        if base == "levtype":
-            return _matches_predicate(meta.get("levtype"), expected) or _matches_predicate(
-                meta.get("typeOfLevel"), expected
-            )
-        if base == "date":
-            return _matches_predicate(meta.get("dataDate"), expected)
-        if base == "levelist":
-            return _matches_predicate(meta.get("level"), expected)
-    return _matches_predicate(_resolve_meta_key(meta, key, default=None), expected)
+    if base == "levtype":
+        from .filter import _compile_mars_matcher
+
+        lt_key = f"levtype:{cast}" if cast else "levtype"
+        tol_key = f"typeOfLevel:{cast}" if cast else "typeOfLevel"
+        lt = _resolve_meta_key(meta, lt_key, default=None)
+        tol = _resolve_meta_key(meta, tol_key, default=None)
+        if expected is None:
+            return lt is None and tol is None
+        matcher = _compile_mars_matcher(key, expected)
+        return (lt is not None and matcher(lt)) or (tol is not None and matcher(tol))
+    return _matches_meta_filter(meta, key, expected)
 
 
 def _materialize_catalog_slot_groups(
