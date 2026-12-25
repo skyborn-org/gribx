@@ -4389,7 +4389,6 @@ impl GribIndex {
             return Ok(base_grid.clone());
         }
 
-        let n_pts = base_grid.number_of_points;
         let uuid_opt = unstructured_uuid_opt(base_grid);
         if let Ok(guard) = self.unstructured_coords.read() {
             let hit = guard
@@ -4398,11 +4397,9 @@ impl GribIndex {
                 .or_else(|| uuid_opt.as_deref().and_then(|u| guard.by_uuid.get(u)))
                 .or(guard.default.as_ref());
             if let Some((lats, lons)) = hit {
-                if n_pts == 0 || lats.len() == n_pts {
-                    return base_grid
-                        .with_injected_latlons(Arc::clone(lats), Arc::clone(lons))
-                        .map_err(|e| decode_err_to_py(py, e));
-                }
+                return base_grid
+                    .with_injected_latlons(Arc::clone(lats), Arc::clone(lons))
+                    .map_err(|e| decode_err_to_py(py, e));
             }
         }
 

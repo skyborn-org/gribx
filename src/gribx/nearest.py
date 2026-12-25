@@ -48,6 +48,7 @@ def _extract_pair_from_grib_index(
     target_npts: int | None = None,
     target_uuid: str | None = None,
 ) -> tuple[Any, Any] | None:
+    target_uuid_norm = target_uuid.strip().lower() if isinstance(target_uuid, str) else None
     metas = coord_idx.metadata()
     for lat_name, lon_name in (("clat", "clon"), ("tlat", "tlon")):
         lat_i: int | None = None
@@ -59,12 +60,8 @@ def _extract_pair_from_grib_index(
             if target_npts is not None and npts is not None and int(npts) != target_npts:
                 continue
             m_uuid = m.get("uuidOfHGrid")
-            if (
-                target_uuid
-                and isinstance(m_uuid, str)
-                and m_uuid.replace("-", "").strip("0")
-                and m_uuid != target_uuid
-            ):
+            m_uuid_norm = m_uuid.strip().lower() if isinstance(m_uuid, str) else ""
+            if target_uuid_norm and m_uuid_norm.replace("-", "").strip("0") and m_uuid_norm != target_uuid_norm:
                 continue
             sn = m.get("shortName")
             if sn == lat_name and lat_i is None:
@@ -167,24 +164,45 @@ def _resolve_unstructured_coords(
             m for m in metas if m.get("gridType") in ("unstructured_grid", "triangular_grid")
         ]
         if unstructured_metas:
-            target_npts = int(unstructured_metas[0].get("numberOfPoints") or 0) or None
-            raw_uuid = unstructured_metas[0].get("uuidOfHGrid")
-            target_uuid = (
-                raw_uuid
-                if isinstance(raw_uuid, str) and raw_uuid.replace("-", "").strip("0")
-                else None
-            )
             fb_idx = _open_lightweight_grib_index(
                 fallback_source,
                 prefer_local=prefer_local,
                 definitions_path=definitions_path,
                 skip_corrupted=skip_corrupted,
             )
-            pair = _extract_pair_from_grib_index(
-                fb_idx, target_npts=target_npts, target_uuid=target_uuid
-            )
-            if pair is not None:
-                grib_index.set_unstructured_coords(pair[0], pair[1])
+            injected_any = False
+            seen_grids: set[tuple[str | None, str | None, int | None]] = set()
+            for m in unstructured_metas:
+                raw_hash = m.get("md5GridSection")
+                grid_hash = str(raw_hash).strip().lower() if raw_hash else None
+                raw_uuid = m.get("uuidOfHGrid")
+                target_uuid = (
+                    raw_uuid.strip().lower()
+                    if isinstance(raw_uuid, str) and raw_uuid.replace("-", "").strip("0")
+                    else None
+                )
+                raw_npts = m.get("numberOfPoints")
+                target_npts = int(raw_npts) if raw_npts is not None else None
+                dedup_key = (grid_hash, target_uuid, target_npts)
+                if dedup_key in seen_grids:
+                    continue
+                seen_grids.add(dedup_key)
+                pair = _extract_pair_from_grib_index(
+                    fb_idx, target_npts=target_npts, target_uuid=target_uuid
+                )
+                if pair is not None and (
+                    grid_hash is not None
+                    or target_uuid is not None
+                    or len(unstructured_metas) == 1
+                ):
+                    grib_index.set_unstructured_coords(
+                        pair[0],
+                        pair[1],
+                        uuid=target_uuid,
+                        grid_hash=grid_hash,
+                    )
+                    injected_any = True
+            if injected_any:
                 return True
 
     return False

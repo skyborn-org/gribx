@@ -1455,5 +1455,20 @@ mod tests {
         assert_eq!(plan.total_points, 2);
         assert_eq!(plan.latitudes, vec![10.0, 20.0]);
         assert_eq!(plan.longitudes, vec![20.0, 40.0]);
+
+        // Empty unstructured grid (numberOfPoints == 0) rejects non-empty injection and accepts empty.
+        let mut empty_grid = base_grid.clone();
+        empty_grid.number_of_points = 0;
+        assert!(empty_grid
+            .with_injected_latlons(Arc::from([1.0]), Arc::from([2.0]))
+            .is_err());
+        let ok_empty = empty_grid
+            .with_injected_latlons(Arc::from([]), Arc::from([]))
+            .unwrap();
+        assert!(matches!(
+            crate::grid::build_grid_coordinates(&ok_empty).unwrap(),
+            crate::grid::GridCoordinates::Reduced1D { ref latitudes, ref longitudes }
+                if latitudes.is_empty() && longitudes.is_empty()
+        ));
     }
 }

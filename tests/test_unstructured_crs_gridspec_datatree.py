@@ -650,3 +650,241 @@ def test_datatree_to_grib_multigrid_and_from_netcdf_cli(tmp_path: Path) -> None:
     assert res_cf.returncode == 0, res_cf.stderr
     with gribx.open_dataset(grib_cf_out) as ds_cf_rt:
         np.testing.assert_allclose(ds_cf_rt["t"].to_numpy(), ll_vals, atol=1e-2)
+
+
+def test_unstructured_coords_strict_validation_empty_multigrid_and_cli_progress(tmp_path: Path) -> None:
+    import gribx
+
+    clat_a = np.array([5.0, 15.0, 25.0, 35.0], dtype=np.float64)
+    clon_a = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float64)
+    vals_a = np.array([295.0, 290.0, 285.0, 280.0], dtype=np.float64)
+    bad_lat = np.array([1.0, 2.0], dtype=np.float64)
+    bad_lon = np.array([3.0, 4.0], dtype=np.float64)
+
+    uuid_a = "12345678-9abc-def0-1234-56789abcdef0"
+    uuid_b = "abcdef01-2345-6789-abcd-ef0123456789"
+
+    # 1. Wrong-length clat/clon must never silently fall back or omit coordinates
+    msg_unpaired = _synthetic_icon_message(vals_a, short_name="t", uuid=uuid_a)
+    for fn_call in (
+        lambda: gribx.nearest_points(msg_unpaired, 15.0, 20.0, clat=bad_lat, clon=bad_lon),
+        lambda: gribx.extract_polygon(
+            msg_unpaired,
+            [(0.0, 0.0), (0.0, 50.0), (40.0, 50.0), (40.0, 0.0)],
+            clat=bad_lat,
+            clon=bad_lon,
+        ),
+        lambda: gribx.open_dataset(msg_unpaired, clat=bad_lat, clon=bad_lon),
+    ):
+        with pytest.raises(ValueError, match="does not match"):
+            fn_call()
+
+    # Even when paired tlat/tlon exist in the same file, explicit mismatched clat/clon rejects
+    tlat_a = gribx.encode_grib2_message(
+        clat_a,
+        {
+            "gridType": "unstructured_grid",
+            "numberOfPoints": 4,
+            "numberOfGridUsed": 26,
+            "numberOfGridInReference": 1,
+            "uuidOfHGrid": uuid_a,
+            "centre": 98,
+            "tablesVersion": 34,
+            "discipline": 0,
+            "parameterCategory": 191,
+            "parameterNumber": 1,
+            "typeOfLevel": "surface",
+            "level": 0,
+            "dataDate": 20240601,
+            "dataTime": 0,
+        },
+        packing="ieee",
+        precision=2,
+    )
+    tlon_a = gribx.encode_grib2_message(
+        clon_a,
+        {
+            "gridType": "unstructured_grid",
+            "numberOfPoints": 4,
+            "numberOfGridUsed": 26,
+            "numberOfGridInReference": 1,
+            "uuidOfHGrid": uuid_a,
+            "centre": 98,
+            "tablesVersion": 34,
+            "discipline": 0,
+            "parameterCategory": 191,
+            "parameterNumber": 2,
+            "typeOfLevel": "surface",
+            "level": 0,
+            "dataDate": 20240601,
+            "dataTime": 0,
+        },
+        packing="ieee",
+        precision=2,
+    )
+    paired_file = tmp_path / "paired_strict.grib2"
+    paired_file.write_bytes(msg_unpaired + tlat_a + tlon_a)
+    with pytest.raises(ValueError, match="does not match"):
+        gribx.open_dataset(paired_file, clat=bad_lat, clon=bad_lon)
+    with pytest.raises(ValueError, match="does not match"):
+        gribx.nearest_points(paired_file, 15.0, 20.0, index=0, clat=bad_lat, clon=bad_lon)
+
+    # Triangular grid (3.100) must also reject wrong-length clat/clon cleanly
+    n_tri = 10 * 2 * 2
+    tri_raw = gribx.encode_grib2_message(
+        np.linspace(260.0, 299.0, n_tri, dtype=np.float64),
+        {
+            "gridType": "triangular_grid",
+            "n2": 1,
+            "n3": 1,
+            "Ni": 1,
+            "nd": 10,
+            "gridPointPosition": 0,
+            "numberOfPoints": n_tri,
+            "shortName": "t",
+            "typeOfLevel": "surface",
+            "level": 0,
+            "dataDate": 20240601,
+            "dataTime": 0,
+        },
+        packing="simple",
+        bits_per_value=16,
+    )
+    with pytest.raises(ValueError, match="does not match"):
+        gribx.open_dataset(tri_raw, clat=bad_lat, clon=bad_lon)
+
+    # 2. Filtered multi-grid unstructured file with two UUIDs sharing numberOfPoints == 4
+    vals_b = np.array([250.0, 255.0, 260.0, 265.0], dtype=np.float64)
+    msg_b = _synthetic_icon_message(vals_b, short_name="u", uuid=uuid_b)
+    two_uuid_path = tmp_path / "two_uuids.grib2"
+    two_uuid_path.write_bytes(msg_unpaired + msg_b + tlat_a + tlon_a)
+
+    with gribx.open_dataset(two_uuid_path, filter_by_keys={"shortName": "u"}) as ds_u_raw:
+        assert "latitude" not in ds_u_raw.coords
+    with gribx.open_dataset(two_uuid_path, filter_by_keys={"shortName": "t"}) as ds_t_paired:
+        np.testing.assert_allclose(ds_t_paired["latitude"].values, clat_a, atol=1e-4)
+    with pytest.raises(ValueError, match="unstructured_grid"):
+        gribx.extract_polygon(
+            two_uuid_path,
+            [(0.0, 0.0), (0.0, 50.0), (40.0, 50.0), (40.0, 0.0)],
+            filter_by_keys={"shortName": "u"},
+        )
+
+    # Multi-UUID fallback_source keys each UUID independently (neither overwrites the other)
+    clat_b = np.array([-35.0, -25.0, -15.0, -5.0], dtype=np.float64)
+    clon_b = np.array([100.0, 110.0, 120.0, 130.0], dtype=np.float64)
+    tlat_b = gribx.encode_grib2_message(
+        clat_b,
+        {
+            "gridType": "unstructured_grid",
+            "numberOfPoints": 4,
+            "numberOfGridUsed": 26,
+            "numberOfGridInReference": 1,
+            "uuidOfHGrid": uuid_b,
+            "centre": 98,
+            "tablesVersion": 34,
+            "discipline": 0,
+            "parameterCategory": 191,
+            "parameterNumber": 1,
+            "typeOfLevel": "surface",
+            "level": 0,
+            "dataDate": 20240601,
+            "dataTime": 0,
+        },
+        packing="ieee",
+        precision=2,
+    )
+    tlon_b = gribx.encode_grib2_message(
+        clon_b,
+        {
+            "gridType": "unstructured_grid",
+            "numberOfPoints": 4,
+            "numberOfGridUsed": 26,
+            "numberOfGridInReference": 1,
+            "uuidOfHGrid": uuid_b,
+            "centre": 98,
+            "tablesVersion": 34,
+            "discipline": 0,
+            "parameterCategory": 191,
+            "parameterNumber": 2,
+            "typeOfLevel": "surface",
+            "level": 0,
+            "dataDate": 20240601,
+            "dataTime": 0,
+        },
+        packing="ieee",
+        precision=2,
+    )
+    both_uuid_path = tmp_path / "both_uuids.grib2"
+    both_uuid_path.write_bytes(msg_unpaired + msg_b + tlat_a + tlon_a + tlat_b + tlon_b)
+    ds_both_u = gribx.extract_polygon(
+        both_uuid_path,
+        [(-40.0, 90.0), (-40.0, 140.0), (0.0, 140.0), (0.0, 90.0)],
+        filter_by_keys={"shortName": "u"},
+    )
+    try:
+        np.testing.assert_allclose(ds_both_u["latitude"].values, clat_b, atol=1e-4)
+        np.testing.assert_allclose(ds_both_u["u"].values, vals_b, atol=1e-2)
+    finally:
+        ds_both_u.close()
+
+    # 3. Empty unstructured grid (numberOfPoints == 0) rejects non-empty clat/clon
+    empty_raw = gribx.encode_grib2_message(
+        np.array([], dtype=np.float64),
+        {
+            "gridType": "unstructured_grid",
+            "numberOfPoints": 0,
+            "uuidOfHGrid": uuid_a,
+            "numberOfGridUsed": 26,
+            "numberOfGridInReference": 1,
+            "shortName": "t",
+            "typeOfLevel": "surface",
+            "level": 0,
+            "dataDate": 20240601,
+            "dataTime": 0,
+        },
+        packing="ieee",
+        precision=2,
+    )
+    empty_idx = gribx.GribIndex.from_bytes(empty_raw)
+    with pytest.raises(ValueError, match="does not match"):
+        empty_idx.grid_coordinates(0, clat=bad_lat, clon=bad_lon)
+    ok_empty = empty_idx.grid_coordinates(0, clat=[], clon=[])
+    assert len(ok_empty["latitudes"]) == 0
+
+    # 4. from-netcdf CLI inherits _add_compression_args (--progress / --progress-mode)
+    res_help = _run_cli("from-netcdf", "--help")
+    assert res_help.returncode == 0
+    assert "--progress" in res_help.stdout
+    assert "--progress-mode" in res_help.stdout
+    nc_in = tmp_path / "prog_in.nc"
+    grib_prog_src = gribx.encode_grib2(
+        np.arange(6, dtype=np.float64).reshape(2, 3),
+        gridType="regular_ll",
+        Ni=3,
+        Nj=2,
+        latitudeOfFirstGridPointInDegrees=10.0,
+        latitudeOfLastGridPointInDegrees=0.0,
+        longitudeOfFirstGridPointInDegrees=0.0,
+        longitudeOfLastGridPointInDegrees=20.0,
+        iDirectionIncrementInDegrees=10.0,
+        jDirectionIncrementInDegrees=10.0,
+        shortName="t",
+        dataDate=20240601,
+        dataTime=0,
+    )
+    with gribx.open_dataset(grib_prog_src) as ds_prog:
+        ds_prog.to_netcdf(nc_in, engine="netcdf4")
+    grib_prog_out = tmp_path / "prog_out.grib2"
+    res_prog = _run_cli(
+        "from-netcdf",
+        str(nc_in),
+        "-o",
+        str(grib_prog_out),
+        "--progress-mode",
+        "line",
+        "-q",
+    )
+    assert res_prog.returncode == 0, res_prog.stderr
+    assert grib_prog_out.exists()
+

@@ -1858,13 +1858,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fnc.add_argument("--edition", type=int, default=None, choices=[1, 2], help="Target GRIB edition (1 or 2).")
     p_fnc.add_argument("--template", default=None, help="Optional GRIB template file path.")
     p_fnc.add_argument("-s", "--set", action="append", default=[], help="GRIB key=value metadata override.")
-    p_fnc.add_argument(
-        "--compression",
-        default="auto",
-        choices=["auto", "none", "gzip", "zstd"],
-        help="Outer container compression (default: auto from output suffix).",
-    )
-    p_fnc.add_argument("--compression-level", type=int, default=None, help="Container compression level.")
+    _add_compression_args(p_fnc)
     p_fnc.add_argument("--no-warn", action="store_true", help="Suppress writer fallback warnings.")
     p_fnc.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
     p_fnc.add_argument("--json", action="store_true", help="Emit JSON report.")

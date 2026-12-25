@@ -140,7 +140,7 @@ impl GridInfo {
                 ),
             });
         }
-        if self.number_of_points > 0 && latitudes.len() != self.number_of_points {
+        if latitudes.len() != self.number_of_points {
             return Err(DecodeError::InvalidData {
                 msg: format!(
                     "injected clat/clon length {} does not match grid numberOfPoints {}",
@@ -2356,7 +2356,7 @@ fn injected_unstructured_coords(grid: &GridInfo) -> Result<Option<GridCoordinate
                     ),
                 });
             }
-            if grid.number_of_points > 0 && lats.len() != grid.number_of_points {
+            if lats.len() != grid.number_of_points {
                 return Err(DecodeError::InvalidData {
                     msg: format!(
                         "injected clat/clon length {} does not match grid numberOfPoints {}",
