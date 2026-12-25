@@ -8196,6 +8196,7 @@ fn parse_grib2_encode_spec(
             )));
         }
         spec.extended_grid = Some(ext_grid);
+        sync_extended_grid_time(&mut spec, d)?;
     } else {
         spec.grid = parse_grid_spec(
             d,
@@ -8215,6 +8216,49 @@ fn parse_grib2_encode_spec(
         }
     }
     Ok(spec)
+}
+
+fn sync_extended_grid_time(spec: &mut Grib2EncodeSpec, d: &Bound<'_, PyDict>) -> PyResult<()> {
+    if let Some(ref mut ext_grid) = spec.extended_grid {
+        let (y, m, day, h, min, s) = match ext_grid {
+            ExtendedGridSpec::Hovmoller(ref mut g) => (
+                &mut g.year,
+                &mut g.month,
+                &mut g.day,
+                &mut g.hour,
+                &mut g.minute,
+                &mut g.second,
+            ),
+            ExtendedGridSpec::TimeSection(ref mut g) => (
+                &mut g.year,
+                &mut g.month,
+                &mut g.day,
+                &mut g.hour,
+                &mut g.minute,
+                &mut g.second,
+            ),
+            _ => return Ok(()),
+        };
+        if dict_opt_item(d, &["year"])?.is_none() {
+            *y = spec.year;
+        }
+        if dict_opt_item(d, &["month"])?.is_none() {
+            *m = spec.month;
+        }
+        if dict_opt_item(d, &["day"])?.is_none() {
+            *day = spec.day;
+        }
+        if dict_opt_item(d, &["hour"])?.is_none() {
+            *h = spec.hour;
+        }
+        if dict_opt_item(d, &["minute"])?.is_none() {
+            *min = spec.minute;
+        }
+        if dict_opt_item(d, &["second"])?.is_none() {
+            *s = spec.second;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -8704,8 +8748,14 @@ fn parse_extended_grid_spec(
             let hour = dict_opt_u8(d, &["hour"])?.unwrap_or(0);
             let minute = dict_opt_u8(d, &["minute"])?.unwrap_or(0);
             let second = dict_opt_u8(d, &["second"])?.unwrap_or(0);
-            let physical_meaning_of_vertical_coordinate =
-                dict_opt_u8(d, &["meaningOfVerticalCoordinate"])?.unwrap_or(0);
+            let physical_meaning_of_vertical_coordinate = dict_opt_u8(
+                d,
+                &[
+                    "physicalMeaningOfVerticalCoordinate",
+                    "meaningOfVerticalCoordinate",
+                ],
+            )?
+            .unwrap_or(0);
             let vertical_coordinate_mode = dict_opt_u8(d, &["verticalCoordinate"])?.unwrap_or(0);
             let coefficients = match dict_opt_item(d, &["verticalCoords", "coefficients"])? {
                 Some(obj) => extract_f64_values(&obj)?
@@ -11020,7 +11070,11 @@ fn write_grib2_messages<'py>(
                 precision,
                 eff_meta.as_ref(),
             )?;
-            let spec = parse_grib2_encode_spec(eff_meta.as_ref(), values.len(), reg)?;
+            let spec = writer::parse_grib2_spec_with_wave_extensions(
+                eff_meta.as_ref(),
+                values.len(),
+                reg,
+            )?;
             owned_jobs.push(OwnedEncodeJob::FromSpec {
                 values,
                 spec: Box::new(spec),
@@ -11779,9 +11833,6 @@ fn decode_sliced_payload<'py>(
 }
 
 fn resolve_sub_index_from_jump_info(source: &PositionedFileSource, ji: &JumpInfo) -> Option<u32> {
-    if ji.msg_index == 0 {
-        return Some(0);
-    }
     let mut head16 = [0u8; 16];
     if source.read_exact_at(ji.msg_offset, &mut head16).is_err() {
         return None;
