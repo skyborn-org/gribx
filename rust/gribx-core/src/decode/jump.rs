@@ -28,6 +28,7 @@ use crate::decode::grib2::{
 use crate::decode::scanning::{
     alt_row_scan_dims, grib1_bitmap, grib2_bitmap, scale_sample, BitmapRef, FloatSlot,
 };
+use crate::decode::second_order::{decode_second_order_with_bitmap, SecondOrderGroupIndex};
 use crate::decode::{decode_submessage, decoded_value_count, DecodeOptions};
 use crate::encode::{
     CCSDS_FLAG_DATA_PREPROCESS, CCSDS_FLAG_DATA_SIGNED, CCSDS_FLAG_PAD_RSI, CCSDS_FLAG_RESTRICTED,
@@ -35,6 +36,7 @@ use crate::encode::{
 use crate::error::DecodeError;
 use crate::grid::GridInfo;
 use crate::header::{GribFile, SubmessageMeta, SubmessageRef};
+use crate::j2k::J2kJumpIndex;
 
 /// Requested contiguous logical grid-point range `[start .. start + len)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2604,6 +2606,8 @@ pub enum JumpPlan {
     },
     Ccsds(CcsdsRsiIndex),
     Complex(ComplexGroupIndex),
+    SecondOrder(SecondOrderGroupIndex),
+    J2k(J2kJumpIndex),
     FullFallback,
 }
 
@@ -2643,7 +2647,7 @@ pub fn build_jump_plan(
             let bin_scale = signed2(&sec4[4..6]) as i32;
             let ref_val = ibm_to_f64(u32_be(&sec4[6..10]));
 
-            if sh || complex {
+            if sh {
                 return Ok(JumpPlan::FullFallback);
             }
 
@@ -2653,6 +2657,14 @@ pub fn build_jump_plan(
                 None => None,
             };
             let n_vals = bmp_idx.as_ref().map_or(n_points, |bi| bi.total_valid());
+
+            if complex {
+                let mut so = SecondOrderGroupIndex::from_grib1(
+                    sec4, grid, bin_scale, dec_scale, ref_val, bmp, n_vals,
+                )?;
+                so.bitmap = bmp_idx;
+                return Ok(JumpPlan::SecondOrder(so));
+            }
 
             if bin_scale == -32767 {
                 return Ok(JumpPlan::Simple {
@@ -2772,6 +2784,52 @@ pub fn build_jump_plan(
                         bitmap: bmp_idx,
                     })
                 }
+                40 | 40000 => {
+                    if tpl.len() < 10 {
+                        return Err(DecodeError::Truncated {
+                            offset: sub.msg_offset,
+                            msg: "GRIB2 Template 5.40 shorter than 10 bytes",
+                        });
+                    }
+                    let bpv = tpl[8];
+                    if bpv > 32 {
+                        return Ok(JumpPlan::FullFallback);
+                    }
+                    let bmp_idx = match bmp {
+                        Some(b) => Some(BitmapJumpIndex::from_bitmap(&b, n_points)?),
+                        None => None,
+                    };
+                    let n_vals = bmp_idx.as_ref().map_or(n_points, |bi| bi.total_valid());
+                    let ref_val = f32_be(&tpl[0..4]) as f64;
+                    let bin_scale = signed2(&tpl[4..6]) as i32;
+                    let dec_scale = signed2(&tpl[6..8]) as i32;
+                    if bpv == 0 || payload.is_empty() || n_vals == 0 {
+                        return Ok(JumpPlan::Simple {
+                            payload_offset: sec7_span.offset + 5,
+                            payload_len: payload.len(),
+                            bpv: 0,
+                            ref_val,
+                            bin_scale: codes_pow2(bin_scale),
+                            dec_scale: codes_pow10(-dec_scale as i64),
+                            is_dummy: n_vals == 0,
+                            n_vals,
+                            bitmap: bmp_idx,
+                        });
+                    }
+                    match J2kJumpIndex::build(
+                        ref_val,
+                        codes_pow2(bin_scale),
+                        codes_pow10(-dec_scale as i64),
+                        bpv,
+                        payload,
+                        n_vals,
+                        n_points,
+                        bmp_idx,
+                    )? {
+                        Some(j2k_idx) => Ok(JumpPlan::J2k(j2k_idx)),
+                        None => Ok(JumpPlan::FullFallback),
+                    }
+                }
                 42 => {
                     let bmp_idx = match bmp {
                         Some(b) => Some(BitmapJumpIndex::from_bitmap(&b, n_points)?),
@@ -2791,6 +2849,16 @@ pub fn build_jump_plan(
                     let mut complex = ComplexGroupIndex::build(tpl, drt, payload, n_vals)?;
                     complex.bitmap = bmp_idx;
                     Ok(JumpPlan::Complex(complex))
+                }
+                50001 | 50002 => {
+                    let bmp_idx = match bmp {
+                        Some(b) => Some(BitmapJumpIndex::from_bitmap(&b, n_points)?),
+                        None => None,
+                    };
+                    let n_vals = bmp_idx.as_ref().map_or(n_points, |bi| bi.total_valid());
+                    let mut so = SecondOrderGroupIndex::from_grib2(tpl, drt, payload, n_vals)?;
+                    so.bitmap = bmp_idx;
+                    Ok(JumpPlan::SecondOrder(so))
                 }
                 _ => Ok(JumpPlan::FullFallback),
             }
@@ -2876,7 +2944,13 @@ pub(crate) fn expand_logical_ranges(
     } else {
         None
     };
+    expand_logical_ranges_for_dims(ranges, alt_dims)
+}
 
+pub(crate) fn expand_logical_ranges_for_dims(
+    ranges: &[RangeSpec],
+    alt_dims: Option<(usize, usize)>,
+) -> Vec<PhysSegment> {
     let mut segs = Vec::with_capacity(ranges.len());
     let mut out_off = 0usize;
 
@@ -2977,6 +3051,37 @@ pub fn decode_grib_ranges(
     }
 
     let bmp_opt = submessage_bitmap(data, sub)?;
+    if let JumpPlan::SecondOrder(so_idx) = active_plan {
+        let sec_slice = if sub.edition == 1 {
+            sub.sections[4]
+                .ok_or(DecodeError::Truncated {
+                    offset: sub.msg_offset,
+                    msg: "GRIB1 missing Section 4",
+                })?
+                .slice(data)
+        } else {
+            sub.sections[7]
+                .ok_or(DecodeError::Truncated {
+                    offset: sub.msg_offset,
+                    msg: "GRIB2 missing Section 7",
+                })?
+                .slice(data)
+        };
+        let n_vals = so_idx.n_vals;
+        return decode_second_order_with_bitmap(
+            so_idx,
+            bmp_opt.as_ref(),
+            so_idx.bitmap.as_ref(),
+            grid,
+            opts,
+            ranges,
+            out,
+            |coded_ranges, coded_out| {
+                so_idx.decode_coded_ranges(sec_slice, n_vals, coded_ranges, coded_out)
+            },
+        );
+    }
+
     let needs_alt_scan = opts.apply_alternative_row_scan && alt_row_scan_dims(grid).is_some();
 
     if bmp_opt.is_none() && !needs_alt_scan {
@@ -3034,7 +3139,16 @@ pub fn decode_grib_ranges(
                     out,
                 );
             }
-            JumpPlan::FullFallback => unreachable!(),
+            JumpPlan::J2k(j2k_idx) => {
+                let sec7 = sub.sections[7]
+                    .ok_or(DecodeError::Truncated {
+                        offset: sub.msg_offset,
+                        msg: "GRIB2 missing Section 7",
+                    })?
+                    .slice(data);
+                return j2k_idx.decode_coded_ranges(&sec7[5..], ranges, out);
+            }
+            JumpPlan::SecondOrder(_) | JumpPlan::FullFallback => unreachable!(),
         }
     }
 
@@ -3227,7 +3341,27 @@ pub fn decode_grib_ranges(
             }
             Ok(())
         }
-        JumpPlan::FullFallback => unreachable!(),
+        JumpPlan::J2k(j2k_idx) => {
+            let sec7 = sub.sections[7]
+                .ok_or(DecodeError::Truncated {
+                    offset: sub.msg_offset,
+                    msg: "GRIB2 missing Section 7",
+                })?
+                .slice(data);
+            let payload = &sec7[5..];
+            crate::decode::second_order::decode_segs_or_phys(
+                &segs,
+                bmp_opt.as_ref(),
+                j2k_idx.bitmap.as_ref(),
+                n_points,
+                opts,
+                out,
+                |coded_ranges, coded_out| {
+                    j2k_idx.decode_coded_ranges(payload, coded_ranges, coded_out)
+                },
+            )
+        }
+        JumpPlan::SecondOrder(_) | JumpPlan::FullFallback => unreachable!(),
     }
 }
 
