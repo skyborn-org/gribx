@@ -581,6 +581,12 @@ def _compile_choices_sql(
     params: list[Any],
     residuals: list[tuple[str, Any]],
 ) -> str:
+    if col not in _LITERAL_SLASH_COLS and any(
+        isinstance(item, str) and "/" in item for item in items
+    ):
+        sub_parts = [_compile_key_value_sql(raw_key, item, params, residuals) for item in items]
+        return sub_parts[0] if len(sub_parts) == 1 else "(" + " OR ".join(sub_parts) + ")"
+
     if kind == "param":
         int_vals: list[int] = []
         str_vals: list[str] = []
@@ -644,11 +650,6 @@ def _compile_choices_sql(
             return "0 = 1"
         return clauses[0] if len(clauses) == 1 else "(" + " OR ".join(clauses) + ")"
 
-    if col not in _LITERAL_SLASH_COLS and any(
-        isinstance(item, str) and "/" in item for item in items
-    ):
-        sub_parts = [_compile_key_value_sql(raw_key, item, params, residuals) for item in items]
-        return sub_parts[0] if len(sub_parts) == 1 else "(" + " OR ".join(sub_parts) + ")"
     expanded_items = [_coerce_scalar(item, kind, cast) for item in items]
 
     if len(expanded_items) == 1:
@@ -1193,7 +1194,7 @@ class GribCatalog:
                 raise ValueError("cannot open an in-memory catalog in readonly mode")
             if not os.path.exists(self.db_path):
                 raise FileNotFoundError(f"catalog database not found: {self.db_path!r}")
-            uri = f"file:{Path(self.db_path).as_posix()}?mode=ro"
+            uri = f"{Path(self.db_path).as_uri()}?mode=ro"
             self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
             self._conn.execute("PRAGMA busy_timeout=5000;")
         else:

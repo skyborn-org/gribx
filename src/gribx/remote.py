@@ -12,6 +12,7 @@ import itertools
 import json
 import math
 import os
+import posixpath
 import random
 import socket
 import ssl
@@ -21,7 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -1389,28 +1390,39 @@ def _resolve_2d_indices(
     lons2d: np.ndarray,
     lat_slice: Any,
     lon_slice: Any,
+    *,
+    j_consec: bool = False,
 ) -> tuple[list[int], list[int]]:
     import numpy as np
 
-    ny, nx = lats2d.shape
+    if j_consec:
+        nx, ny = lats2d.shape
+    else:
+        ny, nx = lats2d.shape
     lat_is_coord = _is_coord_selector(lat_slice, ny)
     lon_is_coord = _is_coord_selector(lon_slice, nx)
     if lat_is_coord or lon_is_coord:
-        mask = np.ones((ny, nx), dtype=bool)
+        mask = np.ones(lats2d.shape, dtype=bool)
         if lat_slice is not None:
             if lat_is_coord:
                 lo, hi = _slice_bounds(lat_slice)
                 mask &= (lats2d >= lo - 1e-9) & (lats2d <= hi + 1e-9)
             else:
-                mask &= _axis_mask_1d(lat_slice, ny)[:, None]
+                lat_mask = _axis_mask_1d(lat_slice, ny)
+                mask &= lat_mask[None, :] if j_consec else lat_mask[:, None]
         if lon_slice is not None:
             if lon_is_coord:
                 lo, hi = _lon_slice_bounds(lon_slice)
                 mask &= _normalize_lon_range(lons2d, lo, hi)
             else:
-                mask &= _axis_mask_1d(lon_slice, nx)[None, :]
-        j_idx = np.flatnonzero(mask.any(axis=1)).tolist()
-        i_idx = np.flatnonzero(mask.any(axis=0)).tolist()
+                lon_mask = _axis_mask_1d(lon_slice, nx)
+                mask &= lon_mask[:, None] if j_consec else lon_mask[None, :]
+        if j_consec:
+            i_idx = np.flatnonzero(mask.any(axis=1)).tolist()
+            j_idx = np.flatnonzero(mask.any(axis=0)).tolist()
+        else:
+            j_idx = np.flatnonzero(mask.any(axis=1)).tolist()
+            i_idx = np.flatnonzero(mask.any(axis=0)).tolist()
     else:
         if lat_slice is None:
             j_idx = list(range(ny))
@@ -1431,6 +1443,32 @@ def _resolve_2d_indices(
     return j_idx, i_idx
 
 
+def _plan_2d_regular_ranges(
+    outer_idx: list[int],
+    inner_idx: list[int],
+    inner_size: int,
+    out_geo: dict[str, Any],
+) -> list[tuple[int, int]]:
+    from . import hypercube
+
+    ranges = hypercube._build_contiguous_ranges_2d(outer_idx, inner_idx, inner_size)
+    if ranges is not None:
+        return ranges
+    outer_strict = all(outer_idx[k] > outer_idx[k - 1] for k in range(1, len(outer_idx)))
+    inner_strict = all(inner_idx[k] > inner_idx[k - 1] for k in range(1, len(inner_idx)))
+    if outer_strict and inner_strict:
+        pts = [o * inner_size + i for o in outer_idx for i in inner_idx]
+    else:
+        o_sorted = sorted(set(outer_idx))
+        i_sorted = sorted(set(inner_idx))
+        o_pos = {v: k for k, v in enumerate(o_sorted)}
+        i_pos = {v: k for k, v in enumerate(i_sorted)}
+        out_geo["decode_shape"] = (len(o_sorted), len(i_sorted))
+        out_geo["post_ix"] = ([o_pos[v] for v in outer_idx], [i_pos[v] for v in inner_idx])
+        pts = [o * inner_size + i for o in o_sorted for i in i_sorted]
+    return hypercube._build_contiguous_ranges_1d(pts) or []
+
+
 def _resolve_regional_ranges(
     grid_coords: Mapping[str, Any],
     meta: Mapping[str, Any],
@@ -1443,6 +1481,7 @@ def _resolve_regional_ranges(
     from . import hypercube
 
     kind = grid_coords["kind"]
+    j_consec = bool(int(meta.get("jPointsAreConsecutive", 0)))
     if kind == "regular_1d":
         lats = np.asarray(grid_coords["latitudes"], dtype=np.float64)
         lons = np.asarray(grid_coords["longitudes"], dtype=np.float64)
@@ -1473,41 +1512,18 @@ def _resolve_regional_ranges(
         if not j_idx or not i_idx:
             raise ValueError("regional lat_slice/lon_slice selected zero grid points")
 
-        ranges = hypercube._build_contiguous_ranges_2d(j_idx, i_idx, nx)
-        if ranges is None:
-            j_strict = all(j_idx[k] > j_idx[k - 1] for k in range(1, len(j_idx)))
-            i_strict = all(i_idx[k] > i_idx[k - 1] for k in range(1, len(i_idx)))
-            if j_strict and i_strict:
-                pts = [j * nx + i for j in j_idx for i in i_idx]
-                ranges = hypercube._build_contiguous_ranges_1d(pts) or []
-                return ranges, {
-                    "kind": "regular_1d",
-                    "dims": ("latitude", "longitude"),
-                    "shape": (len(j_idx), len(i_idx)),
-                    "latitudes": lats[j_idx],
-                    "longitudes": lons[i_idx],
-                    "alt_scan": True,
-                }
-            # Non-monotonic fallback: emit individual sorted point runs
-            pts = sorted({j * nx + i for j in j_idx for i in i_idx})
-            ranges = hypercube._build_contiguous_ranges_1d(pts) or []
-            return ranges, {
-                "kind": "reduced_1d",
-                "dims": ("values",),
-                "shape": (len(pts),),
-                "latitudes": np.array([lats[p // nx] for p in pts], dtype=np.float64),
-                "longitudes": np.array([lons[p % nx] for p in pts], dtype=np.float64),
-                "alt_scan": True,
-            }
-
-        return ranges, {
+        outer_idx, inner_idx = (i_idx, j_idx) if j_consec else (j_idx, i_idx)
+        inner_size = ny if j_consec else nx
+        out_geo: dict[str, Any] = {
             "kind": "regular_1d",
-            "dims": ("latitude", "longitude"),
-            "shape": (len(j_idx), len(i_idx)),
+            "dims": ("longitude", "latitude") if j_consec else ("latitude", "longitude"),
+            "shape": (len(outer_idx), len(inner_idx)),
             "latitudes": lats[j_idx],
             "longitudes": lons[i_idx],
             "alt_scan": True,
         }
+        ranges = _plan_2d_regular_ranges(outer_idx, inner_idx, inner_size, out_geo)
+        return ranges, out_geo
 
     if kind == "reduced_1d":
         lats = np.asarray(grid_coords["latitudes"], dtype=np.float64)
@@ -1540,31 +1556,18 @@ def _resolve_regional_ranges(
     if kind == "regular_2d":
         lats2d = np.asarray(grid_coords["latitudes"], dtype=np.float64)
         lons2d = np.asarray(grid_coords["longitudes"], dtype=np.float64)
-        _, nx = lats2d.shape
-        j_idx, i_idx = _resolve_2d_indices(lats2d, lons2d, lat_slice, lon_slice)
-        ranges = hypercube._build_contiguous_ranges_2d(j_idx, i_idx, nx)
-        out_geo: dict[str, Any] = {
+        j_idx, i_idx = _resolve_2d_indices(lats2d, lons2d, lat_slice, lon_slice, j_consec=j_consec)
+        outer_idx, inner_idx = (i_idx, j_idx) if j_consec else (j_idx, i_idx)
+        inner_size = int(lats2d.shape[1])
+        out_geo = {
             "kind": "regular_2d",
-            "dims": ("y", "x"),
-            "shape": (len(j_idx), len(i_idx)),
-            "latitudes": lats2d[np.ix_(j_idx, i_idx)],
-            "longitudes": lons2d[np.ix_(j_idx, i_idx)],
+            "dims": ("x", "y") if j_consec else ("y", "x"),
+            "shape": (len(outer_idx), len(inner_idx)),
+            "latitudes": lats2d[np.ix_(outer_idx, inner_idx)],
+            "longitudes": lons2d[np.ix_(outer_idx, inner_idx)],
             "alt_scan": True,
         }
-        if ranges is None:
-            j_strict = all(j_idx[k] > j_idx[k - 1] for k in range(1, len(j_idx)))
-            i_strict = all(i_idx[k] > i_idx[k - 1] for k in range(1, len(i_idx)))
-            if j_strict and i_strict:
-                pts = [j * nx + i for j in j_idx for i in i_idx]
-            else:
-                j_sorted = sorted(set(j_idx))
-                i_sorted = sorted(set(i_idx))
-                j_pos = {v: k for k, v in enumerate(j_sorted)}
-                i_pos = {v: k for k, v in enumerate(i_sorted)}
-                out_geo["decode_shape"] = (len(j_sorted), len(i_sorted))
-                out_geo["post_ix"] = ([j_pos[v] for v in j_idx], [i_pos[v] for v in i_idx])
-                pts = [j * nx + i for j in j_sorted for i in i_sorted]
-            ranges = hypercube._build_contiguous_ranges_1d(pts) or []
+        ranges = _plan_2d_regular_ranges(outer_idx, inner_idx, inner_size, out_geo)
         return ranges, out_geo
 
     raise ValueError(f"sub-message regional slicing is not supported for grid kind {kind!r}")
@@ -1590,6 +1593,56 @@ def _msg_frequency(meta: Mapping[str, Any]) -> int | None:
     return _msg_int_meta(meta, "frequencyNumber", "waveFrequencyNumber")
 
 
+def _collect_optional_int_axis(
+    groups: Iterable[Iterable[Mapping[str, Any]]],
+    extractor: Callable[[Mapping[str, Any]], int | None],
+) -> tuple[list[int | None], list[int], dict[int | None, int]]:
+    """Collect ordered keys, coordinate values, and slot map for an optional integer axis.
+
+    Separates ``None`` (e.g. deterministic messages) into its own leading slot
+    whenever any variable mixes ``None`` and defined integer coordinates.
+    """
+    group_list = [list(metas) for metas in groups]
+    defined = sorted(
+        {val for metas in group_list for m in metas if (val := extractor(m)) is not None}
+    )
+    if not defined:
+        return [], [], {}
+    has_mixed_none = any(
+        any(extractor(m) is None for m in metas)
+        and any(extractor(m) is not None for m in metas)
+        for metas in group_list
+    )
+    if has_mixed_none:
+        sentinel = -1 if defined[0] > -1 else defined[0] - 1
+        keys: list[int | None] = [None, *defined]
+        coord_vals = [sentinel, *defined]
+    else:
+        keys = list(defined)
+        coord_vals = list(defined)
+    return keys, coord_vals, {k: i for i, k in enumerate(keys)}
+
+
+def _meta_needs_float64(meta: Mapping[str, Any]) -> bool:
+    bpv = int(meta.get("bitsPerValue") or 0)
+    prec = int(meta.get("precision") or 0)
+    return bpv > 24 or (meta.get("packingType") == "grid_ieee" and prec >= 2)
+
+
+def _prefix_grid_signature(meta: Mapping[str, Any]) -> tuple[Any, ...]:
+    md5 = str(meta.get("md5GridSection") or "")
+    if md5 in ("unknown", "undef"):
+        md5 = ""
+    return (
+        md5,
+        str(meta.get("gridType") or ""),
+        int(meta.get("numberOfPoints", 0)),
+        int(meta.get("Ni", meta.get("Nx", 0)) or 0),
+        int(meta.get("Nj", meta.get("Ny", 0)) or 0),
+        int(meta.get("jPointsAreConsecutive", 0)),
+    )
+
+
 def _build_dataset_from_sliced_messages(
     inspected: list[dict[str, Any]],
     decoded_arrays: list[np.ndarray],
@@ -1597,6 +1650,7 @@ def _build_dataset_from_sliced_messages(
     *,
     decode_times: bool = True,
     values_dtype: Any = None,
+    raw_values_dtype: Any = None,
 ) -> xr.Dataset:
     """Assemble an ``xr.Dataset`` from sub-message HTTP Range decoded regional arrays."""
     import numpy as np
@@ -1606,13 +1660,12 @@ def _build_dataset_from_sliced_messages(
 
     if values_dtype is None:
         values_dtype = np.dtype("float32")
+    is_auto_dtype = hypercube._is_auto_values_dtype(raw_values_dtype)
     by_var: dict[str, list[tuple[dict[str, Any], np.ndarray]]] = {}
     for info, arr in zip(inspected, decoded_arrays):
         meta = info["meta"]
-        vname = meta.get("cfVarName") or meta.get("shortName") or f"paramId_{meta.get('paramId', 0)}"
-        if vname in ("unknown", "undef"):
-            vname = meta.get("shortName", vname)
-        by_var.setdefault(str(vname), []).append((meta, arr))
+        vname = _var_name_from_meta(meta)
+        by_var.setdefault(vname, []).append((meta, arr))
 
     geo_dims: tuple[str, ...] = geo_info["dims"]
     geo_shape: tuple[int, ...] = geo_info["shape"]
@@ -1629,10 +1682,10 @@ def _build_dataset_from_sliced_messages(
         )
     elif geo_info["kind"] == "regular_2d":
         xr_vars["latitude"] = xr.Variable(
-            ("y", "x"), geo_info["latitudes"], hypercube.COORD_ATTRS["latitude"].copy()
+            geo_dims, geo_info["latitudes"], hypercube.COORD_ATTRS["latitude"].copy()
         )
         xr_vars["longitude"] = xr.Variable(
-            ("y", "x"), geo_info["longitudes"], hypercube.COORD_ATTRS["longitude"].copy()
+            geo_dims, geo_info["longitudes"], hypercube.COORD_ATTRS["longitude"].copy()
         )
     else:
         xr_vars["latitude"] = xr.Variable(
@@ -1644,8 +1697,13 @@ def _build_dataset_from_sliced_messages(
 
     # Compute unified coordinate unions across all variables so multi-variable datasets
     # never collide on differing coordinate lengths or silently mislabel shifted axes.
-    all_numbers = sorted(
-        {num for items in by_var.values() for m, _ in items if (num := _msg_number(m)) is not None}
+    var_meta_groups = [[m for m, _ in items] for items in by_var.values()]
+    all_number_keys, all_numbers, number_map = _collect_optional_int_axis(var_meta_groups, _msg_number)
+    all_dir_keys, all_directions, direction_map = _collect_optional_int_axis(
+        var_meta_groups, _msg_direction
+    )
+    all_freq_keys, all_frequencies, frequency_map = _collect_optional_int_axis(
+        var_meta_groups, _msg_frequency
     )
     all_times = sorted(
         {hypercube.from_grib_date_time(m) for items in by_var.values() for m, _ in items}
@@ -1702,8 +1760,21 @@ def _build_dataset_from_sliced_messages(
             lv_arr if len(levels) > 1 else lv_arr[0],
             hypercube.COORD_ATTRS.get(tol, {"long_name": tol, "units": "1"}).copy(),
         )
+    for cname, cvals in (("directionNumber", all_directions), ("frequencyNumber", all_frequencies)):
+        if cvals:
+            c_arr = np.array(cvals, dtype="int64")
+            xr_vars[cname] = xr.Variable(
+                (cname,) if len(cvals) > 1 else (),
+                c_arr if len(cvals) > 1 else c_arr[0],
+                hypercube.COORD_ATTRS.get(
+                    cname,
+                    {
+                        "long_name": f"original GRIB coordinate for key: {cname}({cname})",
+                        "units": "1",
+                    },
+                ).copy(),
+            )
 
-    number_map = {n: i for i, n in enumerate(all_numbers)}
     time_map = {t: i for i, t in enumerate(all_times)}
     step_map = {s: i for i, s in enumerate(all_steps)}
     level_maps = {tol: {lv: i for i, lv in enumerate(lvs)} for tol, lvs in all_levels_by_tol.items()}
@@ -1712,15 +1783,26 @@ def _build_dataset_from_sliced_messages(
     for vname, items in by_var.items():
         tol = var_tol[vname]
         levels = all_levels_by_tol[tol]
-        var_has_number = len(all_numbers) > 1 and any(
+        var_dtype = (
+            np.dtype("float64" if any(_meta_needs_float64(m) for m, _ in items) else "float32")
+            if is_auto_dtype
+            else values_dtype
+        )
+        var_has_number = len(all_number_keys) > 1 and any(
             _msg_number(m) is not None for m, _ in items
+        )
+        var_has_dir = len(all_dir_keys) > 1 and any(
+            _msg_direction(m) is not None for m, _ in items
+        )
+        var_has_freq = len(all_freq_keys) > 1 and any(
+            _msg_frequency(m) is not None for m, _ in items
         )
 
         lead_dims: list[str] = []
         lead_shape: list[int] = []
         if var_has_number:
             lead_dims.append("number")
-            lead_shape.append(len(all_numbers))
+            lead_shape.append(len(all_number_keys))
         if len(all_times) > 1:
             lead_dims.append("time")
             lead_shape.append(len(all_times))
@@ -1730,24 +1812,33 @@ def _build_dataset_from_sliced_messages(
         if len(levels) > 1:
             lead_dims.append(tol)
             lead_shape.append(len(levels))
+        if var_has_dir:
+            lead_dims.append("directionNumber")
+            lead_shape.append(len(all_dir_keys))
+        if var_has_freq:
+            lead_dims.append("frequencyNumber")
+            lead_shape.append(len(all_freq_keys))
 
         full_shape = tuple(lead_shape) + geo_shape
-        out_arr = np.full(full_shape, np.nan, dtype=values_dtype)
+        out_arr = np.full(full_shape, np.nan, dtype=var_dtype)
         lv_map = level_maps[tol]
         for m, arr in items:
-            reshaped = arr.astype(values_dtype, copy=False).reshape(decode_shape)
+            reshaped = arr.astype(var_dtype, copy=False).reshape(decode_shape)
             if post_ix is not None:
                 reshaped = reshaped[np.ix_(post_ix[0], post_ix[1])]
             idx_parts: list[int] = []
             if var_has_number:
-                m_num = _msg_number(m)
-                idx_parts.append(number_map[m_num] if m_num is not None else 0)
+                idx_parts.append(number_map[_msg_number(m)])
             if len(all_times) > 1:
                 idx_parts.append(time_map[hypercube.from_grib_date_time(m)])
             if len(all_steps) > 1:
                 idx_parts.append(step_map[hypercube.from_grib_step(m)])
             if len(levels) > 1:
                 idx_parts.append(lv_map[float(m.get("level", 0.0))])
+            if var_has_dir:
+                idx_parts.append(direction_map[_msg_direction(m)])
+            if var_has_freq:
+                idx_parts.append(frequency_map[_msg_frequency(m)])
             if idx_parts:
                 out_arr[tuple(idx_parts)] = reshaped
             else:
@@ -1768,6 +1859,16 @@ def _build_dataset_from_sliced_messages(
             "step",
             "valid_time",
             tol,
+            *(
+                ("directionNumber",)
+                if all_directions and any(_msg_direction(m) is not None for m, _ in items)
+                else ()
+            ),
+            *(
+                ("frequencyNumber",)
+                if all_frequencies and any(_msg_frequency(m) is not None for m, _ in items)
+                else ()
+            ),
             "latitude",
             "longitude",
         ]
@@ -1825,7 +1926,8 @@ def _apply_region_isel(
     if kind == "regular_2d":
         lats2d = np.asarray(grid_coords["latitudes"], dtype=np.float64)
         lons2d = np.asarray(grid_coords["longitudes"], dtype=np.float64)
-        j_idx, i_idx = _resolve_2d_indices(lats2d, lons2d, lat_slice, lon_slice)
+        j_consec = bool(int(meta.get("jPointsAreConsecutive", 0)))
+        j_idx, i_idx = _resolve_2d_indices(lats2d, lons2d, lat_slice, lon_slice, j_consec=j_consec)
         return ds.isel(y=j_idx, x=i_idx).load()
     if kind == "reduced_1d":
         lats = np.asarray(grid_coords["latitudes"], dtype=np.float64)
@@ -2070,14 +2172,22 @@ def _plan_sliced_pull(
             )
         except Exception:
             return None
-        if not info.get("can_slice_bytes", False):
-            return None
         inspected.append(info)
 
     if not inspected:
         return None
 
     first_info = inspected[0]
+    first_sig = _prefix_grid_signature(first_info["meta"])
+    for msg_i, info in enumerate(inspected[1:], start=1):
+        sig_i = _prefix_grid_signature(info["meta"])
+        if sig_i != first_sig:
+            raise ValueError(
+                f"mixed grid geometries in sliced remote source ({first_sig!r} vs {sig_i!r} "
+                f"at matched index {msg_i}); filter to a single grid via filter_by_keys"
+            )
+    if any(not info.get("can_slice_bytes", False) for info in inspected):
+        return None
     ranges, geo_info = _resolve_regional_ranges(
         first_info["grid_coords"], first_info["meta"], lat_slice, lon_slice
     )
@@ -2177,8 +2287,11 @@ def _decode_sliced_pull(
     dtype_str: str,
     decode_times: bool,
     values_dtype: np.dtype[Any],
+    raw_values_dtype: Any = None,
     resolved_ji: Mapping[int, Any] | None = None,
 ) -> xr.Dataset:
+    from . import hypercube
+
     alt_scan = bool(geo_info.get("alt_scan", False))
     ji_map = resolved_ji or {}
     matched_len = len(matched)
@@ -2194,12 +2307,29 @@ def _decode_sliced_pull(
             ln = int(it["length"])
             fetched_slices[msg_i].append((per_msg_plans[msg_i][slice_j], buf[rel : rel + ln]))
 
+    if hypercube._is_auto_values_dtype(raw_values_dtype):
+        var_needs_f64: dict[str, bool] = {}
+        msg_vnames: list[str] = []
+        for info in inspected:
+            m = info["meta"]
+            vname = _var_name_from_meta(m)
+            msg_vnames.append(vname)
+            if _meta_needs_float64(m):
+                var_needs_f64[vname] = True
+            else:
+                var_needs_f64.setdefault(vname, False)
+        msg_dtypes = [
+            "float64" if var_needs_f64[vname] else "float32" for vname in msg_vnames
+        ]
+    else:
+        msg_dtypes = [dtype_str] * matched_len
+
     decoded_arrays = [
         _rs_decode_sliced_payload(
             prefixes[msg_i],
             fetched_slices[msg_i],
             ranges,
-            dtype=dtype_str,
+            dtype=msg_dtypes[msg_i],
             missing_value=float("nan"),
             apply_alternative_row_scan=alt_scan,
             jump_info=ji_map.get(msg_i),
@@ -2213,6 +2343,7 @@ def _decode_sliced_pull(
         geo_info,
         decode_times=decode_times,
         values_dtype=values_dtype,
+        raw_values_dtype=raw_values_dtype,
     )
 
 
@@ -2272,6 +2403,7 @@ def _finalize_sliced_pull(
     dtype_str: str,
     decode_times: bool,
     values_dtype: np.dtype[Any],
+    raw_values_dtype: Any = None,
     resolved_ji: Mapping[int, Any] | None,
 ) -> xr.Dataset:
     (
@@ -2300,6 +2432,7 @@ def _finalize_sliced_pull(
         dtype_str=dtype_str,
         decode_times=decode_times,
         values_dtype=values_dtype,
+        raw_values_dtype=raw_values_dtype,
         resolved_ji=resolved_ji,
     )
     _record_jump_stats(
@@ -3842,8 +3975,10 @@ async def _resolve_remote_entries_async(
     return raw_entries, matched, index_source
 
 
-def _resolve_values_dtype(dataset_kwargs: Mapping[str, Any]) -> np.dtype[Any]:
+def _resolve_values_dtype_spec(dataset_kwargs: Mapping[str, Any]) -> tuple[Any, np.dtype[Any]]:
     import numpy as np
+
+    from . import hypercube
 
     backend_kw = dataset_kwargs.get("backend_kwargs") or {}
     raw = dataset_kwargs.get("values_dtype")
@@ -3851,7 +3986,11 @@ def _resolve_values_dtype(dataset_kwargs: Mapping[str, Any]) -> np.dtype[Any]:
         raw = backend_kw.get("values_dtype")
     if raw is None:
         raw = np.float32
-    return np.dtype(raw)
+    return raw, hypercube.resolve_values_dtype(raw)
+
+
+def _resolve_values_dtype(dataset_kwargs: Mapping[str, Any]) -> np.dtype[Any]:
+    return _resolve_values_dtype_spec(dataset_kwargs)[1]
 
 
 def open_remote(
@@ -3971,7 +4110,7 @@ def open_remote(
         resolved_ji = _resolve_jump_info_map(eff_ji_input, matched)
 
         decode_times = bool(dataset_kwargs.get("decode_times", True))
-        values_dtype = _resolve_values_dtype(dataset_kwargs)
+        raw_values_dtype, values_dtype = _resolve_values_dtype_spec(dataset_kwargs)
         dtype_str = "float64" if values_dtype == np.dtype("float64") else "float32"
 
         if not is_sliced:
@@ -4056,6 +4195,7 @@ def open_remote(
                 dtype_str=dtype_str,
                 decode_times=decode_times,
                 values_dtype=values_dtype,
+                raw_values_dtype=raw_values_dtype,
                 resolved_ji=resolved_ji,
             )
 
@@ -4212,7 +4352,7 @@ async def open_remote_async(
     resolved_ji = _resolve_jump_info_map(eff_ji_input, matched)
 
     decode_times = bool(dataset_kwargs.get("decode_times", True))
-    values_dtype = _resolve_values_dtype(dataset_kwargs)
+    raw_values_dtype, values_dtype = _resolve_values_dtype_spec(dataset_kwargs)
     dtype_str = "float64" if values_dtype == np.dtype("float64") else "float32"
 
     if not is_sliced:
@@ -4291,6 +4431,7 @@ async def open_remote_async(
             dtype_str=dtype_str,
             decode_times=decode_times,
             values_dtype=values_dtype,
+            raw_values_dtype=raw_values_dtype,
             resolved_ji=resolved_ji,
         )
 
@@ -5565,14 +5706,13 @@ def _build_manifest_from_local_files(
         rec["geo_shape"] = geo_shape
         by_var.setdefault(vname, []).append(rec)
 
-    all_numbers = sorted(
-        {num for rec in records if (num := _msg_number(rec["meta"])) is not None}
+    var_meta_groups = [[r["meta"] for r in recs] for recs in by_var.values()]
+    all_number_keys, all_numbers, number_map = _collect_optional_int_axis(var_meta_groups, _msg_number)
+    all_dir_keys, all_directions, direction_map = _collect_optional_int_axis(
+        var_meta_groups, _msg_direction
     )
-    all_directions = sorted(
-        {dn for rec in records if (dn := _msg_direction(rec["meta"])) is not None}
-    )
-    all_frequencies = sorted(
-        {fn for rec in records if (fn := _msg_frequency(rec["meta"])) is not None}
+    all_freq_keys, all_frequencies, frequency_map = _collect_optional_int_axis(
+        var_meta_groups, _msg_frequency
     )
     all_times = sorted({hypercube.from_grib_date_time(rec["meta"]) for rec in records})
     all_steps = sorted({hypercube.from_grib_step(rec["meta"]) for rec in records})
@@ -5598,9 +5738,6 @@ def _build_manifest_from_local_files(
         descending = tol_attrs.get("stored_direction") == "decreasing"
         all_levels_by_tol[tol] = sorted(lvl_set, reverse=descending)
 
-    number_map = {n: i for i, n in enumerate(all_numbers)}
-    direction_map = {d: i for i, d in enumerate(all_directions)}
-    frequency_map = {f: i for i, f in enumerate(all_frequencies)}
     time_map = {t: i for i, t in enumerate(all_times)}
     step_map = {s: i for i, s in enumerate(all_steps)}
     level_maps = {tol: {lv: i for i, lv in enumerate(lvs)} for tol, lvs in all_levels_by_tol.items()}
@@ -5789,11 +5926,13 @@ def _build_manifest_from_local_files(
     for vname, recs in by_var.items():
         tol = var_tol[vname]
         levels = all_levels_by_tol[tol]
-        var_has_number = len(all_numbers) > 1 and any(_msg_number(r["meta"]) is not None for r in recs)
-        var_has_dir = len(all_directions) > 1 and any(
+        var_has_number = len(all_number_keys) > 1 and any(
+            _msg_number(r["meta"]) is not None for r in recs
+        )
+        var_has_dir = len(all_dir_keys) > 1 and any(
             _msg_direction(r["meta"]) is not None for r in recs
         )
-        var_has_freq = len(all_frequencies) > 1 and any(
+        var_has_freq = len(all_freq_keys) > 1 and any(
             _msg_frequency(r["meta"]) is not None for r in recs
         )
 
@@ -5801,7 +5940,7 @@ def _build_manifest_from_local_files(
         lead_shape: list[int] = []
         if var_has_number:
             lead_dims.append("number")
-            lead_shape.append(len(all_numbers))
+            lead_shape.append(len(all_number_keys))
         if len(all_times) > 1:
             lead_dims.append("time")
             lead_shape.append(len(all_times))
@@ -5813,10 +5952,10 @@ def _build_manifest_from_local_files(
             lead_shape.append(len(levels))
         if var_has_dir:
             lead_dims.append("directionNumber")
-            lead_shape.append(len(all_directions))
+            lead_shape.append(len(all_dir_keys))
         if var_has_freq:
             lead_dims.append("frequencyNumber")
-            lead_shape.append(len(all_frequencies))
+            lead_shape.append(len(all_freq_keys))
 
         geo_dims = recs[0]["geo_dims"]
         geo_shape = recs[0]["geo_shape"]
@@ -5831,8 +5970,7 @@ def _build_manifest_from_local_files(
             m = rec["meta"]
             lead_idx_parts: list[int] = []
             if var_has_number:
-                num = _msg_number(m)
-                lead_idx_parts.append(number_map[num] if num is not None else 0)
+                lead_idx_parts.append(number_map[_msg_number(m)])
             if len(all_times) > 1:
                 lead_idx_parts.append(time_map[hypercube.from_grib_date_time(m)])
             if len(all_steps) > 1:
@@ -5840,11 +5978,9 @@ def _build_manifest_from_local_files(
             if len(levels) > 1:
                 lead_idx_parts.append(lv_map[float(m.get("level", 0.0))])
             if var_has_dir:
-                dn = _msg_direction(m)
-                lead_idx_parts.append(direction_map[dn] if dn is not None else 0)
+                lead_idx_parts.append(direction_map[_msg_direction(m)])
             if var_has_freq:
-                fn = _msg_frequency(m)
-                lead_idx_parts.append(frequency_map[fn] if fn is not None else 0)
+                lead_idx_parts.append(frequency_map[_msg_frequency(m)])
             lead_idx = tuple(lead_idx_parts)
 
             if lead_idx in by_lead:
@@ -6365,6 +6501,42 @@ def to_zarr_manifest_store(
     return store
 
 
+def _run_coro_sync(awaitable: Awaitable[Any]) -> Any:
+    async def _await_value() -> Any:
+        return await awaitable
+
+    coro = awaitable if inspect.iscoroutine(awaitable) else _await_value()
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _virtual_chunk_prefix_from_uri(uri: str) -> str | None:
+    """Return a normalized directory URL prefix for Icechunk ``VirtualChunkContainer``."""
+    raw = str(uri).strip()
+    if not raw:
+        return None
+    if raw.startswith("file://"):
+        parsed = urllib.parse.urlsplit(raw)
+        dir_path = posixpath.dirname(parsed.path or "/")
+        if not dir_path.endswith("/"):
+            dir_path += "/"
+        return urllib.parse.urlunsplit(("file", parsed.netloc, dir_path, "", ""))
+    if "://" in raw:
+        parsed = urllib.parse.urlsplit(raw)
+        dir_path = parsed.path.rsplit("/", 1)[0] + "/" if "/" in parsed.path else "/"
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, dir_path, "", ""))
+    if "/" in raw or os.sep in raw:
+        parent = Path(raw).resolve().parent.as_uri()
+        return parent if parent.endswith("/") else parent + "/"
+    return None
+
+
 def _resolve_icechunk_repository(
     repository: Any,
     manifest_store: GribManifestStore,
@@ -6388,18 +6560,21 @@ def _resolve_icechunk_repository(
             config = icechunk.RepositoryConfig.default()
             prefixes = sorted(
                 {
-                    os.path.dirname(ref["path"]) + "/"
-                    if ref["path"].startswith("file://")
-                    else ref["path"].rsplit("/", 1)[0] + "/"
+                    pfx
                     for cmap in manifest_store.manifest.values()
                     for ref in cmap.values()
-                    if "/" in str(ref["path"])
+                    if (pfx := _virtual_chunk_prefix_from_uri(str(ref["path"]))) is not None
                 }
             )
             if prefixes and hasattr(icechunk, "VirtualChunkContainer") and hasattr(config, "set_virtual_chunk_container"):
                 for pfx in prefixes:
                     if pfx.startswith("file://"):
-                        cont_store = icechunk.local_filesystem_store(pfx[len("file://") :])
+                        local_dir = _local_path_from_uri(pfx)
+                        cont_store = (
+                            icechunk.local_filesystem_store(local_dir)
+                            if local_dir is not None
+                            else None
+                        )
                     else:
                         cont_store = icechunk.http_store(pfx) if hasattr(icechunk, "http_store") else None
                     if cont_store is not None:
@@ -6465,12 +6640,62 @@ def commit_to_icechunk(
     session = repo.writable_session(branch)
     store = session.store
 
+    set_vref_fn = getattr(store, "set_virtual_ref", None)
+    if not callable(set_vref_fn):
+        raise TypeError("Icechunk session store does not expose 'set_virtual_ref'")
+
+    set_sync_fn = getattr(store, "set_sync", None)
+    set_async_fn = getattr(store, "set", None)
+    setitem_fn = getattr(store, "__setitem__", None)
+    if not (callable(set_sync_fn) or callable(set_async_fn) or callable(setitem_fn)):
+        raise TypeError(
+            "Icechunk session store does not expose 'set_sync', 'set', or '__setitem__' to persist metadata"
+        )
+
     # Guard against accidental silent overwrite of existing arrays or chunks.
     def _icechunk_key_exists(target_store: Any, key: str) -> bool:
-        checker = getattr(target_store, "exists", None)
+        checker = getattr(target_store, "exists_sync", None) or getattr(target_store, "exists", None)
         if callable(checker):
-            return bool(checker(key))
+            res = checker(key)
+            if inspect.isawaitable(res):
+                res = _run_coro_sync(res)
+            return bool(res)
         return hasattr(target_store, "__contains__") and key in target_store
+
+    use_zarr_buffer = [False]
+
+    def _to_zarr_buffer(raw_bytes: bytes) -> Any:
+        buf_mod = _import_optional_package(
+            "zarr.core.buffer", feature="commit_to_icechunk", package_name="zarr"
+        )
+        proto = buf_mod.default_buffer_prototype()
+        buf_cls = getattr(proto, "buffer", proto)
+        if hasattr(buf_cls, "from_bytes"):
+            return buf_cls.from_bytes(raw_bytes)
+        return buf_cls.from_buffer(raw_bytes)
+
+    def _write_meta_bytes(key: str, raw_bytes: bytes) -> None:
+        if callable(set_sync_fn):
+            res = set_sync_fn(key, raw_bytes)
+            if inspect.isawaitable(res):
+                _run_coro_sync(res)
+            return
+        if callable(set_async_fn):
+            payload = _to_zarr_buffer(raw_bytes) if use_zarr_buffer[0] else raw_bytes
+            try:
+                res = set_async_fn(key, payload)
+                if inspect.isawaitable(res):
+                    _run_coro_sync(res)
+            except TypeError:
+                if use_zarr_buffer[0]:
+                    raise
+                zbuf = _to_zarr_buffer(raw_bytes)
+                use_zarr_buffer[0] = True
+                res = set_async_fn(key, zbuf)
+                if inspect.isawaitable(res):
+                    _run_coro_sync(res)
+            return
+        store[key] = raw_bytes
 
     if mode == "error":
         for var_name in manifest_store.manifest:
@@ -6481,24 +6706,22 @@ def commit_to_icechunk(
                     "pass mode='overwrite' or mode='append' explicitly"
                 )
 
-    set_bytes_fn = getattr(store, "set_sync", None) or getattr(store, "__setitem__", None)
-    # Persist only Zarr v3 metadata (zarr.json) and Zarr v3 inline coordinate chunks (*/c/*).
-    if callable(set_bytes_fn):
-        for meta_key, raw_bytes in manifest_store._meta_bytes.items():
-            is_v3_meta = meta_key == "zarr.json" or meta_key.endswith("/zarr.json")
-            is_v3_coord_chunk = "/c/" in meta_key or meta_key.endswith("/c")
-            if not (is_v3_meta or is_v3_coord_chunk):
-                continue
-            if mode == "append" and _icechunk_key_exists(store, meta_key):
-                continue
-            if getattr(store, "set_sync", None) is not None:
-                store.set_sync(meta_key, raw_bytes)
-            else:
-                store[meta_key] = raw_bytes
-
-    set_vref_fn = getattr(store, "set_virtual_ref", None)
-    if not callable(set_vref_fn):
-        raise TypeError("Icechunk session store does not expose 'set_virtual_ref'")
+    # Persist Zarr v3 metadata (with full GRIB codec pipeline for data arrays) and inline coords.
+    for meta_key, raw_bytes in manifest_store._meta_bytes.items():
+        is_v3_meta = meta_key == "zarr.json" or meta_key.endswith("/zarr.json")
+        is_v3_coord_chunk = "/c/" in meta_key or meta_key.endswith("/c")
+        if not (is_v3_meta or is_v3_coord_chunk):
+            continue
+        if mode == "append" and _icechunk_key_exists(store, meta_key):
+            continue
+        payload_bytes = raw_bytes
+        if meta_key.endswith("/zarr.json"):
+            arr_name = meta_key[: -len("/zarr.json")]
+            if arr_name in manifest_store._data_grid_shapes and arr_name in manifest_store.arrays:
+                payload_bytes = json.dumps(
+                    manifest_store.arrays[arr_name], separators=(",", ":")
+                ).encode("utf-8")
+        _write_meta_bytes(meta_key, payload_bytes)
 
     committed_chunks = 0
     for var_name, cmap in manifest_store.manifest.items():
@@ -6516,12 +6739,14 @@ def commit_to_icechunk(
                     )
                 if mode == "append":
                     continue
-            set_vref_fn(
+            vref_res = set_vref_fn(
                 chunk_path,
                 str(ref["path"]),
                 offset=int(ref["offset"]),
                 length=int(ref["length"]),
             )
+            if inspect.isawaitable(vref_res):
+                _run_coro_sync(vref_res)
             committed_chunks += 1
 
     commit_kwargs: dict[str, Any] = {}
@@ -6533,6 +6758,8 @@ def commit_to_icechunk(
         except (ValueError, TypeError):
             pass
     snapshot_id = session.commit(message, **commit_kwargs)
+    if inspect.isawaitable(snapshot_id):
+        snapshot_id = _run_coro_sync(snapshot_id)
 
     return {
         "snapshot_id": snapshot_id,

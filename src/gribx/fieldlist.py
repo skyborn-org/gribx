@@ -11,7 +11,7 @@ import re
 import struct
 import sys
 import tempfile
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from operator import itemgetter
 from typing import Any, overload
 
@@ -560,35 +560,130 @@ def _matches_predicate(actual: Any, expected: Any) -> bool:
     return actual == expected
 
 
+_MARS_KEY_ALIASES: dict[str, str] = {
+    "date": "dataDate",
+    "levelist": "level",
+    "levtype": "typeOfLevel",
+}
+
+
 def _resolve_meta_key_aliased(meta: Mapping[str, Any], key: str) -> Any:
     val = _resolve_meta_key(meta, key, default=_MISSING)
     if val is not _MISSING:
         return val
     base, _, cast = key.partition(":")
-    alias = {"date": "dataDate", "levelist": "level", "levtype": "typeOfLevel"}.get(base)
+    alias = _MARS_KEY_ALIASES.get(base)
     if alias is not None:
         mapped = f"{alias}:{cast}" if cast else alias
         return _resolve_meta_key(meta, mapped, default=None)
     return None
 
 
-def _matches_meta_filter(meta: Mapping[str, Any], key: str, expected: Any) -> bool:
+def _cast_meta_value(val: Any, cast_fn: type | None) -> Any:
+    if val is None or cast_fn is None:
+        return val
+    try:
+        return cast_fn(val)
+    except (ValueError, TypeError):
+        return None
+
+
+def _compile_field_filter(
+    key: str,
+    expected: Any,
+    *,
+    catalog: bool = False,
+) -> Callable[[Mapping[str, Any]], bool]:
+    """Compile a metadata predicate once for fast evaluation across ``FieldList`` entries."""
     from .filter import _compile_mars_matcher
 
-    base, _, cast = key.partition(":")
-    if base == "param":
-        sn_key = f"shortName:{cast}" if cast else "shortName"
-        pid_key = f"paramId:{cast}" if cast else "paramId"
-        sn = _resolve_meta_key(meta, sn_key, default=None)
-        pid = _resolve_meta_key(meta, pid_key, default=None)
+    base, _, cast_name = key.partition(":")
+    if cast_name not in _KEY_TYPES:
+        return lambda _meta: False
+    cast_fn = _KEY_TYPES[cast_name]
+    matcher = _compile_mars_matcher(key, expected)
+    matches_none = _matches_predicate(None, expected)
+
+    pair = (
+        ("shortName", "paramId")
+        if base == "param"
+        else (("levtype", "typeOfLevel") if catalog and base == "levtype" else None)
+    )
+    if pair is not None:
+        k1, k2 = pair
         if expected is None:
-            return sn is None and pid is None
-        matcher = _compile_mars_matcher(key, expected)
-        return (sn is not None and matcher(sn)) or (pid is not None and matcher(pid))
-    actual = _resolve_meta_key_aliased(meta, key)
-    if actual is None:
-        return _matches_predicate(None, expected)
-    return _compile_mars_matcher(key, expected)(actual)
+            return lambda meta: (
+                _cast_meta_value(meta.get(k1), cast_fn) is None
+                and _cast_meta_value(meta.get(k2), cast_fn) is None
+            )
+        if cast_fn is None:
+            return lambda meta: (
+                ((v1 := meta.get(k1)) is not None and matcher(v1))
+                or ((v2 := meta.get(k2)) is not None and matcher(v2))
+            )
+        return lambda meta: (
+            ((v1 := _cast_meta_value(meta.get(k1), cast_fn)) is not None and matcher(v1))
+            or ((v2 := _cast_meta_value(meta.get(k2), cast_fn)) is not None and matcher(v2))
+        )
+
+    alias = _MARS_KEY_ALIASES.get(base)
+    if (
+        key in _COMPUTED_GETTERS
+        or (base in _COMPUTED_GETTERS and not cast_name)
+        or (alias is not None and alias in _COMPUTED_GETTERS and not cast_name)
+    ):
+        def _match_computed(meta: Mapping[str, Any]) -> bool:
+            actual = _resolve_meta_key_aliased(meta, key)
+            return matches_none if actual is None else matcher(actual)
+
+        return _match_computed
+
+    if alias is not None:
+        def _match_aliased(meta: Mapping[str, Any]) -> bool:
+            raw = meta.get(base)
+            if raw is None:
+                raw = meta.get(alias)
+            actual = _cast_meta_value(raw, cast_fn)
+            return matches_none if actual is None else matcher(actual)
+
+        return _match_aliased
+
+    if cast_fn is None:
+        return lambda meta: (
+            matcher(actual) if (actual := meta.get(base)) is not None else matches_none
+        )
+
+    return lambda meta: (
+        matcher(actual)
+        if (actual := _cast_meta_value(meta.get(base), cast_fn)) is not None
+        else matches_none
+    )
+
+
+def _compile_field_filters(
+    items: Iterable[tuple[str, Any]],
+    *,
+    catalog: bool,
+) -> Callable[[Mapping[str, Any]], bool]:
+    """Compile a sequence of ``(key, expected)`` filters into one predicate."""
+    preds = tuple(_compile_field_filter(k, v, catalog=catalog) for k, v in items)
+    if len(preds) == 1:
+        return preds[0]
+    if len(preds) == 2:
+        p0, p1 = preds
+        return lambda meta: p0(meta) and p1(meta)
+
+    def _match_all(meta: Mapping[str, Any]) -> bool:
+        for pred in preds:
+            if not pred(meta):
+                return False
+        return True
+
+    return _match_all
+
+
+def _matches_meta_filter(meta: Mapping[str, Any], key: str, expected: Any) -> bool:
+    return _compile_field_filter(key, expected, catalog=False)(meta)
 
 
 def _write_chunks_atomic(dest_path: str, chunks: Iterable[bytes], *, append: bool, atomic: bool) -> None:
@@ -643,21 +738,7 @@ def _resolve_catalog_meta_key(
 
 def _matches_catalog_key(meta: Mapping[str, Any], key: str, expected: Any) -> bool:
     """Evaluate a ``FieldList.sel()`` predicate against a SQLite catalog metadata row."""
-    base, _, cast = key.partition(":")
-    if not cast:
-        if base == "param":
-            return _matches_predicate(meta.get("shortName"), expected) or _matches_predicate(
-                meta.get("paramId"), expected
-            )
-        if base == "levtype":
-            return _matches_predicate(meta.get("levtype"), expected) or _matches_predicate(
-                meta.get("typeOfLevel"), expected
-            )
-        if base == "date":
-            return _matches_predicate(meta.get("dataDate"), expected)
-        if base == "levelist":
-            return _matches_predicate(meta.get("level"), expected)
-    return _matches_predicate(_resolve_meta_key(meta, key, default=None), expected)
+    return _compile_field_filter(key, expected, catalog=True)(meta)
 
 
 def _materialize_catalog_slot_groups(
@@ -1455,10 +1536,19 @@ class FieldList(Sequence[Field]):
                 else:
                     matched_by_src[src_pos] = set(groups[0][1])
 
-        if len(self._sources) == 1 and (mset := matched_by_src[0]) is not None:
-            filtered = [entry for entry in self._entries if entry[1] in mset]
+        if len(self._sources) == 1:
+            mset = matched_by_src[0]
+            if mset is not None:
+                filtered = [entry for entry in self._entries if entry[1] in mset]
+            else:
+                src0 = self._sources[0]
+                meta_one = src0.meta_one
+                pred_fn = _compile_field_filters(merged.items(), catalog=src0.is_catalog_lazy)
+                filtered = [entry for entry in self._entries if pred_fn(meta_one(entry[1]))]
         else:
             merged_items = list(merged.items())
+            cat_pred: Callable[[Mapping[str, Any]], bool] | None = None
+            std_pred: Callable[[Mapping[str, Any]], bool] | None = None
             filtered = []
             for entry in self._entries:
                 src_pos, msg_idx = entry
@@ -1467,13 +1557,15 @@ class FieldList(Sequence[Field]):
                     src = self._sources[src_pos]
                     meta = src.meta_one(msg_idx)
                     if src.is_catalog_lazy:
-                        if all(_matches_catalog_key(meta, k, v) for k, v in merged_items):
+                        if cat_pred is None:
+                            cat_pred = _compile_field_filters(merged_items, catalog=True)
+                        if cat_pred(meta):
                             filtered.append(entry)
-                    elif all(
-                        _matches_meta_filter(meta, k, v)
-                        for k, v in merged_items
-                    ):
-                        filtered.append(entry)
+                    else:
+                        if std_pred is None:
+                            std_pred = _compile_field_filters(merged_items, catalog=False)
+                        if std_pred(meta):
+                            filtered.append(entry)
                 elif msg_idx in matched_set:
                     filtered.append(entry)
 
