@@ -198,6 +198,7 @@ fn open_catalog_sources(
                 metas: Arc::new(src.metas),
                 orig_indices: Some(Arc::from(src.orig_indices)),
                 jump_plans,
+                unstructured_coords: Default::default(),
             };
             (idx, src.mapped_indices)
         })

@@ -2,14 +2,192 @@
 
 from __future__ import annotations
 
+import importlib
+import math
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal, overload
 
 from . import GribIndex, _open_lightweight_grib_index
 
 sys.dont_write_bytecode = True
+
+_PAIRED_COORD_NAMES: tuple[tuple[str, str], ...] = (
+    ("clat", "clon"),
+    ("tlat", "tlon"),
+    ("latitude", "longitude"),
+    ("lat", "lon"),
+)
+
+
+def _units_deg_scale(units: Any) -> float:
+    if isinstance(units, str) and units.strip().lower() in ("rad", "radian", "radians"):
+        return 180.0 / math.pi
+    return 1.0
+
+
+def _extract_pair_from_dataset(ds: Any) -> tuple[Any, Any] | None:
+    for lat_k, lon_k in _PAIRED_COORD_NAMES:
+        lat_v = ds.coords.get(lat_k) if hasattr(ds, "coords") else None
+        if lat_v is None and hasattr(ds, "data_vars"):
+            lat_v = ds.data_vars.get(lat_k)
+        lon_v = ds.coords.get(lon_k) if hasattr(ds, "coords") else None
+        if lon_v is None and hasattr(ds, "data_vars"):
+            lon_v = ds.data_vars.get(lon_k)
+        if lat_v is not None and lon_v is not None:
+            lat_vals = lat_v.values * _units_deg_scale(lat_v.attrs.get("units"))
+            lon_vals = lon_v.values * _units_deg_scale(lon_v.attrs.get("units"))
+            return lat_vals, lon_vals
+    return None
+
+
+def _extract_pair_from_grib_index(
+    coord_idx: GribIndex,
+    *,
+    target_npts: int | None = None,
+    target_uuid: str | None = None,
+) -> tuple[Any, Any] | None:
+    metas = coord_idx.metadata()
+    for lat_name, lon_name in (("clat", "clon"), ("tlat", "tlon")):
+        lat_i: int | None = None
+        lon_i: int | None = None
+        lat_units: Any = None
+        lon_units: Any = None
+        for i, m in enumerate(metas):
+            npts = m.get("numberOfPoints")
+            if target_npts is not None and npts is not None and int(npts) != target_npts:
+                continue
+            m_uuid = m.get("uuidOfHGrid")
+            if (
+                target_uuid
+                and isinstance(m_uuid, str)
+                and m_uuid.replace("-", "").strip("0")
+                and m_uuid != target_uuid
+            ):
+                continue
+            sn = m.get("shortName")
+            if sn == lat_name and lat_i is None:
+                lat_i = i
+                lat_units = m.get("units")
+            elif sn == lon_name and lon_i is None:
+                lon_i = i
+                lon_units = m.get("units")
+            if lat_i is not None and lon_i is not None:
+                break
+        if lat_i is not None and lon_i is not None:
+            lats = coord_idx.decode_one(lat_i, dtype="float64") * _units_deg_scale(lat_units)
+            lons = coord_idx.decode_one(lon_i, dtype="float64") * _units_deg_scale(lon_units)
+            return lats, lons
+    return None
+
+
+def _resolve_unstructured_coords(
+    grib_index: GribIndex,
+    *,
+    clat: Any = None,
+    clon: Any = None,
+    coords: Any = None,
+    fallback_source: Any = None,
+    prefer_local: bool = False,
+    definitions_path: Sequence[str] | None = None,
+    skip_corrupted: bool = False,
+) -> bool:
+    """Inject user-supplied or paired ``clat``/``clon`` coordinates onto ``grib_index``.
+
+    Returns True when explicit/paired coordinates were injected onto ``grib_index``.
+    """
+    if (clat is None) != (clon is None):
+        raise ValueError("both clat and clon must be provided together")
+
+    if clat is not None and clon is not None:
+        lat_data = getattr(clat, "values", clat)
+        lon_data = getattr(clon, "values", clon)
+        grib_index.set_unstructured_coords(lat_data, lon_data)
+        return True
+
+    if coords is not None:
+        pair: tuple[Any, Any] | None = None
+        if isinstance(coords, GribIndex):
+            pair = _extract_pair_from_grib_index(coords)
+        elif isinstance(coords, Mapping):
+            for lat_k, lon_k in _PAIRED_COORD_NAMES:
+                if lat_k in coords and lon_k in coords:
+                    pair = (
+                        getattr(coords[lat_k], "values", coords[lat_k]),
+                        getattr(coords[lon_k], "values", coords[lon_k]),
+                    )
+                    break
+            if pair is None:
+                raise ValueError(
+                    "coords mapping must contain ('clat', 'clon'), ('tlat', 'tlon'), or ('latitude', 'longitude')"
+                )
+        elif isinstance(coords, (tuple, list)) and len(coords) == 2:
+            pair = (
+                getattr(coords[0], "values", coords[0]),
+                getattr(coords[1], "values", coords[1]),
+            )
+        elif hasattr(coords, "coords") and hasattr(coords, "data_vars"):
+            pair = _extract_pair_from_dataset(coords)
+            if pair is None:
+                raise ValueError("coords Dataset does not contain clat/clon or latitude/longitude")
+        elif isinstance(coords, (str, os.PathLike, bytes, bytearray, memoryview)) or callable(
+            getattr(coords, "read", None)
+        ):
+            is_nc = isinstance(coords, (str, os.PathLike)) and os.fspath(coords).lower().endswith(
+                (".nc", ".nc4", ".cdf")
+            )
+            if is_nc:
+                xr = importlib.import_module("xarray")
+
+                with xr.open_dataset(coords) as ds_c:
+                    pair = _extract_pair_from_dataset(ds_c)
+                if pair is None:
+                    raise ValueError(f"NetCDF coords file {coords!r} missing clat/clon variables")
+            else:
+                c_idx = _open_lightweight_grib_index(
+                    coords,
+                    prefer_local=prefer_local,
+                    definitions_path=definitions_path,
+                    skip_corrupted=skip_corrupted,
+                )
+                pair = _extract_pair_from_grib_index(c_idx)
+                if pair is None:
+                    raise ValueError(f"GRIB coords source {coords!r} has no paired clat/clon messages")
+        else:
+            raise TypeError(f"unsupported coords type {type(coords).__name__}")
+
+        assert pair is not None
+        grib_index.set_unstructured_coords(pair[0], pair[1])
+        return True
+
+    if fallback_source is not None and not isinstance(fallback_source, GribIndex):
+        metas = grib_index.metadata()
+        unstructured_metas = [
+            m for m in metas if m.get("gridType") in ("unstructured_grid", "triangular_grid")
+        ]
+        if unstructured_metas:
+            target_npts = int(unstructured_metas[0].get("numberOfPoints") or 0) or None
+            raw_uuid = unstructured_metas[0].get("uuidOfHGrid")
+            target_uuid = (
+                raw_uuid
+                if isinstance(raw_uuid, str) and raw_uuid.replace("-", "").strip("0")
+                else None
+            )
+            fb_idx = _open_lightweight_grib_index(
+                fallback_source,
+                prefer_local=prefer_local,
+                definitions_path=definitions_path,
+                skip_corrupted=skip_corrupted,
+            )
+            pair = _extract_pair_from_grib_index(
+                fb_idx, target_npts=target_npts, target_uuid=target_uuid
+            )
+            if pair is not None:
+                grib_index.set_unstructured_coords(pair[0], pair[1])
+                return True
+
+    return False
 
 
 def _resolve_lsm(
@@ -51,6 +229,9 @@ def nearest_points(
     definitions_path: Sequence[str] | None = None,
     skip_corrupted: bool = False,
     return_stats: Literal[False] = False,
+    clat: Any = None,
+    clon: Any = None,
+    coords: Any = None,
 ) -> list[dict[str, Any]]: ...
 
 
@@ -68,6 +249,9 @@ def nearest_points(
     definitions_path: Sequence[str] | None = None,
     skip_corrupted: bool = False,
     return_stats: Literal[True],
+    clat: Any = None,
+    clon: Any = None,
+    coords: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]: ...
 
 
@@ -85,6 +269,9 @@ def nearest_points(
     definitions_path: Sequence[str] | None = None,
     skip_corrupted: bool = False,
     return_stats: bool = False,
+    clat: Any = None,
+    clon: Any = None,
+    coords: Any = None,
 ) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], dict[str, Any]]: ...
 
 
@@ -101,15 +288,29 @@ def nearest_points(
     definitions_path: Sequence[str] | None = None,
     skip_corrupted: bool = False,
     return_stats: bool = False,
+    clat: Any = None,
+    clon: Any = None,
+    coords: Any = None,
 ) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], dict[str, Any]]:
     """Find the ``k`` nearest grid points to ``(lat, lon)`` using JumpPlan partial decoding.
 
     Returns a list of dicts with ``index``, ``lat``, ``lon``, ``value``,
     ``distance_km``, and ``bearing_deg`` (or ``(points, stats)`` when
-    ``return_stats=True``).
+    ``return_stats=True``). For unstructured/triangular grids (``3.100``/``3.101``),
+    supply ``clat``/``clon`` arrays or ``coords`` (tuple, mapping, Dataset, or GRIB/NetCDF
+    file containing paired ``clat``/``clon`` or ``tlat``/``tlon`` fields).
     """
     idx = _open_lightweight_grib_index(
         source,
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
+        skip_corrupted=skip_corrupted,
+    )
+    _resolve_unstructured_coords(
+        idx,
+        clat=clat,
+        clon=clon,
+        coords=coords,
         prefer_local=prefer_local,
         definitions_path=definitions_path,
         skip_corrupted=skip_corrupted,

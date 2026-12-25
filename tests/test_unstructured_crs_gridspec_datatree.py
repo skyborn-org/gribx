@@ -1,0 +1,652 @@
+"""Tests for unstructured grid coordinate injection, extended cf_crs, GridSpec projections, DataTree write, and from-netcdf CLI."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import xarray as xr
+
+sys.dont_write_bytecode = True
+
+
+def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", "-m", "gribx.cli", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _synthetic_icon_message(
+    vals: np.ndarray,
+    *,
+    short_name: str = "t",
+    uuid: str = "12345678-9abc-def0-1234-56789abcdef0",
+    level: int = 0,
+    type_of_level: str = "surface",
+    data_date: int = 20240601,
+    data_time: int = 0,
+    step: int = 0,
+    **extra: Any,
+) -> bytes:
+    import gribx
+
+    meta: dict[str, Any] = {
+        "gridType": "unstructured_grid",
+        "numberOfPoints": int(vals.size),
+        "uuidOfHGrid": uuid,
+        "numberOfGridUsed": 26,
+        "numberOfGridInReference": 1,
+        "shortName": short_name,
+        "typeOfLevel": type_of_level,
+        "level": level,
+        "dataDate": data_date,
+        "dataTime": data_time,
+        "forecastTime": step,
+    }
+    meta.update(extra)
+    return gribx.encode_grib2_message(vals, meta, packing="simple", bits_per_value=16)
+
+
+def test_unstructured_user_supplied_coords_nearest_and_polytope(tmp_path: Path) -> None:
+    import gribx
+
+    clat = np.array([10.0, 20.0, 30.0, -10.0, 25.0], dtype=np.float64)
+    clon = np.array([100.0, 110.0, 120.0, 350.0, 115.0], dtype=np.float64)
+    vals_s0 = np.array([280.0, 285.0, 290.0, 275.0, 287.5], dtype=np.float64)
+    vals_s6 = vals_s0 + 2.0
+
+    msg0 = _synthetic_icon_message(vals_s0, short_name="t", step=0)
+    msg1 = _synthetic_icon_message(vals_s6, short_name="t", step=6)
+    grib_path = tmp_path / "icon_cells.grib2"
+    grib_path.write_bytes(msg0 + msg1)
+
+    # Without coordinates, unstructured_grid remains unsupported for spatial indexing
+    idx_raw = gribx.GribIndex.open(str(grib_path))
+    assert idx_raw.grid_coordinates(0)["kind"] == "unsupported"
+    with pytest.raises(ValueError, match="unstructured_grid"):
+        idx_raw.nearest_points(20.0, 110.0, k=1, index=0)
+
+    # Validation errors on mismatched / partial coordinates
+    with pytest.raises(ValueError, match="together"):
+        gribx.nearest_points(grib_path, 20.0, 110.0, clat=clat)
+    with pytest.raises(ValueError, match="does not match"):
+        idx_raw.nearest_points(20.0, 110.0, clat=clat[:3], clon=clon[:3])
+
+    # Direct GribIndex API with explicit clat/clon
+    coords = idx_raw.grid_coordinates(0, clat=clat, clon=clon)
+    assert coords["kind"] == "reduced_1d"
+    np.testing.assert_allclose(coords["latitudes"], clat)
+    np.testing.assert_allclose(coords["longitudes"], clon)
+
+    pts, stats = gribx.nearest_points(
+        grib_path,
+        24.8,
+        114.9,
+        k=2,
+        index=0,
+        clat=clat,
+        clon=clon,
+        return_stats=True,
+    )
+    assert len(pts) == 2
+    assert pts[0]["index"] == 4
+    assert pts[0]["value"] == pytest.approx(287.5, abs=1e-2)
+    assert pts[1]["index"] == 1
+    assert stats["total_points"] == 5
+
+    # Polytope polygon extraction & trajectory extraction with explicit clat/clon
+    polygon = [(15.0, 105.0), (15.0, 125.0), (35.0, 125.0), (35.0, 105.0)]
+    ds_poly = gribx.extract_polygon(grib_path, polygon, clat=clat, clon=clon)
+    try:
+        assert ds_poly["t"].shape == (2, 3)
+        np.testing.assert_allclose(ds_poly["latitude"].values, [20.0, 30.0, 25.0])
+        np.testing.assert_allclose(ds_poly["longitude"].values, [110.0, 120.0, 115.0])
+        np.testing.assert_allclose(ds_poly["t"].isel(step=0).values, [285.0, 290.0, 287.5], atol=1e-2)
+    finally:
+        ds_poly.close()
+
+    ds_traj = gribx.extract_trajectory(
+        grib_path,
+        times=[np.datetime64("2024-06-01T00:00:00"), np.datetime64("2024-06-01T06:00:00")],
+        lats=[20.1, 24.9],
+        lons=[110.1, 115.1],
+        clat=clat,
+        clon=clon,
+    )
+    try:
+        np.testing.assert_allclose(ds_traj["t"].values, [285.0, 289.5], atol=1e-2)
+    finally:
+        ds_traj.close()
+
+    it = gribx.ExtractionIterator(grib_path, polygon=polygon, coords=(clat, clon))
+    recs = list(it)
+    assert len(recs) == 2
+    np.testing.assert_allclose(recs[0].values, [285.0, 290.0, 287.5], atol=1e-2)
+
+    # xarray open_dataset with injected clat/clon
+    with gribx.open_dataset(grib_path, clat=clat, clon=clon) as ds_xr:
+        assert "latitude" in ds_xr.coords and "longitude" in ds_xr.coords
+        np.testing.assert_allclose(ds_xr["latitude"].values, clat)
+        np.testing.assert_allclose(ds_xr["t"].isel(step=1).values, vals_s6, atol=1e-2)
+
+
+def test_unstructured_paired_clat_clon_and_triangular_coords(tmp_path: Path) -> None:
+    import gribx
+
+    clat_deg = np.array([5.0, 15.0, 25.0, 35.0], dtype=np.float64)
+    clon_deg = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float64)
+    vals = np.array([295.0, 290.0, 285.0, 280.0], dtype=np.float64)
+
+    # 1. Paired tlat/tlon in same file and separate paired coordinate file via coords=
+    data_msg = _synthetic_icon_message(vals, short_name="t")
+    coords_only = tmp_path / "icon_grid_coords.grib2"
+    coords_only.write_bytes(
+        gribx.encode_grib2_message(
+            clat_deg,
+            {
+                "gridType": "unstructured_grid",
+                "numberOfPoints": 4,
+                "numberOfGridUsed": 26,
+                "numberOfGridInReference": 1,
+                "uuidOfHGrid": "12345678-9abc-def0-1234-56789abcdef0",
+                "centre": 98,
+                "tablesVersion": 34,
+                "discipline": 0,
+                "parameterCategory": 191,
+                "parameterNumber": 1,
+                "typeOfLevel": "surface",
+                "level": 0,
+                "dataDate": 20240601,
+                "dataTime": 0,
+            },
+            packing="ieee",
+            precision=2,
+        )
+        + gribx.encode_grib2_message(
+            clon_deg,
+            {
+                "gridType": "unstructured_grid",
+                "numberOfPoints": 4,
+                "numberOfGridUsed": 26,
+                "numberOfGridInReference": 1,
+                "uuidOfHGrid": "12345678-9abc-def0-1234-56789abcdef0",
+                "centre": 98,
+                "tablesVersion": 34,
+                "discipline": 0,
+                "parameterCategory": 191,
+                "parameterNumber": 2,
+                "typeOfLevel": "surface",
+                "level": 0,
+                "dataDate": 20240601,
+                "dataTime": 0,
+            },
+            packing="ieee",
+            precision=2,
+        )
+    )
+    data_only = tmp_path / "icon_data.grib2"
+    data_only.write_bytes(data_msg)
+    combined = tmp_path / "icon_combined.grib2"
+    combined.write_bytes(data_msg + coords_only.read_bytes())
+
+    # External paired GRIB2 coordinate file via coords=
+    pts_ext = gribx.nearest_points(data_only, 24.9, 30.1, k=1, coords=coords_only)
+    assert pts_ext[0]["index"] == 2
+    assert pts_ext[0]["value"] == pytest.approx(285.0, abs=1e-2)
+
+    # Also test NetCDF coordinate source via coords=
+    netcdf4_ok = True
+    try:
+        import netCDF4  # noqa: F401
+    except ImportError:
+        netcdf4_ok = False
+    if netcdf4_ok:
+        nc_coords = tmp_path / "grid_coords.nc"
+        xr.Dataset(
+            {
+                "clat": (("cell",), clat_deg, {"units": "degrees_north"}),
+                "clon": (("cell",), clon_deg, {"units": "degrees_east"}),
+            }
+        ).to_netcdf(nc_coords)
+        ds_nc_poly = gribx.extract_polygon(
+            data_only,
+            [(10.0, 15.0), (10.0, 35.0), (30.0, 35.0), (30.0, 15.0)],
+            coords=nc_coords,
+        )
+        try:
+            np.testing.assert_allclose(ds_nc_poly["t"].values, [290.0, 285.0], atol=1e-2)
+        finally:
+            ds_nc_poly.close()
+
+    # 2. Triangular grid (3.100) with user-supplied clat/clon injection
+    n_tri = 10 * 2 * 2  # nd=10, Ni=1 -> 40 vertices
+    tri_vals = np.linspace(260.0, 299.0, n_tri, dtype=np.float64)
+    tri_raw = gribx.encode_grib2_message(
+        tri_vals,
+        {
+            "gridType": "triangular_grid",
+            "n2": 1,
+            "n3": 1,
+            "Ni": 1,
+            "nd": 10,
+            "gridPointPosition": 0,
+            "numberOfPoints": n_tri,
+            "shortName": "t",
+            "typeOfLevel": "surface",
+            "level": 0,
+            "dataDate": 20240601,
+            "dataTime": 0,
+        },
+        packing="simple",
+        bits_per_value=16,
+    )
+    custom_lat = np.linspace(-40.0, 40.0, n_tri, dtype=np.float64)
+    custom_lon = np.linspace(0.0, 350.0, n_tri, dtype=np.float64)
+    tri_pts = gribx.nearest_points(tri_raw, custom_lat[7], custom_lon[7], k=1, clat=custom_lat, clon=custom_lon)
+    assert tri_pts[0]["index"] == 7
+    assert tri_pts[0]["value"] == pytest.approx(tri_vals[7], abs=1e-2)
+
+    # Same-file combined lookup (with filter_by_keys)
+    comb_idx = gribx.GribIndex.open(str(combined))
+    assert any(m.get("shortName") == "tlat" for m in comb_idx.metadata())
+    ds_comb = gribx.extract_polygon(
+        combined,
+        [(10.0, 15.0), (10.0, 35.0), (30.0, 35.0), (30.0, 15.0)],
+        filter_by_keys={"shortName": "t"},
+    )
+    try:
+        assert ds_comb["t"].size == 2
+    finally:
+        ds_comb.close()
+
+
+def test_extended_cf_crs_azimuthal_varres_and_bifourier() -> None:
+    pyproj = pytest.importorskip("pyproj")
+    import gribx
+    from gribx.cf_crs import cf_crs_from_grid_spec
+
+    # 1. GDT 3.110 (equatorial_azimuthal_equidistant)
+    raw_110 = gribx.encode_grib2(
+        np.arange(9, dtype=np.float64).reshape(3, 3),
+        gridType="equatorial_azimuthal_equidistant",
+        Nx=3,
+        Ny=3,
+        latitudeOfFirstGridPointInDegrees=10.0,
+        longitudeOfFirstGridPointInDegrees=20.0,
+        DxInMetres=10_000.0,
+        DyInMetres=10_000.0,
+        shortName="t",
+        dataDate=20240601,
+        dataTime=0,
+    )
+    with gribx.open_dataset(raw_110, cf_grid_mapping=True) as ds_110:
+        crs_attrs = dict(ds_110.coords["crs"].attrs)
+        assert crs_attrs["grid_mapping_name"] == "azimuthal_equidistant"
+        assert crs_attrs["latitude_of_projection_origin"] == pytest.approx(10.0)
+        assert crs_attrs["longitude_of_projection_origin"] == pytest.approx(20.0)
+        assert pyproj.CRS.from_cf(crs_attrs) == pyproj.CRS.from_wkt(crs_attrs["crs_wkt"])
+
+    # 2. GDT 3.4 (varres_ll) & GDT 3.5 (varres_rotated_ll)
+    raw_4 = gribx.encode_grib2(
+        np.arange(6, dtype=np.float64).reshape(2, 3),
+        gridType="varres_ll",
+        longitudes=[0.0, 1.5, 4.0],
+        latitudes=[40.0, 42.5],
+        shortName="t",
+        dataDate=20240601,
+        dataTime=0,
+    )
+    with gribx.open_dataset(raw_4, cf_grid_mapping=True) as ds_4:
+        attrs_4 = dict(ds_4.coords["crs"].attrs)
+        assert attrs_4["grid_mapping_name"] == "latitude_longitude"
+        assert pyproj.CRS.from_cf(attrs_4) == pyproj.CRS.from_wkt(attrs_4["crs_wkt"])
+
+    raw_5 = gribx.encode_grib2(
+        np.arange(6, dtype=np.float64).reshape(2, 3),
+        gridType="varres_rotated_ll",
+        longitudes=[-2.0, 0.0, 3.0],
+        latitudes=[-1.5, 2.0],
+        latitudeOfSouthernPoleInDegrees=-35.0,
+        longitudeOfSouthernPoleInDegrees=15.0,
+        angleOfRotationInDegrees=5.0,
+        shortName="t",
+        dataDate=20240601,
+        dataTime=0,
+    )
+    with gribx.open_dataset(raw_5, cf_grid_mapping=True) as ds_5:
+        attrs_5 = dict(ds_5.coords["crs"].attrs)
+        assert attrs_5["grid_mapping_name"] == "rotated_latitude_longitude"
+        assert attrs_5["grid_north_pole_latitude"] == pytest.approx(35.0)
+        assert pyproj.CRS.from_cf(attrs_5) == pyproj.CRS.from_wkt(attrs_5["crs_wkt"])
+
+    # 3. GDT 3.61, 3.62, 3.63 (Bi-Fourier LAM underlying CRS)
+    bf_common = {
+        "biFourierResolutionParameterN": 4,
+        "biFourierResolutionParameterM": 4,
+        "biFourierTruncationType": 88,
+        "LxInMetres": 10000,
+        "LuxInMetres": 8000,
+        "LcxInMetres": 1000,
+        "LyInMetres": 10000,
+        "LuyInMetres": 8000,
+        "LcyInMetres": 1000,
+        "discipline": 0,
+        "parameterCategory": 0,
+        "parameterNumber": 0,
+        "packing": "bifourier_complex",
+        "bits_per_value": 16,
+    }
+    bf_cases = [
+        (
+            "mercator_bf",
+            "mercator",
+            {"LaDInDegrees": 25.0, "latitudeOfFirstGridPointInDegrees": 20.0, "longitudeOfFirstGridPointInDegrees": 10.0, "latitudeOfLastGridPointInDegrees": 30.0, "longitudeOfLastGridPointInDegrees": 20.0},
+        ),
+        (
+            "polar_stereographic_bf",
+            "polar_stereographic",
+            {"LaDInDegrees": 60.0, "LoVInDegrees": 15.0, "latitudeOfFirstGridPointInDegrees": 50.0, "longitudeOfFirstGridPointInDegrees": 5.0},
+        ),
+        (
+            "lambert_bf",
+            "lambert_conformal_conic",
+            {"LaDInDegrees": 45.0, "LoVInDegrees": 10.0, "Latin1InDegrees": 40.0, "Latin2InDegrees": 50.0, "latitudeOfFirstGridPointInDegrees": 40.0, "longitudeOfFirstGridPointInDegrees": 0.0},
+        ),
+    ]
+    bf_vals = np.zeros(68, dtype=np.float64)
+    for gt, expected_cf_name, extra in bf_cases:
+        raw_bf = gribx.encode_grib2(bf_vals, gridType=gt, **bf_common, **extra)
+        spec_bf = gribx.GribIndex.from_bytes(raw_bf).grid_spec(0)
+        crs_bf = cf_crs_from_grid_spec(spec_bf)
+        assert crs_bf is not None
+        assert crs_bf["grid_mapping_name"] == expected_cf_name
+        assert pyproj.CRS.from_cf(crs_bf) == pyproj.CRS.from_wkt(crs_bf["crs_wkt"])
+
+
+def test_template_free_projections_dataset_to_grib_roundtrip(tmp_path: Path) -> None:
+    import gribx
+
+    try:
+        import eccodes
+    except ImportError:
+        eccodes = None
+
+    vals = np.linspace(265.0, 295.0, 12, dtype=np.float64).reshape(3, 4)
+    cases: list[tuple[str, dict[str, Any]]] = [
+        (
+            "lambert_azimuthal_equal_area",
+            {
+                "gridType": "lambert_azimuthal_equal_area",
+                "Nx": 4,
+                "Ny": 3,
+                "latitudeOfFirstGridPointInDegrees": 45.0,
+                "longitudeOfFirstGridPointInDegrees": 5.0,
+                "standardParallelInDegrees": 52.0,
+                "centralLongitudeInDegrees": 10.0,
+                "DxInMetres": 25000.0,
+                "DyInMetres": 25000.0,
+            },
+        ),
+        (
+            "albers",
+            {
+                "gridType": "albers",
+                "Nx": 4,
+                "Ny": 3,
+                "latitudeOfFirstGridPointInDegrees": 30.0,
+                "longitudeOfFirstGridPointInDegrees": 250.0,
+                "LaDInDegrees": 35.0,
+                "LoVInDegrees": 265.0,
+                "Latin1InDegrees": 29.5,
+                "Latin2InDegrees": 45.5,
+                "DxInMetres": 30000.0,
+                "DyInMetres": 30000.0,
+            },
+        ),
+        (
+            "space_view",
+            {
+                "gridType": "space_view",
+                "Nx": 4,
+                "Ny": 3,
+                "LapInDegrees": 0.0,
+                "LopInDegrees": 0.0,
+                "dx": 3600,
+                "dy": 3600,
+                "XpInGridLengths": 1.5,
+                "YpInGridLengths": 1.0,
+                "NrInRadiusOfEarth": 6.610839,
+            },
+        ),
+        (
+            "transverse_mercator",
+            {
+                "gridType": "transverse_mercator",
+                "Ni": 4,
+                "Nj": 3,
+                "latitudeOfReferencePointInDegrees": 0.0,
+                "longitudeOfReferencePointInDegrees": 9.0,
+                "scaleFactorAtReferencePoint": 0.9996,
+                "XRInMetres": 500000.0,
+                "YRInMetres": 0.0,
+                "DiInMetres": 10000.0,
+                "DjInMetres": 10000.0,
+                "X1InMetres": 480000.0,
+                "Y1InMetres": 5200000.0,
+                "X2InMetres": 510000.0,
+                "Y2InMetres": 5220000.0,
+            },
+        ),
+    ]
+
+    for label, meta in cases:
+        raw_src = gribx.encode_grib2(
+            vals,
+            shortName="t",
+            typeOfLevel="surface",
+            level=0,
+            dataDate=20240601,
+            dataTime=1200,
+            **meta,
+        )
+        src_path = tmp_path / f"{label}_src.grib2"
+        src_path.write_bytes(raw_src)
+
+        out_path = tmp_path / f"{label}_roundtrip.grib2"
+        with gribx.open_dataset(src_path) as ds:
+            gribx.to_grib(ds, out_path, no_warn=True)
+
+        idx = gribx.GribIndex.open(str(out_path))
+        assert idx.meta_one(0)["gridType"] == label
+        with gribx.open_dataset(out_path) as ds_rt:
+            np.testing.assert_allclose(ds_rt["t"].to_numpy(), vals, atol=1e-2)
+
+        if eccodes is not None:
+            gid = eccodes.codes_new_from_message(out_path.read_bytes())
+            try:
+                assert eccodes.codes_get(gid, "gridType") == label
+                np.testing.assert_allclose(
+                    eccodes.codes_get_values(gid).reshape(3, 4), vals, atol=1e-2
+                )
+            finally:
+                eccodes.codes_release(gid)
+
+
+def test_datatree_to_grib_multigrid_and_from_netcdf_cli(tmp_path: Path) -> None:
+    if not hasattr(xr, "DataTree"):
+        pytest.skip("xarray.DataTree is not available")
+    netcdf4 = pytest.importorskip("netCDF4")
+    _ = netcdf4
+    import gribx
+
+    ll_vals = np.linspace(280.0, 291.0, 12, dtype=np.float64).reshape(3, 4)
+    lcc_vals = np.linspace(245.0, 268.0, 12, dtype=np.float64).reshape(3, 4)
+    sfc_vals = np.linspace(98000.0, 102000.0, 12, dtype=np.float64).reshape(3, 4)
+
+    msg_sfc = gribx.encode_grib2(
+        sfc_vals,
+        gridType="regular_ll",
+        Ni=4,
+        Nj=3,
+        latitudeOfFirstGridPointInDegrees=20.0,
+        latitudeOfLastGridPointInDegrees=0.0,
+        longitudeOfFirstGridPointInDegrees=0.0,
+        longitudeOfLastGridPointInDegrees=30.0,
+        iDirectionIncrementInDegrees=10.0,
+        jDirectionIncrementInDegrees=10.0,
+        shortName="sp",
+        typeOfLevel="surface",
+        level=0,
+        dataDate=20240601,
+        dataTime=0,
+    )
+    msg_ps_500 = gribx.encode_grib2(
+        ll_vals,
+        gridType="polar_stereographic",
+        Nx=4,
+        Ny=3,
+        latitudeOfFirstGridPointInDegrees=50.0,
+        longitudeOfFirstGridPointInDegrees=250.0,
+        LaDInDegrees=60.0,
+        LoVInDegrees=255.0,
+        DxInMetres=25000.0,
+        DyInMetres=25000.0,
+        projectionCentreFlag=0,
+        shortName="t",
+        typeOfLevel="isobaricInhPa",
+        level=500,
+        dataDate=20240601,
+        dataTime=0,
+    )
+    msg_ll_500 = gribx.encode_grib2(
+        ll_vals,
+        gridType="regular_ll",
+        Ni=4,
+        Nj=3,
+        latitudeOfFirstGridPointInDegrees=20.0,
+        latitudeOfLastGridPointInDegrees=0.0,
+        longitudeOfFirstGridPointInDegrees=0.0,
+        longitudeOfLastGridPointInDegrees=30.0,
+        iDirectionIncrementInDegrees=10.0,
+        jDirectionIncrementInDegrees=10.0,
+        shortName="t",
+        typeOfLevel="isobaricInhPa",
+        level=500,
+        dataDate=20240601,
+        dataTime=0,
+    )
+    msg_lcc_500 = gribx.encode_grib2(
+        lcc_vals,
+        gridType="lambert",
+        Nx=4,
+        Ny=3,
+        latitudeOfFirstGridPointInDegrees=30.0,
+        longitudeOfFirstGridPointInDegrees=250.0,
+        LaDInDegrees=38.5,
+        LoVInDegrees=262.5,
+        Latin1InDegrees=30.0,
+        Latin2InDegrees=60.0,
+        DxInMetres=25000.0,
+        DyInMetres=25000.0,
+        shortName="u",
+        typeOfLevel="isobaricInhPa",
+        level=500,
+        dataDate=20240601,
+        dataTime=0,
+    )
+
+    multi_path = tmp_path / "multigrid.grib2"
+    multi_path.write_bytes(msg_sfc + msg_ps_500 + msg_lcc_500)
+
+    # 1. open_datatree -> to_grib -> open_datatree roundtrip preserves multi-grid groups
+    rt_path = tmp_path / "multigrid_roundtrip.grib2"
+    with gribx.open_datatree(multi_path) as dt_in:
+        assert set(dt_in.children) == {
+            "surface",
+            "isobaricInhPa_polar_stereographic",
+            "isobaricInhPa_lambert",
+        }
+        gribx.to_grib(dt_in, rt_path, no_warn=True)
+
+    with gribx.open_datatree(rt_path) as dt_out:
+        assert set(dt_out.children) == {
+            "surface",
+            "isobaricInhPa_polar_stereographic",
+            "isobaricInhPa_lambert",
+        }
+        np.testing.assert_allclose(dt_out["surface"].ds["sp"].to_numpy(), sfc_vals, atol=1.0)
+        np.testing.assert_allclose(
+            dt_out["isobaricInhPa_polar_stereographic"].ds["t"].to_numpy(), ll_vals, atol=1e-2
+        )
+        np.testing.assert_allclose(
+            dt_out["isobaricInhPa_lambert"].ds["u"].to_numpy(), lcc_vals, atol=1e-2
+        )
+
+    # Empty DataTree must raise ValueError cleanly
+    with pytest.raises(ValueError, match="empty DataTree"):
+        gribx.to_grib(xr.DataTree(), tmp_path / "empty_dt.grib2")
+
+    # 2. CLI to-netcdf -> from-netcdf roundtrip (single Dataset)
+    nc_single = tmp_path / "single.nc"
+    grib_single = tmp_path / "single_src.grib2"
+    grib_single.write_bytes(msg_ll_500)
+    res_to = _run_cli("to-netcdf", str(grib_single), "-o", str(nc_single), "--json")
+    assert res_to.returncode == 0, res_to.stderr
+
+    grib_from_nc = tmp_path / "from_single.grib2"
+    res_from = _run_cli(
+        "from-netcdf",
+        str(nc_single),
+        "-o",
+        str(grib_from_nc),
+        "--packing",
+        "simple",
+        "--bits-per-value",
+        "16",
+        "--json",
+    )
+    assert res_from.returncode == 0, res_from.stderr
+    payload = json.loads(res_from.stdout)
+    assert payload["variables"] == ["t"]
+    assert payload["bytes_written"] > 0
+    with gribx.open_dataset(grib_from_nc) as ds_nc_rt:
+        np.testing.assert_allclose(ds_nc_rt["t"].to_numpy(), ll_vals, atol=1e-2)
+
+    # 3. Multi-group NetCDF4 DataTree -> CLI from-netcdf -> open_datatree
+    nc_tree = tmp_path / "multigrid_tree.nc"
+    with gribx.open_datatree(multi_path) as dt_nc:
+        dt_nc.to_netcdf(nc_tree, engine="netcdf4")
+    grib_tree_out = tmp_path / "from_tree_nc.grib2"
+    res_tree = _run_cli("from-netcdf", str(nc_tree), str(grib_tree_out), "--json")
+    assert res_tree.returncode == 0, res_tree.stderr
+    with gribx.open_datatree(grib_tree_out) as dt_from_nc:
+        assert set(dt_from_nc.children) == {
+            "surface",
+            "isobaricInhPa_polar_stereographic",
+            "isobaricInhPa_lambert",
+        }
+        np.testing.assert_allclose(
+            dt_from_nc["isobaricInhPa_lambert"].ds["u"].to_numpy(), lcc_vals, atol=1e-2
+        )
+
+    # 4. CF-only NetCDF (GRIB_* grid attrs stripped, cf_grid_mapping=True) -> from-netcdf
+    nc_cf_only = tmp_path / "cf_only.nc"
+    with gribx.open_dataset(grib_single, cf_grid_mapping=True) as ds_cf:
+        ds_stripped = ds_cf.copy()
+        for k in list(ds_stripped["t"].attrs):
+            if k.startswith("GRIB_") and k not in ("GRIB_shortName", "GRIB_typeOfLevel", "GRIB_level"):
+                del ds_stripped["t"].attrs[k]
+        ds_stripped.to_netcdf(nc_cf_only, engine="netcdf4")
+    grib_cf_out = tmp_path / "from_cf_only.grib2"
+    res_cf = _run_cli("from-netcdf", str(nc_cf_only), "-o", str(grib_cf_out), "-q")
+    assert res_cf.returncode == 0, res_cf.stderr
+    with gribx.open_dataset(grib_cf_out) as ds_cf_rt:
+        np.testing.assert_allclose(ds_cf_rt["t"].to_numpy(), ll_vals, atol=1e-2)

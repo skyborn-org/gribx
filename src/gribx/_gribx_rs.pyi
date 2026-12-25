@@ -282,11 +282,20 @@ class GribIndex:
     ) -> list[dict[str, Any]] | None: ...
     def grid_hash(self, index: int) -> str: ...
     def msg_offset(self, index: int) -> int: ...
+    def set_unstructured_coords(
+        self,
+        clat: Any,
+        clon: Any,
+        uuid: str | None = None,
+        grid_hash: str | None = None,
+    ) -> None: ...
     def plan_polygon_ranges(
         self,
         msg_idx: int,
         polygon: list[tuple[float, float]],
         include_coords: bool = True,
+        clat: Any = None,
+        clon: Any = None,
     ) -> dict[str, Any]: ...
     def plan_bbox_ranges(
         self,
@@ -296,8 +305,17 @@ class GribIndex:
         lon_min: float,
         lon_max: float,
         include_coords: bool = True,
+        clat: Any = None,
+        clon: Any = None,
     ) -> dict[str, Any]: ...
-    def nearest_point(self, msg_idx: int, lat: float, lon: float) -> tuple[int, float, float]: ...
+    def nearest_point(
+        self,
+        msg_idx: int,
+        lat: float,
+        lon: float,
+        clat: Any = None,
+        clon: Any = None,
+    ) -> tuple[int, float, float]: ...
     def decode_moving_windows(
         self,
         msg_indices: list[int],
@@ -315,8 +333,15 @@ class GribIndex:
         missing_value: float = float("nan"),
         apply_alternative_row_scan: bool | None = None,
         expected_grid_hash: str | None = None,
+        clat: Any = None,
+        clon: Any = None,
     ) -> dict[str, Any]: ...
-    def grid_coordinates(self, index: int) -> dict[str, Any]: ...
+    def grid_coordinates(
+        self,
+        index: int,
+        clat: Any = None,
+        clon: Any = None,
+    ) -> dict[str, Any]: ...
     def nearest_points(
         self,
         lat: float,
@@ -324,6 +349,8 @@ class GribIndex:
         k: int = 1,
         index: int = 0,
         lsm: Any = None,
+        clat: Any = None,
+        clon: Any = None,
     ) -> list[dict[str, Any]]: ...
     def nearest_points_with_stats(
         self,
@@ -332,6 +359,8 @@ class GribIndex:
         k: int = 1,
         index: int = 0,
         lsm: Any = None,
+        clat: Any = None,
+        clon: Any = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]: ...
     def grid_spec(self, index: int = 0) -> dict[str, Any]: ...
     def vertical_coords(

@@ -1383,4 +1383,77 @@ mod tests {
             assert!(find_nearest_candidates(&bad_hp, 0.0, 45.0, 1, None).is_err());
         }
     }
+
+    #[test]
+    fn nearest_unstructured_injected_coords_works_and_validates() {
+        use crate::projections::{ProjectionGrid, UnstructuredGrid};
+        use std::sync::Arc;
+
+        let ugrid = UnstructuredGrid {
+            number_of_points: 4,
+            shape_of_the_earth: 6,
+            number_of_grid_used: 26,
+            number_of_grid_in_reference: 1,
+            uuid: [0x12; 16],
+        };
+        let spec = Grib2EncodeSpec {
+            grid: GridSpec::Projection(Box::new(ProjectionGrid::Unstructured(ugrid))),
+            ..Grib2EncodeSpec::default()
+        };
+        let vals = [271.5_f64, 280.25, 290.75, 265.0];
+        let bytes = encode_grib2_message(
+            InputValues::F64(&vals),
+            &spec,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+        let subs = scan_bytes(&bytes);
+        let sub = &subs[0];
+        let base_grid = extract_submessage_grid(&bytes, sub);
+
+        // Without injected coordinates, nearest_points fails cleanly.
+        assert!(nearest_points(
+            &bytes,
+            sub,
+            &base_grid,
+            None,
+            10.0,
+            20.0,
+            1,
+            LsmConstraint::None
+        )
+        .is_err());
+
+        // With mismatched clat/clon length, injection rejects cleanly.
+        assert!(base_grid
+            .with_injected_latlons(Arc::from([10.0, 20.0]), Arc::from([30.0, 40.0]))
+            .is_err());
+
+        let clat: Arc<[f64]> = Arc::from([5.0_f64, 10.0, 20.0, -15.0]);
+        let clon: Arc<[f64]> = Arc::from([12.0_f64, 20.0, 40.0, 350.0]);
+        let grid = base_grid.with_injected_latlons(clat, clon).unwrap();
+
+        let pts =
+            nearest_points(&bytes, sub, &grid, None, 10.2, 19.8, 2, LsmConstraint::None).unwrap();
+        assert_eq!(pts.len(), 2);
+        assert_eq!(pts[0].index, 1);
+        assert!((pts[0].value - 280.25).abs() < 1e-2);
+        assert_eq!(pts[1].index, 0);
+
+        // Also check polygon/bbox planning on the injected unstructured GridInfo.
+        let poly = crate::polytope::GeoPolygon::new(&[
+            (5.0, 15.0),
+            (5.0, 45.0),
+            (25.0, 45.0),
+            (25.0, 15.0),
+        ])
+        .unwrap();
+        let plan = crate::polytope::plan_polygon_ranges(&grid, &poly, true).unwrap();
+        assert_eq!(plan.total_points, 2);
+        assert_eq!(plan.latitudes, vec![10.0, 20.0]);
+        assert_eq!(plan.longitudes, vec![20.0, 40.0]);
+    }
 }

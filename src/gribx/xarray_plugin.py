@@ -226,6 +226,9 @@ class GribxDataStore(AbstractDataStore):
         cf_grid_mapping: bool = False,
         disambiguate_unknown: bool = False,
         missing_value_attr: str = "cfgrib",
+        clat: Any = None,
+        clon: Any = None,
+        coords: Any = None,
     ) -> None:
         _ = (lock, indexpath)  # Accepted for cfgrib API parity; gribx is lock-free and indexless.
         self.cf_grid_mapping = bool(cf_grid_mapping)
@@ -248,6 +251,35 @@ class GribxDataStore(AbstractDataStore):
                 missing_value_attr=missing_value_attr,
             )
         else:
+            eff_cache_geo = cache_geo_coords
+            eff_cache_index = cache_index
+            if clat is not None or clon is not None or coords is not None:
+                from .nearest import _resolve_unstructured_coords
+
+                eff_cache_geo = False
+                eff_cache_index = False
+                if grib_index is None:
+                    if isinstance(filename_or_obj, hypercube.GribIndex):
+                        grib_index = filename_or_obj
+                    else:
+                        grib_index, _ = hypercube._open_grib_index_with_status(
+                            filename_or_obj,
+                            read_keys=list(read_keys),
+                            errors=errors,
+                            prefer_local=prefer_local,
+                            definitions_path=hypercube.defs_list_or_none(definitions_path),
+                            cache_index=False,
+                            filter_by_keys=filter_by_keys or None,
+                        )
+                _resolve_unstructured_coords(
+                    grib_index,
+                    clat=clat,
+                    clon=clon,
+                    coords=coords,
+                    fallback_source=(filename_or_obj if filter_by_keys else None),
+                    prefer_local=prefer_local,
+                    definitions_path=definitions_path,
+                )
             self.ds = hypercube.open_file(
                 filename_or_obj,
                 errors=errors,
@@ -259,12 +291,12 @@ class GribxDataStore(AbstractDataStore):
                 ignore_keys=ignore_keys,
                 prefer_local=prefer_local,
                 definitions_path=definitions_path,
-                cache_index=cache_index,
+                cache_index=eff_cache_index,
                 grib_index=grib_index,
                 encode_cf=encode_cf,
                 squeeze=squeeze,
                 coords_as_attributes=coords_as_attributes,
-                cache_geo_coords=cache_geo_coords,
+                cache_geo_coords=eff_cache_geo,
                 values_dtype=values_dtype,
                 fallback=fallback,
                 disambiguate_unknown=disambiguate_unknown,
@@ -401,6 +433,9 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         "cf_grid_mapping",
         "disambiguate_unknown",
         "missing_value_attr",
+        "clat",
+        "clon",
+        "coords",
     )
 
     def guess_can_open(self, filename_or_obj: Any) -> bool:
@@ -470,6 +505,9 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         cf_grid_mapping: bool = False,
         disambiguate_unknown: bool = False,
         missing_value_attr: str = "cfgrib",
+        clat: Any = None,
+        clon: Any = None,
+        coords: Any = None,
     ) -> xr.Dataset:
         store = GribxDataStore(
             filename_or_obj,
@@ -493,6 +531,9 @@ class GribxBackendEntrypoint(BackendEntrypoint):
             cf_grid_mapping=cf_grid_mapping,
             disambiguate_unknown=disambiguate_unknown,
             missing_value_attr=missing_value_attr,
+            clat=clat,
+            clon=clon,
+            coords=coords,
         )
         return _decode_store_to_dataset(
             store,
@@ -670,6 +711,9 @@ _BACKEND_KWARG_NAMES = frozenset(
         "missing_value_attr",
         "lock",
         "indexpath",
+        "clat",
+        "clon",
+        "coords",
     }
 )
 
@@ -744,6 +788,12 @@ def _open_datasets_from_config(
     cache_index = bk_work.get("cache_index", True)
     disambiguate_unknown = bool(bk_work.get("disambiguate_unknown", False))
     hypercube._validate_missing_value_attr(str(bk_work.get("missing_value_attr", "cfgrib")))
+    clat = bk_work.pop("clat", None)
+    clon = bk_work.pop("clon", None)
+    coords = bk_work.pop("coords", None)
+    has_explicit_coords = clat is not None or clon is not None or coords is not None
+    if has_explicit_coords:
+        bk_work["cache_geo_coords"] = False
 
     grib_index, is_partial_filtered = hypercube._open_grib_index_with_status(
         path,
@@ -751,9 +801,21 @@ def _open_datasets_from_config(
         errors=errors,
         prefer_local=prefer_local,
         definitions_path=hypercube.defs_list_or_none(definitions_path),
-        cache_index=cache_index,
+        cache_index=(False if has_explicit_coords else cache_index),
         filter_by_keys=base_fbk or None,
     )
+    if has_explicit_coords or base_fbk:
+        from .nearest import _resolve_unstructured_coords
+
+        _resolve_unstructured_coords(
+            grib_index,
+            clat=clat,
+            clon=clon,
+            coords=coords,
+            fallback_source=(path if base_fbk else None),
+            prefer_local=prefer_local,
+            definitions_path=definitions_path,
+        )
     source_spec = hypercube._build_source_spec(
         path,
         read_keys=read_keys,
