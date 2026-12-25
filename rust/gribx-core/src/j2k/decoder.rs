@@ -5,9 +5,15 @@ use std::borrow::Cow;
 use crate::bitstream::u16_be;
 use crate::error::DecodeError;
 
-use super::dwt::{build_subbands, dwt_53_inverse_2d, dwt_97_inverse_2d, Rect, SubbandGeom};
+use super::dwt::{
+    build_subbands, dwt_53_inverse_2d, dwt_53_inverse_2d_roi, dwt_97_inverse_2d,
+    dwt_97_inverse_2d_roi, DwtRoiPlan, Rect, SubbandGeom,
+};
 use super::tier1::decode_codeblock;
-use super::tier2::{decode_tile_packets, subband_cb_grid, ProgressionOrder};
+use super::tier2::{
+    count_tile_precincts, decode_tile_packets, decode_tile_packets_filtered, subband_cb_grid,
+    DecodedCbPackets, ProgressionOrder,
+};
 
 pub(crate) const MAX_J2K_SAMPLES: usize = 256 * 1024 * 1024;
 const MAX_J2K_TILES: usize = 65_536;
@@ -22,23 +28,102 @@ pub struct DecodedJ2k {
 }
 
 #[derive(Clone, Debug)]
-struct CodingParams {
-    csty: u8,
-    prog: ProgressionOrder,
-    num_layers: u16,
-    nl: u8,
-    xcb: u8,
-    ycb: u8,
-    cbstyle: u8,
-    wavelet: u8, // 0 = 9/7 irreversible, 1 = 5/3 reversible
-    prec_sizes: Vec<(u8, u8)>,
+pub struct CodingParams {
+    pub csty: u8,
+    pub prog: ProgressionOrder,
+    pub num_layers: u16,
+    pub nl: u8,
+    pub xcb: u8,
+    pub ycb: u8,
+    pub cbstyle: u8,
+    pub wavelet: u8, // 0 = 9/7 irreversible, 1 = 5/3 reversible
+    pub prec_sizes: Vec<(u8, u8)>,
 }
 
 #[derive(Clone, Debug)]
-struct QuantParams {
-    style: u8, // 0 = reversible, 1 = scalar derived, 2 = scalar expounded
-    guard_bits: u8,
-    entries: Vec<(u8, u16)>, // (epsilon, mu)
+pub struct QuantParams {
+    pub style: u8, // 0 = reversible, 1 = scalar derived, 2 = scalar expounded
+    pub guard_bits: u8,
+    pub entries: Vec<(u8, u16)>, // (epsilon, mu)
+}
+
+/// Parsed JPEG2000 main header (`SOC .. first SOT`).
+#[derive(Clone, Debug)]
+pub struct J2kMainHeader {
+    pub xsiz: usize,
+    pub ysiz: usize,
+    pub xosiz: usize,
+    pub yosiz: usize,
+    pub xtsiz: usize,
+    pub ytsiz: usize,
+    pub xtosiz: usize,
+    pub ytosiz: usize,
+    pub csiz: u16,
+    pub bit_depth: u8,
+    pub width: usize,
+    pub height: usize,
+    pub num_tiles_x: usize,
+    pub num_tiles_y: usize,
+    pub num_tiles: usize,
+    pub main_cod: CodingParams,
+    pub main_qcd: QuantParams,
+    pub main_header_end: usize,
+}
+
+impl J2kMainHeader {
+    #[inline]
+    pub fn tile_rect(&self, tx: usize, ty: usize) -> Rect {
+        let t_x0 = (self.xtosiz + tx * self.xtsiz).max(self.xosiz);
+        let t_x1 = (self.xtosiz + (tx + 1) * self.xtsiz).min(self.xsiz);
+        let t_y0 = (self.ytosiz + ty * self.ytsiz).max(self.yosiz);
+        let t_y1 = (self.ytosiz + (ty + 1) * self.ytsiz).min(self.ysiz);
+        Rect {
+            x0: t_x0,
+            x1: t_x1,
+            y0: t_y0,
+            y1: t_y1,
+        }
+    }
+}
+
+/// Byte span of one tile-part (`SOT .. data_end`) within a J2K codestream.
+#[derive(Clone, Debug)]
+pub struct J2kTilePartSpan {
+    pub isot: usize,
+    pub tpsot: u8,
+    pub sot_offset: usize,
+    pub data_start: usize,
+    pub data_end: usize,
+    pub plt_lengths: Vec<usize>,
+}
+
+/// Metadata and tile-part spans for one JPEG2000 tile.
+#[derive(Clone, Debug)]
+pub struct J2kTileEntry {
+    pub tile_idx: usize,
+    pub tile_rect: Rect,
+    pub cod: CodingParams,
+    pub qcd: QuantParams,
+    pub parts: Vec<J2kTilePartSpan>,
+}
+
+/// Full structural index of a JPEG2000 codestream (main header + tile-part spans).
+#[derive(Clone, Debug)]
+pub struct J2kCodestreamIndex {
+    pub header: J2kMainHeader,
+    pub tiles: Vec<J2kTileEntry>,
+}
+
+impl J2kCodestreamIndex {
+    /// Returns `true` when the codestream has only 1 tile and at most 1 precinct per resolution.
+    pub fn is_single_tile_single_precinct(&self) -> bool {
+        if self.tiles.len() != 1 {
+            return false;
+        }
+        let t = &self.tiles[0];
+        let total_precs = count_tile_precincts(t.tile_rect, t.cod.nl, &t.cod.prec_sizes);
+        total_precs <= (t.cod.nl as usize + 1)
+    }
 }
 
 impl QuantParams {
@@ -281,9 +366,11 @@ fn read_marker_segment(data: &[u8], pos: &mut usize) -> Result<(u16, usize, usiz
     Ok((marker, body_start, body_end))
 }
 
-fn decode_subbands<T: Clone + Default, S, F>(
+fn decode_subbands_roi<T: Clone + Default, S, F>(
     subbands: &[SubbandGeom],
-    pkt_cbs: &[Vec<super::tier2::DecodedCbPackets>],
+    sb_needs: &[Rect],
+    needed_cbs: Option<&[Vec<bool>]>,
+    pkt_cbs: &[Vec<DecodedCbPackets>],
     t_cod: &CodingParams,
     t_qcd: &QuantParams,
     mut make_scale: S,
@@ -295,7 +382,8 @@ where
 {
     let mut sb_data: Vec<Vec<T>> = Vec::with_capacity(subbands.len());
     for (si, sb) in subbands.iter().enumerate() {
-        if sb.bounds.is_empty() {
+        let need_rect = sb_needs[si].intersect(sb.bounds);
+        if sb.bounds.is_empty() || need_rect.is_empty() {
             sb_data.push(Vec::new());
             continue;
         }
@@ -313,23 +401,33 @@ where
         let scale = make_scale(eps, mu, sb);
         let (cb_nx, cb_ny, cbw, cbh) =
             subband_cb_grid(sb, t_cod.nl, t_cod.xcb, t_cod.ycb, &t_cod.prec_sizes);
-        let sb_w = sb.bounds.width();
-        let sb_h = sb.bounds.height();
+        let out_w = need_rect.width();
+        let out_h = need_rect.height();
         let sb_cb_x0 = sb.bounds.x0 / cbw;
         let sb_cb_y0 = sb.bounds.y0 / cbh;
-        let mut coeffs = vec![T::default(); sb_w * sb_h];
+        let mut coeffs = vec![T::default(); out_w * out_h];
 
         for cy in 0..cb_ny {
             let gy0 = (sb_cb_y0 + cy) * cbh;
-            let ly0 = gy0.max(sb.bounds.y0) - sb.bounds.y0;
-            let ly1 = (gy0 + cbh).min(sb.bounds.y1) - sb.bounds.y0;
-            let ch = ly1 - ly0;
+            let cb_y0 = gy0.max(sb.bounds.y0);
+            let cb_y1 = (gy0 + cbh).min(sb.bounds.y1);
+            if cb_y1 <= need_rect.y0 || cb_y0 >= need_rect.y1 {
+                continue;
+            }
+            let ch = cb_y1 - cb_y0;
             for cx in 0..cb_nx {
+                let cbi = cy * cb_nx + cx;
+                if needed_cbs.is_some_and(|m| !m[si][cbi]) {
+                    continue;
+                }
                 let gx0 = (sb_cb_x0 + cx) * cbw;
-                let lx0 = gx0.max(sb.bounds.x0) - sb.bounds.x0;
-                let lx1 = (gx0 + cbw).min(sb.bounds.x1) - sb.bounds.x0;
-                let cw = lx1 - lx0;
-                let cb_pkt = &pkt_cbs[si][cy * cb_nx + cx];
+                let cb_x0 = gx0.max(sb.bounds.x0);
+                let cb_x1 = (gx0 + cbw).min(sb.bounds.x1);
+                if cb_x1 <= need_rect.x0 || cb_x0 >= need_rect.x1 {
+                    continue;
+                }
+                let cw = cb_x1 - cb_x0;
+                let cb_pkt = &pkt_cbs[si][cbi];
                 if cb_pkt.total_passes == 0 {
                     continue;
                 }
@@ -343,17 +441,21 @@ where
                     cb_pkt.total_passes,
                     &cb_pkt.segments,
                 );
-                for y in 0..ch {
-                    let dst_row = (ly0 + y) * sb_w;
-                    let src_row = y * cw;
-                    for x in 0..cw {
-                        let raw_mag = dec.mags[src_row + x];
+                let ov_y0 = cb_y0.max(need_rect.y0);
+                let ov_y1 = cb_y1.min(need_rect.y1);
+                let ov_x0 = cb_x0.max(need_rect.x0);
+                let ov_x1 = cb_x1.min(need_rect.x1);
+                for y in ov_y0..ov_y1 {
+                    let dst_row = (y - need_rect.y0) * out_w;
+                    let src_row = (y - cb_y0) * cw;
+                    for x in ov_x0..ov_x1 {
+                        let raw_mag = dec.mags[src_row + (x - cb_x0)];
                         if raw_mag == 0 {
                             continue;
                         }
-                        let bp_last = dec.last_bps[src_row + x];
-                        coeffs[dst_row + lx0 + x] =
-                            map_sample(raw_mag, bp_last, dec.signs[src_row + x], scale);
+                        let bp_last = dec.last_bps[src_row + (x - cb_x0)];
+                        coeffs[dst_row + (x - need_rect.x0)] =
+                            map_sample(raw_mag, bp_last, dec.signs[src_row + (x - cb_x0)], scale);
                     }
                 }
             }
@@ -361,6 +463,174 @@ where
         sb_data.push(coeffs);
     }
     Ok(sb_data)
+}
+
+/// Compute per-subband codeblock mask indicating which codeblocks intersect `sb_needs[si]`.
+pub fn compute_needed_codeblocks(
+    subbands: &[SubbandGeom],
+    sb_needs: &[Rect],
+    t_cod: &CodingParams,
+) -> Vec<Vec<bool>> {
+    let mut out = Vec::with_capacity(subbands.len());
+    for (si, sb) in subbands.iter().enumerate() {
+        let need_rect = sb_needs[si].intersect(sb.bounds);
+        let (cb_nx, cb_ny, cbw, cbh) =
+            subband_cb_grid(sb, t_cod.nl, t_cod.xcb, t_cod.ycb, &t_cod.prec_sizes);
+        let mut mask = vec![false; cb_nx * cb_ny];
+        if sb.bounds.is_empty() || need_rect.is_empty() {
+            out.push(mask);
+            continue;
+        }
+        let sb_cb_x0 = sb.bounds.x0 / cbw;
+        let sb_cb_y0 = sb.bounds.y0 / cbh;
+        for cy in 0..cb_ny {
+            let gy0 = (sb_cb_y0 + cy) * cbh;
+            let cb_y0 = gy0.max(sb.bounds.y0);
+            let cb_y1 = (gy0 + cbh).min(sb.bounds.y1);
+            if cb_y1 <= need_rect.y0 || cb_y0 >= need_rect.y1 {
+                continue;
+            }
+            for cx in 0..cb_nx {
+                let gx0 = (sb_cb_x0 + cx) * cbw;
+                let cb_x0 = gx0.max(sb.bounds.x0);
+                let cb_x1 = (gx0 + cbw).min(sb.bounds.x1);
+                if cb_x1 > need_rect.x0 && cb_x0 < need_rect.x1 {
+                    mask[cy * cb_nx + cx] = true;
+                }
+            }
+        }
+        out.push(mask);
+    }
+    out
+}
+
+/// Reconstruct cropped ROI samples `req_rect` (inside `tile_rect`) from decoded Tier-2 packets.
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_tile_roi(
+    bit_depth: u8,
+    tile_rect: Rect,
+    t_cod: &CodingParams,
+    t_qcd: &QuantParams,
+    pkt_cbs: &[Vec<DecodedCbPackets>],
+    subbands: &[SubbandGeom],
+    roi_plan: &DwtRoiPlan,
+    needed_cbs: Option<&[Vec<bool>]>,
+) -> Result<Vec<u32>, DecodeError> {
+    let sb_needs = roi_plan.subband_needs();
+    let dc_shift = 1i64 << (bit_depth - 1);
+    let max_sample = if bit_depth == 32 {
+        i64::from(u32::MAX)
+    } else {
+        i64::try_from((1u64 << bit_depth) - 1).unwrap_or(i64::MAX)
+    };
+    let req_rect = roi_plan.levels.last().map_or(roi_plan.ll_need, |l| l.need);
+    if req_rect.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if t_cod.wavelet == 1 {
+        let sb_data = decode_subbands_roi(
+            subbands,
+            &sb_needs,
+            needed_cbs,
+            pkt_cbs,
+            t_cod,
+            t_qcd,
+            |_, _, _| 1.0,
+            |raw_mag, bp_last, sign, _| {
+                let mid = if bp_last > 0 {
+                    1u64 << (bp_last - 1)
+                } else {
+                    0
+                };
+                let mag = i64::try_from(raw_mag + mid).unwrap_or(i64::MAX);
+                if sign {
+                    -mag
+                } else {
+                    mag
+                }
+            },
+        )?;
+        let recon = dwt_53_inverse_2d_roi(&sb_data, roi_plan);
+        Ok(recon
+            .into_iter()
+            .map(|v| u32::try_from((v + dc_shift).clamp(0, max_sample)).unwrap_or(u32::MAX))
+            .collect())
+    } else {
+        let sb_data = decode_subbands_roi(
+            subbands,
+            &sb_needs,
+            needed_cbs,
+            pkt_cbs,
+            t_cod,
+            t_qcd,
+            |eps, mu, sb| {
+                let r_b = bit_depth as i32 + sb.orientation.gain() as i32;
+                2.0_f64.powi(r_b - eps as i32) * (1.0 + (mu as f64) / 2048.0)
+            },
+            |raw_mag, bp_last, sign, delta_b| {
+                let mid_offset = 0.5 * ((1u64 << bp_last) as f64);
+                let val = ((raw_mag as f64) + mid_offset) * delta_b;
+                if sign {
+                    -val
+                } else {
+                    val
+                }
+            },
+        )?;
+        let _ = tile_rect;
+        let recon = dwt_97_inverse_2d_roi(&sb_data, roi_plan);
+        Ok(recon
+            .into_iter()
+            .map(|v| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "lossy 9-7 float reconstruction is clamped to 0..=max_sample"
+                )]
+                let rounded = v.round() as i64;
+                u32::try_from((rounded + dc_shift).clamp(0, max_sample)).unwrap_or(u32::MAX)
+            })
+            .collect())
+    }
+}
+
+/// Decode a cropped `req_rect` from one tile's packet stream (`stream`).
+pub fn decode_j2k_tile_roi(
+    bit_depth: u8,
+    tile_rect: Rect,
+    t_cod: &CodingParams,
+    t_qcd: &QuantParams,
+    stream: &[u8],
+    req_rect: Rect,
+) -> Result<Vec<u32>, DecodeError> {
+    let subbands = build_subbands(tile_rect, t_cod.nl);
+    let roi_plan = DwtRoiPlan::build(tile_rect, t_cod.nl, req_rect, t_cod.wavelet);
+    let sb_needs = roi_plan.subband_needs();
+    let needed_cbs = compute_needed_codeblocks(&subbands, &sb_needs, t_cod);
+    let pkt_cbs = decode_tile_packets_filtered(
+        stream,
+        tile_rect,
+        t_cod.nl,
+        t_cod.num_layers,
+        t_cod.prog,
+        t_cod.csty,
+        t_cod.cbstyle,
+        t_cod.xcb,
+        t_cod.ycb,
+        &t_cod.prec_sizes,
+        &subbands,
+        Some(&needed_cbs),
+    )?;
+    reconstruct_tile_roi(
+        bit_depth,
+        tile_rect,
+        t_cod,
+        t_qcd,
+        &pkt_cbs,
+        &subbands,
+        &roi_plan,
+        Some(&needed_cbs),
+    )
 }
 
 /// Decode a raw ISO/IEC 15444-1 JPEG2000 codestream (`1..=32`-bit single component).
@@ -388,17 +658,42 @@ pub fn decode_j2k_u32_with_bounds(
     decode_j2k_u32_inner(payload, Some((min_samples, max_samples)))
 }
 
-fn decode_j2k_u32_inner(
+fn parse_plt_body(body: &[u8]) -> Result<Vec<usize>, DecodeError> {
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut val = 0usize;
+    let mut has_bits = false;
+    for &b in &body[1..] {
+        has_bits = true;
+        val = (val << 7) | usize::from(b & 0x7F);
+        if (b & 0x80) == 0 {
+            out.push(val);
+            val = 0;
+            has_bits = false;
+        }
+    }
+    if has_bits {
+        return Err(DecodeError::Truncated {
+            offset: body.len(),
+            msg: "truncated J2K PLT packet length entry",
+        });
+    }
+    Ok(out)
+}
+
+/// Parse JPEG2000 main header (`SOC .. first SOT/EOC`) from `payload`.
+pub fn parse_j2k_main_header(
     payload: &[u8],
     sample_bounds: Option<(usize, usize)>,
-) -> Result<DecodedJ2k, DecodeError> {
+) -> Result<(J2kMainHeader, usize), DecodeError> {
     if payload.len() < 4 || payload[0] != 0xFF || payload[1] != 0x4F {
         return Err(DecodeError::InvalidData {
             msg: "missing JPEG2000 SOC marker".to_string(),
         });
     }
     let mut pos = 2usize;
-
     let mut xsiz = 0usize;
     let mut ysiz = 0usize;
     let mut xosiz = 0usize;
@@ -414,7 +709,6 @@ fn decode_j2k_u32_inner(
     let mut main_cod: Option<CodingParams> = None;
     let mut main_qcd: Option<QuantParams> = None;
 
-    // Parse main header up to first SOT (0xFF90) or EOC (0xFFD9).
     while pos < payload.len() {
         if pos + 2 > payload.len() {
             return Err(DecodeError::Truncated {
@@ -430,7 +724,6 @@ fn decode_j2k_u32_inner(
         let body = &payload[bs..be];
         match marker {
             0xFF51 => {
-                // SIZ
                 if body.len() < 39 {
                     return Err(DecodeError::Truncated {
                         offset: bs,
@@ -559,22 +852,169 @@ fn decode_j2k_u32_inner(
         });
     }
 
-    struct TileAccum<'a> {
-        cod: Option<CodingParams>,
-        qcd: Option<QuantParams>,
-        parts: Vec<(u8, &'a [u8])>,
-    }
-    let mut tiles: Vec<TileAccum<'_>> = (0..num_tiles)
-        .map(|_| TileAccum {
-            cod: None,
-            qcd: None,
-            parts: Vec::new(),
-        })
-        .collect();
+    let hdr = J2kMainHeader {
+        xsiz,
+        ysiz,
+        xosiz,
+        yosiz,
+        xtsiz,
+        ytsiz,
+        xtosiz,
+        ytosiz,
+        csiz,
+        bit_depth,
+        width,
+        height,
+        num_tiles_x,
+        num_tiles_y,
+        num_tiles,
+        main_cod: cod,
+        main_qcd: qcd,
+        main_header_end: pos,
+    };
+    Ok((hdr, pos))
+}
 
-    // Parse all SOT .. SOD .. tile-part bodies up to EOC.
+/// Parse one tile-part header (`SOT .. SOD`) starting at `slice[0..]` (whose codestream offset
+/// is `sot_offset`). `total_codestream_len` is used when `psot == 0` and `has_trailing_eoc` indicates
+/// whether the codestream ends with `0xFFD9`.
+pub fn parse_tile_part_header(
+    slice: &[u8],
+    sot_offset: usize,
+    total_codestream_len: usize,
+    has_trailing_eoc: bool,
+    main_hdr: &J2kMainHeader,
+    existing_cod: Option<&CodingParams>,
+) -> Result<(J2kTilePartSpan, Option<CodingParams>, Option<QuantParams>), DecodeError> {
+    let mut pos = 0usize;
+    if slice.len() < 2 {
+        return Err(DecodeError::Truncated {
+            offset: sot_offset,
+            msg: "truncated J2K SOT marker",
+        });
+    }
+    let marker = u16_be(&slice[0..2]);
+    if marker != 0xFF90 {
+        return Err(DecodeError::InvalidData {
+            msg: format!("expected J2K SOT (0xFF90), got 0x{marker:04X}"),
+        });
+    }
+    let (_, bs, be) = read_marker_segment(slice, &mut pos)?;
+    let sot = &slice[bs..be];
+    if sot.len() < 8 {
+        return Err(DecodeError::Truncated {
+            offset: sot_offset + bs,
+            msg: "truncated J2K SOT marker",
+        });
+    }
+    let isot = u16_be(&sot[0..2]) as usize;
+    let psot = u32::from_be_bytes([sot[2], sot[3], sot[4], sot[5]]) as usize;
+    let tpsot = sot[6];
+    if isot >= main_hdr.num_tiles {
+        return Err(DecodeError::InvalidData {
+            msg: format!("J2K tile index {isot} >= num_tiles {}", main_hdr.num_tiles),
+        });
+    }
+
+    let mut cod_ov: Option<CodingParams> = None;
+    let mut qcd_ov: Option<QuantParams> = None;
+    let mut plt_lengths = Vec::new();
+    let mut sod_reached = false;
+    while pos + 2 <= slice.len() {
+        let (tm, tbs, tbe) = read_marker_segment(slice, &mut pos)?;
+        if tm == 0xFF93 {
+            sod_reached = true;
+            break;
+        }
+        let tbody = &slice[tbs..tbe];
+        match tm {
+            0xFF52 => cod_ov = Some(parse_cod_body(tbody)?),
+            0xFF53 => {
+                let base = cod_ov
+                    .as_ref()
+                    .or(existing_cod)
+                    .unwrap_or(&main_hdr.main_cod);
+                if let Some(ov) = parse_coc_override(tbody, main_hdr.csiz, base)? {
+                    cod_ov = Some(ov);
+                }
+            }
+            0xFF5C => qcd_ov = Some(parse_qcd_body(tbody)?),
+            0xFF5D => {
+                if let Some(ov) = parse_qcc_override(tbody, main_hdr.csiz)? {
+                    qcd_ov = Some(ov);
+                }
+            }
+            0xFF58 => {
+                plt_lengths.extend(parse_plt_body(tbody)?);
+            }
+            _ => {}
+        }
+    }
+    if !sod_reached {
+        return Err(DecodeError::Truncated {
+            offset: sot_offset + pos,
+            msg: "J2K tile-part missing SOD marker",
+        });
+    }
+
+    let data_start = sot_offset + pos;
+    let data_end = if psot == 0 {
+        if has_trailing_eoc && total_codestream_len >= data_start + 2 {
+            total_codestream_len - 2
+        } else {
+            total_codestream_len
+        }
+    } else {
+        let end = sot_offset
+            .checked_add(psot)
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "J2K Psot overflow".to_string(),
+            })?;
+        if end < data_start {
+            return Err(DecodeError::InvalidData {
+                msg: "J2K Psot smaller than tile-part header".to_string(),
+            });
+        }
+        end.min(total_codestream_len)
+    };
+
+    Ok((
+        J2kTilePartSpan {
+            isot,
+            tpsot,
+            sot_offset,
+            data_start,
+            data_end,
+            plt_lengths,
+        },
+        cod_ov,
+        qcd_ov,
+    ))
+}
+
+/// Parse main header and all `SOT .. SOD` tile-part spans without decoding packets.
+pub fn build_j2k_codestream_index(
+    payload: &[u8],
+    sample_bounds: Option<(usize, usize)>,
+) -> Result<J2kCodestreamIndex, DecodeError> {
+    let (header, mut pos) = parse_j2k_main_header(payload, sample_bounds)?;
+    let has_eoc = payload.ends_with(&[0xFF, 0xD9]);
+
+    let mut tiles: Vec<J2kTileEntry> = Vec::with_capacity(header.num_tiles);
+    for ty in 0..header.num_tiles_y {
+        for tx in 0..header.num_tiles_x {
+            let tidx = ty * header.num_tiles_x + tx;
+            tiles.push(J2kTileEntry {
+                tile_idx: tidx,
+                tile_rect: header.tile_rect(tx, ty),
+                cod: header.main_cod.clone(),
+                qcd: header.main_qcd.clone(),
+                parts: Vec::new(),
+            });
+        }
+    }
+
     while pos + 2 <= payload.len() {
-        let sot_start = pos;
         let marker = u16_be(&payload[pos..pos + 2]);
         if marker == 0xFFD9 {
             break;
@@ -584,219 +1024,148 @@ fn decode_j2k_u32_inner(
                 msg: format!("expected J2K SOT (0xFF90) or EOC (0xFFD9), got 0x{marker:04X}"),
             });
         }
-        let (_, bs, be) = read_marker_segment(payload, &mut pos)?;
-        let sot = &payload[bs..be];
-        if sot.len() < 8 {
-            return Err(DecodeError::Truncated {
-                offset: bs,
-                msg: "truncated J2K SOT marker",
-            });
+        let (part, cod_ov, qcd_ov) =
+            parse_tile_part_header(&payload[pos..], pos, payload.len(), has_eoc, &header, None)?;
+        let isot = part.isot;
+        if let Some(c) = cod_ov {
+            tiles[isot].cod = c;
         }
-        let isot = u16_be(&sot[0..2]) as usize;
-        let psot = u32::from_be_bytes([sot[2], sot[3], sot[4], sot[5]]) as usize;
-        let tpsot = sot[6];
-        if isot >= num_tiles {
-            return Err(DecodeError::InvalidData {
-                msg: format!("J2K tile index {isot} >= num_tiles {num_tiles}"),
-            });
+        if let Some(q) = qcd_ov {
+            tiles[isot].qcd = q;
         }
-
-        // Parse tile-part header markers up to SOD (0xFF93).
-        let mut sod_reached = false;
-        while pos + 2 <= payload.len() {
-            let (tm, tbs, tbe) = read_marker_segment(payload, &mut pos)?;
-            if tm == 0xFF93 {
-                sod_reached = true;
-                break;
-            }
-            let tbody = &payload[tbs..tbe];
-            match tm {
-                0xFF52 => tiles[isot].cod = Some(parse_cod_body(tbody)?),
-                0xFF53 => {
-                    let base = tiles[isot].cod.as_ref().unwrap_or(&cod);
-                    if let Some(ov) = parse_coc_override(tbody, csiz, base)? {
-                        tiles[isot].cod = Some(ov);
-                    }
-                }
-                0xFF5C => tiles[isot].qcd = Some(parse_qcd_body(tbody)?),
-                0xFF5D => {
-                    if let Some(ov) = parse_qcc_override(tbody, csiz)? {
-                        tiles[isot].qcd = Some(ov);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !sod_reached {
-            return Err(DecodeError::Truncated {
-                offset: pos,
-                msg: "J2K tile-part missing SOD marker",
-            });
-        }
-
-        let data_start = pos;
-        let data_end = if psot == 0 {
-            if payload.ends_with(&[0xFF, 0xD9]) && payload.len() >= data_start + 2 {
-                payload.len() - 2
-            } else {
-                payload.len()
-            }
-        } else {
-            let end = sot_start
-                .checked_add(psot)
-                .ok_or_else(|| DecodeError::InvalidData {
-                    msg: "J2K Psot overflow".to_string(),
-                })?;
-            if end < data_start {
-                return Err(DecodeError::InvalidData {
-                    msg: "J2K Psot smaller than tile-part header".to_string(),
-                });
-            }
-            end.min(payload.len())
-        };
-        tiles[isot]
-            .parts
-            .push((tpsot, &payload[data_start..data_end]));
-        pos = data_end;
+        pos = part.data_end;
+        tiles[isot].parts.push(part);
     }
 
+    for t in &mut tiles {
+        t.parts.sort_by_key(|p| p.tpsot);
+    }
+
+    Ok(J2kCodestreamIndex { header, tiles })
+}
+
+fn decode_j2k_u32_inner(
+    payload: &[u8],
+    sample_bounds: Option<(usize, usize)>,
+) -> Result<DecodedJ2k, DecodeError> {
+    let mut index = build_j2k_codestream_index(payload, sample_bounds)?;
+    let width = index.header.width;
+    let height = index.header.height;
+    let xosiz = index.header.xosiz;
+    let yosiz = index.header.yosiz;
+    let bit_depth = index.header.bit_depth;
+    let total_samples = width * height;
     let mut out = vec![0u32; total_samples];
-    let dc_shift = 1i64 << (bit_depth - 1);
-    let max_sample = if bit_depth == 32 {
-        i64::from(u32::MAX)
-    } else {
-        i64::try_from((1u64 << bit_depth) - 1).unwrap_or(i64::MAX)
-    };
 
-    for ty in 0..num_tiles_y {
-        for tx in 0..num_tiles_x {
-            let tidx = ty * num_tiles_x + tx;
-            let t_x0 = (xtosiz + tx * xtsiz).max(xosiz);
-            let t_x1 = (xtosiz + (tx + 1) * xtsiz).min(xsiz);
-            let t_y0 = (ytosiz + ty * ytsiz).max(yosiz);
-            let t_y1 = (ytosiz + (ty + 1) * ytsiz).min(ysiz);
-            if t_x1 <= t_x0 || t_y1 <= t_y0 {
-                continue;
+    for tile in &mut index.tiles {
+        let tile_rect = tile.tile_rect;
+        if tile_rect.is_empty() || tile.parts.is_empty() {
+            continue;
+        }
+        let stream: Cow<'_, [u8]> = if tile.parts.len() == 1 {
+            let p = &tile.parts[0];
+            Cow::Borrowed(&payload[p.data_start..p.data_end])
+        } else {
+            let mut combined = Vec::new();
+            for p in &tile.parts {
+                combined.extend_from_slice(&payload[p.data_start..p.data_end]);
             }
-            let tile_rect = Rect {
-                x0: t_x0,
-                x1: t_x1,
-                y0: t_y0,
-                y1: t_y1,
-            };
+            Cow::Owned(combined)
+        };
 
-            let parts = std::mem::take(&mut tiles[tidx].parts);
-            let t_cod = tiles[tidx].cod.as_ref().unwrap_or(&cod);
-            let t_qcd = tiles[tidx].qcd.as_ref().unwrap_or(&qcd);
-            if parts.is_empty() {
-                continue;
-            }
-            let stream: Cow<'_, [u8]> = if parts.len() == 1 {
-                Cow::Borrowed(parts[0].1)
-            } else {
-                let mut parts_sorted = parts;
-                parts_sorted.sort_by_key(|p| p.0);
-                let mut combined = Vec::new();
-                for &(_, s) in parts_sorted.iter() {
-                    combined.extend_from_slice(s);
-                }
-                Cow::Owned(combined)
-            };
+        let subbands = build_subbands(tile_rect, tile.cod.nl);
+        let pkt_cbs = decode_tile_packets(
+            &stream,
+            tile_rect,
+            tile.cod.nl,
+            tile.cod.num_layers,
+            tile.cod.prog,
+            tile.cod.csty,
+            tile.cod.cbstyle,
+            tile.cod.xcb,
+            tile.cod.ycb,
+            &tile.cod.prec_sizes,
+            &subbands,
+        )?;
 
-            let subbands = build_subbands(tile_rect, t_cod.nl);
-            let pkt_cbs = decode_tile_packets(
-                &stream,
-                tile_rect,
-                t_cod.nl,
-                t_cod.num_layers,
-                t_cod.prog,
-                t_cod.csty,
-                t_cod.cbstyle,
-                t_cod.xcb,
-                t_cod.ycb,
-                &t_cod.prec_sizes,
+        let sb_needs: Vec<Rect> = subbands.iter().map(|s| s.bounds).collect();
+        let dc_shift = 1i64 << (bit_depth - 1);
+        let max_sample = if bit_depth == 32 {
+            i64::from(u32::MAX)
+        } else {
+            i64::try_from((1u64 << bit_depth) - 1).unwrap_or(i64::MAX)
+        };
+
+        let recon: Vec<u32> = if tile.cod.wavelet == 1 {
+            let sb_data = decode_subbands_roi(
                 &subbands,
+                &sb_needs,
+                None,
+                &pkt_cbs,
+                &tile.cod,
+                &tile.qcd,
+                |_, _, _| 1.0,
+                |raw_mag, bp_last, sign, _| {
+                    let mid = if bp_last > 0 {
+                        1u64 << (bp_last - 1)
+                    } else {
+                        0
+                    };
+                    let mag = i64::try_from(raw_mag + mid).unwrap_or(i64::MAX);
+                    if sign {
+                        -mag
+                    } else {
+                        mag
+                    }
+                },
             )?;
-
-            if t_cod.wavelet == 1 {
-                // 5/3 reversible in i64
-                let sb_data = decode_subbands(
-                    &subbands,
-                    &pkt_cbs,
-                    t_cod,
-                    t_qcd,
-                    |_, _, _| 1.0,
-                    |raw_mag, bp_last, sign, _| {
-                        let mid = if bp_last > 0 {
-                            1u64 << (bp_last - 1)
-                        } else {
-                            0
-                        };
-                        let mag = i64::try_from(raw_mag + mid).unwrap_or(i64::MAX);
-                        if sign {
-                            -mag
-                        } else {
-                            mag
-                        }
-                    },
-                )?;
-
-                let recon = dwt_53_inverse_2d(&sb_data, tile_rect, t_cod.nl);
-                let tw = tile_rect.width();
-                let th = tile_rect.height();
-                for y in 0..th {
-                    let dst_y = t_y0 - yosiz + y;
-                    let dst_x0 = t_x0 - xosiz;
-                    let dst_row = dst_y * width + dst_x0;
-                    let src_row = y * tw;
-                    for x in 0..tw {
-                        let clamped = (recon[src_row + x] + dc_shift).clamp(0, max_sample);
-                        let v = u32::try_from(clamped).unwrap_or(u32::MAX);
-                        out[dst_row + x] = v;
+            dwt_53_inverse_2d(&sb_data, tile_rect, tile.cod.nl)
+                .into_iter()
+                .map(|v| u32::try_from((v + dc_shift).clamp(0, max_sample)).unwrap_or(u32::MAX))
+                .collect()
+        } else {
+            let sb_data = decode_subbands_roi(
+                &subbands,
+                &sb_needs,
+                None,
+                &pkt_cbs,
+                &tile.cod,
+                &tile.qcd,
+                |eps, mu, sb| {
+                    let r_b = bit_depth as i32 + sb.orientation.gain() as i32;
+                    2.0_f64.powi(r_b - eps as i32) * (1.0 + (mu as f64) / 2048.0)
+                },
+                |raw_mag, bp_last, sign, delta_b| {
+                    let mid_offset = 0.5 * ((1u64 << bp_last) as f64);
+                    let val = ((raw_mag as f64) + mid_offset) * delta_b;
+                    if sign {
+                        -val
+                    } else {
+                        val
                     }
-                }
-            } else {
-                // 9/7 irreversible in f64
-                let sb_data = decode_subbands(
-                    &subbands,
-                    &pkt_cbs,
-                    t_cod,
-                    t_qcd,
-                    |eps, mu, sb| {
-                        let r_b = bit_depth as i32 + sb.orientation.gain() as i32;
-                        2.0_f64.powi(r_b - eps as i32) * (1.0 + (mu as f64) / 2048.0)
-                    },
-                    |raw_mag, bp_last, sign, delta_b| {
-                        let mid_offset = 0.5 * ((1u64 << bp_last) as f64);
-                        let val = ((raw_mag as f64) + mid_offset) * delta_b;
-                        if sign {
-                            -val
-                        } else {
-                            val
-                        }
-                    },
-                )?;
+                },
+            )?;
+            dwt_97_inverse_2d(&sb_data, tile_rect, tile.cod.nl)
+                .into_iter()
+                .map(|v| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "lossy 9-7 float reconstruction is clamped to 0..=max_sample"
+                    )]
+                    let rounded = v.round() as i64;
+                    u32::try_from((rounded + dc_shift).clamp(0, max_sample)).unwrap_or(u32::MAX)
+                })
+                .collect()
+        };
 
-                let recon = dwt_97_inverse_2d(&sb_data, tile_rect, t_cod.nl);
-                let tw = tile_rect.width();
-                let th = tile_rect.height();
-                for y in 0..th {
-                    let dst_y = t_y0 - yosiz + y;
-                    let dst_x0 = t_x0 - xosiz;
-                    let dst_row = dst_y * width + dst_x0;
-                    let src_row = y * tw;
-                    for x in 0..tw {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "lossy 9-7 float reconstruction is clamped to 0..=max_sample"
-                        )]
-                        let rounded = recon[src_row + x].round() as i64;
-                        let v = u32::try_from((rounded + dc_shift).clamp(0, max_sample))
-                            .unwrap_or(u32::MAX);
-                        out[dst_row + x] = v;
-                    }
-                }
-            }
+        let tw = tile_rect.width();
+        let th = tile_rect.height();
+        for y in 0..th {
+            let dst_y = tile_rect.y0 - yosiz + y;
+            let dst_x0 = tile_rect.x0 - xosiz;
+            let dst_row = dst_y * width + dst_x0;
+            let src_row = y * tw;
+            out[dst_row..dst_row + tw].copy_from_slice(&recon[src_row..src_row + tw]);
         }
     }
 

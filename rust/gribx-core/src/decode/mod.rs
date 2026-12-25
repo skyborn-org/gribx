@@ -10,6 +10,7 @@ pub mod jump;
 pub mod jump_info;
 pub mod legacy_packing;
 pub mod scanning;
+pub mod second_order;
 pub mod spectral;
 
 pub use compact::{
@@ -29,6 +30,7 @@ pub(crate) use jump_info::{
     build_ccsds_jump_info_from_capture, build_complex_jump_info_from_capture,
 };
 pub use jump_info::{index_jump_info_entries, jump_decode_from_source, JumpInfo, JumpInfoKind};
+pub use second_order::SecondOrderGroupIndex;
 
 use rayon::prelude::*;
 

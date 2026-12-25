@@ -62,6 +62,142 @@ impl Rect {
     pub const fn is_empty(self) -> bool {
         self.x1 <= self.x0 || self.y1 <= self.y0
     }
+
+    #[inline]
+    pub fn intersect(self, other: Self) -> Self {
+        let x0 = self.x0.max(other.x0);
+        let x1 = self.x1.min(other.x1);
+        let y0 = self.y0.max(other.y0);
+        let y1 = self.y1.min(other.y1);
+        if x1 <= x0 || y1 <= y0 {
+            Self {
+                x0: 0,
+                x1: 0,
+                y0: 0,
+                y1: 0,
+            }
+        } else {
+            Self { x0, x1, y0, y1 }
+        }
+    }
+
+    #[inline]
+    pub fn expand_clamped(self, halo: usize, bounds: Self) -> Self {
+        if self.is_empty() || bounds.is_empty() {
+            return Self {
+                x0: 0,
+                x1: 0,
+                y0: 0,
+                y1: 0,
+            };
+        }
+        Self {
+            x0: self.x0.saturating_sub(halo).max(bounds.x0),
+            x1: self.x1.saturating_add(halo).min(bounds.x1),
+            y0: self.y0.saturating_sub(halo).max(bounds.y0),
+            y1: self.y1.saturating_add(halo).min(bounds.y1),
+        }
+    }
+}
+
+/// Per-resolution ROI window and subband bounds for partial inverse DWT.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DwtRoiLevel {
+    pub win: Rect,
+    pub need: Rect,
+    pub prev_need: Rect,
+    pub hl_need: Rect,
+    pub lh_need: Rect,
+    pub hh_need: Rect,
+}
+
+/// Multi-level inverse DWT ROI plan mapping a target tile rectangle to exact subband windows.
+#[derive(Clone, Debug)]
+pub struct DwtRoiPlan {
+    pub ll_need: Rect,
+    /// Ordered from resolution `1` (`levels[0]`) up to `nl` (`levels[nl - 1]`).
+    pub levels: Vec<DwtRoiLevel>,
+}
+
+impl DwtRoiPlan {
+    /// Compute exact per-level subband windows required to reconstruct `req` inside `tile`
+    /// bit-for-bit identically to full-tile DWT (`wavelet == 1` uses 5/3 halo `2`; `0` uses 9/7 halo `4`).
+    pub fn build(tile: Rect, nl: u8, req: Rect, wavelet: u8) -> Self {
+        let clamped = req.intersect(tile);
+        if nl == 0 || clamped.is_empty() {
+            return Self {
+                ll_need: clamped,
+                levels: Vec::new(),
+            };
+        }
+        let halo = if wavelet == 1 { 2usize } else { 4usize };
+        let mut levels = vec![DwtRoiLevel::default(); nl as usize];
+        let mut cur_need = clamped;
+        for res in (1..=nl).rev() {
+            let rb = resolution_bounds(tile, nl, res);
+            let win = cur_need.expand_clamped(halo, rb);
+            let prev_need = Rect {
+                x0: ceil_div2(win.x0),
+                x1: ceil_div2(win.x1),
+                y0: ceil_div2(win.y0),
+                y1: ceil_div2(win.y1),
+            };
+            let hl_need = Rect {
+                x0: floor_div2(win.x0),
+                x1: floor_div2(win.x1),
+                y0: prev_need.y0,
+                y1: prev_need.y1,
+            };
+            let lh_need = Rect {
+                x0: prev_need.x0,
+                x1: prev_need.x1,
+                y0: floor_div2(win.y0),
+                y1: floor_div2(win.y1),
+            };
+            let hh_need = Rect {
+                x0: hl_need.x0,
+                x1: hl_need.x1,
+                y0: lh_need.y0,
+                y1: lh_need.y1,
+            };
+            levels[res as usize - 1] = DwtRoiLevel {
+                win,
+                need: cur_need,
+                prev_need,
+                hl_need,
+                lh_need,
+                hh_need,
+            };
+            cur_need = prev_need;
+        }
+        Self {
+            ll_need: cur_need,
+            levels,
+        }
+    }
+
+    /// Return the exact subband rect needed for each subband in `build_subbands(tile, nl)` order.
+    pub fn subband_needs(&self) -> Vec<Rect> {
+        let mut out = Vec::with_capacity(1 + 3 * self.levels.len());
+        out.push(self.ll_need);
+        for lev in &self.levels {
+            out.push(lev.hl_need);
+            out.push(lev.lh_need);
+            out.push(lev.hh_need);
+        }
+        out
+    }
+}
+
+impl Default for Rect {
+    fn default() -> Self {
+        Self {
+            x0: 0,
+            x1: 0,
+            y0: 0,
+            y1: 0,
+        }
+    }
 }
 
 /// Metadata for a single subband in a tile-component.
@@ -679,6 +815,90 @@ pub fn dwt_97_inverse_2d(subbands_data: &[Vec<f64>], tile: Rect, nl: u8) -> Vec<
     }
 
     cur
+}
+
+fn dwt_inverse_2d_roi_impl<T: Copy + Default, F: Fn(&[T], &[T], usize, &mut [T])>(
+    subbands_data: &[Vec<T>],
+    plan: &DwtRoiPlan,
+    inv_1d: F,
+) -> Vec<T> {
+    if plan.ll_need.is_empty() && plan.levels.is_empty() {
+        return Vec::new();
+    }
+    let mut cur = subbands_data[0].clone();
+    for (idx, lev) in plan.levels.iter().enumerate() {
+        let res = idx + 1;
+        let base = 1 + 3 * (res - 1);
+        let hl = &subbands_data[base];
+        let lh = &subbands_data[base + 1];
+        let hh = &subbands_data[base + 2];
+
+        let w = lev.win.width();
+        let win_h = lev.win.height();
+        let out_w = lev.need.width();
+        let out_h = lev.need.height();
+        if out_w == 0 || out_h == 0 || w == 0 || win_h == 0 {
+            cur = Vec::new();
+            continue;
+        }
+        let lw = lev.prev_need.width();
+        let ll_h = lev.prev_need.height();
+        let hw = lev.hl_need.width();
+        let lh_h = lev.lh_need.height();
+
+        let mut l_rows = vec![T::default(); w * ll_h];
+        let mut h_rows = vec![T::default(); w * lh_h];
+        for y in 0..ll_h {
+            inv_1d(
+                &cur[y * lw..(y + 1) * lw],
+                &hl[y * hw..(y + 1) * hw],
+                lev.win.x0,
+                &mut l_rows[y * w..(y + 1) * w],
+            );
+        }
+        for y in 0..lh_h {
+            inv_1d(
+                &lh[y * lw..(y + 1) * lw],
+                &hh[y * hw..(y + 1) * hw],
+                lev.win.x0,
+                &mut h_rows[y * w..(y + 1) * w],
+            );
+        }
+
+        let mut next = vec![T::default(); out_w * out_h];
+        let mut col_l = vec![T::default(); ll_h];
+        let mut col_h = vec![T::default(); lh_h];
+        let mut col_out = vec![T::default(); win_h];
+        let x_off = lev.need.x0 - lev.win.x0;
+        let y_off = lev.need.y0 - lev.win.y0;
+        for ox in 0..out_w {
+            let wx = x_off + ox;
+            for y in 0..ll_h {
+                col_l[y] = l_rows[y * w + wx];
+            }
+            for y in 0..lh_h {
+                col_h[y] = h_rows[y * w + wx];
+            }
+            inv_1d(&col_l, &col_h, lev.win.y0, &mut col_out);
+            for oy in 0..out_h {
+                next[oy * out_w + ox] = col_out[y_off + oy];
+            }
+        }
+        cur = next;
+    }
+    cur
+}
+
+/// 2D cropped inverse 5/3 reversible DWT reconstructing ONLY `plan.levels.last().need`
+/// (or `plan.ll_need` when `nl == 0`) bit-for-bit identically to [`dwt_53_inverse_2d`].
+pub fn dwt_53_inverse_2d_roi(subbands_data: &[Vec<i64>], plan: &DwtRoiPlan) -> Vec<i64> {
+    dwt_inverse_2d_roi_impl(subbands_data, plan, dwt_53_inverse_1d)
+}
+
+/// 2D cropped inverse 9/7 irreversible DWT reconstructing ONLY `plan.levels.last().need`
+/// (or `plan.ll_need` when `nl == 0`) bit-for-bit identically to [`dwt_97_inverse_2d`].
+pub fn dwt_97_inverse_2d_roi(subbands_data: &[Vec<f64>], plan: &DwtRoiPlan) -> Vec<f64> {
+    dwt_inverse_2d_roi_impl(subbands_data, plan, dwt_97_inverse_1d)
 }
 
 #[cfg(test)]

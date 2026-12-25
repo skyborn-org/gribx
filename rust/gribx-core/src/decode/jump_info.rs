@@ -6,7 +6,9 @@ use std::fmt::Write as _;
 
 use crate::decode::jump::decode_ccsds_aec_into;
 
-use crate::bitstream::{read_bits_unchecked, u16_be, u24_be, u32_be, u64_be, OutputSlice};
+use crate::bitstream::{
+    ibm_to_f64, read_bits_unchecked, signed2, u16_be, u24_be, u32_be, u64_be, OutputSlice,
+};
 use crate::decode::jump::{
     apply_segment_reversals, decode_complex_raw_sample, decode_complex_raw_sample_i128,
     decode_segs_with_bitmap, decode_submessage_sliced_payload_with_bitmap,
@@ -16,10 +18,15 @@ use crate::decode::jump::{
     ComplexSpdStepper, RangeSpec, SubmessageByteRange,
 };
 use crate::decode::scanning::{grib1_bitmap, grib2_bitmap, BitmapRef};
+use crate::decode::second_order::{
+    decode_second_order_from_source, grib1_second_order_header_bytes,
+    grib2_second_order_header_bytes, SecondOrderGroupIndex,
+};
 use crate::decode::DecodeOptions;
 use crate::error::DecodeError;
 use crate::grid::{parse_grib1_grid_with_centre, parse_grib2_grid, GridInfo};
 use crate::header::{SectionSpan, SubmessageRef};
+use crate::j2k::jump::jump_decode_j2k_from_source;
 use crate::range_source::{
     ByteRangeSource, CountingRangeSource, JumpStats, DEFAULT_SOURCE_MAX_CHUNK_BYTES,
     DEFAULT_SOURCE_MAX_GAP_BYTES,
@@ -865,7 +872,7 @@ impl JumpInfo {
                         return Ok(Vec::new());
                     }
                     let g_last = group_starts
-                        .partition_point(|&s| s <= coded_end - 1)
+                        .partition_point(|&s| s < coded_end)
                         .saturating_sub(1)
                         .min(*ngroups - 1);
                     let take = coded_end - group_starts[g_last];
@@ -1474,7 +1481,7 @@ impl JumpInfo {
                     &[][..]
                 } else {
                     let g_last = group_starts
-                        .partition_point(|&s| s <= coded_end - 1)
+                        .partition_point(|&s| s < coded_end)
                         .saturating_sub(1)
                         .min(*ngroups - 1);
                     let take_last = coded_end - group_starts[g_last];
@@ -1934,6 +1941,60 @@ fn jump_decode_grib1_from_source<S: ByteRangeSource + ?Sized>(
         });
     }
 
+    let data_flag = s4_hdr[3];
+    let sh = (data_flag & 0x80) != 0;
+    let complex = (data_flag & 0x40) != 0;
+    if !sh && complex && sec1.len() >= 28 {
+        let sec4_actual_len = (msg_offset + msg_bytes)
+            .saturating_sub(4)
+            .saturating_sub(cursor) as usize;
+        let prefix_take = sec4_actual_len.min(26);
+        let s4_prefix = counter.read_range(cursor, prefix_take)?;
+        if let Some(hdr_len) = grib1_second_order_header_bytes(&s4_prefix)? {
+            let hdr_take = hdr_len.min(sec4_actual_len);
+            let s4_hdr_full = if hdr_take <= s4_prefix.len() {
+                s4_prefix
+            } else {
+                counter.read_range(cursor, hdr_take)?
+            };
+            let dec_scale = signed2(&sec1[26..28]) as i32;
+            let bin_scale = signed2(&s4_hdr_full[4..6]) as i32;
+            let ref_val = ibm_to_f64(u32_be(&s4_hdr_full[6..10]));
+            let bmp_idx = match bmp.as_ref() {
+                Some(b) => Some(BitmapJumpIndex::from_bitmap(b, n_points)?),
+                None => None,
+            };
+            let n_vals = bmp_idx.as_ref().map_or(n_points, |bi| bi.total_valid());
+            let so_idx = SecondOrderGroupIndex::from_grib1(
+                &s4_hdr_full,
+                &grid,
+                bin_scale,
+                dec_scale,
+                ref_val,
+                bmp,
+                n_vals,
+            )?;
+            let (ranges_before, ranges_after, strategy) = decode_second_order_from_source(
+                counter,
+                cursor,
+                &so_idx,
+                bmp.as_ref(),
+                bmp_idx.as_ref(),
+                &grid,
+                opts,
+                ranges,
+                out,
+            )?;
+            return Ok(JumpStats {
+                bytes_read: counter.bytes_read(),
+                message_bytes: msg_bytes,
+                ranges_before,
+                ranges_after,
+                strategy,
+            });
+        }
+    }
+
     // Fallback: read entire GRIB1 message
     let full = counter.read_range(msg_offset, actual_total)?;
     let subs = crate::header::scan_bytes(&full);
@@ -2102,18 +2163,22 @@ fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
     let is_spectral = grid.grid_type.ends_with("sh") || grid.grid_type.contains("spectral");
     let drt = u16_be(&sec5_bytes[9..11]);
 
-    // Fetch compact Section 6 bitmap ONLY if needed & supported by fixed-width or JumpInfo!
+    // Fetch compact Section 6 bitmap ONLY if needed & supported by fixed-width, second-order, J2K, or JumpInfo!
     let can_jump_fixed =
         !is_spectral && inspect_fixed_width_packing(2, None, &sec5_bytes)?.is_some();
     let can_jump_info = !is_spectral && jump_info.is_some() && matches!(drt, 2 | 3 | 42);
+    let can_jump_second_order = !is_spectral && matches!(drt, 50001 | 50002);
+    let can_jump_j2k = !is_spectral && matches!(drt, 40 | 40000);
 
-    if can_jump_fixed || can_jump_info {
+    let mut cached_sec6_bytes: Option<Vec<u8>> = None;
+    if can_jump_fixed || can_jump_info || can_jump_second_order || can_jump_j2k {
         let sec6_bytes =
             fetch_grib2_sec6_bytes(counter, target_sec6_span, msg_offset, msg_len, sub_index)?;
         let bmp = match sec6_bytes.as_deref() {
             Some(s6) => grib2_bitmap(Some(s6), msg_offset as usize, msg_len as usize, sub_index)?,
             None => None,
         };
+        let has_bmp = sec6_bytes.is_some();
 
         if let Some(kind) = inspect_fixed_width_packing(2, None, &sec5_bytes)? {
             let planned = plan_fixed_width_byte_ranges_from_kind(
@@ -2147,7 +2212,6 @@ fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
                 ranges,
                 out,
             )?;
-            let has_bmp = sec6_bytes.is_some();
             let strategy = match (&kind, has_bmp) {
                 (crate::decode::jump::FixedWidthKind::Simple { bpv: 0, .. }, _) => "constant_fill",
                 (crate::decode::jump::FixedWidthKind::Simple { .. }, true) => "bitmap_simple_slice",
@@ -2162,6 +2226,106 @@ fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
                 ranges_after: planned.len(),
                 strategy,
             });
+        }
+
+        if can_jump_second_order {
+            let tpl = &sec5_bytes[11..];
+            let hdr_bytes = grib2_second_order_header_bytes(tpl, drt)?;
+            let sec7_hdr = if hdr_bytes == 0 {
+                Vec::new()
+            } else {
+                counter.read_range(sec7_off + 5, hdr_bytes)?
+            };
+            let bmp_idx = match bmp.as_ref() {
+                Some(b) => Some(BitmapJumpIndex::from_bitmap(b, n_points)?),
+                None => None,
+            };
+            let n_vals = bmp_idx.as_ref().map_or(n_points, |bi| bi.total_valid());
+            let so_idx = SecondOrderGroupIndex::from_grib2(tpl, drt, &sec7_hdr, n_vals)?;
+            let (ranges_before, ranges_after, strategy) = decode_second_order_from_source(
+                counter,
+                sec7_off,
+                &so_idx,
+                bmp.as_ref(),
+                bmp_idx.as_ref(),
+                &grid,
+                opts,
+                ranges,
+                out,
+            )?;
+            return Ok(JumpStats {
+                bytes_read: counter.bytes_read(),
+                message_bytes: msg_len,
+                ranges_before,
+                ranges_after,
+                strategy,
+            });
+        }
+
+        if can_jump_j2k {
+            let tpl = &sec5_bytes[11..];
+            if tpl.len() < 10 {
+                return Err(DecodeError::Truncated {
+                    offset: msg_offset as usize,
+                    msg: "GRIB2 Template 5.40 shorter than 10 bytes",
+                });
+            }
+            let bpv = tpl[8];
+            let ref_val = crate::bitstream::f32_be(&tpl[0..4]) as f64;
+            let bin_scale = crate::bitstream::signed2(&tpl[4..6]) as i32;
+            let dec_scale = crate::bitstream::signed2(&tpl[6..8]) as i32;
+            if bpv == 0 || sec7_len <= 5 {
+                let const_val = ref_val;
+                if let Some(ref b) = bmp {
+                    let bmp_idx = BitmapJumpIndex::from_bitmap(b, n_points)?;
+                    decode_segs_with_bitmap(
+                        &segs,
+                        b,
+                        &bmp_idx,
+                        opts.missing_value,
+                        out,
+                        |cr, coded_out| {
+                            let cnt: usize = cr.iter().map(|r| r.len).sum();
+                            fill_prefix(coded_out, cnt, const_val);
+                            Ok(())
+                        },
+                    )?;
+                } else {
+                    fill_prefix(out, total_req, const_val);
+                }
+                return Ok(JumpStats {
+                    bytes_read: counter.bytes_read(),
+                    message_bytes: msg_len,
+                    ranges_before: phys_ranges.len(),
+                    ranges_after: 0,
+                    strategy: "constant_fill",
+                });
+            }
+            if bpv <= 32 {
+                if let Some((ranges_after, strategy)) = jump_decode_j2k_from_source(
+                    counter,
+                    sec7_off + 5,
+                    sec7_len - 5,
+                    ref_val,
+                    crate::bitstream::codes_pow2(bin_scale),
+                    crate::bitstream::codes_pow10(-dec_scale as i64),
+                    bpv,
+                    bmp.as_ref(),
+                    &grid,
+                    opts,
+                    ranges,
+                    out,
+                )? {
+                    return Ok(JumpStats {
+                        bytes_read: counter.bytes_read(),
+                        message_bytes: msg_len,
+                        ranges_before: phys_ranges.len(),
+                        ranges_after,
+                        strategy,
+                    });
+                }
+            }
+            cached_sec6_bytes = sec6_bytes.clone();
         }
 
         if let Some(ji) = jump_info {
@@ -2187,7 +2351,6 @@ fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
                 .zip(fetched.iter().map(Vec::as_slice))
                 .collect();
             ji.decode_sliced(bmp.as_ref(), &grid, opts, &slices, ranges, out)?;
-            let has_bmp = sec6_bytes.is_some();
             let strategy = match (&ji.kind, has_bmp) {
                 (JumpInfoKind::Ccsds { .. }, true) => "bitmap_ccsds_rsi_jump",
                 (JumpInfoKind::Ccsds { .. }, false) => "ccsds_rsi_jump",
@@ -2204,11 +2367,16 @@ fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
                 strategy,
             });
         }
+        if cached_sec6_bytes.is_none() {
+            cached_sec6_bytes = sec6_bytes.clone();
+        }
     }
 
     // Fallback: fetch compactly if single submessage or full message for decode_submessage
-    let sec6_bytes =
-        fetch_grib2_sec6_bytes(counter, target_sec6_span, msg_offset, msg_len, sub_index)?;
+    let sec6_bytes = match cached_sec6_bytes {
+        Some(b) => Some(b),
+        None => fetch_grib2_sec6_bytes(counter, target_sec6_span, msg_offset, msg_len, sub_index)?,
+    };
     let sec7_bytes = counter.read_range(sec7_off, sec7_len)?;
 
     let mut assembled = Vec::with_capacity(
