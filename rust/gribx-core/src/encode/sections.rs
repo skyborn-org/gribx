@@ -1544,14 +1544,19 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
             grid_point_position,
             scanning_mode,
             uv_relative_to_grid,
-        } => crate::healpix::build_grib2_healpix_section3(&crate::healpix::HealpixParams {
-            nside: *nside,
-            lon_first_deg: *lon_first,
-            grid_point_position: *grid_point_position,
-            ordering_convention: *ordering_convention,
-            scanning_mode: *scanning_mode,
-            uv_relative_to_grid: *uv_relative_to_grid,
-        }),
+        } => {
+            let mut s3 =
+                crate::healpix::build_grib2_healpix_section3(&crate::healpix::HealpixParams {
+                    nside: *nside,
+                    lon_first_deg: *lon_first,
+                    grid_point_position: *grid_point_position,
+                    ordering_convention: *ordering_convention,
+                    scanning_mode: *scanning_mode,
+                    uv_relative_to_grid: *uv_relative_to_grid,
+                })?;
+            write_earth_shape(&mut s3, spec)?;
+            Ok(s3)
+        }
         GridSpec::Projection(proj) => build_projection_section3(proj.as_ref()),
     }
 }
@@ -2253,5 +2258,33 @@ mod tests {
         };
         let sec3_ts = build_section3(&ts_spec).unwrap();
         assert_eq!(parse_grib2_grid(&sec3_ts, 0).grid_type, "time_section");
+    }
+
+    #[test]
+    fn healpix_section3_encodes_custom_earth_shape() {
+        let spec = Grib2EncodeSpec {
+            shape_of_the_earth: 1,
+            earth_radius_metres: Some(6_371_000.0),
+            grid: GridSpec::Healpix {
+                nside: 2,
+                ordering_convention: 0,
+                lon_first: 45.0,
+                grid_point_position: 4,
+                scanning_mode: 0,
+                uv_relative_to_grid: false,
+            },
+            ..Default::default()
+        };
+        let sec3 = build_section3(&spec).unwrap();
+        assert_eq!(sec3[14], 1);
+        assert_eq!(sec3[15], 0);
+        assert_eq!(
+            u32::from_be_bytes([sec3[16], sec3[17], sec3[18], sec3[19]]),
+            6_371_000
+        );
+        let parsed = parse_grib2_grid(&sec3, 0);
+        assert_eq!(parsed.grid_type, "healpix");
+        assert!(!parsed.earth_is_oblate);
+        assert_eq!(parsed.earth_radius_metres, Some(6_371_000.0));
     }
 }

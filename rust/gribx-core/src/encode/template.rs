@@ -6,7 +6,7 @@
 use gribx_registry::loader::type_of_level_to_grib2_surface;
 use gribx_registry::time::{add_seconds_to_datetime, grib2_unit_to_seconds};
 
-use crate::bitstream::{signed1_opt, signed2, signed4, u16_be, u32_be, u64_be};
+use crate::bitstream::{signed1_opt, signed2, signed4, signed4_opt, u16_be, u32_be, u64_be};
 use crate::encode::common::values_are_constant;
 use crate::encode::packing::{
     encode_signed1, encode_signed4, estimate_sections_5_6_7_len, InputValues, PackingSpec,
@@ -401,20 +401,19 @@ pub fn inspect_template_hints(
     } else {
         0
     };
-    let type_of_first_fixed_surface = crate::pdt_ext::compute_grib2_pdt_layout(tpl.sec4)
-        .ok()
-        .and_then(|layout| layout.surf_pos.and_then(|p| tpl.sec4.get(p).copied()));
-    let step_type = match pdt {
-        0 | 1 => Some("instant"),
-        8 | 11 => {
-            let stat_pos = if pdt == 8 { 34 } else { 37 };
-            if tpl.sec4.len() >= stat_pos + 13 {
-                stat_proc_to_step_type(tpl.sec4[stat_pos + 12])
-            } else {
-                None
-            }
+    let layout_opt = crate::pdt_ext::compute_grib2_pdt_layout(tpl.sec4).ok();
+    let type_of_first_fixed_surface =
+        layout_opt.and_then(|layout| layout.surf_pos.and_then(|p| tpl.sec4.get(p).copied()));
+    let step_type = if let Some(stat_pos) = layout_opt.and_then(|l| l.stat_pos) {
+        if tpl.sec4.len() >= stat_pos + 13 {
+            stat_proc_to_step_type(tpl.sec4[stat_pos + 12])
+        } else {
+            None
         }
-        _ => None,
+    } else if matches!(pdt, 0 | 1) {
+        Some("instant")
+    } else {
+        None
     };
 
     Ok(TemplateHints {
@@ -622,14 +621,13 @@ fn resolve_template_packing(
             }
             let tpl_bpv = s5[19];
             let tpl_dec = signed2(&s5[17..19]) as i16;
-            let lap_scaled = signed4(&s5[20..24]);
-            let lap_f64 = (lap_scaled as f64) / 1_000_000.0;
+            let laplacian_bits = opt_laplacian_bits(&s5[20..24]);
             let sub_k = u16_be(&s5[26..28]);
             Ok(PackingSpec::SpectralComplex {
                 bits_per_value: resolve_bpv(tpl_bpv),
                 decimal_scale_factor: dec_override.unwrap_or(tpl_dec),
                 sub_trunc: Some(sub_k),
-                laplacian_bits: Some(lap_f64.to_bits()),
+                laplacian_bits,
             })
         }
         53 => {
@@ -642,8 +640,7 @@ fn resolve_template_packing(
             let tpl_dec = signed2(&s5[17..19]) as i16;
             let sub_trunc_type = s5[20];
             let packing_mode_for_axes = s5[21];
-            let lap_scaled = signed4(&s5[22..26]);
-            let lap_f64 = (lap_scaled as f64) / 1_000_000.0;
+            let laplacian_bits = opt_laplacian_bits(&s5[22..26]);
             let sub_i = u16_be(&s5[26..28]);
             let sub_j = u16_be(&s5[28..30]);
             let unpacked_precision = s5[34];
@@ -655,7 +652,7 @@ fn resolve_template_packing(
                 sub_trunc_type,
                 packing_mode_for_axes,
                 unpacked_precision,
-                laplacian_bits: Some(lap_f64.to_bits()),
+                laplacian_bits,
             })
         }
         61 => {
@@ -745,6 +742,18 @@ fn resolve_template_packing(
             ),
         }),
     }
+}
+
+#[inline]
+fn opt_laplacian_bits(bytes: &[u8]) -> Option<u64> {
+    signed4_opt(bytes).map(|v| ((v as f64) / 1_000_000.0).to_bits())
+}
+
+pub(crate) fn parse_data_time_hms_i64(dt: i64) -> Result<(u8, u8, u8), EncodeError> {
+    let dt_u32 = u32::try_from(dt).map_err(|_| EncodeError::InvalidParameter {
+        msg: format!("invalid dataTime {dt} (expected HHMM or HHMMSS)"),
+    })?;
+    parse_data_time_hms(dt_u32)
 }
 
 fn parse_data_time_hms(dt: u32) -> Result<(u8, u8, u8), EncodeError> {
@@ -1423,6 +1432,13 @@ fn patch_section4(
         }
     }
 
+    let layout = if has_ens_override {
+        crate::pdt_ext::compute_grib2_pdt_layout(s4)
+            .map_err(|msg| EncodeError::InvalidTemplate { msg })?
+    } else {
+        layout
+    };
+
     let step_changed = overrides.step_units.is_some()
         || overrides.start_step.is_some()
         || overrides.end_step.is_some()
@@ -1551,16 +1567,129 @@ fn patch_section4(
     let eff_min = s1[17] as i64;
     let eff_sec = s1[18] as i64;
 
-    match pdt {
-        0 | 1 => {
-            if let Some(stat_proc) = requested_stat_proc {
-                let stat_pos = if pdt == 0 { 34 } else { 37 };
-                if s4.len() < stat_pos {
-                    return Err(EncodeError::InvalidTemplate {
-                        msg: format!("template Section 4.{pdt} shorter than {stat_pos} bytes"),
-                    });
+    if matches!(pdt, 0 | 1) {
+        if let Some(stat_proc) = requested_stat_proc {
+            let stat_pos = if pdt == 0 { 34 } else { 37 };
+            if s4.len() < stat_pos {
+                return Err(EncodeError::InvalidTemplate {
+                    msg: format!("template Section 4.{pdt} shorter than {stat_pos} bytes"),
+                });
+            }
+            let eff_end = overrides.end_step.unwrap_or(eff_start);
+            let range_len = i64::from(eff_end)
+                .checked_sub(i64::from(eff_start))
+                .and_then(|d| u32::try_from(d).ok())
+                .ok_or_else(|| EncodeError::InvalidParameter {
+                    msg: format!(
+                        "statistical time range endStep ({eff_end}) < startStep ({eff_start})"
+                    ),
+                })?;
+            let eu = grib2_unit_to_seconds(eff_unit as i64).unwrap_or(3600);
+            let end_offset_sec = i128::from(eff_end) * i128::from(eu);
+            s4.splice(stat_pos..stat_pos, [0u8; 24]);
+            let new_pdt: u16 = if pdt == 0 { 8 } else { 11 };
+            s4[7..9].copy_from_slice(&new_pdt.to_be_bytes());
+            let new_len = (s4.len() as u32).to_be_bytes();
+            s4[0..4].copy_from_slice(&new_len);
+            write_statistical_block(
+                &mut s4[stat_pos..stat_pos + 24],
+                eff_year,
+                eff_month,
+                eff_day,
+                eff_hour,
+                eff_min,
+                eff_sec,
+                end_offset_sec,
+                eff_unit,
+                range_len,
+                stat_proc,
+                2,
+            )?;
+        }
+    } else if let Some(stat_pos) = layout.stat_pos {
+        if s4.len() < stat_pos + 24 {
+            return Err(EncodeError::InvalidTemplate {
+                msg: format!(
+                    "template Section 4.{pdt} shorter than {} bytes",
+                    stat_pos + 24
+                ),
+            });
+        }
+        let n_tr = s4[stat_pos + 7] as usize;
+        if n_tr == 0 {
+            return Err(EncodeError::InvalidTemplate {
+                msg: format!("template Section 4.{pdt} has numberOfTimeRanges=0"),
+            });
+        }
+        let stat_len = 12usize + 12usize * n_tr;
+        if s4.len() < stat_pos + stat_len {
+            return Err(EncodeError::InvalidTemplate {
+                msg: format!(
+                    "template Section 4.{pdt} shorter than {} bytes for {n_tr} time ranges",
+                    stat_pos + stat_len
+                ),
+            });
+        }
+        if is_instant_req {
+            if matches!(pdt, 8 | 11) {
+                s4.drain(stat_pos..stat_pos + stat_len);
+                let new_pdt: u16 = if pdt == 8 { 0 } else { 1 };
+                s4[7..9].copy_from_slice(&new_pdt.to_be_bytes());
+                let new_len = (s4.len() as u32).to_be_bytes();
+                s4[0..4].copy_from_slice(&new_len);
+            } else {
+                return Err(EncodeError::InvalidParameter {
+                    msg: format!(
+                        "stepType promotion/demotion is only supported for PDT 4.0/4.1 <-> 4.8/4.11, got PDT 4.{pdt}"
+                    ),
+                });
+            }
+        } else if n_tr > 1 && overrides.end_step.is_none() && requested_stat_proc.is_none() {
+            // Preserve multi-range descriptors when only startStep/dataDate/dataTime changed,
+            // updating endOfOverallTimeInterval from the active time range.
+            let mut chosen = 0usize;
+            for i in 0..n_tr {
+                if s4[stat_pos + 12 + i * 12 + 1] == 2 {
+                    chosen = i;
+                    break;
                 }
-                let eff_end = overrides.end_step.unwrap_or(eff_start);
+            }
+            let tr_off = stat_pos + 12 + chosen * 12;
+            let tr_unit = s4[tr_off + 2];
+            let tr_len = u32_be(&s4[tr_off + 3..tr_off + 7]);
+            let start_u_sec = grib2_unit_to_seconds(eff_unit as i64).unwrap_or(3600);
+            let tr_offset_sec = if tr_len == 0xffff_ffff {
+                0
+            } else {
+                grib2_unit_to_seconds(tr_unit as i64)
+                    .map_or(0, |tu| i128::from(tr_len) * i128::from(tu))
+            };
+            let end_offset_sec = i128::from(eff_start) * i128::from(start_u_sec) + tr_offset_sec;
+            let (ey_i64, emonth, eday, ehour, eminute, esecond) = add_seconds_to_datetime(
+                eff_year,
+                eff_month,
+                eff_day,
+                eff_hour,
+                eff_min,
+                eff_sec,
+                end_offset_sec,
+            );
+            let eyear = u16::try_from(ey_i64).map_err(|_| EncodeError::InvalidParameter {
+                msg: format!("endOfOverallTimeInterval year {ey_i64} out of u16 range"),
+            })?;
+            s4[stat_pos..stat_pos + 2].copy_from_slice(&eyear.to_be_bytes());
+            s4[stat_pos + 2] = emonth;
+            s4[stat_pos + 3] = eday;
+            s4[stat_pos + 4] = ehour;
+            s4[stat_pos + 5] = eminute;
+            s4[stat_pos + 6] = esecond;
+        } else {
+            let stat_proc = requested_stat_proc.unwrap_or(s4[stat_pos + 12]);
+            let time_inc_type = s4[stat_pos + 13];
+            let old_stat_unit = s4[stat_pos + 14];
+            let old_range_len = u32_be(&s4[stat_pos + 15..stat_pos + 19]);
+
+            let (stat_unit, range_len, end_offset_sec) = if let Some(eff_end) = overrides.end_step {
                 let range_len = i64::from(eff_end)
                     .checked_sub(i64::from(eff_start))
                     .and_then(|d| u32::try_from(d).ok())
@@ -1570,137 +1699,62 @@ fn patch_section4(
                         ),
                     })?;
                 let eu = grib2_unit_to_seconds(eff_unit as i64).unwrap_or(3600);
-                let end_offset_sec = i128::from(eff_end) * i128::from(eu);
-                s4.splice(stat_pos..stat_pos, [0u8; 24]);
-                let new_pdt: u16 = if pdt == 0 { 8 } else { 11 };
-                s4[7..9].copy_from_slice(&new_pdt.to_be_bytes());
-                let new_len = (s4.len() as u32).to_be_bytes();
-                s4[0..4].copy_from_slice(&new_len);
-                write_statistical_block(
-                    &mut s4[stat_pos..stat_pos + 24],
-                    eff_year,
-                    eff_month,
-                    eff_day,
-                    eff_hour,
-                    eff_min,
-                    eff_sec,
-                    end_offset_sec,
-                    eff_unit,
-                    range_len,
-                    stat_proc,
-                    2,
-                )?;
-            }
-        }
-        8 | 11 => {
-            let stat_pos = if pdt == 8 { 34 } else { 37 };
-            if s4.len() < stat_pos + 24 {
-                return Err(EncodeError::InvalidTemplate {
-                    msg: format!(
-                        "template Section 4.{pdt} shorter than {} bytes",
-                        stat_pos + 24
-                    ),
-                });
-            }
-            let n_tr = s4[stat_pos + 7] as usize;
-            if n_tr == 0 {
-                return Err(EncodeError::InvalidTemplate {
-                    msg: format!("template Section 4.{pdt} has numberOfTimeRanges=0"),
-                });
-            }
-            let stat_len = 12usize + 12usize * n_tr;
-            if s4.len() < stat_pos + stat_len {
-                return Err(EncodeError::InvalidTemplate {
-                    msg: format!(
-                        "template Section 4.{pdt} shorter than {} bytes for {n_tr} time ranges",
-                        stat_pos + stat_len
-                    ),
-                });
-            }
-            if is_instant_req {
-                s4.drain(stat_pos..stat_pos + stat_len);
-                let new_pdt: u16 = if pdt == 8 { 0 } else { 1 };
-                s4[7..9].copy_from_slice(&new_pdt.to_be_bytes());
-                let new_len = (s4.len() as u32).to_be_bytes();
-                s4[0..4].copy_from_slice(&new_len);
+                (eff_unit, range_len, i128::from(eff_end) * i128::from(eu))
             } else {
-                let stat_proc = requested_stat_proc.unwrap_or(s4[stat_pos + 12]);
-                let time_inc_type = s4[stat_pos + 13];
-                let old_stat_unit = s4[stat_pos + 14];
-                let old_range_len = u32_be(&s4[stat_pos + 15..stat_pos + 19]);
-
-                let (stat_unit, range_len, end_offset_sec) = if let Some(eff_end) =
-                    overrides.end_step
-                {
-                    let range_len = i64::from(eff_end)
-                            .checked_sub(i64::from(eff_start))
-                            .and_then(|d| u32::try_from(d).ok())
-                            .ok_or_else(|| EncodeError::InvalidParameter {
-                                msg: format!(
-                                    "statistical time range endStep ({eff_end}) < startStep ({eff_start})"
-                                ),
-                            })?;
-                    let eu = grib2_unit_to_seconds(eff_unit as i64).unwrap_or(3600);
-                    (eff_unit, range_len, i128::from(eff_end) * i128::from(eu))
-                } else {
-                    let (su, rl) = if old_stat_unit == eff_unit {
-                        (eff_unit, old_range_len)
-                    } else if old_range_len == 0 {
-                        (eff_unit, 0)
-                    } else if let (Some(os), Some(es)) = (
-                        grib2_unit_to_seconds(old_stat_unit as i64),
-                        grib2_unit_to_seconds(eff_unit as i64),
-                    ) {
-                        let num = i128::from(old_range_len) * i128::from(os);
-                        let den = i128::from(es);
-                        if es > 0 && num % den == 0 {
-                            match u32::try_from(num / den) {
-                                Ok(conv) => (eff_unit, conv),
-                                Err(_) => (old_stat_unit, old_range_len),
-                            }
-                        } else {
-                            (old_stat_unit, old_range_len)
+                let (su, rl) = if old_stat_unit == eff_unit {
+                    (eff_unit, old_range_len)
+                } else if old_range_len == 0 {
+                    (eff_unit, 0)
+                } else if let (Some(os), Some(es)) = (
+                    grib2_unit_to_seconds(old_stat_unit as i64),
+                    grib2_unit_to_seconds(eff_unit as i64),
+                ) {
+                    let num = i128::from(old_range_len) * i128::from(os);
+                    let den = i128::from(es);
+                    if es > 0 && num % den == 0 {
+                        match u32::try_from(num / den) {
+                            Ok(conv) => (eff_unit, conv),
+                            Err(_) => (old_stat_unit, old_range_len),
                         }
                     } else {
                         (old_stat_unit, old_range_len)
-                    };
-                    let start_u_sec = grib2_unit_to_seconds(eff_unit as i64).unwrap_or(3600);
-                    let stat_u_sec = grib2_unit_to_seconds(su as i64).unwrap_or(3600);
-                    let offset = i128::from(eff_start) * i128::from(start_u_sec)
-                        + i128::from(rl) * i128::from(stat_u_sec);
-                    (su, rl, offset)
+                    }
+                } else {
+                    (old_stat_unit, old_range_len)
                 };
+                let start_u_sec = grib2_unit_to_seconds(eff_unit as i64).unwrap_or(3600);
+                let stat_u_sec = grib2_unit_to_seconds(su as i64).unwrap_or(3600);
+                let offset = i128::from(eff_start) * i128::from(start_u_sec)
+                    + i128::from(rl) * i128::from(stat_u_sec);
+                (su, rl, offset)
+            };
 
-                if n_tr > 1 {
-                    s4.drain(stat_pos + 24..stat_pos + stat_len);
-                    let new_len = (s4.len() as u32).to_be_bytes();
-                    s4[0..4].copy_from_slice(&new_len);
-                }
-                write_statistical_block(
-                    &mut s4[stat_pos..stat_pos + 24],
-                    eff_year,
-                    eff_month,
-                    eff_day,
-                    eff_hour,
-                    eff_min,
-                    eff_sec,
-                    end_offset_sec,
-                    stat_unit,
-                    range_len,
-                    stat_proc,
-                    time_inc_type,
-                )?;
+            if n_tr > 1 {
+                s4.drain(stat_pos + 24..stat_pos + stat_len);
+                let new_len = (s4.len() as u32).to_be_bytes();
+                s4[0..4].copy_from_slice(&new_len);
             }
+            write_statistical_block(
+                &mut s4[stat_pos..stat_pos + 24],
+                eff_year,
+                eff_month,
+                eff_day,
+                eff_hour,
+                eff_min,
+                eff_sec,
+                end_offset_sec,
+                stat_unit,
+                range_len,
+                stat_proc,
+                time_inc_type,
+            )?;
         }
-        _ => {
-            if requested_stat_proc.is_some() || (is_instant_req && layout.stat_pos.is_some()) {
-                return Err(EncodeError::InvalidParameter {
-                    msg: format!(
-                        "stepType promotion/demotion is only supported for PDT 4.0/4.1 <-> 4.8/4.11, got PDT 4.{pdt}"
-                    ),
-                });
-            }
-        }
+    } else if requested_stat_proc.is_some() {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!(
+                "stepType promotion/demotion is only supported for PDT 4.0/4.1 <-> 4.8/4.11, got PDT 4.{pdt}"
+            ),
+        });
     }
 
     Ok(())
@@ -2633,5 +2687,142 @@ mod tests {
         assert_eq!(s4_ip[34], 1);
         assert_eq!(s4_ip[35], 9);
         assert_eq!(s4_ip[36], 25);
+    }
+
+    #[test]
+    fn statistical_interval_overrides_work_beyond_pdt_8_and_11_and_53_missing_laplacian() {
+        use crate::encode::encode_grib2_message;
+        use crate::encode::sections::{EnsembleSpec, Grib2EncodeSpec, GridSpec, StatisticalSpec};
+        use crate::pdt_ext::{build_extended_section4, ExtendedPdtSpec};
+
+        let vals = [1.0_f64, 2.0, 3.0, 4.0];
+        let mut base = Grib2EncodeSpec {
+            year: 2026,
+            month: 4,
+            day: 1,
+            hour: 0,
+            forecast_time: 0,
+            statistical: Some(StatisticalSpec {
+                type_of_statistical_processing: 1,
+                end_step: 6,
+                type_of_time_increment: 2,
+            }),
+            grid: GridSpec::RegularLl {
+                ni: 2,
+                nj: 2,
+                lat_first: 10.0,
+                lat_last: 0.0,
+                lon_first: 0.0,
+                lon_last: 10.0,
+                di: Some(10.0),
+                dj: Some(10.0),
+                i_scans_negatively: false,
+                j_scans_positively: false,
+                j_points_are_consecutive: false,
+                alternative_row_scanning: false,
+                uv_relative_to_grid: false,
+            },
+            ..Default::default()
+        };
+
+        for ext in [
+            ExtendedPdtSpec::DerivedEnsemble {
+                derived_forecast: 0,
+                number_of_forecasts_in_ensemble: 20,
+                statistical: base.statistical,
+            },
+            ExtendedPdtSpec::Probability {
+                forecast_probability_number: 1,
+                total_number_of_forecast_probabilities: 2,
+                probability_type: 1,
+                lower_limit: Some(0.0),
+                upper_limit: Some(10.0),
+                statistical: base.statistical,
+            },
+            ExtendedPdtSpec::Percentile {
+                percentile_value: 90,
+                statistical: base.statistical,
+            },
+            ExtendedPdtSpec::Chemical {
+                constituent_type: 5,
+                ensemble: Some(EnsembleSpec {
+                    type_of_ensemble_forecast: 3,
+                    perturbation_number: 2,
+                    number_of_forecasts_in_ensemble: 10,
+                }),
+                statistical: base.statistical,
+            },
+        ] {
+            let s4_ext = build_extended_section4(&base, &ext).unwrap();
+            let mut tpl = Vec::new();
+            let s1 = crate::encode::sections::build_section1(&base);
+            let s3 = crate::encode::sections::build_section3(&base).unwrap();
+            tpl.extend_from_slice(&[0u8; 16]);
+            tpl.extend_from_slice(&s1);
+            tpl.extend_from_slice(&s3);
+            tpl.extend_from_slice(&s4_ext);
+            crate::encode::packing::append_grib2_sections_5_6_7(
+                &mut tpl,
+                InputValues::F64(&vals[..]),
+                PackingSpec::Simple {
+                    bits_per_value: 16,
+                    decimal_scale_factor: 0,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+            tpl.extend_from_slice(b"7777");
+            let total_len = tpl.len() as u64;
+            tpl[0..16].copy_from_slice(&build_section0(base.discipline, total_len));
+
+            let ov = TemplateOverrides {
+                start_step: Some(6),
+                end_step: Some(18),
+                step_type: Some("avg".to_string()),
+                ..Default::default()
+            };
+            let out = encode_from_template_with_options(
+                &tpl,
+                &vals[..],
+                &ov,
+                TemplatePacking::default(),
+                0,
+            )
+            .unwrap();
+            let subs = scan_bytes(&out);
+            let meta = extract_submessage_meta(&out, &subs[0], Registry::global(), false, true);
+            assert_eq!(meta.resolved.step_type, "avg");
+            assert_eq!(meta.resolved.start_step, gribx_registry::StepValue::Int(6));
+            assert_eq!(meta.resolved.end_step, gribx_registry::StepValue::Int(18));
+            assert_eq!(meta.resolved.validity_date, 20260401);
+            assert_eq!(meta.resolved.validity_time, 1800);
+        }
+
+        // Verify DRT 5.53 missing laplacianScalingFactor ([0xff; 4]) resolves to None.
+        let mut s5_53 = vec![0u8; 35];
+        s5_53[9..11].copy_from_slice(&53u16.to_be_bytes());
+        s5_53[19] = 16;
+        s5_53[22..26].copy_from_slice(&[0xff; 4]);
+        s5_53[34] = 1;
+        let packing =
+            resolve_template_packing(Some(&s5_53), None, None, InputValues::F64(&vals[..]))
+                .unwrap();
+        match packing {
+            PackingSpec::BifourierComplex { laplacian_bits, .. } => {
+                assert_eq!(laplacian_bits, None);
+            }
+            other => panic!("expected BifourierComplex, got {other:?}"),
+        }
+        let _ = encode_grib2_message(
+            &vals[..],
+            &base,
+            PackingSpec::Simple {
+                bits_per_value: 8,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+        base.forecast_time = 0;
     }
 }

@@ -87,7 +87,13 @@ def test_rust_stub_1to1_export_and_signature_parity() -> None:
     if hasattr(_gribx_rs, "__version__"):
         rt_top.add("__version__")
 
-    checked_dunders = {"__len__", "__arrow_c_schema__", "__arrow_c_array__"}
+    checked_dunders = {
+        "__len__",
+        "__arrow_c_schema__",
+        "__arrow_c_array__",
+        "__dlpack__",
+        "__dlpack_device__",
+    }
 
     for pyi_path in pyi_candidates:
         stub_top, stub_classes, fn_params, cls_params = _parse_stub_exports(pyi_path)

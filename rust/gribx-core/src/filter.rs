@@ -3703,7 +3703,7 @@ pub fn render_key_template(
 #[derive(Debug, Clone)]
 enum MutationOp {
     SetDataDate(i64),
-    SetDataTime(i64),
+    SetDataTime(u8, u8, u8),
     SetCentreInt(i64),
     SetCentreStr(String),
     SetSubCentre(i64),
@@ -3723,6 +3723,7 @@ enum MutationOp {
     SetBottomLevel(f64),
     SetTypeOfLevel(String),
     SetForecastTime(i64),
+    SetEndStep(i64),
     SetNumber(u8),
     SetTotalNumber(u8),
 }
@@ -3773,6 +3774,11 @@ struct EvalExecState<'a> {
     msg_len: u64,
     sub_index: u32,
     is_multifield: bool,
+}
+
+fn parse_filter_data_time_hms(t: i64) -> Result<(u8, u8, u8), FilterError> {
+    crate::encode::template::parse_data_time_hms_i64(t)
+        .map_err(|e| FilterError::InvalidConfig { msg: e.to_string() })
 }
 
 fn parse_step_key_for_validity(step: &StepKey, interner: &KeyInterner) -> Option<(i64, i64)> {
@@ -4123,15 +4129,17 @@ impl<'a> EvalExecState<'a> {
                 let t = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
                     msg: format!("invalid dataTime value in set: {lit:?}"),
                 })?;
-                k_mut.data_time = t;
+                let (hh, mm, ss) = parse_filter_data_time_hms(t)?;
+                let hhmm = i64::from(hh) * 100 + i64::from(mm);
+                k_mut.data_time = hhmm;
                 if let Some((step_v, step_u)) =
                     parse_step_key_for_validity(&k_mut.end_step, self.interner)
                 {
-                    let (vd, vt) = compute_validity_datetime(k_mut.data_date, t, step_v, step_u);
+                    let (vd, vt) = compute_validity_datetime(k_mut.data_date, hhmm, step_v, step_u);
                     k_mut.validity_date = vd;
                     k_mut.validity_time = vt;
                 }
-                self.mutations.push(MutationOp::SetDataTime(t));
+                self.mutations.push(MutationOp::SetDataTime(hh, mm, ss));
             }
             Some(ResolvedKeyId::Centre) => match &lit {
                 Literal::Int(code) => {
@@ -4282,7 +4290,7 @@ impl<'a> EvalExecState<'a> {
                 k_mut.type_of_level = self.interner.intern(&tol);
                 self.mutations.push(MutationOp::SetTypeOfLevel(tol));
             }
-            Some(ResolvedKeyId::Step | ResolvedKeyId::StartStep | ResolvedKeyId::EndStep) => {
+            Some(ResolvedKeyId::Step | ResolvedKeyId::StartStep) => {
                 let st = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
                     msg: format!("invalid step value in set: {lit:?}"),
                 })?;
@@ -4291,13 +4299,50 @@ impl<'a> EvalExecState<'a> {
                         msg: format!("GRIB1 step {st} out of u16 range 0..=65535"),
                     });
                 }
+                let is_stat = self.interner.resolve(k_mut.step_type) != "instant";
+                let new_end = match (is_stat, k_mut.start_step.as_i64(), k_mut.end_step.as_i64()) {
+                    (true, Some(old_s), Some(old_e)) if old_e >= old_s => st + (old_e - old_s),
+                    _ => st,
+                };
                 k_mut.start_step = StepKey::Int(st);
-                k_mut.end_step = StepKey::Int(st);
-                k_mut.step_str = self.interner.intern(&st.to_string());
-                let (vd, vt) = compute_validity_datetime(k_mut.data_date, k_mut.data_time, st, 1);
+                k_mut.end_step = StepKey::Int(new_end);
+                k_mut.step_str = if new_end == st {
+                    self.interner.intern(&st.to_string())
+                } else {
+                    self.interner.intern(&format!("{st}-{new_end}"))
+                };
+                let (vd, vt) =
+                    compute_validity_datetime(k_mut.data_date, k_mut.data_time, new_end, 1);
                 k_mut.validity_date = vd;
                 k_mut.validity_time = vt;
                 self.mutations.push(MutationOp::SetForecastTime(st));
+            }
+            Some(ResolvedKeyId::EndStep) => {
+                let end = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid endStep value in set: {lit:?}"),
+                })?;
+                if k_mut.edition == 1 && !(0..=65535).contains(&end) {
+                    return Err(FilterError::InvalidConfig {
+                        msg: format!("GRIB1 endStep {end} out of u16 range 0..=65535"),
+                    });
+                }
+                let is_stat = self.interner.resolve(k_mut.step_type) != "instant"
+                    || k_mut.start_step != k_mut.end_step;
+                if is_stat {
+                    k_mut.end_step = StepKey::Int(end);
+                    k_mut.step_str = match k_mut.start_step.as_i64() {
+                        Some(st) if st != end => self.interner.intern(&format!("{st}-{end}")),
+                        _ => self.interner.intern(&end.to_string()),
+                    };
+                } else {
+                    k_mut.start_step = StepKey::Int(end);
+                    k_mut.end_step = StepKey::Int(end);
+                    k_mut.step_str = self.interner.intern(&end.to_string());
+                }
+                let (vd, vt) = compute_validity_datetime(k_mut.data_date, k_mut.data_time, end, 1);
+                k_mut.validity_date = vd;
+                k_mut.validity_time = vt;
+                self.mutations.push(MutationOp::SetEndStep(end));
             }
             Some(ResolvedKeyId::Number) => {
                 if k_mut.edition == 1 && k_mut.number.is_none() {
@@ -6504,10 +6549,13 @@ pub fn parse_packing_spec(
     }
 }
 
-fn read_stat_tr_offset_sec(s4: &[u8], stat_pos: usize) -> i128 {
+fn active_stat_tr_offset(s4: &[u8], stat_pos: usize) -> Option<usize> {
+    if stat_pos + 8 > s4.len() {
+        return None;
+    }
     let nr = s4[stat_pos + 7] as usize;
-    let tr_off = if nr == 1 && stat_pos + 24 <= s4.len() {
-        stat_pos + 12
+    if nr == 1 && stat_pos + 24 <= s4.len() {
+        Some(stat_pos + 12)
     } else if nr >= 2 && stat_pos + 12 + nr * 12 <= s4.len() {
         let mut chosen = 0usize;
         for i in 0..nr {
@@ -6516,8 +6564,14 @@ fn read_stat_tr_offset_sec(s4: &[u8], stat_pos: usize) -> i128 {
                 break;
             }
         }
-        stat_pos + 12 + chosen * 12
+        Some(stat_pos + 12 + chosen * 12)
     } else {
+        None
+    }
+}
+
+fn read_stat_tr_offset_sec(s4: &[u8], stat_pos: usize) -> i128 {
+    let Some(tr_off) = active_stat_tr_offset(s4, stat_pos) else {
         return 0;
     };
     let tr_unit = s4[tr_off + 2] as i64;
@@ -6526,6 +6580,43 @@ fn read_stat_tr_offset_sec(s4: &[u8], stat_pos: usize) -> i128 {
         return 0;
     }
     grib2_unit_to_seconds(tr_unit).map_or(0, |tu| (tr_len as i128) * (tu as i128))
+}
+
+fn apply_grib2_forecast_time(
+    msg: &mut [u8],
+    s4_span: crate::header::SectionSpan,
+    layout: crate::pdt_ext::Grib2PdtLayout,
+    ft: i64,
+) -> Result<(), FilterError> {
+    let ft_pos = layout.ft_pos.ok_or_else(|| FilterError::Unsupported {
+        msg: format!(
+            "PDT 4.{} does not support forecastTime mutation",
+            layout.pdt
+        ),
+    })?;
+    if layout.ft_bytes <= 3 {
+        return Err(FilterError::Unsupported {
+            msg: format!("PDT 4.{} has no forecastTime field", layout.pdt),
+        });
+    }
+    let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+    if ft_pos + layout.ft_bytes > s4.len() {
+        return Err(FilterError::InvalidConfig {
+            msg: format!("truncated Section 4 forecastTime in PDT 4.{}", layout.pdt),
+        });
+    }
+    // `FilterKeys` evaluates `set step = ...` in hours (`step_unit = 1`).
+    s4[ft_pos + 6] = 1;
+    if layout.ft_bytes == 9 {
+        let ft_u16 = u16::try_from(ft).map_err(|_| FilterError::InvalidConfig {
+            msg: format!("PDT 4.44 2-byte forecastTime {ft} out of u16 range 0..=65535"),
+        })?;
+        s4[ft_pos + 7..ft_pos + 9].copy_from_slice(&ft_u16.to_be_bytes());
+    } else {
+        let enc = encode_signed4(ft)?;
+        s4[ft_pos + 7..ft_pos + 11].copy_from_slice(&enc);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6613,13 +6704,15 @@ fn apply_grib2_mutations(
                 }
                 recompute_stat_end = true;
             }
-            MutationOp::SetDataTime(time) => {
+            MutationOp::SetDataTime(hh, mm, ss) => {
                 let s1 = &mut msg[s1_span.offset..s1_span.offset + s1_span.len];
-                if s1.len() >= 18 {
-                    let hh = (time / 100) as u8;
-                    let mm = (time % 100) as u8;
-                    s1[16] = hh;
-                    s1[17] = mm;
+                if s1.len() >= 19 {
+                    s1[16] = *hh;
+                    s1[17] = *mm;
+                    s1[18] = *ss;
+                } else if s1.len() >= 18 {
+                    s1[16] = *hh;
+                    s1[17] = *mm;
                 }
                 recompute_stat_end = true;
             }
@@ -6683,37 +6776,78 @@ fn apply_grib2_mutations(
             }
             MutationOp::SetForecastTime(ft) => {
                 let layout = get_layout(&mut cached_layout, msg)?;
-                let ft_pos = layout.ft_pos.ok_or_else(|| FilterError::Unsupported {
-                    msg: format!(
-                        "PDT 4.{} does not support forecastTime mutation",
-                        layout.pdt
-                    ),
-                })?;
-                if layout.ft_bytes <= 3 {
-                    return Err(FilterError::Unsupported {
-                        msg: format!("PDT 4.{} has no forecastTime field", layout.pdt),
-                    });
-                }
-                let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                if ft_pos + layout.ft_bytes > s4.len() {
-                    return Err(FilterError::InvalidConfig {
-                        msg: format!("truncated Section 4 forecastTime in PDT 4.{}", layout.pdt),
-                    });
-                }
-                // `FilterKeys` evaluates `set step = ...` in hours (`step_unit = 1`).
-                s4[ft_pos + 6] = 1;
-                if layout.ft_bytes == 9 {
-                    let ft_u16 = u16::try_from(*ft).map_err(|_| FilterError::InvalidConfig {
+                apply_grib2_forecast_time(msg, s4_span, layout, *ft)?;
+                recompute_stat_end = true;
+            }
+            MutationOp::SetEndStep(end) => {
+                let layout = get_layout(&mut cached_layout, msg)?;
+                if let Some(stat_pos) = layout.stat_pos {
+                    let ft_pos = layout.ft_pos.ok_or_else(|| FilterError::Unsupported {
                         msg: format!(
-                            "PDT 4.44 2-byte forecastTime {ft} out of u16 range 0..=65535"
+                            "PDT 4.{} does not support endStep mutation without forecastTime",
+                            layout.pdt
                         ),
                     })?;
-                    s4[ft_pos + 7..ft_pos + 9].copy_from_slice(&ft_u16.to_be_bytes());
+                    if layout.ft_bytes <= 3 {
+                        return Err(FilterError::Unsupported {
+                            msg: format!("PDT 4.{} has no forecastTime field", layout.pdt),
+                        });
+                    }
+                    let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                    if ft_pos + layout.ft_bytes > s4.len() {
+                        return Err(FilterError::InvalidConfig {
+                            msg: format!(
+                                "truncated Section 4 forecastTime in PDT 4.{}",
+                                layout.pdt
+                            ),
+                        });
+                    }
+                    let tr_off = active_stat_tr_offset(s4, stat_pos).ok_or_else(|| {
+                        FilterError::InvalidConfig {
+                            msg: format!(
+                                "truncated or empty statistical time range in PDT 4.{}",
+                                layout.pdt
+                            ),
+                        }
+                    })?;
+                    let ft_unit = s4[ft_pos + 6] as i64;
+                    let ft_val = if layout.ft_bytes == 9 {
+                        u16_be(&s4[ft_pos + 7..ft_pos + 9]) as i64
+                    } else {
+                        signed4(&s4[ft_pos + 7..ft_pos + 11])
+                    };
+                    let ft_u_sec =
+                        grib2_unit_to_seconds(ft_unit).ok_or_else(|| FilterError::Unsupported {
+                            msg: format!("unsupported forecastTime unit {ft_unit} for set endStep"),
+                        })?;
+                    let start_sec = i128::from(ft_val) * i128::from(ft_u_sec);
+                    let end_sec = i128::from(*end) * 3600;
+                    let diff_sec = end_sec - start_sec;
+                    if diff_sec < 0 {
+                        return Err(FilterError::InvalidConfig {
+                            msg: format!(
+                                "statistical time range endStep ({end}) precedes startStep"
+                            ),
+                        });
+                    }
+                    let (stat_unit, range_len_i128) = if diff_sec % 3600 == 0 {
+                        (1u8, diff_sec / 3600)
+                    } else if diff_sec % 60 == 0 {
+                        (0u8, diff_sec / 60)
+                    } else {
+                        (13u8, diff_sec)
+                    };
+                    let range_len =
+                        u32::try_from(range_len_i128).map_err(|_| FilterError::InvalidConfig {
+                            msg: format!("lengthOfTimeRange {range_len_i128} overflows u32"),
+                        })?;
+                    s4[tr_off + 2] = stat_unit;
+                    s4[tr_off + 3..tr_off + 7].copy_from_slice(&range_len.to_be_bytes());
+                    recompute_stat_end = true;
                 } else {
-                    let enc = encode_signed4(*ft)?;
-                    s4[ft_pos + 7..ft_pos + 11].copy_from_slice(&enc);
+                    apply_grib2_forecast_time(msg, s4_span, layout, *end)?;
+                    recompute_stat_end = true;
                 }
-                recompute_stat_end = true;
             }
             MutationOp::SetLevel(lvl) | MutationOp::SetTopLevel(lvl) => {
                 let layout = get_layout(&mut cached_layout, msg)?;
@@ -6885,6 +7019,43 @@ fn apply_grib2_mutations(
     Ok(())
 }
 
+fn apply_grib1_forecast_time(s1: &mut [u8], ft: i64) -> Result<(), FilterError> {
+    let ft_u16 = u16::try_from(ft).map_err(|_| FilterError::InvalidConfig {
+        msg: format!("GRIB1 step {ft} out of u16 range 0..=65535"),
+    })?;
+    if s1[20] == 10 {
+        s1[17] = 1;
+        s1[18..20].copy_from_slice(&ft_u16.to_be_bytes());
+    } else if ft > 255 {
+        if matches!(s1[20], 0 | 1) {
+            s1[17] = 1;
+            s1[20] = 10;
+            s1[18..20].copy_from_slice(&ft_u16.to_be_bytes());
+        } else {
+            return Err(FilterError::Unsupported {
+                msg: format!(
+                    "GRIB1 timeRangeIndicator={} cannot encode step {ft} > 255",
+                    s1[20]
+                ),
+            });
+        }
+    } else if matches!(s1[20], 0 | 1) {
+        s1[17] = 1;
+        s1[18] = ft as u8;
+        s1[19] = 0;
+    } else if s1[17] == 1 {
+        s1[19] = ft as u8;
+    } else {
+        return Err(FilterError::Unsupported {
+            msg: format!(
+                "cannot set step on GRIB1 timeRangeIndicator={} unitOfTimeRange={}",
+                s1[20], s1[17]
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn apply_grib1_mutations(
     s1: &mut [u8],
     mutations: &[MutationOp],
@@ -6906,9 +7077,9 @@ fn apply_grib1_mutations(
                 s1[13] = month;
                 s1[14] = day;
             }
-            MutationOp::SetDataTime(time) => {
-                s1[15] = (time / 100) as u8;
-                s1[16] = (time % 100) as u8;
+            MutationOp::SetDataTime(hh, mm, _) => {
+                s1[15] = *hh;
+                s1[16] = *mm;
             }
             MutationOp::SetCentreInt(code) => {
                 s1[4] = *code as u8;
@@ -7036,35 +7207,28 @@ fn apply_grib1_mutations(
                 }
             }
             MutationOp::SetForecastTime(ft) => {
-                let ft_u16 = u16::try_from(*ft).map_err(|_| FilterError::InvalidConfig {
-                    msg: format!("GRIB1 step {ft} out of u16 range 0..=65535"),
-                })?;
-                if s1[20] == 10 {
-                    s1[17] = 1;
-                    s1[18..20].copy_from_slice(&ft_u16.to_be_bytes());
-                } else if *ft > 255 {
-                    if matches!(s1[20], 0 | 1) {
-                        s1[17] = 1;
-                        s1[20] = 10;
-                        s1[18..20].copy_from_slice(&ft_u16.to_be_bytes());
-                    } else {
-                        return Err(FilterError::Unsupported {
+                apply_grib1_forecast_time(s1, *ft)?;
+            }
+            MutationOp::SetEndStep(end) => {
+                if matches!(s1[20], 0 | 1 | 10) {
+                    apply_grib1_forecast_time(s1, *end)?;
+                } else if matches!(s1[20], 2..=5) && s1[17] == 1 {
+                    let end_u8 = u8::try_from(*end).map_err(|_| FilterError::InvalidConfig {
+                        msg: format!("GRIB1 endStep {end} out of u8 range 0..=255"),
+                    })?;
+                    if end_u8 < s1[18] {
+                        return Err(FilterError::InvalidConfig {
                             msg: format!(
-                                "GRIB1 timeRangeIndicator={} cannot encode step {ft} > 255",
-                                s1[20]
+                                "GRIB1 endStep ({end_u8}) precedes startStep ({})",
+                                s1[18]
                             ),
                         });
                     }
-                } else if matches!(s1[20], 0 | 1) {
-                    s1[17] = 1;
-                    s1[18] = *ft as u8;
-                    s1[19] = 0;
-                } else if s1[17] == 1 {
-                    s1[19] = *ft as u8;
+                    s1[19] = end_u8;
                 } else {
                     return Err(FilterError::Unsupported {
                         msg: format!(
-                            "cannot set step on GRIB1 timeRangeIndicator={} unitOfTimeRange={}",
+                            "cannot set endStep on GRIB1 timeRangeIndicator={} unitOfTimeRange={}",
                             s1[20], s1[17]
                         ),
                     });
@@ -9766,5 +9930,88 @@ mod tests {
         // Unexpected multi-byte character reports the full Unicode scalar.
         let err = parse_filter_expr("é").unwrap_err();
         assert!(err.to_string().contains("unexpected character 'é'"));
+    }
+
+    #[test]
+    fn filter_data_time_hhmmss_and_statistical_end_step_mutations() {
+        use crate::encode::sections::StatisticalSpec;
+
+        let dir = TempDir::new("filter_time_endstep");
+        let reg = Registry::global();
+
+        let spec = Grib2EncodeSpec {
+            year: 2026,
+            month: 3,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            parameter_category: 1,
+            parameter_number: 8,
+            forecast_time: 0,
+            statistical: Some(StatisticalSpec {
+                type_of_statistical_processing: 1,
+                end_step: 6,
+                type_of_time_increment: 2,
+            }),
+            grid: GridSpec::RegularLl {
+                ni: 2,
+                nj: 2,
+                lat_first: 10.0,
+                lat_last: 0.0,
+                lon_first: 0.0,
+                lon_last: 10.0,
+                di: Some(10.0),
+                dj: Some(10.0),
+                i_scans_negatively: false,
+                j_scans_positively: false,
+                j_points_are_consecutive: false,
+                alternative_row_scanning: false,
+                uv_relative_to_grid: false,
+            },
+            ..Default::default()
+        };
+        let vals = [1.0_f64, 2.0, 3.0, 4.0];
+        let raw = encode_grib2_message(
+            &vals[..],
+            &spec,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+        let src = dir.path.join("stat_in.grib2");
+        fs::write(&src, &raw).unwrap();
+
+        let out = dir.path.join("stat_out.grib2");
+        let rules = format!(
+            "set dataTime = 123045;\nset endStep = 12;\nwrite \"{}\";",
+            out.display()
+        );
+        let rep = filter_grib_file(&src, Some(&rules), &FilterConfig::default(), reg).unwrap();
+        assert_eq!(rep.written_messages, 1);
+
+        let out_bytes = fs::read(&out).unwrap();
+        let gf = GribFile::from_bytes(out_bytes.clone());
+        let sub = &gf.submessages()[0];
+        let s1 = sub.sections[1].unwrap().slice(&out_bytes);
+        assert_eq!(&s1[16..19], &[12, 30, 45]);
+        let insp = inspect_grib_headers(&out, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp.records[0].data_time, 1230);
+        assert_eq!(insp.records[0].start_step, Some(0));
+        assert_eq!(insp.records[0].end_step, Some(12));
+        assert_eq!(insp.records[0].step, "0-12");
+        assert_eq!(insp.records[0].validity_date, 20260302);
+        assert_eq!(insp.records[0].validity_time, 30);
+
+        // Invalid dataTime (e.g., 2599 or 126000) must fail cleanly instead of wrapping u8.
+        for bad in [2599, 126000, -1] {
+            let bad_out = dir.path.join(format!("bad_{bad}.grib2"));
+            let bad_rules = format!("set dataTime = {bad};\nwrite \"{}\";", bad_out.display());
+            assert!(
+                filter_grib_file(&src, Some(&bad_rules), &FilterConfig::default(), reg).is_err()
+            );
+        }
     }
 }
