@@ -5724,6 +5724,10 @@ def _assemble_manifest_from_records(
                 geo_dims = ("values",)
                 geo_shape = (n_pts,)
 
+        if any(int(d) <= 0 for d in geo_shape):
+            raise ValueError(
+                f"invalid non-positive spatial shape {geo_shape!r} for variable {vname!r}"
+            )
         sig = (str(meta.get("md5GridSection") or ""), geo_shape, geo_dims)
         if shared_grid_sig is not None and shared_grid_sig != sig:
             raise ValueError(
@@ -6119,6 +6123,11 @@ def _assemble_manifest_from_records(
         attrs["gribx:packing_type"] = packing_type
 
         sub_indices = {int(c["sub_index"]) for c in codec_desc["chunks"].values()}
+        if len(sub_indices) > 1 and not decode_chunks:
+            raise ValueError(
+                f"variable {vname!r} spans multiple bundled sub_index values {sorted(sub_indices)!r}, "
+                "which cannot be represented by a single array-level Zarr v3 codec with decode_chunks=False"
+            )
         codec_cfg: dict[str, Any] = {
             "packing_type": packing_type,
             "bits_per_value": bits_per_value,
@@ -6655,6 +6664,14 @@ def commit_to_icechunk(
     )
     if strict_missing and manifest_store.missing_chunks:
         raise ValueError(f"cannot commit with missing virtual chunks: {manifest_store.missing_chunks!r}")
+
+    for var_name, cmap in manifest_store.manifest.items():
+        sub_indices = {int(ref.get("sub_index", 0)) for ref in cmap.values()}
+        if len(sub_indices) > 1:
+            raise ValueError(
+                f"variable {var_name!r} spans multiple bundled sub_index values {sorted(sub_indices)!r}; "
+                "Icechunk Zarr v3 array codecs require a uniform sub_index per variable"
+            )
 
     if validate_refs:
         for var_name, cmap in manifest_store.manifest.items():

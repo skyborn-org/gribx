@@ -231,6 +231,13 @@ def test_zarr_codec_configuration_and_error_guards() -> None:
     with pytest.raises(ValueError, match="GRIB"):
         c2._decode_sync(bad_buf, spec)
 
+    g1_bytes = _encode_grib1_regular_ll(_make_field_f64(250.0))
+    g2_bytes = _encode_grib2(_make_field_f64(250.0), short_name="t", date=20240601)
+    with pytest.raises(ValueError, match="expected GRIB edition 2, got edition 1"):
+        Grib2Codec()._decode_sync(proto.buffer.from_bytes(g1_bytes), spec)
+    with pytest.raises(ValueError, match="expected GRIB edition 1, got edition 2"):
+        Grib1Codec()._decode_sync(proto.buffer.from_bytes(g2_bytes), spec)
+
 
 def test_zarr_codec_entrypoints_and_grib1_grib2_decode_parity(tmp_path: Path) -> None:
     zarr_mod = _require_zarr_v3()
@@ -557,3 +564,107 @@ def test_commit_to_real_icechunk_repo_zarr_open_roundtrip(tmp_path: Path) -> Non
     real_grp = zarr_mod.open_group(ro_sess.store, mode="r")
     np.testing.assert_allclose(real_grp["t"][:][0], ref1, rtol=1e-11, atol=1e-12, equal_nan=True)
     np.testing.assert_allclose(real_grp["t"][:][1], ref2, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+
+def test_mixed_sub_index_per_variable_rejected_without_decode_chunks(tmp_path: Path) -> None:
+    m_s0 = _encode_grib2(_make_field_f64(260.0), short_name="t", date=20240601, step=0)
+    m_s6 = _encode_grib2(_make_field_f64(275.0), short_name="t", date=20240601, step=6)
+    bundled = tmp_path / "bundled_steps.grib2"
+    bundled.write_bytes(gribx.bundle_grib2_messages([m_s0, m_s6]))
+
+    # decode_chunks=True supports per-chunk sub_index decoding cleanly.
+    store_decoded = gribx.to_zarr_manifest_store(bundled, decode_chunks=True)
+    idx = gribx.GribIndex.open(str(bundled))
+    np.testing.assert_allclose(
+        store_decoded.decode_chunk("t", "0.0.0")[0],
+        idx.decode_one(0, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8),
+        rtol=1e-11,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        store_decoded.decode_chunk("t", "1.0.0")[0],
+        idx.decode_one(1, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8),
+        rtol=1e-11,
+        atol=1e-12,
+    )
+
+    # decode_chunks=False and commit_to_icechunk must reject heterogeneous sub_index values
+    # rather than silently emitting array-level sub_index=0.
+    with pytest.raises(ValueError, match="multiple bundled sub_index"):
+        gribx.to_zarr_manifest_store(bundled, decode_chunks=False)
+
+    class _DummyRepo:
+        def writable_session(self, branch: str = "main") -> Any:
+            raise AssertionError("commit must fail before opening a session")
+
+    with pytest.raises(ValueError, match="multiple bundled sub_index"):
+        gribx.commit_to_icechunk(store_decoded, _DummyRepo(), branch="main")
+
+
+def test_catalog_manifest_record_validation_and_uri_preservation() -> None:
+    def _insert_row(
+        cat: gribx.GribCatalog,
+        *,
+        file_path: str,
+        msg_offset: int = 0,
+        msg_len: int = 128,
+        sub_index: int = 0,
+        number_of_points: int = 40,
+        ni: int | None = 8,
+        nj: int | None = 5,
+    ) -> None:
+        with cat._conn:
+            cur = cat._conn.execute(
+                "INSERT INTO files(file_path, mtime_ns, file_size, message_count, scanned_at_ns) "
+                "VALUES (?, 1, 1024, 1, 1)",
+                (file_path,),
+            )
+            fid = cur.lastrowid
+            cat._conn.execute(
+                """
+                INSERT INTO messages (
+                    file_id, msg_index, sub_index, msg_offset, msg_len, edition, centre,
+                    param_id, short_name, name, units, cf_var_name, data_date, data_time,
+                    validity_date, validity_time, step_type, step_units, start_step, end_step,
+                    step_num, type_of_level, level, data_type, grid_type, md5_grid_section,
+                    packing_type, bits_per_value, number_of_points, ni, nj, number, total_number,
+                    jump_info_json
+                ) VALUES (
+                    ?, 0, ?, ?, ?, 2, 'ecmf',
+                    130, 't', 'Temperature', 'K', 't', 20240601, 0,
+                    20240601, 0, 'instant', 1, '0', '0',
+                    0.0, 'surface', 0.0, 'fc', 'regular_ll', 'abc123',
+                    'grid_simple', 16, ?, ?, ?, NULL, NULL, NULL
+                )
+                """,
+                (fid, sub_index, msg_offset, msg_len, number_of_points, ni, nj),
+            )
+
+    for kwargs, pattern in (
+        ({"file_path": ""}, "empty 'file_path'"),
+        ({"file_path": "/tmp/a.grib2", "number_of_points": 0, "ni": None, "nj": None}, "numberOfPoints"),
+        ({"file_path": "/tmp/a.grib2", "msg_offset": -1}, "msgOffset"),
+        ({"file_path": "/tmp/a.grib2", "msg_len": 0}, "msgLen"),
+        ({"file_path": "/tmp/a.grib2", "sub_index": -1}, "subIndex"),
+        ({"file_path": "/tmp/a.tar.gz"}, "uncompressed GRIB"),
+        ({"file_path": "https://example.invalid/data/fc.grib2.gz?sig=1"}, "uncompressed GRIB"),
+    ):
+        with gribx.GribCatalog(":memory:") as cat:
+            _insert_row(cat, **kwargs)
+            with pytest.raises(ValueError, match=pattern):
+                cat.to_zarr_manifest_store()
+
+    for uri in (
+        "file:///data/sample.grib2",
+        "https://example.invalid/forecast.grib2?token=abc",
+        "s3://bucket/forecast.grib2",
+        "gs://bucket/forecast.grib2",
+    ):
+        with gribx.GribCatalog(":memory:") as cat:
+            _insert_row(cat, file_path=uri, msg_offset=64, msg_len=256)
+            store = cat.to_zarr_manifest_store()
+            ref = store.get_chunk_ref("t", "0.0")
+            assert ref is not None
+            assert ref["path"] == uri
+            assert ref["offset"] == 64
+            assert ref["length"] == 256

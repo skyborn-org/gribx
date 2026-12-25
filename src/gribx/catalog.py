@@ -1824,27 +1824,47 @@ class GribCatalog:
 
         from ._defs import defs_list_or_none
         from .remote import _assemble_manifest_from_records
+        import urllib.parse as _urlparse
 
         defs_list = defs_list_or_none(definitions_path)
         uri_cache: dict[str, str] = {}
         records: list[dict[str, Any]] = []
         for row in rows:
-            fp = str(row["file_path"])
-            low_fp = fp.lower()
-            if any(low_fp.endswith(ext) for ext in _DEFAULT_ARCHIVE_EXTENSIONS):
+            fp = str(row.get("file_path") or "").strip()
+            if not fp:
+                raise ValueError("catalog row has empty 'file_path'")
+            parsed_uri = _urlparse.urlsplit(fp)
+            scheme = parsed_uri.scheme.lower()
+            is_uri = scheme in ("file", "http", "https", "s3", "gs")
+            check_path = (parsed_uri.path if is_uri else fp).lower()
+            if any(check_path.endswith(ext) for ext in _DEFAULT_ARCHIVE_EXTENSIONS):
                 raise ValueError(
                     f"virtual Zarr manifest export requires uncompressed GRIB files, got archive {fp!r}"
                 )
             file_uri = uri_cache.get(fp)
             if file_uri is None:
-                file_uri = Path(fp).resolve().as_uri()
+                file_uri = fp if is_uri else Path(fp).resolve().as_uri()
                 uri_cache[fp] = file_uri
+
+            offset = int(row["msgOffset"])
+            length = int(row["msgLen"])
+            sub_index = int(row.get("subIndex") or 0)
+            n_pts_raw = row.get("numberOfPoints")
+            n_pts = int(n_pts_raw) if n_pts_raw is not None else 0
+            if offset < 0:
+                raise ValueError(f"invalid negative msgOffset {offset} for {fp!r}")
+            if length <= 0:
+                raise ValueError(f"invalid non-positive msgLen {length} for {fp!r}")
+            if sub_index < 0:
+                raise ValueError(f"invalid negative subIndex {sub_index} for {fp!r}")
+            if n_pts <= 0:
+                raise ValueError(f"invalid non-positive numberOfPoints {n_pts} for {fp!r}")
 
             geo_dims, geo_shape = _infer_catalog_geo_layout(
                 str(row.get("gridType") or ""),
                 row.get("Ni"),
                 row.get("Nj"),
-                int(row.get("numberOfPoints") or 0),
+                n_pts,
             )
             ji_json = row.get("jump_info_json") if include_jump_info else None
             records.append(
@@ -1852,9 +1872,9 @@ class GribCatalog:
                     "file_path": fp,
                     "file_uri": file_uri,
                     "msg_index": int(row["msg_index"]),
-                    "sub_index": int(row.get("subIndex", 0)),
-                    "offset": int(row["msgOffset"]),
-                    "length": int(row["msgLen"]),
+                    "sub_index": sub_index,
+                    "offset": offset,
+                    "length": length,
                     "meta": _catalog_row_to_field_meta(row),
                     "geo_dims": geo_dims,
                     "geo_shape": geo_shape,
@@ -2446,6 +2466,8 @@ def _infer_catalog_geo_layout(
     number_of_points: int,
 ) -> tuple[tuple[str, ...], tuple[int, ...]]:
     """Infer spatial dimension names and chunk shape purely from catalog SQLite columns."""
+    if number_of_points <= 0:
+        raise ValueError(f"invalid non-positive numberOfPoints {number_of_points}")
     if ni is not None and nj is not None:
         ni_i = int(ni)
         nj_i = int(nj)

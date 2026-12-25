@@ -93,6 +93,7 @@ class _BaseGribCodec(_ZarrBytesBytesCodec):
 
     is_fixed_size: ClassVar[bool] = False
     _codec_name: ClassVar[str] = ""
+    _expected_edition: ClassVar[int | None] = None
 
     sub_index: int = 0
     apply_alternative_row_scan: bool = False
@@ -176,6 +177,11 @@ class _BaseGribCodec(_ZarrBytesBytesCodec):
             raise ValueError(
                 f"{self._codec_name} chunk payload does not start with 'GRIB' magic bytes"
             )
+        if self._expected_edition is not None and raw[7] != self._expected_edition:
+            raise ValueError(
+                f"{self._codec_name} expected GRIB edition {self._expected_edition}, "
+                f"got edition {raw[7]}"
+            )
 
         np_dt = chunk_spec.dtype.to_native_dtype()
         if np_dt == np.dtype("float32"):
@@ -231,6 +237,7 @@ class Grib1Codec(_BaseGribCodec):
     """Zarr v3 ``BytesBytesCodec`` adapter for GRIB1 message chunks (``gribx.grib1``)."""
 
     _codec_name: ClassVar[str] = "gribx.grib1"
+    _expected_edition: ClassVar[int | None] = 1
 
 
 @dataclass(frozen=True)
@@ -238,6 +245,7 @@ class Grib2Codec(_BaseGribCodec):
     """Zarr v3 ``BytesBytesCodec`` adapter for GRIB2 message chunks (``gribx.grib2``)."""
 
     _codec_name: ClassVar[str] = "gribx.grib2"
+    _expected_edition: ClassVar[int | None] = 2
 
 
 __all__ = ["Grib1Codec", "Grib2Codec"]
