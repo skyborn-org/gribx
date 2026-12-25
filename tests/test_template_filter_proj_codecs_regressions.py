@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import shutil
 import struct
 import subprocess
 import sys
@@ -41,7 +42,10 @@ def test_issue_238_template_statistical_intervals_beyond_pdt_8_11(pdt: int) -> N
     gid = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
     try:
         eccodes.codes_set(gid, "tablesVersion", 34)
-        eccodes.codes_set(gid, "productDefinitionTemplateNumber", pdt)
+        try:
+            eccodes.codes_set(gid, "productDefinitionTemplateNumber", pdt)
+        except eccodes.FileNotFoundError:
+            pytest.skip(f"installed ecCodes definitions lack PDT 4.{pdt}")
         eccodes.codes_set(gid, "dataDate", 20260401)
         eccodes.codes_set(gid, "dataTime", 0)
         eccodes.codes_set(gid, "forecastTime", 0)
@@ -167,6 +171,11 @@ def test_issue_241_filter_datatime_hhmmss_and_validation(tmp_path: Path) -> None
 
 
 def test_issue_241_filter_endstep_decoupled_from_startstep_vs_eccodes(tmp_path: Path) -> None:
+    exe_sibling = Path(sys.executable).with_name("grib_filter")
+    grib_filter_bin = shutil.which("grib_filter") or (
+        str(exe_sibling) if exe_sibling.exists() else None
+    )
+
     for pdt in (0, 8, 11, 12):
         gid = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
         try:
@@ -183,27 +192,44 @@ def test_issue_241_filter_endstep_decoupled_from_startstep_vs_eccodes(tmp_path: 
 
         src = tmp_path / f"pdt{pdt}.grib2"
         out_gx = tmp_path / f"pdt{pdt}_gx.grib2"
-        out_ec = tmp_path / f"pdt{pdt}_ec.grib2"
-        rfile = tmp_path / f"pdt{pdt}.filt"
         src.write_bytes(raw)
-        rfile.write_text(f'set endStep = 12;\nwrite "{out_ec}";\n', encoding="utf-8")
 
         gribx.filter_grib(src, rules=f'set endStep = 12;\nwrite "{out_gx}";')
-        proc = subprocess.run(
-            [str(Path(sys.executable).with_name("grib_filter")), str(rfile), str(src)],
-            capture_output=True,
-            text=True,
-        )
-        assert proc.returncode == 0, proc.stderr
 
         gid_gx = eccodes.codes_new_from_message(out_gx.read_bytes())
-        gid_ec = eccodes.codes_new_from_message(out_ec.read_bytes())
+        gid_ec = eccodes.codes_new_from_message(raw)
         try:
+            eccodes.codes_set(gid_ec, "endStep", 12)
+            expected_start = 12 if pdt == 0 else 0
+            expected_range = "12" if pdt == 0 else "0-12"
+            assert eccodes.codes_get(gid_gx, "startStep") == expected_start
+            assert eccodes.codes_get(gid_gx, "endStep") == 12
+            assert eccodes.codes_get(gid_gx, "stepRange") == expected_range
             for key in ("startStep", "endStep", "stepRange", "validityDate", "validityTime"):
                 assert eccodes.codes_get(gid_gx, key) == eccodes.codes_get(gid_ec, key)
         finally:
             eccodes.codes_release(gid_gx)
             eccodes.codes_release(gid_ec)
+
+        if grib_filter_bin is not None:
+            out_ec = tmp_path / f"pdt{pdt}_ec.grib2"
+            rfile = tmp_path / f"pdt{pdt}.filt"
+            rfile.write_text(f'set endStep = 12;\nwrite "{out_ec}";\n', encoding="utf-8")
+            proc = subprocess.run(
+                [grib_filter_bin, str(rfile), str(src)],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stderr
+
+            gid_gx2 = eccodes.codes_new_from_message(out_gx.read_bytes())
+            gid_ec2 = eccodes.codes_new_from_message(out_ec.read_bytes())
+            try:
+                for key in ("startStep", "endStep", "stepRange", "validityDate", "validityTime"):
+                    assert eccodes.codes_get(gid_gx2, key) == eccodes.codes_get(gid_ec2, key)
+            finally:
+                eccodes.codes_release(gid_gx2)
+                eccodes.codes_release(gid_ec2)
 
 
 def test_issue_241_space_view_j_points_are_consecutive(tmp_path: Path) -> None:
