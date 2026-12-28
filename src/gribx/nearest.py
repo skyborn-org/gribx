@@ -55,19 +55,27 @@ def _extract_pair_from_dataset(ds: Any) -> tuple[Any, Any] | None:
     return None
 
 
+def _format_coord_source_desc(source: Any) -> str:
+    if isinstance(source, GribIndex):
+        return "GRIB coords GribIndex"
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return f"GRIB coords source {type(source).__name__}({len(source)} bytes)"
+    return f"GRIB coords source {source!r}"
+
+
 def _resolve_from_coord_index(
     grib_index: GribIndex,
     coord_idx: GribIndex,
-    err_msg: str,
+    source: Any,
 ) -> bool:
     has_unstructured, injected = grib_index.inject_unstructured_coords_from(coord_idx)
     if injected:
         return True
     if has_unstructured:
-        raise ValueError(err_msg)
+        raise ValueError(f"{_format_coord_source_desc(source)} has no paired coordinate messages")
     pair = coord_idx.extract_unstructured_coords()
     if pair is None:
-        raise ValueError(err_msg)
+        raise ValueError(f"{_format_coord_source_desc(source)} has no paired coordinate messages")
     grib_index.set_unstructured_coords(pair[0], pair[1])
     return True
 
@@ -99,11 +107,7 @@ def _resolve_unstructured_coords(
     if coords is not None:
         pair: tuple[Any, Any] | None = None
         if isinstance(coords, GribIndex):
-            return _resolve_from_coord_index(
-                grib_index,
-                coords,
-                "GRIB coords GribIndex has no paired coordinate messages",
-            )
+            return _resolve_from_coord_index(grib_index, coords, coords)
         if hasattr(coords, "coords") and hasattr(coords, "data_vars"):
             pair = _extract_pair_from_dataset(coords)
             if pair is None:
@@ -145,11 +149,7 @@ def _resolve_unstructured_coords(
                     definitions_path=definitions_path,
                     skip_corrupted=skip_corrupted,
                 )
-                return _resolve_from_coord_index(
-                    grib_index,
-                    c_idx,
-                    f"GRIB coords source {coords!r} has no paired coordinate messages",
-                )
+                return _resolve_from_coord_index(grib_index, c_idx, coords)
         else:
             raise TypeError(f"unsupported coords type {type(coords).__name__}")
 
