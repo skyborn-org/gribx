@@ -1775,7 +1775,7 @@ def test_unstructured_icon_dataset_case_insensitive_disambiguation_and_precedenc
     with gribx.open_dataset(msg_vert4, coords=ds_uuid) as ds_u_match:
         np.testing.assert_allclose(ds_u_match["latitude"].values, lat_v4)
 
-    # 3. Explicit coords= override precedence over embedded paired GRIB coords
+    # 3. Explicit coords= override precedence over embedded paired GRIB coords (fresh and cached GribIndex)
     embedded_msg = (
         msg_vert4
         + _encode_wmo_unstructured_coord(lat_v4, parameter_number=1, uuid=uuid_a, grid_ref=2)
@@ -1790,6 +1790,20 @@ def test_unstructured_icon_dataset_case_insensitive_disambiguation_and_precedenc
     ) as ds_override:
         np.testing.assert_allclose(ds_override["latitude"].values, override_lat)
         np.testing.assert_allclose(ds_override["longitude"].values, override_lon)
+
+    idx_cached_override = gribx.GribIndex.from_bytes(embedded_msg)
+    cached_spec = idx_cached_override.grid_spec(0, include_coords=True)
+    np.testing.assert_allclose(cached_spec["latitudes"], lat_v4, atol=1e-4)
+    pts_override = gribx.nearest_points(
+        idx_cached_override,
+        71.0,
+        171.0,
+        k=1,
+        coords=(override_lat, override_lon),
+    )
+    assert pts_override[0]["index"] == 0
+    assert pts_override[0]["lat"] == pytest.approx(71.0, abs=1e-6)
+    assert pts_override[0]["lon"] == pytest.approx(171.0, abs=1e-6)
 
     # 4. Exact WMO (uuid, ref) beats an earlier wildcard (uuid=0, ref=0) WMO pair in GRIB
     zero_uuid = "0" * 32
@@ -1811,6 +1825,7 @@ def test_unstructured_icon_dataset_case_insensitive_disambiguation_and_precedenc
     np.testing.assert_allclose(spec_priority["longitudes"], lon_v4, atol=1e-4)
 
     # 4b. Non-WMO shortName fallback with unset ref=0 avoids prefer_local=False/True vertex/edge inversion
+    # and prefers exact (uuid, ref) over an earlier wildcard shortName pair
     overlay_dir = tmp_path / "defs_staggered_sn"
     local_dir = overlay_dir / "grib2" / "localConcepts" / "edzw"
     local_dir.mkdir(parents=True)
@@ -1826,19 +1841,21 @@ def test_unstructured_icon_dataset_case_insensitive_disambiguation_and_precedenc
         "'ulat' = {\n  discipline = 0 ;\n  parameterCategory = 192 ;\n  parameterNumber = 30 ;\n}\n"
         "'ulon' = {\n  discipline = 0 ;\n  parameterCategory = 192 ;\n  parameterNumber = 31 ;\n}\n"
         "'vlat' = {\n  discipline = 0 ;\n  parameterCategory = 192 ;\n  parameterNumber = 20 ;\n}\n"
-        "'vlon' = {\n  discipline = 0 ;\n  parameterCategory = 192 ;\n  parameterNumber = 21 ;\n}\n",
+        "'vlon' = {\n  discipline = 0 ;\n  parameterCategory = 192 ;\n  parameterNumber = 21 ;\n}\n"
+        "'tlat' = {\n  discipline = 0 ;\n  parameterCategory = 192 ;\n  parameterNumber = 32 ;\n}\n"
+        "'tlon' = {\n  discipline = 0 ;\n  parameterCategory = 192 ;\n  parameterNumber = 33 ;\n}\n",
         encoding="utf-8",
     )
 
-    def _unset_ref_coord(vals: np.ndarray, pnum: int) -> bytes:
+    def _custom_sn_coord(vals: np.ndarray, pnum: int, *, uuid_str: str = uuid_a, grid_ref: int = 0) -> bytes:
         return gribx.encode_grib2_message(
             vals,
             {
                 "gridType": "unstructured_grid",
                 "numberOfPoints": int(vals.size),
                 "numberOfGridUsed": 26,
-                "numberOfGridInReference": 0,
-                "uuidOfHGrid": uuid_a,
+                "numberOfGridInReference": grid_ref,
+                "uuidOfHGrid": uuid_str,
                 "centre": 78,
                 "tablesVersion": 34,
                 "discipline": 0,
@@ -1857,10 +1874,10 @@ def test_unstructured_icon_dataset_case_insensitive_disambiguation_and_precedenc
     dwd_sn_bytes = (
         msg_vert4
         + msg_edge4
-        + _unset_ref_coord(lat_v4, 20)
-        + _unset_ref_coord(lon_v4, 21)
-        + _unset_ref_coord(lat_e4, 22)
-        + _unset_ref_coord(lon_e4, 23)
+        + _custom_sn_coord(lat_v4, 20)
+        + _custom_sn_coord(lon_v4, 21)
+        + _custom_sn_coord(lat_e4, 22)
+        + _custom_sn_coord(lon_e4, 23)
     )
     idx_dwd_sn = gribx.GribIndex.from_bytes(
         dwd_sn_bytes,
@@ -1871,13 +1888,14 @@ def test_unstructured_icon_dataset_case_insensitive_disambiguation_and_precedenc
     np.testing.assert_allclose(idx_dwd_sn.grid_spec(1, include_coords=True)["latitudes"], lat_e4, atol=1e-4)
 
     # Under prefer_local=False: pnum 30/31 is ulat/ulon (vertex, ref=2) and 20/21 is vlat/vlon (edge, ref=3)
+    # Also verify exact (uuid, ref=2) tlat/tlon beats earlier wildcard (uuid=0, ref=0) ulat/ulon
     wmo_sn_bytes = (
         msg_vert4
         + msg_edge4
-        + _unset_ref_coord(lat_v4, 30)
-        + _unset_ref_coord(lon_v4, 31)
-        + _unset_ref_coord(lat_e4, 20)
-        + _unset_ref_coord(lon_e4, 21)
+        + _custom_sn_coord(lat_v4, 30)
+        + _custom_sn_coord(lon_v4, 31)
+        + _custom_sn_coord(lat_e4, 20)
+        + _custom_sn_coord(lon_e4, 21)
     )
     idx_wmo_sn = gribx.GribIndex.from_bytes(
         wmo_sn_bytes,
@@ -1887,7 +1905,21 @@ def test_unstructured_icon_dataset_case_insensitive_disambiguation_and_precedenc
     np.testing.assert_allclose(idx_wmo_sn.grid_spec(0, include_coords=True)["latitudes"], lat_v4, atol=1e-4)
     np.testing.assert_allclose(idx_wmo_sn.grid_spec(1, include_coords=True)["latitudes"], lat_e4, atol=1e-4)
 
-    # 5. NetCDF companion file disambiguation when netCDF4 is available
+    wmo_exact_over_wild = (
+        msg_vert4
+        + _custom_sn_coord(np.array([0.0, 0.0, 0.0, 0.0]), 30, uuid_str=zero_uuid, grid_ref=0)
+        + _custom_sn_coord(np.array([0.0, 0.0, 0.0, 0.0]), 31, uuid_str=zero_uuid, grid_ref=0)
+        + _custom_sn_coord(lat_v4, 32, uuid_str=uuid_a, grid_ref=2)
+        + _custom_sn_coord(lon_v4, 33, uuid_str=uuid_a, grid_ref=2)
+    )
+    idx_sn_exact = gribx.GribIndex.from_bytes(
+        wmo_exact_over_wild,
+        prefer_local=False,
+        definitions_path=[str(overlay_dir)],
+    )
+    np.testing.assert_allclose(idx_sn_exact.grid_spec(0, include_coords=True)["latitudes"], lat_v4, atol=1e-4)
+
+    # 5. NetCDF companion file disambiguation when netCDF4 is available (including np.int64 attr ref)
     try:
         import netCDF4  # noqa: F401
     except ImportError:
@@ -1898,6 +1930,19 @@ def test_unstructured_icon_dataset_case_insensitive_disambiguation_and_precedenc
         pts_nc = gribx.nearest_points(staggered_path, 24.9, 90.1, k=1, index=1, coords=nc_path)
         assert pts_nc[0]["index"] == 4
         assert pts_nc[0]["lat"] == pytest.approx(25.0, abs=1e-6)
+
+        nc_attr_path = tmp_path / "icon_grid_np_int_attr.nc"
+        xr.Dataset(
+            {
+                "clat": ("p", lat_cell, {"numberOfGridInReference": 1}),
+                "clon": ("p", lon_cell, {"numberOfGridInReference": 1}),
+                "vlat": ("p", lat_v4, {"numberOfGridInReference": 2}),
+                "vlon": ("p", lon_v4, {"numberOfGridInReference": 2}),
+            }
+        ).to_netcdf(nc_attr_path)
+        with gribx.open_dataset(msg_vert4, coords=nc_attr_path) as ds_nc_attr:
+            np.testing.assert_allclose(ds_nc_attr["latitude"].values, lat_v4)
+            np.testing.assert_allclose(ds_nc_attr["longitude"].values, lon_v4)
 
 
 

@@ -5077,16 +5077,28 @@ impl UnstructuredCoordScan {
         }
         first_compatible_coord_pair(&self.wmo_lats, &self.wmo_lons, target_uuid, target_ref)
             .or_else(|| {
-                short_name_pair_search_order(target_ref, prefer_local)
-                    .into_iter()
-                    .find_map(|i| {
-                        first_compatible_coord_pair(
-                            &self.sn_lats[i],
-                            &self.sn_lons[i],
-                            target_uuid,
-                            target_ref,
-                        )
-                    })
+                let mut best: Option<(
+                    u8,
+                    &UnstructuredCoordCandidate,
+                    &UnstructuredCoordCandidate,
+                )> = None;
+                for i in short_name_pair_search_order(target_ref, prefer_local) {
+                    if let Some((lat, lon)) = first_compatible_coord_pair(
+                        &self.sn_lats[i],
+                        &self.sn_lons[i],
+                        target_uuid,
+                        target_ref,
+                    ) {
+                        let score = pair_match_specificity(lat, lon, target_uuid, target_ref);
+                        if best.is_none_or(|(best_score, _, _)| score > best_score) {
+                            best = Some((score, lat, lon));
+                            if is_exact_coord_match(lat, lon, target_uuid, target_ref) {
+                                return Some((lat, lon));
+                            }
+                        }
+                    }
+                }
+                best.map(|(_, lat, lon)| (lat, lon))
             })
     }
 }
@@ -5099,11 +5111,29 @@ fn insert_unstructured_pair(
     grid_hash: Option<&str>,
     grid_ref: Option<u8>,
 ) {
+    let ref_key = grid_ref.filter(|&r| r != 0);
     if grid_hash.is_none() && uuid.is_none() {
-        guard.default = Some(pair);
+        let pair_len = pair.0.len();
+        if let Some(rk) = ref_key {
+            for m in metas {
+                if m.grid.number_of_points == pair_len && unstructured_ref_opt(&m.grid) == Some(rk)
+                {
+                    guard.by_hash.insert(
+                        m.md5_grid_section.clone(),
+                        (Arc::clone(&pair.0), Arc::clone(&pair.1)),
+                    );
+                    if let Some(u) = unstructured_uuid_opt(&m.grid) {
+                        guard.by_uuid.remove(&(u, Some(rk)));
+                    }
+                }
+            }
+        } else {
+            guard.by_hash.retain(|_, (lats, _)| lats.len() != pair_len);
+            guard.by_uuid.retain(|_, (lats, _)| lats.len() != pair_len);
+            guard.default = Some(pair);
+        }
         return;
     }
-    let ref_key = grid_ref.filter(|&r| r != 0);
     if let Some(gh) = grid_hash {
         let gh_norm = gh.trim().to_ascii_lowercase();
         if !gh_norm.is_empty() {

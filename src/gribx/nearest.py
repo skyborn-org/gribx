@@ -8,6 +8,7 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from numbers import Integral
 from typing import Any, Literal, overload
 
 from . import GribIndex, _open_lightweight_grib_index
@@ -96,7 +97,7 @@ def _extract_var_length(obj: Any) -> int | None:
     if isinstance(obj, Sequence) and not isinstance(obj, (str, bytes, bytearray)):
         return len(obj)
     size = getattr(obj, "size", None)
-    if isinstance(size, int) and not isinstance(size, bool):
+    if isinstance(size, Integral) and not isinstance(size, bool):
         return int(size)
     return None
 
@@ -109,7 +110,7 @@ def _extract_int_attr(attrs: Mapping[str, Any] | None, *keys: str) -> int | None
         val = attrs.get(key)
         if val is None:
             val = lower_attrs.get(key.lower())
-        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        if isinstance(val, Integral) and not isinstance(val, bool) and int(val) > 0:
             return int(val)
     return None
 
@@ -317,26 +318,6 @@ def _select_coord_candidate(
     return max(pool, key=_score)
 
 
-def _extract_pair_from_dataset(
-    ds: Any,
-    *,
-    target_npts: int | None = None,
-    target_uuid: str | None = None,
-    target_ref: int | None = None,
-    prefer_local: bool = False,
-) -> tuple[Any, Any] | None:
-    candidates = _collect_dataset_coord_candidates(ds, prefer_local=prefer_local)
-    selected = _select_coord_candidate(
-        candidates,
-        target_npts=target_npts,
-        target_uuid=target_uuid,
-        target_ref=target_ref,
-    )
-    if selected is None:
-        return None
-    return _coord_values_in_degrees(selected.lat_obj), _coord_values_in_degrees(selected.lon_obj)
-
-
 def _collect_unstructured_targets(grib_index: GribIndex) -> list[_UnstructuredGridTarget]:
     has_unstructured_fn = getattr(grib_index, "has_unstructured_grids", None)
     if callable(has_unstructured_fn) and not has_unstructured_fn():
@@ -347,11 +328,15 @@ def _collect_unstructured_targets(grib_index: GribIndex) -> list[_UnstructuredGr
 
     def _add_target(md5: Any, npts: Any, raw_uuid: Any, raw_ref: Any) -> None:
         md5_norm = md5.strip().lower() if isinstance(md5, str) and md5 and md5 != "undef" else None
-        npts_int = int(npts) if isinstance(npts, int) and not isinstance(npts, bool) and npts > 0 else None
+        npts_int = (
+            int(npts)
+            if isinstance(npts, Integral) and not isinstance(npts, bool) and int(npts) > 0
+            else None
+        )
         uuid_norm = _normalize_uuid_hex(raw_uuid)
         ref_int = (
             int(raw_ref)
-            if isinstance(raw_ref, int) and not isinstance(raw_ref, bool) and raw_ref > 0
+            if isinstance(raw_ref, Integral) and not isinstance(raw_ref, bool) and int(raw_ref) > 0
             else None
         )
         key = (md5_norm, npts_int, uuid_norm, ref_int)
