@@ -3102,9 +3102,9 @@ class Dataset:
                 return idx
         raise RuntimeError("Dataset has no underlying GribIndex for metadata inspection")
 
-    def grid_spec(self, index: int = 0) -> dict[str, Any]:
+    def grid_spec(self, index: int = 0, include_coords: bool = False) -> dict[str, Any]:
         """Return pure-Python structured grid metadata for submessage ``index``."""
-        return self._resolve_grib_index().grid_spec(index)
+        return self._resolve_grib_index().grid_spec(index, include_coords=include_coords)
 
     def vertical_coords(
         self,

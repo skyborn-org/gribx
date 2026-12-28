@@ -1513,4 +1513,392 @@ def test_set_unstructured_coords_updates_hash_and_uuid_ref() -> None:
     np.testing.assert_allclose(c_both_1["latitudes"], lat1)
 
 
+def test_grid_spec_include_coords_unstructured_roundtrip_and_wrappers(tmp_path: Path) -> None:
+    import gribx
+
+    uuid_shared = "12345678-9abc-def0-1234-56789abcdef0"
+    lat_cell = np.array([5.0, 15.0, 25.0, 35.0], dtype=np.float64)
+    lon_cell = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float64)
+    lat_vert = np.array([-10.0, -20.0, -30.0, -40.0, -50.0, -60.0], dtype=np.float64)
+    lon_vert = np.array([100.0, 110.0, 120.0, 130.0, 140.0, 150.0], dtype=np.float64)
+
+    msg_cell = _synthetic_icon_message(
+        np.array([280.0, 281.0, 282.0, 283.0], dtype=np.float64),
+        short_name="t",
+        uuid=uuid_shared,
+        numberOfGridInReference=1,
+    )
+    msg_vert = _synthetic_icon_message(
+        np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float64),
+        short_name="u",
+        uuid=uuid_shared,
+        numberOfGridInReference=2,
+    )
+
+    # 1. Unresolved unstructured grid omits coordinates even when include_coords=True
+    idx_raw = gribx.GribIndex.from_bytes(msg_cell + msg_vert)
+    spec_default = idx_raw.grid_spec(0)
+    assert "latitudes" not in spec_default
+    assert "longitudes" not in spec_default
+    spec_unresolved = idx_raw.grid_spec(0, include_coords=True)
+    assert spec_unresolved["family"] == "unstructured"
+    assert "latitudes" not in spec_unresolved
+    assert "longitudes" not in spec_unresolved
+
+    # 2. Regular grid with include_coords=True stays clean without error
+    reg_raw = gribx.encode_grib2_message(
+        np.zeros((2, 3), dtype=np.float64),
+        {
+            "gridType": "regular_ll",
+            "Ni": 3,
+            "Nj": 2,
+            "latitudeOfFirstGridPointInDegrees": 10.0,
+            "latitudeOfLastGridPointInDegrees": 0.0,
+            "longitudeOfFirstGridPointInDegrees": 0.0,
+            "longitudeOfLastGridPointInDegrees": 20.0,
+            "iDirectionIncrementInDegrees": 10.0,
+            "jDirectionIncrementInDegrees": 10.0,
+            "shortName": "t",
+            "typeOfLevel": "surface",
+            "level": 0,
+            "dataDate": 20240601,
+            "dataTime": 0,
+        },
+        packing="simple",
+        bits_per_value=16,
+    )
+    spec_reg = gribx.grid_spec(reg_raw, include_coords=True)
+    assert spec_reg["family"] == "regular_ll"
+    assert "latitudes" not in spec_reg
+
+    # 3. Bound set_unstructured_coords round-trips via grid_spec(..., include_coords=True)
+    idx_raw.set_unstructured_coords(lat_cell, lon_cell, uuid=uuid_shared, number_of_grid_in_reference=1)
+    idx_raw.set_unstructured_coords(lat_vert, lon_vert, uuid=uuid_shared, number_of_grid_in_reference=2)
+
+    assert "latitudes" not in idx_raw.grid_spec(0)
+    assert "latitudes" not in gribx.grid_spec(idx_raw, 0)
+
+    spec_c = idx_raw.grid_spec(0, include_coords=True)
+    spec_v = gribx.grid_spec(idx_raw, 1, include_coords=True)
+    assert isinstance(spec_c["latitudes"], np.ndarray) and spec_c["latitudes"].dtype == np.float64
+    np.testing.assert_allclose(spec_c["latitudes"], lat_cell)
+    np.testing.assert_allclose(spec_c["longitudes"], lon_cell)
+    np.testing.assert_allclose(spec_v["latitudes"], lat_vert)
+    np.testing.assert_allclose(spec_v["longitudes"], lon_vert)
+
+    # 4. Field, FieldList, and Dataset wrappers forward include_coords cleanly
+    combined_path = tmp_path / "paired_staggered.grib2"
+    combined_path.write_bytes(
+        msg_cell
+        + msg_vert
+        + _encode_wmo_unstructured_coord(lat_cell, parameter_number=1, uuid=uuid_shared, grid_ref=1)
+        + _encode_wmo_unstructured_coord(lon_cell, parameter_number=2, uuid=uuid_shared, grid_ref=1)
+        + _encode_wmo_unstructured_coord(lat_vert, parameter_number=1, uuid=uuid_shared, grid_ref=2)
+        + _encode_wmo_unstructured_coord(lon_vert, parameter_number=2, uuid=uuid_shared, grid_ref=2)
+    )
+    fl = gribx.open_fieldlist(combined_path)
+    assert "latitudes" not in fl[0].grid_spec()
+    assert "latitudes" not in fl.grid_spec(0)
+    fl_spec_v = fl.grid_spec(1, include_coords=True)
+    f0_spec = fl[0].grid_spec(include_coords=True)
+    np.testing.assert_allclose(f0_spec["latitudes"], lat_cell, atol=1e-4)
+    np.testing.assert_allclose(fl_spec_v["latitudes"], lat_vert, atol=1e-4)
+    np.testing.assert_allclose(gribx.grid_spec(fl[1], include_coords=True)["longitudes"], lon_vert, atol=1e-4)
+
+    hc_ds = gribx.open_file(combined_path, filter_by_keys={"shortName": "u"})
+    assert "latitudes" not in hc_ds.grid_spec()
+    hc_spec = gribx.grid_spec(hc_ds, include_coords=True)
+    np.testing.assert_allclose(hc_spec["latitudes"], lat_vert, atol=1e-4)
+    np.testing.assert_allclose(hc_spec["longitudes"], lon_vert, atol=1e-4)
+
+
+def test_unstructured_icon_dataset_case_insensitive_disambiguation_and_precedence(
+    tmp_path: Path,
+) -> None:
+    import gribx
+
+    uuid_a = "12345678-9abc-def0-1234-56789abcdef0"
+    uuid_b = "fedcba98-7654-3210-fedc-ba9876543210"
+
+    lat_cell = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float64)
+    lon_cell = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    lat_vert = np.array([-15.0, -5.0, 5.0, 15.0, 25.0, 35.0], dtype=np.float64)
+    lon_vert = np.array([50.0, 60.0, 70.0, 80.0, 90.0, 100.0], dtype=np.float64)
+    lat_edge = np.array([-45.0, -35.0, -25.0, -15.0, -5.0, 5.0, 15.0, 25.0, 35.0], dtype=np.float64)
+    lon_edge = np.array([200.0, 210.0, 220.0, 230.0, 240.0, 250.0, 260.0, 270.0, 280.0], dtype=np.float64)
+
+    msg_cell = _synthetic_icon_message(
+        np.array([280.0, 281.0, 282.0, 283.0], dtype=np.float64),
+        short_name="t",
+        uuid=uuid_a,
+        numberOfGridInReference=1,
+    )
+    msg_vert = _synthetic_icon_message(
+        np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float64),
+        short_name="u",
+        uuid=uuid_a,
+        numberOfGridInReference=2,
+    )
+    msg_edge = _synthetic_icon_message(
+        np.array([10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0], dtype=np.float64),
+        short_name="v",
+        uuid=uuid_a,
+        numberOfGridInReference=3,
+    )
+    staggered_path = tmp_path / "icon_staggered_fields.grib2"
+    staggered_path.write_bytes(msg_cell + msg_vert + msg_edge)
+
+    # 1. Companion xarray Dataset with uppercase CLAT/CLON, VLAT/VLON, ELAT/ELON in radians
+    ds_icon = xr.Dataset(
+        {
+            "CLAT": ("cell", np.deg2rad(lat_cell), {"units": "radian"}),
+            "CLON": ("cell", np.deg2rad(lon_cell), {"units": "radian"}),
+            "VLAT": ("vertex", np.deg2rad(lat_vert), {"units": "radians"}),
+            "VLON": ("vertex", np.deg2rad(lon_vert), {"units": "radians"}),
+            "ELAT": ("edge", np.deg2rad(lat_edge), {"units": "rad"}),
+            "ELON": ("edge", np.deg2rad(lon_edge), {"units": "rad"}),
+        }
+    )
+
+    for prefer_local in (False, True):
+        pts_v = gribx.nearest_points(
+            staggered_path,
+            24.9,
+            90.1,
+            k=1,
+            index=1,
+            prefer_local=prefer_local,
+            coords=ds_icon,
+        )
+        assert pts_v[0]["index"] == 4
+        assert pts_v[0]["lat"] == pytest.approx(25.0, abs=1e-6)
+        assert pts_v[0]["lon"] == pytest.approx(90.0, abs=1e-6)
+
+        pts_e = gribx.nearest_points(
+            staggered_path,
+            -34.9,
+            210.1,
+            k=1,
+            index=2,
+            prefer_local=prefer_local,
+            coords=ds_icon,
+        )
+        assert pts_e[0]["index"] == 1
+        assert pts_e[0]["lat"] == pytest.approx(-35.0, abs=1e-6)
+        assert pts_e[0]["lon"] == pytest.approx(210.0, abs=1e-6)
+
+    with gribx.open_dataset(
+        staggered_path,
+        filter_by_keys={"shortName": "u"},
+        coords=ds_icon,
+    ) as ds_v:
+        np.testing.assert_allclose(ds_v["latitude"].values, lat_vert, atol=1e-10)
+        np.testing.assert_allclose(ds_v["longitude"].values, lon_vert, atol=1e-10)
+
+    with gribx.open_dataset(
+        staggered_path,
+        filter_by_keys={"shortName": "v"},
+        coords=ds_icon,
+    ) as ds_e:
+        np.testing.assert_allclose(ds_e["latitude"].values, lat_edge, atol=1e-10)
+        np.testing.assert_allclose(ds_e["longitude"].values, lon_edge, atol=1e-10)
+
+    # Mapping with uppercase VLAT/VLON / ELAT/ELON works identically
+    pts_map = gribx.nearest_points(
+        msg_edge,
+        -34.9,
+        210.1,
+        k=1,
+        coords={"ELAT": xr.DataArray(np.deg2rad(lat_edge), attrs={"units": "rad"}), "ELON": xr.DataArray(np.deg2rad(lon_edge), attrs={"units": "rad"})},
+    )
+    assert pts_map[0]["index"] == 1
+
+    # 2. Equal numberOfPoints disambiguates by numberOfGridInReference & uuidOfHGrid
+    lat_v4 = np.array([-1.0, -2.0, -3.0, -4.0], dtype=np.float64)
+    lon_v4 = np.array([61.0, 62.0, 63.0, 64.0], dtype=np.float64)
+    lat_e4 = np.array([-21.0, -22.0, -23.0, -24.0], dtype=np.float64)
+    lon_e4 = np.array([161.0, 162.0, 163.0, 164.0], dtype=np.float64)
+    msg_vert4 = _synthetic_icon_message(
+        np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64),
+        short_name="u",
+        uuid=uuid_a,
+        numberOfGridInReference=2,
+    )
+    msg_edge4 = _synthetic_icon_message(
+        np.array([5.0, 6.0, 7.0, 8.0], dtype=np.float64),
+        short_name="v",
+        uuid=uuid_a,
+        numberOfGridInReference=3,
+    )
+    ds_equal_npts = xr.Dataset(
+        {
+            "CLAT": ("p", lat_cell),
+            "CLON": ("p", lon_cell),
+            "VLAT": ("p", lat_v4),
+            "VLON": ("p", lon_v4),
+            "ELAT": ("p", lat_e4),
+            "ELON": ("p", lon_e4),
+        }
+    )
+    with gribx.open_dataset(msg_vert4, coords=ds_equal_npts) as ds_eq_v:
+        np.testing.assert_allclose(ds_eq_v["latitude"].values, lat_v4)
+        np.testing.assert_allclose(ds_eq_v["longitude"].values, lon_v4)
+    with gribx.open_dataset(msg_edge4, coords=ds_equal_npts) as ds_eq_e:
+        np.testing.assert_allclose(ds_eq_e["latitude"].values, lat_e4)
+        np.testing.assert_allclose(ds_eq_e["longitude"].values, lon_e4)
+
+    # WMO convention Dataset (tlat/ulat/vlat, no elat) resolves vlat as edge (ref=3) and ulat as vertex (ref=2)
+    ds_wmo_names = xr.Dataset(
+        {
+            "tlat": ("p", lat_cell),
+            "tlon": ("p", lon_cell),
+            "ulat": ("p", lat_v4),
+            "ulon": ("p", lon_v4),
+            "vlat": ("p", lat_e4),
+            "vlon": ("p", lon_e4),
+        }
+    )
+    with gribx.open_dataset(msg_vert4, coords=ds_wmo_names) as ds_wmo_v:
+        np.testing.assert_allclose(ds_wmo_v["latitude"].values, lat_v4)
+    with gribx.open_dataset(msg_edge4, coords=ds_wmo_names) as ds_wmo_e:
+        np.testing.assert_allclose(ds_wmo_e["latitude"].values, lat_e4)
+
+    # uuidOfHGrid disambiguation when multiple pairs share numberOfPoints
+    ds_uuid = xr.Dataset(
+        {
+            "clat": ("p", lat_cell, {"uuidOfHGrid": uuid_b}),
+            "clon": ("p", lon_cell, {"uuidOfHGrid": uuid_b}),
+            "vlat": ("p", lat_v4, {"uuidOfHGrid": uuid_a, "numberOfGridInReference": 2}),
+            "vlon": ("p", lon_v4, {"uuidOfHGrid": uuid_a, "numberOfGridInReference": 2}),
+        }
+    )
+    with gribx.open_dataset(msg_vert4, coords=ds_uuid) as ds_u_match:
+        np.testing.assert_allclose(ds_u_match["latitude"].values, lat_v4)
+
+    # 3. Explicit coords= override precedence over embedded paired GRIB coords
+    embedded_msg = (
+        msg_vert4
+        + _encode_wmo_unstructured_coord(lat_v4, parameter_number=1, uuid=uuid_a, grid_ref=2)
+        + _encode_wmo_unstructured_coord(lon_v4, parameter_number=2, uuid=uuid_a, grid_ref=2)
+    )
+    override_lat = np.array([71.0, 72.0, 73.0, 74.0], dtype=np.float64)
+    override_lon = np.array([171.0, 172.0, 173.0, 174.0], dtype=np.float64)
+    with gribx.open_dataset(
+        embedded_msg,
+        filter_by_keys={"shortName": "u"},
+        coords={"VLAT": override_lat, "VLON": override_lon},
+    ) as ds_override:
+        np.testing.assert_allclose(ds_override["latitude"].values, override_lat)
+        np.testing.assert_allclose(ds_override["longitude"].values, override_lon)
+
+    # 4. Exact WMO (uuid, ref) beats an earlier wildcard (uuid=0, ref=0) WMO pair in GRIB
+    zero_uuid = "0" * 32
+    wildcard_coords = (
+        _encode_wmo_unstructured_coord(
+            np.array([0.0, 0.0, 0.0, 0.0]), parameter_number=1, uuid=zero_uuid, grid_ref=0
+        )
+        + _encode_wmo_unstructured_coord(
+            np.array([0.0, 0.0, 0.0, 0.0]), parameter_number=2, uuid=zero_uuid, grid_ref=0
+        )
+    )
+    exact_coords = (
+        _encode_wmo_unstructured_coord(lat_v4, parameter_number=1, uuid=uuid_a, grid_ref=2)
+        + _encode_wmo_unstructured_coord(lon_v4, parameter_number=2, uuid=uuid_a, grid_ref=2)
+    )
+    idx_priority = gribx.GribIndex.from_bytes(msg_vert4 + wildcard_coords + exact_coords)
+    spec_priority = idx_priority.grid_spec(0, include_coords=True)
+    np.testing.assert_allclose(spec_priority["latitudes"], lat_v4, atol=1e-4)
+    np.testing.assert_allclose(spec_priority["longitudes"], lon_v4, atol=1e-4)
+
+    # 4b. Non-WMO shortName fallback with unset ref=0 avoids prefer_local=False/True vertex/edge inversion
+    overlay_dir = tmp_path / "defs_staggered_sn"
+    local_dir = overlay_dir / "grib2" / "localConcepts" / "edzw"
+    local_dir.mkdir(parents=True)
+    (local_dir / "shortName.def").write_text(
+        "'VLAT' = {\n  discipline = 0 ;\n  parameterCategory = 192 ;\n  parameterNumber = 20 ;\n}\n"
+        "'VLON' = {\n  discipline = 0 ;\n  parameterCategory = 192 ;\n  parameterNumber = 21 ;\n}\n"
+        "'ELAT' = {\n  discipline = 0 ;\n  parameterCategory = 192 ;\n  parameterNumber = 22 ;\n}\n"
+        "'ELON' = {\n  discipline = 0 ;\n  parameterCategory = 192 ;\n  parameterNumber = 23 ;\n}\n",
+        encoding="utf-8",
+    )
+    grib2_dir = overlay_dir / "grib2"
+    (grib2_dir / "shortName.def").write_text(
+        "'ulat' = {\n  discipline = 0 ;\n  parameterCategory = 192 ;\n  parameterNumber = 30 ;\n}\n"
+        "'ulon' = {\n  discipline = 0 ;\n  parameterCategory = 192 ;\n  parameterNumber = 31 ;\n}\n"
+        "'vlat' = {\n  discipline = 0 ;\n  parameterCategory = 192 ;\n  parameterNumber = 20 ;\n}\n"
+        "'vlon' = {\n  discipline = 0 ;\n  parameterCategory = 192 ;\n  parameterNumber = 21 ;\n}\n",
+        encoding="utf-8",
+    )
+
+    def _unset_ref_coord(vals: np.ndarray, pnum: int) -> bytes:
+        return gribx.encode_grib2_message(
+            vals,
+            {
+                "gridType": "unstructured_grid",
+                "numberOfPoints": int(vals.size),
+                "numberOfGridUsed": 26,
+                "numberOfGridInReference": 0,
+                "uuidOfHGrid": uuid_a,
+                "centre": 78,
+                "tablesVersion": 34,
+                "discipline": 0,
+                "parameterCategory": 192,
+                "parameterNumber": pnum,
+                "typeOfLevel": "surface",
+                "level": 0,
+                "dataDate": 20240601,
+                "dataTime": 0,
+            },
+            packing="ieee",
+            precision=2,
+        )
+
+    # Under prefer_local=True: pnum 20/21 is VLAT/VLON (vertex, ref=2) and 22/23 is ELAT/ELON (edge, ref=3)
+    dwd_sn_bytes = (
+        msg_vert4
+        + msg_edge4
+        + _unset_ref_coord(lat_v4, 20)
+        + _unset_ref_coord(lon_v4, 21)
+        + _unset_ref_coord(lat_e4, 22)
+        + _unset_ref_coord(lon_e4, 23)
+    )
+    idx_dwd_sn = gribx.GribIndex.from_bytes(
+        dwd_sn_bytes,
+        prefer_local=True,
+        definitions_path=[str(overlay_dir)],
+    )
+    np.testing.assert_allclose(idx_dwd_sn.grid_spec(0, include_coords=True)["latitudes"], lat_v4, atol=1e-4)
+    np.testing.assert_allclose(idx_dwd_sn.grid_spec(1, include_coords=True)["latitudes"], lat_e4, atol=1e-4)
+
+    # Under prefer_local=False: pnum 30/31 is ulat/ulon (vertex, ref=2) and 20/21 is vlat/vlon (edge, ref=3)
+    wmo_sn_bytes = (
+        msg_vert4
+        + msg_edge4
+        + _unset_ref_coord(lat_v4, 30)
+        + _unset_ref_coord(lon_v4, 31)
+        + _unset_ref_coord(lat_e4, 20)
+        + _unset_ref_coord(lon_e4, 21)
+    )
+    idx_wmo_sn = gribx.GribIndex.from_bytes(
+        wmo_sn_bytes,
+        prefer_local=False,
+        definitions_path=[str(overlay_dir)],
+    )
+    np.testing.assert_allclose(idx_wmo_sn.grid_spec(0, include_coords=True)["latitudes"], lat_v4, atol=1e-4)
+    np.testing.assert_allclose(idx_wmo_sn.grid_spec(1, include_coords=True)["latitudes"], lat_e4, atol=1e-4)
+
+    # 5. NetCDF companion file disambiguation when netCDF4 is available
+    try:
+        import netCDF4  # noqa: F401
+    except ImportError:
+        netCDF4 = None
+    if netCDF4 is not None:
+        nc_path = tmp_path / "icon_grid_staggered.nc"
+        ds_icon.to_netcdf(nc_path)
+        pts_nc = gribx.nearest_points(staggered_path, 24.9, 90.1, k=1, index=1, coords=nc_path)
+        assert pts_nc[0]["index"] == 4
+        assert pts_nc[0]["lat"] == pytest.approx(25.0, abs=1e-6)
+
+
+
 

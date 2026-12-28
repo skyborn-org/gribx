@@ -959,10 +959,10 @@ class Field:
             return False
         return _resolve_meta_key(self._raw_meta(), key, default=_MISSING) is not _MISSING
 
-    def grid_spec(self) -> dict[str, Any]:
+    def grid_spec(self, include_coords: bool = False) -> dict[str, Any]:
         """Return structured grid specification without decoding Section 7."""
         idx, grib_idx = self._src.materialize_one(self._msg_idx)
-        return idx.grid_spec(grib_idx)
+        return idx.grid_spec(grib_idx, include_coords=include_coords)
 
     def grid_coordinates(self) -> dict[str, Any]:
         """Return grid coordinate dictionary from Section 3 without decoding Section 7."""
@@ -1447,6 +1447,10 @@ class FieldList(Sequence[Field]):
         if len(self) != len(other):
             return False
         return all(a == b for a, b in zip(self, other))
+
+    def grid_spec(self, index: int = 0, include_coords: bool = False) -> dict[str, Any]:
+        """Return structured grid specification for field ``index`` without decoding Section 7."""
+        return self[index].grid_spec(include_coords=include_coords)
 
     def _eval_keys_per_entry(
         self,

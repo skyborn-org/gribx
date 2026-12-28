@@ -4873,13 +4873,77 @@ fn matches_target_unstructured(
     true
 }
 
+fn pair_match_specificity(
+    lat: &UnstructuredCoordCandidate,
+    lon: &UnstructuredCoordCandidate,
+    target_uuid: Option<&str>,
+    target_ref: Option<u8>,
+) -> u8 {
+    let mut score = 0u8;
+    if let Some(tu) = target_uuid {
+        if lat.uuid.as_deref() == Some(tu) {
+            score += 2;
+        }
+        if lon.uuid.as_deref() == Some(tu) {
+            score += 2;
+        }
+    } else {
+        if lat.uuid.is_some() {
+            score += 1;
+        }
+        if lon.uuid.is_some() {
+            score += 1;
+        }
+    }
+    if let Some(tr) = target_ref {
+        if lat.grid_ref == Some(tr) {
+            score += 2;
+        }
+        if lon.grid_ref == Some(tr) {
+            score += 2;
+        }
+    } else {
+        if lat.grid_ref.is_some() {
+            score += 1;
+        }
+        if lon.grid_ref.is_some() {
+            score += 1;
+        }
+    }
+    score
+}
+
+fn is_exact_coord_match(
+    lat: &UnstructuredCoordCandidate,
+    lon: &UnstructuredCoordCandidate,
+    target_uuid: Option<&str>,
+    target_ref: Option<u8>,
+) -> bool {
+    let uuid_ok = match target_uuid {
+        Some(tu) => lat.uuid.as_deref() == Some(tu) && lon.uuid.as_deref() == Some(tu),
+        None => true,
+    };
+    let ref_ok = match target_ref {
+        Some(tr) => lat.grid_ref == Some(tr) && lon.grid_ref == Some(tr),
+        None => true,
+    };
+    uuid_ok && ref_ok
+}
+
 fn first_compatible_coord_pair<'a>(
     lats: &'a [UnstructuredCoordCandidate],
     lons: &'a [UnstructuredCoordCandidate],
+    target_uuid: Option<&str>,
+    target_ref: Option<u8>,
 ) -> Option<(
     &'a UnstructuredCoordCandidate,
     &'a UnstructuredCoordCandidate,
 )> {
+    let mut best: Option<(
+        u8,
+        &'a UnstructuredCoordCandidate,
+        &'a UnstructuredCoordCandidate,
+    )> = None;
     for lat in lats {
         for lon in lons {
             if lat.grid.number_of_points != lon.grid.number_of_points
@@ -4897,10 +4961,16 @@ fn first_compatible_coord_pair<'a>(
                     continue;
                 }
             }
-            return Some((lat, lon));
+            let score = pair_match_specificity(lat, lon, target_uuid, target_ref);
+            if best.is_none_or(|(best_score, _, _)| score > best_score) {
+                best = Some((score, lat, lon));
+                if is_exact_coord_match(lat, lon, target_uuid, target_ref) {
+                    return Some((lat, lon));
+                }
+            }
         }
     }
-    None
+    best.map(|(_, lat, lon)| (lat, lon))
 }
 
 const UNSTRUCTURED_SHORT_NAME_PAIRS: [(&str, &str); 7] = [
@@ -4912,6 +4982,23 @@ const UNSTRUCTURED_SHORT_NAME_PAIRS: [(&str, &str); 7] = [
     ("flat", "flon"),
     ("elat", "elon"),
 ];
+
+fn short_name_pair_search_order(target_ref: Option<u8>, prefer_local: bool) -> [usize; 7] {
+    // Indices into UNSTRUCTURED_SHORT_NAME_PAIRS:
+    // 0: clat/clon, 1: tlat/tlon, 2: ulat/ulon, 3: vlat/vlon,
+    // 4: wlat/wlon, 5: flat/flon, 6: elat/elon
+    match (target_ref, prefer_local) {
+        (Some(1), true) => [0, 1, 2, 3, 4, 5, 6],
+        (Some(1), false) => [1, 0, 2, 3, 4, 5, 6],
+        (Some(2), true) => [3, 2, 0, 1, 4, 5, 6],
+        (Some(2), false) => [2, 3, 0, 1, 4, 5, 6],
+        (Some(3), true) => [6, 3, 0, 1, 2, 4, 5],
+        (Some(3), false) => [3, 6, 0, 1, 2, 4, 5],
+        (Some(4), _) => [4, 0, 1, 2, 3, 5, 6],
+        (Some(5), _) => [5, 0, 1, 2, 3, 4, 6],
+        _ => [0, 1, 2, 3, 4, 5, 6],
+    }
+}
 
 #[derive(Default)]
 struct UnstructuredCoordScan {
@@ -4963,21 +5050,44 @@ impl UnstructuredCoordScan {
         }
     }
 
-    fn has_wmo_pair(&self) -> bool {
-        first_compatible_coord_pair(&self.wmo_lats, &self.wmo_lons).is_some()
+    fn has_wmo_pair(&self, target_uuid: Option<&str>, target_ref: Option<u8>) -> bool {
+        first_compatible_coord_pair(&self.wmo_lats, &self.wmo_lons, target_uuid, target_ref)
+            .is_some()
+    }
+
+    fn has_exact_wmo_pair(&self, target_uuid: Option<&str>, target_ref: Option<u8>) -> bool {
+        first_compatible_coord_pair(&self.wmo_lats, &self.wmo_lons, target_uuid, target_ref)
+            .is_some_and(|(lat, lon)| is_exact_coord_match(lat, lon, target_uuid, target_ref))
     }
 
     fn first_pair(
         &self,
         wmo_only: bool,
+        target_uuid: Option<&str>,
+        target_ref: Option<u8>,
+        prefer_local: bool,
     ) -> Option<(&UnstructuredCoordCandidate, &UnstructuredCoordCandidate)> {
         if wmo_only {
-            return first_compatible_coord_pair(&self.wmo_lats, &self.wmo_lons);
+            return first_compatible_coord_pair(
+                &self.wmo_lats,
+                &self.wmo_lons,
+                target_uuid,
+                target_ref,
+            );
         }
-        first_compatible_coord_pair(&self.wmo_lats, &self.wmo_lons).or_else(|| {
-            (0..UNSTRUCTURED_SHORT_NAME_PAIRS.len())
-                .find_map(|i| first_compatible_coord_pair(&self.sn_lats[i], &self.sn_lons[i]))
-        })
+        first_compatible_coord_pair(&self.wmo_lats, &self.wmo_lons, target_uuid, target_ref)
+            .or_else(|| {
+                short_name_pair_search_order(target_ref, prefer_local)
+                    .into_iter()
+                    .find_map(|i| {
+                        first_compatible_coord_pair(
+                            &self.sn_lats[i],
+                            &self.sn_lons[i],
+                            target_uuid,
+                            target_ref,
+                        )
+                    })
+            })
     }
 }
 
@@ -5119,12 +5229,14 @@ impl GribIndex {
                 target_uuid,
                 target_ref,
             );
-            if scan.has_wmo_pair() {
+            if scan.has_exact_wmo_pair(target_uuid, target_ref) {
                 break;
             }
         }
-        let mut matched_wmo = scan.has_wmo_pair();
-        if !matched_wmo && self.orig_indices.is_some() {
+        let mut matched_wmo = scan.has_wmo_pair(target_uuid, target_ref);
+        if (!matched_wmo || !scan.has_exact_wmo_pair(target_uuid, target_ref))
+            && self.orig_indices.is_some()
+        {
             scan.clear();
             let reg = self
                 .overlay_reg
@@ -5139,13 +5251,15 @@ impl GribIndex {
                     false,
                 );
                 scan.record(fi, &meta, target_npts, target_uuid, target_ref);
-                if scan.has_wmo_pair() {
-                    matched_wmo = true;
+                if scan.has_exact_wmo_pair(target_uuid, target_ref) {
                     break;
                 }
             }
+            matched_wmo = scan.has_wmo_pair(target_uuid, target_ref);
         }
-        let Some((lat_c, lon_c)) = scan.first_pair(matched_wmo) else {
+        let Some((lat_c, lon_c)) =
+            scan.first_pair(matched_wmo, target_uuid, target_ref, self.prefer_local)
+        else {
             return Ok(None);
         };
         let lat_fi = lat_c.file_idx;
@@ -7134,15 +7248,44 @@ impl GribIndex {
         ))
     }
 
-    #[pyo3(signature = (index=0))]
-    fn grid_spec<'py>(&self, py: Python<'py>, index: usize) -> PyResult<Bound<'py, PyDict>> {
+    #[pyo3(signature = (index=0, include_coords=false))]
+    fn grid_spec<'py>(
+        &self,
+        py: Python<'py>,
+        index: usize,
+        include_coords: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
         if index >= self.metas.len() {
             return Err(PyIndexError::new_err(format!(
                 "submessage index {index} out of range (len={})",
                 self.metas.len()
             )));
         }
-        grid_spec_to_pydict(py, &self.metas[index])
+        let meta = &self.metas[index];
+        let d = grid_spec_to_pydict(py, meta)?;
+        if include_coords
+            && matches!(
+                meta.grid.grid_type.as_str(),
+                "unstructured_grid" | "triangular_grid"
+            )
+        {
+            let grid = self.effective_grid_for_msg(py, index, None, None)?;
+            if let (Some(lats), Some(lons)) = (
+                grid.injected_latitudes.as_deref(),
+                grid.injected_longitudes.as_deref(),
+            ) {
+                d.set_item("latitudes", PyArray1::from_slice(py, lats))?;
+                d.set_item("longitudes", PyArray1::from_slice(py, lons))?;
+            } else if grid.grid_type == "triangular_grid" {
+                if let Some(ExtendedGridInfo::Triangular(t)) = grid.ext.as_deref() {
+                    if let Ok((lats, lons)) = t.latlons() {
+                        d.set_item("latitudes", PyArray1::from_vec(py, lats))?;
+                        d.set_item("longitudes", PyArray1::from_vec(py, lons))?;
+                    }
+                }
+            }
+        }
+        Ok(d)
     }
 
     #[pyo3(signature = (index=None, filter_by_keys=None))]
