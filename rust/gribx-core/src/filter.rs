@@ -14,7 +14,8 @@ use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use gribx_registry::time::{
-    add_seconds_to_datetime, compute_validity_datetime, grib2_unit_to_seconds,
+    add_seconds_to_datetime, compute_validity_datetime, grib2_unit_to_seconds, step_unit_abbrev,
+    step_unit_to_seconds,
 };
 use gribx_registry::{
     compute_g2_surface_level, resolve_grib1, resolve_grib2, Grib1Fields, Grib2Fields, Registry,
@@ -204,6 +205,7 @@ pub struct FilterKeys {
     pub total_number: Option<i64>,
     pub number_of_forecasts_in_ensemble: Option<i64>,
     pub is_cluster_pdt: bool,
+    pub is_statistical: bool,
     pub number_of_points: usize,
     pub ni: Option<u32>,
     pub nj: Option<u32>,
@@ -1105,6 +1107,8 @@ fn build_grib1_filter_keys(
         (0, 0, 0, None, None)
     };
 
+    let is_statistical = s1.len() >= 21 && matches!(s1[20], 2..=5);
+
     build_filter_keys(
         &meta,
         0,
@@ -1113,6 +1117,7 @@ fn build_grib1_filter_keys(
         centre_code,
         top_level,
         bottom_level,
+        is_statistical,
         sub.md5_grid_section,
         interner,
     )
@@ -1138,8 +1143,9 @@ fn build_grib2_filter_keys(
     let ps = if s1.len() >= 20 { s1[19] as i64 } else { 0 };
     let param_cat = if s4.len() >= 10 { s4[9] } else { 0 };
     let param_num = if s4.len() >= 11 { s4[10] } else { 0 };
-    let bottom_level = compute_grib2_pdt_layout(s4)
-        .ok()
+    let pdt_layout = compute_grib2_pdt_layout(s4).ok();
+    let is_statistical = pdt_layout.is_some_and(|layout| layout.stat_pos.is_some());
+    let bottom_level = pdt_layout
         .and_then(|layout| layout.surf_pos)
         .filter(|&pos| pos + 12 <= s4.len())
         .and_then(|pos| {
@@ -1157,6 +1163,7 @@ fn build_grib2_filter_keys(
         centre_code,
         Some(meta.top_level.round() as i64),
         bottom_level,
+        is_statistical,
         sub.md5_grid_section,
         interner,
     )
@@ -1171,6 +1178,7 @@ fn build_filter_keys(
     centre_code: i64,
     top_level: Option<i64>,
     bottom_level: Option<i64>,
+    is_statistical: bool,
     md5_bytes: [u8; 16],
     interner: &mut KeyInterner,
 ) -> FilterKeys {
@@ -1238,6 +1246,7 @@ fn build_filter_keys(
             meta.specialized_pdt.as_ref(),
             Some(crate::pdt_ext::SpecializedPdtInfo::Cluster(_))
         ),
+        is_statistical,
         number_of_points: meta.grid.number_of_points,
         ni: meta.grid.ni,
         nj: meta.grid.nj,
@@ -3823,7 +3832,7 @@ enum MutationOp {
     SetTopLevel(f64),
     SetBottomLevel(f64),
     SetTypeOfLevel(String),
-    SetForecastTime(i64),
+    SetStartStep(i64),
     SetEndStep(i64),
     SetNumber(u32),
     SetTotalNumber(u32),
@@ -3892,7 +3901,8 @@ fn parse_step_key_for_validity(step: &StepKey, interner: &KeyInterner) -> Option
                 .find(|c: char| !c.is_ascii_digit() && c != '-')
                 .unwrap_or(s.len());
             let num: i64 = s[..split].parse().ok()?;
-            let unit = match &s[split..] {
+            let unit_str = s[split..].strip_prefix('x').unwrap_or(&s[split..]);
+            let unit = match unit_str {
                 "" | "h" => 1,
                 "m" => 0,
                 "s" => 13,
@@ -3913,6 +3923,130 @@ fn parse_step_key_for_validity(step: &StepKey, interner: &KeyInterner) -> Option
         }
         StepKey::Unavailable => None,
     }
+}
+
+fn format_step_for_unit_str(val_in_unit: i64, unit: i64) -> String {
+    if unit == 1 {
+        return val_in_unit.to_string();
+    }
+    let abbr = step_unit_abbrev(unit);
+    if abbr.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        format!("{val_in_unit}x{abbr}")
+    } else {
+        format!("{val_in_unit}{abbr}")
+    }
+}
+
+fn apply_stat_step_in_state(
+    k_mut: &mut FilterKeys,
+    interner: &mut KeyInterner,
+    val_hours: i64,
+    is_start: bool,
+) -> Result<(), FilterError> {
+    let is_stat = k_mut.is_statistical
+        || interner.resolve(k_mut.step_type) != "instant"
+        || k_mut.start_step != k_mut.end_step;
+    if !is_stat {
+        k_mut.start_step = StepKey::Int(val_hours);
+        k_mut.end_step = StepKey::Int(val_hours);
+        k_mut.step_str = interner.intern(&val_hours.to_string());
+        let (vd, vt) = compute_validity_datetime(k_mut.data_date, k_mut.data_time, val_hours, 1);
+        k_mut.validity_date = vd;
+        k_mut.validity_time = vt;
+        return Ok(());
+    }
+
+    let new_sec = i128::from(val_hours) * 3600;
+    let peer = if is_start {
+        k_mut.end_step
+    } else {
+        k_mut.start_step
+    };
+    let peer_parsed = parse_step_key_for_validity(&peer, interner)
+        .and_then(|(v, u)| step_unit_to_seconds(u).map(|u_sec| (v, u, i128::from(u_sec))));
+
+    if let Some((peer_v, peer_u, peer_u_sec)) = peer_parsed {
+        let peer_sec = i128::from(peer_v) * peer_u_sec;
+        let (start_sec, end_sec) = if is_start {
+            if new_sec > peer_sec {
+                return Err(FilterError::InvalidConfig {
+                    msg: format!("statistical time range startStep ({val_hours}h) exceeds endStep"),
+                });
+            }
+            (new_sec, peer_sec)
+        } else {
+            if new_sec < peer_sec {
+                return Err(FilterError::InvalidConfig {
+                    msg: format!(
+                        "statistical time range endStep ({val_hours}h) precedes startStep"
+                    ),
+                });
+            }
+            (peer_sec, new_sec)
+        };
+
+        if start_sec % 3600 == 0 && end_sec % 3600 == 0 {
+            let s_h = (start_sec / 3600) as i64;
+            let e_h = (end_sec / 3600) as i64;
+            k_mut.start_step = StepKey::Int(s_h);
+            k_mut.end_step = StepKey::Int(e_h);
+            k_mut.step_str = if s_h == e_h {
+                interner.intern(&s_h.to_string())
+            } else {
+                interner.intern(&format!("{s_h}-{e_h}"))
+            };
+        } else {
+            let unit = if start_sec % peer_u_sec == 0 && end_sec % peer_u_sec == 0 {
+                peer_u
+            } else if start_sec % 60 == 0 && end_sec % 60 == 0 {
+                0
+            } else {
+                13
+            };
+            let u_sec = i128::from(step_unit_to_seconds(unit).unwrap_or(1));
+            let s_u = (start_sec / u_sec) as i64;
+            let e_u = (end_sec / u_sec) as i64;
+            let s_text = format_step_for_unit_str(s_u, unit);
+            let e_text = format_step_for_unit_str(e_u, unit);
+            let step_s = if s_text == e_text {
+                interner.intern(&s_text)
+            } else {
+                interner.intern(&format!("{s_text}-{e_text}"))
+            };
+            k_mut.start_step = if unit == 1 {
+                StepKey::Int(s_u)
+            } else {
+                StepKey::Text(interner.intern(&s_text))
+            };
+            k_mut.end_step = if unit == 1 {
+                StepKey::Int(e_u)
+            } else {
+                StepKey::Text(interner.intern(&e_text))
+            };
+            k_mut.step_str = step_s;
+        }
+
+        let (end_v, end_u) = if end_sec % 3600 == 0 {
+            ((end_sec / 3600) as i64, 1)
+        } else if end_sec % 60 == 0 {
+            ((end_sec / 60) as i64, 0)
+        } else {
+            (end_sec as i64, 13)
+        };
+        let (vd, vt) = compute_validity_datetime(k_mut.data_date, k_mut.data_time, end_v, end_u);
+        k_mut.validity_date = vd;
+        k_mut.validity_time = vt;
+    } else if is_start {
+        k_mut.start_step = StepKey::Int(val_hours);
+        k_mut.step_str = interner.intern(&val_hours.to_string());
+    } else {
+        k_mut.end_step = StepKey::Int(val_hours);
+        k_mut.step_str = interner.intern(&val_hours.to_string());
+        let (vd, vt) = compute_validity_datetime(k_mut.data_date, k_mut.data_time, val_hours, 1);
+        k_mut.validity_date = vd;
+        k_mut.validity_time = vt;
+    }
+    Ok(())
 }
 
 fn lookup_grib1_type_of_level(
@@ -4468,59 +4602,34 @@ impl<'a> EvalExecState<'a> {
                 k_mut.type_of_level = self.interner.intern(&tol);
                 self.mutations.push(MutationOp::SetTypeOfLevel(tol));
             }
-            Some(ResolvedKeyId::Step | ResolvedKeyId::StartStep) => {
-                let st = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
-                    msg: format!("invalid step value in set: {lit:?}"),
-                })?;
-                if k_mut.edition == 1 && !(0..=65535).contains(&st) {
-                    return Err(FilterError::InvalidConfig {
-                        msg: format!("GRIB1 step {st} out of u16 range 0..=65535"),
-                    });
-                }
-                let is_stat = self.interner.resolve(k_mut.step_type) != "instant";
-                let new_end = match (is_stat, k_mut.start_step.as_i64(), k_mut.end_step.as_i64()) {
-                    (true, Some(old_s), Some(old_e)) if old_e >= old_s => st + (old_e - old_s),
-                    _ => st,
-                };
-                k_mut.start_step = StepKey::Int(st);
-                k_mut.end_step = StepKey::Int(new_end);
-                k_mut.step_str = if new_end == st {
-                    self.interner.intern(&st.to_string())
+            Some(id @ (ResolvedKeyId::Step | ResolvedKeyId::EndStep)) => {
+                let key_name = if matches!(id, ResolvedKeyId::Step) {
+                    "step"
                 } else {
-                    self.interner.intern(&format!("{st}-{new_end}"))
+                    "endStep"
                 };
-                let (vd, vt) =
-                    compute_validity_datetime(k_mut.data_date, k_mut.data_time, new_end, 1);
-                k_mut.validity_date = vd;
-                k_mut.validity_time = vt;
-                self.mutations.push(MutationOp::SetForecastTime(st));
-            }
-            Some(ResolvedKeyId::EndStep) => {
                 let end = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
-                    msg: format!("invalid endStep value in set: {lit:?}"),
+                    msg: format!("invalid {key_name} value in set: {lit:?}"),
                 })?;
                 if k_mut.edition == 1 && !(0..=65535).contains(&end) {
                     return Err(FilterError::InvalidConfig {
-                        msg: format!("GRIB1 endStep {end} out of u16 range 0..=65535"),
+                        msg: format!("GRIB1 {key_name} {end} out of u16 range 0..=65535"),
                     });
                 }
-                let is_stat = self.interner.resolve(k_mut.step_type) != "instant"
-                    || k_mut.start_step != k_mut.end_step;
-                if is_stat {
-                    k_mut.end_step = StepKey::Int(end);
-                    k_mut.step_str = match k_mut.start_step.as_i64() {
-                        Some(st) if st != end => self.interner.intern(&format!("{st}-{end}")),
-                        _ => self.interner.intern(&end.to_string()),
-                    };
-                } else {
-                    k_mut.start_step = StepKey::Int(end);
-                    k_mut.end_step = StepKey::Int(end);
-                    k_mut.step_str = self.interner.intern(&end.to_string());
-                }
-                let (vd, vt) = compute_validity_datetime(k_mut.data_date, k_mut.data_time, end, 1);
-                k_mut.validity_date = vd;
-                k_mut.validity_time = vt;
+                apply_stat_step_in_state(k_mut, self.interner, end, false)?;
                 self.mutations.push(MutationOp::SetEndStep(end));
+            }
+            Some(ResolvedKeyId::StartStep) => {
+                let st = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
+                    msg: format!("invalid startStep value in set: {lit:?}"),
+                })?;
+                if k_mut.edition == 1 && !(0..=65535).contains(&st) {
+                    return Err(FilterError::InvalidConfig {
+                        msg: format!("GRIB1 startStep {st} out of u16 range 0..=65535"),
+                    });
+                }
+                apply_stat_step_in_state(k_mut, self.interner, st, true)?;
+                self.mutations.push(MutationOp::SetStartStep(st));
             }
             Some(ResolvedKeyId::Number) => {
                 if k_mut.edition == 1 && k_mut.number.is_none() {
@@ -6851,6 +6960,117 @@ fn apply_grib2_forecast_time(
     Ok(())
 }
 
+enum Grib2StatStepTarget {
+    Start(i64),
+    End(i64),
+}
+
+fn encode_grib2_stat_range_len(diff_sec: i128) -> Result<(u8, u32), FilterError> {
+    let (stat_unit, range_len_i128) = if diff_sec % 3600 == 0 {
+        (1u8, diff_sec / 3600)
+    } else if diff_sec % 60 == 0 {
+        (0u8, diff_sec / 60)
+    } else {
+        (13u8, diff_sec)
+    };
+    let range_len = u32::try_from(range_len_i128).map_err(|_| FilterError::InvalidConfig {
+        msg: format!("lengthOfTimeRange {range_len_i128} overflows u32"),
+    })?;
+    Ok((stat_unit, range_len))
+}
+
+fn apply_grib2_stat_step_mutation(
+    msg: &mut [u8],
+    s4_span: SectionSpan,
+    layout: crate::pdt_ext::Grib2PdtLayout,
+    stat_pos: usize,
+    target: Grib2StatStepTarget,
+) -> Result<(), FilterError> {
+    let key_name = match target {
+        Grib2StatStepTarget::Start(_) => "startStep",
+        Grib2StatStepTarget::End(_) => "endStep",
+    };
+    let ft_pos = layout.ft_pos.ok_or_else(|| FilterError::Unsupported {
+        msg: format!(
+            "PDT 4.{} does not support {key_name} mutation without forecastTime",
+            layout.pdt
+        ),
+    })?;
+    if layout.ft_bytes <= 3 {
+        return Err(FilterError::Unsupported {
+            msg: format!("PDT 4.{} has no forecastTime field", layout.pdt),
+        });
+    }
+    let s4 = &msg[s4_span.offset..s4_span.offset + s4_span.len];
+    if ft_pos + layout.ft_bytes > s4.len() {
+        return Err(FilterError::InvalidConfig {
+            msg: format!("truncated Section 4 forecastTime in PDT 4.{}", layout.pdt),
+        });
+    }
+    let tr_off = active_stat_tr_offset(s4, stat_pos).ok_or_else(|| FilterError::InvalidConfig {
+        msg: format!(
+            "truncated or empty statistical time range in PDT 4.{}",
+            layout.pdt
+        ),
+    })?;
+    let ft_unit = s4[ft_pos + 6] as i64;
+    let ft_val = if layout.ft_bytes == 9 {
+        u16_be(&s4[ft_pos + 7..ft_pos + 9]) as i64
+    } else {
+        signed4(&s4[ft_pos + 7..ft_pos + 11])
+    };
+    let ft_u_sec = grib2_unit_to_seconds(ft_unit).ok_or_else(|| FilterError::Unsupported {
+        msg: format!("unsupported forecastTime unit {ft_unit} for set {key_name}"),
+    })?;
+    let old_start_sec = i128::from(ft_val) * i128::from(ft_u_sec);
+
+    match target {
+        Grib2StatStepTarget::End(end) => {
+            let end_sec = i128::from(end) * 3600;
+            let diff_sec = end_sec - old_start_sec;
+            if diff_sec < 0 {
+                return Err(FilterError::InvalidConfig {
+                    msg: format!("statistical time range endStep ({end}) precedes startStep"),
+                });
+            }
+            let (stat_unit, range_len) = encode_grib2_stat_range_len(diff_sec)?;
+            let s4_mut = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+            s4_mut[tr_off + 2] = stat_unit;
+            s4_mut[tr_off + 3..tr_off + 7].copy_from_slice(&range_len.to_be_bytes());
+        }
+        Grib2StatStepTarget::Start(st) => {
+            let tr_unit = s4[tr_off + 2] as i64;
+            let tr_len = u32_be(&s4[tr_off + 3..tr_off + 7]);
+            if tr_len == 0xffff_ffff {
+                return Err(FilterError::InvalidConfig {
+                    msg: format!(
+                        "missing lengthOfTimeRange in PDT 4.{} for set startStep",
+                        layout.pdt
+                    ),
+                });
+            }
+            let tr_u_sec =
+                grib2_unit_to_seconds(tr_unit).ok_or_else(|| FilterError::Unsupported {
+                    msg: format!("unsupported lengthOfTimeRange unit {tr_unit} for set startStep"),
+                })?;
+            let old_end_sec = old_start_sec + i128::from(tr_len) * i128::from(tr_u_sec);
+            let new_start_sec = i128::from(st) * 3600;
+            let diff_sec = old_end_sec - new_start_sec;
+            if diff_sec < 0 {
+                return Err(FilterError::InvalidConfig {
+                    msg: format!("statistical time range startStep ({st}) exceeds endStep"),
+                });
+            }
+            let (stat_unit, range_len) = encode_grib2_stat_range_len(diff_sec)?;
+            apply_grib2_forecast_time(msg, s4_span, layout, st)?;
+            let s4_mut = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+            s4_mut[tr_off + 2] = stat_unit;
+            s4_mut[tr_off + 3..tr_off + 7].copy_from_slice(&range_len.to_be_bytes());
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_grib2_fixed_surface_slot(
     ps: u8,
@@ -7072,80 +7292,35 @@ fn apply_grib2_mutations(
                     }
                 }
             }
-            MutationOp::SetForecastTime(ft) => {
+            MutationOp::SetStartStep(st) => {
                 let layout = get_layout(&mut cached_layout, msg, s4_span)?;
-                apply_grib2_forecast_time(msg, s4_span, layout, *ft)?;
+                if let Some(stat_pos) = layout.stat_pos {
+                    apply_grib2_stat_step_mutation(
+                        msg,
+                        s4_span,
+                        layout,
+                        stat_pos,
+                        Grib2StatStepTarget::Start(*st),
+                    )?;
+                } else {
+                    apply_grib2_forecast_time(msg, s4_span, layout, *st)?;
+                }
                 recompute_stat_end = true;
             }
             MutationOp::SetEndStep(end) => {
                 let layout = get_layout(&mut cached_layout, msg, s4_span)?;
                 if let Some(stat_pos) = layout.stat_pos {
-                    let ft_pos = layout.ft_pos.ok_or_else(|| FilterError::Unsupported {
-                        msg: format!(
-                            "PDT 4.{} does not support endStep mutation without forecastTime",
-                            layout.pdt
-                        ),
-                    })?;
-                    if layout.ft_bytes <= 3 {
-                        return Err(FilterError::Unsupported {
-                            msg: format!("PDT 4.{} has no forecastTime field", layout.pdt),
-                        });
-                    }
-                    let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                    if ft_pos + layout.ft_bytes > s4.len() {
-                        return Err(FilterError::InvalidConfig {
-                            msg: format!(
-                                "truncated Section 4 forecastTime in PDT 4.{}",
-                                layout.pdt
-                            ),
-                        });
-                    }
-                    let tr_off = active_stat_tr_offset(s4, stat_pos).ok_or_else(|| {
-                        FilterError::InvalidConfig {
-                            msg: format!(
-                                "truncated or empty statistical time range in PDT 4.{}",
-                                layout.pdt
-                            ),
-                        }
-                    })?;
-                    let ft_unit = s4[ft_pos + 6] as i64;
-                    let ft_val = if layout.ft_bytes == 9 {
-                        u16_be(&s4[ft_pos + 7..ft_pos + 9]) as i64
-                    } else {
-                        signed4(&s4[ft_pos + 7..ft_pos + 11])
-                    };
-                    let ft_u_sec =
-                        grib2_unit_to_seconds(ft_unit).ok_or_else(|| FilterError::Unsupported {
-                            msg: format!("unsupported forecastTime unit {ft_unit} for set endStep"),
-                        })?;
-                    let start_sec = i128::from(ft_val) * i128::from(ft_u_sec);
-                    let end_sec = i128::from(*end) * 3600;
-                    let diff_sec = end_sec - start_sec;
-                    if diff_sec < 0 {
-                        return Err(FilterError::InvalidConfig {
-                            msg: format!(
-                                "statistical time range endStep ({end}) precedes startStep"
-                            ),
-                        });
-                    }
-                    let (stat_unit, range_len_i128) = if diff_sec % 3600 == 0 {
-                        (1u8, diff_sec / 3600)
-                    } else if diff_sec % 60 == 0 {
-                        (0u8, diff_sec / 60)
-                    } else {
-                        (13u8, diff_sec)
-                    };
-                    let range_len =
-                        u32::try_from(range_len_i128).map_err(|_| FilterError::InvalidConfig {
-                            msg: format!("lengthOfTimeRange {range_len_i128} overflows u32"),
-                        })?;
-                    s4[tr_off + 2] = stat_unit;
-                    s4[tr_off + 3..tr_off + 7].copy_from_slice(&range_len.to_be_bytes());
-                    recompute_stat_end = true;
+                    apply_grib2_stat_step_mutation(
+                        msg,
+                        s4_span,
+                        layout,
+                        stat_pos,
+                        Grib2StatStepTarget::End(*end),
+                    )?;
                 } else {
                     apply_grib2_forecast_time(msg, s4_span, layout, *end)?;
-                    recompute_stat_end = true;
                 }
+                recompute_stat_end = true;
             }
             MutationOp::SetLevel(lvl) | MutationOp::SetTopLevel(lvl) => {
                 let layout = get_layout(&mut cached_layout, msg, s4_span)?;
@@ -7375,8 +7550,6 @@ fn apply_grib1_forecast_time(s1: &mut [u8], ft: i64) -> Result<(), FilterError> 
         s1[17] = 1;
         s1[18] = ft as u8;
         s1[19] = 0;
-    } else if s1[17] == 1 {
-        s1[19] = ft as u8;
     } else {
         return Err(FilterError::Unsupported {
             msg: format!(
@@ -7386,6 +7559,40 @@ fn apply_grib1_forecast_time(s1: &mut [u8], ft: i64) -> Result<(), FilterError> 
         });
     }
     Ok(())
+}
+
+fn apply_grib1_step_mutation(s1: &mut [u8], val: i64, is_start: bool) -> Result<(), FilterError> {
+    let key_name = if is_start { "startStep" } else { "endStep" };
+    if matches!(s1[20], 0 | 1 | 10) {
+        apply_grib1_forecast_time(s1, val)
+    } else if matches!(s1[20], 2..=5) && s1[17] == 1 {
+        let val_u8 = u8::try_from(val).map_err(|_| FilterError::InvalidConfig {
+            msg: format!("GRIB1 {key_name} {val} out of u8 range 0..=255"),
+        })?;
+        if is_start {
+            if val_u8 > s1[19] {
+                return Err(FilterError::InvalidConfig {
+                    msg: format!("GRIB1 startStep ({val_u8}) exceeds endStep ({})", s1[19]),
+                });
+            }
+            s1[18] = val_u8;
+        } else {
+            if val_u8 < s1[18] {
+                return Err(FilterError::InvalidConfig {
+                    msg: format!("GRIB1 endStep ({val_u8}) precedes startStep ({})", s1[18]),
+                });
+            }
+            s1[19] = val_u8;
+        }
+        Ok(())
+    } else {
+        Err(FilterError::Unsupported {
+            msg: format!(
+                "cannot set {key_name} on GRIB1 timeRangeIndicator={} unitOfTimeRange={}",
+                s1[20], s1[17]
+            ),
+        })
+    }
 }
 
 fn apply_grib1_mutations(
@@ -7538,33 +7745,11 @@ fn apply_grib1_mutations(
                     s1[10..12].copy_from_slice(&(v as u16).to_be_bytes());
                 }
             }
-            MutationOp::SetForecastTime(ft) => {
-                apply_grib1_forecast_time(s1, *ft)?;
+            MutationOp::SetStartStep(st) => {
+                apply_grib1_step_mutation(s1, *st, true)?;
             }
             MutationOp::SetEndStep(end) => {
-                if matches!(s1[20], 0 | 1 | 10) {
-                    apply_grib1_forecast_time(s1, *end)?;
-                } else if matches!(s1[20], 2..=5) && s1[17] == 1 {
-                    let end_u8 = u8::try_from(*end).map_err(|_| FilterError::InvalidConfig {
-                        msg: format!("GRIB1 endStep {end} out of u8 range 0..=255"),
-                    })?;
-                    if end_u8 < s1[18] {
-                        return Err(FilterError::InvalidConfig {
-                            msg: format!(
-                                "GRIB1 endStep ({end_u8}) precedes startStep ({})",
-                                s1[18]
-                            ),
-                        });
-                    }
-                    s1[19] = end_u8;
-                } else {
-                    return Err(FilterError::Unsupported {
-                        msg: format!(
-                            "cannot set endStep on GRIB1 timeRangeIndicator={} unitOfTimeRange={}",
-                            s1[20], s1[17]
-                        ),
-                    });
-                }
+                apply_grib1_step_mutation(s1, *end, false)?;
             }
             MutationOp::SetNumber(num) => {
                 if s1.len() <= 40 || (s1[4] != 98 && s1[25] != 98) {
@@ -10365,45 +10550,58 @@ mod tests {
         assert!(err.to_string().contains("unexpected character 'é'"));
     }
 
-    #[test]
-    fn filter_data_time_hhmmss_and_statistical_end_step_mutations() {
+    fn make_stat_test_grid_spec() -> GridSpec {
+        GridSpec::RegularLl {
+            ni: 2,
+            nj: 2,
+            lat_first: 10.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 10.0,
+            di: Some(10.0),
+            dj: Some(10.0),
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        }
+    }
+
+    fn make_stat_test_grib2_spec(
+        year: u16,
+        month: u8,
+        day: u8,
+        end_step: Option<i64>,
+        forecast_time: i64,
+    ) -> Grib2EncodeSpec {
         use crate::encode::sections::StatisticalSpec;
-
-        let dir = TempDir::new("filter_time_endstep");
-        let reg = Registry::global();
-
-        let spec = Grib2EncodeSpec {
-            year: 2026,
-            month: 3,
-            day: 1,
+        Grib2EncodeSpec {
+            year,
+            month,
+            day,
             hour: 0,
             minute: 0,
             second: 0,
             parameter_category: 1,
             parameter_number: 8,
-            forecast_time: 0,
-            statistical: Some(StatisticalSpec {
+            forecast_time,
+            statistical: end_step.map(|end| StatisticalSpec {
                 type_of_statistical_processing: 1,
-                end_step: 6,
+                end_step: end,
                 type_of_time_increment: 2,
             }),
-            grid: GridSpec::RegularLl {
-                ni: 2,
-                nj: 2,
-                lat_first: 10.0,
-                lat_last: 0.0,
-                lon_first: 0.0,
-                lon_last: 10.0,
-                di: Some(10.0),
-                dj: Some(10.0),
-                i_scans_negatively: false,
-                j_scans_positively: false,
-                j_points_are_consecutive: false,
-                alternative_row_scanning: false,
-                uv_relative_to_grid: false,
-            },
+            grid: make_stat_test_grid_spec(),
             ..Default::default()
-        };
+        }
+    }
+
+    #[test]
+    fn filter_data_time_hhmmss_and_statistical_end_step_mutations() {
+        let dir = TempDir::new("filter_time_endstep");
+        let reg = Registry::global();
+
+        let spec = make_stat_test_grib2_spec(2026, 3, 1, Some(6), 0);
         let vals = [1.0_f64, 2.0, 3.0, 4.0];
         let raw = encode_grib2_message(
             &vals[..],
@@ -10966,5 +11164,368 @@ mod tests {
         let err = filter_grib_file(&src, Some(&rules_bad), &FilterConfig::default(), reg)
             .expect_err("unknown typeOfLevel must error");
         assert!(matches!(err, FilterError::Unsupported { .. }));
+    }
+
+    #[test]
+    fn filter_statistical_step_start_step_end_step_mutations() {
+        let dir = TempDir::new("filter_stat_step_decoupled");
+        let reg = Registry::global();
+        let vals = [1.0_f64, 2.0, 3.0, 4.0];
+
+        // 1. GRIB2 PDT 4.8 [0..6]
+        let spec_stat = make_stat_test_grib2_spec(2026, 3, 1, Some(6), 0);
+        let raw_g2_stat = encode_grib2_message(
+            &vals[..],
+            &spec_stat,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+        let src_g2_stat = dir.path.join("g2_stat.grib2");
+        fs::write(&src_g2_stat, &raw_g2_stat).unwrap();
+
+        // set step = 9 -> forecastTime=0, lengthOfTimeRange=9, startStep=0, endStep=9
+        let out_g2_step = dir.path.join("g2_stat_step.grib2");
+        let rep_step = filter_grib_file(
+            &src_g2_stat,
+            Some(&format!(
+                "set step = 9;\nprint \"[step]|[startStep]|[endStep]|[validityDate]|[validityTime]\";\nwrite \"{}\";",
+                out_g2_step.display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap();
+        assert_eq!(rep_step.printed, vec!["0-9|0|9|20260301|0900"]);
+        let b_g2_step = fs::read(&out_g2_step).unwrap();
+        let s4_g2_step = GribFile::from_bytes(b_g2_step.clone()).submessages()[0].sections[4]
+            .unwrap()
+            .slice(&b_g2_step);
+        assert_eq!(signed4(&s4_g2_step[18..22]), 0);
+        assert_eq!(u32_be(&s4_g2_step[49..53]), 9);
+        let insp_g2_step =
+            inspect_grib_headers(&out_g2_step, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_g2_step.records[0].start_step, Some(0));
+        assert_eq!(insp_g2_step.records[0].end_step, Some(9));
+        assert_eq!(insp_g2_step.records[0].step, "0-9");
+
+        // set startStep = 3 -> forecastTime=3, lengthOfTimeRange=3, startStep=3, endStep=6
+        let out_g2_start = dir.path.join("g2_stat_start.grib2");
+        let rep_start = filter_grib_file(
+            &src_g2_stat,
+            Some(&format!(
+                "set startStep = 3;\nprint \"[step]|[startStep]|[endStep]|[validityDate]|[validityTime]\";\nwrite \"{}\";",
+                out_g2_start.display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap();
+        assert_eq!(rep_start.printed, vec!["3-6|3|6|20260301|0600"]);
+        let b_g2_start = fs::read(&out_g2_start).unwrap();
+        let s4_g2_start = GribFile::from_bytes(b_g2_start.clone()).submessages()[0].sections[4]
+            .unwrap()
+            .slice(&b_g2_start);
+        assert_eq!(signed4(&s4_g2_start[18..22]), 3);
+        assert_eq!(u32_be(&s4_g2_start[49..53]), 3);
+        let insp_g2_start =
+            inspect_grib_headers(&out_g2_start, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_g2_start.records[0].start_step, Some(3));
+        assert_eq!(insp_g2_start.records[0].end_step, Some(6));
+        assert_eq!(insp_g2_start.records[0].step, "3-6");
+
+        // startStep > endStep must fail cleanly
+        let err_g2_bad = filter_grib_file(
+            &src_g2_stat,
+            Some(&format!(
+                "set startStep = 9;\nwrite \"{}\";",
+                dir.path.join("g2_bad.grib2").display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap_err();
+        assert!(matches!(err_g2_bad, FilterError::InvalidConfig { .. }));
+
+        // 2. GRIB2 PDT 4.0 instantaneous: set startStep = 3 sets forecastTime=3, startStep=3, endStep=3
+        let spec_inst = Grib2EncodeSpec {
+            forecast_time: 6,
+            statistical: None,
+            ..spec_stat.clone()
+        };
+        let raw_g2_inst = encode_grib2_message(
+            &vals[..],
+            &spec_inst,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+        let src_g2_inst = dir.path.join("g2_inst.grib2");
+        let out_g2_inst = dir.path.join("g2_inst_out.grib2");
+        fs::write(&src_g2_inst, &raw_g2_inst).unwrap();
+        filter_grib_file(
+            &src_g2_inst,
+            Some(&format!(
+                "set startStep = 3;\nwrite \"{}\";",
+                out_g2_inst.display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap();
+        let insp_g2_inst =
+            inspect_grib_headers(&out_g2_inst, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_g2_inst.records[0].start_step, Some(3));
+        assert_eq!(insp_g2_inst.records[0].end_step, Some(3));
+        assert_eq!(insp_g2_inst.records[0].step, "3");
+
+        // 3. GRIB1 TRI=4 [0..6]
+        let g1_stat = Grib1EncodeSpec {
+            grid: spec_stat.grid.clone(),
+            centre: 98,
+            table2_version: 128,
+            indicator_of_parameter: 228,
+            indicator_of_type_of_level: 1,
+            p1: 0,
+            p2: 6,
+            time_range_indicator: 4,
+            ..Default::default()
+        };
+        let raw_g1_stat = encode_grib1_message(InputValues::F64(&vals), &g1_stat, 16, 0).unwrap();
+        let src_g1_stat = dir.path.join("g1_stat.grib1");
+        fs::write(&src_g1_stat, &raw_g1_stat).unwrap();
+
+        let out_g1_step = dir.path.join("g1_stat_step.grib1");
+        let rep_g1_step = filter_grib_file(
+            &src_g1_stat,
+            Some(&format!(
+                "set step = 9;\nprint \"[step]|[startStep]|[endStep]\";\nwrite \"{}\";",
+                out_g1_step.display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap();
+        assert_eq!(rep_g1_step.printed, vec!["0-9|0|9"]);
+        let b_g1_step = fs::read(&out_g1_step).unwrap();
+        let s1_g1_step = GribFile::from_bytes(b_g1_step.clone()).submessages()[0].sections[1]
+            .unwrap()
+            .slice(&b_g1_step);
+        assert_eq!(s1_g1_step[18], 0);
+        assert_eq!(s1_g1_step[19], 9);
+
+        let out_g1_start = dir.path.join("g1_stat_start.grib1");
+        let rep_g1_start = filter_grib_file(
+            &src_g1_stat,
+            Some(&format!(
+                "set startStep = 3;\nprint \"[step]|[startStep]|[endStep]\";\nwrite \"{}\";",
+                out_g1_start.display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap();
+        assert_eq!(rep_g1_start.printed, vec!["3-6|3|6"]);
+        let b_g1_start = fs::read(&out_g1_start).unwrap();
+        let s1_g1_start = GribFile::from_bytes(b_g1_start.clone()).submessages()[0].sections[1]
+            .unwrap()
+            .slice(&b_g1_start);
+        assert_eq!(s1_g1_start[18], 3);
+        assert_eq!(s1_g1_start[19], 6);
+
+        let err_g1_bad = filter_grib_file(
+            &src_g1_stat,
+            Some(&format!(
+                "set startStep = 9;\nwrite \"{}\";",
+                dir.path.join("g1_bad.grib1").display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap_err();
+        assert!(matches!(err_g1_bad, FilterError::InvalidConfig { .. }));
+
+        // 4. GRIB1 TRI=0 instantaneous: set startStep = 3 sets P1=3, P2=0
+        let mut g1_inst = g1_stat.clone();
+        g1_inst.p1 = 6;
+        g1_inst.p2 = 0;
+        g1_inst.time_range_indicator = 0;
+        let raw_g1_inst = encode_grib1_message(InputValues::F64(&vals), &g1_inst, 16, 0).unwrap();
+        let src_g1_inst = dir.path.join("g1_inst.grib1");
+        let out_g1_inst = dir.path.join("g1_inst_out.grib1");
+        fs::write(&src_g1_inst, &raw_g1_inst).unwrap();
+        filter_grib_file(
+            &src_g1_inst,
+            Some(&format!(
+                "set startStep = 3;\nwrite \"{}\";",
+                out_g1_inst.display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap();
+        let b_g1_inst = fs::read(&out_g1_inst).unwrap();
+        let s1_g1_inst = GribFile::from_bytes(b_g1_inst.clone()).submessages()[0].sections[1]
+            .unwrap()
+            .slice(&b_g1_inst);
+        assert_eq!(s1_g1_inst[18], 3);
+        assert_eq!(s1_g1_inst[19], 0);
+    }
+
+    #[test]
+    fn filter_statistical_step_type_instant_chains_and_subhourly_ranges() {
+        use crate::encode::sections::StatisticalSpec;
+
+        let dir = TempDir::new("filter_stat_instant_subhourly");
+        let reg = Registry::global();
+        let vals = [1.0_f64, 2.0, 3.0, 4.0];
+
+        // 1. PDT 4.8 with typeOfStatisticalProcessing = 255 (stepType == "instant")
+        let mut spec_255 = make_stat_test_grib2_spec(2026, 3, 1, Some(6), 0);
+        spec_255.statistical = Some(StatisticalSpec {
+            type_of_statistical_processing: 255,
+            end_step: 6,
+            type_of_time_increment: 2,
+        });
+        let raw_255 = encode_grib2_message(
+            &vals[..],
+            &spec_255,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+        let src_255 = dir.path.join("pdt8_255.grib2");
+        fs::write(&src_255, &raw_255).unwrap();
+
+        // Chained set startStep = 6; set endStep = 9; must stay statistical [6..9]
+        let out_chain_end = dir.path.join("pdt8_255_chain_end.grib2");
+        let rep_chain_end = filter_grib_file(
+            &src_255,
+            Some(&format!(
+                "set startStep = 6;\nset endStep = 9;\nprint \"[step]|[startStep]|[endStep]\";\nwrite \"{}\";",
+                out_chain_end.display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap();
+        assert_eq!(rep_chain_end.printed, vec!["6-9|6|9"]);
+        let insp_chain_end =
+            inspect_grib_headers(&out_chain_end, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_chain_end.records[0].start_step, Some(6));
+        assert_eq!(insp_chain_end.records[0].end_step, Some(9));
+        assert_eq!(insp_chain_end.records[0].step, "6-9");
+
+        // Chained set startStep = 6; set startStep = 3; must preserve endStep = 6 -> [3..6]
+        let out_chain_start = dir.path.join("pdt8_255_chain_start.grib2");
+        let rep_chain_start = filter_grib_file(
+            &src_255,
+            Some(&format!(
+                "set startStep = 6;\nset startStep = 3;\nprint \"[step]|[startStep]|[endStep]\";\nwrite \"{}\";",
+                out_chain_start.display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap();
+        assert_eq!(rep_chain_start.printed, vec!["3-6|3|6"]);
+        let insp_chain_start =
+            inspect_grib_headers(&out_chain_start, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_chain_start.records[0].start_step, Some(3));
+        assert_eq!(insp_chain_start.records[0].end_step, Some(6));
+        assert_eq!(insp_chain_start.records[0].step, "3-6");
+
+        // 2. Sub-hourly statistical range 30m-120m (PDT 4.8 with minute units)
+        let base_stat = encode_grib2_message(
+            &vals[..],
+            &make_stat_test_grib2_spec(2026, 3, 1, Some(2), 0),
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+        let sub_30_120 = {
+            let mut buf = base_stat;
+            let s4_span = GribFile::from_bytes(buf.clone()).submessages()[0].sections[4].unwrap();
+            let s4 = &mut buf[s4_span.offset..s4_span.offset + s4_span.len];
+            s4[17] = 0; // forecastTime unit = minutes
+            s4[18..22].copy_from_slice(&30i32.to_be_bytes());
+            s4[48] = 0; // lengthOfTimeRange unit = minutes
+            s4[49..53].copy_from_slice(&90u32.to_be_bytes());
+            buf
+        };
+        let src_sub = dir.path.join("pdt8_30m_120m.grib2");
+        fs::write(&src_sub, &sub_30_120).unwrap();
+
+        // Inverted sub-hourly bounds must fail in EvalExecState before write
+        let err_end0 = filter_grib_file(
+            &src_sub,
+            Some(&format!(
+                "set endStep = 0;\nwrite \"{}\";",
+                dir.path.join("sub_bad_end0.grib2").display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap_err();
+        assert!(matches!(err_end0, FilterError::InvalidConfig { .. }));
+
+        let err_start3 = filter_grib_file(
+            &src_sub,
+            Some(&format!(
+                "set startStep = 3;\nwrite \"{}\";",
+                dir.path.join("sub_bad_start3.grib2").display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap_err();
+        assert!(matches!(err_start3, FilterError::InvalidConfig { .. }));
+
+        // set step = 9 on 30m-120m -> 30m-540m
+        let out_sub_step = dir.path.join("pdt8_sub_step9.grib2");
+        let rep_sub_step = filter_grib_file(
+            &src_sub,
+            Some(&format!(
+                "set step = 9;\nprint \"[step]|[startStep]|[endStep]|[validityDate]|[validityTime]\";\nwrite \"{}\";",
+                out_sub_step.display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap();
+        assert_eq!(
+            rep_sub_step.printed,
+            vec!["30m-540m|30m|540m|20260301|0900"]
+        );
+        let insp_sub_step =
+            inspect_grib_headers(&out_sub_step, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_sub_step.records[0].step, "30m-540m");
+
+        // set startStep = 1 on 30m-120m -> 1-2
+        let out_sub_start = dir.path.join("pdt8_sub_start1.grib2");
+        let rep_sub_start = filter_grib_file(
+            &src_sub,
+            Some(&format!(
+                "set startStep = 1;\nprint \"[step]|[startStep]|[endStep]|[validityDate]|[validityTime]\";\nwrite \"{}\";",
+                out_sub_start.display()
+            )),
+            &FilterConfig::default(),
+            reg,
+        )
+        .unwrap();
+        assert_eq!(rep_sub_start.printed, vec!["1-2|1|2|20260301|0200"]);
+        let insp_sub_start =
+            inspect_grib_headers(&out_sub_start, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_sub_start.records[0].start_step, Some(1));
+        assert_eq!(insp_sub_start.records[0].end_step, Some(2));
+        assert_eq!(insp_sub_start.records[0].step, "1-2");
     }
 }

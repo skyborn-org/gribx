@@ -263,13 +263,187 @@ def test_filter_subhourly_step_and_statistical_end_interval(tmp_path: Path) -> N
         gid_s = eccodes.codes_new_from_message(out_bytes)
         meta_s = gribx.GribIndex.from_bytes(out_bytes).meta_one(0)
         try:
-            # 2024-03-10 18:00 + 12h (forecastTime) + 6h (lengthOfTimeRange) = 2024-03-11 12:00
-            assert meta_s["startStep"] == eccodes.codes_get(gid_s, "startStep") == 12
-            assert meta_s["endStep"] == eccodes.codes_get(gid_s, "endStep") == 18
+            # 2024-03-10 18:00 + 12h (endStep; forecastTime stays 0) = 2024-03-11 06:00
+            assert meta_s["startStep"] == eccodes.codes_get(gid_s, "startStep") == 0
+            assert meta_s["endStep"] == eccodes.codes_get(gid_s, "endStep") == 12
             assert meta_s["validityDate"] == eccodes.codes_get(gid_s, "validityDate") == 20240311
-            assert meta_s["validityTime"] == eccodes.codes_get(gid_s, "validityTime") == 1200
+            assert meta_s["validityTime"] == eccodes.codes_get(gid_s, "validityTime") == 600
         finally:
             eccodes.codes_release(gid_s)
+
+
+def _make_sample_grib1_step(tri: int, p1: int, p2: int) -> bytes:
+    gid = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib1")
+    try:
+        eccodes.codes_set(gid, "dataDate", 20240101)
+        eccodes.codes_set(gid, "dataTime", 0)
+        eccodes.codes_set(gid, "unitOfTimeRange", 1)
+        eccodes.codes_set(gid, "timeRangeIndicator", tri)
+        eccodes.codes_set(gid, "P1", p1)
+        eccodes.codes_set(gid, "P2", p2)
+        return bytes(eccodes.codes_get_message(gid))
+    finally:
+        eccodes.codes_release(gid)
+
+
+def test_filter_statistical_and_instantaneous_step_mutations_eccodes_parity(
+    tmp_path: Path,
+) -> None:
+    # 1. GRIB2 PDT 4.8 [0..6]: set step, set startStep, set endStep, and invalid startStep > endStep
+    raw_g2_stat = _make_sample_grib2(
+        8,
+        lambda gid: (
+            eccodes.codes_set(gid, "dataDate", 20240101),
+            eccodes.codes_set(gid, "dataTime", 0),
+            eccodes.codes_set(gid, "forecastTime", 0),
+            eccodes.codes_set(gid, "endStep", 6),
+        ),
+    )
+    src_g2_stat = tmp_path / "g2_stat.grib2"
+    src_g2_stat.write_bytes(raw_g2_stat)
+
+    for key, val in (("step", 9), ("startStep", 3), ("endStep", 9)):
+        out_gx = tmp_path / f"g2_stat_{key}.grib2"
+        gribx.filter_grib(src_g2_stat, rules=f'set {key} = {val};\nwrite "{out_gx}";')
+        out_bytes = out_gx.read_bytes()
+        gid_gx = eccodes.codes_new_from_message(out_bytes)
+        gid_ec = eccodes.codes_new_from_message(raw_g2_stat)
+        meta_gx = gribx.GribIndex.from_bytes(out_bytes).meta_one(0)
+        try:
+            eccodes.codes_set(gid_ec, key, val)
+            for k in (
+                "forecastTime",
+                "lengthOfTimeRange",
+                "startStep",
+                "endStep",
+                "step",
+                "stepRange",
+                "validityDate",
+                "validityTime",
+            ):
+                assert eccodes.codes_get(gid_gx, k) == eccodes.codes_get(gid_ec, k), (
+                    f"GRIB2 PDT 4.8 set {key}={val} mismatch on {k}"
+                )
+            assert meta_gx["startStep"] == eccodes.codes_get(gid_ec, "startStep")
+            assert meta_gx["endStep"] == eccodes.codes_get(gid_ec, "endStep")
+            assert meta_gx["stepRange"] == eccodes.codes_get(gid_ec, "stepRange")
+            assert meta_gx["validityDate"] == eccodes.codes_get(gid_ec, "validityDate")
+            assert meta_gx["validityTime"] == eccodes.codes_get(gid_ec, "validityTime")
+        finally:
+            eccodes.codes_release(gid_gx)
+            eccodes.codes_release(gid_ec)
+
+    with pytest.raises(Exception):
+        gribx.filter_grib(
+            src_g2_stat,
+            rules=f'set startStep = 9;\nwrite "{tmp_path / "g2_stat_err.grib2"}";',
+        )
+
+    # 2. GRIB2 PDT 4.0 instantaneous (forecastTime=6)
+    raw_g2_inst = _make_sample_grib2(
+        0,
+        lambda gid: (
+            eccodes.codes_set(gid, "dataDate", 20240101),
+            eccodes.codes_set(gid, "dataTime", 0),
+            eccodes.codes_set(gid, "forecastTime", 6),
+        ),
+    )
+    src_g2_inst = tmp_path / "g2_inst.grib2"
+    src_g2_inst.write_bytes(raw_g2_inst)
+
+    for key, val in (("step", 9), ("startStep", 3), ("endStep", 9)):
+        out_gx = tmp_path / f"g2_inst_{key}.grib2"
+        gribx.filter_grib(src_g2_inst, rules=f'set {key} = {val};\nwrite "{out_gx}";')
+        gid_gx = eccodes.codes_new_from_message(out_gx.read_bytes())
+        gid_ec = eccodes.codes_new_from_message(raw_g2_inst)
+        try:
+            eccodes.codes_set(gid_ec, key, val)
+            for k in (
+                "forecastTime",
+                "startStep",
+                "endStep",
+                "step",
+                "stepRange",
+                "validityDate",
+                "validityTime",
+            ):
+                assert eccodes.codes_get(gid_gx, k) == eccodes.codes_get(gid_ec, k), (
+                    f"GRIB2 PDT 4.0 set {key}={val} mismatch on {k}"
+                )
+        finally:
+            eccodes.codes_release(gid_gx)
+            eccodes.codes_release(gid_ec)
+
+    # 3. GRIB1 TRI=4 [0..6]: set step, set startStep, set endStep, and invalid startStep > endStep
+    raw_g1_stat = _make_sample_grib1_step(4, 0, 6)
+    src_g1_stat = tmp_path / "g1_stat.grib1"
+    src_g1_stat.write_bytes(raw_g1_stat)
+
+    for key, val in (("step", 9), ("startStep", 3), ("endStep", 9)):
+        out_gx = tmp_path / f"g1_stat_{key}.grib1"
+        gribx.filter_grib(src_g1_stat, rules=f'set {key} = {val};\nwrite "{out_gx}";')
+        out_bytes = out_gx.read_bytes()
+        gid_gx = eccodes.codes_new_from_message(out_bytes)
+        gid_ec = eccodes.codes_new_from_message(raw_g1_stat)
+        meta_gx = gribx.GribIndex.from_bytes(out_bytes).meta_one(0)
+        try:
+            eccodes.codes_set(gid_ec, key, val)
+            for k in (
+                "P1",
+                "P2",
+                "startStep",
+                "endStep",
+                "step",
+                "stepRange",
+                "validityDate",
+                "validityTime",
+            ):
+                assert eccodes.codes_get(gid_gx, k) == eccodes.codes_get(gid_ec, k), (
+                    f"GRIB1 TRI=4 set {key}={val} mismatch on {k}"
+                )
+            assert meta_gx["startStep"] == eccodes.codes_get(gid_ec, "startStep")
+            assert meta_gx["endStep"] == eccodes.codes_get(gid_ec, "endStep")
+            assert meta_gx["stepRange"] == eccodes.codes_get(gid_ec, "stepRange")
+            assert meta_gx["validityDate"] == eccodes.codes_get(gid_ec, "validityDate")
+            assert meta_gx["validityTime"] == eccodes.codes_get(gid_ec, "validityTime")
+        finally:
+            eccodes.codes_release(gid_gx)
+            eccodes.codes_release(gid_ec)
+
+    with pytest.raises(Exception):
+        gribx.filter_grib(
+            src_g1_stat,
+            rules=f'set startStep = 9;\nwrite "{tmp_path / "g1_stat_err.grib1"}";',
+        )
+
+    # 4. GRIB1 TRI=0 instantaneous (P1=6, P2=0)
+    raw_g1_inst = _make_sample_grib1_step(0, 6, 0)
+    src_g1_inst = tmp_path / "g1_inst.grib1"
+    src_g1_inst.write_bytes(raw_g1_inst)
+
+    for key, val in (("step", 9), ("startStep", 3), ("endStep", 9)):
+        out_gx = tmp_path / f"g1_inst_{key}.grib1"
+        gribx.filter_grib(src_g1_inst, rules=f'set {key} = {val};\nwrite "{out_gx}";')
+        gid_gx = eccodes.codes_new_from_message(out_gx.read_bytes())
+        gid_ec = eccodes.codes_new_from_message(raw_g1_inst)
+        try:
+            eccodes.codes_set(gid_ec, key, val)
+            for k in (
+                "P1",
+                "P2",
+                "startStep",
+                "endStep",
+                "step",
+                "stepRange",
+                "validityDate",
+                "validityTime",
+            ):
+                assert eccodes.codes_get(gid_gx, k) == eccodes.codes_get(gid_ec, k), (
+                    f"GRIB1 TRI=0 set {key}={val} mismatch on {k}"
+                )
+        finally:
+            eccodes.codes_release(gid_gx)
+            eccodes.codes_release(gid_ec)
 
 
 def test_filter_rejects_unsupported_pdt_and_no_surface_pdt(tmp_path: Path) -> None:
