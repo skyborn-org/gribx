@@ -6874,6 +6874,16 @@ fn apply_grib2_mutations(
         }
         let s4 = &msg_buf[s4_span.offset..s4_span.offset + s4_span.len];
         let l = compute_grib2_pdt_layout(s4).map_err(|msg| FilterError::Unsupported { msg })?;
+        if s4.len() < l.min_body_len {
+            return Err(FilterError::InvalidConfig {
+                msg: format!(
+                    "truncated Section 4 for PDT 4.{} ({} < {} bytes)",
+                    l.pdt,
+                    s4.len(),
+                    l.min_body_len
+                ),
+            });
+        }
         *cached = Some(l);
         Ok(l)
     };

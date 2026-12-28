@@ -1616,11 +1616,14 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
             } else {
                 (None, 0, None, 0)
             };
+        let nd = u16_be(&sec4[13..15]) as usize;
+        let nf = u16_be(&sec4[17..19]) as usize;
+        let wave_list = 2usize.saturating_add(4usize.saturating_mul(nd.saturating_add(nf)));
         let min_body_len = pos
             + match pdt {
                 100 | 102 => 3,
-                141 => 7,
-                142 => 16,
+                141 => 7 + wave_list,
+                142 => 9 + 7 + wave_list,
                 _ => 0,
             };
         return Ok(Grib2PdtLayout {
@@ -2667,6 +2670,9 @@ pub(crate) fn parse_grib2_pdt_full(
                 parse_spectra_tail(pdt, &b[pos..], &mut info);
             }
             out.specialized = Some(SpecializedPdtInfo::WaveSpectra(info));
+        } else if !eps_truncated && pos + 7 <= b.len() {
+            let rf = parse_reforecast_block(&b[pos..pos + 7], pdt_u16, f);
+            out.specialized = Some(SpecializedPdtInfo::Reforecast(rf));
         }
         return out;
     }
@@ -4991,5 +4997,30 @@ for pdt, kvs in cases:
         let _ = parse_grib2_pdt_full(9999, &[0u8; 16], 25, 0, &mut f_unk);
         assert!(unsupported_pdt_fallback_count() >= 1);
         assert_eq!(last_unsupported_pdt(), Some(9999));
+
+        // PDT 4.141 / 4.142 minimum body length includes 2 mandatory wave_spectra_list bytes
+        let mut s4_141_trunc = vec![0u8; 37];
+        s4_141_trunc[0..4].copy_from_slice(&37u32.to_be_bytes());
+        s4_141_trunc[4] = 4;
+        s4_141_trunc[7..9].copy_from_slice(&141u16.to_be_bytes());
+        assert_eq!(
+            compute_grib2_pdt_layout(&s4_141_trunc)
+                .unwrap()
+                .min_body_len,
+            39
+        );
+        let mut s4_141_full = vec![0u8; 39];
+        s4_141_full[0..4].copy_from_slice(&39u32.to_be_bytes());
+        s4_141_full[4] = 4;
+        s4_141_full[7..9].copy_from_slice(&141u16.to_be_bytes());
+        s4_141_full[30..32].copy_from_slice(&2025u16.to_be_bytes());
+        s4_141_full[32] = 6;
+        s4_141_full[33] = 15;
+        let mut f141 = Grib2Fields::default();
+        let p141 = parse_grib2_pdt_full(141, &s4_141_full[9..], s4_141_full.len(), 0, &mut f141);
+        assert!(matches!(
+            p141.specialized,
+            Some(SpecializedPdtInfo::Reforecast(ref rf)) if rf.year_of_model_version == 2025
+        ));
     }
 }

@@ -174,6 +174,16 @@ _ROW_COLUMNS: tuple[str, ...] = (
     "jump_info_json",
 )
 
+_V2_OPTIONAL_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("bottom_level", "NULL"),
+    ("uuid_of_hgrid", "NULL"),
+    ("number_of_grid_used", "NULL"),
+    ("number_of_grid_in_reference", "NULL"),
+    ("pv_present", "0"),
+    ("nlev", "NULL"),
+    ("uuid_of_vgrid", "NULL"),
+)
+
 _ROW_SELECT_SQL = """
 SELECT
     f.file_path,
@@ -1275,6 +1285,27 @@ class GribCatalog:
             self._conn.execute("PRAGMA temp_store=MEMORY;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._init_schema()
+        self._message_columns: frozenset[str] = frozenset(
+            str(r[1]) for r in self._conn.execute("PRAGMA table_info(messages)").fetchall()
+        )
+
+    def _row_select_sql(self) -> str:
+        if all(col in self._message_columns for col, _ in _V2_OPTIONAL_COLUMNS):
+            return _ROW_SELECT_SQL.strip()
+        sql = _ROW_SELECT_SQL.strip()
+        for col, fallback in _V2_OPTIONAL_COLUMNS:
+            if col not in self._message_columns:
+                sql = sql.replace(f"m.{col}", f"{fallback} AS {col}")
+        return sql
+
+    def _adapt_v1_sql_fragment(self, fragment: str) -> str:
+        if not fragment or all(col in self._message_columns for col, _ in _V2_OPTIONAL_COLUMNS):
+            return fragment
+        out = fragment
+        for col, fallback in _V2_OPTIONAL_COLUMNS:
+            if col not in self._message_columns:
+                out = re.sub(rf"\bm\.{re.escape(col)}\b", fallback, out)
+        return out
 
     def _init_schema(self) -> None:
         with self._conn:
@@ -1616,8 +1647,9 @@ class GribCatalog:
     ) -> tuple[str, list[Any]]:
         """Return the parameterized SQL query and bind values generated for a filter."""
         where_sql, params, _ = self._build_where_sql(where, filter_by_keys, filters)
-        order_sql = _normalize_order_by(order_by)
-        sql = f"{_ROW_SELECT_SQL.strip()} {where_sql} {order_sql}".strip()
+        order_sql = self._adapt_v1_sql_fragment(_normalize_order_by(order_by))
+        where_sql = self._adapt_v1_sql_fragment(where_sql)
+        sql = f"{self._row_select_sql()} {where_sql} {order_sql}".strip()
         if limit is not None:
             lim = int(limit)
             if lim < 0:
@@ -1657,8 +1689,9 @@ class GribCatalog:
     ) -> list[dict[str, Any]]:
         """Query matching metadata rows directly from SQLite without opening GRIB files."""
         where_sql, params, residuals = self._build_where_sql(where, filter_by_keys, filters)
-        order_sql = _normalize_order_by(order_by)
-        sql = f"{_ROW_SELECT_SQL.strip()} {where_sql} {order_sql}".strip()
+        order_sql = self._adapt_v1_sql_fragment(_normalize_order_by(order_by))
+        where_sql = self._adapt_v1_sql_fragment(where_sql)
+        sql = f"{self._row_select_sql()} {where_sql} {order_sql}".strip()
         if limit is not None and not residuals:
             lim = int(limit)
             if lim < 0:

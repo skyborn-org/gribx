@@ -171,6 +171,16 @@ def test_section1_calendar_templates_and_ncep_32769():
     assert meta_ncep["latitudeOfGridPoints"] == -30_000_000
     assert meta_ncep["longitudeOfGridPoints"] == 40_000_000
 
+    # Missing paleontologicalOffset (0xFFFF) must stay absent
+    msg_cal_miss = _assemble_grib2(
+        _make_sec1(calendar_tail=struct.pack(">HBH", 2, 3, 0xFFFF)),
+        _make_regular_sec3(),
+        _make_pdt_sec4(0, 25),
+    )
+    meta_cal_miss = gribx.GribIndex.from_bytes(msg_cal_miss).meta_one(0)
+    assert meta_cal_miss["calendarIdPresent"] == 1
+    assert "paleontologicalOffset" not in meta_cal_miss
+
 
 def test_table38_pdts_leps_mutation_and_unsupported_observability(tmp_path: pathlib.Path):
     # PDT 4.117 (large ensemble 4-byte number & totalNumber)
@@ -247,6 +257,21 @@ def test_table38_pdts_leps_mutation_and_unsupported_observability(tmp_path: path
     assert meta_unk["shortName"] == "unknown"
     assert meta_unk["typeOfLevel"] == "unknown"
 
+    # PDT 4.141 truncated 37-byte message must fail filter_grib layout check, while 39-byte succeeds
+    s4_141_trunc = _make_pdt_sec4(141, 28, patches={30: struct.pack(">HBBBBB", 2025, 6, 15, 0, 0, 0)})
+    trunc_141_path = tmp_path / "trunc141.grib2"
+    trunc_141_path.write_bytes(_assemble_grib2(_make_sec1(), _make_regular_sec3(), s4_141_trunc))
+    with pytest.raises(Exception, match="truncated Section 4 for PDT 4.141"):
+        gribx.filter_grib(trunc_141_path, rules=f'set startStep = 6; write "{tmp_path / "out141.grib2"}";')
+
+    s4_141_ok = _make_pdt_sec4(141, 30, patches={30: struct.pack(">HBBBBB", 2025, 6, 15, 0, 0, 0)})
+    ok_141_path = tmp_path / "ok141.grib2"
+    ok_141_path.write_bytes(_assemble_grib2(_make_sec1(), _make_regular_sec3(), s4_141_ok))
+    gribx.filter_grib(ok_141_path, rules=f'set startStep = 6; write "{tmp_path / "out141_ok.grib2"}";')
+    meta_141 = gribx.GribIndex.open(str(tmp_path / "out141_ok.grib2")).meta_one(0)
+    assert meta_141["YearOfModelVersion"] == 2025
+    assert meta_141["startStep"] == 6
+
 
 def test_filter_and_catalog_grid_and_vertical_keys(tmp_path: pathlib.Path):
     h_uuid = "0123456789abcdef0123456789abcdef"
@@ -307,6 +332,41 @@ def test_filter_and_catalog_grid_and_vertical_keys(tmp_path: pathlib.Path):
         assert hits[0]["PVPresent"] == 0
         assert hits[0]["nlev"] == 90
         assert hits[0]["uuidOfVGrid"] == v_uuid
+
+    # Schema v1 SQLite backward-compatibility when opened with readonly=True
+    import sqlite3
+
+    v1_db = tmp_path / "v1_legacy.sqlite"
+    with gribx.GribCatalog.build(grib_dir, v1_db):
+        pass
+    conn = sqlite3.connect(str(v1_db))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE messages_v1 AS SELECT
+                id, file_id, msg_index, sub_index, msg_offset, msg_len, edition, centre,
+                param_id, short_name, name, units, cf_var_name, data_date, data_time,
+                validity_date, validity_time, step_type, step_units, start_step, end_step,
+                step_num, type_of_level, level, data_type, grid_type, md5_grid_section,
+                packing_type, bits_per_value, number_of_points, ni, nj, number, total_number,
+                jump_info_json
+            FROM messages;
+            DROP TABLE messages;
+            ALTER TABLE messages_v1 RENAME TO messages;
+            UPDATE catalog_meta SET value = '1' WHERE key = 'schema_version';
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with gribx.GribCatalog.open(v1_db, readonly=True) as ro_v1:
+        rows_all = ro_v1.query_rows()
+        assert len(rows_all) == 2
+        assert rows_all[0]["uuidOfHGrid"] is None
+        assert rows_all[0]["PVPresent"] == 0
+        assert ro_v1.query_rows(PVPresent=0)
+        assert ro_v1.query_rows(uuidOfHGrid=h_uuid) == []
 
 
 def test_live_eccodes_251_table38_and_grid_parity():

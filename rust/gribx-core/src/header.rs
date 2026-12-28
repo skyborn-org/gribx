@@ -19,7 +19,7 @@ use gribx_registry::{
     ResolvedMetadata, StepValue,
 };
 
-use crate::bitstream::{f32_be, signed2, signed4, u16_be, u24_be, u32_be, u64_be};
+use crate::bitstream::{f32_be, signed2_opt, signed4, u16_be, u24_be, u32_be, u64_be};
 use crate::error::HeaderError;
 use crate::grid::{
     grib1_pv_offset_and_len_with_centre, grib2_sec4_has_pv_tail,
@@ -2587,11 +2587,13 @@ fn extract_grib2_meta<'a>(
                 type_of_calendar = Some(sec1[23]);
             }
             1 if sec1.len() >= 25 => {
-                paleontological_offset = Some(signed2(&sec1[23..25]) as i16);
+                paleontological_offset =
+                    signed2_opt(&sec1[23..25]).and_then(|v| i16::try_from(v).ok());
             }
             2 if sec1.len() >= 26 => {
                 type_of_calendar = Some(sec1[23]);
-                paleontological_offset = Some(signed2(&sec1[24..26]) as i16);
+                paleontological_offset =
+                    signed2_opt(&sec1[24..26]).and_then(|v| i16::try_from(v).ok());
             }
             _ => {}
         }
@@ -7070,5 +7072,27 @@ mod tests {
             eval_meta_key(meta, "pdtSupported", FilterKeyCast::None),
             Some(EvalVal::Int(1))
         );
+
+        // Missing paleontologicalOffset sentinel (0xFFFF) decodes as None
+        let mut s1_miss = sub0.sections[1].unwrap().slice(&base).to_vec();
+        s1_miss.extend_from_slice(&2u16.to_be_bytes());
+        s1_miss.push(3);
+        s1_miss.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        let s1_miss_len = s1_miss.len() as u32;
+        s1_miss[0..4].copy_from_slice(&s1_miss_len.to_be_bytes());
+        let total_m = 16 + s1_miss.len() + s3.len() + s4.len() + s5.len() + s6.len() + s7.len() + 4;
+        let mut msg_m = Vec::with_capacity(total_m);
+        msg_m.extend_from_slice(&base[0..8]);
+        msg_m.extend_from_slice(&(total_m as u64).to_be_bytes());
+        msg_m.extend_from_slice(&s1_miss);
+        msg_m.extend_from_slice(s3);
+        msg_m.extend_from_slice(s4);
+        msg_m.extend_from_slice(s5);
+        msg_m.extend_from_slice(s6);
+        msg_m.extend_from_slice(s7);
+        msg_m.extend_from_slice(b"7777");
+        let meta_m =
+            &GribFile::from_bytes(msg_m).resolve_all_meta(Registry::global(), false, false)[0];
+        assert_eq!(meta_m.paleontological_offset, None);
     }
 }
