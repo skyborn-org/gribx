@@ -130,6 +130,32 @@ def _scale_param(label: str, val: float, epsg: int) -> str:
     return f'PARAMETER["{label}",{_fmt(val)},SCALEUNIT["unity",1],ID["EPSG",{epsg}]]'
 
 
+def _rotated_pole_cf_and_wkt(
+    np_lat: float,
+    np_lon: float,
+    np_grid_lon: float,
+    earth_attrs: dict[str, Any],
+    base_geog: str,
+) -> tuple[dict[str, Any], str]:
+    cf_attrs: dict[str, Any] = {
+        "grid_mapping_name": "rotated_latitude_longitude",
+        "grid_north_pole_latitude": np_lat,
+        "grid_north_pole_longitude": np_lon,
+        "north_pole_grid_longitude": np_grid_lon,
+        **earth_attrs,
+    }
+    wkt = (
+        f'GEOGCRS["undefined",{base_geog},'
+        'DERIVINGCONVERSION["Pole rotation (netCDF CF convention)",'
+        'METHOD["Pole rotation (netCDF CF convention)"],'
+        f'{_deg_param("Grid north pole latitude (netCDF CF convention)", np_lat, epsg_unit=True)},'
+        f'{_deg_param("Grid north pole longitude (netCDF CF convention)", np_lon, epsg_unit=True)},'
+        f'{_deg_param("North pole grid longitude (netCDF CF convention)", np_grid_lon, epsg_unit=True)}],'
+        f"{_ELLIPSOIDAL_CS}]"
+    )
+    return cf_attrs, wkt
+
+
 def _build_cf_attrs_and_wkt(
     spec: Mapping[str, Any],
     earth_attrs: dict[str, Any],
@@ -157,22 +183,28 @@ def _build_cf_attrs_and_wkt(
         # ecCodes `unrotate` / grid.rs subtract angle_of_rotation from output geographic longitude,
         # which in CF Pole rotation (o_lon_p=0) shifts grid_north_pole_longitude by -rot_angle.
         np_lon = _wrap_lon_180(sp_lon - rot_angle + 180.0)
-        np_grid_lon = 0.0
-        cf_attrs = {
-            "grid_mapping_name": "rotated_latitude_longitude",
-            "grid_north_pole_latitude": np_lat,
-            "grid_north_pole_longitude": np_lon,
-            "north_pole_grid_longitude": np_grid_lon,
-            **earth_attrs,
-        }
-        wkt = (
-            f'GEOGCRS["undefined",{base_geog},'
-            'DERIVINGCONVERSION["Pole rotation (netCDF CF convention)",'
-            'METHOD["Pole rotation (netCDF CF convention)"],'
-            f'{_deg_param("Grid north pole latitude (netCDF CF convention)", np_lat, epsg_unit=True)},'
-            f'{_deg_param("Grid north pole longitude (netCDF CF convention)", np_lon, epsg_unit=True)},'
-            f'{_deg_param("North pole grid longitude (netCDF CF convention)", np_grid_lon, epsg_unit=True)}],'
-            f"{_ELLIPSOIDAL_CS}]"
+        cf_attrs, wkt = _rotated_pole_cf_and_wkt(
+            np_lat, np_lon, 0.0, earth_attrs, base_geog
+        )
+    elif grid_type == "ncep_32769":
+        centre_lat_raw = spec.get("centreLatitudeInDegrees")
+        if centre_lat_raw is None:
+            centre_lat_raw = spec.get("lat_last")
+        centre_lon_raw = spec.get("centreLongitudeInDegrees")
+        if centre_lon_raw is None:
+            centre_lon_raw = spec.get("lon_last")
+        centre_lat = float(centre_lat_raw) if centre_lat_raw is not None else 0.0
+        centre_lon = float(centre_lon_raw) if centre_lon_raw is not None else 0.0
+        if centre_lat >= 0.0:
+            np_lat = _clean_zero(90.0 - centre_lat)
+            np_lon = _wrap_lon_180(centre_lon + 180.0)
+            np_grid_lon = 0.0
+        else:
+            np_lat = _clean_zero(90.0 + centre_lat)
+            np_lon = _wrap_lon_180(centre_lon)
+            np_grid_lon = 180.0
+        cf_attrs, wkt = _rotated_pole_cf_and_wkt(
+            np_lat, np_lon, np_grid_lon, earth_attrs, base_geog
         )
     elif grid_type in ("lambert", "lambert_lam", "oblique_lambert", "lambert_bf"):
         latin1 = float(spec["latin1"]) if spec.get("latin1") is not None else float(spec.get("lad") or 0.0)

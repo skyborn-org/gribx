@@ -945,10 +945,21 @@ pub fn alt_row_scan_dims(grid: &GridInfo) -> Option<(usize, usize)> {
         return None;
     }
     let (ni, nj) = (grid.ni?, grid.nj?);
+    let (eff_nx, eff_ny) = match grid.ext.as_deref() {
+        Some(crate::grids_ext::ExtendedGridInfo::Ncep32769(n)) => {
+            let (ny_eff, nx_odd, nx_even, _) =
+                crate::grid::ncep_32769_effective_dims(ni, nj, n.scanning_mode)?;
+            if nx_odd != nx_even {
+                return None;
+            }
+            (nx_odd, ny_eff)
+        }
+        _ => (ni as usize, nj as usize),
+    };
     let (rows, cols) = if grid.j_points_are_consecutive {
-        (ni as usize, nj as usize)
+        (eff_nx, eff_ny)
     } else {
-        (nj as usize, ni as usize)
+        (eff_ny, eff_nx)
     };
     if cols <= 1 || rows.checked_mul(cols)? > grid.number_of_points {
         return None;
@@ -1124,5 +1135,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn alt_row_scan_dims_handles_ncep_32769_reduced_and_unequal_stagger() {
+        let mut s3 = vec![0u8; 80];
+        s3[0..4].copy_from_slice(&80u32.to_be_bytes());
+        s3[4] = 3;
+        s3[12..14].copy_from_slice(&32769u16.to_be_bytes());
+        s3[14] = 6;
+        s3[30..34].copy_from_slice(&4u32.to_be_bytes());
+        s3[34..38].copy_from_slice(&3u32.to_be_bytes());
+        s3[71] = 0x5F; // reduced B-grid (2x3) + alternativeRowScanning
+
+        let g_red_b = crate::grid::parse_grib2_grid(&s3, 0);
+        assert_eq!(alt_row_scan_dims(&g_red_b), Some((2, 3)));
+        let mut vals = vec![10.0, 11.0, 12.0, 22.0, 21.0, 20.0];
+        apply_alternative_row_scanning_in_place(&mut OutputSlice::F64(&mut vals), &g_red_b);
+        assert_eq!(vals, vec![10.0, 11.0, 12.0, 20.0, 21.0, 22.0]);
+
+        s3[71] = 0x59; // unequal-row Reduced1D + alternativeRowScanning -> None
+        let g_uneq = crate::grid::parse_grib2_grid(&s3, 0);
+        assert_eq!(alt_row_scan_dims(&g_uneq), None);
+        let mut raw_uneq = (0..10).map(|i| i as f64).collect::<Vec<_>>();
+        let expected = raw_uneq.clone();
+        apply_alternative_row_scanning_in_place(&mut OutputSlice::F64(&mut raw_uneq), &g_uneq);
+        assert_eq!(raw_uneq, expected);
     }
 }
