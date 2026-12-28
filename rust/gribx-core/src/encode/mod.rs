@@ -51,8 +51,9 @@ pub use second_order::append_second_order_sections_5_6_7;
 pub use sections::{
     build_cross_section_section3, build_hovmoller_section3, build_section0, build_section1,
     build_section3, build_section4, build_time_section_section3, build_wave_period_range_section4,
-    build_wave_spectra_section4, encode_surface_level, reject_reserved_pdt, step_type_to_stat_proc,
-    validate_extended_grid_for_encode, CrossSectionGrid, EnsembleSpec, Grib2EncodeSpec, GridSpec,
+    build_wave_spectra_section4, classify_grib2_type_of_level, encode_surface_level,
+    reject_reserved_pdt, step_type_to_stat_proc, validate_extended_grid_for_encode,
+    CrossSectionGrid, EnsembleSpec, Grib2EncodeSpec, Grib2LevelSurfaceKind, GridSpec,
     HovmollerGrid, SectionGridValidationConfig, StatisticalSpec, TimeSectionGrid,
     WaveBinEncodingConfig, WavePeriodRangeSpec, WaveSpectraLimits, WaveSpectraMode,
     WaveSpectraSpec,

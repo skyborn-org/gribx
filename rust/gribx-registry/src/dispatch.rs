@@ -736,12 +736,42 @@ pub fn compute_g2_surface_level(
     (v, pressure_units)
 }
 
-/// Thin wrapper resolving the first fixed surface level for [`Grib2Fields`].
+/// Return `true` when `ecCodes` `template.4.horizontal.def` aliases `level` to
+/// `bottomLevel` (second fixed surface) for matching dual fixed surfaces
+/// `114` (`snowLayer`), `151` (`soilLayer`), `152` (`seaIceLayer`), or `168` (`oceanModelLayer`).
+#[inline]
+pub fn is_g2_bottom_aliased_layer(type_first: Option<i64>, type_second: Option<i64>) -> bool {
+    matches!(type_first, Some(114 | 151 | 152 | 168)) && type_first == type_second
+}
+
+/// Resolve GRIB2 `level` and `pressureUnits` from first/second fixed surface fields,
+/// honoring `ecCodes` `template.4.horizontal.def` bottom-level aliasing.
+#[inline]
+pub fn compute_g2_level_from_surfaces(
+    type_first: Option<i64>,
+    scale_first: Option<i64>,
+    val_first: Option<i64>,
+    type_second: Option<i64>,
+    scale_second: Option<i64>,
+    val_second: Option<i64>,
+    production_status: i64,
+) -> (f64, &'static str) {
+    if is_g2_bottom_aliased_layer(type_first, type_second) {
+        compute_g2_surface_level(type_second, scale_second, val_second, production_status)
+    } else {
+        compute_g2_surface_level(type_first, scale_first, val_first, production_status)
+    }
+}
+
+/// Resolve `level` and `pressureUnits` for [`Grib2Fields`].
 fn compute_g2_level(f: &Grib2Fields) -> (f64, &'static str) {
-    compute_g2_surface_level(
+    compute_g2_level_from_surfaces(
         f.type_of_first_fixed_surface,
         f.scale_factor_of_first_fixed_surface,
         f.scaled_value_of_first_fixed_surface,
+        f.type_of_second_fixed_surface,
+        f.scale_factor_of_second_fixed_surface,
+        f.scaled_value_of_second_fixed_surface,
         f.production_status,
     )
 }
@@ -1764,5 +1794,97 @@ mod tests {
         assert!(is_statistical_pdt(213));
         assert!(!is_statistical_pdt(1002));
         assert!(!is_statistical_pdt(1101));
+    }
+
+    #[test]
+    fn atmosphere_entire_atmosphere_and_bottom_aliased_layers() {
+        use crate::loader::{
+            dual_valueless_grib2_surfaces, grib2_surface_to_type_of_level,
+            grib2_surfaces_to_type_of_level, type_of_level_to_grib2_surface,
+        };
+
+        assert_eq!(
+            type_of_level_to_grib2_surface("atmosphere"),
+            Some((10, 1.0))
+        );
+        assert_eq!(type_of_level_to_grib2_surface("entireAtmosphere"), None);
+        assert_eq!(grib2_surface_to_type_of_level(10), Some("atmosphere"));
+        assert_eq!(
+            dual_valueless_grib2_surfaces("entireAtmosphere"),
+            Some((1, 8))
+        );
+        assert_eq!(
+            grib2_surfaces_to_type_of_level(1, Some(8)),
+            Some("entireAtmosphere")
+        );
+        assert_eq!(
+            grib2_surfaces_to_type_of_level(10, Some(255)),
+            Some("atmosphere")
+        );
+
+        let reg = Registry::global();
+        let tcc_spec = reg
+            .lookup_grib2_param(Some("tcc"), None, Some("entireAtmosphere"))
+            .expect("tcc on entireAtmosphere must resolve");
+        assert_eq!(
+            (
+                tcc_spec.discipline,
+                tcc_spec.parameter_category,
+                tcc_spec.parameter_number
+            ),
+            (0, 6, 1)
+        );
+
+        let mut atmo = Grib2Fields::default();
+        atmo.centre = 98;
+        atmo.tables_version = 35;
+        atmo.type_of_first_fixed_surface = Some(10);
+        atmo.type_of_second_fixed_surface = Some(255);
+        let r_atmo = resolve_grib2(reg, &atmo);
+        assert_eq!(r_atmo.type_of_level, "atmosphere");
+        assert_eq!(r_atmo.level, 0.0);
+
+        let mut entire = Grib2Fields::default();
+        entire.centre = 98;
+        entire.tables_version = 35;
+        entire.type_of_first_fixed_surface = Some(1);
+        entire.type_of_second_fixed_surface = Some(8);
+        let r_entire = resolve_grib2(reg, &entire);
+        assert_eq!(r_entire.type_of_level, "entireAtmosphere");
+        assert_eq!(r_entire.level, 0.0);
+
+        for (code, expected_tol) in [
+            (114, "snowLayer"),
+            (151, "soilLayer"),
+            (152, "seaIceLayer"),
+            (168, "oceanModelLayer"),
+        ] {
+            let mut layer = Grib2Fields::default();
+            layer.centre = 98;
+            layer.tables_version = 35;
+            layer.type_of_first_fixed_surface = Some(code);
+            layer.scale_factor_of_first_fixed_surface = Some(0);
+            layer.scaled_value_of_first_fixed_surface = Some(1);
+            layer.type_of_second_fixed_surface = Some(code);
+            layer.scale_factor_of_second_fixed_surface = Some(0);
+            layer.scaled_value_of_second_fixed_surface = Some(5);
+            let r_layer = resolve_grib2(reg, &layer);
+            assert_eq!(r_layer.type_of_level, expected_tol);
+            assert_eq!(r_layer.level, 5.0);
+        }
+
+        // Non-aliased dual surface (106 depthBelowLandLayer) keeps first surface as level.
+        let mut soil = Grib2Fields::default();
+        soil.centre = 98;
+        soil.tables_version = 35;
+        soil.type_of_first_fixed_surface = Some(106);
+        soil.scale_factor_of_first_fixed_surface = Some(2);
+        soil.scaled_value_of_first_fixed_surface = Some(7);
+        soil.type_of_second_fixed_surface = Some(106);
+        soil.scale_factor_of_second_fixed_surface = Some(2);
+        soil.scaled_value_of_second_fixed_surface = Some(28);
+        let r_soil = resolve_grib2(reg, &soil);
+        assert_eq!(r_soil.type_of_level, "depthBelowLandLayer");
+        assert!((r_soil.level - 0.07).abs() < 1e-12);
     }
 }

@@ -924,10 +924,48 @@ pub fn step_type_to_stat_proc(step_type: &str) -> Option<u8> {
 
 /// Return `true` when a GRIB2 fixed surface type carries no numeric level value
 /// (e.g. `surface`, `cloudBase`, `cloudTop`, `isothermZero`, `maxWind`, `tropopause`,
-/// `nominalTop`, `entireAtmosphere`, `meanSea`, `missing`).
+/// `nominalTop`, `atmosphere`, `meanSea`, `missing`).
 #[inline]
 pub fn is_valueless_grib2_surface(surface_type: u8) -> bool {
     matches!(surface_type, 1 | 2 | 3 | 4 | 6 | 7 | 8 | 10 | 101 | 255)
+}
+
+/// Classification of a GRIB2 `typeOfLevel` string for fixed-surface encoding.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Grib2LevelSurfaceKind {
+    /// Single fixed surface (`typeOfSecondFixedSurface = 255`).
+    Single { surface: u8, multiplier: f64 },
+    /// Dual fixed-surface layer (`type1 == type2 == surface`) with `topLevel`/`bottomLevel`.
+    Layer { surface: u8, multiplier: f64 },
+    /// Dual valueless fixed surfaces (`first`, `second`) with missing scale factors/values.
+    DualValueless { first: u8, second: u8 },
+}
+
+/// Classify a GRIB2 `typeOfLevel` string for single-surface, layer, or dual-valueless encoding.
+#[inline]
+pub fn classify_grib2_type_of_level(type_of_level: &str) -> Option<Grib2LevelSurfaceKind> {
+    if let Some((surface, multiplier)) =
+        gribx_registry::loader::type_of_level_to_grib2_surface(type_of_level)
+    {
+        return Some(Grib2LevelSurfaceKind::Single {
+            surface,
+            multiplier,
+        });
+    }
+    if let Some((surface, multiplier)) =
+        crate::pdt_ext::layer_type_of_level_to_grib2_surface(type_of_level)
+    {
+        return Some(Grib2LevelSurfaceKind::Layer {
+            surface,
+            multiplier,
+        });
+    }
+    if let Some((first, second)) =
+        gribx_registry::loader::dual_valueless_grib2_surfaces(type_of_level)
+    {
+        return Some(Grib2LevelSurfaceKind::DualValueless { first, second });
+    }
+    None
 }
 
 /// Encode a floating-point level value into WMO `(scaleFactor, scaledValue)`.

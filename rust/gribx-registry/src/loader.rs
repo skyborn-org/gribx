@@ -59,7 +59,7 @@ pub fn type_of_level_to_grib2_surface(type_of_level: &str) -> Option<(u8, f64)> 
         "maxWind" => Some((6, 1.0)),
         "tropopause" => Some((7, 1.0)),
         "nominalTop" => Some((8, 1.0)),
-        "entireAtmosphere" => Some((10, 1.0)),
+        "atmosphere" => Some((10, 1.0)),
         "meanSea" => Some((101, 1.0)),
         "heightAboveSea" => Some((102, 1.0)),
         "heightAboveGround" => Some((103, 1.0)),
@@ -86,7 +86,7 @@ pub fn grib2_surface_to_type_of_level(code: u8) -> Option<&'static str> {
         6 => Some("maxWind"),
         7 => Some("tropopause"),
         8 => Some("nominalTop"),
-        10 => Some("entireAtmosphere"),
+        10 => Some("atmosphere"),
         100 => Some("isobaricInhPa"),
         101 => Some("meanSea"),
         102 => Some("heightAboveSea"),
@@ -101,6 +101,29 @@ pub fn grib2_surface_to_type_of_level(code: u8) -> Option<&'static str> {
         160 => Some("depthBelowSea"),
         168 => Some("oceanModel"),
         _ => None,
+    }
+}
+
+/// Map a dual-surface valueless `typeOfLevel` name to
+/// `(typeOfFirstFixedSurface, typeOfSecondFixedSurface)`.
+#[inline]
+pub fn dual_valueless_grib2_surfaces(type_of_level: &str) -> Option<(u8, u8)> {
+    match type_of_level {
+        "entireAtmosphere" => Some((1, 8)),
+        _ => None,
+    }
+}
+
+/// Map `(typeOfFirstFixedSurface, typeOfSecondFixedSurface)` to a default `typeOfLevel`,
+/// disambiguating dual-surface valueless levels such as `(1, 8)` (`"entireAtmosphere"`).
+#[inline]
+pub fn grib2_surfaces_to_type_of_level(
+    type_first: u8,
+    type_second: Option<u8>,
+) -> Option<&'static str> {
+    match (type_first, type_second) {
+        (1, Some(8)) => Some("entireAtmosphere"),
+        _ => grib2_surface_to_type_of_level(type_first),
     }
 }
 
@@ -685,9 +708,18 @@ impl Registry {
         param_id: Option<i64>,
         type_of_level: Option<&str>,
     ) -> Option<Grib2ParamSpec> {
-        let expected_surface = type_of_level
-            .and_then(type_of_level_to_grib2_surface)
-            .map(|(surf, _)| surf as i64);
+        let (expected_surface, expected_second_surface) = match type_of_level {
+            Some(tol) => {
+                if let Some((surf, _)) = type_of_level_to_grib2_surface(tol) {
+                    (Some(surf as i64), None)
+                } else if let Some((t1, t2)) = dual_valueless_grib2_surfaces(tol) {
+                    (Some(t1 as i64), Some(t2 as i64))
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        };
 
         let pid_str = param_id.filter(|&id| id > 0).map(|id| id.to_string());
         let sn_str = short_name.filter(|s| !s.is_empty() && *s != "unknown");
@@ -700,6 +732,7 @@ impl Registry {
                         ConceptKind::ParamId,
                         s,
                         expected_surface,
+                        expected_second_surface,
                     )
                 })
                 .unwrap_or_default();
@@ -709,6 +742,7 @@ impl Registry {
                         ConceptKind::ShortName,
                         s,
                         expected_surface,
+                        expected_second_surface,
                     )
                 })
                 .unwrap_or_default();
@@ -719,10 +753,24 @@ impl Registry {
 
         let pid_hits = pid_str
             .as_deref()
-            .map(|s| self.collect_g2_param_candidates(ConceptKind::ParamId, s, expected_surface))
+            .map(|s| {
+                self.collect_g2_param_candidates(
+                    ConceptKind::ParamId,
+                    s,
+                    expected_surface,
+                    expected_second_surface,
+                )
+            })
             .unwrap_or_default();
         let sn_hits = sn_str
-            .map(|s| self.collect_g2_param_candidates(ConceptKind::ShortName, s, expected_surface))
+            .map(|s| {
+                self.collect_g2_param_candidates(
+                    ConceptKind::ShortName,
+                    s,
+                    expected_surface,
+                    expected_second_surface,
+                )
+            })
             .unwrap_or_default();
 
         Self::pick_best_param_spec(&pid_hits, &sn_hits)
@@ -762,6 +810,7 @@ impl Registry {
         kind: ConceptKind,
         target: &str,
         expected_surface: Option<i64>,
+        expected_second_surface: Option<i64>,
     ) -> Vec<(Grib2ParamSpec, (usize, usize, u32))> {
         let Some(ov) = &self.overlay else {
             return Vec::new();
@@ -825,6 +874,20 @@ impl Registry {
                             }
                             extra_conds += 1;
                         }
+                        "typeOfSecondFixedSurface" => {
+                            if let Some(surf2) = expected_second_surface {
+                                let matches = match bv {
+                                    CondValueBin::Int(v) => *v == surf2,
+                                    CondValueBin::OneOfInt(vs) => vs.contains(&surf2),
+                                    _ => false,
+                                };
+                                if !matches {
+                                    contradicts = true;
+                                    break;
+                                }
+                            }
+                            extra_conds += 1;
+                        }
                         _ => extra_conds += 1,
                     }
                 }
@@ -854,6 +917,7 @@ impl Registry {
         kind: ConceptKind,
         target: &str,
         expected_surface: Option<i64>,
+        expected_second_surface: Option<i64>,
     ) -> Vec<(Grib2ParamSpec, (usize, usize, u32))> {
         let mut candidates: Vec<(Grib2ParamSpec, (usize, usize, u32))> = Vec::new();
         for (scope_rank, scope_name) in ["master", "ecmf"].iter().enumerate() {
@@ -893,6 +957,13 @@ impl Registry {
                         if key == "typeOfFirstFixedSurface" {
                             if let Some(surf) = expected_surface {
                                 if !cond_matches_int(cond, &self.base.preds.aux, surf) {
+                                    contradicts = true;
+                                    break;
+                                }
+                            }
+                        } else if key == "typeOfSecondFixedSurface" {
+                            if let Some(surf2) = expected_second_surface {
+                                if !cond_matches_int(cond, &self.base.preds.aux, surf2) {
                                     contradicts = true;
                                     break;
                                 }
