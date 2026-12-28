@@ -182,13 +182,14 @@ def test_table38_pdts_leps_mutation_and_unsupported_observability(tmp_path: path
             15: bytes([1]),
             22: bytes([100]),
             28: bytes([255]),
-            34: struct.pack(">II", 312, 600),
+            34: bytes([3]),
+            35: struct.pack(">II", 312, 600),
         },
     )
     msg_117 = _assemble_grib2(_make_sec1(), _make_regular_sec3(), s4_117)
     meta_117 = gribx.GribIndex.from_bytes(msg_117).meta_one(0)
     assert meta_117["pdtSupported"] is True
-    assert meta_117["shortName"] == "gh"
+    assert meta_117["shortName"] == "t"
     assert meta_117["number"] == 312
     assert meta_117["totalNumber"] == 600
 
@@ -219,16 +220,15 @@ def test_table38_pdts_leps_mutation_and_unsupported_observability(tmp_path: path
 
     s4_213 = _make_pdt_sec4(
         213,
-        62,
+        65,
         patches={
             11: struct.pack(">HHHB", 5, 1, 98, 2),
             18: bytes([1]),
             22: bytes([1]),
             29: bytes([100]),
-            41: struct.pack(">II", 260, 520),
-            50: struct.pack(">HBBBBB", 2025, 3, 15, 18, 0, 0),
-            57: bytes([1]),
-            62: bytes([0, 2, 1, 0, 0, 0, 6]),
+            41: bytes([3]),
+            42: struct.pack(">II", 260, 520),
+            50: struct.pack(">HBBBBBBIBBBIBI", 2025, 3, 15, 18, 0, 0, 1, 0, 1, 2, 1, 6, 0xFF, 0),
         },
     )
     meta_213 = gribx.GribIndex.from_bytes(_assemble_grib2(_make_sec1(), _make_regular_sec3(), s4_213)).meta_one(0)
@@ -237,10 +237,15 @@ def test_table38_pdts_leps_mutation_and_unsupported_observability(tmp_path: path
     assert meta_213["totalNumber"] == 520
 
     # Unsupported PDT preserves silent "unknown" fallback while flagging pdtSupported=False
-    msg_unk = _assemble_grib2(_make_sec1(), _make_regular_sec3(), _make_pdt_sec4(9999, 25))
+    msg_unk = _assemble_grib2(
+        _make_sec1(),
+        _make_regular_sec3(),
+        _make_pdt_sec4(9999, 25, patches={9: bytes([255]), 10: bytes([255])}),
+    )
     meta_unk = gribx.GribIndex.from_bytes(msg_unk).meta_one(0)
     assert meta_unk["pdtSupported"] is False
     assert meta_unk["shortName"] == "unknown"
+    assert meta_unk["typeOfLevel"] == "unknown"
 
 
 def test_filter_and_catalog_grid_and_vertical_keys(tmp_path: pathlib.Path):
@@ -331,9 +336,9 @@ def test_live_eccodes_251_table38_and_grid_parity():
     )
     h_cal = eccodes.codes_new_from_message(msg_cal)
     try:
-        exp_cal_tmpl = eccodes.codes_get(h_cal, "calendarIdentificationTemplateNumber")
-        exp_cal_type = eccodes.codes_get(h_cal, "typeOfCalendar")
-        exp_cal_off = eccodes.codes_get(h_cal, "paleontologicalOffset")
+        exp_cal_tmpl = int(eccodes.codes_get(h_cal, "calendarIdentificationTemplateNumber"))
+        exp_cal_type = int(eccodes.codes_get(h_cal, "typeOfCalendar"))
+        exp_cal_off = int(eccodes.codes_get(h_cal, "paleontologicalOffset"))
     finally:
         eccodes.codes_release(h_cal)
     act_cal = gribx.GribIndex.from_bytes(msg_cal).meta_one(0)
@@ -363,7 +368,14 @@ def test_live_eccodes_251_table38_and_grid_parity():
     s4_117 = _make_pdt_sec4(
         117,
         34,
-        patches={11: bytes([1]), 15: bytes([1]), 22: bytes([100]), 28: bytes([255]), 34: struct.pack(">II", 312, 600)},
+        patches={
+            11: bytes([1]),
+            15: bytes([1]),
+            22: bytes([100]),
+            28: bytes([255]),
+            34: bytes([3]),
+            35: struct.pack(">II", 312, 600),
+        },
     )
     msg_117 = _assemble_grib2(_make_sec1(), _make_regular_sec3(), s4_117)
     h_117 = eccodes.codes_new_from_message(msg_117)
