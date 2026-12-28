@@ -61,6 +61,45 @@ impl EarthShape {
         }
     }
 
+    /// Resolve fixed WMO Code Table 3.2 spherical/oblate parameters (`0`, `2`, `4`, `5`, `6`, `8`, `9`, `10`, `11`).
+    #[inline]
+    pub const fn from_fixed_code(shape_code: u8) -> Option<Self> {
+        match shape_code {
+            0 => Some(Self::Sphere {
+                shape_code: 0,
+                radius_m: 6_367_470.0,
+            }),
+            2 => Some(Self::Oblate {
+                shape_code: 2,
+                major_m: 6_378_160.0,
+                minor_m: 6_356_775.0,
+            }),
+            4 | 5 | 10 => Some(Self::Oblate {
+                shape_code,
+                major_m: 6_378_137.0,
+                minor_m: 6_356_752.314,
+            }),
+            6 => Some(Self::Sphere {
+                shape_code: 6,
+                radius_m: 6_371_229.0,
+            }),
+            8 => Some(Self::Sphere {
+                shape_code: 8,
+                radius_m: 6_371_200.0,
+            }),
+            9 => Some(Self::Oblate {
+                shape_code: 9,
+                major_m: 6_377_563.396,
+                minor_m: 6_356_256.909,
+            }),
+            11 => Some(Self::Sphere {
+                shape_code: 11,
+                radius_m: 695_990_000.0,
+            }),
+            _ => None,
+        }
+    }
+
     /// Construct and validate an [`EarthShape`] from WMO `shapeOfTheEarth` code and optional dimensions.
     pub fn from_parts(
         shape_of_earth: u8,
@@ -76,11 +115,6 @@ impl EarthShape {
             1 => Ok(Self::Sphere {
                 shape_code: 1,
                 radius_m: radius_m.unwrap_or(6_367_470.0),
-            }),
-            2 => Ok(Self::Oblate {
-                shape_code: 2,
-                major_m: 6_378_160.0,
-                minor_m: 6_356_775.0,
             }),
             3 | 7 => {
                 let major_m = major_axis_m.ok_or_else(|| EncodeError::InvalidParameter {
@@ -107,25 +141,7 @@ impl EarthShape {
                     minor_m,
                 })
             }
-            4 | 5 => Ok(Self::Oblate {
-                shape_code: shape_of_earth,
-                major_m: 6_378_137.0,
-                minor_m: 6_356_752.314,
-            }),
-            6 => Ok(Self::Sphere {
-                shape_code: 6,
-                radius_m: 6_371_229.0,
-            }),
-            8 => Ok(Self::Sphere {
-                shape_code: 8,
-                radius_m: 6_371_200.0,
-            }),
-            9 => Ok(Self::Oblate {
-                shape_code: 9,
-                major_m: 6_377_563.396,
-                minor_m: 6_356_256.909,
-            }),
-            other => Err(EncodeError::InvalidParameter {
+            other => Self::from_fixed_code(other).ok_or_else(|| EncodeError::InvalidParameter {
                 msg: format!("unsupported shapeOfTheEarth code {other}"),
             }),
         }
@@ -326,57 +342,36 @@ pub fn parse_earth_shape_slice(block: &[u8]) -> Result<EarthShape, DecodeError> 
         });
     }
     let shape_code = block[0];
-    let earth = match shape_code {
-        0 => EarthShape::Sphere {
-            shape_code,
-            radius_m: 6_367_470.0,
-        },
-        1 => EarthShape::Sphere {
-            shape_code,
-            radius_m: decode_scaled_value(block[1], u32_be(&block[2..6])).unwrap_or(6_367_470.0),
-        },
-        2 => EarthShape::Oblate {
-            shape_code,
-            major_m: 6_378_160.0,
-            minor_m: 6_356_775.0,
-        },
-        3 => EarthShape::Oblate {
-            shape_code,
-            major_m: decode_scaled_value(block[6], u32_be(&block[7..11]))
-                .map(|v| v * 1000.0)
-                .unwrap_or(6_378_137.0),
-            minor_m: decode_scaled_value(block[11], u32_be(&block[12..16]))
-                .map(|v| v * 1000.0)
-                .unwrap_or(6_356_752.314),
-        },
-        4 | 5 => EarthShape::Oblate {
-            shape_code,
-            major_m: 6_378_137.0,
-            minor_m: 6_356_752.314,
-        },
-        6 => EarthShape::Sphere {
-            shape_code,
-            radius_m: 6_371_229.0,
-        },
-        7 => EarthShape::Oblate {
-            shape_code,
-            major_m: decode_scaled_value(block[6], u32_be(&block[7..11])).unwrap_or(6_378_137.0),
-            minor_m: decode_scaled_value(block[11], u32_be(&block[12..16]))
-                .unwrap_or(6_356_752.314),
-        },
-        8 => EarthShape::Sphere {
-            shape_code,
-            radius_m: 6_371_200.0,
-        },
-        9 => EarthShape::Oblate {
-            shape_code,
-            major_m: 6_377_563.396,
-            minor_m: 6_356_256.909,
-        },
-        _ => EarthShape::Sphere {
-            shape_code,
-            radius_m: 6_367_470.0,
-        },
+    let earth = if let Some(fixed) = EarthShape::from_fixed_code(shape_code) {
+        fixed
+    } else {
+        match shape_code {
+            1 => EarthShape::Sphere {
+                shape_code,
+                radius_m: decode_scaled_value(block[1], u32_be(&block[2..6]))
+                    .unwrap_or(6_367_470.0),
+            },
+            3 => EarthShape::Oblate {
+                shape_code,
+                major_m: decode_scaled_value(block[6], u32_be(&block[7..11]))
+                    .map(|v| v * 1000.0)
+                    .unwrap_or(6_378_137.0),
+                minor_m: decode_scaled_value(block[11], u32_be(&block[12..16]))
+                    .map(|v| v * 1000.0)
+                    .unwrap_or(6_356_752.314),
+            },
+            7 => EarthShape::Oblate {
+                shape_code,
+                major_m: decode_scaled_value(block[6], u32_be(&block[7..11]))
+                    .unwrap_or(6_378_137.0),
+                minor_m: decode_scaled_value(block[11], u32_be(&block[12..16]))
+                    .unwrap_or(6_356_752.314),
+            },
+            _ => EarthShape::Sphere {
+                shape_code,
+                radius_m: 6_367_470.0,
+            },
+        }
     };
     Ok(earth)
 }
@@ -3604,6 +3599,37 @@ mod tests {
             g.scanning.j_points_are_consecutive = true;
             let cm = g.latlons().unwrap();
             assert_transposed(4, 3, &rm, &cm, "stretched_rotated");
+        }
+    }
+
+    #[test]
+    fn earth_shape_codes_10_and_11_roundtrip() {
+        let wgs_geomag = EarthShape::from_parts(10, None, None, None).unwrap();
+        assert_eq!(
+            wgs_geomag,
+            EarthShape::Oblate {
+                shape_code: 10,
+                major_m: 6_378_137.0,
+                minor_m: 6_356_752.314,
+            }
+        );
+
+        let solar = EarthShape::from_parts(11, None, None, None).unwrap();
+        assert_eq!(
+            solar,
+            EarthShape::Sphere {
+                shape_code: 11,
+                radius_m: 695_990_000.0,
+            }
+        );
+
+        for expected in [wgs_geomag, solar] {
+            let mut block = [0u8; 16];
+            write_earth_shape_slice(&mut block, &expected).unwrap();
+            assert_eq!(block[0], expected.shape_code());
+            assert!(block[1..16].iter().all(|&b| b == 0xff));
+            let decoded = parse_earth_shape_slice(&block).unwrap();
+            assert_eq!(decoded, expected);
         }
     }
 }
