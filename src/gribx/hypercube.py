@@ -762,7 +762,25 @@ COORD_ATTRS: dict[str, dict[str, Any]] = {
         "long_name": "soil depth",
         "standard_name": "depth",
     },
+    "depthBelowSea": {
+        "units": "m",
+        "positive": "down",
+        "long_name": "depth below sea level",
+        "standard_name": "depth",
+    },
+    "depthBelowSeaLayer": {
+        "units": "m",
+        "positive": "down",
+        "long_name": "depth below sea level",
+        "standard_name": "depth",
+    },
     "hybrid": {
+        "units": "1",
+        "positive": "down",
+        "long_name": "hybrid level",
+        "standard_name": "atmosphere_hybrid_sigma_pressure_coordinate",
+    },
+    "hybridLayer": {
         "units": "1",
         "positive": "down",
         "long_name": "hybrid level",
@@ -790,6 +808,24 @@ COORD_ATTRS: dict[str, dict[str, Any]] = {
         "long_name": "height above the surface",
         "standard_name": "height",
     },
+    "heightAboveGroundLayer": {
+        "units": "m",
+        "positive": "up",
+        "long_name": "height above the surface",
+        "standard_name": "height",
+    },
+    "heightAboveSea": {
+        "units": "m",
+        "positive": "up",
+        "long_name": "height above mean sea level",
+        "standard_name": "altitude",
+    },
+    "heightAboveSeaLayer": {
+        "units": "m",
+        "positive": "up",
+        "long_name": "height above mean sea level",
+        "standard_name": "altitude",
+    },
     "isobaricInhPa": {
         "units": "hPa",
         "positive": "down",
@@ -809,6 +845,52 @@ COORD_ATTRS: dict[str, dict[str, Any]] = {
         "positive": "down",
         "standard_name": "air_pressure",
         "long_name": "pressure",
+    },
+    "oceanModel": {
+        "units": "1",
+        "positive": "down",
+        "long_name": "ocean model level",
+    },
+    "oceanModelLayer": {
+        "units": "1",
+        "positive": "down",
+        "long_name": "ocean model level",
+    },
+    "sigma": {
+        "units": "1",
+        "positive": "down",
+        "long_name": "sigma level",
+        "standard_name": "atmosphere_sigma_coordinate",
+    },
+    "sigmaLayer": {
+        "units": "1",
+        "positive": "down",
+        "long_name": "sigma level",
+        "standard_name": "atmosphere_sigma_coordinate",
+    },
+    "theta": {
+        "units": "K",
+        "positive": "up",
+        "long_name": "potential temperature",
+        "standard_name": "air_potential_temperature",
+    },
+    "thetaLayer": {
+        "units": "K",
+        "positive": "up",
+        "long_name": "potential temperature",
+        "standard_name": "air_potential_temperature",
+    },
+    "cloudBase": {
+        "units": "1",
+        "long_name": "cloud base level",
+    },
+    "cloudTop": {
+        "units": "1",
+        "long_name": "level of cloud tops",
+    },
+    "maxWind": {
+        "units": "1",
+        "long_name": "maximum wind level",
     },
     # ensemble
     "number": {

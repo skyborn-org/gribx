@@ -11,7 +11,9 @@ use crate::encode::common::values_are_constant;
 use crate::encode::packing::{
     encode_signed1, encode_signed4, estimate_sections_5_6_7_len, InputValues, PackingSpec,
 };
-use crate::encode::sections::{build_section0, encode_surface_level, step_type_to_stat_proc};
+use crate::encode::sections::{
+    build_section0, encode_surface_level, is_valueless_grib2_surface, step_type_to_stat_proc,
+};
 use crate::error::EncodeError;
 use crate::grid::{parse_grib2_gen_vert_height_coords_with_surface, parse_grib2_grid};
 
@@ -1371,8 +1373,7 @@ fn patch_section4(
                 };
                 s4[surf_pos + 2..surf_pos + 6]
                     .copy_from_slice(&sv.unwrap_or(0xffff_ffff).to_be_bytes());
-            } else if matches!(surf_type, 1 | 4 | 7 | 8 | 10 | 101 | 255)
-                || (surf_type == 150 && orig_t1 != 150)
+            } else if is_valueless_grib2_surface(surf_type) || (surf_type == 150 && orig_t1 != 150)
             {
                 s4[surf_pos + 1] = 0xff;
                 s4[surf_pos + 2..surf_pos + 6].fill(0xff);
