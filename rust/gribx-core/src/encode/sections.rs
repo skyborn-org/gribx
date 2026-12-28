@@ -783,6 +783,7 @@ pub struct Grib2EncodeSpec {
     pub wave_spectra: Option<WaveSpectraSpec>,
     pub wave_period_range: Option<WavePeriodRangeSpec>,
     pub pv: Vec<f32>,
+    pub gen_vert_height_coords: Option<crate::grid::GenVertHeightCoords>,
 }
 
 impl Default for Grib2EncodeSpec {
@@ -841,7 +842,64 @@ impl Default for Grib2EncodeSpec {
             wave_spectra: None,
             wave_period_range: None,
             pv: Vec::new(),
+            gen_vert_height_coords: None,
         }
+    }
+}
+
+impl Grib2EncodeSpec {
+    /// Byte length of the trailing vertical coordinate block (`4 * NV` bytes).
+    #[inline]
+    pub fn vertical_tail_len_bytes(&self) -> usize {
+        if self.type_of_first_fixed_surface == 150 {
+            24
+        } else {
+            self.pv.len() * 4
+        }
+    }
+}
+
+/// Resolve Section 4 `NV` count for either generalized vertical height coordinates (`surface == 150`)
+/// or standard `pv` coefficient arrays.
+pub(crate) fn sec4_vertical_tail_nv(spec: &Grib2EncodeSpec) -> Result<u16, EncodeError> {
+    if spec.type_of_first_fixed_surface == 150 {
+        if !spec.pv.is_empty() {
+            return Err(EncodeError::InvalidParameter {
+                msg: "pv cannot be combined with typeOfFirstFixedSurface == 150 (PVPresent=0)"
+                    .to_string(),
+            });
+        }
+        return Ok(6);
+    }
+    if spec.gen_vert_height_coords.is_some() {
+        return Err(EncodeError::InvalidParameter {
+            msg: "gen_vert_height_coords requires typeOfFirstFixedSurface == 150".to_string(),
+        });
+    }
+    u16::try_from(spec.pv.len()).map_err(|_| EncodeError::InvalidParameter {
+        msg: format!("pv length {} exceeds u16::MAX", spec.pv.len()),
+    })
+}
+
+/// Write the `4 * NV` Section 4 vertical tail bytes (`nlev`/`numberOfVGridUsed`/`uuidOfVGrid`
+/// for `typeOfFirstFixedSurface == 150`, or `pv` `f32` coefficients otherwise).
+pub(crate) fn write_sec4_vertical_tail(dst: &mut [u8], spec: &Grib2EncodeSpec) {
+    if spec.type_of_first_fixed_surface == 150 {
+        let gv = spec
+            .gen_vert_height_coords
+            .unwrap_or(crate::grid::GenVertHeightCoords {
+                nlev: 0.0,
+                number_of_vgrid_used: 0.0,
+                uuid_of_vgrid: [0u8; 16],
+            });
+        dst[0..4].copy_from_slice(&(gv.nlev as f32).to_be_bytes());
+        dst[4..8].copy_from_slice(&(gv.number_of_vgrid_used as f32).to_be_bytes());
+        dst[8..24].copy_from_slice(&gv.uuid_of_vgrid);
+        return;
+    }
+    for (idx, &pv_val) in spec.pv.iter().enumerate() {
+        let off = idx * 4;
+        dst[off..off + 4].copy_from_slice(&pv_val.to_be_bytes());
     }
 }
 
@@ -1668,9 +1726,7 @@ pub fn build_wave_spectra_section4(
     ws.validate(limits)?;
     let ens = ws.ensemble.or(spec.ensemble);
     let pdt = ws.to_pdt_info(ens.is_some()).pdt;
-    let nv = u16::try_from(spec.pv.len()).map_err(|_| EncodeError::InvalidParameter {
-        msg: format!("pv length {} exceeds u16::MAX", spec.pv.len()),
-    })?;
+    let nv = sec4_vertical_tail_nv(spec)?;
     let ens_len = if ens.is_some() { 3usize } else { 0usize };
     let tail_len = match &ws.mode {
         WaveSpectraMode::ExplicitList {
@@ -1685,7 +1741,7 @@ pub fn build_wave_spectra_section4(
         } => 4 + (direction_sequence_params.len() + frequency_sequence_params.len()) * 5,
     };
     let base_len = 30 + ens_len + tail_len;
-    let sec_len = base_len + spec.pv.len() * 4;
+    let sec_len = base_len + (nv as usize) * 4;
     let mut s4 = vec![0u8; sec_len];
     write_sec4_header_and_gen_time(&mut s4, sec_len, nv, pdt, spec, 19)?;
 
@@ -1755,10 +1811,7 @@ pub fn build_wave_spectra_section4(
         }
     }
 
-    for &pv_val in &spec.pv {
-        s4[pos..pos + 4].copy_from_slice(&pv_val.to_be_bytes());
-        pos += 4;
-    }
+    write_sec4_vertical_tail(&mut s4[pos..], spec);
     Ok(s4)
 }
 
@@ -1781,11 +1834,9 @@ pub fn build_wave_period_range_section4(
     }
     let ens = wpr.ensemble.or(spec.ensemble);
     let pdt = wpr.to_pdt_info(ens.is_some()).pdt;
-    let nv = u16::try_from(spec.pv.len()).map_err(|_| EncodeError::InvalidParameter {
-        msg: format!("pv length {} exceeds u16::MAX", spec.pv.len()),
-    })?;
+    let nv = sec4_vertical_tail_nv(spec)?;
     let base_len = if ens.is_some() { 48usize } else { 45usize };
-    let sec_len = base_len + spec.pv.len() * 4;
+    let sec_len = base_len + (nv as usize) * 4;
     let mut s4 = vec![0u8; sec_len];
     write_sec4_header_and_gen_time(&mut s4, sec_len, nv, pdt, spec, 22)?;
 
@@ -1852,10 +1903,7 @@ pub fn build_wave_period_range_section4(
         s4[pos + 2] = e.number_of_forecasts_in_ensemble;
         pos += 3;
     }
-    for &pv_val in &spec.pv {
-        s4[pos..pos + 4].copy_from_slice(&pv_val.to_be_bytes());
-        pos += 4;
-    }
+    write_sec4_vertical_tail(&mut s4[pos..], spec);
     Ok(s4)
 }
 
@@ -1897,10 +1945,8 @@ pub fn build_section4(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
         _ => unreachable!(),
     };
 
-    let nv = u16::try_from(spec.pv.len()).map_err(|_| EncodeError::InvalidParameter {
-        msg: format!("pv length {} exceeds u16::MAX", spec.pv.len()),
-    })?;
-    let sec_len = base_len + spec.pv.len() * 4;
+    let nv = sec4_vertical_tail_nv(spec)?;
+    let sec_len = base_len + (nv as usize) * 4;
     let mut s4 = vec![0u8; sec_len];
     s4[0..4].copy_from_slice(&(sec_len as u32).to_be_bytes());
     s4[4] = 4;
@@ -1993,10 +2039,7 @@ pub fn build_section4(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
         pos += 24;
     }
 
-    for &pv_val in &spec.pv {
-        s4[pos..pos + 4].copy_from_slice(&pv_val.to_be_bytes());
-        pos += 4;
-    }
+    write_sec4_vertical_tail(&mut s4[pos..], spec);
 
     Ok(s4)
 }
@@ -2503,5 +2546,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn generalized_vertical_height_section4_roundtrip_and_validation() {
+        use crate::grid::{parse_grib2_gen_vert_height_coords, read_grib2_pv, GenVertHeightCoords};
+
+        let uuid = [
+            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+            0x88, 0x99,
+        ];
+        let spec = Grib2EncodeSpec {
+            type_of_first_fixed_surface: 150,
+            scale_factor_of_first_fixed_surface: Some(0),
+            scaled_value_of_first_fixed_surface: Some(45),
+            gen_vert_height_coords: Some(GenVertHeightCoords {
+                nlev: 90.0,
+                number_of_vgrid_used: 1.0,
+                uuid_of_vgrid: uuid,
+            }),
+            ..Default::default()
+        };
+        let s4 = build_section4(&spec).unwrap();
+        assert_eq!(s4.len(), 58);
+        assert_eq!(u16::from_be_bytes([s4[5], s4[6]]), 6);
+        assert_eq!(s4[22], 150);
+        assert!(read_grib2_pv(&s4).is_empty());
+        let gv = parse_grib2_gen_vert_height_coords(&s4).unwrap();
+        assert_eq!(gv.nlev, 90.0);
+        assert_eq!(gv.number_of_vgrid_used, 1.0);
+        assert_eq!(gv.uuid_of_vgrid, uuid);
+
+        // Reject pv combined with surface 150
+        let mut bad_pv = spec.clone();
+        bad_pv.pv = vec![1.0, 2.0];
+        assert!(build_section4(&bad_pv).is_err());
+
+        // Reject gen_vert_height_coords on non-150 surface
+        let mut bad_gv = spec;
+        bad_gv.type_of_first_fixed_surface = 105;
+        assert!(build_section4(&bad_gv).is_err());
     }
 }

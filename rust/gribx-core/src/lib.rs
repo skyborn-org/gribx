@@ -76,7 +76,8 @@ pub use filter::{
 };
 pub use grid::{
     build_grid_coordinates, gaussian_latitudes, grid_family_and_name, is_octahedral_pl,
-    vertical_coordinate_system_and_units, GridCoordinates, GridInfo,
+    parse_grib2_gen_vert_height_coords, read_grib2_pv, read_grib2_pv_with_surface,
+    vertical_coordinate_system_and_units, GenVertHeightCoords, GridCoordinates, GridInfo,
 };
 pub use header::{
     extract_submessage_grid, extract_submessage_meta, open_and_resolve_files_parallel, probe_bytes,
@@ -119,10 +120,10 @@ pub use polytope::{
     PoleMode, PolygonPlan,
 };
 pub use projections::{
-    build_projection_section3, parse_projection_section3, parse_uuid_hex, projection_latlons,
-    AlbersGrid, EarthShape, LambertAzimuthalEqualAreaGrid, ProjectionGrid, ScanningMode,
-    SpaceViewGrid, StretchedRotatedGrid, StretchedRotatedKind, TransverseMercatorGrid,
-    UnstructuredGrid,
+    build_projection_section3, format_uuid_hex, parse_projection_section3, parse_uuid_hex,
+    projection_latlons, uuid_hex_eq, AlbersGrid, EarthShape, LambertAzimuthalEqualAreaGrid,
+    ProjectionGrid, ScanningMode, SpaceViewGrid, StretchedRotatedGrid, StretchedRotatedKind,
+    TransverseMercatorGrid, UnstructuredGrid,
 };
 pub use range_source::{
     scan_headers_from_source, ByteRangeSource, ChunkedRangeSource, CountingRangeSource, JumpStats,

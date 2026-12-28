@@ -768,6 +768,22 @@ COORD_ATTRS: dict[str, dict[str, Any]] = {
         "long_name": "hybrid level",
         "standard_name": "atmosphere_hybrid_sigma_pressure_coordinate",
     },
+    "hybridHeight": {
+        "units": "1",
+        "positive": "up",
+        "long_name": "hybrid height level",
+        "standard_name": "atmosphere_hybrid_height_coordinate",
+    },
+    "generalVertical": {
+        "units": "1",
+        "positive": "down",
+        "long_name": "generalized vertical height coordinate",
+    },
+    "generalVerticalLayer": {
+        "units": "1",
+        "positive": "down",
+        "long_name": "generalized vertical height coordinate layer",
+    },
     "heightAboveGround": {
         "units": "m",
         "positive": "up",

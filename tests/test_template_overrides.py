@@ -245,9 +245,9 @@ def test_pdt_promotion_and_demotion_preserves_pv_and_sec2_sec3(pdt_base: int, ex
     promoted = gribx.encode_grib2(
         vals,
         template=tpl_inst,
-        shortName="tp",
-        typeOfLevel="surface",
-        level=0,
+        shortName="t",
+        typeOfLevel="hybrid",
+        level=3,
         stepType="accum",
         stepRange="6-12",
     )

@@ -2466,6 +2466,7 @@ mod tests {
             number_of_directions: None,
             number_of_frequencies: None,
             pv: None,
+            gen_vert_height_coords: None,
             satellite: None,
             local: None,
             specialized_pdt: None,

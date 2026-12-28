@@ -291,9 +291,11 @@ pub fn encode_dual_surface_layer(
 ) -> Option<(u8, Option<i8>, Option<u32>, u8, Option<i8>, Option<u32>)> {
     let (surface_type, multiplier) = match level_type {
         "depthBelowLandLayer" => (106u8, 1.0_f64),
+        "depthBelowSeaLayer" => (160u8, 1.0_f64),
         "isobaricLayer" => (100u8, 100.0_f64),
         "sigmaLayer" => (104u8, 1.0_f64),
         "hybridLayer" => (105u8, 1.0_f64),
+        "generalVerticalLayer" => (150u8, 1.0_f64),
         _ => return None,
     };
     let (sf1, sv1) = encode_surface_level(top * multiplier, surface_type, 0).ok()?;
@@ -477,10 +479,8 @@ pub fn build_extended_section4(
         }
     };
 
-    let nv = u16::try_from(spec.pv.len()).map_err(|_| EncodeError::InvalidParameter {
-        msg: format!("pv length {} exceeds u16::MAX", spec.pv.len()),
-    })?;
-    let sec_len = base_len + spec.pv.len() * 4;
+    let nv = crate::encode::sections::sec4_vertical_tail_nv(spec)?;
+    let sec_len = base_len + (nv as usize) * 4;
     let mut s4 = vec![0u8; sec_len];
     s4[0..4].copy_from_slice(&(sec_len as u32).to_be_bytes());
     s4[4] = 4;
@@ -592,10 +592,7 @@ pub fn build_extended_section4(
     }
 
     debug_assert_eq!(pos, base_len);
-    for &pv_val in &spec.pv {
-        s4[pos..pos + 4].copy_from_slice(&pv_val.to_be_bytes());
-        pos += 4;
-    }
+    crate::encode::sections::write_sec4_vertical_tail(&mut s4[pos..], spec);
     Ok(s4)
 }
 
