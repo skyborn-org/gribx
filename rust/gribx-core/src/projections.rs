@@ -1541,7 +1541,7 @@ impl TransverseMercatorGrid {
 pub struct UnstructuredGrid {
     pub number_of_points: u32,
     pub shape_of_the_earth: u8,
-    pub number_of_grid_used: u16,
+    pub number_of_grid_used: u32,
     pub number_of_grid_in_reference: u8,
     pub uuid: [u8; 16],
 }
@@ -1610,7 +1610,7 @@ pub fn parse_unstructured_grid(sec3: &[u8]) -> Result<UnstructuredGrid, DecodeEr
     validate_sec3_header(sec3, 35, 101, "unstructured_grid")?;
     let number_of_points = u32_be(&sec3[6..10]);
     let shape_of_the_earth = sec3[14];
-    let number_of_grid_used = u16_be(&sec3[16..18]);
+    let number_of_grid_used = u24_be(&sec3[15..18]) as u32;
     let number_of_grid_in_reference = sec3[18];
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&sec3[19..35]);
@@ -1625,14 +1625,21 @@ pub fn parse_unstructured_grid(sec3: &[u8]) -> Result<UnstructuredGrid, DecodeEr
 
 /// Build a 35-byte GRIB2 Section 3 for GDT 3.101 (`unstructured_grid`).
 pub fn build_unstructured_grid_section3(spec: &UnstructuredGrid) -> Result<Vec<u8>, EncodeError> {
+    if spec.number_of_grid_used > 0x00FF_FFFF {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!(
+                "unstructured_grid numberOfGridUsed={} out of 24-bit unsigned range (0..=16777215)",
+                spec.number_of_grid_used
+            ),
+        });
+    }
     let mut s3 = vec![0u8; 35];
     s3[0..4].copy_from_slice(&35u32.to_be_bytes());
     s3[4] = 3;
     s3[6..10].copy_from_slice(&spec.number_of_points.to_be_bytes());
     s3[12..14].copy_from_slice(&101u16.to_be_bytes());
     s3[14] = spec.shape_of_the_earth;
-    s3[15] = 0;
-    s3[16..18].copy_from_slice(&spec.number_of_grid_used.to_be_bytes());
+    s3[15..18].copy_from_slice(&spec.number_of_grid_used.to_be_bytes()[1..4]);
     s3[18] = spec.number_of_grid_in_reference;
     s3[19..35].copy_from_slice(&spec.uuid);
     Ok(s3)
@@ -3073,6 +3080,29 @@ mod tests {
         let built = build_unstructured_grid_section3(&grid).unwrap();
         assert_eq!(built.len(), 35);
         assert_eq!(parse_unstructured_grid(&built).unwrap(), grid);
+
+        for val in [0u32, 65_535, 70_000, 16_777_215] {
+            let g24 = UnstructuredGrid {
+                number_of_points: 1024,
+                shape_of_the_earth: 6,
+                number_of_grid_used: val,
+                number_of_grid_in_reference: 1,
+                uuid,
+            };
+            let s3_24 = build_unstructured_grid_section3(&g24).unwrap();
+            assert_eq!(s3_24[15..18], val.to_be_bytes()[1..4]);
+            assert_eq!(parse_unstructured_grid(&s3_24).unwrap(), g24);
+        }
+
+        let err = build_unstructured_grid_section3(&UnstructuredGrid {
+            number_of_points: 1024,
+            shape_of_the_earth: 6,
+            number_of_grid_used: 16_777_216,
+            number_of_grid_in_reference: 1,
+            uuid,
+        })
+        .unwrap_err();
+        assert!(matches!(err, EncodeError::InvalidParameter { .. }));
     }
 
     #[test]

@@ -3992,7 +3992,7 @@ fn extract_grib2_sec3_concept_fields(sec3: &[u8], f: &mut Grib2Fields) {
         f.grid_definition_template_number = u16_be(&sec3[12..14]) as i64;
         if f.grid_definition_template_number == 101 && sec3.len() >= 19 {
             f.extra_ints
-                .push(("numberOfGridUsed".into(), u16_be(&sec3[16..18]) as i64));
+                .push(("numberOfGridUsed".into(), u24_be(&sec3[15..18]) as i64));
             f.extra_ints
                 .push(("numberOfGridInReference".into(), sec3[18] as i64));
         }
@@ -6809,6 +6809,92 @@ mod tests {
             let res_u = gf.resolve_metadata_filtered(Registry::global(), false, false, &pred_u);
             assert_eq!(res_u.len(), 1);
             assert_eq!(res_u[0].index, 0);
+        }
+    }
+
+    #[test]
+    fn unstructured_grid_24bit_number_of_grid_used_metadata_and_filter() {
+        for grid_used in [26_u32, 70_000, 16_777_215] {
+            let mut sec1 = vec![0u8; 21];
+            sec1[0..4].copy_from_slice(&21u32.to_be_bytes());
+            sec1[4] = 1;
+            sec1[5..7].copy_from_slice(&98u16.to_be_bytes());
+            sec1[12..14].copy_from_slice(&2024u16.to_be_bytes());
+            sec1[14] = 1;
+            sec1[15] = 15;
+
+            let mut sec3 = vec![0u8; 35];
+            sec3[0..4].copy_from_slice(&35u32.to_be_bytes());
+            sec3[4] = 3;
+            sec3[6..10].copy_from_slice(&4u32.to_be_bytes());
+            sec3[12..14].copy_from_slice(&101u16.to_be_bytes());
+            sec3[14] = 6;
+            sec3[15..18].copy_from_slice(&grid_used.to_be_bytes()[1..4]);
+            sec3[18] = 1;
+
+            let mut sec4 = vec![0u8; 34];
+            sec4[0..4].copy_from_slice(&34u32.to_be_bytes());
+            sec4[4] = 4;
+
+            let mut sec5 = vec![0u8; 21];
+            sec5[0..4].copy_from_slice(&21u32.to_be_bytes());
+            sec5[4] = 5;
+            sec5[5..9].copy_from_slice(&4u32.to_be_bytes());
+
+            let sec6 = vec![0, 0, 0, 6, 6, 255];
+            let sec7 = vec![0, 0, 0, 5, 7];
+
+            let total = 16
+                + sec1.len()
+                + sec3.len()
+                + sec4.len()
+                + sec5.len()
+                + sec6.len()
+                + sec7.len()
+                + 4;
+            let mut msg = Vec::with_capacity(total);
+            msg.extend_from_slice(b"GRIB");
+            msg.extend_from_slice(&[0, 0, 0, 2]);
+            msg.extend_from_slice(&(total as u64).to_be_bytes());
+            msg.extend_from_slice(&sec1);
+            msg.extend_from_slice(&sec3);
+            msg.extend_from_slice(&sec4);
+            msg.extend_from_slice(&sec5);
+            msg.extend_from_slice(&sec6);
+            msg.extend_from_slice(&sec7);
+            msg.extend_from_slice(b"7777");
+
+            let gf = GribFile::from_bytes(msg);
+            let metas = gf.resolve_all_meta(Registry::global(), false, true);
+            assert_eq!(metas.len(), 1);
+            let meta = &metas[0];
+
+            assert_eq!(
+                eval_meta_key(meta, "numberOfGridUsed", FilterKeyCast::None),
+                Some(EvalVal::Int(i64::from(grid_used)))
+            );
+
+            let mut fields = Grib2Fields::default();
+            extract_grib2_sec3_concept_fields(&sec3, &mut fields);
+            assert!(fields
+                .extra_ints
+                .contains(&("numberOfGridUsed".into(), i64::from(grid_used))));
+
+            let pred_hit = FilterPredicate::new(vec![FilterClause::eq_int(
+                "numberOfGridUsed",
+                i64::from(grid_used),
+            )
+            .unwrap()]);
+            assert!(pred_hit.matches_meta(meta));
+
+            if grid_used >= 65_536 {
+                let truncated = i64::from(grid_used & 0xFFFF);
+                let pred_trunc =
+                    FilterPredicate::new(vec![
+                        FilterClause::eq_int("numberOfGridUsed", truncated).unwrap()
+                    ]);
+                assert!(!pred_trunc.matches_meta(meta));
+            }
         }
     }
 }
