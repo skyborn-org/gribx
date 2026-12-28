@@ -9611,11 +9611,11 @@ mod tests {
         assert_eq!(insp.records[0].type_of_level, "isobaricInPa");
         assert_eq!(insp.records[0].level, 50.0);
 
-        // Unsupported PDT (e.g. 4.95) must fail cleanly instead of corrupting Section 4
+        // Unsupported PDT (e.g. 4.999) must fail cleanly instead of corrupting Section 4
         let mut bad = msg.clone();
         let subs = scan_bytes(&bad);
         let s4 = subs[0].sections[4].unwrap();
-        bad[s4.offset + 7..s4.offset + 9].copy_from_slice(&95u16.to_be_bytes());
+        bad[s4.offset + 7..s4.offset + 9].copy_from_slice(&999u16.to_be_bytes());
         let bad_src = dir.path.join("bad_pdt.grib2");
         let bad_dst = dir.path.join("bad_out.grib2");
         fs::write(&bad_src, &bad).unwrap();
@@ -9629,7 +9629,7 @@ mod tests {
             reg,
         )
         .unwrap_err();
-        assert!(format!("{err}").contains("4.95"));
+        assert!(format!("{err}").contains("4.999"));
     }
 
     #[test]

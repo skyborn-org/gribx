@@ -750,13 +750,20 @@ pub struct LocalTimeForecastEntry {
     pub time_increment: u32,
 }
 
-/// Parsed metadata for local-time forecast PDT `4.88`.
+/// Parsed metadata for local-time forecast PDTs (`4.88`, `4.92`..=`4.98`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalTimePdtInfo {
     pub pdt: u16,
     pub local_time_method: u8,
     pub number_of_forecasts_used_in_local_time: u8,
     pub forecasts: Vec<LocalTimeForecastEntry>,
+    pub input_process_identifier: Option<u16>,
+    pub input_originating_centre: Option<u16>,
+    pub type_of_post_processing: Option<u8>,
+    pub type_of_statistical_processing: Option<u8>,
+    pub indicator_of_unit_for_time_range: Option<u8>,
+    pub length_of_time_range: Option<u32>,
+    pub number_of_statistically_processed_fields_for_local_time: Option<u8>,
 }
 
 /// Cluster spatial domain geometry for PDT `4.3`/`4.13` (rectangular) or `4.4`/`4.14` (circular).
@@ -929,7 +936,7 @@ pub(crate) struct Grib2PdtLayout {
 #[inline]
 fn pdt_prefix_len_from_body(pdt: i64, b: &[u8]) -> Option<usize> {
     match pdt {
-        0..=15 | 60 | 61 | 86..=88 | 91 | 105..=107 | 112 => Some(0),
+        0..=15 | 51 | 60 | 61 | 86..=88 | 91 | 92 | 95 | 96 | 105..=107 | 112 => Some(0),
         40..=43 => Some(2),
         57 | 58 | 67 | 68 => {
             if b.len() < 11 {
@@ -951,7 +958,7 @@ fn pdt_prefix_len_from_body(pdt: i64, b: &[u8]) -> Option<usize> {
             Some(4 + 2 * np)
         }
         55 | 56 | 59 | 62 | 63 => Some(6),
-        70..=73 | 89 | 90 | 208 | 209 => Some(5),
+        70..=73 | 89 | 90 | 93 | 94 | 97 | 98 | 208 | 209 => Some(5),
         210..=212 => Some(7),
         99..=102 => Some(8),
         103 | 104 | 108..=111 => Some(11),
@@ -1412,15 +1419,72 @@ fn parse_optical_block(slice: &[u8], f: &mut Grib2Fields) -> (u8, Option<f64>, O
     )
 }
 
+#[derive(Clone, Copy)]
+struct LocalTimeStatFields {
+    type_of_statistical_processing: u8,
+    indicator_of_unit_for_time_range: u8,
+    length_of_time_range: u32,
+    number_of_statistically_processed_fields_for_local_time: u8,
+}
+
+fn parse_localtime_statistical_block(
+    b: &[u8],
+    pos: usize,
+    f: &mut Grib2Fields,
+) -> Option<(usize, LocalTimeStatFields)> {
+    if pos + 7 > b.len() {
+        return None;
+    }
+    let tsp = b[pos];
+    let unit = b[pos + 1];
+    let len_tr = u32_be(&b[pos + 2..pos + 6]);
+    let n_stat = b[pos + 6];
+    f.time_ranges.push(Grib2TimeRangeSpec {
+        type_of_statistical_processing: tsp as i64,
+        type_of_time_increment: 255,
+        indicator_of_unit_for_time_range: unit as i64,
+        length_of_time_range: len_tr as i64,
+        indicator_of_unit_for_time_increment: 255,
+        time_increment: 0,
+    });
+    f.extra_ints.push((
+        "numberOfStatisticallyProcessedFieldsForLocalTime".into(),
+        n_stat as i64,
+    ));
+    Some((
+        pos + 7,
+        LocalTimeStatFields {
+            type_of_statistical_processing: tsp,
+            indicator_of_unit_for_time_range: unit,
+            length_of_time_range: len_tr,
+            number_of_statistically_processed_fields_for_local_time: n_stat,
+        },
+    ))
+}
+
 fn parse_local_time_block(
     b: &[u8],
     mut pos: usize,
+    pdt: i64,
     pdt_u16: u16,
+    postproc_pending: Option<(u16, u16, u8)>,
     f: &mut Grib2Fields,
 ) -> Option<SpecializedPdtInfo> {
-    if pos + 2 > b.len() {
-        return None;
-    }
+    let stat = if matches!(pdt, 95..=98) {
+        // Require the 7-byte localtime_statistical block plus the 2-byte localtime header
+        // before mutating `f.time_ranges` or `f.extra_ints`.
+        if pos + 9 > b.len() {
+            return None;
+        }
+        let (next_pos, st) = parse_localtime_statistical_block(b, pos, f)?;
+        pos = next_pos;
+        Some(st)
+    } else {
+        if pos + 2 > b.len() {
+            return None;
+        }
+        None
+    };
     let method = b[pos];
     let n_fc = b[pos + 1];
     pos += 2;
@@ -1452,6 +1516,14 @@ fn parse_local_time_block(
         local_time_method: method,
         number_of_forecasts_used_in_local_time: n_fc,
         forecasts: entries,
+        input_process_identifier: postproc_pending.map(|p| p.0),
+        input_originating_centre: postproc_pending.map(|p| p.1),
+        type_of_post_processing: postproc_pending.map(|p| p.2),
+        type_of_statistical_processing: stat.map(|s| s.type_of_statistical_processing),
+        indicator_of_unit_for_time_range: stat.map(|s| s.indicator_of_unit_for_time_range),
+        length_of_time_range: stat.map(|s| s.length_of_time_range),
+        number_of_statistically_processed_fields_for_local_time: stat
+            .map(|s| s.number_of_statistically_processed_fields_for_local_time),
     }))
 }
 
@@ -1985,25 +2057,19 @@ pub(crate) fn parse_grib2_pdt_full(
     pos += 12;
 
     if has_eps_3_after_horiz(pdt) {
-        if pos + 3 <= b.len() {
-            out.number = Some(b[pos + 1] as i64);
-            out.total_number = Some(b[pos + 2] as i64);
-            pos += 3;
+        if pos + 3 > b.len() {
+            return out;
         }
+        out.number = Some(b[pos + 1] as i64);
+        out.total_number = Some(b[pos + 2] as i64);
+        pos += 3;
         if matches!(pdt, 60 | 61) && pos + 7 <= b.len() {
             let rf = parse_reforecast_block(&b[pos..pos + 7], pdt_u16, f);
             pos += 7;
             out.specialized = Some(SpecializedPdtInfo::Reforecast(rf));
         }
         if matches!(pdt, 92 | 94 | 96 | 98) {
-            if matches!(pdt, 96 | 98) {
-                if pos + 7 <= b.len() {
-                    pos += 7;
-                } else {
-                    return out;
-                }
-            }
-            out.specialized = parse_local_time_block(b, pos, pdt_u16, f);
+            out.specialized = parse_local_time_block(b, pos, pdt, pdt_u16, postproc_pending, f);
             return out;
         }
     } else {
@@ -2184,14 +2250,7 @@ pub(crate) fn parse_grib2_pdt_full(
                 }
             }
             88 | 93 | 95 | 97 => {
-                if matches!(pdt, 95 | 97) {
-                    if pos + 7 <= b.len() {
-                        pos += 7;
-                    } else {
-                        return out;
-                    }
-                }
-                out.specialized = parse_local_time_block(b, pos, pdt_u16, f);
+                out.specialized = parse_local_time_block(b, pos, pdt, pdt_u16, postproc_pending, f);
                 return out;
             }
             105..=107 => {
@@ -3314,14 +3373,262 @@ for pdt, kvs in cases:
         assert_eq!(l100.number_pos, Some(31));
         assert_eq!(l100.total_number_pos, Some(32));
 
-        // Unsupported PDT 4.95 / 4.999 must return Err for Section 4 mutation
-        let mut s4_95 = vec![0u8; 40];
-        s4_95[7..9].copy_from_slice(&95u16.to_be_bytes());
-        assert!(compute_grib2_pdt_layout(&s4_95).is_err());
+        // PDT 4.51 categorical forecast: prefix=0, ft=11, surf=12 -> ft_pos=11, surf_pos=22
+        let mut s4_51 = vec![0u8; 35];
+        s4_51[7..9].copy_from_slice(&51u16.to_be_bytes());
+        let l51 = compute_grib2_pdt_layout(&s4_51).unwrap();
+        assert_eq!(l51.ft_pos, Some(11));
+        assert_eq!(l51.ft_bytes, 11);
+        assert_eq!(l51.surf_pos, Some(22));
+        assert_eq!(l51.number_pos, None);
+        assert_eq!(l51.total_number_pos, None);
+        assert_eq!(l51.stat_pos, None);
 
+        // PDT 4.92..=4.98 local-time templates (3B generating_process, optional 5B postproc, optional 3B eps)
+        for pdt in 92i64..=98 {
+            let has_postproc = matches!(pdt, 93 | 94 | 97 | 98);
+            let has_eps = matches!(pdt, 92 | 94 | 96 | 98);
+            let has_loc_stat = matches!(pdt, 95..=98);
+            let prefix = if has_postproc { 5 } else { 0 };
+            let min_len =
+                11 + prefix + 3 + 12 + usize::from(has_eps) * 3 + usize::from(has_loc_stat) * 7 + 2;
+            let mut s4_loc = vec![0u8; min_len];
+            s4_loc[7..9].copy_from_slice(&(pdt as u16).to_be_bytes());
+            let l_loc = compute_grib2_pdt_layout(&s4_loc).unwrap();
+            assert_eq!(l_loc.ft_pos, Some(11 + prefix), "PDT 4.{pdt} ft_pos");
+            assert_eq!(l_loc.ft_bytes, 3, "PDT 4.{pdt} ft_bytes");
+            assert_eq!(
+                l_loc.surf_pos,
+                Some(11 + prefix + 3),
+                "PDT 4.{pdt} surf_pos"
+            );
+            if has_eps {
+                let eps_base = 11 + prefix + 3 + 12;
+                assert_eq!(
+                    l_loc.number_pos,
+                    Some(eps_base + 1),
+                    "PDT 4.{pdt} number_pos"
+                );
+                assert_eq!(
+                    l_loc.total_number_pos,
+                    Some(eps_base + 2),
+                    "PDT 4.{pdt} total_number_pos"
+                );
+            } else {
+                assert_eq!(l_loc.number_pos, None, "PDT 4.{pdt} number_pos");
+                assert_eq!(l_loc.total_number_pos, None, "PDT 4.{pdt} total_number_pos");
+            }
+            assert_eq!(l_loc.stat_pos, None, "PDT 4.{pdt} stat_pos");
+        }
+
+        // Unsupported PDT 4.999 must return Err for Section 4 mutation
         let mut s4_999 = vec![0u8; 40];
         s4_999[7..9].copy_from_slice(&999u16.to_be_bytes());
         assert!(compute_grib2_pdt_layout(&s4_999).is_err());
+    }
+
+    #[test]
+    fn localtime_statistical_pdt_92_to_98_parsing_and_dispatch() {
+        let reg = gribx_registry::Registry::global();
+        for pdt in 92i64..=98 {
+            let has_postproc = matches!(pdt, 93 | 94 | 97 | 98);
+            let has_eps = matches!(pdt, 92 | 94 | 96 | 98);
+            let has_loc_stat = matches!(pdt, 95..=98);
+            for tsp in if has_loc_stat {
+                vec![0u8, 1, 2, 3]
+            } else {
+                vec![255u8]
+            } {
+                let mut body = Vec::new();
+                body.push(0); // parameterCategory (Temperature)
+                body.push(0); // parameterNumber (Temperature)
+                if has_postproc {
+                    body.extend_from_slice(&123u16.to_be_bytes());
+                    body.extend_from_slice(&98u16.to_be_bytes());
+                    body.push(7);
+                }
+                body.extend_from_slice(&[2, 255, 10]); // generating_process (3B)
+                                                       // 2m above ground (surface 103, scale 0, value 2)
+                body.extend_from_slice(&[103, 0]);
+                body.extend_from_slice(&2u32.to_be_bytes());
+                body.extend_from_slice(&[255, 0xff, 0xff, 0xff, 0xff, 0xff]);
+                if has_eps {
+                    body.extend_from_slice(&[3, 4, 20]);
+                }
+                if has_loc_stat {
+                    body.push(tsp); // typeOfStatisticalProcessing
+                    body.push(1); // indicatorOfUnitForTimeRange (hour)
+                    body.extend_from_slice(&6u32.to_be_bytes()); // lengthOfTimeRange
+                    body.push(3); // numberOfStatisticallyProcessedFieldsForLocalTime
+                }
+                body.extend_from_slice(&[1, 0]); // localTimeMethod=1, n_fc=0
+
+                let mut f = Grib2Fields {
+                    centre: 98,
+                    tables_version: 34,
+                    product_definition_template_number: pdt,
+                    ..Default::default()
+                };
+                let parsed = parse_grib2_pdt_full(pdt, &body, 9 + body.len(), 0, &mut f);
+
+                if has_eps {
+                    assert_eq!(parsed.number, Some(4));
+                    assert_eq!(parsed.total_number, Some(20));
+                } else {
+                    assert_eq!(parsed.number, None);
+                    assert_eq!(parsed.total_number, None);
+                }
+
+                let Some(SpecializedPdtInfo::LocalTime(ref lt)) = parsed.specialized else {
+                    panic!("PDT 4.{pdt} expected LocalTime");
+                };
+                assert_eq!(lt.local_time_method, 1);
+                assert_eq!(lt.number_of_forecasts_used_in_local_time, 0);
+                if has_postproc {
+                    assert_eq!(lt.input_process_identifier, Some(123));
+                    assert_eq!(lt.input_originating_centre, Some(98));
+                    assert_eq!(lt.type_of_post_processing, Some(7));
+                } else {
+                    assert_eq!(lt.input_process_identifier, None);
+                    assert_eq!(lt.type_of_post_processing, None);
+                }
+
+                if has_loc_stat {
+                    assert_eq!(f.time_ranges.len(), 1);
+                    assert_eq!(
+                        f.time_ranges[0].type_of_statistical_processing,
+                        i64::from(tsp)
+                    );
+                    assert_eq!(f.time_ranges[0].indicator_of_unit_for_time_range, 1);
+                    assert_eq!(f.time_ranges[0].length_of_time_range, 6);
+                    assert_eq!(lt.type_of_statistical_processing, Some(tsp));
+                    assert_eq!(lt.indicator_of_unit_for_time_range, Some(1));
+                    assert_eq!(lt.length_of_time_range, Some(6));
+                    assert_eq!(
+                        lt.number_of_statistically_processed_fields_for_local_time,
+                        Some(3)
+                    );
+                } else {
+                    assert!(f.time_ranges.is_empty());
+                    assert_eq!(lt.type_of_statistical_processing, None);
+                    assert_eq!(lt.length_of_time_range, None);
+                }
+
+                let resolved = gribx_registry::dispatch::resolve_grib2(reg, &f);
+                assert_eq!(resolved.step_type, "instant", "PDT 4.{pdt} tsp={tsp}");
+                let expected_short = match (has_loc_stat, tsp) {
+                    (true, 0) => "avg_2t",
+                    (true, 2) => "max_2t",
+                    (true, 3) => "min_2t",
+                    _ => "2t",
+                };
+                assert_eq!(resolved.short_name, expected_short, "PDT 4.{pdt} tsp={tsp}");
+            }
+        }
+
+        // Truncated PDT 4.95 before or right after the 7-byte localtime_statistical block
+        // must not panic or leave partial statistical time ranges populated.
+        for trunc_len in [2 + 3 + 12 + 4, 2 + 3 + 12 + 7] {
+            let mut trunc = vec![0u8; trunc_len];
+            trunc[5] = 103;
+            let mut f_trunc = Grib2Fields {
+                product_definition_template_number: 95,
+                ..Default::default()
+            };
+            let parsed_trunc = parse_grib2_pdt_full(95, &trunc, 9 + trunc.len(), 0, &mut f_trunc);
+            assert!(parsed_trunc.specialized.is_none());
+            assert!(f_trunc.time_ranges.is_empty());
+            assert!(f_trunc.extra_ints.is_empty());
+        }
+
+        // Truncated EPS block on 4.92 / 4.94 (2 bytes into 3-byte EPS) must not fall through
+        // into parse_local_time_block and misread EPS bytes as localTimeMethod / n_fc.
+        for (pdt, extra_prefix) in [(92i64, 0usize), (94, 5)] {
+            let mut trunc_eps = vec![0u8; 2 + extra_prefix + 3 + 12 + 2];
+            let eps_off = 2 + extra_prefix + 3 + 12;
+            trunc_eps[eps_off] = 3;
+            trunc_eps[eps_off + 1] = 7;
+            let mut f_eps = Grib2Fields {
+                product_definition_template_number: pdt,
+                ..Default::default()
+            };
+            let parsed_eps =
+                parse_grib2_pdt_full(pdt, &trunc_eps, 9 + trunc_eps.len(), 0, &mut f_eps);
+            assert!(parsed_eps.number.is_none(), "PDT 4.{pdt}");
+            assert!(parsed_eps.total_number.is_none(), "PDT 4.{pdt}");
+            assert!(parsed_eps.specialized.is_none(), "PDT 4.{pdt}");
+            assert!(
+                !f_eps.extra_ints.iter().any(|(k, _)| k == "localTimeMethod"),
+                "PDT 4.{pdt}"
+            );
+        }
+
+        // Missingness values (0xFF / u32::MAX) in template.4.localtime_statistical.def
+        let mut body_max = vec![0u8; 2 + 3 + 12 + 7 + 2];
+        body_max[5] = 103;
+        body_max[17..24].copy_from_slice(&[255, 255, 255, 255, 255, 255, 255]);
+        body_max[24..26].copy_from_slice(&[255, 0]);
+        let mut f_max = Grib2Fields {
+            centre: 98,
+            tables_version: 34,
+            product_definition_template_number: 95,
+            ..Default::default()
+        };
+        let p_max = parse_grib2_pdt_full(95, &body_max, 9 + body_max.len(), 0, &mut f_max);
+        let Some(SpecializedPdtInfo::LocalTime(ref lt_max)) = p_max.specialized else {
+            panic!("expected LocalTime");
+        };
+        assert_eq!(lt_max.type_of_statistical_processing, Some(255));
+        assert_eq!(lt_max.indicator_of_unit_for_time_range, Some(255));
+        assert_eq!(lt_max.length_of_time_range, Some(u32::MAX));
+        assert_eq!(
+            lt_max.number_of_statistically_processed_fields_for_local_time,
+            Some(255)
+        );
+        assert_eq!(
+            gribx_registry::dispatch::resolve_grib2(reg, &f_max).step_type,
+            "instant"
+        );
+
+        // PDT 4.96 with n_fc == 2 localTimeForecastList entries
+        let mut body_nfc = vec![0u8; 2 + 3 + 12 + 3 + 7 + 2 + 2 * 18];
+        body_nfc[5] = 103;
+        body_nfc[17..20].copy_from_slice(&[3, 4, 20]); // eps
+        body_nfc[20..27].copy_from_slice(&[1, 1, 0, 0, 0, 6, 3]); // localtime_statistical
+        body_nfc[27] = 1; // localTimeMethod
+        body_nfc[28] = 2; // n_fc = 2
+        for (idx, (hr, ft)) in [(0u8, 12u32), (6u8, 18u32)].into_iter().enumerate() {
+            let off = 29 + idx * 18;
+            body_nfc[off..off + 2].copy_from_slice(&2024u16.to_be_bytes());
+            body_nfc[off + 2] = 6;
+            body_nfc[off + 3] = 1;
+            body_nfc[off + 4] = hr;
+            body_nfc[off + 7] = 1;
+            body_nfc[off + 8..off + 12].copy_from_slice(&ft.to_be_bytes());
+            body_nfc[off + 12] = 1;
+            body_nfc[off + 13] = 1;
+            body_nfc[off + 14..off + 18].copy_from_slice(&6u32.to_be_bytes());
+        }
+        let mut f_nfc = Grib2Fields {
+            centre: 98,
+            tables_version: 34,
+            product_definition_template_number: 96,
+            ..Default::default()
+        };
+        let p_nfc = parse_grib2_pdt_full(96, &body_nfc, 9 + body_nfc.len(), 0, &mut f_nfc);
+        let Some(SpecializedPdtInfo::LocalTime(ref lt_nfc)) = p_nfc.specialized else {
+            panic!("expected LocalTime");
+        };
+        assert_eq!(lt_nfc.type_of_statistical_processing, Some(1));
+        assert_eq!(lt_nfc.length_of_time_range, Some(6));
+        assert_eq!(lt_nfc.number_of_forecasts_used_in_local_time, 2);
+        assert_eq!(lt_nfc.forecasts.len(), 2);
+        assert_eq!(lt_nfc.forecasts[0].year, 2024);
+        assert_eq!(lt_nfc.forecasts[0].hour, 0);
+        assert_eq!(lt_nfc.forecasts[0].forecast_time, 12);
+        assert_eq!(lt_nfc.forecasts[1].hour, 6);
+        assert_eq!(lt_nfc.forecasts[1].forecast_time, 18);
+        assert_eq!(lt_nfc.forecasts[1].time_increment, 6);
     }
 
     #[test]
