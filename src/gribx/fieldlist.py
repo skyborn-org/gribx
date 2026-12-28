@@ -431,6 +431,8 @@ _RUST_COMPILED_FILTER_KEYS: frozenset[str] = frozenset(
         "centralLongitudeInDegrees",
         "LapInDegrees",
         "LopInDegrees",
+        "latitudeOfSubSatellitePointInDegrees",
+        "longitudeOfSubSatellitePointInDegrees",
         "XpInGridLengths",
         "YpInGridLengths",
         "orientationOfTheGridInDegrees",

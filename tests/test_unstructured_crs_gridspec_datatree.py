@@ -950,7 +950,7 @@ def test_unstructured_dataset_radian_coords_convert_to_degrees() -> None:
             ds_poly.close()
 
 
-def test_mercator_cf_crs_uses_orientation_of_grid() -> None:
+def test_mercator_cf_crs_ignores_orientation_of_grid() -> None:
     import gribx
     from gribx.cf_crs import cf_crs_from_grid_spec
 
@@ -1057,20 +1057,13 @@ def test_mercator_cf_crs_uses_orientation_of_grid() -> None:
     for label, raw in cases:
         idx = gribx.GribIndex.from_bytes(raw)
         spec = idx.grid_spec(0)
-        expected_lon0 = 0.0 if label == "grib1_mercator" else 15.0
-        assert spec["orientation_of_grid"] == pytest.approx(expected_lon0, abs=1e-3), label
+        expected_orient = 0.0 if label == "grib1_mercator" else 15.0
+        assert spec["orientation_of_grid"] == pytest.approx(expected_orient, abs=1e-3), label
         crs_info = cf_crs_from_grid_spec(spec)
         assert crs_info is not None, label
         assert crs_info["grid_mapping_name"] == "mercator", label
-        assert crs_info["longitude_of_projection_origin"] == pytest.approx(
-            expected_lon0, abs=1e-3
-        ), label
-        expected_param = (
-            'PARAMETER["Longitude of natural origin",0'
-            if label == "grib1_mercator"
-            else 'PARAMETER["Longitude of natural origin",15'
-        )
-        assert expected_param in crs_info["crs_wkt"], label
+        assert crs_info["longitude_of_projection_origin"] == pytest.approx(0.0, abs=1e-6), label
+        assert 'PARAMETER["Longitude of natural origin",0' in crs_info["crs_wkt"], label
 
 
 def test_from_netcdf_and_to_grib_cf_scalar_grid_mapping_data_var(tmp_path: Path) -> None:
