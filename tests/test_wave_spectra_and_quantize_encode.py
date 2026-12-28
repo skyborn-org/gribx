@@ -161,6 +161,20 @@ def test_wave_spectra_pdt_499_to_4102_roundtrip(tmp_path: Path, pdt: int) -> Non
     assert meta["numberOfFrequencies"] == 3
     assert meta["directionNumber"] == 1
     assert meta["frequencyNumber"] == 1
+    if pdt in (99, 100):
+        assert meta["scaleFactorOfWaveDirections"] == 1
+        assert meta["scaledValuesOfWaveDirections"] == [0, 900, 1800, 2700]
+        np.testing.assert_allclose(meta["waveDirections"], [0.0, 90.0, 180.0, 270.0])
+        assert meta["scaleFactorOfWaveFrequencies"] == 3
+        assert meta["scaledValuesOfWaveFrequencies"] == [50, 100, 250]
+        np.testing.assert_allclose(meta["waveFrequencies"], [0.05, 0.10, 0.25])
+    else:
+        assert meta["typeOfWaveDirectionSequence"] == 1
+        assert meta["numberOfWaveDirectionSequenceParameters"] == 2
+        assert meta["directionSequenceParameters"] == [(0, 0), (0, 90)]
+        assert meta["typeOfWaveFrequencySequence"] == 2
+        assert meta["numberOfWaveFrequencySequenceParameters"] == 2
+        assert meta["frequencySequenceParameters"] == [(3, 50), (1, 10)]
     if pdt in (100, 102):
         assert meta["number"] == 4
         assert meta["totalNumber"] == 25

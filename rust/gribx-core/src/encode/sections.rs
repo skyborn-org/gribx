@@ -484,12 +484,63 @@ impl WaveSpectraSpec {
             (WaveSpectraMode::Formula { .. }, false) => 101,
             (WaveSpectraMode::Formula { .. }, true) => 102,
         };
-        WaveSpectraPdtInfo {
-            pdt,
-            direction_number: self.direction_number,
-            number_of_directions: self.number_of_directions,
-            frequency_number: self.frequency_number,
-            number_of_frequencies: self.number_of_frequencies,
+        match &self.mode {
+            WaveSpectraMode::ExplicitList {
+                scale_factor_of_directions,
+                scaled_directions,
+                scale_factor_of_frequencies,
+                scaled_frequencies,
+            } => {
+                let dir_scale =
+                    crate::bitstream::codes_pow10(-(*scale_factor_of_directions as i64));
+                let freq_scale =
+                    crate::bitstream::codes_pow10(-(*scale_factor_of_frequencies as i64));
+                WaveSpectraPdtInfo {
+                    pdt,
+                    direction_number: self.direction_number,
+                    number_of_directions: self.number_of_directions,
+                    frequency_number: self.frequency_number,
+                    number_of_frequencies: self.number_of_frequencies,
+                    scale_factor_of_directions: Some(*scale_factor_of_directions),
+                    scaled_directions: scaled_directions.clone(),
+                    directions: scaled_directions
+                        .iter()
+                        .map(|&sv| (sv as f64) * dir_scale)
+                        .collect(),
+                    scale_factor_of_frequencies: Some(*scale_factor_of_frequencies),
+                    scaled_frequencies: scaled_frequencies.clone(),
+                    frequencies: scaled_frequencies
+                        .iter()
+                        .map(|&sv| (sv as f64) * freq_scale)
+                        .collect(),
+                    type_of_direction_sequence: None,
+                    direction_sequence_params: Vec::new(),
+                    type_of_frequency_sequence: None,
+                    frequency_sequence_params: Vec::new(),
+                }
+            }
+            WaveSpectraMode::Formula {
+                type_of_direction_sequence,
+                direction_sequence_params,
+                type_of_frequency_sequence,
+                frequency_sequence_params,
+            } => WaveSpectraPdtInfo {
+                pdt,
+                direction_number: self.direction_number,
+                number_of_directions: self.number_of_directions,
+                frequency_number: self.frequency_number,
+                number_of_frequencies: self.number_of_frequencies,
+                scale_factor_of_directions: None,
+                scaled_directions: Vec::new(),
+                directions: Vec::new(),
+                scale_factor_of_frequencies: None,
+                scaled_frequencies: Vec::new(),
+                frequencies: Vec::new(),
+                type_of_direction_sequence: Some(*type_of_direction_sequence),
+                direction_sequence_params: direction_sequence_params.clone(),
+                type_of_frequency_sequence: Some(*type_of_frequency_sequence),
+                frequency_sequence_params: frequency_sequence_params.clone(),
+            },
         }
     }
 
@@ -2013,6 +2064,14 @@ mod tests {
                 assert_eq!(info.number_of_directions, 4);
                 assert_eq!(info.frequency_number, 1);
                 assert_eq!(info.number_of_frequencies, 3);
+                assert_eq!(info.scale_factor_of_directions, Some(1));
+                assert_eq!(info.scaled_directions, vec![0, 900, 1800, 2700]);
+                assert_eq!(info.directions, vec![0.0, 90.0, 180.0, 270.0]);
+                assert_eq!(info.scale_factor_of_frequencies, Some(3));
+                assert_eq!(info.scaled_frequencies, vec![50, 100, 250]);
+                for (got, exp) in info.frequencies.iter().zip(freqs.iter()) {
+                    assert!((got - exp).abs() < 1e-12);
+                }
             }
             other => panic!("expected WaveSpectra, got {other:?}"),
         }
@@ -2073,6 +2132,10 @@ mod tests {
                 assert_eq!(info.number_of_directions, 24);
                 assert_eq!(info.frequency_number, 3);
                 assert_eq!(info.number_of_frequencies, 30);
+                assert_eq!(info.type_of_direction_sequence, Some(1));
+                assert_eq!(info.direction_sequence_params, vec![(0, 15)]);
+                assert_eq!(info.type_of_frequency_sequence, Some(2));
+                assert_eq!(info.frequency_sequence_params, vec![(3, 40), (1, 11)]);
             }
             other => panic!("expected WaveSpectra 101, got {other:?}"),
         }

@@ -346,11 +346,7 @@ pub fn parse_grib1_grid_with_centre(sec2: &[u8], centre: Option<u16>) -> GridInf
         let lar2 = signed3(&sec2[34..37]) as f64 / 1000.0;
         let lor2 = signed3(&sec2[37..40]) as f64 / 1000.0;
 
-        let pv_off = if pv_loc != 255 && pv_loc >= 1 {
-            pv_loc - 1
-        } else {
-            40
-        };
+        let pv_off = grib1_pv_offset_from_loc(sec2[5], pv_loc);
         let pl_off = pv_off + 4 * nv;
         let nj_usize = nj.unwrap_or(0) as usize;
         if nj_usize > 0 && sec2.len() > pl_off && sec2.len() >= pl_off + 2 * nj_usize {
@@ -475,16 +471,7 @@ pub fn parse_grib1_grid_with_centre(sec2: &[u8], centre: Option<u16>) -> GridInf
         }
 
         // PV & PL (`grib1/section.2.def:25-44`)
-        let default_pv_off = match drt {
-            10 | 14 | 20 | 24 => 42,
-            30 | 34 => 52,
-            _ => 32,
-        };
-        let pv_off = if pv_loc != 255 && pv_loc >= 1 {
-            pv_loc - 1
-        } else {
-            default_pv_off
-        };
+        let pv_off = grib1_pv_offset_from_loc(drt, pv_loc);
         let pl_off = pv_off + 4 * nv;
         let nj_usize = nj.unwrap_or(0) as usize;
         let pl_present = nj_usize > 0 && sec2.len() > pl_off && sec2.len() >= pl_off + 2 * nj_usize;
@@ -712,28 +699,44 @@ impl GridInfo {
     }
 }
 
-/// Extract vertical coordinate array `PV` from GRIB1 Section 2 (`nv` IBM floats).
-pub fn read_grib1_pv(sec2: &[u8]) -> Vec<f64> {
+/// Compute GRIB1 Section 2 PV byte offset from `dataRepresentationType` and `pv_loc` (`sec2[4]`).
+#[inline]
+pub(crate) fn grib1_pv_offset_from_loc(drt: u8, pv_loc: usize) -> usize {
+    if pv_loc != 255 && pv_loc >= 1 {
+        pv_loc - 1
+    } else {
+        match drt {
+            10 | 14 | 20 | 24 | 60 | 70 => 42,
+            30 | 34 | 80 => 52,
+            193 => 40,
+            _ => 32,
+        }
+    }
+}
+
+/// Compute `(pv_off, nv)` for GRIB1 Section 2 vertical coordinate coefficients (`PV`),
+/// returning `None` if `nv == 0` or the PV slice extends past `sec2.len()`.
+#[inline]
+pub(crate) fn grib1_pv_offset_and_len(sec2: &[u8]) -> Option<(usize, usize)> {
     if sec2.len() < 6 {
-        return Vec::new();
+        return None;
     }
     let nv = sec2[3] as usize;
     if nv == 0 {
-        return Vec::new();
+        return None;
     }
-    let pv_loc = sec2[4] as usize;
-    let pv_off = if pv_loc != 255 && pv_loc >= 1 {
-        pv_loc - 1
-    } else {
-        match sec2[5] {
-            10 | 14 | 20 | 24 | 60 | 70 => 42,
-            30 | 34 | 80 => 52,
-            _ => 32,
-        }
-    };
+    let pv_off = grib1_pv_offset_from_loc(sec2[5], sec2[4] as usize);
     if pv_off + 4 * nv > sec2.len() {
-        return Vec::new();
+        return None;
     }
+    Some((pv_off, nv))
+}
+
+/// Extract vertical coordinate array `PV` from GRIB1 Section 2 (`nv` IBM floats).
+pub fn read_grib1_pv(sec2: &[u8]) -> Vec<f64> {
+    let Some((pv_off, nv)) = grib1_pv_offset_and_len(sec2) else {
+        return Vec::new();
+    };
     (0..nv)
         .map(|i| ibm_to_f64(u32_be(&sec2[pv_off + 4 * i..pv_off + 4 * i + 4])))
         .collect()

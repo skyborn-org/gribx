@@ -1546,6 +1546,9 @@ fn submessage_meta_to_pydict<'a, 'py>(
         if let Some(v) = sat.instrument_type {
             d.set_item(intern!(py, "instrumentType"), v)?;
         }
+        if let Some(v) = sat.quality_value_associated_with_parameter {
+            d.set_item(intern!(py, "qualityValueAssociatedWithParameter"), v)?;
+        }
         if let Some(v) = sat.scale_factor_of_central_wave_number {
             d.set_item(intern!(py, "scaleFactorOfCentralWaveNumber"), v)?;
         }
@@ -1665,6 +1668,39 @@ fn submessage_meta_to_pydict<'a, 'py>(
                 )?;
                 d.set_item(intern!(py, "attributeOfTile"), t.attribute_of_tile)?;
             }
+            SpecializedPdtInfo::GeneralisedTile(gt) => {
+                d.set_item(intern!(py, "tileClassification"), gt.tile_classification)?;
+                d.set_item(intern!(py, "typeOfTile"), gt.type_of_tile)?;
+                d.set_item(
+                    intern!(py, "numberOfUsedSpatialTiles"),
+                    gt.number_of_used_spatial_tiles,
+                )?;
+                d.set_item(
+                    intern!(py, "numberOfUsedTileAttributeCombinationsForTypeOfTile"),
+                    gt.number_of_used_tile_attribute_combinations_for_type_of_tile,
+                )?;
+                d.set_item(
+                    intern!(py, "numberOfUsedTileAttributesForTileAttributeCombination"),
+                    gt.number_of_used_tile_attributes,
+                )?;
+                d.set_item(
+                    intern!(py, "attributeOfTile"),
+                    PyList::new(py, gt.attributes_of_tile.iter().copied())?,
+                )?;
+                d.set_item(
+                    intern!(py, "totalNumberOfTileAttributeCombinations"),
+                    gt.total_number_of_tile_attribute_combinations,
+                )?;
+                d.set_item(intern!(py, "tileIndex"), gt.tile_index)?;
+                d.set_item(
+                    intern!(py, "combinationOfAttributesOfTile"),
+                    gt.combination_of_attributes_of_tile.as_str(),
+                )?;
+                d.set_item(
+                    intern!(py, "uuidOfDataGroup"),
+                    gt.uuid_of_data_group.as_str(),
+                )?;
+            }
             SpecializedPdtInfo::ChemicalDistribution(cd) => {
                 d.set_item(intern!(py, "constituentType"), cd.constituent_type)?;
                 d.set_item(
@@ -1755,6 +1791,10 @@ fn submessage_meta_to_pydict<'a, 'py>(
             }
             SpecializedPdtInfo::Cluster(cl) => {
                 d.set_item(intern!(py, "derivedForecast"), cl.derived_forecast)?;
+                d.set_item(
+                    intern!(py, "numberOfForecastsInEnsemble"),
+                    cl.number_of_forecasts_in_ensemble,
+                )?;
                 d.set_item(intern!(py, "clusterIdentifier"), cl.cluster_identifier)?;
                 d.set_item(
                     intern!(py, "clusterHighResolution"),
@@ -1773,12 +1813,84 @@ fn submessage_meta_to_pydict<'a, 'py>(
                     intern!(py, "numberOfForecastsInCluster"),
                     cl.number_of_forecasts_in_cluster,
                 )?;
+                if let Some(v) = cl.scale_factor_of_standard_deviation {
+                    d.set_item(intern!(py, "scaleFactorOfStandardDeviation"), v)?;
+                }
+                if let Some(v) = cl.scaled_value_of_standard_deviation {
+                    d.set_item(intern!(py, "scaledValueOfStandardDeviation"), v)?;
+                }
+                if let Some(v) = cl.scale_factor_of_distance_from_ensemble_mean {
+                    d.set_item(intern!(py, "scaleFactorOfDistanceFromEnsembleMean"), v)?;
+                }
+                if let Some(v) = cl.scaled_value_of_distance_from_ensemble_mean {
+                    d.set_item(intern!(py, "scaledValueOfDistanceFromEnsembleMean"), v)?;
+                }
             }
             SpecializedPdtInfo::WaveSpectra(ws) => {
                 d.set_item(intern!(py, "directionNumber"), ws.direction_number)?;
                 d.set_item(intern!(py, "numberOfDirections"), ws.number_of_directions)?;
                 d.set_item(intern!(py, "frequencyNumber"), ws.frequency_number)?;
                 d.set_item(intern!(py, "numberOfFrequencies"), ws.number_of_frequencies)?;
+                if let Some(sf) = ws.scale_factor_of_directions {
+                    d.set_item(intern!(py, "scaleFactorOfWaveDirections"), sf)?;
+                    d.set_item(
+                        intern!(py, "scaledValuesOfWaveDirections"),
+                        PyList::new(py, ws.scaled_directions.iter().copied())?,
+                    )?;
+                    d.set_item(
+                        intern!(py, "waveDirections"),
+                        PyList::new(py, ws.directions.iter().copied())?,
+                    )?;
+                }
+                if let Some(sf) = ws.scale_factor_of_frequencies {
+                    d.set_item(intern!(py, "scaleFactorOfWaveFrequencies"), sf)?;
+                    d.set_item(
+                        intern!(py, "scaledValuesOfWaveFrequencies"),
+                        PyList::new(py, ws.scaled_frequencies.iter().copied())?,
+                    )?;
+                    d.set_item(
+                        intern!(py, "waveFrequencies"),
+                        PyList::new(py, ws.frequencies.iter().copied())?,
+                    )?;
+                }
+                if let Some(td) = ws.type_of_direction_sequence {
+                    d.set_item(intern!(py, "typeOfWaveDirectionSequence"), td)?;
+                    d.set_item(
+                        intern!(py, "numberOfWaveDirectionSequenceParameters"),
+                        ws.direction_sequence_params.len(),
+                    )?;
+                    d.set_item(
+                        intern!(py, "scaleFactorOfWaveDirectionSequenceParameter"),
+                        PyList::new(py, ws.direction_sequence_params.iter().map(|(sf, _)| *sf))?,
+                    )?;
+                    d.set_item(
+                        intern!(py, "scaledValueOfWaveDirectionSequenceParameter"),
+                        PyList::new(py, ws.direction_sequence_params.iter().map(|(_, sv)| *sv))?,
+                    )?;
+                    d.set_item(
+                        intern!(py, "directionSequenceParameters"),
+                        PyList::new(py, ws.direction_sequence_params.iter().copied())?,
+                    )?;
+                }
+                if let Some(tf) = ws.type_of_frequency_sequence {
+                    d.set_item(intern!(py, "typeOfWaveFrequencySequence"), tf)?;
+                    d.set_item(
+                        intern!(py, "numberOfWaveFrequencySequenceParameters"),
+                        ws.frequency_sequence_params.len(),
+                    )?;
+                    d.set_item(
+                        intern!(py, "scaleFactorOfWaveFrequencySequenceParameter"),
+                        PyList::new(py, ws.frequency_sequence_params.iter().map(|(sf, _)| *sf))?,
+                    )?;
+                    d.set_item(
+                        intern!(py, "scaledValueOfWaveFrequencySequenceParameter"),
+                        PyList::new(py, ws.frequency_sequence_params.iter().map(|(_, sv)| *sv))?,
+                    )?;
+                    d.set_item(
+                        intern!(py, "frequencySequenceParameters"),
+                        PyList::new(py, ws.frequency_sequence_params.iter().copied())?,
+                    )?;
+                }
             }
             SpecializedPdtInfo::WavePeriodRange(wp) => {
                 d.set_item(
@@ -1790,6 +1902,93 @@ fn submessage_meta_to_pydict<'a, 'py>(
                 }
                 if let Some(v) = wp.upper_wave_period_limit {
                     d.set_item(intern!(py, "upperWavePeriodLimit"), v)?;
+                }
+            }
+            SpecializedPdtInfo::ReferencePeriod(rp) => {
+                d.set_item(
+                    intern!(py, "typeOfReferenceDataset"),
+                    rp.type_of_reference_dataset,
+                )?;
+                d.set_item(
+                    intern!(py, "typeOfRelationToReferenceDataset"),
+                    rp.type_of_relation_to_reference_dataset,
+                )?;
+                d.set_item(
+                    intern!(py, "numberOfAdditionalParametersForReferencePeriod"),
+                    rp.number_of_additional_parameters,
+                )?;
+                if let Some(v) = rp.year_of_start {
+                    d.set_item(intern!(py, "yearOfStartOfReferencePeriod"), v)?;
+                }
+                if let Some(v) = rp.month_of_start {
+                    d.set_item(intern!(py, "monthOfStartOfReferencePeriod"), v)?;
+                }
+                if let Some(v) = rp.day_of_start {
+                    d.set_item(intern!(py, "dayOfStartOfReferencePeriod"), v)?;
+                }
+                if let Some(v) = rp.hour_of_start {
+                    d.set_item(intern!(py, "hourOfStartOfReferencePeriod"), v)?;
+                }
+                if let Some(v) = rp.minute_of_start {
+                    d.set_item(intern!(py, "minuteOfStartOfReferencePeriod"), v)?;
+                }
+                if let Some(v) = rp.second_of_start {
+                    d.set_item(intern!(py, "secondOfStartOfReferencePeriod"), v)?;
+                }
+                if let Some(v) = rp.start_date {
+                    d.set_item(intern!(py, "startDateOfReferencePeriod"), v)?;
+                }
+                d.set_item(
+                    intern!(py, "sampleSizeOfReferencePeriod"),
+                    rp.sample_size_of_reference_period,
+                )?;
+                d.set_item(
+                    intern!(py, "numberOfReferencePeriodTimeRanges"),
+                    rp.number_of_reference_period_time_ranges,
+                )?;
+                if rp.time_ranges.len() == 1 {
+                    let tr = rp.time_ranges[0];
+                    d.set_item(
+                        intern!(
+                            py,
+                            "typeOfStatisticalProcessingForTimeRangeForReferencePeriod"
+                        ),
+                        tr.type_of_statistical_processing,
+                    )?;
+                    d.set_item(
+                        intern!(py, "indicatorOfUnitForTimeRangeForReferencePeriod"),
+                        tr.indicator_of_unit_for_time_range,
+                    )?;
+                    d.set_item(
+                        intern!(py, "lengthOfTimeRangeForReferencePeriod"),
+                        tr.length_of_time_range,
+                    )?;
+                } else if !rp.time_ranges.is_empty() {
+                    d.set_item(
+                        intern!(
+                            py,
+                            "typeOfStatisticalProcessingForTimeRangeForReferencePeriod"
+                        ),
+                        PyList::new(
+                            py,
+                            rp.time_ranges
+                                .iter()
+                                .map(|tr| tr.type_of_statistical_processing),
+                        )?,
+                    )?;
+                    d.set_item(
+                        intern!(py, "indicatorOfUnitForTimeRangeForReferencePeriod"),
+                        PyList::new(
+                            py,
+                            rp.time_ranges
+                                .iter()
+                                .map(|tr| tr.indicator_of_unit_for_time_range),
+                        )?,
+                    )?;
+                    d.set_item(
+                        intern!(py, "lengthOfTimeRangeForReferencePeriod"),
+                        PyList::new(py, rp.time_ranges.iter().map(|tr| tr.length_of_time_range))?,
+                    )?;
                 }
             }
         }
@@ -2992,6 +3191,9 @@ fn eval_key<'a>(
         NativeKey::TileClassification => apply_cast_opt_int(
             match meta.specialized_pdt.as_ref() {
                 Some(SpecializedPdtInfo::Tile(t)) => Some(i64::from(t.tile_classification)),
+                Some(SpecializedPdtInfo::GeneralisedTile(gt)) => {
+                    Some(i64::from(gt.tile_classification))
+                }
                 _ => None,
             },
             spec.cast,
@@ -2999,17 +3201,22 @@ fn eval_key<'a>(
         NativeKey::TileIndex => apply_cast_opt_int(
             match meta.specialized_pdt.as_ref() {
                 Some(SpecializedPdtInfo::Tile(t)) => Some(i64::from(t.tile_index)),
+                Some(SpecializedPdtInfo::GeneralisedTile(gt)) => Some(i64::from(gt.tile_index)),
                 _ => None,
             },
             spec.cast,
         ),
-        NativeKey::AttributeOfTile => apply_cast_opt_int(
-            match meta.specialized_pdt.as_ref() {
-                Some(SpecializedPdtInfo::Tile(t)) => Some(i64::from(t.attribute_of_tile)),
-                _ => None,
+        NativeKey::AttributeOfTile => match meta.specialized_pdt.as_ref() {
+            Some(SpecializedPdtInfo::Tile(t)) => {
+                apply_cast_opt_int(Some(i64::from(t.attribute_of_tile)), spec.cast)
+            }
+            Some(SpecializedPdtInfo::GeneralisedTile(gt)) => match gt.attributes_of_tile.as_slice()
+            {
+                [single] => apply_cast_opt_int(Some(i64::from(*single)), spec.cast),
+                _ => RawVal::undef(),
             },
-            spec.cast,
-        ),
+            _ => RawVal::undef(),
+        },
         NativeKey::ConstituentType => apply_cast_opt_int(
             match meta.specialized_pdt.as_ref() {
                 Some(SpecializedPdtInfo::ChemicalDistribution(cd)) => {
@@ -3856,6 +4063,11 @@ fn eval_dynamic_meta_key<'a>(
     }
     if let Some(ref sat) = meta.satellite {
         match base_key {
+            "qualityValueAssociatedWithParameter" => {
+                return sat
+                    .quality_value_associated_with_parameter
+                    .map(|v| apply_cast_int(i64::from(v), cast));
+            }
             "scaleFactorOfCentralWaveNumber" => {
                 return sat
                     .scale_factor_of_central_wave_number
@@ -4012,7 +4224,47 @@ fn eval_dynamic_meta_key<'a>(
                     ));
                 }
             }
+            SpecializedPdtInfo::GeneralisedTile(gt) => match base_key {
+                "typeOfTile" => return Some(apply_cast_int(i64::from(gt.type_of_tile), cast)),
+                "numberOfUsedSpatialTiles" => {
+                    return Some(apply_cast_int(
+                        i64::from(gt.number_of_used_spatial_tiles),
+                        cast,
+                    ));
+                }
+                "numberOfUsedTileAttributeCombinationsForTypeOfTile" => {
+                    return Some(apply_cast_int(
+                        i64::from(gt.number_of_used_tile_attribute_combinations_for_type_of_tile),
+                        cast,
+                    ));
+                }
+                "numberOfUsedTileAttributesForTileAttributeCombination" => {
+                    return Some(apply_cast_int(
+                        i64::from(gt.number_of_used_tile_attributes),
+                        cast,
+                    ));
+                }
+                "totalNumberOfTileAttributeCombinations" => {
+                    return Some(apply_cast_int(
+                        i64::from(gt.total_number_of_tile_attribute_combinations),
+                        cast,
+                    ));
+                }
+                "combinationOfAttributesOfTile" => {
+                    return Some(apply_cast_str(&gt.combination_of_attributes_of_tile, cast));
+                }
+                "uuidOfDataGroup" => {
+                    return Some(apply_cast_str(&gt.uuid_of_data_group, cast));
+                }
+                _ => {}
+            },
             SpecializedPdtInfo::Cluster(cl) => match base_key {
+                "numberOfForecastsInEnsemble" => {
+                    return Some(apply_cast_int(
+                        i64::from(cl.number_of_forecasts_in_ensemble),
+                        cast,
+                    ));
+                }
                 "clusterHighResolution" => {
                     return Some(apply_cast_int(i64::from(cl.cluster_high_resolution), cast));
                 }
@@ -4031,6 +4283,65 @@ fn eval_dynamic_meta_key<'a>(
                         cast,
                     ));
                 }
+                "scaleFactorOfStandardDeviation" | "scaleFactorOfStandardDeviationInTheCluster" => {
+                    return cl
+                        .scale_factor_of_standard_deviation
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "scaledValueOfStandardDeviation" | "scaledValueOfStandardDeviationInTheCluster" => {
+                    return cl
+                        .scaled_value_of_standard_deviation
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "scaleFactorOfDistanceFromEnsembleMean" => {
+                    return cl
+                        .scale_factor_of_distance_from_ensemble_mean
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "scaledValueOfDistanceFromEnsembleMean" => {
+                    return cl
+                        .scaled_value_of_distance_from_ensemble_mean
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                _ => {}
+            },
+            SpecializedPdtInfo::WaveSpectra(ws) => match base_key {
+                "scaleFactorOfWaveDirections" => {
+                    return ws
+                        .scale_factor_of_directions
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "scaleFactorOfWaveFrequencies" => {
+                    return ws
+                        .scale_factor_of_frequencies
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "typeOfWaveDirectionSequence" => {
+                    return ws
+                        .type_of_direction_sequence
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "numberOfWaveDirectionSequenceParameters" => {
+                    if ws.type_of_direction_sequence.is_some() {
+                        return Some(apply_cast_int(
+                            i64::try_from(ws.direction_sequence_params.len()).unwrap_or(0),
+                            cast,
+                        ));
+                    }
+                }
+                "typeOfWaveFrequencySequence" => {
+                    return ws
+                        .type_of_frequency_sequence
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "numberOfWaveFrequencySequenceParameters" => {
+                    if ws.type_of_frequency_sequence.is_some() {
+                        return Some(apply_cast_int(
+                            i64::try_from(ws.frequency_sequence_params.len()).unwrap_or(0),
+                            cast,
+                        ));
+                    }
+                }
                 _ => {}
             },
             SpecializedPdtInfo::WavePeriodRange(wp) => match base_key {
@@ -4045,6 +4356,66 @@ fn eval_dynamic_meta_key<'a>(
                 }
                 "upperWavePeriodLimit" => {
                     return wp.upper_wave_period_limit.map(|v| apply_cast_f64(v, cast));
+                }
+                _ => {}
+            },
+            SpecializedPdtInfo::ReferencePeriod(rp) => match base_key {
+                "typeOfReferenceDataset" => {
+                    return Some(apply_cast_int(
+                        i64::from(rp.type_of_reference_dataset),
+                        cast,
+                    ));
+                }
+                "typeOfRelationToReferenceDataset" => {
+                    return Some(apply_cast_int(
+                        i64::from(rp.type_of_relation_to_reference_dataset),
+                        cast,
+                    ));
+                }
+                "numberOfAdditionalParametersForReferencePeriod" => {
+                    return Some(apply_cast_int(
+                        i64::from(rp.number_of_additional_parameters),
+                        cast,
+                    ));
+                }
+                "yearOfStartOfReferencePeriod" => {
+                    return rp.year_of_start.map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "monthOfStartOfReferencePeriod" => {
+                    return rp
+                        .month_of_start
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "dayOfStartOfReferencePeriod" => {
+                    return rp.day_of_start.map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "hourOfStartOfReferencePeriod" => {
+                    return rp.hour_of_start.map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "minuteOfStartOfReferencePeriod" => {
+                    return rp
+                        .minute_of_start
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "secondOfStartOfReferencePeriod" => {
+                    return rp
+                        .second_of_start
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "startDateOfReferencePeriod" => {
+                    return rp.start_date.map(|v| apply_cast_int(v, cast));
+                }
+                "sampleSizeOfReferencePeriod" => {
+                    return Some(apply_cast_int(
+                        i64::from(rp.sample_size_of_reference_period),
+                        cast,
+                    ));
+                }
+                "numberOfReferencePeriodTimeRanges" => {
+                    return Some(apply_cast_int(
+                        i64::from(rp.number_of_reference_period_time_ranges),
+                        cast,
+                    ));
                 }
                 _ => {}
             },
