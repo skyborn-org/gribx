@@ -15,5 +15,6 @@ pub use dispatch::{
 pub use eval::{FieldLookup, FieldMap, FieldVal};
 pub use loader::{
     dual_valueless_grib2_surfaces, grib2_surface_to_type_of_level, grib2_surfaces_to_type_of_level,
-    type_of_level_to_grib2_surface, Grib2ParamSpec, Registry, RegistryError, RegistryInfo,
+    type_of_level_to_grib2_surface, Grib2ParamSpec, Grib2PinnedSurface, Registry, RegistryError,
+    RegistryInfo,
 };

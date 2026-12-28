@@ -746,3 +746,193 @@ def test_filter_set_typeoflevel_surfaces_layers_general_vertical_and_eccodes_par
         i["code"] == "INVALID_SECTION_LENGTH" and i["section"] == 4
         for i in rep_nv6_short["issues"]
     )
+
+
+def test_filter_and_repack_cross_surface_param_and_unknown_lookup_errors(
+    tmp_path: Path,
+) -> None:
+    eccodes = pytest.importorskip("eccodes")
+
+    vals = np.array([[280.0, 281.0], [282.0, 283.0]], dtype=np.float32)
+    base_grid = {
+        "gridType": "regular_ll",
+        "Ni": 2,
+        "Nj": 2,
+        "latitudeOfFirstGridPointInDegrees": 1.0,
+        "latitudeOfLastGridPointInDegrees": 0.0,
+        "longitudeOfFirstGridPointInDegrees": 0.0,
+        "longitudeOfLastGridPointInDegrees": 1.0,
+        "iDirectionIncrementInDegrees": 1.0,
+        "jDirectionIncrementInDegrees": 1.0,
+        "centre": "ecmf",
+    }
+    msg_pl = gribx.encode_grib2_message(
+        vals,
+        {**base_grid, "shortName": "t", "typeOfLevel": "isobaricInhPa", "level": 500},
+    )
+    msg_sfc = gribx.encode_grib2_message(
+        vals,
+        {**base_grid, "shortName": "z", "typeOfLevel": "surface", "level": 0},
+    )
+    msg_g1 = gribx.encode_grib1_message(
+        vals,
+        {
+            **base_grid,
+            "table2Version": 128,
+            "indicatorOfParameter": 130,
+            "typeOfLevel": "isobaricInhPa",
+            "level": 500,
+        },
+        bits_per_value=16,
+    )
+
+    pl_src = tmp_path / "pl.grib2"
+    sfc_src = tmp_path / "sfc.grib2"
+    g1_src = tmp_path / "pl.grib1"
+    pl_src.write_bytes(msg_pl)
+    sfc_src.write_bytes(msg_sfc)
+    g1_src.write_bytes(msg_g1)
+
+    def _ec_param_surface(raw: bytes) -> dict[str, Any]:
+        gid = eccodes.codes_new_from_message(raw)
+        try:
+            return {
+                "shortName": eccodes.codes_get(gid, "shortName"),
+                "paramId": eccodes.codes_get_long(gid, "paramId"),
+                "discipline": eccodes.codes_get_long(gid, "discipline"),
+                "parameterCategory": eccodes.codes_get_long(gid, "parameterCategory"),
+                "parameterNumber": eccodes.codes_get_long(gid, "parameterNumber"),
+                "typeOfLevel": eccodes.codes_get(gid, "typeOfLevel"),
+                "level": eccodes.codes_get(gid, "level"),
+                "t1": eccodes.codes_get_long(gid, "typeOfFirstFixedSurface"),
+                "sf1": eccodes.codes_get(gid, "scaleFactorOfFirstFixedSurface"),
+                "sv1": eccodes.codes_get(gid, "scaledValueOfFirstFixedSurface"),
+                "t2": eccodes.codes_get_long(gid, "typeOfSecondFixedSurface"),
+                "sf2": eccodes.codes_get(gid, "scaleFactorOfSecondFixedSurface"),
+                "sv2": eccodes.codes_get(gid, "scaledValueOfSecondFixedSurface"),
+            }
+        finally:
+            eccodes.codes_release(gid)
+
+    # 1. Cross-surface shortName/paramId parity on isobaricInhPa and surface via filter_grib + repack_grib
+    for src_tag, src_path, src_bytes in (
+        ("pl", pl_src, msg_pl),
+        ("sfc", sfc_src, msg_sfc),
+    ):
+        for key, val in (
+            ("shortName", "2t"),
+            ("paramId", 167),
+            ("shortName", "10u"),
+            ("paramId", 165),
+            ("shortName", "msl"),
+            ("paramId", 151),
+            ("shortName", "t"),
+            ("paramId", 130),
+        ):
+            gid = eccodes.codes_new_from_message(src_bytes)
+            try:
+                eccodes.codes_set(gid, key, val)
+                ec_expected = _ec_param_surface(eccodes.codes_get_message(gid))
+            finally:
+                eccodes.codes_release(gid)
+
+            # For valueless surface targets (msl=101), gribx resets stale sf1/sv1 to missing (level=0)
+            # instead of carrying over source pressure-level sf1=0/sv1=50000.
+            expected = dict(ec_expected)
+            if val in ("msl", 151):
+                expected["sf1"] = 2147483647
+                expected["sv1"] = 2147483647
+                expected["level"] = 0
+
+            out_sk = tmp_path / f"{src_tag}_{key}_{val}_sk.grib2"
+            gribx.filter_grib([str(src_path)], set_keys={key: val}, output=str(out_sk))
+            sk_bytes = out_sk.read_bytes()
+            assert gribx.validate_grib_bytes(sk_bytes, strict=True)["valid"] is True
+            assert _ec_param_surface(sk_bytes) == expected, (src_tag, key, val)
+            gx_meta = gribx.GribIndex.from_bytes(sk_bytes).meta_one(0)
+            assert gx_meta["shortName"] == expected["shortName"]
+            assert gx_meta["paramId"] == expected["paramId"]
+            assert gx_meta["typeOfLevel"] == expected["typeOfLevel"]
+            assert gx_meta["level"] == float(expected["level"])
+
+            out_rules = tmp_path / f"{src_tag}_{key}_{val}_rules.grib2"
+            rhs = f'"{val}"' if isinstance(val, str) else str(val)
+            gribx.filter_grib([str(src_path)], rules=f'set {key} = {rhs}; write "{out_rules}";')
+            assert out_rules.read_bytes() == sk_bytes
+
+            out_rep = tmp_path / f"{src_tag}_{key}_{val}_rep.grib2"
+            gribx.repack_grib(str(src_path), str(out_rep), set_keys={key: val})
+            rep_bytes = out_rep.read_bytes()
+            assert gribx.validate_grib_bytes(rep_bytes, strict=True)["valid"] is True
+            assert _ec_param_surface(rep_bytes) == expected, ("repack", src_tag, key, val)
+
+    # 1b. Layer (depthBelowLandLayer 0..28) -> single-surface 2t / msl clears stale second surface
+    msg_layer = gribx.encode_grib2_message(
+        vals,
+        {
+            **base_grid,
+            "shortName": "t",
+            "typeOfLevel": "depthBelowLandLayer",
+            "topLevel": 0,
+            "bottomLevel": 28,
+        },
+    )
+    layer_src = tmp_path / "layer.grib2"
+    layer_src.write_bytes(msg_layer)
+    for sn_target, exp_pid, exp_tol, exp_lvl, exp_t1, exp_sf1, exp_sv1 in (
+        ("2t", 167, "heightAboveGround", 2, 103, 0, 2),
+        ("msl", 151, "meanSea", 0, 101, 2147483647, 2147483647),
+    ):
+        gid_l = eccodes.codes_new_from_message(msg_layer)
+        try:
+            eccodes.codes_set(gid_l, "shortName", sn_target)
+            ec_layer_sn = eccodes.codes_get(gid_l, "shortName")
+            ec_layer_pid = eccodes.codes_get_long(gid_l, "paramId")
+            ec_layer_t1 = eccodes.codes_get_long(gid_l, "typeOfFirstFixedSurface")
+            assert ec_layer_sn == sn_target
+            assert ec_layer_pid == exp_pid
+            assert ec_layer_t1 == exp_t1
+        finally:
+            eccodes.codes_release(gid_l)
+
+        out_layer = tmp_path / f"layer_to_{sn_target}.grib2"
+        gribx.filter_grib([str(layer_src)], set_keys={"shortName": sn_target}, output=str(out_layer))
+        out_layer_bytes = out_layer.read_bytes()
+        assert gribx.validate_grib_bytes(out_layer_bytes, strict=True)["valid"] is True
+        ec_got = _ec_param_surface(out_layer_bytes)
+        assert ec_got["shortName"] == sn_target
+        assert ec_got["paramId"] == exp_pid
+        assert ec_got["typeOfLevel"] == exp_tol
+        assert ec_got["level"] == exp_lvl
+        assert ec_got["t1"] == exp_t1
+        assert ec_got["sf1"] == exp_sf1
+        assert ec_got["sv1"] == exp_sv1
+        assert ec_got["t2"] == 255
+        assert ec_got["sf2"] == 2147483647
+        assert ec_got["sv2"] == 2147483647
+
+    # 2. Unknown shortName / paramId / centre must raise NotImplementedError in BOTH GRIB2 and GRIB1
+    for ed_tag, src_path in (("grib2", pl_src), ("grib1", g1_src)):
+        for key, val in (
+            ("shortName", "bogus_xyz"),
+            ("paramId", 999999999),
+            ("centre", "bogus_ctr"),
+        ):
+            never_sk = tmp_path / f"never_{ed_tag}_{key}_sk.grib"
+            with pytest.raises(NotImplementedError):
+                gribx.filter_grib([str(src_path)], set_keys={key: val}, output=str(never_sk))
+            assert not never_sk.exists()
+
+            never_rules = tmp_path / f"never_{ed_tag}_{key}_rules.grib"
+            rhs = f'"{val}"' if isinstance(val, str) else str(val)
+            with pytest.raises(NotImplementedError):
+                gribx.filter_grib(
+                    [str(src_path)],
+                    rules=f'set {key} = {rhs}; write "{never_rules}";',
+                )
+            assert not never_rules.exists()
+
+            never_rep = tmp_path / f"never_{ed_tag}_{key}_rep.grib"
+            with pytest.raises(NotImplementedError):
+                gribx.repack_grib(str(src_path), str(never_rep), set_keys={key: val})
+            assert not never_rep.exists()
