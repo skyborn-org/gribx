@@ -4132,14 +4132,28 @@ fn lookup_grib1_param(
     None
 }
 
-fn surface_fields_for_type_of_level(
+#[allow(clippy::type_complexity)]
+fn surface_fields_with_bottom_for_type_of_level(
     tol: Option<&str>,
     level: f64,
-) -> (Option<i64>, Option<i64>, Option<i64>, Option<i64>) {
+    bottom_level: Option<i64>,
+) -> (
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+) {
     match tol.and_then(classify_grib2_type_of_level) {
-        Some(Grib2LevelSurfaceKind::DualValueless { first, second }) => {
-            (Some(i64::from(first)), None, None, Some(i64::from(second)))
-        }
+        Some(Grib2LevelSurfaceKind::DualValueless { first, second }) => (
+            Some(i64::from(first)),
+            None,
+            None,
+            Some(i64::from(second)),
+            None,
+            None,
+        ),
         Some(Grib2LevelSurfaceKind::Single {
             surface,
             multiplier,
@@ -4148,6 +4162,8 @@ fn surface_fields_for_type_of_level(
             Some(0),
             Some((level * multiplier).round() as i64),
             Some(255),
+            None,
+            None,
         ),
         Some(Grib2LevelSurfaceKind::Layer {
             surface,
@@ -4157,12 +4173,156 @@ fn surface_fields_for_type_of_level(
             Some(0),
             Some((level * multiplier).round() as i64),
             Some(i64::from(surface)),
+            Some(0),
+            bottom_level.map(|b| (b as f64 * multiplier).round() as i64),
         ),
-        None => (None, Some(0), None, Some(255)),
+        None => (None, Some(0), None, Some(255), None, None),
     }
 }
 
+fn lookup_grib2_param_or_err(
+    reg: &Registry,
+    sn: Option<&str>,
+    pid: Option<i64>,
+    tol: Option<&str>,
+) -> Result<
+    (
+        gribx_registry::Grib2ParamSpec,
+        gribx_registry::Grib2PinnedSurface,
+    ),
+    FilterError,
+> {
+    reg.lookup_grib2_param_with_surface(sn, pid, tol)
+        .ok_or_else(|| FilterError::Unsupported {
+            msg: match (sn, pid) {
+                (Some(s), _) => format!(
+                    "cannot map GRIB2 shortName '{s}' (typeOfLevel={:?})",
+                    tol.unwrap_or("unknown")
+                ),
+                (_, Some(id)) => format!(
+                    "cannot map GRIB2 paramId {id} (typeOfLevel={:?})",
+                    tol.unwrap_or("unknown")
+                ),
+                _ => "cannot map empty GRIB2 parameter".to_string(),
+            },
+        })
+}
+
 impl<'a> EvalExecState<'a> {
+    fn apply_grib2_param_in_state(
+        &mut self,
+        sn: Option<&str>,
+        pid: Option<i64>,
+        tol_opt: Option<&str>,
+    ) -> Result<(), FilterError> {
+        let (spec, pinned) = lookup_grib2_param_or_err(self.reg, sn, pid, tol_opt)?;
+
+        let centre = self.keys.centre_code;
+        let sub_centre = self.keys.sub_centre;
+        let k_mut = self.keys.to_mut();
+        k_mut.discipline = spec.discipline;
+        k_mut.parameter_category = spec.parameter_category;
+        k_mut.parameter_number = spec.parameter_number;
+
+        let (cur_t1, cur_sf1, cur_sv1, cur_t2, cur_sf2, cur_sv2) =
+            surface_fields_with_bottom_for_type_of_level(tol_opt, k_mut.level, k_mut.bottom_level);
+        let first_valueless_reset = pinned
+            .type_of_first_fixed_surface
+            .is_some_and(|t| t == 255 || is_valueless_grib2_surface(t));
+        let t1 = pinned.type_of_first_fixed_surface.map(i64::from).or(cur_t1);
+        let sf1 = match pinned.scale_factor_of_first_fixed_surface {
+            Some(v) => v.map(i64::from),
+            None if first_valueless_reset => None,
+            None => cur_sf1,
+        };
+        let sv1 = match pinned.scaled_value_of_first_fixed_surface {
+            Some(v) => v.map(i64::from),
+            None if first_valueless_reset => None,
+            None => cur_sv1,
+        };
+        let reset_second_missing = pinned.type_of_first_fixed_surface.is_some()
+            && matches!(pinned.type_of_second_fixed_surface, None | Some(255));
+        let (t2, sf2, sv2) = if reset_second_missing {
+            (Some(255), None, None)
+        } else {
+            let second_valueless_reset = pinned
+                .type_of_second_fixed_surface
+                .is_some_and(|t| t == 255 || is_valueless_grib2_surface(t));
+            let t2 = pinned
+                .type_of_second_fixed_surface
+                .map(i64::from)
+                .or(cur_t2);
+            let sf2 = match pinned.scale_factor_of_second_fixed_surface {
+                Some(v) => v.map(i64::from),
+                None if second_valueless_reset => None,
+                None => cur_sf2,
+            };
+            let sv2 = match pinned.scaled_value_of_second_fixed_surface {
+                Some(v) => v.map(i64::from),
+                None if second_valueless_reset => None,
+                None => cur_sv2,
+            };
+            (t2, sf2, sv2)
+        };
+
+        let f = Grib2Fields {
+            discipline: spec.discipline as i64,
+            parameter_category: spec.parameter_category as i64,
+            parameter_number: spec.parameter_number as i64,
+            centre,
+            sub_centre,
+            type_of_first_fixed_surface: t1,
+            scale_factor_of_first_fixed_surface: sf1,
+            scaled_value_of_first_fixed_surface: sv1,
+            type_of_second_fixed_surface: t2,
+            scale_factor_of_second_fixed_surface: sf2,
+            scaled_value_of_second_fixed_surface: sv2,
+            tables_version: 35,
+            ..Default::default()
+        };
+        let resolved = resolve_grib2(self.reg, &f);
+
+        if !pinned.is_empty() {
+            k_mut.level = resolved.level;
+            k_mut.top_level = Some(compute_g2_surface_level(t1, sf1, sv1, 0).0.round() as i64);
+            k_mut.bottom_level = t2
+                .filter(|&t| t != 255)
+                .map(|t| compute_g2_surface_level(Some(t), sf2, sv2, 0).0.round() as i64);
+            if !resolved.type_of_level.is_empty() && resolved.type_of_level != "unknown" {
+                k_mut.type_of_level = self.interner.intern(&resolved.type_of_level);
+            }
+        }
+
+        if let Some(s) = sn {
+            if resolved.param_id != 0 {
+                k_mut.param_id = resolved.param_id;
+            }
+            k_mut.short_name = self.interner.intern(s);
+            k_mut.cf_var_name = if resolved.cf_var_name != "unknown" {
+                self.interner.intern(&resolved.cf_var_name)
+            } else {
+                k_mut.short_name
+            };
+        } else if let Some(id) = pid {
+            k_mut.param_id = id;
+            if resolved.short_name != "unknown" {
+                k_mut.short_name = self.interner.intern(&resolved.short_name);
+                k_mut.cf_var_name = if resolved.cf_var_name != "unknown" {
+                    self.interner.intern(&resolved.cf_var_name)
+                } else {
+                    k_mut.short_name
+                };
+            }
+        }
+        if resolved.name != "unknown" {
+            k_mut.name = self.interner.intern(&resolved.name);
+        }
+        if resolved.units != "unknown" {
+            k_mut.units = self.interner.intern(&resolved.units);
+        }
+        Ok(())
+    }
+
     fn set_param_by_short_name(&mut self, sn: String) -> Result<(), FilterError> {
         let edition = self.keys.edition;
         let centre = self.keys.centre_code;
@@ -4205,36 +4365,7 @@ impl<'a> EvalExecState<'a> {
             return Ok(());
         }
 
-        let k_mut = self.keys.to_mut();
-        if let Some(spec) = self
-            .reg
-            .lookup_grib2_param(Some(&sn), None, tol_opt.as_deref())
-        {
-            k_mut.discipline = spec.discipline;
-            k_mut.parameter_category = spec.parameter_category;
-            k_mut.parameter_number = spec.parameter_number;
-            let (t1, sf1, sv1, t2) =
-                surface_fields_for_type_of_level(tol_opt.as_deref(), k_mut.level);
-            let f = Grib2Fields {
-                discipline: spec.discipline as i64,
-                parameter_category: spec.parameter_category as i64,
-                parameter_number: spec.parameter_number as i64,
-                centre,
-                sub_centre,
-                type_of_first_fixed_surface: t1,
-                scale_factor_of_first_fixed_surface: sf1,
-                scaled_value_of_first_fixed_surface: sv1,
-                type_of_second_fixed_surface: t2,
-                tables_version: 35,
-                ..Default::default()
-            };
-            let resolved = resolve_grib2(self.reg, &f);
-            if resolved.param_id != 0 {
-                k_mut.param_id = resolved.param_id;
-            }
-        }
-        k_mut.short_name = self.interner.intern(&sn);
-        k_mut.cf_var_name = k_mut.short_name;
+        self.apply_grib2_param_in_state(Some(&sn), None, tol_opt.as_deref())?;
         self.mutations.push(MutationOp::SetShortName {
             short_name: sn,
             type_of_level: tol_opt,
@@ -4284,36 +4415,7 @@ impl<'a> EvalExecState<'a> {
             return Ok(());
         }
 
-        let k_mut = self.keys.to_mut();
-        if let Some(spec) = self
-            .reg
-            .lookup_grib2_param(None, Some(pid), tol_opt.as_deref())
-        {
-            k_mut.discipline = spec.discipline;
-            k_mut.parameter_category = spec.parameter_category;
-            k_mut.parameter_number = spec.parameter_number;
-            let (t1, sf1, sv1, t2) =
-                surface_fields_for_type_of_level(tol_opt.as_deref(), k_mut.level);
-            let f = Grib2Fields {
-                discipline: spec.discipline as i64,
-                parameter_category: spec.parameter_category as i64,
-                parameter_number: spec.parameter_number as i64,
-                centre,
-                sub_centre,
-                type_of_first_fixed_surface: t1,
-                scale_factor_of_first_fixed_surface: sf1,
-                scaled_value_of_first_fixed_surface: sv1,
-                type_of_second_fixed_surface: t2,
-                tables_version: 35,
-                ..Default::default()
-            };
-            let resolved = resolve_grib2(self.reg, &f);
-            if resolved.short_name != "unknown" {
-                k_mut.short_name = self.interner.intern(&resolved.short_name);
-                k_mut.cf_var_name = k_mut.short_name;
-            }
-        }
-        k_mut.param_id = pid;
+        self.apply_grib2_param_in_state(None, Some(pid), tol_opt.as_deref())?;
         self.mutations.push(MutationOp::SetParamId {
             param_id: pid,
             type_of_level: tol_opt,
@@ -4416,10 +4518,14 @@ impl<'a> EvalExecState<'a> {
                 }
                 _ => {
                     let s = lit_to_str(&lit);
-                    k_mut.centre = self.interner.intern(&s);
-                    if let Some(code) = self.reg.centre_code(k_mut.edition, &s) {
-                        k_mut.centre_code = code;
-                    }
+                    let code = self.reg.centre_code(k_mut.edition, &s).ok_or_else(|| {
+                        FilterError::Unsupported {
+                            msg: format!("unknown GRIB{} centre abbreviation '{s}'", k_mut.edition),
+                        }
+                    })?;
+                    k_mut.centre_code = code;
+                    let (abbrev, _) = self.reg.centre(k_mut.edition, code);
+                    k_mut.centre = self.interner.intern(abbrev);
                     self.mutations.push(MutationOp::SetCentreStr(s));
                 }
             },
@@ -7071,6 +7177,166 @@ fn apply_grib2_stat_step_mutation(
     Ok(())
 }
 
+fn get_grib2_pdt_layout(
+    cached: &mut Option<crate::pdt_ext::Grib2PdtLayout>,
+    msg_buf: &[u8],
+    span: SectionSpan,
+) -> Result<crate::pdt_ext::Grib2PdtLayout, FilterError> {
+    if let Some(l) = *cached {
+        return Ok(l);
+    }
+    let s4 = &msg_buf[span.offset..span.offset + span.len];
+    let l = compute_grib2_pdt_layout(s4).map_err(|msg| FilterError::Unsupported { msg })?;
+    if s4.len() < l.min_body_len {
+        return Err(FilterError::InvalidConfig {
+            msg: format!(
+                "truncated Section 4 for PDT 4.{} ({} < {} bytes)",
+                l.pdt,
+                s4.len(),
+                l.min_body_len
+            ),
+        });
+    }
+    *cached = Some(l);
+    Ok(l)
+}
+
+fn patch_grib2_pinned_surface_slot(
+    s4: &mut [u8],
+    off: usize,
+    surf_type: Option<u8>,
+    sf: Option<Option<i8>>,
+    sv: Option<Option<u32>>,
+) -> Result<(), FilterError> {
+    if let Some(t) = surf_type {
+        s4[off] = t;
+        if t == 255 || is_valueless_grib2_surface(t) {
+            if sf.is_none() {
+                s4[off + 1] = 0xff;
+            }
+            if sv.is_none() {
+                s4[off + 2..off + 6].fill(0xff);
+            }
+        }
+    }
+    if let Some(sf_opt) = sf {
+        s4[off + 1] = match sf_opt {
+            Some(v) => encode_signed1(i64::from(v))?,
+            None => 0xff,
+        };
+    }
+    if let Some(sv_opt) = sv {
+        s4[off + 2..off + 6].copy_from_slice(&sv_opt.unwrap_or(0xffff_ffff).to_be_bytes());
+    }
+    Ok(())
+}
+
+fn resize_sec4_vertical_tail_if_needed(
+    msg: &mut Vec<u8>,
+    s4_span: &mut SectionSpan,
+    layout: crate::pdt_ext::Grib2PdtLayout,
+    orig_t1: u8,
+    new_t1: u8,
+    old_nv: usize,
+) -> Result<(), FilterError> {
+    if !sec4_vertical_tail_needs_resize(orig_t1, new_t1, old_nv) {
+        return Ok(());
+    }
+    let mut s4 = msg[s4_span.offset..s4_span.offset + s4_span.len].to_vec();
+    let pdt_u16 = u16::try_from(layout.pdt).unwrap_or(u16::MAX);
+    patch_sec4_vertical_tail(
+        &mut s4,
+        orig_t1,
+        new_t1,
+        old_nv,
+        layout.min_body_len,
+        pdt_u16,
+        &TemplateOverrides::default(),
+    )?;
+    let new_s4_len = s4.len();
+    if new_s4_len != s4_span.len {
+        msg.splice(s4_span.offset..s4_span.offset + s4_span.len, s4);
+        s4_span.len = new_s4_len;
+        if msg.len() >= 16 {
+            let total_len = msg.len() as u64;
+            msg[8..16].copy_from_slice(&total_len.to_be_bytes());
+        }
+    } else {
+        msg[s4_span.offset..s4_span.offset + s4_span.len].copy_from_slice(&s4);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_grib2_param_mutation(
+    msg: &mut Vec<u8>,
+    s4_span: &mut SectionSpan,
+    cached_layout: &mut Option<crate::pdt_ext::Grib2PdtLayout>,
+    active_isobaric_pa: &mut Option<bool>,
+    reg: &Registry,
+    sn: Option<&str>,
+    pid: Option<i64>,
+    tol: Option<&str>,
+) -> Result<(), FilterError> {
+    let (spec, pinned) = lookup_grib2_param_or_err(reg, sn, pid, tol)?;
+    msg[6] = spec.discipline;
+    {
+        let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+        if s4.len() < 11 {
+            return Err(FilterError::InvalidConfig {
+                msg: "truncated GRIB2 Section 4 parameter octets".to_string(),
+            });
+        }
+        s4[9] = spec.parameter_category;
+        s4[10] = spec.parameter_number;
+    }
+    if !pinned.is_empty() {
+        let layout = get_grib2_pdt_layout(cached_layout, msg, *s4_span)?;
+        let surf_pos = layout.surf_pos.ok_or_else(|| FilterError::Unsupported {
+            msg: format!(
+                "PDT 4.{} has no fixed-surface field for cross-surface parameter",
+                layout.pdt
+            ),
+        })?;
+        if s4_span.offset + s4_span.len > msg.len() || surf_pos + 12 > s4_span.len {
+            return Err(FilterError::InvalidConfig {
+                msg: format!("truncated Section 4 fixed surface in PDT 4.{}", layout.pdt),
+            });
+        }
+        let (orig_t1, new_t1, old_nv) = {
+            let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+            let orig_t1 = s4[surf_pos];
+            let old_nv = u16_be(&s4[5..7]) as usize;
+            patch_grib2_pinned_surface_slot(
+                s4,
+                surf_pos,
+                pinned.type_of_first_fixed_surface,
+                pinned.scale_factor_of_first_fixed_surface,
+                pinned.scaled_value_of_first_fixed_surface,
+            )?;
+            if pinned.type_of_first_fixed_surface.is_some()
+                && pinned.type_of_second_fixed_surface.is_none()
+            {
+                s4[surf_pos + 6..surf_pos + 12].fill(0xff);
+            } else {
+                patch_grib2_pinned_surface_slot(
+                    s4,
+                    surf_pos + 6,
+                    pinned.type_of_second_fixed_surface,
+                    pinned.scale_factor_of_second_fixed_surface,
+                    pinned.scaled_value_of_second_fixed_surface,
+                )?;
+            }
+            (orig_t1, s4[surf_pos], old_nv)
+        };
+        *active_isobaric_pa = None;
+        if orig_t1 != new_t1 {
+            resize_sec4_vertical_tail_if_needed(msg, s4_span, layout, orig_t1, new_t1, old_nv)?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_grib2_fixed_surface_slot(
     ps: u8,
@@ -7099,12 +7365,7 @@ fn encode_grib2_fixed_surface_slot(
         1.0
     };
     let (sf, sv) = encode_surface_level(lvl * mult, surf_type, ps)?;
-    s4[off + 1] = match sf {
-        Some(v) => encode_signed1(v as i64)?,
-        None => 0xff,
-    };
-    s4[off + 2..off + 6].copy_from_slice(&sv.unwrap_or(0xffff_ffff).to_be_bytes());
-    Ok(())
+    patch_grib2_pinned_surface_slot(s4, off, None, Some(sf), Some(sv))
 }
 
 fn patch_grib2_ensemble_total_byte(
@@ -7182,29 +7443,6 @@ fn apply_grib2_mutations(
     let mut active_isobaric_pa: Option<bool> = None;
     let mut recompute_stat_end = false;
 
-    let get_layout = |cached: &mut Option<crate::pdt_ext::Grib2PdtLayout>,
-                      msg_buf: &[u8],
-                      span: SectionSpan|
-     -> Result<crate::pdt_ext::Grib2PdtLayout, FilterError> {
-        if let Some(l) = *cached {
-            return Ok(l);
-        }
-        let s4 = &msg_buf[span.offset..span.offset + span.len];
-        let l = compute_grib2_pdt_layout(s4).map_err(|msg| FilterError::Unsupported { msg })?;
-        if s4.len() < l.min_body_len {
-            return Err(FilterError::InvalidConfig {
-                msg: format!(
-                    "truncated Section 4 for PDT 4.{} ({} < {} bytes)",
-                    l.pdt,
-                    s4.len(),
-                    l.min_body_len
-                ),
-            });
-        }
-        *cached = Some(l);
-        Ok(l)
-    };
-
     for op in mutations {
         match op {
             MutationOp::SetDiscipline(d) => {
@@ -7241,11 +7479,14 @@ fn apply_grib2_mutations(
                 }
             }
             MutationOp::SetCentreStr(abbrev) => {
-                if let Some(code) = reg.centre_code(2, abbrev) {
-                    let s1 = &mut msg[s1_span.offset..s1_span.offset + s1_span.len];
-                    if s1.len() >= 7 {
-                        s1[5..7].copy_from_slice(&(code as u16).to_be_bytes());
-                    }
+                let code = reg
+                    .centre_code(2, abbrev)
+                    .ok_or_else(|| FilterError::Unsupported {
+                        msg: format!("unknown GRIB2 centre abbreviation '{abbrev}'"),
+                    })?;
+                let s1 = &mut msg[s1_span.offset..s1_span.offset + s1_span.len];
+                if s1.len() >= 7 {
+                    s1[5..7].copy_from_slice(&(code as u16).to_be_bytes());
                 }
             }
             MutationOp::SetSubCentre(sc) => {
@@ -7270,30 +7511,34 @@ fn apply_grib2_mutations(
                 short_name: sn,
                 type_of_level: tol,
             } => {
-                if let Some(spec) = reg.lookup_grib2_param(Some(sn), None, tol.as_deref()) {
-                    msg[6] = spec.discipline;
-                    let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                    if s4.len() >= 11 {
-                        s4[9] = spec.parameter_category;
-                        s4[10] = spec.parameter_number;
-                    }
-                }
+                apply_grib2_param_mutation(
+                    msg,
+                    &mut s4_span,
+                    &mut cached_layout,
+                    &mut active_isobaric_pa,
+                    reg,
+                    Some(sn),
+                    None,
+                    tol.as_deref(),
+                )?;
             }
             MutationOp::SetParamId {
                 param_id: pid,
                 type_of_level: tol,
             } => {
-                if let Some(spec) = reg.lookup_grib2_param(None, Some(*pid), tol.as_deref()) {
-                    msg[6] = spec.discipline;
-                    let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                    if s4.len() >= 11 {
-                        s4[9] = spec.parameter_category;
-                        s4[10] = spec.parameter_number;
-                    }
-                }
+                apply_grib2_param_mutation(
+                    msg,
+                    &mut s4_span,
+                    &mut cached_layout,
+                    &mut active_isobaric_pa,
+                    reg,
+                    None,
+                    Some(*pid),
+                    tol.as_deref(),
+                )?;
             }
             MutationOp::SetStartStep(st) => {
-                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
+                let layout = get_grib2_pdt_layout(&mut cached_layout, msg, s4_span)?;
                 if let Some(stat_pos) = layout.stat_pos {
                     apply_grib2_stat_step_mutation(
                         msg,
@@ -7308,7 +7553,7 @@ fn apply_grib2_mutations(
                 recompute_stat_end = true;
             }
             MutationOp::SetEndStep(end) => {
-                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
+                let layout = get_grib2_pdt_layout(&mut cached_layout, msg, s4_span)?;
                 if let Some(stat_pos) = layout.stat_pos {
                     apply_grib2_stat_step_mutation(
                         msg,
@@ -7323,7 +7568,7 @@ fn apply_grib2_mutations(
                 recompute_stat_end = true;
             }
             MutationOp::SetLevel(lvl) | MutationOp::SetTopLevel(lvl) => {
-                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
+                let layout = get_grib2_pdt_layout(&mut cached_layout, msg, s4_span)?;
                 let surf_pos = layout.surf_pos.ok_or_else(|| FilterError::Unsupported {
                     msg: format!("PDT 4.{} has no fixed-surface level field", layout.pdt),
                 })?;
@@ -7344,7 +7589,7 @@ fn apply_grib2_mutations(
                 )?;
             }
             MutationOp::SetBottomLevel(lvl) => {
-                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
+                let layout = get_grib2_pdt_layout(&mut cached_layout, msg, s4_span)?;
                 let surf_pos = layout.surf_pos.ok_or_else(|| FilterError::Unsupported {
                     msg: format!("PDT 4.{} has no fixed-surface level field", layout.pdt),
                 })?;
@@ -7375,7 +7620,7 @@ fn apply_grib2_mutations(
                 )?;
             }
             MutationOp::SetTypeOfLevel(tol) => {
-                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
+                let layout = get_grib2_pdt_layout(&mut cached_layout, msg, s4_span)?;
                 let surf_pos = layout.surf_pos.ok_or_else(|| FilterError::Unsupported {
                     msg: format!(
                         "PDT 4.{} has no fixed-surface typeOfLevel field",
@@ -7401,33 +7646,17 @@ fn apply_grib2_mutations(
                     Grib2LevelSurfaceKind::DualValueless { .. }
                     | Grib2LevelSurfaceKind::Layer { .. } => Some(false),
                 };
-                if sec4_vertical_tail_needs_resize(orig_t1, new_t1, old_nv) {
-                    let mut s4 = msg[s4_span.offset..s4_span.offset + s4_span.len].to_vec();
-                    let pdt_u16 = u16::try_from(layout.pdt).unwrap_or(u16::MAX);
-                    patch_sec4_vertical_tail(
-                        &mut s4,
-                        orig_t1,
-                        new_t1,
-                        old_nv,
-                        layout.min_body_len,
-                        pdt_u16,
-                        &TemplateOverrides::default(),
-                    )?;
-                    let new_s4_len = s4.len();
-                    if new_s4_len != s4_span.len {
-                        msg.splice(s4_span.offset..s4_span.offset + s4_span.len, s4);
-                        s4_span.len = new_s4_len;
-                        if msg.len() >= 16 {
-                            let total_len = msg.len() as u64;
-                            msg[8..16].copy_from_slice(&total_len.to_be_bytes());
-                        }
-                    } else {
-                        msg[s4_span.offset..s4_span.offset + s4_span.len].copy_from_slice(&s4);
-                    }
-                }
+                resize_sec4_vertical_tail_if_needed(
+                    msg,
+                    &mut s4_span,
+                    layout,
+                    orig_t1,
+                    new_t1,
+                    old_nv,
+                )?;
             }
             MutationOp::SetNumber(num) => {
-                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
+                let layout = get_grib2_pdt_layout(&mut cached_layout, msg, s4_span)?;
                 let pos = layout.number_pos.ok_or_else(|| FilterError::Unsupported {
                     msg: format!("PDT 4.{} has no perturbationNumber field", layout.pdt),
                 })?;
@@ -7451,11 +7680,11 @@ fn apply_grib2_mutations(
                 }
             }
             MutationOp::SetTotalNumber(tot) => {
-                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
+                let layout = get_grib2_pdt_layout(&mut cached_layout, msg, s4_span)?;
                 patch_grib2_ensemble_total_byte(msg, s4_span, &layout, *tot, false)?;
             }
             MutationOp::SetNumberOfForecastsInEnsemble(tot) => {
-                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
+                let layout = get_grib2_pdt_layout(&mut cached_layout, msg, s4_span)?;
                 patch_grib2_ensemble_total_byte(msg, s4_span, &layout, *tot, true)?;
             }
         }
@@ -7468,7 +7697,7 @@ fn apply_grib2_mutations(
         } else {
             -1
         };
-        let layout_opt = match get_layout(&mut cached_layout, msg, s4_span) {
+        let layout_opt = match get_grib2_pdt_layout(&mut cached_layout, msg, s4_span) {
             Ok(l) => Some(l),
             Err(e) => {
                 if gribx_registry::dispatch::is_statistical_pdt(pdt_ro) {
@@ -7624,9 +7853,12 @@ fn apply_grib1_mutations(
                 s1[4] = *code as u8;
             }
             MutationOp::SetCentreStr(abbrev) => {
-                if let Some(code) = reg.centre_code(1, abbrev) {
-                    s1[4] = code as u8;
-                }
+                let code = reg
+                    .centre_code(1, abbrev)
+                    .ok_or_else(|| FilterError::Unsupported {
+                        msg: format!("unknown GRIB1 centre abbreviation '{abbrev}'"),
+                    })?;
+                s1[4] = code as u8;
             }
             MutationOp::SetSubCentre(sc) => {
                 s1[25] = *sc as u8;
@@ -11527,5 +11759,254 @@ mod tests {
         assert_eq!(insp_sub_start.records[0].start_step, Some(1));
         assert_eq!(insp_sub_start.records[0].end_step, Some(2));
         assert_eq!(insp_sub_start.records[0].step, "1-2");
+    }
+
+    #[test]
+    fn filter_cross_surface_param_mutations_and_unknown_param_centre_errors() {
+        let dir = TempDir::new("cross_surface_and_errors");
+        let reg = Registry::global();
+        let vals = vec![280.0_f64; 6];
+        let grid = GridSpec::RegularLl {
+            ni: 3,
+            nj: 2,
+            lat_first: 10.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 10.0,
+            di: None,
+            dj: None,
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+
+        let mut pl_spec = Grib2EncodeSpec::default();
+        pl_spec.grid = grid.clone();
+        pl_spec.centre = 98;
+        pl_spec.type_of_first_fixed_surface = 100;
+        pl_spec.scale_factor_of_first_fixed_surface = Some(0);
+        pl_spec.scaled_value_of_first_fixed_surface = Some(50000);
+        let pl_raw = encode_grib2_message(
+            InputValues::F64(&vals),
+            &pl_spec,
+            PackingSpec::Ieee { precision: 1 },
+        )
+        .unwrap();
+        let pl_src = dir.path.join("pl.grib2");
+        fs::write(&pl_src, &pl_raw).unwrap();
+
+        let mut sfc_spec = Grib2EncodeSpec::default();
+        sfc_spec.grid = grid.clone();
+        sfc_spec.centre = 98;
+        sfc_spec.type_of_first_fixed_surface = 1;
+        sfc_spec.scale_factor_of_first_fixed_surface = None;
+        sfc_spec.scaled_value_of_first_fixed_surface = None;
+        let sfc_raw = encode_grib2_message(
+            InputValues::F64(&vals),
+            &sfc_spec,
+            PackingSpec::Ieee { precision: 1 },
+        )
+        .unwrap();
+        let sfc_src = dir.path.join("sfc.grib2");
+        fs::write(&sfc_src, &sfc_raw).unwrap();
+
+        // 1. Cross-surface 2t / paramId=167 / 10u / paramId=165 / msl / paramId=151
+        for (src_path, tag) in [(&pl_src, "pl"), (&sfc_src, "sfc")] {
+            for (label, rule_stmt, exp_sn, exp_pid, exp_tol, exp_lvl) in [
+                (
+                    "sn_2t",
+                    "set shortName = \"2t\";",
+                    "2t",
+                    167,
+                    "heightAboveGround",
+                    2.0,
+                ),
+                (
+                    "pid_167",
+                    "set paramId = 167;",
+                    "2t",
+                    167,
+                    "heightAboveGround",
+                    2.0,
+                ),
+                (
+                    "sn_10u",
+                    "set shortName = \"10u\";",
+                    "10u",
+                    165,
+                    "heightAboveGround",
+                    10.0,
+                ),
+                (
+                    "pid_165",
+                    "set paramId = 165;",
+                    "10u",
+                    165,
+                    "heightAboveGround",
+                    10.0,
+                ),
+                (
+                    "sn_msl",
+                    "set shortName = \"msl\";",
+                    "msl",
+                    151,
+                    "meanSea",
+                    0.0,
+                ),
+                ("pid_151", "set paramId = 151;", "msl", 151, "meanSea", 0.0),
+                (
+                    "sn_t",
+                    "set shortName = \"t\";",
+                    "t",
+                    130,
+                    if tag == "pl" {
+                        "isobaricInhPa"
+                    } else {
+                        "surface"
+                    },
+                    if tag == "pl" { 500.0 } else { 0.0 },
+                ),
+            ] {
+                let out = dir.path.join(format!("{tag}_{label}.grib2"));
+                let rules = format!(
+                    "{rule_stmt}\nprint \"[shortName]|[paramId]|[typeOfLevel]|[level]\";\nwrite \"{}\";",
+                    out.display()
+                );
+                let rep = filter_grib_file(src_path, Some(&rules), &FilterConfig::default(), reg)
+                    .unwrap();
+                assert_eq!(
+                    rep.printed,
+                    vec![format!("{exp_sn}|{exp_pid}|{exp_tol}|{exp_lvl}")],
+                    "{tag}/{label}"
+                );
+                let insp = inspect_grib_headers(&out, &InspectOptions::default(), reg).unwrap();
+                assert_eq!(insp.records[0].short_name, exp_sn, "{tag}/{label}");
+                assert_eq!(insp.records[0].param_id, exp_pid, "{tag}/{label}");
+                assert_eq!(insp.records[0].type_of_level, exp_tol, "{tag}/{label}");
+                assert_eq!(insp.records[0].level, exp_lvl, "{tag}/{label}");
+            }
+
+            let rep_out = dir.path.join(format!("{tag}_repack_2t.grib2"));
+            repack_grib_files_with_sets_and_progress(
+                std::slice::from_ref(src_path),
+                &rep_out,
+                &RepackConfig::default(),
+                &[("shortName".to_string(), FilterValue::Str("2t".to_string()))],
+                reg,
+                None,
+            )
+            .unwrap();
+            let insp_rep = inspect_grib_headers(&rep_out, &InspectOptions::default(), reg).unwrap();
+            assert_eq!(insp_rep.records[0].short_name, "2t");
+            assert_eq!(insp_rep.records[0].param_id, 167);
+            assert_eq!(insp_rep.records[0].type_of_level, "heightAboveGround");
+            assert_eq!(insp_rep.records[0].level, 2.0);
+        }
+
+        // 2. Layer (depthBelowLandLayer 0..28) -> single-surface 2t and msl clears t2/sf2/sv2
+        let mut layer_spec = Grib2EncodeSpec::default();
+        layer_spec.grid = grid.clone();
+        layer_spec.centre = 98;
+        layer_spec.type_of_first_fixed_surface = 106;
+        layer_spec.scale_factor_of_first_fixed_surface = Some(0);
+        layer_spec.scaled_value_of_first_fixed_surface = Some(0);
+        layer_spec.type_of_second_fixed_surface = 106;
+        layer_spec.scale_factor_of_second_fixed_surface = Some(0);
+        layer_spec.scaled_value_of_second_fixed_surface = Some(28);
+        let layer_raw = encode_grib2_message(
+            InputValues::F64(&vals),
+            &layer_spec,
+            PackingSpec::Ieee { precision: 1 },
+        )
+        .unwrap();
+        let layer_src = dir.path.join("layer.grib2");
+        fs::write(&layer_src, &layer_raw).unwrap();
+
+        for (sn_target, exp_pid, exp_tol, exp_lvl, exp_t1, exp_sf1, exp_sv1) in [
+            ("2t", 167, "heightAboveGround", 2.0, 103u8, 0u8, 2u32),
+            ("msl", 151, "meanSea", 0.0, 101u8, 0xffu8, 0xffff_ffffu32),
+        ] {
+            let out_layer = dir.path.join(format!("layer_to_{sn_target}.grib2"));
+            let rules_layer = format!(
+                "set shortName = \"{sn_target}\";\nprint \"[shortName]|[paramId]|[typeOfLevel]|[level]|[bottomLevel]\";\nwrite \"{}\";",
+                out_layer.display()
+            );
+            let rep_layer = filter_grib_file(
+                &layer_src,
+                Some(&rules_layer),
+                &FilterConfig::default(),
+                reg,
+            )
+            .unwrap();
+            assert_eq!(
+                rep_layer.printed,
+                vec![format!("{sn_target}|{exp_pid}|{exp_tol}|{exp_lvl}|missing")],
+            );
+            let out_bytes = fs::read(&out_layer).unwrap();
+            let subs = scan_bytes(&out_bytes);
+            let s4 = subs[0].sections[4].unwrap().slice(&out_bytes);
+            assert_eq!(s4[22], exp_t1);
+            assert_eq!(s4[23], exp_sf1);
+            assert_eq!(u32_be(&s4[24..28]), exp_sv1);
+            assert_eq!(s4[28], 255);
+            assert_eq!(s4[29], 0xff);
+            assert_eq!(u32_be(&s4[30..34]), 0xffff_ffff);
+            let insp = inspect_grib_headers(&out_layer, &InspectOptions::default(), reg).unwrap();
+            assert_eq!(insp.records[0].short_name, sn_target);
+            assert_eq!(insp.records[0].param_id, exp_pid);
+            assert_eq!(insp.records[0].type_of_level, exp_tol);
+            assert_eq!(insp.records[0].level, exp_lvl);
+        }
+
+        // 3. Unknown shortName / paramId / centre must fail in BOTH GRIB2 and GRIB1
+        let mut g1 = Grib1EncodeSpec::default();
+        g1.grid = grid;
+        g1.centre = 98;
+        g1.table2_version = 128;
+        g1.indicator_of_parameter = 130;
+        g1.indicator_of_type_of_level = 100;
+        g1.level = 500;
+        let g1_raw = encode_grib1_message(InputValues::F64(&vals), &g1, 16, 0).unwrap();
+        let g1_src = dir.path.join("g1.grib1");
+        fs::write(&g1_src, &g1_raw).unwrap();
+
+        for (src_path, ed_tag) in [(&pl_src, "grib2"), (&g1_src, "grib1")] {
+            for (k, v, tag) in [
+                ("shortName", FilterValue::Str("bogus_xyz".to_string()), "sn"),
+                ("paramId", FilterValue::Int(999_999_999), "pid"),
+                ("centre", FilterValue::Str("bogus_ctr".to_string()), "ctr"),
+            ] {
+                let never = dir.path.join(format!("never_{ed_tag}_{tag}.grib"));
+                let cfg = FilterConfig {
+                    set_keys: vec![(k.to_string(), v.clone())],
+                    output_template: Some(never.display().to_string()),
+                    ..Default::default()
+                };
+                let err = filter_grib_file(src_path, None, &cfg, reg).unwrap_err();
+                assert!(
+                    matches!(err, FilterError::Unsupported { .. }),
+                    "expected Unsupported for {ed_tag} {k}={v:?}, got {err:?}"
+                );
+                assert!(!never.exists());
+
+                let rep_never = dir.path.join(format!("rep_never_{ed_tag}_{tag}.grib"));
+                let rep_err = repack_grib_files_with_sets_and_progress(
+                    std::slice::from_ref(src_path),
+                    &rep_never,
+                    &RepackConfig::default(),
+                    &[(k.to_string(), v)],
+                    reg,
+                    None,
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(rep_err, FilterError::Unsupported { .. }),
+                    "expected Unsupported on repack for {ed_tag} {k}, got {rep_err:?}"
+                );
+                assert!(!rep_never.exists());
+            }
+        }
     }
 }
