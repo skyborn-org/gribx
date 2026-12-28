@@ -613,6 +613,8 @@ pub fn scan_files_filter_headers(
 
 fn remap_filter_keys(k: &mut FilterKeys, remap: &[SymId]) {
     let r = |id: SymId| -> SymId { remap.get(id as usize).copied().unwrap_or(id) };
+    k.uuid_of_hgrid = k.uuid_of_hgrid.map(r);
+    k.uuid_of_vgrid = k.uuid_of_vgrid.map(r);
     k.short_name = r(k.short_name);
     k.name = r(k.name);
     k.units = r(k.units);
@@ -10401,5 +10403,226 @@ mod tests {
         assert_eq!(metas[0].number, Some(350));
         assert_eq!(metas[0].total_number, Some(750));
         assert_eq!(metas[0].resolved.grid_name.as_deref(), Some("eORCA1_T"));
+    }
+
+    #[test]
+    fn multifile_filter_and_repack_remap_uuid_of_hgrid_and_vgrid() {
+        use crate::grid::GenVertHeightCoords;
+        use crate::projections::{format_uuid_hex, ProjectionGrid, UnstructuredGrid};
+
+        let dir = TempDir::new("multifile_uuid_remap");
+        let reg = Registry::global();
+        let vals_ll = [280.0_f64; 12];
+
+        // File A interns multiple distinct parameter/level/centre strings before File B is merged.
+        let mut a_bytes = Vec::new();
+        for (cat, num, lvl, centre) in [
+            (0u8, 0u8, 500u32, 98u16),
+            (2, 2, 700, 7),
+            (2, 3, 850, 78),
+            (3, 5, 1000, 74),
+        ] {
+            let mut spec = Grib2EncodeSpec::default();
+            spec.centre = centre;
+            spec.parameter_category = cat;
+            spec.parameter_number = num;
+            spec.type_of_first_fixed_surface = 100;
+            spec.scaled_value_of_first_fixed_surface = Some(lvl * 100);
+            spec.grid = GridSpec::RegularLl {
+                ni: 4,
+                nj: 3,
+                lat_first: 30.0,
+                lat_last: 10.0,
+                lon_first: 100.0,
+                lon_last: 130.0,
+                di: None,
+                dj: None,
+                i_scans_negatively: false,
+                j_scans_positively: false,
+                j_points_are_consecutive: false,
+                alternative_row_scanning: false,
+                uv_relative_to_grid: false,
+            };
+            a_bytes.extend_from_slice(
+                &encode_grib2_message(
+                    InputValues::F64(&vals_ll),
+                    &spec,
+                    PackingSpec::Simple {
+                        bits_per_value: 16,
+                        decimal_scale_factor: 0,
+                    },
+                )
+                .unwrap(),
+            );
+        }
+
+        // File B contains a GDT 3.101 unstructured + generalVertical (150) message plus a control message.
+        let h_uuid: [u8; 16] = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x01,
+        ];
+        let v_uuid: [u8; 16] = [
+            0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18, 0x29, 0x3a, 0x4b, 0x5c, 0x6d, 0x7e,
+            0x8f, 0x90,
+        ];
+        let h_hex = format_uuid_hex(&h_uuid);
+        let v_hex = format_uuid_hex(&v_uuid);
+
+        let mut gv_spec = Grib2EncodeSpec::default();
+        gv_spec.centre = 78;
+        gv_spec.parameter_category = 0;
+        gv_spec.parameter_number = 0;
+        gv_spec.type_of_first_fixed_surface = 150;
+        gv_spec.scale_factor_of_first_fixed_surface = Some(0);
+        gv_spec.scaled_value_of_first_fixed_surface = Some(12);
+        gv_spec.type_of_second_fixed_surface = 255;
+        gv_spec.grid =
+            GridSpec::Projection(Box::new(ProjectionGrid::Unstructured(UnstructuredGrid {
+                number_of_points: 12,
+                shape_of_the_earth: 6,
+                number_of_grid_used: 26,
+                number_of_grid_in_reference: 1,
+                uuid: h_uuid,
+            })));
+        gv_spec.gen_vert_height_coords = Some(GenVertHeightCoords {
+            nlev: 90.0,
+            number_of_vgrid_used: 3.0,
+            uuid_of_vgrid: v_uuid,
+        });
+        let gv_msg = encode_grib2_message(
+            InputValues::F64(&vals_ll),
+            &gv_spec,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+        let ctrl_msg = make_test_grib2_msg(
+            0,
+            0,
+            20240101,
+            0,
+            200,
+            0,
+            &vals_ll,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        );
+        let mut b_bytes = Vec::with_capacity(gv_msg.len() + ctrl_msg.len());
+        b_bytes.extend_from_slice(&gv_msg);
+        b_bytes.extend_from_slice(&ctrl_msg);
+
+        let file_a = dir.path.join("a_interner_seed.grib2");
+        let file_b = dir.path.join("b_unstructured_gv.grib2");
+        fs::write(&file_a, &a_bytes).unwrap();
+        fs::write(&file_b, &b_bytes).unwrap();
+
+        let scan = scan_files_filter_headers(
+            &[file_a.clone(), file_b.clone()],
+            reg,
+            false,
+            false,
+            Some(2),
+        )
+        .unwrap();
+        let gv_scanned = scan
+            .messages
+            .iter()
+            .find(|m| m.keys.uuid_of_hgrid.is_some())
+            .expect("scanned unstructured message");
+        assert_eq!(
+            scan.interner
+                .resolve(gv_scanned.keys.uuid_of_hgrid.unwrap()),
+            h_hex
+        );
+        assert_eq!(
+            scan.interner
+                .resolve(gv_scanned.keys.uuid_of_vgrid.unwrap()),
+            v_hex
+        );
+
+        let tpl_path = dir.path.join("matched_[uuidOfHGrid]_[uuidOfVGrid].grib2");
+        let rules = format!(
+            "if (uuidOfHGrid == \"{h_hex}\" && uuidOfVGrid == \"{v_hex}\") {{\n\
+               write \"{}\";\n\
+             }}",
+            rule_path_str(&tpl_path)
+        );
+        let rep = filter_grib_files(
+            &[file_a.clone(), file_b.clone()],
+            Some(&rules),
+            &FilterConfig {
+                workers: Some(2),
+                ..Default::default()
+            },
+            reg,
+        )
+        .unwrap();
+        assert_eq!(rep.total_messages, 6);
+        assert_eq!(rep.matched_messages, 1);
+        assert_eq!(rep.written_messages, 1);
+
+        let expected_tpl = dir.path.join(format!("matched_{h_hex}_{v_hex}.grib2"));
+        assert!(expected_tpl.exists());
+        assert_eq!(rep.output_files, vec![expected_tpl.clone()]);
+
+        let gf_tpl = GribFile::from_bytes(fs::read(&expected_tpl).unwrap());
+        let metas_tpl = gf_tpl.resolve_all_meta(reg, false, false);
+        assert_eq!(metas_tpl.len(), 1);
+        assert_eq!(
+            metas_tpl[0]
+                .gen_vert_height_coords
+                .as_ref()
+                .map(|gv| gv.uuid_hex())
+                .as_deref(),
+            Some(v_hex.as_str())
+        );
+
+        let where_out = dir.path.join("where_ccsds.grib2");
+        let rep_where = filter_grib_files(
+            &[file_a.clone(), file_b.clone()],
+            None,
+            &FilterConfig {
+                where_clauses: vec![
+                    WhereClause::eq("uuidOfHGrid", h_hex.as_str()),
+                    WhereClause::eq("uuidOfVGrid", v_hex.as_str()),
+                ],
+                output_template: Some(where_out.display().to_string()),
+                packing: Some("grid_ccsds".to_string()),
+                workers: Some(2),
+                ..Default::default()
+            },
+            reg,
+        )
+        .unwrap();
+        assert_eq!(rep_where.written_messages, 1);
+        let insp_where = inspect_grib_headers(&where_out, &InspectOptions::default(), reg).unwrap();
+        assert_eq!(insp_where.records[0].packing_type, "grid_ccsds");
+
+        let repack_out = dir.path.join("repacked_multi.grib2");
+        let rep_repack = repack_grib_files_with_sets_and_progress(
+            &[file_a, file_b],
+            &repack_out,
+            &RepackConfig {
+                workers: Some(2),
+                ..Default::default()
+            },
+            &[("centre".to_string(), FilterValue::Int(98))],
+            reg,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep_repack.written_messages, 6);
+        let gf_rep = GribFile::from_bytes(fs::read(&repack_out).unwrap());
+        let metas_rep = gf_rep.resolve_all_meta(reg, false, false);
+        assert_eq!(metas_rep.len(), 6);
+        assert!(metas_rep.iter().any(|m| m
+            .gen_vert_height_coords
+            .as_ref()
+            .map(|gv| gv.uuid_hex())
+            == Some(v_hex.clone())));
     }
 }
