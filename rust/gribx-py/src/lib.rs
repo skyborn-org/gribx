@@ -10771,7 +10771,15 @@ fn parse_grid_spec(
         "unstructured_grid" => {
             let number_of_points = dict_opt_u32(d, &["numberOfPoints"])?
                 .unwrap_or_else(|| u32::try_from(n_values).unwrap_or(u32::MAX));
-            let number_of_grid_used = dict_opt_u16(d, &["numberOfGridUsed"])?.unwrap_or(0);
+            let number_of_grid_used = match dict_opt_u32(d, &["numberOfGridUsed"])? {
+                Some(v) if v > 0x00FF_FFFF => {
+                    return Err(PyValueError::new_err(format!(
+                        "metadata key 'numberOfGridUsed'={v} out of 24-bit unsigned range (0..=16777215)"
+                    )));
+                }
+                Some(v) => v,
+                None => 0,
+            };
             let number_of_grid_in_reference =
                 dict_opt_u8(d, &["numberOfGridInReference"])?.unwrap_or(0);
             let uuid = match dict_opt_str(d, &["uuidOfHGrid"])? {
