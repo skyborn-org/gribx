@@ -678,6 +678,216 @@ def test_g2_isobaric_fractional_hpa_roundtrip_filter_and_xarray(tmp_path: Path) 
     assert rt_meta["level"] == 2.5
 
 
+def test_pdt_cluster_satellite_refperiod_tile_and_grib1_pv_eccodes_parity() -> None:
+    """Verify ecCodes 2.51.0 parity for cluster, satellite, refperiod, tile, and GRIB1 PV."""
+    eccodes = pytest.importorskip("eccodes")
+    np = pytest.importorskip("numpy")
+
+    # 1. Cluster PDTs 4.3, 4.4, 4.13, 4.14
+    for pdt in (3, 4, 13, 14):
+        gid = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+        try:
+            eccodes.codes_set(gid, "productDefinitionTemplateNumber", pdt)
+            eccodes.codes_set(gid, "numberOfForecastsInEnsemble", 50)
+            eccodes.codes_set(gid, "clusterIdentifier", 3)
+            if pdt in (3, 13):
+                eccodes.codes_set(gid, "NH", 1)
+                eccodes.codes_set(gid, "NL", 2)
+            else:
+                eccodes.codes_set(gid, "numberOfClusterHighResolution", 1)
+                eccodes.codes_set(gid, "numberOfClusterLowResolution", 2)
+            eccodes.codes_set(gid, "totalNumberOfClusters", 5)
+            eccodes.codes_set(gid, "scaleFactorOfStandardDeviation", 2)
+            eccodes.codes_set(gid, "scaledValueOfStandardDeviation", 1234)
+            eccodes.codes_set(gid, "scaleFactorOfDistanceFromEnsembleMean", 3)
+            eccodes.codes_set(gid, "scaledValueOfDistanceFromEnsembleMean", 5678)
+            raw = bytes(eccodes.codes_get_message(gid))
+            ec_tot = int(eccodes.codes_get_long(gid, "totalNumber"))
+            ec_num = int(eccodes.codes_get_long(gid, "number"))
+            ec_nens = int(eccodes.codes_get_long(gid, "numberOfForecastsInEnsemble"))
+        finally:
+            eccodes.codes_release(gid)
+
+        m = gribx.GribIndex.from_bytes(raw).meta_one(0)
+        assert m["totalNumber"] == ec_tot == 5
+        assert m["totalNumberOfClusters"] == 5
+        assert m["number"] == ec_num == 3
+        assert m["numberOfForecastsInEnsemble"] == ec_nens == 50
+        assert m["scaleFactorOfStandardDeviation"] == 2
+        assert m["scaledValueOfStandardDeviation"] == 1234
+        assert m["scaleFactorOfDistanceFromEnsembleMean"] == 3
+        assert m["scaledValueOfDistanceFromEnsembleMean"] == 5678
+        assert len(gribx.GribIndex.from_bytes(raw, filter_by_keys={"numberOfForecastsInEnsemble": 50})) == 1
+
+    # 2. Satellite PDTs 4.31 and 4.35
+    for pdt in (31, 35):
+        gid = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+        try:
+            eccodes.codes_set(gid, "productDefinitionTemplateNumber", pdt)
+            if pdt == 35:
+                eccodes.codes_set(gid, "qualityValueAssociatedWithParameter", 2)
+            eccodes.codes_set(gid, "NB", 1)
+            eccodes.codes_set(gid, "scaleFactorOfCentralWaveNumber", 200)
+            eccodes.codes_set(gid, "scaledValueOfCentralWaveNumber", 92593)
+            raw = bytes(eccodes.codes_get_message(gid))
+            ec_sf = int(eccodes.codes_get_long(gid, "scaleFactorOfCentralWaveNumber"))
+        finally:
+            eccodes.codes_release(gid)
+
+        m = gribx.GribIndex.from_bytes(raw).meta_one(0)
+        assert m["scaleFactorOfCentralWaveNumber"] == ec_sf == 200
+        if pdt == 35:
+            assert m["qualityValueAssociatedWithParameter"] == 2
+
+    # 3. Reference-period PDTs 4.105, 4.106, 4.107, 4.112
+    for pdt in (105, 106, 107, 112):
+        gid = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
+        try:
+            eccodes.codes_set(gid, "tablesVersion", 34)
+            eccodes.codes_set(gid, "productDefinitionTemplateNumber", pdt)
+            eccodes.codes_set(gid, "discipline", 0)
+            eccodes.codes_set(gid, "parameterCategory", 0)
+            eccodes.codes_set(gid, "parameterNumber", 0)
+            eccodes.codes_set(gid, "typeOfStatisticalProcessing", 0)
+            eccodes.codes_set(gid, "typeOfReferenceDataset", 1)
+            eccodes.codes_set(gid, "typeOfRelationToReferenceDataset", 0)
+            eccodes.codes_set(gid, "yearOfStartOfReferencePeriod", 1991)
+            eccodes.codes_set(gid, "monthOfStartOfReferencePeriod", 1)
+            eccodes.codes_set(gid, "dayOfStartOfReferencePeriod", 1)
+            eccodes.codes_set(gid, "sampleSizeOfReferencePeriod", 30)
+            eccodes.codes_set(gid, "typeOfStatisticalProcessingForTimeRangeForReferencePeriod", 0)
+            eccodes.codes_set(gid, "indicatorOfUnitForTimeRangeForReferencePeriod", 4)
+            eccodes.codes_set(gid, "lengthOfTimeRangeForReferencePeriod", 30)
+            raw = bytes(eccodes.codes_get_message(gid))
+            ec_sn = eccodes.codes_get_string(gid, "shortName")
+            ec_name = eccodes.codes_get_string(gid, "name")
+            ec_pid = int(eccodes.codes_get_long(gid, "paramId"))
+        finally:
+            eccodes.codes_release(gid)
+
+        m = gribx.GribIndex.from_bytes(raw).meta_one(0)
+        assert m["typeOfReferenceDataset"] == 1
+        assert m["typeOfRelationToReferenceDataset"] == 0
+        assert m["numberOfAdditionalParametersForReferencePeriod"] == 0
+        assert m["startDateOfReferencePeriod"] == 19910101
+        assert m["sampleSizeOfReferencePeriod"] == 30
+        raw_api = eccodes.codes_get_api_version()
+        c_ver = (
+            (raw_api // 10000, (raw_api // 100) % 100, raw_api % 100)
+            if isinstance(raw_api, int)
+            else tuple(int(p) for p in str(raw_api).strip().split(".")[:3])
+        )
+        if c_ver >= (2, 51, 0):
+            assert m["shortName"] == ec_sn == "ta"
+            assert m["name"] == ec_name
+            assert m["paramId"] == ec_pid
+        else:
+            assert m["shortName"] == "ta"
+            assert ec_sn in ("ta", "t_a")
+
+    # 4. Generalised tile PDTs 4.113..4.116
+    for pdt in (113, 114, 115, 116):
+        gid = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+        try:
+            eccodes.codes_set(gid, "productDefinitionTemplateNumber", pdt)
+            eccodes.codes_set(gid, "tileClassification", 1)
+            eccodes.codes_set(gid, "typeOfTile", 10)
+            eccodes.codes_set(gid, "numberOfUsedTileAttributesForTileAttributeCombination", 2)
+            eccodes.codes_set_array(gid, "attributeOfTile", [2, 4])
+            eccodes.codes_set(gid, "uuidOfDataGroup", "0123456789abcdef0123456789abcdef")
+            raw = bytes(eccodes.codes_get_message(gid))
+            ec_combo = eccodes.codes_get_string(gid, "combinationOfAttributesOfTile")
+            ec_uuid = eccodes.codes_get_string(gid, "uuidOfDataGroup")
+        finally:
+            eccodes.codes_release(gid)
+
+        m = gribx.GribIndex.from_bytes(raw).meta_one(0)
+        assert m["attributeOfTile"] == [2, 4]
+        assert m["combinationOfAttributesOfTile"] == ec_combo == "snow_ice"
+        assert m["uuidOfDataGroup"] == ec_uuid == "0123456789abcdef0123456789abcdef"
+
+    tile_msgs = []
+    for attrs in ([2, 4], [2, 3]):
+        gid = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+        try:
+            eccodes.codes_set(gid, "productDefinitionTemplateNumber", 113)
+            eccodes.codes_set(gid, "tileClassification", 1)
+            eccodes.codes_set(gid, "typeOfTile", 10)
+            eccodes.codes_set(gid, "numberOfUsedTileAttributesForTileAttributeCombination", 2)
+            eccodes.codes_set_array(gid, "attributeOfTile", attrs)
+            tile_msgs.append(bytes(eccodes.codes_get_message(gid)))
+        finally:
+            eccodes.codes_release(gid)
+
+    tile_idx = gribx.GribIndex.from_bytes(b"".join(tile_msgs))
+    assert tile_idx.build_field_index(["attributeOfTile"]) == [
+        (((2, 4),), [0]),
+        (((2, 3),), [1]),
+    ]
+    assert tile_idx.build_field_index(["attributeOfTile"], {"attributeOfTile": 2}) == [
+        (((2, 4),), [0]),
+        (((2, 3),), [1]),
+    ]
+    assert tile_idx.build_field_index(["attributeOfTile"], {"attributeOfTile": 4}) == [
+        (((2, 4),), [0]),
+    ]
+    assert tile_idx.build_field_index(["attributeOfTile"], {"attributeOfTile": 3}) == [
+        (((2, 3),), [1]),
+    ]
+    assert tile_idx.build_field_index(["attributeOfTile"], {"attributeOfTile": 9}) == []
+
+    # 5. Rotated GRIB1 PV with pv_loc == 255 and mixed-edition PV cache isolation
+    g1 = eccodes.codes_grib_new_from_samples("rotated_gg_ml_grib1")
+    try:
+        eccodes.codes_set(g1, "PVPresent", 1)
+        eccodes.codes_set_array(g1, "pv", [1.0, 9.0, 0.5, 0.25])
+        raw_g1 = bytearray(eccodes.codes_get_message(g1))
+        ec_pv_g1 = np.asarray(eccodes.codes_get_double_array(g1, "pv"))
+    finally:
+        eccodes.codes_release(g1)
+    # Force pv_loc = 255 (byte 4 of GRIB1 Section 2, immediately after Sec1)
+    sec1_len = int.from_bytes(raw_g1[8:11], "big")
+    raw_g1[8 + sec1_len + 4] = 255
+
+    g2 = eccodes.codes_grib_new_from_samples("regular_gg_ml_grib2")
+    try:
+        eccodes.codes_set(g2, "PVPresent", 1)
+        eccodes.codes_set_array(g2, "pv", [1.0, 9.0, 0.5, 0.25])
+        raw_g2 = bytes(eccodes.codes_get_message(g2))
+        ec_pv_g2 = np.asarray(eccodes.codes_get_double_array(g2, "pv"))
+    finally:
+        eccodes.codes_release(g2)
+
+    metas = gribx.GribIndex.from_bytes(bytes(raw_g1) + raw_g2, read_pv=True).metadata()
+    assert len(metas) == 2
+    np.testing.assert_allclose(metas[0]["pv"], ec_pv_g1)
+    np.testing.assert_allclose(metas[1]["pv"], ec_pv_g2)
+
+    for grid_type, drt in (("mercator", 1), ("lambert", 3), ("lambert", 13)):
+        gid = eccodes.codes_grib_new_from_samples("GRIB1")
+        try:
+            eccodes.codes_set(gid, "gridType", grid_type)
+            if drt == 13:
+                eccodes.codes_set(gid, "dataRepresentationType", 13)
+            eccodes.codes_set(gid, "PVPresent", 1)
+            eccodes.codes_set_array(gid, "pv", [1.0, 9.0, 0.5, 0.25])
+            raw_proj = bytearray(eccodes.codes_get_message(gid))
+        finally:
+            eccodes.codes_release(gid)
+
+        sec1_len = int.from_bytes(raw_proj[8:11], "big")
+        raw_proj[8 + sec1_len + 4] = 255  # force pv_loc == 255
+
+        gid_chk = eccodes.codes_new_from_message(bytes(raw_proj))
+        try:
+            ec_pv_proj = eccodes.codes_get_double_array(gid_chk, "pv")
+        finally:
+            eccodes.codes_release(gid_chk)
+
+        gx_proj = gribx.GribIndex.from_bytes(bytes(raw_proj), read_pv=True).meta_one(0)
+        np.testing.assert_allclose(gx_proj["pv"], ec_pv_proj)
+
+
 def test_pdt_51_and_92_to_98_localtime_statistical_and_template_parity(tmp_path: Path) -> None:
     """PDT 4.51 and 4.92-4.98 match ecCodes metadata, filter pushdown, and Section 4 patching."""
     eccodes = pytest.importorskip("eccodes")

@@ -10,20 +10,22 @@
 use gribx_registry::dispatch::{is_statistical_pdt, Grib2Fields, Grib2TimeRangeSpec};
 use gribx_registry::time::{add_seconds_to_datetime, grib2_unit_to_seconds};
 
-use crate::bitstream::{codes_pow10, signed1_opt, signed4, signed4_opt, u16_be, u32_be, u32_opt};
+use crate::bitstream::{
+    codes_pow10, signed1, signed1_opt, signed4, signed4_opt, u16_be, u32_be, u32_opt,
+};
 use crate::encode::packing::{encode_signed1, encode_signed4};
 use crate::encode::sections::{
     encode_surface_level, EnsembleSpec, Grib2EncodeSpec, StatisticalSpec,
 };
 use crate::error::EncodeError;
 
-/// One spectral band entry inside GRIB2 PDT `4.32`, `4.33`, or `4.34`.
+/// One spectral band entry inside GRIB2 PDT `4.31`..=`4.35`, `4.40033`, or `4.40034`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpectralBandInfo {
     pub satellite_series: u16,
     pub satellite_number: u16,
     pub instrument_type: u16,
-    pub scale_factor_of_central_wave_number: Option<i8>,
+    pub scale_factor_of_central_wave_number: Option<u8>,
     pub scaled_value_of_central_wave_number: Option<u32>,
     /// Central wave number in `m^-1` (`scaled_value * 10^(-scale_factor)`).
     pub central_wavenumber_per_m: Option<f64>,
@@ -33,7 +35,7 @@ pub struct SpectralBandInfo {
     pub central_wavelength_um: Option<f64>,
 }
 
-/// Parsed metadata for GRIB2 PDT `4.32`, `4.33`, and `4.34` (Simulated Satellite Products).
+/// Parsed metadata for GRIB2 PDT `4.31`..=`4.35`, `4.40033`, and `4.40034` (Satellite Products).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SatellitePdtInfo {
     pub pdt: u16,
@@ -44,13 +46,15 @@ pub struct SatellitePdtInfo {
     pub generating_process_identifier: u8,
     pub indicator_of_unit_of_time_range: u8,
     pub forecast_time: i32,
+    /// Present on PDT `4.35` (`codetable 4.16`).
+    pub quality_value_associated_with_parameter: Option<u8>,
     pub nb: u8,
     pub bands: Vec<SpectralBandInfo>,
     /// First band convenience fields (`None` if `nb == 0`).
     pub satellite_series: Option<u16>,
     pub satellite_number: Option<u16>,
     pub instrument_type: Option<u16>,
-    pub scale_factor_of_central_wave_number: Option<i8>,
+    pub scale_factor_of_central_wave_number: Option<u8>,
     pub scaled_value_of_central_wave_number: Option<u32>,
     pub central_wavenumber_per_m: Option<f64>,
     pub central_wavelength_metres: Option<f64>,
@@ -110,12 +114,10 @@ pub fn parse_grib2_satellite_pdt(pdt: i64, body: &[u8]) -> Option<SatellitePdtIn
         let satellite_series = u16_be(&b[0..2]);
         let satellite_number = u16_be(&b[2..4]);
         let instrument_type = u16_be(&b[4..6]);
-        let scale_factor = signed1_opt(b[6]).map(|v| v as i8);
+        let scale_factor = u8_opt(b[6]);
         let scaled_value = u32_opt(&b[7..11]).map(|v| v as u32);
-        let central_wavenumber_per_m = match (scale_factor, scaled_value) {
-            (Some(sf), Some(sv)) => Some((sv as f64) * codes_pow10(-(sf as i64))),
-            _ => None,
-        };
+        let central_wavenumber_per_m =
+            decode_scaled_u32_opt(scale_factor.map(i64::from), scaled_value.map(i64::from));
         let (central_wavelength_metres, central_wavelength_um) = match central_wavenumber_per_m {
             Some(wn) if wn > 0.0 => (Some(1.0 / wn), Some(1_000_000.0 / wn)),
             _ => (None, None),
@@ -143,6 +145,7 @@ pub fn parse_grib2_satellite_pdt(pdt: i64, body: &[u8]) -> Option<SatellitePdtIn
             (None, None, None)
         };
 
+    let quality_value_associated_with_parameter = if pdt == 35 { Some(body[4]) } else { None };
     let (bg_proc, gen_proc_id, unit_tr, forecast_time) = if has_ft {
         (body[3], body[4], body[8], signed4(&body[9..13]) as i32)
     } else {
@@ -159,6 +162,7 @@ pub fn parse_grib2_satellite_pdt(pdt: i64, body: &[u8]) -> Option<SatellitePdtIn
         generating_process_identifier: gen_proc_id,
         indicator_of_unit_of_time_range: unit_tr,
         forecast_time,
+        quality_value_associated_with_parameter,
         nb,
         satellite_series: first.map(|b| b.satellite_series),
         satellite_number: first.map(|b| b.satellite_number),
@@ -787,6 +791,7 @@ pub enum ClusterDomain {
 pub struct ClusterPdtInfo {
     pub pdt: u16,
     pub derived_forecast: u8,
+    pub number_of_forecasts_in_ensemble: u8,
     pub cluster_identifier: u8,
     pub cluster_high_resolution: u8,
     pub cluster_low_resolution: u8,
@@ -794,17 +799,31 @@ pub struct ClusterPdtInfo {
     pub clustering_method: u8,
     pub domain: ClusterDomain,
     pub number_of_forecasts_in_cluster: u8,
+    pub scale_factor_of_standard_deviation: Option<u8>,
+    pub scaled_value_of_standard_deviation: Option<u32>,
+    pub scale_factor_of_distance_from_ensemble_mean: Option<u8>,
+    pub scaled_value_of_distance_from_ensemble_mean: Option<u32>,
     pub ensemble_forecast_numbers: Vec<u8>,
 }
 
 /// Parsed metadata for 2D wave spectra PDTs (`4.99`..=`4.102`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WaveSpectraPdtInfo {
     pub pdt: u16,
     pub direction_number: u16,
     pub number_of_directions: u16,
     pub frequency_number: u16,
     pub number_of_frequencies: u16,
+    pub scale_factor_of_directions: Option<i8>,
+    pub scaled_directions: Vec<u32>,
+    pub directions: Vec<f64>,
+    pub scale_factor_of_frequencies: Option<i8>,
+    pub scaled_frequencies: Vec<u32>,
+    pub frequencies: Vec<f64>,
+    pub type_of_direction_sequence: Option<u8>,
+    pub direction_sequence_params: Vec<(i8, i32)>,
+    pub type_of_frequency_sequence: Option<u8>,
+    pub frequency_sequence_params: Vec<(i8, i32)>,
 }
 
 /// Parsed metadata for wave period-range PDTs (`4.103`, `4.104`).
@@ -816,12 +835,57 @@ pub struct WavePeriodRangePdtInfo {
     pub upper_wave_period_limit: Option<f64>,
 }
 
+/// Parsed metadata for generalised tile PDTs (`4.113`..=`4.116`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneralisedTilePdtInfo {
+    pub pdt: u16,
+    pub tile_classification: u8,
+    pub type_of_tile: u16,
+    pub number_of_used_spatial_tiles: u8,
+    pub number_of_used_tile_attribute_combinations_for_type_of_tile: u8,
+    pub number_of_used_tile_attributes: u8,
+    pub attributes_of_tile: Vec<u8>,
+    pub total_number_of_tile_attribute_combinations: u8,
+    pub tile_index: u8,
+    pub combination_of_attributes_of_tile: String,
+    pub uuid_of_data_group: String,
+}
+
+/// One reference-period time-range entry in `template.4.referenceperiod.def`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferencePeriodTimeRangeSpec {
+    pub type_of_statistical_processing: u8,
+    pub indicator_of_unit_for_time_range: u8,
+    pub length_of_time_range: u32,
+}
+
+/// Parsed metadata for reference-period / climate-anomaly PDTs (`4.105`..=`4.107`, `4.112`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferencePeriodPdtInfo {
+    pub pdt: u16,
+    pub type_of_reference_dataset: u8,
+    pub type_of_relation_to_reference_dataset: u8,
+    pub number_of_additional_parameters: u8,
+    pub additional_parameters: Vec<(i8, i32)>,
+    pub year_of_start: Option<u16>,
+    pub month_of_start: Option<u8>,
+    pub day_of_start: Option<u8>,
+    pub hour_of_start: Option<u8>,
+    pub minute_of_start: Option<u8>,
+    pub second_of_start: Option<u8>,
+    pub start_date: Option<i64>,
+    pub sample_size_of_reference_period: u32,
+    pub number_of_reference_period_time_ranges: u8,
+    pub time_ranges: Vec<ReferencePeriodTimeRangeSpec>,
+}
+
 /// Structured metadata for specialized GRIB2 Section 4 Product Definition Templates.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SpecializedPdtInfo {
     Categorical(CategoricalPdtInfo),
     Partitioned(PartitionedPdtInfo),
     Tile(TilePdtInfo),
+    GeneralisedTile(GeneralisedTilePdtInfo),
     ChemicalDistribution(ChemicalDistributionPdtInfo),
     Reforecast(ReforecastPdtInfo),
     PostProcessed(PostProcessedPdtInfo),
@@ -832,6 +896,7 @@ pub enum SpecializedPdtInfo {
     Cluster(ClusterPdtInfo),
     WaveSpectra(WaveSpectraPdtInfo),
     WavePeriodRange(WavePeriodRangePdtInfo),
+    ReferencePeriod(ReferencePeriodPdtInfo),
 }
 
 /// Zero-allocation Tier-1 extract of Section 4 PDT fields needed by [`FilterPredicate`].
@@ -929,6 +994,7 @@ pub(crate) struct Grib2PdtLayout {
     pub surf_pos: Option<usize>,
     pub number_pos: Option<usize>,
     pub total_number_pos: Option<usize>,
+    pub ensemble_total_pos: Option<usize>,
     pub stat_pos: Option<usize>,
 }
 
@@ -1023,6 +1089,7 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
             surf_pos: None,
             number_pos,
             total_number_pos,
+            ensemble_total_pos: total_number_pos,
             stat_pos,
         });
     }
@@ -1053,6 +1120,7 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
             surf_pos: None,
             number_pos,
             total_number_pos,
+            ensemble_total_pos: total_number_pos,
             stat_pos: None,
         });
     }
@@ -1067,12 +1135,14 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
 
     let mut number_pos = None;
     let mut total_number_pos = None;
+    let mut ensemble_total_pos = None;
     let mut stat_pos = None;
 
     if has_eps_3_after_horiz(pdt) {
         if pos + 3 <= sec4_len {
             number_pos = Some(pos + 1);
             total_number_pos = Some(pos + 2);
+            ensemble_total_pos = Some(pos + 2);
             pos += 3;
         }
         if matches!(pdt, 60 | 61) {
@@ -1085,10 +1155,12 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
         if pos + 2 <= sec4_len {
             number_pos = Some(pos);
             total_number_pos = Some(pos + 1);
+            ensemble_total_pos = Some(pos + 1);
         }
     } else if matches!(pdt, 2 | 12) {
         if pos + 2 <= sec4_len {
             total_number_pos = Some(pos + 1);
+            ensemble_total_pos = Some(pos + 1);
             pos += 2;
         }
         if pdt == 12 && pos + 12 <= sec4_len {
@@ -1096,6 +1168,9 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
         }
     } else if matches!(pdt, 3 | 13) {
         if pos + 34 <= sec4_len {
+            ensemble_total_pos = Some(pos + 1);
+            number_pos = Some(pos + 2);
+            total_number_pos = Some(pos + 5);
             pos += 34;
             if pdt == 13 && pos + 12 <= sec4_len {
                 stat_pos = Some(pos);
@@ -1103,6 +1178,9 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
         }
     } else if matches!(pdt, 4 | 14) {
         if pos + 30 <= sec4_len {
+            ensemble_total_pos = Some(pos + 1);
+            number_pos = Some(pos + 2);
+            total_number_pos = Some(pos + 5);
             pos += 30;
             if pdt == 14 && pos + 12 <= sec4_len {
                 stat_pos = Some(pos);
@@ -1145,8 +1223,10 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
             if pdt == 106 && stat_end + 3 <= sec4_len {
                 number_pos = Some(stat_end + 1);
                 total_number_pos = Some(stat_end + 2);
+                ensemble_total_pos = Some(stat_end + 2);
             } else if pdt == 107 && stat_end + 2 <= sec4_len {
                 total_number_pos = Some(stat_end + 1);
+                ensemble_total_pos = Some(stat_end + 1);
             }
         }
     } else if matches!(pdt, 115 | 116 | 208 | 209 | 211) {
@@ -1170,6 +1250,7 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
         surf_pos,
         number_pos,
         total_number_pos,
+        ensemble_total_pos,
         stat_pos,
     })
 }
@@ -1596,6 +1677,279 @@ fn parse_reforecast_block(slice: &[u8], pdt_u16: u16, f: &mut Grib2Fields) -> Re
     }
 }
 
+#[inline]
+fn u8_opt(b: u8) -> Option<u8> {
+    (b != 0xff).then_some(b)
+}
+
+#[inline]
+pub(crate) fn scale_u32_axis(sf: i8, scaled: &[u32]) -> Vec<f64> {
+    let factor = codes_pow10(-(sf as i64));
+    scaled.iter().map(|&sv| (sv as f64) * factor).collect()
+}
+
+fn parse_scaled_u32_axis(bytes: &[u8], count: usize) -> Option<(i8, Vec<u32>, Vec<f64>, usize)> {
+    let need = 1usize.checked_add(count.checked_mul(4)?)?;
+    if bytes.len() < need {
+        return None;
+    }
+    let sf = signed1(bytes[0]);
+    let mut scaled = Vec::with_capacity(count);
+    let mut off = 1usize;
+    for _ in 0..count {
+        scaled.push(u32_be(&bytes[off..off + 4]));
+        off += 4;
+    }
+    let phys = scale_u32_axis(sf, &scaled);
+    Some((sf, scaled, phys, off))
+}
+
+fn parse_scaled_i32_pairs(bytes: &[u8], count: usize) -> Option<(Vec<(i8, i32)>, usize)> {
+    let need = count.checked_mul(5)?;
+    if bytes.len() < need {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut off = 0usize;
+    for _ in 0..count {
+        out.push((
+            signed1(bytes[off]),
+            signed4(&bytes[off + 1..off + 5]) as i32,
+        ));
+        off += 5;
+    }
+    Some((out, off))
+}
+
+fn parse_cluster_pdt(
+    pdt: i64,
+    b: &[u8],
+    pos: &mut usize,
+    f: &mut Grib2Fields,
+) -> Option<(i64, i64, ClusterPdtInfo)> {
+    let is_rect = matches!(pdt, 3 | 13);
+    let hdr_len = if is_rect { 34usize } else { 30usize };
+    if *pos + hdr_len > b.len() {
+        return None;
+    }
+    let p = *pos;
+    let df = b[p];
+    let n_ens = b[p + 1];
+    let cid = b[p + 2];
+    let nh = b[p + 3];
+    let nl = b[p + 4];
+    let tot_c = b[p + 5];
+    let method = b[p + 6];
+    let (domain, tail_off) = if is_rect {
+        (
+            ClusterDomain::Rectangular {
+                northern_latitude: u32_be(&b[p + 7..p + 11]),
+                southern_latitude: u32_be(&b[p + 11..p + 15]),
+                eastern_longitude: u32_be(&b[p + 15..p + 19]),
+                western_longitude: u32_be(&b[p + 19..p + 23]),
+            },
+            p + 23,
+        )
+    } else {
+        (
+            ClusterDomain::Circular {
+                central_latitude: u32_be(&b[p + 7..p + 11]),
+                central_longitude: u32_be(&b[p + 11..p + 15]),
+                radius: u32_be(&b[p + 15..p + 19]),
+            },
+            p + 19,
+        )
+    };
+    let tail = &b[tail_off..tail_off + 11];
+    let nc = tail[0];
+    // `template.4.rectangular_cluster.def` marks dispersion fields `can_be_missing`,
+    // whereas `template.4.circular_cluster.def` leaves them non-missing `unsigned`.
+    let (sf_sd, sv_sd, sf_dist, sv_dist) = if is_rect {
+        (
+            u8_opt(tail[1]),
+            u32_opt(&tail[2..6]).map(|v| v as u32),
+            u8_opt(tail[6]),
+            u32_opt(&tail[7..11]).map(|v| v as u32),
+        )
+    } else {
+        (
+            Some(tail[1]),
+            Some(u32_be(&tail[2..6])),
+            Some(tail[6]),
+            Some(u32_be(&tail[7..11])),
+        )
+    };
+    *pos += hdr_len;
+    f.derived_forecast = Some(df as i64);
+    f.extra_ints
+        .push(("numberOfForecastsInEnsemble".into(), n_ens as i64));
+    if matches!(pdt, 13 | 14) {
+        *pos = parse_stat_block(b, *pos, f);
+    }
+    let members = b.get(*pos..*pos + (nc as usize)).unwrap_or(&[]).to_vec();
+    Some((
+        cid as i64,
+        tot_c as i64,
+        ClusterPdtInfo {
+            pdt: pdt as u16,
+            derived_forecast: df,
+            number_of_forecasts_in_ensemble: n_ens,
+            cluster_identifier: cid,
+            cluster_high_resolution: nh,
+            cluster_low_resolution: nl,
+            total_number_of_clusters: tot_c,
+            clustering_method: method,
+            domain,
+            number_of_forecasts_in_cluster: nc,
+            scale_factor_of_standard_deviation: sf_sd,
+            scaled_value_of_standard_deviation: sv_sd,
+            scale_factor_of_distance_from_ensemble_mean: sf_dist,
+            scaled_value_of_distance_from_ensemble_mean: sv_dist,
+            ensemble_forecast_numbers: members,
+        },
+    ))
+}
+
+fn parse_reference_period_block(
+    b: &[u8],
+    mut pos: usize,
+    pdt_u16: u16,
+    f: &mut Grib2Fields,
+) -> Option<SpecializedPdtInfo> {
+    if pos + 3 > b.len() {
+        return None;
+    }
+    let type_of_ref_dataset = b[pos];
+    let type_of_rel = b[pos + 1];
+    let nadd = b[pos + 2];
+    pos += 3;
+    let (additional_parameters, add_used) = parse_scaled_i32_pairs(&b[pos..], nadd as usize)?;
+    pos += add_used;
+    if pos + 12 > b.len() {
+        return None;
+    }
+    let raw_y = u16_be(&b[pos..pos + 2]);
+    let year_of_start = (raw_y != 0xffff).then_some(raw_y);
+    let month_of_start = u8_opt(b[pos + 2]);
+    let day_of_start = u8_opt(b[pos + 3]);
+    let hour_of_start = u8_opt(b[pos + 4]);
+    let minute_of_start = u8_opt(b[pos + 5]);
+    let second_of_start = u8_opt(b[pos + 6]);
+    let start_date = match (year_of_start, month_of_start, day_of_start) {
+        (Some(y), Some(m), Some(d)) => Some((y as i64) * 10_000 + (m as i64) * 100 + (d as i64)),
+        _ => None,
+    };
+    let sample_size = u32_be(&b[pos + 7..pos + 11]);
+    let nref = b[pos + 11];
+    pos += 12;
+    let mut time_ranges = Vec::with_capacity(nref as usize);
+    for _ in 0..(nref as usize) {
+        if pos + 6 > b.len() {
+            break;
+        }
+        time_ranges.push(ReferencePeriodTimeRangeSpec {
+            type_of_statistical_processing: b[pos],
+            indicator_of_unit_for_time_range: b[pos + 1],
+            length_of_time_range: u32_be(&b[pos + 2..pos + 6]),
+        });
+        pos += 6;
+    }
+    f.extra_ints
+        .push(("typeOfReferenceDataset".into(), type_of_ref_dataset as i64));
+    f.extra_ints.push((
+        "typeOfRelationToReferenceDataset".into(),
+        type_of_rel as i64,
+    ));
+    f.extra_ints.push((
+        "numberOfAdditionalParametersForReferencePeriod".into(),
+        nadd as i64,
+    ));
+    Some(SpecializedPdtInfo::ReferencePeriod(
+        ReferencePeriodPdtInfo {
+            pdt: pdt_u16,
+            type_of_reference_dataset: type_of_ref_dataset,
+            type_of_relation_to_reference_dataset: type_of_rel,
+            number_of_additional_parameters: nadd,
+            additional_parameters,
+            year_of_start,
+            month_of_start,
+            day_of_start,
+            hour_of_start,
+            minute_of_start,
+            second_of_start,
+            start_date,
+            sample_size_of_reference_period: sample_size,
+            number_of_reference_period_time_ranges: nref,
+            time_ranges,
+        },
+    ))
+}
+
+fn parse_spectra_tail(pdt: i64, tail: &[u8], info: &mut WaveSpectraPdtInfo) {
+    if matches!(pdt, 99 | 100) {
+        let Some((sf_dir, scaled_directions, directions, dir_used)) =
+            parse_scaled_u32_axis(tail, info.number_of_directions as usize)
+        else {
+            return;
+        };
+        let Some((sf_freq, scaled_frequencies, frequencies, _)) =
+            parse_scaled_u32_axis(&tail[dir_used..], info.number_of_frequencies as usize)
+        else {
+            return;
+        };
+        info.scale_factor_of_directions = Some(sf_dir);
+        info.scaled_directions = scaled_directions;
+        info.directions = directions;
+        info.scale_factor_of_frequencies = Some(sf_freq);
+        info.scaled_frequencies = scaled_frequencies;
+        info.frequencies = frequencies;
+    } else if matches!(pdt, 101 | 102) {
+        if tail.len() < 2 {
+            return;
+        }
+        let type_dir = tail[0];
+        let ndsp = tail[1] as usize;
+        let Some((dir_params, dir_used)) = parse_scaled_i32_pairs(&tail[2..], ndsp) else {
+            return;
+        };
+        let p = 2 + dir_used;
+        if p + 2 > tail.len() {
+            return;
+        }
+        let type_freq = tail[p];
+        let nfsp = tail[p + 1] as usize;
+        let Some((freq_params, _)) = parse_scaled_i32_pairs(&tail[p + 2..], nfsp) else {
+            return;
+        };
+        info.type_of_direction_sequence = Some(type_dir);
+        info.direction_sequence_params = dir_params;
+        info.type_of_frequency_sequence = Some(type_freq);
+        info.frequency_sequence_params = freq_params;
+    }
+}
+
+fn combination_of_attributes_of_tile(attrs: &[u8]) -> String {
+    match attrs {
+        [0] => "undef".to_string(),
+        [1] => "unmod".to_string(),
+        [7] => "agg".to_string(),
+        [] => "unknown".to_string(),
+        _ => {
+            const NAMES: [&str; 5] = ["snow", "flood", "ice", "itcw", "itcs"];
+            let mut prev = 0u8;
+            let mut parts = Vec::with_capacity(attrs.len());
+            for &a in attrs {
+                if !(2..=6).contains(&a) || a <= prev {
+                    return "unknown".to_string();
+                }
+                prev = a;
+                parts.push(NAMES[(a - 2) as usize]);
+            }
+            parts.join("_")
+        }
+    }
+}
+
 /// Output of full Section 4 PDT parsing used by `header.rs`.
 pub(crate) struct ParsedPdtData {
     pub number: Option<i64>,
@@ -1625,6 +1979,8 @@ pub(crate) fn parse_grib2_pdt_full(
         number_of_frequencies: None,
         specialized: None,
     };
+    let body_end = b.len().saturating_sub(nv.saturating_mul(4));
+    let b = &b[..body_end];
     if b.len() < 2 {
         return out;
     }
@@ -1641,6 +1997,10 @@ pub(crate) fn parse_grib2_pdt_full(
             f.generating_process_identifier = i64::from(sat.generating_process_identifier);
             f.indicator_of_unit_of_time_range = i64::from(sat.indicator_of_unit_of_time_range);
             f.forecast_time = i64::from(sat.forecast_time);
+            if let Some(qv) = sat.quality_value_associated_with_parameter {
+                f.extra_ints
+                    .push(("qualityValueAssociatedWithParameter".into(), i64::from(qv)));
+            }
             f.extra_ints.push(("NB".into(), i64::from(sat.nb)));
             if let Some(band0) = sat.bands.first() {
                 f.extra_ints
@@ -1931,6 +2291,16 @@ pub(crate) fn parse_grib2_pdt_full(
                 number_of_directions: nd,
                 frequency_number: fn_,
                 number_of_frequencies: nf,
+                scale_factor_of_directions: None,
+                scaled_directions: Vec::new(),
+                directions: Vec::new(),
+                scale_factor_of_frequencies: None,
+                scaled_frequencies: Vec::new(),
+                frequencies: Vec::new(),
+                type_of_direction_sequence: None,
+                direction_sequence_params: Vec::new(),
+                type_of_frequency_sequence: None,
+                frequency_sequence_params: Vec::new(),
             }));
         }
         103 | 104 => {
@@ -1991,21 +2361,45 @@ pub(crate) fn parse_grib2_pdt_full(
             }
             let tile_class = b[pos];
             let type_of_tile = u16_be(&b[pos + 1..pos + 3]);
+            let num_spatial_tiles = b[pos + 3];
+            let num_attr_combos = b[pos + 4];
             let na = b[pos + 5] as usize;
             let need = 24 + na;
             if pos + need > b.len() {
                 return out;
             }
-            let attr_of_tile = if na > 0 { b[pos + 6] } else { 0 };
+            let attributes_of_tile = b[pos + 6..pos + 6 + na].to_vec();
+            let total_combos = b[pos + 6 + na];
             let tile_idx = b[pos + 7 + na];
+            let mut uuid_bytes = [0u8; 16];
+            uuid_bytes.copy_from_slice(&b[pos + 8 + na..pos + 24 + na]);
+            let uuid_of_data_group = crate::header::hex_lower_16(&uuid_bytes);
+            let combination = combination_of_attributes_of_tile(&attributes_of_tile);
             f.extra_ints
                 .push(("tileClassification".into(), tile_class as i64));
             f.extra_ints
                 .push(("typeOfTile".into(), type_of_tile as i64));
             f.extra_ints.push(("tileIndex".into(), tile_idx as i64));
-            f.extra_ints
-                .push(("attributeOfTile".into(), attr_of_tile as i64));
+            if let Some(&first_attr) = attributes_of_tile.first() {
+                f.extra_ints
+                    .push(("attributeOfTile".into(), first_attr as i64));
+            }
             pos += need;
+            out.specialized = Some(SpecializedPdtInfo::GeneralisedTile(
+                GeneralisedTilePdtInfo {
+                    pdt: pdt_u16,
+                    tile_classification: tile_class,
+                    type_of_tile,
+                    number_of_used_spatial_tiles: num_spatial_tiles,
+                    number_of_used_tile_attribute_combinations_for_type_of_tile: num_attr_combos,
+                    number_of_used_tile_attributes: na as u8,
+                    attributes_of_tile,
+                    total_number_of_tile_attribute_combinations: total_combos,
+                    tile_index: tile_idx,
+                    combination_of_attributes_of_tile: combination,
+                    uuid_of_data_group,
+                },
+            ));
         }
         _ => {}
     }
@@ -2035,9 +2429,16 @@ pub(crate) fn parse_grib2_pdt_full(
         return out;
     }
     if matches!(pdt, 99..=102) {
-        if matches!(pdt, 100 | 102) && pos + 3 <= b.len() {
+        if matches!(pdt, 100 | 102) {
+            if pos + 3 > b.len() {
+                return out;
+            }
             out.number = Some(b[pos + 1] as i64);
             out.total_number = Some(b[pos + 2] as i64);
+            pos += 3;
+        }
+        if let Some(SpecializedPdtInfo::WaveSpectra(ref mut info)) = out.specialized {
+            parse_spectra_tail(pdt, &b[pos..], info);
         }
         return out;
     }
@@ -2088,83 +2489,11 @@ pub(crate) fn parse_grib2_pdt_full(
                     pos += 2;
                 }
             }
-            3 | 13 => {
-                if pos + 34 <= b.len() {
-                    let df = b[pos];
-                    let cid = b[pos + 2];
-                    let nh = b[pos + 3];
-                    let nl = b[pos + 4];
-                    let tot_c = b[pos + 5];
-                    let method = b[pos + 6];
-                    let n_lat = u32_be(&b[pos + 7..pos + 11]);
-                    let s_lat = u32_be(&b[pos + 11..pos + 15]);
-                    let e_lon = u32_be(&b[pos + 15..pos + 19]);
-                    let w_lon = u32_be(&b[pos + 19..pos + 23]);
-                    let nc = b[pos + 23];
-                    f.derived_forecast = Some(df as i64);
-                    out.number = Some(cid as i64);
-                    out.total_number = Some(tot_c as i64);
-                    pos += 34;
-                    if pdt == 13 {
-                        pos = parse_stat_block(b, pos, f);
-                    }
-                    let members = b.get(pos..pos + (nc as usize)).unwrap_or(&[]).to_vec();
-                    out.specialized = Some(SpecializedPdtInfo::Cluster(ClusterPdtInfo {
-                        pdt: pdt_u16,
-                        derived_forecast: df,
-                        cluster_identifier: cid,
-                        cluster_high_resolution: nh,
-                        cluster_low_resolution: nl,
-                        total_number_of_clusters: tot_c,
-                        clustering_method: method,
-                        domain: ClusterDomain::Rectangular {
-                            northern_latitude: n_lat,
-                            southern_latitude: s_lat,
-                            eastern_longitude: e_lon,
-                            western_longitude: w_lon,
-                        },
-                        number_of_forecasts_in_cluster: nc,
-                        ensemble_forecast_numbers: members,
-                    }));
-                    return out;
-                }
-            }
-            4 | 14 => {
-                if pos + 30 <= b.len() {
-                    let df = b[pos];
-                    let cid = b[pos + 2];
-                    let nh = b[pos + 3];
-                    let nl = b[pos + 4];
-                    let tot_c = b[pos + 5];
-                    let method = b[pos + 6];
-                    let c_lat = u32_be(&b[pos + 7..pos + 11]);
-                    let c_lon = u32_be(&b[pos + 11..pos + 15]);
-                    let rad = u32_be(&b[pos + 15..pos + 19]);
-                    let nc = b[pos + 19];
-                    f.derived_forecast = Some(df as i64);
-                    out.number = Some(cid as i64);
-                    out.total_number = Some(tot_c as i64);
-                    pos += 30;
-                    if pdt == 14 {
-                        pos = parse_stat_block(b, pos, f);
-                    }
-                    let members = b.get(pos..pos + (nc as usize)).unwrap_or(&[]).to_vec();
-                    out.specialized = Some(SpecializedPdtInfo::Cluster(ClusterPdtInfo {
-                        pdt: pdt_u16,
-                        derived_forecast: df,
-                        cluster_identifier: cid,
-                        cluster_high_resolution: nh,
-                        cluster_low_resolution: nl,
-                        total_number_of_clusters: tot_c,
-                        clustering_method: method,
-                        domain: ClusterDomain::Circular {
-                            central_latitude: c_lat,
-                            central_longitude: c_lon,
-                            radius: rad,
-                        },
-                        number_of_forecasts_in_cluster: nc,
-                        ensemble_forecast_numbers: members,
-                    }));
+            3 | 13 | 4 | 14 => {
+                if let Some((cid, tot_c, cluster)) = parse_cluster_pdt(pdt, b, &mut pos, f) {
+                    out.number = Some(cid);
+                    out.total_number = Some(tot_c);
+                    out.specialized = Some(SpecializedPdtInfo::Cluster(cluster));
                     return out;
                 }
             }
@@ -2255,13 +2584,18 @@ pub(crate) fn parse_grib2_pdt_full(
             }
             105..=107 => {
                 pos = parse_stat_block(b, pos, f);
-                if pdt == 106 && pos + 3 <= b.len() {
-                    out.number = Some(b[pos + 1] as i64);
-                    out.total_number = Some(b[pos + 2] as i64);
+                if pdt == 106 {
+                    if pos + 3 <= b.len() {
+                        out.number = Some(b[pos + 1] as i64);
+                        out.total_number = Some(b[pos + 2] as i64);
+                        pos += 3;
+                    }
                 } else if pdt == 107 && pos + 2 <= b.len() {
                     f.derived_forecast = Some(b[pos] as i64);
                     out.total_number = Some(b[pos + 1] as i64);
+                    pos += 2;
                 }
+                out.specialized = parse_reference_period_block(b, pos, pdt_u16, f);
                 return out;
             }
             112 => {
@@ -2272,6 +2606,8 @@ pub(crate) fn parse_grib2_pdt_full(
                     f.scaled_value_of_lower_limit = signed4_opt(&b[pos + 4..pos + 8]);
                     f.scale_factor_of_upper_limit = signed1_opt(b[pos + 8]);
                     f.scaled_value_of_upper_limit = signed4_opt(&b[pos + 9..pos + 13]);
+                    pos += 13;
+                    out.specialized = parse_reference_period_block(b, pos, pdt_u16, f);
                 }
                 return out;
             }
@@ -3812,5 +4148,187 @@ for pdt, kvs in cases:
                 assert_eq!(f.time_ranges[0].length_of_time_range, 6);
             }
         }
+    }
+
+    #[test]
+    fn cluster_satellite_refperiod_and_tile_pdt_contracts() {
+        // 1. Cluster PDTs 4.3, 4.4, 4.13, 4.14: layout + dispersion + ensemble count
+        for pdt in [3i64, 4, 13, 14] {
+            let is_rect = matches!(pdt, 3 | 13);
+            let is_stat = matches!(pdt, 13 | 14);
+            let cluster_len = if is_rect { 34usize } else { 30usize };
+            let nc = 2usize;
+            let body_len = 2 + 11 + 12 + cluster_len + if is_stat { 24 } else { 0 } + nc;
+            let mut s4 = vec![0u8; 9 + body_len];
+            let s4_len = s4.len() as u32;
+            s4[0..4].copy_from_slice(&s4_len.to_be_bytes());
+            s4[4] = 4;
+            s4[7..9].copy_from_slice(&(pdt as u16).to_be_bytes());
+            let b = &mut s4[9..];
+            b[8] = 1; // hours
+            b[13] = 100; // isobaricInhPa
+            b[15..19].copy_from_slice(&50_000u32.to_be_bytes());
+            let cpos = 25usize;
+            b[cpos] = 2; // derivedForecast
+            b[cpos + 1] = 50; // numberOfForecastsInEnsemble
+            b[cpos + 2] = 3; // clusterIdentifier (number)
+            b[cpos + 3] = 1; // NH
+            b[cpos + 4] = 2; // NL
+            b[cpos + 5] = 5; // totalNumberOfClusters (totalNumber)
+            b[cpos + 6] = 1; // clusteringMethod
+            if is_rect {
+                b[cpos + 23] = nc as u8;
+                b[cpos + 24] = 2;
+                b[cpos + 25..cpos + 29].copy_from_slice(&1234u32.to_be_bytes());
+                b[cpos + 29] = 3;
+                b[cpos + 30..cpos + 34].copy_from_slice(&5678u32.to_be_bytes());
+            } else {
+                b[cpos + 19] = nc as u8;
+                b[cpos + 20] = 2;
+                b[cpos + 21..cpos + 25].copy_from_slice(&1234u32.to_be_bytes());
+                b[cpos + 25] = 3;
+                b[cpos + 26..cpos + 30].copy_from_slice(&5678u32.to_be_bytes());
+            }
+            let stat_off = cpos + cluster_len;
+            if is_stat {
+                b[stat_off + 7] = 1; // numberOfTimeRange = 1
+            }
+            let tail = stat_off + if is_stat { 24 } else { 0 };
+            b[tail] = 11;
+            b[tail + 1] = 22;
+
+            let layout = compute_grib2_pdt_layout(&s4).unwrap();
+            assert_eq!(layout.number_pos, Some(9 + cpos + 2));
+            assert_eq!(layout.total_number_pos, Some(9 + cpos + 5));
+            assert_eq!(layout.ensemble_total_pos, Some(9 + cpos + 1));
+            assert_eq!(layout.stat_pos.is_some(), is_stat);
+
+            let mut f = Grib2Fields::default();
+            f.product_definition_template_number = pdt;
+            let parsed = parse_grib2_pdt_full(pdt, &s4[9..], s4.len(), 0, &mut f);
+            assert_eq!(parsed.number, Some(3));
+            assert_eq!(parsed.total_number, Some(5));
+            let Some(SpecializedPdtInfo::Cluster(ref cl)) = parsed.specialized else {
+                panic!("expected Cluster for PDT 4.{pdt}");
+            };
+            assert_eq!(cl.number_of_forecasts_in_ensemble, 50);
+            assert_eq!(cl.total_number_of_clusters, 5);
+            assert_eq!(cl.scale_factor_of_standard_deviation, Some(2));
+            assert_eq!(cl.scaled_value_of_standard_deviation, Some(1234));
+            assert_eq!(cl.scale_factor_of_distance_from_ensemble_mean, Some(3));
+            assert_eq!(cl.scaled_value_of_distance_from_ensemble_mean, Some(5678));
+            assert_eq!(cl.ensemble_forecast_numbers, vec![11, 22]);
+        }
+
+        // 2. Satellite PDT 4.35: unsigned scaleFactorOfCentralWaveNumber >= 128 + qualityValue
+        let mut sat35 = vec![0u8; 6 + 11];
+        sat35[0] = 3; // parameterCategory
+        sat35[1] = 1; // parameterNumber
+        sat35[2] = 6; // typeOfGeneratingProcess
+        sat35[3] = 42; // observationGeneratingProcessIdentifier
+        sat35[4] = 2; // qualityValueAssociatedWithParameter
+        sat35[5] = 1; // NB = 1
+        sat35[6..8].copy_from_slice(&270u16.to_be_bytes());
+        sat35[8..10].copy_from_slice(&78u16.to_be_bytes());
+        sat35[10..12].copy_from_slice(&207u16.to_be_bytes());
+        sat35[12] = 200; // unsigned[1] >= 128
+        sat35[13..17].copy_from_slice(&92_593u32.to_be_bytes());
+        let sat_info = parse_grib2_satellite_pdt(35, &sat35).unwrap();
+        assert_eq!(sat_info.quality_value_associated_with_parameter, Some(2));
+        assert_eq!(sat_info.scale_factor_of_central_wave_number, Some(200));
+
+        // 3. Reference-period PDTs 4.105..=4.107, 4.112 + registry shortName resolution
+        let reg = Registry::global();
+        for pdt in [105i64, 106, 107, 112] {
+            let extra_mid = match pdt {
+                106 => 3usize,
+                107 => 2usize,
+                112 => 13usize,
+                _ => 0usize,
+            };
+            let mut b = vec![0u8; 2 + 11 + 12 + 24 + extra_mid + 21];
+            b[0] = 0; // temperature
+            b[1] = 0;
+            b[2 + 6] = 1;
+            b[13] = 100; // isobaricInhPa
+            b[15..19].copy_from_slice(&50_000u32.to_be_bytes());
+            let stat = 25usize;
+            b[stat + 7] = 1;
+            b[stat + 12] = 0; // avg
+            b[stat + 13] = 2;
+            b[stat + 14] = 1;
+            b[stat + 15..stat + 19].copy_from_slice(&6u32.to_be_bytes());
+            let rp_off = stat + 24 + extra_mid;
+            b[rp_off] = 1; // typeOfReferenceDataset
+            b[rp_off + 1] = 0; // typeOfRelationToReferenceDataset
+            b[rp_off + 2] = 0; // numberOfAdditionalParametersForReferencePeriod
+            b[rp_off + 3..rp_off + 5].copy_from_slice(&1991u16.to_be_bytes());
+            b[rp_off + 5] = 1;
+            b[rp_off + 6] = 1;
+            b[rp_off + 10..rp_off + 14].copy_from_slice(&30u32.to_be_bytes());
+            b[rp_off + 14] = 1; // nref
+            b[rp_off + 15] = 0;
+            b[rp_off + 16] = 4;
+            b[rp_off + 17..rp_off + 21].copy_from_slice(&30u32.to_be_bytes());
+
+            let mut f = Grib2Fields::default();
+            f.tables_version = 34;
+            f.product_definition_template_number = pdt;
+            let parsed = parse_grib2_pdt_full(pdt, &b, 9 + b.len(), 0, &mut f);
+            let Some(SpecializedPdtInfo::ReferencePeriod(ref rp)) = parsed.specialized else {
+                panic!("expected ReferencePeriod for PDT 4.{pdt}");
+            };
+            assert_eq!(rp.type_of_reference_dataset, 1);
+            assert_eq!(rp.type_of_relation_to_reference_dataset, 0);
+            assert_eq!(rp.start_date, Some(19910101));
+            assert_eq!(rp.sample_size_of_reference_period, 30);
+            let resolved = gribx_registry::resolve_grib2(reg, &f);
+            assert_eq!(resolved.short_name, "ta", "PDT 4.{pdt} shortName mismatch");
+        }
+
+        // 4. Generalised tile PDT 4.113: multi-attribute list, concept name, and lowercase UUID hex
+        let mut b113 = vec![0u8; 2 + (24 + 2) + 11 + 12];
+        b113[2] = 1; // tileClassification
+        b113[3..5].copy_from_slice(&10u16.to_be_bytes()); // typeOfTile
+        b113[5] = 3; // numberOfUsedSpatialTiles
+        b113[6] = 2; // numberOfUsedTileAttributeCombinationsForTypeOfTile
+        b113[7] = 2; // na = 2
+        b113[8] = 2; // snow
+        b113[9] = 4; // ice
+        b113[10] = 4; // totalNumberOfTileAttributeCombinations
+        b113[11] = 1; // tileIndex
+        let uuid_bytes: [u8; 16] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef,
+        ];
+        b113[12..28].copy_from_slice(&uuid_bytes);
+        let ft = 2 + 26;
+        b113[ft + 6] = 1;
+        b113[ft + 11] = 1;
+        let mut f113 = Grib2Fields::default();
+        f113.product_definition_template_number = 113;
+        let p113 = parse_grib2_pdt_full(113, &b113, 9 + b113.len(), 0, &mut f113);
+        let Some(SpecializedPdtInfo::GeneralisedTile(ref gt)) = p113.specialized else {
+            panic!("expected GeneralisedTile for PDT 4.113");
+        };
+        assert_eq!(gt.attributes_of_tile, vec![2, 4]);
+        assert_eq!(gt.combination_of_attributes_of_tile, "snow_ice");
+        assert_eq!(gt.uuid_of_data_group, "0123456789abcdef0123456789abcdef");
+
+        // 5. Truncated PDT 4.100 (nd=0, nf=0, b.len() == pos + 2) must not fall through into parse_spectra_tail.
+        let mut b100_trunc = vec![0u8; 23];
+        b100_trunc[21] = 3;
+        b100_trunc[22] = 7;
+        let mut f100_trunc = Grib2Fields::default();
+        f100_trunc.product_definition_template_number = 100;
+        let p100_trunc =
+            parse_grib2_pdt_full(100, &b100_trunc, 9 + b100_trunc.len(), 0, &mut f100_trunc);
+        assert_eq!(p100_trunc.number, None);
+        assert_eq!(p100_trunc.total_number, None);
+        let Some(SpecializedPdtInfo::WaveSpectra(ref ws_trunc)) = p100_trunc.specialized else {
+            panic!("expected WaveSpectra for truncated PDT 4.100");
+        };
+        assert_eq!(ws_trunc.scale_factor_of_directions, None);
+        assert_eq!(ws_trunc.scale_factor_of_frequencies, None);
     }
 }
