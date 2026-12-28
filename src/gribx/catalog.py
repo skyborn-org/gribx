@@ -1288,9 +1288,12 @@ class GribCatalog:
         self._message_columns: frozenset[str] = frozenset(
             str(r[1]) for r in self._conn.execute("PRAGMA table_info(messages)").fetchall()
         )
+        self._has_all_v2_columns: bool = all(
+            col in self._message_columns for col, _ in _V2_OPTIONAL_COLUMNS
+        )
 
     def _row_select_sql(self) -> str:
-        if all(col in self._message_columns for col, _ in _V2_OPTIONAL_COLUMNS):
+        if self._has_all_v2_columns:
             return _ROW_SELECT_SQL.strip()
         sql = _ROW_SELECT_SQL.strip()
         for col, fallback in _V2_OPTIONAL_COLUMNS:
@@ -1299,7 +1302,7 @@ class GribCatalog:
         return sql
 
     def _adapt_v1_sql_fragment(self, fragment: str) -> str:
-        if not fragment or all(col in self._message_columns for col, _ in _V2_OPTIONAL_COLUMNS):
+        if not fragment or self._has_all_v2_columns:
             return fragment
         out = fragment
         for col, fallback in _V2_OPTIONAL_COLUMNS:
@@ -1634,7 +1637,26 @@ class GribCatalog:
         if filters:
             clauses.append(_compile_where_clause(dict(filters), params, residuals))
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        return where_sql, params, residuals
+        return self._adapt_v1_sql_fragment(where_sql), params, residuals
+
+    def _build_select_sql(
+        self,
+        where_sql: str,
+        order_by: str | Sequence[str | tuple[str, str]] | None,
+        limit: int | None,
+        params: list[Any],
+        *,
+        apply_limit: bool = True,
+    ) -> str:
+        order_sql = self._adapt_v1_sql_fragment(_normalize_order_by(order_by))
+        sql = f"{self._row_select_sql()} {where_sql} {order_sql}".strip()
+        if apply_limit and limit is not None:
+            lim = int(limit)
+            if lim < 0:
+                raise ValueError(f"limit must be non-negative, got {limit}")
+            sql += " LIMIT ?"
+            params.append(lim)
+        return sql
 
     def explain_sql(
         self,
@@ -1647,15 +1669,7 @@ class GribCatalog:
     ) -> tuple[str, list[Any]]:
         """Return the parameterized SQL query and bind values generated for a filter."""
         where_sql, params, _ = self._build_where_sql(where, filter_by_keys, filters)
-        order_sql = self._adapt_v1_sql_fragment(_normalize_order_by(order_by))
-        where_sql = self._adapt_v1_sql_fragment(where_sql)
-        sql = f"{self._row_select_sql()} {where_sql} {order_sql}".strip()
-        if limit is not None:
-            lim = int(limit)
-            if lim < 0:
-                raise ValueError(f"limit must be non-negative, got {limit}")
-            sql += " LIMIT ?"
-            params.append(lim)
+        sql = self._build_select_sql(where_sql, order_by, limit, params)
         return sql, params
 
     def explain_query_plan(
@@ -1689,15 +1703,13 @@ class GribCatalog:
     ) -> list[dict[str, Any]]:
         """Query matching metadata rows directly from SQLite without opening GRIB files."""
         where_sql, params, residuals = self._build_where_sql(where, filter_by_keys, filters)
-        order_sql = self._adapt_v1_sql_fragment(_normalize_order_by(order_by))
-        where_sql = self._adapt_v1_sql_fragment(where_sql)
-        sql = f"{self._row_select_sql()} {where_sql} {order_sql}".strip()
-        if limit is not None and not residuals:
-            lim = int(limit)
-            if lim < 0:
-                raise ValueError(f"limit must be non-negative, got {limit}")
-            sql += " LIMIT ?"
-            params.append(lim)
+        sql = self._build_select_sql(
+            where_sql,
+            order_by,
+            limit,
+            params,
+            apply_limit=not residuals,
+        )
 
         raw_rows = self._conn.execute(sql, params).fetchall()
         out = [_row_tuple_to_dict(r) for r in raw_rows]

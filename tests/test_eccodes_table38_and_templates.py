@@ -367,6 +367,10 @@ def test_filter_and_catalog_grid_and_vertical_keys(tmp_path: pathlib.Path):
         assert rows_all[0]["PVPresent"] == 0
         assert ro_v1.query_rows(PVPresent=0)
         assert ro_v1.query_rows(uuidOfHGrid=h_uuid) == []
+        assert ro_v1.count() == 2
+        assert ro_v1.count(PVPresent=0) == 2
+        assert ro_v1.count(uuidOfHGrid=h_uuid) == 0
+        assert ro_v1.query_rows(order_by="bottomLevel")
 
 
 def test_live_eccodes_251_table38_and_grid_parity():
