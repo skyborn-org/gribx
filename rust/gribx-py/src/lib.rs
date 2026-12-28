@@ -10229,6 +10229,16 @@ fn parse_extended_pdt_spec(
     Ok(Some(ext))
 }
 
+fn parse_scanning_mode(d: &Bound<'_, PyDict>) -> PyResult<ScanningMode> {
+    Ok(ScanningMode {
+        i_scans_negatively: dict_opt_bool(d, &["iScansNegatively"])?.unwrap_or(false),
+        j_scans_positively: dict_opt_bool(d, &["jScansPositively"])?.unwrap_or(false),
+        j_points_are_consecutive: dict_opt_bool(d, &["jPointsAreConsecutive"])?.unwrap_or(false),
+        alternative_row_scanning: dict_opt_bool(d, &["alternativeRowScanning"])?.unwrap_or(false),
+        uv_relative_to_grid: dict_opt_bool(d, &["uvRelativeToGrid"])?.unwrap_or(false),
+    })
+}
+
 fn parse_extended_grid_spec(
     d: &Bound<'_, PyDict>,
     grid_type: &str,
@@ -10238,18 +10248,7 @@ fn parse_extended_grid_spec(
     minor_axis_m: Option<f64>,
     n_values: usize,
 ) -> PyResult<Option<ExtendedGridSpec>> {
-    let i_neg = dict_opt_bool(d, &["iScansNegatively"])?.unwrap_or(false);
-    let j_pos = dict_opt_bool(d, &["jScansPositively"])?.unwrap_or(false);
-    let j_consec = dict_opt_bool(d, &["jPointsAreConsecutive"])?.unwrap_or(false);
-    let alt_row = dict_opt_bool(d, &["alternativeRowScanning"])?.unwrap_or(false);
-    let uv_rel = dict_opt_bool(d, &["uvRelativeToGrid"])?.unwrap_or(false);
-    let scanning = ScanningMode {
-        i_scans_negatively: i_neg,
-        j_scans_positively: j_pos,
-        j_points_are_consecutive: j_consec,
-        alternative_row_scanning: alt_row,
-        uv_relative_to_grid: uv_rel,
-    };
+    let scanning = parse_scanning_mode(d)?;
     let earth = build_earth_shape(
         shape_of_the_earth,
         earth_radius_metres,
@@ -10923,18 +10922,14 @@ fn parse_grid_spec(
         )));
     }
 
-    let i_neg = dict_opt_bool(d, &["iScansNegatively"])?.unwrap_or(false);
-    let j_pos = dict_opt_bool(d, &["jScansPositively"])?.unwrap_or(false);
-    let j_consec = dict_opt_bool(d, &["jPointsAreConsecutive"])?.unwrap_or(false);
-    let alt_row = dict_opt_bool(d, &["alternativeRowScanning"])?.unwrap_or(false);
-    let uv_rel = dict_opt_bool(d, &["uvRelativeToGrid"])?.unwrap_or(false);
-    let scanning = ScanningMode {
-        i_scans_negatively: i_neg,
-        j_scans_positively: j_pos,
-        j_points_are_consecutive: j_consec,
-        alternative_row_scanning: alt_row,
-        uv_relative_to_grid: uv_rel,
-    };
+    let scanning = parse_scanning_mode(d)?;
+    let (i_neg, j_pos, j_consec, alt_row, uv_rel) = (
+        scanning.i_scans_negatively,
+        scanning.j_scans_positively,
+        scanning.j_points_are_consecutive,
+        scanning.alternative_row_scanning,
+        scanning.uv_relative_to_grid,
+    );
     let earth = build_earth_shape(
         shape_of_the_earth,
         earth_radius_metres,
