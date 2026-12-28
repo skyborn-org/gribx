@@ -253,33 +253,46 @@ class GribxDataStore(AbstractDataStore):
         else:
             eff_cache_geo = cache_geo_coords
             eff_cache_index = cache_index
-            if clat is not None or clon is not None or coords is not None:
-                from .nearest import _resolve_unstructured_coords
-
+            has_explicit_coords = clat is not None or clon is not None or coords is not None
+            if has_explicit_coords:
                 eff_cache_geo = False
                 eff_cache_index = False
+            is_partial_filtered = False
+            if has_explicit_coords or filter_by_keys:
                 if grib_index is None:
                     if isinstance(filename_or_obj, hypercube.GribIndex):
                         grib_index = filename_or_obj
                     else:
-                        grib_index, _ = hypercube._open_grib_index_with_status(
+                        grib_index, is_partial_filtered = hypercube._open_grib_index_with_status(
                             filename_or_obj,
                             read_keys=list(read_keys),
                             errors=errors,
                             prefer_local=prefer_local,
                             definitions_path=hypercube.defs_list_or_none(definitions_path),
-                            cache_index=False,
+                            cache_index=eff_cache_index,
                             filter_by_keys=filter_by_keys or None,
                         )
-                _resolve_unstructured_coords(
-                    grib_index,
-                    clat=clat,
-                    clon=clon,
-                    coords=coords,
-                    fallback_source=(filename_or_obj if filter_by_keys else None),
-                    prefer_local=prefer_local,
-                    definitions_path=definitions_path,
+                has_unstructured_fn = getattr(grib_index, "has_unstructured_grids", None)
+                needs_unstructured = has_explicit_coords or (
+                    has_unstructured_fn() if callable(has_unstructured_fn) else True
                 )
+                if needs_unstructured:
+                    from .nearest import _resolve_unstructured_coords
+
+                    fb_source = (
+                        filename_or_obj
+                        if filter_by_keys and not callable(getattr(filename_or_obj, "read", None))
+                        else None
+                    )
+                    _resolve_unstructured_coords(
+                        grib_index,
+                        clat=clat,
+                        clon=clon,
+                        coords=coords,
+                        fallback_source=fb_source,
+                        prefer_local=prefer_local,
+                        definitions_path=definitions_path,
+                    )
             self.ds = hypercube.open_file(
                 filename_or_obj,
                 errors=errors,
@@ -293,6 +306,7 @@ class GribxDataStore(AbstractDataStore):
                 definitions_path=definitions_path,
                 cache_index=eff_cache_index,
                 grib_index=grib_index,
+                _is_partial_filtered=is_partial_filtered,
                 encode_cf=encode_cf,
                 squeeze=squeeze,
                 coords_as_attributes=coords_as_attributes,

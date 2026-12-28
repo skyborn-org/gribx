@@ -119,10 +119,10 @@ pub use polytope::{
     PoleMode, PolygonPlan,
 };
 pub use projections::{
-    build_projection_section3, parse_projection_section3, parse_uuid_hex, projection_latlons,
-    AlbersGrid, EarthShape, LambertAzimuthalEqualAreaGrid, ProjectionGrid, ScanningMode,
-    SpaceViewGrid, StretchedRotatedGrid, StretchedRotatedKind, TransverseMercatorGrid,
-    UnstructuredGrid,
+    build_projection_section3, format_uuid_hex, parse_projection_section3, parse_uuid_hex,
+    projection_latlons, AlbersGrid, EarthShape, LambertAzimuthalEqualAreaGrid, ProjectionGrid,
+    ScanningMode, SpaceViewGrid, StretchedRotatedGrid, StretchedRotatedKind,
+    TransverseMercatorGrid, UnstructuredGrid,
 };
 pub use range_source::{
     scan_headers_from_source, ByteRangeSource, ChunkedRangeSource, CountingRangeSource, JumpStats,

@@ -19,8 +19,7 @@ use gribx_core::{jump_decode_from_source, DecodeOptions, GribFile, JumpInfo, Out
 use gribx_registry::Registry;
 
 use super::{
-    decode_err_to_py, extract_ranges, load_registry_with_opt_overlay, make_jump_plan_slots,
-    GribIndex, PyJumpStats,
+    decode_err_to_py, extract_ranges, load_registry_with_opt_overlay, GribIndex, PyJumpStats,
 };
 use crate::ffi::{alloc_empty_array1, detach_scoped, fill_array1_serial, parse_compact_dtype};
 
@@ -183,6 +182,7 @@ fn open_catalog_sources(
         return Ok(Vec::new());
     }
     let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
+    let reg_for_index = overlay_reg.clone();
     let sources = detach_scoped(py, move || {
         let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
         open_catalog_sources_parallel(&file_requests, reg, prefer_local, read_pv, skip_corrupted)
@@ -192,14 +192,13 @@ fn open_catalog_sources(
     let results = sources
         .into_iter()
         .map(|src| {
-            let jump_plans = make_jump_plan_slots(src.metas.len());
-            let idx = GribIndex {
-                file: Arc::new(src.file),
-                metas: Arc::new(src.metas),
-                orig_indices: Some(Arc::from(src.orig_indices)),
-                jump_plans,
-                unstructured_coords: Default::default(),
-            };
+            let idx = GribIndex::new(
+                Arc::new(src.file),
+                Arc::new(src.metas),
+                Some(Arc::from(src.orig_indices)),
+                prefer_local,
+                reg_for_index.clone(),
+            );
             (idx, src.mapped_indices)
         })
         .collect();
