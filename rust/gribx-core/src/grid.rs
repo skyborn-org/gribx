@@ -1204,10 +1204,6 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
                         g.grid_type = "space_view".to_string();
                         g.ni = Some(sv.nx);
                         g.nj = Some(sv.ny);
-                        g.lat_first = Some(sv.lap);
-                        g.lon_first = Some(sv.lop);
-                        g.dx_metres = Some(sv.dx as f64);
-                        g.dy_metres = Some(sv.dy as f64);
                         g.orientation_of_grid = Some(sv.orientation);
                         g.uv_relative_to_grid = i64::from(sv.scanning.uv_relative_to_grid);
                         g.scan_flags_grib2(sv.scanning.to_scan_byte());
@@ -1216,10 +1212,6 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
                         g.grid_type = "transverse_mercator".to_string();
                         g.ni = Some(tm.ni);
                         g.nj = Some(tm.nj);
-                        g.lat_first = Some(tm.lat0);
-                        g.lon_first = Some(tm.lon0);
-                        g.dx_metres = Some(tm.di_metres);
-                        g.dy_metres = Some(tm.dj_metres);
                         g.uv_relative_to_grid = i64::from(tm.scanning.uv_relative_to_grid);
                         g.scan_flags_grib2(tm.scanning.to_scan_byte());
                     }
@@ -2801,6 +2793,7 @@ pub fn grid_family_and_name(
 ) -> (&'static str, Option<String>, Option<&'static str>) {
     match grid.grid_type.as_str() {
         "regular_ll" => ("regular_ll", None, None),
+        "reduced_ll" => ("reduced_ll", None, None),
         "regular_gg" => ("regular_gg", grid.n.map(|n| format!("F{n}")), Some("full")),
         "reduced_gg" => {
             let oct = match (grid.n, grid.pl.as_deref()) {
@@ -2938,6 +2931,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(grid_family_and_name(&g), ("regular_ll", None, None));
+
+        let g = GridInfo {
+            grid_type: "reduced_ll".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(grid_family_and_name(&g), ("reduced_ll", None, None));
 
         let g = GridInfo {
             grid_type: "regular_gg".to_string(),

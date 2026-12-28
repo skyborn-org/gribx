@@ -836,6 +836,8 @@ pub(crate) struct PdtTier1Fields {
     pub scale_factor_of_first_fixed_surface: Option<i64>,
     pub scaled_value_of_first_fixed_surface: Option<i64>,
     pub type_of_second_fixed_surface: Option<i64>,
+    pub scale_factor_of_second_fixed_surface: Option<i64>,
+    pub scaled_value_of_second_fixed_surface: Option<i64>,
     pub number: Option<i64>,
     pub total_number: Option<i64>,
     pub constituent_type: Option<i64>,
@@ -1322,6 +1324,8 @@ pub(crate) fn extract_grib2_pdt_tier1(
     out.scale_factor_of_first_fixed_surface = signed1_opt(b[pos + 1]);
     out.scaled_value_of_first_fixed_surface = u32_opt(&b[pos + 2..pos + 6]);
     out.type_of_second_fixed_surface = Some(b[pos + 6] as i64);
+    out.scale_factor_of_second_fixed_surface = signed1_opt(b[pos + 7]);
+    out.scaled_value_of_second_fixed_surface = u32_opt(&b[pos + 8..pos + 12]);
     pos += 12;
 
     if has_eps_3_after_horiz(pdt) {

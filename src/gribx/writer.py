@@ -726,8 +726,10 @@ def _populate_yx_projected_spacing(
         dx = float(np.mean(np.abs(np.diff(xv))))
         if grid_type == "transverse_mercator":
             meta.setdefault("DiInMetres", dx)
-            meta.setdefault("X1InMetres", float(xv[0]))
-            meta.setdefault("X2InMetres", float(xv[-1]))
+            if "X1InGridLengths" not in meta and "X1InMetres" not in meta:
+                meta["X1InGridLengths"] = float(xv[0])
+            if "X2InGridLengths" not in meta and "X2InMetres" not in meta:
+                meta["X2InGridLengths"] = float(xv[-1])
         elif grid_type in ("mercator", "mercator_lam"):
             meta.setdefault("DiInMetres", dx)
             meta.setdefault("DxInMetres", dx)
@@ -737,8 +739,10 @@ def _populate_yx_projected_spacing(
         dy = float(np.mean(np.abs(np.diff(yv))))
         if grid_type == "transverse_mercator":
             meta.setdefault("DjInMetres", dy)
-            meta.setdefault("Y1InMetres", float(yv[0]))
-            meta.setdefault("Y2InMetres", float(yv[-1]))
+            if "Y1InGridLengths" not in meta and "Y1InMetres" not in meta:
+                meta["Y1InGridLengths"] = float(yv[0])
+            if "Y2InGridLengths" not in meta and "Y2InMetres" not in meta:
+                meta["Y2InGridLengths"] = float(yv[-1])
         elif grid_type in ("mercator", "mercator_lam"):
             meta.setdefault("DjInMetres", dy)
             meta.setdefault("DyInMetres", dy)

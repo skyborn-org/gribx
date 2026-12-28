@@ -64,6 +64,8 @@ pub struct SubmessageRef {
 #[derive(Debug, Clone)]
 pub struct SubmessageMeta {
     pub resolved: ResolvedMetadata,
+    pub top_level: f64,
+    pub bottom_level: f64,
     pub grid: GridInfo,
     pub packing_type: String,
     pub bits_per_value: u8,
@@ -213,6 +215,8 @@ enum Tier1Key {
     TypeOfFirstFixedSurface,
     TypeOfSecondFixedSurface,
     Level,
+    TopLevel,
+    BottomLevel,
     LocalDefinitionNumber,
     ExperimentVersionNumber,
     ConstituentType,
@@ -335,30 +339,9 @@ impl FilterPredicate {
 
     /// Evaluate whether a resolved [`SubmessageMeta`] matches all known clauses in this predicate.
     pub fn matches_meta(&self, meta: &SubmessageMeta) -> bool {
-        for clause in &self.clauses {
-            if clause.key == "param" {
-                let sn = eval_meta_key(meta, "shortName", clause.cast);
-                let pid = eval_meta_key(meta, "paramId", clause.cast);
-                let matched = clause.choices.iter().any(|c| {
-                    sn.as_ref().is_some_and(|v| matches_filter_scalar(v, c))
-                        || pid.as_ref().is_some_and(|v| matches_filter_scalar(v, c))
-                });
-                if !matched {
-                    return false;
-                }
-                continue;
-            }
-            if let Some(val) = eval_meta_key(meta, &clause.key, clause.cast) {
-                if !clause
-                    .choices
-                    .iter()
-                    .any(|c| matches_filter_scalar(&val, c))
-                {
-                    return false;
-                }
-            }
-        }
-        true
+        self.clauses
+            .iter()
+            .all(|clause| matches_clause_on_meta(meta, clause))
     }
 }
 
@@ -870,33 +853,10 @@ impl GribFile {
 
         if !predicate.post.is_empty() {
             resolved_items.retain(|item| {
-                for (clause, known) in &predicate.post {
-                    if !*known {
-                        continue;
-                    }
-                    if clause.key == "param" {
-                        let sn = eval_meta_key(&item.meta, "shortName", clause.cast);
-                        let pid = eval_meta_key(&item.meta, "paramId", clause.cast);
-                        let matched = clause.choices.iter().any(|c| {
-                            sn.as_ref().is_some_and(|v| matches_filter_scalar(v, c))
-                                || pid.as_ref().is_some_and(|v| matches_filter_scalar(v, c))
-                        });
-                        if !matched {
-                            return false;
-                        }
-                        continue;
-                    }
-                    if let Some(val) = eval_meta_key(&item.meta, &clause.key, clause.cast) {
-                        if !clause
-                            .choices
-                            .iter()
-                            .any(|c| matches_filter_scalar(&val, c))
-                        {
-                            return false;
-                        }
-                    }
-                }
-                true
+                predicate
+                    .post
+                    .iter()
+                    .all(|(clause, known)| !*known || matches_clause_on_meta(&item.meta, clause))
             });
         }
 
@@ -2465,8 +2425,13 @@ fn extract_grib1_meta<'a>(
     };
     let number_of_coded_values = grid.number_of_points.saturating_sub(number_of_missing);
 
+    let top_level = resolved.level;
+    let bottom_level = bottom_level.unwrap_or_else(|| level.unwrap_or(0)) as f64;
+
     SubmessageMeta {
         resolved,
+        top_level,
+        bottom_level,
         grid,
         packing_type,
         bits_per_value,
@@ -2702,8 +2667,24 @@ fn extract_grib2_meta<'a>(
             (None, None, None)
         };
 
+    let top_level = resolved.level;
+    let bottom_level = match f.type_of_second_fixed_surface {
+        Some(t2) if t2 != 255 => {
+            compute_g2_surface_level(
+                Some(t2),
+                f.scale_factor_of_second_fixed_surface,
+                f.scaled_value_of_second_fixed_surface,
+                f.production_status,
+            )
+            .0
+        }
+        _ => top_level,
+    };
+
     SubmessageMeta {
         resolved,
+        top_level,
+        bottom_level,
         grid,
         packing_type,
         bits_per_value,
@@ -2808,6 +2789,8 @@ fn classify_tier1_key(key: &str, cast: FilterKeyCast) -> Option<Tier1Key> {
         "typeOfFirstFixedSurface" => (Tier1Key::TypeOfFirstFixedSurface, false, false),
         "typeOfSecondFixedSurface" => (Tier1Key::TypeOfSecondFixedSurface, false, false),
         "level" | "levelist" => (Tier1Key::Level, true, false),
+        "topLevel" => (Tier1Key::TopLevel, true, false),
+        "bottomLevel" => (Tier1Key::BottomLevel, true, false),
         "localDefinitionNumber" => (Tier1Key::LocalDefinitionNumber, false, false),
         "experimentVersionNumber" => (Tier1Key::ExperimentVersionNumber, false, true),
         "constituentType" => (Tier1Key::ConstituentType, false, false),
@@ -2939,6 +2922,10 @@ fn is_known_post_key(key: &str, cast: FilterKeyCast) -> bool {
         | "pentagonalResolutionParameterM"
         | "Xo"
         | "Yo"
+        | "dx"
+        | "dy"
+        | "LaR"
+        | "LoR"
         | "numberOfGridUsed"
         | "numberOfGridInReference"
         | "uuidOfHGrid" => (true, false, false),
@@ -2969,13 +2956,21 @@ fn is_known_post_key(key: &str, cast: FilterKeyCast) -> bool {
         | "centralLongitudeInDegrees"
         | "LapInDegrees"
         | "LopInDegrees"
+        | "latitudeOfSubSatellitePointInDegrees"
+        | "longitudeOfSubSatellitePointInDegrees"
         | "XpInGridLengths"
         | "YpInGridLengths"
         | "orientationOfTheGridInDegrees"
         | "NrInRadiusOfEarth"
+        | "latitudeOfReferencePointInDegrees"
+        | "longitudeOfReferencePointInDegrees"
         | "scaleFactorAtReferencePoint"
         | "XRInMetres"
         | "YRInMetres"
+        | "X1InGridLengths"
+        | "Y1InGridLengths"
+        | "X2InGridLengths"
+        | "Y2InGridLengths"
         | "centralWavelengthInMicrometres" => (true, true, false),
         "pl" | "pv" => (true, false, true),
         _ => (false, false, false),
@@ -3015,6 +3010,45 @@ pub(crate) fn matches_filter_scalar(val: &EvalVal<'_>, choice: &FilterScalarValu
         EvalVal::Str(a) => crate::mars::match_scalar_parts(None, None, Some(a.as_ref()), choice),
         EvalVal::NonScalar => false,
     }
+}
+
+#[inline]
+pub(crate) fn matches_uuid_filter_scalar(val: &EvalVal<'_>, choice: &FilterScalarValue) -> bool {
+    if let (EvalVal::Str(a), FilterScalarValue::Str(b)) = (val, choice) {
+        if let (Ok(ua), Ok(ub)) = (
+            crate::projections::parse_uuid_hex(a.as_ref()),
+            crate::projections::parse_uuid_hex(b),
+        ) {
+            return ua == ub;
+        }
+    }
+    matches_filter_scalar(val, choice)
+}
+
+#[inline]
+fn matches_clause_on_meta(meta: &SubmessageMeta, clause: &FilterClause) -> bool {
+    if clause.key == "param" {
+        let sn = eval_meta_key(meta, "shortName", clause.cast);
+        let pid = eval_meta_key(meta, "paramId", clause.cast);
+        return clause.choices.iter().any(|c| {
+            sn.as_ref().is_some_and(|v| matches_filter_scalar(v, c))
+                || pid.as_ref().is_some_and(|v| matches_filter_scalar(v, c))
+        });
+    }
+    if let Some(val) = eval_meta_key(meta, &clause.key, clause.cast) {
+        return if clause.key == "uuidOfHGrid" {
+            clause
+                .choices
+                .iter()
+                .any(|c| matches_uuid_filter_scalar(&val, c))
+        } else {
+            clause
+                .choices
+                .iter()
+                .any(|c| matches_filter_scalar(&val, c))
+        };
+    }
+    true
 }
 
 #[inline]
@@ -3241,7 +3275,7 @@ fn eval_tier1(
                     EvalVal::undef()
                 }
             }
-            Tier1Key::Level => {
+            Tier1Key::Level | Tier1Key::TopLevel => {
                 let lvl = if sub.edition == 1 {
                     let (level, top_level, _) = parse_grib1_level_fields(sec1);
                     top_level.unwrap_or_else(|| level.unwrap_or(0)) as f64
@@ -3255,6 +3289,36 @@ fn eval_tier1(
                         ps,
                     )
                     .0
+                };
+                cast_f64(lvl, *cast)
+            }
+            Tier1Key::BottomLevel => {
+                let lvl = if sub.edition == 1 {
+                    let (level, _, bottom_level) = parse_grib1_level_fields(sec1);
+                    bottom_level.unwrap_or_else(|| level.unwrap_or(0)) as f64
+                } else {
+                    let t1 = *pdt_cache.get_or_insert_with(|| tier1_pdt_view(sec4));
+                    let ps = if sec1.len() >= 21 { sec1[19] as i64 } else { 0 };
+                    match t1.type_of_second_fixed_surface {
+                        Some(t2) if t2 != 255 => {
+                            compute_g2_surface_level(
+                                Some(t2),
+                                t1.scale_factor_of_second_fixed_surface,
+                                t1.scaled_value_of_second_fixed_surface,
+                                ps,
+                            )
+                            .0
+                        }
+                        _ => {
+                            compute_g2_surface_level(
+                                t1.type_of_first_fixed_surface,
+                                t1.scale_factor_of_first_fixed_surface,
+                                t1.scaled_value_of_first_fixed_surface,
+                                ps,
+                            )
+                            .0
+                        }
+                    }
                 };
                 cast_f64(lvl, *cast)
             }
@@ -4059,6 +4123,18 @@ fn eval_meta_key<'a>(
             }
             cast_f64(m.level, cast)
         }
+        "topLevel" => {
+            if cast == FilterKeyCast::Str {
+                return None;
+            }
+            cast_f64(meta.top_level, cast)
+        }
+        "bottomLevel" => {
+            if cast == FilterKeyCast::Str {
+                return None;
+            }
+            cast_f64(meta.bottom_level, cast)
+        }
         "stepUnits" => cast_int(m.step_units, cast),
         "stepType" => cast_str(&m.step_type, cast),
         "stepRange" => cast_str_owned(format_step_range(&m.start_step, &m.end_step), cast),
@@ -4270,6 +4346,38 @@ fn eval_meta_key<'a>(
             },
             cast,
         ),
+        "dx" => cast_opt_int(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::SpaceView(sv)) => Some(i64::from(sv.dx)),
+                _ => None,
+            },
+            cast,
+        ),
+        "dy" => cast_opt_int(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::SpaceView(sv)) => Some(i64::from(sv.dy)),
+                _ => None,
+            },
+            cast,
+        ),
+        "LaR" => cast_opt_int(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::TransverseMercator(tm)) => {
+                    Some((tm.lat0 * 1_000_000.0).round() as i64)
+                }
+                _ => None,
+            },
+            cast,
+        ),
+        "LoR" => cast_opt_int(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::TransverseMercator(tm)) => {
+                    Some((tm.lon0 * 1_000_000.0).round() as i64)
+                }
+                _ => None,
+            },
+            cast,
+        ),
         "numberOfGridUsed" => cast_opt_int(
             match g.projection.as_ref() {
                 Some(crate::projections::ProjectionGrid::Unstructured(u)) => {
@@ -4290,7 +4398,7 @@ fn eval_meta_key<'a>(
         ),
         "uuidOfHGrid" => match g.projection.as_ref() {
             Some(crate::projections::ProjectionGrid::Unstructured(u)) => {
-                cast_str_owned(u.uuid_hyphenated(), cast)
+                cast_str_owned(u.uuid_hex(), cast)
             }
             _ => EvalVal::undef(),
         },
@@ -4356,14 +4464,14 @@ fn eval_meta_key<'a>(
             },
             cast,
         ),
-        "LapInDegrees" => cast_opt_f64(
+        "LapInDegrees" | "latitudeOfSubSatellitePointInDegrees" => cast_opt_f64(
             match g.projection.as_ref() {
                 Some(crate::projections::ProjectionGrid::SpaceView(sv)) => Some(sv.lap),
                 _ => None,
             },
             cast,
         ),
-        "LopInDegrees" => cast_opt_f64(
+        "LopInDegrees" | "longitudeOfSubSatellitePointInDegrees" => cast_opt_f64(
             match g.projection.as_ref() {
                 Some(crate::projections::ProjectionGrid::SpaceView(sv)) => Some(sv.lop),
                 _ => None,
@@ -4414,6 +4522,48 @@ fn eval_meta_key<'a>(
                 Some(crate::projections::ProjectionGrid::TransverseMercator(tm)) => {
                     Some(tm.false_northing)
                 }
+                _ => None,
+            },
+            cast,
+        ),
+        "latitudeOfReferencePointInDegrees" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::TransverseMercator(tm)) => Some(tm.lat0),
+                _ => None,
+            },
+            cast,
+        ),
+        "longitudeOfReferencePointInDegrees" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::TransverseMercator(tm)) => Some(tm.lon0),
+                _ => None,
+            },
+            cast,
+        ),
+        "X1InGridLengths" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::TransverseMercator(tm)) => Some(tm.x1),
+                _ => None,
+            },
+            cast,
+        ),
+        "Y1InGridLengths" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::TransverseMercator(tm)) => Some(tm.y1),
+                _ => None,
+            },
+            cast,
+        ),
+        "X2InGridLengths" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::TransverseMercator(tm)) => Some(tm.x2),
+                _ => None,
+            },
+            cast,
+        ),
+        "Y2InGridLengths" => cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::TransverseMercator(tm)) => Some(tm.y2),
                 _ => None,
             },
             cast,
@@ -6065,6 +6215,10 @@ mod tests {
             "pentagonalResolutionParameterM",
             "Xo",
             "Yo",
+            "dx",
+            "dy",
+            "LaR",
+            "LoR",
             "numberOfGridUsed",
             "numberOfGridInReference",
             "uuidOfHGrid",
@@ -6095,13 +6249,21 @@ mod tests {
             "centralLongitudeInDegrees",
             "LapInDegrees",
             "LopInDegrees",
+            "latitudeOfSubSatellitePointInDegrees",
+            "longitudeOfSubSatellitePointInDegrees",
             "XpInGridLengths",
             "YpInGridLengths",
             "orientationOfTheGridInDegrees",
             "NrInRadiusOfEarth",
+            "latitudeOfReferencePointInDegrees",
+            "longitudeOfReferencePointInDegrees",
             "scaleFactorAtReferencePoint",
             "XRInMetres",
             "YRInMetres",
+            "X1InGridLengths",
+            "Y1InGridLengths",
+            "X2InGridLengths",
+            "Y2InGridLengths",
             "centralWavelengthInMicrometres",
             "pl",
             "pv",
@@ -6138,6 +6300,8 @@ mod tests {
             "typeOfSecondFixedSurface",
             "level",
             "levelist",
+            "topLevel",
+            "bottomLevel",
             "localDefinitionNumber",
             "experimentVersionNumber",
             "constituentType",
@@ -6283,6 +6447,8 @@ mod tests {
 
             let mut meta = SubmessageMeta {
                 resolved: resolve_grib2(Registry::global(), &Grib2Fields::default()),
+                top_level: 0.0,
+                bottom_level: 0.0,
                 grid: GridInfo::default(),
                 packing_type: pt2,
                 bits_per_value: bpv2,

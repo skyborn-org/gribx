@@ -2650,6 +2650,11 @@ pub fn grid_spec_enrichment(grid: &GridInfo) -> Vec<(&'static str, GridSpecField
                 "number_of_points",
                 GridSpecField::Int(ir.latitudes.len() as i64),
             ));
+            out.push(("latitudes", GridSpecField::FloatList(ir.latitudes.clone())));
+            out.push((
+                "longitudes",
+                GridSpecField::FloatList(ir.longitudes.clone()),
+            ));
         }
         ExtendedGridInfo::EquatorialAzimuthalEquidistant(eq) => {
             out.push(("ni", GridSpecField::Int(eq.nx as i64)));
