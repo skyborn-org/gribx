@@ -543,8 +543,12 @@ fn section6_len(values_len: usize, has_nan: bool) -> usize {
 
 /// Build GRIB2 Section 6 (Bitmap Section).
 /// Returns `(sec6_bytes, has_nan)`.
+#[inline]
 pub fn build_section6<'a>(values: impl Into<InputValues<'a>>) -> (Vec<u8>, bool) {
-    let values = values.into();
+    build_section6_inner(values.into())
+}
+
+fn build_section6_inner(values: InputValues<'_>) -> (Vec<u8>, bool) {
     let has_nan = match values {
         InputValues::F32(s) => s.iter().any(|v| v.is_nan()),
         InputValues::F64(s) => s.iter().any(|v| v.is_nan()),
@@ -1077,6 +1081,7 @@ fn infer_triangular_truncation(n_vals: usize) -> Result<(u32, u32, u32), EncodeE
 ///
 /// When `options.quantize.quantize_bits` is `None`, delegates directly with zero allocation
 /// and zero behavioral difference.
+#[inline]
 pub fn append_grib2_sections_5_6_7_with_options<'a>(
     out: &mut Vec<u8>,
     values: impl Into<InputValues<'a>>,
@@ -1086,14 +1091,24 @@ pub fn append_grib2_sections_5_6_7_with_options<'a>(
     nj: Option<u32>,
 ) -> Result<(), EncodeError> {
     append_grib2_sections_5_6_7_full_with_options(
-        out, values, packing, options, ni, nj, None, false, None, None, None,
+        out,
+        values.into(),
+        packing,
+        options,
+        ni,
+        nj,
+        None,
+        false,
+        None,
+        None,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn append_grib2_sections_5_6_7_full_with_options<'a>(
+pub(crate) fn append_grib2_sections_5_6_7_full_with_options(
     out: &mut Vec<u8>,
-    values: impl Into<InputValues<'a>>,
+    raw_values: InputValues<'_>,
     packing: PackingSpec,
     options: EncodeOptions,
     ni: Option<u32>,
@@ -1104,7 +1119,6 @@ pub(crate) fn append_grib2_sections_5_6_7_full_with_options<'a>(
     bifourier_trunc: Option<(u32, u32, u8)>,
     jump_out: Option<&mut Option<crate::decode::JumpInfo>>,
 ) -> Result<(), EncodeError> {
-    let raw_values = values.into();
     let quantized = quantize_mantissa_values(raw_values, options.quantize)?;
     append_grib2_sections_5_6_7_full_with_jump_info(
         out,
@@ -1121,6 +1135,7 @@ pub(crate) fn append_grib2_sections_5_6_7_full_with_options<'a>(
 }
 
 /// Encode GRIB2 Sections 5, 6, and 7 directly into `out`.
+#[inline]
 pub fn append_grib2_sections_5_6_7<'a>(
     out: &mut Vec<u8>,
     values: impl Into<InputValues<'a>>,
@@ -1128,12 +1143,13 @@ pub fn append_grib2_sections_5_6_7<'a>(
     ni: Option<u32>,
     nj: Option<u32>,
 ) -> Result<(), EncodeError> {
-    append_grib2_sections_5_6_7_full(out, values, packing, ni, nj, None, false, None, None)
+    append_grib2_sections_5_6_7_full(out, values.into(), packing, ni, nj, None, false, None, None)
 }
 
 /// Encode GRIB2 Sections 5, 6, and 7 directly into `out` with full row-geometry
 /// metadata (`pl` row lengths for reduced grids and `j_points_are_consecutive` scan order).
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub fn append_grib2_sections_5_6_7_with_grid<'a>(
     out: &mut Vec<u8>,
     values: impl Into<InputValues<'a>>,
@@ -1145,7 +1161,7 @@ pub fn append_grib2_sections_5_6_7_with_grid<'a>(
 ) -> Result<(), EncodeError> {
     append_grib2_sections_5_6_7_full(
         out,
-        values,
+        values.into(),
         packing,
         ni,
         nj,
@@ -1157,9 +1173,10 @@ pub fn append_grib2_sections_5_6_7_with_grid<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn append_grib2_sections_5_6_7_full<'a>(
+#[inline]
+pub(crate) fn append_grib2_sections_5_6_7_full(
     out: &mut Vec<u8>,
-    values: impl Into<InputValues<'a>>,
+    values: InputValues<'_>,
     packing: PackingSpec,
     ni: Option<u32>,
     nj: Option<u32>,
@@ -1183,9 +1200,9 @@ pub(crate) fn append_grib2_sections_5_6_7_full<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn append_grib2_sections_5_6_7_full_with_jump_info<'a>(
+pub(crate) fn append_grib2_sections_5_6_7_full_with_jump_info(
     out: &mut Vec<u8>,
-    values: impl Into<InputValues<'a>>,
+    values: InputValues<'_>,
     packing: PackingSpec,
     ni: Option<u32>,
     nj: Option<u32>,
@@ -1195,8 +1212,6 @@ pub(crate) fn append_grib2_sections_5_6_7_full_with_jump_info<'a>(
     bifourier_trunc: Option<(u32, u32, u8)>,
     jump_out: Option<&mut Option<crate::decode::JumpInfo>>,
 ) -> Result<(), EncodeError> {
-    let values = values.into();
-
     match packing {
         PackingSpec::Simple {
             bits_per_value,
@@ -1674,14 +1689,34 @@ pub(crate) fn append_grib2_sections_5_6_7_full_with_jump_info<'a>(
 }
 
 /// Encode GRIB2 Sections 5, 6, and 7 for `values` according to `packing`.
+#[inline]
 pub fn pack_grib2_sections_5_6_7<'a>(
     values: impl Into<InputValues<'a>>,
     packing: PackingSpec,
     ni: Option<u32>,
     nj: Option<u32>,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), EncodeError> {
+    pack_grib2_sections_5_6_7_inner(values.into(), packing, ni, nj)
+}
+
+fn pack_grib2_sections_5_6_7_inner(
+    values: InputValues<'_>,
+    packing: PackingSpec,
+    ni: Option<u32>,
+    nj: Option<u32>,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), EncodeError> {
     let mut combined = Vec::new();
-    append_grib2_sections_5_6_7(&mut combined, values, packing, ni, nj)?;
+    append_grib2_sections_5_6_7_full(
+        &mut combined,
+        values,
+        packing,
+        ni,
+        nj,
+        None,
+        false,
+        None,
+        None,
+    )?;
     let s5_len = u32::from_be_bytes([combined[0], combined[1], combined[2], combined[3]]) as usize;
     let s6_off = s5_len;
     let s6_len = u32::from_be_bytes([
@@ -2252,9 +2287,43 @@ fn append_complex_wide_sections_5_6_7(
 
 /// Encode GRIB2 Sections 5, 6, and 7 using Template `5.53` (`bifourier_complex`).
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub fn append_bifourier_complex_sections_5_6_7<'a>(
     out: &mut Vec<u8>,
     values: impl Into<InputValues<'a>>,
+    bif_i: u32,
+    bif_j: u32,
+    bif_trunc_type: u8,
+    sub_i: u16,
+    sub_j: u16,
+    sub_trunc_type: u8,
+    packing_mode_for_axes: u8,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+    unpacked_precision: u8,
+    laplacian: Option<f64>,
+) -> Result<(), EncodeError> {
+    append_bifourier_complex_sections_5_6_7_inner(
+        out,
+        values.into(),
+        bif_i,
+        bif_j,
+        bif_trunc_type,
+        sub_i,
+        sub_j,
+        sub_trunc_type,
+        packing_mode_for_axes,
+        bits_per_value,
+        decimal_scale_factor,
+        unpacked_precision,
+        laplacian,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_bifourier_complex_sections_5_6_7_inner(
+    out: &mut Vec<u8>,
+    values: InputValues<'_>,
     bif_i: u32,
     bif_j: u32,
     bif_trunc_type: u8,
@@ -2295,7 +2364,6 @@ pub fn append_bifourier_complex_sections_5_6_7<'a>(
         }
     })?;
 
-    let values = values.into();
     let bi = bif_i as usize;
     let bj = bif_j as usize;
     let si = sub_i as usize;

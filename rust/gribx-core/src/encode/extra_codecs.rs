@@ -168,13 +168,28 @@ fn pack_simple_values_into(dst: &mut Vec<u8>, values: &[f64], sp: &ScaleParams) 
 /// - `sec5[17..19]`: `decimalScaleFactor` (`signed2`)
 /// - `sec5[19]`: `bitsPerValue`
 /// - `sec5[20..24]`: `realPartOf00` (`values[0]` as `f32` BE)
+#[inline]
 pub fn append_spectral_simple_sections_5_6_7<'a>(
     out: &mut Vec<u8>,
     values: impl Into<InputValues<'a>>,
     bits_per_value: u8,
     decimal_scale_factor: i16,
 ) -> Result<(), EncodeError> {
-    let vals = input_to_f64_vec(values.into(), false)?;
+    append_spectral_simple_sections_5_6_7_inner(
+        out,
+        values.into(),
+        bits_per_value,
+        decimal_scale_factor,
+    )
+}
+
+fn append_spectral_simple_sections_5_6_7_inner(
+    out: &mut Vec<u8>,
+    values: InputValues<'_>,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+) -> Result<(), EncodeError> {
+    let vals = input_to_f64_vec(values, false)?;
     if vals.is_empty() {
         return Err(EncodeError::InvalidParameter {
             msg: "Template 5.50 requires at least 1 spectral coefficient (realPartOf00)"
@@ -261,9 +276,39 @@ pub fn append_spectral_simple_sections_5_6_7<'a>(
 /// pairs in the Section 7 prefix (`unpackedSubsetPrecision = 1`), applies Laplacian
 /// scaling `(n*(n+1))^p` to the remaining spectral coefficients, and simple-packs them.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub fn append_spectral_complex_sections_5_6_7<'a>(
     out: &mut Vec<u8>,
     values: impl Into<InputValues<'a>>,
+    j: u32,
+    k: u32,
+    m: u32,
+    sub_j: u16,
+    sub_k: u16,
+    sub_m: u16,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+    laplacian_operator: Option<f64>,
+) -> Result<(), EncodeError> {
+    append_spectral_complex_sections_5_6_7_inner(
+        out,
+        values.into(),
+        j,
+        k,
+        m,
+        sub_j,
+        sub_k,
+        sub_m,
+        bits_per_value,
+        decimal_scale_factor,
+        laplacian_operator,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_spectral_complex_sections_5_6_7_inner(
+    out: &mut Vec<u8>,
+    values: InputValues<'_>,
     j: u32,
     k: u32,
     m: u32,
@@ -289,7 +334,7 @@ pub fn append_spectral_complex_sections_5_6_7<'a>(
         });
     }
 
-    let vals = input_to_f64_vec(values.into(), false)?;
+    let vals = input_to_f64_vec(values, false)?;
     let n_vals = (pen_j + 1) * (pen_j + 2);
     if vals.len() != n_vals {
         return Err(EncodeError::GridSizeMismatch {
@@ -513,9 +558,21 @@ pub fn append_spectral_complex_sections_5_6_7<'a>(
 /// - `sec5[24..28]`: `TS` (`(j + 1) * (j + 2)`)
 /// - `sec5[28]`: `unpackedSubsetPrecision` (`1` = IEEE 32-bit, `2` = IEEE 64-bit)
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub fn append_spectral_ieee_sections_5_6_7<'a>(
     out: &mut Vec<u8>,
     values: impl Into<InputValues<'a>>,
+    j: u32,
+    k: u32,
+    m: u32,
+    precision: u8,
+) -> Result<(), EncodeError> {
+    append_spectral_ieee_sections_5_6_7_inner(out, values.into(), j, k, m, precision)
+}
+
+fn append_spectral_ieee_sections_5_6_7_inner(
+    out: &mut Vec<u8>,
+    values: InputValues<'_>,
     j: u32,
     k: u32,
     m: u32,
@@ -534,7 +591,6 @@ pub fn append_spectral_ieee_sections_5_6_7<'a>(
         });
     }
 
-    let values = values.into();
     let expected = (j as usize + 1) * (j as usize + 2);
     if values.len() != expected {
         return Err(EncodeError::GridSizeMismatch {
@@ -617,9 +673,26 @@ pub fn append_spectral_ieee_sections_5_6_7<'a>(
 /// Chooses shift `b` (`preProcessingParameter`) so `v + b > 0` (when `None`, `b = 1.0 - min_val`
 /// if `min_val < 1.0`, else `0.0`), transforms valid values to `ln(v + b)`, and simple-packs them
 /// with an automatic Section 6 bitmap when NaNs are present.
+#[inline]
 pub fn append_log_simple_sections_5_6_7<'a>(
     out: &mut Vec<u8>,
     values: impl Into<InputValues<'a>>,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+    pre_processing_parameter: Option<f32>,
+) -> Result<(), EncodeError> {
+    append_log_simple_sections_5_6_7_inner(
+        out,
+        values.into(),
+        bits_per_value,
+        decimal_scale_factor,
+        pre_processing_parameter,
+    )
+}
+
+fn append_log_simple_sections_5_6_7_inner(
+    out: &mut Vec<u8>,
+    values: InputValues<'_>,
     bits_per_value: u8,
     decimal_scale_factor: i16,
     pre_processing_parameter: Option<f32>,
@@ -630,7 +703,6 @@ pub fn append_log_simple_sections_5_6_7<'a>(
         });
     }
 
-    let values = values.into();
     let mut n_coded = 0usize;
     let mut has_nan = false;
     let mut min_raw = f64::INFINITY;
@@ -851,6 +923,7 @@ fn quantize_rle_sample(v: f64, d_factor: f64, dec_zero: bool) -> Result<i32, Enc
 /// Quantizes non-NaN values to `u16` categorical levels scaled by `10^decimal_scale_factor`,
 /// maps NaNs to level `0` (missing), and emits RLE packets compatible with `ecCodes`.
 /// Passing `bits_per_value = 0` automatically selects `8` (or `16` when `mvl >= 254`, `24` when `mvl >= 65534`).
+#[inline]
 pub fn append_run_length_sections_5_6_7<'a>(
     out: &mut Vec<u8>,
     values: impl Into<InputValues<'a>>,
@@ -858,7 +931,22 @@ pub fn append_run_length_sections_5_6_7<'a>(
     decimal_scale_factor: u8,
     level_values: Option<&[u16]>,
 ) -> Result<(), EncodeError> {
-    let values = values.into();
+    append_run_length_sections_5_6_7_inner(
+        out,
+        values.into(),
+        bits_per_value,
+        decimal_scale_factor,
+        level_values,
+    )
+}
+
+fn append_run_length_sections_5_6_7_inner(
+    out: &mut Vec<u8>,
+    values: InputValues<'_>,
+    bits_per_value: u8,
+    decimal_scale_factor: u8,
+    level_values: Option<&[u16]>,
+) -> Result<(), EncodeError> {
     let n_total = values.len();
     let d_factor = 10.0_f64.powi(decimal_scale_factor as i32);
     let dec_zero = decimal_scale_factor == 0;

@@ -497,6 +497,7 @@ fn append_section6_from_bitmap_bytes(out: &mut Vec<u8>, has_nan: bool, bmp: &[u8
 /// Append GRIB2 Sections 5, 6, and 7 using ECMWF Template `5.50001` or `5.50002`
 /// (`grid_second_order`).
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub fn append_second_order_sections_5_6_7<'a>(
     out: &mut Vec<u8>,
     values: impl Into<InputValues<'a>>,
@@ -510,7 +511,35 @@ pub fn append_second_order_sections_5_6_7<'a>(
     pl: Option<&[u32]>,
     j_points_are_consecutive: bool,
 ) -> Result<(), EncodeError> {
-    let values = values.into();
+    append_second_order_sections_5_6_7_inner(
+        out,
+        values.into(),
+        bits_per_value,
+        decimal_scale_factor,
+        spatial_diff_order,
+        boustrophedonic,
+        drt,
+        ni,
+        nj,
+        pl,
+        j_points_are_consecutive,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_second_order_sections_5_6_7_inner(
+    out: &mut Vec<u8>,
+    values: InputValues<'_>,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+    spatial_diff_order: u8,
+    boustrophedonic: bool,
+    drt: u16,
+    ni: Option<u32>,
+    nj: Option<u32>,
+    pl: Option<&[u32]>,
+    j_points_are_consecutive: bool,
+) -> Result<(), EncodeError> {
     if drt != 50001 && drt != 50002 {
         return Err(EncodeError::InvalidParameter {
             msg: format!("unsupported GRIB2 second-order DRT {drt}; expected 50001 or 50002"),

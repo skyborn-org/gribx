@@ -124,13 +124,13 @@ impl<'a> ByteSource for SliceByteSource<'a> {
     }
 }
 
-fn read_exact_at<S: ByteSource>(src: &S, offset: u64, dst: &mut [u8]) -> io::Result<bool> {
+fn read_exact_at(src: &dyn ByteSource, offset: u64, dst: &mut [u8]) -> io::Result<bool> {
     let n = src.read_at(offset, dst)?;
     Ok(n == dst.len())
 }
 
-fn find_next_grib_magic_source<S: ByteSource>(
-    src: &S,
+fn find_next_grib_magic_source(
+    src: &dyn ByteSource,
     start: u64,
     buf: &mut Vec<u8>,
 ) -> io::Result<Option<u64>> {
@@ -209,8 +209,8 @@ struct Grib2StructSub {
     can_decode: bool,
 }
 
-fn validate_grib1_message<S: ByteSource>(
-    src: &S,
+fn validate_grib1_message(
+    src: &dyn ByteSource,
     msg_start: u64,
     msg_index: usize,
     raw_tlen: u64,
@@ -524,8 +524,8 @@ fn validate_grib1_message<S: ByteSource>(
     Ok((Some(msg_end), meta))
 }
 
-fn validate_grib2_message<S: ByteSource>(
-    src: &S,
+fn validate_grib2_message(
+    src: &dyn ByteSource,
     msg_start: u64,
     msg_index: usize,
     discipline: u8,
@@ -1013,8 +1013,8 @@ enum StrictDecodeItem {
     },
 }
 
-fn validate_source<S: ByteSource>(
-    src: &S,
+fn validate_source(
+    src: &dyn ByteSource,
     label: &str,
     strict: bool,
     raw_bytes_for_strict: Option<&[u8]>,

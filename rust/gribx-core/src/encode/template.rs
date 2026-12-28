@@ -1911,18 +1911,22 @@ fn patch_section4(
 
 /// Clone Sections 1, 2 (optional), 3, and 4 from `template` (GRIB2 message bytes)
 /// and re-encode Sections 5, 6, 7 for `values` using `packing`.
+#[inline]
 pub fn encode_from_template<'a>(
     template: &[u8],
     values: impl Into<InputValues<'a>>,
     packing: PackingSpec,
 ) -> Result<Vec<u8>, EncodeError> {
-    encode_from_template_with_options(
+    let (bytes, _) = encode_from_template_with_full_options_inner(
         template,
-        values,
+        values.into(),
         &TemplateOverrides::default(),
         TemplatePacking::Explicit(packing),
         0,
-    )
+        crate::encode::packing::EncodeOptions::default(),
+        false,
+    )?;
+    Ok(bytes)
 }
 
 /// Clone Sections 1, 2 (optional), 3, and 4 from sub-message `sub_index` of `template`,
@@ -1930,6 +1934,7 @@ pub fn encode_from_template<'a>(
 /// template Section 5), and re-encode Sections 5, 6, and 7 for `values`.
 ///
 /// Section 2 (if present) and Section 3 are preserved bit-for-bit verbatim.
+#[inline]
 pub fn encode_from_template_with_options<'a>(
     template: &[u8],
     values: impl Into<InputValues<'a>>,
@@ -1937,13 +1942,20 @@ pub fn encode_from_template_with_options<'a>(
     packing: TemplatePacking,
     sub_index: usize,
 ) -> Result<Vec<u8>, EncodeError> {
-    let (bytes, _) = encode_from_template_with_options_and_jump_info(
-        template, values, overrides, packing, sub_index, false,
+    let (bytes, _) = encode_from_template_with_full_options_inner(
+        template,
+        values.into(),
+        overrides,
+        packing,
+        sub_index,
+        crate::encode::packing::EncodeOptions::default(),
+        false,
     )?;
     Ok(bytes)
 }
 
 /// Clone `template` with overrides and optionally capture [`crate::decode::JumpInfo`] in one pass.
+#[inline]
 pub fn encode_from_template_with_options_and_jump_info<'a>(
     template: &[u8],
     values: impl Into<InputValues<'a>>,
@@ -1952,9 +1964,9 @@ pub fn encode_from_template_with_options_and_jump_info<'a>(
     sub_index: usize,
     capture_jump_info: bool,
 ) -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
-    encode_from_template_with_full_options(
+    encode_from_template_with_full_options_inner(
         template,
-        values,
+        values.into(),
         overrides,
         packing,
         sub_index,
@@ -1965,6 +1977,7 @@ pub fn encode_from_template_with_options_and_jump_info<'a>(
 
 /// Clone `template` with overrides, explicit [`crate::encode::packing::EncodeOptions`]
 /// (including optional `quantize_bits` pre-filtering), and optional [`crate::decode::JumpInfo`] capture.
+#[inline]
 pub fn encode_from_template_with_full_options<'a>(
     template: &[u8],
     values: impl Into<InputValues<'a>>,
@@ -1974,7 +1987,26 @@ pub fn encode_from_template_with_full_options<'a>(
     options: crate::encode::packing::EncodeOptions,
     capture_jump_info: bool,
 ) -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
-    let values = values.into();
+    encode_from_template_with_full_options_inner(
+        template,
+        values.into(),
+        overrides,
+        packing,
+        sub_index,
+        options,
+        capture_jump_info,
+    )
+}
+
+fn encode_from_template_with_full_options_inner(
+    template: &[u8],
+    values: InputValues<'_>,
+    overrides: &TemplateOverrides,
+    packing: TemplatePacking,
+    sub_index: usize,
+    options: crate::encode::packing::EncodeOptions,
+    capture_jump_info: bool,
+) -> Result<(Vec<u8>, Option<crate::decode::JumpInfo>), EncodeError> {
     let tpl = extract_template_submessage(template, sub_index)?;
 
     let grid = parse_grib2_grid(tpl.sec3, 0);

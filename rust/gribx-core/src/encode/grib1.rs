@@ -2234,6 +2234,7 @@ fn assemble_grib1_message(
 
 /// Encode a single GRIB Edition 1 message with explicit [`Grib1Packing`] (`Simple`,
 /// `SpectralSimple`, or `SpectralComplex`).
+#[inline]
 pub fn encode_grib1_message_with_packing<'a>(
     values: impl Into<InputValues<'a>>,
     spec: &Grib1EncodeSpec,
@@ -2241,7 +2242,22 @@ pub fn encode_grib1_message_with_packing<'a>(
     bits_per_value: u8,
     decimal_scale_factor: i16,
 ) -> Result<Vec<u8>, EncodeError> {
-    let values = values.into();
+    encode_grib1_message_with_packing_inner(
+        values.into(),
+        spec,
+        packing,
+        bits_per_value,
+        decimal_scale_factor,
+    )
+}
+
+fn encode_grib1_message_with_packing_inner(
+    values: InputValues<'_>,
+    spec: &Grib1EncodeSpec,
+    packing: Grib1Packing,
+    bits_per_value: u8,
+    decimal_scale_factor: i16,
+) -> Result<Vec<u8>, EncodeError> {
     let (expected_points, _, _) = spec.grid.expected_points()?;
     if values.len() != expected_points {
         return Err(EncodeError::GridSizeMismatch {
@@ -2615,13 +2631,22 @@ fn patch_grib1_section1(
 
 /// Clone a GRIB Edition 1 template message, preserving Section 1 local bytes (`sec1[28..]`)
 /// and Section 2 GDS bytes verbatim, applying optional PDS overrides and re-encoding Section 3/4.
+#[inline]
 pub fn encode_grib1_from_template<'a>(
     template: &[u8],
     values: impl Into<InputValues<'a>>,
     overrides: &Grib1TemplateOverrides,
     packing: Grib1TemplatePacking,
 ) -> Result<Vec<u8>, EncodeError> {
-    let values = values.into();
+    encode_grib1_from_template_inner(template, values.into(), overrides, packing)
+}
+
+fn encode_grib1_from_template_inner(
+    template: &[u8],
+    values: InputValues<'_>,
+    overrides: &Grib1TemplateOverrides,
+    packing: Grib1TemplatePacking,
+) -> Result<Vec<u8>, EncodeError> {
     let tpl = parse_grib1_template(template)?;
     let sec2 = tpl.sec2.ok_or_else(|| EncodeError::InvalidTemplate {
         msg: "GRIB1 template missing Section 2 (GDS)".to_string(),
