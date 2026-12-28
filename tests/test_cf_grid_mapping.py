@@ -762,3 +762,193 @@ def test_rotated_ll_nonzero_rotation_and_healpix_lon_first_pyproj_parity() -> No
         crs_sg = cf_crs_from_grid_spec({"grid_type": gt, "earth_radius_m": 6371229.0})
         assert crs_sg is not None
         assert crs_sg["grid_mapping_name"] == "latitude_longitude"
+
+
+def _build_ncep_32769_grib2(
+    *,
+    ni: int,
+    nj: int,
+    lat1: float,
+    lon1: float,
+    centre_lat: float,
+    centre_lon: float,
+    di: float | None,
+    dj: float | None,
+    scan: int,
+    num_points: int,
+    last_lat: float | None = None,
+    last_lon: float | None = None,
+    values: list[int] | None = None,
+) -> bytes:
+    import struct
+
+    def _signed32(val: int) -> int:
+        return (1 << 31) | abs(val) if val < 0 else val
+
+    s1_body = struct.pack(">BHHBBBHBBBBBBB", 1, 7, 0, 38, 0, 1, 2025, 3, 15, 12, 0, 0, 0, 1)
+    s1 = struct.pack(">I", 4 + len(s1_body)) + s1_body
+
+    s3 = bytearray(80)
+    struct.pack_into(">IBBIB", s3, 0, 80, 3, 0, num_points, 0)
+    struct.pack_into(">HB", s3, 12, 32769, 6)
+    struct.pack_into(">IIII", s3, 30, ni, nj, 0, 0xFFFF_FFFF)
+    raw_di = 0xFFFF_FFFF if di is None else round(di * 1_000_000.0)
+    raw_dj = 0xFFFF_FFFF if dj is None else round(dj * 1_000_000.0)
+    raw_last_lat = 0xFFFF_FFFF if last_lat is None else _signed32(round(last_lat * 1_000_000.0))
+    raw_last_lon = 0xFFFF_FFFF if last_lon is None else _signed32(round(last_lon * 1_000_000.0))
+    struct.pack_into(
+        ">IIBIIIIBII",
+        s3,
+        46,
+        _signed32(round(lat1 * 1_000_000.0)),
+        _signed32(round(lon1 * 1_000_000.0)),
+        0x30,
+        _signed32(round(centre_lat * 1_000_000.0)),
+        _signed32(round(centre_lon * 1_000_000.0)),
+        raw_di,
+        raw_dj,
+        scan,
+        raw_last_lat,
+        raw_last_lon,
+    )
+
+    s4 = bytearray(9 + 25)
+    struct.pack_into(">IBHH", s4, 0, len(s4), 4, 0, 0)
+    if values is None:
+        s5 = struct.pack(">IBIHfhhBB", 21, 5, num_points, 0, 280.0, 0, 0, 0, 0)
+        s7 = b"\x00\x00\x00\x05\x07"
+    else:
+        raw_vals = bytes(values)
+        s5 = struct.pack(">IBIHfhhBB", 21, 5, len(raw_vals), 0, 0.0, 0, 0, 8, 0)
+        s7 = struct.pack(">IB", 5 + len(raw_vals), 7) + raw_vals
+    s6 = b"\x00\x00\x00\x06\x06\xff"
+    total = 16 + len(s1) + len(s3) + len(s4) + len(s5) + len(s6) + len(s7) + 4
+    s0 = b"GRIB\x00\x00\x00\x02" + struct.pack(">Q", total)
+    return s0 + s1 + bytes(s3) + bytes(s4) + s5 + s6 + s7 + b"7777"
+
+
+def test_ncep_32769_coordinates_and_cf_crs_pyproj_parity() -> None:
+    """Verify NCEP 3.32769 coordinates, CF-1.8 / WKT2 CRS, and xarray open_dataset for NH and SH."""
+    pyproj = pytest.importorskip("pyproj")
+    import gribx
+    from gribx.cf_crs import cf_crs_from_grid_spec
+
+    cases = [
+        # (label, ni, nj, lat1, lon1, centre_lat, centre_lon, di, dj, scan, num_points)
+        ("nh_h_pts", 4, 3, -7.491, 215.866, 54.0, 254.0, 0.126, 0.108, 0x40, 12),
+        ("nh_v_pts", 4, 3, -7.491, 215.866, 54.0, 254.0, 0.126, 0.108, 0x4E, 12),
+        ("nh_v_reduced", 4, 3, -7.491, 215.866, 54.0, 254.0, 0.126, 0.108, 0x4F, 6),
+        ("sh_h_pts", 4, 3, -45.0, 10.0, -30.0, 20.0, 0.5, 0.4, 0x40, 12),
+    ]
+
+    for label, ni, nj, lat1, lon1, clat, clon, di, dj, scan, npts in cases:
+        raw = _build_ncep_32769_grib2(
+            ni=ni,
+            nj=nj,
+            lat1=lat1,
+            lon1=lon1,
+            centre_lat=clat,
+            centre_lon=clon,
+            di=di,
+            dj=dj,
+            scan=scan,
+            num_points=npts,
+        )
+        idx = gribx.GribIndex.from_bytes(raw)
+        spec = idx.grid_spec(0)
+        coords = idx.grid_coordinates(0)
+        assert coords["kind"] == "regular_2d", label
+        exp_ny = nj - 1 if (scan & 0x01) and (scan & 0x02) else nj
+        exp_nx = ni - 1 if (scan & 0x01) and (scan & 0x08) else ni
+        assert coords["latitudes"].shape == (exp_ny, exp_nx), label
+        assert coords["longitudes"].shape == (exp_ny, exp_nx), label
+
+        crs_attrs = cf_crs_from_grid_spec(spec)
+        assert crs_attrs is not None, label
+        assert crs_attrs["grid_mapping_name"] == "rotated_latitude_longitude", label
+        cf_crs = pyproj.CRS.from_cf(crs_attrs)
+        wkt_crs = pyproj.CRS.from_wkt(crs_attrs["crs_wkt"])
+        assert cf_crs == wkt_crs, label
+
+        geog_crs = pyproj.CRS.from_proj4("+proj=longlat +R=6371229 +no_defs")
+        inv_tf = pyproj.Transformer.from_crs(geog_crs, cf_crs, always_xy=True)
+        fwd_tf = pyproj.Transformer.from_crs(cf_crs, geog_crs, always_xy=True)
+        wbd, sbd = inv_tf.transform(lon1, lat1)
+        dx_off = 0.5 * di if (scan & 0x08) else 0.0
+        dy_off = 0.5 * dj if (scan & 0x02) else 0.0
+        rlons = wbd + np.arange(exp_nx, dtype=np.float64) * di + dx_off
+        rlats = sbd + np.arange(exp_ny, dtype=np.float64) * dj + dy_off
+        rlon_2d, rlat_2d = np.meshgrid(rlons, rlats)
+        lon_crs, lat_crs = fwd_tf.transform(rlon_2d, rlat_2d)
+        np.testing.assert_allclose(lat_crs, coords["latitudes"], atol=1e-11, err_msg=label)
+        dlon = ((lon_crs - coords["longitudes"] + 540.0) % 360.0) - 180.0
+        np.testing.assert_allclose(dlon, 0.0, atol=1e-11, err_msg=label)
+
+        with gribx.open_dataset(raw, cf_grid_mapping=True) as ds:
+            assert "crs" in ds.coords, label
+            assert ds["t"].attrs.get("grid_mapping") == "crs", label
+            assert ds["latitude"].dims == ("y", "x"), label
+            assert ds["longitude"].dims == ("y", "x"), label
+            assert ds["latitude"].shape == (exp_ny, exp_nx), label
+            assert ds["longitude"].shape == (exp_ny, exp_nx), label
+            assert ds["t"].shape == (exp_ny, exp_nx), label
+            np.testing.assert_allclose(ds["latitude"].values, coords["latitudes"], atol=1e-12)
+            np.testing.assert_allclose(ds["longitude"].values, coords["longitudes"], atol=1e-12)
+
+    # Verify scanning flags: alternativeRowScanning=1 (regular & reduced B-grid), jPointsAreConsecutive=1,
+    # iScansNegatively=1, jScansPositively=0, and antimeridian Di fallback
+    raw_alt = _build_ncep_32769_grib2(
+        ni=4,
+        nj=3,
+        lat1=-7.491,
+        lon1=215.866,
+        centre_lat=54.0,
+        centre_lon=254.0,
+        di=0.126,
+        dj=0.108,
+        scan=0x5F,  # j_pos=1, alt_row=1, reduced B-grid (2x3)
+        num_points=6,
+        values=[0, 1, 2, 5, 4, 3],
+    )
+    with gribx.open_dataset(raw_alt, cf_grid_mapping=True) as ds_alt:
+        assert ds_alt["t"].shape == (2, 3)
+        np.testing.assert_allclose(ds_alt["t"].values, np.array([[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]]))
+        c_alt = gribx.GribIndex.from_bytes(raw_alt).grid_coordinates(0)
+        np.testing.assert_allclose(ds_alt["latitude"].values, c_alt["latitudes"], atol=1e-12)
+        np.testing.assert_allclose(ds_alt["longitude"].values, c_alt["longitudes"], atol=1e-12)
+
+    raw_jcon_neg = _build_ncep_32769_grib2(
+        ni=3,
+        nj=2,
+        lat1=-7.491,
+        lon1=215.866,
+        centre_lat=54.0,
+        centre_lon=254.0,
+        di=0.126,
+        dj=0.108,
+        scan=0x80 | 0x20,  # iScansNegatively=1, jScansPositively=0, jPointsAreConsecutive=1
+        num_points=6,
+    )
+    c_jcon = gribx.GribIndex.from_bytes(raw_jcon_neg).grid_coordinates(0)
+    assert c_jcon["kind"] == "regular_2d"
+    assert c_jcon["latitudes"].shape == (3, 2)
+    with gribx.open_dataset(raw_jcon_neg, cf_grid_mapping=True) as ds_jcon:
+        assert ds_jcon["latitude"].dims == ("x", "y")
+        assert ds_jcon["t"].shape == (3, 2)
+
+    raw_am = _build_ncep_32769_grib2(
+        ni=5,
+        nj=2,
+        lat1=0.0,
+        lon1=170.0,
+        centre_lat=0.0,
+        centre_lon=0.0,
+        di=None,
+        dj=None,
+        scan=0x40,
+        num_points=10,
+        last_lat=2.0,
+        last_lon=-170.0,
+    )
+    c_am = gribx.GribIndex.from_bytes(raw_am).grid_coordinates(0)
+    np.testing.assert_allclose(c_am["longitudes"][0], [170.0, 175.0, 180.0, 185.0, 190.0], atol=1e-6)

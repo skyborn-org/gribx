@@ -97,25 +97,43 @@ def _make_unstructured_sec3(
     return bytes(s3)
 
 
-def _make_ncep_32769_sec3() -> bytes:
+def _make_ncep_32769_sec3(
+    *,
+    ni: int = 4,
+    nj: int = 3,
+    num_points: int = 12,
+    lat1_micro: int = -15_000_000,
+    lon1_micro: int = -20_000_000,
+    centre_lat_micro: int = 38_000_000,
+    centre_lon_micro: int = 260_000_000,
+    di_micro: int = 125_000,
+    dj_micro: int = 125_000,
+    scan: int = 0x40,
+    basic_angle: int = 0,
+    subdiv: int = 0xFFFF_FFFF,
+    last_lat_micro: int | None = -30_000_000,
+    last_lon_micro: int | None = 40_000_000,
+) -> bytes:
     s3 = bytearray(80)
-    struct.pack_into(">IBBIB", s3, 0, 80, 3, 0, 12, 0)
+    struct.pack_into(">IBBIB", s3, 0, 80, 3, 0, num_points, 0)
     struct.pack_into(">HB", s3, 12, 32769, 6)
-    struct.pack_into(">II", s3, 30, 4, 3)
+    struct.pack_into(">IIII", s3, 30, ni, nj, basic_angle, subdiv)
     struct.pack_into(
-        ">IIBiiIIB",
+        ">IIBIIIIB",
         s3,
         46,
-        _grib_signed(-15_000_000, 32),
-        _grib_signed(-20_000_000, 32),
+        _grib_signed(lat1_micro, 32),
+        _grib_signed(lon1_micro, 32),
         0x30,
-        38_000_000,
-        260_000_000,
-        125_000,
-        125_000,
-        0x40,
+        _grib_signed(centre_lat_micro, 32),
+        _grib_signed(centre_lon_micro, 32),
+        di_micro,
+        dj_micro,
+        scan,
     )
-    struct.pack_into(">II", s3, 72, _grib_signed(-30_000_000, 32), 40_000_000)
+    raw_last_lat = 0xFFFF_FFFF if last_lat_micro is None else _grib_signed(last_lat_micro, 32)
+    raw_last_lon = 0xFFFF_FFFF if last_lon_micro is None else (last_lon_micro & 0xFFFF_FFFF)
+    struct.pack_into(">II", s3, 72, raw_last_lat, raw_last_lon)
     return bytes(s3)
 
 
@@ -162,7 +180,8 @@ def test_section1_calendar_templates_and_ncep_32769():
         assert meta.get("paleontologicalOffset") == exp_off
 
     msg_ncep = _assemble_grib2(_make_sec1(centre=7), _make_ncep_32769_sec3(), _make_pdt_sec4(0, 25), num_points=12)
-    meta_ncep = gribx.GribIndex.from_bytes(msg_ncep).meta_one(0)
+    idx_ncep = gribx.GribIndex.from_bytes(msg_ncep)
+    meta_ncep = idx_ncep.meta_one(0)
     assert meta_ncep["gridType"] == "ncep_32769"
     assert meta_ncep["centreLatitudeInDegrees"] == pytest.approx(38.0)
     assert meta_ncep["centreLongitudeInDegrees"] == pytest.approx(260.0)
@@ -170,6 +189,35 @@ def test_section1_calendar_templates_and_ncep_32769():
     assert meta_ncep["Dj"] == 125_000
     assert meta_ncep["latitudeOfGridPoints"] == -30_000_000
     assert meta_ncep["longitudeOfGridPoints"] == 40_000_000
+    spec_ncep = idx_ncep.grid_spec(0)
+    assert spec_ncep["scanning_mode"] == 0x40
+    assert spec_ncep["staggered"] is False
+    coords_ncep = idx_ncep.grid_coordinates(0)
+    assert coords_ncep["kind"] == "regular_2d"
+    assert coords_ncep["latitudes"].shape == (3, 4)
+
+    # Reduced B-grid stagger (scan=0x4F) and unequal-row stagger (scan=0x49)
+    msg_red_b = _assemble_grib2(
+        _make_sec1(centre=7),
+        _make_ncep_32769_sec3(num_points=0, scan=0x4F, last_lat_micro=None, last_lon_micro=None),
+        _make_pdt_sec4(0, 25),
+        num_points=6,
+    )
+    idx_red_b = gribx.GribIndex.from_bytes(msg_red_b)
+    assert idx_red_b.grid_spec(0)["staggered"] is True
+    coords_red_b = idx_red_b.grid_coordinates(0)
+    assert coords_red_b["kind"] == "regular_2d"
+    assert coords_red_b["latitudes"].shape == (2, 3)
+
+    msg_uneq = _assemble_grib2(
+        _make_sec1(centre=7),
+        _make_ncep_32769_sec3(num_points=0, scan=0x49, last_lat_micro=None, last_lon_micro=None),
+        _make_pdt_sec4(0, 25),
+        num_points=10,
+    )
+    coords_uneq = gribx.GribIndex.from_bytes(msg_uneq).grid_coordinates(0)
+    assert coords_uneq["kind"] == "reduced_1d"
+    assert coords_uneq["latitudes"].shape == (10,)
 
     # Missing paleontologicalOffset (0xFFFF) must stay absent
     msg_cal_miss = _assemble_grib2(
