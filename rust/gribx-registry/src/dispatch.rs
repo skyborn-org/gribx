@@ -643,13 +643,24 @@ pub fn compute_g2_surface_level(
             let is_tigge = production_status == 4 || production_status == 5;
             sf -= if is_tigge { 6 } else { 9 };
         }
-        while sf < 0 && v != 0.0 {
-            v *= 10.0;
-            sf += 1;
-        }
-        while sf > 0 && v != 0.0 {
-            v /= 10.0;
-            sf -= 1;
+        if sf < 0 && v != 0.0 {
+            let neg = sf.saturating_neg();
+            if neg <= 308 {
+                v *= 10.0_f64.powi(neg as i32);
+            } else {
+                v *= f64::INFINITY;
+            }
+            sf = 0;
+        } else if sf > 0 && v != 0.0 {
+            // Single power-of-10 division avoids ULP drift (e.g. 28/10/10 vs 0.28)
+            while sf > 308 && v != 0.0 {
+                v /= 1e300;
+                sf -= 300;
+            }
+            if v != 0.0 {
+                v /= 10.0_f64.powi(sf as i32);
+            }
+            sf = 0;
         }
         scale_first = Some(sf);
     }

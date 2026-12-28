@@ -56,7 +56,7 @@ def _extract_pair_from_grib_index(
     target_npts: int | None = None,
     target_uuid: str | None = None,
 ) -> tuple[Any, Any] | None:
-    target_uuid_norm = target_uuid.strip().lower() if isinstance(target_uuid, str) else None
+    target_uuid_norm = target_uuid.replace("-", "").strip().lower() if isinstance(target_uuid, str) else None
     metas = coord_idx.metadata()
     for lat_name, lon_name in (("clat", "clon"), ("tlat", "tlon")):
         lat_i: int | None = None
@@ -68,8 +68,8 @@ def _extract_pair_from_grib_index(
             if target_npts is not None and npts is not None and int(npts) != target_npts:
                 continue
             m_uuid = m.get("uuidOfHGrid")
-            m_uuid_norm = m_uuid.strip().lower() if isinstance(m_uuid, str) else ""
-            if target_uuid_norm and m_uuid_norm.replace("-", "").strip("0") and m_uuid_norm != target_uuid_norm:
+            m_uuid_norm = m_uuid.replace("-", "").strip().lower() if isinstance(m_uuid, str) else ""
+            if target_uuid_norm and m_uuid_norm.strip("0") and m_uuid_norm != target_uuid_norm:
                 continue
             sn = m.get("shortName")
             if sn == lat_name and lat_i is None:
@@ -185,7 +185,7 @@ def _resolve_unstructured_coords(
                 grid_hash = str(raw_hash).strip().lower() if raw_hash else None
                 raw_uuid = m.get("uuidOfHGrid")
                 target_uuid = (
-                    raw_uuid.strip().lower()
+                    raw_uuid.replace("-", "").strip().lower()
                     if isinstance(raw_uuid, str) and raw_uuid.replace("-", "").strip("0")
                     else None
                 )

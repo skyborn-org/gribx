@@ -830,6 +830,12 @@ fn diff_submessage_meta_dict<'a, 'py>(
     if m.level.to_bits() != pm.level.to_bits() {
         d.set_item(intern!(py, "level"), m.level)?;
     }
+    if meta.top_level.to_bits() != prev.top_level.to_bits() {
+        d.set_item(intern!(py, "topLevel"), meta.top_level)?;
+    }
+    if meta.bottom_level.to_bits() != prev.bottom_level.to_bits() {
+        d.set_item(intern!(py, "bottomLevel"), meta.bottom_level)?;
+    }
     if m.step_units != pm.step_units {
         d.set_item(intern!(py, "stepUnits"), m.step_units)?;
     }
@@ -1185,6 +1191,8 @@ fn submessage_meta_to_pydict<'a, 'py>(
 
     let d = PyDict::new(py);
     populate_resolved_dict(py, &d, &meta.resolved, cache.as_deref_mut())?;
+    d.set_item(intern!(py, "topLevel"), meta.top_level)?;
+    d.set_item(intern!(py, "bottomLevel"), meta.bottom_level)?;
     let g = &meta.grid;
     d.set_item(intern!(py, "editionNumber"), meta.resolved.edition)?;
     set_step_range_item(
@@ -1430,6 +1438,8 @@ fn submessage_meta_to_pydict<'a, 'py>(
             ProjectionGrid::SpaceView(sv) => {
                 d.set_item(intern!(py, "LapInDegrees"), sv.lap)?;
                 d.set_item(intern!(py, "LopInDegrees"), sv.lop)?;
+                d.set_item(intern!(py, "latitudeOfSubSatellitePointInDegrees"), sv.lap)?;
+                d.set_item(intern!(py, "longitudeOfSubSatellitePointInDegrees"), sv.lop)?;
                 d.set_item(intern!(py, "XpInGridLengths"), sv.xp)?;
                 d.set_item(intern!(py, "YpInGridLengths"), sv.yp)?;
                 d.set_item(intern!(py, "NrInRadiusOfEarth"), sv.nr)?;
@@ -1446,13 +1456,13 @@ fn submessage_meta_to_pydict<'a, 'py>(
                 d.set_item(intern!(py, "YRInMetres"), tm.false_northing)?;
                 d.set_item(intern!(py, "DiInMetres"), tm.di_metres)?;
                 d.set_item(intern!(py, "DjInMetres"), tm.dj_metres)?;
-                d.set_item(intern!(py, "X1InMetres"), tm.x1)?;
-                d.set_item(intern!(py, "Y1InMetres"), tm.y1)?;
-                d.set_item(intern!(py, "X2InMetres"), tm.x2)?;
-                d.set_item(intern!(py, "Y2InMetres"), tm.y2)?;
+                d.set_item(intern!(py, "X1InGridLengths"), tm.x1)?;
+                d.set_item(intern!(py, "Y1InGridLengths"), tm.y1)?;
+                d.set_item(intern!(py, "X2InGridLengths"), tm.x2)?;
+                d.set_item(intern!(py, "Y2InGridLengths"), tm.y2)?;
             }
             ProjectionGrid::Unstructured(u) => {
-                d.set_item(intern!(py, "uuidOfHGrid"), u.uuid_hyphenated())?;
+                d.set_item(intern!(py, "uuidOfHGrid"), u.uuid_hex())?;
                 d.set_item(intern!(py, "numberOfGridUsed"), u.number_of_grid_used)?;
                 d.set_item(
                     intern!(py, "numberOfGridInReference"),
@@ -2123,6 +2133,8 @@ enum NativeKey {
     CfVarName,
     TypeOfLevel,
     Level,
+    TopLevel,
+    BottomLevel,
     StepUnits,
     StepType,
     DataDate,
@@ -2208,9 +2220,19 @@ enum NativeKey {
     Nr,
     Xo,
     Yo,
+    SpaceViewDx,
+    SpaceViewDy,
+    LaR,
+    LoR,
+    LatReferencePoint,
+    LonReferencePoint,
     ScaleFactorAtReferencePoint,
     FalseEasting,
     FalseNorthing,
+    X1InGridLengths,
+    Y1InGridLengths,
+    X2InGridLengths,
+    Y2InGridLengths,
     SatelliteSeries,
     SatelliteNumber,
     InstrumentType,
@@ -2356,6 +2378,8 @@ fn compile_key_spec(item: &str) -> Option<KeySpec> {
         "cfVarName" => (NativeKey::CfVarName, false, false),
         "typeOfLevel" | "levtype" => (NativeKey::TypeOfLevel, false, false),
         "level" | "levelist" => (NativeKey::Level, true, false),
+        "topLevel" => (NativeKey::TopLevel, true, false),
+        "bottomLevel" => (NativeKey::BottomLevel, true, false),
         "stepUnits" => (NativeKey::StepUnits, false, false),
         "stepType" => (NativeKey::StepType, false, false),
         "dataDate" | "date" => (NativeKey::DataDate, false, false),
@@ -2435,17 +2459,27 @@ fn compile_key_spec(item: &str) -> Option<KeySpec> {
         "longitudeOfStretchingPoleInDegrees" => (NativeKey::LonStretchingPole, true, false),
         "standardParallelInDegrees" => (NativeKey::StandardParallel, true, false),
         "centralLongitudeInDegrees" => (NativeKey::CentralLongitude, true, false),
-        "LapInDegrees" => (NativeKey::Lap, true, false),
-        "LopInDegrees" => (NativeKey::Lop, true, false),
+        "LapInDegrees" | "latitudeOfSubSatellitePointInDegrees" => (NativeKey::Lap, true, false),
+        "LopInDegrees" | "longitudeOfSubSatellitePointInDegrees" => (NativeKey::Lop, true, false),
         "XpInGridLengths" => (NativeKey::Xp, true, false),
         "YpInGridLengths" => (NativeKey::Yp, true, false),
         "orientationOfTheGridInDegrees" => (NativeKey::OrientationOfGrid, true, false),
         "NrInRadiusOfEarth" => (NativeKey::Nr, true, false),
         "Xo" => (NativeKey::Xo, false, false),
         "Yo" => (NativeKey::Yo, false, false),
+        "dx" => (NativeKey::SpaceViewDx, false, false),
+        "dy" => (NativeKey::SpaceViewDy, false, false),
+        "LaR" => (NativeKey::LaR, false, false),
+        "LoR" => (NativeKey::LoR, false, false),
+        "latitudeOfReferencePointInDegrees" => (NativeKey::LatReferencePoint, true, false),
+        "longitudeOfReferencePointInDegrees" => (NativeKey::LonReferencePoint, true, false),
         "scaleFactorAtReferencePoint" => (NativeKey::ScaleFactorAtReferencePoint, true, false),
         "XRInMetres" => (NativeKey::FalseEasting, true, false),
         "YRInMetres" => (NativeKey::FalseNorthing, true, false),
+        "X1InGridLengths" => (NativeKey::X1InGridLengths, true, false),
+        "Y1InGridLengths" => (NativeKey::Y1InGridLengths, true, false),
+        "X2InGridLengths" => (NativeKey::X2InGridLengths, true, false),
+        "Y2InGridLengths" => (NativeKey::Y2InGridLengths, true, false),
         "satelliteSeries" => (NativeKey::SatelliteSeries, false, false),
         "satelliteNumber" => (NativeKey::SatelliteNumber, false, false),
         "instrumentType" => (NativeKey::InstrumentType, false, false),
@@ -2835,6 +2869,8 @@ fn eval_key<'a>(
         NativeKey::CfVarName => apply_cast_str(&m.cf_var_name, spec.cast),
         NativeKey::TypeOfLevel => apply_cast_str(&m.type_of_level, spec.cast),
         NativeKey::Level => apply_cast_f64(m.level, spec.cast),
+        NativeKey::TopLevel => apply_cast_f64(meta.top_level, spec.cast),
+        NativeKey::BottomLevel => apply_cast_f64(meta.bottom_level, spec.cast),
         NativeKey::StepUnits => apply_cast_int(m.step_units, spec.cast),
         NativeKey::StepType => apply_cast_str(&m.step_type, spec.cast),
         NativeKey::DataDate => apply_cast_int(m.data_date, spec.cast),
@@ -2982,9 +3018,7 @@ fn eval_key<'a>(
         NativeKey::NumberOfDirections => apply_cast_opt_int(meta.number_of_directions, spec.cast),
         NativeKey::NumberOfFrequencies => apply_cast_opt_int(meta.number_of_frequencies, spec.cast),
         NativeKey::UuidOfHGrid => match g.projection.as_ref() {
-            Some(ProjectionGrid::Unstructured(u)) => {
-                apply_cast_str_owned(u.uuid_hyphenated(), spec.cast)
-            }
+            Some(ProjectionGrid::Unstructured(u)) => apply_cast_str_owned(u.uuid_hex(), spec.cast),
             _ => RawVal::undef(),
         },
         NativeKey::NumberOfGridUsed => apply_cast_opt_int(
@@ -3107,6 +3141,52 @@ fn eval_key<'a>(
             },
             spec.cast,
         ),
+        NativeKey::SpaceViewDx => apply_cast_opt_int(
+            match g.projection.as_ref() {
+                Some(ProjectionGrid::SpaceView(sv)) => Some(i64::from(sv.dx)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::SpaceViewDy => apply_cast_opt_int(
+            match g.projection.as_ref() {
+                Some(ProjectionGrid::SpaceView(sv)) => Some(i64::from(sv.dy)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::LaR => apply_cast_opt_int(
+            match g.projection.as_ref() {
+                Some(ProjectionGrid::TransverseMercator(tm)) => {
+                    Some((tm.lat0 * 1_000_000.0).round() as i64)
+                }
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::LoR => apply_cast_opt_int(
+            match g.projection.as_ref() {
+                Some(ProjectionGrid::TransverseMercator(tm)) => {
+                    Some((tm.lon0 * 1_000_000.0).round() as i64)
+                }
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::LatReferencePoint => apply_cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(ProjectionGrid::TransverseMercator(tm)) => Some(tm.lat0),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::LonReferencePoint => apply_cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(ProjectionGrid::TransverseMercator(tm)) => Some(tm.lon0),
+                _ => None,
+            },
+            spec.cast,
+        ),
         NativeKey::ScaleFactorAtReferencePoint => apply_cast_opt_f64(
             match g.projection.as_ref() {
                 Some(ProjectionGrid::TransverseMercator(tm)) => Some(tm.scale_factor),
@@ -3124,6 +3204,34 @@ fn eval_key<'a>(
         NativeKey::FalseNorthing => apply_cast_opt_f64(
             match g.projection.as_ref() {
                 Some(ProjectionGrid::TransverseMercator(tm)) => Some(tm.false_northing),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::X1InGridLengths => apply_cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(ProjectionGrid::TransverseMercator(tm)) => Some(tm.x1),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::Y1InGridLengths => apply_cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(ProjectionGrid::TransverseMercator(tm)) => Some(tm.y1),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::X2InGridLengths => apply_cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(ProjectionGrid::TransverseMercator(tm)) => Some(tm.x2),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::Y2InGridLengths => apply_cast_opt_f64(
+            match g.projection.as_ref() {
+                Some(ProjectionGrid::TransverseMercator(tm)) => Some(tm.y2),
                 _ => None,
             },
             spec.cast,
@@ -3696,6 +3804,16 @@ fn matches_filter(val: &RawVal<'_>, choice: &FilterScalarValue) -> bool {
 }
 
 #[inline]
+fn matches_uuid_raw_filter(val: &RawVal<'_>, choice: &FilterScalarValue) -> bool {
+    if let (RawVal::Str(a), FilterScalarValue::Str(b)) = (val, choice) {
+        if let (Ok(ua), Ok(ub)) = (parse_uuid_hex(a.as_ref()), parse_uuid_hex(b)) {
+            return ua == ub;
+        }
+    }
+    matches_filter(val, choice)
+}
+
+#[inline]
 fn matches_key_spec_choices(
     meta: &SubmessageMeta,
     spec: KeySpec,
@@ -3710,6 +3828,9 @@ fn matches_key_spec_choices(
             .any(|c| matches_filter(&sn, c) || matches_filter(&pid, c));
     }
     let val = eval_key(meta, spec, lazy_ctx);
+    if spec.key == NativeKey::UuidOfHGrid {
+        return choices.iter().any(|c| matches_uuid_raw_filter(&val, c));
+    }
     choices.iter().any(|c| matches_filter(&val, c))
 }
 
@@ -4038,27 +4159,6 @@ fn eval_dynamic_meta_key<'a>(
     cast: KeyCast,
 ) -> Option<RawVal<'a>> {
     let g = &meta.grid;
-    if let Some(proj) = g.projection.as_ref() {
-        match proj {
-            ProjectionGrid::SpaceView(sv) => match base_key {
-                "dx" => return Some(apply_cast_int(i64::from(sv.dx), cast)),
-                "dy" => return Some(apply_cast_int(i64::from(sv.dy), cast)),
-                _ => {}
-            },
-            ProjectionGrid::TransverseMercator(tm) => match base_key {
-                "latitudeOfReferencePointInDegrees" => return Some(apply_cast_f64(tm.lat0, cast)),
-                "longitudeOfReferencePointInDegrees" => {
-                    return Some(apply_cast_f64(tm.lon0, cast));
-                }
-                "X1InMetres" => return Some(apply_cast_f64(tm.x1, cast)),
-                "Y1InMetres" => return Some(apply_cast_f64(tm.y1, cast)),
-                "X2InMetres" => return Some(apply_cast_f64(tm.x2, cast)),
-                "Y2InMetres" => return Some(apply_cast_f64(tm.y2, cast)),
-                _ => {}
-            },
-            _ => {}
-        }
-    }
     if let Some(ext) = g.ext.as_deref() {
         match ext {
             ExtendedGridInfo::Triangular(t) => match base_key {
@@ -4698,7 +4798,7 @@ impl Drop for GribIndex {
 fn unstructured_uuid_opt(grid: &GridInfo) -> Option<String> {
     if let Some(ProjectionGrid::Unstructured(u)) = grid.projection.as_ref() {
         if u.uuid != [0u8; 16] {
-            return Some(u.uuid_hyphenated());
+            return Some(u.uuid_hex());
         }
     }
     None
@@ -6361,9 +6461,13 @@ impl GribIndex {
                 .by_hash
                 .insert(gh.trim().to_ascii_lowercase(), (lats, lons));
         } else if let Some(u) = uuid {
-            guard
-                .by_uuid
-                .insert(u.trim().to_ascii_lowercase(), (lats, lons));
+            let norm: String = u
+                .trim()
+                .chars()
+                .filter(|&c| c != '-')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            guard.by_uuid.insert(norm, (lats, lons));
         } else {
             guard.default = Some((lats, lons));
         }
@@ -7183,6 +7287,20 @@ fn grid_spec_to_pydict<'py>(
             d.set_item("di", g.di)?;
             d.set_item("dj", g.dj)?;
         }
+        "reduced_ll" => {
+            match g.pl.as_ref() {
+                Some(pl) => d.set_item("pl", PyList::new(py, pl.iter().copied())?)?,
+                None => d.set_item("pl", py.None())?,
+            }
+            d.set_item("ni", g.ni)?;
+            d.set_item("nj", g.nj)?;
+            d.set_item("lat_first", g.lat_first)?;
+            d.set_item("lat_last", g.lat_last)?;
+            d.set_item("lon_first", g.lon_first)?;
+            d.set_item("lon_last", g.lon_last)?;
+            d.set_item("di", g.di)?;
+            d.set_item("dj", g.dj)?;
+        }
         "healpix" => {
             d.set_item("nside", g.n)?;
             d.set_item("ordering", g.ordering_convention.as_deref())?;
@@ -7198,6 +7316,8 @@ fn grid_spec_to_pydict<'py>(
             d.set_item("lon_first", g.lon_first)?;
             d.set_item("lat_last", g.lat_last)?;
             d.set_item("lon_last", g.lon_last)?;
+            d.set_item("di", g.di)?;
+            d.set_item("dj", g.dj)?;
             d.set_item("dx_m", g.dx_metres)?;
             d.set_item("dy_m", g.dy_metres)?;
             d.set_item("lad", g.lad)?;
@@ -10621,11 +10741,11 @@ fn parse_grid_spec(
             let dj_metres = dict_opt_f64(d, &["DjInMetres", "DyInMetres"])?.ok_or_else(|| {
                 PyValueError::new_err("transverse_mercator requires 'DjInMetres'")
             })?;
-            let x1 = dict_opt_f64(d, &["X1InMetres"])?.unwrap_or(false_easting);
-            let y1 = dict_opt_f64(d, &["Y1InMetres"])?.unwrap_or(false_northing);
-            let x2 = dict_opt_f64(d, &["X2InMetres"])?
+            let x1 = dict_opt_f64(d, &["X1InGridLengths", "X1InMetres"])?.unwrap_or(false_easting);
+            let y1 = dict_opt_f64(d, &["Y1InGridLengths", "Y1InMetres"])?.unwrap_or(false_northing);
+            let x2 = dict_opt_f64(d, &["X2InGridLengths", "X2InMetres"])?
                 .unwrap_or_else(|| x1 + ((ni.saturating_sub(1)) as f64) * di_metres);
-            let y2 = dict_opt_f64(d, &["Y2InMetres"])?
+            let y2 = dict_opt_f64(d, &["Y2InGridLengths", "Y2InMetres"])?
                 .unwrap_or_else(|| y1 + ((nj.saturating_sub(1)) as f64) * dj_metres);
             GridSpec::Projection(Box::new(ProjectionGrid::TransverseMercator(
                 TransverseMercatorGrid {

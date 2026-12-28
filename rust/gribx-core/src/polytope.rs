@@ -2435,6 +2435,8 @@ mod tests {
         let resolved = resolve_grib2(Registry::global(), &Grib2Fields::default());
         let make_meta = |hash: &str, offset: usize| SubmessageMeta {
             resolved: resolved.clone(),
+            top_level: 0.0,
+            bottom_level: 0.0,
             grid: GridInfo::default(),
             packing_type: "grid_simple".to_string(),
             bits_per_value: 16,

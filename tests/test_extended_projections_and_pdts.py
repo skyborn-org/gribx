@@ -221,15 +221,16 @@ def test_projections_laea_albers_spaceview_tm_unstructured_stretched_roundtrip(t
     gribx.to_grib(ds_u, u_path, no_warn=True)
     idx_u = gribx.GribIndex.open(str(u_path))
     mu = idx_u.meta_one(0)
+    expected_uuid_hex = test_uuid.replace("-", "")
     assert mu["gridType"] == "unstructured_grid"
-    assert mu["uuidOfHGrid"] == test_uuid
+    assert mu["uuidOfHGrid"] == expected_uuid_hex
     assert mu["numberOfGridUsed"] == 26
-    assert idx_u.build_field_index(["uuidOfHGrid"]) == [((test_uuid,), [0])]
+    assert idx_u.build_field_index(["uuidOfHGrid"]) == [((expected_uuid_hex,), [0])]
 
     gid = eccodes.codes_new_from_message(u_path.read_bytes())
     try:
         assert eccodes.codes_get(gid, "gridType") == "unstructured_grid"
-        assert eccodes.codes_get(gid, "uuidOfHGrid").replace("-", "") == test_uuid.replace("-", "")
+        assert eccodes.codes_get(gid, "uuidOfHGrid") == expected_uuid_hex
     finally:
         eccodes.codes_release(gid)
 
