@@ -1471,15 +1471,20 @@ fn parse_local_time_block(
     f: &mut Grib2Fields,
 ) -> Option<SpecializedPdtInfo> {
     let stat = if matches!(pdt, 95..=98) {
+        // Require the 7-byte localtime_statistical block plus the 2-byte localtime header
+        // before mutating `f.time_ranges` or `f.extra_ints`.
+        if pos + 9 > b.len() {
+            return None;
+        }
         let (next_pos, st) = parse_localtime_statistical_block(b, pos, f)?;
         pos = next_pos;
         Some(st)
     } else {
+        if pos + 2 > b.len() {
+            return None;
+        }
         None
     };
-    if pos + 2 > b.len() {
-        return None;
-    }
     let method = b[pos];
     let n_fc = b[pos + 1];
     pos += 2;
@@ -2052,11 +2057,12 @@ pub(crate) fn parse_grib2_pdt_full(
     pos += 12;
 
     if has_eps_3_after_horiz(pdt) {
-        if pos + 3 <= b.len() {
-            out.number = Some(b[pos + 1] as i64);
-            out.total_number = Some(b[pos + 2] as i64);
-            pos += 3;
+        if pos + 3 > b.len() {
+            return out;
         }
+        out.number = Some(b[pos + 1] as i64);
+        out.total_number = Some(b[pos + 2] as i64);
+        pos += 3;
         if matches!(pdt, 60 | 61) && pos + 7 <= b.len() {
             let rf = parse_reforecast_block(&b[pos..pos + 7], pdt_u16, f);
             pos += 7;
@@ -3520,16 +3526,109 @@ for pdt, kvs in cases:
             }
         }
 
-        // Truncated PDT 4.95 before the 7-byte localtime_statistical block must not panic
-        let mut trunc = vec![0u8; 2 + 3 + 12 + 4];
-        trunc[5] = 103;
-        let mut f_trunc = Grib2Fields {
+        // Truncated PDT 4.95 before or right after the 7-byte localtime_statistical block
+        // must not panic or leave partial statistical time ranges populated.
+        for trunc_len in [2 + 3 + 12 + 4, 2 + 3 + 12 + 7] {
+            let mut trunc = vec![0u8; trunc_len];
+            trunc[5] = 103;
+            let mut f_trunc = Grib2Fields {
+                product_definition_template_number: 95,
+                ..Default::default()
+            };
+            let parsed_trunc = parse_grib2_pdt_full(95, &trunc, 9 + trunc.len(), 0, &mut f_trunc);
+            assert!(parsed_trunc.specialized.is_none());
+            assert!(f_trunc.time_ranges.is_empty());
+            assert!(f_trunc.extra_ints.is_empty());
+        }
+
+        // Truncated EPS block on 4.92 / 4.94 (2 bytes into 3-byte EPS) must not fall through
+        // into parse_local_time_block and misread EPS bytes as localTimeMethod / n_fc.
+        for (pdt, extra_prefix) in [(92i64, 0usize), (94, 5)] {
+            let mut trunc_eps = vec![0u8; 2 + extra_prefix + 3 + 12 + 2];
+            let eps_off = 2 + extra_prefix + 3 + 12;
+            trunc_eps[eps_off] = 3;
+            trunc_eps[eps_off + 1] = 7;
+            let mut f_eps = Grib2Fields {
+                product_definition_template_number: pdt,
+                ..Default::default()
+            };
+            let parsed_eps =
+                parse_grib2_pdt_full(pdt, &trunc_eps, 9 + trunc_eps.len(), 0, &mut f_eps);
+            assert!(parsed_eps.number.is_none(), "PDT 4.{pdt}");
+            assert!(parsed_eps.total_number.is_none(), "PDT 4.{pdt}");
+            assert!(parsed_eps.specialized.is_none(), "PDT 4.{pdt}");
+            assert!(
+                !f_eps.extra_ints.iter().any(|(k, _)| k == "localTimeMethod"),
+                "PDT 4.{pdt}"
+            );
+        }
+
+        // Missingness values (0xFF / u32::MAX) in template.4.localtime_statistical.def
+        let mut body_max = vec![0u8; 2 + 3 + 12 + 7 + 2];
+        body_max[5] = 103;
+        body_max[17..24].copy_from_slice(&[255, 255, 255, 255, 255, 255, 255]);
+        body_max[24..26].copy_from_slice(&[255, 0]);
+        let mut f_max = Grib2Fields {
+            centre: 98,
+            tables_version: 34,
             product_definition_template_number: 95,
             ..Default::default()
         };
-        let parsed_trunc = parse_grib2_pdt_full(95, &trunc, 9 + trunc.len(), 0, &mut f_trunc);
-        assert!(parsed_trunc.specialized.is_none());
-        assert!(f_trunc.time_ranges.is_empty());
+        let p_max = parse_grib2_pdt_full(95, &body_max, 9 + body_max.len(), 0, &mut f_max);
+        let Some(SpecializedPdtInfo::LocalTime(ref lt_max)) = p_max.specialized else {
+            panic!("expected LocalTime");
+        };
+        assert_eq!(lt_max.type_of_statistical_processing, Some(255));
+        assert_eq!(lt_max.indicator_of_unit_for_time_range, Some(255));
+        assert_eq!(lt_max.length_of_time_range, Some(u32::MAX));
+        assert_eq!(
+            lt_max.number_of_statistically_processed_fields_for_local_time,
+            Some(255)
+        );
+        assert_eq!(
+            gribx_registry::dispatch::resolve_grib2(reg, &f_max).step_type,
+            "instant"
+        );
+
+        // PDT 4.96 with n_fc == 2 localTimeForecastList entries
+        let mut body_nfc = vec![0u8; 2 + 3 + 12 + 3 + 7 + 2 + 2 * 18];
+        body_nfc[5] = 103;
+        body_nfc[17..20].copy_from_slice(&[3, 4, 20]); // eps
+        body_nfc[20..27].copy_from_slice(&[1, 1, 0, 0, 0, 6, 3]); // localtime_statistical
+        body_nfc[27] = 1; // localTimeMethod
+        body_nfc[28] = 2; // n_fc = 2
+        for (idx, (hr, ft)) in [(0u8, 12u32), (6u8, 18u32)].into_iter().enumerate() {
+            let off = 29 + idx * 18;
+            body_nfc[off..off + 2].copy_from_slice(&2024u16.to_be_bytes());
+            body_nfc[off + 2] = 6;
+            body_nfc[off + 3] = 1;
+            body_nfc[off + 4] = hr;
+            body_nfc[off + 7] = 1;
+            body_nfc[off + 8..off + 12].copy_from_slice(&ft.to_be_bytes());
+            body_nfc[off + 12] = 1;
+            body_nfc[off + 13] = 1;
+            body_nfc[off + 14..off + 18].copy_from_slice(&6u32.to_be_bytes());
+        }
+        let mut f_nfc = Grib2Fields {
+            centre: 98,
+            tables_version: 34,
+            product_definition_template_number: 96,
+            ..Default::default()
+        };
+        let p_nfc = parse_grib2_pdt_full(96, &body_nfc, 9 + body_nfc.len(), 0, &mut f_nfc);
+        let Some(SpecializedPdtInfo::LocalTime(ref lt_nfc)) = p_nfc.specialized else {
+            panic!("expected LocalTime");
+        };
+        assert_eq!(lt_nfc.type_of_statistical_processing, Some(1));
+        assert_eq!(lt_nfc.length_of_time_range, Some(6));
+        assert_eq!(lt_nfc.number_of_forecasts_used_in_local_time, 2);
+        assert_eq!(lt_nfc.forecasts.len(), 2);
+        assert_eq!(lt_nfc.forecasts[0].year, 2024);
+        assert_eq!(lt_nfc.forecasts[0].hour, 0);
+        assert_eq!(lt_nfc.forecasts[0].forecast_time, 12);
+        assert_eq!(lt_nfc.forecasts[1].hour, 6);
+        assert_eq!(lt_nfc.forecasts[1].forecast_time, 18);
+        assert_eq!(lt_nfc.forecasts[1].time_increment, 6);
     }
 
     #[test]
