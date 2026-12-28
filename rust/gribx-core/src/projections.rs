@@ -1546,15 +1546,20 @@ pub struct UnstructuredGrid {
     pub uuid: [u8; 16],
 }
 
+/// Format a 16-byte UUID as 32 lowercase hexadecimal characters.
+pub fn format_uuid_hex(bytes: &[u8; 16]) -> String {
+    let mut s = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
 impl UnstructuredGrid {
     /// Format `uuid` as 32 lowercase hexadecimal characters.
     pub fn uuid_hex(&self) -> String {
-        let mut s = String::with_capacity(32);
-        for b in &self.uuid {
-            use std::fmt::Write;
-            let _ = write!(&mut s, "{b:02x}");
-        }
-        s
+        format_uuid_hex(&self.uuid)
     }
 
     /// Format `uuid` in canonical `8-4-4-4-12` hyphenated lowercase UUID form.
