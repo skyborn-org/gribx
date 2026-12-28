@@ -461,7 +461,10 @@ fn estimate_job_output_bytes(job: &EncodeJob<'_>) -> usize {
             spec,
             packing,
             ..
-        } => 256 + spec.pv.len() * 4 + estimate_sections_5_6_7_len(values.len(), *packing),
+        } => {
+            256 + spec.vertical_tail_len_bytes()
+                + estimate_sections_5_6_7_len(values.len(), *packing)
+        }
         EncodeJob::FromTemplate {
             template,
             values,

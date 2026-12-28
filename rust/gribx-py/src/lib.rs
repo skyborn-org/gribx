@@ -75,20 +75,20 @@ use gribx_core::{
     plan_submessage_byte_ranges, plan_submessage_byte_ranges_with_options, probe_file,
     probe_zip_central_directory_from_source_with_options, read_zip_entry_from_source,
     resolve_zip_entry_data_offset, scan_files_metadata_parallel_with_options,
-    scan_headers_from_source, step_type_to_stat_proc, validate_grib_bytes, validate_grib_files,
-    validate_grid_hash, vertical_coordinate_system_and_units, AlbersGrid, ByteRangeSource,
-    ByteSpan, CmpOp, CompactDecodeResult, CompactDtype, CompactValues, CompareConfig, DecodeError,
-    DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec, ExtendedPdtSpec, FilterClause,
-    FilterConfig, FilterError, FilterPredicate, FilterReport, FilterScalarValue, FilterValue,
-    GeoPolygon, Grib1EncodeSpec, Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec,
-    InputValues, InspectOptions, JumpInfo, JumpInfoKind, JumpPlan, JumpStats,
-    LambertAzimuthalEqualAreaGrid, LsmConstraint, NearestDecodeStats, NearestPoint, OutputSlice,
-    PackingSpec, PolygonPlan, PositionedFileSource, ProjectionGrid, RangeSpec, RepackConfig,
-    ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid,
-    StretchedRotatedKind, SubmessageByteRange, SubmessageMeta, SubmessageRef,
-    TransverseMercatorGrid, UnstructuredGrid, ValidateFileReport, VirtualChunkRef, VirtualVarSpec,
-    WavelengthIntervalSpec, WhereClause, ZipCentralDirEntry, ZipProbeOptions,
-    DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
+    scan_headers_from_source, step_type_to_stat_proc, uuid_hex_eq, validate_grib_bytes,
+    validate_grib_files, validate_grid_hash, vertical_coordinate_system_and_units, AlbersGrid,
+    ByteRangeSource, ByteSpan, CmpOp, CompactDecodeResult, CompactDtype, CompactValues,
+    CompareConfig, DecodeError, DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec,
+    ExtendedPdtSpec, FilterClause, FilterConfig, FilterError, FilterPredicate, FilterReport,
+    FilterScalarValue, FilterValue, GenVertHeightCoords, GeoPolygon, Grib1EncodeSpec,
+    Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec, InputValues, InspectOptions,
+    JumpInfo, JumpInfoKind, JumpPlan, JumpStats, LambertAzimuthalEqualAreaGrid, LsmConstraint,
+    NearestDecodeStats, NearestPoint, OutputSlice, PackingSpec, PolygonPlan, PositionedFileSource,
+    ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid,
+    StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind, SubmessageByteRange,
+    SubmessageMeta, SubmessageRef, TransverseMercatorGrid, UnstructuredGrid, ValidateFileReport,
+    VirtualChunkRef, VirtualVarSpec, WavelengthIntervalSpec, WhereClause, ZipCentralDirEntry,
+    ZipProbeOptions, DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
 };
 use gribx_registry::{
     resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface, Grib1Fields, Grib2Fields,
@@ -1180,6 +1180,8 @@ fn submessage_meta_to_pydict<'a, 'py>(
                 && meta.md5_grid_section == prev_meta.md5_grid_section
                 && grid_eq_simple(&meta.grid, &prev_meta.grid)
                 && opt_arc_eq(&meta.pv, &prev_meta.pv)
+                && meta.gen_vert_height_coords == prev_meta.gen_vert_height_coords
+                && meta.pv_present() == prev_meta.pv_present()
                 && meta.local == prev_meta.local
             {
                 let d = diff_submessage_meta_dict(py, meta, prev_meta, &prev_dict, Some(c))?;
@@ -1246,10 +1248,7 @@ fn submessage_meta_to_pydict<'a, 'py>(
         meta.number_of_coded_values,
     )?;
     d.set_item(intern!(py, "PLPresent"), i64::from(g.pl.is_some()))?;
-    d.set_item(
-        intern!(py, "PVPresent"),
-        i64::from(g.nv > 0 || meta.pv.is_some()),
-    )?;
+    d.set_item(intern!(py, "PVPresent"), i64::from(meta.pv_present()))?;
     set_str_item(&d, py, intern!(py, "gridType"), &g.grid_type, &mut cache)?;
     set_str_item(
         &d,
@@ -1345,6 +1344,11 @@ fn submessage_meta_to_pydict<'a, 'py>(
             None => PyList::new(py, pv.iter().copied())?,
         };
         d.set_item(intern!(py, "pv"), py_pv)?;
+    }
+    if let Some(gv) = meta.gen_vert_height_coords.as_ref() {
+        d.set_item(intern!(py, "nlev"), gv.nlev)?;
+        d.set_item(intern!(py, "numberOfVGridUsed"), gv.number_of_vgrid_used)?;
+        d.set_item(intern!(py, "uuidOfVGrid"), gv.uuid_hex())?;
     }
     if let Some(j) = g.j_param {
         d.set_item(intern!(py, "J"), j)?;
@@ -2204,6 +2208,9 @@ enum NativeKey {
     FrequencyNumber,
     NumberOfDirections,
     NumberOfFrequencies,
+    Nlev,
+    NumberOfVGridUsed,
+    UuidOfVGrid,
     UuidOfHGrid,
     NumberOfGridUsed,
     NumberOfGridInReference,
@@ -2451,6 +2458,9 @@ fn compile_key_spec(item: &str) -> Option<KeySpec> {
         "frequencyNumber" => (NativeKey::FrequencyNumber, false, false),
         "numberOfDirections" => (NativeKey::NumberOfDirections, false, false),
         "numberOfFrequencies" => (NativeKey::NumberOfFrequencies, false, false),
+        "nlev" => (NativeKey::Nlev, true, false),
+        "numberOfVGridUsed" => (NativeKey::NumberOfVGridUsed, true, false),
+        "uuidOfVGrid" => (NativeKey::UuidOfVGrid, false, false),
         "uuidOfHGrid" => (NativeKey::UuidOfHGrid, false, false),
         "numberOfGridUsed" => (NativeKey::NumberOfGridUsed, false, false),
         "numberOfGridInReference" => (NativeKey::NumberOfGridInReference, false, false),
@@ -2853,7 +2863,7 @@ fn eval_key<'a>(
             spec.cast,
         ),
         NativeKey::PlPresent => apply_cast_int(i64::from(g.pl.is_some()), spec.cast),
-        NativeKey::PvPresent => apply_cast_int(i64::from(g.nv > 0 || meta.pv.is_some()), spec.cast),
+        NativeKey::PvPresent => apply_cast_int(i64::from(meta.pv_present()), spec.cast),
         NativeKey::Centre => apply_cast_str(&m.centre, spec.cast),
         NativeKey::CentreDescription => apply_cast_str(&m.centre_description, spec.cast),
         NativeKey::SubCentre => apply_cast_int(m.sub_centre, spec.cast),
@@ -2971,8 +2981,8 @@ fn eval_key<'a>(
             None => RawVal::undef(),
         },
         NativeKey::Pv => match &meta.pv {
-            Some(pv) => RawVal::F64List(pv),
-            None => RawVal::undef(),
+            Some(pv) if meta.pv_present() => RawVal::F64List(pv),
+            _ => RawVal::undef(),
         },
         NativeKey::J => apply_cast_opt_int(g.j_param.map(i64::from), spec.cast),
         NativeKey::K => apply_cast_opt_int(g.k_param.map(i64::from), spec.cast),
@@ -3017,6 +3027,18 @@ fn eval_key<'a>(
         NativeKey::FrequencyNumber => apply_cast_opt_int(meta.frequency_number, spec.cast),
         NativeKey::NumberOfDirections => apply_cast_opt_int(meta.number_of_directions, spec.cast),
         NativeKey::NumberOfFrequencies => apply_cast_opt_int(meta.number_of_frequencies, spec.cast),
+        NativeKey::Nlev => {
+            apply_cast_opt_f64(meta.gen_vert_height_coords.map(|gv| gv.nlev), spec.cast)
+        }
+        NativeKey::NumberOfVGridUsed => apply_cast_opt_f64(
+            meta.gen_vert_height_coords
+                .map(|gv| gv.number_of_vgrid_used),
+            spec.cast,
+        ),
+        NativeKey::UuidOfVGrid => match meta.gen_vert_height_coords.as_ref() {
+            Some(gv) => apply_cast_str_owned(gv.uuid_hex(), spec.cast),
+            None => RawVal::undef(),
+        },
         NativeKey::UuidOfHGrid => match g.projection.as_ref() {
             Some(ProjectionGrid::Unstructured(u)) => apply_cast_str_owned(u.uuid_hex(), spec.cast),
             _ => RawVal::undef(),
@@ -3806,8 +3828,8 @@ fn matches_filter(val: &RawVal<'_>, choice: &FilterScalarValue) -> bool {
 #[inline]
 fn matches_uuid_raw_filter(val: &RawVal<'_>, choice: &FilterScalarValue) -> bool {
     if let (RawVal::Str(a), FilterScalarValue::Str(b)) = (val, choice) {
-        if let (Ok(ua), Ok(ub)) = (parse_uuid_hex(a.as_ref()), parse_uuid_hex(b)) {
-            return ua == ub;
+        if let Some(matched) = uuid_hex_eq(a.as_ref(), b) {
+            return matched;
         }
     }
     matches_filter(val, choice)
@@ -3828,7 +3850,7 @@ fn matches_key_spec_choices(
             .any(|c| matches_filter(&sn, c) || matches_filter(&pid, c));
     }
     let val = eval_key(meta, spec, lazy_ctx);
-    if spec.key == NativeKey::UuidOfHGrid {
+    if matches!(spec.key, NativeKey::UuidOfHGrid | NativeKey::UuidOfVGrid) {
         return choices.iter().any(|c| matches_uuid_raw_filter(&val, c));
     }
     choices.iter().any(|c| matches_filter(&val, c))
@@ -7713,23 +7735,29 @@ fn populate_vertical_entry<'py>(
     levels: &[f64],
     nv: usize,
     pv: Option<&[f64]>,
+    gen_vert: Option<GenVertHeightCoords>,
 ) -> PyResult<()> {
     let (coord_system, units) = vertical_coordinate_system_and_units(tol);
-    let n_model_levels = if nv >= 2 && nv % 2 == 0 {
+    let is_hybrid = tol == "hybrid";
+    let n_model_levels = if is_hybrid && nv >= 2 && nv % 2 == 0 {
         Some(nv / 2 - 1)
     } else {
         None
     };
-    let (ak, bk) = match pv {
-        Some(pv_slice) if nv >= 2 && nv % 2 == 0 && pv_slice.len() >= nv => {
-            let half = nv / 2;
-            (Some(&pv_slice[..half]), Some(&pv_slice[half..nv]))
+    let (ak, bk) = if is_hybrid {
+        match pv {
+            Some(pv_slice) if nv >= 2 && nv % 2 == 0 && pv_slice.len() >= nv => {
+                let half = nv / 2;
+                (Some(&pv_slice[..half]), Some(&pv_slice[half..nv]))
+            }
+            Some(pv_slice) if pv_slice.len() >= 2 && pv_slice.len() % 2 == 0 => {
+                let half = pv_slice.len() / 2;
+                (Some(&pv_slice[..half]), Some(&pv_slice[half..]))
+            }
+            _ => (None, None),
         }
-        Some(pv_slice) if pv_slice.len() >= 2 && pv_slice.len() % 2 == 0 => {
-            let half = pv_slice.len() / 2;
-            (Some(&pv_slice[..half]), Some(&pv_slice[half..]))
-        }
-        _ => (None, None),
+    } else {
+        (None, None)
     };
 
     d.set_item("type_of_level", tol)?;
@@ -7749,6 +7777,15 @@ fn populate_vertical_entry<'py>(
     match bk {
         Some(s) => d.set_item("bk", PyList::new(py, s.iter().copied())?)?,
         None => d.set_item("bk", py.None())?,
+    }
+    if let Some(gv) = gen_vert {
+        d.set_item("nlev", gv.nlev)?;
+        d.set_item("numberOfVGridUsed", gv.number_of_vgrid_used)?;
+        d.set_item("uuidOfVGrid", gv.uuid_hex())?;
+    } else {
+        d.set_item("nlev", py.None())?;
+        d.set_item("numberOfVGridUsed", py.None())?;
+        d.set_item("uuidOfVGrid", py.None())?;
     }
     Ok(())
 }
@@ -7812,6 +7849,7 @@ fn vertical_coords_to_pydict<'py>(
         levels: Vec<f64>,
         nv: usize,
         pv: Option<Vec<f64>>,
+        gen_vert: Option<GenVertHeightCoords>,
     }
 
     let mut groups: HashMap<&str, VerticalGroup<'_>> = HashMap::new();
@@ -7829,6 +7867,7 @@ fn vertical_coords_to_pydict<'py>(
             levels: Vec::new(),
             nv: meta.grid.nv,
             pv: None,
+            gen_vert: None,
         });
         let lvl = meta.resolved.level;
         let bits = if lvl == 0.0 { 0.0_f64 } else { lvl }.to_bits();
@@ -7838,10 +7877,13 @@ fn vertical_coords_to_pydict<'py>(
         if group.nv == 0 && meta.grid.nv > 0 {
             group.nv = meta.grid.nv;
         }
-        if group.pv.is_none() {
+        if group.gen_vert.is_none() && meta.gen_vert_height_coords.is_some() {
+            group.gen_vert = meta.gen_vert_height_coords;
+        }
+        if group.pv.is_none() && meta.pv_present() {
             if let Some(ref pv) = meta.pv {
                 group.pv = Some(pv.to_vec());
-            } else if meta.grid.nv > 0 {
+            } else {
                 group.pv = file.read_submessage_pv(map_orig_idx(orig_indices, i));
             }
         }
@@ -7865,6 +7907,7 @@ fn vertical_coords_to_pydict<'py>(
         &primary.levels,
         primary.nv,
         primary.pv.as_deref(),
+        primary.gen_vert,
     )?;
 
     if index.is_none() && groups.len() > 1 {
@@ -7878,7 +7921,15 @@ fn vertical_coords_to_pydict<'py>(
         for tol in sorted_types {
             let grp = &groups[tol];
             let entry = PyDict::new(py);
-            populate_vertical_entry(py, &entry, grp.tol, &grp.levels, grp.nv, grp.pv.as_deref())?;
+            populate_vertical_entry(
+                py,
+                &entry,
+                grp.tol,
+                &grp.levels,
+                grp.nv,
+                grp.pv.as_deref(),
+                grp.gen_vert,
+            )?;
             by_type.set_item(tol, entry)?;
         }
         out.set_item("by_type", by_type)?;
@@ -8659,6 +8710,9 @@ fn surface_code_to_type_of_level(code: u8) -> Option<&'static str> {
         105 => Some("hybrid"),
         106 => Some("depthBelowLand"),
         109 => Some("potentialVorticity"),
+        118 => Some("hybridHeight"),
+        150 => Some("generalVertical"),
+        160 => Some("depthBelowSea"),
         _ => None,
     }
 }
@@ -9081,6 +9135,15 @@ fn parse_template_overrides(
     ov.scaled_value_of_second_fixed_surface =
         parse_nullable_u32(ko, meta, &["scaledValueOfSecondFixedSurface"])?;
     ov.second_level = ko_then_meta_f64(ko, meta, &["secondLevel", "bottomLevel", "level2"])?;
+    let ko_switched_away_from_gv = ko
+        .and_then(|d| dict_opt_str(d, &["typeOfLevel"]).ok().flatten())
+        .is_some_and(|tol| !matches!(tol.as_str(), "generalVertical" | "generalVerticalLayer"));
+    let gv_meta = if ko_switched_away_from_gv { None } else { meta };
+    ov.nlev = ko_then_meta_f64(ko, gv_meta, &["nlev"])?;
+    ov.number_of_vgrid_used = ko_then_meta_f64(ko, gv_meta, &["numberOfVGridUsed"])?;
+    ov.uuid_of_vgrid = ko_then_meta_str(ko, gv_meta, &["uuidOfVGrid"])?
+        .map(|s| parse_uuid_hex(&s).map_err(encode_err_to_py))
+        .transpose()?;
 
     // Section 4 (time / step / statistical)
     if let Some(su_obj) = ko_then_meta_item(ko, meta, &["stepUnits", "indicatorOfUnitOfTimeRange"])?
@@ -9438,7 +9501,14 @@ fn parse_grib2_encode_spec(
         }
     } else if matches!(
         type_of_level.as_deref(),
-        Some("depthBelowLandLayer" | "isobaricLayer" | "sigmaLayer" | "hybridLayer")
+        Some(
+            "depthBelowLandLayer"
+                | "depthBelowSeaLayer"
+                | "isobaricLayer"
+                | "sigmaLayer"
+                | "hybridLayer"
+                | "generalVerticalLayer"
+        )
     ) {
         let tol = type_of_level.as_deref().unwrap_or("surface");
         let top = dict_opt_f64(d, &["topLevel"])?.or(level_val).unwrap_or(0.0);
@@ -9487,6 +9557,35 @@ fn parse_grib2_encode_spec(
     if let Some(pv_obj) = dict_opt_item(d, &["pv"])? {
         let pv_f64 = extract_f64_values(&pv_obj)?;
         spec.pv = pv_f64.into_iter().map(|v| v as f32).collect();
+    }
+
+    let nlev_opt = dict_opt_f64(d, &["nlev"])?;
+    let vgrid_used_opt = dict_opt_f64(d, &["numberOfVGridUsed"])?;
+    let uuid_vgrid_opt = dict_opt_str(d, &["uuidOfVGrid"])?
+        .map(|s| parse_uuid_hex(&s).map_err(encode_err_to_py))
+        .transpose()?;
+    if nlev_opt.is_some() || vgrid_used_opt.is_some() || uuid_vgrid_opt.is_some() {
+        if spec.type_of_first_fixed_surface != 150 {
+            return Err(PyValueError::new_err(
+                "nlev/numberOfVGridUsed/uuidOfVGrid require typeOfFirstFixedSurface == 150",
+            ));
+        }
+        spec.gen_vert_height_coords = Some(GenVertHeightCoords {
+            nlev: nlev_opt.unwrap_or(0.0),
+            number_of_vgrid_used: vgrid_used_opt.unwrap_or(0.0),
+            uuid_of_vgrid: uuid_vgrid_opt.unwrap_or([0u8; 16]),
+        });
+    } else if spec.type_of_first_fixed_surface == 150 {
+        spec.gen_vert_height_coords = Some(GenVertHeightCoords {
+            nlev: 0.0,
+            number_of_vgrid_used: 0.0,
+            uuid_of_vgrid: [0u8; 16],
+        });
+    }
+    if spec.type_of_first_fixed_surface == 150 && !spec.pv.is_empty() {
+        return Err(PyValueError::new_err(
+            "pv cannot be combined with typeOfFirstFixedSurface == 150 (PVPresent=0)",
+        ));
     }
 
     spec.extended_pdt = parse_extended_pdt_spec(d, &spec)?;

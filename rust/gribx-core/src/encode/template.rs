@@ -13,7 +13,7 @@ use crate::encode::packing::{
 };
 use crate::encode::sections::{build_section0, encode_surface_level, step_type_to_stat_proc};
 use crate::error::EncodeError;
-use crate::grid::parse_grib2_grid;
+use crate::grid::{parse_grib2_gen_vert_height_coords_with_surface, parse_grib2_grid};
 
 /// All GRIB2 override keys supported by [`TemplateOverrides`] and template cloning.
 pub const SUPPORTED_TEMPLATE_OVERRIDE_KEYS: &[&str] = &[
@@ -58,6 +58,9 @@ pub const SUPPORTED_TEMPLATE_OVERRIDE_KEYS: &[&str] = &[
     "secondLevel",
     "bottomLevel",
     "level2",
+    "nlev",
+    "numberOfVGridUsed",
+    "uuidOfVGrid",
     // Section 4 (time / step / statistical)
     "stepUnits",
     "indicatorOfUnitOfTimeRange",
@@ -116,6 +119,9 @@ pub struct TemplateOverrides {
     pub scale_factor_of_second_fixed_surface: Option<Option<i8>>,
     pub scaled_value_of_second_fixed_surface: Option<Option<u32>>,
     pub second_level: Option<f64>,
+    pub nlev: Option<f64>,
+    pub number_of_vgrid_used: Option<f64>,
+    pub uuid_of_vgrid: Option<[u8; 16]>,
     // Section 4 (step & statistical)
     pub step_units: Option<u8>,
     pub start_step: Option<i32>,
@@ -165,6 +171,9 @@ impl TemplateOverrides {
             || self.scale_factor_of_second_fixed_surface.is_some()
             || self.scaled_value_of_second_fixed_surface.is_some()
             || self.second_level.is_some()
+            || self.nlev.is_some()
+            || self.number_of_vgrid_used.is_some()
+            || self.uuid_of_vgrid.is_some()
             || self.step_units.is_some()
             || self.start_step.is_some()
             || self.end_step.is_some()
@@ -840,14 +849,90 @@ fn isobaric_surface_is_pa(s4: &[u8], pos: usize) -> bool {
 }
 
 #[inline]
-fn layer_type_of_level_to_grib2_surface(tol: &str) -> Option<(u8, f64)> {
-    match tol {
-        "depthBelowLandLayer" => Some((106, 1.0)),
-        "isobaricLayer" => Some((100, 100.0)),
-        "sigmaLayer" => Some((104, 1.0)),
-        "hybridLayer" => Some((105, 1.0)),
-        _ => None,
+fn surface_supports_nv(surface_type: u8) -> bool {
+    matches!(surface_type, 104 | 105 | 118 | 150 | 160)
+}
+
+fn strip_sec4_vertical_tail(
+    s4: &mut Vec<u8>,
+    old_nv: usize,
+    min_body_len: usize,
+    pdt: u16,
+) -> Result<(), EncodeError> {
+    if old_nv == 0 {
+        return Ok(());
     }
+    let tail_bytes = old_nv.saturating_mul(4);
+    if s4.len() < min_body_len.saturating_add(tail_bytes) {
+        return Err(EncodeError::InvalidTemplate {
+            msg: format!(
+                "template Section 4.{pdt} truncated before NV={old_nv} vertical coordinates"
+            ),
+        });
+    }
+    s4.truncate(s4.len() - tail_bytes);
+    Ok(())
+}
+
+fn patch_sec4_vertical_tail(
+    s4: &mut Vec<u8>,
+    orig_t1: u8,
+    new_t1: u8,
+    old_nv: usize,
+    min_body_len: usize,
+    pdt: u16,
+    overrides: &TemplateOverrides,
+) -> Result<(), EncodeError> {
+    let has_gv_override = overrides.nlev.is_some()
+        || overrides.number_of_vgrid_used.is_some()
+        || overrides.uuid_of_vgrid.is_some();
+
+    if new_t1 == 150 {
+        if orig_t1 == 150 && old_nv == 6 && !has_gv_override {
+            return Ok(());
+        }
+        let existing = if orig_t1 == 150 {
+            parse_grib2_gen_vert_height_coords_with_surface(s4, Some(150))
+        } else {
+            None
+        };
+        strip_sec4_vertical_tail(s4, old_nv, min_body_len, pdt)?;
+        let nlev = overrides
+            .nlev
+            .or_else(|| existing.map(|e| e.nlev))
+            .unwrap_or(0.0);
+        let vgrid_used = overrides
+            .number_of_vgrid_used
+            .or_else(|| existing.map(|e| e.number_of_vgrid_used))
+            .unwrap_or(0.0);
+        let uuid = overrides
+            .uuid_of_vgrid
+            .or_else(|| existing.map(|e| e.uuid_of_vgrid))
+            .unwrap_or([0u8; 16]);
+        s4[5..7].copy_from_slice(&6u16.to_be_bytes());
+        s4.extend_from_slice(&(nlev as f32).to_be_bytes());
+        s4.extend_from_slice(&(vgrid_used as f32).to_be_bytes());
+        s4.extend_from_slice(&uuid);
+        let new_len = (s4.len() as u32).to_be_bytes();
+        s4[0..4].copy_from_slice(&new_len);
+        return Ok(());
+    }
+
+    if has_gv_override {
+        return Err(EncodeError::InvalidParameter {
+            msg: "nlev/numberOfVGridUsed/uuidOfVGrid require typeOfFirstFixedSurface == 150"
+                .to_string(),
+        });
+    }
+
+    if old_nv > 0 && orig_t1 != new_t1 && (orig_t1 == 150 || !surface_supports_nv(new_t1)) {
+        strip_sec4_vertical_tail(s4, old_nv, min_body_len, pdt)?;
+        s4[5..7].copy_from_slice(&0u16.to_be_bytes());
+        let new_len = (s4.len() as u32).to_be_bytes();
+        s4[0..4].copy_from_slice(&new_len);
+    }
+
+    Ok(())
 }
 
 fn patch_section1(s1: &mut [u8], overrides: &TemplateOverrides) -> Result<(), EncodeError> {
@@ -1243,8 +1328,11 @@ fn patch_section4(
         || overrides.scale_factor_of_second_fixed_surface.is_some()
         || overrides.scaled_value_of_second_fixed_surface.is_some()
         || overrides.second_level.is_some();
+    let has_gen_vert = overrides.nlev.is_some()
+        || overrides.number_of_vgrid_used.is_some()
+        || overrides.uuid_of_vgrid.is_some();
 
-    if has_first_surface || has_second_surface {
+    if has_first_surface || has_second_surface || has_gen_vert {
         let surf_pos = layout.surf_pos.ok_or_else(|| EncodeError::InvalidParameter {
             msg: format!(
                 "cannot override fixed surface level on template Section 4.{pdt} (template has no fixed surfaces)"
@@ -1258,20 +1346,22 @@ fn patch_section4(
 
         let orig_t1 = s4[surf_pos];
         let orig_t2 = s4[surf_pos + 6];
+        let old_nv = u16_be(&s4[5..7]) as usize;
         let first_was_pa = orig_t1 == 100 && isobaric_surface_is_pa(s4, surf_pos);
         let second_was_pa = orig_t2 == 100 && isobaric_surface_is_pa(s4, surf_pos + 6);
 
         if let Some(tol) = overrides.type_of_level.as_deref() {
-            let (surf_type, mult, is_layer) =
-                if let Some((s, m)) = type_of_level_to_grib2_surface(tol) {
-                    (s, m, false)
-                } else if let Some((s, m)) = layer_type_of_level_to_grib2_surface(tol) {
-                    (s, m, true)
-                } else {
-                    return Err(EncodeError::InvalidParameter {
-                        msg: format!("unsupported GRIB2 typeOfLevel '{tol}'"),
-                    });
-                };
+            let (surf_type, mult, is_layer) = if let Some((s, m)) =
+                type_of_level_to_grib2_surface(tol)
+            {
+                (s, m, false)
+            } else if let Some((s, m)) = crate::pdt_ext::layer_type_of_level_to_grib2_surface(tol) {
+                (s, m, true)
+            } else {
+                return Err(EncodeError::InvalidParameter {
+                    msg: format!("unsupported GRIB2 typeOfLevel '{tol}'"),
+                });
+            };
             s4[surf_pos] = surf_type;
             if let Some(lvl) = overrides.level {
                 let (sf, sv) = encode_surface_level(lvl * mult, surf_type, production_status)?;
@@ -1281,7 +1371,9 @@ fn patch_section4(
                 };
                 s4[surf_pos + 2..surf_pos + 6]
                     .copy_from_slice(&sv.unwrap_or(0xffff_ffff).to_be_bytes());
-            } else if matches!(surf_type, 1 | 4 | 7 | 8 | 10 | 101 | 255) {
+            } else if matches!(surf_type, 1 | 4 | 7 | 8 | 10 | 101 | 255)
+                || (surf_type == 150 && orig_t1 != 150)
+            {
                 s4[surf_pos + 1] = 0xff;
                 s4[surf_pos + 2..surf_pos + 6].fill(0xff);
             }
@@ -1368,6 +1460,17 @@ fn patch_section4(
             s4[surf_pos + 8..surf_pos + 12]
                 .copy_from_slice(&sv2_opt.unwrap_or(0xffff_ffff).to_be_bytes());
         }
+
+        let new_t1 = s4[surf_pos];
+        patch_sec4_vertical_tail(
+            s4,
+            orig_t1,
+            new_t1,
+            old_nv,
+            layout.min_body_len,
+            pdt,
+            overrides,
+        )?;
     }
 
     // Run ensemble promotion (0->1 / 8->11) BEFORE statistical block patching/promotion (0<->8 / 1<->11)
@@ -2833,5 +2936,205 @@ mod tests {
         )
         .unwrap();
         base.forecast_time = 0;
+    }
+
+    #[test]
+    fn template_generalized_vertical_and_surface_nv_stripping() {
+        use crate::encode::encode_grib2_message;
+        use crate::grid::GenVertHeightCoords;
+
+        let vals = [270.0_f64, 271.0, 272.0, 273.0];
+        let mut sfc_spec = base_spec();
+        sfc_spec.grid = GridSpec::RegularLl {
+            ni: 2,
+            nj: 2,
+            lat_first: 10.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 10.0,
+            di: Some(10.0),
+            dj: Some(10.0),
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        let packing = PackingSpec::Simple {
+            bits_per_value: 16,
+            decimal_scale_factor: 0,
+        };
+        let sfc_tpl = encode_grib2_message(&vals[..], &sfc_spec, packing).unwrap();
+
+        // 1. Patch surface template -> generalVertical (150) with NV=6 tail
+        let uuid = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+            0xdc, 0xfe,
+        ];
+        let to_gv = TemplateOverrides {
+            type_of_level: Some("generalVertical".to_string()),
+            level: Some(15.0),
+            nlev: Some(90.0),
+            number_of_vgrid_used: Some(2.0),
+            uuid_of_vgrid: Some(uuid),
+            ..Default::default()
+        };
+        let gv_msg = encode_from_template_with_options(
+            &sfc_tpl,
+            &vals[..],
+            &to_gv,
+            TemplatePacking::default(),
+            0,
+        )
+        .unwrap();
+        let gv_subs = scan_bytes(&gv_msg);
+        let gv_s4 = gv_subs[0].sections[4].unwrap().slice(&gv_msg);
+        assert_eq!(gv_s4.len(), 58);
+        assert_eq!(u16_be(&gv_s4[5..7]), 6);
+        assert_eq!(gv_s4[22], 150);
+        let gv_meta =
+            extract_submessage_meta(&gv_msg, &gv_subs[0], Registry::global(), false, true);
+        assert_eq!(gv_meta.resolved.type_of_level, "generalVertical");
+        assert_eq!(gv_meta.resolved.level, 15.0);
+        assert!(!gv_meta.pv_present());
+        assert!(gv_meta.pv.is_none());
+        assert_eq!(
+            gv_meta.gen_vert_height_coords,
+            Some(GenVertHeightCoords {
+                nlev: 90.0,
+                number_of_vgrid_used: 2.0,
+                uuid_of_vgrid: uuid,
+            })
+        );
+
+        // 2. Patch generalVertical -> generalVertical updating only nlev preserves uuidOfVGrid & numberOfVGridUsed
+        let update_nlev = TemplateOverrides {
+            nlev: Some(120.0),
+            ..Default::default()
+        };
+        let gv_updated = encode_from_template_with_options(
+            &gv_msg,
+            &vals[..],
+            &update_nlev,
+            TemplatePacking::default(),
+            0,
+        )
+        .unwrap();
+        let gv_upd_subs = scan_bytes(&gv_updated);
+        let gv_upd_meta = extract_submessage_meta(
+            &gv_updated,
+            &gv_upd_subs[0],
+            Registry::global(),
+            false,
+            true,
+        );
+        assert_eq!(
+            gv_upd_meta.gen_vert_height_coords,
+            Some(GenVertHeightCoords {
+                nlev: 120.0,
+                number_of_vgrid_used: 2.0,
+                uuid_of_vgrid: uuid,
+            })
+        );
+
+        // 3. Patch Level 150 -> surface clears NV=0 and strips trailing 24 bytes
+        let to_surface = TemplateOverrides {
+            type_of_level: Some("surface".to_string()),
+            ..Default::default()
+        };
+        let sfc_from_gv = encode_from_template_with_options(
+            &gv_msg,
+            &vals[..],
+            &to_surface,
+            TemplatePacking::default(),
+            0,
+        )
+        .unwrap();
+        let sfg_subs = scan_bytes(&sfc_from_gv);
+        let sfg_s4 = sfg_subs[0].sections[4].unwrap().slice(&sfc_from_gv);
+        assert_eq!(sfg_s4.len(), 34);
+        assert_eq!(u16_be(&sfg_s4[5..7]), 0);
+        assert_eq!(sfg_s4[22], 1);
+        let sfg_meta =
+            extract_submessage_meta(&sfc_from_gv, &sfg_subs[0], Registry::global(), false, true);
+        assert_eq!(sfg_meta.resolved.type_of_level, "surface");
+        assert!(!sfg_meta.pv_present());
+        assert!(sfg_meta.pv.is_none());
+        assert!(sfg_meta.gen_vert_height_coords.is_none());
+
+        // 4. Patch hybrid (NV=6) -> surface clears NV=0 and strips trailing 24 bytes
+        let mut hyb_spec = sfc_spec.clone();
+        hyb_spec.type_of_first_fixed_surface = 105;
+        hyb_spec.scale_factor_of_first_fixed_surface = Some(0);
+        hyb_spec.scaled_value_of_first_fixed_surface = Some(2);
+        hyb_spec.pv = vec![0.0, 5000.0, 10000.0, 0.0, 0.25, 1.0];
+        let hyb_tpl = encode_grib2_message(&vals[..], &hyb_spec, packing).unwrap();
+        let sfc_from_hyb = encode_from_template_with_options(
+            &hyb_tpl,
+            &vals[..],
+            &to_surface,
+            TemplatePacking::default(),
+            0,
+        )
+        .unwrap();
+        let sfh_subs = scan_bytes(&sfc_from_hyb);
+        let sfh_s4 = sfh_subs[0].sections[4].unwrap().slice(&sfc_from_hyb);
+        assert_eq!(sfh_s4.len(), 34);
+        assert_eq!(u16_be(&sfh_s4[5..7]), 0);
+        assert_eq!(sfh_s4[22], 1);
+        let sfh_meta =
+            extract_submessage_meta(&sfc_from_hyb, &sfh_subs[0], Registry::global(), false, true);
+        assert_eq!(sfh_meta.resolved.type_of_level, "surface");
+        assert!(!sfh_meta.pv_present());
+        assert!(sfh_meta.pv.is_none());
+
+        // 5. Reject malformed short Section 4 missing its NV=6 trailing 24 bytes
+        let mut short_pdt0 = sfc_tpl.clone();
+        let p0_subs = scan_bytes(&short_pdt0);
+        let p0_s4_off = p0_subs[0].sections[4].unwrap().offset;
+        short_pdt0[p0_s4_off + 5..p0_s4_off + 7].copy_from_slice(&6u16.to_be_bytes());
+        short_pdt0[p0_s4_off + 22] = 150;
+        assert!(matches!(
+            encode_from_template_with_options(
+                &short_pdt0,
+                &vals[..],
+                &to_surface,
+                TemplatePacking::default(),
+                0,
+            ),
+            Err(EncodeError::InvalidTemplate { .. })
+        ));
+        assert!(matches!(
+            encode_from_template_with_options(
+                &short_pdt0,
+                &vals[..],
+                &to_gv,
+                TemplatePacking::default(),
+                0,
+            ),
+            Err(EncodeError::InvalidTemplate { .. })
+        ));
+
+        let mut pdt8_spec = sfc_spec;
+        pdt8_spec.statistical = Some(crate::encode::sections::StatisticalSpec {
+            type_of_statistical_processing: 1,
+            end_step: 6,
+            type_of_time_increment: 2,
+        });
+        let mut short_pdt8 = encode_grib2_message(&vals[..], &pdt8_spec, packing).unwrap();
+        let p8_subs = scan_bytes(&short_pdt8);
+        let p8_s4_off = p8_subs[0].sections[4].unwrap().offset;
+        short_pdt8[p8_s4_off + 5..p8_s4_off + 7].copy_from_slice(&6u16.to_be_bytes());
+        short_pdt8[p8_s4_off + 22] = 150;
+        assert!(matches!(
+            encode_from_template_with_options(
+                &short_pdt8,
+                &vals[..],
+                &to_surface,
+                TemplatePacking::default(),
+                0,
+            ),
+            Err(EncodeError::InvalidTemplate { .. })
+        ));
     }
 }

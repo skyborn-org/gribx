@@ -275,7 +275,8 @@ def test_key_overrides_section4_process_second_surface_and_ensemble():
             "generatingProcessIdentifier": 99,
             "hoursAfterDataCutoff": 3,
             "minutesAfterDataCutoff": 45,
-            "typeOfLevel": "surface",
+            "typeOfLevel": "hybrid",
+            "level": 3,
             "typeOfSecondFixedSurface": 100,
             "bottomLevel": 850.0,
             "typeOfEnsembleForecast": 3,
@@ -292,7 +293,7 @@ def test_key_overrides_section4_process_second_surface_and_ensemble():
     assert secs[4][13] == 99
     assert struct.unpack(">H", secs[4][14:16])[0] == 3
     assert secs[4][16] == 45
-    assert secs[4][22] == 1
+    assert secs[4][22] == 105
     assert secs[4][28] == 100
     assert secs[4][29] == 0
     assert struct.unpack(">I", secs[4][30:34])[0] == 85_000

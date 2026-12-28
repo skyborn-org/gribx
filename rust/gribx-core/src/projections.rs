@@ -1576,6 +1576,15 @@ impl UnstructuredGrid {
     }
 }
 
+/// Compare two UUID strings (32-char hex or 36-char hyphenated) by decoded 16-byte value.
+/// Returns `None` when either input is not a valid 16-byte UUID hex string.
+#[inline]
+pub fn uuid_hex_eq(a: &str, b: &str) -> Option<bool> {
+    let ua = parse_uuid_hex(a).ok()?;
+    let ub = parse_uuid_hex(b).ok()?;
+    Some(ua == ub)
+}
+
 /// Parse a 32-char hex string or hyphenated UUID (`8-4-4-4-12`) into `[u8; 16]`.
 pub fn parse_uuid_hex(s: &str) -> Result<[u8; 16], EncodeError> {
     let cleaned: String = s.chars().filter(|&c| c != '-').collect();
