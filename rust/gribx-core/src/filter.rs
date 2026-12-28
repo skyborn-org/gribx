@@ -17,8 +17,8 @@ use gribx_registry::time::{
     add_seconds_to_datetime, compute_validity_datetime, grib2_unit_to_seconds,
 };
 use gribx_registry::{
-    compute_g2_surface_level, resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface,
-    Grib1Fields, Grib2Fields, Registry, StepValue,
+    compute_g2_surface_level, resolve_grib1, resolve_grib2, Grib1Fields, Grib2Fields, Registry,
+    StepValue,
 };
 use md5::{Digest, Md5};
 use rayon::prelude::*;
@@ -30,11 +30,12 @@ use crate::bitstream::{
 use crate::decode::{decode_submessage, DecodeOptions};
 use crate::encode::{
     append_spectral_complex_sections_5_6_7, append_spectral_ieee_sections_5_6_7,
-    append_spectral_simple_sections_5_6_7, build_section0, encode_from_template,
-    encode_grib1_from_template, encode_grib1_message_with_packing, encode_signed1, encode_signed4,
-    encode_surface_level, CompressedWriter, Grib1EncodeSpec, Grib1Packing, Grib1TemplateOverrides,
-    Grib1TemplatePacking, GridSpec, InputValues, OutputCompression, PackingSpec,
-    DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
+    append_spectral_simple_sections_5_6_7, build_section0, classify_grib2_type_of_level,
+    encode_from_template, encode_grib1_from_template, encode_grib1_message_with_packing,
+    encode_signed1, encode_signed4, encode_surface_level, CompressedWriter, Grib1EncodeSpec,
+    Grib1Packing, Grib1TemplateOverrides, Grib1TemplatePacking, Grib2LevelSurfaceKind, GridSpec,
+    InputValues, OutputCompression, PackingSpec, DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS,
+    DEFAULT_CCSDS_RSI,
 };
 use crate::error::{DecodeError, EncodeError, HeaderError};
 use crate::grid::{read_grib1_pv_with_centre, GridInfo};
@@ -1149,7 +1150,7 @@ fn build_grib2_filter_keys(
         param_cat,
         param_num,
         centre_code,
-        Some(meta.resolved.level.round() as i64),
+        Some(meta.top_level.round() as i64),
         bottom_level,
         sub.md5_grid_section,
         interner,
@@ -3992,6 +3993,36 @@ fn lookup_grib1_param(
     None
 }
 
+fn surface_fields_for_type_of_level(
+    tol: Option<&str>,
+    level: f64,
+) -> (Option<i64>, Option<i64>, Option<i64>, Option<i64>) {
+    match tol.and_then(classify_grib2_type_of_level) {
+        Some(Grib2LevelSurfaceKind::DualValueless { first, second }) => {
+            (Some(i64::from(first)), None, None, Some(i64::from(second)))
+        }
+        Some(Grib2LevelSurfaceKind::Single {
+            surface,
+            multiplier,
+        }) => (
+            Some(i64::from(surface)),
+            Some(0),
+            Some((level * multiplier).round() as i64),
+            Some(255),
+        ),
+        Some(Grib2LevelSurfaceKind::Layer {
+            surface,
+            multiplier,
+        }) => (
+            Some(i64::from(surface)),
+            Some(0),
+            Some((level * multiplier).round() as i64),
+            Some(i64::from(surface)),
+        ),
+        None => (None, Some(0), None, Some(255)),
+    }
+}
+
 impl<'a> EvalExecState<'a> {
     fn set_param_by_short_name(&mut self, sn: String) -> Result<(), FilterError> {
         let edition = self.keys.edition;
@@ -4043,18 +4074,18 @@ impl<'a> EvalExecState<'a> {
             k_mut.discipline = spec.discipline;
             k_mut.parameter_category = spec.parameter_category;
             k_mut.parameter_number = spec.parameter_number;
-            let surf_opt = tol_opt.as_deref().and_then(type_of_level_to_grib2_surface);
+            let (t1, sf1, sv1, t2) =
+                surface_fields_for_type_of_level(tol_opt.as_deref(), k_mut.level);
             let f = Grib2Fields {
                 discipline: spec.discipline as i64,
                 parameter_category: spec.parameter_category as i64,
                 parameter_number: spec.parameter_number as i64,
                 centre,
                 sub_centre,
-                type_of_first_fixed_surface: surf_opt.map(|(s, _)| s as i64),
-                scale_factor_of_first_fixed_surface: Some(0),
-                scaled_value_of_first_fixed_surface: surf_opt
-                    .map(|(_, mult)| (k_mut.level * mult).round() as i64),
-                type_of_second_fixed_surface: Some(255),
+                type_of_first_fixed_surface: t1,
+                scale_factor_of_first_fixed_surface: sf1,
+                scaled_value_of_first_fixed_surface: sv1,
+                type_of_second_fixed_surface: t2,
                 tables_version: 35,
                 ..Default::default()
             };
@@ -4122,18 +4153,18 @@ impl<'a> EvalExecState<'a> {
             k_mut.discipline = spec.discipline;
             k_mut.parameter_category = spec.parameter_category;
             k_mut.parameter_number = spec.parameter_number;
-            let surf_opt = tol_opt.as_deref().and_then(type_of_level_to_grib2_surface);
+            let (t1, sf1, sv1, t2) =
+                surface_fields_for_type_of_level(tol_opt.as_deref(), k_mut.level);
             let f = Grib2Fields {
                 discipline: spec.discipline as i64,
                 parameter_category: spec.parameter_category as i64,
                 parameter_number: spec.parameter_number as i64,
                 centre,
                 sub_centre,
-                type_of_first_fixed_surface: surf_opt.map(|(s, _)| s as i64),
-                scale_factor_of_first_fixed_surface: Some(0),
-                scaled_value_of_first_fixed_surface: surf_opt
-                    .map(|(_, mult)| (k_mut.level * mult).round() as i64),
-                type_of_second_fixed_surface: Some(255),
+                type_of_first_fixed_surface: t1,
+                scale_factor_of_first_fixed_surface: sf1,
+                scaled_value_of_first_fixed_surface: sv1,
+                type_of_second_fixed_surface: t2,
                 tables_version: 35,
                 ..Default::default()
             };
@@ -7112,12 +7143,33 @@ fn apply_grib2_mutations(
                         layout.pdt
                     ),
                 })?;
-                if let Some((surf_type, _)) = type_of_level_to_grib2_surface(tol) {
-                    let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                    if surf_pos < s4.len() {
-                        s4[surf_pos] = surf_type;
+                match classify_grib2_type_of_level(tol) {
+                    Some(Grib2LevelSurfaceKind::DualValueless { first, second }) => {
+                        let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                        if surf_pos + 12 <= s4.len() {
+                            s4[surf_pos] = first;
+                            s4[surf_pos + 1..surf_pos + 6].fill(0xff);
+                            s4[surf_pos + 6] = second;
+                            s4[surf_pos + 7..surf_pos + 12].fill(0xff);
+                        }
+                        active_isobaric_pa = Some(false);
                     }
-                    active_isobaric_pa = Some(tol == "isobaricInPa");
+                    Some(Grib2LevelSurfaceKind::Single { surface, .. }) => {
+                        let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                        if surf_pos < s4.len() {
+                            s4[surf_pos] = surface;
+                        }
+                        active_isobaric_pa = Some(tol == "isobaricInPa");
+                    }
+                    Some(Grib2LevelSurfaceKind::Layer { surface, .. }) => {
+                        let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+                        if surf_pos + 6 < s4.len() {
+                            s4[surf_pos] = surface;
+                            s4[surf_pos + 6] = surface;
+                        }
+                        active_isobaric_pa = Some(false);
+                    }
+                    None => {}
                 }
             }
             MutationOp::SetNumber(num) => {

@@ -313,6 +313,9 @@ pub fn encode_scaled_i32(val: f64) -> Result<(i8, i32), EncodeError> {
 /// - `"heightAboveSeaLayer"` -> WMO surface `102` (metres)
 /// - `"heightAboveGroundLayer"` -> WMO surface `103` (metres)
 /// - `"thetaLayer"` -> WMO surface `107` (K)
+/// - `"snowLayer"` -> WMO surface `114`
+/// - `"soilLayer"` -> WMO surface `151`
+/// - `"seaIceLayer"` -> WMO surface `152`
 /// - `"oceanModelLayer"` -> WMO surface `168`
 #[inline]
 pub fn layer_type_of_level_to_grib2_surface(level_type: &str) -> Option<(u8, f64)> {
@@ -326,6 +329,9 @@ pub fn layer_type_of_level_to_grib2_surface(level_type: &str) -> Option<(u8, f64
         "heightAboveSeaLayer" => Some((102u8, 1.0_f64)),
         "heightAboveGroundLayer" => Some((103u8, 1.0_f64)),
         "thetaLayer" => Some((107u8, 1.0_f64)),
+        "snowLayer" => Some((114u8, 1.0_f64)),
+        "soilLayer" => Some((151u8, 1.0_f64)),
+        "seaIceLayer" => Some((152u8, 1.0_f64)),
         "oceanModelLayer" => Some((168u8, 1.0_f64)),
         _ => None,
     }
