@@ -215,6 +215,94 @@ def test_uuid_of_hgrid_32_hex_parity_and_dual_filter_formats() -> None:
         np.testing.assert_allclose(coords["longitudes"], clon)
 
 
+def test_unstructured_grid_number_of_grid_used_24bit_eccodes_parity() -> None:
+    eccodes = pytest.importorskip("eccodes")
+    import gribx
+
+    uuid_hex = "00112233445566778899aabbccddeeff"
+    vals = np.array([280.0, 281.0, 282.0, 283.0], dtype=np.float64)
+
+    for grid_used in (26, 70_000, 16_777_215):
+        raw = gribx.encode_grib2_message(
+            vals,
+            {
+                "gridType": "unstructured_grid",
+                "numberOfPoints": 4,
+                "uuidOfHGrid": uuid_hex,
+                "numberOfGridUsed": grid_used,
+                "numberOfGridInReference": 1,
+                "shortName": "t",
+                "typeOfLevel": "surface",
+                "level": 0,
+                "dataDate": 20240601,
+                "dataTime": 0,
+            },
+            packing="simple",
+            bits_per_value=16,
+        )
+
+        gid = eccodes.codes_new_from_message(raw)
+        try:
+            ec_grid_used = int(eccodes.codes_get(gid, "numberOfGridUsed"))
+            ec_ref = int(eccodes.codes_get(gid, "numberOfGridInReference"))
+        finally:
+            eccodes.codes_release(gid)
+        assert ec_grid_used == grid_used
+        assert ec_ref == 1
+
+        idx = gribx.GribIndex.from_bytes(raw)
+        assert idx.metadata()[0]["numberOfGridUsed"] == grid_used
+        assert idx.meta_one(0)["numberOfGridUsed"] == grid_used
+        assert idx.grid_spec(0)["number_of_grid_used"] == grid_used
+        assert idx.build_field_index(["numberOfGridUsed"]) == [((grid_used,), [0])]
+        assert len(gribx.GribIndex.from_bytes(raw, filter_by_keys={"numberOfGridUsed": grid_used})) == 1
+        if grid_used >= 65_536:
+            assert (
+                len(
+                    gribx.GribIndex.from_bytes(
+                        raw, filter_by_keys={"numberOfGridUsed": grid_used & 0xFFFF}
+                    )
+                )
+                == 0
+            )
+
+        # Also verify ecCodes-written GDT 3.101 message decodes identically in gribx
+        g_ec = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+        try:
+            eccodes.codes_set(g_ec, "gridDefinitionTemplateNumber", 101)
+            eccodes.codes_set(g_ec, "numberOfPoints", 4)
+            eccodes.codes_set(g_ec, "numberOfGridUsed", grid_used)
+            eccodes.codes_set(g_ec, "numberOfGridInReference", 1)
+            eccodes.codes_set_values(g_ec, vals)
+            ec_raw = bytes(eccodes.codes_get_message(g_ec))
+        finally:
+            eccodes.codes_release(g_ec)
+
+        idx_ec = gribx.GribIndex.from_bytes(ec_raw)
+        assert idx_ec.meta_one(0)["numberOfGridUsed"] == grid_used
+        assert idx_ec.grid_spec(0)["number_of_grid_used"] == grid_used
+        assert len(gribx.GribIndex.from_bytes(ec_raw, filter_by_keys={"numberOfGridUsed": grid_used})) == 1
+
+    with pytest.raises(ValueError, match="16777215"):
+        gribx.encode_grib2_message(
+            vals,
+            {
+                "gridType": "unstructured_grid",
+                "numberOfPoints": 4,
+                "uuidOfHGrid": uuid_hex,
+                "numberOfGridUsed": 16_777_216,
+                "numberOfGridInReference": 1,
+                "shortName": "t",
+                "typeOfLevel": "surface",
+                "level": 0,
+                "dataDate": 20240601,
+                "dataTime": 0,
+            },
+            packing="simple",
+            bits_per_value=16,
+        )
+
+
 def test_cf_crs_mercator_does_not_map_orientation_to_central_meridian() -> None:
     import gribx
     from gribx.cf_crs import cf_crs_from_grid_spec
