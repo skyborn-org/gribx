@@ -9212,15 +9212,20 @@ fn parse_grib2_encode_spec(
     spec.earth_minor_axis_metres = minor_axis_m;
 
     let grid_type = dict_opt_str(d, &["gridType"])?.unwrap_or_else(|| "regular_ll".to_string());
-    if let Some(ext_grid) = parse_extended_grid_spec(
-        d,
-        &grid_type,
-        spec.shape_of_the_earth,
-        spec.earth_radius_metres,
-        major_axis_m,
-        minor_axis_m,
-        n_values,
-    )? {
+    let ext_grid_opt = if grid_type == "unstructured_grid" {
+        None
+    } else {
+        parse_extended_grid_spec(
+            d,
+            &grid_type,
+            spec.shape_of_the_earth,
+            spec.earth_radius_metres,
+            major_axis_m,
+            minor_axis_m,
+            n_values,
+        )?
+    };
+    if let Some(ext_grid) = ext_grid_opt {
         let (expected, _, _) = ext_grid.expected_points().map_err(encode_err_to_py)?;
         if expected != n_values {
             return Err(PyValueError::new_err(format!(
@@ -10176,6 +10181,35 @@ fn parse_grid_spec(
     minor_axis_m: Option<f64>,
     n_values: usize,
 ) -> PyResult<GridSpec> {
+    if grid_type == "unstructured_grid" {
+        let number_of_points = dict_opt_u32(d, &["numberOfPoints"])?
+            .unwrap_or_else(|| u32::try_from(n_values).unwrap_or(u32::MAX));
+        let number_of_grid_used = match dict_opt_u32(d, &["numberOfGridUsed"])? {
+            Some(v) if v > 0x00FF_FFFF => {
+                return Err(PyValueError::new_err(format!(
+                    "metadata key 'numberOfGridUsed'={v} out of 24-bit unsigned range (0..=16777215)"
+                )));
+            }
+            Some(v) => v,
+            None => 0,
+        };
+        let number_of_grid_in_reference =
+            dict_opt_u8(d, &["numberOfGridInReference"])?.unwrap_or(0);
+        let uuid = match dict_opt_str(d, &["uuidOfHGrid"])? {
+            Some(u) => parse_uuid_hex(&u).map_err(encode_err_to_py)?,
+            None => [0u8; 16],
+        };
+        return Ok(GridSpec::Projection(Box::new(
+            ProjectionGrid::Unstructured(UnstructuredGrid {
+                number_of_points,
+                shape_of_the_earth,
+                number_of_grid_used,
+                number_of_grid_in_reference,
+                uuid,
+            }),
+        )));
+    }
+
     let i_neg = dict_opt_bool(d, &["iScansNegatively"])?.unwrap_or(false);
     let j_pos = dict_opt_bool(d, &["jScansPositively"])?.unwrap_or(false);
     let j_consec = dict_opt_bool(d, &["jPointsAreConsecutive"])?.unwrap_or(false);
@@ -10767,32 +10801,6 @@ fn parse_grid_spec(
                     res_flags: scanning.to_res_byte(0x30),
                 },
             )))
-        }
-        "unstructured_grid" => {
-            let number_of_points = dict_opt_u32(d, &["numberOfPoints"])?
-                .unwrap_or_else(|| u32::try_from(n_values).unwrap_or(u32::MAX));
-            let number_of_grid_used = match dict_opt_u32(d, &["numberOfGridUsed"])? {
-                Some(v) if v > 0x00FF_FFFF => {
-                    return Err(PyValueError::new_err(format!(
-                        "metadata key 'numberOfGridUsed'={v} out of 24-bit unsigned range (0..=16777215)"
-                    )));
-                }
-                Some(v) => v,
-                None => 0,
-            };
-            let number_of_grid_in_reference =
-                dict_opt_u8(d, &["numberOfGridInReference"])?.unwrap_or(0);
-            let uuid = match dict_opt_str(d, &["uuidOfHGrid"])? {
-                Some(u) => parse_uuid_hex(&u).map_err(encode_err_to_py)?,
-                None => [0u8; 16],
-            };
-            GridSpec::Projection(Box::new(ProjectionGrid::Unstructured(UnstructuredGrid {
-                number_of_points,
-                shape_of_the_earth,
-                number_of_grid_used,
-                number_of_grid_in_reference,
-                uuid,
-            })))
         }
         "stretched_ll"
         | "stretched_rotated_ll"

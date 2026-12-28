@@ -791,22 +791,15 @@ fn from_scale_factor_scaled_value(scale_factor: u8, scaled_value: u32) -> Option
     decode_scaled_value(scale_factor, scaled_value)
 }
 
-/// Parse GRIB2 `template.3.shape_of_the_earth.def` (`sec3[14..30]`).
-fn parse_grib2_earth_shape(sec3: &[u8], g: &mut GridInfo) {
-    if sec3.len() < 30 {
-        g.earth_radius_metres = Some(6_367_470.0);
-        return;
-    }
-    let shape = sec3[14];
+/// Apply WMO Code Table 3.2 fixed spherical/oblate earth parameters from `shapeOfTheEarth`.
+/// Codes without fixed constants (`1`, `3`, `7`, or unknown) fall back to the
+/// spherical default radius `6_367_470.0` m without reading extended scale octets.
+#[inline]
+fn apply_fixed_earth_shape(shape: u8, g: &mut GridInfo) {
     match shape {
         0 => {
             g.earth_is_oblate = false;
             g.earth_radius_metres = Some(6_367_470.0);
-        }
-        1 => {
-            g.earth_is_oblate = false;
-            g.earth_radius_metres = from_scale_factor_scaled_value(sec3[15], u32_be(&sec3[16..20]))
-                .or(Some(6_367_470.0));
         }
         6 => {
             g.earth_is_oblate = false;
@@ -820,20 +813,6 @@ fn parse_grib2_earth_shape(sec3: &[u8], g: &mut GridInfo) {
             g.earth_is_oblate = true;
             g.earth_major_axis_metres = Some(6_378_160.0);
             g.earth_minor_axis_metres = Some(6_356_775.0);
-        }
-        3 => {
-            g.earth_is_oblate = true;
-            g.earth_major_axis_metres =
-                from_scale_factor_scaled_value(sec3[20], u32_be(&sec3[21..25])).map(|v| v * 1000.0);
-            g.earth_minor_axis_metres =
-                from_scale_factor_scaled_value(sec3[25], u32_be(&sec3[26..30])).map(|v| v * 1000.0);
-        }
-        7 => {
-            g.earth_is_oblate = true;
-            g.earth_major_axis_metres =
-                from_scale_factor_scaled_value(sec3[20], u32_be(&sec3[21..25]));
-            g.earth_minor_axis_metres =
-                from_scale_factor_scaled_value(sec3[25], u32_be(&sec3[26..30]));
         }
         4 | 5 => {
             g.earth_is_oblate = true;
@@ -849,6 +828,47 @@ fn parse_grib2_earth_shape(sec3: &[u8], g: &mut GridInfo) {
             g.earth_is_oblate = false;
             g.earth_radius_metres = Some(6_367_470.0);
         }
+    }
+}
+
+/// Parse single-byte GRIB2 `shapeOfTheEarth` (`sec3[14]`) for templates such as
+/// GDT `3.101` (`unstructured_grid`) that omit the 15-byte scale/axis block (`sec3[15..30]`).
+fn parse_grib2_earth_shape_code_only(sec3: &[u8], g: &mut GridInfo) {
+    if sec3.len() < 15 {
+        g.earth_radius_metres = Some(6_367_470.0);
+        return;
+    }
+    apply_fixed_earth_shape(sec3[14], g);
+}
+
+/// Parse GRIB2 `template.3.shape_of_the_earth.def` (`sec3[14..30]`).
+fn parse_grib2_earth_shape(sec3: &[u8], g: &mut GridInfo) {
+    if sec3.len() < 30 {
+        g.earth_radius_metres = Some(6_367_470.0);
+        return;
+    }
+    let shape = sec3[14];
+    match shape {
+        1 => {
+            g.earth_is_oblate = false;
+            g.earth_radius_metres = from_scale_factor_scaled_value(sec3[15], u32_be(&sec3[16..20]))
+                .or(Some(6_367_470.0));
+        }
+        3 => {
+            g.earth_is_oblate = true;
+            g.earth_major_axis_metres =
+                from_scale_factor_scaled_value(sec3[20], u32_be(&sec3[21..25])).map(|v| v * 1000.0);
+            g.earth_minor_axis_metres =
+                from_scale_factor_scaled_value(sec3[25], u32_be(&sec3[26..30])).map(|v| v * 1000.0);
+        }
+        7 => {
+            g.earth_is_oblate = true;
+            g.earth_major_axis_metres =
+                from_scale_factor_scaled_value(sec3[20], u32_be(&sec3[21..25]));
+            g.earth_minor_axis_metres =
+                from_scale_factor_scaled_value(sec3[25], u32_be(&sec3[26..30]));
+        }
+        other => apply_fixed_earth_shape(other, g),
     }
 }
 
@@ -885,7 +905,9 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
     let gdt = u16_be(&sec3[12..14]);
     g.grid_definition_template_number = gdt as i64;
     g.number_of_points = num_data_points;
-    if !matches!(gdt, 50..=53 | 61..=63 | 100 | 120 | 1200) {
+    if gdt == 101 {
+        parse_grib2_earth_shape_code_only(sec3, &mut g);
+    } else if !matches!(gdt, 50..=53 | 61..=63 | 100 | 120 | 1200) {
         parse_grib2_earth_shape(sec3, &mut g);
     } else {
         g.earth_radius_metres = Some(6_367_470.0);
@@ -3514,5 +3536,63 @@ mod tests {
         sec3[22..26].copy_from_slice(&u32::MAX.to_be_bytes());
         let g_m = parse_grib2_grid(&sec3, 0);
         assert_eq!(g_m.number_of_points, 4);
+    }
+
+    #[test]
+    fn gdt_101_unstructured_earth_shape_ignores_grid_id_and_uuid_octets() {
+        let make_sec3 = |shape: u8| {
+            let mut s3 = vec![0u8; 35];
+            s3[0..4].copy_from_slice(&35u32.to_be_bytes());
+            s3[4] = 3;
+            s3[6..10].copy_from_slice(&4u32.to_be_bytes());
+            s3[12..14].copy_from_slice(&101u16.to_be_bytes());
+            s3[14] = shape;
+            // Non-zero numberOfGridUsed, numberOfGridInReference, and uuidOfHGrid
+            // occupying sec3[15..35], overlapping sec3[15..30].
+            s3[15] = 0x02;
+            s3[16..18].copy_from_slice(&26u16.to_be_bytes());
+            s3[18] = 1;
+            s3[19..35].copy_from_slice(&[
+                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff,
+            ]);
+            s3
+        };
+
+        for shape in [0u8, 1, 3, 7, 255] {
+            let g = parse_grib2_grid(&make_sec3(shape), 0);
+            assert_eq!(g.grid_type, "unstructured_grid");
+            assert!(!g.earth_is_oblate, "shape={shape} must not be oblate");
+            assert_eq!(g.earth_radius_metres, Some(6_367_470.0), "shape={shape}");
+            assert_eq!(g.earth_major_axis_metres, None, "shape={shape}");
+            assert_eq!(g.earth_minor_axis_metres, None, "shape={shape}");
+        }
+
+        for (shape, expected_r) in [(6u8, 6_371_229.0), (8u8, 6_371_200.0)] {
+            let g = parse_grib2_grid(&make_sec3(shape), 0);
+            assert!(!g.earth_is_oblate);
+            assert_eq!(g.earth_radius_metres, Some(expected_r));
+            assert_eq!(g.earth_major_axis_metres, None);
+            assert_eq!(g.earth_minor_axis_metres, None);
+        }
+
+        for (shape, expected_maj, expected_min) in [
+            (2u8, 6_378_160.0, 6_356_775.0),
+            (4u8, 6_378_137.0, 6_356_752.314),
+            (5u8, 6_378_137.0, 6_356_752.314),
+            (9u8, 6_377_563.396, 6_356_256.909),
+        ] {
+            let g = parse_grib2_grid(&make_sec3(shape), 0);
+            assert!(g.earth_is_oblate, "shape={shape} should be oblate");
+            assert_eq!(g.earth_radius_metres, None, "shape={shape}");
+            assert_eq!(g.earth_major_axis_metres, Some(expected_maj));
+            assert_eq!(g.earth_minor_axis_metres, Some(expected_min));
+        }
+
+        // Verify code-only lookup works even on a minimal 15-byte slice
+        let short = &make_sec3(6)[..15];
+        let mut g_short = GridInfo::default();
+        parse_grib2_earth_shape_code_only(short, &mut g_short);
+        assert_eq!(g_short.earth_radius_metres, Some(6_371_229.0));
     }
 }
