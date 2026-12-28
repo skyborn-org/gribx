@@ -922,6 +922,14 @@ pub fn step_type_to_stat_proc(step_type: &str) -> Option<u8> {
     }
 }
 
+/// Return `true` when a GRIB2 fixed surface type carries no numeric level value
+/// (e.g. `surface`, `cloudBase`, `cloudTop`, `isothermZero`, `maxWind`, `tropopause`,
+/// `nominalTop`, `entireAtmosphere`, `meanSea`, `missing`).
+#[inline]
+pub fn is_valueless_grib2_surface(surface_type: u8) -> bool {
+    matches!(surface_type, 1 | 2 | 3 | 4 | 6 | 7 | 8 | 10 | 101 | 255)
+}
+
 /// Encode a floating-point level value into WMO `(scaleFactor, scaledValue)`.
 pub fn encode_surface_level(
     level_si: f64,
@@ -933,7 +941,7 @@ pub fn encode_surface_level(
             msg: format!("level value {level_si} must be finite and non-negative"),
         });
     }
-    if level_si == 0.0 && matches!(surface_type, 1 | 4 | 7 | 8 | 10 | 101 | 255) {
+    if level_si == 0.0 && is_valueless_grib2_surface(surface_type) {
         return Ok((None, None));
     }
     let pv_shift: i8 = if surface_type == 109 {

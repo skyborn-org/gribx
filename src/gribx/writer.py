@@ -49,10 +49,24 @@ _KNOWN_LEVEL_COORDS = (
     "isobaricInhPa",
     "isobaricInPa",
     "heightAboveGround",
+    "heightAboveGroundLayer",
+    "heightAboveSea",
+    "heightAboveSeaLayer",
     "hybrid",
+    "hybridLayer",
+    "hybridHeight",
+    "generalVertical",
+    "generalVerticalLayer",
     "depthBelowLand",
     "depthBelowLandLayer",
+    "depthBelowSea",
+    "depthBelowSeaLayer",
+    "oceanModel",
+    "oceanModelLayer",
+    "theta",
+    "thetaLayer",
     "sigma",
+    "sigmaLayer",
     "surface",
     "meanSea",
     "tropopause",
@@ -60,6 +74,9 @@ _KNOWN_LEVEL_COORDS = (
     "nominalTop",
     "isothermZero",
     "potentialVorticity",
+    "cloudBase",
+    "cloudTop",
+    "maxWind",
     "isobaricLayer",
     "level",
 )
@@ -910,6 +927,8 @@ def _infer_grib_meta_from_cf_grid_mapping(da: xr.DataArray, meta: dict[str, Any]
                 meta["shapeOfTheEarth"] = 6
             elif abs(r - 6_367_470.0) < 1.0:
                 meta["shapeOfTheEarth"] = 0
+            elif abs(r - 695_990_000.0) < 1.0:
+                meta["shapeOfTheEarth"] = 11
             else:
                 meta["shapeOfTheEarth"] = 1
                 meta.setdefault("earthRadiusInMetres", r)

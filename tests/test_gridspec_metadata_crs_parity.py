@@ -233,7 +233,16 @@ def test_unstructured_grid_earth_shape_parity_across_codes() -> None:
         7: (False, 6_367_470.0, None, None),
         8: (False, 6_371_200.0, None, None),
         9: (True, None, 6_377_563.396, 6_356_256.909),
+        10: (True, None, 6_378_137.0, 6_356_752.314),
+        11: (False, 695_990_000.0, None, None),
     }
+
+    raw_api = eccodes.codes_get_api_version()
+    c_ver = (
+        (raw_api // 10000, (raw_api // 100) % 100, raw_api % 100)
+        if isinstance(raw_api, int)
+        else tuple(int(p) for p in str(raw_api).strip().split(".")[:3])
+    )
 
     for shape, (exp_oblate, exp_r, exp_maj, exp_min) in expected_earth.items():
         raw = gribx.encode_grib2_message(
@@ -279,38 +288,39 @@ def test_unstructured_grid_earth_shape_parity_across_codes() -> None:
             assert earth["minor_axis_m"] == pytest.approx(exp_min, abs=1e-6)
         assert cf_crs_from_grid_spec(spec) is None
 
-        gid = eccodes.codes_new_from_message(raw)
-        try:
-            assert eccodes.codes_get(gid, "gridType") == "unstructured_grid"
-            assert eccodes.codes_get(gid, "shapeOfTheEarth") == shape
-            assert eccodes.codes_get(gid, "numberOfGridUsed") == 26
-            assert eccodes.codes_get(gid, "numberOfGridInReference") == 1
-            assert eccodes.codes_get(gid, "uuidOfHGrid") == uuid_hex
-            for absent_key in ("earthIsOblate", "earthRadius", "earthMajorAxis", "earthMinorAxis"):
-                with pytest.raises(eccodes.KeyValueNotFoundError):
-                    eccodes.codes_get(gid, absent_key)
-        finally:
-            eccodes.codes_release(gid)
+        if shape < 10 or c_ver >= (2, 51, 0):
+            gid = eccodes.codes_new_from_message(raw)
+            try:
+                assert eccodes.codes_get(gid, "gridType") == "unstructured_grid"
+                assert eccodes.codes_get(gid, "shapeOfTheEarth") == shape
+                assert eccodes.codes_get(gid, "numberOfGridUsed") == 26
+                assert eccodes.codes_get(gid, "numberOfGridInReference") == 1
+                assert eccodes.codes_get(gid, "uuidOfHGrid") == uuid_hex
+                for absent_key in ("earthIsOblate", "earthRadius", "earthMajorAxis", "earthMinorAxis"):
+                    with pytest.raises(eccodes.KeyValueNotFoundError):
+                        eccodes.codes_get(gid, absent_key)
+            finally:
+                eccodes.codes_release(gid)
 
-        # Also verify an ecCodes-authored GDT 3.101 message decodes identically
-        gid_ec = eccodes.codes_grib_new_from_samples("GRIB2")
-        try:
-            eccodes.codes_set(gid_ec, "gridDefinitionTemplateNumber", 101)
-            eccodes.codes_set(gid_ec, "numberOfDataPoints", 4)
-            eccodes.codes_set(gid_ec, "shapeOfTheEarth", shape)
-            eccodes.codes_set(gid_ec, "numberOfGridUsed", 26)
-            eccodes.codes_set(gid_ec, "numberOfGridInReference", 1)
-            eccodes.codes_set(gid_ec, "uuidOfHGrid", uuid_hex)
-            eccodes.codes_set_values(gid_ec, [280.0, 281.0, 282.0, 283.0])
-            ec_raw = eccodes.codes_get_message(gid_ec)
-        finally:
-            eccodes.codes_release(gid_ec)
+            # Also verify an ecCodes-authored GDT 3.101 message decodes identically
+            gid_ec = eccodes.codes_grib_new_from_samples("GRIB2")
+            try:
+                eccodes.codes_set(gid_ec, "gridDefinitionTemplateNumber", 101)
+                eccodes.codes_set(gid_ec, "numberOfDataPoints", 4)
+                eccodes.codes_set(gid_ec, "shapeOfTheEarth", shape)
+                eccodes.codes_set(gid_ec, "numberOfGridUsed", 26)
+                eccodes.codes_set(gid_ec, "numberOfGridInReference", 1)
+                eccodes.codes_set(gid_ec, "uuidOfHGrid", uuid_hex)
+                eccodes.codes_set_values(gid_ec, [280.0, 281.0, 282.0, 283.0])
+                ec_raw = eccodes.codes_get_message(gid_ec)
+            finally:
+                eccodes.codes_release(gid_ec)
 
-        ec_idx = gribx.GribIndex.from_bytes(ec_raw)
-        ec_spec = ec_idx.grid_spec(0)
-        assert ec_spec["earth"] == spec["earth"]
-        assert ec_idx.meta_one(0)["uuidOfHGrid"] == uuid_hex
-        assert ec_idx.meta_one(0)["numberOfGridUsed"] == 26
+            ec_idx = gribx.GribIndex.from_bytes(ec_raw)
+            ec_spec = ec_idx.grid_spec(0)
+            assert ec_spec["earth"] == spec["earth"]
+            assert ec_idx.meta_one(0)["uuidOfHGrid"] == uuid_hex
+            assert ec_idx.meta_one(0)["numberOfGridUsed"] == 26
 
 
 def test_unstructured_grid_number_of_grid_used_24bit_eccodes_parity() -> None:
