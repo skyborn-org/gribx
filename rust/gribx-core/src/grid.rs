@@ -1535,7 +1535,7 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
             g.grid_type = "time_section".to_string();
             return g;
         }
-        // NCEP local rotated Arakawa grid (32769)
+        // NCEP local rotated Arakawa non-E staggered grid (32769)
         32769 => {
             if sec3.len() < 80 {
                 return g;
@@ -1545,15 +1545,14 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
             g.nj = Some(nj_raw);
             let basic_angle = u32_be(&sec3[38..42]);
             let subdiv = u32_be(&sec3[42..46]);
-            let mul = if basic_angle == 0 || basic_angle == 0xffff_ffff {
-                1.0
+            let (mul, div) = if basic_angle == 0
+                || basic_angle == 0xffff_ffff
+                || subdiv == 0
+                || subdiv == 0xffff_ffff
+            {
+                (1.0, 1_000_000.0)
             } else {
-                basic_angle as f64
-            };
-            let div = if subdiv == 0 || subdiv == 0xffff_ffff {
-                1_000_000.0
-            } else {
-                subdiv as f64
+                (basic_angle as f64, subdiv as f64)
             };
             let scale = mul / div;
             g.angle_subdivisions = Some(div / mul);
@@ -1570,10 +1569,23 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
             let dj = u32_opt(&sec3[67..71]).map(|v| v as u32);
             g.di = di.map(|v| f64::from(v) * scale);
             g.dj = dj.map(|v| f64::from(v) * scale);
-            g.scan_flags_grib2(sec3[71]);
+            let scan = sec3[71];
+            g.scan_flags_grib2(scan);
+            let last_point_latitude_deg = if sec3[72..76] == [0xff; 4] {
+                None
+            } else {
+                Some(signed4(&sec3[72..76]) as f64 * scale)
+            };
+            let last_point_longitude_deg = if sec3[76..80] == [0xff; 4] {
+                None
+            } else {
+                Some(signed4(&sec3[76..80]) as f64 * scale)
+            };
             if g.number_of_points == 0 {
                 if let Some(ni) = g.ni {
-                    g.number_of_points = (ni as usize).saturating_mul(nj_raw as usize);
+                    if let Some((_, _, _, pts)) = ncep_32769_effective_dims(ni, nj_raw, scan) {
+                        g.number_of_points = pts;
+                    }
                 }
             }
             g.ext = Some(Arc::new(ExtendedGridInfo::Ncep32769(Ncep32769Info {
@@ -1583,6 +1595,9 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
                 dj,
                 latitude_of_grid_points: signed4(&sec3[72..76]) as i32,
                 longitude_of_grid_points: u32_be(&sec3[76..80]),
+                scanning_mode: scan,
+                last_point_latitude_deg,
+                last_point_longitude_deg,
             })));
             g.grid_type = "ncep_32769".to_string();
             return g;
@@ -1947,6 +1962,347 @@ fn unrotate_point(
     let rounded_lat = ((ret_lat * 1_000_000.0) as f32).round() as f64 / 1_000_000.0;
     let rounded_lon = ((ret_lon * 1_000_000.0) as f32).round() as f64 / 1_000_000.0 - angle_of_rot;
     (rounded_lat, rounded_lon)
+}
+
+/// Convert Earth `(lat_deg, lon_deg)` to NCEP rotated `(rlat_deg, rlon_deg)` around centre `(phi0, lam0)`.
+#[inline]
+fn ncep_earth_to_rotated(
+    lat_deg: f64,
+    lon_deg: f64,
+    sin_phi0: f64,
+    cos_phi0: f64,
+    lam0_deg: f64,
+) -> (f64, f64) {
+    let dlon = (lon_deg - lam0_deg) * PROJ_DEG2RAD;
+    let lat = lat_deg * PROJ_DEG2RAD;
+    let (sin_lat, cos_lat) = lat.sin_cos();
+    let (sin_dlon, cos_dlon) = dlon.sin_cos();
+    let sin_rlat = (cos_phi0 * sin_lat - sin_phi0 * cos_lat * cos_dlon).clamp(-1.0, 1.0);
+    let rlat_deg = sin_rlat.asin() * PROJ_RAD2DEG;
+    let rlon_deg = (cos_lat * sin_dlon).atan2(cos_phi0 * cos_lat * cos_dlon + sin_phi0 * sin_lat)
+        * PROJ_RAD2DEG;
+    (rlat_deg, rlon_deg)
+}
+
+/// Convert precomputed rotated latitude/longitude trigonometric terms to Earth `(lat_deg, lon_deg)`.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "precomputed row-invariant trigonometric products avoid inner-loop multiplies"
+)]
+fn ncep_rotated_trig_to_earth(
+    cos_phi0_sin_rlat: f64,
+    sin_phi0_sin_rlat: f64,
+    cos_rlat: f64,
+    sin_phi0_cos_rlat: f64,
+    cos_phi0_cos_rlat: f64,
+    sin_rlon: f64,
+    cos_rlon: f64,
+    lam0_deg: f64,
+) -> (f64, f64) {
+    let sin_lat = (cos_phi0_sin_rlat + sin_phi0_cos_rlat * cos_rlon).clamp(-1.0, 1.0);
+    let lat_deg = sin_lat.asin() * PROJ_RAD2DEG;
+    let lon_deg = if sin_lat <= -1.0 || sin_lat >= 1.0 {
+        0.0
+    } else {
+        let dlon_deg = (cos_rlat * sin_rlon)
+            .atan2(cos_phi0_cos_rlat * cos_rlon - sin_phi0_sin_rlat)
+            * PROJ_RAD2DEG;
+        normalise_longitude(lam0_deg + dlon_deg)
+    };
+    (lat_deg, lon_deg)
+}
+
+/// Convert NCEP rotated `(rlat_deg, rlon_deg)` to Earth `(lat_deg, lon_deg)` around centre `(phi0, lam0)`.
+#[cfg(test)]
+#[inline]
+fn ncep_rotated_to_earth(
+    rlat_deg: f64,
+    rlon_deg: f64,
+    sin_phi0: f64,
+    cos_phi0: f64,
+    lam0_deg: f64,
+) -> (f64, f64) {
+    let (sin_rlat, cos_rlat) = (rlat_deg * PROJ_DEG2RAD).sin_cos();
+    let (sin_rlon, cos_rlon) = (rlon_deg * PROJ_DEG2RAD).sin_cos();
+    ncep_rotated_trig_to_earth(
+        cos_phi0 * sin_rlat,
+        sin_phi0 * sin_rlat,
+        cos_rlat,
+        sin_phi0 * cos_rlat,
+        cos_phi0 * cos_rlat,
+        sin_rlon,
+        cos_rlon,
+        lam0_deg,
+    )
+}
+
+/// Effective `(ny_eff, nx_odd, nx_even, expected_pts)` for NCEP GDT `3.32769`.
+///
+/// In raw GRIB scan order, `j_scan = 0` is the first row in the message (odd row 1 in GRIB Table 3.4),
+/// so `i_offset_odd` applies to even `j_scan` indices and `i_offset_even` to odd `j_scan` indices
+/// without swapping on `dy < 0`.
+#[inline]
+pub(crate) fn ncep_32769_effective_dims(
+    ni: u32,
+    nj: u32,
+    scan: u8,
+) -> Option<(usize, usize, usize, usize)> {
+    let i_offset_odd = (scan & 0x08) != 0;
+    let i_offset_even = (scan & 0x04) != 0;
+    let j_offset = (scan & 0x02) != 0;
+    let reduced_stagger = (scan & 0x01) != 0;
+    let nx = ni as usize;
+    let ny = nj as usize;
+    let ny_eff = if reduced_stagger && j_offset {
+        ny.saturating_sub(1)
+    } else {
+        ny
+    };
+    let nx_odd = if reduced_stagger && i_offset_odd {
+        nx.saturating_sub(1)
+    } else {
+        nx
+    };
+    let nx_even = if reduced_stagger && i_offset_even {
+        nx.saturating_sub(1)
+    } else {
+        nx
+    };
+    let even_rows = ny_eff / 2;
+    let odd_rows = (ny_eff / 2) + (ny_eff & 1);
+    let expected_pts = even_rows
+        .checked_mul(nx_even)?
+        .checked_add(odd_rows.checked_mul(nx_odd)?)?;
+    Some((ny_eff, nx_odd, nx_even, expected_pts))
+}
+
+/// Build Earth `(latitude, longitude)` arrays in raw GRIB scan order for NCEP GDT `3.32769`.
+fn build_ncep_32769(grid: &GridInfo) -> Result<GridCoordinates, DecodeError> {
+    let Some(ExtendedGridInfo::Ncep32769(n)) = grid.ext.as_deref() else {
+        return Err(DecodeError::InvalidData {
+            msg: "ncep_32769 missing extended grid metadata".to_string(),
+        });
+    };
+    let nx = grid.ni.unwrap_or(0);
+    let ny = grid.nj.unwrap_or(0);
+    if nx == 0 || ny == 0 || ny == u32::MAX {
+        return Err(DecodeError::InvalidData {
+            msg: format!("ncep_32769 invalid grid dimensions ni={nx} nj={ny}"),
+        });
+    }
+    let (Some(lat1), Some(lon1)) = (grid.lat_first, grid.lon_first) else {
+        return Err(DecodeError::InvalidData {
+            msg: "ncep_32769 missing first grid point coordinates".to_string(),
+        });
+    };
+    let phi0_deg = n.centre_latitude_deg;
+    let lam0_deg = n.centre_longitude_deg;
+    if !lat1.is_finite()
+        || !lon1.is_finite()
+        || !phi0_deg.is_finite()
+        || !lam0_deg.is_finite()
+        || lat1.abs() > 90.0
+        || phi0_deg.abs() > 90.0
+    {
+        return Err(DecodeError::InvalidData {
+            msg: format!(
+                "ncep_32769 invalid coordinates lat1={lat1}, lon1={lon1}, centre=({phi0_deg}, {lam0_deg})"
+            ),
+        });
+    }
+
+    let (sin_phi0, cos_phi0) = (phi0_deg * PROJ_DEG2RAD).sin_cos();
+    let (sbd, wbd) = ncep_earth_to_rotated(lat1, lon1, sin_phi0, cos_phi0, lam0_deg);
+
+    let valid_di = grid.di.filter(|&v| v.is_finite() && v > 0.0);
+    let valid_dj = grid.dj.filter(|&v| v.is_finite() && v > 0.0);
+    let need_last_rotated = (valid_di.is_none() && nx > 1) || (valid_dj.is_none() && ny > 1);
+    let last_rotated = if need_last_rotated {
+        match (n.last_point_latitude_deg, n.last_point_longitude_deg) {
+            (Some(last_lat), Some(last_lon))
+                if last_lat.is_finite() && last_lon.is_finite() && last_lat.abs() <= 90.0 =>
+            {
+                Some(ncep_earth_to_rotated(
+                    last_lat, last_lon, sin_phi0, cos_phi0, lam0_deg,
+                ))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let dlons = if let Some(di) = valid_di {
+        if grid.i_scans_negatively {
+            -di
+        } else {
+            di
+        }
+    } else if nx > 1 {
+        last_rotated
+            .map(|(_, ebd)| {
+                let mut delta_lon = ebd - wbd;
+                if !grid.i_scans_negatively && delta_lon < 0.0 {
+                    delta_lon += 360.0;
+                } else if grid.i_scans_negatively && delta_lon > 0.0 {
+                    delta_lon -= 360.0;
+                }
+                delta_lon / ((nx - 1) as f64)
+            })
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let dlats = if let Some(dj) = valid_dj {
+        if grid.j_scans_positively {
+            dj
+        } else {
+            -dj
+        }
+    } else if ny > 1 {
+        last_rotated
+            .map(|(nbd, _)| (nbd - sbd) / ((ny - 1) as f64))
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+
+    let scan = n.scanning_mode;
+    let i_offset_odd = (scan & 0x08) != 0;
+    let i_offset_even = (scan & 0x04) != 0;
+    let j_offset = (scan & 0x02) != 0;
+    let (ny_eff, nx_odd, nx_even, expected_pts) = ncep_32769_effective_dims(nx, ny, scan)
+        .ok_or_else(|| DecodeError::InvalidData {
+            msg: format!("ncep_32769 dimensions {nx}x{ny} overflow point count"),
+        })?;
+    if expected_pts == 0 || (grid.number_of_points != 0 && grid.number_of_points != expected_pts) {
+        return Err(DecodeError::InvalidData {
+            msg: format!(
+                "ncep_32769 point count mismatch: expected {expected_pts}, got {}",
+                grid.number_of_points
+            ),
+        });
+    }
+    if grid.j_points_are_consecutive && nx_odd != nx_even {
+        return Err(DecodeError::InvalidData {
+            msg: "ncep_32769 jPointsAreConsecutive is unsupported for unequal-row staggered grids"
+                .to_string(),
+        });
+    }
+
+    let mut latitudes = Vec::with_capacity(expected_pts);
+    let mut longitudes = Vec::with_capacity(expected_pts);
+    let dy_off = if j_offset { 0.5 * dlats } else { 0.0 };
+
+    let build_rlon_trig = |count: usize, offset: bool| -> Vec<(f64, f64)> {
+        let dx_off = if offset { 0.5 * dlons } else { 0.0 };
+        (0..count)
+            .map(|i| ((wbd + (i as f64) * dlons + dx_off) * PROJ_DEG2RAD).sin_cos())
+            .collect()
+    };
+    let rlon_odd = build_rlon_trig(nx_odd, i_offset_odd);
+    let rlon_even = if i_offset_even == i_offset_odd && nx_even == nx_odd {
+        None
+    } else {
+        Some(build_rlon_trig(nx_even, i_offset_even))
+    };
+
+    if !grid.j_points_are_consecutive {
+        // On Regular2D (nx_odd == nx_even), decode applies alternative_row_scanning to data
+        // values via alt_row_scan_dims, so coordinates stay in monotone row order; on Reduced1D,
+        // data values stay in raw scan order so even rows are reversed here to match.
+        let reverse_even_rows = nx_odd != nx_even && grid.alternative_row_scanning;
+        for j_scan in 0..ny_eff {
+            let is_even_row = (j_scan & 1) == 1;
+            let row_lons: &[(f64, f64)] = match rlon_even.as_deref() {
+                Some(even) if is_even_row => even,
+                _ => &rlon_odd,
+            };
+            let rlat_j = sbd + (j_scan as f64) * dlats + dy_off;
+            let (sin_rlat, cos_rlat) = (rlat_j * PROJ_DEG2RAD).sin_cos();
+            let c0_s = cos_phi0 * sin_rlat;
+            let s0_s = sin_phi0 * sin_rlat;
+            let s0_c = sin_phi0 * cos_rlat;
+            let c0_c = cos_phi0 * cos_rlat;
+            if reverse_even_rows && is_even_row {
+                for &(sin_rlon, cos_rlon) in row_lons.iter().rev() {
+                    let (lat, lon) = ncep_rotated_trig_to_earth(
+                        c0_s, s0_s, cos_rlat, s0_c, c0_c, sin_rlon, cos_rlon, lam0_deg,
+                    );
+                    latitudes.push(lat);
+                    longitudes.push(lon);
+                }
+            } else {
+                for &(sin_rlon, cos_rlon) in row_lons {
+                    let (lat, lon) = ncep_rotated_trig_to_earth(
+                        c0_s, s0_s, cos_rlat, s0_c, c0_c, sin_rlon, cos_rlon, lam0_deg,
+                    );
+                    latitudes.push(lat);
+                    longitudes.push(lon);
+                }
+            }
+        }
+    } else {
+        let row_terms: Vec<(f64, f64, f64, f64, f64)> = (0..ny_eff)
+            .map(|j_scan| {
+                let rlat_j = sbd + (j_scan as f64) * dlats + dy_off;
+                let (sin_rlat, cos_rlat) = (rlat_j * PROJ_DEG2RAD).sin_cos();
+                (
+                    cos_phi0 * sin_rlat,
+                    sin_phi0 * sin_rlat,
+                    cos_rlat,
+                    sin_phi0 * cos_rlat,
+                    cos_phi0 * cos_rlat,
+                )
+            })
+            .collect();
+        match rlon_even.as_deref() {
+            None => {
+                for &(sin_rlon, cos_rlon) in &rlon_odd {
+                    for &(c0_s, s0_s, cos_rlat, s0_c, c0_c) in &row_terms {
+                        let (lat, lon) = ncep_rotated_trig_to_earth(
+                            c0_s, s0_s, cos_rlat, s0_c, c0_c, sin_rlon, cos_rlon, lam0_deg,
+                        );
+                        latitudes.push(lat);
+                        longitudes.push(lon);
+                    }
+                }
+            }
+            Some(even) => {
+                for (&odd_pair, &even_pair) in rlon_odd.iter().zip(even.iter()) {
+                    for (j_scan, &(c0_s, s0_s, cos_rlat, s0_c, c0_c)) in
+                        row_terms.iter().enumerate()
+                    {
+                        let (sin_rlon, cos_rlon) = if (j_scan & 1) == 1 {
+                            even_pair
+                        } else {
+                            odd_pair
+                        };
+                        let (lat, lon) = ncep_rotated_trig_to_earth(
+                            c0_s, s0_s, cos_rlat, s0_c, c0_c, sin_rlon, cos_rlon, lam0_deg,
+                        );
+                        latitudes.push(lat);
+                        longitudes.push(lon);
+                    }
+                }
+            }
+        }
+    }
+
+    if nx_odd == nx_even {
+        Ok(GridCoordinates::Regular2D {
+            ny: ny_eff,
+            nx: nx_odd,
+            latitudes,
+            longitudes,
+        })
+    } else {
+        Ok(GridCoordinates::Reduced1D {
+            latitudes,
+            longitudes,
+        })
+    }
 }
 
 #[inline]
@@ -2794,6 +3150,7 @@ pub fn build_grid_coordinates(grid: &GridInfo) -> Result<GridCoordinates, Decode
                 grid_type: "Hovmoller".to_string(),
             }),
         },
+        "ncep_32769" => build_ncep_32769(grid),
         "varres_ll" => match grid.ext.as_deref() {
             Some(ExtendedGridInfo::VarResLatLon(v)) => Ok(GridCoordinates::Regular1D {
                 latitudes: v.latitudes.clone(),
@@ -3035,7 +3392,8 @@ pub fn grid_family_and_name(
         | "stretched_gg"
         | "reduced_stretched_gg"
         | "stretched_rotated_gg"
-        | "reduced_stretched_rotated_gg" => ("projection", None, None),
+        | "reduced_stretched_rotated_gg"
+        | "ncep_32769" => ("projection", None, None),
         _ => ("unknown", None, None),
     }
 }
@@ -3206,6 +3564,7 @@ mod tests {
             "reduced_stretched_gg",
             "stretched_rotated_gg",
             "reduced_stretched_rotated_gg",
+            "ncep_32769",
         ] {
             let g = GridInfo {
                 grid_type: proj_type.to_string(),
@@ -3869,8 +4228,597 @@ mod tests {
                 assert_eq!(n.dj, Some(125_000));
                 assert_eq!(n.latitude_of_grid_points, -30_000_000);
                 assert_eq!(n.longitude_of_grid_points, 40_000_000);
+                assert_eq!(n.scanning_mode, 0x40);
+                assert_eq!(n.last_point_latitude_deg, Some(-30.0));
+                assert_eq!(n.last_point_longitude_deg, Some(40.0));
             }
             other => panic!("expected Ncep32769, got {other:?}"),
         }
+
+        // Sign-magnitude negative last_point_longitude_deg (0x8000_0000 | 40_000_000 -> -40.0)
+        s3[76..80].copy_from_slice(&(0x8000_0000u32 | 40_000_000).to_be_bytes());
+        let g_neg_last = parse_grib2_grid(&s3, 0);
+        match g_neg_last.ext.as_deref() {
+            Some(ExtendedGridInfo::Ncep32769(n)) => {
+                assert_eq!(n.last_point_longitude_deg, Some(-40.0));
+            }
+            other => panic!("expected Ncep32769, got {other:?}"),
+        }
+    }
+
+    fn encode_grib2_signed_i32(val: i32) -> [u8; 4] {
+        let mag = val.unsigned_abs();
+        let raw = if val < 0 { 0x8000_0000 | mag } else { mag };
+        raw.to_be_bytes()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper builds raw Section 3 buffer"
+    )]
+    fn make_ncep_32769_sec3_custom(
+        ni: u32,
+        nj: u32,
+        num_points: u32,
+        basic_angle: u32,
+        subdiv: u32,
+        lat1_micro: i32,
+        lon1_micro: i32,
+        lat2_micro: i32,
+        lon2_micro: i32,
+        di_micro: u32,
+        dj_micro: u32,
+        scan: u8,
+        last_lat_raw: [u8; 4],
+        last_lon_raw: [u8; 4],
+    ) -> Vec<u8> {
+        let mut s3 = vec![0u8; 80];
+        s3[0..4].copy_from_slice(&80u32.to_be_bytes());
+        s3[4] = 3;
+        s3[6..10].copy_from_slice(&num_points.to_be_bytes());
+        s3[12..14].copy_from_slice(&32769u16.to_be_bytes());
+        s3[14] = 6;
+        s3[30..34].copy_from_slice(&ni.to_be_bytes());
+        s3[34..38].copy_from_slice(&nj.to_be_bytes());
+        s3[38..42].copy_from_slice(&basic_angle.to_be_bytes());
+        s3[42..46].copy_from_slice(&subdiv.to_be_bytes());
+        s3[46..50].copy_from_slice(&encode_grib2_signed_i32(lat1_micro));
+        s3[50..54].copy_from_slice(&encode_grib2_signed_i32(lon1_micro));
+        s3[54] = 0x30;
+        s3[55..59].copy_from_slice(&encode_grib2_signed_i32(lat2_micro));
+        s3[59..63].copy_from_slice(&encode_grib2_signed_i32(lon2_micro));
+        s3[63..67].copy_from_slice(&di_micro.to_be_bytes());
+        s3[67..71].copy_from_slice(&dj_micro.to_be_bytes());
+        s3[71] = scan;
+        s3[72..76].copy_from_slice(&last_lat_raw);
+        s3[76..80].copy_from_slice(&last_lon_raw);
+        s3
+    }
+
+    #[test]
+    fn ncep_32769_coordinates_stagger_and_edge_cases() {
+        // 1. Operational NAM-like H-point grid + round-trip rotation accuracy
+        let phi0 = 54.0_f64;
+        let lam0 = 254.0_f64;
+        let (sin_phi0, cos_phi0) = (phi0 * PROJ_DEG2RAD).sin_cos();
+        let s3_nam = make_ncep_32769_sec3_custom(
+            4,
+            3,
+            12,
+            0,
+            0xffff_ffff,
+            -7_491_000,
+            215_866_000,
+            54_000_000,
+            254_000_000,
+            126_000,
+            108_000,
+            0x40,
+            [0xff; 4],
+            [0xff; 4],
+        );
+        let g_nam = parse_grib2_grid(&s3_nam, 0);
+        let (lats_h, lons_h) = match build_grid_coordinates(&g_nam).unwrap() {
+            GridCoordinates::Regular2D {
+                ny,
+                nx,
+                latitudes,
+                longitudes,
+            } => {
+                assert_eq!((ny, nx), (3, 4));
+                (latitudes, longitudes)
+            }
+            other => panic!("expected Regular2D, got {other:?}"),
+        };
+        assert!((lats_h[0] - (-7.491)).abs() < 1e-12);
+        assert!((lons_h[0] - 215.866).abs() < 1e-12);
+        for (&lat, &lon) in lats_h.iter().zip(lons_h.iter()) {
+            let (rlat, rlon) = ncep_earth_to_rotated(lat, lon, sin_phi0, cos_phi0, lam0);
+            let (lat_rt, lon_rt) = ncep_rotated_to_earth(rlat, rlon, sin_phi0, cos_phi0, lam0);
+            assert!((lat_rt - lat).abs() < 1e-12);
+            let dlon = ((lon_rt - lon + 540.0) % 360.0) - 180.0;
+            assert!(dlon.abs() < 1e-12);
+        }
+
+        // Centered 5x5 grid: center point (2, 2) reproduces (54.0, 254.0)
+        let di_deg = 0.126;
+        let dj_deg = 0.108;
+        let (c_lat1, c_lon1) =
+            ncep_rotated_to_earth(-2.0 * dj_deg, -2.0 * di_deg, sin_phi0, cos_phi0, lam0);
+        let s3_centered = make_ncep_32769_sec3_custom(
+            5,
+            5,
+            25,
+            0,
+            0,
+            (c_lat1 * 1_000_000.0).round() as i32,
+            (c_lon1 * 1_000_000.0).round() as i32,
+            54_000_000,
+            254_000_000,
+            126_000,
+            108_000,
+            0x40,
+            [0xff; 4],
+            [0xff; 4],
+        );
+        let g_cen = parse_grib2_grid(&s3_centered, 0);
+        match build_grid_coordinates(&g_cen).unwrap() {
+            GridCoordinates::Regular2D {
+                ny,
+                nx,
+                latitudes,
+                longitudes,
+            } => {
+                assert_eq!((ny, nx), (5, 5));
+                assert!((latitudes[12] - 54.0).abs() < 1e-6);
+                assert!((longitudes[12] - 254.0).abs() < 1e-6);
+            }
+            other => panic!("expected Regular2D, got {other:?}"),
+        }
+
+        // 2. B-grid V-point stagger (scan=0x4E) and reduced B-grid (scan=0x4F)
+        let s3_v = make_ncep_32769_sec3_custom(
+            4,
+            3,
+            12,
+            0,
+            0xffff_ffff,
+            -7_491_000,
+            215_866_000,
+            54_000_000,
+            254_000_000,
+            126_000,
+            108_000,
+            0x4E,
+            [0xff; 4],
+            [0xff; 4],
+        );
+        let g_v = parse_grib2_grid(&s3_v, 0);
+        let (lats_v, lons_v) = match build_grid_coordinates(&g_v).unwrap() {
+            GridCoordinates::Regular2D {
+                ny,
+                nx,
+                latitudes,
+                longitudes,
+            } => {
+                assert_eq!((ny, nx), (3, 4));
+                (latitudes, longitudes)
+            }
+            other => panic!("expected Regular2D, got {other:?}"),
+        };
+        let (rlat_h0, rlon_h0) =
+            ncep_earth_to_rotated(lats_h[0], lons_h[0], sin_phi0, cos_phi0, lam0);
+        let (rlat_v0, rlon_v0) =
+            ncep_earth_to_rotated(lats_v[0], lons_v[0], sin_phi0, cos_phi0, lam0);
+        assert!(((rlat_v0 - rlat_h0) - 0.5 * dj_deg).abs() < 1e-12);
+        assert!(((rlon_v0 - rlon_h0) - 0.5 * di_deg).abs() < 1e-12);
+
+        let s3_v_red = make_ncep_32769_sec3_custom(
+            4,
+            3,
+            0,
+            0,
+            0xffff_ffff,
+            -7_491_000,
+            215_866_000,
+            54_000_000,
+            254_000_000,
+            126_000,
+            108_000,
+            0x4F,
+            [0xff; 4],
+            [0xff; 4],
+        );
+        let g_v_red = parse_grib2_grid(&s3_v_red, 0);
+        assert_eq!(g_v_red.number_of_points, 6);
+        match build_grid_coordinates(&g_v_red).unwrap() {
+            GridCoordinates::Regular2D {
+                ny,
+                nx,
+                latitudes,
+                longitudes,
+            } => {
+                assert_eq!((ny, nx), (2, 3));
+                assert!((latitudes[0] - lats_v[0]).abs() < 1e-12);
+                assert!((longitudes[0] - lons_v[0]).abs() < 1e-12);
+            }
+            other => panic!("expected Regular2D, got {other:?}"),
+        }
+
+        // 3. Unequal-row stagger (scan=0x49: i_offset_odd=1, i_offset_even=0, reduced=1) -> Reduced1D
+        let s3_uneq = make_ncep_32769_sec3_custom(
+            4,
+            3,
+            0,
+            0,
+            0xffff_ffff,
+            -7_491_000,
+            215_866_000,
+            54_000_000,
+            254_000_000,
+            126_000,
+            108_000,
+            0x49,
+            [0xff; 4],
+            [0xff; 4],
+        );
+        let g_uneq = parse_grib2_grid(&s3_uneq, 0);
+        assert_eq!(g_uneq.number_of_points, 10); // row0: 3, row1: 4, row2: 3
+        match build_grid_coordinates(&g_uneq).unwrap() {
+            GridCoordinates::Reduced1D {
+                latitudes,
+                longitudes,
+            } => {
+                assert_eq!(latitudes.len(), 10);
+                assert_eq!(longitudes.len(), 10);
+            }
+            other => panic!("expected Reduced1D, got {other:?}"),
+        }
+
+        // 4. Missing Di/Dj fallback from unrotated last point + missing sentinel handled safely
+        let (last_lat, last_lon) = ncep_rotated_to_earth(
+            -0.2 + 2.0 * dj_deg,
+            -0.3 + 3.0 * di_deg,
+            sin_phi0,
+            cos_phi0,
+            lam0,
+        );
+        let (first_lat, first_lon) = ncep_rotated_to_earth(-0.2, -0.3, sin_phi0, cos_phi0, lam0);
+        let s3_fb = make_ncep_32769_sec3_custom(
+            4,
+            3,
+            12,
+            0,
+            0xffff_ffff,
+            (first_lat * 1_000_000.0).round() as i32,
+            (first_lon * 1_000_000.0).round() as i32,
+            54_000_000,
+            254_000_000,
+            0xffff_ffff,
+            0xffff_ffff,
+            0x40,
+            encode_grib2_signed_i32((last_lat * 1_000_000.0).round() as i32),
+            ((last_lon * 1_000_000.0).round() as u32).to_be_bytes(),
+        );
+        let g_fb = parse_grib2_grid(&s3_fb, 0);
+        match build_grid_coordinates(&g_fb).unwrap() {
+            GridCoordinates::Regular2D {
+                latitudes,
+                longitudes,
+                ..
+            } => {
+                assert!((latitudes[11] - last_lat).abs() < 1e-5);
+                let dlon = ((longitudes[11] - last_lon + 540.0) % 360.0) - 180.0;
+                assert!(dlon.abs() < 1e-5);
+            }
+            other => panic!("expected Regular2D, got {other:?}"),
+        }
+
+        let s3_missing_last = make_ncep_32769_sec3_custom(
+            4,
+            3,
+            12,
+            0,
+            0xffff_ffff,
+            -7_491_000,
+            215_866_000,
+            54_000_000,
+            254_000_000,
+            0xffff_ffff,
+            0xffff_ffff,
+            0x40,
+            [0xff; 4],
+            [0xff; 4],
+        );
+        let g_ml = parse_grib2_grid(&s3_missing_last, 0);
+        assert!(build_grid_coordinates(&g_ml).is_ok());
+
+        // 5. Scanning modes (i_neg, !j_pos, j_consec, alt_row), UPP subdiv=45_000_000, SH centre=-30.0
+        let s3_upp = make_ncep_32769_sec3_custom(
+            3,
+            2,
+            6,
+            0,
+            45_000_000,
+            -10_000_000,
+            15_000_000,
+            -30_000_000,
+            20_000_000,
+            200_000,
+            150_000,
+            0x80 | 0x20 | 0x10, // i_neg=1, j_pos=0, j_consec=1, alt_row=1
+            [0xff; 4],
+            [0xff; 4],
+        );
+        let g_upp = parse_grib2_grid(&s3_upp, 0);
+        assert_eq!(g_upp.lat_first, Some(-10.0));
+        assert_eq!(g_upp.lon_first, Some(15.0));
+        assert_eq!(g_upp.lat_last, Some(-30.0));
+        assert!((g_upp.di.unwrap() - 0.2).abs() < 1e-12);
+        assert!((g_upp.dj.unwrap() - 0.15).abs() < 1e-12);
+        let (sin_sh, cos_sh) = (-30.0_f64 * PROJ_DEG2RAD).sin_cos();
+        let (sbd_sh, wbd_sh) = ncep_earth_to_rotated(-10.0, 15.0, sin_sh, cos_sh, 20.0);
+        match build_grid_coordinates(&g_upp).unwrap() {
+            GridCoordinates::Regular2D {
+                ny,
+                nx,
+                latitudes,
+                longitudes,
+            } => {
+                assert_eq!((ny, nx), (2, 3));
+                // On Regular2D, decode un-reverses alternativeRowScanning on data values so
+                // coordinates stay in monotone order (j_consec=1, i=1 -> j_scan=0).
+                let (exp_lat, exp_lon) =
+                    ncep_rotated_to_earth(sbd_sh, wbd_sh - 0.2, sin_sh, cos_sh, 20.0);
+                assert!((latitudes[2] - exp_lat).abs() < 1e-12);
+                assert!((longitudes[2] - exp_lon).abs() < 1e-12);
+            }
+            other => panic!("expected Regular2D, got {other:?}"),
+        }
+
+        // 5b. alternativeRowScanning=1 on Regular2D (0x50, reduced 0x5F) vs Reduced1D (0x59)
+        let s3_alt_reg = make_ncep_32769_sec3_custom(
+            4,
+            3,
+            12,
+            0,
+            0xffff_ffff,
+            -7_491_000,
+            215_866_000,
+            54_000_000,
+            254_000_000,
+            126_000,
+            108_000,
+            0x50,
+            [0xff; 4],
+            [0xff; 4],
+        );
+        let g_alt_reg = parse_grib2_grid(&s3_alt_reg, 0);
+        assert_eq!(
+            crate::decode::scanning::alt_row_scan_dims(&g_alt_reg),
+            Some((3, 4))
+        );
+        match build_grid_coordinates(&g_alt_reg).unwrap() {
+            GridCoordinates::Regular2D {
+                ny,
+                nx,
+                latitudes,
+                longitudes,
+            } => {
+                assert_eq!((ny, nx), (3, 4));
+                // Row 1 (indices 4..8) stays in forward monotone order matching Regular2D
+                assert!((latitudes[4] - lats_h[4]).abs() < 1e-12);
+                assert!((longitudes[4] - lons_h[4]).abs() < 1e-12);
+            }
+            other => panic!("expected Regular2D, got {other:?}"),
+        }
+
+        let s3_alt_red_b = make_ncep_32769_sec3_custom(
+            4,
+            3,
+            0,
+            0,
+            0xffff_ffff,
+            -7_491_000,
+            215_866_000,
+            54_000_000,
+            254_000_000,
+            126_000,
+            108_000,
+            0x5F,
+            [0xff; 4],
+            [0xff; 4],
+        );
+        let g_alt_red_b = parse_grib2_grid(&s3_alt_red_b, 0);
+        assert_eq!(
+            crate::decode::scanning::alt_row_scan_dims(&g_alt_red_b),
+            Some((2, 3))
+        );
+        match build_grid_coordinates(&g_alt_red_b).unwrap() {
+            GridCoordinates::Regular2D {
+                ny,
+                nx,
+                latitudes,
+                longitudes,
+            } => {
+                assert_eq!((ny, nx), (2, 3));
+                let (rlat_r1c0, rlon_r1c0) =
+                    ncep_earth_to_rotated(latitudes[3], longitudes[3], sin_phi0, cos_phi0, lam0);
+                let (rlat_r1c2, rlon_r1c2) =
+                    ncep_earth_to_rotated(latitudes[5], longitudes[5], sin_phi0, cos_phi0, lam0);
+                assert!((rlat_r1c0 - rlat_r1c2).abs() < 1e-12);
+                assert!(rlon_r1c2 > rlon_r1c0);
+            }
+            other => panic!("expected Regular2D, got {other:?}"),
+        }
+
+        let s3_alt_uneq = make_ncep_32769_sec3_custom(
+            4,
+            3,
+            0,
+            0,
+            0xffff_ffff,
+            -7_491_000,
+            215_866_000,
+            54_000_000,
+            254_000_000,
+            126_000,
+            108_000,
+            0x59,
+            [0xff; 4],
+            [0xff; 4],
+        );
+        let g_alt_uneq = parse_grib2_grid(&s3_alt_uneq, 0);
+        assert_eq!(
+            crate::decode::scanning::alt_row_scan_dims(&g_alt_uneq),
+            None
+        );
+        let coords_uneq_no_alt = match build_grid_coordinates(&g_uneq).unwrap() {
+            GridCoordinates::Reduced1D {
+                latitudes,
+                longitudes,
+            } => (latitudes, longitudes),
+            other => panic!("expected Reduced1D, got {other:?}"),
+        };
+        match build_grid_coordinates(&g_alt_uneq).unwrap() {
+            GridCoordinates::Reduced1D {
+                latitudes,
+                longitudes,
+            } => {
+                // Row 0 (len 3) unchanged; Row 1 (indices 3..7, len 4) reversed
+                assert!((latitudes[0] - coords_uneq_no_alt.0[0]).abs() < 1e-12);
+                assert!((latitudes[3] - coords_uneq_no_alt.0[6]).abs() < 1e-12);
+                assert!((longitudes[3] - coords_uneq_no_alt.1[6]).abs() < 1e-12);
+                assert!((latitudes[6] - coords_uneq_no_alt.0[3]).abs() < 1e-12);
+                assert!((longitudes[6] - coords_uneq_no_alt.1[3]).abs() < 1e-12);
+            }
+            other => panic!("expected Reduced1D, got {other:?}"),
+        }
+
+        // 5c. j_points_are_consecutive with staggered even/odd row x-offsets (scan=0x68)
+        let s3_jcon_stag = make_ncep_32769_sec3_custom(
+            3,
+            2,
+            6,
+            0,
+            0xffff_ffff,
+            -7_491_000,
+            215_866_000,
+            54_000_000,
+            254_000_000,
+            126_000,
+            108_000,
+            0x68,
+            [0xff; 4],
+            [0xff; 4],
+        );
+        match build_grid_coordinates(&parse_grib2_grid(&s3_jcon_stag, 0)).unwrap() {
+            GridCoordinates::Regular2D {
+                ny,
+                nx,
+                latitudes,
+                longitudes,
+            } => {
+                assert_eq!((ny, nx), (2, 3));
+                let (_, rlon0) =
+                    ncep_earth_to_rotated(latitudes[0], longitudes[0], sin_phi0, cos_phi0, lam0);
+                let (_, rlon1) =
+                    ncep_earth_to_rotated(latitudes[1], longitudes[1], sin_phi0, cos_phi0, lam0);
+                assert!(((rlon0 - rlon1) - 0.5 * di_deg).abs() < 1e-12);
+            }
+            other => panic!("expected Regular2D, got {other:?}"),
+        }
+
+        // 5d. Antimeridian-crossing Di fallback (positive scan +170 -> -170, negative scan -170 -> +170)
+        let (am_f_lat, am_f_lon) = ncep_rotated_to_earth(0.0, 170.0, 0.0, 1.0, 0.0);
+        let (am_l_lat, am_l_lon) = ncep_rotated_to_earth(2.0, -170.0, 0.0, 1.0, 0.0);
+        let s3_am_pos = make_ncep_32769_sec3_custom(
+            5,
+            2,
+            10,
+            0,
+            0xffff_ffff,
+            (am_f_lat * 1_000_000.0).round() as i32,
+            (am_f_lon * 1_000_000.0).round() as i32,
+            0,
+            0,
+            0xffff_ffff,
+            0xffff_ffff,
+            0x40,
+            encode_grib2_signed_i32((am_l_lat * 1_000_000.0).round() as i32),
+            encode_grib2_signed_i32((am_l_lon * 1_000_000.0).round() as i32),
+        );
+        match build_grid_coordinates(&parse_grib2_grid(&s3_am_pos, 0)).unwrap() {
+            GridCoordinates::Regular2D { longitudes, .. } => {
+                // +20 deg across 4 steps = +5 deg/step -> [170, 175, 180, 185, 190]
+                assert!((longitudes[0] - 170.0).abs() < 1e-6);
+                assert!((longitudes[2] - 180.0).abs() < 1e-6);
+                assert!((longitudes[4] - 190.0).abs() < 1e-6);
+            }
+            other => panic!("expected Regular2D, got {other:?}"),
+        }
+
+        let s3_am_neg = make_ncep_32769_sec3_custom(
+            5,
+            2,
+            10,
+            0,
+            0xffff_ffff,
+            (am_l_lat * 1_000_000.0).round() as i32,
+            -170_000_000,
+            0,
+            0,
+            0xffff_ffff,
+            0xffff_ffff,
+            0x80 | 0x40,
+            encode_grib2_signed_i32((am_f_lat * 1_000_000.0).round() as i32),
+            encode_grib2_signed_i32(170_000_000),
+        );
+        match build_grid_coordinates(&parse_grib2_grid(&s3_am_neg, 0)).unwrap() {
+            GridCoordinates::Regular2D { longitudes, .. } => {
+                // -20 deg across 4 steps = -5 deg/step -> [190, 185, 180, 175, 170]
+                assert!((longitudes[0] - 190.0).abs() < 1e-6);
+                assert!((longitudes[2] - 180.0).abs() < 1e-6);
+                assert!((longitudes[4] - 170.0).abs() < 1e-6);
+            }
+            other => panic!("expected Regular2D, got {other:?}"),
+        }
+
+        // 6. Invalid numberOfPoints and out-of-range centre_lat errors
+        let s3_bad_pts = make_ncep_32769_sec3_custom(
+            4,
+            3,
+            99,
+            0,
+            0xffff_ffff,
+            0,
+            0,
+            54_000_000,
+            254_000_000,
+            125_000,
+            125_000,
+            0x40,
+            [0xff; 4],
+            [0xff; 4],
+        );
+        assert!(build_grid_coordinates(&parse_grib2_grid(&s3_bad_pts, 0)).is_err());
+
+        let s3_bad_centre = make_ncep_32769_sec3_custom(
+            4,
+            3,
+            12,
+            0,
+            0xffff_ffff,
+            0,
+            0,
+            95_000_000,
+            254_000_000,
+            125_000,
+            125_000,
+            0x40,
+            [0xff; 4],
+            [0xff; 4],
+        );
+        assert!(build_grid_coordinates(&parse_grib2_grid(&s3_bad_centre, 0)).is_err());
     }
 }

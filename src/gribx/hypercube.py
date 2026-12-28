@@ -722,6 +722,19 @@ GRID_TYPE_MAP: dict[str, list[str]] = {
     "UTM": ["Nx", "Ny", "DxInMetres", "DyInMetres"],
     "simple_polyconic": ["Nx", "Ny", "DxInMetres", "DyInMetres"],
     "miller": ["Nx", "Ny", "DxInMetres", "DyInMetres"],
+    "ncep_32769": [
+        "Nx",
+        "Ny",
+        "centreLatitudeInDegrees",
+        "centreLongitudeInDegrees",
+        "Di",
+        "Dj",
+        "iScansNegatively",
+        "jScansPositively",
+        "jPointsAreConsecutive",
+        "latitudeOfFirstGridPointInDegrees",
+        "longitudeOfFirstGridPointInDegrees",
+    ],
 }
 
 ENSEMBLE_KEYS = ["number"]
@@ -2595,8 +2608,19 @@ def build_geography_coordinates(
         latitudes = np.asarray(gcoords["latitudes"], dtype=np.float64)
         longitudes = np.asarray(gcoords["longitudes"], dtype=np.float64)
         j_consec = int(first.get("jPointsAreConsecutive", 0))
-        ny = int(first.get("Ny", latitudes.shape[1] if j_consec else latitudes.shape[0]))
-        nx = int(first.get("Nx", latitudes.shape[0] if j_consec else latitudes.shape[1]))
+        if latitudes.ndim == 2:
+            shape_ny, shape_nx = (
+                (latitudes.shape[1], latitudes.shape[0])
+                if j_consec
+                else (latitudes.shape[0], latitudes.shape[1])
+            )
+            ny = int(first.get("Ny", shape_ny))
+            nx = int(first.get("Nx", shape_nx))
+            if ny * nx != latitudes.size:
+                ny, nx = shape_ny, shape_nx
+        else:
+            ny = int(first["Ny"])
+            nx = int(first["Nx"])
         if j_consec:
             geo_dims = ("x", "y")
             geo_shape = (nx, ny)

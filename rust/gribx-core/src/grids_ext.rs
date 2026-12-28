@@ -2007,7 +2007,8 @@ pub enum Grib1LocalGridInfo {
     Historical { drt: u8, name: &'static str },
 }
 
-/// Metadata for NCEP local Grid Definition Template `3.32769` (rotated Arakawa grid).
+/// Metadata for NCEP local Grid Definition Template `3.32769`
+/// (rotated latitude/longitude, Arakawa non-E staggered grid).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ncep32769Info {
     pub centre_latitude_deg: f64,
@@ -2016,6 +2017,9 @@ pub struct Ncep32769Info {
     pub dj: Option<u32>,
     pub latitude_of_grid_points: i32,
     pub longitude_of_grid_points: u32,
+    pub scanning_mode: u8,
+    pub last_point_latitude_deg: Option<f64>,
+    pub last_point_longitude_deg: Option<f64>,
 }
 
 /// Unified container for extended Section 3 / Section 2 metadata attached to `GridInfo`.
@@ -2749,6 +2753,14 @@ pub fn grid_spec_enrichment(grid: &GridInfo) -> Vec<(&'static str, GridSpecField
             out.push((
                 "longitudeOfGridPoints",
                 GridSpecField::Int(i64::from(n.longitude_of_grid_points)),
+            ));
+            out.push((
+                "scanning_mode",
+                GridSpecField::Int(i64::from(n.scanning_mode)),
+            ));
+            out.push((
+                "staggered",
+                GridSpecField::Bool((n.scanning_mode & 0x0f) != 0),
             ));
         }
         ExtendedGridInfo::Grib1Local(loc) => match loc {
