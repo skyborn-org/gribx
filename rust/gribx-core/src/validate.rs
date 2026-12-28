@@ -808,9 +808,48 @@ fn validate_grib2_message(
                 sec_len_ok_map[5..=7].fill(true);
                 unclosed_sections = true;
                 if sec_len_ok {
-                    let mut hdr7 = [0u8; 7];
-                    read_exact_at(src, cursor, &mut hdr7)?;
-                    nv = u16_be(&hdr7[5..7]) as usize;
+                    if let Ok(sec_sz) = usize::try_from(sec_len) {
+                        let mut sec4_prefix = [0u8; 256];
+                        let prefix_len = sec_sz.min(sec4_prefix.len());
+                        if let Some(prefix_dst) = sec4_prefix.get_mut(..prefix_len) {
+                            read_exact_at(src, cursor, prefix_dst)?;
+                        }
+                        let hdr = sec4_prefix.get(..prefix_len).unwrap_or(&[]);
+                        nv = hdr.get(5..7).map(|b| usize::from(u16_be(b))).unwrap_or(0);
+                        if let Ok(layout) = crate::pdt_ext::compute_grib2_pdt_layout(hdr) {
+                            let body_known = sec_sz <= hdr.len()
+                                || (layout.min_body_len <= hdr.len() && layout.pdt != 44);
+                            let need_len = layout.min_body_len.saturating_add(nv.saturating_mul(4));
+                            let is_gen_vert =
+                                layout.surf_pos.and_then(|pos| hdr.get(pos).copied()) == Some(150);
+                            if is_gen_vert && (nv < 6 || (body_known && sec_sz < need_len)) {
+                                sec_len_ok_map[4] = false;
+                                push_issue(
+                                    issues,
+                                    Some(msg_index),
+                                    cursor,
+                                    Some(4),
+                                    "INVALID_SECTION_LENGTH",
+                                    format!(
+                                        "GRIB2 Section 4 with typeOfFirstFixedSurface=150 requires NV >= 6 and at least {} bytes (got NV={nv}, length {sec_sz})",
+                                        layout.min_body_len.saturating_add(24)
+                                    ),
+                                );
+                            } else if nv > 0 && body_known && sec_sz < need_len {
+                                sec_len_ok_map[4] = false;
+                                push_issue(
+                                    issues,
+                                    Some(msg_index),
+                                    cursor,
+                                    Some(4),
+                                    "INVALID_SECTION_LENGTH",
+                                    format!(
+                                        "GRIB2 Section 4 length {sec_sz} is shorter than minimum {need_len} bytes for NV={nv} vertical coordinates"
+                                    ),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             5 => {
@@ -1783,5 +1822,56 @@ mod tests {
             .issues
             .iter()
             .any(|i| i.code == "INCONSISTENT_SECTION_LENGTH" && i.section == Some(4)));
+    }
+
+    #[test]
+    fn validate_bytes_rejects_truncated_general_vertical_tail() {
+        let ok = make_valid_grib2(2, 2, &[1, 2, 3, 4]);
+        let mut s4_off = None;
+        let mut pos = 16usize;
+        while pos < ok.len() - 4 {
+            let slen = u32_be(&ok[pos..pos + 4]) as usize;
+            if ok[pos + 4] == 4 {
+                s4_off = Some(pos);
+                break;
+            }
+            pos += slen;
+        }
+        let s4_pos = s4_off.expect("Section 4 present");
+
+        // 1. t1=150 with NV=0 (missing 24-byte vertical coordinate tail)
+        let mut bad_nv0 = ok.clone();
+        bad_nv0[s4_pos + 22] = 150;
+        let rep_nv0 = validate_grib_bytes(&bad_nv0, "<mem>", false);
+        assert!(!rep_nv0.valid);
+        assert!(rep_nv0
+            .issues
+            .iter()
+            .any(|i| i.code == "INVALID_SECTION_LENGTH" && i.section == Some(4)));
+
+        // 2. t1=150 with NV=6 declared, but Section 4 still 34 bytes (truncated tail)
+        let mut bad_short = ok.clone();
+        bad_short[s4_pos + 22] = 150;
+        bad_short[s4_pos + 5..s4_pos + 7].copy_from_slice(&6u16.to_be_bytes());
+        let rep_short = validate_grib_bytes(&bad_short, "<mem>", false);
+        assert!(!rep_short.valid);
+        assert!(rep_short
+            .issues
+            .iter()
+            .any(|i| i.code == "INVALID_SECTION_LENGTH" && i.section == Some(4)));
+
+        // 3. t1=150 with NV=6 and full 24-byte tail validates cleanly
+        let mut good_gv = Vec::with_capacity(ok.len() + 24);
+        good_gv.extend_from_slice(&ok[..s4_pos + 34]);
+        good_gv[s4_pos + 22] = 150;
+        good_gv[s4_pos + 28] = 255;
+        good_gv[s4_pos + 5..s4_pos + 7].copy_from_slice(&6u16.to_be_bytes());
+        good_gv[s4_pos..s4_pos + 4].copy_from_slice(&58u32.to_be_bytes());
+        good_gv.extend_from_slice(&[0u8; 24]);
+        good_gv.extend_from_slice(&ok[s4_pos + 34..]);
+        let tot = good_gv.len() as u64;
+        good_gv[8..16].copy_from_slice(&tot.to_be_bytes());
+        let rep_good = validate_grib_bytes(&good_gv, "<mem>", true);
+        assert!(rep_good.valid, "unexpected issues: {:?}", rep_good.issues);
     }
 }
