@@ -28,6 +28,8 @@ pub enum ConceptKind {
     StepType = 7,
     Mtg2Switch = 8,
     Mtg2SwitchViaTv = 9,
+    UnstructuredGridType = 10,
+    UnstructuredGridSubtype = 11,
 }
 
 impl ConceptKind {
@@ -43,6 +45,8 @@ impl ConceptKind {
             7 => Ok(Self::StepType),
             8 => Ok(Self::Mtg2Switch),
             9 => Ok(Self::Mtg2SwitchViaTv),
+            10 => Ok(Self::UnstructuredGridType),
+            11 => Ok(Self::UnstructuredGridSubtype),
             _ => Err(FormatError::InvalidTag("ConceptKind", v)),
         }
     }
@@ -59,6 +63,8 @@ impl ConceptKind {
             Self::StepType => "stepType",
             Self::Mtg2Switch => "MTG2SwitchConcept",
             Self::Mtg2SwitchViaTv => "MTG2SwitchViaTablesVersionConcept",
+            Self::UnstructuredGridType => "unstructuredGridType",
+            Self::UnstructuredGridSubtype => "unstructuredGridSubtype",
         }
     }
 }

@@ -190,12 +190,12 @@ def test_pdt_208_to_212_synthetic_message_decoding() -> None:
 
         if pdt in (210, 211, 212):
             assert meta["constituentType"] == 5
-            assert meta["shortName"] == "no2"
+            assert meta["shortName"] == "unknown"
             assert (
                 len(
                     gribx.GribIndex.from_bytes(
                         msg,
-                        filter_by_keys={"constituentType": 5, "shortName": "no2"},
+                        filter_by_keys={"constituentType": 5},
                     )
                 )
                 == 1

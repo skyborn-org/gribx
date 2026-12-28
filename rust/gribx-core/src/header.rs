@@ -19,7 +19,7 @@ use gribx_registry::{
     ResolvedMetadata, StepValue,
 };
 
-use crate::bitstream::{f32_be, signed4, u16_be, u24_be, u32_be, u64_be};
+use crate::bitstream::{f32_be, signed2_opt, signed4, u16_be, u24_be, u32_be, u64_be};
 use crate::error::HeaderError;
 use crate::grid::{
     grib1_pv_offset_and_len_with_centre, grib2_sec4_has_pv_tail,
@@ -103,6 +103,11 @@ pub struct SubmessageMeta {
     pub satellite: Option<SatellitePdtInfo>,
     pub local: Option<LocalSectionInfo>,
     pub specialized_pdt: Option<SpecializedPdtInfo>,
+    pub pdt_supported: bool,
+    pub calendar_id_present: bool,
+    pub calendar_identification_template_number: Option<u16>,
+    pub type_of_calendar: Option<u8>,
+    pub paleontological_offset: Option<i16>,
     pub msg_offset: usize,
     pub msg_len: usize,
     pub sub_index: u32,
@@ -2386,6 +2391,7 @@ fn extract_grib1_meta<'a>(
         mars_class: local_hdr.mars_class_code,
         mars_type: local_hdr.mars_type_code,
         mars_stream: local_hdr.mars_stream_code,
+        local_element_number: None,
         step_units: 1,
         prefer_local_concepts,
         extra_ints: Vec::new(),
@@ -2468,6 +2474,11 @@ fn extract_grib1_meta<'a>(
         satellite: None,
         local,
         specialized_pdt: None,
+        pdt_supported: true,
+        calendar_id_present: false,
+        calendar_identification_template_number: None,
+        type_of_calendar: None,
+        paleontological_offset: None,
         msg_offset: sub.msg_offset,
         msg_len: sub.msg_len,
         sub_index: sub.sub_index,
@@ -2564,6 +2575,29 @@ fn extract_grib2_meta<'a>(
         f.production_status = sec1[19] as i64;
         f.type_of_processed_data = sec1[20] as i64;
     }
+    let calendar_id_present = sec1.len() > 21;
+    let mut calendar_identification_template_number = None;
+    let mut type_of_calendar = None;
+    let mut paleontological_offset = None;
+    if sec1.len() >= 23 {
+        let tmpl = u16_be(&sec1[21..23]);
+        calendar_identification_template_number = Some(tmpl);
+        match tmpl {
+            0 if sec1.len() >= 24 => {
+                type_of_calendar = Some(sec1[23]);
+            }
+            1 if sec1.len() >= 25 => {
+                paleontological_offset =
+                    signed2_opt(&sec1[23..25]).and_then(|v| i16::try_from(v).ok());
+            }
+            2 if sec1.len() >= 26 => {
+                type_of_calendar = Some(sec1[23]);
+                paleontological_offset =
+                    signed2_opt(&sec1[24..26]).and_then(|v| i16::try_from(v).ok());
+            }
+            _ => {}
+        }
+    }
 
     let local = sec2
         .and_then(|s2| parse_grib2_section2(s2, f.centre, f.sub_centre, f.production_status, reg));
@@ -2584,11 +2618,13 @@ fn extract_grib2_meta<'a>(
     let mut number_of_frequencies = None;
     let mut satellite = None;
     let mut specialized_pdt = None;
+    let mut pdt_supported = true;
 
     if sec4.len() >= 9 {
         f.nv = u16_be(&sec4[5..7]) as i64;
         let pdt = u16_be(&sec4[7..9]) as i64;
         f.product_definition_template_number = pdt;
+        pdt_supported = crate::pdt_ext::is_supported_pdt(pdt);
         let parsed =
             parse_grib2_pdt_full(pdt, &sec4[9..], sec4.len(), f.nv.max(0) as usize, &mut f);
         number = parsed.number;
@@ -2599,14 +2635,18 @@ fn extract_grib2_meta<'a>(
         number_of_frequencies = parsed.number_of_frequencies;
         specialized_pdt = parsed.specialized;
 
-        if matches!(pdt, 31..=35 | 40033 | 40034) {
+        if matches!(pdt, 30 | 31..=35 | 203..=207 | 311 | 40033 | 40034) {
             satellite = parse_grib2_satellite_pdt(pdt, &sec4[9..]);
             if let Some(ref sat) = satellite {
-                if let Some(p) = sat.perturbation_number {
-                    number = Some(p as i64);
+                if number.is_none() {
+                    if let Some(p) = sat.perturbation_number {
+                        number = Some(p as i64);
+                    }
                 }
-                if let Some(tot) = sat.number_of_forecasts_in_ensemble {
-                    total_number = Some(tot as i64);
+                if total_number.is_none() {
+                    if let Some(tot) = sat.number_of_forecasts_in_ensemble {
+                        total_number = Some(tot as i64);
+                    }
                 }
             }
         }
@@ -2738,6 +2778,11 @@ fn extract_grib2_meta<'a>(
         satellite,
         local,
         specialized_pdt,
+        pdt_supported,
+        calendar_id_present,
+        calendar_identification_template_number,
+        type_of_calendar,
+        paleontological_offset,
         msg_offset: sub.msg_offset,
         msg_len: sub.msg_len,
         sub_index: sub.sub_index,
@@ -2950,10 +2995,24 @@ fn is_known_post_key(key: &str, cast: FilterKeyCast) -> bool {
         | "numberOfGridUsed"
         | "numberOfGridInReference"
         | "uuidOfHGrid"
-        | "uuidOfVGrid" => (true, false, false),
+        | "uuidOfVGrid"
+        | "gridName"
+        | "unstructuredGridType"
+        | "unstructuredGridSubtype"
+        | "pdtSupported"
+        | "calendarIdPresent"
+        | "calendarIdentificationTemplateNumber"
+        | "typeOfCalendar"
+        | "paleontologicalOffset"
+        | "Di"
+        | "Dj"
+        | "latitudeOfGridPoints"
+        | "longitudeOfGridPoints" => (true, false, false),
         "missingValue"
         | "primaryMissingValueSubstitute"
         | "secondaryMissingValueSubstitute"
+        | "centreLatitudeInDegrees"
+        | "centreLongitudeInDegrees"
         | "latitudeOfFirstGridPointInDegrees"
         | "latitudeOfLastGridPointInDegrees"
         | "longitudeOfFirstGridPointInDegrees"
@@ -3687,6 +3746,7 @@ fn eval_tier2(
                 mars_class: local_hdr.mars_class_code,
                 mars_type: local_hdr.mars_type_code,
                 mars_stream: local_hdr.mars_stream_code,
+                local_element_number: None,
                 step_units: 1,
                 prefer_local_concepts,
                 extra_ints: Vec::new(),
@@ -4170,6 +4230,67 @@ fn eval_meta_key<'a>(
         "MTG2Switch" => cast_int(m.mtg2_switch, cast),
         "datasetForLocal" => cast_str(&m.dataset_for_local, cast),
         "gridType" => cast_str(&g.grid_type, cast),
+        "gridName" => cast_opt_str(m.grid_name.as_deref(), cast),
+        "unstructuredGridType" => cast_opt_str(m.unstructured_grid_type.as_deref(), cast),
+        "unstructuredGridSubtype" => cast_opt_str(m.unstructured_grid_subtype.as_deref(), cast),
+        "pdtSupported" => cast_int(i64::from(meta.pdt_supported), cast),
+        "calendarIdPresent" => cast_int(i64::from(meta.calendar_id_present), cast),
+        "calendarIdentificationTemplateNumber" => cast_opt_int(
+            meta.calendar_identification_template_number.map(i64::from),
+            cast,
+        ),
+        "typeOfCalendar" => cast_opt_int(meta.type_of_calendar.map(i64::from), cast),
+        "paleontologicalOffset" => cast_opt_int(meta.paleontological_offset.map(i64::from), cast),
+        "centreLatitudeInDegrees" => cast_opt_f64(
+            match g.ext.as_deref() {
+                Some(crate::grids_ext::ExtendedGridInfo::Ncep32769(n)) => {
+                    Some(n.centre_latitude_deg)
+                }
+                _ => None,
+            },
+            cast,
+        ),
+        "centreLongitudeInDegrees" => cast_opt_f64(
+            match g.ext.as_deref() {
+                Some(crate::grids_ext::ExtendedGridInfo::Ncep32769(n)) => {
+                    Some(n.centre_longitude_deg)
+                }
+                _ => None,
+            },
+            cast,
+        ),
+        "Di" => cast_opt_int(
+            match g.ext.as_deref() {
+                Some(crate::grids_ext::ExtendedGridInfo::Ncep32769(n)) => n.di.map(i64::from),
+                _ => None,
+            },
+            cast,
+        ),
+        "Dj" => cast_opt_int(
+            match g.ext.as_deref() {
+                Some(crate::grids_ext::ExtendedGridInfo::Ncep32769(n)) => n.dj.map(i64::from),
+                _ => None,
+            },
+            cast,
+        ),
+        "latitudeOfGridPoints" => cast_opt_int(
+            match g.ext.as_deref() {
+                Some(crate::grids_ext::ExtendedGridInfo::Ncep32769(n)) => {
+                    Some(i64::from(n.latitude_of_grid_points))
+                }
+                _ => None,
+            },
+            cast,
+        ),
+        "longitudeOfGridPoints" => cast_opt_int(
+            match g.ext.as_deref() {
+                Some(crate::grids_ext::ExtendedGridInfo::Ncep32769(n)) => {
+                    Some(i64::from(n.longitude_of_grid_points))
+                }
+                _ => None,
+            },
+            cast,
+        ),
         "packingType" => cast_str(&meta.packing_type, cast),
         "bitsPerValue" => cast_int(i64::from(meta.bits_per_value), cast),
         "dataRepresentationTemplateNumber" => cast_opt_int(meta.drt_number.map(i64::from), cast),
@@ -6524,6 +6645,11 @@ mod tests {
                 satellite: None,
                 local: None,
                 specialized_pdt: None,
+                pdt_supported: true,
+                calendar_id_present: false,
+                calendar_identification_template_number: None,
+                type_of_calendar: None,
+                paleontological_offset: None,
                 msg_offset: 0,
                 msg_len: 0,
                 sub_index: 0,
@@ -6896,5 +7022,77 @@ mod tests {
                 assert!(!pred_trunc.matches_meta(meta));
             }
         }
+    }
+
+    #[test]
+    fn section1_calendar_templates_and_unstructured_grid_name_keys() {
+        let base = make_grib2_msg(&[(500, [1.0, 2.0, 3.0, 4.0], None)]);
+        // Rebuild message with extended Section 1 (calendar template 2: 1B typeOfCalendar + 2B signed offset = 26B)
+        let gf0 = GribFile::from_bytes(base.clone());
+        let sub0 = &gf0.submessages()[0];
+        let mut s1 = sub0.sections[1].unwrap().slice(&base).to_vec();
+        s1.extend_from_slice(&2u16.to_be_bytes());
+        s1.push(3); // typeOfCalendar = 3
+        s1.extend_from_slice(&(0x8000u16 | 125u16).to_be_bytes()); // paleontologicalOffset = -125 (sign-magnitude)
+        let s1_len = s1.len() as u32;
+        s1[0..4].copy_from_slice(&s1_len.to_be_bytes());
+
+        let s3 = sub0.sections[3].unwrap().slice(&base);
+        let s4 = sub0.sections[4].unwrap().slice(&base);
+        let s5 = sub0.sections[5].unwrap().slice(&base);
+        let s6 = sub0.sections[6].unwrap().slice(&base);
+        let s7 = sub0.sections[7].unwrap().slice(&base);
+        let total = 16 + s1.len() + s3.len() + s4.len() + s5.len() + s6.len() + s7.len() + 4;
+        let mut msg = Vec::with_capacity(total);
+        msg.extend_from_slice(&base[0..8]);
+        msg.extend_from_slice(&(total as u64).to_be_bytes());
+        msg.extend_from_slice(&s1);
+        msg.extend_from_slice(s3);
+        msg.extend_from_slice(s4);
+        msg.extend_from_slice(s5);
+        msg.extend_from_slice(s6);
+        msg.extend_from_slice(s7);
+        msg.extend_from_slice(b"7777");
+
+        let gf = GribFile::from_bytes(msg);
+        let meta = &gf.resolve_all_meta(Registry::global(), false, false)[0];
+        assert!(meta.calendar_id_present);
+        assert_eq!(meta.calendar_identification_template_number, Some(2));
+        assert_eq!(meta.type_of_calendar, Some(3));
+        assert_eq!(meta.paleontological_offset, Some(-125));
+        assert_eq!(
+            eval_meta_key(meta, "calendarIdPresent", FilterKeyCast::None),
+            Some(EvalVal::Int(1))
+        );
+        assert_eq!(
+            eval_meta_key(meta, "paleontologicalOffset", FilterKeyCast::None),
+            Some(EvalVal::Int(-125))
+        );
+        assert_eq!(
+            eval_meta_key(meta, "pdtSupported", FilterKeyCast::None),
+            Some(EvalVal::Int(1))
+        );
+
+        // Missing paleontologicalOffset sentinel (0xFFFF) decodes as None
+        let mut s1_miss = sub0.sections[1].unwrap().slice(&base).to_vec();
+        s1_miss.extend_from_slice(&2u16.to_be_bytes());
+        s1_miss.push(3);
+        s1_miss.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        let s1_miss_len = s1_miss.len() as u32;
+        s1_miss[0..4].copy_from_slice(&s1_miss_len.to_be_bytes());
+        let total_m = 16 + s1_miss.len() + s3.len() + s4.len() + s5.len() + s6.len() + s7.len() + 4;
+        let mut msg_m = Vec::with_capacity(total_m);
+        msg_m.extend_from_slice(&base[0..8]);
+        msg_m.extend_from_slice(&(total_m as u64).to_be_bytes());
+        msg_m.extend_from_slice(&s1_miss);
+        msg_m.extend_from_slice(s3);
+        msg_m.extend_from_slice(s4);
+        msg_m.extend_from_slice(s5);
+        msg_m.extend_from_slice(s6);
+        msg_m.extend_from_slice(s7);
+        msg_m.extend_from_slice(b"7777");
+        let meta_m =
+            &GribFile::from_bytes(msg_m).resolve_all_meta(Registry::global(), false, false)[0];
+        assert_eq!(meta_m.paleontological_offset, None);
     }
 }

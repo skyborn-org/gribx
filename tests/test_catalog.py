@@ -199,7 +199,7 @@ def test_rust_scanner_compact_tuples_wal_and_btree_indexes(tmp_path: Path) -> No
     assert skipped == ()
     assert len(rows) == 4
     assert isinstance(rows[0], tuple)
-    assert len(rows[0]) == 33
+    assert len(rows[0]) == 40
 
     db_path = tmp_path / "catalog.sqlite"
     with gribx.GribCatalog.build(tmp_path / "data", db_path) as cat:

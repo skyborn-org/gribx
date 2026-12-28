@@ -7,7 +7,9 @@
 //! - Dual-surface layer encoder: `depthBelowLandLayer`, `isobaricLayer`,
 //!   `sigmaLayer`, `hybridLayer`
 
-use gribx_registry::dispatch::{is_statistical_pdt, Grib2Fields, Grib2TimeRangeSpec};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+use gribx_registry::dispatch::{Grib2Fields, Grib2TimeRangeSpec};
 use gribx_registry::time::{add_seconds_to_datetime, grib2_unit_to_seconds};
 
 use crate::bitstream::{
@@ -88,34 +90,44 @@ impl SatellitePdtInfo {
 }
 
 /// Parse GRIB2 Section 4 template body (`&sec4[9..]`) for satellite PDTs
-/// `4.31`..=`4.35`, `4.40033`, and `4.40034`.
+/// `4.30`, `4.31`..=`4.35`, `4.203`..=`4.207`, `4.311`, `4.40033`, and `4.40034`.
 pub fn parse_grib2_satellite_pdt(pdt: i64, body: &[u8]) -> Option<SatellitePdtInfo> {
-    let (nb_off, has_ft, has_eps) = match pdt {
-        31 => (4usize, false, false),
-        35 => (5usize, false, false),
-        32 => (13usize, true, false),
-        33 | 40033 | 34 | 40034 => (13usize, true, true),
+    let (nb_off, bands_start, stride, has_ft, has_eps, is_leps) = match pdt {
+        30 => (4usize, 5usize, 10usize, false, false, false),
+        31 => (4usize, 5usize, 11usize, false, false, false),
+        35 => (5usize, 6usize, 11usize, false, false, false),
+        32 => (13usize, 14usize, 11usize, true, false, false),
+        33 | 40033 | 34 | 40034 => (13usize, 14usize, 11usize, true, true, false),
+        203 => (4usize, 5usize, 19usize, false, false, false),
+        207 => (5usize, 6usize, 19usize, false, false, false),
+        204 => (13usize, 14usize, 19usize, true, false, false),
+        205 | 206 => (13usize, 14usize, 19usize, true, true, true),
+        311 => (4usize, 6usize, 11usize, false, false, false),
         _ => return None,
     };
-    if body.len() < nb_off + 1 {
+    if body.len() < nb_off + 1 || body.len() < bands_start {
         return None;
     }
     let nb = body[nb_off];
-    let bands_start = nb_off + 1;
-    let bands_end = bands_start.checked_add((nb as usize) * 11)?;
+    let bands_end = bands_start.checked_add((nb as usize) * stride)?;
     if body.len() < bands_end {
         return None;
     }
-
     let mut bands = Vec::with_capacity(nb as usize);
     for idx in 0..(nb as usize) {
-        let off = bands_start + idx * 11;
-        let b = &body[off..off + 11];
+        let off = bands_start + idx * stride;
+        let b = &body[off..off + stride];
         let satellite_series = u16_be(&b[0..2]);
         let satellite_number = u16_be(&b[2..4]);
-        let instrument_type = u16_be(&b[4..6]);
-        let scale_factor = u8_opt(b[6]);
-        let scaled_value = u32_opt(&b[7..11]).map(|v| v as u32);
+        let (instrument_type, sf_off, sv_off) = if stride == 10 {
+            (u16::from(b[4]), 5usize, 6usize)
+        } else if stride == 19 {
+            (u16_be(&b[4..6]), 8usize, 9usize)
+        } else {
+            (u16_be(&b[4..6]), 6usize, 7usize)
+        };
+        let scale_factor = u8_opt(b[sf_off]);
+        let scaled_value = u32_opt(&b[sv_off..sv_off + 4]).map(|v| v as u32);
         let central_wavenumber_per_m =
             decode_scaled_u32_opt(scale_factor.map(i64::from), scaled_value.map(i64::from));
         let (central_wavelength_metres, central_wavelength_um) = match central_wavenumber_per_m {
@@ -135,7 +147,15 @@ pub fn parse_grib2_satellite_pdt(pdt: i64, body: &[u8]) -> Option<SatellitePdtIn
     }
 
     let (type_of_ensemble_forecast, perturbation_number, number_of_forecasts_in_ensemble) =
-        if has_eps && body.len() >= bands_end + 3 {
+        if !has_eps {
+            (None, None, None)
+        } else if is_leps && body.len() >= bands_end + 9 {
+            (
+                Some(body[bands_end]),
+                u8::try_from(u32_be(&body[bands_end + 1..bands_end + 5])).ok(),
+                u8::try_from(u32_be(&body[bands_end + 5..bands_end + 9])).ok(),
+            )
+        } else if !is_leps && body.len() >= bands_end + 3 {
             (
                 Some(body[bands_end]),
                 Some(body[bands_end + 1]),
@@ -145,7 +165,11 @@ pub fn parse_grib2_satellite_pdt(pdt: i64, body: &[u8]) -> Option<SatellitePdtIn
             (None, None, None)
         };
 
-    let quality_value_associated_with_parameter = if pdt == 35 { Some(body[4]) } else { None };
+    let quality_value_associated_with_parameter = if matches!(pdt, 35 | 207) {
+        Some(body[4])
+    } else {
+        None
+    };
     let (bg_proc, gen_proc_id, unit_tr, forecast_time) = if has_ft {
         (body[3], body[4], body[8], signed4(&body[9..13]) as i32)
     } else {
@@ -936,56 +960,420 @@ pub(crate) struct PdtTier1Fields {
     pub nb: Option<i64>,
 }
 
+static UNSUPPORTED_PDT_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_UNSUPPORTED_PDT: AtomicI64 = AtomicI64::new(-1);
+
 #[inline]
-fn has_eps_3_after_horiz(pdt: i64) -> bool {
-    matches!(
-        pdt,
-        1 | 11
-            | 41
-            | 43
-            | 45
-            | 47
-            | 49
-            | 54
-            | 58
-            | 59
-            | 60
-            | 61
-            | 63
-            | 68
-            | 71
-            | 73
-            | 77
-            | 79
-            | 81
-            | 83
-            | 84
-            | 85
-            | 92
-            | 94
-            | 96
-            | 98
-            | 104
-            | 109
-            | 111
-    )
+fn record_unsupported_pdt(pdt: i64) {
+    UNSUPPORTED_PDT_COUNT.fetch_add(1, Ordering::Relaxed);
+    LAST_UNSUPPORTED_PDT.store(pdt, Ordering::Relaxed);
+    if std::env::var_os("GRIBX_WARN_UNSUPPORTED_PDT").is_some_and(|v| !v.is_empty() && v != "0") {
+        eprintln!(
+            "gribx warning: unsupported GRIB2 Product Definition Template 4.{pdt}; metadata falls back to unknown"
+        );
+    }
+}
+
+/// Return `true` when `pdt` is supported by `gribx` Section 4 layout and metadata decoders.
+#[inline]
+pub fn is_supported_pdt(pdt: i64) -> bool {
+    is_known_pdt_layout(pdt)
+}
+
+/// Number of unsupported GRIB2 Section 4 PDT fallbacks observed in this process.
+#[inline]
+pub fn unsupported_pdt_fallback_count() -> u64 {
+    UNSUPPORTED_PDT_COUNT.load(Ordering::Relaxed)
+}
+
+/// Reset the unsupported GRIB2 Section 4 PDT diagnostic counter and last-seen PDT.
+#[inline]
+pub fn reset_unsupported_pdt_fallback_count() {
+    UNSUPPORTED_PDT_COUNT.store(0, Ordering::Relaxed);
+    LAST_UNSUPPORTED_PDT.store(-1, Ordering::Relaxed);
+}
+
+/// Return the most recent unsupported GRIB2 PDT number encountered, if any.
+#[inline]
+pub fn last_unsupported_pdt() -> Option<i64> {
+    let v = LAST_UNSUPPORTED_PDT.load(Ordering::Relaxed);
+    (v >= 0).then_some(v)
+}
+
+const PRE_CHEM: u16 = 1 << 0;
+const PRE_AERO: u16 = 1 << 1;
+const PRE_SOURCE: u16 = 1 << 2;
+const PRE_RADIONUCLIDES: u16 = 1 << 3;
+const PRE_SIZE: u16 = 1 << 4;
+const PRE_OPTICAL: u16 = 1 << 5;
+const PRE_WPR: u16 = 1 << 6;
+const PRE_POSTPROC: u16 = 1 << 7;
+const PRE_CHEM_DIST: u16 = 1 << 8;
+const PRE_PARTITION: u16 = 1 << 9;
+const PRE_TILE: u16 = 1 << 10;
+const PRE_GEN_TILE: u16 = 1 << 11;
+const PRE_RANDOM: u16 = 1 << 12;
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnsKind {
+    None = 0,
+    Eps3 = 1,
+    Leps9 = 2,
+    Derived2 = 3,
+    LDerived5 = 4,
+    Prob13 = 5,
+    ProbLarge18 = 6,
+    Quantile4 = 7,
+    Percentile1 = 8,
+    ClusterRect = 9,
+    ClusterCirc = 10,
+    Tile56 = 11,
+    Categorical = 12,
+}
+
+const TAIL_REFORECAST: u32 = 1 << 4;
+const TAIL_STAT: u32 = 1 << 5;
+const TAIL_STAT_BEFORE_ENS: u32 = 1 << 6;
+const TAIL_REFPERIOD: u32 = 1 << 7;
+const TAIL_FOCAL: u32 = 1 << 8;
+const TAIL_VERIF: u32 = 1 << 9;
+const TAIL_LOCALTIME: u32 = 1 << 10;
+const TAIL_LOC_STAT: u32 = 1 << 11;
+const TAIL_HOV_STAT: u32 = 1 << 12;
+
+#[derive(Clone, Copy)]
+struct PdtDesc {
+    pre: u16,
+    tail: u32,
+}
+
+impl PdtDesc {
+    #[inline]
+    const fn new(pre: u16, ens: EnsKind, flags: u32) -> Self {
+        Self {
+            pre,
+            tail: (ens as u32) | flags,
+        }
+    }
+
+    #[inline]
+    const fn ens(self) -> EnsKind {
+        match self.tail & 0x0f {
+            1 => EnsKind::Eps3,
+            2 => EnsKind::Leps9,
+            3 => EnsKind::Derived2,
+            4 => EnsKind::LDerived5,
+            5 => EnsKind::Prob13,
+            6 => EnsKind::ProbLarge18,
+            7 => EnsKind::Quantile4,
+            8 => EnsKind::Percentile1,
+            9 => EnsKind::ClusterRect,
+            10 => EnsKind::ClusterCirc,
+            11 => EnsKind::Tile56,
+            12 => EnsKind::Categorical,
+            _ => EnsKind::None,
+        }
+    }
+}
+
+const fn pdt_desc(pdt: i64) -> Option<PdtDesc> {
+    let d = match pdt {
+        0 | 7 | 15 | 1100 => PdtDesc::new(0, EnsKind::None, 0),
+        1 => PdtDesc::new(0, EnsKind::Eps3, 0),
+        2 => PdtDesc::new(0, EnsKind::Derived2, 0),
+        3 => PdtDesc::new(0, EnsKind::ClusterRect, 0),
+        4 => PdtDesc::new(0, EnsKind::ClusterCirc, 0),
+        5 => PdtDesc::new(0, EnsKind::Prob13, 0),
+        6 => PdtDesc::new(0, EnsKind::Percentile1, 0),
+        8 => PdtDesc::new(0, EnsKind::None, TAIL_STAT),
+        9 => PdtDesc::new(0, EnsKind::Prob13, TAIL_STAT),
+        10 => PdtDesc::new(0, EnsKind::Percentile1, TAIL_STAT),
+        11 => PdtDesc::new(0, EnsKind::Eps3, TAIL_STAT),
+        12 => PdtDesc::new(0, EnsKind::Derived2, TAIL_STAT),
+        13 => PdtDesc::new(0, EnsKind::ClusterRect, TAIL_STAT),
+        14 => PdtDesc::new(0, EnsKind::ClusterCirc, TAIL_STAT),
+        40 => PdtDesc::new(PRE_CHEM, EnsKind::None, 0),
+        41 => PdtDesc::new(PRE_CHEM, EnsKind::Eps3, 0),
+        42 => PdtDesc::new(PRE_CHEM, EnsKind::None, TAIL_STAT),
+        43 => PdtDesc::new(PRE_CHEM, EnsKind::Eps3, TAIL_STAT),
+        44 | 50 => PdtDesc::new(PRE_AERO | PRE_SIZE, EnsKind::None, 0),
+        45 => PdtDesc::new(PRE_AERO | PRE_SIZE, EnsKind::Eps3, 0),
+        46 => PdtDesc::new(PRE_AERO | PRE_SIZE, EnsKind::None, TAIL_STAT),
+        47 => PdtDesc::new(PRE_AERO | PRE_SIZE, EnsKind::Eps3, TAIL_STAT),
+        48 => PdtDesc::new(PRE_AERO | PRE_SIZE | PRE_OPTICAL, EnsKind::None, 0),
+        49 => PdtDesc::new(PRE_AERO | PRE_SIZE | PRE_OPTICAL, EnsKind::Eps3, 0),
+        51 => PdtDesc::new(0, EnsKind::Categorical, 0),
+        53 => PdtDesc::new(PRE_PARTITION, EnsKind::None, 0),
+        54 => PdtDesc::new(PRE_PARTITION, EnsKind::Eps3, 0),
+        55 => PdtDesc::new(PRE_TILE, EnsKind::None, 0),
+        56 => PdtDesc::new(PRE_TILE, EnsKind::Tile56, 0),
+        57 => PdtDesc::new(PRE_CHEM_DIST, EnsKind::None, 0),
+        58 => PdtDesc::new(PRE_CHEM_DIST, EnsKind::Eps3, 0),
+        59 => PdtDesc::new(PRE_TILE, EnsKind::Eps3, 0),
+        60 => PdtDesc::new(0, EnsKind::Eps3, TAIL_REFORECAST),
+        61 => PdtDesc::new(0, EnsKind::Eps3, TAIL_REFORECAST | TAIL_STAT),
+        62 => PdtDesc::new(PRE_TILE, EnsKind::None, TAIL_STAT),
+        63 => PdtDesc::new(PRE_TILE, EnsKind::Eps3, TAIL_STAT),
+        67 => PdtDesc::new(PRE_CHEM_DIST, EnsKind::None, TAIL_STAT),
+        68 => PdtDesc::new(PRE_CHEM_DIST, EnsKind::Eps3, TAIL_STAT),
+        70 => PdtDesc::new(PRE_POSTPROC, EnsKind::None, 0),
+        71 => PdtDesc::new(PRE_POSTPROC, EnsKind::Eps3, 0),
+        72 => PdtDesc::new(PRE_POSTPROC, EnsKind::None, TAIL_STAT),
+        73 => PdtDesc::new(PRE_POSTPROC, EnsKind::Eps3, TAIL_STAT),
+        76 => PdtDesc::new(PRE_CHEM | PRE_SOURCE, EnsKind::None, 0),
+        77 => PdtDesc::new(PRE_CHEM | PRE_SOURCE, EnsKind::Eps3, 0),
+        78 => PdtDesc::new(PRE_CHEM | PRE_SOURCE, EnsKind::None, TAIL_STAT),
+        79 => PdtDesc::new(PRE_CHEM | PRE_SOURCE, EnsKind::Eps3, TAIL_STAT),
+        80 => PdtDesc::new(
+            PRE_AERO | PRE_SOURCE | PRE_SIZE | PRE_OPTICAL,
+            EnsKind::None,
+            0,
+        ),
+        81 => PdtDesc::new(
+            PRE_AERO | PRE_SOURCE | PRE_SIZE | PRE_OPTICAL,
+            EnsKind::Eps3,
+            0,
+        ),
+        82 => PdtDesc::new(PRE_AERO | PRE_SOURCE | PRE_SIZE, EnsKind::None, TAIL_STAT),
+        83 | 84 => PdtDesc::new(PRE_AERO | PRE_SOURCE | PRE_SIZE, EnsKind::Eps3, TAIL_STAT),
+        85 => PdtDesc::new(PRE_AERO | PRE_SIZE, EnsKind::Eps3, TAIL_STAT),
+        86 => PdtDesc::new(0, EnsKind::Quantile4, 0),
+        87 => PdtDesc::new(0, EnsKind::Quantile4, TAIL_STAT),
+        88 => PdtDesc::new(0, EnsKind::None, TAIL_LOCALTIME),
+        89 => PdtDesc::new(PRE_POSTPROC, EnsKind::Quantile4, 0),
+        90 => PdtDesc::new(PRE_POSTPROC, EnsKind::Quantile4, TAIL_STAT),
+        91 => PdtDesc::new(0, EnsKind::Categorical, TAIL_STAT),
+        92 => PdtDesc::new(0, EnsKind::Eps3, TAIL_LOCALTIME),
+        93 => PdtDesc::new(PRE_POSTPROC, EnsKind::None, TAIL_LOCALTIME),
+        94 => PdtDesc::new(PRE_POSTPROC, EnsKind::Eps3, TAIL_LOCALTIME),
+        95 => PdtDesc::new(0, EnsKind::None, TAIL_LOCALTIME | TAIL_LOC_STAT),
+        96 => PdtDesc::new(0, EnsKind::Eps3, TAIL_LOCALTIME | TAIL_LOC_STAT),
+        97 => PdtDesc::new(PRE_POSTPROC, EnsKind::None, TAIL_LOCALTIME | TAIL_LOC_STAT),
+        98 => PdtDesc::new(PRE_POSTPROC, EnsKind::Eps3, TAIL_LOCALTIME | TAIL_LOC_STAT),
+        103 => PdtDesc::new(PRE_WPR, EnsKind::None, 0),
+        104 => PdtDesc::new(PRE_WPR, EnsKind::Eps3, 0),
+        105 => PdtDesc::new(
+            0,
+            EnsKind::None,
+            TAIL_STAT | TAIL_STAT_BEFORE_ENS | TAIL_REFPERIOD,
+        ),
+        106 => PdtDesc::new(
+            0,
+            EnsKind::Eps3,
+            TAIL_STAT | TAIL_STAT_BEFORE_ENS | TAIL_REFPERIOD,
+        ),
+        107 => PdtDesc::new(
+            0,
+            EnsKind::Derived2,
+            TAIL_STAT | TAIL_STAT_BEFORE_ENS | TAIL_REFPERIOD,
+        ),
+        108 => PdtDesc::new(PRE_OPTICAL, EnsKind::None, 0),
+        109 => PdtDesc::new(PRE_OPTICAL, EnsKind::Eps3, 0),
+        110 => PdtDesc::new(PRE_OPTICAL, EnsKind::None, TAIL_STAT),
+        111 => PdtDesc::new(PRE_OPTICAL, EnsKind::Eps3, TAIL_STAT),
+        112 => PdtDesc::new(
+            0,
+            EnsKind::Prob13,
+            TAIL_STAT | TAIL_STAT_BEFORE_ENS | TAIL_REFPERIOD,
+        ),
+        113 => PdtDesc::new(PRE_GEN_TILE, EnsKind::None, 0),
+        114 => PdtDesc::new(PRE_GEN_TILE, EnsKind::None, TAIL_STAT),
+        115 => PdtDesc::new(PRE_GEN_TILE, EnsKind::Leps9, 0),
+        116 => PdtDesc::new(PRE_GEN_TILE, EnsKind::Leps9, TAIL_STAT),
+        117 => PdtDesc::new(0, EnsKind::Leps9, 0),
+        118 => PdtDesc::new(0, EnsKind::Leps9, TAIL_STAT),
+        119 => PdtDesc::new(0, EnsKind::ProbLarge18, 0),
+        120 => PdtDesc::new(0, EnsKind::ProbLarge18, TAIL_STAT),
+        121 => PdtDesc::new(0, EnsKind::ProbLarge18, TAIL_FOCAL),
+        122 => PdtDesc::new(0, EnsKind::ProbLarge18, TAIL_STAT | TAIL_FOCAL),
+        123 => PdtDesc::new(
+            0,
+            EnsKind::ProbLarge18,
+            TAIL_STAT | TAIL_STAT_BEFORE_ENS | TAIL_REFPERIOD | TAIL_FOCAL,
+        ),
+        124 => PdtDesc::new(PRE_CHEM | PRE_SOURCE | PRE_RADIONUCLIDES, EnsKind::None, 0),
+        125 => PdtDesc::new(PRE_CHEM | PRE_SOURCE | PRE_RADIONUCLIDES, EnsKind::Eps3, 0),
+        126 => PdtDesc::new(
+            PRE_CHEM | PRE_SOURCE | PRE_RADIONUCLIDES,
+            EnsKind::None,
+            TAIL_STAT,
+        ),
+        127 => PdtDesc::new(
+            PRE_CHEM | PRE_SOURCE | PRE_RADIONUCLIDES,
+            EnsKind::Eps3,
+            TAIL_STAT,
+        ),
+        128 => PdtDesc::new(0, EnsKind::None, TAIL_REFPERIOD),
+        129 => PdtDesc::new(0, EnsKind::Eps3, TAIL_REFPERIOD),
+        130 => PdtDesc::new(0, EnsKind::Derived2, TAIL_REFPERIOD),
+        131 => PdtDesc::new(0, EnsKind::Prob13, TAIL_REFPERIOD),
+        132 => PdtDesc::new(0, EnsKind::Quantile4, TAIL_REFPERIOD),
+        133 => PdtDesc::new(PRE_POSTPROC, EnsKind::Quantile4, TAIL_REFPERIOD),
+        134 => PdtDesc::new(0, EnsKind::Quantile4, TAIL_STAT | TAIL_REFPERIOD),
+        135 => PdtDesc::new(PRE_POSTPROC, EnsKind::Quantile4, TAIL_STAT | TAIL_REFPERIOD),
+        136 => PdtDesc::new(0, EnsKind::ProbLarge18, TAIL_REFPERIOD | TAIL_FOCAL),
+        137 => PdtDesc::new(0, EnsKind::LDerived5, TAIL_REFORECAST),
+        138 => PdtDesc::new(0, EnsKind::LDerived5, TAIL_REFORECAST | TAIL_STAT),
+        139 => PdtDesc::new(PRE_WPR, EnsKind::None, TAIL_REFORECAST),
+        140 => PdtDesc::new(PRE_WPR, EnsKind::Leps9, TAIL_REFORECAST),
+        143 => PdtDesc::new(PRE_RANDOM, EnsKind::Leps9, 0),
+        144 => PdtDesc::new(PRE_WPR, EnsKind::None, TAIL_STAT),
+        145 => PdtDesc::new(PRE_WPR, EnsKind::Leps9, TAIL_STAT),
+        146 => PdtDesc::new(0, EnsKind::None, TAIL_VERIF),
+        147 => PdtDesc::new(0, EnsKind::None, TAIL_STAT | TAIL_VERIF),
+        148 => PdtDesc::new(0, EnsKind::Leps9, TAIL_VERIF),
+        149 => PdtDesc::new(0, EnsKind::Leps9, TAIL_STAT | TAIL_VERIF),
+        150 => PdtDesc::new(0, EnsKind::LDerived5, TAIL_VERIF),
+        151 => PdtDesc::new(0, EnsKind::LDerived5, TAIL_STAT | TAIL_VERIF),
+        152 => PdtDesc::new(PRE_CHEM, EnsKind::Leps9, TAIL_REFORECAST),
+        153 => PdtDesc::new(PRE_CHEM, EnsKind::Leps9, TAIL_REFORECAST | TAIL_STAT),
+        154 => PdtDesc::new(0, EnsKind::Leps9, TAIL_REFORECAST),
+        155 => PdtDesc::new(0, EnsKind::Leps9, TAIL_REFORECAST | TAIL_STAT),
+        156 => PdtDesc::new(PRE_AERO | PRE_SIZE | PRE_OPTICAL, EnsKind::None, TAIL_STAT),
+        157 => PdtDesc::new(PRE_AERO | PRE_SIZE | PRE_OPTICAL, EnsKind::Leps9, TAIL_STAT),
+        158 => PdtDesc::new(
+            PRE_AERO | PRE_SOURCE | PRE_SIZE | PRE_OPTICAL,
+            EnsKind::None,
+            TAIL_STAT,
+        ),
+        159 => PdtDesc::new(
+            PRE_AERO | PRE_SOURCE | PRE_SIZE | PRE_OPTICAL,
+            EnsKind::Leps9,
+            TAIL_STAT,
+        ),
+        160 => PdtDesc::new(PRE_WPR, EnsKind::LDerived5, 0),
+        161 => PdtDesc::new(PRE_WPR, EnsKind::LDerived5, TAIL_STAT),
+        162 => PdtDesc::new(PRE_WPR, EnsKind::ProbLarge18, 0),
+        163 => PdtDesc::new(PRE_WPR, EnsKind::ProbLarge18, TAIL_STAT),
+        164 => PdtDesc::new(PRE_WPR, EnsKind::Quantile4, 0),
+        165 => PdtDesc::new(PRE_WPR, EnsKind::Quantile4, TAIL_STAT),
+        166 => PdtDesc::new(PRE_CHEM, EnsKind::LDerived5, 0),
+        167 => PdtDesc::new(PRE_CHEM, EnsKind::LDerived5, TAIL_STAT),
+        168 => PdtDesc::new(PRE_AERO | PRE_SIZE, EnsKind::LDerived5, 0),
+        169 => PdtDesc::new(PRE_AERO | PRE_SIZE | PRE_OPTICAL, EnsKind::LDerived5, 0),
+        170 => PdtDesc::new(PRE_CHEM | PRE_SOURCE, EnsKind::LDerived5, 0),
+        171 => PdtDesc::new(PRE_CHEM | PRE_SOURCE, EnsKind::LDerived5, TAIL_STAT),
+        172 => PdtDesc::new(
+            PRE_AERO | PRE_SOURCE | PRE_SIZE | PRE_OPTICAL,
+            EnsKind::LDerived5,
+            0,
+        ),
+        173 => PdtDesc::new(
+            PRE_AERO | PRE_SOURCE | PRE_SIZE,
+            EnsKind::LDerived5,
+            TAIL_STAT,
+        ),
+        174 => PdtDesc::new(PRE_AERO | PRE_SIZE, EnsKind::LDerived5, TAIL_STAT),
+        175 => PdtDesc::new(
+            PRE_AERO | PRE_SIZE | PRE_OPTICAL,
+            EnsKind::LDerived5,
+            TAIL_STAT,
+        ),
+        176 => PdtDesc::new(
+            PRE_AERO | PRE_SOURCE | PRE_SIZE | PRE_OPTICAL,
+            EnsKind::LDerived5,
+            TAIL_STAT,
+        ),
+        177 => PdtDesc::new(PRE_CHEM, EnsKind::Quantile4, 0),
+        178 => PdtDesc::new(PRE_CHEM, EnsKind::Quantile4, TAIL_STAT),
+        179 => PdtDesc::new(PRE_AERO | PRE_SIZE, EnsKind::Quantile4, 0),
+        180 => PdtDesc::new(PRE_AERO | PRE_SIZE | PRE_OPTICAL, EnsKind::Quantile4, 0),
+        181 => PdtDesc::new(PRE_CHEM | PRE_SOURCE, EnsKind::Quantile4, 0),
+        182 => PdtDesc::new(PRE_CHEM | PRE_SOURCE, EnsKind::Quantile4, TAIL_STAT),
+        183 => PdtDesc::new(
+            PRE_AERO | PRE_SOURCE | PRE_SIZE | PRE_OPTICAL,
+            EnsKind::Quantile4,
+            0,
+        ),
+        184 => PdtDesc::new(
+            PRE_AERO | PRE_SOURCE | PRE_SIZE,
+            EnsKind::Quantile4,
+            TAIL_STAT,
+        ),
+        185 => PdtDesc::new(PRE_AERO | PRE_SIZE, EnsKind::Quantile4, TAIL_STAT),
+        186 => PdtDesc::new(
+            PRE_AERO | PRE_SIZE | PRE_OPTICAL,
+            EnsKind::Quantile4,
+            TAIL_STAT,
+        ),
+        187 => PdtDesc::new(
+            PRE_AERO | PRE_SOURCE | PRE_SIZE | PRE_OPTICAL,
+            EnsKind::Quantile4,
+            TAIL_STAT,
+        ),
+        188 => PdtDesc::new(PRE_CHEM, EnsKind::ProbLarge18, 0),
+        189 => PdtDesc::new(PRE_CHEM, EnsKind::ProbLarge18, TAIL_STAT),
+        190 => PdtDesc::new(PRE_AERO | PRE_SIZE, EnsKind::ProbLarge18, 0),
+        191 => PdtDesc::new(PRE_AERO | PRE_SIZE | PRE_OPTICAL, EnsKind::ProbLarge18, 0),
+        192 => PdtDesc::new(PRE_CHEM | PRE_SOURCE, EnsKind::ProbLarge18, 0),
+        193 => PdtDesc::new(PRE_CHEM | PRE_SOURCE, EnsKind::ProbLarge18, TAIL_STAT),
+        194 => PdtDesc::new(
+            PRE_AERO | PRE_SOURCE | PRE_SIZE | PRE_OPTICAL,
+            EnsKind::ProbLarge18,
+            0,
+        ),
+        195 => PdtDesc::new(
+            PRE_AERO | PRE_SOURCE | PRE_SIZE,
+            EnsKind::ProbLarge18,
+            TAIL_STAT,
+        ),
+        196 => PdtDesc::new(PRE_AERO | PRE_SIZE, EnsKind::ProbLarge18, TAIL_STAT),
+        197 => PdtDesc::new(
+            PRE_AERO | PRE_SIZE | PRE_OPTICAL,
+            EnsKind::ProbLarge18,
+            TAIL_STAT,
+        ),
+        198 => PdtDesc::new(
+            PRE_AERO | PRE_SOURCE | PRE_SIZE | PRE_OPTICAL,
+            EnsKind::ProbLarge18,
+            TAIL_STAT,
+        ),
+        199 => PdtDesc::new(PRE_POSTPROC, EnsKind::LDerived5, 0),
+        200 => PdtDesc::new(PRE_POSTPROC, EnsKind::LDerived5, TAIL_STAT),
+        201 => PdtDesc::new(PRE_POSTPROC, EnsKind::ProbLarge18, 0),
+        202 => PdtDesc::new(PRE_POSTPROC, EnsKind::ProbLarge18, TAIL_STAT),
+        208 => PdtDesc::new(PRE_POSTPROC, EnsKind::Leps9, TAIL_REFORECAST),
+        209 => PdtDesc::new(PRE_POSTPROC, EnsKind::Leps9, TAIL_REFORECAST | TAIL_STAT),
+        210 => PdtDesc::new(PRE_CHEM | PRE_POSTPROC, EnsKind::None, 0),
+        211 => PdtDesc::new(PRE_CHEM | PRE_POSTPROC, EnsKind::Leps9, 0),
+        212 => PdtDesc::new(PRE_CHEM | PRE_POSTPROC, EnsKind::None, TAIL_STAT),
+        213 => PdtDesc::new(PRE_CHEM | PRE_POSTPROC, EnsKind::Leps9, TAIL_STAT),
+        214 => PdtDesc::new(PRE_AERO | PRE_SIZE | PRE_POSTPROC, EnsKind::None, 0),
+        215 => PdtDesc::new(PRE_AERO | PRE_SIZE | PRE_POSTPROC, EnsKind::Leps9, 0),
+        216 => PdtDesc::new(PRE_AERO | PRE_SIZE | PRE_POSTPROC, EnsKind::None, TAIL_STAT),
+        217 => PdtDesc::new(
+            PRE_AERO | PRE_SIZE | PRE_POSTPROC,
+            EnsKind::Leps9,
+            TAIL_STAT,
+        ),
+        218 => PdtDesc::new(PRE_CHEM | PRE_POSTPROC, EnsKind::LDerived5, 0),
+        219 => PdtDesc::new(PRE_CHEM | PRE_POSTPROC, EnsKind::LDerived5, TAIL_STAT),
+        220 => PdtDesc::new(PRE_AERO | PRE_SIZE | PRE_POSTPROC, EnsKind::LDerived5, 0),
+        221 => PdtDesc::new(
+            PRE_AERO | PRE_SIZE | PRE_POSTPROC,
+            EnsKind::LDerived5,
+            TAIL_STAT,
+        ),
+        222 => PdtDesc::new(0, EnsKind::Leps9, TAIL_FOCAL),
+        223 => PdtDesc::new(0, EnsKind::Leps9, TAIL_STAT | TAIL_FOCAL),
+        224 => PdtDesc::new(PRE_AERO | PRE_SOURCE | PRE_SIZE, EnsKind::None, 0),
+        225 => PdtDesc::new(PRE_AERO | PRE_SOURCE | PRE_SIZE, EnsKind::Leps9, 0),
+        226 => PdtDesc::new(PRE_AERO | PRE_SOURCE | PRE_SIZE, EnsKind::LDerived5, 0),
+        227 => PdtDesc::new(PRE_AERO | PRE_SOURCE | PRE_SIZE, EnsKind::Quantile4, 0),
+        228 => PdtDesc::new(PRE_AERO | PRE_SOURCE | PRE_SIZE, EnsKind::ProbLarge18, 0),
+        1101 => PdtDesc::new(0, EnsKind::None, TAIL_HOV_STAT),
+        _ => return None,
+    };
+    Some(d)
 }
 
 #[inline]
 fn is_known_pdt_layout(pdt: i64) -> bool {
     matches!(
         pdt,
-        0..=15
-            | 31..=35
-            | 40..=51
-            | 53..=63
-            | 67..=68
-            | 70..=73
-            | 76..=116
-            | 208..=212
-            | 40033
-            | 40034
-    )
+        20 | 30..=35 | 99..=102 | 141 | 142 | 203..=207 | 254 | 311 | 1000..=1002 | 40033 | 40034
+    ) || pdt_desc(pdt).is_some()
 }
 
 #[inline]
@@ -1007,7 +1395,9 @@ pub(crate) struct Grib2PdtLayout {
     pub ft_bytes: usize,
     pub surf_pos: Option<usize>,
     pub number_pos: Option<usize>,
+    pub number_bytes: u8,
     pub total_number_pos: Option<usize>,
+    pub total_number_bytes: u8,
     pub ensemble_total_pos: Option<usize>,
     pub stat_pos: Option<usize>,
     pub min_body_len: usize,
@@ -1015,43 +1405,96 @@ pub(crate) struct Grib2PdtLayout {
 
 /// Prefix byte count inside `&sec4[11..]` before the generating-process/forecast-time block.
 #[inline]
-fn pdt_prefix_len_from_body(pdt: i64, b: &[u8]) -> Option<usize> {
+fn pdt_prefix_len_from_body(desc: PdtDesc, b: &[u8]) -> Option<usize> {
+    let pre = desc.pre;
+    if (pre & PRE_CHEM_DIST) != 0 {
+        return (b.len() >= 11).then(|| 9 + 5 * (b[10] as usize));
+    }
+    if (pre & PRE_PARTITION) != 0 {
+        return (b.len() >= 4).then(|| 4 + 2 * (b[3] as usize));
+    }
+    if (pre & PRE_TILE) != 0 {
+        return Some(6);
+    }
+    if (pre & PRE_GEN_TILE) != 0 {
+        return (b.len() >= 8).then(|| 24 + (b[7] as usize));
+    }
+    let mut len = 0usize;
+    if (pre & (PRE_CHEM | PRE_AERO)) != 0 {
+        len += 2;
+    }
+    if (pre & PRE_SOURCE) != 0 {
+        len += 1;
+    }
+    if (pre & PRE_RADIONUCLIDES) != 0 {
+        len += 22;
+    }
+    if (pre & PRE_SIZE) != 0 {
+        len += 11;
+    }
+    if (pre & (PRE_OPTICAL | PRE_WPR)) != 0 {
+        len += 11;
+    }
+    if (pre & PRE_POSTPROC) != 0 {
+        len += 5;
+    }
+    Some(len)
+}
+
+#[inline]
+fn sat_layout_params(pdt: i64) -> Option<(usize, usize, usize, bool, bool, bool, bool)> {
+    // (nb_off, bands_start, stride, has_ft, has_eps, is_leps, has_stat)
     match pdt {
-        0..=15 | 51 | 60 | 61 | 86..=88 | 91 | 92 | 95 | 96 | 105..=107 | 112 => Some(0),
-        40..=43 => Some(2),
-        57 | 58 | 67 | 68 => {
-            if b.len() < 11 {
-                return None;
-            }
-            let np = b[10] as usize;
-            Some(9 + 5 * np)
-        }
-        76..=79 => Some(3),
-        44..=47 | 50 | 85 => Some(13),
-        48 | 49 => Some(24),
-        80 | 81 => Some(25),
-        82..=84 => Some(14),
-        53 | 54 => {
-            if b.len() < 4 {
-                return None;
-            }
-            let np = b[3] as usize;
-            Some(4 + 2 * np)
-        }
-        55 | 56 | 59 | 62 | 63 => Some(6),
-        70..=73 | 89 | 90 | 93 | 94 | 97 | 98 | 208 | 209 => Some(5),
-        210..=212 => Some(7),
-        99..=102 => Some(8),
-        103 | 104 | 108..=111 => Some(11),
-        113..=116 => {
-            if b.len() < 8 {
-                return None;
-            }
-            let na = b[7] as usize;
-            Some(24 + na)
-        }
+        30 => Some((4, 5, 10, false, false, false, false)),
+        31 => Some((4, 5, 11, false, false, false, false)),
+        35 => Some((5, 6, 11, false, false, false, false)),
+        32 => Some((13, 14, 11, true, false, false, false)),
+        33 | 40033 => Some((13, 14, 11, true, true, false, false)),
+        34 | 40034 => Some((13, 14, 11, true, true, false, true)),
+        203 => Some((4, 5, 19, false, false, false, false)),
+        207 => Some((5, 6, 19, false, false, false, false)),
+        204 => Some((13, 14, 19, true, false, false, false)),
+        205 => Some((13, 14, 19, true, true, true, false)),
+        206 => Some((13, 14, 19, true, true, true, true)),
+        311 => Some((4, 6, 11, false, false, false, false)),
         _ => None,
     }
+}
+
+#[inline]
+fn stat_block_end(sec4: &[u8], stat_start: usize) -> usize {
+    let nr = sec4
+        .get(stat_start + 7)
+        .copied()
+        .filter(|&n| n > 0)
+        .unwrap_or(1) as usize;
+    stat_start + 12 + nr * 12
+}
+
+#[inline]
+fn refperiod_block_end(sec4: &[u8], start: usize) -> usize {
+    let Some(nadd) = sec4.get(start + 2).copied() else {
+        return start + 21;
+    };
+    let nref_off = start + 3 + (nadd as usize) * 5 + 11;
+    let nref = sec4.get(nref_off).copied().filter(|&n| n > 0).unwrap_or(1) as usize;
+    nref_off + 1 + nref * 6
+}
+
+#[inline]
+fn focal_block_end(sec4: &[u8], start: usize) -> usize {
+    let nspat = sec4.get(start + 1).copied().filter(|&n| n > 0).unwrap_or(1) as usize;
+    start + 18 + nspat * 4
+}
+
+#[inline]
+fn verif_block_end(sec4: &[u8], start: usize) -> usize {
+    let Some(nadd) = sec4.get(start + 6).copied() else {
+        return start + 28;
+    };
+    let nverif_off = start + 7 + (nadd as usize) * 5 + 7;
+    let nverif = sec4.get(nverif_off).copied().unwrap_or(1) as usize;
+    nverif_off + 1 + nverif * 11 + 2
 }
 
 /// Compute exact Section 4 byte offsets for mutation/inspection, rejecting unsupported PDTs.
@@ -1067,55 +1510,169 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
     let pdt = u16_be(&sec4[7..9]) as i64;
     let b = &sec4[9..];
 
-    if matches!(pdt, 31..=35 | 40033 | 40034) {
-        let nb_off = match pdt {
-            31 => 4usize,
-            35 => 5usize,
-            _ => 13usize,
-        };
+    if pdt == 20 {
+        return Ok(Grib2PdtLayout {
+            pdt,
+            ft_pos: None,
+            ft_bytes: 0,
+            surf_pos: None,
+            number_pos: None,
+            number_bytes: 0,
+            total_number_pos: None,
+            total_number_bytes: 0,
+            ensemble_total_pos: None,
+            stat_pos: None,
+            min_body_len: 43,
+        });
+    }
+    if pdt == 254 {
+        return Ok(Grib2PdtLayout {
+            pdt,
+            ft_pos: None,
+            ft_bytes: 0,
+            surf_pos: None,
+            number_pos: None,
+            number_bytes: 0,
+            total_number_pos: None,
+            total_number_bytes: 0,
+            ensemble_total_pos: None,
+            stat_pos: None,
+            min_body_len: 15,
+        });
+    }
+
+    if let Some((nb_off, bands_start, stride, has_ft, has_eps, is_leps, has_stat)) =
+        sat_layout_params(pdt)
+    {
         if b.len() <= nb_off {
             return Err(format!(
-                "truncated GRIB2 Section 4 for PDT 4.{pdt} ({} bytes)",
-                sec4_len
+                "truncated GRIB2 Section 4 for PDT 4.{pdt} ({sec4_len} bytes)"
             ));
         }
         let nb = b[nb_off] as usize;
-        let bands_end = 9 + nb_off + 1 + nb * 11;
-        let has_eps = matches!(pdt, 33 | 34 | 40033 | 40034);
-        let (number_pos, total_number_pos) = if has_eps && bands_end + 3 <= sec4_len {
-            (Some(bands_end + 1), Some(bands_end + 2))
+        let bands_end = 9 + bands_start + nb * stride;
+        let eps_len = if !has_eps {
+            0
+        } else if is_leps {
+            9
         } else {
-            (None, None)
+            3
         };
-        let stat_pos = if matches!(pdt, 34 | 40034) && bands_end + 3 + 12 <= sec4_len {
-            Some(bands_end + 3)
+        let (number_pos, number_bytes, total_number_pos, total_number_bytes) =
+            if has_eps && bands_end + eps_len <= sec4_len {
+                if is_leps {
+                    (Some(bands_end + 1), 4, Some(bands_end + 5), 4)
+                } else {
+                    (Some(bands_end + 1), 1, Some(bands_end + 2), 1)
+                }
+            } else {
+                (None, 0, None, 0)
+            };
+        let stat_pos = if has_stat && bands_end + eps_len + 12 <= sec4_len {
+            Some(bands_end + eps_len)
         } else {
             None
         };
-        let (ft_pos, ft_bytes) = if matches!(pdt, 32..=34 | 40033 | 40034) && sec4_len >= 22 {
+        let (ft_pos, ft_bytes) = if has_ft && sec4_len >= 22 {
             (Some(11), 11)
         } else {
             (None, 0)
         };
-        let min_body_len = bands_end
-            + if has_eps { 3 } else { 0 }
-            + if matches!(pdt, 34 | 40034) { 24 } else { 0 };
+        let min_body_len = if has_stat {
+            stat_block_end(sec4, bands_end + eps_len)
+        } else {
+            bands_end + eps_len
+        };
         return Ok(Grib2PdtLayout {
             pdt,
             ft_pos,
             ft_bytes,
             surf_pos: None,
             number_pos,
+            number_bytes,
             total_number_pos,
+            total_number_bytes,
             ensemble_total_pos: total_number_pos,
             stat_pos,
             min_body_len,
         });
     }
 
-    let prefix = pdt_prefix_len_from_body(pdt, b).ok_or_else(|| {
+    if matches!(pdt, 99..=102 | 141 | 142) {
+        let mut pos = 19usize;
+        let ft_bytes = 11usize;
+        if pos + ft_bytes > sec4_len {
+            return Err(format!(
+                "truncated GRIB2 Section 4 for PDT 4.{pdt} at offset {pos}"
+            ));
+        }
+        let ft_pos = Some(pos);
+        pos += ft_bytes;
+        let (number_pos, number_bytes, total_number_pos, total_number_bytes) =
+            if matches!(pdt, 100 | 102) && pos + 3 <= sec4_len {
+                (Some(pos + 1), 1, Some(pos + 2), 1)
+            } else if pdt == 142 && pos + 9 <= sec4_len {
+                (Some(pos + 1), 4, Some(pos + 5), 4)
+            } else {
+                (None, 0, None, 0)
+            };
+        let nd = u16_be(&sec4[13..15]) as usize;
+        let nf = u16_be(&sec4[17..19]) as usize;
+        let wave_list = 2usize.saturating_add(4usize.saturating_mul(nd.saturating_add(nf)));
+        let min_body_len = pos
+            + match pdt {
+                100 | 102 => 3,
+                141 => 7 + wave_list,
+                142 => 9 + 7 + wave_list,
+                _ => 0,
+            };
+        return Ok(Grib2PdtLayout {
+            pdt,
+            ft_pos,
+            ft_bytes,
+            surf_pos: None,
+            number_pos,
+            number_bytes,
+            total_number_pos,
+            total_number_bytes,
+            ensemble_total_pos: total_number_pos,
+            stat_pos: None,
+            min_body_len,
+        });
+    }
+
+    if matches!(pdt, 1000..=1002) {
+        if sec4_len < 22 {
+            return Err(format!(
+                "truncated GRIB2 Section 4 for PDT 4.{pdt} ({sec4_len} bytes)"
+            ));
+        }
+        let stat_pos = (pdt == 1001).then_some(22);
+        let min_body_len = match pdt {
+            1000 => 22,
+            1001 => stat_block_end(sec4, 22),
+            _ => 35,
+        };
+        return Ok(Grib2PdtLayout {
+            pdt,
+            ft_pos: Some(11),
+            ft_bytes: 11,
+            surf_pos: None,
+            number_pos: None,
+            number_bytes: 0,
+            total_number_pos: None,
+            total_number_bytes: 0,
+            ensemble_total_pos: None,
+            stat_pos,
+            min_body_len,
+        });
+    }
+
+    let desc = pdt_desc(pdt).ok_or_else(|| {
         format!("unsupported GRIB2 Product Definition Template 4.{pdt} for Section 4 mutation")
     })?;
+    let prefix = pdt_prefix_len_from_body(desc, b)
+        .ok_or_else(|| format!("truncated GRIB2 Section 4 prefix for PDT 4.{pdt}"))?;
     let mut pos = 11usize + prefix;
     let ft_bytes = ft_len_for_pdt(pdt, sec4_len, nv);
     if pos + ft_bytes > sec4_len {
@@ -1125,25 +1682,8 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
     }
     let ft_pos = Some(pos);
     pos += ft_bytes;
-
-    if matches!(pdt, 99..=102) {
-        let (number_pos, total_number_pos) = if matches!(pdt, 100 | 102) && pos + 3 <= sec4_len {
-            (Some(pos + 1), Some(pos + 2))
-        } else {
-            (None, None)
-        };
-        let min_body_len = pos + if matches!(pdt, 100 | 102) { 3 } else { 0 };
-        return Ok(Grib2PdtLayout {
-            pdt,
-            ft_pos,
-            ft_bytes,
-            surf_pos: None,
-            number_pos,
-            total_number_pos,
-            ensemble_total_pos: total_number_pos,
-            stat_pos: None,
-            min_body_len,
-        });
+    if (desc.pre & PRE_RANDOM) != 0 {
+        pos += 18;
     }
 
     if pos + 12 > sec4_len {
@@ -1155,174 +1695,137 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
     pos += 12;
 
     let mut number_pos = None;
+    let mut number_bytes = 0u8;
     let mut total_number_pos = None;
+    let mut total_number_bytes = 0u8;
     let mut ensemble_total_pos = None;
     let mut stat_pos = None;
-    let stat_block_end = |stat_start: usize| -> usize {
-        let nr = sec4
-            .get(stat_start + 7)
-            .copied()
-            .filter(|&n| n > 0)
-            .unwrap_or(1) as usize;
-        stat_start + 12 + nr * 12
-    };
-    let mut min_body_len = pos;
 
-    if has_eps_3_after_horiz(pdt) {
-        if pos + 3 <= sec4_len {
-            number_pos = Some(pos + 1);
-            total_number_pos = Some(pos + 2);
-            ensemble_total_pos = Some(pos + 2);
-        }
-        pos += 3;
-        if matches!(pdt, 60 | 61) {
-            pos += 7;
-        }
-        min_body_len = if is_statistical_pdt(pdt) {
-            if pos + 12 <= sec4_len {
-                stat_pos = Some(pos);
-            }
-            stat_block_end(pos)
-        } else {
-            pos
-        };
-    } else if pdt == 56 {
-        if pos + 2 <= sec4_len {
-            number_pos = Some(pos);
-            total_number_pos = Some(pos + 1);
-            ensemble_total_pos = Some(pos + 1);
-        }
-        min_body_len = pos + 2;
-    } else if matches!(pdt, 2 | 12) {
-        if pos + 2 <= sec4_len {
-            total_number_pos = Some(pos + 1);
-            ensemble_total_pos = Some(pos + 1);
-        }
-        pos += 2;
-        min_body_len = if pdt == 12 {
-            if pos + 12 <= sec4_len {
-                stat_pos = Some(pos);
-            }
-            stat_block_end(pos)
-        } else {
-            pos
-        };
-    } else if matches!(pdt, 3 | 13) {
-        if pos + 34 <= sec4_len {
-            ensemble_total_pos = Some(pos + 1);
-            number_pos = Some(pos + 2);
-            total_number_pos = Some(pos + 5);
-        }
-        pos += 34;
-        min_body_len = if pdt == 13 {
-            if pos + 12 <= sec4_len {
-                stat_pos = Some(pos);
-            }
-            stat_block_end(pos)
-        } else {
-            pos
-        };
-    } else if matches!(pdt, 4 | 14) {
-        if pos + 30 <= sec4_len {
-            ensemble_total_pos = Some(pos + 1);
-            number_pos = Some(pos + 2);
-            total_number_pos = Some(pos + 5);
-        }
-        pos += 30;
-        min_body_len = if pdt == 14 {
-            if pos + 12 <= sec4_len {
-                stat_pos = Some(pos);
-            }
-            stat_block_end(pos)
-        } else {
-            pos
-        };
-    } else if matches!(pdt, 5 | 9) {
-        pos += 13;
-        min_body_len = if pdt == 9 {
-            if pos + 12 <= sec4_len {
-                stat_pos = Some(pos);
-            }
-            stat_block_end(pos)
-        } else {
-            pos
-        };
-    } else if matches!(pdt, 6 | 10) {
-        pos += 1;
-        min_body_len = if pdt == 10 {
-            if pos + 12 <= sec4_len {
-                stat_pos = Some(pos);
-            }
-            stat_block_end(pos)
-        } else {
-            pos
-        };
-    } else if matches!(pdt, 51 | 91) {
-        let ncat = sec4.get(pos).copied().unwrap_or(0) as usize;
-        pos += 1 + ncat * 12;
-        min_body_len = if pdt == 91 {
-            if pos + 12 <= sec4_len {
-                stat_pos = Some(pos);
-            }
-            stat_block_end(pos)
-        } else {
-            pos
-        };
-    } else if matches!(pdt, 86 | 87 | 89 | 90) {
-        pos += 4;
-        min_body_len = if matches!(pdt, 87 | 90) {
-            if pos + 12 <= sec4_len {
-                stat_pos = Some(pos);
-            }
-            stat_block_end(pos)
-        } else {
-            pos
-        };
-    } else if matches!(pdt, 105..=107) {
+    let has_stat = (desc.tail & TAIL_STAT) != 0;
+    if has_stat && (desc.tail & TAIL_STAT_BEFORE_ENS) != 0 {
         if pos + 12 <= sec4_len {
             stat_pos = Some(pos);
-            let nr = sec4[pos + 7] as usize;
-            let stat_end = pos + 12 + nr * 12;
-            if pdt == 106 && stat_end + 3 <= sec4_len {
-                number_pos = Some(stat_end + 1);
-                total_number_pos = Some(stat_end + 2);
-                ensemble_total_pos = Some(stat_end + 2);
-            } else if pdt == 107 && stat_end + 2 <= sec4_len {
-                total_number_pos = Some(stat_end + 1);
-                ensemble_total_pos = Some(stat_end + 1);
-            }
         }
-        let stat_end = stat_block_end(pos);
-        min_body_len = stat_end
-            + match pdt {
-                106 => 3,
-                107 => 2,
-                _ => 0,
-            };
-    } else if pdt == 112 {
-        min_body_len = stat_block_end(pos) + 13;
-    } else if matches!(pdt, 115 | 116 | 208 | 209 | 211) {
-        if pos + 9 <= sec4_len {
+        pos = stat_block_end(sec4, pos);
+    }
+
+    match desc.ens() {
+        EnsKind::None => {}
+        EnsKind::Eps3 => {
+            if pos + 3 <= sec4_len {
+                number_pos = Some(pos + 1);
+                number_bytes = 1;
+                total_number_pos = Some(pos + 2);
+                total_number_bytes = 1;
+                ensemble_total_pos = Some(pos + 2);
+            }
+            pos += 3;
+        }
+        EnsKind::Leps9 => {
+            if pos + 9 <= sec4_len {
+                number_pos = Some(pos + 1);
+                number_bytes = 4;
+                total_number_pos = Some(pos + 5);
+                total_number_bytes = 4;
+                ensemble_total_pos = Some(pos + 5);
+            }
             pos += 9;
-            if matches!(pdt, 208 | 209) {
-                pos += 7;
-            }
-        } else {
-            pos += 9 + if matches!(pdt, 208 | 209) { 7 } else { 0 };
         }
-        min_body_len = if matches!(pdt, 116 | 209) {
-            if pos + 12 <= sec4_len {
-                stat_pos = Some(pos);
+        EnsKind::Derived2 => {
+            if pos + 2 <= sec4_len {
+                total_number_pos = Some(pos + 1);
+                total_number_bytes = 1;
+                ensemble_total_pos = Some(pos + 1);
             }
-            stat_block_end(pos)
-        } else {
-            pos
-        };
-    } else if is_statistical_pdt(pdt) {
+            pos += 2;
+        }
+        EnsKind::LDerived5 => {
+            if pos + 5 <= sec4_len {
+                total_number_pos = Some(pos + 1);
+                total_number_bytes = 4;
+                ensemble_total_pos = Some(pos + 1);
+            }
+            pos += 5;
+        }
+        EnsKind::Tile56 => {
+            if pos + 2 <= sec4_len {
+                number_pos = Some(pos);
+                number_bytes = 1;
+                total_number_pos = Some(pos + 1);
+                total_number_bytes = 1;
+                ensemble_total_pos = Some(pos + 1);
+            }
+            pos += 2;
+        }
+        EnsKind::ClusterRect => {
+            if pos + 34 <= sec4_len {
+                ensemble_total_pos = Some(pos + 1);
+                number_pos = Some(pos + 2);
+                number_bytes = 1;
+                total_number_pos = Some(pos + 5);
+                total_number_bytes = 1;
+            }
+            pos += 34;
+        }
+        EnsKind::ClusterCirc => {
+            if pos + 30 <= sec4_len {
+                ensemble_total_pos = Some(pos + 1);
+                number_pos = Some(pos + 2);
+                number_bytes = 1;
+                total_number_pos = Some(pos + 5);
+                total_number_bytes = 1;
+            }
+            pos += 30;
+        }
+        EnsKind::Prob13 => {
+            pos += 13;
+        }
+        EnsKind::ProbLarge18 => {
+            if pos + 18 <= sec4_len {
+                total_number_pos = Some(pos + 1);
+                total_number_bytes = 4;
+                ensemble_total_pos = Some(pos + 1);
+            }
+            pos += 18;
+        }
+        EnsKind::Quantile4 => {
+            pos += 4;
+        }
+        EnsKind::Percentile1 => {
+            pos += 1;
+        }
+        EnsKind::Categorical => {
+            let ncat = sec4.get(pos).copied().unwrap_or(0) as usize;
+            pos += 1 + ncat * 12;
+        }
+    }
+
+    if (desc.tail & TAIL_REFORECAST) != 0 {
+        pos += 7;
+    }
+    if has_stat && (desc.tail & TAIL_STAT_BEFORE_ENS) == 0 {
         if pos + 12 <= sec4_len {
             stat_pos = Some(pos);
         }
-        min_body_len = stat_block_end(pos);
+        pos = stat_block_end(sec4, pos);
+    }
+    if (desc.tail & TAIL_REFPERIOD) != 0 {
+        pos = refperiod_block_end(sec4, pos);
+    }
+    if (desc.tail & TAIL_FOCAL) != 0 {
+        pos = focal_block_end(sec4, pos);
+    }
+    if (desc.tail & TAIL_VERIF) != 0 {
+        pos = verif_block_end(sec4, pos);
+    }
+    if (desc.tail & TAIL_LOC_STAT) != 0 {
+        pos += 7;
+    }
+    if (desc.tail & TAIL_LOCALTIME) != 0 {
+        pos += 2;
+    }
+    if (desc.tail & TAIL_HOV_STAT) != 0 {
+        pos += 16;
     }
 
     Ok(Grib2PdtLayout {
@@ -1331,10 +1834,12 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
         ft_bytes,
         surf_pos,
         number_pos,
+        number_bytes,
         total_number_pos,
+        total_number_bytes,
         ensemble_total_pos,
         stat_pos,
-        min_body_len,
+        min_body_len: pos,
     })
 }
 
@@ -1356,135 +1861,79 @@ pub(crate) fn extract_grib2_pdt_tier1(
         return out;
     }
 
-    if matches!(pdt, 31..=35 | 40033 | 40034) {
+    if let Some((nb_off, bands_start, stride, _, has_eps, is_leps, _)) = sat_layout_params(pdt) {
         if let Some(sat) = parse_grib2_satellite_pdt(pdt, b) {
             out.nb = Some(i64::from(sat.nb));
             out.satellite_series = sat.satellite_series.map(i64::from);
             out.satellite_number = sat.satellite_number.map(i64::from);
             out.instrument_type = sat.instrument_type.map(i64::from);
-            out.number = sat.perturbation_number.map(i64::from);
-            out.total_number = sat.number_of_forecasts_in_ensemble.map(i64::from);
+            if has_eps {
+                let bands_end = bands_start + (sat.nb as usize) * stride;
+                if is_leps && bands_end + 9 <= b.len() {
+                    out.number = Some(u32_be(&b[bands_end + 1..bands_end + 5]) as i64);
+                    out.total_number = Some(u32_be(&b[bands_end + 5..bands_end + 9]) as i64);
+                } else {
+                    out.number = sat.perturbation_number.map(i64::from);
+                    out.total_number = sat.number_of_forecasts_in_ensemble.map(i64::from);
+                }
+            }
+        }
+        let _ = nb_off;
+        return out;
+    }
+
+    if matches!(pdt, 20 | 254 | 1000..=1002) {
+        return out;
+    }
+
+    if matches!(pdt, 99..=102 | 141 | 142) {
+        let mut pos = 2usize;
+        if pos + 8 > b.len() {
+            return out;
+        }
+        out.direction_number = Some(u16_be(&b[pos..pos + 2]) as i64);
+        out.number_of_directions = Some(u16_be(&b[pos + 2..pos + 4]) as i64);
+        out.frequency_number = Some(u16_be(&b[pos + 4..pos + 6]) as i64);
+        out.number_of_frequencies = Some(u16_be(&b[pos + 6..pos + 8]) as i64);
+        pos += 19;
+        if matches!(pdt, 100 | 102) && pos + 3 <= b.len() {
+            out.number = Some(b[pos + 1] as i64);
+            out.total_number = Some(b[pos + 2] as i64);
+        } else if pdt == 142 && pos + 9 <= b.len() {
+            out.number = Some(u32_be(&b[pos + 1..pos + 5]) as i64);
+            out.total_number = Some(u32_be(&b[pos + 5..pos + 9]) as i64);
         }
         return out;
     }
 
-    let mut pos = 2usize;
-    match pdt {
-        40..=43 => {
-            if pos + 2 > b.len() {
-                return out;
-            }
-            out.constituent_type = Some(u16_be(&b[pos..pos + 2]) as i64);
-            pos += 2;
-        }
-        57 | 58 | 67 | 68 => {
-            if pos + 9 > b.len() {
-                return out;
-            }
-            out.constituent_type = Some(u16_be(&b[pos..pos + 2]) as i64);
-            let np = b[pos + 8] as usize;
-            pos += 9 + 5 * np;
-        }
-        76..=79 => {
-            if pos + 3 > b.len() {
-                return out;
-            }
-            out.constituent_type = Some(u16_be(&b[pos..pos + 2]) as i64);
-            pos += 3;
-        }
-        44..=47 | 50 | 85 => {
-            if pos + 13 > b.len() {
-                return out;
-            }
-            let at = u16_be(&b[pos..pos + 2]) as i64;
-            out.aerosol_type = Some(at);
-            out.constituent_type = Some(at);
-            pos += 13;
-        }
-        48 | 49 => {
-            if pos + 24 > b.len() {
-                return out;
-            }
-            let at = u16_be(&b[pos..pos + 2]) as i64;
-            out.aerosol_type = Some(at);
-            out.constituent_type = Some(at);
-            pos += 24;
-        }
-        80 | 81 => {
-            if pos + 25 > b.len() {
-                return out;
-            }
-            let at = u16_be(&b[pos..pos + 2]) as i64;
-            out.aerosol_type = Some(at);
-            out.constituent_type = Some(at);
-            pos += 25;
-        }
-        82..=84 => {
-            if pos + 14 > b.len() {
-                return out;
-            }
-            let at = u16_be(&b[pos..pos + 2]) as i64;
-            out.aerosol_type = Some(at);
-            out.constituent_type = Some(at);
-            pos += 14;
-        }
-        53 | 54 => {
-            if pos + 2 > b.len() {
-                return out;
-            }
-            let np = b[pos + 1] as usize;
-            pos += 4 + 2 * np;
-        }
-        55 | 56 | 59 | 62 | 63 => {
-            pos += 6;
-        }
-        70..=73 | 89 | 90 | 93 | 94 | 97 | 98 | 208 | 209 => {
-            pos += 5;
-        }
-        210..=212 => {
-            if pos + 7 > b.len() {
-                return out;
-            }
-            out.constituent_type = Some(u16_be(&b[pos..pos + 2]) as i64);
-            pos += 7;
-        }
-        99..=102 => {
-            if pos + 8 > b.len() {
-                return out;
-            }
-            out.direction_number = Some(u16_be(&b[pos..pos + 2]) as i64);
-            out.number_of_directions = Some(u16_be(&b[pos + 2..pos + 4]) as i64);
-            out.frequency_number = Some(u16_be(&b[pos + 4..pos + 6]) as i64);
-            out.number_of_frequencies = Some(u16_be(&b[pos + 6..pos + 8]) as i64);
-            pos += 8;
-        }
-        103 | 104 | 108..=111 => {
-            pos += 11;
-        }
-        113..=116 => {
-            if pos + 6 > b.len() {
-                return out;
-            }
-            let na = b[pos + 5] as usize;
-            pos += 24 + na;
-        }
-        _ => {}
+    let Some(desc) = pdt_desc(pdt) else {
+        return out;
+    };
+    let Some(prefix) = pdt_prefix_len_from_body(desc, b) else {
+        return out;
+    };
+    if 2 + prefix > b.len() {
+        return out;
+    }
+    if (desc.pre & PRE_CHEM) != 0 {
+        out.constituent_type = Some(u16_be(&b[2..4]) as i64);
+    } else if (desc.pre & PRE_AERO) != 0 {
+        let at = u16_be(&b[2..4]) as i64;
+        out.aerosol_type = Some(at);
+        out.constituent_type = Some(at);
+    } else if (desc.pre & PRE_CHEM_DIST) != 0 {
+        out.constituent_type = Some(u16_be(&b[2..4]) as i64);
     }
 
+    let mut pos = 2 + prefix;
     let ft_bytes = ft_len_for_pdt(pdt, sec4_len, nv);
     if pos + ft_bytes > b.len() {
         return out;
     }
     pos += ft_bytes;
-
-    if matches!(pdt, 99..=102) {
-        if matches!(pdt, 100 | 102) && pos + 3 <= b.len() {
-            out.number = Some(b[pos + 1] as i64);
-            out.total_number = Some(b[pos + 2] as i64);
-        }
-        return out;
+    if (desc.pre & PRE_RANDOM) != 0 {
+        pos += 18;
     }
-
     if pos + 12 > b.len() {
         return out;
     }
@@ -1497,37 +1946,41 @@ pub(crate) fn extract_grib2_pdt_tier1(
     out.scaled_value_of_second_fixed_surface = u32_opt(&b[pos + 8..pos + 12]);
     pos += 12;
 
-    if has_eps_3_after_horiz(pdt) {
-        if pos + 3 <= b.len() {
+    if (desc.tail & TAIL_STAT_BEFORE_ENS) != 0 {
+        if pos + 12 > b.len() {
+            return out;
+        }
+        let nr = b[pos + 7] as usize;
+        pos += 12 + nr * 12;
+    }
+
+    match desc.ens() {
+        EnsKind::Eps3 if pos + 3 <= b.len() => {
             out.number = Some(b[pos + 1] as i64);
             out.total_number = Some(b[pos + 2] as i64);
         }
-    } else if pdt == 56 {
-        if pos + 2 <= b.len() {
+        EnsKind::Leps9 if pos + 9 <= b.len() => {
+            out.number = Some(u32_be(&b[pos + 1..pos + 5]) as i64);
+            out.total_number = Some(u32_be(&b[pos + 5..pos + 9]) as i64);
+        }
+        EnsKind::Tile56 if pos + 2 <= b.len() => {
             out.number = Some(b[pos] as i64);
             out.total_number = Some(b[pos + 1] as i64);
         }
-    } else if matches!(pdt, 2 | 12) {
-        if pos + 2 <= b.len() {
+        EnsKind::Derived2 if pos + 2 <= b.len() => {
             out.total_number = Some(b[pos + 1] as i64);
         }
-    } else if matches!(pdt, 3 | 13 | 4 | 14) {
-        if pos + 6 <= b.len() {
+        EnsKind::LDerived5 if pos + 5 <= b.len() => {
+            out.total_number = Some(u32_be(&b[pos + 1..pos + 5]) as i64);
+        }
+        EnsKind::ProbLarge18 if pos + 5 <= b.len() => {
+            out.total_number = Some(u32_be(&b[pos + 1..pos + 5]) as i64);
+        }
+        EnsKind::ClusterRect | EnsKind::ClusterCirc if pos + 6 <= b.len() => {
             out.number = Some(b[pos + 2] as i64);
             out.total_number = Some(b[pos + 5] as i64);
         }
-    } else if matches!(pdt, 106 | 107) && pos + 12 <= b.len() {
-        let nr = b[pos + 7] as usize;
-        let stat_end = pos + 12 + nr * 12;
-        if pdt == 106 && stat_end + 3 <= b.len() {
-            out.number = Some(b[stat_end + 1] as i64);
-            out.total_number = Some(b[stat_end + 2] as i64);
-        } else if pdt == 107 && stat_end + 2 <= b.len() {
-            out.total_number = Some(b[stat_end + 1] as i64);
-        }
-    } else if matches!(pdt, 115 | 116 | 208 | 209 | 211) && pos + 9 <= b.len() {
-        out.number = Some(u32_be(&b[pos + 1..pos + 5]) as i64);
-        out.total_number = Some(u32_be(&b[pos + 5..pos + 9]) as i64);
+        _ => {}
     }
 
     out
@@ -1900,7 +2353,7 @@ fn parse_reference_period_block(
     mut pos: usize,
     pdt_u16: u16,
     f: &mut Grib2Fields,
-) -> Option<SpecializedPdtInfo> {
+) -> Option<(usize, SpecializedPdtInfo)> {
     if pos + 3 > b.len() {
         return None;
     }
@@ -1949,8 +2402,9 @@ fn parse_reference_period_block(
         "numberOfAdditionalParametersForReferencePeriod".into(),
         nadd as i64,
     ));
-    Some(SpecializedPdtInfo::ReferencePeriod(
-        ReferencePeriodPdtInfo {
+    Some((
+        pos,
+        SpecializedPdtInfo::ReferencePeriod(ReferencePeriodPdtInfo {
             pdt: pdt_u16,
             type_of_reference_dataset: type_of_ref_dataset,
             type_of_relation_to_reference_dataset: type_of_rel,
@@ -1966,7 +2420,7 @@ fn parse_reference_period_block(
             sample_size_of_reference_period: sample_size,
             number_of_reference_period_time_ranges: nref,
             time_ranges,
-        },
+        }),
     ))
 }
 
@@ -2072,10 +2526,11 @@ pub(crate) fn parse_grib2_pdt_full(
     f.parameter_category = b[0] as i64;
     f.parameter_number = b[1] as i64;
     if !is_known_pdt_layout(pdt) {
+        record_unsupported_pdt(pdt);
         return out;
     }
 
-    if matches!(pdt, 31..=35 | 40033 | 40034) {
+    if let Some((_, bands_start, stride, _, has_eps, is_leps, has_stat)) = sat_layout_params(pdt) {
         if let Some(sat) = parse_grib2_satellite_pdt(pdt, b) {
             f.type_of_generating_process = i64::from(sat.type_of_generating_process);
             f.background_process = i64::from(sat.background_process);
@@ -2107,13 +2562,43 @@ pub(crate) fn parse_grib2_pdt_full(
                     band0.scaled_value_of_central_wave_number.map(i64::from),
                 );
             }
-            out.number = sat.perturbation_number.map(i64::from);
-            out.total_number = sat.number_of_forecasts_in_ensemble.map(i64::from);
-            if matches!(pdt, 34 | 40034) {
-                let bands_end = 14usize + (sat.nb as usize) * 11;
-                if bands_end + 3 + 12 <= b.len() {
-                    parse_stat_block(b, bands_end + 3, f);
+            let bands_end = bands_start + (sat.nb as usize) * stride;
+            let eps_len = if !has_eps {
+                0
+            } else if is_leps {
+                9
+            } else {
+                3
+            };
+            if has_eps {
+                if is_leps && bands_end + 9 <= b.len() {
+                    out.number = Some(u32_be(&b[bands_end + 1..bands_end + 5]) as i64);
+                    out.total_number = Some(u32_be(&b[bands_end + 5..bands_end + 9]) as i64);
+                } else {
+                    out.number = sat.perturbation_number.map(i64::from);
+                    out.total_number = sat.number_of_forecasts_in_ensemble.map(i64::from);
                 }
+            }
+            if has_stat && bands_end + eps_len + 12 <= b.len() {
+                parse_stat_block(b, bands_end + eps_len, f);
+            }
+        }
+        return out;
+    }
+
+    if matches!(pdt, 20 | 254) {
+        return out;
+    }
+
+    if matches!(pdt, 1000..=1002) {
+        if b.len() >= 13 {
+            f.type_of_generating_process = b[2] as i64;
+            f.background_process = b[3] as i64;
+            f.generating_process_identifier = b[4] as i64;
+            f.indicator_of_unit_of_time_range = b[8] as i64;
+            f.forecast_time = signed4(&b[9..13]);
+            if pdt == 1001 {
+                parse_stat_block(b, 13, f);
             }
         }
         return out;
@@ -2121,256 +2606,50 @@ pub(crate) fn parse_grib2_pdt_full(
 
     let mut pos = 2usize;
     let pdt_u16 = pdt as u16;
-
     let mut postproc_pending: Option<(u16, u16, u8)> = None;
 
-    match pdt {
-        40..=43 => {
-            if pos + 2 > b.len() {
-                return out;
-            }
-            f.constituent_type = Some(u16_be(&b[pos..pos + 2]) as i64);
-            pos += 2;
+    if matches!(pdt, 99..=102 | 141 | 142) {
+        if pos + 8 > b.len() {
+            return out;
         }
-        57 | 58 | 67 | 68 => {
-            if pos + 9 > b.len() {
-                return out;
-            }
-            let ct = u16_be(&b[pos..pos + 2]);
-            let num_modes = u16_be(&b[pos + 2..pos + 4]);
-            let mode_num = u16_be(&b[pos + 4..pos + 6]);
-            let dist_fn = u16_be(&b[pos + 6..pos + 8]);
-            let np = b[pos + 8];
-            f.constituent_type = Some(ct as i64);
-            f.extra_ints
-                .push(("numberOfModeOfDistribution".into(), num_modes as i64));
-            f.extra_ints.push(("modeNumber".into(), mode_num as i64));
-            f.extra_ints
-                .push(("typeOfDistributionFunction".into(), dist_fn as i64));
-            pos += 9;
-            let mut dist_params = Vec::with_capacity(np as usize);
-            for _ in 0..(np as usize) {
-                if pos + 5 > b.len() {
-                    return out;
-                }
-                let sf = signed1_opt(b[pos]);
-                let sv = u32_opt(&b[pos + 1..pos + 5]);
-                dist_params.push(decode_scaled_u32_opt(sf, sv));
-                pos += 5;
-            }
-            out.specialized = Some(SpecializedPdtInfo::ChemicalDistribution(
-                ChemicalDistributionPdtInfo {
-                    pdt: pdt_u16,
-                    constituent_type: ct,
-                    number_of_mode_of_distribution: num_modes,
-                    mode_number: mode_num,
-                    type_of_distribution_function: dist_fn,
-                    number_of_distribution_function_parameters: np,
-                    distribution_parameters: dist_params,
-                },
-            ));
+        let dn = u16_be(&b[pos..pos + 2]);
+        let nd = u16_be(&b[pos + 2..pos + 4]);
+        let fn_ = u16_be(&b[pos + 4..pos + 6]);
+        let nf = u16_be(&b[pos + 6..pos + 8]);
+        out.direction_number = Some(dn as i64);
+        out.number_of_directions = Some(nd as i64);
+        out.frequency_number = Some(fn_ as i64);
+        out.number_of_frequencies = Some(nf as i64);
+        pos += 8;
+        if pos + 11 > b.len() {
+            return out;
         }
-        76..=79 => {
-            if pos + 3 > b.len() {
-                return out;
-            }
-            let ct = u16_be(&b[pos..pos + 2]);
-            let ss = b[pos + 2];
-            f.constituent_type = Some(ct as i64);
-            f.extra_ints
-                .push(("sourceSinkChemicalPhysicalProcess".into(), ss as i64));
-            pos += 3;
-            out.specialized = Some(SpecializedPdtInfo::ChemicalSourceSink(
-                ChemicalSourceSinkPdtInfo {
-                    pdt: pdt_u16,
-                    constituent_type: ct,
-                    source_sink_chemical_physical_process: ss,
-                },
-            ));
-        }
-        44..=50 | 80..=85 => {
-            let has_source = matches!(pdt, 80..=84);
-            let has_optical = matches!(pdt, 48 | 49 | 80 | 81);
-            let need = 2 + usize::from(has_source) + 11 + if has_optical { 11 } else { 0 };
-            if pos + need > b.len() {
-                return out;
-            }
-            let aerosol_type = u16_be(&b[pos..pos + 2]);
-            f.aerosol_type = Some(aerosol_type as i64);
-            f.constituent_type = Some(aerosol_type as i64);
-            pos += 2;
-
-            let source_sink = if has_source {
-                let ss = b[pos];
-                f.extra_ints
-                    .push(("sourceSinkChemicalPhysicalProcess".into(), ss as i64));
-                pos += 1;
-                Some(ss)
+        f.type_of_generating_process = b[pos] as i64;
+        f.background_process = b[pos + 1] as i64;
+        f.generating_process_identifier = b[pos + 2] as i64;
+        f.indicator_of_unit_of_time_range = b[pos + 6] as i64;
+        f.forecast_time = signed4(&b[pos + 7..pos + 11]);
+        pos += 11;
+        let mut eps_truncated = false;
+        if matches!(pdt, 100 | 102) {
+            if pos + 3 <= b.len() {
+                out.number = Some(b[pos + 1] as i64);
+                out.total_number = Some(b[pos + 2] as i64);
+                pos += 3;
             } else {
-                None
-            };
-
-            let type_of_size = b[pos];
-            let sf1_size = signed1_opt(b[pos + 1]);
-            let sv1_size = signed4_opt(&b[pos + 2..pos + 6]);
-            let sf2_size = signed1_opt(b[pos + 6]);
-            let sv2_size = signed4_opt(&b[pos + 7..pos + 11]);
-            f.extra_ints
-                .push(("typeOfSizeInterval".into(), type_of_size as i64));
-            push_opt_or_missing(
-                &mut f.extra_ints,
-                &mut f.extra_missing,
-                "scaleFactorOfFirstSize",
-                sf1_size,
-            );
-            push_opt_or_missing(
-                &mut f.extra_ints,
-                &mut f.extra_missing,
-                "scaledValueOfFirstSize",
-                sv1_size,
-            );
-            push_opt_or_missing(
-                &mut f.extra_ints,
-                &mut f.extra_missing,
-                "scaleFactorOfSecondSize",
-                sf2_size,
-            );
-            push_opt_or_missing(
-                &mut f.extra_ints,
-                &mut f.extra_missing,
-                "scaledValueOfSecondSize",
-                sv2_size,
-            );
-            pos += 11;
-
-            let (type_of_wl, first_wl, second_wl) = if has_optical {
-                let (tow, w1, w2) = parse_optical_block(&b[pos..pos + 11], f);
-                pos += 11;
-                (Some(tow), w1, w2)
+                eps_truncated = true;
+            }
+        } else if pdt == 142 {
+            if pos + 9 <= b.len() {
+                out.number = Some(u32_be(&b[pos + 1..pos + 5]) as i64);
+                out.total_number = Some(u32_be(&b[pos + 5..pos + 9]) as i64);
+                pos += 9;
             } else {
-                (None, None, None)
-            };
-
-            out.specialized = Some(SpecializedPdtInfo::AerosolOptical(AerosolOpticalPdtInfo {
-                pdt: pdt_u16,
-                aerosol_type,
-                source_sink_chemical_physical_process: source_sink,
-                type_of_size_interval: type_of_size,
-                first_size: decode_scaled_u32_opt(sf1_size, sv1_size),
-                second_size: decode_scaled_u32_opt(sf2_size, sv2_size),
-                type_of_wavelength_interval: type_of_wl,
-                first_wavelength: first_wl,
-                second_wavelength: second_wl,
-            }));
-        }
-        53 | 54 => {
-            if pos + 2 > b.len() {
-                return out;
-            }
-            let part_table = b[pos];
-            let np = b[pos + 1];
-            let need = 4 + (np as usize) * 2;
-            if pos + need > b.len() {
-                return out;
-            }
-            let mut items = Vec::with_capacity(np as usize);
-            for i in 0..(np as usize) {
-                items.push(u16_be(&b[pos + 2 + i * 2..pos + 4 + i * 2]));
-            }
-            let part_num = u16_be(&b[pos + 2 + (np as usize) * 2..pos + 4 + (np as usize) * 2]);
-            f.extra_ints
-                .push(("partitionTable".into(), part_table as i64));
-            f.extra_ints.push(("numberOfPartitions".into(), np as i64));
-            f.extra_ints
-                .push(("partitionNumber".into(), part_num as i64));
-            pos += need;
-            out.specialized = Some(SpecializedPdtInfo::Partitioned(PartitionedPdtInfo {
-                pdt: pdt_u16,
-                partition_table: part_table,
-                number_of_partitions: np,
-                partition_items: items,
-                partition_number: part_num,
-            }));
-        }
-        55 | 56 | 59 | 62 | 63 => {
-            if pos + 6 > b.len() {
-                return out;
-            }
-            let tile_class = b[pos];
-            let total_pairs = b[pos + 1];
-            let used_spatial = b[pos + 2];
-            let tile_idx = b[pos + 3];
-            let used_attrs = b[pos + 4];
-            let attr_of_tile = b[pos + 5];
-            f.extra_ints
-                .push(("tileClassification".into(), tile_class as i64));
-            f.extra_ints.push(("tileIndex".into(), tile_idx as i64));
-            f.extra_ints
-                .push(("attributeOfTile".into(), attr_of_tile as i64));
-            pos += 6;
-            out.specialized = Some(SpecializedPdtInfo::Tile(TilePdtInfo {
-                pdt: pdt_u16,
-                tile_classification: tile_class,
-                total_number_of_tile_attribute_pairs: total_pairs,
-                number_of_used_spatial_tiles: used_spatial,
-                tile_index: tile_idx,
-                number_of_used_tile_attributes: used_attrs,
-                attribute_of_tile: attr_of_tile,
-            }));
-        }
-        70..=73 | 89 | 90 | 93 | 94 | 97 | 98 | 208 | 209 => {
-            if pos + 5 > b.len() {
-                return out;
-            }
-            let (iproc, icentre, topp) = parse_postproc_prefix(&b[pos..pos + 5], f);
-            pos += 5;
-            postproc_pending = Some((iproc, icentre, topp));
-            if matches!(pdt, 70..=73 | 208 | 209) {
-                out.specialized = Some(SpecializedPdtInfo::PostProcessed(PostProcessedPdtInfo {
-                    pdt: pdt_u16,
-                    input_process_identifier: iproc,
-                    input_originating_centre: icentre,
-                    type_of_post_processing: topp,
-                    total_number_of_quantiles: None,
-                    quantile_value: None,
-                    constituent_type: None,
-                    reforecast: None,
-                }));
+                eps_truncated = true;
             }
         }
-        210..=212 => {
-            if pos + 7 > b.len() {
-                return out;
-            }
-            let ct = u16_be(&b[pos..pos + 2]);
-            f.constituent_type = Some(ct as i64);
-            let (iproc, icentre, topp) = parse_postproc_prefix(&b[pos + 2..pos + 7], f);
-            pos += 7;
-            out.specialized = Some(SpecializedPdtInfo::PostProcessed(PostProcessedPdtInfo {
-                pdt: pdt_u16,
-                input_process_identifier: iproc,
-                input_originating_centre: icentre,
-                type_of_post_processing: topp,
-                total_number_of_quantiles: None,
-                quantile_value: None,
-                constituent_type: Some(ct),
-                reforecast: None,
-            }));
-        }
-        99..=102 => {
-            if pos + 8 > b.len() {
-                return out;
-            }
-            let dn = u16_be(&b[pos..pos + 2]);
-            let nd = u16_be(&b[pos + 2..pos + 4]);
-            let fn_ = u16_be(&b[pos + 4..pos + 6]);
-            let nf = u16_be(&b[pos + 6..pos + 8]);
-            out.direction_number = Some(dn as i64);
-            out.number_of_directions = Some(nd as i64);
-            out.frequency_number = Some(fn_ as i64);
-            out.number_of_frequencies = Some(nf as i64);
-            pos += 8;
-            out.specialized = Some(SpecializedPdtInfo::WaveSpectra(WaveSpectraPdtInfo {
+        if matches!(pdt, 99..=102) {
+            let mut info = WaveSpectraPdtInfo {
                 pdt: pdt_u16,
                 direction_number: dn,
                 number_of_directions: nd,
@@ -2386,107 +2665,335 @@ pub(crate) fn parse_grib2_pdt_full(
                 direction_sequence_params: Vec::new(),
                 type_of_frequency_sequence: None,
                 frequency_sequence_params: Vec::new(),
+            };
+            if !eps_truncated {
+                parse_spectra_tail(pdt, &b[pos..], &mut info);
+            }
+            out.specialized = Some(SpecializedPdtInfo::WaveSpectra(info));
+        } else if !eps_truncated && pos + 7 <= b.len() {
+            let rf = parse_reforecast_block(&b[pos..pos + 7], pdt_u16, f);
+            out.specialized = Some(SpecializedPdtInfo::Reforecast(rf));
+        }
+        return out;
+    }
+
+    let Some(desc) = pdt_desc(pdt) else {
+        return out;
+    };
+
+    if (desc.pre & PRE_CHEM) != 0 {
+        if pos + 2 > b.len() {
+            return out;
+        }
+        let ct = u16_be(&b[pos..pos + 2]);
+        f.constituent_type = Some(ct as i64);
+        pos += 2;
+        if (desc.pre & PRE_SOURCE) != 0 {
+            if pos >= b.len() {
+                return out;
+            }
+            let ss = b[pos];
+            f.extra_ints
+                .push(("sourceSinkChemicalPhysicalProcess".into(), ss as i64));
+            pos += 1;
+            if (desc.pre & PRE_RADIONUCLIDES) != 0 {
+                if pos + 22 > b.len() {
+                    return out;
+                }
+                pos += 22;
+            } else if (desc.pre & PRE_POSTPROC) == 0 && desc.ens() == EnsKind::None
+                || matches!(pdt, 76..=79)
+            {
+                out.specialized = Some(SpecializedPdtInfo::ChemicalSourceSink(
+                    ChemicalSourceSinkPdtInfo {
+                        pdt: pdt_u16,
+                        constituent_type: ct,
+                        source_sink_chemical_physical_process: ss,
+                    },
+                ));
+            }
+        }
+    } else if (desc.pre & PRE_AERO) != 0 {
+        let has_source = (desc.pre & PRE_SOURCE) != 0;
+        let has_optical = (desc.pre & PRE_OPTICAL) != 0;
+        let need = 2 + usize::from(has_source) + 11 + if has_optical { 11 } else { 0 };
+        if pos + need > b.len() {
+            return out;
+        }
+        let aerosol_type = u16_be(&b[pos..pos + 2]);
+        f.aerosol_type = Some(aerosol_type as i64);
+        f.constituent_type = Some(aerosol_type as i64);
+        pos += 2;
+        let source_sink = if has_source {
+            let ss = b[pos];
+            f.extra_ints
+                .push(("sourceSinkChemicalPhysicalProcess".into(), ss as i64));
+            pos += 1;
+            Some(ss)
+        } else {
+            None
+        };
+        let type_of_size = b[pos];
+        let sf1_size = signed1_opt(b[pos + 1]);
+        let sv1_size = signed4_opt(&b[pos + 2..pos + 6]);
+        let sf2_size = signed1_opt(b[pos + 6]);
+        let sv2_size = signed4_opt(&b[pos + 7..pos + 11]);
+        f.extra_ints
+            .push(("typeOfSizeInterval".into(), type_of_size as i64));
+        push_opt_or_missing(
+            &mut f.extra_ints,
+            &mut f.extra_missing,
+            "scaleFactorOfFirstSize",
+            sf1_size,
+        );
+        push_opt_or_missing(
+            &mut f.extra_ints,
+            &mut f.extra_missing,
+            "scaledValueOfFirstSize",
+            sv1_size,
+        );
+        push_opt_or_missing(
+            &mut f.extra_ints,
+            &mut f.extra_missing,
+            "scaleFactorOfSecondSize",
+            sf2_size,
+        );
+        push_opt_or_missing(
+            &mut f.extra_ints,
+            &mut f.extra_missing,
+            "scaledValueOfSecondSize",
+            sv2_size,
+        );
+        pos += 11;
+        let (type_of_wl, first_wl, second_wl) = if has_optical {
+            let (tow, w1, w2) = parse_optical_block(&b[pos..pos + 11], f);
+            pos += 11;
+            (Some(tow), w1, w2)
+        } else {
+            (None, None, None)
+        };
+        if (desc.pre & PRE_POSTPROC) == 0 {
+            out.specialized = Some(SpecializedPdtInfo::AerosolOptical(AerosolOpticalPdtInfo {
+                pdt: pdt_u16,
+                aerosol_type,
+                source_sink_chemical_physical_process: source_sink,
+                type_of_size_interval: type_of_size,
+                first_size: decode_scaled_u32_opt(sf1_size, sv1_size),
+                second_size: decode_scaled_u32_opt(sf2_size, sv2_size),
+                type_of_wavelength_interval: type_of_wl,
+                first_wavelength: first_wl,
+                second_wavelength: second_wl,
             }));
         }
-        103 | 104 => {
-            if pos + 11 > b.len() {
-                return out;
-            }
-            let towp = b[pos];
-            let sf_low = signed1_opt(b[pos + 1]);
-            let sv_low = u32_opt(&b[pos + 2..pos + 6]);
-            let sf_high = signed1_opt(b[pos + 6]);
-            let sv_high = u32_opt(&b[pos + 7..pos + 11]);
-            f.extra_ints
-                .push(("typeOfWavePeriodInterval".into(), towp as i64));
-            push_opt_or_missing(
-                &mut f.extra_ints,
-                &mut f.extra_missing,
-                "scaleFactorOfLowerWavePeriodLimit",
-                sf_low,
-            );
-            push_opt_or_missing(
-                &mut f.extra_ints,
-                &mut f.extra_missing,
-                "scaledValueOfLowerWavePeriodLimit",
-                sv_low,
-            );
-            push_opt_or_missing(
-                &mut f.extra_ints,
-                &mut f.extra_missing,
-                "scaleFactorOfUpperWavePeriodLimit",
-                sf_high,
-            );
-            push_opt_or_missing(
-                &mut f.extra_ints,
-                &mut f.extra_missing,
-                "scaledValueOfUpperWavePeriodLimit",
-                sv_high,
-            );
-            pos += 11;
-            out.specialized = Some(SpecializedPdtInfo::WavePeriodRange(
-                WavePeriodRangePdtInfo {
-                    pdt: pdt_u16,
-                    type_of_wave_period_interval: towp,
-                    lower_wave_period_limit: decode_scaled_u32_opt(sf_low, sv_low),
-                    upper_wave_period_limit: decode_scaled_u32_opt(sf_high, sv_high),
-                },
-            ));
+    } else if (desc.pre & PRE_OPTICAL) != 0 {
+        if pos + 11 > b.len() {
+            return out;
         }
-        108..=111 => {
-            if pos + 11 > b.len() {
-                return out;
-            }
-            let _ = parse_optical_block(&b[pos..pos + 11], f);
-            pos += 11;
+        let _ = parse_optical_block(&b[pos..pos + 11], f);
+        pos += 11;
+    } else if (desc.pre & PRE_WPR) != 0 {
+        if pos + 11 > b.len() {
+            return out;
         }
-        113..=116 => {
-            if pos + 6 > b.len() {
-                return out;
-            }
-            let tile_class = b[pos];
-            let type_of_tile = u16_be(&b[pos + 1..pos + 3]);
-            let num_spatial_tiles = b[pos + 3];
-            let num_attr_combos = b[pos + 4];
-            let na = b[pos + 5] as usize;
-            let need = 24 + na;
-            if pos + need > b.len() {
-                return out;
-            }
-            let attributes_of_tile = b[pos + 6..pos + 6 + na].to_vec();
-            let total_combos = b[pos + 6 + na];
-            let tile_idx = b[pos + 7 + na];
-            let mut uuid_bytes = [0u8; 16];
-            uuid_bytes.copy_from_slice(&b[pos + 8 + na..pos + 24 + na]);
-            let uuid_of_data_group = crate::header::hex_lower_16(&uuid_bytes);
-            let combination = combination_of_attributes_of_tile(&attributes_of_tile);
-            f.extra_ints
-                .push(("tileClassification".into(), tile_class as i64));
-            f.extra_ints
-                .push(("typeOfTile".into(), type_of_tile as i64));
-            f.extra_ints.push(("tileIndex".into(), tile_idx as i64));
-            if let Some(&first_attr) = attributes_of_tile.first() {
-                f.extra_ints
-                    .push(("attributeOfTile".into(), first_attr as i64));
-            }
-            pos += need;
-            out.specialized = Some(SpecializedPdtInfo::GeneralisedTile(
-                GeneralisedTilePdtInfo {
-                    pdt: pdt_u16,
-                    tile_classification: tile_class,
-                    type_of_tile,
-                    number_of_used_spatial_tiles: num_spatial_tiles,
-                    number_of_used_tile_attribute_combinations_for_type_of_tile: num_attr_combos,
-                    number_of_used_tile_attributes: na as u8,
-                    attributes_of_tile,
-                    total_number_of_tile_attribute_combinations: total_combos,
-                    tile_index: tile_idx,
-                    combination_of_attributes_of_tile: combination,
-                    uuid_of_data_group,
-                },
-            ));
+        let towp = b[pos];
+        let sf_low = signed1_opt(b[pos + 1]);
+        let sv_low = u32_opt(&b[pos + 2..pos + 6]);
+        let sf_high = signed1_opt(b[pos + 6]);
+        let sv_high = u32_opt(&b[pos + 7..pos + 11]);
+        f.extra_ints
+            .push(("typeOfWavePeriodInterval".into(), towp as i64));
+        push_opt_or_missing(
+            &mut f.extra_ints,
+            &mut f.extra_missing,
+            "scaleFactorOfLowerWavePeriodLimit",
+            sf_low,
+        );
+        push_opt_or_missing(
+            &mut f.extra_ints,
+            &mut f.extra_missing,
+            "scaledValueOfLowerWavePeriodLimit",
+            sv_low,
+        );
+        push_opt_or_missing(
+            &mut f.extra_ints,
+            &mut f.extra_missing,
+            "scaleFactorOfUpperWavePeriodLimit",
+            sf_high,
+        );
+        push_opt_or_missing(
+            &mut f.extra_ints,
+            &mut f.extra_missing,
+            "scaledValueOfUpperWavePeriodLimit",
+            sv_high,
+        );
+        pos += 11;
+        out.specialized = Some(SpecializedPdtInfo::WavePeriodRange(
+            WavePeriodRangePdtInfo {
+                pdt: pdt_u16,
+                type_of_wave_period_interval: towp,
+                lower_wave_period_limit: decode_scaled_u32_opt(sf_low, sv_low),
+                upper_wave_period_limit: decode_scaled_u32_opt(sf_high, sv_high),
+            },
+        ));
+    } else if (desc.pre & PRE_CHEM_DIST) != 0 {
+        if pos + 9 > b.len() {
+            return out;
         }
-        _ => {}
+        let ct = u16_be(&b[pos..pos + 2]);
+        let num_modes = u16_be(&b[pos + 2..pos + 4]);
+        let mode_num = u16_be(&b[pos + 4..pos + 6]);
+        let dist_fn = u16_be(&b[pos + 6..pos + 8]);
+        let np = b[pos + 8];
+        f.constituent_type = Some(ct as i64);
+        f.extra_ints
+            .push(("numberOfModeOfDistribution".into(), num_modes as i64));
+        f.extra_ints.push(("modeNumber".into(), mode_num as i64));
+        f.extra_ints
+            .push(("typeOfDistributionFunction".into(), dist_fn as i64));
+        pos += 9;
+        let mut dist_params = Vec::with_capacity(np as usize);
+        for _ in 0..(np as usize) {
+            if pos + 5 > b.len() {
+                return out;
+            }
+            let sf = signed1_opt(b[pos]);
+            let sv = u32_opt(&b[pos + 1..pos + 5]);
+            dist_params.push(decode_scaled_u32_opt(sf, sv));
+            pos += 5;
+        }
+        out.specialized = Some(SpecializedPdtInfo::ChemicalDistribution(
+            ChemicalDistributionPdtInfo {
+                pdt: pdt_u16,
+                constituent_type: ct,
+                number_of_mode_of_distribution: num_modes,
+                mode_number: mode_num,
+                type_of_distribution_function: dist_fn,
+                number_of_distribution_function_parameters: np,
+                distribution_parameters: dist_params,
+            },
+        ));
+    } else if (desc.pre & PRE_PARTITION) != 0 {
+        if pos + 2 > b.len() {
+            return out;
+        }
+        let part_table = b[pos];
+        let np = b[pos + 1];
+        let need = 4 + (np as usize) * 2;
+        if pos + need > b.len() {
+            return out;
+        }
+        let mut items = Vec::with_capacity(np as usize);
+        for i in 0..(np as usize) {
+            items.push(u16_be(&b[pos + 2 + i * 2..pos + 4 + i * 2]));
+        }
+        let part_num = u16_be(&b[pos + 2 + (np as usize) * 2..pos + 4 + (np as usize) * 2]);
+        f.extra_ints
+            .push(("partitionTable".into(), part_table as i64));
+        f.extra_ints.push(("numberOfPartitions".into(), np as i64));
+        f.extra_ints
+            .push(("partitionNumber".into(), part_num as i64));
+        pos += need;
+        out.specialized = Some(SpecializedPdtInfo::Partitioned(PartitionedPdtInfo {
+            pdt: pdt_u16,
+            partition_table: part_table,
+            number_of_partitions: np,
+            partition_items: items,
+            partition_number: part_num,
+        }));
+    } else if (desc.pre & PRE_TILE) != 0 {
+        if pos + 6 > b.len() {
+            return out;
+        }
+        let tile_class = b[pos];
+        let total_pairs = b[pos + 1];
+        let used_spatial = b[pos + 2];
+        let tile_idx = b[pos + 3];
+        let used_attrs = b[pos + 4];
+        let attr_of_tile = b[pos + 5];
+        f.extra_ints
+            .push(("tileClassification".into(), tile_class as i64));
+        f.extra_ints.push(("tileIndex".into(), tile_idx as i64));
+        f.extra_ints
+            .push(("attributeOfTile".into(), attr_of_tile as i64));
+        pos += 6;
+        out.specialized = Some(SpecializedPdtInfo::Tile(TilePdtInfo {
+            pdt: pdt_u16,
+            tile_classification: tile_class,
+            total_number_of_tile_attribute_pairs: total_pairs,
+            number_of_used_spatial_tiles: used_spatial,
+            tile_index: tile_idx,
+            number_of_used_tile_attributes: used_attrs,
+            attribute_of_tile: attr_of_tile,
+        }));
+    } else if (desc.pre & PRE_GEN_TILE) != 0 {
+        if pos + 6 > b.len() {
+            return out;
+        }
+        let tile_class = b[pos];
+        let type_of_tile = u16_be(&b[pos + 1..pos + 3]);
+        let num_spatial_tiles = b[pos + 3];
+        let num_attr_combos = b[pos + 4];
+        let na = b[pos + 5] as usize;
+        let need = 24 + na;
+        if pos + need > b.len() {
+            return out;
+        }
+        let attributes_of_tile = b[pos + 6..pos + 6 + na].to_vec();
+        let total_combos = b[pos + 6 + na];
+        let tile_idx = b[pos + 7 + na];
+        let mut uuid_bytes = [0u8; 16];
+        uuid_bytes.copy_from_slice(&b[pos + 8 + na..pos + 24 + na]);
+        let uuid_of_data_group = crate::header::hex_lower_16(&uuid_bytes);
+        let combination = combination_of_attributes_of_tile(&attributes_of_tile);
+        f.extra_ints
+            .push(("tileClassification".into(), tile_class as i64));
+        f.extra_ints
+            .push(("typeOfTile".into(), type_of_tile as i64));
+        f.extra_ints.push(("tileIndex".into(), tile_idx as i64));
+        if let Some(&first_attr) = attributes_of_tile.first() {
+            f.extra_ints
+                .push(("attributeOfTile".into(), first_attr as i64));
+        }
+        pos += need;
+        out.specialized = Some(SpecializedPdtInfo::GeneralisedTile(
+            GeneralisedTilePdtInfo {
+                pdt: pdt_u16,
+                tile_classification: tile_class,
+                type_of_tile,
+                number_of_used_spatial_tiles: num_spatial_tiles,
+                number_of_used_tile_attribute_combinations_for_type_of_tile: num_attr_combos,
+                number_of_used_tile_attributes: na as u8,
+                attributes_of_tile,
+                total_number_of_tile_attribute_combinations: total_combos,
+                tile_index: tile_idx,
+                combination_of_attributes_of_tile: combination,
+                uuid_of_data_group,
+            },
+        ));
+    }
+
+    if (desc.pre & PRE_POSTPROC) != 0 {
+        if pos + 5 > b.len() {
+            return out;
+        }
+        let (iproc, icentre, topp) = parse_postproc_prefix(&b[pos..pos + 5], f);
+        pos += 5;
+        postproc_pending = Some((iproc, icentre, topp));
+        if out.specialized.is_none()
+            && desc.ens() != EnsKind::Quantile4
+            && (desc.tail & TAIL_LOCALTIME) == 0
+        {
+            out.specialized = Some(SpecializedPdtInfo::PostProcessed(PostProcessedPdtInfo {
+                pdt: pdt_u16,
+                input_process_identifier: iproc,
+                input_originating_centre: icentre,
+                type_of_post_processing: topp,
+                total_number_of_quantiles: None,
+                quantile_value: None,
+                constituent_type: f.constituent_type.and_then(|v| u16::try_from(v).ok()),
+                reforecast: None,
+            }));
+        }
     }
 
     let ft_bytes = ft_len_for_pdt(pdt, sec4_len, nv);
@@ -2504,28 +3011,22 @@ pub(crate) fn parse_grib2_pdt_full(
             signed4(&b[pos + 7..pos + 11])
         };
     } else {
-        // PDT 4.88 has no forecast_time template
         f.indicator_of_unit_of_time_range = 1;
         f.forecast_time = 0;
     }
     pos += ft_bytes;
 
-    if matches!(pdt, 32..=34) {
-        return out;
-    }
-    if matches!(pdt, 99..=102) {
-        if matches!(pdt, 100 | 102) {
-            if pos + 3 > b.len() {
-                return out;
-            }
-            out.number = Some(b[pos + 1] as i64);
-            out.total_number = Some(b[pos + 2] as i64);
-            pos += 3;
+    if (desc.pre & PRE_RANDOM) != 0 {
+        if pos + 18 > b.len() {
+            return out;
         }
-        if let Some(SpecializedPdtInfo::WaveSpectra(ref mut info)) = out.specialized {
-            parse_spectra_tail(pdt, &b[pos..], info);
-        }
-        return out;
+        f.extra_ints
+            .push(("randomFieldNumber".into(), u16_be(&b[pos..pos + 2]) as i64));
+        f.extra_ints.push((
+            "totalNumberOfRandomFields".into(),
+            u16_be(&b[pos + 2..pos + 4]) as i64,
+        ));
+        pos += 18;
     }
 
     if pos + 12 > b.len() {
@@ -2542,181 +3043,185 @@ pub(crate) fn parse_grib2_pdt_full(
     f.scaled_value_of_second_fixed_surface = u32_opt(&b[pos + 8..pos + 12]);
     pos += 12;
 
-    if has_eps_3_after_horiz(pdt) {
-        if pos + 3 > b.len() {
+    let has_stat = (desc.tail & TAIL_STAT) != 0;
+    if has_stat && (desc.tail & TAIL_STAT_BEFORE_ENS) != 0 {
+        pos = parse_stat_block(b, pos, f);
+    }
+
+    match desc.ens() {
+        EnsKind::None => {}
+        EnsKind::Eps3 => {
+            if pos + 3 > b.len() {
+                return out;
+            }
+            out.number = Some(b[pos + 1] as i64);
+            out.total_number = Some(b[pos + 2] as i64);
+            pos += 3;
+        }
+        EnsKind::Leps9 => {
+            if pos + 9 > b.len() {
+                return out;
+            }
+            out.number = Some(u32_be(&b[pos + 1..pos + 5]) as i64);
+            out.total_number = Some(u32_be(&b[pos + 5..pos + 9]) as i64);
+            pos += 9;
+        }
+        EnsKind::Tile56 => {
+            if pos + 2 > b.len() {
+                return out;
+            }
+            out.number = Some(b[pos] as i64);
+            out.total_number = Some(b[pos + 1] as i64);
+            pos += 2;
+        }
+        EnsKind::Derived2 => {
+            if pos + 2 > b.len() {
+                return out;
+            }
+            f.derived_forecast = Some(b[pos] as i64);
+            out.total_number = Some(b[pos + 1] as i64);
+            pos += 2;
+        }
+        EnsKind::LDerived5 => {
+            if pos + 5 > b.len() {
+                return out;
+            }
+            f.derived_forecast = Some(b[pos] as i64);
+            out.total_number = Some(u32_be(&b[pos + 1..pos + 5]) as i64);
+            pos += 5;
+        }
+        EnsKind::ClusterRect | EnsKind::ClusterCirc => {
+            if let Some((cid, tot_c, cluster)) = parse_cluster_pdt(pdt, b, &mut pos, f) {
+                out.number = Some(cid);
+                out.total_number = Some(tot_c);
+                out.specialized = Some(SpecializedPdtInfo::Cluster(cluster));
+            }
             return out;
         }
-        out.number = Some(b[pos + 1] as i64);
-        out.total_number = Some(b[pos + 2] as i64);
-        pos += 3;
-        if matches!(pdt, 60 | 61) && pos + 7 <= b.len() {
-            let rf = parse_reforecast_block(&b[pos..pos + 7], pdt_u16, f);
-            pos += 7;
-            out.specialized = Some(SpecializedPdtInfo::Reforecast(rf));
+        EnsKind::Prob13 => {
+            if pos + 13 > b.len() {
+                return out;
+            }
+            f.probability_type = Some(b[pos + 2] as i64);
+            f.scale_factor_of_lower_limit = signed1_opt(b[pos + 3]);
+            f.scaled_value_of_lower_limit = signed4_opt(&b[pos + 4..pos + 8]);
+            f.scale_factor_of_upper_limit = signed1_opt(b[pos + 8]);
+            f.scaled_value_of_upper_limit = signed4_opt(&b[pos + 9..pos + 13]);
+            pos += 13;
         }
-        if matches!(pdt, 92 | 94 | 96 | 98) {
-            out.specialized = parse_local_time_block(b, pos, pdt, pdt_u16, postproc_pending, f);
-            return out;
+        EnsKind::ProbLarge18 => {
+            if pos + 18 > b.len() {
+                return out;
+            }
+            out.total_number = Some(u32_be(&b[pos + 1..pos + 5]) as i64);
+            f.probability_type = Some(b[pos + 7] as i64);
+            f.scale_factor_of_lower_limit = signed1_opt(b[pos + 8]);
+            f.scaled_value_of_lower_limit = signed4_opt(&b[pos + 9..pos + 13]);
+            f.scale_factor_of_upper_limit = signed1_opt(b[pos + 13]);
+            f.scaled_value_of_upper_limit = signed4_opt(&b[pos + 14..pos + 18]);
+            pos += 18;
         }
-    } else {
-        match pdt {
-            56 => {
-                if pos + 2 <= b.len() {
-                    out.number = Some(b[pos] as i64);
-                    out.total_number = Some(b[pos + 1] as i64);
-                    pos += 2;
-                }
+        EnsKind::Percentile1 => {
+            if pos >= b.len() {
+                return out;
             }
-            2 | 12 => {
-                if pos + 2 <= b.len() {
-                    f.derived_forecast = Some(b[pos] as i64);
-                    out.total_number = Some(b[pos + 1] as i64);
-                    pos += 2;
-                }
-            }
-            3 | 13 | 4 | 14 => {
-                if let Some((cid, tot_c, cluster)) = parse_cluster_pdt(pdt, b, &mut pos, f) {
-                    out.number = Some(cid);
-                    out.total_number = Some(tot_c);
-                    out.specialized = Some(SpecializedPdtInfo::Cluster(cluster));
-                    return out;
-                }
-            }
-            5 | 9 => {
-                if pos + 13 <= b.len() {
-                    f.probability_type = Some(b[pos + 2] as i64);
-                    f.scale_factor_of_lower_limit = signed1_opt(b[pos + 3]);
-                    f.scaled_value_of_lower_limit = signed4_opt(&b[pos + 4..pos + 8]);
-                    f.scale_factor_of_upper_limit = signed1_opt(b[pos + 8]);
-                    f.scaled_value_of_upper_limit = signed4_opt(&b[pos + 9..pos + 13]);
-                    pos += 13;
-                }
-            }
-            6 | 10 => {
-                if pos < b.len() {
-                    f.percentile_value = Some(b[pos] as i64);
-                    pos += 1;
-                }
-            }
-            51 | 91 => {
-                if pos < b.len() {
-                    let ncat = b[pos];
-                    pos += 1;
-                    f.extra_ints
-                        .push(("numberOfCategories".into(), ncat as i64));
-                    let mut cats = Vec::with_capacity(ncat as usize);
-                    for _ in 0..(ncat as usize) {
-                        if pos + 12 > b.len() {
-                            break;
-                        }
-                        let cf = b[pos];
-                        let ct = b[pos + 1];
-                        let sf_lo = decode_u8_opt_missing(b[pos + 2]);
-                        let sv_lo = u32_opt(&b[pos + 3..pos + 7]);
-                        let sf_hi = decode_u8_opt_missing(b[pos + 7]);
-                        let sv_hi = u32_opt(&b[pos + 8..pos + 12]);
-                        cats.push(CategoryLimitSpec {
-                            code_figure: cf,
-                            category_type: ct,
-                            scale_factor_of_lower_limit: sf_lo,
-                            scaled_value_of_lower_limit: sv_lo,
-                            lower_limit: decode_scaled_u32_opt(sf_lo, sv_lo),
-                            scale_factor_of_upper_limit: sf_hi,
-                            scaled_value_of_upper_limit: sv_hi,
-                            upper_limit: decode_scaled_u32_opt(sf_hi, sv_hi),
-                        });
-                        pos += 12;
+            f.percentile_value = Some(b[pos] as i64);
+            pos += 1;
+        }
+        EnsKind::Categorical => {
+            if pos < b.len() {
+                let ncat = b[pos];
+                pos += 1;
+                f.extra_ints
+                    .push(("numberOfCategories".into(), ncat as i64));
+                let mut cats = Vec::with_capacity(ncat as usize);
+                for _ in 0..(ncat as usize) {
+                    if pos + 12 > b.len() {
+                        break;
                     }
-                    out.specialized = Some(SpecializedPdtInfo::Categorical(CategoricalPdtInfo {
+                    let cf = b[pos];
+                    let ct = b[pos + 1];
+                    let sf_lo = decode_u8_opt_missing(b[pos + 2]);
+                    let sv_lo = u32_opt(&b[pos + 3..pos + 7]);
+                    let sf_hi = decode_u8_opt_missing(b[pos + 7]);
+                    let sv_hi = u32_opt(&b[pos + 8..pos + 12]);
+                    cats.push(CategoryLimitSpec {
+                        code_figure: cf,
+                        category_type: ct,
+                        scale_factor_of_lower_limit: sf_lo,
+                        scaled_value_of_lower_limit: sv_lo,
+                        lower_limit: decode_scaled_u32_opt(sf_lo, sv_lo),
+                        scale_factor_of_upper_limit: sf_hi,
+                        scaled_value_of_upper_limit: sv_hi,
+                        upper_limit: decode_scaled_u32_opt(sf_hi, sv_hi),
+                    });
+                    pos += 12;
+                }
+                out.specialized = Some(SpecializedPdtInfo::Categorical(CategoricalPdtInfo {
+                    pdt: pdt_u16,
+                    number_of_categories: ncat,
+                    categories: cats,
+                }));
+            }
+        }
+        EnsKind::Quantile4 => {
+            if pos + 4 <= b.len() {
+                let total_q = u16_be(&b[pos..pos + 2]);
+                let q_val = u16_be(&b[pos + 2..pos + 4]);
+                f.extra_ints
+                    .push(("totalNumberOfQuantiles".into(), total_q as i64));
+                f.extra_ints.push(("quantileValue".into(), q_val as i64));
+                pos += 4;
+                if let Some((iproc, icentre, topp)) = postproc_pending {
+                    out.specialized =
+                        Some(SpecializedPdtInfo::PostProcessed(PostProcessedPdtInfo {
+                            pdt: pdt_u16,
+                            input_process_identifier: iproc,
+                            input_originating_centre: icentre,
+                            type_of_post_processing: topp,
+                            total_number_of_quantiles: Some(total_q),
+                            quantile_value: Some(q_val),
+                            constituent_type: None,
+                            reforecast: None,
+                        }));
+                } else {
+                    out.specialized = Some(SpecializedPdtInfo::Quantile(QuantilePdtInfo {
                         pdt: pdt_u16,
-                        number_of_categories: ncat,
-                        categories: cats,
+                        total_number_of_quantiles: total_q,
+                        quantile_value: q_val,
                     }));
                 }
             }
-            86 | 87 | 89 | 90 => {
-                if pos + 4 <= b.len() {
-                    let total_q = u16_be(&b[pos..pos + 2]);
-                    let q_val = u16_be(&b[pos + 2..pos + 4]);
-                    f.extra_ints
-                        .push(("totalNumberOfQuantiles".into(), total_q as i64));
-                    f.extra_ints.push(("quantileValue".into(), q_val as i64));
-                    pos += 4;
-                    if let Some((iproc, icentre, topp)) = postproc_pending {
-                        out.specialized =
-                            Some(SpecializedPdtInfo::PostProcessed(PostProcessedPdtInfo {
-                                pdt: pdt_u16,
-                                input_process_identifier: iproc,
-                                input_originating_centre: icentre,
-                                type_of_post_processing: topp,
-                                total_number_of_quantiles: Some(total_q),
-                                quantile_value: Some(q_val),
-                                constituent_type: None,
-                                reforecast: None,
-                            }));
-                    } else {
-                        out.specialized = Some(SpecializedPdtInfo::Quantile(QuantilePdtInfo {
-                            pdt: pdt_u16,
-                            total_number_of_quantiles: total_q,
-                            quantile_value: q_val,
-                        }));
-                    }
-                }
-            }
-            88 | 93 | 95 | 97 => {
-                out.specialized = parse_local_time_block(b, pos, pdt, pdt_u16, postproc_pending, f);
-                return out;
-            }
-            105..=107 => {
-                pos = parse_stat_block(b, pos, f);
-                if pdt == 106 {
-                    if pos + 3 <= b.len() {
-                        out.number = Some(b[pos + 1] as i64);
-                        out.total_number = Some(b[pos + 2] as i64);
-                        pos += 3;
-                    }
-                } else if pdt == 107 && pos + 2 <= b.len() {
-                    f.derived_forecast = Some(b[pos] as i64);
-                    out.total_number = Some(b[pos + 1] as i64);
-                    pos += 2;
-                }
-                out.specialized = parse_reference_period_block(b, pos, pdt_u16, f);
-                return out;
-            }
-            112 => {
-                pos = parse_stat_block(b, pos, f);
-                if pos + 13 <= b.len() {
-                    f.probability_type = Some(b[pos + 2] as i64);
-                    f.scale_factor_of_lower_limit = signed1_opt(b[pos + 3]);
-                    f.scaled_value_of_lower_limit = signed4_opt(&b[pos + 4..pos + 8]);
-                    f.scale_factor_of_upper_limit = signed1_opt(b[pos + 8]);
-                    f.scaled_value_of_upper_limit = signed4_opt(&b[pos + 9..pos + 13]);
-                    pos += 13;
-                    out.specialized = parse_reference_period_block(b, pos, pdt_u16, f);
-                }
-                return out;
-            }
-            115 | 116 | 208 | 209 | 211 => {
-                if pos + 9 <= b.len() {
-                    out.number = Some(u32_be(&b[pos + 1..pos + 5]) as i64);
-                    out.total_number = Some(u32_be(&b[pos + 5..pos + 9]) as i64);
-                    pos += 9;
-                }
-                if matches!(pdt, 208 | 209) && pos + 7 <= b.len() {
-                    let rf = parse_reforecast_block(&b[pos..pos + 7], pdt_u16, f);
-                    pos += 7;
-                    if let Some(SpecializedPdtInfo::PostProcessed(ref mut pp)) = out.specialized {
-                        pp.reforecast = Some(rf);
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
-    if is_statistical_pdt(pdt) {
-        parse_stat_block(b, pos, f);
+    if (desc.tail & TAIL_REFORECAST) != 0 && pos + 7 <= b.len() {
+        let rf = parse_reforecast_block(&b[pos..pos + 7], pdt_u16, f);
+        pos += 7;
+        if let Some(SpecializedPdtInfo::PostProcessed(ref mut pp)) = out.specialized {
+            pp.reforecast = Some(rf);
+        } else if out.specialized.is_none() {
+            out.specialized = Some(SpecializedPdtInfo::Reforecast(rf));
+        }
     }
+
+    if has_stat && (desc.tail & TAIL_STAT_BEFORE_ENS) == 0 {
+        pos = parse_stat_block(b, pos, f);
+    }
+
+    if (desc.tail & TAIL_REFPERIOD) != 0 {
+        if let Some((_next_pos, info)) = parse_reference_period_block(b, pos, pdt_u16, f) {
+            out.specialized = Some(info);
+        }
+        return out;
+    }
+
+    if (desc.tail & TAIL_LOCALTIME) != 0 {
+        out.specialized = parse_local_time_block(b, pos, pdt, pdt_u16, postproc_pending, f);
+        return out;
+    }
+
+    let _ = pos;
     out
 }
 
@@ -4433,5 +4938,89 @@ for pdt, kvs in cases:
         };
         assert_eq!(ws_trunc.scale_factor_of_directions, None);
         assert_eq!(ws_trunc.scale_factor_of_frequencies, None);
+    }
+
+    #[test]
+    fn table38_pdts_leps_4byte_and_unsupported_observability() {
+        for pdt in [
+            20, 30, 117, 118, 119, 120, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
+            140, 141, 142, 143, 144, 145, 203, 204, 205, 206, 207, 213, 214, 215, 216, 217, 218,
+            219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 254, 311, 1000, 1001, 1002, 1100,
+            1101,
+        ] {
+            assert!(is_supported_pdt(pdt), "expected PDT 4.{pdt} supported");
+        }
+        assert!(!is_supported_pdt(9999));
+
+        // PDT 4.117 (large ensemble): 2 + 11 (ft) + 12 (surf) + 9 (leps) = 34 body bytes
+        let mut s4_117 = vec![0u8; 9 + 34];
+        let s4_len_117 = s4_117.len() as u32;
+        s4_117[0..4].copy_from_slice(&s4_len_117.to_be_bytes());
+        s4_117[4] = 4;
+        s4_117[7..9].copy_from_slice(&117u16.to_be_bytes());
+        s4_117[9] = 0; // parameterCategory
+        s4_117[10] = 0; // parameterNumber
+        s4_117[22] = 100; // isobaric
+        s4_117[34] = 3; // typeOfEnsembleForecast
+        s4_117[35..39].copy_from_slice(&312u32.to_be_bytes());
+        s4_117[39..43].copy_from_slice(&600u32.to_be_bytes());
+        let layout_117 = compute_grib2_pdt_layout(&s4_117).unwrap();
+        assert_eq!(layout_117.number_pos, Some(35));
+        assert_eq!(layout_117.number_bytes, 4);
+        assert_eq!(layout_117.total_number_pos, Some(39));
+        assert_eq!(layout_117.total_number_bytes, 4);
+        let mut f117 = Grib2Fields::default();
+        let parsed_117 = parse_grib2_pdt_full(117, &s4_117[9..], s4_117.len(), 0, &mut f117);
+        assert_eq!(parsed_117.number, Some(312));
+        assert_eq!(parsed_117.total_number, Some(600));
+
+        // PDT 4.143 (random field + large ensemble): 2 + 11 (ft) + 18 (random) + 12 (surf) + 9 (leps)
+        let mut s4_143 = vec![0u8; 9 + 52];
+        let s4_len_143 = s4_143.len() as u32;
+        s4_143[0..4].copy_from_slice(&s4_len_143.to_be_bytes());
+        s4_143[4] = 4;
+        s4_143[7..9].copy_from_slice(&143u16.to_be_bytes());
+        s4_143[22..24].copy_from_slice(&42u16.to_be_bytes());
+        s4_143[24..26].copy_from_slice(&99u16.to_be_bytes());
+        s4_143[40] = 1;
+        s4_143[53..57].copy_from_slice(&512u32.to_be_bytes());
+        s4_143[57..61].copy_from_slice(&1024u32.to_be_bytes());
+        let mut f143 = Grib2Fields::default();
+        let parsed_143 = parse_grib2_pdt_full(143, &s4_143[9..], s4_143.len(), 0, &mut f143);
+        assert_eq!(parsed_143.number, Some(512));
+        assert_eq!(parsed_143.total_number, Some(1024));
+        assert!(f143.extra_ints.contains(&("randomFieldNumber".into(), 42)));
+
+        // Unsupported PDT fallback diagnostic counter
+        reset_unsupported_pdt_fallback_count();
+        let mut f_unk = Grib2Fields::default();
+        let _ = parse_grib2_pdt_full(9999, &[0u8; 16], 25, 0, &mut f_unk);
+        assert!(unsupported_pdt_fallback_count() >= 1);
+        assert_eq!(last_unsupported_pdt(), Some(9999));
+
+        // PDT 4.141 / 4.142 minimum body length includes 2 mandatory wave_spectra_list bytes
+        let mut s4_141_trunc = vec![0u8; 37];
+        s4_141_trunc[0..4].copy_from_slice(&37u32.to_be_bytes());
+        s4_141_trunc[4] = 4;
+        s4_141_trunc[7..9].copy_from_slice(&141u16.to_be_bytes());
+        assert_eq!(
+            compute_grib2_pdt_layout(&s4_141_trunc)
+                .unwrap()
+                .min_body_len,
+            39
+        );
+        let mut s4_141_full = vec![0u8; 39];
+        s4_141_full[0..4].copy_from_slice(&39u32.to_be_bytes());
+        s4_141_full[4] = 4;
+        s4_141_full[7..9].copy_from_slice(&141u16.to_be_bytes());
+        s4_141_full[30..32].copy_from_slice(&2025u16.to_be_bytes());
+        s4_141_full[32] = 6;
+        s4_141_full[33] = 15;
+        let mut f141 = Grib2Fields::default();
+        let p141 = parse_grib2_pdt_full(141, &s4_141_full[9..], s4_141_full.len(), 0, &mut f141);
+        assert!(matches!(
+            p141.specialized,
+            Some(SpecializedPdtInfo::Reforecast(ref rf)) if rf.year_of_model_version == 2025
+        ));
     }
 }
