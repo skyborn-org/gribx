@@ -13,7 +13,7 @@ from . import GribIndex, _open_lightweight_grib_index
 
 sys.dont_write_bytecode = True
 
-_GRIB_PAIRED_COORD_NAMES: tuple[tuple[str, str], ...] = (
+_PAIRED_COORD_NAMES: tuple[tuple[str, str], ...] = (
     ("clat", "clon"),
     ("tlat", "tlon"),
     ("ulat", "ulon"),
@@ -21,30 +21,9 @@ _GRIB_PAIRED_COORD_NAMES: tuple[tuple[str, str], ...] = (
     ("wlat", "wlon"),
     ("flat", "flon"),
     ("elat", "elon"),
-)
-
-_PAIRED_COORD_NAMES: tuple[tuple[str, str], ...] = (
-    *_GRIB_PAIRED_COORD_NAMES,
     ("latitude", "longitude"),
     ("lat", "lon"),
 )
-
-
-def _norm_uuid_hex(raw: Any) -> str | None:
-    if not isinstance(raw, str):
-        return None
-    norm = raw.replace("-", "").strip().lower()
-    return norm if norm and norm.strip("0") else None
-
-
-def _norm_grid_ref(raw: Any) -> int | None:
-    if raw is None:
-        return None
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return val if val != 0 else None
 
 
 def _units_deg_scale(units: Any) -> float:
@@ -76,132 +55,21 @@ def _extract_pair_from_dataset(ds: Any) -> tuple[Any, Any] | None:
     return None
 
 
-def _first_compatible_grib_pair(
-    lat_cands: list[tuple[int, int | None, str | None, int | None, Any]],
-    lon_cands: list[tuple[int, int | None, str | None, int | None, Any]],
-) -> tuple[tuple[int, int | None, str | None, int | None, Any], tuple[int, int | None, str | None, int | None, Any]] | None:
-    for lat_c in lat_cands:
-        _, l_npts, l_uuid, l_ref, _ = lat_c
-        for lon_c in lon_cands:
-            _, r_npts, r_uuid, r_ref, _ = lon_c
-            if l_npts is not None and r_npts is not None and l_npts != r_npts:
-                continue
-            if l_uuid is not None and r_uuid is not None and l_uuid != r_uuid:
-                continue
-            if l_ref is not None and r_ref is not None and l_ref != r_ref:
-                continue
-            return lat_c, lon_c
-    return None
-
-
-def _extract_pair_from_grib_index(
-    coord_idx: GribIndex,
-    *,
-    target_npts: int | None = None,
-    target_uuid: str | None = None,
-    target_ref: int | None = None,
-) -> tuple[Any, Any] | None:
-    target_uuid_norm = _norm_uuid_hex(target_uuid)
-    target_ref_norm = _norm_grid_ref(target_ref)
-    metas = coord_idx.metadata()
-
-    wmo_lats: list[tuple[int, int | None, str | None, int | None, Any]] = []
-    wmo_lons: list[tuple[int, int | None, str | None, int | None, Any]] = []
-    sn_lats: list[list[tuple[int, int | None, str | None, int | None, Any]]] = [
-        [] for _ in _GRIB_PAIRED_COORD_NAMES
-    ]
-    sn_lons: list[list[tuple[int, int | None, str | None, int | None, Any]]] = [
-        [] for _ in _GRIB_PAIRED_COORD_NAMES
-    ]
-
-    for i, m in enumerate(metas):
-        raw_npts = m.get("numberOfPoints")
-        m_npts = int(raw_npts) if raw_npts is not None else None
-        if target_npts is not None and (m_npts is None or m_npts != target_npts):
-            continue
-        m_uuid_norm = _norm_uuid_hex(m.get("uuidOfHGrid"))
-        if target_uuid_norm is not None and m_uuid_norm is not None and m_uuid_norm != target_uuid_norm:
-            continue
-        m_ref_norm = _norm_grid_ref(m.get("numberOfGridInReference"))
-        if target_ref_norm is not None and m_ref_norm is not None and m_ref_norm != target_ref_norm:
-            continue
-
-        cand = (i, m_npts, m_uuid_norm, m_ref_norm, m.get("units"))
-        if m.get("discipline") == 0 and m.get("parameterCategory") == 191:
-            pnum = m.get("parameterNumber")
-            if pnum == 1:
-                wmo_lats.append(cand)
-            elif pnum == 2:
-                wmo_lons.append(cand)
-
-        raw_sn = m.get("shortName")
-        sn = raw_sn.strip().lower() if isinstance(raw_sn, str) else ""
-        if sn:
-            for pair_idx, (lat_name, lon_name) in enumerate(_GRIB_PAIRED_COORD_NAMES):
-                if sn == lat_name:
-                    sn_lats[pair_idx].append(cand)
-                elif sn == lon_name:
-                    sn_lons[pair_idx].append(cand)
-
-    selected = _first_compatible_grib_pair(wmo_lats, wmo_lons)
-    if selected is None:
-        for pair_idx in range(len(_GRIB_PAIRED_COORD_NAMES)):
-            selected = _first_compatible_grib_pair(sn_lats[pair_idx], sn_lons[pair_idx])
-            if selected is not None:
-                break
-
-    if selected is None:
-        return None
-
-    lat_c, lon_c = selected
-    lats = coord_idx.decode_one(lat_c[0], dtype="float64") * _units_deg_scale(lat_c[4])
-    lons = coord_idx.decode_one(lon_c[0], dtype="float64") * _units_deg_scale(lon_c[4])
-    return lats, lons
-
-
-def _inject_pairs_from_grib_index(
+def _resolve_from_coord_index(
     grib_index: GribIndex,
     coord_idx: GribIndex,
-) -> tuple[bool, bool]:
-    metas = grib_index.metadata()
-    unstructured_metas = [
-        m for m in metas if m.get("gridType") in ("unstructured_grid", "triangular_grid")
-    ]
-    if not unstructured_metas:
-        return False, False
-    injected_any = False
-    seen_grids: set[tuple[str | None, str | None, int | None, int | None]] = set()
-    for m in unstructured_metas:
-        raw_hash = m.get("md5GridSection")
-        grid_hash = str(raw_hash).strip().lower() if raw_hash else None
-        target_uuid = _norm_uuid_hex(m.get("uuidOfHGrid"))
-        raw_npts = m.get("numberOfPoints")
-        target_npts = int(raw_npts) if raw_npts is not None else None
-        target_ref = _norm_grid_ref(m.get("numberOfGridInReference"))
-        dedup_key = (grid_hash, target_uuid, target_npts, target_ref)
-        if dedup_key in seen_grids:
-            continue
-        seen_grids.add(dedup_key)
-        pair = _extract_pair_from_grib_index(
-            coord_idx,
-            target_npts=target_npts,
-            target_uuid=target_uuid,
-            target_ref=target_ref,
-        )
-        if pair is not None and (
-            grid_hash is not None
-            or target_uuid is not None
-            or len(unstructured_metas) == 1
-        ):
-            grib_index.set_unstructured_coords(
-                pair[0],
-                pair[1],
-                uuid=target_uuid,
-                grid_hash=grid_hash,
-                number_of_grid_in_reference=target_ref,
-            )
-            injected_any = True
-    return True, injected_any
+    err_msg: str,
+) -> bool:
+    has_unstructured, injected = grib_index.inject_unstructured_coords_from(coord_idx)
+    if injected:
+        return True
+    if has_unstructured:
+        raise ValueError(err_msg)
+    pair = coord_idx.extract_unstructured_coords()
+    if pair is None:
+        raise ValueError(err_msg)
+    grib_index.set_unstructured_coords(pair[0], pair[1])
+    return True
 
 
 def _resolve_unstructured_coords(
@@ -231,15 +99,12 @@ def _resolve_unstructured_coords(
     if coords is not None:
         pair: tuple[Any, Any] | None = None
         if isinstance(coords, GribIndex):
-            has_unstructured, injected = _inject_pairs_from_grib_index(grib_index, coords)
-            if injected:
-                return True
-            if has_unstructured:
-                raise ValueError("GRIB coords GribIndex has no paired coordinate messages matching target grid")
-            pair = _extract_pair_from_grib_index(coords)
-            if pair is None:
-                raise ValueError("GRIB coords GribIndex has no paired coordinate messages")
-        elif hasattr(coords, "coords") and hasattr(coords, "data_vars"):
+            return _resolve_from_coord_index(
+                grib_index,
+                coords,
+                "GRIB coords GribIndex has no paired coordinate messages",
+            )
+        if hasattr(coords, "coords") and hasattr(coords, "data_vars"):
             pair = _extract_pair_from_dataset(coords)
             if pair is None:
                 raise ValueError("coords Dataset does not contain clat/clon or latitude/longitude")
@@ -280,16 +145,11 @@ def _resolve_unstructured_coords(
                     definitions_path=definitions_path,
                     skip_corrupted=skip_corrupted,
                 )
-                has_unstructured, injected = _inject_pairs_from_grib_index(grib_index, c_idx)
-                if injected:
-                    return True
-                if has_unstructured:
-                    raise ValueError(
-                        f"GRIB coords source {coords!r} has no paired coordinate messages matching target grid"
-                    )
-                pair = _extract_pair_from_grib_index(c_idx)
-                if pair is None:
-                    raise ValueError(f"GRIB coords source {coords!r} has no paired coordinate messages")
+                return _resolve_from_coord_index(
+                    grib_index,
+                    c_idx,
+                    f"GRIB coords source {coords!r} has no paired coordinate messages",
+                )
         else:
             raise TypeError(f"unsupported coords type {type(coords).__name__}")
 
@@ -306,7 +166,7 @@ def _resolve_unstructured_coords(
             definitions_path=definitions_path,
             skip_corrupted=skip_corrupted,
         )
-        _, injected = _inject_pairs_from_grib_index(grib_index, fb_idx)
+        _, injected = grib_index.inject_unstructured_coords_from(fb_idx)
         return injected
 
     return False
