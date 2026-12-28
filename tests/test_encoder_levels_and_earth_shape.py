@@ -11,8 +11,6 @@ import numpy as np
 import pytest
 
 import gribx
-from gribx.cf_crs import cf_crs_from_grid_spec
-from gribx.hypercube import COORD_ATTRS
 
 
 def _eccodes_c_version(eccodes: Any) -> tuple[int, int, int]:
@@ -112,6 +110,8 @@ def test_single_surface_type_of_level_roundtrip_and_eccodes_parity(
     assert vc["coordinate_system"] == expected_cs
     assert vc["units"] == expected_units
 
+    from gribx.hypercube import COORD_ATTRS
+
     assert tol in COORD_ATTRS
     assert COORD_ATTRS[tol]["units"] == expected_units
 
@@ -191,6 +191,8 @@ def test_dual_surface_layer_type_of_level_roundtrip_and_eccodes_parity(
     assert vc["type_of_level"] == tol
     assert vc["coordinate_system"] == expected_cs
     assert vc["units"] == expected_units
+
+    from gribx.hypercube import COORD_ATTRS
 
     assert tol in COORD_ATTRS
     assert COORD_ATTRS[tol]["units"] == expected_units
@@ -287,6 +289,8 @@ def test_shape_of_the_earth_10_and_11_encode_decode_crs_and_eccodes(
     else:
         assert earth["major_axis_m"] == pytest.approx(exp_maj, abs=1e-6)
         assert earth["minor_axis_m"] == pytest.approx(exp_min, abs=1e-6)
+
+    from gribx.cf_crs import cf_crs_from_grid_spec
 
     crs = cf_crs_from_grid_spec(spec)
     assert crs is not None
