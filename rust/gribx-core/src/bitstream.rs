@@ -180,6 +180,21 @@ pub fn f64_be(b: &[u8]) -> f64 {
     f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
+/// WMO sign-magnitude 1-byte signed integer (`Signed.cc`).
+#[inline]
+pub fn signed1(byte: u8) -> i8 {
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "masked with 0x7f so value is in 0..=127"
+    )]
+    let mag = (byte & 0x7f) as i8;
+    if (byte & 0x80) != 0 {
+        mag.wrapping_neg()
+    } else {
+        mag
+    }
+}
+
 /// WMO sign-magnitude 1-byte signed integer: `0xff` -> `None`.
 #[inline]
 pub fn signed1_opt(byte: u8) -> Option<i64> {

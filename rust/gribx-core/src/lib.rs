@@ -98,9 +98,10 @@ pub use pdt_ext::{
     build_extended_section4, encode_dual_surface_layer, encode_scaled_i32,
     parse_grib2_satellite_pdt, parse_specialized_pdt, AerosolOpticalPdtInfo, CategoricalPdtInfo,
     CategoryLimitSpec, ChemicalDistributionPdtInfo, ChemicalSourceSinkPdtInfo, ClusterDomain,
-    ClusterPdtInfo, ExtendedPdtSpec, LocalTimeForecastEntry, LocalTimePdtInfo, PartitionedPdtInfo,
-    PostProcessedPdtInfo, QuantilePdtInfo, ReforecastPdtInfo, SatellitePdtInfo, SpecializedPdtInfo,
-    SpectralBandInfo, TilePdtInfo, WavePeriodRangePdtInfo, WaveSpectraPdtInfo,
+    ClusterPdtInfo, ExtendedPdtSpec, GeneralisedTilePdtInfo, LocalTimeForecastEntry,
+    LocalTimePdtInfo, PartitionedPdtInfo, PostProcessedPdtInfo, QuantilePdtInfo,
+    ReferencePeriodPdtInfo, ReferencePeriodTimeRangeSpec, ReforecastPdtInfo, SatellitePdtInfo,
+    SpecializedPdtInfo, SpectralBandInfo, TilePdtInfo, WavePeriodRangePdtInfo, WaveSpectraPdtInfo,
     WavelengthIntervalSpec,
 };
 pub use planner::{

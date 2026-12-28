@@ -22,7 +22,8 @@ use gribx_registry::{
 use crate::bitstream::{f32_be, signed4, u16_be, u24_be, u32_be, u64_be};
 use crate::error::HeaderError;
 use crate::grid::{
-    parse_grib1_grid_with_centre, parse_grib2_grid, read_grib1_pv, read_grib2_pv, GridInfo,
+    grib1_pv_offset_and_len_with_centre, parse_grib1_grid_with_centre, parse_grib2_grid,
+    read_grib1_pv_with_centre, read_grib2_pv, GridInfo,
 };
 use crate::local_sec2::{
     parse_expver_bytes, parse_grib1_local, parse_grib2_section2, scan_grib1_local_header,
@@ -728,7 +729,8 @@ impl GribFile {
         let sub = self.submessages.get(index)?;
         let data = self.submessage_bytes(index);
         let pv = if sub.edition == 1 {
-            sub.sections[2].map(|s| read_grib1_pv(s.slice(data)))?
+            let centre = grib1_centre(data, sub);
+            sub.sections[2].map(|s| read_grib1_pv_with_centre(s.slice(data), centre))?
         } else {
             sub.sections[4].map(|s| read_grib2_pv(s.slice(data)))?
         };
@@ -910,20 +912,13 @@ impl GribFile {
     ) -> OwnedMetaCaches<'a> {
         let mut grids: HashMap<(u8, [u8; 16], usize, Option<u16>), GridInfo> = HashMap::new();
         let mut md5_hex: HashMap<[u8; 16], String> = HashMap::new();
-        let mut pvs: HashMap<&'a [u8], Arc<[f64]>> = HashMap::new();
+        let mut pvs: HashMap<(u8, &'a [u8]), Arc<[f64]>> = HashMap::new();
 
         for i in indices {
             let sub = &self.submessages[i];
             let data = self.submessage_bytes(i);
             let nv = submessage_nv(data, sub);
-            let centre_key = if sub.edition == 1 {
-                sub.sections[1]
-                    .map(|s| s.slice(data))
-                    .filter(|s| s.len() >= 5)
-                    .map(|s| s[4] as u16)
-            } else {
-                None
-            };
+            let centre_key = grib1_centre(data, sub);
             grids
                 .entry((sub.edition, sub.md5_grid_section, nv, centre_key))
                 .or_insert_with(|| {
@@ -941,10 +936,10 @@ impl GribFile {
                 .or_insert_with(|| hex_lower_16(&sub.md5_grid_section));
             if read_pv {
                 if let Some(raw_pv) = raw_pv_slice(data, sub) {
-                    pvs.entry(raw_pv).or_insert_with(|| {
+                    pvs.entry((sub.edition, raw_pv)).or_insert_with(|| {
                         let vec = if sub.edition == 1 {
                             sub.sections[2]
-                                .map(|s| read_grib1_pv(s.slice(data)))
+                                .map(|s| read_grib1_pv_with_centre(s.slice(data), centre_key))
                                 .unwrap_or_default()
                         } else {
                             let sec4 = sub.sections[4].map(|s| s.slice(data)).unwrap_or(&[]);
@@ -1143,7 +1138,7 @@ impl GribFile {
 struct OwnedMetaCaches<'a> {
     grids: HashMap<(u8, [u8; 16], usize, Option<u16>), GridInfo>,
     md5_hex: HashMap<[u8; 16], String>,
-    pvs: HashMap<&'a [u8], Arc<[f64]>>,
+    pvs: HashMap<(u8, &'a [u8]), Arc<[f64]>>,
 }
 
 impl<'a> OwnedMetaCaches<'a> {
@@ -1800,7 +1795,7 @@ fn md5_16(slice: &[u8]) -> [u8; 16] {
 }
 
 #[inline]
-fn hex_lower_16(bytes: &[u8; 16]) -> String {
+pub(crate) fn hex_lower_16(bytes: &[u8; 16]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(32);
     for &b in bytes {
@@ -2068,7 +2063,7 @@ fn scan_grib2_message(
 struct MetaResolveCaches<'a> {
     grids: &'a HashMap<(u8, [u8; 16], usize, Option<u16>), GridInfo>,
     md5_hex: &'a HashMap<[u8; 16], String>,
-    pvs: &'a HashMap<&'a [u8], Arc<[f64]>>,
+    pvs: &'a HashMap<(u8, &'a [u8]), Arc<[f64]>>,
 }
 
 /// Reusable per-file cache for seek-only header scanners (`filter.rs`).
@@ -2144,25 +2139,21 @@ fn submessage_nv(data: &[u8], sub: &SubmessageRef) -> usize {
 }
 
 #[inline]
+fn grib1_centre(data: &[u8], sub: &SubmessageRef) -> Option<u16> {
+    if sub.edition != 1 {
+        return None;
+    }
+    sub.sections[1]
+        .map(|s| s.slice(data))
+        .filter(|s| s.len() >= 5)
+        .map(|s| s[4] as u16)
+}
+
+#[inline]
 fn raw_pv_slice<'a>(data: &'a [u8], sub: &SubmessageRef) -> Option<&'a [u8]> {
     if sub.edition == 1 {
         let sec2 = sub.sections[2]?.slice(data);
-        if sec2.len() < 6 {
-            return None;
-        }
-        let nv = sec2[3] as usize;
-        if nv == 0 {
-            return None;
-        }
-        let pv_loc = sec2[4] as usize;
-        let pv_off = if pv_loc != 255 && pv_loc >= 1 {
-            pv_loc - 1
-        } else {
-            32
-        };
-        if pv_off + 4 * nv > sec2.len() {
-            return None;
-        }
+        let (pv_off, nv) = grib1_pv_offset_and_len_with_centre(sec2, grib1_centre(data, sub))?;
         Some(&sec2[pv_off..pv_off + 4 * nv])
     } else {
         let sec4 = sub.sections[4]?.slice(data);
@@ -2447,8 +2438,8 @@ fn extract_grib1_meta<'a>(
         });
     let pv = if read_pv && grid.nv > 0 {
         caches
-            .and_then(|c| raw_pv_slice(data, sub).and_then(|s| c.pvs.get(s).cloned()))
-            .or_else(|| sec2.map(|s| Arc::from(read_grib1_pv(s))))
+            .and_then(|c| raw_pv_slice(data, sub).and_then(|s| c.pvs.get(&(1, s)).cloned()))
+            .or_else(|| sec2.map(|s| Arc::from(read_grib1_pv_with_centre(s, Some(centre as u16)))))
     } else {
         None
     };
@@ -2650,7 +2641,7 @@ fn extract_grib2_meta<'a>(
         .unwrap_or_else(|| parse_grib2_grid(sec3, nv));
     let pv = if read_pv && grid.nv > 0 {
         caches
-            .and_then(|c| raw_pv_slice(data, sub).and_then(|s| c.pvs.get(s).cloned()))
+            .and_then(|c| raw_pv_slice(data, sub).and_then(|s| c.pvs.get(&(2, s)).cloned()))
             .or_else(|| Some(Arc::from(read_grib2_pv(sec4))))
     } else {
         None
@@ -6322,6 +6313,157 @@ mod tests {
             assert!(meta.needs_float64());
             meta.ieee_precision = Some(1);
             assert!(!meta.needs_float64());
+        }
+    }
+
+    #[test]
+    fn test_grib1_rotated_pv_loc_255_and_mixed_edition_pv_cache_isolation() {
+        // IBM float 1.0 == 0x41100000; IEEE f32 9.0 == 0x41100000.
+        // Same raw 4 bytes must decode differently across GRIB1 vs GRIB2 without cache collision.
+        let shared_raw_word: u32 = 0x4110_0000;
+        let g1_pv_msg = make_grib1_msg(130, 500, [0, 1, 2, 3], Some(&[shared_raw_word]));
+
+        // Construct a minimal GRIB2 message whose PV tail has the identical 4 bytes.
+        let mut s1 = vec![0u8; 21];
+        s1[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s1[4] = 1;
+        s1[5..7].copy_from_slice(&98u16.to_be_bytes());
+        s1[9] = 34;
+        s1[12..14].copy_from_slice(&2024u16.to_be_bytes());
+        s1[14] = 1;
+        s1[15] = 1;
+        let mut s3 = vec![0u8; 72];
+        s3[0..4].copy_from_slice(&72u32.to_be_bytes());
+        s3[4] = 3;
+        s3[6..10].copy_from_slice(&4u32.to_be_bytes());
+        s3[30..34].copy_from_slice(&2u32.to_be_bytes());
+        s3[34..38].copy_from_slice(&2u32.to_be_bytes());
+        let mut s4 = vec![0u8; 34 + 4];
+        let s4_len = s4.len() as u32;
+        s4[0..4].copy_from_slice(&s4_len.to_be_bytes());
+        s4[4] = 4;
+        s4[5..7].copy_from_slice(&1u16.to_be_bytes()); // nv = 1
+        s4[22] = 109;
+        s4[34..38].copy_from_slice(&shared_raw_word.to_be_bytes());
+        let mut s5 = vec![0u8; 21];
+        s5[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s5[4] = 5;
+        s5[5..9].copy_from_slice(&4u32.to_be_bytes());
+        let mut s6 = vec![0u8; 6];
+        s6[0..4].copy_from_slice(&6u32.to_be_bytes());
+        s6[4] = 6;
+        s6[5] = 255;
+        let mut s7 = vec![0u8; 9];
+        s7[0..4].copy_from_slice(&9u32.to_be_bytes());
+        s7[4] = 7;
+
+        let mut g2_pv_msg = Vec::new();
+        g2_pv_msg.extend_from_slice(b"GRIB\x00\x00\x00\x02");
+        let total_g2_len =
+            (16 + s1.len() + s3.len() + s4.len() + s5.len() + s6.len() + s7.len() + 4) as u64;
+        g2_pv_msg.extend_from_slice(&total_g2_len.to_be_bytes());
+        g2_pv_msg.extend_from_slice(&s1);
+        g2_pv_msg.extend_from_slice(&s3);
+        g2_pv_msg.extend_from_slice(&s4);
+        g2_pv_msg.extend_from_slice(&s5);
+        g2_pv_msg.extend_from_slice(&s6);
+        g2_pv_msg.extend_from_slice(&s7);
+        g2_pv_msg.extend_from_slice(b"7777");
+
+        let mut combined = g1_pv_msg.clone();
+        combined.extend_from_slice(&g2_pv_msg);
+        let gf_mixed = GribFile::from_bytes(combined);
+        let metas_mixed = gf_mixed.resolve_all_meta(Registry::global(), false, true);
+        assert_eq!(metas_mixed.len(), 2);
+        assert_eq!(metas_mixed[0].pv.as_deref(), Some(&[1.0_f64][..]));
+        assert_eq!(metas_mixed[1].pv.as_deref(), Some(&[9.0_f64][..]));
+
+        // Rotated / stretched / Mercator / Lambert / space-view GRIB1 grids with pv_loc == 255.
+        for (drt, centre, gds_len) in [
+            (1u8, 98u8, 42usize),
+            (3, 98, 42),
+            (10, 98, 42),
+            (13, 98, 42),
+            (30, 98, 52),
+            (60, 98, 42),
+            (80, 98, 52),
+            (90, 98, 38),
+            (90, 78, 44),
+        ] {
+            let mut rot_msg = Vec::new();
+            let mut gs1 = vec![0u8; 28];
+            gs1[0..3].copy_from_slice(&28u32.to_be_bytes()[1..4]);
+            gs1[3] = 128;
+            gs1[4] = centre;
+            gs1[5] = 1;
+            gs1[6] = 255;
+            gs1[7] = 0x80;
+            gs1[8] = 130;
+            gs1[9] = 109;
+            gs1[10..12].copy_from_slice(&1u16.to_be_bytes());
+            gs1[12] = 24;
+            gs1[13] = 1;
+            gs1[14] = 1;
+            gs1[24] = 21;
+
+            let sec2_len = gds_len + 8;
+            let mut gs2 = vec![0u8; sec2_len];
+            gs2[0..3].copy_from_slice(&(sec2_len as u32).to_be_bytes()[1..4]);
+            gs2[3] = 2; // nv = 2
+            gs2[4] = 255; // pv_loc == 255
+            gs2[5] = drt;
+            if matches!(drt, 60 | 80) {
+                gs2[6..8].copy_from_slice(&1u16.to_be_bytes());
+                gs2[8..10].copy_from_slice(&1u16.to_be_bytes());
+                gs2[10..12].copy_from_slice(&1u16.to_be_bytes());
+            } else {
+                gs2[6..8].copy_from_slice(&2u16.to_be_bytes());
+                gs2[8..10].copy_from_slice(&2u16.to_be_bytes());
+            }
+            // Write distinct nonzero words into earlier header bytes so off-by-N bugs are caught
+            gs2[32..36].copy_from_slice(&0x4210_0000u32.to_be_bytes());
+            if gds_len >= 42 {
+                gs2[38..42].copy_from_slice(&0x4220_0000u32.to_be_bytes());
+            }
+            gs2[gds_len..gds_len + 4].copy_from_slice(&0x4110_0000u32.to_be_bytes()); // IBM 1.0
+            gs2[gds_len + 4..gds_len + 8].copy_from_slice(&0x4120_0000u32.to_be_bytes()); // IBM 2.0
+
+            let mut gs4 = vec![0u8; 16];
+            gs4[0..3].copy_from_slice(&16u32.to_be_bytes()[1..4]);
+            gs4[10] = 8;
+
+            let tot = 8 + gs1.len() + gs2.len() + gs4.len() + 4;
+            rot_msg.extend_from_slice(b"GRIB");
+            rot_msg.extend_from_slice(&(tot as u32).to_be_bytes()[1..4]);
+            rot_msg.push(1);
+            rot_msg.extend_from_slice(&gs1);
+            rot_msg.extend_from_slice(&gs2);
+            rot_msg.extend_from_slice(&gs4);
+            rot_msg.extend_from_slice(b"7777");
+
+            let gf_rot = GribFile::from_bytes(rot_msg);
+            let sub = &gf_rot.submessages()[0];
+            assert_eq!(
+                raw_pv_slice(gf_rot.submessage_bytes(0), sub),
+                Some(&gs2[gds_len..gds_len + 8]),
+                "drt={drt} centre={centre} raw_pv_slice mismatch"
+            );
+            assert_eq!(
+                gf_rot.read_submessage_pv(0).as_deref(),
+                Some(&[1.0_f64, 2.0_f64][..]),
+                "drt={drt} centre={centre} read_submessage_pv mismatch"
+            );
+            assert_eq!(
+                crate::grid::read_grib1_pv(&gs2).as_slice(),
+                &[1.0_f64, 2.0_f64][..],
+                "drt={drt} centre={centre} standalone read_grib1_pv mismatch"
+            );
+            let metas_rot = gf_rot.resolve_all_meta(Registry::global(), false, true);
+            assert_eq!(
+                metas_rot[0].pv.as_deref(),
+                Some(&[1.0_f64, 2.0_f64][..]),
+                "drt={drt} centre={centre} pv mismatch"
+            );
         }
     }
 }

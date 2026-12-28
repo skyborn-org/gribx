@@ -1406,7 +1406,7 @@ fn patch_section4(
                         });
                     }
                     if let Some(t) = overrides.type_of_ensemble_forecast {
-                        if pdt == 56 || num_pos == 0 {
+                        if matches!(pdt, 2 | 3 | 4 | 12 | 13 | 14 | 56 | 107) || num_pos == 0 {
                             return Err(EncodeError::InvalidParameter {
                                 msg: format!(
                                     "typeOfEnsembleForecast is not supported on PDT 4.{pdt}"
@@ -1419,7 +1419,16 @@ fn patch_section4(
                         s4[num_pos] = p;
                     }
                     if let Some(n) = overrides.number_of_forecasts_in_ensemble {
-                        s4[tot_pos] = n;
+                        let ens_tot_pos = layout.ensemble_total_pos.unwrap_or(tot_pos);
+                        if ens_tot_pos >= s4.len() {
+                            return Err(EncodeError::InvalidTemplate {
+                                msg: format!(
+                                    "template Section 4.{pdt} shorter than {} bytes",
+                                    ens_tot_pos + 1
+                                ),
+                            });
+                        }
+                        s4[ens_tot_pos] = n;
                     }
                 } else {
                     return Err(EncodeError::InvalidParameter {
