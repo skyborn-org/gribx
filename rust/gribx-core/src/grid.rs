@@ -14,7 +14,7 @@ use crate::grids_ext::{
     parse_equatorial_azimuthal_equidistant, parse_grib1_dwd_192_78, parse_grib1_sh_ext,
     parse_grib2_sh_ext, parse_hovmoller, parse_irregular_latlon, parse_time_section,
     parse_triangular_grid, parse_varres_latlon, ExtendedGridInfo, Grib1LocalGridInfo,
-    LamSubdomainInfo,
+    LamSubdomainInfo, Ncep32769Info,
 };
 use crate::projections::{
     decode_scaled_value, parse_projection_section3, parse_stretched_rotated, projection_latlons,
@@ -1533,6 +1533,58 @@ pub fn parse_grib2_grid(sec3: &[u8], nv: usize) -> GridInfo {
                 g.ext = Some(Arc::new(ExtendedGridInfo::TimeSection(ts)));
             }
             g.grid_type = "time_section".to_string();
+            return g;
+        }
+        // NCEP local rotated Arakawa grid (32769)
+        32769 => {
+            if sec3.len() < 80 {
+                return g;
+            }
+            g.ni = u32_opt(&sec3[30..34]).map(|v| v as u32);
+            let nj_raw = u32_be(&sec3[34..38]);
+            g.nj = Some(nj_raw);
+            let basic_angle = u32_be(&sec3[38..42]);
+            let subdiv = u32_be(&sec3[42..46]);
+            let mul = if basic_angle == 0 || basic_angle == 0xffff_ffff {
+                1.0
+            } else {
+                basic_angle as f64
+            };
+            let div = if subdiv == 0 || subdiv == 0xffff_ffff {
+                1_000_000.0
+            } else {
+                subdiv as f64
+            };
+            let scale = mul / div;
+            g.angle_subdivisions = Some(div / mul);
+            let lat1 = signed4(&sec3[46..50]) as f64 * scale;
+            let lon1 = signed4(&sec3[50..54]) as f64 * scale;
+            g.uv_relative_to_grid = ((sec3[54] >> 3) & 1) as i64;
+            let lat2 = signed4(&sec3[55..59]) as f64 * scale;
+            let lon2 = signed4(&sec3[59..63]) as f64 * scale;
+            g.lat_first = Some(lat1);
+            g.lon_first = Some(lon1);
+            g.lat_last = Some(lat2);
+            g.lon_last = Some(lon2);
+            let di = u32_opt(&sec3[63..67]).map(|v| v as u32);
+            let dj = u32_opt(&sec3[67..71]).map(|v| v as u32);
+            g.di = di.map(|v| f64::from(v) * scale);
+            g.dj = dj.map(|v| f64::from(v) * scale);
+            g.scan_flags_grib2(sec3[71]);
+            if g.number_of_points == 0 {
+                if let Some(ni) = g.ni {
+                    g.number_of_points = (ni as usize).saturating_mul(nj_raw as usize);
+                }
+            }
+            g.ext = Some(Arc::new(ExtendedGridInfo::Ncep32769(Ncep32769Info {
+                centre_latitude_deg: lat2,
+                centre_longitude_deg: lon2,
+                di,
+                dj,
+                latitude_of_grid_points: signed4(&sec3[72..76]) as i32,
+                longitude_of_grid_points: u32_be(&sec3[76..80]),
+            })));
+            g.grid_type = "ncep_32769".to_string();
             return g;
         }
         40110 | 40120 => g.grid_type = "lambert_bf".to_string(),
@@ -3781,5 +3833,44 @@ mod tests {
         let mut g_short = GridInfo::default();
         parse_grib2_earth_shape_code_only(short, &mut g_short);
         assert_eq!(g_short.earth_radius_metres, Some(6_371_229.0));
+    }
+
+    #[test]
+    fn ncep_32769_grid_parsing() {
+        let mut s3 = vec![0u8; 80];
+        s3[0..4].copy_from_slice(&80u32.to_be_bytes());
+        s3[4] = 3;
+        s3[6..10].copy_from_slice(&(12u32).to_be_bytes());
+        s3[12..14].copy_from_slice(&32769u16.to_be_bytes());
+        s3[14] = 6;
+        s3[30..34].copy_from_slice(&4u32.to_be_bytes());
+        s3[34..38].copy_from_slice(&3u32.to_be_bytes());
+        s3[46..50].copy_from_slice(&(0x8000_0000u32 | 15_000_000).to_be_bytes());
+        s3[50..54].copy_from_slice(&(0x8000_0000u32 | 20_000_000).to_be_bytes());
+        s3[55..59].copy_from_slice(&(38_000_000i32).to_be_bytes());
+        s3[59..63].copy_from_slice(&(260_000_000i32).to_be_bytes());
+        s3[63..67].copy_from_slice(&125_000u32.to_be_bytes());
+        s3[67..71].copy_from_slice(&125_000u32.to_be_bytes());
+        s3[71] = 0x40;
+        s3[72..76].copy_from_slice(&(0x8000_0000u32 | 30_000_000).to_be_bytes());
+        s3[76..80].copy_from_slice(&40_000_000u32.to_be_bytes());
+
+        let g = parse_grib2_grid(&s3, 0);
+        assert_eq!(g.grid_type, "ncep_32769");
+        assert_eq!(g.ni, Some(4));
+        assert_eq!(g.nj, Some(3));
+        assert_eq!(g.lat_first, Some(-15.0));
+        assert_eq!(g.lon_first, Some(-20.0));
+        match g.ext.as_deref() {
+            Some(ExtendedGridInfo::Ncep32769(n)) => {
+                assert_eq!(n.centre_latitude_deg, 38.0);
+                assert_eq!(n.centre_longitude_deg, 260.0);
+                assert_eq!(n.di, Some(125_000));
+                assert_eq!(n.dj, Some(125_000));
+                assert_eq!(n.latitude_of_grid_points, -30_000_000);
+                assert_eq!(n.longitude_of_grid_points, 40_000_000);
+            }
+            other => panic!("expected Ncep32769, got {other:?}"),
+        }
     }
 }

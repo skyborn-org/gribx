@@ -592,6 +592,15 @@ fn populate_resolved_dict<'a, 'py>(
     if let Some(v) = m.indicator_of_parameter {
         d.set_item(intern!(py, "indicatorOfParameter"), v)?;
     }
+    if let Some(ref v) = m.unstructured_grid_type {
+        set_str_item(d, py, intern!(py, "unstructuredGridType"), v, &mut cache)?;
+    }
+    if let Some(ref v) = m.unstructured_grid_subtype {
+        set_str_item(d, py, intern!(py, "unstructuredGridSubtype"), v, &mut cache)?;
+    }
+    if let Some(ref v) = m.grid_name {
+        set_str_item(d, py, intern!(py, "gridName"), v, &mut cache)?;
+    }
     Ok(())
 }
 
@@ -909,6 +918,24 @@ fn diff_submessage_meta_dict<'a, 'py>(
         m.indicator_of_parameter,
         pm.indicator_of_parameter,
     )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "unstructuredGridType"),
+        m.unstructured_grid_type.as_deref(),
+        pm.unstructured_grid_type.as_deref(),
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "unstructuredGridSubtype"),
+        m.unstructured_grid_subtype.as_deref(),
+        pm.unstructured_grid_subtype.as_deref(),
+    )?;
+    sync_opt_val(
+        &d,
+        intern!(py, "gridName"),
+        m.grid_name.as_deref(),
+        pm.grid_name.as_deref(),
+    )?;
 
     sync_opt_val(
         &d,
@@ -1184,6 +1211,12 @@ fn submessage_meta_to_pydict<'a, 'py>(
                 && meta.gen_vert_height_coords == prev_meta.gen_vert_height_coords
                 && meta.pv_present() == prev_meta.pv_present()
                 && meta.local == prev_meta.local
+                && meta.pdt_supported == prev_meta.pdt_supported
+                && meta.calendar_id_present == prev_meta.calendar_id_present
+                && meta.calendar_identification_template_number
+                    == prev_meta.calendar_identification_template_number
+                && meta.type_of_calendar == prev_meta.type_of_calendar
+                && meta.paleontological_offset == prev_meta.paleontological_offset
             {
                 let d = diff_submessage_meta_dict(py, meta, prev_meta, &prev_dict, Some(c))?;
                 c.prev = Some((meta, d.clone()));
@@ -1250,6 +1283,20 @@ fn submessage_meta_to_pydict<'a, 'py>(
     )?;
     d.set_item(intern!(py, "PLPresent"), i64::from(g.pl.is_some()))?;
     d.set_item(intern!(py, "PVPresent"), i64::from(meta.pv_present()))?;
+    d.set_item(intern!(py, "pdtSupported"), meta.pdt_supported)?;
+    d.set_item(
+        intern!(py, "calendarIdPresent"),
+        i64::from(meta.calendar_id_present),
+    )?;
+    if let Some(v) = meta.calendar_identification_template_number {
+        d.set_item(intern!(py, "calendarIdentificationTemplateNumber"), v)?;
+    }
+    if let Some(v) = meta.type_of_calendar {
+        d.set_item(intern!(py, "typeOfCalendar"), v)?;
+    }
+    if let Some(v) = meta.paleontological_offset {
+        d.set_item(intern!(py, "paleontologicalOffset"), v)?;
+    }
     set_str_item(&d, py, intern!(py, "gridType"), &g.grid_type, &mut cache)?;
     set_str_item(
         &d,
@@ -1594,6 +1641,30 @@ fn submessage_meta_to_pydict<'a, 'py>(
                 if let Some(v) = sh.lon_stretching_pole {
                     d.set_item(intern!(py, "longitudeOfStretchingPoleInDegrees"), v)?;
                 }
+            }
+            ExtendedGridInfo::Ncep32769(n) => {
+                d.set_item(
+                    intern!(py, "centreLatitudeInDegrees"),
+                    n.centre_latitude_deg,
+                )?;
+                d.set_item(
+                    intern!(py, "centreLongitudeInDegrees"),
+                    n.centre_longitude_deg,
+                )?;
+                if let Some(v) = n.di {
+                    d.set_item(intern!(py, "Di"), v)?;
+                }
+                if let Some(v) = n.dj {
+                    d.set_item(intern!(py, "Dj"), v)?;
+                }
+                d.set_item(
+                    intern!(py, "latitudeOfGridPoints"),
+                    n.latitude_of_grid_points,
+                )?;
+                d.set_item(
+                    intern!(py, "longitudeOfGridPoints"),
+                    n.longitude_of_grid_points,
+                )?;
             }
             ExtendedGridInfo::EquatorialAzimuthalEquidistant(_)
             | ExtendedGridInfo::VarResLatLon(_)
@@ -2297,6 +2368,20 @@ enum NativeKey {
     NumberOfHorizontalPoints,
     NumberOfVerticalPoints,
     NumberOfTimeSteps,
+    GridName,
+    UnstructuredGridType,
+    UnstructuredGridSubtype,
+    PdtSupported,
+    CalendarIdPresent,
+    CalendarIdentificationTemplateNumber,
+    TypeOfCalendar,
+    PaleontologicalOffset,
+    CentreLatitude,
+    CentreLongitude,
+    NcepDi,
+    NcepDj,
+    LatitudeOfGridPoints,
+    LongitudeOfGridPoints,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2547,6 +2632,24 @@ fn compile_key_spec(item: &str) -> Option<KeySpec> {
         "numberOfHorizontalPoints" => (NativeKey::NumberOfHorizontalPoints, false, false),
         "numberOfVerticalPoints" => (NativeKey::NumberOfVerticalPoints, false, false),
         "numberOfTimeSteps" => (NativeKey::NumberOfTimeSteps, false, false),
+        "gridName" => (NativeKey::GridName, false, false),
+        "unstructuredGridType" => (NativeKey::UnstructuredGridType, false, false),
+        "unstructuredGridSubtype" => (NativeKey::UnstructuredGridSubtype, false, false),
+        "pdtSupported" => (NativeKey::PdtSupported, false, false),
+        "calendarIdPresent" => (NativeKey::CalendarIdPresent, false, false),
+        "calendarIdentificationTemplateNumber" => (
+            NativeKey::CalendarIdentificationTemplateNumber,
+            false,
+            false,
+        ),
+        "typeOfCalendar" => (NativeKey::TypeOfCalendar, false, false),
+        "paleontologicalOffset" => (NativeKey::PaleontologicalOffset, false, false),
+        "centreLatitudeInDegrees" => (NativeKey::CentreLatitude, true, false),
+        "centreLongitudeInDegrees" => (NativeKey::CentreLongitude, true, false),
+        "Di" => (NativeKey::NcepDi, false, false),
+        "Dj" => (NativeKey::NcepDj, false, false),
+        "latitudeOfGridPoints" => (NativeKey::LatitudeOfGridPoints, false, false),
+        "longitudeOfGridPoints" => (NativeKey::LongitudeOfGridPoints, false, false),
         _ => return None,
     };
 
@@ -2753,6 +2856,14 @@ fn apply_cast_f64<'a>(v: f64, cast: KeyCast) -> RawVal<'a> {
 fn apply_cast_opt_f64<'a>(opt: Option<f64>, cast: KeyCast) -> RawVal<'a> {
     match opt {
         Some(v) => apply_cast_f64(v, cast),
+        None => RawVal::undef(),
+    }
+}
+
+#[inline]
+fn apply_cast_opt_str<'a>(opt: Option<&'a str>, cast: KeyCast) -> RawVal<'a> {
+    match opt {
+        Some(s) => apply_cast_str(s, cast),
         None => RawVal::undef(),
     }
 }
@@ -3670,6 +3781,69 @@ fn eval_key<'a>(
             match g.ext.as_deref() {
                 Some(ExtendedGridInfo::Hovmoller(h)) => Some(i64::from(h.nt)),
                 Some(ExtendedGridInfo::TimeSection(ts)) => Some(i64::from(ts.nt)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::GridName => apply_cast_opt_str(m.grid_name.as_deref(), spec.cast),
+        NativeKey::UnstructuredGridType => {
+            apply_cast_opt_str(m.unstructured_grid_type.as_deref(), spec.cast)
+        }
+        NativeKey::UnstructuredGridSubtype => {
+            apply_cast_opt_str(m.unstructured_grid_subtype.as_deref(), spec.cast)
+        }
+        NativeKey::PdtSupported => apply_cast_int(i64::from(meta.pdt_supported), spec.cast),
+        NativeKey::CalendarIdPresent => {
+            apply_cast_int(i64::from(meta.calendar_id_present), spec.cast)
+        }
+        NativeKey::CalendarIdentificationTemplateNumber => apply_cast_opt_int(
+            meta.calendar_identification_template_number.map(i64::from),
+            spec.cast,
+        ),
+        NativeKey::TypeOfCalendar => {
+            apply_cast_opt_int(meta.type_of_calendar.map(i64::from), spec.cast)
+        }
+        NativeKey::PaleontologicalOffset => {
+            apply_cast_opt_int(meta.paleontological_offset.map(i64::from), spec.cast)
+        }
+        NativeKey::CentreLatitude => apply_cast_opt_f64(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::Ncep32769(n)) => Some(n.centre_latitude_deg),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::CentreLongitude => apply_cast_opt_f64(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::Ncep32769(n)) => Some(n.centre_longitude_deg),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::NcepDi => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::Ncep32769(n)) => n.di.map(i64::from),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::NcepDj => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::Ncep32769(n)) => n.dj.map(i64::from),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::LatitudeOfGridPoints => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::Ncep32769(n)) => Some(i64::from(n.latitude_of_grid_points)),
+                _ => None,
+            },
+            spec.cast,
+        ),
+        NativeKey::LongitudeOfGridPoints => apply_cast_opt_int(
+            match g.ext.as_deref() {
+                Some(ExtendedGridInfo::Ncep32769(n)) => Some(i64::from(n.longitude_of_grid_points)),
                 _ => None,
             },
             spec.cast,

@@ -376,6 +376,21 @@ fn compile_grib2_scope(b: &mut Builder, scope_name: &str, dir: &Path) -> Result<
         let rules = b.read_concept_file(&dir.join(fname))?;
         b.add_concept_variants(EDITION_GRIB2, scope_id, kind, &[(MODE_MAIN, rules)]);
     }
+    if dir.join("unstructuredGrid.def").is_file() {
+        for (kind, fname) in [
+            (
+                ConceptKind::UnstructuredGridType,
+                "unstructuredGridType.def",
+            ),
+            (
+                ConceptKind::UnstructuredGridSubtype,
+                "unstructuredGridSubtype.def",
+            ),
+        ] {
+            let rules = b.read_concept_file(&dir.join(fname))?;
+            b.add_concept_variants(EDITION_GRIB2, scope_id, kind, &[(MODE_MAIN, rules)]);
+        }
+    }
     Ok(())
 }
 

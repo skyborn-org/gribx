@@ -74,12 +74,17 @@ fn scan_to_py_batch<'py>(
         let number_py = opt_to_py(py, row.number)?;
         let total_number_py = opt_to_py(py, row.total_number)?;
         let step_num_py = opt_to_py(py, row.step_num)?;
+        let uuid_hgrid_py = opt_to_py(py, row.uuid_of_hgrid.as_deref())?;
+        let grid_used_py = opt_to_py(py, row.number_of_grid_used)?;
+        let grid_ref_py = opt_to_py(py, row.number_of_grid_in_reference)?;
+        let nlev_py = opt_to_py(py, row.nlev)?;
+        let uuid_vgrid_py = opt_to_py(py, row.uuid_of_vgrid.as_deref())?;
         let ji_py = match row.jump_info_json {
             Some(ref s) => PyString::new(py, s).into_any(),
             None => none_obj.clone(),
         };
 
-        let items: [Bound<'py, PyAny>; 33] = [
+        let items: [Bound<'py, PyAny>; 40] = [
             row.msg_index.into_pyobject(py)?.into_any(),
             row.sub_index.into_pyobject(py)?.into_any(),
             row.msg_offset.into_pyobject(py)?.into_any(),
@@ -102,6 +107,7 @@ fn scan_to_py_batch<'py>(
             step_num_py,
             interner.intern(&row.type_of_level),
             row.level.into_pyobject(py)?.into_any(),
+            row.bottom_level.into_pyobject(py)?.into_any(),
             interner.intern(&row.data_type),
             interner.intern(&row.grid_type),
             interner.intern(&row.md5_grid_section),
@@ -112,6 +118,12 @@ fn scan_to_py_batch<'py>(
             nj_py,
             number_py,
             total_number_py,
+            uuid_hgrid_py,
+            grid_used_py,
+            grid_ref_py,
+            i64::from(row.pv_present).into_pyobject(py)?.into_any(),
+            nlev_py,
+            uuid_vgrid_py,
             ji_py,
         ];
         rows.append(PyTuple::new(py, items)?)?;

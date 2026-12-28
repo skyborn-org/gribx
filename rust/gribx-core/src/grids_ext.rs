@@ -2007,6 +2007,17 @@ pub enum Grib1LocalGridInfo {
     Historical { drt: u8, name: &'static str },
 }
 
+/// Metadata for NCEP local Grid Definition Template `3.32769` (rotated Arakawa grid).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ncep32769Info {
+    pub centre_latitude_deg: f64,
+    pub centre_longitude_deg: f64,
+    pub di: Option<u32>,
+    pub dj: Option<u32>,
+    pub latitude_of_grid_points: i32,
+    pub longitude_of_grid_points: u32,
+}
+
 /// Unified container for extended Section 3 / Section 2 metadata attached to `GridInfo`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExtendedGridInfo {
@@ -2021,6 +2032,7 @@ pub enum ExtendedGridInfo {
     LamSubdomain(LamSubdomainInfo),
     BiFourier(BiFourierGridInfo),
     StretchedRotatedSh(StretchedRotatedShInfo),
+    Ncep32769(Ncep32769Info),
     Grib1Local(Grib1LocalGridInfo),
 }
 
@@ -2714,6 +2726,30 @@ pub fn grid_spec_enrichment(grid: &GridInfo) -> Vec<(&'static str, GridSpecField
             if let Some(v) = sh.stretching_factor {
                 out.push(("stretching_factor", GridSpecField::Float(v)));
             }
+        }
+        ExtendedGridInfo::Ncep32769(n) => {
+            out.push((
+                "centreLatitudeInDegrees",
+                GridSpecField::Float(n.centre_latitude_deg),
+            ));
+            out.push((
+                "centreLongitudeInDegrees",
+                GridSpecField::Float(n.centre_longitude_deg),
+            ));
+            if let Some(di) = n.di {
+                out.push(("Di", GridSpecField::Int(i64::from(di))));
+            }
+            if let Some(dj) = n.dj {
+                out.push(("Dj", GridSpecField::Int(i64::from(dj))));
+            }
+            out.push((
+                "latitudeOfGridPoints",
+                GridSpecField::Int(i64::from(n.latitude_of_grid_points)),
+            ));
+            out.push((
+                "longitudeOfGridPoints",
+                GridSpecField::Int(i64::from(n.longitude_of_grid_points)),
+            ));
         }
         ExtendedGridInfo::Grib1Local(loc) => match loc {
             Grib1LocalGridInfo::Ocean192_98 { ni, nj, lat_first } => {
