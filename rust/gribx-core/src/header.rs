@@ -22,8 +22,10 @@ use gribx_registry::{
 use crate::bitstream::{f32_be, signed4, u16_be, u24_be, u32_be, u64_be};
 use crate::error::HeaderError;
 use crate::grid::{
-    grib1_pv_offset_and_len_with_centre, parse_grib1_grid_with_centre, parse_grib2_grid,
-    read_grib1_pv_with_centre, read_grib2_pv, GridInfo,
+    grib1_pv_offset_and_len_with_centre, grib2_sec4_has_pv_tail,
+    grib2_sec4_is_gen_vert_height_coords, is_gen_vert_height_surface, parse_grib1_grid_with_centre,
+    parse_grib2_gen_vert_height_coords_with_surface, parse_grib2_grid, read_grib1_pv_with_centre,
+    read_grib2_pv, read_grib2_pv_with_surface, GenVertHeightCoords, GridInfo,
 };
 use crate::local_sec2::{
     parse_expver_bytes, parse_grib1_local, parse_grib2_section2, scan_grib1_local_header,
@@ -96,6 +98,8 @@ pub struct SubmessageMeta {
     pub number_of_directions: Option<i64>,
     pub number_of_frequencies: Option<i64>,
     pub pv: Option<Arc<[f64]>>,
+    pub has_pv: bool,
+    pub gen_vert_height_coords: Option<GenVertHeightCoords>,
     pub satellite: Option<SatellitePdtInfo>,
     pub local: Option<LocalSectionInfo>,
     pub specialized_pdt: Option<SpecializedPdtInfo>,
@@ -110,6 +114,15 @@ impl SubmessageMeta {
     #[inline]
     pub fn needs_float64(&self) -> bool {
         self.bits_per_value > 24 || self.ieee_precision.is_some_and(|p| p >= 2)
+    }
+
+    /// Return `true` when `PVPresent == 1` per WMO/ecCodes (`section.4.def:135-158`).
+    ///
+    /// GRIB2 `typeOfFirstFixedSurface == 150` (`genVertHeightCoords == 1`) always has
+    /// `PVPresent == 0`, even when `NV == 6` (`nlev`, `numberOfVGridUsed`, `uuidOfVGrid`).
+    #[inline]
+    pub fn pv_present(&self) -> bool {
+        self.has_pv && !is_gen_vert_height_surface(self.resolved.type_of_first_fixed_surface)
     }
 }
 
@@ -2117,13 +2130,10 @@ fn raw_pv_slice<'a>(data: &'a [u8], sub: &SubmessageRef) -> Option<&'a [u8]> {
         Some(&sec2[pv_off..pv_off + 4 * nv])
     } else {
         let sec4 = sub.sections[4]?.slice(data);
-        if sec4.len() < 9 {
+        if !grib2_sec4_has_pv_tail(sec4) {
             return None;
         }
         let nv = u16_be(&sec4[5..7]) as usize;
-        if nv == 0 || sec4.len() < 9 + 4 * nv {
-            return None;
-        }
         Some(&sec4[sec4.len() - 4 * nv..])
     }
 }
@@ -2418,6 +2428,7 @@ fn extract_grib1_meta<'a>(
 
     let top_level = resolved.level;
     let bottom_level = bottom_level.unwrap_or_else(|| level.unwrap_or(0)) as f64;
+    let has_pv = grid.nv > 0 || pv.is_some();
 
     SubmessageMeta {
         resolved,
@@ -2451,7 +2462,9 @@ fn extract_grib1_meta<'a>(
         frequency_number: None,
         number_of_directions: None,
         number_of_frequencies: None,
+        has_pv,
         pv,
+        gen_vert_height_coords: None,
         satellite: None,
         local,
         specialized_pdt: None,
@@ -2604,10 +2617,25 @@ fn extract_grib2_meta<'a>(
     let grid = caches
         .and_then(|c| c.grids.get(&(2, sub.md5_grid_section, nv, None)).cloned())
         .unwrap_or_else(|| parse_grib2_grid(sec3, nv));
-    let pv = if read_pv && grid.nv > 0 {
+    let is_gen_vert = is_gen_vert_height_surface(f.type_of_first_fixed_surface)
+        || (f.type_of_first_fixed_surface.is_none() && grib2_sec4_is_gen_vert_height_coords(sec4));
+    let gen_vert_height_coords = if is_gen_vert {
+        parse_grib2_gen_vert_height_coords_with_surface(sec4, Some(150))
+    } else {
+        None
+    };
+    let has_pv = grib2_sec4_has_pv_tail(sec4);
+    let pv = if read_pv && has_pv {
         caches
             .and_then(|c| raw_pv_slice(data, sub).and_then(|s| c.pvs.get(&(2, s)).cloned()))
-            .or_else(|| Some(Arc::from(read_grib2_pv(sec4))))
+            .or_else(|| {
+                let vec = read_grib2_pv_with_surface(sec4, f.type_of_first_fixed_surface);
+                if vec.is_empty() {
+                    None
+                } else {
+                    Some(Arc::from(vec))
+                }
+            })
     } else {
         None
     };
@@ -2704,7 +2732,9 @@ fn extract_grib2_meta<'a>(
         frequency_number,
         number_of_directions,
         number_of_frequencies,
+        has_pv,
         pv,
+        gen_vert_height_coords,
         satellite,
         local,
         specialized_pdt,
@@ -2919,7 +2949,8 @@ fn is_known_post_key(key: &str, cast: FilterKeyCast) -> bool {
         | "LoR"
         | "numberOfGridUsed"
         | "numberOfGridInReference"
-        | "uuidOfHGrid" => (true, false, false),
+        | "uuidOfHGrid"
+        | "uuidOfVGrid" => (true, false, false),
         "missingValue"
         | "primaryMissingValueSubstitute"
         | "secondaryMissingValueSubstitute"
@@ -2962,7 +2993,9 @@ fn is_known_post_key(key: &str, cast: FilterKeyCast) -> bool {
         | "Y1InGridLengths"
         | "X2InGridLengths"
         | "Y2InGridLengths"
-        | "centralWavelengthInMicrometres" => (true, true, false),
+        | "centralWavelengthInMicrometres"
+        | "nlev"
+        | "numberOfVGridUsed" => (true, true, false),
         "pl" | "pv" => (true, false, true),
         _ => (false, false, false),
     };
@@ -3006,11 +3039,8 @@ pub(crate) fn matches_filter_scalar(val: &EvalVal<'_>, choice: &FilterScalarValu
 #[inline]
 pub(crate) fn matches_uuid_filter_scalar(val: &EvalVal<'_>, choice: &FilterScalarValue) -> bool {
     if let (EvalVal::Str(a), FilterScalarValue::Str(b)) = (val, choice) {
-        if let (Ok(ua), Ok(ub)) = (
-            crate::projections::parse_uuid_hex(a.as_ref()),
-            crate::projections::parse_uuid_hex(b),
-        ) {
-            return ua == ub;
+        if let Some(matched) = crate::projections::uuid_hex_eq(a.as_ref(), b) {
+            return matched;
         }
     }
     matches_filter_scalar(val, choice)
@@ -3027,7 +3057,7 @@ fn matches_clause_on_meta(meta: &SubmessageMeta, clause: &FilterClause) -> bool 
         });
     }
     if let Some(val) = eval_meta_key(meta, &clause.key, clause.cast) {
-        return if clause.key == "uuidOfHGrid" {
+        return if matches!(clause.key.as_str(), "uuidOfHGrid" | "uuidOfVGrid") {
             clause
                 .choices
                 .iter()
@@ -3874,7 +3904,7 @@ fn eval_tier2(
                 cast_opt_int(grib2_missing_mgmt(sec5).map(i64::from), *cast)
             }
             Tier2Key::PvPresent => {
-                let has_pv = sec4.len() >= 7 && u16_be(&sec4[5..7]) > 0;
+                let has_pv = grib2_sec4_has_pv_tail(sec4);
                 cast_int(i64::from(has_pv), *cast)
             }
             Tier2Key::Mtg2Switch
@@ -4185,7 +4215,7 @@ fn eval_meta_key<'a>(
             cast_opt_f64(meta.secondary_missing_value_substitute, cast)
         }
         "PLPresent" => cast_int(i64::from(g.pl.is_some()), cast),
-        "PVPresent" => cast_int(i64::from(g.nv > 0 || meta.pv.is_some()), cast),
+        "PVPresent" => cast_int(i64::from(meta.pv_present()), cast),
         "missingValue" => {
             if cast == FilterKeyCast::Str {
                 return None;
@@ -4393,6 +4423,26 @@ fn eval_meta_key<'a>(
             }
             _ => EvalVal::undef(),
         },
+        "nlev" => {
+            if cast == FilterKeyCast::Str {
+                return None;
+            }
+            cast_opt_f64(meta.gen_vert_height_coords.map(|gv| gv.nlev), cast)
+        }
+        "numberOfVGridUsed" => {
+            if cast == FilterKeyCast::Str {
+                return None;
+            }
+            cast_opt_f64(
+                meta.gen_vert_height_coords
+                    .map(|gv| gv.number_of_vgrid_used),
+                cast,
+            )
+        }
+        "uuidOfVGrid" => match meta.gen_vert_height_coords.as_ref() {
+            Some(gv) => cast_str_owned(gv.uuid_hex(), cast),
+            None => EvalVal::undef(),
+        },
         "stretchingFactor" => cast_opt_f64(
             match g.projection.as_ref() {
                 Some(crate::projections::ProjectionGrid::StretchedRotated(sr))
@@ -4573,7 +4623,7 @@ fn eval_meta_key<'a>(
             if cast != FilterKeyCast::None {
                 return None;
             }
-            if g.nv > 0 || meta.pv.is_some() {
+            if meta.pv_present() {
                 EvalVal::NonScalar
             } else {
                 EvalVal::undef()
@@ -6468,7 +6518,9 @@ mod tests {
                 frequency_number: None,
                 number_of_directions: None,
                 number_of_frequencies: None,
+                has_pv: false,
                 pv: None,
+                gen_vert_height_coords: None,
                 satellite: None,
                 local: None,
                 specialized_pdt: None,
@@ -6630,6 +6682,133 @@ mod tests {
                 Some(&[1.0_f64, 2.0_f64][..]),
                 "drt={drt} centre={centre} pv mismatch"
             );
+        }
+    }
+
+    #[test]
+    fn generalized_vertical_height_metadata_pv_cache_and_filter_contracts() {
+        use crate::encode::{encode_grib2_message, Grib2EncodeSpec, GridSpec, PackingSpec};
+        use crate::grid::GenVertHeightCoords;
+
+        let uuid: [u8; 16] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10,
+        ];
+        let vals = [250.0_f64, 255.0, 260.0, 265.0];
+        let grid = GridSpec::RegularLl {
+            ni: 2,
+            nj: 2,
+            lat_first: 10.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 10.0,
+            di: Some(10.0),
+            dj: Some(10.0),
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+
+        let gv_spec = Grib2EncodeSpec {
+            grid: grid.clone(),
+            type_of_first_fixed_surface: 150,
+            scale_factor_of_first_fixed_surface: Some(0),
+            scaled_value_of_first_fixed_surface: Some(12),
+            gen_vert_height_coords: Some(GenVertHeightCoords {
+                nlev: 90.0,
+                number_of_vgrid_used: 3.0,
+                uuid_of_vgrid: uuid,
+            }),
+            ..Default::default()
+        };
+        let hyb_spec = Grib2EncodeSpec {
+            grid,
+            type_of_first_fixed_surface: 105,
+            scale_factor_of_first_fixed_surface: Some(0),
+            scaled_value_of_first_fixed_surface: Some(1),
+            pv: vec![0.0, 5000.0, 10000.0, 0.0, 0.25, 1.0],
+            ..Default::default()
+        };
+
+        let packing = PackingSpec::Simple {
+            bits_per_value: 16,
+            decimal_scale_factor: 0,
+        };
+        let mut combined = encode_grib2_message(&vals[..], &gv_spec, packing).unwrap();
+        combined.extend_from_slice(&encode_grib2_message(&vals[..], &hyb_spec, packing).unwrap());
+
+        let gf = GribFile::from_bytes(combined);
+        let sub0 = &gf.submessages()[0];
+        assert!(raw_pv_slice(gf.submessage_bytes(0), sub0).is_none());
+        assert!(gf.read_submessage_pv(0).is_none());
+        assert_eq!(
+            gf.read_submessage_pv(1).as_deref(),
+            Some(&[0.0, 5000.0, 10000.0, 0.0, 0.25, 1.0][..])
+        );
+
+        for read_pv in [false, true] {
+            let metas = gf.resolve_all_meta(Registry::global(), false, read_pv);
+            assert_eq!(metas.len(), 2);
+            let m0 = &metas[0];
+            assert_eq!(m0.resolved.type_of_level, "generalVertical");
+            assert_eq!(m0.grid.nv, 6);
+            assert!(!m0.pv_present());
+            assert!(m0.pv.is_none());
+            assert_eq!(
+                eval_meta_key(m0, "PVPresent", FilterKeyCast::None),
+                Some(EvalVal::Int(0))
+            );
+            assert_eq!(
+                eval_meta_key(m0, "pv", FilterKeyCast::None),
+                Some(EvalVal::undef())
+            );
+            assert_eq!(
+                eval_meta_key(m0, "nlev", FilterKeyCast::None),
+                Some(EvalVal::Float(90.0))
+            );
+            assert_eq!(
+                eval_meta_key(m0, "numberOfVGridUsed", FilterKeyCast::None),
+                Some(EvalVal::Float(3.0))
+            );
+            assert_eq!(
+                eval_meta_key(m0, "uuidOfVGrid", FilterKeyCast::None),
+                Some(EvalVal::Str(Cow::Borrowed(
+                    "0102030405060708090a0b0c0d0e0f10"
+                )))
+            );
+
+            let m1 = &metas[1];
+            assert!(m1.pv_present());
+            assert_eq!(
+                eval_meta_key(m1, "PVPresent", FilterKeyCast::None),
+                Some(EvalVal::Int(1))
+            );
+            assert!(m1.gen_vert_height_coords.is_none());
+        }
+
+        // Pushdown PVPresent filter must match Level 150 on PVPresent=0 and hybrid on PVPresent=1
+        let pred0 = FilterPredicate::new(vec![FilterClause::eq_int("PVPresent", 0).unwrap()]);
+        let res0 = gf.resolve_metadata_filtered(Registry::global(), false, true, &pred0);
+        assert_eq!(res0.len(), 1);
+        assert_eq!(res0[0].index, 0);
+
+        let pred1 = FilterPredicate::new(vec![FilterClause::eq_int("PVPresent", 1).unwrap()]);
+        let res1 = gf.resolve_metadata_filtered(Registry::global(), false, true, &pred1);
+        assert_eq!(res1.len(), 1);
+        assert_eq!(res1[0].index, 1);
+
+        // Post-filter uuidOfVGrid accepts both 32-char hex and 36-char hyphenated UUIDs
+        for uuid_q in [
+            "0102030405060708090a0b0c0d0e0f10",
+            "01020304-0506-0708-090a-0b0c0d0e0f10",
+        ] {
+            let pred_u =
+                FilterPredicate::new(vec![FilterClause::eq_str("uuidOfVGrid", uuid_q).unwrap()]);
+            let res_u = gf.resolve_metadata_filtered(Registry::global(), false, false, &pred_u);
+            assert_eq!(res_u.len(), 1);
+            assert_eq!(res_u[0].index, 0);
         }
     }
 

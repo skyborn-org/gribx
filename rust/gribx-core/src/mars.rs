@@ -168,6 +168,8 @@ pub fn is_mars_numeric_key(base_key: &str) -> bool {
             | "numberOfMissing"
             | "numberOfCodedValues"
             | "localDefinitionNumber"
+            | "nlev"
+            | "numberOfVGridUsed"
     )
 }
 

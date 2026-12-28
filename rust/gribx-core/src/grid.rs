@@ -770,19 +770,124 @@ pub fn read_grib1_pv(sec2: &[u8]) -> Vec<f64> {
     read_grib1_pv_with_centre(sec2, None)
 }
 
-/// Extract vertical coordinate array `PV` from GRIB2 Section 4 (`nv` IEEE `f32` values at tail).
-pub fn read_grib2_pv(sec4: &[u8]) -> Vec<f64> {
+/// Generalized vertical height coordinate descriptors (`typeOfFirstFixedSurface == 150`, `NV == 6`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GenVertHeightCoords {
+    pub nlev: f64,
+    pub number_of_vgrid_used: f64,
+    pub uuid_of_vgrid: [u8; 16],
+}
+
+impl GenVertHeightCoords {
+    /// Format `uuid_of_vgrid` as 32 lowercase hexadecimal characters matching `ecCodes` `Bytes.cc`.
+    #[inline]
+    pub fn uuid_hex(&self) -> String {
+        crate::projections::format_uuid_hex(&self.uuid_of_vgrid)
+    }
+}
+
+/// Return `true` when GRIB2 `typeOfFirstFixedSurface` is `150` (`generalVertical` / `generalVerticalLayer`).
+#[inline]
+pub(crate) fn is_gen_vert_height_surface(type_of_first_fixed_surface: Option<i64>) -> bool {
+    type_of_first_fixed_surface == Some(150)
+}
+
+#[inline]
+pub(crate) fn grib2_sec4_first_surface_type(sec4: &[u8]) -> Option<i64> {
     if sec4.len() < 9 {
+        return None;
+    }
+    let nv = u16_be(&sec4[5..7]) as usize;
+    let pdt = u16_be(&sec4[7..9]) as i64;
+    crate::pdt_ext::extract_grib2_pdt_tier1(pdt, &sec4[9..], sec4.len(), nv)
+        .type_of_first_fixed_surface
+}
+
+#[inline]
+pub(crate) fn grib2_sec4_is_gen_vert_height_coords(sec4: &[u8]) -> bool {
+    is_gen_vert_height_surface(grib2_sec4_first_surface_type(sec4))
+}
+
+/// Return `true` when GRIB2 Section 4 carries a valid, non-150 `4 * NV` vertical PV tail.
+pub(crate) fn grib2_sec4_has_pv_tail(sec4: &[u8]) -> bool {
+    if sec4.len() < 9 {
+        return false;
+    }
+    let nv = u16_be(&sec4[5..7]) as usize;
+    if nv == 0 || grib2_sec4_is_gen_vert_height_coords(sec4) {
+        return false;
+    }
+    let min_body = match crate::pdt_ext::compute_grib2_pdt_layout(sec4) {
+        Ok(layout) => layout.min_body_len,
+        Err(_) => 9,
+    };
+    sec4.len() >= min_body.saturating_add(4 * nv)
+}
+
+/// Extract vertical coordinate array `PV` from GRIB2 Section 4 (`nv` IEEE `f32` values at tail),
+/// returning an empty `Vec` when `typeOfFirstFixedSurface == 150` (`genVertHeightCoords == 1`)
+/// or when Section 4 is truncated before `min_body_len + 4 * nv`.
+pub fn read_grib2_pv_with_surface(
+    sec4: &[u8],
+    type_of_first_fixed_surface: Option<i64>,
+) -> Vec<f64> {
+    if is_gen_vert_height_surface(type_of_first_fixed_surface) || sec4.len() < 9 {
         return Vec::new();
     }
     let nv = u16_be(&sec4[5..7]) as usize;
-    if nv == 0 || sec4.len() < 9 + 4 * nv {
+    if nv == 0 {
+        return Vec::new();
+    }
+    let min_body = match crate::pdt_ext::compute_grib2_pdt_layout(sec4) {
+        Ok(layout) => layout.min_body_len,
+        Err(_) => 9,
+    };
+    if sec4.len() < min_body.saturating_add(4 * nv) {
         return Vec::new();
     }
     let tail = &sec4[sec4.len() - 4 * nv..];
     (0..nv)
         .map(|i| f32_be(&tail[4 * i..4 * i + 4]) as f64)
         .collect()
+}
+
+/// Extract vertical coordinate array `PV` from GRIB2 Section 4 (`nv` IEEE `f32` values at tail),
+/// returning an empty `Vec` when `typeOfFirstFixedSurface == 150` (`genVertHeightCoords == 1`).
+pub fn read_grib2_pv(sec4: &[u8]) -> Vec<f64> {
+    if sec4.len() < 9 || u16_be(&sec4[5..7]) == 0 {
+        return Vec::new();
+    }
+    read_grib2_pv_with_surface(sec4, grib2_sec4_first_surface_type(sec4))
+}
+
+/// Parse `nlev`, `numberOfVGridUsed`, and `uuidOfVGrid` from GRIB2 Section 4 when
+/// `typeOfFirstFixedSurface == 150` and `NV >= 6`.
+pub fn parse_grib2_gen_vert_height_coords_with_surface(
+    sec4: &[u8],
+    type_of_first_fixed_surface: Option<i64>,
+) -> Option<GenVertHeightCoords> {
+    if !is_gen_vert_height_surface(type_of_first_fixed_surface) || sec4.len() < 9 {
+        return None;
+    }
+    let nv = u16_be(&sec4[5..7]) as usize;
+    let layout = crate::pdt_ext::compute_grib2_pdt_layout(sec4).ok()?;
+    if nv < 6 || sec4.len() < layout.min_body_len.saturating_add(4 * nv) {
+        return None;
+    }
+    let tail = &sec4[sec4.len() - 4 * nv..];
+    let mut uuid_of_vgrid = [0u8; 16];
+    uuid_of_vgrid.copy_from_slice(&tail[8..24]);
+    Some(GenVertHeightCoords {
+        nlev: f32_be(&tail[0..4]) as f64,
+        number_of_vgrid_used: f32_be(&tail[4..8]) as f64,
+        uuid_of_vgrid,
+    })
+}
+
+/// Parse `nlev`, `numberOfVGridUsed`, and `uuidOfVGrid` from GRIB2 Section 4 when
+/// `typeOfFirstFixedSurface == 150` and `NV >= 6`.
+pub fn parse_grib2_gen_vert_height_coords(sec4: &[u8]) -> Option<GenVertHeightCoords> {
+    parse_grib2_gen_vert_height_coords_with_surface(sec4, grib2_sec4_first_surface_type(sec4))
 }
 
 /// Apply GRIB2 `scaleFactor` and `scaledValue` (`FromScaleFactorScaledValue.cc:121-133`).
@@ -2914,16 +3019,20 @@ pub fn grid_family_and_name(
 /// Map a `typeOfLevel` string to `(coordinate_system, units)`.
 pub fn vertical_coordinate_system_and_units(type_of_level: &str) -> (&'static str, &'static str) {
     match type_of_level {
-        "hybrid" => ("hybrid_sigma_pressure", "1"),
+        "hybrid" | "hybridLayer" => ("hybrid_sigma_pressure", "1"),
+        "hybridHeight" => ("hybrid_height", "1"),
+        "generalVertical" | "generalVerticalLayer" => ("generalized_vertical_height", "1"),
         "isobaricInhPa" => ("isobaric", "hPa"),
-        "isobaricInPa" => ("isobaric", "Pa"),
-        "heightAboveGround" => ("height", "m"),
+        "isobaricInPa" | "isobaricLayer" => ("isobaric", "Pa"),
+        "heightAboveGround" | "heightAboveGroundLayer" => ("height", "m"),
         "surface" => ("surface", "1"),
         "meanSea" => ("mean_sea", "1"),
-        "depthBelowLand" | "depthBelowLandLayer" => ("depth", "m"),
-        "theta" => ("isentropic", "K"),
+        "depthBelowLand" | "depthBelowLandLayer" | "depthBelowSea" | "depthBelowSeaLayer" => {
+            ("depth", "m")
+        }
+        "theta" | "thetaLayer" => ("isentropic", "K"),
         "potentialVorticity" => ("potential_vorticity", "1e-6 K m2 kg-1 s-1"),
-        "sigma" => ("sigma", "1"),
+        "sigma" | "sigmaLayer" => ("sigma", "1"),
         _ => ("other", "1"),
     }
 }
@@ -3088,6 +3197,18 @@ mod tests {
         assert_eq!(
             vertical_coordinate_system_and_units("hybrid"),
             ("hybrid_sigma_pressure", "1")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("hybridHeight"),
+            ("hybrid_height", "1")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("generalVertical"),
+            ("generalized_vertical_height", "1")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("generalVerticalLayer"),
+            ("generalized_vertical_height", "1")
         );
         assert_eq!(
             vertical_coordinate_system_and_units("isobaricInhPa"),
@@ -3536,6 +3657,54 @@ mod tests {
         sec3[22..26].copy_from_slice(&u32::MAX.to_be_bytes());
         let g_m = parse_grib2_grid(&sec3, 0);
         assert_eq!(g_m.number_of_points, 4);
+    }
+
+    #[test]
+    fn generalized_vertical_height_coords_parse_and_pv_exclusion() {
+        let mut s4 = vec![0u8; 58];
+        s4[0..4].copy_from_slice(&58u32.to_be_bytes());
+        s4[4] = 4;
+        s4[5..7].copy_from_slice(&6u16.to_be_bytes()); // NV = 6
+        s4[7..9].copy_from_slice(&0u16.to_be_bytes()); // PDT 4.0
+        s4[22] = 150; // typeOfFirstFixedSurface = 150
+        s4[28] = 255;
+        s4[34..38].copy_from_slice(&90.0_f32.to_be_bytes());
+        s4[38..42].copy_from_slice(&2.0_f32.to_be_bytes());
+        let uuid: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        s4[42..58].copy_from_slice(&uuid);
+
+        assert!(read_grib2_pv(&s4).is_empty());
+        assert!(read_grib2_pv_with_surface(&s4, Some(150)).is_empty());
+        let gv = parse_grib2_gen_vert_height_coords(&s4).expect("parse level 150 coords");
+        assert_eq!(gv.nlev, 90.0);
+        assert_eq!(gv.number_of_vgrid_used, 2.0);
+        assert_eq!(gv.uuid_of_vgrid, uuid);
+        assert_eq!(gv.uuid_hex(), "0102030405060708090a0b0c0d0e0f10");
+
+        // Changing surface to hybrid (105) yields PV floats instead of genVertHeightCoords
+        s4[22] = 105;
+        assert!(parse_grib2_gen_vert_height_coords(&s4).is_none());
+        assert_eq!(read_grib2_pv(&s4).len(), 6);
+
+        // Malformed short Section 4 missing its 24-byte vertical tail must return None
+        let mut short_pdt0 = vec![0u8; 34];
+        short_pdt0[0..4].copy_from_slice(&34u32.to_be_bytes());
+        short_pdt0[4] = 4;
+        short_pdt0[5..7].copy_from_slice(&6u16.to_be_bytes());
+        short_pdt0[7..9].copy_from_slice(&0u16.to_be_bytes());
+        short_pdt0[22] = 150;
+        short_pdt0[28] = 255;
+        assert!(parse_grib2_gen_vert_height_coords(&short_pdt0).is_none());
+
+        let mut short_pdt8 = vec![0u8; 58];
+        short_pdt8[0..4].copy_from_slice(&58u32.to_be_bytes());
+        short_pdt8[4] = 4;
+        short_pdt8[5..7].copy_from_slice(&6u16.to_be_bytes());
+        short_pdt8[7..9].copy_from_slice(&8u16.to_be_bytes());
+        short_pdt8[22] = 150;
+        short_pdt8[28] = 255;
+        short_pdt8[34 + 7] = 1;
+        assert!(parse_grib2_gen_vert_height_coords(&short_pdt8).is_none());
     }
 
     #[test]
