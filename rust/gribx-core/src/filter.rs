@@ -201,6 +201,12 @@ pub struct FilterKeys {
     pub number_of_points: usize,
     pub ni: Option<u32>,
     pub nj: Option<u32>,
+    pub pv_present: i64,
+    pub nlev: Option<i64>,
+    pub number_of_grid_used: Option<i64>,
+    pub number_of_grid_in_reference: Option<i64>,
+    pub uuid_of_hgrid: Option<SymId>,
+    pub uuid_of_vgrid: Option<SymId>,
     pub short_name: SymId,
     pub name: SymId,
     pub units: SymId,
@@ -1176,6 +1182,23 @@ fn build_filter_keys(
         &r.end_step,
     ));
 
+    let (uuid_of_hgrid, number_of_grid_used, number_of_grid_in_reference) =
+        match meta.grid.projection.as_ref() {
+            Some(crate::projections::ProjectionGrid::Unstructured(u)) => (
+                Some(interner.intern(&u.uuid_hex())),
+                Some(i64::from(u.number_of_grid_used)),
+                Some(i64::from(u.number_of_grid_in_reference)),
+            ),
+            _ => (None, None, None),
+        };
+    let nlev = meta
+        .gen_vert_height_coords
+        .and_then(|gv| gv.nlev.is_finite().then_some(gv.nlev.round() as i64));
+    let uuid_of_vgrid = meta
+        .gen_vert_height_coords
+        .as_ref()
+        .map(|gv| interner.intern(&gv.uuid_hex()));
+
     FilterKeys {
         edition: r.edition,
         discipline,
@@ -1210,6 +1233,12 @@ fn build_filter_keys(
         number_of_points: meta.grid.number_of_points,
         ni: meta.grid.ni,
         nj: meta.grid.nj,
+        pv_present: i64::from(meta.pv_present()),
+        nlev,
+        number_of_grid_used,
+        number_of_grid_in_reference,
+        uuid_of_hgrid,
+        uuid_of_vgrid,
         short_name: interner.intern(&r.short_name),
         name: interner.intern(&r.name),
         units: interner.intern(&r.units),
@@ -2598,6 +2627,12 @@ pub enum ResolvedKeyId {
     CfVarName,
     Name,
     Units,
+    PvPresent,
+    Nlev,
+    NumberOfGridUsed,
+    NumberOfGridInReference,
+    UuidOfHGrid,
+    UuidOfVGrid,
     Count,
 }
 
@@ -2636,6 +2671,12 @@ impl ResolvedKeyId {
             "cfVarName" => Some(Self::CfVarName),
             "name" => Some(Self::Name),
             "units" => Some(Self::Units),
+            "PVPresent" => Some(Self::PvPresent),
+            "nlev" => Some(Self::Nlev),
+            "numberOfGridUsed" => Some(Self::NumberOfGridUsed),
+            "numberOfGridInReference" => Some(Self::NumberOfGridInReference),
+            "uuidOfHGrid" => Some(Self::UuidOfHGrid),
+            "uuidOfVGrid" => Some(Self::UuidOfVGrid),
             "count" => Some(Self::Count),
             _ => None,
         }
@@ -2949,7 +2990,11 @@ fn resolve_switch_col_kinds(
             | ResolvedKeyId::TotalNumber
             | ResolvedKeyId::NumberOfForecastsInEnsemble
             | ResolvedKeyId::TopLevel
-            | ResolvedKeyId::BottomLevel => SwitchColKind::Int,
+            | ResolvedKeyId::BottomLevel
+            | ResolvedKeyId::PvPresent
+            | ResolvedKeyId::Nlev
+            | ResolvedKeyId::NumberOfGridUsed
+            | ResolvedKeyId::NumberOfGridInReference => SwitchColKind::Int,
             ResolvedKeyId::Level => SwitchColKind::Float,
             ResolvedKeyId::Step => SwitchColKind::StepSym,
             ResolvedKeyId::Centre => {
@@ -2990,7 +3035,9 @@ fn resolve_switch_col_kinds(
             | ResolvedKeyId::StepType
             | ResolvedKeyId::CfVarName
             | ResolvedKeyId::Name
-            | ResolvedKeyId::Units => SwitchColKind::Sym,
+            | ResolvedKeyId::Units
+            | ResolvedKeyId::UuidOfHGrid
+            | ResolvedKeyId::UuidOfVGrid => SwitchColKind::Sym,
             ResolvedKeyId::Count => return None,
         };
         kinds.push(kind);
@@ -3300,6 +3347,10 @@ fn extract_switch_val(
                 }
                 ResolvedKeyId::TopLevel => keys.top_level?,
                 ResolvedKeyId::BottomLevel => keys.bottom_level?,
+                ResolvedKeyId::PvPresent => keys.pv_present,
+                ResolvedKeyId::Nlev => keys.nlev?,
+                ResolvedKeyId::NumberOfGridUsed => keys.number_of_grid_used?,
+                ResolvedKeyId::NumberOfGridInReference => keys.number_of_grid_in_reference?,
                 _ => return None,
             };
             Some(SwitchVal::Int(v))
@@ -3323,6 +3374,8 @@ fn extract_switch_val(
                 ResolvedKeyId::CfVarName => keys.cf_var_name,
                 ResolvedKeyId::Name => keys.name,
                 ResolvedKeyId::Units => keys.units,
+                ResolvedKeyId::UuidOfHGrid => keys.uuid_of_hgrid?,
+                ResolvedKeyId::UuidOfVGrid => keys.uuid_of_vgrid?,
                 _ => return None,
             };
             Some(SwitchVal::Sym(sym))
@@ -3416,6 +3469,24 @@ fn resolve_eval_val<'a>(
         ResolvedKeyId::CfVarName => EvalVal::Str(interner.resolve(keys.cf_var_name)),
         ResolvedKeyId::Name => EvalVal::Str(interner.resolve(keys.name)),
         ResolvedKeyId::Units => EvalVal::Str(interner.resolve(keys.units)),
+        ResolvedKeyId::PvPresent => EvalVal::Int(keys.pv_present),
+        ResolvedKeyId::Nlev => keys.nlev.map(EvalVal::Int).unwrap_or(EvalVal::Missing),
+        ResolvedKeyId::NumberOfGridUsed => keys
+            .number_of_grid_used
+            .map(EvalVal::Int)
+            .unwrap_or(EvalVal::Missing),
+        ResolvedKeyId::NumberOfGridInReference => keys
+            .number_of_grid_in_reference
+            .map(EvalVal::Int)
+            .unwrap_or(EvalVal::Missing),
+        ResolvedKeyId::UuidOfHGrid => keys
+            .uuid_of_hgrid
+            .map(|id| EvalVal::Str(interner.resolve(id)))
+            .unwrap_or(EvalVal::Missing),
+        ResolvedKeyId::UuidOfVGrid => keys
+            .uuid_of_vgrid
+            .map(|id| EvalVal::Str(interner.resolve(id)))
+            .unwrap_or(EvalVal::Missing),
         ResolvedKeyId::Count => EvalVal::Int((msg_index + 1) as i64),
     }
 }
@@ -3746,9 +3817,9 @@ enum MutationOp {
     SetTypeOfLevel(String),
     SetForecastTime(i64),
     SetEndStep(i64),
-    SetNumber(u8),
-    SetTotalNumber(u8),
-    SetNumberOfForecastsInEnsemble(u8),
+    SetNumber(u32),
+    SetTotalNumber(u32),
+    SetNumberOfForecastsInEnsemble(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -4377,11 +4448,19 @@ impl<'a> EvalExecState<'a> {
                 let num = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
                     msg: format!("invalid number value in set: {lit:?}"),
                 })?;
-                let num_u8 = u8::try_from(num).map_err(|_| FilterError::InvalidConfig {
-                    msg: format!("number value {num} out of u8 range 0..=255"),
-                })?;
+                let num_u32 = if k_mut.edition == 1 {
+                    u8::try_from(num)
+                        .map(u32::from)
+                        .map_err(|_| FilterError::InvalidConfig {
+                            msg: format!("number value {num} out of u8 range 0..=255"),
+                        })?
+                } else {
+                    u32::try_from(num).map_err(|_| FilterError::InvalidConfig {
+                        msg: format!("number value {num} out of u32 range"),
+                    })?
+                };
                 k_mut.number = Some(num);
-                self.mutations.push(MutationOp::SetNumber(num_u8));
+                self.mutations.push(MutationOp::SetNumber(num_u32));
             }
             Some(
                 id @ (ResolvedKeyId::TotalNumber | ResolvedKeyId::NumberOfForecastsInEnsemble),
@@ -4407,22 +4486,30 @@ impl<'a> EvalExecState<'a> {
                 let tot = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
                     msg: format!("invalid {label} value in set: {lit:?}"),
                 })?;
-                let tot_u8 = u8::try_from(tot).map_err(|_| FilterError::InvalidConfig {
-                    msg: format!("{label} value {tot} out of u8 range 0..=255"),
-                })?;
+                let tot_u32 = if k_mut.edition == 1 {
+                    u8::try_from(tot)
+                        .map(u32::from)
+                        .map_err(|_| FilterError::InvalidConfig {
+                            msg: format!("{label} value {tot} out of u8 range 0..=255"),
+                        })?
+                } else {
+                    u32::try_from(tot).map_err(|_| FilterError::InvalidConfig {
+                        msg: format!("{label} value {tot} out of u32 range"),
+                    })?
+                };
                 if is_ens {
                     k_mut.number_of_forecasts_in_ensemble = Some(tot);
                     if k_mut.edition == 2 && !k_mut.is_cluster_pdt {
                         k_mut.total_number = Some(tot);
                     }
                     self.mutations
-                        .push(MutationOp::SetNumberOfForecastsInEnsemble(tot_u8));
+                        .push(MutationOp::SetNumberOfForecastsInEnsemble(tot_u32));
                 } else {
                     k_mut.total_number = Some(tot);
                     if k_mut.edition == 2 && !k_mut.is_cluster_pdt {
                         k_mut.number_of_forecasts_in_ensemble = Some(tot);
                     }
-                    self.mutations.push(MutationOp::SetTotalNumber(tot_u8));
+                    self.mutations.push(MutationOp::SetTotalNumber(tot_u32));
                 }
             }
             Some(ResolvedKeyId::PackingType) => {
@@ -6708,15 +6795,22 @@ fn patch_grib2_ensemble_total_byte(
     msg: &mut [u8],
     s4_span: SectionSpan,
     layout: &crate::pdt_ext::Grib2PdtLayout,
-    tot: u8,
+    tot: u32,
     is_ensemble_forecasts: bool,
 ) -> Result<(), FilterError> {
-    let pos = if is_ensemble_forecasts {
-        layout.ensemble_total_pos.or(layout.total_number_pos)
+    let (pos, width) = if is_ensemble_forecasts {
+        match (layout.ensemble_total_pos, layout.total_number_pos) {
+            (Some(ep), Some(tp)) if ep != tp => (Some(ep), 1usize),
+            (Some(ep), _) => (Some(ep), usize::from(layout.total_number_bytes.max(1))),
+            (None, tp) => (tp, usize::from(layout.total_number_bytes.max(1))),
+        }
     } else {
-        layout.total_number_pos
-    }
-    .ok_or_else(|| FilterError::Unsupported {
+        (
+            layout.total_number_pos,
+            usize::from(layout.total_number_bytes.max(1)),
+        )
+    };
+    let pos = pos.ok_or_else(|| FilterError::Unsupported {
         msg: format!(
             "PDT 4.{} has no {} field",
             layout.pdt,
@@ -6728,7 +6822,7 @@ fn patch_grib2_ensemble_total_byte(
         ),
     })?;
     let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-    if pos >= s4.len() {
+    if pos + width > s4.len() {
         return Err(FilterError::InvalidConfig {
             msg: format!(
                 "truncated Section 4 {} in PDT 4.{}",
@@ -6741,7 +6835,14 @@ fn patch_grib2_ensemble_total_byte(
             ),
         });
     }
-    s4[pos] = tot;
+    if width == 4 {
+        s4[pos..pos + 4].copy_from_slice(&tot.to_be_bytes());
+    } else {
+        let tot_u8 = u8::try_from(tot).map_err(|_| FilterError::InvalidConfig {
+            msg: format!("ensemble total value {tot} out of u8 range 0..=255"),
+        })?;
+        s4[pos] = tot_u8;
+    }
     Ok(())
 }
 
@@ -7012,8 +7113,9 @@ fn apply_grib2_mutations(
                 let pos = layout.number_pos.ok_or_else(|| FilterError::Unsupported {
                     msg: format!("PDT 4.{} has no perturbationNumber field", layout.pdt),
                 })?;
+                let width = usize::from(layout.number_bytes.max(1));
                 let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                if pos >= s4.len() {
+                if pos + width > s4.len() {
                     return Err(FilterError::InvalidConfig {
                         msg: format!(
                             "truncated Section 4 perturbationNumber in PDT 4.{}",
@@ -7021,7 +7123,14 @@ fn apply_grib2_mutations(
                         ),
                     });
                 }
-                s4[pos] = *num;
+                if width == 4 {
+                    s4[pos..pos + 4].copy_from_slice(&num.to_be_bytes());
+                } else {
+                    let num_u8 = u8::try_from(*num).map_err(|_| FilterError::InvalidConfig {
+                        msg: format!("number value {num} out of u8 range 0..=255"),
+                    })?;
+                    s4[pos] = num_u8;
+                }
             }
             MutationOp::SetTotalNumber(tot) => {
                 let layout = get_layout(&mut cached_layout, msg)?;
@@ -7323,10 +7432,16 @@ fn apply_grib1_mutations(
                 }
                 match s1[40] {
                     1 | 2 | 14 | 17 | 18 | 26 | 30 | 32 | 36 if s1.len() >= 50 => {
-                        s1[49] = *num;
+                        s1[49] = u8::try_from(*num).map_err(|_| FilterError::InvalidConfig {
+                            msg: format!("number value {num} out of u8 range 0..=255"),
+                        })?;
                     }
                     12 | 15 | 16 | 23 if s1.len() >= 51 => {
-                        s1[49..51].copy_from_slice(&(*num as u16).to_be_bytes());
+                        let num_u16 =
+                            u16::try_from(*num).map_err(|_| FilterError::InvalidConfig {
+                                msg: format!("number value {num} out of u16 range"),
+                            })?;
+                        s1[49..51].copy_from_slice(&num_u16.to_be_bytes());
                     }
                     ldn => {
                         return Err(FilterError::Unsupported {
@@ -7343,18 +7458,23 @@ fn apply_grib1_mutations(
                         msg: "GRIB1 message has no ECMWF local ensemble totalNumber".to_string(),
                     });
                 }
+                let tot_u16 = u16::try_from(*tot).map_err(|_| FilterError::InvalidConfig {
+                    msg: format!("totalNumber value {tot} out of u16 range"),
+                })?;
                 match s1[40] {
                     1 | 2 | 14 | 18 | 26 | 30 | 32 | 36 if s1.len() >= 51 => {
-                        s1[50] = *tot;
+                        s1[50] = u8::try_from(*tot).map_err(|_| FilterError::InvalidConfig {
+                            msg: format!("totalNumber value {tot} out of u8 range 0..=255"),
+                        })?;
                     }
                     12 | 16 if s1.len() >= 64 => {
-                        s1[62..64].copy_from_slice(&(*tot as u16).to_be_bytes());
+                        s1[62..64].copy_from_slice(&tot_u16.to_be_bytes());
                     }
                     15 if s1.len() >= 57 => {
-                        s1[55..57].copy_from_slice(&(*tot as u16).to_be_bytes());
+                        s1[55..57].copy_from_slice(&tot_u16.to_be_bytes());
                     }
                     23 if s1.len() >= 82 => {
-                        s1[80..82].copy_from_slice(&(*tot as u16).to_be_bytes());
+                        s1[80..82].copy_from_slice(&tot_u16.to_be_bytes());
                     }
                     ldn => {
                         return Err(FilterError::Unsupported {
@@ -10183,5 +10303,93 @@ mod tests {
                 filter_grib_file(&src, Some(&bad_rules), &FilterConfig::default(), reg).is_err()
             );
         }
+    }
+
+    #[test]
+    fn filter_by_grid_uuid_pvpresent_nlev_and_mutate_leps_4byte() {
+        let reg = Registry::global();
+        let dir = TempDir::new("gribx_filter_leps_grid");
+
+        // Build a PDT 4.117 (LEPS 4-byte number/totalNumber) message + GDT 3.101
+        let mut s0 = [0u8; 16];
+        s0[0..4].copy_from_slice(b"GRIB");
+        s0[7] = 2;
+        let mut s1 = vec![0u8; 21];
+        s1[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s1[4] = 1;
+        s1[5..7].copy_from_slice(&98u16.to_be_bytes());
+        s1[9] = 33;
+        s1[12..14].copy_from_slice(&2025u16.to_be_bytes());
+        s1[14] = 1;
+        s1[15] = 2;
+
+        let mut s3 = vec![0u8; 35];
+        s3[0..4].copy_from_slice(&35u32.to_be_bytes());
+        s3[4] = 3;
+        s3[6..10].copy_from_slice(&4u32.to_be_bytes());
+        s3[12..14].copy_from_slice(&101u16.to_be_bytes());
+        s3[15..18].copy_from_slice(&[0x00, 0x00, 0x05]); // numberOfGridUsed = 5
+        s3[18] = 1; // numberOfGridInReference = 1
+        let h_uuid = [0xabu8; 16];
+        s3[19..35].copy_from_slice(&h_uuid);
+
+        let mut s4 = vec![0u8; 9 + 34];
+        let s4_len = s4.len() as u32;
+        s4[0..4].copy_from_slice(&s4_len.to_be_bytes());
+        s4[4] = 4;
+        s4[7..9].copy_from_slice(&117u16.to_be_bytes());
+        s4[11] = 1;
+        s4[15] = 1;
+        s4[21] = 100;
+        s4[26] = 100;
+        s4[34] = 3;
+        s4[35..39].copy_from_slice(&10u32.to_be_bytes());
+        s4[39..43].copy_from_slice(&20u32.to_be_bytes());
+
+        let mut s5 = vec![0u8; 21];
+        s5[0..4].copy_from_slice(&21u32.to_be_bytes());
+        s5[4] = 5;
+        s5[5..9].copy_from_slice(&4u32.to_be_bytes());
+        s5[19] = 0;
+
+        let s6 = vec![0u8, 0, 0, 6, 6, 255];
+        let mut s7 = vec![0u8; 5];
+        s7[0..4].copy_from_slice(&5u32.to_be_bytes());
+        s7[4] = 7;
+
+        let total = 16 + s1.len() + s3.len() + s4.len() + s5.len() + s6.len() + s7.len() + 4;
+        s0[8..16].copy_from_slice(&(total as u64).to_be_bytes());
+        let mut msg = Vec::with_capacity(total);
+        msg.extend_from_slice(&s0);
+        msg.extend_from_slice(&s1);
+        msg.extend_from_slice(&s3);
+        msg.extend_from_slice(&s4);
+        msg.extend_from_slice(&s5);
+        msg.extend_from_slice(&s6);
+        msg.extend_from_slice(&s7);
+        msg.extend_from_slice(b"7777");
+
+        let src = dir.path.join("leps.grib2");
+        let out = dir.path.join("leps_mut.grib2");
+        fs::write(&src, &msg).unwrap();
+
+        let uuid_hex = "abababababababababababababababab";
+        let rules = format!(
+            "if (uuidOfHGrid is \"{uuid_hex}\" && numberOfGridUsed == 5 && numberOfGridInReference == 1 && PVPresent == 0) {{\n\
+               set number = 350;\n\
+               set totalNumber = 750;\n\
+               write \"{}\";\n\
+             }}",
+            out.display()
+        );
+        let rep = filter_grib_file(&src, Some(&rules), &FilterConfig::default(), reg).unwrap();
+        assert_eq!(rep.written_messages, 1);
+
+        let out_bytes = fs::read(&out).unwrap();
+        let gf = GribFile::from_bytes(out_bytes);
+        let metas = gf.resolve_all_meta(reg, false, false);
+        assert_eq!(metas[0].number, Some(350));
+        assert_eq!(metas[0].total_number, Some(750));
+        assert_eq!(metas[0].resolved.grid_name.as_deref(), Some("eORCA1_T"));
     }
 }

@@ -339,6 +339,23 @@ impl Registry {
             .copied()
     }
 
+    pub fn has_scope_concept(&self, edition: u8, scope_name: &str, kind: ConceptKind) -> bool {
+        if let Some(sid) = self.base_scope_id(edition, scope_name) {
+            if self.base.lists.contains_key(&(edition, sid, kind)) {
+                return true;
+            }
+        }
+        if let Some(ref ov) = self.overlay {
+            if ov
+                .lists
+                .contains_key(&(edition, scope_name.to_string(), kind))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn eval_overlay_layer(
         &self,
         edition: u8,
@@ -1360,6 +1377,16 @@ fn load_overlay_scope_dir(
             (
                 ConceptKind::Mtg2SwitchViaTv,
                 "MTG2SwitchViaTablesVersionConcept.def",
+                MODE_MAIN,
+            ),
+            (
+                ConceptKind::UnstructuredGridType,
+                "unstructuredGridType.def",
+                MODE_MAIN,
+            ),
+            (
+                ConceptKind::UnstructuredGridSubtype,
+                "unstructuredGridSubtype.def",
                 MODE_MAIN,
             ),
         ]);

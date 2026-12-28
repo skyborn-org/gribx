@@ -14,7 +14,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let mut defs: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
-    let mut eccodes_version = String::from("2.50.0");
+    let mut eccodes_version = String::from("2.51.0");
     let mut show_stats = false;
 
     let mut i = 1;
@@ -46,7 +46,7 @@ fn main() -> ExitCode {
     }
 
     let Some(defs_dir) = defs else {
-        eprintln!("Usage: eccodes-defc --defs <dir> --out <file.bin.zst> [--eccodes-version 2.50.0] [--stats]");
+        eprintln!("Usage: eccodes-defc --defs <dir> --out <file.bin.zst> [--eccodes-version 2.51.0] [--stats]");
         return ExitCode::from(2);
     };
     let Some(out_path) = out else {

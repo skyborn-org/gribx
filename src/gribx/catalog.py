@@ -20,7 +20,7 @@ from ._query_utils import split_top_level_commas as _split_top_level_commas
 
 sys.dont_write_bytecode = True
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _DEFAULT_GRIB_EXTENSIONS = frozenset({".grib", ".grib2", ".grb", ".grb2"})
 _DEFAULT_ARCHIVE_EXTENSIONS = (
     ".grib.gz",
@@ -79,6 +79,8 @@ _COLUMN_SPECS: dict[str, tuple[str, str]] = {
     "type_of_level": ("m.type_of_level", "levtype"),
     "level": ("m.level", "float"),
     "levelist": ("m.level", "float"),
+    "bottomlevel": ("m.bottom_level", "float"),
+    "bottom_level": ("m.bottom_level", "float"),
     "gridtype": ("m.grid_type", "str"),
     "grid_type": ("m.grid_type", "str"),
     "md5gridsection": ("m.md5_grid_section", "str"),
@@ -104,6 +106,17 @@ _COLUMN_SPECS: dict[str, tuple[str, str]] = {
     "number_of_points": ("m.number_of_points", "int"),
     "ni": ("m.ni", "int"),
     "nj": ("m.nj", "int"),
+    "uuidofhgrid": ("m.uuid_of_hgrid", "str"),
+    "uuid_of_hgrid": ("m.uuid_of_hgrid", "str"),
+    "numberofgridused": ("m.number_of_grid_used", "int"),
+    "number_of_grid_used": ("m.number_of_grid_used", "int"),
+    "numberofgridinreference": ("m.number_of_grid_in_reference", "int"),
+    "number_of_grid_in_reference": ("m.number_of_grid_in_reference", "int"),
+    "pvpresent": ("m.pv_present", "int"),
+    "pv_present": ("m.pv_present", "int"),
+    "nlev": ("m.nlev", "int"),
+    "uuidofvgrid": ("m.uuid_of_vgrid", "str"),
+    "uuid_of_vgrid": ("m.uuid_of_vgrid", "str"),
     "file_path": ("f.file_path", "str"),
     "file": ("f.file_path", "str"),
     "msg_index": ("m.msg_index", "int"),
@@ -141,6 +154,7 @@ _ROW_COLUMNS: tuple[str, ...] = (
     "typeOfLevel",
     "levtype",
     "level",
+    "bottomLevel",
     "dataType",
     "gridType",
     "md5GridSection",
@@ -151,6 +165,12 @@ _ROW_COLUMNS: tuple[str, ...] = (
     "Nj",
     "number",
     "totalNumber",
+    "uuidOfHGrid",
+    "numberOfGridUsed",
+    "numberOfGridInReference",
+    "PVPresent",
+    "nlev",
+    "uuidOfVGrid",
     "jump_info_json",
 )
 
@@ -179,6 +199,7 @@ SELECT
     m.step_num,
     m.type_of_level,
     m.level,
+    m.bottom_level,
     m.data_type,
     m.grid_type,
     m.md5_grid_section,
@@ -189,6 +210,12 @@ SELECT
     m.nj,
     m.number,
     m.total_number,
+    m.uuid_of_hgrid,
+    m.number_of_grid_used,
+    m.number_of_grid_in_reference,
+    m.pv_present,
+    m.nlev,
+    m.uuid_of_vgrid,
     m.jump_info_json
 FROM messages AS m
 JOIN files AS f ON m.file_id = f.file_id
@@ -219,6 +246,7 @@ INSERT INTO messages (
     step_num,
     type_of_level,
     level,
+    bottom_level,
     data_type,
     grid_type,
     md5_grid_section,
@@ -229,10 +257,16 @@ INSERT INTO messages (
     nj,
     number,
     total_number,
+    uuid_of_hgrid,
+    number_of_grid_used,
+    number_of_grid_in_reference,
+    pv_present,
+    nlev,
+    uuid_of_vgrid,
     jump_info_json
 ) VALUES (
-    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 )
 """
 
@@ -1065,6 +1099,7 @@ def _row_tuple_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
         step_num,
         type_of_level,
         level,
+        bottom_level,
         data_type,
         grid_type,
         md5_grid_section,
@@ -1075,6 +1110,12 @@ def _row_tuple_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
         nj,
         number,
         total_number,
+        uuid_of_hgrid,
+        number_of_grid_used,
+        number_of_grid_in_reference,
+        pv_present,
+        nlev,
+        uuid_of_vgrid,
         jump_info_json,
     ) = row
     step_val: Any
@@ -1083,6 +1124,11 @@ def _row_tuple_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
     else:
         step_val = end_step
     level_val: Any = int(level) if float(level).is_integer() else level
+    bottom_level_val: Any = (
+        int(bottom_level)
+        if bottom_level is not None and float(bottom_level).is_integer()
+        else (level_val if bottom_level is None else bottom_level)
+    )
     levtype = _CANON_TO_LEVTYPE.get(type_of_level, type_of_level)
     return {
         "file_path": file_path,
@@ -1109,6 +1155,7 @@ def _row_tuple_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
         "typeOfLevel": type_of_level,
         "levtype": levtype,
         "level": level_val,
+        "bottomLevel": bottom_level_val,
         "dataType": data_type,
         "gridType": grid_type,
         "md5GridSection": md5_grid_section,
@@ -1119,6 +1166,12 @@ def _row_tuple_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
         "Nj": nj,
         "number": number,
         "totalNumber": total_number,
+        "uuidOfHGrid": uuid_of_hgrid,
+        "numberOfGridUsed": number_of_grid_used,
+        "numberOfGridInReference": number_of_grid_in_reference,
+        "PVPresent": pv_present,
+        "nlev": nlev,
+        "uuidOfVGrid": uuid_of_vgrid,
         "jump_info_json": jump_info_json,
     }
 
@@ -1154,12 +1207,14 @@ def _catalog_row_to_field_meta(row: Mapping[str, Any]) -> dict[str, Any]:
         "typeOfLevel": row["typeOfLevel"],
         "levtype": row["levtype"],
         "level": row["level"],
+        "bottomLevel": row["bottomLevel"],
         "dataType": row["dataType"],
         "gridType": row["gridType"],
         "md5GridSection": row["md5GridSection"],
         "packingType": row["packingType"],
         "bitsPerValue": row["bitsPerValue"],
         "numberOfPoints": row["numberOfPoints"],
+        "PVPresent": row["PVPresent"],
         "subIndex": row["subIndex"],
         "msgOffset": row["msgOffset"],
         "msgLen": row["msgLen"],
@@ -1174,6 +1229,16 @@ def _catalog_row_to_field_meta(row: Mapping[str, Any]) -> dict[str, Any]:
         meta["number"] = row["number"]
     if row["totalNumber"] is not None:
         meta["totalNumber"] = row["totalNumber"]
+    if row["uuidOfHGrid"] is not None:
+        meta["uuidOfHGrid"] = row["uuidOfHGrid"]
+    if row["numberOfGridUsed"] is not None:
+        meta["numberOfGridUsed"] = row["numberOfGridUsed"]
+    if row["numberOfGridInReference"] is not None:
+        meta["numberOfGridInReference"] = row["numberOfGridInReference"]
+    if row["nlev"] is not None:
+        meta["nlev"] = row["nlev"]
+    if row["uuidOfVGrid"] is not None:
+        meta["uuidOfVGrid"] = row["uuidOfVGrid"]
     if row["jump_info_json"] is not None:
         meta["jump_info_json"] = row["jump_info_json"]
     return meta
@@ -1252,6 +1317,7 @@ class GribCatalog:
                     step_num REAL,
                     type_of_level TEXT NOT NULL,
                     level REAL NOT NULL,
+                    bottom_level REAL,
                     data_type TEXT NOT NULL,
                     grid_type TEXT NOT NULL,
                     md5_grid_section TEXT NOT NULL,
@@ -1262,6 +1328,12 @@ class GribCatalog:
                     nj INTEGER,
                     number INTEGER,
                     total_number INTEGER,
+                    uuid_of_hgrid TEXT,
+                    number_of_grid_used INTEGER,
+                    number_of_grid_in_reference INTEGER,
+                    pv_present INTEGER NOT NULL DEFAULT 0,
+                    nlev INTEGER,
+                    uuid_of_vgrid TEXT,
                     jump_info_json TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_messages_file_id ON messages(file_id);
@@ -1274,9 +1346,25 @@ class GribCatalog:
                 CREATE INDEX IF NOT EXISTS idx_messages_number ON messages(number);
                 """
             )
+            existing_cols = {
+                str(r[1])
+                for r in self._conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            for col_name, col_def in (
+                ("bottom_level", "REAL"),
+                ("uuid_of_hgrid", "TEXT"),
+                ("number_of_grid_used", "INTEGER"),
+                ("number_of_grid_in_reference", "INTEGER"),
+                ("pv_present", "INTEGER NOT NULL DEFAULT 0"),
+                ("nlev", "INTEGER"),
+                ("uuid_of_vgrid", "TEXT"),
+            ):
+                if col_name not in existing_cols:
+                    self._conn.execute(f"ALTER TABLE messages ADD COLUMN {col_name} {col_def}")
             now_ns = str(time.time_ns())
             self._conn.execute(
-                "INSERT OR IGNORE INTO catalog_meta(key, value) VALUES ('schema_version', ?)",
+                "INSERT INTO catalog_meta(key, value) VALUES ('schema_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (str(_SCHEMA_VERSION),),
             )
             self._conn.execute(

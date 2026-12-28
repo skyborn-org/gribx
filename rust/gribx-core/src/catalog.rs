@@ -52,6 +52,7 @@ pub struct CatalogEntryRow {
     pub step_num: Option<f64>,
     pub type_of_level: String,
     pub level: f64,
+    pub bottom_level: f64,
     pub data_type: String,
     pub grid_type: String,
     pub md5_grid_section: String,
@@ -62,6 +63,12 @@ pub struct CatalogEntryRow {
     pub nj: Option<u32>,
     pub number: Option<i64>,
     pub total_number: Option<i64>,
+    pub uuid_of_hgrid: Option<String>,
+    pub number_of_grid_used: Option<i64>,
+    pub number_of_grid_in_reference: Option<i64>,
+    pub pv_present: bool,
+    pub nlev: Option<i64>,
+    pub uuid_of_vgrid: Option<String>,
     pub jump_info_json: Option<String>,
 }
 
@@ -154,6 +161,24 @@ pub fn scan_catalog_file(
         } else {
             0.0
         };
+        let bottom_level = if meta.bottom_level.is_finite() {
+            meta.bottom_level
+        } else {
+            level
+        };
+        let (uuid_of_hgrid, number_of_grid_used, number_of_grid_in_reference) =
+            match meta.grid.projection.as_ref() {
+                Some(crate::projections::ProjectionGrid::Unstructured(u)) => (
+                    Some(u.uuid_hex()),
+                    Some(i64::from(u.number_of_grid_used)),
+                    Some(i64::from(u.number_of_grid_in_reference)),
+                ),
+                _ => (None, None, None),
+            };
+        let nlev = meta
+            .gen_vert_height_coords
+            .and_then(|gv| gv.nlev.is_finite().then_some(gv.nlev.round() as i64));
+        let uuid_of_vgrid = meta.gen_vert_height_coords.as_ref().map(|gv| gv.uuid_hex());
 
         entries.push(CatalogEntryRow {
             msg_index,
@@ -178,6 +203,7 @@ pub fn scan_catalog_file(
             step_num,
             type_of_level: meta.resolved.type_of_level.clone(),
             level,
+            bottom_level,
             data_type: meta.resolved.data_type.clone(),
             grid_type: meta.grid.grid_type.clone(),
             md5_grid_section: meta.md5_grid_section.clone(),
@@ -188,6 +214,12 @@ pub fn scan_catalog_file(
             nj: meta.grid.nj,
             number: meta.number,
             total_number: meta.total_number,
+            uuid_of_hgrid,
+            number_of_grid_used,
+            number_of_grid_in_reference,
+            pv_present: meta.pv_present(),
+            nlev,
+            uuid_of_vgrid,
             jump_info_json,
         });
     }
@@ -495,6 +527,8 @@ mod tests {
         assert_eq!(sa.entries.len(), 1);
         assert_eq!(sa.entries[0].short_name, "t");
         assert_eq!(sa.entries[0].level, 500.0);
+        assert_eq!(sa.entries[0].bottom_level, 500.0);
+        assert!(!sa.entries[0].pv_present);
         assert_eq!(sa.entries[0].data_date, 20240701);
         assert_eq!(sa.entries[0].step_num, Some(6.0));
         assert!(sa.entries[0].jump_info_json.is_some());

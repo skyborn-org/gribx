@@ -51,6 +51,9 @@ pub struct ResolvedMetadata {
     pub type_of_second_fixed_surface: Option<i64>,
     pub constituent_type: Option<i64>,
     pub aerosol_type: Option<i64>,
+    pub unstructured_grid_type: Option<String>,
+    pub unstructured_grid_subtype: Option<String>,
+    pub grid_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -81,6 +84,7 @@ pub struct Grib1Fields {
     pub mars_stream: Option<i64>,
     pub step_units: i64,
     pub prefer_local_concepts: bool,
+    pub local_element_number: Option<i64>,
     pub extra_ints: Vec<(String, i64)>,
 }
 
@@ -266,6 +270,9 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
     }
     if let Some(ldn) = f.local_definition_number {
         ctx.insert_int("localDefinitionNumber", ldn);
+    }
+    if let Some(len) = f.local_element_number {
+        ctx.insert_int("localElementNumber", len);
     }
     if let Some(mc) = f.mars_class {
         if let Some(abbrev) = reg.mars_class(mc) {
@@ -482,6 +489,9 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
         type_of_second_fixed_surface: None,
         constituent_type: None,
         aerosol_type: None,
+        unstructured_grid_type: None,
+        unstructured_grid_subtype: None,
+        grid_name: None,
     }
 }
 
@@ -542,7 +552,7 @@ fn compute_dataset_for_local(f: &Grib2Fields) -> &'static str {
 }
 
 fn is_pdt_chemical(pdt: i64) -> i64 {
-    i64::from(matches!(pdt, 40..=43 | 210..=212))
+    i64::from(matches!(pdt, 40..=43))
 }
 
 fn is_pdt_chemical_distfn(pdt: i64) -> i64 {
@@ -562,7 +572,19 @@ fn is_pdt_aerosol_optical(pdt: i64) -> i64 {
 }
 
 fn is_pdt_probability(pdt: i64) -> i64 {
-    i64::from(matches!(pdt, 5 | 9 | 112))
+    i64::from(matches!(pdt, 5 | 9 | 112 | 131))
+}
+
+fn is_pdt_referenceperiod_probability(pdt: i64) -> i64 {
+    i64::from(matches!(pdt, 112 | 131))
+}
+
+fn is_pdt_referenceperiod(pdt: i64) -> i64 {
+    i64::from(matches!(pdt, 105..=107 | 112 | 123 | 128..=136))
+}
+
+fn is_pdt_wave_period_range(pdt: i64) -> i64 {
+    i64::from(matches!(pdt, 103 | 104 | 139 | 140 | 144 | 145))
 }
 
 /// Statistical PDTs (`template.4.statistical.def` included).
@@ -590,8 +612,46 @@ pub fn is_statistical_pdt(pdt: i64) -> bool {
             | 110..=112
             | 114
             | 116
+            | 118
+            | 120
+            | 122
+            | 123
+            | 126
+            | 127
+            | 134
+            | 135
+            | 138
+            | 144
+            | 145
+            | 147
+            | 149
+            | 151
+            | 153
+            | 155..=159
+            | 161
+            | 163
+            | 165
+            | 167
+            | 171
+            | 173..=176
+            | 178
+            | 182
+            | 184..=187
+            | 189
+            | 193
+            | 195..=198
+            | 200
+            | 202
+            | 206
             | 209
             | 212
+            | 213
+            | 216
+            | 217
+            | 219
+            | 221
+            | 223
+            | 1001
             | 40034
     )
 }
@@ -779,6 +839,7 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
     }
     if let Some(ct) = f.constituent_type {
         ctx.insert_int("constituentType", ct);
+        ctx.insert_int("atmosphericChemicalConsituentType", ct);
     }
     if let Some(at) = f.aerosol_type {
         ctx.insert_int("aerosolType", at);
@@ -818,7 +879,12 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
     ctx.insert_int("is_aerosol", is_pdt_aerosol(pdt));
     ctx.insert_int("is_aerosol_optical", is_pdt_aerosol_optical(pdt));
     ctx.insert_int("is_probability_fcst", is_pdt_probability(pdt));
-    ctx.insert_int("is_wave_period_range", i64::from(matches!(pdt, 103 | 104)));
+    ctx.insert_int(
+        "is_referenceperiod_probability",
+        is_pdt_referenceperiod_probability(pdt),
+    );
+    ctx.insert_int("is_referenceperiod", is_pdt_referenceperiod(pdt));
+    ctx.insert_int("is_wave_period_range", is_pdt_wave_period_range(pdt));
 
     if f.time_ranges.len() == 1 {
         let tr = &f.time_ranges[0];
@@ -1125,6 +1191,40 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
         .unwrap_or("unknown")
         .to_string();
 
+    let (unstructured_grid_type, unstructured_grid_subtype, grid_name) =
+        if f.grid_definition_template_number == 101
+            && reg.has_scope_concept(2, centre_str, ConceptKind::UnstructuredGridType)
+        {
+            let ug_type = reg
+                .eval_concept_layers(
+                    2,
+                    &["master", centre_str],
+                    ConceptKind::UnstructuredGridType,
+                    MODE_MAIN,
+                    &ctx,
+                )
+                .unwrap_or("unknown")
+                .to_string();
+            let ug_sub = reg
+                .eval_concept_layers(
+                    2,
+                    &["master", centre_str],
+                    ConceptKind::UnstructuredGridSubtype,
+                    MODE_MAIN,
+                    &ctx,
+                )
+                .unwrap_or("unknown")
+                .to_string();
+            let g_name = if ug_type == "undefined" || ug_type == "unknown" {
+                ug_type.clone()
+            } else {
+                format!("{ug_type}_{ug_sub}")
+            };
+            (Some(ug_type), Some(ug_sub), Some(g_name))
+        } else {
+            (None, None, None)
+        };
+
     ResolvedMetadata {
         edition: 2,
         centre: centre_str.to_string(),
@@ -1159,6 +1259,9 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
         type_of_second_fixed_surface: f.type_of_second_fixed_surface,
         constituent_type: f.constituent_type,
         aerosol_type: f.aerosol_type,
+        unstructured_grid_type,
+        unstructured_grid_subtype,
+        grid_name,
     }
 }
 
@@ -1612,5 +1715,54 @@ mod tests {
         let r50 = make_isobaric(50);
         assert_eq!(r50.type_of_level, "isobaricInPa");
         assert_eq!(r50.level, 50.0);
+    }
+
+    #[test]
+    fn unstructured_grid_concepts_and_pdt_accessor_parity() {
+        let reg = Registry::global();
+        assert_eq!(reg.info().eccodes_version, "2.51.0");
+
+        let mut f = Grib2Fields::default();
+        f.centre = 98;
+        f.grid_definition_template_number = 101;
+        f.extra_ints.push(("numberOfGridUsed".into(), 5));
+        f.extra_ints.push(("numberOfGridInReference".into(), 1));
+        let r = resolve_grib2(reg, &f);
+        assert_eq!(r.unstructured_grid_type.as_deref(), Some("eORCA1"));
+        assert_eq!(r.unstructured_grid_subtype.as_deref(), Some("T"));
+        assert_eq!(r.grid_name.as_deref(), Some("eORCA1_T"));
+
+        f.extra_ints.clear();
+        f.extra_ints.push(("numberOfGridUsed".into(), 0));
+        f.extra_ints.push(("numberOfGridInReference".into(), 0));
+        let r_undef = resolve_grib2(reg, &f);
+        assert_eq!(r_undef.grid_name.as_deref(), Some("undefined"));
+
+        f.centre = 78;
+        let r_dwd = resolve_grib2(reg, &f);
+        assert_eq!(r_dwd.grid_name, None);
+
+        assert_eq!(is_pdt_chemical(40), 1);
+        assert_eq!(is_pdt_chemical(43), 1);
+        assert_eq!(is_pdt_chemical(210), 0);
+        assert_eq!(is_pdt_probability(5), 1);
+        assert_eq!(is_pdt_probability(112), 1);
+        assert_eq!(is_pdt_probability(131), 1);
+        assert_eq!(is_pdt_referenceperiod_probability(112), 1);
+        assert_eq!(is_pdt_referenceperiod_probability(131), 1);
+        assert_eq!(is_pdt_referenceperiod_probability(5), 0);
+        assert_eq!(is_pdt_referenceperiod(105), 1);
+        assert_eq!(is_pdt_referenceperiod(112), 1);
+        assert_eq!(is_pdt_referenceperiod(123), 1);
+        assert_eq!(is_pdt_referenceperiod(128), 1);
+        assert_eq!(is_pdt_referenceperiod(136), 1);
+        assert_eq!(is_pdt_referenceperiod(108), 0);
+        assert_eq!(is_pdt_referenceperiod(111), 0);
+        for pdt in [103, 104, 139, 140, 144, 145] {
+            assert_eq!(is_pdt_wave_period_range(pdt), 1, "pdt {pdt}");
+        }
+        assert!(is_statistical_pdt(213));
+        assert!(!is_statistical_pdt(1002));
+        assert!(!is_statistical_pdt(1101));
     }
 }
