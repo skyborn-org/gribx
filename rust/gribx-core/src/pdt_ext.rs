@@ -284,20 +284,25 @@ pub fn encode_scaled_i32(val: f64) -> Result<(i8, i32), EncodeError> {
 /// - `"isobaricLayer"` -> WMO surface `100` (`hPa -> Pa`, multiplied by `100.0`)
 /// - `"sigmaLayer"` -> WMO surface `104`
 /// - `"hybridLayer"` -> WMO surface `105`
+#[inline]
+pub(crate) fn layer_type_of_level_to_grib2_surface(level_type: &str) -> Option<(u8, f64)> {
+    match level_type {
+        "depthBelowLandLayer" => Some((106u8, 1.0_f64)),
+        "depthBelowSeaLayer" => Some((160u8, 1.0_f64)),
+        "isobaricLayer" => Some((100u8, 100.0_f64)),
+        "sigmaLayer" => Some((104u8, 1.0_f64)),
+        "hybridLayer" => Some((105u8, 1.0_f64)),
+        "generalVerticalLayer" => Some((150u8, 1.0_f64)),
+        _ => None,
+    }
+}
+
 pub fn encode_dual_surface_layer(
     level_type: &str,
     top: f64,
     bottom: f64,
 ) -> Option<(u8, Option<i8>, Option<u32>, u8, Option<i8>, Option<u32>)> {
-    let (surface_type, multiplier) = match level_type {
-        "depthBelowLandLayer" => (106u8, 1.0_f64),
-        "depthBelowSeaLayer" => (160u8, 1.0_f64),
-        "isobaricLayer" => (100u8, 100.0_f64),
-        "sigmaLayer" => (104u8, 1.0_f64),
-        "hybridLayer" => (105u8, 1.0_f64),
-        "generalVerticalLayer" => (150u8, 1.0_f64),
-        _ => return None,
-    };
+    let (surface_type, multiplier) = layer_type_of_level_to_grib2_surface(level_type)?;
     let (sf1, sv1) = encode_surface_level(top * multiplier, surface_type, 0).ok()?;
     let (sf2, sv2) = encode_surface_level(bottom * multiplier, surface_type, 0).ok()?;
     Some((surface_type, sf1, sv1, surface_type, sf2, sv2))
@@ -995,6 +1000,7 @@ pub(crate) struct Grib2PdtLayout {
     pub total_number_pos: Option<usize>,
     pub ensemble_total_pos: Option<usize>,
     pub stat_pos: Option<usize>,
+    pub min_body_len: usize,
 }
 
 /// Prefix byte count inside `&sec4[11..]` before the generating-process/forecast-time block.
@@ -1081,6 +1087,9 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
         } else {
             (None, 0)
         };
+        let min_body_len = bands_end
+            + if has_eps { 3 } else { 0 }
+            + if matches!(pdt, 34 | 40034) { 24 } else { 0 };
         return Ok(Grib2PdtLayout {
             pdt,
             ft_pos,
@@ -1090,6 +1099,7 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
             total_number_pos,
             ensemble_total_pos: total_number_pos,
             stat_pos,
+            min_body_len,
         });
     }
 
@@ -1112,6 +1122,7 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
         } else {
             (None, None)
         };
+        let min_body_len = pos + if matches!(pdt, 100 | 102) { 3 } else { 0 };
         return Ok(Grib2PdtLayout {
             pdt,
             ft_pos,
@@ -1121,6 +1132,7 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
             total_number_pos,
             ensemble_total_pos: total_number_pos,
             stat_pos: None,
+            min_body_len,
         });
     }
 
@@ -1136,84 +1148,126 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
     let mut total_number_pos = None;
     let mut ensemble_total_pos = None;
     let mut stat_pos = None;
+    let stat_block_end = |stat_start: usize| -> usize {
+        let nr = sec4
+            .get(stat_start + 7)
+            .copied()
+            .filter(|&n| n > 0)
+            .unwrap_or(1) as usize;
+        stat_start + 12 + nr * 12
+    };
+    let mut min_body_len = pos;
 
     if has_eps_3_after_horiz(pdt) {
         if pos + 3 <= sec4_len {
             number_pos = Some(pos + 1);
             total_number_pos = Some(pos + 2);
             ensemble_total_pos = Some(pos + 2);
-            pos += 3;
         }
+        pos += 3;
         if matches!(pdt, 60 | 61) {
             pos += 7;
         }
-        if is_statistical_pdt(pdt) && pos + 12 <= sec4_len {
-            stat_pos = Some(pos);
-        }
+        min_body_len = if is_statistical_pdt(pdt) {
+            if pos + 12 <= sec4_len {
+                stat_pos = Some(pos);
+            }
+            stat_block_end(pos)
+        } else {
+            pos
+        };
     } else if pdt == 56 {
         if pos + 2 <= sec4_len {
             number_pos = Some(pos);
             total_number_pos = Some(pos + 1);
             ensemble_total_pos = Some(pos + 1);
         }
+        min_body_len = pos + 2;
     } else if matches!(pdt, 2 | 12) {
         if pos + 2 <= sec4_len {
             total_number_pos = Some(pos + 1);
             ensemble_total_pos = Some(pos + 1);
-            pos += 2;
         }
-        if pdt == 12 && pos + 12 <= sec4_len {
-            stat_pos = Some(pos);
-        }
+        pos += 2;
+        min_body_len = if pdt == 12 {
+            if pos + 12 <= sec4_len {
+                stat_pos = Some(pos);
+            }
+            stat_block_end(pos)
+        } else {
+            pos
+        };
     } else if matches!(pdt, 3 | 13) {
         if pos + 34 <= sec4_len {
             ensemble_total_pos = Some(pos + 1);
             number_pos = Some(pos + 2);
             total_number_pos = Some(pos + 5);
-            pos += 34;
-            if pdt == 13 && pos + 12 <= sec4_len {
+        }
+        pos += 34;
+        min_body_len = if pdt == 13 {
+            if pos + 12 <= sec4_len {
                 stat_pos = Some(pos);
             }
-        }
+            stat_block_end(pos)
+        } else {
+            pos
+        };
     } else if matches!(pdt, 4 | 14) {
         if pos + 30 <= sec4_len {
             ensemble_total_pos = Some(pos + 1);
             number_pos = Some(pos + 2);
             total_number_pos = Some(pos + 5);
-            pos += 30;
-            if pdt == 14 && pos + 12 <= sec4_len {
+        }
+        pos += 30;
+        min_body_len = if pdt == 14 {
+            if pos + 12 <= sec4_len {
                 stat_pos = Some(pos);
             }
-        }
+            stat_block_end(pos)
+        } else {
+            pos
+        };
     } else if matches!(pdt, 5 | 9) {
-        if pos + 13 <= sec4_len {
-            pos += 13;
-            if pdt == 9 && pos + 12 <= sec4_len {
+        pos += 13;
+        min_body_len = if pdt == 9 {
+            if pos + 12 <= sec4_len {
                 stat_pos = Some(pos);
             }
-        }
+            stat_block_end(pos)
+        } else {
+            pos
+        };
     } else if matches!(pdt, 6 | 10) {
-        if pos < sec4_len {
-            pos += 1;
-            if pdt == 10 && pos + 12 <= sec4_len {
+        pos += 1;
+        min_body_len = if pdt == 10 {
+            if pos + 12 <= sec4_len {
                 stat_pos = Some(pos);
             }
-        }
+            stat_block_end(pos)
+        } else {
+            pos
+        };
     } else if matches!(pdt, 51 | 91) {
-        if pos < sec4_len {
-            let ncat = sec4[pos] as usize;
-            pos += 1 + ncat * 12;
-            if pdt == 91 && pos + 12 <= sec4_len {
+        let ncat = sec4.get(pos).copied().unwrap_or(0) as usize;
+        pos += 1 + ncat * 12;
+        min_body_len = if pdt == 91 {
+            if pos + 12 <= sec4_len {
                 stat_pos = Some(pos);
             }
-        }
+            stat_block_end(pos)
+        } else {
+            pos
+        };
     } else if matches!(pdt, 86 | 87 | 89 | 90) {
-        if pos + 4 <= sec4_len {
-            pos += 4;
-            if matches!(pdt, 87 | 90) && pos + 12 <= sec4_len {
+        pos += 4;
+        min_body_len = if matches!(pdt, 87 | 90) {
+            if pos + 12 <= sec4_len {
                 stat_pos = Some(pos);
             }
-        }
+            stat_block_end(pos)
+        } else {
+            pos
+        };
     } else if matches!(pdt, 105..=107) {
         if pos + 12 <= sec4_len {
             stat_pos = Some(pos);
@@ -1228,18 +1282,37 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
                 ensemble_total_pos = Some(stat_end + 1);
             }
         }
+        let stat_end = stat_block_end(pos);
+        min_body_len = stat_end
+            + match pdt {
+                106 => 3,
+                107 => 2,
+                _ => 0,
+            };
+    } else if pdt == 112 {
+        min_body_len = stat_block_end(pos) + 13;
     } else if matches!(pdt, 115 | 116 | 208 | 209 | 211) {
         if pos + 9 <= sec4_len {
             pos += 9;
             if matches!(pdt, 208 | 209) {
                 pos += 7;
             }
-            if matches!(pdt, 116 | 209) && pos + 12 <= sec4_len {
+        } else {
+            pos += 9 + if matches!(pdt, 208 | 209) { 7 } else { 0 };
+        }
+        min_body_len = if matches!(pdt, 116 | 209) {
+            if pos + 12 <= sec4_len {
                 stat_pos = Some(pos);
             }
+            stat_block_end(pos)
+        } else {
+            pos
+        };
+    } else if is_statistical_pdt(pdt) {
+        if pos + 12 <= sec4_len {
+            stat_pos = Some(pos);
         }
-    } else if is_statistical_pdt(pdt) && pos + 12 <= sec4_len {
-        stat_pos = Some(pos);
+        min_body_len = stat_block_end(pos);
     }
 
     Ok(Grib2PdtLayout {
@@ -1251,6 +1324,7 @@ pub(crate) fn compute_grib2_pdt_layout(sec4: &[u8]) -> Result<Grib2PdtLayout, St
         total_number_pos,
         ensemble_total_pos,
         stat_pos,
+        min_body_len,
     })
 }
 

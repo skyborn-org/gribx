@@ -849,21 +849,29 @@ fn isobaric_surface_is_pa(s4: &[u8], pos: usize) -> bool {
 }
 
 #[inline]
-fn layer_type_of_level_to_grib2_surface(tol: &str) -> Option<(u8, f64)> {
-    match tol {
-        "depthBelowLandLayer" => Some((106, 1.0)),
-        "depthBelowSeaLayer" => Some((160, 1.0)),
-        "isobaricLayer" => Some((100, 100.0)),
-        "sigmaLayer" => Some((104, 1.0)),
-        "hybridLayer" => Some((105, 1.0)),
-        "generalVerticalLayer" => Some((150, 1.0)),
-        _ => None,
-    }
-}
-
-#[inline]
 fn surface_supports_nv(surface_type: u8) -> bool {
     matches!(surface_type, 104 | 105 | 118 | 150 | 160)
+}
+
+fn strip_sec4_vertical_tail(
+    s4: &mut Vec<u8>,
+    old_nv: usize,
+    min_body_len: usize,
+    pdt: u16,
+) -> Result<(), EncodeError> {
+    if old_nv == 0 {
+        return Ok(());
+    }
+    let tail_bytes = old_nv.saturating_mul(4);
+    if s4.len() < min_body_len.saturating_add(tail_bytes) {
+        return Err(EncodeError::InvalidTemplate {
+            msg: format!(
+                "template Section 4.{pdt} truncated before NV={old_nv} vertical coordinates"
+            ),
+        });
+    }
+    s4.truncate(s4.len() - tail_bytes);
+    Ok(())
 }
 
 fn patch_sec4_vertical_tail(
@@ -871,6 +879,7 @@ fn patch_sec4_vertical_tail(
     orig_t1: u8,
     new_t1: u8,
     old_nv: usize,
+    min_body_len: usize,
     pdt: u16,
     overrides: &TemplateOverrides,
 ) -> Result<(), EncodeError> {
@@ -887,17 +896,7 @@ fn patch_sec4_vertical_tail(
         } else {
             None
         };
-        if old_nv > 0 {
-            let tail_bytes = old_nv * 4;
-            if s4.len() < 9 + tail_bytes {
-                return Err(EncodeError::InvalidTemplate {
-                    msg: format!(
-                        "template Section 4.{pdt} truncated before NV={old_nv} vertical coordinates"
-                    ),
-                });
-            }
-            s4.truncate(s4.len() - tail_bytes);
-        }
+        strip_sec4_vertical_tail(s4, old_nv, min_body_len, pdt)?;
         let nlev = overrides
             .nlev
             .or_else(|| existing.map(|e| e.nlev))
@@ -927,15 +926,7 @@ fn patch_sec4_vertical_tail(
     }
 
     if old_nv > 0 && orig_t1 != new_t1 && (orig_t1 == 150 || !surface_supports_nv(new_t1)) {
-        let tail_bytes = old_nv * 4;
-        if s4.len() < 9 + tail_bytes {
-            return Err(EncodeError::InvalidTemplate {
-                msg: format!(
-                    "template Section 4.{pdt} truncated before NV={old_nv} vertical coordinates"
-                ),
-            });
-        }
-        s4.truncate(s4.len() - tail_bytes);
+        strip_sec4_vertical_tail(s4, old_nv, min_body_len, pdt)?;
         s4[5..7].copy_from_slice(&0u16.to_be_bytes());
         let new_len = (s4.len() as u32).to_be_bytes();
         s4[0..4].copy_from_slice(&new_len);
@@ -1360,16 +1351,17 @@ fn patch_section4(
         let second_was_pa = orig_t2 == 100 && isobaric_surface_is_pa(s4, surf_pos + 6);
 
         if let Some(tol) = overrides.type_of_level.as_deref() {
-            let (surf_type, mult, is_layer) =
-                if let Some((s, m)) = type_of_level_to_grib2_surface(tol) {
-                    (s, m, false)
-                } else if let Some((s, m)) = layer_type_of_level_to_grib2_surface(tol) {
-                    (s, m, true)
-                } else {
-                    return Err(EncodeError::InvalidParameter {
-                        msg: format!("unsupported GRIB2 typeOfLevel '{tol}'"),
-                    });
-                };
+            let (surf_type, mult, is_layer) = if let Some((s, m)) =
+                type_of_level_to_grib2_surface(tol)
+            {
+                (s, m, false)
+            } else if let Some((s, m)) = crate::pdt_ext::layer_type_of_level_to_grib2_surface(tol) {
+                (s, m, true)
+            } else {
+                return Err(EncodeError::InvalidParameter {
+                    msg: format!("unsupported GRIB2 typeOfLevel '{tol}'"),
+                });
+            };
             s4[surf_pos] = surf_type;
             if let Some(lvl) = overrides.level {
                 let (sf, sv) = encode_surface_level(lvl * mult, surf_type, production_status)?;
@@ -1470,7 +1462,15 @@ fn patch_section4(
         }
 
         let new_t1 = s4[surf_pos];
-        patch_sec4_vertical_tail(s4, orig_t1, new_t1, old_nv, pdt, overrides)?;
+        patch_sec4_vertical_tail(
+            s4,
+            orig_t1,
+            new_t1,
+            old_nv,
+            layout.min_body_len,
+            pdt,
+            overrides,
+        )?;
     }
 
     // Run ensemble promotion (0->1 / 8->11) BEFORE statistical block patching/promotion (0<->8 / 1<->11)
@@ -3063,7 +3063,7 @@ mod tests {
         assert!(sfg_meta.gen_vert_height_coords.is_none());
 
         // 4. Patch hybrid (NV=6) -> surface clears NV=0 and strips trailing 24 bytes
-        let mut hyb_spec = sfc_spec;
+        let mut hyb_spec = sfc_spec.clone();
         hyb_spec.type_of_first_fixed_surface = 105;
         hyb_spec.scale_factor_of_first_fixed_surface = Some(0);
         hyb_spec.scaled_value_of_first_fixed_surface = Some(2);
@@ -3087,5 +3087,54 @@ mod tests {
         assert_eq!(sfh_meta.resolved.type_of_level, "surface");
         assert!(!sfh_meta.pv_present());
         assert!(sfh_meta.pv.is_none());
+
+        // 5. Reject malformed short Section 4 missing its NV=6 trailing 24 bytes
+        let mut short_pdt0 = sfc_tpl.clone();
+        let p0_subs = scan_bytes(&short_pdt0);
+        let p0_s4_off = p0_subs[0].sections[4].unwrap().offset;
+        short_pdt0[p0_s4_off + 5..p0_s4_off + 7].copy_from_slice(&6u16.to_be_bytes());
+        short_pdt0[p0_s4_off + 22] = 150;
+        assert!(matches!(
+            encode_from_template_with_options(
+                &short_pdt0,
+                &vals[..],
+                &to_surface,
+                TemplatePacking::default(),
+                0,
+            ),
+            Err(EncodeError::InvalidTemplate { .. })
+        ));
+        assert!(matches!(
+            encode_from_template_with_options(
+                &short_pdt0,
+                &vals[..],
+                &to_gv,
+                TemplatePacking::default(),
+                0,
+            ),
+            Err(EncodeError::InvalidTemplate { .. })
+        ));
+
+        let mut pdt8_spec = sfc_spec;
+        pdt8_spec.statistical = Some(crate::encode::sections::StatisticalSpec {
+            type_of_statistical_processing: 1,
+            end_step: 6,
+            type_of_time_increment: 2,
+        });
+        let mut short_pdt8 = encode_grib2_message(&vals[..], &pdt8_spec, packing).unwrap();
+        let p8_subs = scan_bytes(&short_pdt8);
+        let p8_s4_off = p8_subs[0].sections[4].unwrap().offset;
+        short_pdt8[p8_s4_off + 5..p8_s4_off + 7].copy_from_slice(&6u16.to_be_bytes());
+        short_pdt8[p8_s4_off + 22] = 150;
+        assert!(matches!(
+            encode_from_template_with_options(
+                &short_pdt8,
+                &vals[..],
+                &to_surface,
+                TemplatePacking::default(),
+                0,
+            ),
+            Err(EncodeError::InvalidTemplate { .. })
+        ));
     }
 }

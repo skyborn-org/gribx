@@ -352,6 +352,18 @@ def test_encode_and_template_patching_level_150_and_surface_nv_cleanup() -> None
     assert m_gv2["numberOfVGridUsed"] == 1.0
     assert m_gv2["uuidOfVGrid"] == uuid_hex
 
+    # Malformed short Section 4 (NV=6 declared, trailing 24B omitted) must not misparse PDT bytes
+    # and must raise InvalidTemplate when patching surface/generalVertical.
+    sfc_raw = _make_regular_ll_base(type_of_level="surface")
+    malformed_pdt0 = _patch_surface_and_tail(sfc_raw, 150, 255, 6, b"")
+    m_bad = gribx.GribIndex.from_bytes(malformed_pdt0, read_pv=True).meta_one(0)
+    assert m_bad["PVPresent"] == 0
+    assert "pv" not in m_bad
+    assert "nlev" not in m_bad
+    assert "uuidOfVGrid" not in m_bad
+    with pytest.raises(ValueError, match="truncated"):
+        gribx.encode_grib2(vals, template=malformed_pdt0, typeOfLevel="surface", level=0)
+
 
 def test_eccodes_differential_parity_general_vertical() -> None:
     eccodes = pytest.importorskip("eccodes")

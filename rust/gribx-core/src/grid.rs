@@ -808,8 +808,25 @@ pub(crate) fn grib2_sec4_is_gen_vert_height_coords(sec4: &[u8]) -> bool {
     is_gen_vert_height_surface(grib2_sec4_first_surface_type(sec4))
 }
 
+/// Return `true` when GRIB2 Section 4 carries a valid, non-150 `4 * NV` vertical PV tail.
+pub(crate) fn grib2_sec4_has_pv_tail(sec4: &[u8]) -> bool {
+    if sec4.len() < 9 {
+        return false;
+    }
+    let nv = u16_be(&sec4[5..7]) as usize;
+    if nv == 0 || grib2_sec4_is_gen_vert_height_coords(sec4) {
+        return false;
+    }
+    let min_body = match crate::pdt_ext::compute_grib2_pdt_layout(sec4) {
+        Ok(layout) => layout.min_body_len,
+        Err(_) => 9,
+    };
+    sec4.len() >= min_body.saturating_add(4 * nv)
+}
+
 /// Extract vertical coordinate array `PV` from GRIB2 Section 4 (`nv` IEEE `f32` values at tail),
-/// returning an empty `Vec` when `typeOfFirstFixedSurface == 150` (`genVertHeightCoords == 1`).
+/// returning an empty `Vec` when `typeOfFirstFixedSurface == 150` (`genVertHeightCoords == 1`)
+/// or when Section 4 is truncated before `min_body_len + 4 * nv`.
 pub fn read_grib2_pv_with_surface(
     sec4: &[u8],
     type_of_first_fixed_surface: Option<i64>,
@@ -818,7 +835,14 @@ pub fn read_grib2_pv_with_surface(
         return Vec::new();
     }
     let nv = u16_be(&sec4[5..7]) as usize;
-    if nv == 0 || sec4.len() < 9 + 4 * nv {
+    if nv == 0 {
+        return Vec::new();
+    }
+    let min_body = match crate::pdt_ext::compute_grib2_pdt_layout(sec4) {
+        Ok(layout) => layout.min_body_len,
+        Err(_) => 9,
+    };
+    if sec4.len() < min_body.saturating_add(4 * nv) {
         return Vec::new();
     }
     let tail = &sec4[sec4.len() - 4 * nv..];
@@ -846,7 +870,8 @@ pub fn parse_grib2_gen_vert_height_coords_with_surface(
         return None;
     }
     let nv = u16_be(&sec4[5..7]) as usize;
-    if nv < 6 || sec4.len() < 9 + 4 * nv {
+    let layout = crate::pdt_ext::compute_grib2_pdt_layout(sec4).ok()?;
+    if nv < 6 || sec4.len() < layout.min_body_len.saturating_add(4 * nv) {
         return None;
     }
     let tail = &sec4[sec4.len() - 4 * nv..];
@@ -3638,5 +3663,25 @@ mod tests {
         s4[22] = 105;
         assert!(parse_grib2_gen_vert_height_coords(&s4).is_none());
         assert_eq!(read_grib2_pv(&s4).len(), 6);
+
+        // Malformed short Section 4 missing its 24-byte vertical tail must return None
+        let mut short_pdt0 = vec![0u8; 34];
+        short_pdt0[0..4].copy_from_slice(&34u32.to_be_bytes());
+        short_pdt0[4] = 4;
+        short_pdt0[5..7].copy_from_slice(&6u16.to_be_bytes());
+        short_pdt0[7..9].copy_from_slice(&0u16.to_be_bytes());
+        short_pdt0[22] = 150;
+        short_pdt0[28] = 255;
+        assert!(parse_grib2_gen_vert_height_coords(&short_pdt0).is_none());
+
+        let mut short_pdt8 = vec![0u8; 58];
+        short_pdt8[0..4].copy_from_slice(&58u32.to_be_bytes());
+        short_pdt8[4] = 4;
+        short_pdt8[5..7].copy_from_slice(&6u16.to_be_bytes());
+        short_pdt8[7..9].copy_from_slice(&8u16.to_be_bytes());
+        short_pdt8[22] = 150;
+        short_pdt8[28] = 255;
+        short_pdt8[34 + 7] = 1;
+        assert!(parse_grib2_gen_vert_height_coords(&short_pdt8).is_none());
     }
 }

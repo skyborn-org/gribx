@@ -22,8 +22,8 @@ use gribx_registry::{
 use crate::bitstream::{f32_be, signed4, u16_be, u24_be, u32_be, u64_be};
 use crate::error::HeaderError;
 use crate::grid::{
-    grib1_pv_offset_and_len_with_centre, grib2_sec4_is_gen_vert_height_coords,
-    is_gen_vert_height_surface, parse_grib1_grid_with_centre,
+    grib1_pv_offset_and_len_with_centre, grib2_sec4_has_pv_tail,
+    grib2_sec4_is_gen_vert_height_coords, is_gen_vert_height_surface, parse_grib1_grid_with_centre,
     parse_grib2_gen_vert_height_coords_with_surface, parse_grib2_grid, read_grib1_pv_with_centre,
     read_grib2_pv, read_grib2_pv_with_surface, GenVertHeightCoords, GridInfo,
 };
@@ -98,6 +98,7 @@ pub struct SubmessageMeta {
     pub number_of_directions: Option<i64>,
     pub number_of_frequencies: Option<i64>,
     pub pv: Option<Arc<[f64]>>,
+    pub has_pv: bool,
     pub gen_vert_height_coords: Option<GenVertHeightCoords>,
     pub satellite: Option<SatellitePdtInfo>,
     pub local: Option<LocalSectionInfo>,
@@ -121,10 +122,7 @@ impl SubmessageMeta {
     /// `PVPresent == 0`, even when `NV == 6` (`nlev`, `numberOfVGridUsed`, `uuidOfVGrid`).
     #[inline]
     pub fn pv_present(&self) -> bool {
-        if is_gen_vert_height_surface(self.resolved.type_of_first_fixed_surface) {
-            return false;
-        }
-        self.grid.nv > 0 || self.pv.is_some()
+        self.has_pv && !is_gen_vert_height_surface(self.resolved.type_of_first_fixed_surface)
     }
 }
 
@@ -2132,13 +2130,10 @@ fn raw_pv_slice<'a>(data: &'a [u8], sub: &SubmessageRef) -> Option<&'a [u8]> {
         Some(&sec2[pv_off..pv_off + 4 * nv])
     } else {
         let sec4 = sub.sections[4]?.slice(data);
-        if sec4.len() < 9 || grib2_sec4_is_gen_vert_height_coords(sec4) {
+        if !grib2_sec4_has_pv_tail(sec4) {
             return None;
         }
         let nv = u16_be(&sec4[5..7]) as usize;
-        if nv == 0 || sec4.len() < 9 + 4 * nv {
-            return None;
-        }
         Some(&sec4[sec4.len() - 4 * nv..])
     }
 }
@@ -2433,6 +2428,7 @@ fn extract_grib1_meta<'a>(
 
     let top_level = resolved.level;
     let bottom_level = bottom_level.unwrap_or_else(|| level.unwrap_or(0)) as f64;
+    let has_pv = grid.nv > 0 || pv.is_some();
 
     SubmessageMeta {
         resolved,
@@ -2466,6 +2462,7 @@ fn extract_grib1_meta<'a>(
         frequency_number: None,
         number_of_directions: None,
         number_of_frequencies: None,
+        has_pv,
         pv,
         gen_vert_height_coords: None,
         satellite: None,
@@ -2620,13 +2617,15 @@ fn extract_grib2_meta<'a>(
     let grid = caches
         .and_then(|c| c.grids.get(&(2, sub.md5_grid_section, nv, None)).cloned())
         .unwrap_or_else(|| parse_grib2_grid(sec3, nv));
-    let is_gen_vert = is_gen_vert_height_surface(f.type_of_first_fixed_surface);
+    let is_gen_vert = is_gen_vert_height_surface(f.type_of_first_fixed_surface)
+        || (f.type_of_first_fixed_surface.is_none() && grib2_sec4_is_gen_vert_height_coords(sec4));
     let gen_vert_height_coords = if is_gen_vert {
-        parse_grib2_gen_vert_height_coords_with_surface(sec4, f.type_of_first_fixed_surface)
+        parse_grib2_gen_vert_height_coords_with_surface(sec4, Some(150))
     } else {
         None
     };
-    let pv = if read_pv && grid.nv > 0 && !is_gen_vert {
+    let has_pv = grib2_sec4_has_pv_tail(sec4);
+    let pv = if read_pv && has_pv {
         caches
             .and_then(|c| raw_pv_slice(data, sub).and_then(|s| c.pvs.get(&(2, s)).cloned()))
             .or_else(|| {
@@ -2733,6 +2732,7 @@ fn extract_grib2_meta<'a>(
         frequency_number,
         number_of_directions,
         number_of_frequencies,
+        has_pv,
         pv,
         gen_vert_height_coords,
         satellite,
@@ -3904,9 +3904,7 @@ fn eval_tier2(
                 cast_opt_int(grib2_missing_mgmt(sec5).map(i64::from), *cast)
             }
             Tier2Key::PvPresent => {
-                let has_pv = sec4.len() >= 7
-                    && u16_be(&sec4[5..7]) > 0
-                    && !grib2_sec4_is_gen_vert_height_coords(sec4);
+                let has_pv = grib2_sec4_has_pv_tail(sec4);
                 cast_int(i64::from(has_pv), *cast)
             }
             Tier2Key::Mtg2Switch
@@ -6520,6 +6518,7 @@ mod tests {
                 frequency_number: None,
                 number_of_directions: None,
                 number_of_frequencies: None,
+                has_pv: false,
                 pv: None,
                 gen_vert_height_coords: None,
                 satellite: None,
