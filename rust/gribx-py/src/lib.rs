@@ -4750,7 +4750,7 @@ fn map_orig_idx(orig_indices: Option<&[usize]>, index: usize) -> usize {
 #[derive(Default)]
 struct UnstructuredCoordsStore {
     by_hash: HashMap<String, (Arc<[f64]>, Arc<[f64]>)>,
-    by_uuid: HashMap<String, (Arc<[f64]>, Arc<[f64]>)>,
+    by_uuid: HashMap<(String, Option<u8>), (Arc<[f64]>, Arc<[f64]>)>,
     default: Option<(Arc<[f64]>, Arc<[f64]>)>,
 }
 
@@ -4762,6 +4762,8 @@ struct GribIndex {
     orig_indices: Option<Arc<[usize]>>,
     jump_plans: Arc<Vec<OnceLock<Arc<JumpPlan>>>>,
     unstructured_coords: Arc<std::sync::RwLock<UnstructuredCoordsStore>>,
+    prefer_local: bool,
+    overlay_reg: Option<Registry>,
 }
 
 static MMAP_FILE_PTRS: OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
@@ -4795,6 +4797,23 @@ impl Drop for GribIndex {
     }
 }
 
+fn normalize_uuid_hex(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(bytes) = parse_uuid_hex(trimmed) {
+        let mut s = String::with_capacity(32);
+        for b in &bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        return s;
+    }
+    trimmed
+        .chars()
+        .filter(|&c| c != '-')
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
 fn unstructured_uuid_opt(grid: &GridInfo) -> Option<String> {
     if let Some(ProjectionGrid::Unstructured(u)) = grid.projection.as_ref() {
         if u.uuid != [0u8; 16] {
@@ -4803,6 +4822,80 @@ fn unstructured_uuid_opt(grid: &GridInfo) -> Option<String> {
     }
     None
 }
+
+fn unstructured_ref_opt(grid: &GridInfo) -> Option<u8> {
+    if let Some(ProjectionGrid::Unstructured(u)) = grid.projection.as_ref() {
+        if u.number_of_grid_in_reference != 0 {
+            return Some(u.number_of_grid_in_reference);
+        }
+    }
+    None
+}
+
+struct UnstructuredCoordCandidate {
+    file_idx: usize,
+    grid: GridInfo,
+    units: String,
+    uuid: Option<String>,
+    grid_ref: Option<u8>,
+}
+
+fn matches_target_unstructured(
+    grid: &GridInfo,
+    n_points: usize,
+    target_uuid: Option<&str>,
+    target_ref: Option<u8>,
+) -> bool {
+    if grid.number_of_points != n_points {
+        return false;
+    }
+    if let (Some(t_u), Some(m_u)) = (target_uuid, unstructured_uuid_opt(grid)) {
+        if t_u != m_u {
+            return false;
+        }
+    }
+    if let (Some(t_r), Some(m_r)) = (target_ref, unstructured_ref_opt(grid)) {
+        if t_r != m_r {
+            return false;
+        }
+    }
+    true
+}
+
+fn first_compatible_coord_pair<'a>(
+    lats: &'a [UnstructuredCoordCandidate],
+    lons: &'a [UnstructuredCoordCandidate],
+) -> Option<(
+    &'a UnstructuredCoordCandidate,
+    &'a UnstructuredCoordCandidate,
+)> {
+    for lat in lats {
+        for lon in lons {
+            if let (Some(lu), Some(ru)) = (lat.uuid.as_deref(), lon.uuid.as_deref()) {
+                if lu != ru {
+                    continue;
+                }
+            }
+            if let (Some(lr), Some(rr)) = (lat.grid_ref, lon.grid_ref) {
+                if lr != rr {
+                    continue;
+                }
+            }
+            return Some((lat, lon));
+        }
+    }
+    None
+}
+
+const UNSTRUCTURED_SHORT_NAME_PAIRS: [(&str, &str); 7] = [
+    ("clat", "clon"),
+    ("tlat", "tlon"),
+    ("ulat", "ulon"),
+    ("vlat", "vlon"),
+    ("wlat", "wlon"),
+    ("flat", "flon"),
+    ("elat", "elon"),
+];
 
 fn units_to_deg_scale(units: &str) -> f64 {
     let trimmed = units.trim().to_ascii_lowercase();
@@ -4874,86 +4967,149 @@ impl GribIndex {
             return Ok(None);
         }
         let target_uuid = unstructured_uuid_opt(&target_meta.grid);
+        let target_ref = unstructured_ref_opt(&target_meta.grid);
 
-        for (lat_name, lon_name) in [("clat", "clon"), ("tlat", "tlon")] {
-            let mut lat_match: Option<(usize, GridInfo, String)> = None;
-            let mut lon_match: Option<(usize, GridInfo, String)> = None;
+        let mut wmo_lats: Vec<UnstructuredCoordCandidate> = Vec::new();
+        let mut wmo_lons: Vec<UnstructuredCoordCandidate> = Vec::new();
+        let mut sn_lats: [Vec<UnstructuredCoordCandidate>; 7] = Default::default();
+        let mut sn_lons: [Vec<UnstructuredCoordCandidate>; 7] = Default::default();
 
-            for (idx, m) in self.metas.iter().enumerate() {
-                if m.grid.number_of_points != n_points {
-                    continue;
+        let record_candidate =
+            |file_idx: usize,
+             meta: &SubmessageMeta,
+             wmo_lats: &mut Vec<UnstructuredCoordCandidate>,
+             wmo_lons: &mut Vec<UnstructuredCoordCandidate>,
+             sn_lats: &mut [Vec<UnstructuredCoordCandidate>; 7],
+             sn_lons: &mut [Vec<UnstructuredCoordCandidate>; 7]| {
+                if !matches_target_unstructured(
+                    &meta.grid,
+                    n_points,
+                    target_uuid.as_deref(),
+                    target_ref,
+                ) {
+                    return;
                 }
-                if let (Some(t_u), Some(m_u)) =
-                    (target_uuid.as_deref(), unstructured_uuid_opt(&m.grid))
+                let cand_uuid = unstructured_uuid_opt(&meta.grid);
+                let cand_ref = unstructured_ref_opt(&meta.grid);
+                if meta.resolved.discipline == Some(0)
+                    && meta.resolved.parameter_category == Some(191)
                 {
-                    if t_u != m_u {
-                        continue;
+                    if meta.resolved.parameter_number == Some(1) {
+                        wmo_lats.push(UnstructuredCoordCandidate {
+                            file_idx,
+                            grid: meta.grid.clone(),
+                            units: meta.resolved.units.clone(),
+                            uuid: cand_uuid.clone(),
+                            grid_ref: cand_ref,
+                        });
+                    } else if meta.resolved.parameter_number == Some(2) {
+                        wmo_lons.push(UnstructuredCoordCandidate {
+                            file_idx,
+                            grid: meta.grid.clone(),
+                            units: meta.resolved.units.clone(),
+                            uuid: cand_uuid.clone(),
+                            grid_ref: cand_ref,
+                        });
                     }
                 }
-                let sn = m.resolved.short_name.as_str();
-                if sn == lat_name && lat_match.is_none() {
-                    lat_match = Some((
-                        self.resolve_file_idx(idx),
-                        m.grid.clone(),
-                        m.resolved.units.clone(),
-                    ));
-                } else if sn == lon_name && lon_match.is_none() {
-                    lon_match = Some((
-                        self.resolve_file_idx(idx),
-                        m.grid.clone(),
-                        m.resolved.units.clone(),
-                    ));
+                let sn = meta.resolved.short_name.trim().to_ascii_lowercase();
+                for (pair_idx, &(lat_name, lon_name)) in
+                    UNSTRUCTURED_SHORT_NAME_PAIRS.iter().enumerate()
+                {
+                    if sn == lat_name {
+                        sn_lats[pair_idx].push(UnstructuredCoordCandidate {
+                            file_idx,
+                            grid: meta.grid.clone(),
+                            units: meta.resolved.units.clone(),
+                            uuid: cand_uuid.clone(),
+                            grid_ref: cand_ref,
+                        });
+                    } else if sn == lon_name {
+                        sn_lons[pair_idx].push(UnstructuredCoordCandidate {
+                            file_idx,
+                            grid: meta.grid.clone(),
+                            units: meta.resolved.units.clone(),
+                            uuid: cand_uuid.clone(),
+                            grid_ref: cand_ref,
+                        });
+                    }
                 }
-                if lat_match.is_some() && lon_match.is_some() {
+            };
+
+        for (idx, m) in self.metas.iter().enumerate() {
+            record_candidate(
+                self.resolve_file_idx(idx),
+                m,
+                &mut wmo_lats,
+                &mut wmo_lons,
+                &mut sn_lats,
+                &mut sn_lons,
+            );
+            if first_compatible_coord_pair(&wmo_lats, &wmo_lons).is_some() {
+                break;
+            }
+        }
+
+        let mut matched_wmo = first_compatible_coord_pair(&wmo_lats, &wmo_lons).is_some();
+        if !matched_wmo && self.orig_indices.is_some() {
+            wmo_lats.clear();
+            wmo_lons.clear();
+            for v in &mut sn_lats {
+                v.clear();
+            }
+            for v in &mut sn_lons {
+                v.clear();
+            }
+            let reg = self
+                .overlay_reg
+                .as_ref()
+                .unwrap_or_else(|| Registry::global());
+            let subs = self.file.submessages();
+            for (fi, sub) in subs.iter().enumerate() {
+                let meta = extract_submessage_meta(
+                    self.file.submessage_bytes(fi),
+                    sub,
+                    reg,
+                    self.prefer_local,
+                    false,
+                );
+                record_candidate(
+                    fi,
+                    &meta,
+                    &mut wmo_lats,
+                    &mut wmo_lons,
+                    &mut sn_lats,
+                    &mut sn_lons,
+                );
+                if first_compatible_coord_pair(&wmo_lats, &wmo_lons).is_some() {
+                    matched_wmo = true;
                     break;
                 }
             }
+        }
 
-            if (lat_match.is_none() || lon_match.is_none()) && self.orig_indices.is_some() {
-                let subs = self.file.submessages();
-                for (fi, sub) in subs.iter().enumerate() {
-                    let meta = extract_submessage_meta(
-                        self.file.submessage_bytes(fi),
-                        sub,
-                        Registry::global(),
-                        false,
-                        false,
-                    );
-                    if meta.grid.number_of_points != n_points {
-                        continue;
-                    }
-                    if let (Some(t_u), Some(m_u)) =
-                        (target_uuid.as_deref(), unstructured_uuid_opt(&meta.grid))
-                    {
-                        if t_u != m_u {
-                            continue;
-                        }
-                    }
-                    let sn = meta.resolved.short_name.as_str();
-                    if sn == lat_name && lat_match.is_none() {
-                        lat_match = Some((fi, meta.grid, meta.resolved.units));
-                    } else if sn == lon_name && lon_match.is_none() {
-                        lon_match = Some((fi, meta.grid, meta.resolved.units));
-                    }
-                    if lat_match.is_some() && lon_match.is_some() {
-                        break;
-                    }
-                }
-            }
+        let selected = if matched_wmo {
+            first_compatible_coord_pair(&wmo_lats, &wmo_lons)
+        } else {
+            (0..UNSTRUCTURED_SHORT_NAME_PAIRS.len())
+                .find_map(|i| first_compatible_coord_pair(&sn_lats[i], &sn_lons[i]))
+        };
 
-            if let (Some((lat_fi, lat_grid, lat_units)), Some((lon_fi, lon_grid, lon_units))) =
-                (lat_match, lon_match)
-            {
-                let file = Arc::clone(&self.file);
-                let pair = detach_serial(py, move || {
-                    decode_coord_pair_f64(
-                        &file, lat_fi, &lat_grid, &lat_units, lon_fi, &lon_grid, &lon_units,
-                        n_points,
-                    )
-                })
-                .map_err(|e| decode_err_to_py(py, e))?;
-                return Ok(Some(pair));
-            }
+        if let Some((lat_c, lon_c)) = selected {
+            let lat_fi = lat_c.file_idx;
+            let lat_grid = lat_c.grid.clone();
+            let lat_units = lat_c.units.clone();
+            let lon_fi = lon_c.file_idx;
+            let lon_grid = lon_c.grid.clone();
+            let lon_units = lon_c.units.clone();
+            let file = Arc::clone(&self.file);
+            let pair = detach_serial(py, move || {
+                decode_coord_pair_f64(
+                    &file, lat_fi, &lat_grid, &lat_units, lon_fi, &lon_grid, &lon_units, n_points,
+                )
+            })
+            .map_err(|e| decode_err_to_py(py, e))?;
+            return Ok(Some(pair));
         }
         Ok(None)
     }
@@ -4987,11 +5143,18 @@ impl GribIndex {
         }
 
         let uuid_opt = unstructured_uuid_opt(base_grid);
+        let ref_opt = unstructured_ref_opt(base_grid);
         if let Ok(guard) = self.unstructured_coords.read() {
             let hit = guard
                 .by_hash
                 .get(&meta.md5_grid_section)
-                .or_else(|| uuid_opt.as_deref().and_then(|u| guard.by_uuid.get(u)))
+                .or_else(|| {
+                    uuid_opt.as_deref().and_then(|u| {
+                        ref_opt
+                            .and_then(|r| guard.by_uuid.get(&(u.to_string(), Some(r))))
+                            .or_else(|| guard.by_uuid.get(&(u.to_string(), None)))
+                    })
+                })
                 .or(guard.default.as_ref());
             if let Some((lats, lons)) = hit {
                 return base_grid
@@ -5410,6 +5573,7 @@ impl GribIndex {
     ) -> PyResult<Self> {
         let path_owned = path.to_string();
         let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
+        let reg_for_index = overlay_reg.clone();
         let parsed_filter = parse_filter_by_keys_dict(filter_by_keys.as_ref())?;
         let (file, metas, orig_indices) =
             detach_scoped(py, move || -> Result<_, gribx_core::HeaderError> {
@@ -5435,6 +5599,8 @@ impl GribIndex {
             unstructured_coords: Arc::new(std::sync::RwLock::new(
                 UnstructuredCoordsStore::default(),
             )),
+            prefer_local,
+            overlay_reg: reg_for_index,
         })
     }
 
@@ -5449,6 +5615,7 @@ impl GribIndex {
         skip_corrupted: bool,
     ) -> PyResult<Vec<Self>> {
         let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
+        let reg_for_index = overlay_reg.clone();
         let opened = detach_scoped(py, move || {
             let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
             open_and_resolve_files_parallel(&paths, reg, prefer_local, read_pv, skip_corrupted)
@@ -5467,6 +5634,8 @@ impl GribIndex {
                     unstructured_coords: Arc::new(std::sync::RwLock::new(
                         UnstructuredCoordsStore::default(),
                     )),
+                    prefer_local,
+                    overlay_reg: reg_for_index.clone(),
                 }
             })
             .collect();
@@ -5513,6 +5682,7 @@ impl GribIndex {
         };
 
         let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
+        let reg_for_index = overlay_reg.clone();
         let parsed_filter = parse_filter_by_keys_dict(filter_by_keys.as_ref())?;
         let (file, metas, orig_indices) = detach_scoped(py, move || {
             let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
@@ -5537,6 +5707,8 @@ impl GribIndex {
             unstructured_coords: Arc::new(std::sync::RwLock::new(
                 UnstructuredCoordsStore::default(),
             )),
+            prefer_local,
+            overlay_reg: reg_for_index,
         })
     }
 
@@ -5557,6 +5729,7 @@ impl GribIndex {
             shared_chunks.push(py_any_to_shared_bytes(py, &item)?);
         }
         let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
+        let reg_for_index = overlay_reg.clone();
         let parsed_filter = parse_filter_by_keys_dict(filter_by_keys.as_ref())?;
         let (file, metas, orig_indices) = detach_scoped(py, move || {
             let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
@@ -5574,6 +5747,17 @@ impl GribIndex {
             unstructured_coords: Arc::new(std::sync::RwLock::new(
                 UnstructuredCoordsStore::default(),
             )),
+            prefer_local,
+            overlay_reg: reg_for_index,
+        })
+    }
+
+    fn has_unstructured_grids(&self) -> bool {
+        self.metas.iter().any(|m| {
+            matches!(
+                m.grid.grid_type.as_str(),
+                "unstructured_grid" | "triangular_grid"
+            )
         })
     }
 
@@ -6435,13 +6619,14 @@ impl GribIndex {
         Ok(self.metas[index].msg_offset)
     }
 
-    #[pyo3(signature = (clat, clon, uuid=None, grid_hash=None))]
+    #[pyo3(signature = (clat, clon, uuid=None, grid_hash=None, number_of_grid_in_reference=None))]
     fn set_unstructured_coords(
         &self,
         clat: &Bound<'_, PyAny>,
         clon: &Bound<'_, PyAny>,
         uuid: Option<&str>,
         grid_hash: Option<&str>,
+        number_of_grid_in_reference: Option<u8>,
     ) -> PyResult<()> {
         let lats: Arc<[f64]> = Arc::from(extract_f64_values(clat)?);
         let lons: Arc<[f64]> = Arc::from(extract_f64_values(clon)?);
@@ -6456,20 +6641,34 @@ impl GribIndex {
             .unstructured_coords
             .write()
             .map_err(|_| PyValueError::new_err("unstructured_coords lock poisoned"))?;
-        if let Some(gh) = grid_hash {
-            guard
-                .by_hash
-                .insert(gh.trim().to_ascii_lowercase(), (lats, lons));
-        } else if let Some(u) = uuid {
-            let norm: String = u
-                .trim()
-                .chars()
-                .filter(|&c| c != '-')
-                .collect::<String>()
-                .to_ascii_lowercase();
-            guard.by_uuid.insert(norm, (lats, lons));
+        let pair = (lats, lons);
+        if grid_hash.is_none() && uuid.is_none() {
+            guard.default = Some(pair);
         } else {
-            guard.default = Some((lats, lons));
+            let ref_key = number_of_grid_in_reference.filter(|&r| r != 0);
+            if let Some(gh) = grid_hash {
+                let gh_norm = gh.trim().to_ascii_lowercase();
+                if !gh_norm.is_empty() {
+                    guard
+                        .by_hash
+                        .insert(gh_norm, (Arc::clone(&pair.0), Arc::clone(&pair.1)));
+                }
+            }
+            if let Some(u) = uuid {
+                let norm = normalize_uuid_hex(u);
+                if !norm.is_empty() && norm.bytes().any(|b| b != b'0') {
+                    if grid_hash.is_none() {
+                        for m in self.metas.iter() {
+                            if unstructured_uuid_opt(&m.grid).as_deref() == Some(norm.as_str())
+                                && (ref_key.is_none() || unstructured_ref_opt(&m.grid) == ref_key)
+                            {
+                                guard.by_hash.remove(&m.md5_grid_section);
+                            }
+                        }
+                    }
+                    guard.by_uuid.insert((norm, ref_key), pair);
+                }
+            }
         }
         Ok(())
     }

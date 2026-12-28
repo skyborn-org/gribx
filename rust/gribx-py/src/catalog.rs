@@ -183,6 +183,7 @@ fn open_catalog_sources(
         return Ok(Vec::new());
     }
     let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
+    let reg_for_index = overlay_reg.clone();
     let sources = detach_scoped(py, move || {
         let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
         open_catalog_sources_parallel(&file_requests, reg, prefer_local, read_pv, skip_corrupted)
@@ -199,6 +200,8 @@ fn open_catalog_sources(
                 orig_indices: Some(Arc::from(src.orig_indices)),
                 jump_plans,
                 unstructured_coords: Default::default(),
+                prefer_local,
+                overlay_reg: reg_for_index.clone(),
             };
             (idx, src.mapped_indices)
         })
