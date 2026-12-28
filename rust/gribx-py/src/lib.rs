@@ -1075,6 +1075,39 @@ fn laea_res_flags(g: &gribx_core::GridInfo) -> Option<u8> {
 }
 
 #[inline]
+fn set_spectra_axis_items<'py>(
+    d: &Bound<'py, PyDict>,
+    py: Python<'py>,
+    sf_key: &Bound<'py, PyString>,
+    sv_key: &Bound<'py, PyString>,
+    phys_key: &Bound<'py, PyString>,
+    sf: i8,
+    scaled: &[u32],
+    phys: &[f64],
+) -> PyResult<()> {
+    d.set_item(sf_key, sf)?;
+    d.set_item(sv_key, PyList::new(py, scaled.iter().copied())?)?;
+    d.set_item(phys_key, PyList::new(py, phys.iter().copied())?)
+}
+
+fn set_spectra_seq_items<'py>(
+    d: &Bound<'py, PyDict>,
+    py: Python<'py>,
+    type_key: &Bound<'py, PyString>,
+    count_key: &Bound<'py, PyString>,
+    sf_key: &Bound<'py, PyString>,
+    sv_key: &Bound<'py, PyString>,
+    pairs_key: &Bound<'py, PyString>,
+    seq_type: u8,
+    params: &[(i8, i32)],
+) -> PyResult<()> {
+    d.set_item(type_key, seq_type)?;
+    d.set_item(count_key, params.len())?;
+    d.set_item(sf_key, PyList::new(py, params.iter().map(|(sf, _)| *sf))?)?;
+    d.set_item(sv_key, PyList::new(py, params.iter().map(|(_, sv)| *sv))?)?;
+    d.set_item(pairs_key, PyList::new(py, params.iter().copied())?)
+}
+
 fn as_reforecast_info(sp: &SpecializedPdtInfo) -> Option<&gribx_core::pdt_ext::ReforecastPdtInfo> {
     match sp {
         SpecializedPdtInfo::Reforecast(rf) => Some(rf),
@@ -1832,63 +1865,53 @@ fn submessage_meta_to_pydict<'a, 'py>(
                 d.set_item(intern!(py, "frequencyNumber"), ws.frequency_number)?;
                 d.set_item(intern!(py, "numberOfFrequencies"), ws.number_of_frequencies)?;
                 if let Some(sf) = ws.scale_factor_of_directions {
-                    d.set_item(intern!(py, "scaleFactorOfWaveDirections"), sf)?;
-                    d.set_item(
+                    set_spectra_axis_items(
+                        &d,
+                        py,
+                        intern!(py, "scaleFactorOfWaveDirections"),
                         intern!(py, "scaledValuesOfWaveDirections"),
-                        PyList::new(py, ws.scaled_directions.iter().copied())?,
-                    )?;
-                    d.set_item(
                         intern!(py, "waveDirections"),
-                        PyList::new(py, ws.directions.iter().copied())?,
+                        sf,
+                        &ws.scaled_directions,
+                        &ws.directions,
                     )?;
                 }
                 if let Some(sf) = ws.scale_factor_of_frequencies {
-                    d.set_item(intern!(py, "scaleFactorOfWaveFrequencies"), sf)?;
-                    d.set_item(
+                    set_spectra_axis_items(
+                        &d,
+                        py,
+                        intern!(py, "scaleFactorOfWaveFrequencies"),
                         intern!(py, "scaledValuesOfWaveFrequencies"),
-                        PyList::new(py, ws.scaled_frequencies.iter().copied())?,
-                    )?;
-                    d.set_item(
                         intern!(py, "waveFrequencies"),
-                        PyList::new(py, ws.frequencies.iter().copied())?,
+                        sf,
+                        &ws.scaled_frequencies,
+                        &ws.frequencies,
                     )?;
                 }
                 if let Some(td) = ws.type_of_direction_sequence {
-                    d.set_item(intern!(py, "typeOfWaveDirectionSequence"), td)?;
-                    d.set_item(
+                    set_spectra_seq_items(
+                        &d,
+                        py,
+                        intern!(py, "typeOfWaveDirectionSequence"),
                         intern!(py, "numberOfWaveDirectionSequenceParameters"),
-                        ws.direction_sequence_params.len(),
-                    )?;
-                    d.set_item(
                         intern!(py, "scaleFactorOfWaveDirectionSequenceParameter"),
-                        PyList::new(py, ws.direction_sequence_params.iter().map(|(sf, _)| *sf))?,
-                    )?;
-                    d.set_item(
                         intern!(py, "scaledValueOfWaveDirectionSequenceParameter"),
-                        PyList::new(py, ws.direction_sequence_params.iter().map(|(_, sv)| *sv))?,
-                    )?;
-                    d.set_item(
                         intern!(py, "directionSequenceParameters"),
-                        PyList::new(py, ws.direction_sequence_params.iter().copied())?,
+                        td,
+                        &ws.direction_sequence_params,
                     )?;
                 }
                 if let Some(tf) = ws.type_of_frequency_sequence {
-                    d.set_item(intern!(py, "typeOfWaveFrequencySequence"), tf)?;
-                    d.set_item(
+                    set_spectra_seq_items(
+                        &d,
+                        py,
+                        intern!(py, "typeOfWaveFrequencySequence"),
                         intern!(py, "numberOfWaveFrequencySequenceParameters"),
-                        ws.frequency_sequence_params.len(),
-                    )?;
-                    d.set_item(
                         intern!(py, "scaleFactorOfWaveFrequencySequenceParameter"),
-                        PyList::new(py, ws.frequency_sequence_params.iter().map(|(sf, _)| *sf))?,
-                    )?;
-                    d.set_item(
                         intern!(py, "scaledValueOfWaveFrequencySequenceParameter"),
-                        PyList::new(py, ws.frequency_sequence_params.iter().map(|(_, sv)| *sv))?,
-                    )?;
-                    d.set_item(
                         intern!(py, "frequencySequenceParameters"),
-                        PyList::new(py, ws.frequency_sequence_params.iter().copied())?,
+                        tf,
+                        &ws.frequency_sequence_params,
                     )?;
                 }
             }
@@ -2577,6 +2600,7 @@ enum RawVal<'a> {
     Int(i64),
     Float(f64),
     Str(Cow<'a, str>),
+    U8List(&'a [u8]),
     U32List(&'a Arc<[u32]>),
     F64List(&'a Arc<[f64]>),
 }
@@ -3210,11 +3234,13 @@ fn eval_key<'a>(
             Some(SpecializedPdtInfo::Tile(t)) => {
                 apply_cast_opt_int(Some(i64::from(t.attribute_of_tile)), spec.cast)
             }
-            Some(SpecializedPdtInfo::GeneralisedTile(gt)) => match gt.attributes_of_tile.as_slice()
-            {
-                [single] => apply_cast_opt_int(Some(i64::from(*single)), spec.cast),
-                _ => RawVal::undef(),
-            },
+            Some(SpecializedPdtInfo::GeneralisedTile(gt)) => {
+                match gt.attributes_of_tile.as_slice() {
+                    [single] => apply_cast_opt_int(Some(i64::from(*single)), spec.cast),
+                    [] => RawVal::undef(),
+                    attrs => RawVal::U8List(attrs),
+                }
+            }
             _ => RawVal::undef(),
         },
         NativeKey::ConstituentType => apply_cast_opt_int(
@@ -3617,6 +3643,9 @@ fn matches_filter(val: &RawVal<'_>, choice: &FilterScalarValue) -> bool {
         RawVal::Int(a) => match_scalar_parts(Some(*a), None, None, choice),
         RawVal::Float(a) => match_scalar_parts(None, Some(*a), None, choice),
         RawVal::Str(a) => match_scalar_parts(None, None, Some(a.as_ref()), choice),
+        RawVal::U8List(attrs) => attrs
+            .iter()
+            .any(|&a| match_scalar_parts(Some(i64::from(a)), None, None, choice)),
         RawVal::U32List(_) | RawVal::F64List(_) => false,
     }
 }
@@ -3644,6 +3673,7 @@ enum GroupAtom {
     Int(i64),
     FloatBits(u64),
     Str(usize),
+    U8List(usize),
     U32List(usize),
     F64List(usize),
 }
@@ -3676,6 +3706,7 @@ impl PartialEq for GroupAtom {
                 eq_int_float(*i, f64::from_bits(*b))
             }
             (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::U8List(a), Self::U8List(b)) => a == b,
             (Self::U32List(a), Self::U32List(b)) => a == b,
             (Self::F64List(a), Self::F64List(b)) => a == b,
             _ => false,
@@ -3712,6 +3743,10 @@ impl Hash for GroupAtom {
             }
             Self::F64List(id) => {
                 4u8.hash(state);
+                id.hash(state);
+            }
+            Self::U8List(id) => {
+                5u8.hash(state);
                 id.hash(state);
             }
         }
@@ -3751,6 +3786,8 @@ impl Hash for F64SliceKey {
 struct FieldIndexPools<'a> {
     str_pool: Vec<Cow<'a, str>>,
     str_map: HashMap<Cow<'a, str>, usize>,
+    u8_pool: Vec<&'a [u8]>,
+    u8_map: HashMap<&'a [u8], usize>,
     u32_pool: Vec<Arc<[u32]>>,
     u32_map: HashMap<Arc<[u32]>, usize>,
     u32_ptr_map: HashMap<usize, usize>,
@@ -3764,6 +3801,8 @@ impl<'a> FieldIndexPools<'a> {
         Self {
             str_pool: Vec::new(),
             str_map: HashMap::new(),
+            u8_pool: Vec::new(),
+            u8_map: HashMap::new(),
             u32_pool: Vec::new(),
             u32_map: HashMap::new(),
             u32_ptr_map: HashMap::new(),
@@ -3771,6 +3810,17 @@ impl<'a> FieldIndexPools<'a> {
             f64_map: HashMap::new(),
             f64_ptr_map: HashMap::new(),
         }
+    }
+
+    #[inline]
+    fn intern_u8_list(&mut self, slice: &'a [u8]) -> usize {
+        if let Some(&id) = self.u8_map.get(slice) {
+            return id;
+        }
+        let new_id = self.u8_pool.len();
+        self.u8_pool.push(slice);
+        self.u8_map.insert(slice, new_id);
+        new_id
     }
 
     #[inline]
@@ -4421,6 +4471,9 @@ fn eval_dynamic_meta_key<'a>(
             },
             _ => {}
         }
+    }
+    if base_key == "numberOfForecastsInEnsemble" {
+        return meta.total_number.map(|v| apply_cast_int(v, cast));
     }
     None
 }
@@ -5478,6 +5531,7 @@ impl GribIndex {
                     RawVal::Int(i) => GroupAtom::Int(i),
                     RawVal::Float(f) => GroupAtom::from_f64(f),
                     RawVal::Str(s) => GroupAtom::Str(pools.intern_str(s)),
+                    RawVal::U8List(attrs) => GroupAtom::U8List(pools.intern_u8_list(attrs)),
                     RawVal::U32List(pl) => GroupAtom::U32List(pools.intern_u32_list(pl)),
                     RawVal::F64List(pv) => GroupAtom::F64List(pools.intern_f64_list(pv)),
                 };
@@ -5495,6 +5549,7 @@ impl GribIndex {
         }
 
         let mut py_strs: Vec<Option<Bound<'py, PyString>>> = vec![None; pools.str_pool.len()];
+        let mut py_u8s: Vec<Option<Bound<'py, PyTuple>>> = vec![None; pools.u8_pool.len()];
         let mut py_u32s: Vec<Option<Bound<'py, PyTuple>>> = vec![None; pools.u32_pool.len()];
         let mut py_f64s: Vec<Option<Bound<'py, PyTuple>>> = vec![None; pools.f64_pool.len()];
 
@@ -5511,6 +5566,15 @@ impl GribIndex {
                             let s = py_strs[id]
                                 .get_or_insert_with(|| PyString::new(py, &pools.str_pool[id]));
                             s.clone().into_any()
+                        }
+                        GroupAtom::U8List(id) => {
+                            let slot = &mut py_u8s[id];
+                            let tup = match slot {
+                                Some(t) => t,
+                                None => slot
+                                    .insert(PyTuple::new(py, pools.u8_pool[id].iter().copied())?),
+                            };
+                            tup.clone().into_any()
                         }
                         GroupAtom::U32List(id) => {
                             let slot = &mut py_u32s[id];

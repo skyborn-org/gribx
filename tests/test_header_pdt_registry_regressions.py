@@ -796,6 +796,36 @@ def test_pdt_cluster_satellite_refperiod_tile_and_grib1_pv_eccodes_parity() -> N
         assert m["combinationOfAttributesOfTile"] == ec_combo == "snow_ice"
         assert m["uuidOfDataGroup"] == ec_uuid == "0123456789abcdef0123456789abcdef"
 
+    tile_msgs = []
+    for attrs in ([2, 4], [2, 3]):
+        gid = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+        try:
+            eccodes.codes_set(gid, "productDefinitionTemplateNumber", 113)
+            eccodes.codes_set(gid, "tileClassification", 1)
+            eccodes.codes_set(gid, "typeOfTile", 10)
+            eccodes.codes_set(gid, "numberOfUsedTileAttributesForTileAttributeCombination", 2)
+            eccodes.codes_set_array(gid, "attributeOfTile", attrs)
+            tile_msgs.append(bytes(eccodes.codes_get_message(gid)))
+        finally:
+            eccodes.codes_release(gid)
+
+    tile_idx = gribx.GribIndex.from_bytes(b"".join(tile_msgs))
+    assert tile_idx.build_field_index(["attributeOfTile"]) == [
+        (((2, 4),), [0]),
+        (((2, 3),), [1]),
+    ]
+    assert tile_idx.build_field_index(["attributeOfTile"], {"attributeOfTile": 2}) == [
+        (((2, 4),), [0]),
+        (((2, 3),), [1]),
+    ]
+    assert tile_idx.build_field_index(["attributeOfTile"], {"attributeOfTile": 4}) == [
+        (((2, 4),), [0]),
+    ]
+    assert tile_idx.build_field_index(["attributeOfTile"], {"attributeOfTile": 3}) == [
+        (((2, 3),), [1]),
+    ]
+    assert tile_idx.build_field_index(["attributeOfTile"], {"attributeOfTile": 9}) == []
+
     # 5. Rotated GRIB1 PV with pv_loc == 255 and mixed-edition PV cache isolation
     g1 = eccodes.codes_grib_new_from_samples("rotated_gg_ml_grib1")
     try:
@@ -822,3 +852,27 @@ def test_pdt_cluster_satellite_refperiod_tile_and_grib1_pv_eccodes_parity() -> N
     assert len(metas) == 2
     np.testing.assert_allclose(metas[0]["pv"], ec_pv_g1)
     np.testing.assert_allclose(metas[1]["pv"], ec_pv_g2)
+
+    for grid_type, drt in (("mercator", 1), ("lambert", 3), ("lambert", 13)):
+        gid = eccodes.codes_grib_new_from_samples("GRIB1")
+        try:
+            eccodes.codes_set(gid, "gridType", grid_type)
+            if drt == 13:
+                eccodes.codes_set(gid, "dataRepresentationType", 13)
+            eccodes.codes_set(gid, "PVPresent", 1)
+            eccodes.codes_set_array(gid, "pv", [1.0, 9.0, 0.5, 0.25])
+            raw_proj = bytearray(eccodes.codes_get_message(gid))
+        finally:
+            eccodes.codes_release(gid)
+
+        sec1_len = int.from_bytes(raw_proj[8:11], "big")
+        raw_proj[8 + sec1_len + 4] = 255  # force pv_loc == 255
+
+        gid_chk = eccodes.codes_new_from_message(bytes(raw_proj))
+        try:
+            ec_pv_proj = eccodes.codes_get_double_array(gid_chk, "pv")
+        finally:
+            eccodes.codes_release(gid_chk)
+
+        gx_proj = gribx.GribIndex.from_bytes(bytes(raw_proj), read_pv=True).meta_one(0)
+        np.testing.assert_allclose(gx_proj["pv"], ec_pv_proj)

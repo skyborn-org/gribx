@@ -490,35 +490,29 @@ impl WaveSpectraSpec {
                 scaled_directions,
                 scale_factor_of_frequencies,
                 scaled_frequencies,
-            } => {
-                let dir_scale =
-                    crate::bitstream::codes_pow10(-(*scale_factor_of_directions as i64));
-                let freq_scale =
-                    crate::bitstream::codes_pow10(-(*scale_factor_of_frequencies as i64));
-                WaveSpectraPdtInfo {
-                    pdt,
-                    direction_number: self.direction_number,
-                    number_of_directions: self.number_of_directions,
-                    frequency_number: self.frequency_number,
-                    number_of_frequencies: self.number_of_frequencies,
-                    scale_factor_of_directions: Some(*scale_factor_of_directions),
-                    scaled_directions: scaled_directions.clone(),
-                    directions: scaled_directions
-                        .iter()
-                        .map(|&sv| (sv as f64) * dir_scale)
-                        .collect(),
-                    scale_factor_of_frequencies: Some(*scale_factor_of_frequencies),
-                    scaled_frequencies: scaled_frequencies.clone(),
-                    frequencies: scaled_frequencies
-                        .iter()
-                        .map(|&sv| (sv as f64) * freq_scale)
-                        .collect(),
-                    type_of_direction_sequence: None,
-                    direction_sequence_params: Vec::new(),
-                    type_of_frequency_sequence: None,
-                    frequency_sequence_params: Vec::new(),
-                }
-            }
+            } => WaveSpectraPdtInfo {
+                pdt,
+                direction_number: self.direction_number,
+                number_of_directions: self.number_of_directions,
+                frequency_number: self.frequency_number,
+                number_of_frequencies: self.number_of_frequencies,
+                scale_factor_of_directions: Some(*scale_factor_of_directions),
+                scaled_directions: scaled_directions.clone(),
+                directions: crate::pdt_ext::scale_u32_axis(
+                    *scale_factor_of_directions,
+                    scaled_directions,
+                ),
+                scale_factor_of_frequencies: Some(*scale_factor_of_frequencies),
+                scaled_frequencies: scaled_frequencies.clone(),
+                frequencies: crate::pdt_ext::scale_u32_axis(
+                    *scale_factor_of_frequencies,
+                    scaled_frequencies,
+                ),
+                type_of_direction_sequence: None,
+                direction_sequence_params: Vec::new(),
+                type_of_frequency_sequence: None,
+                frequency_sequence_params: Vec::new(),
+            },
             WaveSpectraMode::Formula {
                 type_of_direction_sequence,
                 direction_sequence_params,

@@ -37,7 +37,7 @@ use crate::encode::{
     DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
 };
 use crate::error::{DecodeError, EncodeError, HeaderError};
-use crate::grid::{read_grib1_pv, GridInfo};
+use crate::grid::{read_grib1_pv_with_centre, GridInfo};
 use crate::header::{
     extract_submessage_meta, matches_filter_scalar, scan_bytes, EvalVal as HeaderEvalVal,
     FilterMetaCache, FilterScalarValue, GribFile, SectionSpan, SubmessageRef,
@@ -196,6 +196,8 @@ pub struct FilterKeys {
     pub end_step: StepKey,
     pub number: Option<i64>,
     pub total_number: Option<i64>,
+    pub number_of_forecasts_in_ensemble: Option<i64>,
+    pub is_cluster_pdt: bool,
     pub number_of_points: usize,
     pub ni: Option<u32>,
     pub nj: Option<u32>,
@@ -1195,6 +1197,16 @@ fn build_filter_keys(
         end_step,
         number: meta.number,
         total_number: meta.total_number,
+        number_of_forecasts_in_ensemble: match meta.specialized_pdt.as_ref() {
+            Some(crate::pdt_ext::SpecializedPdtInfo::Cluster(cl)) => {
+                Some(i64::from(cl.number_of_forecasts_in_ensemble))
+            }
+            _ => meta.total_number,
+        },
+        is_cluster_pdt: matches!(
+            meta.specialized_pdt.as_ref(),
+            Some(crate::pdt_ext::SpecializedPdtInfo::Cluster(_))
+        ),
         number_of_points: meta.grid.number_of_points,
         ni: meta.grid.ni,
         nj: meta.grid.nj,
@@ -2582,6 +2594,7 @@ pub enum ResolvedKeyId {
     StepType,
     Number,
     TotalNumber,
+    NumberOfForecastsInEnsemble,
     CfVarName,
     Name,
     Units,
@@ -2618,7 +2631,8 @@ impl ResolvedKeyId {
             "dataType" | "type" => Some(Self::DataType),
             "stepType" => Some(Self::StepType),
             "number" | "perturbationNumber" => Some(Self::Number),
-            "totalNumber" | "numberOfForecastsInEnsemble" => Some(Self::TotalNumber),
+            "totalNumber" => Some(Self::TotalNumber),
+            "numberOfForecastsInEnsemble" => Some(Self::NumberOfForecastsInEnsemble),
             "cfVarName" => Some(Self::CfVarName),
             "name" => Some(Self::Name),
             "units" => Some(Self::Units),
@@ -2933,6 +2947,7 @@ fn resolve_switch_col_kinds(
             | ResolvedKeyId::SubCentre
             | ResolvedKeyId::Number
             | ResolvedKeyId::TotalNumber
+            | ResolvedKeyId::NumberOfForecastsInEnsemble
             | ResolvedKeyId::TopLevel
             | ResolvedKeyId::BottomLevel => SwitchColKind::Int,
             ResolvedKeyId::Level => SwitchColKind::Float,
@@ -3280,6 +3295,9 @@ fn extract_switch_val(
                 ResolvedKeyId::SubCentre => keys.sub_centre,
                 ResolvedKeyId::Number => keys.number?,
                 ResolvedKeyId::TotalNumber => keys.total_number?,
+                ResolvedKeyId::NumberOfForecastsInEnsemble => {
+                    keys.number_of_forecasts_in_ensemble?
+                }
                 ResolvedKeyId::TopLevel => keys.top_level?,
                 ResolvedKeyId::BottomLevel => keys.bottom_level?,
                 _ => return None,
@@ -3389,6 +3407,10 @@ fn resolve_eval_val<'a>(
         ResolvedKeyId::Number => keys.number.map(EvalVal::Int).unwrap_or(EvalVal::Missing),
         ResolvedKeyId::TotalNumber => keys
             .total_number
+            .map(EvalVal::Int)
+            .unwrap_or(EvalVal::Missing),
+        ResolvedKeyId::NumberOfForecastsInEnsemble => keys
+            .number_of_forecasts_in_ensemble
             .map(EvalVal::Int)
             .unwrap_or(EvalVal::Missing),
         ResolvedKeyId::CfVarName => EvalVal::Str(interner.resolve(keys.cf_var_name)),
@@ -3726,6 +3748,7 @@ enum MutationOp {
     SetEndStep(i64),
     SetNumber(u8),
     SetTotalNumber(u8),
+    SetNumberOfForecastsInEnsemble(u8),
 }
 
 #[derive(Debug, Clone)]
@@ -4360,21 +4383,47 @@ impl<'a> EvalExecState<'a> {
                 k_mut.number = Some(num);
                 self.mutations.push(MutationOp::SetNumber(num_u8));
             }
-            Some(ResolvedKeyId::TotalNumber) => {
-                if k_mut.edition == 1 && k_mut.total_number.is_none() {
+            Some(
+                id @ (ResolvedKeyId::TotalNumber | ResolvedKeyId::NumberOfForecastsInEnsemble),
+            ) => {
+                let is_ens = matches!(id, ResolvedKeyId::NumberOfForecastsInEnsemble);
+                let label = if is_ens {
+                    "numberOfForecastsInEnsemble"
+                } else {
+                    "totalNumber"
+                };
+                let cur_val = if is_ens {
+                    k_mut.number_of_forecasts_in_ensemble
+                } else {
+                    k_mut.total_number
+                };
+                if k_mut.edition == 1 && cur_val.is_none() {
                     return Err(FilterError::Unsupported {
-                        msg: "GRIB1 message has no ensemble totalNumber local definition field"
-                            .to_string(),
+                        msg: format!(
+                            "GRIB1 message has no ensemble {label} local definition field"
+                        ),
                     });
                 }
                 let tot = lit_to_i64(&lit).ok_or_else(|| FilterError::InvalidConfig {
-                    msg: format!("invalid totalNumber value in set: {lit:?}"),
+                    msg: format!("invalid {label} value in set: {lit:?}"),
                 })?;
                 let tot_u8 = u8::try_from(tot).map_err(|_| FilterError::InvalidConfig {
-                    msg: format!("totalNumber value {tot} out of u8 range 0..=255"),
+                    msg: format!("{label} value {tot} out of u8 range 0..=255"),
                 })?;
-                k_mut.total_number = Some(tot);
-                self.mutations.push(MutationOp::SetTotalNumber(tot_u8));
+                if is_ens {
+                    k_mut.number_of_forecasts_in_ensemble = Some(tot);
+                    if k_mut.edition == 2 && !k_mut.is_cluster_pdt {
+                        k_mut.total_number = Some(tot);
+                    }
+                    self.mutations
+                        .push(MutationOp::SetNumberOfForecastsInEnsemble(tot_u8));
+                } else {
+                    k_mut.total_number = Some(tot);
+                    if k_mut.edition == 2 && !k_mut.is_cluster_pdt {
+                        k_mut.number_of_forecasts_in_ensemble = Some(tot);
+                    }
+                    self.mutations.push(MutationOp::SetTotalNumber(tot_u8));
+                }
             }
             Some(ResolvedKeyId::PackingType) => {
                 let pt = lit_to_str(&lit);
@@ -6655,6 +6704,47 @@ fn encode_grib2_fixed_surface_slot(
     Ok(())
 }
 
+fn patch_grib2_ensemble_total_byte(
+    msg: &mut [u8],
+    s4_span: SectionSpan,
+    layout: &crate::pdt_ext::Grib2PdtLayout,
+    tot: u8,
+    is_ensemble_forecasts: bool,
+) -> Result<(), FilterError> {
+    let pos = if is_ensemble_forecasts {
+        layout.ensemble_total_pos.or(layout.total_number_pos)
+    } else {
+        layout.total_number_pos
+    }
+    .ok_or_else(|| FilterError::Unsupported {
+        msg: format!(
+            "PDT 4.{} has no {} field",
+            layout.pdt,
+            if is_ensemble_forecasts {
+                "numberOfForecastsInEnsemble"
+            } else {
+                "totalNumber"
+            }
+        ),
+    })?;
+    let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
+    if pos >= s4.len() {
+        return Err(FilterError::InvalidConfig {
+            msg: format!(
+                "truncated Section 4 {} in PDT 4.{}",
+                if is_ensemble_forecasts {
+                    "numberOfForecastsInEnsemble"
+                } else {
+                    "totalNumber"
+                },
+                layout.pdt
+            ),
+        });
+    }
+    s4[pos] = tot;
+    Ok(())
+}
+
 fn apply_grib2_mutations(
     msg: &mut [u8],
     sub: &SubmessageRef,
@@ -6935,21 +7025,11 @@ fn apply_grib2_mutations(
             }
             MutationOp::SetTotalNumber(tot) => {
                 let layout = get_layout(&mut cached_layout, msg)?;
-                let pos = layout
-                    .total_number_pos
-                    .ok_or_else(|| FilterError::Unsupported {
-                        msg: format!(
-                            "PDT 4.{} has no numberOfForecastsInEnsemble field",
-                            layout.pdt
-                        ),
-                    })?;
-                let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                if pos >= s4.len() {
-                    return Err(FilterError::InvalidConfig {
-                        msg: format!("truncated Section 4 totalNumber in PDT 4.{}", layout.pdt),
-                    });
-                }
-                s4[pos] = *tot;
+                patch_grib2_ensemble_total_byte(msg, s4_span, &layout, *tot, false)?;
+            }
+            MutationOp::SetNumberOfForecastsInEnsemble(tot) => {
+                let layout = get_layout(&mut cached_layout, msg)?;
+                patch_grib2_ensemble_total_byte(msg, s4_span, &layout, *tot, true)?;
             }
         }
     }
@@ -7257,7 +7337,7 @@ fn apply_grib1_mutations(
                     }
                 }
             }
-            MutationOp::SetTotalNumber(tot) => {
+            MutationOp::SetTotalNumber(tot) | MutationOp::SetNumberOfForecastsInEnsemble(tot) => {
                 if s1.len() <= 40 || (s1[4] != 98 && s1[25] != 98) {
                     return Err(FilterError::Unsupported {
                         msg: "GRIB1 message has no ECMWF local ensemble totalNumber".to_string(),
@@ -7372,7 +7452,7 @@ fn build_grib1_encode_spec(
     };
 
     let pv = if let Some(s2_bytes) = s2 {
-        read_grib1_pv(s2_bytes)
+        read_grib1_pv_with_centre(s2_bytes, Some(s1[4] as u16))
     } else {
         Vec::new()
     };
@@ -9897,6 +9977,96 @@ mod tests {
         let insp_rep = inspect_grib_headers(&literal_out, &InspectOptions::default(), reg).unwrap();
         assert_eq!(insp_rep.records[0].centre, "ecmf");
         assert_eq!(insp_rep.records[0].packing_type, "grid_ccsds");
+    }
+
+    #[test]
+    fn filter_cluster_pdt_total_number_vs_ensemble_forecasts_split() {
+        let dir = TempDir::new("filter_cluster_ens");
+        let reg = Registry::global();
+        let vals = [280.0_f64, 281.0, 282.0, 283.0];
+        let mut spec = Grib2EncodeSpec::default();
+        spec.grid = GridSpec::RegularLl {
+            ni: 2,
+            nj: 2,
+            lat_first: 10.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 10.0,
+            di: Some(10.0),
+            dj: Some(10.0),
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        let base = encode_grib2_message(
+            InputValues::F64(&vals),
+            &spec,
+            PackingSpec::Ieee { precision: 1 },
+        )
+        .unwrap();
+        let gf0 = GribFile::from_bytes(base.clone());
+        let s4_span = gf0.submessages()[0].sections[4].unwrap();
+        let mut s4_cluster = vec![0u8; 70];
+        s4_cluster[..s4_span.len]
+            .copy_from_slice(&base[s4_span.offset..s4_span.offset + s4_span.len]);
+        let s4_len_be = (s4_cluster.len() as u32).to_be_bytes();
+        s4_cluster[0..4].copy_from_slice(&s4_len_be);
+        s4_cluster[4] = 4;
+        s4_cluster[7..9].copy_from_slice(&3u16.to_be_bytes()); // PDT 4.3
+        s4_cluster[34] = 2; // derivedForecast
+        s4_cluster[35] = 50; // numberOfForecastsInEnsemble
+        s4_cluster[36] = 1; // clusterIdentifier
+        s4_cluster[37] = 1; // clusterHighResolution
+        s4_cluster[38] = 2; // clusterLowResolution
+        s4_cluster[39] = 5; // totalNumberOfClusters (== totalNumber)
+        s4_cluster[40] = 1; // clusteringMethod
+        s4_cluster[57] = 2; // numberOfForecastsInCluster
+        s4_cluster[68] = 1;
+        s4_cluster[69] = 2;
+
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&base[..s4_span.offset]);
+        msg.extend_from_slice(&s4_cluster);
+        msg.extend_from_slice(&base[s4_span.offset + s4_span.len..]);
+        let total_len = msg.len() as u64;
+        msg[8..16].copy_from_slice(&total_len.to_be_bytes());
+
+        let src = dir.path.join("cluster_pdt3.grib2");
+        fs::write(&src, &msg).unwrap();
+
+        let out_match = dir.path.join("match.grib2");
+        let out_bad_tot = dir.path.join("bad_tot.grib2");
+        let out_bad_ens = dir.path.join("bad_ens.grib2");
+        let rules = format!(
+            "if (totalNumber == 50) {{ write \"{}\"; }}\n\
+             if (numberOfForecastsInEnsemble == 5) {{ write \"{}\"; }}\n\
+             if (totalNumber == 5 && numberOfForecastsInEnsemble == 50) {{\n\
+                 set numberOfForecastsInEnsemble = 42;\n\
+                 set totalNumber = 7;\n\
+                 write \"{}\";\n\
+             }}",
+            out_bad_tot.display(),
+            out_bad_ens.display(),
+            out_match.display(),
+        );
+        let rep = filter_grib_file(&src, Some(&rules), &FilterConfig::default(), reg).unwrap();
+        assert_eq!(rep.written_messages, 1);
+        assert!(!out_bad_tot.exists());
+        assert!(!out_bad_ens.exists());
+        assert!(out_match.exists());
+
+        let out_bytes = fs::read(&out_match).unwrap();
+        let gf_out = GribFile::from_bytes(out_bytes);
+        let metas = gf_out.resolve_all_meta(reg, false, false);
+        assert_eq!(metas[0].total_number, Some(7));
+        let Some(crate::pdt_ext::SpecializedPdtInfo::Cluster(ref cl)) = metas[0].specialized_pdt
+        else {
+            panic!("expected Cluster specialized_pdt");
+        };
+        assert_eq!(cl.total_number_of_clusters, 7);
+        assert_eq!(cl.number_of_forecasts_in_ensemble, 42);
     }
 
     #[test]

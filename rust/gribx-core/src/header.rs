@@ -22,8 +22,8 @@ use gribx_registry::{
 use crate::bitstream::{f32_be, signed4, u16_be, u24_be, u32_be, u64_be};
 use crate::error::HeaderError;
 use crate::grid::{
-    grib1_pv_offset_and_len, parse_grib1_grid_with_centre, parse_grib2_grid, read_grib1_pv,
-    read_grib2_pv, GridInfo,
+    grib1_pv_offset_and_len_with_centre, parse_grib1_grid_with_centre, parse_grib2_grid,
+    read_grib1_pv_with_centre, read_grib2_pv, GridInfo,
 };
 use crate::local_sec2::{
     parse_expver_bytes, parse_grib1_local, parse_grib2_section2, scan_grib1_local_header,
@@ -729,7 +729,8 @@ impl GribFile {
         let sub = self.submessages.get(index)?;
         let data = self.submessage_bytes(index);
         let pv = if sub.edition == 1 {
-            sub.sections[2].map(|s| read_grib1_pv(s.slice(data)))?
+            let centre = grib1_centre(data, sub);
+            sub.sections[2].map(|s| read_grib1_pv_with_centre(s.slice(data), centre))?
         } else {
             sub.sections[4].map(|s| read_grib2_pv(s.slice(data)))?
         };
@@ -917,14 +918,7 @@ impl GribFile {
             let sub = &self.submessages[i];
             let data = self.submessage_bytes(i);
             let nv = submessage_nv(data, sub);
-            let centre_key = if sub.edition == 1 {
-                sub.sections[1]
-                    .map(|s| s.slice(data))
-                    .filter(|s| s.len() >= 5)
-                    .map(|s| s[4] as u16)
-            } else {
-                None
-            };
+            let centre_key = grib1_centre(data, sub);
             grids
                 .entry((sub.edition, sub.md5_grid_section, nv, centre_key))
                 .or_insert_with(|| {
@@ -945,7 +939,7 @@ impl GribFile {
                     pvs.entry((sub.edition, raw_pv)).or_insert_with(|| {
                         let vec = if sub.edition == 1 {
                             sub.sections[2]
-                                .map(|s| read_grib1_pv(s.slice(data)))
+                                .map(|s| read_grib1_pv_with_centre(s.slice(data), centre_key))
                                 .unwrap_or_default()
                         } else {
                             let sec4 = sub.sections[4].map(|s| s.slice(data)).unwrap_or(&[]);
@@ -2145,10 +2139,21 @@ fn submessage_nv(data: &[u8], sub: &SubmessageRef) -> usize {
 }
 
 #[inline]
+fn grib1_centre(data: &[u8], sub: &SubmessageRef) -> Option<u16> {
+    if sub.edition != 1 {
+        return None;
+    }
+    sub.sections[1]
+        .map(|s| s.slice(data))
+        .filter(|s| s.len() >= 5)
+        .map(|s| s[4] as u16)
+}
+
+#[inline]
 fn raw_pv_slice<'a>(data: &'a [u8], sub: &SubmessageRef) -> Option<&'a [u8]> {
     if sub.edition == 1 {
         let sec2 = sub.sections[2]?.slice(data);
-        let (pv_off, nv) = grib1_pv_offset_and_len(sec2)?;
+        let (pv_off, nv) = grib1_pv_offset_and_len_with_centre(sec2, grib1_centre(data, sub))?;
         Some(&sec2[pv_off..pv_off + 4 * nv])
     } else {
         let sec4 = sub.sections[4]?.slice(data);
@@ -2434,7 +2439,7 @@ fn extract_grib1_meta<'a>(
     let pv = if read_pv && grid.nv > 0 {
         caches
             .and_then(|c| raw_pv_slice(data, sub).and_then(|s| c.pvs.get(&(1, s)).cloned()))
-            .or_else(|| sec2.map(|s| Arc::from(read_grib1_pv(s))))
+            .or_else(|| sec2.map(|s| Arc::from(read_grib1_pv_with_centre(s, Some(centre as u16)))))
     } else {
         None
     };
@@ -6373,13 +6378,23 @@ mod tests {
         assert_eq!(metas_mixed[0].pv.as_deref(), Some(&[1.0_f64][..]));
         assert_eq!(metas_mixed[1].pv.as_deref(), Some(&[9.0_f64][..]));
 
-        // Rotated / stretched GRIB1 grids with pv_loc == 255 must slice at 42 or 52, not 32.
-        for (drt, gds_len) in [(10u8, 42usize), (30, 52), (60, 42), (80, 52)] {
+        // Rotated / stretched / Mercator / Lambert / space-view GRIB1 grids with pv_loc == 255.
+        for (drt, centre, gds_len) in [
+            (1u8, 98u8, 42usize),
+            (3, 98, 42),
+            (10, 98, 42),
+            (13, 98, 42),
+            (30, 98, 52),
+            (60, 98, 42),
+            (80, 98, 52),
+            (90, 98, 38),
+            (90, 78, 44),
+        ] {
             let mut rot_msg = Vec::new();
             let mut gs1 = vec![0u8; 28];
             gs1[0..3].copy_from_slice(&28u32.to_be_bytes()[1..4]);
             gs1[3] = 128;
-            gs1[4] = 98;
+            gs1[4] = centre;
             gs1[5] = 1;
             gs1[6] = 255;
             gs1[7] = 0x80;
@@ -6405,8 +6420,11 @@ mod tests {
                 gs2[6..8].copy_from_slice(&2u16.to_be_bytes());
                 gs2[8..10].copy_from_slice(&2u16.to_be_bytes());
             }
-            // Write distinct nonzero words into header bytes 32..40 so offset-32 bug is caught
+            // Write distinct nonzero words into earlier header bytes so off-by-N bugs are caught
             gs2[32..36].copy_from_slice(&0x4210_0000u32.to_be_bytes());
+            if gds_len >= 42 {
+                gs2[38..42].copy_from_slice(&0x4220_0000u32.to_be_bytes());
+            }
             gs2[gds_len..gds_len + 4].copy_from_slice(&0x4110_0000u32.to_be_bytes()); // IBM 1.0
             gs2[gds_len + 4..gds_len + 8].copy_from_slice(&0x4120_0000u32.to_be_bytes()); // IBM 2.0
 
@@ -6428,13 +6446,23 @@ mod tests {
             assert_eq!(
                 raw_pv_slice(gf_rot.submessage_bytes(0), sub),
                 Some(&gs2[gds_len..gds_len + 8]),
-                "drt={drt} raw_pv_slice mismatch"
+                "drt={drt} centre={centre} raw_pv_slice mismatch"
+            );
+            assert_eq!(
+                gf_rot.read_submessage_pv(0).as_deref(),
+                Some(&[1.0_f64, 2.0_f64][..]),
+                "drt={drt} centre={centre} read_submessage_pv mismatch"
+            );
+            assert_eq!(
+                crate::grid::read_grib1_pv(&gs2).as_slice(),
+                &[1.0_f64, 2.0_f64][..],
+                "drt={drt} centre={centre} standalone read_grib1_pv mismatch"
             );
             let metas_rot = gf_rot.resolve_all_meta(Registry::global(), false, true);
             assert_eq!(
                 metas_rot[0].pv.as_deref(),
                 Some(&[1.0_f64, 2.0_f64][..]),
-                "drt={drt} pv mismatch"
+                "drt={drt} centre={centre} pv mismatch"
             );
         }
     }

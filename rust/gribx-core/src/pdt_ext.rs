@@ -114,12 +114,10 @@ pub fn parse_grib2_satellite_pdt(pdt: i64, body: &[u8]) -> Option<SatellitePdtIn
         let satellite_series = u16_be(&b[0..2]);
         let satellite_number = u16_be(&b[2..4]);
         let instrument_type = u16_be(&b[4..6]);
-        let scale_factor = if b[6] == 0xff { None } else { Some(b[6]) };
+        let scale_factor = u8_opt(b[6]);
         let scaled_value = u32_opt(&b[7..11]).map(|v| v as u32);
-        let central_wavenumber_per_m = match (scale_factor, scaled_value) {
-            (Some(sf), Some(sv)) => Some((sv as f64) * codes_pow10(-(sf as i64))),
-            _ => None,
-        };
+        let central_wavenumber_per_m =
+            decode_scaled_u32_opt(scale_factor.map(i64::from), scaled_value.map(i64::from));
         let (central_wavelength_metres, central_wavelength_um) = match central_wavenumber_per_m {
             Some(wn) if wn > 0.0 => (Some(1.0 / wn), Some(1_000_000.0 / wn)),
             _ => (None, None),
@@ -1607,6 +1605,50 @@ fn parse_reforecast_block(slice: &[u8], pdt_u16: u16, f: &mut Grib2Fields) -> Re
     }
 }
 
+#[inline]
+fn u8_opt(b: u8) -> Option<u8> {
+    (b != 0xff).then_some(b)
+}
+
+#[inline]
+pub(crate) fn scale_u32_axis(sf: i8, scaled: &[u32]) -> Vec<f64> {
+    let factor = codes_pow10(-(sf as i64));
+    scaled.iter().map(|&sv| (sv as f64) * factor).collect()
+}
+
+fn parse_scaled_u32_axis(bytes: &[u8], count: usize) -> Option<(i8, Vec<u32>, Vec<f64>, usize)> {
+    let need = 1usize.checked_add(count.checked_mul(4)?)?;
+    if bytes.len() < need {
+        return None;
+    }
+    let sf = signed1(bytes[0]);
+    let mut scaled = Vec::with_capacity(count);
+    let mut off = 1usize;
+    for _ in 0..count {
+        scaled.push(u32_be(&bytes[off..off + 4]));
+        off += 4;
+    }
+    let phys = scale_u32_axis(sf, &scaled);
+    Some((sf, scaled, phys, off))
+}
+
+fn parse_scaled_i32_pairs(bytes: &[u8], count: usize) -> Option<(Vec<(i8, i32)>, usize)> {
+    let need = count.checked_mul(5)?;
+    if bytes.len() < need {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut off = 0usize;
+    for _ in 0..count {
+        out.push((
+            signed1(bytes[off]),
+            signed4(&bytes[off + 1..off + 5]) as i32,
+        ));
+        off += 5;
+    }
+    Some((out, off))
+}
+
 fn parse_cluster_pdt(
     pdt: i64,
     b: &[u8],
@@ -1626,41 +1668,43 @@ fn parse_cluster_pdt(
     let nl = b[p + 4];
     let tot_c = b[p + 5];
     let method = b[p + 6];
-    let (domain, nc, sf_sd, sv_sd, sf_dist, sv_dist) = if is_rect {
-        let domain = ClusterDomain::Rectangular {
-            northern_latitude: u32_be(&b[p + 7..p + 11]),
-            southern_latitude: u32_be(&b[p + 11..p + 15]),
-            eastern_longitude: u32_be(&b[p + 15..p + 19]),
-            western_longitude: u32_be(&b[p + 19..p + 23]),
-        };
-        let nc = b[p + 23];
-        let sf_sd = if b[p + 24] == 0xff {
-            None
-        } else {
-            Some(b[p + 24])
-        };
-        let sv_sd = u32_opt(&b[p + 25..p + 29]).map(|v| v as u32);
-        let sf_dist = if b[p + 29] == 0xff {
-            None
-        } else {
-            Some(b[p + 29])
-        };
-        let sv_dist = u32_opt(&b[p + 30..p + 34]).map(|v| v as u32);
-        (domain, nc, sf_sd, sv_sd, sf_dist, sv_dist)
-    } else {
-        let domain = ClusterDomain::Circular {
-            central_latitude: u32_be(&b[p + 7..p + 11]),
-            central_longitude: u32_be(&b[p + 11..p + 15]),
-            radius: u32_be(&b[p + 15..p + 19]),
-        };
-        let nc = b[p + 19];
+    let (domain, tail_off) = if is_rect {
         (
-            domain,
-            nc,
-            Some(b[p + 20]),
-            Some(u32_be(&b[p + 21..p + 25])),
-            Some(b[p + 25]),
-            Some(u32_be(&b[p + 26..p + 30])),
+            ClusterDomain::Rectangular {
+                northern_latitude: u32_be(&b[p + 7..p + 11]),
+                southern_latitude: u32_be(&b[p + 11..p + 15]),
+                eastern_longitude: u32_be(&b[p + 15..p + 19]),
+                western_longitude: u32_be(&b[p + 19..p + 23]),
+            },
+            p + 23,
+        )
+    } else {
+        (
+            ClusterDomain::Circular {
+                central_latitude: u32_be(&b[p + 7..p + 11]),
+                central_longitude: u32_be(&b[p + 11..p + 15]),
+                radius: u32_be(&b[p + 15..p + 19]),
+            },
+            p + 19,
+        )
+    };
+    let tail = &b[tail_off..tail_off + 11];
+    let nc = tail[0];
+    // `template.4.rectangular_cluster.def` marks dispersion fields `can_be_missing`,
+    // whereas `template.4.circular_cluster.def` leaves them non-missing `unsigned`.
+    let (sf_sd, sv_sd, sf_dist, sv_dist) = if is_rect {
+        (
+            u8_opt(tail[1]),
+            u32_opt(&tail[2..6]).map(|v| v as u32),
+            u8_opt(tail[6]),
+            u32_opt(&tail[7..11]).map(|v| v as u32),
+        )
+    } else {
+        (
+            Some(tail[1]),
+            Some(u32_be(&tail[2..6])),
+            Some(tail[6]),
+            Some(u32_be(&tail[7..11])),
         )
     };
     *pos += hdr_len;
@@ -1707,25 +1751,18 @@ fn parse_reference_period_block(
     let type_of_rel = b[pos + 1];
     let nadd = b[pos + 2];
     pos += 3;
-    let add_bytes = (nadd as usize).checked_mul(5)?;
-    if pos + add_bytes + 12 > b.len() {
+    let (additional_parameters, add_used) = parse_scaled_i32_pairs(&b[pos..], nadd as usize)?;
+    pos += add_used;
+    if pos + 12 > b.len() {
         return None;
-    }
-    let mut additional_parameters = Vec::with_capacity(nadd as usize);
-    for _ in 0..(nadd as usize) {
-        let sf = signed1(b[pos]);
-        let sv = signed4(&b[pos + 1..pos + 5]) as i32;
-        additional_parameters.push((sf, sv));
-        pos += 5;
     }
     let raw_y = u16_be(&b[pos..pos + 2]);
     let year_of_start = (raw_y != 0xffff).then_some(raw_y);
-    let opt_u8 = |v: u8| (v != 0xff).then_some(v);
-    let month_of_start = opt_u8(b[pos + 2]);
-    let day_of_start = opt_u8(b[pos + 3]);
-    let hour_of_start = opt_u8(b[pos + 4]);
-    let minute_of_start = opt_u8(b[pos + 5]);
-    let second_of_start = opt_u8(b[pos + 6]);
+    let month_of_start = u8_opt(b[pos + 2]);
+    let day_of_start = u8_opt(b[pos + 3]);
+    let hour_of_start = u8_opt(b[pos + 4]);
+    let minute_of_start = u8_opt(b[pos + 5]);
+    let second_of_start = u8_opt(b[pos + 6]);
     let start_date = match (year_of_start, month_of_start, day_of_start) {
         (Some(y), Some(m), Some(d)) => Some((y as i64) * 10_000 + (m as i64) * 100 + (d as i64)),
         _ => None,
@@ -1778,34 +1815,16 @@ fn parse_reference_period_block(
 
 fn parse_spectra_tail(pdt: i64, tail: &[u8], info: &mut WaveSpectraPdtInfo) {
     if matches!(pdt, 99 | 100) {
-        let nd = info.number_of_directions as usize;
-        let nf = info.number_of_frequencies as usize;
-        let need = 2usize.saturating_add((nd.saturating_add(nf)).saturating_mul(4));
-        if tail.len() < need {
+        let Some((sf_dir, scaled_directions, directions, dir_used)) =
+            parse_scaled_u32_axis(tail, info.number_of_directions as usize)
+        else {
             return;
-        }
-        let sf_dir = signed1(tail[0]);
-        let dir_scale = codes_pow10(-(sf_dir as i64));
-        let mut scaled_directions = Vec::with_capacity(nd);
-        let mut directions = Vec::with_capacity(nd);
-        let mut p = 1usize;
-        for _ in 0..nd {
-            let sv = u32_be(&tail[p..p + 4]);
-            scaled_directions.push(sv);
-            directions.push((sv as f64) * dir_scale);
-            p += 4;
-        }
-        let sf_freq = signed1(tail[p]);
-        p += 1;
-        let freq_scale = codes_pow10(-(sf_freq as i64));
-        let mut scaled_frequencies = Vec::with_capacity(nf);
-        let mut frequencies = Vec::with_capacity(nf);
-        for _ in 0..nf {
-            let sv = u32_be(&tail[p..p + 4]);
-            scaled_frequencies.push(sv);
-            frequencies.push((sv as f64) * freq_scale);
-            p += 4;
-        }
+        };
+        let Some((sf_freq, scaled_frequencies, frequencies, _)) =
+            parse_scaled_u32_axis(&tail[dir_used..], info.number_of_frequencies as usize)
+        else {
+            return;
+        };
         info.scale_factor_of_directions = Some(sf_dir);
         info.scaled_directions = scaled_directions;
         info.directions = directions;
@@ -1818,26 +1837,18 @@ fn parse_spectra_tail(pdt: i64, tail: &[u8], info: &mut WaveSpectraPdtInfo) {
         }
         let type_dir = tail[0];
         let ndsp = tail[1] as usize;
-        let mut p = 2usize;
-        if p + ndsp * 5 + 2 > tail.len() {
+        let Some((dir_params, dir_used)) = parse_scaled_i32_pairs(&tail[2..], ndsp) else {
             return;
-        }
-        let mut dir_params = Vec::with_capacity(ndsp);
-        for _ in 0..ndsp {
-            dir_params.push((signed1(tail[p]), signed4(&tail[p + 1..p + 5]) as i32));
-            p += 5;
+        };
+        let p = 2 + dir_used;
+        if p + 2 > tail.len() {
+            return;
         }
         let type_freq = tail[p];
         let nfsp = tail[p + 1] as usize;
-        p += 2;
-        if p + nfsp * 5 > tail.len() {
+        let Some((freq_params, _)) = parse_scaled_i32_pairs(&tail[p + 2..], nfsp) else {
             return;
-        }
-        let mut freq_params = Vec::with_capacity(nfsp);
-        for _ in 0..nfsp {
-            freq_params.push((signed1(tail[p]), signed4(&tail[p + 1..p + 5]) as i32));
-            p += 5;
-        }
+        };
         info.type_of_direction_sequence = Some(type_dir);
         info.direction_sequence_params = dir_params;
         info.type_of_frequency_sequence = Some(type_freq);
@@ -2346,7 +2357,10 @@ pub(crate) fn parse_grib2_pdt_full(
         return out;
     }
     if matches!(pdt, 99..=102) {
-        if matches!(pdt, 100 | 102) && pos + 3 <= b.len() {
+        if matches!(pdt, 100 | 102) {
+            if pos + 3 > b.len() {
+                return out;
+            }
             out.number = Some(b[pos + 1] as i64);
             out.total_number = Some(b[pos + 2] as i64);
             pos += 3;
@@ -3993,5 +4007,21 @@ for pdt, kvs in cases:
         assert_eq!(gt.attributes_of_tile, vec![2, 4]);
         assert_eq!(gt.combination_of_attributes_of_tile, "snow_ice");
         assert_eq!(gt.uuid_of_data_group, "0123456789abcdef0123456789abcdef");
+
+        // 5. Truncated PDT 4.100 (nd=0, nf=0, b.len() == pos + 2) must not fall through into parse_spectra_tail.
+        let mut b100_trunc = vec![0u8; 23];
+        b100_trunc[21] = 3;
+        b100_trunc[22] = 7;
+        let mut f100_trunc = Grib2Fields::default();
+        f100_trunc.product_definition_template_number = 100;
+        let p100_trunc =
+            parse_grib2_pdt_full(100, &b100_trunc, 9 + b100_trunc.len(), 0, &mut f100_trunc);
+        assert_eq!(p100_trunc.number, None);
+        assert_eq!(p100_trunc.total_number, None);
+        let Some(SpecializedPdtInfo::WaveSpectra(ref ws_trunc)) = p100_trunc.specialized else {
+            panic!("expected WaveSpectra for truncated PDT 4.100");
+        };
+        assert_eq!(ws_trunc.scale_factor_of_directions, None);
+        assert_eq!(ws_trunc.scale_factor_of_frequencies, None);
     }
 }
