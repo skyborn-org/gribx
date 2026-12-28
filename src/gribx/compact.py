@@ -82,7 +82,7 @@ def compact_to_masked_array(
             f"values length ({len(vals_arr)}) does not match valid bit count ({n_valid})"
         )
 
-    dense = np.full(n_total, fill, dtype=vals_arr.dtype)
+    dense: np.ndarray[Any, Any] = np.full(n_total, fill, dtype=vals_arr.dtype)
     if n_valid > 0:
         dense[valid_mask] = vals_arr
     mask: np.ndarray = ~valid_mask
