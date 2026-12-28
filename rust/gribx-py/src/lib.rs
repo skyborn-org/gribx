@@ -62,18 +62,17 @@ use gribx_core::remote_index::try_coalesce_byte_ranges;
 use gribx_core::{
     build_grid_coordinates, build_jump_plan, build_virtual_dataset_references_json,
     build_virtual_dataset_references_json_with_jump_info, build_virtual_references_json,
-    bundle_grib2_messages_slices, compare_grib_files, decode_batch_f32_file, decode_batch_f64_file,
-    decode_grib_ranges, decode_grib_ranges_arrow, decode_grib_ranges_compact,
-    decode_grouped_ranges_f32, decode_grouped_ranges_f64, decode_ranges_batch, decode_submessage,
-    decode_submessage_arrow, decode_submessage_compact,
+    bundle_grib2_messages_slices, classify_grib2_type_of_level, compare_grib_files,
+    decode_batch_f32_file, decode_batch_f64_file, decode_grib_ranges, decode_grib_ranges_arrow,
+    decode_grib_ranges_compact, decode_grouped_ranges_f32, decode_grouped_ranges_f64,
+    decode_ranges_batch, decode_submessage, decode_submessage_arrow, decode_submessage_compact,
     decode_submessage_sliced_payload_with_bitmap, encode_dual_surface_layer,
     encode_grib2_message_with_jump_info, encode_surface_level, extract_submessage_grid,
     extract_submessage_meta, format_uuid_hex, gaussian_latitudes, grid_family_and_name,
-    inspect_grib_headers, jump_decode_from_source, layer_type_of_level_to_grib2_surface,
-    logical_to_physical_ranges, match_scalar_parts, nearest_point_index, nearest_points_with_stats,
-    open_and_resolve_files_parallel, parse_mars_value, parse_remote_index, parse_uuid_hex,
-    plan_bbox_ranges, plan_polygon_ranges, plan_submessage_byte_ranges,
-    plan_submessage_byte_ranges_with_options, probe_file,
+    inspect_grib_headers, jump_decode_from_source, logical_to_physical_ranges, match_scalar_parts,
+    nearest_point_index, nearest_points_with_stats, open_and_resolve_files_parallel,
+    parse_mars_value, parse_remote_index, parse_uuid_hex, plan_bbox_ranges, plan_polygon_ranges,
+    plan_submessage_byte_ranges, plan_submessage_byte_ranges_with_options, probe_file,
     probe_zip_central_directory_from_source_with_options, read_zip_entry_from_source,
     resolve_zip_entry_data_offset, scan_files_metadata_parallel_with_options,
     scan_headers_from_source, step_type_to_stat_proc, uuid_hex_eq, validate_grib_bytes,
@@ -82,18 +81,19 @@ use gribx_core::{
     CompareConfig, DecodeError, DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec,
     ExtendedPdtSpec, FilterClause, FilterConfig, FilterError, FilterPredicate, FilterReport,
     FilterScalarValue, FilterValue, GenVertHeightCoords, GeoPolygon, Grib1EncodeSpec,
-    Grib2EncodeSpec, GribFile, GridCoordinates, GridInfo, GridSpec, InputValues, InspectOptions,
-    JumpInfo, JumpInfoKind, JumpPlan, JumpStats, LambertAzimuthalEqualAreaGrid, LsmConstraint,
-    NearestDecodeStats, NearestPoint, OutputSlice, PackingSpec, PolygonPlan, PositionedFileSource,
-    ProjectionGrid, RangeSpec, RepackConfig, ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid,
-    StatisticalSpec, StretchedRotatedGrid, StretchedRotatedKind, SubmessageByteRange,
-    SubmessageMeta, SubmessageRef, TransverseMercatorGrid, UnstructuredGrid, ValidateFileReport,
-    VirtualChunkRef, VirtualVarSpec, WavelengthIntervalSpec, WhereClause, ZipCentralDirEntry,
-    ZipProbeOptions, DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
+    Grib2EncodeSpec, Grib2LevelSurfaceKind, GribFile, GridCoordinates, GridInfo, GridSpec,
+    InputValues, InspectOptions, JumpInfo, JumpInfoKind, JumpPlan, JumpStats,
+    LambertAzimuthalEqualAreaGrid, LsmConstraint, NearestDecodeStats, NearestPoint, OutputSlice,
+    PackingSpec, PolygonPlan, PositionedFileSource, ProjectionGrid, RangeSpec, RepackConfig,
+    ScanningMode, SectionSpan, SharedBytes, SpaceViewGrid, StatisticalSpec, StretchedRotatedGrid,
+    StretchedRotatedKind, SubmessageByteRange, SubmessageMeta, SubmessageRef,
+    TransverseMercatorGrid, UnstructuredGrid, ValidateFileReport, VirtualChunkRef, VirtualVarSpec,
+    WavelengthIntervalSpec, WhereClause, ZipCentralDirEntry, ZipProbeOptions,
+    DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
 };
 use gribx_registry::{
-    grib2_surface_to_type_of_level, resolve_grib1, resolve_grib2, type_of_level_to_grib2_surface,
-    Grib1Fields, Grib2Fields, Registry, ResolvedMetadata, StepValue,
+    grib2_surfaces_to_type_of_level, resolve_grib1, resolve_grib2, Grib1Fields, Grib2Fields,
+    Registry, ResolvedMetadata, StepValue,
 };
 
 create_exception!(
@@ -9587,9 +9587,9 @@ fn parse_template_overrides(
     {
         let hints = inspect_template_hints(template, sub_index).map_err(encode_err_to_py)?;
         let eff_tol = ov.type_of_level.as_deref().or_else(|| {
-            hints
-                .type_of_first_fixed_surface
-                .and_then(grib2_surface_to_type_of_level)
+            hints.type_of_first_fixed_surface.and_then(|t1| {
+                grib2_surfaces_to_type_of_level(t1, hints.type_of_second_fixed_surface)
+            })
         });
         let looked = reg
             .lookup_grib2_param(short_name.as_deref(), param_id, eff_tol)
@@ -9828,36 +9828,56 @@ fn parse_grib2_encode_spec(
         }
     } else {
         let tol = type_of_level.as_deref().unwrap_or("surface");
-        if layer_type_of_level_to_grib2_surface(tol).is_some() {
-            let top = dict_opt_f64(d, &["topLevel"])?.or(level_val).unwrap_or(0.0);
-            let bottom = dict_opt_f64(d, &["bottomLevel"])?.unwrap_or(top);
-            let (t1, sf1, sv1, t2, sf2, sv2) = encode_dual_surface_layer(tol, top, bottom)
-                .ok_or_else(|| {
-                    PyValueError::new_err(format!("failed to encode dual-surface layer '{tol}'"))
-                })?;
-            spec.type_of_first_fixed_surface = t1;
-            spec.scale_factor_of_first_fixed_surface = sf1;
-            spec.scaled_value_of_first_fixed_surface = sv1;
-            spec.type_of_second_fixed_surface = t2;
-            spec.scale_factor_of_second_fixed_surface = sf2;
-            spec.scaled_value_of_second_fixed_surface = sv2;
-        } else {
-            let (surf, mult) = type_of_level_to_grib2_surface(tol).ok_or_else(|| {
-                PyValueError::new_err(format!("unsupported GRIB2 typeOfLevel '{tol}'"))
-            })?;
-            spec.type_of_first_fixed_surface = surf;
-            let lvl = level_val.unwrap_or(0.0);
-            let (sf, sv) = encode_surface_level(lvl * mult, surf, spec.production_status)
-                .map_err(encode_err_to_py)?;
-            spec.scale_factor_of_first_fixed_surface =
-                dict_opt_i64(d, &["scaleFactorOfFirstFixedSurface"])?
-                    .map(|v| {
-                        i8::try_from(v).map_err(|_| PyValueError::new_err("scaleFactor1 out of i8"))
-                    })
-                    .transpose()?
-                    .or(sf);
-            spec.scaled_value_of_first_fixed_surface =
-                dict_opt_u32(d, &["scaledValueOfFirstFixedSurface"])?.or(sv);
+        match classify_grib2_type_of_level(tol) {
+            Some(Grib2LevelSurfaceKind::DualValueless { first, second }) => {
+                spec.type_of_first_fixed_surface = first;
+                spec.scale_factor_of_first_fixed_surface = None;
+                spec.scaled_value_of_first_fixed_surface = None;
+                spec.type_of_second_fixed_surface = second;
+                spec.scale_factor_of_second_fixed_surface = None;
+                spec.scaled_value_of_second_fixed_surface = None;
+            }
+            Some(Grib2LevelSurfaceKind::Layer { .. }) => {
+                let top = dict_opt_f64(d, &["topLevel"])?.or(level_val).unwrap_or(0.0);
+                let bottom = dict_opt_f64(d, &["bottomLevel"])?.unwrap_or(top);
+                let (t1, sf1, sv1, t2, sf2, sv2) = encode_dual_surface_layer(tol, top, bottom)
+                    .ok_or_else(|| {
+                        PyValueError::new_err(format!(
+                            "failed to encode dual-surface layer '{tol}'"
+                        ))
+                    })?;
+                spec.type_of_first_fixed_surface = t1;
+                spec.scale_factor_of_first_fixed_surface = sf1;
+                spec.scaled_value_of_first_fixed_surface = sv1;
+                spec.type_of_second_fixed_surface = t2;
+                spec.scale_factor_of_second_fixed_surface = sf2;
+                spec.scaled_value_of_second_fixed_surface = sv2;
+            }
+            Some(Grib2LevelSurfaceKind::Single {
+                surface,
+                multiplier,
+            }) => {
+                spec.type_of_first_fixed_surface = surface;
+                let lvl = level_val.unwrap_or(0.0);
+                let (sf, sv) =
+                    encode_surface_level(lvl * multiplier, surface, spec.production_status)
+                        .map_err(encode_err_to_py)?;
+                spec.scale_factor_of_first_fixed_surface =
+                    dict_opt_i64(d, &["scaleFactorOfFirstFixedSurface"])?
+                        .map(|v| {
+                            i8::try_from(v)
+                                .map_err(|_| PyValueError::new_err("scaleFactor1 out of i8"))
+                        })
+                        .transpose()?
+                        .or(sf);
+                spec.scaled_value_of_first_fixed_surface =
+                    dict_opt_u32(d, &["scaledValueOfFirstFixedSurface"])?.or(sv);
+            }
+            None => {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported GRIB2 typeOfLevel '{tol}'"
+                )));
+            }
         }
     }
 

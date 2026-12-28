@@ -72,6 +72,7 @@ def _base_grid_meta(**extra: Any) -> dict[str, Any]:
         ("cloudBase", 0.0, 2, "cloud_base", "1", True),
         ("cloudTop", 0.0, 3, "cloud_top", "1", True),
         ("maxWind", 0.0, 6, "max_wind", "1", True),
+        ("atmosphere", 0.0, 10, "other", "1", True),
     ],
 )
 def test_single_surface_type_of_level_roundtrip_and_eccodes_parity(
@@ -110,10 +111,11 @@ def test_single_surface_type_of_level_roundtrip_and_eccodes_parity(
     assert vc["coordinate_system"] == expected_cs
     assert vc["units"] == expected_units
 
-    from gribx.hypercube import COORD_ATTRS
+    if tol != "atmosphere":
+        from gribx.hypercube import COORD_ATTRS
 
-    assert tol in COORD_ATTRS
-    assert COORD_ATTRS[tol]["units"] == expected_units
+        assert tol in COORD_ATTRS
+        assert COORD_ATTRS[tol]["units"] == expected_units
 
     # Template cloning override roundtrip from a plain surface message
     tpl = gribx.encode_grib2(vals, **_base_grid_meta(typeOfLevel="surface", level=0.0))
@@ -151,14 +153,17 @@ def test_single_surface_type_of_level_roundtrip_and_eccodes_parity(
 
 
 @pytest.mark.parametrize(
-    ("tol", "top", "bottom", "expected_surf", "expected_cs", "expected_units"),
+    ("tol", "top", "bottom", "expected_surf", "expected_cs", "expected_units", "expected_level"),
     [
-        ("thetaLayer", 300.0, 315.0, 107, "isentropic", "K"),
-        ("generalVerticalLayer", 5.0, 6.0, 150, "generalized_vertical_height", "1"),
-        ("heightAboveSeaLayer", 100.0, 500.0, 102, "altitude", "m"),
-        ("heightAboveGroundLayer", 2.0, 10.0, 103, "height", "m"),
-        ("depthBelowSeaLayer", 5.0, 25.0, 160, "depth", "m"),
-        ("oceanModelLayer", 1.0, 2.0, 168, "ocean_model", "1"),
+        ("thetaLayer", 300.0, 315.0, 107, "isentropic", "K", 300.0),
+        ("generalVerticalLayer", 5.0, 6.0, 150, "generalized_vertical_height", "1", 5.0),
+        ("heightAboveSeaLayer", 100.0, 500.0, 102, "altitude", "m", 100.0),
+        ("heightAboveGroundLayer", 2.0, 10.0, 103, "height", "m", 2.0),
+        ("depthBelowSeaLayer", 5.0, 25.0, 160, "depth", "m", 5.0),
+        ("snowLayer", 1.0, 5.0, 114, "other", "1", 5.0),
+        ("soilLayer", 1.0, 5.0, 151, "other", "1", 5.0),
+        ("seaIceLayer", 1.0, 5.0, 152, "other", "1", 5.0),
+        ("oceanModelLayer", 1.0, 2.0, 168, "ocean_model", "1", 2.0),
     ],
 )
 def test_dual_surface_layer_type_of_level_roundtrip_and_eccodes_parity(
@@ -168,6 +173,7 @@ def test_dual_surface_layer_type_of_level_roundtrip_and_eccodes_parity(
     expected_surf: int,
     expected_cs: str,
     expected_units: str,
+    expected_level: float,
 ) -> None:
     vals = np.linspace(260.0, 295.0, 12, dtype=np.float32).reshape(3, 4)
     kwargs = _base_grid_meta(typeOfLevel=tol, topLevel=top, bottomLevel=bottom)
@@ -186,16 +192,18 @@ def test_dual_surface_layer_type_of_level_roundtrip_and_eccodes_parity(
     assert meta["typeOfLevel"] == tol
     assert meta["topLevel"] == pytest.approx(top)
     assert meta["bottomLevel"] == pytest.approx(bottom)
+    assert meta["level"] == pytest.approx(expected_level)
 
     vc = idx.vertical_coords(index=0)
     assert vc["type_of_level"] == tol
     assert vc["coordinate_system"] == expected_cs
     assert vc["units"] == expected_units
 
-    from gribx.hypercube import COORD_ATTRS
+    if tol not in ("snowLayer", "soilLayer", "seaIceLayer"):
+        from gribx.hypercube import COORD_ATTRS
 
-    assert tol in COORD_ATTRS
-    assert COORD_ATTRS[tol]["units"] == expected_units
+        assert tol in COORD_ATTRS
+        assert COORD_ATTRS[tol]["units"] == expected_units
 
     try:
         import eccodes
@@ -209,6 +217,7 @@ def test_dual_surface_layer_type_of_level_roundtrip_and_eccodes_parity(
         assert eccodes.codes_get_long(gid, "typeOfSecondFixedSurface") == expected_surf
         assert eccodes.codes_get(gid, "topLevel") == pytest.approx(top)
         assert eccodes.codes_get(gid, "bottomLevel") == pytest.approx(bottom)
+        assert eccodes.codes_get(gid, "level") == pytest.approx(expected_level)
     finally:
         eccodes.codes_release(gid)
 
@@ -344,5 +353,127 @@ def test_xarray_to_grib_and_open_dataset_level_roundtrip(tmp_path: Any) -> None:
             np.testing.assert_allclose(ds.coords[level_dim].values, coords_vals)
             assert ds.coords[level_dim].attrs["units"] == exp_units
             assert ds.coords[level_dim].attrs["positive"] == exp_pos
+        finally:
+            ds.close()
+
+
+def test_entire_atmosphere_atmosphere_and_bottom_aliased_layers_parity(tmp_path: Any) -> None:
+    xr = pytest.importorskip("xarray")
+    eccodes = pytest.importorskip("eccodes")
+    cfgrib = pytest.importorskip("cfgrib")
+
+    vals = np.linspace(260.0, 295.0, 12, dtype=np.float32).reshape(3, 4)
+
+    # 1. entireAtmosphere direct + template-cloned (including parameter disambiguation for tcc)
+    raw_entire = gribx.encode_grib2(
+        vals, **_base_grid_meta(shortName="tcc", typeOfLevel="entireAtmosphere")
+    )
+    tpl_pl = gribx.encode_grib2(
+        vals, **_base_grid_meta(shortName="t", typeOfLevel="isobaricInhPa", level=500.0)
+    )
+    cloned_entire = gribx.encode_grib2(
+        vals, template=tpl_pl, shortName="tcc", typeOfLevel="entireAtmosphere"
+    )
+    cloned_entire_from_entire = gribx.encode_grib2(
+        vals, template=raw_entire, shortName="tcwv"
+    )
+    assert gribx.GribIndex.from_bytes(cloned_entire_from_entire).meta_one(0)["shortName"] == "tcwv"
+
+    for msg in (raw_entire, cloned_entire):
+        s4 = _extract_sec4(msg)
+        assert s4[22] == 1
+        assert s4[23:28] == b"\xff" * 5
+        assert s4[28] == 8
+        assert s4[29:34] == b"\xff" * 5
+        meta = gribx.GribIndex.from_bytes(msg).meta_one(0)
+        assert meta["typeOfLevel"] == "entireAtmosphere"
+        assert meta["level"] == 0.0
+        assert meta["topLevel"] == 0.0
+        assert meta["bottomLevel"] == 0.0
+
+        gid = eccodes.codes_new_from_message(msg)
+        try:
+            assert eccodes.codes_get(gid, "typeOfLevel") == "entireAtmosphere"
+            assert eccodes.codes_get_long(gid, "typeOfFirstFixedSurface") == 1
+            assert eccodes.codes_is_missing(gid, "scaleFactorOfFirstFixedSurface")
+            assert eccodes.codes_is_missing(gid, "scaledValueOfFirstFixedSurface")
+            assert eccodes.codes_get_long(gid, "typeOfSecondFixedSurface") == 8
+            assert eccodes.codes_is_missing(gid, "scaleFactorOfSecondFixedSurface")
+            assert eccodes.codes_is_missing(gid, "scaledValueOfSecondFixedSurface")
+            assert eccodes.codes_get(gid, "level") == 0
+        finally:
+            eccodes.codes_release(gid)
+
+    # 2. atmosphere (surface code 10, t2=255)
+    raw_atmo = gribx.encode_grib2(vals, **_base_grid_meta(typeOfLevel="atmosphere"))
+    s4_atmo = _extract_sec4(raw_atmo)
+    assert s4_atmo[22] == 10
+    assert s4_atmo[23:28] == b"\xff" * 5
+    assert s4_atmo[28] == 255
+    assert s4_atmo[29:34] == b"\xff" * 5
+    gid_atmo = eccodes.codes_new_from_message(raw_atmo)
+    try:
+        assert eccodes.codes_get(gid_atmo, "typeOfLevel") == "atmosphere"
+        assert eccodes.codes_get_long(gid_atmo, "typeOfFirstFixedSurface") == 10
+        assert eccodes.codes_get_long(gid_atmo, "typeOfSecondFixedSurface") == 255
+        assert eccodes.codes_get(gid_atmo, "level") == 0
+    finally:
+        eccodes.codes_release(gid_atmo)
+
+    # Compare open_dataset coords vs cfgrib for entireAtmosphere and atmosphere
+    for tol, raw_msg in [("entireAtmosphere", raw_entire), ("atmosphere", raw_atmo)]:
+        p = tmp_path / f"{tol}.grib2"
+        p.write_bytes(raw_msg)
+        ds_gx = gribx.open_dataset(p)
+        ds_cf = cfgrib.open_dataset(p, indexpath="")
+        try:
+            assert tol in ds_gx.coords
+            assert tol in ds_cf.coords
+            assert float(ds_gx.coords[tol].values) == pytest.approx(float(ds_cf.coords[tol].values))
+        finally:
+            ds_gx.close()
+            ds_cf.close()
+
+    # 3. Bottom-aliased layers: snowLayer (114), soilLayer (151), seaIceLayer (152), oceanModelLayer (168)
+    for tol in ("snowLayer", "soilLayer", "seaIceLayer", "oceanModelLayer"):
+        m1 = gribx.encode_grib2(vals, **_base_grid_meta(typeOfLevel=tol, topLevel=1.0, bottomLevel=5.0))
+        m2 = gribx.encode_grib2(vals + 1.0, **_base_grid_meta(typeOfLevel=tol, topLevel=5.0, bottomLevel=10.0))
+        bundle = m1 + m2
+
+        assert len(gribx.GribIndex.from_bytes(m1, filter_by_keys={"level": 5.0})) == 1
+        assert len(gribx.GribIndex.from_bytes(m1, filter_by_keys={"level": 1.0})) == 0
+        assert len(gribx.GribIndex.from_bytes(m1, filter_by_keys={"topLevel": 1.0})) == 1
+        assert len(gribx.GribIndex.from_bytes(m1, filter_by_keys={"bottomLevel": 5.0})) == 1
+
+        p = tmp_path / f"{tol}.grib2"
+        p.write_bytes(bundle)
+        ds_gx = gribx.open_dataset(p)
+        ds_cf = cfgrib.open_dataset(p, indexpath="")
+        try:
+            assert tol in ds_gx.coords
+            assert tol in ds_cf.coords
+            np.testing.assert_allclose(ds_gx.coords[tol].values, [5.0, 10.0])
+            np.testing.assert_allclose(ds_gx.coords[tol].values, ds_cf.coords[tol].values)
+        finally:
+            ds_gx.close()
+            ds_cf.close()
+
+    # 4. xarray to_grib -> open_dataset round-trip for atmosphere and entireAtmosphere
+    lats = np.array([10.0, 5.0, 0.0], dtype=np.float64)
+    lons = np.array([0.0, 5.0, 10.0, 15.0], dtype=np.float64)
+    for tol, sn in [("atmosphere", "t"), ("entireAtmosphere", "tcc")]:
+        da = xr.DataArray(
+            vals,
+            dims=("latitude", "longitude"),
+            coords={"latitude": lats, "longitude": lons},
+            name=sn,
+            attrs={"GRIB_typeOfLevel": tol},
+        )
+        out_p = tmp_path / f"roundtrip_{tol}.grib2"
+        gribx.to_grib(da, out_p)
+        ds = gribx.open_dataset(out_p)
+        try:
+            assert tol in ds.coords
+            assert float(ds.coords[tol].values) == 0.0
         finally:
             ds.close()

@@ -3,7 +3,6 @@
 //! multi-submessage selection, and Section 5 packing inheritance) and re-encodes
 //! Sections 5/6/7 with updated values.
 
-use gribx_registry::loader::type_of_level_to_grib2_surface;
 use gribx_registry::time::{add_seconds_to_datetime, grib2_unit_to_seconds};
 
 use crate::bitstream::{signed1_opt, signed2, signed4, signed4_opt, u16_be, u32_be, u64_be};
@@ -12,7 +11,8 @@ use crate::encode::packing::{
     encode_signed1, encode_signed4, estimate_sections_5_6_7_len, InputValues, PackingSpec,
 };
 use crate::encode::sections::{
-    build_section0, encode_surface_level, is_valueless_grib2_surface, step_type_to_stat_proc,
+    build_section0, classify_grib2_type_of_level, encode_surface_level, is_valueless_grib2_surface,
+    step_type_to_stat_proc, Grib2LevelSurfaceKind,
 };
 use crate::error::EncodeError;
 use crate::grid::{parse_grib2_gen_vert_height_coords_with_surface, parse_grib2_grid};
@@ -226,6 +226,7 @@ pub struct TemplateHints {
     pub centre: u16,
     pub pdt: u16,
     pub type_of_first_fixed_surface: Option<u8>,
+    pub type_of_second_fixed_surface: Option<u8>,
     pub step_type: Option<&'static str>,
 }
 
@@ -415,6 +416,8 @@ pub fn inspect_template_hints(
     let layout_opt = crate::pdt_ext::compute_grib2_pdt_layout(tpl.sec4).ok();
     let type_of_first_fixed_surface =
         layout_opt.and_then(|layout| layout.surf_pos.and_then(|p| tpl.sec4.get(p).copied()));
+    let type_of_second_fixed_surface =
+        layout_opt.and_then(|layout| layout.surf_pos.and_then(|p| tpl.sec4.get(p + 6).copied()));
     let step_type = if let Some(stat_pos) = layout_opt.and_then(|l| l.stat_pos) {
         if tpl.sec4.len() >= stat_pos + 13 {
             stat_proc_to_step_type(tpl.sec4[stat_pos + 12])
@@ -432,6 +435,7 @@ pub fn inspect_template_hints(
         centre,
         pdt,
         type_of_first_fixed_surface,
+        type_of_second_fixed_surface,
         step_type,
     })
 }
@@ -1353,40 +1357,60 @@ fn patch_section4(
         let second_was_pa = orig_t2 == 100 && isobaric_surface_is_pa(s4, surf_pos + 6);
 
         if let Some(tol) = overrides.type_of_level.as_deref() {
-            let (surf_type, mult, is_layer) = if let Some((s, m)) =
-                type_of_level_to_grib2_surface(tol)
-            {
-                (s, m, false)
-            } else if let Some((s, m)) = crate::pdt_ext::layer_type_of_level_to_grib2_surface(tol) {
-                (s, m, true)
-            } else {
-                return Err(EncodeError::InvalidParameter {
-                    msg: format!("unsupported GRIB2 typeOfLevel '{tol}'"),
-                });
-            };
-            s4[surf_pos] = surf_type;
-            if let Some(lvl) = overrides.level {
-                let (sf, sv) = encode_surface_level(lvl * mult, surf_type, production_status)?;
-                s4[surf_pos + 1] = match sf {
-                    Some(v) => encode_signed1(v as i64)?,
-                    None => 0xff,
-                };
-                s4[surf_pos + 2..surf_pos + 6]
-                    .copy_from_slice(&sv.unwrap_or(0xffff_ffff).to_be_bytes());
-            } else if is_valueless_grib2_surface(surf_type) || (surf_type == 150 && orig_t1 != 150)
-            {
-                s4[surf_pos + 1] = 0xff;
-                s4[surf_pos + 2..surf_pos + 6].fill(0xff);
-            }
-            if is_layer {
-                let prev_t2 = s4[surf_pos + 6];
-                s4[surf_pos + 6] = surf_type;
-                if prev_t2 != surf_type {
+            match classify_grib2_type_of_level(tol) {
+                Some(Grib2LevelSurfaceKind::DualValueless { first, second }) => {
+                    s4[surf_pos] = first;
+                    s4[surf_pos + 1..surf_pos + 6].fill(0xff);
+                    s4[surf_pos + 6] = second;
                     s4[surf_pos + 7..surf_pos + 12].fill(0xff);
                 }
-            } else {
-                // Switching to a single-surface level clears the second fixed surface.
-                s4[surf_pos + 6..surf_pos + 12].fill(0xff);
+                Some(
+                    kind @ (Grib2LevelSurfaceKind::Single { .. }
+                    | Grib2LevelSurfaceKind::Layer { .. }),
+                ) => {
+                    let (surf_type, mult, is_layer) = match kind {
+                        Grib2LevelSurfaceKind::Single {
+                            surface,
+                            multiplier,
+                        } => (surface, multiplier, false),
+                        Grib2LevelSurfaceKind::Layer {
+                            surface,
+                            multiplier,
+                        } => (surface, multiplier, true),
+                        Grib2LevelSurfaceKind::DualValueless { .. } => unreachable!(),
+                    };
+                    s4[surf_pos] = surf_type;
+                    if let Some(lvl) = overrides.level {
+                        let (sf, sv) =
+                            encode_surface_level(lvl * mult, surf_type, production_status)?;
+                        s4[surf_pos + 1] = match sf {
+                            Some(v) => encode_signed1(v as i64)?,
+                            None => 0xff,
+                        };
+                        s4[surf_pos + 2..surf_pos + 6]
+                            .copy_from_slice(&sv.unwrap_or(0xffff_ffff).to_be_bytes());
+                    } else if is_valueless_grib2_surface(surf_type)
+                        || (surf_type == 150 && orig_t1 != 150)
+                    {
+                        s4[surf_pos + 1] = 0xff;
+                        s4[surf_pos + 2..surf_pos + 6].fill(0xff);
+                    }
+                    if is_layer {
+                        let prev_t2 = s4[surf_pos + 6];
+                        s4[surf_pos + 6] = surf_type;
+                        if prev_t2 != surf_type {
+                            s4[surf_pos + 7..surf_pos + 12].fill(0xff);
+                        }
+                    } else {
+                        // Switching to a single-surface level clears the second fixed surface.
+                        s4[surf_pos + 6..surf_pos + 12].fill(0xff);
+                    }
+                }
+                None => {
+                    return Err(EncodeError::InvalidParameter {
+                        msg: format!("unsupported GRIB2 typeOfLevel '{tol}'"),
+                    });
+                }
             }
         } else if let Some(lvl) = overrides.level {
             let surf_type = s4[surf_pos];
@@ -3173,5 +3197,86 @@ mod tests {
             ),
             Err(EncodeError::InvalidTemplate { .. })
         ));
+    }
+
+    #[test]
+    fn template_override_entire_atmosphere_and_atmosphere() {
+        use crate::encode::encode_grib2_message;
+
+        let vals = [270.0_f64, 271.0, 272.0, 273.0];
+        let mut pl_spec = base_spec();
+        pl_spec.grid = GridSpec::RegularLl {
+            ni: 2,
+            nj: 2,
+            lat_first: 10.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 10.0,
+            di: Some(10.0),
+            dj: Some(10.0),
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        pl_spec.type_of_first_fixed_surface = 100;
+        pl_spec.scale_factor_of_first_fixed_surface = Some(0);
+        pl_spec.scaled_value_of_first_fixed_surface = Some(50000);
+        let packing = PackingSpec::Simple {
+            bits_per_value: 16,
+            decimal_scale_factor: 0,
+        };
+        let pl_tpl = encode_grib2_message(&vals[..], &pl_spec, packing).unwrap();
+
+        let to_entire = TemplateOverrides {
+            type_of_level: Some("entireAtmosphere".to_string()),
+            level: Some(0.0),
+            ..Default::default()
+        };
+        let entire_msg = encode_from_template_with_options(
+            &pl_tpl,
+            &vals[..],
+            &to_entire,
+            TemplatePacking::default(),
+            0,
+        )
+        .unwrap();
+        let e_subs = scan_bytes(&entire_msg);
+        let e_s4 = e_subs[0].sections[4].unwrap().slice(&entire_msg);
+        assert_eq!(e_s4[22], 1);
+        assert_eq!(&e_s4[23..28], &[0xff; 5]);
+        assert_eq!(e_s4[28], 8);
+        assert_eq!(&e_s4[29..34], &[0xff; 5]);
+        let e_meta =
+            extract_submessage_meta(&entire_msg, &e_subs[0], Registry::global(), false, true);
+        assert_eq!(e_meta.resolved.type_of_level, "entireAtmosphere");
+        assert_eq!(e_meta.resolved.level, 0.0);
+        let hints = inspect_template_hints(&entire_msg, 0).unwrap();
+        assert_eq!(hints.type_of_first_fixed_surface, Some(1));
+        assert_eq!(hints.type_of_second_fixed_surface, Some(8));
+
+        let to_atmo = TemplateOverrides {
+            type_of_level: Some("atmosphere".to_string()),
+            ..Default::default()
+        };
+        let atmo_msg = encode_from_template_with_options(
+            &entire_msg,
+            &vals[..],
+            &to_atmo,
+            TemplatePacking::default(),
+            0,
+        )
+        .unwrap();
+        let a_subs = scan_bytes(&atmo_msg);
+        let a_s4 = a_subs[0].sections[4].unwrap().slice(&atmo_msg);
+        assert_eq!(a_s4[22], 10);
+        assert_eq!(&a_s4[23..28], &[0xff; 5]);
+        assert_eq!(a_s4[28], 255);
+        assert_eq!(&a_s4[29..34], &[0xff; 5]);
+        let a_meta =
+            extract_submessage_meta(&atmo_msg, &a_subs[0], Registry::global(), false, true);
+        assert_eq!(a_meta.resolved.type_of_level, "atmosphere");
+        assert_eq!(a_meta.resolved.level, 0.0);
     }
 }

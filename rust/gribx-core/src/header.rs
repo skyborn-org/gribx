@@ -15,8 +15,8 @@ use rayon::prelude::*;
 
 use gribx_registry::time::grib1_date;
 use gribx_registry::{
-    compute_g2_surface_level, resolve_grib1, resolve_grib2, Grib1Fields, Grib2Fields, Registry,
-    ResolvedMetadata, StepValue,
+    compute_g2_level_from_surfaces, compute_g2_surface_level, resolve_grib1, resolve_grib2,
+    Grib1Fields, Grib2Fields, Registry, ResolvedMetadata, StepValue,
 };
 
 use crate::bitstream::{f32_be, signed2_opt, signed4, u16_be, u24_be, u32_be, u64_be};
@@ -2726,7 +2726,13 @@ fn extract_grib2_meta<'a>(
             (None, None, None)
         };
 
-    let top_level = resolved.level;
+    let top_level = compute_g2_surface_level(
+        f.type_of_first_fixed_surface,
+        f.scale_factor_of_first_fixed_surface,
+        f.scaled_value_of_first_fixed_surface,
+        f.production_status,
+    )
+    .0;
     let bottom_level = match f.type_of_second_fixed_surface {
         Some(t2) if t2 != 255 => {
             compute_g2_surface_level(
@@ -3355,7 +3361,27 @@ fn eval_tier1(
                     EvalVal::undef()
                 }
             }
-            Tier1Key::Level | Tier1Key::TopLevel => {
+            Tier1Key::Level => {
+                let lvl = if sub.edition == 1 {
+                    let (level, top_level, _) = parse_grib1_level_fields(sec1);
+                    top_level.unwrap_or_else(|| level.unwrap_or(0)) as f64
+                } else {
+                    let t1 = *pdt_cache.get_or_insert_with(|| tier1_pdt_view(sec4));
+                    let ps = if sec1.len() >= 21 { sec1[19] as i64 } else { 0 };
+                    compute_g2_level_from_surfaces(
+                        t1.type_of_first_fixed_surface,
+                        t1.scale_factor_of_first_fixed_surface,
+                        t1.scaled_value_of_first_fixed_surface,
+                        t1.type_of_second_fixed_surface,
+                        t1.scale_factor_of_second_fixed_surface,
+                        t1.scaled_value_of_second_fixed_surface,
+                        ps,
+                    )
+                    .0
+                };
+                cast_f64(lvl, *cast)
+            }
+            Tier1Key::TopLevel => {
                 let lvl = if sub.edition == 1 {
                     let (level, top_level, _) = parse_grib1_level_fields(sec1);
                     top_level.unwrap_or_else(|| level.unwrap_or(0)) as f64
@@ -7094,5 +7120,83 @@ mod tests {
         let meta_m =
             &GribFile::from_bytes(msg_m).resolve_all_meta(Registry::global(), false, false)[0];
         assert_eq!(meta_m.paleontological_offset, None);
+    }
+
+    #[test]
+    fn bottom_aliased_layers_separate_top_level_and_tier1_level_filtering() {
+        use crate::encode::{encode_grib2_message, Grib2EncodeSpec, GridSpec, PackingSpec};
+
+        let mut spec = Grib2EncodeSpec::default();
+        spec.grid = GridSpec::RegularLl {
+            ni: 2,
+            nj: 2,
+            lat_first: 10.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 10.0,
+            di: Some(10.0),
+            dj: Some(10.0),
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        let vals = [1.0_f64, 2.0, 3.0, 4.0];
+        let packing = PackingSpec::Simple {
+            bits_per_value: 16,
+            decimal_scale_factor: 0,
+        };
+
+        for (code, expected_tol) in [
+            (114u8, "snowLayer"),
+            (151u8, "soilLayer"),
+            (152u8, "seaIceLayer"),
+            (168u8, "oceanModelLayer"),
+        ] {
+            spec.type_of_first_fixed_surface = code;
+            spec.scale_factor_of_first_fixed_surface = Some(0);
+            spec.scaled_value_of_first_fixed_surface = Some(1);
+            spec.type_of_second_fixed_surface = code;
+            spec.scale_factor_of_second_fixed_surface = Some(0);
+            spec.scaled_value_of_second_fixed_surface = Some(5);
+
+            let msg = encode_grib2_message(&vals[..], &spec, packing).unwrap();
+            let gf = GribFile::from_bytes(msg);
+            let meta = &gf.resolve_all_meta(Registry::global(), false, false)[0];
+            assert_eq!(meta.resolved.type_of_level, expected_tol);
+            assert_eq!(meta.top_level, 1.0);
+            assert_eq!(meta.bottom_level, 5.0);
+            assert_eq!(meta.resolved.level, 5.0);
+
+            let pred_level_5 =
+                FilterPredicate::new(vec![FilterClause::eq_float("level", 5.0).unwrap()]);
+            let pred_level_1 =
+                FilterPredicate::new(vec![FilterClause::eq_float("level", 1.0).unwrap()]);
+            let pred_top_1 =
+                FilterPredicate::new(vec![FilterClause::eq_float("topLevel", 1.0).unwrap()]);
+            let pred_bot_5 =
+                FilterPredicate::new(vec![FilterClause::eq_float("bottomLevel", 5.0).unwrap()]);
+            assert_eq!(
+                gf.resolve_metadata_filtered(Registry::global(), false, false, &pred_level_5)
+                    .len(),
+                1
+            );
+            assert_eq!(
+                gf.resolve_metadata_filtered(Registry::global(), false, false, &pred_level_1)
+                    .len(),
+                0
+            );
+            assert_eq!(
+                gf.resolve_metadata_filtered(Registry::global(), false, false, &pred_top_1)
+                    .len(),
+                1
+            );
+            assert_eq!(
+                gf.resolve_metadata_filtered(Registry::global(), false, false, &pred_bot_5)
+                    .len(),
+                1
+            );
+        }
     }
 }
