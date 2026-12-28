@@ -534,3 +534,215 @@ def test_multifile_filter_and_repack_preserve_unstructured_and_vgrid_uuids(tmp_p
         idx_tpl.decode_one(0),
         atol=1e-2,
     )
+
+
+def test_filter_set_typeoflevel_surfaces_layers_general_vertical_and_eccodes_parity(
+    tmp_path: Path,
+) -> None:
+    eccodes = pytest.importorskip("eccodes")
+
+    vals = np.array([[250.0, 251.0], [252.0, 253.0]], dtype=np.float32)
+    msg_500 = gribx.encode_grib2_message(
+        vals,
+        {
+            "gridType": "regular_ll",
+            "Ni": 2,
+            "Nj": 2,
+            "latitudeOfFirstGridPointInDegrees": 1.0,
+            "latitudeOfLastGridPointInDegrees": 0.0,
+            "longitudeOfFirstGridPointInDegrees": 0.0,
+            "longitudeOfLastGridPointInDegrees": 1.0,
+            "iDirectionIncrementInDegrees": 1.0,
+            "jDirectionIncrementInDegrees": 1.0,
+            "shortName": "t",
+            "typeOfLevel": "isobaricInhPa",
+            "level": 500,
+        },
+    )
+    src = tmp_path / "in_500.grib2"
+    src.write_bytes(msg_500)
+
+    def _ec_keys(raw: bytes) -> dict[str, Any]:
+        gid = eccodes.codes_new_from_message(raw)
+        try:
+            return {
+                "typeOfLevel": eccodes.codes_get(gid, "typeOfLevel"),
+                "t1": eccodes.codes_get_long(gid, "typeOfFirstFixedSurface"),
+                "sf1": eccodes.codes_get(gid, "scaleFactorOfFirstFixedSurface"),
+                "sv1": eccodes.codes_get(gid, "scaledValueOfFirstFixedSurface"),
+                "t2": eccodes.codes_get_long(gid, "typeOfSecondFixedSurface"),
+                "sf2": eccodes.codes_get(gid, "scaleFactorOfSecondFixedSurface"),
+                "sv2": eccodes.codes_get(gid, "scaledValueOfSecondFixedSurface"),
+                "level": eccodes.codes_get(gid, "level"),
+                "NV": eccodes.codes_get(gid, "NV"),
+            }
+        finally:
+            eccodes.codes_release(gid)
+
+    # 1. Parity across single, valueless, layer, and dual-valueless targets.
+    targets = (
+        "surface",
+        "cloudBase",
+        "meanSea",
+        "depthBelowLandLayer",
+        "isobaricLayer",
+        "hybridLayer",
+        "entireAtmosphere",
+    )
+    for tol in targets:
+        gid = eccodes.codes_new_from_message(msg_500)
+        try:
+            eccodes.codes_set(gid, "typeOfLevel", tol)
+            ec_raw = eccodes.codes_get_message(gid)
+        finally:
+            eccodes.codes_release(gid)
+        ec_info = _ec_keys(ec_raw)
+
+        out_sk = tmp_path / f"{tol}_sk.grib2"
+        gribx.filter_grib([str(src)], set_keys={"typeOfLevel": tol}, output=str(out_sk))
+        sk_bytes = out_sk.read_bytes()
+        assert gribx.validate_grib_bytes(sk_bytes, strict=True)["valid"] is True
+        gx_meta = gribx.GribIndex.from_bytes(sk_bytes).meta_one(0)
+        gx_ec_info = _ec_keys(sk_bytes)
+
+        assert gx_meta["typeOfLevel"] == ec_info["typeOfLevel"], tol
+        assert gx_ec_info == ec_info, tol
+
+        out_rules = tmp_path / f"{tol}_rules.grib2"
+        gribx.filter_grib(
+            [str(src)],
+            rules=f'set typeOfLevel = "{tol}"; write "{out_rules}";',
+        )
+        assert out_rules.read_bytes() == sk_bytes
+
+    # "generalVertical" appends NV=6 / 24-byte tail & clears stale sf1/sv1; with level=14 it
+    # matches ecCodes 2.51.0 1:1.
+    out_gv = tmp_path / "generalVertical_sk.grib2"
+    gribx.filter_grib([str(src)], set_keys={"typeOfLevel": "generalVertical"}, output=str(out_gv))
+    gv_bytes = out_gv.read_bytes()
+    assert gribx.validate_grib_bytes(gv_bytes, strict=True)["valid"] is True
+    gv_ec = _ec_keys(gv_bytes)
+    assert gv_ec["typeOfLevel"] == "generalVertical"
+    assert gv_ec["t1"] == 150
+    assert gv_ec["t2"] == 255
+    assert gv_ec["NV"] == 6
+    assert gv_ec["level"] == 0
+
+    gid_gv = eccodes.codes_new_from_message(msg_500)
+    try:
+        eccodes.codes_set(gid_gv, "typeOfLevel", "generalVertical")
+        eccodes.codes_set(gid_gv, "level", 14)
+        ec_gv14 = _ec_keys(eccodes.codes_get_message(gid_gv))
+    finally:
+        eccodes.codes_release(gid_gv)
+    out_gv14 = tmp_path / "generalVertical_lvl14.grib2"
+    gribx.filter_grib(
+        [str(src)],
+        set_keys={"typeOfLevel": "generalVertical", "level": 14},
+        output=str(out_gv14),
+    )
+    gv14_bytes = out_gv14.read_bytes()
+    assert gribx.validate_grib_bytes(gv14_bytes, strict=True)["valid"] is True
+    assert _ec_keys(gv14_bytes) == ec_gv14
+
+    # "atmosphere" clears sf1/sv1 to missing per WMO valueless surface semantics.
+    out_atmo = tmp_path / "atmosphere.grib2"
+    gribx.filter_grib([str(src)], set_keys={"typeOfLevel": "atmosphere"}, output=str(out_atmo))
+    atmo_bytes = out_atmo.read_bytes()
+    assert gribx.validate_grib_bytes(atmo_bytes, strict=True)["valid"] is True
+    atmo_meta = gribx.GribIndex.from_bytes(atmo_bytes).meta_one(0)
+    assert atmo_meta["typeOfLevel"] == "atmosphere"
+    assert atmo_meta["level"] == 0.0
+    atmo_ec = _ec_keys(atmo_bytes)
+    assert atmo_ec["t1"] == 10
+    assert atmo_ec["t2"] == 255
+    assert atmo_ec["level"] == 0
+
+    # 2. Layer typeOfLevel + topLevel + bottomLevel parity (including depthBelowLandLayer).
+    for tol, top_val, bot_val in (
+        ("depthBelowLandLayer", 0, 7),
+        ("isobaricLayer", 500, 850),
+        ("oceanModelLayer", 1, 5),
+    ):
+        gid = eccodes.codes_new_from_message(msg_500)
+        try:
+            eccodes.codes_set(gid, "typeOfLevel", tol)
+            eccodes.codes_set(gid, "topLevel", top_val)
+            eccodes.codes_set(gid, "bottomLevel", bot_val)
+            ec_layer = _ec_keys(eccodes.codes_get_message(gid))
+        finally:
+            eccodes.codes_release(gid)
+
+        out_layer = tmp_path / f"{tol}_bounds.grib2"
+        gribx.filter_grib(
+            [str(src)],
+            set_keys={
+                "typeOfLevel": tol,
+                "topLevel": top_val,
+                "bottomLevel": bot_val,
+            },
+            output=str(out_layer),
+        )
+        layer_bytes = out_layer.read_bytes()
+        assert gribx.validate_grib_bytes(layer_bytes, strict=True)["valid"] is True
+        assert _ec_keys(layer_bytes) == ec_layer
+        m_layer = gribx.GribIndex.from_bytes(layer_bytes).meta_one(0)
+        assert m_layer["typeOfLevel"] == tol
+        assert m_layer["topLevel"] == float(top_val)
+        assert m_layer["bottomLevel"] == float(bot_val)
+
+    # Two-step set bottomLevel on depthBelowLandLayer (whose sf2/sv2 were initially missing).
+    dbl_missing_bot = tmp_path / "depthBelowLandLayer_sk.grib2"
+    dbl_with_bot = tmp_path / "depthBelowLandLayer_bot28.grib2"
+    gribx.filter_grib(
+        [str(dbl_missing_bot)],
+        set_keys={"topLevel": 7, "bottomLevel": 28},
+        output=str(dbl_with_bot),
+    )
+    m_bot = gribx.GribIndex.from_bytes(dbl_with_bot.read_bytes()).meta_one(0)
+    assert m_bot["topLevel"] == 7.0
+    assert m_bot["bottomLevel"] == 28.0
+
+    # 3. generalVertical -> surface strips NV=6 / 24-byte tail cleanly even with repack.
+    gv_path = tmp_path / "generalVertical_sk.grib2"
+    back_path = tmp_path / "surface_from_gv.grib2"
+    gribx.filter_grib(
+        [str(gv_path)],
+        rules=f'set typeOfLevel = "surface"; set packingType = "grid_ieee"; write "{back_path}";',
+    )
+    back_bytes = back_path.read_bytes()
+    assert gribx.validate_grib_bytes(back_bytes, strict=True)["valid"] is True
+    back_ec = _ec_keys(back_bytes)
+    assert back_ec["typeOfLevel"] == "surface"
+    assert back_ec["NV"] == 0
+    assert back_ec["t2"] == 255
+    assert back_ec["level"] == 0
+
+    # 4. Unknown typeOfLevel must raise instead of silently no-oping.
+    with pytest.raises(NotImplementedError, match="unsupported GRIB2 typeOfLevel"):
+        gribx.filter_grib(
+            [str(src)],
+            set_keys={"typeOfLevel": "nonExistentLevel"},
+            output=str(tmp_path / "unknown.grib2"),
+        )
+
+    # 5. validate_grib_bytes rejects truncated t1=150 Section 4.
+    buf = bytearray(msg_500)
+    # Locate Section 4 at 16 + len(S1) + len(S3).
+    s1_len = int.from_bytes(buf[16:20], "big")
+    s3_off = 16 + s1_len
+    s3_len = int.from_bytes(buf[s3_off : s3_off + 4], "big")
+    s4_off = s3_off + s3_len
+    buf[s4_off + 22] = 150
+    rep_nv0 = gribx.validate_grib_bytes(bytes(buf))
+    assert rep_nv0["valid"] is False
+    assert any(
+        i["code"] == "INVALID_SECTION_LENGTH" and i["section"] == 4 for i in rep_nv0["issues"]
+    )
+    buf[s4_off + 5 : s4_off + 7] = (6).to_bytes(2, "big")
+    rep_nv6_short = gribx.validate_grib_bytes(bytes(buf))
+    assert rep_nv6_short["valid"] is False
+    assert any(
+        i["code"] == "INVALID_SECTION_LENGTH" and i["section"] == 4
+        for i in rep_nv6_short["issues"]
+    )

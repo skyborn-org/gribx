@@ -859,6 +859,56 @@ fn surface_supports_nv(surface_type: u8) -> bool {
     matches!(surface_type, 104 | 105 | 118 | 150 | 160)
 }
 
+/// Return `true` when transitioning from `orig_t1` (`old_nv`) to `new_t1` requires
+/// appending or stripping the Section 4 vertical coordinate tail (`patch_sec4_vertical_tail`).
+#[inline]
+pub(crate) fn sec4_vertical_tail_needs_resize(orig_t1: u8, new_t1: u8, old_nv: usize) -> bool {
+    if new_t1 == 150 {
+        !(orig_t1 == 150 && old_nv == 6)
+    } else {
+        old_nv > 0 && orig_t1 != new_t1 && (orig_t1 == 150 || !surface_supports_nv(new_t1))
+    }
+}
+
+/// Patch GRIB2 Section 4 fixed-surface octets (`s4[surf_pos..surf_pos + 12]`) for a
+/// classified `typeOfLevel` transition, returning `(orig_t1, new_t1, old_nv)`.
+pub(crate) fn patch_sec4_fixed_surface_for_type_of_level(
+    s4: &mut [u8],
+    surf_pos: usize,
+    kind: Grib2LevelSurfaceKind,
+) -> (u8, u8, usize) {
+    let orig_t1 = s4[surf_pos];
+    let old_nv = u16_be(&s4[5..7]) as usize;
+    match kind {
+        Grib2LevelSurfaceKind::DualValueless { first, second } => {
+            s4[surf_pos] = first;
+            s4[surf_pos + 1..surf_pos + 6].fill(0xff);
+            s4[surf_pos + 6] = second;
+            s4[surf_pos + 7..surf_pos + 12].fill(0xff);
+        }
+        Grib2LevelSurfaceKind::Single { surface, .. }
+        | Grib2LevelSurfaceKind::Layer { surface, .. } => {
+            let is_layer = matches!(kind, Grib2LevelSurfaceKind::Layer { .. });
+            s4[surf_pos] = surface;
+            if is_valueless_grib2_surface(surface) || (surface == 150 && orig_t1 != 150) {
+                s4[surf_pos + 1] = 0xff;
+                s4[surf_pos + 2..surf_pos + 6].fill(0xff);
+            }
+            if is_layer {
+                let prev_t2 = s4[surf_pos + 6];
+                s4[surf_pos + 6] = surface;
+                if prev_t2 != surface {
+                    s4[surf_pos + 7..surf_pos + 12].fill(0xff);
+                }
+            } else {
+                // Switching to a single-surface level clears the second fixed surface.
+                s4[surf_pos + 6..surf_pos + 12].fill(0xff);
+            }
+        }
+    }
+    (orig_t1, s4[surf_pos], old_nv)
+}
+
 fn strip_sec4_vertical_tail(
     s4: &mut Vec<u8>,
     old_nv: usize,
@@ -880,7 +930,7 @@ fn strip_sec4_vertical_tail(
     Ok(())
 }
 
-fn patch_sec4_vertical_tail(
+pub(crate) fn patch_sec4_vertical_tail(
     s4: &mut Vec<u8>,
     orig_t1: u8,
     new_t1: u8,
@@ -1357,59 +1407,29 @@ fn patch_section4(
         let second_was_pa = orig_t2 == 100 && isobaric_surface_is_pa(s4, surf_pos + 6);
 
         if let Some(tol) = overrides.type_of_level.as_deref() {
-            match classify_grib2_type_of_level(tol) {
-                Some(Grib2LevelSurfaceKind::DualValueless { first, second }) => {
-                    s4[surf_pos] = first;
-                    s4[surf_pos + 1..surf_pos + 6].fill(0xff);
-                    s4[surf_pos + 6] = second;
-                    s4[surf_pos + 7..surf_pos + 12].fill(0xff);
+            let kind =
+                classify_grib2_type_of_level(tol).ok_or_else(|| EncodeError::InvalidParameter {
+                    msg: format!("unsupported GRIB2 typeOfLevel '{tol}'"),
+                })?;
+            patch_sec4_fixed_surface_for_type_of_level(s4, surf_pos, kind);
+            if let Some(lvl) = overrides.level {
+                if let Grib2LevelSurfaceKind::Single {
+                    surface,
+                    multiplier,
                 }
-                Some(
-                    kind @ (Grib2LevelSurfaceKind::Single { .. }
-                    | Grib2LevelSurfaceKind::Layer { .. }),
-                ) => {
-                    let (surf_type, mult, is_layer) = match kind {
-                        Grib2LevelSurfaceKind::Single {
-                            surface,
-                            multiplier,
-                        } => (surface, multiplier, false),
-                        Grib2LevelSurfaceKind::Layer {
-                            surface,
-                            multiplier,
-                        } => (surface, multiplier, true),
-                        Grib2LevelSurfaceKind::DualValueless { .. } => unreachable!(),
+                | Grib2LevelSurfaceKind::Layer {
+                    surface,
+                    multiplier,
+                } = kind
+                {
+                    let (sf, sv) =
+                        encode_surface_level(lvl * multiplier, surface, production_status)?;
+                    s4[surf_pos + 1] = match sf {
+                        Some(v) => encode_signed1(v as i64)?,
+                        None => 0xff,
                     };
-                    s4[surf_pos] = surf_type;
-                    if let Some(lvl) = overrides.level {
-                        let (sf, sv) =
-                            encode_surface_level(lvl * mult, surf_type, production_status)?;
-                        s4[surf_pos + 1] = match sf {
-                            Some(v) => encode_signed1(v as i64)?,
-                            None => 0xff,
-                        };
-                        s4[surf_pos + 2..surf_pos + 6]
-                            .copy_from_slice(&sv.unwrap_or(0xffff_ffff).to_be_bytes());
-                    } else if is_valueless_grib2_surface(surf_type)
-                        || (surf_type == 150 && orig_t1 != 150)
-                    {
-                        s4[surf_pos + 1] = 0xff;
-                        s4[surf_pos + 2..surf_pos + 6].fill(0xff);
-                    }
-                    if is_layer {
-                        let prev_t2 = s4[surf_pos + 6];
-                        s4[surf_pos + 6] = surf_type;
-                        if prev_t2 != surf_type {
-                            s4[surf_pos + 7..surf_pos + 12].fill(0xff);
-                        }
-                    } else {
-                        // Switching to a single-surface level clears the second fixed surface.
-                        s4[surf_pos + 6..surf_pos + 12].fill(0xff);
-                    }
-                }
-                None => {
-                    return Err(EncodeError::InvalidParameter {
-                        msg: format!("unsupported GRIB2 typeOfLevel '{tol}'"),
-                    });
+                    s4[surf_pos + 2..surf_pos + 6]
+                        .copy_from_slice(&sv.unwrap_or(0xffff_ffff).to_be_bytes());
                 }
             }
         } else if let Some(lvl) = overrides.level {

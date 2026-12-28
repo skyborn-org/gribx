@@ -28,6 +28,11 @@ use crate::bitstream::{
     signed1_opt, signed4, u16_be, u24_be, u32_be, u32_opt, u64_be, OutputSlice,
 };
 use crate::decode::{decode_submessage, DecodeOptions};
+use crate::encode::sections::is_valueless_grib2_surface;
+use crate::encode::template::{
+    patch_sec4_fixed_surface_for_type_of_level, patch_sec4_vertical_tail,
+    sec4_vertical_tail_needs_resize, TemplateOverrides,
+};
 use crate::encode::{
     append_spectral_complex_sections_5_6_7, append_spectral_ieee_sections_5_6_7,
     append_spectral_simple_sections_5_6_7, build_section0, classify_grib2_type_of_level,
@@ -1059,7 +1064,7 @@ fn compute_grib2_surface_level(
     scaled_value: Option<i64>,
     production_status: i64,
 ) -> Option<f64> {
-    if surf_type == 255 || scaled_value.is_none() {
+    if surf_type == 255 {
         return None;
     }
     Some(
@@ -4401,18 +4406,64 @@ impl<'a> EvalExecState<'a> {
             }
             Some(ResolvedKeyId::TypeOfLevel) => {
                 let tol = lit_to_str(&lit);
-                if k_mut.edition == 1
-                    && lookup_grib1_type_of_level(
+                if k_mut.edition == 1 {
+                    if lookup_grib1_type_of_level(
                         self.reg,
                         k_mut.centre_code,
                         k_mut.sub_centre,
                         &tol,
                     )
                     .is_none()
-                {
-                    return Err(FilterError::Unsupported {
-                        msg: format!("unsupported GRIB1 typeOfLevel '{tol}'"),
-                    });
+                    {
+                        return Err(FilterError::Unsupported {
+                            msg: format!("unsupported GRIB1 typeOfLevel '{tol}'"),
+                        });
+                    }
+                } else {
+                    let kind = classify_grib2_type_of_level(&tol).ok_or_else(|| {
+                        FilterError::Unsupported {
+                            msg: format!("unsupported GRIB2 typeOfLevel '{tol}'"),
+                        }
+                    })?;
+                    match kind {
+                        Grib2LevelSurfaceKind::DualValueless { .. } => {
+                            k_mut.level = 0.0;
+                            k_mut.top_level = Some(0);
+                            k_mut.bottom_level = Some(0);
+                        }
+                        Grib2LevelSurfaceKind::Single { surface, .. } => {
+                            let is_new_gv = surface == 150
+                                && !matches!(
+                                    self.interner.resolve(k_mut.type_of_level),
+                                    "generalVertical" | "generalVerticalLayer"
+                                );
+                            if is_valueless_grib2_surface(surface) || is_new_gv {
+                                k_mut.level = 0.0;
+                                k_mut.top_level = Some(0);
+                            }
+                            k_mut.bottom_level = None;
+                        }
+                        Grib2LevelSurfaceKind::Layer { surface, .. } => {
+                            let prev_tol = self.interner.resolve(k_mut.type_of_level);
+                            if surface == 150
+                                && !matches!(prev_tol, "generalVertical" | "generalVerticalLayer")
+                            {
+                                k_mut.level = 0.0;
+                                k_mut.top_level = Some(0);
+                            }
+                            let prev_t2 =
+                                classify_grib2_type_of_level(prev_tol).and_then(|pk| match pk {
+                                    Grib2LevelSurfaceKind::Layer { surface: ps, .. } => Some(ps),
+                                    Grib2LevelSurfaceKind::Single { .. } => None,
+                                    Grib2LevelSurfaceKind::DualValueless { second, .. } => {
+                                        Some(second)
+                                    }
+                                });
+                            if k_mut.bottom_level.is_none() || prev_t2 != Some(surface) {
+                                k_mut.bottom_level = Some(0);
+                            }
+                        }
+                    }
                 }
                 k_mut.type_of_level = self.interner.intern(&tol);
                 self.mutations.push(MutationOp::SetTypeOfLevel(tol));
@@ -6316,10 +6367,22 @@ fn process_mutating_job(
         || job.dec_scale_override.is_some();
 
     if single_sub.edition == 2 {
+        let len_before = msg_buf.len();
         apply_grib2_mutations(&mut msg_buf, single_sub, &job.mutations, reg)?;
         if !needs_repack {
             return Ok(msg_buf);
         }
+        let subs_repack;
+        let repack_sub = if msg_buf.len() != len_before {
+            subs_repack = scan_bytes(&msg_buf);
+            subs_repack
+                .first()
+                .ok_or_else(|| FilterError::InvalidConfig {
+                    msg: "mutated GRIB2 message failed structural rescan".to_string(),
+                })?
+        } else {
+            single_sub
+        };
         let target_packing = job
             .packing_override
             .as_deref()
@@ -6332,7 +6395,7 @@ fn process_mutating_job(
         let mut os = OutputSlice::F64(&mut values);
         decode_submessage(
             &msg_buf,
-            single_sub,
+            repack_sub,
             &meta.grid,
             DecodeOptions {
                 missing_value: f64::NAN,
@@ -6349,7 +6412,7 @@ fn process_mutating_job(
         ) {
             return encode_grib2_spectral_from_template(
                 &msg_buf,
-                single_sub,
+                repack_sub,
                 &meta.grid,
                 &values,
                 packing_spec,
@@ -6880,7 +6943,7 @@ fn patch_grib2_ensemble_total_byte(
 }
 
 fn apply_grib2_mutations(
-    msg: &mut [u8],
+    msg: &mut Vec<u8>,
     sub: &SubmessageRef,
     mutations: &[MutationOp],
     reg: &Registry,
@@ -6891,7 +6954,7 @@ fn apply_grib2_mutations(
     let s1_span = sub.sections[1].ok_or_else(|| FilterError::InvalidConfig {
         msg: "GRIB2 message missing Section 1".to_string(),
     })?;
-    let s4_span = sub.sections[4].ok_or_else(|| FilterError::InvalidConfig {
+    let mut s4_span = sub.sections[4].ok_or_else(|| FilterError::InvalidConfig {
         msg: "GRIB2 message missing Section 4".to_string(),
     })?;
 
@@ -6900,12 +6963,13 @@ fn apply_grib2_mutations(
     let mut recompute_stat_end = false;
 
     let get_layout = |cached: &mut Option<crate::pdt_ext::Grib2PdtLayout>,
-                      msg_buf: &[u8]|
+                      msg_buf: &[u8],
+                      span: SectionSpan|
      -> Result<crate::pdt_ext::Grib2PdtLayout, FilterError> {
         if let Some(l) = *cached {
             return Ok(l);
         }
-        let s4 = &msg_buf[s4_span.offset..s4_span.offset + s4_span.len];
+        let s4 = &msg_buf[span.offset..span.offset + span.len];
         let l = compute_grib2_pdt_layout(s4).map_err(|msg| FilterError::Unsupported { msg })?;
         if s4.len() < l.min_body_len {
             return Err(FilterError::InvalidConfig {
@@ -7009,12 +7073,12 @@ fn apply_grib2_mutations(
                 }
             }
             MutationOp::SetForecastTime(ft) => {
-                let layout = get_layout(&mut cached_layout, msg)?;
+                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
                 apply_grib2_forecast_time(msg, s4_span, layout, *ft)?;
                 recompute_stat_end = true;
             }
             MutationOp::SetEndStep(end) => {
-                let layout = get_layout(&mut cached_layout, msg)?;
+                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
                 if let Some(stat_pos) = layout.stat_pos {
                     let ft_pos = layout.ft_pos.ok_or_else(|| FilterError::Unsupported {
                         msg: format!(
@@ -7084,7 +7148,7 @@ fn apply_grib2_mutations(
                 }
             }
             MutationOp::SetLevel(lvl) | MutationOp::SetTopLevel(lvl) => {
-                let layout = get_layout(&mut cached_layout, msg)?;
+                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
                 let surf_pos = layout.surf_pos.ok_or_else(|| FilterError::Unsupported {
                     msg: format!("PDT 4.{} has no fixed-surface level field", layout.pdt),
                 })?;
@@ -7105,7 +7169,7 @@ fn apply_grib2_mutations(
                 )?;
             }
             MutationOp::SetBottomLevel(lvl) => {
-                let layout = get_layout(&mut cached_layout, msg)?;
+                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
                 let surf_pos = layout.surf_pos.ok_or_else(|| FilterError::Unsupported {
                     msg: format!("PDT 4.{} has no fixed-surface level field", layout.pdt),
                 })?;
@@ -7136,44 +7200,59 @@ fn apply_grib2_mutations(
                 )?;
             }
             MutationOp::SetTypeOfLevel(tol) => {
-                let layout = get_layout(&mut cached_layout, msg)?;
+                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
                 let surf_pos = layout.surf_pos.ok_or_else(|| FilterError::Unsupported {
                     msg: format!(
                         "PDT 4.{} has no fixed-surface typeOfLevel field",
                         layout.pdt
                     ),
                 })?;
-                match classify_grib2_type_of_level(tol) {
-                    Some(Grib2LevelSurfaceKind::DualValueless { first, second }) => {
-                        let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                        if surf_pos + 12 <= s4.len() {
-                            s4[surf_pos] = first;
-                            s4[surf_pos + 1..surf_pos + 6].fill(0xff);
-                            s4[surf_pos + 6] = second;
-                            s4[surf_pos + 7..surf_pos + 12].fill(0xff);
+                let kind =
+                    classify_grib2_type_of_level(tol).ok_or_else(|| FilterError::Unsupported {
+                        msg: format!("unsupported GRIB2 typeOfLevel '{tol}'"),
+                    })?;
+                if s4_span.offset + s4_span.len > msg.len() || surf_pos + 12 > s4_span.len {
+                    return Err(FilterError::InvalidConfig {
+                        msg: format!("truncated Section 4 fixed surface in PDT 4.{}", layout.pdt),
+                    });
+                }
+                let (orig_t1, new_t1, old_nv) = patch_sec4_fixed_surface_for_type_of_level(
+                    &mut msg[s4_span.offset..s4_span.offset + s4_span.len],
+                    surf_pos,
+                    kind,
+                );
+                active_isobaric_pa = match kind {
+                    Grib2LevelSurfaceKind::Single { .. } => Some(tol == "isobaricInPa"),
+                    Grib2LevelSurfaceKind::DualValueless { .. }
+                    | Grib2LevelSurfaceKind::Layer { .. } => Some(false),
+                };
+                if sec4_vertical_tail_needs_resize(orig_t1, new_t1, old_nv) {
+                    let mut s4 = msg[s4_span.offset..s4_span.offset + s4_span.len].to_vec();
+                    let pdt_u16 = u16::try_from(layout.pdt).unwrap_or(u16::MAX);
+                    patch_sec4_vertical_tail(
+                        &mut s4,
+                        orig_t1,
+                        new_t1,
+                        old_nv,
+                        layout.min_body_len,
+                        pdt_u16,
+                        &TemplateOverrides::default(),
+                    )?;
+                    let new_s4_len = s4.len();
+                    if new_s4_len != s4_span.len {
+                        msg.splice(s4_span.offset..s4_span.offset + s4_span.len, s4);
+                        s4_span.len = new_s4_len;
+                        if msg.len() >= 16 {
+                            let total_len = msg.len() as u64;
+                            msg[8..16].copy_from_slice(&total_len.to_be_bytes());
                         }
-                        active_isobaric_pa = Some(false);
+                    } else {
+                        msg[s4_span.offset..s4_span.offset + s4_span.len].copy_from_slice(&s4);
                     }
-                    Some(Grib2LevelSurfaceKind::Single { surface, .. }) => {
-                        let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                        if surf_pos < s4.len() {
-                            s4[surf_pos] = surface;
-                        }
-                        active_isobaric_pa = Some(tol == "isobaricInPa");
-                    }
-                    Some(Grib2LevelSurfaceKind::Layer { surface, .. }) => {
-                        let s4 = &mut msg[s4_span.offset..s4_span.offset + s4_span.len];
-                        if surf_pos + 6 < s4.len() {
-                            s4[surf_pos] = surface;
-                            s4[surf_pos + 6] = surface;
-                        }
-                        active_isobaric_pa = Some(false);
-                    }
-                    None => {}
                 }
             }
             MutationOp::SetNumber(num) => {
-                let layout = get_layout(&mut cached_layout, msg)?;
+                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
                 let pos = layout.number_pos.ok_or_else(|| FilterError::Unsupported {
                     msg: format!("PDT 4.{} has no perturbationNumber field", layout.pdt),
                 })?;
@@ -7197,11 +7276,11 @@ fn apply_grib2_mutations(
                 }
             }
             MutationOp::SetTotalNumber(tot) => {
-                let layout = get_layout(&mut cached_layout, msg)?;
+                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
                 patch_grib2_ensemble_total_byte(msg, s4_span, &layout, *tot, false)?;
             }
             MutationOp::SetNumberOfForecastsInEnsemble(tot) => {
-                let layout = get_layout(&mut cached_layout, msg)?;
+                let layout = get_layout(&mut cached_layout, msg, s4_span)?;
                 patch_grib2_ensemble_total_byte(msg, s4_span, &layout, *tot, true)?;
             }
         }
@@ -7214,7 +7293,7 @@ fn apply_grib2_mutations(
         } else {
             -1
         };
-        let layout_opt = match get_layout(&mut cached_layout, msg) {
+        let layout_opt = match get_layout(&mut cached_layout, msg, s4_span) {
             Ok(l) => Some(l),
             Err(e) => {
                 if gribx_registry::dispatch::is_statistical_pdt(pdt_ro) {
@@ -10676,5 +10755,216 @@ mod tests {
             .as_ref()
             .map(|gv| gv.uuid_hex())
             == Some(v_hex.clone())));
+    }
+
+    #[test]
+    fn filter_typeoflevel_surface_layer_and_general_vertical_transitions() {
+        let reg = Registry::global();
+        let dir = TempDir::new("gribx_filter_tol_surfaces");
+
+        let spec = Grib2EncodeSpec {
+            grid: GridSpec::RegularLl {
+                ni: 2,
+                nj: 2,
+                lat_first: 1.0,
+                lat_last: 0.0,
+                lon_first: 0.0,
+                lon_last: 1.0,
+                di: None,
+                dj: None,
+                i_scans_negatively: false,
+                j_scans_positively: false,
+                j_points_are_consecutive: false,
+                alternative_row_scanning: false,
+                uv_relative_to_grid: false,
+            },
+            type_of_first_fixed_surface: 100,
+            scale_factor_of_first_fixed_surface: Some(0),
+            scaled_value_of_first_fixed_surface: Some(50000),
+            type_of_second_fixed_surface: 255,
+            ..Default::default()
+        };
+        let vals = [250.0_f64, 251.0, 252.0, 253.0];
+        let raw = encode_grib2_message(
+            InputValues::F64(&vals),
+            &spec,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+        let src = dir.path.join("in_500hpa.grib2");
+        fs::write(&src, &raw).unwrap();
+
+        // 1. Valueless single surfaces clear sf1/sv1 and reset t2..sv2 to missing.
+        for (tol, expected_t1) in [
+            ("surface", 1u8),
+            ("cloudBase", 2u8),
+            ("meanSea", 101u8),
+            ("atmosphere", 10u8),
+        ] {
+            let out = dir.path.join(format!("{tol}.grib2"));
+            let rules = format!("set typeOfLevel = \"{tol}\";\nwrite \"{}\";", out.display());
+            filter_grib_file(&src, Some(&rules), &FilterConfig::default(), reg).unwrap();
+            let bytes = fs::read(&out).unwrap();
+            let gf = GribFile::from_bytes(bytes.clone());
+            let s4 = gf.submessages()[0].sections[4].unwrap().slice(&bytes);
+            assert_eq!(s4[22], expected_t1, "{tol} t1");
+            assert_eq!(s4[23], 0xff, "{tol} sf1");
+            assert_eq!(&s4[24..28], &[0xff; 4], "{tol} sv1");
+            assert_eq!(s4[28], 255, "{tol} t2");
+            assert_eq!(s4[29], 0xff, "{tol} sf2");
+            assert_eq!(&s4[30..34], &[0xff; 4], "{tol} sv2");
+            let meta = gf.resolve_all_meta(reg, false, false).remove(0);
+            assert_eq!(meta.resolved.type_of_level, tol);
+            assert_eq!(meta.resolved.level, 0.0);
+        }
+
+        // 2. Dual valueless surface ("entireAtmosphere") sets t1=1, t2=8 and clears both sf/sv.
+        let out_ea = dir.path.join("entire_atmo.grib2");
+        let rules_ea = format!(
+            "set typeOfLevel = \"entireAtmosphere\";\nwrite \"{}\";",
+            out_ea.display()
+        );
+        filter_grib_file(&src, Some(&rules_ea), &FilterConfig::default(), reg).unwrap();
+        let bytes_ea = fs::read(&out_ea).unwrap();
+        let gf_ea = GribFile::from_bytes(bytes_ea.clone());
+        let s4_ea = gf_ea.submessages()[0].sections[4].unwrap().slice(&bytes_ea);
+        assert_eq!(s4_ea[22], 1);
+        assert_eq!(s4_ea[23], 0xff);
+        assert_eq!(&s4_ea[24..28], &[0xff; 4]);
+        assert_eq!(s4_ea[28], 8);
+        assert_eq!(s4_ea[29], 0xff);
+        assert_eq!(&s4_ea[30..34], &[0xff; 4]);
+        assert_eq!(
+            gf_ea.resolve_all_meta(reg, false, false)[0]
+                .resolved
+                .type_of_level,
+            "entireAtmosphere"
+        );
+
+        // 3. Layer surfaces set both t1 and t2 and allow set bottomLevel in one or two passes.
+        for (tol, expected_code) in [
+            ("depthBelowLandLayer", 106u8),
+            ("isobaricLayer", 100u8),
+            ("hybridLayer", 105u8),
+            ("oceanModelLayer", 168u8),
+            ("snowLayer", 114u8),
+            ("soilLayer", 151u8),
+            ("seaIceLayer", 152u8),
+        ] {
+            let out_bare = dir.path.join(format!("{tol}_bare.grib2"));
+            let rules_bare = format!(
+                "set typeOfLevel = \"{tol}\";\nwrite \"{}\";",
+                out_bare.display()
+            );
+            filter_grib_file(&src, Some(&rules_bare), &FilterConfig::default(), reg).unwrap();
+            let b_bare = fs::read(&out_bare).unwrap();
+            let gf_bare = GribFile::from_bytes(b_bare.clone());
+            let s4_bare = gf_bare.submessages()[0].sections[4].unwrap().slice(&b_bare);
+            assert_eq!(s4_bare[22], expected_code, "{tol} t1");
+            assert_eq!(s4_bare[28], expected_code, "{tol} t2");
+            assert_eq!(s4_bare[29], 0xff, "{tol} sf2 cleared");
+            assert_eq!(&s4_bare[30..34], &[0xff; 4], "{tol} sv2 cleared");
+            assert_eq!(
+                gf_bare.resolve_all_meta(reg, false, false)[0]
+                    .resolved
+                    .type_of_level,
+                tol
+            );
+
+            // Second pass: set bottomLevel on a layer whose sf2/sv2 were missing must succeed.
+            let out_bot2 = dir.path.join(format!("{tol}_bot2.grib2"));
+            let rules_bot2 = format!(
+                "set topLevel = 1;\nset bottomLevel = 7;\nwrite \"{}\";",
+                out_bot2.display()
+            );
+            filter_grib_file(&out_bare, Some(&rules_bot2), &FilterConfig::default(), reg).unwrap();
+            let meta_bot2 = GribFile::from_bytes(fs::read(&out_bot2).unwrap())
+                .resolve_all_meta(reg, false, false)
+                .remove(0);
+            assert_eq!(meta_bot2.top_level, 1.0, "{tol} two-pass topLevel");
+            assert_eq!(meta_bot2.bottom_level, 7.0, "{tol} two-pass bottomLevel");
+
+            // Single pass: set typeOfLevel + topLevel + bottomLevel together.
+            let out_one = dir.path.join(format!("{tol}_one.grib2"));
+            let rules_one = format!(
+                "set typeOfLevel = \"{tol}\";\nset topLevel = 2;\nset bottomLevel = 9;\nwrite \"{}\";",
+                out_one.display()
+            );
+            filter_grib_file(&src, Some(&rules_one), &FilterConfig::default(), reg).unwrap();
+            let meta_one = GribFile::from_bytes(fs::read(&out_one).unwrap())
+                .resolve_all_meta(reg, false, false)
+                .remove(0);
+            assert_eq!(meta_one.resolved.type_of_level, tol);
+            assert_eq!(meta_one.top_level, 2.0, "{tol} one-pass topLevel");
+            assert_eq!(meta_one.bottom_level, 9.0, "{tol} one-pass bottomLevel");
+        }
+
+        // 4. generalVertical / generalVerticalLayer resize Section 4 (+/-24B) & Section 0 total length.
+        let out_gv = dir.path.join("gv.grib2");
+        let rules_gv = format!(
+            "set typeOfLevel = \"generalVertical\";\nset level = 12;\nwrite \"{}\";",
+            out_gv.display()
+        );
+        filter_grib_file(&src, Some(&rules_gv), &FilterConfig::default(), reg).unwrap();
+        let bytes_gv = fs::read(&out_gv).unwrap();
+        assert_eq!(bytes_gv.len(), raw.len() + 24);
+        assert!(crate::validate::validate_grib_bytes(&bytes_gv, "<gv>", true).valid);
+        let gf_gv = GribFile::from_bytes(bytes_gv.clone());
+        let s4_gv = gf_gv.submessages()[0].sections[4].unwrap().slice(&bytes_gv);
+        assert_eq!(s4_gv.len(), 58);
+        assert_eq!(u16_be(&s4_gv[5..7]), 6);
+        assert_eq!(s4_gv[22], 150);
+        let meta_gv = gf_gv.resolve_all_meta(reg, false, false).remove(0);
+        assert_eq!(meta_gv.resolved.type_of_level, "generalVertical");
+        assert_eq!(meta_gv.resolved.level, 12.0);
+
+        // Transitioning back out of generalVertical to surface strips the 24-byte tail & works with repack.
+        let out_sfc_repack = dir.path.join("sfc_from_gv.grib2");
+        let rules_back = format!(
+            "set typeOfLevel = \"surface\";\nset packingType = \"grid_ieee\";\nwrite \"{}\";",
+            out_sfc_repack.display()
+        );
+        filter_grib_file(&out_gv, Some(&rules_back), &FilterConfig::default(), reg).unwrap();
+        let bytes_back = fs::read(&out_sfc_repack).unwrap();
+        assert!(crate::validate::validate_grib_bytes(&bytes_back, "<back>", true).valid);
+        let gf_back = GribFile::from_bytes(bytes_back.clone());
+        let s4_back = gf_back.submessages()[0].sections[4]
+            .unwrap()
+            .slice(&bytes_back);
+        assert_eq!(s4_back.len(), 34);
+        assert_eq!(u16_be(&s4_back[5..7]), 0);
+        assert_eq!(s4_back[22], 1);
+        assert_eq!(s4_back[23], 0xff);
+        assert_eq!(s4_back[28], 255);
+
+        // generalVerticalLayer sets both surfaces to 150 and appends NV=6 tail.
+        let out_gvl = dir.path.join("gvl.grib2");
+        let rules_gvl = format!(
+            "set typeOfLevel = \"generalVerticalLayer\";\nset topLevel = 5;\nset bottomLevel = 6;\nwrite \"{}\";",
+            out_gvl.display()
+        );
+        filter_grib_file(&src, Some(&rules_gvl), &FilterConfig::default(), reg).unwrap();
+        let bytes_gvl = fs::read(&out_gvl).unwrap();
+        assert_eq!(bytes_gvl.len(), raw.len() + 24);
+        assert!(crate::validate::validate_grib_bytes(&bytes_gvl, "<gvl>", true).valid);
+        let meta_gvl = GribFile::from_bytes(bytes_gvl)
+            .resolve_all_meta(reg, false, false)
+            .remove(0);
+        assert_eq!(meta_gvl.resolved.type_of_level, "generalVerticalLayer");
+        assert_eq!(meta_gvl.top_level, 5.0);
+        assert_eq!(meta_gvl.bottom_level, 6.0);
+
+        // 5. Unknown typeOfLevel fails explicitly instead of silently no-oping.
+        let out_bad = dir.path.join("bad_tol.grib2");
+        let rules_bad = format!(
+            "set typeOfLevel = \"nonExistentSurface\";\nwrite \"{}\";",
+            out_bad.display()
+        );
+        let err = filter_grib_file(&src, Some(&rules_bad), &FilterConfig::default(), reg)
+            .expect_err("unknown typeOfLevel must error");
+        assert!(matches!(err, FilterError::Unsupported { .. }));
     }
 }
