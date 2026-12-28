@@ -676,3 +676,177 @@ def test_g2_isobaric_fractional_hpa_roundtrip_filter_and_xarray(tmp_path: Path) 
     rt_meta = gribx.GribIndex.from_bytes(m_rt).meta_one(0)
     assert rt_meta["typeOfLevel"] == "isobaricInhPa"
     assert rt_meta["level"] == 2.5
+
+
+def test_pdt_51_and_92_to_98_localtime_statistical_and_template_parity(tmp_path: Path) -> None:
+    """PDT 4.51 and 4.92-4.98 match ecCodes metadata, filter pushdown, and Section 4 patching."""
+    eccodes = pytest.importorskip("eccodes")
+    np = pytest.importorskip("numpy")
+
+    for pdt in (51, 92, 93, 94, 95, 96, 97, 98):
+        has_postproc = pdt in (93, 94, 97, 98)
+        has_eps = pdt in (92, 94, 96, 98)
+        has_loc_stat = pdt in (95, 96, 97, 98)
+        tsp_cases = (0, 1, 2, 3) if has_loc_stat else (None,)
+
+        for tsp in tsp_cases:
+            g = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+            try:
+                eccodes.codes_set(g, "centre", 98)
+                eccodes.codes_set(g, "tablesVersion", 34)
+                eccodes.codes_set(g, "productDefinitionTemplateNumber", pdt)
+                eccodes.codes_set(g, "discipline", 0)
+                eccodes.codes_set(g, "parameterCategory", 0)
+                eccodes.codes_set(g, "parameterNumber", 0)
+                eccodes.codes_set(g, "typeOfFirstFixedSurface", 103)
+                eccodes.codes_set(g, "scaleFactorOfFirstFixedSurface", 0)
+                eccodes.codes_set(g, "scaledValueOfFirstFixedSurface", 2)
+                if has_postproc:
+                    eccodes.codes_set(g, "inputProcessIdentifier", 123)
+                    eccodes.codes_set(g, "inputOriginatingCentre", 98)
+                    eccodes.codes_set(g, "typeOfPostProcessing", 7)
+                if has_eps:
+                    eccodes.codes_set(g, "perturbationNumber", 4)
+                    eccodes.codes_set(g, "numberOfForecastsInEnsemble", 20)
+                if has_loc_stat:
+                    assert tsp is not None
+                    eccodes.codes_set(g, "typeOfStatisticalProcessing", tsp)
+                    eccodes.codes_set(g, "indicatorOfUnitForTimeRange", 1)
+                    eccodes.codes_set(g, "lengthOfTimeRange", 6)
+                    eccodes.codes_set(g, "numberOfStatisticallyProcessedFieldsForLocalTime", 3)
+                if pdt != 51:
+                    eccodes.codes_set(g, "localTimeMethod", 1)
+                ni = int(eccodes.codes_get_long(g, "Ni"))
+                nj = int(eccodes.codes_get_long(g, "Nj"))
+                raw = bytes(eccodes.codes_get_message(g))
+            finally:
+                eccodes.codes_release(g)
+
+            g2 = eccodes.codes_new_from_message(raw)
+            try:
+                ec_meta = {
+                    k: eccodes.codes_get(g2, k)
+                    for k in (
+                        "shortName",
+                        "paramId",
+                        "stepType",
+                        "typeOfLevel",
+                        "level",
+                        "number",
+                        "totalNumber",
+                        "inputProcessIdentifier",
+                        "inputOriginatingCentre",
+                        "typeOfPostProcessing",
+                        "typeOfStatisticalProcessing",
+                        "indicatorOfUnitForTimeRange",
+                        "lengthOfTimeRange",
+                        "numberOfStatisticallyProcessedFieldsForLocalTime",
+                        "localTimeMethod",
+                        "numberOfForecastsUsedInLocalTime",
+                    )
+                    if eccodes.codes_is_defined(g2, k)
+                }
+            finally:
+                eccodes.codes_release(g2)
+
+            gx = gribx.GribIndex.from_bytes(raw).meta_one(0)
+            assert gx["shortName"] == ec_meta["shortName"], (pdt, tsp)
+            assert gx["paramId"] == ec_meta["paramId"], (pdt, tsp)
+            assert gx["stepType"] == ec_meta["stepType"] == "instant", (pdt, tsp)
+            assert gx["typeOfLevel"] == ec_meta["typeOfLevel"], (pdt, tsp)
+            assert gx["level"] == float(ec_meta["level"]), (pdt, tsp)
+            if has_eps:
+                assert gx["number"] == ec_meta["number"] == 4
+                assert gx["totalNumber"] == ec_meta["totalNumber"] == 20
+            if has_postproc:
+                assert gx["inputProcessIdentifier"] == 123
+                assert gx["inputOriginatingCentre"] == 98
+                assert gx["typeOfPostProcessing"] == 7
+            if has_loc_stat:
+                assert gx["typeOfStatisticalProcessing"] == ec_meta["typeOfStatisticalProcessing"]
+                assert gx["indicatorOfUnitForTimeRange"] == ec_meta["indicatorOfUnitForTimeRange"]
+                assert gx["lengthOfTimeRange"] == ec_meta["lengthOfTimeRange"] == 6
+                assert (
+                    gx["numberOfStatisticallyProcessedFieldsForLocalTime"]
+                    == ec_meta["numberOfStatisticallyProcessedFieldsForLocalTime"]
+                    == 3
+                )
+            if pdt != 51:
+                assert gx["localTimeMethod"] == ec_meta["localTimeMethod"] == 1
+                assert gx["numberOfForecastsUsedInLocalTime"] == 0
+
+            fbk: dict[str, object] = {"shortName": ec_meta["shortName"]}
+            if has_loc_stat:
+                fbk["typeOfStatisticalProcessing"] = tsp
+                fbk["lengthOfTimeRange"] = 6
+            if has_postproc:
+                fbk["inputProcessIdentifier"] = 123
+                fbk["typeOfPostProcessing"] = 7
+            assert len(gribx.GribIndex.from_bytes(raw, filter_by_keys=fbk)) == 1
+
+            # Template cloning exercises compute_grib2_pdt_layout Section 4 offsets
+            if tsp in (None, 1):
+                vals = np.linspace(270.0, 290.0, nj * ni, dtype=np.float64).reshape(nj, ni)
+                clone_kw: dict[str, object] = {
+                    "template": raw,
+                    "typeOfLevel": "isobaricInhPa",
+                    "level": 850,
+                    "generatingProcessIdentifier": 77,
+                }
+                if pdt == 51:
+                    clone_kw["startStep"] = 12
+                if has_eps:
+                    clone_kw["number"] = 9
+                    clone_kw["totalNumber"] = 30
+                cloned = gribx.encode_grib2(vals, **clone_kw)
+                c_meta = gribx.GribIndex.from_bytes(cloned).meta_one(0)
+                assert c_meta["typeOfLevel"] == "isobaricInhPa"
+                assert c_meta["level"] == 850.0
+                assert c_meta["generatingProcessIdentifier"] == 77
+                if pdt == 51:
+                    assert c_meta["startStep"] == 12
+                if has_eps:
+                    assert c_meta["number"] == 9
+                    assert c_meta["totalNumber"] == 30
+
+                g_chk = eccodes.codes_new_from_message(cloned)
+                try:
+                    assert int(eccodes.codes_get_long(g_chk, "productDefinitionTemplateNumber")) == pdt
+                    assert eccodes.codes_get_string(g_chk, "typeOfLevel") == "isobaricInhPa"
+                    assert float(eccodes.codes_get(g_chk, "level")) == 850.0
+                    assert int(eccodes.codes_get_long(g_chk, "generatingProcessIdentifier")) == 77
+                    if pdt == 51:
+                        assert int(eccodes.codes_get_long(g_chk, "startStep")) == 12
+                    if has_eps:
+                        assert int(eccodes.codes_get_long(g_chk, "perturbationNumber")) == 9
+                        assert int(eccodes.codes_get_long(g_chk, "numberOfForecastsInEnsemble")) == 30
+                    if has_loc_stat:
+                        assert int(eccodes.codes_get_long(g_chk, "typeOfStatisticalProcessing")) == 1
+                        assert int(eccodes.codes_get_long(g_chk, "lengthOfTimeRange")) == 6
+                finally:
+                    eccodes.codes_release(g_chk)
+
+    # Filter mutation on Section 4 level & ensemble number via compute_grib2_pdt_layout
+    g96 = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+    try:
+        eccodes.codes_set(g96, "productDefinitionTemplateNumber", 96)
+        eccodes.codes_set(g96, "typeOfFirstFixedSurface", 100)
+        eccodes.codes_set(g96, "scaleFactorOfFirstFixedSurface", 0)
+        eccodes.codes_set(g96, "scaledValueOfFirstFixedSurface", 50000)
+        eccodes.codes_set(g96, "perturbationNumber", 2)
+        eccodes.codes_set(g96, "numberOfForecastsInEnsemble", 10)
+        eccodes.codes_set(g96, "typeOfStatisticalProcessing", 1)
+        eccodes.codes_set(g96, "lengthOfTimeRange", 6)
+        raw96 = bytes(eccodes.codes_get_message(g96))
+    finally:
+        eccodes.codes_release(g96)
+
+    src96 = tmp_path / "pdt96.grib2"
+    dst96 = tmp_path / "pdt96_mut.grib2"
+    src96.write_bytes(raw96)
+    gribx.filter_grib(src96, output=dst96, set_keys={"level": 700, "number": 5})
+    mut96_meta = gribx.GribIndex.open(str(dst96)).meta_one(0)
+    assert mut96_meta["level"] == 700.0
+    assert mut96_meta["number"] == 5
+    assert mut96_meta["typeOfStatisticalProcessing"] == 1
+    assert mut96_meta["lengthOfTimeRange"] == 6
