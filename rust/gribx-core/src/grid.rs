@@ -901,39 +901,11 @@ fn from_scale_factor_scaled_value(scale_factor: u8, scaled_value: u32) -> Option
 /// spherical default radius `6_367_470.0` m without reading extended scale octets.
 #[inline]
 fn apply_fixed_earth_shape(shape: u8, g: &mut GridInfo) {
-    match shape {
-        0 => {
-            g.earth_is_oblate = false;
-            g.earth_radius_metres = Some(6_367_470.0);
-        }
-        6 => {
-            g.earth_is_oblate = false;
-            g.earth_radius_metres = Some(6_371_229.0);
-        }
-        8 => {
-            g.earth_is_oblate = false;
-            g.earth_radius_metres = Some(6_371_200.0);
-        }
-        2 => {
-            g.earth_is_oblate = true;
-            g.earth_major_axis_metres = Some(6_378_160.0);
-            g.earth_minor_axis_metres = Some(6_356_775.0);
-        }
-        4 | 5 => {
-            g.earth_is_oblate = true;
-            g.earth_major_axis_metres = Some(6_378_137.0);
-            g.earth_minor_axis_metres = Some(6_356_752.314);
-        }
-        9 => {
-            g.earth_is_oblate = true;
-            g.earth_major_axis_metres = Some(6_377_563.396);
-            g.earth_minor_axis_metres = Some(6_356_256.909);
-        }
-        _ => {
-            g.earth_is_oblate = false;
-            g.earth_radius_metres = Some(6_367_470.0);
-        }
-    }
+    let earth = EarthShape::from_fixed_code(shape).unwrap_or(EarthShape::Sphere {
+        shape_code: shape,
+        radius_m: 6_367_470.0,
+    });
+    apply_earth_shape(&earth, g);
 }
 
 /// Parse single-byte GRIB2 `shapeOfTheEarth` (`sec3[14]`) for templates such as
@@ -3077,11 +3049,16 @@ pub fn vertical_coordinate_system_and_units(type_of_level: &str) -> (&'static st
         "isobaricInhPa" => ("isobaric", "hPa"),
         "isobaricInPa" | "isobaricLayer" => ("isobaric", "Pa"),
         "heightAboveGround" | "heightAboveGroundLayer" => ("height", "m"),
+        "heightAboveSea" | "heightAboveSeaLayer" => ("altitude", "m"),
         "surface" => ("surface", "1"),
         "meanSea" => ("mean_sea", "1"),
+        "cloudBase" => ("cloud_base", "1"),
+        "cloudTop" => ("cloud_top", "1"),
+        "maxWind" => ("max_wind", "1"),
         "depthBelowLand" | "depthBelowLandLayer" | "depthBelowSea" | "depthBelowSeaLayer" => {
             ("depth", "m")
         }
+        "oceanModel" | "oceanModelLayer" => ("ocean_model", "1"),
         "theta" | "thetaLayer" => ("isentropic", "K"),
         "potentialVorticity" => ("potential_vorticity", "1e-6 K m2 kg-1 s-1"),
         "sigma" | "sigmaLayer" => ("sigma", "1"),
@@ -3275,6 +3252,14 @@ mod tests {
             ("height", "m")
         );
         assert_eq!(
+            vertical_coordinate_system_and_units("heightAboveSea"),
+            ("altitude", "m")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("heightAboveSeaLayer"),
+            ("altitude", "m")
+        );
+        assert_eq!(
             vertical_coordinate_system_and_units("surface"),
             ("surface", "1")
         );
@@ -3283,12 +3268,40 @@ mod tests {
             ("mean_sea", "1")
         );
         assert_eq!(
+            vertical_coordinate_system_and_units("cloudBase"),
+            ("cloud_base", "1")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("cloudTop"),
+            ("cloud_top", "1")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("maxWind"),
+            ("max_wind", "1")
+        );
+        assert_eq!(
             vertical_coordinate_system_and_units("depthBelowLand"),
             ("depth", "m")
         );
         assert_eq!(
             vertical_coordinate_system_and_units("depthBelowLandLayer"),
             ("depth", "m")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("depthBelowSea"),
+            ("depth", "m")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("depthBelowSeaLayer"),
+            ("depth", "m")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("oceanModel"),
+            ("ocean_model", "1")
+        );
+        assert_eq!(
+            vertical_coordinate_system_and_units("oceanModelLayer"),
+            ("ocean_model", "1")
         );
         assert_eq!(
             vertical_coordinate_system_and_units("theta"),
@@ -3789,7 +3802,11 @@ mod tests {
             assert_eq!(g.earth_minor_axis_metres, None, "shape={shape}");
         }
 
-        for (shape, expected_r) in [(6u8, 6_371_229.0), (8u8, 6_371_200.0)] {
+        for (shape, expected_r) in [
+            (6u8, 6_371_229.0),
+            (8u8, 6_371_200.0),
+            (11u8, 695_990_000.0),
+        ] {
             let g = parse_grib2_grid(&make_sec3(shape), 0);
             assert!(!g.earth_is_oblate);
             assert_eq!(g.earth_radius_metres, Some(expected_r));
@@ -3802,6 +3819,7 @@ mod tests {
             (4u8, 6_378_137.0, 6_356_752.314),
             (5u8, 6_378_137.0, 6_356_752.314),
             (9u8, 6_377_563.396, 6_356_256.909),
+            (10u8, 6_378_137.0, 6_356_752.314),
         ] {
             let g = parse_grib2_grid(&make_sec3(shape), 0);
             assert!(g.earth_is_oblate, "shape={shape} should be oblate");

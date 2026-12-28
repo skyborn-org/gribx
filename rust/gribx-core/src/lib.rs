@@ -97,13 +97,13 @@ pub use nearest::{
 };
 pub use pdt_ext::{
     build_extended_section4, encode_dual_surface_layer, encode_scaled_i32,
-    parse_grib2_satellite_pdt, parse_specialized_pdt, AerosolOpticalPdtInfo, CategoricalPdtInfo,
-    CategoryLimitSpec, ChemicalDistributionPdtInfo, ChemicalSourceSinkPdtInfo, ClusterDomain,
-    ClusterPdtInfo, ExtendedPdtSpec, GeneralisedTilePdtInfo, LocalTimeForecastEntry,
-    LocalTimePdtInfo, PartitionedPdtInfo, PostProcessedPdtInfo, QuantilePdtInfo,
-    ReferencePeriodPdtInfo, ReferencePeriodTimeRangeSpec, ReforecastPdtInfo, SatellitePdtInfo,
-    SpecializedPdtInfo, SpectralBandInfo, TilePdtInfo, WavePeriodRangePdtInfo, WaveSpectraPdtInfo,
-    WavelengthIntervalSpec,
+    layer_type_of_level_to_grib2_surface, parse_grib2_satellite_pdt, parse_specialized_pdt,
+    AerosolOpticalPdtInfo, CategoricalPdtInfo, CategoryLimitSpec, ChemicalDistributionPdtInfo,
+    ChemicalSourceSinkPdtInfo, ClusterDomain, ClusterPdtInfo, ExtendedPdtSpec,
+    GeneralisedTilePdtInfo, LocalTimeForecastEntry, LocalTimePdtInfo, PartitionedPdtInfo,
+    PostProcessedPdtInfo, QuantilePdtInfo, ReferencePeriodPdtInfo, ReferencePeriodTimeRangeSpec,
+    ReforecastPdtInfo, SatellitePdtInfo, SpecializedPdtInfo, SpectralBandInfo, TilePdtInfo,
+    WavePeriodRangePdtInfo, WaveSpectraPdtInfo, WavelengthIntervalSpec,
 };
 pub use planner::{
     acquire_host_lease, active_host_leased_bytes, adjust_io_wavefront, current_scoped_budget,

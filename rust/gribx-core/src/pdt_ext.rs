@@ -305,11 +305,17 @@ pub fn encode_scaled_i32(val: f64) -> Result<(i8, i32), EncodeError> {
 ///
 /// Supports:
 /// - `"depthBelowLandLayer"` -> WMO surface `106` (metres, matching ecCodes `typeOfLevel=depthBelowLandLayer`)
+/// - `"depthBelowSeaLayer"` -> WMO surface `160` (metres)
 /// - `"isobaricLayer"` -> WMO surface `100` (`hPa -> Pa`, multiplied by `100.0`)
 /// - `"sigmaLayer"` -> WMO surface `104`
 /// - `"hybridLayer"` -> WMO surface `105`
+/// - `"generalVerticalLayer"` -> WMO surface `150`
+/// - `"heightAboveSeaLayer"` -> WMO surface `102` (metres)
+/// - `"heightAboveGroundLayer"` -> WMO surface `103` (metres)
+/// - `"thetaLayer"` -> WMO surface `107` (K)
+/// - `"oceanModelLayer"` -> WMO surface `168`
 #[inline]
-pub(crate) fn layer_type_of_level_to_grib2_surface(level_type: &str) -> Option<(u8, f64)> {
+pub fn layer_type_of_level_to_grib2_surface(level_type: &str) -> Option<(u8, f64)> {
     match level_type {
         "depthBelowLandLayer" => Some((106u8, 1.0_f64)),
         "depthBelowSeaLayer" => Some((160u8, 1.0_f64)),
@@ -317,6 +323,10 @@ pub(crate) fn layer_type_of_level_to_grib2_surface(level_type: &str) -> Option<(
         "sigmaLayer" => Some((104u8, 1.0_f64)),
         "hybridLayer" => Some((105u8, 1.0_f64)),
         "generalVerticalLayer" => Some((150u8, 1.0_f64)),
+        "heightAboveSeaLayer" => Some((102u8, 1.0_f64)),
+        "heightAboveGroundLayer" => Some((103u8, 1.0_f64)),
+        "thetaLayer" => Some((107u8, 1.0_f64)),
+        "oceanModelLayer" => Some((168u8, 1.0_f64)),
         _ => None,
     }
 }
@@ -3360,6 +3370,24 @@ mod tests {
 
         let hybrid = encode_dual_surface_layer("hybridLayer", 1.0, 2.0).unwrap();
         assert_eq!(hybrid, (105, Some(0), Some(1), 105, Some(0), Some(2)));
+
+        let depth_sea = encode_dual_surface_layer("depthBelowSeaLayer", 5.0, 25.0).unwrap();
+        assert_eq!(depth_sea, (160, Some(0), Some(5), 160, Some(0), Some(25)));
+
+        let theta = encode_dual_surface_layer("thetaLayer", 300.0, 315.0).unwrap();
+        assert_eq!(theta, (107, Some(0), Some(300), 107, Some(0), Some(315)));
+
+        let alt = encode_dual_surface_layer("heightAboveSeaLayer", 100.0, 500.0).unwrap();
+        assert_eq!(alt, (102, Some(0), Some(100), 102, Some(0), Some(500)));
+
+        let h_gnd = encode_dual_surface_layer("heightAboveGroundLayer", 2.0, 10.0).unwrap();
+        assert_eq!(h_gnd, (103, Some(0), Some(2), 103, Some(0), Some(10)));
+
+        let ocean = encode_dual_surface_layer("oceanModelLayer", 1.0, 2.0).unwrap();
+        assert_eq!(ocean, (168, Some(0), Some(1), 168, Some(0), Some(2)));
+
+        let gv = encode_dual_surface_layer("generalVerticalLayer", 10.0, 11.0).unwrap();
+        assert_eq!(gv, (150, Some(0), Some(10), 150, Some(0), Some(11)));
 
         assert!(encode_dual_surface_layer("unknownLayer", 1.0, 2.0).is_none());
         assert!(encode_dual_surface_layer("isobaricLayer", -10.0, 500.0).is_none());
