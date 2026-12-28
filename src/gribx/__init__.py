@@ -87,7 +87,7 @@ except ImportError:  # pragma: no cover
         def from_chunks(*args, **kwargs):
             raise RuntimeError("gribx._gribx_rs extension is not built")
 
-        def grid_spec(self, index: int = 0) -> dict[str, Any]:
+        def grid_spec(self, index: int = 0, include_coords: bool = False) -> dict[str, Any]:
             raise RuntimeError("gribx._gribx_rs extension is not built")
 
         def vertical_coords(
@@ -217,12 +217,28 @@ def _open_lightweight_grib_index(
     )
 
 
-def grid_spec(source: Any, index: int = 0, **kwargs: Any) -> dict[str, Any]:
+def grid_spec(
+    source: Any,
+    index: int = 0,
+    include_coords: bool = False,
+    **kwargs: Any,
+) -> dict[str, Any]:
     """Return pure-Python structured grid metadata without importing NumPy or xarray."""
-    if not isinstance(source, GribIndex) and callable(getattr(source, "grid_spec", None)):
-        return source.grid_spec(index=index)
+    grid_spec_fn = None if isinstance(source, GribIndex) else getattr(source, "grid_spec", None)
+    if callable(grid_spec_fn):
+        try:
+            return grid_spec_fn(index=index, include_coords=include_coords)
+        except TypeError:
+            if index == 0:
+                try:
+                    return grid_spec_fn(include_coords=include_coords)
+                except TypeError:
+                    pass
+            if not include_coords:
+                return grid_spec_fn(index=index)
+            raise
     idx = _open_lightweight_grib_index(source, **kwargs)
-    return idx.grid_spec(index)
+    return idx.grid_spec(index, include_coords=include_coords)
 
 
 def vertical_coords(

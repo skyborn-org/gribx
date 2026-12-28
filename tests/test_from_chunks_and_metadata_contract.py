@@ -558,3 +558,30 @@ def test_zero_numpy_xarray_pandas_import_isolation(tmp_path) -> None:
     assert res["gs_eq"] is True
     assert res["vc_eq"] is True
     assert res["n_model"] == 2
+
+    # Unstructured grid_spec(include_coords=False) must also avoid importing NumPy/xarray/pandas
+    sec3_un, n_un = _make_sec3_unstructured()
+    un_path = tmp_path / "iso_unstructured.grib2"
+    un_path.write_bytes(_build_grib2_sec3_message(sec3_un, n_un))
+    script_un = (
+        "import json, sys; "
+        "import gribx; "
+        "path = sys.argv[1]; "
+        "idx = gribx.GribIndex.open(path); "
+        "gs_default = gribx.grid_spec(idx); "
+        "gs_opt = gribx.grid_spec(path, include_coords=True); "
+        "heavy = [m for m in ('numpy', 'xarray', 'pandas') if m in sys.modules]; "
+        "print(json.dumps({'heavy': heavy, 'family': gs_default['family'], 'has_lats': 'latitudes' in gs_default, 'opt_has_lats': 'latitudes' in gs_opt}))"
+    )
+    proc_un = subprocess.run(
+        [sys.executable, "-B", "-c", script_un, str(un_path)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        check=True,
+    )
+    res_un = json.loads(proc_un.stdout.strip())
+    assert res_un["heavy"] == [], f"Unexpected heavy imports on unstructured grid_spec: {res_un['heavy']}"
+    assert res_un["family"] == "unstructured"
+    assert res_un["has_lats"] is False
+    assert res_un["opt_has_lats"] is False
