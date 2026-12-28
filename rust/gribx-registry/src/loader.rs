@@ -47,6 +47,33 @@ pub struct Grib2ParamSpec {
     pub parameter_number: u8,
 }
 
+/// Fixed-surface constraints pinned by a matched GRIB2 parameter concept rule.
+///
+/// Outer `Option::None` means the concept rule did not constrain that field (preserve source);
+/// `Some(None)` means the rule explicitly pinned the field to GRIB2 missing (`0xff` / `0xffff_ffff`);
+/// `Some(Some(v))` means the rule pinned the field to value `v`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Grib2PinnedSurface {
+    pub type_of_first_fixed_surface: Option<u8>,
+    pub scale_factor_of_first_fixed_surface: Option<Option<i8>>,
+    pub scaled_value_of_first_fixed_surface: Option<Option<u32>>,
+    pub type_of_second_fixed_surface: Option<u8>,
+    pub scale_factor_of_second_fixed_surface: Option<Option<i8>>,
+    pub scaled_value_of_second_fixed_surface: Option<Option<u32>>,
+}
+
+impl Grib2PinnedSurface {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.type_of_first_fixed_surface.is_none()
+            && self.scale_factor_of_first_fixed_surface.is_none()
+            && self.scaled_value_of_first_fixed_surface.is_none()
+            && self.type_of_second_fixed_surface.is_none()
+            && self.scale_factor_of_second_fixed_surface.is_none()
+            && self.scaled_value_of_second_fixed_surface.is_none()
+    }
+}
+
 /// Map a `typeOfLevel` name to `(typeOfFirstFixedSurface, scale_multiplier_to_si)`.
 pub fn type_of_level_to_grib2_surface(type_of_level: &str) -> Option<(u8, f64)> {
     match type_of_level {
@@ -708,6 +735,35 @@ impl Registry {
         param_id: Option<i64>,
         type_of_level: Option<&str>,
     ) -> Option<Grib2ParamSpec> {
+        self.lookup_grib2_param_exact(short_name, param_id, type_of_level)
+            .map(|(spec, _)| spec)
+    }
+
+    /// Reverse lookup GRIB2 parameter triplet and any fixed-surface constraints pinned by the
+    /// matched concept rule. First attempts surface-constrained lookup using `type_of_level`; if
+    /// no rule matches that surface, falls back to a surface-unconstrained lookup so callers can
+    /// patch Section 4 fixed-surface metadata for cross-surface parameters (e.g. `2t`, `10u`, `msl`).
+    pub fn lookup_grib2_param_with_surface(
+        &self,
+        short_name: Option<&str>,
+        param_id: Option<i64>,
+        type_of_level: Option<&str>,
+    ) -> Option<(Grib2ParamSpec, Grib2PinnedSurface)> {
+        self.lookup_grib2_param_exact(short_name, param_id, type_of_level)
+            .or_else(|| {
+                type_of_level
+                    .is_some()
+                    .then(|| self.lookup_grib2_param_exact(short_name, param_id, None))
+                    .flatten()
+            })
+    }
+
+    fn lookup_grib2_param_exact(
+        &self,
+        short_name: Option<&str>,
+        param_id: Option<i64>,
+        type_of_level: Option<&str>,
+    ) -> Option<(Grib2ParamSpec, Grib2PinnedSurface)> {
         let (expected_surface, expected_second_surface) = match type_of_level {
             Some(tol) => {
                 if let Some((surf, _)) = type_of_level_to_grib2_surface(tol) {
@@ -746,8 +802,8 @@ impl Registry {
                     )
                 })
                 .unwrap_or_default();
-            if let Some(spec) = Self::pick_best_param_spec(&ov_pid_hits, &ov_sn_hits) {
-                return Some(spec);
+            if let Some(hit) = Self::pick_best_param_spec(&ov_pid_hits, &ov_sn_hits) {
+                return Some(hit);
             }
         }
 
@@ -777,32 +833,33 @@ impl Registry {
     }
 
     fn pick_best_param_spec(
-        pid_hits: &[(Grib2ParamSpec, (usize, usize, u32))],
-        sn_hits: &[(Grib2ParamSpec, (usize, usize, u32))],
-    ) -> Option<Grib2ParamSpec> {
+        pid_hits: &[(Grib2ParamSpec, Grib2PinnedSurface, (usize, usize, u32))],
+        sn_hits: &[(Grib2ParamSpec, Grib2PinnedSurface, (usize, usize, u32))],
+    ) -> Option<(Grib2ParamSpec, Grib2PinnedSurface)> {
         if !pid_hits.is_empty() && !sn_hits.is_empty() {
-            let mut best_both: Option<(Grib2ParamSpec, (usize, usize, u32))> = None;
-            for &(spec, score) in pid_hits {
-                if let Some(&(_, sn_score)) = sn_hits.iter().find(|&&(s, _)| s == spec) {
+            let mut best_both: Option<(Grib2ParamSpec, Grib2PinnedSurface, (usize, usize, u32))> =
+                None;
+            for &(spec, pinned, score) in pid_hits {
+                if let Some(&(_, _, sn_score)) = sn_hits.iter().find(|&&(s, _, _)| s == spec) {
                     let combined = (
                         score.0.min(sn_score.0),
                         score.1.min(sn_score.1),
                         score.2.min(sn_score.2),
                     );
-                    if best_both.is_none_or(|(_, b)| combined < b) {
-                        best_both = Some((spec, combined));
+                    if best_both.is_none_or(|(_, _, b)| combined < b) {
+                        best_both = Some((spec, pinned, combined));
                     }
                 }
             }
-            if let Some((spec, _)) = best_both {
-                return Some(spec);
+            if let Some((spec, pinned, _)) = best_both {
+                return Some((spec, pinned));
             }
         }
 
-        if let Some(&(spec, _)) = pid_hits.first() {
-            return Some(spec);
+        if let Some(&(spec, pinned, _)) = pid_hits.first() {
+            return Some((spec, pinned));
         }
-        sn_hits.first().map(|&(spec, _)| spec)
+        sn_hits.first().map(|&(spec, pinned, _)| (spec, pinned))
     }
 
     fn collect_g2_overlay_param_candidates(
@@ -811,11 +868,12 @@ impl Registry {
         target: &str,
         expected_surface: Option<i64>,
         expected_second_surface: Option<i64>,
-    ) -> Vec<(Grib2ParamSpec, (usize, usize, u32))> {
+    ) -> Vec<(Grib2ParamSpec, Grib2PinnedSurface, (usize, usize, u32))> {
         let Some(ov) = &self.overlay else {
             return Vec::new();
         };
-        let mut candidates: Vec<(Grib2ParamSpec, (usize, usize, u32))> = Vec::new();
+        let mut candidates: Vec<(Grib2ParamSpec, Grib2PinnedSurface, (usize, usize, u32))> =
+            Vec::new();
         for ((edition, scope_name, rule_kind), entries) in &ov.lists {
             if *edition != EDITION_GRIB2 || *rule_kind != kind {
                 continue;
@@ -836,6 +894,7 @@ impl Registry {
                 let mut disc: Option<u8> = None;
                 let mut cat: Option<u8> = None;
                 let mut num: Option<u8> = None;
+                let mut pinned = Grib2PinnedSurface::default();
                 let mut extra_conds = 0usize;
                 let mut contradicts = false;
                 for (key_id, bv) in pslice {
@@ -872,6 +931,9 @@ impl Registry {
                                     break;
                                 }
                             }
+                            if let CondValueBin::Int(v) = bv {
+                                record_pinned_surface_key(&mut pinned, key, Some(*v));
+                            }
                             extra_conds += 1;
                         }
                         "typeOfSecondFixedSurface" => {
@@ -886,9 +948,23 @@ impl Registry {
                                     break;
                                 }
                             }
+                            if let CondValueBin::Int(v) = bv {
+                                record_pinned_surface_key(&mut pinned, key, Some(*v));
+                            }
                             extra_conds += 1;
                         }
-                        _ => extra_conds += 1,
+                        _ => {
+                            match bv {
+                                CondValueBin::Int(v) => {
+                                    record_pinned_surface_key(&mut pinned, key, Some(*v))
+                                }
+                                CondValueBin::Missing => {
+                                    record_pinned_surface_key(&mut pinned, key, None)
+                                }
+                                _ => {}
+                            }
+                            extra_conds += 1;
+                        }
                     }
                 }
                 if contradicts {
@@ -903,12 +979,13 @@ impl Registry {
                             parameter_category,
                             parameter_number,
                         },
+                        pinned,
                         (extra_conds, scope_rank, idx as u32),
                     ));
                 }
             }
         }
-        candidates.sort_by_key(|c| c.1);
+        candidates.sort_by_key(|c| c.2);
         candidates
     }
 
@@ -918,8 +995,9 @@ impl Registry {
         target: &str,
         expected_surface: Option<i64>,
         expected_second_surface: Option<i64>,
-    ) -> Vec<(Grib2ParamSpec, (usize, usize, u32))> {
-        let mut candidates: Vec<(Grib2ParamSpec, (usize, usize, u32))> = Vec::new();
+    ) -> Vec<(Grib2ParamSpec, Grib2PinnedSurface, (usize, usize, u32))> {
+        let mut candidates: Vec<(Grib2ParamSpec, Grib2PinnedSurface, (usize, usize, u32))> =
+            Vec::new();
         for (scope_rank, scope_name) in ["master", "ecmf"].iter().enumerate() {
             let Some(sid) = self.base_scope_id(EDITION_GRIB2, scope_name) else {
                 continue;
@@ -942,6 +1020,7 @@ impl Registry {
                         continue;
                     }
                     let pslice = self.base.preds.slice(item.entry.pred_id);
+                    let mut pinned = Grib2PinnedSurface::default();
                     let mut extra_conds = 0usize;
                     let mut contradicts = false;
                     for cond in pslice {
@@ -969,6 +1048,9 @@ impl Registry {
                                 }
                             }
                         }
+                        if let Some(val_opt) = cond_as_int_or_missing(cond, &self.base.preds.aux) {
+                            record_pinned_surface_key(&mut pinned, key, val_opt);
+                        }
                         extra_conds += 1;
                     }
                     if contradicts {
@@ -980,11 +1062,11 @@ impl Registry {
                         parameter_number,
                     };
                     let score = (extra_conds, scope_rank, item.orig_idx);
-                    candidates.push((spec, score));
+                    candidates.push((spec, pinned, score));
                 }
             }
         }
-        candidates.sort_by_key(|c| c.1);
+        candidates.sort_by_key(|c| c.2);
         candidates
     }
 
@@ -1590,6 +1672,63 @@ fn cond_matches_int(c: &CompactCond, aux: &CondAux, target: i64) -> bool {
     }
 }
 
+/// Decode a scalar condition as `Some(Some(int))`, `Some(None)` for `missing()`, or `None` for non-scalar.
+#[inline]
+fn cond_as_int_or_missing(c: &CompactCond, aux: &CondAux) -> Option<Option<i64>> {
+    match c.tag {
+        CompactCond::TAG_INLINE_INT => Some(Some((c.payload as i32) as i64)),
+        CompactCond::TAG_BIG_INT => Some(Some(aux.ints[c.payload as usize])),
+        CompactCond::TAG_MISSING => Some(None),
+        _ => None,
+    }
+}
+
+fn record_pinned_surface_key(pinned: &mut Grib2PinnedSurface, key: &str, val: Option<i64>) {
+    match key {
+        "typeOfFirstFixedSurface" => {
+            if let Some(v) = val.and_then(|x| u8::try_from(x).ok()) {
+                pinned.type_of_first_fixed_surface = Some(v);
+            }
+        }
+        "scaleFactorOfFirstFixedSurface" => {
+            pinned.scale_factor_of_first_fixed_surface = match val {
+                Some(v) => i8::try_from(v)
+                    .ok()
+                    .filter(|&x| (-126..=127).contains(&x))
+                    .map(Some),
+                None => Some(None),
+            };
+        }
+        "scaledValueOfFirstFixedSurface" => {
+            pinned.scaled_value_of_first_fixed_surface = match val {
+                Some(v) => u32::try_from(v).ok().map(Some),
+                None => Some(None),
+            };
+        }
+        "typeOfSecondFixedSurface" => {
+            if let Some(v) = val.and_then(|x| u8::try_from(x).ok()) {
+                pinned.type_of_second_fixed_surface = Some(v);
+            }
+        }
+        "scaleFactorOfSecondFixedSurface" => {
+            pinned.scale_factor_of_second_fixed_surface = match val {
+                Some(v) => i8::try_from(v)
+                    .ok()
+                    .filter(|&x| (-126..=127).contains(&x))
+                    .map(Some),
+                None => Some(None),
+            };
+        }
+        "scaledValueOfSecondFixedSurface" => {
+            pinned.scaled_value_of_second_fixed_surface = match val {
+                Some(v) => u32::try_from(v).ok().map(Some),
+                None => Some(None),
+            };
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1628,5 +1767,85 @@ mod tests {
             assert_eq!(reg.centre_code(2, "lfpw"), Some(84));
             assert_eq!(reg.centre_code(2, "LFPW"), Some(84));
         }
+    }
+
+    #[test]
+    fn lookup_grib2_param_with_surface_cross_surface_and_unknowns() {
+        let reg = Registry::global();
+
+        // Backwards-compatible surface-constrained lookup remains None on mismatched surface
+        assert_eq!(
+            reg.lookup_grib2_param(Some("2t"), None, Some("isobaricInhPa")),
+            None
+        );
+
+        // Cross-surface fallback yields triplet + pinned 2m heightAboveGround surface
+        let (spec_2t, pin_2t) = reg
+            .lookup_grib2_param_with_surface(Some("2t"), None, Some("isobaricInhPa"))
+            .expect("2t must resolve cross-surface");
+        assert_eq!(
+            spec_2t,
+            Grib2ParamSpec {
+                discipline: 0,
+                parameter_category: 0,
+                parameter_number: 0,
+            }
+        );
+        assert_eq!(pin_2t.type_of_first_fixed_surface, Some(103));
+        assert_eq!(pin_2t.scale_factor_of_first_fixed_surface, Some(Some(0)));
+        assert_eq!(pin_2t.scaled_value_of_first_fixed_surface, Some(Some(2)));
+
+        let (spec_167, pin_167) = reg
+            .lookup_grib2_param_with_surface(None, Some(167), Some("surface"))
+            .expect("paramId 167 must resolve cross-surface");
+        assert_eq!(spec_167, spec_2t);
+        assert_eq!(pin_167, pin_2t);
+
+        let (spec_10u, pin_10u) = reg
+            .lookup_grib2_param_with_surface(Some("10u"), None, Some("isobaricInhPa"))
+            .expect("10u must resolve cross-surface");
+        assert_eq!(
+            spec_10u,
+            Grib2ParamSpec {
+                discipline: 0,
+                parameter_category: 2,
+                parameter_number: 2,
+            }
+        );
+        assert_eq!(pin_10u.type_of_first_fixed_surface, Some(103));
+        assert_eq!(pin_10u.scale_factor_of_first_fixed_surface, Some(Some(0)));
+        assert_eq!(pin_10u.scaled_value_of_first_fixed_surface, Some(Some(10)));
+
+        let (spec_msl, pin_msl) = reg
+            .lookup_grib2_param_with_surface(Some("msl"), None, Some("isobaricInhPa"))
+            .expect("msl must resolve cross-surface");
+        assert_eq!(
+            spec_msl,
+            Grib2ParamSpec {
+                discipline: 0,
+                parameter_category: 3,
+                parameter_number: 0,
+            }
+        );
+        assert_eq!(pin_msl.type_of_first_fixed_surface, Some(101));
+        assert_eq!(pin_msl.scale_factor_of_first_fixed_surface, None);
+        assert_eq!(pin_msl.scaled_value_of_first_fixed_surface, None);
+
+        // Unconstrained parameter ("t") leaves pinned surface empty
+        let (spec_t, pin_t) = reg
+            .lookup_grib2_param_with_surface(Some("t"), None, Some("isobaricInhPa"))
+            .expect("t must resolve");
+        assert_eq!(spec_t, spec_2t);
+        assert!(pin_t.is_empty());
+
+        // Unknowns must return None
+        assert_eq!(
+            reg.lookup_grib2_param_with_surface(Some("bogus_xyz"), None, Some("isobaricInhPa")),
+            None
+        );
+        assert_eq!(
+            reg.lookup_grib2_param_with_surface(None, Some(999_999_999), Some("surface")),
+            None
+        );
     }
 }
