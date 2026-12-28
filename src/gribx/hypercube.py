@@ -2786,7 +2786,18 @@ def build_variable_components(
     header_shape = tuple(int(coord_vars[d].data.size) for d in header_dimensions)
 
     gds_md5sum = index.get("md5GridSection")
-    if cache_geo_coords and gds_md5sum and len(gds_md5sum) == 1 and gds_md5sum[0] != "undef":
+    first_grid_type = first.get("gridType", grid_type)
+    is_unstructured = grid_type in ("unstructured_grid", "triangular_grid") or first_grid_type in (
+        "unstructured_grid",
+        "triangular_grid",
+    )
+    if (
+        cache_geo_coords
+        and not is_unstructured
+        and gds_md5sum
+        and len(gds_md5sum) == 1
+        and gds_md5sum[0] != "undef"
+    ):
         cache_key = (
             str(gds_md5sum[0]),
             tuple(encode_cf),
@@ -3412,6 +3423,7 @@ def open_file(
     definitions_path: Sequence[str] | None = None,
     cache_index: bool = True,
     grib_index: GribIndex | None = None,
+    _is_partial_filtered: bool = False,
     **kwargs: Any,
 ) -> Dataset:
     """Open a GRIB file, ``bytes`` buffer, or file-like stream as a ``gribx.hypercube.Dataset``."""
@@ -3420,7 +3432,7 @@ def open_file(
     read_keys_list = list(read_keys)
     fbk = dict(filter_by_keys or {})
     time_dims_tuple = tuple(time_dims)
-    is_partial_filtered = False
+    is_partial_filtered = _is_partial_filtered
     if grib_index is None:
         grib_index, is_partial_filtered = _open_grib_index_with_status(
             path,

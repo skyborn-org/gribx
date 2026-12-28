@@ -1546,6 +1546,16 @@ pub struct UnstructuredGrid {
     pub uuid: [u8; 16],
 }
 
+/// Format a 16-byte UUID as 32 lowercase hexadecimal characters.
+pub fn format_uuid_hex(bytes: &[u8; 16]) -> String {
+    let mut s = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
 impl UnstructuredGrid {
     /// Format `uuid` as 32 lowercase hexadecimal characters.
     pub fn uuid_hex(&self) -> String {
@@ -1564,16 +1574,6 @@ impl UnstructuredGrid {
             &h[20..32]
         )
     }
-}
-
-/// Format a 16-byte UUID as 32 lowercase hexadecimal characters.
-pub fn format_uuid_hex(uuid: &[u8; 16]) -> String {
-    let mut s = String::with_capacity(32);
-    for b in uuid {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
 }
 
 /// Compare two UUID strings (32-char hex or 36-char hyphenated) by decoded 16-byte value.
