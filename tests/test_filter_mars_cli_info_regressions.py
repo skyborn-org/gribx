@@ -429,3 +429,108 @@ def test_filter_centre_switch_param_sync_and_subhourly_step(tmp_path: Path) -> N
     assert out_other.exists()
     assert out_sync.exists()
     assert gribx.inspect_grib(out_sync)[0]["shortName"] == "v"
+
+
+def test_multifile_filter_and_repack_preserve_unstructured_and_vgrid_uuids(tmp_path: Path) -> None:
+    vals = np.linspace(250.0, 290.0, 6, dtype=np.float64).reshape(2, 3)
+
+    # File A interns several distinct parameter/level/centre strings before File B is merged.
+    file_a_msgs = [
+        gribx.encode_grib2_message(
+            vals,
+            _reg_ll_meta(short_name=sn, param_id=pid, level=lvl, type_of_level=tol)
+            | {"centre": centre, "stepType": stype},
+        )
+        for sn, pid, lvl, tol, centre, stype in [
+            ("t", 130, 500.0, "isobaricInhPa", 98, "instant"),
+            ("u", 131, 700.0, "isobaricInhPa", 7, "instant"),
+            ("v", 132, 850.0, "isobaricInhPa", 78, "instant"),
+            ("z", 129, 0.0, "surface", 74, "avg"),
+        ]
+    ]
+
+    h_uuid = "112233445566778899aabbccddeeff01"
+    v_uuid = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    gv_unstructured = gribx.encode_grib2_message(
+        vals.ravel(),
+        {
+            "gridType": "unstructured_grid",
+            "numberOfPoints": 6,
+            "uuidOfHGrid": h_uuid,
+            "numberOfGridUsed": 26,
+            "numberOfGridInReference": 1,
+            "centre": 78,
+            "shortName": "t",
+            "paramId": 130,
+            "typeOfLevel": "generalVertical",
+            "level": 12.0,
+            "nlev": 90.0,
+            "numberOfVGridUsed": 3.0,
+            "uuidOfVGrid": v_uuid,
+            "dataDate": 20240601,
+            "dataTime": 0,
+        },
+        packing="simple",
+        bits_per_value=16,
+    )
+    ctrl_msg = gribx.encode_grib2_message(vals, _reg_ll_meta(short_name="t", param_id=130, level=200.0))
+
+    file_a = tmp_path / "seed_a.grib2"
+    file_b = tmp_path / "target_b.grib2"
+    file_a.write_bytes(b"".join(file_a_msgs))
+    file_b.write_bytes(gv_unstructured + ctrl_msg)
+
+    tpl_out = tmp_path / "out_[uuidOfHGrid]_[uuidOfVGrid].grib2"
+    rules = (
+        f'if (uuidOfHGrid == "{h_uuid}" && uuidOfVGrid == "{v_uuid}") {{\n'
+        f'  write "{tpl_out}";\n'
+        f"}}"
+    )
+    rep_rules = gribx.filter_grib([file_a, file_b], rules=rules, workers=2)
+    assert rep_rules["total_messages"] == 6
+    assert rep_rules["matched_messages"] == 1
+    assert rep_rules["written_messages"] == 1
+
+    expected_tpl = tmp_path / f"out_{h_uuid}_{v_uuid}.grib2"
+    assert expected_tpl.exists()
+    assert rep_rules["output_files"] == [str(expected_tpl)]
+
+    idx_tpl = gribx.GribIndex.open(str(expected_tpl))
+    assert len(idx_tpl) == 1
+    meta_tpl = idx_tpl.meta_one(0)
+    assert meta_tpl["uuidOfHGrid"] == h_uuid
+    assert meta_tpl["uuidOfVGrid"] == v_uuid
+
+    filtered_ccsds = tmp_path / "filtered_ccsds.grib2"
+    rep_where = gribx.filter_grib(
+        [file_a, file_b],
+        where=[f"uuidOfHGrid == '{h_uuid}'", f"uuidOfVGrid == '{v_uuid}'"],
+        packing="grid_ccsds",
+        output=filtered_ccsds,
+        workers=2,
+    )
+    assert rep_where["written_messages"] == 1
+    meta_ccsds = gribx.GribIndex.open(str(filtered_ccsds)).meta_one(0)
+    assert meta_ccsds["packingType"] == "grid_ccsds"
+    assert meta_ccsds["uuidOfHGrid"] == h_uuid
+    assert meta_ccsds["uuidOfVGrid"] == v_uuid
+
+    repacked = tmp_path / "repacked.grib2"
+    rep_repack = gribx.repack_grib(
+        expected_tpl,
+        repacked,
+        packing="grid_ccsds",
+        set_keys={"centre": 98},
+        workers=2,
+    )
+    assert rep_repack["written_messages"] == 1
+    meta_rep = gribx.GribIndex.open(str(repacked)).meta_one(0)
+    assert meta_rep["centre"] == "ecmf"
+    assert meta_rep["packingType"] == "grid_ccsds"
+    assert meta_rep["uuidOfHGrid"] == h_uuid
+    assert meta_rep["uuidOfVGrid"] == v_uuid
+    np.testing.assert_allclose(
+        gribx.GribIndex.open(str(repacked)).decode_one(0),
+        idx_tpl.decode_one(0),
+        atol=1e-2,
+    )
