@@ -280,12 +280,12 @@ def test_filter_rejects_unsupported_pdt_and_no_surface_pdt(tmp_path: Path) -> No
     with pytest.raises(Exception):
         gribx.filter_grib(src99, rules=f'set level = 10;\nwrite "{tmp_path / "o99.grib2"}";')
 
-    # Unsupported PDT (4.95) -> must raise instead of silently writing wrong offsets
-    raw95 = _rewrite_grib2_sec4_pdt(_make_sample_grib2(0), 95)
-    src95 = tmp_path / "pdt95.grib2"
-    src95.write_bytes(raw95)
+    # Unsupported PDT (4.999) -> must raise instead of silently writing wrong offsets
+    raw999 = _rewrite_grib2_sec4_pdt(_make_sample_grib2(0), 999)
+    src999 = tmp_path / "pdt999.grib2"
+    src999.write_bytes(raw999)
     with pytest.raises(Exception):
-        gribx.filter_grib(src95, rules=f'set level = 10;\nwrite "{tmp_path / "o95.grib2"}";')
+        gribx.filter_grib(src999, rules=f'set level = 10;\nwrite "{tmp_path / "o999.grib2"}";')
 
 
 # ---------------------------------------------------------------------------

@@ -1116,6 +1116,25 @@ fn as_reforecast_info(sp: &SpecializedPdtInfo) -> Option<&gribx_core::pdt_ext::R
     }
 }
 
+fn set_postproc_dict_items<'py>(
+    d: &Bound<'py, PyDict>,
+    py: Python<'py>,
+    input_process_identifier: u16,
+    input_originating_centre: u16,
+    type_of_post_processing: u8,
+) -> PyResult<()> {
+    d.set_item(
+        intern!(py, "inputProcessIdentifier"),
+        input_process_identifier,
+    )?;
+    d.set_item(
+        intern!(py, "inputOriginatingCentre"),
+        input_originating_centre,
+    )?;
+    d.set_item(intern!(py, "typeOfPostProcessing"), type_of_post_processing)?;
+    Ok(())
+}
+
 fn set_reforecast_dict_items<'py>(
     d: &Bound<'py, PyDict>,
     py: Python<'py>,
@@ -1754,16 +1773,11 @@ fn submessage_meta_to_pydict<'a, 'py>(
                 set_reforecast_dict_items(&d, py, rf)?;
             }
             SpecializedPdtInfo::PostProcessed(pp) => {
-                d.set_item(
-                    intern!(py, "inputProcessIdentifier"),
+                set_postproc_dict_items(
+                    &d,
+                    py,
                     pp.input_process_identifier,
-                )?;
-                d.set_item(
-                    intern!(py, "inputOriginatingCentre"),
                     pp.input_originating_centre,
-                )?;
-                d.set_item(
-                    intern!(py, "typeOfPostProcessing"),
                     pp.type_of_post_processing,
                 )?;
                 if let Some(tot) = pp.total_number_of_quantiles {
@@ -1821,6 +1835,28 @@ fn submessage_meta_to_pydict<'a, 'py>(
                     intern!(py, "numberOfForecastsUsedInLocalTime"),
                     lt.number_of_forecasts_used_in_local_time,
                 )?;
+                if let (Some(iproc), Some(icentre), Some(topp)) = (
+                    lt.input_process_identifier,
+                    lt.input_originating_centre,
+                    lt.type_of_post_processing,
+                ) {
+                    set_postproc_dict_items(&d, py, iproc, icentre, topp)?;
+                }
+                if let Some(tsp) = lt.type_of_statistical_processing {
+                    d.set_item(intern!(py, "typeOfStatisticalProcessing"), tsp)?;
+                }
+                if let Some(unit) = lt.indicator_of_unit_for_time_range {
+                    d.set_item(intern!(py, "indicatorOfUnitForTimeRange"), unit)?;
+                }
+                if let Some(len_tr) = lt.length_of_time_range {
+                    d.set_item(intern!(py, "lengthOfTimeRange"), len_tr)?;
+                }
+                if let Some(n_stat) = lt.number_of_statistically_processed_fields_for_local_time {
+                    d.set_item(
+                        intern!(py, "numberOfStatisticallyProcessedFieldsForLocalTime"),
+                        n_stat,
+                    )?;
+                }
             }
             SpecializedPdtInfo::Cluster(cl) => {
                 d.set_item(intern!(py, "derivedForecast"), cl.derived_forecast)?;
@@ -3292,6 +3328,9 @@ fn eval_key<'a>(
                 Some(SpecializedPdtInfo::PostProcessed(pp)) => {
                     Some(i64::from(pp.input_process_identifier))
                 }
+                Some(SpecializedPdtInfo::LocalTime(lt)) => {
+                    lt.input_process_identifier.map(i64::from)
+                }
                 _ => None,
             },
             spec.cast,
@@ -3301,6 +3340,9 @@ fn eval_key<'a>(
                 Some(SpecializedPdtInfo::PostProcessed(pp)) => {
                     Some(i64::from(pp.input_originating_centre))
                 }
+                Some(SpecializedPdtInfo::LocalTime(lt)) => {
+                    lt.input_originating_centre.map(i64::from)
+                }
                 _ => None,
             },
             spec.cast,
@@ -3309,6 +3351,9 @@ fn eval_key<'a>(
             match meta.specialized_pdt.as_ref() {
                 Some(SpecializedPdtInfo::PostProcessed(pp)) => {
                     Some(i64::from(pp.type_of_post_processing))
+                }
+                Some(SpecializedPdtInfo::LocalTime(lt)) => {
+                    lt.type_of_post_processing.map(i64::from)
                 }
                 _ => None,
             },
@@ -4266,14 +4311,35 @@ fn eval_dynamic_meta_key<'a>(
                 "secondWavelength" => return ao.second_wavelength.map(|v| apply_cast_f64(v, cast)),
                 _ => {}
             },
-            SpecializedPdtInfo::LocalTime(lt) => {
-                if base_key == "numberOfForecastsUsedInLocalTime" {
+            SpecializedPdtInfo::LocalTime(lt) => match base_key {
+                "numberOfForecastsUsedInLocalTime" => {
                     return Some(apply_cast_int(
                         i64::from(lt.number_of_forecasts_used_in_local_time),
                         cast,
                     ));
                 }
-            }
+                "typeOfStatisticalProcessing" => {
+                    return lt
+                        .type_of_statistical_processing
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "indicatorOfUnitForTimeRange" => {
+                    return lt
+                        .indicator_of_unit_for_time_range
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "lengthOfTimeRange" => {
+                    return lt
+                        .length_of_time_range
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                "numberOfStatisticallyProcessedFieldsForLocalTime" => {
+                    return lt
+                        .number_of_statistically_processed_fields_for_local_time
+                        .map(|v| apply_cast_int(i64::from(v), cast));
+                }
+                _ => {}
+            },
             SpecializedPdtInfo::GeneralisedTile(gt) => match base_key {
                 "typeOfTile" => return Some(apply_cast_int(i64::from(gt.type_of_tile), cast)),
                 "numberOfUsedSpatialTiles" => {
