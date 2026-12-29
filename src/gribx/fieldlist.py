@@ -9,7 +9,6 @@ import math
 import os
 import re
 import struct
-import sys
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from operator import itemgetter
@@ -23,8 +22,6 @@ from . import (
     filter_grib_files,
 )
 from ._defs import defs_list_or_none
-
-sys.dont_write_bytecode = True
 
 _UNSET = object()
 _MISSING = object()

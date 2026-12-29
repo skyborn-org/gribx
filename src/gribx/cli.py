@@ -25,8 +25,6 @@ from ._query_utils import split_top_level_commas as _split_top_level_commas
 from .fieldlist import _extract_single_grib2_submessage
 from .filter import check_grib, compare_grib, filter_grib, inspect_grib, repack_grib
 
-sys.dont_write_bytecode = True
-
 _DEFAULT_LS_KEYS = [
     "msg_index",
     "edition",

@@ -5,15 +5,12 @@ from __future__ import annotations
 import importlib
 import math
 import os
-import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral
 from typing import Any, Literal, overload
 
 from . import GribIndex, _open_lightweight_grib_index
-
-sys.dont_write_bytecode = True
 
 _PAIRED_COORD_NAMES: tuple[tuple[str, str], ...] = (
     ("clat", "clon"),

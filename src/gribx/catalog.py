@@ -10,15 +10,12 @@ import math
 import os
 import re
 import sqlite3
-import sys
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
 from ._query_utils import split_top_level_commas as _split_top_level_commas
-
-sys.dont_write_bytecode = True
 
 _SCHEMA_VERSION = 2
 _DEFAULT_GRIB_EXTENSIONS = frozenset({".grib", ".grib2", ".grb", ".grb2"})

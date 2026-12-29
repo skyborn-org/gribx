@@ -11,6 +11,8 @@ import subprocess
 import sys
 from typing import Any
 
+import pytest
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _PYTHON_FENCE_RE = re.compile(r"```python\s*\n(.*?)```", re.DOTALL)
 _DOCS_SNIPPET_RE = re.compile(
@@ -98,6 +100,40 @@ def test_top_level_open_file_export():
     assert "bundle_grib2_messages" in gribx.__all__
     assert gribx.open_file is hypercube.open_file
     assert gribx.open_fieldset is hypercube.open_fieldset
+
+
+@pytest.mark.parametrize("initial", [False, True])
+def test_import_preserves_dont_write_bytecode(tmp_path: Path, initial: bool) -> None:
+    """Importing gribx and every module in src/gribx must not mutate sys.dont_write_bytecode."""
+    pkg_dir = Path(__file__).resolve().parents[1] / "src" / "gribx"
+    module_names = ["gribx"] + [
+        f"gribx.{p.stem}"
+        for p in sorted(pkg_dir.glob("*.py"))
+        if p.stem != "__init__"
+    ]
+    env = os.environ.copy()
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    env["PYTHONPYCACHEPREFIX"] = str(tmp_path / "pycache")
+    src_dir = str(pkg_dir.parent)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
+    script = (
+        "import importlib, sys\n"
+        f"sys.dont_write_bytecode = {initial!r}\n"
+        f"mods = {module_names!r}\n"
+        "for name in mods:\n"
+        "    importlib.import_module(name)\n"
+        f"    assert sys.dont_write_bytecode is {initial!r}, "
+        "f'{name} mutated sys.dont_write_bytecode to {sys.dont_write_bytecode!r}'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
 def test_top_level_probe_storage_medium_export(tmp_path: Path):
