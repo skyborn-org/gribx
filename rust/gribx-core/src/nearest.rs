@@ -12,8 +12,7 @@ use crate::bitstream::OutputSlice;
 use crate::decode::jump::submessage_bitmap;
 use crate::decode::{
     decode_grib_ranges, decode_submessage_sliced_payload_with_bitmap,
-    plan_submessage_byte_ranges_with_options, DecodeOptions, JumpPlan, RangeSpec,
-    SubmessageByteRange,
+    plan_submessage_byte_ranges_with_options, DecodeOptions, JumpPlan, SubmessageByteRange,
 };
 use crate::error::DecodeError;
 use crate::grid::{
@@ -22,6 +21,7 @@ use crate::grid::{
 };
 use crate::header::SubmessageRef;
 use crate::healpix::{build_ring_table, wrap_lon_360};
+use crate::polytope::coalesce_point_indices;
 
 /// Standard WMO spherical Earth radius in kilometres (matching `ecCodes` `RADIUS_IN_KM`).
 pub const WMO_EARTH_RADIUS_KM: f64 = 6371.229;
@@ -640,41 +640,7 @@ fn decode_candidate_values(
         ));
     }
 
-    let n_cands = candidates.len();
-    let mut indexed: Vec<(usize, usize)> = candidates
-        .iter()
-        .enumerate()
-        .map(|(pos, c)| (pos, c.index))
-        .collect();
-    indexed.sort_unstable_by_key(|&(_, pt)| pt);
-
-    let mut gather_map = vec![0usize; n_cands];
-    let mut ranges: Vec<RangeSpec> = Vec::new();
-    let mut n_unique = 0usize;
-    let mut prev_p: Option<usize> = None;
-    for (orig_pos, p) in indexed {
-        match prev_p {
-            Some(pp) if pp == p => {
-                gather_map[orig_pos] = n_unique - 1;
-            }
-            Some(pp) if pp + 1 == p => {
-                if let Some(last) = ranges.last_mut() {
-                    last.len += 1;
-                } else {
-                    ranges.push(RangeSpec { start: p, len: 1 });
-                }
-                gather_map[orig_pos] = n_unique;
-                n_unique += 1;
-                prev_p = Some(p);
-            }
-            _ => {
-                ranges.push(RangeSpec { start: p, len: 1 });
-                gather_map[orig_pos] = n_unique;
-                n_unique += 1;
-                prev_p = Some(p);
-            }
-        }
-    }
+    let (ranges, gather_map, n_unique) = coalesce_point_indices(candidates.iter().map(|c| c.index));
 
     let mut decoded_unique = vec![0.0_f64; n_unique];
     let mut used_sliced_payload = false;

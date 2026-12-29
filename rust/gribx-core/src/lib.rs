@@ -81,16 +81,16 @@ pub use grid::{
     vertical_coordinate_system_and_units, GenVertHeightCoords, GridCoordinates, GridInfo,
 };
 pub use header::{
-    extract_submessage_grid, extract_submessage_meta, open_and_resolve_files_parallel, probe_bytes,
-    probe_file, scan_bytes, scan_bytes_with_mode, FilterClause, FilterKeyCast, FilterPredicate,
-    FilterScalarValue, FilteredSubmessageMeta, GribFile, SectionSpan, SharedBytes, SubmessageMeta,
-    SubmessageRef,
+    extract_submessage_grid, extract_submessage_meta, grib2_type_of_processed_data_abbrev,
+    open_and_resolve_files_parallel, probe_bytes, probe_file, scan_bytes, scan_bytes_with_mode,
+    FilterClause, FilterKeyCast, FilterPredicate, FilterScalarValue, FilteredSubmessageMeta,
+    GribFile, SectionSpan, SharedBytes, SubmessageMeta, SubmessageRef,
 };
 pub use healpix::{
     build_grib2_healpix_section3, healpix_latlons, parse_grib2_healpix_section3, HealpixParams,
 };
 pub use local_sec2::{parse_grib1_local, parse_grib2_section2, LocalSectionInfo};
-pub use mars::{expand_mars_date_range, match_scalar_parts, parse_mars_value};
+pub use mars::{eq_int_float, expand_mars_date_range, match_scalar_parts, parse_mars_value};
 pub use nearest::{
     find_nearest_candidates, haversine_distance_km, initial_bearing_deg, nearest_points,
     nearest_points_with_stats, wrap_dlon_deg, LsmConstraint, NearestCandidate, NearestDecodeStats,
@@ -116,9 +116,9 @@ pub use planner::{
     ScopedBudgetGuard, SystemMemoryInfo, WorkerPoolPlan,
 };
 pub use polytope::{
-    coalesce_range_specs, decode_grouped_ranges_f32, decode_grouped_ranges_f64,
-    nearest_point_index, plan_bbox_ranges, plan_polygon_ranges, validate_grid_hash, GeoPolygon,
-    PoleMode, PolygonPlan,
+    coalesce_point_indices, coalesce_range_specs, decode_grouped_ranges_f32,
+    decode_grouped_ranges_f64, nearest_point_index, plan_bbox_ranges, plan_polygon_ranges,
+    validate_grid_hash, GeoPolygon, PoleMode, PolygonPlan,
 };
 pub use projections::{
     build_projection_section3, format_uuid_hex, parse_projection_section3, parse_uuid_hex,
