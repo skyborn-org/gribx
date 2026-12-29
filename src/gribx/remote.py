@@ -58,6 +58,7 @@ _DEFAULT_MAX_RETRIES = 3
 _DEFAULT_RETRY_BACKOFF = 0.5
 _RETRY_AFTER_CAP_SECONDS = 10.0
 _MAX_PREFIX_PROBE_PASSES = 16
+_MAX_PLANNER_CACHE_ENTRIES = 16
 
 
 def _entry_sub_index(entry: Mapping[str, Any]) -> int:
@@ -199,21 +200,40 @@ def _resolve_sync_max_concurrency(
     return max_concurrency
 
 
+def _next_pow2(value: int) -> int:
+    n = max(1, int(value))
+    return 1 << (n - 1).bit_length()
+
+
+def _current_budget_cache_key() -> tuple[tuple[str, Any], ...] | None:
+    try:
+        from .planner import current_resource_budget
+
+        active = current_resource_budget()
+    except (ImportError, AttributeError, RuntimeError):
+        return None
+    if active is None:
+        return None
+    return tuple(sorted(active.items()))
+
+
 def _resolve_remote_window(
     max_concurrency: int,
     max_chunk_bytes: int,
     *,
-    message_count: int = 1,
+    message_count: int | None = None,
     compressed_bytes_per_message: int = 0,
 ) -> int:
     conc = max(1, int(max_concurrency))
+    if conc <= 1 or (message_count is not None and int(message_count) <= 1):
+        return 1
     chunk_b = max(1, int(max_chunk_bytes))
     fallback = max(1, min(conc, 2 if chunk_b >= 512 * 1024 else 4))
     try:
         from .planner import plan_io_budget
 
         plan = plan_io_budget(
-            message_count=max(1, int(message_count)),
+            message_count=max(1, int(message_count)) if message_count is not None else 1,
             compressed_bytes_per_message=max(0, int(compressed_bytes_per_message)),
             max_chunk_bytes=chunk_b,
         )
@@ -4340,16 +4360,24 @@ def open_remote(
         msg_total_bytes = sum(int(e["length"]) for e in matched)
         eff_chunk_bytes = _resolve_effective_chunk_bytes(max_chunk_bytes)
         avg_msg_bytes = msg_total_bytes // max(1, len(matched))
-        window = _resolve_remote_window(
-            eff_max_concurrency,
-            eff_chunk_bytes,
-            message_count=len(matched),
-            compressed_bytes_per_message=avg_msg_bytes,
-        )
+        window: int | None = 1 if eff_max_concurrency <= 1 else None
 
         def fetch_coalesced(coalesced: Sequence[Mapping[str, Any]]) -> list[bytes]:
-            nonlocal executor
-            if window > 1 and len(coalesced) > 1 and executor is None:
+            nonlocal executor, window
+            if eff_max_concurrency <= 1 or len(coalesced) <= 1:
+                return _fetch_coalesced_sync(
+                    coalesced,
+                    lambda rng: fetch(url, rng),
+                    1,
+                )
+            if window is None:
+                window = _resolve_remote_window(
+                    eff_max_concurrency,
+                    eff_chunk_bytes,
+                    message_count=len(matched),
+                    compressed_bytes_per_message=avg_msg_bytes,
+                )
+            if window > 1 and executor is None:
                 executor = concurrent.futures.ThreadPoolExecutor(max_workers=window)
             return _fetch_coalesced_sync(
                 coalesced,
@@ -4968,15 +4996,18 @@ def download_remote_grib(
 
         unique_entries = _deduplicate_matched_spans(matched)
         eff_chunk_bytes = _resolve_effective_chunk_bytes(max_chunk_bytes)
-        avg_msg_bytes = sum(int(e["length"]) for e in unique_entries) // max(1, len(unique_entries))
-        window = _resolve_remote_window(
-            eff_max_concurrency,
-            eff_chunk_bytes,
-            message_count=len(unique_entries),
-            compressed_bytes_per_message=avg_msg_bytes,
-        )
         spans = [(i, int(e["offset"]), int(e["length"])) for i, e in enumerate(unique_entries)]
         coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes)
+        if eff_max_concurrency <= 1 or len(coalesced) <= 1:
+            window = 1
+        else:
+            avg_msg_bytes = sum(int(e["length"]) for e in unique_entries) // max(1, len(unique_entries))
+            window = _resolve_remote_window(
+                eff_max_concurrency,
+                eff_chunk_bytes,
+                message_count=len(unique_entries),
+                compressed_bytes_per_message=avg_msg_bytes,
+            )
 
         downloaded_bytes = 0
         written_bytes = 0
@@ -7444,6 +7475,8 @@ class HttpRangeSource:
         self._executor_workers: int = 0
         self._executor_in_use: int = 0
         self._closed = False
+        self._window_cache: dict[tuple[tuple[tuple[str, Any], ...] | None, int, int], int] = {}
+        self._chunk_bytes_cache: dict[tuple[tuple[tuple[str, Any], ...] | None, int], int] = {}
         provider = header_provider
         if provider is None and aws_sigv4:
             provider = _make_sigv4_header_provider(aws_sigv4)
@@ -7474,6 +7507,53 @@ class HttpRangeSource:
     def _release_executor(self) -> None:
         with self._executor_lock:
             self._executor_in_use = max(0, self._executor_in_use - 1)
+
+    def _resolve_effective_chunk_bytes_cached(
+        self,
+        max_chunk_bytes: int,
+    ) -> tuple[int, tuple[tuple[str, Any], ...] | None]:
+        chunk_b = max(1, int(max_chunk_bytes))
+        budget_key = _current_budget_cache_key()
+        if budget_key is None:
+            return chunk_b, None
+        cache_key = (budget_key, chunk_b)
+        with self._state_lock:
+            cached = self._chunk_bytes_cache.get(cache_key)
+        if cached is not None:
+            return cached, budget_key
+        resolved = _resolve_effective_chunk_bytes(chunk_b)
+        with self._state_lock:
+            if len(self._chunk_bytes_cache) >= _MAX_PLANNER_CACHE_ENTRIES:
+                self._chunk_bytes_cache.clear()
+            self._chunk_bytes_cache[cache_key] = resolved
+        return resolved, budget_key
+
+    def _resolve_cached_window(
+        self,
+        budget_key: tuple[tuple[str, Any], ...] | None,
+        eff_conc: int,
+        eff_chunk_bytes: int,
+        *,
+        message_count: int,
+        compressed_bytes_per_message: int,
+    ) -> int:
+        chunk_bucket = _next_pow2(eff_chunk_bytes)
+        cache_key = (budget_key, eff_conc, chunk_bucket)
+        with self._state_lock:
+            cached = self._window_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        resolved = _resolve_remote_window(
+            eff_conc,
+            chunk_bucket,
+            message_count=message_count,
+            compressed_bytes_per_message=compressed_bytes_per_message,
+        )
+        with self._state_lock:
+            if len(self._window_cache) >= _MAX_PLANNER_CACHE_ENTRIES:
+                self._window_cache.clear()
+            self._window_cache[cache_key] = resolved
+        return resolved
 
     def total_len(self) -> int | None:
         with self._state_lock:
@@ -7538,32 +7618,44 @@ class HttpRangeSource:
         non_empty = _validate_byte_ranges(ranges)
         if not non_empty:
             return results
-        eff_chunk_bytes = _resolve_effective_chunk_bytes(max_chunk_bytes)
+        if len(non_empty) == 1:
+            idx, off, ln = non_empty[0]
+            results[idx] = self.read_range(off, ln)
+            return results
+        eff_chunk_bytes, active_budget_key = self._resolve_effective_chunk_bytes_cached(max_chunk_bytes)
         coalesced = coalesce_ranges(non_empty, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes)
-        avg_range_bytes = sum(ln for _, _, ln in non_empty) // max(1, len(non_empty))
-        window = _resolve_remote_window(
-            eff_conc,
-            eff_chunk_bytes,
-            message_count=len(non_empty),
-            compressed_bytes_per_message=avg_range_bytes,
-        )
-        if window > 1 and len(coalesced) > 1:
-            executor = self._acquire_executor(max(self._max_concurrency, window))
-            try:
-                buffers = _fetch_coalesced_sync(
-                    coalesced,
-                    lambda rng: self.read_range(rng[0], rng[1] - rng[0] + 1),
-                    window,
-                    executor=executor,
-                )
-            finally:
-                self._release_executor()
-        else:
+        if eff_conc <= 1 or len(coalesced) <= 1:
             buffers = _fetch_coalesced_sync(
                 coalesced,
                 lambda rng: self.read_range(rng[0], rng[1] - rng[0] + 1),
-                window,
+                1,
             )
+        else:
+            avg_range_bytes = sum(ln for _, _, ln in non_empty) // max(1, len(non_empty))
+            window = self._resolve_cached_window(
+                active_budget_key,
+                eff_conc,
+                eff_chunk_bytes,
+                message_count=len(non_empty),
+                compressed_bytes_per_message=avg_range_bytes,
+            )
+            if window > 1:
+                executor = self._acquire_executor(max(self._max_concurrency, window))
+                try:
+                    buffers = _fetch_coalesced_sync(
+                        coalesced,
+                        lambda rng: self.read_range(rng[0], rng[1] - rng[0] + 1),
+                        window,
+                        executor=executor,
+                    )
+                finally:
+                    self._release_executor()
+            else:
+                buffers = _fetch_coalesced_sync(
+                    coalesced,
+                    lambda rng: self.read_range(rng[0], rng[1] - rng[0] + 1),
+                    1,
+                )
         extracted = _extract_coalesced_items(coalesced, buffers)
         for idx, _, _ in non_empty:
             results[idx] = extracted[idx]

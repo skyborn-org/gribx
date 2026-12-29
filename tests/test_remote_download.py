@@ -1943,3 +1943,147 @@ def test_keepalive_pool_and_http_range_source_close_safety() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_remote_window_planner_short_circuit_and_budget_aware_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from gribx import planner as gribx_planner
+
+    n_msgs = 6
+    msgs = [
+        _encode_msg(
+            ni=10,
+            nj=6,
+            short_name="t",
+            level=100 * (i + 1),
+            type_of_level="isobaricInhPa",
+            seed=i + 60,
+        )
+        for i in range(n_msgs)
+    ]
+    pad = b"\x00" * 64
+    parts: list[bytes] = []
+    entries: list[dict[str, Any]] = []
+    spans: list[tuple[int, int]] = []
+    off = 0
+    for i, m in enumerate(msgs):
+        entries.append(
+            {
+                "shortName": "t",
+                "typeOfLevel": "isobaricInhPa",
+                "level": 100 * (i + 1),
+                "_offset": off,
+                "_length": len(m),
+            }
+        )
+        spans.append((off, len(m)))
+        parts.append(m)
+        off += len(m)
+        parts.append(pad)
+        off += len(pad)
+    blob = b"".join(parts)
+
+    real_plan = gribx_planner.plan_io_budget
+    plan_calls: list[dict[str, Any]] = []
+
+    def _spy_plan_io_budget(*args: Any, **kwargs: Any) -> Any:
+        active = gribx_planner.current_resource_budget()
+        res = dict(real_plan(*args, **kwargs))
+        if active is not None and active.get("max_mem_bytes") is not None:
+            if int(active["max_mem_bytes"]) <= 2 * 1024 * 1024:
+                res["remote_window"] = 2
+        else:
+            res["remote_window"] = 4
+        plan_calls.append({"active": active, "remote_window": res["remote_window"]})
+        return res
+
+    monkeypatch.setattr(gribx_planner, "plan_io_budget", _spy_plan_io_budget)
+
+    # 1. Direct _resolve_remote_window short-circuits when conc <= 1 or message_count <= 1.
+    assert gribx_remote._resolve_remote_window(1, 8 * 1024 * 1024, message_count=10) == 1
+    assert gribx_remote._resolve_remote_window(4, 8 * 1024 * 1024, message_count=1) == 1
+    assert len(plan_calls) == 0
+
+    in_flight_lock = threading.Lock()
+    inflight = {"cur": 0, "max": 0}
+
+    class _TrackedDelayHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:
+            if self.path != "/cache.grib2":
+                self.send_response(404)
+                self.end_headers()
+                return
+            rng = self.headers.get("Range")
+            with in_flight_lock:
+                inflight["cur"] += 1
+                inflight["max"] = max(inflight["max"], inflight["cur"])
+            try:
+                time.sleep(0.015)
+                assert rng and rng.startswith("bytes=")
+                s_str, e_str = rng[6:].split("-", 1)
+                s, e = int(s_str), min(int(e_str), len(blob) - 1)
+                chunk = blob[s : e + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {s}-{e}/{len(blob)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+            finally:
+                with in_flight_lock:
+                    inflight["cur"] -= 1
+
+    server = _QuietHTTPServer(("127.0.0.1", 0), _TrackedDelayHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/cache.grib2"
+    try:
+        # 2. Single-range, single-coalesced, and max_concurrency=1 calls never invoke plan_io_budget.
+        with gribx.HttpRangeSource(url, max_concurrency=4) as src:
+            assert src.read_ranges([spans[0]], max_gap_bytes=0) == [msgs[0]]
+            assert src.read_ranges(spans, max_gap_bytes=0, max_concurrency=1) == msgs
+            assert src.read_ranges(spans, max_gap_bytes=1024) == msgs
+            assert len(plan_calls) == 0
+
+            # 3. 20 repeated multi-range calls invoke plan_io_budget at most once (cached).
+            inflight["max"] = 0
+            for _ in range(20):
+                assert src.read_ranges(spans, max_gap_bytes=0) == msgs
+            assert len(plan_calls) == 1
+            assert inflight["max"] >= 3
+            assert inflight["max"] <= 4
+
+            # 4. Entering a tighter resource_budget invalidates/recomputes and honors the tighter window.
+            inflight["max"] = 0
+            with gribx.resource_budget(max_mem_bytes=2 * 1024 * 1024, wavefront_bytes=1024 * 1024):
+                assert src.read_ranges(spans, max_gap_bytes=0) == msgs
+                calls_after_enter = len(plan_calls)
+                assert calls_after_enter == 2
+                assert inflight["max"] <= 2
+                for _ in range(5):
+                    assert src.read_ranges(spans, max_gap_bytes=0) == msgs
+                assert len(plan_calls) == calls_after_enter
+                assert inflight["max"] <= 2
+
+            # 5. Exiting resource_budget reuses the default cached entry with zero extra planner probes.
+            assert src.read_ranges(spans, max_gap_bytes=0) == msgs
+            assert len(plan_calls) == 2
+
+        # 6. open_remote and download_remote_grib skip plan_io_budget for mc=1 or single coalesced pull.
+        plan_calls.clear()
+        ds_mc1 = gribx.open_remote(url, entries=entries, max_gap_bytes=0, max_concurrency=1)
+        ds_mc1.close()
+        ds_single = gribx.open_remote(url, entries=entries, max_gap_bytes=1024, max_concurrency=4)
+        ds_single.close()
+        out_mc1 = tmp_path / "mc1.grib2"
+        gribx.download_remote_grib(url, out_mc1, entries=entries, max_gap_bytes=0, max_concurrency=1)
+        out_single = tmp_path / "single_coalesced.grib2"
+        gribx.download_remote_grib(url, out_single, entries=entries, max_gap_bytes=1024, max_concurrency=4)
+        assert len(plan_calls) == 0
+    finally:
+        server.shutdown()
+        server.server_close()
