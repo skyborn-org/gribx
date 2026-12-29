@@ -55,24 +55,27 @@ use gribx_core::grids_ext::{
     HovmollerGrid, IrregularLatLonGrid, RadarRadial, TimeSectionGrid, TriangularGrid,
     VarResLatLonGrid,
 };
-use gribx_core::header::{exact_number_of_missing, format_step_range};
+use gribx_core::header::{
+    exact_number_of_missing, format_step_range, grib2_type_of_processed_data_abbrev,
+};
 use gribx_core::pdt_ext::SpecializedPdtInfo;
 use gribx_core::progress::{ProgressMode, ProgressReporter, WriteProgress};
 use gribx_core::remote_index::try_coalesce_byte_ranges;
 use gribx_core::{
     build_grid_coordinates, build_jump_plan, build_virtual_dataset_references_json,
     build_virtual_dataset_references_json_with_jump_info, build_virtual_references_json,
-    bundle_grib2_messages_slices, classify_grib2_type_of_level, compare_grib_files,
-    decode_batch_f32_file, decode_batch_f64_file, decode_grib_ranges, decode_grib_ranges_arrow,
-    decode_grib_ranges_compact, decode_grouped_ranges_f32, decode_grouped_ranges_f64,
-    decode_ranges_batch, decode_submessage, decode_submessage_arrow, decode_submessage_compact,
-    decode_submessage_sliced_payload_with_bitmap, encode_dual_surface_layer,
-    encode_grib2_message_with_jump_info, encode_surface_level, extract_submessage_grid,
-    extract_submessage_meta, format_uuid_hex, gaussian_latitudes, grid_family_and_name,
-    inspect_grib_headers, jump_decode_from_source, logical_to_physical_ranges, match_scalar_parts,
-    nearest_point_index, nearest_points_with_stats, open_and_resolve_files_parallel,
-    parse_mars_value, parse_remote_index, parse_uuid_hex, plan_bbox_ranges, plan_polygon_ranges,
-    plan_submessage_byte_ranges, plan_submessage_byte_ranges_with_options, probe_file,
+    bundle_grib2_messages_slices, classify_grib2_type_of_level, coalesce_point_indices,
+    compare_grib_files, decode_batch_f32_file, decode_batch_f64_file, decode_grib_ranges,
+    decode_grib_ranges_arrow, decode_grib_ranges_compact, decode_grouped_ranges_f32,
+    decode_grouped_ranges_f64, decode_ranges_batch, decode_submessage, decode_submessage_arrow,
+    decode_submessage_compact, decode_submessage_sliced_payload_with_bitmap,
+    encode_dual_surface_layer, encode_grib2_message_with_jump_info, encode_surface_level,
+    eq_int_float, extract_submessage_grid, extract_submessage_meta, format_uuid_hex,
+    gaussian_latitudes, grid_family_and_name, inspect_grib_headers, jump_decode_from_source,
+    logical_to_physical_ranges, match_scalar_parts, nearest_point_index, nearest_points_with_stats,
+    open_and_resolve_files_parallel, parse_mars_value, parse_remote_index, parse_uuid_hex,
+    plan_bbox_ranges, plan_polygon_ranges, plan_submessage_byte_ranges,
+    plan_submessage_byte_ranges_with_options, probe_file,
     probe_zip_central_directory_from_source_with_options, read_zip_entry_from_source,
     resolve_zip_entry_data_offset, scan_files_metadata_parallel_with_options,
     scan_headers_from_source, step_type_to_stat_proc, uuid_hex_eq, validate_grib_bytes,
@@ -91,6 +94,7 @@ use gribx_core::{
     WavelengthIntervalSpec, WhereClause, ZipCentralDirEntry, ZipProbeOptions,
     DEFAULT_CCSDS_BLOCK_SIZE, DEFAULT_CCSDS_FLAGS, DEFAULT_CCSDS_RSI,
 };
+use gribx_registry::time::{days_from_civil, step_unit_to_seconds};
 use gribx_registry::{
     grib2_surfaces_to_type_of_level, resolve_grib1, resolve_grib2, Grib1Fields, Grib2Fields,
     Registry, ResolvedMetadata, StepValue,
@@ -608,22 +612,6 @@ fn resolved_to_pydict<'py>(py: Python<'py>, m: &ResolvedMetadata) -> PyResult<Bo
     let d = PyDict::new(py);
     populate_resolved_dict(py, &d, m, None)?;
     Ok(d)
-}
-
-#[inline]
-fn grib2_type_of_processed_data_abbrev(code: u8) -> Option<&'static str> {
-    match code {
-        0 => Some("an"),
-        1 => Some("fc"),
-        2 => Some("af"),
-        3 => Some("cf"),
-        4 => Some("pf"),
-        5 => Some("cp"),
-        6 => Some("sa"),
-        7 => Some("ra"),
-        8 => Some("ep"),
-        _ => None,
-    }
 }
 
 #[inline]
@@ -2683,16 +2671,6 @@ fn days_in_month(y: i64, m: i64) -> i64 {
     }
 }
 
-#[inline]
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = y - i64::from(m <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
 fn from_grib_date_time(date: i64, time: i64) -> Option<i64> {
     if date <= 0 || time < 0 {
         return None;
@@ -2711,22 +2689,6 @@ fn from_grib_date_time(date: i64, time: i64) -> Option<i64> {
         return None;
     }
     Some(days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60)
-}
-
-#[inline]
-fn step_unit_to_seconds(step_unit: i64) -> Option<i64> {
-    match step_unit {
-        0 => Some(60),
-        1 => Some(3600),
-        2 => Some(86400),
-        10 => Some(10800),
-        11 => Some(21600),
-        12 => Some(43200),
-        13 => Some(1),
-        14 => Some(900),
-        15 => Some(1800),
-        _ => None,
-    }
 }
 
 fn from_grib_step(step: &StepValue, step_unit: i64) -> Option<f64> {
@@ -2767,17 +2729,6 @@ fn from_grib_step(step: &StepValue, step_unit: i64) -> Option<f64> {
         }
         StepValue::Unavailable => None,
     }
-}
-
-#[inline]
-fn eq_int_float(i: i64, f: f64) -> bool {
-    if !f.is_finite() || f.fract() != 0.0 {
-        return false;
-    }
-    if f < -9223372036854775808.0_f64 || f >= 9223372036854775808.0_f64 {
-        return false;
-    }
-    (f as i64) == i
 }
 
 enum RawVal<'a> {
@@ -6887,7 +6838,7 @@ impl GribIndex {
         };
 
         let meta_cols = parse_metadata_keys(metadata_keys)?;
-        let (ranges, gather_map, _) = coalesce_point_indices(&pts);
+        let (ranges, gather_map, _) = coalesce_point_indices(pts.iter().copied());
 
         GribArrowStream::new(
             Arc::clone(&self.file),
@@ -6988,7 +6939,7 @@ impl GribIndex {
             ));
         }
 
-        let (ranges, gather_map, n_unique) = coalesce_point_indices(&pts);
+        let (ranges, gather_map, n_unique) = coalesce_point_indices(pts.iter().copied());
         self.decode_ranges_batch_to_py(
             py,
             msg_indices,
@@ -14718,39 +14669,6 @@ fn validate_grib_bytes_py<'py>(
     validate_report_to_pydict(py, rep)
 }
 
-fn coalesce_point_indices(pts: &[usize]) -> (Vec<RangeSpec>, Vec<usize>, usize) {
-    let mut indexed: Vec<(usize, usize)> = pts.iter().copied().enumerate().collect();
-    indexed.sort_unstable_by_key(|&(_, p)| p);
-    let mut gather_map = vec![0usize; pts.len()];
-    let mut ranges: Vec<RangeSpec> = Vec::new();
-    let mut n_unique = 0usize;
-    let mut prev_p: Option<usize> = None;
-    for (orig_pos, p) in indexed {
-        match prev_p {
-            Some(pp) if pp == p => {
-                gather_map[orig_pos] = n_unique - 1;
-            }
-            Some(pp) if pp + 1 == p => {
-                if let Some(last) = ranges.last_mut() {
-                    last.len += 1;
-                } else {
-                    ranges.push(RangeSpec { start: p, len: 1 });
-                }
-                gather_map[orig_pos] = n_unique;
-                n_unique += 1;
-                prev_p = Some(p);
-            }
-            _ => {
-                ranges.push(RangeSpec { start: p, len: 1 });
-                gather_map[orig_pos] = n_unique;
-                n_unique += 1;
-                prev_p = Some(p);
-            }
-        }
-    }
-    (ranges, gather_map, n_unique)
-}
-
 impl GribIndex {
     fn validate_msg_point_bounds(
         &self,
@@ -15032,4 +14950,47 @@ fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     planner::register(m)?;
     writer::register(m)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_grib_step_handles_wmo_step_unit_codes_3_through_7() {
+        assert_eq!(from_grib_step(&StepValue::Int(1), 3), Some(720.0));
+        assert_eq!(from_grib_step(&StepValue::Int(1), 4), Some(8_760.0));
+        assert_eq!(from_grib_step(&StepValue::Int(1), 5), Some(87_600.0));
+        assert_eq!(from_grib_step(&StepValue::Int(1), 6), Some(262_800.0));
+        assert_eq!(from_grib_step(&StepValue::Int(1), 7), Some(876_000.0));
+
+        assert_eq!(
+            from_grib_step(&StepValue::Text("2".into()), 3),
+            Some(1_440.0)
+        );
+        assert_eq!(
+            from_grib_step(&StepValue::Text("1".into()), 4),
+            Some(8_760.0)
+        );
+        assert_eq!(
+            from_grib_step(&StepValue::Text("1".into()), 7),
+            Some(876_000.0)
+        );
+    }
+
+    #[test]
+    fn coalesce_point_indices_shared_export_matches_expected_layout() {
+        let pts = [10usize, 5, 11, 5, 2, 12, 3, 10];
+        let (ranges, gather_map, n_unique) = coalesce_point_indices(pts.iter().copied());
+        assert_eq!(
+            ranges,
+            vec![
+                RangeSpec { start: 2, len: 2 },
+                RangeSpec { start: 5, len: 1 },
+                RangeSpec { start: 10, len: 3 },
+            ]
+        );
+        assert_eq!(gather_map, vec![3, 2, 4, 2, 0, 5, 1, 3]);
+        assert_eq!(n_unique, 6);
+    }
 }

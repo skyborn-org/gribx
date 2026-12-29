@@ -524,7 +524,7 @@ fn eval_g1_param_with_ecmf<'a>(
 }
 
 /// Exact port of `ecCodes 2.51.0` `grib2/section.4.def:24-61` `datasetForLocal`.
-fn compute_dataset_for_local(f: &Grib2Fields) -> &'static str {
+pub fn compute_dataset_for_local(f: &Grib2Fields) -> &'static str {
     if f.production_status == 12 || f.production_status == 13 {
         if f.generation == Some(1) {
             return "destinegen1";
@@ -656,29 +656,38 @@ pub fn is_statistical_pdt(pdt: i64) -> bool {
     )
 }
 
+/// Map WMO GRIB2 Code Table 4.10 (`typeOfStatisticalProcessing`) to its canonical
+/// `stepType` abbreviation without allocating.
+#[inline]
+pub fn stat_proc_code_to_step_type(code: i64) -> Option<&'static str> {
+    match code {
+        255 => Some("instant"),
+        0 => Some("avg"),
+        1 => Some("accum"),
+        2 => Some("max"),
+        3 => Some("min"),
+        4 => Some("diff"),
+        5 => Some("rms"),
+        6 => Some("sd"),
+        7 => Some("cov"),
+        8 => Some("sdiff"),
+        9 => Some("ratio"),
+        10 => Some("stdanom"),
+        11 => Some("sum"),
+        100 => Some("severity"),
+        101 => Some("mode"),
+        102 => Some("index"),
+        _ => None,
+    }
+}
+
 fn stat_proc_to_step_type(code: i64, mtg2_switch: i64, type_of_time_increment: i64) -> String {
     if mtg2_switch == 0 && code == 0 && type_of_time_increment == 1 {
         return "avgd".into();
     }
-    match code {
-        255 => "instant".into(),
-        0 => "avg".into(),
-        1 => "accum".into(),
-        2 => "max".into(),
-        3 => "min".into(),
-        4 => "diff".into(),
-        5 => "rms".into(),
-        6 => "sd".into(),
-        7 => "cov".into(),
-        8 => "sdiff".into(),
-        9 => "ratio".into(),
-        10 => "stdanom".into(),
-        11 => "sum".into(),
-        100 => "severity".into(),
-        101 => "mode".into(),
-        102 => "index".into(),
-        other => other.to_string(),
-    }
+    stat_proc_code_to_step_type(code)
+        .map(String::from)
+        .unwrap_or_else(|| code.to_string())
 }
 
 /// Exact port of `G2Level.cc:41-117` with fractional hPa precision preserved.
@@ -1886,5 +1895,29 @@ mod tests {
         let r_soil = resolve_grib2(reg, &soil);
         assert_eq!(r_soil.type_of_level, "depthBelowLandLayer");
         assert!((r_soil.level - 0.07).abs() < 1e-12);
+    }
+
+    #[test]
+    fn exported_stat_proc_and_dataset_for_local_helpers() {
+        assert_eq!(stat_proc_code_to_step_type(0), Some("avg"));
+        assert_eq!(stat_proc_code_to_step_type(11), Some("sum"));
+        assert_eq!(stat_proc_code_to_step_type(100), Some("severity"));
+        assert_eq!(stat_proc_code_to_step_type(101), Some("mode"));
+        assert_eq!(stat_proc_code_to_step_type(102), Some("index"));
+        assert_eq!(stat_proc_code_to_step_type(255), Some("instant"));
+        assert_eq!(stat_proc_code_to_step_type(99), None);
+        assert_eq!(stat_proc_to_step_type(0, 0, 1), "avgd");
+        assert_eq!(stat_proc_to_step_type(100, 0, 2), "severity");
+        assert_eq!(stat_proc_to_step_type(99, 0, 2), "99");
+
+        let mut f = Grib2Fields::default();
+        f.production_status = 12;
+        f.generation = Some(1);
+        assert_eq!(compute_dataset_for_local(&f), "destinegen1");
+        f.generation = Some(2);
+        assert_eq!(compute_dataset_for_local(&f), "destine");
+        f.production_status = 0;
+        f.mars_class = Some(40);
+        assert_eq!(compute_dataset_for_local(&f), "era6");
     }
 }
