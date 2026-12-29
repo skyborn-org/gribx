@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import bisect
 import glob
+import itertools
+import math
 import os
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from typing import Any, cast
@@ -18,6 +20,7 @@ from .hypercube import (
     _handle_skipped_offsets,
     _resolve_grib_errors,
     defs_list_or_none,
+    expand_item,
 )
 from .xarray_plugin import (
     GribxBackendArray,
@@ -129,6 +132,185 @@ class GribxMultiFileArray(BackendArray):
         out = self._getitem_impl(key)
         return out if out.dtype == self.dtype else out.astype(self.dtype, copy=False)
 
+    def _resolve_multi_file_context(
+        self,
+        used_file_indices: Iterable[int],
+        geo_item: tuple[Any, ...],
+    ) -> tuple[dict[int, Any], str, int, tuple[int, ...], bool] | None:
+        if self.dtype == np.dtype("float64"):
+            dtype_str = "float64"
+        elif self.dtype == np.dtype("float32"):
+            dtype_str = "float32"
+        else:
+            return None
+
+        file_indexes: dict[int, Any] = {}
+        geo_ndim: int | None = None
+        geo_shape: tuple[int, ...] | None = None
+        has_eccodes_fallback = False
+
+        for f_idx in used_file_indices:
+            if f_idx in file_indexes:
+                continue
+            arr = self.arrays[f_idx]
+            if arr.dtype != self.dtype:
+                return None
+            if arr.geo_ndim not in (1, 2):
+                return None
+            arr_geo_shape = arr.shape[-arr.geo_ndim :]
+            if geo_ndim is None:
+                geo_ndim = arr.geo_ndim
+                geo_shape = arr_geo_shape
+            elif arr.geo_ndim != geo_ndim or arr_geo_shape != geo_shape:
+                return None
+            grib_idx = arr.index
+            if not isinstance(grib_idx, _gribx_rs.GribIndex):
+                return None
+            file_indexes[f_idx] = grib_idx
+            if arr.fallback == "eccodes":
+                has_eccodes_fallback = True
+
+        if len(file_indexes) < 2 or geo_ndim is None or geo_shape is None:
+            return None
+
+        # Only route full-grid forward slices; strict geographic subsets use per-file GribJump.
+        if len(geo_item) != geo_ndim:
+            return None
+        for k, sz in zip(geo_item, geo_shape):
+            if not isinstance(k, slice) or k.indices(sz) != (0, sz, 1):
+                return None
+
+        return file_indexes, dtype_str, geo_ndim, geo_shape, has_eccodes_fallback
+
+    @staticmethod
+    def _decode_multi_targets(
+        targets: list[tuple[Any, int]],
+        out_shape: tuple[int, ...],
+        dtype_str: str,
+        geo_ndim: int,
+        has_eccodes_fallback: bool,
+    ) -> np.ndarray | None:
+        try:
+            decoded = _gribx_rs.decode_batch_multi(
+                targets,
+                dtype=dtype_str,
+                missing_value=float("nan"),
+                apply_alternative_row_scan=(geo_ndim == 2),
+            )
+        except (_gribx_rs.UnsupportedPackingError, _gribx_rs.PrecisionLimitError):
+            if has_eccodes_fallback:
+                return None
+            raise
+        return np.asarray(decoded.reshape(out_shape))
+
+    def _try_decode_multi_new_axis(
+        self,
+        indices: range,
+        rest: tuple[Any, ...],
+    ) -> np.ndarray | None:
+        if len(indices) < 2:
+            return None
+        arr0 = self.arrays[indices[0]]
+        geo_ndim = arr0.geo_ndim
+        header_ndim = len(arr0.shape) - geo_ndim
+        header_item = rest[:header_ndim]
+        geo_item = rest[header_ndim:]
+
+        ctx = self._resolve_multi_file_context(indices, geo_item)
+        if ctx is None:
+            return None
+        file_indexes, dtype_str, geo_ndim, geo_shape, has_eccodes_fallback = ctx
+
+        header_lists = expand_item(header_item, arr0.shape[:header_ndim])
+        squeezed_header_shape = tuple(
+            len(it) for k, it in zip(header_item, header_lists) if not isinstance(k, (int, np.integer))
+        )
+        out_shape = (len(indices),) + squeezed_header_shape + geo_shape
+        if math.prod(len(it) for it in header_lists) == 0:
+            return np.empty(out_shape, dtype=self.dtype)
+
+        targets: list[tuple[Any, int]] = []
+        if header_ndim == 0:
+            for f_idx in indices:
+                mids = self.arrays[f_idx].field_id_index.get(())
+                if not mids:
+                    return None
+                targets.append((file_indexes[f_idx], mids[0]))
+        else:
+            header_coords = list(itertools.product(*header_lists))
+            for f_idx in indices:
+                fidx_map = self.arrays[f_idx].field_id_index
+                grib_idx = file_indexes[f_idx]
+                for h_coord in header_coords:
+                    mids = fidx_map.get(h_coord)
+                    if not mids:
+                        return None
+                    targets.append((grib_idx, mids[0]))
+
+        return self._decode_multi_targets(targets, out_shape, dtype_str, geo_ndim, has_eccodes_fallback)
+
+    def _try_decode_multi_concat(
+        self,
+        indices: range,
+        prefix: tuple[Any, ...],
+        suffix: tuple[Any, ...],
+    ) -> np.ndarray | None:
+        ax = self.concat_axis
+        arr0 = self.arrays[0]
+        geo_ndim = arr0.geo_ndim
+        header_ndim = len(arr0.shape) - geo_ndim
+        if ax >= header_ndim:
+            return None
+        suffix_header_ndim = header_ndim - ax - 1
+        suffix_header = suffix[:suffix_header_ndim]
+        geo_item = suffix[suffix_header_ndim:]
+
+        concat_entries: list[tuple[int, int]] = []
+        for idx in indices:
+            f_idx = bisect.bisect_right(self._offsets, idx) - 1
+            concat_entries.append((f_idx, idx - self._offsets[f_idx]))
+
+        ctx = self._resolve_multi_file_context((f_idx for f_idx, _ in concat_entries), geo_item)
+        if ctx is None:
+            return None
+        file_indexes, dtype_str, geo_ndim, geo_shape, has_eccodes_fallback = ctx
+
+        header_shape = arr0.shape[:header_ndim]
+        prefix_lists = expand_item(prefix, header_shape[:ax])
+        suffix_lists = expand_item(suffix_header, header_shape[ax + 1 :])
+        squeezed_prefix_shape = tuple(
+            len(it) for k, it in zip(prefix, prefix_lists) if not isinstance(k, (int, np.integer))
+        )
+        squeezed_suffix_shape = tuple(
+            len(it) for k, it in zip(suffix_header, suffix_lists) if not isinstance(k, (int, np.integer))
+        )
+        out_shape = squeezed_prefix_shape + (len(indices),) + squeezed_suffix_shape + geo_shape
+        if math.prod(len(it) for it in prefix_lists) == 0 or math.prod(len(it) for it in suffix_lists) == 0:
+            return np.empty(out_shape, dtype=self.dtype)
+
+        targets: list[tuple[Any, int]] = []
+        if not prefix_lists and not suffix_lists:
+            for f_idx, local_idx in concat_entries:
+                mids = self.arrays[f_idx].field_id_index.get((local_idx,))
+                if not mids:
+                    return None
+                targets.append((file_indexes[f_idx], mids[0]))
+        else:
+            prefix_coords = list(itertools.product(*prefix_lists)) if prefix_lists else [()]
+            suffix_coords = list(itertools.product(*suffix_lists)) if suffix_lists else [()]
+            for p_coord in prefix_coords:
+                for f_idx, local_idx in concat_entries:
+                    fidx_map = self.arrays[f_idx].field_id_index
+                    grib_idx = file_indexes[f_idx]
+                    mid_prefix = p_coord + (local_idx,)
+                    for s_coord in suffix_coords:
+                        mids = fidx_map.get(mid_prefix + s_coord)
+                        if not mids:
+                            return None
+                        targets.append((grib_idx, mids[0]))
+
+        return self._decode_multi_targets(targets, out_shape, dtype_str, geo_ndim, has_eccodes_fallback)
+
     def _getitem_impl(self, key: tuple[Any, ...]) -> np.ndarray:
         if self.new_axis:
             ckey = key[0]
@@ -146,6 +328,9 @@ class GribxMultiFileArray(BackendArray):
             if len(indices) == 0:
                 probe = self.arrays[0][rest]
                 return np.empty((0,) + probe.shape, dtype=self.dtype)
+            fast = self._try_decode_multi_new_axis(indices, rest)
+            if fast is not None:
+                return fast
             return np.stack([self.arrays[i][rest] for i in indices], axis=0)
 
         ax = self.concat_axis
@@ -181,6 +366,9 @@ class GribxMultiFileArray(BackendArray):
             if first_f == last_f:
                 f_off = self._offsets[first_f]
                 return self.arrays[first_f][prefix + (slice(start - f_off, stop - f_off, 1),) + suffix]
+            fast = self._try_decode_multi_concat(indices, prefix, suffix)
+            if fast is not None:
+                return fast
             pieces: list[np.ndarray] = []
             for f_idx in range(first_f, last_f + 1):
                 f_start = self._offsets[f_idx]
@@ -192,6 +380,10 @@ class GribxMultiFileArray(BackendArray):
                         self.arrays[f_idx][prefix + (slice(ov_s - f_start, ov_e - f_start, 1),) + suffix]
                     )
             return pieces[0] if len(pieces) == 1 else np.concatenate(pieces, axis=out_ax)
+
+        fast = self._try_decode_multi_concat(indices, prefix, suffix)
+        if fast is not None:
+            return fast
 
         # Strided or negative step: group contiguous runs within each file
         pieces = []

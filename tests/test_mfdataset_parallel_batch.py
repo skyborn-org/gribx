@@ -1,0 +1,452 @@
+"""Integration tests for Rust multi-file parallel batch decode and GribxMultiFileArray."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import xarray as xr
+
+import gribx
+from gribx import _gribx_rs
+from gribx import mfdataset as mf_mod
+from gribx.mfdataset import GribxMultiFileArray
+
+
+def _make_regular_ll_grid(ni: int = 36, nj: int = 19, *, alt_scan: bool = False) -> dict[str, Any]:
+    di = 360.0 / ni
+    dj = 180.0 / (nj - 1)
+    return {
+        "gridType": "regular_ll",
+        "Ni": ni,
+        "Nj": nj,
+        "latitudeOfFirstGridPointInDegrees": 90.0,
+        "latitudeOfLastGridPointInDegrees": -90.0,
+        "longitudeOfFirstGridPointInDegrees": 0.0,
+        "longitudeOfLastGridPointInDegrees": 360.0 - di,
+        "iDirectionIncrementInDegrees": di,
+        "jDirectionIncrementInDegrees": dj,
+        "iScansNegatively": 0,
+        "jScansPositively": 0,
+        "jPointsAreConsecutive": 0,
+        "alternativeRowScanning": 1 if alt_scan else 0,
+    }
+
+
+def _make_field(
+    nj: int,
+    ni: int,
+    *,
+    seed: int = 0,
+    alt_scan: bool = False,
+    with_nan: bool = False,
+) -> np.ndarray:
+    jj, ii = np.meshgrid(np.arange(nj, dtype=np.float64), np.arange(ni, dtype=np.float64), indexing="ij")
+    vals = 250.0 + 15.0 * np.sin(0.15 * jj + 0.1 * seed) + 8.0 * np.cos(0.12 * ii - 0.2 * seed)
+    vals = np.round(vals, 2)
+    if with_nan:
+        vals[::4, ::5] = np.nan
+    if alt_scan:
+        out = vals.copy()
+        out[1::2, :] = out[1::2, ::-1]
+        return out.ravel()
+    return vals.ravel()
+
+
+@pytest.mark.parametrize("packing", ["simple", "ieee", "ccsds", "complex", "complex_spatial"])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("alt_scan", [False, True])
+def test_decode_batch_multi_packings_dtypes_and_alt_scan(
+    tmp_path: Path,
+    packing: str,
+    dtype: str,
+    alt_scan: bool,
+) -> None:
+    ni, nj = 32, 16
+    grid = _make_regular_ll_grid(ni, nj, alt_scan=alt_scan)
+    indexes: list[_gribx_rs.GribIndex] = []
+    expected_rows: list[np.ndarray] = []
+
+    for f_i in range(4):
+        p = tmp_path / f"f_{packing}_{dtype}_{alt_scan}_{f_i}.grib2"
+        vals = _make_field(nj, ni, seed=f_i + 1, alt_scan=alt_scan, with_nan=(f_i == 2))
+        raw = gribx.encode_grib2_message(
+            vals,
+            {
+                **grid,
+                "shortName": "t",
+                "typeOfLevel": "surface",
+                "level": 0,
+                "dataDate": 20240601,
+                "dataTime": f_i * 100,
+                "step": 0,
+            },
+            packing=packing,
+            bits_per_value=16,
+        )
+        p.write_bytes(raw)
+        idx = gribx.GribIndex.open(str(p))
+        indexes.append(idx)
+        expected_rows.append(
+            idx.decode_one(0, dtype=dtype, missing_value=float("nan"), apply_alternative_row_scan=True)
+        )
+
+    targets = [(indexes[0], 0), (indexes[2], 0), (indexes[1], 0), (indexes[3], 0), (indexes[0], 0)]
+    out = _gribx_rs.decode_batch_multi(
+        targets,
+        dtype=dtype,
+        missing_value=float("nan"),
+        apply_alternative_row_scan=True,
+    )
+    assert out.dtype == np.dtype(dtype)
+    assert out.shape == (5, nj * ni)
+    expected = np.stack(
+        [expected_rows[0], expected_rows[2], expected_rows[1], expected_rows[3], expected_rows[0]]
+    )
+    np.testing.assert_array_equal(out, expected)
+
+
+def test_decode_batch_multi_filtered_indexes_and_validation(tmp_path: Path) -> None:
+    ni, nj = 20, 10
+    grid = _make_regular_ll_grid(ni, nj)
+    files: list[Path] = []
+
+    for f_i in range(3):
+        chunks = []
+        for sn in ("u", "t", "v"):
+            for lvl in (500, 850):
+                vals = _make_field(nj, ni, seed=f_i * 100 + lvl + (1 if sn == "t" else 50))
+                chunks.append(
+                    gribx.encode_grib2_message(
+                        vals,
+                        {
+                            **grid,
+                            "shortName": sn,
+                            "typeOfLevel": "isobaricInhPa",
+                            "level": lvl,
+                            "dataDate": 20240601,
+                            "dataTime": f_i * 100,
+                            "step": 0,
+                        },
+                        packing="simple",
+                        bits_per_value=16,
+                    )
+                )
+        p = tmp_path / f"filt_{f_i}.grib2"
+        p.write_bytes(b"".join(chunks))
+        files.append(p)
+
+    # Open filtered GribIndex handles (populates orig_indices in Rust)
+    filt_indexes = [gribx.GribIndex.open(str(p), filter_by_keys={"shortName": "t"}) for p in files]
+    assert all(len(idx) == 2 for idx in filt_indexes)
+
+    targets = [(filt_indexes[0], 0), (filt_indexes[0], 1), (filt_indexes[1], 1), (filt_indexes[2], 0)]
+    out = _gribx_rs.decode_batch_multi(targets, dtype="float64", apply_alternative_row_scan=True)
+    expected = np.stack(
+        [
+            idx.decode_batch([msg_i], dtype="float64", apply_alternative_row_scan=True)[0]
+            for idx, msg_i in targets
+        ]
+    )
+    np.testing.assert_array_equal(out, expected)
+
+    # Empty targets
+    empty = _gribx_rs.decode_batch_multi([], dtype="float32")
+    assert empty.shape == (0, 0)
+    assert empty.dtype == np.float32
+
+    # Out-of-bounds index raises IndexError
+    with pytest.raises(IndexError):
+        _gribx_rs.decode_batch_multi([(filt_indexes[0], 99)])
+
+    # Non-uniform grid point count raises ValueError
+    small_grid = _make_regular_ll_grid(8, 5)
+    p_small = tmp_path / "small.grib2"
+    p_small.write_bytes(
+        gribx.encode_grib2_message(
+            _make_field(5, 8, seed=9),
+            {
+                **small_grid,
+                "shortName": "t",
+                "typeOfLevel": "surface",
+                "level": 0,
+                "dataDate": 20240601,
+                "dataTime": 0,
+                "step": 0,
+            },
+            packing="simple",
+            bits_per_value=16,
+        )
+    )
+    idx_small = gribx.GribIndex.open(str(p_small))
+    with pytest.raises(ValueError, match="uniform numberOfPoints"):
+        _gribx_rs.decode_batch_multi([(filt_indexes[0], 0), (idx_small, 0)])
+
+
+def test_mfdataset_slice_modes_use_rust_batch_without_stack_or_concat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ni, nj = 24, 13
+    grid = _make_regular_ll_grid(ni, nj, alt_scan=True)
+    files: list[Path] = []
+    all_raw: list[bytes] = []
+
+    # 6 files, 2 times per file (12 total), 2 levels -> tests contiguous, strided, negative-step, and int slicing
+    for f_i in range(6):
+        msgs = []
+        for local_t in range(2):
+            hour = f_i * 2 + local_t
+            for lvl in (500, 850):
+                vals = _make_field(nj, ni, seed=hour * 10 + lvl, alt_scan=True)
+                msgs.append(
+                    gribx.encode_grib2_message(
+                        vals,
+                        {
+                            **grid,
+                            "shortName": "t",
+                            "typeOfLevel": "isobaricInhPa",
+                            "level": lvl,
+                            "dataDate": 20240601,
+                            "dataTime": hour * 100,
+                            "step": 0,
+                        },
+                        packing="ccsds",
+                        bits_per_value=16,
+                    )
+                )
+        payload = b"".join(msgs)
+        p = tmp_path / f"ts_{f_i:02d}.grib2"
+        p.write_bytes(payload)
+        files.append(p)
+        all_raw.append(payload)
+
+    combined_path = tmp_path / "combined.grib2"
+    combined_path.write_bytes(b"".join(all_raw))
+
+    ds_ref = xr.open_dataset(combined_path, engine="gribx", backend_kwargs={"values_dtype": np.float32})
+    ds_mf = gribx.open_mfdataset(
+        files,
+        parallel=True,
+        chunks=None,
+        backend_kwargs={"values_dtype": np.float32},
+    )
+
+    try:
+        ref = ds_ref["t"].values
+        assert ref.shape == (12, 2, nj, ni)
+
+        # Verify decode_batch_multi is called and np.stack/np.concatenate are NOT called on fast path
+        batch_calls = 0
+        orig_decode_multi = _gribx_rs.decode_batch_multi
+
+        def spy_decode_multi(*args: Any, **kwargs: Any) -> np.ndarray:
+            nonlocal batch_calls
+            batch_calls += 1
+            return orig_decode_multi(*args, **kwargs)
+
+        def forbid_copy(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("np.stack / np.concatenate should not be called on multi-file fast path")
+
+        monkeypatch.setattr(_gribx_rs, "decode_batch_multi", spy_decode_multi)
+        monkeypatch.setattr(mf_mod.np, "stack", forbid_copy)
+        monkeypatch.setattr(mf_mod.np, "concatenate", forbid_copy)
+
+        # 1. Full contiguous slice
+        np.testing.assert_array_equal(ds_mf["t"].values, ref)
+        # 2. Sub-contiguous slice spanning multiple files with squeezed level int
+        np.testing.assert_array_equal(ds_mf["t"].isel(time=slice(1, 9), isobaricInhPa=1).values, ref[1:9, 1])
+        # 3. Strided slice across files
+        np.testing.assert_array_equal(ds_mf["t"].isel(time=slice(0, 12, 3)).values, ref[0:12:3])
+        # 4. Negative-step slice across files
+        np.testing.assert_array_equal(ds_mf["t"].isel(time=slice(10, 1, -2)).values, ref[10:1:-2])
+        # 5. Reversed full slice
+        np.testing.assert_array_equal(ds_mf["t"].isel(time=slice(None, None, -1)).values, ref[::-1])
+
+        assert batch_calls == 5
+    finally:
+        ds_ref.close()
+        ds_mf.close()
+
+
+def test_mfdataset_new_axis_and_inner_concat_axis(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ni, nj = 16, 9
+    grid = _make_regular_ll_grid(ni, nj)
+
+    # Part A: concat_axis == 1 (concatenate along isobaricInhPa with time as axis 0)
+    level_files: list[Path] = []
+    all_raw: list[bytes] = []
+    for f_i, lvl in enumerate((500, 700, 850)):
+        msgs = []
+        for hour in (0, 6):
+            vals = _make_field(nj, ni, seed=lvl + hour * 7)
+            msgs.append(
+                gribx.encode_grib2_message(
+                    vals,
+                    {
+                        **grid,
+                        "shortName": "t",
+                        "typeOfLevel": "isobaricInhPa",
+                        "level": lvl,
+                        "dataDate": 20240601,
+                        "dataTime": hour * 100,
+                        "step": 0,
+                    },
+                    packing="simple",
+                    bits_per_value=16,
+                )
+            )
+        payload = b"".join(msgs)
+        p = tmp_path / f"lvl_{f_i}.grib2"
+        p.write_bytes(payload)
+        level_files.append(p)
+        all_raw.append(payload)
+
+    combined = tmp_path / "lvl_combined.grib2"
+    combined.write_bytes(b"".join(all_raw))
+
+    ds_ref = xr.open_dataset(combined, engine="gribx", backend_kwargs={"values_dtype": np.float64})
+    ds_mf = gribx.open_mfdataset(
+        level_files,
+        combine="by_coords",
+        chunks=None,
+        backend_kwargs={"values_dtype": np.float64},
+    )
+    try:
+        ds_ref_sorted = ds_ref.sortby("isobaricInhPa")
+        ref = ds_ref_sorted["t"].values
+        assert ref.shape == (2, 3, nj, ni)
+        np.testing.assert_array_equal(ds_mf["isobaricInhPa"].values, ds_ref_sorted["isobaricInhPa"].values)
+        np.testing.assert_array_equal(ds_mf["t"].values, ref)
+        np.testing.assert_array_equal(
+            ds_mf["t"].isel(time=1, isobaricInhPa=slice(None, None, -1)).values, ref[1, ::-1]
+        )
+        np.testing.assert_array_equal(ds_mf["t"].isel(isobaricInhPa=slice(0, 3, 2)).values, ref[:, ::2])
+    finally:
+        ds_ref.close()
+        ds_mf.close()
+
+    # Part B: new_axis=True directly via GribxMultiFileArray (e.g. stacking ensemble members)
+    member_arrays = []
+    ds_members = []
+    for p in level_files:
+        store = mf_mod.GribxDataStore(str(p), values_dtype=np.float64, squeeze=True)
+        ds_m = mf_mod._decode_store_to_dataset(store)
+        ds_members.append(ds_m)
+        ondisk = mf_mod._unwrap_gribx_ondisk_array(ds_m._variables["t"]._data)
+        assert ondisk is not None
+        member_arrays.append(ondisk)
+
+    try:
+        expected_stack = np.stack([ds_m["t"].values for ds_m in ds_members], axis=0)
+        mf_new = GribxMultiFileArray(member_arrays, concat_axis=0, new_axis=True)
+
+        batch_calls = 0
+        orig_decode_multi = _gribx_rs.decode_batch_multi
+
+        def spy_decode_multi(*args: Any, **kwargs: Any) -> np.ndarray:
+            nonlocal batch_calls
+            batch_calls += 1
+            return orig_decode_multi(*args, **kwargs)
+
+        monkeypatch.setattr(_gribx_rs, "decode_batch_multi", spy_decode_multi)
+
+        # Full slice across new_axis
+        out_full = mf_new._getitem((slice(None), slice(None), slice(None), slice(None)))
+        np.testing.assert_array_equal(out_full, expected_stack)
+        # Reversed new_axis with squeezed inner time axis
+        out_rev = mf_new._getitem((slice(None, None, -1), 1, slice(None), slice(None)))
+        np.testing.assert_array_equal(out_rev, expected_stack[::-1, 1])
+        assert batch_calls == 2
+    finally:
+        for ds_m in ds_members:
+            ds_m.close()
+
+
+def test_mfdataset_fallbacks_gribjump_sparse_and_eccodes_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ni, nj = 20, 12
+    grid = _make_regular_ll_grid(ni, nj)
+    files: list[Path] = []
+
+    for hour in range(3):
+        vals = _make_field(nj, ni, seed=hour + 1)
+        raw = gribx.encode_grib2_message(
+            vals,
+            {
+                **grid,
+                "shortName": "t",
+                "typeOfLevel": "surface",
+                "level": 0,
+                "dataDate": 20240601,
+                "dataTime": hour * 100,
+                "step": 0,
+            },
+            packing="simple",
+            bits_per_value=16,
+        )
+        p = tmp_path / f"fb_{hour}.grib2"
+        p.write_bytes(raw)
+        files.append(p)
+
+    ds_mf = gribx.open_mfdataset(files, chunks=None, backend_kwargs={"values_dtype": np.float64})
+    try:
+        full = ds_mf["t"].values
+        assert full.shape == (3, nj, ni)
+
+        # 1. Strict geographic subset -> must NOT call decode_batch_multi (routes to per-file GribJump)
+        def forbid_multi(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("decode_batch_multi should not be called for GribJump regional slices")
+
+        with monkeypatch.context() as m:
+            m.setattr(_gribx_rs, "decode_batch_multi", forbid_multi)
+            reg = ds_mf["t"].isel(latitude=slice(2, 8), longitude=slice(4, 14)).values
+            np.testing.assert_array_equal(reg, full[:, 2:8, 4:14])
+
+        # 2. Sparse missing header slot -> falls back to per-file NaN fill
+        mf_arr = ds_mf._variables["t"]._data.array
+        assert isinstance(mf_arr, GribxMultiFileArray)
+        missing_key = next(iter(mf_arr.arrays[1].field_id_index))
+        saved_entry = mf_arr.arrays[1].field_id_index.pop(missing_key)
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(_gribx_rs, "decode_batch_multi", forbid_multi)
+                sparse_out = ds_mf["t"].values
+                np.testing.assert_array_equal(sparse_out[0], full[0])
+                assert np.all(np.isnan(sparse_out[1]))
+                np.testing.assert_array_equal(sparse_out[2], full[2])
+        finally:
+            mf_arr.arrays[1].field_id_index[missing_key] = saved_entry
+
+        # 3. UnsupportedPackingError / PrecisionLimitError behavior
+        for err_cls in (_gribx_rs.UnsupportedPackingError, _gribx_rs.PrecisionLimitError):
+
+            def raise_err(*_args: Any, _cls: type[Exception] = err_cls, **_kwargs: Any) -> Any:
+                raise _cls("simulated decode error")
+
+            # fallback == "none" -> must re-raise
+            with monkeypatch.context() as m:
+                m.setattr(_gribx_rs, "decode_batch_multi", raise_err)
+                with pytest.raises(err_cls):
+                    _ = ds_mf["t"].values
+
+            # fallback == "eccodes" -> must fall back seamlessly to per-file path
+            orig_fallbacks = [arr.fallback for arr in mf_arr.arrays]
+            try:
+                mf_arr.arrays[0].fallback = "eccodes"
+                with monkeypatch.context() as m:
+                    m.setattr(_gribx_rs, "decode_batch_multi", raise_err)
+                    recovered = ds_mf["t"].values
+                    np.testing.assert_array_equal(recovered, full)
+            finally:
+                for arr, fb in zip(mf_arr.arrays, orig_fallbacks):
+                    arr.fallback = fb
+    finally:
+        ds_mf.close()

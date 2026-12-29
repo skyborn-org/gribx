@@ -1089,6 +1089,12 @@ def read_zip_entry_from_source(
     label: str = "<remote.zip>",
     max_bytes: int | None = None,
 ) -> bytes: ...
+def decode_batch_multi(
+    targets: Sequence[tuple[GribIndex, int]],
+    dtype: str = "float32",
+    missing_value: float = float("nan"),
+    apply_alternative_row_scan: bool = False,
+) -> NDArray[np.float32] | NDArray[np.float64]: ...
 def probe_storage_medium(
     path: str | os.PathLike[str] | None = None,
     policy: str | None = None,
