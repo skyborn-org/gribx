@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime
-import inspect
 import io
 import itertools
 import json
@@ -1719,118 +1718,46 @@ def _pack_memory_messages(
     return msgs, remap
 
 
-_BASE_GRIB_INDEX = GribIndex
-
-
-def _method_accepts_kwarg(cls_obj: Any, method_name: str, kwarg: str) -> bool:
-    fn = getattr(cls_obj, method_name, None)
-    if fn is None:
-        return False
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    for param in sig.parameters.values():
-        if param.name == kwarg:
-            return True
-    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-        base_fn = getattr(_BASE_GRIB_INDEX, method_name, None)
-        if base_fn is not None and base_fn is not fn:
-            return _method_accepts_kwarg(_BASE_GRIB_INDEX, method_name, kwarg)
-    return False
-
-
-def _open_index_from_bytes(
-    raw_bytes: bytes | memoryview,
+def _open_grib_index_direct(
     *,
+    path_str: str | None = None,
+    raw_bytes: bytes | bytearray | memoryview | None = None,
+    raw_chunks: Sequence[bytes | bytearray | memoryview] | None = None,
     prefer_local: bool = False,
     definitions_path: list[str] | None = None,
     read_pv: bool = False,
     skip_corrupted: bool = True,
     filter_by_keys: dict[str, Any] | None = None,
 ) -> tuple[GribIndex, bool]:
-    if filter_by_keys and _method_accepts_kwarg(GribIndex, "from_bytes", "filter_by_keys"):
-        try:
-            return (
-                GribIndex.from_bytes(
-                    raw_bytes,
-                    prefer_local=prefer_local,
-                    definitions_path=definitions_path,
-                    read_pv=read_pv,
-                    skip_corrupted=skip_corrupted,
-                    filter_by_keys=filter_by_keys,
-                ),
-                True,
-            )
-        except TypeError:
-            pass
-    try:
-        return (
-            GribIndex.from_bytes(
-                raw_bytes,
-                prefer_local=prefer_local,
-                definitions_path=definitions_path,
-                read_pv=read_pv,
-                skip_corrupted=skip_corrupted,
-            ),
-            False,
+    if raw_chunks is not None:
+        idx = GribIndex.from_chunks(
+            raw_chunks,
+            prefer_local=prefer_local,
+            definitions_path=definitions_path,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+            filter_by_keys=filter_by_keys,
         )
-    except TypeError:
-        return (
-            GribIndex.from_bytes(
-                raw_bytes,
-                prefer_local=prefer_local,
-                definitions_path=definitions_path,
-                read_pv=read_pv,
-            ),
-            False,
+    elif raw_bytes is not None:
+        idx = GribIndex.from_bytes(
+            raw_bytes,
+            prefer_local=prefer_local,
+            definitions_path=definitions_path,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+            filter_by_keys=filter_by_keys,
         )
-
-
-def _open_index_from_chunks(
-    chunks: Sequence[bytes | bytearray | memoryview],
-    *,
-    prefer_local: bool = False,
-    definitions_path: list[str] | None = None,
-    read_pv: bool = False,
-    skip_corrupted: bool = True,
-    filter_by_keys: dict[str, Any] | None = None,
-) -> tuple[GribIndex, bool]:
-    from_chunks = getattr(GribIndex, "from_chunks", None)
-    if callable(from_chunks):
-        if filter_by_keys and _method_accepts_kwarg(GribIndex, "from_chunks", "filter_by_keys"):
-            try:
-                return (
-                    from_chunks(
-                        chunks,
-                        prefer_local=prefer_local,
-                        definitions_path=definitions_path,
-                        read_pv=read_pv,
-                        skip_corrupted=skip_corrupted,
-                        filter_by_keys=filter_by_keys,
-                    ),
-                    True,
-                )
-            except TypeError:
-                pass
-        return (
-            from_chunks(
-                chunks,
-                prefer_local=prefer_local,
-                definitions_path=definitions_path,
-                read_pv=read_pv,
-                skip_corrupted=skip_corrupted,
-            ),
-            False,
+    else:
+        assert path_str is not None
+        idx = GribIndex.open(
+            path_str,
+            prefer_local=prefer_local,
+            definitions_path=definitions_path,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+            filter_by_keys=filter_by_keys,
         )
-    return _open_index_from_bytes(
-        b"".join(bytes(c) for c in chunks),
-        prefer_local=prefer_local,
-        definitions_path=definitions_path,
-        read_pv=read_pv,
-        skip_corrupted=skip_corrupted,
-        filter_by_keys=filter_by_keys,
-    )
+    return idx, bool(filter_by_keys)
 
 
 class GribxOnDiskArray:
@@ -1888,16 +1815,16 @@ class GribxOnDiskArray:
                 raw_payload = self._raw_payload
                 defs_list = list(defs_tuple) if defs_tuple else None
                 if isinstance(raw_payload, (list, tuple)):
-                    self._index, _ = _open_index_from_chunks(
-                        raw_payload,
+                    self._index, _ = _open_grib_index_direct(
+                        raw_chunks=raw_payload,
                         prefer_local=prefer_local,
                         definitions_path=defs_list,
                         read_pv=read_pv,
                         skip_corrupted=skip_corrupted,
                     )
                 else:
-                    self._index, _ = _open_index_from_bytes(
-                        raw_payload or b"",
+                    self._index, _ = _open_grib_index_direct(
+                        raw_bytes=raw_payload or b"",
                         prefer_local=prefer_local,
                         definitions_path=defs_list,
                         read_pv=read_pv,
@@ -3401,58 +3328,18 @@ def _open_grib_index_with_status(
                 from_cache = True
 
     if idx is None:
-        if raw_chunks is not None:
-            idx, is_partial_filtered = _open_index_from_chunks(
-                raw_chunks,
-                prefer_local=prefer_local,
-                definitions_path=defs_list,
-                read_pv=read_pv,
-                skip_corrupted=skip_corrupted,
-                filter_by_keys=fbk,
-            )
-        elif raw_bytes is not None:
-            idx, is_partial_filtered = _open_index_from_bytes(
-                raw_bytes,
-                prefer_local=prefer_local,
-                definitions_path=defs_list,
-                read_pv=read_pv,
-                skip_corrupted=skip_corrupted,
-                filter_by_keys=fbk,
-            )
-        else:
-            assert path_str is not None
-            if fbk and _method_accepts_kwarg(GribIndex, "open", "filter_by_keys"):
-                try:
-                    idx = GribIndex.open(
-                        path_str,
-                        prefer_local=prefer_local,
-                        definitions_path=defs_list,
-                        read_pv=read_pv,
-                        skip_corrupted=skip_corrupted,
-                        filter_by_keys=fbk,
-                    )
-                    is_partial_filtered = True
-                except TypeError:
-                    idx = None
-            if idx is None:
-                try:
-                    idx = GribIndex.open(
-                        path_str,
-                        prefer_local=prefer_local,
-                        definitions_path=defs_list,
-                        read_pv=read_pv,
-                        skip_corrupted=skip_corrupted,
-                    )
-                except TypeError:
-                    # Compatibility fallback if compiled against an older extension lacking skip_corrupted
-                    idx = GribIndex.open(
-                        path_str,
-                        prefer_local=prefer_local,
-                        definitions_path=defs_list,
-                        read_pv=read_pv,
-                    )
+        idx, is_partial_filtered = _open_grib_index_direct(
+            path_str=path_str,
+            raw_bytes=raw_bytes,
+            raw_chunks=raw_chunks,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+            read_pv=read_pv,
+            skip_corrupted=skip_corrupted,
+            filter_by_keys=fbk,
+        )
 
-    skipped = getattr(idx, "skipped_offsets", None)
+    skipped = idx.skipped_offsets
     if skipped:
         if errors == "raise":
             raise ValueError(
