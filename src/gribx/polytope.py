@@ -8,7 +8,6 @@ import datetime as _dt
 import glob as _glob
 import io as _io
 import os as _os
-import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -28,8 +27,6 @@ from .hypercube import (
     from_grib_step,
     source_display_label,
 )
-
-sys.dont_write_bytecode = True
 
 
 class GridHashMismatchError(ValueError):

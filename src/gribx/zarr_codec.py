@@ -7,10 +7,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 import math
 import os
-import sys
 from typing import Any, ClassVar
-
-sys.dont_write_bytecode = True
 
 _ZARR_INSTALL_HINT = (
     "Optional dependency 'zarr>=3.0' is required for gribx Zarr v3 codecs. "
