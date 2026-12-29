@@ -457,3 +457,123 @@ def test_in_memory_bytes_bytesio_stream_and_open_fieldset():
     assert hc_dicts.variables["t"].data.shape == (2, 2, 2)
     np.testing.assert_allclose(hc_dicts.variables["t"].data[0, :, :], arr0, atol=0.0)
     np.testing.assert_allclose(hc_dicts.variables["t"].data[1, :, :], arr1, atol=0.0)
+
+
+def test_open_grib_index_propagates_type_error_without_fallback(tmp_path, monkeypatch):
+    """TypeError from GribIndex.open/from_bytes/from_chunks must propagate without retry."""
+    import gribx
+    from gribx import hypercube
+
+    gribx.clear_index_cache()
+    msg = _build_grib1_regular_ll(b"\x00\x01\x02\x03", hour=0, level=850)
+    path = tmp_path / "type_err.grib"
+    path.write_bytes(msg)
+
+    calls: list[str] = []
+
+    class _BoomGribIndex:
+        @staticmethod
+        def open(*args, **kwargs):
+            calls.append("open")
+            raise TypeError("boom open")
+
+        @staticmethod
+        def from_bytes(*args, **kwargs):
+            calls.append("from_bytes")
+            raise TypeError("boom from_bytes")
+
+        @staticmethod
+        def from_chunks(*args, **kwargs):
+            calls.append("from_chunks")
+            raise TypeError("boom from_chunks")
+
+    monkeypatch.setattr(hypercube, "GribIndex", _BoomGribIndex)
+
+    with pytest.raises(TypeError, match="boom open"):
+        hypercube._open_grib_index_with_status(
+            path, filter_by_keys={"level": 850}, cache_index=False
+        )
+    assert calls == ["open"]
+
+    calls.clear()
+    with pytest.raises(TypeError, match="boom from_bytes"):
+        hypercube._open_grib_index_with_status(msg, filter_by_keys={"level": 850})
+    assert calls == ["from_bytes"]
+
+    calls.clear()
+    with pytest.raises(TypeError, match="boom from_chunks"):
+        hypercube._open_grib_index_with_status([msg], filter_by_keys={"level": 850})
+    assert calls == ["from_chunks"]
+
+    # GribxOnDiskArray.index lazy reopen for memory bytes and chunks also propagates TypeError
+    arr_bytes = hypercube.GribxOnDiskArray(
+        index=None,  # type: ignore[arg-type]
+        metas=None,
+        shape=(2, 2),
+        field_id_index={},
+        source_spec=("memory", False, False, (), True),
+    )
+    arr_bytes._raw_payload = msg
+    calls.clear()
+    with pytest.raises(TypeError, match="boom from_bytes"):
+        _ = arr_bytes.index
+    assert calls == ["from_bytes"]
+
+    arr_chunks = hypercube.GribxOnDiskArray(
+        index=None,  # type: ignore[arg-type]
+        metas=None,
+        shape=(2, 2),
+        field_id_index={},
+        source_spec=("memory", False, False, (), True),
+    )
+    arr_chunks._raw_payload = [msg]
+    calls.clear()
+    with pytest.raises(TypeError, match="boom from_chunks"):
+        _ = arr_chunks.index
+    assert calls == ["from_chunks"]
+
+
+def test_open_grib_index_is_partial_filtered_and_cache_hit(tmp_path):
+    """_open_grib_index_with_status sets is_partial_filtered=bool(fbk) on open and False on cache hit."""
+    import gribx
+    from gribx import hypercube
+
+    gribx.clear_index_cache()
+    msg_a = _build_grib1_regular_ll(b"\x00\x01\x02\x03", hour=0, level=850)
+    msg_b = _build_grib1_regular_ll(b"\x04\x05\x06\x07", hour=0, level=500)
+    raw = msg_a + msg_b
+    path = tmp_path / "partial_flag.grib"
+    path.write_bytes(raw)
+
+    try:
+        idx_file_filt, partial_file_filt = hypercube._open_grib_index_with_status(
+            path, filter_by_keys={"level": 850}, cache_index=False
+        )
+        assert partial_file_filt is True
+        assert len(idx_file_filt) == 1
+
+        idx_bytes_filt, partial_bytes_filt = hypercube._open_grib_index_with_status(
+            raw, filter_by_keys={"level": 850}
+        )
+        assert partial_bytes_filt is True
+        assert len(idx_bytes_filt) == 1
+
+        idx_chunks_filt, partial_chunks_filt = hypercube._open_grib_index_with_status(
+            [msg_a, msg_b], filter_by_keys={"level": 500}
+        )
+        assert partial_chunks_filt is True
+        assert len(idx_chunks_filt) == 1
+
+        idx_unfilt, partial_unfilt = hypercube._open_grib_index_with_status(path, cache_index=True)
+        assert partial_unfilt is False
+        assert len(idx_unfilt) == 2
+
+        # Cache hit must return is_partial_filtered=False even when filter_by_keys is supplied
+        idx_cached, partial_cached = hypercube._open_grib_index_with_status(
+            path, filter_by_keys={"level": 850}, cache_index=True
+        )
+        assert idx_cached is idx_unfilt
+        assert partial_cached is False
+    finally:
+        gribx.clear_index_cache()
+
