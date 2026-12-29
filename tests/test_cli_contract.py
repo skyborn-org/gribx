@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -15,9 +16,17 @@ import gribx
 from gribx.cli import (
     SUBCOMMAND_SPECS,
     TtyGuardConfig,
+    _resolve_netcdf_compression,
     build_parser,
     main,
 )
+
+
+def _has_netcdf_backend() -> bool:
+    return any(
+        importlib.util.find_spec(mod) is not None
+        for mod in ("netCDF4", "h5netcdf", "scipy")
+    )
 
 
 def _collect_leaf_parsers(
@@ -313,23 +322,24 @@ def test_stats_and_to_netcdf_cli_progress(
     assert len(json.loads(out_stats.out)) == 3
     assert "STATS" in out_stats.err
 
-    nc_out = tmp_path / "out.nc"
-    rc_nc = main(
-        [
-            "to-netcdf",
-            str(src),
-            "-o",
-            str(nc_out),
-            "--json",
-            "--progress-mode",
-            "line",
-        ]
-    )
-    assert rc_nc == 0
-    out_nc = capsys.readouterr()
-    assert json.loads(out_nc.out)["output_path"] == str(nc_out)
-    assert "NETCDF" in out_nc.err
-    assert nc_out.exists()
+    if _has_netcdf_backend():
+        nc_out = tmp_path / "out.nc"
+        rc_nc = main(
+            [
+                "to-netcdf",
+                str(src),
+                "-o",
+                str(nc_out),
+                "--json",
+                "--progress-mode",
+                "line",
+            ]
+        )
+        assert rc_nc == 0
+        out_nc = capsys.readouterr()
+        assert json.loads(out_nc.out)["output_path"] == str(nc_out)
+        assert "NETCDF" in out_nc.err
+        assert nc_out.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -439,6 +449,32 @@ def test_tty_guard_catalog_ls_and_query(
 def test_to_netcdf_compression_codecs_and_deprecation_shim(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    parser = build_parser()
+
+    # Always verify codec/level resolution & deprecation shim without needing a NetCDF backend.
+    args_zlib = parser.parse_args(
+        ["to-netcdf", "in.grib2", "-o", "out.nc", "--compression", "zlib", "--compression-level", "4"]
+    )
+    assert _resolve_netcdf_compression(args_zlib) == ("zlib", 4)
+    assert capsys.readouterr().err == ""
+
+    args_none = parser.parse_args(["to-netcdf", "in.grib2", "-o", "out.nc", "--compression", "none"])
+    assert _resolve_netcdf_compression(args_none) == ("none", None)
+    assert capsys.readouterr().err == ""
+
+    args_legacy = parser.parse_args(["to-netcdf", "in.grib2", "-o", "out.nc", "--compression", "4"])
+    assert _resolve_netcdf_compression(args_legacy) == ("zlib", 4)
+    legacy_resolve_err = capsys.readouterr().err
+    assert "deprecated" in legacy_resolve_err.lower()
+    assert "--compression zlib --compression-level 4" in legacy_resolve_err
+
+    args_bad = parser.parse_args(["to-netcdf", "in.grib2", "-o", "out.nc", "--compression", "bogus"])
+    with pytest.raises(ValueError, match="invalid --compression"):
+        _resolve_netcdf_compression(args_bad)
+
+    if not _has_netcdf_backend():
+        return
+
     src = _make_sample_grib(tmp_path / "nc_src.grib2", n_levels=2)
 
     out_zlib = tmp_path / "zlib.nc"
