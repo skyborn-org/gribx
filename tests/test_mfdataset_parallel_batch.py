@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pickle
 from pathlib import Path
 from typing import Any
 
@@ -450,3 +451,120 @@ def test_mfdataset_fallbacks_gribjump_sparse_and_eccodes_errors(
                     arr.fallback = fb
     finally:
         ds_mf.close()
+
+
+def test_mfdataset_duck_typed_arrays_and_lazy_index_opening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Non-GribxOnDiskArray duck-typed arrays fall back cleanly without AttributeError
+    a0 = np.arange(2 * 3 * 4, dtype=np.float32).reshape(2, 3, 4)
+    a1 = (np.arange(2 * 3 * 4, dtype=np.float32) + 100.0).reshape(2, 3, 4)
+    a2 = (np.arange(2 * 3 * 4, dtype=np.float32) + 200.0).reshape(2, 3, 4)
+
+    mf_concat = GribxMultiFileArray([a0, a1, a2], concat_axis=0)  # type: ignore[arg-type]
+    expected_concat = np.concatenate([a0, a1, a2], axis=0)
+    np.testing.assert_array_equal(
+        mf_concat._getitem((slice(None), slice(None), slice(None))),
+        expected_concat,
+    )
+    np.testing.assert_array_equal(
+        mf_concat._getitem((slice(5, 0, -2), 1, slice(1, 3))),
+        expected_concat[5:0:-2, 1, 1:3],
+    )
+    empty_concat = mf_concat._getitem((slice(None), slice(0, 0), slice(None)))
+    assert empty_concat.shape == (6, 0, 4)
+    assert empty_concat.dtype == np.float32
+
+    mf_new = GribxMultiFileArray([a0, a1, a2], concat_axis=0, new_axis=True)  # type: ignore[arg-type]
+    expected_new = np.stack([a0, a1, a2], axis=0)
+    np.testing.assert_array_equal(
+        mf_new._getitem((slice(None), slice(None), slice(None), slice(None))),
+        expected_new,
+    )
+    np.testing.assert_array_equal(
+        mf_new._getitem((slice(1, 2), slice(None), slice(None), slice(None))),
+        expected_new[1:2],
+    )
+    empty_new = mf_new._getitem((slice(0, 0), slice(None), slice(None), slice(None)))
+    assert empty_new.shape == (0, 2, 3, 4)
+
+    # 2. Unpickled GribxMultiFileArray defers arr.index opens on empty slices,
+    #    single-file slices, and geographic subsets (opening ONLY referenced files).
+    ni, nj = 16, 8
+    grid = _make_regular_ll_grid(ni, nj)
+    files: list[Path] = []
+    for f_i in range(3):
+        msgs = []
+        for lvl in (500, 850):
+            vals = _make_field(nj, ni, seed=f_i * 31 + lvl)
+            msgs.append(
+                gribx.encode_grib2_message(
+                    vals,
+                    {
+                        **grid,
+                        "shortName": "t",
+                        "typeOfLevel": "isobaricInhPa",
+                        "level": lvl,
+                        "dataDate": 20240601,
+                        "dataTime": f_i * 100,
+                        "step": 0,
+                    },
+                    packing="simple",
+                    bits_per_value=16,
+                )
+            )
+        p = tmp_path / f"lazy_{f_i}.grib2"
+        p.write_bytes(b"".join(msgs))
+        files.append(p)
+
+    ds_mf = gribx.open_mfdataset(files, chunks=None, backend_kwargs={"values_dtype": np.float32})
+    try:
+        lazily_arr = ds_mf._variables["t"]._data
+        orig_mf = lazily_arr.array
+        assert isinstance(orig_mf, GribxMultiFileArray)
+        ref = ds_mf["t"].values
+        assert ref.shape == (3, 2, nj, ni)
+        pickled = pickle.dumps(orig_mf)
+        # Squeeze step=0 if present on the pre-squeeze GribxMultiFileArray
+        extra_zeros = (0,) * (len(orig_mf.shape) - 4)
+    finally:
+        ds_mf.close()
+
+    # Empty header slice & empty concat slice must open 0 file indexes
+    unpickled_empty = pickle.loads(pickled)
+    assert all(arr._index is None for arr in unpickled_empty.arrays)
+    out_empty_hdr = unpickled_empty._getitem(
+        (slice(None), *extra_zeros, slice(0, 0), slice(None), slice(None))
+    )
+    assert out_empty_hdr.shape == (3, 0, nj, ni)
+    assert sum(arr._index is not None for arr in unpickled_empty.arrays) == 0
+
+    out_empty_concat = unpickled_empty._getitem(
+        (slice(0, 0), *extra_zeros, slice(None), slice(None), slice(None))
+    )
+    assert out_empty_concat.shape == (0, 2, nj, ni)
+    assert sum(arr._index is not None for arr in unpickled_empty.arrays) == 0
+
+    # Geographic subset referencing only file 0 and file 2 must NOT open file 1
+    unpickled_geo = pickle.loads(pickled)
+    out_geo = unpickled_geo._getitem((slice(0, 3, 2), *extra_zeros, 0, slice(2, 6), slice(4, 12)))
+    np.testing.assert_array_equal(out_geo, ref[0:3:2, 0, 2:6, 4:12])
+    assert unpickled_geo.arrays[0]._index is not None
+    assert unpickled_geo.arrays[1]._index is None
+    assert unpickled_geo.arrays[2]._index is not None
+
+    # new_axis single-element slice avoids np.stack and opens only the referenced file
+    unpickled_single = pickle.loads(pickled)
+    mf_new_lazy = GribxMultiFileArray(unpickled_single.arrays, concat_axis=0, new_axis=True)
+    with monkeypatch.context() as m:
+
+        def forbid_stack(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("np.stack should not be called for length-1 new_axis slice")
+
+        m.setattr(mf_mod.np, "stack", forbid_stack)
+        out_one = mf_new_lazy._getitem((slice(1, 2), 0, *extra_zeros, slice(None), slice(None), slice(None)))
+    assert out_one.shape == (1, 2, nj, ni)
+    assert unpickled_single.arrays[0]._index is None
+    assert unpickled_single.arrays[1]._index is not None
+    assert unpickled_single.arrays[2]._index is None

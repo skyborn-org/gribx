@@ -747,7 +747,7 @@ fn run_batch_files_wavefronts(
     let total_msg_bytes: usize = targets
         .iter()
         .map(|&(file, idx, _)| file.submessages()[idx].msg_len)
-        .sum();
+        .fold(0usize, usize::saturating_add);
     let mut release_fn = |start: usize, end: usize| {
         release_files_wave(&targets[start..end]);
     };
