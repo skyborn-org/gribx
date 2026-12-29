@@ -10,7 +10,7 @@ pub mod time;
 pub use dispatch::{
     compute_dataset_for_local, compute_g2_level_from_surfaces, compute_g2_surface_level,
     is_g2_bottom_aliased_layer, resolve_grib1, resolve_grib2, stat_proc_code_to_step_type,
-    Grib1Fields, Grib2Fields, Grib2TimeRangeSpec, ResolvedMetadata, StepValue,
+    ConceptCache, Grib1Fields, Grib2Fields, Grib2TimeRangeSpec, ResolvedMetadata, StepValue,
 };
 pub use eval::{FieldLookup, FieldMap, FieldVal};
 pub use loader::{

@@ -66,9 +66,10 @@ use gribx_core::{
     build_grid_coordinates, build_jump_plan, build_virtual_dataset_references_json,
     build_virtual_dataset_references_json_with_jump_info, build_virtual_references_json,
     bundle_grib2_messages_slices, classify_grib2_type_of_level, coalesce_point_indices,
-    decode_batch_f32_file, decode_batch_f64_file, decode_grib_ranges, decode_grib_ranges_arrow,
-    decode_grib_ranges_compact, decode_grouped_ranges_f32, decode_grouped_ranges_f64,
-    decode_ranges_batch, decode_submessage, decode_submessage_arrow, decode_submessage_compact,
+    decode_batch_f32_file, decode_batch_f32_files, decode_batch_f64_file, decode_batch_f64_files,
+    decode_grib_ranges, decode_grib_ranges_arrow, decode_grib_ranges_compact,
+    decode_grouped_ranges_f32, decode_grouped_ranges_f64, decode_ranges_batch, decode_submessage,
+    decode_submessage_arrow, decode_submessage_compact,
     decode_submessage_sliced_payload_with_bitmap, encode_dual_surface_layer,
     encode_grib2_message_with_jump_info, encode_surface_level, eq_int_float,
     extract_submessage_grid, extract_submessage_meta, format_uuid_hex, gaussian_latitudes,
@@ -13453,6 +13454,35 @@ fn scan_prefix_submessage(
     }
 }
 
+const MAX_ZSTD_PREFIX_PROBE_BYTES: usize = 8 * 1024 * 1024;
+
+#[pyfunction]
+#[pyo3(signature = (source, max_bytes=65536, allow_truncated=false))]
+fn decompress_zstd_prefix<'py>(
+    py: Python<'py>,
+    source: &Bound<'py, PyAny>,
+    max_bytes: usize,
+    allow_truncated: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let cap = max_bytes.min(MAX_ZSTD_PREFIX_PROBE_BYTES);
+    let out = if let Ok(path_str) = source.extract::<String>() {
+        detach_serial(py, move || {
+            gribx_core::archive::decompress_zstd_file_prefix(Path::new(&path_str), cap)
+        })
+        .map_err(|e| PyIOError::new_err(e.to_string()))?
+    } else {
+        let mut owners = Vec::with_capacity(1);
+        let send_buf = extract_bytes_slice(source, &mut owners)?;
+        detach_serial(py, move || {
+            // SAFETY: `send_buf` is backed by a pinned read-only Python buffer kept alive by `owners`.
+            let slice = unsafe { send_buf.as_slice() };
+            gribx_core::archive::decompress_zstd_prefix(slice, cap, allow_truncated)
+        })
+        .map_err(|e| PyIOError::new_err(e.to_string()))?
+    };
+    Ok(PyBytes::new(py, &out))
+}
+
 #[pyfunction]
 #[pyo3(signature = (prefix_bytes, sub_index=0))]
 fn probe_prefix_needed_bytes(
@@ -15225,6 +15255,105 @@ fn read_zip_entry_from_source_py<'py>(
     Ok(PyBytes::new(py, &data))
 }
 
+#[pyfunction]
+#[pyo3(signature = (targets, dtype="float32", missing_value=f64::NAN, apply_alternative_row_scan=false))]
+fn decode_batch_multi<'py>(
+    py: Python<'py>,
+    targets: Vec<(PyRef<'py, GribIndex>, usize)>,
+    dtype: &str,
+    missing_value: f64,
+    apply_alternative_row_scan: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let c_dtype = parse_compact_dtype(dtype)?;
+    if targets.is_empty() {
+        return Ok(alloc_empty_array2(py, 0, 0, c_dtype));
+    }
+
+    let mut handles: Vec<(Arc<GribFile>, Arc<Vec<SubmessageMeta>>)> = Vec::new();
+    let mut handle_map: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut resolved: Vec<(usize, usize, usize)> = Vec::with_capacity(targets.len());
+    let mut expected_stride: Option<usize> = None;
+
+    for (pos, (grib_idx, msg_idx)) in targets.iter().enumerate() {
+        if *msg_idx >= grib_idx.metas.len() {
+            return Err(PyIndexError::new_err(format!(
+                "submessage index {msg_idx} out of range (len={}) at target {pos}",
+                grib_idx.metas.len()
+            )));
+        }
+        let file_idx = grib_idx.resolve_file_idx(*msg_idx);
+        let subs = grib_idx.file.submessages();
+        if file_idx >= subs.len() {
+            return Err(PyIndexError::new_err(format!(
+                "resolved submessage index {file_idx} out of range (len={}) at target {pos}",
+                subs.len()
+            )));
+        }
+        let cnt = gribx_core::decode::decoded_value_count(
+            grib_idx.file.submessage_bytes(file_idx),
+            &subs[file_idx],
+            &grib_idx.metas[*msg_idx].grid,
+        );
+        match expected_stride {
+            None => expected_stride = Some(cnt),
+            Some(stride) if cnt != stride => {
+                return Err(PyValueError::new_err(format!(
+                    "decode_batch_multi requires uniform numberOfPoints across targets (expected {stride}, got {cnt} at target {pos})",
+                )));
+            }
+            Some(_) => {}
+        }
+        let key = (
+            Arc::as_ptr(&grib_idx.file) as usize,
+            Arc::as_ptr(&grib_idx.metas) as usize,
+        );
+        let handle_id = *handle_map.entry(key).or_insert_with(|| {
+            let id = handles.len();
+            handles.push((Arc::clone(&grib_idx.file), Arc::clone(&grib_idx.metas)));
+            id
+        });
+        resolved.push((handle_id, file_idx, *msg_idx));
+    }
+
+    let rows = resolved.len();
+    let stride = expected_stride.unwrap_or(0);
+    drop(targets);
+
+    if stride == 0 {
+        return Ok(alloc_empty_array2(py, rows, 0, c_dtype));
+    }
+
+    let opts = DecodeOptions {
+        missing_value,
+        apply_alternative_row_scan,
+    };
+    let (arr, ()) = fill_array2_scoped(
+        py,
+        rows,
+        stride,
+        c_dtype,
+        move |os| {
+            let core_targets: Vec<(&GribFile, usize, &GridInfo)> = resolved
+                .iter()
+                .map(|&(h_id, file_idx, meta_idx)| {
+                    let (ref file, ref metas) = handles[h_id];
+                    (file.as_ref(), file_idx, &metas[meta_idx].grid)
+                })
+                .collect();
+            match os {
+                OutputSlice::F32(out_slice) => {
+                    decode_batch_f32_files(&core_targets, stride, opts, out_slice)
+                }
+                OutputSlice::F64(out_slice) => {
+                    decode_batch_f64_files(&core_targets, stride, opts, out_slice)
+                }
+            }
+        },
+        decode_err_to_py,
+    )?;
+    Ok(arr)
+}
+
 #[pymodule]
 fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -15247,9 +15376,11 @@ fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode_grib1_message_py, m)?)?;
     m.add_function(wrap_pyfunction!(bundle_grib2_messages_py, m)?)?;
     m.add_function(wrap_pyfunction!(write_grib2_messages, m)?)?;
+    m.add_function(wrap_pyfunction!(decompress_zstd_prefix, m)?)?;
     m.add_function(wrap_pyfunction!(probe_prefix_needed_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_grib_prefix, m)?)?;
     m.add_function(wrap_pyfunction!(plan_prefix_byte_ranges, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_batch_multi, m)?)?;
     m.add_function(wrap_pyfunction!(decode_sliced_payload, m)?)?;
     m.add_function(wrap_pyfunction!(jump_decode_file, m)?)?;
     m.add_function(wrap_pyfunction!(parse_remote_index_py, m)?)?;

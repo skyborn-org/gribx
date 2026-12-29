@@ -836,6 +836,11 @@ def write_grib_from_template_file(
     compression_level: int | None = None,
     progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
 ) -> int | tuple[int, list[JumpInfo]]: ...
+def decompress_zstd_prefix(
+    source: str | bytes | bytearray | memoryview,
+    max_bytes: int = 65536,
+    allow_truncated: bool = False,
+) -> bytes: ...
 def probe_prefix_needed_bytes(
     prefix_bytes: bytes | bytearray | memoryview,
     sub_index: int = 0,
@@ -1091,6 +1096,12 @@ def read_zip_entry_from_source(
     label: str = "<remote.zip>",
     max_bytes: int | None = None,
 ) -> bytes: ...
+def decode_batch_multi(
+    targets: Sequence[tuple[GribIndex, int]],
+    dtype: str = "float32",
+    missing_value: float = float("nan"),
+    apply_alternative_row_scan: bool = False,
+) -> NDArray[np.float32] | NDArray[np.float64]: ...
 def probe_storage_medium(
     path: str | os.PathLike[str] | None = None,
     policy: str | None = None,

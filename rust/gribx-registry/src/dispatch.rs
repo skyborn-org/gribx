@@ -1,5 +1,8 @@
 //! Exact port of `ecCodes 2.51.0` metadata dispatch (`G2ConceptDir`, `MTG2Switch`, `parameters.def`, `G2Level`, `CfVarName`).
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use gribx_defc::{ConceptKind, ModeMask, MODE_CHEMSPLIT, MODE_LEGACY, MODE_LTE33, MODE_MAIN};
 
 use crate::eval::{FieldLookup, FieldMap};
@@ -224,9 +227,405 @@ fn default_cf_var_name(short_name: &str, param_id: i64) -> String {
     }
 }
 
+/// Concept-layer outputs for a GRIB1 message, independent of per-message timestamps and steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Grib1ConceptResult {
+    param_id: i64,
+    short_name: String,
+    name: String,
+    units: String,
+    cf_name: String,
+    cf_var_name: String,
+    type_of_level: String,
+    step_type: String,
+}
+
+/// Hashable cache key covering every GRIB1 field that affects concept resolution.
+///
+/// Per-message timestamp and step fields (`year_of_century`, `month`, `day`, `hour`,
+/// `minute`, `century`, `p1`, `p2`, `step_units`) are excluded so repeated forecast
+/// steps and dates share cache hits.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Grib1ConceptKey {
+    table2_version: i64,
+    centre: i64,
+    sub_centre: i64,
+    generating_process_identifier: i64,
+    grid_definition: i64,
+    indicator_of_parameter: i64,
+    indicator_of_type_of_level: i64,
+    level: Option<i64>,
+    top_level: Option<i64>,
+    bottom_level: Option<i64>,
+    time_range_indicator: i64,
+    unit_of_time_range: i64,
+    local_definition_number: Option<i64>,
+    local_element_number: Option<i64>,
+    mars_class: Option<i64>,
+    mars_type: Option<i64>,
+    mars_stream: Option<i64>,
+    prefer_local_concepts: bool,
+    extra_ints: Vec<(String, i64)>,
+}
+
+impl Grib1ConceptKey {
+    fn from_fields(f: &Grib1Fields) -> Self {
+        Self {
+            table2_version: f.table2_version,
+            centre: f.centre,
+            sub_centre: f.sub_centre,
+            generating_process_identifier: f.generating_process_identifier,
+            grid_definition: f.grid_definition,
+            indicator_of_parameter: f.indicator_of_parameter,
+            indicator_of_type_of_level: f.indicator_of_type_of_level,
+            level: f.level,
+            top_level: f.top_level,
+            bottom_level: f.bottom_level,
+            time_range_indicator: f.time_range_indicator,
+            unit_of_time_range: f.unit_of_time_range,
+            local_definition_number: f.local_definition_number,
+            local_element_number: f.local_element_number,
+            mars_class: f.mars_class,
+            mars_type: f.mars_type,
+            mars_stream: f.mars_stream,
+            prefer_local_concepts: f.prefer_local_concepts,
+            extra_ints: f.extra_ints.clone(),
+        }
+    }
+}
+
+/// Compact hashable representation of GRIB2 statistical time ranges affecting concepts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum TimeRangesKey {
+    Empty,
+    Single {
+        type_of_statistical_processing: i64,
+        type_of_time_increment: i64,
+        indicator_of_unit_for_time_range: i64,
+        length_of_time_range: i64,
+    },
+    Multi {
+        procs: Vec<i64>,
+        last_type_of_time_increment: i64,
+    },
+}
+
+impl TimeRangesKey {
+    fn from_slice(time_ranges: &[Grib2TimeRangeSpec]) -> Self {
+        match time_ranges {
+            [] => Self::Empty,
+            [tr] => Self::Single {
+                type_of_statistical_processing: tr.type_of_statistical_processing,
+                type_of_time_increment: tr.type_of_time_increment,
+                indicator_of_unit_for_time_range: tr.indicator_of_unit_for_time_range,
+                length_of_time_range: tr.length_of_time_range,
+            },
+            many => Self::Multi {
+                procs: many
+                    .iter()
+                    .map(|r| r.type_of_statistical_processing)
+                    .collect(),
+                last_type_of_time_increment: many.last().map_or(0, |r| r.type_of_time_increment),
+            },
+        }
+    }
+}
+
+/// Concept-layer outputs for a GRIB2 message, independent of per-message timestamps and steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Grib2ConceptResult {
+    param_id: i64,
+    short_name: String,
+    name: String,
+    units: String,
+    cf_name: String,
+    cf_var_name: String,
+    type_of_level: String,
+    mtg2_switch: i64,
+    step_type: String,
+    unstructured_grid_type: Option<String>,
+    unstructured_grid_subtype: Option<String>,
+    grid_name: Option<String>,
+}
+
+/// Hashable cache key covering every GRIB2 field that affects concept resolution.
+///
+/// Per-message timestamp and step fields (`year`, `month`, `day`, `hour`, `minute`,
+/// `second`, `forecast_time`, `indicator_of_unit_of_time_range`,
+/// `end_of_overall_time_interval`, `step_units`) are excluded so repeated forecast
+/// steps and dates share cache hits.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Grib2ConceptKey {
+    discipline: i64,
+    centre: i64,
+    sub_centre: i64,
+    tables_version: i64,
+    local_tables_version: i64,
+    production_status: i64,
+    type_of_processed_data: i64,
+    grid_definition_template_number: i64,
+    nv: i64,
+    product_definition_template_number: i64,
+    parameter_category: i64,
+    parameter_number: i64,
+    type_of_generating_process: i64,
+    background_process: i64,
+    generating_process_identifier: i64,
+    type_of_first_fixed_surface: Option<i64>,
+    scale_factor_of_first_fixed_surface: Option<i64>,
+    scaled_value_of_first_fixed_surface: Option<i64>,
+    type_of_second_fixed_surface: Option<i64>,
+    scale_factor_of_second_fixed_surface: Option<i64>,
+    scaled_value_of_second_fixed_surface: Option<i64>,
+    mars_class: Option<i64>,
+    mars_type: Option<i64>,
+    mars_stream: Option<i64>,
+    generation: Option<i64>,
+    time_ranges: TimeRangesKey,
+    constituent_type: Option<i64>,
+    aerosol_type: Option<i64>,
+    probability_type: Option<i64>,
+    scale_factor_of_lower_limit: Option<i64>,
+    scaled_value_of_lower_limit: Option<i64>,
+    scale_factor_of_upper_limit: Option<i64>,
+    scaled_value_of_upper_limit: Option<i64>,
+    derived_forecast: Option<i64>,
+    percentile_value: Option<i64>,
+    prefer_local_concepts: bool,
+    extra_ints: Vec<(String, i64)>,
+    extra_missing: Vec<String>,
+}
+
+impl Grib2ConceptKey {
+    fn from_fields(f: &Grib2Fields) -> Self {
+        Self {
+            discipline: f.discipline,
+            centre: f.centre,
+            sub_centre: f.sub_centre,
+            tables_version: f.tables_version,
+            local_tables_version: f.local_tables_version,
+            production_status: f.production_status,
+            type_of_processed_data: f.type_of_processed_data,
+            grid_definition_template_number: f.grid_definition_template_number,
+            nv: f.nv,
+            product_definition_template_number: f.product_definition_template_number,
+            parameter_category: f.parameter_category,
+            parameter_number: f.parameter_number,
+            type_of_generating_process: f.type_of_generating_process,
+            background_process: f.background_process,
+            generating_process_identifier: f.generating_process_identifier,
+            type_of_first_fixed_surface: f.type_of_first_fixed_surface,
+            scale_factor_of_first_fixed_surface: f.scale_factor_of_first_fixed_surface,
+            scaled_value_of_first_fixed_surface: f.scaled_value_of_first_fixed_surface,
+            type_of_second_fixed_surface: f.type_of_second_fixed_surface,
+            scale_factor_of_second_fixed_surface: f.scale_factor_of_second_fixed_surface,
+            scaled_value_of_second_fixed_surface: f.scaled_value_of_second_fixed_surface,
+            mars_class: f.mars_class,
+            mars_type: f.mars_type,
+            mars_stream: f.mars_stream,
+            generation: f.generation,
+            time_ranges: TimeRangesKey::from_slice(&f.time_ranges),
+            constituent_type: f.constituent_type,
+            aerosol_type: f.aerosol_type,
+            probability_type: f.probability_type,
+            scale_factor_of_lower_limit: f.scale_factor_of_lower_limit,
+            scaled_value_of_lower_limit: f.scaled_value_of_lower_limit,
+            scale_factor_of_upper_limit: f.scale_factor_of_upper_limit,
+            scaled_value_of_upper_limit: f.scaled_value_of_upper_limit,
+            derived_forecast: f.derived_forecast,
+            percentile_value: f.percentile_value,
+            prefer_local_concepts: f.prefer_local_concepts,
+            extra_ints: f.extra_ints.clone(),
+            extra_missing: f.extra_missing.clone(),
+        }
+    }
+}
+
+/// Maximum combined entries cached per [`ConceptCache`] instance before a
+/// generational clear bounds per-worker heap usage on high-cardinality scans.
+pub const MAX_CONCEPT_CACHE_ENTRIES: usize = 4096;
+
+/// Per-pass cross-message concept cache with a reusable [`FieldMap`] buffer.
+///
+/// Scope each instance to a single file resolution pass (for example, per Rayon worker
+/// via `map_init` or inside `FilterMetaCache`) so cached concept outputs are freed
+/// immediately once indexing completes.
+#[derive(Debug)]
+pub struct ConceptCache {
+    registry_id: Option<u64>,
+    grib1: HashMap<Grib1ConceptKey, Grib1ConceptResult>,
+    grib2: HashMap<Grib2ConceptKey, Grib2ConceptResult>,
+    field_map: FieldMap<'static>,
+    hits: usize,
+    misses: usize,
+}
+
+impl Default for ConceptCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConceptCache {
+    /// Create a new concept cache with a pre-sized reusable [`FieldMap`] buffer.
+    pub fn new() -> Self {
+        Self {
+            registry_id: None,
+            grib1: HashMap::new(),
+            grib2: HashMap::new(),
+            field_map: FieldMap::with_capacity(64),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// Clear all cached concept results and reset hit/miss counters while preserving
+    /// allocated buffer capacities.
+    pub fn clear(&mut self) {
+        self.registry_id = None;
+        self.grib1.clear();
+        self.grib2.clear();
+        self.field_map.clear();
+        self.hits = 0;
+        self.misses = 0;
+    }
+
+    /// Number of concept cache hits recorded by this cache instance.
+    #[inline]
+    pub fn hits(&self) -> usize {
+        self.hits
+    }
+
+    /// Number of concept cache misses recorded by this cache instance.
+    #[inline]
+    pub fn misses(&self) -> usize {
+        self.misses
+    }
+
+    /// Current number of cached GRIB1 and GRIB2 concept entries.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.grib1.len() + self.grib2.len()
+    }
+
+    /// Returns `true` when no concept entries are cached.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.grib1.is_empty() && self.grib2.is_empty()
+    }
+
+    /// Current hash-table capacity of the internal reusable [`FieldMap`] buffer.
+    #[inline]
+    pub fn field_map_capacity(&self) -> usize {
+        self.field_map.capacity()
+    }
+
+    #[inline]
+    fn ensure_registry(&mut self, reg: &Registry) {
+        let id = reg.id();
+        if self.registry_id != Some(id) {
+            self.grib1.clear();
+            self.grib2.clear();
+            self.registry_id = Some(id);
+        }
+    }
+
+    #[inline]
+    fn enforce_entry_cap(&mut self) {
+        if self.grib1.len() + self.grib2.len() >= MAX_CONCEPT_CACHE_ENTRIES {
+            self.grib1.clear();
+            self.grib2.clear();
+        }
+    }
+
+    /// Resolve GRIB1 metadata using this cache for concept-layer outputs while
+    /// computing per-message date, validity time, level, and step values fresh.
+    pub fn resolve_grib1(&mut self, reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
+        self.ensure_registry(reg);
+        let (centre_str, centre_desc) = reg.centre(1, f.centre);
+        let key = Grib1ConceptKey::from_fields(f);
+        if let Some(concepts) = self.grib1.get(&key) {
+            self.hits += 1;
+            return assemble_grib1_metadata(reg, f, centre_str, centre_desc, concepts);
+        }
+        self.misses += 1;
+        let concepts = eval_grib1_concepts_with_buf(reg, f, centre_str, &mut self.field_map, |s| {
+            Cow::Owned(s.to_owned())
+        });
+        let resolved = assemble_grib1_metadata(reg, f, centre_str, centre_desc, &concepts);
+        self.enforce_entry_cap();
+        self.grib1.insert(key, concepts);
+        resolved
+    }
+
+    /// Resolve GRIB2 metadata using this cache for concept-layer outputs while
+    /// computing per-message date, validity time, level, and step values fresh.
+    pub fn resolve_grib2(&mut self, reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
+        self.ensure_registry(reg);
+        let (centre_str, centre_desc) = reg.centre(2, f.centre);
+        let dataset_for_local = compute_dataset_for_local(f);
+        let (level, pressure_units) = compute_g2_level(f);
+        let key = Grib2ConceptKey::from_fields(f);
+        if let Some(concepts) = self.grib2.get(&key) {
+            self.hits += 1;
+            return assemble_grib2_metadata(
+                reg,
+                f,
+                centre_str,
+                centre_desc,
+                dataset_for_local,
+                level,
+                concepts,
+            );
+        }
+        self.misses += 1;
+        let concepts = eval_grib2_concepts_with_buf(
+            reg,
+            f,
+            centre_str,
+            dataset_for_local,
+            pressure_units,
+            &mut self.field_map,
+            |s| Cow::Owned(s.to_owned()),
+        );
+        let resolved = assemble_grib2_metadata(
+            reg,
+            f,
+            centre_str,
+            centre_desc,
+            dataset_for_local,
+            level,
+            &concepts,
+        );
+        self.enforce_entry_cap();
+        self.grib2.insert(key, concepts);
+        resolved
+    }
+}
+
 /// Exact port of `ecCodes` `grib1/section.1.def`.
 pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
+    let mut ctx = FieldMap::with_capacity(32);
+    resolve_grib1_with_buf(reg, f, &mut ctx)
+}
+
+fn resolve_grib1_with_buf<'a>(
+    reg: &'a Registry,
+    f: &'a Grib1Fields,
+    ctx: &mut FieldMap<'a>,
+) -> ResolvedMetadata {
     let (centre_str, centre_desc) = reg.centre(1, f.centre);
+    let concepts = eval_grib1_concepts_with_buf(reg, f, centre_str, ctx, Cow::Borrowed);
+    assemble_grib1_metadata(reg, f, centre_str, centre_desc, &concepts)
+}
+
+fn eval_grib1_concepts_with_buf<'ctx, 'in_>(
+    reg: &'in_ Registry,
+    f: &'in_ Grib1Fields,
+    centre_str: &'in_ str,
+    ctx: &mut FieldMap<'ctx>,
+    lift: fn(&'in_ str) -> Cow<'ctx, str>,
+) -> Grib1ConceptResult {
     let centre_for_table2 = if f.table2_version >= 128 {
         if f.centre != 98 && f.sub_centre == 98 {
             98
@@ -237,11 +636,11 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
         0
     };
 
-    let mut ctx = FieldMap::new();
+    ctx.clear();
     ctx.insert_int("edition", 1);
     ctx.insert_int("table2Version", f.table2_version);
     ctx.insert_int("gribTablesVersionNo", f.table2_version);
-    ctx.insert_code("centre", f.centre, centre_str);
+    ctx.insert_code("centre", f.centre, lift(centre_str));
     ctx.insert_int("subCentre", f.sub_centre);
     ctx.insert_int("centreForTable2", centre_for_table2);
     ctx.insert_int(
@@ -276,30 +675,30 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
     }
     if let Some(mc) = f.mars_class {
         if let Some(abbrev) = reg.mars_class(mc) {
-            ctx.insert_code("marsClass", mc, abbrev);
-            ctx.insert_code("class", mc, abbrev);
+            ctx.insert_code("marsClass", mc, lift(abbrev));
+            ctx.insert_code("class", mc, lift(abbrev));
         } else {
             ctx.insert_int("marsClass", mc);
         }
     }
     if let Some(mt) = f.mars_type {
         if let Some(abbrev) = reg.mars_type(mt) {
-            ctx.insert_code("marsType", mt, abbrev);
-            ctx.insert_code("type", mt, abbrev);
+            ctx.insert_code("marsType", mt, lift(abbrev));
+            ctx.insert_code("type", mt, lift(abbrev));
         } else {
             ctx.insert_int("marsType", mt);
         }
     }
     if let Some(ms) = f.mars_stream {
         if let Some(abbrev) = reg.mars_stream(ms) {
-            ctx.insert_code("marsStream", ms, abbrev);
-            ctx.insert_code("stream", ms, abbrev);
+            ctx.insert_code("marsStream", ms, lift(abbrev));
+            ctx.insert_code("stream", ms, lift(abbrev));
         } else {
             ctx.insert_int("marsStream", ms);
         }
     }
     for (k, v) in &f.extra_ints {
-        ctx.insert_int(k.clone(), *v);
+        ctx.insert_int(lift(k.as_str()), *v);
     }
 
     // conceptsDir1 / conceptsDir2 (`grib1/section.1.def:11-17`)
@@ -313,12 +712,12 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
     let ecmf_scopes: [&str; 2] = ["ecmf", "master"];
 
     let type_of_level =
-        eval_g1_with_ecmf(reg, &scopes, &ecmf_scopes, ConceptKind::TypeOfLevel, &ctx)
+        eval_g1_with_ecmf(reg, &scopes, &ecmf_scopes, ConceptKind::TypeOfLevel, ctx)
             .unwrap_or("unknown")
             .to_string();
 
     let step_type = reg
-        .eval_concept_layers(1, &scopes, ConceptKind::StepType, MODE_MAIN, &ctx)
+        .eval_concept_layers(1, &scopes, ConceptKind::StepType, MODE_MAIN, ctx)
         .map(str::to_string)
         .unwrap_or_else(|| f.time_range_indicator.to_string());
 
@@ -329,7 +728,7 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
         ConceptKind::ParamId,
         f.table2_version,
         f.indicator_of_parameter,
-        &ctx,
+        ctx,
     );
     let param_id = param_id_str
         .and_then(|s| s.parse::<i64>().ok())
@@ -342,7 +741,7 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
         ConceptKind::ShortName,
         f.table2_version,
         f.indicator_of_parameter,
-        &ctx,
+        ctx,
     )
     .unwrap_or("unknown")
     .to_string();
@@ -354,7 +753,7 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
         ConceptKind::Name,
         f.table2_version,
         f.indicator_of_parameter,
-        &ctx,
+        ctx,
     )
     .unwrap_or("unknown")
     .to_string();
@@ -366,7 +765,7 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
         ConceptKind::Units,
         f.table2_version,
         f.indicator_of_parameter,
-        &ctx,
+        ctx,
     )
     .unwrap_or("unknown")
     .to_string();
@@ -378,7 +777,7 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
         ConceptKind::CfName,
         f.table2_version,
         f.indicator_of_parameter,
-        &ctx,
+        ctx,
     )
     .unwrap_or("unknown")
     .to_string();
@@ -390,11 +789,30 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
         ConceptKind::CfVarName,
         f.table2_version,
         f.indicator_of_parameter,
-        &ctx,
+        ctx,
     )
     .map(str::to_string)
     .unwrap_or_else(|| default_cf_var_name(&short_name, param_id));
 
+    Grib1ConceptResult {
+        param_id,
+        short_name,
+        name,
+        units,
+        cf_name,
+        cf_var_name,
+        type_of_level,
+        step_type,
+    }
+}
+
+fn assemble_grib1_metadata(
+    reg: &Registry,
+    f: &Grib1Fields,
+    centre_str: &str,
+    centre_desc: &str,
+    concepts: &Grib1ConceptResult,
+) -> ResolvedMetadata {
     let data_date = grib1_date(f.century, f.year_of_century, f.month, f.day);
     let data_time = f.hour * 100 + f.minute;
 
@@ -409,7 +827,7 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
         f.time_range_indicator,
         f.unit_of_time_range,
         step_unit,
-        &step_type,
+        &concepts.step_type,
     ) {
         Some((s, e)) => (StepValue::Int(s), StepValue::Int(e), step_unit),
         None => {
@@ -425,7 +843,7 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
                 f.time_range_indicator,
                 f.unit_of_time_range,
                 fb_unit,
-                &step_type,
+                &concepts.step_type,
             ) {
                 Some((s, e)) => (StepValue::Int(s), StepValue::Int(e), fb_unit),
                 None => (StepValue::Unavailable, StepValue::Unavailable, step_unit),
@@ -460,16 +878,16 @@ pub fn resolve_grib1(reg: &Registry, f: &Grib1Fields) -> ResolvedMetadata {
         centre: centre_str.to_string(),
         centre_description: centre_desc.to_string(),
         sub_centre: f.sub_centre,
-        param_id,
-        short_name,
-        name,
-        units,
-        cf_name,
-        cf_var_name,
-        type_of_level,
+        param_id: concepts.param_id,
+        short_name: concepts.short_name.clone(),
+        name: concepts.name.clone(),
+        units: concepts.units.clone(),
+        cf_name: concepts.cf_name.clone(),
+        cf_var_name: concepts.cf_var_name.clone(),
+        type_of_level: concepts.type_of_level.clone(),
         level,
         step_units: eff_step_unit,
-        step_type,
+        step_type: concepts.step_type.clone(),
         data_date,
         data_time,
         start_step,
@@ -681,13 +1099,39 @@ pub fn stat_proc_code_to_step_type(code: i64) -> Option<&'static str> {
     }
 }
 
-fn stat_proc_to_step_type(code: i64, mtg2_switch: i64, type_of_time_increment: i64) -> String {
+fn stat_proc_to_step_type(
+    code: i64,
+    mtg2_switch: i64,
+    type_of_time_increment: i64,
+) -> Cow<'static, str> {
     if mtg2_switch == 0 && code == 0 && type_of_time_increment == 1 {
-        return "avgd".into();
+        return Cow::Borrowed("avgd");
     }
     stat_proc_code_to_step_type(code)
-        .map(String::from)
-        .unwrap_or_else(|| code.to_string())
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| Cow::Owned(code.to_string()))
+}
+
+fn compute_g2_step_type(
+    pdt: i64,
+    time_ranges: &[Grib2TimeRangeSpec],
+    mtg2_switch: i64,
+) -> Cow<'static, str> {
+    if is_statistical_pdt(pdt) {
+        let nr = time_ranges.len();
+        if nr == 1 || nr == 2 {
+            let tr_last = &time_ranges[nr - 1];
+            stat_proc_to_step_type(
+                tr_last.type_of_statistical_processing,
+                mtg2_switch,
+                tr_last.type_of_time_increment,
+            )
+        } else {
+            Cow::Borrowed("multiple steps")
+        }
+    } else {
+        Cow::Borrowed("instant")
+    }
 }
 
 /// Exact port of `G2Level.cc:41-117` with fractional hPa precision preserved.
@@ -787,14 +1231,50 @@ fn compute_g2_level(f: &Grib2Fields) -> (f64, &'static str) {
 
 /// Exact port of `ecCodes 2.51.0` `grib2` metadata resolution.
 pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
+    let mut ctx = FieldMap::with_capacity(64);
+    resolve_grib2_with_buf(reg, f, &mut ctx)
+}
+
+fn resolve_grib2_with_buf<'a>(
+    reg: &'a Registry,
+    f: &'a Grib2Fields,
+    ctx: &mut FieldMap<'a>,
+) -> ResolvedMetadata {
     let (centre_str, centre_desc) = reg.centre(2, f.centre);
     let dataset_for_local = compute_dataset_for_local(f);
-
     let (level, pressure_units) = compute_g2_level(f);
+    let concepts = eval_grib2_concepts_with_buf(
+        reg,
+        f,
+        centre_str,
+        dataset_for_local,
+        pressure_units,
+        ctx,
+        Cow::Borrowed,
+    );
+    assemble_grib2_metadata(
+        reg,
+        f,
+        centre_str,
+        centre_desc,
+        dataset_for_local,
+        level,
+        &concepts,
+    )
+}
 
-    let mut ctx = FieldMap::new();
+fn eval_grib2_concepts_with_buf<'ctx, 'in_>(
+    reg: &'in_ Registry,
+    f: &'in_ Grib2Fields,
+    centre_str: &'in_ str,
+    dataset_for_local: &'static str,
+    pressure_units: &'static str,
+    ctx: &mut FieldMap<'ctx>,
+    lift: fn(&'in_ str) -> Cow<'ctx, str>,
+) -> Grib2ConceptResult {
+    ctx.clear();
     ctx.insert_int("edition", 2);
-    ctx.insert_code("centre", f.centre, centre_str);
+    ctx.insert_code("centre", f.centre, lift(centre_str));
     ctx.insert_int("subCentre", f.sub_centre);
     ctx.insert_int("tablesVersion", f.tables_version);
     ctx.insert_int("localTablesVersion", f.local_tables_version);
@@ -851,24 +1331,24 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
     if let Some(mc) = f.mars_class {
         if let Some(abbrev) = reg.mars_class(mc) {
             mars_class_str = Some(abbrev);
-            ctx.insert_code("marsClass", mc, abbrev);
-            ctx.insert_code("class", mc, abbrev);
+            ctx.insert_code("marsClass", mc, lift(abbrev));
+            ctx.insert_code("class", mc, lift(abbrev));
         } else {
             ctx.insert_int("marsClass", mc);
         }
     }
     if let Some(mt) = f.mars_type {
         if let Some(abbrev) = reg.mars_type(mt) {
-            ctx.insert_code("marsType", mt, abbrev);
-            ctx.insert_code("type", mt, abbrev);
+            ctx.insert_code("marsType", mt, lift(abbrev));
+            ctx.insert_code("type", mt, lift(abbrev));
         } else {
             ctx.insert_int("marsType", mt);
         }
     }
     if let Some(ms) = f.mars_stream {
         if let Some(abbrev) = reg.mars_stream(ms) {
-            ctx.insert_code("marsStream", ms, abbrev);
-            ctx.insert_code("stream", ms, abbrev);
+            ctx.insert_code("marsStream", ms, lift(abbrev));
+            ctx.insert_code("stream", ms, lift(abbrev));
         } else {
             ctx.insert_int("marsStream", ms);
         }
@@ -905,10 +1385,10 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
         ctx.insert_int("percentileValue", pv);
     }
     for (k, v) in &f.extra_ints {
-        ctx.insert_int(k.clone(), *v);
+        ctx.insert_int(lift(k.as_str()), *v);
     }
     for k in &f.extra_missing {
-        ctx.insert_missing(k.clone());
+        ctx.insert_missing(lift(k.as_str()));
     }
 
     let pdt = f.product_definition_template_number;
@@ -925,8 +1405,7 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
     ctx.insert_int("is_referenceperiod", is_pdt_referenceperiod(pdt));
     ctx.insert_int("is_wave_period_range", is_pdt_wave_period_range(pdt));
 
-    if f.time_ranges.len() == 1 {
-        let tr = &f.time_ranges[0];
+    if let [tr] = f.time_ranges.as_slice() {
         ctx.insert_int(
             "typeOfStatisticalProcessing",
             tr.type_of_statistical_processing,
@@ -958,7 +1437,7 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
 
     // `MTG2SwitchViaTablesVersion` + `Mtg2SwitchDefault` + `MTG2Switch`
     let via_tv = reg
-        .eval_concept_layers(2, &scopes, ConceptKind::Mtg2SwitchViaTv, MODE_MAIN, &ctx)
+        .eval_concept_layers(2, &scopes, ConceptKind::Mtg2SwitchViaTv, MODE_MAIN, ctx)
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
 
@@ -975,7 +1454,7 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
     };
 
     let mtg2_switch = reg
-        .eval_concept_layers(2, &scopes, ConceptKind::Mtg2Switch, MODE_MAIN, &ctx)
+        .eval_concept_layers(2, &scopes, ConceptKind::Mtg2Switch, MODE_MAIN, ctx)
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(mtg2_default);
 
@@ -984,6 +1463,152 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
         2 => MODE_CHEMSPLIT,
         _ => MODE_MAIN,
     };
+
+    let step_type = compute_g2_step_type(pdt, &f.time_ranges, mtg2_switch);
+    ctx.insert_str("stepType", step_type.clone());
+    ctx.insert_str("stepTypeInternal", step_type.clone());
+
+    let type_of_level = reg
+        .eval_concept_layers(2, &scopes, ConceptKind::TypeOfLevel, MODE_MAIN, ctx)
+        .unwrap_or("unknown")
+        .to_string();
+
+    let param_id = eval_g2_param_chain(
+        reg,
+        &scopes,
+        &ecmf_scopes,
+        ConceptKind::ParamId,
+        mode_mask,
+        f,
+        ctx,
+    )
+    .and_then(|s| s.parse::<i64>().ok())
+    .unwrap_or(0);
+
+    let short_name = eval_g2_param_chain(
+        reg,
+        &scopes,
+        &ecmf_scopes,
+        ConceptKind::ShortName,
+        mode_mask,
+        f,
+        ctx,
+    )
+    .unwrap_or("unknown")
+    .to_string();
+
+    let name = eval_g2_param_chain(
+        reg,
+        &scopes,
+        &ecmf_scopes,
+        ConceptKind::Name,
+        mode_mask,
+        f,
+        ctx,
+    )
+    .unwrap_or("unknown")
+    .to_string();
+
+    let units = eval_g2_param_chain(
+        reg,
+        &scopes,
+        &ecmf_scopes,
+        ConceptKind::Units,
+        mode_mask,
+        f,
+        ctx,
+    )
+    .unwrap_or("unknown")
+    .to_string();
+
+    // `cfName` does not have pre/post-MTG2 split; checks MAIN then LEGACY.
+    let cf_name = eval_g2_param_chain(
+        reg,
+        &scopes,
+        &ecmf_scopes,
+        ConceptKind::CfName,
+        MODE_MAIN,
+        f,
+        ctx,
+    )
+    .unwrap_or("unknown")
+    .to_string();
+
+    // `cfVarName` (`parameters.def:60-61` & `CfVarName.cc:37-48`)
+    let cf_var_name = reg
+        .eval_grib2_param_layers(
+            &scopes,
+            ConceptKind::CfVarName,
+            MODE_MAIN,
+            f.discipline,
+            f.parameter_category,
+            f.parameter_number,
+            ctx,
+        )
+        .map(str::to_string)
+        .unwrap_or_else(|| default_cf_var_name(&short_name, param_id));
+
+    let (unstructured_grid_type, unstructured_grid_subtype, grid_name) =
+        if f.grid_definition_template_number == 101
+            && reg.has_scope_concept(2, centre_str, ConceptKind::UnstructuredGridType)
+        {
+            let ug_type = reg
+                .eval_concept_layers(
+                    2,
+                    &["master", centre_str],
+                    ConceptKind::UnstructuredGridType,
+                    MODE_MAIN,
+                    ctx,
+                )
+                .unwrap_or("unknown")
+                .to_string();
+            let ug_sub = reg
+                .eval_concept_layers(
+                    2,
+                    &["master", centre_str],
+                    ConceptKind::UnstructuredGridSubtype,
+                    MODE_MAIN,
+                    ctx,
+                )
+                .unwrap_or("unknown")
+                .to_string();
+            let g_name = if ug_type == "undefined" || ug_type == "unknown" {
+                ug_type.clone()
+            } else {
+                format!("{ug_type}_{ug_sub}")
+            };
+            (Some(ug_type), Some(ug_sub), Some(g_name))
+        } else {
+            (None, None, None)
+        };
+
+    Grib2ConceptResult {
+        param_id,
+        short_name,
+        name,
+        units,
+        cf_name,
+        cf_var_name,
+        type_of_level,
+        mtg2_switch,
+        step_type: step_type.into_owned(),
+        unstructured_grid_type,
+        unstructured_grid_subtype,
+        grid_name,
+    }
+}
+
+fn assemble_grib2_metadata(
+    reg: &Registry,
+    f: &Grib2Fields,
+    centre_str: &str,
+    centre_desc: &str,
+    dataset_for_local: &'static str,
+    level: f64,
+    concepts: &Grib2ConceptResult,
+) -> ResolvedMetadata {
+    let pdt = f.product_definition_template_number;
+    let mtg2_switch = concepts.mtg2_switch;
 
     // Time & step (`template.4.point_in_time.def` vs `template.4.statistical.def`)
     let data_date = f.year * 10_000 + f.month * 100 + f.day;
@@ -1039,16 +1664,10 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
         }
     };
 
-    let (step_type, start_step, end_step, validity_date, validity_time) = if is_statistical_pdt(pdt)
-    {
+    let (start_step, end_step, validity_date, validity_time) = if is_statistical_pdt(pdt) {
         let nr = f.time_ranges.len();
         if nr == 1 || nr == 2 {
             let tr_last = &f.time_ranges[nr - 1];
-            let st = stat_proc_to_step_type(
-                tr_last.type_of_statistical_processing,
-                mtg2_switch,
-                tr_last.type_of_time_increment,
-            );
             let start = convert_step_units(
                 f.forecast_time,
                 f.indicator_of_unit_of_time_range,
@@ -1111,10 +1730,9 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
                 } else {
                     (data_date, data_time)
                 };
-            (st, fmt_step(start), fmt_step(end), vd, vt)
+            (fmt_step(start), fmt_step(end), vd, vt)
         } else {
             (
-                "multiple steps".into(),
                 StepValue::Unavailable,
                 StepValue::Unavailable,
                 data_date,
@@ -1132,91 +1750,8 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
             None => (data_date, data_time),
         };
         let sv = fmt_step(s);
-        ("instant".into(), sv.clone(), sv, vd, vt)
+        (sv.clone(), sv, vd, vt)
     };
-
-    ctx.insert_str("stepType", step_type.clone());
-    ctx.insert_str("stepTypeInternal", step_type.clone());
-
-    let type_of_level = reg
-        .eval_concept_layers(2, &scopes, ConceptKind::TypeOfLevel, MODE_MAIN, &ctx)
-        .unwrap_or("unknown")
-        .to_string();
-
-    let param_id = eval_g2_param_chain(
-        reg,
-        &scopes,
-        &ecmf_scopes,
-        ConceptKind::ParamId,
-        mode_mask,
-        f,
-        &ctx,
-    )
-    .and_then(|s| s.parse::<i64>().ok())
-    .unwrap_or(0);
-
-    let short_name = eval_g2_param_chain(
-        reg,
-        &scopes,
-        &ecmf_scopes,
-        ConceptKind::ShortName,
-        mode_mask,
-        f,
-        &ctx,
-    )
-    .unwrap_or("unknown")
-    .to_string();
-
-    let name = eval_g2_param_chain(
-        reg,
-        &scopes,
-        &ecmf_scopes,
-        ConceptKind::Name,
-        mode_mask,
-        f,
-        &ctx,
-    )
-    .unwrap_or("unknown")
-    .to_string();
-
-    let units = eval_g2_param_chain(
-        reg,
-        &scopes,
-        &ecmf_scopes,
-        ConceptKind::Units,
-        mode_mask,
-        f,
-        &ctx,
-    )
-    .unwrap_or("unknown")
-    .to_string();
-
-    // `cfName` does not have pre/post-MTG2 split; checks MAIN then LEGACY.
-    let cf_name = eval_g2_param_chain(
-        reg,
-        &scopes,
-        &ecmf_scopes,
-        ConceptKind::CfName,
-        MODE_MAIN,
-        f,
-        &ctx,
-    )
-    .unwrap_or("unknown")
-    .to_string();
-
-    // `cfVarName` (`parameters.def:60-61` & `CfVarName.cc:37-48`)
-    let cf_var_name = reg
-        .eval_grib2_param_layers(
-            &scopes,
-            ConceptKind::CfVarName,
-            MODE_MAIN,
-            f.discipline,
-            f.parameter_category,
-            f.parameter_number,
-            &ctx,
-        )
-        .map(str::to_string)
-        .unwrap_or_else(|| default_cf_var_name(&short_name, param_id));
 
     let data_type = f
         .mars_type
@@ -1230,55 +1765,21 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
         .unwrap_or("unknown")
         .to_string();
 
-    let (unstructured_grid_type, unstructured_grid_subtype, grid_name) =
-        if f.grid_definition_template_number == 101
-            && reg.has_scope_concept(2, centre_str, ConceptKind::UnstructuredGridType)
-        {
-            let ug_type = reg
-                .eval_concept_layers(
-                    2,
-                    &["master", centre_str],
-                    ConceptKind::UnstructuredGridType,
-                    MODE_MAIN,
-                    &ctx,
-                )
-                .unwrap_or("unknown")
-                .to_string();
-            let ug_sub = reg
-                .eval_concept_layers(
-                    2,
-                    &["master", centre_str],
-                    ConceptKind::UnstructuredGridSubtype,
-                    MODE_MAIN,
-                    &ctx,
-                )
-                .unwrap_or("unknown")
-                .to_string();
-            let g_name = if ug_type == "undefined" || ug_type == "unknown" {
-                ug_type.clone()
-            } else {
-                format!("{ug_type}_{ug_sub}")
-            };
-            (Some(ug_type), Some(ug_sub), Some(g_name))
-        } else {
-            (None, None, None)
-        };
-
     ResolvedMetadata {
         edition: 2,
         centre: centre_str.to_string(),
         centre_description: centre_desc.to_string(),
         sub_centre: f.sub_centre,
-        param_id,
-        short_name,
-        name,
-        units,
-        cf_name,
-        cf_var_name,
-        type_of_level,
+        param_id: concepts.param_id,
+        short_name: concepts.short_name.clone(),
+        name: concepts.name.clone(),
+        units: concepts.units.clone(),
+        cf_name: concepts.cf_name.clone(),
+        cf_var_name: concepts.cf_var_name.clone(),
+        type_of_level: concepts.type_of_level.clone(),
         level,
         step_units: step_unit,
-        step_type,
+        step_type: concepts.step_type.clone(),
         data_date,
         data_time,
         start_step,
@@ -1298,9 +1799,9 @@ pub fn resolve_grib2(reg: &Registry, f: &Grib2Fields) -> ResolvedMetadata {
         type_of_second_fixed_surface: f.type_of_second_fixed_surface,
         constituent_type: f.constituent_type,
         aerosol_type: f.aerosol_type,
-        unstructured_grid_type,
-        unstructured_grid_subtype,
-        grid_name,
+        unstructured_grid_type: concepts.unstructured_grid_type.clone(),
+        unstructured_grid_subtype: concepts.unstructured_grid_subtype.clone(),
+        grid_name: concepts.grid_name.clone(),
     }
 }
 
@@ -1919,5 +2420,253 @@ mod tests {
         f.production_status = 0;
         f.mars_class = Some(40);
         assert_eq!(compute_dataset_for_local(&f), "era6");
+    }
+
+    fn assert_resolved_eq(a: &ResolvedMetadata, b: &ResolvedMetadata) {
+        assert_eq!(a.edition, b.edition);
+        assert_eq!(a.centre, b.centre);
+        assert_eq!(a.centre_description, b.centre_description);
+        assert_eq!(a.sub_centre, b.sub_centre);
+        assert_eq!(a.param_id, b.param_id);
+        assert_eq!(a.short_name, b.short_name);
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.units, b.units);
+        assert_eq!(a.cf_name, b.cf_name);
+        assert_eq!(a.cf_var_name, b.cf_var_name);
+        assert_eq!(a.type_of_level, b.type_of_level);
+        assert!((a.level - b.level).abs() < 1e-12);
+        assert_eq!(a.step_units, b.step_units);
+        assert_eq!(a.step_type, b.step_type);
+        assert_eq!(a.data_date, b.data_date);
+        assert_eq!(a.data_time, b.data_time);
+        assert_eq!(a.start_step, b.start_step);
+        assert_eq!(a.end_step, b.end_step);
+        assert_eq!(a.validity_date, b.validity_date);
+        assert_eq!(a.validity_time, b.validity_time);
+        assert_eq!(a.data_type, b.data_type);
+        assert_eq!(a.grid_definition_description, b.grid_definition_description);
+        assert_eq!(a.mtg2_switch, b.mtg2_switch);
+        assert_eq!(a.dataset_for_local, b.dataset_for_local);
+        assert_eq!(a.unstructured_grid_type, b.unstructured_grid_type);
+        assert_eq!(a.unstructured_grid_subtype, b.unstructured_grid_subtype);
+        assert_eq!(a.grid_name, b.grid_name);
+    }
+
+    #[test]
+    fn concept_cache_grib2_hits_across_timestamps_and_matches_uncached() {
+        let reg = Registry::global();
+        let mut cache = ConceptCache::new();
+        let initial_cap = cache.field_map_capacity();
+        assert!(initial_cap >= 64);
+
+        // Two GRIB2 2m temperature messages with identical parameter/level fields
+        // but different reference timestamps and forecast steps.
+        let mut m1 = Grib2Fields::default();
+        m1.centre = 98;
+        m1.tables_version = 34;
+        m1.discipline = 0;
+        m1.parameter_category = 0;
+        m1.parameter_number = 0;
+        m1.type_of_first_fixed_surface = Some(103);
+        m1.scale_factor_of_first_fixed_surface = Some(0);
+        m1.scaled_value_of_first_fixed_surface = Some(2);
+        m1.type_of_second_fixed_surface = Some(255);
+        m1.year = 2025;
+        m1.month = 1;
+        m1.day = 15;
+        m1.hour = 0;
+        m1.minute = 0;
+        m1.forecast_time = 6;
+
+        let mut m2 = m1.clone();
+        m2.year = 2025;
+        m2.month = 6;
+        m2.day = 20;
+        m2.hour = 12;
+        m2.minute = 30;
+        m2.forecast_time = 24;
+
+        let r1 = cache.resolve_grib2(reg, &m1);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 0);
+
+        let r2 = cache.resolve_grib2(reg, &m2);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 1);
+
+        // Identical concept outputs, distinct timestamps/steps, and exact uncached parity.
+        assert_eq!(r1.short_name, "2t");
+        assert_eq!(r1.param_id, r2.param_id);
+        assert_eq!(r1.short_name, r2.short_name);
+        assert_eq!(r1.name, r2.name);
+        assert_eq!(r1.units, r2.units);
+        assert_eq!(r1.cf_name, r2.cf_name);
+        assert_eq!(r1.cf_var_name, r2.cf_var_name);
+        assert_eq!(r1.type_of_level, r2.type_of_level);
+        assert_eq!(r1.step_type, r2.step_type);
+        assert_eq!(r1.mtg2_switch, r2.mtg2_switch);
+        assert_ne!(r1.data_date, r2.data_date);
+        assert_ne!(r1.start_step, r2.start_step);
+        assert_resolved_eq(&r1, &resolve_grib2(reg, &m1));
+        assert_resolved_eq(&r2, &resolve_grib2(reg, &m2));
+
+        // Statistical PDT with different end_of_overall_time_interval shares cache hit.
+        let mut s1 = m1.clone();
+        s1.product_definition_template_number = 8;
+        s1.time_ranges = vec![Grib2TimeRangeSpec {
+            type_of_statistical_processing: 0,
+            type_of_time_increment: 2,
+            indicator_of_unit_for_time_range: 1,
+            length_of_time_range: 6,
+            indicator_of_unit_for_time_increment: 1,
+            time_increment: 0,
+        }];
+        s1.end_of_overall_time_interval = Some((2025, 1, 15, 12, 0, 0));
+        let mut s2 = s1.clone();
+        s2.forecast_time = 12;
+        s2.end_of_overall_time_interval = Some((2025, 1, 15, 18, 0, 0));
+
+        let rs1 = cache.resolve_grib2(reg, &s1);
+        let rs2 = cache.resolve_grib2(reg, &s2);
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(cache.hits(), 2);
+        assert_eq!(rs1.validity_time, 1200);
+        assert_eq!(rs2.validity_time, 1800);
+        assert_resolved_eq(&rs1, &resolve_grib2(reg, &s1));
+        assert_resolved_eq(&rs2, &resolve_grib2(reg, &s2));
+
+        // Changing prefer_local_concepts or extra_ints causes a cache miss.
+        let mut m3 = m1.clone();
+        m3.prefer_local_concepts = true;
+        let r3 = cache.resolve_grib2(reg, &m3);
+        assert_eq!(cache.misses(), 3);
+        assert_resolved_eq(&r3, &resolve_grib2(reg, &m3));
+
+        let mut m4 = m1.clone();
+        m4.grid_definition_template_number = 101;
+        m4.extra_ints.push(("numberOfGridUsed".into(), 5));
+        m4.extra_ints.push(("numberOfGridInReference".into(), 1));
+        let r4 = cache.resolve_grib2(reg, &m4);
+        assert_eq!(cache.misses(), 4);
+        assert_eq!(r4.grid_name.as_deref(), Some("eORCA1_T"));
+        assert_resolved_eq(&r4, &resolve_grib2(reg, &m4));
+        assert!(cache.field_map_capacity() >= initial_cap);
+    }
+
+    #[test]
+    fn concept_cache_grib1_hits_across_dates_and_steps_and_matches_uncached() {
+        let reg = Registry::global();
+        let mut cache = ConceptCache::new();
+
+        let g1_a = Grib1Fields {
+            table2_version: 128,
+            centre: 98,
+            indicator_of_parameter: 167, // 2t
+            indicator_of_type_of_level: 1,
+            level: Some(0),
+            year_of_century: 24,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            unit_of_time_range: 1,
+            p1: 0,
+            p2: 0,
+            time_range_indicator: 0,
+            century: 21,
+            step_units: 1,
+            ..Default::default()
+        };
+        let mut g1_b = g1_a.clone();
+        g1_b.year_of_century = 25;
+        g1_b.month = 7;
+        g1_b.day = 4;
+        g1_b.hour = 12;
+        g1_b.p1 = 18;
+
+        let ra = cache.resolve_grib1(reg, &g1_a);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 0);
+
+        let rb = cache.resolve_grib1(reg, &g1_b);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 1);
+
+        assert_eq!(ra.short_name, "2t");
+        assert_eq!(ra.short_name, rb.short_name);
+        assert_eq!(ra.param_id, rb.param_id);
+        assert_ne!(ra.data_date, rb.data_date);
+        assert_ne!(ra.start_step, rb.start_step);
+        assert_resolved_eq(&ra, &resolve_grib1(reg, &g1_a));
+        assert_resolved_eq(&rb, &resolve_grib1(reg, &g1_b));
+    }
+
+    #[test]
+    fn concept_cache_avoids_aba_collision_when_registry_is_replaced_in_same_slot() {
+        let mut cache = ConceptCache::new();
+        let mut msg = Grib2Fields::default();
+        msg.centre = 98;
+        msg.tables_version = 34;
+        msg.discipline = 0;
+        msg.parameter_category = 0;
+        msg.parameter_number = 0;
+        msg.type_of_first_fixed_surface = Some(103);
+        msg.scale_factor_of_first_fixed_surface = Some(0);
+        msg.scaled_value_of_first_fixed_surface = Some(2);
+        msg.type_of_second_fixed_surface = Some(255);
+
+        let mut slot: Option<Registry> = Some(
+            Registry::global()
+                .with_overlay_paths(&[])
+                .expect("empty overlay registry must build"),
+        );
+        let addr_before = std::ptr::from_ref(slot.as_ref().expect("slot occupied")) as usize;
+        let id_before = slot.as_ref().expect("slot occupied").id();
+
+        let first = cache.resolve_grib2(slot.as_ref().expect("slot occupied"), &msg);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 0);
+
+        // Drop and recreate a distinct Registry directly in the exact same stack slot.
+        drop(slot.take());
+        slot = Some(
+            Registry::global()
+                .with_overlay_paths(&[])
+                .expect("second empty overlay registry must build"),
+        );
+        let reg_after = slot.as_ref().expect("slot reoccupied");
+        let addr_after = std::ptr::from_ref(reg_after) as usize;
+        assert_eq!(addr_before, addr_after);
+        assert_ne!(id_before, reg_after.id());
+
+        let second = cache.resolve_grib2(reg_after, &msg);
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(cache.misses(), 2);
+        assert_resolved_eq(&first, &second);
+    }
+
+    #[test]
+    fn concept_cache_enforces_entry_cap_on_high_cardinality_scans() {
+        let reg = Registry::global();
+        let mut cache = ConceptCache::new();
+        let mut msg = Grib2Fields::default();
+        msg.centre = 98;
+        msg.tables_version = 34;
+        msg.discipline = 0;
+        msg.parameter_category = 0;
+        msg.parameter_number = 0;
+        msg.type_of_first_fixed_surface = Some(100);
+        msg.scale_factor_of_first_fixed_surface = Some(0);
+        msg.type_of_second_fixed_surface = Some(255);
+
+        let total_unique = MAX_CONCEPT_CACHE_ENTRIES + 512;
+        for i in 0..total_unique {
+            msg.scaled_value_of_first_fixed_surface = Some(i as i64);
+            let _ = cache.resolve_grib2(reg, &msg);
+            assert!(cache.len() <= MAX_CONCEPT_CACHE_ENTRIES);
+        }
+        assert_eq!(cache.misses(), total_unique);
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(cache.len(), 512);
     }
 }
