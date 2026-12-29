@@ -381,3 +381,61 @@ def test_fast_verify_hygiene_and_rust_quality_match_ci() -> None:
     assert any("--no-default-features --lib --bins" in cmd for cmd in rust_cmds)
     assert any("--manifest-path fuzz/Cargo.toml --bins" in cmd for cmd in rust_cmds)
 
+
+def test_standalone_manifest_coverage_passes_on_repo() -> None:
+    assert guardrails.scan_standalone_manifest_coverage(REPO_ROOT) == []
+
+
+def test_standalone_manifest_coverage_flags_missing_entries(tmp_path: pathlib.Path) -> None:
+    (tmp_path / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["rust/core"]\nexclude = ["fuzz", "rust/extra", "docs-only"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "fuzz").mkdir()
+    (tmp_path / "fuzz" / "Cargo.toml").write_text('[package]\nname = "f"\n', encoding="utf-8")
+    (tmp_path / "rust" / "extra").mkdir(parents=True)
+    (tmp_path / "rust" / "extra" / "Cargo.toml").write_text(
+        '[package]\nname = "extra"\n', encoding="utf-8"
+    )
+    (tmp_path / "docs-only").mkdir()
+
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "security.yml").write_text(
+        """name: Security
+on:
+  push:
+    paths:
+      - "Cargo.toml"
+      - "rust/**/Cargo.toml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "rust/**/Cargo.toml"
+jobs:
+  check:
+    steps:
+      - run: cargo deny --manifest-path rust/extra/Cargo.toml --config deny.toml check
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / ".github" / "dependabot.yml").write_text(
+        """version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+  - package-ecosystem: "cargo"
+    directory: "/rust/extra"
+""",
+        encoding="utf-8",
+    )
+
+    errs = guardrails.scan_standalone_manifest_coverage(tmp_path)
+    assert any("fuzz/Cargo.toml" in e and "on.push.paths" in e for e in errs)
+    assert any("fuzz/Cargo.toml" in e and "on.pull_request.paths" in e for e in errs)
+    assert any("fuzz/Cargo.toml" in e and "security.yml" in e and "not audited" in e for e in errs)
+    assert any("/fuzz" in e and "dependabot.yml" in e for e in errs)
+    assert not any("rust/extra" in e for e in errs)
+    assert not any("docs-only" in e for e in errs)
+
+
