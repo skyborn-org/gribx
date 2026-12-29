@@ -312,6 +312,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "plan_dataset_chunks": (".planner", "plan_dataset_chunks"),
     "plan_io_budget": (".planner", "plan_io_budget"),
     "plan_worker_pool": (".planner", "plan_worker_pool"),
+    "probe_storage_medium": (".planner", "probe_storage_medium"),
     "probe_system_memory": (".planner", "probe_system_memory"),
     "resource_budget": (".planner", "resource_budget"),
     "to_grib": (".writer", "to_grib"),
@@ -390,6 +391,7 @@ if TYPE_CHECKING:
         plan_dataset_chunks as plan_dataset_chunks,
         plan_io_budget as plan_io_budget,
         plan_worker_pool as plan_worker_pool,
+        probe_storage_medium as probe_storage_medium,
         probe_system_memory as probe_system_memory,
         resource_budget as resource_budget,
     )
@@ -555,6 +557,7 @@ __all__ = [
     "probe_remote_index",
     "probe_remote_index_async",
     "probe_remote_zip",
+    "probe_storage_medium",
     "probe_system_memory",
     "read_remote_zip_entry",
     "registry_info",

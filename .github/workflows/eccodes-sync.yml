@@ -12,15 +12,18 @@ on:
         type: string
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   sync:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      current: ${{ steps.check.outputs.current }}
+      needs_update: ${{ steps.check.outputs.needs_update }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -56,6 +59,12 @@ jobs:
                   break
           ')
           if [ -n "$INPUT_TAG" ]; then
+            python3 -B -c '
+          import re, sys
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", sys.argv[1]):
+              print(f"Invalid ecCodes tag {sys.argv[1]!r}: expected X.Y.Z SemVer", file=sys.stderr)
+              raise SystemExit(1)
+          ' "$INPUT_TAG"
             TARGET="$INPUT_TAG"
           else
             REL_TAG=$(gh release view --repo ecmwf/eccodes --json tagName --jq .tagName 2>/dev/null || true)
@@ -87,39 +96,69 @@ jobs:
           ' "$CURRENT" "$TARGET" "$INPUT_TAG")
           echo "needs_update=$NEEDS_UPDATE" >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.check.outputs.needs_update == 'true'
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.check.outputs.needs_update == 'true'
 
-      - uses: Swatinem/rust-cache@v2
-        if: steps.check.outputs.needs_update == 'true'
-
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: steps.check.outputs.needs_update == 'true'
         with:
           python-version: "3.12"
 
       - name: Compile definitions & run registry tests
         if: steps.check.outputs.needs_update == 'true'
+        env:
+          TARGET_TAG: ${{ steps.check.outputs.tag }}
         run: |
           set -euo pipefail
           python3 -B tools/update_eccodes_defs.py \
-            --tag "${{ steps.check.outputs.tag }}" \
+            --tag "$TARGET_TAG" \
             --out rust/gribx-registry/assets/eccodes-defs.bin.zst
           SIZE=$(python3 -B -c 'import os; print(os.path.getsize("rust/gribx-registry/assets/eccodes-defs.bin.zst"))')
           echo "Compiled asset size: $SIZE bytes"
           test "$SIZE" -le 358400
           RUSTFLAGS="-D warnings" cargo test --profile fast-test --workspace --exclude gribx-py
 
-      - name: Open or update ecCodes sync PR
+      - name: Upload compiled ecCodes definitions artifact
         if: steps.check.outputs.needs_update == 'true'
-        uses: peter-evans/create-pull-request@v8
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eccodes-defs
+          path: rust/gribx-registry/assets/eccodes-defs.bin.zst
+          if-no-files-found: error
+
+  open-pr:
+    needs: sync
+    if: needs.sync.outputs.needs_update == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download compiled ecCodes definitions artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: eccodes-defs
+          path: rust/gribx-registry/assets
+
+      - name: Open or update ecCodes sync PR
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           branch: chore/sync-eccodes-defs
           delete-branch: true
-          commit-message: "chore(registry): sync ecCodes definitions to ${{ steps.check.outputs.tag }}"
-          title: "chore(registry): sync ecCodes definitions to ${{ steps.check.outputs.tag }}"
+          commit-message: "chore(registry): sync ecCodes definitions to ${{ needs.sync.outputs.tag }}"
+          title: "chore(registry): sync ecCodes definitions to ${{ needs.sync.outputs.tag }}"
           body: |
-            Automated monthly check detected upstream `ecmwf/eccodes` release `${{ steps.check.outputs.tag }}` (embedded baseline was `${{ steps.check.outputs.current }}`).
+            Automated monthly check detected upstream `ecmwf/eccodes` release `${{ needs.sync.outputs.tag }}` (embedded baseline was `${{ needs.sync.outputs.current }}`).
 
             - Recompiled `rust/gribx-registry/assets/eccodes-defs.bin.zst` (`<= 350 KiB` gate passed)
             - Verified `cargo test --workspace --exclude gribx-py` with `-D warnings`
