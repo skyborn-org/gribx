@@ -35,6 +35,7 @@ from collections.abc import (
     Mapping,
     MutableMapping,
     Sequence,
+    Sized,
 )
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
@@ -236,6 +237,12 @@ def _current_budget_cache_key() -> _PlannerBudgetKey:
     active_key = tuple(sorted(active.items())) if active is not None else None
     env_key = tuple(os.environ.get(k) for k in _PLANNER_ENV_KEYS)
     return active_key, env_key
+
+
+def _known_entry_count(entries: Iterable[Mapping[str, Any]] | None) -> int | None:
+    if isinstance(entries, Sized) and not isinstance(entries, (str, bytes, Mapping)):
+        return len(entries)
+    return None
 
 
 def _resolve_remote_window(
@@ -4556,8 +4563,14 @@ async def open_remote_async(
     """Async counterpart to :func:`open_remote` with bounded concurrency (``asyncio.Semaphore``)."""
     import numpy as np
 
+    is_sliced = lat_slice is not None or lon_slice is not None
     eff_chunk_bytes = _resolve_effective_chunk_bytes(max_chunk_bytes)
-    window = _resolve_remote_window(max_concurrency, eff_chunk_bytes)
+    initial_msg_count = None if is_sliced else _known_entry_count(entries)
+    window = _resolve_remote_window(
+        max_concurrency,
+        eff_chunk_bytes,
+        message_count=initial_msg_count,
+    )
     sem = asyncio.Semaphore(window)
     req_timeout = _effective_timeout(connect_timeout, read_timeout)
     observed_total: list[int | None] = [None]
@@ -4621,7 +4634,6 @@ async def open_remote_async(
         fetch_obj_range=lambda rng: fetch_range(url, rng),
         observed_total=observed_total,
     )
-    is_sliced = lat_slice is not None or lon_slice is not None
     matched = [dict(e) for e in _deduplicate_matched_spans(matched_raw, include_sub_index=is_sliced)]
     msg_total_bytes = sum(int(e["length"]) for e in matched)
     avg_msg_bytes = msg_total_bytes // max(1, len(matched))
@@ -5128,7 +5140,13 @@ async def download_remote_grib_async(
         raise FileExistsError(f"output path already exists: {out_path!r}")
 
     eff_chunk_bytes = _resolve_effective_chunk_bytes(max_chunk_bytes)
-    sem = asyncio.Semaphore(_resolve_remote_window(max_concurrency, eff_chunk_bytes))
+    sem = asyncio.Semaphore(
+        _resolve_remote_window(
+            max_concurrency,
+            eff_chunk_bytes,
+            message_count=_known_entry_count(entries),
+        )
+    )
     req_timeout = _effective_timeout(connect_timeout, read_timeout)
     observed_total: list[int | None] = [None]
     redirect_cache: dict[str, str] = {}
@@ -5179,13 +5197,16 @@ async def download_remote_grib_async(
     coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes)
 
     # Bound in-flight chunk buffers to planned remote_window rather than O(total_download_bytes).
-    avg_msg_bytes = sum(int(e["length"]) for e in unique_entries) // max(1, len(unique_entries))
-    window = _resolve_remote_window(
-        max_concurrency,
-        eff_chunk_bytes,
-        message_count=len(unique_entries),
-        compressed_bytes_per_message=avg_msg_bytes,
-    )
+    if len(coalesced) <= 1:
+        window = 1
+    else:
+        avg_msg_bytes = sum(int(e["length"]) for e in unique_entries) // max(1, len(unique_entries))
+        window = _resolve_remote_window(
+            max_concurrency,
+            eff_chunk_bytes,
+            message_count=len(unique_entries),
+            compressed_bytes_per_message=avg_msg_bytes,
+        )
     downloaded_bytes = 0
     written_bytes = 0
     fd, tmp_path = tempfile.mkstemp(prefix=".gribx_dl_", suffix=".tmp", dir=out_dir)

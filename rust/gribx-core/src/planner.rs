@@ -103,6 +103,7 @@ pub struct IoBudgetPlan {
     pub storage_medium: String,
     pub storage_read_strategy: String,
     pub storage_io_cap: Option<usize>,
+    pub storage_probe_source: String,
     pub env_recommendations: BTreeMap<String, String>,
     pub warnings: Vec<String>,
 }
@@ -434,9 +435,12 @@ pub fn allocation_parallelism(
 
 /// Probe host or batch-scheduler CPU allocation excluding `RAYON_NUM_THREADS`.
 pub fn probe_allocation_parallelism() -> usize {
-    let hw = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    static HW_PARALLELISM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let hw = *HW_PARALLELISM.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    });
     let slurm_task = std::env::var("SLURM_CPUS_PER_TASK").ok();
     let slurm_node = std::env::var("SLURM_CPUS_ON_NODE").ok();
     let slurm_nodeid = std::env::var("SLURM_NODEID").ok();
@@ -924,20 +928,22 @@ pub fn parse_proc_meminfo(content: &str) -> Option<(u64, u64)> {
         let Some(key) = parts.next() else {
             continue;
         };
+        let slot = match key {
+            "MemTotal:" => &mut mem_total,
+            "MemAvailable:" => &mut mem_available,
+            "MemFree:" => &mut mem_free,
+            "Buffers:" => &mut buffers,
+            "Cached:" => &mut cached,
+            _ => continue,
+        };
         let Some(val_str) = parts.next() else {
             continue;
         };
-        let Ok(kb) = val_str.parse::<u64>() else {
-            continue;
-        };
-        let bytes = kb.saturating_mul(1024);
-        match key {
-            "MemTotal:" => mem_total = Some(bytes),
-            "MemAvailable:" => mem_available = Some(bytes),
-            "MemFree:" => mem_free = Some(bytes),
-            "Buffers:" => buffers = Some(bytes),
-            "Cached:" => cached = Some(bytes),
-            _ => {}
+        if let Ok(kb) = val_str.parse::<u64>() {
+            *slot = Some(kb.saturating_mul(1024));
+        }
+        if mem_total.is_some() && mem_available.is_some() {
+            break;
         }
     }
 
@@ -2714,11 +2720,31 @@ pub fn plan_io_budget_with_env(
     }
 
     let storage_cfg = crate::storage_medium::StorageMediumConfig::from_env();
-    let storage_probe = crate::storage_medium::probe_storage_medium_with_config(
-        target_path,
-        Some(storage_cfg.default_policy),
-        &storage_cfg,
-    );
+    let storage_probe = match target_path.filter(|p| !p.as_os_str().is_empty()) {
+        Some(path) => crate::storage_medium::probe_storage_medium_with_config(
+            Some(path),
+            Some(storage_cfg.default_policy),
+            &storage_cfg,
+        ),
+        None => {
+            let read_strategy = crate::storage_medium::resolve_read_strategy(
+                crate::storage_medium::FilesystemKind::Unknown,
+                crate::storage_medium::StorageMedium::Unknown,
+                storage_cfg.default_policy,
+                &storage_cfg,
+            );
+            crate::storage_medium::StorageProbeResult {
+                path: String::new(),
+                filesystem_kind: crate::storage_medium::FilesystemKind::Unknown,
+                medium: crate::storage_medium::StorageMedium::Unknown,
+                policy: storage_cfg.default_policy,
+                read_strategy,
+                mmap_allowed: read_strategy.uses_mmap(),
+                sequential_read_buffer_bytes: storage_cfg.sequential_read_buffer_bytes,
+                probe_source: "no_target_path".to_string(),
+            }
+        }
+    };
     let storage_io_cap = crate::storage_medium::recommend_io_concurrency_for_medium(
         storage_probe.filesystem_kind,
         storage_probe.medium,
@@ -2764,6 +2790,7 @@ pub fn plan_io_budget_with_env(
         storage_medium: storage_probe.medium.as_str().to_string(),
         storage_read_strategy: storage_probe.read_strategy.as_str().to_string(),
         storage_io_cap,
+        storage_probe_source: storage_probe.probe_source,
         env_recommendations,
         warnings,
     })
@@ -4619,5 +4646,183 @@ VmRSS:\t  262144 kB
             assert!(first.0 >= 1 && first.1 >= 1);
             assert_eq!(first, second);
         }
+    }
+
+    #[test]
+    fn pathless_io_budget_skips_cwd_storage_probe() {
+        let high_mem = SystemMemoryInfo {
+            total_bytes: 64 * GIB,
+            available_bytes: 48 * GIB,
+            process_rss_bytes: 64 * MIB,
+            cgroup_limit_bytes: None,
+            cgroup_usage_bytes: None,
+            scheduler_limit_bytes: None,
+            logical_cpus: 16,
+            allocation_cpus: 16,
+            physical_cpus: 8,
+            numa_nodes: 1,
+            compressed_bytes: None,
+            probe_source: "linux_proc_meminfo".to_string(),
+        };
+
+        let pathless = plan_io_budget_with_env(
+            1,
+            0,
+            4,
+            0,
+            Some(1),
+            None,
+            0,
+            0,
+            None,
+            4096,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&high_mem),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(pathless.storage_probe_source, "no_target_path");
+        assert_eq!(pathless.storage_filesystem_kind, "unknown");
+        assert_eq!(pathless.storage_medium, "unknown");
+        assert_eq!(pathless.storage_io_cap, None);
+        assert!(
+            !pathless
+                .warnings
+                .iter()
+                .any(|w| w.contains("Storage medium")),
+            "unexpected storage warning in pathless plan: {:?}",
+            pathless.warnings
+        );
+        assert!(pathless.warnings.is_empty());
+
+        let empty_path = plan_io_budget_with_env(
+            1,
+            0,
+            4,
+            0,
+            Some(1),
+            None,
+            0,
+            0,
+            None,
+            4096,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&high_mem),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Path::new("")),
+        )
+        .unwrap();
+        assert_eq!(empty_path.storage_probe_source, "no_target_path");
+        assert_eq!(empty_path.storage_filesystem_kind, "unknown");
+        assert_eq!(empty_path.storage_medium, "unknown");
+        assert_eq!(empty_path.storage_io_cap, None);
+
+        let public_pathless = plan_io_budget(
+            1,
+            0,
+            4,
+            0,
+            Some(1),
+            None,
+            0,
+            0,
+            None,
+            4096,
+            false,
+            Some(false),
+            None,
+            None,
+            None,
+            Some(&high_mem),
+        )
+        .unwrap();
+        assert_eq!(public_pathless.storage_probe_source, "no_target_path");
+        assert_eq!(public_pathless.storage_filesystem_kind, "unknown");
+        assert_eq!(public_pathless.storage_medium, "unknown");
+        assert_eq!(public_pathless.storage_io_cap, None);
+
+        let real_path = std::env::temp_dir();
+        let expected_probe = crate::storage_medium::probe_storage_medium(Some(&real_path));
+        let with_path = plan_io_budget_with_env(
+            1,
+            0,
+            4,
+            0,
+            Some(1),
+            None,
+            0,
+            0,
+            None,
+            4096,
+            false,
+            0,
+            None,
+            None,
+            None,
+            Some(&high_mem),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&real_path),
+        )
+        .unwrap();
+        assert_eq!(with_path.storage_probe_source, expected_probe.probe_source);
+        assert_ne!(with_path.storage_probe_source, "no_target_path");
+        assert_eq!(
+            with_path.storage_filesystem_kind,
+            expected_probe.filesystem_kind.as_str()
+        );
+        assert_eq!(with_path.storage_medium, expected_probe.medium.as_str());
+        assert_eq!(
+            with_path.storage_read_strategy,
+            expected_probe.read_strategy.as_str()
+        );
+
+        let direct_cwd = crate::storage_medium::probe_storage_medium(None);
+        assert!(!direct_cwd.path.is_empty());
+        assert_ne!(direct_cwd.probe_source, "no_target_path");
     }
 }
