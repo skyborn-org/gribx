@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="light" data-brand="gribx">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -17,7 +17,7 @@
         var saved = localStorage.getItem('gribx-atlas-theme') || localStorage.getItem('gribx-theme');
         var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
         document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
-        var savedContrast = localStorage.getItem('gribx-atlas-contrast') || localStorage.getItem('gribx-contrast');
+        var savedContrast = localStorage.getItem('gribx-contrast');
         var prefersMore = window.matchMedia && window.matchMedia('(prefers-contrast: more)').matches;
         if (savedContrast === 'high' || savedContrast === 'standard') {
           document.documentElement.setAttribute('data-contrast', savedContrast);
@@ -30,7 +30,7 @@
   <style>
     /* ==========================================================================
        gribx Architecture Atlas — Architectural Grid & Liquid Glass
-       Color tokens are loaded from shared docs/tokens.css above.
+       Color tokens are loaded from docs/tokens.css above.
        ========================================================================== */
 
     :root {
@@ -293,7 +293,7 @@
 
     .wishlist-btn.has-items .wishlist-count {
       background: var(--st-candidate);
-      color: #ffffff;
+      color: var(--on-accent);
     }
 
     .seg-group {
@@ -345,7 +345,7 @@
       color: var(--ink);
     }
 
-    .github-cta:hover { background: var(--app); color: #ffffff; }
+    .github-cta:hover { background: var(--app); color: var(--on-app); }
 
     /* ==========================================================================
        Filter & Search Control Bar
@@ -887,7 +887,7 @@
 
     .wish-star:hover, .wish-star.is-added {
       background: var(--st-candidate);
-      color: #ffffff;
+      color: var(--on-accent);
       border-color: var(--st-candidate);
     }
 
@@ -1503,12 +1503,12 @@
     .btn-block--primary:hover {
       background: var(--app);
       border-color: var(--app);
-      color: #ffffff;
+      color: var(--on-app);
     }
 
     .btn-block--candidate {
       background: var(--st-candidate);
-      color: #ffffff;
+      color: var(--on-accent);
       border-color: var(--st-candidate);
     }
 
@@ -1558,7 +1558,7 @@
       flex-shrink: 0;
     }
 
-    .wish-rm:hover { border-color: #ef4444; color: #ef4444; }
+    .wish-rm:hover { border-color: var(--danger); color: var(--danger); }
 
     .wish-preview {
       border: 1px solid var(--line);
@@ -4332,7 +4332,6 @@
       if (persist) {
         document.documentElement.setAttribute('data-contrast', state.contrast);
         try {
-          localStorage.setItem('gribx-atlas-contrast', state.contrast);
           localStorage.setItem('gribx-contrast', state.contrast);
         } catch (e) {}
       } else if (isHigh) {

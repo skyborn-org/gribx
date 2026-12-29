@@ -3,7 +3,7 @@
    Apache-2.0
    ========================================================================== */
 
-/* Color tokens are loaded from shared docs/tokens.css before styles.css. */
+/* Color tokens are loaded from docs/tokens.css before styles.css. */
 
 :root {
   --font-display: 'Archivo', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif;
@@ -338,7 +338,7 @@ pre {
 
 .github-cta:hover {
   background: var(--app);
-  color: #ffffff;
+  color: var(--on-app);
 }
 
 /* ==========================================================================
@@ -452,11 +452,11 @@ pre {
 }
 
 .hero-tag__accent {
-  color: #1659c4;
+  color: var(--accent-ink);
 }
 
 [data-theme="dark"] .hero-tag__accent {
-  color: #38bdf8;
+  color: var(--app-ink);
 }
 
 .hero-sub {
@@ -502,7 +502,7 @@ pre {
 
 .invert-block--primary:hover {
   background: var(--app);
-  color: #ffffff;
+  color: var(--on-app);
   border-color: var(--app);
 }
 
