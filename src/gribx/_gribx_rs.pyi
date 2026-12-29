@@ -8,6 +8,8 @@ from typing import Any, Literal, overload
 import numpy as np
 from numpy.typing import NDArray
 
+from .planner import IoBudgetPlan
+
 __version__: str
 
 class UnsupportedPackingError(NotImplementedError):
@@ -1010,7 +1012,7 @@ def plan_io_budget(
     max_wavefront_bytes: int | None = None,
     mem_info_override: Mapping[str, Any] | None = None,
     path: str | os.PathLike[str] | None = None,
-) -> dict[str, Any]: ...
+) -> IoBudgetPlan: ...
 def plan_worker_pool(
     task_count: int | None = None,
     per_worker_base_bytes: int = 0,
