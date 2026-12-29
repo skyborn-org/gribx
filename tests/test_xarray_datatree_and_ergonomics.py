@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import logging
 import math
+import pickle
 import subprocess
 import sys
 from pathlib import Path
@@ -248,3 +250,317 @@ def test_import_gribx_stays_lazy_with_open_datatree_export() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+class _ListLogHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def _make_capture_logger(name: str) -> tuple[logging.Logger, _ListLogHandler]:
+    logger = logging.getLogger(name)
+    logger.setLevel(logging.WARNING)
+    logger.propagate = False
+    handler = _ListLogHandler()
+    logger.handlers = [handler]
+    return logger, handler
+
+
+def test_grib_errors_and_log_kwargs_across_xarray_entrypoints(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from gribx import hypercube
+    from gribx.xarray_plugin import GribxBackendEntrypoint
+
+    assert "grib_errors" in GribxBackendEntrypoint.open_dataset_parameters
+    assert "log" in GribxBackendEntrypoint.open_dataset_parameters
+
+    vals_t = np.linspace(250.0, 261.0, 12, dtype=np.float64).reshape(3, 4)
+    vals_u = np.linspace(1.0, 12.0, 12, dtype=np.float64).reshape(3, 4)
+    bad_prefix = b"GRIB\x00\x00\x50\x01" + b"\x00" * 32
+
+    msg_t_500 = _encode_g2_grid(vals_t, shortName="t", typeOfLevel="isobaricInhPa", level=500, forecastTime=0)
+    msg_u_850 = _encode_g2_grid(vals_u, shortName="u", typeOfLevel="isobaricInhPa", level=850, forecastTime=0)
+    msg_t_500_s6 = _encode_g2_grid(vals_t + 1.0, shortName="t", typeOfLevel="isobaricInhPa", level=500, forecastTime=6)
+
+    # File with BOTH a corrupted GRIB prefix AND a variable merge conflict (isobaricInhPa=500 vs 850)
+    corrupt_conflict = tmp_path / "corrupt_conflict.grib2"
+    corrupt_conflict.write_bytes(bad_prefix + msg_t_500 + msg_u_850)
+
+    # 1. grib_errors="ignore", errors="raise": skip corrupt prefix, raise on merge conflict
+    with pytest.raises(ValueError, match="isobaricInhPa"):
+        xr.open_dataset(
+            corrupt_conflict,
+            engine="gribx",
+            backend_kwargs={"grib_errors": "ignore", "errors": "raise", "cache_index": False},
+        )
+
+    # 2. grib_errors="raise", errors="ignore": fail on corrupt prefix
+    with pytest.raises((ValueError, EOFError)):
+        xr.open_dataset(
+            corrupt_conflict,
+            engine="gribx",
+            backend_kwargs={"grib_errors": "raise", "errors": "ignore", "cache_index": False},
+        )
+
+    # 3. grib_errors="warn", errors="ignore", custom log: captures corrupt warning only
+    log_corrupt, h_corrupt = _make_capture_logger("gribx.test.corrupt_only")
+    with xr.open_dataset(
+        corrupt_conflict,
+        engine="gribx",
+        backend_kwargs={
+            "grib_errors": "warn",
+            "errors": "ignore",
+            "log": log_corrupt,
+            "cache_index": False,
+        },
+    ) as ds_w_i:
+        assert "t" in ds_w_i.data_vars
+        assert "u" not in ds_w_i.data_vars
+    msgs_corrupt = [r.getMessage() for r in h_corrupt.records]
+    assert any("skipping corrupted GRIB message" in m for m in msgs_corrupt)
+    assert not any("skipping variable" in m for m in msgs_corrupt)
+
+    # 4. grib_errors="ignore", errors="warn", custom log: captures merge conflict only
+    log_merge, h_merge = _make_capture_logger("gribx.test.merge_only")
+    with gribx.open_dataset(
+        corrupt_conflict,
+        grib_errors="ignore",
+        errors="warn",
+        log=log_merge,
+        cache_index=False,
+    ) as ds_i_w:
+        assert "t" in ds_i_w.data_vars
+    msgs_merge = [r.getMessage() for r in h_merge.records]
+    assert not any("skipping corrupted GRIB message" in m for m in msgs_merge)
+    assert any("skipping variable" in m for m in msgs_merge)
+
+    # 5. Explicit log=None falls back cleanly to hypercube.LOG
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=hypercube.LOG.name):
+        with xr.open_dataset(
+            corrupt_conflict,
+            engine="gribx",
+            backend_kwargs={
+                "grib_errors": "warn",
+                "errors": "warn",
+                "log": None,
+                "cache_index": False,
+            },
+        ) as ds_none_log:
+            assert "t" in ds_none_log.data_vars
+    cap_msgs = [r.getMessage() for r in caplog.records]
+    assert any("skipping corrupted GRIB message" in m for m in cap_msgs)
+    assert any("skipping variable" in m for m in cap_msgs)
+
+    # 6. open_datasets and open_datatree accept grib_errors and log
+    log_ds, h_ds = _make_capture_logger("gribx.test.open_datasets")
+    datasets = gribx.open_datasets(
+        corrupt_conflict,
+        grib_errors="warn",
+        log=log_ds,
+        cache_index=False,
+    )
+    try:
+        assert len(datasets) == 2
+        assert any("skipping corrupted GRIB message" in r.getMessage() for r in h_ds.records)
+    finally:
+        for ds in datasets:
+            ds.close()
+
+    log_ds_ign, h_ds_ign = _make_capture_logger("gribx.test.open_datasets_ignore")
+    datasets_ign = gribx.open_datasets(
+        corrupt_conflict,
+        grib_errors="ignore",
+        log=log_ds_ign,
+        cache_index=False,
+    )
+    try:
+        assert len(datasets_ign) == 2
+        assert h_ds_ign.records == []
+    finally:
+        for ds in datasets_ign:
+            ds.close()
+
+    if hasattr(xr, "DataTree"):
+        log_dt, h_dt = _make_capture_logger("gribx.test.open_datatree")
+        with gribx.open_datatree(
+            corrupt_conflict,
+            grib_errors="warn",
+            log=log_dt,
+            cache_index=False,
+        ) as dt:
+            assert len(dt.children) == 2
+        assert any("skipping corrupted GRIB message" in r.getMessage() for r in h_dt.records)
+
+        with xr.open_datatree(
+            corrupt_conflict,
+            engine="gribx",
+            grib_errors="ignore",
+            cache_index=False,
+        ) as dt_xr:
+            assert len(dt_xr.children) == 2
+
+    # 7. open_mfdataset: skip_corrupted sets grib_errors without clobbering errors,
+    #    and parallel=True/False both honor grib_errors + log.
+    mf_step0 = tmp_path / "mf_step0.grib2"
+    mf_step6 = tmp_path / "mf_step6.grib2"
+    mf_step0.write_bytes(bad_prefix + msg_t_500)
+    mf_step6.write_bytes(bad_prefix + msg_t_500_s6)
+
+    for parallel in (False, True):
+        log_mf, h_mf = _make_capture_logger(f"gribx.test.mf_warn_{parallel}")
+        with gribx.open_mfdataset(
+            [mf_step0, mf_step6],
+            parallel=parallel,
+            grib_errors="warn",
+            log=log_mf,
+            cache_index=False,
+        ) as ds_mf:
+            assert ds_mf["t"].shape == (2, 3, 4)
+        warn_msgs = [r.getMessage() for r in h_mf.records]
+        assert sum("skipping corrupted GRIB message" in m for m in warn_msgs) == 2
+
+        log_mf_ign, h_mf_ign = _make_capture_logger(f"gribx.test.mf_ignore_{parallel}")
+        with gribx.open_mfdataset(
+            [mf_step0, mf_step6],
+            parallel=parallel,
+            grib_errors="ignore",
+            log=log_mf_ign,
+            cache_index=False,
+        ) as ds_mf_ign:
+            assert ds_mf_ign["t"].shape == (2, 3, 4)
+        assert h_mf_ign.records == []
+
+        with pytest.raises((ValueError, EOFError)):
+            gribx.open_mfdataset(
+                [mf_step0, mf_step6],
+                parallel=parallel,
+                grib_errors="raise",
+                cache_index=False,
+            )
+
+    # skip_corrupted=True must not clobber errors="raise"
+    mf_conf0 = tmp_path / "mf_conf0.grib2"
+    mf_conf6 = tmp_path / "mf_conf6.grib2"
+    mf_conf0.write_bytes(bad_prefix + msg_t_500 + msg_u_850)
+    mf_conf6.write_bytes(bad_prefix + msg_t_500_s6)
+    with pytest.raises(ValueError, match="isobaricInhPa"):
+        gribx.open_mfdataset(
+            [mf_conf0, mf_conf6],
+            skip_corrupted=True,
+            errors="raise",
+            parallel=True,
+            cache_index=False,
+        )
+
+    # 8. Invalid grib_errors fails fast with ValueError across all entrypoints
+    for call in (
+        lambda: xr.open_dataset(mf_step0, engine="gribx", backend_kwargs={"grib_errors": "bad"}),
+        lambda: gribx.open_dataset(mf_step0, grib_errors="bad"),
+        lambda: gribx.open_datasets(mf_step0, grib_errors="bad"),
+        lambda: gribx.open_mfdataset([mf_step0, mf_step6], grib_errors="bad", parallel=True),
+        lambda: hypercube.open_file(mf_step0, grib_errors="bad"),
+    ):
+        with pytest.raises(ValueError, match="unsupported grib_errors"):
+            call()
+    if hasattr(xr, "DataTree"):
+        with pytest.raises(ValueError, match="unsupported grib_errors"):
+            gribx.open_datatree(mf_step0, grib_errors="bad")
+
+    # 9. Preserve _source_spec tuple layout for pickled GribxOnDiskArray
+    hds = hypercube.open_file(mf_step0, grib_errors="ignore", cache_index=False)
+    arr = hds.variables["t"].data
+    assert isinstance(arr, hypercube.GribxOnDiskArray)
+    assert arr._source_spec[0] == "file"
+    assert len(arr._source_spec) == 6
+    assert arr._source_spec[5] is True
+    roundtripped = pickle.loads(pickle.dumps(arr))
+    np.testing.assert_allclose(roundtripped[:, :], vals_t.astype(np.float32), atol=1e-2)
+
+
+def test_errors_fallback_when_grib_errors_omitted(tmp_path: Path) -> None:
+    """When grib_errors is omitted, legacy errors='raise'/'ignore' govern corrupt messages across all 4 entrypoints."""
+    from gribx.xarray_plugin import GribxDataStore
+
+    vals_t = np.linspace(250.0, 261.0, 12, dtype=np.float64).reshape(3, 4)
+    bad_prefix = b"GRIB\x00\x00\x50\x01" + b"\x00" * 32
+    msg_0 = _encode_g2_grid(
+        vals_t,
+        shortName="t",
+        typeOfLevel="isobaricInhPa",
+        level=500,
+        forecastTime=0,
+    )
+    msg_6 = _encode_g2_grid(
+        vals_t + 1.0,
+        shortName="t",
+        typeOfLevel="isobaricInhPa",
+        level=500,
+        forecastTime=6,
+    )
+    corrupt_0 = tmp_path / "legacy_corrupt_0.grib2"
+    corrupt_6 = tmp_path / "legacy_corrupt_6.grib2"
+    corrupt_0.write_bytes(bad_prefix + msg_0)
+    corrupt_6.write_bytes(bad_prefix + msg_6)
+
+    # 1. xr.open_dataset(..., engine="gribx", backend_kwargs={"errors": ...})
+    with pytest.raises((ValueError, EOFError)):
+        xr.open_dataset(
+            corrupt_0,
+            engine="gribx",
+            backend_kwargs={"errors": "raise", "cache_index": False},
+        )
+    log_xr, h_xr = _make_capture_logger("gribx.test.legacy_xr_ignore")
+    with xr.open_dataset(
+        corrupt_0,
+        engine="gribx",
+        backend_kwargs={"errors": "ignore", "log": log_xr, "cache_index": False},
+    ) as ds_xr:
+        assert "t" in ds_xr.data_vars
+    assert h_xr.records == []
+
+    # 2. GribxDataStore(..., errors=...)
+    with pytest.raises((ValueError, EOFError)):
+        GribxDataStore(corrupt_0, errors="raise", cache_index=False)
+    log_store, h_store = _make_capture_logger("gribx.test.legacy_store_ignore")
+    store_ign = GribxDataStore(corrupt_0, errors="ignore", log=log_store, cache_index=False)
+    store_ign.close()
+    assert h_store.records == []
+
+    # 3. gribx.open_datasets(..., errors=...)
+    with pytest.raises((ValueError, EOFError)):
+        gribx.open_datasets(corrupt_0, errors="raise", cache_index=False)
+    log_dss, h_dss = _make_capture_logger("gribx.test.legacy_open_datasets_ignore")
+    dss = gribx.open_datasets(corrupt_0, errors="ignore", log=log_dss, cache_index=False)
+    try:
+        assert len(dss) == 1
+    finally:
+        for ds in dss:
+            ds.close()
+    assert h_dss.records == []
+
+    # 4. gribx.open_mfdataset(..., errors=...) for both parallel=False and parallel=True
+    for parallel in (False, True):
+        with pytest.raises((ValueError, EOFError)):
+            gribx.open_mfdataset(
+                [corrupt_0, corrupt_6],
+                errors="raise",
+                parallel=parallel,
+                cache_index=False,
+            )
+        log_mf, h_mf = _make_capture_logger(f"gribx.test.legacy_mf_ignore_{parallel}")
+        with gribx.open_mfdataset(
+            [corrupt_0, corrupt_6],
+            errors="ignore",
+            log=log_mf,
+            parallel=parallel,
+            cache_index=False,
+        ) as ds_mf:
+            assert ds_mf["t"].shape == (2, 3, 4)
+        assert h_mf.records == []

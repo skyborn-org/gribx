@@ -13,7 +13,12 @@ import xarray as xr
 from xarray.backends.common import BackendArray
 
 from . import _gribx_rs
-from .hypercube import GribxOnDiskArray, defs_list_or_none
+from .hypercube import (
+    GribxOnDiskArray,
+    _handle_skipped_offsets,
+    _resolve_grib_errors,
+    defs_list_or_none,
+)
 from .xarray_plugin import (
     GribxBackendArray,
     GribxDataStore,
@@ -500,8 +505,6 @@ def open_mfdataset(
         backend_kwargs["filter_by_keys"] = merged_fbk
     if defs_list is not None and "definitions_path" not in backend_kwargs:
         backend_kwargs["definitions_path"] = defs_list
-    if skip_corrupted and "errors" not in backend_kwargs:
-        backend_kwargs["errors"] = "warn"
     # Keep length-1 header dimensions (e.g. time, step) during combine so
     # xr.combine_by_coords can concatenate cleanly across files.
     backend_kwargs["squeeze"] = False
@@ -520,6 +523,13 @@ def open_mfdataset(
         for k, v in kwargs.items():
             backend_kwargs.setdefault(k, v)
 
+    if skip_corrupted and "grib_errors" not in backend_kwargs:
+        backend_kwargs["grib_errors"] = "warn"
+    resolved_grib_errors = _resolve_grib_errors(
+        backend_kwargs.get("grib_errors"),
+        backend_kwargs.get("errors", "warn"),
+    )
+
     read_pv = "pv" in set(backend_kwargs.get("read_keys", ()))
     prefer_local = bool(backend_kwargs.get("prefer_local", False))
     defs_arg = defs_list_or_none(backend_kwargs.get("definitions_path"))
@@ -531,7 +541,7 @@ def open_mfdataset(
             prefer_local=prefer_local,
             definitions_path=defs_arg,
             read_pv=read_pv,
-            skip_corrupted=skip_corrupted,
+            skip_corrupted=skip_corrupted or resolved_grib_errors != "raise",
         )
 
     datasets: list[xr.Dataset] = []
@@ -539,6 +549,12 @@ def open_mfdataset(
         for i, path in enumerate(file_paths):
             bk = dict(backend_kwargs)
             if grib_indexes is not None:
+                _handle_skipped_offsets(
+                    grib_indexes[i],
+                    source_label=path,
+                    grib_errors=resolved_grib_errors,
+                    log=backend_kwargs.get("log"),
+                )
                 bk["grib_index"] = grib_indexes[i]
             store = GribxDataStore(path, **bk)
             ds = _decode_store_to_dataset(store, **decode_kwargs)
