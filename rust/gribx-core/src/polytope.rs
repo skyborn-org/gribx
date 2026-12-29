@@ -616,6 +616,48 @@ pub fn coalesce_range_specs(ranges: &mut Vec<RangeSpec>) {
     ranges.truncate(write + 1);
 }
 
+/// Sort, deduplicate, and coalesce point indices into contiguous [`RangeSpec`] runs,
+/// returning `(ranges, gather_map, unique_count)`.
+///
+/// `gather_map[orig_pos]` maps each input position to its index inside the concatenated
+/// decoded output of `ranges` (whose total length is `unique_count`).
+pub fn coalesce_point_indices<I>(pts: I) -> (Vec<RangeSpec>, Vec<usize>, usize)
+where
+    I: IntoIterator<Item = usize>,
+{
+    let mut indexed: Vec<(usize, usize)> = pts.into_iter().enumerate().collect();
+    let n_pts = indexed.len();
+    indexed.sort_unstable_by_key(|&(_, p)| p);
+    let mut gather_map = vec![0usize; n_pts];
+    let mut ranges: Vec<RangeSpec> = Vec::new();
+    let mut n_unique = 0usize;
+    let mut prev_p: Option<usize> = None;
+    for (orig_pos, p) in indexed {
+        match prev_p {
+            Some(pp) if pp == p => {
+                gather_map[orig_pos] = n_unique.saturating_sub(1);
+            }
+            Some(pp) if pp.checked_add(1) == Some(p) => {
+                if let Some(last) = ranges.last_mut() {
+                    last.len += 1;
+                } else {
+                    ranges.push(RangeSpec { start: p, len: 1 });
+                }
+                gather_map[orig_pos] = n_unique;
+                n_unique += 1;
+                prev_p = Some(p);
+            }
+            _ => {
+                ranges.push(RangeSpec { start: p, len: 1 });
+                gather_map[orig_pos] = n_unique;
+                n_unique += 1;
+                prev_p = Some(p);
+            }
+        }
+    }
+    (ranges, gather_map, n_unique)
+}
+
 #[inline]
 fn push_coalesced_range(ranges: &mut Vec<RangeSpec>, start: usize, len: usize) {
     if len == 0 {
@@ -2729,5 +2771,44 @@ mod tests {
             assert!(plan_bbox_ranges(&bad_hp, -10.0, 10.0, 0.0, 20.0, false).is_err());
             assert!(nearest_point_index(&bad_hp, 0.0, 45.0).is_err());
         }
+    }
+
+    #[test]
+    fn coalesce_point_indices_matches_slice_and_iterator_callers() {
+        assert_eq!(
+            coalesce_point_indices(std::iter::empty()),
+            (vec![], vec![], 0)
+        );
+
+        let pts = [10usize, 5, 11, 5, 2, 12, 3, 10];
+        let expected_ranges = vec![
+            RangeSpec { start: 2, len: 2 },
+            RangeSpec { start: 5, len: 1 },
+            RangeSpec { start: 10, len: 3 },
+        ];
+        // Unique sorted values: [2, 3, 5, 10, 11, 12]
+        let expected_gather = vec![3, 2, 4, 2, 0, 5, 1, 3];
+
+        // Slice-based caller pattern (gribx-py)
+        let from_slice = coalesce_point_indices(pts.iter().copied());
+        assert_eq!(
+            from_slice,
+            (expected_ranges.clone(), expected_gather.clone(), 6)
+        );
+
+        // Iterator-mapped caller pattern (nearest.rs)
+        let wrapped: Vec<(usize, usize)> = pts.iter().copied().enumerate().collect();
+        let from_iter = coalesce_point_indices(wrapped.iter().map(|&(_, idx)| idx));
+        assert_eq!(from_iter, from_slice);
+
+        // Verify gather_map reconstructs original point indices from coalesced ranges
+        let expanded: Vec<usize> = from_slice
+            .0
+            .iter()
+            .flat_map(|r| r.start..r.start + r.len)
+            .collect();
+        assert_eq!(expanded.len(), from_slice.2);
+        let reconstructed: Vec<usize> = from_slice.1.iter().map(|&g| expanded[g]).collect();
+        assert_eq!(reconstructed, pts);
     }
 }

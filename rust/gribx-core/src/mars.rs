@@ -398,8 +398,9 @@ fn push_single_mars_token(
     Ok(())
 }
 
+/// Exact equality comparison between an `i64` integer and an `f64` float without precision loss.
 #[inline]
-fn eq_int_float(i: i64, f: f64) -> bool {
+pub fn eq_int_float(i: i64, f: f64) -> bool {
     if !f.is_finite() || f.fract() != 0.0 {
         return false;
     }

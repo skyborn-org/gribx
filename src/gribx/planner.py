@@ -8,11 +8,8 @@ from contextlib import AbstractContextManager, ContextDecorator
 import contextvars
 import math
 import os
-import sys
 import threading
 from typing import Any, Literal, TypedDict
-
-sys.dont_write_bytecode = True
 
 
 class SystemMemoryInfo(TypedDict):
