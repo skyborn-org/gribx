@@ -1662,12 +1662,12 @@
         </div>
       </div>
 
-      <div class="view-switch" role="tablist" aria-label="View switcher">
+      <div class="view-switch" role="tablist" aria-label="View switcher" data-i18n-aria="aria.viewSwitch">
         <button type="button" id="btn-view-map" class="view-btn is-active" role="tab" aria-selected="true" aria-controls="map-shell" tabindex="0" data-view="map" data-i18n="view.map">Maze Map</button>
         <button type="button" id="btn-view-matrix" class="view-btn" role="tab" aria-selected="false" aria-controls="matrix-shell" tabindex="-1" data-view="matrix" data-i18n="view.matrix">Matrix View</button>
       </div>
 
-      <div class="hud-stats" id="hud-stats" aria-label="Live coverage statistics"></div>
+      <div class="hud-stats" id="hud-stats" aria-label="Live coverage statistics" data-i18n-aria="aria.hudStats"></div>
     </div>
 
     <div class="topbar-right">
@@ -1676,12 +1676,12 @@
         <span class="wishlist-count" id="wishlist-count">0</span>
       </button>
 
-      <div class="seg-group" role="group" aria-label="Language switcher">
+      <div class="seg-group" role="group" aria-label="Language switcher" data-i18n-aria="aria.langSwitch">
         <button type="button" id="lang-en" class="seg-btn hud-label is-active" aria-pressed="true" data-lang="en">EN</button>
         <button type="button" id="lang-zh" class="seg-btn hud-label" aria-pressed="false" data-lang="zh">中文</button>
       </div>
 
-      <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" aria-pressed="false" title="Toggle Theme">
+      <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" data-i18n-aria="aria.themeToggle" aria-pressed="false" title="Toggle Theme">
         <span id="theme-icon" aria-hidden="true">◐</span>
       </button>
 
@@ -1697,13 +1697,13 @@
   </header>
 
   <!-- Sticky Filter & Search Control Bar -->
-  <section class="control-bar" aria-label="Filters and search">
-    <div class="filter-group" id="status-filters" role="group" aria-label="Filter by status"></div>
+  <section class="control-bar" aria-label="Filters and search" data-i18n-aria="aria.controlBar">
+    <div class="filter-group" id="status-filters" role="group" aria-label="Filter by status" data-i18n-aria="aria.statusFilters"></div>
     <div class="ctrl-right">
-      <select id="origin-filter" class="origin-select" aria-label="Domain filter"></select>
+      <select id="origin-filter" class="origin-select" aria-label="Domain filter" data-i18n-aria="aria.originFilter"></select>
       <div class="search-box">
-        <input type="text" id="search-input" class="search-input" aria-label="Search modules" autocomplete="off" spellcheck="false" />
-        <button type="button" id="search-clear" class="search-clear" aria-label="Clear search">×</button>
+        <input type="text" id="search-input" class="search-input" aria-label="Search modules" data-i18n-aria="aria.search" autocomplete="off" spellcheck="false" />
+        <button type="button" id="search-clear" class="search-clear" aria-label="Clear search" data-i18n-aria="aria.searchClear">×</button>
       </div>
       <button type="button" id="match-jump" class="match-indicator" title="Jump to next matching module"></button>
       <div id="filter-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -1716,10 +1716,10 @@
     <div class="wing-ribbon">
       <div class="wing-tabs" id="wing-tabs"></div>
       <div class="canvas-controls">
-        <button type="button" id="zoom-out" class="zoom-btn" aria-label="Zoom out" title="Zoom out (-)">−</button>
+        <button type="button" id="zoom-out" class="zoom-btn" aria-label="Zoom out" data-i18n-aria="aria.zoomOut" title="Zoom out (-)">−</button>
         <span id="zoom-readout" class="zoom-readout">60%</span>
-        <button type="button" id="zoom-in" class="zoom-btn" aria-label="Zoom in" title="Zoom in (+)">+</button>
-        <button type="button" id="zoom-100" class="zoom-btn" aria-label="1:1, reset zoom to 100%" title="100% scale">1:1</button>
+        <button type="button" id="zoom-in" class="zoom-btn" aria-label="Zoom in" data-i18n-aria="aria.zoomIn" title="Zoom in (+)">+</button>
+        <button type="button" id="zoom-100" class="zoom-btn" aria-label="1:1, reset zoom to 100%" data-i18n-aria="aria.zoom100" title="100% scale">1:1</button>
         <button type="button" id="zoom-fit" class="zoom-btn" data-i18n="btn.fit">Fit All</button>
       </div>
     </div>
@@ -1736,7 +1736,7 @@
         Wheel to zoom · Drag to pan · Click any chamber to trace conduits &amp; inspect · Double-click to fit
       </div>
 
-      <div class="minimap" id="minimap" aria-label="Architecture minimap">
+      <div class="minimap" id="minimap" aria-label="Architecture minimap" data-i18n-aria="aria.minimap">
         <div class="minimap-head">
           <span data-i18n="minimap.title">OVERVIEW MAP</span>
           <span id="minimap-coords">2212×1136</span>
@@ -1757,28 +1757,28 @@
   <div class="drawer-backdrop" id="drawer-backdrop"></div>
 
   <!-- Slide-Over Module Inspector Drawer -->
-  <aside class="drawer" id="inspector-drawer" aria-label="Module detail inspector">
+  <aside class="drawer" id="inspector-drawer" aria-label="Module detail inspector" data-i18n-aria="aria.inspectorDrawer">
     <div class="drawer-head">
       <div style="min-width:0;">
         <div class="drawer-eyebrow" id="insp-eyebrow"></div>
         <h2 class="drawer-title" id="insp-title"></h2>
         <div class="drawer-subtitle" id="insp-subtitle"></div>
       </div>
-      <button type="button" class="drawer-close" id="insp-close" aria-label="Close inspector">×</button>
+      <button type="button" class="drawer-close" id="insp-close" aria-label="Close inspector" data-i18n-aria="aria.closeInspector">×</button>
     </div>
     <div class="drawer-body" id="insp-body"></div>
     <div class="drawer-foot" id="insp-foot"></div>
   </aside>
 
   <!-- Slide-Over Wishlist Tray -->
-  <aside class="drawer" id="wishlist-drawer" aria-label="Issue wishlist tray">
+  <aside class="drawer" id="wishlist-drawer" aria-label="Wishlist tray" data-i18n-aria="aria.wishlistDrawer">
     <div class="drawer-head">
       <div>
         <div class="drawer-eyebrow" data-i18n="wish.eyebrow">SKYBORN-ORG/GRIBX · ISSUE BUILDER</div>
         <h2 class="drawer-title" data-i18n="wish.title">Issue Wishlist Tray</h2>
         <div class="drawer-subtitle" id="wish-sub"></div>
       </div>
-      <button type="button" class="drawer-close" id="wish-close" aria-label="Close wishlist">×</button>
+      <button type="button" class="drawer-close" id="wish-close" aria-label="Close wishlist" data-i18n-aria="aria.closeWishlist">×</button>
     </div>
     <div class="drawer-body" id="wish-body"></div>
     <div class="drawer-foot" id="wish-foot"></div>
@@ -1860,10 +1860,15 @@
         'aria.wishRemove': '从待建 Issue 清单移除 {title}',
         'aria.themeToggle': '切换深浅色主题',
         'aria.viewSwitch': '视图切换',
+        'aria.hudStats': '实时覆盖率统计',
         'aria.langSwitch': '语言切换',
+        'aria.controlBar': '筛选与搜索',
         'aria.originFilter': '按领域筛选',
         'aria.statusFilters': '按状态筛选',
+        'aria.minimap': '架构缩略图',
+        'aria.inspectorDrawer': '模块详情面板',
         'aria.closeInspector': '关闭详情面板',
+        'aria.wishlistDrawer': '选购清单面板',
         'aria.closeWishlist': '关闭清单面板',
         'status.filterFound': '匹配 {n} 个模块',
         'status.filterZero': '0 个匹配模块',
@@ -1935,10 +1940,15 @@
         'aria.wishRemove': 'Remove {title} from Issue Wishlist',
         'aria.themeToggle': 'Toggle color theme',
         'aria.viewSwitch': 'View switcher',
+        'aria.hudStats': 'Live coverage statistics',
         'aria.langSwitch': 'Language switcher',
+        'aria.controlBar': 'Filters and search',
         'aria.originFilter': 'Domain filter',
         'aria.statusFilters': 'Filter by status',
+        'aria.minimap': 'Architecture minimap',
+        'aria.inspectorDrawer': 'Module detail inspector',
         'aria.closeInspector': 'Close inspector',
+        'aria.wishlistDrawer': 'Wishlist tray',
         'aria.closeWishlist': 'Close wishlist',
         'status.filterFound': '{n} matching modules',
         'status.filterZero': '0 matching modules',
@@ -3100,13 +3110,24 @@
       try { localStorage.setItem('gribx-atlas-wishlist', JSON.stringify(state.wishlist)); } catch (e) {}
     }
 
+    function announceLive(el, text) {
+      if (!el) return;
+      if (el._liveTimer) {
+        window.clearTimeout(el._liveTimer);
+      }
+      el.textContent = '';
+      el._liveTimer = window.setTimeout(function () {
+        el.textContent = text;
+        el._liveTimer = 0;
+      }, 20);
+    }
+
     var toastTimer = 0;
     function showToast(msg) {
       var el = document.getElementById('toast');
       if (!el) return;
-      el.textContent = '';
       el.classList.add('is-show');
-      window.setTimeout(function () { el.textContent = msg; }, 20);
+      announceLive(el, msg);
       window.clearTimeout(toastTimer);
       toastTimer = window.setTimeout(function () { el.classList.remove('is-show'); }, 2200);
     }
@@ -3125,8 +3146,7 @@
         } else {
           msg = t('status.filterZero');
         }
-        el.textContent = '';
-        window.setTimeout(function () { el.textContent = msg; }, 20);
+        announceLive(el, msg);
       };
       if (debounced) {
         filterStatusTimer = window.setTimeout(emit, 250);
@@ -4115,7 +4135,7 @@
       if (bd) bd.classList.add('is-open');
     }
 
-    function switchView(view) {
+    function switchView(view, skipMinimapRaf) {
       state.view = view === 'matrix' ? 'matrix' : 'map';
       var isMap = state.view === 'map';
       document.body.classList.toggle('mode-map', isMap);
@@ -4141,7 +4161,7 @@
 
       if (state.view === 'matrix') {
         renderMatrixView();
-      } else {
+      } else if (!skipMinimapRaf) {
         window.requestAnimationFrame(function () { updateMinimapViewport(); });
       }
     }
@@ -4168,31 +4188,17 @@
         if (val !== undefined) nodes[i].textContent = val;
       }
 
-      var searchInp = document.getElementById('search-input');
-      if (searchInp) {
-        searchInp.placeholder = t('search.placeholder');
-        searchInp.setAttribute('aria-label', t('aria.search'));
+      var dict = I18N[state.lang] || I18N.en;
+      var ariaNodes = document.querySelectorAll('[data-i18n-aria]');
+      for (var a = 0; a < ariaNodes.length; a++) {
+        var ariaKey = ariaNodes[a].getAttribute('data-i18n-aria');
+        if (dict[ariaKey] !== undefined) {
+          ariaNodes[a].setAttribute('aria-label', dict[ariaKey]);
+        }
       }
 
-      var ariaMap = [
-        ['search-clear', 'aria.searchClear'],
-        ['zoom-out', 'aria.zoomOut'],
-        ['zoom-in', 'aria.zoomIn'],
-        ['zoom-100', 'aria.zoom100'],
-        ['theme-toggle', 'aria.themeToggle'],
-        ['origin-filter', 'aria.originFilter'],
-        ['status-filters', 'aria.statusFilters'],
-        ['insp-close', 'aria.closeInspector'],
-        ['wish-close', 'aria.closeWishlist']
-      ];
-      for (var a = 0; a < ariaMap.length; a++) {
-        var aEl = document.getElementById(ariaMap[a][0]);
-        if (aEl) aEl.setAttribute('aria-label', t(ariaMap[a][1]));
-      }
-      var viewSwitchEl = document.querySelector('.view-switch');
-      if (viewSwitchEl) viewSwitchEl.setAttribute('aria-label', t('aria.viewSwitch'));
-      var langGroupEl = document.querySelector('.seg-group');
-      if (langGroupEl) langGroupEl.setAttribute('aria-label', t('aria.langSwitch'));
+      var searchInp = document.getElementById('search-input');
+      if (searchInp) searchInp.placeholder = t('search.placeholder');
 
       var zhBtn = document.getElementById('lang-zh');
       var enBtn = document.getElementById('lang-en');
@@ -4221,7 +4227,7 @@
       applyTheme(state.theme);
       renderConduits();
       applyLanguage(state.lang);
-      switchView(state.view);
+      switchView(state.view, true);
       bindCanvasEvents();
       fitToViewport(false);
 
@@ -4255,7 +4261,7 @@
       document.getElementById('brand-reset').addEventListener('click', function () {
         resetFilters();
         closeDrawers();
-        switchView('map');
+        switchView('map', true);
         fitToViewport(true);
       });
 
