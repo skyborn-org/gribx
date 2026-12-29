@@ -23,7 +23,7 @@
 //!   skipped gracefully while preserving member/submessage order.
 
 use std::fs::File;
-use std::io::{self, Cursor, Read};
+use std::io::{self, BufReader, Cursor, Read};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -467,6 +467,80 @@ fn read_bounded<R: Read>(
         }
     }
     Ok(out)
+}
+
+const ZSTD_PREFIX_CHUNK_BYTES: usize = 8192;
+
+fn is_truncated_zstd_err(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::UnexpectedEof {
+        return true;
+    }
+    let msg = err.to_string();
+    msg.contains("unexpected end of file")
+        || msg.contains("Src size is incorrect")
+        || msg.contains("truncated")
+}
+
+fn read_zstd_prefix_impl<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+    allow_truncated: bool,
+    path: &Path,
+) -> Result<Vec<u8>, HeaderError> {
+    let mut out = Vec::with_capacity(max_bytes.min(STREAM_CHUNK_BYTES));
+    let mut buf = [0u8; ZSTD_PREFIX_CHUNK_BYTES];
+    while out.len() < max_bytes {
+        let want = max_bytes.saturating_sub(out.len()).min(buf.len());
+        let Some(dst) = buf.get_mut(..want) else {
+            break;
+        };
+        match reader.read(dst) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(slice) = buf.get(..n) {
+                    out.extend_from_slice(slice);
+                }
+            }
+            Err(e) if allow_truncated && !out.is_empty() && is_truncated_zstd_err(&e) => break,
+            Err(e) => {
+                return Err(archive_err(
+                    path,
+                    e.kind(),
+                    format!("failed to decompress zstd stream: {e}"),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decompress at most `max_bytes` from an in-memory ZSTD stream, stopping once
+/// `max_bytes` have been produced (strict O(1) prefix probe for `.zst`/`.tar.zst`).
+pub fn decompress_zstd_prefix(
+    data: &[u8],
+    max_bytes: usize,
+    allow_truncated: bool,
+) -> Result<Vec<u8>, HeaderError> {
+    if max_bytes == 0 || data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let path = Path::new("<zstd-prefix>");
+    let decoder = zstd::stream::read::Decoder::with_buffer(Cursor::new(data))
+        .map_err(|e| archive_err(path, e.kind(), format!("invalid zstd stream: {e}")))?;
+    read_zstd_prefix_impl(decoder, max_bytes, allow_truncated, path)
+}
+
+/// Decompress at most `max_bytes` from a ZSTD file on disk without reading the rest
+/// of the file (strict O(1) prefix probe for `.zst`/`.tar.zst` paths).
+pub fn decompress_zstd_file_prefix(path: &Path, max_bytes: usize) -> Result<Vec<u8>, HeaderError> {
+    if max_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let file = File::open(path)
+        .map_err(|e| archive_err(path, e.kind(), format!("failed to open zstd file: {e}")))?;
+    let decoder = zstd::stream::read::Decoder::new(BufReader::new(file))
+        .map_err(|e| archive_err(path, e.kind(), format!("invalid zstd stream: {e}")))?;
+    read_zstd_prefix_impl(decoder, max_bytes, false, path)
 }
 
 // ---------------------------------------------------------------------------

@@ -18,15 +18,19 @@ from typing import Any, Literal
 from ._query_utils import split_top_level_commas as _split_top_level_commas
 
 _SCHEMA_VERSION = 2
-_DEFAULT_GRIB_EXTENSIONS = frozenset({".grib", ".grib2", ".grb", ".grb2"})
+_DEFAULT_GRIB_EXTENSIONS = frozenset({".grib", ".grib1", ".grib2", ".grb", ".grb1", ".grb2"})
 _DEFAULT_ARCHIVE_EXTENSIONS = (
     ".grib.gz",
+    ".grib1.gz",
     ".grib2.gz",
     ".grb.gz",
+    ".grb1.gz",
     ".grb2.gz",
     ".grib.zst",
+    ".grib1.zst",
     ".grib2.zst",
     ".grb.zst",
+    ".grb1.zst",
     ".grb2.zst",
     ".tar.gz",
     ".tgz",
