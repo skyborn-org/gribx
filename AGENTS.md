@@ -173,10 +173,20 @@ RUSTFLAGS="-D warnings" PROPTEST_CASES=128 ./tools/with_ramdisk.sh cargo test --
 # On Linux/Windows or remote compute node (avoid running pytest locally on macOS):
 # PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider
 
-# 5. Eject macOS RAM disk when finished
+# 5. Standalone crate security checks (mirrors .github/workflows/security.yml without committing fuzz/Cargo.lock)
+(
+  set -euo pipefail
+  trap 'rm -f fuzz/Cargo.lock' EXIT
+  cargo generate-lockfile --manifest-path fuzz/Cargo.toml
+  cargo audit --file fuzz/Cargo.lock
+  cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml check advisories licenses bans sources
+)
+
+# 6. Eject macOS RAM disk when finished
 tools/with_ramdisk.sh --eject
 ```
 
+- **Standalone manifest coverage guardrail**: `tools/check_ci_guardrails.py` parses `[workspace].exclude` in root `Cargo.toml` and fails if any excluded directory containing a `Cargo.toml` (such as `fuzz/Cargo.toml`) is missing from `.github/workflows/security.yml` or `.github/dependabot.yml`.
 - **Hygiene invariants**: Never leave `.idx` sidecars, `__pycache__` directories, `.pyc` files, `.mypy_cache`, `.ruff_cache`, `.pytest_cache`, or `target/` artifacts in tracked workspaces.
 
 ---
