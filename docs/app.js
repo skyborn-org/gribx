@@ -64,6 +64,7 @@
       'eye.benchmarksMeta': 'BIT-EXACT · MAX_ABS = 0.0 · 26 THREADS',
       'bench.title': '38× faster. <span class="accent">Lower RSS.</span>',
       'bench.lead': 'Multi-grid GRIB archives (465 MiB to 3.63 GiB) on 26-core Intel Xeon Gold 5320 (Linux x86_64) with zero .idx files.',
+      'btab.caption': 'gribx vs cfgrib multi-grid GRIB benchmark wall-clock time, peak RSS, and speedup',
       'btab.workload': 'Workload',
       'btab.gribx': 'gribx',
       'btab.cold': 'cfgrib cold',
@@ -148,6 +149,7 @@
       'eye.benchmarksMeta': '比特对齐 · MAX_ABS = 0.0 · 26 线程',
       'bench.title': '提速 38 倍，<span class="accent">内存更低。</span>',
       'bench.lead': '基于 26 核 Intel Xeon Gold 5320（Linux x86_64）实测 465 MiB 至 3.63 GiB 多网格 GRIB 文件，零 .idx 写入。',
+      'btab.caption': 'gribx 与 cfgrib 多网格 GRIB 基准测试耗时、峰值内存与加速比对比',
       'btab.workload': '测试负载',
       'btab.gribx': 'gribx',
       'btab.cold': 'cfgrib 冷读',
@@ -660,7 +662,8 @@
           }
           var target = document.getElementById(sec.id);
           if (target) {
-            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            var scrollBehavior = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
+            target.scrollIntoView({ behavior: scrollBehavior, block: 'start' });
           }
         });
 
@@ -1020,17 +1023,20 @@
       } else if (e.key === 'PageUp') {
         step = -window.innerHeight * 0.85;
       } else if (e.key === 'Home') {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        var homeBehavior = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
+        window.scrollTo({ top: 0, behavior: homeBehavior });
         e.preventDefault();
         return;
       } else if (e.key === 'End') {
-        window.scrollTo({ top: getMaxScroll(), behavior: 'smooth' });
+        var endBehavior = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
+        window.scrollTo({ top: getMaxScroll(), behavior: endBehavior });
         e.preventDefault();
         return;
       }
       if (step !== 0) {
+        var stepBehavior = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
         e.preventDefault();
-        window.scrollBy({ top: step, behavior: 'smooth' });
+        window.scrollBy({ top: step, behavior: stepBehavior });
       }
     });
   }
