@@ -33,23 +33,21 @@ On Linux and Windows, use standard `cargo` and `maturin` commands with `PYTHONDO
 
 ## Local Verification Checklist
 
-Before opening a pull request, run all formatting, lint, Rust, and Python verification gates:
+Before opening a pull request, run all formatting, lint, Rust, and Python verification gates (`tools/fast_verify.py` unifies CI and local checks):
 
 ```bash
-# 1. Rust formatting, rustdoc, and Clippy correctness
-cargo fmt --all -- --check
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude gribx-py --no-deps
-cargo clippy --workspace --all-targets --profile fast-test -- -A clippy::all -D clippy::correctness
+# 1. Static hygiene gate (Ruff --no-cache, Mypy --cache-dir=/dev/null, guardrails & CPD)
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene
 
-# 2. Rust unit tests (fast-test)
-RUSTFLAGS="-D warnings" cargo test --profile fast-test --workspace --exclude gribx-py
+# 2. Rust formatting, rustdoc, and Clippy quality gate (use --ramdisk on macOS)
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --rust-quality --ramdisk
 
-# 3. Python lint (Ruff) and zero-ecCodes tests
-ruff check src tests tools
-PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider -v tests/test_imports.py tests/test_pure_grib.py
+# 3. Rust unit tests (via RAM disk on macOS; standard cargo on Linux/Windows)
+RUSTFLAGS="-D warnings" ./tools/with_ramdisk.sh cargo test --profile fast-test --workspace --exclude gribx-py
 
-# 4. Full oracle parity suite (requires eccodes + cfgrib sample data)
-PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider -v tests/
+# 4. Python & full oracle parity suites (run on Linux/CI or a remote compute node; avoid raw local macOS pytest)
+# PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider -v tests/test_imports.py tests/test_pure_grib.py
+# PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider -v tests/
 
 # 5. Privacy path scan (must return zero matches)
 rg -n "/[U]sers/|/[V]olumes/" rust src tests .github README.md ARCHITECTURE.md CONTRIBUTING.md SECURITY.md docs

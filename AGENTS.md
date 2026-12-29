@@ -103,7 +103,7 @@ adj = gribx.adjust_io_wavefront(
 
 ## 3. Code Reuse, Deduplication & Zero-Bloat Guardrails
 
-All PRs must pass `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --base-ref main --cpd` with **`0 clones`** and zero guardrail violations:
+All PRs must pass `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene` (which runs Ruff on `src tests tools .github/scripts`, Mypy 3.10/3.12 on `src/gribx tools`, `actionlint`, and `tools/check_ci_guardrails.py --cpd --cpd-threshold 0.3`) with zero guardrail violations:
 
 - **Shared bit-packing & encode primitives (`rust/gribx-core/src/encode/common.rs`)**: Reuse `write_bits_acc`, `write_bits_u32_acc`, `align_bits_acc`, `scan_slice`, `scan_values`, `compute_scale_params`, and `quantize_nonneg*` instead of duplicating bit-accumulators or min/max/NaN scanners.
 - **Shared decode sinks & wavefronts (`rust/gribx-core/src/decode/`)**: Reuse `CcsdsSampleSink` / `ComplexI64Sink` sample sinks and the unified `run_decode_wavefronts` driver in `decode/mod.rs` across both slice-backed (`decode_batch_*_managed`) and `GribFile`-backed (`decode_batch_*_file`) paths.
@@ -144,28 +144,34 @@ For any hot-path PR or release candidate:
 
 ## 5. Build, Verification & Hygiene Commands
 
+`tools/fast_verify.py` is the single source of truth shared by `.pre-commit-config.yaml`, `.github/workflows/ci.yml` (`hygiene-check` and `rust-quality`), and local verification. Install the git hooks once per clone so commits are checked automatically before push:
+
+```bash
+pre-commit install
+pre-commit run --all-files
+```
+
 Run static checks locally with bytecode disabled and no on-disk caches; run heavy Rust/wheel/pytest suites in a clean temporary workspace or RAM disk (on macOS use `tools/with_ramdisk.sh`, then `--clean` / `--eject`):
 
 ```bash
-# 1. Rust formatting, rustdoc (-D warnings), and two-tier Clippy safety lints
-cargo fmt --all -- --check
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude gribx-py --no-deps
-cargo clippy --workspace --all-targets --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::suspicious -D clippy::disallowed_methods -D clippy::todo -D clippy::unimplemented
-cargo clippy --workspace --lib --bins --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::suspicious -D clippy::disallowed_methods -D clippy::panic -D clippy::panic_in_result_fn -D clippy::unwrap_used -D clippy::expect_used -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks -D clippy::todo -D clippy::unimplemented
+# 1. Diff-aware local verification (auto-selects Python/Rust checks from git diff; skip local pytest on macOS)
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --no-pytest --ramdisk
 
-# 2. Python lint & strict static typing
-ruff check --no-cache
-mypy --cache-dir=/dev/null src/gribx
+# 2. Full CI-parity hygiene gate (Ruff on src tests tools .github/scripts,
+#    Mypy 3.10 & 3.12 on src/gribx tools, actionlint, guardrails & CPD <= 0.3%)
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene
 
-# 3. Architectural, lazy-import, privacy, PR-diff & CPD clone guardrails (0 clones required)
-PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --base-ref main --cpd
+# 3. Full CI-parity Rust quality gate (workspace + fuzz cargo fmt,
+#    --all-features rustdoc -D warnings, Clippy Tier 1 & 2 across default,
+#    --all-features, --no-default-features, and fuzz/Cargo.toml)
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --rust-quality --ramdisk
 
-# 4. Rust workspace tests (incl. proptest) & Python pytest (zero bytecode, no cacheprovider)
-RUSTFLAGS="-D warnings" PROPTEST_CASES=128 cargo test --profile fast-test --workspace --exclude gribx-py --offline
-PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider
+# 4. Rust workspace tests (via RAM disk on macOS) & pytest (Linux/Windows or remote compute node)
+RUSTFLAGS="-D warnings" PROPTEST_CASES=128 ./tools/with_ramdisk.sh cargo test --profile fast-test --workspace --exclude gribx-py --offline
+# On Linux/Windows or remote compute node (avoid running pytest locally on macOS):
+# PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider
 
-# 5. macOS RAM-disk wrapper for zero-SSD-write local Rust checks
-tools/with_ramdisk.sh cargo clippy --workspace --all-targets --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::disallowed_methods
+# 5. Eject macOS RAM disk when finished
 tools/with_ramdisk.sh --eject
 ```
 
