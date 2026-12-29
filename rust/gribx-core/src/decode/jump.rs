@@ -37,6 +37,7 @@ use crate::error::DecodeError;
 use crate::grid::GridInfo;
 use crate::header::{GribFile, SubmessageMeta, SubmessageRef};
 use crate::j2k::J2kJumpIndex;
+use crate::remote_index::{coalesce_byte_ranges, ByteSpan};
 
 /// Requested contiguous logical grid-point range `[start .. start + len)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +54,45 @@ pub struct SubmessageByteRange {
     pub byte_len: usize,
     pub start_point: usize,
     pub point_count: usize,
+}
+
+/// Coalesce raw `(section_rel_offset, byte_len, start_point, point_count)` spans into
+/// [`SubmessageByteRange`] chunks, tracking the enclosing point range for each chunk.
+pub(crate) fn coalesce_submessage_byte_ranges(
+    raw_spans: &[(usize, usize, usize, usize)],
+    max_gap_bytes: u64,
+    max_chunk_bytes: u64,
+) -> Vec<SubmessageByteRange> {
+    if raw_spans.is_empty() {
+        return Vec::new();
+    }
+    let spans: Vec<ByteSpan> = raw_spans
+        .iter()
+        .enumerate()
+        .map(|(id, &(sec_off, byte_len, _, _))| ByteSpan {
+            id,
+            offset: sec_off as u64,
+            length: byte_len as u64,
+        })
+        .collect();
+    let coalesced = coalesce_byte_ranges(&spans, max_gap_bytes, max_chunk_bytes);
+    let mut out = Vec::with_capacity(coalesced.len());
+    for cr in coalesced {
+        let mut min_pt = usize::MAX;
+        let mut max_pt = 0usize;
+        for item in &cr.items {
+            let (_, _, s, c) = raw_spans[item.id];
+            min_pt = min_pt.min(s);
+            max_pt = max_pt.max(s + c);
+        }
+        out.push(SubmessageByteRange {
+            section7_rel_offset: cr.start as usize,
+            byte_len: cr.byte_len() as usize,
+            start_point: if min_pt == usize::MAX { 0 } else { min_pt },
+            point_count: max_pt.saturating_sub(min_pt),
+        });
+    }
+    out
 }
 
 /// Prefix-popcount index over 64-bit words of a GRIB1/GRIB2 bitmap for O(1) `rank(idx)`.
