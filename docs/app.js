@@ -24,6 +24,7 @@
 
   var I18N = {
     en: {
+      'skip.main': 'Skip to main content',
       'nav.gribx': 'GRIBX',
       'nav.highlights': 'HIGHLIGHTS',
       'nav.benchmarks': 'BENCHMARKS',
@@ -89,6 +90,7 @@
       'aria.langSwitch': 'Language switcher',
       'aria.mobileNav': 'Toggle navigation menu',
       'aria.promoVideo': 'gribx launch reel video',
+      'aria.benchTable': 'Benchmark comparison table',
       'aria.codeTabs': 'Code examples',
       'aria.sectionShortcuts': 'Section shortcuts',
       'aria.scrollRuler': 'Page scroll ruler',
@@ -119,6 +121,7 @@
       'foot.issues': 'ISSUES'
     },
     zh: {
+      'skip.main': '跳至主要内容',
       'nav.gribx': 'GRIBX',
       'nav.highlights': '核心特性',
       'nav.benchmarks': '性能基准',
@@ -184,6 +187,7 @@
       'aria.langSwitch': '语言切换',
       'aria.mobileNav': '切换导航菜单',
       'aria.promoVideo': 'gribx 发布宣传片视频',
+      'aria.benchTable': '性能基准对比表',
       'aria.codeTabs': '代码示例',
       'aria.sectionShortcuts': '章节快捷导航',
       'aria.scrollRuler': '页面滚动标尺',
@@ -336,6 +340,7 @@
   var state = {
     lang: getSavedLang(),
     theme: document.documentElement.getAttribute('data-theme') || 'light',
+    contrast: document.documentElement.getAttribute('data-contrast') === 'high' ? 'high' : 'standard',
     tab: 'read',
     activeSectionIdx: 0
   };
@@ -410,6 +415,23 @@
     var themeBtn = document.getElementById('theme-toggle');
     if (themeBtn) {
       themeBtn.setAttribute('aria-pressed', state.theme === 'dark' ? 'true' : 'false');
+    }
+  }
+
+  function applyContrast(contrast, persist) {
+    var isHigh = contrast === 'high';
+    state.contrast = isHigh ? 'high' : 'standard';
+    if (persist) {
+      document.documentElement.setAttribute('data-contrast', state.contrast);
+      try {
+        localStorage.setItem('gribx-contrast', state.contrast);
+      } catch (e) {}
+    } else if (isHigh) {
+      document.documentElement.setAttribute('data-contrast', 'high');
+    }
+    var btn = document.getElementById('contrast-toggle');
+    if (btn) {
+      btn.setAttribute('aria-pressed', isHigh ? 'true' : 'false');
     }
   }
 
@@ -1181,10 +1203,18 @@
     collectSections();
     ensureRulerFrost();
     applyTheme(state.theme);
+    applyContrast(state.contrast, false);
     buildOdometer();
     buildRulerTape();
     buildRulerLabels();
     applyLanguage(state.lang);
+
+    var contrastBtn = document.getElementById('contrast-toggle');
+    if (contrastBtn) {
+      contrastBtn.addEventListener('click', function () {
+        applyContrast(state.contrast === 'high' ? 'standard' : 'high', true);
+      });
+    }
 
     var themeBtn = document.getElementById('theme-toggle');
     if (themeBtn) {
@@ -1210,7 +1240,7 @@
         }
       });
       document.addEventListener('click', function (e) {
-        if (primaryNav.classList.contains('is-open') && !primaryNav.contains(e.target) && e.target !== mobileNavBtn) {
+        if (primaryNav.classList.contains('is-open') && !primaryNav.contains(e.target) && !mobileNavBtn.contains(e.target)) {
           setMobileNav(false);
         }
       });
@@ -1220,6 +1250,19 @@
           mobileNavBtn.focus();
         }
       });
+      if (window.matchMedia) {
+        var desktopNavMq = window.matchMedia('(min-width: 681px)');
+        var closeOnDesktop = function (e) {
+          if (e.matches && primaryNav.classList.contains('is-open')) {
+            setMobileNav(false);
+          }
+        };
+        if (desktopNavMq.addEventListener) {
+          desktopNavMq.addEventListener('change', closeOnDesktop);
+        } else if (desktopNavMq.addListener) {
+          desktopNavMq.addListener(closeOnDesktop);
+        }
+      }
     }
 
     var enBtn = document.getElementById('lang-en');
