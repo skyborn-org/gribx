@@ -3069,6 +3069,10 @@ def build_dataset_components(
                 fbk.update(filter_by_keys)
                 fbks.append(fbk)
                 error_message += f"\n    filter_by_keys={fbk!r}"
+            error_message += (
+                "\nOr load all hypercubes at once with `gribx.open_datasets(...)` "
+                "or `gribx.open_datatree(...)`."
+            )
             raise DatasetBuildError(error_message, key, fbks)
 
         short_name = data_var.attributes.get("GRIB_shortName", f"paramId_{param_id}")

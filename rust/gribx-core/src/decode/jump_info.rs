@@ -8,12 +8,13 @@ use crate::decode::jump::decode_ccsds_aec_into;
 
 use crate::bitstream::{read_bits_unchecked, u16_be, u24_be, u32_be, u64_be, OutputSlice};
 use crate::decode::jump::{
-    apply_segment_reversals, decode_complex_raw_sample, decode_complex_raw_sample_i128,
-    decode_segs_with_bitmap, decode_submessage_sliced_payload_with_bitmap,
-    decode_via_full_fallback, expand_logical_ranges, fill_prefix, inspect_fixed_width_packing,
-    plan_fixed_width_byte_ranges_from_kind, scale_i128_sample, scale_i64_sample, submessage_bitmap,
-    validate_ranges, write_scaled_ccsds_slice, BitmapJumpIndex, CcsdsRsiIndex, ComplexGroupIndex,
-    ComplexSpdStepper, RangeSpec, SubmessageByteRange,
+    apply_segment_reversals, coalesce_submessage_byte_ranges, decode_complex_raw_sample,
+    decode_complex_raw_sample_i128, decode_segs_with_bitmap,
+    decode_submessage_sliced_payload_with_bitmap, decode_via_full_fallback, expand_logical_ranges,
+    fill_prefix, inspect_fixed_width_packing, plan_fixed_width_byte_ranges_from_kind,
+    scale_i128_sample, scale_i64_sample, submessage_bitmap, validate_ranges,
+    write_scaled_ccsds_slice, BitmapJumpIndex, CcsdsRsiIndex, ComplexGroupIndex, ComplexSpdStepper,
+    RangeSpec, SubmessageByteRange,
 };
 use crate::decode::scanning::{grib1_bitmap, grib2_bitmap, BitmapRef};
 use crate::decode::second_order::{
@@ -28,9 +29,7 @@ use crate::range_source::{
     ByteRangeSource, CountingRangeSource, JumpStats, DEFAULT_SOURCE_MAX_CHUNK_BYTES,
     DEFAULT_SOURCE_MAX_GAP_BYTES,
 };
-use crate::remote_index::{
-    coalesce_byte_ranges, parse_json_value, push_json_string, ByteSpan, JsonVal,
-};
+use crate::remote_index::{parse_json_value, push_json_string, JsonVal};
 
 /// Codec-specific serializable jump table payload inside [`JumpInfo`].
 #[derive(Debug, Clone, PartialEq)]
@@ -965,37 +964,11 @@ impl JumpInfo {
             }
         }
 
-        if raw_spans.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let spans: Vec<ByteSpan> = raw_spans
-            .iter()
-            .enumerate()
-            .map(|(id, &(sec7_off, byte_len, _, _))| ByteSpan {
-                id,
-                offset: sec7_off as u64,
-                length: byte_len as u64,
-            })
-            .collect();
-        let coalesced = coalesce_byte_ranges(&spans, max_gap_bytes, max_chunk_bytes);
-        let mut out = Vec::with_capacity(coalesced.len());
-        for cr in coalesced {
-            let mut min_pt = usize::MAX;
-            let mut max_pt = 0usize;
-            for item in &cr.items {
-                let (_, _, s, c) = raw_spans[item.id];
-                min_pt = min_pt.min(s);
-                max_pt = max_pt.max(s + c);
-            }
-            out.push(SubmessageByteRange {
-                section7_rel_offset: cr.start as usize,
-                byte_len: cr.byte_len() as usize,
-                start_point: if min_pt == usize::MAX { 0 } else { min_pt },
-                point_count: max_pt.saturating_sub(min_pt),
-            });
-        }
-        Ok(out)
+        Ok(coalesce_submessage_byte_ranges(
+            &raw_spans,
+            max_gap_bytes,
+            max_chunk_bytes,
+        ))
     }
 
     /// Decode logical `ranges` using ONLY fetched [`SubmessageByteRange`] Section 7 slices,

@@ -8378,6 +8378,17 @@ pub fn compare_grib_files(
     config: &CompareConfig,
     reg: &Registry,
 ) -> Result<CompareReport, FilterError> {
+    compare_grib_files_with_progress(left, right, config, reg, None)
+}
+
+/// Parallel, bounded-memory metadata and data-value comparator with optional per-message progress reporting.
+pub fn compare_grib_files_with_progress(
+    left: &Path,
+    right: &Path,
+    config: &CompareConfig,
+    reg: &Registry,
+    progress: Option<ProgressTarget<'_>>,
+) -> Result<CompareReport, FilterError> {
     let n_workers = effective_workers(config.workers);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(n_workers)
@@ -8420,6 +8431,10 @@ pub fn compare_grib_files(
     let left_count = l_msgs.len();
     let right_count = r_msgs.len();
     let compared_count = left_count.min(right_count);
+
+    let mut progress_drv = ProgressDriver::new(progress, "none", Some(compared_count));
+    let mut done_msgs = 0usize;
+    let mut done_bytes = 0u64;
 
     let l_file = FilterSrc::open(left)?;
     let r_file = FilterSrc::open(right)?;
@@ -8474,7 +8489,8 @@ pub fn compare_grib_files(
                 .collect::<Result<Vec<_>, FilterError>>()
         })?;
 
-        for item in results {
+        for (offset, item) in results.into_iter().enumerate() {
+            let idx = start + offset;
             global_max_abs = global_max_abs.max(item.max_abs);
             global_max_rel = global_max_rel.max(item.max_rel);
             total_sum_sq_err += item.sum_sq_err;
@@ -8490,9 +8506,18 @@ pub fn compare_grib_files(
             } else {
                 matched_count += 1;
             }
+            done_msgs += 1;
+            done_bytes = done_bytes
+                .saturating_add(l_msgs[idx].msg_len)
+                .saturating_add(r_msgs[idx].msg_len);
+            if progress_drv.is_active() {
+                progress_drv.update(done_msgs, done_bytes, done_bytes)?;
+            }
         }
         start = end;
     }
+
+    progress_drv.finish(done_msgs, done_bytes, done_bytes)?;
 
     let global_rmse = if total_finite > 0 {
         (total_sum_sq_err / total_finite as f64).sqrt()
@@ -12008,5 +12033,73 @@ mod tests {
                 assert!(!rep_never.exists());
             }
         }
+    }
+
+    #[test]
+    fn compare_files_with_progress_emits_per_message_and_final_events() {
+        let dir = TempDir::new("cmp_progress");
+        let reg = gribx_registry::Registry::global();
+        let grid = GridSpec::RegularLl {
+            ni: 2,
+            nj: 2,
+            lat_first: 1.0,
+            lat_last: 0.0,
+            lon_first: 0.0,
+            lon_last: 1.0,
+            di: Some(1.0),
+            dj: Some(1.0),
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        let meta = Grib2EncodeSpec {
+            grid,
+            discipline: 0,
+            parameter_category: 0,
+            parameter_number: 0,
+            type_of_first_fixed_surface: 100,
+            scale_factor_of_first_fixed_surface: Some(0),
+            scaled_value_of_first_fixed_surface: Some(50_000),
+            ..Default::default()
+        };
+        let vals = [270.0_f64, 271.0, 272.0, 273.0];
+        let msg = encode_grib2_message(
+            vals.as_slice(),
+            &meta,
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
+        )
+        .unwrap();
+        let mut two = msg.clone();
+        two.extend_from_slice(&msg);
+        let p1 = dir.path.join("a.grib2");
+        let p2 = dir.path.join("b.grib2");
+        fs::write(&p1, &two).unwrap();
+        fs::write(&p2, &two).unwrap();
+
+        let mut events = Vec::new();
+        let mut cb = |ev: crate::progress::WriteProgress| {
+            events.push(ev);
+            Ok(())
+        };
+        let rep = compare_grib_files_with_progress(
+            &p1,
+            &p2,
+            &CompareConfig::default(),
+            reg,
+            Some(ProgressTarget::Callback(&mut cb)),
+        )
+        .unwrap();
+        assert!(rep.is_equal);
+        assert_eq!(rep.compared_count, 2);
+        assert!(events.len() >= 2);
+        let last = events.last().unwrap();
+        assert!(last.done);
+        assert_eq!(last.messages_done, 2);
+        assert_eq!(last.messages_total, Some(2));
     }
 }

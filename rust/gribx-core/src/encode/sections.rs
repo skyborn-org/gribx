@@ -1032,34 +1032,6 @@ fn lat_micro_i64(deg: f64) -> Result<i64, EncodeError> {
     Ok((deg * 1_000_000.0).round() as i64)
 }
 
-#[inline]
-fn lon_micro_u32(deg: f64) -> Result<u32, EncodeError> {
-    if !deg.is_finite() {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("non-finite longitude {deg}"),
-        });
-    }
-    let norm = deg.rem_euclid(360.0);
-    let raw = (norm * 1_000_000.0).round() as u32;
-    Ok(if raw >= 360_000_000 { 0 } else { raw })
-}
-
-#[inline]
-fn metres_to_mm_u32(m: f64) -> Result<u32, EncodeError> {
-    if !m.is_finite() || m < 0.0 {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("grid spacing in metres {m} must be finite and non-negative"),
-        });
-    }
-    let mm = (m * 1000.0).round();
-    if mm > u32::MAX as f64 {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("grid spacing {m} m overflows u32 millimetres"),
-        });
-    }
-    Ok(mm as u32)
-}
-
 fn write_earth_shape(sec3: &mut [u8], spec: &Grib2EncodeSpec) -> Result<(), EncodeError> {
     let earth = EarthShape::from_parts(
         spec.shape_of_the_earth,
@@ -1178,10 +1150,12 @@ fn write_latlon_common(
     sec3[38..42].copy_from_slice(&0u32.to_be_bytes());
     sec3[42..46].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
     sec3[46..50].copy_from_slice(&encode_signed4(lat_micro_i64(lat1)?)?);
-    sec3[50..54].copy_from_slice(&lon_micro_u32(lon1)?.to_be_bytes());
+    sec3[50..54]
+        .copy_from_slice(&crate::projections::lon_micro_u32(lon1, "longitude")?.to_be_bytes());
     sec3[54] = res_flags;
     sec3[55..59].copy_from_slice(&encode_signed4(lat_micro_i64(lat2)?)?);
-    sec3[59..63].copy_from_slice(&lon_micro_u32(lon2)?.to_be_bytes());
+    sec3[59..63]
+        .copy_from_slice(&crate::projections::lon_micro_u32(lon2, "longitude")?.to_be_bytes());
     sec3[63..67].copy_from_slice(&di_raw.to_be_bytes());
     sec3[67..71].copy_from_slice(&dj_or_n_raw.to_be_bytes());
     sec3[71] = scan_flags;
@@ -1420,7 +1394,9 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
                 *uv_relative_to_grid,
             )?;
             s3[72..76].copy_from_slice(&encode_signed4(lat_micro_i64(*lat_south_pole)?)?);
-            s3[76..80].copy_from_slice(&lon_micro_u32(*lon_south_pole)?.to_be_bytes());
+            s3[76..80].copy_from_slice(
+                &crate::projections::lon_micro_u32(*lon_south_pole, "longitude")?.to_be_bytes(),
+            );
             s3[80..84].copy_from_slice(&(*angle_of_rotation as f32).to_be_bytes());
             Ok(s3)
         }
@@ -1592,20 +1568,31 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
             s3[30..34].copy_from_slice(&ni.to_be_bytes());
             s3[34..38].copy_from_slice(&nj.to_be_bytes());
             s3[38..42].copy_from_slice(&encode_signed4(lat_micro_i64(*lat_first)?)?);
-            s3[42..46].copy_from_slice(&lon_micro_u32(*lon_first)?.to_be_bytes());
+            s3[42..46].copy_from_slice(
+                &crate::projections::lon_micro_u32(*lon_first, "longitude")?.to_be_bytes(),
+            );
             s3[46] = 0x30 | (u8::from(*uv_relative_to_grid) << 3);
             s3[47..51].copy_from_slice(&encode_signed4(lat_micro_i64(*lad)?)?);
             s3[51..55].copy_from_slice(&encode_signed4(lat_micro_i64(*lat_last)?)?);
-            s3[55..59].copy_from_slice(&lon_micro_u32(*lon_last)?.to_be_bytes());
+            s3[55..59].copy_from_slice(
+                &crate::projections::lon_micro_u32(*lon_last, "longitude")?.to_be_bytes(),
+            );
             s3[59] = pack_scan_flags(
                 *i_scans_negatively,
                 *j_scans_positively,
                 *j_points_are_consecutive,
                 *alternative_row_scanning,
             );
-            s3[60..64].copy_from_slice(&lon_micro_u32(*orientation_of_grid)?.to_be_bytes());
-            s3[64..68].copy_from_slice(&metres_to_mm_u32(*dx_metres)?.to_be_bytes());
-            s3[68..72].copy_from_slice(&metres_to_mm_u32(*dy_metres)?.to_be_bytes());
+            s3[60..64].copy_from_slice(
+                &crate::projections::lon_micro_u32(*orientation_of_grid, "longitude")?
+                    .to_be_bytes(),
+            );
+            s3[64..68].copy_from_slice(
+                &crate::projections::metres_to_mm_u32(*dx_metres, "grid spacing")?.to_be_bytes(),
+            );
+            s3[68..72].copy_from_slice(
+                &crate::projections::metres_to_mm_u32(*dy_metres, "grid spacing")?.to_be_bytes(),
+            );
             Ok(s3)
         }
         GridSpec::PolarStereographic {
@@ -1633,12 +1620,20 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
             s3[30..34].copy_from_slice(&nx.to_be_bytes());
             s3[34..38].copy_from_slice(&ny.to_be_bytes());
             s3[38..42].copy_from_slice(&encode_signed4(lat_micro_i64(*lat_first)?)?);
-            s3[42..46].copy_from_slice(&lon_micro_u32(*lon_first)?.to_be_bytes());
+            s3[42..46].copy_from_slice(
+                &crate::projections::lon_micro_u32(*lon_first, "longitude")?.to_be_bytes(),
+            );
             s3[46] = 0x30 | (u8::from(*uv_relative_to_grid) << 3);
             s3[47..51].copy_from_slice(&encode_signed4(lat_micro_i64(*lad)?)?);
-            s3[51..55].copy_from_slice(&lon_micro_u32(*lov)?.to_be_bytes());
-            s3[55..59].copy_from_slice(&metres_to_mm_u32(*dx_metres)?.to_be_bytes());
-            s3[59..63].copy_from_slice(&metres_to_mm_u32(*dy_metres)?.to_be_bytes());
+            s3[51..55].copy_from_slice(
+                &crate::projections::lon_micro_u32(*lov, "longitude")?.to_be_bytes(),
+            );
+            s3[55..59].copy_from_slice(
+                &crate::projections::metres_to_mm_u32(*dx_metres, "grid spacing")?.to_be_bytes(),
+            );
+            s3[59..63].copy_from_slice(
+                &crate::projections::metres_to_mm_u32(*dy_metres, "grid spacing")?.to_be_bytes(),
+            );
             s3[63] = if *south_pole_on_plane { 0x80 } else { 0 };
             s3[64] = pack_scan_flags(
                 *i_scans_negatively,
@@ -1677,12 +1672,20 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
             s3[30..34].copy_from_slice(&nx.to_be_bytes());
             s3[34..38].copy_from_slice(&ny.to_be_bytes());
             s3[38..42].copy_from_slice(&encode_signed4(lat_micro_i64(*lat_first)?)?);
-            s3[42..46].copy_from_slice(&lon_micro_u32(*lon_first)?.to_be_bytes());
+            s3[42..46].copy_from_slice(
+                &crate::projections::lon_micro_u32(*lon_first, "longitude")?.to_be_bytes(),
+            );
             s3[46] = 0x30 | (u8::from(*uv_relative_to_grid) << 3);
             s3[47..51].copy_from_slice(&encode_signed4(lat_micro_i64(*lad)?)?);
-            s3[51..55].copy_from_slice(&lon_micro_u32(*lov)?.to_be_bytes());
-            s3[55..59].copy_from_slice(&metres_to_mm_u32(*dx_metres)?.to_be_bytes());
-            s3[59..63].copy_from_slice(&metres_to_mm_u32(*dy_metres)?.to_be_bytes());
+            s3[51..55].copy_from_slice(
+                &crate::projections::lon_micro_u32(*lov, "longitude")?.to_be_bytes(),
+            );
+            s3[55..59].copy_from_slice(
+                &crate::projections::metres_to_mm_u32(*dx_metres, "grid spacing")?.to_be_bytes(),
+            );
+            s3[59..63].copy_from_slice(
+                &crate::projections::metres_to_mm_u32(*dy_metres, "grid spacing")?.to_be_bytes(),
+            );
             s3[63] = if *south_pole_on_plane { 0x80 } else { 0 };
             s3[64] = pack_scan_flags(
                 *i_scans_negatively,
@@ -1693,7 +1696,9 @@ pub fn build_section3(spec: &Grib2EncodeSpec) -> Result<Vec<u8>, EncodeError> {
             s3[65..69].copy_from_slice(&encode_signed4(lat_micro_i64(*latin1)?)?);
             s3[69..73].copy_from_slice(&encode_signed4(lat_micro_i64(*latin2)?)?);
             s3[73..77].copy_from_slice(&encode_signed4(lat_micro_i64(*lat_south_pole)?)?);
-            s3[77..81].copy_from_slice(&lon_micro_u32(*lon_south_pole)?.to_be_bytes());
+            s3[77..81].copy_from_slice(
+                &crate::projections::lon_micro_u32(*lon_south_pole, "longitude")?.to_be_bytes(),
+            );
             Ok(s3)
         }
         GridSpec::SphericalHarmonics { j, k, m } => {

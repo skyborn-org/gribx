@@ -204,12 +204,28 @@ def test_pure_error_guards_and_corrupted_recovery(tmp_path):
         idx_j2k.decode_one(0)
     assert exc_info.value.bits_per_value == 33
     assert exc_info.value.max_supported == 32
+    assert exc_info.value.msg_offset == 0
+    assert exc_info.value.msg_len == len(msg_j2k_33)
+    assert exc_info.value.sub_index == 0
+    prec_msg = str(exc_info.value)
+    assert 'fallback="eccodes"' in prec_msg
+    assert "pip install gribx[eccodes]" in prec_msg
+    assert "bitsPerValue=33" in prec_msg
 
     # Unsupported DRT 65534 must raise UnsupportedPackingError
     msg_unsupported = _build_grib2_message(65534, b"\x00" * 4, b"\x00" * 8)
     idx_unsupported = gribx.GribIndex.from_bytes(msg_unsupported)
-    with pytest.raises(gribx.UnsupportedPackingError):
+    with pytest.raises(gribx.UnsupportedPackingError) as pack_exc_info:
         idx_unsupported.decode_one(0)
+    assert pack_exc_info.value.edition == 2
+    assert pack_exc_info.value.template == 65534
+    assert pack_exc_info.value.msg_offset == 0
+    assert pack_exc_info.value.msg_len == len(msg_unsupported)
+    assert pack_exc_info.value.sub_index == 0
+    pack_msg = str(pack_exc_info.value)
+    assert 'fallback="eccodes"' in pack_msg
+    assert "pip install gribx[eccodes]" in pack_msg
+    assert "65534" in pack_msg
 
 
 def test_meta_one_sub_index_and_build_field_index(tmp_path):

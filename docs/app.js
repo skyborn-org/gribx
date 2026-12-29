@@ -30,6 +30,7 @@
       'nav.code': 'CODE',
       'nav.formats': 'FORMATS',
       'nav.getit': 'GET IT',
+      'nav.docs': 'DOCS',
       'nav.atlas': 'ATLAS',
       'eye.gribx': '01 / GRIBX',
       'eye.gribxMeta': 'PURE RUST · GRIB1 & GRIB2 · V0.8.1',
@@ -37,7 +38,7 @@
       'hero.sub': 'Read GRIB1, GRIB2, and .zip/.tar/.gz/.zst archives directly into NumPy, xarray (+ open_datatree &amp; CF-1.8 CRS), Arrow, DLPack v1.0, and Zarr v3 / Icechunk, stream datasets back with GribWriter, wave spectra, and quantize_bits, and route I/O safely with dynamic StorageMedium &amp; OS/cgroup/HPC planning—with zero C library installs and zero .idx files.',
       'hero.ctaInstall': 'PIP INSTALL GRIBX',
       'hero.ctaAtlas': 'ARCHITECTURE ATLAS ↗',
-      'hero.ctaDocs': 'DOCUMENTATION ↗',
+      'hero.ctaDocs': 'DOCUMENTATION →',
       'hero.ctaGithub': 'VIEW ON GITHUB ↗',
       'hero.meta': 'APACHE-2.0 · MACOS · LINUX · WINDOWS',
       'hero.reelLabel': 'LAUNCH REEL · 1080P60',
@@ -99,7 +100,7 @@
       'get.resHead': 'RESOURCES',
       'get.resDesc': 'Explore API references, guides, and release wheels on Read the Docs and GitHub.',
       'get.atlasBtn': 'ARCHITECTURE ATLAS ↗',
-      'get.docsBtn': 'READ THE DOCS ↗',
+      'get.docsBtn': 'DOCUMENTATION →',
       'get.repoBtn': 'GITHUB REPO ↗',
       'foot.copy': 'GRIBX · APACHE-2.0 · SKYBORN-ORG',
       'foot.atlas': 'ATLAS',
@@ -113,6 +114,7 @@
       'nav.code': '代码示例',
       'nav.formats': '格式支持',
       'nav.getit': '快速安装',
+      'nav.docs': '文档',
       'nav.atlas': '架构图谱',
       'eye.gribx': '01 / GRIBX',
       'eye.gribxMeta': '纯 RUST 内核 · GRIB1 & GRIB2 · V0.8.1',
@@ -644,16 +646,39 @@
         btn.className = 'ruler-anchor';
         btn.setAttribute('data-section-target', sec.id);
         btn.textContent = state.lang === 'zh' ? sec.zh : sec.en;
+        var suppressClick = false;
+        var suppressClickTimer = 0;
+
+        btn.addEventListener('click', function () {
+          if (suppressClick) {
+            suppressClick = false;
+            if (suppressClickTimer) {
+              window.clearTimeout(suppressClickTimer);
+              suppressClickTimer = 0;
+            }
+            return;
+          }
+          var target = document.getElementById(sec.id);
+          if (target) {
+            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        });
+
         btn.addEventListener('pointerdown', function (e) {
           if (e.button !== 0) {
             return;
           }
-          e.preventDefault();
+          suppressClick = false;
+          if (suppressClickTimer) {
+            window.clearTimeout(suppressClickTimer);
+            suppressClickTimer = 0;
+          }
           var startY = e.clientY;
           var promoted = false;
           var rulerEl = document.getElementById('scroll-ruler');
           var holdTimer = window.setTimeout(function () {
             promoted = true;
+            suppressClick = true;
             enterScrubMode(e.pointerId, rulerEl || btn);
             scrollFromPointer(startY);
           }, 180);
@@ -661,6 +686,7 @@
           function onMove(ev) {
             if (!promoted && Math.abs(ev.clientY - startY) >= 5) {
               promoted = true;
+              suppressClick = true;
               window.clearTimeout(holdTimer);
               enterScrubMode(ev.pointerId, rulerEl || btn);
             }
@@ -675,12 +701,11 @@
             window.removeEventListener('pointerup', onUp);
             window.removeEventListener('pointercancel', onUp);
             if (promoted) {
-              exitScrubMode();
-            } else {
-              var target = document.getElementById(sec.id);
-              if (target) {
-                target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-              }
+              exitScrubMode(rulerEl || btn);
+              suppressClickTimer = window.setTimeout(function () {
+                suppressClick = false;
+                suppressClickTimer = 0;
+              }, 0);
             }
           }
 
@@ -764,8 +789,14 @@
 
     for (var b = 0; b < rulerState.anchorBtns.length; b++) {
       var btn = rulerState.anchorBtns[b];
-      btn.classList.toggle('is-active', b === activeIdx);
+      var isActive = b === activeIdx;
+      btn.classList.toggle('is-active', isActive);
       btn.classList.toggle('is-split-bottom', b === activeIdx + 1);
+      if (isActive) {
+        btn.setAttribute('aria-current', 'location');
+      } else {
+        btn.removeAttribute('aria-current');
+      }
     }
   }
 
@@ -1096,6 +1127,35 @@
     if (themeBtn) {
       themeBtn.addEventListener('click', function () {
         applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+      });
+    }
+
+    var mobileNavBtn = document.getElementById('mobile-nav-toggle');
+    var primaryNav = document.getElementById('primary-nav');
+    if (mobileNavBtn && primaryNav) {
+      var setMobileNav = function (open) {
+        primaryNav.classList.toggle('is-open', open);
+        mobileNavBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      };
+      mobileNavBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        setMobileNav(!primaryNav.classList.contains('is-open'));
+      });
+      primaryNav.addEventListener('click', function (e) {
+        if (e.target && e.target.closest && e.target.closest('a')) {
+          setMobileNav(false);
+        }
+      });
+      document.addEventListener('click', function (e) {
+        if (primaryNav.classList.contains('is-open') && !primaryNav.contains(e.target) && e.target !== mobileNavBtn) {
+          setMobileNav(false);
+        }
+      });
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && primaryNav.classList.contains('is-open')) {
+          setMobileNav(false);
+          mobileNavBtn.focus();
+        }
       });
     }
 

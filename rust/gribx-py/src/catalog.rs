@@ -12,14 +12,15 @@ use pyo3::types::{PyList, PyString, PyTuple};
 use pyo3::IntoPyObjectExt;
 
 use gribx_core::catalog::{
-    open_catalog_sources_parallel, scan_catalog_files_parallel, CatalogFileScan,
+    open_catalog_sources_parallel, scan_catalog_files_parallel_with_progress, CatalogFileScan,
     CatalogScanOptions, FileSliceRequest,
 };
 use gribx_core::{jump_decode_from_source, DecodeOptions, GribFile, JumpInfo, OutputSlice};
 use gribx_registry::Registry;
 
 use super::{
-    decode_err_to_py, extract_ranges, load_registry_with_opt_overlay, GribIndex, PyJumpStats,
+    decode_err_to_py, extract_ranges, load_registry_with_opt_overlay, parse_progress_arg,
+    path_target_name, run_detached_with_progress, GribIndex, PyJumpStats,
 };
 use crate::ffi::{alloc_empty_array1, detach_scoped, fill_array1_serial, parse_compact_dtype};
 
@@ -145,7 +146,7 @@ fn scan_to_py_batch<'py>(
 /// Scan multiple GRIB files in parallel via Rayon and return compact row tuples
 /// directly consumable by ``sqlite3.executemany`` (zero per-message dicts).
 #[pyfunction]
-#[pyo3(signature = (paths, include_jump_info=false, prefer_local=false, skip_corrupted=false, definitions_path=None))]
+#[pyo3(signature = (paths, include_jump_info=false, prefer_local=false, skip_corrupted=false, definitions_path=None, progress=None))]
 fn scan_catalog_files<'py>(
     py: Python<'py>,
     paths: Vec<PathBuf>,
@@ -153,10 +154,17 @@ fn scan_catalog_files<'py>(
     prefer_local: bool,
     skip_corrupted: bool,
     definitions_path: Option<Vec<String>>,
+    progress: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyList>> {
-    if paths.is_empty() {
+    let progress_arg = parse_progress_arg(progress)?;
+    if paths.is_empty() && matches!(progress_arg, super::PyProgressArg::None) {
         return Ok(PyList::empty(py));
     }
+    let target_name = if paths.len() == 1 {
+        paths.first().and_then(|p| path_target_name(p))
+    } else {
+        None
+    };
     let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
     let opts = CatalogScanOptions {
         include_jump_info,
@@ -164,10 +172,11 @@ fn scan_catalog_files<'py>(
         skip_corrupted,
     };
 
-    let scans = detach_scoped(py, move || {
-        let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
-        scan_catalog_files_parallel(&paths, reg, opts)
-    });
+    let scans =
+        run_detached_with_progress(py, &progress_arg, "INDEX", target_name, move |target| {
+            let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
+            scan_catalog_files_parallel_with_progress(&paths, reg, opts, target)
+        })?;
 
     let out = PyList::empty(py);
     let mut interner = StrInterner::new(py);
