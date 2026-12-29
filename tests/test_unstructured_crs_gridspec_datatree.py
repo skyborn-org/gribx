@@ -250,7 +250,9 @@ def test_unstructured_paired_clat_clon_and_triangular_coords(tmp_path: Path) -> 
     )
     custom_lat = np.linspace(-40.0, 40.0, n_tri, dtype=np.float64)
     custom_lon = np.linspace(0.0, 350.0, n_tri, dtype=np.float64)
-    tri_pts = gribx.nearest_points(tri_raw, custom_lat[7], custom_lon[7], k=1, clat=custom_lat, clon=custom_lon)
+    tri_pts = gribx.nearest_points(
+        tri_raw, custom_lat[7], custom_lon[7], k=1, clat=custom_lat, clon=custom_lon
+    )
     assert tri_pts[0]["index"] == 7
     assert tri_pts[0]["value"] == pytest.approx(tri_vals[7], abs=1e-2)
 
@@ -348,17 +350,35 @@ def test_extended_cf_crs_azimuthal_varres_and_bifourier() -> None:
         (
             "mercator_bf",
             "mercator",
-            {"LaDInDegrees": 25.0, "latitudeOfFirstGridPointInDegrees": 20.0, "longitudeOfFirstGridPointInDegrees": 10.0, "latitudeOfLastGridPointInDegrees": 30.0, "longitudeOfLastGridPointInDegrees": 20.0},
+            {
+                "LaDInDegrees": 25.0,
+                "latitudeOfFirstGridPointInDegrees": 20.0,
+                "longitudeOfFirstGridPointInDegrees": 10.0,
+                "latitudeOfLastGridPointInDegrees": 30.0,
+                "longitudeOfLastGridPointInDegrees": 20.0,
+            },
         ),
         (
             "polar_stereographic_bf",
             "polar_stereographic",
-            {"LaDInDegrees": 60.0, "LoVInDegrees": 15.0, "latitudeOfFirstGridPointInDegrees": 50.0, "longitudeOfFirstGridPointInDegrees": 5.0},
+            {
+                "LaDInDegrees": 60.0,
+                "LoVInDegrees": 15.0,
+                "latitudeOfFirstGridPointInDegrees": 50.0,
+                "longitudeOfFirstGridPointInDegrees": 5.0,
+            },
         ),
         (
             "lambert_bf",
             "lambert_conformal_conic",
-            {"LaDInDegrees": 45.0, "LoVInDegrees": 10.0, "Latin1InDegrees": 40.0, "Latin2InDegrees": 50.0, "latitudeOfFirstGridPointInDegrees": 40.0, "longitudeOfFirstGridPointInDegrees": 0.0},
+            {
+                "LaDInDegrees": 45.0,
+                "LoVInDegrees": 10.0,
+                "Latin1InDegrees": 40.0,
+                "Latin2InDegrees": 50.0,
+                "latitudeOfFirstGridPointInDegrees": 40.0,
+                "longitudeOfFirstGridPointInDegrees": 0.0,
+            },
         ),
     ]
     bf_vals = np.zeros(68, dtype=np.float64)
@@ -473,9 +493,7 @@ def test_template_free_projections_dataset_to_grib_roundtrip(tmp_path: Path) -> 
             gid = eccodes.codes_new_from_message(out_path.read_bytes())
             try:
                 assert eccodes.codes_get(gid, "gridType") == label
-                np.testing.assert_allclose(
-                    eccodes.codes_get_values(gid).reshape(3, 4), vals, atol=1e-2
-                )
+                np.testing.assert_allclose(eccodes.codes_get_values(gid).reshape(3, 4), vals, atol=1e-2)
             finally:
                 eccodes.codes_release(gid)
 
@@ -586,9 +604,7 @@ def test_datatree_to_grib_multigrid_and_from_netcdf_cli(tmp_path: Path) -> None:
         np.testing.assert_allclose(
             dt_out["isobaricInhPa_polar_stereographic"].ds["t"].to_numpy(), ll_vals, atol=1e-2
         )
-        np.testing.assert_allclose(
-            dt_out["isobaricInhPa_lambert"].ds["u"].to_numpy(), lcc_vals, atol=1e-2
-        )
+        np.testing.assert_allclose(dt_out["isobaricInhPa_lambert"].ds["u"].to_numpy(), lcc_vals, atol=1e-2)
 
     # Empty DataTree must raise ValueError cleanly
     with pytest.raises(ValueError, match="empty DataTree"):
@@ -1258,11 +1274,7 @@ def test_unstructured_staggered_ref_wmo_and_dwd_local_pairing(tmp_path: Path) ->
     local_dir = overlay_dir / "grib2" / "localConcepts" / "edzw"
     local_dir.mkdir(parents=True)
     (local_dir / "shortName.def").write_text(
-        "'OVL_VERT' = {\n"
-        "  discipline = 0 ;\n"
-        "  parameterCategory = 2 ;\n"
-        "  parameterNumber = 2 ;\n"
-        "}\n",
+        "'OVL_VERT' = {\n  discipline = 0 ;\n  parameterCategory = 2 ;\n  parameterNumber = 2 ;\n}\n",
         encoding="utf-8",
     )
     filtered_local = gribx.GribIndex.open(
@@ -1378,13 +1390,10 @@ def test_unstructured_empty_coords_index_raises_value_error(tmp_path: Path) -> N
     # Mismatched numberOfGridInReference in coords= must raise ValueError instead of cross-binding
     uuid_shared = "12345678-9abc-def0-1234-56789abcdef0"
     msg_ref2 = _synthetic_icon_message(vals, short_name="u", uuid=uuid_shared, numberOfGridInReference=2)
-    coords_ref1 = (
-        _encode_wmo_unstructured_coord(
-            np.array([1.0, 2.0, 3.0, 4.0]), parameter_number=1, uuid=uuid_shared, grid_ref=1
-        )
-        + _encode_wmo_unstructured_coord(
-            np.array([11.0, 12.0, 13.0, 14.0]), parameter_number=2, uuid=uuid_shared, grid_ref=1
-        )
+    coords_ref1 = _encode_wmo_unstructured_coord(
+        np.array([1.0, 2.0, 3.0, 4.0]), parameter_number=1, uuid=uuid_shared, grid_ref=1
+    ) + _encode_wmo_unstructured_coord(
+        np.array([11.0, 12.0, 13.0, 14.0]), parameter_number=2, uuid=uuid_shared, grid_ref=1
     )
     with pytest.raises(ValueError, match="no paired coordinate"):
         gribx.open_dataset(msg_ref2, coords=coords_ref1)
@@ -1709,7 +1718,10 @@ def test_unstructured_icon_dataset_case_insensitive_disambiguation_and_precedenc
         -34.9,
         210.1,
         k=1,
-        coords={"ELAT": xr.DataArray(np.deg2rad(lat_edge), attrs={"units": "rad"}), "ELON": xr.DataArray(np.deg2rad(lon_edge), attrs={"units": "rad"})},
+        coords={
+            "ELAT": xr.DataArray(np.deg2rad(lat_edge), attrs={"units": "rad"}),
+            "ELON": xr.DataArray(np.deg2rad(lon_edge), attrs={"units": "rad"}),
+        },
     )
     assert pts_map[0]["index"] == 1
 
@@ -1807,18 +1819,14 @@ def test_unstructured_icon_dataset_case_insensitive_disambiguation_and_precedenc
 
     # 4. Exact WMO (uuid, ref) beats an earlier wildcard (uuid=0, ref=0) WMO pair in GRIB
     zero_uuid = "0" * 32
-    wildcard_coords = (
-        _encode_wmo_unstructured_coord(
-            np.array([0.0, 0.0, 0.0, 0.0]), parameter_number=1, uuid=zero_uuid, grid_ref=0
-        )
-        + _encode_wmo_unstructured_coord(
-            np.array([0.0, 0.0, 0.0, 0.0]), parameter_number=2, uuid=zero_uuid, grid_ref=0
-        )
+    wildcard_coords = _encode_wmo_unstructured_coord(
+        np.array([0.0, 0.0, 0.0, 0.0]), parameter_number=1, uuid=zero_uuid, grid_ref=0
+    ) + _encode_wmo_unstructured_coord(
+        np.array([0.0, 0.0, 0.0, 0.0]), parameter_number=2, uuid=zero_uuid, grid_ref=0
     )
-    exact_coords = (
-        _encode_wmo_unstructured_coord(lat_v4, parameter_number=1, uuid=uuid_a, grid_ref=2)
-        + _encode_wmo_unstructured_coord(lon_v4, parameter_number=2, uuid=uuid_a, grid_ref=2)
-    )
+    exact_coords = _encode_wmo_unstructured_coord(
+        lat_v4, parameter_number=1, uuid=uuid_a, grid_ref=2
+    ) + _encode_wmo_unstructured_coord(lon_v4, parameter_number=2, uuid=uuid_a, grid_ref=2)
     idx_priority = gribx.GribIndex.from_bytes(msg_vert4 + wildcard_coords + exact_coords)
     spec_priority = idx_priority.grid_spec(0, include_coords=True)
     np.testing.assert_allclose(spec_priority["latitudes"], lat_v4, atol=1e-4)
@@ -1943,7 +1951,3 @@ def test_unstructured_icon_dataset_case_insensitive_disambiguation_and_precedenc
         with gribx.open_dataset(msg_vert4, coords=nc_attr_path) as ds_nc_attr:
             np.testing.assert_allclose(ds_nc_attr["latitude"].values, lat_v4)
             np.testing.assert_allclose(ds_nc_attr["longitude"].values, lon_v4)
-
-
-
-

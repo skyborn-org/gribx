@@ -49,9 +49,7 @@ def compact_to_masked_array(
     vals_arr = np.array(values, copy=copy) if copy else np.asarray(values)
     if validity_bitmap is None:
         if n_total is not None and len(vals_arr) != n_total:
-            raise ValueError(
-                f"n_total ({n_total}) does not match len(values) ({len(vals_arr)})"
-            )
+            raise ValueError(f"n_total ({n_total}) does not match len(values) ({len(vals_arr)})")
         if shape is not None:
             vals_arr = vals_arr.reshape(shape)
         return np.ma.MaskedArray(vals_arr, mask=np.ma.nomask, fill_value=fill)
@@ -60,9 +58,7 @@ def compact_to_masked_array(
         if shape is not None:
             n_total = int(np.prod(shape))
         else:
-            raise ValueError(
-                "n_total or shape is required when validity_bitmap is provided"
-            )
+            raise ValueError("n_total or shape is required when validity_bitmap is provided")
 
     bmp_arr = np.asarray(validity_bitmap, dtype=np.uint8)
     need_bytes = (n_total + 7) // 8
@@ -75,9 +71,7 @@ def compact_to_masked_array(
     valid_mask = valid_u8.view(np.bool_)
     n_valid = int(valid_u8.sum())
     if len(vals_arr) != n_valid:
-        raise ValueError(
-            f"values length ({len(vals_arr)}) does not match valid bit count ({n_valid})"
-        )
+        raise ValueError(f"values length ({len(vals_arr)}) does not match valid bit count ({n_valid})")
 
     dense: np.ndarray[Any, Any] = np.full(n_total, fill, dtype=vals_arr.dtype)
     if n_valid > 0:

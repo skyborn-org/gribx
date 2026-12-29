@@ -82,7 +82,9 @@ def _make_sample_bundle(path: Path) -> None:
     for level in (500, 850):
         for sn in ("t", "z"):
             base = 270.0 if sn == "t" else 5400.0
-            vals = np.round(base + 0.5 * level * 0.01 + 4.0 * np.sin(0.25 * jj) + 2.0 * np.cos(0.2 * ii), 2).ravel()
+            vals = np.round(
+                base + 0.5 * level * 0.01 + 4.0 * np.sin(0.25 * jj) + 2.0 * np.cos(0.2 * ii), 2
+            ).ravel()
             if sn == "t" and level == 500:
                 vals[0] = np.nan
             msgs.append(
@@ -410,7 +412,19 @@ assert not heavy, f"heavy modules imported: {{heavy}}"
     # 2. CLI `nearest` and `count` must not import numpy/xarray/pandas
     for cli_args in (
         ["count", str(sample), "-w", "shortName=t", "--json"],
-        ["nearest", str(sample), "--lat", "25.0", "--lon", "-110.0", "-k", "2", "-w", "shortName=t", "--json"],
+        [
+            "nearest",
+            str(sample),
+            "--lat",
+            "25.0",
+            "--lon",
+            "-110.0",
+            "-k",
+            "2",
+            "-w",
+            "shortName=t",
+            "--json",
+        ],
     ):
         probe = (
             "import runpy, sys; "
@@ -537,8 +551,7 @@ def test_cli_subcommands_nearest_count_set_getdata_stats_tonetcdf(tmp_path: Path
 
     # 6. to-netcdf (when xarray + netcdf backend available)
     has_nc = any(
-        __import__("importlib.util").util.find_spec(m) is not None
-        for m in ("netCDF4", "h5netcdf", "scipy")
+        __import__("importlib.util").util.find_spec(m) is not None for m in ("netCDF4", "h5netcdf", "scipy")
     )
     if has_nc:
         nc_out = tmp_path / "out.nc"
@@ -556,7 +569,9 @@ def test_cli_subcommands_nearest_count_set_getdata_stats_tonetcdf(tmp_path: Path
         assert nc_out.exists()
         assert not list(tmp_path.glob("*.tmp.*"))
         ds_nc = xr.open_dataset(nc_out)
-        ds_grb = xr.open_dataset(sample, engine="gribx", backend_kwargs={"filter_by_keys": {"shortName": "z"}})
+        ds_grb = xr.open_dataset(
+            sample, engine="gribx", backend_kwargs={"filter_by_keys": {"shortName": "z"}}
+        )
         try:
             np.testing.assert_allclose(ds_nc["z"].values, ds_grb["z"].values, rtol=0.0, atol=0.0)
         finally:

@@ -333,7 +333,9 @@ def test_bit_exact_xarray_datasets_grib_and_multifield_parity(tmp_path: Path) ->
         # 1. Single-file reuse path vs gribx.open_dataset
         fl_one = cat.query(file=str(corpus["feb29"].resolve()), shortName="t")
         ds_cat_fl = fl_one.to_xarray(backend_kwargs={"values_dtype": np.float64})
-        ds_open = cat.open_dataset(file=str(corpus["feb29"].resolve()), shortName="t", values_dtype=np.float64)
+        ds_open = cat.open_dataset(
+            file=str(corpus["feb29"].resolve()), shortName="t", values_dtype=np.float64
+        )
         ds_ref = gribx.open_dataset(
             corpus["feb29"],
             filter_by_keys={"shortName": "t"},
@@ -350,11 +352,12 @@ def test_bit_exact_xarray_datasets_grib_and_multifield_parity(tmp_path: Path) ->
         # 2. Multi-file query -> to_xarray & cat.open_dataset parity
         fl_multi = cat.query(shortName="t", levtype="pl", level=500, step=6)
         ds_multi = fl_multi.to_xarray(backend_kwargs={"values_dtype": np.float64})
-        ds_cat_open = cat.open_dataset(shortName="t", levtype="pl", level=500, step=6, values_dtype=np.float64)
+        ds_cat_open = cat.open_dataset(
+            shortName="t", levtype="pl", level=500, step=6, values_dtype=np.float64
+        )
         ref_multi = gribx.open_dataset(
             b"".join(
-                p.read_bytes()
-                for p in (corpus["feb28"], corpus["feb29"], corpus["mar01"], corpus["mar02"])
+                p.read_bytes() for p in (corpus["feb28"], corpus["feb29"], corpus["mar01"], corpus["mar02"])
             ),
             filter_by_keys={"shortName": "t", "level": 500, "step": 6},
             backend_kwargs={"values_dtype": np.float64},
@@ -393,7 +396,9 @@ def test_bit_exact_xarray_datasets_grib_and_multifield_parity(tmp_path: Path) ->
         _assert_bit_exact(reopened.to_numpy(dtype="float64"), fl_u.to_numpy(dtype="float64"))
 
         # 5. Query by file list & where="file == '...'" (paths containing '/')
-        fl_by_files = cat.query(file=[str(corpus["feb28"].resolve()), str(corpus["feb29"].resolve())], shortName="u")
+        fl_by_files = cat.query(
+            file=[str(corpus["feb28"].resolve()), str(corpus["feb29"].resolve())], shortName="u"
+        )
         assert len(fl_by_files) == 2
         fl_where_file = cat.query(where=f"file == {str(corpus['feb29'].resolve())!r} && shortName == 'u'")
         assert len(fl_where_file) == 1

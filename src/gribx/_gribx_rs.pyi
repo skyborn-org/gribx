@@ -451,7 +451,10 @@ class _RustGribWriter:
         collect_jump_info: bool = False,
         compression: Literal["auto", "none", "gzip", "zstd"] | str | None = "auto",
         compression_level: int | None = None,
-        progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
+        progress: bool
+        | Literal["auto", "tty", "line", "off"]
+        | Callable[[dict[str, Any]], None]
+        | None = None,
     ) -> None: ...
     @property
     def compression(self) -> str: ...
@@ -520,7 +523,8 @@ class _RustGribWriter:
         template_path: str | os.PathLike[str] | None = None,
         sub_indices: list[int] | None = None,
         tpl_entry_indices: list[int] | None = None,
-        match_spec: tuple[str, str | None, str | None, int | None, str | None, int | None, bool] | None = None,
+        match_spec: tuple[str, str | None, str | None, int | None, str | None, int | None, bool]
+        | None = None,
         key_overrides: dict[str, Any] | None = None,
         bundle_submessages: bool = False,
     ) -> int: ...

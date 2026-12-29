@@ -73,10 +73,13 @@ def test_grib1_reduced_gaussian_roundtrip_and_eccodes_parity(tmp_path):
         eccodes.codes_release(gid)
 
 
-@pytest.mark.parametrize("packing,expected_ptype", [
-    ("spectral_simple", "spectral_simple"),
-    ("spectral_complex", "spectral_complex"),
-])
+@pytest.mark.parametrize(
+    "packing,expected_ptype",
+    [
+        ("spectral_simple", "spectral_simple"),
+        ("spectral_complex", "spectral_complex"),
+    ],
+)
 def test_grib1_spherical_harmonics_roundtrip_and_eccodes_parity(packing: str, expected_ptype: str):
     j = 10
     n_vals = (j + 1) * (j + 2)
@@ -86,7 +89,7 @@ def test_grib1_spherical_harmonics_roundtrip_and_eccodes_parity(packing: str, ex
     for m in range(j + 1):
         for n in range(m, j + 1):
             scale = 1.0 / (1.0 + n * (n + 1) * 0.05)
-            vals[idx] = (100.0 if n == 0 else rng.normal(0.0, scale))
+            vals[idx] = 100.0 if n == 0 else rng.normal(0.0, scale)
             vals[idx + 1] = 0.0 if m == 0 else rng.normal(0.0, scale)
             idx += 2
 
@@ -205,14 +208,23 @@ def test_grib1_template_cloning_preserves_local_sec1_and_gds_and_overrides(tmp_p
     assert gribx.GribIndex.from_bytes(const_tpl).meta_one(0)["bitsPerValue"] == 0
     upgraded = gribx.encode_grib2(new_vals, edition=1, template=const_tpl)
     assert gribx.GribIndex.from_bytes(upgraded).meta_one(0)["bitsPerValue"] == 16
-    np.testing.assert_allclose(gribx.GribIndex.from_bytes(upgraded).decode_one(0, dtype="float64"), new_vals, atol=1e-2)
+    np.testing.assert_allclose(
+        gribx.GribIndex.from_bytes(upgraded).decode_one(0, dtype="float64"), new_vals, atol=1e-2
+    )
 
     # write_grib2_messages(..., edition=1) with template & spectral_complex
     j = 6
     sh_vals = np.linspace(1.0, 10.0, (j + 1) * (j + 2), dtype=np.float64)
     sh_tpl = gribx.encode_grib1_message(
         sh_vals,
-        {"centre": "ecmf", "shortName": "t", "typeOfLevel": "isobaricInhPa", "level": 500, "gridType": "sh", "J": j},
+        {
+            "centre": "ecmf",
+            "shortName": "t",
+            "typeOfLevel": "isobaricInhPa",
+            "level": 500,
+            "gridType": "sh",
+            "J": j,
+        },
         packing="spectral_simple",
         bits_per_value=16,
     )

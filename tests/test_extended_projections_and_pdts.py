@@ -21,9 +21,7 @@ def _eccodes_decode(raw: bytes) -> tuple[dict[str, object], np.ndarray]:
             "gridType": str(eccodes.codes_get(gid, "gridType")),
             "packingType": str(eccodes.codes_get(gid, "packingType")),
             "shortName": str(eccodes.codes_get(gid, "shortName")),
-            "latitudes": eccodes.codes_get_array(gid, "latitudes")
-            if info_has_coords(eccodes, gid)
-            else None,
+            "latitudes": eccodes.codes_get_array(gid, "latitudes") if info_has_coords(eccodes, gid) else None,
             "longitudes": eccodes.codes_get_array(gid, "longitudes")
             if info_has_coords(eccodes, gid)
             else None,
@@ -307,10 +305,16 @@ def test_extra_codecs_spectral_log_rle_and_grib1_matrix(tmp_path):
     cat[10:18, 5:16] = 3.0
     cat[0, 0] = np.nan
     ds_cat = xr.Dataset(
-        {"t": xr.DataArray(cat, dims=("latitude", "longitude"), coords={
-            "latitude": np.linspace(20.0, 1.0, 20),
-            "longitude": np.linspace(0.0, 19.0, 20),
-        })},
+        {
+            "t": xr.DataArray(
+                cat,
+                dims=("latitude", "longitude"),
+                coords={
+                    "latitude": np.linspace(20.0, 1.0, 20),
+                    "longitude": np.linspace(0.0, 19.0, 20),
+                },
+            )
+        },
         attrs={"GRIB_dataDate": 20240601, "GRIB_dataTime": 0},
     )
     rle_path = tmp_path / "rle.grib2"
@@ -502,8 +506,12 @@ def test_grib1_writer_and_grib2_bundling_roundtrip(tmp_path):
 
     ds = xr.Dataset(
         {
-            "t": xr.DataArray(t, dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons}),
-            "z": xr.DataArray(z, dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons}),
+            "t": xr.DataArray(
+                t, dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons}
+            ),
+            "z": xr.DataArray(
+                z, dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons}
+            ),
         },
         attrs={"GRIB_dataDate": 20240601, "GRIB_dataTime": 1200, "GRIB_typeOfLevel": "isobaricInhPa"},
     )
@@ -554,12 +562,30 @@ def test_grib1_writer_and_grib2_bundling_roundtrip(tmp_path):
         ds_b.close()
 
     # 3. Direct bundle_grib2_messages + encode_grib1_message exports
-    m1 = gribx.encode_grib2(z, shortName="z", Ny=3, Nx=4, latitudeOfFirstGridPointInDegrees=30.0,
-                            latitudeOfLastGridPointInDegrees=10.0, longitudeOfFirstGridPointInDegrees=100.0,
-                            longitudeOfLastGridPointInDegrees=130.0, dataDate=20240601, dataTime=1200)
-    m2 = gribx.encode_grib2(z * 1.1, shortName="t", Ny=3, Nx=4, latitudeOfFirstGridPointInDegrees=30.0,
-                            latitudeOfLastGridPointInDegrees=10.0, longitudeOfFirstGridPointInDegrees=100.0,
-                            longitudeOfLastGridPointInDegrees=130.0, dataDate=20240601, dataTime=1200)
+    m1 = gribx.encode_grib2(
+        z,
+        shortName="z",
+        Ny=3,
+        Nx=4,
+        latitudeOfFirstGridPointInDegrees=30.0,
+        latitudeOfLastGridPointInDegrees=10.0,
+        longitudeOfFirstGridPointInDegrees=100.0,
+        longitudeOfLastGridPointInDegrees=130.0,
+        dataDate=20240601,
+        dataTime=1200,
+    )
+    m2 = gribx.encode_grib2(
+        z * 1.1,
+        shortName="t",
+        Ny=3,
+        Nx=4,
+        latitudeOfFirstGridPointInDegrees=30.0,
+        latitudeOfLastGridPointInDegrees=10.0,
+        longitudeOfFirstGridPointInDegrees=100.0,
+        longitudeOfLastGridPointInDegrees=130.0,
+        dataDate=20240601,
+        dataTime=1200,
+    )
     bundled_raw = gribx.bundle_grib2_messages([m1, m2])
     assert bundled_raw.count(b"GRIB") == 1
     assert len(gribx.GribIndex.from_bytes(bundled_raw)) == 2

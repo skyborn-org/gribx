@@ -46,7 +46,9 @@ def _make_regular_ll_grid(
     }
 
 
-def _make_field(nj: int, ni: int, *, seed: int = 0, alt_scan: bool = False, with_nan: bool = False) -> np.ndarray:
+def _make_field(
+    nj: int, ni: int, *, seed: int = 0, alt_scan: bool = False, with_nan: bool = False
+) -> np.ndarray:
     jj, ii = np.meshgrid(np.arange(nj, dtype=np.float64), np.arange(ni, dtype=np.float64), indexing="ij")
     vals = 250.0 + 15.0 * np.sin(0.15 * jj + 0.1 * seed) + 8.0 * np.cos(0.12 * ii - 0.2 * seed)
     vals = np.round(vals, 2)
@@ -141,7 +143,9 @@ def test_gribjump_regional_slices_and_eccodes_parity(tmp_path: Path, packing: st
     idx = gribx.GribIndex.open(str(grib_path))
     ranges = [(10 * ni + 20, 30), (11 * ni + 20, 30), (29 * ni + 20, 30)]
     r1 = idx.decode_ranges(0, ranges, dtype="float64", apply_alternative_row_scan=True)
-    r2 = idx.decode_ranges(0, np.asarray(ranges, dtype=np.int64), dtype="float64", apply_alternative_row_scan=True)
+    r2 = idx.decode_ranges(
+        0, np.asarray(ranges, dtype=np.int64), dtype="float64", apply_alternative_row_scan=True
+    )
     np.testing.assert_array_equal(r1, r2)
 
     ecc_raw = idx.raw_message_bytes(0)
@@ -256,10 +260,7 @@ def test_plan_submessage_byte_ranges_regular_ll_and_reduced_gg(tmp_path: Path):
 
     # Verify decode_sliced_payload matches full decode exactly
     prefix = msg_gg[:512]
-    slices = [
-        (br, msg_gg[br["msg_rel_offset"] : br["msg_rel_offset"] + br["byte_len"]])
-        for br in br_gg
-    ]
+    slices = [(br, msg_gg[br["msg_rel_offset"] : br["msg_rel_offset"] + br["byte_len"]]) for br in br_gg]
     decoded = gribx.decode_sliced_payload(prefix, slices, ranges_gg, dtype="float64")
     full_gg = idx.decode_one(2, dtype="float64")
     expected = np.concatenate([full_gg[100:140], full_gg[300:325]])
@@ -370,8 +371,14 @@ def test_remote_http_range_submessage_async_timeout_and_virtual_refs(
     import gribx
 
     # Verify URL resolution helpers
-    assert gribx.resolve_remote_url("gs://my-bucket/path/file.grib2") == "https://storage.googleapis.com/my-bucket/path/file.grib2"
-    assert gribx.resolve_remote_url("s3://my-bucket/path/file.grib2") == "https://my-bucket.s3.amazonaws.com/path/file.grib2"
+    assert (
+        gribx.resolve_remote_url("gs://my-bucket/path/file.grib2")
+        == "https://storage.googleapis.com/my-bucket/path/file.grib2"
+    )
+    assert (
+        gribx.resolve_remote_url("s3://my-bucket/path/file.grib2")
+        == "https://my-bucket.s3.amazonaws.com/path/file.grib2"
+    )
 
     # Build a large-ish simple grid (180x360 = 64,800 pts -> ~130 KiB per msg) + CCSDS msg + reduced_gg msg
     ni, nj = 360, 181
@@ -528,7 +535,9 @@ def test_remote_http_range_submessage_async_timeout_and_virtual_refs(
         data_bytes_fetched = sum(
             len(blobs["/data.grib2"])
             if r is None
-            else (int(r.removeprefix("bytes=").split("-")[1]) - int(r.removeprefix("bytes=").split("-")[0]) + 1)
+            else (
+                int(r.removeprefix("bytes=").split("-")[1]) - int(r.removeprefix("bytes=").split("-")[0]) + 1
+            )
             for p, r in stats.requests
             if p == "/data.grib2"
         )
@@ -609,9 +618,7 @@ def test_remote_submessage_byte_savings_large_simple():
         packing="simple",
         bits_per_value=16,
     )
-    index_bytes = (
-        json.dumps({"shortName": "t", "_offset": 0, "_length": len(msg)}) + "\n"
-    ).encode("utf-8")
+    index_bytes = (json.dumps({"shortName": "t", "_offset": 0, "_length": len(msg)}) + "\n").encode("utf-8")
 
     stats = _RangeStats()
     blobs = {"/big.grib2": msg, "/big.grib2.index": index_bytes}
@@ -926,10 +933,14 @@ def test_mfdataset_descending_noncontiguous_levels_no_scrambling(tmp_path: Path)
     write_levels(pa, [(850, 285.0), (500, 250.0)])
     write_levels(pb, [(1000, 300.0), (925, 292.5)])
 
-    ds_mf = gribx.open_mfdataset([pa, pb], combine="by_coords", chunks=None, backend_kwargs={"values_dtype": np.float64})
+    ds_mf = gribx.open_mfdataset(
+        [pa, pb], combine="by_coords", chunks=None, backend_kwargs={"values_dtype": np.float64}
+    )
     ds_a = xr.open_dataset(pa, engine="gribx", backend_kwargs={"values_dtype": np.float64, "squeeze": False})
     ds_b = xr.open_dataset(pb, engine="gribx", backend_kwargs={"values_dtype": np.float64, "squeeze": False})
-    ds_ref = xr.combine_by_coords([ds_a, ds_b], combine_attrs="override").squeeze(["time", "step"], drop=False)
+    ds_ref = xr.combine_by_coords([ds_a, ds_b], combine_attrs="override").squeeze(
+        ["time", "step"], drop=False
+    )
 
     try:
         np.testing.assert_array_equal(ds_mf["isobaricInhPa"].values, ds_ref["isobaricInhPa"].values)
@@ -996,9 +1007,13 @@ def test_remote_large_bitmap_fallback_over_64k(tmp_path: Path):
     thread.start()
     try:
         url = f"http://127.0.0.1:{port}/bmp.grib2"
-        ds_rem = gribx.open_remote(url, lat_slice=(20.0, 40.0), lon_slice=(10.0, 30.0), values_dtype=np.float64)
+        ds_rem = gribx.open_remote(
+            url, lat_slice=(20.0, 40.0), lon_slice=(10.0, 30.0), values_dtype=np.float64
+        )
         ds_async = asyncio.run(
-            gribx.open_remote_async(url, lat_slice=(20.0, 40.0), lon_slice=(10.0, 30.0), values_dtype=np.float64)
+            gribx.open_remote_async(
+                url, lat_slice=(20.0, 40.0), lon_slice=(10.0, 30.0), values_dtype=np.float64
+            )
         )
         expected = ds_local["t"].sel(latitude=slice(40.0, 20.0), longitude=slice(10.0, 30.0)).values
         np.testing.assert_allclose(ds_rem["t"].values, expected, rtol=0.0, atol=0.0, equal_nan=True)
@@ -1043,7 +1058,9 @@ def test_remote_wraparound_lon_slice_alt_scan_parity(tmp_path: Path):
         lon_mask = (lons >= 350.0 - 1e-9) | (lons <= 10.0 + 1e-9)
         lats = ds_local["latitude"].values
         lat_mask = (lats >= 20.0 - 1e-9) & (lats <= 40.0 + 1e-9)
-        expected = ds_local["t"].isel(latitude=np.flatnonzero(lat_mask), longitude=np.flatnonzero(lon_mask)).values
+        expected = (
+            ds_local["t"].isel(latitude=np.flatnonzero(lat_mask), longitude=np.flatnonzero(lon_mask)).values
+        )
         np.testing.assert_allclose(ds_rem["t"].values, expected, rtol=0.0, atol=0.0)
     finally:
         ds_local.close()

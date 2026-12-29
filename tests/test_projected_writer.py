@@ -83,9 +83,7 @@ def _check_eccodes_grid(
 
             if expected_grid_type in ("lambert", "mercator", "polar_stereographic"):
                 ec_triplets = {
-                    (round(float(d["lat"]), 4), round(float(d["lon"]) % 360.0, 4)): float(
-                        d["value"]
-                    )
+                    (round(float(d["lat"]), 4), round(float(d["lon"]) % 360.0, 4)): float(d["value"])
                     for d in eccodes.codes_grib_get_data(gid)
                 }
                 gx_triplets = {
@@ -382,9 +380,7 @@ def test_rotated_ll_without_south_pole_attrs_does_not_copy_geo_corners(tmp_path:
 
 
 @pytest.mark.parametrize("coord_names", [("latitude", "longitude"), ("lat", "lon")])
-def test_transposed_xy_coord_dim_order_and_aliases(
-    tmp_path: Path, coord_names: tuple[str, str]
-) -> None:
+def test_transposed_xy_coord_dim_order_and_aliases(tmp_path: Path, coord_names: tuple[str, str]) -> None:
     ny, nx = 4, 5
     lats, lons = _sample_2d_geo_coords(
         grid_type="lambert",

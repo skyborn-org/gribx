@@ -275,7 +275,11 @@ def test_zarr_codec_entrypoints_and_grib1_grib2_decode_parity(tmp_path: Path) ->
     assert store_g1.arrays["t"]["codecs"][0]["name"] == "bytes"
     assert store_g1.arrays["t"]["codecs"][1]["name"] == "gribx.grib1"
     grp1 = zarr_mod.open_group(store_g1.as_zarr_store(), mode="r")
-    ref_g1 = gribx.GribIndex.from_bytes(raw_g1).decode_one(0, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8)
+    ref_g1 = (
+        gribx.GribIndex.from_bytes(raw_g1)
+        .decode_one(0, dtype="float64", apply_alternative_row_scan=True)
+        .reshape(5, 8)
+    )
     np.testing.assert_allclose(grp1["t"][:], ref_g1, rtol=1e-11, atol=1e-12, equal_nan=True)
 
     store_g2 = gribx.to_zarr_manifest_store(f_g2, dtype="float32", decode_chunks=False)
@@ -304,12 +308,18 @@ def test_catalog_to_zarr_manifest_store_zero_file_io_and_parity(
     f1 = runs / "day1.grib2"
     f2 = runs / "day2.grib2"
 
-    m_t10 = _encode_grib2(_make_field_f64(260.0, with_nan=True), short_name="t", date=20240601, step=0, packing="ccsds")
-    m_t16 = _encode_grib2(_make_field_f64(265.0, with_nan=True), short_name="t", date=20240601, step=6, packing="complex")
+    m_t10 = _encode_grib2(
+        _make_field_f64(260.0, with_nan=True), short_name="t", date=20240601, step=0, packing="ccsds"
+    )
+    m_t16 = _encode_grib2(
+        _make_field_f64(265.0, with_nan=True), short_name="t", date=20240601, step=6, packing="complex"
+    )
     m_u10 = _encode_grib2(_make_field_f64(5.0), short_name="u", date=20240601, step=0, packing="simple")
     f1.write_bytes(m_t10 + m_t16 + m_u10)
 
-    m_t20 = _encode_grib2(_make_field_f64(270.0, with_nan=True), short_name="t", date=20240602, step=0, packing="ccsds")
+    m_t20 = _encode_grib2(
+        _make_field_f64(270.0, with_nan=True), short_name="t", date=20240602, step=0, packing="ccsds"
+    )
     f2.write_bytes(m_t20)
 
     db_path = tmp_path / "catalog.sqlite"
@@ -373,7 +383,9 @@ def test_catalog_to_zarr_manifest_store_zero_file_io_and_parity(
         monkeypatch.setattr(gribx._gribx_rs, "open_catalog_sources", spy_open_catalog_sources)
 
         store = cat.to_zarr_manifest_store(dtype="float64", decode_chunks=False)
-        filtered_store = cat.to_zarr_manifest_store(where="shortName = 't'", dtype="float64", decode_chunks=False)
+        filtered_store = cat.to_zarr_manifest_store(
+            where="shortName = 't'", dtype="float64", decode_chunks=False
+        )
         assert io_hits == [], f"expected zero GRIB file I/O during manifest export, got {io_hits}"
 
     assert store.arrays["t"]["shape"] == [2, 2, 5, 8]
@@ -393,9 +405,15 @@ def test_catalog_to_zarr_manifest_store_zero_file_io_and_parity(
     ref_00 = idx1.decode_one(0, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8)
     ref_01 = idx1.decode_one(1, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8)
     ref_10 = idx2.decode_one(0, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8)
-    np.testing.assert_allclose(store.decode_chunk("t", "0.0.0.0")[0, 0], ref_00, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(store.decode_chunk("t", "0.1.0.0")[0, 0], ref_01, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(store.decode_chunk("t", "1.0.0.0")[0, 0], ref_10, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        store.decode_chunk("t", "0.0.0.0")[0, 0], ref_00, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        store.decode_chunk("t", "0.1.0.0")[0, 0], ref_01, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        store.decode_chunk("t", "1.0.0.0")[0, 0], ref_10, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
     assert np.isnan(store.decode_chunk("t", "1.1.0.0")).all()
 
     with pytest.raises(ValueError, match="no matching GRIB messages"):
@@ -427,8 +445,12 @@ def test_commit_to_icechunk_zarr_open_and_xarray_roundtrip(tmp_path: Path) -> No
 
     f1 = tmp_path / "f1.grib2"
     f2 = tmp_path / "f2.grib2"
-    m1 = _encode_grib2(_make_field_f64(260.0, with_nan=True), short_name="t", date=20240901, bits_per_value=24)
-    m2 = _encode_grib2(_make_field_f64(275.0, with_nan=True), short_name="t", date=20240902, bits_per_value=24)
+    m1 = _encode_grib2(
+        _make_field_f64(260.0, with_nan=True), short_name="t", date=20240901, bits_per_value=24
+    )
+    m2 = _encode_grib2(
+        _make_field_f64(275.0, with_nan=True), short_name="t", date=20240902, bits_per_value=24
+    )
     f1.write_bytes(m1)
     f2.write_bytes(m2)
 
@@ -528,8 +550,16 @@ def test_commit_to_icechunk_zarr_open_and_xarray_roundtrip(tmp_path: Path) -> No
     assert receipt["snapshot_id"] == "snap_v3"
 
     grp = zarr_mod.open_group(sess_store, mode="r")
-    ref1 = gribx.GribIndex.open(str(f1)).decode_one(0, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8)
-    ref2 = gribx.GribIndex.open(str(f2)).decode_one(0, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8)
+    ref1 = (
+        gribx.GribIndex.open(str(f1))
+        .decode_one(0, dtype="float64", apply_alternative_row_scan=True)
+        .reshape(5, 8)
+    )
+    ref2 = (
+        gribx.GribIndex.open(str(f2))
+        .decode_one(0, dtype="float64", apply_alternative_row_scan=True)
+        .reshape(5, 8)
+    )
     arr = grp["t"][:]
     assert arr.shape == (2, 5, 8)
     np.testing.assert_allclose(arr[0], ref1, rtol=1e-11, atol=1e-12, equal_nan=True)
@@ -549,12 +579,24 @@ def test_commit_to_real_icechunk_repo_zarr_open_roundtrip(tmp_path: Path) -> Non
 
     f1 = tmp_path / "f1.grib2"
     f2 = tmp_path / "f2.grib2"
-    m1 = _encode_grib2(_make_field_f64(260.0, with_nan=True), short_name="t", date=20240901, bits_per_value=24)
-    m2 = _encode_grib2(_make_field_f64(275.0, with_nan=True), short_name="t", date=20240902, bits_per_value=24)
+    m1 = _encode_grib2(
+        _make_field_f64(260.0, with_nan=True), short_name="t", date=20240901, bits_per_value=24
+    )
+    m2 = _encode_grib2(
+        _make_field_f64(275.0, with_nan=True), short_name="t", date=20240902, bits_per_value=24
+    )
     f1.write_bytes(m1)
     f2.write_bytes(m2)
-    ref1 = gribx.GribIndex.open(str(f1)).decode_one(0, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8)
-    ref2 = gribx.GribIndex.open(str(f2)).decode_one(0, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8)
+    ref1 = (
+        gribx.GribIndex.open(str(f1))
+        .decode_one(0, dtype="float64", apply_alternative_row_scan=True)
+        .reshape(5, 8)
+    )
+    ref2 = (
+        gribx.GribIndex.open(str(f2))
+        .decode_one(0, dtype="float64", apply_alternative_row_scan=True)
+        .reshape(5, 8)
+    )
 
     repo_dir = tmp_path / "real_icechunk_repo"
     receipt_real = gribx.commit_to_icechunk([f1, f2], repo_dir, branch="main")
@@ -696,4 +738,3 @@ def test_zarr_codec_accepts_plain_dtype_without_to_native_dtype() -> None:
     got = np.frombuffer(decoded_buf.to_bytes(), dtype="<f8").reshape(5, 8)
     ref = gribx.GribIndex.from_bytes(raw_g2).decode_one(0, dtype="float64").reshape(5, 8)
     np.testing.assert_allclose(got, ref, rtol=1e-11, atol=1e-12)
-

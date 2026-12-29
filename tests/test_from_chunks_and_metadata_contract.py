@@ -191,7 +191,16 @@ def test_from_chunks_boundary_splits_memoryview_and_gribjump() -> None:
     stream = b"".join(msgs) + bundled
 
     # Split at adversarial boundaries: mid-magic ("GR" | "IB"), empty chunks, mid-header, mid-section7
-    split_pts = [0, 2, 2, 10, len(msgs[0]) - 3, len(msgs[0]) + 17, len(msgs[0]) + len(msgs[1]) + 2, len(stream)]
+    split_pts = [
+        0,
+        2,
+        2,
+        10,
+        len(msgs[0]) - 3,
+        len(msgs[0]) + 17,
+        len(msgs[0]) + len(msgs[1]) + 2,
+        len(stream),
+    ]
     mv = memoryview(stream)
     chunks = [mv[a:b] for a, b in zip(split_pts[:-1], split_pts[1:])]
     # Also include an explicit empty bytes chunk
@@ -306,7 +315,9 @@ def test_from_chunks_zero_copy_memory_footprint_and_open_fieldset_remote() -> No
     idx_lines = []
     off = 0
     for k, m in enumerate(ccsds_msgs):
-        idx_lines.append(json.dumps({"shortName": "t", "level": 500 + k * 100, "_offset": off, "_length": len(m)}))
+        idx_lines.append(
+            json.dumps({"shortName": "t", "level": 500 + k * 100, "_offset": off, "_length": len(m)})
+        )
         off += len(m)
     idx_bytes = ("\n".join(idx_lines) + "\n").encode("utf-8")
 

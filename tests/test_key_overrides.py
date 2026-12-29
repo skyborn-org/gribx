@@ -173,13 +173,27 @@ def test_key_overrides_section2_mars_centre98_and_82():
     # Centre 98 ECMWF MARS Section 2 with trailing custom payload
     s2_98 = bytes(
         [
-            0, 0, 0, 21, 2,
-            0, 1,  # ldn = 1
-            0, 1,  # class = od
-            0, 9,  # type = fc
-            4, 1,  # stream = oper
-            ord("0"), ord("0"), ord("0"), ord("1"),
-            0xAA, 0xBB, 0xCC, 0xDD,
+            0,
+            0,
+            0,
+            21,
+            2,
+            0,
+            1,  # ldn = 1
+            0,
+            1,  # class = od
+            0,
+            9,  # type = fc
+            4,
+            1,  # stream = oper
+            ord("0"),
+            ord("0"),
+            ord("0"),
+            ord("1"),
+            0xAA,
+            0xBB,
+            0xCC,
+            0xDD,
         ]
     )
     tpl98 = _base_template(centre="ecmf", sec2_bytes=s2_98)
@@ -223,13 +237,24 @@ def test_key_overrides_section2_mars_centre98_and_82():
     # Centre 82 (u8 class/type, u16 stream, 4B expver; 11+ payload bytes per local_sec2.rs)
     s2_82 = bytes(
         [
-            0, 0, 0, 19, 2,
-            0, 1,  # ldn = 1
-            1,     # class u8
-            9,     # type u8
-            4, 1,  # stream u16
-            ord("0"), ord("0"), ord("0"), ord("1"),
-            0, 0, 7,  # local padding + marsModel
+            0,
+            0,
+            0,
+            19,
+            2,
+            0,
+            1,  # ldn = 1
+            1,  # class u8
+            9,  # type u8
+            4,
+            1,  # stream u16
+            ord("0"),
+            ord("0"),
+            ord("0"),
+            ord("1"),
+            0,
+            0,
+            7,  # local padding + marsModel
             0x7F,
         ]
     )

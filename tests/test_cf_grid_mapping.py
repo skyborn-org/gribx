@@ -432,7 +432,9 @@ def test_all_ten_projections_cf_attrs_and_wkt2(tmp_path: Path) -> None:
                     assert crs_da.attrs["standard_parallel"] == (-60.0 if "south" in label else 60.0)
                     assert crs_da.attrs["straight_vertical_longitude_from_pole"] == meta["LoVInDegrees"]
                 elif expected_name == "rotated_latitude_longitude":
-                    assert crs_da.attrs["grid_north_pole_latitude"] == -meta["latitudeOfSouthernPoleInDegrees"]
+                    assert (
+                        crs_da.attrs["grid_north_pole_latitude"] == -meta["latitudeOfSouthernPoleInDegrees"]
+                    )
                     assert "grid_north_pole_longitude" in crs_da.attrs
                     assert crs_da.attrs["north_pole_grid_longitude"] == 0.0
                 elif expected_name == "transverse_mercator":

@@ -137,7 +137,9 @@ def test_issue_241_filter_datatime_hhmmss_and_validation(tmp_path: Path) -> None
     }
     src_g2 = tmp_path / "in.grib2"
     src_g2.write_bytes(
-        gribx.encode_grib2(vals, shortName="t", typeOfLevel="surface", level=0, dataDate=20260501, dataTime=0, **grid)
+        gribx.encode_grib2(
+            vals, shortName="t", typeOfLevel="surface", level=0, dataDate=20260501, dataTime=0, **grid
+        )
     )
     out_g2 = tmp_path / "out.grib2"
     gribx.filter_grib(src_g2, rules=f'set dataTime = 123045;\nwrite "{out_g2}";')
@@ -172,9 +174,7 @@ def test_issue_241_filter_datatime_hhmmss_and_validation(tmp_path: Path) -> None
 
 def test_issue_241_filter_endstep_decoupled_from_startstep_vs_eccodes(tmp_path: Path) -> None:
     exe_sibling = Path(sys.executable).with_name("grib_filter")
-    grib_filter_bin = shutil.which("grib_filter") or (
-        str(exe_sibling) if exe_sibling.exists() else None
-    )
+    grib_filter_bin = shutil.which("grib_filter") or (str(exe_sibling) if exe_sibling.exists() else None)
 
     for pdt in (0, 8, 11, 12):
         gid = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
@@ -374,13 +374,7 @@ def test_issue_243_bitmapped_padded_png_and_j2k_compact_decode() -> None:
     s6_j2k = bytes([0, 0, 0, 7, 6, 0, 0b1110_0000])
     s7_j2k = struct.pack(">IB", 5 + len(j2k_payload), 7) + j2k_payload
     body_j2k = j2k_secs[1] + j2k_secs[3] + j2k_secs[4] + bytes(s5_j2k) + s6_j2k + s7_j2k
-    msg_j2k = (
-        b"GRIB"
-        + bytes([0, 0, 0, 2])
-        + struct.pack(">Q", 16 + len(body_j2k) + 4)
-        + body_j2k
-        + b"7777"
-    )
+    msg_j2k = b"GRIB" + bytes([0, 0, 0, 2]) + struct.pack(">Q", 16 + len(body_j2k) + 4) + body_j2k + b"7777"
     idx_j2k = gribx.GribIndex.from_bytes(msg_j2k)
     dense_j2k = idx_j2k.decode_one(0, dtype="float64")
     cvals_j2k, cbmp_j2k = idx_j2k.decode_one_compact(0, dtype="float64")

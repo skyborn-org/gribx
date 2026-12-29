@@ -107,9 +107,7 @@ def test_import_preserves_dont_write_bytecode(tmp_path: Path, initial: bool) -> 
     """Importing gribx and every module in src/gribx must not mutate sys.dont_write_bytecode."""
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "gribx"
     module_names = ["gribx"] + [
-        f"gribx.{p.stem}"
-        for p in sorted(pkg_dir.glob("*.py"))
-        if p.stem != "__init__"
+        f"gribx.{p.stem}" for p in sorted(pkg_dir.glob("*.py")) if p.stem != "__init__"
     ]
     env = os.environ.copy()
     env.pop("PYTHONDONTWRITEBYTECODE", None)
@@ -216,9 +214,7 @@ def test_documented_snippets_exports_and_check_grib_key():
     assert docs_snippets, "Expected CODE_SNIPPETS entries in docs/app.js"
 
     all_snippets = {**readme_snippets, **docs_snippets}
-    discovered_symbols = {
-        sym for code in all_snippets.values() for sym in _extract_gribx_symbols(code)
-    }
+    discovered_symbols = {sym for code in all_snippets.values() for sym in _extract_gribx_symbols(code)}
     assert "probe_storage_medium" in discovered_symbols
     assert "check_grib" in discovered_symbols
 

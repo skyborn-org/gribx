@@ -65,15 +65,11 @@ class CArrowArrayStream(ctypes.Structure):
 CArrowArrayStream._fields_ = [
     (
         "get_schema",
-        ctypes.CFUNCTYPE(
-            ctypes.c_int, ctypes.POINTER(CArrowArrayStream), ctypes.POINTER(CArrowSchema)
-        ),
+        ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(CArrowArrayStream), ctypes.POINTER(CArrowSchema)),
     ),
     (
         "get_next",
-        ctypes.CFUNCTYPE(
-            ctypes.c_int, ctypes.POINTER(CArrowArrayStream), ctypes.POINTER(CArrowArray)
-        ),
+        ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(CArrowArrayStream), ctypes.POINTER(CArrowArray)),
     ),
     (
         "get_last_error",
@@ -170,9 +166,7 @@ def test_compact_grib2_bitmapped_and_dense_parity(packing: str, dtype: str) -> N
 
     # Also verify non-bitmapped (all valid -> validity_bitmap is None)
     clean_vals = np.linspace(250.0, 310.0, n, dtype=np.float64)
-    msg_clean = gribx.encode_grib2_message(
-        clean_vals, {**_grid(ni, nj), "shortName": "t"}, **kwargs
-    )
+    msg_clean = gribx.encode_grib2_message(clean_vals, {**_grid(ni, nj), "shortName": "t"}, **kwargs)
     idx_clean = GribIndex.from_bytes(msg_clean)
     c_vals, c_bmp = idx_clean.decode_one_compact(0, dtype=dtype)
     assert c_bmp is None
@@ -272,9 +266,7 @@ def test_compact_jump_plan_partial_ranges_parity(packing: str) -> None:
 
     for alt_scan in (False, True):
         for dtype in ("float32", "float64"):
-            dense_part = idx.decode_ranges(
-                0, ranges, dtype=dtype, apply_alternative_row_scan=alt_scan
-            )
+            dense_part = idx.decode_ranges(0, ranges, dtype=dtype, apply_alternative_row_scan=alt_scan)
             c_vals, c_bmp = idx.decode_ranges_compact(
                 0, ranges, dtype=dtype, apply_alternative_row_scan=alt_scan
             )
@@ -286,9 +278,7 @@ def test_compact_jump_plan_partial_ranges_parity(packing: str) -> None:
             unpacked = np.unpackbits(c_bmp, bitorder="little", count=total_req).astype(bool)
             assert np.array_equal(unpacked, valid_mask)
 
-            arrow_part = idx.decode_ranges_arrow(
-                0, ranges, dtype=dtype, apply_alternative_row_scan=alt_scan
-            )
+            arrow_part = idx.decode_ranges_arrow(0, ranges, dtype=dtype, apply_alternative_row_scan=alt_scan)
             assert len(arrow_part) == total_req
             assert arrow_part.null_count == int((~valid_mask).sum())
             np_from_arrow = arrow_part.to_numpy()
@@ -366,9 +356,7 @@ def test_arrow_c_data_interface_abi_via_ctypes() -> None:
 
 def test_arrow_requested_schema_and_no_null_layout() -> None:
     vals = np.arange(16, dtype=np.float32) + 1.5
-    msg = gribx.encode_grib2_message(
-        vals, {**_grid(4, 4), "shortName": "t"}, packing="ieee"
-    )
+    msg = gribx.encode_grib2_message(vals, {**_grid(4, 4), "shortName": "t"}, packing="ieee")
     idx = GribIndex.from_bytes(msg)
     arr_f32 = idx.decode_arrow(0, dtype="float32")
     assert arr_f32.null_count == 0
@@ -691,7 +679,11 @@ def test_arrow_stream_point_extraction_and_pyarrow_polars_interop() -> None:
     # Query 3 coordinates (including a point that is NaN in msg 0, valid in msg 1, NaN in msg 2).
     gcoords = idx.grid_coordinates(0)
     q_lats = [float(gcoords["latitudes"][0]), float(gcoords["latitudes"][1]), float(gcoords["latitudes"][2])]
-    q_lons = [float(gcoords["longitudes"][0]), float(gcoords["longitudes"][2]), float(gcoords["longitudes"][0])]
+    q_lons = [
+        float(gcoords["longitudes"][0]),
+        float(gcoords["longitudes"][2]),
+        float(gcoords["longitudes"][0]),
+    ]
 
     pt_stream = gribx.extract_points_arrow_stream(
         idx,
@@ -825,9 +817,7 @@ def test_arrow_stream_requested_schema_child_validation_and_strided_coords() -> 
     del ok_cap, matching_schema
 
     # Validate malformed child schemas in requested_schema.
-    def _check_mutated_child(
-        target_stream: Any, mutator: Any, exc_type: type[BaseException]
-    ) -> None:
+    def _check_mutated_child(target_stream: Any, mutator: Any, exc_type: type[BaseException]) -> None:
         req_cap = target_stream.__arrow_c_schema__()
         req_ptr = _PyCapsule_GetPointer(req_cap, b"arrow_schema")
         c_schema = CArrowSchema.from_address(req_ptr)
@@ -907,9 +897,7 @@ def _collect_arrow_stream_cols(stream: Any) -> dict[str, np.ndarray]:
                         ).copy()
                     elif col_name == "value":
                         ctype = ctypes.c_float if stream.dtype == "float32" else ctypes.c_double
-                        arr = np.ctypeslib.as_array(
-                            (ctype * n_rows).from_address(ch.buffers[1])
-                        ).copy()
+                        arr = np.ctypeslib.as_array((ctype * n_rows).from_address(ch.buffers[1])).copy()
                     else:
                         continue
                     chunks[col_name].append(arr)
@@ -998,4 +986,3 @@ def test_arrow_stream_alternative_row_scanning_odd_row_alignment(j_consec: int) 
                 assert float(val) == pytest.approx(expected, abs=1e-4)
             if alt_flag:
                 np.testing.assert_allclose(cols["value"][:n], ds_vals.ravel(), atol=1e-4)
-

@@ -82,7 +82,9 @@ def test_second_order_50001_50002_roundtrip_and_eccodes_parity(
     try:
         assert eccodes.codes_get(gid, "dataRepresentationTemplateNumber") == expected_drt
         if expected_drt == 50001:
-            expected_ec_ptype = "grid_second_order_no_SPD" if spd_order == 0 else f"grid_second_order_SPD{spd_order}"
+            expected_ec_ptype = (
+                "grid_second_order_no_SPD" if spd_order == 0 else f"grid_second_order_SPD{spd_order}"
+            )
             assert eccodes.codes_get(gid, "packingType") == expected_ec_ptype
             assert eccodes.codes_get(gid, "orderOfSPD") == spd_order
         else:

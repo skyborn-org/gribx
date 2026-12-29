@@ -23,19 +23,14 @@ from gribx.cli import (
 
 
 def _has_netcdf_backend() -> bool:
-    return any(
-        importlib.util.find_spec(mod) is not None
-        for mod in ("netCDF4", "h5netcdf", "scipy")
-    )
+    return any(importlib.util.find_spec(mod) is not None for mod in ("netCDF4", "h5netcdf", "scipy"))
 
 
 def _collect_leaf_parsers(
     parser: argparse.ArgumentParser, prefix: tuple[str, ...] = ()
 ) -> dict[str, argparse.ArgumentParser]:
     """Recursively collect every leaf subparser keyed by space-separated command name."""
-    subparsers_actions = [
-        a for a in parser._actions if isinstance(a, argparse._SubParsersAction)
-    ]
+    subparsers_actions = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
     if not subparsers_actions:
         return {" ".join(prefix): parser} if prefix else {}
 
@@ -168,12 +163,8 @@ def test_parser_contract_compression_is_string_codec_with_level() -> None:
         opts = _actions_by_opt(sub)
         if "--compression" in opts:
             comp_action = opts["--compression"]
-            assert comp_action.type is not int, (
-                f"{cmd!r} --compression must accept codec strings, not int"
-            )
-            assert "--compression-level" in opts, (
-                f"{cmd!r} defines --compression without --compression-level"
-            )
+            assert comp_action.type is not int, f"{cmd!r} --compression must accept codec strings, not int"
+            assert "--compression-level" in opts, f"{cmd!r} defines --compression without --compression-level"
 
 
 def test_parser_contract_progress_implies_progress_mode_choices() -> None:
@@ -194,9 +185,7 @@ def test_parser_contract_progress_implies_progress_mode_choices() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_validate_cli_and_api_progress(
-    tmp_path: Path, capfd: pytest.CaptureFixture[str]
-) -> None:
+def test_validate_cli_and_api_progress(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
     src = _make_sample_grib(tmp_path / "sample.grib2", n_levels=3)
 
     # Python API callback
@@ -216,9 +205,7 @@ def test_validate_cli_and_api_progress(
     assert payload["valid"] is True
     assert "CHECK" in captured.err
 
-    rc_pretty = main(
-        ["validate", str(src), "--json", "--pretty", "--progress-mode", "line"]
-    )
+    rc_pretty = main(["validate", str(src), "--json", "--pretty", "--progress-mode", "line"])
     assert rc_pretty == 0
     captured_pretty = capfd.readouterr()
     assert "\n" in captured_pretty.out.strip()
@@ -226,9 +213,7 @@ def test_validate_cli_and_api_progress(
     assert "CHECK" in captured_pretty.err
 
 
-def test_compare_cli_and_api_progress(
-    tmp_path: Path, capfd: pytest.CaptureFixture[str]
-) -> None:
+def test_compare_cli_and_api_progress(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
     a = _make_sample_grib(tmp_path / "a.grib2", n_levels=3)
     b = _make_sample_grib(tmp_path / "b.grib2", n_levels=3)
 
@@ -311,9 +296,7 @@ def test_catalog_build_and_update_cli_and_api_progress(
     assert "INDEX" in out_upd.err
 
 
-def test_stats_and_to_netcdf_cli_progress(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_stats_and_to_netcdf_cli_progress(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     src = _make_sample_grib(tmp_path / "stats.grib2", n_levels=3)
 
     rc_stats = main(["stats", str(src), "--json", "--progress-mode", "line"])
@@ -495,18 +478,14 @@ def test_to_netcdf_compression_codecs_and_deprecation_shim(
     assert out_zlib.exists()
 
     out_none = tmp_path / "none.nc"
-    rc_none = main(
-        ["to-netcdf", str(src), "-o", str(out_none), "--compression", "none"]
-    )
+    rc_none = main(["to-netcdf", str(src), "-o", str(out_none), "--compression", "none"])
     assert rc_none == 0
     assert capsys.readouterr().err == ""
     assert out_none.exists()
 
     # Legacy integer --compression 4 emits deprecation warning on stderr and succeeds
     out_legacy = tmp_path / "legacy.nc"
-    rc_legacy = main(
-        ["to-netcdf", str(src), "-o", str(out_legacy), "--compression", "4"]
-    )
+    rc_legacy = main(["to-netcdf", str(src), "-o", str(out_legacy), "--compression", "4"])
     assert rc_legacy == 0
     legacy_err = capsys.readouterr().err
     assert "deprecated" in legacy_err.lower()

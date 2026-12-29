@@ -536,9 +536,7 @@ def test_dlpack_float16_bit_exact_and_pep3118() -> None:
         ],
         dtype=np.float32,
     )
-    msg_ieee = gribx.encode_grib2_message(
-        edge_vals, _grid_meta(6, 3), packing="ieee", precision=1
-    )
+    msg_ieee = gribx.encode_grib2_message(edge_vals, _grid_meta(6, 3), packing="ieee", precision=1)
 
     buf16 = gribx.decode_dlpack(msg_ieee, 0, dtype="float16")
     assert buf16.dtype == "float16"
@@ -592,9 +590,7 @@ def test_dlpack_float16_bit_exact_and_pep3118() -> None:
         [1.0 + 2.0**-11 + 2.0**-40, 1.0 + 2.0**-11, 2.0**-25 + 2.0**-50, 2.0**-25],
         dtype=np.float64,
     )
-    msg_f64 = gribx.encode_grib2_message(
-        val_tie_above, _grid_meta(2, 2), packing="ieee", precision=2
-    )
+    msg_f64 = gribx.encode_grib2_message(val_tie_above, _grid_meta(2, 2), packing="ieee", precision=2)
     got_f64_to_f16 = np.from_dlpack(gribx.decode_dlpack(msg_f64, 0, dtype="float16"))
     exp_f64_to_f16 = val_tie_above.astype(np.float16).reshape(2, 2)
     np.testing.assert_array_equal(got_f64_to_f16.view(np.uint16), exp_f64_to_f16.view(np.uint16))
@@ -624,9 +620,7 @@ def test_dlpack_bfloat16_bit_exact_and_abi() -> None:
         dtype=np.uint32,
     )
     edge_f32 = edge_u32.view(np.float32)
-    msg_ieee = gribx.encode_grib2_message(
-        edge_f32, _grid_meta(4, 3), packing="ieee", precision=1
-    )
+    msg_ieee = gribx.encode_grib2_message(edge_f32, _grid_meta(4, 3), packing="ieee", precision=1)
 
     class _FakeBf16Dtype:
         name = "bfloat16"

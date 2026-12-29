@@ -298,9 +298,7 @@ def test_filtered_pickle_and_distributed_roundtrip_file_fieldlist_and_bundled_me
         distributed_protocol: Any = __import__("distributed.protocol", fromlist=["serialize"])
     except ImportError:
         distributed_protocol = None
-    _assert_filtered_pickle_roundtrip(
-        tmp_path, chunks={}, distributed_protocol=distributed_protocol
-    )
+    _assert_filtered_pickle_roundtrip(tmp_path, chunks={}, distributed_protocol=distributed_protocol)
 
 
 @pytest.mark.parametrize("grid_type", ["regular_ll", "regular_gg", "rotated_ll"])
@@ -404,9 +402,7 @@ def test_j_points_are_consecutive_alignment_and_eccodes_parity(grid_type: str) -
     np.testing.assert_allclose(f_lons, lon2d, rtol=0.0, atol=0.0)
 
     # Without geography CF encoding
-    ds_no_geo = gribx.open_dataset(
-        raw, backend_kwargs={"encode_cf": ("parameter", "time", "vertical")}
-    )
+    ds_no_geo = gribx.open_dataset(raw, backend_kwargs={"encode_cf": ("parameter", "time", "vertical")})
     assert ds_no_geo["t"].dims == ("values",)
     np.testing.assert_allclose(ds_no_geo["latitude"].values, lat2d.ravel(), rtol=0.0, atol=0.0)
     np.testing.assert_allclose(ds_no_geo["longitude"].values, lon2d.ravel(), rtol=0.0, atol=0.0)
@@ -442,8 +438,7 @@ def test_j_points_are_consecutive_alignment_and_eccodes_parity(grid_type: str) -
         eccodes.codes_release(gid)
 
     ec_map = {
-        (round(float(pt["lat"]), 5), round(float(pt["lon"]) % 360.0, 5)): float(pt["value"])
-        for pt in ec_data
+        (round(float(pt["lat"]), 5), round(float(pt["lon"]) % 360.0, 5)): float(pt["value"]) for pt in ec_data
     }
     gx_map = {
         (round(float(la), 5), round(float(lo) % 360.0, 5)): float(v)
@@ -471,10 +466,7 @@ def test_open_mfdataset_preserves_preprocess_indexers_and_non_concat_vars(tmp_pa
         preprocess=lambda d: d.squeeze("time", drop=True).expand_dims("time").sortby("latitude"),
     )
     ds_ref = xr.concat(
-        [
-            gribx.open_dataset(p).expand_dims("time").sortby("latitude")
-            for p in (p1, p2)
-        ],
+        [gribx.open_dataset(p).expand_dims("time").sortby("latitude") for p in (p1, p2)],
         dim="time",
     )
     assert ds_mf["latitude"].values.tolist() == [0.0, 10.0]
@@ -507,13 +499,11 @@ def test_open_mfdataset_preserves_preprocess_indexers_and_non_concat_vars(tmp_pa
     )
     ds_new_dim_ref = xr.combine_nested(
         [
-            gribx.open_dataset(
-                p, backend_kwargs={"time_dims": (), "read_keys": ["dataDate"]}
-            ).assign_coords(
+            gribx.open_dataset(p, backend_kwargs={"time_dims": (), "read_keys": ["dataDate"]}).assign_coords(
                 time=np.int64(
-                    gribx.open_dataset(
-                        p, backend_kwargs={"time_dims": (), "read_keys": ["dataDate"]}
-                    )["t"].attrs["GRIB_dataDate"]
+                    gribx.open_dataset(p, backend_kwargs={"time_dims": (), "read_keys": ["dataDate"]})[
+                        "t"
+                    ].attrs["GRIB_dataDate"]
                 )
             )
             for p in (p1, p2)
@@ -528,12 +518,8 @@ def test_open_mfdataset_preserves_preprocess_indexers_and_non_concat_vars(tmp_pa
 
 def test_fieldlist_single_file_filter_no_leak_and_section_grid_shapes(tmp_path: Path) -> None:
     """Issue #90: single-file filter_by_keys must not leak in to_grib/to_xarray/to_datasets, and cross_section/Hovmoller shapes must align."""
-    u_msg = _mk_regular_ll_msg(
-        short_name="u", param_id=131, values=np.full((2, 3), 10.0, dtype=np.float32)
-    )
-    v_msg = _mk_regular_ll_msg(
-        short_name="v", param_id=132, values=np.full((2, 3), 20.0, dtype=np.float32)
-    )
+    u_msg = _mk_regular_ll_msg(short_name="u", param_id=131, values=np.full((2, 3), 10.0, dtype=np.float32))
+    v_msg = _mk_regular_ll_msg(short_name="v", param_id=132, values=np.full((2, 3), 20.0, dtype=np.float32))
     src = tmp_path / "uv.grib2"
     out = tmp_path / "v_only.grib2"
     src.write_bytes(u_msg + v_msg)

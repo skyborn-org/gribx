@@ -306,15 +306,9 @@ def test_extended_pdts_oracle_parity() -> None:
                 if eccodes.codes_is_defined(g2, "typeOfLevel")
                 else None
             )
-            ec_lvl = (
-                float(eccodes.codes_get(g2, "level"))
-                if eccodes.codes_is_defined(g2, "level")
-                else None
-            )
+            ec_lvl = float(eccodes.codes_get(g2, "level")) if eccodes.codes_is_defined(g2, "level") else None
             ec_num = (
-                int(eccodes.codes_get_long(g2, "number"))
-                if eccodes.codes_is_defined(g2, "number")
-                else None
+                int(eccodes.codes_get_long(g2, "number")) if eccodes.codes_is_defined(g2, "number") else None
             )
             ec_tot = (
                 int(eccodes.codes_get_long(g2, "totalNumber"))
@@ -327,9 +321,7 @@ def test_extended_pdts_oracle_parity() -> None:
                 else None
             )
             ec_end = (
-                eccodes.codes_get_string(g2, "endStep")
-                if eccodes.codes_is_defined(g2, "endStep")
-                else None
+                eccodes.codes_get_string(g2, "endStep") if eccodes.codes_is_defined(g2, "endStep") else None
             )
             ec_vdate = (
                 int(eccodes.codes_get_long(g2, "validityDate"))
@@ -488,9 +480,7 @@ def test_local_sec2_sign_magnitude_grib1_ldn30_and_uerra_expver() -> None:
         s2_off = 16 + len(spans[1])
         raw_u[s2_off + 7 : s2_off + 11] = b"uera"
         raw_u[s2_off + 19 : s2_off + 23] = b"\x00\x00\x00\x00"
-        idx = gribx.GribIndex.from_bytes(
-            bytes(raw_u), filter_by_keys={"experimentVersionNumber": "uera"}
-        )
+        idx = gribx.GribIndex.from_bytes(bytes(raw_u), filter_by_keys={"experimentVersionNumber": "uera"})
         assert len(idx) == 1
 
 

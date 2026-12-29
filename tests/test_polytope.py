@@ -51,9 +51,7 @@ def _ref_unwrap_and_mask(
     ulons.append(lon_end)
     ulats.append(ulats[0])
 
-    edges = [
-        (ulons[k], ulats[k], ulons[k + 1], ulats[k + 1]) for k in range(n)
-    ]
+    edges = [(ulons[k], ulats[k], ulons[k + 1], ulats[k + 1]) for k in range(n)]
     pole_is_north = (sum(ulats[:-1]) / n) >= 0.0
     u_lon_min = min(min(e[0], e[2]) for e in edges)
     u_lon_max = max(max(e[0], e[2]) for e in edges)
@@ -234,9 +232,7 @@ def test_extract_polygon_geojson_and_regular_gg_parity(tmp_path: Path) -> None:
     # GeoJSON polygon (lon, lat) coordinates crossing antimeridian
     geojson_poly = {
         "type": "Polygon",
-        "coordinates": [
-            [[165.0, -30.0], [-165.0, -30.0], [-165.0, 30.0], [165.0, 30.0], [165.0, -30.0]]
-        ],
+        "coordinates": [[[165.0, -30.0], [-165.0, -30.0], [-165.0, 30.0], [165.0, 30.0], [165.0, -30.0]]],
     }
     lat_lon_poly = [(-30.0, 165.0), (-30.0, -165.0), (30.0, -165.0), (30.0, 165.0)]
 
@@ -277,9 +273,7 @@ def test_extract_polygon_geojson_and_regular_gg_parity(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("grid_kind", ["reduced_gg", "healpix_ring", "healpix_nested"])
-def test_native_healpix_and_reduced_gg_sparse_slicing_and_savings(
-    tmp_path: Path, grid_kind: str
-) -> None:
+def test_native_healpix_and_reduced_gg_sparse_slicing_and_savings(tmp_path: Path, grid_kind: str) -> None:
     import gribx
 
     if grid_kind == "reduced_gg":
@@ -344,9 +338,7 @@ def test_native_healpix_and_reduced_gg_sparse_slicing_and_savings(
     full_vals = idx.decode_one(0, dtype="float64")
     ref_mask = _ref_unwrap_and_mask(coords["latitudes"], coords["longitudes"], polygon)
     np.testing.assert_allclose(ds_poly["t"].values, full_vals[ref_mask], rtol=0.0, atol=0.0)
-    np.testing.assert_allclose(
-        ds_poly["latitude"].values, coords["latitudes"][ref_mask], rtol=0.0, atol=0.0
-    )
+    np.testing.assert_allclose(ds_poly["latitude"].values, coords["latitudes"][ref_mask], rtol=0.0, atol=0.0)
     np.testing.assert_allclose(
         ds_poly["longitude"].values, coords["longitudes"][ref_mask], rtol=0.0, atol=0.0
     )
@@ -494,11 +486,11 @@ def test_extraction_iterator_file_offset_order_and_grid_hash_guard(tmp_path: Pat
     f2_diff = tmp_path / "arch_2_diff_res.grib2"
 
     f0.write_bytes(
-        b"".join([build_msg(grid_a, "t", 500, 1), build_msg(grid_a, "t", 850, 2), build_msg(grid_a, "z", 500, 3)])
+        b"".join(
+            [build_msg(grid_a, "t", 500, 1), build_msg(grid_a, "t", 850, 2), build_msg(grid_a, "z", 500, 3)]
+        )
     )
-    f1.write_bytes(
-        b"".join([build_msg(grid_a, "t", 500, 4), build_msg(grid_a, "z", 850, 5)])
-    )
+    f1.write_bytes(b"".join([build_msg(grid_a, "t", 500, 4), build_msg(grid_a, "z", 850, 5)]))
     f2_diff.write_bytes(build_msg(grid_b, "t", 500, 6))
 
     hash_a = gribx.GribIndex.open(str(f0)).grid_hash(0)

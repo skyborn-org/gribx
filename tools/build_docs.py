@@ -147,9 +147,7 @@ def _render_parser_section(parser: argparse.ArgumentParser, heading_level: int =
                 help_raw = f"{act.help or ''} (choices: {choices_str})".strip()
             else:
                 help_raw = act.help or ""
-            lines.append(
-                f"| {flags} | {_format_option_default(act)} | {_escape_md_cell(help_raw)} |"
-            )
+            lines.append(f"| {flags} | {_format_option_default(act)} | {_escape_md_cell(help_raw)} |")
         lines.append("")
 
     if nested_sub is not None:

@@ -84,9 +84,7 @@ def _extract_codec_config(
     }
     unknown = sorted(k for k in configuration_parsed if k not in allowed)
     if unknown:
-        raise ValueError(
-            f"Unsupported configuration keys for {expected_name!r}: {unknown!r}"
-        )
+        raise ValueError(f"Unsupported configuration keys for {expected_name!r}: {unknown!r}")
     return dict(configuration_parsed)
 
 
@@ -111,9 +109,7 @@ class _BaseGribCodec(_ZarrBytesBytesCodec):
         if sub < 0:
             raise ValueError(f"sub_index must be non-negative, got {sub}")
         object.__setattr__(self, "sub_index", sub)
-        object.__setattr__(
-            self, "apply_alternative_row_scan", bool(self.apply_alternative_row_scan)
-        )
+        object.__setattr__(self, "apply_alternative_row_scan", bool(self.apply_alternative_row_scan))
         object.__setattr__(
             self,
             "packing_type",
@@ -177,13 +173,10 @@ class _BaseGribCodec(_ZarrBytesBytesCodec):
 
         raw = chunk_bytes.to_bytes()
         if len(raw) < 12 or raw[:4] != b"GRIB":
-            raise ValueError(
-                f"{self._codec_name} chunk payload does not start with 'GRIB' magic bytes"
-            )
+            raise ValueError(f"{self._codec_name} chunk payload does not start with 'GRIB' magic bytes")
         if self._expected_edition is not None and raw[7] != self._expected_edition:
             raise ValueError(
-                f"{self._codec_name} expected GRIB edition {self._expected_edition}, "
-                f"got edition {raw[7]}"
+                f"{self._codec_name} expected GRIB edition {self._expected_edition}, got edition {raw[7]}"
             )
 
         np_dt = _to_native_dtype(chunk_spec.dtype)
@@ -203,9 +196,7 @@ class _BaseGribCodec(_ZarrBytesBytesCodec):
             definitions_path=defs,
         )
         if self.sub_index < 0 or self.sub_index >= len(idx):
-            raise ValueError(
-                f"{self._codec_name} sub_index={self.sub_index} out of range (len={len(idx)})"
-            )
+            raise ValueError(f"{self._codec_name} sub_index={self.sub_index} out of range (len={len(idx)})")
 
         decoded = idx.decode_one(
             self.sub_index,

@@ -441,7 +441,9 @@ def test_mocked_s3_url_storage_options_lazy_reads_and_close(
 
     # Open must only read sidecar + small header prefixes.
     open_data_bytes = sum(
-        (e - s) for p, s, e in fs.cat_file_calls if p == "my-bucket/forecast.grib2" and s is not None and e is not None
+        (e - s)
+        for p, s, e in fs.cat_file_calls
+        if p == "my-bucket/forecast.grib2" and s is not None and e is not None
     ) + sum(
         (e - s)
         for paths, starts, ends in fs.cat_ranges_calls
@@ -804,4 +806,3 @@ def test_remote_bundled_multi_submessage_grib2_header_probe(
     finally:
         server.shutdown()
         server.server_close()
-

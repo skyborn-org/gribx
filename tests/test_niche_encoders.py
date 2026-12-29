@@ -270,9 +270,7 @@ def test_grib1_grid_ieee_roundtrip_and_eccodes_parity(
     with_bitmap: bool,
 ):
     rng = np.random.default_rng(455 + precision)
-    vals = (250.0 + 25.0 * rng.standard_normal((6, 8))).astype(
-        np.float32 if use_f32 else np.float64
-    )
+    vals = (250.0 + 25.0 * rng.standard_normal((6, 8))).astype(np.float32 if use_f32 else np.float64)
     if with_bitmap:
         vals[0, 2] = np.nan
         vals[3, 5] = np.nan
@@ -573,7 +571,9 @@ def test_grib1_second_order_reduced_gg_constant_all_nan_template_to_grib_and_rep
             **_regular_ll_meta(8, 6),
         )
     )
-    gribx.repack_grib(str(src_g1), str(rep_so), packing="grid_second_order_boustrophedonic", bits_per_value=16)
+    gribx.repack_grib(
+        str(src_g1), str(rep_so), packing="grid_second_order_boustrophedonic", bits_per_value=16
+    )
     assert gribx.GribIndex.open(str(rep_so)).meta_one(0)["packingType"] == "grid_second_order"
     dec_so = gribx.GribIndex.open(str(rep_so)).decode_one(0, dtype="float64")
     ec_rep_info, ec_rep_so = _eccodes_decode(rep_so.read_bytes())
