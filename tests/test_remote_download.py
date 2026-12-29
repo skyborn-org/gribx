@@ -895,6 +895,7 @@ def test_download_streaming_bounded_memory_and_atomic_cleanup(tmp_path: Path) ->
             fetcher=_fetcher,
             max_gap_bytes=0,
             max_chunk_bytes=max_chunk,
+            max_concurrency=4,
             validate=False,
         )
         _, peak_sync = tracemalloc.get_traced_memory()
@@ -904,7 +905,7 @@ def test_download_streaming_bounded_memory_and_atomic_cleanup(tmp_path: Path) ->
     total_written = n_msgs * len(msg)
     assert stats_s["written_bytes"] == total_written
     assert stats_s["range_requests"] >= total_written // max_chunk
-    assert peak_sync < max_chunk * 5  # strictly O(max_chunk_bytes), not O(total_written)
+    assert peak_sync < max_chunk * 8  # strictly O(window * max_chunk_bytes), not O(total_written)
 
     out_async = tmp_path / "stream_async.grib2"
     tracemalloc.start()
@@ -1188,3 +1189,500 @@ def test_transient_transport_error_retry_and_fatal_error_no_retry(
     )
     assert stats_sess["written_messages"] == 1
     assert sess_calls["n"] == 3
+
+
+def test_sync_remote_bounded_concurrency_speedup_and_inline_bypass(tmp_path: Path) -> None:
+    ni, nj = 24, 13
+    n_msgs = 6
+    msgs = [
+        _encode_msg(
+            ni=ni,
+            nj=nj,
+            short_name="t",
+            level=100 * (i + 1),
+            type_of_level="isobaricInhPa",
+            seed=i + 1,
+            packing="simple",
+            bits_per_value=16,
+        )
+        for i in range(n_msgs)
+    ]
+    # Separate messages with padding > max_gap_bytes=0 so each message is its own coalesced range.
+    pad = b"\x00" * 128
+    blob_parts: list[bytes] = []
+    entries: list[dict[str, Any]] = []
+    offset = 0
+    for i, m in enumerate(msgs):
+        entries.append(
+            {
+                "shortName": "t",
+                "typeOfLevel": "isobaricInhPa",
+                "level": 100 * (i + 1),
+                "_offset": offset,
+                "_length": len(m),
+            }
+        )
+        blob_parts.append(m)
+        offset += len(m)
+        blob_parts.append(pad)
+        offset += len(pad)
+    blob = b"".join(blob_parts)
+    idx_bytes = ("\n".join(json.dumps(e) for e in entries) + "\n").encode("utf-8")
+
+    delay_s = 0.05
+    state_lock = threading.Lock()
+    state = {"in_flight": 0, "max_in_flight": 0}
+
+    class _DelayedRangeHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/multi.grib2.index":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(idx_bytes)))
+                self.end_headers()
+                self.wfile.write(idx_bytes)
+                return
+            if self.path != "/multi.grib2":
+                self.send_response(404)
+                self.end_headers()
+                return
+            rng = self.headers.get("Range")
+            with state_lock:
+                state["in_flight"] += 1
+                state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+            try:
+                time.sleep(delay_s)
+                if rng and rng.startswith("bytes="):
+                    s_str, e_str = rng[6:].split("-", 1)
+                    s, e = int(s_str), min(int(e_str), len(blob) - 1)
+                    chunk = blob[s : e + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {s}-{e}/{len(blob)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(blob)))
+                self.end_headers()
+                self.wfile.write(blob)
+            finally:
+                with state_lock:
+                    state["in_flight"] -= 1
+
+    server = _QuietHTTPServer(("127.0.0.1", 0), _DelayedRangeHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    url = f"{base}/multi.grib2"
+
+    try:
+        # 1. open_remote (full pull): max_concurrency=1 vs max_concurrency=4
+        state["max_in_flight"] = 0
+        t0 = time.monotonic()
+        ds_seq = gribx.open_remote(url, max_gap_bytes=0, max_concurrency=1)
+        elapsed_seq = time.monotonic() - t0
+        assert state["max_in_flight"] == 1
+
+        state["max_in_flight"] = 0
+        t0 = time.monotonic()
+        ds_par = gribx.open_remote(url, max_gap_bytes=0, max_concurrency=4)
+        elapsed_par = time.monotonic() - t0
+        assert state["max_in_flight"] >= 2
+        assert state["max_in_flight"] <= 4
+        assert elapsed_par < elapsed_seq * 0.75
+        np.testing.assert_allclose(ds_par["t"].values, ds_seq["t"].values, rtol=0.0, atol=0.0)
+        ds_seq.close()
+        ds_par.close()
+
+        # 2. open_remote (sliced pull across prefix + data phases)
+        state["max_in_flight"] = 0
+        ds_slice_seq = gribx.open_remote(
+            url,
+            lat_slice=slice(60.0, -60.0),
+            lon_slice=slice(30.0, 180.0),
+            max_gap_bytes=0,
+            prefix_bytes=256,
+            max_concurrency=1,
+        )
+        assert state["max_in_flight"] == 1
+
+        state["max_in_flight"] = 0
+        ds_slice_par = gribx.open_remote(
+            url,
+            lat_slice=slice(60.0, -60.0),
+            lon_slice=slice(30.0, 180.0),
+            max_gap_bytes=0,
+            prefix_bytes=256,
+            max_concurrency=4,
+        )
+        assert state["max_in_flight"] >= 2
+        assert state["max_in_flight"] <= 4
+        np.testing.assert_allclose(ds_slice_par["t"].values, ds_slice_seq["t"].values, rtol=0.0, atol=0.0)
+        ds_slice_seq.close()
+        ds_slice_par.close()
+
+        # 3. download_remote_grib: max_concurrency=1 vs max_concurrency=4
+        out_seq = tmp_path / "dl_seq.grib2"
+        state["max_in_flight"] = 0
+        t0 = time.monotonic()
+        st_seq = gribx.download_remote_grib(url, out_seq, max_gap_bytes=0, max_concurrency=1)
+        dl_elapsed_seq = time.monotonic() - t0
+        assert state["max_in_flight"] == 1
+
+        out_par = tmp_path / "dl_par.grib2"
+        state["max_in_flight"] = 0
+        t0 = time.monotonic()
+        st_par = gribx.download_remote_grib(url, out_par, max_gap_bytes=0, max_concurrency=4)
+        dl_elapsed_par = time.monotonic() - t0
+        assert state["max_in_flight"] >= 2
+        assert state["max_in_flight"] <= 4
+        assert dl_elapsed_par < dl_elapsed_seq * 0.75
+        assert out_par.read_bytes() == out_seq.read_bytes() == b"".join(msgs)
+        assert st_par["written_bytes"] == st_seq["written_bytes"]
+        assert st_par["full_object_bytes"] == len(blob)
+
+        # 4. HttpRangeSource.read_ranges: preserves exact order & respects max_concurrency
+        req_spans = [(e["_offset"], e["_length"]) for e in reversed(entries)]
+        expected_chunks = list(reversed(msgs))
+        with gribx.HttpRangeSource(url, max_concurrency=4) as src:
+            state["max_in_flight"] = 0
+            t0 = time.monotonic()
+            got_seq = src.read_ranges(req_spans, max_gap_bytes=0, max_concurrency=1)
+            hr_elapsed_seq = time.monotonic() - t0
+            assert state["max_in_flight"] == 1
+            assert got_seq == expected_chunks
+
+            state["max_in_flight"] = 0
+            t0 = time.monotonic()
+            got_par = src.read_ranges(req_spans, max_gap_bytes=0)
+            hr_elapsed_par = time.monotonic() - t0
+            assert state["max_in_flight"] >= 2
+            assert state["max_in_flight"] <= 4
+            assert hr_elapsed_par < hr_elapsed_seq * 0.75
+            assert got_par == expected_chunks
+            assert src.total_len() == len(blob)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # 5. max_concurrency=1 bypasses ThreadPoolExecutor and executes inline on the calling thread
+    main_tid = threading.get_ident()
+    seen_tids: set[int] = set()
+
+    def _inline_fetcher(_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
+        seen_tids.add(threading.get_ident())
+        assert byte_range is not None
+        return blob[byte_range[0] : byte_range[1] + 1]
+
+    out_inline = tmp_path / "inline.grib2"
+    gribx.download_remote_grib(
+        url,
+        out_inline,
+        entries=entries,
+        fetcher=_inline_fetcher,
+        max_gap_bytes=0,
+        max_concurrency=1,
+    )
+    assert seen_tids == {main_tid}
+
+
+def test_sync_remote_connection_pool_thread_safety_retries_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    n_msgs = 8
+    msgs = [
+        _encode_msg(
+            ni=10,
+            nj=6,
+            short_name="t",
+            level=100 * (i + 1),
+            type_of_level="isobaricInhPa",
+            seed=i + 10,
+        )
+        for i in range(n_msgs)
+    ]
+    pad = b"\x00" * 64
+    parts: list[bytes] = []
+    entries: list[dict[str, Any]] = []
+    off = 0
+    for i, m in enumerate(msgs):
+        entries.append(
+            {
+                "shortName": "t",
+                "typeOfLevel": "isobaricInhPa",
+                "level": 100 * (i + 1),
+                "_offset": off,
+                "_length": len(m),
+            }
+        )
+        parts.append(m)
+        off += len(m)
+        parts.append(pad)
+        off += len(pad)
+    blob = b"".join(parts)
+
+    # Inject transient 503 responses on the server while verifying every HTTPConnection is
+    # exclusively owned by a single thread at a time and closed cleanly on exit.
+    transient = {"/flaky.grib2": [(503, {}), (503, {})]}
+    server, _, _, base = _start_mock_server(
+        {"/flaky.grib2": blob},
+        transient_plan=transient,
+        slow_paths={"/flaky.grib2": 0.01},
+    )
+
+    real_http_conn = http.client.HTTPConnection
+    conn_lock = threading.Lock()
+    stats = {"opened": 0, "closed": 0, "concurrent_violations": 0, "reset_injected": 0}
+
+    class _TrackedHTTPConnection(real_http_conn):  # type: ignore[valid-type,misc]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._busy_lock = threading.Lock()
+            self._closed_tracked = False
+            with conn_lock:
+                stats["opened"] += 1
+
+        def request(self, method: str, url: str, *args: Any, **kwargs: Any) -> None:
+            if not self._busy_lock.acquire(blocking=False):
+                with conn_lock:
+                    stats["concurrent_violations"] += 1
+                self._busy_lock.acquire()
+            try:
+                with conn_lock:
+                    inject_reset = stats["reset_injected"] < 2
+                    if inject_reset:
+                        stats["reset_injected"] += 1
+                if inject_reset:
+                    raise ConnectionResetError(104, "simulated parallel reset")
+                super().request(method, url, *args, **kwargs)
+            except BaseException:
+                self._busy_lock.release()
+                raise
+
+        def getresponse(self) -> http.client.HTTPResponse:
+            try:
+                return super().getresponse()
+            finally:
+                self._busy_lock.release()
+
+        def close(self) -> None:
+            with conn_lock:
+                if not self._closed_tracked:
+                    self._closed_tracked = True
+                    stats["closed"] += 1
+            super().close()
+
+    monkeypatch.setattr(http.client, "HTTPConnection", _TrackedHTTPConnection)
+    url = f"{base}/flaky.grib2"
+    try:
+        # 1. open_remote parallel pull + retries + cleanup
+        ds = gribx.open_remote(
+            url,
+            entries=entries,
+            max_gap_bytes=0,
+            max_concurrency=4,
+            max_retries=4,
+            retry_backoff=0.0,
+        )
+        assert ds["t"].shape == (n_msgs, 6, 10)
+        ds.close()
+        assert stats["concurrent_violations"] == 0
+        assert stats["opened"] >= 2
+        assert stats["closed"] == stats["opened"]
+
+        # 2. download_remote_grib parallel pull + cleanup
+        out_dl = tmp_path / "safe_dl.grib2"
+        dl_stats = gribx.download_remote_grib(
+            url,
+            out_dl,
+            entries=entries,
+            max_gap_bytes=0,
+            max_concurrency=4,
+            max_retries=4,
+            retry_backoff=0.0,
+        )
+        assert dl_stats["written_messages"] == n_msgs
+        assert out_dl.read_bytes() == b"".join(msgs)
+        assert stats["concurrent_violations"] == 0
+        assert stats["closed"] == stats["opened"]
+
+        # 3. HttpRangeSource.read_ranges parallel pull + close()
+        spans = [(e["_offset"], e["_length"]) for e in entries]
+        with gribx.HttpRangeSource(url, max_concurrency=4, max_retries=4, retry_backoff=0.0) as src:
+            got = src.read_ranges(spans, max_gap_bytes=0)
+            assert got == msgs
+        assert stats["concurrent_violations"] == 0
+        assert stats["closed"] == stats["opened"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # 4. Concurrent S3 301 region redirects share synchronized redirect host cache cleanly
+    s3_lock = threading.Lock()
+    s3_opened = 0
+    s3_closed = 0
+    s3_redirect_hits = 0
+
+    class _FakeS3Resp:
+        def __init__(self, status: int, headers: dict[str, str], body: bytes) -> None:
+            self.status = status
+            self.reason = "Moved Permanently" if status == 301 else "Partial Content"
+            self.headers = http.client.HTTPMessage()
+            for k, v in headers.items():
+                self.headers[k] = v
+            self._headers_list = list(headers.items())
+            self._body = body
+            self.will_close = False
+
+        def getheaders(self) -> list[tuple[str, str]]:
+            return list(self._headers_list)
+
+        def read(self) -> bytes:
+            return self._body
+
+    class _FakeS3HTTPSConnection:
+        def __init__(self, host: str, timeout: float = 10.0) -> None:
+            nonlocal s3_opened
+            self.host = host
+            self.timeout = timeout
+            self._closed = False
+            self._last_hdrs: dict[str, str] = {}
+            with s3_lock:
+                s3_opened += 1
+
+        def request(self, method: str, path: str, headers: dict[str, str] | None = None) -> None:
+            self._last_hdrs = dict(headers or {})
+
+        def getresponse(self) -> _FakeS3Resp:
+            nonlocal s3_redirect_hits
+            if self.host == "demo-bucket.s3.amazonaws.com":
+                with s3_lock:
+                    s3_redirect_hits += 1
+                return _FakeS3Resp(301, {"x-amz-bucket-region": "us-west-2"}, b"")
+            assert self.host == "demo-bucket.s3.us-west-2.amazonaws.com"
+            rng = self._last_hdrs.get("Range", "")
+            s_str, e_str = rng.removeprefix("bytes=").split("-", 1)
+            s, e = int(s_str), min(int(e_str), len(blob) - 1)
+            chunk = blob[s : e + 1]
+            return _FakeS3Resp(
+                206,
+                {"Content-Range": f"bytes {s}-{e}/{len(blob)}", "Content-Length": str(len(chunk))},
+                chunk,
+            )
+
+        def close(self) -> None:
+            nonlocal s3_closed
+            with s3_lock:
+                if not self._closed:
+                    self._closed = True
+                    s3_closed += 1
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", _FakeS3HTTPSConnection)
+    out_s3 = tmp_path / "s3_parallel.grib2"
+    s3_stats = gribx.download_remote_grib(
+        "s3://demo-bucket/multi.grib2",
+        out_s3,
+        entries=entries,
+        max_gap_bytes=0,
+        max_concurrency=4,
+    )
+    assert s3_stats["written_messages"] == n_msgs
+    assert out_s3.read_bytes() == b"".join(msgs)
+    assert s3_redirect_hits >= 1
+    assert s3_closed == s3_opened
+
+
+def test_sync_download_memory_window_bounds_in_flight_buffers(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    n_msgs = 10
+    msgs = [
+        _encode_msg(
+            ni=16,
+            nj=9,
+            short_name="t",
+            level=100 * (i + 1),
+            type_of_level="isobaricInhPa",
+            seed=i + 20,
+        )
+        for i in range(n_msgs)
+    ]
+    pad = b"\x00" * 64
+    parts: list[bytes] = []
+    entries: list[dict[str, Any]] = []
+    off = 0
+    for i, m in enumerate(msgs):
+        entries.append(
+            {
+                "shortName": "t",
+                "typeOfLevel": "isobaricInhPa",
+                "level": 100 * (i + 1),
+                "_offset": off,
+                "_length": len(m),
+            }
+        )
+        parts.append(m)
+        off += len(m)
+        parts.append(pad)
+        off += len(pad)
+    blob = b"".join(parts)
+
+    window_cap = 2
+    monkeypatch.setattr(
+        gribx_remote,
+        "_resolve_remote_window",
+        lambda conc, chunk_b, **kw: max(1, min(int(conc), window_cap)),
+    )
+
+    lock = threading.Lock()
+    tracker = {"in_flight": 0, "max_in_flight": 0, "fetched": 0, "written": 0, "max_live_buffers": 0}
+
+    def _window_fetcher(_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
+        assert byte_range is not None
+        with lock:
+            tracker["in_flight"] += 1
+            tracker["max_in_flight"] = max(tracker["max_in_flight"], tracker["in_flight"])
+        try:
+            time.sleep(0.015)
+            chunk = blob[byte_range[0] : byte_range[1] + 1]
+        finally:
+            with lock:
+                tracker["in_flight"] -= 1
+                tracker["fetched"] += 1
+                live = tracker["fetched"] - tracker["written"]
+                tracker["max_live_buffers"] = max(tracker["max_live_buffers"], live)
+        return chunk
+
+    real_write = gribx_remote._write_coalesced_chunk_items
+
+    def _tracked_write(*args: Any, **kwargs: Any) -> int:
+        with lock:
+            live_before = tracker["fetched"] - tracker["written"]
+            assert live_before <= window_cap
+        written = real_write(*args, **kwargs)
+        with lock:
+            tracker["written"] += 1
+        return written
+
+    monkeypatch.setattr(gribx_remote, "_write_coalesced_chunk_items", _tracked_write)
+
+    out_path = tmp_path / "windowed.grib2"
+    stats = gribx.download_remote_grib(
+        "https://example.invalid/windowed.grib2",
+        out_path,
+        entries=entries,
+        fetcher=_window_fetcher,
+        max_gap_bytes=0,
+        max_concurrency=8,
+        validate=True,
+    )
+    assert stats["written_messages"] == n_msgs
+    assert out_path.read_bytes() == b"".join(msgs)
+    assert tracker["max_in_flight"] == window_cap
+    assert tracker["max_live_buffers"] <= window_cap
