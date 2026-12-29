@@ -20,8 +20,8 @@ use crate::encode::sections::Grib2EncodeSpec;
 use crate::error::{DecodeError, EncodeError};
 use crate::grid::{gaussian_latitudes, GridInfo};
 use crate::projections::{
-    parse_earth_shape, parse_earth_shape_slice, write_earth_shape, write_earth_shape_slice,
-    EarthShape, ScanningMode,
+    deg_micro_i64, lon_micro_u32, metres_to_mm_u32, normalise_lon_deg, parse_earth_shape,
+    parse_earth_shape_slice, write_earth_shape, write_earth_shape_slice, EarthShape, ScanningMode,
 };
 
 const DEG2RAD: f64 = PI / 180.0;
@@ -31,21 +31,6 @@ const EPS: f64 = 1.0e-10;
 // ============================================================================
 // Shared Geometry & Encoding Helpers
 // ============================================================================
-
-#[inline]
-fn normalise_lon_deg(mut lon: f64) -> f64 {
-    while lon < 0.0 {
-        lon += 360.0;
-    }
-    while lon >= 360.0 {
-        lon -= 360.0;
-    }
-    if lon == -0.0 {
-        0.0
-    } else {
-        lon
-    }
-}
 
 #[inline]
 fn angle_scale(basic_angle: u32, subdiv: u32) -> (f64, f64) {
@@ -60,44 +45,6 @@ fn angle_scale(basic_angle: u32, subdiv: u32) -> (f64, f64) {
         subdiv as f64
     };
     (mul / div, div / mul)
-}
-
-#[inline]
-fn deg_micro_i64(deg: f64, name: &str) -> Result<i64, EncodeError> {
-    if !deg.is_finite() {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("non-finite {name}: {deg}"),
-        });
-    }
-    Ok((deg * 1_000_000.0).round() as i64)
-}
-
-#[inline]
-fn lon_micro_u32(deg: f64, name: &str) -> Result<u32, EncodeError> {
-    if !deg.is_finite() {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("non-finite {name}: {deg}"),
-        });
-    }
-    let norm = deg.rem_euclid(360.0);
-    let raw = (norm * 1_000_000.0).round() as u32;
-    Ok(if raw >= 360_000_000 { 0 } else { raw })
-}
-
-#[inline]
-fn metres_to_mm_u32(m: f64, name: &str) -> Result<u32, EncodeError> {
-    if !m.is_finite() || m < 0.0 {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("{name} ({m}) must be finite and non-negative"),
-        });
-    }
-    let mm = (m * 1000.0).round();
-    if mm > u32::MAX as f64 {
-        return Err(EncodeError::InvalidParameter {
-            msg: format!("{name} ({m} m) overflows u32 millimetres"),
-        });
-    }
-    Ok(mm as u32)
 }
 
 #[inline]

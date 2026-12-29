@@ -185,7 +185,7 @@ impl ScanningMode {
 }
 
 #[inline]
-fn normalise_lon_deg(mut lon: f64) -> f64 {
+pub(crate) fn normalise_lon_deg(mut lon: f64) -> f64 {
     while lon < 0.0 {
         lon += 360.0;
     }
@@ -235,7 +235,7 @@ fn encode_signed4_wmo(val: i64) -> Result<[u8; 4], EncodeError> {
 }
 
 #[inline]
-fn deg_micro_i64(deg: f64, name: &str) -> Result<i64, EncodeError> {
+pub(crate) fn deg_micro_i64(deg: f64, name: &str) -> Result<i64, EncodeError> {
     if !deg.is_finite() {
         return Err(EncodeError::InvalidParameter {
             msg: format!("non-finite {name}: {deg}"),
@@ -245,7 +245,7 @@ fn deg_micro_i64(deg: f64, name: &str) -> Result<i64, EncodeError> {
 }
 
 #[inline]
-fn lon_micro_u32(deg: f64, name: &str) -> Result<u32, EncodeError> {
+pub(crate) fn lon_micro_u32(deg: f64, name: &str) -> Result<u32, EncodeError> {
     if !deg.is_finite() {
         return Err(EncodeError::InvalidParameter {
             msg: format!("non-finite {name}: {deg}"),
@@ -435,6 +435,22 @@ pub fn write_earth_shape(sec3: &mut [u8], earth: &EarthShape) -> Result<(), Enco
         });
     }
     write_earth_shape_slice(&mut sec3[14..30], earth)
+}
+
+#[inline]
+pub(crate) fn metres_to_mm_u32(m: f64, name: &str) -> Result<u32, EncodeError> {
+    if !m.is_finite() || m < 0.0 {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!("{name} ({m}) must be finite and non-negative"),
+        });
+    }
+    let mm = (m * 1000.0).round();
+    if mm > u32::MAX as f64 {
+        return Err(EncodeError::InvalidParameter {
+            msg: format!("{name} ({m} m) overflows u32 millimetres"),
+        });
+    }
+    Ok(mm as u32)
 }
 
 fn validate_sec3_header(

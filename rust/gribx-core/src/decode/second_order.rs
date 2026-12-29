@@ -10,8 +10,9 @@ use crate::bitstream::{
 };
 use crate::decode::grib2::ComplexInts;
 use crate::decode::jump::{
-    decode_segs_with_bitmap, fill_prefix, scale_i128_sample, scale_i64_sample, validate_ranges,
-    BitmapJumpIndex, PhysSegment, RangeSpec, SubmessageByteRange,
+    coalesce_submessage_byte_ranges, decode_segs_with_bitmap, fill_prefix, scale_i128_sample,
+    scale_i64_sample, validate_ranges, BitmapJumpIndex, PhysSegment, RangeSpec,
+    SubmessageByteRange,
 };
 use crate::decode::jump_info::find_covering_sec7_bytes;
 use crate::decode::legacy_packing::{fill_constant_with_bitmap, reconstruct_spd, SpdInt};
@@ -23,7 +24,6 @@ use crate::decode::DecodeOptions;
 use crate::error::DecodeError;
 use crate::grid::GridInfo;
 use crate::range_source::ByteRangeSource;
-use crate::remote_index::{coalesce_byte_ranges, ByteSpan};
 
 /// Pre-indexed group table for partial-range decoding of GRIB1/GRIB2 second-order fields.
 #[derive(Debug, Clone)]
@@ -1252,36 +1252,11 @@ impl SecondOrderGroupIndex {
             }
         }
 
-        if raw_spans.is_empty() {
-            return Ok(Vec::new());
-        }
-        let spans: Vec<ByteSpan> = raw_spans
-            .iter()
-            .enumerate()
-            .map(|(id, &(sec_off, byte_len, _, _))| ByteSpan {
-                id,
-                offset: sec_off as u64,
-                length: byte_len as u64,
-            })
-            .collect();
-        let coalesced = coalesce_byte_ranges(&spans, max_gap_bytes, max_chunk_bytes);
-        let mut out = Vec::with_capacity(coalesced.len());
-        for cr in coalesced {
-            let mut min_pt = usize::MAX;
-            let mut max_pt = 0usize;
-            for item in &cr.items {
-                let (_, _, s, c) = raw_spans[item.id];
-                min_pt = min_pt.min(s);
-                max_pt = max_pt.max(s + c);
-            }
-            out.push(SubmessageByteRange {
-                section7_rel_offset: cr.start as usize,
-                byte_len: cr.byte_len() as usize,
-                start_point: if min_pt == usize::MAX { 0 } else { min_pt },
-                point_count: max_pt.saturating_sub(min_pt),
-            });
-        }
-        Ok(out)
+        Ok(coalesce_submessage_byte_ranges(
+            &raw_spans,
+            max_gap_bytes,
+            max_chunk_bytes,
+        ))
     }
 
     /// Decode coded sample `ranges` (`0..n_vals`) from an in-memory section buffer
