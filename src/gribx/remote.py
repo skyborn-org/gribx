@@ -59,6 +59,23 @@ _DEFAULT_RETRY_BACKOFF = 0.5
 _RETRY_AFTER_CAP_SECONDS = 10.0
 _MAX_PREFIX_PROBE_PASSES = 16
 _MAX_PLANNER_CACHE_ENTRIES = 16
+_PLANNER_ENV_KEYS: tuple[str, ...] = (
+    "GRIBX_NUM_WORKERS",
+    "SKYBORN_NUM_WORKERS",
+    "FULLPOS_NUM_WORKERS",
+    "GRIBX_MAX_MEM_BYTES",
+    "RAYON_NUM_THREADS",
+    "GRIBX_COOPERATIVE_LEASES",
+    "SKYBORN_COOPERATIVE_LEASES",
+    "GRIBX_LOW_RAM_CEILING_BYTES",
+    "SKYBORN_LOW_RAM_CEILING_BYTES",
+    "FULLPOS_LOW_RAM_CEILING_BYTES",
+    "GRIBX_ULTRA_LOW_RAM_CEILING_BYTES",
+    "SKYBORN_ULTRA_LOW_RAM_CEILING_BYTES",
+    "FULLPOS_ULTRA_LOW_RAM_CEILING_BYTES",
+    "GRIBX_MAX_WAVEFRONT_BYTES",
+    "SKYBORN_MAX_WAVEFRONT_BYTES",
+)
 
 
 def _entry_sub_index(entry: Mapping[str, Any]) -> int:
@@ -205,16 +222,20 @@ def _next_pow2(value: int) -> int:
     return 1 << (n - 1).bit_length()
 
 
-def _current_budget_cache_key() -> tuple[tuple[str, Any], ...] | None:
+_PlannerBudgetKey = tuple[tuple[tuple[str, Any], ...] | None, tuple[str | None, ...]]
+
+
+def _current_budget_cache_key() -> _PlannerBudgetKey:
+    active: Mapping[str, Any] | None = None
     try:
         from .planner import current_resource_budget
 
         active = current_resource_budget()
     except (ImportError, AttributeError, RuntimeError):
-        return None
-    if active is None:
-        return None
-    return tuple(sorted(active.items()))
+        active = None
+    active_key = tuple(sorted(active.items())) if active is not None else None
+    env_key = tuple(os.environ.get(k) for k in _PLANNER_ENV_KEYS)
+    return active_key, env_key
 
 
 def _resolve_remote_window(
@@ -4374,7 +4395,7 @@ def open_remote(
                 window = _resolve_remote_window(
                     eff_max_concurrency,
                     eff_chunk_bytes,
-                    message_count=len(matched),
+                    message_count=max(len(matched), len(coalesced)),
                     compressed_bytes_per_message=avg_msg_bytes,
                 )
             if window > 1 and executor is None:
@@ -4607,7 +4628,7 @@ async def open_remote_async(
     window = _resolve_remote_window(
         max_concurrency,
         eff_chunk_bytes,
-        message_count=len(matched),
+        message_count=None if is_sliced else len(matched),
         compressed_bytes_per_message=avg_msg_bytes,
     )
 
@@ -7475,8 +7496,8 @@ class HttpRangeSource:
         self._executor_workers: int = 0
         self._executor_in_use: int = 0
         self._closed = False
-        self._window_cache: dict[tuple[tuple[tuple[str, Any], ...] | None, int, int], int] = {}
-        self._chunk_bytes_cache: dict[tuple[tuple[tuple[str, Any], ...] | None, int], int] = {}
+        self._window_cache: dict[tuple[_PlannerBudgetKey, int, int], int] = {}
+        self._chunk_bytes_cache: dict[tuple[_PlannerBudgetKey, int], int] = {}
         provider = header_provider
         if provider is None and aws_sigv4:
             provider = _make_sigv4_header_provider(aws_sigv4)
@@ -7511,11 +7532,11 @@ class HttpRangeSource:
     def _resolve_effective_chunk_bytes_cached(
         self,
         max_chunk_bytes: int,
-    ) -> tuple[int, tuple[tuple[str, Any], ...] | None]:
+    ) -> tuple[int, _PlannerBudgetKey]:
         chunk_b = max(1, int(max_chunk_bytes))
         budget_key = _current_budget_cache_key()
-        if budget_key is None:
-            return chunk_b, None
+        if budget_key[0] is None:
+            return chunk_b, budget_key
         cache_key = (budget_key, chunk_b)
         with self._state_lock:
             cached = self._chunk_bytes_cache.get(cache_key)
@@ -7530,7 +7551,7 @@ class HttpRangeSource:
 
     def _resolve_cached_window(
         self,
-        budget_key: tuple[tuple[str, Any], ...] | None,
+        budget_key: _PlannerBudgetKey,
         eff_conc: int,
         eff_chunk_bytes: int,
         *,
@@ -7620,7 +7641,12 @@ class HttpRangeSource:
             return results
         if len(non_empty) == 1:
             idx, off, ln = non_empty[0]
-            results[idx] = self.read_range(off, ln)
+            buf = self.read_range(off, ln)
+            if len(buf) < ln:
+                raise OSError(
+                    f"short HTTP Range response for bytes={off}-{off + ln - 1}: expected {ln}, got {len(buf)}"
+                )
+            results[idx] = buf[:ln]
             return results
         eff_chunk_bytes, active_budget_key = self._resolve_effective_chunk_bytes_cached(max_chunk_bytes)
         coalesced = coalesce_ranges(non_empty, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes)

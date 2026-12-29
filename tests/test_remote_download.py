@@ -2073,7 +2073,26 @@ def test_remote_window_planner_short_circuit_and_budget_aware_cache(
             assert src.read_ranges(spans, max_gap_bytes=0) == msgs
             assert len(plan_calls) == 2
 
-        # 6. open_remote and download_remote_grib skip plan_io_budget for mc=1 or single coalesced pull.
+            # 6. Mutating a planner env override invalidates _window_cache and re-invokes plan_io_budget.
+            seen_env: list[str | None] = []
+            prev_spy = gribx_planner.plan_io_budget
+
+            def _env_spy(*args: Any, **kwargs: Any) -> Any:
+                seen_env.append(os.environ.get("GRIBX_MAX_MEM_BYTES"))
+                return prev_spy(*args, **kwargs)
+
+            monkeypatch.setattr(gribx_planner, "plan_io_budget", _env_spy)
+            monkeypatch.setenv("GRIBX_MAX_MEM_BYTES", str(2 * 1024 * 1024))
+            assert src.read_ranges(spans, max_gap_bytes=0) == msgs
+            assert seen_env == [str(2 * 1024 * 1024)]
+            assert len(plan_calls) == 3
+            # Repeating with the same env override hits cache with zero extra planner probes.
+            assert src.read_ranges(spans, max_gap_bytes=0) == msgs
+            assert len(plan_calls) == 3
+            monkeypatch.delenv("GRIBX_MAX_MEM_BYTES")
+            monkeypatch.setattr(gribx_planner, "plan_io_budget", _spy_plan_io_budget)
+
+        # 7. open_remote and download_remote_grib skip plan_io_budget for mc=1 or single coalesced pull.
         plan_calls.clear()
         ds_mc1 = gribx.open_remote(url, entries=entries, max_gap_bytes=0, max_concurrency=1)
         ds_mc1.close()
@@ -2084,6 +2103,136 @@ def test_remote_window_planner_short_circuit_and_budget_aware_cache(
         out_single = tmp_path / "single_coalesced.grib2"
         gribx.download_remote_grib(url, out_single, entries=entries, max_gap_bytes=1024, max_concurrency=4)
         assert len(plan_calls) == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_single_message_sliced_pull_concurrency_and_single_range_bounds() -> None:
+    # 1. Single-message regional slice yields multiple disjoint Section 7 ranges and runs concurrently.
+    msg = _encode_msg(
+        ni=64,
+        nj=20,
+        short_name="t",
+        level=500,
+        type_of_level="isobaricInhPa",
+        seed=71,
+        packing="simple",
+        bits_per_value=16,
+    )
+    entries = [
+        {
+            "shortName": "t",
+            "typeOfLevel": "isobaricInhPa",
+            "level": 500,
+            "_offset": 0,
+            "_length": len(msg),
+        }
+    ]
+    lock = threading.Lock()
+    state = {"in_flight": 0, "max_in_flight": 0}
+
+    def _sync_fetcher(_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
+        assert byte_range is not None
+        with lock:
+            state["in_flight"] += 1
+            state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+        try:
+            time.sleep(0.02)
+            return msg[byte_range[0] : byte_range[1] + 1]
+        finally:
+            with lock:
+                state["in_flight"] -= 1
+
+    async def _async_fetcher(_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
+        assert byte_range is not None
+        state["in_flight"] += 1
+        state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+        try:
+            await asyncio.sleep(0.02)
+            return msg[byte_range[0] : byte_range[1] + 1]
+        finally:
+            state["in_flight"] -= 1
+
+    url = "https://example.invalid/single_sliced.grib2"
+    ds_ref = gribx.open_remote(
+        url,
+        entries=entries,
+        fetcher=lambda _u, rng: msg[rng[0] : rng[1] + 1],
+        lat_slice=slice(60.0, -60.0),
+        lon_slice=slice(30.0, 90.0),
+        max_gap_bytes=0,
+        prefix_bytes=256,
+        max_concurrency=1,
+    )
+
+    state["in_flight"] = 0
+    state["max_in_flight"] = 0
+    ds_sync, st_sync = gribx.open_remote_with_stats(
+        url,
+        entries=entries,
+        fetcher=_sync_fetcher,
+        lat_slice=slice(60.0, -60.0),
+        lon_slice=slice(30.0, 90.0),
+        max_gap_bytes=0,
+        prefix_bytes=256,
+        max_concurrency=4,
+    )
+    assert st_sync.ranges_after >= 4
+    assert state["max_in_flight"] >= 2
+    assert state["max_in_flight"] <= 4
+    np.testing.assert_allclose(ds_sync["t"].values, ds_ref["t"].values, rtol=0.0, atol=0.0)
+    ds_sync.close()
+
+    state["in_flight"] = 0
+    state["max_in_flight"] = 0
+    ds_async, st_async = asyncio.run(
+        gribx.open_remote_async_with_stats(
+            url,
+            entries=entries,
+            fetcher=_async_fetcher,
+            lat_slice=slice(60.0, -60.0),
+            lon_slice=slice(30.0, 90.0),
+            max_gap_bytes=0,
+            prefix_bytes=256,
+            max_concurrency=4,
+        )
+    )
+    assert st_async.ranges_after >= 4
+    assert state["max_in_flight"] >= 2
+    assert state["max_in_flight"] <= 4
+    np.testing.assert_allclose(ds_async["t"].values, ds_ref["t"].values, rtol=0.0, atol=0.0)
+    ds_async.close()
+    ds_ref.close()
+
+    # 2. Single-range HttpRangeSource.read_ranges validates short reads and slices oversize payloads.
+    mode = {"kind": "short"}
+
+    class _EdgeRangeHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:
+            payload = b"12345" if mode["kind"] == "short" else b"0123456789EXTRA"
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes 0-{len(payload) - 1}/100")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = _QuietHTTPServer(("127.0.0.1", 0), _EdgeRangeHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    edge_url = f"http://127.0.0.1:{server.server_address[1]}/edge.grib2"
+    try:
+        with gribx.HttpRangeSource(edge_url, max_concurrency=4) as src:
+            mode["kind"] = "short"
+            with pytest.raises(OSError, match="short HTTP Range response"):
+                src.read_ranges([(0, 10)], max_gap_bytes=0)
+
+            mode["kind"] = "oversize"
+            got = src.read_ranges([(0, 10)], max_gap_bytes=0)
+            assert got == [b"0123456789"]
     finally:
         server.shutdown()
         server.server_close()
