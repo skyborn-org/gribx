@@ -130,7 +130,12 @@ fn decode_err_to_py(py: Python<'_>, err: DecodeError) -> PyErr {
             msg_len,
             sub_index,
         } => {
-            let py_err = UnsupportedPackingError::new_err(msg);
+            let enriched = format!(
+                "Cannot decode this GRIB{edition} message with the built-in pure-Rust decoder because packing '{packing_type}' is not supported. \
+                 Retry with fallback=\"eccodes\" (install optional support with `pip install gribx[eccodes]`). \
+                 Details: {msg}"
+            );
+            let py_err = UnsupportedPackingError::new_err(enriched);
             let val = py_err.value(py);
             let _ = val.setattr("edition", edition);
             let _ = val.setattr("packing_type", packing_type);
@@ -147,7 +152,12 @@ fn decode_err_to_py(py: Python<'_>, err: DecodeError) -> PyErr {
             msg_len,
             sub_index,
         } => {
-            let py_err = PrecisionLimitError::new_err(msg);
+            let enriched = format!(
+                "Cannot decode this GRIB message with the built-in pure-Rust decoder because its bit depth (bitsPerValue={bits_per_value}) exceeds the supported precision limit ({max_supported}). \
+                 Retry with fallback=\"eccodes\" (install optional support with `pip install gribx[eccodes]`). \
+                 Details: {msg}"
+            );
+            let py_err = PrecisionLimitError::new_err(enriched);
             let val = py_err.value(py);
             let _ = val.setattr("bits_per_value", bits_per_value);
             let _ = val.setattr("max_supported", max_supported);
