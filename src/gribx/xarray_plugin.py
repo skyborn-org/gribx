@@ -11,20 +11,24 @@ import tarfile
 import urllib.parse
 import zipfile
 import zlib
-from collections.abc import Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
 import xarray as xr
 from xarray.backends.common import AbstractDataStore, BackendArray, BackendEntrypoint
 
-from . import hypercube
+from . import _gribx_rs, hypercube
 
 _GRIB_EXTENSIONS = {".grib", ".grib1", ".grib2", ".grb", ".grb1", ".grb2"}
 _COMPRESSED_EXTENSIONS = frozenset({".gz", ".zst"})
 _GRIB_HEADER_PROBE_BYTES = 4096
-_COMPRESSED_PROBE_BYTES = 64 * 1024
 _TAR_BLOCK_SIZE = 512
+_INITIAL_DECOMPRESSED_PROBE_BYTES = _TAR_BLOCK_SIZE + _GRIB_HEADER_PROBE_BYTES
+_COMPRESSED_TAR_PROBE_BYTES = 1024 * 1024
+_ZSTD_STREAM_INPUT_PROBE_BYTES = 256 * 1024
+_ZSTD_TAR_STREAM_INPUT_PROBE_BYTES = 2 * 1024 * 1024
+_MAX_ZSTD_SKIPPABLE_FRAMES = 16
 _MAX_ARCHIVE_MEMBER_PROBES = 16
 _MAX_ZIP_ENTRY_SCAN = 4096
 _ZIP_LFH_SIG = b"PK\x03\x04"
@@ -46,16 +50,32 @@ def _has_grib_extension(path: str) -> bool:
     return False
 
 
+def _is_grib_header_at(buf: bytes | bytearray | memoryview, idx: int) -> bool:
+    """Validate GRIB1 (>=12 B, length >=12) or GRIB2 (>=16 B, reserved 0x0000, length >=16) Section 0."""
+    rem = len(buf) - idx
+    if rem < 12 or buf[idx : idx + 4] != b"GRIB":
+        return False
+    edition = buf[idx + 7]
+    if edition == 2:
+        if rem < 16 or buf[idx + 4] != 0 or buf[idx + 5] != 0:
+            return False
+        return int.from_bytes(buf[idx + 8 : idx + 16], "big") >= 16
+    if edition == 1:
+        raw_len = (buf[idx + 4] << 16) | (buf[idx + 5] << 8) | buf[idx + 6]
+        return raw_len >= 12
+    return False
+
+
 def _prefix_has_grib_header(prefix: bytes | bytearray | memoryview) -> bool:
-    """Scan up to ``_GRIB_HEADER_PROBE_BYTES`` for ``b'GRIB'`` with edition 1 or 2 at ``offset + 7``."""
+    """Scan up to ``_GRIB_HEADER_PROBE_BYTES`` for a valid GRIB1 or GRIB2 Section 0 header."""
     buf = bytes(prefix[:_GRIB_HEADER_PROBE_BYTES])
-    limit = len(buf) - 8
+    limit = len(buf) - 12
     start = 0
     while start <= limit:
         idx = buf.find(b"GRIB", start)
         if idx < 0 or idx > limit:
             return False
-        if buf[idx + 7] in (1, 2):
+        if _is_grib_header_at(buf, idx):
             return True
         start = idx + 4
     return False
@@ -86,7 +106,7 @@ def _is_tar_header_block(block: bytes) -> bool:
 
 def _detect_container_kind(head: bytes) -> str | None:
     """Mirror ``detect_container_kind_from_prefix`` in ``rust/gribx-core/src/archive.rs``."""
-    if head[:4] == b"GRIB":
+    if _is_grib_header_at(head, 0):
         return None
     if head[:4] in (_ZIP_LFH_SIG, _ZIP_EOCD_SIG):
         return "zip"
@@ -114,8 +134,15 @@ def _zip_stream_has_grib(stream: Any) -> bool:
                 try:
                     with zf.open(info, "r") as member:
                         head = member.read(_GRIB_HEADER_PROBE_BYTES)
-                except (zipfile.BadZipFile, RuntimeError, EOFError, OSError, zlib.error):
-                    return False
+                except (
+                    zipfile.BadZipFile,
+                    NotImplementedError,
+                    RuntimeError,
+                    EOFError,
+                    OSError,
+                    zlib.error,
+                ):
+                    continue
                 if _prefix_has_grib_header(head):
                     return True
     except (zipfile.BadZipFile, RuntimeError, EOFError, OSError, zlib.error):
@@ -154,35 +181,249 @@ def _tar_stream_has_grib(stream: Any) -> bool:
     return False
 
 
-def _decompressed_prefix_has_grib(decompressed: bytes) -> bool:
-    if len(decompressed) >= _TAR_BLOCK_SIZE and _is_tar_header_block(decompressed[:_TAR_BLOCK_SIZE]):
-        with io.BytesIO(decompressed) as tar_buf:
-            return _tar_stream_has_grib(tar_buf)
-    return _prefix_has_grib_header(decompressed)
+class _BoundedPrefixStream:
+    """Streaming file-like wrapper prepending a probed prefix and enforcing a byte budget."""
+
+    def __init__(self, prefix: bytes, stream: Any, remaining_budget: int) -> None:
+        self._prefix = prefix
+        self._pos = 0
+        self._stream = stream
+        self.remaining = max(0, remaining_budget)
+
+    def read(self, size: int = -1) -> bytes:
+        out = bytearray()
+        if self._pos < len(self._prefix):
+            if size < 0:
+                take = len(self._prefix) - self._pos
+            else:
+                take = min(size, len(self._prefix) - self._pos)
+            out.extend(self._prefix[self._pos : self._pos + take])
+            self._pos += take
+            if size >= 0 and len(out) >= size:
+                return bytes(out)
+        if self.remaining <= 0:
+            return bytes(out)
+        need = self.remaining if size < 0 else min(size - len(out), self.remaining)
+        if need <= 0:
+            return bytes(out)
+        chunk = self._stream.read(need)
+        if chunk:
+            self.remaining -= len(chunk)
+            out.extend(chunk)
+        return bytes(out)
+
+
+def _tar_streaming_has_grib(prefix: bytes, stream: Any, max_bytes: int) -> bool:
+    """Inspect a compressed TAR stream sequentially within a strict decompressed byte budget."""
+    bounded: Any = _BoundedPrefixStream(prefix, stream, max_bytes - len(prefix))
+    try:
+        with tarfile.open(fileobj=bounded, mode="r|", bufsize=_GRIB_HEADER_PROBE_BYTES) as tf:
+            probed = 0
+            while probed < _MAX_ARCHIVE_MEMBER_PROBES:
+                try:
+                    member = tf.next()
+                except (tarfile.TarError, EOFError, OSError, zlib.error):
+                    return False
+                if member is None:
+                    return False
+                if not member.isfile():
+                    if member.size > bounded.remaining:
+                        return False
+                    continue
+                if _has_grib_extension(member.name):
+                    return True
+                probed += 1
+                read_len = 0
+                try:
+                    extracted = tf.extractfile(member)
+                    if extracted is not None:
+                        with extracted:
+                            head = extracted.read(_GRIB_HEADER_PROBE_BYTES)
+                        read_len = len(head)
+                        if _prefix_has_grib_header(head):
+                            return True
+                except (tarfile.TarError, EOFError, OSError, zlib.error):
+                    return False
+                # Bail out before advancing past a single member larger than the remaining budget.
+                unconsumed = max(0, member.size - read_len)
+                if unconsumed > bounded.remaining:
+                    return False
+    except (tarfile.TarError, EOFError, OSError, zlib.error):
+        return False
+    return False
+
+
+def _tar_first_member_decision(prefix: bytes, max_bytes: int) -> bool | None:
+    """Inspect the first TAR member from a small decompressed prefix.
+
+    Returns ``True`` if member 0 is GRIB, ``False`` if member 0 alone exceeds ``max_bytes``
+    or ends the archive, or ``None`` if scanning subsequent members within ``max_bytes`` is needed.
+    """
+    try:
+        with io.BytesIO(prefix) as tar_buf:
+            with tarfile.open(fileobj=tar_buf, mode="r:") as tf:
+                member = tf.next()
+                if member is None:
+                    return False
+                if member.isfile():
+                    if _has_grib_extension(member.name):
+                        return True
+                    extracted = tf.extractfile(member)
+                    if extracted is not None:
+                        with extracted:
+                            head = extracted.read(_GRIB_HEADER_PROBE_BYTES)
+                        if _prefix_has_grib_header(head):
+                            return True
+                if member.size > max_bytes:
+                    return False
+    except (tarfile.TarError, EOFError, OSError):
+        return None
+    return None
 
 
 def _gzip_stream_has_grib(stream: Any) -> bool:
     try:
         with gzip.GzipFile(fileobj=stream, mode="rb") as gz:
-            decompressed = gz.read(_COMPRESSED_PROBE_BYTES)
+            first = gz.read(_INITIAL_DECOMPRESSED_PROBE_BYTES)
+            if len(first) >= _TAR_BLOCK_SIZE and _is_tar_header_block(first[:_TAR_BLOCK_SIZE]):
+                return _tar_streaming_has_grib(first, gz, _COMPRESSED_TAR_PROBE_BYTES)
+            return _prefix_has_grib_header(first)
     except (OSError, EOFError, zlib.error):
         return False
-    return _decompressed_prefix_has_grib(decompressed)
 
 
-def _zstd_stream_has_grib(stream: Any) -> bool:
+def _open_python_zstd_stream(stream: Any) -> Any | None:
+    """Return a streaming ZSTD reader from stdlib ``compression.zstd`` (3.14+) or optional ``zstandard``."""
     try:
         py_zstd = importlib.import_module("compression.zstd")
     except ImportError:
+        py_zstd = None
+    if py_zstd is not None:
+        return py_zstd.open(stream, "rb")
+    try:
+        zstandard = importlib.import_module("zstandard")
+    except ImportError:
+        return None
+    return zstandard.ZstdDecompressor().stream_reader(stream, closefd=False)
+
+
+def _skip_zstd_skippable_frames(stream: Any) -> None:
+    """Advance past leading RFC 8878 skippable frames on a seekable stream."""
+    for _ in range(_MAX_ZSTD_SKIPPABLE_FRAMES):
+        hdr = stream.read(8)
+        if len(hdr) < 8:
+            stream.seek(-len(hdr), os.SEEK_CUR)
+            return
+        magic = int.from_bytes(hdr[:4], "little")
+        if (magic & _ZSTD_SKIPPABLE_MASK) != _ZSTD_SKIPPABLE_BASE:
+            stream.seek(-8, os.SEEK_CUR)
+            return
+        frame_size = int.from_bytes(hdr[4:8], "little")
+        stream.seek(frame_size, os.SEEK_CUR)
+
+
+def _zstd_prefix_via_rust(
+    source: str | bytes | bytearray | memoryview,
+    max_bytes: int,
+    *,
+    allow_truncated: bool = False,
+) -> bytes | None:
+    rs_fn = getattr(_gribx_rs, "decompress_zstd_prefix", None)
+    if rs_fn is None:
+        return None
+    try:
+        return bytes(rs_fn(source, max_bytes, allow_truncated))
+    except Exception:
+        return None
+
+
+def _zstd_source_has_grib(source: str | bytes | bytearray | memoryview) -> bool:
+    """Probe a ZSTD file path or zero-copy buffer via bounded Rust decompression."""
+    rs_fn = getattr(_gribx_rs, "decompress_zstd_prefix", None)
+    if rs_fn is not None:
+        first = _zstd_prefix_via_rust(source, _INITIAL_DECOMPRESSED_PROBE_BYTES)
+        if first is None:
+            return False
+        if len(first) >= _TAR_BLOCK_SIZE and _is_tar_header_block(first[:_TAR_BLOCK_SIZE]):
+            decision = _tar_first_member_decision(first, _COMPRESSED_TAR_PROBE_BYTES)
+            if decision is not None:
+                return decision
+            expanded = _zstd_prefix_via_rust(source, _COMPRESSED_TAR_PROBE_BYTES)
+            if expanded is None:
+                return False
+            with io.BytesIO(expanded) as tar_buf:
+                return _tar_stream_has_grib(tar_buf)
+        return _prefix_has_grib_header(first)
+
+    if isinstance(source, str):
+        try:
+            with open(source, "rb") as f:
+                return _zstd_stream_has_grib(f)
+        except OSError:
+            return False
+    with io.BytesIO(source) as bio:
+        return _zstd_stream_has_grib(bio)
+
+
+def _zstd_stream_has_grib(stream: Any) -> bool:
+    if isinstance(stream, io.BytesIO):
+        pos = stream.tell()
+        with stream.getbuffer() as view:
+            return _zstd_source_has_grib(view[pos:])
+
+    rs_fn = getattr(_gribx_rs, "decompress_zstd_prefix", None)
+    if rs_fn is not None:
+        try:
+            _skip_zstd_skippable_frames(stream)
+            data_pos = stream.tell()
+            chunk = stream.read(_ZSTD_STREAM_INPUT_PROBE_BYTES)
+        except Exception:
+            return False
+        if not isinstance(chunk, (bytes, bytearray)) or not chunk:
+            return False
+        first = _zstd_prefix_via_rust(
+            bytes(chunk),
+            _INITIAL_DECOMPRESSED_PROBE_BYTES,
+            allow_truncated=(len(chunk) == _ZSTD_STREAM_INPUT_PROBE_BYTES),
+        )
+        if first is None:
+            return False
+        if len(first) >= _TAR_BLOCK_SIZE and _is_tar_header_block(first[:_TAR_BLOCK_SIZE]):
+            decision = _tar_first_member_decision(first, _COMPRESSED_TAR_PROBE_BYTES)
+            if decision is not None:
+                return decision
+            try:
+                stream.seek(data_pos)
+                tar_chunk = stream.read(_ZSTD_TAR_STREAM_INPUT_PROBE_BYTES)
+            except Exception:
+                return False
+            if not isinstance(tar_chunk, (bytes, bytearray)) or not tar_chunk:
+                return False
+            expanded = _zstd_prefix_via_rust(
+                bytes(tar_chunk),
+                _COMPRESSED_TAR_PROBE_BYTES,
+                allow_truncated=(len(tar_chunk) == _ZSTD_TAR_STREAM_INPUT_PROBE_BYTES),
+            )
+            if expanded is None:
+                return False
+            with io.BytesIO(expanded) as tar_buf:
+                return _tar_stream_has_grib(tar_buf)
+        return _prefix_has_grib_header(first)
+
+    reader = _open_python_zstd_stream(stream)
+    if reader is None:
         return False
     try:
-        with py_zstd.open(stream, "rb") as zf:
-            decompressed = zf.read(_COMPRESSED_PROBE_BYTES)
+        with reader:
+            first = reader.read(_INITIAL_DECOMPRESSED_PROBE_BYTES)
+            if not isinstance(first, (bytes, bytearray)):
+                return False
+            first_bytes = bytes(first)
+            if len(first_bytes) >= _TAR_BLOCK_SIZE and _is_tar_header_block(first_bytes[:_TAR_BLOCK_SIZE]):
+                return _tar_streaming_has_grib(first_bytes, reader, _COMPRESSED_TAR_PROBE_BYTES)
+            return _prefix_has_grib_header(first_bytes)
     except Exception:
         return False
-    if not isinstance(decompressed, (bytes, bytearray)):
-        return False
-    return _decompressed_prefix_has_grib(bytes(decompressed))
 
 
 def _probe_container_stream(stream: Any, kind: str) -> bool:
@@ -197,18 +438,34 @@ def _probe_container_stream(stream: Any, kind: str) -> bool:
     return False
 
 
-def _probe_bytes(data: bytes | bytearray) -> bool:
-    head = bytes(data[:_GRIB_HEADER_PROBE_BYTES])
-    if len(head) >= 8 and head[:4] == b"GRIB" and head[7] in (1, 2):
+def _probe_head_or_container(head: bytes, probe_container: Callable[[str], bool]) -> bool:
+    if _is_grib_header_at(head, 0):
         return True
     kind = _detect_container_kind(head)
     if kind is not None:
-        with io.BytesIO(data) as bio:
-            return _probe_container_stream(bio, kind)
+        return probe_container(kind)
     return _prefix_has_grib_header(head)
 
 
-def _probe_seekable_stream(stream: Any) -> bool:
+def _probe_buffer(data: bytes | bytearray | memoryview) -> bool:
+    try:
+        head = bytes(data[:_GRIB_HEADER_PROBE_BYTES])
+    except Exception:
+        return False
+
+    def _probe(kind: str) -> bool:
+        if kind == "zstd":
+            return _zstd_source_has_grib(data)
+        try:
+            with io.BytesIO(data) as bio:
+                return _probe_container_stream(bio, kind)
+        except Exception:
+            return False
+
+    return _probe_head_or_container(head, _probe)
+
+
+def _probe_seekable_stream(stream: Any, *, path_hint: str | None = None) -> bool:
     pos: int | None = None
     try:
         pos = stream.tell()
@@ -216,13 +473,14 @@ def _probe_seekable_stream(stream: Any) -> bool:
         if not isinstance(head, (bytes, bytearray)):
             return False
         head_bytes = bytes(head)
-        if len(head_bytes) >= 8 and head_bytes[:4] == b"GRIB" and head_bytes[7] in (1, 2):
-            return True
-        kind = _detect_container_kind(head_bytes)
-        if kind is not None:
+
+        def _probe(kind: str) -> bool:
+            if kind == "zstd" and path_hint is not None and pos == 0:
+                return _zstd_source_has_grib(path_hint)
             stream.seek(pos)
             return _probe_container_stream(stream, kind)
-        return _prefix_has_grib_header(head_bytes)
+
+        return _probe_head_or_container(head_bytes, _probe)
     except Exception:
         return False
     finally:
@@ -738,35 +996,20 @@ class GribxBackendEntrypoint(BackendEntrypoint):
     )
 
     def guess_can_open(self, filename_or_obj: Any) -> bool:
-        if isinstance(filename_or_obj, (bytes, bytearray)):
-            return _probe_bytes(filename_or_obj)
-        if isinstance(filename_or_obj, memoryview):
-            try:
-                with filename_or_obj[:_GRIB_HEADER_PROBE_BYTES] as head_view:
-                    head = head_view.tobytes()
-            except Exception:
-                return False
-            if len(head) >= 8 and head[:4] == b"GRIB" and head[7] in (1, 2):
-                return True
-            kind = _detect_container_kind(head)
-            if kind is not None:
-                try:
-                    with io.BytesIO(filename_or_obj) as bio:
-                        return _probe_container_stream(bio, kind)
-                except Exception:
-                    return False
-            return _prefix_has_grib_header(head)
+        if isinstance(filename_or_obj, (bytes, bytearray, memoryview)):
+            return _probe_buffer(filename_or_obj)
         if isinstance(filename_or_obj, io.BytesIO):
             if filename_or_obj.closed:
                 return False
             pos = filename_or_obj.tell()
             with filename_or_obj.getbuffer() as view:
                 head = view[pos : pos + _GRIB_HEADER_PROBE_BYTES].tobytes()
-            if len(head) >= 8 and head[:4] == b"GRIB" and head[7] in (1, 2):
-                return True
-            kind = _detect_container_kind(head)
-            if kind is not None:
+
+            def _probe_bio(kind: str) -> bool:
                 try:
+                    if kind == "zstd":
+                        with filename_or_obj.getbuffer() as view:
+                            return _zstd_source_has_grib(view[pos:])
                     if pos == 0:
                         return _probe_container_stream(filename_or_obj, kind)
                     with filename_or_obj.getbuffer() as view:
@@ -777,7 +1020,8 @@ class GribxBackendEntrypoint(BackendEntrypoint):
                 finally:
                     if not filename_or_obj.closed:
                         filename_or_obj.seek(pos)
-            return _prefix_has_grib_header(head)
+
+            return _probe_head_or_container(head, _probe_bio)
         if hypercube.is_remote_url(filename_or_obj):
             raw_url = str(filename_or_obj)
             if "::" in raw_url.split("://", 1)[0]:
@@ -799,7 +1043,7 @@ class GribxBackendEntrypoint(BackendEntrypoint):
             return True
         try:
             with open(path_str, "rb") as f:
-                return _probe_seekable_stream(f)
+                return _probe_seekable_stream(f, path_hint=path_str)
         except OSError:
             return False
 

@@ -834,6 +834,11 @@ def write_grib_from_template_file(
     compression_level: int | None = None,
     progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
 ) -> int | tuple[int, list[JumpInfo]]: ...
+def decompress_zstd_prefix(
+    source: str | bytes | bytearray | memoryview,
+    max_bytes: int = 65536,
+    allow_truncated: bool = False,
+) -> bytes: ...
 def probe_prefix_needed_bytes(
     prefix_bytes: bytes | bytearray | memoryview,
     sub_index: int = 0,

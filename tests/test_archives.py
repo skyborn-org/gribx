@@ -604,6 +604,130 @@ def test_guess_can_open_rejects_non_grib_and_corrupted_containers(tmp_path: Path
             assert ep.guess_can_open(stream) is False
             assert stream.tell() == 0
 
-    # Incomplete GRIB magic / unsupported edition byte
+    # Incomplete GRIB magic / truncated Section 0 / unsupported edition byte
     assert ep.guess_can_open(b"GRIB") is False
-    assert ep.guess_can_open(b"GRIB\x00\x00\x00\x09") is False
+    assert ep.guess_can_open(b"GRIB\x00\x00\x00\x02") is False
+    assert ep.guess_can_open(b"GRIB\x00\x00\x10\x01") is False
+    assert ep.guess_can_open(b"GRIB\x01\x00\x00\x02" + (64).to_bytes(8, "big")) is False
+    assert ep.guess_can_open(b"GRIB\x00\x00\x00\x02" + (0).to_bytes(8, "big")) is False
+    assert ep.guess_can_open(b"GRIB\x00\x00\x00\x09" + (64).to_bytes(8, "big")) is False
+
+
+def test_guess_can_open_zstd_large_tar_sidecar_and_zip_unreadable_member(tmp_path: Path) -> None:
+    ep = gribx.GribxBackendEntrypoint()
+    msgs = _make_sample_messages()
+    raw_g2 = b"".join(msgs)
+    plain_g2 = tmp_path / "plain.grib2"
+    plain_g2.write_bytes(raw_g2)
+    ref_ds = gribx.open_dataset(plain_g2).load()
+
+    # 1. Generic .zst (no .grib2 inner suffix), raw bytes, memoryview, BytesIO, seekable stream, and .tar.zst
+    zst_grib = tmp_path / "payload.zst"
+    gribx.repack_grib(plain_g2, zst_grib, compression="zstd")
+    zst_bytes = zst_grib.read_bytes()
+
+    assert ep.guess_can_open(zst_grib) is True
+    assert ep.guess_can_open(zst_bytes) is True
+    assert ep.guess_can_open(memoryview(zst_bytes)) is True
+    with io.BytesIO(zst_bytes) as bio:
+        assert ep.guess_can_open(bio) is True
+        assert bio.tell() == 0
+    with io.BytesIO(b"PAD" + zst_bytes) as bio_off:
+        bio_off.seek(3)
+        assert ep.guess_can_open(bio_off) is True
+        assert bio_off.tell() == 3
+    with open(zst_grib, "rb") as stream:
+        assert ep.guess_can_open(stream) is True
+        assert stream.tell() == 0
+    with xr.open_dataset(zst_grib) as ds:
+        for v in ref_ds.data_vars:
+            np.testing.assert_allclose(ds[v].values, ref_ds[v].values, rtol=0, atol=0, equal_nan=True)
+
+    # Leading skippable frame + compressed GRIB2 in .zst stream
+    skippable = struct.pack("<II", _ZSTD_SEEKABLE_MAGIC, 16) + b"seek_table_bytes"
+    skip_zst = tmp_path / "skip_payload.zst"
+    skip_zst.write_bytes(skippable + zst_bytes)
+    assert ep.guess_can_open(skip_zst) is True
+    with open(skip_zst, "rb") as stream:
+        assert ep.guess_can_open(stream) is True
+        assert stream.tell() == 0
+
+    # Non-GRIB .zst compressed by Rust zstd must still return False
+    non_grib_zst_path = tmp_path / "big_non_grib.zst"
+    raw_non_grib = b"CDF\x01" + os.urandom(256 * 1024)
+    # Build a valid multi-raw-block ZSTD frame (> 64 KiB) without requiring external zstd CLI
+    frame = bytearray(b"\x28\xb5\x2f\xfd\x00\x40")
+    block_size = 64 * 1024
+    for off in range(0, len(raw_non_grib), block_size):
+        chunk = raw_non_grib[off : off + block_size]
+        is_last = 1 if (off + block_size >= len(raw_non_grib)) else 0
+        frame.extend(((len(chunk) << 3) | is_last).to_bytes(3, "little"))
+        frame.extend(chunk)
+    non_grib_zst_path.write_bytes(bytes(frame))
+    assert ep.guess_can_open(non_grib_zst_path) is False
+    assert ep.guess_can_open(bytes(frame)) is False
+    with open(non_grib_zst_path, "rb") as stream:
+        assert ep.guess_can_open(stream) is False
+        assert stream.tell() == 0
+
+    # 2. .tar.gz with >64 KiB leading README.txt before forecast.grib2 (and extensionless GRIB)
+    big_readme = b"Documentation header line.\n" * 3000  # ~81 KiB (> 64 KiB)
+    tgz_large_sidecar = tmp_path / "large_sidecar.tar.gz"
+    with tarfile.open(tgz_large_sidecar, "w:gz") as tf:
+        for name, payload in [("README.txt", big_readme), ("forecast.grib2", raw_g2)]:
+            info = tarfile.TarInfo(name=name)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    assert ep.guess_can_open(tgz_large_sidecar) is True
+    assert ep.guess_can_open(tgz_large_sidecar.read_bytes()) is True
+    with xr.open_dataset(tgz_large_sidecar) as ds:
+        for v in ref_ds.data_vars:
+            np.testing.assert_allclose(ds[v].values, ref_ds[v].values, rtol=0, atol=0, equal_nan=True)
+
+    tgz_large_sidecar_extless = tmp_path / "large_sidecar_extless.tar.gz"
+    with tarfile.open(tgz_large_sidecar_extless, "w:gz") as tf:
+        for name, payload in [("README.txt", big_readme), ("payload.bin", raw_g2)]:
+            info = tarfile.TarInfo(name=name)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    assert ep.guess_can_open(tgz_large_sidecar_extless) is True
+
+    # Non-GRIB .tar.gz whose first member is huge (> 1 MiB budget) returns False cleanly in O(1)
+    tgz_huge_non_grib = tmp_path / "huge_non_grib.tar.gz"
+    huge_payload = b"CDF\x01" + (b"\x00" * (2 * 1024 * 1024))
+    with tarfile.open(tgz_huge_non_grib, "w:gz") as tf:
+        info = tarfile.TarInfo(name="large.nc")
+        info.size = len(huge_payload)
+        tf.addfile(info, io.BytesIO(huge_payload))
+    assert ep.guess_can_open(tgz_huge_non_grib) is False
+
+    # 3. ZIP with an unsupported compression method (method=93) member before a valid GRIB2 member
+    zip_mixed_methods = tmp_path / "mixed_methods.zip"
+    with zipfile.ZipFile(zip_mixed_methods, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("unsupported.bin", b"placeholder_for_method_93")
+        zf.writestr("valid_payload.bin", raw_g2)
+    # Patch the first member's compression method to 93 (ZSTD) in both LFH and Central Directory
+    raw_zip = bytearray(zip_mixed_methods.read_bytes())
+    # LFH compression method is at offset 8..10
+    raw_zip[8:10] = struct.pack("<H", 93)
+    # Central Directory entry starts with PK\x01\x02; method is at +10..+12
+    cd_off = raw_zip.index(b"PK\x01\x02")
+    raw_zip[cd_off + 10 : cd_off + 12] = struct.pack("<H", 93)
+    zip_mixed_methods.write_bytes(bytes(raw_zip))
+    assert ep.guess_can_open(zip_mixed_methods) is True
+    assert ep.guess_can_open(bytes(raw_zip)) is True
+
+    # ZIP with an encrypted flag on member 0 followed by a readable GRIB2 member 1
+    zip_encrypted_first = tmp_path / "encrypted_first.zip"
+    with zipfile.ZipFile(zip_encrypted_first, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("secret.bin", b"not_grib_encrypted_bytes")
+        zf.writestr("readable_payload.bin", raw_g2)
+    raw_enc_zip = bytearray(zip_encrypted_first.read_bytes())
+    # Set bit 0 (encrypted flag) in LFH general purpose bit flag (offset 6..8) and CD (+8..+10)
+    raw_enc_zip[6:8] = struct.pack("<H", struct.unpack_from("<H", raw_enc_zip, 6)[0] | 0x1)
+    cd_enc_off = raw_enc_zip.index(b"PK\x01\x02")
+    raw_enc_zip[cd_enc_off + 8 : cd_enc_off + 10] = struct.pack(
+        "<H", struct.unpack_from("<H", raw_enc_zip, cd_enc_off + 8)[0] | 0x1
+    )
+    zip_encrypted_first.write_bytes(bytes(raw_enc_zip))
+    assert ep.guess_can_open(zip_encrypted_first) is True
