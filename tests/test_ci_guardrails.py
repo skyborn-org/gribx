@@ -347,3 +347,37 @@ def test_fast_verify_ci_plan_writes_github_outputs(
     assert raw["python_test"] == "true"
     assert raw["oracle_parity"] == "true"
     assert json.loads(raw["rust_os_matrix"]) == ["ubuntu-24.04"]
+
+
+def test_fast_verify_hygiene_and_rust_quality_match_ci() -> None:
+    hygiene_cmds = [
+        spec.format_display()
+        for spec in fast_verify.build_hygiene_commands(
+            base_ref="",
+            include_actionlint=True,
+            require_actionlint=True,
+        )
+    ]
+    assert any(
+        "ruff check --no-cache src tests tools .github/scripts" in cmd for cmd in hygiene_cmds
+    )
+    assert any("--python-version 3.10" in cmd and "src/gribx tools" in cmd for cmd in hygiene_cmds)
+    assert any("--python-version 3.12" in cmd and "src/gribx tools" in cmd for cmd in hygiene_cmds)
+    assert any(cmd == "actionlint" for cmd in hygiene_cmds)
+    assert any(
+        "tools/check_ci_guardrails.py" in cmd and "--cpd --cpd-threshold 0.3" in cmd
+        for cmd in hygiene_cmds
+    )
+
+    rust_cmds = [spec.format_display() for spec in fast_verify.build_rust_quality_commands()]
+    assert any("cargo fmt --all -- --check" == cmd for cmd in rust_cmds)
+    assert any("cd fuzz && cargo fmt --all -- --check" in cmd for cmd in rust_cmds)
+    assert any(
+        "RUSTDOCFLAGS='-D warnings'" in cmd
+        and "cargo doc --workspace --exclude gribx-py --all-features --no-deps" in cmd
+        for cmd in rust_cmds
+    )
+    assert any("--all-features --all-targets" in cmd for cmd in rust_cmds)
+    assert any("--no-default-features --lib --bins" in cmd for cmd in rust_cmds)
+    assert any("--manifest-path fuzz/Cargo.toml --bins" in cmd for cmd in rust_cmds)
+
