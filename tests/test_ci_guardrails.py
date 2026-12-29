@@ -320,12 +320,14 @@ def test_fast_verify_ci_plan_writes_github_outputs(
         "python_test",
         "oracle_parity",
         "full_ci",
+        "use_full_matrix",
         "rust_os_matrix",
         "python_matrix",
     }
     assert raw["rust_quality"] == "false"
     assert raw["python_test"] == "true"
     assert raw["oracle_parity"] == "true"
+    assert raw["use_full_matrix"] == "false"
     assert json.loads(raw["rust_os_matrix"]) == ["ubuntu-24.04"]
 
 

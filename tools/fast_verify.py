@@ -174,6 +174,7 @@ class VerificationPlan:
     python_test: bool
     oracle_parity: bool
     full_ci: bool
+    use_full_matrix: bool
     rust_os_matrix: tuple[str, ...]
     python_matrix: tuple[dict[str, str], ...]
     changed_files: tuple[str, ...]
@@ -190,6 +191,7 @@ class VerificationPlan:
             "python_test": _bool_str(self.python_test),
             "oracle_parity": _bool_str(self.oracle_parity),
             "full_ci": _bool_str(self.full_ci),
+            "use_full_matrix": _bool_str(self.use_full_matrix),
             "rust_os_matrix": json.dumps(list(self.rust_os_matrix), separators=(",", ":")),
             "python_matrix": json.dumps(list(self.python_matrix), separators=(",", ":")),
         }
@@ -207,6 +209,7 @@ class VerificationPlan:
             "python_test": self.python_test,
             "oracle_parity": self.oracle_parity,
             "full_ci": self.full_ci,
+            "use_full_matrix": self.use_full_matrix,
             "rust_os_matrix": list(self.rust_os_matrix),
             "python_matrix": list(self.python_matrix),
             "changed_files": list(self.changed_files),
@@ -277,6 +280,7 @@ def build_verification_plan(
             python_test=True,
             oracle_parity=True,
             full_ci=full_ci,
+            use_full_matrix=use_full_matrix,
             rust_os_matrix=rust_os_matrix,
             python_matrix=python_matrix,
             changed_files=normalized,
@@ -378,6 +382,7 @@ def build_verification_plan(
         python_test=python_test,
         oracle_parity=oracle_parity,
         full_ci=full_ci,
+        use_full_matrix=use_full_matrix,
         rust_os_matrix=rust_os_matrix,
         python_matrix=python_matrix,
         changed_files=normalized,
