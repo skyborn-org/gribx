@@ -7,7 +7,6 @@ import itertools
 import logging
 import math
 import os
-import sys
 import warnings
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, overload
@@ -40,8 +39,6 @@ def _import_xarray():
     import xarray as xr
 
     return xr
-
-sys.dont_write_bytecode = True
 
 LOG = logging.getLogger(__name__)
 

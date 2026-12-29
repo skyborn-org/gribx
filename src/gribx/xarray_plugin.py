@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import os
-import sys
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Any
 
@@ -13,8 +12,6 @@ import xarray as xr
 from xarray.backends.common import AbstractDataStore, BackendArray, BackendEntrypoint
 
 from . import hypercube
-
-sys.dont_write_bytecode = True
 
 _GRIB_EXTENSIONS = {".grib", ".grib2", ".grb", ".grb2"}
 

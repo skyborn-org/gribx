@@ -5,7 +5,6 @@ from __future__ import annotations
 import bisect
 import glob
 import os
-import sys
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from typing import Any, cast
 
@@ -23,8 +22,6 @@ from .xarray_plugin import (
     apply_preferred_chunks,
     compute_preferred_chunks,
 )
-
-sys.dont_write_bytecode = True
 
 _GEO_DIMS = frozenset({"latitude", "longitude", "y", "x", "values", "points"})
 

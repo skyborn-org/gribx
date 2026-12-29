@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import math
-import sys
 from collections.abc import Mapping
 from typing import Any
-
-sys.dont_write_bytecode = True
 
 _CRS_CACHE_MAX = 4096
 _CF_CRS_CACHE: dict[tuple[str, tuple[Any, ...]], dict[str, Any] | None] = {}

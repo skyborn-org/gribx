@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import os
 import re
-import sys
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -13,8 +12,6 @@ from . import GribIndex, _open_lightweight_grib_index
 from ._defs import defs_list_or_none
 from ._query_utils import split_top_level_commas as _split_top_level_commas
 from .filter import _compile_mars_matcher, inspect_grib
-
-sys.dont_write_bytecode = True
 
 _KEY_ALIASES: dict[str, tuple[str, ...]] = {
     "param": ("shortName", "paramId"),

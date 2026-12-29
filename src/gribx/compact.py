@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 
 from . import GribArrowArray, GribArrowStream, GribDlpackBuffer, _open_lightweight_grib_index
-
-sys.dont_write_bytecode = True
 
 
 def compact_to_masked_array(

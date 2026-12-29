@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import os
-import sys
 from collections.abc import Sequence
-
-sys.dont_write_bytecode = True
 
 
 def defs_list_or_none(

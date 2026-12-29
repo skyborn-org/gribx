@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import importlib
-import sys
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
 from pkgutil import extend_path
 from typing import TYPE_CHECKING, Any
-
-sys.dont_write_bytecode = True
 
 # Allow `PYTHONPATH=src` dev runs to discover the compiled `_gribx_rs` extension in site-packages.
 __path__ = extend_path(__path__, __name__)
