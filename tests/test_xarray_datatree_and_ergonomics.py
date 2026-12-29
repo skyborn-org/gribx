@@ -482,3 +482,85 @@ def test_grib_errors_and_log_kwargs_across_xarray_entrypoints(
     assert arr._source_spec[5] is True
     roundtripped = pickle.loads(pickle.dumps(arr))
     np.testing.assert_allclose(roundtripped[:, :], vals_t.astype(np.float32), atol=1e-2)
+
+
+def test_errors_fallback_when_grib_errors_omitted(tmp_path: Path) -> None:
+    """When grib_errors is omitted, legacy errors='raise'/'ignore' govern corrupt messages across all 4 entrypoints."""
+    from gribx.xarray_plugin import GribxDataStore
+
+    vals_t = np.linspace(250.0, 261.0, 12, dtype=np.float64).reshape(3, 4)
+    bad_prefix = b"GRIB\x00\x00\x50\x01" + b"\x00" * 32
+    msg_0 = _encode_g2_grid(
+        vals_t,
+        shortName="t",
+        typeOfLevel="isobaricInhPa",
+        level=500,
+        forecastTime=0,
+    )
+    msg_6 = _encode_g2_grid(
+        vals_t + 1.0,
+        shortName="t",
+        typeOfLevel="isobaricInhPa",
+        level=500,
+        forecastTime=6,
+    )
+    corrupt_0 = tmp_path / "legacy_corrupt_0.grib2"
+    corrupt_6 = tmp_path / "legacy_corrupt_6.grib2"
+    corrupt_0.write_bytes(bad_prefix + msg_0)
+    corrupt_6.write_bytes(bad_prefix + msg_6)
+
+    # 1. xr.open_dataset(..., engine="gribx", backend_kwargs={"errors": ...})
+    with pytest.raises((ValueError, EOFError)):
+        xr.open_dataset(
+            corrupt_0,
+            engine="gribx",
+            backend_kwargs={"errors": "raise", "cache_index": False},
+        )
+    log_xr, h_xr = _make_capture_logger("gribx.test.legacy_xr_ignore")
+    with xr.open_dataset(
+        corrupt_0,
+        engine="gribx",
+        backend_kwargs={"errors": "ignore", "log": log_xr, "cache_index": False},
+    ) as ds_xr:
+        assert "t" in ds_xr.data_vars
+    assert h_xr.records == []
+
+    # 2. GribxDataStore(..., errors=...)
+    with pytest.raises((ValueError, EOFError)):
+        GribxDataStore(corrupt_0, errors="raise", cache_index=False)
+    log_store, h_store = _make_capture_logger("gribx.test.legacy_store_ignore")
+    store_ign = GribxDataStore(corrupt_0, errors="ignore", log=log_store, cache_index=False)
+    store_ign.close()
+    assert h_store.records == []
+
+    # 3. gribx.open_datasets(..., errors=...)
+    with pytest.raises((ValueError, EOFError)):
+        gribx.open_datasets(corrupt_0, errors="raise", cache_index=False)
+    log_dss, h_dss = _make_capture_logger("gribx.test.legacy_open_datasets_ignore")
+    dss = gribx.open_datasets(corrupt_0, errors="ignore", log=log_dss, cache_index=False)
+    try:
+        assert len(dss) == 1
+    finally:
+        for ds in dss:
+            ds.close()
+    assert h_dss.records == []
+
+    # 4. gribx.open_mfdataset(..., errors=...) for both parallel=False and parallel=True
+    for parallel in (False, True):
+        with pytest.raises((ValueError, EOFError)):
+            gribx.open_mfdataset(
+                [corrupt_0, corrupt_6],
+                errors="raise",
+                parallel=parallel,
+                cache_index=False,
+            )
+        log_mf, h_mf = _make_capture_logger(f"gribx.test.legacy_mf_ignore_{parallel}")
+        with gribx.open_mfdataset(
+            [corrupt_0, corrupt_6],
+            errors="ignore",
+            log=log_mf,
+            parallel=parallel,
+            cache_index=False,
+        ) as ds_mf:
+            assert ds_mf["t"].shape == (2, 3, 4)
+        assert h_mf.records == []

@@ -529,7 +529,7 @@ def open_mfdataset(
     if skip_corrupted and "grib_errors" not in backend_kwargs:
         backend_kwargs["grib_errors"] = "warn"
     resolved_grib_errors = _resolve_grib_errors(
-        backend_kwargs.get("grib_errors", "warn"),
+        backend_kwargs.get("grib_errors"),
         backend_kwargs.get("errors", "warn"),
     )
 

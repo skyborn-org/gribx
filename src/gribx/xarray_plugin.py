@@ -215,7 +215,7 @@ class GribxDataStore(AbstractDataStore):
         squeeze: bool = True,
         time_dims: Iterable[str] = ("time", "step"),
         errors: str = "warn",
-        grib_errors: str = "warn",
+        grib_errors: str | None = None,
         log: logging.Logger | None = None,
         extra_coords: dict[str, str] | None = None,
         coords_as_attributes: dict[str, str] | None = None,
@@ -519,7 +519,7 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         squeeze: bool = True,
         time_dims: Iterable[str] = ("time", "step"),
         errors: str = "warn",
-        grib_errors: str = "warn",
+        grib_errors: str | None = None,
         log: logging.Logger | None = None,
         extra_coords: dict[str, str] = {},
         coords_as_attributes: dict[str, str] = {},
@@ -810,7 +810,7 @@ def _open_datasets_from_config(
 
     read_keys = list(bk_work.get("read_keys", ()))
     errors = bk_work.get("errors", "warn")
-    grib_errors = hypercube._resolve_grib_errors(bk_work.get("grib_errors", "warn"), errors)
+    grib_errors = hypercube._resolve_grib_errors(bk_work.get("grib_errors"), errors)
     log = bk_work.get("log", None)
     prefer_local = bk_work.get("prefer_local", False)
     definitions_path = bk_work.get("definitions_path", None)
