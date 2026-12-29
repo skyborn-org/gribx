@@ -220,8 +220,7 @@ def render_html_card(
                 body_rows.append(f"<tr>{cells}</tr>")
             if total > len(rows):
                 body_rows.append(
-                    f"<tr><td colspan='{len(cols)}' class='gx-muted'>"
-                    f"... ({total - len(rows)} more)</td></tr>"
+                    f"<tr><td colspan='{len(cols)}' class='gx-muted'>... ({total - len(rows)} more)</td></tr>"
                 )
             parts.append(
                 f"<table class='gx-table'><thead><tr>{head_cells}</tr></thead>"
