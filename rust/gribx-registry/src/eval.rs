@@ -38,62 +38,94 @@ impl<'a> FieldVal<'a> {
 
 /// Read-only field lookup interface matching `ecCodes` `grib_handle` queries.
 pub trait FieldLookup {
-    fn get(&self, key: &str) -> Option<FieldVal<'_>>;
+    fn get(&self, key: &str) -> Option<&FieldVal<'_>>;
 }
+
+static BOOT_ONE: FieldVal<'static> = FieldVal::Int(1);
+static BOOT_ZERO: FieldVal<'static> = FieldVal::Int(0);
 
 /// Concrete `HashMap`-backed field context with built-in `boot.def` constants.
 #[derive(Debug, Clone, Default)]
-pub struct FieldMap {
-    map: HashMap<String, FieldVal<'static>>,
+pub struct FieldMap<'a> {
+    map: HashMap<Cow<'a, str>, FieldVal<'a>>,
 }
 
-impl FieldMap {
+impl<'a> FieldMap<'a> {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn insert(&mut self, key: impl Into<String>, val: FieldVal<'static>) {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity(capacity),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.map.capacity()
+    }
+
+    pub fn insert(&mut self, key: impl Into<Cow<'a, str>>, val: FieldVal<'a>) {
         self.map.insert(key.into(), val);
     }
 
-    pub fn insert_int(&mut self, key: impl Into<String>, val: i64) {
+    pub fn insert_int(&mut self, key: impl Into<Cow<'a, str>>, val: i64) {
         self.map.insert(key.into(), FieldVal::Int(val));
     }
 
-    pub fn insert_str(&mut self, key: impl Into<String>, val: impl Into<String>) {
-        self.map
-            .insert(key.into(), FieldVal::Str(Cow::Owned(val.into())));
+    pub fn insert_str(&mut self, key: impl Into<Cow<'a, str>>, val: impl Into<Cow<'a, str>>) {
+        self.map.insert(key.into(), FieldVal::Str(val.into()));
     }
 
-    pub fn insert_code(&mut self, key: impl Into<String>, int: i64, abbrev: impl Into<String>) {
+    pub fn insert_code(
+        &mut self,
+        key: impl Into<Cow<'a, str>>,
+        int: i64,
+        abbrev: impl Into<Cow<'a, str>>,
+    ) {
         self.map.insert(
             key.into(),
             FieldVal::Code {
                 int,
-                abbrev: Cow::Owned(abbrev.into()),
+                abbrev: abbrev.into(),
             },
         );
     }
 
-    pub fn insert_missing(&mut self, key: impl Into<String>) {
+    pub fn insert_missing(&mut self, key: impl Into<Cow<'a, str>>) {
         self.map.insert(key.into(), FieldVal::Missing);
     }
 
-    pub fn insert_int_array(&mut self, key: impl Into<String>, arr: Vec<i64>) {
-        self.map
-            .insert(key.into(), FieldVal::IntArray(Cow::Owned(arr)));
+    pub fn insert_int_array(
+        &mut self,
+        key: impl Into<Cow<'a, str>>,
+        arr: impl Into<Cow<'a, [i64]>>,
+    ) {
+        self.map.insert(key.into(), FieldVal::IntArray(arr.into()));
     }
 }
 
-impl FieldLookup for FieldMap {
-    fn get(&self, key: &str) -> Option<FieldVal<'_>> {
+impl FieldLookup for FieldMap<'_> {
+    fn get(&self, key: &str) -> Option<&FieldVal<'_>> {
         if let Some(v) = self.map.get(key) {
-            return Some(v.clone());
+            return Some(v);
         }
         // Built-in `boot.def` virtual constants.
         match key {
-            "true" | "one" | "dummy" => Some(FieldVal::Int(1)),
-            "zero" => Some(FieldVal::Int(0)),
+            "true" | "one" | "dummy" => Some(&BOOT_ONE),
+            "zero" => Some(&BOOT_ZERO),
             _ => None,
         }
     }
@@ -151,7 +183,7 @@ pub fn eval_compact_conditions(
             CompactCond::TAG_INLINE_INT => {
                 let expected = (c.payload as i32) as i64;
                 match actual {
-                    FieldVal::Int(v) | FieldVal::Code { int: v, .. } if v == expected => {
+                    FieldVal::Int(v) | FieldVal::Code { int: v, .. } if *v == expected => {
                         weight += 1
                     }
                     _ => return None,
@@ -160,7 +192,7 @@ pub fn eval_compact_conditions(
             CompactCond::TAG_BIG_INT => {
                 let expected = aux.ints[c.payload as usize];
                 match actual {
-                    FieldVal::Int(v) | FieldVal::Code { int: v, .. } if v == expected => {
+                    FieldVal::Int(v) | FieldVal::Code { int: v, .. } if *v == expected => {
                         weight += 1
                     }
                     _ => return None,
@@ -169,8 +201,8 @@ pub fn eval_compact_conditions(
             CompactCond::TAG_FLOAT => {
                 let expected = aux.floats[c.payload as usize];
                 match actual {
-                    FieldVal::Float(v) if v == expected => weight += 1,
-                    FieldVal::Int(v) | FieldVal::Code { int: v, .. } if (v as f64) == expected => {
+                    FieldVal::Float(v) if *v == expected => weight += 1,
+                    FieldVal::Int(v) | FieldVal::Code { int: v, .. } if (*v as f64) == expected => {
                         weight += 1
                     }
                     _ => return None,
@@ -179,7 +211,7 @@ pub fn eval_compact_conditions(
             CompactCond::TAG_STR => {
                 let expected = strings.get_str(c.payload)?;
                 match actual {
-                    FieldVal::Str(ref s) | FieldVal::Code { abbrev: ref s, .. }
+                    FieldVal::Str(s) | FieldVal::Code { abbrev: s, .. }
                         if s.as_ref() == expected =>
                     {
                         weight += 1
@@ -194,7 +226,7 @@ pub fn eval_compact_conditions(
             CompactCond::TAG_INT_ARRAY => {
                 let expected = &aux.ints[c.payload as usize..c.payload as usize + c.aux as usize];
                 match actual {
-                    FieldVal::IntArray(ref actual_arr) if actual_arr.as_ref() == expected => {
+                    FieldVal::IntArray(actual_arr) if actual_arr.as_ref() == expected => {
                         weight += expected.len();
                     }
                     _ => return None,
@@ -203,7 +235,7 @@ pub fn eval_compact_conditions(
             CompactCond::TAG_ONE_OF_INT => {
                 let allowed = &aux.ints[c.payload as usize..c.payload as usize + c.aux as usize];
                 match actual {
-                    FieldVal::Int(v) | FieldVal::Code { int: v, .. } if allowed.contains(&v) => {
+                    FieldVal::Int(v) | FieldVal::Code { int: v, .. } if allowed.contains(v) => {
                         weight += 1
                     }
                     _ => return None,
@@ -213,7 +245,7 @@ pub fn eval_compact_conditions(
                 let allowed_sids =
                     &aux.strs[c.payload as usize..c.payload as usize + c.aux as usize];
                 match actual {
-                    FieldVal::Str(ref s) | FieldVal::Code { abbrev: ref s, .. } => {
+                    FieldVal::Str(s) | FieldVal::Code { abbrev: s, .. } => {
                         let matched = allowed_sids
                             .iter()
                             .any(|sid| strings.get_str(*sid) == Some(s.as_ref()));
@@ -245,14 +277,14 @@ pub fn eval_conditions(
         let actual = ctx.get(key_name)?;
         match cond {
             CondValueBin::Int(expected) => match actual {
-                FieldVal::Int(v) | FieldVal::Code { int: v, .. } if v == *expected => weight += 1,
+                FieldVal::Int(v) | FieldVal::Code { int: v, .. } if *v == *expected => weight += 1,
                 _ => return None,
             },
             CondValueBin::FloatBits(bits) => {
                 let expected = f64::from_bits(*bits);
                 match actual {
-                    FieldVal::Float(v) if v == expected => weight += 1,
-                    FieldVal::Int(v) | FieldVal::Code { int: v, .. } if (v as f64) == expected => {
+                    FieldVal::Float(v) if *v == expected => weight += 1,
+                    FieldVal::Int(v) | FieldVal::Code { int: v, .. } if (*v as f64) == expected => {
                         weight += 1
                     }
                     _ => return None,
@@ -261,7 +293,7 @@ pub fn eval_conditions(
             CondValueBin::Str(sid) => {
                 let expected = strings.get_str(*sid)?;
                 match actual {
-                    FieldVal::Str(ref s) | FieldVal::Code { abbrev: ref s, .. }
+                    FieldVal::Str(s) | FieldVal::Code { abbrev: s, .. }
                         if s.as_ref() == expected =>
                     {
                         weight += 1
@@ -274,21 +306,19 @@ pub fn eval_conditions(
                 _ => return None,
             },
             CondValueBin::IntArray(expected) => match actual {
-                FieldVal::IntArray(ref actual_arr)
-                    if actual_arr.as_ref() == expected.as_slice() =>
-                {
+                FieldVal::IntArray(actual_arr) if actual_arr.as_ref() == expected.as_slice() => {
                     weight += expected.len();
                 }
                 _ => return None,
             },
             CondValueBin::OneOfInt(allowed) => match actual {
-                FieldVal::Int(v) | FieldVal::Code { int: v, .. } if allowed.contains(&v) => {
+                FieldVal::Int(v) | FieldVal::Code { int: v, .. } if allowed.contains(v) => {
                     weight += 1
                 }
                 _ => return None,
             },
             CondValueBin::OneOfStr(allowed_sids) => match actual {
-                FieldVal::Str(ref s) | FieldVal::Code { abbrev: ref s, .. } => {
+                FieldVal::Str(s) | FieldVal::Code { abbrev: s, .. } => {
                     let matched = allowed_sids
                         .iter()
                         .any(|sid| strings.get_str(*sid) == Some(s.as_ref()));
@@ -352,5 +382,62 @@ pub fn eval_compact_rule_slice<'a, F>(
         if let Some(cnt) = eval_compact_conditions(conds, aux, keys, strings, ctx) {
             best.consider(cnt, layer_idx, idx as u32, rule.value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_map_borrows_keys_reuses_capacity_and_returns_static_boot_constants() {
+        let extra_key = String::from("customExtraKey");
+        let extra_missing_key = String::from("customMissingKey");
+        let mut ctx = FieldMap::with_capacity(32);
+        let initial_cap = ctx.capacity();
+        assert!(initial_cap >= 32);
+
+        ctx.insert_int("edition", 2);
+        ctx.insert_str("pressureUnits", "hPa");
+        ctx.insert_code("centre", 98, "ecmf");
+        ctx.insert_int(extra_key.as_str(), 42);
+        ctx.insert_missing(extra_missing_key.as_str());
+        let procs = [1i64, 2i64];
+        ctx.insert_int_array("typeOfStatisticalProcessing", &procs[..]);
+
+        assert_eq!(ctx.len(), 6);
+        assert!(!ctx.is_empty());
+        assert_eq!(ctx.get("edition"), Some(&FieldVal::Int(2)));
+        assert_eq!(
+            ctx.get("pressureUnits"),
+            Some(&FieldVal::Str(Cow::Borrowed("hPa")))
+        );
+        assert_eq!(ctx.get("centre").and_then(FieldVal::as_int), Some(98));
+        assert_eq!(ctx.get("centre").and_then(FieldVal::as_str), Some("ecmf"));
+        assert_eq!(ctx.get("customExtraKey"), Some(&FieldVal::Int(42)));
+        assert_eq!(ctx.get("customMissingKey"), Some(&FieldVal::Missing));
+        assert_eq!(
+            ctx.get("typeOfStatisticalProcessing"),
+            Some(&FieldVal::IntArray(Cow::Borrowed(&procs[..])))
+        );
+
+        // Built-in boot.def constants return static references without allocation.
+        let one_true = ctx.get("true").expect("true constant");
+        let one_one = ctx.get("one").expect("one constant");
+        let one_dummy = ctx.get("dummy").expect("dummy constant");
+        let zero = ctx.get("zero").expect("zero constant");
+        assert_eq!(one_true, &FieldVal::Int(1));
+        assert_eq!(zero, &FieldVal::Int(0));
+        assert!(std::ptr::eq(one_true, one_one));
+        assert!(std::ptr::eq(one_true, one_dummy));
+        assert!(ctx.get("nonexistent").is_none());
+
+        // Clearing resets entries while preserving hash table capacity for reuse.
+        let cap_before_clear = ctx.capacity();
+        ctx.clear();
+        assert!(ctx.is_empty());
+        assert_eq!(ctx.len(), 0);
+        assert!(ctx.capacity() >= cap_before_clear);
+        assert!(ctx.get("edition").is_none());
     }
 }

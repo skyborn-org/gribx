@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use gribx_registry::time::grib1_date;
 use gribx_registry::{
     compute_g2_level_from_surfaces, compute_g2_surface_level, resolve_grib1, resolve_grib2,
-    Grib1Fields, Grib2Fields, Registry, ResolvedMetadata, StepValue,
+    ConceptCache, Grib1Fields, Grib2Fields, Registry, ResolvedMetadata, StepValue,
 };
 
 use crate::bitstream::{f32_be, signed2_opt, signed4, u16_be, u24_be, u32_be, u64_be};
@@ -800,7 +800,7 @@ impl GribFile {
         }
 
         let needs_sec2_for_tier2 = !predicate.tier2.is_empty();
-        let matches_pushdown = |i: usize| -> bool {
+        let matches_pushdown = |i: usize, concept_cache: &mut ConceptCache| -> bool {
             let sub = &self.submessages[i];
             let data = self.submessage_bytes(i);
             let logical_offset = self.logical_msg_offset(i);
@@ -808,7 +808,14 @@ impl GribFile {
                 return false;
             }
             if needs_sec2_for_tier2
-                && !eval_tier2(data, sub, reg, prefer_local_concepts, &predicate.tier2)
+                && !eval_tier2(
+                    data,
+                    sub,
+                    reg,
+                    prefer_local_concepts,
+                    &predicate.tier2,
+                    Some(concept_cache),
+                )
             {
                 return false;
             }
@@ -820,11 +827,15 @@ impl GribFile {
         {
             (0..self.submessages.len())
                 .into_par_iter()
-                .filter(|&i| matches_pushdown(i))
+                .map_init(ConceptCache::new, |concept_cache, i| {
+                    matches_pushdown(i, concept_cache).then_some(i)
+                })
+                .flatten()
                 .collect()
         } else {
+            let mut concept_cache = ConceptCache::new();
             (0..self.submessages.len())
-                .filter(|&i| matches_pushdown(i))
+                .filter(|&i| matches_pushdown(i, &mut concept_cache))
                 .collect()
         };
 
@@ -838,7 +849,7 @@ impl GribFile {
         let mut resolved_items: Vec<FilteredSubmessageMeta> = if matched_indices.len() >= 64 {
             matched_indices
                 .par_iter()
-                .map(|&i| {
+                .map_init(ConceptCache::new, |concept_cache, &i| {
                     let sub = &self.submessages[i];
                     let mut meta = extract_submessage_meta_cached(
                         self.submessage_bytes(i),
@@ -847,12 +858,14 @@ impl GribFile {
                         prefer_local_concepts,
                         read_pv,
                         Some(&caches),
+                        Some(concept_cache),
                     );
                     meta.msg_offset = self.logical_msg_offset(i);
                     FilteredSubmessageMeta { index: i, meta }
                 })
                 .collect()
         } else {
+            let mut concept_cache = ConceptCache::new();
             matched_indices
                 .iter()
                 .map(|&i| {
@@ -864,6 +877,7 @@ impl GribFile {
                         prefer_local_concepts,
                         read_pv,
                         Some(&caches),
+                        Some(&mut concept_cache),
                     );
                     meta.msg_offset = self.logical_msg_offset(i);
                     FilteredSubmessageMeta { index: i, meta }
@@ -951,7 +965,7 @@ impl GribFile {
             self.submessages
                 .par_iter()
                 .enumerate()
-                .map(|(i, sub)| {
+                .map_init(ConceptCache::new, |concept_cache, (i, sub)| {
                     let mut meta = extract_submessage_meta_cached(
                         self.submessage_bytes(i),
                         sub,
@@ -959,12 +973,14 @@ impl GribFile {
                         prefer_local_concepts,
                         read_pv,
                         Some(&caches),
+                        Some(concept_cache),
                     );
                     meta.msg_offset = self.logical_msg_offset(i);
                     meta
                 })
                 .collect()
         } else {
+            let mut concept_cache = ConceptCache::new();
             self.submessages
                 .iter()
                 .enumerate()
@@ -976,6 +992,7 @@ impl GribFile {
                         prefer_local_concepts,
                         read_pv,
                         Some(&caches),
+                        Some(&mut concept_cache),
                     );
                     meta.msg_offset = self.logical_msg_offset(i);
                     meta
@@ -2049,6 +2066,7 @@ struct MetaResolveCaches<'a> {
 pub(crate) struct FilterMetaCache {
     grids: HashMap<(u8, [u8; 16], usize, Option<u16>), GridInfo>,
     md5_hex: HashMap<[u8; 16], String>,
+    concepts: ConceptCache,
 }
 
 impl FilterMetaCache {
@@ -2056,6 +2074,7 @@ impl FilterMetaCache {
         Self {
             grids: HashMap::with_capacity(8),
             md5_hex: HashMap::with_capacity(8),
+            concepts: ConceptCache::new(),
         }
     }
 
@@ -2095,7 +2114,15 @@ impl FilterMetaCache {
             md5_hex: &self.md5_hex,
             pvs: &empty_pvs,
         };
-        extract_submessage_meta_cached(data, sub, reg, prefer_local_concepts, false, Some(&caches))
+        extract_submessage_meta_cached(
+            data,
+            sub,
+            reg,
+            prefer_local_concepts,
+            false,
+            Some(&caches),
+            Some(&mut self.concepts),
+        )
     }
 }
 
@@ -2168,7 +2195,7 @@ pub fn extract_submessage_meta(
     prefer_local_concepts: bool,
     read_pv: bool,
 ) -> SubmessageMeta {
-    extract_submessage_meta_cached(data, sub, reg, prefer_local_concepts, read_pv, None)
+    extract_submessage_meta_cached(data, sub, reg, prefer_local_concepts, read_pv, None, None)
 }
 
 fn extract_submessage_meta_cached<'a>(
@@ -2178,11 +2205,28 @@ fn extract_submessage_meta_cached<'a>(
     prefer_local_concepts: bool,
     read_pv: bool,
     caches: Option<&MetaResolveCaches<'a>>,
+    concept_cache: Option<&mut ConceptCache>,
 ) -> SubmessageMeta {
     if sub.edition == 1 {
-        extract_grib1_meta(data, sub, reg, prefer_local_concepts, read_pv, caches)
+        extract_grib1_meta(
+            data,
+            sub,
+            reg,
+            prefer_local_concepts,
+            read_pv,
+            caches,
+            concept_cache,
+        )
     } else {
-        extract_grib2_meta(data, sub, reg, prefer_local_concepts, read_pv, caches)
+        extract_grib2_meta(
+            data,
+            sub,
+            reg,
+            prefer_local_concepts,
+            read_pv,
+            caches,
+            concept_cache,
+        )
     }
 }
 
@@ -2349,6 +2393,7 @@ fn extract_grib1_meta<'a>(
     prefer_local_concepts: bool,
     read_pv: bool,
     caches: Option<&MetaResolveCaches<'a>>,
+    concept_cache: Option<&mut ConceptCache>,
 ) -> SubmessageMeta {
     let sec1 = sub.sections[1].map(|s| s.slice(data)).unwrap_or(&[]);
     let sec2 = sub.sections[2].map(|s| s.slice(data));
@@ -2398,7 +2443,10 @@ fn extract_grib1_meta<'a>(
         extra_ints: Vec::new(),
     };
 
-    let resolved = resolve_grib1(reg, &fields);
+    let resolved = match concept_cache {
+        Some(cc) => cc.resolve_grib1(reg, &fields),
+        None => resolve_grib1(reg, &fields),
+    };
     let nv = sec2
         .filter(|s| s.len() >= 6)
         .map(|s| s[3] as usize)
@@ -2550,6 +2598,7 @@ fn extract_grib2_meta<'a>(
     prefer_local_concepts: bool,
     read_pv: bool,
     caches: Option<&MetaResolveCaches<'a>>,
+    concept_cache: Option<&mut ConceptCache>,
 ) -> SubmessageMeta {
     let sec1 = sub.sections[1].map(|s| s.slice(data)).unwrap_or(&[]);
     let sec2 = sub.sections[2].map(|s| s.slice(data));
@@ -2653,7 +2702,10 @@ fn extract_grib2_meta<'a>(
         }
     }
 
-    let resolved = resolve_grib2(reg, &f);
+    let resolved = match concept_cache {
+        Some(cc) => cc.resolve_grib2(reg, &f),
+        None => resolve_grib2(reg, &f),
+    };
     let nv = f.nv.max(0) as usize;
     let grid = caches
         .and_then(|c| c.grids.get(&(2, sub.md5_grid_section, nv, None)).cloned())
@@ -3665,6 +3717,7 @@ fn eval_tier2(
     reg: &Registry,
     prefer_local_concepts: bool,
     clauses: &[(Tier2Key, FilterKeyCast, Vec<FilterScalarValue>)],
+    concept_cache: Option<&mut ConceptCache>,
 ) -> bool {
     if clauses.is_empty() {
         return true;
@@ -3751,7 +3804,10 @@ fn eval_tier2(
                 prefer_local_concepts,
                 extra_ints: Vec::new(),
             };
-            resolved_opt = Some(resolve_grib1(reg, &fields));
+            resolved_opt = Some(match concept_cache {
+                Some(cc) => cc.resolve_grib1(reg, &fields),
+                None => resolve_grib1(reg, &fields),
+            });
         }
 
         for (key, cast, choices) in clauses {
@@ -3878,7 +3934,10 @@ fn eval_tier2(
             f.product_definition_template_number = pdt;
             let _ = parse_grib2_pdt_full(pdt, &sec4[9..], sec4.len(), f.nv.max(0) as usize, &mut f);
         }
-        Some(resolve_grib2(reg, &f))
+        Some(match concept_cache {
+            Some(cc) => cc.resolve_grib2(reg, &f),
+            None => resolve_grib2(reg, &f),
+        })
     } else {
         None
     };
