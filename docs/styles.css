@@ -1240,14 +1240,6 @@ html[data-ruler-scrub="on"] {
    Responsive Adjustments
    ========================================================================== */
 
-.table-wrap:focus-visible,
-.code-pre:focus-visible,
-.mobile-nav-toggle:focus-visible,
-.topbar-nav .nav-link:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-}
-
 @media (max-width: 960px) {
   .hairline-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

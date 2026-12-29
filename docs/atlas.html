@@ -1745,6 +1745,7 @@
         padding: 6px 10px;
       }
       .map-shell { min-height: 460px; }
+      .drawer { top: 0; }
     }
   </style>
 </head>
@@ -4234,6 +4235,12 @@
       if (bd) bd.classList.add('is-open');
     }
 
+    var mapFitted = false;
+
+    function isMobileViewport() {
+      return !!(window.matchMedia && window.matchMedia('(max-width: 767px)').matches);
+    }
+
     function switchView(view, skipMinimapRaf) {
       state.view = view === 'matrix' ? 'matrix' : 'map';
       var isMap = state.view === 'map';
@@ -4261,7 +4268,12 @@
       if (state.view === 'matrix') {
         renderMatrixView();
       } else if (!skipMinimapRaf) {
-        window.requestAnimationFrame(function () { updateMinimapViewport(); });
+        if (!mapFitted) {
+          fitToViewport(false);
+          mapFitted = true;
+        } else {
+          window.requestAnimationFrame(function () { updateMinimapViewport(); });
+        }
       }
     }
 
@@ -4326,11 +4338,14 @@
       applyTheme(state.theme);
       renderConduits();
       applyLanguage(state.lang);
-      switchView(state.view, true);
       bindCanvasEvents();
-      fitToViewport(false);
-      if (window.matchMedia && window.matchMedia('(max-width: 767px)').matches) {
-        switchView('matrix');
+      if (isMobileViewport()) {
+        state.view = 'matrix';
+        switchView('matrix', true);
+      } else {
+        switchView(state.view, true);
+        fitToViewport(false);
+        mapFitted = true;
       }
 
       var viewTabs = [
@@ -4363,11 +4378,12 @@
       document.getElementById('brand-reset').addEventListener('click', function () {
         resetFilters();
         closeDrawers();
-        if (window.matchMedia && window.matchMedia('(max-width: 767px)').matches) {
-          switchView('matrix');
+        if (isMobileViewport()) {
+          if (state.view !== 'matrix') switchView('matrix', true);
         } else {
           switchView('map', true);
           fitToViewport(true);
+          mapFitted = true;
         }
       });
 
