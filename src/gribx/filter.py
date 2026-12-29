@@ -186,6 +186,7 @@ def compare_grib(
     workers: int | None = None,
     prefer_local: bool = False,
     definitions_path: Sequence[str] | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
 ) -> dict[str, Any]:
     """Compare two GRIB1/GRIB2 files in parallel (metadata and decoded data values)."""
     return compare_grib_files(
@@ -200,6 +201,7 @@ def compare_grib(
         workers=workers,
         prefer_local=prefer_local,
         definitions_path=defs_list_or_none(definitions_path),
+        progress=progress,
     )
 
 
@@ -279,6 +281,7 @@ def check_grib(
     *,
     strict: bool = False,
     workers: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
 ) -> dict[str, Any]: ...
 
 
@@ -288,6 +291,7 @@ def check_grib(
     *,
     strict: bool = False,
     workers: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
 ) -> list[dict[str, Any]]: ...
 
 
@@ -297,6 +301,7 @@ def check_grib(
     *,
     strict: bool = False,
     workers: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
 ) -> dict[str, Any] | list[dict[str, Any]]: ...
 
 
@@ -305,6 +310,7 @@ def check_grib(
     *,
     strict: bool = False,
     workers: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
 ) -> dict[str, Any] | list[dict[str, Any]]:
     """Validate GRIB1/GRIB2 structure across files, directories, globs, or bytes.
 
@@ -315,7 +321,7 @@ def check_grib(
     if isinstance(inputs, (bytes, bytearray, memoryview)):
         return validate_grib_bytes(inputs, strict=strict)
     paths, is_multi = _expand_validate_inputs(inputs)
-    reports = validate_grib_files(paths, strict=strict, workers=workers)
+    reports = validate_grib_files(paths, strict=strict, workers=workers, progress=progress)
     return reports if is_multi else reports[0]
 
 
