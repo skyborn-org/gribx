@@ -1929,41 +1929,6 @@ const PROJ_DEG2RAD: f64 = 0.017_453_292_519_943_295;
 const PROJ_PI_OVER_2: f64 = std::f64::consts::FRAC_PI_2;
 const PROJ_EPSILON: f64 = 1.0e-10;
 
-/// Port of `ecCodes` `unrotate` (`grib_geography.cc:279-330`).
-#[inline]
-fn unrotate_point(
-    inlat: f64,
-    inlon: f64,
-    angle_of_rot: f64,
-    south_pole_lat: f64,
-    south_pole_lon: f64,
-) -> (f64, f64) {
-    let latr = inlat * PROJ_DEG2RAD;
-    let lonr = inlon * PROJ_DEG2RAD;
-    let xd = lonr.cos() * latr.cos();
-    let yd = lonr.sin() * latr.cos();
-    let zd = latr.sin();
-
-    let t = -(90.0 + south_pole_lat);
-    let o = -south_pole_lon;
-
-    let sin_t = (PROJ_DEG2RAD * t).sin();
-    let cos_t = (PROJ_DEG2RAD * t).cos();
-    let sin_o = (PROJ_DEG2RAD * o).sin();
-    let cos_o = (PROJ_DEG2RAD * o).cos();
-
-    let x = cos_t * cos_o * xd + sin_o * yd + sin_t * cos_o * zd;
-    let y = -cos_t * sin_o * xd + cos_o * yd - sin_t * sin_o * zd;
-    let z = (-sin_t * xd + cos_t * zd).clamp(-1.0, 1.0);
-
-    let ret_lat = z.asin() * PROJ_RAD2DEG;
-    let ret_lon = y.atan2(x) * PROJ_RAD2DEG;
-
-    let rounded_lat = ((ret_lat * 1_000_000.0) as f32).round() as f64 / 1_000_000.0;
-    let rounded_lon = ((ret_lon * 1_000_000.0) as f32).round() as f64 / 1_000_000.0 - angle_of_rot;
-    (rounded_lat, rounded_lon)
-}
-
 /// Convert Earth `(lat_deg, lon_deg)` to NCEP rotated `(rlat_deg, rlon_deg)` around centre `(phi0, lam0)`.
 #[inline]
 fn ncep_earth_to_rotated(
@@ -2998,7 +2963,8 @@ pub fn build_grid_coordinates(grid: &GridInfo) -> Result<GridCoordinates, Decode
             if !grid.j_points_are_consecutive {
                 for &rlat in &lats_1d {
                     for &rlon in &lons_1d {
-                        let (ulat, ulon) = unrotate_point(rlat, rlon, angle, sp_lat, sp_lon);
+                        let (ulat, ulon) =
+                            crate::projections::unrotate_point(rlat, rlon, angle, sp_lat, sp_lon);
                         lats.push(ulat);
                         lons.push(ulon);
                     }
@@ -3007,7 +2973,8 @@ pub fn build_grid_coordinates(grid: &GridInfo) -> Result<GridCoordinates, Decode
                 for e in 0..nv {
                     let rlat = lats_1d[e % ny];
                     let rlon = lons_1d[e / ny];
-                    let (ulat, ulon) = unrotate_point(rlat, rlon, angle, sp_lat, sp_lon);
+                    let (ulat, ulon) =
+                        crate::projections::unrotate_point(rlat, rlon, angle, sp_lat, sp_lon);
                     lats.push(ulat);
                     lons.push(ulon);
                 }
@@ -3066,7 +3033,8 @@ pub fn build_grid_coordinates(grid: &GridInfo) -> Result<GridCoordinates, Decode
             let sp_lat = grid.lat_south_pole.unwrap_or(0.0);
             let sp_lon = grid.lon_south_pole.unwrap_or(0.0);
             for (lat, lon) in latitudes.iter_mut().zip(longitudes.iter_mut()) {
-                let (ulat, ulon) = unrotate_point(*lat, *lon, angle, sp_lat, sp_lon);
+                let (ulat, ulon) =
+                    crate::projections::unrotate_point(*lat, *lon, angle, sp_lat, sp_lon);
                 *lat = ulat;
                 *lon = ulon;
             }
