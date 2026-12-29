@@ -5,7 +5,9 @@ from __future__ import annotations
 import bisect
 import glob
 import os
+import threading
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, cast
 
 import numpy as np
@@ -59,6 +61,34 @@ def _unwrap_gribx_ondisk_array(data: Any) -> GribxOnDiskArray | None:
     return None
 
 
+def _compute_output_shape(shape: tuple[int, ...], key: tuple[Any, ...]) -> tuple[int, ...]:
+    out_shape: list[int] = []
+    for k, dim_size in zip(key, shape):
+        if isinstance(k, (int, np.integer)):
+            idx = int(k)
+            if idx < 0:
+                idx += dim_size
+            if idx < 0 or idx >= dim_size:
+                raise IndexError(f"index {k} is out of bounds for axis with size {dim_size}")
+        elif isinstance(k, slice):
+            out_shape.append(len(range(*k.indices(dim_size))))
+        else:
+            out_shape.append(len(k))
+    if len(key) < len(shape):
+        out_shape.extend(shape[len(key) :])
+    return tuple(out_shape)
+
+
+def _sub_slice_for_bucket(bucket: list[int], step: int) -> slice:
+    if len(bucket) == 1:
+        local_idx = bucket[0]
+        return slice(local_idx, local_idx + 1, 1)
+    if step > 0:
+        return slice(bucket[0], bucket[-1] + 1, step)
+    stop_val = bucket[-1] - 1 if bucket[-1] > 0 else None
+    return slice(bucket[0], stop_val, step)
+
+
 class GribxMultiFileArray(BackendArray):
     """Lazy multi-file array delegating slices across per-file ``GribxOnDiskArray``s (preserving GribJump)."""
 
@@ -73,6 +103,7 @@ class GribxMultiFileArray(BackendArray):
         self.concat_axis = concat_axis
         self.new_axis = bool(new_axis)
         self.dtype = np.result_type(*(arr.dtype for arr in self.arrays))
+        self._init_lock = threading.Lock()
         if self.new_axis:
             if concat_axis != 0:
                 raise ValueError("new_axis=True only supports concat_axis=0")
@@ -116,6 +147,7 @@ class GribxMultiFileArray(BackendArray):
         self._offsets = offsets
         self.shape = shape
         self.new_axis = bool(new_axis)
+        self._init_lock = threading.Lock()
 
     def __getitem__(self, key: xr.core.indexing.ExplicitIndexer) -> np.ndarray:
         return xr.core.indexing.explicit_indexing_adapter(
@@ -128,6 +160,48 @@ class GribxMultiFileArray(BackendArray):
     def _getitem(self, key: tuple[Any, ...]) -> np.ndarray:
         out = self._getitem_impl(key)
         return out if out.dtype == self.dtype else out.astype(self.dtype, copy=False)
+
+    def _ensure_indexes_ready(self, file_indices: Sequence[int]) -> None:
+        needs_init = any(getattr(self.arrays[f_idx], "_index", True) is None for f_idx in file_indices)
+        if not needs_init:
+            return
+        with self._init_lock:
+            for f_idx in file_indices:
+                arr = self.arrays[f_idx]
+                if getattr(arr, "_index", True) is None:
+                    _ = arr.index
+
+    def _execute_parallel_tasks(
+        self,
+        tasks: list[tuple[int, tuple[Any, ...], int, int]],
+        out_shape: tuple[int, ...],
+        out_ax: int,
+        *,
+        squeeze_new_axis: bool = False,
+    ) -> np.ndarray:
+        out: np.ndarray = np.empty(out_shape, dtype=self.dtype)
+        self._ensure_indexes_ready([f_idx for f_idx, _, _, _ in tasks])
+        prefix_slices = (slice(None),) * out_ax
+        max_workers = max(1, min(len(tasks), os.cpu_count() or 4))
+
+        def _run_task(task: tuple[int, tuple[Any, ...], int, int]) -> None:
+            f_idx, sub_key, out_start, out_end = task
+            sub = self.arrays[f_idx][sub_key]
+            if squeeze_new_axis:
+                out[out_start] = sub
+            else:
+                out[prefix_slices + (slice(out_start, out_end),)] = sub
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [executor.submit(_run_task, task) for task in tasks]
+            try:
+                for fut in as_completed(futures):
+                    fut.result()
+            except BaseException:
+                for fut in futures:
+                    fut.cancel()
+                raise
+        return out
 
     def _getitem_impl(self, key: tuple[Any, ...]) -> np.ndarray:
         if self.new_axis:
@@ -142,11 +216,14 @@ class GribxMultiFileArray(BackendArray):
                     raise IndexError(f"index {ckey} is out of bounds for axis with size {total_n}")
                 return self.arrays[idx][rest]
             assert isinstance(ckey, slice)
+            out_shape = _compute_output_shape(self.shape, key)
             indices = range(*ckey.indices(total_n))
-            if len(indices) == 0:
-                probe = self.arrays[0][rest]
-                return np.empty((0,) + probe.shape, dtype=self.dtype)
-            return np.stack([self.arrays[i][rest] for i in indices], axis=0)
+            if len(indices) == 0 or 0 in out_shape:
+                return np.empty(out_shape, dtype=self.dtype)
+            if len(indices) == 1:
+                return np.asarray(self.arrays[indices[0]][rest])[np.newaxis, ...]
+            tasks = [(f_idx, rest, out_pos, out_pos + 1) for out_pos, f_idx in enumerate(indices)]
+            return self._execute_parallel_tasks(tasks, out_shape, 0, squeeze_new_axis=True)
 
         ax = self.concat_axis
         ckey = key[ax]
@@ -165,59 +242,58 @@ class GribxMultiFileArray(BackendArray):
             return self.arrays[f_idx][prefix + (local_idx,) + suffix]
 
         assert isinstance(ckey, slice)
+        out_shape = _compute_output_shape(self.shape, key)
         start, stop, step = ckey.indices(total_ax)
         indices = range(start, stop, step)
         out_ax = sum(1 for k in prefix if not isinstance(k, (int, np.integer)))
 
-        if len(indices) == 0:
-            probe_sub = self.arrays[0][prefix + (slice(0, 0, 1),) + suffix]
-            out_shape = list(probe_sub.shape)
-            out_shape[out_ax] = 0
-            return np.empty(tuple(out_shape), dtype=self.dtype)
+        if len(indices) == 0 or 0 in out_shape:
+            return np.empty(out_shape, dtype=self.dtype)
 
+        tasks = []
         if step == 1:
             first_f = bisect.bisect_right(self._offsets, start) - 1
             last_f = bisect.bisect_right(self._offsets, stop - 1) - 1
             if first_f == last_f:
                 f_off = self._offsets[first_f]
                 return self.arrays[first_f][prefix + (slice(start - f_off, stop - f_off, 1),) + suffix]
-            pieces: list[np.ndarray] = []
+            out_pos = 0
             for f_idx in range(first_f, last_f + 1):
                 f_start = self._offsets[f_idx]
                 f_end = f_start + self.arrays[f_idx].shape[ax]
                 ov_s = max(start, f_start)
                 ov_e = min(stop, f_end)
                 if ov_s < ov_e:
-                    pieces.append(
-                        self.arrays[f_idx][prefix + (slice(ov_s - f_start, ov_e - f_start, 1),) + suffix]
-                    )
-            return pieces[0] if len(pieces) == 1 else np.concatenate(pieces, axis=out_ax)
-
-        # Strided or negative step: group contiguous runs within each file
-        pieces = []
-        if step > 0:
+                    count = ov_e - ov_s
+                    sub_key = prefix + (slice(ov_s - f_start, ov_e - f_start, 1),) + suffix
+                    tasks.append((f_idx, sub_key, out_pos, out_pos + count))
+                    out_pos += count
+        else:
+            # Strided or negative step: group monotonic runs within each file
             f_idx = bisect.bisect_right(self._offsets, indices[0]) - 1
             f_start = self._offsets[f_idx]
             f_end = f_start + self.arrays[f_idx].shape[ax]
             bucket: list[int] = []
+            out_pos = 0
             for idx in indices:
-                if idx >= f_end:
+                if idx < f_start or idx >= f_end:
                     if bucket:
-                        pieces.append(self.arrays[f_idx][prefix + (bucket,) + suffix])
+                        sub_idx = _sub_slice_for_bucket(bucket, step)
+                        tasks.append((f_idx, prefix + (sub_idx,) + suffix, out_pos, out_pos + len(bucket)))
+                        out_pos += len(bucket)
                         bucket = []
                     f_idx = bisect.bisect_right(self._offsets, idx) - 1
                     f_start = self._offsets[f_idx]
                     f_end = f_start + self.arrays[f_idx].shape[ax]
                 bucket.append(idx - f_start)
             if bucket:
-                pieces.append(self.arrays[f_idx][prefix + (bucket,) + suffix])
-        else:
-            for idx in indices:
-                f_idx = bisect.bisect_right(self._offsets, idx) - 1
-                local_idx = idx - self._offsets[f_idx]
-                sub = self.arrays[f_idx][prefix + (slice(local_idx, local_idx + 1, 1),) + suffix]
-                pieces.append(sub)
-        return pieces[0] if len(pieces) == 1 else np.concatenate(pieces, axis=out_ax)
+                sub_idx = _sub_slice_for_bucket(bucket, step)
+                tasks.append((f_idx, prefix + (sub_idx,) + suffix, out_pos, out_pos + len(bucket)))
+
+        if len(tasks) == 1:
+            only_f, only_key, _, _ = tasks[0]
+            return self.arrays[only_f][only_key]
+        return self._execute_parallel_tasks(tasks, out_shape, out_ax, squeeze_new_axis=False)
 
 
 def _find_lazy_concat_dim(
