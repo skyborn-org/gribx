@@ -8,6 +8,7 @@ import io
 import logging
 import os
 import tarfile
+import threading
 import urllib.parse
 import zipfile
 import zlib
@@ -725,12 +726,7 @@ class GribxDataStore(AbstractDataStore):
                 disambiguate_unknown=disambiguate_unknown,
                 missing_value_attr=missing_value_attr,
             )
-        elif hypercube.classify_grib_source(filename_or_obj) in (
-            "remote_url",
-            "seekable_stream",
-            "fsspec_open_file",
-            "range_source",
-        ):
+        elif hypercube.classify_grib_source(filename_or_obj) in hypercube.REMOTE_SOURCE_KINDS:
             from . import remote as _remote
 
             fbk = dict(filter_by_keys or {})
@@ -776,7 +772,7 @@ class GribxDataStore(AbstractDataStore):
                     disambiguate_unknown=disambiguate_unknown,
                     missing_value_attr=missing_value_attr,
                 )
-            except Exception:
+            except BaseException:
                 self.close()
                 raise
         else:
@@ -1366,6 +1362,61 @@ def _merge_open_kwargs(
     return bk, decode_kwargs, forward_kwargs
 
 
+class _SharedRemoteCloseManager:
+    """Thread-safe reference-counted owner for a shared ``RemoteGribIndex`` across multiple Datasets."""
+
+    def __init__(self, remote_index: Any, refcount: int) -> None:
+        self._remote_index: Any = remote_index
+        self._remaining: int = int(refcount)
+        self._lock = threading.Lock()
+
+    def release(self) -> None:
+        with self._lock:
+            self._remaining -= 1
+            if self._remaining <= 0:
+                idx = self._remote_index
+                self._remote_index = None
+            else:
+                idx = None
+        if idx is not None:
+            idx.close()
+
+
+class _SharedRemoteCloser:
+    """Picklable per-Dataset close callback releasing a shared ``RemoteGribIndex`` reference."""
+
+    def __init__(
+        self,
+        manager: _SharedRemoteCloseManager,
+        prev_close: Callable[[], None] | None = None,
+    ) -> None:
+        self._manager: _SharedRemoteCloseManager | None = manager
+        self._prev_close: Callable[[], None] | None = prev_close
+        self._closed = False
+
+    def __call__(self) -> None:
+        prev = self._prev_close
+        self._prev_close = None
+        if prev is not None:
+            prev()
+        if self._closed:
+            return
+        self._closed = True
+        mgr = self._manager
+        self._manager = None
+        if mgr is not None:
+            mgr.release()
+
+    def __getstate__(self) -> tuple[None]:
+        return (None,)
+
+    def __setstate__(self, state: tuple[None]) -> None:
+        _ = state
+        self._manager = None
+        self._prev_close = None
+        self._closed = True
+
+
 def _open_datasets_from_config(
     path: Any,
     bk: dict[str, Any],
@@ -1395,92 +1446,126 @@ def _open_datasets_from_config(
     clat = bk_work.pop("clat", None)
     clon = bk_work.pop("clon", None)
     coords = bk_work.pop("coords", None)
+    storage_options = bk_work.pop("storage_options", None)
+    index_url = bk_work.pop("index_url", None)
+    header_probe = bk_work.pop("header_probe", None)
     has_explicit_coords = clat is not None or clon is not None or coords is not None
     if has_explicit_coords:
         bk_work["cache_geo_coords"] = False
 
-    grib_index, is_partial_filtered = hypercube._open_grib_index_with_status(
-        path,
-        read_keys=read_keys,
-        errors=errors,
-        grib_errors=grib_errors,
-        log=log,
-        prefer_local=prefer_local,
-        definitions_path=hypercube.defs_list_or_none(definitions_path),
-        cache_index=(False if has_explicit_coords else cache_index),
-        filter_by_keys=base_fbk or None,
-    )
-    if has_explicit_coords or base_fbk:
-        from .nearest import _resolve_unstructured_coords
+    remote_idx: Any = None
+    is_remote = hypercube.classify_grib_source(path) in hypercube.REMOTE_SOURCE_KINDS
+    if is_remote:
+        from . import remote as _remote
 
-        _resolve_unstructured_coords(
-            grib_index,
-            clat=clat,
-            clon=clon,
-            coords=coords,
-            fallback_source=(path if base_fbk else None),
+        remote_idx = _remote.open_remote_grib_index(
+            path,
+            storage_options=storage_options,
+            index_url=index_url,
+            header_probe=header_probe,
+            filter_by_keys=base_fbk or None,
+            prefer_local=prefer_local,
+            definitions_path=hypercube.defs_list_or_none(definitions_path),
+        )
+        grib_index: Any = remote_idx
+        source_spec: Any = remote_idx.source_spec
+    else:
+        grib_index, is_partial_filtered = hypercube._open_grib_index_with_status(
+            path,
+            read_keys=read_keys,
+            errors=errors,
+            grib_errors=grib_errors,
+            log=log,
+            prefer_local=prefer_local,
+            definitions_path=hypercube.defs_list_or_none(definitions_path),
+            cache_index=(False if has_explicit_coords else cache_index),
+            filter_by_keys=base_fbk or None,
+        )
+        source_spec = hypercube._build_source_spec(
+            path,
+            read_keys=read_keys,
+            errors=errors,
+            grib_errors=grib_errors,
             prefer_local=prefer_local,
             definitions_path=definitions_path,
-        )
-    source_spec = hypercube._build_source_spec(
-        path,
-        read_keys=read_keys,
-        errors=errors,
-        grib_errors=grib_errors,
-        prefer_local=prefer_local,
-        definitions_path=definitions_path,
-        filter_by_keys=base_fbk if is_partial_filtered else None,
-    )
-    index_keys = [
-        k for k in hypercube.compute_index_keys(time_dims, extra_coords, base_fbk) if k not in ignore_keys
-    ]
-    root_index = hypercube.GribFieldIndex.from_grib_index(
-        grib_index,
-        source_label,
-        index_keys,
-        filter_by_keys=base_fbk,
-        source_spec=source_spec,
-    )
-
-    raw_datasets: list[xr.Dataset] = []
-    for param_id, param_index, _ in sorted(
-        hypercube._partition_variable_groups(
-            root_index,
-            disambiguate_unknown=disambiguate_unknown,
-        ),
-        key=lambda item: (item[0], item[2] or ""),
-    ):
-        param_bk = bk_work.copy()
-        param_fbk = dict(base_fbk)
-        param_fbk["paramId"] = param_id
-        param_bk["filter_by_keys"] = param_fbk
-        raw_datasets.extend(
-            _raw_open_datasets_from_index(param_index, source_label, param_bk, dict(decode_kwargs))
+            filter_by_keys=base_fbk if is_partial_filtered else None,
         )
 
-    type_of_level_datasets: dict[str, list[xr.Dataset]] = {}
-    for ds in raw_datasets:
-        seen_types: set[str] = set()
-        for _, da in ds.data_vars.items():
-            type_of_level = da.attrs.get("GRIB_typeOfLevel", "undef")
-            if type_of_level not in seen_types:
-                seen_types.add(type_of_level)
-                type_of_level_datasets.setdefault(type_of_level, []).append(ds)
+    try:
+        if has_explicit_coords or (base_fbk and not is_remote):
+            from .nearest import _resolve_unstructured_coords
 
-    merged: list[xr.Dataset] = []
-    for type_of_level in sorted(type_of_level_datasets):
-        for ds in merge_datasets(
-            type_of_level_datasets[type_of_level],
-            join="exact",
-            combine_attrs="identical",
-            compat="no_conflicts",
+            _resolve_unstructured_coords(
+                grib_index,
+                clat=clat,
+                clon=clon,
+                coords=coords,
+                fallback_source=(path if (base_fbk and not is_remote) else None),
+                prefer_local=prefer_local,
+                definitions_path=definitions_path,
+            )
+        index_keys = [
+            k for k in hypercube.compute_index_keys(time_dims, extra_coords, base_fbk) if k not in ignore_keys
+        ]
+        root_index = hypercube.GribFieldIndex.from_grib_index(
+            grib_index,
+            source_label,
+            index_keys,
+            filter_by_keys=base_fbk,
+            source_spec=source_spec,
+        )
+
+        raw_datasets: list[xr.Dataset] = []
+        for param_id, param_index, _ in sorted(
+            hypercube._partition_variable_groups(
+                root_index,
+                disambiguate_unknown=disambiguate_unknown,
+            ),
+            key=lambda item: (item[0], item[2] or ""),
         ):
-            out = ds.squeeze() if squeeze else ds
-            if squeeze:
-                _prune_preferred_chunks(out)
-            if chunks is not None:
-                out = apply_preferred_chunks(out, chunks)
-            merged.append(out)
+            param_bk = bk_work.copy()
+            param_fbk = dict(base_fbk)
+            param_fbk["paramId"] = param_id
+            param_bk["filter_by_keys"] = param_fbk
+            raw_datasets.extend(
+                _raw_open_datasets_from_index(param_index, source_label, param_bk, dict(decode_kwargs))
+            )
+
+        type_of_level_datasets: dict[str, list[xr.Dataset]] = {}
+        for ds in raw_datasets:
+            seen_types: set[str] = set()
+            for _, da in ds.data_vars.items():
+                type_of_level = da.attrs.get("GRIB_typeOfLevel", "undef")
+                if type_of_level not in seen_types:
+                    seen_types.add(type_of_level)
+                    type_of_level_datasets.setdefault(type_of_level, []).append(ds)
+
+        merged: list[xr.Dataset] = []
+        for type_of_level in sorted(type_of_level_datasets):
+            for ds in merge_datasets(
+                type_of_level_datasets[type_of_level],
+                join="exact",
+                combine_attrs="identical",
+                compat="no_conflicts",
+            ):
+                out = ds.squeeze() if squeeze else ds
+                if squeeze:
+                    _prune_preferred_chunks(out)
+                if chunks is not None:
+                    out = apply_preferred_chunks(out, chunks)
+                merged.append(out)
+    except BaseException:
+        if remote_idx is not None:
+            remote_idx.close()
+        raise
+
+    if remote_idx is not None:
+        if not merged:
+            remote_idx.close()
+        else:
+            manager = _SharedRemoteCloseManager(remote_idx, len(merged))
+            for out in merged:
+                out.set_close(_SharedRemoteCloser(manager, prev_close=out._close))
     return merged
 
 
