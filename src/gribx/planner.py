@@ -58,6 +58,7 @@ class IoBudgetPlan(TypedDict):
     storage_medium: str
     storage_read_strategy: str
     storage_io_cap: int | None
+    storage_probe_source: str
     env_recommendations: dict[str, str]
     warnings: list[str]
 
