@@ -24,6 +24,7 @@
 
   var I18N = {
     en: {
+      'skip.main': 'Skip to main content',
       'nav.gribx': 'GRIBX',
       'nav.highlights': 'HIGHLIGHTS',
       'nav.benchmarks': 'BENCHMARKS',
@@ -120,6 +121,7 @@
       'foot.issues': 'ISSUES'
     },
     zh: {
+      'skip.main': '跳至主要内容',
       'nav.gribx': 'GRIBX',
       'nav.highlights': '核心特性',
       'nav.benchmarks': '性能基准',
