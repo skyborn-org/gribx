@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Any
@@ -211,6 +212,8 @@ class GribxDataStore(AbstractDataStore):
         squeeze: bool = True,
         time_dims: Iterable[str] = ("time", "step"),
         errors: str = "warn",
+        grib_errors: str | None = None,
+        log: logging.Logger | None = None,
         extra_coords: dict[str, str] | None = None,
         coords_as_attributes: dict[str, str] | None = None,
         cache_geo_coords: bool = True,
@@ -228,6 +231,7 @@ class GribxDataStore(AbstractDataStore):
         coords: Any = None,
     ) -> None:
         _ = (lock, indexpath)  # Accepted for cfgrib API parity; gribx is lock-free and indexless.
+        resolved_grib_errors = hypercube._resolve_grib_errors(grib_errors, errors)
         self.cf_grid_mapping = bool(cf_grid_mapping)
         self._crs_coord_names: tuple[str, ...] = ()
         if field_index is not None:
@@ -238,6 +242,7 @@ class GribxDataStore(AbstractDataStore):
                 time_dims=tuple(time_dims),
                 extra_coords=extra_coords,
                 errors=errors,
+                log=log,
                 encode_cf=encode_cf,
                 squeeze=squeeze,
                 coords_as_attributes=coords_as_attributes,
@@ -264,6 +269,8 @@ class GribxDataStore(AbstractDataStore):
                             filename_or_obj,
                             read_keys=list(read_keys),
                             errors=errors,
+                            grib_errors=resolved_grib_errors,
+                            log=log,
                             prefer_local=prefer_local,
                             definitions_path=hypercube.defs_list_or_none(definitions_path),
                             cache_index=eff_cache_index,
@@ -293,6 +300,8 @@ class GribxDataStore(AbstractDataStore):
             self.ds = hypercube.open_file(
                 filename_or_obj,
                 errors=errors,
+                grib_errors=resolved_grib_errors,
+                log=log,
                 indexpath=indexpath,
                 filter_by_keys=filter_by_keys,
                 read_keys=read_keys,
@@ -433,6 +442,8 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         "squeeze",
         "time_dims",
         "errors",
+        "grib_errors",
+        "log",
         "extra_coords",
         "coords_as_attributes",
         "cache_geo_coords",
@@ -505,6 +516,8 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         squeeze: bool = True,
         time_dims: Iterable[str] = ("time", "step"),
         errors: str = "warn",
+        grib_errors: str | None = None,
+        log: logging.Logger | None = None,
         extra_coords: dict[str, str] = {},
         coords_as_attributes: dict[str, str] = {},
         cache_geo_coords: bool = True,
@@ -531,6 +544,8 @@ class GribxBackendEntrypoint(BackendEntrypoint):
             squeeze=squeeze,
             time_dims=time_dims,
             errors=errors,
+            grib_errors=grib_errors,
+            log=log,
             extra_coords=extra_coords,
             coords_as_attributes=coords_as_attributes,
             cache_geo_coords=cache_geo_coords,
@@ -709,6 +724,8 @@ _BACKEND_KWARG_NAMES = frozenset(
         "read_keys",
         "encode_cf",
         "errors",
+        "grib_errors",
+        "log",
         "extra_coords",
         "ignore_keys",
         "cache_geo_coords",
@@ -790,6 +807,8 @@ def _open_datasets_from_config(
 
     read_keys = list(bk_work.get("read_keys", ()))
     errors = bk_work.get("errors", "warn")
+    grib_errors = hypercube._resolve_grib_errors(bk_work.get("grib_errors"), errors)
+    log = bk_work.get("log", None)
     prefer_local = bk_work.get("prefer_local", False)
     definitions_path = bk_work.get("definitions_path", None)
     time_dims = tuple(bk_work.get("time_dims", ("time", "step")))
@@ -810,6 +829,8 @@ def _open_datasets_from_config(
         path,
         read_keys=read_keys,
         errors=errors,
+        grib_errors=grib_errors,
+        log=log,
         prefer_local=prefer_local,
         definitions_path=hypercube.defs_list_or_none(definitions_path),
         cache_index=(False if has_explicit_coords else cache_index),
@@ -831,6 +852,7 @@ def _open_datasets_from_config(
         path,
         read_keys=read_keys,
         errors=errors,
+        grib_errors=grib_errors,
         prefer_local=prefer_local,
         definitions_path=definitions_path,
         filter_by_keys=base_fbk if is_partial_filtered else None,
