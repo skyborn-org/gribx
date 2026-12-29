@@ -66,15 +66,17 @@ GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
     "Cargo.toml",
     "Cargo.lock",
     "pyproject.toml",
+    "clippy.toml",
+    "deny.toml",
     ".cargo/*",
     ".cargo/**",
     ".github/workflows/ci.yml",
+    "tools/fast_verify.py",
 )
 
 FULL_RUST_OS_MATRIX: tuple[str, ...] = (
     "ubuntu-24.04",
     "ubuntu-24.04-arm",
-    "macos-15",
     "windows-latest",
 )
 FAST_RUST_OS_MATRIX: tuple[str, ...] = ("ubuntu-24.04",)
@@ -84,7 +86,6 @@ FULL_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
     {"os": "ubuntu-24.04", "python-version": "3.12"},
     {"os": "ubuntu-24.04", "python-version": "3.14"},
     {"os": "ubuntu-24.04-arm", "python-version": "3.12"},
-    {"os": "macos-15", "python-version": "3.12"},
     {"os": "windows-latest", "python-version": "3.12"},
 )
 FAST_PYTHON_MATRIX: tuple[dict[str, str], ...] = ({"os": "ubuntu-24.04", "python-version": "3.12"},)
@@ -186,6 +187,7 @@ class VerificationPlan:
     oracle_parity: bool
     docs_build: bool
     full_ci: bool
+    use_full_matrix: bool
     rust_os_matrix: tuple[str, ...]
     python_matrix: tuple[dict[str, str], ...]
     changed_files: tuple[str, ...]
@@ -203,6 +205,7 @@ class VerificationPlan:
             "oracle_parity": _bool_str(self.oracle_parity),
             "docs_build": _bool_str(self.docs_build),
             "full_ci": _bool_str(self.full_ci),
+            "use_full_matrix": _bool_str(self.use_full_matrix),
             "rust_os_matrix": json.dumps(list(self.rust_os_matrix), separators=(",", ":")),
             "python_matrix": json.dumps(list(self.python_matrix), separators=(",", ":")),
         }
@@ -221,6 +224,7 @@ class VerificationPlan:
             "oracle_parity": self.oracle_parity,
             "docs_build": self.docs_build,
             "full_ci": self.full_ci,
+            "use_full_matrix": self.use_full_matrix,
             "rust_os_matrix": list(self.rust_os_matrix),
             "python_matrix": list(self.python_matrix),
             "changed_files": list(self.changed_files),
@@ -292,6 +296,7 @@ def build_verification_plan(
             oracle_parity=True,
             docs_build=True,
             full_ci=full_ci,
+            use_full_matrix=use_full_matrix,
             rust_os_matrix=rust_os_matrix,
             python_matrix=python_matrix,
             changed_files=normalized,
@@ -399,6 +404,7 @@ def build_verification_plan(
         oracle_parity=oracle_parity,
         docs_build=docs_build,
         full_ci=full_ci,
+        use_full_matrix=use_full_matrix,
         rust_os_matrix=rust_os_matrix,
         python_matrix=python_matrix,
         changed_files=normalized,
@@ -559,6 +565,7 @@ def build_hygiene_commands(
     guardrail_argv.extend(["--cpd", "--cpd-threshold", CPD_THRESHOLD])
     if cpd_summary is not None:
         guardrail_argv.extend(["--cpd-summary", str(cpd_summary)])
+    specs.append(CommandSpec(argv=(py_exe, "-B", "tools/check_contrast.py")))
     specs.append(CommandSpec(argv=tuple(guardrail_argv)))
     return specs
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import datetime
 import glob
@@ -50,12 +51,31 @@ if TYPE_CHECKING:
 _DEFAULT_PREFIX_BYTES = 65536
 _DEFAULT_MAX_GAP_BYTES = 65536
 _DEFAULT_MAX_CHUNK_BYTES = 8 * 1024 * 1024
+_DEFAULT_MAX_CONCURRENCY = 8
 _DEFAULT_PROBE_BYTES = 4096
 _DEFAULT_MAX_PROBE_MESSAGES = 256
 _DEFAULT_MAX_RETRIES = 3
 _DEFAULT_RETRY_BACKOFF = 0.5
 _RETRY_AFTER_CAP_SECONDS = 10.0
 _MAX_PREFIX_PROBE_PASSES = 16
+_MAX_PLANNER_CACHE_ENTRIES = 16
+_PLANNER_ENV_KEYS: tuple[str, ...] = (
+    "GRIBX_NUM_WORKERS",
+    "SKYBORN_NUM_WORKERS",
+    "FULLPOS_NUM_WORKERS",
+    "GRIBX_MAX_MEM_BYTES",
+    "RAYON_NUM_THREADS",
+    "GRIBX_COOPERATIVE_LEASES",
+    "SKYBORN_COOPERATIVE_LEASES",
+    "GRIBX_LOW_RAM_CEILING_BYTES",
+    "SKYBORN_LOW_RAM_CEILING_BYTES",
+    "FULLPOS_LOW_RAM_CEILING_BYTES",
+    "GRIBX_ULTRA_LOW_RAM_CEILING_BYTES",
+    "SKYBORN_ULTRA_LOW_RAM_CEILING_BYTES",
+    "FULLPOS_ULTRA_LOW_RAM_CEILING_BYTES",
+    "GRIBX_MAX_WAVEFRONT_BYTES",
+    "SKYBORN_MAX_WAVEFRONT_BYTES",
+)
 
 
 def _entry_sub_index(entry: Mapping[str, Any]) -> int:
@@ -183,21 +203,58 @@ def _rs_decode_sliced_payload(
     )
 
 
+def _resolve_sync_max_concurrency(
+    max_concurrency: int | None,
+    *,
+    has_custom_fetcher: bool,
+) -> int:
+    if max_concurrency is None:
+        return 1 if has_custom_fetcher else _DEFAULT_MAX_CONCURRENCY
+    if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int):
+        raise TypeError(f"max_concurrency must be an integer >= 1 or None, got {max_concurrency!r}")
+    if max_concurrency < 1:
+        raise ValueError(f"max_concurrency must be >= 1, got {max_concurrency!r}")
+    return max_concurrency
+
+
+def _next_pow2(value: int) -> int:
+    n = max(1, int(value))
+    return 1 << (n - 1).bit_length()
+
+
+_PlannerBudgetKey = tuple[tuple[tuple[str, Any], ...] | None, tuple[str | None, ...]]
+
+
+def _current_budget_cache_key() -> _PlannerBudgetKey:
+    active: Mapping[str, Any] | None = None
+    try:
+        from .planner import current_resource_budget
+
+        active = current_resource_budget()
+    except (ImportError, AttributeError, RuntimeError):
+        active = None
+    active_key = tuple(sorted(active.items())) if active is not None else None
+    env_key = tuple(os.environ.get(k) for k in _PLANNER_ENV_KEYS)
+    return active_key, env_key
+
+
 def _resolve_remote_window(
     max_concurrency: int,
     max_chunk_bytes: int,
     *,
-    message_count: int = 1,
+    message_count: int | None = None,
     compressed_bytes_per_message: int = 0,
 ) -> int:
     conc = max(1, int(max_concurrency))
+    if conc <= 1 or (message_count is not None and int(message_count) <= 1):
+        return 1
     chunk_b = max(1, int(max_chunk_bytes))
     fallback = max(1, min(conc, 2 if chunk_b >= 512 * 1024 else 4))
     try:
         from .planner import plan_io_budget
 
         plan = plan_io_budget(
-            message_count=max(1, int(message_count)),
+            message_count=max(1, int(message_count)) if message_count is not None else 1,
             compressed_bytes_per_message=max(0, int(compressed_bytes_per_message)),
             max_chunk_bytes=chunk_b,
         )
@@ -448,17 +505,25 @@ class _HttpKeepAliveClient:
         timeout: float,
         allow_env_proxy: bool,
         header_provider: Callable[[str, str, dict[str, str]], Mapping[str, str]] | None = None,
+        *,
+        redirect_hosts: dict[str, str] | None = None,
+        redirect_lock: threading.Lock | None = None,
     ) -> None:
         self.timeout = timeout
         self.allow_env_proxy = allow_env_proxy
         self._header_provider = header_provider
         self._conns: dict[tuple[str, str], http.client.HTTPConnection] = {}
         self._opener: urllib.request.OpenerDirector | None = None
-        self._redirect_hosts: dict[str, str] = {}
+        self._redirect_hosts: dict[str, str] = redirect_hosts if redirect_hosts is not None else {}
+        self._redirect_lock = redirect_lock
 
     def _apply_cached_redirect(self, url: str) -> str:
         parsed = urllib.parse.urlsplit(url)
-        new_netloc = self._redirect_hosts.get(parsed.netloc)
+        if self._redirect_lock is not None:
+            with self._redirect_lock:
+                new_netloc = self._redirect_hosts.get(parsed.netloc)
+        else:
+            new_netloc = self._redirect_hosts.get(parsed.netloc)
         if new_netloc:
             return urllib.parse.urlunsplit(("https", new_netloc, parsed.path, parsed.query, ""))
         return url
@@ -467,7 +532,11 @@ class _HttpKeepAliveClient:
         orig_netloc = urllib.parse.urlsplit(orig_url).netloc
         new_netloc = urllib.parse.urlsplit(rewritten_url).netloc
         if orig_netloc and new_netloc:
-            self._redirect_hosts[orig_netloc] = new_netloc
+            if self._redirect_lock is not None:
+                with self._redirect_lock:
+                    self._redirect_hosts[orig_netloc] = new_netloc
+            else:
+                self._redirect_hosts[orig_netloc] = new_netloc
 
     def fetch(
         self,
@@ -651,6 +720,145 @@ class _HttpKeepAliveClient:
             except Exception:
                 pass
         self._conns.clear()
+
+
+class _ThreadSafeHttpKeepAlivePool:
+    """Thread-safe pool of per-worker ``_HttpKeepAliveClient`` instances with shared redirect cache."""
+
+    def __init__(
+        self,
+        timeout: float,
+        allow_env_proxy: bool,
+        header_provider: Callable[[str, str, dict[str, str]], Mapping[str, str]] | None = None,
+    ) -> None:
+        self.timeout = timeout
+        self.allow_env_proxy = allow_env_proxy
+        self._header_provider = header_provider
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._clients: list[_HttpKeepAliveClient] = []
+        self._redirect_hosts: dict[str, str] = {}
+        self._gen = 0
+        self._closed = False
+
+    def _get_client(self) -> _HttpKeepAliveClient:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("HTTP keep-alive pool is closed")
+            client: _HttpKeepAliveClient | None = getattr(self._local, "client", None)
+            client_gen: int = getattr(self._local, "gen", -1)
+            if client is not None and client_gen == self._gen:
+                return client
+            client = _HttpKeepAliveClient(
+                self.timeout,
+                self.allow_env_proxy,
+                header_provider=self._header_provider,
+                redirect_hosts=self._redirect_hosts,
+                redirect_lock=self._lock,
+            )
+            self._clients.append(client)
+            self._local.client = client
+            self._local.gen = self._gen
+            return client
+
+    def fetch(
+        self,
+        url: str,
+        byte_range: tuple[int, int] | None,
+        *,
+        method: str = "GET",
+        max_retries: int = _DEFAULT_MAX_RETRIES,
+        retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+        timeout: float | None = None,
+    ) -> tuple[bytes, dict[str, str]]:
+        body, _, resp_headers = self.fetch_with_meta(
+            url,
+            byte_range,
+            method=method,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
+            timeout=timeout,
+        )
+        return body, resp_headers
+
+    def fetch_with_meta(
+        self,
+        url: str,
+        byte_range: tuple[int, int] | None,
+        *,
+        method: str = "GET",
+        max_retries: int = _DEFAULT_MAX_RETRIES,
+        retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
+        timeout: float | None = None,
+    ) -> tuple[bytes, int, dict[str, str]]:
+        client = self._get_client()
+        if timeout is None:
+            return client.fetch_with_meta(
+                url,
+                byte_range,
+                method=method,
+                max_retries=max_retries,
+                retry_backoff=retry_backoff,
+            )
+        prev_timeout = client.timeout
+        client.timeout = timeout
+        try:
+            return client.fetch_with_meta(
+                url,
+                byte_range,
+                method=method,
+                max_retries=max_retries,
+                retry_backoff=retry_backoff,
+            )
+        finally:
+            client.timeout = prev_timeout
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._gen += 1
+            clients = list(self._clients)
+            self._clients.clear()
+        self._local.client = None
+        self._local.gen = -1
+        for client in clients:
+            client.close()
+
+
+def _fetch_coalesced_sync(
+    coalesced: Sequence[Mapping[str, Any]],
+    fetch_range: Callable[[tuple[int, int]], bytes],
+    window: int,
+    *,
+    executor: concurrent.futures.ThreadPoolExecutor | None = None,
+) -> list[bytes]:
+    """Fetch coalesced byte ranges in bounded parallel windows while preserving input order."""
+    if not coalesced:
+        return []
+    w_size = max(1, int(window))
+    if w_size <= 1 or len(coalesced) <= 1:
+        return [fetch_range((int(cr["start"]), int(cr["end_inclusive"]))) for cr in coalesced]
+
+    def _run_windows(pool: concurrent.futures.ThreadPoolExecutor) -> list[bytes]:
+        buffers: list[bytes] = []
+        for w_start in range(0, len(coalesced), w_size):
+            window_items = coalesced[w_start : w_start + w_size]
+            futures = [
+                pool.submit(fetch_range, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in window_items
+            ]
+            try:
+                for fut in futures:
+                    buffers.append(fut.result())
+            except BaseException:
+                for fut in futures:
+                    fut.cancel()
+                raise
+        return buffers
+
+    if executor is not None:
+        return _run_windows(executor)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(w_size, len(coalesced))) as pool:
+        return _run_windows(pool)
 
 
 def _maybe_apply_s3_redirect(
@@ -3695,7 +3903,7 @@ async def probe_remote_index_async(
     read_timeout: float = 30.0,
     max_retries: int = _DEFAULT_MAX_RETRIES,
     retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
-    max_concurrency: int = 8,
+    max_concurrency: int = _DEFAULT_MAX_CONCURRENCY,
     session: Any = None,
     fetcher: Callable[..., Any] | None = None,
     allow_env_proxy: bool = False,
@@ -3991,6 +4199,74 @@ def _resolve_values_dtype(dataset_kwargs: Mapping[str, Any]) -> np.dtype[Any]:
     return _resolve_values_dtype_spec(dataset_kwargs)[1]
 
 
+def _finalize_full_fetch_sync(
+    matched: Sequence[Mapping[str, Any]],
+    matched_raw: Sequence[Mapping[str, Any]],
+    spans: Sequence[tuple[int, int, int]],
+    chunk_spans: Sequence[tuple[int, int]],
+    coalesced: Sequence[Mapping[str, Any]],
+    buffers: list[bytes],
+    *,
+    msg_total_bytes: int,
+    filter_by_keys: Any,
+    dataset_kwargs: Mapping[str, Any],
+    stats_out: list[Any] | None,
+) -> xr.Dataset:
+    bytes_read = sum(len(b) for b in buffers)
+    msg_views = _extract_coalesced_views(coalesced, buffers)
+    msg_chunks: list[bytes | memoryview] = [msg_views[i] for i in range(len(matched))]
+    del msg_views, buffers
+    ds = _open_from_chunks_and_slice(
+        msg_chunks,
+        filter_by_keys,
+        dataset_kwargs,
+        matched_entries=matched_raw,
+        chunk_spans=chunk_spans,
+    )
+    _record_jump_stats(
+        stats_out,
+        bytes_read,
+        msg_total_bytes,
+        len(spans),
+        len(coalesced),
+        "full_fetch",
+    )
+    return ds
+
+
+def _write_coalesced_window_items(
+    fh: Any,
+    window_items: Sequence[Mapping[str, Any]],
+    buffers: list[bytes],
+    unique_entries: Sequence[Mapping[str, Any]],
+    *,
+    validate: bool,
+    strict: bool,
+    prefer_local: bool,
+    defs_list: list[str] | None,
+    probe_bytes: int,
+) -> tuple[int, int]:
+    dl_bytes = 0
+    wr_bytes = 0
+    for cr_idx, cr in enumerate(window_items):
+        buf = buffers[cr_idx]
+        buffers[cr_idx] = b""
+        dl_bytes += len(buf)
+        wr_bytes += _write_coalesced_chunk_items(
+            fh,
+            cr,
+            buf,
+            unique_entries,
+            validate=validate,
+            strict=strict,
+            prefer_local=prefer_local,
+            defs_list=defs_list,
+            probe_bytes=probe_bytes,
+        )
+        del buf
+    return dl_bytes, wr_bytes
+
+
 def open_remote(
     url: str,
     index_url: str | None = None,
@@ -4016,6 +4292,7 @@ def open_remote(
     jump_info_url: str | None = None,
     prefix_bytes: int = _DEFAULT_PREFIX_BYTES,
     stats_out: list[Any] | None = None,
+    max_concurrency: int | None = None,
     **dataset_kwargs: Any,
 ) -> xr.Dataset:
     """Open a remote GRIB2/GRIB1 object via HTTP Range requests using ``.index`` / ``.idx`` sidecars or header probes.
@@ -4025,15 +4302,26 @@ def open_remote(
     without a Section 6 bitmap), only the compact bitmap (if needed) and coalesced
     Section 7 spans are downloaded. With opt-in ``jump_info`` / ``jump_info_url``,
     CCSDS (``5.42``) and Complex (``5.2``/``5.3``) messages also perform partial jumps.
+
+    When ``max_concurrency`` is ``None`` (default), the built-in HTTP client uses up to
+    ``8`` concurrent Range requests, while custom synchronous ``fetcher`` callables
+    default to ``1`` (single-threaded) unless an explicit ``max_concurrency >= 1`` is set.
     """
     import numpy as np
 
+    eff_max_concurrency = _resolve_sync_max_concurrency(
+        max_concurrency,
+        has_custom_fetcher=fetcher is not None,
+    )
+
     http_client = (
-        _HttpKeepAliveClient(_effective_timeout(connect_timeout, read_timeout), allow_env_proxy)
+        _ThreadSafeHttpKeepAlivePool(_effective_timeout(connect_timeout, read_timeout), allow_env_proxy)
         if fetcher is None
         else None
     )
     observed_total: list[int | None] = [None]
+    state_lock = threading.Lock()
+    executor: concurrent.futures.ThreadPoolExecutor | None = None
     backend_kw = dataset_kwargs.get("backend_kwargs") or {}
     prefer_local = bool(dataset_kwargs.get("prefer_local", backend_kw.get("prefer_local", False)))
     defs_list = defs_list_or_none(
@@ -4061,7 +4349,8 @@ def open_remote(
         if target_url == url:
             tot = _extract_total_bytes_from_headers(status, hdrs, len(body))
             if tot is not None:
-                observed_total[0] = tot
+                with state_lock:
+                    observed_total[0] = tot
         return body
 
     try:
@@ -4092,12 +4381,31 @@ def open_remote(
         msg_total_bytes = sum(int(e["length"]) for e in matched)
         eff_chunk_bytes = _resolve_effective_chunk_bytes(max_chunk_bytes)
         avg_msg_bytes = msg_total_bytes // max(1, len(matched))
-        _ = _resolve_remote_window(
-            1,
-            eff_chunk_bytes,
-            message_count=len(matched),
-            compressed_bytes_per_message=avg_msg_bytes,
-        )
+        window: int | None = 1 if eff_max_concurrency <= 1 else None
+
+        def fetch_coalesced(coalesced: Sequence[Mapping[str, Any]]) -> list[bytes]:
+            nonlocal executor, window
+            if eff_max_concurrency <= 1 or len(coalesced) <= 1:
+                return _fetch_coalesced_sync(
+                    coalesced,
+                    lambda rng: fetch(url, rng),
+                    1,
+                )
+            if window is None:
+                window = _resolve_remote_window(
+                    eff_max_concurrency,
+                    eff_chunk_bytes,
+                    message_count=max(len(matched), len(coalesced)),
+                    compressed_bytes_per_message=avg_msg_bytes,
+                )
+            if window > 1 and executor is None:
+                executor = concurrent.futures.ThreadPoolExecutor(max_workers=window)
+            return _fetch_coalesced_sync(
+                coalesced,
+                lambda rng: fetch(url, rng),
+                window,
+                executor=executor,
+            )
 
         eff_ji_input = jump_info
         if eff_ji_input is None and jump_info_url is not None:
@@ -4112,27 +4420,19 @@ def open_remote(
             spans = [(i, int(e["offset"]), int(e["length"])) for i, e in enumerate(matched)]
             chunk_spans = [(int(e["offset"]), int(e["length"])) for e in matched]
             coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes)
-            buffers = [fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in coalesced]
-            bytes_read = sum(len(b) for b in buffers)
-            msg_views = _extract_coalesced_views(coalesced, buffers)
-            msg_chunks: list[bytes | memoryview] = [msg_views[i] for i in range(len(matched))]
-            del msg_views, buffers
-            ds = _open_from_chunks_and_slice(
-                msg_chunks,
-                filter_by_keys,
-                dataset_kwargs,
-                matched_entries=matched_raw,
-                chunk_spans=chunk_spans,
+            buffers = fetch_coalesced(coalesced)
+            return _finalize_full_fetch_sync(
+                matched,
+                matched_raw,
+                spans,
+                chunk_spans,
+                coalesced,
+                buffers,
+                msg_total_bytes=msg_total_bytes,
+                filter_by_keys=filter_by_keys,
+                dataset_kwargs=dataset_kwargs,
+                stats_out=stats_out,
             )
-            _record_jump_stats(
-                stats_out,
-                bytes_read,
-                msg_total_bytes,
-                len(spans),
-                len(coalesced),
-                "full_fetch",
-            )
-            return ds
 
         prefix_spans = [
             (i, int(e["offset"]), _initial_prefix_len(e, resolved_ji.get(i), prefix_bytes))
@@ -4141,7 +4441,7 @@ def open_remote(
         prefix_coalesced = coalesce_ranges(
             prefix_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes
         )
-        pref_buffers = [fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in prefix_coalesced]
+        pref_buffers = fetch_coalesced(prefix_coalesced)
         bytes_read = sum(len(b) for b in pref_buffers)
         prefixes = _extract_coalesced_items(prefix_coalesced, pref_buffers)
 
@@ -4152,7 +4452,7 @@ def open_remote(
             bmp_coalesced = coalesce_ranges(
                 bmp_tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes
             )
-            bmp_buffers = [fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in bmp_coalesced]
+            bmp_buffers = fetch_coalesced(bmp_coalesced)
             bytes_read += sum(len(b) for b in bmp_buffers)
             bmp_tails = _extract_coalesced_items(bmp_coalesced, bmp_buffers)
             if not bmp_tails:
@@ -4172,7 +4472,7 @@ def open_remote(
             definitions_path=defs_list,
         )
         if plan is not None:
-            data_buffers = [fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in plan[5]]
+            data_buffers = fetch_coalesced(plan[5])
             return _finalize_sliced_pull(
                 matched,
                 plan,
@@ -4194,7 +4494,7 @@ def open_remote(
             max_gap_bytes=max_gap_bytes,
             max_chunk_bytes=eff_chunk_bytes,
         )
-        tail_buffers = [fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in tail_coalesced]
+        tail_buffers = fetch_coalesced(tail_coalesced)
         return _finalize_tail_fallback(
             matched,
             prefixes,
@@ -4210,6 +4510,8 @@ def open_remote(
             stats_out=stats_out,
         )
     finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
         if http_client is not None:
             http_client.close()
 
@@ -4232,7 +4534,7 @@ async def open_remote_async(
     read_timeout: float = 30.0,
     max_gap_bytes: int = _DEFAULT_MAX_GAP_BYTES,
     max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
-    max_concurrency: int = 8,
+    max_concurrency: int = _DEFAULT_MAX_CONCURRENCY,
     fetcher: Callable[..., Any] | None = None,
     allow_env_proxy: bool = False,
     session: Any = None,
@@ -4326,7 +4628,7 @@ async def open_remote_async(
     window = _resolve_remote_window(
         max_concurrency,
         eff_chunk_bytes,
-        message_count=len(matched),
+        message_count=None if is_sliced else len(matched),
         compressed_bytes_per_message=avg_msg_bytes,
     )
 
@@ -4628,6 +4930,7 @@ def download_remote_grib(
     read_timeout: float = 30.0,
     max_gap_bytes: int = _DEFAULT_MAX_GAP_BYTES,
     max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
+    max_concurrency: int | None = None,
     max_retries: int = _DEFAULT_MAX_RETRIES,
     retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
     fetcher: Callable[..., Any] | None = None,
@@ -4638,7 +4941,16 @@ def download_remote_grib(
     strict: bool = False,
     overwrite: bool = True,
 ) -> dict[str, Any]:
-    """Selectively download matching GRIB messages via coalesced HTTP Range requests to ``output``."""
+    """Selectively download matching GRIB messages via coalesced HTTP Range requests to ``output``.
+
+    When ``max_concurrency`` is ``None`` (default), the built-in HTTP client uses up to
+    ``8`` concurrent Range requests, while custom synchronous ``fetcher`` callables
+    default to ``1`` (single-threaded) unless an explicit ``max_concurrency >= 1`` is set.
+    """
+    eff_max_concurrency = _resolve_sync_max_concurrency(
+        max_concurrency,
+        has_custom_fetcher=fetcher is not None,
+    )
     out_path = os.fspath(output)
     out_dir = os.path.dirname(os.path.abspath(out_path)) or "."
     os.makedirs(out_dir, exist_ok=True)
@@ -4646,11 +4958,12 @@ def download_remote_grib(
         raise FileExistsError(f"output path already exists: {out_path!r}")
 
     http_client = (
-        _HttpKeepAliveClient(_effective_timeout(connect_timeout, read_timeout), allow_env_proxy)
+        _ThreadSafeHttpKeepAlivePool(_effective_timeout(connect_timeout, read_timeout), allow_env_proxy)
         if fetcher is None
         else None
     )
     observed_total: list[int | None] = [None]
+    state_lock = threading.Lock()
     defs_list = defs_list_or_none(definitions_path)
 
     def fetch(target_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
@@ -4674,7 +4987,8 @@ def download_remote_grib(
         if target_url == url:
             tot = _extract_total_bytes_from_headers(status, hdrs, len(body))
             if tot is not None:
-                observed_total[0] = tot
+                with state_lock:
+                    observed_total[0] = tot
         return body
 
     try:
@@ -4703,28 +5017,43 @@ def download_remote_grib(
 
         unique_entries = _deduplicate_matched_spans(matched)
         eff_chunk_bytes = _resolve_effective_chunk_bytes(max_chunk_bytes)
-        avg_msg_bytes = sum(int(e["length"]) for e in unique_entries) // max(1, len(unique_entries))
-        _ = _resolve_remote_window(
-            1,
-            eff_chunk_bytes,
-            message_count=len(unique_entries),
-            compressed_bytes_per_message=avg_msg_bytes,
-        )
         spans = [(i, int(e["offset"]), int(e["length"])) for i, e in enumerate(unique_entries)]
         coalesced = coalesce_ranges(spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes)
+        if eff_max_concurrency <= 1 or len(coalesced) <= 1:
+            window = 1
+        else:
+            avg_msg_bytes = sum(int(e["length"]) for e in unique_entries) // max(1, len(unique_entries))
+            window = _resolve_remote_window(
+                eff_max_concurrency,
+                eff_chunk_bytes,
+                message_count=len(unique_entries),
+                compressed_bytes_per_message=avg_msg_bytes,
+            )
 
         downloaded_bytes = 0
         written_bytes = 0
         fd, tmp_path = tempfile.mkstemp(prefix=".gribx_dl_", suffix=".tmp", dir=out_dir)
         try:
-            with os.fdopen(fd, "wb") as fh:
-                for cr in coalesced:
-                    buf = fetch(url, (int(cr["start"]), int(cr["end_inclusive"])))
-                    downloaded_bytes += len(buf)
-                    written_bytes += _write_coalesced_chunk_items(
+            with os.fdopen(fd, "wb") as fh, contextlib.ExitStack() as stack:
+                pool = (
+                    stack.enter_context(
+                        concurrent.futures.ThreadPoolExecutor(max_workers=min(window, len(coalesced)))
+                    )
+                    if window > 1 and len(coalesced) > 1
+                    else None
+                )
+                for w_start in range(0, len(coalesced), window):
+                    window_items = coalesced[w_start : w_start + window]
+                    buffers = _fetch_coalesced_sync(
+                        window_items,
+                        lambda rng: fetch(url, rng),
+                        window,
+                        executor=pool,
+                    )
+                    dl_delta, wr_delta = _write_coalesced_window_items(
                         fh,
-                        cr,
-                        buf,
+                        window_items,
+                        buffers,
                         unique_entries,
                         validate=validate,
                         strict=strict,
@@ -4732,7 +5061,9 @@ def download_remote_grib(
                         defs_list=defs_list,
                         probe_bytes=probe_bytes,
                     )
-                    del buf
+                    downloaded_bytes += dl_delta
+                    written_bytes += wr_delta
+                    del buffers
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp_path, out_path)
@@ -4777,7 +5108,7 @@ async def download_remote_grib_async(
     read_timeout: float = 30.0,
     max_gap_bytes: int = _DEFAULT_MAX_GAP_BYTES,
     max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
-    max_concurrency: int = 8,
+    max_concurrency: int = _DEFAULT_MAX_CONCURRENCY,
     max_retries: int = _DEFAULT_MAX_RETRIES,
     retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
     fetcher: Callable[..., Any] | None = None,
@@ -7149,23 +7480,107 @@ class HttpRangeSource:
         aws_sigv4: bool | Mapping[str, Any] | None = None,
         header_provider: Callable[[str, str, dict[str, str]], Mapping[str, str]] | None = None,
         total_length: int | None = None,
+        max_concurrency: int = _DEFAULT_MAX_CONCURRENCY,
     ) -> None:
         self.url = resolve_remote_url(url)
         self._max_retries = max_retries
         self._retry_backoff = retry_backoff
+        self._max_concurrency = _resolve_sync_max_concurrency(
+            max_concurrency,
+            has_custom_fetcher=False,
+        )
         self._total_len: int | None = total_length
+        self._state_lock = threading.Lock()
+        self._executor_lock = threading.Lock()
+        self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._executor_workers: int = 0
+        self._executor_in_use: int = 0
+        self._closed = False
+        self._window_cache: dict[tuple[_PlannerBudgetKey, int, int], int] = {}
+        self._chunk_bytes_cache: dict[tuple[_PlannerBudgetKey, int], int] = {}
         provider = header_provider
         if provider is None and aws_sigv4:
             provider = _make_sigv4_header_provider(aws_sigv4)
-        self._client = _HttpKeepAliveClient(
+        self._client = _ThreadSafeHttpKeepAlivePool(
             _effective_timeout(connect_timeout, read_timeout),
             allow_env_proxy,
             header_provider=provider,
         )
 
+    def _acquire_executor(self, target_workers: int) -> concurrent.futures.ThreadPoolExecutor:
+        retired: concurrent.futures.ThreadPoolExecutor | None = None
+        with self._executor_lock:
+            if self._closed:
+                raise RuntimeError("HttpRangeSource is closed")
+            if self._executor is None:
+                self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=target_workers)
+                self._executor_workers = target_workers
+            elif target_workers > self._executor_workers and self._executor_in_use == 0:
+                retired = self._executor
+                self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=target_workers)
+                self._executor_workers = target_workers
+            self._executor_in_use += 1
+            executor = self._executor
+        if retired is not None:
+            retired.shutdown(wait=True)
+        return executor
+
+    def _release_executor(self) -> None:
+        with self._executor_lock:
+            self._executor_in_use = max(0, self._executor_in_use - 1)
+
+    def _resolve_effective_chunk_bytes_cached(
+        self,
+        max_chunk_bytes: int,
+    ) -> tuple[int, _PlannerBudgetKey]:
+        chunk_b = max(1, int(max_chunk_bytes))
+        budget_key = _current_budget_cache_key()
+        if budget_key[0] is None:
+            return chunk_b, budget_key
+        cache_key = (budget_key, chunk_b)
+        with self._state_lock:
+            cached = self._chunk_bytes_cache.get(cache_key)
+        if cached is not None:
+            return cached, budget_key
+        resolved = _resolve_effective_chunk_bytes(chunk_b)
+        with self._state_lock:
+            if len(self._chunk_bytes_cache) >= _MAX_PLANNER_CACHE_ENTRIES:
+                self._chunk_bytes_cache.clear()
+            self._chunk_bytes_cache[cache_key] = resolved
+        return resolved, budget_key
+
+    def _resolve_cached_window(
+        self,
+        budget_key: _PlannerBudgetKey,
+        eff_conc: int,
+        eff_chunk_bytes: int,
+        *,
+        message_count: int,
+        compressed_bytes_per_message: int,
+    ) -> int:
+        chunk_bucket = _next_pow2(eff_chunk_bytes)
+        cache_key = (budget_key, eff_conc, chunk_bucket)
+        with self._state_lock:
+            cached = self._window_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        resolved = _resolve_remote_window(
+            eff_conc,
+            chunk_bucket,
+            message_count=message_count,
+            compressed_bytes_per_message=compressed_bytes_per_message,
+        )
+        with self._state_lock:
+            if len(self._window_cache) >= _MAX_PLANNER_CACHE_ENTRIES:
+                self._window_cache.clear()
+            self._window_cache[cache_key] = resolved
+        return resolved
+
     def total_len(self) -> int | None:
-        if self._total_len is not None:
-            return self._total_len
+        with self._state_lock:
+            cached = self._total_len
+        if cached is not None:
+            return cached
         for method, rng in (("HEAD", None), ("GET", (0, 0))):
             try:
                 body, status, hdrs = self._client.fetch_with_meta(
@@ -7177,7 +7592,8 @@ class HttpRangeSource:
                 )
                 tot = _extract_total_bytes_from_headers(status, hdrs, None if method == "HEAD" else len(body))
                 if tot is not None:
-                    self._total_len = tot
+                    with self._state_lock:
+                        self._total_len = tot
                     return tot
             except Exception:
                 continue
@@ -7197,7 +7613,8 @@ class HttpRangeSource:
         )
         tot = _extract_total_bytes_from_headers(status, hdrs, len(body))
         if tot is not None:
-            self._total_len = tot
+            with self._state_lock:
+                self._total_len = tot
         return body
 
     def read_ranges(
@@ -7206,18 +7623,65 @@ class HttpRangeSource:
         *,
         max_gap_bytes: int = _DEFAULT_MAX_GAP_BYTES,
         max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
+        max_concurrency: int | None = None,
     ) -> list[bytes]:
+        eff_conc = (
+            self._max_concurrency
+            if max_concurrency is None
+            else _resolve_sync_max_concurrency(max_concurrency, has_custom_fetcher=False)
+        )
+        with self._executor_lock:
+            if self._closed:
+                raise RuntimeError("HttpRangeSource is closed")
         if not ranges:
             return []
         results = [b""] * len(ranges)
         non_empty = _validate_byte_ranges(ranges)
         if not non_empty:
             return results
-        coalesced = coalesce_ranges(non_empty, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes)
-        buffers = [
-            self.read_range(int(cr["start"]), int(cr["end_inclusive"]) - int(cr["start"]) + 1)
-            for cr in coalesced
-        ]
+        if len(non_empty) == 1:
+            idx, off, ln = non_empty[0]
+            buf = self.read_range(off, ln)
+            if len(buf) < ln:
+                raise OSError(
+                    f"short HTTP Range response for bytes={off}-{off + ln - 1}: expected {ln}, got {len(buf)}"
+                )
+            results[idx] = buf[:ln]
+            return results
+        eff_chunk_bytes, active_budget_key = self._resolve_effective_chunk_bytes_cached(max_chunk_bytes)
+        coalesced = coalesce_ranges(non_empty, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes)
+        if eff_conc <= 1 or len(coalesced) <= 1:
+            buffers = _fetch_coalesced_sync(
+                coalesced,
+                lambda rng: self.read_range(rng[0], rng[1] - rng[0] + 1),
+                1,
+            )
+        else:
+            avg_range_bytes = sum(ln for _, _, ln in non_empty) // max(1, len(non_empty))
+            window = self._resolve_cached_window(
+                active_budget_key,
+                eff_conc,
+                eff_chunk_bytes,
+                message_count=len(non_empty),
+                compressed_bytes_per_message=avg_range_bytes,
+            )
+            if window > 1:
+                executor = self._acquire_executor(max(self._max_concurrency, window))
+                try:
+                    buffers = _fetch_coalesced_sync(
+                        coalesced,
+                        lambda rng: self.read_range(rng[0], rng[1] - rng[0] + 1),
+                        window,
+                        executor=executor,
+                    )
+                finally:
+                    self._release_executor()
+            else:
+                buffers = _fetch_coalesced_sync(
+                    coalesced,
+                    lambda rng: self.read_range(rng[0], rng[1] - rng[0] + 1),
+                    1,
+                )
         extracted = _extract_coalesced_items(coalesced, buffers)
         for idx, _, _ in non_empty:
             results[idx] = extracted[idx]
@@ -7231,25 +7695,28 @@ class HttpRangeSource:
         timeout: float | None = None,
     ) -> bytes:
         target = resolve_remote_url(url)
-        prev_timeout = self._client.timeout
-        if timeout is not None:
-            self._client.timeout = timeout
-        try:
-            body, status, hdrs = self._client.fetch_with_meta(
-                target,
-                byte_range,
-                max_retries=self._max_retries,
-                retry_backoff=self._retry_backoff,
-            )
-            if target == self.url:
-                tot = _extract_total_bytes_from_headers(status, hdrs, len(body))
-                if tot is not None:
+        body, status, hdrs = self._client.fetch_with_meta(
+            target,
+            byte_range,
+            max_retries=self._max_retries,
+            retry_backoff=self._retry_backoff,
+            timeout=timeout,
+        )
+        if target == self.url:
+            tot = _extract_total_bytes_from_headers(status, hdrs, len(body))
+            if tot is not None:
+                with self._state_lock:
                     self._total_len = tot
-            return body
-        finally:
-            self._client.timeout = prev_timeout
+        return body
 
     def close(self) -> None:
+        with self._executor_lock:
+            self._closed = True
+            executor = self._executor
+            self._executor = None
+            self._executor_workers = 0
+        if executor is not None:
+            executor.shutdown(wait=True)
         self._client.close()
 
     def __enter__(self) -> HttpRangeSource:
