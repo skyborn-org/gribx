@@ -182,9 +182,13 @@ RUSTFLAGS="-D warnings" PROPTEST_CASES=128 ./tools/with_ramdisk.sh cargo test --
   cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml check advisories licenses bans sources
 )
 
-# 6. Local documentation build (mirrors CI docs-build & .readthedocs.yaml without compiling Rust)
-python3 -B -m pip install -r docs/requirements.txt
-PYTHONDONTWRITEBYTECODE=1 python3 -B tools/build_docs.py --output "${TMPDIR:-/tmp}/gribx-docs-html"
+# 6. Documentation build (mirrors CI docs-build & .readthedocs.yaml without compiling Rust;
+#    run in Linux CI / an isolated venv on remote compute, or on macOS strictly via RAM disk)
+./tools/with_ramdisk.sh sh -c '
+  python3 -B -m venv "$TMPDIR/docs-venv" &&
+  "$TMPDIR/docs-venv/bin/python" -B -m pip install --no-cache-dir -r docs/requirements.txt &&
+  PYTHONDONTWRITEBYTECODE=1 "$TMPDIR/docs-venv/bin/python" -B tools/build_docs.py --output "$TMPDIR/gribx-docs-html"
+'
 
 # 7. Eject macOS RAM disk when finished
 tools/with_ramdisk.sh --eject

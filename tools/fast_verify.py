@@ -56,6 +56,7 @@ DOCS_BUILD_GLOBS: tuple[str, ...] = (
     "*.md",
     ".readthedocs.yaml",
     "tools/build_docs.py",
+    "tools/check_*contrast.py",
     "src/*",
     "src/**",
     "Cargo.toml",
@@ -329,6 +330,7 @@ def build_verification_plan(
             type_check = True
             python_test = True
             oracle_parity = True
+            docs_build = True
             continue
 
         if path.startswith("rust/"):
@@ -354,6 +356,7 @@ def build_verification_plan(
                 type_check = True
                 python_test = True
                 oracle_parity = True
+                docs_build = True
             continue
 
         if path.startswith(("src/", "tests/", "tools/", ".github/workflows/", ".github/scripts/")):
@@ -369,6 +372,7 @@ def build_verification_plan(
         type_check = True
         python_test = True
         oracle_parity = True
+        docs_build = True
 
     if full_ci and has_non_doc:
         if rust_test or pr_has_full_ci_label:
@@ -380,6 +384,7 @@ def build_verification_plan(
             type_check = True
             python_test = True
             oracle_parity = True
+            docs_build = True
 
     rust_crates = tuple(sorted(pure_set))
     clippy_targets = tuple(sorted(clippy_set))
