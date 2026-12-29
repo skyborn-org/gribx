@@ -1,0 +1,45 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:01.875
+[Instrumental electronic music begins — 128 BPM D-minor intro pulse and ignition chime]
+GribX launch reel: pure-Rust GRIB1 and GRIB2 engine.
+
+00:00:01.875 --> 00:00:03.750
+[Bright chime and full beat drop — riser swells at 00:03]
+GribX emblem: <=3.5 MiB wheel, .zip/.tar/.gz/.zst archives, GribWriter, GribCatalog, CF-1.8 CRS, 38.3x speedup.
+
+00:00:03.750 --> 00:00:06.250
+[Tense synth chord — three heavy stamp impacts: "C DEPS", ".IDX LOCK", "99.85 s"]
+Legacy GRIB stack audit: external C library builds, sidecar .idx file locks, and 99.85-second cold reads.
+
+00:00:06.250 --> 00:00:07.500
+[Sharp diagonal wavefront slash sweeps across stereo field]
+Cutting through legacy bottlenecks.
+
+00:00:07.500 --> 00:00:11.250
+[Driving bassline and 16th-note hi-hats — riser swells into next section]
+3D wireframe Earth (O320, HEALPix, Radar 3.120, Icosahedral, LAM) with zero-copy mmap hex scanner and Linux MADV_WILLNEED prefetch.
+
+00:00:11.250 --> 00:00:15.000
+[Bright codec chime over uplifting synth chord]
+2D 5/3 DWT wavelet pyramid and streaming GribWriter across GRIB1/GRIB2 codecs (5.0–5.61, 5.40 JPEG2000, 5.53 Bi-Fourier, spectral_ieee, <=64-bit).
+
+00:00:15.000 --> 00:00:18.750
+[Steady electronic synth groove — tension riser builds at 00:18]
+GribJump 23.96x Section 7 ray slicing, ByteRangeSource, Arrow C Data Interface, and GribIndex.from_chunks heap optimization.
+
+00:00:18.750 --> 00:00:20.625
+[High-energy percussion and bass build]
+3.63 GiB multi-grid wall-clock benchmark: 99.85 s legacy vs 2.61 s gribx.
+
+00:00:20.625 --> 00:00:22.500
+[High chime impact and power chord climax]
+38.3x faster decoding with bit-exact max_abs = 0.0 parity and 29.3 MiB lazy RSS.
+
+00:00:22.500 --> 00:00:24.375
+[Brief kick drop into rapid 4-beat electronic montage]
+GribWriter and archive I/O, SQLite GribCatalog + CF-1.8 CRS, OS/cgroup/HPC resource planner, and pure-Rust CLI subcommands.
+
+00:00:24.375 --> 00:00:26.250
+[High-speed rewind zip followed by soft settling chime — music fades out]
+pip install gribx — Apache-2.0.

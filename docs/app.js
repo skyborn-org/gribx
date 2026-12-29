@@ -43,7 +43,17 @@
       'hero.meta': 'APACHE-2.0 · MACOS · LINUX · WINDOWS',
       'hero.reelLabel': 'LAUNCH REEL · 1080P60',
       'hero.reelMeta': '26.25 S · SOUND ON VIA CONTROLS',
+      'hero.videoLabel': 'GribX launch reel: pure-Rust GRIB1 and GRIB2 architecture walkthrough',
       'hero.reelCap': 'Zero C libraries (embedded ecCodes 2.51.0), dynamic StorageMedium &amp; OS/cgroup/HPC planner, streaming GribWriter (DataTree, wave spectra, quantize_bits &amp; EncodePool), SQLite GribCatalog + STAC v1.0, Zarr v3 Grib1Codec/Grib2Codec &amp; Icechunk, DLPack v1.0 (f32/f64/f16/bf16) &amp; Arrow C Stream, CF-1.8 CRS injection, and 38.3× faster decoding.',
+      'hero.transcriptSummary': 'VIDEO TRANSCRIPT &amp; AUDIO CUES',
+      'hero.transcriptBody':
+        '<p><span class="promo-transcript__time">00:00–00:03</span>[Instrumental 128 BPM electronic soundtrack, ignition chimes, and riser] GribX launch reel: pure-Rust GRIB1 and GRIB2 engine with &le;3.5 MiB wheel, .zip/.tar/.gz/.zst archives, GribWriter, GribCatalog, CF-1.8 CRS, and 38.3× speedup.</p>' +
+        '<p><span class="promo-transcript__time">00:03–00:07</span>[Tense synth chord, three heavy stamp impacts, and diagonal slash] Legacy GRIB stack audit: external C library dependencies ("C DEPS"), sidecar .idx file locks (".IDX LOCK"), and 99.85-second cold reads.</p>' +
+        '<p><span class="promo-transcript__time">00:07–00:11</span>[Driving bassline, 16th-note hi-hats, and riser] 3D wireframe Earth (O320, HEALPix, Radar 3.120, Icosahedral, LAM) with zero-copy mmap hex scanner and Linux MADV_WILLNEED prefetch.</p>' +
+        '<p><span class="promo-transcript__time">00:11–00:15</span>[Bright codec chime and uplifting synth chord] 2D 5/3 DWT wavelet pyramid and streaming GribWriter across GRIB1/GRIB2 codecs (5.0–5.61, 5.40 JPEG2000, 5.53 Bi-Fourier, spectral_ieee, &le;64-bit).</p>' +
+        '<p><span class="promo-transcript__time">00:15–00:18</span>[Steady electronic groove and tension riser] GribJump 23.96× Section 7 ray slicing, ByteRangeSource, Arrow C Data Interface, and GribIndex.from_chunks heap optimization.</p>' +
+        '<p><span class="promo-transcript__time">00:18–00:22</span>[High-energy percussion build, chime impact, and power chord climax] 3.63 GiB multi-grid benchmark: 99.85 s legacy vs 2.61 s gribx — 38.3× faster decoding with max_abs = 0.0 parity and 29.3 MiB lazy RSS.</p>' +
+        '<p><span class="promo-transcript__time">00:22–00:26</span>[4-beat rapid montage, rewind zip, and soft settling chime fade-out] GribWriter &amp; archive I/O, SQLite GribCatalog + CF-1.8 CRS, OS/cgroup/HPC planner, pure-Rust CLI subcommands, and pip install gribx (Apache-2.0).</p>',
       'eye.highlights': '02 / HIGHLIGHTS',
       'eye.highlightsMeta': 'ZERO C LIBS · ZERO .IDX',
       'hl.title': 'Fast by <span class="accent">design.</span>',
@@ -127,7 +137,17 @@
       'hero.meta': 'APACHE-2.0 · MACOS · LINUX · WINDOWS',
       'hero.reelLabel': '发布宣传片 · 1080P60',
       'hero.reelMeta': '26.25 秒 · 点击控制器开启音轨',
+      'hero.videoLabel': 'GribX 发布宣传片：纯 Rust GRIB1 与 GRIB2 架构导览',
       'hero.reelCap': '零 C 依赖（内置 ecCodes 2.51.0）、动态 StorageMedium 与 OS/cgroup/HPC 资源规划、流式 GribWriter（DataTree/波谱/quantize_bits/EncodePool）、SQLite GribCatalog + STAC v1.0、Zarr v3 Grib1Codec/Grib2Codec 与 Icechunk、DLPack v1.0（f32/f64/f16/bf16）与 Arrow C Stream、CF-1.8 CRS 注入及 38.3× 加速。',
+      'hero.transcriptSummary': '视频文字稿与音效提示',
+      'hero.transcriptBody':
+        '<p><span class="promo-transcript__time">00:00–00:03</span>[128 BPM 纯电子器乐开场、启动钟声与上升音效] GribX 发布宣传片：纯 Rust GRIB1/GRIB2 引擎，&le;3.5 MiB 独立轮子、.zip/.tar/.gz/.zst 归档直读、GribWriter、GribCatalog、CF-1.8 CRS 与 38.3× 加速。</p>' +
+        '<p><span class="promo-transcript__time">00:03–00:07</span>[紧张感和弦、三声沉重盖章撞击与斜向斩击音效] 传统 GRIB 栈痛点：外部 C 库依赖（“C DEPS”）、.idx 侧车索引锁（“.IDX LOCK”）与 99.85 秒冷读耗时。</p>' +
+        '<p><span class="promo-transcript__time">00:07–00:11</span>[动感低音、十六分音符踩镲与上升音效] 旋转三维线框地球（O320、HEALPix、雷达 3.120、二十面体、LAM）、零拷贝 mmap 扫描与 Linux MADV_WILLNEED 预取。</p>' +
+        '<p><span class="promo-transcript__time">00:11–00:15</span>[明亮编解码钟声与上扬合成器和弦] 二维 5/3 DWT 小波金字塔与流式 GribWriter，覆盖全系列 GRIB1/GRIB2 编解码（5.0–5.61、5.40 JPEG2000、5.53 双傅里叶、spectral_ieee 及 64 位打包）。</p>' +
+        '<p><span class="promo-transcript__time">00:15–00:18</span>[稳定电子律动与上升音效蓄力] GribJump 23.96× Section 7 局部切片、ByteRangeSource、Arrow C 数据接口与 GribIndex.from_chunks 堆内存优化。</p>' +
+        '<p><span class="promo-transcript__time">00:18–00:22</span>[高能鼓点攀升、高音钟声重击与强力和弦高潮] 3.63 GiB 多网格基准：传统方案 99.85 秒 vs gribx 2.61 秒——38.3× 解码加速、max_abs = 0.0 对齐与 29.3 MiB 惰性内存。</p>' +
+        '<p><span class="promo-transcript__time">00:22–00:26</span>[四拍快速剪辑、高速倒带拉链与柔和收尾钟声淡出] GribWriter 与归档读写、SQLite GribCatalog + CF-1.8 CRS、OS/cgroup/HPC 资源规划器、纯 Rust CLI 及 pip install gribx（Apache-2.0）。</p>',
       'eye.highlights': '02 / 核心特性',
       'eye.highlightsMeta': '零 C 依赖 · 零 .IDX 文件',
       'hl.title': '生而<span class="accent">极速。</span>',
@@ -387,6 +407,41 @@
     }
   }
 
+  function syncPromoVideoLanguage(lang) {
+    var targetLang = lang === 'zh' ? 'zh-CN' : 'en';
+    var dict = I18N[lang === 'zh' ? 'zh' : 'en'];
+    var videos = document.querySelectorAll('video.promo-video');
+    for (var v = 0; v < videos.length; v++) {
+      var video = videos[v];
+      if (dict && dict['hero.videoLabel']) {
+        video.setAttribute('aria-label', dict['hero.videoLabel']);
+      }
+      var trackEls = video.querySelectorAll('track[kind="captions"]');
+      for (var t = 0; t < trackEls.length; t++) {
+        trackEls[t].default = trackEls[t].srclang === targetLang;
+      }
+      var textTracks = video.textTracks;
+      if (!textTracks || !textTracks.length) {
+        continue;
+      }
+      var hasShowing = false;
+      for (var i = 0; i < textTracks.length; i++) {
+        if ((textTracks[i].kind === 'captions' || textTracks[i].kind === 'subtitles') && textTracks[i].mode === 'showing') {
+          hasShowing = true;
+          break;
+        }
+      }
+      if (hasShowing) {
+        for (var j = 0; j < textTracks.length; j++) {
+          var tr = textTracks[j];
+          if (tr.kind === 'captions' || tr.kind === 'subtitles') {
+            tr.mode = tr.language === targetLang ? 'showing' : 'disabled';
+          }
+        }
+      }
+    }
+  }
+
   function applyLanguage(lang) {
     state.lang = lang === 'zh' ? 'zh' : 'en';
     document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
@@ -410,6 +465,7 @@
       zhBtn.classList.toggle('is-active', state.lang === 'zh');
     }
 
+    syncPromoVideoLanguage(state.lang);
     renderCodeTab(state.tab);
     updateRulerLabelsLanguage();
     updateSectionMarks();
@@ -1192,6 +1248,14 @@
       copyInstallBtn.addEventListener('click', function () {
         var cmd = document.getElementById('install-cmd');
         copyWithFeedback(copyInstallBtn, cmd ? cmd.textContent : 'pip install gribx');
+      });
+    }
+
+    var transcripts = document.querySelectorAll('.promo-transcript');
+    for (var td = 0; td < transcripts.length; td++) {
+      transcripts[td].addEventListener('toggle', function () {
+        updateSectionMarks();
+        updateRuler();
       });
     }
 
