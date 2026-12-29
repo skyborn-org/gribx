@@ -340,6 +340,7 @@
   var state = {
     lang: getSavedLang(),
     theme: document.documentElement.getAttribute('data-theme') || 'light',
+    contrast: document.documentElement.getAttribute('data-contrast') === 'high' ? 'high' : 'standard',
     tab: 'read',
     activeSectionIdx: 0
   };
@@ -414,6 +415,23 @@
     var themeBtn = document.getElementById('theme-toggle');
     if (themeBtn) {
       themeBtn.setAttribute('aria-pressed', state.theme === 'dark' ? 'true' : 'false');
+    }
+  }
+
+  function applyContrast(contrast, persist) {
+    var isHigh = contrast === 'high';
+    state.contrast = isHigh ? 'high' : 'standard';
+    if (persist) {
+      document.documentElement.setAttribute('data-contrast', state.contrast);
+      try {
+        localStorage.setItem('gribx-contrast', state.contrast);
+      } catch (e) {}
+    } else if (isHigh) {
+      document.documentElement.setAttribute('data-contrast', 'high');
+    }
+    var btn = document.getElementById('contrast-toggle');
+    if (btn) {
+      btn.setAttribute('aria-pressed', isHigh ? 'true' : 'false');
     }
   }
 
@@ -1185,10 +1203,18 @@
     collectSections();
     ensureRulerFrost();
     applyTheme(state.theme);
+    applyContrast(state.contrast, false);
     buildOdometer();
     buildRulerTape();
     buildRulerLabels();
     applyLanguage(state.lang);
+
+    var contrastBtn = document.getElementById('contrast-toggle');
+    if (contrastBtn) {
+      contrastBtn.addEventListener('click', function () {
+        applyContrast(state.contrast === 'high' ? 'standard' : 'high', true);
+      });
+    }
 
     var themeBtn = document.getElementById('theme-toggle');
     if (themeBtn) {

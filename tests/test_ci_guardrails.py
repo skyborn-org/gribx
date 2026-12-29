@@ -186,6 +186,26 @@ def test_fast_verify_docs_only_and_python_only_plans() -> None:
     assert not docs_plan.type_check
     assert not docs_plan.python_test
     assert not docs_plan.oracle_parity
+    assert docs_plan.docs_build
+
+    meta_plan = fast_verify.build_verification_plan(
+        ["LICENSE", "NOTICE", ".github/ISSUE_TEMPLATE/bug_report.yml"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert meta_plan.tier == "docs"
+    assert not meta_plan.docs_build
+
+    build_docs_plan = fast_verify.build_verification_plan(
+        ["tools/build_docs.py"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert build_docs_plan.docs_build
 
     py_plan = fast_verify.build_verification_plan(
         [
@@ -205,6 +225,7 @@ def test_fast_verify_docs_only_and_python_only_plans() -> None:
     assert py_plan.type_check
     assert py_plan.python_test
     assert py_plan.oracle_parity
+    assert py_plan.docs_build
     assert py_plan.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
     assert py_plan.python_matrix == fast_verify.FAST_PYTHON_MATRIX
 
@@ -224,6 +245,7 @@ def test_fast_verify_rust_crate_dag_and_full_ci_triggers() -> None:
     assert core_plan.python_test
     assert core_plan.oracle_parity
     assert not core_plan.type_check
+    assert not core_plan.docs_build
 
     defc_plan = fast_verify.build_verification_plan(
         ["rust/gribx-defc/src/main.rs"],
@@ -260,12 +282,15 @@ def test_fast_verify_rust_crate_dag_and_full_ci_triggers() -> None:
     assert labeled_plan.rust_quality
     assert labeled_plan.rust_test
     assert labeled_plan.oracle_parity
+    assert labeled_plan.docs_build
     assert labeled_plan.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
     assert labeled_plan.python_matrix == fast_verify.FULL_PYTHON_MATRIX
-    assert "macos-15" in labeled_plan.rust_os_matrix
+    assert labeled_plan.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest")
+    assert "macos-15" not in labeled_plan.rust_os_matrix
     assert "macos-latest" not in labeled_plan.rust_os_matrix
     labeled_python_oses = {entry["os"] for entry in labeled_plan.python_matrix}
-    assert "macos-15" in labeled_python_oses
+    assert labeled_python_oses == {"ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest"}
+    assert "macos-15" not in labeled_python_oses
     assert "macos-latest" not in labeled_python_oses
 
     sched_plan = fast_verify.build_verification_plan(
@@ -277,12 +302,31 @@ def test_fast_verify_rust_crate_dag_and_full_ci_triggers() -> None:
     assert sched_plan.full_ci
     assert sched_plan.rust_test
     assert sched_plan.oracle_parity
+    assert sched_plan.docs_build
+
+    push_rust_plan = fast_verify.build_verification_plan(
+        ["rust/gribx-core/src/lib.rs"],
+        event_name="push",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert push_rust_plan.docs_build
+
+    dispatch_plan = fast_verify.build_verification_plan(
+        ["rust/gribx-core/src/lib.rs"],
+        event_name="workflow_dispatch",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert dispatch_plan.docs_build
     assert sched_plan.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
     assert sched_plan.python_matrix == fast_verify.FULL_PYTHON_MATRIX
-    assert "macos-15" in sched_plan.rust_os_matrix
+    assert sched_plan.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest")
+    assert "macos-15" not in sched_plan.rust_os_matrix
     assert "macos-latest" not in sched_plan.rust_os_matrix
     sched_python_oses = {entry["os"] for entry in sched_plan.python_matrix}
-    assert "macos-15" in sched_python_oses
+    assert sched_python_oses == {"ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest"}
+    assert "macos-15" not in sched_python_oses
     assert "macos-latest" not in sched_python_oses
 
 
@@ -315,13 +359,17 @@ def test_fast_verify_ci_plan_writes_github_outputs(
         "type_check",
         "python_test",
         "oracle_parity",
+        "docs_build",
         "full_ci",
+        "use_full_matrix",
         "rust_os_matrix",
         "python_matrix",
     }
     assert raw["rust_quality"] == "false"
     assert raw["python_test"] == "true"
     assert raw["oracle_parity"] == "true"
+    assert raw["docs_build"] == "true"
+    assert raw["use_full_matrix"] == "false"
     assert json.loads(raw["rust_os_matrix"]) == ["ubuntu-24.04"]
 
 

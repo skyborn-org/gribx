@@ -27,7 +27,9 @@ def _load_fast_verify():
 fast_verify = _load_fast_verify()
 
 
-@pytest.mark.parametrize("trigger_path", ["tools/fast_verify.py", "clippy.toml", "deny.toml"])
+@pytest.mark.parametrize(
+    "trigger_path", ["tools/fast_verify.py", "pyproject.toml", "clippy.toml", "deny.toml"]
+)
 def test_global_trigger_files_route_to_full_rust_verification(trigger_path: str) -> None:
     assert trigger_path in fast_verify.GLOBAL_TRIGGER_GLOBS
 
@@ -48,9 +50,34 @@ def test_global_trigger_files_route_to_full_rust_verification(trigger_path: str)
     assert plan.type_check
     assert plan.python_test
     assert plan.oracle_parity
+    assert plan.docs_build
     assert not plan.full_ci
     assert plan.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
     assert plan.python_matrix == fast_verify.FAST_PYTHON_MATRIX
+
+
+@pytest.mark.parametrize(
+    ("changed_path", "expect_docs_build"),
+    [
+        ("tools/fast_verify.py", True),
+        ("pyproject.toml", True),
+        ("tools/check_contrast.py", True),
+        ("tools/check_wcag_contrast.py", True),
+        ("mkdocs.yml", True),
+        ("tools/check_ci_guardrails.py", False),
+        ("tests/test_fast_verify.py", False),
+        ("LICENSE", False),
+    ],
+)
+def test_docs_build_trigger_and_skip_paths(changed_path: str, expect_docs_build: bool) -> None:
+    plan = fast_verify.build_verification_plan(
+        [changed_path],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert plan.docs_build is expect_docs_build
 
 
 def test_docs_and_metadata_files_skip_heavy_jobs() -> None:
@@ -180,6 +207,7 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
         pr_has_full_ci_label=True,
     )
     assert labeled.full_ci
+    assert labeled.use_full_matrix
     assert labeled.tier == "L2"
     assert labeled.rust_quality
     assert labeled.rust_test
@@ -194,6 +222,7 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
         input_full_matrix=True,
     )
     assert pushed.full_ci
+    assert pushed.use_full_matrix
     assert pushed.rust_crates == expected_crates
     assert pushed.rust_test_args == "--workspace --exclude gribx-py"
     assert pushed.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
@@ -205,11 +234,34 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
         input_full_matrix=False,
     )
     assert scheduled.full_ci
+    assert scheduled.use_full_matrix
     assert scheduled.tier == "L2"
     assert scheduled.rust_quality
     assert scheduled.rust_test
     assert scheduled.rust_crates == expected_crates
     assert scheduled.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
+
+    private_push = fast_verify.build_verification_plan(
+        ["rust/gribx-py/src/lib.rs"],
+        event_name="push",
+        repo_private=True,
+        input_full_matrix=False,
+    )
+    assert private_push.full_ci
+    assert not private_push.use_full_matrix
+    assert private_push.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
+    assert private_push.python_matrix == fast_verify.FAST_PYTHON_MATRIX
+
+    private_dispatch = fast_verify.build_verification_plan(
+        [],
+        event_name="workflow_dispatch",
+        repo_private=True,
+        input_full_matrix=True,
+    )
+    assert private_dispatch.full_ci
+    assert private_dispatch.use_full_matrix
+    assert private_dispatch.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
+    assert private_dispatch.python_matrix == fast_verify.FULL_PYTHON_MATRIX
 
 
 def test_ci_plan_writes_expected_github_outputs(
@@ -239,6 +291,9 @@ def test_ci_plan_writes_expected_github_outputs(
     assert py_raw["type_check"] == "true"
     assert py_raw["python_test"] == "true"
     assert py_raw["oracle_parity"] == "true"
+    assert py_raw["docs_build"] == "true"
+    assert py_raw["full_ci"] == "false"
+    assert py_raw["use_full_matrix"] == "false"
     assert json.loads(py_raw["rust_os_matrix"]) == ["ubuntu-24.04"]
     assert json.loads(py_raw["python_matrix"]) == [{"os": "ubuntu-24.04", "python-version": "3.12"}]
 
@@ -257,6 +312,7 @@ def test_ci_plan_writes_expected_github_outputs(
     assert fv_raw["tier"] == "L2"
     assert fv_raw["rust_quality"] == "true"
     assert fv_raw["rust_test"] == "true"
+    assert fv_raw["docs_build"] == "true"
     assert json.loads(fv_raw["rust_crates"]) == sorted(fast_verify.PURE_RUST_CRATES)
     assert fv_raw["rust_test_args"] == "--workspace --exclude gribx-py"
 

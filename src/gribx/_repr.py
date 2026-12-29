@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import html
 import os
-from collections.abc import Iterable, Sequence
-from typing import Any
+from collections.abc import Iterable, Iterator, Sequence
+from typing import Any, overload
 
 MAX_PREVIEW_ROWS = 12
 MAX_SUMMARY_VALUES = 10
@@ -231,3 +231,111 @@ def render_html_card(
         parts.append(f"<div class='gx-muted'>{esc(empty_note)}</div>")
     parts.append("</div></div>")
     return "".join(parts)
+
+
+class FieldTable:
+    """Lightweight metadata table container returned by ``FieldList.ls()`` and ``FieldList.describe()``."""
+
+    __slots__ = ("_columns", "_rows", "_title", "_heading", "_badges", "_total", "_empty_note")
+
+    def __init__(
+        self,
+        columns: Sequence[str],
+        rows: Sequence[Sequence[Any]],
+        *,
+        title: str = "gribx.FieldTable",
+        heading: str | None = None,
+        badges: Sequence[str] = (),
+        total: int | None = None,
+        empty_note: str = "(empty)",
+    ) -> None:
+        self._columns: tuple[str, ...] = tuple(str(c) for c in columns)
+        self._rows: tuple[tuple[Any, ...], ...] = tuple(tuple(r) for r in rows)
+        self._title = title
+        self._heading = heading if heading is not None else f"Rows ({len(self._rows)})"
+        self._badges: tuple[str, ...] = tuple(badges)
+        self._total = len(self._rows) if total is None else int(total)
+        self._empty_note = empty_note
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        """Return column header names."""
+        return self._columns
+
+    @property
+    def rows(self) -> tuple[tuple[Any, ...], ...]:
+        """Return table rows as a tuple of value tuples."""
+        return self._rows
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+    def __bool__(self) -> bool:
+        return bool(self._rows)
+
+    def __iter__(self) -> Iterator[tuple[Any, ...]]:
+        return iter(self._rows)
+
+    @overload
+    def __getitem__(self, item: int, /) -> tuple[Any, ...]: ...
+
+    @overload
+    def __getitem__(self, item: slice, /) -> FieldTable: ...
+
+    @overload
+    def __getitem__(self, item: str, /) -> list[Any]: ...
+
+    def __getitem__(self, item: int | slice | str, /) -> tuple[Any, ...] | FieldTable | list[Any]:
+        if isinstance(item, str):
+            try:
+                col_idx = self._columns.index(item)
+            except ValueError as exc:
+                raise KeyError(item) from exc
+            return [row[col_idx] for row in self._rows]
+        if isinstance(item, slice):
+            sliced = self._rows[item]
+            return FieldTable(
+                self._columns,
+                sliced,
+                title=self._title,
+                heading=f"Rows ({len(sliced)})",
+                badges=(f"{len(sliced)} rows",),
+                total=len(sliced),
+                empty_note=self._empty_note,
+            )
+        if isinstance(item, bool):
+            raise TypeError("FieldTable indices must be integers, slices, or column names, not bool")
+        if isinstance(item, int):
+            return self._rows[item]
+        if hasattr(item, "__index__"):
+            return self._rows[item.__index__()]
+        raise TypeError(
+            f"FieldTable indices must be integers, slices, or column names, not {type(item).__name__}"
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, FieldTable):
+            return NotImplemented
+        return self._columns == other._columns and self._rows == other._rows
+
+    def to_dict(self) -> dict[str, list[Any]]:
+        """Return a column-oriented dictionary mapping each column name to its list of values."""
+        return {col: [row[idx] for row in self._rows] for idx, col in enumerate(self._columns)}
+
+    def __repr__(self) -> str:
+        fields = (("columns", ", ".join(self._columns)),) if self._columns else ()
+        return render_text_card(
+            self._title,
+            badges=self._badges,
+            fields=fields,
+            table=(self._heading, self._columns, self._rows, self._total),
+            empty_note=self._empty_note if not self._rows else None,
+        )
+
+    def _repr_html_(self) -> str:
+        return render_html_card(
+            self._title,
+            badges=[(b, False) for b in self._badges],
+            table=(self._heading, self._columns, self._rows, self._total),
+            empty_note=self._empty_note if not self._rows else None,
+        )
