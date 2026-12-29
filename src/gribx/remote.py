@@ -7432,16 +7432,34 @@ class FsspecRangeSource:
         path: str | None = None,
         *,
         total_length: int | None = None,
+        owns_target: bool = False,
     ) -> None:
         self._target = fs_or_file
         self.path = path
         self._total_len: int | None = total_length
+        self._owns_target = bool(owns_target)
+        self._closed = False
         self._lock = threading.Lock()
         self._is_file_like = callable(getattr(fs_or_file, "seek", None)) and callable(
             getattr(fs_or_file, "read", None)
         )
         if not self._is_file_like and path is None:
             raise ValueError("path is required when wrapping an fsspec filesystem object")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._owns_target:
+            close_fn = getattr(self._target, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def __enter__(self) -> FsspecRangeSource:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
 
     def total_len(self) -> int | None:
         if self._total_len is not None:
@@ -7700,6 +7718,759 @@ def read_remote_zip_entry(
                 tot, src.read_range, resolved, label=label, max_bytes=max_bytes
             )
         )
+
+
+_DEFAULT_LAZY_HEADER_PROBE_BYTES = 512
+_MAX_HEADER_PROBE_BYTES = 16 * 1024 * 1024
+_SIDECAR_FILTER_KEYS = frozenset(
+    {
+        "shortName",
+        "short_name",
+        "param",
+        "paramId",
+        "param_id",
+        "typeOfLevel",
+        "type_of_level",
+        "levtype",
+        "level",
+        "levelist",
+        "dataDate",
+        "date",
+        "dataTime",
+        "time",
+        "step",
+        "endStep",
+        "stepRange",
+        "number",
+    }
+)
+_WGRIB2_AMBIGUOUS_FILTER_KEYS = frozenset(
+    {
+        "shortName",
+        "short_name",
+        "param",
+        "paramId",
+        "param_id",
+        "typeOfLevel",
+        "type_of_level",
+        "levtype",
+    }
+)
+
+
+def _import_fsspec_for_url(url: str) -> Any:
+    try:
+        import fsspec
+    except ImportError as exc:
+        raise ImportError(
+            f"Opening remote URL {url!r} requires 'fsspec' (and the matching protocol "
+            "filesystem package such as 's3fs', 'gcsfs', or 'adlfs'). "
+            "Install it with: pip install fsspec"
+        ) from exc
+    return fsspec
+
+
+def _open_range_source(
+    source: Any,
+    *,
+    storage_options: Mapping[str, Any] | None = None,
+    connect_timeout: float = 10.0,
+    read_timeout: float = 30.0,
+    allow_env_proxy: bool = False,
+) -> tuple[ByteRangeSource, bool, str | None, Any, str | None]:
+    """Open a ``ByteRangeSource`` from a URL, seekable stream, ``OpenFile``, or existing range source.
+
+    Returns ``(range_source, owns_source, url_str, fsspec_fs, fsspec_path)``.
+    """
+    from . import hypercube
+
+    opts = dict(storage_options) if storage_options else {}
+    if hypercube.is_remote_url(source):
+        url = str(source)
+        if hypercube.is_http_url(url) and not opts:
+            http_src = HttpRangeSource(
+                url,
+                connect_timeout=connect_timeout,
+                read_timeout=read_timeout,
+                allow_env_proxy=allow_env_proxy,
+            )
+            return http_src, True, url, None, None
+        fsspec = _import_fsspec_for_url(url)
+        core_mod = getattr(fsspec, "core", None)
+        url_to_fs = getattr(core_mod, "url_to_fs", None)
+        if callable(url_to_fs):
+            fs, fs_path = url_to_fs(url, **opts)
+            return FsspecRangeSource(fs, fs_path, owns_target=True), True, url, fs, fs_path
+        opened = fsspec.open(url, "rb", **opts)
+        open_fn = getattr(opened, "open", None)
+        if callable(open_fn) and not callable(getattr(opened, "read", None)):
+            fh = open_fn()
+        else:
+            fh = opened
+        return (
+            FsspecRangeSource(fh, owns_target=True),
+            True,
+            url,
+            getattr(fh, "fs", None),
+            getattr(fh, "path", None),
+        )
+
+    if hypercube.is_byte_range_source(source):
+        url_attr = getattr(source, "url", None)
+        return source, False, (url_attr if isinstance(url_attr, str) else None), None, None
+
+    if hypercube.is_fsspec_open_file(source):
+        fs = getattr(source, "fs", None)
+        fs_path = getattr(source, "path", None)
+        return FsspecRangeSource(fs, fs_path, owns_target=False), False, None, fs, fs_path
+
+    if hypercube.is_seekable_stream(source):
+        fs = getattr(source, "fs", None)
+        fs_path = getattr(source, "path", None)
+        return FsspecRangeSource(source, owns_target=False), False, None, fs, fs_path
+
+    raise TypeError(f"unsupported remote GRIB source type: {type(source).__name__}")
+
+
+def _fetch_sidecar_text_from_source(
+    target: str,
+    *,
+    range_source: ByteRangeSource,
+    fsspec_fs: Any,
+    storage_options: Mapping[str, Any] | None,
+) -> str:
+    from . import hypercube
+
+    if hypercube.is_remote_url(target) and hypercube.is_http_url(target) and not storage_options:
+        if isinstance(range_source, HttpRangeSource):
+            return range_source(target, None).decode("utf-8")
+        with HttpRangeSource(target) as tmp_http:
+            return tmp_http(target, None).decode("utf-8")
+
+    if fsspec_fs is not None:
+        cat_file = getattr(fsspec_fs, "cat_file", None)
+        if callable(cat_file):
+            return bytes(cat_file(target)).decode("utf-8")
+        open_fn = getattr(fsspec_fs, "open", None)
+        if callable(open_fn):
+            with open_fn(target, "rb") as fh:
+                return bytes(fh.read()).decode("utf-8")
+
+    if hypercube.is_remote_url(target):
+        fsspec = _import_fsspec_for_url(target)
+        opts = dict(storage_options) if storage_options else {}
+        with fsspec.open(target, "rb", **opts) as fh:
+            return bytes(fh.read()).decode("utf-8")
+
+    raise FileNotFoundError(f"cannot fetch sidecar index {target!r}")
+
+
+def _candidate_fsspec_sidecar_paths(fs_path: str) -> list[str]:
+    lower = fs_path.lower()
+    for ext in _GRIB_SUFFIXES:
+        if lower.endswith(ext):
+            stem = fs_path[: -len(ext)]
+            return [f"{fs_path}.index", f"{stem}.index", f"{fs_path}.idx", f"{stem}.idx"]
+    return [f"{fs_path}.index", f"{fs_path}.idx"]
+
+
+def _is_missing_sidecar_error(exc: Exception) -> bool:
+    return isinstance(exc, (FileNotFoundError, KeyError, PermissionError)) or _is_missing_index_error(exc)
+
+
+def _inspect_header_prefix_full(
+    hdr: bytes,
+    offset: int,
+    *,
+    sub_index: int = 0,
+    prefer_local: bool = False,
+    defs_list: list[str] | None = None,
+    fetch_extra: Callable[[int, int], bytes] | None = None,
+    total_file_bytes: int | None = None,
+    max_probe_bytes: int = _MAX_HEADER_PROBE_BYTES,
+) -> tuple[dict[str, Any], bytes]:
+    probe_cap = max(64, int(max_probe_bytes))
+    for step_i in range(4):
+        needed = _gribx_rs.probe_prefix_needed_bytes(hdr, sub_index=sub_index)
+        if needed is not None and int(needed) > len(hdr) and fetch_extra is not None:
+            needed_int = int(needed)
+            if needed_int > probe_cap:
+                raise ValueError(
+                    f"GRIB header probe at offset {offset} requires {needed_int} bytes, "
+                    f"exceeding max_probe_bytes={probe_cap}"
+                )
+            extra_len = needed_int - len(hdr)
+            if total_file_bytes is not None:
+                extra_len = min(extra_len, max(0, total_file_bytes - (offset + len(hdr))))
+            if extra_len > 0:
+                hdr = hdr + fetch_extra(offset + len(hdr), extra_len)
+        try:
+            info = _gribx_rs.inspect_grib_prefix(
+                hdr,
+                prefer_local=prefer_local,
+                definitions_path=defs_list,
+                include_coords=False,
+                sub_index=sub_index,
+            )
+            return info, hdr
+        except ValueError:
+            if fetch_extra is None or step_i == 3:
+                raise
+            next_needed = _gribx_rs.probe_prefix_needed_bytes(hdr, sub_index=sub_index)
+            if next_needed is not None and int(next_needed) > len(hdr):
+                grow_target = int(next_needed)
+                if grow_target > probe_cap:
+                    raise ValueError(
+                        f"GRIB header probe at offset {offset} requires {grow_target} bytes, "
+                        f"exceeding max_probe_bytes={probe_cap}"
+                    )
+            else:
+                grow_target = max(len(hdr) * 4, 65536)
+                if len(hdr) >= 16 and hdr[:4] == b"GRIB" and hdr[7] == 2:
+                    raw_total = int.from_bytes(hdr[8:16], "big")
+                    if raw_total <= 0:
+                        raise ValueError(f"invalid GRIB2 message length {raw_total} at offset {offset}")
+                    grow_target = min(grow_target, raw_total)
+                grow_target = min(grow_target, probe_cap)
+            extra_len = grow_target - len(hdr)
+            if total_file_bytes is not None:
+                extra_len = min(extra_len, max(0, total_file_bytes - (offset + len(hdr))))
+            if extra_len <= 0:
+                raise
+            hdr = hdr + fetch_extra(offset + len(hdr), extra_len)
+    raise RuntimeError("unreachable")
+
+
+def _validated_msg_len(info: Mapping[str, Any], offset: int) -> int:
+    msg_len = int(info["msg_len"])
+    if msg_len <= 0:
+        raise ValueError(f"invalid GRIB message length {msg_len} at offset {offset}")
+    return msg_len
+
+
+def _meta_matches_filter_keys(meta: Mapping[str, Any], filter_by_keys: Mapping[str, Any]) -> bool:
+    from .filter import _compile_mars_matcher
+
+    for key, raw_target in filter_by_keys.items():
+        if key not in meta:
+            continue
+        val = meta[key]
+        if callable(raw_target):
+            if not bool(raw_target(val)):
+                return False
+            continue
+        matcher = _compile_mars_matcher(str(key), raw_target)
+        if not matcher(val):
+            return False
+    return True
+
+
+class RemoteGribIndex:
+    """Lazy byte-range-backed duck-typed ``GribIndex`` for remote URLs and seekable streams."""
+
+    def __init__(
+        self,
+        source: ByteRangeSource,
+        entries: Sequence[tuple[int, int, int]],
+        metas: list[dict[str, Any]] | None,
+        *,
+        grid_prefixes: dict[str, tuple[bytes, int]] | None = None,
+        owns_source: bool = False,
+        url: str | None = None,
+        storage_options: Mapping[str, Any] | None = None,
+        prefer_local: bool = False,
+        definitions_path: Sequence[str] | None = None,
+        max_gap_bytes: int = _DEFAULT_MAX_GAP_BYTES,
+        max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
+    ) -> None:
+        self._source: ByteRangeSource | None = source
+        self._owns_source = bool(owns_source)
+        self._entries: tuple[tuple[int, int, int], ...] = tuple(
+            (int(off), int(ln), int(sub)) for off, ln, sub in entries
+        )
+        self._metas: list[dict[str, Any]] | None = metas
+        self._grid_prefixes: dict[str, tuple[bytes, int]] = dict(grid_prefixes or {})
+        self._grid_coords_cache: dict[str, dict[str, Any]] = {}
+        self._url = url
+        self._storage_options = dict(storage_options) if storage_options else None
+        self._prefer_local = bool(prefer_local)
+        self._defs_list = defs_list_or_none(definitions_path)
+        self._max_gap_bytes = int(max_gap_bytes)
+        self._max_chunk_bytes = int(max_chunk_bytes)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    @property
+    def source_spec(self) -> tuple[Any, ...]:
+        if self._url is not None:
+            return (
+                "remote",
+                self._url,
+                self._storage_options,
+                self._entries,
+                self._prefer_local,
+                tuple(self._defs_list or ()),
+                self._max_gap_bytes,
+                self._max_chunk_bytes,
+            )
+        return (
+            "memory",
+            False,
+            self._prefer_local,
+            tuple(self._defs_list or ()),
+            True,
+        )
+
+    def _require_source(self) -> ByteRangeSource:
+        if self._source is None:
+            raise ValueError("I/O operation on closed RemoteGribIndex")
+        return self._source
+
+    def metadata(self) -> list[dict[str, Any]]:
+        if self._metas is None:
+            raise RuntimeError("RemoteGribIndex metadata is unavailable after worker reopen")
+        return self._metas
+
+    def meta_one(self, idx: int) -> dict[str, Any]:
+        if self._metas is not None:
+            return self._metas[idx]
+        off, ln, sub = self._entries[idx]
+        src = self._require_source()
+        hdr = src.read_range(off, min(ln, _DEFAULT_LAZY_HEADER_PROBE_BYTES))
+        info, _ = _inspect_header_prefix_full(
+            hdr,
+            off,
+            sub_index=sub,
+            prefer_local=self._prefer_local,
+            defs_list=self._defs_list,
+            fetch_extra=src.read_range,
+        )
+        return dict(info["meta"])
+
+    def sub_index(self, idx: int) -> int:
+        return self._entries[idx][2]
+
+    def grid_coordinates(self, idx: int) -> dict[str, Any]:
+        meta = self.meta_one(idx)
+        grid_key = str(meta.get("md5GridSection") or f"msg_{idx}")
+        cached = self._grid_coords_cache.get(grid_key)
+        if cached is not None:
+            return cached
+        prefix_entry = self._grid_prefixes.get(grid_key)
+        if prefix_entry is not None:
+            hdr, sub = prefix_entry
+        else:
+            off, ln, sub = self._entries[idx]
+            src = self._require_source()
+            hdr = src.read_range(off, min(ln, _DEFAULT_LAZY_HEADER_PROBE_BYTES))
+            _, hdr = _inspect_header_prefix_full(
+                hdr,
+                off,
+                sub_index=sub,
+                prefer_local=self._prefer_local,
+                defs_list=self._defs_list,
+                fetch_extra=src.read_range,
+            )
+        info = _gribx_rs.inspect_grib_prefix(
+            hdr,
+            prefer_local=self._prefer_local,
+            definitions_path=self._defs_list,
+            include_coords=True,
+            sub_index=sub,
+        )
+        coords = dict(info["grid_coords"])
+        self._grid_coords_cache[grid_key] = coords
+        return coords
+
+    def raw_message_bytes(self, idx: int) -> bytes:
+        off, ln, _ = self._entries[idx]
+        return self._require_source().read_range(off, ln)
+
+    def _fetch_chunks_for_indices(
+        self,
+        indices: Sequence[int],
+    ) -> tuple[Any, list[int]]:
+        src = self._require_source()
+        unique_spans: dict[tuple[int, int], int] = {}
+        span_list: list[tuple[int, int, int]] = []
+        msg_to_span: list[tuple[int, int]] = []
+        for idx in indices:
+            off, ln, sub = self._entries[int(idx)]
+            span_key = (off, ln)
+            sid = unique_spans.get(span_key)
+            if sid is None:
+                sid = len(span_list)
+                unique_spans[span_key] = sid
+                span_list.append((sid, off, ln))
+            msg_to_span.append((sid, sub))
+
+        eff_chunk_bytes = _resolve_effective_chunk_bytes(self._max_chunk_bytes)
+        coalesced = coalesce_ranges(
+            span_list,
+            max_gap_bytes=self._max_gap_bytes,
+            max_chunk_bytes=eff_chunk_bytes,
+        )
+        if len(coalesced) == 1:
+            cr0 = coalesced[0]
+            buffers = [
+                src.read_range(int(cr0["start"]), int(cr0["end_inclusive"]) - int(cr0["start"]) + 1)
+            ]
+        else:
+            req_ranges = [
+                (int(cr["start"]), int(cr["end_inclusive"]) - int(cr["start"]) + 1)
+                for cr in coalesced
+            ]
+            buffers = src.read_ranges(req_ranges)
+        views = _extract_coalesced_views(coalesced, buffers)
+        chunks = [views[sid] for sid in range(len(span_list))]
+        tmp_idx = _gribx_rs.GribIndex.from_chunks(
+            chunks,
+            prefer_local=self._prefer_local,
+            definitions_path=self._defs_list,
+        )
+        if len(tmp_idx) == len(chunks) and all(sub == 0 for _, sub in msg_to_span):
+            local_indices = [sid for sid, _ in msg_to_span]
+            return tmp_idx, local_indices
+
+        # Multi-submessage mapping: walk tmp_idx by incrementing chunk id whenever sub_index resets to 0.
+        span_sub_to_local: dict[tuple[int, int], int] = {}
+        cur_span = -1
+        for local_i in range(len(tmp_idx)):
+            sub_i = int(tmp_idx.sub_index(local_i))
+            if sub_i == 0:
+                cur_span += 1
+            span_sub_to_local[(cur_span, sub_i)] = local_i
+        local_indices = [span_sub_to_local[(sid, sub)] for sid, sub in msg_to_span]
+        return tmp_idx, local_indices
+
+    def decode_batch(
+        self,
+        indices: Sequence[int],
+        *,
+        dtype: str = "float32",
+        missing_value: float = float("nan"),
+        apply_alternative_row_scan: bool = False,
+    ) -> Any:
+        import numpy as np
+
+        if not indices:
+            return np.empty((0, 0), dtype=np.dtype(dtype))
+        tmp_idx, local_indices = self._fetch_chunks_for_indices(indices)
+        return tmp_idx.decode_batch(
+            local_indices,
+            dtype=dtype,
+            missing_value=missing_value,
+            apply_alternative_row_scan=apply_alternative_row_scan,
+        )
+
+    def decode_one(
+        self,
+        idx: int,
+        *,
+        dtype: str = "float32",
+        missing_value: float = float("nan"),
+        apply_alternative_row_scan: bool = False,
+    ) -> Any:
+        tmp_idx, local_indices = self._fetch_chunks_for_indices([idx])
+        return tmp_idx.decode_one(
+            local_indices[0],
+            dtype=dtype,
+            missing_value=missing_value,
+            apply_alternative_row_scan=apply_alternative_row_scan,
+        )
+
+    def close(self) -> None:
+        src = self._source
+        self._source = None
+        if src is not None and self._owns_source:
+            close_fn = getattr(src, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+
+def open_remote_grib_index(
+    source: Any,
+    *,
+    storage_options: Mapping[str, Any] | None = None,
+    index_url: str | None = None,
+    header_probe: bool | None = None,
+    filter_by_keys: Mapping[str, Any] | None = None,
+    prefer_local: bool = False,
+    definitions_path: Sequence[str] | None = None,
+    probe_bytes: int = _DEFAULT_LAZY_HEADER_PROBE_BYTES,
+    max_probe_messages: int = _DEFAULT_MAX_PROBE_MESSAGES,
+    max_gap_bytes: int = _DEFAULT_MAX_GAP_BYTES,
+    max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
+) -> RemoteGribIndex:
+    """Discover remote GRIB message offsets via sidecar or header probing without downloading payloads."""
+    range_source, owns_source, url_str, fsspec_fs, fsspec_path = _open_range_source(
+        source,
+        storage_options=storage_options,
+    )
+    defs_list = defs_list_or_none(definitions_path)
+    p_bytes = max(64, int(probe_bytes))
+    m_msgs = max(1, int(max_probe_messages))
+
+    try:
+        sidecar_entries: list[dict[str, Any]] | None = None
+        idx_text: str | None = None
+
+        if index_url is not None:
+            idx_text = _fetch_sidecar_text_from_source(
+                index_url,
+                range_source=range_source,
+                fsspec_fs=fsspec_fs,
+                storage_options=storage_options,
+            )
+            sidecar_entries = parse_index(idx_text)
+        elif header_probe is not True:
+            candidates: list[str] = []
+            if url_str is not None and fsspec_fs is None:
+                candidates = _candidate_index_urls(url_str)
+            elif fsspec_path is not None and fsspec_fs is not None:
+                candidates = _candidate_fsspec_sidecar_paths(fsspec_path)
+
+            last_err: Exception | None = None
+            for cand in candidates:
+                try:
+                    idx_text = _fetch_sidecar_text_from_source(
+                        cand,
+                        range_source=range_source,
+                        fsspec_fs=fsspec_fs,
+                        storage_options=storage_options,
+                    )
+                    break
+                except Exception as exc:
+                    if not _is_missing_sidecar_error(exc):
+                        raise
+                    last_err = exc
+
+            if idx_text is not None:
+                sidecar_entries = parse_index(idx_text)
+            elif header_probe is False:
+                if last_err is not None:
+                    raise last_err
+                raise FileNotFoundError(
+                    f"no .index or .idx sidecar found for {source!r} and header_probe=False"
+                )
+
+        total_bytes: int | None = None
+        entries_spans: list[tuple[int, int, int]] = []
+        metas: list[dict[str, Any]] = []
+        grid_prefixes: dict[str, tuple[bytes, int]] = {}
+
+        if sidecar_entries is not None:
+            if any(e.get("length") is None for e in sidecar_entries):
+                total_bytes = range_source.total_len()
+                if total_bytes is not None and idx_text is not None:
+                    sidecar_entries = parse_index(idx_text, total_file_bytes=total_bytes)
+                elif total_bytes is not None:
+                    sidecar_entries = _normalize_entries(sidecar_entries, total_file_bytes=total_bytes)
+
+            selected = list(sidecar_entries)
+            fallback_header_filter = False
+            if filter_by_keys:
+                is_wgrib2_sidecar = any(
+                    isinstance(e.get("attrs"), Mapping)
+                    and any(k in e["attrs"] for k in ("level_desc", "wgrib_msg", "d"))
+                    for e in selected
+                )
+                matcher = _compile_entry_matcher(filter_by_keys)
+                prefiltered = [e for e in selected if matcher(e)]
+                if prefiltered:
+                    selected = prefiltered
+                elif is_wgrib2_sidecar:
+                    # wgrib2 .idx uses NCEP abbreviations (e.g. TMP) rather than WMO shortName/typeOfLevel;
+                    # prefilter on unambiguous keys and verify full filter_by_keys via header inspection.
+                    non_ambiguous_fbk = {
+                        k: v
+                        for k, v in filter_by_keys.items()
+                        if str(k) not in _WGRIB2_AMBIGUOUS_FILTER_KEYS
+                    }
+                    if non_ambiguous_fbk:
+                        sub_matcher = _compile_entry_matcher(non_ambiguous_fbk)
+                        selected = [e for e in selected if sub_matcher(e)]
+                    fallback_header_filter = True
+                elif all(str(k) in _SIDECAR_FILTER_KEYS for k in filter_by_keys):
+                    selected = []
+
+            if selected:
+                prefix_spans = [
+                    (
+                        i,
+                        int(e["offset"]),
+                        min(int(e["length"]), p_bytes) if e.get("length") is not None else p_bytes,
+                    )
+                    for i, e in enumerate(selected)
+                ]
+                # Use max_gap_bytes=0 so header prefix reads never pull intervening Section 7 payloads.
+                coalesced = coalesce_ranges(
+                    prefix_spans,
+                    max_gap_bytes=0,
+                    max_chunk_bytes=_resolve_effective_chunk_bytes(max_chunk_bytes),
+                )
+                if len(coalesced) == 1:
+                    cr0 = coalesced[0]
+                    bufs = [
+                        range_source.read_range(
+                            int(cr0["start"]), int(cr0["end_inclusive"]) - int(cr0["start"]) + 1
+                        )
+                    ]
+                else:
+                    req_ranges = [
+                        (int(cr["start"]), int(cr["end_inclusive"]) - int(cr["start"]) + 1)
+                        for cr in coalesced
+                    ]
+                    if isinstance(range_source, HttpRangeSource):
+                        bufs = range_source.read_ranges(req_ranges, max_gap_bytes=0)
+                    else:
+                        bufs = range_source.read_ranges(req_ranges)
+                prefix_map = _extract_coalesced_items(coalesced, bufs)
+                for i, e in enumerate(selected):
+                    off = int(e["offset"])
+                    sub = int(e.get("sub_index", 0))
+                    info, hdr = _inspect_header_prefix_full(
+                        prefix_map[i],
+                        off,
+                        sub_index=sub,
+                        prefer_local=prefer_local,
+                        defs_list=defs_list,
+                        fetch_extra=range_source.read_range,
+                        total_file_bytes=total_bytes,
+                    )
+                    ln = int(e["length"]) if e.get("length") is not None else _validated_msg_len(info, off)
+                    if ln <= 0:
+                        raise ValueError(f"invalid GRIB message length {ln} at offset {off}")
+                    meta = dict(info["meta"])
+                    if fallback_header_filter and filter_by_keys and not _meta_matches_filter_keys(meta, filter_by_keys):
+                        continue
+                    entries_spans.append((off, ln, sub))
+                    metas.append(meta)
+                    gkey = str(meta.get("md5GridSection") or f"msg_{len(metas) - 1}")
+                    grid_prefixes.setdefault(gkey, (hdr, sub))
+        else:
+            total_bytes = range_source.total_len()
+            offset = 0
+            while len(entries_spans) < m_msgs:
+                if total_bytes is not None and offset >= total_bytes:
+                    break
+                read_len = (
+                    min(p_bytes, total_bytes - offset) if total_bytes is not None else p_bytes
+                )
+                if read_len <= 0:
+                    break
+                hdr = range_source.read_range(offset, read_len)
+                if not hdr:
+                    break
+                if hdr[:4] != b"GRIB":
+                    pad = hdr.find(b"GRIB")
+                    if pad > 0 and all(b == 0 for b in hdr[:pad]):
+                        offset += pad
+                        hdr = hdr[pad:]
+                    elif all(b == 0 for b in hdr):
+                        break
+                    if hdr[:4] != b"GRIB":
+                        raise ValueError(f"expected GRIB magic at offset {offset}")
+                info, hdr = _inspect_header_prefix_full(
+                    hdr,
+                    offset,
+                    sub_index=0,
+                    prefer_local=prefer_local,
+                    defs_list=defs_list,
+                    fetch_extra=range_source.read_range,
+                    total_file_bytes=total_bytes,
+                )
+                msg_len = _validated_msg_len(info, offset)
+                msg_end = offset + msg_len if total_bytes is None else min(total_bytes, offset + msg_len)
+                meta = dict(info["meta"])
+                entries_spans.append((offset, msg_len, 0))
+                metas.append(meta)
+                gkey = str(meta.get("md5GridSection") or f"msg_{len(metas) - 1}")
+                grid_prefixes.setdefault(gkey, (hdr, 0))
+
+                if int(info.get("edition", 0)) == 2:
+                    cur_sec_off = int(info.get("data_sec_offset", 0))
+                    sub_idx = 1
+                    while len(entries_spans) < m_msgs:
+                        if cur_sec_off <= 0 or cur_sec_off + 4 > len(hdr):
+                            break
+                        sec7_len = int.from_bytes(hdr[cur_sec_off : cur_sec_off + 4], "big")
+                        if sec7_len < 5 or cur_sec_off + sec7_len + 4 >= msg_len:
+                            break
+                        try:
+                            sub_info, hdr = _inspect_header_prefix_full(
+                                hdr,
+                                offset,
+                                sub_index=sub_idx,
+                                prefer_local=prefer_local,
+                                defs_list=defs_list,
+                                fetch_extra=range_source.read_range,
+                                total_file_bytes=msg_end,
+                            )
+                        except ValueError:
+                            break
+                        sub_meta = dict(sub_info["meta"])
+                        entries_spans.append((offset, msg_len, sub_idx))
+                        metas.append(sub_meta)
+                        sub_gkey = str(sub_meta.get("md5GridSection") or f"msg_{len(metas) - 1}")
+                        grid_prefixes.setdefault(sub_gkey, (hdr, sub_idx))
+                        cur_sec_off = int(sub_info.get("data_sec_offset", 0))
+                        sub_idx += 1
+
+                offset += msg_len
+
+        if not entries_spans and not filter_by_keys:
+            raise EOFError(f"No valid GRIB message found: {source!r}")
+
+        return RemoteGribIndex(
+            range_source,
+            entries_spans,
+            metas,
+            grid_prefixes=grid_prefixes,
+            owns_source=owns_source,
+            url=url_str,
+            storage_options=storage_options,
+            prefer_local=prefer_local,
+            definitions_path=defs_list,
+            max_gap_bytes=max_gap_bytes,
+            max_chunk_bytes=max_chunk_bytes,
+        )
+    except Exception:
+        if owns_source:
+            close_fn = getattr(range_source, "close", None)
+            if callable(close_fn):
+                close_fn()
+        raise
+
+
+def reopen_remote_grib_index(
+    url: str,
+    *,
+    storage_options: Mapping[str, Any] | None = None,
+    entries_spans: Sequence[tuple[int, int, int]] = (),
+    prefer_local: bool = False,
+    definitions_path: Sequence[str] | None = None,
+    max_gap_bytes: int = _DEFAULT_MAX_GAP_BYTES,
+    max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
+) -> RemoteGribIndex:
+    """Reopen a ``RemoteGribIndex`` on a Dask worker from serialized URL, options, and byte spans."""
+    range_source, owns_source, url_str, _, _ = _open_range_source(
+        url,
+        storage_options=storage_options,
+    )
+    return RemoteGribIndex(
+        range_source,
+        entries_spans,
+        metas=None,
+        owns_source=owns_source,
+        url=url_str or url,
+        storage_options=storage_options,
+        prefer_local=prefer_local,
+        definitions_path=definitions_path,
+        max_gap_bytes=max_gap_bytes,
+        max_chunk_bytes=max_chunk_bytes,
+    )
 
 
 __all__ = [
