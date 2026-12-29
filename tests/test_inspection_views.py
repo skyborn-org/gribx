@@ -1,0 +1,130 @@
+"""Tests for unified plain-text __repr__() and escaped _repr_html_() views in gribx."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+import gribx
+from gribx._gribx_rs import GribIndex
+from gribx._repr import render_html_card
+
+
+def _write_sample_grib2(path: Path, *, count: int = 2) -> None:
+    vals = np.linspace(270.0, 300.0, 12, dtype=np.float32).reshape(3, 4)
+    chunks: list[bytes] = []
+    for i in range(count):
+        msg = gribx.encode_grib2_message(
+            vals,
+            {
+                "shortName": "t" if i % 2 == 0 else "u",
+                "typeOfLevel": "isobaricInhPa",
+                "level": 500 + i * 50,
+                "dataDate": 20250101 + (i % 3),
+                "dataTime": 0,
+                "forecastTime": i * 6,
+                "Ni": 4,
+                "Nj": 3,
+                "latitudeOfFirstGridPointInDegrees": 10.0,
+                "latitudeOfLastGridPointInDegrees": 0.0,
+                "longitudeOfFirstGridPointInDegrees": 0.0,
+                "longitudeOfLastGridPointInDegrees": 15.0,
+            },
+        )
+        chunks.append(bytes(msg))
+    path.write_bytes(b"".join(chunks))
+
+
+def test_grib_index_repr_and_html_and_truncation(tmp_path: Path) -> None:
+    grib_path = tmp_path / "many.grib2"
+    _write_sample_grib2(grib_path, count=15)
+
+    idx = GribIndex.open(str(grib_path))
+    text = repr(idx)
+    html_out = idx._repr_html_()
+
+    assert "gribx.GribIndex" in text
+    assert "15 messages" in text
+    assert "GRIB2" in text
+    assert "t, u" in text
+    assert "... (3 more)" in text
+
+    assert "gx-card" in html_out
+    assert "gribx.GribIndex" in html_out
+    assert "15 messages" in html_out
+    assert "... (3 more)" in html_out
+
+    empty_idx = GribIndex.from_bytes(b"")
+    assert "0 messages" in repr(empty_idx)
+    assert "(empty GribIndex)" in empty_idx._repr_html_()
+
+
+def test_fieldlist_repr_and_html_metadata_only(tmp_path: Path, monkeypatch: object) -> None:
+    grib_path = tmp_path / "fields.grib2"
+    _write_sample_grib2(grib_path, count=14)
+
+    fl = gribx.open_fieldlist(str(grib_path))
+
+    # Ensure inspection never triggers Section 7 payload decoding.
+    def _fail_decode(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Inspection must not decode GRIB payloads")
+
+    monkeypatch.setattr(gribx.Field, "to_numpy", _fail_decode)  # type: ignore[attr-defined]
+
+    text = repr(fl)
+    html_out = fl._repr_html_()
+
+    assert "gribx.FieldList" in text
+    assert "14 fields" in text
+    assert "GRIB2" in text
+    assert "t, u" in text
+    assert "... (2 more)" in text
+
+    assert "gx-card" in html_out
+    assert "14 fields" in html_out
+    assert "... (2 more)" in html_out
+
+    empty = gribx.FieldList()
+    assert "0 fields" in repr(empty)
+    assert "(empty FieldList)" in empty._repr_html_()
+
+
+def test_grib_catalog_repr_html_escaping_and_closed(tmp_path: Path) -> None:
+    grib_path = tmp_path / "cat.grib2"
+    _write_sample_grib2(grib_path, count=3)
+    db_path = tmp_path / "cat_<script>alert(1)</script>.sqlite"
+
+    cat = gribx.GribCatalog.build([str(grib_path)], str(db_path))
+    text = repr(cat)
+    html_out = cat._repr_html_()
+
+    assert "gribx.GribCatalog" in text
+    assert "1 files" in text
+    assert "3 messages" in text
+    assert "shortNames" in text
+    assert "dates" in text
+
+    assert "gx-card" in html_out
+    assert "<script>" not in html_out
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
+
+    cat.close()
+    assert "CLOSED" in repr(cat)
+    closed_html = cat._repr_html_()
+    assert "CLOSED" in closed_html
+    assert "gx-badge-closed" in closed_html
+
+
+def test_repr_html_helper_escapes_all_fields() -> None:
+    xss = "<img src=x onerror=\"alert('x')\">"
+    html_out = render_html_card(
+        "gribx.Test",
+        subtitle=xss,
+        badges=[(xss, False)],
+        fields=[("k<1>", xss)],
+        table=("T<b>1</b>", ("col<1>",), [[xss]], 1),
+    )
+    assert "<img src=x" not in html_out
+    assert "<b>1</b>" not in html_out
+    assert "&lt;img src=x onerror=&quot;alert(&#x27;x&#x27;)&quot;&gt;" in html_out
