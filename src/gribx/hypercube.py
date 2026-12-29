@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -1879,7 +1880,7 @@ class GribxOnDiskArray:
     ) -> None:
         if fallback not in ("none", "eccodes"):
             raise ValueError(f"unsupported fallback {fallback!r}, expected 'none' or 'eccodes'")
-        self._index: GribIndex | None = index
+        self._index: Any = index
         self.metas = metas
         self.shape = shape
         self.field_id_index = field_id_index
@@ -1894,7 +1895,7 @@ class GribxOnDiskArray:
         self._raw_payload: bytes | list[bytes] | None = None
 
     @property
-    def index(self) -> GribIndex:
+    def index(self) -> Any:
         if self._index is None:
             kind = self._source_spec[0]
             if kind == "file":
@@ -1912,6 +1913,28 @@ class GribxOnDiskArray:
                     definitions_path=list(defs_tuple) if defs_tuple else None,
                     cache_index=not bool(fbk_dict),
                     filter_by_keys=fbk_dict,
+                )
+            elif kind == "remote":
+                from .remote import reopen_remote_grib_index
+
+                (
+                    _,
+                    url,
+                    storage_options,
+                    entries_spans,
+                    prefer_local,
+                    defs_tuple,
+                    max_gap_bytes,
+                    max_chunk_bytes,
+                ) = self._source_spec
+                self._index = reopen_remote_grib_index(
+                    url,
+                    storage_options=storage_options,
+                    entries_spans=entries_spans,
+                    prefer_local=prefer_local,
+                    definitions_path=list(defs_tuple) if defs_tuple else None,
+                    max_gap_bytes=max_gap_bytes,
+                    max_chunk_bytes=max_chunk_bytes,
                 )
             elif kind == "memory":
                 _, read_pv, prefer_local, defs_tuple, skip_corrupted = self._source_spec
@@ -1942,7 +1965,7 @@ class GribxOnDiskArray:
         self._index = value
 
     def __getstate__(self) -> tuple[Any, ...]:
-        if self._source_spec[0] == "file":
+        if self._source_spec[0] in ("file", "remote"):
             return (
                 self._source_spec,
                 self.shape,
@@ -3321,6 +3344,90 @@ def clear_index_cache() -> None:
         _INDEX_CACHE.clear()
 
 
+_REMOTE_URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+://")
+_CHAINED_REMOTE_URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+::[A-Za-z][A-Za-z0-9+.-]+://")
+
+
+def is_remote_url(source: Any) -> bool:
+    """Return True if ``source`` is a remote URL string (e.g. ``http://``, ``s3://``, ``gs://``)."""
+    if not isinstance(source, str):
+        return False
+    if _CHAINED_REMOTE_URL_RE.match(source):
+        return True
+    if not _REMOTE_URL_RE.match(source):
+        return False
+    scheme = source.split("://", 1)[0].lower()
+    return scheme != "file"
+
+
+def is_http_url(url: str) -> bool:
+    """Return True if ``url`` is a plain ``http://`` or ``https://`` URL."""
+    if "::" in url.split("://", 1)[0]:
+        return False
+    scheme = url.split("://", 1)[0].lower()
+    return scheme in ("http", "https")
+
+
+def is_byte_range_source(source: Any) -> bool:
+    """Return True if ``source`` is a duck-typed ``ByteRangeSource``."""
+    return (
+        not isinstance(source, (str, bytes, bytearray, memoryview, os.PathLike))
+        and callable(getattr(source, "read_range", None))
+        and callable(getattr(source, "total_len", None))
+    )
+
+
+def is_fsspec_open_file(source: Any) -> bool:
+    """Return True if ``source`` is an unopened ``fsspec.core.OpenFile``-like object."""
+    return (
+        not isinstance(source, (str, bytes, bytearray, memoryview, os.PathLike))
+        and not callable(getattr(source, "read", None))
+        and callable(getattr(source, "open", None))
+        and getattr(source, "fs", None) is not None
+        and isinstance(getattr(source, "path", None), str)
+    )
+
+
+def is_seekable_stream(source: Any) -> bool:
+    """Return True if ``source`` is a seekable binary stream (excluding ``io.BytesIO``)."""
+    if isinstance(source, (bytes, bytearray, memoryview, io.BytesIO, str, os.PathLike)):
+        return False
+    if not (
+        callable(getattr(source, "read", None))
+        and callable(getattr(source, "seek", None))
+        and callable(getattr(source, "tell", None))
+    ):
+        return False
+    seekable_fn = getattr(source, "seekable", None)
+    if callable(seekable_fn):
+        try:
+            return bool(seekable_fn())
+        except Exception:
+            return False
+    return True
+
+
+def classify_grib_source(source: Any) -> str:
+    """Classify ``source`` into local, memory, chunks, grib_index, remote_url, seekable_stream, fsspec_open_file, range_source, or stream."""
+    if isinstance(source, GribIndex):
+        return "grib_index"
+    if isinstance(source, (bytes, bytearray, memoryview, io.BytesIO)):
+        return "memory"
+    if isinstance(source, (list, tuple)):
+        return "chunks"
+    if is_remote_url(source):
+        return "remote_url"
+    if is_byte_range_source(source):
+        return "range_source"
+    if is_fsspec_open_file(source):
+        return "fsspec_open_file"
+    if is_seekable_stream(source):
+        return "seekable_stream"
+    if callable(getattr(source, "read", None)):
+        return "stream"
+    return "local"
+
+
 def coerce_grib_source(
     source: Any,
 ) -> tuple[str | None, bytes | memoryview | None, str]:
@@ -3349,15 +3456,22 @@ def coerce_grib_source(
 
 
 def source_display_label(source: Any) -> str:
-    """Return a non-consuming display label for a path, bytes buffer, chunks, or file-like source."""
+    """Return a non-consuming display label for a path, URL, bytes buffer, chunks, or file-like source."""
     if isinstance(source, (bytes, bytearray, memoryview)):
         return "<bytes>"
     if isinstance(source, (list, tuple)):
         return "<chunks>"
     if isinstance(source, io.BytesIO):
         return "<BytesIO>"
+    if is_remote_url(source):
+        return str(source)
+    if is_byte_range_source(source):
+        url = getattr(source, "url", None) or getattr(source, "path", None)
+        return str(url) if isinstance(url, str) and url else "<range-source>"
+    if is_fsspec_open_file(source):
+        return str(getattr(source, "path", "<fsspec>"))
     if callable(getattr(source, "read", None)):
-        name = getattr(source, "name", None)
+        name = getattr(source, "path", None) or getattr(source, "name", None)
         return str(name) if isinstance(name, (str, os.PathLike)) else "<file-like>"
     return os.fspath(source)
 
