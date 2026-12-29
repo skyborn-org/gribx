@@ -7,7 +7,6 @@ import datetime
 import glob
 import os
 import re
-import sys
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Literal, overload
 
@@ -20,8 +19,6 @@ from . import (
     validate_grib_files,
 )
 from ._defs import defs_list_or_none
-
-sys.dont_write_bytecode = True
 
 _ASYNC_DEFAULT_CONCURRENCY = 4
 

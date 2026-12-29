@@ -10,7 +10,6 @@ import json
 import logging
 import math
 import os
-import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -28,8 +27,6 @@ from . import (
 )
 from ._defs import defs_list_or_none
 from .filter import _MARS_DATE_KEYS, _MARS_NUMERIC_KEYS, _compile_mars_matcher
-
-sys.dont_write_bytecode = True
 
 LOG = logging.getLogger(__name__)
 _MARKER = object()

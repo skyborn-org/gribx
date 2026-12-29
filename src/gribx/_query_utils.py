@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import sys
-
-sys.dont_write_bytecode = True
 
 
 def split_top_level_commas(raw: str) -> list[str]:
