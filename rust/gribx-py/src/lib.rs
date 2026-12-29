@@ -13454,6 +13454,35 @@ fn scan_prefix_submessage(
     }
 }
 
+const MAX_ZSTD_PREFIX_PROBE_BYTES: usize = 8 * 1024 * 1024;
+
+#[pyfunction]
+#[pyo3(signature = (source, max_bytes=65536, allow_truncated=false))]
+fn decompress_zstd_prefix<'py>(
+    py: Python<'py>,
+    source: &Bound<'py, PyAny>,
+    max_bytes: usize,
+    allow_truncated: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let cap = max_bytes.min(MAX_ZSTD_PREFIX_PROBE_BYTES);
+    let out = if let Ok(path_str) = source.extract::<String>() {
+        detach_serial(py, move || {
+            gribx_core::archive::decompress_zstd_file_prefix(Path::new(&path_str), cap)
+        })
+        .map_err(|e| PyIOError::new_err(e.to_string()))?
+    } else {
+        let mut owners = Vec::with_capacity(1);
+        let send_buf = extract_bytes_slice(source, &mut owners)?;
+        detach_serial(py, move || {
+            // SAFETY: `send_buf` is backed by a pinned read-only Python buffer kept alive by `owners`.
+            let slice = unsafe { send_buf.as_slice() };
+            gribx_core::archive::decompress_zstd_prefix(slice, cap, allow_truncated)
+        })
+        .map_err(|e| PyIOError::new_err(e.to_string()))?
+    };
+    Ok(PyBytes::new(py, &out))
+}
+
 #[pyfunction]
 #[pyo3(signature = (prefix_bytes, sub_index=0))]
 fn probe_prefix_needed_bytes(
@@ -15347,6 +15376,7 @@ fn _gribx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode_grib1_message_py, m)?)?;
     m.add_function(wrap_pyfunction!(bundle_grib2_messages_py, m)?)?;
     m.add_function(wrap_pyfunction!(write_grib2_messages, m)?)?;
+    m.add_function(wrap_pyfunction!(decompress_zstd_prefix, m)?)?;
     m.add_function(wrap_pyfunction!(probe_prefix_needed_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_grib_prefix, m)?)?;
     m.add_function(wrap_pyfunction!(plan_prefix_byte_ranges, m)?)?;
