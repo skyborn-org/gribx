@@ -213,6 +213,7 @@ fn plan_io_budget<'py>(
     d.set_item("storage_medium", &plan.storage_medium)?;
     d.set_item("storage_read_strategy", &plan.storage_read_strategy)?;
     d.set_item("storage_io_cap", plan.storage_io_cap)?;
+    d.set_item("storage_probe_source", &plan.storage_probe_source)?;
     d.set_item("env_recommendations", env_dict)?;
     d.set_item("warnings", plan.warnings)?;
     Ok(d)
