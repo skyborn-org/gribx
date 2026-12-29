@@ -24,15 +24,16 @@
   </script>
 </head>
 <body>
+  <a class="skip-link" href="#main-content" data-i18n="skip.main">Skip to main content</a>
 
   <!-- Sticky 48px Liquid-Glass Topbar -->
   <header class="topbar">
     <div class="rail topbar-inner">
       <div class="topbar-left">
-        <a href="#gribx" class="brand-cell" aria-label="gribx home">
+        <a href="#gribx" class="brand-cell" aria-label="gribx home" data-i18n-aria="aria.brandHome">
           <img src="assets/gribx-logo.svg?v=0.8.1" alt="GribX" width="26" height="26" />
         </a>
-        <nav id="primary-nav" class="topbar-nav" aria-label="Primary navigation">
+        <nav id="primary-nav" class="topbar-nav" aria-label="Primary navigation" data-i18n-aria="aria.primaryNav">
           <a href="#gribx" class="nav-link hud-label is-active" data-section="gribx" data-i18n="nav.gribx">GRIBX</a>
           <a href="#highlights" class="nav-link hud-label" data-section="highlights" data-i18n="nav.highlights">HIGHLIGHTS</a>
           <a href="#benchmarks" class="nav-link hud-label" data-section="benchmarks" data-i18n="nav.benchmarks">BENCHMARKS</a>
@@ -45,11 +46,11 @@
       </div>
 
       <div class="topbar-right">
-        <div class="seg-group" role="group" aria-label="Language switcher">
-          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
-          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        <div class="seg-group" role="group" aria-label="Language switcher" data-i18n-aria="aria.langSwitch">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" aria-pressed="true" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" aria-pressed="false" data-lang="zh">中文</button>
         </div>
-        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" data-i18n-aria="aria.themeToggle" aria-pressed="false" title="Toggle theme">
           <span id="theme-icon" aria-hidden="true">◐</span>
         </button>
         <a class="github-cta hud-label" href="atlas.html">
@@ -60,14 +61,14 @@
           <span>GITHUB</span>
           <span aria-hidden="true">↗</span>
         </a>
-        <button type="button" id="mobile-nav-toggle" class="tool-btn mobile-nav-toggle" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="primary-nav" title="Menu">
+        <button type="button" id="mobile-nav-toggle" class="tool-btn mobile-nav-toggle" aria-label="Toggle navigation menu" data-i18n-aria="aria.mobileNav" aria-expanded="false" aria-controls="primary-nav" title="Menu">
           <span aria-hidden="true">☰</span>
         </button>
       </div>
     </div>
   </header>
 
-  <main>
+  <main id="main-content" tabindex="-1">
     <!-- 01 / GRIBX -->
     <section id="gribx" class="section-band section-band--hero" data-anchor-label="GRIBX" data-anchor-label-zh="GRIBX">
       <div class="rail">
@@ -105,7 +106,7 @@
               <span class="hud-label" data-i18n="hero.reelLabel">LAUNCH REEL · 1080P60</span>
               <span class="hud-label promo-stage__meta" data-i18n="hero.reelMeta">26.25 S · SOUND ON VIA CONTROLS</span>
             </div>
-            <video class="promo-video" controls playsinline preload="none" poster="assets/gribx-promo-poster.jpg">
+            <video class="promo-video" controls playsinline preload="none" poster="assets/gribx-promo-poster.jpg" aria-label="gribx launch reel video" data-i18n-aria="aria.promoVideo">
               <source src="assets/gribx-promo.mp4?v=0.8.1" type="video/mp4" />
             </video>
             <figcaption class="promo-stage__cap" data-i18n="hero.reelCap">
@@ -192,7 +193,7 @@
             <img id="bench-plate" src="assets/benchmarks.svg" alt="GRIB benchmarks: gribx vs cfgrib wall-clock time and peak memory" />
           </figure>
 
-          <div class="table-wrap" data-reveal>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Benchmark comparison table" data-i18n-aria="aria.benchTable" data-reveal>
             <table class="data-table">
               <thead>
                 <tr>
@@ -264,17 +265,19 @@
 
           <div class="code-shell" data-reveal>
             <div class="code-tabs-bar">
-              <div class="code-tabs" role="tablist" aria-label="Code examples">
-                <button type="button" class="code-tab hud-label is-active" role="tab" aria-selected="true" data-tab="read" data-i18n="tab.read">xarray Read</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="multigrid" data-i18n="tab.multigrid">Multi-Grid</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="write" data-i18n="tab.write">Write GRIB2</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="batch" data-i18n="tab.batch">Planner, Batch &amp; CLI</button>
+              <div class="code-tabs" role="tablist" aria-label="Code examples" data-i18n-aria="aria.codeTabs">
+                <button type="button" id="code-tab-read" class="code-tab hud-label is-active" role="tab" aria-selected="true" aria-controls="code-tabpanel" tabindex="0" data-tab="read" data-i18n="tab.read">xarray Read</button>
+                <button type="button" id="code-tab-multigrid" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-tabpanel" tabindex="-1" data-tab="multigrid" data-i18n="tab.multigrid">Multi-Grid</button>
+                <button type="button" id="code-tab-write" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-tabpanel" tabindex="-1" data-tab="write" data-i18n="tab.write">Write GRIB2</button>
+                <button type="button" id="code-tab-batch" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-tabpanel" tabindex="-1" data-tab="batch" data-i18n="tab.batch">Planner, Batch &amp; CLI</button>
               </div>
               <button type="button" id="copy-code-btn" class="copy-btn hud-label" data-i18n="btn.copy">COPY</button>
             </div>
 
-            <pre class="code-pre"><code id="code-display"></code></pre>
-            <div id="code-foot" class="code-foot"></div>
+            <div id="code-tabpanel" class="code-tabpanel" role="tabpanel" aria-labelledby="code-tab-read">
+              <pre class="code-pre" tabindex="0"><code id="code-display"></code></pre>
+              <div id="code-foot" class="code-foot"></div>
+            </div>
           </div>
         </div>
       </div>
@@ -447,12 +450,13 @@
 
   <!-- Interactive Right-Hand Vertical Scroll Ruler (Desktop >= 1024px) -->
   <div class="ruler-frost" aria-hidden="true"></div>
-  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts" data-i18n-aria="aria.sectionShortcuts"></div>
   <div
     id="scroll-ruler"
     class="scroll-ruler"
     role="scrollbar"
     aria-label="Page scroll ruler"
+    data-i18n-aria="aria.scrollRuler"
     aria-orientation="vertical"
     aria-valuemin="0"
     aria-valuemax="100"
@@ -469,6 +473,7 @@
     </div>
   </div>
 
+  <div id="a11y-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="app.js?v=0.8.1"></script>
 </body>
 </html>
