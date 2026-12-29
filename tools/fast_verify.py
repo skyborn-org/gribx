@@ -54,9 +54,12 @@ GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
     "Cargo.toml",
     "Cargo.lock",
     "pyproject.toml",
+    "clippy.toml",
+    "deny.toml",
     ".cargo/*",
     ".cargo/**",
     ".github/workflows/ci.yml",
+    "tools/fast_verify.py",
 )
 
 FULL_RUST_OS_MATRIX: tuple[str, ...] = (
