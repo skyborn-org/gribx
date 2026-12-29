@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import re
+from collections.abc import Sequence
 from typing import Any
 
 from . import GribIndex
@@ -126,3 +127,31 @@ def source_display_label(source: Any) -> str:
         name = getattr(source, "path", None) or getattr(source, "name", None)
         return str(name) if isinstance(name, (str, os.PathLike)) else "<file-like>"
     return os.fspath(source)
+
+
+def resolve_per_source_index_urls(
+    sources: Sequence[Any],
+    index_url: str | Sequence[str | None] | None,
+) -> list[str | None]:
+    """Validate and map ``index_url`` per source without broadcasting one URL across multiple sources."""
+    n = len(sources)
+    if index_url is None:
+        return [None] * n
+    if isinstance(index_url, str):
+        if n > 1:
+            raise ValueError(
+                "a single index_url string cannot be applied to multiple sources; "
+                "pass a sequence of index URLs (or None entries) matching the number of sources"
+            )
+        return [index_url] * n
+    if isinstance(index_url, Sequence) and not isinstance(index_url, (bytes, bytearray)):
+        urls = list(index_url)
+        if len(urls) != n:
+            raise ValueError(f"index_url sequence length ({len(urls)}) must match number of sources ({n})")
+        for entry in urls:
+            if entry is not None and not isinstance(entry, str):
+                raise TypeError(f"index_url entries must be str or None, got {type(entry).__name__}")
+        return urls
+    raise TypeError(
+        f"index_url must be a str, sequence of str | None, or None, got {type(index_url).__name__}"
+    )

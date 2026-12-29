@@ -548,3 +548,178 @@ def test_open_fieldlist_remote_http_fsspec_seekable_range_and_cleanup() -> None:
     fl_idx.close()
     assert not rsrc.closed
     ridx.close()
+
+
+def test_open_mfdataset_bytesio_and_multi_url_index_url_validation() -> None:
+    raw0, idx0, arr0 = _build_single_step_blob(0, 260.0)
+    raw6, idx6, arr6 = _build_single_step_blob(6, 270.0)
+
+    # 1. Single BytesIO and list of BytesIO buffers work without TypeError
+    ds_single = gribx.open_mfdataset(io.BytesIO(raw0))
+    try:
+        np.testing.assert_allclose(ds_single["t"].to_numpy(), arr0, atol=1e-1)
+    finally:
+        ds_single.close()
+
+    ds_multi_bio = gribx.open_mfdataset([io.BytesIO(raw0), io.BytesIO(raw6)], parallel=True)
+    try:
+        vals = ds_multi_bio["t"].to_numpy()
+        assert vals.shape == (2, 32, 32)
+        np.testing.assert_allclose(vals[0], arr0, atol=1e-1)
+        np.testing.assert_allclose(vals[1], arr6, atol=1e-1)
+    finally:
+        ds_multi_bio.close()
+
+    # 2. Multi-URL index_url rejects single string and mismatched lengths, accepts per-URL sequence
+    srv, _, _, base_url = _serve_range_blobs(
+        {
+            "/step0.grib2": raw0,
+            "/custom0.idx": idx0.encode("utf-8"),
+            "/step6.grib2": raw6,
+            "/custom6.idx": idx6.encode("utf-8"),
+        }
+    )
+    try:
+        urls = [f"{base_url}/step0.grib2", f"{base_url}/step6.grib2"]
+        idx_urls = [f"{base_url}/custom0.idx", f"{base_url}/custom6.idx"]
+
+        with pytest.raises(ValueError, match="single index_url"):
+            gribx.open_mfdataset(urls, index_url=idx_urls[0])
+
+        with pytest.raises(ValueError, match="length"):
+            gribx.open_mfdataset(urls, index_url=[idx_urls[0]])
+
+        ds_seq = gribx.open_mfdataset(urls, index_url=idx_urls, header_probe=False, parallel=True)
+        try:
+            vals_seq = ds_seq["t"].to_numpy()
+            assert vals_seq.shape == (2, 32, 32)
+            np.testing.assert_allclose(vals_seq[0], arr0, atol=1e-1)
+            np.testing.assert_allclose(vals_seq[1], arr6, atol=1e-1)
+        finally:
+            ds_seq.close()
+
+        with pytest.raises(ValueError, match="single index_url"):
+            gribx.open_fieldlist(urls, index_url=idx_urls[0])
+
+        fl_seq = gribx.open_fieldlist(urls, index_url=idx_urls, header_probe=False)
+        try:
+            assert len(fl_seq) == 2
+            np.testing.assert_allclose(fl_seq[0].to_numpy(), arr0, atol=1e-1)
+            np.testing.assert_allclose(fl_seq[1].to_numpy(), arr6, atol=1e-1)
+        finally:
+            fl_seq.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_open_fieldlist_remote_list_forwards_filter_by_keys_and_derived_views_do_not_close_parent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blob, sidecar, expected = _build_multi_hypercube_blob()
+    srv, _, _, base_url = _serve_range_blobs(
+        {
+            "/multi.grib2": blob,
+            "/multi.grib2.index": sidecar.encode("utf-8"),
+        }
+    )
+    try:
+        url = f"{base_url}/multi.grib2"
+
+        # 1. Verify filter_by_keys is forwarded into every open_remote_grib_index call on remote lists
+        seen_filters: list[Any] = []
+        orig_open_remote = gribx_remote.open_remote_grib_index
+
+        def _spy_open_remote(*args: Any, **kwargs: Any) -> Any:
+            seen_filters.append(kwargs.get("filter_by_keys"))
+            return orig_open_remote(*args, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(gribx_remote, "open_remote_grib_index", _spy_open_remote)
+            fl_list = gribx.open_fieldlist(
+                [url, url],
+                filter_by_keys={"shortName": "sp"},
+                header_probe=False,
+            )
+        try:
+            assert seen_filters == [{"shortName": "sp"}, {"shortName": "sp"}]
+            assert len(fl_list) == 2
+            np.testing.assert_allclose(fl_list[0].to_numpy(), expected["sp_0"], atol=1e-1)
+        finally:
+            fl_list.close()
+
+        # After closing the owning list FieldList, its remote indexes are closed
+        with pytest.raises(ValueError, match="closed"):
+            _ = fl_list[0].to_numpy()
+
+        # 2. Closing derived views (sel, head, slice, filter, order_by, concat_fieldlists)
+        #    must NEVER close the parent FieldList's owned RemoteGribIndex.
+        fl_parent = gribx.open_fieldlist(url, header_probe=False)
+        try:
+            sub_sel = fl_parent.sel(shortName="sp")
+            sub_sel.close()
+            sub_head = fl_parent.head(2)
+            sub_head.close()
+            sub_slice = fl_parent[:1]
+            sub_slice.close()
+            sub_concat = gribx.concat_fieldlists(fl_parent, sub_sel)
+            sub_concat.close()
+
+            # Parent remains fully open and readable
+            np.testing.assert_allclose(
+                fl_parent.sel(shortName="t", level=500)[0].to_numpy(),
+                expected["t_500"],
+                atol=1e-1,
+            )
+        finally:
+            fl_parent.close()
+
+        # Once parent closes, underlying RemoteGribIndex IS closed
+        with pytest.raises(ValueError, match="closed"):
+            _ = fl_parent[0].to_numpy()
+
+        # 3. Single remote open_fieldlist(..., filter_by_keys=...) transfers ownership cleanly
+        fl_filtered_owner = gribx.open_fieldlist(url, filter_by_keys={"shortName": "sp"}, header_probe=False)
+        sub_of_filtered = fl_filtered_owner.head(1)
+        sub_of_filtered.close()
+        np.testing.assert_allclose(fl_filtered_owner[0].to_numpy(), expected["sp_0"], atol=1e-1)
+        fl_filtered_owner.close()
+        with pytest.raises(ValueError, match="closed"):
+            _ = fl_filtered_owner[0].to_numpy()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_open_mfdataset_closes_remote_handles_on_base_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw0, idx0, _ = _build_single_step_blob(0, 265.0)
+    raw6, idx6, _ = _build_single_step_blob(6, 275.0)
+    of0 = _FakeFsspecOpenFile(raw0, path="bucket/s0.grib2", sidecar=idx0.encode("utf-8"))
+    of6 = _FakeFsspecOpenFile(raw6, path="bucket/s6.grib2", sidecar=idx6.encode("utf-8"))
+
+    opened_count = 0
+    closed_count = 0
+    orig_open_remote = gribx_remote.open_remote_grib_index
+    orig_close = gribx_remote.RemoteGribIndex.close
+
+    def _interrupt_on_second(*args: Any, **kwargs: Any) -> Any:
+        nonlocal opened_count
+        opened_count += 1
+        if opened_count == 2:
+            raise KeyboardInterrupt("simulated interrupt during parallel open")
+        return orig_open_remote(*args, **kwargs)
+
+    def _tracked_close(self: gribx_remote.RemoteGribIndex) -> None:
+        nonlocal closed_count
+        if self._source is not None:
+            closed_count += 1
+        orig_close(self)
+
+    monkeypatch.setattr(gribx_remote, "open_remote_grib_index", _interrupt_on_second)
+    monkeypatch.setattr(gribx_remote.RemoteGribIndex, "close", _tracked_close)
+
+    with pytest.raises(KeyboardInterrupt, match="simulated interrupt"):
+        gribx.open_mfdataset([of0, of6], parallel=True)
+    assert closed_count == 1

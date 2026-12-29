@@ -27,6 +27,7 @@ from ._source import (
     REMOTE_SOURCE_KINDS,
     classify_grib_source,
     is_remote_url,
+    resolve_per_source_index_urls,
     source_display_label,
 )
 
@@ -856,7 +857,6 @@ class _SourceRef:
         "is_bytes_backed",
         "is_filtered",
         "filter_by_keys",
-        "owns_index",
         "_meta_all",
         "_catalog_path",
         "_catalog_slots",
@@ -874,7 +874,6 @@ class _SourceRef:
         is_bytes_backed: bool = False,
         is_filtered: bool = False,
         filter_by_keys: Mapping[str, Any] | None = None,
-        owns_index: bool = False,
     ) -> None:
         self.index: Any = index
         self.label = label
@@ -882,7 +881,6 @@ class _SourceRef:
         self.is_bytes_backed = is_bytes_backed
         self.is_filtered = bool(is_filtered)
         self.filter_by_keys = dict(filter_by_keys) if filter_by_keys else None
-        self.owns_index = bool(owns_index)
         self._meta_all: list[dict[str, Any]] | None = None
         self._catalog_path: str | None = None
         self._catalog_slots: tuple[tuple[int, int, int], ...] | None = None
@@ -891,9 +889,9 @@ class _SourceRef:
         self._slot_handles: dict[int, tuple[GribIndex, int]] | None = None
 
     def close(self) -> None:
-        """Close the owned index handle (e.g. ``RemoteGribIndex``) if owned by this reference."""
+        """Close the underlying index handle (e.g. ``RemoteGribIndex``)."""
         idx = self.index
-        if idx is not None and self.owns_index:
+        if idx is not None:
             close_fn = getattr(idx, "close", None)
             if callable(close_fn):
                 close_fn()
@@ -1266,7 +1264,7 @@ def _normalize_write_mode(mode: str) -> bool:
 class FieldList(Sequence[Field]):
     """Lazy, zero-decode collection of :class:`Field` handles across GRIB1/GRIB2 sources."""
 
-    __slots__ = ("_sources", "_entries")
+    __slots__ = ("_sources", "_entries", "_owned_sources")
 
     def __init__(self, fields: Iterable[Field] = ()) -> None:
         src_map: dict[int, int] = {}
@@ -1284,6 +1282,7 @@ class FieldList(Sequence[Field]):
             entries.append((src_pos, item._msg_idx))
         self._sources: tuple[_SourceRef, ...] = tuple(sources)
         self._entries: tuple[tuple[int, int], ...] = tuple(entries)
+        self._owned_sources: tuple[_SourceRef, ...] = ()
 
     @classmethod
     def _from_parts(
@@ -1295,10 +1294,16 @@ class FieldList(Sequence[Field]):
         comp_sources, comp_entries = _compact_entries(sources, entries)
         obj._sources = comp_sources
         obj._entries = comp_entries
+        obj._owned_sources = ()
         return obj
 
     @classmethod
-    def _from_source_refs(cls, refs: Sequence[_SourceRef]) -> FieldList:
+    def _from_source_refs(
+        cls,
+        refs: Sequence[_SourceRef],
+        *,
+        owned_sources: Sequence[_SourceRef] = (),
+    ) -> FieldList:
         obj = cls.__new__(cls)
         sources = tuple(refs)
         entries: list[tuple[int, int]] = []
@@ -1308,6 +1313,7 @@ class FieldList(Sequence[Field]):
             entries.extend((src_pos, i) for i in range(n))
         obj._sources = sources
         obj._entries = tuple(entries)
+        obj._owned_sources = tuple(owned_sources)
         return obj
 
     @classmethod
@@ -1427,7 +1433,9 @@ class FieldList(Sequence[Field]):
 
     def close(self) -> None:
         """Close any remote index handles owned by this ``FieldList``."""
-        for src in self._sources:
+        owned = self._owned_sources
+        self._owned_sources = ()
+        for src in owned:
             src.close()
 
     def __enter__(self) -> FieldList:
@@ -2653,7 +2661,7 @@ def open_fieldlist(
     definitions_path: Sequence[str] | None = None,
     cache_index: bool = True,
     storage_options: Mapping[str, Any] | None = None,
-    index_url: str | None = None,
+    index_url: str | Sequence[str | None] | None = None,
     header_probe: bool | None = None,
 ) -> FieldList:
     """Open a file, glob, remote URL, stream, bytes/chunks, or ``GribIndex`` as a lazy ``FieldList``."""
@@ -2696,11 +2704,12 @@ def open_fieldlist(
     if classify_grib_source(source) in REMOTE_SOURCE_KINDS:
         from . import remote as _remote
 
+        single_index_url = resolve_per_source_index_urls((source,), index_url)[0]
         label = source_display_label(source)
         remote_idx = _remote.open_remote_grib_index(
             source,
             storage_options=storage_options,
-            index_url=index_url,
+            index_url=single_index_url,
             header_probe=header_probe,
             filter_by_keys=fbk,
             prefer_local=prefer_local,
@@ -2715,16 +2724,18 @@ def open_fieldlist(
                 is_bytes_backed=False,
                 is_filtered=bool(fbk),
                 filter_by_keys=fbk,
-                owns_index=True,
             )
-            fl = FieldList._from_source_refs((ref,))
+            fl = FieldList._from_source_refs((ref,), owned_sources=(ref,))
             if fbk:
                 selected = fl.sel(fbk)
+                fl._owned_sources = ()
                 if not selected:
                     remote_idx.close()
+                else:
+                    selected._owned_sources = (ref,)
                 return selected
             return fl
-        except Exception:
+        except BaseException:
             remote_idx.close()
             raise
     read_fn = getattr(source, "read", None)
@@ -2779,33 +2790,40 @@ def open_fieldlist(
                 definitions_path=defs_list,
                 cache_index=cache_index,
             )
+        per_item_index_urls = resolve_per_source_index_urls(items, index_url)
         parts: list[FieldList] = []
         try:
-            for item in items:
+            for item, item_index_url in zip(items, per_item_index_urls):
                 parts.append(
                     open_fieldlist(
                         item,
+                        filter_by_keys=fbk,
                         read_keys=read_keys,
                         errors=errors,
                         prefer_local=prefer_local,
                         definitions_path=defs_list,
                         cache_index=cache_index,
                         storage_options=storage_options,
-                        index_url=index_url,
+                        index_url=item_index_url,
                         header_probe=header_probe,
                     )
                 )
             combined = concat_fieldlists(parts)
-            if fbk:
-                selected = combined.sel(fbk)
-                selected_sources = {id(s) for s in selected._sources}
-                for part in parts:
-                    for src in part._sources:
-                        if id(src) not in selected_sources:
-                            src.close()
-                return selected
+            referenced_sources = {id(s) for s in combined._sources}
+            owned: list[_SourceRef] = []
+            seen_owned: set[int] = set()
+            for part in parts:
+                for src in part._owned_sources:
+                    sid = id(src)
+                    if sid not in referenced_sources:
+                        src.close()
+                    elif sid not in seen_owned:
+                        seen_owned.add(sid)
+                        owned.append(src)
+                part._owned_sources = ()
+            combined._owned_sources = tuple(owned)
             return combined
-        except Exception:
+        except BaseException:
             for part in parts:
                 part.close()
             raise

@@ -299,7 +299,7 @@ class GribxDataStore(AbstractDataStore):
                     disambiguate_unknown=disambiguate_unknown,
                     missing_value_attr=missing_value_attr,
                 )
-            except Exception:
+            except BaseException:
                 self.close()
                 raise
         else:
@@ -1075,7 +1075,7 @@ def _open_datasets_from_config(
                 if chunks is not None:
                     out = apply_preferred_chunks(out, chunks)
                 merged.append(out)
-    except Exception:
+    except BaseException:
         if remote_idx is not None:
             remote_idx.close()
         raise
