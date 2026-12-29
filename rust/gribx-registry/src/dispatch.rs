@@ -441,6 +441,10 @@ impl Grib2ConceptKey {
     }
 }
 
+/// Maximum combined entries cached per [`ConceptCache`] instance before a
+/// generational clear bounds per-worker heap usage on high-cardinality scans.
+pub const MAX_CONCEPT_CACHE_ENTRIES: usize = 4096;
+
 /// Per-pass cross-message concept cache with a reusable [`FieldMap`] buffer.
 ///
 /// Scope each instance to a single file resolution pass (for example, per Rayon worker
@@ -448,7 +452,7 @@ impl Grib2ConceptKey {
 /// immediately once indexing completes.
 #[derive(Debug)]
 pub struct ConceptCache {
-    registry_id: Option<usize>,
+    registry_id: Option<u64>,
     grib1: HashMap<Grib1ConceptKey, Grib1ConceptResult>,
     grib2: HashMap<Grib2ConceptKey, Grib2ConceptResult>,
     field_map: FieldMap<'static>,
@@ -498,6 +502,18 @@ impl ConceptCache {
         self.misses
     }
 
+    /// Current number of cached GRIB1 and GRIB2 concept entries.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.grib1.len() + self.grib2.len()
+    }
+
+    /// Returns `true` when no concept entries are cached.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.grib1.is_empty() && self.grib2.is_empty()
+    }
+
     /// Current hash-table capacity of the internal reusable [`FieldMap`] buffer.
     #[inline]
     pub fn field_map_capacity(&self) -> usize {
@@ -506,11 +522,19 @@ impl ConceptCache {
 
     #[inline]
     fn ensure_registry(&mut self, reg: &Registry) {
-        let id = std::ptr::from_ref(reg) as usize;
+        let id = reg.id();
         if self.registry_id != Some(id) {
             self.grib1.clear();
             self.grib2.clear();
             self.registry_id = Some(id);
+        }
+    }
+
+    #[inline]
+    fn enforce_entry_cap(&mut self) {
+        if self.grib1.len() + self.grib2.len() >= MAX_CONCEPT_CACHE_ENTRIES {
+            self.grib1.clear();
+            self.grib2.clear();
         }
     }
 
@@ -529,6 +553,7 @@ impl ConceptCache {
             Cow::Owned(s.to_owned())
         });
         let resolved = assemble_grib1_metadata(reg, f, centre_str, centre_desc, &concepts);
+        self.enforce_entry_cap();
         self.grib1.insert(key, concepts);
         resolved
     }
@@ -572,6 +597,7 @@ impl ConceptCache {
             level,
             &concepts,
         );
+        self.enforce_entry_cap();
         self.grib2.insert(key, concepts);
         resolved
     }
@@ -598,7 +624,7 @@ fn eval_grib1_concepts_with_buf<'ctx, 'in_>(
     f: &'in_ Grib1Fields,
     centre_str: &'in_ str,
     ctx: &mut FieldMap<'ctx>,
-    lift: impl Fn(&'in_ str) -> Cow<'ctx, str>,
+    lift: fn(&'in_ str) -> Cow<'ctx, str>,
 ) -> Grib1ConceptResult {
     let centre_for_table2 = if f.table2_version >= 128 {
         if f.centre != 98 && f.sub_centre == 98 {
@@ -1244,7 +1270,7 @@ fn eval_grib2_concepts_with_buf<'ctx, 'in_>(
     dataset_for_local: &'static str,
     pressure_units: &'static str,
     ctx: &mut FieldMap<'ctx>,
-    lift: impl Fn(&'in_ str) -> Cow<'ctx, str>,
+    lift: fn(&'in_ str) -> Cow<'ctx, str>,
 ) -> Grib2ConceptResult {
     ctx.clear();
     ctx.insert_int("edition", 2);
@@ -2573,5 +2599,74 @@ mod tests {
         assert_ne!(ra.start_step, rb.start_step);
         assert_resolved_eq(&ra, &resolve_grib1(reg, &g1_a));
         assert_resolved_eq(&rb, &resolve_grib1(reg, &g1_b));
+    }
+
+    #[test]
+    fn concept_cache_avoids_aba_collision_when_registry_is_replaced_in_same_slot() {
+        let mut cache = ConceptCache::new();
+        let mut msg = Grib2Fields::default();
+        msg.centre = 98;
+        msg.tables_version = 34;
+        msg.discipline = 0;
+        msg.parameter_category = 0;
+        msg.parameter_number = 0;
+        msg.type_of_first_fixed_surface = Some(103);
+        msg.scale_factor_of_first_fixed_surface = Some(0);
+        msg.scaled_value_of_first_fixed_surface = Some(2);
+        msg.type_of_second_fixed_surface = Some(255);
+
+        let mut slot: Option<Registry> = Some(
+            Registry::global()
+                .with_overlay_paths(&[])
+                .expect("empty overlay registry must build"),
+        );
+        let addr_before = std::ptr::from_ref(slot.as_ref().expect("slot occupied")) as usize;
+        let id_before = slot.as_ref().expect("slot occupied").id();
+
+        let first = cache.resolve_grib2(slot.as_ref().expect("slot occupied"), &msg);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 0);
+
+        // Drop and recreate a distinct Registry directly in the exact same stack slot.
+        drop(slot.take());
+        slot = Some(
+            Registry::global()
+                .with_overlay_paths(&[])
+                .expect("second empty overlay registry must build"),
+        );
+        let reg_after = slot.as_ref().expect("slot reoccupied");
+        let addr_after = std::ptr::from_ref(reg_after) as usize;
+        assert_eq!(addr_before, addr_after);
+        assert_ne!(id_before, reg_after.id());
+
+        let second = cache.resolve_grib2(reg_after, &msg);
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(cache.misses(), 2);
+        assert_resolved_eq(&first, &second);
+    }
+
+    #[test]
+    fn concept_cache_enforces_entry_cap_on_high_cardinality_scans() {
+        let reg = Registry::global();
+        let mut cache = ConceptCache::new();
+        let mut msg = Grib2Fields::default();
+        msg.centre = 98;
+        msg.tables_version = 34;
+        msg.discipline = 0;
+        msg.parameter_category = 0;
+        msg.parameter_number = 0;
+        msg.type_of_first_fixed_surface = Some(100);
+        msg.scale_factor_of_first_fixed_surface = Some(0);
+        msg.type_of_second_fixed_surface = Some(255);
+
+        let total_unique = MAX_CONCEPT_CACHE_ENTRIES + 512;
+        for i in 0..total_unique {
+            msg.scaled_value_of_first_fixed_surface = Some(i as i64);
+            let _ = cache.resolve_grib2(reg, &msg);
+            assert!(cache.len() <= MAX_CONCEPT_CACHE_ENTRIES);
+        }
+        assert_eq!(cache.misses(), total_unique);
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(cache.len(), 512);
     }
 }
