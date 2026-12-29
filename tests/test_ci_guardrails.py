@@ -335,6 +335,9 @@ def test_fast_verify_hygiene_and_rust_quality_match_ci() -> None:
         )
     ]
     assert any("ruff check --no-cache src tests tools .github/scripts" in cmd for cmd in hygiene_cmds)
+    assert any(
+        "ruff format --check --no-cache src tests tools .github/scripts" in cmd for cmd in hygiene_cmds
+    )
     assert any("--python-version 3.10" in cmd and "src/gribx tools" in cmd for cmd in hygiene_cmds)
     assert any("--python-version 3.12" in cmd and "src/gribx tools" in cmd for cmd in hygiene_cmds)
     assert any(cmd == "actionlint" for cmd in hygiene_cmds)

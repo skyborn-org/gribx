@@ -2368,7 +2368,7 @@ def to_grib(
     sub_index: int = 0,
     key_overrides: Mapping[str, Any] | None = None,
     jump_info_path: str | os.PathLike[str] | None = None,
-    return_jump_info: bool = False,
+    return_jump_info: bool = ...,
     strict: bool = True,
     append: bool = False,
     variables: Sequence[str] | None = None,
