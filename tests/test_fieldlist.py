@@ -700,3 +700,292 @@ def test_optional_eccodes_and_cfgrib_samples_parity() -> None:
     assert len(datasets) >= 1
     for d in datasets:
         d.close()
+
+
+def test_head_and_tail_slicing_and_validation(tmp_path: Path) -> None:
+    import gribx
+
+    items = _encode_heterogeneous_messages()
+    grib_path = tmp_path / "head_tail.grib"
+    grib_path.write_bytes(b"".join(raw for _, _, raw in items))
+    fl = gribx.open_fieldlist(grib_path)
+
+    # Default n=5
+    h5 = fl.head()
+    t5 = fl.tail()
+    assert isinstance(h5, gribx.FieldList)
+    assert isinstance(t5, gribx.FieldList)
+    assert len(h5) == 5
+    assert len(t5) == 5
+    assert h5 == fl[:5]
+    assert t5 == fl[-5:]
+
+    # Explicit counts, numpy scalar, and clamping when n > len(self)
+    assert fl.head(2) == fl[:2]
+    assert fl.tail(3) == fl[-3:]
+    assert fl.head(np.int64(3)) == fl[:3]  # type: ignore[arg-type]
+    assert fl.tail(np.int64(2)) == fl[-2:]  # type: ignore[arg-type]
+    assert fl.head(len(fl) + 50) == fl
+    assert fl.tail(len(fl) + 50) == fl
+
+    # n <= 0 returns empty FieldList
+    for non_pos in (0, -1, -100):
+        assert len(fl.head(non_pos)) == 0
+        assert len(fl.tail(non_pos)) == 0
+
+    # Empty FieldList
+    empty = gribx.FieldList()
+    assert len(empty.head()) == 0
+    assert len(empty.tail()) == 0
+    assert len(empty.head(0)) == 0
+    assert len(empty.tail(0)) == 0
+
+    # Non-integer n (including bool) raises TypeError
+    for bad_n in (1.5, "3", None, True, False):
+        with pytest.raises(TypeError):
+            fl.head(bad_n)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            fl.tail(bad_n)  # type: ignore[arg-type]
+
+
+def test_ls_and_field_table_behavior(tmp_path: Path) -> None:
+    import gribx
+    from gribx._repr import FieldTable
+
+    items = _encode_heterogeneous_messages()
+    grib_path = tmp_path / "ls_hetero.grib"
+    grib_path.write_bytes(b"".join(raw for _, _, raw in items))
+    fl = gribx.open_fieldlist(grib_path)
+
+    # Full ls() with default keys
+    tbl = fl.ls()
+    assert isinstance(tbl, FieldTable)
+    assert len(tbl) == len(fl)
+    assert bool(tbl) is True
+    assert tbl.columns == ("shortName", "typeOfLevel", "level", "dataDate", "endStep", "gridType", "edition")
+    assert tbl["shortName"] == fl.metadata("shortName")
+    assert tbl["edition"][:2] == [1, 1]
+    assert set(tbl["edition"][2:]) == {2}
+    assert tbl[0] == (
+        "2t",
+        "surface",
+        0,
+        20240701,
+        0,
+        "regular_ll",
+        1,
+    )
+    assert list(tbl)[:2] == [tbl[0], tbl[1]]
+
+    # Slice and to_dict
+    sliced = tbl[:3]
+    assert isinstance(sliced, FieldTable)
+    assert len(sliced) == 3
+    assert sliced.columns == tbl.columns
+    as_dict = sliced.to_dict()
+    assert list(as_dict.keys()) == list(tbl.columns)
+    assert as_dict["shortName"] == ["2t", "t", "t"]
+    assert as_dict["edition"] == [1, 1, 2]
+
+    # Column KeyError and invalid index TypeError
+    with pytest.raises(KeyError):
+        _ = tbl["doesNotExist"]
+    with pytest.raises(TypeError):
+        _ = tbl[True]  # type: ignore[index]
+    with pytest.raises(TypeError):
+        _ = tbl[1.5]  # type: ignore[index]
+
+    # Positive n, negative n (trailing), n=0, and clamping
+    head3 = fl.ls(3)
+    assert len(head3) == 3
+    assert head3["shortName"] == fl.head(3).metadata("shortName")
+    assert "... (" in repr(head3)
+    assert "... (" in head3._repr_html_()
+
+    tail4 = fl.ls(-4)
+    assert len(tail4) == 4
+    assert tail4["shortName"] == fl.tail(4).metadata("shortName")
+    assert tail4["level"] == fl.tail(4).metadata("level")
+
+    assert len(fl.ls(0)) == 0
+    assert bool(fl.ls(0)) is False
+    assert "(no rows selected)" in repr(fl.ls(0))
+    assert len(fl.ls(len(fl) + 100)) == len(fl)
+    assert len(fl.ls(-(len(fl) + 100))) == len(fl)
+
+    # Custom keys, extra_keys (with dedup), missing key -> None, and empty keys
+    custom = fl.ls(2, keys=["shortName", "nonExistentKey"], extra_keys=["edition", "shortName"])
+    assert custom.columns == ("shortName", "nonExistentKey", "edition")
+    assert custom["nonExistentKey"] == [None, None]
+    assert custom["edition"] == [1, 1]
+
+    extra_only = fl.ls(2, extra_keys=["dataTime", "shortName"])
+    assert extra_only.columns[-1] == "dataTime"
+    assert extra_only.columns.count("shortName") == 1
+
+    no_keys = fl.ls(2, keys=())
+    assert len(no_keys) == 2
+    assert no_keys.columns == ()
+    assert list(no_keys) == [(), ()]
+
+    # Invalid n raises TypeError
+    for bad_n in (1.5, "2", True):
+        with pytest.raises(TypeError):
+            fl.ls(bad_n)  # type: ignore[arg-type]
+
+    # Empty FieldList
+    empty_tbl = gribx.FieldList().ls()
+    assert len(empty_tbl) == 0
+    assert bool(empty_tbl) is False
+    assert empty_tbl.to_dict() == {c: [] for c in empty_tbl.columns}
+    assert "(empty FieldList)" in repr(empty_tbl)
+    assert "(empty FieldList)" in empty_tbl._repr_html_()
+
+    # HTML escaping in FieldTable._repr_html_
+    xss_tbl = FieldTable(("col<1>",), (("<script>alert(1)</script>",),), title="gribx.Test")
+    html_out = xss_tbl._repr_html_()
+    assert "gx-card" in html_out
+    assert "gx-table" in html_out
+    assert "<script>" not in html_out
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
+    assert "&lt;1&gt;" in html_out
+
+
+def test_describe_heterogeneous_filters_and_edge_cases(tmp_path: Path) -> None:
+    import gribx
+    from gribx._repr import FieldTable
+
+    items = _encode_heterogeneous_messages()
+    grib_path = tmp_path / "describe_hetero.grib"
+    grib_path.write_bytes(b"".join(raw for _, _, raw in items))
+    fl = gribx.open_fieldlist(grib_path)
+
+    desc = fl.describe()
+    assert isinstance(desc, FieldTable)
+    assert desc.columns == (
+        "shortName",
+        "count",
+        "typeOfLevel",
+        "level",
+        "dataDate",
+        "endStep",
+        "gridType",
+        "edition",
+    )
+    as_dict = desc.to_dict()
+    assert as_dict["shortName"] == ["2t", "t", "z"]
+    assert as_dict["count"] == [1, 10, 9]
+    assert as_dict["edition"] == ["1", "1, 2", "2"]
+    assert as_dict["level"] == ["0.0", "200.0, 500.0, 850.0", "200.0, 500.0, 850.0"]
+
+    # Text and HTML repr
+    text_out = repr(desc)
+    html_out = desc._repr_html_()
+    assert "gribx.FieldList.describe" in text_out
+    assert "3 parameters" in text_out
+    assert "shortName" in text_out
+    assert "gx-card" in html_out
+    assert "<th>shortName</th>" in html_out
+    assert "<td>2t</td>" in html_out
+
+    # Filter by single and multiple *params
+    desc_t = fl.describe("t")
+    assert desc_t["shortName"] == ["t"]
+    assert desc_t["count"] == [10]
+
+    desc_two = fl.describe("2t", "z")
+    assert desc_two["shortName"] == ["2t", "z"]
+    assert desc_two["count"] == [1, 9]
+
+    desc_missing_param = fl.describe("no_such_var")
+    assert len(desc_missing_param) == 0
+    assert "(empty FieldList)" in repr(desc_missing_param)
+
+    # Custom keys including missing metadata key and empty keys
+    desc_custom = fl.describe("t", keys=["level", "missingMetaKey", "shortName", "count"])
+    assert desc_custom.columns == ("shortName", "count", "level", "missingMetaKey")
+    assert desc_custom["missingMetaKey"] == [None]
+    assert desc_custom["level"] == ["200.0, 500.0, 850.0"]
+
+    desc_no_keys = fl.describe("t", keys=())
+    assert desc_no_keys.columns == ("shortName", "count")
+    assert list(desc_no_keys) == [("t", 10)]
+
+    # Empty FieldList
+    empty_desc = gribx.FieldList().describe()
+    assert len(empty_desc) == 0
+    assert empty_desc.to_dict() == {c: [] for c in empty_desc.columns}
+    assert "(empty FieldList)" in repr(empty_desc)
+    assert "(empty FieldList)" in empty_desc._repr_html_()
+
+
+def test_inspection_methods_zero_decode_and_no_heavy_imports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gribx
+
+    items = _encode_heterogeneous_messages()
+    grib_path = tmp_path / "inspect_zero_decode.grib"
+    grib_path.write_bytes(b"".join(raw for _, _, raw in items))
+
+    decode_calls: list[str] = []
+
+    def fail_decode_one(*_args: Any, **_kwargs: Any) -> Any:
+        decode_calls.append("decode_one")
+        raise AssertionError("decode_one must not be called")
+
+    def fail_decode_batch(*_args: Any, **_kwargs: Any) -> Any:
+        decode_calls.append("decode_batch")
+        raise AssertionError("decode_batch must not be called")
+
+    monkeypatch.setattr(gribx.GribIndex, "decode_one", fail_decode_one)
+    monkeypatch.setattr(gribx.GribIndex, "decode_batch", fail_decode_batch)
+
+    fl = gribx.open_fieldlist(grib_path)
+    _ = fl.head(3)
+    _ = fl.tail(3)
+    ls_tbl = fl.ls(4, extra_keys=["missingKey"])
+    desc_tbl = fl.describe("t", "z", keys=["level", "missingKey"])
+    _ = repr(ls_tbl)
+    _ = ls_tbl._repr_html_()
+    _ = repr(desc_tbl)
+    _ = desc_tbl._repr_html_()
+    assert decode_calls == []
+
+    # Verify zero eager pandas/numpy/xarray imports in a clean subprocess
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    pythonpath_parts = [str(_REPO_SRC)]
+    existing_pp = env.get("PYTHONPATH")
+    if existing_pp:
+        pythonpath_parts.append(existing_pp)
+    env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
+
+    code = f"""
+import sys
+import gribx
+
+fl = gribx.open_fieldlist({str(grib_path)!r})
+h = fl.head(3)
+t = fl.tail(3)
+ls_tbl = fl.ls(5, extra_keys=["missingKey"])
+desc_tbl = fl.describe("t", "z")
+_ = repr(ls_tbl)
+_ = ls_tbl._repr_html_()
+_ = repr(desc_tbl)
+_ = desc_tbl._repr_html_()
+assert len(h) == 3 and len(t) == 3 and len(ls_tbl) == 5 and len(desc_tbl) == 2
+heavy = sorted({{"numpy", "xarray", "pandas"}} & set(sys.modules))
+assert not heavy, f"heavy deps imported during inspection: {{heavy}}"
+print("INSPECT_LAZY_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "INSPECT_LAZY_OK" in proc.stdout
