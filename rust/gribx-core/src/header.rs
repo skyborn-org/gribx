@@ -2251,8 +2251,9 @@ fn grib2_missing_mgmt(sec5: &[u8]) -> Option<u8> {
     }
 }
 
+/// Map WMO GRIB2 Code Table 1.4 (`typeOfProcessedData`) to its short abbreviation.
 #[inline]
-fn grib2_type_of_processed_data_abbrev(code: u8) -> Option<&'static str> {
+pub fn grib2_type_of_processed_data_abbrev(code: u8) -> Option<&'static str> {
     match code {
         0 => Some("an"),
         1 => Some("fc"),
@@ -3658,33 +3659,6 @@ fn tier1_pdt_view(sec4: &[u8]) -> crate::pdt_ext::PdtTier1Fields {
 // Tier-2 Minimal Concept Rejection (Zero Section 3 Grid / PV / MD5 Parsing)
 // ============================================================================
 
-fn compute_dataset_for_local_tier2(f: &Grib2Fields) -> &'static str {
-    if f.production_status == 12 || f.production_status == 13 {
-        if f.generation == Some(1) {
-            return "destinegen1";
-        }
-        return "destine";
-    }
-    match f.production_status {
-        4 | 5 => return "tigge",
-        6 | 7 => return "s2s",
-        8..=11 => return "uerra",
-        14 | 15 => return "lcgcr",
-        16 | 17 => return "wpmip",
-        _ => {}
-    }
-    match f.mars_class {
-        Some(50) => "cerise",
-        Some(40) => "era6",
-        Some(35 | 38) => "hydro_legacy",
-        Some(42 | 43 | 48 | 49) => "hydro",
-        Some(39) => "fire",
-        Some(3 | 5 | 14 | 21..=24 | 30 | 33) => "era",
-        Some(53) => "nextgems",
-        _ => "unknown",
-    }
-}
-
 fn eval_tier2(
     data: &[u8],
     sub: &SubmessageRef,
@@ -3938,7 +3912,10 @@ fn eval_tier2(
                 f.mars_stream.and_then(|c| reg.mars_stream(c)),
                 *cast,
             ),
-            Tier2Key::DatasetForLocal => cast_str(compute_dataset_for_local_tier2(&f), *cast),
+            Tier2Key::DatasetForLocal => cast_str(
+                gribx_registry::dispatch::compute_dataset_for_local(&f),
+                *cast,
+            ),
             Tier2Key::BitmapPresent => cast_int(i64::from(grib2_bitmap_present(sec6)), *cast),
             Tier2Key::NumberOfMissing => {
                 let g2_n_pts = || {
@@ -4085,27 +4062,10 @@ fn extract_grib2_sec3_concept_fields(sec3: &[u8], f: &mut Grib2Fields) {
     }
 }
 
-#[inline]
-fn step_unit_to_seconds_post(step_unit: i64) -> Option<i64> {
-    match step_unit {
-        0 => Some(60),
-        1 => Some(3600),
-        2 => Some(86400),
-        3 => Some(2_592_000),
-        10 => Some(10800),
-        11 => Some(21600),
-        12 => Some(43200),
-        13 => Some(1),
-        14 => Some(900),
-        15 => Some(1800),
-        _ => None,
-    }
-}
-
 fn from_grib_step_post(step: &StepValue, step_unit: i64) -> Option<f64> {
     match step {
         StepValue::Int(raw) => {
-            let to_sec = step_unit_to_seconds_post(step_unit)?;
+            let to_sec = gribx_registry::time::step_unit_to_seconds(step_unit)?;
             Some((*raw as i128 * i128::from(to_sec)) as f64 / 3600.0)
         }
         StepValue::Text(s) => {
@@ -4148,7 +4108,7 @@ fn from_grib_step_post(step: &StepValue, step_unit: i64) -> Option<f64> {
                 let num: f64 = text[..text.len() - last.len_utf8()].trim().parse().ok()?;
                 return num.is_finite().then_some(num * unit_sec / 3600.0);
             }
-            let to_sec = step_unit_to_seconds_post(step_unit)?;
+            let to_sec = gribx_registry::time::step_unit_to_seconds(step_unit)?;
             let num: i128 = text.trim().parse().ok()?;
             Some((num * i128::from(to_sec)) as f64 / 3600.0)
         }
@@ -6579,8 +6539,11 @@ mod tests {
         let m1 = fcache.extract_meta(gf.as_bytes(), &gf.submessages()[1], reg, false);
         assert_ne!(m0.grid.grid_type, m1.grid.grid_type);
 
-        // 2. from_grib_step_post negative ranges, month unit 3, and multi-char units
-        assert_eq!(step_unit_to_seconds_post(3), Some(2_592_000));
+        // 2. from_grib_step_post negative ranges, WMO step unit codes 3..=7, and multi-char units
+        assert_eq!(
+            gribx_registry::time::step_unit_to_seconds(3),
+            Some(2_592_000)
+        );
         assert_eq!(
             from_grib_step_post(&StepValue::Text("-60m--30m".into()), 0),
             Some(-0.5)
@@ -6606,6 +6569,10 @@ mod tests {
             Some(720.0)
         );
         assert_eq!(from_grib_step_post(&StepValue::Int(1), 3), Some(720.0));
+        assert_eq!(from_grib_step_post(&StepValue::Int(1), 4), Some(8_760.0));
+        assert_eq!(from_grib_step_post(&StepValue::Int(1), 5), Some(87_600.0));
+        assert_eq!(from_grib_step_post(&StepValue::Int(1), 6), Some(262_800.0));
+        assert_eq!(from_grib_step_post(&StepValue::Int(1), 7), Some(876_000.0));
     }
 
     #[test]

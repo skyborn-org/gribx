@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
-import sys
+import urllib.parse
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Any
 
@@ -13,8 +14,6 @@ import xarray as xr
 from xarray.backends.common import AbstractDataStore, BackendArray, BackendEntrypoint
 
 from . import hypercube
-
-sys.dont_write_bytecode = True
 
 _GRIB_EXTENSIONS = {".grib", ".grib2", ".grb", ".grb2"}
 
@@ -214,6 +213,8 @@ class GribxDataStore(AbstractDataStore):
         squeeze: bool = True,
         time_dims: Iterable[str] = ("time", "step"),
         errors: str = "warn",
+        grib_errors: str | None = None,
+        log: logging.Logger | None = None,
         extra_coords: dict[str, str] | None = None,
         coords_as_attributes: dict[str, str] | None = None,
         cache_geo_coords: bool = True,
@@ -229,18 +230,24 @@ class GribxDataStore(AbstractDataStore):
         clat: Any = None,
         clon: Any = None,
         coords: Any = None,
+        storage_options: Mapping[str, Any] | None = None,
+        index_url: str | None = None,
+        header_probe: bool | None = None,
     ) -> None:
         _ = (lock, indexpath)  # Accepted for cfgrib API parity; gribx is lock-free and indexless.
+        resolved_grib_errors = hypercube._resolve_grib_errors(grib_errors, errors)
         self.cf_grid_mapping = bool(cf_grid_mapping)
         self._crs_coord_names: tuple[str, ...] = ()
+        self._remote_index: Any = None
         if field_index is not None:
-            _ = cache_index
+            _ = (cache_index, storage_options, index_url, header_probe)
             self.ds: hypercube.Dataset | None = hypercube.open_from_index(
                 field_index,
                 read_keys=list(read_keys),
                 time_dims=tuple(time_dims),
                 extra_coords=extra_coords,
                 errors=errors,
+                log=log,
                 encode_cf=encode_cf,
                 squeeze=squeeze,
                 coords_as_attributes=coords_as_attributes,
@@ -250,6 +257,60 @@ class GribxDataStore(AbstractDataStore):
                 disambiguate_unknown=disambiguate_unknown,
                 missing_value_attr=missing_value_attr,
             )
+        elif hypercube.classify_grib_source(filename_or_obj) in (
+            "remote_url",
+            "seekable_stream",
+            "fsspec_open_file",
+            "range_source",
+        ):
+            from . import remote as _remote
+
+            fbk = dict(filter_by_keys or {})
+            read_keys_list = list(read_keys)
+            time_dims_tuple = tuple(time_dims)
+            remote_idx = _remote.open_remote_grib_index(
+                filename_or_obj,
+                storage_options=storage_options,
+                index_url=index_url,
+                header_probe=header_probe,
+                filter_by_keys=fbk or None,
+                prefer_local=prefer_local,
+                definitions_path=hypercube.defs_list_or_none(definitions_path),
+            )
+            self._remote_index = remote_idx
+            try:
+                source_label = hypercube.source_display_label(filename_or_obj)
+                ignored = set(ignore_keys)
+                index_keys = [
+                    k
+                    for k in hypercube.compute_index_keys(time_dims_tuple, extra_coords, fbk)
+                    if k not in ignored
+                ]
+                filtered = hypercube.GribFieldIndex.from_grib_index(
+                    remote_idx,  # type: ignore[arg-type]
+                    source_label,
+                    index_keys,
+                    filter_by_keys=fbk,
+                    source_spec=remote_idx.source_spec,
+                )
+                self.ds = hypercube.open_from_index(
+                    filtered,
+                    read_keys=read_keys_list,
+                    time_dims=time_dims_tuple,
+                    extra_coords=extra_coords,
+                    errors=errors,
+                    encode_cf=encode_cf,
+                    squeeze=squeeze,
+                    coords_as_attributes=coords_as_attributes,
+                    cache_geo_coords=cache_geo_coords,
+                    values_dtype=values_dtype,
+                    fallback=fallback,
+                    disambiguate_unknown=disambiguate_unknown,
+                    missing_value_attr=missing_value_attr,
+                )
+            except Exception:
+                self.close()
+                raise
         else:
             eff_cache_geo = cache_geo_coords
             eff_cache_index = cache_index
@@ -267,6 +328,8 @@ class GribxDataStore(AbstractDataStore):
                             filename_or_obj,
                             read_keys=list(read_keys),
                             errors=errors,
+                            grib_errors=resolved_grib_errors,
+                            log=log,
                             prefer_local=prefer_local,
                             definitions_path=hypercube.defs_list_or_none(definitions_path),
                             cache_index=eff_cache_index,
@@ -296,6 +359,8 @@ class GribxDataStore(AbstractDataStore):
             self.ds = hypercube.open_file(
                 filename_or_obj,
                 errors=errors,
+                grib_errors=resolved_grib_errors,
+                log=log,
                 indexpath=indexpath,
                 filter_by_keys=filter_by_keys,
                 read_keys=read_keys,
@@ -340,6 +405,7 @@ class GribxDataStore(AbstractDataStore):
     def __setstate__(self, state: tuple[None]) -> None:
         _ = state
         self.ds = None
+        self._remote_index = None
 
     def get_variables(self) -> xr.core.utils.Frozen[Any, xr.Variable]:
         assert self.ds is not None
@@ -375,6 +441,10 @@ class GribxDataStore(AbstractDataStore):
         return {"unlimited_dims": {k for k, v in dims.items() if v is None}}
 
     def close(self) -> None:
+        remote_idx = getattr(self, "_remote_index", None)
+        if remote_idx is not None:
+            self._remote_index = None
+            remote_idx.close()
         self.ds = None
 
 
@@ -436,6 +506,8 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         "squeeze",
         "time_dims",
         "errors",
+        "grib_errors",
+        "log",
         "extra_coords",
         "coords_as_attributes",
         "cache_geo_coords",
@@ -450,6 +522,9 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         "clat",
         "clon",
         "coords",
+        "storage_options",
+        "index_url",
+        "header_probe",
     )
 
     def guess_can_open(self, filename_or_obj: Any) -> bool:
@@ -464,6 +539,16 @@ class GribxBackendEntrypoint(BackendEntrypoint):
             pos = filename_or_obj.tell()
             with filename_or_obj.getbuffer() as view:
                 return len(view) - pos >= 4 and view[pos : pos + 4].tobytes() == b"GRIB"
+        if hypercube.is_remote_url(filename_or_obj):
+            raw_url = str(filename_or_obj)
+            if "::" in raw_url.split("://", 1)[0]:
+                raw_url = raw_url.split("::", 1)[1]
+            url_path = urllib.parse.urlsplit(raw_url).path
+            _, ext = os.path.splitext(url_path)
+            return ext.lower() in _GRIB_EXTENSIONS
+        if hypercube.is_fsspec_open_file(filename_or_obj):
+            _, ext = os.path.splitext(str(getattr(filename_or_obj, "path", "")))
+            return ext.lower() in _GRIB_EXTENSIONS
         if callable(getattr(filename_or_obj, "read", None)):
             if callable(getattr(filename_or_obj, "seek", None)) and callable(
                 getattr(filename_or_obj, "tell", None)
@@ -508,6 +593,8 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         squeeze: bool = True,
         time_dims: Iterable[str] = ("time", "step"),
         errors: str = "warn",
+        grib_errors: str | None = None,
+        log: logging.Logger | None = None,
         extra_coords: dict[str, str] = {},
         coords_as_attributes: dict[str, str] = {},
         cache_geo_coords: bool = True,
@@ -522,6 +609,9 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         clat: Any = None,
         clon: Any = None,
         coords: Any = None,
+        storage_options: Mapping[str, Any] | None = None,
+        index_url: str | None = None,
+        header_probe: bool | None = None,
     ) -> xr.Dataset:
         store = GribxDataStore(
             filename_or_obj,
@@ -534,6 +624,8 @@ class GribxBackendEntrypoint(BackendEntrypoint):
             squeeze=squeeze,
             time_dims=time_dims,
             errors=errors,
+            grib_errors=grib_errors,
+            log=log,
             extra_coords=extra_coords,
             coords_as_attributes=coords_as_attributes,
             cache_geo_coords=cache_geo_coords,
@@ -548,6 +640,9 @@ class GribxBackendEntrypoint(BackendEntrypoint):
             clat=clat,
             clon=clon,
             coords=coords,
+            storage_options=storage_options,
+            index_url=index_url,
+            header_probe=header_probe,
         )
         return _decode_store_to_dataset(
             store,
@@ -600,18 +695,34 @@ def open_dataset(
     filter_by_keys: Mapping[str, Any] | None = None,
     backend_kwargs: Mapping[str, Any] | None = None,
     cf_grid_mapping: bool = False,
+    storage_options: Mapping[str, Any] | None = None,
+    index_url: str | None = None,
+    header_probe: bool | None = None,
     **kwargs: Any,
 ) -> xr.Dataset:
-    """Return an ``xr.Dataset`` from a GRIB file, ``bytes`` buffer, or stream using ``GribxBackendEntrypoint``."""
+    """Return an ``xr.Dataset`` from a GRIB file, URL, ``bytes`` buffer, or stream using ``GribxBackendEntrypoint``."""
     if "engine" in kwargs and kwargs["engine"] not in ("gribx", GribxBackendEntrypoint):
         raise ValueError("only engine=='gribx' is supported")
     # Pass the BackendEntrypoint class directly to bypass xarray's full entry_points() scan.
     kwargs = dict(kwargs)
     kwargs["engine"] = GribxBackendEntrypoint
-    if cf_grid_mapping or filter_by_keys is not None or backend_kwargs is not None:
+    if (
+        cf_grid_mapping
+        or filter_by_keys is not None
+        or backend_kwargs is not None
+        or storage_options is not None
+        or index_url is not None
+        or header_probe is not None
+    ):
         merged_bk = dict(backend_kwargs or {})
         if cf_grid_mapping:
             merged_bk["cf_grid_mapping"] = True
+        if storage_options is not None:
+            merged_bk["storage_options"] = storage_options
+        if index_url is not None:
+            merged_bk["index_url"] = index_url
+        if header_probe is not None:
+            merged_bk["header_probe"] = header_probe
         if filter_by_keys is not None:
             existing_fbk = merged_bk.get("filter_by_keys")
             if isinstance(existing_fbk, Mapping):
@@ -712,6 +823,8 @@ _BACKEND_KWARG_NAMES = frozenset(
         "read_keys",
         "encode_cf",
         "errors",
+        "grib_errors",
+        "log",
         "extra_coords",
         "ignore_keys",
         "cache_geo_coords",
@@ -728,6 +841,9 @@ _BACKEND_KWARG_NAMES = frozenset(
         "clat",
         "clon",
         "coords",
+        "storage_options",
+        "index_url",
+        "header_probe",
     }
 )
 
@@ -793,6 +909,8 @@ def _open_datasets_from_config(
 
     read_keys = list(bk_work.get("read_keys", ()))
     errors = bk_work.get("errors", "warn")
+    grib_errors = hypercube._resolve_grib_errors(bk_work.get("grib_errors"), errors)
+    log = bk_work.get("log", None)
     prefer_local = bk_work.get("prefer_local", False)
     definitions_path = bk_work.get("definitions_path", None)
     time_dims = tuple(bk_work.get("time_dims", ("time", "step")))
@@ -813,6 +931,8 @@ def _open_datasets_from_config(
         path,
         read_keys=read_keys,
         errors=errors,
+        grib_errors=grib_errors,
+        log=log,
         prefer_local=prefer_local,
         definitions_path=hypercube.defs_list_or_none(definitions_path),
         cache_index=(False if has_explicit_coords else cache_index),
@@ -834,6 +954,7 @@ def _open_datasets_from_config(
         path,
         read_keys=read_keys,
         errors=errors,
+        grib_errors=grib_errors,
         prefer_local=prefer_local,
         definitions_path=definitions_path,
         filter_by_keys=base_fbk if is_partial_filtered else None,

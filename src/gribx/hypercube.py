@@ -9,7 +9,7 @@ import json
 import logging
 import math
 import os
-import sys
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -28,8 +28,6 @@ from . import (
 from ._defs import defs_list_or_none
 from .filter import _MARS_DATE_KEYS, _MARS_NUMERIC_KEYS, _compile_mars_matcher
 
-sys.dont_write_bytecode = True
-
 LOG = logging.getLogger(__name__)
 _MARKER = object()
 
@@ -37,6 +35,7 @@ DEFAULT_EPOCH = datetime.datetime(1970, 1, 1)
 DEFAULT_VALUES_DTYPE = np.dtype("float32")
 MISSING_VALUE_INDICATOR = float(np.finfo(np.float32).max)
 VALID_MISSING_VALUE_ATTRS: tuple[str, ...] = ("cfgrib", "nan", "grib")
+VALID_GRIB_ERRORS: tuple[str, ...] = ("warn", "ignore", "raise")
 _DATE_TIME_CACHE: dict[tuple[int, int], int] = {}
 _GET0 = itemgetter(0)
 _COL_GETTERS: dict[int, Any] = {}
@@ -48,6 +47,37 @@ def _validate_missing_value_attr(missing_value_attr: str) -> str:
             f"unsupported missing_value_attr {missing_value_attr!r}, expected one of {VALID_MISSING_VALUE_ATTRS!r}"
         )
     return missing_value_attr
+
+
+def _resolve_grib_errors(grib_errors: str | None, errors: str = "warn") -> str:
+    policy = errors if grib_errors is None else grib_errors
+    if policy not in VALID_GRIB_ERRORS:
+        raise ValueError(
+            f"unsupported grib_errors {policy!r}, expected one of {VALID_GRIB_ERRORS!r}"
+        )
+    return policy
+
+
+def _handle_skipped_offsets(
+    idx: GribIndex,
+    *,
+    source_label: str,
+    grib_errors: str,
+    log: logging.Logger | None = None,
+) -> None:
+    skipped = idx.skipped_offsets
+    if not skipped:
+        return
+    if grib_errors == "raise":
+        raise ValueError(
+            f"corrupted GRIB message(s) at byte offsets {skipped} in {source_label!r}"
+        )
+    if grib_errors == "warn":
+        resolved_log = LOG if log is None else log
+        for off in skipped:
+            resolved_log.warning(
+                "skipping corrupted GRIB message at offset %d in %r", off, source_label
+            )
 
 
 def _is_auto_values_dtype(values_dtype: Any) -> bool:
@@ -1668,6 +1698,7 @@ def _build_source_spec(
     *,
     read_keys: Iterable[str] = (),
     errors: str = "warn",
+    grib_errors: str | None = None,
     prefer_local: bool = False,
     definitions_path: Sequence[str] | None = None,
     filter_by_keys: Mapping[str, Any] | None = None,
@@ -1675,7 +1706,7 @@ def _build_source_spec(
     """Build a compact picklable source descriptor for file- or memory-backed arrays."""
     read_pv = "pv" in set(read_keys)
     defs_list = defs_list_or_none(definitions_path)
-    skip_corrupted = errors != "raise"
+    skip_corrupted = _resolve_grib_errors(grib_errors, errors) != "raise"
     if isinstance(path, (str, os.PathLike)):
         frozen_fbk = _freeze_filter_items(filter_by_keys)
         base: tuple[Any, ...] = (
@@ -1734,7 +1765,7 @@ class GribxOnDiskArray:
     ) -> None:
         if fallback not in ("none", "eccodes"):
             raise ValueError(f"unsupported fallback {fallback!r}, expected 'none' or 'eccodes'")
-        self._index: GribIndex | None = index
+        self._index: Any = index
         self.metas = metas
         self.shape = shape
         self.field_id_index = field_id_index
@@ -1749,7 +1780,7 @@ class GribxOnDiskArray:
         self._raw_payload: bytes | list[bytes] | None = None
 
     @property
-    def index(self) -> GribIndex:
+    def index(self) -> Any:
         if self._index is None:
             kind = self._source_spec[0]
             if kind == "file":
@@ -1767,6 +1798,28 @@ class GribxOnDiskArray:
                     definitions_path=list(defs_tuple) if defs_tuple else None,
                     cache_index=not bool(fbk_dict),
                     filter_by_keys=fbk_dict,
+                )
+            elif kind == "remote":
+                from .remote import reopen_remote_grib_index
+
+                (
+                    _,
+                    url,
+                    storage_options,
+                    entries_spans,
+                    prefer_local,
+                    defs_tuple,
+                    max_gap_bytes,
+                    max_chunk_bytes,
+                ) = self._source_spec
+                self._index = reopen_remote_grib_index(
+                    url,
+                    storage_options=storage_options,
+                    entries_spans=entries_spans,
+                    prefer_local=prefer_local,
+                    definitions_path=list(defs_tuple) if defs_tuple else None,
+                    max_gap_bytes=max_gap_bytes,
+                    max_chunk_bytes=max_chunk_bytes,
                 )
             elif kind == "memory":
                 _, read_pv, prefer_local, defs_tuple, skip_corrupted = self._source_spec
@@ -1797,7 +1850,7 @@ class GribxOnDiskArray:
         self._index = value
 
     def __getstate__(self) -> tuple[Any, ...]:
-        if self._source_spec[0] == "file":
+        if self._source_spec[0] in ("file", "remote"):
             return (
                 self._source_spec,
                 self.shape,
@@ -2970,7 +3023,7 @@ def build_dataset_components(
     errors: str = "warn",
     encode_cf: Sequence[str] = ("parameter", "time", "geography", "vertical"),
     squeeze: bool = True,
-    log: logging.Logger = LOG,
+    log: logging.Logger | None = LOG,
     read_keys: Iterable[str] = (),
     time_dims: Sequence[str] = ("time", "step"),
     extra_coords: dict[str, str] | None = None,
@@ -2983,6 +3036,7 @@ def build_dataset_components(
 ) -> tuple[dict[str, int], dict[str, Variable], dict[str, Any], dict[str, Any]]:
     """Build full hypercube components across all ``paramId`` values in ``index``."""
     _validate_missing_value_attr(missing_value_attr)
+    resolved_log = LOG if log is None else log
     if _is_auto_values_dtype(values_dtype):
         pass
     else:
@@ -2993,7 +3047,7 @@ def build_dataset_components(
     read_keys_list = list(read_keys)
 
     if errors != "ignore" and not set(time_dims).issubset(ALL_REF_TIME_KEYS):
-        log.warning(
+        resolved_log.warning(
             "Not all time_dimensions are recognised, those which are not in the following list will not "
             "be decoded as datetime objects:\n%s",
             ALL_REF_TIME_KEYS,
@@ -3007,7 +3061,7 @@ def build_dataset_components(
                 var_index,
                 encode_cf=encode_cf,
                 filter_by_keys=filter_by_keys,
-                log=log,
+                log=resolved_log,
                 errors=errors,
                 squeeze=squeeze,
                 read_keys=read_keys_list,
@@ -3064,7 +3118,9 @@ def build_dataset_components(
             elif errors == "raise":
                 raise
             else:
-                log.exception("skipping variable: paramId==%r shortName=%r", param_id, short_name)
+                resolved_log.exception(
+                    "skipping variable: paramId==%r shortName=%r", param_id, short_name
+                )
 
     encoding = {
         "source": index.source(),
@@ -3173,6 +3229,90 @@ def clear_index_cache() -> None:
         _INDEX_CACHE.clear()
 
 
+_REMOTE_URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+://")
+_CHAINED_REMOTE_URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+::[A-Za-z][A-Za-z0-9+.-]+://")
+
+
+def is_remote_url(source: Any) -> bool:
+    """Return True if ``source`` is a remote URL string (e.g. ``http://``, ``s3://``, ``gs://``)."""
+    if not isinstance(source, str):
+        return False
+    if _CHAINED_REMOTE_URL_RE.match(source):
+        return True
+    if not _REMOTE_URL_RE.match(source):
+        return False
+    scheme = source.split("://", 1)[0].lower()
+    return scheme != "file"
+
+
+def is_http_url(url: str) -> bool:
+    """Return True if ``url`` is a plain ``http://`` or ``https://`` URL."""
+    if "::" in url.split("://", 1)[0]:
+        return False
+    scheme = url.split("://", 1)[0].lower()
+    return scheme in ("http", "https")
+
+
+def is_byte_range_source(source: Any) -> bool:
+    """Return True if ``source`` is a duck-typed ``ByteRangeSource``."""
+    return (
+        not isinstance(source, (str, bytes, bytearray, memoryview, os.PathLike))
+        and callable(getattr(source, "read_range", None))
+        and callable(getattr(source, "total_len", None))
+    )
+
+
+def is_fsspec_open_file(source: Any) -> bool:
+    """Return True if ``source`` is an unopened ``fsspec.core.OpenFile``-like object."""
+    return (
+        not isinstance(source, (str, bytes, bytearray, memoryview, os.PathLike))
+        and not callable(getattr(source, "read", None))
+        and callable(getattr(source, "open", None))
+        and getattr(source, "fs", None) is not None
+        and isinstance(getattr(source, "path", None), str)
+    )
+
+
+def is_seekable_stream(source: Any) -> bool:
+    """Return True if ``source`` is a seekable binary stream (excluding ``io.BytesIO``)."""
+    if isinstance(source, (bytes, bytearray, memoryview, io.BytesIO, str, os.PathLike)):
+        return False
+    if not (
+        callable(getattr(source, "read", None))
+        and callable(getattr(source, "seek", None))
+        and callable(getattr(source, "tell", None))
+    ):
+        return False
+    seekable_fn = getattr(source, "seekable", None)
+    if callable(seekable_fn):
+        try:
+            return bool(seekable_fn())
+        except Exception:
+            return False
+    return True
+
+
+def classify_grib_source(source: Any) -> str:
+    """Classify ``source`` into local, memory, chunks, grib_index, remote_url, seekable_stream, fsspec_open_file, range_source, or stream."""
+    if isinstance(source, GribIndex):
+        return "grib_index"
+    if isinstance(source, (bytes, bytearray, memoryview, io.BytesIO)):
+        return "memory"
+    if isinstance(source, (list, tuple)):
+        return "chunks"
+    if is_remote_url(source):
+        return "remote_url"
+    if is_byte_range_source(source):
+        return "range_source"
+    if is_fsspec_open_file(source):
+        return "fsspec_open_file"
+    if is_seekable_stream(source):
+        return "seekable_stream"
+    if callable(getattr(source, "read", None)):
+        return "stream"
+    return "local"
+
+
 def coerce_grib_source(
     source: Any,
 ) -> tuple[str | None, bytes | memoryview | None, str]:
@@ -3201,15 +3341,22 @@ def coerce_grib_source(
 
 
 def source_display_label(source: Any) -> str:
-    """Return a non-consuming display label for a path, bytes buffer, chunks, or file-like source."""
+    """Return a non-consuming display label for a path, URL, bytes buffer, chunks, or file-like source."""
     if isinstance(source, (bytes, bytearray, memoryview)):
         return "<bytes>"
     if isinstance(source, (list, tuple)):
         return "<chunks>"
     if isinstance(source, io.BytesIO):
         return "<BytesIO>"
+    if is_remote_url(source):
+        return str(source)
+    if is_byte_range_source(source):
+        url = getattr(source, "url", None) or getattr(source, "path", None)
+        return str(url) if isinstance(url, str) and url else "<range-source>"
+    if is_fsspec_open_file(source):
+        return str(getattr(source, "path", "<fsspec>"))
     if callable(getattr(source, "read", None)):
-        name = getattr(source, "name", None)
+        name = getattr(source, "path", None) or getattr(source, "name", None)
         return str(name) if isinstance(name, (str, os.PathLike)) else "<file-like>"
     return os.fspath(source)
 
@@ -3237,6 +3384,8 @@ def _open_grib_index_with_status(
     *,
     read_keys: Iterable[str] = (),
     errors: str = "warn",
+    grib_errors: str | None = None,
+    log: logging.Logger | None = None,
     prefer_local: bool = False,
     definitions_path: Sequence[str] | None = None,
     cache_index: bool = True,
@@ -3245,7 +3394,8 @@ def _open_grib_index_with_status(
     """Open a GRIB source via ``GribIndex``, returning ``(index, is_partial_filtered)``."""
     read_pv = "pv" in set(read_keys)
     defs_list = list(definitions_path) if definitions_path is not None else None
-    skip_corrupted = errors != "raise"
+    resolved_grib_errors = _resolve_grib_errors(grib_errors, errors)
+    skip_corrupted = resolved_grib_errors != "raise"
     fbk = _rust_pushdown_filter_or_none(filter_by_keys)
 
     if isinstance(path, (list, tuple)):
@@ -3316,15 +3466,12 @@ def _open_grib_index_with_status(
             )
         is_partial_filtered = bool(fbk)
 
-    skipped = idx.skipped_offsets
-    if skipped:
-        if errors == "raise":
-            raise ValueError(
-                f"corrupted GRIB message(s) at byte offsets {skipped} in {source_label!r}"
-            )
-        if errors == "warn":
-            for off in skipped:
-                LOG.warning("skipping corrupted GRIB message at offset %d in %r", off, source_label)
+    _handle_skipped_offsets(
+        idx,
+        source_label=source_label,
+        grib_errors=resolved_grib_errors,
+        log=log,
+    )
 
     if not is_partial_filtered and len(idx) == 0:
         raise EOFError(f"No valid GRIB message found: {source_label!r}")
@@ -3344,6 +3491,8 @@ def open_grib_index(
     *,
     read_keys: Iterable[str] = (),
     errors: str = "warn",
+    grib_errors: str | None = None,
+    log: logging.Logger | None = None,
     prefer_local: bool = False,
     definitions_path: Sequence[str] | None = None,
     cache_index: bool = True,
@@ -3354,6 +3503,8 @@ def open_grib_index(
         path,
         read_keys=read_keys,
         errors=errors,
+        grib_errors=grib_errors,
+        log=log,
         prefer_local=prefer_local,
         definitions_path=definitions_path,
         cache_index=cache_index,
@@ -3367,6 +3518,7 @@ def open_from_index(
     read_keys: Sequence[str] = (),
     time_dims: Sequence[str] = ("time", "step"),
     extra_coords: dict[str, str] | None = None,
+    log: logging.Logger | None = None,
     **kwargs: Any,
 ) -> Dataset:
     """Build a ``Dataset`` from a ``GribFieldIndex``."""
@@ -3375,6 +3527,7 @@ def open_from_index(
         read_keys=read_keys,
         time_dims=time_dims,
         extra_coords=extra_coords,
+        log=LOG if log is None else log,
         **kwargs,
     )
     return Dataset(dimensions, variables, attributes, encoding, _grib_index=index.grib_index)
@@ -3394,10 +3547,13 @@ def open_file(
     cache_index: bool = True,
     grib_index: GribIndex | None = None,
     _is_partial_filtered: bool = False,
+    grib_errors: str | None = None,
+    log: logging.Logger | None = None,
     **kwargs: Any,
 ) -> Dataset:
     """Open a GRIB file, ``bytes`` buffer, or file-like stream as a ``gribx.hypercube.Dataset``."""
     _ = indexpath  # Accepted for cfgrib API parity; gribx never writes .idx files.
+    resolved_grib_errors = _resolve_grib_errors(grib_errors, errors)
     source_label = source_display_label(path)
     read_keys_list = list(read_keys)
     fbk = dict(filter_by_keys or {})
@@ -3408,6 +3564,8 @@ def open_file(
             path,
             read_keys=read_keys_list,
             errors=errors,
+            grib_errors=resolved_grib_errors,
+            log=log,
             prefer_local=prefer_local,
             definitions_path=defs_list_or_none(definitions_path),
             cache_index=cache_index,
@@ -3417,6 +3575,7 @@ def open_file(
         path,
         read_keys=read_keys_list,
         errors=errors,
+        grib_errors=resolved_grib_errors,
         prefer_local=prefer_local,
         definitions_path=definitions_path,
         filter_by_keys=fbk if is_partial_filtered else None,
@@ -3440,6 +3599,7 @@ def open_file(
         time_dims=time_dims_tuple,
         extra_coords=extra_coords,
         errors=errors,
+        log=log,
         **kwargs,
     )
 

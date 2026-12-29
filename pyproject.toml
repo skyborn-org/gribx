@@ -141,6 +141,8 @@ module = [
     "cfgrib.*",
     "dask",
     "dask.*",
+    "fsspec",
+    "fsspec.*",
     "zarr",
     "zarr.*",
 ]
