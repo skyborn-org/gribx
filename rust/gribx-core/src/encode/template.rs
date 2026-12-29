@@ -378,25 +378,6 @@ fn extract_template_submessage(
     }
 }
 
-#[inline]
-fn stat_proc_to_step_type(code: u8) -> Option<&'static str> {
-    match code {
-        0 => Some("avg"),
-        1 => Some("accum"),
-        2 => Some("max"),
-        3 => Some("min"),
-        4 => Some("diff"),
-        5 => Some("rms"),
-        6 => Some("sd"),
-        7 => Some("cov"),
-        8 => Some("sdiff"),
-        9 => Some("ratio"),
-        10 => Some("stdanom"),
-        11 => Some("sum"),
-        _ => None,
-    }
-}
-
 /// Inspect basic Section 0/1/4 hints from the template sub-message at `sub_index`.
 pub fn inspect_template_hints(
     template: &[u8],
@@ -420,7 +401,9 @@ pub fn inspect_template_hints(
         layout_opt.and_then(|layout| layout.surf_pos.and_then(|p| tpl.sec4.get(p + 6).copied()));
     let step_type = if let Some(stat_pos) = layout_opt.and_then(|l| l.stat_pos) {
         if tpl.sec4.len() >= stat_pos + 13 {
-            stat_proc_to_step_type(tpl.sec4[stat_pos + 12])
+            gribx_registry::dispatch::stat_proc_code_to_step_type(i64::from(
+                tpl.sec4[stat_pos + 12],
+            ))
         } else {
             None
         }
@@ -3330,5 +3313,32 @@ mod tests {
             extract_submessage_meta(&atmo_msg, &a_subs[0], Registry::global(), false, true);
         assert_eq!(a_meta.resolved.type_of_level, "atmosphere");
         assert_eq!(a_meta.resolved.level, 0.0);
+    }
+
+    #[test]
+    fn inspect_template_hints_handles_extended_stat_proc_codes() {
+        use crate::encode::{encode_grib2_message, Grib2EncodeSpec, PackingSpec, StatisticalSpec};
+
+        let vals = [1.0_f64];
+        let packing = PackingSpec::Simple {
+            bits_per_value: 16,
+            decimal_scale_factor: 0,
+        };
+        for (code, expected) in [
+            (100u8, Some("severity")),
+            (101u8, Some("mode")),
+            (102u8, Some("index")),
+            (255u8, Some("instant")),
+        ] {
+            let mut spec = Grib2EncodeSpec::default();
+            spec.statistical = Some(StatisticalSpec {
+                type_of_statistical_processing: code,
+                end_step: 6,
+                type_of_time_increment: 2,
+            });
+            let msg = encode_grib2_message(&vals[..], &spec, packing).unwrap();
+            let hints = inspect_template_hints(&msg, 0).unwrap();
+            assert_eq!(hints.step_type, expected, "code={code}");
+        }
     }
 }
