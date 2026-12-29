@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -21,6 +22,12 @@ use crate::eval::{
 
 static EMBEDDED_ZST: &[u8] = include_bytes!("../assets/eccodes-defs.bin.zst");
 static GLOBAL_REGISTRY: OnceLock<Registry> = OnceLock::new();
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_registry_id() -> u64 {
+    NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Error)]
 pub enum RegistryError {
@@ -316,6 +323,7 @@ struct OverlayStore {
 /// Runtime registry handle: lightweight `Arc<BaseRegistry>` + optional tiny `OverlayStore`.
 #[derive(Debug, Clone)]
 pub struct Registry {
+    id: u64,
     base: Arc<BaseRegistry>,
     overlay: Option<Arc<OverlayStore>>,
 }
@@ -349,9 +357,16 @@ impl Registry {
         let enc = EncodedRegistry::from_zstd(compressed)?;
         let base = BaseRegistry::from_encoded(enc, t0.elapsed().as_secs_f64() * 1000.0);
         Ok(Self {
+            id: next_registry_id(),
             base: Arc::new(base),
             overlay: None,
         })
+    }
+
+    /// Process-unique monotonic identifier for cache-coherency keying across distinct registries.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Attach user `ECCODES_DEFINITION_PATH` concept `.def` overlays without cloning the base registry.
@@ -383,6 +398,7 @@ impl Registry {
         }
 
         Ok(Self {
+            id: next_registry_id(),
             base: Arc::clone(&self.base),
             overlay: Some(Arc::new(store)),
         })
