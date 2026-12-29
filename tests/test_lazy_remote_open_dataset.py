@@ -407,7 +407,7 @@ def test_cloud_url_missing_fsspec_raises_actionable_import_error(
         gribx.open_dataset("gs://bucket/forecast.grib2")
 
 
-def test_mocked_s3_url_storage_options_lazy_reads_dask_and_close(
+def test_mocked_s3_url_storage_options_lazy_reads_and_close(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -472,7 +472,35 @@ def test_mocked_s3_url_storage_options_lazy_reads_dask_and_close(
     ds.close()
     assert fs.closed
 
-    # Dask chunks="auto" with top-level storage_options on gribx.open_dataset.
+    # Top-level storage_options forwarding on gribx.open_dataset without requiring dask.
+    with gribx.open_dataset(
+        "s3://my-bucket/forecast.grib2",
+        storage_options=storage_opts,
+    ) as top_ds:
+        np.testing.assert_allclose(
+            top_ds["t"].isel(step=0).to_numpy(),
+            expected["t"].isel(step=0).to_numpy(),
+        )
+
+
+def test_mocked_s3_url_dask_chunks_auto(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("dask")
+    blob, _, ndjson_text, _ = _build_multi_step_grib2()
+    local_path = tmp_path / "s3_dask_ref.grib2"
+    local_path.write_bytes(blob)
+    expected = xr.open_dataset(local_path, engine="gribx").load()
+
+    _install_mock_fsspec(
+        monkeypatch,
+        {
+            "my-bucket/forecast.grib2": blob,
+            "my-bucket/forecast.grib2.index": ndjson_text.encode("utf-8"),
+        },
+    )
+    storage_opts = {"anon": True}
     with gribx.open_dataset(
         "s3://my-bucket/forecast.grib2",
         storage_options=storage_opts,
