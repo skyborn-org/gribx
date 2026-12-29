@@ -46,10 +46,10 @@
 
       <div class="topbar-right">
         <div class="seg-group" role="group" aria-label="Language switcher">
-          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
-          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" aria-pressed="true" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" aria-pressed="false" data-lang="zh">中文</button>
         </div>
-        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" aria-pressed="false" title="Toggle theme">
           <span id="theme-icon" aria-hidden="true">◐</span>
         </button>
         <a class="github-cta hud-label" href="atlas.html">
@@ -265,16 +265,18 @@
           <div class="code-shell" data-reveal>
             <div class="code-tabs-bar">
               <div class="code-tabs" role="tablist" aria-label="Code examples">
-                <button type="button" class="code-tab hud-label is-active" role="tab" aria-selected="true" data-tab="read" data-i18n="tab.read">xarray Read</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="multigrid" data-i18n="tab.multigrid">Multi-Grid</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="write" data-i18n="tab.write">Write GRIB2</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="batch" data-i18n="tab.batch">Planner, Batch &amp; CLI</button>
+                <button type="button" id="code-tab-read" class="code-tab hud-label is-active" role="tab" aria-selected="true" aria-controls="code-tabpanel" tabindex="0" data-tab="read" data-i18n="tab.read">xarray Read</button>
+                <button type="button" id="code-tab-multigrid" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-tabpanel" tabindex="-1" data-tab="multigrid" data-i18n="tab.multigrid">Multi-Grid</button>
+                <button type="button" id="code-tab-write" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-tabpanel" tabindex="-1" data-tab="write" data-i18n="tab.write">Write GRIB2</button>
+                <button type="button" id="code-tab-batch" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-tabpanel" tabindex="-1" data-tab="batch" data-i18n="tab.batch">Planner, Batch &amp; CLI</button>
               </div>
               <button type="button" id="copy-code-btn" class="copy-btn hud-label" data-i18n="btn.copy">COPY</button>
             </div>
 
-            <pre class="code-pre"><code id="code-display"></code></pre>
-            <div id="code-foot" class="code-foot"></div>
+            <div id="code-tabpanel" class="code-tabpanel" role="tabpanel" aria-labelledby="code-tab-read">
+              <pre class="code-pre"><code id="code-display"></code></pre>
+              <div id="code-foot" class="code-foot"></div>
+            </div>
           </div>
         </div>
       </div>
@@ -469,6 +471,7 @@
     </div>
   </div>
 
+  <div id="a11y-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="app.js?v=0.8.1"></script>
 </body>
 </html>

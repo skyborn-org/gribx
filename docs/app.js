@@ -81,6 +81,11 @@
       'btn.copy': 'COPY',
       'btn.copied': 'COPIED',
       'btn.copyFailed': 'COPY FAILED',
+      'status.copied': 'Copied to clipboard',
+      'status.copyFailed': 'Copy failed',
+      'aria.themeToggle': 'Toggle color theme',
+      'aria.langSwitch': 'Language switcher',
+      'aria.codeTabs': 'Code examples',
       'eye.formats': '05 / FORMATS',
       'eye.formatsMeta': 'GRIB1 & GRIB2 · WMO TABLES',
       'fmt.title': 'Templates &amp; <span class="accent">projections.</span>',
@@ -165,6 +170,11 @@
       'btn.copy': '复制',
       'btn.copied': '已复制',
       'btn.copyFailed': '复制失败',
+      'status.copied': '已复制到剪贴板',
+      'status.copyFailed': '复制失败',
+      'aria.themeToggle': '切换深浅色主题',
+      'aria.langSwitch': '语言切换',
+      'aria.codeTabs': '代码示例',
       'eye.formats': '05 / 格式支持',
       'eye.formatsMeta': 'GRIB1 & GRIB2 · WMO 规范',
       'fmt.title': '打包模板与 <span class="accent">投影网格。</span>',
@@ -385,6 +395,10 @@
     if (icon) {
       icon.textContent = state.theme === 'dark' ? '☀' : '◐';
     }
+    var themeBtn = document.getElementById('theme-toggle');
+    if (themeBtn) {
+      themeBtn.setAttribute('aria-pressed', state.theme === 'dark' ? 'true' : 'false');
+    }
   }
 
   function applyLanguage(lang) {
@@ -408,6 +422,21 @@
     if (enBtn && zhBtn) {
       enBtn.classList.toggle('is-active', state.lang === 'en');
       zhBtn.classList.toggle('is-active', state.lang === 'zh');
+      enBtn.setAttribute('aria-pressed', state.lang === 'en' ? 'true' : 'false');
+      zhBtn.setAttribute('aria-pressed', state.lang === 'zh' ? 'true' : 'false');
+    }
+
+    var themeBtn = document.getElementById('theme-toggle');
+    if (themeBtn && dict['aria.themeToggle']) {
+      themeBtn.setAttribute('aria-label', dict['aria.themeToggle']);
+    }
+    var langGroup = enBtn ? enBtn.parentNode : null;
+    if (langGroup && dict['aria.langSwitch']) {
+      langGroup.setAttribute('aria-label', dict['aria.langSwitch']);
+    }
+    var codeTabsEl = document.querySelector('.code-tabs');
+    if (codeTabsEl && dict['aria.codeTabs']) {
+      codeTabsEl.setAttribute('aria-label', dict['aria.codeTabs']);
     }
 
     renderCodeTab(state.tab);
@@ -423,10 +452,20 @@
     state.tab = tabName;
 
     var tabs = document.querySelectorAll('.code-tab');
+    var activeTabId = '';
     for (var i = 0; i < tabs.length; i++) {
       var active = tabs[i].getAttribute('data-tab') === tabName;
       tabs[i].classList.toggle('is-active', active);
       tabs[i].setAttribute('aria-selected', active ? 'true' : 'false');
+      tabs[i].setAttribute('tabindex', active ? '0' : '-1');
+      if (active && tabs[i].id) {
+        activeTabId = tabs[i].id;
+      }
+    }
+
+    var panel = document.getElementById('code-tabpanel');
+    if (panel && activeTabId) {
+      panel.setAttribute('aria-labelledby', activeTabId);
     }
 
     var snippet = CODE_SNIPPETS[tabName];
@@ -479,6 +518,17 @@
     }
   }
 
+  function announceStatus(msg) {
+    var el = document.getElementById('a11y-status');
+    if (!el || !msg) {
+      return;
+    }
+    el.textContent = '';
+    window.setTimeout(function () {
+      el.textContent = msg;
+    }, 20);
+  }
+
   function copyWithFeedback(btn, text) {
     if (!btn || !text) {
       return;
@@ -500,10 +550,12 @@
 
     function onSuccess() {
       flash('btn.copied', copied);
+      announceStatus((I18N[state.lang] && I18N[state.lang]['status.copied']) || copied);
     }
 
     function onFailure() {
       flash('btn.copyFailed', copyFailed);
+      announceStatus((I18N[state.lang] && I18N[state.lang]['status.copyFailed']) || copyFailed);
     }
 
     function tryFallback() {
@@ -1170,13 +1222,33 @@
 
     var codeTabs = document.querySelectorAll('.code-tab');
     for (var i = 0; i < codeTabs.length; i++) {
-      (function (btn) {
+      (function (btn, idx) {
         btn.addEventListener('click', function () {
           renderCodeTab(btn.getAttribute('data-tab'));
           updateSectionMarks();
           updateRuler();
         });
-      })(codeTabs[i]);
+        btn.addEventListener('keydown', function (e) {
+          var nextIdx = -1;
+          if (e.key === 'ArrowRight') {
+            nextIdx = (idx + 1) % codeTabs.length;
+          } else if (e.key === 'ArrowLeft') {
+            nextIdx = (idx - 1 + codeTabs.length) % codeTabs.length;
+          } else if (e.key === 'Home') {
+            nextIdx = 0;
+          } else if (e.key === 'End') {
+            nextIdx = codeTabs.length - 1;
+          }
+          if (nextIdx !== -1) {
+            e.preventDefault();
+            var nextBtn = codeTabs[nextIdx];
+            renderCodeTab(nextBtn.getAttribute('data-tab'));
+            nextBtn.focus();
+            updateSectionMarks();
+            updateRuler();
+          }
+        });
+      })(codeTabs[i], i);
     }
 
     var copyCodeBtn = document.getElementById('copy-code-btn');
