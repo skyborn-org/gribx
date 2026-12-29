@@ -22,7 +22,7 @@ sys.dont_write_bytecode = True
 SAMPLE_RATE = 48_000
 BPM = 128.0
 BEAT = 60.0 / BPM  # 0.46875 s
-BAR = 4.0 * BEAT   # 1.875 s
+BAR = 4.0 * BEAT  # 1.875 s
 DURATION = 14.0 * BAR  # 26.25 s
 NUM_SAMPLES = int(round(DURATION * SAMPLE_RATE))
 
@@ -162,10 +162,14 @@ def _add_chime(left: array, right: array, t0: float, freq: float, gain: float = 
         dt = (i - s0) / SAMPLE_RATE
         env = (1.0 - math.exp(-dt * 900.0)) * math.exp(-dt * 4.2)
         sig = (
-            math.sin(2.0 * math.pi * freq * dt) * 0.65
-            + math.sin(2.0 * math.pi * freq * 2.0 * dt) * 0.25
-            + math.sin(2.0 * math.pi * freq * 3.01 * dt) * 0.10
-        ) * env * gain
+            (
+                math.sin(2.0 * math.pi * freq * dt) * 0.65
+                + math.sin(2.0 * math.pi * freq * 2.0 * dt) * 0.25
+                + math.sin(2.0 * math.pi * freq * 3.01 * dt) * 0.10
+            )
+            * env
+            * gain
+        )
         left[i] += sig * 0.94
         right[i] += sig * 1.06
 
@@ -183,7 +187,9 @@ def _add_stamp(left: array, right: array, rng: random.Random, t0: float, gain: f
         right[i] += sig
 
 
-def _add_riser(left: array, right: array, rng: random.Random, t_end: float, dur_s: float = 0.75, gain: float = 0.19) -> None:
+def _add_riser(
+    left: array, right: array, rng: random.Random, t_end: float, dur_s: float = 0.75, gain: float = 0.19
+) -> None:
     t0 = max(0.0, t_end - dur_s)
     s0 = int(t0 * SAMPLE_RATE)
     s1 = min(NUM_SAMPLES, int(t_end * SAMPLE_RATE))
@@ -201,7 +207,9 @@ def _add_riser(left: array, right: array, rng: random.Random, t_end: float, dur_
         right[i] += lp * env
 
 
-def _add_slash(left: array, right: array, rng: random.Random, t0: float, dur_s: float = 0.42, gain: float = 0.36) -> None:
+def _add_slash(
+    left: array, right: array, rng: random.Random, t0: float, dur_s: float = 0.42, gain: float = 0.36
+) -> None:
     s0 = int(t0 * SAMPLE_RATE)
     s1 = min(NUM_SAMPLES, int((t0 + dur_s) * SAMPLE_RATE))
     lp = 0.0
@@ -259,13 +267,13 @@ def render_soundtrack(out_path: Path) -> None:
     ]
     chords = {
         0: (146.83, 220.00, 261.63, 329.63),  # Dm9
-        2: (138.59, 207.65, 261.63),          # tension
+        2: (138.59, 207.65, 261.63),  # tension
         4: (146.83, 220.00, 293.66, 349.23),  # Dm7
         6: (196.00, 246.94, 293.66, 392.00),  # Gmaj feel
         8: (146.83, 220.00, 261.63, 329.63),  # Dm9
-        10: (130.81, 196.00, 261.63, 329.63), # Cmaj7
-        11: (146.83, 220.00, 293.66, 440.00), # D power climax
-        13: (146.83, 220.00, 261.63, 329.63), # Dm9 resolution
+        10: (130.81, 196.00, 261.63, 329.63),  # Cmaj7
+        11: (146.83, 220.00, 293.66, 440.00),  # D power climax
+        13: (146.83, 220.00, 261.63, 329.63),  # Dm9 resolution
     }
 
     for bar_idx, freqs in chords.items():
@@ -305,22 +313,24 @@ def render_soundtrack(out_path: Path) -> None:
             for half in range(2):
                 bt = t + half * (BEAT * 0.5)
                 note_f = root if half == 0 else (root * 2.0 if (beat_idx % 2 == 1) else root * 1.5)
-                _add_bass_note(left, right, bt, note_f, BEAT * 0.44, cutoff=cutoff, gain=0.23 if bar >= 4 else 0.17)
+                _add_bass_note(
+                    left, right, bt, note_f, BEAT * 0.44, cutoff=cutoff, gain=0.23 if bar >= 4 else 0.17
+                )
 
     # Signature beat-locked SFX events
-    _add_chime(left, right, 0.0, 587.33, gain=0.22)          # Ignition at t=0
-    _add_chime(left, right, 1.0 * BAR, 880.00, gain=0.26)    # GRIBX drop at Bar 1
-    _add_riser(left, right, rng, 2.0 * BAR, dur_s=0.75)      # Into Bar 2 blueprint
-    _add_stamp(left, right, rng, 10 * BEAT, gain=0.45)       # C DEPS stamp
-    _add_stamp(left, right, rng, 11 * BEAT, gain=0.45)       # .IDX LOCK stamp
-    _add_stamp(left, right, rng, 12 * BEAT, gain=0.48)       # 99.85 s stamp
-    _add_slash(left, right, rng, 15 * BEAT, dur_s=0.45)      # Diagonal wavefront cut
-    _add_riser(left, right, rng, 6.0 * BAR, dur_s=0.65)      # Into Bar 6 codecs
-    _add_chime(left, right, 6.0 * BAR, 783.99, gain=0.22)    # Codec chime
-    _add_riser(left, right, rng, 10.0 * BAR, dur_s=0.75)     # Into Bar 10 38.3x race
+    _add_chime(left, right, 0.0, 587.33, gain=0.22)  # Ignition at t=0
+    _add_chime(left, right, 1.0 * BAR, 880.00, gain=0.26)  # GRIBX drop at Bar 1
+    _add_riser(left, right, rng, 2.0 * BAR, dur_s=0.75)  # Into Bar 2 blueprint
+    _add_stamp(left, right, rng, 10 * BEAT, gain=0.45)  # C DEPS stamp
+    _add_stamp(left, right, rng, 11 * BEAT, gain=0.45)  # .IDX LOCK stamp
+    _add_stamp(left, right, rng, 12 * BEAT, gain=0.48)  # 99.85 s stamp
+    _add_slash(left, right, rng, 15 * BEAT, dur_s=0.45)  # Diagonal wavefront cut
+    _add_riser(left, right, rng, 6.0 * BAR, dur_s=0.65)  # Into Bar 6 codecs
+    _add_chime(left, right, 6.0 * BAR, 783.99, gain=0.22)  # Codec chime
+    _add_riser(left, right, rng, 10.0 * BAR, dur_s=0.75)  # Into Bar 10 38.3x race
     _add_chime(left, right, 11.0 * BAR, 1174.66, gain=0.28)  # 38.3x climax hit
     _add_rewind_zip(left, right, rng, 13.0 * BAR, dur_s=0.48)  # Rewind zip
-    _add_chime(left, right, 53 * BEAT, 587.33, gain=0.24)    # Final bookend settle
+    _add_chime(left, right, 53 * BEAT, 587.33, gain=0.24)  # Final bookend settle
 
     # Loop-clean fade-in (15 ms) and fade-out (90 ms), plus soft mastering normalization (-1.0 dBTP peak)
     fade_in = int(0.015 * SAMPLE_RATE)

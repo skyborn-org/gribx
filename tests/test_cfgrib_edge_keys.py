@@ -68,24 +68,24 @@ def _build_grib2_complex_embedded_missing(drt: int = 3, mgmt: int = 2) -> bytes:
     sec5[5:9] = struct.pack(">I", 4)  # numberOfCodedValues = 4
     sec5[9:11] = struct.pack(">H", drt)
     sec5[11:15] = struct.pack(">f", 0.0)  # ref = 0.0
-    sec5[15:17] = struct.pack(">H", 0)    # bin_scale = 0
-    sec5[17:19] = struct.pack(">H", 0)    # dec_scale = 0
-    sec5[19] = 8                          # bpv = 8
-    sec5[20] = 0                          # float original values
-    sec5[21] = 1                          # general group splitting
-    sec5[22] = mgmt                       # missingValueManagementUsed (1 or 2)
+    sec5[15:17] = struct.pack(">H", 0)  # bin_scale = 0
+    sec5[17:19] = struct.pack(">H", 0)  # dec_scale = 0
+    sec5[19] = 8  # bpv = 8
+    sec5[20] = 0  # float original values
+    sec5[21] = 1  # general group splitting
+    sec5[22] = mgmt  # missingValueManagementUsed (1 or 2)
     sec5[23:27] = struct.pack(">f", -9999.0)
     sec5[27:31] = struct.pack(">f", -8888.0)
-    sec5[31:35] = struct.pack(">I", 1)    # ngroups = 1
-    sec5[35] = 8                          # ref_group_width = 8
-    sec5[36] = 0                          # nbits_group_width = 0
-    sec5[37:41] = struct.pack(">I", 4)    # ref_group_length = 4
-    sec5[41] = 1                          # length_increment = 1
-    sec5[42:46] = struct.pack(">I", 4)    # true_last_group_length = 4
-    sec5[46] = 0                          # nbits_scaled_group_length = 0
+    sec5[31:35] = struct.pack(">I", 1)  # ngroups = 1
+    sec5[35] = 8  # ref_group_width = 8
+    sec5[36] = 0  # nbits_group_width = 0
+    sec5[37:41] = struct.pack(">I", 4)  # ref_group_length = 4
+    sec5[41] = 1  # length_increment = 1
+    sec5[42:46] = struct.pack(">I", 4)  # true_last_group_length = 4
+    sec5[46] = 0  # nbits_scaled_group_length = 0
     if drt == 3:
-        sec5[47] = 1                      # orderOfSPD = 1
-        sec5[48] = 1                      # n_octets_extra = 1
+        sec5[47] = 1  # orderOfSPD = 1
+        sec5[48] = 1  # n_octets_extra = 1
 
     sec6 = struct.pack(">IBB", 6, 6, 255)  # no bitmap
 
@@ -253,7 +253,9 @@ def test_lazy_complex_embedded_number_of_missing():
     assert m1["numberOfCodedValues"] == 4
 
     # Native build_field_index & filter_by_keys also compute exact numberOfMissing lazily
-    fi = gi.build_field_index(["numberOfMissing", "primaryMissingValueSubstitute", "secondaryMissingValueSubstitute"])
+    fi = gi.build_field_index(
+        ["numberOfMissing", "primaryMissingValueSubstitute", "secondaryMissingValueSubstitute"]
+    )
     assert fi is not None
     assert fi[0][0][0] == 2
     assert fi[1][0][0] == 1
@@ -315,11 +317,49 @@ def test_metadata_cached_bulk_equals_uncached_meta_one_homogeneous_and_heterogen
         "jDirectionIncrementInDegrees": 5.0,
     }
     msgs_homo = [
-        gribx.encode_grib2(vals, centre="ecmf", shortName="t", typeOfLevel="isobaricInhPa", level=500, stepRange=0, **grid),
-        gribx.encode_grib2(vals + 1.0, centre="ecmf", shortName="t", typeOfLevel="isobaricInhPa", level=850, stepRange=6, **grid),
-        gribx.encode_grib2(vals + 2.0, centre="ecmf", shortName="u", typeOfLevel="isobaricInhPa", level=850, stepRange=6, **grid),
-        gribx.encode_grib2(vals + 3.0, centre="ecmf", shortName="u", typeOfLevel="isobaricInhPa", level=850, stepType="accum", stepRange="6-12", number=3, totalNumber=10, dataType="pf", **grid),
-        gribx.encode_grib2(vals + 4.0, centre="ecmf", shortName="t", typeOfLevel="isobaricInhPa", level=250, stepRange=12, **grid),
+        gribx.encode_grib2(
+            vals, centre="ecmf", shortName="t", typeOfLevel="isobaricInhPa", level=500, stepRange=0, **grid
+        ),
+        gribx.encode_grib2(
+            vals + 1.0,
+            centre="ecmf",
+            shortName="t",
+            typeOfLevel="isobaricInhPa",
+            level=850,
+            stepRange=6,
+            **grid,
+        ),
+        gribx.encode_grib2(
+            vals + 2.0,
+            centre="ecmf",
+            shortName="u",
+            typeOfLevel="isobaricInhPa",
+            level=850,
+            stepRange=6,
+            **grid,
+        ),
+        gribx.encode_grib2(
+            vals + 3.0,
+            centre="ecmf",
+            shortName="u",
+            typeOfLevel="isobaricInhPa",
+            level=850,
+            stepType="accum",
+            stepRange="6-12",
+            number=3,
+            totalNumber=10,
+            dataType="pf",
+            **grid,
+        ),
+        gribx.encode_grib2(
+            vals + 4.0,
+            centre="ecmf",
+            shortName="t",
+            typeOfLevel="isobaricInhPa",
+            level=250,
+            stepRange=12,
+            **grid,
+        ),
     ]
     gi_homo = gribx.GribIndex.from_bytes(b"".join(msgs_homo))
     assert gi_homo.metadata() == [gi_homo.meta_one(i) for i in range(len(gi_homo))]
@@ -330,16 +370,37 @@ def test_metadata_cached_bulk_equals_uncached_meta_one_homogeneous_and_heterogen
     rgg_vals = np.linspace(250.0, 280.0, sum(pl), dtype=np.float64)
     g1_msg = gribx.encode_grib1_message(
         rgg_vals,
-        {"centre": "ecmf", "table2Version": 128, "indicatorOfParameter": 130, "typeOfLevel": "hybrid", "level": 2, "gridType": "reduced_gg", "pl": pl, "pv": pv},
+        {
+            "centre": "ecmf",
+            "table2Version": 128,
+            "indicatorOfParameter": 130,
+            "typeOfLevel": "hybrid",
+            "level": 2,
+            "gridType": "reduced_gg",
+            "pl": pl,
+            "pv": pv,
+        },
     )
     g2_ens = gribx.encode_grib2(
-        vals, centre="ecmf", shortName="t", typeOfLevel="isobaricInhPa", level=500,
-        number=2, totalNumber=20, dataType="pf", **grid,
+        vals,
+        centre="ecmf",
+        shortName="t",
+        typeOfLevel="isobaricInhPa",
+        level=500,
+        number=2,
+        totalNumber=20,
+        dataType="pf",
+        **grid,
     )
     g2_no_ens = gribx.encode_grib2(
-        vals, centre="kwbc", shortName="gh", typeOfLevel="surface", level=0,
-        tablesVersion=34, typeOfProcessedData="an", **grid,
+        vals,
+        centre="kwbc",
+        shortName="gh",
+        typeOfLevel="surface",
+        level=0,
+        tablesVersion=34,
+        typeOfProcessedData="an",
+        **grid,
     )
     gi_hetero = gribx.GribIndex.from_bytes(g2_ens + g2_no_ens + g1_msg + g2_ens, read_pv=True)
     assert gi_hetero.metadata() == [gi_hetero.meta_one(i) for i in range(len(gi_hetero))]
-

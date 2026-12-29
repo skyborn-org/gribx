@@ -27,9 +27,7 @@ def _base_meta(**overrides: Any) -> dict[str, Any]:
 
 @pytest.mark.parametrize("grid_type", ["stretched_rotated_ll", "rotated_gg", "stretched_rotated_gg"])
 @pytest.mark.parametrize(("neg_lon", "expected_deg"), [(-10.0, 350.0), (-175.25, 184.75)])
-def test_negative_lon_south_pole_eccodes_parity(
-    grid_type: str, neg_lon: float, expected_deg: float
-) -> None:
+def test_negative_lon_south_pole_eccodes_parity(grid_type: str, neg_lon: float, expected_deg: float) -> None:
     """Negative lon_south_pole encodes as unsigned [0, 360) deg matching ecCodes."""
     eccodes = pytest.importorskip("eccodes")
     import gribx

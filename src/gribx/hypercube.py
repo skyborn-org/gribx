@@ -52,9 +52,7 @@ def _validate_missing_value_attr(missing_value_attr: str) -> str:
 def _resolve_grib_errors(grib_errors: str | None, errors: str = "warn") -> str:
     policy = errors if grib_errors is None else grib_errors
     if policy not in VALID_GRIB_ERRORS:
-        raise ValueError(
-            f"unsupported grib_errors {policy!r}, expected one of {VALID_GRIB_ERRORS!r}"
-        )
+        raise ValueError(f"unsupported grib_errors {policy!r}, expected one of {VALID_GRIB_ERRORS!r}")
     return policy
 
 
@@ -69,15 +67,11 @@ def _handle_skipped_offsets(
     if not skipped:
         return
     if grib_errors == "raise":
-        raise ValueError(
-            f"corrupted GRIB message(s) at byte offsets {skipped} in {source_label!r}"
-        )
+        raise ValueError(f"corrupted GRIB message(s) at byte offsets {skipped} in {source_label!r}")
     if grib_errors == "warn":
         resolved_log = LOG if log is None else log
         for off in skipped:
-            resolved_log.warning(
-                "skipping corrupted GRIB message at offset %d in %r", off, source_label
-            )
+            resolved_log.warning("skipping corrupted GRIB message at offset %d in %r", off, source_label)
 
 
 def _is_auto_values_dtype(values_dtype: Any) -> bool:
@@ -101,9 +95,7 @@ def resolve_values_dtype(
                 for mid in msg_ids:
                     meta = index.meta_for(mid)
                     bpv = int(meta.get("bitsPerValue") or 0)
-                    prec = int(
-                        meta.get("precision") or meta.get("unpackedSubsetPrecision") or 0
-                    )
+                    prec = int(meta.get("precision") or meta.get("unpackedSubsetPrecision") or 0)
                     packing = meta.get("packingType")
                     if bpv > 24 or (
                         packing
@@ -119,9 +111,7 @@ def resolve_values_dtype(
         return DEFAULT_VALUES_DTYPE
     np_dtype = np.dtype(values_dtype)
     if np_dtype not in (np.dtype("float32"), np.dtype("float64")):
-        raise ValueError(
-            f"unsupported values_dtype {values_dtype!r}, expected float32, float64, or 'auto'"
-        )
+        raise ValueError(f"unsupported values_dtype {values_dtype!r}, expected float32, float64, or 'auto'")
     return np_dtype
 
 
@@ -158,9 +148,7 @@ def _partition_variable_groups(
         short = first.get("shortName")
         cf_var = first.get("cfVarName")
         needs_split = (
-            param_id == 0
-            or short in ("unknown", "undef", None)
-            or cf_var in ("unknown", "undef", None)
+            param_id == 0 or short in ("unknown", "undef", None) or cf_var in ("unknown", "undef", None)
         )
         if not needs_split:
             out.append((param_id, var_index, None))
@@ -203,24 +191,25 @@ def _col_getter(col: int) -> Any:
         _COL_GETTERS[col] = getter
     return getter
 
+
 # Taken from ecCodes stepUnits.table (seconds per step unit)
 GRIB_STEP_UNITS_TO_SECONDS: list[int | None] = [
-    60,     # 0: m
-    3600,   # 1: h
+    60,  # 0: m
+    3600,  # 1: h
     86400,  # 2: D
-    None,   # 3: M
-    None,   # 4: Y
-    None,   # 5: 10Y
-    None,   # 6: 30Y
-    None,   # 7: C
-    None,   # 8:
-    None,   # 9:
+    None,  # 3: M
+    None,  # 4: Y
+    None,  # 5: 10Y
+    None,  # 6: 30Y
+    None,  # 7: C
+    None,  # 8:
+    None,  # 9:
     10800,  # 10: 3h
     21600,  # 11: 6h
     43200,  # 12: 12h
-    1,      # 13: s
-    900,    # 14: 15m
-    1800,   # 15: 30m
+    1,  # 13: s
+    900,  # 14: 15m
+    1800,  # 15: 30m
 ]
 
 _STEP_SUFFIX_TO_SECONDS: dict[str, int] = {
@@ -1047,12 +1036,20 @@ def from_grib_step(
     raw_step = message[step_key]
     step_unit = int(message.get(step_unit_key, 1))
     if isinstance(raw_step, (int, np.integer)) and not isinstance(raw_step, bool):
-        to_seconds = GRIB_STEP_UNITS_TO_SECONDS[step_unit] if 0 <= step_unit < len(GRIB_STEP_UNITS_TO_SECONDS) else None
+        to_seconds = (
+            GRIB_STEP_UNITS_TO_SECONDS[step_unit]
+            if 0 <= step_unit < len(GRIB_STEP_UNITS_TO_SECONDS)
+            else None
+        )
         if to_seconds is None:
             raise ValueError(f"unsupported stepUnit {step_unit!r}")
         return float(int(raw_step) * to_seconds / 3600.0)
     if isinstance(raw_step, float):
-        to_seconds = GRIB_STEP_UNITS_TO_SECONDS[step_unit] if 0 <= step_unit < len(GRIB_STEP_UNITS_TO_SECONDS) else None
+        to_seconds = (
+            GRIB_STEP_UNITS_TO_SECONDS[step_unit]
+            if 0 <= step_unit < len(GRIB_STEP_UNITS_TO_SECONDS)
+            else None
+        )
         if to_seconds is None:
             raise ValueError(f"unsupported stepUnit {step_unit!r}")
         return float(raw_step * to_seconds / 3600.0)
@@ -1065,7 +1062,11 @@ def from_grib_step(
         if text[-1] in _STEP_SUFFIX_TO_SECONDS:
             unit_sec = _STEP_SUFFIX_TO_SECONDS[text[-1]]
             return float(float(text[:-1]) * unit_sec / 3600.0)
-        to_seconds = GRIB_STEP_UNITS_TO_SECONDS[step_unit] if 0 <= step_unit < len(GRIB_STEP_UNITS_TO_SECONDS) else None
+        to_seconds = (
+            GRIB_STEP_UNITS_TO_SECONDS[step_unit]
+            if 0 <= step_unit < len(GRIB_STEP_UNITS_TO_SECONDS)
+            else None
+        )
         if to_seconds is None:
             raise ValueError(f"unsupported stepUnit {step_unit!r}")
         return float(int(text) * to_seconds / 3600.0)
@@ -1447,9 +1448,7 @@ class GribFieldIndex:
                 return False
             has_str = any(isinstance(x, str) for x in target_vals)
             if has_str and (
-                base in _MARS_DATE_KEYS
-                or base in _MARS_NUMERIC_KEYS
-                or cast in ("int", "float")
+                base in _MARS_DATE_KEYS or base in _MARS_NUMERIC_KEYS or cast in ("int", "float")
             ):
                 return False
             if self.field_ids_index:
@@ -1463,8 +1462,7 @@ class GribFieldIndex:
                     if has_str and sample_is_num:
                         return False
                     if sample_is_str and any(
-                        isinstance(x, (int, float)) and not isinstance(x, bool)
-                        for x in target_vals
+                        isinstance(x, (int, float)) and not isinstance(x, bool) for x in target_vals
                     ):
                         return False
             return True
@@ -1518,9 +1516,7 @@ class GribFieldIndex:
                     if ok:
                         filtered.append(item)
         else:
-            raw_query = [
-                (_resolve_cols(k), _compile_mars_matcher(k, v)) for k, v in merged_query.items()
-            ]
+            raw_query = [(_resolve_cols(k), _compile_mars_matcher(k, v)) for k, v in merged_query.items()]
             filtered = []
             for header_vals, field_ids in self.field_ids_index:
                 for cols, pred in raw_query:
@@ -1773,9 +1769,7 @@ class GribxOnDiskArray:
         self.dtype = np.dtype(dtype)
         self.fallback = fallback
         self._source_spec: tuple[Any, ...] = (
-            source_spec
-            if source_spec is not None
-            else ("memory", False, False, (), True)
+            source_spec if source_spec is not None else ("memory", False, False, (), True)
         )
         self._raw_payload: bytes | list[bytes] | None = None
 
@@ -1871,9 +1865,7 @@ class GribxOnDiskArray:
             )
         referenced = [m for mids in self.field_id_index.values() for m in mids]
         raw_payload, remap = _pack_memory_messages(self.index, referenced)
-        remapped_index = {
-            k: [remap[m] for m in mids] for k, mids in self.field_id_index.items()
-        }
+        remapped_index = {k: [remap[m] for m in mids] for k, mids in self.field_id_index.items()}
         return (
             self._source_spec,
             self.shape,
@@ -2119,9 +2111,7 @@ class GribxOnDiskArray:
 
         expected_fields = math.prod(out_header_shape)
         fidx = self.field_id_index
-        is_basic_header = all(
-            isinstance(it, (int, np.integer, slice)) for it in header_item_tuple
-        )
+        is_basic_header = all(isinstance(it, (int, np.integer, slice)) for it in header_item_tuple)
 
         matched_targets: list[tuple[tuple[int, ...], int]] = []
         already_sorted = False
@@ -2755,15 +2745,11 @@ def build_variable_components(
     if not read_keys_tuple:
         extra_keys = _EXTRA_KEYS_BY_GRID_TYPE.get(grid_type)
         if extra_keys is None:
-            extra_keys = sorted(
-                set(EXTRA_DATA_ATTRIBUTES_KEYS) | set(GRID_TYPE_MAP.get(grid_type, ()))
-            )
+            extra_keys = sorted(set(EXTRA_DATA_ATTRIBUTES_KEYS) | set(GRID_TYPE_MAP.get(grid_type, ())))
             _EXTRA_KEYS_BY_GRID_TYPE[grid_type] = extra_keys
     else:
         extra_keys = sorted(
-            set(read_keys_tuple)
-            | set(EXTRA_DATA_ATTRIBUTES_KEYS)
-            | set(GRID_TYPE_MAP.get(grid_type, ()))
+            set(read_keys_tuple) | set(EXTRA_DATA_ATTRIBUTES_KEYS) | set(GRID_TYPE_MAP.get(grid_type, ()))
         )
     first = index.first()
     extra_attrs = read_data_var_attrs(
@@ -2791,9 +2777,7 @@ def build_variable_components(
             if defined_vals:
                 split_fbks.append(
                     {
-                        coord_key: (
-                            defined_vals[0] if len(defined_vals) == 1 else defined_vals
-                        ),
+                        coord_key: (defined_vals[0] if len(defined_vals) == 1 else defined_vals),
                         **fbk,
                     }
                 )
@@ -2804,11 +2788,7 @@ def build_variable_components(
             )
         orig_name = coord_key.partition(":")[0]
         coord_name = orig_name
-        if (
-            "vertical" in encode_cf
-            and coord_name == "level"
-            and "GRIB_typeOfLevel" in data_var_attrs
-        ):
+        if "vertical" in encode_cf and coord_name == "level" and "GRIB_typeOfLevel" in data_var_attrs:
             coord_name = data_var_attrs["GRIB_typeOfLevel"]
         if coord_name in coords_as_attrs and len(values) == 1:
             data_var_attrs[f"GRIB_{coord_name}"] = values
@@ -2875,7 +2855,8 @@ def build_variable_components(
 
     key_to_col = index._key_to_col
     dim_col_indices = [
-        col if (col := key_to_col.get(k := coord_name_key_map.get(dim, dim))) is not None
+        col
+        if (col := key_to_col.get(k := coord_name_key_map.get(dim, dim))) is not None
         else index.index_keys.index(k)
         for dim in all_dims
     ]
@@ -2892,16 +2873,12 @@ def build_variable_components(
         elif n_hdr == 2:
             c0, c1 = dim_col_indices
             m0, m1 = dim_value_maps
-            offsets = {
-                (m0[hv[c0]], m1[hv[c1]]): message_ids
-                for hv, message_ids in index.iter_index()
-            }
+            offsets = {(m0[hv[c0]], m1[hv[c1]]): message_ids for hv, message_ids in index.iter_index()}
         elif n_hdr == 3:
             c0, c1, c2 = dim_col_indices
             m0, m1, m2 = dim_value_maps
             offsets = {
-                (m0[hv[c0]], m1[hv[c1]], m2[hv[c2]]): message_ids
-                for hv, message_ids in index.iter_index()
+                (m0[hv[c0]], m1[hv[c1]], m2[hv[c2]]): message_ids for hv, message_ids in index.iter_index()
             }
         else:
             col_map_pairs = tuple(zip(dim_col_indices, dim_value_maps))
@@ -2915,7 +2892,9 @@ def build_variable_components(
             [
                 (
                     coord_name,
-                    col if (col := key_to_col.get(ck := coord_name_key_map.get(coord_name, coord_name))) is not None
+                    col
+                    if (col := key_to_col.get(ck := coord_name_key_map.get(coord_name, coord_name)))
+                    is not None
                     else index.index_keys.index(ck),
                 )
                 for coord_name, target_dim in extra_coords_map.items()
@@ -3081,9 +3060,7 @@ def build_dataset_components(
                 defined_vals = [v for v in values if v != "undef"]
                 grouped_vals: list[Any] = ["undef"]
                 if defined_vals:
-                    grouped_vals.append(
-                        defined_vals[0] if len(defined_vals) == 1 else defined_vals
-                    )
+                    grouped_vals.append(defined_vals[0] if len(defined_vals) == 1 else defined_vals)
             else:
                 grouped_vals = list(values)
             fbks = []
@@ -3122,9 +3099,7 @@ def build_dataset_components(
             elif errors == "raise":
                 raise
             else:
-                resolved_log.exception(
-                    "skipping variable: paramId==%r shortName=%r", param_id, short_name
-                )
+                resolved_log.exception("skipping variable: paramId==%r shortName=%r", param_id, short_name)
 
     encoding = {
         "source": index.source(),
@@ -3214,12 +3189,7 @@ def compute_index_keys(
     if not extra_coords and not filter_by_keys and tuple(time_dims) == ("time", "step"):
         return list(_DEFAULT_INDEX_KEYS)
     fbk_keys = {_canonicalize_index_key(k) for k in (filter_by_keys or {})}
-    return sorted(
-        set(INDEX_KEYS)
-        | fbk_keys
-        | set(time_dims)
-        | set(extra_coords or {})
-    )
+    return sorted(set(INDEX_KEYS) | fbk_keys | set(time_dims) | set(extra_coords or {}))
 
 
 _INDEX_CACHE_MAXSIZE = 8
@@ -3585,11 +3555,7 @@ def open_file(
         filter_by_keys=fbk if is_partial_filtered else None,
     )
     ignored = set(ignore_keys)
-    index_keys = [
-        k
-        for k in compute_index_keys(time_dims_tuple, extra_coords, fbk)
-        if k not in ignored
-    ]
+    index_keys = [k for k in compute_index_keys(time_dims_tuple, extra_coords, fbk) if k not in ignored]
     filtered = GribFieldIndex.from_grib_index(
         grib_index,
         source_label,
@@ -3716,9 +3682,8 @@ def _nearest_grid_point_indices(
         qlon_rad = np.deg2rad(q_lons)[:, None]
         glat_rad = np.deg2rad(grid_lats)[None, :]
         blon_rad = np.deg2rad(grid_lons[i_best])[:, None]
-        cos_dist = (
-            np.sin(glat_rad) * np.sin(qlat_rad)
-            + np.cos(glat_rad) * np.cos(qlat_rad) * np.cos(blon_rad - qlon_rad)
+        cos_dist = np.sin(glat_rad) * np.sin(qlat_rad) + np.cos(glat_rad) * np.cos(qlat_rad) * np.cos(
+            blon_rad - qlon_rad
         )
         j_best = np.argmax(cos_dist, axis=1)
         if j_consec:
@@ -3807,11 +3772,7 @@ def _resolve_grib_index_source(
     )
 
     ignored = set(ignore_keys)
-    index_keys = [
-        k
-        for k in compute_index_keys(time_dims_tuple, extra_coords, fbk)
-        if k not in ignored
-    ]
+    index_keys = [k for k in compute_index_keys(time_dims_tuple, extra_coords, fbk) if k not in ignored]
     wrapped_index = index_wrapper(grib_index) if index_wrapper is not None else grib_index
     filtered = GribFieldIndex.from_grib_index(
         wrapped_index,
@@ -3863,9 +3824,7 @@ def extract_points(
     lats_arr = np.atleast_1d(np.asarray(lats, dtype=np.float64))
     lons_arr = np.atleast_1d(np.asarray(lons, dtype=np.float64))
     if lats_arr.shape != lons_arr.shape:
-        raise ValueError(
-            f"lats shape {lats_arr.shape} must match lons shape {lons_arr.shape}"
-        )
+        raise ValueError(f"lats shape {lats_arr.shape} must match lons shape {lons_arr.shape}")
     q_lats = lats_arr.ravel()
     q_lons = lons_arr.ravel()
     n_pts = int(q_lats.size)

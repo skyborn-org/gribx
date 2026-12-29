@@ -184,7 +184,9 @@ def test_commit_to_icechunk_async_store_codecs_and_missing_writer(tmp_path: Path
         warnings.simplefilter("always")
         receipt = gribx.commit_to_icechunk(f, repo, branch="main", author="ci-test")
 
-    unawaited = [w for w in caught if issubclass(w.category, RuntimeWarning) and "was never awaited" in str(w.message)]
+    unawaited = [
+        w for w in caught if issubclass(w.category, RuntimeWarning) and "was never awaited" in str(w.message)
+    ]
     assert not unawaited
     assert receipt["snapshot_id"] == "async_snap_1"
     assert receipt["virtual_chunks_committed"] == 1
@@ -208,7 +210,9 @@ def test_commit_to_icechunk_async_store_codecs_and_missing_writer(tmp_path: Path
         with pytest.raises(FileExistsError, match="already exists"):
             gribx.commit_to_icechunk(f, repo, branch="main", mode="error")
     assert not [
-        w for w in caught_dup if issubclass(w.category, RuntimeWarning) and "was never awaited" in str(w.message)
+        w
+        for w in caught_dup
+        if issubclass(w.category, RuntimeWarning) and "was never awaited" in str(w.message)
     ]
     assert len(repo.snapshots) == 1
 
@@ -297,7 +301,10 @@ def test_commit_to_icechunk_file_uri_prefix_parsing(
     assert receipt["snapshot_id"] == "fake_snap"
     assert ("file:///", ("local_store", "/")) in recorded_containers
     assert ("file:///tmp/my%20data/", ("local_store", "/tmp/my data/")) in recorded_containers
-    assert ("https://example.invalid/grib/", ("http_store", "https://example.invalid/grib/")) in recorded_containers
+    assert (
+        "https://example.invalid/grib/",
+        ("http_store", "https://example.invalid/grib/"),
+    ) in recorded_containers
 
 
 # ---------------------------------------------------------------------------
@@ -461,8 +468,18 @@ def test_open_remote_sliced_mixed_grids_rejected_and_filtered() -> None:
     ds_u = gribx.open_remote(
         "https://example.invalid/mixed.grib2",
         entries=[
-            {"msg_index": 0, "short_name": "t", "offset": entries[0]["offset"], "length": entries[0]["length"]},
-            {"msg_index": 1, "short_name": "u", "offset": entries[1]["offset"], "length": entries[1]["length"]},
+            {
+                "msg_index": 0,
+                "short_name": "t",
+                "offset": entries[0]["offset"],
+                "length": entries[0]["length"],
+            },
+            {
+                "msg_index": 1,
+                "short_name": "u",
+                "offset": entries[1]["offset"],
+                "length": entries[1]["length"],
+            },
         ],
         filter_by_keys={"shortName": "u"},
         lat_slice=(0.0, 20.0),
@@ -733,9 +750,7 @@ def test_catalog_backed_fieldlist_sel_mars_and_cast_parity(tmp_path: Path) -> No
             got_dir = fl_direct.sel(**q)
             assert len(got_cat) == len(got_dir), f"count mismatch for {q!r}: {len(got_cat)} vs {len(got_dir)}"
             assert len(got_cat) > 0, f"expected non-empty match for {q!r}"
-            assert [
-                (f["shortName"], f["dataDate"], f["level"], f["step"]) for f in got_cat
-            ] == [
+            assert [(f["shortName"], f["dataDate"], f["level"], f["step"]) for f in got_cat] == [
                 (f["shortName"], f["dataDate"], f["level"], f["step"]) for f in got_dir
             ]
         assert len(fl_cat.sel(**{"param:str": "130"})) == len(fl_cat.sel(param=130))

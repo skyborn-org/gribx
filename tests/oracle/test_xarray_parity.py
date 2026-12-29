@@ -75,7 +75,9 @@ def _assert_datasets_parity(
             if isinstance(aval, np.ndarray):
                 np.testing.assert_allclose(vg.attrs[ak], aval, rtol=1e-6, atol=1e-9)
             elif isinstance(aval, float):
-                assert vg.attrs[ak] == pytest.approx(aval, rel=1e-9, abs=1e-12), f"attr {ak} mismatch on {vname}"
+                assert vg.attrs[ak] == pytest.approx(aval, rel=1e-9, abs=1e-12), (
+                    f"attr {ak} mismatch on {vname}"
+                )
             else:
                 assert vg.attrs[ak] == aval, f"attr {ak} mismatch on {vname}"
         if check_pv:

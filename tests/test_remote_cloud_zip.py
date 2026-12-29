@@ -210,10 +210,7 @@ def test_aws_sigv4_known_s3_and_vanilla_test_vectors() -> None:
     )
     assert hdrs["Host"] == "examplebucket.s3.amazonaws.com"
     assert hdrs["X-Amz-Date"] == "20130524T000000Z"
-    assert (
-        hdrs["X-Amz-Content-Sha256"]
-        == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    )
+    assert hdrs["X-Amz-Content-Sha256"] == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     assert hdrs["Authorization"] == (
         "AWS4-HMAC-SHA256 "
         "Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, "
@@ -289,9 +286,7 @@ def test_http_range_source_with_sigv4_and_open_remote() -> None:
         ]
     ).encode("utf-8")
 
-    server, reqs, lock, base_url = _start_range_server(
-        {"/run.grib2": blob, "/run.grib2.index": idx_text}
-    )
+    server, reqs, lock, base_url = _start_range_server({"/run.grib2": blob, "/run.grib2.index": idx_text})
     try:
         sig_cfg = {
             "access_key_id": "AKIA_LOCAL",
@@ -497,9 +492,7 @@ def test_remote_zip_range_probing_and_selective_extraction() -> None:
         assert idx_store.meta_one(0)["shortName"] == "t"
         assert abs(float(idx_store.decode_one(0)[0]) - 275.0) < 1e-2
 
-        got_deflate = gribx.read_remote_zip_entry(
-            f"{base_url}/bundle.zip", "fields/wind_deflate.grib2"
-        )
+        got_deflate = gribx.read_remote_zip_entry(f"{base_url}/bundle.zip", "fields/wind_deflate.grib2")
         assert got_deflate == g_deflate
         idx_def = gribx.GribIndex.from_bytes(got_deflate)
         assert idx_def.meta_one(0)["shortName"] == "u"
@@ -539,20 +532,11 @@ def test_remote_zip_range_probing_and_selective_extraction() -> None:
 
 def test_aws_sigv4_query_plus_uri_encoding_and_header_dedup() -> None:
     # Query canonicalization preserves literal '+' as '%2B' rather than decoding to space.
-    assert (
-        gribx_remote._canonical_query("versionId=a+b&k=1%202&flag")
-        == "flag=&k=1%202&versionId=a%2Bb"
-    )
+    assert gribx_remote._canonical_query("versionId=a+b&k=1%202&flag") == "flag=&k=1%202&versionId=a%2Bb"
     # S3 URI canonicalization preserves '%2F' inside object-key segments.
-    assert (
-        gribx_remote._canonical_uri("/bucket/a%2Fb+c d", service="s3")
-        == "/bucket/a%2Fb%2Bc%20d"
-    )
+    assert gribx_remote._canonical_uri("/bucket/a%2Fb+c d", service="s3") == "/bucket/a%2Fb%2Bc%20d"
     # Non-S3 URI canonicalization collapses leading '//', normalizes segments, and double-encodes.
-    assert (
-        gribx_remote._canonical_uri("//foo/bar/../baz qux", service="sts")
-        == "/foo/baz%2520qux"
-    )
+    assert gribx_remote._canonical_uri("//foo/bar/../baz qux", service="sts") == "/foo/baz%2520qux"
     assert (
         gribx_remote._canonical_uri("/documents and settings/", service="service")
         == "/documents%2520and%2520settings/"
@@ -670,9 +654,7 @@ def test_range_sources_zero_length_and_negative_spans() -> None:
             self._data = data
             self.batch_calls: list[tuple[list[int], list[int]]] = []
 
-        def cat_ranges(
-            self, paths: list[str], starts: list[int], ends: list[int]
-        ) -> list[bytes]:
+        def cat_ranges(self, paths: list[str], starts: list[int], ends: list[int]) -> list[bytes]:
             for s, e in zip(starts, ends):
                 assert e > s, "zero-length span must not reach fsspec.cat_ranges"
             self.batch_calls.append((starts, ends))
@@ -770,9 +752,7 @@ for mod in ("numpy", "xarray", "boto3", "obstore", "fsspec", "pyarrow", "polars"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = (
-        f"{_REPO_ROOT / 'src'}{os.pathsep}{existing_pp}"
-        if existing_pp
-        else str(_REPO_ROOT / "src")
+        f"{_REPO_ROOT / 'src'}{os.pathsep}{existing_pp}" if existing_pp else str(_REPO_ROOT / "src")
     )
     proc = subprocess.run(
         [sys.executable, "-B", "-c", code],

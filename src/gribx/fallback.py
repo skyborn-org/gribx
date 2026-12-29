@@ -21,9 +21,7 @@ def _load_grib_handle(eccodes, raw_msg: bytes, sub_index: int):
         for cur in range(sub_index + 1):
             gid = eccodes.codes_grib_new_from_file(tmp)
             if gid is None:
-                raise IndexError(
-                    f"sub_index {sub_index} out of range for GRIB message (stopped at {cur})"
-                )
+                raise IndexError(f"sub_index {sub_index} out of range for GRIB message (stopped at {cur})")
             if cur == sub_index:
                 return gid
             eccodes.codes_release(gid)
@@ -75,8 +73,7 @@ def decode_with_eccodes_fallback(
     try:
         vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float64)
         bitmap_present = bool(
-            eccodes.codes_is_defined(gid, "bitmapPresent")
-            and eccodes.codes_get(gid, "bitmapPresent")
+            eccodes.codes_is_defined(gid, "bitmapPresent") and eccodes.codes_get(gid, "bitmapPresent")
         )
         num_missing = (
             int(eccodes.codes_get(gid, "numberOfMissing"))
@@ -108,8 +105,7 @@ def decode_with_eccodes_fallback(
                 if shape is not None and len(shape) == 2:
                     ny_nx = shape
                 elif not (
-                    eccodes.codes_is_defined(gid, "PLPresent")
-                    and eccodes.codes_get(gid, "PLPresent") == 1
+                    eccodes.codes_is_defined(gid, "PLPresent") and eccodes.codes_get(gid, "PLPresent") == 1
                 ):
                     if eccodes.codes_is_defined(gid, "Nj") and eccodes.codes_is_defined(gid, "Ni"):
                         ny = int(eccodes.codes_get(gid, "Nj"))

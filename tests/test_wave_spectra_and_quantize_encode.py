@@ -376,7 +376,9 @@ def test_quantize_bits_none_is_exact_lossless_bypass(tmp_path: Path, packing: st
     precision = 2 if packing == "grid_ieee" else 1
     vals_in = arr.astype(np.float64) if packing == "grid_ieee" else arr
 
-    with GribWriter(p_base, packing=packing, bits_per_value=bpv, precision=precision, grib_keys=base_keys) as w:
+    with GribWriter(
+        p_base, packing=packing, bits_per_value=bpv, precision=precision, grib_keys=base_keys
+    ) as w:
         w.write(vals_in)
     with GribWriter(
         p_none,
@@ -474,10 +476,7 @@ def test_parallel_batch_encode_pool_parity_and_validation(tmp_path: Path) -> Non
     """Parallel encode pool matches num_threads=1 byte-for-byte and validates pool parameters."""
     n_msgs = 8
     arrs = np.stack(
-        [
-            np.linspace(250.0 + k, 305.0 + k, 64, dtype=np.float32).reshape(8, 8)
-            for k in range(n_msgs)
-        ],
+        [np.linspace(250.0 + k, 305.0 + k, 64, dtype=np.float32).reshape(8, 8) for k in range(n_msgs)],
         axis=0,
     )
     da = xr.DataArray(

@@ -225,9 +225,7 @@ def test_pure_rust_j2k_large_181x360_bitmap_multi_precinct(bpv: int) -> None:
         bits_per_value=bpv,
     )
     decoded = (
-        gribx.GribIndex.from_bytes(raw)
-        .decode_one(0, dtype="float64", missing_value=9999.0)
-        .reshape(nj, ni)
+        gribx.GribIndex.from_bytes(raw).decode_one(0, dtype="float64", missing_value=9999.0).reshape(nj, ni)
     )
     nan_mask = np.isnan(vals)
     assert np.all(decoded[nan_mask] == 9999.0)

@@ -130,9 +130,7 @@ def _get_rs_attr(name: str) -> Any | None:
 def _require_rs_attr(name: str) -> Any:
     fn = _get_rs_attr(name)
     if fn is None:
-        raise RuntimeError(
-            f"gribx._gribx_rs.{name} is unavailable; rebuild the Rust extension module"
-        )
+        raise RuntimeError(f"gribx._gribx_rs.{name} is unavailable; rebuild the Rust extension module")
     return fn
 
 
@@ -487,9 +485,7 @@ def _coerce_budget_mapping(budget: Any) -> Mapping[str, Any] | None:
             found = True
             extracted[attr] = getattr(budget, attr)
     if not found:
-        raise TypeError(
-            f"budget must be a Mapping, plan object, or None, got {type(budget).__name__}"
-        )
+        raise TypeError(f"budget must be a Mapping, plan object, or None, got {type(budget).__name__}")
     return extracted
 
 
@@ -920,11 +916,7 @@ def _is_ultra_low_ram_clamped(
             return bool(src["ultra_low_ram_clamped"])
         if src.get("total_bytes") is not None or src.get("available_bytes") is not None:
             tot = int(src["total_bytes"]) if src.get("total_bytes") is not None else eff_ceiling + 1
-            avail = (
-                int(src["available_bytes"])
-                if src.get("available_bytes") is not None
-                else eff_ceiling + 1
-            )
+            avail = int(src["available_bytes"]) if src.get("available_bytes") is not None else eff_ceiling + 1
             return tot <= eff_ceiling or avail <= (eff_ceiling // 2)
     return False
 
@@ -989,7 +981,11 @@ def _resolve_per_worker_chunk_budget(
         )
         if bool(plan.get("ultra_low_ram_clamped", False)):
             ultra_clamped = True
-        cap = int(plan.get("wavefront_bytes") or plan.get("per_worker_budget_bytes") or _DEFAULT_WAVEFRONT_FALLBACK_BYTES)
+        cap = int(
+            plan.get("wavefront_bytes")
+            or plan.get("per_worker_budget_bytes")
+            or _DEFAULT_WAVEFRONT_FALLBACK_BYTES
+        )
         if plan.get("per_worker_budget_bytes") is not None:
             cap = min(cap, max(1, int(plan["per_worker_budget_bytes"])))
         if wavefront_cap is not None:
@@ -1050,10 +1046,7 @@ def plan_dataset_chunks(
     )
 
     if ultra_clamped:
-        return {
-            dim: (1 if i < n_lead else int(size))
-            for i, (dim, size) in enumerate(zip(dims, shape))
-        }
+        return {dim: (1 if i < n_lead else int(size)) for i, (dim, size) in enumerate(zip(dims, shape))}
 
     max_msgs_per_chunk = max(1, eff_budget_bytes // msg_bytes)
 

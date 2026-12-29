@@ -148,9 +148,7 @@ def test_eccodes_fallback_nj_ni_mock_when_ny_nx_undefined(monkeypatch: pytest.Mo
     )
     monkeypatch.setitem(sys.modules, "eccodes", fake_ec)
 
-    out = decode_with_eccodes_fallback(
-        b"GRIB", dtype="float64", apply_alternative_row_scan=True, shape=None
-    )
+    out = decode_with_eccodes_fallback(b"GRIB", dtype="float64", apply_alternative_row_scan=True, shape=None)
     np.testing.assert_allclose(out, [10.0, 20.0, 30.0, 60.0, 50.0, 40.0])
 
 
@@ -212,7 +210,9 @@ def test_cli_simple_fbk_and_rule_file_detection(tmp_path: Path) -> None:
 def test_cli_to_netcdf_boolean_or_and_repack_set_keys_literal_path(tmp_path: Path) -> None:
     vals = np.full((2, 3), 280.0, dtype=np.float32)
     m_t = gribx.encode_grib2_message(vals, _reg_ll_meta(short_name="t", param_id=130), packing="grid_simple")
-    m_u = gribx.encode_grib2_message(vals + 5.0, _reg_ll_meta(short_name="u", param_id=131), packing="grid_simple")
+    m_u = gribx.encode_grib2_message(
+        vals + 5.0, _reg_ll_meta(short_name="u", param_id=131), packing="grid_simple"
+    )
     src = tmp_path / "tu.grib2"
     src.write_bytes(m_t + m_u)
 
@@ -236,9 +236,7 @@ def test_cli_to_netcdf_boolean_or_and_repack_set_keys_literal_path(tmp_path: Pat
     assert all(r["centre"] == "ecmf" for r in insp_cli)
 
     # 2. to-netcdf -w with boolean 'or' must match both t and u (never empty NetCDF).
-    has_nc = any(
-        importlib.util.find_spec(m) is not None for m in ("netCDF4", "h5netcdf", "scipy")
-    )
+    has_nc = any(importlib.util.find_spec(m) is not None for m in ("netCDF4", "h5netcdf", "scipy"))
     if importlib.util.find_spec("xarray") is not None and has_nc:
         import xarray as xr
 
@@ -302,7 +300,9 @@ def test_non_mars_slash_keys_literal_filter_and_grib_filter(tmp_path: Path) -> N
     assert len(gribx.GribIndex.open(str(out_ms))) == 1
     assert gribx.GribIndex.open(str(out_ms)).metadata()[0]["shortName"] == "u"
     assert len(gribx.GribIndex.open(str(out_not_ms))) == 1
-    assert gribx.GribIndex.open(str(out_not_ms), definitions_path=[str(defs_dir)]).metadata()[0]["units"] == "m"
+    assert (
+        gribx.GribIndex.open(str(out_not_ms), definitions_path=[str(defs_dir)]).metadata()[0]["units"] == "m"
+    )
 
 
 def test_grib1_mutations_step_split_level_and_param_oracle(tmp_path: Path) -> None:
@@ -419,9 +419,9 @@ def test_filter_centre_switch_param_sync_and_subhourly_step(tmp_path: Path) -> N
         f'else {{ write "{out_other}"; }}\n'
         f'set shortName = "u";\n'
         f'if (paramId == 131 && stepRange == "30m" && bottomLevel == 1000) {{\n'
-        f'  set paramId = 132;\n'
+        f"  set paramId = 132;\n"
         f'  if (shortName == "v") {{ write "{out_sync}"; }}\n'
-        f'}}'
+        f"}}"
     )
     rep = gribx.filter_grib(src, rules=rules)
     assert rep["written_messages"] == 2
@@ -481,11 +481,7 @@ def test_multifile_filter_and_repack_preserve_unstructured_and_vgrid_uuids(tmp_p
     file_b.write_bytes(gv_unstructured + ctrl_msg)
 
     tpl_out = tmp_path / "out_[uuidOfHGrid]_[uuidOfVGrid].grib2"
-    rules = (
-        f'if (uuidOfHGrid == "{h_uuid}" && uuidOfVGrid == "{v_uuid}") {{\n'
-        f'  write "{tpl_out}";\n'
-        f"}}"
-    )
+    rules = f'if (uuidOfHGrid == "{h_uuid}" && uuidOfVGrid == "{v_uuid}") {{\n  write "{tpl_out}";\n}}'
     rep_rules = gribx.filter_grib([file_a, file_b], rules=rules, workers=2)
     assert rep_rules["total_messages"] == 6
     assert rep_rules["matched_messages"] == 1
@@ -736,16 +732,11 @@ def test_filter_set_typeoflevel_surfaces_layers_general_vertical_and_eccodes_par
     buf[s4_off + 22] = 150
     rep_nv0 = gribx.validate_grib_bytes(bytes(buf))
     assert rep_nv0["valid"] is False
-    assert any(
-        i["code"] == "INVALID_SECTION_LENGTH" and i["section"] == 4 for i in rep_nv0["issues"]
-    )
+    assert any(i["code"] == "INVALID_SECTION_LENGTH" and i["section"] == 4 for i in rep_nv0["issues"])
     buf[s4_off + 5 : s4_off + 7] = (6).to_bytes(2, "big")
     rep_nv6_short = gribx.validate_grib_bytes(bytes(buf))
     assert rep_nv6_short["valid"] is False
-    assert any(
-        i["code"] == "INVALID_SECTION_LENGTH" and i["section"] == 4
-        for i in rep_nv6_short["issues"]
-    )
+    assert any(i["code"] == "INVALID_SECTION_LENGTH" and i["section"] == 4 for i in rep_nv6_short["issues"])
 
 
 def test_filter_and_repack_cross_surface_param_and_unknown_lookup_errors(

@@ -252,12 +252,7 @@ def test_filter_subhourly_step_and_statistical_end_interval(tmp_path: Path) -> N
         src_stat.write_bytes(raw_stat)
         gribx.filter_grib(
             src_stat,
-            rules=(
-                f'set dataDate = 20240310;\n'
-                f'set dataTime = 1800;\n'
-                f'set step = 12;\n'
-                f'write "{dst_stat}";'
-            ),
+            rules=(f'set dataDate = 20240310;\nset dataTime = 1800;\nset step = 12;\nwrite "{dst_stat}";'),
         )
         out_bytes = dst_stat.read_bytes()
         gid_s = eccodes.codes_new_from_message(out_bytes)
@@ -569,10 +564,7 @@ def test_switch_compiler_param_int_and_level_toplevel_cascade(tmp_path: Path) ->
     out_u = tmp_path / "out_u.grib2"
     rep = gribx.filter_grib(
         src,
-        rules=(
-            f'if (param == 130) {{ write "{out_t}"; }}\n'
-            f'else if (param == 131) {{ write "{out_u}"; }}'
-        ),
+        rules=(f'if (param == 130) {{ write "{out_t}"; }}\nelse if (param == 131) {{ write "{out_u}"; }}'),
     )
     assert rep["matched_messages"] == 2
     assert rep["used_switch_fast_path"] is True
@@ -585,8 +577,7 @@ def test_switch_compiler_param_int_and_level_toplevel_cascade(tmp_path: Path) ->
     rep_mix = gribx.filter_grib(
         src,
         rules=(
-            f'if (param == 130) {{ write "{out_mix_t}"; }}\n'
-            f'else if (param == "u") {{ write "{out_mix_u}"; }}'
+            f'if (param == 130) {{ write "{out_mix_t}"; }}\nelse if (param == "u") {{ write "{out_mix_u}"; }}'
         ),
     )
     assert rep_mix["matched_messages"] == 2
@@ -597,10 +588,7 @@ def test_switch_compiler_param_int_and_level_toplevel_cascade(tmp_path: Path) ->
     out_850 = tmp_path / "out_850.grib2"
     rep_casc = gribx.filter_grib(
         src,
-        rules=(
-            f'if (topLevel == 500) {{ set level = 850; }}\n'
-            f'if (topLevel == 850) {{ write "{out_850}"; }}'
-        ),
+        rules=(f'if (topLevel == 500) {{ set level = 850; }}\nif (topLevel == 850) {{ write "{out_850}"; }}'),
     )
     assert rep_casc["matched_messages"] == 2
     metas_850 = gribx.GribIndex.open(str(out_850)).metadata()

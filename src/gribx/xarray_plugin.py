@@ -38,9 +38,7 @@ def _prune_preferred_chunks(ds: xr.Dataset) -> None:
     for var in ds._variables.values():
         pref = var.encoding.get("preferred_chunks")
         if isinstance(pref, Mapping):
-            var.encoding["preferred_chunks"] = {
-                d: pref[d] for d in var.dims if d in pref
-            }
+            var.encoding["preferred_chunks"] = {d: pref[d] for d in var.dims if d in pref}
 
 
 def apply_preferred_chunks(ds: xr.Dataset, chunks: Any) -> xr.Dataset:
@@ -48,9 +46,7 @@ def apply_preferred_chunks(ds: xr.Dataset, chunks: Any) -> xr.Dataset:
     if chunks is None:
         return ds
     if not isinstance(chunks, (int, Mapping)) and chunks not in ("auto", "plan"):
-        raise ValueError(
-            f"chunks must be an int, dict, 'auto', 'plan', or None. Instead found {chunks!r}."
-        )
+        raise ValueError(f"chunks must be an int, dict, 'auto', 'plan', or None. Instead found {chunks!r}.")
 
     import dask.array as da
 
@@ -67,8 +63,7 @@ def apply_preferred_chunks(ds: xr.Dataset, chunks: Any) -> xr.Dataset:
         if len(dims) != len(shape):
             continue
         preferred_chunk_shape = tuple(
-            max(1, int(pref.get(d, s))) if s > 0 else 0
-            for d, s in zip(dims, shape)
+            max(1, int(pref.get(d, s))) if s > 0 else 0 for d, s in zip(dims, shape)
         )
 
         if chunks == {}:
@@ -798,9 +793,7 @@ def _raw_open_datasets_from_index(
 
     for fbk in fbks:
         sub = field_index.subindex(fbk)
-        datasets.extend(
-            _raw_open_datasets_from_index(sub, path_str, backend_kwargs, decode_kwargs)
-        )
+        datasets.extend(_raw_open_datasets_from_index(sub, path_str, backend_kwargs, decode_kwargs))
     return datasets
 
 
@@ -960,9 +953,7 @@ def _open_datasets_from_config(
         filter_by_keys=base_fbk if is_partial_filtered else None,
     )
     index_keys = [
-        k
-        for k in hypercube.compute_index_keys(time_dims, extra_coords, base_fbk)
-        if k not in ignore_keys
+        k for k in hypercube.compute_index_keys(time_dims, extra_coords, base_fbk) if k not in ignore_keys
     ]
     root_index = hypercube.GribFieldIndex.from_grib_index(
         grib_index,
@@ -1056,11 +1047,7 @@ def _build_datatree_groups_dict(
     by_base: dict[str, list[xr.Dataset]] = {}
     for ds in datasets:
         first_da = next(iter(ds.data_vars.values()), None)
-        raw_base = (
-            first_da.attrs.get("GRIB_typeOfLevel", "unknown")
-            if first_da is not None
-            else "unknown"
-        )
+        raw_base = first_da.attrs.get("GRIB_typeOfLevel", "unknown") if first_da is not None else "unknown"
         base = _sanitize_group_token(raw_base)
         by_base.setdefault(base, []).append(ds)
 
@@ -1074,10 +1061,7 @@ def _build_datatree_groups_dict(
                 tokens = [_dataset_group_token(ds, key, base) for ds in bucket]
                 non_null = [t for t in tokens if t is not None]
                 if len(non_null) >= 2 and len(set(non_null)) > 1:
-                    names = [
-                        f"{cur}_{tok}" if tok is not None else cur
-                        for cur, tok in zip(names, tokens)
-                    ]
+                    names = [f"{cur}_{tok}" if tok is not None else cur for cur, tok in zip(names, tokens)]
                     if len(set(names)) == len(bucket):
                         break
 

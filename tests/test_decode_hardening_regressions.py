@@ -84,9 +84,7 @@ def _make_grib2_msg(
     return s0 + body + b"7777"
 
 
-def _compact_to_dense(
-    vals: np.ndarray, validity: np.ndarray | None, n_total: int
-) -> np.ndarray:
+def _compact_to_dense(vals: np.ndarray, validity: np.ndarray | None, n_total: int) -> np.ndarray:
     if validity is None:
         return vals.astype(np.float64)
     bits = np.unpackbits(validity, bitorder="little")[:n_total].astype(bool)
@@ -95,9 +93,7 @@ def _compact_to_dense(
     return out
 
 
-def _arrow_to_dense(
-    arr: gribx.GribArrowArray, n_total: int
-) -> tuple[np.ndarray, np.ndarray | None] | None:
+def _arrow_to_dense(arr: gribx.GribArrowArray, n_total: int) -> tuple[np.ndarray, np.ndarray | None] | None:
     try:
         import pyarrow as pa  # type: ignore[import-untyped]
     except ImportError:
@@ -155,10 +151,7 @@ def _decode_sliced_with_jump_info(
     prefix = msg[: sec7_off + 5]
     plan = gribx.plan_prefix_byte_ranges(prefix, ranges, jump_info=ji)
     assert plan is not None
-    slices = [
-        (br, msg[br["msg_rel_offset"] : br["msg_rel_offset"] + br["byte_len"]])
-        for br in plan
-    ]
+    slices = [(br, msg[br["msg_rel_offset"] : br["msg_rel_offset"] + br["byte_len"]]) for br in plan]
     return gribx.decode_sliced_payload(prefix, slices, ranges, dtype=dtype, jump_info=ji)
 
 
@@ -265,13 +258,9 @@ def test_alternative_row_scan_with_j_consecutive_and_bitmap(ni: int, nj: int, sc
     )
     c_vals, c_bmp = idx.decode_one_compact(0, dtype="float64", apply_alternative_row_scan=True)
     compact_dense = _compact_to_dense(c_vals, c_bmp, n)
-    rc_vals, rc_bmp = idx.decode_ranges_compact(
-        0, [(0, n)], dtype="float64", apply_alternative_row_scan=True
-    )
+    rc_vals, rc_bmp = idx.decode_ranges_compact(0, [(0, n)], dtype="float64", apply_alternative_row_scan=True)
     rc_dense = _compact_to_dense(rc_vals, rc_bmp, n)
-    arrow_res = _arrow_to_dense(
-        idx.decode_arrow(0, dtype="float64", apply_alternative_row_scan=True), n
-    )
+    arrow_res = _arrow_to_dense(idx.decode_arrow(0, dtype="float64", apply_alternative_row_scan=True), n)
 
     # Verify expected physical strip reversal along j when jPointsAreConsecutive (0x20) is set
     expected = raw_vals.copy()

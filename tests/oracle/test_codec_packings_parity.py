@@ -385,9 +385,7 @@ def test_eccodes_fallback_bifourier_multifield_and_lazy_import():
         idx = gribx.GribIndex.open(str(fpath))
         meta = idx.metadata()[0]
         native_vals = idx.decode_one(0, dtype="float64")
-        fb_vals = decode_with_eccodes_fallback(
-            idx.raw_message_bytes(0), meta["subIndex"], dtype="float64"
-        )
+        fb_vals = decode_with_eccodes_fallback(idx.raw_message_bytes(0), meta["subIndex"], dtype="float64")
         with open(fpath, "rb") as f:
             gid = eccodes.codes_grib_new_from_file(f)
         try:

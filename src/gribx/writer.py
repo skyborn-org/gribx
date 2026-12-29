@@ -40,6 +40,7 @@ def _import_xarray():
 
     return xr
 
+
 LOG = logging.getLogger(__name__)
 
 _KNOWN_LEVEL_COORDS = (
@@ -268,10 +269,15 @@ def _normalize_quantize_args(
         out["quantizeBits"] = qb
     if quantize_mode is not None:
         mode_str = str(quantize_mode).strip()
-        if mode_str.lower() not in {"round", "round_nearest_even", "round-nearest-even", "nearest", "truncate", "trunc"}:
-            raise ValueError(
-                f"unsupported quantize_mode={quantize_mode!r}; expected 'round' or 'truncate'"
-            )
+        if mode_str.lower() not in {
+            "round",
+            "round_nearest_even",
+            "round-nearest-even",
+            "nearest",
+            "truncate",
+            "trunc",
+        }:
+            raise ValueError(f"unsupported quantize_mode={quantize_mode!r}; expected 'round' or 'truncate'")
         out["quantizeMode"] = mode_str
     return out
 
@@ -303,9 +309,7 @@ def _apply_extra_grib_controls(
 
     if wave_spectra is not None:
         if not isinstance(wave_spectra, Mapping):
-            raise TypeError(
-                f"wave_spectra must be a mapping, got {type(wave_spectra).__name__}"
-            )
+            raise TypeError(f"wave_spectra must be a mapping, got {type(wave_spectra).__name__}")
         target.pop("wave_spectra", None)
         target["waveSpectra"] = _normalize_value(wave_spectra)
     elif "wave_spectra" in target:
@@ -338,13 +342,9 @@ def _apply_extra_grib_controls(
         target.pop("wavefront_bytes", None)
         target["wavefrontBytes"] = _validate_positive_int(wavefront_bytes, "wavefront_bytes")
     elif "wavefront_bytes" in target:
-        target["wavefrontBytes"] = _validate_positive_int(
-            target.pop("wavefront_bytes"), "wavefront_bytes"
-        )
+        target["wavefrontBytes"] = _validate_positive_int(target.pop("wavefront_bytes"), "wavefront_bytes")
     elif "wavefrontBytes" in target:
-        target["wavefrontBytes"] = _validate_positive_int(
-            target["wavefrontBytes"], "wavefrontBytes"
-        )
+        target["wavefrontBytes"] = _validate_positive_int(target["wavefrontBytes"], "wavefrontBytes")
 
 
 def _needs_grib_writer_route(
@@ -362,13 +362,10 @@ def _needs_grib_writer_route(
 ) -> bool:
     """Return True when ``to_grib`` must route through ``GribWriter`` (#195/#196 controls)."""
     if any(
-        x is not None
-        for x in (pdt, wave_spectra, quantize_bits, quantize_mode, num_threads, wavefront_bytes)
+        x is not None for x in (pdt, wave_spectra, quantize_bits, quantize_mode, num_threads, wavefront_bytes)
     ):
         return True
-    meta_sources: list[Mapping[str, Any]] = [
-        src for src in (global_meta, grib_keys, key_overrides) if src
-    ]
+    meta_sources: list[Mapping[str, Any]] = [src for src in (global_meta, grib_keys, key_overrides) if src]
     for _, da in selected_items:
         if any(c in da.dims or c in da.coords for c in _WAVE_DIM_CANDIDATES):
             return True
@@ -464,9 +461,7 @@ def _detect_spatial_dims(da: xr.DataArray) -> tuple[tuple[str, ...], str]:
         return ("time_step", "vertical"), "time_section"
     if "values" in dims:
         return ("values",), "values"
-    raise ValueError(
-        f"cannot infer spatial dimensions for variable {da.name!r} with dims {da.dims!r}"
-    )
+    raise ValueError(f"cannot infer spatial dimensions for variable {da.name!r} with dims {da.dims!r}")
 
 
 def _infer_lon_scan(lons: np.ndarray) -> tuple[int, float]:
@@ -627,10 +622,7 @@ def _populate_yx_projected_corners(
 
     if is_rotated:
         need_last = True
-        if (
-            "latitudeOfSouthernPoleInDegrees" not in meta
-            or "longitudeOfSouthernPoleInDegrees" not in meta
-        ):
+        if "latitudeOfSouthernPoleInDegrees" not in meta or "longitudeOfSouthernPoleInDegrees" not in meta:
             return
         try:
             sp_lat = float(meta["latitudeOfSouthernPoleInDegrees"])
@@ -651,13 +643,9 @@ def _populate_yx_projected_corners(
     else:
         need_last = grid_type in _PROJECTED_LAST_CORNER_GRIDS
         has_first = (
-            "latitudeOfFirstGridPointInDegrees" in meta
-            and "longitudeOfFirstGridPointInDegrees" in meta
+            "latitudeOfFirstGridPointInDegrees" in meta and "longitudeOfFirstGridPointInDegrees" in meta
         )
-        has_last = (
-            "latitudeOfLastGridPointInDegrees" in meta
-            and "longitudeOfLastGridPointInDegrees" in meta
-        )
+        has_last = "latitudeOfLastGridPointInDegrees" in meta and "longitudeOfLastGridPointInDegrees" in meta
         if has_first and (not need_last or has_last):
             return
 
@@ -676,20 +664,14 @@ def _populate_yx_projected_corners(
     if not (math.isfinite(lat_first) and math.isfinite(lon_first)):
         return
     if need_last and (
-        lat_last is None
-        or lon_last is None
-        or not (math.isfinite(lat_last) and math.isfinite(lon_last))
+        lat_last is None or lon_last is None or not (math.isfinite(lat_last) and math.isfinite(lon_last))
     ):
         return
 
     if is_rotated:
         assert lat_last is not None and lon_last is not None
-        rlat_first, rlon_first = _geo_to_rotated_latlon(
-            lat_first, lon_first, sp_lat, sp_lon, angle
-        )
-        rlat_last, rlon_last = _geo_to_rotated_latlon(
-            lat_last, lon_last, sp_lat, sp_lon, angle
-        )
+        rlat_first, rlon_first = _geo_to_rotated_latlon(lat_first, lon_first, sp_lat, sp_lon, angle)
+        rlat_last, rlon_last = _geo_to_rotated_latlon(lat_last, lon_last, sp_lat, sp_lon, angle)
         if not (
             math.isfinite(rlat_first)
             and math.isfinite(rlon_first)
@@ -828,7 +810,7 @@ def _infer_grib_meta_from_cf_grid_mapping(da: xr.DataArray, meta: dict[str, Any]
         if gm.get("grid_north_pole_latitude") is not None:
             meta.setdefault("latitudeOfSouthernPoleInDegrees", -float(gm["grid_north_pole_latitude"]))
         if gm.get("grid_north_pole_longitude") is not None:
-            sp_lon = ((float(gm["grid_north_pole_longitude"]) - 180.0) % 360.0)
+            sp_lon = (float(gm["grid_north_pole_longitude"]) - 180.0) % 360.0
             meta.setdefault("longitudeOfSouthernPoleInDegrees", sp_lon)
         meta.setdefault("angleOfRotationInDegrees", float(gm.get("north_pole_grid_longitude") or 0.0))
     elif gname == "lambert_conformal_conic":
@@ -849,7 +831,9 @@ def _infer_grib_meta_from_cf_grid_mapping(da: xr.DataArray, meta: dict[str, Any]
         if gm.get("standard_parallel") is not None:
             meta.setdefault("LaDInDegrees", float(gm["standard_parallel"]))
         if gm.get("straight_vertical_longitude_from_pole") is not None:
-            meta.setdefault("LoVInDegrees", _normalize_grib2_lon(float(gm["straight_vertical_longitude_from_pole"])))
+            meta.setdefault(
+                "LoVInDegrees", _normalize_grib2_lon(float(gm["straight_vertical_longitude_from_pole"]))
+            )
         lat0 = gm.get("latitude_of_projection_origin")
         if lat0 is not None and float(lat0) < 0.0:
             meta.setdefault("projectionCentreFlag", 128)
@@ -858,7 +842,10 @@ def _infer_grib_meta_from_cf_grid_mapping(da: xr.DataArray, meta: dict[str, Any]
         if gm.get("standard_parallel") is not None:
             meta.setdefault("LaDInDegrees", float(gm["standard_parallel"]))
         if gm.get("longitude_of_projection_origin") is not None:
-            meta.setdefault("orientationOfTheGridInDegrees", _normalize_grib2_lon(float(gm["longitude_of_projection_origin"])))
+            meta.setdefault(
+                "orientationOfTheGridInDegrees",
+                _normalize_grib2_lon(float(gm["longitude_of_projection_origin"])),
+            )
     elif gname == "lambert_azimuthal_equal_area":
         meta.setdefault("gridType", "lambert_azimuthal_equal_area")
         if gm.get("latitude_of_projection_origin") is not None:
@@ -892,7 +879,10 @@ def _infer_grib_meta_from_cf_grid_mapping(da: xr.DataArray, meta: dict[str, Any]
         if gm.get("latitude_of_projection_origin") is not None:
             meta.setdefault("latitudeOfFirstGridPointInDegrees", float(gm["latitude_of_projection_origin"]))
         if gm.get("longitude_of_projection_origin") is not None:
-            meta.setdefault("longitudeOfFirstGridPointInDegrees", _normalize_grib2_lon(float(gm["longitude_of_projection_origin"])))
+            meta.setdefault(
+                "longitudeOfFirstGridPointInDegrees",
+                _normalize_grib2_lon(float(gm["longitude_of_projection_origin"])),
+            )
     elif gname in ("geostationary", "vertical_perspective", "orthographic"):
         meta.setdefault("gridType", "space_view")
         if gm.get("latitude_of_projection_origin") is not None:
@@ -1073,7 +1063,11 @@ def _populate_spatial_meta(
         meta.setdefault("numberOfVerticalPoints", nv)
         meta.setdefault("numberOfPoints", nv * nh)
         meta.setdefault("gridType", "cross_section")
-        if "vertical" in da.coords and da.coords["vertical"].size == nv and np.issubdtype(da.coords["vertical"].dtype, np.number):
+        if (
+            "vertical" in da.coords
+            and da.coords["vertical"].size == nv
+            and np.issubdtype(da.coords["vertical"].dtype, np.number)
+        ):
             meta.setdefault("verticalCoordinate", 0)
             meta.setdefault(
                 "verticalCoords",
@@ -1095,7 +1089,11 @@ def _populate_spatial_meta(
         meta.setdefault("numberOfVerticalPoints", nv)
         meta.setdefault("numberOfPoints", nt * nv)
         meta.setdefault("gridType", "time_section")
-        if "vertical" in da.coords and da.coords["vertical"].size == nv and np.issubdtype(da.coords["vertical"].dtype, np.number):
+        if (
+            "vertical" in da.coords
+            and da.coords["vertical"].size == nv
+            and np.issubdtype(da.coords["vertical"].dtype, np.number)
+        ):
             meta.setdefault("verticalCoordinate", 0)
             meta.setdefault(
                 "verticalCoords",
@@ -1130,7 +1128,9 @@ def _find_vertical_coord(da: xr.DataArray, meta: dict[str, Any]) -> tuple[str | 
 
     for candidate in _KNOWN_LEVEL_COORDS:
         if candidate in da.dims:
-            tol = hint_tol if isinstance(hint_tol, str) else ("surface" if candidate == "level" else candidate)
+            tol = (
+                hint_tol if isinstance(hint_tol, str) else ("surface" if candidate == "level" else candidate)
+            )
             return candidate, tol
     for alias, mapped in _LEVEL_ALIASES.items():
         if alias in da.dims:
@@ -1141,7 +1141,9 @@ def _find_vertical_coord(da: xr.DataArray, meta: dict[str, Any]) -> tuple[str | 
 
     for candidate in _KNOWN_LEVEL_COORDS:
         if candidate in da.coords and da.coords[candidate].ndim <= 1:
-            tol = hint_tol if isinstance(hint_tol, str) else ("surface" if candidate == "level" else candidate)
+            tol = (
+                hint_tol if isinstance(hint_tol, str) else ("surface" if candidate == "level" else candidate)
+            )
             return candidate, tol
     for alias, mapped in _LEVEL_ALIASES.items():
         if alias in da.coords and da.coords[alias].ndim <= 1:
@@ -1178,11 +1180,7 @@ def _resolve_param_triplet(
     definitions_path: list[str] | None = None,
 ) -> None:
     """Resolve ``discipline``, ``parameterCategory``, ``parameterNumber`` via ``lookup_grib2_param``."""
-    if (
-        "discipline" in meta
-        and "parameterCategory" in meta
-        and "parameterNumber" in meta
-    ):
+    if "discipline" in meta and "parameterCategory" in meta and "parameterNumber" in meta:
         return
 
     short_name = meta.get("shortName") or meta.get("cfVarName")
@@ -1259,11 +1257,7 @@ def _as_dataset(dataset: xr.Dataset | xr.DataArray) -> xr.Dataset:
     if isinstance(dataset, xr.DataArray):
         name = dataset.name
         if name is None:
-            name = (
-                dataset.attrs.get("GRIB_cfVarName")
-                or dataset.attrs.get("GRIB_shortName")
-                or "unknown"
-            )
+            name = dataset.attrs.get("GRIB_cfVarName") or dataset.attrs.get("GRIB_shortName") or "unknown"
             if name in ("undef", "unknown"):
                 name = "unknown"
         return dataset.to_dataset(name=name, promote_attrs=False)
@@ -1278,11 +1272,7 @@ def _grid_mapping_scalar_data_vars(
     refs: set[str] = set(extra_refs) if extra_refs else set()
     for v in ds.data_vars.values():
         refs.update(_parse_cf_grid_mapping_names(v.attrs.get("grid_mapping")))
-    return {
-        str(k)
-        for k, v in ds.data_vars.items()
-        if str(k) in refs and v.ndim == 0
-    }
+    return {str(k) for k, v in ds.data_vars.items() if str(k) in refs and v.ndim == 0}
 
 
 def _attach_cf_grid_mapping_coord(da: xr.DataArray, ds: xr.Dataset) -> xr.DataArray:
@@ -1293,9 +1283,7 @@ def _attach_cf_grid_mapping_coord(da: xr.DataArray, ds: xr.Dataset) -> xr.DataAr
     name, gm_var, is_explicit = found
     if name in da.coords or gm_var.ndim != 0:
         return da
-    if isinstance(gm_var.attrs, Mapping) and (
-        is_explicit or "grid_mapping_name" in gm_var.attrs
-    ):
+    if isinstance(gm_var.attrs, Mapping) and (is_explicit or "grid_mapping_name" in gm_var.attrs):
         return da.assign_coords({name: gm_var})
     return da
 
@@ -1345,10 +1333,7 @@ def _extract_write_groups(
                 ]
                 found_vars.update(k for k, _ in selected)
             else:
-                selected = [
-                    (k, _attach_cf_grid_mapping_coord(ds_group[k], ds_group))
-                    for k in local_names
-                ]
+                selected = [(k, _attach_cf_grid_mapping_coord(ds_group[k], ds_group)) for k in local_names]
             if selected:
                 groups.append((node_meta, selected))
 
@@ -1438,12 +1423,7 @@ def _infer_array_grid_meta(arr: np.ndarray, meta: dict[str, Any]) -> None:
         and "numberOfDataBinsAlongRadials" not in meta
     ):
         meta["Nr"], meta["Nb"] = int(arr.shape[0]), int(arr.shape[1])
-    elif (
-        arr.ndim == 1
-        and grid_type == "healpix"
-        and "Nside" not in meta
-        and "N" not in meta
-    ):
+    elif arr.ndim == 1 and grid_type == "healpix" and "Nside" not in meta and "N" not in meta:
         meta["Nside"] = _infer_healpix_nside(int(arr.size), "encode_grib2 array")
 
 
@@ -1478,9 +1458,7 @@ def _encode_kwargs_from_meta(meta: dict[str, Any]) -> tuple[dict[str, Any], dict
     raw_key_overrides = raw_meta.pop("key_overrides", None)
     if raw_key_overrides is not None:
         if not isinstance(raw_key_overrides, Mapping):
-            raise TypeError(
-                f"key_overrides must be a mapping, got {type(raw_key_overrides).__name__}"
-            )
+            raise TypeError(f"key_overrides must be a mapping, got {type(raw_key_overrides).__name__}")
         key_overrides: dict[str, Any] | None = {
             str(k): _normalize_value(v) for k, v in raw_key_overrides.items()
         }
@@ -1584,9 +1562,7 @@ def encode_grib2(values: Any, **meta: Any) -> bytes:
     edition = enc["edition"]
     if edition not in (1, 2):
         raise ValueError(f"unsupported GRIB edition {edition!r}, expected 1 or 2")
-    needs_eccodes_jpeg = _validate_fallback_and_packing(
-        enc["packing"] or "template", enc["fallback"]
-    )
+    needs_eccodes_jpeg = _validate_fallback_and_packing(enc["packing"] or "template", enc["fallback"])
     if enc["template"] is None:
         _infer_array_grid_meta(arr, clean_meta)
 
@@ -1665,9 +1641,7 @@ def _match_entries_from_metas(
         e_sn = str(e.get("shortName") or "")
         e_cf = str(e.get("cfVarName") or "")
         pid_match = valid_pid is not None and e_pid == valid_pid
-        sn_match = short_name is not None and (
-            e_sn == short_name or (bool(e_cf) and e_cf == short_name)
-        )
+        sn_match = short_name is not None and (e_sn == short_name or (bool(e_cf) and e_cf == short_name))
         cf_match = cf_var_name is not None and (e_cf == cf_var_name or e_sn == cf_var_name)
         if pid_match or sn_match or cf_match:
             out.append(i)
@@ -1687,11 +1661,7 @@ def _resolve_template_match_keys(
     attr_cf = str(attr_cf_raw) if attr_cf_raw not in (None, "", "unknown", "undef") else None
     attr_pid = int(attr_pid_raw) if attr_pid_raw not in (None, 0) else None
 
-    var_sn = (
-        None
-        if var_name in ("unknown", "undef", "")
-        else _CF_TO_SHORTNAME.get(var_name, var_name)
-    )
+    var_sn = None if var_name in ("unknown", "undef", "") else _CF_TO_SHORTNAME.get(var_name, var_name)
     var_cf = None if var_name in ("unknown", "undef", "") else var_name
 
     gk_sn_raw = grib_keys.get("shortName")
@@ -1796,10 +1766,7 @@ def _prepare_var_fields(
         has_template
         and (
             level_coord == "surface"
-            or (
-                level_coord == "level"
-                and meta_base.get("typeOfLevel") in (None, "surface")
-            )
+            or (level_coord == "level" and meta_base.get("typeOfLevel") in (None, "surface"))
         )
         and level_coord not in da.dims
         and "typeOfLevel" not in grib_keys
@@ -1808,15 +1775,17 @@ def _prepare_var_fields(
         and da.coords[level_coord].ndim == 0
         and float(np.asarray(da.coords[level_coord].values).item()) == 0.0
     )
-    if has_template and attr_meta.get("typeOfLevel") == "surface" and "typeOfLevel" not in grib_keys and "level" not in grib_keys and (level_coord is None or implicit_surface_coord):
+    if (
+        has_template
+        and attr_meta.get("typeOfLevel") == "surface"
+        and "typeOfLevel" not in grib_keys
+        and "level" not in grib_keys
+        and (level_coord is None or implicit_surface_coord)
+    ):
         meta_base.pop("typeOfLevel", None)
 
     if not has_template:
-        if (
-            level_coord is None
-            and "typeOfLevel" not in meta_base
-            and "typeOfLevel" not in grib_keys
-        ):
+        if level_coord is None and "typeOfLevel" not in meta_base and "typeOfLevel" not in grib_keys:
             lookup_key = str(meta_base.get("shortName") or var_name)
             if lookup_key in _DEFAULT_LEVEL_FOR_VAR:
                 default_tol, default_lvl = _DEFAULT_LEVEL_FOR_VAR[lookup_key]
@@ -1919,9 +1888,7 @@ def _prepare_var_fields(
         default_total_number = None
 
     step_units_hint = (
-        da.coords[step_coord].attrs.get("units")
-        if step_coord and step_coord in da.coords
-        else None
+        da.coords[step_coord].attrs.get("units") if step_coord and step_coord in da.coords else None
     )
     step_type_default = str(meta_base.get("stepType", "instant"))
     is_stat_step = step_type_default in _STAT_STEP_TYPES
@@ -2247,9 +2214,7 @@ def _resolve_writer_controls(
 
     bpv_explicit = (bits_per_value is not _UNSET and bits_per_value is not None) or (gk_bpv is not None)
     if bits_per_value is _UNSET:
-        resolved_bpv: int | None = (
-            int(gk_bpv) if gk_bpv is not None else (None if has_template else 16)
-        )
+        resolved_bpv: int | None = int(gk_bpv) if gk_bpv is not None else (None if has_template else 16)
     elif bits_per_value is None:
         resolved_bpv = None if has_template else 16
     else:
@@ -2272,16 +2237,10 @@ def _resolve_writer_controls(
 
     precision_explicit = (precision is not _UNSET) or (gk_precision is not None)
     resolved_precision = int(
-        (gk_precision if gk_precision is not None else 1)
-        if precision is _UNSET
-        else precision
+        (gk_precision if gk_precision is not None else 1) if precision is _UNSET else precision
     )
     edition_explicit = (edition is not _UNSET) or (gk_edition is not None)
-    resolved_edition = int(
-        (gk_edition if gk_edition is not None else 2)
-        if edition is _UNSET
-        else edition
-    )
+    resolved_edition = int((gk_edition if gk_edition is not None else 2) if edition is _UNSET else edition)
     if resolved_edition not in (1, 2):
         raise ValueError(f"unsupported GRIB edition {resolved_edition!r}, expected 1 or 2")
 
@@ -2290,12 +2249,8 @@ def _resolve_writer_controls(
 
     if key_overrides is not None:
         if not isinstance(key_overrides, Mapping):
-            raise TypeError(
-                f"key_overrides must be a mapping, got {type(key_overrides).__name__}"
-            )
-        ko_dict: dict[str, Any] = {
-            str(k): _normalize_value(v) for k, v in key_overrides.items()
-        }
+            raise TypeError(f"key_overrides must be a mapping, got {type(key_overrides).__name__}")
+        ko_dict: dict[str, Any] = {str(k): _normalize_value(v) for k, v in key_overrides.items()}
         _apply_extra_grib_controls(ko_dict)
         clean_key_overrides: dict[str, Any] | None = ko_dict
     else:
@@ -2333,18 +2288,25 @@ def to_grib(
     precision: int | Any = _UNSET,
     template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
     definitions_path: Sequence[str | os.PathLike[str]] | None = None,
-    fallback: str = "none", edition: int | Any = _UNSET,
-    bundle_submessages: bool = False, sub_index: int = 0,
+    fallback: str = "none",
+    edition: int | Any = _UNSET,
+    bundle_submessages: bool = False,
+    sub_index: int = 0,
     key_overrides: Mapping[str, Any] | None = None,
     jump_info_path: str | os.PathLike[str] | None = None,
     return_jump_info: Literal[False] = False,
-    strict: bool = True, append: bool = False,
-    variables: Sequence[str] | None = None, compression_level: int | None = None,
+    strict: bool = True,
+    append: bool = False,
+    variables: Sequence[str] | None = None,
+    compression_level: int | None = None,
     compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
     progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
-    pdt: int | float | str | None = None, grid_type: str | None = None,
-    wave_spectra: Mapping[str, Any] | None = None, quantize_bits: int | None = None,
-    quantize_mode: str | None = None, num_threads: int | None = None,
+    pdt: int | float | str | None = None,
+    grid_type: str | None = None,
+    wave_spectra: Mapping[str, Any] | None = None,
+    quantize_bits: int | None = None,
+    quantize_mode: str | None = None,
+    num_threads: int | None = None,
     wavefront_bytes: int | None = None,
 ) -> None: ...
 
@@ -2363,18 +2325,25 @@ def to_grib(
     precision: int | Any = _UNSET,
     template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
     definitions_path: Sequence[str | os.PathLike[str]] | None = None,
-    fallback: str = "none", edition: int | Any = _UNSET,
-    bundle_submessages: bool = False, sub_index: int = 0,
+    fallback: str = "none",
+    edition: int | Any = _UNSET,
+    bundle_submessages: bool = False,
+    sub_index: int = 0,
     key_overrides: Mapping[str, Any] | None = None,
     jump_info_path: str | os.PathLike[str] | None = None,
     return_jump_info: Literal[True],
-    strict: bool = True, append: bool = False,
-    variables: Sequence[str] | None = None, compression_level: int | None = None,
+    strict: bool = True,
+    append: bool = False,
+    variables: Sequence[str] | None = None,
+    compression_level: int | None = None,
     compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
     progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
-    pdt: int | float | str | None = None, grid_type: str | None = None,
-    wave_spectra: Mapping[str, Any] | None = None, quantize_bits: int | None = None,
-    quantize_mode: str | None = None, num_threads: int | None = None,
+    pdt: int | float | str | None = None,
+    grid_type: str | None = None,
+    wave_spectra: Mapping[str, Any] | None = None,
+    quantize_bits: int | None = None,
+    quantize_mode: str | None = None,
+    num_threads: int | None = None,
     wavefront_bytes: int | None = None,
 ) -> list[JumpInfo]: ...
 
@@ -2393,18 +2362,25 @@ def to_grib(
     precision: int | Any = _UNSET,
     template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
     definitions_path: Sequence[str | os.PathLike[str]] | None = None,
-    fallback: str = "none", edition: int | Any = _UNSET,
-    bundle_submessages: bool = False, sub_index: int = 0,
+    fallback: str = "none",
+    edition: int | Any = _UNSET,
+    bundle_submessages: bool = False,
+    sub_index: int = 0,
     key_overrides: Mapping[str, Any] | None = None,
     jump_info_path: str | os.PathLike[str] | None = None,
-    return_jump_info: bool = False,
-    strict: bool = True, append: bool = False,
-    variables: Sequence[str] | None = None, compression_level: int | None = None,
+    return_jump_info: bool = ...,
+    strict: bool = True,
+    append: bool = False,
+    variables: Sequence[str] | None = None,
+    compression_level: int | None = None,
     compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
     progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
-    pdt: int | float | str | None = None, grid_type: str | None = None,
-    wave_spectra: Mapping[str, Any] | None = None, quantize_bits: int | None = None,
-    quantize_mode: str | None = None, num_threads: int | None = None,
+    pdt: int | float | str | None = None,
+    grid_type: str | None = None,
+    wave_spectra: Mapping[str, Any] | None = None,
+    quantize_bits: int | None = None,
+    quantize_mode: str | None = None,
+    num_threads: int | None = None,
     wavefront_bytes: int | None = None,
 ) -> list[JumpInfo] | None: ...
 
@@ -2422,18 +2398,25 @@ def to_grib(
     precision: int | Any = _UNSET,
     template: bytes | bytearray | memoryview | str | os.PathLike[str] | None = None,
     definitions_path: Sequence[str | os.PathLike[str]] | None = None,
-    fallback: str = "none", edition: int | Any = _UNSET,
-    bundle_submessages: bool = False, sub_index: int = 0,
+    fallback: str = "none",
+    edition: int | Any = _UNSET,
+    bundle_submessages: bool = False,
+    sub_index: int = 0,
     key_overrides: Mapping[str, Any] | None = None,
     jump_info_path: str | os.PathLike[str] | None = None,
     return_jump_info: bool = False,
-    strict: bool = True, append: bool = False,
-    variables: Sequence[str] | None = None, compression_level: int | None = None,
+    strict: bool = True,
+    append: bool = False,
+    variables: Sequence[str] | None = None,
+    compression_level: int | None = None,
     compression: Literal["auto", "none", "gzip", "zstd"] | str = "auto",
     progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
-    pdt: int | float | str | None = None, grid_type: str | None = None,
-    wave_spectra: Mapping[str, Any] | None = None, quantize_bits: int | None = None,
-    quantize_mode: str | None = None, num_threads: int | None = None,
+    pdt: int | float | str | None = None,
+    grid_type: str | None = None,
+    wave_spectra: Mapping[str, Any] | None = None,
+    quantize_bits: int | None = None,
+    quantize_mode: str | None = None,
+    num_threads: int | None = None,
     wavefront_bytes: int | None = None,
 ) -> list[JumpInfo] | None:
     """Write an ``xarray.Dataset``, ``xarray.DataArray``, or ``xarray.DataTree`` to a GRIB1 or GRIB2 file."""
@@ -2505,9 +2488,7 @@ def to_grib(
             template=template,
             packing=(ctrl["packing"] if ctrl["packing_explicit"] else _UNSET),
             bits_per_value=(ctrl["bits_per_value"] if ctrl["bpv_explicit"] else _UNSET),
-            decimal_scale_factor=(
-                ctrl["decimal_scale_factor"] if ctrl["dec_scale_explicit"] else _UNSET
-            ),
+            decimal_scale_factor=(ctrl["decimal_scale_factor"] if ctrl["dec_scale_explicit"] else _UNSET),
             precision=(ctrl["precision"] if ctrl["precision_explicit"] else _UNSET),
             edition=(ctrl["edition"] if ctrl["edition_explicit"] else _UNSET),
             sub_index=sub_index,
@@ -2749,9 +2730,7 @@ class GribWriter:
         self._definitions_path: list[str] | None = ctrl["definitions_path"]
         self._key_overrides: dict[str, Any] | None = ctrl["key_overrides"]
         self._collect_jump_info = bool(collect_jump_info) or (jump_info_path is not None)
-        self._jump_info_path = (
-            os.fspath(jump_info_path) if jump_info_path is not None else None
-        )
+        self._jump_info_path = os.fspath(jump_info_path) if jump_info_path is not None else None
         self._no_warn = bool(no_warn)
         self._wavefront_bytes: int | None = int(wavefront_bytes) if wavefront_bytes is not None else None
 
@@ -2957,11 +2936,7 @@ class GribWriter:
 
         raw_tmpl = call_meta.pop("template", None)
         call_tpl_bytes, call_tpl_path = _classify_template(raw_tmpl)
-        has_tpl = (
-            raw_tmpl is not None
-            or self._template_bytes is not None
-            or self._template_path is not None
-        )
+        has_tpl = raw_tmpl is not None or self._template_bytes is not None or self._template_path is not None
         default_pack, default_bpv, default_dec = self._default_call_controls(has_tpl)
 
         sub_idx_explicit = "sub_index" in call_meta
@@ -2974,7 +2949,11 @@ class GribWriter:
             packing = default_pack
 
         if "bits_per_value" in call_meta or "bitsPerValue" in call_meta:
-            raw_bpv = call_meta.get("bits_per_value") if "bits_per_value" in call_meta else call_meta.get("bitsPerValue")
+            raw_bpv = (
+                call_meta.get("bits_per_value")
+                if "bits_per_value" in call_meta
+                else call_meta.get("bitsPerValue")
+            )
             bpv: int | None = (None if has_tpl else 16) if raw_bpv is None else enc["bits_per_value"]
         else:
             bpv = default_bpv
@@ -2985,7 +2964,9 @@ class GribWriter:
                 if "decimal_scale_factor" in call_meta
                 else call_meta.get("decimalScaleFactor")
             )
-            dec_scale: int | None = (None if has_tpl else 0) if raw_dec is None else enc["decimal_scale_factor"]
+            dec_scale: int | None = (
+                (None if has_tpl else 0) if raw_dec is None else enc["decimal_scale_factor"]
+            )
         else:
             dec_scale = default_dec
 
@@ -3076,11 +3057,7 @@ class GribWriter:
                 row_pack = eff_packing
 
             if m_in is not None and ("bits_per_value" in m_in or "bitsPerValue" in m_in):
-                raw_bpv = (
-                    m_in.get("bits_per_value")
-                    if "bits_per_value" in m_in
-                    else m_in.get("bitsPerValue")
-                )
+                raw_bpv = m_in.get("bits_per_value") if "bits_per_value" in m_in else m_in.get("bitsPerValue")
                 row_bpv: int | None = (
                     (None if row_has_tpl else 16) if raw_bpv is None else row_enc["bits_per_value"]
                 )
@@ -3094,9 +3071,7 @@ class GribWriter:
                     else m_in.get("decimalScaleFactor")
                 )
                 row_dec: int | None = (
-                    (None if row_has_tpl else 0)
-                    if raw_dec is None
-                    else row_enc["decimal_scale_factor"]
+                    (None if row_has_tpl else 0) if raw_dec is None else row_enc["decimal_scale_factor"]
                 )
             else:
                 row_dec = eff_dec
@@ -3158,11 +3133,7 @@ class GribWriter:
         """Encode and stream a batch of fields in parallel via Rayon inside ``py.detach``."""
         self._ensure_open()
         call_tpl_bytes, call_tpl_path = _classify_template(template)
-        has_tpl = (
-            template is not None
-            or self._template_bytes is not None
-            or self._template_path is not None
-        )
+        has_tpl = template is not None or self._template_bytes is not None or self._template_path is not None
         default_pack, default_bpv, default_dec = self._default_call_controls(has_tpl)
 
         batch_gk = dict(self._grib_keys)
@@ -3181,9 +3152,7 @@ class GribWriter:
         gk_clean, gk_enc = _encode_kwargs_from_meta(batch_gk)
         gk_pack = gk_enc["packing"] if ("packing" in batch_gk or "packingType" in batch_gk) else None
         gk_bpv = (
-            gk_enc["bits_per_value"]
-            if ("bits_per_value" in batch_gk or "bitsPerValue" in batch_gk)
-            else None
+            gk_enc["bits_per_value"] if ("bits_per_value" in batch_gk or "bitsPerValue" in batch_gk) else None
         )
         gk_dec = (
             gk_enc["decimal_scale_factor"]
@@ -3217,9 +3186,17 @@ class GribWriter:
         else:
             eff_dec = int(decimal_scale_factor)
 
-        eff_prec = gk_prec if (precision is _UNSET and gk_prec is not None) else (self._precision if precision is _UNSET else int(precision))
+        eff_prec = (
+            gk_prec
+            if (precision is _UNSET and gk_prec is not None)
+            else (self._precision if precision is _UNSET else int(precision))
+        )
         ed_explicit = (edition is not _UNSET) or (gk_ed is not None) or self._edition_explicit
-        eff_edition = gk_ed if (edition is _UNSET and gk_ed is not None) else (self._edition if edition is _UNSET else int(edition))
+        eff_edition = (
+            gk_ed
+            if (edition is _UNSET and gk_ed is not None)
+            else (self._edition if edition is _UNSET else int(edition))
+        )
         if eff_edition not in (1, 2):
             raise ValueError(f"unsupported GRIB edition {eff_edition!r}, expected 1 or 2")
         if eff_edition == 1 and bundle_submessages:
@@ -3235,12 +3212,8 @@ class GribWriter:
         if is_ndarray_batch:
             n_items = int(values_batch.shape[0])
             if metas is not None and len(metas) != n_items:
-                raise ValueError(
-                    f"values_batch length ({n_items}) != metas length ({len(metas)})"
-                )
-            metas_seq: list[Mapping[str, Any] | None] = (
-                list(metas) if metas is not None else [None] * n_items
-            )
+                raise ValueError(f"values_batch length ({n_items}) != metas length ({len(metas)})")
+            metas_seq: list[Mapping[str, Any] | None] = list(metas) if metas is not None else [None] * n_items
         else:
             vals_seq = list(values_batch)
             n_items = len(vals_seq)
@@ -3249,9 +3222,7 @@ class GribWriter:
             else:
                 metas_seq = list(metas)
                 if len(metas_seq) != n_items:
-                    raise ValueError(
-                        f"values_batch length ({n_items}) != metas length ({len(metas_seq)})"
-                    )
+                    raise ValueError(f"values_batch length ({n_items}) != metas length ({len(metas_seq)})")
         if n_items == 0:
             return 0
 
@@ -3335,9 +3306,7 @@ class GribWriter:
         if can_use_contiguous and arr_2d is not None:
             common_ko = self._merge_override_dicts(eff_ko, first["key_overrides"])
             sub_idx_list = (
-                [int(r["sub_index"]) for r in rows]
-                if all(r["sub_index"] is not None for r in rows)
-                else None
+                [int(r["sub_index"]) for r in rows] if all(r["sub_index"] is not None for r in rows) else None
             )
             step = self._wavefront_batch_size(
                 n_messages=n_items,
@@ -3347,9 +3316,7 @@ class GribWriter:
                 wavefront_bytes=wavefront_bytes,
                 bundle_submessages=bundle_submessages,
             )
-            eff_ed_arg = (
-                first["edition"] if (first["edition_explicit"] or not uses_tpl_file) else None
-            )
+            eff_ed_arg = first["edition"] if (first["edition_explicit"] or not uses_tpl_file) else None
             metas_list = [r["meta"] for r in rows]
             total_written = 0
             for w_start in range(0, n_items, step):
@@ -3378,7 +3345,12 @@ class GribWriter:
         for v_raw, r in zip(src_vals, rows):
             row_tmpl = r["template"] if r["template"] is not None else call_tpl_bytes
             arr = _contiguous_float_array(np.asarray(v_raw), bits_per_value=r["bpv"])
-            if row_tmpl is None and self._template_bytes is None and self._template_path is None and call_tpl_path is None:
+            if (
+                row_tmpl is None
+                and self._template_bytes is None
+                and self._template_path is None
+                and call_tpl_path is None
+            ):
                 _infer_array_grid_meta(arr, r["meta"])
             row_uses_tpl_file = (row_tmpl is None) and uses_tpl_file
             row_ed_arg = r["edition"] if (r["edition_explicit"] or not row_uses_tpl_file) else None
@@ -3411,7 +3383,9 @@ class GribWriter:
             cur_ed = batch_items[idx][1]
             cur_defs = batch_items[idx][2]
             end = idx + 1
-            while end < len(batch_items) and batch_items[end][1] == cur_ed and batch_items[end][2] == cur_defs:
+            while (
+                end < len(batch_items) and batch_items[end][1] == cur_ed and batch_items[end][2] == cur_defs
+            ):
                 end += 1
             group_tuples = [item[0] for item in batch_items[idx:end]]
             for w_start in range(0, len(group_tuples), step):
@@ -3461,15 +3435,8 @@ class GribWriter:
             raise TypeError(f"write_array expected xarray.DataArray, got {type(da).__name__}")
 
         call_tpl_bytes, call_tpl_path = _classify_template(template)
-        has_tpl = (
-            template is not None
-            or self._template_bytes is not None
-            or self._template_path is not None
-        )
-        uses_tpl_file = (
-            call_tpl_path is not None
-            or (template is None and self._template_path is not None)
-        )
+        has_tpl = template is not None or self._template_bytes is not None or self._template_path is not None
+        uses_tpl_file = call_tpl_path is not None or (template is None and self._template_path is not None)
 
         eff_gk = dict(self._grib_keys)
         if grib_keys:
@@ -3515,17 +3482,27 @@ class GribWriter:
         else:
             eff_dec = int(decimal_scale_factor)
 
-        eff_prec = int(gk_prec) if (precision is _UNSET and gk_prec is not None) else (self._precision if precision is _UNSET else int(precision))
+        eff_prec = (
+            int(gk_prec)
+            if (precision is _UNSET and gk_prec is not None)
+            else (self._precision if precision is _UNSET else int(precision))
+        )
         ed_explicit = (edition is not _UNSET) or (gk_ed is not None) or self._edition_explicit
-        eff_ed = int(gk_ed) if (edition is _UNSET and gk_ed is not None) else (self._edition if edition is _UNSET else int(edition))
+        eff_ed = (
+            int(gk_ed)
+            if (edition is _UNSET and gk_ed is not None)
+            else (self._edition if edition is _UNSET else int(edition))
+        )
         if eff_ed not in (1, 2):
             raise ValueError(f"unsupported GRIB edition {eff_ed!r}, expected 1 or 2")
         if eff_ed == 1 and bundle_submessages:
             raise ValueError("bundle_submessages=True is only supported for GRIB edition 2")
 
         eff_ko = self._merge_key_overrides(key_overrides)
-        var_name = str(da.name) if da.name is not None else (
-            str(da.attrs.get("GRIB_cfVarName") or da.attrs.get("GRIB_shortName") or "unknown")
+        var_name = (
+            str(da.name)
+            if da.name is not None
+            else (str(da.attrs.get("GRIB_cfVarName") or da.attrs.get("GRIB_shortName") or "unknown"))
         )
         if var_name in ("undef",):
             var_name = "unknown"
@@ -3650,9 +3627,7 @@ class GribWriter:
             if not field_metas:
                 continue
             si_list = (
-                prep["tpl_entry_indices"]
-                if prep["tpl_entry_indices"] is not None
-                else prep["sub_indices"]
+                prep["tpl_entry_indices"] if prep["tpl_entry_indices"] is not None else prep["sub_indices"]
             )
             if si_list is not None:
                 use_si = True
@@ -3752,7 +3727,9 @@ class GribWriter:
                     template_bytes=prep["call_tpl_bytes"],
                     template_path=prep["call_tpl_path"],
                     sub_indices=(sub_indices[w_start:w_end] if sub_indices is not None else None),
-                    tpl_entry_indices=(tpl_entry_indices[w_start:w_end] if tpl_entry_indices is not None else None),
+                    tpl_entry_indices=(
+                        tpl_entry_indices[w_start:w_end] if tpl_entry_indices is not None else None
+                    ),
                     match_spec=None,
                     key_overrides=prep["key_overrides"],
                     bundle_submessages=bundle_submessages,

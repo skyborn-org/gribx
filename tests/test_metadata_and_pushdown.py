@@ -224,7 +224,15 @@ def test_specialized_pdts_and_mars_sec2_roundtrip_read(tmp_path: Path) -> None:
     for pdt, extra in [
         (53, {"partitionTable": 1, "partitionNumber": 2}),
         (54, {"partitionTable": 1, "partitionNumber": 1, "perturbationNumber": 4}),
-        (60, {"perturbationNumber": 2, "YearOfModelVersion": 2024, "MonthOfModelVersion": 6, "DayOfModelVersion": 1}),
+        (
+            60,
+            {
+                "perturbationNumber": 2,
+                "YearOfModelVersion": 2024,
+                "MonthOfModelVersion": 6,
+                "DayOfModelVersion": 1,
+            },
+        ),
         (70, {"inputProcessIdentifier": 100, "typeOfPostProcessing": 5}),
         (86, {"totalNumberOfQuantiles": 100, "quantileValue": 95}),
         (91, {"typeOfStatisticalProcessing": 1}),

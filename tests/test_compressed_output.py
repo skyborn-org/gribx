@@ -470,8 +470,8 @@ def test_progress_callable_and_stderr_across_apis(tmp_path: Path) -> None:
     code = f"""
 import gribx
 ds = gribx.open_dataset({str(src)!r}).load()
-gribx.to_grib(ds, {str(tmp_path / 'subproc_prog.grib.zst')!r}, progress=True)
-with gribx.GribWriter({str(tmp_path / 'subproc_gw.grib.gz')!r}, progress=True) as w:
+gribx.to_grib(ds, {str(tmp_path / "subproc_prog.grib.zst")!r}, progress=True)
+with gribx.GribWriter({str(tmp_path / "subproc_gw.grib.gz")!r}, progress=True) as w:
     w.write_array(ds["t"])
 """
     proc = subprocess.run(
@@ -503,9 +503,9 @@ def test_progress_modes_env_overrides_and_validation(tmp_path: Path) -> None:
     script = f"""
 import gribx
 ds = gribx.open_dataset({str(src)!r}).load()
-gribx.to_grib(ds, {str(tmp_path / 'mode_off.grib.zst')!r}, progress="off")
-gribx.to_grib(ds, {str(tmp_path / 'mode_line.grib.zst')!r}, progress="line")
-gribx.to_grib(ds, {str(tmp_path / 'mode_auto.grib.gz')!r}, progress="auto")
+gribx.to_grib(ds, {str(tmp_path / "mode_off.grib.zst")!r}, progress="off")
+gribx.to_grib(ds, {str(tmp_path / "mode_line.grib.zst")!r}, progress="line")
+gribx.to_grib(ds, {str(tmp_path / "mode_auto.grib.gz")!r}, progress="auto")
 """
     p_normal = subprocess.run(
         [sys.executable, "-B", "-c", script],
@@ -536,8 +536,8 @@ gribx.to_grib(ds, {str(tmp_path / 'mode_auto.grib.gz')!r}, progress="auto")
     quiet_script = f"""
 import gribx
 ds = gribx.open_dataset({str(src)!r}).load()
-gribx.to_grib(ds, {str(tmp_path / 'stay_quiet.grib.zst')!r}, progress=False)
-with gribx.GribWriter({str(tmp_path / 'stay_quiet_gw.grib.gz')!r}, progress=False) as w:
+gribx.to_grib(ds, {str(tmp_path / "stay_quiet.grib.zst")!r}, progress=False)
+with gribx.GribWriter({str(tmp_path / "stay_quiet_gw.grib.gz")!r}, progress=False) as w:
     w.write_array(ds["t"])
 """
     p_quiet = subprocess.run(

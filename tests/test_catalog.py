@@ -193,7 +193,9 @@ def test_rust_scanner_compact_tuples_wal_and_btree_indexes(tmp_path: Path) -> No
     batches = gribx._gribx_rs.scan_catalog_files([str(corpus["feb28"]), str(corpus["sfc"])])
     assert len(batches) == 2
     fpath, mtime_ns, fsize, skipped, rows = batches[0]
-    assert fpath == str(corpus["feb28"].resolve()) or os.path.abspath(fpath) == os.path.abspath(corpus["feb28"])
+    assert fpath == str(corpus["feb28"].resolve()) or os.path.abspath(fpath) == os.path.abspath(
+        corpus["feb28"]
+    )
     assert isinstance(mtime_ns, int)
     assert fsize == corpus["feb28"].stat().st_size
     assert skipped == ()
@@ -272,7 +274,9 @@ def test_mars_predicate_pushdown_fieldlist_and_xarray(tmp_path: Path) -> None:
         # Convenience GribCatalog.open_dataset
         ds2 = cat.open_dataset(shortName="t", levtype="pl", level="500/850", date="20240229", step=6)
         assert ds2["t"].shape == (2, 5, 8)
-        np.testing.assert_allclose(ds2["t"].sel(isobaricInhPa=500).to_numpy().ravel(), _make_field_values(275.0), atol=1e-2)
+        np.testing.assert_allclose(
+            ds2["t"].sel(isobaricInhPa=500).to_numpy().ravel(), _make_field_values(275.0), atol=1e-2
+        )
 
         # Invalid calendar date / stride 0 raise ValueError
         with pytest.raises(ValueError, match="calendar"):
@@ -308,7 +312,9 @@ def test_incremental_update_skip_rescan_and_prune(tmp_path: Path) -> None:
         (data_dir / "day_20240303.grib2").write_bytes(new_msg)
         corpus["sfc"].write_bytes(
             corpus["sfc"].read_bytes()
-            + _encode_msg(short_name="2t", date=20240229, type_of_level="heightAboveGround", level=2.0, seed=295.0)
+            + _encode_msg(
+                short_name="2t", date=20240229, type_of_level="heightAboveGround", level=2.0, seed=295.0
+            )
         )
         # Bump mtime explicitly to guarantee mtime_ns differs even on coarse clocks
         st = corpus["sfc"].stat()
@@ -318,7 +324,7 @@ def test_incremental_update_skip_rescan_and_prune(tmp_path: Path) -> None:
         rep1 = cat.update(data_dir)
         assert rep1["scanned"] == 2  # modified sfc + new mar03
         assert rep1["skipped"] == 3  # feb28, feb29, mar01 untouched
-        assert rep1["pruned"] == 1   # mar02 deleted
+        assert rep1["pruned"] == 1  # mar02 deleted
         assert rep1["total_files"] == 5
         # 17 - 4 (mar02) + 1 (mar03) + 1 (extra sfc msg) = 15
         assert rep1["total_messages"] == 15
@@ -401,7 +407,9 @@ def test_cli_catalog_build_update_ls_query(tmp_path: Path) -> None:
     assert len(ls_rows) == 8
 
     # 3. query (--count, --json, and GRIB export -o)
-    res_cnt = _run_cli("catalog", "query", str(db_path), "-w", "date=20240228/to/20240229,param=t", "--count", "--json")
+    res_cnt = _run_cli(
+        "catalog", "query", str(db_path), "-w", "date=20240228/to/20240229,param=t", "--count", "--json"
+    )
     assert json.loads(res_cnt.stdout)["count"] == 6
 
     out_grib = tmp_path / "subset.grib2"

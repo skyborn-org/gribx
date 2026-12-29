@@ -25,7 +25,16 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
@@ -223,6 +232,8 @@ def _resolve_effective_chunk_bytes(max_chunk_bytes: int) -> int:
         except (ImportError, AttributeError, RuntimeError):
             return max(1, min(chunk_b, int(mem)))
     return chunk_b
+
+
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 _TRANSIENT_TRANSPORT_ERRORS = (
     ConnectionResetError,
@@ -322,9 +333,7 @@ def to_virtual_references(
 ) -> str:
     """Build a Kerchunk v1 / VirtualiZarr JSON document from remote index or chunk-ref entries."""
     specs_list = list(specs) if specs is not None else None
-    return _gribx_rs.build_virtual_references_json(
-        entries, specs_list, default_url=url, jump_info=jump_info
-    )
+    return _gribx_rs.build_virtual_references_json(entries, specs_list, default_url=url, jump_info=jump_info)
 
 
 def _effective_timeout(connect_timeout: float, read_timeout: float) -> float:
@@ -529,9 +538,7 @@ class _HttpKeepAliveClient:
                                 conn.close()
 
                             if status == 301 and not s3_redirected:
-                                rewritten = _rewrite_s3_region_redirect(
-                                    current_url, status, resp_headers
-                                )
+                                rewritten = _rewrite_s3_region_redirect(current_url, status, resp_headers)
                                 if rewritten is not None:
                                     self._remember_redirect(current_url, rewritten)
                                     current_url = rewritten
@@ -542,9 +549,7 @@ class _HttpKeepAliveClient:
                                 break
                             if status in _TRANSIENT_HTTP_STATUSES:
                                 if attempt < retries:
-                                    delay = _compute_retry_delay(
-                                        attempt, retry_backoff, resp_headers
-                                    )
+                                    delay = _compute_retry_delay(attempt, retry_backoff, resp_headers)
                                     if delay > 0.0:
                                         time.sleep(delay)
                                     attempt += 1
@@ -603,9 +608,7 @@ class _HttpKeepAliveClient:
             try:
                 with self._opener.open(req, timeout=self.timeout) as resp:
                     status = int(getattr(resp, "status", 200))
-                    resp_headers = (
-                        {k.lower(): v for k, v in resp.headers.items()} if resp.headers else {}
-                    )
+                    resp_headers = {k.lower(): v for k, v in resp.headers.items()} if resp.headers else {}
                     body = b"" if method == "HEAD" else resp.read()
                 if status == 200 and "content-length" not in resp_headers and body:
                     resp_headers["content-length"] = str(len(body))
@@ -703,9 +706,7 @@ def _fetch_http_sync_with_meta(
         try:
             with opener.open(req, timeout=timeout) as resp:
                 status = int(getattr(resp, "status", 200))
-                resp_headers = (
-                    {k.lower(): v for k, v in resp.headers.items()} if resp.headers else {}
-                )
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()} if resp.headers else {}
                 body = b"" if method == "HEAD" else resp.read()
             if status == 200 and "content-length" not in resp_headers and body:
                 resp_headers["content-length"] = str(len(body))
@@ -852,11 +853,7 @@ def _invoke_sync_fetcher(
 ) -> bytes:
     resolved = resolve_remote_url(url)
     has_headers, has_timeout, has_byte_range, has_range_header, pos_count = _analyze_fetcher(fetcher)
-    headers = (
-        {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"}
-        if byte_range is not None
-        else None
-    )
+    headers = {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"} if byte_range is not None else None
     kwargs: dict[str, Any] = {}
     if has_headers:
         kwargs["headers"] = headers
@@ -893,11 +890,7 @@ async def _invoke_async_fetcher(
     if inspect.iscoroutinefunction(fetcher):
         resolved = resolve_remote_url(url)
         has_headers, has_timeout, has_byte_range, has_range_header, pos_count = _analyze_fetcher(fetcher)
-        headers = (
-            {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"}
-            if byte_range is not None
-            else None
-        )
+        headers = {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"} if byte_range is not None else None
         kwargs: dict[str, Any] = {}
         if has_headers:
             kwargs["headers"] = headers
@@ -1020,9 +1013,7 @@ async def _consume_async_session_response(
         status_raw = getattr(resp, "status_code", None)
     status = 200 if status_raw is None else int(status_raw)
     raw_hdrs = getattr(resp, "headers", None)
-    resp_headers = (
-        {str(k).lower(): str(v) for k, v in raw_hdrs.items()} if raw_hdrs else {}
-    )
+    resp_headers = {str(k).lower(): str(v) for k, v in raw_hdrs.items()} if raw_hdrs else {}
     if status == 301 or status in _TRANSIENT_HTTP_STATUSES:
         return b"", status, resp_headers, resp
     resp.raise_for_status()
@@ -1163,6 +1154,7 @@ def _compile_entry_matcher(
         is_pred_callable = callable(raw_target)
         pred = raw_target if is_pred_callable else _compile_mars_matcher(key, raw_target)
         if key in ("shortName", "short_name", "param"):
+
             def _chk_param(
                 entry: Mapping[str, Any],
                 attrs: Mapping[str, Any],
@@ -1176,15 +1168,19 @@ def _compile_entry_matcher(
                         sn is None and pid is not None and bool(_pred(int(pid)))
                     )
                 return bool(_pred(sn) or (pid is not None and _pred(int(pid))))
+
             checks.append(_chk_param)
         elif key in ("paramId", "param_id"):
+
             def _chk_pid(entry: Mapping[str, Any], attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
                 val = entry.get("param_id")
                 if val is None:
                     val = attrs.get("paramId")
                 return val is not None and bool(_pred(int(val)))
+
             checks.append(_chk_pid)
         elif key in ("typeOfLevel", "type_of_level", "levtype"):
+
             def _chk_tol(
                 entry: Mapping[str, Any],
                 attrs: Mapping[str, Any],
@@ -1195,13 +1191,16 @@ def _compile_entry_matcher(
                 if _is_cb:
                     return val is not None and bool(_pred(val))
                 return bool(_pred(val))
+
             checks.append(_chk_tol)
         elif key in ("level", "levelist"):
+
             def _chk_lvl(entry: Mapping[str, Any], attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
                 val = entry.get("level")
                 if val is None:
                     val = attrs.get("levelist") if attrs.get("levelist") is not None else attrs.get("level")
                 return val is not None and bool(_pred(float(val)))
+
             checks.append(_chk_lvl)
         elif key in ("dataDate", "date"):
             raw_choices = (
@@ -1209,9 +1208,7 @@ def _compile_entry_matcher(
                 if (not is_pred_callable and isinstance(raw_target, (list, tuple, set)))
                 else ([] if is_pred_callable else [raw_target])
             )
-            norm_date_choices = {
-                tok for c in raw_choices if (tok := _normalize_date_token(c)) is not None
-            }
+            norm_date_choices = {tok for c in raw_choices if (tok := _normalize_date_token(c)) is not None}
 
             def _chk_date(
                 entry: Mapping[str, Any],
@@ -1238,6 +1235,7 @@ def _compile_entry_matcher(
                     if norm_val.isdigit() and bool(_pred(int(norm_val))):
                         return True
                 return False
+
             checks.append(_chk_date)
         elif key in ("dataTime", "time"):
             choices = (
@@ -1270,6 +1268,7 @@ def _compile_entry_matcher(
 
             checks.append(_chk_time)
         elif key in ("step", "endStep", "startStep", "stepRange"):
+
             def _chk_step(
                 entry: Mapping[str, Any],
                 attrs: Mapping[str, Any],
@@ -1286,18 +1285,20 @@ def _compile_entry_matcher(
                     return False
                 if _is_cb:
                     return bool(_pred(val))
-                return bool(_pred(val)) or (
-                    isinstance(val, str) and val.isdigit() and bool(_pred(int(val)))
-                )
+                return bool(_pred(val)) or (isinstance(val, str) and val.isdigit() and bool(_pred(int(val))))
+
             checks.append(_chk_step)
         elif key == "number":
+
             def _chk_num(entry: Mapping[str, Any], attrs: Mapping[str, Any], _pred: Any = pred) -> bool:
                 val = entry.get("number")
                 if val is None:
                     val = attrs.get("number")
                 return val is not None and bool(_pred(int(val)))
+
             checks.append(_chk_num)
         else:
+
             def _chk_attr(
                 entry: Mapping[str, Any],
                 attrs: Mapping[str, Any],
@@ -1308,6 +1309,7 @@ def _compile_entry_matcher(
                 if val is None:
                     val = entry.get(_key)
                 return val is not None and bool(_pred(val))
+
             checks.append(_chk_attr)
 
     checks_tuple = tuple(checks)
@@ -1616,14 +1618,11 @@ def _collect_optional_int_axis(
     whenever any variable mixes ``None`` and defined integer coordinates.
     """
     group_list = [list(metas) for metas in groups]
-    defined = sorted(
-        {val for metas in group_list for m in metas if (val := extractor(m)) is not None}
-    )
+    defined = sorted({val for metas in group_list for m in metas if (val := extractor(m)) is not None})
     if not defined:
         return [], [], {}
     has_mixed_none = any(
-        any(extractor(m) is None for m in metas)
-        and any(extractor(m) is not None for m in metas)
+        any(extractor(m) is None for m in metas) and any(extractor(m) is not None for m in metas)
         for metas in group_list
     )
     if has_mixed_none:
@@ -1712,18 +1711,12 @@ def _build_dataset_from_sliced_messages(
     # never collide on differing coordinate lengths or silently mislabel shifted axes.
     var_meta_groups = [[m for m, _ in items] for items in by_var.values()]
     all_number_keys, all_numbers, number_map = _collect_optional_int_axis(var_meta_groups, _msg_number)
-    all_dir_keys, all_directions, direction_map = _collect_optional_int_axis(
-        var_meta_groups, _msg_direction
-    )
+    all_dir_keys, all_directions, direction_map = _collect_optional_int_axis(var_meta_groups, _msg_direction)
     all_freq_keys, all_frequencies, frequency_map = _collect_optional_int_axis(
         var_meta_groups, _msg_frequency
     )
-    all_times = sorted(
-        {hypercube.from_grib_date_time(m) for items in by_var.values() for m, _ in items}
-    )
-    all_steps = sorted(
-        {hypercube.from_grib_step(m) for items in by_var.values() for m, _ in items}
-    )
+    all_times = sorted({hypercube.from_grib_date_time(m) for items in by_var.values() for m, _ in items})
+    all_steps = sorted({hypercube.from_grib_step(m) for items in by_var.values() for m, _ in items})
 
     var_tol: dict[str, str] = {}
     tol_level_sets: dict[str, set[float]] = {}
@@ -1801,15 +1794,9 @@ def _build_dataset_from_sliced_messages(
             if is_auto_dtype
             else values_dtype
         )
-        var_has_number = len(all_number_keys) > 1 and any(
-            _msg_number(m) is not None for m, _ in items
-        )
-        var_has_dir = len(all_dir_keys) > 1 and any(
-            _msg_direction(m) is not None for m, _ in items
-        )
-        var_has_freq = len(all_freq_keys) > 1 and any(
-            _msg_frequency(m) is not None for m, _ in items
-        )
+        var_has_number = len(all_number_keys) > 1 and any(_msg_number(m) is not None for m, _ in items)
+        var_has_dir = len(all_dir_keys) > 1 and any(_msg_direction(m) is not None for m, _ in items)
+        var_has_freq = len(all_freq_keys) > 1 and any(_msg_frequency(m) is not None for m, _ in items)
 
         lead_dims: list[str] = []
         lead_shape: list[int] = []
@@ -1888,11 +1875,7 @@ def _build_dataset_from_sliced_messages(
         attrs["coordinates"] = " ".join(coord_keys)
         xr_vars[vname] = xr.Variable(tuple(lead_dims) + geo_dims, out_arr, attrs)
 
-    global_attrs = {
-        f"GRIB_{k}": first_meta[k]
-        for k in hypercube.GLOBAL_ATTRIBUTES_KEYS
-        if k in first_meta
-    }
+    global_attrs = {f"GRIB_{k}": first_meta[k] for k in hypercube.GLOBAL_ATTRIBUTES_KEYS if k in first_meta}
     global_attrs["Conventions"] = "CF-1.7"
     decoded_vars, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
         xr_vars,
@@ -2159,17 +2142,20 @@ def _plan_sliced_pull(
     resolved_ji: Mapping[int, Any] | None = None,
     prefer_local: bool = False,
     definitions_path: list[str] | None = None,
-) -> tuple[
-    list[dict[str, Any]],
-    list[tuple[int, int]],
-    dict[str, Any],
-    list[list[dict[str, Any]]],
-    list[tuple[int, int]],
-    list[dict[str, Any]],
-    dict[tuple[int, int], bytes],
-    int,
-    str,
-] | None:
+) -> (
+    tuple[
+        list[dict[str, Any]],
+        list[tuple[int, int]],
+        dict[str, Any],
+        list[list[dict[str, Any]]],
+        list[tuple[int, int]],
+        list[dict[str, Any]],
+        dict[tuple[int, int], bytes],
+        int,
+        str,
+    ]
+    | None
+):
     ji_map = resolved_ji or {}
     inspected: list[dict[str, Any]] = []
     for i in range(len(matched)):
@@ -2257,9 +2243,7 @@ def _plan_sliced_pull(
                 span_id_map.append((msg_i, slice_j))
                 all_spans.append((sid, base_off + rel, blen))
 
-    coalesced_data = coalesce_ranges(
-        all_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
-    )
+    coalesced_data = coalesce_ranges(all_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes)
     prefix_strat = "bitmap_" if has_bitmap else ""
     if has_ccsds:
         strategy = f"{prefix_strat}ccsds_rsi_jump"
@@ -2331,9 +2315,7 @@ def _decode_sliced_pull(
                 var_needs_f64[vname] = True
             else:
                 var_needs_f64.setdefault(vname, False)
-        msg_dtypes = [
-            "float64" if var_needs_f64[vname] else "float32" for vname in msg_vnames
-        ]
+        msg_dtypes = ["float64" if var_needs_f64[vname] else "float32" for vname in msg_vnames]
     else:
         msg_dtypes = [dtype_str] * matched_len
 
@@ -2477,9 +2459,7 @@ def _coalesce_tail_spans(
             tail_spans.append((i, int(e["offset"]) + len(prefixes[i]), int(e["length"]) - len(prefixes[i])))
     if not tail_spans:
         return []
-    return coalesce_ranges(
-        tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
-    )
+    return coalesce_ranges(tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes)
 
 
 def _finalize_tail_fallback(
@@ -2648,10 +2628,7 @@ def _open_from_chunks_and_slice(
             e.get("sub_index") is not None
             or (
                 isinstance(e.get("attrs"), Mapping)
-                and (
-                    e["attrs"].get("sub_index") is not None
-                    or isinstance(e["attrs"].get("wgrib_msg"), str)
-                )
+                and (e["attrs"].get("sub_index") is not None or isinstance(e["attrs"].get("wgrib_msg"), str))
             )
             for e in matched_entries
         )
@@ -2689,9 +2666,7 @@ def _open_from_chunks_and_slice(
             allowed_set = set(allowed_indices)
     elif callable(filter_by_keys):
         matcher = _compile_entry_matcher(filter_by_keys)
-        allowed_set = {
-            m_idx for m_idx, meta in enumerate(grib_index.metadata()) if matcher(meta)
-        }
+        allowed_set = {m_idx for m_idx, meta in enumerate(grib_index.metadata()) if matcher(meta)}
 
     if allowed_set is not None or (fbk_map and has_explicit_sub_info):
         index_keys = [
@@ -3163,7 +3138,9 @@ def _validate_probe_args(
 ) -> tuple[int | Literal["auto"] | None, int, int]:
     if stride_bytes is not None and stride_bytes != "auto":
         if isinstance(stride_bytes, bool) or not isinstance(stride_bytes, int) or stride_bytes <= 0:
-            raise ValueError(f"stride_bytes must be a positive integer, 'auto', or None, got {stride_bytes!r}")
+            raise ValueError(
+                f"stride_bytes must be a positive integer, 'auto', or None, got {stride_bytes!r}"
+            )
     p_bytes = int(probe_bytes)
     if p_bytes < 64:
         raise ValueError(f"probe_bytes must be >= 64, got {probe_bytes!r}")
@@ -3200,7 +3177,9 @@ def _probe_remote_index_sync_impl(
             return b""
         return fetch_obj_range((off, end))
 
-    def probe_at(off: int, msg_index: int, *, allow_pad_skip: bool = False) -> tuple[dict[str, Any] | None, bytes]:
+    def probe_at(
+        off: int, msg_index: int, *, allow_pad_skip: bool = False
+    ) -> tuple[dict[str, Any] | None, bytes]:
         hdr = fetch_window(off, probe_bytes)
         if not hdr:
             return None, b""
@@ -3259,9 +3238,7 @@ def _probe_remote_index_sync_impl(
             for s_idx in sorted({idx for idx in (1, n_slots // 2, n_slots - 1) if 0 < idx < n_slots}):
                 magic = fetch_window(s_idx * fixed_stride, 4)
                 if magic != b"GRIB":
-                    raise ValueError(
-                        f"expected GRIB magic at slot {s_idx} (offset {s_idx * fixed_stride})"
-                    )
+                    raise ValueError(f"expected GRIB magic at slot {s_idx} (offset {s_idx * fixed_stride})")
     elif stride_bytes == "auto" and total_bytes is not None:
         tail0 = hdr0[msg0_len:] if len(hdr0) > msg0_len else b""
         if len(tail0) < 4:
@@ -3351,7 +3328,10 @@ def _probe_remote_index_sync_impl(
             template.append(ent)
 
         first_b1 = get_slot(slots_per_time)
-        if _regular_var_key(first_b1) != _regular_var_key(template[0]) or first_b1["length"] != template[0]["length"]:
+        if (
+            _regular_var_key(first_b1) != _regular_var_key(template[0])
+            or first_b1["length"] != template[0]["length"]
+        ):
             raise ValueError("irregular inner variable cycle at second time block")
         predict_time = _compute_time_progression(t0, _regular_time_key(first_b1))
 
@@ -3602,7 +3582,9 @@ async def _probe_remote_index_async_impl(
             return entries, get_total_bytes()
 
         if n_slots <= max_probe_messages:
-            rest = await asyncio.gather(*(probe_at(s_idx * fixed_stride, s_idx) for s_idx in range(1, n_slots)))
+            rest = await asyncio.gather(
+                *(probe_at(s_idx * fixed_stride, s_idx) for s_idx in range(1, n_slots))
+            )
             entries = [entry0] + [ent for ent, _ in rest if ent is not None]
             return entries, total_bytes
 
@@ -3663,7 +3645,10 @@ async def _probe_remote_index_async_impl(
                 raise ValueError(f"irregular time key at slot {j} within first block")
 
         first_b1 = await get_slot(slots_per_time)
-        if _regular_var_key(first_b1) != _regular_var_key(template[0]) or first_b1["length"] != template[0]["length"]:
+        if (
+            _regular_var_key(first_b1) != _regular_var_key(template[0])
+            or first_b1["length"] != template[0]["length"]
+        ):
             raise ValueError("irregular inner variable cycle at second time block")
         predict_time = _compute_time_progression(t0, _regular_time_key(first_b1))
 
@@ -4103,10 +4088,7 @@ def open_remote(
             observed_total=observed_total,
         )
         is_sliced = lat_slice is not None or lon_slice is not None
-        matched = [
-            dict(e)
-            for e in _deduplicate_matched_spans(matched_raw, include_sub_index=is_sliced)
-        ]
+        matched = [dict(e) for e in _deduplicate_matched_spans(matched_raw, include_sub_index=is_sliced)]
         msg_total_bytes = sum(int(e["length"]) for e in matched)
         eff_chunk_bytes = _resolve_effective_chunk_bytes(max_chunk_bytes)
         avg_msg_bytes = msg_total_bytes // max(1, len(matched))
@@ -4159,9 +4141,7 @@ def open_remote(
         prefix_coalesced = coalesce_ranges(
             prefix_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes
         )
-        pref_buffers = [
-            fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in prefix_coalesced
-        ]
+        pref_buffers = [fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in prefix_coalesced]
         bytes_read = sum(len(b) for b in pref_buffers)
         prefixes = _extract_coalesced_items(prefix_coalesced, pref_buffers)
 
@@ -4172,9 +4152,7 @@ def open_remote(
             bmp_coalesced = coalesce_ranges(
                 bmp_tail_spans, max_gap_bytes=max_gap_bytes, max_chunk_bytes=eff_chunk_bytes
             )
-            bmp_buffers = [
-                fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in bmp_coalesced
-            ]
+            bmp_buffers = [fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in bmp_coalesced]
             bytes_read += sum(len(b) for b in bmp_buffers)
             bmp_tails = _extract_coalesced_items(bmp_coalesced, bmp_buffers)
             if not bmp_tails:
@@ -4194,9 +4172,7 @@ def open_remote(
             definitions_path=defs_list,
         )
         if plan is not None:
-            data_buffers = [
-                fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in plan[5]
-            ]
+            data_buffers = [fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in plan[5]]
             return _finalize_sliced_pull(
                 matched,
                 plan,
@@ -4218,9 +4194,7 @@ def open_remote(
             max_gap_bytes=max_gap_bytes,
             max_chunk_bytes=eff_chunk_bytes,
         )
-        tail_buffers = [
-            fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in tail_coalesced
-        ]
+        tail_buffers = [fetch(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in tail_coalesced]
         return _finalize_tail_fallback(
             matched,
             prefixes,
@@ -4346,10 +4320,7 @@ async def open_remote_async(
         observed_total=observed_total,
     )
     is_sliced = lat_slice is not None or lon_slice is not None
-    matched = [
-        dict(e)
-        for e in _deduplicate_matched_spans(matched_raw, include_sub_index=is_sliced)
-    ]
+    matched = [dict(e) for e in _deduplicate_matched_spans(matched_raw, include_sub_index=is_sliced)]
     msg_total_bytes = sum(int(e["length"]) for e in matched)
     avg_msg_bytes = msg_total_bytes // max(1, len(matched))
     window = _resolve_remote_window(
@@ -4518,9 +4489,7 @@ def _validate_downloaded_message(
     if validate:
         rep = _gribx_rs.validate_grib_bytes(mv, strict=strict)
         if not rep.get("valid", False) or int(rep.get("message_count", 0)) != 1:
-            raise ValueError(
-                f"GRIB validation failed at offset {entry['offset']}: {rep.get('issues', [])!r}"
-            )
+            raise ValueError(f"GRIB validation failed at offset {entry['offset']}: {rep.get('issues', [])!r}")
     if entry.get("_inferred"):
         pref_len = min(ln, max(probe_bytes, 4096))
         pref = bytes(mv[:pref_len])
@@ -4622,9 +4591,7 @@ def _build_transfer_stats(
     if full_object_bytes is not None:
         saved = max(0, int(full_object_bytes) - int(downloaded_bytes))
         bytes_saved: int | None = saved
-        savings_ratio: float | None = (
-            (saved / full_object_bytes) if full_object_bytes > 0 else 0.0
-        )
+        savings_ratio: float | None = (saved / full_object_bytes) if full_object_bytes > 0 else 0.0
     else:
         bytes_saved = None
         savings_ratio = None
@@ -4954,13 +4921,11 @@ def _import_optional_package(
         mod = importlib.import_module(module_name)
     except ImportError as exc:
         raise ImportError(
-            f"Optional dependency {pkg!r} is required for {feature}. "
-            f"Install it with: pip install {pkg}"
+            f"Optional dependency {pkg!r} is required for {feature}. Install it with: pip install {pkg}"
         ) from exc
     if mod is None:
         raise ImportError(
-            f"Optional dependency {pkg!r} is required for {feature}. "
-            f"Install it with: pip install {pkg}"
+            f"Optional dependency {pkg!r} is required for {feature}. Install it with: pip install {pkg}"
         )
     return mod
 
@@ -5225,7 +5190,9 @@ class GribManifestStore(MutableMapping[str, bytes]):
             v3_served = dict(meta)
             if self._decode_chunks and name in self._data_grid_shapes:
                 v3_served["codecs"] = [{"name": "bytes", "configuration": {"endian": "little"}}]
-            self._meta_bytes[f"{name}/zarr.json"] = json.dumps(v3_served, separators=(",", ":")).encode("utf-8")
+            self._meta_bytes[f"{name}/zarr.json"] = json.dumps(v3_served, separators=(",", ":")).encode(
+                "utf-8"
+            )
             v2_arr = self._array_v2_meta[name]
             v2_att = self._array_v2_attrs[name]
             self._meta_bytes[f"{name}/.zarray"] = json.dumps(v2_arr, separators=(",", ":")).encode("utf-8")
@@ -5253,8 +5220,7 @@ class GribManifestStore(MutableMapping[str, bytes]):
             "node_type": "group",
             "arrays": {k: dict(v) for k, v in self.arrays.items()},
             "manifest": {
-                var: {ck: dict(ref) for ck, ref in cmap.items()}
-                for var, cmap in self.manifest.items()
+                var: {ck: dict(ref) for ck, ref in cmap.items()} for var, cmap in self.manifest.items()
             },
             "missing_chunks": {k: list(v) for k, v in self.missing_chunks.items()},
             "codec_descriptors": {k: dict(v) for k, v in self.codec_descriptors.items()},
@@ -5274,7 +5240,9 @@ class GribManifestStore(MutableMapping[str, bytes]):
         offset = int(ref["offset"])
         length = int(ref["length"])
         if offset < 0 or length <= 0:
-            raise ValueError(f"invalid chunk byte range offset={offset}, length={length} for {var_name}/{chunk_key}")
+            raise ValueError(
+                f"invalid chunk byte range offset={offset}, length={length} for {var_name}/{chunk_key}"
+            )
 
         local_path = _local_path_from_uri(location)
         if local_path is not None:
@@ -5329,7 +5297,9 @@ class GribManifestStore(MutableMapping[str, bytes]):
 
         ref = self.get_chunk_ref(var_name, chunk_key)
         if ref is None:
-            dot = chunk_key if isinstance(chunk_key, str) else _chunk_dot_key(tuple(int(c) for c in chunk_key))
+            dot = (
+                chunk_key if isinstance(chunk_key, str) else _chunk_dot_key(tuple(int(c) for c in chunk_key))
+            )
             if dot in self.missing_chunks.get(var_name, ()):
                 return np.full(chunk_shape, np.nan, dtype=np_dt)
             raise KeyError(f"unknown chunk {var_name}/{dot}")
@@ -5340,7 +5310,9 @@ class GribManifestStore(MutableMapping[str, bytes]):
 
         sub_index = int(ref.get("sub_index", 0))
         codec_desc = self.codec_descriptors.get(var_name, {})
-        alt_scan = bool(ref.get("apply_alternative_row_scan", codec_desc.get("apply_alternative_row_scan", False)))
+        alt_scan = bool(
+            ref.get("apply_alternative_row_scan", codec_desc.get("apply_alternative_row_scan", False))
+        )
         idx = _gribx_rs.GribIndex.from_bytes(
             raw,
             prefer_local=self._prefer_local,
@@ -5428,7 +5400,9 @@ class GribManifestStore(MutableMapping[str, bytes]):
             if self.get_chunk_ref(var_name, dot_key) is None:
                 return None
             return self.read_chunk_bytes(var_name, dot_key)
-        if self.get_chunk_ref(var_name, dot_key) is None and dot_key not in self.missing_chunks.get(var_name, ()):
+        if self.get_chunk_ref(var_name, dot_key) is None and dot_key not in self.missing_chunks.get(
+            var_name, ()
+        ):
             return None
         arr = self.decode_chunk(var_name, dot_key)
         return bytes(arr.tobytes(order="C"))
@@ -5476,7 +5450,11 @@ class GribManifestStore(MutableMapping[str, bytes]):
                 keys.append(k)
         for var_name, cmap in self.manifest.items():
             for dot_key in cmap:
-                coords = tuple(int(p) for p in dot_key.split(".")) if dot_key != "0" or self._data_grid_shapes.get(var_name) else ()
+                coords = (
+                    tuple(int(p) for p in dot_key.split("."))
+                    if dot_key != "0" or self._data_grid_shapes.get(var_name)
+                    else ()
+                )
                 keys.append(_chunk_v2_key(var_name, coords))
         return keys
 
@@ -5532,7 +5510,9 @@ def _wrap_zarr_v3_store(manifest_store: GribManifestStore) -> Any:
             if self._is_v2_meta_key(key):
                 return None
             if prototype is None:
-                buf_mod = _import_optional_package("zarr.core.buffer", feature="Zarr v3 Store", package_name="zarr")
+                buf_mod = _import_optional_package(
+                    "zarr.core.buffer", feature="Zarr v3 Store", package_name="zarr"
+                )
                 prototype = buf_mod.default_buffer_prototype()
             try:
                 raw = self._inner[key]
@@ -5689,8 +5669,6 @@ def _build_manifest_from_local_files(
     )
 
 
-
-
 def _assemble_manifest_from_records(
     records: list[dict[str, Any]],
     *,
@@ -5738,9 +5716,7 @@ def _assemble_manifest_from_records(
                 geo_shape = (n_pts,)
 
         if any(int(d) <= 0 for d in geo_shape):
-            raise ValueError(
-                f"invalid non-positive spatial shape {geo_shape!r} for variable {vname!r}"
-            )
+            raise ValueError(f"invalid non-positive spatial shape {geo_shape!r} for variable {vname!r}")
         sig = (str(meta.get("md5GridSection") or ""), geo_shape, geo_dims)
         if shared_grid_sig is not None and shared_grid_sig != sig:
             raise ValueError(
@@ -5754,9 +5730,7 @@ def _assemble_manifest_from_records(
 
     var_meta_groups = [[r["meta"] for r in recs] for recs in by_var.values()]
     all_number_keys, all_numbers, number_map = _collect_optional_int_axis(var_meta_groups, _msg_number)
-    all_dir_keys, all_directions, direction_map = _collect_optional_int_axis(
-        var_meta_groups, _msg_direction
-    )
+    all_dir_keys, all_directions, direction_map = _collect_optional_int_axis(var_meta_groups, _msg_direction)
     all_freq_keys, all_frequencies, frequency_map = _collect_optional_int_axis(
         var_meta_groups, _msg_frequency
     )
@@ -5972,15 +5946,9 @@ def _assemble_manifest_from_records(
     for vname, recs in by_var.items():
         tol = var_tol[vname]
         levels = all_levels_by_tol[tol]
-        var_has_number = len(all_number_keys) > 1 and any(
-            _msg_number(r["meta"]) is not None for r in recs
-        )
-        var_has_dir = len(all_dir_keys) > 1 and any(
-            _msg_direction(r["meta"]) is not None for r in recs
-        )
-        var_has_freq = len(all_freq_keys) > 1 and any(
-            _msg_frequency(r["meta"]) is not None for r in recs
-        )
+        var_has_number = len(all_number_keys) > 1 and any(_msg_number(r["meta"]) is not None for r in recs)
+        var_has_dir = len(all_dir_keys) > 1 and any(_msg_direction(r["meta"]) is not None for r in recs)
+        var_has_freq = len(all_freq_keys) > 1 and any(_msg_frequency(r["meta"]) is not None for r in recs)
 
         lead_dims: list[str] = []
         lead_shape: list[int] = []
@@ -6346,7 +6314,11 @@ def _build_manifest_from_virtual_refs(
             v2_dt = str(zarr_meta.get("dtype") or default_v2_dt)
             v3_dt = _zarr_v3_dtype_from_v2(v2_dt, default_v3_dt)
             filters = zarr_meta.get("filters")
-            codec_id = str(filters[0]["id"]) if isinstance(filters, list) and filters and isinstance(filters[0], Mapping) else "gribx.grib2"
+            codec_id = (
+                str(filters[0]["id"])
+                if isinstance(filters, list) and filters and isinstance(filters[0], Mapping)
+                else "gribx.grib2"
+            )
         else:
             shape, chunks = _infer_shape_from_chunk_keys(chunks_map)
             v2_dt = default_v2_dt
@@ -6479,9 +6451,7 @@ def to_zarr_manifest_store(
         )
 
     defs_list = defs_list_or_none(definitions_path)
-    specs_dicts: list[dict[str, Any]] | None = (
-        [dict(s) for s in specs] if specs is not None else None
-    )
+    specs_dicts: list[dict[str, Any]] | None = [dict(s) for s in specs] if specs is not None else None
 
     store: GribManifestStore
     vrefs_json: str | None = None
@@ -6623,14 +6593,16 @@ def _resolve_icechunk_repository(
                     if (pfx := _virtual_chunk_prefix_from_uri(str(ref["path"]))) is not None
                 }
             )
-            if prefixes and hasattr(icechunk, "VirtualChunkContainer") and hasattr(config, "set_virtual_chunk_container"):
+            if (
+                prefixes
+                and hasattr(icechunk, "VirtualChunkContainer")
+                and hasattr(config, "set_virtual_chunk_container")
+            ):
                 for pfx in prefixes:
                     if pfx.startswith("file://"):
                         local_dir = _local_path_from_uri(pfx)
                         cont_store = (
-                            icechunk.local_filesystem_store(local_dir)
-                            if local_dir is not None
-                            else None
+                            icechunk.local_filesystem_store(local_dir) if local_dir is not None else None
                         )
                     else:
                         cont_store = icechunk.http_store(pfx) if hasattr(icechunk, "http_store") else None
@@ -6783,9 +6755,9 @@ def commit_to_icechunk(
         if meta_key.endswith("/zarr.json"):
             arr_name = meta_key[: -len("/zarr.json")]
             if arr_name in manifest_store._data_grid_shapes and arr_name in manifest_store.arrays:
-                payload_bytes = json.dumps(
-                    manifest_store.arrays[arr_name], separators=(",", ":")
-                ).encode("utf-8")
+                payload_bytes = json.dumps(manifest_store.arrays[arr_name], separators=(",", ":")).encode(
+                    "utf-8"
+                )
         _write_meta_bytes(meta_key, payload_bytes)
 
     committed_chunks = 0
@@ -6877,9 +6849,7 @@ def _format_sigv4_timestamp(
     if isinstance(timestamp, str):
         ts = timestamp.strip()
         if len(ts) != 16 or ts[8] != "T" or not ts.endswith("Z"):
-            raise ValueError(
-                f"timestamp string must match YYYYMMDDTHHMMSSZ, got {timestamp!r}"
-            )
+            raise ValueError(f"timestamp string must match YYYYMMDDTHHMMSSZ, got {timestamp!r}")
         return ts, ts[:8]
     dt = (
         timestamp.replace(tzinfo=datetime.timezone.utc)
@@ -6897,10 +6867,7 @@ def _canonical_uri(path: str, *, service: str) -> str:
         # S3 preserves path segments without dot/slash collapsing; encode each
         # segment individually so '%2F' inside an object key stays '%2F'.
         raw = path if path.startswith("/") else f"/{path}"
-        return "/".join(
-            urllib.parse.quote(urllib.parse.unquote(seg), safe="-_.~")
-            for seg in raw.split("/")
-        )
+        return "/".join(urllib.parse.quote(urllib.parse.unquote(seg), safe="-_.~") for seg in raw.split("/"))
     # Non-S3 SigV4: collapse leading '//' (posixpath.normpath keeps leading '//'
     # per POSIX), normalize segments, and URI-encode each segment twice.
     norm_in = "/" + path.lstrip("/") if path.startswith("/") else path
@@ -6909,13 +6876,16 @@ def _canonical_uri(path: str, *, service: str) -> str:
         norm = f"{norm}/"
     if not norm.startswith("/"):
         norm = f"/{norm}"
-    return "/".join(
-        urllib.parse.quote(
-            urllib.parse.quote(urllib.parse.unquote(seg), safe="-_.~"),
-            safe="-_.~",
+    return (
+        "/".join(
+            urllib.parse.quote(
+                urllib.parse.quote(urllib.parse.unquote(seg), safe="-_.~"),
+                safe="-_.~",
+            )
+            for seg in norm.split("/")
         )
-        for seg in norm.split("/")
-    ) or "/"
+        or "/"
+    )
 
 
 def _canonical_query(query: str) -> str:
@@ -7069,9 +7039,7 @@ def sign_aws_sigv4(
     k_region = _hmac_sha256(k_date, eff_region.encode("utf-8"))
     k_service = _hmac_sha256(k_region, service.encode("utf-8"))
     k_signing = _hmac_sha256(k_service, b"aws4_request")
-    signature = hmac.new(
-        k_signing, string_to_sign.encode("utf-8"), hashlib.sha256
-    ).hexdigest()
+    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
 
     out_headers["Authorization"] = (
         f"AWS4-HMAC-SHA256 Credential={ak}/{credential_scope}, "
@@ -7086,9 +7054,7 @@ def _make_sigv4_header_provider(
     cfg = dict(sigv4_cfg) if isinstance(sigv4_cfg, Mapping) else {}
 
     def _sign(method: str, target_url: str, base_headers: dict[str, str]) -> Mapping[str, str]:
-        sign_hdrs = {
-            k: v for k, v in base_headers.items() if k.lower() != "connection"
-        }
+        sign_hdrs = {k: v for k, v in base_headers.items() if k.lower() != "connection"}
         return sign_aws_sigv4(method, target_url, headers=sign_hdrs, **cfg)
 
     return _sign
@@ -7209,9 +7175,7 @@ class HttpRangeSource:
                     max_retries=self._max_retries,
                     retry_backoff=self._retry_backoff,
                 )
-                tot = _extract_total_bytes_from_headers(
-                    status, hdrs, None if method == "HEAD" else len(body)
-                )
+                tot = _extract_total_bytes_from_headers(status, hdrs, None if method == "HEAD" else len(body))
                 if tot is not None:
                     self._total_len = tot
                     return tot
@@ -7249,13 +7213,9 @@ class HttpRangeSource:
         non_empty = _validate_byte_ranges(ranges)
         if not non_empty:
             return results
-        coalesced = coalesce_ranges(
-            non_empty, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes
-        )
+        coalesced = coalesce_ranges(non_empty, max_gap_bytes=max_gap_bytes, max_chunk_bytes=max_chunk_bytes)
         buffers = [
-            self.read_range(
-                int(cr["start"]), int(cr["end_inclusive"]) - int(cr["start"]) + 1
-            )
+            self.read_range(int(cr["start"]), int(cr["end_inclusive"]) - int(cr["start"]) + 1)
             for cr in coalesced
         ]
         extracted = _extract_coalesced_items(coalesced, buffers)
@@ -7587,9 +7547,7 @@ def _open_zip_range_source(
     else:
         src = source_or_url
         label = str(
-            getattr(source_or_url, "url", None)
-            or getattr(source_or_url, "path", None)
-            or "<remote.zip>"
+            getattr(source_or_url, "url", None) or getattr(source_or_url, "path", None) or "<remote.zip>"
         )
     try:
         tot = total_length if total_length is not None else src.total_len()
@@ -7679,11 +7637,7 @@ def resolve_remote_zip_entry_offset(
         total_length=total_length,
     ) as (src, label, tot):
         resolved = _lookup_zip_entry(src, tot, entry, label)
-        return int(
-            _gribx_rs.resolve_zip_entry_offset_from_source(
-                tot, src.read_range, resolved, label=label
-            )
-        )
+        return int(_gribx_rs.resolve_zip_entry_offset_from_source(tot, src.read_range, resolved, label=label))
 
 
 def read_remote_zip_entry(
@@ -8113,13 +8067,10 @@ class RemoteGribIndex:
         )
         if len(coalesced) == 1:
             cr0 = coalesced[0]
-            buffers = [
-                src.read_range(int(cr0["start"]), int(cr0["end_inclusive"]) - int(cr0["start"]) + 1)
-            ]
+            buffers = [src.read_range(int(cr0["start"]), int(cr0["end_inclusive"]) - int(cr0["start"]) + 1)]
         else:
             req_ranges = [
-                (int(cr["start"]), int(cr["end_inclusive"]) - int(cr["start"]) + 1)
-                for cr in coalesced
+                (int(cr["start"]), int(cr["end_inclusive"]) - int(cr["start"]) + 1) for cr in coalesced
             ]
             buffers = src.read_ranges(req_ranges)
         views = _extract_coalesced_views(coalesced, buffers)
@@ -8284,9 +8235,7 @@ def open_remote_grib_index(
                     # wgrib2 .idx uses NCEP abbreviations (e.g. TMP) rather than WMO shortName/typeOfLevel;
                     # prefilter on unambiguous keys and verify full filter_by_keys via header inspection.
                     non_ambiguous_fbk = {
-                        k: v
-                        for k, v in filter_by_keys.items()
-                        if str(k) not in _WGRIB2_AMBIGUOUS_FILTER_KEYS
+                        k: v for k, v in filter_by_keys.items() if str(k) not in _WGRIB2_AMBIGUOUS_FILTER_KEYS
                     }
                     if non_ambiguous_fbk:
                         sub_matcher = _compile_entry_matcher(non_ambiguous_fbk)
@@ -8343,7 +8292,11 @@ def open_remote_grib_index(
                     if ln <= 0:
                         raise ValueError(f"invalid GRIB message length {ln} at offset {off}")
                     meta = dict(info["meta"])
-                    if fallback_header_filter and filter_by_keys and not _meta_matches_filter_keys(meta, filter_by_keys):
+                    if (
+                        fallback_header_filter
+                        and filter_by_keys
+                        and not _meta_matches_filter_keys(meta, filter_by_keys)
+                    ):
                         continue
                     entries_spans.append((off, ln, sub))
                     metas.append(meta)
@@ -8355,9 +8308,7 @@ def open_remote_grib_index(
             while len(entries_spans) < m_msgs:
                 if total_bytes is not None and offset >= total_bytes:
                     break
-                read_len = (
-                    min(p_bytes, total_bytes - offset) if total_bytes is not None else p_bytes
-                )
+                read_len = min(p_bytes, total_bytes - offset) if total_bytes is not None else p_bytes
                 if read_len <= 0:
                     break
                 hdr = range_source.read_range(offset, read_len)

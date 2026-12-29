@@ -198,9 +198,7 @@ def test_uuid_of_hgrid_32_hex_parity_and_dual_filter_formats() -> None:
 
     for query in (uuid_hex, uuid_hex.upper(), uuid_hyph, uuid_hyph.upper()):
         assert len(gribx.GribIndex.from_bytes(raw, filter_by_keys={"uuidOfHGrid": query})) == 1
-        assert idx.build_field_index(["shortName"], filter_by_keys={"uuidOfHGrid": query}) == [
-            (("t",), [0])
-        ]
+        assert idx.build_field_index(["shortName"], filter_by_keys={"uuidOfHGrid": query}) == [(("t",), [0])]
     assert len(gribx.GribIndex.from_bytes(raw, filter_by_keys={"uuidOfHGrid": "f" * 32})) == 0
 
     # set_unstructured_coords accepts both 32-hex and 36-char hyphenated UUID strings
@@ -366,11 +364,7 @@ def test_unstructured_grid_number_of_grid_used_24bit_eccodes_parity() -> None:
         assert len(gribx.GribIndex.from_bytes(raw, filter_by_keys={"numberOfGridUsed": grid_used})) == 1
         if grid_used >= 65_536:
             assert (
-                len(
-                    gribx.GribIndex.from_bytes(
-                        raw, filter_by_keys={"numberOfGridUsed": grid_used & 0xFFFF}
-                    )
-                )
+                len(gribx.GribIndex.from_bytes(raw, filter_by_keys={"numberOfGridUsed": grid_used & 0xFFFF}))
                 == 0
             )
 
@@ -578,11 +572,7 @@ def test_transverse_mercator_and_space_view_eccodes_metadata_parity() -> None:
 
     assert len(gribx.GribIndex.from_bytes(raw_sv, filter_by_keys={"dx": 3600, "dy": 3600})) == 1
     assert (
-        len(
-            gribx.GribIndex.from_bytes(
-                raw_sv, filter_by_keys={"latitudeOfSubSatellitePointInDegrees": 1.5}
-            )
-        )
+        len(gribx.GribIndex.from_bytes(raw_sv, filter_by_keys={"latitudeOfSubSatellitePointInDegrees": 1.5}))
         == 1
     )
     spec_sv = idx_sv.grid_spec(0)

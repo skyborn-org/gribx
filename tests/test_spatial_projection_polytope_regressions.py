@@ -94,9 +94,7 @@ def _space_view_raw_grib2(
         (7, 6_378_169.0, 6_356_583.8),
     ],
 )
-def test_space_view_oblate_aspect_ratio_matches_pyproj_geos(
-    shape_code: int, a: float, b: float
-) -> None:
+def test_space_view_oblate_aspect_ratio_matches_pyproj_geos(shape_code: int, a: float, b: float) -> None:
     """Verify SpaceViewGrid::latlons scales ry by minor/major across oblate Earths."""
     pyproj = pytest.importorskip("pyproj")
     import gribx
@@ -290,10 +288,7 @@ def test_projected_scan_flags_pair_with_eccodes_get_data_and_nearest(
     gid2 = eccodes.codes_new_from_message(raw)
     try:
         ec_data = eccodes.codes_grib_get_data(gid2)
-        ec_pts = [
-            (float(d["lat"]), float(d["lon"]) % 360.0, float(d["value"]))
-            for d in ec_data
-        ]
+        ec_pts = [(float(d["lat"]), float(d["lon"]) % 360.0, float(d["value"])) for d in ec_data]
         # Nearest query near the middle of the domain
         q_lat = float(np.mean([p[0] for p in ec_pts])) + 0.05
         q_lon = float(np.mean([p[1] for p in ec_pts])) - 0.05
@@ -329,9 +324,7 @@ def test_projected_scan_flags_pair_with_eccodes_get_data_and_nearest(
 @pytest.mark.parametrize("i_neg", [0, 1])
 @pytest.mark.parametrize("j_pos", [0, 1])
 @pytest.mark.parametrize("j_consec", [0, 1])
-def test_space_view_scan_flags_align_latlons_and_values(
-    i_neg: int, j_pos: int, j_consec: int
-) -> None:
+def test_space_view_scan_flags_align_latlons_and_values(i_neg: int, j_pos: int, j_consec: int) -> None:
     """Verify SpaceViewGrid::latlons aligns with raw values and ecCodes across scan flags."""
     pyproj = pytest.importorskip("pyproj")
     eccodes = pytest.importorskip("eccodes")
@@ -414,10 +407,7 @@ def test_space_view_scan_flags_align_latlons_and_values(
     gid2 = eccodes.codes_new_from_message(raw_sph)
     try:
         ec_data = eccodes.codes_grib_get_data(gid2)
-        ec_pts = [
-            (float(d["lat"]), float(d["lon"]) % 360.0, float(d["value"]))
-            for d in ec_data
-        ]
+        ec_pts = [(float(d["lat"]), float(d["lon"]) % 360.0, float(d["value"])) for d in ec_data]
         q_lat = float(np.mean([p[0] for p in ec_pts])) + 0.15
         q_lon = float(np.mean([p[1] for p in ec_pts])) - 0.15
         ec_near = eccodes.codes_grib_find_nearest(gid2, q_lat, q_lon)[0]

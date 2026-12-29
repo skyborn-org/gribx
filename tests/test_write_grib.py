@@ -399,7 +399,9 @@ def test_oracle_eccodes_and_cfgrib_cross_read(tmp_path, packing, kwargs, atol):
     ds_gx = xr.open_dataset(
         out,
         engine="gribx",
-        backend_kwargs={"values_dtype": "float64" if packing == "ieee" and kwargs.get("precision") == 2 else "float32"},
+        backend_kwargs={
+            "values_dtype": "float64" if packing == "ieee" and kwargs.get("precision") == 2 else "float32"
+        },
     ).load()
     assert set(ds_cf.data_vars) == {"t"}
     np.testing.assert_allclose(ds_cf["t"].values, data, rtol=0.0, atol=atol, equal_nan=True)
@@ -830,9 +832,7 @@ def test_healpix_roundtrip_and_eccodes_parity(tmp_path, nside, ordering, packing
             np.testing.assert_allclose(ds_gx["latitude"].values, ec_lats, rtol=0.0, atol=1e-11)
             np.testing.assert_allclose(ds_gx["longitude"].values, ec_lons, rtol=0.0, atol=1e-11)
             np.testing.assert_allclose(ds_gx["t"].values, ec_vals, rtol=0.0, atol=5e-5)
-            ds_gx_64 = xr.open_dataset(
-                out, engine="gribx", backend_kwargs={"values_dtype": "float64"}
-            ).load()
+            ds_gx_64 = xr.open_dataset(out, engine="gribx", backend_kwargs={"values_dtype": "float64"}).load()
             np.testing.assert_allclose(ds_gx_64["t"].values, ec_vals, rtol=0.0, atol=1e-12)
         finally:
             eccodes.codes_release(gid)
@@ -947,4 +947,3 @@ def test_jpeg_write_pure_rust_and_eccodes_parity(tmp_path):
     ds_lossy_gx = xr.open_dataset(out_lossy, engine="gribx").load()
     ds_lossy_cf = xr.open_dataset(out_lossy, engine="cfgrib", backend_kwargs={"indexpath": ""}).load()
     np.testing.assert_allclose(ds_lossy_gx["t"].values, ds_lossy_cf["t"].values, atol=1e-5)
-

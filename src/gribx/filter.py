@@ -459,9 +459,7 @@ def _compile_mars_single_matcher(base_key: str, cast: str, raw: Any) -> Callable
                     )
                 )
         if cast != "str" and (
-            base_key in _MARS_DATE_KEYS
-            or base_key in _MARS_NUMERIC_KEYS
-            or cast in ("int", "float")
+            base_key in _MARS_DATE_KEYS or base_key in _MARS_NUMERIC_KEYS or cast in ("int", "float")
         ):
             try:
                 num_i = int(trimmed)
@@ -475,9 +473,7 @@ def _compile_mars_single_matcher(base_key: str, cast: str, raw: Any) -> Callable
             except ValueError:
                 try:
                     num_f = float(trimmed)
-                    return lambda v: (
-                        not isinstance(v, bool) and isinstance(v, (int, float)) and v == num_f
-                    )
+                    return lambda v: not isinstance(v, bool) and isinstance(v, (int, float)) and v == num_f
                 except ValueError:
                     pass
         return lambda v: v == raw
@@ -604,9 +600,7 @@ def _compile_mars_matcher(raw_key: str, raw_val: Any) -> Callable[[Any], bool]:
                         return False
                     tol = 1e-9 * (1.0 + max(abs(fv), abs(s_f), abs(e_f)))
                     in_bounds = (
-                        (s_f - tol <= fv <= e_f + tol)
-                        if b_f > 0.0
-                        else (e_f - tol <= fv <= s_f + tol)
+                        (s_f - tol <= fv <= e_f + tol) if b_f > 0.0 else (e_f - tol <= fv <= s_f + tol)
                     )
                     if not in_bounds:
                         return False

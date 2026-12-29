@@ -391,8 +391,16 @@ def test_to_grib_template_file_values_layout_paramid_and_grib1(tmp_path: Path) -
     lons = np.array([10.0, 15.0, 20.0, 25.0, 30.0, 35.0])
     ds_g1 = xr.Dataset(
         {
-            "t": xr.DataArray(np.full((4, 6), 281.5), dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons}),
-            "u": xr.DataArray(np.full((4, 6), 7.25), dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons}),
+            "t": xr.DataArray(
+                np.full((4, 6), 281.5),
+                dims=("latitude", "longitude"),
+                coords={"latitude": lats, "longitude": lons},
+            ),
+            "u": xr.DataArray(
+                np.full((4, 6), 7.25),
+                dims=("latitude", "longitude"),
+                coords={"latitude": lats, "longitude": lons},
+            ),
         }
     )
     out_g1 = tmp_path / "g1_out.grib1"

@@ -147,10 +147,7 @@ def test_filter_by_keys_unknown_keys_literal_slash_subindex_and_py_fallbacks(
         )
         == 1
     )
-    assert (
-        len(gribx.open_fieldlist(p_tm, filter_by_keys={"longitudeOfReferencePointInDegrees": 9.0}))
-        == 1
-    )
+    assert len(gribx.open_fieldlist(p_tm, filter_by_keys={"longitudeOfReferencePointInDegrees": 9.0})) == 1
     assert (
         len(
             gribx.open_fieldlist(
@@ -181,7 +178,9 @@ def test_filter_by_keys_unknown_keys_literal_slash_subindex_and_py_fallbacks(
         idx_slash = gribx.GribIndex.from_bytes(raw, filter_by_keys={"gridDefinitionDescription": grid_desc})
         assert len(idx_slash) == 3
         assert len(gribx.open_fieldlist(p1, filter_by_keys={"gridDefinitionDescription": grid_desc})) == 2
-        assert len(gribx.open_fieldlist([p1, p2], filter_by_keys={"gridDefinitionDescription": grid_desc})) == 3
+        assert (
+            len(gribx.open_fieldlist([p1, p2], filter_by_keys={"gridDefinitionDescription": grid_desc})) == 3
+        )
     assert len(gribx.inspect_grib(p1, where='units == "m/s"')) == 0
     inspected = gribx.inspect_grib(p1, where=f'units == "{u_units}"')
     assert len(inspected) == 2
@@ -287,9 +286,7 @@ def test_catalog_sql_compiler_oracle_and_edge_cases(tmp_path: Path) -> None:
 
         rows_or = cat.query_rows(where="date='20200101/to/20250101/by/2' OR shortName='u'")
         expected_or = {
-            r["msg_index"]
-            for r in all_rows
-            if _is_even_day(r["dataDate"]) or r["shortName"] == "u"
+            r["msg_index"] for r in all_rows if _is_even_day(r["dataDate"]) or r["shortName"] == "u"
         }
         assert {r["msg_index"] for r in rows_or} == expected_or
 
@@ -313,7 +310,9 @@ def test_catalog_sql_compiler_oracle_and_edge_cases(tmp_path: Path) -> None:
         expected_lvl = {
             r["msg_index"]
             for r in all_rows
-            if 250.0 <= r["level"] <= 1500.0 and int(r["level"]) == r["level"] and (int(r["level"]) - 250) % 2 == 0
+            if 250.0 <= r["level"] <= 1500.0
+            and int(r["level"]) == r["level"]
+            and (int(r["level"]) - 250) % 2 == 0
         }
         assert {r["msg_index"] for r in rows_lvl} == expected_lvl
 
@@ -342,7 +341,9 @@ def test_kwargs_forwarding_parity_and_unknown_kwarg_rejection(tmp_path: Path) ->
     fl = gribx.open_fieldlist(p)
     try:
         # 1. cat.open_dataset(cf_grid_mapping=True) and top-level backend kwargs work.
-        ds_cat_crs = cat.open_dataset(shortName="t", cf_grid_mapping=True, values_dtype=np.float64, squeeze=False)
+        ds_cat_crs = cat.open_dataset(
+            shortName="t", cf_grid_mapping=True, values_dtype=np.float64, squeeze=False
+        )
         try:
             assert ds_cat_crs["t"].dtype == np.float64
             assert ds_cat_crs["t"].dims == ("time", "step", "isobaricInhPa", "latitude", "longitude")
@@ -403,7 +404,9 @@ def test_hypercube_duplicate_fancy_index_mixed_undef_and_merge_attrs() -> None:
     # Sparse hypercube (missing slot at index 1) + duplicate fancy indexing.
     raw_sparse = (
         _make_grib2_msg(np.full((2, 3), 1.0), short_name="t", param_id=130, data_date=20240101, level=500.0)
-        + _make_grib2_msg(np.full((2, 3), 2.0), short_name="t", param_id=130, data_date=20240101, level=1000.0)
+        + _make_grib2_msg(
+            np.full((2, 3), 2.0), short_name="t", param_id=130, data_date=20240101, level=1000.0
+        )
         + _make_grib2_msg(np.full((2, 3), 3.0), short_name="t", param_id=130, data_date=20240102, level=500.0)
     )
     ds_sp = gribx.open_dataset(raw_sparse)

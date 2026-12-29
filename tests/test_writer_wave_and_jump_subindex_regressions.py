@@ -184,8 +184,12 @@ def test_grib_writer_route_bundles_across_variables(tmp_path: Path) -> None:
 
     ds = xr.Dataset(
         {
-            "t": xr.DataArray(t_arr, dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons}),
-            "u": xr.DataArray(u_arr, dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons}),
+            "t": xr.DataArray(
+                t_arr, dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons}
+            ),
+            "u": xr.DataArray(
+                u_arr, dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons}
+            ),
         }
     )
 
@@ -196,8 +200,12 @@ def test_grib_writer_route_bundles_across_variables(tmp_path: Path) -> None:
     idx_q = GribIndex.open(str(out_q))
     assert len(idx_q.metadata()) == 2
     assert [m["shortName"] for m in idx_q.metadata()] == ["t", "u"]
-    np.testing.assert_allclose(idx_q.decode_one(0, dtype="float64").reshape(3, 4), t_arr, rtol=1e-2, atol=1e-2)
-    np.testing.assert_allclose(idx_q.decode_one(1, dtype="float64").reshape(3, 4), u_arr, rtol=1e-2, atol=1e-2)
+    np.testing.assert_allclose(
+        idx_q.decode_one(0, dtype="float64").reshape(3, 4), t_arr, rtol=1e-2, atol=1e-2
+    )
+    np.testing.assert_allclose(
+        idx_q.decode_one(1, dtype="float64").reshape(3, 4), u_arr, rtol=1e-2, atol=1e-2
+    )
 
     # Also test multi-variable wave spectra bundling (auto-routed to GribWriter)
     dirs = np.array([0.0, 90.0], dtype=np.float64)
@@ -422,14 +430,34 @@ def test_jump_decode_filtered_index_submessage_resolution(tmp_path: Path, packin
     multi_path = tmp_path / f"multi_bundled_{packing}.grib2"
     m0 = gribx.bundle_grib2_messages(
         [
-            gribx.encode_grib2_message(t_vals, {**base_meta, "shortName": "t", "dataDate": 20260401}, packing=packing, bits_per_value=16),
-            gribx.encode_grib2_message(u_vals, {**base_meta, "shortName": "u", "dataDate": 20260401}, packing=packing, bits_per_value=16),
+            gribx.encode_grib2_message(
+                t_vals,
+                {**base_meta, "shortName": "t", "dataDate": 20260401},
+                packing=packing,
+                bits_per_value=16,
+            ),
+            gribx.encode_grib2_message(
+                u_vals,
+                {**base_meta, "shortName": "u", "dataDate": 20260401},
+                packing=packing,
+                bits_per_value=16,
+            ),
         ]
     )
     m1 = gribx.bundle_grib2_messages(
         [
-            gribx.encode_grib2_message(t_vals, {**base_meta, "shortName": "t", "dataDate": 20260402}, packing=packing, bits_per_value=16),
-            gribx.encode_grib2_message(u_vals + 100.0, {**base_meta, "shortName": "u", "dataDate": 20260402}, packing=packing, bits_per_value=16),
+            gribx.encode_grib2_message(
+                t_vals,
+                {**base_meta, "shortName": "t", "dataDate": 20260402},
+                packing=packing,
+                bits_per_value=16,
+            ),
+            gribx.encode_grib2_message(
+                u_vals + 100.0,
+                {**base_meta, "shortName": "u", "dataDate": 20260402},
+                packing=packing,
+                bits_per_value=16,
+            ),
         ]
     )
     multi_path.write_bytes(m0 + m1)
@@ -520,4 +548,3 @@ def test_to_grib_writer_route_forwards_popped_grib_keys_encoding_controls(tmp_pa
     assert len(metas_ieee) == 2
     assert all(m["packingType"] == "grid_ieee" for m in metas_ieee)
     assert all(m["precision"] == 2 for m in metas_ieee)
-

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 
-
 def split_top_level_commas(raw: str) -> list[str]:
     """Split ``raw`` on commas outside single- or double-quoted strings."""
     parts: list[str] = []

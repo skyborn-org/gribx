@@ -273,7 +273,15 @@ def test_s3_301_region_redirect_sync_and_async(monkeypatch: pytest.MonkeyPatch, 
 
     msg = _encode_msg(short_name="t", level=500, type_of_level="isobaricInhPa")
     idx_bytes = (
-        json.dumps({"shortName": "t", "typeOfLevel": "isobaricInhPa", "level": 500, "_offset": 0, "_length": len(msg)})
+        json.dumps(
+            {
+                "shortName": "t",
+                "typeOfLevel": "isobaricInhPa",
+                "level": 500,
+                "_offset": 0,
+                "_length": len(msg),
+            }
+        )
         + "\n"
     ).encode("utf-8")
 
@@ -378,6 +386,7 @@ def test_s3_301_region_redirect_sync_and_async(monkeypatch: pytest.MonkeyPatch, 
                     return self._data
 
             if self.mode == "aiohttp":
+
                 class _CM:
                     async def __aenter__(self) -> _Resp:
                         return _Resp()
@@ -417,9 +426,7 @@ def test_transient_retries_retry_after_and_no_retry_on_4xx_or_timeout(
     assert d_exact == pytest.approx(0.02, abs=1e-6)
 
     msg = _encode_msg(short_name="t")
-    idx_bytes = (
-        json.dumps({"shortName": "t", "_offset": 0, "_length": len(msg)}) + "\n"
-    ).encode("utf-8")
+    idx_bytes = (json.dumps({"shortName": "t", "_offset": 0, "_length": len(msg)}) + "\n").encode("utf-8")
     blobs = {
         "/ok.grib2": msg,
         "/ok.grib2.index": idx_bytes,
@@ -593,7 +600,14 @@ def test_probe_remote_index_variable_and_fixed_stride_regular_discovery() -> Non
     # 3. Irregular fixed-stride file (same stride, corrupted inner variable at midpoint)
     irreg_slots = list(raw_slots)
     irreg_slots[len(irreg_slots) // 2] = _encode_msg(
-        ni=8, nj=5, short_name="q", level=700, type_of_level="isobaricInhPa", data_date=20240601, data_time=600, seed=99
+        ni=8,
+        nj=5,
+        short_name="q",
+        level=700,
+        type_of_level="isobaricInhPa",
+        data_date=20240601,
+        data_time=600,
+        seed=99,
     )
     irreg_blob = b"".join(x.ljust(fixed_stride, b"\x00") for x in irreg_slots)
 
@@ -615,7 +629,9 @@ def test_probe_remote_index_variable_and_fixed_stride_regular_discovery() -> Non
         assert len(capped) == 2
 
         # Fixed-stride small: all 36 slots probed directly when max_probe_messages=64
-        all_probed = gribx.probe_remote_index(f"{base}/fixed.grib2", stride_bytes="auto", max_probe_messages=64)
+        all_probed = gribx.probe_remote_index(
+            f"{base}/fixed.grib2", stride_bytes="auto", max_probe_messages=64
+        )
         assert len(all_probed) == 36
         assert all(not e.get("_inferred") for e in all_probed)
         assert all(e["length"] == len(raw_slots[i]) for i, e in enumerate(all_probed))
@@ -679,11 +695,51 @@ def test_open_remote_precedence_and_download_remote_grib_e2e(tmp_path: Path) -> 
     off3 = off2 + len(m_v850)
     stem_idx = "\n".join(
         [
-            json.dumps({"shortName": "t", "typeOfLevel": "isobaricInhPa", "level": 500, "_offset": 0, "_length": len(m_t500)}),
-            json.dumps({"shortName": "t", "typeOfLevel": "isobaricInhPa", "level": 500, "_offset": 0, "_length": len(m_t500)}),
-            json.dumps({"shortName": "u", "typeOfLevel": "isobaricInhPa", "level": 850, "_offset": off1, "_length": len(m_u850)}),
-            json.dumps({"shortName": "v", "typeOfLevel": "isobaricInhPa", "level": 850, "_offset": off2, "_length": len(m_v850)}),
-            json.dumps({"shortName": "t", "typeOfLevel": "isobaricInhPa", "level": 850, "_offset": off3, "_length": len(m_t850)}),
+            json.dumps(
+                {
+                    "shortName": "t",
+                    "typeOfLevel": "isobaricInhPa",
+                    "level": 500,
+                    "_offset": 0,
+                    "_length": len(m_t500),
+                }
+            ),
+            json.dumps(
+                {
+                    "shortName": "t",
+                    "typeOfLevel": "isobaricInhPa",
+                    "level": 500,
+                    "_offset": 0,
+                    "_length": len(m_t500),
+                }
+            ),
+            json.dumps(
+                {
+                    "shortName": "u",
+                    "typeOfLevel": "isobaricInhPa",
+                    "level": 850,
+                    "_offset": off1,
+                    "_length": len(m_u850),
+                }
+            ),
+            json.dumps(
+                {
+                    "shortName": "v",
+                    "typeOfLevel": "isobaricInhPa",
+                    "level": 850,
+                    "_offset": off2,
+                    "_length": len(m_v850),
+                }
+            ),
+            json.dumps(
+                {
+                    "shortName": "t",
+                    "typeOfLevel": "isobaricInhPa",
+                    "level": 850,
+                    "_offset": off3,
+                    "_length": len(m_t850),
+                }
+            ),
         ]
     )
 
@@ -696,7 +752,13 @@ def test_open_remote_precedence_and_download_remote_grib_e2e(tmp_path: Path) -> 
     try:
         # 1. open_remote precedence: inline entries -> index_text -> sidecar -> header_probe
         inline_entries = [
-            {"shortName": "v", "typeOfLevel": "isobaricInhPa", "level": 850, "_offset": off2, "_length": len(m_v850)}
+            {
+                "shortName": "v",
+                "typeOfLevel": "isobaricInhPa",
+                "level": 850,
+                "_offset": off2,
+                "_length": len(m_v850),
+            }
         ]
         ds_entries = gribx.open_remote(f"{base}/ecmwf_like.grib2", entries=inline_entries)
         assert list(ds_entries.data_vars) == ["v"]
@@ -784,7 +846,9 @@ def test_open_remote_precedence_and_download_remote_grib_e2e(tmp_path: Path) -> 
             assert stats_m["index_source"] == "probe"
             assert stats_m["total_messages"] == 12
             assert stats_m["written_messages"] == 3
-            assert stats_m["written_bytes"] == len(slots_multi[1]) + len(slots_multi[7]) + len(slots_multi[11])
+            assert stats_m["written_bytes"] == len(slots_multi[1]) + len(slots_multi[7]) + len(
+                slots_multi[11]
+            )
             assert stats_m["full_object_bytes"] == len(blob_multi)
             assert stats_m["savings_ratio"] > 0.5
             rep = gribx.check_grib(out_multi, strict=True)
@@ -805,8 +869,7 @@ def test_download_streaming_bounded_memory_and_atomic_cleanup(tmp_path: Path) ->
     msg = _encode_msg(ni=360, nj=181, short_name="t", packing="simple", bits_per_value=16, seed=7)
     n_msgs = 64  # ~64 * ~130 KiB ~= 8.3 MiB
     entries = [
-        {"offset": i * len(msg), "length": len(msg), "shortName": "t", "level": i}
-        for i in range(n_msgs)
+        {"offset": i * len(msg), "length": len(msg), "shortName": "t", "level": i} for i in range(n_msgs)
     ]
 
     def _fetcher(_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
@@ -973,9 +1036,7 @@ def test_transient_transport_error_retry_and_fatal_error_no_retry(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     msg = _encode_msg(short_name="t")
-    idx_bytes = (
-        json.dumps({"shortName": "t", "_offset": 0, "_length": len(msg)}) + "\n"
-    ).encode("utf-8")
+    idx_bytes = (json.dumps({"shortName": "t", "_offset": 0, "_length": len(msg)}) + "\n").encode("utf-8")
 
     # 1. Helper classification check
     assert gribx_remote._is_transient_transport_error(ConnectionResetError(104, "reset"))
@@ -987,12 +1048,8 @@ def test_transient_transport_error_retry_and_fatal_error_no_retry(
     assert not gribx_remote._is_transient_transport_error(TimeoutError("timed out"))
     assert not gribx_remote._is_transient_transport_error(ssl.SSLError("bad cert"))
     assert not gribx_remote._is_transient_transport_error(socket.gaierror(-2, "dns"))
-    assert not gribx_remote._is_transient_transport_error(
-        urllib.error.URLError(ssl.SSLError("bad cert"))
-    )
-    assert not gribx_remote._is_transient_transport_error(
-        urllib.error.URLError(socket.gaierror(-2, "dns"))
-    )
+    assert not gribx_remote._is_transient_transport_error(urllib.error.URLError(ssl.SSLError("bad cert")))
+    assert not gribx_remote._is_transient_transport_error(urllib.error.URLError(socket.gaierror(-2, "dns")))
 
     # 2. _fetch_http_sync_with_meta recovers from URLError(ConnectionResetError)
     attempts = {"n": 0}

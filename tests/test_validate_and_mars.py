@@ -262,8 +262,7 @@ def test_validate_detects_all_structural_corruptions(tmp_path: Path) -> None:
     rep_bad_len = gribx.check_grib(bad_len_f)
     assert rep_bad_len["valid"] is False
     assert any(
-        i["code"] == "INCONSISTENT_SECTION_LENGTH" and i["section"] == 4
-        for i in rep_bad_len["issues"]
+        i["code"] == "INCONSISTENT_SECTION_LENGTH" and i["section"] == 4 for i in rep_bad_len["issues"]
     )
 
     # 5. GRIB1 inconsistent Section 4 length
@@ -274,10 +273,7 @@ def test_validate_detects_all_structural_corruptions(tmp_path: Path) -> None:
     g1_bad_f.write_bytes(bytes(g1_valid))
     rep_g1_bad = gribx.check_grib(g1_bad_f)
     assert rep_g1_bad["valid"] is False
-    assert any(
-        i["code"] == "INCONSISTENT_SECTION_LENGTH" and i["section"] == 4
-        for i in rep_g1_bad["issues"]
-    )
+    assert any(i["code"] == "INCONSISTENT_SECTION_LENGTH" and i["section"] == 4 for i in rep_g1_bad["issues"])
 
     # 6. Section 6 bitmap length vs grid point count mismatch (4x4 = 16 pts -> needs 2B, give 1B)
     s1_16, s3_16, s4_16, s5_16, _, s7_16 = _build_grib2_parts(ni=4, nj=4)
@@ -286,9 +282,7 @@ def test_validate_detects_all_structural_corruptions(tmp_path: Path) -> None:
     bad_bmp_f.write_bytes(_wrap_grib2([s1_16, s3_16, s4_16, s5_16, bad_s6, s7_16]))
     rep_bmp = gribx.check_grib(bad_bmp_f)
     assert rep_bmp["valid"] is False
-    assert any(
-        i["code"] == "BITMAP_LENGTH_MISMATCH" and i["section"] == 6 for i in rep_bmp["issues"]
-    )
+    assert any(i["code"] == "BITMAP_LENGTH_MISMATCH" and i["section"] == 6 for i in rep_bmp["issues"])
 
     # 7. Invalid Section number (Section 9) and out-of-order Section sequence (Sec 4 before Sec 3)
     bad_secnum = bytearray(s5)
@@ -297,10 +291,7 @@ def test_validate_detects_all_structural_corruptions(tmp_path: Path) -> None:
     bad_secnum_f.write_bytes(_wrap_grib2([s1, s3, s4, bytes(bad_secnum), s6, s7]))
     rep_secnum = gribx.check_grib(bad_secnum_f)
     assert rep_secnum["valid"] is False
-    assert any(
-        i["code"] == "INVALID_SECTION_NUMBER" and i["section"] == 9
-        for i in rep_secnum["issues"]
-    )
+    assert any(i["code"] == "INVALID_SECTION_NUMBER" and i["section"] == 9 for i in rep_secnum["issues"])
 
     bad_seq_f = tmp_path / "bad_seq.grib2"
     bad_seq_f.write_bytes(_wrap_grib2([s1, s4, s3, s5, s6, s7]))
@@ -332,9 +323,7 @@ def test_validate_strict_payload_decode_vs_default_header_only(tmp_path: Path) -
     # Strict mode verifies Section 7 decode -> catches truncated payload
     rep_strict = gribx.check_grib(f, strict=True)
     assert rep_strict["valid"] is False
-    assert any(
-        i["code"] == "PAYLOAD_DECODE_ERROR" and i["section"] == 7 for i in rep_strict["issues"]
-    )
+    assert any(i["code"] == "PAYLOAD_DECODE_ERROR" and i["section"] == 7 for i in rep_strict["issues"])
     cli_strict = _run_cli("validate", str(f), "--strict", "--json")
     assert cli_strict.returncode == 1
     assert json.loads(cli_strict.stdout)["valid"] is False

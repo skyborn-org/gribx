@@ -23,7 +23,9 @@ def _subproc_env() -> dict[str, str]:
     return env
 
 
-def _parse_stub_exports(pyi_path: Path) -> tuple[set[str], dict[str, set[str]], dict[str, list[str]], dict[str, dict[str, list[str]]]]:
+def _parse_stub_exports(
+    pyi_path: Path,
+) -> tuple[set[str], dict[str, set[str]], dict[str, list[str]], dict[str, dict[str, list[str]]]]:
     tree = ast.parse(pyi_path.read_text(encoding="utf-8"))
     top: set[str] = set()
     cls_members: dict[str, set[str]] = {}
@@ -81,9 +83,7 @@ def test_rust_stub_1to1_export_and_signature_parity() -> None:
     pyi_candidates = [p for p in (installed_pyi, repo_pyi) if p.is_file()]
     assert pyi_candidates, "Could not locate _gribx_rs.pyi"
 
-    rt_top = {
-        name for name in dir(_gribx_rs) if not (name.startswith("__") and name.endswith("__"))
-    }
+    rt_top = {name for name in dir(_gribx_rs) if not (name.startswith("__") and name.endswith("__"))}
     if hasattr(_gribx_rs, "__version__"):
         rt_top.add("__version__")
 
@@ -148,8 +148,7 @@ def test_rust_stub_1to1_export_and_signature_parity() -> None:
                 continue
             actual_params = [p.name for p in sig.parameters.values()]
             assert actual_params == expected_params, (
-                f"{fn_name} signature mismatch in {pyi_path}: "
-                f"runtime={actual_params}, stub={expected_params}"
+                f"{fn_name} signature mismatch in {pyi_path}: runtime={actual_params}, stub={expected_params}"
             )
 
 
@@ -161,9 +160,7 @@ def test_all_package_modules_preserve_future_annotations() -> None:
     assert py_files, f"No Python modules found in {pkg_dir}"
 
     missing = [
-        p.name
-        for p in py_files
-        if "from __future__ import annotations" not in p.read_text(encoding="utf-8")
+        p.name for p in py_files if "from __future__ import annotations" not in p.read_text(encoding="utf-8")
     ]
     assert not missing, f"Modules missing 'from __future__ import annotations': {missing}"
 

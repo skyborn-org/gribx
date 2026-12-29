@@ -199,7 +199,9 @@ def compile_keyword_patterns(keywords: list[str]) -> list[tuple[str, re.Pattern[
     for kw in keywords:
         low = kw.lower()
         if low in ("bug", "fix"):
-            pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(kw)}(?:s|es|ed|ing)?(?![A-Za-z0-9_])", re.IGNORECASE)
+            pat = re.compile(
+                rf"(?<![A-Za-z0-9_]){re.escape(kw)}(?:s|es|ed|ing)?(?![A-Za-z0-9_])", re.IGNORECASE
+            )
         elif kw.endswith("-"):
             pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(kw)}", re.IGNORECASE)
         else:
@@ -494,7 +496,9 @@ def check_key_path_commits(
                 author_name = author_login or ((commit_info.get("author") or {}).get("name") or "")
                 if is_noise(msg_first, author_login, noise_pats, bot_authors):
                     continue
-                date_str = str((commit_info.get("committer") or commit_info.get("author") or {}).get("date") or "")[:10]
+                date_str = str(
+                    (commit_info.get("committer") or commit_info.get("author") or {}).get("date") or ""
+                )[:10]
                 key = (branch, sha)
                 if key not in commits_by_key:
                     commits_by_key[key] = {
@@ -625,7 +629,9 @@ def check_issues_and_prs(
         if stop_early or len(items) < 100:
             break
 
-    issues_sorted = sorted(matched_issues.values(), key=lambda x: (x["updated_at"], x["number"]), reverse=True)
+    issues_sorted = sorted(
+        matched_issues.values(), key=lambda x: (x["updated_at"], x["number"]), reverse=True
+    )
     prs_sorted = sorted(matched_prs.values(), key=lambda x: (x["updated_at"], x["number"]), reverse=True)
     return issues_sorted, prs_sorted
 
@@ -761,7 +767,9 @@ def render_repo_block(res: dict, track_badge: str) -> list[str]:
             if len(c["paths"]) > 2:
                 paths += f" +{len(c['paths']) - 2}"
             br_prefix = f"[{c['branch']}] " if c.get("branch") and len(branches) > 1 else ""
-            lines.append(f"  - [`{c['short_sha']}`]({c['url']}) {br_prefix}{c['title']} ({c['date']}, {paths})")
+            lines.append(
+                f"  - [`{c['short_sha']}`]({c['url']}) {br_prefix}{c['title']} ({c['date']}, {paths})"
+            )
         if total_c > MAX_DISPLAY_ITEMS:
             lines.append(f"  - *... and {total_c - MAX_DISPLAY_ITEMS} more key-path commits*")
 
@@ -771,7 +779,9 @@ def render_repo_block(res: dict, track_badge: str) -> list[str]:
         for it in res["issues"][:MAX_DISPLAY_ITEMS]:
             tags = it["labels"] or it["keywords"][:3]
             badge = f"[{', '.join(tags)}]" if tags else ""
-            lines.append(f"  - [#{it['number']}]({it['url']}) ({it['state']}, {it['updated_at']}) {it['title']} {badge}".rstrip())
+            lines.append(
+                f"  - [#{it['number']}]({it['url']}) ({it['state']}, {it['updated_at']}) {it['title']} {badge}".rstrip()
+            )
         if total_i > MAX_DISPLAY_ITEMS:
             lines.append(f"  - *... and {total_i - MAX_DISPLAY_ITEMS} more issues*")
 
@@ -781,7 +791,9 @@ def render_repo_block(res: dict, track_badge: str) -> list[str]:
         for pr in res["prs"][:MAX_DISPLAY_ITEMS]:
             tags = pr["labels"] or pr["keywords"][:3]
             badge = f"[{', '.join(tags)}]" if tags else ""
-            lines.append(f"  - [#{pr['number']}]({pr['url']}) ({pr['state']}, {pr['updated_at']}) {pr['title']} {badge}".rstrip())
+            lines.append(
+                f"  - [#{pr['number']}]({pr['url']}) ({pr['state']}, {pr['updated_at']}) {pr['title']} {badge}".rstrip()
+            )
         if total_p > MAX_DISPLAY_ITEMS:
             lines.append(f"  - *... and {total_p - MAX_DISPLAY_ITEMS} more PRs*")
 
@@ -833,8 +845,7 @@ def render_report(
 
     if quiet:
         quiet_str = ", ".join(
-            f"`{r['repo']}` ({(tracks.get(r['track']) or {}).get('badge', r['track'])})"
-            for r in quiet
+            f"`{r['repo']}` ({(tracks.get(r['track']) or {}).get('badge', r['track'])})" for r in quiet
         )
         lines.append(f"### Checked with No New Updates ({len(quiet)})")
         lines.append("")

@@ -210,9 +210,7 @@ def _collect_dataset_coord_candidates(
         lat_attrs = getattr(lat_obj, "attrs", None)
         lon_attrs = getattr(lon_obj, "attrs", None)
         cand_uuid = (
-            _extract_uuid_attr(lat_attrs)
-            or _extract_uuid_attr(lon_attrs)
-            or _extract_uuid_attr(ds_attrs)
+            _extract_uuid_attr(lat_attrs) or _extract_uuid_attr(lon_attrs) or _extract_uuid_attr(ds_attrs)
         )
         attr_ref = _extract_int_attr(
             lat_attrs,
@@ -326,9 +324,7 @@ def _collect_unstructured_targets(grib_index: GribIndex) -> list[_UnstructuredGr
     def _add_target(md5: Any, npts: Any, raw_uuid: Any, raw_ref: Any) -> None:
         md5_norm = md5.strip().lower() if isinstance(md5, str) and md5 and md5 != "undef" else None
         npts_int = (
-            int(npts)
-            if isinstance(npts, Integral) and not isinstance(npts, bool) and int(npts) > 0
-            else None
+            int(npts) if isinstance(npts, Integral) and not isinstance(npts, bool) and int(npts) > 0 else None
         )
         uuid_norm = _normalize_uuid_hex(raw_uuid)
         ref_int = (
