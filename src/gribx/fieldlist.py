@@ -22,11 +22,50 @@ from . import (
     filter_grib_files,
 )
 from ._defs import defs_list_or_none
+from ._repr import FieldTable
 
 _UNSET = object()
 _MISSING = object()
 _DEFAULT_EPOCH = datetime.datetime(1970, 1, 1)
 _DATE_TIME_CACHE: dict[tuple[int, int], int] = {}
+
+_DEFAULT_LS_KEYS: tuple[str, ...] = (
+    "shortName",
+    "typeOfLevel",
+    "level",
+    "dataDate",
+    "endStep",
+    "gridType",
+    "edition",
+)
+
+_DEFAULT_DESCRIBE_KEYS: tuple[str, ...] = (
+    "typeOfLevel",
+    "level",
+    "dataDate",
+    "endStep",
+    "gridType",
+    "edition",
+)
+
+
+def _validate_count(n: int, *, method: str) -> int:
+    """Validate an integer row/field count, rejecting booleans and non-integers."""
+    if isinstance(n, bool):
+        raise TypeError(f"{method}() expected an integer n, got bool")
+    if isinstance(n, int):
+        return n
+    if hasattr(n, "__index__"):
+        return int(n.__index__())
+    raise TypeError(f"{method}() expected an integer n, got {type(n).__name__}")
+
+
+def _normalize_key_seq(keys: Sequence[str]) -> list[str]:
+    """Normalize a key string or sequence of key strings into a list of strings."""
+    if isinstance(keys, str):
+        return [keys]
+    return [str(k) for k in keys]
+
 
 _GRIB_STEP_UNITS_TO_SECONDS: tuple[int | None, ...] = (
     60,  # 0: m
@@ -1444,6 +1483,117 @@ class FieldList(Sequence[Field]):
         """Return structured grid specification for field ``index`` without decoding Section 7."""
         return self[index].grid_spec(include_coords=include_coords)
 
+    def head(self, n: int = 5) -> FieldList:
+        """Return a lazy ``FieldList`` of the first ``n`` fields without decoding payloads."""
+        count = _validate_count(n, method="head")
+        if count <= 0:
+            return FieldList()
+        return self[:count]
+
+    def tail(self, n: int = 5) -> FieldList:
+        """Return a lazy ``FieldList`` of the last ``n`` fields without decoding payloads."""
+        count = _validate_count(n, method="tail")
+        if count <= 0:
+            return FieldList()
+        return self[-count:]
+
+    def ls(
+        self,
+        n: int | None = None,
+        *,
+        keys: Sequence[str] | None = None,
+        extra_keys: Sequence[str] | None = None,
+    ) -> FieldTable:
+        """Return a lightweight metadata table for leading, trailing, or all fields without decoding payloads."""
+        col_keys = list(_DEFAULT_LS_KEYS) if keys is None else _normalize_key_seq(keys)
+        if extra_keys is not None:
+            seen = set(col_keys)
+            for k in _normalize_key_seq(extra_keys):
+                if k not in seen:
+                    col_keys.append(k)
+                    seen.add(k)
+
+        total = len(self._entries)
+        if n is None:
+            subset = self
+        else:
+            count = _validate_count(n, method="ls")
+            if count == 0:
+                subset = FieldList()
+            elif count > 0:
+                subset = self.head(count)
+            else:
+                subset = self.tail(-count)
+
+        if not subset._entries:
+            rows: list[tuple[Any, ...]] = []
+        elif not col_keys:
+            rows = [() for _ in range(len(subset._entries))]
+        else:
+            rows = subset._eval_keys_per_entry(col_keys, default=None)
+
+        return FieldTable(
+            col_keys,
+            rows,
+            title="gribx.FieldList.ls",
+            heading=f"Fields (showing {len(rows)} of {total})",
+            badges=(f"{len(rows)} rows", f"{total} total"),
+            total=total,
+            empty_note="(empty FieldList)" if total == 0 else "(no rows selected)",
+        )
+
+    def describe(
+        self,
+        *params: str,
+        keys: Sequence[str] | None = None,
+    ) -> FieldTable:
+        """Summarize field counts and unique metadata value ranges per parameter without decoding payloads."""
+        from ._repr import format_range_or_list
+
+        raw_keys = list(_DEFAULT_DESCRIBE_KEYS) if keys is None else _normalize_key_seq(keys)
+        summary_keys: list[str] = []
+        seen_keys: set[str] = {"shortName", "count"}
+        for k in raw_keys:
+            if k not in seen_keys:
+                summary_keys.append(k)
+                seen_keys.add(k)
+
+        columns = ("shortName", "count", *summary_keys)
+        subset = self.sel(shortName=list(params)) if params else self
+        if not subset._entries:
+            return FieldTable(
+                columns,
+                (),
+                title="gribx.FieldList.describe",
+                heading="Parameters (0)",
+                badges=("0 parameters", "0 fields"),
+                total=0,
+                empty_note="(empty FieldList)",
+            )
+
+        groups = subset.group_by("shortName")
+        rows: list[tuple[Any, ...]] = []
+        for param_name in sorted(groups.keys(), key=_sort_key_atom):
+            grp = groups[param_name]
+            if summary_keys:
+                uniq = grp.unique_values(*summary_keys, sort=True)
+                key_cells = tuple(
+                    format_range_or_list(uniq[k]) if uniq.get(k) else None for k in summary_keys
+                )
+            else:
+                key_cells = ()
+            rows.append((param_name, len(grp), *key_cells))
+
+        return FieldTable(
+            columns,
+            rows,
+            title="gribx.FieldList.describe",
+            heading=f"Parameters ({len(rows)})",
+            badges=(f"{len(rows)} parameters", f"{len(subset)} fields"),
+            total=len(rows),
+            empty_note="(empty FieldList)",
+        )
+
     def _eval_keys_per_entry(
         self,
         keys: Sequence[str],
@@ -1713,11 +1863,11 @@ class FieldList(Sequence[Field]):
         else:
             key_list = list(keys)
 
-        rows = self._eval_keys_per_entry(key_list, default=_UNSET)
+        rows = self._eval_keys_per_entry(key_list, default=_MISSING)
         out: dict[str, list[Any]] = {}
         for col_idx, key in enumerate(key_list):
             bucket = dict.fromkeys(map(itemgetter(col_idx), rows))
-            bucket.pop(_UNSET, None)
+            bucket.pop(_MISSING, None)
             bucket.pop(None, None)
             vals = list(bucket.keys())
             if sort:
@@ -2338,16 +2488,7 @@ class FieldList(Sequence[Field]):
         if n_fields == 0:
             return badges, [], None
 
-        summary_keys = (
-            "shortName",
-            "typeOfLevel",
-            "level",
-            "dataDate",
-            "endStep",
-            "gridType",
-            "edition",
-        )
-        uniq = self.unique_values(*summary_keys, sort=True)
+        uniq = self.unique_values(*_DEFAULT_LS_KEYS, sort=True)
         editions = uniq.get("edition", [])
         if editions:
             badges.append("GRIB" + "/".join(str(e) for e in editions))

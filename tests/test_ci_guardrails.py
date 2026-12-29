@@ -262,10 +262,12 @@ def test_fast_verify_rust_crate_dag_and_full_ci_triggers() -> None:
     assert labeled_plan.oracle_parity
     assert labeled_plan.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
     assert labeled_plan.python_matrix == fast_verify.FULL_PYTHON_MATRIX
-    assert "macos-15" in labeled_plan.rust_os_matrix
+    assert labeled_plan.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest")
+    assert "macos-15" not in labeled_plan.rust_os_matrix
     assert "macos-latest" not in labeled_plan.rust_os_matrix
     labeled_python_oses = {entry["os"] for entry in labeled_plan.python_matrix}
-    assert "macos-15" in labeled_python_oses
+    assert labeled_python_oses == {"ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest"}
+    assert "macos-15" not in labeled_python_oses
     assert "macos-latest" not in labeled_python_oses
 
     sched_plan = fast_verify.build_verification_plan(
@@ -279,10 +281,12 @@ def test_fast_verify_rust_crate_dag_and_full_ci_triggers() -> None:
     assert sched_plan.oracle_parity
     assert sched_plan.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
     assert sched_plan.python_matrix == fast_verify.FULL_PYTHON_MATRIX
-    assert "macos-15" in sched_plan.rust_os_matrix
+    assert sched_plan.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest")
+    assert "macos-15" not in sched_plan.rust_os_matrix
     assert "macos-latest" not in sched_plan.rust_os_matrix
     sched_python_oses = {entry["os"] for entry in sched_plan.python_matrix}
-    assert "macos-15" in sched_python_oses
+    assert sched_python_oses == {"ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest"}
+    assert "macos-15" not in sched_python_oses
     assert "macos-latest" not in sched_python_oses
 
 
@@ -316,12 +320,14 @@ def test_fast_verify_ci_plan_writes_github_outputs(
         "python_test",
         "oracle_parity",
         "full_ci",
+        "use_full_matrix",
         "rust_os_matrix",
         "python_matrix",
     }
     assert raw["rust_quality"] == "false"
     assert raw["python_test"] == "true"
     assert raw["oracle_parity"] == "true"
+    assert raw["use_full_matrix"] == "false"
     assert json.loads(raw["rust_os_matrix"]) == ["ubuntu-24.04"]
 
 
