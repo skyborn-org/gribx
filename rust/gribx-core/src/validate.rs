@@ -20,6 +20,9 @@ use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
 
 #[cfg(unix)]
 use memmap2::Advice;
@@ -28,9 +31,10 @@ use rayon::prelude::*;
 
 use crate::bitstream::{u16_be, u24_be, u32_be, u64_be, OutputSlice};
 use crate::decode::{decode_submessage, DecodeOptions};
-use crate::filter::FilterError;
+use crate::filter::{FilterError, ProgressTarget};
 use crate::grid::{parse_grib1_grid_with_centre, parse_grib2_grid};
 use crate::header::{SectionSpan, SubmessageRef};
+use crate::progress::{ProgressReporter, WriteProgress};
 
 /// Single structural or decode diagnostic detected during GRIB validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1052,13 +1056,118 @@ enum StrictDecodeItem {
     },
 }
 
+struct SyncStderrProgress {
+    reporter: Mutex<ProgressReporter>,
+    done_messages: AtomicUsize,
+    raw_bytes: AtomicU64,
+}
+
+impl SyncStderrProgress {
+    fn new(reporter: ProgressReporter) -> Self {
+        Self {
+            reporter: Mutex::new(reporter),
+            done_messages: AtomicUsize::new(0),
+            raw_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn advance(&self, msgs: usize, bytes: u64) {
+        let done = self
+            .done_messages
+            .fetch_add(msgs, Ordering::Relaxed)
+            .saturating_add(msgs);
+        let raw = self
+            .raw_bytes
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes);
+        if let Ok(mut rep) = self.reporter.lock() {
+            rep.update(done, raw, raw);
+        }
+    }
+
+    fn finish(&self) {
+        let done = self.done_messages.load(Ordering::Relaxed);
+        let raw = self.raw_bytes.load(Ordering::Relaxed);
+        if let Ok(mut rep) = self.reporter.lock() {
+            rep.finish(done, raw, raw);
+        }
+    }
+}
+
+struct CallbackProgress<'a> {
+    cb: &'a mut dyn FnMut(WriteProgress) -> Result<(), FilterError>,
+    start: Instant,
+    done_messages: usize,
+    raw_bytes: u64,
+}
+
+impl<'a> CallbackProgress<'a> {
+    fn new(cb: &'a mut dyn FnMut(WriteProgress) -> Result<(), FilterError>) -> Self {
+        Self {
+            cb,
+            start: Instant::now(),
+            done_messages: 0,
+            raw_bytes: 0,
+        }
+    }
+
+    fn advance(&mut self, msgs: usize, bytes: u64) -> Result<(), FilterError> {
+        self.done_messages = self.done_messages.saturating_add(msgs);
+        self.raw_bytes = self.raw_bytes.saturating_add(bytes);
+        (self.cb)(WriteProgress {
+            messages_done: self.done_messages,
+            messages_total: None,
+            raw_bytes: self.raw_bytes,
+            compressed_bytes: self.raw_bytes,
+            elapsed_s: self.start.elapsed().as_secs_f64(),
+            done: false,
+        })
+    }
+
+    fn finish(&mut self) -> Result<(), FilterError> {
+        (self.cb)(WriteProgress {
+            messages_done: self.done_messages,
+            messages_total: Some(self.done_messages),
+            raw_bytes: self.raw_bytes,
+            compressed_bytes: self.raw_bytes,
+            elapsed_s: self.start.elapsed().as_secs_f64(),
+            done: true,
+        })
+    }
+}
+
+enum ValidateProgress<'a, 'b> {
+    None,
+    Stderr(&'a SyncStderrProgress),
+    Callback(&'a mut CallbackProgress<'b>),
+}
+
+impl ValidateProgress<'_, '_> {
+    fn advance(&mut self, msgs: usize, bytes: u64) -> Result<(), FilterError> {
+        match self {
+            Self::None => Ok(()),
+            Self::Stderr(p) => {
+                p.advance(msgs, bytes);
+                Ok(())
+            }
+            Self::Callback(cb) => cb.advance(msgs, bytes),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_source(
     src: &dyn ByteSource,
     label: &str,
     strict: bool,
     raw_bytes_for_strict: Option<&[u8]>,
     file_path_for_strict: Option<&Path>,
-) -> io::Result<ValidateFileReport> {
+    mut progress: ValidateProgress<'_, '_>,
+) -> Result<ValidateFileReport, FilterError> {
+    let io_err = |e: io::Error| FilterError::Io {
+        path: label.to_string(),
+        source: e,
+    };
     let file_len = src.len();
     let mut issues = Vec::new();
     let mut message_count = 0usize;
@@ -1087,12 +1196,13 @@ fn validate_source(
 
     while pos < file_len {
         let mut hdr4 = [0u8; 4];
-        let got4 = src.read_at(pos, &mut hdr4)?;
+        let got4 = src.read_at(pos, &mut hdr4).map_err(&io_err)?;
         if got4 < 4 || &hdr4 != b"GRIB" {
             let is_partial_grib = hdr4
                 .get(..got4)
                 .is_some_and(|h| !h.is_empty() && b"GRIB".starts_with(h));
-            let next = find_next_grib_magic_source(src, pos.saturating_add(1), &mut search_buf)?;
+            let next = find_next_grib_magic_source(src, pos.saturating_add(1), &mut search_buf)
+                .map_err(&io_err)?;
             if pos == 0 && next.is_none() {
                 let code = if is_partial_grib {
                     "TRUNCATED_HEADER"
@@ -1136,7 +1246,7 @@ fn validate_source(
         message_count = message_count.saturating_add(1);
 
         let mut s0_min = [0u8; 8];
-        if !read_exact_at(src, msg_start, &mut s0_min)? {
+        if !read_exact_at(src, msg_start, &mut s0_min).map_err(&io_err)? {
             push_issue(
                 &mut issues,
                 Some(msg_idx),
@@ -1145,6 +1255,7 @@ fn validate_source(
                 "TRUNCATED_SECTION0",
                 "truncated GRIB Section 0 header (fewer than 8 bytes)",
             );
+            progress.advance(1, file_len.saturating_sub(msg_start))?;
             break;
         }
         let edition = s0_min[7];
@@ -1158,13 +1269,15 @@ fn validate_source(
                     raw_tlen,
                     &mut issues,
                     &mut scratch,
-                )?;
+                )
+                .map_err(&io_err)?;
+                let msg_bytes = next_pos.unwrap_or(file_len).saturating_sub(msg_start);
+                let mut queued_strict = false;
                 if strict && meta.struct_ok {
                     if let (Some(s1), Some(s4)) = (meta.sec1, meta.sec4) {
-                        if let (Ok(mo), Ok(ml)) = (
-                            usize::try_from(msg_start),
-                            usize::try_from(next_pos.unwrap_or(file_len).saturating_sub(msg_start)),
-                        ) {
+                        if let (Ok(mo), Ok(ml)) =
+                            (usize::try_from(msg_start), usize::try_from(msg_bytes))
+                        {
                             strict_items.push(StrictDecodeItem::Grib1 {
                                 msg_index: msg_idx,
                                 msg_offset: mo,
@@ -1180,8 +1293,12 @@ fn validate_source(
                                     None,
                                 ],
                             });
+                            queued_strict = true;
                         }
                     }
+                }
+                if !queued_strict {
+                    progress.advance(1, msg_bytes)?;
                 }
                 if let Some(np) = next_pos {
                     pos = np;
@@ -1190,7 +1307,9 @@ fn validate_source(
                         src,
                         msg_start.saturating_add(4),
                         &mut search_buf,
-                    )? {
+                    )
+                    .map_err(&io_err)?
+                    {
                         pos = found;
                         continue;
                     }
@@ -1199,7 +1318,7 @@ fn validate_source(
             }
             2 => {
                 let mut s0_g2 = [0u8; 16];
-                if !read_exact_at(src, msg_start, &mut s0_g2)? {
+                if !read_exact_at(src, msg_start, &mut s0_g2).map_err(&io_err)? {
                     push_issue(
                         &mut issues,
                         Some(msg_idx),
@@ -1208,6 +1327,7 @@ fn validate_source(
                         "TRUNCATED_SECTION0",
                         "truncated GRIB2 Section 0 header (fewer than 16 bytes)",
                     );
+                    progress.advance(1, file_len.saturating_sub(msg_start))?;
                     break;
                 }
                 let discipline = s0_g2[6];
@@ -1220,7 +1340,10 @@ fn validate_source(
                     total_len,
                     &mut issues,
                     &mut scratch,
-                )?;
+                )
+                .map_err(&io_err)?;
+                let msg_bytes = next_pos.unwrap_or(file_len).saturating_sub(msg_start);
+                let mut queued_strict = false;
                 if strict {
                     for sub in subs {
                         if sub.can_decode {
@@ -1228,8 +1351,12 @@ fn validate_source(
                                 msg_index: msg_idx,
                                 sub,
                             });
+                            queued_strict = true;
                         }
                     }
+                }
+                if !queued_strict {
+                    progress.advance(1, msg_bytes)?;
                 }
                 if let Some(np) = next_pos {
                     pos = np;
@@ -1238,7 +1365,9 @@ fn validate_source(
                         src,
                         msg_start.saturating_add(4),
                         &mut search_buf,
-                    )? {
+                    )
+                    .map_err(&io_err)?
+                    {
                         pos = found;
                         continue;
                     }
@@ -1254,8 +1383,10 @@ fn validate_source(
                     "UNSUPPORTED_EDITION",
                     format!("unsupported GRIB edition {other} at offset {msg_start}"),
                 );
+                progress.advance(1, 8)?;
                 if let Some(found) =
-                    find_next_grib_magic_source(src, msg_start.saturating_add(4), &mut search_buf)?
+                    find_next_grib_magic_source(src, msg_start.saturating_add(4), &mut search_buf)
+                        .map_err(&io_err)?
                 {
                     pos = found;
                     continue;
@@ -1270,9 +1401,9 @@ fn validate_source(
             Some(_) => None,
             None => {
                 if let Some(path) = file_path_for_strict {
-                    let f = File::open(path)?;
+                    let f = File::open(path).map_err(&io_err)?;
                     // SAFETY: Read-only mapping for strict payload verification.
-                    let m = unsafe { Mmap::map(&f)? };
+                    let m = unsafe { Mmap::map(&f).map_err(&io_err)? };
                     #[cfg(target_os = "linux")]
                     let _ = m.advise(Advice::Sequential);
                     #[cfg(all(unix, not(target_os = "linux")))]
@@ -1396,23 +1527,75 @@ fn validate_source(
             }
         };
 
+        let item_bytes = |item: &StrictDecodeItem| -> u64 {
+            match item {
+                StrictDecodeItem::Grib1 { msg_len, .. } => *msg_len as u64,
+                StrictDecodeItem::Grib2 { sub, .. } => sub.msg_len as u64,
+            }
+        };
+
         if strict_items.len() <= 1 {
             let mut decode_buf = Vec::new();
             for pair in strict_items.iter().zip(item_grid_idx.iter()) {
                 if let Some(iss) = decode_one_item(&mut decode_buf, pair) {
                     issues.push(iss);
                 }
+                progress.advance(1, item_bytes(pair.0))?;
             }
         } else {
-            let decode_issues: Vec<Option<ValidationIssue>> = strict_items
-                .par_iter()
-                .zip(item_grid_idx.par_iter())
-                .map_init(Vec::<f32>::new, |decode_buf, pair| {
-                    decode_one_item(decode_buf, pair)
-                })
-                .collect();
-            for iss in decode_issues.into_iter().flatten() {
-                issues.push(iss);
+            match progress {
+                ValidateProgress::None => {
+                    let decode_issues: Vec<Option<ValidationIssue>> = strict_items
+                        .par_iter()
+                        .zip(item_grid_idx.par_iter())
+                        .map_init(Vec::<f32>::new, |decode_buf, pair| {
+                            decode_one_item(decode_buf, pair)
+                        })
+                        .collect();
+                    for iss in decode_issues.into_iter().flatten() {
+                        issues.push(iss);
+                    }
+                }
+                ValidateProgress::Stderr(sync_prog) => {
+                    let decode_issues: Vec<Option<ValidationIssue>> = strict_items
+                        .par_iter()
+                        .zip(item_grid_idx.par_iter())
+                        .map_init(Vec::<f32>::new, |decode_buf, pair| {
+                            let res = decode_one_item(decode_buf, pair);
+                            sync_prog.advance(1, item_bytes(pair.0));
+                            res
+                        })
+                        .collect();
+                    for iss in decode_issues.into_iter().flatten() {
+                        issues.push(iss);
+                    }
+                }
+                ValidateProgress::Callback(cb_prog) => {
+                    const CHUNK: usize = 64;
+                    let mut start = 0usize;
+                    while start < strict_items.len() {
+                        let end = start.saturating_add(CHUNK).min(strict_items.len());
+                        let (Some(items_chunk), Some(grids_chunk)) =
+                            (strict_items.get(start..end), item_grid_idx.get(start..end))
+                        else {
+                            break;
+                        };
+                        let decode_issues: Vec<Option<ValidationIssue>> = items_chunk
+                            .par_iter()
+                            .zip(grids_chunk.par_iter())
+                            .map_init(Vec::<f32>::new, |decode_buf, pair| {
+                                decode_one_item(decode_buf, pair)
+                            })
+                            .collect();
+                        for (iss_opt, item) in decode_issues.into_iter().zip(items_chunk.iter()) {
+                            if let Some(iss) = iss_opt {
+                                issues.push(iss);
+                            }
+                            cb_prog.advance(1, item_bytes(item))?;
+                        }
+                        start = end;
+                    }
+                }
             }
         }
     }
@@ -1454,6 +1637,14 @@ fn run_strict_decode(
 /// Section 6/3 bitmap lengths vs grid point counts, and trailing `7777` markers without reading
 /// or decompressing Section 7 payloads. When `strict = true`, also verifies Section 7/4 decode.
 pub fn validate_grib_file(path: &Path, strict: bool) -> Result<ValidateFileReport, FilterError> {
+    validate_grib_file_with_progress(path, strict, ValidateProgress::None)
+}
+
+fn validate_grib_file_with_progress(
+    path: &Path,
+    strict: bool,
+    progress: ValidateProgress<'_, '_>,
+) -> Result<ValidateFileReport, FilterError> {
     let label = path.to_string_lossy().into_owned();
     let mut head = [0u8; 512];
     let head_len = {
@@ -1485,17 +1676,14 @@ pub fn validate_grib_file(path: &Path, strict: bool) -> Result<ValidateFileRepor
         .get(..head_len)
         .and_then(crate::archive::detect_container_kind_from_prefix)
     {
-        return validate_archive_file(path, &label, kind, strict);
+        return validate_archive_file(path, &label, kind, strict, progress);
     }
 
     let src = FileByteSource::open(path).map_err(|e| FilterError::Io {
         path: label.clone(),
         source: e,
     })?;
-    validate_source(&src, &label, strict, None, Some(path)).map_err(|e| FilterError::Io {
-        path: label,
-        source: e,
-    })
+    validate_source(&src, &label, strict, None, Some(path), progress)
 }
 
 fn validate_archive_file(
@@ -1503,6 +1691,7 @@ fn validate_archive_file(
     label: &str,
     kind: crate::archive::ContainerKind,
     strict: bool,
+    mut progress: ValidateProgress<'_, '_>,
 ) -> Result<ValidateFileReport, FilterError> {
     let chunks = match crate::archive::open_container_from_path(path, kind) {
         Ok(c) => c,
@@ -1543,12 +1732,12 @@ fn validate_archive_file(
     for chunk in &chunks {
         let data = chunk.as_slice();
         let src = SliceByteSource(data);
-        let rep = validate_source(&src, label, strict, Some(data), None).map_err(|e| {
-            FilterError::Io {
-                path: label.to_string(),
-                source: e,
-            }
-        })?;
+        let chunk_prog = match &mut progress {
+            ValidateProgress::None => ValidateProgress::None,
+            ValidateProgress::Stderr(s) => ValidateProgress::Stderr(s),
+            ValidateProgress::Callback(cb) => ValidateProgress::Callback(cb),
+        };
+        let rep = validate_source(&src, label, strict, Some(data), None, chunk_prog)?;
         for mut issue in rep.issues {
             if let Some(ref mut idx) = issue.message_index {
                 *idx = idx.saturating_add(total_messages);
@@ -1571,7 +1760,15 @@ fn validate_archive_file(
 /// Validate an in-memory GRIB1/GRIB2 byte slice.
 pub fn validate_grib_bytes(data: &[u8], label: &str, strict: bool) -> ValidateFileReport {
     let src = SliceByteSource(data);
-    validate_source(&src, label, strict, Some(data), None).unwrap_or_else(|e| ValidateFileReport {
+    validate_source(
+        &src,
+        label,
+        strict,
+        Some(data),
+        None,
+        ValidateProgress::None,
+    )
+    .unwrap_or_else(|e| ValidateFileReport {
         valid: false,
         file: label.to_string(),
         message_count: 0,
@@ -1591,11 +1788,75 @@ pub fn validate_grib_files(
     strict: bool,
     workers: Option<usize>,
 ) -> Result<Vec<ValidateFileReport>, FilterError> {
+    validate_grib_files_with_progress(paths, strict, workers, None)
+}
+
+/// Validate multiple GRIB1/GRIB2 files with optional per-message progress reporting.
+pub fn validate_grib_files_with_progress(
+    paths: &[PathBuf],
+    strict: bool,
+    workers: Option<usize>,
+    progress: Option<ProgressTarget<'_>>,
+) -> Result<Vec<ValidateFileReport>, FilterError> {
+    match progress {
+        None => validate_grib_files_inner(paths, strict, workers, None),
+        Some(ProgressTarget::Stderr {
+            label,
+            mode,
+            is_child_worker,
+            target_name,
+        }) => {
+            let rep = ProgressReporter::for_stderr(
+                label,
+                "none",
+                None,
+                target_name,
+                mode,
+                is_child_worker,
+            );
+            if !rep.is_enabled() {
+                return validate_grib_files_inner(paths, strict, workers, None);
+            }
+            let sync_prog = SyncStderrProgress::new(rep);
+            let res = validate_grib_files_inner(paths, strict, workers, Some(&sync_prog));
+            sync_prog.finish();
+            res
+        }
+        Some(ProgressTarget::Callback(cb)) => {
+            let mut cb_prog = CallbackProgress::new(cb);
+            let mut reports = Vec::with_capacity(paths.len());
+            for p in paths {
+                reports.push(validate_grib_file_with_progress(
+                    p,
+                    strict,
+                    ValidateProgress::Callback(&mut cb_prog),
+                )?);
+            }
+            cb_prog.finish()?;
+            Ok(reports)
+        }
+    }
+}
+
+fn validate_grib_files_inner(
+    paths: &[PathBuf],
+    strict: bool,
+    workers: Option<usize>,
+    sync_prog: Option<&SyncStderrProgress>,
+) -> Result<Vec<ValidateFileReport>, FilterError> {
     if paths.is_empty() {
         return Ok(Vec::new());
     }
+    let make_prog = || match sync_prog {
+        Some(p) => ValidateProgress::Stderr(p),
+        None => ValidateProgress::None,
+    };
     if let [single] = paths {
-        return Ok(vec![validate_grib_file(single, strict)?]);
+        return Ok(vec![validate_grib_file_with_progress(
+            single,
+            strict,
+            make_prog(),
+        )?]);
     }
     if let Some(w) = workers {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -1607,7 +1868,7 @@ pub fn validate_grib_files(
         return pool.install(|| {
             paths
                 .par_iter()
-                .map(|p| validate_grib_file(p, strict))
+                .map(|p| validate_grib_file_with_progress(p, strict, make_prog()))
                 .collect()
         });
     }
@@ -1615,7 +1876,7 @@ pub fn validate_grib_files(
     crate::planner::run_with_thread_cap(cap, || {
         paths
             .par_iter()
-            .map(|p| validate_grib_file(p, strict))
+            .map(|p| validate_grib_file_with_progress(p, strict, make_prog()))
             .collect()
     })
 }
@@ -1873,5 +2134,50 @@ mod tests {
         good_gv[8..16].copy_from_slice(&tot.to_be_bytes());
         let rep_good = validate_grib_bytes(&good_gv, "<mem>", true);
         assert!(rep_good.valid, "unexpected issues: {:?}", rep_good.issues);
+    }
+
+    #[test]
+    fn validate_files_with_progress_emits_per_message_and_final_events() {
+        let dir = std::env::temp_dir().join(format!(
+            "gribx_validate_progress_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let p = dir.join("multi.grib2");
+        let mut bytes = make_valid_grib2(2, 2, &[1, 2, 3, 4]);
+        bytes.extend_from_slice(&make_valid_grib2(2, 2, &[5, 6, 7, 8]));
+        std::fs::write(&p, &bytes).expect("write test grib");
+
+        for strict in [false, true] {
+            let mut events = Vec::new();
+            let mut cb = |ev: crate::progress::WriteProgress| {
+                events.push(ev);
+                Ok(())
+            };
+            let reports = validate_grib_files_with_progress(
+                std::slice::from_ref(&p),
+                strict,
+                None,
+                Some(crate::filter::ProgressTarget::Callback(&mut cb)),
+            )
+            .expect("validate with progress");
+            assert_eq!(reports.len(), 1);
+            assert!(reports[0].valid);
+            assert_eq!(reports[0].message_count, 2);
+            assert!(
+                events.len() >= 2,
+                "expected progress events, got {events:?}"
+            );
+            let last = events.last().expect("final event");
+            assert!(last.done);
+            assert_eq!(last.messages_done, 2);
+            assert!(last.raw_bytes > 0);
+        }
+
+        crate::test_support::remove_dir_recursive(&dir);
     }
 }

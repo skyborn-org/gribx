@@ -11,7 +11,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1446,6 +1446,7 @@ class GribCatalog:
         definitions_path: Sequence[str] | None = None,
         follow_symlinks: bool = False,
         include_archives: bool = True,
+        progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
     ) -> GribCatalog:
         """Build (or incrementally rebuild) a persistent catalog from ``paths``."""
         if db_path is None:
@@ -1467,6 +1468,7 @@ class GribCatalog:
                 definitions_path=definitions_path,
                 follow_symlinks=follow_symlinks,
                 include_archives=include_archives,
+                progress=progress,
                 _allow_missing_explicit=False,
             )
         except Exception:
@@ -1500,6 +1502,7 @@ class GribCatalog:
         definitions_path: Sequence[str] | None = None,
         follow_symlinks: bool = False,
         include_archives: bool | None = None,
+        progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] = False,
         _allow_missing_explicit: bool = True,
     ) -> dict[str, Any]:
         """Incrementally update catalog entries using ``(file_path, mtime_ns, file_size)``."""
@@ -1564,7 +1567,8 @@ class GribCatalog:
                     to_prune_ids.append(fid)
 
         scans: list[Any] = []
-        if to_scan:
+        progress_active = progress is not False and progress is not None and progress != "off"
+        if to_scan or progress_active:
             from . import _gribx_rs
             from ._defs import defs_list_or_none
 
@@ -1575,6 +1579,7 @@ class GribCatalog:
                 prefer_local=prefer_local,
                 skip_corrupted=skip_corrupted,
                 definitions_path=defs_list,
+                progress=progress,
             )
 
         now_ns = time.time_ns()

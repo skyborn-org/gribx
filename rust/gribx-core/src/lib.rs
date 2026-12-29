@@ -66,14 +66,14 @@ pub use encode::{
 };
 pub use error::{DecodeError, EncodeError, HeaderError};
 pub use filter::{
-    compare_grib_files, compile_filter_config, compile_filter_rules, filter_grib_file,
-    filter_grib_files, inspect_grib_headers, parse_filter_expr, parse_filter_rules,
-    parse_packing_spec, render_key_template, repack_grib_file, repack_grib_files,
-    scan_file_filter_headers, scan_files_filter_headers, CmpOp, CompareConfig, CompareReport,
-    CompiledRules, CompiledStmt, Expr, FilterConfig, FilterError, FilterKeys, FilterReport,
-    FilterValue, InspectOptions, InspectRecord, InspectReport, KeyInterner, Literal, MessageDiff,
-    RepackConfig, ResolvedKeyId, ScanResult, ScannedMessage, SetValue, StepKey, Stmt, SwitchVal,
-    SymId, WhereClause,
+    compare_grib_files, compare_grib_files_with_progress, compile_filter_config,
+    compile_filter_rules, filter_grib_file, filter_grib_files, inspect_grib_headers,
+    parse_filter_expr, parse_filter_rules, parse_packing_spec, render_key_template,
+    repack_grib_file, repack_grib_files, scan_file_filter_headers, scan_files_filter_headers,
+    CmpOp, CompareConfig, CompareReport, CompiledRules, CompiledStmt, Expr, FilterConfig,
+    FilterError, FilterKeys, FilterReport, FilterValue, InspectOptions, InspectRecord,
+    InspectReport, KeyInterner, Literal, MessageDiff, RepackConfig, ResolvedKeyId, ScanResult,
+    ScannedMessage, SetValue, StepKey, Stmt, SwitchVal, SymId, WhereClause,
 };
 pub use grid::{
     build_grid_coordinates, gaussian_latitudes, grid_family_and_name, is_octahedral_pl,
@@ -144,8 +144,8 @@ pub use storage_medium::{
     StoragePolicyError, StorageProbeResult,
 };
 pub use validate::{
-    validate_grib_bytes, validate_grib_file, validate_grib_files, ValidateFileReport,
-    ValidationIssue,
+    validate_grib_bytes, validate_grib_file, validate_grib_files,
+    validate_grib_files_with_progress, ValidateFileReport, ValidationIssue,
 };
 
 #[cfg(test)]

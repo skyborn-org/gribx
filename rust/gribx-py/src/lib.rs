@@ -47,7 +47,8 @@ use gribx_core::encode::{
     Grib1TemplateOverrides, Grib1TemplatePacking, OutputCompression,
 };
 use gribx_core::filter::{
-    filter_grib_files_with_progress, repack_grib_files_with_progress, ProgressTarget,
+    compare_grib_files_with_progress, filter_grib_files_with_progress,
+    repack_grib_files_with_progress, ProgressTarget,
 };
 use gribx_core::grids_ext::{
     grid_spec_enrichment, AzimuthRangeGrid, BiFourierGridInfo, CrossSectionGrid,
@@ -65,13 +66,13 @@ use gribx_core::{
     build_grid_coordinates, build_jump_plan, build_virtual_dataset_references_json,
     build_virtual_dataset_references_json_with_jump_info, build_virtual_references_json,
     bundle_grib2_messages_slices, classify_grib2_type_of_level, coalesce_point_indices,
-    compare_grib_files, decode_batch_f32_file, decode_batch_f64_file, decode_grib_ranges,
-    decode_grib_ranges_arrow, decode_grib_ranges_compact, decode_grouped_ranges_f32,
-    decode_grouped_ranges_f64, decode_ranges_batch, decode_submessage, decode_submessage_arrow,
-    decode_submessage_compact, decode_submessage_sliced_payload_with_bitmap,
-    encode_dual_surface_layer, encode_grib2_message_with_jump_info, encode_surface_level,
-    eq_int_float, extract_submessage_grid, extract_submessage_meta, format_uuid_hex,
-    gaussian_latitudes, grid_family_and_name, inspect_grib_headers, jump_decode_from_source,
+    decode_batch_f32_file, decode_batch_f64_file, decode_grib_ranges, decode_grib_ranges_arrow,
+    decode_grib_ranges_compact, decode_grouped_ranges_f32, decode_grouped_ranges_f64,
+    decode_ranges_batch, decode_submessage, decode_submessage_arrow, decode_submessage_compact,
+    decode_submessage_sliced_payload_with_bitmap, encode_dual_surface_layer,
+    encode_grib2_message_with_jump_info, encode_surface_level, eq_int_float,
+    extract_submessage_grid, extract_submessage_meta, format_uuid_hex, gaussian_latitudes,
+    grid_family_and_name, inspect_grib_headers, jump_decode_from_source,
     logical_to_physical_ranges, match_scalar_parts, nearest_point_index, nearest_points_with_stats,
     open_and_resolve_files_parallel, parse_mars_value, parse_remote_index, parse_uuid_hex,
     plan_bbox_ranges, plan_polygon_ranges, plan_submessage_byte_ranges,
@@ -79,8 +80,8 @@ use gribx_core::{
     probe_zip_central_directory_from_source_with_options, read_zip_entry_from_source,
     resolve_zip_entry_data_offset, scan_files_metadata_parallel_with_options,
     scan_headers_from_source, step_type_to_stat_proc, uuid_hex_eq, validate_grib_bytes,
-    validate_grib_files, validate_grid_hash, vertical_coordinate_system_and_units, AlbersGrid,
-    ByteRangeSource, ByteSpan, CmpOp, CompactDecodeResult, CompactDtype, CompactValues,
+    validate_grib_files_with_progress, validate_grid_hash, vertical_coordinate_system_and_units,
+    AlbersGrid, ByteRangeSource, ByteSpan, CmpOp, CompactDecodeResult, CompactDtype, CompactValues,
     CompareConfig, DecodeError, DecodeOptions, EarthShape, EncodeError, EncodeJob, EnsembleSpec,
     ExtendedPdtSpec, FilterClause, FilterConfig, FilterError, FilterPredicate, FilterReport,
     FilterScalarValue, FilterValue, GenVertHeightCoords, GeoPolygon, Grib1EncodeSpec,
@@ -8523,6 +8524,45 @@ pub(crate) fn call_py_progress_detached(
     })
 }
 
+pub(crate) fn run_detached_with_progress<T, F>(
+    py: Python<'_>,
+    progress_arg: &PyProgressArg,
+    label: &'static str,
+    target_name: Option<String>,
+    op: F,
+) -> PyResult<T>
+where
+    T: Send,
+    F: FnOnce(Option<ProgressTarget<'_>>) -> Result<T, FilterError> + Send,
+{
+    let is_child_worker = detect_py_child_worker(py);
+    let mut cb_py_err: Option<PyErr> = None;
+    let res = detach_scoped(py, || {
+        let mut cb_fn = |p: WriteProgress| -> Result<(), FilterError> {
+            match progress_arg {
+                PyProgressArg::Callback(cb) => call_py_progress_detached(cb, p, &mut cb_py_err)
+                    .map_err(|msg| FilterError::InvalidConfig { msg }),
+                _ => Ok(()),
+            }
+        };
+        let target = match progress_arg {
+            PyProgressArg::None => None,
+            PyProgressArg::Mode(mode) => Some(ProgressTarget::Stderr {
+                label,
+                mode: *mode,
+                is_child_worker,
+                target_name,
+            }),
+            PyProgressArg::Callback(_) => Some(ProgressTarget::Callback(&mut cb_fn)),
+        };
+        op(target)
+    });
+    if let Some(py_err) = cb_py_err {
+        return Err(py_err);
+    }
+    res.map_err(|e| filter_err_to_py(py, e))
+}
+
 fn encode_err_to_py(err: EncodeError) -> PyErr {
     match err {
         EncodeError::Io { .. } => PyIOError::new_err(err.to_string()),
@@ -14475,7 +14515,8 @@ fn repack_grib_file_py<'py>(
     check_packing=false,
     workers=None,
     prefer_local=false,
-    definitions_path=None
+    definitions_path=None,
+    progress=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compare_grib_files_py<'py>(
@@ -14491,7 +14532,10 @@ fn compare_grib_files_py<'py>(
     workers: Option<usize>,
     prefer_local: bool,
     definitions_path: Option<Vec<String>>,
+    progress: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let progress_arg = parse_progress_arg(progress)?;
+    let target_name = path_target_name(&path_a);
     let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
     let cfg = CompareConfig {
         atol,
@@ -14504,11 +14548,10 @@ fn compare_grib_files_py<'py>(
         prefer_local_concepts: prefer_local,
     };
 
-    let rep = detach_scoped(py, move || {
+    let rep = run_detached_with_progress(py, &progress_arg, "CMP", target_name, move |target| {
         let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
-        compare_grib_files(&path_a, &path_b, &cfg, reg)
-    })
-    .map_err(|e| filter_err_to_py(py, e))?;
+        compare_grib_files_with_progress(&path_a, &path_b, &cfg, reg, target)
+    })?;
 
     let d = PyDict::new(py);
     d.set_item("is_equal", rep.is_equal)?;
@@ -14642,17 +14685,26 @@ fn validate_report_to_pydict<'py>(
 #[pyfunction]
 #[pyo3(
     name = "validate_grib_files",
-    signature = (inputs, strict=false, workers=None)
+    signature = (inputs, strict=false, workers=None, progress=None)
 )]
 fn validate_grib_files_py<'py>(
     py: Python<'py>,
     inputs: &Bound<'py, PyAny>,
     strict: bool,
     workers: Option<usize>,
+    progress: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyList>> {
+    let progress_arg = parse_progress_arg(progress)?;
     let paths = extract_input_paths(inputs)?;
-    let reports = detach_scoped(py, move || validate_grib_files(&paths, strict, workers))
-        .map_err(|e| filter_err_to_py(py, e))?;
+    let target_name = if paths.len() == 1 {
+        paths.first().and_then(|p| path_target_name(p))
+    } else {
+        None
+    };
+    let reports =
+        run_detached_with_progress(py, &progress_arg, "CHECK", target_name, move |target| {
+            validate_grib_files_with_progress(&paths, strict, workers, target)
+        })?;
     let out = PyList::empty(py);
     for rep in reports {
         out.append(validate_report_to_pydict(py, rep)?)?;

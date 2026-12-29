@@ -937,6 +937,7 @@ def compare_grib_files(
     workers: int | None = None,
     prefer_local: bool = False,
     definitions_path: list[str] | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]: ...
 def inspect_grib_headers(
     path: str | os.PathLike[str],
@@ -951,6 +952,7 @@ def validate_grib_files(
     inputs: Any,
     strict: bool = False,
     workers: int | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]: ...
 def validate_grib_bytes(
     data: bytes | bytearray | memoryview,
@@ -963,6 +965,7 @@ def scan_catalog_files(
     prefer_local: bool = False,
     skip_corrupted: bool = False,
     definitions_path: list[str] | None = None,
+    progress: bool | Literal["auto", "tty", "line", "off"] | Callable[[dict[str, Any]], None] | None = None,
 ) -> list[tuple[str, int, int, tuple[int, ...], list[tuple[Any, ...]]]]: ...
 def open_catalog_sources(
     file_requests: Sequence[tuple[str | os.PathLike[str], Sequence[tuple[int, int, int]]]],
