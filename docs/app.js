@@ -89,6 +89,7 @@
       'aria.langSwitch': 'Language switcher',
       'aria.mobileNav': 'Toggle navigation menu',
       'aria.promoVideo': 'gribx launch reel video',
+      'aria.benchTable': 'Benchmark comparison table',
       'aria.codeTabs': 'Code examples',
       'aria.sectionShortcuts': 'Section shortcuts',
       'aria.scrollRuler': 'Page scroll ruler',
@@ -184,6 +185,7 @@
       'aria.langSwitch': '语言切换',
       'aria.mobileNav': '切换导航菜单',
       'aria.promoVideo': 'gribx 发布宣传片视频',
+      'aria.benchTable': '性能基准对比表',
       'aria.codeTabs': '代码示例',
       'aria.sectionShortcuts': '章节快捷导航',
       'aria.scrollRuler': '页面滚动标尺',
@@ -1210,7 +1212,7 @@
         }
       });
       document.addEventListener('click', function (e) {
-        if (primaryNav.classList.contains('is-open') && !primaryNav.contains(e.target) && e.target !== mobileNavBtn) {
+        if (primaryNav.classList.contains('is-open') && !primaryNav.contains(e.target) && !mobileNavBtn.contains(e.target)) {
           setMobileNav(false);
         }
       });
@@ -1220,6 +1222,19 @@
           mobileNavBtn.focus();
         }
       });
+      if (window.matchMedia) {
+        var desktopNavMq = window.matchMedia('(min-width: 681px)');
+        var closeOnDesktop = function (e) {
+          if (e.matches && primaryNav.classList.contains('is-open')) {
+            setMobileNav(false);
+          }
+        };
+        if (desktopNavMq.addEventListener) {
+          desktopNavMq.addEventListener('change', closeOnDesktop);
+        } else if (desktopNavMq.addListener) {
+          desktopNavMq.addListener(closeOnDesktop);
+        }
+      }
     }
 
     var enBtn = document.getElementById('lang-en');
