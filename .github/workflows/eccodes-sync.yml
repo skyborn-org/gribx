@@ -12,13 +12,16 @@ on:
         type: string
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   sync:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      current: ${{ steps.check.outputs.current }}
+      needs_update: ${{ steps.check.outputs.needs_update }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -56,6 +59,12 @@ jobs:
                   break
           ')
           if [ -n "$INPUT_TAG" ]; then
+            python3 -B -c '
+          import re, sys
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", sys.argv[1]):
+              print(f"Invalid ecCodes tag {sys.argv[1]!r}: expected X.Y.Z SemVer", file=sys.stderr)
+              raise SystemExit(1)
+          ' "$INPUT_TAG"
             TARGET="$INPUT_TAG"
           else
             REL_TAG=$(gh release view --repo ecmwf/eccodes --json tagName --jq .tagName 2>/dev/null || true)
@@ -100,26 +109,54 @@ jobs:
 
       - name: Compile definitions & run registry tests
         if: steps.check.outputs.needs_update == 'true'
+        env:
+          TARGET_TAG: ${{ steps.check.outputs.tag }}
         run: |
           set -euo pipefail
           python3 -B tools/update_eccodes_defs.py \
-            --tag "${{ steps.check.outputs.tag }}" \
+            --tag "$TARGET_TAG" \
             --out rust/gribx-registry/assets/eccodes-defs.bin.zst
           SIZE=$(python3 -B -c 'import os; print(os.path.getsize("rust/gribx-registry/assets/eccodes-defs.bin.zst"))')
           echo "Compiled asset size: $SIZE bytes"
           test "$SIZE" -le 358400
           RUSTFLAGS="-D warnings" cargo test --profile fast-test --workspace --exclude gribx-py
 
-      - name: Open or update ecCodes sync PR
+      - name: Upload compiled ecCodes definitions artifact
         if: steps.check.outputs.needs_update == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: eccodes-defs
+          path: rust/gribx-registry/assets/eccodes-defs.bin.zst
+          if-no-files-found: error
+
+  open-pr:
+    needs: sync
+    if: needs.sync.outputs.needs_update == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download compiled ecCodes definitions artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: eccodes-defs
+          path: rust/gribx-registry/assets
+
+      - name: Open or update ecCodes sync PR
         uses: peter-evans/create-pull-request@v8
         with:
           branch: chore/sync-eccodes-defs
           delete-branch: true
-          commit-message: "chore(registry): sync ecCodes definitions to ${{ steps.check.outputs.tag }}"
-          title: "chore(registry): sync ecCodes definitions to ${{ steps.check.outputs.tag }}"
+          commit-message: "chore(registry): sync ecCodes definitions to ${{ needs.sync.outputs.tag }}"
+          title: "chore(registry): sync ecCodes definitions to ${{ needs.sync.outputs.tag }}"
           body: |
-            Automated monthly check detected upstream `ecmwf/eccodes` release `${{ steps.check.outputs.tag }}` (embedded baseline was `${{ steps.check.outputs.current }}`).
+            Automated monthly check detected upstream `ecmwf/eccodes` release `${{ needs.sync.outputs.tag }}` (embedded baseline was `${{ needs.sync.outputs.current }}`).
 
             - Recompiled `rust/gribx-registry/assets/eccodes-defs.bin.zst` (`<= 350 KiB` gate passed)
             - Verified `cargo test --workspace --exclude gribx-py` with `-D warnings`
