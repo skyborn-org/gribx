@@ -182,7 +182,11 @@ RUSTFLAGS="-D warnings" PROPTEST_CASES=128 ./tools/with_ramdisk.sh cargo test --
   cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml check advisories licenses bans sources
 )
 
-# 6. Eject macOS RAM disk when finished
+# 6. Local documentation build (mirrors CI docs-build & .readthedocs.yaml without compiling Rust)
+python3 -B -m pip install -r docs/requirements.txt
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/build_docs.py --output "${TMPDIR:-/tmp}/gribx-docs-html"
+
+# 7. Eject macOS RAM disk when finished
 tools/with_ramdisk.sh --eject
 ```
 

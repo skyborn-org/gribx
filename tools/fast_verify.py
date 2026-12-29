@@ -50,6 +50,18 @@ DOCS_ONLY_GLOBS: tuple[str, ...] = (
     "fuzz/README.md",
 )
 
+DOCS_BUILD_GLOBS: tuple[str, ...] = (
+    "docs/*",
+    "docs/**",
+    "*.md",
+    ".readthedocs.yaml",
+    "tools/build_docs.py",
+    "src/*",
+    "src/**",
+    "Cargo.toml",
+    ".github/workflows/ci.yml",
+)
+
 GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
     "Cargo.toml",
     "Cargo.lock",
@@ -172,6 +184,7 @@ class VerificationPlan:
     type_check: bool
     python_test: bool
     oracle_parity: bool
+    docs_build: bool
     full_ci: bool
     rust_os_matrix: tuple[str, ...]
     python_matrix: tuple[dict[str, str], ...]
@@ -188,6 +201,7 @@ class VerificationPlan:
             "type_check": _bool_str(self.type_check),
             "python_test": _bool_str(self.python_test),
             "oracle_parity": _bool_str(self.oracle_parity),
+            "docs_build": _bool_str(self.docs_build),
             "full_ci": _bool_str(self.full_ci),
             "rust_os_matrix": json.dumps(list(self.rust_os_matrix), separators=(",", ":")),
             "python_matrix": json.dumps(list(self.python_matrix), separators=(",", ":")),
@@ -205,6 +219,7 @@ class VerificationPlan:
             "type_check": self.type_check,
             "python_test": self.python_test,
             "oracle_parity": self.oracle_parity,
+            "docs_build": self.docs_build,
             "full_ci": self.full_ci,
             "rust_os_matrix": list(self.rust_os_matrix),
             "python_matrix": list(self.python_matrix),
@@ -275,6 +290,7 @@ def build_verification_plan(
             type_check=True,
             python_test=True,
             oracle_parity=True,
+            docs_build=True,
             full_ci=full_ci,
             rust_os_matrix=rust_os_matrix,
             python_matrix=python_matrix,
@@ -288,9 +304,14 @@ def build_verification_plan(
     type_check = False
     python_test = False
     oracle_parity = False
+    docs_build = event_name in {"push", "schedule", "workflow_dispatch"} or (
+        event_name == "pull_request" and pr_has_full_ci_label
+    )
     has_non_doc = False
 
     for path in normalized:
+        if _matches_any(path, DOCS_BUILD_GLOBS):
+            docs_build = True
         if _matches_any(path, DOCS_ONLY_GLOBS):
             continue
         has_non_doc = True
@@ -376,6 +397,7 @@ def build_verification_plan(
         type_check=type_check,
         python_test=python_test,
         oracle_parity=oracle_parity,
+        docs_build=docs_build,
         full_ci=full_ci,
         rust_os_matrix=rust_os_matrix,
         python_matrix=python_matrix,
