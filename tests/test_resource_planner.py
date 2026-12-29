@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from typing import Any
 
 import numpy as np
@@ -1078,3 +1079,98 @@ def test_resource_budget_fullpos_preserves_per_worker_budget_without_double_divi
 
             p_live = gribx.plan_io_budget(100, 10000, use_cooperative_leases=False)
             assert p_live["per_worker_budget_bytes"] == 128 * 1024**2
+
+
+def test_pathless_plan_io_budget_skips_cwd_probe_and_preserves_explicit_path(
+    tmp_path: Path,
+) -> None:
+    import gribx
+    from gribx.planner import IoBudgetPlan
+
+    high_mem = {
+        "total_bytes": 64 * 1024**3,
+        "available_bytes": 48 * 1024**3,
+        "process_rss_bytes": 64 * 1024**2,
+        "logical_cpus": 16,
+        "allocation_cpus": 16,
+        "physical_cpus": 8,
+        "numa_nodes": 1,
+    }
+
+    plan = gribx.plan_io_budget(
+        message_count=1,
+        max_chunk_bytes=4096,
+        mem_info_override=high_mem,
+    )
+    assert set(plan.keys()) == set(IoBudgetPlan.__annotations__.keys())
+    assert plan["storage_probe_source"] == "no_target_path"
+    assert plan["storage_filesystem_kind"] == "unknown"
+    assert plan["storage_medium"] == "unknown"
+    assert plan["storage_io_cap"] is None
+    assert not any("Storage medium" in w for w in plan["warnings"])
+    assert plan["warnings"] == []
+
+    empty_path_plan = gribx.plan_io_budget(
+        message_count=1,
+        max_chunk_bytes=4096,
+        mem_info_override=high_mem,
+        path="",
+    )
+    assert empty_path_plan["storage_probe_source"] == "no_target_path"
+    assert empty_path_plan["storage_filesystem_kind"] == "unknown"
+    assert empty_path_plan["storage_medium"] == "unknown"
+    assert empty_path_plan["storage_io_cap"] is None
+
+    direct_probe = gribx.probe_storage_medium(tmp_path)
+    explicit_plan = gribx.plan_io_budget(
+        message_count=1,
+        max_chunk_bytes=4096,
+        mem_info_override=high_mem,
+        path=tmp_path,
+    )
+    assert explicit_plan["storage_probe_source"] == direct_probe["probe_source"]
+    assert explicit_plan["storage_probe_source"] != "no_target_path"
+    assert explicit_plan["storage_filesystem_kind"] == direct_probe["filesystem_kind"]
+    assert explicit_plan["storage_medium"] == direct_probe["medium"]
+    assert explicit_plan["storage_read_strategy"] == direct_probe["read_strategy"]
+
+    cwd_probe = gribx.probe_storage_medium(None)
+    assert cwd_probe["probe_source"] != "no_target_path"
+    assert Path(cwd_probe["path"]).resolve() == Path.cwd().resolve()
+
+    # Warm one-time process topology/parallelism caches before timing 200 pathless calls.
+    _ = gribx.plan_io_budget(message_count=1, max_chunk_bytes=4096)
+
+    override_best_ms = float("inf")
+    for _ in range(3):
+        t0 = time.perf_counter()
+        override_plans = [
+            gribx.plan_io_budget(
+                message_count=1,
+                max_chunk_bytes=4096,
+                mem_info_override=high_mem,
+            )
+            for _ in range(200)
+        ]
+        override_best_ms = min(override_best_ms, (time.perf_counter() - t0) * 1000.0)
+    assert len(override_plans) == 200
+    assert all(p["storage_probe_source"] == "no_target_path" for p in override_plans)
+    assert override_best_ms < 50.0, (
+        f"200 pathless override plan_io_budget calls took {override_best_ms:.2f} ms (limit < 50 ms)"
+    )
+
+    live_best_ms = float("inf")
+    plans: list[Any] = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        plans = [gribx.plan_io_budget(message_count=1, max_chunk_bytes=4096) for _ in range(200)]
+        live_best_ms = min(live_best_ms, (time.perf_counter() - t0) * 1000.0)
+    assert len(plans) == 200
+    assert all(p["storage_probe_source"] == "no_target_path" for p in plans)
+    assert all(p["storage_filesystem_kind"] == "unknown" for p in plans)
+    assert all(p["storage_medium"] == "unknown" for p in plans)
+    assert all(p["storage_io_cap"] is None for p in plans)
+    assert all(not any("Storage medium" in w for w in p["warnings"]) for p in plans)
+    assert live_best_ms < 250.0, (
+        f"200 pathless live plan_io_budget calls took {live_best_ms:.2f} ms (limit < 250 ms)"
+    )

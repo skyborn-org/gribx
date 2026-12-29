@@ -2103,6 +2103,19 @@ def test_remote_window_planner_short_circuit_and_budget_aware_cache(
         out_single = tmp_path / "single_coalesced.grib2"
         gribx.download_remote_grib(url, out_single, entries=entries, max_gap_bytes=1024, max_concurrency=4)
         assert len(plan_calls) == 0
+
+        # 8. Single-entry unsliced async open/download short-circuits before calling plan_io_budget.
+        ds_async_single = asyncio.run(
+            gribx.open_remote_async(url, entries=[entries[0]], max_gap_bytes=0, max_concurrency=4)
+        )
+        ds_async_single.close()
+        out_async_single = tmp_path / "async_single.grib2"
+        asyncio.run(
+            gribx.download_remote_grib_async(
+                url, out_async_single, entries=[entries[0]], max_gap_bytes=0, max_concurrency=4
+            )
+        )
+        assert len(plan_calls) == 0
     finally:
         server.shutdown()
         server.server_close()
