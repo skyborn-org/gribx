@@ -265,12 +265,22 @@ def test_source_classification_and_guess_can_open_remote_urls(monkeypatch: pytes
 
     ep = gribx.GribxBackendEntrypoint()
     assert ep.guess_can_open("https://example.com/forecast.grib2") is True
+    assert ep.guess_can_open("https://example.com/forecast.grib1") is True
+    assert ep.guess_can_open("https://example.com/forecast.grb1") is True
     assert ep.guess_can_open("http://example.com/forecast.grb?token=123") is True
     assert ep.guess_can_open("s3://bucket/path/data.grib") is True
     assert ep.guess_can_open("gs://bucket/path/data.grb2") is True
     assert ep.guess_can_open("abfs://container/path/data.grib2") is True
     assert ep.guess_can_open("simplecache::s3://bucket/data.grib2") is True
+    assert ep.guess_can_open("https://example.com/forecast.grib2.gz") is True
+    assert ep.guess_can_open("s3://bucket/path/data.grib2.zst") is True
+    assert ep.guess_can_open("gs://bucket/path/data.grib1.gz") is True
+    assert ep.guess_can_open("simplecache::s3://bucket/data.grb1.zst?sig=abc") is True
     assert ep.guess_can_open("https://example.com/data.nc") is False
+    assert ep.guess_can_open("https://example.com/data.nc.gz") is False
+    assert ep.guess_can_open("https://example.com/archive.zip") is False
+    assert ep.guess_can_open("https://example.com/archive.tar.gz") is False
+    assert ep.guess_can_open("s3://bucket/data.zst") is False
     assert ep.guess_can_open("s3://bucket/no_extension") is False
 
     assert hypercube.classify_grib_source("s3://bucket/a.grib2") == "remote_url"
@@ -661,7 +671,12 @@ def test_fsspec_open_file_wrapper_and_filter_by_keys(
             raise AssertionError("OpenFile.open() should not be needed when fs supports cat_file")
 
     of = _MockOpenFile(fs, "bucket/multi_var.grib2")
-    assert gribx.GribxBackendEntrypoint().guess_can_open(of) is True
+    ep = gribx.GribxBackendEntrypoint()
+    assert ep.guess_can_open(of) is True
+    assert ep.guess_can_open(_MockOpenFile(fs, "bucket/multi_var.grib1")) is True
+    assert ep.guess_can_open(_MockOpenFile(fs, "bucket/multi_var.grib2.gz")) is True
+    assert ep.guess_can_open(_MockOpenFile(fs, "bucket/multi_var.grib2.zst")) is True
+    assert ep.guess_can_open(_MockOpenFile(fs, "bucket/multi_var.nc.gz")) is False
 
     monkeypatch.setattr(
         hypercube.GribIndex,
