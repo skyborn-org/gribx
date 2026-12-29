@@ -2586,11 +2586,59 @@ class GribCatalog:
         row = self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()
         return int(row[0]) if row is not None else 0
 
+    def _repr_summary(self) -> tuple[str | None, list[tuple[str, bool]], list[tuple[str, str]], bool]:
+        from ._repr import display_path, format_bytes, format_range_or_list, format_value_list
+
+        label = display_path(self.db_path)
+        if getattr(self, "_conn", None) is None:
+            return label, [("CLOSED", True)], [], True
+        try:
+            st = self.stats()
+        except sqlite3.ProgrammingError:
+            return label, [("CLOSED", True)], [], True
+
+        badges: list[tuple[str, bool]] = [
+            (f"{st['total_files']} files", False),
+            (f"{st['total_messages']} messages", False),
+            (format_bytes(st["total_bytes"]), False),
+        ]
+        if st.get("jump_info_count"):
+            badges.append((f"jump={st['jump_info_count']}", False))
+
+        fields: list[tuple[str, str]] = [
+            ("db_path", str(st["db_path"])),
+            ("files", str(st["total_files"])),
+            ("messages", str(st["total_messages"])),
+            ("total_size", format_bytes(st["total_bytes"])),
+        ]
+        if st.get("shortNames"):
+            fields.append(("shortNames", format_value_list(st["shortNames"])))
+        if st.get("dates"):
+            fields.append(("dates", format_range_or_list(st["dates"])))
+        return label, badges, fields, False
+
     def __repr__(self) -> str:
-        st = self.stats()
-        return (
-            f"GribCatalog(db_path={self.db_path!r}, files={st['total_files']}, "
-            f"messages={st['total_messages']})"
+        from ._repr import render_text_card
+
+        label, badges, fields, is_closed = self._repr_summary()
+        return render_text_card(
+            "gribx.GribCatalog",
+            subtitle=label,
+            badges=[b for b, _ in badges],
+            fields=fields,
+            empty_note="Catalog connection is closed." if is_closed else None,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_html_card
+
+        label, badges, fields, is_closed = self._repr_summary()
+        return render_html_card(
+            "gribx.GribCatalog",
+            subtitle=label,
+            badges=badges,
+            fields=fields,
+            empty_note="Catalog connection is closed." if is_closed else None,
         )
 
 

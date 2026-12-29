@@ -2350,8 +2350,95 @@ class FieldList(Sequence[Field]):
             open_kwargs["backend_kwargs"] = bk
         return open_datasets(source, **open_kwargs)
 
+    def _repr_summary(
+        self,
+    ) -> tuple[
+        list[str],
+        list[tuple[str, str]],
+        tuple[str, tuple[str, ...], list[tuple[Any, ...]], int] | None,
+    ]:
+        from ._repr import MAX_PREVIEW_ROWS, format_range_or_list, format_value_list
+
+        n_fields = len(self._entries)
+        n_sources = len(self._sources)
+        badges = [f"{n_fields} fields", f"{n_sources} sources"]
+        if n_fields == 0:
+            return badges, [], None
+
+        summary_keys = (
+            "shortName",
+            "typeOfLevel",
+            "level",
+            "dataDate",
+            "endStep",
+            "gridType",
+            "edition",
+        )
+        uniq = self.unique_values(*summary_keys, sort=True)
+        editions = uniq.get("edition", [])
+        if editions:
+            badges.append("GRIB" + "/".join(str(e) for e in editions))
+
+        fields: list[tuple[str, str]] = []
+        if uniq.get("shortName"):
+            fields.append(("shortName", format_value_list(uniq["shortName"])))
+        if uniq.get("typeOfLevel"):
+            fields.append(("typeOfLevel", format_value_list(uniq["typeOfLevel"])))
+        if uniq.get("level"):
+            fields.append(("level", format_range_or_list(uniq["level"])))
+        if uniq.get("dataDate"):
+            fields.append(("dataDate", format_range_or_list(uniq["dataDate"])))
+        if uniq.get("endStep"):
+            fields.append(("endStep", format_range_or_list(uniq["endStep"])))
+        if uniq.get("gridType"):
+            fields.append(("gridType", format_value_list(uniq["gridType"])))
+
+        preview_n = min(n_fields, MAX_PREVIEW_ROWS)
+        preview_rows: list[tuple[Any, ...]] = []
+        for idx in range(preview_n):
+            meta = self[idx]._raw_meta()
+            preview_rows.append(
+                (
+                    idx,
+                    meta.get("shortName", "?"),
+                    meta.get("typeOfLevel", "?"),
+                    meta.get("level", "?"),
+                    meta.get("dataDate", "?"),
+                    meta.get("endStep", "?"),
+                    meta.get("gridType", "?"),
+                )
+            )
+        table = (
+            f"Fields (showing {preview_n} of {n_fields})",
+            ("#", "shortName", "typeOfLevel", "level", "dataDate", "endStep", "gridType"),
+            preview_rows,
+            n_fields,
+        )
+        return badges, fields, table
+
     def __repr__(self) -> str:
-        return f"FieldList(len={len(self._entries)}, sources={len(self._sources)})"
+        from ._repr import render_text_card
+
+        badges, fields, table = self._repr_summary()
+        return render_text_card(
+            "gribx.FieldList",
+            badges=badges,
+            fields=fields,
+            table=table,
+            empty_note="(empty FieldList)" if not self._entries else None,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_html_card
+
+        badges, fields, table = self._repr_summary()
+        return render_html_card(
+            "gribx.FieldList",
+            badges=[(b, False) for b in badges],
+            fields=fields,
+            table=table,
+            empty_note="(empty FieldList)" if not self._entries else None,
+        )
 
 
 def concat_fieldlists(*fieldlists: FieldList | Field | Iterable[FieldList | Field]) -> FieldList:
