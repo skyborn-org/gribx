@@ -424,8 +424,14 @@ def test_hypercube_duplicate_fancy_index_mixed_undef_and_merge_attrs() -> None:
         + _make_grib2_msg(np.full((2, 3), 271.0), number=1, total_number=2)
         + _make_grib2_msg(np.full((2, 3), 272.0), number=2, total_number=2)
     )
-    with pytest.raises(DatasetBuildError):
+    with pytest.raises(DatasetBuildError) as build_exc_info:
         gribx.open_dataset(raw_ens)
+    build_msg = str(build_exc_info.value)
+    assert "filter_by_keys=" in build_msg
+    assert "open_datasets" in build_msg
+    assert "open_datatree" in build_msg
+    assert build_exc_info.value.args[1] == "number"
+    assert len(build_exc_info.value.args[2]) == 2
     ens_datasets = gribx.open_datasets(raw_ens)
     try:
         assert len(ens_datasets) == 2
