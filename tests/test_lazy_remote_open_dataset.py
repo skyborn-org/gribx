@@ -674,3 +674,134 @@ def test_fsspec_open_file_wrapper_and_filter_by_keys(
         new_calls = fs.cat_file_calls[calls_before:]
         assert new_calls == [("bucket/multi_var.grib2", len(msg_t), len(msg_t) + len(msg_z))]
 
+
+def test_remote_header_probe_rejects_zero_len_and_oversized_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Crafted GRIB2 message claiming total_len=0 must fail fast instead of looping at offset=0.
+    valid_msg = bytearray(_make_grib2_message("t", 270.0, step=0, level=500))
+    valid_msg[8:16] = (0).to_bytes(8, "big")
+    read_offsets: list[tuple[int, int]] = []
+
+    class _ZeroLenRangeSource:
+        def total_len(self) -> int:
+            return len(valid_msg)
+
+        def read_range(self, offset: int, length: int) -> bytes:
+            read_offsets.append((offset, length))
+            return bytes(valid_msg[offset : offset + length])
+
+        def read_ranges(self, ranges: list[tuple[int, int]]) -> list[bytes]:
+            return [self.read_range(o, n) for o, n in ranges]
+
+    with pytest.raises(ValueError, match="invalid GRIB message length"):
+        gribx_remote.open_remote_grib_index(_ZeroLenRangeSource())
+    assert len(read_offsets) == 1
+
+    # 2. Crafted GRIB2 header claiming huge Section 1 length (> max_probe_bytes) must fail before read_range.
+    huge_sec1_hdr = bytearray(64)
+    huge_sec1_hdr[0:4] = b"GRIB"
+    huge_sec1_hdr[7] = 2
+    huge_sec1_hdr[8:16] = (512 * 1024 * 1024).to_bytes(8, "big")
+    huge_sec1_hdr[16:20] = (64 * 1024 * 1024).to_bytes(4, "big")
+    huge_sec1_hdr[20] = 1
+    huge_calls: list[tuple[int, int]] = []
+
+    def _forbid_oversized_fetch(offset: int, length: int) -> bytes:
+        huge_calls.append((offset, length))
+        raise AssertionError(f"unexpected oversized range fetch: offset={offset}, length={length}")
+
+    with pytest.raises(ValueError, match="exceeding max_probe_bytes"):
+        gribx_remote._inspect_header_prefix_full(
+            bytes(huge_sec1_hdr),
+            0,
+            fetch_extra=_forbid_oversized_fetch,
+            max_probe_bytes=1024 * 1024,
+        )
+    assert huge_calls == []
+
+
+def test_wgrib2_idx_short_name_filter_falls_back_to_header_inspection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    msg_t = _make_grib2_message("t", 270.0, step=0, level=500)
+    msg_u = _make_grib2_message("u", 10.0, step=0, level=500)
+    msg_t_850 = _make_grib2_message("t", 285.0, step=0, level=850)
+    blob = msg_t + msg_u + msg_t_850
+    off_u = len(msg_t)
+    off_t850 = len(msg_t) + len(msg_u)
+    wgrib2_idx = (
+        f"1:0:d=2024060100:TMP:500 mb:anl:\n"
+        f"2:{off_u}:d=2024060100:UGRD:500 mb:anl:\n"
+        f"3:{off_t850}:d=2024060100:TMP:850 mb:anl:\n"
+    ).encode()
+
+    local_path = tmp_path / "wgrib2_filter.grib2"
+    local_path.write_bytes(blob)
+    expected = xr.open_dataset(
+        local_path,
+        engine="gribx",
+        backend_kwargs={"filter_by_keys": {"shortName": "t", "level": 500}},
+    ).load()
+
+    monkeypatch.setattr(
+        hypercube.GribIndex,
+        "open",
+        staticmethod(lambda *a, **k: (_ for _ in ()).throw(AssertionError("local open called"))),
+    )
+    monkeypatch.setitem(sys.modules, "fsspec", None)
+
+    server, reqs, lock, base_url = _start_range_server(
+        {
+            "/gfs.grib2": blob,
+            "/gfs.grib2.idx": wgrib2_idx,
+        }
+    )
+    try:
+        with gribx.open_dataset(
+            f"{base_url}/gfs.grib2",
+            filter_by_keys={"shortName": "t", "level": 500},
+        ) as ds:
+            assert set(ds.data_vars) == {"t"}
+            np.testing.assert_allclose(ds["t"].to_numpy(), expected["t"].to_numpy())
+            with lock:
+                # Prefiltered on level=500 before header inspection, so level=850 payload was never read.
+                data_gets = [r for r in reqs if r["path"] == "/gfs.grib2"]
+                assert all(r["range"][1] < off_t850 for r in data_gets if r["range"] is not None)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_remote_bundled_multi_submessage_grib2_header_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    msg_t = _make_grib2_message("t", 270.0, step=0, level=500)
+    msg_z = _make_grib2_message("z", 54000.0, step=0, level=500)
+    bundled_blob = gribx.bundle_grib2_messages([msg_t, msg_z])
+    # Verify test fixture is indeed a single GRIB2 envelope with 2 submessages.
+    assert bundled_blob.count(b"GRIB") == 1
+
+    local_path = tmp_path / "bundled.grib2"
+    local_path.write_bytes(bundled_blob)
+    expected = xr.open_dataset(local_path, engine="gribx").load()
+
+    monkeypatch.setattr(
+        hypercube.GribIndex,
+        "open",
+        staticmethod(lambda *a, **k: (_ for _ in ()).throw(AssertionError("local open called"))),
+    )
+    monkeypatch.setitem(sys.modules, "fsspec", None)
+
+    server, _, _, base_url = _start_range_server({"/bundled.grib2": bundled_blob})
+    try:
+        with xr.open_dataset(f"{base_url}/bundled.grib2", engine="gribx") as ds:
+            assert set(ds.data_vars) == {"t", "z"}
+            np.testing.assert_allclose(ds["t"].to_numpy(), expected["t"].to_numpy())
+            np.testing.assert_allclose(ds["z"].to_numpy(), expected["z"].to_numpy())
+    finally:
+        server.shutdown()
+        server.server_close()
+

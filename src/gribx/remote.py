@@ -7724,6 +7724,7 @@ def read_remote_zip_entry(
 
 
 _DEFAULT_LAZY_HEADER_PROBE_BYTES = 512
+_MAX_HEADER_PROBE_BYTES = 16 * 1024 * 1024
 _SIDECAR_FILTER_KEYS = frozenset(
     {
         "shortName",
@@ -7744,6 +7745,18 @@ _SIDECAR_FILTER_KEYS = frozenset(
         "endStep",
         "stepRange",
         "number",
+    }
+)
+_WGRIB2_AMBIGUOUS_FILTER_KEYS = frozenset(
+    {
+        "shortName",
+        "short_name",
+        "param",
+        "paramId",
+        "param_id",
+        "typeOfLevel",
+        "type_of_level",
+        "levtype",
     }
 )
 
@@ -7877,11 +7890,19 @@ def _inspect_header_prefix_full(
     defs_list: list[str] | None = None,
     fetch_extra: Callable[[int, int], bytes] | None = None,
     total_file_bytes: int | None = None,
+    max_probe_bytes: int = _MAX_HEADER_PROBE_BYTES,
 ) -> tuple[dict[str, Any], bytes]:
+    probe_cap = max(64, int(max_probe_bytes))
     for step_i in range(4):
         needed = _gribx_rs.probe_prefix_needed_bytes(hdr, sub_index=sub_index)
         if needed is not None and int(needed) > len(hdr) and fetch_extra is not None:
-            extra_len = int(needed) - len(hdr)
+            needed_int = int(needed)
+            if needed_int > probe_cap:
+                raise ValueError(
+                    f"GRIB header probe at offset {offset} requires {needed_int} bytes, "
+                    f"exceeding max_probe_bytes={probe_cap}"
+                )
+            extra_len = needed_int - len(hdr)
             if total_file_bytes is not None:
                 extra_len = min(extra_len, max(0, total_file_bytes - (offset + len(hdr))))
             if extra_len > 0:
@@ -7901,10 +7922,19 @@ def _inspect_header_prefix_full(
             next_needed = _gribx_rs.probe_prefix_needed_bytes(hdr, sub_index=sub_index)
             if next_needed is not None and int(next_needed) > len(hdr):
                 grow_target = int(next_needed)
+                if grow_target > probe_cap:
+                    raise ValueError(
+                        f"GRIB header probe at offset {offset} requires {grow_target} bytes, "
+                        f"exceeding max_probe_bytes={probe_cap}"
+                    )
             else:
                 grow_target = max(len(hdr) * 4, 65536)
                 if len(hdr) >= 16 and hdr[:4] == b"GRIB" and hdr[7] == 2:
-                    grow_target = min(grow_target, int.from_bytes(hdr[8:16], "big"))
+                    raw_total = int.from_bytes(hdr[8:16], "big")
+                    if raw_total <= 0:
+                        raise ValueError(f"invalid GRIB2 message length {raw_total} at offset {offset}")
+                    grow_target = min(grow_target, raw_total)
+                grow_target = min(grow_target, probe_cap)
             extra_len = grow_target - len(hdr)
             if total_file_bytes is not None:
                 extra_len = min(extra_len, max(0, total_file_bytes - (offset + len(hdr))))
@@ -7912,6 +7942,30 @@ def _inspect_header_prefix_full(
                 raise
             hdr = hdr + fetch_extra(offset + len(hdr), extra_len)
     raise RuntimeError("unreachable")
+
+
+def _validated_msg_len(info: Mapping[str, Any], offset: int) -> int:
+    msg_len = int(info["msg_len"])
+    if msg_len <= 0:
+        raise ValueError(f"invalid GRIB message length {msg_len} at offset {offset}")
+    return msg_len
+
+
+def _meta_matches_filter_keys(meta: Mapping[str, Any], filter_by_keys: Mapping[str, Any]) -> bool:
+    from .filter import _compile_mars_matcher
+
+    for key, raw_target in filter_by_keys.items():
+        if key not in meta:
+            continue
+        val = meta[key]
+        if callable(raw_target):
+            if not bool(raw_target(val)):
+                return False
+            continue
+        matcher = _compile_mars_matcher(str(key), raw_target)
+        if not matcher(val):
+            return False
+    return True
 
 
 class RemoteGribIndex:
@@ -8218,11 +8272,29 @@ def open_remote_grib_index(
                     sidecar_entries = _normalize_entries(sidecar_entries, total_file_bytes=total_bytes)
 
             selected = list(sidecar_entries)
+            fallback_header_filter = False
             if filter_by_keys:
+                is_wgrib2_sidecar = any(
+                    isinstance(e.get("attrs"), Mapping)
+                    and any(k in e["attrs"] for k in ("level_desc", "wgrib_msg", "d"))
+                    for e in selected
+                )
                 matcher = _compile_entry_matcher(filter_by_keys)
                 prefiltered = [e for e in selected if matcher(e)]
                 if prefiltered:
                     selected = prefiltered
+                elif is_wgrib2_sidecar:
+                    # wgrib2 .idx uses NCEP abbreviations (e.g. TMP) rather than WMO shortName/typeOfLevel;
+                    # prefilter on unambiguous keys and verify full filter_by_keys via header inspection.
+                    non_ambiguous_fbk = {
+                        k: v
+                        for k, v in filter_by_keys.items()
+                        if str(k) not in _WGRIB2_AMBIGUOUS_FILTER_KEYS
+                    }
+                    if non_ambiguous_fbk:
+                        sub_matcher = _compile_entry_matcher(non_ambiguous_fbk)
+                        selected = [e for e in selected if sub_matcher(e)]
+                    fallback_header_filter = True
                 elif all(str(k) in _SIDECAR_FILTER_KEYS for k in filter_by_keys):
                     selected = []
 
@@ -8270,8 +8342,12 @@ def open_remote_grib_index(
                         fetch_extra=range_source.read_range,
                         total_file_bytes=total_bytes,
                     )
-                    ln = int(e["length"]) if e.get("length") is not None else int(info["msg_len"])
+                    ln = int(e["length"]) if e.get("length") is not None else _validated_msg_len(info, off)
+                    if ln <= 0:
+                        raise ValueError(f"invalid GRIB message length {ln} at offset {off}")
                     meta = dict(info["meta"])
+                    if fallback_header_filter and filter_by_keys and not _meta_matches_filter_keys(meta, filter_by_keys):
+                        continue
                     entries_spans.append((off, ln, sub))
                     metas.append(meta)
                     gkey = str(meta.get("md5GridSection") or f"msg_{len(metas) - 1}")
@@ -8308,12 +8384,43 @@ def open_remote_grib_index(
                     fetch_extra=range_source.read_range,
                     total_file_bytes=total_bytes,
                 )
-                msg_len = int(info["msg_len"])
+                msg_len = _validated_msg_len(info, offset)
+                msg_end = offset + msg_len if total_bytes is None else min(total_bytes, offset + msg_len)
                 meta = dict(info["meta"])
                 entries_spans.append((offset, msg_len, 0))
                 metas.append(meta)
                 gkey = str(meta.get("md5GridSection") or f"msg_{len(metas) - 1}")
                 grid_prefixes.setdefault(gkey, (hdr, 0))
+
+                if int(info.get("edition", 0)) == 2:
+                    cur_sec_off = int(info.get("data_sec_offset", 0))
+                    sub_idx = 1
+                    while len(entries_spans) < m_msgs:
+                        if cur_sec_off <= 0 or cur_sec_off + 4 > len(hdr):
+                            break
+                        sec7_len = int.from_bytes(hdr[cur_sec_off : cur_sec_off + 4], "big")
+                        if sec7_len < 5 or cur_sec_off + sec7_len + 4 >= msg_len:
+                            break
+                        try:
+                            sub_info, hdr = _inspect_header_prefix_full(
+                                hdr,
+                                offset,
+                                sub_index=sub_idx,
+                                prefer_local=prefer_local,
+                                defs_list=defs_list,
+                                fetch_extra=range_source.read_range,
+                                total_file_bytes=msg_end,
+                            )
+                        except ValueError:
+                            break
+                        sub_meta = dict(sub_info["meta"])
+                        entries_spans.append((offset, msg_len, sub_idx))
+                        metas.append(sub_meta)
+                        sub_gkey = str(sub_meta.get("md5GridSection") or f"msg_{len(metas) - 1}")
+                        grid_prefixes.setdefault(sub_gkey, (hdr, sub_idx))
+                        cur_sec_off = int(sub_info.get("data_sec_offset", 0))
+                        sub_idx += 1
+
                 offset += msg_len
 
         if not entries_spans and not filter_by_keys:
