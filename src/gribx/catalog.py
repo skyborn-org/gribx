@@ -563,9 +563,7 @@ def _compile_key_value_sql(
 
             range_col = "m.param_id" if kind == "param" else col
             as_int = kind in ("int", "time", "param")
-            expanded_num, s_val, e_val, step_val = _expand_numeric_range(
-                start_s, end_s, by_s, as_int=as_int
-            )
+            expanded_num, s_val, e_val, step_val = _expand_numeric_range(start_s, end_s, by_s, as_int=as_int)
             if expanded_num is not None:
                 if not expanded_num:
                     return "0 = 1"
@@ -579,10 +577,7 @@ def _compile_key_value_sql(
                     return f"({range_col} >= ? AND {range_col} <= ?)"
                 if as_int:
                     params.extend((lo_num, hi_num, s_val, abs(step_val)))
-                    return (
-                        f"({range_col} >= ? AND {range_col} <= ? AND "
-                        f"(({range_col} - ?) % ?) = 0)"
-                    )
+                    return f"({range_col} >= ? AND {range_col} <= ? AND (({range_col} - ?) % ?) = 0)"
                 params.extend((lo_num, hi_num, s_val, abs(step_val)))
                 return (
                     f"({range_col} >= ? AND {range_col} <= ? AND "
@@ -622,9 +617,7 @@ def _compile_choices_sql(
     params: list[Any],
     residuals: list[tuple[str, Any]],
 ) -> str:
-    if col not in _LITERAL_SLASH_COLS and any(
-        isinstance(item, str) and "/" in item for item in items
-    ):
+    if col not in _LITERAL_SLASH_COLS and any(isinstance(item, str) and "/" in item for item in items):
         sub_parts = [_compile_key_value_sql(raw_key, item, params, residuals) for item in items]
         return sub_parts[0] if len(sub_parts) == 1 else "(" + " OR ".join(sub_parts) + ")"
 
@@ -1285,9 +1278,7 @@ class GribCatalog:
         self._message_columns: frozenset[str] = frozenset(
             str(r[1]) for r in self._conn.execute("PRAGMA table_info(messages)").fetchall()
         )
-        self._has_all_v2_columns: bool = all(
-            col in self._message_columns for col, _ in _V2_OPTIONAL_COLUMNS
-        )
+        self._has_all_v2_columns: bool = all(col in self._message_columns for col, _ in _V2_OPTIONAL_COLUMNS)
 
     def _row_select_sql(self) -> str:
         if self._has_all_v2_columns:
@@ -1377,10 +1368,7 @@ class GribCatalog:
                 CREATE INDEX IF NOT EXISTS idx_messages_number ON messages(number);
                 """
             )
-            existing_cols = {
-                str(r[1])
-                for r in self._conn.execute("PRAGMA table_info(messages)").fetchall()
-            }
+            existing_cols = {str(r[1]) for r in self._conn.execute("PRAGMA table_info(messages)").fetchall()}
             for col_name, col_def in (
                 ("bottom_level", "REAL"),
                 ("uuid_of_hgrid", "TEXT"),
@@ -1711,11 +1699,7 @@ class GribCatalog:
         raw_rows = self._conn.execute(sql, params).fetchall()
         out = [_row_tuple_to_dict(r) for r in raw_rows]
         if residuals:
-            out = [
-                row
-                for row in out
-                if all(_matches_residual(row, rk, rv) for rk, rv in residuals)
-            ]
+            out = [row for row in out if all(_matches_residual(row, rk, rv) for rk, rv in residuals)]
             if limit is not None:
                 lim = int(limit)
                 if lim < 0:
@@ -1734,10 +1718,7 @@ class GribCatalog:
         where_sql, params, residuals = self._build_where_sql(where, filter_by_keys, filters)
         if residuals:
             return len(self.query_rows(where, filter_by_keys=filter_by_keys, **filters))
-        sql = (
-            "SELECT COUNT(*) FROM messages AS m JOIN files AS f ON m.file_id = f.file_id "
-            f"{where_sql}"
-        )
+        sql = f"SELECT COUNT(*) FROM messages AS m JOIN files AS f ON m.file_id = f.file_id {where_sql}"
         row = self._conn.execute(sql, params).fetchone()
         return int(row[0]) if row is not None else 0
 
@@ -2382,7 +2363,9 @@ class GribCatalog:
     ) -> list[dict[str, Any]]:
         """Project matching catalog rows into a list of STAC v1.0 Item dicts grouped by ``group_by``."""
         if group_by not in ("file", "reference_time", "message"):
-            raise ValueError(f"unsupported group_by {group_by!r}; expected 'file', 'reference_time', or 'message'")
+            raise ValueError(
+                f"unsupported group_by {group_by!r}; expected 'file', 'reference_time', or 'message'"
+            )
         rows = self.query_rows(
             where=where,
             filter_by_keys=filter_by_keys,
@@ -2454,11 +2437,7 @@ class GribCatalog:
         col_id = (
             str(collection_id)
             if collection_id is not None
-            else (
-                _stac_sanitize_id(Path(self.db_path).stem)
-                if not self._is_memory
-                else "gribx-catalog"
-            )
+            else (_stac_sanitize_id(Path(self.db_path).stem) if not self._is_memory else "gribx-catalog")
         )
         meta = self._collect_stac_metadata(rows)
 
@@ -2481,9 +2460,7 @@ class GribCatalog:
         )
 
         valids = meta["valid_times"]
-        temporal_interval: list[str | None] = (
-            [valids[0], valids[-1]] if valids else [None, None]
-        )
+        temporal_interval: list[str | None] = [valids[0], valids[-1]] if valids else [None, None]
 
         extensions: list[str] = []
         if meta["ref_times"] or meta["horizons"]:
@@ -2752,7 +2729,10 @@ def _stac_grid_bounds_from_spec(
             if sample_count == ni_i:
                 lons = [float(lon_first) + k * step for k in range(ni_i)]
             else:
-                lons = [float(lon_first) + round(k * (ni_i - 1) / (sample_count - 1)) * step for k in range(sample_count)]
+                lons = [
+                    float(lon_first) + round(k * (ni_i - 1) / (sample_count - 1)) * step
+                    for k in range(sample_count)
+                ]
             west, east = _stac_lon_bounds_from_points(lons, expected_global=False, step_hint=di_f)
             return (west, south, east, north)
         west, east = _stac_lon_bounds_from_points([float(lon_first), float(lon_last)])
@@ -2761,8 +2741,16 @@ def _stac_grid_bounds_from_spec(
     if family in ("reduced_gg", "healpix", "spherical_harmonics"):
         lat_first = spec.get("lat_first")
         lat_last = spec.get("lat_last")
-        south = max(-90.0, min(float(lat_first), float(lat_last))) if (lat_first is not None and lat_last is not None) else -90.0
-        north = min(90.0, max(float(lat_first), float(lat_last))) if (lat_first is not None and lat_last is not None) else 90.0
+        south = (
+            max(-90.0, min(float(lat_first), float(lat_last)))
+            if (lat_first is not None and lat_last is not None)
+            else -90.0
+        )
+        north = (
+            min(90.0, max(float(lat_first), float(lat_last)))
+            if (lat_first is not None and lat_last is not None)
+            else 90.0
+        )
         return (-180.0, south, 180.0, north)
 
     if coords_getter is not None:
@@ -2771,8 +2759,12 @@ def _stac_grid_bounds_from_spec(
             raw_lats = gcoords.get("latitudes")
             raw_lons = gcoords.get("longitudes")
             if raw_lats is not None and raw_lons is not None:
-                lats_flat = [float(v) for v in (raw_lats.ravel().tolist() if hasattr(raw_lats, "ravel") else raw_lats)]
-                lons_flat = [float(v) for v in (raw_lons.ravel().tolist() if hasattr(raw_lons, "ravel") else raw_lons)]
+                lats_flat = [
+                    float(v) for v in (raw_lats.ravel().tolist() if hasattr(raw_lats, "ravel") else raw_lats)
+                ]
+                lons_flat = [
+                    float(v) for v in (raw_lons.ravel().tolist() if hasattr(raw_lons, "ravel") else raw_lons)
+                ]
                 if lats_flat and lons_flat:
                     south = max(-90.0, min(lats_flat))
                     north = min(90.0, max(lats_flat))

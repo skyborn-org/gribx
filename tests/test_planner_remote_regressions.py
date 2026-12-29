@@ -399,9 +399,7 @@ def test_open_remote_sliced_ensemble_multivar_pressure_and_dtype(tmp_path: Path)
         lon_slice=(10.0, 40.0),
         fetcher=lambda _u, s, e: mv_blob[s : e + 1],
     )
-    np.testing.assert_array_equal(
-        ds_mv["step"].values, np.array([0, 6, 12], dtype="timedelta64[h]")
-    )
+    np.testing.assert_array_equal(ds_mv["step"].values, np.array([0, 6, 12], dtype="timedelta64[h]"))
     assert np.allclose(ds_mv["u"].isel(step=0).values, 5.0)
     assert np.allclose(ds_mv["u"].isel(step=1).values, 6.0)
     assert np.all(np.isnan(ds_mv["u"].isel(step=2).values))
@@ -445,6 +443,7 @@ def test_open_remote_regular_2d_slicing_and_fallback() -> None:
         bits_per_value=16,
     )
     entries = [{"msg_index": 0, "offset": 0, "length": len(msg)}]
+
     def fetcher(_u: str, s: int, e: int) -> bytes:
         return msg[s : e + 1]
 
@@ -524,6 +523,7 @@ def test_noaa_idx_multifield_grib2_jump_info_and_straddling_prefix(tmp_path: Pat
         f"2:{len(bundled)}:d=2024010100:TMP:500 mb:anl:\n"
     )
     ji_list = gribx.GribIndex.open(str(local)).build_jump_infos()
+
     def fetcher(_u: str, s: int, e: int) -> bytes:
         return blob[s : e + 1]
 
@@ -587,14 +587,8 @@ def test_noaa_idx_multifield_grib2_jump_info_and_straddling_prefix(tmp_path: Pat
     big_hdr_msg = u_msg[:16] + u_msg[16:]
     c1 = 16
     sec1_len = struct.unpack(">I", big_hdr_msg[c1 : c1 + 4])[0]
-    with_big_sec2 = (
-        big_hdr_msg[: c1 + sec1_len] + sec2_big + big_hdr_msg[c1 + sec1_len :]
-    )
-    with_big_sec2 = (
-        with_big_sec2[:8]
-        + struct.pack(">Q", len(with_big_sec2))
-        + with_big_sec2[16:]
-    )
+    with_big_sec2 = big_hdr_msg[: c1 + sec1_len] + sec2_big + big_hdr_msg[c1 + sec1_len :]
+    with_big_sec2 = with_big_sec2[:8] + struct.pack(">Q", len(with_big_sec2)) + with_big_sec2[16:]
     ds_big_hdr, st_big_hdr = gribx.open_remote_with_stats(
         "https://example.invalid/big_sec2.grib2",
         entries=[{"msg_index": 0, "offset": 0, "length": len(with_big_sec2)}],

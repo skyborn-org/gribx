@@ -128,9 +128,7 @@ def _verify_ccsds_decode_paths(raw: bytes, tmp_path: Path, tag: str) -> None:
 
 @pytest.mark.parametrize("flags", [0x04, 0x0E, 0x24, 0x2E])
 @pytest.mark.parametrize("rsi", [1, 2, 66, 128])
-def test_ccsds_encode_unpreprocessed_and_pad_rsi_eccodes_parity(
-    flags: int, rsi: int, tmp_path: Path
-) -> None:
+def test_ccsds_encode_unpreprocessed_and_pad_rsi_eccodes_parity(flags: int, rsi: int, tmp_path: Path) -> None:
     pytest.importorskip("eccodes")
 
     # 80 blocks * 8 = 640 values with leading, middle (post-RSI), and trailing zero runs.

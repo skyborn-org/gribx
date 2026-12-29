@@ -253,7 +253,10 @@ def test_meta_one_sub_index_and_build_field_index(tmp_path):
 
     keys_with_level = compute_index_keys(("time", "step"), filter_by_keys={"level": 850})
     py_ref_level = GribFieldIndex.from_grib_index(idx, str(path), keys_with_level, metas=all_metas)
-    assert idx.build_field_index(keys_with_level, {"level": 850}) == py_ref_level.subindex({"level": 850}).field_ids_index
+    assert (
+        idx.build_field_index(keys_with_level, {"level": 850})
+        == py_ref_level.subindex({"level": 850}).field_ids_index
+    )
 
     rust_hour6 = idx.build_field_index(keys, {"dataTime": 600, "shortName": "t"})
     assert rust_hour6 is not None
@@ -490,9 +493,7 @@ def test_open_grib_index_propagates_type_error_without_fallback(tmp_path, monkey
     monkeypatch.setattr(hypercube, "GribIndex", _BoomGribIndex)
 
     with pytest.raises(TypeError, match="boom open"):
-        hypercube._open_grib_index_with_status(
-            path, filter_by_keys={"level": 850}, cache_index=False
-        )
+        hypercube._open_grib_index_with_status(path, filter_by_keys={"level": 850}, cache_index=False)
     assert calls == ["open"]
 
     calls.clear()
@@ -576,4 +577,3 @@ def test_open_grib_index_is_partial_filtered_and_cache_hit(tmp_path):
         assert partial_cached is False
     finally:
         gribx.clear_index_cache()
-

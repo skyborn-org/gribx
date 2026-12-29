@@ -365,18 +365,12 @@ def test_entire_atmosphere_atmosphere_and_bottom_aliased_layers_parity(tmp_path:
     vals = np.linspace(260.0, 295.0, 12, dtype=np.float32).reshape(3, 4)
 
     # 1. entireAtmosphere direct + template-cloned (including parameter disambiguation for tcc)
-    raw_entire = gribx.encode_grib2(
-        vals, **_base_grid_meta(shortName="tcc", typeOfLevel="entireAtmosphere")
-    )
+    raw_entire = gribx.encode_grib2(vals, **_base_grid_meta(shortName="tcc", typeOfLevel="entireAtmosphere"))
     tpl_pl = gribx.encode_grib2(
         vals, **_base_grid_meta(shortName="t", typeOfLevel="isobaricInhPa", level=500.0)
     )
-    cloned_entire = gribx.encode_grib2(
-        vals, template=tpl_pl, shortName="tcc", typeOfLevel="entireAtmosphere"
-    )
-    cloned_entire_from_entire = gribx.encode_grib2(
-        vals, template=raw_entire, shortName="tcwv"
-    )
+    cloned_entire = gribx.encode_grib2(vals, template=tpl_pl, shortName="tcc", typeOfLevel="entireAtmosphere")
+    cloned_entire_from_entire = gribx.encode_grib2(vals, template=raw_entire, shortName="tcwv")
     assert gribx.GribIndex.from_bytes(cloned_entire_from_entire).meta_one(0)["shortName"] == "tcwv"
 
     for msg in (raw_entire, cloned_entire):
@@ -437,7 +431,9 @@ def test_entire_atmosphere_atmosphere_and_bottom_aliased_layers_parity(tmp_path:
     # 3. Bottom-aliased layers: snowLayer (114), soilLayer (151), seaIceLayer (152), oceanModelLayer (168)
     for tol in ("snowLayer", "soilLayer", "seaIceLayer", "oceanModelLayer"):
         m1 = gribx.encode_grib2(vals, **_base_grid_meta(typeOfLevel=tol, topLevel=1.0, bottomLevel=5.0))
-        m2 = gribx.encode_grib2(vals + 1.0, **_base_grid_meta(typeOfLevel=tol, topLevel=5.0, bottomLevel=10.0))
+        m2 = gribx.encode_grib2(
+            vals + 1.0, **_base_grid_meta(typeOfLevel=tol, topLevel=5.0, bottomLevel=10.0)
+        )
         bundle = m1 + m2
 
         assert len(gribx.GribIndex.from_bytes(m1, filter_by_keys={"level": 5.0})) == 1

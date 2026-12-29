@@ -26,9 +26,7 @@ PRIVACY_PATTERNS: tuple[str, ...] = (
     "qy" + "su",
     "/data" + "4/",
 )
-PRIVACY_REGEXES: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b" + "comp" + r"ute\d+\b"),
-)
+PRIVACY_REGEXES: tuple[re.Pattern[str], ...] = (re.compile(r"\b" + "comp" + r"ute\d+\b"),)
 BINARY_MEDIA_SUFFIXES = frozenset(
     {".zst", ".mp4", ".gif", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff2"}
 )
@@ -49,9 +47,7 @@ ALLOW_SAFETY_CLIPPY_RE = re.compile(
 )
 RUST_MILESTONE_TEST_RE = re.compile(r"\bfn\s+test_(?:phase|audit)")
 PY_MILESTONE_TEST_RE = re.compile(r"\bdef\s+test_(?:phase|audit)")
-INTERNAL_LIB_NAME_RE = re.compile(
-    r"(?:^|_)(?:numpy|np|xarray|xr|dask)(?:_|$)", re.IGNORECASE
-)
+INTERNAL_LIB_NAME_RE = re.compile(r"(?:^|_)(?:numpy|np|xarray|xr|dask)(?:_|$)", re.IGNORECASE)
 APPROVED_INTERNAL_LIB_SHIMS = frozenset(
     {
         "_loaded_xarray",
@@ -99,11 +95,7 @@ def _iter_tracked_files(root: pathlib.Path, roots: tuple[str, ...]) -> list[path
                 cwd=root,
                 stderr=subprocess.DEVNULL,
             )
-            paths = [
-                root / item.decode("utf-8", errors="ignore")
-                for item in out.split(b"\x00")
-                if item
-            ]
+            paths = [root / item.decode("utf-8", errors="ignore") for item in out.split(b"\x00") if item]
             return sorted(p for p in paths if p.is_file())
         except (OSError, subprocess.CalledProcessError):
             pass
@@ -118,12 +110,8 @@ def _iter_tracked_files(root: pathlib.Path, roots: tuple[str, ...]) -> list[path
 def scan_privacy_and_local_paths(root: pathlib.Path) -> list[str]:
     """Fail if tracked source, test, tool, workflow, or doc files leak local/private strings."""
     errors: list[str] = []
-    candidates = list(
-        _iter_tracked_files(root, ("rust", "src", "tests", "tools", "fuzz", ".github", "docs"))
-    )
-    candidates.extend(
-        p for p in _iter_tracked_files(root, (".",)) if p.parent == root
-    )
+    candidates = list(_iter_tracked_files(root, ("rust", "src", "tests", "tools", "fuzz", ".github", "docs")))
+    candidates.extend(p for p in _iter_tracked_files(root, (".",)) if p.parent == root)
     candidates.extend(sorted(p for p in root.glob("*.md") if p.is_file()))
     seen: set[pathlib.Path] = set()
     for path in candidates:
@@ -237,10 +225,7 @@ def check_test_filename_issue_suffix(name: str) -> str | None:
 def check_roadmap_stage_filename(name: str) -> str | None:
     """Flag source, test, fixture, or tool filenames encoding roadmap stage/phase labels."""
     if ROADMAP_STAGE_FILENAME_RE.search(name):
-        return (
-            "filename must use semantic domain naming instead of a roadmap "
-            f"stage/phase label: {name}"
-        )
+        return f"filename must use semantic domain naming instead of a roadmap stage/phase label: {name}"
     return None
 
 
@@ -276,7 +261,7 @@ def check_diff_added_line(path_str: str, lineno: str, line: str) -> str | None:
         if ALLOW_SAFETY_CLIPPY_RE.search(line):
             return (
                 f"new bare #[allow(clippy::...)] safety suppression in PR diff "
-                f"(fix the site or use #[expect(clippy::..., reason = \"...\")]): "
+                f'(fix the site or use #[expect(clippy::..., reason = "...")]): '
                 f"{path_str}:{lineno}: {line.strip()}"
             )
         if RUST_MILESTONE_TEST_RE.search(line):
@@ -284,9 +269,7 @@ def check_diff_added_line(path_str: str, lineno: str, line: str) -> str | None:
         if path_str.startswith("rust/gribx-py/src/") and pathlib.Path(path_str).name != "ffi.rs":
             code = line.split("//", 1)[0]
             if "py.detach(" in code:
-                return (
-                    f"new raw py.detach( outside ffi.rs in PR diff: {path_str}:{lineno}: {line.strip()}"
-                )
+                return f"new raw py.detach( outside ffi.rs in PR diff: {path_str}:{lineno}: {line.strip()}"
     elif path_str.startswith("tests/") and path_str.endswith(".py"):
         if PY_MILESTONE_TEST_RE.search(line):
             return f"milestone test name in PR diff: {path_str}:{lineno}: {line.strip()}"
@@ -500,8 +483,7 @@ def _tokenize_parallel(
         step = max(1, len(tasks) // 4)
         with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
             future_to_idx = {
-                pool.submit(_tokenize_and_hash_worker, task): idx
-                for idx, task in enumerate(tasks)
+                pool.submit(_tokenize_and_hash_worker, task): idx for idx, task in enumerate(tasks)
             }
             done_count = 0
             for fut in concurrent.futures.as_completed(future_to_idx):
@@ -586,9 +568,7 @@ def _count_duplication_coverage(
     covered_tokens: dict[str, set[int]] = {}
     for m in matches:
         covered_lines.setdefault(m.file_b, set()).update(range(m.start_b, m.end_b + 1))
-        covered_tokens.setdefault(m.file_b, set()).update(
-            range(m.tok_start_b, m.tok_start_b + m.token_count)
-        )
+        covered_tokens.setdefault(m.file_b, set()).update(range(m.tok_start_b, m.tok_start_b + m.token_count))
     return covered_lines, covered_tokens
 
 
@@ -804,9 +784,7 @@ def check_workflow_pinning_source(source: str, label: str) -> list[str]:
     """Reject unpinned GitHub Actions, :latest container tags, and unverified downloads."""
     errors: list[str] = []
     non_comment_lines = [
-        line.split("#", 1)[0]
-        for line in source.splitlines()
-        if not line.lstrip().startswith("#")
+        line.split("#", 1)[0] for line in source.splitlines() if not line.lstrip().startswith("#")
     ]
     has_sha256_check = any("sha256sum" in line for line in non_comment_lines)
     for lineno, raw_line in enumerate(source.splitlines(), 1):
@@ -820,9 +798,7 @@ def check_workflow_pinning_source(source: str, label: str) -> list[str]:
                 continue
             if ref.startswith("docker://"):
                 if LATEST_TAG_RE.search(ref) or not IMAGE_DIGEST_RE.search(ref):
-                    errors.append(
-                        f"{label}:{lineno}: docker action {ref!r} must be pinned by @sha256 digest"
-                    )
+                    errors.append(f"{label}:{lineno}: docker action {ref!r} must be pinned by @sha256 digest")
                 continue
             if "@" not in ref or not FULL_COMMIT_SHA_RE.fullmatch(ref.rsplit("@", 1)[1]):
                 errors.append(
@@ -843,13 +819,10 @@ def check_workflow_pinning_source(source: str, label: str) -> list[str]:
         if gh_match:
             args = gh_match.group("args").strip()
             if not args or args.startswith("-"):
-                errors.append(
-                    f"{label}:{lineno}: 'gh release download' must pin an explicit release tag"
-                )
+                errors.append(f"{label}:{lineno}: 'gh release download' must pin an explicit release tag")
             if not has_sha256_check:
                 errors.append(
-                    f"{label}:{lineno}: 'gh release download' must verify downloaded artifacts "
-                    "with sha256sum"
+                    f"{label}:{lineno}: 'gh release download' must verify downloaded artifacts with sha256sum"
                 )
     return errors
 

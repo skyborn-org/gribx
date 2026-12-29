@@ -90,9 +90,7 @@ def _write_regular_ll_files(
                     "dataTime": hour * 100,
                     "step": 0,
                 }
-                msgs.append(
-                    gribx.encode_grib2_message(vals, meta, packing=packing, bits_per_value=16)
-                )
+                msgs.append(gribx.encode_grib2_message(vals, meta, packing=packing, bits_per_value=16))
         payload = b"".join(msgs)
         fpath = tmp_path / f"reg_{hour:02d}.grib2"
         fpath.write_bytes(payload)
@@ -287,7 +285,9 @@ def test_compact_pickle_and_cloudpickle_file_and_bytes_datasets(tmp_path: Path) 
             assert unpickled_ondisk.metas is None
             np.testing.assert_allclose(
                 unpickled_ondisk[2, 1, 10:30, 20:50],
-                ds_raw["t"].isel(time=2, isobaricInhPa=1, latitude=slice(10, 30), longitude=slice(20, 50)).values,
+                ds_raw["t"]
+                .isel(time=2, isobaricInhPa=1, latitude=slice(10, 30), longitude=slice(20, 50))
+                .values,
                 rtol=0.0,
                 atol=0.0,
             )
@@ -337,19 +337,35 @@ def test_compact_pickle_and_cloudpickle_file_and_bytes_datasets(tmp_path: Path) 
     u_vals = _make_field(nj_s, ni_s, seed=22)
     m_t = gribx.encode_grib2_message(
         t_vals,
-        {**grid_s, "shortName": "t", "typeOfLevel": "isobaricInhPa", "level": 500, "dataDate": 20240601, "dataTime": 0},
+        {
+            **grid_s,
+            "shortName": "t",
+            "typeOfLevel": "isobaricInhPa",
+            "level": 500,
+            "dataDate": 20240601,
+            "dataTime": 0,
+        },
         packing="simple",
         bits_per_value=16,
     )
     m_u = gribx.encode_grib2_message(
         u_vals,
-        {**grid_s, "shortName": "u", "typeOfLevel": "isobaricInhPa", "level": 500, "dataDate": 20240601, "dataTime": 0},
+        {
+            **grid_s,
+            "shortName": "u",
+            "typeOfLevel": "isobaricInhPa",
+            "level": 500,
+            "dataDate": 20240601,
+            "dataTime": 0,
+        },
         packing="simple",
         bits_per_value=16,
     )
     bundled_bytes = gribx._gribx_rs.bundle_grib2_messages([m_t, m_u])
 
-    with gribx.open_dataset(bundled_bytes, chunks="auto", backend_kwargs={"values_dtype": np.float64}) as ds_mem:
+    with gribx.open_dataset(
+        bundled_bytes, chunks="auto", backend_kwargs={"values_dtype": np.float64}
+    ) as ds_mem:
         expected_u = ds_mem["u"].compute().values
         np.testing.assert_allclose(expected_u, u_vals.reshape(nj_s, ni_s), atol=1e-2)
         ds_mem_roundtrip = cloudpickle.loads(cloudpickle.dumps(ds_mem))
@@ -464,13 +480,19 @@ def test_dask_distributed_client_open_dataset_and_mfdataset(tmp_path: Path) -> N
     env["GRIBX_TEST_NI"] = str(ni)
     env["GRIBX_TEST_NJ"] = str(nj)
     proc = subprocess.run(
-        [sys.executable, "-B", "-c", _DISTRIBUTED_WORKER_SCRIPT, str(combined_path), *(str(p) for p in files)],
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            _DISTRIBUTED_WORKER_SCRIPT,
+            str(combined_path),
+            *(str(p) for p in files),
+        ],
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
     assert proc.returncode == 0, (
-        f"distributed subprocess exited {proc.returncode}\n"
-        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        f"distributed subprocess exited {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )

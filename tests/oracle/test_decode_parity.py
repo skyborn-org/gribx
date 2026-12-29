@@ -176,14 +176,20 @@ def test_decode_data_and_metadata_parity_across_corpus():
     ]
 
     for grib_file in files:
-        read_pv = grib_file.name in {"regular_gg_ml.grib", "regular_gg_ml_g2.grib", "era5-levels-members.grib"}
+        read_pv = grib_file.name in {
+            "regular_gg_ml.grib",
+            "regular_gg_ml_g2.grib",
+            "era5-levels-members.grib",
+        }
         idx = gribx.GribIndex.open(str(grib_file), read_pv=read_pv)
         gx_metas = idx.metadata()
         ec_rows = []
         for gid in _iter_eccodes_records(grib_file):
             try:
                 ec_meta = {k: _get_ec_opt(eccodes, gid, k) for k in meta_keys}
-                ec_meta["level"] = float(eccodes.codes_get(gid, "level")) if eccodes.codes_is_defined(gid, "level") else 0.0
+                ec_meta["level"] = (
+                    float(eccodes.codes_get(gid, "level")) if eccodes.codes_is_defined(gid, "level") else 0.0
+                )
                 if eccodes.codes_is_defined(gid, "PLPresent") and eccodes.codes_get(gid, "PLPresent") == 1:
                     ec_meta["pl"] = eccodes.codes_get_array(gid, "pl").tolist()
                 else:
@@ -194,7 +200,11 @@ def test_decode_data_and_metadata_parity_across_corpus():
                     ec_meta["pv"] = None
 
                 packing = ec_meta["packingType"]
-                vals = eccodes.codes_get_values(gid) if (packing in SUPPORTED_PACKINGS or packing in UNSUPPORTED_PACKINGS) else None
+                vals = (
+                    eccodes.codes_get_values(gid)
+                    if (packing in SUPPORTED_PACKINGS or packing in UNSUPPORTED_PACKINGS)
+                    else None
+                )
 
                 coords = None
                 gtype = ec_meta["gridType"]
@@ -228,8 +238,29 @@ def test_decode_data_and_metadata_parity_across_corpus():
                     continue
                 if k == "md5GridSection":
                     assert gm[k] == ec_meta[k], f"{grib_file.name}[{i}] md5 mismatch"
-                elif k in {"gridType", "packingType", "numberOfPoints", "NV", "Nx", "Ny", "N", "J", "K", "M", "iScansNegatively", "jScansPositively", "jPointsAreConsecutive", "alternativeRowScanning", "uvRelativeToGrid", "number", "totalNumber", "stepUnits"}:
-                    assert gm.get(k) == ec_meta[k], f"{grib_file.name}[{i}] key {k}: gribx={gm.get(k)!r} ec={ec_meta[k]!r}"
+                elif k in {
+                    "gridType",
+                    "packingType",
+                    "numberOfPoints",
+                    "NV",
+                    "Nx",
+                    "Ny",
+                    "N",
+                    "J",
+                    "K",
+                    "M",
+                    "iScansNegatively",
+                    "jScansPositively",
+                    "jPointsAreConsecutive",
+                    "alternativeRowScanning",
+                    "uvRelativeToGrid",
+                    "number",
+                    "totalNumber",
+                    "stepUnits",
+                }:
+                    assert gm.get(k) == ec_meta[k], (
+                        f"{grib_file.name}[{i}] key {k}: gribx={gm.get(k)!r} ec={ec_meta[k]!r}"
+                    )
 
             assert gm["level"] == pytest.approx(ec_meta["level"], abs=1e-9), f"{grib_file.name}[{i}] level"
 
@@ -249,7 +280,9 @@ def test_decode_data_and_metadata_parity_across_corpus():
             packing = ec_meta["packingType"]
             if packing in SUPPORTED_PACKINGS and ec_vals is not None:
                 checked_data += 1
-                gx_vals = idx.decode_one(i, dtype="float64", missing_value=9999.0, apply_alternative_row_scan=False)
+                gx_vals = idx.decode_one(
+                    i, dtype="float64", missing_value=9999.0, apply_alternative_row_scan=False
+                )
                 assert gx_vals.shape == ec_vals.shape
                 if packing == "spectral_complex":
                     np.testing.assert_allclose(gx_vals, ec_vals, rtol=1e-10, atol=1e-11)

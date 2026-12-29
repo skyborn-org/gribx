@@ -278,9 +278,15 @@ def test_manifest_store_multifile_f64_roundtrip_and_missing_chunks(tmp_path: Pat
     ref_00 = idx1.decode_one(0, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8)
     ref_01 = idx1.decode_one(1, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8)
     ref_10 = idx2.decode_one(0, dtype="float64", apply_alternative_row_scan=True).reshape(5, 8)
-    np.testing.assert_allclose(store.decode_chunk("t", "0.0.0.0")[0, 0], ref_00, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(store.decode_chunk("t", "0.1.0.0")[0, 0], ref_01, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(store.decode_chunk("t", "1.0.0.0")[0, 0], ref_10, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        store.decode_chunk("t", "0.0.0.0")[0, 0], ref_00, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        store.decode_chunk("t", "0.1.0.0")[0, 0], ref_01, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        store.decode_chunk("t", "1.0.0.0")[0, 0], ref_10, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # Virtual references JSON preserves JumpInfo and matches Kerchunk v1 schema.
     vdoc = json.loads(store.to_virtual_references_json())
@@ -401,7 +407,16 @@ def test_manifest_store_from_remote_entries_without_specs_and_v3_dtypes(tmp_path
             "refs": {
                 ".zgroup": '{"zarr_format":2}',
                 "idx_arr/.zarray": json.dumps(
-                    {"shape": [2], "chunks": [1], "dtype": "<i8", "compressor": None, "filters": None, "fill_value": 0, "order": "C", "zarr_format": 2}
+                    {
+                        "shape": [2],
+                        "chunks": [1],
+                        "dtype": "<i8",
+                        "compressor": None,
+                        "filters": None,
+                        "fill_value": 0,
+                        "order": "C",
+                        "zarr_format": 2,
+                    }
                 ),
                 "idx_arr/.zattrs": '{"_ARRAY_DIMENSIONS": ["x"]}',
                 "idx_arr/0": ["https://example.invalid/a.bin", 0, 8],
@@ -421,7 +436,16 @@ def test_manifest_store_from_remote_virtual_refs_and_fetcher(tmp_path: Path) -> 
     url = "https://example.invalid/forecast.grib2"
     vjson = gribx.to_virtual_references(
         [{"var_name": "t", "chunk_key": "0.0", "url": url, "offset": 0, "length": len(raw)}],
-        specs=[{"name": "t", "shape": [5, 8], "chunks": [5, 8], "dtype": "<f8", "dims": ["latitude", "longitude"], "codec_id": "gribx.grib2"}],
+        specs=[
+            {
+                "name": "t",
+                "shape": [5, 8],
+                "chunks": [5, 8],
+                "dtype": "<f8",
+                "dims": ["latitude", "longitude"],
+                "codec_id": "gribx.grib2",
+            }
+        ],
         jump_info={"t/0.0": ji},
     )
 
@@ -472,7 +496,12 @@ def test_commit_to_icechunk_transactional_and_overwrite_guards(tmp_path: Path) -
     # Verify NO Zarr v2 keys or v2 inline coordinate chunk keys leaked into Icechunk Zarr v3 store.
     for stored_key in snap["bytes"]:
         assert not stored_key.endswith((".zgroup", ".zmetadata", ".zarray", ".zattrs"))
-        assert stored_key == "zarr.json" or stored_key.endswith("/zarr.json") or "/c/" in stored_key or stored_key.endswith("/c")
+        assert (
+            stored_key == "zarr.json"
+            or stored_key.endswith("/zarr.json")
+            or "/c/" in stored_key
+            or stored_key.endswith("/c")
+        )
     assert "latitude/c/0" in snap["bytes"]
     assert "latitude/0" not in snap["bytes"]
 
@@ -610,16 +639,24 @@ def test_catalog_stac_v1_collection_and_items(tmp_path: Path) -> None:
 def test_catalog_stac_antimeridian_prime_meridian_global_and_empty(tmp_path: Path) -> None:
     # 1. Prime-meridian crossing in [0, 360]: lon 350..10 must become [-10, 10], NOT [-180, 180] or [0, 355].
     pm_file = tmp_path / "pm.grib2"
-    pm_gm = _grid_meta(ni=5, nj=3, lat_first=10.0, lat_last=0.0, lon_first=350.0, lon_last=10.0, di=5.0, dj=5.0)
-    pm_file.write_bytes(_encode_msg(_make_field_f64(270.0, ni=5, nj=3), short_name="t", date=20240401, grid_meta=pm_gm))
+    pm_gm = _grid_meta(
+        ni=5, nj=3, lat_first=10.0, lat_last=0.0, lon_first=350.0, lon_last=10.0, di=5.0, dj=5.0
+    )
+    pm_file.write_bytes(
+        _encode_msg(_make_field_f64(270.0, ni=5, nj=3), short_name="t", date=20240401, grid_meta=pm_gm)
+    )
     with gribx.GribCatalog.build(pm_file, tmp_path / "pm.sqlite") as cat:
         col_pm = cat.to_stac_collection()
         assert col_pm["extent"]["spatial"]["bbox"] == [[-10.0, 0.0, 10.0, 10.0]]
 
     # 2. Antimeridian crossing in [0, 360]: lon 170..190 -> RFC 7946 [170, -170] & split MultiPolygon.
     am_file = tmp_path / "am.grib2"
-    am_gm = _grid_meta(ni=5, nj=3, lat_first=15.0, lat_last=-5.0, lon_first=170.0, lon_last=190.0, di=5.0, dj=10.0)
-    am_file.write_bytes(_encode_msg(_make_field_f64(270.0, ni=5, nj=3), short_name="t", date=20240401, grid_meta=am_gm))
+    am_gm = _grid_meta(
+        ni=5, nj=3, lat_first=15.0, lat_last=-5.0, lon_first=170.0, lon_last=190.0, di=5.0, dj=10.0
+    )
+    am_file.write_bytes(
+        _encode_msg(_make_field_f64(270.0, ni=5, nj=3), short_name="t", date=20240401, grid_meta=am_gm)
+    )
     with gribx.GribCatalog.build(am_file, tmp_path / "am.sqlite") as cat:
         col_am = cat.to_stac_collection()
         assert col_am["extent"]["spatial"]["bbox"] == [[170.0, -5.0, -170.0, 15.0]]
@@ -641,7 +678,9 @@ def test_catalog_stac_antimeridian_prime_meridian_global_and_empty(tmp_path: Pat
             _make_field_f64(270.0, ni=3, nj=2),
             short_name="t",
             date=20240401,
-            grid_meta=_grid_meta(ni=3, nj=2, lat_first=10.0, lat_last=0.0, lon_first=170.0, lon_last=180.0, di=5.0, dj=10.0),
+            grid_meta=_grid_meta(
+                ni=3, nj=2, lat_first=10.0, lat_last=0.0, lon_first=170.0, lon_last=180.0, di=5.0, dj=10.0
+            ),
         )
     )
     (flank_dir / "e.grib2").write_bytes(
@@ -649,7 +688,9 @@ def test_catalog_stac_antimeridian_prime_meridian_global_and_empty(tmp_path: Pat
             _make_field_f64(272.0, ni=3, nj=2),
             short_name="t",
             date=20240401,
-            grid_meta=_grid_meta(ni=3, nj=2, lat_first=10.0, lat_last=0.0, lon_first=-180.0, lon_last=-170.0, di=5.0, dj=10.0),
+            grid_meta=_grid_meta(
+                ni=3, nj=2, lat_first=10.0, lat_last=0.0, lon_first=-180.0, lon_last=-170.0, di=5.0, dj=10.0
+            ),
         )
     )
     with gribx.GribCatalog.build(flank_dir, tmp_path / "flank.sqlite") as cat:
@@ -658,7 +699,9 @@ def test_catalog_stac_antimeridian_prime_meridian_global_and_empty(tmp_path: Pat
 
     # 4. Global [0, 360) grid -> [-180, 180].
     glob_file = tmp_path / "global.grib2"
-    glob_gm = _grid_meta(ni=36, nj=19, lat_first=90.0, lat_last=-90.0, lon_first=0.0, lon_last=350.0, di=10.0, dj=10.0)
+    glob_gm = _grid_meta(
+        ni=36, nj=19, lat_first=90.0, lat_last=-90.0, lon_first=0.0, lon_last=350.0, di=10.0, dj=10.0
+    )
     glob_file.write_bytes(
         _encode_msg(_make_field_f64(270.0, ni=36, nj=19), short_name="t", date=20240401, grid_meta=glob_gm)
     )
@@ -717,7 +760,22 @@ def test_to_zarr_manifest_store_wave_spectra_multi_bin(tmp_path: Path) -> None:
                 )
 
     store = gribx.to_zarr_manifest_store(wp)
-    vname = next(k for k in store.arrays if k not in ("latitude", "longitude", "time", "step", "valid_time", "surface", "unknown", "directionNumber", "frequencyNumber"))
+    vname = next(
+        k
+        for k in store.arrays
+        if k
+        not in (
+            "latitude",
+            "longitude",
+            "time",
+            "step",
+            "valid_time",
+            "surface",
+            "unknown",
+            "directionNumber",
+            "frequencyNumber",
+        )
+    )
     vmeta = store.arrays[vname]
     assert vmeta["dimension_names"] == ["directionNumber", "frequencyNumber", "latitude", "longitude"]
     assert vmeta["shape"] == [2, 2, 3, 4]

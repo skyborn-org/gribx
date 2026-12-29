@@ -304,26 +304,15 @@ def test_issue_240_hypercube_python_fallback_auto_dtype(packing_type: str) -> No
             assert mid == 0
             return self._meta
 
-    assert (
-        resolve_values_dtype(
-            "auto",
-            _MockFieldIndex({"packingType": packing_type, "bitsPerValue": 16, "precision": 2}),  # type: ignore[arg-type]
-        )
-        == np.dtype("float64")
-    )
-    assert (
-        resolve_values_dtype(
-            "auto",
-            _MockFieldIndex(
-                {"packingType": packing_type, "bitsPerValue": 16, "unpackedSubsetPrecision": 2}
-            ),  # type: ignore[arg-type]
-        )
-        == np.dtype("float64")
-    )
-    assert (
-        resolve_values_dtype(
-            "auto",
-            _MockFieldIndex({"packingType": packing_type, "bitsPerValue": 16, "precision": 1}),  # type: ignore[arg-type]
-        )
-        == np.dtype("float32")
-    )
+    assert resolve_values_dtype(
+        "auto",
+        _MockFieldIndex({"packingType": packing_type, "bitsPerValue": 16, "precision": 2}),  # type: ignore[arg-type]
+    ) == np.dtype("float64")
+    assert resolve_values_dtype(
+        "auto",
+        _MockFieldIndex({"packingType": packing_type, "bitsPerValue": 16, "unpackedSubsetPrecision": 2}),  # type: ignore[arg-type]
+    ) == np.dtype("float64")
+    assert resolve_values_dtype(
+        "auto",
+        _MockFieldIndex({"packingType": packing_type, "bitsPerValue": 16, "precision": 1}),  # type: ignore[arg-type]
+    ) == np.dtype("float32")

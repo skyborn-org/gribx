@@ -29,22 +29,22 @@ _DEFAULT_EPOCH = datetime.datetime(1970, 1, 1)
 _DATE_TIME_CACHE: dict[tuple[int, int], int] = {}
 
 _GRIB_STEP_UNITS_TO_SECONDS: tuple[int | None, ...] = (
-    60,     # 0: m
-    3600,   # 1: h
+    60,  # 0: m
+    3600,  # 1: h
     86400,  # 2: D
-    None,   # 3: M
-    None,   # 4: Y
-    None,   # 5: 10Y
-    None,   # 6: 30Y
-    None,   # 7: C
-    None,   # 8:
-    None,   # 9:
+    None,  # 3: M
+    None,  # 4: Y
+    None,  # 5: 10Y
+    None,  # 6: 30Y
+    None,  # 7: C
+    None,  # 8:
+    None,  # 9:
     10800,  # 10: 3h
     21600,  # 11: 6h
     43200,  # 12: 12h
-    1,      # 13: s
-    900,    # 14: 15m
-    1800,   # 15: 30m
+    1,  # 13: s
+    900,  # 14: 15m
+    1800,  # 15: 30m
 )
 
 _STEP_SUFFIX_TO_SECONDS: dict[str, int] = {
@@ -98,9 +98,7 @@ def _from_grib_step(
     raw_step = meta[step_key]
     step_unit = int(meta.get(step_unit_key, 1))
     to_seconds = (
-        _GRIB_STEP_UNITS_TO_SECONDS[step_unit]
-        if 0 <= step_unit < len(_GRIB_STEP_UNITS_TO_SECONDS)
-        else None
+        _GRIB_STEP_UNITS_TO_SECONDS[step_unit] if 0 <= step_unit < len(_GRIB_STEP_UNITS_TO_SECONDS) else None
     )
     if isinstance(raw_step, (int, float)) and not isinstance(raw_step, bool):
         if to_seconds is None:
@@ -642,6 +640,7 @@ def _compile_field_filter(
         or (base in _COMPUTED_GETTERS and not cast_name)
         or (alias is not None and alias in _COMPUTED_GETTERS and not cast_name)
     ):
+
         def _match_computed(meta: Mapping[str, Any]) -> bool:
             actual = _resolve_meta_key_aliased(meta, key)
             return matches_none if actual is None else matcher(actual)
@@ -649,6 +648,7 @@ def _compile_field_filter(
         return _match_computed
 
     if alias is not None:
+
         def _match_aliased(meta: Mapping[str, Any]) -> bool:
             raw = meta.get(base)
             if raw is None:
@@ -659,14 +659,10 @@ def _compile_field_filter(
         return _match_aliased
 
     if cast_fn is None:
-        return lambda meta: (
-            matcher(actual) if (actual := meta.get(base)) is not None else matches_none
-        )
+        return lambda meta: matcher(actual) if (actual := meta.get(base)) is not None else matches_none
 
     return lambda meta: (
-        matcher(actual)
-        if (actual := _cast_meta_value(meta.get(base), cast_fn)) is not None
-        else matches_none
+        matcher(actual) if (actual := _cast_meta_value(meta.get(base), cast_fn)) is not None else matches_none
     )
 
 
@@ -1015,9 +1011,7 @@ class Field:
         np_dt, rust_dt, needs_cast = _normalize_dtype(dtype)
         shape = self.shape
         alt_scan = (
-            (len(shape) == 2)
-            if apply_alternative_row_scan is None
-            else bool(apply_alternative_row_scan)
+            (len(shape) == 2) if apply_alternative_row_scan is None else bool(apply_alternative_row_scan)
         )
         idx, grib_idx = self._src.materialize_one(self._msg_idx)
         arr = idx.decode_one(
@@ -1132,9 +1126,7 @@ def _check_corrupted(
     skipped = getattr(idx, "skipped_offsets", None)
     if skipped:
         if errors == "raise":
-            raise ValueError(
-                f"corrupted GRIB message(s) at byte offsets {skipped} in {label!r}"
-            )
+            raise ValueError(f"corrupted GRIB message(s) at byte offsets {skipped} in {label!r}")
         if errors == "warn":
             import logging
 
@@ -1474,9 +1466,7 @@ class FieldList(Sequence[Field]):
             if src.is_catalog_lazy:
                 for pos, msg_idx in items:
                     meta = src.meta_one(msg_idx)
-                    out[pos] = tuple(
-                        _resolve_catalog_meta_key(meta, k, default=default) for k in key_list
-                    )
+                    out[pos] = tuple(_resolve_catalog_meta_key(meta, k, default=default) for k in key_list)
                 continue
             build_fn = getattr(src.index, "build_field_index", None)
             rust_groups = build_fn(key_list, None) if (build_fn is not None and key_list) else None
@@ -1630,10 +1620,7 @@ class FieldList(Sequence[Field]):
         filtered = [
             entry
             for entry, row in zip(self._entries, rows)
-            if all(
-                (None if val is _UNSET else val) in allowed
-                for val, allowed in zip(row, allowed_sets)
-            )
+            if all((None if val is _UNSET else val) in allowed for val, allowed in zip(row, allowed_sets))
         ]
         return FieldList._from_parts(self._sources, filtered)
 
@@ -1854,9 +1841,7 @@ class FieldList(Sequence[Field]):
             field_shape = shapes[0]
 
         alt_scan = (
-            (len(shapes[0]) == 2)
-            if apply_alternative_row_scan is None
-            else bool(apply_alternative_row_scan)
+            (len(shapes[0]) == 2) if apply_alternative_row_scan is None else bool(apply_alternative_row_scan)
         )
 
         self._materialize_catalog_sources()
@@ -1884,9 +1869,7 @@ class FieldList(Sequence[Field]):
             idx_key = id(idx)
             idx_by_id[idx_key] = idx
             entry_alt = (
-                (len(sh) == 2)
-                if apply_alternative_row_scan is None
-                else bool(apply_alternative_row_scan)
+                (len(sh) == 2) if apply_alternative_row_scan is None else bool(apply_alternative_row_scan)
             )
             grouped.setdefault((idx_key, entry_alt), []).append((pos, grib_msg_idx))
 
@@ -2118,9 +2101,7 @@ class FieldList(Sequence[Field]):
                 input_path = intact_path
             else:
                 stage_dir = parent or "."
-                fd, tmp_stage = tempfile.mkstemp(
-                    prefix=".gribx_stage_", suffix=".grib2", dir=stage_dir
-                )
+                fd, tmp_stage = tempfile.mkstemp(prefix=".gribx_stage_", suffix=".grib2", dir=stage_dir)
                 with os.fdopen(fd, "wb") as fh:
                     for field in self:
                         fh.write(field.raw_message_bytes())
@@ -2182,9 +2163,7 @@ class FieldList(Sequence[Field]):
         extra_coords = bk.get("extra_coords", None)
         ignored = set(bk.get("ignore_keys", ()))
         index_keys = [
-            k
-            for k in hypercube.compute_index_keys(time_dims, extra_coords, fbk)
-            if k not in ignored
+            k for k in hypercube.compute_index_keys(time_dims, extra_coords, fbk) if k not in ignored
         ]
         if src.path is not None:
             source_spec = hypercube._build_source_spec(
@@ -2193,11 +2172,7 @@ class FieldList(Sequence[Field]):
                 errors=bk.get("errors", "warn"),
                 prefer_local=bk.get("prefer_local", False),
                 definitions_path=bk.get("definitions_path", None),
-                filter_by_keys=(
-                    dict(src.filter_by_keys)
-                    if src.is_filtered and src.filter_by_keys
-                    else None
-                ),
+                filter_by_keys=(dict(src.filter_by_keys) if src.is_filtered and src.filter_by_keys else None),
             )
         else:
             source_spec = hypercube._build_source_spec(
@@ -2307,9 +2282,7 @@ class FieldList(Sequence[Field]):
             source_label = self._sources[0].label
 
             raw_datasets: list[Any] = []
-            for param_id, param_index in sorted(
-                root_index.partition_by("paramId"), key=lambda item: item[0]
-            ):
+            for param_id, param_index in sorted(root_index.partition_by("paramId"), key=lambda item: item[0]):
                 param_bk = bk.copy()
                 param_fbk = dict(base_fbk)
                 param_fbk["paramId"] = param_id
@@ -2391,9 +2364,7 @@ def concat_fieldlists(*fieldlists: FieldList | Field | Iterable[FieldList | Fiel
                 sources.append(item._src)
             entries.append((pos, item._msg_idx))
         else:
-            raise TypeError(
-                f"concat_fieldlists expected FieldList or Field, got {type(item).__name__}"
-            )
+            raise TypeError(f"concat_fieldlists expected FieldList or Field, got {type(item).__name__}")
 
     return FieldList._from_parts(sources, entries)
 

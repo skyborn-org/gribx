@@ -143,9 +143,16 @@ def test_gdt_3_120_azimuth_range_coords_and_spec_parity():
             delta = rng_m / r_earth
             sin_lat2 = math.sin(lat1) * math.cos(delta) + math.cos(lat1) * math.sin(delta) * math.cos(az)
             exp_lat = math.degrees(math.asin(max(-1.0, min(1.0, sin_lat2))))
-            exp_lon = math.degrees(
-                lon1 + math.atan2(math.sin(az) * math.sin(delta) * math.cos(lat1), math.cos(delta) - math.sin(lat1) * sin_lat2)
-            ) % 360.0
+            exp_lon = (
+                math.degrees(
+                    lon1
+                    + math.atan2(
+                        math.sin(az) * math.sin(delta) * math.cos(lat1),
+                        math.cos(delta) - math.sin(lat1) * sin_lat2,
+                    )
+                )
+                % 360.0
+            )
             assert abs(lats[r_i, b_i] - exp_lat) < 1e-9
             assert abs((lons[r_i, b_i] - exp_lon + 180.0) % 360.0 - 180.0) < 1e-9
 
@@ -258,7 +265,11 @@ def test_gdt_3_4_3_5_3_130_3_110_parity():
         5,
         values=np.arange(6, dtype=np.float64),
         int_keys={"Ni": 3, "Nj": 2},
-        float_keys={"latitudeOfSouthernPoleInDegrees": -30.0, "longitudeOfSouthernPoleInDegrees": 10.0, "angleOfRotation": 5.0},
+        float_keys={
+            "latitudeOfSouthernPoleInDegrees": -30.0,
+            "longitudeOfSouthernPoleInDegrees": 10.0,
+            "angleOfRotation": 5.0,
+        },
         array_keys={"longitude": [1_000_000, 2_500_000, 5_000_000], "latitude": [10_000_000, 20_000_000]},
     )
     idx_5 = gribx.GribIndex.from_bytes(raw_5)
@@ -271,7 +282,10 @@ def test_gdt_3_4_3_5_3_130_3_110_parity():
         130,
         values=np.array([1.0, 2.0, 3.0]),
         int_keys={"numberOfDataPoints": 3},
-        array_keys={"latitude": [10_000_000, -15_000_000, 45_000_000], "longitude": [20_000_000, -30_000_000, 120_000_000]},
+        array_keys={
+            "latitude": [10_000_000, -15_000_000, 45_000_000],
+            "longitude": [20_000_000, -30_000_000, 120_000_000],
+        },
     )
     idx_130 = gribx.GribIndex.from_bytes(raw_130)
     assert idx_130.metadata()[0]["gridType"] == "irregular_latlon"

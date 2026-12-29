@@ -37,7 +37,9 @@ def _subproc_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def _run_cli(*cli_args: str, check: bool = True, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def _run_cli(
+    *cli_args: str, check: bool = True, extra_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
         [sys.executable, "-B", "-m", "gribx.cli", *cli_args],
         capture_output=True,
@@ -98,7 +100,9 @@ def _write_grib_bundle(path: Path, *, num_messages: int = 6, ni: int = 12, nj: i
     return raw
 
 
-def test_probe_storage_medium_and_policy_routing_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_probe_storage_medium_and_policy_routing_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     sample = tmp_path / "sample.grib2"
     _write_grib_bundle(sample, num_messages=3)
 
@@ -200,7 +204,9 @@ def test_cli_doctor_json_schema_human_panel_and_lazy_imports(tmp_path: Path) -> 
     assert lazy_proc.returncode == 0, lazy_proc.stderr
 
 
-def _start_range_http_server(payload: bytes, *, delay_seconds: float = 0.0) -> tuple[socketserver.ThreadingTCPServer, int]:
+def _start_range_http_server(
+    payload: bytes, *, delay_seconds: float = 0.0
+) -> tuple[socketserver.ThreadingTCPServer, int]:
     class _Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             _ = (format, args)

@@ -213,7 +213,9 @@ def test_zip_store_deflate_sidecars_and_cli(tmp_path: Path) -> None:
     _run_cli("repack", str(deflate_zip), str(repacked), "--packing", "grid_simple")
     repacked_ds = gribx.open_dataset(repacked)
     for v in ref_ds.data_vars:
-        np.testing.assert_allclose(repacked_ds[v].values, ref_ds[v].values, rtol=1e-5, atol=1e-3, equal_nan=True)
+        np.testing.assert_allclose(
+            repacked_ds[v].values, ref_ds[v].values, rtol=1e-5, atol=1e-3, equal_nan=True
+        )
 
 
 @pytest.mark.parametrize("tar_fmt", [tarfile.USTAR_FORMAT, tarfile.PAX_FORMAT, tarfile.GNU_FORMAT])

@@ -250,6 +250,7 @@ def vertical_coords(
     idx = _open_lightweight_grib_index(source, **kwargs)
     return idx.vertical_coords(index=index, filter_by_keys=filter_by_keys)
 
+
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "compact_to_masked_array": (".compact", "compact_to_masked_array"),
     "decode_arrow": (".compact", "decode_arrow"),
@@ -462,6 +463,7 @@ def __getattr__(name: str) -> Any:
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__))
+
 
 __all__ = [
     "ByteRangeSource",

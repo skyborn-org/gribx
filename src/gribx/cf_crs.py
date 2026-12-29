@@ -14,12 +14,12 @@ _DEG_UNIT_EPSG = 'ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]'
 _METRE_UNIT = 'LENGTHUNIT["metre",1]'
 _METRE_UNIT_EPSG = 'LENGTHUNIT["metre",1,ID["EPSG",9001]]'
 _ELLIPSOIDAL_CS = (
-    'CS[ellipsoidal,2],'
+    "CS[ellipsoidal,2],"
     f'AXIS["longitude",east,ORDER[1],{_DEG_UNIT_EPSG}],'
     f'AXIS["latitude",north,ORDER[2],{_DEG_UNIT_EPSG}]'
 )
 _CARTESIAN_CS = (
-    'CS[Cartesian,2],'
+    "CS[Cartesian,2],"
     f'AXIS["(E)",east,ORDER[1],{_METRE_UNIT_EPSG}],'
     f'AXIS["(N)",north,ORDER[2],{_METRE_UNIT_EPSG}]'
 )
@@ -100,13 +100,12 @@ def _earth_params(spec: Mapping[str, Any]) -> tuple[tuple[Any, ...], dict[str, A
 
 def _base_geog_crs(ellipsoid: str, *, name: str = "undefined") -> str:
     return (
-        f'BASEGEOGCRS["{name}",DATUM["{name}",{ellipsoid}],'
-        f'PRIMEM["Greenwich",0,{_DEG_UNIT},ID["EPSG",8901]]]'
+        f'BASEGEOGCRS["{name}",DATUM["{name}",{ellipsoid}],PRIMEM["Greenwich",0,{_DEG_UNIT},ID["EPSG",8901]]]'
     )
 
 
 def _proj_crs(base_geog: str, method: str, params_wkt: list[str], *, name: str = "undefined") -> str:
-    body = ",".join([f'METHOD[{method}]', *params_wkt])
+    body = ",".join([f"METHOD[{method}]", *params_wkt])
     return f'PROJCRS["{name}",{base_geog},CONVERSION["unknown",{body}],{_CARTESIAN_CS}]'
 
 
@@ -145,9 +144,9 @@ def _rotated_pole_cf_and_wkt(
         f'GEOGCRS["undefined",{base_geog},'
         'DERIVINGCONVERSION["Pole rotation (netCDF CF convention)",'
         'METHOD["Pole rotation (netCDF CF convention)"],'
-        f'{_deg_param("Grid north pole latitude (netCDF CF convention)", np_lat, epsg_unit=True)},'
-        f'{_deg_param("Grid north pole longitude (netCDF CF convention)", np_lon, epsg_unit=True)},'
-        f'{_deg_param("North pole grid longitude (netCDF CF convention)", np_grid_lon, epsg_unit=True)}],'
+        f"{_deg_param('Grid north pole latitude (netCDF CF convention)', np_lat, epsg_unit=True)},"
+        f"{_deg_param('Grid north pole longitude (netCDF CF convention)', np_lon, epsg_unit=True)},"
+        f"{_deg_param('North pole grid longitude (netCDF CF convention)', np_grid_lon, epsg_unit=True)}],"
         f"{_ELLIPSOIDAL_CS}]"
     )
     return cf_attrs, wkt
@@ -180,9 +179,7 @@ def _build_cf_attrs_and_wkt(
         # ecCodes `unrotate` / grid.rs subtract angle_of_rotation from output geographic longitude,
         # which in CF Pole rotation (o_lon_p=0) shifts grid_north_pole_longitude by -rot_angle.
         np_lon = _wrap_lon_180(sp_lon - rot_angle + 180.0)
-        cf_attrs, wkt = _rotated_pole_cf_and_wkt(
-            np_lat, np_lon, 0.0, earth_attrs, base_geog
-        )
+        cf_attrs, wkt = _rotated_pole_cf_and_wkt(np_lat, np_lon, 0.0, earth_attrs, base_geog)
     elif grid_type == "ncep_32769":
         centre_lat_raw = spec.get("centreLatitudeInDegrees")
         if centre_lat_raw is None:
@@ -200,9 +197,7 @@ def _build_cf_attrs_and_wkt(
             np_lat = _clean_zero(90.0 + centre_lat)
             np_lon = _wrap_lon_180(centre_lon)
             np_grid_lon = 180.0
-        cf_attrs, wkt = _rotated_pole_cf_and_wkt(
-            np_lat, np_lon, np_grid_lon, earth_attrs, base_geog
-        )
+        cf_attrs, wkt = _rotated_pole_cf_and_wkt(np_lat, np_lon, np_grid_lon, earth_attrs, base_geog)
     elif grid_type in ("lambert", "lambert_lam", "oblique_lambert", "lambert_bf"):
         latin1 = float(spec["latin1"]) if spec.get("latin1") is not None else float(spec.get("lad") or 0.0)
         latin2_raw = spec.get("latin2")
@@ -210,7 +205,9 @@ def _build_cf_attrs_and_wkt(
         lat0 = float(spec["lad"]) if spec.get("lad") is not None else latin1
         lon0 = _clean_zero(float(spec["lov"]) if spec.get("lov") is not None else 0.0)
         is_1sp = latin2_raw is None or (abs(latin1 - latin2) < 1e-12 and abs(lat0 - latin1) < 1e-12)
-        std_par: float | list[float] = _clean_zero(latin1) if is_1sp else [_clean_zero(latin1), _clean_zero(latin2)]
+        std_par: float | list[float] = (
+            _clean_zero(latin1) if is_1sp else [_clean_zero(latin1), _clean_zero(latin2)]
+        )
         cf_attrs = {
             "grid_mapping_name": "lambert_conformal_conic",
             "standard_parallel": std_par,
@@ -373,8 +370,12 @@ def _build_cf_attrs_and_wkt(
             ],
         )
     elif grid_type == "space_view":
-        lap = _clean_zero(float(spec["lap"]) if spec.get("lap") is not None else float(spec.get("lat_first") or 0.0))
-        lop = _clean_zero(float(spec["lop"]) if spec.get("lop") is not None else float(spec.get("lon_first") or 0.0))
+        lap = _clean_zero(
+            float(spec["lap"]) if spec.get("lap") is not None else float(spec.get("lat_first") or 0.0)
+        )
+        lop = _clean_zero(
+            float(spec["lop"]) if spec.get("lop") is not None else float(spec.get("lon_first") or 0.0)
+        )
         nr_raw = spec.get("nr")
         nr = float(nr_raw) if nr_raw is not None else float("inf")
         if math.isfinite(nr) and nr > 1.0:

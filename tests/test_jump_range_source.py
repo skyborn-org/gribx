@@ -288,13 +288,9 @@ def test_remote_bitmap_cold_jump_simple_and_ieee() -> None:
         assert stats_simple.bytes_read == tracker.bytes_for("/bmp.grib2", blobs)
         assert stats_simple.bytes_read < 0.20 * len(msg_simple)
 
-        full_simple = (
-            gribx.GribIndex.from_bytes(msg_simple).decode_one(0, dtype="float64").reshape(nj, ni)
-        )
+        full_simple = gribx.GribIndex.from_bytes(msg_simple).decode_one(0, dtype="float64").reshape(nj, ni)
         expected_simple = full_simple[180:200, 300:350]
-        np.testing.assert_allclose(
-            ds_simple["u"].values, expected_simple, rtol=0.0, atol=0.0, equal_nan=True
-        )
+        np.testing.assert_allclose(ds_simple["u"].values, expected_simple, rtol=0.0, atol=0.0, equal_nan=True)
     finally:
         server.shutdown()
         server.server_close()
@@ -354,16 +350,19 @@ def test_to_grib_ccsds_opt_in_jump_info_virtual_refs_and_remote_warm_jump(tmp_pa
         }
         for i, m in enumerate(metas)
     ]
-    index_ndjson = "\n".join(
-        json.dumps(
-            {
-                "shortName": m["shortName"],
-                "_offset": m["msgOffset"],
-                "_length": m["msgLen"],
-            }
+    index_ndjson = (
+        "\n".join(
+            json.dumps(
+                {
+                    "shortName": m["shortName"],
+                    "_offset": m["msgOffset"],
+                    "_length": m["msgLen"],
+                }
+            )
+            for m in metas
         )
-        for m in metas
-    ) + "\n"
+        + "\n"
+    )
 
     base_url = "http://example.invalid/opt_ccsds.grib2"
     vjson_with_ji = gribx.to_virtual_references(remote_entries, url=base_url, jump_info=jump_infos)
@@ -441,9 +440,12 @@ def test_remote_complex_warm_jump_and_virtual_refs_sidecar(tmp_path: Path) -> No
     raw_blob = c_grib.read_bytes()
     idx_local = gribx.GribIndex.open(str(c_grib))
     meta0 = idx_local.meta_one(0)
-    idx_ndjson = json.dumps(
-        {"shortName": meta0["shortName"], "_offset": meta0["msgOffset"], "_length": meta0["msgLen"]}
-    ) + "\n"
+    idx_ndjson = (
+        json.dumps(
+            {"shortName": meta0["shortName"], "_offset": meta0["msgOffset"], "_length": meta0["msgLen"]}
+        )
+        + "\n"
+    )
     vjson = gribx.to_virtual_references(
         [{"msg_index": 0, "short_name": meta0["shortName"], "offset": 0, "length": len(raw_blob)}],
         url="http://example.invalid/complex.grib2",

@@ -39,8 +39,7 @@ def _is_identity_lazily_indexed(arr: xr.core.indexing.LazilyIndexedArray) -> boo
     if len(key.tuple) != len(inner.shape):
         return False
     return all(
-        isinstance(k, slice) and k.indices(size) == (0, size, 1)
-        for k, size in zip(key.tuple, inner.shape)
+        isinstance(k, slice) and k.indices(size) == (0, size, 1) for k, size in zip(key.tuple, inner.shape)
     )
 
 
@@ -356,7 +355,9 @@ def _combine_lazy_mfdataset(
         pos = 0
         total_len = int(combined_coord.shape[0])
         while pos < total_len:
-            cur_val = combined_coord[pos].item() if hasattr(combined_coord[pos], "item") else combined_coord[pos]
+            cur_val = (
+                combined_coord[pos].item() if hasattr(combined_coord[pos], "item") else combined_coord[pos]
+            )
             candidates = by_head.get(cur_val, ())
             matched_idx: int | None = None
             for cand_i in candidates:
@@ -378,12 +379,8 @@ def _combine_lazy_mfdataset(
             return None
         ordered = aligned
 
-    expected_coord = np.concatenate(
-        [np.atleast_1d(np.asarray(ds.coords[cdim].values)) for ds in ordered]
-    )
-    if expected_coord.shape != combined_coord.shape or not np.array_equal(
-        expected_coord, combined_coord
-    ):
+    expected_coord = np.concatenate([np.atleast_1d(np.asarray(ds.coords[cdim].values)) for ds in ordered])
+    if expected_coord.shape != combined_coord.shape or not np.array_equal(expected_coord, combined_coord):
         return None
 
     for vname in var_names:
@@ -409,9 +406,7 @@ def _combine_lazy_mfdataset(
         if "dtype" in enc:
             enc["dtype"] = mf_arr.dtype
         enc["original_shape"] = mf_arr.shape
-        enc["preferred_chunks"] = compute_preferred_chunks(
-            out_dims, mf_arr.shape, sub_arrays[0].geo_ndim
-        )
+        enc["preferred_chunks"] = compute_preferred_chunks(out_dims, mf_arr.shape, sub_arrays[0].geo_ndim)
         combined[vname] = xr.Variable(
             out_dims,
             lazy_data,
@@ -609,11 +604,7 @@ def open_mfdataset(
                 combined = combined_raw
 
         if user_squeeze:
-            squeeze_dims = [
-                d
-                for d, size in combined.sizes.items()
-                if size == 1 and d not in _GEO_DIMS
-            ]
+            squeeze_dims = [d for d, size in combined.sizes.items() if size == 1 and d not in _GEO_DIMS]
             if squeeze_dims:
                 combined = combined.squeeze(dim=squeeze_dims, drop=False)
                 _prune_preferred_chunks(combined)

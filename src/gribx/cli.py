@@ -157,11 +157,7 @@ def _emit_output(text: str, output_path: str | None = None) -> None:
 def _format_where_literal(val: str, cast: str | None = None) -> str:
     raw = val.strip()
     if cast == "s":
-        unquoted = (
-            raw[1:-1]
-            if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"')
-            else raw
-        )
+        unquoted = raw[1:-1] if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"') else raw
         return json.dumps(unquoted)
     if cast == "i":
         return str(int(raw))
@@ -204,16 +200,12 @@ def _normalize_where_clauses(clauses: Sequence[str] | None) -> list[str] | None:
                 if k_cast in ("i", "d", "s"):
                     key_part = k_base.strip()
                     cast = k_cast
-            if cast is None and (
-                "/" in val_part or key_part in ("date", "levelist", "levtype", "param")
-            ):
+            if cast is None and ("/" in val_part or key_part in ("date", "levelist", "levtype", "param")):
                 out.append(f"{key_part}={val_part}")
             elif (
                 "/" in val_part
                 and "/to/" not in val_part.lower()
-                and not (
-                    len(val_part) >= 2 and val_part[0] == val_part[-1] and val_part[0] in ("'", '"')
-                )
+                and not (len(val_part) >= 2 and val_part[0] == val_part[-1] and val_part[0] in ("'", '"'))
             ):
                 alts = [
                     f"{key_part} == {_format_where_literal(v, cast)}"
@@ -806,8 +798,7 @@ def _cmd_set(args: argparse.Namespace) -> int:
         _write_line(json.dumps(report, indent=2))
     elif not args.quiet:
         _write_line(
-            f"Updated {modified_count}/{written_count} messages "
-            f"({bytes_written} bytes) -> {output_path}"
+            f"Updated {modified_count}/{written_count} messages ({bytes_written} bytes) -> {output_path}"
         )
     return 0
 
@@ -912,8 +903,7 @@ def _cmd_get_data(args: argparse.Namespace) -> int:
             )
         else:
             text_lines.append(
-                f"# msg[{msg_idx}] {rec.get('shortName', '-')} "
-                f"level={rec.get('level', '-')} n={n_pts}"
+                f"# msg[{msg_idx}] {rec.get('shortName', '-')} level={rec.get('level', '-')} n={n_pts}"
             )
             text_lines.append("Latitude    Longitude    Value")
             for la, lo, v in zip(lats_list, lons_list, vals_list):
@@ -1017,9 +1007,7 @@ def _pick_netcdf_engine(requested: str | None) -> str:
     for mod_name, eng_name in (("netCDF4", "netcdf4"), ("h5netcdf", "h5netcdf"), ("scipy", "scipy")):
         if importlib.util.find_spec(mod_name) is not None:
             return eng_name
-    raise RuntimeError(
-        "to-netcdf requires a NetCDF backend (install 'netCDF4', 'h5netcdf', or 'scipy')"
-    )
+    raise RuntimeError("to-netcdf requires a NetCDF backend (install 'netCDF4', 'h5netcdf', or 'scipy')")
 
 
 _SIMPLE_FBK_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1092,10 +1080,7 @@ def _cmd_to_netcdf(args: argparse.Namespace) -> int:
         try:
             encoding: dict[str, dict[str, Any]] | None = None
             if args.compression is not None and engine in ("netcdf4", "h5netcdf"):
-                encoding = {
-                    str(v): {"zlib": True, "complevel": int(args.compression)}
-                    for v in ds.data_vars
-                }
+                encoding = {str(v): {"zlib": True, "complevel": int(args.compression)} for v in ds.data_vars}
             ds.to_netcdf(tmp_name, engine=cast(Any, engine), encoding=encoding)
             var_names = [str(v) for v in ds.data_vars]
         finally:
@@ -1184,17 +1169,11 @@ def _cmd_from_netcdf(args: argparse.Namespace) -> int:
     nc_obj: Any
     if dt_cls is not None and engine != "scipy":
         try:
-            nc_obj = xr.open_datatree(
-                args.input_path, engine=cast(Any, engine), decode_coords="all"
-            )
+            nc_obj = xr.open_datatree(args.input_path, engine=cast(Any, engine), decode_coords="all")
         except Exception:
-            nc_obj = xr.open_dataset(
-                args.input_path, engine=cast(Any, engine), decode_coords="all"
-            )
+            nc_obj = xr.open_dataset(args.input_path, engine=cast(Any, engine), decode_coords="all")
     else:
-        nc_obj = xr.open_dataset(
-            args.input_path, engine=cast(Any, engine), decode_coords="all"
-        )
+        nc_obj = xr.open_dataset(args.input_path, engine=cast(Any, engine), decode_coords="all")
 
     try:
         var_names = _collect_nc_var_names(nc_obj, variables)
@@ -1388,11 +1367,16 @@ def _cmd_catalog_query(args: argparse.Namespace) -> int:
                 _emit_output(str(matched), args.output)
             return 0
 
-        if args.output is not None and not args.json and Path(args.output).suffix.lower() in (
-            ".grib",
-            ".grib2",
-            ".grb",
-            ".grb2",
+        if (
+            args.output is not None
+            and not args.json
+            and Path(args.output).suffix.lower()
+            in (
+                ".grib",
+                ".grib2",
+                ".grb",
+                ".grb2",
+            )
         ):
             fl = cat.query(where=where, order_by=args.order_by, limit=args.limit)
             fl.to_grib(args.output)
@@ -1402,9 +1386,7 @@ def _cmd_catalog_query(args: argparse.Namespace) -> int:
 
         records = cat.query_rows(where=where, order_by=args.order_by, limit=args.limit)
         keys = (
-            [k.strip() for k in args.keys.split(",") if k.strip()]
-            if args.keys
-            else _DEFAULT_CATALOG_LS_KEYS
+            [k.strip() for k in args.keys.split(",") if k.strip()] if args.keys else _DEFAULT_CATALOG_LS_KEYS
         )
 
     if args.json:
@@ -1723,7 +1705,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     # filter
     p_filter = sub.add_parser("filter", help="Run ecCodes-style grib_filter rules or where clauses.")
-    p_filter.add_argument("inputs", nargs="+", help="Input GRIB file(s) (or rule_file followed by GRIB files).")
+    p_filter.add_argument(
+        "inputs", nargs="+", help="Input GRIB file(s) (or rule_file followed by GRIB files)."
+    )
     p_filter.add_argument("-r", "--rules", default=None, help="Path to filter rules file.")
     p_filter.add_argument("-e", "--rule-text", default=None, help="Inline filter rules text.")
     p_filter.add_argument("-w", "--where", action="append", default=[], help="Filter expression.")
@@ -1779,7 +1763,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_near.add_argument("-k", "--npoints", dest="k", type=int, default=1, help="Number of nearest points.")
     p_near.add_argument("--lsm", default=None, help="Optional land-sea mask GRIB file path.")
     p_near.add_argument("--lsm-self", action="store_true", help="Treat target field (>= 0.5) as LSM.")
-    p_near.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
+    p_near.add_argument(
+        "-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value)."
+    )
     p_near.add_argument("--index", type=int, default=None, help="Explicit 0-based message index.")
     p_near.add_argument("-n", "--limit", type=int, default=None, help="Maximum messages to query.")
     p_near.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
@@ -1791,7 +1777,9 @@ def build_parser() -> argparse.ArgumentParser:
     # count
     p_count = sub.add_parser("count", help="Count matching GRIB messages.")
     p_count.add_argument("paths", nargs="+", help="Input GRIB file path(s).")
-    p_count.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
+    p_count.add_argument(
+        "-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value)."
+    )
     p_count.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
     p_count.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
     p_count.add_argument("--json", action="store_true", help="Emit JSON report.")
@@ -1802,7 +1790,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_set.add_argument("paths", nargs="+", help="Input GRIB path (and output path if -o is omitted).")
     p_set.add_argument("-o", "--output", default=None, help="Output GRIB file path (written atomically).")
     p_set.add_argument("-s", "--set", action="append", default=[], help="Key override key=value.")
-    p_set.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
+    p_set.add_argument(
+        "-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value)."
+    )
     p_set.add_argument("-S", "--strict", action="store_true", help="Only write messages matching -w.")
     p_set.add_argument("--packing", default=None, help="Target packingType.")
     p_set.add_argument("--bits-per-value", type=int, default=None, help="Target bitsPerValue.")
@@ -1816,7 +1806,9 @@ def build_parser() -> argparse.ArgumentParser:
     # get-data
     p_data = sub.add_parser("get-data", help="Print (lat, lon, value) grid points.")
     p_data.add_argument("path", help="Input GRIB file path.")
-    p_data.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
+    p_data.add_argument(
+        "-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value)."
+    )
     p_data.add_argument("-n", "--limit", type=int, default=None, help="Maximum messages to output.")
     p_data.add_argument("--point-limit", type=int, default=None, help="Maximum points per message.")
     p_data.add_argument("--all", action="store_true", help="Disable interactive TTY preview truncation.")
@@ -1830,7 +1822,9 @@ def build_parser() -> argparse.ArgumentParser:
     # stats
     p_stats = sub.add_parser("stats", help="Compute summary statistics per matching message.")
     p_stats.add_argument("path", help="Input GRIB file path.")
-    p_stats.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
+    p_stats.add_argument(
+        "-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value)."
+    )
     p_stats.add_argument("-n", "--limit", type=int, default=None, help="Maximum messages to summarize.")
     p_stats.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
     p_stats.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
@@ -1838,12 +1832,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats.set_defaults(func=_cmd_stats)
 
     # to-netcdf
-    p_nc = sub.add_parser("to-netcdf", help="Convert a GRIB file to NetCDF (requires xarray + NetCDF backend).")
+    p_nc = sub.add_parser(
+        "to-netcdf", help="Convert a GRIB file to NetCDF (requires xarray + NetCDF backend)."
+    )
     p_nc.add_argument("input_path", help="Input GRIB file path.")
     p_nc.add_argument("output_path", nargs="?", default=None, help="Output NetCDF file path.")
-    p_nc.add_argument("-o", "--output", default=None, help="Explicit output NetCDF path (written atomically).")
-    p_nc.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
-    p_nc.add_argument("--engine", default=None, choices=["netcdf4", "h5netcdf", "scipy"], help="NetCDF backend.")
+    p_nc.add_argument(
+        "-o", "--output", default=None, help="Explicit output NetCDF path (written atomically)."
+    )
+    p_nc.add_argument(
+        "-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value)."
+    )
+    p_nc.add_argument(
+        "--engine", default=None, choices=["netcdf4", "h5netcdf", "scipy"], help="NetCDF backend."
+    )
     p_nc.add_argument("--compression", type=int, default=None, help="Zlib compression level (0-9).")
     p_nc.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
     p_nc.add_argument("--json", action="store_true", help="Emit JSON report.")
@@ -1854,12 +1856,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_fnc.add_argument("input_path", help="Input NetCDF file path.")
     p_fnc.add_argument("output_path", nargs="?", default=None, help="Output GRIB file path.")
     p_fnc.add_argument("-o", "--output", default=None, help="Explicit output GRIB path (written atomically).")
-    p_fnc.add_argument("--engine", default=None, choices=["netcdf4", "h5netcdf", "scipy"], help="NetCDF backend.")
-    p_fnc.add_argument("-v", "--var", action="append", default=[], help="Variable name(s) to encode (repeatable).")
-    p_fnc.add_argument("--packing", default=None, help="GRIB packing type (e.g. simple, ccsds, complex, ieee).")
+    p_fnc.add_argument(
+        "--engine", default=None, choices=["netcdf4", "h5netcdf", "scipy"], help="NetCDF backend."
+    )
+    p_fnc.add_argument(
+        "-v", "--var", action="append", default=[], help="Variable name(s) to encode (repeatable)."
+    )
+    p_fnc.add_argument(
+        "--packing", default=None, help="GRIB packing type (e.g. simple, ccsds, complex, ieee)."
+    )
     p_fnc.add_argument("--bits-per-value", type=int, default=None, help="Bits per coded value.")
     p_fnc.add_argument("--decimal-scale", type=int, default=None, help="Decimal scale factor.")
-    p_fnc.add_argument("--edition", type=int, default=None, choices=[1, 2], help="Target GRIB edition (1 or 2).")
+    p_fnc.add_argument(
+        "--edition", type=int, default=None, choices=[1, 2], help="Target GRIB edition (1 or 2)."
+    )
     p_fnc.add_argument("--template", default=None, help="Optional GRIB template file path.")
     p_fnc.add_argument("-s", "--set", action="append", default=[], help="GRIB key=value metadata override.")
     _add_compression_args(p_fnc)
@@ -1899,7 +1909,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cat_build.add_argument("-d", "--db", default=None, help="Output catalog SQLite path.")
     p_cat_build.add_argument("--no-recursive", action="store_true", help="Do not recurse subdirectories.")
     p_cat_build.add_argument("--pattern", default=None, help="Filename glob pattern filter (e.g. '*.grib2').")
-    p_cat_build.add_argument("--jump-info", action="store_true", help="Persist serialized JumpInfo for CCSDS/Complex fields.")
+    p_cat_build.add_argument(
+        "--jump-info", action="store_true", help="Persist serialized JumpInfo for CCSDS/Complex fields."
+    )
     p_cat_build.add_argument("--prefer-local", action="store_true", help="Prefer local ecCodes concepts.")
     p_cat_build.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
     p_cat_build.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
@@ -1912,7 +1924,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cat_upd.add_argument("paths", nargs="*", help="Optional override paths (defaults to stored roots).")
     p_cat_upd.add_argument("--no-recursive", action="store_true", help="Do not recurse subdirectories.")
     p_cat_upd.add_argument("--pattern", default=None, help="Filename glob pattern filter.")
-    p_cat_upd.add_argument("--jump-info", action="store_true", help="Persist JumpInfo for CCSDS/Complex fields.")
+    p_cat_upd.add_argument(
+        "--jump-info", action="store_true", help="Persist JumpInfo for CCSDS/Complex fields."
+    )
     p_cat_upd.add_argument("--no-prune", action="store_true", help="Keep deleted files in catalog.")
     p_cat_upd.add_argument("--prefer-local", action="store_true", help="Prefer local ecCodes concepts.")
     p_cat_upd.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
@@ -1939,8 +1953,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cat_q.add_argument("--order-by", default=None, help="Comma-separated sort columns.")
     p_cat_q.add_argument("-n", "--limit", type=int, default=None, help="Maximum rows to return.")
     p_cat_q.add_argument("--count", action="store_true", help="Print only matched message count.")
-    p_cat_q.add_argument("-o", "--output", default=None, help="Output file (.grib2 exports GRIB messages; else text/JSON).")
-    p_cat_q.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line when writing GRIB.")
+    p_cat_q.add_argument(
+        "-o", "--output", default=None, help="Output file (.grib2 exports GRIB messages; else text/JSON)."
+    )
+    p_cat_q.add_argument(
+        "-q", "--quiet", action="store_true", help="Suppress summary line when writing GRIB."
+    )
     p_cat_q.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_cat_q.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
     p_cat_q.set_defaults(func=_cmd_catalog_query)
@@ -1969,7 +1987,9 @@ def build_parser() -> argparse.ArgumentParser:
         "doctor",
         help="Report runtime memory, storage medium, planner, registry, and zero-C diagnostics.",
     )
-    p_doc.add_argument("--path", default=None, help="Target path/directory for storage-medium probing (default: cwd).")
+    p_doc.add_argument(
+        "--path", default=None, help="Target path/directory for storage-medium probing (default: cwd)."
+    )
     p_doc.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
     p_doc.add_argument("--json", action="store_true", help="Emit deterministic JSON diagnostics.")
     p_doc.set_defaults(func=_cmd_doctor)
@@ -1981,7 +2001,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_prem.add_argument("url", help="Remote HTTP/HTTPS GRIB URL.")
     p_prem.add_argument("--stride", default=None, help="Fixed byte stride or 'auto'.")
-    p_prem.add_argument("--probe-bytes", type=int, default=65536, help="Header probe window in bytes (default: 65536).")
+    p_prem.add_argument(
+        "--probe-bytes", type=int, default=65536, help="Header probe window in bytes (default: 65536)."
+    )
     p_prem.add_argument(
         "-n",
         "--limit",
@@ -1991,10 +2013,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=64,
         help="Maximum messages to probe (default: 64).",
     )
-    p_prem.add_argument("--connect-timeout", type=float, default=10.0, help="HTTP connect timeout in seconds (default: 10).")
-    p_prem.add_argument("--read-timeout", type=float, default=30.0, help="HTTP read timeout in seconds (default: 30).")
-    p_prem.add_argument("--max-retries", type=int, default=2, help="Bounded retry count on transient HTTP failures (default: 2).")
-    p_prem.add_argument("--allow-env-proxy", action="store_true", help="Allow HTTP(S)_PROXY environment variables (default: off).")
+    p_prem.add_argument(
+        "--connect-timeout", type=float, default=10.0, help="HTTP connect timeout in seconds (default: 10)."
+    )
+    p_prem.add_argument(
+        "--read-timeout", type=float, default=30.0, help="HTTP read timeout in seconds (default: 30)."
+    )
+    p_prem.add_argument(
+        "--max-retries",
+        type=int,
+        default=2,
+        help="Bounded retry count on transient HTTP failures (default: 2).",
+    )
+    p_prem.add_argument(
+        "--allow-env-proxy",
+        action="store_true",
+        help="Allow HTTP(S)_PROXY environment variables (default: off).",
+    )
     p_prem.add_argument("--prefer-local", action="store_true", help="Prefer local ecCodes concepts.")
     p_prem.add_argument(
         "--definitions-path",

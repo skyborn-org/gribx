@@ -40,7 +40,14 @@ def _base_ll_meta(**overrides: Any) -> dict[str, Any]:
     return meta
 
 
-def _encode_g2_grid(vals: np.ndarray, *, packing: str = "grid_simple", bits_per_value: int = 16, precision: int = 1, **meta_overrides: Any) -> bytes:
+def _encode_g2_grid(
+    vals: np.ndarray,
+    *,
+    packing: str = "grid_simple",
+    bits_per_value: int = 16,
+    precision: int = 1,
+    **meta_overrides: Any,
+) -> bytes:
     return gribx.encode_grib2_message(
         vals,
         _base_ll_meta(**meta_overrides),
@@ -76,7 +83,9 @@ def test_open_datatree_top_level_and_xarray_entrypoint(tmp_path: Path) -> None:
             assert set(dt.children) == {"surface", "isobaricInhPa"}
             assert dt["surface"].ds is not None
             assert dt["isobaricInhPa"].ds is not None
-            np.testing.assert_allclose(dt["surface"].ds["sp"].to_numpy(), sfc_vals.astype(np.float32), atol=1e-2)
+            np.testing.assert_allclose(
+                dt["surface"].ds["sp"].to_numpy(), sfc_vals.astype(np.float32), atol=1e-2
+            )
             assert tuple(dt["isobaricInhPa"].ds["t"].dims) == ("isobaricInhPa", "latitude", "longitude")
             assert dt["isobaricInhPa"].ds["t"].shape == (2, 3, 4)
 
@@ -104,8 +113,12 @@ def test_open_datatree_disambiguates_same_type_of_level_siblings(tmp_path: Path)
         [
             _encode_g2_grid(v1, shortName="2t", typeOfLevel="heightAboveGround", level=2),
             _encode_g2_grid(v2, shortName="10u", typeOfLevel="heightAboveGround", level=10),
-            _encode_g2_grid(v1, shortName="sp", typeOfLevel="surface", level=0, forecastTime=0, stepType="instant"),
-            _encode_g2_grid(acc, shortName="tp", typeOfLevel="surface", level=0, startStep=0, endStep=6, stepType="accum"),
+            _encode_g2_grid(
+                v1, shortName="sp", typeOfLevel="surface", level=0, forecastTime=0, stepType="instant"
+            ),
+            _encode_g2_grid(
+                acc, shortName="tp", typeOfLevel="surface", level=0, startStep=0, endStep=6, stepType="accum"
+            ),
         ]
     )
     path = tmp_path / "colliding_groups.grib2"
@@ -130,8 +143,12 @@ def test_values_dtype_auto_preserves_float64_for_ieee64_and_high_bpv(tmp_path: P
     path_ieee.write_bytes(
         b"".join(
             [
-                _encode_g2_grid(base, shortName="sp", typeOfLevel="surface", level=0, packing="grid_ieee", precision=2),
-                _encode_g2_grid(low_vals, shortName="t", typeOfLevel="surface", level=0, packing="grid_ieee", precision=1),
+                _encode_g2_grid(
+                    base, shortName="sp", typeOfLevel="surface", level=0, packing="grid_ieee", precision=2
+                ),
+                _encode_g2_grid(
+                    low_vals, shortName="t", typeOfLevel="surface", level=0, packing="grid_ieee", precision=1
+                ),
             ]
         )
     )
@@ -145,8 +162,16 @@ def test_values_dtype_auto_preserves_float64_for_ieee64_and_high_bpv(tmp_path: P
     # 2. Mixed-BPV multi-step variable (step 0 bpv=16, step 1 bpv=32) + mfdataset + datatree
     path_bpv0 = tmp_path / "bpv_step0.grib2"
     path_bpv1 = tmp_path / "bpv_step1.grib2"
-    path_bpv0.write_bytes(_encode_g2_grid(low_vals, shortName="sp", typeOfLevel="surface", level=0, forecastTime=0, bits_per_value=16))
-    path_bpv1.write_bytes(_encode_g2_grid(base, shortName="sp", typeOfLevel="surface", level=0, forecastTime=6, bits_per_value=32))
+    path_bpv0.write_bytes(
+        _encode_g2_grid(
+            low_vals, shortName="sp", typeOfLevel="surface", level=0, forecastTime=0, bits_per_value=16
+        )
+    )
+    path_bpv1.write_bytes(
+        _encode_g2_grid(
+            base, shortName="sp", typeOfLevel="surface", level=0, forecastTime=6, bits_per_value=32
+        )
+    )
 
     combined_path = tmp_path / "bpv_combined.grib2"
     combined_path.write_bytes(path_bpv0.read_bytes() + path_bpv1.read_bytes())
@@ -180,10 +205,42 @@ def test_disambiguate_unknown_grib2_and_grib1_and_missing_value_attr(tmp_path: P
     g2_path.write_bytes(
         b"".join(
             [
-                _encode_g2_grid(vals1, discipline=0, parameterCategory=199, parameterNumber=1, typeOfLevel="surface", level=0, forecastTime=0),
-                _encode_g2_grid(vals1_s6, discipline=0, parameterCategory=199, parameterNumber=1, typeOfLevel="surface", level=0, forecastTime=6),
-                _encode_g2_grid(vals2, discipline=0, parameterCategory=199, parameterNumber=2, typeOfLevel="surface", level=0, forecastTime=0),
-                _encode_g2_grid(vals2_s6, discipline=0, parameterCategory=199, parameterNumber=2, typeOfLevel="surface", level=0, forecastTime=6),
+                _encode_g2_grid(
+                    vals1,
+                    discipline=0,
+                    parameterCategory=199,
+                    parameterNumber=1,
+                    typeOfLevel="surface",
+                    level=0,
+                    forecastTime=0,
+                ),
+                _encode_g2_grid(
+                    vals1_s6,
+                    discipline=0,
+                    parameterCategory=199,
+                    parameterNumber=1,
+                    typeOfLevel="surface",
+                    level=0,
+                    forecastTime=6,
+                ),
+                _encode_g2_grid(
+                    vals2,
+                    discipline=0,
+                    parameterCategory=199,
+                    parameterNumber=2,
+                    typeOfLevel="surface",
+                    level=0,
+                    forecastTime=0,
+                ),
+                _encode_g2_grid(
+                    vals2_s6,
+                    discipline=0,
+                    parameterCategory=199,
+                    parameterNumber=2,
+                    typeOfLevel="surface",
+                    level=0,
+                    forecastTime=6,
+                ),
             ]
         )
     )
@@ -286,7 +343,9 @@ def test_grib_errors_and_log_kwargs_across_xarray_entrypoints(
 
     msg_t_500 = _encode_g2_grid(vals_t, shortName="t", typeOfLevel="isobaricInhPa", level=500, forecastTime=0)
     msg_u_850 = _encode_g2_grid(vals_u, shortName="u", typeOfLevel="isobaricInhPa", level=850, forecastTime=0)
-    msg_t_500_s6 = _encode_g2_grid(vals_t + 1.0, shortName="t", typeOfLevel="isobaricInhPa", level=500, forecastTime=6)
+    msg_t_500_s6 = _encode_g2_grid(
+        vals_t + 1.0, shortName="t", typeOfLevel="isobaricInhPa", level=500, forecastTime=6
+    )
 
     # File with BOTH a corrupted GRIB prefix AND a variable merge conflict (isobaricInhPa=500 vs 850)
     corrupt_conflict = tmp_path / "corrupt_conflict.grib2"

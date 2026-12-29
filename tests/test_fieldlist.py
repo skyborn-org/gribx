@@ -400,9 +400,15 @@ def test_declarative_metadata_ops_sel_isel_order_group_unique(tmp_path: Path) ->
     # Dict form order_by
     ordered_dict = fl.sel(edition=2, shortName="t").order_by({"level": "desc", "step": "asc"})
     assert ordered_dict.metadata("level", "step") == [
-        (850, 0.0), (850, 6.0), (850, 12.0),
-        (500, 0.0), (500, 6.0), (500, 12.0),
-        (200, 0.0), (200, 6.0), (200, 12.0),
+        (850, 0.0),
+        (850, 6.0),
+        (850, 12.0),
+        (500, 0.0),
+        (500, 6.0),
+        (500, 12.0),
+        (200, 0.0),
+        (200, 6.0),
+        (200, 12.0),
     ]
 
     # .group_by single and multi-key
@@ -560,7 +566,9 @@ def test_to_xarray_to_datasets_and_open_fieldset_interop(tmp_path: Path) -> None
         assert isinstance(ds, xr.Dataset)
         assert set(ds.data_vars) == {"t", "z"}
         assert ds["t"].shape == (3, 3, 5, 8)  # (step=3, isobaricInhPa=3, lat=5, lon=8)
-        ref = gribx.open_dataset(src_path, filter_by_keys={"edition": 2}, backend_kwargs={"values_dtype": np.float64})
+        ref = gribx.open_dataset(
+            src_path, filter_by_keys={"edition": 2}, backend_kwargs={"values_dtype": np.float64}
+        )
         try:
             np.testing.assert_allclose(ds["t"].values, ref["t"].values)
             np.testing.assert_allclose(ds["z"].values, ref["z"].values)

@@ -152,7 +152,9 @@ def test_html_tarball_check_and_source_drift_digest() -> None:
     res_oifs = uw.inspect_repo(client, oifs_cfg, since, [], [], set())
 
     assert res_cdo["releases"][0]["value"] == "2.6.7"
-    assert any(s["kind"] == "branch" and s["value"] == "openifs-unsupported/CY50R1" for s in res_oifs["releases"])
+    assert any(
+        s["kind"] == "branch" and s["value"] == "openifs-unsupported/CY50R1" for s in res_oifs["releases"]
+    )
     assert res_oifs["source_drift"]["changed_source_files"] == ["ifs-source/arpifs/fullpos/susta.F90"]
 
     baseline = json.loads(_BASELINE_PATH.read_text(encoding="utf-8"))

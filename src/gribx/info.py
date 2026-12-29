@@ -178,7 +178,11 @@ def _tokenize_where(expr: str) -> list[tuple[str, str]]:
         if ch in ("&", "|"):
             raise ValueError(f"unexpected character {ch!r} at position {i}; use '&&' or '||'")
         j = i
-        while j < n and not expr[j].isspace() and expr[j] not in ("(", ")", ",", "!", "=", "<", ">", "&", "|", "'", '"'):
+        while (
+            j < n
+            and not expr[j].isspace()
+            and expr[j] not in ("(", ")", ",", "!", "=", "<", ">", "&", "|", "'", '"')
+        ):
             j += 1
         if j <= i:
             raise ValueError(f"unexpected character {ch!r} at position {i} in where expression")
@@ -308,7 +312,11 @@ class _WhereExprCompiler:
             raise ValueError(f"expected key in where expression, got {key_tok[1]!r}")
         key = key_tok[1]
         op_tok = self.peek()
-        if op_tok is None or op_tok[0] != "OP" or op_tok[1] not in ("=", "==", "!=", "<>", "<", "<=", ">", ">="):
+        if (
+            op_tok is None
+            or op_tok[0] != "OP"
+            or op_tok[1] not in ("=", "==", "!=", "<>", "<", "<=", ">", ">=")
+        ):
             raise ValueError(f"expected comparison operator after {key!r}")
         op = self.consume()[1]
         val_tok = self.peek()
@@ -377,9 +385,9 @@ def _compile_where_predicates_py(where: Any) -> list[Callable[[Mapping[str, Any]
         text = str(clause).strip()
         if not text:
             continue
-        has_expr_ops = any(op in text for op in ("==", "!=", "<>", "<=", ">=", "<", ">", "&&", "||", "defined(", "(", ")")) or bool(
-            re.search(r"(?i)\b(?:and|or|not)\b", text)
-        )
+        has_expr_ops = any(
+            op in text for op in ("==", "!=", "<>", "<=", ">=", "<", ">", "&&", "||", "defined(", "(", ")")
+        ) or bool(re.search(r"(?i)\b(?:and|or|not)\b", text))
         if not has_expr_ops and "=" in text:
             kv: dict[str, Any] = {}
             for item in _split_top_level_commas(text):
@@ -511,7 +519,11 @@ def _prepare_source(source: Any) -> tuple[Any, str | None, int | None]:
             raw = bytes(raw)
         return raw, None, len(raw) if isinstance(raw, bytes) else None
     if isinstance(source, (list, tuple)):
-        total_len = sum(len(c) for c in source) if all(isinstance(c, (bytes, bytearray, memoryview)) for c in source) else None
+        total_len = (
+            sum(len(c) for c in source)
+            if all(isinstance(c, (bytes, bytearray, memoryview)) for c in source)
+            else None
+        )
         return source, None, total_len
     path_str = os.fspath(source)
     return path_str, path_str, os.path.getsize(path_str)
@@ -568,9 +580,7 @@ def info_grib(
         else:
             preds = _compile_where_predicates_py(where)
             if preds:
-                matched_indices = [
-                    i for i in matched_indices if all(pred(metas[i], i) for pred in preds)
-                ]
+                matched_indices = [i for i in matched_indices if all(pred(metas[i], i) for pred in preds)]
 
     if has_fbk and matched_indices:
         fbk_pred = _compile_mapping_predicate(filter_by_keys or {})
@@ -816,9 +826,7 @@ def _format_grid_line(g: Mapping[str, Any]) -> str:
     if g.get("latin2") is not None:
         extras.append(f"Latin2={_format_num(g['latin2'])}")
     if g.get("lat_south_pole") is not None and g.get("lon_south_pole") is not None:
-        extras.append(
-            f"south_pole=({_format_num(g['lat_south_pole'])}, {_format_num(g['lon_south_pole'])})"
-        )
+        extras.append(f"south_pole=({_format_num(g['lat_south_pole'])}, {_format_num(g['lon_south_pole'])})")
     if g.get("angle_of_rotation") is not None:
         extras.append(f"rot={_format_num(g['angle_of_rotation'])}")
     if g.get("nside") is not None:
@@ -901,8 +909,7 @@ def format_info_summary(summary: Mapping[str, Any]) -> str:
     steps = cov.get("steps") or []
     stypes = cov.get("step_types") or []
     formatted_times = [
-        f"{int(t):04d}" if isinstance(t, (int, float)) or str(t).isdigit() else str(t)
-        for t in times
+        f"{int(t):04d}" if isinstance(t, (int, float)) or str(t).isdigit() else str(t) for t in times
     ]
     lines.append(
         f"Dates      : {_format_list_preview(dates)} | Times: {_format_list_preview(formatted_times)}"
@@ -958,8 +965,7 @@ def format_info_summary(summary: Mapping[str, Any]) -> str:
         lines.append("  " + ("-" * len(header)))
         for row in rows:
             formatted_cells = [
-                cell.rjust(widths[c]) if c == "msgs" else cell.ljust(widths[c])
-                for c, cell in zip(cols, row)
+                cell.rjust(widths[c]) if c == "msgs" else cell.ljust(widths[c]) for c, cell in zip(cols, row)
             ]
             lines.append("  " + "  ".join(formatted_cells))
 

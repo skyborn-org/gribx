@@ -474,7 +474,9 @@ def test_gribwriter_per_call_template_matching_and_packing_inheritance(tmp_path:
     out_single = tmp_path / "single_tpl.grib2"
     with gribx.GribWriter(out_single) as w:
         w.write(arr, template=m_u)
-        w.write_batch(np.stack([arr, arr], axis=0), [{"shortName": "u"}, {"shortName": "t"}], template=tpl_path)
+        w.write_batch(
+            np.stack([arr, arr], axis=0), [{"shortName": "u"}, {"shortName": "t"}], template=tpl_path
+        )
         da = xr.DataArray(
             arr,
             dims=("latitude", "longitude"),
@@ -542,8 +544,7 @@ def test_key_overrides_precedence_and_write_batch_fast_paths(tmp_path: Path) -> 
     xr = pytest.importorskip("xarray")
     tpl_path = tmp_path / "tpl_ko.grib2"
     tpl_path.write_bytes(
-        gribx.encode_grib2(arr, **_BASE_GRID)
-        + gribx.encode_grib2(arr, **{**_BASE_GRID, "shortName": "u"})
+        gribx.encode_grib2(arr, **_BASE_GRID) + gribx.encode_grib2(arr, **{**_BASE_GRID, "shortName": "u"})
     )
     ds = xr.Dataset(
         {

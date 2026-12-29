@@ -96,7 +96,9 @@ def test_registry_version_and_master_tables_37_38() -> None:
         sec4 = bytearray(sections[3])
         sec4[9] = 0
         sec4[10] = 21
-        msg = _reassemble_grib2([sections[0], bytes(sec1), sections[2], bytes(sec4), *sections[4:]], discipline=10)
+        msg = _reassemble_grib2(
+            [sections[0], bytes(sec1), sections[2], bytes(sec4), *sections[4:]], discipline=10
+        )
         idx = gribx.GribIndex.from_bytes(msg)
         meta = idx.meta_one(0)
         assert meta["tablesVersion"] == tv

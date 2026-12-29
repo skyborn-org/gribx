@@ -668,9 +668,7 @@ def test_extraction_iterator_auto_and_budget_bounded(tmp_path: Path) -> None:
         assert all(len(b) <= 16 for b in batches_tight)
 
 
-def test_remote_adaptive_window_bounds_concurrency(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_remote_adaptive_window_bounds_concurrency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import gribx
     from gribx import remote
 
@@ -985,14 +983,17 @@ def test_ultra_low_ram_clamping_rust_and_override(
         )
         assert unclamped["ultra_low_ram_clamped"] is False
         assert unclamped["decode_wave_rows"] > 1
-        assert gribx.plan_dataset_chunks(
-            dims,
-            shape,
-            geo_ndim=2,
-            itemsize=4,
-            budget=unclamped,
-            ultra_low_ram_ceiling_bytes=0,
-        )["isobaricInhPa"] > 1
+        assert (
+            gribx.plan_dataset_chunks(
+                dims,
+                shape,
+                geo_ndim=2,
+                itemsize=4,
+                budget=unclamped,
+                ultra_low_ram_ceiling_bytes=0,
+            )["isobaricInhPa"]
+            > 1
+        )
 
     monkeypatch.setenv("GRIBX_ULTRA_LOW_RAM_CEILING_BYTES", "0")
     env_unclamped = gribx.plan_io_budget(

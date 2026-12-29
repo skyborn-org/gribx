@@ -538,8 +538,7 @@ def _extract_polygon_single(
                 apply_alternative_row_scan=alt_scan,
             )
             if len(matched_sorted) == expected_fields and all(
-                matched_sorted[i - 1][0] <= matched_sorted[i][0]
-                for i in range(1, len(matched_sorted))
+                matched_sorted[i - 1][0] <= matched_sorted[i][0] for i in range(1, len(matched_sorted))
             ):
                 out_arr = extracted.reshape(header_shape + (n_pts,))
             else:
@@ -767,15 +766,13 @@ def extract_trajectory(
         q_levels = list(levels) if levels is not None else None
         q_lats = [float(x) for x in lats] if lats is not None else None
         q_lons = [float(x) for x in lons] if lons is not None else None
-        counts = {
-            len(seq)
-            for seq in (q_times, q_levels, q_lats, q_lons, boxes, polygons)
-            if seq is not None
-        }
+        counts = {len(seq) for seq in (q_times, q_levels, q_lats, q_lons, boxes, polygons) if seq is not None}
         if not counts:
             raise ValueError("extract_trajectory requires waypoint coordinates, boxes, or polygons")
         if len(counts) != 1:
-            raise ValueError(f"trajectory input sequences must have equal length, got lengths {sorted(counts)}")
+            raise ValueError(
+                f"trajectory input sequences must have equal length, got lengths {sorted(counts)}"
+            )
         n_obs = next(iter(counts))
 
     if n_obs == 0:
@@ -795,9 +792,7 @@ def extract_trajectory(
         mode = "point"
 
     q_epochs: list[int | None] | None = (
-        [_parse_query_epoch(t) if t is not None else None for t in q_times]
-        if q_times is not None
-        else None
+        [_parse_query_epoch(t) if t is not None else None for t in q_times] if q_times is not None else None
     )
     q_levels_f: list[float | None] | None = (
         [float(lv) if lv is not None else None for lv in q_levels] if q_levels is not None else None
@@ -863,9 +858,7 @@ def extract_trajectory(
 
     # For each variable and each waypoint w, find the matching (file_idx, msg_idx)
     # Match structure: var_wp_target[vname][w] = (file_idx, msg_idx) | None
-    var_wp_target: dict[str, list[tuple[int, int] | None]] = {
-        vn: [None] * n_obs for vn in var_names_seen
-    }
+    var_wp_target: dict[str, list[tuple[int, int] | None]] = {vn: [None] * n_obs for vn in var_names_seen}
 
     # Single pass to group candidate messages per shortName
     candidates_by_var: dict[str, list[tuple[int, int, int | None, float | None]]] = {}
@@ -1073,7 +1066,12 @@ def extract_trajectory(
         xr_vars["longitude"] = xr.Variable(("obs",), out_lons, COORD_ATTRS["longitude"].copy())
     else:
         max_pts = max(
-            (wp_spatial_info[(vn, w)][1].size for vn in var_names_seen for w in range(n_obs) if (vn, w) in wp_spatial_info),
+            (
+                wp_spatial_info[(vn, w)][1].size
+                for vn in var_names_seen
+                for w in range(n_obs)
+                if (vn, w) in wp_spatial_info
+            ),
             default=0,
         )
         out_lats = np.full((n_obs, max_pts), np.nan, dtype=np.float64)
@@ -1184,9 +1182,7 @@ class ExtractionIterator:
             self._points: tuple[list[float], list[float]] | None = (p_lats, p_lons)
         else:
             self._points = None
-        self._explicit_ranges = (
-            [(int(s), int(rlen)) for s, rlen in ranges] if ranges is not None else None
-        )
+        self._explicit_ranges = [(int(s), int(rlen)) for s, rlen in ranges] if ranges is not None else None
         self._fbk = dict(filter_by_keys or {})
         self._expected_grid_hash = expected_grid_hash
         self._lock_grid_hash = lock_grid_hash

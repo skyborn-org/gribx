@@ -95,9 +95,7 @@ def test_privacy_scan_and_ramdisk_exemption(tmp_path: pathlib.Path) -> None:
     (tmp_path / "docs").mkdir(parents=True)
 
     leaked = "/" + "Users/alice/work"
-    (tmp_path / "src" / "gribx" / "leak.py").write_text(
-        f'PATH = "{leaked}"\n', encoding="utf-8"
-    )
+    (tmp_path / "src" / "gribx" / "leak.py").write_text(f'PATH = "{leaked}"\n', encoding="utf-8")
     (tmp_path / "tools" / "with_ramdisk.sh").write_text(
         'VOLUME_PATH="' + "/" + 'Volumes/GribxRAM"\n', encoding="utf-8"
     )
@@ -116,9 +114,7 @@ def test_filename_and_pr_diff_guards() -> None:
     assert guardrails.check_roadmap_stage_filename("test_stage_1a.py") is not None
     assert guardrails.check_roadmap_stage_filename("ci_guardrails.py") is None
 
-    assert guardrails.check_diff_added_line(
-        "rust/gribx-core/src/lib.rs", "10", "#[allow(dead_code)]"
-    )
+    assert guardrails.check_diff_added_line("rust/gribx-core/src/lib.rs", "10", "#[allow(dead_code)]")
     assert guardrails.check_diff_added_line(
         "rust/gribx-core/src/bitstream.rs", "10", "#[allow(clippy::unwrap_used)]"
     )
@@ -133,24 +129,12 @@ def test_filename_and_pr_diff_guards() -> None:
         )
         is None
     )
-    assert guardrails.check_diff_added_line(
-        "rust/gribx-py/src/lib.rs", "20", "py.detach(|| work())"
-    )
+    assert guardrails.check_diff_added_line("rust/gribx-py/src/lib.rs", "20", "py.detach(|| work())")
+    assert guardrails.check_diff_added_line("rust/gribx-py/src/ffi.rs", "20", "py.detach(|| work())") is None
     assert (
-        guardrails.check_diff_added_line(
-            "rust/gribx-py/src/ffi.rs", "20", "py.detach(|| work())"
-        )
-        is None
+        guardrails.check_diff_added_line("rust/gribx-py/src/lib.rs", "20", "// py.detach(|| work())") is None
     )
-    assert (
-        guardrails.check_diff_added_line(
-            "rust/gribx-py/src/lib.rs", "20", "// py.detach(|| work())"
-        )
-        is None
-    )
-    assert guardrails.check_diff_added_line(
-        "tests/test_codec.py", "5", "def test_" + "phase2_roundtrip():"
-    )
+    assert guardrails.check_diff_added_line("tests/test_codec.py", "5", "def test_" + "phase2_roundtrip():")
     assert guardrails.check_diff_added_line(
         "rust/gribx-core/src/lib.rs", "5", "fn test_" + "audit_layout() {}"
     )
@@ -162,10 +146,7 @@ def test_filename_and_pr_diff_guards() -> None:
 def test_cpd_detects_clones_and_repo_python_is_zero(tmp_path: pathlib.Path) -> None:
     src_dir = tmp_path / "src" / "pkg"
     src_dir.mkdir(parents=True)
-    block = "\n".join(
-        f"    val_{i} = (alpha + beta * {i}) // 3 + len(items)"
-        for i in range(34)
-    )
+    block = "\n".join(f"    val_{i} = (alpha + beta * {i}) // 3 + len(items)" for i in range(34))
     (src_dir / "a.py").write_text(
         f"def compute_a(alpha, beta, items):\n{block}\n    return val_33\n",
         encoding="utf-8",
@@ -174,17 +155,12 @@ def test_cpd_detects_clones_and_repo_python_is_zero(tmp_path: pathlib.Path) -> N
         f"def compute_b(alpha, beta, items):\n{block}\n    return val_33\n",
         encoding="utf-8",
     )
-    ok, errs = guardrails.run_cpd(
-        tmp_path, min_lines=30, min_tokens=120, threshold=2.0, workers=1
-    )
+    ok, errs = guardrails.run_cpd(tmp_path, min_lines=30, min_tokens=120, threshold=2.0, workers=1)
     assert not ok
     assert errs
 
     py_targets = [t for t in guardrails._collect_cpd_targets(REPO_ROOT) if t[1].startswith("src/")]
-    py_tfs = [
-        guardrails._tokenize_and_hash_worker((str(p), rel, lang, 120))
-        for p, rel, lang in py_targets
-    ]
+    py_tfs = [guardrails._tokenize_and_hash_worker((str(p), rel, lang, 120)) for p, rel, lang in py_targets]
     py_matches = guardrails._find_language_clones(py_tfs, min_lines=30, min_tokens=120)
     assert py_matches == []
 
@@ -358,15 +334,12 @@ def test_fast_verify_hygiene_and_rust_quality_match_ci() -> None:
             require_actionlint=True,
         )
     ]
-    assert any(
-        "ruff check --no-cache src tests tools .github/scripts" in cmd for cmd in hygiene_cmds
-    )
+    assert any("ruff check --no-cache src tests tools .github/scripts" in cmd for cmd in hygiene_cmds)
     assert any("--python-version 3.10" in cmd and "src/gribx tools" in cmd for cmd in hygiene_cmds)
     assert any("--python-version 3.12" in cmd and "src/gribx tools" in cmd for cmd in hygiene_cmds)
     assert any(cmd == "actionlint" for cmd in hygiene_cmds)
     assert any(
-        "tools/check_ci_guardrails.py" in cmd and "--cpd --cpd-threshold 0.3" in cmd
-        for cmd in hygiene_cmds
+        "tools/check_ci_guardrails.py" in cmd and "--cpd --cpd-threshold 0.3" in cmd for cmd in hygiene_cmds
     )
 
     rust_cmds = [spec.format_display() for spec in fast_verify.build_rust_quality_commands()]
@@ -380,4 +353,3 @@ def test_fast_verify_hygiene_and_rust_quality_match_ci() -> None:
     assert any("--all-features --all-targets" in cmd for cmd in rust_cmds)
     assert any("--no-default-features --lib --bins" in cmd for cmd in rust_cmds)
     assert any("--manifest-path fuzz/Cargo.toml --bins" in cmd for cmd in rust_cmds)
-

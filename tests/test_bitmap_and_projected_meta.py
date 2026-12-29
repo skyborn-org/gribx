@@ -417,9 +417,7 @@ def test_mercator_metadata_and_xarray_attrs_parity(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("proj_flag", [0, 128])
-def test_polar_stereographic_metadata_and_xarray_attrs_parity(
-    tmp_path: Path, proj_flag: int
-) -> None:
+def test_polar_stereographic_metadata_and_xarray_attrs_parity(tmp_path: Path, proj_flag: int) -> None:
     gribx = _require_bitmap_meta_extension()
     eccodes = pytest.importorskip("eccodes")
 

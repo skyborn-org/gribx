@@ -179,7 +179,9 @@ def test_section1_calendar_templates_and_ncep_32769():
         assert meta.get("typeOfCalendar") == exp_cal
         assert meta.get("paleontologicalOffset") == exp_off
 
-    msg_ncep = _assemble_grib2(_make_sec1(centre=7), _make_ncep_32769_sec3(), _make_pdt_sec4(0, 25), num_points=12)
+    msg_ncep = _assemble_grib2(
+        _make_sec1(centre=7), _make_ncep_32769_sec3(), _make_pdt_sec4(0, 25), num_points=12
+    )
     idx_ncep = gribx.GribIndex.from_bytes(msg_ncep)
     meta_ncep = idx_ncep.meta_one(0)
     assert meta_ncep["gridType"] == "ncep_32769"
@@ -271,7 +273,9 @@ def test_table38_pdts_leps_mutation_and_unsupported_observability(tmp_path: path
             53: struct.pack(">II", 500, 1000),
         },
     )
-    meta_143 = gribx.GribIndex.from_bytes(_assemble_grib2(_make_sec1(), _make_regular_sec3(), s4_143)).meta_one(0)
+    meta_143 = gribx.GribIndex.from_bytes(
+        _assemble_grib2(_make_sec1(), _make_regular_sec3(), s4_143)
+    ).meta_one(0)
     assert meta_143["pdtSupported"] is True
     assert meta_143["number"] == 500
     assert meta_143["totalNumber"] == 1000
@@ -289,7 +293,9 @@ def test_table38_pdts_leps_mutation_and_unsupported_observability(tmp_path: path
             50: struct.pack(">HBBBBBBIBBBIBI", 2025, 3, 15, 18, 0, 0, 1, 0, 1, 2, 1, 6, 0xFF, 0),
         },
     )
-    meta_213 = gribx.GribIndex.from_bytes(_assemble_grib2(_make_sec1(), _make_regular_sec3(), s4_213)).meta_one(0)
+    meta_213 = gribx.GribIndex.from_bytes(
+        _assemble_grib2(_make_sec1(), _make_regular_sec3(), s4_213)
+    ).meta_one(0)
     assert meta_213["pdtSupported"] is True
     assert meta_213["number"] == 260
     assert meta_213["totalNumber"] == 520
@@ -459,7 +465,9 @@ def test_live_eccodes_251_table38_and_grid_parity():
     assert act_cal["paleontologicalOffset"] == exp_cal_off
 
     # 3. NCEP 3.32769
-    msg_ncep = _assemble_grib2(_make_sec1(centre=7), _make_ncep_32769_sec3(), _make_pdt_sec4(0, 25), num_points=12)
+    msg_ncep = _assemble_grib2(
+        _make_sec1(centre=7), _make_ncep_32769_sec3(), _make_pdt_sec4(0, 25), num_points=12
+    )
     h_ncep = eccodes.codes_new_from_message(msg_ncep)
     try:
         exp_gt = eccodes.codes_get(h_ncep, "gridType")

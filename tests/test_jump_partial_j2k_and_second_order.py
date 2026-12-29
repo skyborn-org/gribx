@@ -18,13 +18,13 @@ def _assert_ranges_bit_exact(
     ranges: list[tuple[int, int]],
 ) -> None:
     expected_parts = [full_flat[start : start + length] for start, length in ranges]
-    expected = (
-        np.concatenate(expected_parts) if expected_parts else np.empty(0, dtype=full_flat.dtype)
-    )
+    expected = np.concatenate(expected_parts) if expected_parts else np.empty(0, dtype=full_flat.dtype)
     np.testing.assert_array_equal(actual, expected)
 
 
-def _bbox_ranges_2d(nx: int, row_start: int, row_end: int, col_start: int, col_end: int) -> list[tuple[int, int]]:
+def _bbox_ranges_2d(
+    nx: int, row_start: int, row_end: int, col_start: int, col_end: int
+) -> list[tuple[int, int]]:
     return [(r * nx + col_start, col_end - col_start) for r in range(row_start, row_end)]
 
 
@@ -226,11 +226,9 @@ def test_grib2_second_order_partial_ranges_and_telemetry(
     nx, ny = 96, 48
     n_pts = nx * ny
     yy, xx = np.mgrid[0:ny, 0:nx]
-    vals = (
-        270.0
-        + 25.0 * np.sin(xx / 11.0) * np.cos(yy / 9.0)
-        + 4.0 * np.cos((xx + yy) / 7.0)
-    ).astype(np.float64)
+    vals = (270.0 + 25.0 * np.sin(xx / 11.0) * np.cos(yy / 9.0) + 4.0 * np.cos((xx + yy) / 7.0)).astype(
+        np.float64
+    )
     if with_bitmap:
         vals = vals.copy()
         vals[3:8, 10:18] = np.nan
@@ -269,9 +267,7 @@ def test_grib2_second_order_partial_ranges_and_telemetry(
     for alt_scan in (False, True):
         full = idx.decode_one(0, dtype="float64", apply_alternative_row_scan=alt_scan).ravel()
 
-        got = idx.decode_ranges(
-            0, ranges, dtype="float64", apply_alternative_row_scan=alt_scan
-        )
+        got = idx.decode_ranges(0, ranges, dtype="float64", apply_alternative_row_scan=alt_scan)
         _assert_ranges_bit_exact(got, full, ranges)
 
         compact_vals, validity = idx.decode_ranges_compact(
@@ -457,9 +453,7 @@ def test_j2k_multi_tile_partial_ranges_and_telemetry(tmp_path: Path) -> None:
             # Subset strictly inside one 64x64 tile (tile row=1, tile col=2 -> x=[132..170), y=[70..95))
             ranges = _bbox_ranges_2d(nx, row_start=70, row_end=95, col_start=132, col_end=170)
 
-            got = idx.decode_ranges(
-                0, ranges, dtype="float64", apply_alternative_row_scan=alt_scan
-            )
+            got = idx.decode_ranges(0, ranges, dtype="float64", apply_alternative_row_scan=alt_scan)
             _assert_ranges_bit_exact(got, full, ranges)
 
             file_out, stats = gribx.jump_decode_file(
@@ -481,9 +475,7 @@ def test_j2k_multi_tile_partial_ranges_and_telemetry(tmp_path: Path) -> None:
     idx_bmp = gribx.GribIndex.open(str(p_bmp))
     full_bmp = idx_bmp.decode_one(0, dtype="float64").ravel()
     ranges_bmp = [(256, 256), (256 * 10 + 16, 48)]
-    out_bmp, stats_bmp = gribx.jump_decode_file(
-        str(p_bmp), ranges_bmp, msg_index=0, dtype="float64"
-    )
+    out_bmp, stats_bmp = gribx.jump_decode_file(str(p_bmp), ranges_bmp, msg_index=0, dtype="float64")
     _assert_ranges_bit_exact(out_bmp, full_bmp, ranges_bmp)
     assert stats_bmp.strategy == "bitmap_j2k_tile_jump"
     assert stats_bmp.bytes_read < 0.45 * stats_bmp.message_bytes

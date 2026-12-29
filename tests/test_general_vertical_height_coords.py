@@ -175,9 +175,7 @@ def test_populate_vertical_entry_gates_ak_bk_strictly_on_hybrid() -> None:
     sfc = _make_regular_ll_base()
     # Non-hybrid even-NV levels must NEVER synthesize n_model_levels or ak/bk
     hybrid_height = _patch_surface_and_tail(sfc, 118, 255, 2, struct.pack(">ff", 100.0, 0.5))
-    sigma_even = _patch_surface_and_tail(
-        sfc, 104, 255, 4, struct.pack(">ffff", 0.0, 0.5, 0.8, 1.0)
-    )
+    sigma_even = _patch_surface_and_tail(sfc, 104, 255, 4, struct.pack(">ffff", 0.0, 0.5, 0.8, 1.0))
     depth_sea = _patch_surface_and_tail(sfc, 160, 255, 2, struct.pack(">ff", 0.0, 10.0))
 
     idx = gribx.GribIndex.from_bytes(hybrid_height + sigma_even + depth_sea, read_pv=True)
@@ -252,10 +250,7 @@ def test_filter_by_keys_pvpresent_and_uuid_formats(tmp_path) -> None:
 
     assert len(gribx.GribIndex.from_bytes(blob, filter_by_keys={"nlev": 90}).metadata()) == 1
     assert len(gribx.GribIndex.from_bytes(blob, filter_by_keys={"nlev": 90.0}).metadata()) == 1
-    assert (
-        len(gribx.GribIndex.from_bytes(blob, filter_by_keys={"numberOfVGridUsed": 3}).metadata())
-        == 1
-    )
+    assert len(gribx.GribIndex.from_bytes(blob, filter_by_keys={"numberOfVGridUsed": 3}).metadata()) == 1
 
 
 def test_encode_and_template_patching_level_150_and_surface_nv_cleanup() -> None:
