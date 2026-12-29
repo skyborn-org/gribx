@@ -19,7 +19,6 @@ import posixpath
 import random
 import socket
 import ssl
-import sys
 import tempfile
 import threading
 import time
@@ -38,8 +37,6 @@ if TYPE_CHECKING:
     import xarray as xr
 
     from . import hypercube as hypercube
-
-sys.dont_write_bytecode = True
 
 _DEFAULT_PREFIX_BYTES = 65536
 _DEFAULT_MAX_GAP_BYTES = 65536

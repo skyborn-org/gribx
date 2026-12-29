@@ -79,6 +79,7 @@
       'tab.batch': 'Planner, Batch &amp; CLI',
       'btn.copy': 'COPY',
       'btn.copied': 'COPIED',
+      'btn.copyFailed': 'COPY FAILED',
       'eye.formats': '05 / FORMATS',
       'eye.formatsMeta': 'GRIB1 & GRIB2 · WMO TABLES',
       'fmt.title': 'Templates &amp; <span class="accent">projections.</span>',
@@ -161,6 +162,7 @@
       'tab.batch': '资源规划与批量容错',
       'btn.copy': '复制',
       'btn.copied': '已复制',
+      'btn.copyFailed': '复制失败',
       'eye.formats': '05 / 格式支持',
       'eye.formatsMeta': 'GRIB1 & GRIB2 · WMO 规范',
       'fmt.title': '打包模板与 <span class="accent">投影网格。</span>',
@@ -291,7 +293,7 @@
         'gribx.filter_grib("era5_24h.grib2", where="date=20240101/to/20240103/by/1,levtype=pl,levelist=500/850")',
         'gribx.repack_grib("in.grib2", "out_ccsds.grib2", packing="grid_ccsds", bits_per_value=16)',
         'rep = gribx.compare_grib("in.grib2", "out_ccsds.grib2", atol=1e-4)',
-        'print("Valid:", val["ok"], "Equal:", rep["is_equal"], "max_abs:", rep["global_max_abs"])'
+        'print("Valid:", val["valid"], "Equal:", rep["is_equal"], "max_abs:", rep["global_max_abs"])'
       ].join('\n'),
       footEn: 'Scopes memory/thread/wavefront & StorageMedium budgets across Rust & Python (including FullPos plans & GRIBX_*/SKYBORN_*/FULLPOS_* env vars), plus the 18-command `gribx` CLI (`info`, `doctor`, `probe-remote`, `catalog`, `ls`, `dump`, `copy`, `filter`, `compare`, `repack`, `nearest`, `count`, `set`, `get-data`, `stats`, `to-netcdf`, `from-netcdf`, `validate`) with TTY preview guards.',
       footZh: '支持跨 Rust 与 Python 的线程/波前及 StorageMedium 介质预算作用域（兼容 FullPos 计划与环境变量），并同步提供带 TTY 预览保护的 18 个零子进程 `gribx` CLI 命令（含 `from-netcdf`、`doctor` 与 `probe-remote`）。'
@@ -436,22 +438,97 @@
     }
   }
 
+  function fallbackCopyText(text) {
+    if (
+      typeof document === 'undefined' ||
+      !document.createElement ||
+      !document.body ||
+      typeof document.execCommand !== 'function'
+    ) {
+      return false;
+    }
+    var textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    textarea.style.opacity = '0';
+    var prevFocus = document.activeElement;
+    document.body.appendChild(textarea);
+    try {
+      textarea.focus();
+      textarea.select();
+      if (typeof textarea.setSelectionRange === 'function') {
+        textarea.setSelectionRange(0, text.length);
+      }
+      return Boolean(document.execCommand('copy'));
+    } catch (e) {
+      return false;
+    } finally {
+      if (textarea.parentNode) {
+        textarea.parentNode.removeChild(textarea);
+      }
+      if (prevFocus && typeof prevFocus.focus === 'function') {
+        try {
+          prevFocus.focus();
+        } catch (e) {}
+      }
+    }
+  }
+
   function copyWithFeedback(btn, text) {
     if (!btn || !text) {
       return;
     }
     var orig = I18N[state.lang]['btn.copy'];
     var copied = I18N[state.lang]['btn.copied'];
-    function flash() {
-      btn.textContent = copied;
-      window.setTimeout(function () {
-        btn.textContent = I18N[state.lang]['btn.copy'] || orig;
+    var copyFailed = I18N[state.lang]['btn.copyFailed'];
+
+    function flash(labelKey, fallbackLabel) {
+      if (btn._copyTimer) {
+        window.clearTimeout(btn._copyTimer);
+      }
+      btn.textContent = (I18N[state.lang] && I18N[state.lang][labelKey]) || fallbackLabel;
+      btn._copyTimer = window.setTimeout(function () {
+        btn.textContent = (I18N[state.lang] && I18N[state.lang]['btn.copy']) || orig;
+        btn._copyTimer = 0;
       }, 1400);
     }
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(flash, flash);
+
+    function onSuccess() {
+      flash('btn.copied', copied);
+    }
+
+    function onFailure() {
+      flash('btn.copyFailed', copyFailed);
+    }
+
+    function tryFallback() {
+      if (fallbackCopyText(text)) {
+        onSuccess();
+      } else {
+        onFailure();
+      }
+    }
+
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === 'function'
+    ) {
+      try {
+        var result = navigator.clipboard.writeText(text);
+        if (result && typeof result.then === 'function') {
+          result.then(onSuccess, tryFallback);
+        } else {
+          onSuccess();
+        }
+      } catch (e) {
+        tryFallback();
+      }
     } else {
-      flash();
+      tryFallback();
     }
   }
 
