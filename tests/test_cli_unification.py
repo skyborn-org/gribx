@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+import importlib.util
 import io
 import json
 import os
@@ -21,6 +22,12 @@ from gribx import cli as gribx_cli
 sys.dont_write_bytecode = True
 
 _REPO_SRC = Path(__file__).resolve().parents[1] / "src"
+
+
+def _has_netcdf_backend() -> bool:
+    return importlib.util.find_spec("xarray") is not None and any(
+        importlib.util.find_spec(mod) is not None for mod in ("netCDF4", "h5netcdf", "scipy")
+    )
 
 
 def _subproc_env() -> dict[str, str]:
@@ -156,8 +163,6 @@ def test_all_json_subcommands_register_pretty_and_emit_indented_json(tmp_path: P
         ["set", str(bundle), "-o", str(set_out), "-s", "centre=kwbc"],
         ["get-data", str(bundle), "-n", "1", "--point-limit", "3"],
         ["stats", str(bundle), "-n", "1"],
-        ["to-netcdf", str(bundle), str(nc_out), "-w", "shortName=t"],
-        ["from-netcdf", str(nc_out), str(from_nc_out)],
         ["validate", str(bundle)],
         ["catalog", "build", str(bundle), "-d", str(db_path)],
         ["catalog", "update", str(db_path)],
@@ -166,6 +171,13 @@ def test_all_json_subcommands_register_pretty_and_emit_indented_json(tmp_path: P
         ["info", str(bundle)],
         ["doctor", "--path", str(tmp_path)],
     ]
+    if _has_netcdf_backend():
+        commands.extend(
+            [
+                ["to-netcdf", str(bundle), str(nc_out), "-w", "shortName=t"],
+                ["from-netcdf", str(nc_out), str(from_nc_out)],
+            ]
+        )
 
     for argv in commands:
         compact = _run_cli(*argv, "--json")
@@ -181,86 +193,111 @@ def test_all_json_subcommands_register_pretty_and_emit_indented_json(tmp_path: P
         assert "  " in pretty.stdout
 
 
-def test_to_netcdf_compression_codecs_and_legacy_integer_shim(tmp_path: Path) -> None:
+def test_to_netcdf_compression_codecs_and_legacy_integer_shim(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Unit-level resolution checks run unconditionally even without optional NetCDF backends.
+    assert gribx_cli._resolve_netcdf_compression("auto", None) == (False, 0)
+    assert gribx_cli._resolve_netcdf_compression("auto", 6) == (True, 6)
+    assert gribx_cli._resolve_netcdf_compression("none", None) == (False, 0)
+    assert gribx_cli._resolve_netcdf_compression("zlib", None) == (True, 4)
+    assert gribx_cli._resolve_netcdf_compression("zlib", 4) == (True, 4)
+    assert capsys.readouterr().err == ""
+
+    assert gribx_cli._resolve_netcdf_compression("4", None) == (True, 4)
+    legacy_err = capsys.readouterr().err
+    assert "deprecated" in legacy_err.lower()
+    assert "--compression zlib --compression-level 4" in legacy_err
+
+    with pytest.raises(ValueError, match="unsupported to-netcdf --compression"):
+        gribx_cli._resolve_netcdf_compression("bogus", None)
+    with pytest.raises(ValueError, match="cannot combine legacy integer"):
+        gribx_cli._resolve_netcdf_compression("4", 6)
+    with pytest.raises(ValueError, match="0..9"):
+        gribx_cli._resolve_netcdf_compression("zlib", 12)
+
     bundle = tmp_path / "nc_src.grib2"
     _write_grib_bundle(bundle, num_messages=2, ni=6, nj=5)
 
-    # 1. Explicit string codec + integer level: --compression zlib --compression-level 4
-    nc_zlib = tmp_path / "out_zlib.nc"
-    p_zlib = _run_cli(
-        "to-netcdf",
-        str(bundle),
-        str(nc_zlib),
-        "-w",
-        "shortName=t",
-        "--compression",
-        "zlib",
-        "--compression-level",
-        "4",
-        "--json",
-    )
-    assert p_zlib.stderr == ""
-    rep_zlib = json.loads(p_zlib.stdout)
-    assert nc_zlib.is_file()
-    assert rep_zlib["bytes_written"] > 0
+    if _has_netcdf_backend():
+        # 1. Explicit string codec + integer level: --compression zlib --compression-level 4
+        nc_zlib = tmp_path / "out_zlib.nc"
+        p_zlib = _run_cli(
+            "to-netcdf",
+            str(bundle),
+            str(nc_zlib),
+            "-w",
+            "shortName=t",
+            "--compression",
+            "zlib",
+            "--compression-level",
+            "4",
+            "--json",
+        )
+        assert p_zlib.stderr == ""
+        rep_zlib = json.loads(p_zlib.stdout)
+        assert nc_zlib.is_file()
+        assert rep_zlib["bytes_written"] > 0
 
-    # 2. Explicit --compression none
-    nc_none = tmp_path / "out_none.nc"
-    p_none = _run_cli(
-        "to-netcdf",
-        str(bundle),
-        str(nc_none),
-        "-w",
-        "shortName=t",
-        "--compression",
-        "none",
-        "--json",
-    )
-    assert p_none.stderr == ""
-    assert nc_none.is_file()
-    assert json.loads(p_none.stdout)["bytes_written"] > 0
+        # 2. Explicit --compression none
+        nc_none = tmp_path / "out_none.nc"
+        p_none = _run_cli(
+            "to-netcdf",
+            str(bundle),
+            str(nc_none),
+            "-w",
+            "shortName=t",
+            "--compression",
+            "none",
+            "--json",
+        )
+        assert p_none.stderr == ""
+        assert nc_none.is_file()
+        assert json.loads(p_none.stdout)["bytes_written"] > 0
 
-    # 3. Legacy integer --compression 4 -> succeeds with deprecation warning on stderr
-    nc_legacy = tmp_path / "out_legacy.nc"
-    p_legacy = _run_cli(
-        "to-netcdf",
-        str(bundle),
-        str(nc_legacy),
-        "-w",
-        "shortName=t",
-        "--compression",
-        "4",
-        "--json",
-    )
-    assert nc_legacy.is_file()
-    assert json.loads(p_legacy.stdout)["bytes_written"] > 0
-    assert "deprecated" in p_legacy.stderr.lower()
-    assert "--compression zlib --compression-level 4" in p_legacy.stderr
+        # 3. Legacy integer --compression 4 -> succeeds with deprecation warning on stderr
+        nc_legacy = tmp_path / "out_legacy.nc"
+        p_legacy = _run_cli(
+            "to-netcdf",
+            str(bundle),
+            str(nc_legacy),
+            "-w",
+            "shortName=t",
+            "--compression",
+            "4",
+            "--json",
+        )
+        assert nc_legacy.is_file()
+        assert json.loads(p_legacy.stdout)["bytes_written"] > 0
+        assert "deprecated" in p_legacy.stderr.lower()
+        assert "--compression zlib --compression-level 4" in p_legacy.stderr
 
-    # 4. Invalid codec and conflicting legacy + explicit level fail cleanly
-    p_bad_codec = _run_cli(
-        "to-netcdf",
-        str(bundle),
-        str(tmp_path / "bad.nc"),
-        "--compression",
-        "bogus",
-        check=False,
-    )
-    assert p_bad_codec.returncode == 1
-    assert "gribx: error:" in p_bad_codec.stderr
+    if importlib.util.find_spec("xarray") is not None:
+        # 4. Invalid codec and conflicting legacy + explicit level fail cleanly
+        p_bad_codec = _run_cli(
+            "to-netcdf",
+            str(bundle),
+            str(tmp_path / "bad.nc"),
+            "--compression",
+            "bogus",
+            check=False,
+        )
+        assert p_bad_codec.returncode == 1
+        assert "gribx: error:" in p_bad_codec.stderr
 
-    p_conflict = _run_cli(
-        "to-netcdf",
-        str(bundle),
-        str(tmp_path / "conflict.nc"),
-        "--compression",
-        "4",
-        "--compression-level",
-        "6",
-        check=False,
-    )
-    assert p_conflict.returncode == 1
-    assert "gribx: error:" in p_conflict.stderr
+        p_conflict = _run_cli(
+            "to-netcdf",
+            str(bundle),
+            str(tmp_path / "conflict.nc"),
+            "--compression",
+            "4",
+            "--compression-level",
+            "6",
+            check=False,
+        )
+        assert p_conflict.returncode == 1
+        assert "gribx: error:" in p_conflict.stderr
 
 
 def test_tty_guard_for_stats_nearest_and_catalog_commands(
@@ -355,13 +392,17 @@ def test_progress_flags_on_long_running_commands(tmp_path: Path) -> None:
 
     # Build catalog first for update test, then test build + update with progress
     cases: list[tuple[list[str], str]] = [
-        (["to-netcdf", str(bundle_a), str(nc_out), "-w", "shortName=t", "--json"], "to-netcdf"),
         (["stats", str(bundle_a), "--json"], "stats"),
         (["validate", str(bundle_a), "--json"], "validate"),
         (["compare", str(bundle_a), str(bundle_b), "--json"], "compare"),
         (["catalog", "build", str(bundle_a), "-d", str(db_path), "--json"], "catalog build"),
         (["catalog", "update", str(db_path), "--json"], "catalog update"),
     ]
+    if _has_netcdf_backend():
+        cases.insert(
+            0,
+            (["to-netcdf", str(bundle_a), str(nc_out), "-w", "shortName=t", "--json"], "to-netcdf"),
+        )
 
     for argv, label in cases:
         # --progress (auto -> line on non-TTY stderr pipe)
