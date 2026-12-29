@@ -1298,7 +1298,7 @@ def test_sync_remote_bounded_concurrency_speedup_and_inline_bypass(tmp_path: Pat
         ds_seq.close()
         ds_par.close()
 
-        # 2. open_remote (sliced pull across prefix + data phases)
+        # 2. open_remote (sliced pull across prefix and data requests)
         state["max_in_flight"] = 0
         ds_slice_seq = gribx.open_remote(
             url,
@@ -1686,3 +1686,260 @@ def test_sync_download_memory_window_bounds_in_flight_buffers(
     assert out_path.read_bytes() == b"".join(msgs)
     assert tracker["max_in_flight"] == window_cap
     assert tracker["max_live_buffers"] <= window_cap
+
+
+def test_http_range_source_reuses_executor_without_client_leak() -> None:
+    n_msgs = 6
+    msgs = [
+        _encode_msg(
+            ni=10,
+            nj=6,
+            short_name="t",
+            level=100 * (i + 1),
+            type_of_level="isobaricInhPa",
+            seed=i + 30,
+        )
+        for i in range(n_msgs)
+    ]
+    pad = b"\x00" * 64
+    parts: list[bytes] = []
+    spans: list[tuple[int, int]] = []
+    off = 0
+    for m in msgs:
+        spans.append((off, len(m)))
+        parts.append(m)
+        off += len(m)
+        parts.append(pad)
+        off += len(pad)
+    blob = b"".join(parts)
+
+    server, _, _, base = _start_mock_server({"/reuse.grib2": blob})
+    url = f"{base}/reuse.grib2"
+    try:
+        # Inline paths (single coalesced range or max_concurrency=1) do not create an executor.
+        with gribx.HttpRangeSource(url, max_concurrency=4) as inline_src:
+            assert inline_src.read_ranges([spans[0]], max_gap_bytes=0) == [msgs[0]]
+            assert inline_src._executor is None
+            assert inline_src.read_ranges(spans, max_gap_bytes=0, max_concurrency=1) == msgs
+            assert inline_src._executor is None
+
+        # 20 repeated parallel read_ranges() calls reuse one executor and bound keep-alive clients.
+        src = gribx.HttpRangeSource(url, max_concurrency=4)
+        first_executor = None
+        for _ in range(20):
+            got = src.read_ranges(spans, max_gap_bytes=0)
+            assert got == msgs
+            assert src._executor is not None
+            if first_executor is None:
+                first_executor = src._executor
+            else:
+                assert src._executor is first_executor
+        assert len(src._client._clients) <= 4
+        assert src._executor_workers == 4
+
+        # Larger per-call concurrency cleanly resizes an idle executor.
+        got_resized = src.read_ranges(spans, max_gap_bytes=0, max_concurrency=6)
+        assert got_resized == msgs
+        assert src._executor is not None
+        assert src._executor is not first_executor
+        assert src._executor_workers == 6
+
+        src.close()
+        assert src._executor is None
+        assert src._executor_workers == 0
+        assert len(src._client._clients) == 0
+        # Repeated close is idempotent.
+        src.close()
+        assert len(src._client._clients) == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_custom_sync_fetcher_defaults_single_threaded_and_honors_explicit_concurrency(
+    tmp_path: Path,
+) -> None:
+    n_msgs = 6
+    msgs = [
+        _encode_msg(
+            ni=10,
+            nj=6,
+            short_name="t",
+            level=100 * (i + 1),
+            type_of_level="isobaricInhPa",
+            seed=i + 40,
+        )
+        for i in range(n_msgs)
+    ]
+    pad = b"\x00" * 64
+    parts: list[bytes] = []
+    entries: list[dict[str, Any]] = []
+    off = 0
+    for i, m in enumerate(msgs):
+        entries.append(
+            {
+                "shortName": "t",
+                "typeOfLevel": "isobaricInhPa",
+                "level": 100 * (i + 1),
+                "_offset": off,
+                "_length": len(m),
+            }
+        )
+        parts.append(m)
+        off += len(m)
+        parts.append(pad)
+        off += len(pad)
+    blob = b"".join(parts)
+
+    main_tid = threading.get_ident()
+    lock = threading.Lock()
+    state: dict[str, Any] = {"in_flight": 0, "max_in_flight": 0, "tids": set()}
+
+    def _reset_state() -> None:
+        with lock:
+            state["in_flight"] = 0
+            state["max_in_flight"] = 0
+            state["tids"] = set()
+
+    def _custom_fetcher(_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
+        assert byte_range is not None
+        with lock:
+            state["in_flight"] += 1
+            state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+            state["tids"].add(threading.get_ident())
+        try:
+            time.sleep(0.025)
+            return blob[byte_range[0] : byte_range[1] + 1]
+        finally:
+            with lock:
+                state["in_flight"] -= 1
+
+    url = "https://example.invalid/custom_fetcher.grib2"
+
+    # 1. open_remote defaults to single-threaded execution for custom sync fetcher.
+    _reset_state()
+    ds_default = gribx.open_remote(url, entries=entries, fetcher=_custom_fetcher, max_gap_bytes=0)
+    assert state["max_in_flight"] == 1
+    assert state["tids"] == {main_tid}
+
+    # 2. download_remote_grib defaults to single-threaded execution for custom sync fetcher.
+    _reset_state()
+    out_default = tmp_path / "custom_default.grib2"
+    st_default = gribx.download_remote_grib(
+        url,
+        out_default,
+        entries=entries,
+        fetcher=_custom_fetcher,
+        max_gap_bytes=0,
+    )
+    assert st_default["written_messages"] == n_msgs
+    assert state["max_in_flight"] == 1
+    assert state["tids"] == {main_tid}
+
+    # 3. Explicit max_concurrency=4 enables parallel execution even with a custom sync fetcher.
+    _reset_state()
+    ds_parallel = gribx.open_remote(
+        url,
+        entries=entries,
+        fetcher=_custom_fetcher,
+        max_gap_bytes=0,
+        max_concurrency=4,
+    )
+    assert state["max_in_flight"] >= 2
+    assert state["max_in_flight"] <= 4
+    np.testing.assert_allclose(ds_parallel["t"].values, ds_default["t"].values, rtol=0.0, atol=0.0)
+    ds_default.close()
+    ds_parallel.close()
+
+    _reset_state()
+    out_parallel = tmp_path / "custom_parallel.grib2"
+    st_parallel = gribx.download_remote_grib(
+        url,
+        out_parallel,
+        entries=entries,
+        fetcher=_custom_fetcher,
+        max_gap_bytes=0,
+        max_concurrency=4,
+    )
+    assert st_parallel["written_messages"] == n_msgs
+    assert out_parallel.read_bytes() == out_default.read_bytes() == b"".join(msgs)
+    assert state["max_in_flight"] >= 2
+    assert state["max_in_flight"] <= 4
+
+    # 4. Invalid explicit max_concurrency is rejected cleanly.
+    with pytest.raises(ValueError, match="max_concurrency"):
+        gribx.open_remote(url, entries=entries, fetcher=_custom_fetcher, max_concurrency=0)
+    with pytest.raises(ValueError, match="max_concurrency"):
+        gribx.download_remote_grib(
+            url, tmp_path / "bad_conc.grib2", entries=entries, fetcher=_custom_fetcher, max_concurrency=-1
+        )
+    with pytest.raises(TypeError, match="max_concurrency"):
+        gribx.open_remote(url, entries=entries, fetcher=_custom_fetcher, max_concurrency=True)
+    with pytest.raises(ValueError, match="max_concurrency"):
+        gribx.HttpRangeSource(url, max_concurrency=0)
+
+
+def test_keepalive_pool_and_http_range_source_close_safety() -> None:
+    msg_a = _encode_msg(ni=8, nj=5, short_name="t", level=500, type_of_level="isobaricInhPa", seed=51)
+    msg_b = _encode_msg(ni=8, nj=5, short_name="t", level=850, type_of_level="isobaricInhPa", seed=52)
+    pad = b"\x00" * 64
+    blob = msg_a + pad + msg_b
+    spans = [(0, len(msg_a)), (len(msg_a) + len(pad), len(msg_b))]
+    server, _, _, base = _start_mock_server({"/close_safety.grib2": blob})
+    url = f"{base}/close_safety.grib2"
+    try:
+        # 1. Pool rejects requests after close() and never leaks clients under concurrent close().
+        pool = gribx_remote._ThreadSafeHttpKeepAlivePool(timeout=5.0, allow_env_proxy=False)
+        barrier = threading.Barrier(5)
+        errors: list[BaseException] = []
+        err_lock = threading.Lock()
+
+        def _worker() -> None:
+            barrier.wait()
+            for _ in range(10):
+                try:
+                    pool._get_client()
+                except RuntimeError:
+                    return
+                except BaseException as exc:
+                    with err_lock:
+                        errors.append(exc)
+                    return
+
+        threads = [threading.Thread(target=_worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        barrier.wait()
+        pool.close()
+        for t in threads:
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+
+        assert errors == []
+        assert len(pool._clients) == 0
+        with pytest.raises(RuntimeError, match="closed"):
+            pool._get_client()
+        with pytest.raises(RuntimeError, match="closed"):
+            pool.fetch_with_meta(url, (0, 3))
+        assert len(pool._clients) == 0
+        pool.close()
+
+        # 2. HttpRangeSource shuts down executor & pool and rejects subsequent reads cleanly.
+        src = gribx.HttpRangeSource(url, max_concurrency=4)
+        assert src.read_ranges(spans, max_gap_bytes=0) == [msg_a, msg_b]
+        assert src._executor is not None
+        assert len(src._client._clients) >= 1
+        src.close()
+        assert src._executor is None
+        assert len(src._client._clients) == 0
+        with pytest.raises(RuntimeError, match="closed"):
+            src.read_ranges(spans, max_gap_bytes=0)
+        with pytest.raises(RuntimeError, match="closed"):
+            src.read_range(0, len(msg_a))
+        with pytest.raises(RuntimeError, match="closed"):
+            src(url, (0, len(msg_a) - 1))
+        assert src._executor is None
+        assert len(src._client._clients) == 0
+    finally:
+        server.shutdown()
+        server.server_close()
