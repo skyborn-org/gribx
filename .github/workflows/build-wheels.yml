@@ -265,6 +265,7 @@ jobs:
           if-no-files-found: error
 
   build_macos:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     needs: [preflight]
     name: Build macOS wheels (${{ matrix.target }})
     runs-on: ${{ matrix.runs-on }}
@@ -386,6 +387,7 @@ jobs:
           if-no-files-found: error
 
   build_windows:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     needs: [preflight]
     name: Build Windows wheels (win_amd64)
     runs-on: windows-latest
