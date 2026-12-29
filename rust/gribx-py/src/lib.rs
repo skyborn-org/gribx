@@ -4956,6 +4956,257 @@ impl Drop for GribIndex {
     }
 }
 
+const GRIB_INDEX_MAX_PREVIEW: usize = 12;
+const GRIB_INDEX_MAX_SUMMARY: usize = 10;
+
+const GRIB_INDEX_HTML_STYLE: &str = "<style>\
+.gx-card{font-family:var(--jp-ui-font-family,system-ui,-apple-system,sans-serif);font-size:13px;line-height:1.45;color:var(--jp-ui-font-color1,inherit);background:var(--jp-layout-color1,transparent);border:1px solid var(--jp-border-color2,rgba(128,128,128,0.32));border-left:3px solid var(--jp-brand-color1,#2b6cb0);border-radius:6px;margin:6px 0;max-width:880px;overflow:hidden;}\
+.gx-header{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:8px 12px;background:var(--jp-layout-color2,rgba(128,128,128,0.08));border-bottom:1px solid var(--jp-border-color2,rgba(128,128,128,0.24));}\
+.gx-title{font-weight:600;font-family:var(--jp-code-font-family,ui-monospace,SFMono-Regular,monospace);}\
+.gx-badge{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px;font-family:var(--jp-code-font-family,ui-monospace,SFMono-Regular,monospace);background:var(--jp-layout-color3,rgba(128,128,128,0.16));color:var(--jp-ui-font-color1,inherit);}\
+.gx-body{padding:8px 12px;}\
+.gx-kv{display:grid;grid-template-columns:max-content 1fr;gap:3px 14px;margin:0 0 6px 0;}\
+.gx-kv dt{font-weight:600;color:var(--jp-ui-font-color2,rgba(128,128,128,0.9));}\
+.gx-kv dd{margin:0;font-family:var(--jp-code-font-family,ui-monospace,SFMono-Regular,monospace);word-break:break-word;}\
+.gx-section{margin-top:6px;}\
+.gx-section summary{cursor:pointer;font-weight:600;color:var(--jp-ui-font-color2,rgba(128,128,128,0.9));user-select:none;}\
+.gx-table{width:100%;border-collapse:collapse;margin-top:4px;font-size:12px;}\
+.gx-table th,.gx-table td{text-align:left;padding:3px 8px;border-bottom:1px solid var(--jp-border-color3,rgba(128,128,128,0.18));font-family:var(--jp-code-font-family,ui-monospace,SFMono-Regular,monospace);word-break:break-word;}\
+.gx-table th{font-weight:600;color:var(--jp-ui-font-color2,rgba(128,128,128,0.9));}\
+.gx-muted{color:var(--jp-ui-font-color2,rgba(128,128,128,0.85));font-style:italic;}\
+</style>";
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn format_step_value(step: &gribx_registry::StepValue) -> String {
+    match step {
+        gribx_registry::StepValue::Int(v) => v.to_string(),
+        gribx_registry::StepValue::Text(s) => s.clone(),
+        gribx_registry::StepValue::Unavailable => "?".to_string(),
+    }
+}
+
+fn format_bounded_set(items: &std::collections::BTreeSet<String>, max_items: usize) -> String {
+    if items.is_empty() {
+        return "(none)".to_string();
+    }
+    let mut parts: Vec<&str> = items.iter().take(max_items).map(String::as_str).collect();
+    let rem = items.len().saturating_sub(max_items);
+    let mut out = parts.join(", ");
+    if rem > 0 {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!(", ... (+{rem} more)"));
+    }
+    parts.clear();
+    out
+}
+
+fn collect_grib_index_summary(
+    metas: &[SubmessageMeta],
+) -> (
+    std::collections::BTreeSet<u8>,
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<i64>,
+) {
+    let mut editions = std::collections::BTreeSet::new();
+    let mut short_names = std::collections::BTreeSet::new();
+    let mut level_types = std::collections::BTreeSet::new();
+    let mut grid_types = std::collections::BTreeSet::new();
+    let mut dates = std::collections::BTreeSet::new();
+    for meta in metas {
+        editions.insert(meta.resolved.edition);
+        if !meta.resolved.short_name.is_empty() {
+            short_names.insert(meta.resolved.short_name.clone());
+        }
+        if !meta.resolved.type_of_level.is_empty() {
+            level_types.insert(meta.resolved.type_of_level.clone());
+        }
+        if !meta.grid.grid_type.is_empty() {
+            grid_types.insert(meta.grid.grid_type.clone());
+        }
+        if meta.resolved.data_date > 0 {
+            dates.insert(meta.resolved.data_date);
+        }
+    }
+    (editions, short_names, level_types, grid_types, dates)
+}
+
+fn format_date_set(dates: &std::collections::BTreeSet<i64>) -> String {
+    if dates.is_empty() {
+        return "(none)".to_string();
+    }
+    if dates.len() <= 6 {
+        return dates
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    let first = dates.iter().next().copied().unwrap_or(0);
+    let last = dates.iter().next_back().copied().unwrap_or(0);
+    format!("{first} .. {last} ({} unique)", dates.len())
+}
+
+fn format_edition_badge(editions: &std::collections::BTreeSet<u8>) -> Option<String> {
+    if editions.is_empty() {
+        return None;
+    }
+    let joined = editions
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join("/");
+    Some(format!("GRIB{joined}"))
+}
+
+fn render_grib_index_text(metas: &[SubmessageMeta]) -> String {
+    use std::fmt::Write as _;
+
+    let total = metas.len();
+    if total == 0 {
+        return "<gribx.GribIndex (0 messages)>\n  (empty GribIndex)".to_string();
+    }
+    let (editions, short_names, level_types, grid_types, dates) = collect_grib_index_summary(metas);
+    let mut out = String::new();
+    if let Some(ed) = format_edition_badge(&editions) {
+        let _ = writeln!(out, "<gribx.GribIndex ({total} messages, {ed})>");
+    } else {
+        let _ = writeln!(out, "<gribx.GribIndex ({total} messages)>");
+    }
+    let _ = writeln!(
+        out,
+        "  shortName   : {}",
+        format_bounded_set(&short_names, GRIB_INDEX_MAX_SUMMARY)
+    );
+    let _ = writeln!(
+        out,
+        "  typeOfLevel : {}",
+        format_bounded_set(&level_types, GRIB_INDEX_MAX_SUMMARY)
+    );
+    let _ = writeln!(out, "  dataDate    : {}", format_date_set(&dates));
+    let _ = writeln!(
+        out,
+        "  gridType    : {}",
+        format_bounded_set(&grid_types, GRIB_INDEX_MAX_SUMMARY)
+    );
+    let show_n = total.min(GRIB_INDEX_MAX_PREVIEW);
+    let _ = writeln!(out, "  Messages (showing {show_n} of {total}):");
+    for (idx, meta) in metas.iter().take(show_n).enumerate() {
+        let step_s = format_step_value(&meta.resolved.end_step);
+        let _ = writeln!(
+            out,
+            "    {idx}  {}  {}  {}  {}  step={step_s}  {} ({} pts)",
+            meta.resolved.short_name,
+            meta.resolved.type_of_level,
+            meta.resolved.level,
+            meta.resolved.data_date,
+            meta.grid.grid_type,
+            meta.grid.number_of_points,
+        );
+    }
+    if total > show_n {
+        let _ = writeln!(out, "    ... ({} more)", total.saturating_sub(show_n));
+    }
+    if out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+fn render_grib_index_html(metas: &[SubmessageMeta]) -> String {
+    use std::fmt::Write as _;
+
+    let total = metas.len();
+    let mut out = String::from(GRIB_INDEX_HTML_STYLE);
+    out.push_str(
+        "<div class='gx-card'><div class='gx-header'><span class='gx-title'>gribx.GribIndex</span>",
+    );
+    let _ = write!(out, "<span class='gx-badge'>{total} messages</span>");
+    if total == 0 {
+        out.push_str(
+            "</div><div class='gx-body'><div class='gx-muted'>(empty GribIndex)</div></div></div>",
+        );
+        return out;
+    }
+    let (editions, short_names, level_types, grid_types, dates) = collect_grib_index_summary(metas);
+    if let Some(ed) = format_edition_badge(&editions) {
+        let _ = write!(out, "<span class='gx-badge'>{}</span>", escape_html(&ed));
+    }
+    out.push_str("</div><div class='gx-body'><dl class='gx-kv'>");
+    let kv_rows = [
+        (
+            "shortName",
+            format_bounded_set(&short_names, GRIB_INDEX_MAX_SUMMARY),
+        ),
+        (
+            "typeOfLevel",
+            format_bounded_set(&level_types, GRIB_INDEX_MAX_SUMMARY),
+        ),
+        ("dataDate", format_date_set(&dates)),
+        (
+            "gridType",
+            format_bounded_set(&grid_types, GRIB_INDEX_MAX_SUMMARY),
+        ),
+    ];
+    for (k, v) in kv_rows {
+        let _ = write!(
+            out,
+            "<dt>{}</dt><dd>{}</dd>",
+            escape_html(k),
+            escape_html(&v)
+        );
+    }
+    out.push_str("</dl>");
+    let show_n = total.min(GRIB_INDEX_MAX_PREVIEW);
+    let _ = write!(
+        out,
+        "<details class='gx-section' open><summary>Messages (showing {show_n} of {total})</summary>"
+    );
+    out.push_str(
+        "<table class='gx-table'><thead><tr>\
+         <th>#</th><th>shortName</th><th>typeOfLevel</th><th>level</th>\
+         <th>dataDate</th><th>endStep</th><th>gridType</th><th>points</th>\
+         </tr></thead><tbody>",
+    );
+    for (idx, meta) in metas.iter().take(show_n).enumerate() {
+        let step_s = format_step_value(&meta.resolved.end_step);
+        let _ = write!(
+            out,
+            "<tr><td>{idx}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            escape_html(&meta.resolved.short_name),
+            escape_html(&meta.resolved.type_of_level),
+            meta.resolved.level,
+            meta.resolved.data_date,
+            escape_html(&step_s),
+            escape_html(&meta.grid.grid_type),
+            meta.grid.number_of_points,
+        );
+    }
+    if total > show_n {
+        let _ = write!(
+            out,
+            "<tr><td colspan='8' class='gx-muted'>... ({} more)</td></tr>",
+            total.saturating_sub(show_n)
+        );
+    }
+    out.push_str("</tbody></table></details></div></div>");
+    out
+}
+
 fn normalize_uuid_hex(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Ok(bytes) = parse_uuid_hex(trimmed) {
@@ -6189,6 +6440,14 @@ impl GribIndex {
 
     fn __len__(&self) -> usize {
         self.metas.len()
+    }
+
+    fn __repr__(&self) -> String {
+        render_grib_index_text(&self.metas)
+    }
+
+    fn _repr_html_(&self) -> String {
+        render_grib_index_html(&self.metas)
     }
 
     fn metadata<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
