@@ -154,8 +154,8 @@ pre-commit run --all-files
 Run static checks locally with bytecode disabled and no on-disk caches; run heavy Rust/wheel/pytest suites in a clean temporary workspace or RAM disk (on macOS use `tools/with_ramdisk.sh`, then `--clean` / `--eject`):
 
 ```bash
-# 1. Diff-aware local verification (auto-selects Python/Rust checks from git diff)
-PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py
+# 1. Diff-aware local verification (auto-selects Python/Rust checks from git diff; skip local pytest on macOS)
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --no-pytest --ramdisk
 
 # 2. Full CI-parity hygiene gate (Ruff on src tests tools .github/scripts,
 #    Mypy 3.10 & 3.12 on src/gribx tools, actionlint, guardrails & CPD <= 0.3%)
@@ -164,14 +164,14 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene
 # 3. Full CI-parity Rust quality gate (workspace + fuzz cargo fmt,
 #    --all-features rustdoc -D warnings, Clippy Tier 1 & 2 across default,
 #    --all-features, --no-default-features, and fuzz/Cargo.toml)
-PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --rust-quality
-
-# 4. Rust workspace tests (incl. proptest) & Python pytest (zero bytecode, no cacheprovider)
-RUSTFLAGS="-D warnings" PROPTEST_CASES=128 cargo test --profile fast-test --workspace --exclude gribx-py --offline
-PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider
-
-# 5. macOS RAM-disk wrapper for zero-SSD-write local Rust checks
 PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --rust-quality --ramdisk
+
+# 4. Rust workspace tests (via RAM disk on macOS) & pytest (Linux/Windows or remote compute node)
+RUSTFLAGS="-D warnings" PROPTEST_CASES=128 ./tools/with_ramdisk.sh cargo test --profile fast-test --workspace --exclude gribx-py --offline
+# On Linux/Windows or remote compute node (avoid running pytest locally on macOS):
+# PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider
+
+# 5. Eject macOS RAM disk when finished
 tools/with_ramdisk.sh --eject
 ```
 
