@@ -14,13 +14,14 @@ import re
 import signal
 import sys
 import tempfile
+import time
 from urllib.parse import urlsplit
 from contextlib import contextmanager
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from . import GribIndex, encode_grib1_message, encode_grib2_message
+from . import GribIndex, __version__, encode_grib1_message, encode_grib2_message
 from ._query_utils import split_top_level_commas as _split_top_level_commas
 from .fieldlist import _extract_single_grib2_submessage
 from .filter import check_grib, compare_grib, filter_grib, inspect_grib, repack_grib
@@ -55,9 +56,65 @@ class TtyGuardConfig:
     get_data_max_messages: int = 1
     get_data_max_points: int = 40
     probe_remote_max_messages: int = 50
+    stats_max_messages: int = 50
+    nearest_max_messages: int = 20
+    catalog_ls_max_rows: int = 50
+    catalog_query_max_rows: int = 50
 
 
 DEFAULT_TTY_GUARD_CONFIG = TtyGuardConfig()
+
+
+@dataclass(frozen=True)
+class SubcommandSpec:
+    """Declarative capability traits attached uniformly to each CLI subcommand."""
+
+    json_output: bool = False
+    json_sort_keys: bool = False
+    tty_preview: bool = False
+    tty_config_field: str | None = None
+    progress: bool = False
+    compression_kind: Literal["none", "grib", "netcdf"] = "none"
+
+
+SUBCOMMAND_SPECS: dict[str, SubcommandSpec] = {
+    "ls": SubcommandSpec(json_output=True, tty_preview=True, tty_config_field="ls_max_messages"),
+    "dump": SubcommandSpec(json_output=True, tty_preview=True, tty_config_field="dump_max_messages"),
+    "copy": SubcommandSpec(json_output=True, progress=True, compression_kind="grib"),
+    "filter": SubcommandSpec(json_output=True, progress=True, compression_kind="grib"),
+    "compare": SubcommandSpec(json_output=True, progress=True),
+    "repack": SubcommandSpec(json_output=True, progress=True, compression_kind="grib"),
+    "nearest": SubcommandSpec(
+        json_output=True, tty_preview=True, tty_config_field="nearest_max_messages"
+    ),
+    "count": SubcommandSpec(json_output=True),
+    "set": SubcommandSpec(json_output=True, progress=True, compression_kind="grib"),
+    "get-data": SubcommandSpec(
+        json_output=True, tty_preview=True, tty_config_field="get_data_max_messages"
+    ),
+    "stats": SubcommandSpec(
+        json_output=True, tty_preview=True, tty_config_field="stats_max_messages", progress=True
+    ),
+    "to-netcdf": SubcommandSpec(json_output=True, progress=True, compression_kind="netcdf"),
+    "from-netcdf": SubcommandSpec(json_output=True, progress=True, compression_kind="grib"),
+    "validate": SubcommandSpec(json_output=True, progress=True),
+    "catalog build": SubcommandSpec(json_output=True, progress=True),
+    "catalog update": SubcommandSpec(json_output=True, progress=True),
+    "catalog ls": SubcommandSpec(
+        json_output=True, tty_preview=True, tty_config_field="catalog_ls_max_rows"
+    ),
+    "catalog query": SubcommandSpec(
+        json_output=True, tty_preview=True, tty_config_field="catalog_query_max_rows"
+    ),
+    "info": SubcommandSpec(json_output=True),
+    "doctor": SubcommandSpec(json_output=True, json_sort_keys=True),
+    "probe-remote": SubcommandSpec(
+        json_output=True,
+        json_sort_keys=True,
+        tty_preview=True,
+        tty_config_field="probe_remote_max_messages",
+    ),
+}
 
 
 def _is_interactive_stdout(output_path: str | None = None) -> bool:
@@ -84,6 +141,25 @@ def _resolve_tty_message_limit(
     return max_preview + 1, max_preview
 
 
+def _resolve_command_tty_limit(
+    command: str,
+    explicit_limit: int | None,
+    *,
+    show_all: bool,
+    output_path: str | None,
+) -> tuple[int | None, int | None]:
+    spec = SUBCOMMAND_SPECS[command]
+    if not spec.tty_preview or spec.tty_config_field is None:
+        return explicit_limit, None
+    max_preview = int(getattr(DEFAULT_TTY_GUARD_CONFIG, spec.tty_config_field))
+    return _resolve_tty_message_limit(
+        explicit_limit,
+        show_all=show_all,
+        output_path=output_path,
+        max_preview=max_preview,
+    )
+
+
 def _apply_tty_record_cap(
     records: list[dict[str, Any]],
     tty_cap: int | None,
@@ -95,6 +171,120 @@ def _apply_tty_record_cap(
 
 def _emit_tty_hint(message: str) -> None:
     sys.stderr.write(message if message.endswith("\n") else message + "\n")
+
+
+def _emit_tty_preview_hint(
+    tty_cap: int | None,
+    *,
+    unit: str = "messages",
+    limit_flag: str = "-n/--limit <N>",
+) -> None:
+    if tty_cap is None:
+        return
+    _emit_tty_hint(
+        f"gribx: interactive TTY preview capped at {tty_cap} {unit}; "
+        f"pass {limit_flag} or --all (or pipe output) to view all."
+    )
+
+
+def _format_json(
+    payload: Any,
+    args: argparse.Namespace,
+    *,
+    sort_keys: bool = False,
+) -> str:
+    return json.dumps(
+        payload,
+        indent=2 if getattr(args, "pretty", False) else None,
+        sort_keys=sort_keys,
+    )
+
+
+class _CliProgressReporter:
+    """Lightweight stderr progress reporter matching Rust ProgressReporter semantics."""
+
+    def __init__(
+        self,
+        label: str,
+        mode: bool | Literal["auto", "tty", "line", "off"],
+        *,
+        total: int | None = None,
+        target_name: str | None = None,
+    ) -> None:
+        self._label = label
+        self._total = total
+        self._target = Path(target_name).name if target_name else None
+        self._start = time.monotonic()
+        self._last_draw: float | None = None
+        self._pid = os.getpid()
+        self._finished = False
+
+        env_raw = os.environ.get("GRIBX_PROGRESS", "").strip().lower()
+        effective_req: str
+        if mode is False or mode == "off" or env_raw in ("off", "0", "false", "no", "none"):
+            effective_req = "off"
+        elif env_raw in ("tty", "line"):
+            effective_req = env_raw
+        elif mode is True or mode == "auto":
+            effective_req = "auto"
+        else:
+            effective_req = str(mode)
+
+        if effective_req == "off":
+            self._mode = "off"
+            self._finished = True
+        elif effective_req == "tty":
+            self._mode = "tty"
+        elif effective_req == "line":
+            self._mode = "line"
+        else:
+            isatty = getattr(sys.stderr, "isatty", None)
+            is_tty = bool(isatty()) if callable(isatty) else False
+            term_dumb = os.environ.get("TERM", "").strip().lower() == "dumb"
+            self._mode = "tty" if (is_tty and not term_dumb) else "line"
+
+    def _format(self, done_count: int, *, done: bool) -> str:
+        bar_width = 24
+        if self._total is not None:
+            if self._total == 0:
+                frac = 1.0 if done else 0.0
+            else:
+                frac = max(0.0, min(1.0, done_count / self._total))
+            filled = min(bar_width, round(frac * bar_width))
+            count_part = f"{done_count}/{self._total} msg ({frac * 100.0:.1f}%)"
+        else:
+            filled = bar_width
+            count_part = f"{done_count} msg"
+        bar = "#" * filled + "-" * (bar_width - filled)
+        elapsed = time.monotonic() - self._start
+        eta_part = "ETA=done" if done else f"elapsed={int(elapsed // 60):02d}:{int(elapsed % 60):02d}"
+        body = f"{self._label:<5}  [{bar}] {count_part} | {eta_part}"
+        if self._mode == "line":
+            prefix = f"[pid={self._pid}] "
+            if self._target:
+                prefix += f"{self._target} "
+            return f"{prefix}{body}\n"
+        target_prefix = f"{self._target} " if self._target else "  "
+        suffix = "\n" if done else ""
+        return f"\r\x1b[2K{target_prefix}{body}{suffix}"
+
+    def update(self, done_count: int) -> None:
+        if self._mode == "off" or self._finished:
+            return
+        now = time.monotonic()
+        throttle = 0.1 if self._mode == "tty" else 2.0
+        if self._last_draw is not None and (now - self._last_draw) < throttle:
+            return
+        self._last_draw = now
+        sys.stderr.write(self._format(done_count, done=False))
+        sys.stderr.flush()
+
+    def finish(self, done_count: int) -> None:
+        if self._mode == "off" or self._finished:
+            return
+        self._finished = True
+        sys.stderr.write(self._format(done_count, done=True))
+        sys.stderr.flush()
 
 
 def _install_sigpipe_handler() -> None:
@@ -282,11 +472,11 @@ def _format_cell(val: Any) -> str:
 
 def _cmd_ls(args: argparse.Namespace) -> int:
     keys = [k.strip() for k in args.keys.split(",") if k.strip()] if args.keys else _DEFAULT_LS_KEYS
-    query_limit, tty_cap = _resolve_tty_message_limit(
+    query_limit, tty_cap = _resolve_command_tty_limit(
+        "ls",
         args.limit,
         show_all=args.all,
         output_path=None,
-        max_preview=DEFAULT_TTY_GUARD_CONFIG.ls_max_messages,
     )
     records = inspect_grib(
         args.path,
@@ -297,12 +487,9 @@ def _cmd_ls(args: argparse.Namespace) -> int:
     )
     records, truncated = _apply_tty_record_cap(records, tty_cap)
     if args.json:
-        _write_line(json.dumps(records, indent=2 if args.pretty else None))
+        _write_line(_format_json(records, args))
         if truncated:
-            _emit_tty_hint(
-                f"gribx: interactive TTY preview capped at {tty_cap} messages; "
-                "pass -n/--limit <N> or --all (or pipe output) to view all."
-            )
+            _emit_tty_preview_hint(tty_cap)
         return 0
 
     if not records:
@@ -323,20 +510,17 @@ def _cmd_ls(args: argparse.Namespace) -> int:
     for row in rows:
         _write_line("  ".join(cell.ljust(widths[k]) for k, cell in zip(keys, row)))
     if truncated:
-        _emit_tty_hint(
-            f"gribx: interactive TTY preview capped at {tty_cap} messages; "
-            "pass -n/--limit <N> or --all (or pipe output) to view all."
-        )
+        _emit_tty_preview_hint(tty_cap)
     return 0
 
 
 def _cmd_dump(args: argparse.Namespace) -> int:
     keys = [k.strip() for k in args.keys.split(",") if k.strip()] if args.keys else None
-    query_limit, tty_cap = _resolve_tty_message_limit(
+    query_limit, tty_cap = _resolve_command_tty_limit(
+        "dump",
         args.limit,
         show_all=args.all,
         output_path=None,
-        max_preview=DEFAULT_TTY_GUARD_CONFIG.dump_max_messages,
     )
     records = inspect_grib(
         args.path,
@@ -364,12 +548,9 @@ def _cmd_dump(args: argparse.Namespace) -> int:
             }
 
     if args.json:
-        _write_line(json.dumps(records, indent=2))
+        _write_line(_format_json(records, args))
         if truncated:
-            _emit_tty_hint(
-                f"gribx: interactive TTY preview capped at {tty_cap} messages; "
-                "pass -n/--limit <N> or --all (or pipe output) to view all."
-            )
+            _emit_tty_preview_hint(tty_cap)
         return 0
 
     for i, rec in enumerate(records):
@@ -379,10 +560,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         for k, v in rec.items():
             _write_line(f"  {k}: {v}")
     if truncated:
-        _emit_tty_hint(
-            f"gribx: interactive TTY preview capped at {tty_cap} messages; "
-            "pass -n/--limit <N> or --all (or pipe output) to view all."
-        )
+        _emit_tty_preview_hint(tty_cap)
     return 0
 
 
@@ -412,7 +590,7 @@ def _cmd_copy(args: argparse.Namespace) -> int:
         progress=_resolve_cli_progress(args),
     )
     if args.json:
-        _write_line(json.dumps(rep, indent=2))
+        _write_line(_format_json(rep, args))
     elif not args.quiet:
         _write_line(
             f"Copied {rep['written_messages']}/{rep['total_messages']} messages "
@@ -511,7 +689,7 @@ def _cmd_filter(args: argparse.Namespace) -> int:
     for line in rep.get("printed", []):
         _write_line(line)
     if args.json:
-        _write_line(json.dumps(rep, indent=2))
+        _write_line(_format_json(rep, args))
     return 0
 
 
@@ -526,9 +704,10 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         check_metadata=not args.no_metadata,
         check_packing=args.check_packing,
         workers=args.workers,
+        progress=_resolve_cli_progress(args),
     )
     if args.json:
-        _write_line(json.dumps(rep, indent=2))
+        _write_line(_format_json(rep, args))
     else:
         status = "EQUAL" if rep["is_equal"] else "DIFFERENT"
         _write_line(
@@ -560,7 +739,7 @@ def _cmd_repack(args: argparse.Namespace) -> int:
         progress=_resolve_cli_progress(args),
     )
     if args.json:
-        _write_line(json.dumps(rep, indent=2))
+        _write_line(_format_json(rep, args))
     elif not args.quiet:
         _write_line(
             f"Repacked {rep['written_messages']} messages ({rep['bytes_written']} bytes) -> {args.output_path}"
@@ -573,6 +752,8 @@ def _cmd_nearest(args: argparse.Namespace) -> int:
 
     where_clauses = _normalize_where_clauses(args.where)
     idx = GribIndex.open(args.path, skip_corrupted=args.skip_corrupted)
+    tty_cap: int | None = None
+    truncated = False
     if args.index is not None:
         if args.index < 0 or args.index >= len(idx):
             raise IndexError(f"message index {args.index} out of range (len={len(idx)})")
@@ -590,10 +771,16 @@ def _cmd_nearest(args: argparse.Namespace) -> int:
             }
         ]
     else:
+        query_limit, tty_cap = _resolve_command_tty_limit(
+            "nearest",
+            args.limit,
+            show_all=args.all,
+            output_path=args.output,
+        )
         records = inspect_grib(
             args.path,
             where=where_clauses,
-            limit=args.limit,
+            limit=query_limit,
             include_keys=[
                 "msg_index",
                 "shortName",
@@ -606,6 +793,7 @@ def _cmd_nearest(args: argparse.Namespace) -> int:
             ],
             skip_corrupted=args.skip_corrupted,
         )
+        records, truncated = _apply_tty_record_cap(records, tty_cap)
 
     if args.lsm_self:
         resolved_lsm: Any = True
@@ -647,7 +835,9 @@ def _cmd_nearest(args: argparse.Namespace) -> int:
         )
 
     if args.json:
-        _emit_output(json.dumps(results, indent=2 if args.pretty else None), args.output)
+        _emit_output(_format_json(results, args), args.output)
+        if truncated:
+            _emit_tty_preview_hint(tty_cap)
         return 0
 
     lines: list[str] = []
@@ -664,6 +854,8 @@ def _cmd_nearest(args: argparse.Namespace) -> int:
                 f"{val_str:>16s}  {pt['distance_km']:>11.3f}  {pt['bearing_deg']:>11.2f}"
             )
     _emit_output("\n".join(lines), args.output)
+    if truncated:
+        _emit_tty_preview_hint(tty_cap)
     return 0
 
 
@@ -684,7 +876,7 @@ def _cmd_count(args: argparse.Namespace) -> int:
 
     if args.json:
         payload = {"count": total, "files": file_counts}
-        _emit_output(json.dumps(payload, indent=2), args.output)
+        _emit_output(_format_json(payload, args), args.output)
     else:
         _emit_output(str(total), args.output)
     return 0
@@ -803,7 +995,7 @@ def _cmd_set(args: argparse.Namespace) -> int:
         "output_file": str(output_path),
     }
     if args.json:
-        _write_line(json.dumps(report, indent=2))
+        _write_line(_format_json(report, args))
     elif not args.quiet:
         _write_line(
             f"Updated {modified_count}/{written_count} messages "
@@ -838,11 +1030,11 @@ def _flatten_grid_coords(gcoords: dict[str, Any], j_consec: bool = False) -> tup
 
 def _cmd_get_data(args: argparse.Namespace) -> int:
     where_clauses = _normalize_where_clauses(args.where)
-    query_limit, tty_msg_cap = _resolve_tty_message_limit(
+    query_limit, tty_msg_cap = _resolve_command_tty_limit(
+        "get-data",
         args.limit,
         show_all=args.all,
         output_path=args.output,
-        max_preview=DEFAULT_TTY_GUARD_CONFIG.get_data_max_messages,
     )
     tty_pt_cap = (
         None
@@ -924,7 +1116,7 @@ def _cmd_get_data(args: argparse.Namespace) -> int:
                 text_lines.append(f"{la:9.4f}  {lo:10.4f}  {v_str}")
 
     if args.json:
-        _emit_output(json.dumps(json_msgs, indent=2), args.output)
+        _emit_output(_format_json(json_msgs, args), args.output)
     else:
         _emit_output("\n".join(text_lines), args.output)
     if msg_truncated or pts_truncated:
@@ -941,17 +1133,30 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     import numpy as np
 
     where_clauses = _normalize_where_clauses(args.where)
+    query_limit, tty_cap = _resolve_command_tty_limit(
+        "stats",
+        args.limit,
+        show_all=args.all,
+        output_path=args.output,
+    )
     records = inspect_grib(
         args.path,
         where=where_clauses,
-        limit=args.limit,
+        limit=query_limit,
         include_keys=["msg_index", "shortName", "typeOfLevel", "level", "dataDate", "dataTime", "step"],
         skip_corrupted=args.skip_corrupted,
     )
+    records, truncated = _apply_tty_record_cap(records, tty_cap)
     idx = GribIndex.open(args.path, skip_corrupted=args.skip_corrupted)
+    progress = _CliProgressReporter(
+        "STATS",
+        _resolve_cli_progress(args),
+        total=len(records),
+        target_name=args.path,
+    )
 
     stats_rows: list[dict[str, Any]] = []
-    for rec in records:
+    for i, rec in enumerate(records, start=1):
         msg_idx = int(rec["msg_index"])
         arr = idx.decode_one(msg_idx, dtype="float64", apply_alternative_row_scan=True)
         finite = arr[np.isfinite(arr)]
@@ -975,9 +1180,13 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                 "std": float(np.std(finite)) if n_finite else None,
             }
         )
+        progress.update(i)
+    progress.finish(len(stats_rows))
 
     if args.json:
-        _emit_output(json.dumps(stats_rows, indent=2), args.output)
+        _emit_output(_format_json(stats_rows, args), args.output)
+        if truncated:
+            _emit_tty_preview_hint(tty_cap)
         return 0
 
     if not stats_rows:
@@ -1008,6 +1217,8 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     for row in str_rows:
         lines.append("  ".join(cell.ljust(widths[c]) for c, cell in zip(cols, row)))
     _emit_output("\n".join(lines), args.output)
+    if truncated:
+        _emit_tty_preview_hint(tty_cap)
     return 0
 
 
@@ -1050,6 +1261,48 @@ def _try_extract_simple_fbk(clauses: Sequence[str] | None) -> dict[str, Any] | N
     return fbk
 
 
+def _resolve_netcdf_compression(args: argparse.Namespace) -> tuple[str, int | None]:
+    raw = getattr(args, "compression", "auto")
+    level: int | None = getattr(args, "compression_level", None)
+    if raw is None:
+        codec = "auto"
+    else:
+        text = str(raw).strip().lower()
+        if text in ("auto", "none", "zlib"):
+            codec = text
+        elif _INT_RE.match(text):
+            legacy_level = int(text)
+            if legacy_level < 0 or legacy_level > 9:
+                raise ValueError(
+                    f"--compression integer level must be in [0, 9], got {legacy_level}"
+                )
+            sys.stderr.write(
+                "gribx: warning: passing an integer to --compression is deprecated; "
+                f"use --compression zlib --compression-level {legacy_level} instead.\n"
+            )
+            if level is not None and level != legacy_level:
+                raise ValueError(
+                    f"conflicting legacy --compression {legacy_level} and --compression-level {level}"
+                )
+            codec = "zlib"
+            level = legacy_level
+        else:
+            raise ValueError(
+                f"invalid --compression value {raw!r} for to-netcdf; expected 'auto', 'none', or 'zlib'"
+            )
+    if level is not None and (level < 0 or level > 9):
+        raise ValueError(f"--compression-level must be in [0, 9], got {level}")
+    if codec == "none":
+        if level is not None:
+            raise ValueError("--compression-level cannot be used with --compression none")
+        return "none", None
+    if codec == "zlib":
+        return "zlib", 4 if level is None else level
+    if level is not None:
+        return "zlib", level
+    return "auto", None
+
+
 def _cmd_to_netcdf(args: argparse.Namespace) -> int:
     if args.output is not None:
         output_path = args.output
@@ -1064,8 +1317,10 @@ def _cmd_to_netcdf(args: argparse.Namespace) -> int:
         raise RuntimeError("to-netcdf requires xarray to be installed") from exc
 
     engine = _pick_netcdf_engine(args.engine)
+    comp_codec, comp_level = _resolve_netcdf_compression(args)
     where_clauses = _normalize_where_clauses(args.where)
     simple_fbk = _try_extract_simple_fbk(where_clauses)
+    progress_mode = _resolve_cli_progress(args)
 
     target = Path(output_path)
     parent = target.parent if str(target.parent) else Path(".")
@@ -1090,14 +1345,22 @@ def _cmd_to_netcdf(args: argparse.Namespace) -> int:
             ds = xr.open_dataset(filtered_grib, engine="gribx")
 
         try:
+            var_names = [str(v) for v in ds.data_vars]
+            progress = _CliProgressReporter(
+                "NETCDF",
+                progress_mode,
+                total=len(var_names),
+                target_name=str(target),
+            )
+            progress.update(0)
             encoding: dict[str, dict[str, Any]] | None = None
-            if args.compression is not None and engine in ("netcdf4", "h5netcdf"):
+            if comp_codec == "zlib" and comp_level is not None and engine in ("netcdf4", "h5netcdf"):
                 encoding = {
-                    str(v): {"zlib": True, "complevel": int(args.compression)}
+                    str(v): {"zlib": True, "complevel": int(comp_level)}
                     for v in ds.data_vars
                 }
             ds.to_netcdf(tmp_name, engine=cast(Any, engine), encoding=encoding)
-            var_names = [str(v) for v in ds.data_vars]
+            progress.finish(len(var_names))
         finally:
             ds.close()
             del ds
@@ -1124,7 +1387,7 @@ def _cmd_to_netcdf(args: argparse.Namespace) -> int:
         "bytes_written": bytes_written,
     }
     if args.json:
-        _write_line(json.dumps(report, indent=2))
+        _write_line(_format_json(report, args))
     elif not args.quiet:
         _write_line(
             f"Converted {args.input_path} -> {target} ({bytes_written} bytes, engine={engine}, vars={len(var_names)})"
@@ -1228,7 +1491,7 @@ def _cmd_from_netcdf(args: argparse.Namespace) -> int:
         "bytes_written": bytes_written,
     }
     if args.json:
-        _write_line(json.dumps(report, indent=2))
+        _write_line(_format_json(report, args))
     elif not args.quiet:
         _write_line(
             f"Converted {args.input_path} -> {target} ({bytes_written} bytes, engine={engine}, vars={len(var_names)})"
@@ -1238,11 +1501,16 @@ def _cmd_from_netcdf(args: argparse.Namespace) -> int:
 
 def _cmd_validate(args: argparse.Namespace) -> int:
     target = args.paths[0] if len(args.paths) == 1 else args.paths
-    result = check_grib(target, strict=args.strict, workers=args.workers)
+    result = check_grib(
+        target,
+        strict=args.strict,
+        workers=args.workers,
+        progress=_resolve_cli_progress(args),
+    )
     reports = result if isinstance(result, list) else [result]
     all_valid = all(bool(r["valid"]) for r in reports)
     if args.json:
-        _write_line(json.dumps(result, indent=2))
+        _write_line(_format_json(result, args))
     else:
         for rep in reports:
             status = "VALID" if rep["valid"] else "INVALID"
@@ -1300,10 +1568,11 @@ def _cmd_catalog_build(args: argparse.Namespace) -> int:
         include_jump_info=args.jump_info,
         prefer_local=args.prefer_local,
         skip_corrupted=args.skip_corrupted,
+        progress=_resolve_cli_progress(args),
     ) as cat:
         stats = cat.stats()
     if args.json:
-        _write_line(json.dumps(stats, indent=2 if args.pretty else None))
+        _write_line(_format_json(stats, args))
     elif not args.quiet:
         _write_line(
             f"Built catalog {stats['db_path']} "
@@ -1328,10 +1597,11 @@ def _cmd_catalog_update(args: argparse.Namespace) -> int:
             prune=not args.no_prune,
             prefer_local=args.prefer_local,
             skip_corrupted=args.skip_corrupted,
+            progress=_resolve_cli_progress(args),
         )
         report["db_path"] = cat.db_path
     if args.json:
-        _write_line(json.dumps(report, indent=2 if args.pretty else None))
+        _write_line(_format_json(report, args))
     elif not args.quiet:
         _write_line(
             f"Updated catalog {report['db_path']} "
@@ -1344,27 +1614,38 @@ def _cmd_catalog_update(args: argparse.Namespace) -> int:
 def _cmd_catalog_ls(args: argparse.Namespace) -> int:
     from .catalog import GribCatalog
 
+    query_limit, tty_cap = _resolve_command_tty_limit(
+        "catalog ls",
+        args.limit,
+        show_all=args.all,
+        output_path=args.output,
+    )
     with GribCatalog(args.db, readonly=True) as cat:
         if args.files:
             records = cat.files()
-            if args.limit is not None:
-                records = records[: max(0, int(args.limit))]
+            if query_limit is not None:
+                records = records[: max(0, int(query_limit))]
             keys = (
                 [k.strip() for k in args.keys.split(",") if k.strip()]
                 if args.keys
                 else ["file_path", "message_count", "file_size", "mtime_ns"]
             )
+            unit = "files"
         else:
             where = args.where if args.where else None
-            records = cat.query_rows(where=where, limit=args.limit)
+            records = cat.query_rows(where=where, limit=query_limit)
             keys = (
                 [k.strip() for k in args.keys.split(",") if k.strip()]
                 if args.keys
                 else _DEFAULT_CATALOG_LS_KEYS
             )
+            unit = "rows"
 
+    records, truncated = _apply_tty_record_cap(records, tty_cap)
     if args.json:
-        _emit_output(json.dumps(records, indent=2 if args.pretty else None), args.output)
+        _emit_output(_format_json(records, args), args.output)
+        if truncated:
+            _emit_tty_preview_hint(tty_cap, unit=unit)
         return 0
 
     table = _format_table(records, keys)
@@ -1372,6 +1653,8 @@ def _cmd_catalog_ls(args: argparse.Namespace) -> int:
         _emit_output(table, args.output)
     elif args.output is not None:
         _emit_output("", args.output)
+    if truncated:
+        _emit_tty_preview_hint(tty_cap, unit=unit)
     return 0
 
 
@@ -1383,7 +1666,7 @@ def _cmd_catalog_query(args: argparse.Namespace) -> int:
         if args.count:
             matched = cat.count(where=where)
             if args.json:
-                _emit_output(json.dumps({"count": matched}, indent=2 if args.pretty else None), args.output)
+                _emit_output(_format_json({"count": matched}, args), args.output)
             else:
                 _emit_output(str(matched), args.output)
             return 0
@@ -1400,15 +1683,24 @@ def _cmd_catalog_query(args: argparse.Namespace) -> int:
                 _write_line(f"Wrote {len(fl)} matched message(s) to {args.output}")
             return 0
 
-        records = cat.query_rows(where=where, order_by=args.order_by, limit=args.limit)
+        query_limit, tty_cap = _resolve_command_tty_limit(
+            "catalog query",
+            args.limit,
+            show_all=args.all,
+            output_path=args.output,
+        )
+        records = cat.query_rows(where=where, order_by=args.order_by, limit=query_limit)
         keys = (
             [k.strip() for k in args.keys.split(",") if k.strip()]
             if args.keys
             else _DEFAULT_CATALOG_LS_KEYS
         )
 
+    records, truncated = _apply_tty_record_cap(records, tty_cap)
     if args.json:
-        _emit_output(json.dumps(records, indent=2 if args.pretty else None), args.output)
+        _emit_output(_format_json(records, args), args.output)
+        if truncated:
+            _emit_tty_preview_hint(tty_cap, unit="rows")
         return 0
 
     table = _format_table(records, keys)
@@ -1416,6 +1708,8 @@ def _cmd_catalog_query(args: argparse.Namespace) -> int:
         _emit_output(table, args.output)
     elif args.output is not None:
         _emit_output("", args.output)
+    if truncated:
+        _emit_tty_preview_hint(tty_cap, unit="rows")
     return 0
 
 
@@ -1430,7 +1724,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
         skip_corrupted=args.skip_corrupted,
     )
     if args.json:
-        _emit_output(json.dumps(summary, indent=2), args.output)
+        _emit_output(_format_json(summary, args), args.output)
     else:
         _emit_output(format_info_summary(summary), args.output)
     return 0
@@ -1537,7 +1831,7 @@ def _format_doctor_report(rep: dict[str, Any]) -> str:
 def _cmd_doctor(args: argparse.Namespace) -> int:
     report = _collect_doctor_report(args.path)
     if args.json:
-        _emit_output(json.dumps(report, indent=2, sort_keys=True), args.output)
+        _emit_output(_format_json(report, args, sort_keys=True), args.output)
     else:
         _emit_output(_format_doctor_report(report), args.output)
     return 0
@@ -1604,7 +1898,7 @@ def _cmd_probe_remote(args: argparse.Namespace) -> int:
             "count": len(entries),
             "entries": entries,
         }
-        _emit_output(json.dumps(payload, indent=2 if args.pretty else None, sort_keys=True), args.output)
+        _emit_output(_format_json(payload, args, sort_keys=True), args.output)
         return 0
 
     tty_cap = (
@@ -1619,38 +1913,61 @@ def _cmd_probe_remote(args: argparse.Namespace) -> int:
     text = f"{header}\n{table}" if table else header
     _emit_output(text, args.output)
     if truncated:
-        _emit_tty_hint(
-            f"gribx: interactive TTY preview capped at {tty_cap} messages; "
-            "pass -n/--max-messages <N> or --all (or pipe output) to view all."
-        )
+        _emit_tty_preview_hint(tty_cap, limit_flag="-n/--max-messages <N>")
     return 0
 
 
-def _add_compression_args(subparser: argparse.ArgumentParser) -> None:
-    subparser.add_argument(
-        "--compression",
-        choices=["auto", "none", "gzip", "zstd"],
-        default="auto",
-        help="Output compression format (default: auto, inferred from .gz/.zst extension).",
-    )
-    subparser.add_argument(
-        "--compression-level",
-        type=int,
-        default=None,
-        help="Compression level (gzip: 0-9, zstd: 1-22).",
-    )
-    subparser.add_argument(
-        "--progress",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Show write/compression progress bar on stderr.",
-    )
-    subparser.add_argument(
-        "--progress-mode",
-        choices=["auto", "tty", "line", "off"],
-        default=None,
-        help="Progress bar rendering mode (auto, tty, line, or off).",
-    )
+def _apply_subcommand_spec(subparser: argparse.ArgumentParser, name: str) -> None:
+    """Attach standard capability flags declared in :data:`SUBCOMMAND_SPECS`."""
+    spec = SUBCOMMAND_SPECS[name]
+    if spec.tty_preview:
+        subparser.add_argument(
+            "--all",
+            action="store_true",
+            help="Disable interactive TTY preview truncation.",
+        )
+    if spec.compression_kind == "grib":
+        subparser.add_argument(
+            "--compression",
+            choices=["auto", "none", "gzip", "zstd"],
+            default="auto",
+            help="Output compression format (default: auto, inferred from .gz/.zst extension).",
+        )
+        subparser.add_argument(
+            "--compression-level",
+            type=int,
+            default=None,
+            help="Compression level (gzip: 0-9, zstd: 1-22).",
+        )
+    elif spec.compression_kind == "netcdf":
+        subparser.add_argument(
+            "--compression",
+            default="auto",
+            metavar="{auto,none,zlib}",
+            help="NetCDF compression codec (auto, none, zlib; integer 0-9 is deprecated).",
+        )
+        subparser.add_argument(
+            "--compression-level",
+            type=int,
+            default=None,
+            help="NetCDF zlib compression level (0-9).",
+        )
+    if spec.progress:
+        subparser.add_argument(
+            "--progress",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Show progress bar on stderr.",
+        )
+        subparser.add_argument(
+            "--progress-mode",
+            choices=["auto", "tty", "line", "off"],
+            default=None,
+            help="Progress bar rendering mode (auto, tty, line, or off).",
+        )
+    if spec.json_output:
+        subparser.add_argument("--json", action="store_true", help="Emit JSON output.")
+        subparser.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
 
 
 def _resolve_cli_progress(args: argparse.Namespace) -> bool | Literal["auto", "tty", "line", "off"]:
@@ -1678,6 +1995,12 @@ def build_parser() -> argparse.ArgumentParser:
         prog="gribx",
         description="Pure-Rust GRIB1/GRIB2 inspection, filtering, repacking, nearest-point, and comparison CLI.",
     )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     # ls
@@ -1686,10 +2009,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("-w", "--where", action="append", default=[], help="Filter expression.")
     p_ls.add_argument("-p", "--keys", default=None, help="Comma-separated header keys.")
     p_ls.add_argument("-n", "--limit", type=int, default=None, help="Maximum messages to list.")
-    p_ls.add_argument("--all", action="store_true", help="Disable interactive TTY preview truncation.")
     p_ls.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
-    p_ls.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_ls.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    _apply_subcommand_spec(p_ls, "ls")
     p_ls.set_defaults(func=_cmd_ls)
 
     # dump
@@ -1698,10 +2019,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_dump.add_argument("-w", "--where", action="append", default=[], help="Filter expression.")
     p_dump.add_argument("-p", "--keys", default=None, help="Comma-separated header keys.")
     p_dump.add_argument("-n", "--limit", type=int, default=None, help="Maximum messages to dump.")
-    p_dump.add_argument("--all", action="store_true", help="Disable interactive TTY preview truncation.")
     p_dump.add_argument("--values", action="store_true", help="Include decoded value summary stats.")
     p_dump.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
-    p_dump.add_argument("--json", action="store_true", help="Emit JSON output.")
+    _apply_subcommand_spec(p_dump, "dump")
     p_dump.set_defaults(func=_cmd_dump)
 
     # copy
@@ -1716,9 +2036,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_copy.add_argument("--edition", type=int, choices=[1, 2], default=None, help="GRIB edition filter.")
     p_copy.add_argument("--append", action="store_true", help="Append to output file.")
     p_copy.add_argument("--workers", type=int, default=None, help="Worker thread count.")
-    _add_compression_args(p_copy)
     p_copy.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
-    p_copy.add_argument("--json", action="store_true", help="Emit JSON report.")
+    _apply_subcommand_spec(p_copy, "copy")
     p_copy.set_defaults(func=_cmd_copy)
 
     # filter
@@ -1735,8 +2054,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_filter.add_argument("--edition", type=int, choices=[1, 2], default=None, help="GRIB edition filter.")
     p_filter.add_argument("--append", action="store_true", help="Append to output file.")
     p_filter.add_argument("--workers", type=int, default=None, help="Worker thread count.")
-    _add_compression_args(p_filter)
-    p_filter.add_argument("--json", action="store_true", help="Emit JSON report.")
+    _apply_subcommand_spec(p_filter, "filter")
     p_filter.set_defaults(func=_cmd_filter)
 
     # compare
@@ -1750,7 +2068,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--no-metadata", action="store_true", help="Skip header metadata comparison.")
     p_cmp.add_argument("-n", "--limit", type=int, default=None, help="Maximum diffs to report.")
     p_cmp.add_argument("--workers", type=int, default=None, help="Worker thread count.")
-    p_cmp.add_argument("--json", action="store_true", help="Emit JSON report.")
+    _apply_subcommand_spec(p_cmp, "compare")
     p_cmp.set_defaults(func=_cmd_compare)
 
     # repack
@@ -1763,9 +2081,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_repack.add_argument("--edition", type=int, choices=[1, 2], default=None, help="Require GRIB edition.")
     p_repack.add_argument("-s", "--set", action="append", default=[], help="Key mutation key=value.")
     p_repack.add_argument("--workers", type=int, default=None, help="Worker thread count.")
-    _add_compression_args(p_repack)
     p_repack.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
-    p_repack.add_argument("--json", action="store_true", help="Emit JSON report.")
+    _apply_subcommand_spec(p_repack, "repack")
     p_repack.set_defaults(func=_cmd_repack)
 
     # nearest
@@ -1784,8 +2101,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_near.add_argument("-n", "--limit", type=int, default=None, help="Maximum messages to query.")
     p_near.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
     p_near.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
-    p_near.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_near.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    _apply_subcommand_spec(p_near, "nearest")
     p_near.set_defaults(func=_cmd_nearest)
 
     # count
@@ -1794,7 +2110,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_count.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
     p_count.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
     p_count.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
-    p_count.add_argument("--json", action="store_true", help="Emit JSON report.")
+    _apply_subcommand_spec(p_count, "count")
     p_count.set_defaults(func=_cmd_count)
 
     # set
@@ -1808,9 +2124,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_set.add_argument("--bits-per-value", type=int, default=None, help="Target bitsPerValue.")
     p_set.add_argument("--decimal-scale", type=int, default=None, help="Target decimalScaleFactor.")
     p_set.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
-    _add_compression_args(p_set)
     p_set.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
-    p_set.add_argument("--json", action="store_true", help="Emit JSON report.")
+    _apply_subcommand_spec(p_set, "set")
     p_set.set_defaults(func=_cmd_set)
 
     # get-data
@@ -1819,12 +2134,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_data.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
     p_data.add_argument("-n", "--limit", type=int, default=None, help="Maximum messages to output.")
     p_data.add_argument("--point-limit", type=int, default=None, help="Maximum points per message.")
-    p_data.add_argument("--all", action="store_true", help="Disable interactive TTY preview truncation.")
     p_data.add_argument("--skip-missing", action="store_true", help="Omit missing/NaN grid points.")
     p_data.add_argument("--precision", type=int, default=6, help="Significant digits for value formatting.")
     p_data.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
     p_data.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
-    p_data.add_argument("--json", action="store_true", help="Emit JSON output.")
+    _apply_subcommand_spec(p_data, "get-data")
     p_data.set_defaults(func=_cmd_get_data)
 
     # stats
@@ -1834,7 +2148,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats.add_argument("-n", "--limit", type=int, default=None, help="Maximum messages to summarize.")
     p_stats.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
     p_stats.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
-    p_stats.add_argument("--json", action="store_true", help="Emit JSON output.")
+    _apply_subcommand_spec(p_stats, "stats")
     p_stats.set_defaults(func=_cmd_stats)
 
     # to-netcdf
@@ -1844,9 +2158,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_nc.add_argument("-o", "--output", default=None, help="Explicit output NetCDF path (written atomically).")
     p_nc.add_argument("-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value).")
     p_nc.add_argument("--engine", default=None, choices=["netcdf4", "h5netcdf", "scipy"], help="NetCDF backend.")
-    p_nc.add_argument("--compression", type=int, default=None, help="Zlib compression level (0-9).")
     p_nc.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
-    p_nc.add_argument("--json", action="store_true", help="Emit JSON report.")
+    _apply_subcommand_spec(p_nc, "to-netcdf")
     p_nc.set_defaults(func=_cmd_to_netcdf)
 
     # from-netcdf
@@ -1862,10 +2175,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_fnc.add_argument("--edition", type=int, default=None, choices=[1, 2], help="Target GRIB edition (1 or 2).")
     p_fnc.add_argument("--template", default=None, help="Optional GRIB template file path.")
     p_fnc.add_argument("-s", "--set", action="append", default=[], help="GRIB key=value metadata override.")
-    _add_compression_args(p_fnc)
     p_fnc.add_argument("--no-warn", action="store_true", help="Suppress writer fallback warnings.")
     p_fnc.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
-    p_fnc.add_argument("--json", action="store_true", help="Emit JSON report.")
+    _apply_subcommand_spec(p_fnc, "from-netcdf")
     p_fnc.set_defaults(func=_cmd_from_netcdf)
 
     # validate
@@ -1884,7 +2196,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also verify Section 7 payload decode.",
     )
     p_val.add_argument("--workers", type=int, default=None, help="Worker thread count.")
-    p_val.add_argument("--json", action="store_true", help="Emit JSON diagnostics.")
+    _apply_subcommand_spec(p_val, "validate")
     p_val.set_defaults(func=_cmd_validate)
 
     # catalog
@@ -1903,8 +2215,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cat_build.add_argument("--prefer-local", action="store_true", help="Prefer local ecCodes concepts.")
     p_cat_build.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
     p_cat_build.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
-    p_cat_build.add_argument("--json", action="store_true", help="Emit JSON summary.")
-    p_cat_build.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    _apply_subcommand_spec(p_cat_build, "catalog build")
     p_cat_build.set_defaults(func=_cmd_catalog_build)
 
     p_cat_upd = cat_sub.add_parser("update", help="Incrementally update an existing GRIB catalog.")
@@ -1912,13 +2223,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cat_upd.add_argument("paths", nargs="*", help="Optional override paths (defaults to stored roots).")
     p_cat_upd.add_argument("--no-recursive", action="store_true", help="Do not recurse subdirectories.")
     p_cat_upd.add_argument("--pattern", default=None, help="Filename glob pattern filter.")
-    p_cat_upd.add_argument("--jump-info", action="store_true", help="Persist JumpInfo for CCSDS/Complex fields.")
+    p_cat_upd.add_argument("--jump-info", action="store_true", help="Persist serialized JumpInfo for CCSDS/Complex fields.")
     p_cat_upd.add_argument("--no-prune", action="store_true", help="Keep deleted files in catalog.")
     p_cat_upd.add_argument("--prefer-local", action="store_true", help="Prefer local ecCodes concepts.")
     p_cat_upd.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
     p_cat_upd.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
-    p_cat_upd.add_argument("--json", action="store_true", help="Emit JSON update report.")
-    p_cat_upd.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    _apply_subcommand_spec(p_cat_upd, "catalog update")
     p_cat_upd.set_defaults(func=_cmd_catalog_update)
 
     p_cat_ls = cat_sub.add_parser("ls", help="List indexed entries or files in a catalog.")
@@ -1928,8 +2238,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cat_ls.add_argument("-n", "--limit", type=int, default=None, help="Maximum rows to list.")
     p_cat_ls.add_argument("--files", action="store_true", help="List indexed files instead of messages.")
     p_cat_ls.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
-    p_cat_ls.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_cat_ls.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    _apply_subcommand_spec(p_cat_ls, "catalog ls")
     p_cat_ls.set_defaults(func=_cmd_catalog_ls)
 
     p_cat_q = cat_sub.add_parser("query", help="Query a catalog via indexed SQL predicate pushdown.")
@@ -1941,8 +2250,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cat_q.add_argument("--count", action="store_true", help="Print only matched message count.")
     p_cat_q.add_argument("-o", "--output", default=None, help="Output file (.grib2 exports GRIB messages; else text/JSON).")
     p_cat_q.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line when writing GRIB.")
-    p_cat_q.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_cat_q.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    _apply_subcommand_spec(p_cat_q, "catalog query")
     p_cat_q.set_defaults(func=_cmd_catalog_query)
 
     # info
@@ -1961,7 +2269,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_info.add_argument("--skip-corrupted", action="store_true", help="Skip corrupted frames.")
     p_info.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
-    p_info.add_argument("--json", action="store_true", help="Emit JSON summary.")
+    _apply_subcommand_spec(p_info, "info")
     p_info.set_defaults(func=_cmd_info)
 
     # doctor
@@ -1971,7 +2279,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_doc.add_argument("--path", default=None, help="Target path/directory for storage-medium probing (default: cwd).")
     p_doc.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
-    p_doc.add_argument("--json", action="store_true", help="Emit deterministic JSON diagnostics.")
+    _apply_subcommand_spec(p_doc, "doctor")
     p_doc.set_defaults(func=_cmd_doctor)
 
     # probe-remote
@@ -2002,10 +2310,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional ecCodes definitions overlay directory (repeatable).",
     )
-    p_prem.add_argument("--all", action="store_true", help="Disable interactive TTY preview truncation.")
     p_prem.add_argument("-o", "--output", default=None, help="Write output atomically to path.")
-    p_prem.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_prem.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    _apply_subcommand_spec(p_prem, "probe-remote")
     p_prem.set_defaults(func=_cmd_probe_remote)
 
     return parser

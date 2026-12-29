@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 
@@ -13,7 +14,9 @@ use gribx_registry::{Registry, StepValue};
 
 use crate::decode::JumpInfo;
 use crate::error::{DecodeError, HeaderError};
+use crate::filter::{FilterError, ProgressTarget};
 use crate::header::{GribFile, SharedBytes, SubmessageMeta};
+use crate::progress::{ProgressReporter, WriteProgress};
 use crate::range_source::ByteRangeSource;
 
 /// Options controlling [`scan_catalog_files_parallel`].
@@ -111,14 +114,37 @@ pub fn scan_catalog_file(
     reg: &Registry,
     opts: CatalogScanOptions,
 ) -> Result<CatalogFileScan, HeaderError> {
-    let fs_meta = fs::metadata(path).map_err(|source| HeaderError::Io {
-        path: path.display().to_string(),
-        source,
+    scan_catalog_file_with_hook(path, reg, opts, &mut |_msg_len| Ok(())).map_err(|err| match err {
+        CatalogScanError::Header(h) => h,
+        CatalogScanError::Progress(e) => HeaderError::Io {
+            path: path.display().to_string(),
+            source: std::io::Error::other(e.to_string()),
+        },
+    })
+}
+
+enum CatalogScanError {
+    Header(HeaderError),
+    Progress(FilterError),
+}
+
+fn scan_catalog_file_with_hook(
+    path: &Path,
+    reg: &Registry,
+    opts: CatalogScanOptions,
+    on_msg: &mut dyn FnMut(u64) -> Result<(), FilterError>,
+) -> Result<CatalogFileScan, CatalogScanError> {
+    let fs_meta = fs::metadata(path).map_err(|source| {
+        CatalogScanError::Header(HeaderError::Io {
+            path: path.display().to_string(),
+            source,
+        })
     })?;
     let file_size = fs_meta.len();
     let mtime_ns = fs_meta.modified().map(system_time_to_ns).unwrap_or(0);
 
-    let gf = GribFile::open_with_options(path, opts.skip_corrupted)?;
+    let gf =
+        GribFile::open_with_options(path, opts.skip_corrupted).map_err(CatalogScanError::Header)?;
     let skipped_offsets = gf.skipped_offsets().to_vec();
     let metas = gf.resolve_all_meta(reg, opts.prefer_local_concepts, false);
     let subs = gf.submessages();
@@ -141,13 +167,13 @@ pub fn scan_catalog_file(
                 Ok(None) => None,
                 Err(_) if opts.skip_corrupted => None,
                 Err(err) => {
-                    return Err(HeaderError::Io {
+                    return Err(CatalogScanError::Header(HeaderError::Io {
                         path: path.display().to_string(),
                         source: std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             err.to_string(),
                         ),
-                    });
+                    }));
                 }
             }
         } else {
@@ -222,6 +248,7 @@ pub fn scan_catalog_file(
             uuid_of_vgrid,
             jump_info_json,
         });
+        on_msg(msg_len).map_err(CatalogScanError::Progress)?;
     }
 
     Ok(CatalogFileScan {
@@ -252,6 +279,110 @@ pub fn scan_catalog_files_parallel(
             .map(|path| scan_catalog_file(path, reg, opts))
             .collect()
     })
+}
+
+/// Scan multiple GRIB files with optional per-message progress reporting.
+pub fn scan_catalog_files_parallel_with_progress(
+    paths: &[PathBuf],
+    reg: &Registry,
+    opts: CatalogScanOptions,
+    progress: Option<ProgressTarget<'_>>,
+) -> Result<Vec<Result<CatalogFileScan, HeaderError>>, FilterError> {
+    match progress {
+        None => Ok(scan_catalog_files_parallel(paths, reg, opts)),
+        Some(ProgressTarget::Stderr {
+            label,
+            mode,
+            is_child_worker,
+            target_name,
+        }) => {
+            let mut rep = ProgressReporter::for_stderr(
+                label,
+                "none",
+                None,
+                target_name,
+                mode,
+                is_child_worker,
+            );
+            if !rep.is_enabled() {
+                return Ok(scan_catalog_files_parallel(paths, reg, opts));
+            }
+            if paths.is_empty() {
+                rep.finish(0, 0, 0);
+                return Ok(Vec::new());
+            }
+            let rep_mutex = Mutex::new(rep);
+            let done_msgs = AtomicUsize::new(0);
+            let raw_bytes = AtomicU64::new(0);
+            let scan_one = |path: &PathBuf| -> Result<CatalogFileScan, HeaderError> {
+                let mut hook = |msg_len: u64| -> Result<(), FilterError> {
+                    let done = done_msgs.fetch_add(1, Ordering::Relaxed) + 1;
+                    let bytes = raw_bytes
+                        .fetch_add(msg_len, Ordering::Relaxed)
+                        .saturating_add(msg_len);
+                    if let Ok(mut guard) = rep_mutex.lock() {
+                        guard.update(done, bytes, bytes);
+                    }
+                    Ok(())
+                };
+                scan_catalog_file_with_hook(path, reg, opts, &mut hook).map_err(|err| match err {
+                    CatalogScanError::Header(h) => h,
+                    CatalogScanError::Progress(e) => HeaderError::Io {
+                        path: path.display().to_string(),
+                        source: std::io::Error::other(e.to_string()),
+                    },
+                })
+            };
+            let out = if paths.len() <= 1 {
+                paths.iter().map(scan_one).collect()
+            } else {
+                let cap = crate::planner::scoped_thread_cap().map(|c| c.min(paths.len()));
+                crate::planner::run_with_thread_cap(cap, || {
+                    paths.par_iter().map(scan_one).collect()
+                })
+            };
+            let final_done = done_msgs.load(Ordering::Relaxed);
+            let final_bytes = raw_bytes.load(Ordering::Relaxed);
+            if let Ok(mut guard) = rep_mutex.lock() {
+                guard.finish(final_done, final_bytes, final_bytes);
+            }
+            Ok(out)
+        }
+        Some(ProgressTarget::Callback(cb)) => {
+            let start = Instant::now();
+            let mut done_msgs = 0usize;
+            let mut raw_bytes = 0u64;
+            let mut out = Vec::with_capacity(paths.len());
+            for path in paths {
+                let mut hook = |msg_len: u64| -> Result<(), FilterError> {
+                    done_msgs += 1;
+                    raw_bytes = raw_bytes.saturating_add(msg_len);
+                    cb(WriteProgress {
+                        messages_done: done_msgs,
+                        messages_total: None,
+                        raw_bytes,
+                        compressed_bytes: raw_bytes,
+                        elapsed_s: start.elapsed().as_secs_f64(),
+                        done: false,
+                    })
+                };
+                match scan_catalog_file_with_hook(path, reg, opts, &mut hook) {
+                    Ok(scan) => out.push(Ok(scan)),
+                    Err(CatalogScanError::Header(h)) => out.push(Err(h)),
+                    Err(CatalogScanError::Progress(e)) => return Err(e),
+                }
+            }
+            cb(WriteProgress {
+                messages_done: done_msgs,
+                messages_total: Some(done_msgs),
+                raw_bytes,
+                compressed_bytes: raw_bytes,
+                elapsed_s: start.elapsed().as_secs_f64(),
+                done: true,
+            })?;
+            Ok(out)
+        }
+    }
 }
 
 /// Read only the requested `(offset, len)` byte spans from `path` via positioned `pread`/`seek_read`.
@@ -572,6 +703,24 @@ mod tests {
         assert_eq!(resolved_files.len(), 2);
         assert_eq!(resolved_files[0].1[0].resolved.short_name, "t");
         assert_eq!(resolved_files[1].1[0].resolved.short_name, "u");
+
+        let mut events = Vec::new();
+        let mut cb = |ev: crate::progress::WriteProgress| {
+            events.push(ev);
+            Ok(())
+        };
+        let scans_prog = scan_catalog_files_parallel_with_progress(
+            &[dir.join("a.grib2"), dir.join("b.grib2")],
+            reg,
+            CatalogScanOptions::default(),
+            Some(crate::filter::ProgressTarget::Callback(&mut cb)),
+        )
+        .unwrap();
+        assert_eq!(scans_prog.len(), 2);
+        assert!(events.len() >= 2);
+        let last = events.last().unwrap();
+        assert!(last.done);
+        assert_eq!(last.messages_done, 2);
 
         crate::test_support::remove_dir_recursive(&dir);
     }
