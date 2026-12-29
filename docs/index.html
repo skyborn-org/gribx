@@ -32,13 +32,14 @@
         <a href="#gribx" class="brand-cell" aria-label="gribx home">
           <img src="assets/gribx-logo.svg?v=0.8.1" alt="GribX" width="26" height="26" />
         </a>
-        <nav class="topbar-nav" aria-label="Primary navigation">
+        <nav id="primary-nav" class="topbar-nav" aria-label="Primary navigation">
           <a href="#gribx" class="nav-link hud-label is-active" data-section="gribx" data-i18n="nav.gribx">GRIBX</a>
           <a href="#highlights" class="nav-link hud-label" data-section="highlights" data-i18n="nav.highlights">HIGHLIGHTS</a>
           <a href="#benchmarks" class="nav-link hud-label" data-section="benchmarks" data-i18n="nav.benchmarks">BENCHMARKS</a>
           <a href="#code" class="nav-link hud-label" data-section="code" data-i18n="nav.code">CODE</a>
           <a href="#formats" class="nav-link hud-label" data-section="formats" data-i18n="nav.formats">FORMATS</a>
           <a href="#get-it" class="nav-link hud-label" data-section="get-it" data-i18n="nav.getit">GET IT</a>
+          <a href="reference/" class="nav-link hud-label" data-i18n="nav.docs">DOCS</a>
           <a href="atlas.html" class="nav-link hud-label" data-i18n="nav.atlas">ATLAS</a>
         </nav>
       </div>
@@ -59,6 +60,9 @@
           <span>GITHUB</span>
           <span aria-hidden="true">↗</span>
         </a>
+        <button type="button" id="mobile-nav-toggle" class="tool-btn mobile-nav-toggle" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="primary-nav" title="Menu">
+          <span aria-hidden="true">☰</span>
+        </button>
       </div>
     </div>
   </header>
@@ -90,7 +94,7 @@
           <div class="hero-actions">
             <a href="#get-it" class="invert-block invert-block--primary hud-label" data-i18n="hero.ctaInstall">PIP INSTALL GRIBX</a>
             <a href="atlas.html" class="invert-block hud-label" data-i18n="hero.ctaAtlas">ARCHITECTURE ATLAS ↗</a>
-            <a href="https://gribx.readthedocs.io/en/latest/" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaDocs">DOCUMENTATION ↗</a>
+            <a href="reference/" class="invert-block hud-label" data-i18n="hero.ctaDocs">DOCUMENTATION →</a>
             <a href="https://github.com/skyborn-org/gribx" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaGithub">VIEW ON GITHUB ↗</a>
           </div>
 
@@ -411,7 +415,7 @@
               </p>
               <div class="get-links">
                 <a href="atlas.html" class="invert-block invert-block--primary hud-label" data-i18n="get.atlasBtn">ARCHITECTURE ATLAS ↗</a>
-                <a href="https://gribx.readthedocs.io/en/latest/" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.docsBtn">READ THE DOCS ↗</a>
+                <a href="reference/" class="invert-block hud-label" data-i18n="get.docsBtn">DOCUMENTATION →</a>
                 <a href="https://github.com/skyborn-org/gribx" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.repoBtn">GITHUB REPO ↗</a>
                 <a href="https://github.com/skyborn-org/gribx/blob/main/LICENSE" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">APACHE-2.0 ↗</a>
               </div>
@@ -433,7 +437,7 @@
         <span class="hud-label" data-i18n="foot.copy">GRIBX · APACHE-2.0 · SKYBORN-ORG</span>
         <div class="footer-links hud-label">
           <a href="atlas.html" data-i18n="foot.atlas">ATLAS</a>
-          <a href="https://gribx.readthedocs.io/en/latest/" target="_blank" rel="noopener noreferrer" data-i18n="foot.docs">DOCS</a>
+          <a href="reference/" data-i18n="foot.docs">DOCS</a>
           <a href="https://github.com/skyborn-org/gribx" target="_blank" rel="noopener noreferrer">GITHUB</a>
           <a href="https://github.com/skyborn-org/gribx/issues" target="_blank" rel="noopener noreferrer" data-i18n="foot.issues">ISSUES</a>
         </div>
