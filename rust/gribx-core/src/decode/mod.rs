@@ -32,6 +32,8 @@ pub(crate) use jump_info::{
 pub use jump_info::{index_jump_info_entries, jump_decode_from_source, JumpInfo, JumpInfoKind};
 pub use second_order::SecondOrderGroupIndex;
 
+use std::collections::HashMap;
+
 use rayon::prelude::*;
 
 use crate::bitstream::OutputSlice;
@@ -354,50 +356,42 @@ fn release_wave_pages<'a>(
     file.release_submessage_pages(buf);
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "non-generic wavefront orchestrator collapsing 5 generic instantiations to 1"
-)]
-fn run_decode_wavefronts<'a>(
-    file: &crate::header::GribFile,
+fn run_decode_wavefronts(
     total: usize,
     stride: usize,
     elem_bytes: usize,
     total_msg_bytes: usize,
     prefetch_range: &(dyn Fn(usize, usize) + Sync),
-    sub_at: &(dyn Fn(usize) -> &'a SubmessageRef + Sync),
+    release_range: &mut (dyn FnMut(usize, usize) + Send),
     decode_wave: &mut (dyn FnMut(usize, usize) -> Result<(), DecodeError> + Send),
 ) -> Result<(), DecodeError> {
     let Some(mut plan) = plan_decode_waves(total, total_msg_bytes, stride * elem_bytes) else {
         prefetch_range(0, total);
         decode_wave(0, total)?;
         if total_msg_bytes > 8 * 1024 * 1024 {
-            let mut wave_subs = Vec::new();
-            release_wave_pages(file, 0, total, sub_at, &mut wave_subs);
+            release_range(0, total);
         }
         return Ok(());
     };
 
     let thread_cap = plan.thread_cap;
     crate::planner::run_with_thread_cap(thread_cap, || {
-        let mut wave_subs: Vec<&'a SubmessageRef> = Vec::new();
         if plan.wave_rows >= total {
             prefetch_range(0, total);
             decode_wave(0, total)?;
             if total_msg_bytes > 8 * 1024 * 1024 || plan.has_scoped {
-                release_wave_pages(file, 0, total, sub_at, &mut wave_subs);
+                release_range(0, total);
             }
             return Ok(());
         }
 
         let baseline_rss = crate::planner::probe_process_rss_bytes();
-        wave_subs.reserve(plan.wave_rows);
         let mut pos = 0usize;
         while pos < total {
             let take = plan.wave_rows.min(total - pos);
             prefetch_range(pos, pos + take);
             decode_wave(pos, pos + take)?;
-            release_wave_pages(file, pos, pos + take, sub_at, &mut wave_subs);
+            release_range(pos, pos + take);
             pos += take;
             if pos < total {
                 adjust_next_decode_wave(&mut plan, baseline_rss, total - pos);
@@ -450,14 +444,17 @@ pub fn decode_batch_f32_managed(
             &mut slice[start * stride..end * stride],
         )
     };
+    let mut wave_subs = Vec::new();
+    let mut release_fn = |start: usize, end: usize| {
+        release_wave_pages(file, start, end, &|i| targets[i].0, &mut wave_subs);
+    };
     run_decode_wavefronts(
-        file,
         targets.len(),
         stride,
         std::mem::size_of::<f32>(),
         total_msg_bytes,
         &|_, _| {},
-        &|i| targets[i].0,
+        &mut release_fn,
         &mut wave_fn,
     )
 }
@@ -486,14 +483,17 @@ pub fn decode_batch_f64_managed(
             &mut slice[start * stride..end * stride],
         )
     };
+    let mut wave_subs = Vec::new();
+    let mut release_fn = |start: usize, end: usize| {
+        release_wave_pages(file, start, end, &|i| targets[i].0, &mut wave_subs);
+    };
     run_decode_wavefronts(
-        file,
         targets.len(),
         stride,
         std::mem::size_of::<f64>(),
         total_msg_bytes,
         &|_, _| {},
-        &|i| targets[i].0,
+        &mut release_fn,
         &mut wave_fn,
     )
 }
@@ -547,14 +547,17 @@ fn run_batch_file_wavefronts(
     }
 
     let total_msg_bytes: usize = indices.iter().map(|&idx| subs[idx].msg_len).sum();
+    let mut wave_subs = Vec::new();
+    let mut release_fn = |start: usize, end: usize| {
+        release_wave_pages(file, start, end, &|i| &subs[indices[i]], &mut wave_subs);
+    };
     run_decode_wavefronts(
-        file,
         indices.len(),
         stride,
         elem_bytes,
         total_msg_bytes,
         &|start, end| file.prefetch_submessage_indices(&indices[start..end]),
-        &|i| &subs[indices[i]],
+        &mut release_fn,
         decode_wave,
     )
 }
@@ -671,6 +674,163 @@ pub fn decode_batch_f64_file(
         out_len,
         &mut wave_fn,
     )
+}
+
+fn prefetch_files_wave(targets: &[(&crate::header::GribFile, usize, &GridInfo)]) {
+    let mut by_file: HashMap<usize, (&crate::header::GribFile, Vec<usize>)> = HashMap::new();
+    for &(file, msg_idx, _) in targets {
+        let key = std::ptr::from_ref(file) as usize;
+        by_file
+            .entry(key)
+            .or_insert_with(|| (file, Vec::new()))
+            .1
+            .push(msg_idx);
+    }
+    for (file, idxs) in by_file.values() {
+        file.prefetch_submessage_indices(idxs);
+    }
+}
+
+fn release_files_wave(targets: &[(&crate::header::GribFile, usize, &GridInfo)]) {
+    let mut by_file: HashMap<usize, (&crate::header::GribFile, Vec<&SubmessageRef>)> =
+        HashMap::new();
+    for &(file, msg_idx, _) in targets {
+        let key = std::ptr::from_ref(file) as usize;
+        by_file
+            .entry(key)
+            .or_insert_with(|| (file, Vec::new()))
+            .1
+            .push(&file.submessages()[msg_idx]);
+    }
+    for (file, subs) in by_file.values() {
+        file.release_submessage_pages(subs);
+    }
+}
+
+fn run_batch_files_wavefronts(
+    targets: &[(&crate::header::GribFile, usize, &GridInfo)],
+    stride: usize,
+    elem_bytes: usize,
+    out_len: usize,
+    decode_wave: &mut (dyn FnMut(usize, usize) -> Result<(), DecodeError> + Send),
+) -> Result<(), DecodeError> {
+    let _expected = validate_managed_batch_len(targets.len(), stride, out_len)?;
+
+    for &(file, msg_idx, grid) in targets {
+        let subs = file.submessages();
+        if msg_idx >= subs.len() {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "submessage index {msg_idx} out of range (count={})",
+                    subs.len()
+                ),
+            });
+        }
+        let count = decoded_value_count(file.submessage_bytes(msg_idx), &subs[msg_idx], grid);
+        if count != stride {
+            return Err(DecodeError::InvalidData {
+                msg: format!(
+                    "batch decode requires uniform grid point count: expected {stride}, got {count}"
+                ),
+            });
+        }
+    }
+
+    if targets.is_empty() || stride == 0 {
+        return Ok(());
+    }
+    if targets.len() == 1 {
+        targets[0].0.prefetch_submessage_indices(&[targets[0].1]);
+        return decode_wave(0, 1);
+    }
+
+    let total_msg_bytes: usize = targets
+        .iter()
+        .map(|&(file, idx, _)| file.submessages()[idx].msg_len)
+        .fold(0usize, usize::saturating_add);
+    let mut release_fn = |start: usize, end: usize| {
+        release_files_wave(&targets[start..end]);
+    };
+    run_decode_wavefronts(
+        targets.len(),
+        stride,
+        elem_bytes,
+        total_msg_bytes,
+        &|start, end| prefetch_files_wave(&targets[start..end]),
+        &mut release_fn,
+        decode_wave,
+    )
+}
+
+fn decode_batch_files_impl<T: Send + Sync>(
+    targets: &[(&crate::header::GribFile, usize, &GridInfo)],
+    stride: usize,
+    opts: DecodeOptions,
+    out: &mut [T],
+    wrap_out: fn(&mut [T]) -> OutputSlice<'_>,
+) -> Result<(), DecodeError> {
+    let out_len = out.len();
+    let mut wave_fn = |start: usize, end: usize| {
+        let w_targets = &targets[start..end];
+        let w_out = &mut out[start * stride..end * stride];
+        if w_targets.len() <= 1 {
+            for (chunk, &(file, msg_idx, grid)) in
+                w_out.chunks_exact_mut(stride).zip(w_targets.iter())
+            {
+                let mut os = wrap_out(chunk);
+                decode_submessage(
+                    file.submessage_bytes(msg_idx),
+                    &file.submessages()[msg_idx],
+                    grid,
+                    opts,
+                    &mut os,
+                )?;
+            }
+            return Ok(());
+        }
+        w_out
+            .par_chunks_exact_mut(stride)
+            .zip(w_targets.par_iter())
+            .try_for_each(|(chunk, &(file, msg_idx, grid))| {
+                let mut os = wrap_out(chunk);
+                decode_submessage(
+                    file.submessage_bytes(msg_idx),
+                    &file.submessages()[msg_idx],
+                    grid,
+                    opts,
+                    &mut os,
+                )
+            })
+    };
+    run_batch_files_wavefronts(
+        targets,
+        stride,
+        std::mem::size_of::<T>(),
+        out_len,
+        &mut wave_fn,
+    )
+}
+
+/// Decode a batch of uniform-grid submessages across multiple [`crate::header::GribFile`]
+/// handles in parallel wavefronts directly into one `f32` output buffer.
+pub fn decode_batch_f32_files(
+    targets: &[(&crate::header::GribFile, usize, &GridInfo)],
+    stride: usize,
+    opts: DecodeOptions,
+    out: &mut [f32],
+) -> Result<(), DecodeError> {
+    decode_batch_files_impl(targets, stride, opts, out, |s| OutputSlice::F32(s))
+}
+
+/// Decode a batch of uniform-grid submessages across multiple [`crate::header::GribFile`]
+/// handles in parallel wavefronts directly into one `f64` output buffer.
+pub fn decode_batch_f64_files(
+    targets: &[(&crate::header::GribFile, usize, &GridInfo)],
+    stride: usize,
+    opts: DecodeOptions,
+    out: &mut [f64],
+) -> Result<(), DecodeError> {
+    decode_batch_files_impl(targets, stride, opts, out, |s| OutputSlice::F64(s))
 }
 
 /// Narrow 16-bit floating-point target format for direct DLPack tensor export.
@@ -1510,5 +1670,85 @@ mod tests {
         ] {
             assert_eq!(f64_to_bf16_bits(f64::from(v)), f32_to_bf16_bits(v));
         }
+    }
+
+    #[test]
+    fn decode_batch_files_decodes_multiple_files_f32_f64_and_alt_scan() {
+        let reg = Registry::global();
+        let gf1 = GribFile::from_bytes(make_ieee_f64_msg([1.0, 2.0, 3.0, 4.0]));
+        let gf2 = GribFile::from_bytes(make_ieee_f64_msg([10.0, 20.0, 30.0, 40.0]));
+        let mut msg3 = make_ieee_f64_msg([100.0, 200.0, 300.0, 400.0]);
+        // Enable alternativeRowScanning (scanning_mode bit 4 = 0x10) in section 3 byte 71
+        let s3_off = 16 + 21;
+        msg3[s3_off + 71] = 0x10;
+        let gf3 = GribFile::from_bytes(msg3);
+
+        let m1 = gf1.resolve_all_meta(reg, false, false);
+        let m2 = gf2.resolve_all_meta(reg, false, false);
+        let m3 = gf3.resolve_all_meta(reg, false, false);
+
+        let targets = vec![
+            (&gf1, 0usize, &m1[0].grid),
+            (&gf2, 0usize, &m2[0].grid),
+            (&gf3, 0usize, &m3[0].grid),
+            (&gf1, 0usize, &m1[0].grid),
+        ];
+
+        let opts = DecodeOptions {
+            missing_value: f64::NAN,
+            apply_alternative_row_scan: true,
+        };
+
+        let mut out64 = vec![0.0_f64; 16];
+        decode_batch_f64_files(&targets, 4, opts, &mut out64).unwrap();
+        assert_eq!(
+            out64,
+            vec![
+                1.0, 2.0, 3.0, 4.0, // gf1 (no alt scan)
+                10.0, 20.0, 30.0, 40.0, // gf2 (no alt scan)
+                100.0, 200.0, 400.0, 300.0, // gf3 (2x2 alt scan swaps row 1)
+                1.0, 2.0, 3.0, 4.0, // gf1 repeated
+            ]
+        );
+
+        let mut out32 = vec![0.0_f32; 16];
+        decode_batch_f32_files(&targets, 4, opts, &mut out32).unwrap();
+        assert_eq!(
+            out32,
+            vec![
+                1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0, 100.0, 200.0, 400.0, 300.0, 1.0, 2.0,
+                3.0, 4.0,
+            ]
+        );
+
+        // Single target and empty targets
+        let mut single32 = vec![0.0_f32; 4];
+        decode_batch_f32_files(&targets[..1], 4, opts, &mut single32).unwrap();
+        assert_eq!(single32, vec![1.0, 2.0, 3.0, 4.0]);
+
+        let mut empty64 = Vec::<f64>::new();
+        decode_batch_f64_files(&[], 4, opts, &mut empty64).unwrap();
+
+        // Error validation: out of range submessage index
+        let bad_idx = vec![(&gf1, 5usize, &m1[0].grid)];
+        assert!(matches!(
+            decode_batch_f32_files(&bad_idx, 4, opts, &mut single32),
+            Err(DecodeError::InvalidData { .. })
+        ));
+
+        // Error validation: non-uniform stride
+        assert!(matches!(
+            decode_batch_f64_files(&targets, 8, opts, &mut vec![0.0; 32]),
+            Err(DecodeError::InvalidData { .. })
+        ));
+
+        // Error validation: buffer too small
+        assert!(matches!(
+            decode_batch_f32_files(&targets, 4, opts, &mut vec![0.0; 8]),
+            Err(DecodeError::BufferTooSmall {
+                expected: 16,
+                actual: 8
+            })
+        ));
     }
 }
