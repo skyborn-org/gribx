@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import bisect
 import glob
+import io
 import itertools
 import math
 import os
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import numpy as np
@@ -15,6 +17,7 @@ import xarray as xr
 from xarray.backends.common import BackendArray
 
 from . import _gribx_rs
+from ._source import is_remote_source, is_remote_url, resolve_per_source_index_urls
 from .hypercube import (
     GribxOnDiskArray,
     _handle_skipped_offsets,
@@ -32,6 +35,7 @@ from .xarray_plugin import (
 )
 
 _GEO_DIMS = frozenset({"latitude", "longitude", "y", "x", "values", "points"})
+_MAX_REMOTE_OPEN_WORKERS = 8
 
 
 def _is_identity_lazily_indexed(arr: xr.core.indexing.LazilyIndexedArray) -> bool:
@@ -668,24 +672,42 @@ def _combine_lazy_mfdataset(
     return combined
 
 
-def _resolve_paths(paths: str | os.PathLike[str] | Iterable[str | os.PathLike[str]]) -> list[str]:
-    if isinstance(paths, (str, os.PathLike)):
-        raw_items: list[str] = [os.fspath(paths)]
-    else:
-        raw_items = [os.fspath(p) for p in paths]
+def _is_in_memory_or_stream_source(obj: Any) -> bool:
+    return isinstance(obj, (bytes, bytearray, memoryview, io.BytesIO, _gribx_rs.GribIndex)) or callable(
+        getattr(obj, "read", None)
+    )
 
-    resolved: list[str] = []
+
+def _is_local_path_source(obj: Any) -> bool:
+    return isinstance(obj, (str, os.PathLike)) and not is_remote_url(obj)
+
+
+def _resolve_paths(paths: Any) -> list[Any]:
+    if (
+        isinstance(paths, (str, os.PathLike))
+        or is_remote_source(paths)
+        or _is_in_memory_or_stream_source(paths)
+    ):
+        raw_items: list[Any] = [paths]
+    else:
+        raw_items = list(paths)
+
+    resolved: list[Any] = []
     for item in raw_items:
-        if glob.has_magic(item):
-            matched = sorted(glob.glob(item, recursive=True))
+        if is_remote_source(item) or _is_in_memory_or_stream_source(item):
+            resolved.append(item)
+            continue
+        path_str = os.fspath(item)
+        if glob.has_magic(path_str):
+            matched = sorted(glob.glob(path_str, recursive=True))
             resolved.extend(matched)
         else:
-            resolved.append(item)
+            resolved.append(path_str)
 
     if not resolved:
         raise FileNotFoundError(f"no GRIB files matched paths={paths!r}")
     for p in resolved:
-        if not os.path.exists(p):
+        if _is_local_path_source(p) and not os.path.exists(p):
             raise FileNotFoundError(f"GRIB file not found: {p!r}")
     return resolved
 
@@ -712,7 +734,7 @@ class _MultiFileCloser:
 
 
 def open_mfdataset(
-    paths: str | os.PathLike[str] | Iterable[str | os.PathLike[str]],
+    paths: Any,
     *,
     filter_by_keys: Mapping[str, Any] | None = None,
     engine: str | None = None,
@@ -726,14 +748,18 @@ def open_mfdataset(
     compat: str = "no_conflicts",
     combine_attrs: str = "override",
     cf_grid_mapping: bool = False,
+    storage_options: Mapping[str, Any] | None = None,
+    index_url: str | Sequence[str | None] | None = None,
+    header_probe: bool | None = None,
     **kwargs: Any,
 ) -> xr.Dataset:
-    """Open multiple GRIB1/GRIB2 files as a single lazy ``xr.Dataset``.
+    """Open multiple GRIB1/GRIB2 files or remote sources as a single lazy ``xr.Dataset``.
 
-    Scans file headers in parallel via Rust/Rayon (``scan_files_parallel``),
-    builds per-file lazy ``gribx`` datasets (preserving ``GribJump`` regional
-    partial decoding and optional Dask chunking), and combines them via
-    ``xr.combine_by_coords`` or ``xr.concat`` with zero spatial interpolation.
+    Scans local file headers in parallel via Rust/Rayon (``scan_files_parallel``)
+    and remote sources lazily via ``open_remote_grib_index``, builds per-source
+    lazy ``gribx`` datasets (preserving ``GribJump`` regional partial decoding
+    and optional Dask chunking), and combines them via ``xr.combine_by_coords``
+    or ``xr.concat`` with zero spatial interpolation.
     """
     if engine is not None and engine != "gribx":
         raise ValueError("only engine=='gribx' is supported")
@@ -744,6 +770,13 @@ def open_mfdataset(
     backend_kwargs = dict(kwargs.pop("backend_kwargs", {}) or {})
     if cf_grid_mapping:
         backend_kwargs["cf_grid_mapping"] = True
+    if storage_options is not None:
+        backend_kwargs["storage_options"] = storage_options
+    bk_index_url = backend_kwargs.pop("index_url", None)
+    effective_index_url = index_url if index_url is not None else bk_index_url
+    per_source_index_urls = resolve_per_source_index_urls(file_paths, effective_index_url)
+    if header_probe is not None:
+        backend_kwargs["header_probe"] = header_probe
     user_squeeze = backend_kwargs.pop("squeeze", kwargs.pop("squeeze", True))
     if filter_by_keys is not None:
         merged_fbk = dict(backend_kwargs.get("filter_by_keys") or {})
@@ -780,29 +813,64 @@ def open_mfdataset(
     prefer_local = bool(backend_kwargs.get("prefer_local", False))
     defs_arg = defs_list_or_none(backend_kwargs.get("definitions_path"))
 
-    grib_indexes: list[Any] | None = None
-    if parallel and len(file_paths) > 1:
-        grib_indexes = _gribx_rs.GribIndex.open_parallel(
-            file_paths,
+    local_indices = [i for i, p in enumerate(file_paths) if _is_local_path_source(p)]
+    remote_indices = [i for i, p in enumerate(file_paths) if is_remote_source(p)]
+
+    local_grib_indexes: dict[int, Any] = {}
+    if parallel and len(local_indices) > 1:
+        opened_local = _gribx_rs.GribIndex.open_parallel(
+            [file_paths[i] for i in local_indices],
             prefer_local=prefer_local,
             definitions_path=defs_arg,
             read_pv=read_pv,
             skip_corrupted=skip_corrupted or resolved_grib_errors != "raise",
         )
+        for pos, grib_idx in zip(local_indices, opened_local):
+            local_grib_indexes[pos] = grib_idx
 
+    remote_stores: dict[int, GribxDataStore] = {}
     datasets: list[xr.Dataset] = []
     try:
+        if parallel and len(remote_indices) > 1:
+            max_workers = min(len(remote_indices), _MAX_REMOTE_OPEN_WORKERS)
+
+            def _open_remote_store(pos: int) -> tuple[int, GribxDataStore]:
+                bk = dict(backend_kwargs)
+                item_index_url = per_source_index_urls[pos]
+                if item_index_url is not None:
+                    bk["index_url"] = item_index_url
+                return pos, GribxDataStore(file_paths[pos], **bk)
+
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [pool.submit(_open_remote_store, pos) for pos in remote_indices]
+                first_exc: BaseException | None = None
+                for fut in futures:
+                    try:
+                        pos, store = fut.result()
+                        remote_stores[pos] = store
+                    except BaseException as exc:
+                        if first_exc is None:
+                            first_exc = exc
+                if first_exc is not None:
+                    raise first_exc
+
         for i, path in enumerate(file_paths):
-            bk = dict(backend_kwargs)
-            if grib_indexes is not None:
-                _handle_skipped_offsets(
-                    grib_indexes[i],
-                    source_label=path,
-                    grib_errors=resolved_grib_errors,
-                    log=backend_kwargs.get("log"),
-                )
-                bk["grib_index"] = grib_indexes[i]
-            store = GribxDataStore(path, **bk)
+            if i in remote_stores:
+                store = remote_stores.pop(i)
+            else:
+                bk = dict(backend_kwargs)
+                item_index_url = per_source_index_urls[i]
+                if item_index_url is not None:
+                    bk["index_url"] = item_index_url
+                if i in local_grib_indexes:
+                    _handle_skipped_offsets(
+                        local_grib_indexes[i],
+                        source_label=path,
+                        grib_errors=resolved_grib_errors,
+                        log=backend_kwargs.get("log"),
+                    )
+                    bk["grib_index"] = local_grib_indexes[i]
+                store = GribxDataStore(path, **bk)
             ds = _decode_store_to_dataset(store, **decode_kwargs)
             if preprocess is not None:
                 ds = preprocess(ds)
@@ -862,10 +930,15 @@ def open_mfdataset(
 
         if chunks is not None:
             combined = apply_preferred_chunks(combined, chunks)
-        if len(datasets) > 1:
+        if len(datasets) > 1 or combined is not datasets[0]:
             combined.set_close(_MultiFileCloser(datasets))
         return combined
-    except Exception:
+    except BaseException:
+        for store in remote_stores.values():
+            try:
+                store.close()
+            except Exception:
+                pass
         for ds in datasets:
             try:
                 ds.close()
