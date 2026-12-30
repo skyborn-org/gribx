@@ -6,11 +6,13 @@ from __future__ import annotations
 import argparse
 import ast
 from bisect import bisect_right
+from collections import Counter
 import concurrent.futures
 from dataclasses import dataclass
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -58,6 +60,12 @@ APPROVED_INTERNAL_LIB_SHIMS = frozenset(
     }
 )
 OVERSIZED_FILE_LINE_THRESHOLD = 3000
+RAYON_DISPATCH_ALLOWLIST = frozenset({"rust/gribx-core/src/parallel.rs"})
+RAW_RAYON_RE = re.compile(
+    r"\.(?:into_par_iter|par_iter(?:_mut)?|par_chunks(?:_exact)?(?:_mut)?)\s*\(|\brayon::"
+)
+RAYON_SYMBOL_CAP = 220
+WHEEL_MAX_BYTES = 3_584_000
 TEST_ISSUE_SUFFIX_RE = re.compile(r"^test_.*_[0-9]+\.py$")
 ROADMAP_STAGE_FILENAME_RE = re.compile(
     r"(?:^|[_-])(?:stage|phase)[_-]?\d+[a-z]?(?:[_.-]|$)",
@@ -100,10 +108,16 @@ def _iter_tracked_files(root: pathlib.Path, roots: tuple[str, ...]) -> list[path
         except (OSError, subprocess.CalledProcessError):
             pass
     found: list[pathlib.Path] = []
+    skip_dirs = {".git", "__pycache__", "target", ".venv", "venv"}
     for sub in roots:
         base = root / sub
         if base.exists():
-            found.extend(p for p in base.rglob("*") if p.is_file())
+            for p in base.rglob("*"):
+                if not p.is_file() or p.name.startswith("._"):
+                    continue
+                if any(part in skip_dirs for part in p.relative_to(root).parts):
+                    continue
+                found.append(p)
     return sorted(found)
 
 
@@ -1306,6 +1320,236 @@ def scan_standalone_manifest_coverage(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def _strip_rust_comments_and_strings(line: str, block_depth: int) -> tuple[str, int]:
+    """Strip Rust comments and string literal interiors from one line while tracking block-comment depth."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if block_depth > 0:
+            if line[i : i + 2] == "/*":
+                block_depth += 1
+                i += 2
+            elif line[i : i + 2] == "*/":
+                block_depth -= 1
+                i += 2
+            else:
+                i += 1
+            continue
+        if line[i : i + 2] == "//":
+            break
+        if line[i : i + 2] == "/*":
+            block_depth += 1
+            i += 2
+            continue
+        if line[i] == '"':
+            out.append('""')
+            i += 1
+            while i < n:
+                if line[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if line[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        out.append(line[i])
+        i += 1
+    return "".join(out), block_depth
+
+
+def check_raw_rayon_source(source: str, label: str) -> list[str]:
+    """Flag non-test raw Rayon dispatch calls outside the centralized parallel dispatcher module."""
+    if label in RAYON_DISPATCH_ALLOWLIST:
+        return []
+    errors: list[str] = []
+    block_depth = 0
+    pending_cfg_test = False
+    test_brace_depth = 0
+    for lineno, raw_line in enumerate(source.splitlines(), 1):
+        code, block_depth = _strip_rust_comments_and_strings(raw_line, block_depth)
+        stripped = code.strip()
+        if test_brace_depth > 0:
+            test_brace_depth += code.count("{") - code.count("}")
+            if test_brace_depth < 0:
+                test_brace_depth = 0
+            continue
+        if pending_cfg_test:
+            if "{" in code:
+                test_brace_depth = code.count("{") - code.count("}")
+                pending_cfg_test = False
+            elif ";" in code:
+                pending_cfg_test = False
+            continue
+        if re.search(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", code):
+            if "{" in code:
+                test_brace_depth = code.count("{") - code.count("}")
+            elif ";" not in code:
+                pending_cfg_test = True
+            continue
+        if not stripped:
+            continue
+        m = RAW_RAYON_RE.search(code)
+        if m:
+            errors.append(
+                f"raw Rayon dispatch outside {sorted(RAYON_DISPATCH_ALLOWLIST)[0]}: "
+                f"{label}:{lineno}: {m.group(0)} ({stripped})"
+            )
+    return errors
+
+
+def scan_raw_rayon_dispatch(root: pathlib.Path) -> list[str]:
+    """Enforce centralized type-erased Rayon dispatch across tracked non-test Rust sources."""
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, ("rust",)):
+        if path.suffix != ".rs":
+            continue
+        rel_parts = path.relative_to(root).parts
+        if "tests" in rel_parts or path.name == "tests.rs":
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel in RAYON_DISPATCH_ALLOWLIST:
+            continue
+        errors.extend(check_raw_rayon_source(path.read_text(encoding="utf-8", errors="ignore"), rel))
+    return errors
+
+
+def parse_size_sections(output: str) -> dict[str, int]:
+    """Parse section byte sizes from `size -A` / `llvm-size -A` output."""
+    sections: dict[str, int] = {}
+    for line in output.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0].startswith(".") and parts[1].isdigit():
+            sections[parts[0]] = int(parts[1])
+    return sections
+
+
+def parse_nm_symbols(output: str) -> tuple[int, int, list[tuple[str, int, int]]]:
+    """Aggregate symbol sizes by prefix and count Rayon symbols from `nm -S --size-sort` output."""
+    totals: Counter[str] = Counter()
+    counts: Counter[str] = Counter()
+    rayon_syms = 0
+    total_syms = 0
+    for line in output.splitlines():
+        parts = line.strip().split(None, 3)
+        if len(parts) == 4 and parts[1].isdigit():
+            sz = int(parts[1])
+            sym = parts[3]
+        elif len(parts) >= 3 and parts[0].isdigit():
+            sz = int(parts[0])
+            sym = " ".join(parts[2:])
+        else:
+            continue
+        total_syms += 1
+        if "rayon" in sym:
+            rayon_syms += 1
+        prefix = "::".join(sym.split("<", 1)[0].split("::")[:2]) or sym[:40]
+        totals[prefix] += sz
+        counts[prefix] += 1
+    top = [(k, v, counts[k]) for k, v in totals.most_common(15)]
+    return total_syms, rayon_syms, top
+
+
+def run_elf_profile(
+    so_path: pathlib.Path,
+    *,
+    wheel_path: pathlib.Path | None = None,
+    max_rayon_symbols: int = RAYON_SYMBOL_CAP,
+    max_wheel_bytes: int = WHEEL_MAX_BYTES,
+    summary_path: str | None = None,
+) -> list[str]:
+    """Inspect an unstripped dist/release `.so` and optional wheel against symbol/size guardrails."""
+    errors: list[str] = []
+    if not so_path.is_file():
+        return [f"ELF artifact not found: {so_path}"]
+
+    size_bin = shutil.which("llvm-size") or shutil.which("size")
+    nm_bin = shutil.which("llvm-nm") or shutil.which("nm")
+    if size_bin is None or nm_bin is None:
+        return [f"missing ELF profiling tools (size={size_bin}, nm={nm_bin})"]
+
+    size_out = subprocess.check_output(
+        [size_bin, "-A", str(so_path)],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    sections = parse_size_sections(size_out)
+
+    nm_proc = subprocess.run(
+        [nm_bin, "--defined-only", "-S", "--demangle", "--size-sort", "-t", "d", str(so_path)],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+    if nm_proc.returncode != 0:
+        return [f"nm failed on {so_path}: {nm_proc.stderr.strip()}"]
+
+    total_syms, rayon_syms, top = parse_nm_symbols(nm_proc.stdout)
+    if total_syms == 0:
+        return [
+            f"ELF symbol table empty in {so_path} — build with CARGO_PROFILE_*_STRIP=none before profiling"
+        ]
+
+    text_bytes = sections.get(".text", 0)
+    rodata_bytes = sections.get(".rodata", 0)
+    eh_frame_bytes = sections.get(".eh_frame", 0)
+    except_bytes = sections.get(".gcc_except_table", 0)
+    wheel_bytes = wheel_path.stat().st_size if wheel_path and wheel_path.is_file() else None
+    if wheel_path is not None and wheel_bytes is None:
+        errors.append(f"wheel artifact not found: {wheel_path}")
+
+    print(
+        f"[elf] .text={text_bytes} .rodata={rodata_bytes} .eh_frame={eh_frame_bytes} "
+        f".gcc_except_table={except_bytes} total_syms={total_syms} "
+        f"rayon_syms={rayon_syms} (cap<={max_rayon_symbols})"
+        + (f" wheel={wheel_bytes} (cap<={max_wheel_bytes})" if wheel_bytes is not None else "")
+    )
+    for prefix, sz, cnt in top:
+        print(f"[elf]   {sz / 1024:8.1f} KiB  ({cnt:5d} syms)  {prefix}")
+
+    if rayon_syms > max_rayon_symbols:
+        errors.append(f"Rayon symbol count {rayon_syms} exceeds cap {max_rayon_symbols}")
+    if wheel_bytes is not None and wheel_bytes > max_wheel_bytes:
+        errors.append(f"wheel size {wheel_bytes} bytes exceeds cap {max_wheel_bytes} bytes")
+
+    if summary_path:
+        status = "PASS" if not errors else "FAIL"
+        lines = [
+            f"### ELF Section & Symbol Profile ({status})",
+            "",
+            "| Metric | Value | Cap |",
+            "| --- | ---: | ---: |",
+            f"| `.text` | {text_bytes:,} B | — |",
+            f"| `.rodata` | {rodata_bytes:,} B | — |",
+            f"| `.eh_frame` | {eh_frame_bytes:,} B | — |",
+            f"| `.gcc_except_table` | {except_bytes:,} B | — |",
+            f"| Defined symbols | {total_syms:,} | — |",
+            f"| Rayon symbols | {rayon_syms:,} | `<= {max_rayon_symbols:,}` |",
+        ]
+        if wheel_bytes is not None:
+            lines.append(f"| Stripped wheel | {wheel_bytes:,} B | `<= {max_wheel_bytes:,} B` |")
+        lines.extend(
+            [
+                "",
+                "<details><summary>Top 15 symbol prefixes</summary>",
+                "",
+                "| Prefix | Size (KiB) | Symbols |",
+                "| --- | ---: | ---: |",
+            ]
+        )
+        for prefix, sz, cnt in top:
+            lines.append(f"| `{prefix}` | {sz / 1024:.1f} | {cnt} |")
+        lines.extend(["", "</details>", ""])
+        with pathlib.Path(summary_path).open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1316,6 +1560,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_roadmap_stage_filenames(root))
     errors.extend(scan_workflow_pinning(root))
     errors.extend(scan_standalone_manifest_coverage(root))
+    errors.extend(scan_raw_rayon_dispatch(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
     return errors
@@ -1343,6 +1588,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cpd-min-tokens", type=int, default=120, help="Minimum tokens per clone.")
     parser.add_argument("--cpd-workers", type=int, default=0, help="Worker processes (0 = auto).")
     parser.add_argument("--cpd-summary", default=None, help="Optional Markdown summary output file.")
+    parser.add_argument(
+        "--elf-profile",
+        default=None,
+        help="Optional unstripped .so path to inspect ELF sections and symbol prefixes.",
+    )
+    parser.add_argument(
+        "--wheel",
+        default=None,
+        help="Optional stripped wheel path to validate against --max-wheel-bytes.",
+    )
+    parser.add_argument(
+        "--max-rayon-symbols",
+        type=int,
+        default=RAYON_SYMBOL_CAP,
+        help="Maximum allowed Rayon-related symbols in --elf-profile.",
+    )
+    parser.add_argument(
+        "--max-wheel-bytes",
+        type=int,
+        default=WHEEL_MAX_BYTES,
+        help="Maximum allowed stripped wheel size in bytes.",
+    )
+    parser.add_argument(
+        "--elf-summary",
+        default=None,
+        help="Optional Markdown summary output file for --elf-profile.",
+    )
     args = parser.parse_args(argv)
     root = pathlib.Path(__file__).resolve().parent.parent
     errors = run_all(root, base_ref=args.base_ref)
@@ -1362,6 +1634,24 @@ def main(argv: list[str] | None = None) -> int:
             summary_path=args.cpd_summary,
         )
         errors.extend(cpd_errors)
+    if args.elf_profile:
+        errors.extend(
+            run_elf_profile(
+                pathlib.Path(args.elf_profile),
+                wheel_path=pathlib.Path(args.wheel) if args.wheel else None,
+                max_rayon_symbols=args.max_rayon_symbols,
+                max_wheel_bytes=args.max_wheel_bytes,
+                summary_path=args.elf_summary,
+            )
+        )
+    elif args.wheel:
+        wheel_p = pathlib.Path(args.wheel)
+        if not wheel_p.is_file():
+            errors.append(f"wheel artifact not found: {wheel_p}")
+        elif wheel_p.stat().st_size > args.max_wheel_bytes:
+            errors.append(
+                f"wheel size {wheel_p.stat().st_size} bytes exceeds cap {args.max_wheel_bytes} bytes"
+            )
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)

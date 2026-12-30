@@ -19,8 +19,6 @@ use std::io::Write;
 use std::ops::Range;
 use std::sync::mpsc;
 
-use rayon::prelude::*;
-
 pub use ccsds::{
     append_ccsds_sections_5_6_7, append_ccsds_sections_5_6_7_with_jump_info, encode_ccsds_aec,
     CCSDS_FLAG_DATA_3BYTE, CCSDS_FLAG_DATA_PREPROCESS, CCSDS_FLAG_DATA_SIGNED, CCSDS_FLAG_MSB,
@@ -333,8 +331,8 @@ impl EncodePool {
         if jobs.len() <= 1 {
             jobs.iter().map(run_one).collect()
         } else {
-            crate::planner::run_with_thread_cap(self.config.effective_thread_cap(), || {
-                jobs.par_iter().map(run_one).collect()
+            crate::parallel::run_with_thread_cap(self.config.effective_thread_cap(), || {
+                crate::parallel::par_try_collect(jobs.len(), 1, |idx| run_one(&jobs[idx]))
             })
         }
     }
@@ -474,7 +472,9 @@ pub fn encode_grib2_batch(jobs: &[EncodeJob<'_>]) -> Result<Vec<Vec<u8>>, Encode
     if jobs.len() <= 1 {
         jobs.iter().map(run_one).collect()
     } else {
-        crate::planner::run_with_scoped_threads(|| jobs.par_iter().map(run_one).collect())
+        crate::parallel::run_with_scoped_threads(|| {
+            crate::parallel::par_try_collect(jobs.len(), 1, |idx| run_one(&jobs[idx]))
+        })
     }
 }
 
@@ -930,7 +930,9 @@ pub(crate) fn encode_grib2_wave_with_jump_info(
     if slice.len() <= 1 {
         slice.iter().map(run_one).collect()
     } else {
-        crate::planner::run_with_scoped_threads(|| slice.par_iter().map(run_one).collect())
+        crate::parallel::run_with_scoped_threads(|| {
+            crate::parallel::par_try_collect(slice.len(), 1, |idx| run_one(&slice[idx]))
+        })
     }
 }
 
@@ -1043,7 +1045,9 @@ pub fn encode_and_write_grib1_wavefront<W: Write + Send>(
             if slice.len() <= 1 {
                 slice.iter().map(run_one).collect()
             } else {
-                crate::planner::run_with_scoped_threads(|| slice.par_iter().map(run_one).collect())
+                crate::parallel::run_with_scoped_threads(|| {
+                    crate::parallel::par_try_collect(slice.len(), 1, |idx| run_one(&slice[idx]))
+                })
             }
         },
     )

@@ -552,6 +552,198 @@ fn unpack_simple_typed<T: FloatSlot, const UNIT_D: bool>(
     }
 }
 
+trait ScaledIntSample: Copy {
+    fn is_sentinel(self) -> bool;
+    fn to_f64(self) -> f64;
+}
+
+impl ScaledIntSample for i64 {
+    #[inline(always)]
+    fn is_sentinel(self) -> bool {
+        self == i64::MAX
+    }
+
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+}
+
+impl ScaledIntSample for i128 {
+    #[inline(always)]
+    fn is_sentinel(self) -> bool {
+        self == i128::MIN
+    }
+
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot bitmap-scaling inner loop with compile-time hoisted sentinel and decimal-scale flags"
+)]
+fn apply_scaled_bitmap_inner<
+    I: ScaledIntSample,
+    T: FloatSlot,
+    const CHECK_SENTINEL: bool,
+    const UNIT_D: bool,
+>(
+    ints: &[I],
+    bmp: BitmapRef<'_>,
+    bin_scale: f64,
+    ref_val: f64,
+    dec_scale: f64,
+    n_points: usize,
+    missing: T,
+    dst: &mut [T],
+) -> Result<(), DecodeError> {
+    let mut ci = 0usize;
+    for (i, slot) in dst[..n_points].iter_mut().enumerate() {
+        if bmp.is_valid(i) {
+            if ci >= ints.len() {
+                return Err(DecodeError::InvalidData {
+                    msg: "coded values exhausted before bitmap finished".to_string(),
+                });
+            }
+            let xv = ints[ci];
+            ci += 1;
+            *slot = if CHECK_SENTINEL && xv.is_sentinel() {
+                missing
+            } else {
+                scale_sample::<T, UNIT_D>(xv.to_f64(), ref_val, bin_scale, dec_scale)
+            };
+        } else {
+            *slot = missing;
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies GRIB scaling, missing-sentinel handling, and optional bitmap to unpacked integer samples in place"
+)]
+fn apply_scaled_typed<I: ScaledIntSample, T: FloatSlot>(
+    ints: &[I],
+    bin_scale: f64,
+    ref_val: f64,
+    dec_scale: f64,
+    check_sentinel: bool,
+    bitmap: Option<BitmapRef<'_>>,
+    n_points: usize,
+    missing_value: f64,
+    dst: &mut [T],
+) -> Result<(), DecodeError> {
+    let unit_d = dec_scale == 1.0;
+    let missing = T::from_f64(missing_value);
+    match bitmap {
+        None => {
+            if ints.len() < n_points {
+                return Err(DecodeError::InvalidData {
+                    msg: format!(
+                        "coded value count {} smaller than numberOfPoints {}",
+                        ints.len(),
+                        n_points
+                    ),
+                });
+            }
+            if check_sentinel {
+                for (slot, &xv) in dst[..n_points].iter_mut().zip(&ints[..n_points]) {
+                    *slot = if xv.is_sentinel() {
+                        missing
+                    } else if unit_d {
+                        scale_sample::<T, true>(xv.to_f64(), ref_val, bin_scale, dec_scale)
+                    } else {
+                        scale_sample::<T, false>(xv.to_f64(), ref_val, bin_scale, dec_scale)
+                    };
+                }
+            } else if unit_d {
+                for (slot, &xv) in dst[..n_points].iter_mut().zip(&ints[..n_points]) {
+                    *slot = scale_sample::<T, true>(xv.to_f64(), ref_val, bin_scale, dec_scale);
+                }
+            } else {
+                for (slot, &xv) in dst[..n_points].iter_mut().zip(&ints[..n_points]) {
+                    *slot = scale_sample::<T, false>(xv.to_f64(), ref_val, bin_scale, dec_scale);
+                }
+            }
+        }
+        Some(bmp) => {
+            let need_bytes = n_points.div_ceil(8);
+            if bmp.bytes.len() < need_bytes {
+                return Err(DecodeError::Truncated {
+                    offset: bmp.bytes.len(),
+                    msg: "bitmap shorter than numberOfPoints",
+                });
+            }
+            match (check_sentinel, unit_d) {
+                (true, true) => apply_scaled_bitmap_inner::<I, T, true, true>(
+                    ints, bmp, bin_scale, ref_val, dec_scale, n_points, missing, dst,
+                )?,
+                (true, false) => apply_scaled_bitmap_inner::<I, T, true, false>(
+                    ints, bmp, bin_scale, ref_val, dec_scale, n_points, missing, dst,
+                )?,
+                (false, true) => apply_scaled_bitmap_inner::<I, T, false, true>(
+                    ints, bmp, bin_scale, ref_val, dec_scale, n_points, missing, dst,
+                )?,
+                (false, false) => apply_scaled_bitmap_inner::<I, T, false, false>(
+                    ints, bmp, bin_scale, ref_val, dec_scale, n_points, missing, dst,
+                )?,
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches GRIB scaling, missing-sentinel handling, and optional bitmap across OutputSlice variants"
+)]
+fn apply_scaled_ints_with_bitmap<I: ScaledIntSample>(
+    ints: &[I],
+    bin_scale: f64,
+    ref_val: f64,
+    dec_scale: f64,
+    check_sentinel: bool,
+    bitmap: Option<BitmapRef<'_>>,
+    n_points: usize,
+    missing_value: f64,
+    out: &mut OutputSlice<'_>,
+) -> Result<(), DecodeError> {
+    if out.len() < n_points {
+        return Err(DecodeError::BufferTooSmall {
+            expected: n_points,
+            actual: out.len(),
+        });
+    }
+    match out {
+        OutputSlice::F32(dst) => apply_scaled_typed(
+            ints,
+            bin_scale,
+            ref_val,
+            dec_scale,
+            check_sentinel,
+            bitmap,
+            n_points,
+            missing_value,
+            dst,
+        ),
+        OutputSlice::F64(dst) => apply_scaled_typed(
+            ints,
+            bin_scale,
+            ref_val,
+            dec_scale,
+            check_sentinel,
+            bitmap,
+            n_points,
+            missing_value,
+            dst,
+        ),
+    }
+}
+
 /// Scale signed integer values directly into `out[..n_points]`, applying optional bitmap in-place.
 #[expect(
     clippy::too_many_arguments,
@@ -568,134 +760,17 @@ pub fn apply_scaled_i64_with_bitmap(
     missing_value: f64,
     out: &mut OutputSlice<'_>,
 ) -> Result<(), DecodeError> {
-    if out.len() < n_points {
-        return Err(DecodeError::BufferTooSmall {
-            expected: n_points,
-            actual: out.len(),
-        });
-    }
-    let unit_d = dec_scale == 1.0;
-    match (bitmap, out) {
-        (None, OutputSlice::F32(dst)) => {
-            if ints.len() < n_points {
-                return Err(DecodeError::InvalidData {
-                    msg: format!(
-                        "coded value count {} smaller than numberOfPoints {}",
-                        ints.len(),
-                        n_points
-                    ),
-                });
-            }
-            let m = missing_value as f32;
-            if check_sentinel {
-                for (slot, &xv) in dst[..n_points].iter_mut().zip(&ints[..n_points]) {
-                    *slot = if xv == i64::MAX {
-                        m
-                    } else if unit_d {
-                        (((xv as f64) * bin_scale) + ref_val) as f32
-                    } else {
-                        ((((xv as f64) * bin_scale) + ref_val) * dec_scale) as f32
-                    };
-                }
-            } else if unit_d {
-                for (slot, &xv) in dst[..n_points].iter_mut().zip(&ints[..n_points]) {
-                    *slot = (((xv as f64) * bin_scale) + ref_val) as f32;
-                }
-            } else {
-                for (slot, &xv) in dst[..n_points].iter_mut().zip(&ints[..n_points]) {
-                    *slot = ((((xv as f64) * bin_scale) + ref_val) * dec_scale) as f32;
-                }
-            }
-        }
-        (None, OutputSlice::F64(dst)) => {
-            if ints.len() < n_points {
-                return Err(DecodeError::InvalidData {
-                    msg: format!(
-                        "coded value count {} smaller than numberOfPoints {}",
-                        ints.len(),
-                        n_points
-                    ),
-                });
-            }
-            if check_sentinel {
-                for (slot, &xv) in dst[..n_points].iter_mut().zip(&ints[..n_points]) {
-                    *slot = if xv == i64::MAX {
-                        missing_value
-                    } else if unit_d {
-                        ((xv as f64) * bin_scale) + ref_val
-                    } else {
-                        (((xv as f64) * bin_scale) + ref_val) * dec_scale
-                    };
-                }
-            } else if unit_d {
-                for (slot, &xv) in dst[..n_points].iter_mut().zip(&ints[..n_points]) {
-                    *slot = ((xv as f64) * bin_scale) + ref_val;
-                }
-            } else {
-                for (slot, &xv) in dst[..n_points].iter_mut().zip(&ints[..n_points]) {
-                    *slot = (((xv as f64) * bin_scale) + ref_val) * dec_scale;
-                }
-            }
-        }
-        (Some(bmp), OutputSlice::F32(dst)) => {
-            let need_bytes = n_points.div_ceil(8);
-            if bmp.bytes.len() < need_bytes {
-                return Err(DecodeError::Truncated {
-                    offset: bmp.bytes.len(),
-                    msg: "bitmap shorter than numberOfPoints",
-                });
-            }
-            let m = missing_value as f32;
-            let mut ci = 0usize;
-            for (i, slot) in dst[..n_points].iter_mut().enumerate() {
-                if bmp.is_valid(i) {
-                    if ci >= ints.len() {
-                        return Err(DecodeError::InvalidData {
-                            msg: "coded values exhausted before bitmap finished".to_string(),
-                        });
-                    }
-                    let xv = ints[ci];
-                    ci += 1;
-                    *slot = if check_sentinel && xv == i64::MAX {
-                        m
-                    } else {
-                        scale_sample::<f32, false>(xv as f64, ref_val, bin_scale, dec_scale)
-                    };
-                } else {
-                    *slot = m;
-                }
-            }
-        }
-        (Some(bmp), OutputSlice::F64(dst)) => {
-            let need_bytes = n_points.div_ceil(8);
-            if bmp.bytes.len() < need_bytes {
-                return Err(DecodeError::Truncated {
-                    offset: bmp.bytes.len(),
-                    msg: "bitmap shorter than numberOfPoints",
-                });
-            }
-            let mut ci = 0usize;
-            for (i, slot) in dst[..n_points].iter_mut().enumerate() {
-                if bmp.is_valid(i) {
-                    if ci >= ints.len() {
-                        return Err(DecodeError::InvalidData {
-                            msg: "coded values exhausted before bitmap finished".to_string(),
-                        });
-                    }
-                    let xv = ints[ci];
-                    ci += 1;
-                    *slot = if check_sentinel && xv == i64::MAX {
-                        missing_value
-                    } else {
-                        scale_sample::<f64, false>(xv as f64, ref_val, bin_scale, dec_scale)
-                    };
-                } else {
-                    *slot = missing_value;
-                }
-            }
-        }
-    }
-    Ok(())
+    apply_scaled_ints_with_bitmap(
+        ints,
+        bin_scale,
+        ref_val,
+        dec_scale,
+        check_sentinel,
+        bitmap,
+        n_points,
+        missing_value,
+        out,
+    )
 }
 
 /// Scale `i128` values (`33..=64`-bit wide paths using `i128::MIN` sentinel) into `out[..n_points]`.
@@ -714,114 +789,17 @@ pub fn apply_scaled_i128_with_bitmap(
     missing_value: f64,
     out: &mut OutputSlice<'_>,
 ) -> Result<(), DecodeError> {
-    if out.len() < n_points {
-        return Err(DecodeError::BufferTooSmall {
-            expected: n_points,
-            actual: out.len(),
-        });
-    }
-    let unit_d = dec_scale == 1.0;
-    match (bitmap, out) {
-        (None, OutputSlice::F32(dst)) => {
-            if ints.len() < n_points {
-                return Err(DecodeError::InvalidData {
-                    msg: format!(
-                        "coded value count {} smaller than numberOfPoints {}",
-                        ints.len(),
-                        n_points
-                    ),
-                });
-            }
-            let m = missing_value as f32;
-            for (slot, &xv) in dst[..n_points].iter_mut().zip(&ints[..n_points]) {
-                *slot = if check_sentinel && xv == i128::MIN {
-                    m
-                } else if unit_d {
-                    (((xv as f64) * bin_scale) + ref_val) as f32
-                } else {
-                    ((((xv as f64) * bin_scale) + ref_val) * dec_scale) as f32
-                };
-            }
-        }
-        (None, OutputSlice::F64(dst)) => {
-            if ints.len() < n_points {
-                return Err(DecodeError::InvalidData {
-                    msg: format!(
-                        "coded value count {} smaller than numberOfPoints {}",
-                        ints.len(),
-                        n_points
-                    ),
-                });
-            }
-            for (slot, &xv) in dst[..n_points].iter_mut().zip(&ints[..n_points]) {
-                *slot = if check_sentinel && xv == i128::MIN {
-                    missing_value
-                } else if unit_d {
-                    ((xv as f64) * bin_scale) + ref_val
-                } else {
-                    (((xv as f64) * bin_scale) + ref_val) * dec_scale
-                };
-            }
-        }
-        (Some(bmp), OutputSlice::F32(dst)) => {
-            let need_bytes = n_points.div_ceil(8);
-            if bmp.bytes.len() < need_bytes {
-                return Err(DecodeError::Truncated {
-                    offset: bmp.bytes.len(),
-                    msg: "bitmap shorter than numberOfPoints",
-                });
-            }
-            let m = missing_value as f32;
-            let mut ci = 0usize;
-            for (i, slot) in dst[..n_points].iter_mut().enumerate() {
-                if bmp.is_valid(i) {
-                    if ci >= ints.len() {
-                        return Err(DecodeError::InvalidData {
-                            msg: "coded values exhausted before bitmap finished".to_string(),
-                        });
-                    }
-                    let xv = ints[ci];
-                    ci += 1;
-                    *slot = if check_sentinel && xv == i128::MIN {
-                        m
-                    } else {
-                        scale_sample::<f32, false>(xv as f64, ref_val, bin_scale, dec_scale)
-                    };
-                } else {
-                    *slot = m;
-                }
-            }
-        }
-        (Some(bmp), OutputSlice::F64(dst)) => {
-            let need_bytes = n_points.div_ceil(8);
-            if bmp.bytes.len() < need_bytes {
-                return Err(DecodeError::Truncated {
-                    offset: bmp.bytes.len(),
-                    msg: "bitmap shorter than numberOfPoints",
-                });
-            }
-            let mut ci = 0usize;
-            for (i, slot) in dst[..n_points].iter_mut().enumerate() {
-                if bmp.is_valid(i) {
-                    if ci >= ints.len() {
-                        return Err(DecodeError::InvalidData {
-                            msg: "coded values exhausted before bitmap finished".to_string(),
-                        });
-                    }
-                    let xv = ints[ci];
-                    ci += 1;
-                    *slot = if check_sentinel && xv == i128::MIN {
-                        missing_value
-                    } else {
-                        scale_sample::<f64, false>(xv as f64, ref_val, bin_scale, dec_scale)
-                    };
-                } else {
-                    *slot = missing_value;
-                }
-            }
-        }
-    }
-    Ok(())
+    apply_scaled_ints_with_bitmap(
+        ints,
+        bin_scale,
+        ref_val,
+        dec_scale,
+        check_sentinel,
+        bitmap,
+        n_points,
+        missing_value,
+        out,
+    )
 }
 
 /// Reverse odd-indexed rows (`1, 3, 5, ...`) in-place (`DataApplyBoustrophedonic.cc:100-128`).

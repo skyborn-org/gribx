@@ -16,8 +16,6 @@
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
-use rayon::prelude::*;
-
 use crate::bitstream::{
     codes_pow10, codes_pow2, f32_be, f64_be, ibm_to_f64, read_bits_unchecked, signed2, u16_be,
     u32_be, BitReader, OutputSlice, OutputSliceElement,
@@ -3612,11 +3610,13 @@ fn decode_ranges_batch_slice<T: OutputSliceElement>(
     if rows <= 1 {
         decode_row(&mut out_slice[..row_stride], msg_indices[0])
     } else {
-        crate::planner::run_with_scoped_threads(|| {
-            out_slice[..rows * row_stride]
-                .par_chunks_exact_mut(row_stride)
-                .zip(msg_indices.par_iter())
-                .try_for_each(|(chunk, &idx)| decode_row(chunk, idx))
+        crate::parallel::run_with_scoped_threads(|| {
+            crate::parallel::par_chunks_mut_try(
+                &mut out_slice[..rows * row_stride],
+                row_stride,
+                1,
+                |row_i, chunk| decode_row(chunk, msg_indices[row_i]),
+            )
         })
     }
 }
