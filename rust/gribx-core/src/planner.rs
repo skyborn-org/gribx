@@ -164,15 +164,20 @@ thread_local! {
     static SCOPED_BUDGET_STACK: RefCell<Vec<(u64, ActiveResourceBudget)>> = const { RefCell::new(Vec::new()) };
 }
 
+#[inline]
+pub(crate) fn next_budget_token() -> u64 {
+    NEXT_BUDGET_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Push a scoped resource budget onto the current thread's stack, returning its token.
 pub fn push_scoped_budget(budget: ActiveResourceBudget) -> u64 {
-    let token = NEXT_BUDGET_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let token = next_budget_token();
     push_scoped_budget_with_token(token, budget);
     token
 }
 
 #[inline]
-fn push_scoped_budget_with_token(token: u64, budget: ActiveResourceBudget) {
+pub(crate) fn push_scoped_budget_with_token(token: u64, budget: ActiveResourceBudget) {
     SCOPED_BUDGET_STACK.with(|cell| {
         cell.borrow_mut().push((token, budget));
     });
@@ -560,78 +565,7 @@ pub fn scoped_thread_cap() -> Option<usize> {
     })
 }
 
-struct PoolBudgetGuard<'a> {
-    pool: &'a rayon::ThreadPool,
-    token: Option<u64>,
-}
-
-impl Drop for PoolBudgetGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(tok) = self.token.take() {
-            self.pool.broadcast(|_| {
-                pop_scoped_budget(Some(tok));
-            });
-        }
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn install_in_capped_pool(limit: usize, f: &mut (dyn FnMut() + Send)) {
-    let inherited = current_scoped_budget();
-    if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(limit).build() {
-        let _guard = inherited.map(|budget| {
-            let tok = NEXT_BUDGET_TOKEN.fetch_add(1, Ordering::Relaxed);
-            pool.broadcast(|_| {
-                push_scoped_budget_with_token(tok, budget.clone());
-            });
-            PoolBudgetGuard {
-                pool: &pool,
-                token: Some(tok),
-            }
-        });
-        pool.install(f);
-    } else {
-        f();
-    }
-}
-
-/// Execute `f` inside a thread-capped Rayon pool when `cap` constrains threads
-/// below the global Rayon pool; otherwise run `f` directly with zero overhead.
-#[inline]
-pub fn run_with_thread_cap<R: Send>(cap: Option<usize>, f: impl FnOnce() -> R + Send) -> R {
-    let mut f = Some(f);
-    let mut out: Option<R> = None;
-    let mut run = || {
-        if let Some(cb) = f.take() {
-            out = Some(cb());
-        }
-    };
-    if let Some(limit) = cap {
-        let limit = limit.max(1);
-        if limit < rayon::current_num_threads() {
-            install_in_capped_pool(limit, &mut run);
-            #[expect(
-                clippy::expect_used,
-                reason = "install_in_capped_pool always invokes run synchronously"
-            )]
-            return out.expect("run_with_thread_cap output populated");
-        }
-    }
-    run();
-    #[expect(
-        clippy::expect_used,
-        reason = "run() always populates out on the current thread"
-    )]
-    out.expect("run_with_thread_cap output populated")
-}
-
-/// Execute `f` inside a thread-capped Rayon pool when an active scoped `resource_budget`
-/// constrains threads below the global Rayon pool; otherwise run `f` directly with zero overhead.
-#[inline]
-pub fn run_with_scoped_threads<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    run_with_thread_cap(scoped_thread_cap(), f)
-}
+pub use crate::parallel::{run_with_scoped_threads, run_with_thread_cap};
 
 /// Resolve auto default worker thread cap (`GRIBX_MAX_DEFAULT_WORKERS` -> `SKYBORN_MAX_DEFAULT_WORKERS` -> 16; `0` = uncapped).
 pub fn resolve_max_default_workers_from_env(

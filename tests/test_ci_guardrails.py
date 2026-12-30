@@ -549,3 +549,76 @@ def test_workflow_hardening_guardrails() -> None:
         "    timeout-minutes: 45\n"
     )
     assert guardrails.check_workflow_pinning_source(valid_block, ".github/workflows/build-wheels.yml") == []
+
+
+def test_raw_rayon_dispatch_guardrails() -> None:
+    assert guardrails.scan_raw_rayon_dispatch(REPO_ROOT) == []
+
+    bad = guardrails.check_raw_rayon_source(
+        "fn work(xs: &[u8]) -> usize {\n    xs.par_iter().count()\n}\n",
+        "rust/gribx-core/src/sample.rs",
+    )
+    assert len(bad) == 1
+    assert "rust/gribx-core/src/sample.rs:2" in bad[0]
+
+    bad_pool = guardrails.check_raw_rayon_source(
+        "fn run() {\n    let _ = rayon::ThreadPoolBuilder::new().build();\n}\n",
+        "rust/gribx-core/src/sample.rs",
+    )
+    assert len(bad_pool) == 1
+
+    allowed = guardrails.check_raw_rayon_source(
+        "fn work(xs: &[u8]) -> usize {\n    xs.par_iter().count()\n}\n",
+        "rust/gribx-core/src/parallel.rs",
+    )
+    assert allowed == []
+
+    test_only = guardrails.check_raw_rayon_source(
+        "fn ok() {}\n#[cfg(test)]\nmod tests {\n    use rayon::prelude::*;\n    fn t(xs: &[u8]) { let _ = xs.par_iter().count(); }\n}\n",
+        "rust/gribx-core/src/sample.rs",
+    )
+    assert test_only == []
+
+    comment_and_string = guardrails.check_raw_rayon_source(
+        '// xs.par_iter()\nfn msg() -> &\'static str { "rayon::ThreadPoolBuilder" }\n',
+        "rust/gribx-core/src/sample.rs",
+    )
+    assert comment_and_string == []
+
+
+def test_elf_profile_parsers_and_wheel_cap_consistency(tmp_path: pathlib.Path) -> None:
+    size_out = (
+        "lib_gribx_rs.so  :\n"
+        "section                 size      addr\n"
+        ".text                4500000    159872\n"
+        ".rodata               550000   4660000\n"
+        ".eh_frame             320000   5210000\n"
+        ".gcc_except_table     110000   5530000\n"
+    )
+    sections = guardrails.parse_size_sections(size_out)
+    assert sections == {
+        ".text": 4_500_000,
+        ".rodata": 550_000,
+        ".eh_frame": 320_000,
+        ".gcc_except_table": 110_000,
+    }
+
+    nm_out = (
+        "0000000000001000 0000000000001024 t gribx_core::parallel::par_run_workers\n"
+        "0000000000002000 0000000000000512 t rayon_core::registry::Registry::new\n"
+        "0000000000003000 0000000000000256 t rayon::iter::for_each\n"
+    )
+    total_syms, rayon_syms, top = guardrails.parse_nm_symbols(nm_out)
+    assert total_syms == 3
+    assert rayon_syms == 2
+    assert top[0][0] == "gribx_core::parallel"
+
+    big_whl = tmp_path / "gribx-test.whl"
+    big_whl.write_bytes(b"\x00" * (guardrails.WHEEL_MAX_BYTES + 1))
+    assert guardrails.main(["--wheel", str(big_whl)]) == 1
+
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    bw_text = (REPO_ROOT / ".github" / "workflows" / "build-wheels.yml").read_text(encoding="utf-8")
+    cap_str = str(guardrails.WHEEL_MAX_BYTES)
+    assert cap_str in ci_text
+    assert cap_str in bw_text

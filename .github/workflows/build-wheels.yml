@@ -184,6 +184,8 @@ jobs:
                   exit 1
                 fi
               done
+              CARGO_PROFILE_DIST_STRIP=none PYO3_PYTHON=/opt/python/cp312-cp312/bin/python cargo build --profile dist -p gribx-py --lib
+              cp -f /cache/target/dist/lib_gribx_rs.so /cache/target/dist/lib_gribx_rs.unstripped.so
               /opt/python/cp312-cp312/bin/maturin build --profile dist --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
               chmod -R a+rX dist
             '
@@ -213,7 +215,7 @@ jobs:
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, plat_glob), f"Unexpected wheel tag for {arch}: {whl.name}"
-              assert whl.stat().st_size <= 3670016, f"Wheel exceeds 3.5 MiB: {whl.name} ({whl.stat().st_size} bytes)"
+              assert whl.stat().st_size <= 3584000, f"Wheel exceeds cap (3584000 bytes): {whl.name} ({whl.stat().st_size} bytes)"
               built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
                   names = zf.namelist()
@@ -229,6 +231,11 @@ jobs:
           print(f"Linux ({arch}) wheel allowlist & parity verified ({len(whls)} wheels)")
           PY
           WHL=$(find dist -name "*-cp312-*manylinux2014_${ARCH}*.whl" | head -n 1)
+          python -B tools/check_ci_guardrails.py \
+            --elf-profile "$RUNNER_TEMP/manylinux-cache/target/dist/lib_gribx_rs.unstripped.so" \
+            --wheel "$WHL" \
+            --elf-summary "$GITHUB_STEP_SUMMARY"
+          rm -f "$RUNNER_TEMP/manylinux-cache/target/dist/lib_gribx_rs.unstripped.so"
           pip install --no-deps "$WHL"
           SO=$(python -B -c 'import gribx._gribx_rs as m; print(m.__file__)')
           if ldd "$SO" | grep -iE "lib(eccodes|openjp2|aec|png)"; then
@@ -338,7 +345,7 @@ jobs:
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, plat_glob), f"Unexpected wheel tag for {target}: {whl.name}"
-              assert whl.stat().st_size <= 3670016, f"Wheel exceeds 3.5 MiB: {whl.name} ({whl.stat().st_size} bytes)"
+              assert whl.stat().st_size <= 3584000, f"Wheel exceeds cap (3584000 bytes): {whl.name} ({whl.stat().st_size} bytes)"
               built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
                   names = zf.namelist()
@@ -447,7 +454,7 @@ jobs:
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, "*win_amd64.whl"), f"Unexpected wheel tag: {whl.name}"
-              assert whl.stat().st_size <= 3670016, f"Wheel exceeds 3.5 MiB: {whl.name} ({whl.stat().st_size} bytes)"
+              assert whl.stat().st_size <= 3584000, f"Wheel exceeds cap (3584000 bytes): {whl.name} ({whl.stat().st_size} bytes)"
               built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
                   names = zf.namelist()

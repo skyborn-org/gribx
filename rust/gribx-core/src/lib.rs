@@ -15,6 +15,7 @@ pub mod j2k;
 pub mod local_sec2;
 pub mod mars;
 pub mod nearest;
+pub(crate) mod parallel;
 pub mod pdt_ext;
 pub mod planner;
 pub mod polytope;
