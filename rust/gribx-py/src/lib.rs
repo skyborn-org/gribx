@@ -4965,20 +4965,25 @@ const GRIB_INDEX_MAX_PREVIEW: usize = 12;
 const GRIB_INDEX_MAX_SUMMARY: usize = 10;
 
 const GRIB_INDEX_HTML_STYLE: &str = "<style>\
-.gx-card{font-family:var(--jp-ui-font-family,system-ui,-apple-system,sans-serif);font-size:13px;line-height:1.45;color:var(--jp-ui-font-color1,inherit);background:var(--jp-layout-color1,transparent);border:1px solid var(--jp-border-color2,rgba(128,128,128,0.32));border-left:3px solid var(--jp-brand-color1,#2b6cb0);border-radius:6px;margin:6px 0;max-width:880px;overflow:hidden;}\
+.gx-card{color-scheme:light dark;--gx-muted:#525252;--gx-closed-bg:#fde8e8;--gx-closed-fg:#9b1c1c;font-family:var(--jp-ui-font-family,system-ui,-apple-system,sans-serif);font-size:13px;line-height:1.45;color:var(--jp-ui-font-color1,inherit);background:var(--jp-layout-color1,transparent);border:1px solid var(--jp-border-color2,rgba(128,128,128,0.32));border-left:3px solid var(--jp-brand-color1,#2b6cb0);border-radius:6px;margin:6px 0;max-width:880px;overflow:hidden;}\
+@media (prefers-color-scheme: dark){.gx-card{--gx-muted:#b8b8b8;--gx-closed-bg:#5c1212;--gx-closed-fg:#fecaca;}}\
+@supports (color: light-dark(#000, #fff)){.gx-card{--gx-muted:light-dark(#525252,#b8b8b8);--gx-closed-bg:light-dark(#fde8e8,#5c1212);--gx-closed-fg:light-dark(#9b1c1c,#fecaca);}}\
 .gx-header{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:8px 12px;background:var(--jp-layout-color2,rgba(128,128,128,0.08));border-bottom:1px solid var(--jp-border-color2,rgba(128,128,128,0.24));}\
 .gx-title{font-weight:600;font-family:var(--jp-code-font-family,ui-monospace,SFMono-Regular,monospace);}\
 .gx-badge{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px;font-family:var(--jp-code-font-family,ui-monospace,SFMono-Regular,monospace);background:var(--jp-layout-color3,rgba(128,128,128,0.16));color:var(--jp-ui-font-color1,inherit);}\
+.gx-badge-closed{background:var(--gx-closed-bg);color:var(--gx-closed-fg);}\
 .gx-body{padding:8px 12px;}\
 .gx-kv{display:grid;grid-template-columns:max-content 1fr;gap:3px 14px;margin:0 0 6px 0;}\
-.gx-kv dt{font-weight:600;color:var(--jp-ui-font-color2,rgba(128,128,128,0.9));}\
+.gx-kv dt{font-weight:600;color:var(--jp-ui-font-color2,var(--gx-muted));}\
 .gx-kv dd{margin:0;font-family:var(--jp-code-font-family,ui-monospace,SFMono-Regular,monospace);word-break:break-word;}\
 .gx-section{margin-top:6px;}\
-.gx-section summary{cursor:pointer;font-weight:600;color:var(--jp-ui-font-color2,rgba(128,128,128,0.9));user-select:none;}\
-.gx-table{width:100%;border-collapse:collapse;margin-top:4px;font-size:12px;}\
+.gx-section summary{cursor:pointer;font-weight:600;color:var(--jp-ui-font-color2,var(--gx-muted));user-select:none;}\
+.gx-table-wrap{overflow-x:auto;max-width:100%;margin-top:4px;}\
+.gx-table-wrap:focus-visible{outline:2px solid var(--jp-brand-color1,#2b6cb0);outline-offset:2px;border-radius:4px;}\
+.gx-table{width:100%;border-collapse:collapse;margin-top:0;font-size:12px;}\
 .gx-table th,.gx-table td{text-align:left;padding:3px 8px;border-bottom:1px solid var(--jp-border-color3,rgba(128,128,128,0.18));font-family:var(--jp-code-font-family,ui-monospace,SFMono-Regular,monospace);word-break:break-word;}\
-.gx-table th{font-weight:600;color:var(--jp-ui-font-color2,rgba(128,128,128,0.9));}\
-.gx-muted{color:var(--jp-ui-font-color2,rgba(128,128,128,0.85));font-style:italic;}\
+.gx-table th{font-weight:600;color:var(--jp-ui-font-color2,var(--gx-muted));}\
+.gx-muted{color:var(--jp-ui-font-color2,var(--gx-muted));font-style:italic;}\
 </style>";
 
 fn escape_html(input: &str) -> String {
@@ -5177,14 +5182,17 @@ fn render_grib_index_html(metas: &[SubmessageMeta]) -> String {
     }
     out.push_str("</dl>");
     let show_n = total.min(GRIB_INDEX_MAX_PREVIEW);
+    let heading = format!("Messages (showing {show_n} of {total})");
+    let heading_esc = escape_html(&heading);
     let _ = write!(
         out,
-        "<details class='gx-section' open><summary>Messages (showing {show_n} of {total})</summary>"
+        "<details class='gx-section' open><summary>{heading_esc}</summary>\
+         <div class='gx-table-wrap' tabindex='0' role='region' aria-label='{heading_esc}'>"
     );
     out.push_str(
         "<table class='gx-table'><thead><tr>\
-         <th>#</th><th>shortName</th><th>typeOfLevel</th><th>level</th>\
-         <th>dataDate</th><th>endStep</th><th>gridType</th><th>points</th>\
+         <th scope='col'>#</th><th scope='col'>shortName</th><th scope='col'>typeOfLevel</th><th scope='col'>level</th>\
+         <th scope='col'>dataDate</th><th scope='col'>endStep</th><th scope='col'>gridType</th><th scope='col'>points</th>\
          </tr></thead><tbody>",
     );
     for (idx, meta) in metas.iter().take(show_n).enumerate() {
@@ -5208,7 +5216,7 @@ fn render_grib_index_html(metas: &[SubmessageMeta]) -> String {
             total.saturating_sub(show_n)
         );
     }
-    out.push_str("</tbody></table></details></div></div>");
+    out.push_str("</tbody></table></div></details></div></div>");
     out
 }
 
