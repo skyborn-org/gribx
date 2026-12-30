@@ -9,6 +9,7 @@ import pickle
 import sys
 import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -1363,3 +1364,457 @@ def test_all_zero_grid_md5_defensive_guards(monkeypatch: pytest.MonkeyPatch) -> 
     assert len(bbox_records) == 2
     assert float(bbox_records[0].latitudes[0]) == 50.0
     assert float(bbox_records[1].latitudes[0]) == -10.0
+
+
+class _CountingByteRangeSource:
+    """In-memory ByteRangeSource recording every requested byte span."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self.read_range_calls: list[tuple[int, int]] = []
+        self.read_ranges_calls: list[list[tuple[int, int]]] = []
+
+    def reset_counts(self) -> None:
+        self.read_range_calls.clear()
+        self.read_ranges_calls.clear()
+
+    @property
+    def total_bytes_read(self) -> int:
+        single = sum(ln for _, ln in self.read_range_calls)
+        batched = sum(ln for call in self.read_ranges_calls for _, ln in call)
+        return single + batched
+
+    def total_len(self) -> int:
+        return len(self._data)
+
+    def read_range(self, offset: int, length: int) -> bytes:
+        self.read_range_calls.append((offset, length))
+        return self._data[offset : offset + length]
+
+    def read_ranges(self, ranges: list[tuple[int, int]] | Any) -> list[bytes]:
+        span_list = [(int(off), int(ln)) for off, ln in ranges]
+        self.read_ranges_calls.append(span_list)
+        return [self._data[off : off + ln] for off, ln in span_list]
+
+
+def _make_packed_grib2_message(
+    short_name: str,
+    base_val: float,
+    *,
+    step: int = 0,
+    level: int = 500,
+    ni: int = 60,
+    nj: int = 50,
+    packing: str = "simple",
+    bits_per_value: int = 16,
+    precision: int | None = None,
+    with_bitmap: bool = False,
+    alternative_row_scan: bool = False,
+    constant: bool = False,
+) -> bytes:
+    n_pts = ni * nj
+    if constant:
+        vals = np.full(n_pts, base_val, dtype=np.float64)
+    else:
+        vals = np.arange(n_pts, dtype=np.float64) * 0.125 + base_val
+    if with_bitmap:
+        vals = vals.copy()
+        vals[::7] = np.nan
+    j_inc = 0.5 if nj > 100 else 1.0
+    i_inc = 0.5 if ni > 200 else 1.0
+    lat0 = 80.0 if nj > 100 else 50.0
+    meta: dict[str, Any] = {
+        "gridType": "regular_ll",
+        "Ni": ni,
+        "Nj": nj,
+        "latitudeOfFirstGridPointInDegrees": lat0,
+        "latitudeOfLastGridPointInDegrees": lat0 - float(nj - 1) * j_inc,
+        "longitudeOfFirstGridPointInDegrees": 0.0,
+        "longitudeOfLastGridPointInDegrees": float(ni - 1) * i_inc,
+        "iDirectionIncrementInDegrees": i_inc,
+        "jDirectionIncrementInDegrees": j_inc,
+        "shortName": short_name,
+        "typeOfLevel": "surface" if level == 0 else "isobaricInhPa",
+        "level": level,
+        "dataDate": 20240601,
+        "dataTime": 0,
+        "forecastTime": step,
+    }
+    if alternative_row_scan:
+        meta["scanningMode"] = 16
+    kwargs: dict[str, Any] = {"packing": packing}
+    if packing == "ieee":
+        kwargs["precision"] = 1 if precision is None else precision
+    else:
+        kwargs["bits_per_value"] = 0 if constant else bits_per_value
+    return gribx.encode_grib2_message(vals, meta, **kwargs)
+
+
+def _build_ndjson_for_messages(messages: list[bytes], specs: list[tuple[str, int]]) -> tuple[bytes, str]:
+    buf = bytearray()
+    lines: list[str] = []
+    for msg, (sname, step) in zip(messages, specs):
+        off = len(buf)
+        buf.extend(msg)
+        ln = len(msg)
+        lines.append(
+            json.dumps(
+                {
+                    "param": sname,
+                    "levtype": "pl",
+                    "levelist": "500",
+                    "date": "20240601",
+                    "time": "0000",
+                    "step": str(step),
+                    "_offset": off,
+                    "_length": ln,
+                }
+            )
+        )
+    return bytes(buf), "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize(
+    ("packing", "with_bitmap", "alt_scan", "values_dtype"),
+    [
+        ("simple", False, False, "float32"),
+        ("simple", False, False, "float64"),
+        ("simple", False, True, "float32"),
+        ("simple", True, False, "float32"),
+        ("ieee", False, False, "float32"),
+        ("complex", False, False, "float32"),
+        ("ccsds", False, False, "float32"),
+    ],
+)
+def test_remote_partial_decode_equivalence_over_http(
+    packing: str,
+    with_bitmap: bool,
+    alt_scan: bool,
+    values_dtype: str,
+) -> None:
+    """Regional 2D slices and point selections over HTTP match full decode + NumPy slicing bit-for-bit."""
+    specs = [("t", 0), ("t", 6), ("t", 12)]
+    msgs = [
+        _make_packed_grib2_message(
+            sname,
+            260.0 + i * 5.0,
+            step=step,
+            ni=60,
+            nj=50,
+            packing=packing,
+            with_bitmap=with_bitmap,
+            alternative_row_scan=alt_scan,
+        )
+        for i, (sname, step) in enumerate(specs)
+    ]
+    blob, ndjson = _build_ndjson_for_messages(msgs, specs)
+
+    ref_idx = gribx.GribIndex.from_bytes(blob)
+    ref_full = ref_idx.decode_batch(
+        [0, 1, 2],
+        dtype=values_dtype,
+        missing_value=float("nan"),
+        apply_alternative_row_scan=True,
+    ).reshape(3, 50, 60)
+
+    server, _, _, base_url = _start_range_server(
+        {"/data.grib2": blob, "/data.grib2.index": ndjson.encode("utf-8")}
+    )
+    try:
+        ds = gribx.open_dataset(f"{base_url}/data.grib2", values_dtype=values_dtype)
+        try:
+            # Regional 2D slice -> routes through RemoteGribIndex.decode_ranges_batch
+            lat_sl = slice(10, 22)
+            lon_sl = slice(15, 35)
+            got_region = ds["t"].isel(latitude=lat_sl, longitude=lon_sl).values
+            expected_region = ref_full[:, lat_sl, lon_sl]
+            assert got_region.dtype == expected_region.dtype
+            assert np.array_equal(got_region, expected_region, equal_nan=True)
+
+            # Non-contiguous / unsorted / duplicate point selection -> routes through extract_points
+            lat_pts = [40, 5, 40, 12]
+            lon_pts = [55, 2, 18]
+            got_pts = ds["t"].isel(latitude=lat_pts, longitude=lon_pts).values
+            expected_pts = ref_full[:, np.asarray(lat_pts)[:, None], np.asarray(lon_pts)[None, :]]
+            assert got_pts.dtype == expected_pts.dtype
+            assert np.array_equal(got_pts, expected_pts, equal_nan=True)
+
+            # Single point selection
+            got_single = ds["t"].isel(latitude=17, longitude=29).values
+            expected_single = ref_full[:, 17, 29]
+            assert np.array_equal(got_single, expected_single, equal_nan=True)
+        finally:
+            ds.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_remote_partial_decode_multi_submessage_equivalence() -> None:
+    """Multi-submessage GRIB2 (sub_index > 0) partial decode matches full decode bit-for-bit."""
+    m0 = _make_packed_grib2_message("t", 270.0, step=0, ni=40, nj=30, packing="simple")
+    m1 = _make_packed_grib2_message("u", 10.0, step=0, ni=40, nj=30, packing="simple")
+    m2 = _make_packed_grib2_message("v", -5.0, step=0, ni=40, nj=30, packing="simple")
+    bundled = gribx.bundle_grib2_messages([m0, m1, m2])
+
+    ref_idx = gribx.GribIndex.from_bytes(bundled)
+    ref_full = ref_idx.decode_batch(
+        [0, 1, 2],
+        dtype="float32",
+        missing_value=float("nan"),
+        apply_alternative_row_scan=True,
+    ).reshape(3, 30, 40)
+
+    server, _, _, base_url = _start_range_server({"/multi.grib2": bundled})
+    try:
+        ds = gribx.open_dataset(f"{base_url}/multi.grib2", header_probe=True, values_dtype="float32")
+        try:
+            for msg_i, vname in enumerate(("t", "u", "v")):
+                got_region = ds[vname].isel(latitude=slice(5, 15), longitude=slice(8, 20)).values
+                assert np.array_equal(got_region, ref_full[msg_i, 5:15, 8:20], equal_nan=True)
+
+                got_pts = ds[vname].isel(latitude=[20, 3, 20], longitude=[35, 1]).values
+                exp_pts = ref_full[msg_i][np.asarray([20, 3, 20])[:, None], np.asarray([35, 1])[None, :]]
+                assert np.array_equal(got_pts, exp_pts, equal_nan=True)
+        finally:
+            ds.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_remote_partial_decode_regression_guard_counting_source() -> None:
+    """Regional slice and point queries transfer strictly fewer bytes than full-message fetches."""
+    specs = [("t", step) for step in (0, 6, 12, 18)]
+    msgs = [
+        _make_packed_grib2_message(
+            sname,
+            260.0 + i * 3.0,
+            step=step,
+            ni=200,
+            nj=160,
+            packing="simple",
+            bits_per_value=16,
+        )
+        for i, (sname, step) in enumerate(specs)
+    ]
+    blob, _ = _build_ndjson_for_messages(msgs, specs)
+    total_msg_bytes = sum(len(m) for m in msgs)
+    src = _CountingByteRangeSource(blob)
+
+    idx = gribx_remote.open_remote_grib_index(src, header_probe=True, max_gap_bytes=0)
+    try:
+        # Prefixes were cached during open_remote_grib_index; clear counters before slicing.
+        src.reset_counts()
+
+        # Small regional window: 8 rows x 16 cols out of 160 x 200 (~0.4% of grid)
+        ranges = [(j * 200 + 40, 16) for j in range(50, 58)]
+        got_region = idx.decode_ranges_batch([0, 1, 2, 3], ranges, dtype="float32")
+        region_bytes = src.total_bytes_read
+        assert len(src.read_ranges_calls) == 1
+        assert len(src.read_range_calls) == 0
+        assert region_bytes < total_msg_bytes // 10, (
+            f"expected partial byte-range fetch, transferred {region_bytes} vs full {total_msg_bytes}"
+        )
+
+        ref_idx = gribx.GribIndex.from_bytes(blob)
+        expected_region = ref_idx.decode_ranges_batch([0, 1, 2, 3], ranges, dtype="float32")
+        assert np.array_equal(got_region, expected_region, equal_nan=True)
+
+        # Discrete station points across all 4 messages
+        src.reset_counts()
+        pts = [12000, 5, 31999, 12000, 6]
+        got_pts = idx.extract_points([0, 1, 2, 3], pts, dtype="float32")
+        pts_bytes = src.total_bytes_read
+        assert len(src.read_ranges_calls) == 1
+        assert pts_bytes < total_msg_bytes // 20
+        expected_pts = ref_idx.extract_points([0, 1, 2, 3], pts, dtype="float32")
+        assert np.array_equal(got_pts, expected_pts, equal_nan=True)
+    finally:
+        idx.close()
+
+
+def test_remote_partial_decode_mixed_fallback_preserves_order() -> None:
+    """Mixed batch of sliceable (simple) and non-sliceable (complex) messages preserves exact row order."""
+    m0 = _make_packed_grib2_message("t", 270.0, step=0, ni=40, nj=30, packing="simple")
+    m1 = _make_packed_grib2_message("t", 275.0, step=6, ni=40, nj=30, packing="complex")
+    m2 = _make_packed_grib2_message("t", 280.0, step=12, ni=40, nj=30, packing="simple")
+    m3 = _make_packed_grib2_message("t", 285.0, step=18, ni=40, nj=30, packing="ccsds")
+    blob = m0 + m1 + m2 + m3
+    src = _CountingByteRangeSource(blob)
+    idx = gribx_remote.open_remote_grib_index(src, header_probe=True, max_gap_bytes=0)
+    ref_idx = gribx.GribIndex.from_bytes(blob)
+    try:
+        batch = [3, 0, 1, 2, 1, 0]
+        ranges = [(100, 12), (450, 8)]
+        got_r = idx.decode_ranges_batch(batch, ranges, dtype="float32", apply_alternative_row_scan=True)
+        exp_r = ref_idx.decode_ranges_batch(batch, ranges, dtype="float32", apply_alternative_row_scan=True)
+        assert np.array_equal(got_r, exp_r, equal_nan=True)
+
+        pts = [900, 15, 900, 16, 42]
+        got_p = idx.extract_points(batch, pts, dtype="float64", apply_alternative_row_scan=True)
+        exp_p = ref_idx.extract_points(batch, pts, dtype="float64", apply_alternative_row_scan=True)
+        assert np.array_equal(got_p, exp_p, equal_nan=True)
+    finally:
+        idx.close()
+
+
+def test_remote_partial_decode_worker_reopen_and_bounded_prefix_cache() -> None:
+    """Reopened RemoteGribIndex lazily fetches missing prefixes with max_gap_bytes=0 and honors cache bounds."""
+    specs = [("t", step) for step in (0, 6, 12, 18)]
+    msgs = [
+        _make_packed_grib2_message(sname, 260.0 + i * 2.0, step=step, ni=160, nj=120, packing="simple")
+        for i, (sname, step) in enumerate(specs)
+    ]
+    blob, ndjson = _build_ndjson_for_messages(msgs, specs)
+    total_msg_bytes = sum(len(m) for m in msgs)
+    ref_idx = gribx.GribIndex.from_bytes(blob)
+
+    # 1. Worker reopen via HTTP (empty prefix cache -> lazy prefix fetch with max_gap_bytes=0)
+    server, requests, lock, base_url = _start_range_server(
+        {"/worker.grib2": blob, "/worker.grib2.index": ndjson.encode("utf-8")}
+    )
+    try:
+        orig_idx = gribx_remote.open_remote_grib_index(f"{base_url}/worker.grib2", max_gap_bytes=0)
+        spec = orig_idx.source_spec
+        orig_idx.close()
+
+        assert spec[0] == "remote"
+        _, url, storage_options, entries_spans, prefer_local, defs_tuple, max_gap, max_chunk = spec
+        reopened = gribx_remote.reopen_remote_grib_index(
+            url,
+            storage_options=storage_options,
+            entries_spans=entries_spans,
+            prefer_local=prefer_local,
+            definitions_path=list(defs_tuple) if defs_tuple else None,
+            max_gap_bytes=max_gap,
+            max_chunk_bytes=max_chunk,
+        )
+        try:
+            assert len(reopened._msg_prefixes) == 0
+            with lock:
+                requests.clear()
+
+            ranges = [(20 * 160 + 10, 12), (21 * 160 + 10, 12)]
+            got_first = reopened.decode_ranges_batch([0, 1, 2, 3], ranges, dtype="float32")
+            with lock:
+                first_bytes = sum(r["bytes"] for r in requests)
+                requests.clear()
+
+            assert first_bytes < total_msg_bytes // 5
+            assert len(reopened._msg_prefixes) == 4
+            exp = ref_idx.decode_ranges_batch([0, 1, 2, 3], ranges, dtype="float32")
+            assert np.array_equal(got_first, exp, equal_nan=True)
+
+            # Second slice reuses cached prefixes -> transfers even fewer bytes
+            got_second = reopened.decode_ranges_batch([0, 1, 2, 3], ranges, dtype="float32")
+            with lock:
+                second_bytes = sum(r["bytes"] for r in requests)
+            assert second_bytes < first_bytes
+            assert np.array_equal(got_second, exp, equal_nan=True)
+        finally:
+            reopened.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # 2. Bounded prefix cache eviction + transparent re-fetch
+    src = _CountingByteRangeSource(blob)
+    entries = []
+    off = 0
+    for m in msgs:
+        entries.append((off, len(m), 0))
+        off += len(m)
+    bounded = gribx_remote.RemoteGribIndex(
+        src,
+        entries,
+        metas=None,
+        max_prefix_cache_entries=2,
+        max_prefix_cache_bytes=4096,
+        max_gap_bytes=0,
+    )
+    try:
+        got = bounded.extract_points([0, 1, 2, 3], [0, 100, 500], dtype="float32")
+        assert len(bounded._msg_prefixes) <= 2
+        assert bounded._msg_prefixes_bytes <= 4096
+        exp_pts = ref_idx.extract_points([0, 1, 2, 3], [0, 100, 500], dtype="float32")
+        assert np.array_equal(got, exp_pts, equal_nan=True)
+
+        # 3. Concurrent multi-threaded cache stress on shared bounded RemoteGribIndex
+        exp_ranges = ref_idx.decode_ranges_batch([0, 1, 2, 3], [(15, 25), (300, 40)], dtype="float32")
+
+        def _worker(it: int) -> None:
+            if it % 2 == 0:
+                out = bounded.decode_ranges_batch([0, 1, 2, 3], [(15, 25), (300, 40)], dtype="float32")
+                assert np.array_equal(out, exp_ranges, equal_nan=True)
+            else:
+                out = bounded.extract_points([0, 1, 2, 3], [0, 100, 500], dtype="float32")
+                assert np.array_equal(out, exp_pts, equal_nan=True)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(_worker, it) for it in range(64)]
+            for fut in futs:
+                fut.result()
+        assert len(bounded._msg_prefixes) <= 2
+        assert 0 <= bounded._msg_prefixes_bytes <= 4096
+    finally:
+        bounded.close()
+
+
+def test_remote_partial_decode_edge_cases_and_error_propagation() -> None:
+    """Empty inputs, constant fields (bpv=0), bounds errors, and UnsupportedPackingError propagate cleanly."""
+    m_const = _make_packed_grib2_message("t", 273.15, step=0, ni=20, nj=20, packing="simple", constant=True)
+    src = _CountingByteRangeSource(m_const)
+    idx = gribx_remote.open_remote_grib_index(src, header_probe=True, max_gap_bytes=0)
+    try:
+        # Constant field (bpv=0): zero payload network reads required
+        src.reset_counts()
+        got_const = idx.decode_ranges_batch([0], [(10, 5)], dtype="float32")
+        assert src.total_bytes_read == 0
+        assert got_const.shape == (1, 5)
+        np.testing.assert_allclose(got_const, np.full((1, 5), 273.15, dtype=np.float32), atol=1e-4)
+
+        # Empty indices / ranges / points
+        assert idx.decode_ranges_batch([], [(0, 4)], dtype="float32").shape == (0, 4)
+        assert idx.decode_ranges_batch([0], [], dtype="float64").shape == (1, 0)
+        assert idx.extract_points([], [0, 1], dtype="float32").shape == (0, 2)
+        assert idx.extract_points([0], [], dtype="float64").shape == (1, 0)
+
+        # Out-of-bounds message index, negative point index, and non-integer point indices
+        with pytest.raises(IndexError):
+            idx.decode_ranges_batch([5], [(0, 2)])
+        with pytest.raises(ValueError, match="non-negative"):
+            idx.extract_points([0], [-1])
+        with pytest.raises(TypeError, match="integers"):
+            idx.extract_points([0], [True, False])
+        with pytest.raises(TypeError, match="integers"):
+            idx.extract_points([0], [0.5, 1.5])
+    finally:
+        idx.close()
+
+    # UnsupportedPackingError propagation (used by GribxOnDiskArray._try_decode_geo_subset for eccodes fallback)
+    m_simple = _make_packed_grib2_message("t", 270.0, step=0, ni=10, nj=10, packing="simple")
+    # Patch GRIB2 Section 5 Data Representation Template Number to an unsupported template (65534)
+    raw = bytearray(m_simple)
+    cursor = 16
+    while cursor + 5 < len(raw):
+        sec_len = int.from_bytes(raw[cursor : cursor + 4], "big")
+        sec_num = raw[cursor + 4]
+        if sec_num == 5:
+            raw[cursor + 9 : cursor + 11] = (65534).to_bytes(2, "big")
+            break
+        cursor += sec_len
+    bad_src = _CountingByteRangeSource(bytes(raw))
+    bad_idx = gribx_remote.RemoteGribIndex(
+        bad_src,
+        [(0, len(raw), 0)],
+        metas=None,
+        max_gap_bytes=0,
+    )
+    try:
+        with pytest.raises(gribx.UnsupportedPackingError):
+            bad_idx.decode_ranges_batch([0], [(0, 4)], dtype="float32")
+        with pytest.raises(gribx.UnsupportedPackingError):
+            bad_idx.extract_points([0], [0, 1], dtype="float32")
+    finally:
+        bad_idx.close()
