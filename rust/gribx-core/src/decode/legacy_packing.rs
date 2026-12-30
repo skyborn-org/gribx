@@ -34,7 +34,6 @@ use crate::header::SubmessageRef;
 /// - `tpl[23]`: `secondDimensionPhysicalSignificance`
 /// - `tpl[24 .. 24 + 4*(NC1 + NC2)]`: `coefsFirst` and `coefsSecond` (`f32` BE each)
 /// - optional `secondaryBitmaps` if `matrixBitmapsPresent == 1`.
-#[allow(clippy::too_many_arguments)]
 pub fn decode_grib2_matrix(
     tpl: &[u8],
     payload: &[u8],
@@ -287,7 +286,10 @@ pub(crate) fn fill_constant_with_bitmap(
 
 /// Decode GRIB2 Template `5.50001` (`grid_second_order`, no boustrophedonic) and
 /// Template `5.50002` (`grid_second_order`, with `secondOrderFlags` bit 7 `boustrophedonicOrdering`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GRIB2 second-order decoder takes template, DRT, payload, submessage/grid metadata, bitmap, and output buffer"
+)]
 pub fn decode_grib2_second_order(
     tpl: &[u8],
     drt: u16,
@@ -314,7 +316,10 @@ pub fn decode_grib2_second_order(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GRIB2 second-order inner decoder extends decode_grib2_second_order with boustrophedonic scanning toggle"
+)]
 pub(crate) fn decode_grib2_second_order_inner(
     tpl: &[u8],
     drt: u16,

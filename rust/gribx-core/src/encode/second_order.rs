@@ -415,7 +415,10 @@ pub(crate) fn apply_spatial_differencing_ext(vals: &mut [i64], order: u8) -> ([i
     (extras, bias, width_of_spd)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "serializes GRIB2 Section 5 second-order packing header directly from all ECMWF template fields"
+)]
 fn append_section5_second_order(
     out: &mut Vec<u8>,
     n_coded: usize,
@@ -496,7 +499,10 @@ fn append_section6_from_bitmap_bytes(out: &mut Vec<u8>, has_nan: bool, bmp: &[u8
 
 /// Append GRIB2 Sections 5, 6, and 7 using ECMWF Template `5.50001` or `5.50002`
 /// (`grid_second_order`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public second-order encoder exposes precision, spatial differencing, boustrophedonic order, DRT, and grid geometry"
+)]
 #[inline]
 pub fn append_second_order_sections_5_6_7<'a>(
     out: &mut Vec<u8>,
@@ -526,7 +532,10 @@ pub fn append_second_order_sections_5_6_7<'a>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "monomorphic second-order encoder mirrors append_second_order_sections_5_6_7 parameters"
+)]
 fn append_second_order_sections_5_6_7_inner(
     out: &mut Vec<u8>,
     values: InputValues<'_>,

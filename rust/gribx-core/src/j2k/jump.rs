@@ -511,7 +511,10 @@ fn write_j2k_ranges_from_tiles(
 /// Non-generic GRIB2 Template `5.40` / `5.40000` Section 5 + Section 7 `ByteRangeSource`
 /// dispatcher (handles constant `bpv == 0`, empty Section 7, and `n_vals == 0` all-masked
 /// bitmaps before delegating to [`jump_decode_j2k_from_source`]).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "J2K section jump decoder takes range source, section 5/7 bounds, bitmap, grid info, decode options, and output"
+)]
 pub(crate) fn jump_decode_j2k_section_from_source(
     counter: &dyn ByteRangeSource,
     msg_offset: u64,
@@ -587,7 +590,10 @@ pub(crate) fn jump_decode_j2k_section_from_source(
 /// and skips unneeded precinct packet bodies via `PLT` or compact packet-header hopping).
 /// Returns `Ok(Some(strategy))` when partial J2K succeeded, or `Ok(None)` for single-tile
 /// single-precinct streams that must fall back to full read.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "J2K codestream jump decoder takes range source, payload bounds, GRIB scaling, bitmap/index, grid info, options, and output"
+)]
 pub(crate) fn jump_decode_j2k_from_source(
     counter: &dyn ByteRangeSource,
     sec7_payload_off: u64,

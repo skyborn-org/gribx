@@ -1046,7 +1046,6 @@ impl SecondOrderGroupIndex {
 
     /// Decode all coded samples of a GRIB2 `5.50001`/`5.50002` Section 7 payload (`&sec7[5..]`)
     /// directly into `out` (shared with `legacy_packing::decode_grib2_second_order_inner`).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_all_grib2_into(
         &self,
         sec7_payload: &[u8],
@@ -1710,7 +1709,10 @@ pub(crate) fn expand_logical_ranges_with_boustro(
 }
 
 /// Decode logical `ranges` using a [`SecondOrderGroupIndex`] and optional bitmap + section/slices.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "second-order bitmap range decoder takes group index, bitmap/jump index, grid info, options, ranges, output, and payload reader"
+)]
 pub(crate) fn decode_second_order_with_bitmap<F>(
     idx: &SecondOrderGroupIndex,
     bmp_opt: Option<&BitmapRef<'_>>,
@@ -1785,7 +1787,10 @@ where
 
 /// Non-generic GRIB1 `grid_second_order` `ByteRangeSource` dispatcher (avoids monomorphizing
 /// setup per `ByteRangeSource` and bounds-checks header/delta spans before issuing reads).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GRIB1 second-order jump decoder takes range source, section 1/4 bounds, bitmap, grid info, options, ranges, and output"
+)]
 pub(crate) fn jump_decode_grib1_second_order_from_source(
     counter: &dyn ByteRangeSource,
     sec1: &[u8],
@@ -1848,7 +1853,10 @@ pub(crate) fn jump_decode_grib1_second_order_from_source(
 
 /// Non-generic GRIB2 Templates `5.50001` / `5.50002` `ByteRangeSource` dispatcher (bounds-checks
 /// `ngroups <= n_vals` and `hdr_bytes <= sec7_len - 5` before issuing any payload read).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GRIB2 second-order jump decoder takes range source, template/DRT, section 7 bounds, bitmap, grid info, options, ranges, and output"
+)]
 pub(crate) fn jump_decode_grib2_second_order_from_source(
     counter: &dyn ByteRangeSource,
     tpl: &[u8],
@@ -1897,7 +1905,10 @@ pub(crate) fn jump_decode_grib2_second_order_from_source(
 
 /// Shared [`ByteRangeSource`] partial-decode pipeline for GRIB1 `grid_second_order`
 /// and GRIB2 Templates `5.50001` / `5.50002` (fetches ONLY overlapping group delta bytes).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared second-order range decoder takes range source, section bounds, group/bitmap indices, grid info, options, ranges, and output"
+)]
 pub(crate) fn decode_second_order_from_source(
     counter: &dyn ByteRangeSource,
     section_base_off: u64,

@@ -8047,7 +8047,10 @@ impl GribIndex {
         .map_err(|e| decode_err_to_py(py, e))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared PyO3 helper decodes batched ranges with optional gather map, dtype, and row-scan options into a NumPy array"
+    )]
     fn decode_ranges_batch_to_py<'py>(
         &self,
         py: Python<'py>,
@@ -12627,7 +12630,10 @@ fn extract_bytes_slice<'py>(
     Ok(SendBytes::Owned(obj.extract::<Vec<u8>>()?))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared GRIB1 encoding helper forwards pinned values, metadata overrides, packing options, and template parameters"
+)]
 fn encode_grib1_bytes_helper<'py>(
     py: Python<'py>,
     send_vals: &SendValues,
@@ -12695,7 +12701,10 @@ fn encode_grib1_bytes_helper<'py>(
     name = "encode_grib2_message",
     signature = (values, meta=None, packing=None, bits_per_value=None, decimal_scale_factor=None, precision=1, template=None, definitions_path=None, edition=2, sub_index=0, key_overrides=None, capture_jump_info=false)
 )]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python encode_grib2_message keyword signature"
+)]
 fn encode_grib2_message_py<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
@@ -12816,7 +12825,10 @@ fn encode_grib2_message_py<'py>(
     name = "encode_grib1_message",
     signature = (values, meta=None, bits_per_value=None, decimal_scale_factor=None, definitions_path=None, *, packing=None, template=None, key_overrides=None, precision=1)
 )]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python encode_grib1_message keyword signature"
+)]
 fn encode_grib1_message_py<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
@@ -12917,7 +12929,10 @@ enum OwnedGrib1Job {
     compression_level=None,
     progress=None,
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python write_grib2_messages keyword signature"
+)]
 fn write_grib2_messages<'py>(
     py: Python<'py>,
     path: PathBuf,
@@ -13689,7 +13704,10 @@ fn inspect_grib_prefix<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (prefix_bytes, ranges, apply_alternative_row_scan=false, jump_info=None, max_gap_bytes=65536, max_chunk_bytes=8_388_608, sub_index=0))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python plan_prefix_byte_ranges keyword signature"
+)]
 fn plan_prefix_byte_ranges<'py>(
     py: Python<'py>,
     prefix_bytes: &Bound<'py, PyAny>,
@@ -13803,7 +13821,10 @@ fn extract_byte_range_item(obj: &Bound<'_, PyAny>) -> PyResult<SubmessageByteRan
 
 #[pyfunction]
 #[pyo3(signature = (prefix_bytes, slices, ranges, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=false, jump_info=None, sub_index=0))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python decode_sliced_payload keyword signature"
+)]
 fn decode_sliced_payload<'py>(
     py: Python<'py>,
     prefix_bytes: &Bound<'py, PyAny>,
@@ -13969,7 +13990,10 @@ fn resolve_sub_index_from_jump_info(source: &PositionedFileSource, ji: &JumpInfo
 
 #[pyfunction]
 #[pyo3(signature = (path, ranges, msg_index=0, msg_offset=None, sub_index=0, dtype="float64", missing_value=f64::NAN, apply_alternative_row_scan=false, jump_info=None))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python jump_decode_file keyword signature"
+)]
 fn jump_decode_file<'py>(
     py: Python<'py>,
     path: PathBuf,
@@ -14609,7 +14633,10 @@ fn validate_edition_filter(
     compression_level=None,
     progress=None
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python filter_grib_files keyword signature"
+)]
 fn filter_grib_files_py<'py>(
     py: Python<'py>,
     inputs: &Bound<'py, PyAny>,
@@ -14720,7 +14747,10 @@ fn filter_grib_files_py<'py>(
     compression_level=None,
     progress=None
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python repack_grib_file keyword signature"
+)]
 fn repack_grib_file_py<'py>(
     py: Python<'py>,
     input_path: PathBuf,
@@ -14836,7 +14866,10 @@ fn repack_grib_file_py<'py>(
     definitions_path=None,
     progress=None
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python compare_grib_files keyword signature"
+)]
 fn compare_grib_files_py<'py>(
     py: Python<'py>,
     path_a: PathBuf,

@@ -63,7 +63,10 @@ pub(crate) fn spectral_triangular_count(j: usize) -> Result<usize, DecodeError> 
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "spectral complex decoder exposes WMO Template 5.51 scaling, Laplacian, pentagonal truncation, and sub-truncation parameters"
+)]
 pub fn decode_spectral_complex(
     payload: &[u8],
     bpv: u8,

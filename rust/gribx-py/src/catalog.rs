@@ -317,7 +317,10 @@ fn empty_jump_stats() -> PyJumpStats {
 /// persisted [`JumpInfo`] JSON string.
 #[pyfunction]
 #[pyo3(signature = (path, msg_offset, sub_index, ranges, jump_info_json=None, dtype="float32", missing_value=f64::NAN, apply_alternative_row_scan=false))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python decode_catalog_ranges keyword signature"
+)]
 fn decode_catalog_ranges<'py>(
     py: Python<'py>,
     path: PathBuf,

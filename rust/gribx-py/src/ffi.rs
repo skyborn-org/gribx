@@ -103,7 +103,10 @@ pub(crate) struct SendMutPtr<T>(pub(crate) *mut T);
 unsafe impl<T> Send for SendMutPtr<T> {}
 
 #[inline(never)]
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "centralized GIL detachment wrapper backing crate::ffi::detach_scoped and crate::ffi::detach_serial per clippy.toml"
+)]
 fn detach_dyn(py: Python<'_>, scoped: bool, f: &mut (dyn FnMut() + Send)) {
     py.detach(|| {
         if scoped {

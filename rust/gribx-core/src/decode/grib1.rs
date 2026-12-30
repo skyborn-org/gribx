@@ -261,7 +261,6 @@ pub(crate) fn decode_ieee_slice(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_grib1_second_order_to_ints(
     sec4: &[u8],
     grid: &GridInfo,
@@ -294,7 +293,10 @@ pub(crate) fn decode_grib1_second_order_to_ints(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GRIB1 second-order decoder takes section 4 bytes, grid info, scaling factors, bitmap, and output buffer"
+)]
 fn decode_grib1_second_order(
     sec4: &[u8],
     grid: &GridInfo,
