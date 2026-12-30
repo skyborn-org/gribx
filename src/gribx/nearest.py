@@ -11,6 +11,7 @@ from numbers import Integral
 from typing import Any, Literal, overload
 
 from . import GribIndex, _open_lightweight_grib_index
+from ._source import normalize_usable_grid_md5
 
 _PAIRED_COORD_NAMES: tuple[tuple[str, str], ...] = (
     ("clat", "clon"),
@@ -322,7 +323,7 @@ def _collect_unstructured_targets(grib_index: GribIndex) -> list[_UnstructuredGr
     targets: list[_UnstructuredGridTarget] = []
 
     def _add_target(md5: Any, npts: Any, raw_uuid: Any, raw_ref: Any) -> None:
-        md5_norm = md5.strip().lower() if isinstance(md5, str) and md5 and md5 != "undef" else None
+        md5_norm = normalize_usable_grid_md5(md5)
         npts_int = (
             int(npts) if isinstance(npts, Integral) and not isinstance(npts, bool) and int(npts) > 0 else None
         )

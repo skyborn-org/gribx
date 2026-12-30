@@ -1200,3 +1200,166 @@ def test_all_zero_grid_md5_defensive_guards(monkeypatch: pytest.MonkeyPatch) -> 
         assert not any(k[0] == zero_md5 for k in cf_crs._CF_CRS_CACHE)
     finally:
         cf_crs._CF_CRS_CACHE.clear()
+
+    # 5. Non-regular-LL grids with synthetic all-zero md5GridSection still distinguish full geometry.
+    lambert_base = {
+        "md5GridSection": zero_md5,
+        "gridType": "lambert",
+        "numberOfPoints": 64,
+        "Nx": 8,
+        "Ny": 8,
+        "latitudeOfFirstGridPointInDegrees": 30.0,
+        "longitudeOfFirstGridPointInDegrees": -100.0,
+        "LaDInDegrees": 45.0,
+        "LoVInDegrees": -97.0,
+        "Latin1InDegrees": 30.0,
+        "Latin2InDegrees": 60.0,
+        "DxInMetres": 3000.0,
+        "DyInMetres": 3000.0,
+        "shortName": "t",
+        "typeOfLevel": "surface",
+        "level": 0,
+        "dataDate": 20240601,
+        "dataTime": 0,
+        "forecastTime": 0,
+        "step": 0,
+        "endStep": 0,
+    }
+    lambert_shifted = dict(lambert_base, LoVInDegrees=-80.0, shortName="u")
+    assert gribx_remote._prefix_grid_signature(lambert_base) == gribx_remote._prefix_grid_signature(
+        dict(lambert_base)
+    )
+    assert gribx_remote._prefix_grid_signature(lambert_base) != gribx_remote._prefix_grid_signature(
+        lambert_shifted
+    )
+    with pytest.raises(ValueError, match="mixed grid geometries"):
+        gribx_remote._assemble_manifest_from_records(
+            [
+                {
+                    "file_path": "lcc_a.grib2",
+                    "file_uri": "memory://lcc_a.grib2",
+                    "msg_index": 0,
+                    "sub_index": 0,
+                    "offset": 0,
+                    "length": 128,
+                    "meta": lambert_base,
+                    "geo_dims": ("y", "x"),
+                    "geo_shape": (8, 8),
+                    "grid_coords": None,
+                    "jump_info": None,
+                },
+                {
+                    "file_path": "lcc_b.grib2",
+                    "file_uri": "memory://lcc_b.grib2",
+                    "msg_index": 1,
+                    "sub_index": 0,
+                    "offset": 128,
+                    "length": 128,
+                    "meta": lambert_shifted,
+                    "geo_dims": ("y", "x"),
+                    "geo_shape": (8, 8),
+                    "grid_coords": None,
+                    "jump_info": None,
+                },
+            ],
+            dtype="float32",
+            zarr_format=3,
+            duplicate_chunks="error",
+            strict_missing=True,
+            decode_chunks=False,
+            prefer_local=False,
+            definitions_path=None,
+        )
+
+    rotated_a = {
+        "md5GridSection": zero_md5,
+        "gridType": "rotated_ll",
+        "numberOfPoints": 64,
+        "Nx": 8,
+        "Ny": 8,
+        "latitudeOfFirstGridPointInDegrees": -5.0,
+        "longitudeOfFirstGridPointInDegrees": -5.0,
+        "latitudeOfSouthernPoleInDegrees": -35.0,
+        "longitudeOfSouthernPoleInDegrees": 10.0,
+        "angleOfRotationInDegrees": 0.0,
+    }
+    rotated_b = dict(rotated_a, latitudeOfSouthernPoleInDegrees=-40.0)
+    assert gribx_remote._prefix_grid_signature(rotated_a) != gribx_remote._prefix_grid_signature(rotated_b)
+
+    rgg_a = {
+        "md5GridSection": zero_md5,
+        "gridType": "reduced_gg",
+        "numberOfPoints": 40,
+        "N": 2,
+        "pl": [8, 12, 12, 8],
+    }
+    rgg_b = dict(rgg_a, pl=[6, 14, 14, 6])
+    assert gribx_remote._prefix_grid_signature(rgg_a) != gribx_remote._prefix_grid_signature(rgg_b)
+
+    hp_a = {
+        "md5GridSection": zero_md5,
+        "gridType": "healpix",
+        "numberOfPoints": 192,
+        "Nside": 4,
+        "orderingConvention": "nested",
+        "gridPointPosition": 4,
+    }
+    hp_b = dict(hp_a, orderingConvention="ring")
+    assert gribx_remote._prefix_grid_signature(hp_a) != gribx_remote._prefix_grid_signature(hp_b)
+
+    # 6. ExtractionIterator does not reuse plan_cache or fuse point batches on synthetic all-zero hashes.
+    from gribx import polytope as gribx_polytope
+
+    raw_a_val = _make_domain_grid_message(edition=2, lat0=50.0, lon0=0.0, short_name="t", base_val=280.0)
+    raw_b_val = _make_domain_grid_message(edition=2, lat0=-10.0, lon0=110.0, short_name="u", base_val=295.0)
+    real_idx = gribx.GribIndex.from_bytes(raw_a_val + raw_b_val)
+
+    class _ZeroHashGribIndexProxy:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def grid_hash(self, index: int) -> str:
+            _ = index
+            return zero_md5
+
+        def metadata(self) -> list[dict[str, Any]]:
+            return [dict(m, md5GridSection=zero_md5) for m in self._inner.metadata()]
+
+        def meta_one(self, index: int) -> dict[str, Any]:
+            return dict(self._inner.meta_one(index), md5GridSection=zero_md5)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    proxy_idx = _ZeroHashGribIndexProxy(real_idx)
+    monkeypatch.setattr(
+        gribx_polytope,
+        "_open_filtered_index",
+        lambda *args, **kwargs: (proxy_idx, False),
+    )
+
+    pt_records = list(
+        gribx_polytope.ExtractionIterator(
+            raw_a_val + raw_b_val,
+            points=([45.0], [3.0]),
+            batch_size=8,
+        )
+    )
+    assert len(pt_records) == 2
+    np.testing.assert_allclose(pt_records[0].latitudes, [45.0], rtol=0, atol=0)
+    np.testing.assert_allclose(pt_records[0].longitudes, [3.0], rtol=0, atol=0)
+    np.testing.assert_allclose(pt_records[0].values, [280.0], rtol=0, atol=0)
+    np.testing.assert_allclose(pt_records[1].latitudes, [-10.0], rtol=0, atol=0)
+    np.testing.assert_allclose(pt_records[1].longitudes, [110.0], rtol=0, atol=0)
+    np.testing.assert_allclose(pt_records[1].values, [295.0], rtol=0, atol=0)
+
+    bbox_records = list(
+        gribx_polytope.ExtractionIterator(
+            raw_a_val + raw_b_val,
+            bbox=(-15.0, 50.0, 0.0, 120.0),
+            batch_size=8,
+        )
+    )
+    assert len(bbox_records) == 2
+    assert float(bbox_records[0].latitudes[0]) == 50.0
+    assert float(bbox_records[1].latitudes[0]) == -10.0

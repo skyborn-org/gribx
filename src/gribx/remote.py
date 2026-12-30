@@ -1857,9 +1857,22 @@ def _meta_needs_float64(meta: Mapping[str, Any]) -> bool:
     return bpv > 24 or (meta.get("packingType") == "grid_ieee" and prec >= 2)
 
 
+def _freeze_grid_meta_value(val: Any) -> Any:
+    if isinstance(val, (list, tuple)):
+        return tuple(_freeze_grid_meta_value(v) for v in val)
+    if isinstance(val, Mapping):
+        return tuple(sorted((str(k), _freeze_grid_meta_value(v)) for k, v in val.items()))
+    if hasattr(val, "tolist") and not isinstance(val, (str, bytes, bytearray)):
+        return _freeze_grid_meta_value(val.tolist())
+    return val
+
+
 def _grid_geometry_fallback_key(meta: Mapping[str, Any]) -> tuple[Any, ...]:
-    return (
-        str(meta.get("gridType") or ""),
+    from . import hypercube
+
+    grid_type = str(meta.get("gridType") or "")
+    base: tuple[Any, ...] = (
+        grid_type,
         int(meta.get("numberOfPoints", 0) or 0),
         int(meta.get("Ni", meta.get("Nx", 0)) or 0),
         int(meta.get("Nj", meta.get("Ny", 0)) or 0),
@@ -1873,7 +1886,13 @@ def _grid_geometry_fallback_key(meta: Mapping[str, Any]) -> tuple[Any, ...]:
         meta.get("longitudeOfLastGridPointInDegrees"),
         meta.get("iDirectionIncrementInDegrees"),
         meta.get("jDirectionIncrementInDegrees"),
+        _freeze_grid_meta_value(meta.get("pl")),
     )
+    extra_keys = hypercube.GRID_TYPE_MAP.get(grid_type, ())
+    if not extra_keys:
+        return base
+    extra = tuple((k, _freeze_grid_meta_value(meta.get(k))) for k in extra_keys)
+    return (*base, extra)
 
 
 def _fingerprint_grid_coords(gcoords: Mapping[str, Any]) -> str:

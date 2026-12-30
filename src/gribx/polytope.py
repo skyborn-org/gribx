@@ -1200,10 +1200,11 @@ class ExtractionIterator:
     def _plan_for_grid(
         self, gidx: GribIndex, msg_idx: int, plan_cache: dict[str, dict[str, Any]]
     ) -> dict[str, Any]:
-        ghash = gidx.grid_hash(msg_idx).strip().lower()
-        cached = plan_cache.get(ghash)
-        if cached is not None:
-            return cached
+        usable_hash = normalize_usable_grid_md5(gidx.grid_hash(msg_idx))
+        if usable_hash is not None:
+            cached = plan_cache.get(usable_hash)
+            if cached is not None:
+                return cached
 
         if self._polygon_verts is not None:
             plan = gidx.plan_polygon_ranges(msg_idx, self._polygon_verts, include_coords=True)
@@ -1249,7 +1250,8 @@ class ExtractionIterator:
                 "longitudes": np.empty(0, dtype=np.float64),
                 "apply_alternative_row_scan": alt_scan,
             }
-        plan_cache[ghash] = plan
+        if usable_hash is not None:
+            plan_cache[usable_hash] = plan
         return plan
 
     def _resolve_batch_size(
@@ -1370,18 +1372,19 @@ class ExtractionIterator:
                     )
 
                     if self._points is not None:
-                        # Group consecutive messages sharing identical grid hash
+                        # Group consecutive messages sharing an identical usable grid hash.
                         plans = [self._plan_for_grid(gidx, m_i, plan_cache) for m_i in chunk_ids]
                         out_batch: list[ExtractedRecord] = []
                         pos = 0
                         while pos < len(chunk):
-                            gh = gidx.grid_hash(chunk_ids[pos]).strip().lower()
+                            gh = normalize_usable_grid_md5(gidx.grid_hash(chunk_ids[pos]))
                             end_pos = pos + 1
-                            while (
-                                end_pos < len(chunk)
-                                and gidx.grid_hash(chunk_ids[end_pos]).strip().lower() == gh
-                            ):
-                                end_pos += 1
+                            if gh is not None:
+                                while (
+                                    end_pos < len(chunk)
+                                    and normalize_usable_grid_md5(gidx.grid_hash(chunk_ids[end_pos])) == gh
+                                ):
+                                    end_pos += 1
                             sub_ids = chunk_ids[pos:end_pos]
                             p0 = plans[pos]
                             arr2d = gidx.extract_points(
