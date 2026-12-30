@@ -12,6 +12,10 @@ MAX_SUMMARY_VALUES = 10
 
 _STYLE = """<style>
 .gx-card {
+  color-scheme: light dark;
+  --gx-muted: #525252;
+  --gx-closed-bg: #fde8e8;
+  --gx-closed-fg: #9b1c1c;
   font-family: var(--jp-ui-font-family, system-ui, -apple-system, sans-serif);
   font-size: 13px;
   line-height: 1.45;
@@ -23,6 +27,20 @@ _STYLE = """<style>
   margin: 6px 0;
   max-width: 880px;
   overflow: hidden;
+}
+@media (prefers-color-scheme: dark) {
+  .gx-card {
+    --gx-muted: #b8b8b8;
+    --gx-closed-bg: #5c1212;
+    --gx-closed-fg: #fecaca;
+  }
+}
+@supports (color: light-dark(#000, #fff)) {
+  .gx-card {
+    --gx-muted: light-dark(#525252, #b8b8b8);
+    --gx-closed-bg: light-dark(#fde8e8, #5c1212);
+    --gx-closed-fg: light-dark(#9b1c1c, #fecaca);
+  }
 }
 .gx-header {
   display: flex;
@@ -51,8 +69,8 @@ _STYLE = """<style>
   color: var(--jp-ui-font-color1, inherit);
 }
 .gx-badge-closed {
-  background: rgba(200, 60, 60, 0.18);
-  color: var(--jp-error-color1, #c53030);
+  background: var(--gx-closed-bg);
+  color: var(--gx-closed-fg);
 }
 .gx-body {
   padding: 8px 12px;
@@ -65,7 +83,7 @@ _STYLE = """<style>
 }
 .gx-kv dt {
   font-weight: 600;
-  color: var(--jp-ui-font-color2, rgba(128, 128, 128, 0.9));
+  color: var(--jp-ui-font-color2, var(--gx-muted));
 }
 .gx-kv dd {
   margin: 0;
@@ -78,13 +96,23 @@ _STYLE = """<style>
 .gx-section summary {
   cursor: pointer;
   font-weight: 600;
-  color: var(--jp-ui-font-color2, rgba(128, 128, 128, 0.9));
+  color: var(--jp-ui-font-color2, var(--gx-muted));
   user-select: none;
+}
+.gx-table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+  margin-top: 4px;
+}
+.gx-table-wrap:focus-visible {
+  outline: 2px solid var(--jp-brand-color1, #2b6cb0);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 .gx-table {
   width: 100%;
   border-collapse: collapse;
-  margin-top: 4px;
+  margin-top: 0;
   font-size: 12px;
 }
 .gx-table th,
@@ -97,10 +125,10 @@ _STYLE = """<style>
 }
 .gx-table th {
   font-weight: 600;
-  color: var(--jp-ui-font-color2, rgba(128, 128, 128, 0.9));
+  color: var(--jp-ui-font-color2, var(--gx-muted));
 }
 .gx-muted {
-  color: var(--jp-ui-font-color2, rgba(128, 128, 128, 0.85));
+  color: var(--jp-ui-font-color2, var(--gx-muted));
   font-style: italic;
 }
 </style>"""
@@ -213,7 +241,7 @@ def render_html_card(
         if not rows:
             parts.append(f"<div class='gx-muted'>{esc(empty_note or '(empty)')}</div>")
         else:
-            head_cells = "".join(f"<th>{esc(c)}</th>" for c in cols)
+            head_cells = "".join(f"<th scope='col'>{esc(c)}</th>" for c in cols)
             body_rows = []
             for row in rows:
                 cells = "".join(f"<td>{esc(c)}</td>" for c in row)
@@ -223,8 +251,9 @@ def render_html_card(
                     f"<tr><td colspan='{len(cols)}' class='gx-muted'>... ({total - len(rows)} more)</td></tr>"
                 )
             parts.append(
+                f"<div class='gx-table-wrap' tabindex='0' role='region' aria-label='{esc(heading)}'>"
                 f"<table class='gx-table'><thead><tr>{head_cells}</tr></thead>"
-                f"<tbody>{''.join(body_rows)}</tbody></table>"
+                f"<tbody>{''.join(body_rows)}</tbody></table></div>"
             )
         parts.append("</details>")
     elif empty_note:

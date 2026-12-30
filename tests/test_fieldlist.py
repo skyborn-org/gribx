@@ -885,7 +885,7 @@ def test_describe_heterogeneous_filters_and_edge_cases(tmp_path: Path) -> None:
     assert "3 parameters" in text_out
     assert "shortName" in text_out
     assert "gx-card" in html_out
-    assert "<th>shortName</th>" in html_out
+    assert "<th scope='col'>shortName</th>" in html_out
     assert "<td>2t</td>" in html_out
 
     # Filter by single and multiple *params
