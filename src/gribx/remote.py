@@ -27,6 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import weakref
+from collections import OrderedDict
 from collections.abc import (
     Awaitable,
     Callable,
@@ -62,6 +63,8 @@ _DEFAULT_RETRY_BACKOFF = 0.5
 _RETRY_AFTER_CAP_SECONDS = 10.0
 _MAX_PREFIX_PROBE_PASSES = 16
 _MAX_PLANNER_CACHE_ENTRIES = 16
+_DEFAULT_REMOTE_PREFIX_CACHE_MAX_ENTRIES = 1024
+_DEFAULT_REMOTE_PREFIX_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _PLANNER_ENV_KEYS: tuple[str, ...] = (
     "GRIBX_NUM_WORKERS",
     "SKYBORN_NUM_WORKERS",
@@ -8559,6 +8562,9 @@ class RemoteGribIndex:
         metas: list[dict[str, Any]] | None,
         *,
         grid_prefixes: dict[str, tuple[bytes, int]] | None = None,
+        msg_prefixes: Mapping[int, bytes] | None = None,
+        max_prefix_cache_entries: int = _DEFAULT_REMOTE_PREFIX_CACHE_MAX_ENTRIES,
+        max_prefix_cache_bytes: int = _DEFAULT_REMOTE_PREFIX_CACHE_MAX_BYTES,
         owns_source: bool = False,
         url: str | None = None,
         storage_options: Mapping[str, Any] | None = None,
@@ -8575,6 +8581,13 @@ class RemoteGribIndex:
         self._metas: list[dict[str, Any]] | None = metas
         self._grid_prefixes: dict[str, tuple[bytes, int]] = dict(grid_prefixes or {})
         self._grid_coords_cache: dict[str, dict[str, Any]] = {}
+        self._max_prefix_cache_entries = max(0, int(max_prefix_cache_entries))
+        self._max_prefix_cache_bytes = max(0, int(max_prefix_cache_bytes))
+        self._msg_prefixes: OrderedDict[int, bytes] = OrderedDict()
+        self._msg_prefixes_bytes: int = 0
+        if msg_prefixes:
+            for msg_idx, pref in msg_prefixes.items():
+                self._put_msg_prefix(int(msg_idx), bytes(pref))
         self._url = url
         self._storage_options = dict(storage_options) if storage_options else None
         self._prefer_local = bool(prefer_local)
@@ -8761,6 +8774,299 @@ class RemoteGribIndex:
             apply_alternative_row_scan=apply_alternative_row_scan,
         )
 
+    def _get_msg_prefix(self, idx: int) -> bytes | None:
+        cached = self._msg_prefixes.get(idx)
+        if cached is not None:
+            self._msg_prefixes.move_to_end(idx)
+        return cached
+
+    def _put_msg_prefix(self, idx: int, prefix: bytes) -> None:
+        if self._max_prefix_cache_entries <= 0 or self._max_prefix_cache_bytes <= 0:
+            return
+        pref_len = len(prefix)
+        if pref_len > self._max_prefix_cache_bytes:
+            return
+        existing = self._msg_prefixes.pop(idx, None)
+        if existing is not None:
+            self._msg_prefixes_bytes -= len(existing)
+        while self._msg_prefixes and (
+            len(self._msg_prefixes) >= self._max_prefix_cache_entries
+            or self._msg_prefixes_bytes + pref_len > self._max_prefix_cache_bytes
+        ):
+            _, evicted = self._msg_prefixes.popitem(last=False)
+            self._msg_prefixes_bytes -= len(evicted)
+        self._msg_prefixes[idx] = prefix
+        self._msg_prefixes_bytes += pref_len
+
+    def _ensure_prefixes(self, unique_indices: Sequence[int]) -> dict[int, bytes]:
+        prefixes: dict[int, bytes] = {}
+        missing: list[int] = []
+        for idx in unique_indices:
+            cached = self._get_msg_prefix(idx)
+            if cached is not None:
+                prefixes[idx] = cached
+            else:
+                missing.append(idx)
+        if not missing:
+            return prefixes
+
+        src = self._require_source()
+        prefix_spans = [
+            (
+                pos,
+                self._entries[idx][0],
+                min(self._entries[idx][1], _DEFAULT_LAZY_HEADER_PROBE_BYTES),
+            )
+            for pos, idx in enumerate(missing)
+        ]
+        eff_chunk_bytes = _resolve_effective_chunk_bytes(self._max_chunk_bytes)
+        coalesced = coalesce_ranges(
+            prefix_spans,
+            max_gap_bytes=0,
+            max_chunk_bytes=eff_chunk_bytes,
+        )
+        req_ranges = [(int(cr["start"]), int(cr["end_inclusive"]) - int(cr["start"]) + 1) for cr in coalesced]
+        if isinstance(src, HttpRangeSource):
+            buffers = src.read_ranges(req_ranges, max_gap_bytes=0, max_chunk_bytes=eff_chunk_bytes)
+        else:
+            buffers = src.read_ranges(req_ranges)
+        raw_map = _extract_coalesced_items(coalesced, buffers)
+
+        for pos, idx in enumerate(missing):
+            off, ln, sub = self._entries[idx]
+            _, hdr = _inspect_header_prefix_full(
+                raw_map[pos],
+                off,
+                sub_index=sub,
+                prefer_local=self._prefer_local,
+                defs_list=self._defs_list,
+                fetch_extra=src.read_range,
+                total_file_bytes=off + ln,
+            )
+            prefixes[idx] = hdr
+            self._put_msg_prefix(idx, hdr)
+        return prefixes
+
+    def _decode_partial_batch(
+        self,
+        indices: Sequence[int],
+        norm_ranges: list[tuple[int, int]],
+        out_cols: int,
+        *,
+        dtype: str,
+        missing_value: float,
+        apply_alternative_row_scan: bool,
+        gather_inverse: Any = None,
+        fallback_point_indices: Any = None,
+    ) -> Any:
+        import numpy as np
+
+        np_dtype = np.dtype(dtype)
+        n_entries = len(self._entries)
+        idx_list: list[int] = []
+        unique_indices: list[int] = []
+        seen: set[int] = set()
+        for raw_idx in indices:
+            idx = int(raw_idx)
+            if idx < 0 or idx >= n_entries:
+                raise IndexError(f"submessage index {idx} out of range (len={n_entries})")
+            idx_list.append(idx)
+            if idx not in seen:
+                seen.add(idx)
+                unique_indices.append(idx)
+
+        if not idx_list:
+            return np.empty((0, out_cols), dtype=np_dtype)
+        if out_cols == 0:
+            return np.empty((len(idx_list), 0), dtype=np_dtype)
+
+        prefixes = self._ensure_prefixes(unique_indices)
+        eff_chunk_bytes = _resolve_effective_chunk_bytes(self._max_chunk_bytes)
+
+        sliced_indices: list[int] = []
+        fallback_indices: list[int] = []
+        per_msg_plans: dict[int, list[dict[str, Any]]] = {}
+        cached_slices: dict[tuple[int, int], bytes] = {}
+        all_spans: list[tuple[int, int, int]] = []
+        span_id_map: list[tuple[int, int]] = []
+
+        for idx in unique_indices:
+            off, _, sub = self._entries[idx]
+            pref = prefixes[idx]
+            planned = _rs_plan_prefix_byte_ranges(
+                pref,
+                norm_ranges,
+                apply_alternative_row_scan=apply_alternative_row_scan,
+                max_gap_bytes=self._max_gap_bytes,
+                max_chunk_bytes=eff_chunk_bytes,
+                sub_index=sub,
+            )
+            if planned is None:
+                fallback_indices.append(idx)
+                continue
+            sliced_indices.append(idx)
+            per_msg_plans[idx] = planned
+            for slice_j, br in enumerate(planned):
+                rel = int(br["msg_rel_offset"])
+                blen = int(br["byte_len"])
+                if rel + blen <= len(pref):
+                    cached_slices[(idx, slice_j)] = pref[rel : rel + blen]
+                else:
+                    sid = len(all_spans)
+                    span_id_map.append((idx, slice_j))
+                    all_spans.append((sid, off + rel, blen))
+
+        decoded_by_idx: dict[int, Any] = {}
+
+        if sliced_indices:
+            fetched_slices: dict[int, list[tuple[dict[str, Any], bytes]]] = {
+                idx: [] for idx in sliced_indices
+            }
+            for (idx, slice_j), buf in cached_slices.items():
+                fetched_slices[idx].append((per_msg_plans[idx][slice_j], buf))
+
+            if all_spans:
+                src = self._require_source()
+                coalesced = coalesce_ranges(
+                    all_spans,
+                    max_gap_bytes=self._max_gap_bytes,
+                    max_chunk_bytes=eff_chunk_bytes,
+                )
+                req_ranges = [
+                    (int(cr["start"]), int(cr["end_inclusive"]) - int(cr["start"]) + 1) for cr in coalesced
+                ]
+                if isinstance(src, HttpRangeSource):
+                    data_buffers = src.read_ranges(
+                        req_ranges,
+                        max_gap_bytes=0,
+                        max_chunk_bytes=eff_chunk_bytes,
+                    )
+                else:
+                    data_buffers = src.read_ranges(req_ranges)
+                for cr, buf in zip(coalesced, data_buffers):
+                    _validate_coalesced_buffer_len(cr, buf)
+                    for it in cr["items"]:
+                        sid = int(it["id"])
+                        idx, slice_j = span_id_map[sid]
+                        rel = int(it["rel_offset"])
+                        ln = int(it["length"])
+                        fetched_slices[idx].append((per_msg_plans[idx][slice_j], buf[rel : rel + ln]))
+
+            for idx in sliced_indices:
+                _, _, sub = self._entries[idx]
+                row = _rs_decode_sliced_payload(
+                    prefixes[idx],
+                    fetched_slices[idx],
+                    norm_ranges,
+                    dtype=dtype,
+                    missing_value=missing_value,
+                    apply_alternative_row_scan=apply_alternative_row_scan,
+                    sub_index=sub,
+                )
+                if gather_inverse is not None:
+                    row = row[gather_inverse]
+                decoded_by_idx[idx] = row
+
+        if fallback_indices:
+            tmp_idx, local_indices = self._fetch_chunks_for_indices(fallback_indices)
+            if fallback_point_indices is not None:
+                fb_arr = tmp_idx.extract_points(
+                    local_indices,
+                    fallback_point_indices,
+                    dtype=dtype,
+                    missing_value=missing_value,
+                    apply_alternative_row_scan=apply_alternative_row_scan,
+                )
+            else:
+                fb_arr = tmp_idx.decode_ranges_batch(
+                    local_indices,
+                    norm_ranges,
+                    dtype=dtype,
+                    missing_value=missing_value,
+                    apply_alternative_row_scan=apply_alternative_row_scan,
+                )
+            for row_i, idx in enumerate(fallback_indices):
+                decoded_by_idx[idx] = fb_arr[row_i]
+
+        out = np.empty((len(idx_list), out_cols), dtype=np_dtype)
+        for out_i, idx in enumerate(idx_list):
+            out[out_i] = decoded_by_idx[idx]
+        return out
+
+    def decode_ranges_batch(
+        self,
+        indices: Sequence[int],
+        ranges: Sequence[tuple[int, int]],
+        *,
+        dtype: str = "float32",
+        missing_value: float = float("nan"),
+        apply_alternative_row_scan: bool = False,
+    ) -> Any:
+        norm_ranges: list[tuple[int, int]] = []
+        total_pts = 0
+        for item in ranges:
+            start = int(item[0])
+            ln = int(item[1])
+            if start < 0 or ln < 0:
+                raise ValueError(f"range ({start}, {ln}) must have non-negative start and length")
+            norm_ranges.append((start, ln))
+            total_pts += ln
+        return self._decode_partial_batch(
+            indices,
+            norm_ranges,
+            total_pts,
+            dtype=dtype,
+            missing_value=missing_value,
+            apply_alternative_row_scan=apply_alternative_row_scan,
+        )
+
+    def extract_points(
+        self,
+        indices: Sequence[int],
+        point_indices: Any,
+        *,
+        dtype: str = "float32",
+        missing_value: float = float("nan"),
+        apply_alternative_row_scan: bool = False,
+    ) -> Any:
+        import numpy as np
+
+        pts_arr = np.asarray(point_indices, dtype=np.int64)
+        if pts_arr.ndim != 1:
+            raise ValueError(f"point_indices must be 1-D, got shape {pts_arr.shape}")
+        if pts_arr.size > 0 and int(pts_arr.min()) < 0:
+            bad = int(pts_arr[pts_arr < 0][0])
+            raise ValueError(f"flat_indices entries must be non-negative, got {bad}")
+
+        n_out = int(pts_arr.size)
+        if n_out == 0:
+            return self._decode_partial_batch(
+                indices,
+                [],
+                0,
+                dtype=dtype,
+                missing_value=missing_value,
+                apply_alternative_row_scan=apply_alternative_row_scan,
+            )
+
+        unique_pts, inverse = np.unique(pts_arr, return_inverse=True)
+        diffs = np.diff(unique_pts)
+        breaks = np.flatnonzero(diffs != 1) + 1
+        starts = np.concatenate(([0], breaks))
+        ends = np.concatenate((breaks, [unique_pts.size]))
+        norm_ranges = [(int(unique_pts[s]), int(e - s)) for s, e in zip(starts, ends)]
+        is_identity = unique_pts.size == n_out and bool(np.array_equal(unique_pts, pts_arr))
+        return self._decode_partial_batch(
+            indices,
+            norm_ranges,
+            n_out,
+            dtype=dtype,
+            missing_value=missing_value,
+            apply_alternative_row_scan=apply_alternative_row_scan,
+            gather_inverse=None if is_identity else inverse,
+            fallback_point_indices=pts_arr,
+        )
+
     def close(self) -> None:
         src = self._source
         self._source = None
@@ -8840,6 +9146,18 @@ def open_remote_grib_index(
         entries_spans: list[tuple[int, int, int]] = []
         metas: list[dict[str, Any]] = []
         grid_prefixes: dict[str, tuple[bytes, int]] = {}
+        msg_prefixes: dict[int, bytes] = {}
+        msg_prefixes_bytes = 0
+
+        def _record_msg_prefix(msg_idx: int, pref: bytes) -> None:
+            nonlocal msg_prefixes_bytes
+            plen = len(pref)
+            if (
+                len(msg_prefixes) < _DEFAULT_REMOTE_PREFIX_CACHE_MAX_ENTRIES
+                and msg_prefixes_bytes + plen <= _DEFAULT_REMOTE_PREFIX_CACHE_MAX_BYTES
+            ):
+                msg_prefixes[msg_idx] = pref
+                msg_prefixes_bytes += plen
 
         if sidecar_entries is not None:
             if any(e.get("length") is None for e in sidecar_entries):
@@ -8932,7 +9250,9 @@ def open_remote_grib_index(
                         continue
                     entries_spans.append((off, ln, sub))
                     metas.append(meta)
-                    gkey = normalize_usable_grid_md5(meta.get("md5GridSection")) or f"msg_{len(metas) - 1}"
+                    msg_idx = len(metas) - 1
+                    _record_msg_prefix(msg_idx, hdr)
+                    gkey = normalize_usable_grid_md5(meta.get("md5GridSection")) or f"msg_{msg_idx}"
                     grid_prefixes.setdefault(gkey, (hdr, sub))
         else:
             total_bytes = range_source.total_len()
@@ -8969,7 +9289,9 @@ def open_remote_grib_index(
                 meta = dict(info["meta"])
                 entries_spans.append((offset, msg_len, 0))
                 metas.append(meta)
-                gkey = normalize_usable_grid_md5(meta.get("md5GridSection")) or f"msg_{len(metas) - 1}"
+                msg_idx = len(metas) - 1
+                _record_msg_prefix(msg_idx, hdr)
+                gkey = normalize_usable_grid_md5(meta.get("md5GridSection")) or f"msg_{msg_idx}"
                 grid_prefixes.setdefault(gkey, (hdr, 0))
 
                 if int(info.get("edition", 0)) == 2:
@@ -8996,9 +9318,10 @@ def open_remote_grib_index(
                         sub_meta = dict(sub_info["meta"])
                         entries_spans.append((offset, msg_len, sub_idx))
                         metas.append(sub_meta)
+                        sub_msg_idx = len(metas) - 1
+                        _record_msg_prefix(sub_msg_idx, hdr)
                         sub_gkey = (
-                            normalize_usable_grid_md5(sub_meta.get("md5GridSection"))
-                            or f"msg_{len(metas) - 1}"
+                            normalize_usable_grid_md5(sub_meta.get("md5GridSection")) or f"msg_{sub_msg_idx}"
                         )
                         grid_prefixes.setdefault(sub_gkey, (hdr, sub_idx))
                         cur_sec_off = int(sub_info.get("data_sec_offset", 0))
@@ -9014,6 +9337,7 @@ def open_remote_grib_index(
             entries_spans,
             metas,
             grid_prefixes=grid_prefixes,
+            msg_prefixes=msg_prefixes,
             owns_source=owns_source,
             url=url_str,
             storage_options=storage_options,
