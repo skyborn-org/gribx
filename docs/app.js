@@ -86,6 +86,7 @@
       'status.copyFailed': 'Copy failed',
       'aria.brandHome': 'gribx home',
       'aria.primaryNav': 'Primary navigation',
+      'aria.contrastToggle': 'Toggle high contrast mode',
       'aria.themeToggle': 'Toggle color theme',
       'aria.langSwitch': 'Language switcher',
       'aria.mobileNav': 'Toggle navigation menu',
@@ -183,6 +184,7 @@
       'status.copyFailed': '复制失败',
       'aria.brandHome': 'gribx 首页',
       'aria.primaryNav': '主导航',
+      'aria.contrastToggle': '切换高对比度模式',
       'aria.themeToggle': '切换深浅色主题',
       'aria.langSwitch': '语言切换',
       'aria.mobileNav': '切换导航菜单',
@@ -456,6 +458,14 @@
       var ariaKey = ariaNodes[j].getAttribute('data-i18n-aria');
       if (dict[ariaKey] !== undefined) {
         ariaNodes[j].setAttribute('aria-label', dict[ariaKey]);
+      }
+    }
+
+    var titleNodes = document.querySelectorAll('[data-i18n-title]');
+    for (var k = 0; k < titleNodes.length; k++) {
+      var titleKey = titleNodes[k].getAttribute('data-i18n-title');
+      if (dict[titleKey] !== undefined) {
+        titleNodes[k].setAttribute('title', dict[titleKey]);
       }
     }
 
