@@ -522,7 +522,10 @@ pub fn compute_needed_codeblocks(
 }
 
 /// Shared subband Tier-1 decode, dequantization, inverse DWT (full or ROI), and DC-shift/clamp.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "J2K subband reconstruction takes coding/quantization parameters, decoded packets, subband geometry, ROI mask, and tile rect"
+)]
 fn reconstruct_subbands_to_u32(
     bit_depth: u8,
     t_cod: &CodingParams,
@@ -613,7 +616,6 @@ fn reconstruct_subbands_to_u32(
 }
 
 /// Reconstruct cropped ROI samples `req_rect` from decoded Tier-2 packets.
-#[allow(clippy::too_many_arguments)]
 pub fn reconstruct_tile_roi(
     bit_depth: u8,
     t_cod: &CodingParams,

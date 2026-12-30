@@ -24,7 +24,6 @@ fn bits_needed_u32(val: u32) -> u8 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn quantize_slice_into<T: InputFloat, const HAS_DEC: bool, const HAS_NAN: bool>(
     slice: &[T],
     out: &mut Vec<i32>,
@@ -183,7 +182,10 @@ fn apply_spatial_differencing(vals: &mut [i32], order: u8) -> ([i32; 2], i32, u8
     (extras, bias, octets)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "serializes WMO Section 5 complex-packing header directly from all template 5.2/5.3 fields"
+)]
 fn append_section5_complex(
     out: &mut Vec<u8>,
     n_coded: usize,

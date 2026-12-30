@@ -63,7 +63,7 @@ def _start_range_server(blobs: dict[str, bytes]):
     requests: list[dict[str, Any]] = []
 
     class _Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
         def do_HEAD(self) -> None:
@@ -573,7 +573,7 @@ def test_http_range_source_head_without_content_length_falls_back_to_range_get()
     seen_methods: list[str] = []
 
     class _NoContentLengthHeadHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
         def do_HEAD(self) -> None:

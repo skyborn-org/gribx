@@ -609,7 +609,10 @@ fn quantize_val<T: InputFloat, const HAS_DEC: bool>(
     quantize_nonneg((scaled - ref_f64) * inv_bin, max_int_f, max_int)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot-path dense simple packer takes precomputed scaling reciprocals and quantization bounds directly"
+)]
 fn append_simple_dense_impl<T: InputFloat, const HAS_DEC: bool>(
     out: &mut Vec<u8>,
     values: &[T],
@@ -1105,7 +1108,10 @@ pub fn append_grib2_sections_5_6_7_with_options<'a>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "central GRIB2 Section 5-7 dispatcher receives packing spec, encode options, grid/spectral metadata, and optional JumpInfo capture"
+)]
 pub(crate) fn append_grib2_sections_5_6_7_full_with_options(
     out: &mut Vec<u8>,
     raw_values: InputValues<'_>,
@@ -1148,7 +1154,6 @@ pub fn append_grib2_sections_5_6_7<'a>(
 
 /// Encode GRIB2 Sections 5, 6, and 7 directly into `out` with full row-geometry
 /// metadata (`pl` row lengths for reduced grids and `j_points_are_consecutive` scan order).
-#[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn append_grib2_sections_5_6_7_with_grid<'a>(
     out: &mut Vec<u8>,
@@ -1172,7 +1177,10 @@ pub fn append_grib2_sections_5_6_7_with_grid<'a>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards packing spec and grid/spectral metadata to append_grib2_sections_5_6_7_full_with_options"
+)]
 #[inline]
 pub(crate) fn append_grib2_sections_5_6_7_full(
     out: &mut Vec<u8>,
@@ -1199,7 +1207,10 @@ pub(crate) fn append_grib2_sections_5_6_7_full(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards packing spec, grid/spectral metadata, and JumpInfo capture slot to append_grib2_sections_5_6_7_full_with_options"
+)]
 pub(crate) fn append_grib2_sections_5_6_7_full_with_jump_info(
     out: &mut Vec<u8>,
     values: InputValues<'_>,
@@ -2286,7 +2297,10 @@ fn append_complex_wide_sections_5_6_7(
 }
 
 /// Encode GRIB2 Sections 5, 6, and 7 using Template `5.53` (`bifourier_complex`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public bifourier complex encoder exposes WMO Template 5.61 truncation, sub-truncation, axis packing, and Laplacian parameters"
+)]
 #[inline]
 pub fn append_bifourier_complex_sections_5_6_7<'a>(
     out: &mut Vec<u8>,
@@ -2320,7 +2334,10 @@ pub fn append_bifourier_complex_sections_5_6_7<'a>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "monomorphic bifourier complex encoder mirrors append_bifourier_complex_sections_5_6_7 parameters"
+)]
 fn append_bifourier_complex_sections_5_6_7_inner(
     out: &mut Vec<u8>,
     values: InputValues<'_>,

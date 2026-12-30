@@ -509,7 +509,10 @@ impl ComplexIntSample for i128 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generic compact complex decoder takes integer samples, GRIB scaling factors, sentinel flag, bitmap, and target dtype"
+)]
 fn compact_complex_ints<T: ComplexIntSample>(
     ints: &[T],
     bin_scale: f64,
@@ -575,7 +578,10 @@ fn compact_complex_ints<T: ComplexIntSample>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards i64 complex samples, GRIB scaling factors, bitmap, and target dtype to compact_complex_ints"
+)]
 fn compact_complex_i64(
     ints: &[i64],
     bin_scale: f64,
@@ -598,7 +604,10 @@ fn compact_complex_i64(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards i128 complex samples, GRIB scaling factors, bitmap, and target dtype to compact_complex_ints"
+)]
 fn compact_complex_i128(
     ints: &[i128],
     bin_scale: f64,

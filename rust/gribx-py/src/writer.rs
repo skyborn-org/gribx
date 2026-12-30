@@ -56,7 +56,10 @@ pub(crate) enum DetachedBatch<'a> {
     Grib1(Vec<Grib1StreamJob<'a>>),
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "streams batched GRIB messages to disk using explicit compression, progress, bundling, wavefront, and worker options"
+)]
 pub(crate) fn stream_batches_to_file_py<'py>(
     py: Python<'py>,
     path: &PathBuf,
@@ -388,7 +391,10 @@ fn build_tpl_grib1_packing(
     compression_level=None,
     progress=None,
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python write_grib_from_template_file keyword signature"
+)]
 fn write_grib_from_template_file<'py>(
     py: Python<'py>,
     path: PathBuf,
@@ -1387,7 +1393,10 @@ impl PreparedBatchKind {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "prepares template-bytes batch encoding job from explicit edition, packing, metadata, and key-override options"
+)]
 fn prepare_template_bytes_batch_kind(
     tpl_idx: usize,
     tpl_slice: &[u8],
@@ -1437,7 +1446,10 @@ fn prepare_template_bytes_batch_kind(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "prepares template-file batch encoding job from explicit edition, bundling, packing, metadata, and key-override options"
+)]
 fn prepare_template_file_batch_kind(
     tf: &TemplateFile,
     entry_idx: usize,
@@ -1788,7 +1800,10 @@ impl PyGribWriter {
         compression_level=None,
         progress=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 GribWriter.__new__ constructor mirrors Python GribWriter keyword signature"
+    )]
     fn new(
         py: Python<'_>,
         path: PathBuf,
@@ -1981,7 +1996,10 @@ impl PyGribWriter {
         sub_index=None,
         key_overrides=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 GribWriter.write_one mirrors Python write_one keyword signature"
+    )]
     fn write_one<'py>(
         &self,
         py: Python<'py>,
@@ -2617,7 +2635,10 @@ impl PyGribWriter {
         key_overrides=None,
         bundle_submessages=false,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 GribWriter.write_batch_contiguous mirrors Python write_batch_contiguous keyword signature"
+    )]
     fn write_batch_contiguous<'py>(
         &self,
         py: Python<'py>,

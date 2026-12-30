@@ -1929,7 +1929,7 @@ def test_unstructured_icon_dataset_case_insensitive_disambiguation_and_precedenc
 
     # 5. NetCDF companion file disambiguation when netCDF4 is available (including np.int64 attr ref)
     try:
-        import netCDF4  # noqa: F401
+        import netCDF4
     except ImportError:
         netCDF4 = None
     if netCDF4 is not None:

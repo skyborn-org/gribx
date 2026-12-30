@@ -193,7 +193,10 @@ fn fill_constant_with_bitmap<T: FloatSlot>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "monomorphized hot-path simple unpacker takes pre-hoisted scaling factors, bitmap, and typed destination slice"
+)]
 fn unpack_simple_bitmap_typed<T: FloatSlot, const UNIT_D: bool>(
     packed: &[u8],
     bmp: &[u8],
@@ -248,7 +251,6 @@ fn unpack_simple_bitmap_typed<T: FloatSlot, const UNIT_D: bool>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dispatch_unpack_simple_typed(
     packed: &[u8],
     width: usize,
@@ -300,7 +302,10 @@ fn dispatch_unpack_simple_typed(
 }
 
 /// Unpack WMO simple-packed bits directly into `OutputSlice`, applying optional bitmap in-place.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public simple-packing unpacker takes packed bytes, bit width, scaling factors, optional bitmap, and output slice"
+)]
 pub fn unpack_simple_into(
     packed: &[u8],
     bpv: u8,
@@ -571,7 +576,10 @@ impl ScaledInt for i128 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "monomorphized hot-path scaling helper takes unpacked samples, GRIB scaling factors, sentinel flag, optional bitmap, and typed destination slice"
+)]
 fn apply_scaled_typed<I: ScaledInt, T: FloatSlot, const UNIT_D: bool>(
     ints: &[I],
     bin_scale: f64,
@@ -641,7 +649,10 @@ fn apply_scaled_typed<I: ScaledInt, T: FloatSlot, const UNIT_D: bool>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches GRIB scaling, missing-sentinel handling, and optional bitmap over unpacked integer samples and output slice types"
+)]
 fn apply_scaled_with_bitmap<I: ScaledInt>(
     ints: &[I],
     bin_scale: f64,
@@ -709,7 +720,10 @@ fn apply_scaled_with_bitmap<I: ScaledInt>(
 }
 
 /// Scale signed integer values directly into `out[..n_points]`, applying optional bitmap in-place.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies GRIB scaling, missing-sentinel handling, and optional bitmap to unpacked i64 samples in place"
+)]
 pub fn apply_scaled_i64_with_bitmap(
     ints: &[i64],
     bin_scale: f64,
@@ -735,7 +749,10 @@ pub fn apply_scaled_i64_with_bitmap(
 }
 
 /// Scale `i128` values (`33..=64`-bit wide paths using `i128::MIN` sentinel) into `out[..n_points]`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies GRIB scaling, missing-sentinel handling, and optional bitmap to unpacked i128 samples in place"
+)]
 pub fn apply_scaled_i128_with_bitmap(
     ints: &[i128],
     bin_scale: f64,
@@ -758,62 +775,6 @@ pub fn apply_scaled_i128_with_bitmap(
         missing_value,
         out,
     )
-}
-
-/// Scatter `coded` values into `out[..n_points]` according to `bitmap` (setting `missing_value` where bit is 0).
-pub fn apply_coded_with_bitmap(
-    coded: &[f64],
-    bitmap: Option<BitmapRef<'_>>,
-    n_points: usize,
-    missing_value: f64,
-    out: &mut OutputSlice<'_>,
-) -> Result<(), DecodeError> {
-    if out.len() < n_points {
-        return Err(DecodeError::BufferTooSmall {
-            expected: n_points,
-            actual: out.len(),
-        });
-    }
-    match bitmap {
-        None => {
-            if coded.len() < n_points {
-                return Err(DecodeError::InvalidData {
-                    msg: format!(
-                        "coded value count {} smaller than numberOfPoints {}",
-                        coded.len(),
-                        n_points
-                    ),
-                });
-            }
-            for (i, &v) in coded[..n_points].iter().enumerate() {
-                out.set(i, v);
-            }
-        }
-        Some(bmp) => {
-            let need_bytes = n_points.div_ceil(8);
-            if bmp.bytes.len() < need_bytes {
-                return Err(DecodeError::Truncated {
-                    offset: bmp.bytes.len(),
-                    msg: "bitmap shorter than numberOfPoints",
-                });
-            }
-            let mut ci = 0usize;
-            for i in 0..n_points {
-                if bmp.is_valid(i) {
-                    if ci >= coded.len() {
-                        return Err(DecodeError::InvalidData {
-                            msg: "coded values exhausted before bitmap finished".to_string(),
-                        });
-                    }
-                    out.set(i, coded[ci]);
-                    ci += 1;
-                } else {
-                    out.set(i, missing_value);
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Reverse odd-indexed rows (`1, 3, 5, ...`) in-place (`DataApplyBoustrophedonic.cc:100-128`).

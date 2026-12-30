@@ -973,7 +973,6 @@ impl JumpInfo {
 
     /// Decode logical `ranges` using ONLY fetched [`SubmessageByteRange`] Section 7 slices,
     /// optional Section 6 `bmp`, and this [`JumpInfo`].
-    #[allow(clippy::too_many_arguments)]
     pub fn decode_sliced(
         &self,
         bmp: Option<&BitmapRef<'_>>,
@@ -1957,7 +1956,10 @@ fn jump_decode_grib1_from_source<S: ByteRangeSource + ?Sized>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GRIB2 jump decoder takes range source, message offset, sub-index, section 0 header, options, optional JumpInfo, ranges, and output"
+)]
 fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
     counter: &CountingRangeSource<'_, S>,
     msg_offset: u64,
@@ -2384,7 +2386,10 @@ pub(crate) fn build_ccsds_jump_info_from_capture(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "constructs persisted complex-packing JumpInfo directly from all captured Section 5/6/7 offsets and group tables"
+)]
 pub(crate) fn build_complex_jump_info_from_capture(
     msg_index: usize,
     msg_offset: u64,
