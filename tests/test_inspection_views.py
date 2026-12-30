@@ -54,6 +54,16 @@ def test_grib_index_repr_and_html_and_truncation(tmp_path: Path) -> None:
     assert "gribx.GribIndex" in html_out
     assert "15 messages" in html_out
     assert "... (3 more)" in html_out
+    assert "color-scheme:light dark" in html_out
+    assert "rgba(128,128,128,0.9)" not in html_out
+    assert "rgba(128,128,128,0.85)" not in html_out
+    assert "light-dark(#525252,#b8b8b8)" in html_out
+    assert "light-dark(#fde8e8,#5c1212)" in html_out
+    assert "light-dark(#9b1c1c,#fecaca)" in html_out
+    assert (
+        "<div class='gx-table-wrap' tabindex='0' role='region' aria-label='Messages (showing 12 of 15)'>"
+    ) in html_out
+    assert "<th scope='col'>shortName</th>" in html_out
 
     empty_idx = GribIndex.from_bytes(b"")
     assert "0 messages" in repr(empty_idx)
@@ -128,3 +138,26 @@ def test_repr_html_helper_escapes_all_fields() -> None:
     assert "<img src=x" not in html_out
     assert "<b>1</b>" not in html_out
     assert "&lt;img src=x onerror=&quot;alert(&#x27;x&#x27;)&quot;&gt;" in html_out
+
+
+def test_repr_html_contrast_tokens_and_scroll_wrapper() -> None:
+    html_out = render_html_card(
+        "gribx.GribCatalog",
+        badges=[("CLOSED", True)],
+        fields=[("path", "sample.sqlite")],
+        table=("Messages (2)", ("shortName", "level"), [["t", 500]], 1),
+    )
+    assert "color-scheme: light dark;" in html_out
+    assert "rgba(128, 128, 128, 0.9)" not in html_out
+    assert "rgba(128, 128, 128, 0.85)" not in html_out
+    assert "--jp-error-color1" not in html_out
+    assert "rgba(200, 60, 60, 0.18)" not in html_out
+    assert "light-dark(#525252, #b8b8b8)" in html_out
+    assert "light-dark(#fde8e8, #5c1212)" in html_out
+    assert "light-dark(#9b1c1c, #fecaca)" in html_out
+    assert "@media (prefers-color-scheme: dark)" in html_out
+    assert ".gx-table-wrap:focus-visible" in html_out
+    assert (
+        "<div class='gx-table-wrap' tabindex='0' role='region' aria-label='Messages (2)'>"
+        "<table class='gx-table'><thead><tr><th scope='col'>shortName</th><th scope='col'>level</th></tr></thead>"
+    ) in html_out
