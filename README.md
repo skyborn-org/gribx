@@ -35,6 +35,7 @@
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#supported-formats">Supported Formats</a> ·
+  <a href="#skyborn-ecosystem">Ecosystem</a> ·
   <a href="#license">License</a>
 </p>
 
@@ -296,6 +297,21 @@ For full API reference, low-level batch decoding, and custom table overlays, see
 | **Projections** | `regular_ll`/`reduced_ll`, `regular_gg`/`reduced_gg`, `rotated_*`/`stretched_*` (`3.1`–`3.5`, `3.41`–`3.43`), `lambert` (`3.30`/`3.33`), `laea` (`3.140` + resolution flags), `albers` (`3.31`), `mercator` (`3.10`/`3.13`), `transverse_mercator` (`3.12`), `polar_stereographic` (`3.20`/`3.23`), `space_view` (`3.90`), `icosahedral` (`3.100`), `unstructured_grid` (`3.101`), `equatorial_azimuthal` (`3.110`), `radar` (`3.120`), `irregular_latlon` (`3.130`), `healpix` (`3.150`), `bi_fourier` LAM (`3.61`–`3.63`), `cross_section`/`hovmoller`/`time_section` (`3.1000`–`3.1200` read & write), `sh` (`3.50`/`3.53`), GRIB1 `13`/`80`/`192`/`193` |
 | **PDTs & MARS** | Embedded `ecCodes 2.51.0` (`MT 37/38`), Section 4 PDTs `4.0`–`4.91`, ocean wave spectra `4.99`–`4.104` (read & write), and `4.208`–`4.212` (ensemble re-forecast & chemical post-processed), GRIB1/GRIB2 MARS Section 2 local-use metadata & custom `definitions_path` overlay |
 | **Containers, Catalog & Lakehouse** | Symmetric `.grib.gz`/`.grib.zst` read & write (plus `.zip`, `.tar`, `.tar.gz`/`.tar.zst` read); SQLite `GribCatalog` + STAC v1.0 (`to_stac_item`/`items`/`collection`) + zero-I/O `to_zarr_manifest_store`; Zarr v3 `Grib1Codec`/`Grib2Codec`, `GribManifestStore` & Icechunk (`commit_to_icechunk`); cloud `ByteRangeSource` (`HttpRangeSource`/`ObstoreRangeSource`/`FsspecRangeSource`, `sign_aws_sigv4`, `probe_remote_zip`); zero-copy DLPack v1.0 (`f32`/`f64`/`f16`/`bf16`) & Arrow C Data/Stream; opt-in CF-1.8 `cf_grid_mapping` / WKT2 CRS |
+
+---
+
+<a id="skyborn-ecosystem"></a>
+## Skyborn Ecosystem
+
+`gribx` is part of the [Skyborn (`skyborn-org`)](https://github.com/skyborn-org) scientific Python ecosystem. Each package is independently installable without requiring the umbrella `skyborn` package.
+
+| Package / Repo | PyPI (`pip install`) | Python Import | Core Role | Links |
+| :--- | :--- | :--- | :--- | :--- |
+| **`gribx`** | `gribx` | `import gribx` | Pure-Rust GRIB1/GRIB2 reader, writer &amp; `xarray` backend | [GitHub](https://github.com/skyborn-org/gribx) · [Docs](https://gribx.readthedocs.io/en/latest/) |
+| **`netcdf-rust`** | `netcdf-rust` | `import netcdfrust` | Pure-Rust NetCDF-3/4 (HDF5) reader, writer &amp; `xarray` backend | [GitHub](https://github.com/skyborn-org/netcdf-rust) · [Docs](https://netcdf-rust.readthedocs.io/en/latest/) |
+| **`regionmaskx`** | `regionmaskx` | `import regionmaskx` | Pure-Rust spatial masking, fractional overlap &amp; zonal reductions | [GitHub](https://github.com/skyborn-org/regionmaskx) · [Docs](https://regionmaskx.readthedocs.io/en/latest/) |
+| **`skyborn-plot`** | `skyborn-plot` | `import skybornplot` | Pure-Rust NCL-style vector, streamline, LIC, raster &amp; contour plotting | [GitHub](https://github.com/skyborn-org/skyborn-plot) · [Docs](https://skyborn-plot.readthedocs.io/en/latest/) |
+| **`skyborn-tutorials`** | — *(tutorials)* | `skyborn_tutorials` | Executed end-to-end notebooks &amp; offline synthetic scientific workflows | [GitHub](https://github.com/skyborn-org/skyborn-tutorials) |
 
 ---
 
