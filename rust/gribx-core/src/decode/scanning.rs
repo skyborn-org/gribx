@@ -813,62 +813,6 @@ pub fn apply_scaled_i128_with_bitmap(
     Ok(())
 }
 
-/// Scatter `coded` values into `out[..n_points]` according to `bitmap` (setting `missing_value` where bit is 0).
-pub fn apply_coded_with_bitmap(
-    coded: &[f64],
-    bitmap: Option<BitmapRef<'_>>,
-    n_points: usize,
-    missing_value: f64,
-    out: &mut OutputSlice<'_>,
-) -> Result<(), DecodeError> {
-    if out.len() < n_points {
-        return Err(DecodeError::BufferTooSmall {
-            expected: n_points,
-            actual: out.len(),
-        });
-    }
-    match bitmap {
-        None => {
-            if coded.len() < n_points {
-                return Err(DecodeError::InvalidData {
-                    msg: format!(
-                        "coded value count {} smaller than numberOfPoints {}",
-                        coded.len(),
-                        n_points
-                    ),
-                });
-            }
-            for (i, &v) in coded[..n_points].iter().enumerate() {
-                out.set(i, v);
-            }
-        }
-        Some(bmp) => {
-            let need_bytes = n_points.div_ceil(8);
-            if bmp.bytes.len() < need_bytes {
-                return Err(DecodeError::Truncated {
-                    offset: bmp.bytes.len(),
-                    msg: "bitmap shorter than numberOfPoints",
-                });
-            }
-            let mut ci = 0usize;
-            for i in 0..n_points {
-                if bmp.is_valid(i) {
-                    if ci >= coded.len() {
-                        return Err(DecodeError::InvalidData {
-                            msg: "coded values exhausted before bitmap finished".to_string(),
-                        });
-                    }
-                    out.set(i, coded[ci]);
-                    ci += 1;
-                } else {
-                    out.set(i, missing_value);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Reverse odd-indexed rows (`1, 3, 5, ...`) in-place (`DataApplyBoustrophedonic.cc:100-128`).
 pub fn apply_boustrophedonic_in_place(out: &mut OutputSlice<'_>, grid: &GridInfo) {
     let n_points = grid.number_of_points;

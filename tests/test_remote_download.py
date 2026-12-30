@@ -109,7 +109,7 @@ def _start_mock_server(
     force_200 = set(force_200_paths or set())
 
     class _Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
         def do_HEAD(self) -> None:
@@ -1234,7 +1234,7 @@ def test_sync_remote_bounded_concurrency_speedup_and_inline_bypass(tmp_path: Pat
     state = {"in_flight": 0, "max_in_flight": 0}
 
     class _DelayedRangeHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
         def do_GET(self) -> None:
@@ -2010,7 +2010,7 @@ def test_remote_window_planner_short_circuit_and_budget_aware_cache(
     inflight = {"cur": 0, "max": 0}
 
     class _TrackedDelayHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
         def do_GET(self) -> None:
@@ -2222,7 +2222,7 @@ def test_single_message_sliced_pull_concurrency_and_single_range_bounds() -> Non
     mode = {"kind": "short"}
 
     class _EdgeRangeHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
         def do_GET(self) -> None:

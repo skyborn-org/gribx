@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Hashable, Iterator, Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from contextlib import AbstractContextManager, ContextDecorator
 import contextvars
 import math
@@ -1069,10 +1069,6 @@ def plan_dataset_chunks(
     for i, (dim, size) in enumerate(zip(dims, shape)):
         chunks[dim] = lead_chunks[i] if i < n_lead else int(size)
     return chunks
-
-
-def _iter_active_budget_check() -> Iterator[dict[str, Any] | None]:
-    yield current_resource_budget()
 
 
 __all__ = [

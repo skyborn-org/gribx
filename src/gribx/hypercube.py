@@ -41,7 +41,6 @@ from ._source import (
 from .filter import _MARS_DATE_KEYS, _MARS_NUMERIC_KEYS, _compile_mars_matcher
 
 LOG = logging.getLogger(__name__)
-_MARKER = object()
 
 DEFAULT_EPOCH = datetime.datetime(1970, 1, 1)
 DEFAULT_VALUES_DTYPE = np.dtype("float32")

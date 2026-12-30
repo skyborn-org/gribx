@@ -117,7 +117,7 @@ def _serve_range_blobs(blobs: dict[str, bytes]):
     log: list[dict[str, Any]] = []
 
     class _Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
         def do_HEAD(self) -> None:

@@ -443,29 +443,6 @@ fn precinct_subband_cb_rect(
     (cbx0, cby0, cbx1 - cbx0, cby1 - cby0)
 }
 
-/// Encode a single-layer LRCP packet stream for one tile-component (with default `PPx=15, PPy=15` precincts).
-pub fn encode_single_layer_lrcp_packets(
-    tile: Rect,
-    nl: u8,
-    xcb: u8,
-    ycb: u8,
-    subbands: &[SubbandGeom],
-    cb_grid_dims: &[(usize, usize)],
-    codeblocks: &[Vec<EncPacketCodeblock<'_>>],
-) -> Result<Vec<u8>, EncodeError> {
-    let prec_sizes = vec![(15u8, 15u8); nl as usize + 1];
-    encode_single_layer_lrcp_packets_with_precincts(
-        tile,
-        nl,
-        xcb,
-        ycb,
-        &prec_sizes,
-        subbands,
-        cb_grid_dims,
-        codeblocks,
-    )
-}
-
 /// Encode a single-layer LRCP packet stream for one tile-component with explicit per-resolution precinct exponents.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_single_layer_lrcp_packets_with_precincts(

@@ -1020,7 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
             repo_name = repos_cfg[idx]["repo"]
             try:
                 results_by_idx[idx] = fut.result()
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 errors.append(f"{repo_name}: {exc}")
 
     if errors:
