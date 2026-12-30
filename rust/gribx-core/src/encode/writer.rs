@@ -432,8 +432,6 @@ pub struct GribStreamWriter {
     temp_path: Option<PathBuf>,
     writer: Option<CompressedWriter>,
     compression: OutputCompression,
-    append: bool,
-    atomic: bool,
     bytes_written: u64,
     compressed_bytes_written: u64,
     current_offset: u64,
@@ -571,8 +569,6 @@ impl GribStreamWriter {
             temp_path,
             writer: Some(writer),
             compression,
-            append,
-            atomic,
             bytes_written: 0,
             compressed_bytes_written: 0,
             current_offset,
@@ -597,16 +593,6 @@ impl GribStreamWriter {
     #[inline]
     pub fn is_closed(&self) -> bool {
         self.closed
-    }
-
-    #[inline]
-    pub fn is_append(&self) -> bool {
-        self.append
-    }
-
-    #[inline]
-    pub fn is_atomic(&self) -> bool {
-        self.atomic && !self.append
     }
 
     #[inline]

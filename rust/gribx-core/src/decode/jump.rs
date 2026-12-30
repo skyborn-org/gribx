@@ -160,17 +160,6 @@ impl BitmapJumpIndex {
         let mask = !0u64 << (64 - rem);
         base + (word & mask).count_ones() as usize
     }
-
-    /// Number of valid points in `[start .. start + len)` in O(1) time.
-    #[inline]
-    pub fn count_range(&self, bmp: &BitmapRef<'_>, start: usize, len: usize) -> usize {
-        if len == 0 {
-            return 0;
-        }
-        let r0 = self.rank(bmp, start);
-        let r1 = self.rank(bmp, start.saturating_add(len));
-        r1.saturating_sub(r0)
-    }
 }
 
 #[inline]

@@ -50,23 +50,6 @@ impl ConceptKind {
             _ => Err(FormatError::InvalidTag("ConceptKind", v)),
         }
     }
-
-    pub fn filename_stem(self) -> &'static str {
-        match self {
-            Self::ParamId => "paramId",
-            Self::ShortName => "shortName",
-            Self::Name => "name",
-            Self::Units => "units",
-            Self::CfName => "cfName",
-            Self::CfVarName => "cfVarName",
-            Self::TypeOfLevel => "typeOfLevel",
-            Self::StepType => "stepType",
-            Self::Mtg2Switch => "MTG2SwitchConcept",
-            Self::Mtg2SwitchViaTv => "MTG2SwitchViaTablesVersionConcept",
-            Self::UnstructuredGridType => "unstructuredGridType",
-            Self::UnstructuredGridSubtype => "unstructuredGridSubtype",
-        }
-    }
 }
 
 #[repr(u8)]

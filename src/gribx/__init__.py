@@ -131,7 +131,7 @@ except ImportError:  # pragma: no cover
     validate_grib_bytes = _not_built
 
 
-from .filter import (  # noqa: E402
+from .filter import (
     check_grib,
     compare_grib,
     filter_grib,
