@@ -82,10 +82,11 @@ pub use grid::{
     vertical_coordinate_system_and_units, GenVertHeightCoords, GridCoordinates, GridInfo,
 };
 pub use header::{
-    extract_submessage_grid, extract_submessage_meta, grib2_type_of_processed_data_abbrev,
-    open_and_resolve_files_parallel, probe_bytes, probe_file, scan_bytes, scan_bytes_with_mode,
-    FilterClause, FilterKeyCast, FilterPredicate, FilterScalarValue, FilteredSubmessageMeta,
-    GribFile, SectionSpan, SharedBytes, SubmessageMeta, SubmessageRef,
+    compute_grid_section_md5, extract_submessage_grid, extract_submessage_meta,
+    grib2_type_of_processed_data_abbrev, is_usable_grid_md5_str, open_and_resolve_files_parallel,
+    probe_bytes, probe_file, scan_bytes, scan_bytes_with_mode, FilterClause, FilterKeyCast,
+    FilterPredicate, FilterScalarValue, FilteredSubmessageMeta, GribFile, SectionSpan, SharedBytes,
+    SubmessageMeta, SubmessageRef,
 };
 pub use healpix::{
     build_grib2_healpix_section3, healpix_latlons, parse_grib2_healpix_section3, HealpixParams,

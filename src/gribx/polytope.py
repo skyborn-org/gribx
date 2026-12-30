@@ -16,6 +16,7 @@ import numpy as np
 
 from . import GribIndex, _open_lightweight_grib_index
 from ._defs import defs_list_or_none
+from ._source import normalize_usable_grid_md5
 from .filter import _compile_mars_matcher
 from .nearest import _resolve_unstructured_coords
 from .hypercube import (
@@ -923,11 +924,12 @@ def extract_trajectory(
     def _plan_for_wp(
         gidx: GribIndex, msg_idx: int, w: int
     ) -> tuple[list[tuple[int, int]], np.ndarray, np.ndarray]:
-        ghash = gidx.grid_hash(msg_idx)
-        ck = (ghash, w)
-        cached = spatial_cache.get(ck)
-        if cached is not None:
-            return cached
+        usable_hash = normalize_usable_grid_md5(gidx.grid_hash(msg_idx))
+        ck = (usable_hash, w) if usable_hash is not None else None
+        if ck is not None:
+            cached = spatial_cache.get(ck)
+            if cached is not None:
+                return cached
         if mode == "point":
             assert q_lats is not None and q_lons is not None
             p_idx, p_lat, p_lon = gidx.nearest_point(msg_idx, q_lats[w], q_lons[w])
@@ -972,7 +974,8 @@ def extract_trajectory(
                 np.asarray(plan["latitudes"], dtype=np.float64),
                 np.asarray(plan["longitudes"], dtype=np.float64),
             )
-        spatial_cache[ck] = res
+        if ck is not None:
+            spatial_cache[ck] = res
         return res
 
     # Group requests per file_idx -> msg_idx so each message is decoded AT MOST ONCE in one Rust pass!

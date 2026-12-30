@@ -57,7 +57,8 @@ use gribx_core::grids_ext::{
     VarResLatLonGrid,
 };
 use gribx_core::header::{
-    exact_number_of_missing, format_step_range, grib2_type_of_processed_data_abbrev,
+    compute_grid_section_md5, exact_number_of_missing, format_step_range,
+    grib2_type_of_processed_data_abbrev, is_usable_grid_md5_str,
 };
 use gribx_core::pdt_ext::SpecializedPdtInfo;
 use gribx_core::progress::{ProgressMode, ProgressReporter, WriteProgress};
@@ -499,6 +500,9 @@ impl<'a, 'py> PyMetaCache<'a, 'py> {
         md5_key: &'a str,
         pl: &[u32],
     ) -> PyResult<Bound<'py, PyList>> {
+        if !is_usable_grid_md5_str(md5_key) {
+            return PyList::new(py, pl.iter().copied());
+        }
         if let Some(existing) = self.pl_cache.get(md5_key) {
             return Ok(existing.clone());
         }
@@ -5529,12 +5533,18 @@ fn insert_unstructured_pair(
             for m in metas {
                 if m.grid.number_of_points == pair_len && unstructured_ref_opt(&m.grid) == Some(rk)
                 {
-                    guard.by_hash.insert(
-                        m.md5_grid_section.clone(),
-                        (Arc::clone(&pair.0), Arc::clone(&pair.1)),
-                    );
-                    if let Some(u) = unstructured_uuid_opt(&m.grid) {
-                        guard.by_uuid.remove(&(u, Some(rk)));
+                    if is_usable_grid_md5_str(&m.md5_grid_section) {
+                        guard.by_hash.insert(
+                            m.md5_grid_section.clone(),
+                            (Arc::clone(&pair.0), Arc::clone(&pair.1)),
+                        );
+                        if let Some(u) = unstructured_uuid_opt(&m.grid) {
+                            guard.by_uuid.remove(&(u, Some(rk)));
+                        }
+                    } else if let Some(u) = unstructured_uuid_opt(&m.grid) {
+                        guard
+                            .by_uuid
+                            .insert((u, Some(rk)), (Arc::clone(&pair.0), Arc::clone(&pair.1)));
                     }
                 }
             }
@@ -5547,7 +5557,7 @@ fn insert_unstructured_pair(
     }
     if let Some(gh) = grid_hash {
         let gh_norm = gh.trim().to_ascii_lowercase();
-        if !gh_norm.is_empty() {
+        if is_usable_grid_md5_str(&gh_norm) {
             guard
                 .by_hash
                 .insert(gh_norm, (Arc::clone(&pair.0), Arc::clone(&pair.1)));
@@ -5556,10 +5566,11 @@ fn insert_unstructured_pair(
     if let Some(u) = uuid {
         let norm = normalize_uuid_hex(u);
         if !norm.is_empty() && norm.bytes().any(|b| b != b'0') {
-            if grid_hash.is_none() {
+            if grid_hash.is_none_or(|gh| !is_usable_grid_md5_str(gh)) {
                 for m in metas {
                     if unstructured_uuid_opt(&m.grid).as_deref() == Some(norm.as_str())
                         && (ref_key.is_none() || unstructured_ref_opt(&m.grid) == ref_key)
+                        && is_usable_grid_md5_str(&m.md5_grid_section)
                     {
                         guard.by_hash.remove(&m.md5_grid_section);
                     }
@@ -5769,10 +5780,11 @@ impl GribIndex {
 
         let uuid_opt = unstructured_uuid_opt(base_grid);
         let ref_opt = unstructured_ref_opt(base_grid);
+        let usable_md5 = is_usable_grid_md5_str(&meta.md5_grid_section);
         if let Ok(guard) = self.unstructured_coords.read() {
-            let hit = guard
-                .by_hash
-                .get(&meta.md5_grid_section)
+            let hit = usable_md5
+                .then(|| guard.by_hash.get(&meta.md5_grid_section))
+                .flatten()
                 .or_else(|| {
                     uuid_opt.as_deref().and_then(|u| {
                         ref_opt
@@ -5789,11 +5801,13 @@ impl GribIndex {
         }
 
         if let Some((lats, lons)) = self.find_paired_unstructured_coords(py, meta)? {
-            if let Ok(mut guard) = self.unstructured_coords.write() {
-                guard.by_hash.insert(
-                    meta.md5_grid_section.clone(),
-                    (Arc::clone(&lats), Arc::clone(&lons)),
-                );
+            if usable_md5 {
+                if let Ok(mut guard) = self.unstructured_coords.write() {
+                    guard.by_hash.insert(
+                        meta.md5_grid_section.clone(),
+                        (Arc::clone(&lats), Arc::clone(&lons)),
+                    );
+                }
             }
             return base_grid
                 .with_injected_latlons(lats, lons)
@@ -6406,12 +6420,14 @@ impl GribIndex {
                     .unstructured_coords
                     .write()
                     .map_err(|_| PyValueError::new_err("unstructured_coords lock poisoned"))?;
+                let usable_hash = is_usable_grid_md5_str(&m.md5_grid_section)
+                    .then_some(m.md5_grid_section.as_str());
                 insert_unstructured_pair(
                     &mut guard,
                     &self.metas,
                     pair,
                     target_uuid.as_deref(),
-                    Some(m.md5_grid_section.as_str()),
+                    usable_hash,
                     target_ref,
                 );
                 injected_any = true;
@@ -13318,6 +13334,8 @@ fn scan_prefix_submessage(
                 offset: cursor,
                 len: (prefix.len() - cursor).min(coded_sec4_len.max(14)),
             };
+            let md5_grid_section =
+                sec2_span.map_or([0u8; 16], |s| compute_grid_section_md5(s.slice(prefix)));
             let sub = SubmessageRef {
                 msg_offset: 0,
                 msg_len: actual_total,
@@ -13334,7 +13352,7 @@ fn scan_prefix_submessage(
                     None,
                     None,
                 ],
-                md5_grid_section: [0u8; 16],
+                md5_grid_section,
             };
             Ok((sub, cursor, actual_total))
         }
@@ -13345,13 +13363,13 @@ fn scan_prefix_submessage(
             let total_len = be_u64(&prefix[8..16]);
             let discipline = prefix[6];
             let mut cursor = 16usize;
-            let mut sec1 = None;
-            let mut sec2 = None;
-            let mut sec3 = None;
-            let mut sec4 = None;
-            let mut sec5 = None;
-            let mut sec6 = None;
-            let mut prev_sec6 = None;
+            let mut sec1: Option<SectionSpan> = None;
+            let mut sec2: Option<SectionSpan> = None;
+            let mut sec3: Option<SectionSpan> = None;
+            let mut sec4: Option<SectionSpan> = None;
+            let mut sec5: Option<SectionSpan> = None;
+            let mut sec6: Option<SectionSpan> = None;
+            let mut prev_sec6: Option<SectionSpan> = None;
             let mut current_sub_index = 0usize;
 
             while cursor + 5 <= prefix.len() {
@@ -13372,6 +13390,8 @@ fn scan_prefix_submessage(
                             offset: cursor,
                             len: avail,
                         });
+                        let md5_grid_section =
+                            sec3.map_or([0u8; 16], |s| compute_grid_section_md5(s.slice(prefix)));
                         let sub = SubmessageRef {
                             msg_offset: 0,
                             msg_len: total_len,
@@ -13379,7 +13399,7 @@ fn scan_prefix_submessage(
                             edition: 2,
                             discipline,
                             sections: [None, sec1, sec2, sec3, sec4, sec5, sec6, sec7],
-                            md5_grid_section: [0u8; 16],
+                            md5_grid_section,
                         };
                         return Ok((sub, cursor, total_len));
                     }
@@ -13413,6 +13433,7 @@ fn scan_prefix_submessage(
                     }
                     2 => {
                         sec2 = Some(span);
+                        sec3 = None;
                         sec4 = None;
                         sec5 = None;
                         sec6 = None;

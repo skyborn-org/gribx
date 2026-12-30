@@ -21,7 +21,6 @@ use gribx_registry::{
     compute_g2_surface_level, resolve_grib1, resolve_grib2, Grib1Fields, Grib2Fields, Registry,
     StepValue,
 };
-use md5::{Digest, Md5};
 use rayon::prelude::*;
 use thiserror::Error;
 
@@ -763,7 +762,7 @@ fn scan_one_grib1_seek(
             cursor + 3,
             &mut scratch[s2_off + 3..s2_off + sec2_len],
         )?;
-        md5_gds = md5_16(&scratch[s2_off..s2_off + sec2_len]);
+        md5_gds = crate::header::compute_grid_section_md5(&scratch[s2_off..s2_off + sec2_len]);
         sec2_span = Some(SectionSpan {
             offset: s2_off,
             len: sec2_len,
@@ -955,7 +954,8 @@ fn scan_one_grib2_seek(
                     }
                     3 => {
                         sec3_opt = Some(span);
-                        md5_gds = md5_16(&scratch[off..off + sec_len]);
+                        md5_gds =
+                            crate::header::compute_grid_section_md5(&scratch[off..off + sec_len]);
                         sec4_opt = None;
                         sec5_opt = None;
                     }
@@ -1269,13 +1269,6 @@ fn build_filter_keys(
         step_str: step_str_id,
         md5_grid_section: md5_bytes,
     }
-}
-
-#[inline]
-fn md5_16(slice: &[u8]) -> [u8; 16] {
-    let mut hasher = Md5::new();
-    hasher.update(slice);
-    hasher.finalize().into()
 }
 
 // ---------------------------------------------------------------------------

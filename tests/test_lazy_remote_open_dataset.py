@@ -821,3 +821,382 @@ def test_remote_bundled_multi_submessage_grib2_header_probe(
     finally:
         server.shutdown()
         server.server_close()
+
+
+class _MemoryRangeSource:
+    """In-memory ByteRangeSource for deterministic remote header-probe tests."""
+
+    def __init__(self, data: bytes, url: str = "memory://grid.grib2") -> None:
+        self._data = data
+        self.url = url
+
+    def total_len(self) -> int:
+        return len(self._data)
+
+    def read_range(self, offset: int, length: int) -> bytes:
+        return self._data[offset : offset + length]
+
+    def read_ranges(self, ranges: list[tuple[int, int]]) -> list[bytes]:
+        return [self.read_range(off, ln) for off, ln in ranges]
+
+    def close(self) -> None:
+        pass
+
+
+def _make_domain_grid_message(
+    *,
+    edition: int,
+    lat0: float,
+    lon0: float,
+    short_name: str = "t",
+    base_val: float = 280.0,
+    step: int = 0,
+    ni: int = 8,
+    nj: int = 8,
+) -> bytes:
+    vals = np.full((nj, ni), base_val, dtype=np.float64)
+    meta = {
+        "shortName": short_name,
+        "typeOfLevel": "isobaricInhPa",
+        "level": 500,
+        "gridType": "regular_ll",
+        "Ni": ni,
+        "Nj": nj,
+        "latitudeOfFirstGridPointInDegrees": lat0,
+        "latitudeOfLastGridPointInDegrees": lat0 - (nj - 1),
+        "longitudeOfFirstGridPointInDegrees": lon0,
+        "longitudeOfLastGridPointInDegrees": lon0 + (ni - 1),
+        "iDirectionIncrementInDegrees": 1.0,
+        "jDirectionIncrementInDegrees": 1.0,
+        "dataDate": 20240601,
+        "dataTime": 0,
+        "forecastTime": step,
+        "stepRange": str(step),
+    }
+    if edition == 1:
+        return gribx.encode_grib1_message(vals, meta, bits_per_value=16)
+    return gribx.encode_grib2_message(vals, meta, packing="simple", bits_per_value=16)
+
+
+def _strip_grib1_sec2_bytes(raw: bytes) -> bytes:
+    sec1_len = int.from_bytes(raw[8:11], "big")
+    sec2_off = 8 + sec1_len
+    sec2_len = int.from_bytes(raw[sec2_off : sec2_off + 3], "big")
+    out = bytearray(raw[:sec2_off] + raw[sec2_off + sec2_len :])
+    out[8 + 7] &= ~0x80
+    out[4:7] = len(out).to_bytes(3, "big")
+    return bytes(out)
+
+
+def _grib2_sections_from(msg: bytes, start_sec_num: int) -> bytes:
+    body_end = len(msg) - 4
+    cursor = 16
+    while cursor + 5 <= body_end:
+        sec_len = int.from_bytes(msg[cursor : cursor + 4], "big")
+        sec_num = msg[cursor + 4]
+        if sec_num == start_sec_num:
+            return msg[cursor:body_end]
+        cursor += sec_len
+    raise AssertionError(f"section {start_sec_num} not found in GRIB2 message")
+
+
+def _build_multi_grid_grib2_envelope(raw_a1: bytes, raw_a2: bytes, raw_b: bytes) -> bytes:
+    """Build one GRIB2 message containing sub 0 (Grid A), sub 1 (shared Grid A), and sub 2 (Grid B)."""
+    out = bytearray()
+    out.extend(raw_a1[:-4])
+    out.extend(_grib2_sections_from(raw_a2, 4))
+    out.extend(_grib2_sections_from(raw_b, 3))
+    out.extend(b"7777")
+    out[8:16] = len(out).to_bytes(8, "big")
+    return bytes(out)
+
+
+def test_prefix_grid_section_md5_matches_local_index_grib1_and_grib2() -> None:
+    zero_md5 = "0" * 32
+    for edition in (1, 2):
+        raw_a = _make_domain_grid_message(edition=edition, lat0=50.0, lon0=0.0, short_name="t")
+        raw_b = _make_domain_grid_message(edition=edition, lat0=-10.0, lon0=110.0, short_name="t")
+
+        local_a = gribx.GribIndex.from_bytes(raw_a).meta_one(0)["md5GridSection"]
+        local_b = gribx.GribIndex.from_bytes(raw_b).meta_one(0)["md5GridSection"]
+        pref_a = gribx._gribx_rs.inspect_grib_prefix(raw_a)["meta"]["md5GridSection"]
+        pref_b = gribx._gribx_rs.inspect_grib_prefix(raw_b)["meta"]["md5GridSection"]
+
+        assert local_a != zero_md5
+        assert local_b != zero_md5
+        assert local_a != local_b
+        assert pref_a == local_a
+        assert pref_b == local_b
+
+    # Multi-submessage GRIB2 with shared Section 3 (sub 0 & 1) and switched Section 3 (sub 2).
+    g2_a1 = _make_domain_grid_message(edition=2, lat0=50.0, lon0=0.0, short_name="t")
+    g2_a2 = _make_domain_grid_message(edition=2, lat0=50.0, lon0=0.0, short_name="u")
+    g2_b = _make_domain_grid_message(edition=2, lat0=-10.0, lon0=110.0, short_name="v")
+    multi_env = _build_multi_grid_grib2_envelope(g2_a1, g2_a2, g2_b)
+    local_multi = gribx.GribIndex.from_bytes(multi_env)
+    assert len(local_multi) == 3
+
+    md5s = [
+        gribx._gribx_rs.inspect_grib_prefix(multi_env, sub_index=i)["meta"]["md5GridSection"]
+        for i in range(3)
+    ]
+    for i in range(3):
+        assert md5s[i] == local_multi.meta_one(i)["md5GridSection"]
+        assert md5s[i] != zero_md5
+    assert md5s[0] == md5s[1]
+    assert md5s[1] != md5s[2]
+
+    # GRIB1 without Section 2 has all-zero placeholder md5GridSection in both scanners.
+    g1_no_gds = _strip_grib1_sec2_bytes(
+        _make_domain_grid_message(edition=1, lat0=50.0, lon0=0.0, short_name="t")
+    )
+    assert gribx.GribIndex.from_bytes(g1_no_gds).meta_one(0)["md5GridSection"] == zero_md5
+    assert gribx._gribx_rs.inspect_grib_prefix(g1_no_gds)["meta"]["md5GridSection"] == zero_md5
+
+
+@pytest.mark.parametrize("edition", [1, 2])
+def test_sequential_distinct_remote_grids_geocache_parity(edition: int) -> None:
+    raw_a = _make_domain_grid_message(edition=edition, lat0=50.0, lon0=0.0, base_val=280.0)
+    raw_b = _make_domain_grid_message(edition=edition, lat0=-10.0, lon0=110.0, base_val=295.0)
+    expected_a = gribx.GribIndex.from_bytes(raw_a).grid_coordinates(0)
+    expected_b = gribx.GribIndex.from_bytes(raw_b).grid_coordinates(0)
+
+    hypercube.GEOCACHE.clear()
+    try:
+        with xr.open_dataset(
+            _MemoryRangeSource(raw_a, f"memory://grid_a_e{edition}.grib"),
+            engine="gribx",
+            header_probe=True,
+            cache_geo_coords=True,
+        ) as dsa:
+            lat_a = dsa["latitude"].to_numpy().copy()
+            lon_a = dsa["longitude"].to_numpy().copy()
+
+        with xr.open_dataset(
+            _MemoryRangeSource(raw_b, f"memory://grid_b_e{edition}.grib"),
+            engine="gribx",
+            header_probe=True,
+            cache_geo_coords=True,
+        ) as dsb:
+            lat_b = dsb["latitude"].to_numpy().copy()
+            lon_b = dsb["longitude"].to_numpy().copy()
+
+        np.testing.assert_allclose(lat_a, expected_a["latitudes"], rtol=0, atol=0)
+        np.testing.assert_allclose(lon_a, expected_a["longitudes"], rtol=0, atol=0)
+        np.testing.assert_allclose(lat_b, expected_b["latitudes"], rtol=0, atol=0)
+        np.testing.assert_allclose(lon_b, expected_b["longitudes"], rtol=0, atol=0)
+
+        cached_hashes = {k[0] for k in hypercube.GEOCACHE}
+        assert "0" * 32 not in cached_hashes
+        assert len(cached_hashes) == 2
+    finally:
+        hypercube.GEOCACHE.clear()
+
+
+@pytest.mark.parametrize("edition", [1, 2])
+def test_single_file_multi_grid_remote_index_coordinates(edition: int) -> None:
+    raw_a = _make_domain_grid_message(edition=edition, lat0=50.0, lon0=0.0, short_name="t")
+    raw_b = _make_domain_grid_message(edition=edition, lat0=-10.0, lon0=110.0, short_name="u")
+    expected_a = gribx.GribIndex.from_bytes(raw_a).grid_coordinates(0)
+    expected_b = gribx.GribIndex.from_bytes(raw_b).grid_coordinates(0)
+
+    ridx = gribx_remote.open_remote_grib_index(
+        _MemoryRangeSource(raw_a + raw_b, f"memory://multi_e{edition}.grib"),
+        header_probe=True,
+    )
+    try:
+        assert len(ridx) == 2
+        assert ridx.meta_one(0)["md5GridSection"] != ridx.meta_one(1)["md5GridSection"]
+        c0 = ridx.grid_coordinates(0)
+        c1 = ridx.grid_coordinates(1)
+        np.testing.assert_allclose(c0["latitudes"], expected_a["latitudes"], rtol=0, atol=0)
+        np.testing.assert_allclose(c0["longitudes"], expected_a["longitudes"], rtol=0, atol=0)
+        np.testing.assert_allclose(c1["latitudes"], expected_b["latitudes"], rtol=0, atol=0)
+        np.testing.assert_allclose(c1["longitudes"], expected_b["longitudes"], rtol=0, atol=0)
+    finally:
+        ridx.close()
+
+
+def test_remote_mixed_grid_hypercube_split_and_virtual_manifest_guard() -> None:
+    raw_a = _make_domain_grid_message(edition=2, lat0=50.0, lon0=0.0, short_name="t", base_val=280.0)
+    raw_b = _make_domain_grid_message(edition=2, lat0=-10.0, lon0=110.0, short_name="u", base_val=12.0)
+    expected_a = gribx.GribIndex.from_bytes(raw_a).grid_coordinates(0)
+    expected_b = gribx.GribIndex.from_bytes(raw_b).grid_coordinates(0)
+
+    hypercube.GEOCACHE.clear()
+    datasets = gribx.open_datasets(
+        _MemoryRangeSource(raw_a + raw_b, "memory://mixed_split.grib2"),
+        header_probe=True,
+    )
+    try:
+        assert len(datasets) == 2
+        by_var = {next(iter(ds.data_vars)): ds for ds in datasets}
+        assert set(by_var) == {"t", "u"}
+        np.testing.assert_allclose(
+            by_var["t"]["latitude"].to_numpy(), expected_a["latitudes"], rtol=0, atol=0
+        )
+        np.testing.assert_allclose(
+            by_var["t"]["longitude"].to_numpy(), expected_a["longitudes"], rtol=0, atol=0
+        )
+        np.testing.assert_allclose(
+            by_var["u"]["latitude"].to_numpy(), expected_b["latitudes"], rtol=0, atol=0
+        )
+        np.testing.assert_allclose(
+            by_var["u"]["longitude"].to_numpy(), expected_b["longitudes"], rtol=0, atol=0
+        )
+    finally:
+        for ds in datasets:
+            ds.close()
+        hypercube.GEOCACHE.clear()
+
+
+def test_all_zero_grid_md5_defensive_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    from gribx import cf_crs
+    from gribx._source import is_usable_grid_md5, normalize_usable_grid_md5
+
+    zero_md5 = "0" * 32
+    for invalid in (None, "", "   ", "undef", "UNDEF", "unknown", "UNKNOWN", zero_md5, "0000", 123):
+        assert not is_usable_grid_md5(invalid)
+        assert normalize_usable_grid_md5(invalid) is None
+    assert is_usable_grid_md5("0123456789abcdef0123456789abcdef")
+    assert normalize_usable_grid_md5(" 0123456789ABCDEF0123456789ABCDEF ") == (
+        "0123456789abcdef0123456789abcdef"
+    )
+
+    raw_a = _make_domain_grid_message(edition=2, lat0=50.0, lon0=0.0, short_name="t")
+    raw_b = _make_domain_grid_message(edition=2, lat0=-10.0, lon0=110.0, short_name="u")
+    expected_a = gribx.GribIndex.from_bytes(raw_a).grid_coordinates(0)
+    expected_b = gribx.GribIndex.from_bytes(raw_b).grid_coordinates(0)
+    meta_a = dict(gribx.GribIndex.from_bytes(raw_a).meta_one(0), md5GridSection=zero_md5)
+    meta_b = dict(gribx.GribIndex.from_bytes(raw_b).meta_one(0), md5GridSection=zero_md5)
+
+    # 1. RemoteGribIndex does not collide on synthetic all-zero md5GridSection.
+    ridx = gribx_remote.RemoteGribIndex(
+        _MemoryRangeSource(raw_a + raw_b, "memory://synthetic_zero.grib2"),
+        [(0, len(raw_a), 0), (len(raw_a), len(raw_b), 0)],
+        [meta_a, meta_b],
+        grid_prefixes={"msg_0": (raw_a, 0), "msg_1": (raw_b, 0)},
+    )
+    try:
+        np.testing.assert_allclose(
+            ridx.grid_coordinates(0)["latitudes"], expected_a["latitudes"], rtol=0, atol=0
+        )
+        np.testing.assert_allclose(
+            ridx.grid_coordinates(1)["latitudes"], expected_b["latitudes"], rtol=0, atol=0
+        )
+    finally:
+        ridx.close()
+
+    # 2. GEOCACHE ignores synthetic all-zero md5GridSection when building distinct datasets.
+    hypercube.GEOCACHE.clear()
+    try:
+        orig_inspect = gribx._gribx_rs.inspect_grib_prefix
+
+        def _zero_md5_inspect(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            out = orig_inspect(*args, **kwargs)
+            out["meta"]["md5GridSection"] = zero_md5
+            return out
+
+        monkeypatch.setattr(gribx._gribx_rs, "inspect_grib_prefix", _zero_md5_inspect)
+        with xr.open_dataset(
+            _MemoryRangeSource(raw_a, "memory://zero_a.grib2"),
+            engine="gribx",
+            header_probe=True,
+            cache_geo_coords=True,
+        ) as dsa:
+            lat_a = dsa["latitude"].to_numpy().copy()
+        with xr.open_dataset(
+            _MemoryRangeSource(raw_b, "memory://zero_b.grib2"),
+            engine="gribx",
+            header_probe=True,
+            cache_geo_coords=True,
+        ) as dsb:
+            lat_b = dsb["latitude"].to_numpy().copy()
+
+        np.testing.assert_allclose(lat_a, expected_a["latitudes"], rtol=0, atol=0)
+        np.testing.assert_allclose(lat_b, expected_b["latitudes"], rtol=0, atol=0)
+        assert not any(k[0] == zero_md5 for k in hypercube.GEOCACHE)
+    finally:
+        hypercube.GEOCACHE.clear()
+
+    # 3. _prefix_grid_signature and _assemble_manifest_from_records reject distinct 8x8 all-zero grids.
+    assert gribx_remote._prefix_grid_signature(meta_a) != gribx_remote._prefix_grid_signature(meta_b)
+    rec_a = {
+        "file_path": "a.grib2",
+        "file_uri": "memory://a.grib2",
+        "msg_index": 0,
+        "sub_index": 0,
+        "offset": 0,
+        "length": len(raw_a),
+        "meta": meta_a,
+        "grid_spec": gribx.GribIndex.from_bytes(raw_a).grid_spec(0),
+        "grid_coords": expected_a,
+        "jump_info": None,
+    }
+    rec_b = {
+        "file_path": "b.grib2",
+        "file_uri": "memory://b.grib2",
+        "msg_index": 0,
+        "sub_index": 0,
+        "offset": 0,
+        "length": len(raw_b),
+        "meta": meta_b,
+        "grid_spec": gribx.GribIndex.from_bytes(raw_b).grid_spec(0),
+        "grid_coords": expected_b,
+        "jump_info": None,
+    }
+    with pytest.raises(ValueError, match="mixed grid geometries"):
+        gribx_remote._assemble_manifest_from_records(
+            [rec_a, rec_b],
+            dtype="float32",
+            zarr_format=3,
+            duplicate_chunks="error",
+            strict_missing=True,
+            decode_chunks=False,
+            prefer_local=False,
+            definitions_path=None,
+        )
+
+    # Same grid with two steps and synthetic all-zero md5GridSection still assembles cleanly.
+    meta_a_step6 = dict(meta_a, forecastTime=6, step=6, endStep=6, startStep=6, stepRange="6")
+    rec_a_step6 = dict(rec_a, msg_index=1, offset=len(raw_a), meta=meta_a_step6)
+    store = gribx_remote._assemble_manifest_from_records(
+        [rec_a, rec_a_step6],
+        dtype="float32",
+        zarr_format=3,
+        duplicate_chunks="error",
+        strict_missing=True,
+        decode_chunks=False,
+        prefer_local=False,
+        definitions_path=None,
+    )
+    assert store is not None
+
+    # 4. cf_crs_from_grid_spec does not collide across distinct projections with all-zero md5.
+    cf_crs._CF_CRS_CACHE.clear()
+    try:
+        spec_lcc_1 = {
+            "grid_type": "lambert",
+            "md5_grid_section": zero_md5,
+            "earth_shape_code": 6,
+            "latin1": 30.0,
+            "latin2": 60.0,
+            "lad": 45.0,
+            "lov": -97.0,
+        }
+        spec_lcc_2 = {
+            "grid_type": "lambert",
+            "md5_grid_section": zero_md5,
+            "earth_shape_code": 6,
+            "latin1": 20.0,
+            "latin2": 50.0,
+            "lad": 35.0,
+            "lov": 10.0,
+        }
+        crs_1 = cf_crs.cf_crs_from_grid_spec(spec_lcc_1)
+        crs_2 = cf_crs.cf_crs_from_grid_spec(spec_lcc_2)
+        assert crs_1 is not None and crs_2 is not None
+        assert crs_1["longitude_of_central_meridian"] != crs_2["longitude_of_central_meridian"]
+        assert not any(k[0] == zero_md5 for k in cf_crs._CF_CRS_CACHE)
+    finally:
+        cf_crs._CF_CRS_CACHE.clear()
