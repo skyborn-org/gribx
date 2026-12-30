@@ -8,8 +8,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use rayon::prelude::*;
-
 use gribx_registry::{Registry, StepValue};
 
 use crate::decode::JumpInfo;
@@ -273,11 +271,10 @@ pub fn scan_catalog_files_parallel(
             .collect();
     }
     let cap = crate::planner::scoped_thread_cap().map(|c| c.min(paths.len()));
-    crate::planner::run_with_thread_cap(cap, || {
-        paths
-            .par_iter()
-            .map(|path| scan_catalog_file(path, reg, opts))
-            .collect()
+    crate::parallel::run_with_thread_cap(cap, || {
+        crate::parallel::par_collect(paths.len(), 1, |idx| {
+            scan_catalog_file(&paths[idx], reg, opts)
+        })
     })
 }
 
@@ -337,8 +334,8 @@ pub fn scan_catalog_files_parallel_with_progress(
                 paths.iter().map(scan_one).collect()
             } else {
                 let cap = crate::planner::scoped_thread_cap().map(|c| c.min(paths.len()));
-                crate::planner::run_with_thread_cap(cap, || {
-                    paths.par_iter().map(scan_one).collect()
+                crate::parallel::run_with_thread_cap(cap, || {
+                    crate::parallel::par_collect(paths.len(), 1, |idx| scan_one(&paths[idx]))
                 })
             };
             let final_done = done_msgs.load(Ordering::Relaxed);
@@ -541,13 +538,11 @@ pub fn open_catalog_sources_parallel(
         )?]);
     }
     let thread_cap = crate::planner::scoped_thread_cap().map(|c| c.min(file_requests.len().max(1)));
-    crate::planner::run_with_thread_cap(thread_cap, || {
-        file_requests
-            .par_iter()
-            .map(|(path, reqs)| {
-                open_one_sliced_source(path, reqs, reg, prefer_local, read_pv, skip_corrupted)
-            })
-            .collect()
+    crate::parallel::run_with_thread_cap(thread_cap, || {
+        crate::parallel::par_try_collect(file_requests.len(), 1, |idx| {
+            let (path, reqs) = &file_requests[idx];
+            open_one_sliced_source(path, reqs, reg, prefer_local, read_pv, skip_corrupted)
+        })
     })
 }
 

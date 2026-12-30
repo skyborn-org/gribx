@@ -21,7 +21,6 @@ use gribx_registry::{
     compute_g2_surface_level, resolve_grib1, resolve_grib2, Grib1Fields, Grib2Fields, Registry,
     StepValue,
 };
-use rayon::prelude::*;
 use thiserror::Error;
 
 use crate::bitstream::{
@@ -564,21 +563,16 @@ pub fn scan_files_filter_headers(
     }
 
     let n_workers = effective_workers(workers).min(paths.len());
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_workers)
-        .build()
-        .map_err(|e| FilterError::InvalidConfig {
-            msg: format!("failed to build Rayon scan pool: {e}"),
-        })?;
-
-    let per_file = pool.install(|| {
-        paths
-            .par_iter()
-            .enumerate()
-            .map(|(idx, p)| {
+    let per_file = crate::parallel::run_in_thread_pool(
+        n_workers,
+        |msg| FilterError::InvalidConfig {
+            msg: format!("failed to build Rayon scan pool: {msg}"),
+        },
+        || {
+            crate::parallel::par_try_collect(paths.len(), 1, |idx| {
                 let mut local_interner = KeyInterner::new();
                 let (msgs, skips) = scan_file_filter_headers(
-                    p,
+                    &paths[idx],
                     idx as u32,
                     reg,
                     prefer_local_concepts,
@@ -587,8 +581,8 @@ pub fn scan_files_filter_headers(
                 )?;
                 Ok((idx as u32, local_interner, msgs, skips))
             })
-            .collect::<Result<Vec<_>, FilterError>>()
-    })?;
+        },
+    )?;
 
     let mut global_interner = KeyInterner::new();
     let total_msgs: usize = per_file.iter().map(|(_, _, m, _)| m.len()).sum();
@@ -6409,22 +6403,23 @@ fn run_passthrough_pread_writers(
         return Ok((total_raw, total_comp, total_msgs));
     }
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_workers)
-        .build()
-        .map_err(|e| FilterError::InvalidConfig {
-            msg: format!("failed to build Rayon pass-through pool: {e}"),
-        })?;
-
-    let counts = pool.install(|| {
-        groups
-            .par_iter()
-            .map_init(
+    let counts = crate::parallel::run_in_thread_pool(
+        n_workers,
+        |msg| FilterError::InvalidConfig {
+            msg: format!("failed to build Rayon pass-through pool: {msg}"),
+        },
+        || {
+            crate::parallel::par_try_collect_with_init(
+                groups.len(),
+                1,
                 || vec![0u8; PASSTHROUGH_BUF_BYTES],
-                |buf, (dest, jobs)| write_one_group(buf, dest, jobs),
+                |buf, idx| {
+                    let (dest, jobs) = &groups[idx];
+                    write_one_group(buf, dest, jobs)
+                },
             )
-            .collect::<Result<Vec<(u64, u64, usize)>, FilterError>>()
-    })?;
+        },
+    )?;
     let (mut total_raw, mut total_comp, mut total_msgs) = (0u64, 0u64, 0usize);
     for (r, c, m) in counts {
         total_raw += r;
@@ -6454,13 +6449,9 @@ fn run_mutating_wavefront_writers(
     base_comp: u64,
 ) -> Result<(u64, u64, usize), FilterError> {
     let n_workers = effective_workers(workers);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_workers)
-        .build()
-        .map_err(|e| FilterError::InvalidConfig {
-            msg: format!("failed to build Rayon mutating pool: {e}"),
-        })?;
-
+    let pool = crate::parallel::ParallelPool::new(n_workers, |msg| FilterError::InvalidConfig {
+        msg: format!("failed to build Rayon mutating pool: {msg}"),
+    })?;
     let limit = crate::planner::effective_write_wavefront_bytes(wavefront_bytes);
 
     let mut total_raw = 0u64;
@@ -6494,10 +6485,9 @@ fn run_mutating_wavefront_writers(
                         .collect::<Result<Vec<_>, _>>()?
                 } else {
                     pool.install(|| {
-                        batch
-                            .par_iter()
-                            .map(|job| process_mutating_job(src_files, job, reg))
-                            .collect::<Result<Vec<_>, _>>()
+                        crate::parallel::par_try_collect(batch.len(), 1, |idx| {
+                            process_mutating_job(src_files, &batch[idx], reg)
+                        })
                     })?
                 };
 
@@ -8406,15 +8396,12 @@ pub fn compare_grib_files_with_progress(
     progress: Option<ProgressTarget<'_>>,
 ) -> Result<CompareReport, FilterError> {
     let n_workers = effective_workers(config.workers);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_workers)
-        .build()
-        .map_err(|e| FilterError::InvalidConfig {
-            msg: format!("failed to build Rayon compare pool: {e}"),
-        })?;
+    let pool = crate::parallel::ParallelPool::new(n_workers, |msg| FilterError::InvalidConfig {
+        msg: format!("failed to build Rayon compare pool: {msg}"),
+    })?;
 
     let (l_res, r_res) = pool.install(|| {
-        rayon::join(
+        crate::parallel::par_join(
             || {
                 let mut int = KeyInterner::new();
                 let (m, _) = scan_file_filter_headers(
@@ -8483,26 +8470,23 @@ pub fn compare_grib_files_with_progress(
             end += 1;
         }
 
-        let batch_indices: Vec<usize> = (start..end).collect();
         let results: Vec<SingleMsgCmp> = pool.install(|| {
-            batch_indices
-                .par_iter()
-                .map(|&idx| {
-                    compare_single_message(
-                        idx,
-                        &l_file,
-                        &r_file,
-                        left,
-                        right,
-                        &l_msgs[idx],
-                        &r_msgs[idx],
-                        &l_interner,
-                        &r_interner,
-                        config,
-                        reg,
-                    )
-                })
-                .collect::<Result<Vec<_>, FilterError>>()
+            crate::parallel::par_try_collect(end - start, 1, |offset| {
+                let idx = start + offset;
+                compare_single_message(
+                    idx,
+                    &l_file,
+                    &r_file,
+                    left,
+                    right,
+                    &l_msgs[idx],
+                    &r_msgs[idx],
+                    &l_interner,
+                    &r_interner,
+                    config,
+                    reg,
+                )
+            })
         })?;
 
         for (offset, item) in results.into_iter().enumerate() {

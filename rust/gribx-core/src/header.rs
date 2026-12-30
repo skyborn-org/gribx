@@ -11,7 +11,6 @@ use md5::{Digest, Md5};
 use memmap2::Mmap;
 #[cfg(unix)]
 use memmap2::{Advice, UncheckedAdvice};
-use rayon::prelude::*;
 
 use gribx_registry::time::grib1_date;
 use gribx_registry::{
@@ -825,12 +824,16 @@ impl GribFile {
         let matched_indices: Vec<usize> = if self.submessages.len() >= 256
             && (!predicate.tier1.is_empty() || !predicate.tier2.is_empty())
         {
-            (0..self.submessages.len())
-                .into_par_iter()
-                .map_init(ConceptCache::new, |concept_cache, i| {
-                    matches_pushdown(i, concept_cache).then_some(i)
-                })
-                .flatten()
+            let flags = crate::parallel::par_collect_with_init(
+                self.submessages.len(),
+                64,
+                ConceptCache::new,
+                |concept_cache, i| matches_pushdown(i, concept_cache),
+            );
+            flags
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &hit)| hit.then_some(i))
                 .collect()
         } else {
             let mut concept_cache = ConceptCache::new();
@@ -846,10 +849,13 @@ impl GribFile {
         let cache_store = self.build_meta_caches(matched_indices.iter().copied(), read_pv);
         let caches = cache_store.as_ref();
 
-        let mut resolved_items: Vec<FilteredSubmessageMeta> = if matched_indices.len() >= 64 {
-            matched_indices
-                .par_iter()
-                .map_init(ConceptCache::new, |concept_cache, &i| {
+        let mut resolved_items: Vec<FilteredSubmessageMeta> = if matched_indices.len() >= 256 {
+            crate::parallel::par_collect_with_init(
+                matched_indices.len(),
+                64,
+                ConceptCache::new,
+                |concept_cache, pos| {
+                    let i = matched_indices[pos];
                     let sub = &self.submessages[i];
                     let mut meta = extract_submessage_meta_cached(
                         self.submessage_bytes(i),
@@ -862,8 +868,8 @@ impl GribFile {
                     );
                     meta.msg_offset = self.logical_msg_offset(i);
                     FilteredSubmessageMeta { index: i, meta }
-                })
-                .collect()
+                },
+            )
         } else {
             let mut concept_cache = ConceptCache::new();
             matched_indices
@@ -961,11 +967,13 @@ impl GribFile {
         let cache_store = self.build_meta_caches(0..self.submessages.len(), read_pv);
         let caches = cache_store.as_ref();
 
-        if self.submessages.len() >= 64 {
-            self.submessages
-                .par_iter()
-                .enumerate()
-                .map_init(ConceptCache::new, |concept_cache, (i, sub)| {
+        if self.submessages.len() >= 256 {
+            crate::parallel::par_collect_with_init(
+                self.submessages.len(),
+                64,
+                ConceptCache::new,
+                |concept_cache, i| {
+                    let sub = &self.submessages[i];
                     let mut meta = extract_submessage_meta_cached(
                         self.submessage_bytes(i),
                         sub,
@@ -977,8 +985,8 @@ impl GribFile {
                     );
                     meta.msg_offset = self.logical_msg_offset(i);
                     meta
-                })
-                .collect()
+                },
+            )
         } else {
             let mut concept_cache = ConceptCache::new();
             self.submessages
@@ -1165,16 +1173,13 @@ pub fn open_and_resolve_files_parallel(
         return Ok(vec![(file, metas)]);
     }
     let thread_cap = crate::planner::scoped_thread_cap().map(|c| c.min(paths.len().max(1)));
-    crate::planner::run_with_thread_cap(thread_cap, || {
-        paths
-            .par_iter()
-            .map(|p| {
-                let gf = GribFile::open_with_options(p, skip_corrupted)?;
-                let file = Arc::new(gf);
-                let metas = file.resolve_all_meta(reg, prefer_local, read_pv);
-                Ok((file, metas))
-            })
-            .collect()
+    crate::parallel::run_with_thread_cap(thread_cap, || {
+        crate::parallel::par_try_collect(paths.len(), 1, |idx| {
+            let gf = GribFile::open_with_options(&paths[idx], skip_corrupted)?;
+            let file = Arc::new(gf);
+            let metas = file.resolve_all_meta(reg, prefer_local, read_pv);
+            Ok((file, metas))
+        })
     })
 }
 
