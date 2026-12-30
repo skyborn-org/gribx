@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-31
+
+### Added
+- **Prefix-planned remote partial decode, concurrent remote slices & unified lazy dispatch (#299, #324, #336, #356, #358)**: added prefix-planned partial decode methods to `RemoteGribIndex`, unified lazy range-backed remote index dispatch across `open_dataset`, `open_datasets`, `open_datatree`, `open_mfdataset`, and `open_fieldlist`, enabled concurrent remote file-slice fetches in `GribxMultiFileArray`, and bounded thread-pool concurrency for sync remote range reads.
+- **`FieldList` inspection, unified views & expanded `guess_can_open` (#316, #334, #335)**: added `FieldList.head()`, `tail()`, `ls()`, and `describe()` inspection methods, unified plain-text and escaped HTML inspection views, and expanded `guess_can_open` detection for GRIB1, compressed archives, and WMO headers.
+- **`ecCodes 2.51.0` Table 38 parity, unstructured ICON & 2D CRS inversion (#275–#277, #291)**: aligned `ecCodes 2.51.0` Table 38 concepts, accessors, and missing PDT/GDS templates; expanded GRIB2 `typeOfLevel` and WMO `shapeOfTheEarth` `10`/`11` support; exposed unstructured `grid_spec` coordinates and ICON vertex/edge pairing; and added 2D coordinate inversion with CF-1.8 CRS metadata for NCEP GDT `3.32769`.
+- **Searchable `/reference/` documentation & WCAG 2.2 AA accessibility (#311, #317–#329, #352–#361)**: added a searchable MkDocs Material `/reference/` subsite with static API/CLI extraction, shared high-contrast token stylesheets with contrast checks, keyboard navigation, and Skyborn ecosystem links.
+
+### Performance
+- **Centralized type-erased Rayon dispatch & ELF/wheel guardrails (#373, closes #372)**: moved all non-test Rayon pools, work-stealing `WorkerRange`, `SlotBuffer<T>`, and range-split dispatchers behind `#[inline(never)]` boundaries in `rust/gribx-core/src/parallel.rs`, reducing ELF `.text` (`-155,712 B` / `-2.96%`), `.eh_frame` (`-18,920 B` / `-5.05%`), `.gcc_except_table` (`-13,812 B` / `-10.88%`), Rayon symbols (`391 -> 104`, `-73.40%`), and stripped Linux wheel size (`3,449,332 -> 3,381,780 B` / `3.23 MiB`), enforced by static Rayon guards and zero-rebuild `--elf-profile` CI gates (`RAYON_SYMBOL_CAP = 220`, `WHEEL_MAX_BYTES = 3,584,000`). On pinned `x86_64` paired benchmarks, `from_bytes` improved `-11.28%` (200 msgs) and `-50.47%` (1,000 msgs), and `decode_batch` improved `-1.39%` (`float32`) / `-2.81%` (`float64`) with bit-exact parity (`max_abs = 0.0`).
+- **Multi-file parallel batch decode, cross-message concept cache & Zarr partial reads (#284, #332, #333, #357)**: added direct single-buffer Rust multi-file parallel batch decoding, cross-message concept caching with borrowed `FieldMap`, monomorphization cuts across `encode`/`validate`, and offloaded partial Zarr manifest chunk reads.
+
+### Fixed
+- **Grid/PDT/section parity, `filter` mutations & planner guards (#268–#274, #285–#290, #339, #347, #349)**: resolved cluster/satellite/reference-period/wave-spectra/tile PDTs, PDT `4.51`/`4.92–4.98`, GRIB1 PV cache, 24-bit `numberOfGridUsed` & single-byte `shapeOfTheEarth` for GDT `3.101`, generalized vertical height coordinates (surface `150`), `uuidOfHGrid`/`uuidOfVGrid` interner remapping, decoupled `step`/`startStep`/`endStep` and `typeOfLevel` mutations, real grid section MD5 computation in remote prefix/range scanners, unique grid definitions per variable hypercube, and skipping CWD storage probes when `plan_io_budget` has no target path.
+- **Diagnostics, CLI contract & code hygiene (#296–#298, #302–#304, #313, #314, #370, #371)**: enriched Python decode/hypercube errors with recovery hints, added `grib_errors`/`log` kwargs, standardized CLI contracts with end-to-end Rust progress, exported `probe_storage_medium`, migrated valid `#[allow]` attributes to `#[expect]`, removed dead helpers and stale `noqa` directives, and enabled `RUF100`.
+
 ## [0.8.1] - 2026-12-26
 
 ### Added
@@ -240,7 +256,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - Initial pure-Rust GRIB1/GRIB2 decoder, compiled embedded ecCodes 2.50.0 registry, GRIB2 encoder (`to_grib`), `xarray` backend, and cross-platform wheels.
 
-[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/skyborn-org/gribx/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/skyborn-org/gribx/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/skyborn-org/gribx/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/skyborn-org/gribx/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/skyborn-org/gribx/compare/v0.7.0...v0.7.1
