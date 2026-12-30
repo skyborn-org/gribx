@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import contextvars
 import glob
 import io
 import itertools
@@ -125,7 +126,25 @@ def _is_thread_safe_remote_array(arr: Any) -> bool:
         return bool(explicit)
     from .remote import FsspecRangeSource, HttpRangeSource, ObstoreRangeSource
 
-    return isinstance(src, (HttpRangeSource, FsspecRangeSource, ObstoreRangeSource))
+    if isinstance(src, (FsspecRangeSource, ObstoreRangeSource)):
+        inner = getattr(src, "_target", getattr(src, "store", None))
+        if getattr(inner, "thread_safe", None) is False:
+            return False
+        return True
+    return isinstance(src, HttpRangeSource)
+
+
+def _resolve_remote_slice_workers(task_count: int) -> int:
+    workers = min(task_count, _MAX_REMOTE_OPEN_WORKERS)
+    try:
+        from .planner import current_resource_budget
+
+        active = current_resource_budget()
+    except (ImportError, AttributeError, RuntimeError):
+        active = None
+    if isinstance(active, Mapping) and active.get("num_workers") is not None:
+        workers = min(workers, max(1, int(active["num_workers"])))
+    return max(1, workers)
 
 
 class GribxMultiFileArray(BackendArray):
@@ -137,10 +156,12 @@ class GribxMultiFileArray(BackendArray):
         concat_axis: int,
         *,
         new_axis: bool = False,
+        parallel: bool = True,
     ) -> None:
         self.arrays = list(arrays)
         self.concat_axis = concat_axis
         self.new_axis = bool(new_axis)
+        self.parallel = bool(parallel)
         self.dtype = np.result_type(*(arr.dtype for arr in self.arrays))
         if self.new_axis:
             if concat_axis != 0:
@@ -160,7 +181,7 @@ class GribxMultiFileArray(BackendArray):
 
     def __getstate__(
         self,
-    ) -> tuple[list[GribxOnDiskArray], int, str, list[int], tuple[int, ...], bool]:
+    ) -> tuple[list[GribxOnDiskArray], int, str, list[int], tuple[int, ...], bool, bool]:
         return (
             self.arrays,
             self.concat_axis,
@@ -168,6 +189,7 @@ class GribxMultiFileArray(BackendArray):
             self._offsets,
             self.shape,
             self.new_axis,
+            self.parallel,
         )
 
     def __setstate__(
@@ -177,14 +199,19 @@ class GribxMultiFileArray(BackendArray):
         if len(state) == 5:
             arrays, concat_axis, dtype_str, offsets, shape = state
             new_axis = False
-        else:
+            parallel = True
+        elif len(state) == 6:
             arrays, concat_axis, dtype_str, offsets, shape, new_axis = state
+            parallel = True
+        else:
+            arrays, concat_axis, dtype_str, offsets, shape, new_axis, parallel = state
         self.arrays = arrays
         self.concat_axis = concat_axis
         self.dtype = np.dtype(dtype_str)
         self._offsets = offsets
         self.shape = shape
         self.new_axis = bool(new_axis)
+        self.parallel = bool(parallel)
 
     def __getitem__(self, key: xr.core.indexing.ExplicitIndexer) -> np.ndarray:
         return xr.core.indexing.explicit_indexing_adapter(
@@ -398,12 +425,31 @@ class GribxMultiFileArray(BackendArray):
         tasks: Sequence[tuple[int, tuple[Any, ...]]],
     ) -> bool:
         seen_files: set[int] = set()
+        seen_arrays: set[int] = set()
+        seen_sources: set[int] = set()
         for f_idx, _ in tasks:
             if f_idx in seen_files:
                 return False
             seen_files.add(f_idx)
-            if not _is_thread_safe_remote_array(self.arrays[f_idx]):
+            arr = self.arrays[f_idx]
+            arr_id = id(arr)
+            if arr_id in seen_arrays:
                 return False
+            seen_arrays.add(arr_id)
+            if not _is_thread_safe_remote_array(arr):
+                return False
+            idx = getattr(arr, "_index", None)
+            if idx is not None:
+                idx_id = id(idx)
+                if idx_id in seen_sources:
+                    return False
+                seen_sources.add(idx_id)
+                src = getattr(idx, "_source", None)
+                if src is not None and src is not idx:
+                    src_id = id(src)
+                    if src_id in seen_sources:
+                        return False
+                    seen_sources.add(src_id)
         return len(seen_files) >= 2
 
     def _eval_per_file_slices(
@@ -412,12 +458,17 @@ class GribxMultiFileArray(BackendArray):
     ) -> list[np.ndarray]:
         if not tasks:
             return []
-        if len(tasks) < 2 or not self._can_parallelize_remote_tasks(tasks):
+        if not self.parallel or len(tasks) < 2 or not self._can_parallelize_remote_tasks(tasks):
             return [self.arrays[f_idx][sub_key] for f_idx, sub_key in tasks]
 
-        max_workers = min(len(tasks), _MAX_REMOTE_OPEN_WORKERS)
+        max_workers = _resolve_remote_slice_workers(len(tasks))
+        if max_workers <= 1:
+            return [self.arrays[f_idx][sub_key] for f_idx, sub_key in tasks]
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = [pool.submit(self.arrays[f_idx].__getitem__, sub_key) for f_idx, sub_key in tasks]
+            futures = [
+                pool.submit(contextvars.copy_context().run, self.arrays[f_idx].__getitem__, sub_key)
+                for f_idx, sub_key in tasks
+            ]
             pieces: list[np.ndarray] = []
             first_exc: BaseException | None = None
             for fut in futures:
@@ -608,6 +659,7 @@ def _combine_lazy_mfdataset(
     concat_dim: str | Sequence[str] | None,
     compat: str,
     combine_attrs: str,
+    parallel: bool = True,
 ) -> xr.Dataset | None:
     resolved = _find_lazy_concat_dim(datasets, combine, concat_dim)
     if resolved is None:
@@ -710,11 +762,11 @@ def _combine_lazy_mfdataset(
                 cdim in ds._variables[vname].dims for ds in ordered
             ):
                 return None
-            mf_arr = GribxMultiFileArray(sub_arrays, 0, new_axis=True)
+            mf_arr = GribxMultiFileArray(sub_arrays, 0, new_axis=True, parallel=parallel)
             out_dims: tuple[Hashable, ...] = (cdim,) + ref_var.dims
         else:
             concat_axis = ref_var.dims.index(cdim)
-            mf_arr = GribxMultiFileArray(sub_arrays, concat_axis)
+            mf_arr = GribxMultiFileArray(sub_arrays, concat_axis, parallel=parallel)
             out_dims = ref_var.dims
         lazy_data = xr.core.indexing.LazilyIndexedArray(mf_arr)
         enc = dict(ref_var.encoding)
@@ -945,6 +997,7 @@ def open_mfdataset(
                 concat_dim=concat_dim,
                 compat=compat,
                 combine_attrs=combine_attrs,
+                parallel=parallel,
             )
             if maybe_combined is not None:
                 combined = maybe_combined

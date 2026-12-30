@@ -580,6 +580,7 @@ class _RemoteTestServer:
         self.blobs = blobs
         self.delay_s = 0.0
         self.lock = threading.Lock()
+        self.stop_event = threading.Event()
         self.in_flight = 0
         self.peak_in_flight = 0
         self.requests = 0
@@ -615,7 +616,8 @@ class _RemoteTestServer:
                         if parent.in_flight > parent.peak_in_flight:
                             parent.peak_in_flight = parent.in_flight
                     try:
-                        time.sleep(delay)
+                        if parent.stop_event.wait(delay):
+                            return
                     finally:
                         with parent.lock:
                             parent.in_flight -= 1
@@ -631,17 +633,26 @@ class _RemoteTestServer:
                     self.send_header("Content-Length", str(len(chunk)))
                     self.send_header("Accept-Ranges", "bytes")
                     self.end_headers()
-                    self.wfile.write(chunk)
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
                     return
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Accept-Ranges", "bytes")
                 self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
 
         class _Server(ThreadingHTTPServer):
             daemon_threads = True
             block_on_close = False
+
+            def handle_error(self, request: Any, client_address: Any) -> None:
+                return
 
         self._srv = _Server(("127.0.0.1", 0), _Handler)
         self.base_url = f"http://127.0.0.1:{self._srv.server_address[1]}"
@@ -656,6 +667,7 @@ class _RemoteTestServer:
         self.delay_s = delay_s
 
     def close(self) -> None:
+        self.stop_event.set()
         self._srv.shutdown()
         self._srv.server_close()
 
@@ -919,6 +931,77 @@ def test_mfdataset_remote_inline_fallbacks_and_deterministic_errors(
                 with pytest.raises(ValueError, match="first-task-error"):
                     mf_arr._eval_per_file_slices([(0, ()), (1, ()), (2, ())])
             assert sorted(completed) == [0, 1, 2]
+
+            # 5. parallel=False runs multi-file slices inline and preserves flag across pickle
+            ds_seq = gribx.open_mfdataset(
+                urls, parallel=False, chunks=None, backend_kwargs={"values_dtype": np.float64}
+            )
+            try:
+                seq_mf_arr = ds_seq._variables["t"]._data.array
+                assert isinstance(seq_mf_arr, GribxMultiFileArray)
+                assert seq_mf_arr.parallel is False
+                with monkeypatch.context() as m:
+                    m.setattr(mf_mod, "ThreadPoolExecutor", forbid_pool)
+                    seq_out = ds_seq["t"].values
+                    assert seq_out.shape == (3, nj, ni)
+                    unpickled_seq = pickle.loads(pickle.dumps(seq_mf_arr))
+                    assert unpickled_seq.parallel is False
+                    extra = (0,) * (len(seq_mf_arr.shape) - 3)
+                    unpickled_out = unpickled_seq._getitem(
+                        (slice(None), *extra, slice(None), slice(None), slice(None))
+                    )
+                    np.testing.assert_array_equal(unpickled_out, seq_out)
+            finally:
+                ds_seq.close()
+
+            # 6. resource_budget(num_workers=1) runs inline; num_workers=2 caps pool and propagates contextvars
+            with gribx.resource_budget(num_workers=1):
+                with monkeypatch.context() as m:
+                    m.setattr(mf_mod, "ThreadPoolExecutor", forbid_pool)
+                    out_budget_1 = ds_rem["t"].values
+                    assert out_budget_1.shape == (3, nj, ni)
+
+            srv.reset_stats(delay_s=0.04)
+            observed_budgets: list[dict[str, Any] | None] = []
+            budget_lock = threading.Lock()
+            orig_getitems = [arr.__getitem__ for arr in mf_arr.arrays]
+
+            def _make_budget_spy(orig_fn: Any) -> Any:
+                def _spy(key: Any) -> np.ndarray:
+                    with budget_lock:
+                        observed_budgets.append(gribx.current_resource_budget())
+                    return orig_fn(key)
+
+                return _spy
+
+            with gribx.resource_budget(num_workers=2, max_mem_bytes=64 * 1024 * 1024):
+                with monkeypatch.context() as m:
+                    for arr, orig_fn in zip(mf_arr.arrays, orig_getitems):
+                        m.setattr(arr, "__getitem__", _make_budget_spy(orig_fn))
+                    out_budget_2 = ds_rem["t"].values
+            assert out_budget_2.shape == (3, nj, ni)
+            assert srv.peak_in_flight <= 2
+            assert len(observed_budgets) == 3
+            assert all(b is not None and b["max_mem_bytes"] == 64 * 1024 * 1024 for b in observed_budgets)
+
+            # 7. Aliased backing arrays and wrapped thread_safe=False sources disable parallelization
+            mf_alias = GribxMultiFileArray([mf_arr.arrays[0], mf_arr.arrays[0]], concat_axis=0)
+            assert not mf_alias._can_parallelize_remote_tasks([(0, ()), (1, ())])
+
+            from gribx.remote import FsspecRangeSource, ObstoreRangeSource
+
+            class _UnsafeWrappedTarget:
+                thread_safe = False
+
+            orig_sources = [arr.index._source for arr in mf_arr.arrays]
+            try:
+                mf_arr.arrays[1].index._source = FsspecRangeSource(_UnsafeWrappedTarget(), path="a.grib2")
+                assert not mf_arr._can_parallelize_remote_tasks([(0, ()), (1, ())])
+                mf_arr.arrays[1].index._source = ObstoreRangeSource(_UnsafeWrappedTarget(), "a.grib2")
+                assert not mf_arr._can_parallelize_remote_tasks([(0, ()), (1, ())])
+            finally:
+                for arr, src in zip(mf_arr.arrays, orig_sources):
+                    arr.index._source = src
         finally:
             ds_rem.close()
     finally:
