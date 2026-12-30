@@ -2065,29 +2065,38 @@ class GribCatalog:
         if not rows:
             return None
 
-        rep_by_md5: dict[str, list[Mapping[str, Any]]] = {}
+        from ._source import normalize_usable_grid_md5
+
+        rep_by_key: dict[tuple[bool, str], list[Mapping[str, Any]]] = {}
         for row in rows:
-            md5 = str(row.get("md5GridSection") or f"{row.get('gridType')}:{row.get('numberOfPoints')}")
-            rep_by_md5.setdefault(md5, []).append(row)
+            md5 = normalize_usable_grid_md5(row.get("md5GridSection"))
+            if md5 is not None:
+                key = (True, md5)
+            else:
+                key = (
+                    False,
+                    f"{row.get('file_path')}:{row.get('msgOffset')}:{row.get('subIndex', 0)}",
+                )
+            rep_by_key.setdefault(key, []).append(row)
 
         bboxes: list[tuple[float, float, float, float]] = []
-        to_probe: list[tuple[str, Mapping[str, Any]]] = []
-        for md5, group in rep_by_md5.items():
-            if md5 in self._grid_bbox_cache:
-                cached = self._grid_bbox_cache[md5]
+        to_probe: list[tuple[bool, str, Mapping[str, Any]]] = []
+        for (cacheable, cache_key), group in rep_by_key.items():
+            if cacheable and cache_key in self._grid_bbox_cache:
+                cached = self._grid_bbox_cache[cache_key]
                 if cached is not None:
                     bboxes.append(cached)
                 continue
             chosen = next((r for r in group if os.path.isfile(str(r["file_path"]))), None)
             if chosen is not None:
-                to_probe.append((md5, chosen))
+                to_probe.append((cacheable, cache_key, chosen))
 
         if to_probe:
             from . import _gribx_rs
             from ._defs import defs_list_or_none
 
             defs_list = defs_list_or_none(definitions_path)
-            for md5, row in to_probe:
+            for cacheable, cache_key, row in to_probe:
                 bbox_val: tuple[float, float, float, float] | None = None
                 try:
                     fp = os.fspath(row["file_path"])
@@ -2108,7 +2117,8 @@ class GribCatalog:
                             )
                 except Exception:
                     bbox_val = None
-                self._grid_bbox_cache[md5] = bbox_val
+                if cacheable:
+                    self._grid_bbox_cache[cache_key] = bbox_val
                 if bbox_val is not None:
                     bboxes.append(bbox_val)
 

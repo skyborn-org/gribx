@@ -1748,7 +1748,7 @@ fn find_grib_magic(haystack: &[u8]) -> Option<usize> {
     haystack.windows(4).position(|w| w == b"GRIB")
 }
 
-struct GdsMd5Cache {
+pub(crate) struct GdsMd5Cache {
     entries: [(SectionSpan, [u8; 16]); 4],
     len: usize,
     next: usize,
@@ -1756,7 +1756,7 @@ struct GdsMd5Cache {
 
 impl GdsMd5Cache {
     #[inline]
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entries: [(SectionSpan { offset: 0, len: 0 }, [0u8; 16]); 4],
             len: 0,
@@ -1765,7 +1765,7 @@ impl GdsMd5Cache {
     }
 
     #[inline]
-    fn get_or_hash(&mut self, data: &[u8], span: SectionSpan) -> [u8; 16] {
+    pub(crate) fn get_or_hash(&mut self, data: &[u8], span: SectionSpan) -> [u8; 16] {
         let target = span.slice(data);
         for &(cached_span, digest) in &self.entries[..self.len] {
             if cached_span.len == span.len && cached_span.slice(data) == target {
@@ -1780,6 +1780,23 @@ impl GdsMd5Cache {
         self.next = (self.next + 1) & 3;
         digest
     }
+}
+
+/// Compute the 16-byte MD5 digest of a GRIB1 Section 2 or GRIB2 Section 3 byte slice.
+#[inline]
+pub fn compute_grid_section_md5(slice: &[u8]) -> [u8; 16] {
+    md5_16(slice)
+}
+
+/// Return `true` if a hex-encoded `md5GridSection` represents a usable grid digest
+/// (non-empty, not `"undef"`/`"unknown"`, and not all-zero).
+#[inline]
+pub fn is_usable_grid_md5_str(md5: &str) -> bool {
+    let trimmed = md5.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("undef")
+        && !trimmed.eq_ignore_ascii_case("unknown")
+        && trimmed.bytes().any(|b| b != b'0')
 }
 
 #[inline]

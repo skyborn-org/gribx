@@ -7,9 +7,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use crate::bitstream::{u16_be, u24_be, u32_be, u64_be};
+use crate::bitstream::{u24_be, u32_be, u64_be};
 use crate::error::{DecodeError, HeaderError};
-use crate::header::{SectionSpan, SharedBytes, SubmessageRef};
+use crate::header::{
+    compute_grid_section_md5, GdsMd5Cache, SectionSpan, SharedBytes, SubmessageRef,
+};
 use crate::remote_index::{try_coalesce_byte_ranges, ByteSpan};
 
 /// Default gap threshold (64 KiB) for coalescing remote/chunked byte-range reads.
@@ -594,6 +596,88 @@ fn find_magic_in_source<S: ByteRangeSource + ?Sized>(
     Ok(None)
 }
 
+const MAX_CACHED_NON_CONTIG_GDS_BYTES: usize = 64 * 1024;
+
+struct NonContigGdsMd5Cache {
+    entries: [(Vec<u8>, [u8; 16]); 4],
+    len: usize,
+    next: usize,
+}
+
+impl NonContigGdsMd5Cache {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            entries: [
+                (Vec::new(), [0u8; 16]),
+                (Vec::new(), [0u8; 16]),
+                (Vec::new(), [0u8; 16]),
+                (Vec::new(), [0u8; 16]),
+            ],
+            len: 0,
+            next: 0,
+        }
+    }
+
+    #[inline]
+    fn get_or_hash(&mut self, bytes: &[u8]) -> [u8; 16] {
+        if bytes.len() <= MAX_CACHED_NON_CONTIG_GDS_BYTES {
+            for (cached_bytes, digest) in &self.entries[..self.len] {
+                if cached_bytes.as_slice() == bytes {
+                    return *digest;
+                }
+            }
+        }
+        let digest = compute_grid_section_md5(bytes);
+        if bytes.len() <= MAX_CACHED_NON_CONTIG_GDS_BYTES {
+            let slot = &mut self.entries[self.next];
+            slot.0.clear();
+            slot.0.extend_from_slice(bytes);
+            slot.1 = digest;
+            if self.len < self.entries.len() {
+                self.len += 1;
+            }
+            self.next = (self.next + 1) & 3;
+        }
+        digest
+    }
+}
+
+#[inline]
+fn hash_grid_section_span<S: ByteRangeSource + ?Sized>(
+    source: &S,
+    contig: Option<&[u8]>,
+    span: SectionSpan,
+    already_read_prefix: &[u8],
+    contig_cache: &mut GdsMd5Cache,
+    non_contig_cache: &mut NonContigGdsMd5Cache,
+    gds_scratch: &mut Vec<u8>,
+) -> Result<[u8; 16], DecodeError> {
+    if let Some(slice) = contig {
+        if span
+            .offset
+            .checked_add(span.len)
+            .is_some_and(|end| end <= slice.len())
+        {
+            return Ok(contig_cache.get_or_hash(slice, span));
+        }
+    }
+    gds_scratch.resize(span.len, 0);
+    let prefix_len = already_read_prefix.len().min(span.len);
+    if prefix_len > 0 {
+        gds_scratch[..prefix_len].copy_from_slice(&already_read_prefix[..prefix_len]);
+    }
+    if span.len > prefix_len {
+        let rest_off = (span.offset as u64)
+            .checked_add(prefix_len as u64)
+            .ok_or_else(|| DecodeError::InvalidData {
+                msg: "grid section offset overflow".to_string(),
+            })?;
+        source.read_exact_at(rest_off, &mut gds_scratch[prefix_len..])?;
+    }
+    Ok(non_contig_cache.get_or_hash(gds_scratch))
+}
+
 /// Scan GRIB1/GRIB2 message boundaries and section spans from any [`ByteRangeSource`]
 /// WITHOUT reading Section 7 payloads or `mmap`-ing the file.
 pub fn scan_headers_from_source<S: ByteRangeSource + ?Sized>(
@@ -608,6 +692,10 @@ pub fn scan_headers_from_source<S: ByteRangeSource + ?Sized>(
         ),
     })?;
 
+    let contig = source.as_slice_if_contiguous();
+    let mut contig_gds_cache = GdsMd5Cache::new();
+    let mut non_contig_gds_cache = NonContigGdsMd5Cache::new();
+    let mut gds_scratch = Vec::new();
     let mut out = Vec::new();
     let mut pos = 0u64;
 
@@ -658,16 +746,18 @@ pub fn scan_headers_from_source<S: ByteRangeSource + ?Sized>(
                 cursor += sec1_len as u64;
 
                 let mut sec2 = None;
+                let mut sec2_hdr = [0u8; 3];
                 if has_sec2 {
-                    let mut h = [0u8; 3];
-                    if cursor + 3 > total_len || source.read_exact_at(cursor, &mut h).is_err() {
+                    if cursor + 3 > total_len
+                        || source.read_exact_at(cursor, &mut sec2_hdr).is_err()
+                    {
                         if skip_corrupted {
                             pos = msg_start + 4;
                             continue;
                         }
                         break;
                     }
-                    let slen = u24_be(&h);
+                    let slen = u24_be(&sec2_hdr);
                     if slen < 6 || cursor + slen as u64 > total_len {
                         if skip_corrupted {
                             pos = msg_start + 4;
@@ -758,6 +848,28 @@ pub fn scan_headers_from_source<S: ByteRangeSource + ?Sized>(
                     }
                     break;
                 }
+                let md5_grid_section = if let Some(span) = sec2 {
+                    match hash_grid_section_span(
+                        source,
+                        contig,
+                        span,
+                        &sec2_hdr,
+                        &mut contig_gds_cache,
+                        &mut non_contig_gds_cache,
+                        &mut gds_scratch,
+                    ) {
+                        Ok(digest) => digest,
+                        Err(_) => {
+                            if skip_corrupted {
+                                pos = msg_start + 4;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                } else {
+                    [0u8; 16]
+                };
                 out.push(SubmessageRef {
                     msg_offset: msg_start as usize,
                     msg_len: actual_total as usize,
@@ -777,7 +889,7 @@ pub fn scan_headers_from_source<S: ByteRangeSource + ?Sized>(
                         None,
                         None,
                     ],
-                    md5_grid_section: [0u8; 16],
+                    md5_grid_section,
                 });
                 pos = msg_start + actual_total;
             }
@@ -823,6 +935,7 @@ pub fn scan_headers_from_source<S: ByteRangeSource + ?Sized>(
                 let mut sec1 = None;
                 let mut sec2 = None;
                 let mut sec3 = None;
+                let mut md5_gds = [0u8; 16];
                 let mut sec4 = None;
                 let mut sec5 = None;
                 let mut sec6 = None;
@@ -859,18 +972,36 @@ pub fn scan_headers_from_source<S: ByteRangeSource + ?Sized>(
                             sec4 = None;
                             sec5 = None;
                             sec6 = None;
+                            md5_gds = [0u8; 16];
                         }
                         2 => {
                             sec2 = Some(span);
+                            sec3 = None;
                             sec4 = None;
                             sec5 = None;
                             sec6 = None;
+                            md5_gds = [0u8; 16];
                         }
                         3 => {
                             sec3 = Some(span);
                             sec4 = None;
                             sec5 = None;
                             sec6 = None;
+                            match hash_grid_section_span(
+                                source,
+                                contig,
+                                span,
+                                &sh[..take],
+                                &mut contig_gds_cache,
+                                &mut non_contig_gds_cache,
+                                &mut gds_scratch,
+                            ) {
+                                Ok(digest) => md5_gds = digest,
+                                Err(_) => {
+                                    valid = false;
+                                    break;
+                                }
+                            }
                         }
                         4 => {
                             sec4 = Some(span);
@@ -909,7 +1040,7 @@ pub fn scan_headers_from_source<S: ByteRangeSource + ?Sized>(
                                         sec6,
                                         Some(span),
                                     ],
-                                    md5_grid_section: [0u8; 16],
+                                    md5_grid_section: md5_gds,
                                 });
                                 sub_index += 1;
                             } else {
@@ -938,8 +1069,6 @@ pub fn scan_headers_from_source<S: ByteRangeSource + ?Sized>(
         }
     }
 
-    // Also compute GRIB2 Section 3 / GRIB1 Section 2 length sanity if needed; md5 left 0 until resolved.
-    let _ = u16_be;
     Ok(out)
 }
 
@@ -947,8 +1076,10 @@ pub fn scan_headers_from_source<S: ByteRangeSource + ?Sized>(
 mod tests {
     use super::*;
     use crate::encode::{
-        encode_grib2_message, Grib2EncodeSpec, GridSpec, InputValues, PackingSpec,
+        encode_grib1_message, encode_grib2_message, Grib1EncodeSpec, Grib2EncodeSpec, GridSpec,
+        InputValues, PackingSpec,
     };
+    use crate::header::{is_usable_grid_md5_str, GribFile};
     use std::io::Write;
     use std::sync::atomic::AtomicUsize;
 
@@ -1079,5 +1210,169 @@ mod tests {
         bad_g1[15] = 0; // no sec2/sec3
         bad_g1[40..44].copy_from_slice(b"7777");
         assert!(scan_headers_from_source(&bad_g1, false).unwrap().is_empty());
+    }
+
+    fn make_regular_ll_grid(lat_first: f64, lon_first: f64) -> GridSpec {
+        GridSpec::RegularLl {
+            ni: 8,
+            nj: 8,
+            lat_first,
+            lat_last: lat_first - 7.0,
+            lon_first,
+            lon_last: lon_first + 7.0,
+            di: Some(1.0),
+            dj: Some(1.0),
+            i_scans_negatively: false,
+            j_scans_positively: false,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        }
+    }
+
+    fn strip_grib1_sec2(msg: &[u8]) -> Vec<u8> {
+        let sec1_len = u24_be(&msg[8..11]);
+        let sec2_off = 8 + sec1_len;
+        let sec2_len = u24_be(&msg[sec2_off..sec2_off + 3]);
+        let mut out = Vec::with_capacity(msg.len() - sec2_len);
+        out.extend_from_slice(&msg[..sec2_off]);
+        out.extend_from_slice(&msg[sec2_off + sec2_len..]);
+        out[8 + 7] &= !0x80; // clear GDS-present flag in Section 1
+        let new_len = out.len();
+        out[4] = ((new_len >> 16) & 0xff) as u8;
+        out[5] = ((new_len >> 8) & 0xff) as u8;
+        out[6] = (new_len & 0xff) as u8;
+        out
+    }
+
+    fn grib2_sections_from(msg: &[u8], start_sec_num: u8) -> &[u8] {
+        let body_end = msg.len() - 4;
+        let mut cursor = 16usize;
+        while cursor + 5 <= body_end {
+            let sec_len = u32_be(&msg[cursor..cursor + 4]) as usize;
+            let sec_num = msg[cursor + 4];
+            if sec_num == start_sec_num {
+                return &msg[cursor..body_end];
+            }
+            cursor += sec_len;
+        }
+        panic!("section {start_sec_num} not found in encoded GRIB2 message");
+    }
+
+    #[test]
+    fn scan_headers_grid_section_md5_matches_grib_file_across_sources() {
+        let vals: Vec<f64> = (0..64).map(|i| 275.0 + i as f64 * 0.25).collect();
+        let grid_a = make_regular_ll_grid(50.0, 0.0);
+        let grid_b = make_regular_ll_grid(-10.0, 110.0);
+
+        let mut g1_spec_a = Grib1EncodeSpec::default();
+        g1_spec_a.grid = grid_a.clone();
+        let g1_a = encode_grib1_message(InputValues::F64(&vals), &g1_spec_a, 16, 0).unwrap();
+
+        let mut g1_spec_b = Grib1EncodeSpec::default();
+        g1_spec_b.grid = grid_b.clone();
+        let g1_b = encode_grib1_message(InputValues::F64(&vals), &g1_spec_b, 16, 0).unwrap();
+
+        let mut g1_spec_a2 = g1_spec_a.clone();
+        g1_spec_a2.level = 850;
+        let g1_a_repeat =
+            encode_grib1_message(InputValues::F64(&vals), &g1_spec_a2, 16, 0).unwrap();
+        let g1_no_sec2 = strip_grib1_sec2(&g1_a);
+
+        let packing = PackingSpec::Simple {
+            bits_per_value: 16,
+            decimal_scale_factor: 0,
+        };
+        let mut g2_spec_a1 = Grib2EncodeSpec::default();
+        g2_spec_a1.grid = grid_a.clone();
+        let g2_a1 = encode_grib2_message(InputValues::F64(&vals), &g2_spec_a1, packing).unwrap();
+
+        let mut g2_spec_a2 = Grib2EncodeSpec::default();
+        g2_spec_a2.grid = grid_a;
+        g2_spec_a2.parameter_number = 2;
+        let g2_a2 = encode_grib2_message(InputValues::F64(&vals), &g2_spec_a2, packing).unwrap();
+
+        let mut g2_spec_b = Grib2EncodeSpec::default();
+        g2_spec_b.grid = grid_b;
+        let g2_b = encode_grib2_message(InputValues::F64(&vals), &g2_spec_b, packing).unwrap();
+
+        // Build one multi-submessage GRIB2 envelope: sub 0 (Grid A), sub 1 (shared Grid A Sec 3),
+        // and sub 2 (new Grid B Sec 3).
+        let mut g2_multi = Vec::new();
+        g2_multi.extend_from_slice(&g2_a1[..g2_a1.len() - 4]);
+        g2_multi.extend_from_slice(grib2_sections_from(&g2_a2, 4));
+        g2_multi.extend_from_slice(grib2_sections_from(&g2_b, 3));
+        g2_multi.extend_from_slice(b"7777");
+        let multi_len = g2_multi.len() as u64;
+        g2_multi[8..16].copy_from_slice(&multi_len.to_be_bytes());
+
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&g1_a);
+        combined.extend_from_slice(&g1_b);
+        combined.extend_from_slice(&g1_a_repeat);
+        combined.extend_from_slice(&g1_no_sec2);
+        combined.extend_from_slice(&g2_multi);
+        combined.extend_from_slice(&g2_b);
+
+        let oracle = GribFile::from_bytes(combined.clone());
+        let ref_subs = oracle.submessages();
+        assert_eq!(ref_subs.len(), 8);
+        assert_ne!(ref_subs[0].md5_grid_section, [0u8; 16]);
+        assert_ne!(ref_subs[0].md5_grid_section, ref_subs[1].md5_grid_section);
+        assert_eq!(ref_subs[0].md5_grid_section, ref_subs[2].md5_grid_section);
+        assert_eq!(ref_subs[3].md5_grid_section, [0u8; 16]);
+        assert_ne!(ref_subs[4].md5_grid_section, [0u8; 16]);
+        assert_eq!(ref_subs[4].md5_grid_section, ref_subs[5].md5_grid_section);
+        assert_ne!(ref_subs[4].md5_grid_section, ref_subs[6].md5_grid_section);
+        assert_eq!(ref_subs[6].md5_grid_section, ref_subs[7].md5_grid_section);
+
+        let assert_parity = |subs: &[SubmessageRef]| {
+            assert_eq!(subs.len(), ref_subs.len());
+            for (got, expected) in subs.iter().zip(ref_subs.iter()) {
+                assert_eq!(got.edition, expected.edition);
+                assert_eq!(got.sub_index, expected.sub_index);
+                assert_eq!(got.msg_offset, expected.msg_offset);
+                assert_eq!(got.msg_len, expected.msg_len);
+                assert_eq!(got.md5_grid_section, expected.md5_grid_section);
+            }
+        };
+
+        // 1. Contiguous slice source (GdsMd5Cache fast path)
+        let slice_src: &[u8] = &combined;
+        assert!(slice_src.as_slice_if_contiguous().is_some());
+        assert_parity(&scan_headers_from_source(slice_src, false).unwrap());
+
+        // 2. Non-contiguous PositionedFileSource (scratch buffer + NonContigGdsMd5Cache)
+        let tmp_path = std::env::temp_dir().join(format!(
+            "gribx_range_md5_parity_{}.grib",
+            std::process::id()
+        ));
+        {
+            let mut f = File::create(&tmp_path).unwrap();
+            f.write_all(&combined).unwrap();
+        }
+        let file_src = PositionedFileSource::open(&tmp_path).unwrap();
+        assert!(file_src.as_slice_if_contiguous().is_none());
+        let file_subs = scan_headers_from_source(&file_src, false).unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_parity(&file_subs);
+
+        // 3. Non-contiguous RemoteRangeSource
+        let remote_src = RemoteRangeSource::new(
+            |off, len| Ok(combined[off as usize..off as usize + len].to_vec()),
+            Some(combined.len() as u64),
+        );
+        assert!(remote_src.as_slice_if_contiguous().is_none());
+        assert_parity(&scan_headers_from_source(&remote_src, false).unwrap());
+
+        // Defensive usable-MD5 string predicate checks
+        assert!(!is_usable_grid_md5_str(""));
+        assert!(!is_usable_grid_md5_str("   "));
+        assert!(!is_usable_grid_md5_str("undef"));
+        assert!(!is_usable_grid_md5_str("UNDEF"));
+        assert!(!is_usable_grid_md5_str("unknown"));
+        assert!(!is_usable_grid_md5_str("00000000000000000000000000000000"));
+        assert!(!is_usable_grid_md5_str("0000"));
+        assert!(is_usable_grid_md5_str("0123456789abcdef0123456789abcdef"));
     }
 }

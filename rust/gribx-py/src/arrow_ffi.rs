@@ -1340,10 +1340,12 @@ fn expand_grid_coords<'a>(
     apply_alternative_row_scan: bool,
 ) -> Result<(&'a [f64], &'a [f64]), String> {
     let key = meta.md5_grid_section.as_str();
-    let needs_build = match coord_cache.as_ref() {
-        Some((cached_key, _, _)) => cached_key != key,
-        None => true,
-    };
+    let usable = gribx_core::header::is_usable_grid_md5_str(key);
+    let needs_build = !usable
+        || match coord_cache.as_ref() {
+            Some((cached_key, _, _)) => cached_key != key,
+            None => true,
+        };
     if needs_build {
         let coords = build_grid_coordinates(&meta.grid).map_err(|e| e.to_string())?;
         let (mut lats, mut lons) = match coords {
@@ -1404,7 +1406,12 @@ fn expand_grid_coords<'a>(
                 }
             }
         }
-        *coord_cache = Some((key.to_string(), lats, lons));
+        let cache_key = if usable {
+            key.to_string()
+        } else {
+            String::new()
+        };
+        *coord_cache = Some((cache_key, lats, lons));
     }
     let (_, lats, lons) = coord_cache
         .as_ref()

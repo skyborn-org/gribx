@@ -27,6 +27,7 @@ from ._source import (
     REMOTE_SOURCE_KINDS,
     classify_grib_source,
     is_remote_url,
+    is_usable_grid_md5,
     resolve_per_source_index_urls,
     source_display_label,
 )
@@ -1969,7 +1970,7 @@ class FieldList(Sequence[Field]):
                 if groups is not None:
                     for hdr_tuple, msg_ids in groups:
                         md5_val = hdr_tuple[0]
-                        if isinstance(md5_val, str) and md5_val and md5_val != "undef":
+                        if is_usable_grid_md5(md5_val):
                             rep_m: int | None = None
                             for mid in msg_ids:
                                 if mid in needed_msgs:

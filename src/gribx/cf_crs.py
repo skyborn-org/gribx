@@ -6,6 +6,8 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
+from ._source import normalize_usable_grid_md5
+
 _CRS_CACHE_MAX = 4096
 _CF_CRS_CACHE: dict[tuple[str, tuple[Any, ...]], dict[str, Any] | None] = {}
 
@@ -503,9 +505,9 @@ def cf_crs_from_grid_spec(spec: Mapping[str, Any]) -> dict[str, Any] | None:
     datasets and variables. Returns ``None`` for non-projected/unsupported grid types.
     """
     earth_tuple, earth_attrs, ellipsoid, r_eq = _earth_params(spec)
-    md5 = spec.get("md5_grid_section")
+    md5 = normalize_usable_grid_md5(spec.get("md5_grid_section"))
     cache_key: tuple[str, tuple[Any, ...]] | None = None
-    if isinstance(md5, str) and md5 and md5 != "undef":
+    if md5 is not None:
         cache_key = (md5, earth_tuple)
         cached = _CF_CRS_CACHE.get(cache_key)
         if cached is not None or cache_key in _CF_CRS_CACHE:
@@ -563,9 +565,7 @@ def resolve_dataset_crs_mapping(
         metas = getattr(arr, "metas", None)
         md5_hint: str | None = None
         if isinstance(metas, list) and 0 <= msg_idx < len(metas):
-            raw_md5 = metas[msg_idx].get("md5GridSection")
-            if isinstance(raw_md5, str) and raw_md5 and raw_md5 != "undef":
-                md5_hint = raw_md5
+            md5_hint = normalize_usable_grid_md5(metas[msg_idx].get("md5GridSection"))
 
         if md5_hint is not None and md5_hint in md5_to_crs_name:
             mapped_name = md5_to_crs_name[md5_hint]
@@ -584,8 +584,8 @@ def resolve_dataset_crs_mapping(
             continue
 
         earth_tuple, _, _, _ = _earth_params(spec)
-        md5_val = spec.get("md5_grid_section") or md5_hint or ""
-        if isinstance(md5_val, str) and md5_val and md5_val != "undef":
+        md5_val = normalize_usable_grid_md5(spec.get("md5_grid_section")) or md5_hint
+        if md5_val is not None:
             ds_grid_key: tuple[Any, ...] = (md5_val, earth_tuple)
         else:
             ds_grid_key = (
