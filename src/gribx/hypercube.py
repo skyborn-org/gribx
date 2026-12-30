@@ -1229,21 +1229,16 @@ def _normalize_grid_meta_value(val: Any) -> Any:
     """Normalize a grid metadata value to a hashable scalar/tuple, or ``None`` if undefined."""
     if val is None or val == "undef":
         return None
-    if isinstance(val, np.ndarray):
-        return tuple(_normalize_grid_meta_value(item) for item in val.tolist())
     if isinstance(val, (list, tuple)):
         return tuple(_normalize_grid_meta_value(item) for item in val)
-    if isinstance(val, np.bool_):
-        return bool(val)
-    if isinstance(val, np.integer):
-        return int(val)
-    if isinstance(val, (float, np.floating)):
-        fval = float(val)
-        if math.isnan(fval):
-            return None
-        return 0.0 if fval == 0.0 else fval
     if isinstance(val, Mapping):
         return tuple(sorted((str(k), _normalize_grid_meta_value(v)) for k, v in val.items()))
+    if hasattr(val, "tolist") and not isinstance(val, (str, bytes, bytearray)):
+        return _normalize_grid_meta_value(val.tolist())
+    if isinstance(val, float):
+        if math.isnan(val):
+            return None
+        return 0.0 if val == 0.0 else val
     return val
 
 
@@ -1280,6 +1275,24 @@ def _compile_sequence_matcher(raw_val: Any) -> Callable[[Any], bool]:
     return lambda v: v == raw_val
 
 
+def _compile_filter_matcher(raw_key: str, raw_val: Any) -> Callable[[Any], bool]:
+    """Compile a value matcher for ``raw_key``, using exact sequence matching for ``pl``/``pv``."""
+    if raw_key.partition(":")[0] in _SEQUENCE_FILTER_KEYS:
+        return _compile_sequence_matcher(raw_val)
+    return _compile_mars_matcher(raw_key, raw_val)
+
+
+_META_KEY_ALIASES: dict[str, tuple[str, ...]] = {
+    "param": ("shortName", "paramId"),
+    "short_name": ("shortName",),
+    "param_id": ("paramId",),
+    "levelist": ("level",),
+    "levtype": ("typeOfLevel",),
+    "type_of_level": ("typeOfLevel",),
+    "date": ("dataDate",),
+}
+
+
 def _extract_meta_filter_value(meta: Mapping[str, Any], raw_key: str) -> Any:
     """Evaluate one non-indexed filter key against a message metadata dict."""
     base, _, cast_text = raw_key.partition(":")
@@ -1307,6 +1320,33 @@ def _extract_meta_filter_value(meta: Mapping[str, Any], raw_key: str) -> Any:
     if isinstance(val, (np.integer, np.floating, np.bool_)):
         return val.item()
     return val
+
+
+def _matches_meta_filter_key(meta: Mapping[str, Any], raw_key: str, pred: Callable[[Any], bool]) -> bool:
+    """Match one filter key (supporting MARS/snake_case aliases and ``None -> 'undef'``) against ``meta``."""
+    base, _, cast_text = raw_key.partition(":")
+    cands = _META_KEY_ALIASES.get(base)
+    if cands is None:
+        return pred(_extract_meta_filter_value(meta, raw_key))
+    suffix = f":{cast_text}" if cast_text else ""
+    return any(pred(_extract_meta_filter_value(meta, f"{cand}{suffix}")) for cand in cands)
+
+
+def _distinct_non_indexed_values(index: GribFieldIndex, key: str) -> list[Any]:
+    """Collect distinct normalized values of a non-indexed key across all messages in ``index``."""
+    seen: dict[Any, None] = {}
+    has_undef = False
+    for _, mids in index.iter_index():
+        for mid in mids:
+            val = _normalize_grid_meta_value(index.meta_for(mid).get(key))
+            if val is None:
+                has_undef = True
+            else:
+                seen[val] = None
+    out: list[Any] = list(seen)
+    if has_undef:
+        out.append("undef")
+    return out
 
 
 class GribFieldIndex:
@@ -1590,7 +1630,7 @@ class GribFieldIndex:
 
         def _is_fast_compatible(col_idx: int, raw_key: str, target_vals: Sequence[Any]) -> bool:
             base, _, cast = raw_key.partition(":")
-            if base in ("param", "levtype", "date", "levelist") or base in _SEQUENCE_FILTER_KEYS:
+            if base in ("param", "levtype", "date", "levelist"):
                 return False
             has_str = any(isinstance(x, str) for x in target_vals)
             if has_str and (
@@ -1668,11 +1708,7 @@ class GribFieldIndex:
             indexed_query: list[tuple[list[int], Callable[[Any], bool]]] = []
             meta_query: list[tuple[str, Callable[[Any], bool]]] = []
             for k, v in merged_query.items():
-                pred = (
-                    _compile_sequence_matcher(v)
-                    if k.partition(":")[0] in _SEQUENCE_FILTER_KEYS
-                    else _compile_mars_matcher(k, v)
-                )
+                pred = _compile_filter_matcher(k, v)
                 cols = _resolve_cols(k)
                 if cols is None:
                     meta_query.append((k, pred))
@@ -1701,7 +1737,7 @@ class GribFieldIndex:
                         meta = self.meta_for(mid)
                         matched = True
                         for raw_key, pred in meta_query:
-                            if not pred(_extract_meta_filter_value(meta, raw_key)):
+                            if not _matches_meta_filter_key(meta, raw_key, pred):
                                 matched = False
                                 break
                         if matched:
@@ -2498,7 +2534,7 @@ def enforce_unique_grid(
                 seen_by_key[idx_k][val] = None
     for idx_k, gk in enumerate(geom_keys):
         seen = seen_by_key[idx_k]
-        if len(seen) > 1:
+        if len(seen) > 1 or (len(seen) == 1 and undef_by_key[idx_k]):
             split_vals: list[Any] = list(seen)
             if undef_by_key[idx_k]:
                 split_vals.append("undef")
@@ -3253,9 +3289,8 @@ def build_dataset_components(
             ALL_REF_TIME_KEYS,
         )
 
-    for param_id, var_index, disambig_name in _partition_variable_groups(
-        index, disambiguate_unknown=disambiguate_unknown
-    ):
+    var_groups = _partition_variable_groups(index, disambiguate_unknown=disambiguate_unknown)
+    for param_id, var_index, disambig_name in var_groups:
         try:
             dims, data_var, coord_vars = build_variable_components(
                 var_index,
@@ -3293,14 +3328,17 @@ def build_dataset_components(
                     fbks.append(fbk)
                     error_message += f"\n    filter_by_keys={fbk!r}"
             elif len(ex.args) >= 3 and ex.args[2]:
-                fbks = []
-                for raw_fbk in ex.args[2]:
-                    fbk = (
+                if len(var_groups) > 1:
+                    all_vals = _distinct_non_indexed_values(index, key)
+                    fbks = [_with_split_key(filter_by_keys, key, value) for value in all_vals]
+                else:
+                    fbks = [
                         _with_split_key(filter_by_keys, key, raw_fbk[key])
                         if isinstance(raw_fbk, Mapping) and key in raw_fbk
                         else dict(raw_fbk)
-                    )
-                    fbks.append(fbk)
+                        for raw_fbk in ex.args[2]
+                    ]
+                for fbk in fbks:
                     error_message += f"\n    filter_by_keys={fbk!r}"
             else:
                 raise

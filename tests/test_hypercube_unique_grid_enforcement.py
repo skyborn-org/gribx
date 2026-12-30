@@ -696,3 +696,101 @@ def test_single_grid_non_regression_attrs_parity_and_o1_fast_path(
     sub_first = proxy_fi.subindex(proxy_exc.value.args[2][0])
     assert sum(len(mids) for _, mids in sub_first.iter_index()) == 1
     assert hypercube.open_from_index(sub_first).variables["t"].data.shape == (8, 8)
+
+
+def test_fallback_defined_vs_missing_geometry_key_and_remote_meta_undef_matching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    zero_md5 = "0" * 32
+    raw_same = _make_regular_ll_msg(lat0=50.0, lon0=0.0, step=0, val=280.0) + _make_regular_ll_msg(
+        lat0=50.0, lon0=0.0, step=6, val=285.0
+    )
+    base_idx = gribx.GribIndex.from_bytes(raw_same)
+
+    class _MixedDefinedMissingProxy(_PlaceholderMd5IndexProxy):
+        def __init__(self, inner: Any, key: str, defined_val: Any) -> None:
+            super().__init__(inner, zero_md5)
+            self._key = key
+            self._defined_val = defined_val
+
+        def _patch(self, i: int, meta: dict[str, Any]) -> dict[str, Any]:
+            out = dict(meta, md5GridSection=zero_md5)
+            if i == 0:
+                out[self._key] = self._defined_val
+            else:
+                out[self._key] = None
+            return out
+
+        def metadata(self) -> list[dict[str, Any]]:
+            return [self._patch(i, m) for i, m in enumerate(self._inner.metadata())]
+
+        def meta_one(self, index: int) -> dict[str, Any]:
+            return self._patch(index, self._inner.meta_one(index))
+
+    # 1. Mixed defined vs None/missing on both scalar (di) and sequence (pl) geometry keys raises & splits.
+    for key, def_val, expected_fbk_val in (
+        ("iDirectionIncrementInDegrees", 1.0, 1.0),
+        ("pl", [8, 8, 8, 8], (8, 8, 8, 8)),
+    ):
+        proxy = _MixedDefinedMissingProxy(base_idx, key, def_val)
+        fi = GribFieldIndex.from_grib_index(proxy, "<proxy>", compute_index_keys())  # type: ignore[arg-type]
+        with pytest.raises(DatasetBuildError) as exc_info:
+            enforce_unique_grid(fi, "regular_ll")
+        assert exc_info.value.args[1] == key
+        assert exc_info.value.args[2] == [{key: expected_fbk_val}, {key: "undef"}]
+        sub_def = fi.subindex(exc_info.value.args[2][0])
+        sub_undef = fi.subindex(exc_info.value.args[2][1])
+        assert [mid for _, mids in sub_def.iter_index() for mid in mids] == [0]
+        assert [mid for _, mids in sub_undef.iter_index() for mid in mids] == [1]
+
+    # 2. Remote _meta_matches_filter_keys handles None/missing consistently with GribFieldIndex.subindex.
+    meta_with_none = {"shortName": "t", "pl": None, "iDirectionIncrementInDegrees": None}
+    meta_missing: dict[str, Any] = {"shortName": "t"}
+    meta_defined = {"shortName": "t", "pl": [8, 8, 8, 8], "iDirectionIncrementInDegrees": 1.0}
+
+    assert gribx_remote._meta_matches_filter_keys(meta_with_none, {"pl": "undef"}) is True
+    assert gribx_remote._meta_matches_filter_keys(meta_missing, {"pl": "undef"}) is True
+    assert gribx_remote._meta_matches_filter_keys(meta_defined, {"pl": "undef"}) is False
+    assert gribx_remote._meta_matches_filter_keys(meta_with_none, {"pl": (8, 8, 8, 8)}) is False
+    assert gribx_remote._meta_matches_filter_keys(meta_missing, {"pl": (8, 8, 8, 8)}) is False
+    assert gribx_remote._meta_matches_filter_keys(meta_defined, {"pl": (8, 8, 8, 8)}) is True
+
+    assert (
+        gribx_remote._meta_matches_filter_keys(meta_with_none, {"iDirectionIncrementInDegrees": "undef"})
+        is True
+    )
+    assert (
+        gribx_remote._meta_matches_filter_keys(meta_missing, {"iDirectionIncrementInDegrees": "undef"})
+        is True
+    )
+    assert (
+        gribx_remote._meta_matches_filter_keys(meta_with_none, {"iDirectionIncrementInDegrees": 1.0}) is False
+    )
+    assert (
+        gribx_remote._meta_matches_filter_keys(meta_missing, {"iDirectionIncrementInDegrees": 1.0}) is False
+    )
+    assert gribx_remote._meta_matches_filter_keys(meta_defined, {"iDirectionIncrementInDegrees": 1.0}) is True
+
+    # 3. Multi-variable open_dataset under placeholder MD5 reports all grids in index, not only first var.
+    multi_var_raw = (
+        _make_regular_ll_msg(lat0=50.0, lon0=0.0, step=0, val=280.0, short_name="t")
+        + _make_regular_ll_msg(lat0=-10.0, lon0=110.0, step=6, val=295.0, short_name="t")
+        + _make_regular_ll_msg(lat0=20.0, lon0=40.0, step=0, val=10.0, short_name="u")
+    )
+    orig_inspect = gribx._gribx_rs.inspect_grib_prefix
+
+    def _zero_inspect(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        out = orig_inspect(*args, **kwargs)
+        out["meta"]["md5GridSection"] = zero_md5
+        return out
+
+    monkeypatch.setattr(gribx._gribx_rs, "inspect_grib_prefix", _zero_inspect)
+    with pytest.raises(DatasetBuildError) as mv_exc:
+        xr.open_dataset(
+            _MemoryRangeSource(multi_var_raw, "memory://zero_multivar.grib2"),
+            engine="gribx",
+            header_probe=True,
+        )
+    split_key = mv_exc.value.args[1]
+    assert len(mv_exc.value.args[2]) == 3
+    assert len({entry[split_key] for entry in mv_exc.value.args[2]}) == 3
